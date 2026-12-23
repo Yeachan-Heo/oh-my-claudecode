@@ -1000,8 +1000,22 @@ export async function executeTeamApiOperation(
             return { ok: false, operation, error: { code: 'invalid_input', message: (error as Error).message } };
           }
         }
+        let dependsOn: string[] | undefined;
+        if ('depends_on' in args) {
+          try {
+            dependsOn = parseValidatedTaskIdArray(args.depends_on, 'depends_on');
+          } catch (error) {
+            return { ok: false, operation, error: { code: 'invalid_input', message: (error as Error).message } };
+          }
+        }
+        if ('base_task_id' in args && (typeof args.base_task_id !== 'string' || args.base_task_id.trim() === '')) {
+          return { ok: false, operation, error: { code: 'invalid_input', message: 'base_task_id must be a task id string when provided' } };
+        }
+        const baseTaskId = typeof args.base_task_id === 'string' ? args.base_task_id.trim() : undefined;
         const task = await teamCreateTask(teamName, {
           subject, description, status: 'pending', owner: owner || undefined, blocked_by: blockedBy, requires_code_change: requiresCodeChange,
+          ...(dependsOn ? { depends_on: dependsOn } : {}),
+          ...(baseTaskId ? { base_task_id: baseTaskId } : {}),
           ...(delegation ? { delegation } : {}),
         }, cwd);
         return { ok: true, operation, data: { task } };

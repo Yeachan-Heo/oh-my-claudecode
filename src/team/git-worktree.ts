@@ -127,6 +127,11 @@ function git(repoRoot: string, args: string[], cwd = repoRoot): string {
   return execFileSync('git', args, { cwd, encoding: 'utf-8', stdio: 'pipe', windowsHide: true }).trim();
 }
 
+/** OMC_TEAM_STACK_BASE=1 enables stacked task bases (base_task_id). Default off. */
+export function isStackBaseEnabled(env: NodeJS.ProcessEnv = process.env): boolean {
+  return env.OMC_TEAM_STACK_BASE === '1';
+}
+
 function localBranchExists(repoRoot: string, branch: string): boolean {
   try {
     git(repoRoot, ['show-ref', '--verify', '--quiet', `refs/heads/${branch}`]);
@@ -466,6 +471,105 @@ export function workerWorktreeHead(wtPath: string): string | undefined {
   }
 }
 
+/** The .omc/state hook bookkeeping of a worker worktree, which its status and its auto-commits leave out. */
+const OMC_STATE_PATH = '.omc/state';
+const OMC_STATE_EXCLUDE = `:(exclude)${OMC_STATE_PATH}`;
+
+/** Git's stderr for a failed git command, or the error message when git wrote none. */
+function gitFailureText(error: unknown): string {
+  const stderr = (error as { stderr?: unknown }).stderr;
+  const text = stderr ? String(stderr).trim() : '';
+  return text || (error instanceof Error ? error.message : String(error));
+}
+
+/** Changes a worker worktree holds outside its overlay. `error` is git's failure when the status could not be read. */
+export interface WorkerWorktreeChangeCheck {
+  changed: boolean;
+  error?: string;
+}
+
+/**
+ * Whether a worker worktree has a status entry that `isOverlay` does not name. `isOverlay` gets the entry path and its two-letter
+ * status code (`??` for untracked). A git failure counts as a change, so an unreadable worktree never passes as clean, and git's
+ * message is returned as the cause.
+ */
+export function workerWorktreeChangesOutside(
+  wtPath: string,
+  isOverlay: (statusPath: string, status: string) => boolean,
+): WorkerWorktreeChangeCheck {
+  try {
+    const entries = execFileSync('git', ['status', '--porcelain', '--', '.', OMC_STATE_EXCLUDE], { cwd: wtPath, encoding: 'utf-8', stdio: 'pipe', windowsHide: true })
+      .split('\n')
+      .filter(line => line.trim().length > 0);
+    return { changed: entries.some(line => !isOverlay(statusEntryPath(line), line.slice(0, 2))) };
+  } catch (error) {
+    return { changed: true, error: gitFailureText(error) };
+  }
+}
+
+/**
+ * The untracked files under the pathspecs: the files `add -A` would stage there. The caller reads them before the first commit attempt,
+ * so a retry after a failed unstage still knows them, although the staged files no longer list as untracked. With git's failure
+ * message when the listing fails.
+ */
+export function untrackedFilesUnder(wtPath: string, pathspecs: readonly string[]): { files: string[] } | { error: string } {
+  try {
+    const listed = execFileSync('git', ['ls-files', '--others', '--exclude-standard', '-z', '--', ...pathspecs], { cwd: wtPath, stdio: 'pipe', windowsHide: true, encoding: 'utf-8' });
+    return { files: listed.split('\0').filter(path => path.length > 0) };
+  } catch (error) {
+    return { error: gitFailureText(error) };
+  }
+}
+
+/**
+ * Commits the pending work of a worker worktree. `git add -A` stages what the repo does not ignore; then the work to leave out is
+ * unstaged: the `leaveOut` paths whole, and the `untracked` files the caller listed before the first attempt, so tracked changes there still count
+ * as work. The .omc/state bookkeeping is always left out. Exclude pathspecs are not given to `add`: git refuses one that names an
+ * ignored path, and that refusal fails the whole add. Returns git's failure message when a step fails, undefined when the work is
+ * committed or nothing was pending.
+ */
+export function autoCommitWorkerWorktree(
+  wtPath: string,
+  leaveOut: readonly string[],
+  untracked: readonly string[],
+  message: string,
+): string | undefined {
+  const options = { cwd: wtPath, stdio: 'pipe' as const, windowsHide: true };
+  try {
+    execFileSync('git', ['add', '-A', '--', '.'], options);
+    const unstage = [OMC_STATE_PATH, ...leaveOut, ...untracked];
+    execFileSync('git', ['--literal-pathspecs', 'reset', '-q', '--', ...unstage], options);
+  } catch (error) {
+    return gitFailureText(error);
+  }
+  try {
+    execFileSync('git', ['diff', '--cached', '--quiet'], options);
+    return undefined;
+  } catch {
+    // Exit status 1: changes are staged, so they are committed below.
+  }
+  try {
+    execFileSync('git', ['commit', '-m', message], options);
+    return undefined;
+  } catch (error) {
+    return gitFailureText(error);
+  }
+}
+
+/**
+ * Whether the worktree root AGENTS.md still holds the overlay the leader installed, unchanged by the worker. False without a readable
+ * install record, so an edit that cannot be verified counts as work.
+ */
+export function isInstalledRootAgentsOverlay(repoRoot: string, teamName: string, workerName: string, wtPath: string): boolean {
+  try {
+    const backup = readRootAgentsBackup(repoRoot, teamName, workerName);
+    const agentsPath = join(wtPath, 'AGENTS.md');
+    return backup !== null && existsSync(agentsPath) && readFileSync(agentsPath, 'utf-8') === backup.installedContent;
+  } catch {
+    return false;
+  }
+}
+
 /**
  * Whether a worker worktree changed since its baseline commit: a tracked or untracked file differs, or a commit was made after that
  * commit. A task baseline is the worker worktree's HEAD when the task was claimed; without one, the worktree creation commit is used.
@@ -703,6 +807,100 @@ interface WorkerRemovalOptions {
   dirtyPreserved?: boolean;
 }
 
+function isAncestorCommit(cwd: string, ancestor: string, descendant: string): boolean {
+  try {
+    execFileSync('git', ['merge-base', '--is-ancestor', ancestor, descendant], { cwd, stdio: 'pipe', windowsHide: true });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** The stack_base_unavailable error a stacked claim reports, with the reason in its message. */
+function stackBaseUnavailable(reason: string): Error {
+  const error = new Error(`stack_base_unavailable: ${reason}`);
+  (error as Error & { code?: string }).code = 'stack_base_unavailable';
+  return error;
+}
+
+/**
+ * Fast-forward a clean worker worktree onto the completion commit of the base task (baseRef), so a stacked task
+ * starts from exactly that commit. Throws stack_base_unavailable when the worktree is missing or dirty, or HEAD and
+ * the base commit have diverged. A worktree that already holds the base commit is left as it is. Never rebases or merges.
+ */
+export function advanceWorkerWorktreeToBase(
+  teamName: string,
+  workerName: string,
+  repoRoot: string,
+  baseRef: string,
+): void {
+  const fail = (reason: string): never => {
+    throw stackBaseUnavailable(reason);
+  };
+  const wtPath = getWorktreePath(repoRoot, teamName, workerName);
+  if (!existsSync(wtPath)) fail(`no worktree for ${workerName}`);
+  // The managed root AGENTS.md overlay is installed in every worker worktree, so it is not worker work,
+  // unless the worker edited it: the overlay is then the only dirty file and an edit to it must still block.
+  const backup = readRootAgentsBackup(repoRoot, teamName, workerName);
+  if (isWorktreeDirtyExcept(wtPath, backup ? ['AGENTS.md'] : []).dirty) fail(`worktree of ${workerName} has uncommitted changes`);
+  if (backup) {
+    const agentsPath = join(wtPath, 'AGENTS.md');
+    let current = existsSync(agentsPath) ? readFileSync(agentsPath, 'utf-8') : undefined;
+    // A missing overlay of a worktree that had no AGENTS.md of its own is what a stopped install leaves behind: it is
+    // installed again from the saved copy. When that fails, the error names the saved copy and what to do with it.
+    if (current === undefined && !backup.hadOriginal) {
+      try {
+        installWorktreeRootAgents(teamName, workerName, repoRoot, wtPath, backup.installedContent);
+      } catch (error) {
+        const reason = error instanceof Error ? error.message : String(error);
+        fail(`agents_dirty: the managed root AGENTS.md of ${workerName} is missing and could not be installed again (${reason}). `
+          + `Its saved content is in ${getRootAgentsBackupPath(repoRoot, teamName, workerName)} (field installedContent): `
+          + `write it to ${agentsPath}, then claim the task again.`);
+      }
+      current = backup.installedContent;
+    }
+    const partialInstall = backup.hadOriginal && current === (backup.originalContent ?? '');
+    // A deleted tracked overlay is a change: git does not report an ignored AGENTS.md, so it must be checked here.
+    if (current === undefined) fail(`agents_dirty: ${workerName} deleted the managed root AGENTS.md`);
+    if (current !== backup.installedContent && !partialInstall) {
+      fail(`agents_dirty: ${workerName} edited the managed root AGENTS.md`);
+    }
+  }
+  if (isAncestorCommit(wtPath, baseRef, 'HEAD')) return;
+  if (!isAncestorCommit(wtPath, 'HEAD', baseRef)) fail(`HEAD of ${workerName} has diverged from ${baseRef}`);
+  // A root AGENTS.md change in the base would block the fast-forward over the overlay: restore the original before
+  // merging, then reinstall the overlay over the base's AGENTS.md, whether the merge succeeds or throws.
+  const baseChangesAgents = backup !== null
+    && git(repoRoot, ['diff', '--name-only', 'HEAD', baseRef, '--'], wtPath).split('\n').includes('AGENTS.md');
+  if (backup && baseChangesAgents) {
+    if (!restoreWorktreeRootAgents(teamName, workerName, repoRoot, wtPath).restored) {
+      fail(`agents_dirty: ${workerName} edited the managed root AGENTS.md`);
+    }
+    try {
+      git(repoRoot, ['merge', '--ff-only', baseRef], wtPath);
+    } finally {
+      installWorktreeRootAgents(teamName, workerName, repoRoot, wtPath, backup.installedContent);
+    }
+    return;
+  }
+  git(repoRoot, ['merge', '--ff-only', baseRef], wtPath);
+}
+
+/**
+ * Claim check for the worker that owns the base task: its HEAD must already hold the base's completion commit. Its
+ * worktree is left as it is, since it may hold the worker's own later commits. Throws stack_base_unavailable otherwise.
+ */
+export function assertWorkerWorktreeHasBase(teamName: string, workerName: string, repoRoot: string, baseRef: string): void {
+  const wtPath = getWorktreePath(repoRoot, teamName, workerName);
+  if (!existsSync(wtPath)) throw stackBaseUnavailable(`no worktree for ${workerName}`);
+  if (!isAncestorCommit(wtPath, baseRef, 'HEAD')) {
+    throw stackBaseUnavailable(
+      `HEAD of ${workerName} does not contain the base commit ${baseRef}, the commit the base task completed with. `
+      + 'Put the work of this task on a branch that starts from that commit, or give the task to another worker.',
+    );
+  }
+}
+
 /**
  * Dry-run validation for worker worktree removal. This does not restore/remove
  * managed root AGENTS.md and does not delete backup state.
@@ -731,7 +929,10 @@ export function checkWorkerWorktreeRemovalSafety(
     validateResolvedPath(agentsPath, wtPath);
     const currentContent = existsSync(agentsPath) ? readFileSync(agentsPath, 'utf-8') : undefined;
     const isPartialInstallOriginal = backup.hadOriginal && currentContent === (backup.originalContent ?? '');
-    if (currentContent !== undefined && currentContent !== backup.installedContent && !isPartialInstallOriginal) {
+    // A deleted overlay is a change only when the worktree had an AGENTS.md of its own (hadOriginal): an install that
+    // stopped before the overlay was written leaves nothing to keep.
+    const deletedWithoutOriginal = currentContent === undefined && !backup.hadOriginal;
+    if (currentContent !== backup.installedContent && !isPartialInstallOriginal && !deletedWithoutOriginal) {
       const error = new Error(`agents_dirty: preserving modified worktree root AGENTS.md at ${agentsPath}`);
       (error as Error & { code?: string }).code = 'agents_dirty';
       throw error;
