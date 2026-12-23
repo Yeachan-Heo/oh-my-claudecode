@@ -1505,8 +1505,6 @@ A speech file can be sent to the Telegram chat with `telegram_send_file` when th
 
 A persona names a voice and model per provider. It is read from `voice.personas` in `.omc-config.json` (the file of the voice settings): `{ "label": "...", "provider": "openai", "providers": { "openai": { "voice": "alloy", "model": "..." } } }`. The `persona` argument selects one, else `voice.persona` applies; an undefined name is an error. `provider` is tried first among the candidates of the call, `voice_id` overrides the persona's voice, and the persona's model replaces `OMC_TTS_MODEL` for `openai`.
 
-Spoken replies (`OMC_VOICE=1`) read the directives of the reply: `[[tts:voice=...]]` sets the voice of the reply (a name without spaces, slashes or a leading dash; another value is skipped with a warning). `model`, `speed` and `language` are kept, but the voice engine does not use them yet, so each gets a warning. Unknown keys are skipped with a warning, and `[[tts:text]]...[[/tts:text]]` gives the text that is spoken. Directives in a code block stay text. The spoken text is cut to `voice.maxLength` characters (default 1500, 100 to 4096) at a sentence end in its second half, else at a word boundary. `omc voice latest` reads the last reply once; `omc voice say <text>` says a text without storing it.
-
 ---
 
 ## Remote Tasks
