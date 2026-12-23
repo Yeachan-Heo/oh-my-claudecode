@@ -84,11 +84,6 @@ function channelContentBudget(source: string): number {
  * Sends one channel notification. The content is framed as untrusted data from `source`, and the whole
  * frame fits CHANNEL_CONTENT_MAX_BYTES. Meta keys that do not match the key rule are dropped with a warning.
  */
-/** The bytes of content that fit in one notification of a source: the frame's own bytes come out of the limit. */
-function channelContentBudget(source: string): number {
-  return CHANNEL_CONTENT_MAX_BYTES - Buffer.byteLength(frameUntrusted('', { tool: 'channel', source }));
-}
-
 export async function sendChannelEvent(
   server: Server,
   event: { source: string; content: string; meta: Record<string, unknown> },
