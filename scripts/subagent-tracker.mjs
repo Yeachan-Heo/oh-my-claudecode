@@ -32,12 +32,15 @@ const agentPoolEnabled = () => String(process.env.OMC_JEV_POOL ?? '').trim() ===
 const AGENT_POOL_STEP_LIMIT_MS = 1000;
 let agentPoolStepTimedOut = false;
 
-// A provider session names its state directory in OMC_PROVIDER_STATE_DIR; there the account pool reads the role of each subagent
-// from the file written here. Outside a provider session the variable is unset and nothing is written. A failure is not an error
-// of the hook: the subagent then takes the account of its session.
+// The role of a subagent is written only when its provider session has the account pool on and some account lists roles: settings.cjs
+// sets OMC_PROVIDER_AGENT_ROLES=1 for exactly that case. The account pool reads the file from the state directory of the session
+// (OMC_PROVIDER_STATE_DIR). Every other session writes nothing. A failure is not an error of the hook: the subagent then takes the
+// account of its session.
+const agentRolesEnabled = () => process.env.OMC_PROVIDER_AGENT_ROLES === '1';
+
 function recordAgentRole(data) {
   const stateDir = process.env.OMC_PROVIDER_STATE_DIR;
-  if (!stateDir) return;
+  if (!stateDir || !agentRolesEnabled()) return;
   try {
     writeAgentRole(join(stateDir, 'accounts'), data?.session_id, data?.agent_id, roleOf(data?.agent_type));
   } catch { /* fail-open */ }
@@ -82,12 +85,81 @@ async function agentResultTarget(data) {
   }
 }
 
+// The state root and the session of a hook call, when OMC_AGENT_YIELD=1. The structured-result modules are imported only with the switch on.
+async function yieldContext(data) {
+  if (process.env.OMC_AGENT_YIELD !== '1') return undefined;
+  const { hookSessionId } = await import('./lib/agent-result-store.mjs');
+  const { resolveOmcStateRoot } = await import('./lib/state-root.mjs');
+  const omcRoot = await resolveOmcStateRoot(typeof data.cwd === 'string' && data.cwd ? data.cwd : process.cwd());
+  return { omcRoot, sessionId: hookSessionId(data) };
+}
+
+// Gives the declaration that the Agent call left pending to the subagent that starts: its record names the declared schema, steps and
+// workpool. A failure leaves the subagent undeclared (fail-open).
+async function adoptAgentDeclaration(data) {
+  try {
+    const context = await yieldContext(data);
+    if (!context) return;
+    const { adoptPendingDeclaration } = await import('./lib/agent-yield.mjs');
+    adoptPendingDeclaration(context.omcRoot, context.sessionId, data.agent_id, data.agent_type);
+  } catch { /* fail-open: the subagent runs without a declaration */ }
+}
+
+// The next step of a declared subagent that ended its turn, moved on in its record; undefined when it has no step left (fail-open).
+async function nextAgentStep(data) {
+  try {
+    const context = await yieldContext(data);
+    if (!context) return undefined;
+    const { advanceAgentStep } = await import('./lib/agent-yield.mjs');
+    return advanceAgentStep(context.omcRoot, context.sessionId, data.agent_id);
+  } catch {
+    return undefined;
+  }
+}
+
+// Whether the subagent declared a structured result that it has not submitted (fail-open: not pending).
+async function agentYieldPending(data) {
+  try {
+    const context = await yieldContext(data);
+    if (!context) return false;
+    const { yieldPendingOf } = await import('./lib/agent-yield.mjs');
+    return yieldPendingOf(context.omcRoot, context.sessionId, data.agent_id);
+  } catch {
+    return false;
+  }
+}
+
+// The value the agent yielded through agent_yield (OMC_AGENT_YIELD=1), or undefined when it yielded none. Imported only with the switch on.
+async function agentYieldStructured(omcRoot, data) {
+  if (process.env.OMC_AGENT_YIELD !== '1') return undefined;
+  const { hookSessionId } = await import('./lib/agent-result-store.mjs');
+  const { readYieldRecord, structuredOf, yieldRecordFile } = await import('./lib/agent-yield.mjs');
+  const file = yieldRecordFile(omcRoot, hookSessionId(data), data.agent_id);
+  return file ? structuredOf(readYieldRecord(file)) : undefined;
+}
+
+// The background jobs the subagent started, as the PreToolUse hook recorded them (OMC_BG_JOBS_GATE=1); the host confirms them at the stop.
+// The owned-jobs module is imported only with the switch on, and a failure yields no jobs (fail-open).
+async function ownedTasksOf(data) {
+  if (process.env.OMC_BG_JOBS_GATE !== '1') return [];
+  try {
+    const { hookSessionId } = await import('./lib/agent-result-store.mjs');
+    const { resolveOmcStateRoot } = await import('./lib/state-root.mjs');
+    const { readOwnedJobs } = await import('./lib/owned-jobs.mjs');
+    const omcRoot = await resolveOmcStateRoot(typeof data.cwd === 'string' && data.cwd ? data.cwd : process.cwd());
+    return readOwnedJobs(omcRoot, hookSessionId(data), data.agent_id);
+  } catch {
+    return [];
+  }
+}
+
 // Writes the result file of a stop. The text is the report the completion gate judged (resolveSubagentReport, the same source).
 async function saveAgentResult(omcRoot, data, result) {
   try {
     const { storeAgentResult } = await import('./lib/agent-result-store.mjs');
     const { resolveSubagentReport } = await import('../dist/hooks/subagent-tracker/index.js');
-    storeAgentResult(omcRoot, data, result, { resolveReport: resolveSubagentReport });
+    const structured = await agentYieldStructured(omcRoot, data);
+    storeAgentResult(omcRoot, data, result, { resolveReport: resolveSubagentReport, structured });
   } catch { /* fail-open: the stop was answered already */ }
 }
 
@@ -95,7 +167,7 @@ async function main() {
   const action = process.argv[2]; // 'start' or 'stop'
 
   if (shouldSkipSubagentTracker(action)) {
-    if (agentPoolEnabled() || (action === 'start' && process.env.OMC_PROVIDER_STATE_DIR)) {
+    if (agentPoolEnabled() || (action === 'start' && agentRolesEnabled())) {
       try {
         const data = JSON.parse(await readStdin());
         if (action === 'start') recordAgentRole(data);
@@ -116,17 +188,35 @@ async function main() {
     if (action === 'start') recordAgentRole(data);
     // A stop releases its pool reservation only after the tracker has decided: a blocked stop keeps the agent working.
     if (action !== 'stop') await runAgentPool(data);
-    // The verdict gate module is imported only when its switch is on; it fails open with the rest of this hook.
+    // The session premise audit judges the critic's last message in this process, so it needs no hook entry of its own. Only a
+    // critic stop loads its module (verdictHook does nothing for any other agent), and a failure there never skips the rest of the stop.
+    let auditValid = false;
+    if (action === 'stop' && /(^|:)critic$/.test(String(data.agent_type ?? ''))) {
+      try {
+        const { verdictHook } = await import('./session-audit-verdict.mjs');
+        auditValid = (await verdictHook(data)) === true;
+      } catch { /* fail-open: the audit is advisory */ }
+    }
+    // The verdict gate module is imported only when its switch is on; it fails open with the rest of this hook. A
+    // token-validated audit answer uses the audit vocabulary (OKAY, ITERATE, REJECT, INSUFFICIENT_EVIDENCE) instead.
     if (action === 'stop' && String(process.env.OMC_VERDICT_GATE ?? '').trim() === '1') {
       const { decideVerdictGate } = await import('./lib/verdict-gate.mjs');
-      verdictBlock = decideVerdictGate(data);
+      verdictBlock = decideVerdictGate(data, process.env, { auditValid });
     }
     const { processSubagentStart, handleSubagentStop } = await import('../dist/hooks/subagent-tracker/index.js');
 
     let result;
     if (action === 'start') {
+      await adoptAgentDeclaration(data);
       result = await processSubagentStart(data);
     } else if (action === 'stop') {
+      // A declared step that is due goes to the subagent, which keeps working: the stop is not answered here and its reservation stays.
+      const step = await nextAgentStep(data);
+      if (step !== undefined) {
+        console.log(JSON.stringify({ continue: true, hookSpecificOutput: { hookEventName: 'SubagentStop', additionalContext: step } }));
+        return;
+      }
+      const yieldPending = await agentYieldPending(data);
       try {
         // Content rules (OMC_CONTENT_RULES=1) decide first, the way the verdict gate does: a blocked stop is not recorded as completed
         // by the tracker, and the completion gate does not count it. The module is loaded only with the switch on. A stop that the
@@ -136,7 +226,7 @@ async function main() {
           const { stopContentBlock } = await import('./lib/content-rules.mjs');
           contentBlock = await stopContentBlock(data);
         }
-        result = contentBlock ?? await handleSubagentStop(data);
+        result = contentBlock ?? await handleSubagentStop(data, { yieldPending, ownedTasks: await ownedTasksOf(data) });
       } finally {
         // A blocked stop keeps the agent working, so its reservation stays; a failed stop still releases it.
         if (result?.decision !== 'block' && verdictBlock?.decision !== 'block') await runAgentPool(data);

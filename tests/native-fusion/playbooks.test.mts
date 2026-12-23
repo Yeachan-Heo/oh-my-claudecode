@@ -10,6 +10,7 @@ import {
   PlaybookSelectionError,
   selectSkillPlaybook,
 } from '../../src/features/builtin-skills/playbooks.ts';
+import { maskInvocationScope, selectSkillInvocationMode } from '../../src/features/builtin-skills/runtime-guidance.ts';
 
 const root = fileURLToPath(new URL('../../', import.meta.url));
 const skills = join(root, 'skills');
@@ -112,17 +113,56 @@ test('bare flags select one ID, with optional equals or a fully quoted value', (
   for (const args of cases) assert.equal(parsePlaybookInvocation(args), 'feature', args);
 });
 
-test('word-internal apostrophes preserve playbook selectors without exposing quoted flags', () => {
-  for (const prose of ["update the user's guide", "don't change behavior"]) {
-    for (const selector of ['--playbook feature', '--playbook=feature']) {
-      const args = `${prose} ${selector}`;
+test('in-word apostrophes preserve subsequent playbook and quality switches', () => {
+  for (const contraction of ["don't", "it's", "we're", "l'équipe"]) {
+    assert.equal(maskInvocationScope(contraction), contraction);
+    for (const selector of ['--playbook feature', '--playbook=feature', "--playbook 'feature'"]) {
+      const args = `${contraction} a task ${selector}`;
       assert.equal(parsePlaybookInvocation(args), 'feature', args);
-      assert.equal(parsePlaybookInvocation(`${prose} '--playbook bug-fix' ${selector}`), 'feature');
-      assert.equal(parsePlaybookInvocation(`"${args}"`), undefined);
-      assert.equal(parsePlaybookInvocation(`${prose} '${selector}'`), undefined);
-      assert.equal(parsePlaybookInvocation(`${prose} -- ${selector}`), undefined);
     }
+    for (const [skill, mode] of [
+      ['ai-slop-cleaner', 'comments'],
+      ['ai-slop-cleaner', 'agent-docs'],
+      ['technical-writing', 'unslop'],
+    ] as const) {
+      assert.equal(selectSkillInvocationMode(skill, `${contraction} a task --${mode}`), mode);
+    }
+    assert.throws(() => parsePlaybookInvocation(`${contraction} --playbook ../feature`), failsWith('invalid-arguments'));
+    assert.throws(() => selectSkillPlaybook('map', `${contraction} --playbook not-shipped`, skills), failsWith('unknown-playbook'));
   }
+});
+
+test('contractions do not expose quoted selectors or bypass option termination', () => {
+  for (const args of [
+    "don't '--playbook feature --comments --unslop'",
+    "don't \"--playbook feature --comments --unslop\"",
+    "'don't --playbook feature --comments --unslop'",
+    "don't `--playbook feature --comments --unslop`",
+    "don't -- --playbook feature --comments --unslop",
+    "don't 'unterminated --playbook feature --comments --unslop",
+  ]) {
+    assert.equal(parsePlaybookInvocation(args), undefined, args);
+    assert.equal(selectSkillInvocationMode('ai-slop-cleaner', args), undefined, args);
+    assert.equal(selectSkillInvocationMode('technical-writing', args), undefined, args);
+  }
+  assert.equal(parsePlaybookInvocation("'don't --playbook bug-fix' --playbook feature"), 'feature');
+  assert.equal(selectSkillInvocationMode('ai-slop-cleaner', "'don't --agent-docs' --comments"), 'comments');
+  assert.throws(() => selectSkillInvocationMode('ai-slop-cleaner', "don't --comments --agent-docs"), /Conflicting modes/);
+});
+
+test('single-quoted scope adjacent to an unquoted prefix keeps playbook selectors literal', () => {
+  for (const selector of ['--playbook feature', '--playbook=feature']) {
+    const args = `path' ${selector} file.ts'`;
+    assert.equal(parsePlaybookInvocation(args), undefined, args);
+    assert.equal(parsePlaybookInvocation(`${args} --playbook bug-fix`), 'bug-fix', args);
+  }
+});
+
+test('a closing single quote followed by an unquoted suffix ends the scope', () => {
+  const args = "'src/file.ts'backup --comments --playbook feature";
+  assert.equal(selectSkillInvocationMode('ai-slop-cleaner', args), 'comments', args);
+  assert.equal(parsePlaybookInvocation(args), 'feature', args);
+  assert.throws(() => selectSkillInvocationMode('ai-slop-cleaner', "'src/file.ts'backup --comments --agent-docs"), /Conflicting modes/);
 });
 
 test('quoted, escaped, embedded, and post-terminator flags remain task text', () => {

@@ -105,7 +105,8 @@ async function loadSealedDescriptor(
 
   let fresh: SealedGraphDescriptor;
   try {
-    fresh = sealGraphDescriptor(parsedUser);
+    // The when switch is checked below, for new runs only, so a resume works in a shell where it is unset.
+    fresh = sealGraphDescriptor(parsedUser, { checkWhenSwitch: false });
   } catch (error) {
     fail(`invalid graph descriptor "${descriptorPath}": ${errorMessage(error)}`, 1);
     return null;
@@ -123,6 +124,12 @@ async function loadSealedDescriptor(
     return null;
   }
   if (!existsSync(storedPath)) {
+    try {
+      sealGraphDescriptor(parsedUser);
+    } catch (error) {
+      fail(`invalid graph descriptor "${descriptorPath}": ${errorMessage(error)}`, 1);
+      return null;
+    }
     return fresh;
   }
 

@@ -12,6 +12,7 @@
  */
 
 import { hardenWindowsExeSearch } from '../utils/windows-search.js';
+import { installCrashHandlers } from '../../scripts/lib/crash-log.cjs';
 import { Command, CommanderError, Option } from 'commander';
 import chalk from 'chalk';
 import { join } from 'path';
@@ -47,44 +48,84 @@ import {
   waitDetectCommand
 } from './commands/wait.js';
 import { doctorConflictsCommand } from './commands/doctor-conflicts.js';
+import { connectorsCommand } from './commands/connectors.js';
+import { escalateCommand } from './commands/escalate.js';
+import { acpCommand, reportAcpError } from './commands/acp.js';
 import { ralphCommand } from './commands/ralph.js';
 import { doctorTeamRoutingCommand } from './commands/doctor-team-routing.js';
 import { doctorJevCommand } from './commands/doctor-jev.js';
+import { crashListCommand, crashReportCommand, crashShowCommand, printCrashReport } from './commands/crash.js';
 import { doctorBinaryCommand } from './commands/doctor-binary.js';
 import { jevStatusCommand } from './commands/jev-status.js';
+import { kmCommand } from './commands/km.js';
+import { docsExportCommand } from './commands/docs-export.js';
+import { whatsNewList, whatsNewRecord } from './commands/whats-new.js';
+import {
+  jevOnnxDownloadCommand,
+  jevOnnxInstallRuntimeCommand,
+  jevOnnxModelsCommand,
+  jevOnnxProbeCommand,
+  jevOnnxServeCommand,
+  jevOnnxVerifyCommand,
+} from './commands/jev-onnx.js';
 import { runTmpCommand, type TmpAction } from './commands/tmp.js';
 import { capabilitiesCheckCommand, capabilitiesLockCommand } from './commands/capabilities.js';
 import { sessionSearchCommand } from './commands/session-search.js';
 import { sessionFrictionReportCommand } from './commands/session-friction-report.js';
+import { memoryDirectivesListCommand, memoryDirectivesRemoveCommand } from './commands/memory-directives.js';
+import { captureTerminalCommand } from './commands/capture-terminal.js';
+import { sessionImportCommand } from './commands/session-import.js';
+import {
+  backupCompareCommand,
+  backupExportCommand,
+  backupReceiptCommand,
+  backupRestoreCommand,
+  backupVerifyCommand,
+} from './commands/backup.js';
 import { qualityGatesListCommand } from './commands/quality-gates.js';
 import { teamCommand } from './commands/team.js';
 import { ralphthonCommand } from './commands/ralphthon.js';
 import { ultragoalCommand, ULTRAGOAL_HELP } from './commands/ultragoal.js';
+import { extragoalCommand, EXTRAGOAL_HELP } from './commands/extragoal.js';
 import { plansCommand, plansCommandEnabled } from './commands/plans.js';
 import { planAttestCommand } from './commands/plan-attest.js';
 import { aliasRetirementCommand, ALIAS_RETIREMENT_HELP } from './commands/alias-retirement.js';
+import { skillCuratorCommand } from './commands/skill-curator.js';
+import { moaCommand, MOA_HELP } from './commands/moa.js';
 import { toolpruneCommand, TOOLPRUNE_HELP } from './commands/toolprune.js';
 import {
   teleportCommand,
   teleportListCommand,
   teleportRemoveCommand
 } from './commands/teleport.js';
+import { integrationBranchCommand } from './commands/integration-branch.js';
 
 import { getRuntimePackageVersion } from '../lib/version.js';
 import { resolvePluginDirArg } from '../lib/plugin-dir.js';
 import { launchCommand } from './launch.js';
 import { interopCommand } from './interop.js';
 import { askCommand, ASK_USAGE } from './ask.js';
+import { asideCommand } from './aside.js';
+import { adaptCommand, ADAPT_OPS, ADAPT_TARGETS } from './commands/adapt.js';
 import { graphCommand } from './graph.js';
 import { checkpointCommand } from './checkpoint.js';
+import { sandboxCommand } from './sandbox.js';
 import { lookoutCommand } from './lookout.js';
+import { mcpFilterCommand } from './mcp-filter.js';
 import { intakeCommand } from './commands/intake.js';
+import { rtkCheckCommand } from './commands/rtk-check.js';
+import { goalCommand } from './commands/goal.js';
 import { cronCommand } from './commands/cron.js';
 import { factoryCommand } from './commands/factory.js';
+import { webchatCommand } from './commands/webchat.js';
+import { watchCommand } from './commands/watch.js';
+import { sshCommand } from './commands/ssh.js';
+import { registerTermCommand } from './commands/term.js';
 import { warnIfWin32 } from './win32-warning.js';
 import { autoresearchCommand } from './autoresearch.js';
 import { parseHudWatchInterval, runHudWatchLoop } from './hud-watch.js';
 import { integerOption } from './utils/integer-option.js';
+import { resetStarReminderCheck } from '../../scripts/lib/star-reminder.mjs';
 
 hardenWindowsExeSearch();
 
@@ -142,6 +183,7 @@ function warnDeprecatedCommand(name: string, replacement?: string): void {
 }
 
 const program = new Command();
+installCrashHandlers('cli');
 
 // Win32 platform warning - OMC requires tmux which is not available on native Windows
 warnIfWin32();
@@ -167,6 +209,7 @@ program
   .name('omc')
   .description('Multi-agent orchestration system for Claude Agent SDK')
   .version(version)
+  .enablePositionalOptions()
   .allowUnknownOption()
   .action(defaultAction);
 
@@ -223,6 +266,50 @@ program
   .addHelpText('after', `\n${ASK_USAGE}`)
   .action(async (args: string[]) => {
     await askCommand(args || []);
+  });
+
+/**
+ * Aside command - Run the external Aside CLI (explicit opt-in; OMC never installs it)
+ */
+program
+  .command('aside [args...]')
+  .description('Run the external Aside CLI (exec, prompt, account, mcp, repl)')
+  .helpOption(false)
+  .allowUnknownOption()
+  .action(async (args: string[]) => {
+    process.exitCode = await asideCommand(args || []);
+  });
+/**
+ * Adapt command - Read adapter evidence (herdr, openclaw)
+ */
+program
+  .command('adapt <target> <op>')
+  .description(`Read adapter evidence: <target> ${ADAPT_TARGETS.join('|')}, <op> ${ADAPT_OPS.join('|')}`)
+  .option('--json', 'Print JSON')
+  .action(async (target: string, op: string, options: { json?: boolean }) => {
+    process.exitCode = await adaptCommand(target, op, options);
+  });
+
+
+/**
+ * Connectors command - read-only source routing (behind OMC_CONNECTORS=1)
+ */
+program.addCommand(connectorsCommand());
+// Document export: renders a Markdown file with a local pandoc (the doc-delivery skill runs it after the user confirms the text).
+const docsCmd = program
+  .command('docs')
+  .description('Document tools');
+
+docsCmd
+  .command('export <file>')
+  .description('Export a Markdown file to PPTX, DOCX, PDF or Markdown with a local pandoc')
+  .requiredOption('--to <format>', 'Output format: pptx, docx, pdf or md')
+  .option('--out <path>', 'Output file; its extension must match --to (default: next to the input)')
+  .option('--reference-doc <file>', 'Reference document for the pptx or docx styles')
+  .option('--force', 'Replace an existing output file')
+  .addHelpText('after', `\nRequires pandoc on PATH. PDF also needs typst (preferred) or xelatex.\nExamples:\n  $ omc docs export notes.md --to pptx\n  $ omc docs export notes.md --to pdf --out out/notes.pdf --force`)
+  .action((file: string, options: { to: string; out?: string; referenceDoc?: string; force?: boolean }) => {
+    process.exit(docsExportCommand(file, options));
   });
 
 
@@ -702,6 +789,40 @@ Examples:
 
 
 /**
+ * Config star-reminder subcommand - Turn the one-time GitHub star request at session start on or off
+ */
+program
+  .command('config-star-reminder <state>')
+  .description('Turn the one-time GitHub star request at session start on or off (default: off)')
+  .addHelpText('after', `
+Examples:
+  $ omc config-star-reminder on
+  $ omc config-star-reminder off`)
+  .action((state: string) => {
+    if (state !== 'on' && state !== 'off') {
+      console.error(chalk.red(`Expected "on" or "off", got "${state}"`));
+      process.exit(1);
+    }
+    const config = loadConfigForUpdate();
+    config.starReminder = state === 'on';
+    try {
+      writeFileSync(CONFIG_FILE, JSON.stringify(config, null, 2), 'utf-8');
+    } catch (error) {
+      console.error(chalk.red('Failed to write configuration:'), error);
+      process.exit(1);
+    }
+    if (state === 'on') {
+      // The next session start checks GitHub again, not at the end of an older 30-day or retry window.
+      try {
+        resetStarReminderCheck();
+      } catch {
+        // Best effort: the check then waits for the window the state already holds.
+      }
+    }
+    console.log(chalk.green(`\u2713 Star request ${state === 'on' ? 'enabled' : 'disabled'}`));
+  });
+
+/**
  * Info command - Show system information
  */
 program
@@ -1093,6 +1214,8 @@ waitCmd
     });
   });
 
+program.addCommand(escalateCommand());
+
 
 /**
  * Teleport command - Quick worktree creation
@@ -1178,6 +1301,11 @@ teleportCmd
     if (exitCode !== 0) process.exit(exitCode);
   });
 
+// Opt-in: the integration-branch command stays unregistered unless OMC_INTEGRATION_BRANCH=1.
+if (process.env.OMC_INTEGRATION_BRANCH === '1') {
+  program.addCommand(integrationBranchCommand());
+}
+
 
 /**
  * Session command - Search prior local session history
@@ -1220,6 +1348,26 @@ sessionCmd
   });
 
 sessionCmd
+  .command('import [file]')
+  .description('Import a Codex rollout or Claude transcript/export into a bounded, redacted context document')
+  .addOption(new Option('--provider <provider>', 'Source provider; omitted = detected from the file').choices(['codex', 'claude', 'claude-ai']))
+  .addOption(new Option('--discover <kind>', 'List importable sessions of this directory instead of importing a file').choices(['codex', 'claude']))
+  .option('--conversation <id>', 'Conversation to import from a claude.ai export with several conversations')
+  .option('--next-session', 'Point the next session start at this import (read once, then removed)')
+  .option('--json', 'Output the result as JSON')
+  .action(async (file: string | undefined, options) => {
+    const exitCode = await sessionImportCommand(file, {
+      cwd: process.cwd(),
+      provider: options.provider,
+      conversationId: options.conversation,
+      discover: options.discover,
+      nextSession: options.nextSession,
+      json: options.json,
+    });
+    if (exitCode !== 0) process.exit(exitCode);
+  });
+
+sessionCmd
   .command('friction')
   .description('Report local session context-bloat and operator-friction signals')
   .command('report')
@@ -1238,6 +1386,63 @@ sessionCmd
       json: options.json,
       workingDirectory: process.cwd(),
     });
+  });
+
+/**
+ * Memory command - inspect and remove project memory directives
+ */
+const memoryCmd = program
+  .command('memory')
+  .description('Inspect and edit project memory');
+
+const memoryDirectivesCmd = memoryCmd
+  .command('directives')
+  .description('List and remove project memory directives');
+
+memoryDirectivesCmd
+  .command('list')
+  .description('List directives with their ids and whether they are active')
+  .option('--json', 'Output as JSON')
+  .action(async (options) => {
+    await memoryDirectivesListCommand({ json: options.json, workingDirectory: process.cwd() });
+  });
+
+memoryDirectivesCmd
+  .command('remove <id>')
+  .description('Remove a directive by the id shown in `omc memory directives list`')
+  .action(async (id: string) => {
+    const exitCode = await memoryDirectivesRemoveCommand(id, { workingDirectory: process.cwd() });
+    if (exitCode !== 0) process.exit(exitCode);
+  });
+
+/**
+ * Capture-terminal command - save a pane or saved ANSI text as UI and TUI review evidence
+ */
+program
+  .command('capture-terminal')
+  .description('Save a terminal pane or saved ANSI text as review evidence (text, ANSI, HTML, metadata)')
+  .option('--pane <id>', 'Pane to capture: tmux %N, cmux surface, or herdr wN:pM')
+  .option('--from-file <file>', 'Read ANSI text from this file instead of a pane')
+  .requiredOption('--out <dir>', 'Directory to write the evidence files into')
+  .option('--cols <n>', 'Width recorded for --from-file in metadata.json (default 80)', integerOption(1))
+  .option('--rows <n>', 'Height recorded for --from-file in metadata.json (default 24)', integerOption(1))
+  .option('--no-mask', 'Write the captured text unmasked. Masking is on by default: it also masks 32+ character mixed ids (UUIDs, hashes) and, when it changes the text, drops the colour of the ANSI file and the HTML')
+  .action(async (options) => {
+    process.exitCode = await captureTerminalCommand(options);
+  });
+
+/**
+ * Skill curator command - status, curation, locks, archive and restore of learned skills
+ */
+program
+  .command('skill-curator')
+  .description('Inspect and curate learned skills (see omc skill-curator help)')
+  .helpOption(false)
+  .allowUnknownOption(true)
+  .allowExcessArguments(true)
+  .argument('[args...]', 'skill-curator subcommand arguments')
+  .action((args: string[]) => {
+    process.exitCode = skillCuratorCommand(args ?? []);
   });
 
 /**
@@ -1418,17 +1623,220 @@ Examples:
     process.exit(exitCode);
   });
 
+// Copy of the OMC state and configuration: export, verify, restore, compare (no switch).
+const backupCmd = program
+  .command('backup')
+  .description('Export, verify, restore and compare a copy of the OMC state and configuration');
+
+backupCmd
+  .command('export')
+  .description('Write an archive of the OMC state and configuration (secrets masked by default)')
+  .requiredOption('--out <file>', 'Archive file to create (an existing file is not overwritten)')
+  .option('--include-logs', 'Include the logs directory')
+  .option('--include-secrets', 'Keep notification tokens, webhook URLs and API keys unmasked')
+  .addHelpText('after', `
+Examples:
+  $ omc backup export --out ~/omc-backup.ndjson
+  $ omc backup export --out ~/omc-backup.ndjson --include-logs`)
+  .action(async (options) => {
+    process.exit(await backupExportCommand({
+      out: options.out,
+      includeLogs: options.includeLogs,
+      includeSecrets: options.includeSecrets,
+    }));
+  });
+
+backupCmd
+  .command('verify <file>')
+  .description('Check an archive: its chain, its seal and every record hash (exit 1 on any failure)')
+  .option('--expected-sha256 <hex>', 'Also require this archive_sha256')
+  .action(async (file, options) => {
+    process.exit(await backupVerifyCommand(file, { expectedSha256: options.expectedSha256 }));
+  });
+
+backupCmd
+  .command('restore <file>')
+  .description('Restore an archive into a new empty directory (a dry run unless --execute is given)')
+  .requiredOption('--destination <dir>', 'Directory to restore into: absent or empty, never the active state root')
+  .option('--execute', 'Write the files; without it only the plan is printed')
+  .action(async (file, options) => {
+    process.exit(await backupRestoreCommand(file, { destination: options.destination, execute: options.execute }));
+  });
+
+backupCmd
+  .command('receipt <dir>')
+  .description('Print whether a restore into a directory is verified, incomplete or absent (exit 0 only when verified)')
+  .action(async (dir) => {
+    process.exit(await backupReceiptCommand(dir));
+  });
+
+backupCmd
+  .command('compare <a> <b>')
+  .description('Compare two archives or restored directories by SHA-256 and print added, removed and changed paths as JSON')
+  .action(async (a, b) => {
+    process.exit(await backupCompareCommand(a, b));
+  });
+
+// Local decision server for the Jev judgment points: models and their files (nothing is fetched except by download).
+const jevOnnxCmd = program
+  .command('jev-onnx')
+  .description('Local ONNX decision models for the Jev judgment points');
+
+jevOnnxCmd
+  .command('models')
+  .description('List the ONNX models, their sources and whether each is present')
+  .addHelpText('after', `
+Examples:
+  $ omc jev-onnx models                         List the models and their state`)
+  .action(() => {
+    process.exit(jevOnnxModelsCommand());
+  });
+
+jevOnnxCmd
+  .command('download <model>')
+  .description('Download a model from its pinned revision, or create a local export with --source')
+  .option('--source <checkpoint>', 'Official GLiClass Instruct checkpoint directory (local export models only)')
+  .addHelpText('after', `
+Examples:
+  $ omc jev-onnx download gliclass-edge-v3.0    Download the default model
+  $ omc jev-onnx download gliclass-instruct-edge-v1.0 --source ./checkpoint`)
+  .action(async (model: string, options: { source?: string }) => {
+    process.exit(await jevOnnxDownloadCommand(model, { source: options.source }));
+  });
+
+jevOnnxCmd
+  .command('verify <model>')
+  .description('Check the size and SHA-256 of every file of a model against its pins')
+  .addHelpText('after', `
+Examples:
+  $ omc jev-onnx verify gliclass-edge-v3.0      Verify the default model`)
+  .action(async (model: string) => {
+    process.exit(await jevOnnxVerifyCommand(model));
+  });
+
+jevOnnxCmd
+  .command('probe <model>')
+  .description('Measure a model on examples (JSONL: text, labels, expected): accuracy and top-probability spread')
+  .requiredOption('--examples <file>', 'JSONL file of examples')
+  .addHelpText('after', `
+Examples:
+  $ omc jev-onnx probe gliclass-edge-v3.0 --examples ./examples.jsonl`)
+  .action(async (model: string, options: { examples: string }) => {
+    process.exit(await jevOnnxProbeCommand(model, { examples: options.examples }));
+  });
+
+jevOnnxCmd
+  .command('install-runtime')
+  .description('Install the ONNX runtime packages (onnxruntime-node, tokenizers) into the OMC models directory')
+  .addHelpText('after', `
+Examples:
+  $ omc jev-onnx install-runtime                Install the pinned runtime packages`)
+  .action(() => {
+    process.exit(jevOnnxInstallRuntimeCommand());
+  });
+
+jevOnnxCmd
+  .command('serve')
+  .description('Serve the Jev API on a loopback address (needs OMC_JEV_ONNX=1)')
+  .option('--host <address>', 'Loopback address to listen on (127.0.0.1 or ::1)', '127.0.0.1')
+  .option('--port <port>', 'Port to listen on', '8768')
+  .option('--model <id>', 'Model to serve; repeat for several (the first is the default)', (value: string, previous: string[]) => [...previous, value], [] as string[])
+  .addHelpText('after', `
+Examples:
+  $ OMC_JEV_ONNX=1 omc jev-onnx serve           Serve the default model on 127.0.0.1:8768
+  $ OMC_JEV_ONNX=1 omc jev-onnx serve --port 9000 --model gliclass-base-v3.0`)
+  .action(async (options: { host: string; port: string; model: string[] }) => {
+    process.exit(await jevOnnxServeCommand({ host: options.host, port: Number(options.port), models: options.model }));
+  });
+
 const planCmd = program
   .command('plan')
   .description('Plan attestation: record the approved text of a plan file');
 
 planCmd
-  .command('attest <file>')
+  .command('attest [file]')
   .description('Attest the current text of a plan file (a local record, not a human approval)')
   .option('--checkbox-only', 'Accept a change that only ticks checkboxes of the attested version')
-  .action((file: string, options: { checkboxOnly?: boolean }) => {
-    planAttestCommand(file, options);
+  .option('--show', 'Print the attested hash and the status of the plan (default plan when no file)')
+  .option('--clear', 'Remove the attested version of the plan')
+  .option('--target <selector>', 'Plan selector: root (legacy brief) or a plan id; default is the only PRD')
+  .action((file: string | undefined, options: { checkboxOnly?: boolean; show?: boolean; clear?: boolean; target?: string }) => {
+    planAttestCommand({ ...options, file });
   });
+
+// Knowledge Work context mode: dev, knowledge or auto (the keyword hook's note needs OMC_KNOWLEDGE_MODE=1).
+const kmCmd = program
+  .command('km')
+  .description('Knowledge Work context mode of this project: dev, knowledge or auto');
+
+kmCmd
+  .command('on')
+  .description('Use the knowledge context for this project')
+  .addHelpText('after', `
+Examples:
+  $ omc km on                                   Store the knowledge mode`)
+  .action(() => {
+    process.exit(kmCommand('on'));
+  });
+
+kmCmd
+  .command('off')
+  .description('Use the dev context for this project')
+  .addHelpText('after', `
+Examples:
+  $ omc km off                                  Store the dev mode`)
+  .action(() => {
+    process.exit(kmCommand('off'));
+  });
+
+kmCmd
+  .command('auto')
+  .description('Decide the context from each prompt and the project files')
+  .addHelpText('after', `
+Examples:
+  $ omc km auto                                 Store the auto mode`)
+  .action(() => {
+    process.exit(kmCommand('auto'));
+  });
+
+kmCmd
+  .command('status')
+  .description('Show the stored mode and whether OMC_KNOWLEDGE_MODE is on')
+  .addHelpText('after', `
+Examples:
+  $ omc km status                               Show the mode and the switch`)
+  .action(() => {
+    process.exit(kmCommand('status'));
+  });
+
+// Switches that wait for a decision (features/whats-new): list them, or record the answer.
+const whatsNewCmd = program
+  .command('whats-new')
+  .description('List switches that wait for your decision, or record on|off|later for one')
+  .option('--json', 'Output as JSON')
+  .addHelpText('after', `
+Examples:
+  $ omc whats-new                         List the switches that wait for a decision
+  $ omc whats-new --json                  Output the list as JSON
+  $ omc whats-new record OMC_JEV on       Write the switch to settings.json and stop asking`)
+  .action(async (_options, command) => {
+    const result = whatsNewList({ json: command.optsWithGlobals().json ?? false });
+    (result.exitCode === 0 ? console.log : console.error)(result.output);
+    process.exit(result.exitCode);
+  });
+
+whatsNewCmd
+  .command('record <id> <decision>')
+  .description('Record your answer for one switch: on (writes it to settings.json), off, or later')
+  .option('--force', 'With on: overwrite the value the switch already has in settings.json')
+  .action(async (id: string, decision: string, options: { force?: boolean }) => {
+    const result = whatsNewRecord({ id, decision, force: options.force === true });
+    (result.exitCode === 0 ? console.log : console.error)(result.output);
+    process.exit(result.exitCode);
+  });
+
+// Named Claude Code sessions driven from the shell (omc term run, init, info).
+registerTermCommand(program);
 
 // Headless AFK ralph launcher (factory AFK profile + declared verify commands).
 ralphCommand(program);
@@ -1572,39 +1980,51 @@ program
   .description('Render the opt-in mission board snapshot for the current workspace')
   .option('--json', 'Print raw mission-board JSON')
   .option('-s, --session <id>', 'Restrict the snapshot to a single session id')
+  .option('--serve', 'Serve the live mission board over HTTP (needs OMC_MISSION_BOARD_SERVE=1)')
+  .option('--port <port>', 'Port for --serve; 0 picks a free port', integerOption(0, 65535), 0)
+  .option('--host <host>', 'Address for --serve; a non-loopback address needs --token', '127.0.0.1')
+  .option('--token <token>', 'Token every --serve request must present (Bearer header or token query parameter)')
   .action(async (options) => {
-    const {
-      discoverTeamMissionBoardState,
-      listMissionBoardSessionIds,
-      mergeMissionBoardStates,
-      refreshMissionBoardState,
-      renderMissionBoard,
-    } = await import('../hud/mission-board.js');
-
-    const config = {
-      enabled: true,
-      maxMissions: 5,
-      maxAgentsPerMission: 8,
-      maxTimelineEvents: 8,
-      persistCompletedForMinutes: 20,
-    };
     const cwd = process.cwd();
+
+    if (options.serve) {
+      if (process.env.OMC_MISSION_BOARD_SERVE !== '1') {
+        console.error(chalk.red('Error: --serve needs OMC_MISSION_BOARD_SERVE=1'));
+        process.exitCode = 1;
+        return;
+      }
+      const { startMissionBoardServer } = await import('../hud/mission-board-serve.js');
+      try {
+        const board = await startMissionBoardServer(cwd, {
+          host: options.host,
+          port: options.port,
+          token: options.token,
+          session: options.session,
+          onError: (error) => console.error(chalk.yellow(`mission board: ${error instanceof Error ? error.message : String(error)}`)),
+        });
+        console.log(`Mission board: ${board.url}`);
+      } catch (error) {
+        console.error(chalk.red(`Error: ${error instanceof Error ? error.message : String(error)}`));
+        process.exitCode = 1;
+      }
+      return;
+    }
+
+    const { renderMissionBoard } = await import('../hud/mission-board.js');
+    const {
+      collectMissionBoardSnapshot,
+      listSnapshotSessionIds,
+      MISSION_BOARD_SNAPSHOT_CONFIG,
+    } = await import('../hud/mission-board-serve.js');
 
     // This command has no [CC] stdin, so session ids must come from persisted
     // snapshots. With none, discover teams in memory rather than using a
     // process-scoped session id that would create disposable state on every read.
-    const sessionIds = options.session
-      ? [options.session]
-      : listMissionBoardSessionIds(cwd).slice(0, 5);
+    const sessionIds = options.session ? [options.session] : listSnapshotSessionIds(cwd);
 
     let state;
     try {
-      state = sessionIds.length === 0
-        ? discoverTeamMissionBoardState(cwd, config)
-        : mergeMissionBoardStates(
-          sessionIds.map((sessionId) => refreshMissionBoardState(cwd, config, sessionId)),
-          config,
-        );
+      state = collectMissionBoardSnapshot(cwd, sessionIds);
     } catch (error) {
       console.error(chalk.red(`Error: ${error instanceof Error ? error.message : String(error)}`));
       process.exitCode = 1;
@@ -1616,25 +2036,36 @@ program
       return;
     }
 
-    const lines = renderMissionBoard(state, config);
+    const lines = renderMissionBoard(state, MISSION_BOARD_SNAPSHOT_CONFIG);
 
     console.log(lines.length > 0 ? lines.join('\n') : '(no active missions)');
   });
 
 program
   .command('tasks [words...]')
-  .description('Show the task lists of the agents of a session, or edit the main list: done|drop|start|rm <n|text>, append <text>, export [file], import [file] (opt-in: OMC_TASK_LIST=1)')
+  .description('Show the task lists of the agents of a session, or edit the main list: done|drop|start|rm <n|text>, append <text>, export [file], import [file], events tail|export|prune|serve (opt-in: OMC_TASK_LIST=1; the event journal: OMC_TASK_JOURNAL=1)')
   .option('-s, --session <id>', 'The session (default: CLAUDE_CODE_SESSION_ID, which the host sets in Bash)')
   .option('--agent <key>', 'Show the list of one agent only (main or an agent id); an edit refuses it')
   .option('--json', 'Print the lists as JSON')
+  .option('--since <n>', 'events tail and export: the checkpoint to read after (default 0)')
+  .option('--limit <n>', 'events tail: at most this many records per read (1 to 10000, default 1000)')
+  .option('--follow', 'events tail: keep printing new records every second')
+  .option('--exit-on-stdin-eof', 'events tail with --follow: stop when stdin closes')
+  .option('--port <n>', 'events serve: the loopback port (0 picks a free one, default 0)')
   .action(async (words: string[], options) => {
     const { tasksCommand } = await import('./commands/tasks.js');
     const result = await tasksCommand(words, {
       session: options.session,
       agent: options.agent,
       json: options.json ?? false,
+      since: options.since,
+      limit: options.limit,
+      follow: options.follow ?? false,
+      exitOnStdinEof: options.exitOnStdinEof ?? false,
+      port: options.port,
     });
-    console.log(result.stdout);
+    if (result.stdout !== '') console.log(result.stdout);
+    if (result.stderr) console.error(result.stderr);
     process.exitCode = result.code;
   });
 
@@ -1676,6 +2107,34 @@ program
  * Deep-interview generates PRD, ralph loop executes tasks,
  * auto-hardening phase, terminates after clean waves.
  */
+const crashCmd = program
+  .command('crash')
+  .description('Crash journal of hooks, the MCP server and the CLI (written with OMC_CRASH_LOG=1)');
+
+crashCmd
+  .command('list')
+  .description('Group recorded crashes by signature')
+  .option('--json', 'Output as JSON')
+  .action((options) => {
+    crashListCommand({ json: Boolean(options.json) });
+  });
+
+crashCmd
+  .command('report <signature>')
+  .description('Show the sanitized text of one crash; with --confirm, file a GitHub issue')
+  .option('--confirm <hash>', 'First 12 characters of the sha256 that the preview prints')
+  .action((signature: string, options) => {
+    process.exitCode = printCrashReport(crashReportCommand(signature, { confirm: options.confirm as string | undefined }));
+  });
+
+crashCmd
+  .command('show <signature>')
+  .description('Show every recorded row of one signature')
+  .option('--json', 'Output as JSON')
+  .action((signature: string, options) => {
+    process.exitCode = crashShowCommand(signature, { json: Boolean(options.json) });
+  });
+
 program
   .command('ralphthon')
   .description('Autonomous hackathon lifecycle: interview -> execute -> harden -> done')
@@ -1709,6 +2168,21 @@ program
   });
 
 /**
+ * Extragoal command - External review gate: a reviewer from another model family judges the branch diff
+ */
+program
+  .command('extragoal')
+  .description('External review gate for a finished branch (see omc extragoal help)')
+  .helpOption(false)
+  .allowUnknownOption(true)
+  .allowExcessArguments(true)
+  .argument('[args...]', 'extragoal subcommand arguments')
+  .addHelpText('after', `\n${EXTRAGOAL_HELP}`)
+  .action(async (args: string[]) => {
+    await extragoalCommand(args);
+  });
+
+/**
  * Alias retirement verifier — Issue #3711
  * Read-only eligibility check + generated closure inventory. Never deletes files.
  */
@@ -1737,14 +2211,37 @@ program
   });
 
 /**
+ * Mixture-of-agents presets of the provider proxy (claude-moa-<preset>)
+ */
+program
+  .command('moa')
+  .description('Mixture-of-agents presets of the provider proxy')
+  .helpOption(false)
+  .allowUnknownOption(true)
+  .allowExcessArguments(true)
+  .argument('[args...]', 'moa subcommand arguments')
+  .addHelpText('after', `\n${MOA_HELP}`)
+  .action((args: string[]) => {
+    moaCommand(args ?? []);
+  });
+
+/**
  * Graph command - Execute sealed graph descriptors (graph runtime v2)
  */
 program.addCommand(graphCommand());
 program.addCommand(checkpointCommand());
+program.addCommand(sandboxCommand());
 program.addCommand(lookoutCommand());
+program.addCommand(mcpFilterCommand());
 program.addCommand(intakeCommand());
+program.addCommand(rtkCheckCommand());
+program.addCommand(goalCommand());
 if (process.env.OMC_CRON === '1') program.addCommand(cronCommand());
 program.addCommand(factoryCommand());
+program.addCommand(webchatCommand());
+program.addCommand(watchCommand());
+program.addCommand(sshCommand());
+program.addCommand(acpCommand());
 if (plansCommandEnabled()) program.addCommand(plansCommand());
 
 /**
@@ -1776,6 +2273,10 @@ if (hookArg) {
   // CLI is also spawned as a child process from tests (e.g. cli-boot.test.ts),
   // and child processes inherit VITEST from the parent vitest worker, which
   // would cause the CLI to silently exit with no output.
+  // `omc acp` actions are async and reject with AcpError: a one-line report instead of a stack. Any other rejection stays fatal.
+  process.on('unhandledRejection', (error) => {
+    if (!reportAcpError(error)) throw error;
+  });
   try {
     program.parse();
   } catch (error) {

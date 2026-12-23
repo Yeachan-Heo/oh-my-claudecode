@@ -32,6 +32,7 @@ export interface UnifiedMcpRegistrySyncResult {
   serverNames: string[];
   claudeChanged: boolean;
   codexChanged: boolean;
+  unreadablePaths: string[];
 }
 
 export interface UnifiedMcpRegistryStatus {
@@ -449,21 +450,61 @@ export function applyRegistryToClaudeSettings(
   };
 }
 
+/** The fields the registry defines for a server. Any other field of a Claude MCP entry belongs to the user and survives a sync. */
+const REGISTRY_ENTRY_FIELDS: ReadonlySet<string> = new Set(['command', 'args', 'env', 'headers', 'url', 'type', 'timeout']);
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return !!value && typeof value === 'object' && !Array.isArray(value);
+}
+
+/** Drops retired team MCP runtime entries under any name, as normalization always did. */
+function withoutRetiredTeamMcpEntries(servers: Record<string, unknown>): Record<string, unknown> {
+  return Object.fromEntries(Object.entries(servers).filter(([, entry]) => !isRetiredTeamMcpEntry(entry)));
+}
+
+/**
+ * The Claude MCP entry for a registry server. An existing entry with the same command and url keeps
+ * the fields the registry does not define (cwd, oauth, headersHelper, ...), and the registry entry sets
+ * the fields it defines. Any other existing entry is replaced by the registry entry.
+ */
+function mergeRegistryEntryIntoClaudeEntry(existing: unknown, registryEntry: UnifiedMcpRegistryEntry): Record<string, unknown> {
+  const normalized = normalizeRegistryEntry(existing);
+  if (!isRecord(existing) || !normalized || normalized.command !== registryEntry.command || normalized.url !== registryEntry.url) {
+    return { ...registryEntry };
+  }
+
+  const unknownFields = Object.fromEntries(
+    Object.entries(existing).filter(([key]) => !REGISTRY_ENTRY_FIELDS.has(key)),
+  );
+  return { ...unknownFields, ...registryEntry };
+}
+
 function syncClaudeMcpConfig(
   existingClaudeConfig: Record<string, unknown>,
   registry: UnifiedMcpRegistry,
   managedServerNames: string[] = [],
-  legacySettingsServers: UnifiedMcpRegistry = {},
+  legacySettingsServers: Record<string, unknown> = {},
 ): { claudeConfig: Record<string, unknown>; changed: boolean } {
-  const existingServers = extractClaudeMcpRegistry(existingClaudeConfig);
-  const nextServers: UnifiedMcpRegistry = { ...legacySettingsServers, ...existingServers };
+  const rawExistingServers = existingClaudeConfig.mcpServers;
+  const existingServers: Record<string, unknown> = isRecord(rawExistingServers) ? rawExistingServers : {};
+  // An entry already in ~/.claude.json overrides a legacy settings copy of the same name.
+  const currentServers = {
+    ...withoutRetiredTeamMcpEntries(legacySettingsServers),
+    ...withoutRetiredTeamMcpEntries(existingServers),
+  };
+  const registryNames = new Set(Object.keys(registry));
+  const nextServers: Record<string, unknown> = {};
 
-  for (const managedName of managedServerNames) {
-    delete nextServers[managedName];
+  for (const [name, entry] of Object.entries(currentServers)) {
+    // Only a previously managed name that has left the registry is removed. A registry server is rewritten below.
+    if (managedServerNames.includes(name) && !registryNames.has(name)) {
+      continue;
+    }
+    nextServers[name] = entry;
   }
 
   for (const [name, entry] of Object.entries(registry)) {
-    nextServers[name] = entry;
+    nextServers[name] = mergeRegistryEntryIntoClaudeEntry(currentServers[name], entry);
   }
 
   const nextClaudeConfig = { ...existingClaudeConfig };
@@ -947,13 +988,13 @@ function parseTomlEnvTable(value: string): Record<string, string> | undefined {
 
   const env: Record<string, string> = {};
   const inner = trimmed.slice(1, -1);
-  const entryPattern = /((?:[A-Za-z0-9_-]+)|(?:"(?:\\.|[^"\\])*"))\s*=\s*"((?:\\.|[^"\\])*)"/g;
+  const entryPattern = /((?:[A-Za-z0-9_-]+)|(?:"(?:\\.|[^"\\])*"))\s*=\s*(?:"((?:\\.|[^"\\])*)"|'([^']*)')/g;
   let match: RegExpExecArray | null;
 
   while ((match = entryPattern.exec(inner)) !== null) {
     const key = parseTomlKey(match[1]);
     if (key) {
-      env[key] = unescapeTomlString(match[2]);
+      env[key] = match[2] !== undefined ? unescapeTomlString(match[2]) : match[3];
     }
   }
 
@@ -992,9 +1033,10 @@ function renderCodexServerBlock(name: string, entry: UnifiedMcpRegistryEntry): s
 }
 
 function stripManagedCodexBlock(content: string): string {
+  // Markers match only as whole lines, so marker text inside a value or a comment cannot start or end the block.
   const managedBlockPattern = new RegExp(
-    `${MANAGED_START.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}[\\s\\S]*?${MANAGED_END.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\n?`,
-    'g',
+    `^[ \\t]*${MANAGED_START.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}[ \\t\\r]*$[\\s\\S]*?^[ \\t]*${MANAGED_END.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}[ \\t\\r]*$\\n?`,
+    'gm',
   );
 
   return content.replace(managedBlockPattern, '').trimEnd();
@@ -1077,13 +1119,37 @@ function hasClosingTomlMultilineString(value: string, delimiter: TomlMultilineDe
   return false;
 }
 
+// Drops a trailing "# comment" that sits outside quotes; a "#" inside a string is kept.
+function stripTomlTrailingComment(value: string): string {
+  let quote: '"' | "'" | undefined;
+  for (let index = 0; index < value.length; index++) {
+    const char = value[index];
+    if (quote === '"') {
+      if (char === '\\') {
+        index++;
+      } else if (char === '"') {
+        quote = undefined;
+      }
+    } else if (quote === "'") {
+      if (char === "'") {
+        quote = undefined;
+      }
+    } else if (char === '"' || char === "'") {
+      quote = char;
+    } else if (char === '#') {
+      return value.slice(0, index).trimEnd();
+    }
+  }
+  return value;
+}
+
 function parseCodexMcpRegistryEntries(content: string): ParsedCodexMcpRegistry {
   const entries: UnifiedMcpRegistry = {};
   const typeFieldsPresent = new Set<string>();
   const lines = content.split(/\r?\n/);
   let currentName: string | null = null;
   let currentEntry: UnifiedMcpRegistryEntry = {};
-  let currentSection: 'server' | 'headers' | null = null;
+  let currentSection: 'server' | 'headers' | 'env' | null = null;
 
   const flushCurrent = () => {
     if (!currentName) return;
@@ -1106,17 +1172,20 @@ function parseCodexMcpRegistryEntries(content: string): ParsedCodexMcpRegistry {
     const tableKeys = parseTomlTableHeader(line);
     if (tableKeys) {
       const name = tableKeys[0] === 'mcp_servers' ? tableKeys[1] : undefined;
-      if (name && CODEX_MCP_SERVER_NAME_PATTERN.test(name) && tableKeys.length === 3 && tableKeys[2] === 'headers') {
+      if (name && CODEX_MCP_SERVER_NAME_PATTERN.test(name) && tableKeys.length === 3 && (tableKeys[2] === 'headers' || tableKeys[2] === 'env')) {
+        // A subtable may come before its server table, so keep the entry while the name stays the same.
         if (!currentName || currentName !== name) {
           flushCurrent();
           currentName = name;
           currentEntry = {};
         }
-        currentSection = 'headers';
+        currentSection = tableKeys[2] === 'env' ? 'env' : 'headers';
       } else if (name && CODEX_MCP_SERVER_NAME_PATTERN.test(name) && tableKeys.length === 2) {
-        flushCurrent();
-        currentName = name;
-        currentEntry = {};
+        if (currentName !== name) {
+          flushCurrent();
+          currentName = name;
+          currentEntry = {};
+        }
         currentSection = 'server';
       } else {
         flushCurrent();
@@ -1152,12 +1221,19 @@ function parseCodexMcpRegistryEntries(content: string): ParsedCodexMcpRegistry {
       while (lineIndex + 1 < lines.length && !hasClosingTomlMultilineString(value, multilineDelimiter)) {
         value += `\n${lines[++lineIndex]}`;
       }
+    } else if (!multilineDelimiter) {
+      value = stripTomlTrailingComment(value);
     }
 
     if (currentSection === 'headers') {
       const parsed = parseTomlQuotedString(value);
       if (parsed !== undefined) {
         currentEntry.headers = { ...(currentEntry.headers ?? {}), [key]: parsed };
+      }
+    } else if (currentSection === 'env') {
+      const parsed = parseTomlQuotedString(value);
+      if (parsed !== undefined) {
+        currentEntry.env = { ...(currentEntry.env ?? {}), [key]: parsed };
       }
     } else if (key === 'command') {
       const parsed = parseTomlQuotedString(value);
@@ -1197,11 +1273,21 @@ export function syncUnifiedMcpRegistryTargets(
   const registryPath = getUnifiedMcpRegistryPath();
   const claudeConfigPath = getClaudeMcpConfigPath();
   const codexConfigPath = getCodexConfigPath();
+  const existingRegistryPath = findExistingUnifiedMcpRegistryPath();
+  // A registry or Claude config that exists but is not valid JSON must stay untouched: read as {}, it would delete managed servers.
+  const registryReadable = !existingRegistryPath || isReadableJsonFile(existingRegistryPath);
+  const claudeConfigReadable = !existsSync(claudeConfigPath) || isReadableJsonFile(claudeConfigPath);
+  const claudeWritable = registryReadable && claudeConfigReadable;
+  const unreadablePaths = [
+    ...(!registryReadable && existingRegistryPath ? [existingRegistryPath] : []),
+    ...(claudeConfigReadable ? [] : [claudeConfigPath]),
+  ];
   const currentClaudeConfig = readJsonObject(claudeConfigPath);
   const currentClaudeServerNames = Object.keys(extractClaudeMcpRegistry(currentClaudeConfig));
   const managedServerState = readManagedServerState(claudeConfigPath, currentClaudeServerNames);
   const managedServerNames = getManagedServerNamesForClaudeConfig(managedServerState, claudeConfigPath);
-  const legacyClaudeRegistry = extractClaudeMcpRegistry(settings);
+  const rawLegacyServers = settings.mcpServers;
+  const legacyClaudeServers: Record<string, unknown> = isRecord(rawLegacyServers) ? rawLegacyServers : {};
   const claudeConfigForBootstrap = currentClaudeServerNames.length > 0
     ? currentClaudeConfig
     : settings;
@@ -1209,10 +1295,14 @@ export function syncUnifiedMcpRegistryTargets(
   const registry = registryState.registry;
   const serverNames = Object.keys(registry);
 
-  const cleanedSettings = applyRegistryToClaudeSettings(settings);
-  const claude = syncClaudeMcpConfig(currentClaudeConfig, registry, managedServerNames, legacyClaudeRegistry);
+  // Legacy settings.mcpServers leave settings.json only once they are merged into .claude.json.
+  const cleanedSettings = claudeWritable
+    ? applyRegistryToClaudeSettings(settings)
+    : { settings, changed: false };
+  const claude = syncClaudeMcpConfig(currentClaudeConfig, registry, managedServerNames, legacyClaudeServers);
 
-  if (claude.changed) {
+  const claudeNeedsWrite = claudeWritable && claude.changed;
+  if (claudeNeedsWrite) {
     ensureParentDir(claudeConfigPath);
     writeFileSync(claudeConfigPath, JSON.stringify(claude.claudeConfig, null, 2));
   }
@@ -1220,17 +1310,20 @@ export function syncUnifiedMcpRegistryTargets(
   let codexChanged = false;
   const currentCodexConfig = existsSync(codexConfigPath) ? readFileSync(codexConfigPath, 'utf-8') : '';
   const nextCodexConfig = syncCodexConfigToml(currentCodexConfig, registry);
-  if (nextCodexConfig.changed) {
+  if (registryReadable && nextCodexConfig.changed) {
     ensureParentDir(codexConfigPath);
     writeFileSync(codexConfigPath, nextCodexConfig.content);
     codexChanged = true;
   }
 
   if (
-    registryState.registryExists
-    || Object.keys(legacyClaudeRegistry).length > 0
-    || managedServerState.serverNames.length > 0
-    || managedServerNames.length > 0
+    claudeWritable
+    && (
+      registryState.registryExists
+      || Object.keys(legacyClaudeServers).length > 0
+      || managedServerState.serverNames.length > 0
+      || managedServerNames.length > 0
+    )
   ) {
     writeManagedServerState(managedServerState, claudeConfigPath, serverNames);
   }
@@ -1244,8 +1337,9 @@ export function syncUnifiedMcpRegistryTargets(
       registryExists: registryState.registryExists,
       bootstrappedFromClaude: registryState.bootstrappedFromClaude,
       serverNames,
-      claudeChanged: cleanedSettings.changed || claude.changed,
+      claudeChanged: cleanedSettings.changed || claudeNeedsWrite,
       codexChanged,
+      unreadablePaths,
     },
   };
 }
@@ -1265,12 +1359,27 @@ function readJsonObject(path: string): Record<string, unknown> {
   }
 }
 
+function isReadableJsonFile(path: string): boolean {
+  try {
+    JSON.parse(readFileSync(path, 'utf-8'));
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+// The same first-existing lookup that loadOrBootstrapRegistry uses, so sync and inspect read the same file.
+function findExistingUnifiedMcpRegistryPath(): string | undefined {
+  return getUnifiedMcpRegistryPathCandidates().find(candidate => existsSync(candidate));
+}
+
 export function inspectUnifiedMcpRegistrySync(): UnifiedMcpRegistryStatus {
-  const registryPath = getUnifiedMcpRegistryPath();
+  const existingRegistryPath = findExistingUnifiedMcpRegistryPath();
+  const registryPath = existingRegistryPath ?? getUnifiedMcpRegistryPath();
   const claudeConfigPath = getClaudeMcpConfigPath();
   const codexConfigPath = getCodexConfigPath();
 
-  if (!existsSync(registryPath)) {
+  if (!existingRegistryPath) {
     return {
       registryPath,
       claudeConfigPath,
@@ -1284,7 +1393,7 @@ export function inspectUnifiedMcpRegistrySync(): UnifiedMcpRegistryStatus {
     };
   }
 
-  const registry = loadRegistryFromDisk(registryPath);
+  const registry = loadRegistryFromDisk(existingRegistryPath);
   const serverNames = Object.keys(registry);
   const claudeSettings = readJsonObject(claudeConfigPath);
   const claudeEntries = extractClaudeMcpRegistry(claudeSettings);

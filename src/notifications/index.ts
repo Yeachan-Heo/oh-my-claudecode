@@ -33,11 +33,13 @@ export type {
   TemplateVariable,
 } from "./hook-config-types.js";
 
+export type { TelegramDocumentInput } from "./dispatcher.js";
 export {
   dispatchNotifications,
   sendDiscord,
   sendDiscordBot,
   sendTelegram,
+  sendTelegramDocument,
   sendSlack,
   sendSlackBot,
   sendWebhook,
@@ -92,6 +94,20 @@ export type {
   SlackSocketEnvelope,
 } from "./slack-socket.js";
 export { redactTokens } from "./redact.js";
+export { reescalateStale } from "./escalation.js";
+
+import { getClaudeConfigDir } from "../utils/config-dir.js";
+
+/**
+ * Session-start notice for switches that wait for a decision. The dependency-free helper under scripts/lib is loaded
+ * only when OMC_WHATS_NEW_NOTICE=1, so importing notifications never touches zod or the whats-new feature graph and
+ * enabling the switch works in plugin installs without node_modules.
+ */
+export async function whatsNewNotice(): Promise<string> {
+  if (process.env.OMC_WHATS_NEW_NOTICE !== "1") return "";
+  const { whatsNewNotice: readNotice } = await import("../../scripts/lib/whats-new-notice.mjs");
+  return readNotice(getClaudeConfigDir(), process.env);
+}
 
 import type {
   NotificationEvent,
@@ -102,9 +118,11 @@ import type {
 import {
   getNotificationConfig,
   isEventEnabled,
+  getEnabledPlatforms,
   getVerbosity,
   getTmuxTailLines,
   isEventAllowedByVerbosity,
+  isCompactionEventSwitchedOn,
   shouldIncludeTmuxTail,
 } from "./config.js";
 import { formatNotification } from "./formatter.js";
@@ -112,8 +130,17 @@ import { dispatchNotifications } from "./dispatcher.js";
 import { getCurrentTmuxSession } from "./tmux.js";
 import { getHookConfig, resolveEventTemplate } from "./hook-config.js";
 import { interpolateTemplate } from "./template-engine.js";
+import { redactReplyTokens } from "./redact.js";
 import { basename, join } from "path";
 import { getOmcRoot } from "../lib/worktree-paths.js";
+
+// Cuts text to at most length UTF-16 units. A cut between the two halves of a surrogate pair would leave a lone
+// surrogate, so the cut moves one unit back in that case.
+function cutReply(text: string, length: number): string {
+  if (text.length <= length) return text;
+  const last = text.charCodeAt(length - 1);
+  return last >= 0xd800 && last <= 0xdbff ? text.slice(0, length - 1) : text.slice(0, length);
+}
 
 /**
  * High-level notification function.
@@ -127,7 +154,12 @@ import { getOmcRoot } from "../lib/worktree-paths.js";
  */
 export async function notify(
   event: NotificationEvent,
-  data: Partial<NotificationPayload> & { sessionId: string; profileName?: string },
+  data: Partial<NotificationPayload> & {
+    sessionId: string;
+    profileName?: string;
+    /** Send only to these platforms (an empty list sends nothing); omitted sends to every configured platform. */
+    platforms?: NotificationPlatform[];
+  },
 ): Promise<DispatchResult | null> {
   // OMC_NOTIFY=0 suppresses all CCNotifier events (set by `omc --notify false`)
   if (process.env.OMC_NOTIFY === '0') {
@@ -147,8 +179,12 @@ export async function notify(
     const isExplicitAskUserQuestionEvent =
       event === "ask-user-question" &&
       config.events?.["ask-user-question"]?.enabled === true;
+    // Compaction notices are off by default; their switch (OMC_NOTIFY_COMPACTION=1 or an explicit event
+    // enable) is user intent, like ask-user-question, and no verbosity level turns them on.
+    const isSwitchedCompactEvent = isCompactionEventSwitchedOn(config, event);
     if (
       !isExplicitAskUserQuestionEvent &&
+      !isSwitchedCompactEvent &&
       !isEventAllowedByVerbosity(verbosity, event)
     ) {
       return null;
@@ -156,6 +192,15 @@ export async function notify(
 
     // Get tmux pane ID
     const { getCurrentTmuxPaneId } = await import("./tmux.js");
+
+    // Opt-in (OMC_NOTIFY_LAST_REPLY=1): the last reply is sent only at a verbosity that shows the pane tail; it then
+    // replaces the tail. Off, the payload and the message are the same as without the switch.
+    // Redact before cutting: redactedPrefix masks key shapes only with OMC_REDACT_KEY_SHAPES=1, but the token
+    // rules must always apply to text that leaves the machine.
+    const lastAssistantMessage =
+      process.env.OMC_NOTIFY_LAST_REPLY === "1" && shouldIncludeTmuxTail(verbosity) && data.lastAssistantMessage
+        ? cutReply(redactReplyTokens(data.lastAssistantMessage.trim()), 1500) || undefined
+        : undefined;
 
     // Build the full payload
     const payload: NotificationPayload = {
@@ -171,6 +216,7 @@ export async function notify(
         (data.projectPath ? basename(data.projectPath) : undefined),
       modesUsed: data.modesUsed,
       contextSummary: data.contextSummary,
+      lastAssistantMessage,
       durationMs: data.durationMs,
       agentsSpawned: data.agentsSpawned,
       agentsCompleted: data.agentsCompleted,
@@ -187,6 +233,7 @@ export async function notify(
       replyTarget: data.replyTarget ?? process.env.OPENCLAW_REPLY_TARGET ?? undefined,
       replyThread: data.replyThread ?? process.env.OPENCLAW_REPLY_THREAD ?? undefined,
       approval: data.approval,
+      compactTrigger: data.compactTrigger,
       cronOutput: data.cronOutput,
     };
 
@@ -194,6 +241,7 @@ export async function notify(
     if (
       shouldIncludeTmuxTail(verbosity) &&
       payload.tmuxPaneId &&
+      !payload.lastAssistantMessage &&
       (event === "session-idle" || event === "session-end")
     ) {
       try {
@@ -263,9 +311,16 @@ export async function notify(
       }
     }
 
-    // Dispatch to all enabled platforms
+    // Dispatch to the enabled platforms whose OMC_* switch is set for this session,
+    // narrowed to data.platforms when the caller names them (an empty list sends nothing)
+    const enabledPlatforms = getEnabledPlatforms(config, event);
+    const activePlatforms = new Set(
+      data.platforms === undefined
+        ? enabledPlatforms
+        : enabledPlatforms.filter((platform) => data.platforms!.includes(platform)),
+    );
     const result = await dispatchNotifications(
-      config, event, payload, platformMessages,
+      config, event, payload, platformMessages, activePlatforms,
     );
 
     // NEW: Register message IDs for reply correlation. A cron output takes no reply, so it never registers

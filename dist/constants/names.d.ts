@@ -19,6 +19,7 @@ export declare const TOOL_CATEGORIES: {
     readonly WIKI: "wiki";
     readonly TASK_LIST: "task-list";
     readonly AGENT_RESULT: "agent-result";
+    readonly REPO_MAP: "repo-map";
     readonly SQLITE: "sqlite";
     readonly MERMAID: "mermaid";
     readonly ARCHIVE: "archive";
@@ -30,6 +31,8 @@ export declare const TOOL_CATEGORIES: {
     readonly RESEARCH: "research";
     readonly SSH: "ssh";
     readonly IMAGE: "image";
+    readonly AGENT: "agent";
+    readonly ACP: "acp";
     readonly BINARY: "binary";
     readonly ARTIFACT: "artifact";
 };

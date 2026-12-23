@@ -3,14 +3,16 @@
 // compaction switch.
 import { describe, expect, it, beforeAll, afterAll } from 'vitest';
 import { spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
 import { createRequire } from 'node:module';
-import { makeTmp, writeProfile, PLACEHOLDER_KEY } from './_helpers.mjs';
+import { fakeKeyFile, makeTmp, writeProfile, PLACEHOLDER_KEY } from './_helpers.mjs';
 
 const require = createRequire(import.meta.url);
 const settings = require('../../../scripts/provider/lib/settings.cjs');
 const { loadProfile } = require('../../../scripts/provider/lib/profile.cjs');
+const { executorEnv } = require('../../../scripts/provider/lib/env.cjs');
+const guard = require('../../../scripts/provider/provider-bash-guard.cjs');
 
 const DAY_MS = 86400_000;
 
@@ -173,6 +175,142 @@ describe.skipIf(process.platform === 'win32')('provider settings', () => {
     expect('apiKeyHelper' in withKey).toBe(false);
   });
 
+  it('addProvider sets OMC_PROVIDER_AGENT_ROLES only when the account pool is on and some account lists roles', () => {
+    const dir = join(tmp.dir, 'agent-roles-flag');
+    mkdirSync(dir, { recursive: true });
+    const target = join(dir, 'worker-target');
+    writeFileSync(target, '#!/bin/sh\n', { mode: 0o755 });
+    const env = { PATH: '/fixture/bin', HOME: tmp.home, OMC_PROVIDER_SHIM_DIR: join(dir, 'shims') };
+    const account = (id, extra = {}) => ({ id, label: `${id} label`, type: 'api-key', key: { file: fakeKeyFile(join(dir, id)) }, ...extra });
+    const flagOf = (name, overrides) => {
+      const { env: profileEnv } = writeProfile(join(dir, name), { apiKey: undefined, ...overrides });
+      const { profile } = loadProfile(profileEnv);
+      return settings.addProvider({}, { profile, env, file: join(dir, 'copy.json'), target, guardPath: join(dir, 'guard') }).env.OMC_PROVIDER_AGENT_ROLES;
+    };
+    expect(flagOf('pool-roles', { accounts: [account('a1', { roles: ['executor'] })], accountPool: { enabled: true } })).toBe('1');
+    expect(flagOf('pool-no-roles', { accounts: [account('a1')], accountPool: { enabled: true } })).toBeUndefined();
+    expect(flagOf('no-pool-roles', { accounts: [account('a1', { roles: ['executor'] })] })).toBeUndefined();
+  });
+
+  it('addProvider pins the canonical task root of the session from the effective file-root override', () => {
+    const dir = join(tmp.dir, 'add-provider-pin');
+    const real = join(dir, 'real-wt');
+    const alias = join(dir, 'alias-wt');
+    const override = join(dir, 'real-override');
+    const overrideAlias = join(dir, 'alias-override');
+    mkdirSync(real, { recursive: true });
+    mkdirSync(override, { recursive: true });
+    symlinkSync(real, alias);
+    symlinkSync(override, overrideAlias);
+    writeFileSync(join(real, 'other.txt'), 'x');
+    writeFileSync(join(override, 'inside.txt'), 'x');
+    const target = join(dir, 'worker-target');
+    writeFileSync(target, '#!/bin/sh\n', { mode: 0o755 });
+    const { profile } = loadProfile(writeProfile(join(dir, 'profile'), { shimNames: [] }).env);
+    const env = { PATH: '/fixture/bin', HOME: tmp.home, OMC_PROVIDER_SHIM_DIR: join(dir, 'shims'), OMC_TEAM_WORKTREE_PATH: alias };
+    const out = settings.addProvider({ env: { OMC_PROVIDER_FILE_ROOT: overrideAlias } }, { profile, env, file: join(dir, 'copy.json'), target, guardPath: join(dir, 'guard'), executor: true });
+    expect(out.env.OMC_PROVIDER_FILE_ROOT).toBe(overrideAlias);
+    expect(out.env.OMC_PROVIDER_FILE_ROOT_REAL).toBe(realpathSync(override));
+    const effective = { ...env, ...out.env };
+    const readOutside = guard.guardResponse({ tool_name: 'Read', tool_input: { file_path: join(real, 'other.txt') } }, effective);
+    expect(readOutside?.hookSpecificOutput?.permissionDecision, 'the broader parent root does not allow a file outside the settings override').toBe('deny');
+    expect(readOutside.hookSpecificOutput.permissionDecisionReason).toMatch(/path outside the task directory/);
+    expect(guard.guardResponse({ tool_name: 'Read', tool_input: { file_path: join(override, 'inside.txt') } }, effective), 'a file inside the pinned override passes').toBe(null);
+  });
+  it('addProvider derives the pin from the filtered child environment, not an inherited provider override', () => {
+    const dir = join(tmp.dir, 'add-provider-filtered');
+    const repo = join(dir, 'repo');
+    const task = join(repo, 'task');
+    mkdirSync(task, { recursive: true });
+    writeFileSync(join(repo, 'other.txt'), 'x');
+    const target = join(dir, 'worker-target');
+    writeFileSync(target, '#!/bin/sh\n', { mode: 0o755 });
+    const { profile } = loadProfile(writeProfile(join(dir, 'profile'), { shimNames: [] }).env);
+    const env = { PATH: '/fixture/bin', HOME: tmp.home, OMC_PROVIDER_SHIM_DIR: join(dir, 'shims'), OMC_PROVIDER_FILE_ROOT: repo, OMC_TEAM_WORKTREE_PATH: task };
+    const out = settings.addProvider({}, { profile, env, file: join(dir, 'copy.json'), target, guardPath: join(dir, 'guard'), executor: true });
+    expect(out.env.OMC_PROVIDER_FILE_ROOT_REAL).toBe(realpathSync(task));
+    const childEnv = executorEnv(env, { profile, session: false });
+    expect(childEnv.OMC_PROVIDER_FILE_ROOT, 'the inherited provider override is filtered from the child').toBeUndefined();
+    const effective = { ...childEnv, ...out.env };
+    const readOutside = guard.guardResponse({ tool_name: 'Read', tool_input: { file_path: join(repo, 'other.txt') } }, effective);
+    expect(readOutside?.hookSpecificOutput?.permissionDecision, 'the broader inherited root does not allow an outside file').toBe('deny');
+    expect(readOutside.hookSpecificOutput.permissionDecisionReason).toMatch(/path outside the task directory/);
+  });
+  it('addProvider omits the pin when the task directory cannot be resolved and the guard still denies an outside path', () => {
+    const dir = join(tmp.dir, 'add-provider-unresolved');
+    mkdirSync(dir, { recursive: true });
+    const target = join(dir, 'worker-target');
+    writeFileSync(target, '#!/bin/sh\n', { mode: 0o755 });
+    const outside = join(dir, 'outside.txt');
+    writeFileSync(outside, 'x');
+    const { profile } = loadProfile(writeProfile(join(dir, 'profile'), { shimNames: [] }).env);
+    const missingRoot = join(dir, 'missing-wt');
+    const env = { PATH: '/fixture/bin', HOME: tmp.home, OMC_PROVIDER_SHIM_DIR: join(dir, 'shims'), OMC_TEAM_WORKTREE_PATH: missingRoot };
+    const out = settings.addProvider({ env: { OMC_PROVIDER_FILE_ROOT_REAL: '/stale/pin' } }, { profile, env, file: join(dir, 'copy.json'), target, guardPath: join(dir, 'guard'), executor: true });
+    expect('OMC_PROVIDER_FILE_ROOT_REAL' in out.env, 'a stale pin is removed when the root cannot be resolved').toBe(false);
+    const effective = { ...env, ...out.env };
+    const r = guard.guardResponse({ tool_name: 'Read', tool_input: { file_path: outside } }, effective);
+    expect(r?.hookSpecificOutput?.permissionDecision, 'the guard keeps the configured root as the boundary').toBe('deny');
+    expect(r?.hookSpecificOutput?.permissionDecisionReason).toMatch(/path outside the task directory/);
+  });
+  it('an account copy written again from another install of the package keeps one guard hook', () => {
+    const dir = join(tmp.dir, 'guard-once');
+    mkdirSync(dir, { recursive: true });
+    const { profile } = loadProfile(writeProfile(join(dir, 'profile'), { shimNames: [] }).env);
+    const opts = { profile, baseUrl: 'http://127.0.0.1:41007', port: 41007, token: 'fixture-token', accountsDir: join(dir, 'accounts'), proxyDir: join(dir, 'proxy') };
+    const once = settings.addAccountsSession({}, { ...opts, guardPath: join(dir, 'old', 'provider-bash-guard.cjs') });
+    const again = settings.addAccountsSession(once, { ...opts, guardPath: join(dir, 'new', 'provider-bash-guard.cjs') });
+    expect(again.hooks.PreToolUse.filter((entry) => JSON.stringify(entry).includes('provider-bash-guard.cjs'))).toHaveLength(1);
+  });
+
+  it('an account copy keeps the header lines of the user; the token header is one line of the block, and disable removes only that line', () => {
+    const dir = join(tmp.dir, 'headers');
+    mkdirSync(dir, { recursive: true });
+    const { profile } = loadProfile(writeProfile(join(dir, 'profile'), { shimNames: [] }).env);
+    const opts = { profile, baseUrl: 'http://127.0.0.1:41007', port: 41007, token: 'fixture-token', accountsDir: join(dir, 'accounts'), proxyDir: join(dir, 'proxy'), guardPath: join(dir, 'guard.cjs') };
+    const userHeaders = 'anthropic-beta: x';
+    const once = settings.addAccountsSession({ env: { ANTHROPIC_CUSTOM_HEADERS: userHeaders } }, opts);
+    expect(once.env.ANTHROPIC_CUSTOM_HEADERS).toBe(`${userHeaders}\nx-omc-accounts-token: fixture-token`);
+    const again = settings.addAccountsSession(once, opts);
+    expect(again.env.ANTHROPIC_CUSTOM_HEADERS).toBe(once.env.ANTHROPIC_CUSTOM_HEADERS);
+    expect(settings.removeAccountsSession(again).env.ANTHROPIC_CUSTOM_HEADERS).toBe(userHeaders);
+    expect(settings.removeAccountsSession(settings.addAccountsSession({}, opts)).env).toEqual({});
+  });
+
+  it('enable over a user ANTHROPIC_BASE_URL keeps the user value in the marker; a re-enable keeps it, and disable puts it back', () => {
+    const dir = join(tmp.dir, 'base-url-restore');
+    mkdirSync(dir, { recursive: true });
+    const { profile } = loadProfile(writeProfile(join(dir, 'profile'), { shimNames: [] }).env);
+    const userUrl = 'https://user-gateway.example/v1';
+    const opts = { profile, baseUrl: 'http://127.0.0.1:41007', port: 41007, token: 'fixture-token', accountsDir: join(dir, 'accounts'), proxyDir: join(dir, 'proxy'), guardPath: join(dir, 'guard.cjs') };
+    const user = { env: { ANTHROPIC_BASE_URL: userUrl, KEEP: '1' } };
+    expect(settings.replacesUserBaseUrl(user, opts.baseUrl)).toBe(true);
+    const once = settings.addAccountsSession(user, opts);
+    expect(once.env.ANTHROPIC_BASE_URL).toBe(opts.baseUrl);
+    expect(once.env.OMC_ACCOUNTS_USER_BASE_URL).toBe(userUrl);
+    // the gateway address of the copy is not a user value: a re-enable on another port keeps the first user value
+    expect(settings.replacesUserBaseUrl(once, 'http://127.0.0.1:41008')).toBe(false);
+    const again = settings.addAccountsSession(once, { ...opts, baseUrl: 'http://127.0.0.1:41008', port: 41008 });
+    expect(again.env.OMC_ACCOUNTS_USER_BASE_URL).toBe(userUrl);
+    expect(again.env.ANTHROPIC_BASE_URL).toBe('http://127.0.0.1:41008');
+    expect(settings.removeAccountsSession(again).env).toEqual({ ANTHROPIC_BASE_URL: userUrl, KEEP: '1' });
+  });
+
+  it('enable without a user ANTHROPIC_BASE_URL, then disable: no ANTHROPIC_BASE_URL and no marker stay; a value equal to the gateway address is no user value', () => {
+    const dir = join(tmp.dir, 'base-url-none');
+    mkdirSync(dir, { recursive: true });
+    const { profile } = loadProfile(writeProfile(join(dir, 'profile'), { shimNames: [] }).env);
+    const baseUrl = 'http://127.0.0.1:41007';
+    const opts = { profile, baseUrl, port: 41007, token: 'fixture-token', accountsDir: join(dir, 'accounts'), proxyDir: join(dir, 'proxy'), guardPath: join(dir, 'guard.cjs') };
+    expect(settings.replacesUserBaseUrl({}, baseUrl)).toBe(false);
+    expect(settings.replacesUserBaseUrl({ env: { ANTHROPIC_BASE_URL: baseUrl } }, baseUrl)).toBe(false);
+    const session = settings.addAccountsSession({ env: { KEEP: '1' } }, opts);
+    expect('OMC_ACCOUNTS_USER_BASE_URL' in session.env).toBe(false);
+    const same = settings.addAccountsSession({ env: { ANTHROPIC_BASE_URL: baseUrl } }, opts);
+    expect('OMC_ACCOUNTS_USER_BASE_URL' in same.env).toBe(false);
+    expect(settings.removeAccountsSession(session).env).toEqual({ KEEP: '1' });
+    expect(settings.removeAccountsSession(same).env).toEqual({});
+  });
   it('(13) jevWithoutCompaction: compaction:active becomes off; bare compaction becomes off; a missing entry is appended; off and empty stay; the rest keeps its order', () => {
     const cases = [
       ['all:active,compaction:active,tool-gate:off,intent:off,panel:off,slop-warning:off,task-size:shadow,session-routing:active', 'all:active,compaction:off,tool-gate:off,intent:off,panel:off,slop-warning:off,task-size:shadow,session-routing:active'],
@@ -185,6 +323,10 @@ describe.skipIf(process.platform === 'win32')('provider settings', () => {
     for (const [input, expected] of cases) {
       expect(settings.jevWithoutCompaction(input), input).toBe(expected);
     }
+    // OFF in any case is the master switch only with OMC_JEV_SESSION_STRICT=1: then it stays as it is; released it is a named entry.
+    expect(settings.jevWithoutCompaction('OFF', true), 'OFF strict').toBe('OFF');
+    expect(settings.jevWithoutCompaction('Off', true), 'Off strict').toBe('Off');
+    expect(settings.jevWithoutCompaction('OFF'), 'OFF released').toBe('OFF,compaction:off');
   });
 
   it('(22b) workerArgs: appends the git rule to an existing --append-system-prompt (both forms), adds its own when absent, drops --dangerously-skip-permissions, leaves arguments after -- untouched', () => {
@@ -210,6 +352,7 @@ describe.skipIf(process.platform === 'win32')('provider settings', () => {
     const parsed = JSON.parse(settings.guardEnv(profile));
     expect(parsed.blockedCommands).toContain('provider-worker');
     expect(parsed.blockedCommands).toContain('provider-slot-hold');
+    expect(parsed.blockedCommands).toContain('provider-local-service');
     expect(parsed.allowedCommands).toEqual(['provider-advisor']);
   });
 
@@ -300,5 +443,104 @@ describe.skipIf(process.platform === 'win32')('provider settings', () => {
     expect(settings.managedSettingsFile({})).toBe(documented);
     expect(settings.managedSettingsFile({ OMC_PROVIDER_MANAGED_SETTINGS_FILE: '/fixture/managed.json' })).toBe('/fixture/managed.json');
     expect(settings.managedSettingsFile({ OMC_PROVIDER_MANAGED_SETTINGS_FILE: '  ' })).toBe(documented); // a blank override is no override
+  });
+  it('managedSettingsFiles: the base file, then every *.json file of the sibling managed-settings.d directory in name order; hidden files and other names are not host files; a missing directory holds none', () => {
+    const dir = join(tmp.dir, 'managed-drop-ins');
+    const dropIns = join(dir, 'managed-settings.d');
+    mkdirSync(dropIns, { recursive: true });
+    writeFileSync(join(dropIns, '10-team.json'), '{}');
+    writeFileSync(join(dropIns, '00-security.json'), '{}');
+    writeFileSync(join(dropIns, '.hidden.json'), '{}');
+    writeFileSync(join(dropIns, 'notes.txt'), 'not a settings file');
+    const base = join(dir, 'managed-settings.json');
+    expect(settings.managedSettingsFiles({ OMC_PROVIDER_MANAGED_SETTINGS_FILE: base })).toEqual([
+      base,
+      join(dropIns, '00-security.json'),
+      join(dropIns, '10-team.json'),
+    ]);
+    const alone = join(tmp.dir, 'managed-none', 'managed-settings.json');
+    expect(settings.managedSettingsFiles({ OMC_PROVIDER_MANAGED_SETTINGS_FILE: alone })).toEqual([alone]);
+  });
+});
+
+describe('organization policy sources', () => {
+  let tmp;
+  beforeAll(() => {
+    tmp = makeTmp('org-policy-');
+  });
+  afterAll(() => {
+    tmp.cleanup();
+  });
+
+  it('orgPolicyPaths: on macOS the device plist, then the plist of the user, come last; a user name that cannot form the path gives null; other platforms list no plist', () => {
+    const config = join(tmp.dir, 'plists', 'config');
+    const env = { OMC_PROVIDER_MANAGED_SETTINGS_FILE: join(tmp.dir, 'plists', 'managed-settings.json') };
+    const device = '/Library/Managed Preferences/com.anthropic.claudecode.plist';
+    expect(settings.orgPolicyPaths(config, env, 'darwin', 'j.kowalski').slice(-2)).toEqual([device, '/Library/Managed Preferences/j.kowalski/com.anthropic.claudecode.plist']);
+    expect(settings.orgPolicyPaths(config, env, 'darwin', 'alice').slice(-2)).toEqual([device, '/Library/Managed Preferences/alice/com.anthropic.claudecode.plist']);
+    for (const name of ['', '.', '..', '../x', 'a/b', 'a\\b', 'a\0b', undefined]) {
+      expect(settings.orgPolicyPaths(config, env, 'darwin', name), String(name)).toBeNull();
+    }
+    for (const platform of ['linux', 'win32']) {
+      expect(settings.orgPolicyPaths(config, env, platform, 'alice').some((p) => p.includes('com.anthropic.claudecode.plist')), platform).toBe(false);
+    }
+  });
+  it('orgPolicyPaths: the documented system file stays a source beside OMC_PROVIDER_MANAGED_SETTINGS_FILE, and the override adds one', () => {
+    const override = join(tmp.dir, 'fixture', 'managed.json');
+    const paths = settings.orgPolicyPaths(join(tmp.dir, 'none'), { OMC_PROVIDER_MANAGED_SETTINGS_FILE: override }, 'linux');
+    expect(paths).toEqual(expect.arrayContaining(['/etc/claude-code/managed-settings.json', override]));
+  });
+
+  // The kernel release of a Linux host that is not WSL, injected into the checks that must not see a WSL host.
+  const LINUX_KERNEL = 'Linux version 6.12.0 (test kernel)';
+
+  it('orgPolicyPresent: a source that exists makes the answer true, whatever it holds; each source counts on its own; an empty drop-in directory and other entries of the state directory do not', () => {
+    const root = join(tmp.dir, 'each');
+    const config = join(root, 'config');
+    const env = { OMC_PROVIDER_MANAGED_SETTINGS_FILE: join(root, 'managed-settings.json') };
+    expect(settings.orgPolicyPresent(config, env, 'linux', LINUX_KERNEL)).toBe(false);
+    for (const file of [
+      join(root, 'managed-settings.json'),
+      join(root, 'managed-settings.d', '10-team.json'),
+      join(config, 'remote-settings.json'),
+      join(config, 'state', 'hybrid-settings-staging.json'),
+    ]) {
+      mkdirSync(dirname(file), { recursive: true });
+      writeFileSync(file, '{}');
+      expect(settings.orgPolicyPresent(config, env, 'linux', LINUX_KERNEL), file).toBe(true);
+      rmSync(file);
+      expect(settings.orgPolicyPresent(config, env, 'linux', LINUX_KERNEL), file).toBe(false);
+    }
+    mkdirSync(join(config, 'state'), { recursive: true });
+    writeFileSync(join(config, 'state', 'hybrid-settings.txt'), '{}');
+    writeFileSync(join(config, 'state', 'other.json'), '{}');
+    writeFileSync(join(root, 'managed-settings.d', 'notes.txt'), 'x');
+    expect(settings.orgPolicyPresent(config, env, 'linux', LINUX_KERNEL)).toBe(false);
+  });
+
+  it('orgPolicyPresent: a check that cannot be made counts as a source, and so does every Windows host', () => {
+    const root = join(tmp.dir, 'unchecked');
+    mkdirSync(root, { recursive: true });
+    writeFileSync(join(root, 'managed-settings.d'), 'not a directory');
+    const env = { OMC_PROVIDER_MANAGED_SETTINGS_FILE: join(root, 'managed-settings.json') };
+    expect(settings.orgPolicyPresent(join(root, 'config'), env, 'linux', LINUX_KERNEL)).toBe(true);
+    const clean = { OMC_PROVIDER_MANAGED_SETTINGS_FILE: join(tmp.dir, 'clean', 'managed-settings.json') };
+    expect(settings.orgPolicyPresent('bad\0config', clean, 'linux', LINUX_KERNEL)).toBe(true);
+    expect(settings.orgPolicyPresent(join(root, 'config'), clean, 'win32')).toBe(true);
+  });
+
+  it('orgPolicyPresent: a WSL host counts as a Windows host whatever it holds; WSL is WSLENV set or Microsoft in the kernel release', () => {
+    const config = join(tmp.dir, 'wsl', 'config');
+    const env = { OMC_PROVIDER_MANAGED_SETTINGS_FILE: join(tmp.dir, 'wsl', 'managed-settings.json') };
+    expect(settings.orgPolicyPresent(config, { ...env, WSLENV: 'WT_SESSION' }, 'linux', LINUX_KERNEL)).toBe(true);
+    expect(settings.orgPolicyPresent(config, env, 'linux', 'Linux version 5.15.167.4-microsoft-standard-WSL2')).toBe(true);
+    expect(settings.orgPolicyPresent(config, env, 'linux', LINUX_KERNEL)).toBe(false);
+  });
+
+  it('orgPolicyPresent: a non-empty CLAUDE_CODE_MANAGED_SETTINGS_PATH names a policy folder, which counts; a blank one does not', () => {
+    const config = join(tmp.dir, 'folder', 'config');
+    const env = { OMC_PROVIDER_MANAGED_SETTINGS_FILE: join(tmp.dir, 'folder', 'managed-settings.json') };
+    expect(settings.orgPolicyPresent(config, { ...env, CLAUDE_CODE_MANAGED_SETTINGS_PATH: join(tmp.dir, 'elsewhere') }, 'linux', LINUX_KERNEL)).toBe(true);
+    expect(settings.orgPolicyPresent(config, { ...env, CLAUDE_CODE_MANAGED_SETTINGS_PATH: '  ' }, 'linux', LINUX_KERNEL)).toBe(false);
   });
 });

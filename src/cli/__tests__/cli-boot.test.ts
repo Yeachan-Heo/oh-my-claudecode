@@ -128,6 +128,20 @@ describe('CLI command visibility', () => {
       expect(help).not.toMatch(new RegExp(`^  ${name}(\\s|$)`, 'm'));
     }
   });
+
+  it('registers the escalate and moa commands on the top-level program, so their subcommands and --json reach them', async () => {
+    vi.stubEnv('OMC_CLI_SKIP_PARSE', '1');
+    vi.resetModules();
+    const { buildProgram } = await import('../index.js');
+    const program = buildProgram();
+    vi.unstubAllEnvs();
+
+    const top = program.commands.map((command) => command.name());
+    expect(top).toContain('escalate');
+    expect(top).toContain('moa');
+    const escalate = program.commands.find((command) => command.name() === 'escalate');
+    expect(escalate?.commands.map((command) => command.name())).toEqual(expect.arrayContaining(['ack', 'list', 'stale', 'close']));
+  });
 });
 
 describe('CLI launch flags', () => {

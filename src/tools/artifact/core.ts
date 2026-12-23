@@ -70,6 +70,14 @@ const manifestSchema = z
 export type ArtifactBinding = z.infer<typeof bindingSchema>;
 export type ArtifactCron = z.infer<typeof cronSchema>;
 
+/**
+ * The pathname a cron path names, as a request to it carries it: the query and the fragment are not part of the path a
+ * cron guard compares. The path is read after a fixed origin, so `//tasks` stays a path and `/a/../tasks` resolves.
+ */
+export function cronPathname(path: string): string {
+  return new URL(`http://cron${path}`).pathname;
+}
+
 /** What an artifact deploys, from its artifact.json. Without one, every file is a public static file. */
 export interface ArtifactManifest {
   /** The folder served as the public files, relative to the published folder. */
@@ -142,7 +150,7 @@ const MAX_FILE_BYTES = 25 * 1024 * 1024;
 const MAX_TOTAL_BYTES = 100 * 1024 * 1024;
 
 /** Names of files that hold secrets by convention. They are refused wherever they sit in the folder. */
-const SECRET_NAME = /^(\.env(\..+)?|\.npmrc|id_(rsa|ed25519|ecdsa).*|.*\.pem)$/;
+const SECRET_NAME = /^(\.env(\..+)?|\.npmrc|id_(rsa|ed25519|ecdsa).*|.*\.pem)$/i;
 
 /** Folders of version history, tool state and keys. They are refused wherever they sit in the folder. */
 const REFUSED_FOLDER = new Set(['.git', '.omc', '.ssh']);
@@ -171,7 +179,7 @@ export function collectArtifactFiles(root: string): ArtifactFile[] {
       const full = join(dir, entry.name);
       if (entry.isSymbolicLink()) throw new Error(`${path} is a symbolic link; symbolic links are not published.`);
       if (entry.isDirectory()) {
-        if (REFUSED_FOLDER.has(entry.name)) throw new Error(`${path} is a ${entry.name} folder and is not published.`);
+        if (REFUSED_FOLDER.has(entry.name.toLowerCase())) throw new Error(`${path} is a ${entry.name} folder and is not published.`);
         walk(full, path);
         continue;
       }

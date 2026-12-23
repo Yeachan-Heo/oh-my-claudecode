@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { dirname, join } from 'path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -7,8 +7,6 @@ vi.unmock('child_process');
 vi.unmock('node:child_process');
 
 import { execFileSync } from 'child_process';
-// @ts-expect-error Local hook helper is a JS module loaded directly by the tests.
-import { evaluateAgentHeavyPreflight } from '../../scripts/lib/pre-tool-enforcer-preflight.mjs';
 import * as L from '../../scripts/lib/jev-task-list.mjs';
 import { clearWorktreeCache, getOmcRoot } from '../lib/worktree-paths.js';
 
@@ -52,7 +50,6 @@ function runPreToolEnforcerWithEnv(
       OMC_QUIET: '',
       // Reset Bedrock/routing env vars so tests are isolated from the host environment.
       // Tests that exercise Bedrock model-routing behaviour set these explicitly via `env`.
-      OMC_AGENT_PREFLIGHT_CONTEXT_THRESHOLD: '',
       // Read budget (issue #4054): reset so a host-exported off switch or
       // threshold cannot mask the gate these tests assert on.
       OMC_READ_BUDGET: '',
@@ -1218,56 +1215,52 @@ describe('pre-tool-enforcer fallback gating (issue #970)', () => {
     }
   });
 
-  it('blocks agent-heavy Task preflight when transcript context budget is exhausted', () => {
+  it('does not block a Task spawn when the transcript reports a high context window', () => {
     const transcriptPath = join(tempDir, 'transcript.jsonl');
-    writeTranscriptWithContext(transcriptPath, 1000, 800); // 80%
+    writeTranscriptWithContext(transcriptPath, 1000, 900); // 90%
 
-    const output = evaluateAgentHeavyPreflight({
-      toolName: 'Task',
-      transcriptPath,
-    });
-
-    expect(output?.decision).toBe('block');
-    expect(String(output?.reason)).toContain('Preflight context guard');
-    expect(String(output?.reason)).toContain('Safe recovery');
-  });
-
-  it('falls back to the default preflight threshold when the env value is invalid', () => {
-    const transcriptPath = join(tempDir, 'transcript.jsonl');
-    writeTranscriptWithContext(transcriptPath, 1000, 800); // 80%
-
-    for (const threshold of ['abc', '95abc', '0', '101']) {
-      const output = evaluateAgentHeavyPreflight({
-        toolName: 'Task',
-        transcriptPath,
-        env: {
-          ...process.env,
-          OMC_AGENT_PREFLIGHT_CONTEXT_THRESHOLD: threshold,
-        },
-      });
-
-      expect(output?.decision).toBe('block');
-      expect(String(output?.reason)).toContain('threshold: 72%');
-    }
-  });
-
-  it('preserves a valid preflight threshold env value', () => {
-    const transcriptPath = join(tempDir, 'transcript.jsonl');
-    writeTranscriptWithContext(transcriptPath, 1000, 800); // 80%
-
-    const output = evaluateAgentHeavyPreflight({
-      toolName: 'Task',
-      transcriptPath,
-      env: {
-        ...process.env,
-        OMC_AGENT_PREFLIGHT_CONTEXT_THRESHOLD: '85',
+    const output = runPreToolEnforcer({
+      tool_name: 'Task',
+      toolInput: {
+        subagent_type: 'oh-my-claudecode:executor',
+        description: 'Implement feature',
+        prompt: 'Add a small helper.',
       },
+      cwd: tempDir,
+      transcript_path: transcriptPath,
+      session_id: 'session-a2-task-context',
     });
 
-    expect(output).toBeNull();
+    expect(output.decision).toBeUndefined();
+    expect(output.continue).toBe(true);
+    expect((output.hookSpecificOutput as Record<string, unknown> | undefined)?.permissionDecision).toBeUndefined();
   });
 
-  it('allows non-agent-heavy tools even when transcript context is high', () => {
+  it('ignores OMC_AGENT_PREFLIGHT_CONTEXT_THRESHOLD after the preflight gate removal', () => {
+    const transcriptPath = join(tempDir, 'transcript.jsonl');
+    writeTranscriptWithContext(transcriptPath, 1000, 900); // 90%
+
+    const output = runPreToolEnforcerWithEnv(
+      {
+        tool_name: 'Task',
+        toolInput: {
+          subagent_type: 'oh-my-claudecode:executor',
+          description: 'Implement feature',
+          prompt: 'Add a small helper.',
+        },
+        cwd: tempDir,
+        transcript_path: transcriptPath,
+        session_id: 'session-retired-preflight-env',
+      },
+      { OMC_AGENT_PREFLIGHT_CONTEXT_THRESHOLD: '10' },
+    );
+
+    expect(output.decision).toBeUndefined();
+    expect(output.continue).toBe(true);
+    expect((output.hookSpecificOutput as Record<string, unknown> | undefined)?.permissionDecision).toBeUndefined();
+  });
+
+  it('allows a Read when transcript context is high', () => {
     const transcriptPath = join(tempDir, 'transcript.jsonl');
     writeTranscriptWithContext(transcriptPath, 1000, 900); // 90%
 
@@ -3495,4 +3488,42 @@ describe('pre-tool-enforcer task list status prefix', () => {
 
     expect(advisoryOf(output)).toBe('');
   });
+});
+
+// A Skill call writes skill-active-state.json only for a skill with protection, and the Stop hook blocks only on that file.
+// The retired-name stubs keep no state, so their calls must write nothing.
+describe('pre-tool-enforcer Skill activation for the retired-name stubs', () => {
+  function stateFilesUnder(dir: string): string[] {
+    return readdirSync(dir, { recursive: true, encoding: 'utf-8' }).filter((entry) => entry.endsWith('skill-active-state.json'));
+  }
+
+  // Each activation makes a git repository in the temporary directory; afterEach removes them.
+  const stubProjects: string[] = [];
+  afterEach(() => {
+    for (const dir of stubProjects.splice(0)) rmSync(dir, { recursive: true, force: true });
+  });
+
+  function activateSkill(skill: string): string {
+    const project = makeGitTemp('pte-skill-stub-');
+    stubProjects.push(project);
+    runPreToolEnforcer({
+      hook_event_name: 'PreToolUse',
+      tool_name: 'Skill',
+      tool_input: { skill },
+      session_id: 'pte-skill-stub',
+      cwd: project,
+    });
+    return project;
+  }
+
+  it('control: a skill with medium protection writes the active state the Stop hook reads', () => {
+    expect(stateFilesUnder(activateSkill('oh-my-claudecode:plan'))).not.toEqual([]);
+  });
+
+  it.each(['ultrawork', 'ultraqa', 'sciomc', 'writer-memory', 'ccg', 'deep-dive', 'learner', 'mcp-setup', 'merge-readiness', 'omc-reference', 'omc-teams'])(
+    'the %s stub writes no active state',
+    (name) => {
+      expect(stateFilesUnder(activateSkill(`oh-my-claudecode:${name}`))).toEqual([]);
+    },
+  );
 });

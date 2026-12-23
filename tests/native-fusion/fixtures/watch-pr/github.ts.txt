@@ -1,0 +1,41 @@
+export class WatcherQueryError extends Error {
+  readonly failure: T.QueryFailure;
+  constructor(failure: T.QueryFailure) {
+    super(failure.detail);
+    this.name = "WatcherQueryError";
+    this.failure = failure;
+  }
+}
+
+export class ChecksUnavailable extends WatcherQueryError {
+  constructor(detail: string) {
+    super({ kind: "checks-unavailable", retryable: true, detail });
+    this.name = "ChecksUnavailable";
+  }
+}
+
+const firstLine = (value: string): string =>
+  value.trim().split(/\r?\n/, 1)[0]?.slice(0, 240) ?? "";
+
+export async function resolveChecks(
+  reader: T.GitHubReader,
+  context: T.PrContext
+): Promise<T.CheckRead> {
+  const fast = await reader.checksFastPath(context);
+  const direct = fast.kind === "checks" ? nonEmpty(fast.checks) : null;
+  if (direct !== null) return { source: "gh-pr-checks", checks: direct };
+  const checks: T.Check[] = [];
+  let after: string | null = null;
+  do {
+    const page = await reader.checkRollupPage(context, after);
+    checks.push(...page.checks);
+    after = page.endCursor;
+  } while (after !== null);
+  const fallback = nonEmpty(checks);
+  if (fallback !== null) return { source: "graphql-rollup", checks: fallback };
+  const suffix =
+    fast.kind === "unusable"
+      ? `fast path exit=${fast.exitCode}; GraphQL rollup was empty${firstLine(fast.stderr) ? `; ${firstLine(fast.stderr)}` : ""}`
+      : "fast path and GraphQL rollup were empty";
+  throw new ChecksUnavailable(`could not read PR checks: ${suffix}`);
+}
