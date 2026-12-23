@@ -1,13 +1,17 @@
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { afterEach, describe, expect, it } from "vitest";
 
 // The real stdio server, run through tsx: the test sees what the server does at startup and on a tool call.
 const SERVER = fileURLToPath(new URL("../mcp/standalone-server.ts", import.meta.url));
+// The server starts in a temporary directory, where a bare `tsx` does not resolve: the loader is an absolute URL from the repo.
+const REPO_ROOT = fileURLToPath(new URL("../..", import.meta.url));
+const TSX_LOADER = pathToFileURL(createRequire(join(REPO_ROOT, "package.json")).resolve("tsx/esm")).href;
 const REQUEST_TIMEOUT_MS = 60_000;
 const TEST_TIMEOUT_MS = 150_000;
 
@@ -27,7 +31,7 @@ const directories: string[] = [];
 const servers: Server[] = [];
 
 function startServer(env: NodeJS.ProcessEnv, cwd: string): Server {
-  const child: ChildProcessWithoutNullStreams = spawn(process.execPath, ["--import", "tsx", SERVER], {
+  const child: ChildProcessWithoutNullStreams = spawn(process.execPath, ["--import", TSX_LOADER, SERVER], {
     cwd,
     env,
     stdio: "pipe",
