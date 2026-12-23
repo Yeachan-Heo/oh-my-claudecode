@@ -49,6 +49,7 @@ export function renderAttentionText(result: AttentionResult): string {
     lines.push(location);
     for (const item of items) {
       lines.push(`  ${item.severity} ${item.kind} ${item.session_id ?? '-'} -> ${item.recommended_action}`);
+      if (item.summary !== '') lines.push(`      ${item.summary}`);
       if (item.operator_question !== null) lines.push(`      ? ${item.operator_question}`);
     }
   }
@@ -76,13 +77,21 @@ export async function attentionReply(
     return { code: 1, stdout: `No panel is known for session ${sessionId}. Answer in its terminal: ${where}` };
   }
 
-  const { buildDaemonConfig, handleApprovalReply, injectReply } = await import('../../notifications/reply-listener.js');
+  const { buildDaemonConfig, handleApprovalReply, injectReply, parseApprovalReply } = await import(
+    '../../notifications/reply-listener.js'
+  );
   if (mapping.approvalRef) {
     // An approval gate is resolved by its decision, never by text typed into the pane.
+    if (parseApprovalReply(text) === null) {
+      return { code: 1, stdout: `Nothing was recorded: the reply is not a decision for session ${sessionId}.` };
+    }
     const decision = handleApprovalReply(mapping.approvalRef, text, 'attention');
     return decision !== null
       ? { code: 0, stdout: `Recorded ${decision} for session ${sessionId}.` }
-      : { code: 1, stdout: `Nothing was recorded: the reply is not a decision for session ${sessionId}.` };
+      : {
+          code: 1,
+          stdout: `Nothing was recorded: the decision for session ${sessionId} could not be written (unknown run, or already decided).`,
+        };
   }
 
   const { refusal } = await sessionHostState(sessionId, env);
