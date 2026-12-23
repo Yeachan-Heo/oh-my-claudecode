@@ -1,18 +1,18 @@
 /**
  * The candidate chain of tts: OMC_TTS_CHAIN names the cloud speech providers in the order they are tried (default
  * openai, xai). A cloud candidate that is not configured, is refused by disableExternalLLM, or fails is recorded and
- * the next one is tried. The voice module's engine writes no files, so there is no local candidate.
+ * the next one is tried. There is no local candidate.
  */
 
 import { extname } from 'node:path';
 import { lettaSettings } from '../../../scripts/lib/letta-client.mjs';
 import { isExternalLLMDisabled } from '../../lib/security-config.js';
-import { openAiSpeechConfig } from './config.js';
+import { OPENAI_SPEECH_BASE_URL, openAiSpeechConfig } from './config.js';
 import type { Persona, PersonaBinding } from './persona.js';
 import { maskSecrets } from './http.js';
 import { writeAudio, writeSidecar, type SpeechCodec } from './output.js';
 import { LETTA_SPEECH_MODEL, LETTA_WAV_MAX_CHARS, synthesizeLetta, type LettaWordTiming } from './providers/letta.js';
-import { synthesizeOpenAi } from './providers/openai.js';
+import { OPENAI_SPEECH_MAX_CHARS, synthesizeOpenAi } from './providers/openai.js';
 import { synthesizeXai, xaiApiKey, type XaiSpeechRequest } from './providers/xai.js';
 
 export const TTS_PROVIDERS = ['openai', 'xai', 'letta'] as const;
@@ -119,6 +119,9 @@ function cloudCall(provider: TtsProviderName, job: SpeechJob, binding: PersonaBi
         throw new Skip('it does not take sample_rate or bit_rate');
       }
       const config = openAiSpeechConfig(binding.model);
+      if (config.baseUrl === OPENAI_SPEECH_BASE_URL && job.text.length > OPENAI_SPEECH_MAX_CHARS) {
+        throw new Skip(`the default endpoint takes at most ${OPENAI_SPEECH_MAX_CHARS} characters`);
+      }
       return {
         detail: `model=${config.model}`,
         secret: config.apiKey,
