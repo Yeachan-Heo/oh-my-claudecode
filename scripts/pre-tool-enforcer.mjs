@@ -55,7 +55,6 @@ import { isGuardedWrite, isTddSkill, isTddWriteCall, readTddState, recordTddFiel
 import { hasPlanId, ultragoalPlanDir, ultragoalPlanTerminal } from './lib/ultragoal-plan.mjs';
 import { evaluateEffectGuard } from './lib/effect-guard.mjs';
 import { skillCuratorLockDeny } from './lib/skill-curator-lock.mjs';
-import { editFileTargets, isEditFileTool } from './lib/edit-file-targets.mjs';
 import { isBroadDirectory } from './lib/broad-directory.mjs';
 import { editFileTargets, isEditFileTool } from './lib/edit-file-targets.mjs';
 
