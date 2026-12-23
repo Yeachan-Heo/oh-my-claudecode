@@ -505,6 +505,10 @@ describe('year-review.mjs', () => {
     rmSync(join(claudeDir, 'projects'), { recursive: true, force: true });
   });
 
+  // A directory outside any repository has the state root OMC_STATE_DIR/non-git: the owner's real state directory stays untouched.
+  const yearRun = (args: string[], cwd: string) => run(YEAR, args, cwd, { OMC_STATE_DIR: join(root, 'state'), CLAUDE_PLUGIN_ROOT: '' });
+  const yearHtml = (): string => join(root, 'state', 'non-git', 'journey', 'year-2026.html');
+
   function writeYear(): void {
     writeTranscript('-parent-proj', 'y1.jsonl', [
       userPrompt('2026-02-01T10:00:00Z', parent, 'y1', 'MARKER-ALPHA start the parser'),
@@ -519,16 +523,16 @@ describe('year-review.mjs', () => {
     writeYear();
     const work = join(root, 'work');
     mkdirSync(work, { recursive: true });
-    const result = run(YEAR, ['--year', '2026'], work);
+    const result = yearRun(['--year', '2026'], work);
     expect(result.status, result.stderr).toBe(0);
     expect(result.stdout).toContain('sessions: 3');
-    const html = join(work, '.omc', 'journey', 'year-2026.html');
+    const html = yearHtml();
     expect(result.stdout).toContain(html);
     const plain = readFileSync(html, 'utf-8');
     expect(plain).not.toContain('MARKER-ALPHA');
     expect(plain).not.toContain('MARKER-BETA');
 
-    const withTitles = run(YEAR, ['--year', '2026', '--with-titles'], work);
+    const withTitles = yearRun(['--year', '2026', '--with-titles'], work);
     expect(withTitles.status, withTitles.stderr).toBe(0);
     expect(readFileSync(html, 'utf-8')).toContain('MARKER-ALPHA');
     expect(readFileSync(html, 'utf-8')).not.toContain('MARKER-OLD');
@@ -537,10 +541,21 @@ describe('year-review.mjs', () => {
   it('reports no data and writes nothing when the history is empty', () => {
     const work = join(root, 'work');
     mkdirSync(work, { recursive: true });
-    const result = run(YEAR, ['--year', '2026'], work);
+    const result = yearRun(['--year', '2026'], work);
     expect(result.status).toBe(0);
     expect(result.stdout).toContain('no data: no sessions in 2026');
-    expect(existsSync(join(work, '.omc', 'journey', 'year-2026.html'))).toBe(false);
+    expect(existsSync(yearHtml())).toBe(false);
+  });
+
+  it('writes under the .omc of a repository when it runs inside one', () => {
+    writeYear();
+    const repo = join(root, 'repo');
+    mkdirSync(repo, { recursive: true });
+    git(repo, ['init', '-q']);
+    commitAt(repo, 'README.md', 'start', '2026-01-02T10:00:00Z');
+    const result = run(YEAR, ['--year', '2026'], repo, { OMC_STATE_DIR: '', CLAUDE_PLUGIN_ROOT: '' });
+    expect(result.status, result.stderr).toBe(0);
+    expect(existsSync(join(repo, '.omc', 'journey', 'year-2026.html'))).toBe(true);
   });
 
   it('reports the figures of the year, counting only the sessions and commits inside it', () => {
@@ -555,7 +570,7 @@ describe('year-review.mjs', () => {
     commitAt(parent, 'edge-4.txt', 'edge after', '2027-01-01T00:30:00Z');
     const work = join(root, 'work');
     mkdirSync(work, { recursive: true });
-    const result = run(YEAR, ['--year', '2026'], work);
+    const result = yearRun(['--year', '2026'], work);
     expect(result.status, result.stderr).toBe(0);
     expect(result.stdout).toContain('sessions: 3\n');
     expect(result.stdout).toContain('prompts: 3\n');
@@ -576,8 +591,8 @@ describe('year-review.mjs', () => {
     writeYear();
     const work = join(root, 'work');
     mkdirSync(work, { recursive: true });
-    expect(run(YEAR, ['--year', '2026'], work).status).toBe(0);
-    expect(readFileSync(join(work, '.omc', 'journey', 'year-2026.html'), 'utf-8')).toContain('<th>Commits in the repositories</th>');
+    expect(yearRun(['--year', '2026'], work).status).toBe(0);
+    expect(readFileSync(yearHtml(), 'utf-8')).toContain('<th>Commits in the repositories</th>');
   });
 
   it('counts the usage of the subagent transcripts of a counted session', () => {
@@ -589,7 +604,7 @@ describe('year-review.mjs', () => {
     );
     const work = join(root, 'work');
     mkdirSync(work, { recursive: true });
-    const result = run(YEAR, ['--year', '2026'], work);
+    const result = yearRun(['--year', '2026'], work);
     expect(result.status, result.stderr).toBe(0);
     // The session's own usage (4 input, 2 output) and the subagent transcript (7 input, 2 output).
     expect(result.stdout).toContain('tokens: 15\n');
@@ -600,7 +615,7 @@ describe('year-review.mjs', () => {
     writeTranscript('-gone-wt', 'gone.jsonl', [userPrompt('2026-07-01T10:00:00Z', join(root, 'gone-wt'), 'gone', 'MARKER-GONE work')]);
     const work = join(root, 'work');
     mkdirSync(work, { recursive: true });
-    const result = run(YEAR, ['--year', '2026'], work);
+    const result = yearRun(['--year', '2026'], work);
     expect(result.status, result.stderr).toBe(0);
     expect(result.stdout).toContain('projects: 1\n');
     expect(result.stdout).toContain('unplaced_transcripts: 1\n');

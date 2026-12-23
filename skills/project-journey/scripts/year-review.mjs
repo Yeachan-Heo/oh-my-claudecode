@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 // Local review of one calendar year from the owner's sessions: sessions, prompts, tokens, projects, the busiest day, the longest run
-// of active days and the commits of the projects. Writes a self-contained HTML file to .omc/journey and prints the figures as
+// of active days and the commits of the projects. Writes a self-contained HTML file to journey/ under the project's OMC state root
+// and prints the figures as
 // `key: value` lines. Nothing leaves the machine. Prompt text appears in the file only with --with-titles.
 //
 // Usage: year-review.mjs [--year YYYY] [--with-titles]
@@ -8,6 +9,7 @@ import { mkdirSync, realpathSync, writeFileSync } from 'node:fs';
 import { basename, join, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
+import { resolveOmcStateRoot } from '../../../scripts/lib/state-root.mjs';
 import { hardenWindowsExeSearch } from '../../../scripts/lib/windows-search.mjs';
 import { projectRootOf } from '../../owner-goals/scripts/lib/store.mjs';
 import { gitLines, localDay, localTime, oneLine, readSessions } from './lib/journey.mjs';
@@ -160,7 +162,7 @@ async function main(argv) {
     return;
   }
   const cwd = process.cwd();
-  const outDir = join(projectRootOf(cwd) ?? cwd, '.omc', 'journey');
+  const outDir = join(await resolveOmcStateRoot(projectRootOf(cwd) ?? cwd), 'journey');
   mkdirSync(outDir, { recursive: true });
   const file = resolve(outDir, `year-${year}.html`);
   writeFileSync(file, renderHtml(summary, { withTitles: values['with-titles'] }));
