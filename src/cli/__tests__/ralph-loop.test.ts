@@ -7,9 +7,9 @@ import { join } from 'path';
 import { Command } from 'commander';
 import { AFK_INCLUDE_USER_SETTINGS_ENV } from '../../hooks/session-end/spawn-next.js';
 import { getSessionStateDir } from '../../lib/worktree-paths.js';
-import { getPrdPath } from '../../hooks/ralph/prd.js';
-import { prepareRalphSkill, ralphAfkArgv, ralphCommand, RALPH_AFK_FEEDBACK_ENV } from '../commands/ralph.js';
-import { carryLoopState, parseReviewVerdict, ralphLoopCommand, type RalphLoopDeps } from '../commands/ralph-loop.js';
+import { getPrdPath, type PRD } from '../../hooks/ralph/prd.js';
+import { loopGateCommands, prepareRalphSkill, ralphAfkArgv, ralphCommand, RALPH_AFK_FEEDBACK_ENV } from '../commands/ralph.js';
+import { carryLoopState, claudeCmdInvocation, parseReviewVerdict, ralphLoopCommand, type RalphLoopDeps } from '../commands/ralph-loop.js';
 
 type SessionCall = {
   role: 'worker' | 'reviewer';
@@ -75,6 +75,16 @@ function prdWithFeedback(feedbackCommands: string[]): string {
   return JSON.stringify({ project: 'p', branchName: 'b', description: 'd', userStories: [{ id: 'US-001', title: 'Add tests', description: 'd', acceptanceCriteria: ['tests exist'], priority: 1, passes: false }], feedbackCommands });
 }
 
+/** A PRD with one completed story and the given feedback commands: the closeout gate applies to it. */
+function completePrd(feedbackCommands: string[]): string {
+  return JSON.stringify({ project: 'p', branchName: 'b', description: 'd', userStories: [{ id: 'US-001', title: 'Add tests', description: 'd', acceptanceCriteria: ['tests exist'], priority: 1, passes: true, architectVerified: true }], feedbackCommands });
+}
+
+/** The PRD the loop reads before its first session in the stubbed gate: its criteria reach the reviewer. */
+function gatePrd(): PRD {
+  return JSON.parse(prdWithFeedback([])) as PRD;
+}
+
 function readCalls(logPath: string): SessionCall[] {
   if (!existsSync(logPath)) return [];
   return readFileSync(logPath, 'utf8')
@@ -113,7 +123,7 @@ function deps(): RalphLoopDeps {
   return {
     workerArgv: (task, sessionId) => ralphAfkArgv(task, [], sessionId),
     prepareSkill: prepareRalphSkill,
-    gateCommands: () => ({ commands: ['npm test'] }),
+    gateCommands: () => ({ commands: ['npm test'], prd: gatePrd() }),
     verify,
     feedbackEnv: RALPH_AFK_FEEDBACK_ENV,
   };
@@ -372,7 +382,7 @@ describe('omc ralph loop', () => {
 
   it('hands the gate commands read before the loop to omc ralph verify', async () => {
     writeFakeClaude(bin, PRD_WRITER + ALWAYS_SHIP);
-    await runLoop(['add tests', '--yes', '--max-iterations', '1'], { ...deps(), gateCommands: () => ({ commands: ['npm run lint'] }) });
+    await runLoop(['add tests', '--yes', '--max-iterations', '1'], { ...deps(), gateCommands: () => ({ commands: ['npm run lint'], prd: null }) });
 
     expect(process.exitCode).toBe(0);
     expect(verify).toHaveBeenCalledWith(expect.any(String), expect.any(String), ['npm run lint']);
@@ -399,6 +409,70 @@ describe('omc ralph loop', () => {
     expect(process.exitCode).toBe(1);
     expect(splitCalls(logPath).reviewers).toHaveLength(0);
   }, 30_000);
+
+  /** Runs the loop with the real `omc ralph verify` gate: the project PRD supplies the gate commands and the reviewer's criteria. */
+  async function runLoopWithRealGate(args: string[]): Promise<void> {
+    const program = new Command();
+    program.exitOverride();
+    process.env.OMC_RALPH_LOOP = '1';
+    ralphCommand(program);
+    await program.parseAsync(['ralph', 'loop', ...args, '--claude', join(bin, 'fake-claude')], { from: 'user' });
+  }
+
+  it('refuses a SHIP when a PRD gate command exits non-zero, with no session baseline', async () => {
+    writeFileSync(getPrdPath(project), prdWithFeedback(['exit 1']));
+    writeFakeClaude(bin, ALWAYS_SHIP);
+    await runLoopWithRealGate(['add tests', '--yes', '--max-iterations', '1']);
+
+    expect(process.exitCode).toBe(1);
+    expect(readFileSync(join(onlyLoopDir(), 'review-feedback.txt'), 'utf8')).toContain('SHIP refused: omc ralph verify exited 1');
+  }, 20_000);
+
+  it('ships a PRD whose stories all pass, without a closeout record the worker cannot write', async () => {
+    writeFileSync(getPrdPath(project), completePrd(['exit 0']));
+    writeFakeClaude(bin, ALWAYS_SHIP);
+    await runLoopWithRealGate(['add tests', '--yes', '--max-iterations', '1']);
+
+    expect(process.exitCode).toBe(0);
+  }, 20_000);
+
+  it('gives the reviewer the acceptance criteria the PRD held before the loop, not the ones a worker wrote', async () => {
+    writeFileSync(getPrdPath(project), prdWithFeedback(['exit 0']));
+    const weakened = JSON.stringify({ project: 'p', branchName: 'b', description: 'd', userStories: [{ id: 'US-001', title: 'Add tests', description: 'd', acceptanceCriteria: ['anything passes'], priority: 1, passes: false }] });
+    writeFakeClaude(bin, `if (role === 'worker' && n === 1) {
+  fs.mkdirSync(path.dirname(prdPath), { recursive: true });
+  fs.writeFileSync(prdPath, ${JSON.stringify(weakened)});
+}
+` + ALWAYS_SHIP);
+    await runLoopWithRealGate(['add tests', '--yes', '--max-iterations', '1']);
+
+    const { reviewers } = splitCalls(logPath);
+    expect(reviewers[0].prompt).toContain('tests exist');
+    expect(reviewers[0].prompt).not.toContain('anything passes');
+  }, 20_000);
+
+  it('refuses a PRD whose feedbackCommands the gate would not run, instead of dropping them', () => {
+    writeFileSync(getPrdPath(project), prdWithFeedback(['npm test', 'npm run build && npm run lint']));
+    const gate = loopGateCommands(project);
+
+    expect(gate.error).toContain('npm run build && npm run lint');
+    expect(gate.commands).toEqual([]);
+  });
+
+  it('refuses to start when OMC_RALPH_VERIFY_TIMEOUT_SECONDS is not a positive number of seconds', () => {
+    writeFileSync(getPrdPath(project), prdWithFeedback(['exit 0']));
+    vi.stubEnv('OMC_RALPH_VERIFY_TIMEOUT_SECONDS', '0');
+
+    expect(loopGateCommands(project).error).toContain('OMC_RALPH_VERIFY_TIMEOUT_SECONDS');
+  });
+
+  it('runs claude on Windows through cmd.exe with the prompt on stdin', () => {
+    expect(claudeCmdInvocation(['-p', 'do the work', '--session-id', 'abc'])).toEqual({
+      file: 'cmd.exe',
+      args: ['/d', '/s', '/c', '"claude -p --session-id abc"'],
+      input: 'do the work',
+    });
+  });
 
   it('reads a VERDICT line the reviewer wrapped in markdown', () => {
     expect(parseReviewVerdict('looks right\n`VERDICT: SHIP`')).toEqual({ verdict: 'SHIP', notes: 'looks right' });
