@@ -848,4 +848,31 @@ describe('workflow-drift-guard Stop hook', () => {
 
     expect((JSON.parse(output) as GuardResult).decision).toBe('block');
   });
+
+  it('does not load the plan turn guard module unless OMC_PLAN_TURN_GUARD=1, and fails open when it cannot load', () => {
+    // A standalone hooks/lib copy whose plan-turn-guard.mjs throws at load, as the state-lock bridge does on a version mismatch.
+    const hooksDir = mkdtempSync(join(tmpdir(), 'omc-workflow-drift-broken-lib-'));
+    mkdirSync(join(hooksDir, 'lib'), { recursive: true });
+    writeFileSync(join(hooksDir, 'workflow-drift-guard.mjs'), readFileSync(TEMPLATE));
+    for (const name of ['stdin.mjs', 'windows-search.mjs', 'completion-claim.mjs']) {
+      writeFileSync(join(hooksDir, 'lib', name), readFileSync(join(ROOT, 'scripts', 'lib', name)));
+    }
+    writeFileSync(join(hooksDir, 'lib', 'plan-turn-guard.mjs'), "throw new Error('bridge identity mismatch');\n");
+
+    for (const planTurnGuard of [undefined, '1']) {
+      const env = { ...process.env };
+      delete env.DISABLE_OMC;
+      delete env.OMC_SKIP_HOOKS;
+      delete env.OMC_PLAN_TURN_GUARD;
+      if (planTurnGuard !== undefined) env.OMC_PLAN_TURN_GUARD = planTurnGuard;
+
+      const output = execFileSync(process.execPath, [join(hooksDir, 'workflow-drift-guard.mjs')], {
+        input: JSON.stringify(guardInput('Should I proceed?')),
+        encoding: 'utf8',
+        env,
+      });
+
+      expectPass(JSON.parse(output) as GuardResult);
+    }
+  });
 });

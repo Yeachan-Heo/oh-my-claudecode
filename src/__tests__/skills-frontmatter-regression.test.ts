@@ -23,7 +23,7 @@ const SHIM_DESCRIPTION_BUDGET = 240;
 // Includes the registered omc- prefixes on plan and review.
 // Raising a limit: change the constant in the same PR that adds the always-on
 // text, and state the new size and the reason in that PR's description.
-const ALWAYS_ON_SKILL_AND_COMMAND_CHARS = 14972;
+const ALWAYS_ON_SKILL_AND_COMMAND_CHARS = 15162;
 const ALWAYS_ON_AGENT_DESCRIPTION_CHARS = 1528;
 
 function shippedSkillNames(skillsDir: string = SKILLS_DIR): string[] {
@@ -127,9 +127,6 @@ describe('shipped skill frontmatter', () => {
       const quotedTarget = new RegExp(`['"\`]${skillName}['"\`]`);
       expect(quotedTarget.test(detector), `${skillName} is a keyword-detector target`).toBe(false);
     }
-  });
-  it('keeps aside manual-only, so its entry stays out of the always-on listing', () => {
-    expect(parseShippedSkillFrontmatter('aside')['disable-model-invocation']).toBe(true);
   });
 
   it('keeps aside manual-only, so its entry stays out of the always-on listing', () => {

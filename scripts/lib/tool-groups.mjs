@@ -50,6 +50,8 @@ const DISABLE_TOOLS_GROUP_MAP = {
   'effect': 'effect',
   'artifact': 'artifact',
   'jq': 'jq',
+  'custom': 'custom',
+  'document': 'document',
 };
 
 // Groups that are off until OMC_ENABLE_TOOLS names them.
@@ -77,6 +79,8 @@ const OPT_IN_GROUPS = [
   'effect',
   'artifact',
   'jq',
+  'custom',
+  'document',
 ];
 
 function parseGroupList(value) {
