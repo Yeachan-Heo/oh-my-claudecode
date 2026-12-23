@@ -23,11 +23,6 @@ const SEGMENT_CHARS = 64 * 1024;
 
 const isObject = (value) => value !== null && typeof value === 'object' && !Array.isArray(value);
 
-// The value that is masked: for an MCP tool whose result is an object with a `content` array, that array.
-const maskedValueOf = (toolName, toolResponse) => (typeof toolName === 'string' && toolName.startsWith('mcp__') && isObject(toolResponse) && Array.isArray(toolResponse.content)
-  ? toolResponse.content
-  : toolResponse);
-
 // The end of the part that starts at `start`: after the first line end at or beyond SEGMENT_CHARS, or the end of the text. A line
 // longer than that is one part.
 function segmentEnd(text, start) {
@@ -76,13 +71,22 @@ function redactValue(value, skip, ctx) {
 }
 
 /**
+ * The value that replaces a tool result: for an MCP tool (`mcp__` name) whose result is an object with a `content` array, that array;
+ * otherwise the result itself.
+ */
+export function replacementValue(toolName, toolResponse) {
+  const isMcpContent = typeof toolName === 'string' && toolName.startsWith('mcp__') && isObject(toolResponse) && Array.isArray(toolResponse.content);
+  return isMcpContent ? toolResponse.content : toolResponse;
+}
+
+/**
  * Masks a tool result. Returns `{ changed, value, unscanned, chars }`: `value` has the shape of the result (for an MCP tool
  * whose result is an object with a `content` array, the masked `content` array), `changed` says whether any text differs,
  * `unscanned` counts the characters withheld because the time ran out, and `chars` counts the characters of the text leaves.
  */
 export function redactToolResponse(toolName, toolResponse, { budgetMs = REDACT_BUDGET_MS } = {}) {
   const ctx = { deadline: Date.now() + budgetMs, changed: false, unscanned: 0, chars: 0 };
-  const value = redactValue(maskedValueOf(toolName, toolResponse), false, ctx);
+  const value = redactValue(replacementValue(toolName, toolResponse), false, ctx);
   return { changed: ctx.changed, value, unscanned: ctx.unscanned, chars: ctx.chars };
 }
 
@@ -107,7 +111,7 @@ export function withheldToolResponse(toolName, toolResponse, notice) {
     return value;
   };
   try {
-    return hide(maskedValueOf(toolName, toolResponse), undefined);
+    return hide(replacementValue(toolName, toolResponse), undefined);
   } catch {
     return notice;
   }
