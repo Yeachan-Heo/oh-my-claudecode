@@ -143,6 +143,7 @@ describe('council diff masking', () => {
     ["const apiKey = '9f8a77c1d2e3';", '9f8a77c1d2e3', 'const apiKey'],
     ['const cfg = { label: "user\'s key", apiKey: "9f8a77c1d2e3" };', '9f8a77c1d2e3', 'const cfg'],
     ['const url = "postgres://app:correcthorse@db.internal";', 'correcthorse', 'const url'],
+    ['const cfg = { label: "user\'s key", apiKey: \'9f8a77c1d2e3\' };', '9f8a77c1d2e3', 'const cfg'],
   ];
   // Each secret line of a configuration file (.env, .yml, .properties) with its secret value, which must go, and a name that must stay.
   const CONFIG_SECRET_LINES: Array<[string, string, string, string]> = [

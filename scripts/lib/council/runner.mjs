@@ -130,8 +130,9 @@ export function dispatch({ provider, prompt, cwd, env, timeoutMs = DISPATCH_TIME
 
 // Source code files, by extension. Every other file (configuration, an unknown name, no extension) takes the configuration rules.
 const CODE_EXTENSIONS = new Set(['ts', 'tsx', 'js', 'jsx', 'mjs', 'cjs', 'mts', 'cts', 'py', 'go', 'rs', 'java', 'kt', 'rb', 'php', 'c', 'h', 'cc', 'cpp', 'hpp', 'cs', 'swift', 'scala']);
-// A quoted text in double quotes, apostrophes or backticks. Each kind is read on its own, so another kind may stand inside it.
-const QUOTED_TEXTS = [/"([^"\r\n]*)"/g, /'([^'\r\n]*)'/g, /`([^`\r\n]*)`/g];
+// A quoted text in double quotes, apostrophes or backticks. Each kind is read on its own, so another kind may stand inside it. The
+// fourth reads a text between two equal marks as before, so an apostrophe inside a double-quoted text cannot hide a value in apostrophes.
+const QUOTED_TEXTS = [/"([^"\r\n]*)"/g, /'([^'\r\n]*)'/g, /`([^`\r\n]*)`/g, /(["'`])([^"'`\r\n]*)\1/g];
 // A URL credential: a `://` followed by an `@` in the same run of non-space characters (`scheme://user:password@host`). The line is
 // read run by run, so the cost stays linear in its length.
 function hasUrlCredential(text) {
@@ -150,8 +151,8 @@ function isCodePath(path) {
 
 // True when a quoted text of the line has 8 or more characters that are not white space, with a letter and a digit.
 function hasQuotedSecretShape(text) {
-  return QUOTED_TEXTS.flatMap((pattern) => [...text.matchAll(pattern)]).some(([, content]) => {
-    const chars = content.replace(/\s/g, '');
+  return QUOTED_TEXTS.flatMap((pattern) => [...text.matchAll(pattern)]).some((match) => {
+    const chars = match[match.length - 1].replace(/\s/g, '');
     return chars.length >= 8 && /[A-Za-z]/.test(chars) && /[0-9]/.test(chars);
   });
 }
