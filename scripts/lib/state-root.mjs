@@ -18,11 +18,11 @@
  *     in production (CLAUDE_PLUGIN_ROOT is always set).
  */
 
-import { join, basename, dirname, resolve } from 'path';
-import { closeSync, constants, existsSync, fstatSync, openSync, readFileSync } from 'fs';
+import { join, basename, dirname, resolve, sep } from 'path';
+import { closeSync, constants, existsSync, fstatSync, openSync, readFileSync, realpathSync } from 'fs';
 import { createHash } from 'crypto';
 import { execFileSync } from 'child_process';
-import { homedir } from 'os';
+import { homedir, tmpdir } from 'os';
 import { pathToFileURL } from 'url';
 
 export function findWorkspaceRoot(directory) {
@@ -123,18 +123,56 @@ export function repositoryIdentifierOf(directory) {
   return `${basename(primaryRoot).replace(/[^a-zA-Z0-9_-]/g, '_')}-${hash}`;
 }
 
+const SENSITIVE_DIR_NAMES = new Set([
+  'ssh', '.ssh', '.gnupg', '.aws', '.azure', '.gcloud', '.kube', '.pki', '.config', '.claude', '.claude.json', '.codex', '.gemini',
+  '.cursor', '.vscode', '.ollama', '.docker', '.npm', '.cache', '.local',
+  'desktop', 'documents', 'downloads', 'pictures', 'photos', 'music', 'movies', 'videos', 'public', 'library',
+]);
+
+// The temp directory and the system roots, as isSensitiveStateLocation in src/lib/worktree-paths.ts lists them.
+function sensitiveAbsoluteRoots() {
+  const roots = [resolve(tmpdir())];
+  if (process.platform === 'win32') {
+    roots.push('C:\\Windows', 'C:\\Program Files', 'C:\\Program Files (x86)', 'C:\\ProgramData');
+    const drive = /^[a-zA-Z]:/.exec(resolve(homedir()))?.[0];
+    if (drive) roots.push(`${drive}\\Windows`, `${drive}\\Program Files`, `${drive}\\Program Files (x86)`, `${drive}\\ProgramData`);
+  } else {
+    roots.push('/var', '/usr', '/etc', '/opt', '/private/var');
+  }
+  return roots;
+}
+
+// Mirrors isSensitiveStateLocation in src/lib/worktree-paths.ts, realpath step included: the candidate, home and the roots are
+// compared by their real paths, and a path that does not resolve keeps its lexical form. The walk up to the filesystem root ends
+// it and does not refuse it: a workspace is unsafe at home, at the filesystem root, at /tmp or /private/tmp (whatever tmpdir()
+// says), under a dot directory (except .omc), under a sensitive directory name, or under the temp directory or a system root.
+function canonicalPath(path) {
+  try {
+    return realpathSync(path);
+  } catch {
+    return resolve(path);
+  }
+}
+
 function isSafeWorkspaceRoot(workspaceRoot) {
-  const home = resolve(homedir());
-  const normalized = workspaceRoot.replace(/\\/g, '/');
-  let cursor = workspaceRoot;
+  const home = canonicalPath(homedir());
+  const candidate = canonicalPath(workspaceRoot);
+  if (candidate === home || dirname(candidate) === candidate) return false;
+  if (candidate === '/tmp' || candidate === '/private/tmp') return false;
+  let cursor = candidate;
   while (true) {
     const name = basename(cursor).toLowerCase();
-    if (cursor === home || cursor === '/' || cursor === '/tmp' || name.startsWith('.') || ['.ssh', '.gnupg', '.aws', '.config', '.claude', '.codex', '.cache', '.npm', 'desktop', 'documents', 'downloads', 'pictures', 'music'].includes(name)) return false;
+    if ((name.startsWith('.') && name !== '.omc') || SENSITIVE_DIR_NAMES.has(name)) return false;
     const parent = dirname(cursor);
     if (parent === cursor) break;
     cursor = parent;
   }
-  return normalized !== '';
+  const fold = (path) => (process.platform === 'win32' ? path.toLowerCase() : path);
+  const target = fold(candidate);
+  return !sensitiveAbsoluteRoots().some((root) => {
+    const base = fold(canonicalPath(root));
+    return target === base || target.startsWith(base.endsWith(sep) ? base : base + sep);
+  });
 }
 
 /**
