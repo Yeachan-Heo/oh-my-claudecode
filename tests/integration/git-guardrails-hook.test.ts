@@ -1747,7 +1747,7 @@ describe('git-guardrails hook', () => {
     expect(result.stderr).toContain('blocked "git commit --no-verify"');
   });
 
-  it('registers the guard script as the Bash PreToolUse hook with a twenty-second timeout', () => {
+  it('registers the guard script as the PreToolUse hook of Bash and the sandbox tools, with a twenty-second timeout', () => {
     const manifest = JSON.parse(
       readFileSync(join(root, 'hooks', 'hooks.json'), 'utf8'),
     ) as {
@@ -1758,12 +1758,18 @@ describe('git-guardrails hook', () => {
         }>;
       };
     };
-    const bashHook = manifest.hooks.PreToolUse.find(
-      ({ matcher }) => matcher === 'Bash',
+    const guardHook = manifest.hooks.PreToolUse.find(({ hooks }) =>
+      hooks.some(({ args }) => args?.includes('${CLAUDE_PLUGIN_ROOT}/scripts/git-guardrails.mjs')),
     );
 
-    expect(bashHook).toBeDefined();
-    expect(bashHook?.hooks).toEqual(
+    expect(guardHook?.matcher.split('|')).toEqual([
+      'Bash',
+      'mcp__plugin_oh-my-claudecode_t__sandbox_run',
+      'mcp__plugin_oh-my-claudecode_t__sandbox_batch',
+      'mcp__t__sandbox_run',
+      'mcp__t__sandbox_batch',
+    ]);
+    expect(guardHook?.hooks).toEqual(
       expect.arrayContaining([
         expect.objectContaining({
           type: 'command',
