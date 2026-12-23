@@ -1911,11 +1911,10 @@ function namesPushArgument(words) {
 function substitutedStage(words) {
   const at = skipPrefix(words, 0);
   if (at >= words.length) return null;
-  // A parameter in the command word (the program, after its wrappers): what runs is unread. A push or merge in its subcommand position is a hit
-  // (programParameterHit); any other call goes on to the subcommand rules below.
-  const command = commandStart(words);
-  if (command && !command.label && PARAMETER_TEXT.test(words[command.index])) {
-    const hit = programParameterHit(words, command);
+  // A parameter in the program of a call (the command word after its wrappers, or a command that find -exec runs): what runs is unread. A push or merge
+  // in its subcommand position is a hit (programParameterHit); any other call goes on to the subcommand rules below.
+  for (const run of [words, ...execCommands(words)]) {
+    const hit = parameterProgramHit(run);
     if (hit !== null) return hit;
   }
   if (SUBSTITUTED_TEXT.test(words[at])) return namesPushArgument(words.slice(at)) ? 'push' : null;
@@ -1934,6 +1933,71 @@ function substitutedStage(words) {
   if ((group !== null && PARAMETER_TEXT.test(group)) || (action !== null && PARAMETER_TEXT.test(action))) return 'merge';
   return null;
 }
+// The commands a scanning wrapper runs with -exec, -execdir, -ok or -okdir (find): the words after each of them. Its other words are operands, not commands.
+const EXEC_OPTIONS = new Set(['-exec', '-execdir', '-ok', '-okdir']);
+// A word that is one variable, $NAME or ${NAME}, once its quotes are removed. The name is the first group.
+const SINGLE_VARIABLE = /^\$\{?([A-Za-z_]\w*)\}?$/;
+// A value that is a plain word: no quote, $, substitution or space. A value that is not one may name either program (programReadings).
+const PLAIN_WORD = /^[\w./\\-]+$/;
+
+function execCommands(words) {
+  const command = commandStart(words);
+  if (!command || command.label || command.executable !== SCANNED) return [];
+  const runs = [];
+  for (let j = command.index; j < words.length; j += 1) {
+    if (EXEC_OPTIONS.has(words[j])) runs.push(words.slice(j + 1));
+  }
+  return runs;
+}
+
+// The stage of a call whose program is a parameter ($c push, env $c push, sudo "$P/git" $(echo push)): the call is read from its program word on. The
+// operand of a scanning wrapper is not its program: find "$DIR" -name push reads no program there.
+function parameterProgramHit(words) {
+  const command = commandStart(words);
+  if (!command || command.label || command.executable === SCANNED || !PARAMETER_TEXT.test(words[command.index] ?? '')) return null;
+  return programParameterHit(words, command);
+}
+
+// The programs a variable can hold, from the values the text assigns to it: git or gh for a plain word whose name is that program (`git`, `/usr/bin/gh`,
+// `gh.exe`). A plain word of another name holds neither. A value that is not a plain word (a quote, a $, a substitution) may be either, so both are read.
+function programReadings(values) {
+  const readings = new Set();
+  for (const value of values) {
+    if (!PLAIN_WORD.test(value)) return new Set(['git', 'gh']);
+    const name = value.split(/[\\/]/).pop().toLowerCase().replace(/\.exe$/, '');
+    if (name === 'git' || name === 'gh') readings.add(name);
+  }
+  return readings;
+}
+
+// The stages of a call whose program is a variable that the text assigns (`c=git; sub=push; $c $sub origin main`), and whose subcommand, gh group or gh
+// action is a variable too. The values assigned to the program say which program it is (programReadings): a plain name of another program is not read. A
+// variable program the text does not assign is not read (`$cmd $args`, `"$PY" x.py merge`): the rule covers the variables of the same text, and the rest
+// is the limit documented in docs/HOOKS.md.
+function assignedProgramStages(words, assigned) {
+  const command = commandStart(words);
+  if (!command || command.label || command.executable === SCANNED) return [];
+  const program = SINGLE_VARIABLE.exec(words[command.index] ?? '');
+  if (program === null || !assigned.has(program[1])) return [];
+  const readings = programReadings(assigned.get(program[1]));
+  const rest = words.slice(command.index + 1);
+  const stages = [];
+  if (readings.has('git')) {
+    const invocation = gitInvocation(['git', ...rest]);
+    if (invocation && !invocation.label && SINGLE_VARIABLE.test(invocation.subcommand)) stages.push('push');
+  }
+  if (readings.has('gh')) {
+    if (SINGLE_VARIABLE.test(ghGroup(['gh', ...rest]) ?? '') || SINGLE_VARIABLE.test(ghPrAction(['gh', ...rest]) ?? '')) stages.push('merge');
+  }
+  return stages;
+}
+
+// The assigned-variable stages of a command: those of the call itself, or of each command that a find -exec runs.
+function assignedParameterStages(words, assigned) {
+  const runs = execCommands(words);
+  return (runs.length > 0 ? runs : [words]).flatMap((run) => assignedProgramStages(run, assigned));
+}
+
 // An expansion of an alias the check does not read: a '!' alias (its words are a shell text) or an alias the guard cannot read (GIT_ALIAS_UNKNOWN).
 // Its text is not read. parsedDeliveryStages and deliveryTargets both use this test, so the same aliases are refused at every level of a command.
 function refusedAliasExpansion(subcommand, words) {
@@ -1959,6 +2023,7 @@ export function parsedDeliveryStages(command, inherited = new Map(), out = []) {
       if (words === subcommand) {
         const hidden = substitutedStage(words);
         if (hidden !== null) out.push(`hidden-${hidden}`);
+        for (const stage of assignedParameterStages(words, assigned)) out.push(`hidden-${stage}`);
       }
       // A shell text the command runs itself (sh -c TEXT) is read as part of this text, with its variables. An alias text (an expansion) is not read.
       const nestedCommand = words === subcommand ? shellCommand(words) : null;

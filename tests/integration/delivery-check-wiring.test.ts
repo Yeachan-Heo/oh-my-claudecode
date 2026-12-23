@@ -368,39 +368,61 @@ describe('deliveryTargets', () => {
     expect(deliveryTargets('git "$(echo fetch)" origin main', '/here')).toEqual([]);
   });
 
-  it.each([
-    ['a push after a variable holds the subcommand', 'sub=push; git $sub origin main', 'push'],
-    ['a push after a quoted variable holds the subcommand', 'sub=push; git "$sub" origin main', 'push'],
-    ['a push after a variable holds the program', '"$g" push origin main', 'push'],
-    ['a merge after a variable holds the gh group', 'gh $x merge 7', 'merge'],
-    ['a merge after a variable holds the gh pr action', 'gh pr "$a" 7', 'merge'],
-    ['a push that a substitution of echo names', 'git $(echo push) origin main', 'push'],
-    ['a subcommand substitution of two commands', 'git $(printf p; echo ush) origin main', 'push'],
-    ['a subcommand variable after a variable program', '"$P/git" $sub origin main', 'push'],
-    ['a push that a substitution of echo names after a variable program', '"$P/git" $(echo push) origin main', 'push'],
-    ['a push after a variable program and a -C option', '"$DIR/git" -C "$d" push origin main', 'push'],
-    ['a merge that a substitution of echo names after a variable gh program', '"$P/gh" pr $(echo merge) 7', 'merge'],
-    ['a push after a variable program and a global -C option', '$g -C dir push origin main', 'push'],
-    ['a push after a quoted variable program and a global option', '"$g" --no-pager push origin main', 'push'],
-    ['a merge after a variable program and a global -c option', '$g -c k=v merge x', 'merge'],
-    ['a merge after a variable program and pr', '$P pr merge', 'merge'],
-    ['a merge that a substitution of echo names after a variable program and pr', '$P pr $(echo merge)', 'merge'],
-  ])('refuses %s as an unread %s target', (_name, command, stage) => {
-    expect(deliveryTargets(command, '/here').some((target) => target.unread === true && target.stage === stage)).toBe(true);
-  });
+  // The stages of the unread targets a command leaves, sorted and without repeats.
+  const unreadStages = (command: string): string[] =>
+    Array.from(new Set(deliveryTargets(command, '/here').filter((target) => target.unread === true).map((target) => target.stage))).sort();
 
-  it.each([
-    ['an add of a file held in a variable', 'git add "$f"'],
-    ['a commit whose message is held in a variable', 'git commit -m "$m"'],
-    ['a log of a range held in a variable', 'git log $range'],
-    ['a status in a directory held in a variable', 'git -C "$d" status'],
-    ['a diff of two variables', 'git diff $a $b'],
-    ['a push argument of find after a variable path', 'find "$DIR" -name push'],
-    ['a merge argument of a script held in a variable', '"$PY" x.py merge'],
-    ['a grep for push after a variable git program', '"$P/git" log --grep push'],
-    ['a push argument of a python -m option after a variable program', '"$PY" -m pytest push'],
-  ])('does not read %s as a push or merge', (_name, command) => {
-    expect(deliveryTargets(command, '/here')).toEqual([]);
+  // One row per form of a call's program and subcommand, and of the words around them: [name, command, the stages of the unread targets it leaves].
+  // An empty list is a command the guard reads and holds nothing for, or an ordinary command with a variable that is not held.
+  const UNREAD_FORMS: Array<[string, string, string[]]> = [
+    ['a literal git push is read, not held', 'git push origin main', []],
+    ['a literal git with a variable subcommand', 'sub=push; git $sub origin main', ['push']],
+    ['a literal git with a quoted variable subcommand', 'sub=push; git "$sub" origin main', ['push']],
+    ['a literal git with a variable subcommand after -C', 'git -C dir $sub origin main', ['push']],
+    ['a literal git push after -C', 'git -C dir push origin main', []],
+    ['a literal git with a substitution of echo as subcommand', 'git $(echo push) origin main', ['push']],
+    ['a literal git with a substitution of two commands as subcommand', 'git $(printf p; echo ush) origin main', ['push']],
+    ['a literal gh pr merge is read, not held', 'gh pr merge 7', []],
+    ['a literal gh pr with a variable action', 'gh pr "$a" 7', ['merge']],
+    ['a literal gh with a variable group', 'gh $x merge 7', ['merge']],
+    ['a variable program with a literal push', '"$g" push origin main', ['push']],
+    ['a variable program with a global option and a literal push', '"$g" --no-pager push origin main', ['push']],
+    ['a variable program with -C and a literal push', '$g -C dir push origin main', ['push']],
+    ['a variable program with -c and a literal merge', '$g -c k=v merge x', ['merge']],
+    ['a path ending in git with a variable subcommand', '"$P/git" $sub origin main', ['push']],
+    ['a path ending in git with -C of a variable directory and a literal push', '"$DIR/git" -C "$d" push origin main', ['push']],
+    ['a path ending in git with a substitution of echo as subcommand', '"$P/git" $(echo push) origin main', ['push']],
+    ['a variable program with a literal pr merge', '$P pr merge', ['merge']],
+    ['a variable program with a substitution of echo as action', '$P pr $(echo merge)', ['merge']],
+    ['a path ending in gh with a substitution of echo as action', '"$P/gh" pr $(echo merge) 7', ['merge']],
+    ['a variable program and subcommand, neither assigned in the text', '$c $sub origin main', []],
+    ['a variable program and subcommand, both assigned in the text', 'c=git; sub=push; $c $sub origin main', ['push']],
+    ['a quoted variable program and subcommand, both assigned', 'c=git; sub=push; "$c" "$sub" origin main', ['push']],
+    ['a variable subcommand after -C, program assigned git', 'c=git; sub=push; $c -C dir $sub origin main', ['push']],
+    ['a program assigned git, subcommand not assigned in the text', 'c=git; $c $sub origin main', ['push']],
+    ['a program assigned gh, group and action variables', 'p=gh; g=pr; a=merge; $p $g $a 7', ['merge']],
+    ['a program assigned gh, literal pr and action variable', 'p=gh; a=merge; $p pr $a 7', ['merge']],
+    ['a program assigned a plain name that is neither git nor gh', 'cmd=ls; args=-la; $cmd $args', []],
+    ['an editor held in a variable, with a file named push.txt', '$EDITOR push.txt', []],
+    ['an interpreter held in a variable, with a script and merge', '"$PY" script.py merge', []],
+    ['an interpreter held in a variable, with -m and push', '"$PY" -m pytest push', []],
+    ['git with a variable file argument', 'git add "$f"', []],
+    ['git with a variable commit message', 'git commit -m "$m"', []],
+    ['git with a variable log range', 'git log $range', []],
+    ['git with a variable directory and status', 'git -C "$d" status', []],
+    ['git with two variable diff arguments', 'git diff $a $b', []],
+    ['a variable git program with grep for push', '"$P/git" log --grep push', []],
+    ['a variable program after env', 'env $c push origin main', ['push']],
+    ['a variable program after sudo', 'sudo $c push origin main', ['push']],
+    ['a variable program after xargs', 'xargs $c push', ['push']],
+    ['a variable program and subcommand after env, both assigned', 'c=git; sub=push; env $c $sub origin main', ['push']],
+    ['a variable program in find -exec', 'find . -exec $c push \\;', ['push']],
+    ['a variable program and subcommand in find -exec, both assigned', 'c=git; sub=push; find . -exec $c $sub \\;', ['push']],
+    ['a variable find operand with a push argument', 'find "$DIR" -name push', []],
+  ];
+
+  it.each(UNREAD_FORMS)('%s: %s', (_name, command, stages) => {
+    expect(unreadStages(command)).toEqual(stages);
   });
 
   it.each([
