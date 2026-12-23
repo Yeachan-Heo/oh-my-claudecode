@@ -4,8 +4,6 @@ import { existsSync, lstatSync, mkdtempSync, mkdirSync, readdirSync, readFileSyn
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { integrityStateDir, readBaseline, storeBaseline, verifyHookIntegrity } from '../../../scripts/lib/hook-integrity.mjs';
-import { getOmcRoot } from '../../lib/worktree-paths.js';
-import { resolveOmcStateRoot } from '../../../scripts/lib/state-root.mjs';
 
 const originalClaudeConfigDir = process.env.CLAUDE_CONFIG_DIR;
 const originalPluginRoot = process.env.CLAUDE_PLUGIN_ROOT;
@@ -1315,6 +1313,7 @@ describe('install() plugin-provided hook deduplication (#2252)', () => {
 describe('install() standalone hook integrity baseline', () => {
   const originalStateDir = process.env.OMC_STATE_DIR;
   const originalIntegrity = process.env.OMC_HOOK_INTEGRITY;
+  const originalUserProfile = process.env.USERPROFILE;
   // The files the installer copies into ~/.claude/hooks: the hook templates and the scripts/lib helpers under hooks/lib.
   const STANDALONE_BASELINE_FILES = [
     'code-simplifier.mjs',
@@ -1341,6 +1340,8 @@ describe('install() standalone hook integrity baseline', () => {
     process.env.CLAUDE_CONFIG_DIR = testClaudeDir;
     process.env.HOME = testHomeDir;
     process.env.OMC_STATE_DIR = stateDir;
+    // os.homedir() reads USERPROFILE on Windows, so the fallback ~/.omc stays in the temporary home there too.
+    process.env.USERPROFILE = testHomeDir;
     delete process.env.CLAUDE_PLUGIN_ROOT;
     delete process.env.OMC_HOOK_INTEGRITY;
   });
@@ -1359,6 +1360,8 @@ describe('install() standalone hook integrity baseline', () => {
     else delete process.env.OMC_STATE_DIR;
     if (originalIntegrity !== undefined) process.env.OMC_HOOK_INTEGRITY = originalIntegrity;
     else delete process.env.OMC_HOOK_INTEGRITY;
+    if (originalUserProfile !== undefined) process.env.USERPROFILE = originalUserProfile;
+    else delete process.env.USERPROFILE;
   });
 
   it('stores a read-only baseline of the standalone hook files when OMC_HOOK_INTEGRITY is set', async () => {
@@ -1387,7 +1390,7 @@ describe('install() standalone hook integrity baseline', () => {
 
     const hooksDir = join(testClaudeDir, 'hooks');
     writeFileSync(join(hooksDir, 'keyword-detector.mjs'), '// changed\n');
-    const states = verifyHookIntegrity(hooksDir, getOmcRoot(hooksDir));
+    const states = verifyHookIntegrity(hooksDir, integrityStateDir());
     expect(states.find((e) => e.rel === 'keyword-detector.mjs')?.state).toBe('Tampered');
     expect(states.filter((e) => e.state !== 'Verified').map((e) => e.rel)).toEqual(['keyword-detector.mjs']);
   });
@@ -1399,7 +1402,7 @@ describe('install() standalone hook integrity baseline', () => {
 
     const hooksDir = join(testClaudeDir, 'hooks');
     writeFileSync(join(hooksDir, 'lib', 'regular-file.mjs'), '// changed\n');
-    const states = verifyHookIntegrity(hooksDir, getOmcRoot(hooksDir));
+    const states = verifyHookIntegrity(hooksDir, integrityStateDir());
     expect(states.find((e) => e.rel === 'lib/regular-file.mjs')?.state).toBe('Tampered');
     expect(states.filter((e) => e.state !== 'Verified').map((e) => e.rel)).toEqual(['lib/regular-file.mjs']);
   });
@@ -1412,19 +1415,19 @@ describe('install() standalone hook integrity baseline', () => {
     const hooksDir = join(testClaudeDir, 'hooks');
     // The earlier install stored the hashes of other bytes: the next install copies the current templates over them.
     writeFileSync(join(hooksDir, 'keyword-detector.mjs'), '// earlier version\n');
-    storeBaseline(hooksDir, getOmcRoot(hooksDir), STANDALONE_BASELINE_FILES, '0.0.0');
+    storeBaseline(hooksDir, integrityStateDir(), STANDALONE_BASELINE_FILES, '0.0.0');
     delete process.env.OMC_HOOK_INTEGRITY;
 
     expect(install({ force: true, skipClaudeCheck: true }).success).toBe(true);
-    const states = verifyHookIntegrity(hooksDir, getOmcRoot(hooksDir));
+    const states = verifyHookIntegrity(hooksDir, integrityStateDir());
     expect(states.filter((e) => e.state !== 'Verified')).toEqual([]);
-    expect(readBaseline(getOmcRoot(hooksDir), hooksDir)?.version).not.toBe('0.0.0');
+    expect(readBaseline(integrityStateDir(), hooksDir)?.version).not.toBe('0.0.0');
   });
 
   it('stores no baseline while OMC_HOOK_INTEGRITY is unset', async () => {
     const { install } = await loadInstaller();
     expect(install({ force: true, skipClaudeCheck: true }).success).toBe(true);
-    expect(existsSync(join(getOmcRoot(join(testClaudeDir, 'hooks')), 'hook-integrity'))).toBe(false);
+    expect(existsSync(join(integrityStateDir(), 'hook-integrity'))).toBe(false);
   });
 
   it('keeps the install successful and the hooks in place when the baseline cannot be stored', async () => {
@@ -1446,10 +1449,10 @@ describe('install() standalone hook integrity baseline', () => {
       process.env.OMC_HOOK_INTEGRITY = 'warn';
       expect(install({ force: true, skipClaudeCheck: true }).success).toBe(true);
       const hooksDir = join(testClaudeDir, 'hooks');
-      // `omc hook-integrity verify --root` resolves the state root from the hooks directory, not from the working directory.
-      const verifyRoot = await resolveOmcStateRoot(hooksDir);
-      expect(verifyRoot).toBe(getOmcRoot(hooksDir));
-      expect(verifyHookIntegrity(hooksDir, verifyRoot).every((e) => e.state === 'Verified')).toBe(true);
+      // `omc hook-integrity verify` reads the record from integrityStateDir(), the directory the installer stores it in.
+      expect(verifyHookIntegrity(hooksDir, integrityStateDir()).map((e) => [e.rel, e.state])).toEqual(
+        STANDALONE_BASELINE_FILES.map((rel) => [rel, 'Verified']),
+      );
     }
   });
 });

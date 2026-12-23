@@ -3539,14 +3539,15 @@ const STORE_MAX_DEPTH = 8;
 // True when a Bash text runs `omc hook-integrity store`. The words are read as the shell reads them, so st"ore" and sto\re are the store; a
 // word that holds the name, or a here-document, is read as a command of its own (bash -c, eval, a substitution). The words are joined by spaces,
 // so the name is found across the words of one command and an expansion right after it counts as store.
-function runsBaselineStore(src, depth = 0) {
+function runsBaselineStore(src, depth = 0, heredocBody = false) {
   if (depth > STORE_MAX_DEPTH) return /hook-integrity\s+store/.test(src);
   const { tokens, heredocs, errors } = tokenizeBash(src);
   // Text the tokenizer cannot read is refused only when it names the store or the baseline directory: a commit message with an apostrophe
   // names the checker and is no store. The words read before the error are checked below as usual: bash runs them before it stops.
   if (errors.length && /hook-integrity\s+store|hook-integrity[\\/]/.test(src)) return true;
   const words = [];
-  const texts = heredocs.map((h) => h.body ?? '');
+  const bodies = heredocs.map((h) => h.body ?? '');
+  const texts = [];
   // The word after a redirection operator is its target, not an argument: `omc hook-integrity >/tmp/x store` runs the store. A here-document's
   // delimiter is in the token itself (target), not in the token list.
   const collect = (list) => {
@@ -3568,9 +3569,15 @@ function runsBaselineStore(src, depth = 0) {
     }
   };
   collect(tokens);
-  // An unreadable word (NUL) after the name counts only after a bin name (omc, omc-cli, oh-my-claudecode): `grep -rn hook-integrity "$DIR"` is a search, not a store.
-  if (/(?:^|\s)hook-integrity\s+store(?=\s|$)|\b(?:omc|omc-cli|oh-my-claudecode)\s+hook-integrity\s+\u0000(?=\s|$)/.test(words.join(' '))) return true;
-  return texts.some((text) => text !== src && runsBaselineStore(text, depth + 1));
+  const joined = words.join(' ');
+  if (/(?:^|\s)hook-integrity\s+store(?=\s|$)/.test(joined)) return true;
+  // An unreadable word (NUL) after the name counts only after a bin name (omc, omc-cli, oh-my-claudecode, the bundled cli.cjs): `grep -rn hook-integrity "$DIR"` is a search, not a store.
+  // A here-document body the tokenizer cannot read (an apostrophe in a commit message) keeps only the name rule above: its backtick name is text.
+  if ((!heredocBody || errors.length === 0) && /\b(?:omc|omc-cli|oh-my-claudecode|cli\.cjs)\s+hook-integrity\s+\u0000(?=\s|$)/.test(joined)) return true;
+  for (const [list, fromBody] of [[bodies, true], [texts, false]]) {
+    for (const text of list) if (text !== src && runsBaselineStore(text, depth + 1, fromBody)) return true;
+  }
+  return false;
 }
 
 // Hook integrity (OMC_HOOK_INTEGRITY=warn|enforce): the baseline directory <integrityStateDir()>/hook-integrity is written by the hooks

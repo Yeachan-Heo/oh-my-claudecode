@@ -617,6 +617,7 @@ describe('hook integrity baseline and verification', () => {
     `git commit -m "fix: hook-integrity doesn't skip"`,
     'grep -rn hook-integrity "$DIR"',
     `cat <<'EOF'\nthe hook-integrity doesn't skip\nEOF`,
+    "git commit -F - <<'EOF'\ndocs: omc hook-integrity `verify` doesn't skip\nEOF",
   ])('pre-tool-enforcer lets a Bash command that does not write the baseline or its parent: %s', (command) => {
     const run = bashGuard(command, { OMC_HOOK_INTEGRITY: 'enforce', OMC_STATE_DIR: join(root, 'home', '.omc') });
     expect(run.stdout).not.toContain('"permissionDecision":"deny"');
@@ -638,6 +639,7 @@ describe('hook integrity baseline and verification', () => {
     `omc hook-integrity st"ore"\necho 'x`,
     `S=store; oh-my-claudecode hook-integrity "$S"`,
     `S=store; omc-cli hook-integrity "$S"`,
+    'S=store; node "$CLAUDE_PLUGIN_ROOT/bridge/cli.cjs" hook-integrity "$S"',
   ])('pre-tool-enforcer refuses a Bash command that runs omc hook-integrity store: %s', (command) => {
     const run = bashGuard(command, { OMC_HOOK_INTEGRITY: 'enforce', OMC_STATE_DIR: join(root, 'home', '.omc') });
     expect(run.stdout).toContain('"permissionDecision":"deny"');
@@ -778,7 +780,7 @@ describe('hook integrity baseline and verification', () => {
     });
     const off = start({ OMC_STATE_DIR: join(root, 'state-off') });
     expect(off.status).toBe(0);
-    // The baseline sits under <state root>/<project id>/hook-integrity, so no path under the switched-off state directory may name it.
+    // The baseline sits under <integrityStateDir()>/hook-integrity, so no path under the switched-off state directory may name it.
     const offEntries = existsSync(join(root, 'state-off')) ? readdirSync(join(root, 'state-off'), { recursive: true }) : [];
     expect(offEntries.some((entry) => String(entry).split(/[\\/]/).includes('hook-integrity'))).toBe(false);
     const on = start({ OMC_STATE_DIR: state, OMC_HOOK_INTEGRITY: 'warn' });

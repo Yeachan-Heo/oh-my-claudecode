@@ -18,7 +18,9 @@ export interface HookIntegrityEntry {
   state: HookIntegrityState;
 }
 
+export const HOOK_INTEGRITY_STATES: Readonly<Record<'verified' | 'tampered' | 'noBaseline' | 'notInstalled' | 'orphanedHash', HookIntegrityState>>;
 export function hookIntegrityMode(env?: NodeJS.ProcessEnv): 'warn' | 'enforce' | null;
+export function integrityStateDir(): string;
 export function listHookFiles(pluginRoot: string): HookFile[];
 export function readBaseline(stateRoot: string, pluginRoot: string): HookBaseline | null;
 export function storeBaseline(pluginRoot: string, stateRoot: string, rels?: string[], version?: string): string;
