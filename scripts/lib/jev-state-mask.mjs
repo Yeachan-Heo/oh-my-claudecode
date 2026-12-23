@@ -428,6 +428,19 @@ function skipJoins(text, i, comma) {
   }
 }
 
+/**
+ * The first index at or after `i` past the line continuations (LF or CRLF) that stand there, with no blank skipped: after `--password=` a
+ * blank ends the empty value, so `--password= --token x` keeps `--token` (the shell takes `--password=\<LF>x` as `--password=x`).
+ */
+function skipLineJoins(text, i) {
+  while (text[i] === '\\') {
+    if (text[i + 1] === '\n') i += 2;
+    else if (text[i + 1] === '\r' && text[i + 2] === '\n') i += 3;
+    else break;
+  }
+  return i;
+}
+
 /** The first index at or after `i` that is no space or tab (and no comma, between the elements of a list written out as text). */
 function skipBlanks(text, i, comma) {
   while (i < text.length && (text[i] === ' ' || text[i] === '\t' || (comma && text[i] === ','))) i++;
@@ -3385,6 +3398,11 @@ function lexShell(text) {
         }
         if (!foundRaw && word.test(value)) events.push([from, flat]);
         if (kind === 'password') {
+          // a word that touches a substitution is the rest of its word (`$(cat c)-prod`, `$(pwd)/cfg`): the substitution is already read
+          if (prev !== null && prev.value === SUBSTITUTION && prev.to === from) {
+            prev.to = to;
+            return;
+          }
           if (prev === null || prev.to > from || !blankBetween(prev.to, from)) login.reset();
           for (const tool of login.feed(value, from, textLoginStart(value))) events.push([tool, flat]);
           prev = { from, to, value };
@@ -3621,7 +3639,7 @@ function maskOptions(text) {
           end = close === -1 ? result.length : close;
         }
       } else if (rule.long) {
-        if (result[start] === '=') start = skipJoins(result, start + 1, false);
+        if (result[start] === '=') start = skipLineJoins(result, start + 1);
         else if (result[start] === ' ' || result[start] === '\t') start = skipJoins(result, start, false);
         else continue;
         end = lex.wordEnd(start);

@@ -291,6 +291,29 @@ describe('maskJevState: the decisions of the table, one by one', () => {
     [`helm --debug registry login -p ${SECRET}`, 'helm --debug registry login -p ***'],
     [`helm registry --debug login -p ${SECRET}`, 'helm registry --debug login -p ***'],
     [`helm --insecure-skip-tls-verify registry login -p ${SECRET}`, 'helm --insecure-skip-tls-verify registry login -p ***'],
+    [`helm --kube-context=k3d-docker registry login -p ${SECRET}`, 'helm --kube-context=k3d-docker registry login -p ***'],
+    [`helm --registry-config ~/.docker registry login -p ${SECRET}`, 'helm --registry-config ~/.docker registry login -p ***'],
+    [`helm --kube-context /helm registry login -p ${SECRET}`, 'helm --kube-context /helm registry login -p ***'],
+    [`helm -n ns --debug registry login -p ${SECRET}`, 'helm -n ns --debug registry login -p ***'],
+    [`helm --debug -n ns registry login -p ${SECRET}`, 'helm --debug -n ns registry login -p ***'],
+    // a value that is a path named like a tool keeps the subcommand readable, with or without `=`
+    [`docker --config /tmp/helm login -p ${SECRET}`, 'docker --config /tmp/helm login -p ***'],
+    [`docker --config=/opt/helm login -p ${SECRET}`, 'docker --config=/opt/helm login -p ***'],
+    [`docker --context /helm login -p ${SECRET}`, 'docker --context /helm login -p ***'],
+    [`docker --context=/helm login -p ${SECRET}`, 'docker --context=/helm login -p ***'],
+    // a substitution at the start of an option value keeps its word whole: a suffix touching it is the same word (`$(pwd)/cfg`, `$(cat c)-prod`)
+    [`docker --config $(pwd)/cfg login -p ${SECRET}`, 'docker --config $(pwd)/cfg login -p ***'],
+    [`docker --config \`pwd\`/cfg login -p ${SECRET}`, 'docker --config `pwd`/cfg login -p ***'],
+    [`helm --kubeconfig $(pwd)/kc registry login -p ${SECRET}`, 'helm --kubeconfig $(pwd)/kc registry login -p ***'],
+    [`helm --kube-context $(cat c)-prod registry login -p ${SECRET}`, 'helm --kube-context $(cat c)-prod registry login -p ***'],
+    [`docker --context $(cat env)-prod login -p ${SECRET}`, 'docker --context $(cat env)-prod login -p ***'],
+    // an empty value after `--password=` ends at the blank: the option after it is not the value, and a token after it is still masked
+    // (the generic password rule of jev-mask.mjs reads the word after `password=` as its value, so that word goes too)
+    [`cmd --password= --token ${SECRET}`, 'cmd --password= *** ***'],
+    [`curl --pass= --token ${SECRET}`, 'curl --pass= *** ***'],
+    [`docker login -u u --password= --password ${SECRET}`, 'docker login -u u --password= *** ***'],
+    [`cmd --secret= -u bob:${SECRET}`, 'cmd --secret= *** bob:***'],
+    [`cmd --cookie= --api-key ${SECRET}`, 'cmd --cookie= --api-key ***'],
     // a password that holds a separator in quotes
     [`mysql -p'a;b ${SECRET}' -e x`, 'mysql -p*** -e x'],
     // wget and the others
@@ -1640,6 +1663,15 @@ describe('maskJevState: the decisions of the table, one by one', () => {
     expect(asArgv(['docker', '--context', 'x', 'login', '-p', SECRET], { maxChars: MAX })).toEqual(['docker', '--context', 'x', 'login', '-p', '***']);
     expect(asArgv(['docker', '--context', 'x', 'run', '--name', 'login', '-p', '80:80'])).toEqual(['docker', '--context', 'x', 'run', '--name', 'login', '-p', '80:80']);
     expect(asArgv(['docker', '--context', 'x', 'login'])).toEqual(['docker', '--context', 'x', 'login']);
+    // the same forms as the text rows: a value that looks like a tool, a path, a helm option without a value before or after `registry`
+    expect(asArgv(['helm', '--kube-context', 'prod-oc', 'registry', 'login', '-p', SECRET])).toEqual(['helm', '--kube-context', 'prod-oc', 'registry', 'login', '-p', '***']);
+    expect(asArgv(['helm', '--kube-context', 'docker-desktop', 'registry', 'login', '-p', SECRET])).toEqual(['helm', '--kube-context', 'docker-desktop', 'registry', 'login', '-p', '***']);
+    expect(asArgv(['docker', '--context', 'my-helm', 'login', '-p', SECRET])).toEqual(['docker', '--context', 'my-helm', 'login', '-p', '***']);
+    expect(asArgv(['docker', '--context', 'helm-x', 'login', '-p', SECRET])).toEqual(['docker', '--context', 'helm-x', 'login', '-p', '***']);
+    expect(asArgv(['docker', '--config', '/tmp/helm', 'login', '-p', SECRET])).toEqual(['docker', '--config', '/tmp/helm', 'login', '-p', '***']);
+    expect(asArgv(['helm', '--debug', 'registry', 'login', '-p', SECRET])).toEqual(['helm', '--debug', 'registry', 'login', '-p', '***']);
+    expect(asArgv(['helm', 'registry', '--debug', 'login', '-p', SECRET])).toEqual(['helm', 'registry', '--debug', 'login', '-p', '***']);
+    expect(asArgv(['helm', '--insecure-skip-tls-verify', 'registry', 'login', '-p', SECRET])).toEqual(['helm', '--insecure-skip-tls-verify', 'registry', 'login', '-p', '***']);
   });
 });
 
