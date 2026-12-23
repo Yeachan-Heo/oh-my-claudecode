@@ -1,4 +1,9 @@
 import { afterEach, beforeEach, describe, it, expect, vi } from 'vitest';
+import { randomUUID } from 'node:crypto';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { buildWorkerLaunchBootstrapSpec, prepareWorkerLaunchAttempt } from '../worker-launch-ack.js';
 import {
   buildLaunchArgs,
   buildValidatedWorkerLaunchDescriptor,
@@ -23,6 +28,48 @@ function register(entries: Parameters<typeof installCustomProviders>[0]): void {
 
 afterEach(() => {
   register({});
+});
+
+describe('custom provider identity with an empty registry', () => {
+  it('builds a bootstrap spec for a custom provider without loading its config', async () => {
+    installCustomProviders({});
+    const cwd = await mkdtemp(join(tmpdir(), 'custom-identity-'));
+    try {
+      const attempt = await prepareWorkerLaunchAttempt({
+        cwd,
+        teamName: 'custom-team',
+        workerName: 'worker-1',
+        instanceId: randomUUID(),
+        paneId: '%2',
+        provider: 'mycli' as CustomProviderName,
+        runtimeCliPath: '/runtime-cli.cjs',
+      });
+      expect(buildWorkerLaunchBootstrapSpec(attempt, ['mycli'], cwd).provider).toBe('mycli');
+    } finally {
+      await rm(cwd, { recursive: true, force: true });
+    }
+  });
+
+  it('still rejects a provider name whose shape is not a provider name', async () => {
+    installCustomProviders({});
+    const cwd = await mkdtemp(join(tmpdir(), 'custom-identity-'));
+    try {
+      const attempt = await prepareWorkerLaunchAttempt({
+        cwd,
+        teamName: 'custom-team',
+        workerName: 'worker-1',
+        instanceId: randomUUID(),
+        paneId: '%2',
+        provider: 'mycli' as CustomProviderName,
+        runtimeCliPath: '/runtime-cli.cjs',
+      });
+      const forged = { ...attempt, provider: 'My_CLI' } as unknown as typeof attempt;
+      expect(() => buildWorkerLaunchBootstrapSpec(forged, ['mycli'], cwd))
+        .toThrow('worker_launch_attempt_identity_invalid');
+    } finally {
+      await rm(cwd, { recursive: true, force: true });
+    }
+  });
 });
 
 describe('custom provider contract', () => {
