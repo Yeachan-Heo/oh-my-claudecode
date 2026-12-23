@@ -19,7 +19,8 @@ const sandbox = vi.hoisted(() => ({ root: '' }));
 
 vi.mock('../lib/worktree-paths.js', async () => {
   const actual = await vi.importActual<typeof import('../lib/worktree-paths.js')>('../lib/worktree-paths.js');
-  return { ...actual, validateWorkingDirectory: vi.fn(() => sandbox.root) };
+  const root = vi.fn(() => sandbox.root);
+  return { ...actual, validateWorkingDirectory: root, validateWorkingDirectoryOrLinkedWorktree: root };
 });
 
 type Reply = { content: Array<{ type: 'text'; text: string }>; isError?: boolean };
@@ -254,6 +255,7 @@ describe('output_fetch reads the original of ctx_compress back', () => {
     const hash = hashOf(text);
 
     const fetched = replyText(await fetchOutput({ sha: hash, pattern: 'batch' }));
+    expect(fetched).toContain('request used key');
     expect(fetched).not.toContain(key);
 
     const stored = join(getOmcRoot(sandbox.root), 'state', 'compress', SESSION, `${hash}.txt`);
