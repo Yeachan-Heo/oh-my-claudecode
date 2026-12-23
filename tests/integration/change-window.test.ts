@@ -248,6 +248,31 @@ describe('change window install and uninstall', () => {
     expect(readFileSync(join(repo, 'ran.log'), 'utf8')).toBe('ran\n');
   });
 
+  it('runs the user hook of each repository when a hook commits in another one that shares its hooks directory', () => {
+    const repoA = makeRepo();
+    const repoB = makeRepo();
+    for (const repo of [repoA, repoB]) {
+      stageFile(repo, 'a.txt');
+      setNow(AFTER);
+      git(repo, ['commit', '-q', '-m', 'first']);
+    }
+    const shared = mkdtempSync(join(tmpdir(), 'omc-change-window-shared-hooks-'));
+    dirs.push(shared);
+    // The shared hook logs in its own repository. In repository A it first commits in B, as a tool hook may do.
+    writeExecutable(join(shared, 'pre-commit'), '#!/bin/sh\necho ran >> ran.log\nif [ -f nest-into ]; then\n  target=$(cat nest-into)\n  rm -f nest-into\n  (unset GIT_INDEX_FILE GIT_DIR GIT_WORK_TREE; cd "$target" && echo nested >> nested.txt && git add nested.txt && git commit -q -m nested)\nfi\n');
+    for (const repo of [repoA, repoB]) {
+      git(repo, ['config', 'core.hooksPath', shared]);
+      expect(changeWindowInstall({ cwd: repo, ...WEEKDAY_WINDOW, out: captured().out })).toBe(0);
+    }
+
+    writeFileSync(join(repoA, 'nest-into'), repoB);
+    stageFile(repoA, 'b.txt');
+    setNow(AFTER);
+    expect(gitResult(repoA, ['commit', '-q', '-m', 'second']).status).toBe(0);
+    expect(readFileSync(join(repoA, 'ran.log'), 'utf8')).toBe('ran\n');
+    expect(readFileSync(join(repoB, 'ran.log'), 'utf8')).toBe('ran\n');
+  });
+
   it('a partial uninstall in strict mode adopts the core.sshCommand the user set, and the wrapper runs it', () => {
     const repo = makeRepo();
     stageFile(repo, 'a.txt');
