@@ -63,6 +63,48 @@ const replyText = (reply: Reply) => reply.content.map((part) => part.text).join(
 
 const SHA_IN_TEXT = /sha=([0-9a-f]{12})/;
 
+const VALUE = 'sk-live-pipe-7f3a9c21';
+
+// The secrets group on, with VALUE stored in a temporary OMC_HOME, for the calls of one test. `off` turns the group off again.
+function secretsOn(): { home: string; off: () => void } {
+  const saved = { OMC_HOME: process.env.OMC_HOME, OMC_ENABLE_TOOLS: process.env.OMC_ENABLE_TOOLS };
+  const home = mkdtempSync(join(tmpdir(), 'omc-sandbox-secrets-'));
+  process.env.OMC_HOME = home;
+  process.env.OMC_ENABLE_TOOLS = 'sandbox-run,secrets';
+  setSecret(join(home, 'secrets'), { name: 'PIPE_TOKEN', kind: 'env', value: VALUE });
+  const off = () => {
+    for (const [name, value] of Object.entries(saved)) {
+      if (value === undefined) delete process.env[name];
+      else process.env[name] = value;
+    }
+    rmSync(home, { recursive: true, force: true });
+  };
+  return { home, off };
+}
+
+// Every file under `dir`, at any depth.
+function filesUnder(dir: string): string[] {
+  return readdirSync(dir, { withFileTypes: true }).flatMap((entry) => (entry.isDirectory() ? filesUnder(join(dir, entry.name)) : [join(dir, entry.name)]));
+}
+
+// Whether a file of the state directory holds `text` in its bytes: the index file and its journal, whatever was written.
+const stateHolds = (text: string) => filesUnder(stateDir).some((file) => readFileSync(file).includes(text));
+
+// The replies of output_fetch that read one output from its start to its end, `limit` characters at a time.
+async function fetchSlices(sha: string, limit: number): Promise<string[]> {
+  const slices: string[] = [];
+  let offset = 0;
+  for (;;) {
+    const text = replyText(await call('output_fetch', { sha, offset, limit }));
+    slices.push(text);
+    if (slices.length > 1000) throw new Error('output_fetch did not reach the end of the output');
+    const next = /next_offset=(\d+|null)/.exec(text)?.[1];
+    if (next === undefined) throw new Error(`output_fetch names no next_offset: ${text}`);
+    if (next === 'null') return slices;
+    offset = Number(next);
+  }
+}
+
 // The time (ms) of the newest run output that holds `word`, read from the output index.
 const runCreated = (word: string): number | undefined => {
   const store = openStore('output', { stateRoot: getOmcRoot(validateWorkingDirectory()), retentionDays: 7 });
@@ -511,15 +553,6 @@ async function withStoredSecret<T>(action: () => Promise<T>): Promise<T> {
   }
 }
 
-// The files under a directory, at any depth; none when it does not exist.
-function filesUnder(dir: string): string[] {
-  if (!existsSync(dir)) return [];
-  return readdirSync(dir, { withFileTypes: true }).flatMap((entry) => {
-    const path = join(dir, entry.name);
-    return entry.isDirectory() ? filesUnder(path) : [path];
-  });
-}
-
 // The output index holds something, and no file of it holds the stored value.
 function expectNoStoredValueInIndex(): void {
   const files = filesUnder(getOmcRoot(validateWorkingDirectory()));
@@ -556,6 +589,16 @@ describe('sandbox tools with a stored secret', () => {
     });
   });
 
+  it('runs no program while the secret store cannot be read, and answers the refusal', async () => {
+    await withStoredSecret(async () => {
+      writeFileSync(join(secretsDir(), 'store.json'), '{ not json');
+      const marker = join(secretsDir(), 'ran');
+      const answer = await call('sandbox_run', { language: 'bash', code: `touch "${marker}"` });
+      expect(replyText(answer)).toContain(UNMASKABLE_REFUSAL);
+      expect(existsSync(marker)).toBe(false);
+    });
+  });
+
   it('refuses to run or to store while the secret store cannot be read', async () => {
     await withStoredSecret(async () => {
       writeFileSync(join(secretsDir(), 'store.json'), '{ not json');
@@ -570,5 +613,91 @@ describe('sandbox tools with a stored secret', () => {
         expect(replyText(reply), name).toContain(UNMASKABLE_REFUSAL);
       }
     });
+  });
+
+  it('keeps a document with a stored value masked, and keeps none while the secret store cannot be read', async () => {
+    const secrets = secretsOn();
+    try {
+      dns(PUBLIC);
+      serve({ status: 200, headers: { 'content-type': 'text/plain' }, body: `the vault page holds ${VALUE} here` });
+      const reply = await call('store_add', { url: 'https://docs.example/vault', label: 'vault' });
+      expect(reply.isError).toBeUndefined();
+      expect(replyText(reply)).toContain('1 document(s) under doc:vault');
+      const hits = replyText(await call('output_search', { query: 'vault page', source: 'doc:' }));
+      expect(hits).toContain('the vault page holds [REDACTED] here');
+      expect(hits).not.toContain(VALUE);
+      expect(stateHolds('the vault page holds [REDACTED] here')).toBe(true);
+      expect(stateHolds(VALUE)).toBe(false);
+
+      writeFileSync(join(secrets.home, 'secrets', 'store.json'), 'not json');
+      const refused = await call('store_add', { url: 'https://docs.example/other', label: 'other' });
+      expect(refused.isError).toBe(true);
+      expect(replyText(refused)).toContain('nothing is stored and the content is not shown');
+      expect(net.request).toHaveBeenCalledTimes(1);
+    } finally {
+      secrets.off();
+    }
+  });
+});
+
+describe('the secrets group: a stored value is masked before the output index keeps, hashes or answers an output', () => {
+  let secrets: { home: string; off: () => void };
+  beforeAll(() => {
+    secrets = secretsOn();
+  });
+  afterAll(() => {
+    secrets.off();
+  });
+
+  it('keeps no copy of a stored value in a large run: the reply, every output_fetch slice and the index are free of it', async () => {
+    const reply = await call('sandbox_run', { language: 'python', code: `print('head line ${VALUE} after')\nprint('x' * 3500)` });
+    const text = replyText(reply);
+    expect(reply.isError).toBeUndefined();
+    expect(text).toContain('[REDACTED]');
+    expect(text).not.toContain(VALUE);
+    const sha = SHA_IN_TEXT.exec(text)?.[1];
+    expect(sha).toBeDefined();
+    const whole = (await fetchSlices(sha as string, 97)).join('\n');
+    expect(whole).toContain('head line [REDACTED] after');
+    expect(whole).not.toContain(VALUE);
+    expect(stateHolds('head line [REDACTED] after')).toBe(true);
+    expect(stateHolds(VALUE)).toBe(false);
+  });
+
+  it('gives the best chunks of a large run for intent with the value masked in them', async () => {
+    const code = `for i in range(400):\n    print("filler", i, "x" * 60)\n    if i == 200:\n        print("NEEDLE ${VALUE}")`;
+    const text = replyText(await call('sandbox_run', { language: 'python', code, intent: 'NEEDLE' }));
+    expect(text).toContain('NEEDLE [REDACTED]');
+    expect(text).not.toContain(VALUE);
+  });
+
+  it('keeps no copy of a stored value in a batch output, in its reply or in the index', async () => {
+    const reply = await call('sandbox_batch', { commands: [`echo ${VALUE}; head -c 3000 /dev/zero | tr '\\0' y`] });
+    const text = replyText(reply);
+    expect(reply.isError).toBeUndefined();
+    expect(text).toContain('[REDACTED]');
+    expect(text).not.toContain(VALUE);
+    const sha = SHA_IN_TEXT.exec(text)?.[1];
+    expect(sha).toBeDefined();
+    const whole = (await fetchSlices(sha as string, 200)).join('\n');
+    expect(whole).toContain('[REDACTED]');
+    expect(whole).not.toContain(VALUE);
+    expect(stateHolds(VALUE)).toBe(false);
+  });
+
+  it('stores nothing and runs nothing while the secret store cannot be read, and says so', async () => {
+    writeFileSync(join(secrets.home, 'secrets', 'store.json'), 'not json');
+    const run = await call('sandbox_run', { language: 'python', code: "print('unmaskable ' + 'u' * 3500)" });
+    expect(run.isError).toBe(true);
+    expect(replyText(run)).toContain('nothing is stored and the content is not shown');
+    expect(replyText(run)).toContain('the secret store cannot be read');
+    expect(replyText(run)).not.toMatch(SHA_IN_TEXT);
+    expect(replyText(await call('output_search', { query: 'unmaskable', source: 'run:' }))).toContain('no hit for');
+
+    const marker = join(secrets.home, 'batch-ran');
+    const batch = await call('sandbox_batch', { commands: [`touch ${marker}`] });
+    expect(batch.isError).toBe(true);
+    expect(replyText(batch)).toContain('nothing is stored and the content is not shown');
+    expect(existsSync(marker)).toBe(false);
   });
 });

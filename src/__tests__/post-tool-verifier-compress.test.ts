@@ -7,7 +7,7 @@
 
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { execFileSync } from 'node:child_process';
-import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
+import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import process from 'node:process';
@@ -578,33 +578,122 @@ describe('composeToolOutput: a stored secret literal in a compressed result', ()
     readdirSync(dir, { withFileTypes: true }).flatMap((entry) => (entry.isDirectory() ? filesUnder(join(dir, entry.name)) : [join(dir, entry.name)]));
 
   it('answers the cut without the stored value, and keeps the original and the index row masked', () => {
+    const root = mkdtempSync(join(tmpdir(), 'omc-compress-index-'));
     process.env.OMC_OUTPUT_INDEX = '1';
     try {
       const out = withEnv({ OMC_COMPRESS_OUTPUT: '1' }, () =>
-        composeToolOutput({ tool_name: 'Bash', session_id: 'sess-plain', tool_response: bashResult(plainLog()) }, '', { stateRoot, literals: [PLAIN] }),
+        composeToolOutput({ tool_name: 'Bash', session_id: 'sess-plain', tool_response: bashResult(plainLog()) }, '', { stateRoot: root, literals: [PLAIN] }),
       );
       expect(out.updatedToolOutput.stdout).toContain('[omc-compressed: ');
       expect(out.updatedToolOutput.stdout).not.toContain(PLAIN);
-      const dir = join(stateRoot, 'state', 'compress', 'sess-plain');
+      const dir = join(root, 'state', 'compress', 'sess-plain');
       expect(readdirSync(dir).filter((name) => name.endsWith('.txt'))).toHaveLength(1);
-      const files = filesUnder(stateRoot);
+      const files = filesUnder(root);
       expect(files.length).toBeGreaterThan(0);
       for (const file of files) expect(readFileSync(file).includes(PLAIN), file).toBe(false);
       expect(readFileSync(join(dir, readdirSync(dir).find((name) => name.endsWith('.txt')) as string), 'utf8')).toContain('[REDACTED]');
+      expect(existsSync(join(root, 'state', 'fts', 'output.db'))).toBe(true);
     } finally {
       delete process.env.OMC_OUTPUT_INDEX;
+      rmSync(root, { recursive: true, force: true });
     }
   });
 
-  it('writes no original and answers no cut while the secret store cannot be read', () => {
-    const out = withEnv({ OMC_COMPRESS_OUTPUT: '1' }, () =>
-      composeToolOutput(
-        { tool_name: 'Bash', session_id: 'sess-unreadable', tool_response: bashResult(plainLog()) },
-        '',
-        { stateRoot, literals: [], secretNotice: '[SECRETS] the secret store cannot be read' },
-      ),
+});
+
+describe('composeToolOutput: a stored secret literal in the shadow and on modes, and a failed masking', () => {
+  const LIT = 'stored-literal-7f3a9c2e';
+  const MASK_NOTICE = '[REDACT] masking failed';
+  const withLiteral = (data: Record<string, unknown>, env: Record<string, string>) =>
+    withEnv(env, () => composeToolOutput(data, '', { stateRoot, literals: [LIT] }));
+  const literalStdout = bigLog().replace('ERROR: connection refused on port 5432', `ERROR: ${LIT} refused on port 5432`);
+  const failingResponse = () => {
+    const response = {};
+    Object.defineProperty(response, 'stdout', { enumerable: true, get() { throw new Error('boom'); } });
+    return response;
+  };
+
+  it.each(['shadow', '1'])('masks a credential and the literal in a computer-use tree (OMC_COMPRESS_OUTPUT=%s)', (mode) => {
+    const rows = Array.from({ length: 700 }, (_, i) => (i === 350 ? `[350] AXTextField "${KEY} ${LIT}" focused` : `[${i}] AXButton "${'x'.repeat(40)} ${i}"`));
+    const out = withLiteral(
+      { tool_name: 'mcp__cua__get_window_state', session_id: `sess-lit-tree-${mode}`, tool_response: { content: [{ type: 'text', text: rows.join('\n') }] } },
+      { OMC_COMPUTER: '1', OMC_COMPRESS_OUTPUT: mode },
     );
+    const text = out.updatedToolOutput[0].text as string;
+    expect(text).toContain('[tree trimmed:');
+    expect(text).toMatch(/\[350\] AXTextField .*focused/);
+    expect(text).not.toContain(KEY);
+    expect(text).not.toContain(LIT);
+  });
+
+  it('replaces the Bash stdout with its masked text in shadow mode when a literal is stored', () => {
+    const out = withLiteral({ tool_name: 'Bash', session_id: 'sess-lit-shadow', tool_response: bashResult(literalStdout) }, { OMC_COMPRESS_OUTPUT: 'shadow' });
+    expect(out.updatedToolOutput.stdout).toContain('ERROR:');
+    expect(out.updatedToolOutput.stdout).not.toContain(LIT);
+  });
+
+  it('stores the masked original and replaces the stdout in on mode, with neither the literal nor the credential', () => {
+    const session = 'sess-lit-on';
+    const out = withLiteral({ tool_name: 'Bash', session_id: session, tool_response: bashResult(literalStdout) }, { OMC_COMPRESS_OUTPUT: '1' });
+    const replacement = JSON.stringify(out.updatedToolOutput);
+    expect(replacement).not.toContain(LIT);
+    expect(replacement).not.toContain(KEY);
+    const dir = join(stateRoot, 'state', 'compress', session);
+    const originals = readdirSync(dir).map((name) => readFileSync(join(dir, name), 'utf8'));
+    expect(originals.length).toBeGreaterThan(0);
+    for (const original of originals) {
+      expect(original).not.toContain(LIT);
+      expect(original).not.toContain(KEY);
+    }
+  });
+
+  it.each(['shadow', '1'])('replaces the result with the masking notice when masking fails with a stored literal (OMC_COMPRESS_OUTPUT=%s)', (mode) => {
+    const out = withLiteral({ tool_name: 'Bash', tool_response: failingResponse() }, { OMC_COMPRESS_OUTPUT: mode });
+    expect(out.updatedToolOutput).toBe(MASK_NOTICE);
+    expect(out.message).toContain(MASK_NOTICE);
+  });
+
+  it('sets no replacement when masking fails with the compression alone and no stored literal', () => {
+    const out = withEnv({ OMC_COMPRESS_OUTPUT: '1' }, () => composeToolOutput({ tool_name: 'Bash', tool_response: failingResponse() }, '', { stateRoot }));
     expect(out.updatedToolOutput).toBeUndefined();
-    expect(existsSync(join(stateRoot, 'state', 'compress', 'sess-unreadable'))).toBe(false);
+  });
+});
+
+describe('composeToolOutput: a Bash command wrapped by secret proxy keeps its filter', () => {
+  it('cuts the output with the filter of the command the proxy runs', () => {
+    const command = "omc secret proxy --names API_KEY -- bash -c 'git status'";
+    const out = compressed({ tool_name: 'Bash', session_id: 'sess-wrapped', tool_input: { command }, tool_response: bashResult(gitStatusOutput()) }, { OMC_COMPRESS_OUTPUT: 'shadow' });
+    expect(out.savings).toEqual([expect.objectContaining({ tool: 'Bash', kind: 'filter', rule: 'git-status', shadow: true })]);
+  });
+});
+
+describe('the hook with an unreadable secret store', () => {
+  it.each(['1', 'shadow'])('stores, indexes and references no original while the store cannot be read (OMC_COMPRESS_OUTPUT=%s)', (mode) => {
+    const omcHome = mkdtempSync(join(tmpdir(), 'omc-compress-secrets-'));
+    try {
+      mkdirSync(join(omcHome, 'secrets'), { recursive: true });
+      writeFileSync(join(omcHome, 'secrets', 'store.json'), 'not json');
+      // Not a credential pattern, so only the stored literals could mask it, and the store that holds them cannot be read.
+      const VALUE = 'plain-stored-value-4c1e9b';
+      const session = `sess-broken-store-${mode}`;
+      const stdout = bigLog().replace('ERROR: connection refused on port 5432', `ERROR: ${VALUE} refused on port 5432`);
+      const out = runHook(
+        { tool_name: 'Bash', session_id: session, tool_response: bashResult(stdout) },
+        { OMC_HOME: omcHome, OMC_ENABLE_TOOLS: 'secrets', OMC_COMPRESS_OUTPUT: mode, OMC_OUTPUT_INDEX: '1' },
+      );
+
+      expect(out.hookSpecificOutput.additionalContext).toContain('[SECRETS] the secret store cannot be read');
+      expect(JSON.stringify(out)).not.toContain('[omc-compressed: ');
+      expect(JSON.stringify(out)).not.toContain('output_fetch');
+      expect(existsSync(join(stateRoot, 'state', 'compress', session))).toBe(false);
+      expect(existsSync(join(stateRoot, 'state', 'fts', 'output.db'))).toBe(false);
+      const written = existsSync(stateRoot) ? (readdirSync(stateRoot, { recursive: true }) as string[]) : [];
+      for (const name of written) {
+        const file = join(stateRoot, name);
+        if (statSync(file).isFile()) expect(readFileSync(file, 'utf8')).not.toContain(VALUE);
+      }
+    } finally {
+      rmSync(omcHome, { recursive: true, force: true });
+    }
   });
 });

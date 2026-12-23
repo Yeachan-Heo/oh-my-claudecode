@@ -286,6 +286,24 @@ describe('sandbox guard in the careful mode, after the refusals of the other gua
   });
 });
 
+describe('sandbox guard and the secrets group', () => {
+  const SECRETS = { OMC_ENABLE_TOOLS: 'sandbox-run,secrets' };
+
+  it('refuses a run that names the secret store, reads a secret or holds a marker, and only with the group on', () => {
+    const runs = [
+      { language: 'bash', code: 'cat ~/.omc/secrets/store.json' },
+      { language: 'python', code: "print(open('.omc/secrets/store.json').read())" },
+      { language: 'bash', code: 'omc secret get STRIPE_KEY --nonce abc' },
+      { language: 'bash', code: 'echo "{{omc-secret:STRIPE_KEY}}"' },
+    ];
+    for (const run of runs) {
+      expect(reasonOf(callTool(SANDBOX_RUN, run, null, SECRETS)), run.code).toContain('[SECRETS]');
+      expect(reasonOf(callTool(SANDBOX_RUN, run)), run.code).toBeNull();
+    }
+    expect(reasonOf(callTool(SANDBOX_BATCH, { commands: ['echo ok', 'cat ~/.omc/secrets/store.json'] }, null, SECRETS))).toContain('[SECRETS]');
+  });
+});
+
 describe('sandbox guard and the PR authority gate (OMC_PR_AUTHORITY_GATE=1)', () => {
   const PR_GATE = { OMC_PR_AUTHORITY_GATE: '1' };
   const WIDENING_SETTINGS = '{\n  "permissions": {\n    "allow": ["Bash(*)"]\n  }\n}\n';

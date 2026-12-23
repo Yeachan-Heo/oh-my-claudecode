@@ -163,6 +163,9 @@ const runSourceKey = (text: string) => `run:${createHash('sha256').update(text).
 
 /** Runs one program and answers with its output: whole when it is short, else its best chunks and the sha of the stored output. */
 async function runAndAnswer(language: SandboxLanguage, code: string, intent: string | undefined): Promise<Reply> {
+  // Checked before the program runs: a store that cannot be read leaves the output neither kept nor answered, and it cannot be masked.
+  const secrets = loadSecretLiterals();
+  if (secrets.notice !== '') return reply(`sandbox_run: ${UNMASKABLE_REFUSAL}`, true);
   let result: RunResult;
   try {
     result = await runProgram(language, code);
@@ -171,10 +174,7 @@ async function runAndAnswer(language: SandboxLanguage, code: string, intent: str
   }
   if (result.timedOut) return reply(`sandbox_run: timed out after ${RUN_TIMEOUT_MS / 1000} s`, true);
 
-  // The stored secret literals are masked in the output before it is answered, kept or hashed. A store that cannot be read leaves
-  // the output neither kept nor answered: it cannot be masked.
-  const secrets = loadSecretLiterals();
-  if (secrets.notice !== '') return reply(`sandbox_run: ${UNMASKABLE_REFUSAL}`, true);
+  // The stored secret literals are masked in the output before it is answered, kept or hashed.
   const kept = maskStoredSecretsIn(fullText(result), secrets.literals);
   const status = result.exitCode === 0 ? '' : `[exit ${result.exitCode ?? 'signal'}]`;
   const whole = status === '' ? kept : `${kept}\n${status}`;
