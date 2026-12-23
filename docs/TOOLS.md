@@ -31,6 +31,7 @@ Unlike skills that users invoke directly, tools are used internally by agents du
 - [Hindsight](#hindsight) — Memory server tools (opt-in, `OMC_ENABLE_TOOLS=hindsight`)
 - [Archive](#archive) — Lists and reads zip, tar and tar.gz archives (opt-in with `OMC_ENABLE_TOOLS=archive`)
 - [Mermaid](#mermaid) — Renders Mermaid diagrams to text (opt-in with `OMC_ENABLE_TOOLS=mermaid`)
+- [SSH](#ssh) — Runs commands on hosts from the ssh host registry (opt-in with `OMC_ENABLE_TOOLS=ssh`)
 - [Telegram](#telegram) — Sends a project file to the Telegram chat (opt-in with `OMC_ENABLE_TOOLS=telegram`)
 - [GitHub](#github) — Reads GitHub issues and pull requests through the gh CLI (opt-in with `OMC_ENABLE_TOOLS=github`)
 - [Disabling Tool Groups](#disabling-tool-groups) — Hide tool groups with `OMC_DISABLE_TOOLS`
@@ -1079,23 +1080,23 @@ An `outcome_unknown` effect is settled only by a later provider answer: a retry 
 
 ## Sandbox
 
-The sandbox tools snapshot the working tree and fork it into isolated detached worktrees under `.omc/sandboxes/`. The parent's tracked files are not changed. Set `OMC_ENABLE_TOOLS=sandbox` to register them. The checkpoint refs and the holder registry are shared by every linked worktree of the repository, so a released snapshot is removed only when no worktree still holds it.
+The sandbox tools snapshot the working tree and fork it into isolated detached worktrees under `.omc/sandboxes/`. The parent's tracked files are not changed. Set `OMC_ENABLE_TOOLS=sandbox` to register them.
 
 #### `sandbox_snapshot`
 
-Takes an OMC checkpoint of the working tree (tracked, modified and untracked files) and returns its snapshot id. A snapshot stays in the repository's checkpoint refs until `sandbox_release` drops the parent's hold.
+Takes an OMC checkpoint of the working tree (tracked, modified and untracked files) and returns its snapshot id. A snapshot stays under `refs/omc/sandboxes/<registry key>/` until `sandbox_release` drops the parent's hold; the `omc checkpoint` list and rollback never see it. A submodule worktree with uncommitted changes is refused as `submodule_dirty`, and a nested Git repository that is not a declared submodule is refused as `embedded_repository`.
 
 #### `sandbox_fork`
 
-Arguments: `snapshot_id` (from `sandbox_snapshot`). Adds a detached worktree with the snapshot files and returns the branch id and its location.
+Arguments: `snapshot_id` (from `sandbox_snapshot`). Adds a detached worktree with the snapshot files, materializing initialized submodules, and returns the branch id and its location.
 
 #### `sandbox_destroy`
 
-Arguments: `branch_id` (from `sandbox_fork`). Removes the branch worktree and releases the branch's hold on the snapshot; a repeated call is a no-op. A branch whose recorded location lies outside `.omc/sandboxes/` is refused as `unsafe_branch_location` and nothing is removed.
+Arguments: `branch_id` (from `sandbox_fork`). Removes the branch worktree and releases the branch's hold on the snapshot; a repeated call is a no-op. A branch whose recorded location lies outside `.omc/sandboxes/`, is a symlink, or belongs to another repository is refused as `unsafe_branch_location` and nothing is removed. A branch that contains another live worktree of this repository is refused as `branch_has_descendants`, and a branch whose own state still holds snapshots is refused as `branch_has_snapshots`; destroy or release those first.
 
 #### `sandbox_release`
 
-Arguments: `snapshot_id` (from `sandbox_snapshot`). Drops the parent's hold on the snapshot. The snapshot and its `refs/omc/checkpoints/` ref are removed once no branch holds it; a repeated call is a no-op.
+Arguments: `snapshot_id` (from `sandbox_snapshot`). Drops the parent's hold on the snapshot. The snapshot and its retention ref are removed once no branch holds it; a repeated call is a no-op.
 
 #### `sandbox_list`
 
@@ -1176,10 +1177,10 @@ Shows the file with a header line (`encoding`, `eol`, `bom`, `confidence`, line 
 #### `text_edit`
 
 ```
-text_edit(path="src/legacy.txt", old_string="abc", new_string="xyz")
+text_edit(path="src/legacy.txt", old_string="abc", new_string="xyz", encoding="Shift_JIS")
 ```
 
-Replaces `old_string` once (or every match with `replace_all`) and keeps the encoding, byte order mark, line ends and file mode. The file must lie inside the project. The edit is refused when `new_string` has a character the encoding cannot hold, or when the file does not decode and encode back to the same bytes.
+Replaces `old_string` once (or every match with `replace_all`) and keeps the encoding, byte order mark, line ends and file mode. The file must lie inside the project. The edit is refused when `new_string` has a character the encoding cannot hold, when the file does not decode and encode back to the same bytes, or when its encoding was only guessed; pass `encoding` to name it.
 
 ---
 

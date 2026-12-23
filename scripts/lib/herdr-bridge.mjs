@@ -15,7 +15,7 @@ import { createConnection } from 'node:net';
 import { dirname, isAbsolute, join } from 'node:path';
 import { atomicWriteFileSync } from './atomic-write.mjs';
 import { maskSecrets } from './jev-mask.mjs';
-import { acquireStateFileLockSync, releaseStateFileLockSync, withStateFileLockSync } from './state-lock.mjs';
+import { acquireStateFileLockSync, processStartIdentity, releaseStateFileLockSync, withStateFileLockSync } from './state-lock.mjs';
 import { resolveOmcStateRoot, resolveSessionStatePathsForHook } from './state-root.mjs';
 
 export const HERDR_BRIDGE_SOURCE = 'omc:runtime';
@@ -24,21 +24,29 @@ export const HERDR_BRIDGE_AGENT = 'claude';
 const CLI_TIMEOUT_MS = 5000;
 // The seq lock is taken synchronously, before the report's first await: a few short retries, a 50 ms probe of a dead owner, and at most
 // 100 ms overall. When the lock is not taken, no report is sent: a clock value issued without the lock can equal another process's value
-// in the same millisecond, and Herdr drops the later report. A standalone report (herdr-report.mjs) waits up to 3 s, the transport's limit.
+// in the same millisecond, and Herdr drops the later report. A standalone report (herdr-report.mjs) waits up to 500 ms for the seq lock and each transport call uses
+// STANDALONE_TRANSPORT_TIMEOUT_MS. Its hook registration allows 5 s: the worst case is the seq lock, the authority claim, the socket and the
+// CLI calls and the authority restore, 500 + 500 + 2 * 1000 + 500 = 3500 ms.
 const HOOK_SEQ_LOCK = { attempts: 3, busyTimeoutMs: 20, processProbeTimeoutMs: 50, overallTimeoutMs: 100 };
-const STANDALONE_SEQ_LOCK = { overallTimeoutMs: 3000 };
+const STANDALONE_SEQ_LOCK = { overallTimeoutMs: 500 };
+export const STANDALONE_TRANSPORT_TIMEOUT_MS = 1000;
 export const MAX_MESSAGE_LEN = 120;
 // A state file that has not been written for this long no longer counts as an active workflow (persistent-mode reads it the same way).
 const LEGACY_STATE_MAX_AGE_MS = 2 * 60 * 60 * 1000;
 // A team's status whose reason matches this counts as blocked on the user. This is free text: no worker field marks user blocks yet.
 const USER_BLOCK_REASON = /(user|input|approval|permission|decision|confirm)/i;
-const TEAM_TERMINAL_PHASES = new Set(['completed', 'failed']);
 const ABS_PATH_PATTERN = /(?:\/[^\s:]+){2,}|[a-zA-Z]:\\[^\s]+/g;
 // Hooks wait for the bridge at most this long; the report may still finish after the hook moves on.
 const HOOK_BUDGET_MS = 250;
 const SEQ_LOCK_BUSY_REASON = 'seq lock busy: no report sent';
 const AUTHORITY_LOCK_BUSY_REASON = 'authority lock busy: no report sent';
 const PANE_ID_PATTERN = /^w[0-9a-z]+:p[0-9a-z]+$/i;
+// Bounds the start-identity probe of an owner process. A probe that cannot answer in time (a cold PowerShell on Windows) keeps the pid-only check.
+const OWNER_START_PROBE_MS = 300;
+// Windows: the start probe runs PowerShell, which does not answer within the probe bound; the pid-only check applies there.
+function ownerStartProbe(pid) {
+  return process.platform === 'win32' ? null : processStartIdentity(pid, OWNER_START_PROBE_MS);
+}
 const BLOCKING_NOTIFICATIONS = new Set([
   'permission_prompt',
   'elicitation_dialog',
@@ -54,6 +62,17 @@ export function herdrInPane(env = process.env) {
 /** Gate: OMC_HERDR_BRIDGE=1, inside a Herdr pane, with a well-formed pane id. */
 export function herdrBridgeEnabled(env = process.env) {
   return env.OMC_HERDR_BRIDGE === '1' && herdrInPane(env);
+}
+
+/**
+ * A session nested in another one (for example `claude -p` run by OMC itself) inherits the pane variables of its parent and must not
+ * move the parent's pane. CLAUDE_CODE_ENTRYPOINT names the entry point of the session: unset or `cli` is the interactive terminal session;
+ * any other value is non-interactive. A nested session can inherit `cli` from its parent, so reportHerdrLifecycle also skips a session
+ * whose pane record names another live session.
+ */
+export function isNestedNonInteractive(env = process.env) {
+  const entrypoint = typeof env.CLAUDE_CODE_ENTRYPOINT === 'string' ? env.CLAUDE_CODE_ENTRYPOINT.trim() : '';
+  return entrypoint !== '' && entrypoint !== 'cli';
 }
 
 /** A transport the bridge can reach: the socket, or a trust-pinned binary. */
@@ -403,11 +422,13 @@ function claimPaneAuthority(stateRoot, { paneId, sessionId, ownerPid, seq, lock 
     const existing = readJson(path);
     if (Number.isFinite(existing?.seq) && existing.seq > seq) return { acquired: true, claimed: false, raw };
     const now = new Date().toISOString();
+    const ownerStart = ownerStartProbe(ownerPid);
     mkdirSync(dirname(path), { recursive: true });
     atomicWriteFileSync(path, `${JSON.stringify({
       pane_id: paneId,
       source: HERDR_BRIDGE_SOURCE,
       owner_pid: ownerPid,
+      owner_start: ownerStart && ownerStart !== 'absent' ? ownerStart : null,
       session_id: sessionId ?? existing?.session_id,
       seq,
       acquired_at: existing?.acquired_at ?? now,
@@ -450,6 +471,32 @@ function paneOwnedByAnotherSession(stateRoot, paneId, sessionId) {
   return typeof record?.session_id === 'string' && record.session_id !== sessionId;
 }
 
+/**
+ * True when the pane's authority record names another session whose owner process is alive and is not this session's owner. A nested
+ * `claude -p` can inherit CLAUDE_CODE_ENTRYPOINT=cli, so this record is the second signal that a session is nested. A /clear or /resume
+ * keeps the owner process, so the successor session is not treated as nested.
+ */
+function paneOwnedByLiveOtherSession(stateRoot, paneId, sessionId, ownerPid) {
+  if (!sessionId) return false;
+  const record = readJson(herdrAuthorityPath(stateRoot, paneId));
+  if (typeof record?.session_id !== 'string' || record.session_id === sessionId) return false;
+  if (record.owner_pid === ownerPid) return false;
+  return recordOwnerAlive(record);
+}
+
+/**
+ * True when the record's owner process is alive. The record names the owner by pid and the start identity taken when the record was
+ * written: a pid reused by another process has another start identity, so the owner is gone. Without a recorded identity, or when the
+ * probe cannot tell, the pid decides.
+ */
+function recordOwnerAlive(record) {
+  if (!ownerAlive(record.owner_pid)) return false;
+  if (typeof record.owner_start !== 'string') return true;
+  const current = ownerStartProbe(record.owner_pid);
+  if (current === 'absent') return false;
+  return current === null || current === record.owner_start;
+}
+
 function ownerAlive(pid) {
   if (!Number.isSafeInteger(pid) || pid <= 0) return false;
   try {
@@ -465,7 +512,7 @@ function ownerAlive(pid) {
 export function reconcileStaleAuthority(stateRoot) {
   let cleared = false;
   for (const { path, record } of authorityFiles(stateRoot)) {
-    if (ownerAlive(record.owner_pid)) continue;
+    if (recordOwnerAlive(record)) continue;
     rmSync(path, { force: true });
     cleared = true;
   }
@@ -534,8 +581,44 @@ function currentWorkerNames(teamDir, manifest) {
 }
 
 /**
+ * The task records the team runtime writes: state/team/<team>/tasks/<id>.json, each with its status and optional retry metadata. A record
+ * that cannot be read counts as an open task.
+ */
+function readTeamTasks(teamDir) {
+  const tasksDir = join(teamDir, 'tasks');
+  let names;
+  try {
+    names = readdirSync(tasksDir).filter((name) => name.endsWith('.json'));
+  } catch {
+    return [];
+  }
+  return names.map((name) => {
+    const task = readJson(join(tasksDir, name));
+    return task && typeof task === 'object' ? task : { status: 'pending' };
+  });
+}
+
+/**
+ * A team is over when its tasks are settled: none pending, blocked or in progress, and no failed task with retries left. A team with no
+ * task records yet is not over. The runtime's own phase (inferPhase in src/team/phase-controller.ts) is not stored on disk, so the rule
+ * is derived here from the same task records and the same retry defaults (retryCount 0, maxRetries 3): a failed task without retry metadata
+ * still has retries left.
+ */
+function teamIsOver(tasks) {
+  if (tasks.length === 0) return false;
+  for (const task of tasks) {
+    if (task.status === 'pending' || task.status === 'blocked' || task.status === 'in_progress') return false;
+    const meta = task.metadata ?? {};
+    const failed = task.status === 'failed' || (task.status === 'completed' && meta.permanentlyFailed === true);
+    const retriesLeft = (meta.retryCount ?? 0) < (meta.maxRetries ?? 3);
+    if (failed && retriesLeft) return false;
+  }
+  return true;
+}
+
+/**
  * The worker statuses of the teams this session leads: state/team/<team>/workers/<worker>/status.json. A team is read only when its
- * manifest names this session as leader and its phase is not terminal (the canonical team reader's rule). Only workers the team
+ * manifest names this session as leader and its tasks are not all over (teamIsOver). Only workers the team
  * still lists count, so a scale-down leaves no vote behind in its remaining status directory. A status written before its team
  * started belongs to an older run and is not read.
  */
@@ -545,9 +628,8 @@ function readTeamWorkers(stateRoot, sessionId) {
   for (const team of subdirectories(teamsDir)) {
     const teamDir = join(teamsDir, team);
     const manifest = readJson(join(teamDir, 'manifest.json'));
-    const phase = readJson(join(teamDir, 'phase-state.json'));
-    if (!manifest || !phase || !sessionId || manifest.leader?.session_id !== sessionId) continue;
-    if (TEAM_TERMINAL_PHASES.has(phase.current_phase)) continue;
+    if (!manifest || !sessionId || manifest.leader?.session_id !== sessionId) continue;
+    if (teamIsOver(readTeamTasks(teamDir))) continue;
     const startedAt = Date.parse(manifest.created_at);
     const members = currentWorkerNames(teamDir, manifest);
     for (const name of subdirectories(join(teamDir, 'workers'))) {
@@ -604,6 +686,7 @@ function skipped(reason) {
  */
 export async function reportHerdrLifecycle(event, input = {}, env = process.env, options = {}) {
   if (!herdrBridgeEnabled(env)) return skipped('herdr-not-detected');
+  if (isNestedNonInteractive(env)) return skipped('nested non-interactive session');
   if (!hasTransport(env)) {
     return skipped('no herdr transport (HERDR_SOCKET_PATH or an absolute HERDR_BIN_PATH)');
   }
@@ -613,6 +696,7 @@ export async function reportHerdrLifecycle(event, input = {}, env = process.env,
     const stateRoot = options.stateRoot ?? await resolveOmcStateRoot(cwd);
     const paneId = env.HERDR_PANE_ID;
     const sessionId = typeof payload.session_id === 'string' ? payload.session_id : undefined;
+    if (paneOwnedByLiveOtherSession(stateRoot, paneId, sessionId, sessionOwnerPid(env))) return skipped('pane owned by another live session');
     if (event === 'SessionStart') reconcileStaleAuthority(stateRoot);
     const seqLock = options.seqLock ?? STANDALONE_SEQ_LOCK;
     // A /clear or /resume ends this session and a new one follows in the same pane, so a running workflow keeps the pane.

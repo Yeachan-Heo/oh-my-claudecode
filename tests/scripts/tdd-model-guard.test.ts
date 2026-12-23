@@ -153,6 +153,18 @@ describe('TDD model check through the production hook entry (command variant, OM
     expect(modelCalls(), 'the model is not asked').toBe(0);
   });
 
+  it('asks the model once for a patch that writes two source files, and names both', () => {
+    runHook(SKILL_TDD, MODEL_ON);
+    const promptFile = join(dir, 'patch-prompt.txt');
+    const run = runHook({
+      tool_name: 'mcp__plugin_oh-my-claudecode_t__apply_patch',
+      tool_input: { input: '*** Begin Patch\n*** Update File: src/a.ts\n@@\n-a\n+b\n*** Update File: src/b.ts\n@@\n-a\n+b\n*** End Patch' },
+    }, { ...MODEL_ON, STUB_ANSWER: 'ALLOW', STUB_PROMPT: promptFile });
+    expect(run.denied, `allowed by the model: ${run.detail}`).toBe(false);
+    expect(readFileSync(mark, 'utf8').match(/called/g), 'one call for the whole patch').toHaveLength(1);
+    expect(readFileSync(promptFile, 'utf8')).toContain('Files: src/a.ts, src/b.ts');
+  });
+
   it('describes the test state as not red when a green run is newer than the red run', () => {
     runHook(SKILL_TDD, MODEL_ON);
     runHookOn('post-tool-verifier.mjs', {
@@ -181,6 +193,19 @@ describe('TDD model check through the production hook entry (command variant, OM
     expect(existsSync(mark), 'the stub was not called').toBe(false);
   });
 
+  it('with OMC_TDD_GUARD=1 and no OMC_TDD_GUARD_MODEL a source write passes the order rule without asking the model', () => {
+    runHook(SKILL_TDD, { OMC_TDD_GUARD: '1' });
+    runHookOn('post-tool-verifier.mjs', {
+      hook_event_name: 'PostToolUse',
+      tool_name: 'Edit',
+      tool_input: { file_path: 'src/a.test.ts', old_string: 'a', new_string: 'b' },
+      tool_response: { success: true },
+    }, { OMC_TDD_GUARD: '1' });
+    const run = runHook(EDIT_SOURCE, { OMC_TDD_GUARD: '1' });
+    expect(run.denied, `the order rule allows the write; ${run.detail}`).toBe(false);
+    expect(existsSync(mark), 'the model switch is off: the stub claude is not called').toBe(false);
+  });
+
   it('without OMC_TDD_GUARD_MODEL=1 the model is not asked', () => {
     runHook(SKILL_TDD, {});
     const run = runHook(EDIT_SOURCE, {});
@@ -190,6 +215,20 @@ describe('TDD model check through the production hook entry (command variant, OM
 });
 
 describe('claude launcher (scripts/provider/lib/claude-child.cjs)', () => {
+  it('reports a temporary directory that cannot be created as an error and does not reject', async () => {
+    const { runClaudeChild } = require('../../scripts/provider/lib/claude-child.cjs');
+    const saved = process.env.TMPDIR;
+    process.env.TMPDIR = join(dir, 'missing', 'tmp');
+    try {
+      const result = await runClaudeChild({ prompt: '', timeoutMs: 5000, env: { PATH: process.env.PATH ?? '' } });
+      expect(result.error, 'the failed mkdtemp is reported in error').toBeTruthy();
+      expect(result.code, 'no child was started').toBeNull();
+    } finally {
+      if (saved === undefined) delete process.env.TMPDIR;
+      else process.env.TMPDIR = saved;
+    }
+  });
+
   it('stops a child that runs past its time limit and reports it as timed out', async () => {
     const { runClaudeChild } = require('../../scripts/provider/lib/claude-child.cjs');
     const hang = join(dir, 'hang-claude');

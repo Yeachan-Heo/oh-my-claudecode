@@ -59,7 +59,13 @@ async function runWatchComments(options: WatchCommentsOptions): Promise<void> {
   // The watcher and its sinks load on this command only: the reply listener they reach is not needed by any other command.
   const { deliverToChannelInbox } = await import('../../features/ai-comments/channel-inbox.js');
   const { deliverToTmuxPane, startAiCommentWatch } = await import('../../features/ai-comments/watch.js');
-  const root = getGitTopLevel() ?? process.cwd();
+  const top = getGitTopLevel();
+  if (top === null) {
+    console.error('omc watch comments needs a git repository: run it inside one.');
+    process.exitCode = 1;
+    return;
+  }
+  const root = top;
   const omcRoot = getOmcRoot(root);
 
   let deliver: Parameters<typeof startAiCommentWatch>[0]['deliver'];
@@ -69,16 +75,16 @@ async function runWatchComments(options: WatchCommentsOptions): Promise<void> {
     deliver = (delivery) => deliverToChannelInbox(omcRoot, delivery);
     target = 'the omc-channel server';
   } else {
-    // Without --pane there is no default target: the pane the watcher runs in (TMUX_PANE) is refused, so nothing is typed into it.
-    const ownPane = process.env.TMUX_PANE?.trim();
-    if (options.pane === undefined && ownPane) {
-      console.error(`omc watch comments: pane ${ownPane} is the watcher's own pane; nothing was sent. Pass --pane %<id> of the pane that runs the agent.`);
-      process.exitCode = 1;
-      return;
-    }
+    // There is no default target: the pane is the one named by --pane.
     const paneId = options.pane;
     if (!paneId || !/^%\d+$/.test(paneId)) {
       console.error('No tmux pane to send to. Pass --pane %<id> of the pane that runs the agent.');
+      process.exitCode = 1;
+      return;
+    }
+    // The watcher's own pane (TMUX_PANE) is refused even when it is named: typing into it would type into the watcher.
+    if (paneId === process.env.TMUX_PANE?.trim()) {
+      console.error(`omc watch comments: pane ${paneId} is the watcher's own pane; nothing was sent. Pass --pane %<id> of the pane that runs the agent.`);
       process.exitCode = 1;
       return;
     }
@@ -86,15 +92,22 @@ async function runWatchComments(options: WatchCommentsOptions): Promise<void> {
     target = `tmux pane ${paneId}`;
   }
 
+  let fatal = false;
   const handle = startAiCommentWatch({
     root,
     omcRoot,
     deliver,
     includeCommitted: options.includeCommitted === true,
     onFatal: () => {
+      fatal = true;
       process.exitCode = 1;
     },
   });
+  // A watch that stopped while it started (out of inotify watches) covers nothing: it must not say that it watches.
+  if (fatal) {
+    handle.close();
+    return;
+  }
   console.log(`Watching ${root} for AI comments; sending to ${target}.`);
 
   const stop = () => {

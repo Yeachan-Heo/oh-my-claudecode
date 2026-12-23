@@ -12,10 +12,11 @@
 // state lock and is atomic. Each stamp is a millisecond time that is strictly greater than every stamp already in the file,
 // so two events in the same millisecond keep their order. The decision reads the file only. Every failure lets the call through.
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { basename, dirname, extname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { atomicWriteFileSync, withStateFileLockSync } from './atomic-write.mjs';
 import { bashWriteTargets, anyPathJudge } from './bash-write-targets.mjs';
+import { patchTargetsOf, patchWrittenTargetsOf, patchWriterRoot } from './patch-targets.mjs';
 import { resolveTddRulesRoot } from './state-root.mjs';
 import { tokenizeBash, wordValue } from './shell-parse.mjs';
 
@@ -43,10 +44,45 @@ const MODES = new Map([
   ['always-strict', { strict: true, needsSkill: false }],
 ]);
 
-// The tools that write a file. The PreToolUse guard refuses them and the PostToolUse recorder sets the state for them, so both read this set.
-export const TDD_WRITE_TOOLS = new Set(['Write', 'Edit', 'MultiEdit', 'NotebookEdit']);
+// The tools that write a file. The PreToolUse guard refuses them and the PostToolUse recorder sets the state for them (isTddWriteCall).
+const TDD_WRITE_TOOLS = new Set(['Write', 'Edit', 'MultiEdit', 'NotebookEdit']);
+// The MCP write tools of the patch group, by bare name (the name without its server prefix): they name their files in path fields or
+// patch headers. apply_patch_undo is not one: it names no file, so the guard cannot judge its target.
+const TDD_PATCH_WRITE_TOOLS = new Set(['apply_patch', 'text_edit']);
+// The MCP write tools of this plugin (server `t`), by bare name: a call of the patch group always writes, ast_grep_replace writes only with
+// dryRun false (its default is true), lsp_rename only with apply true and OMC_LSP_APPLY=1 (lsp/apply-edit.ts lspApplyEnabled), and
+// lsp_replace_symbol whenever OMC_LSP_APPLY=1 (it has no apply flag and refuses without the variable).
+const TDD_MCP_WRITE_TOOLS = new Map([
+  ['apply_patch', () => true],
+  ['text_edit', () => true],
+  ['ast_grep_replace', (input) => input.dryRun === false],
+  ['lsp_rename', (input) => input.apply === true && process.env.OMC_LSP_APPLY === '1'],
+  ['lsp_replace_symbol', () => process.env.OMC_LSP_APPLY === '1'],
+]);
+
+/** The bare name of a tool: an MCP name without its server prefix (mcp__plugin_oh-my-claudecode_t__apply_patch is apply_patch). */
+function bareToolName(toolName) {
+  return typeof toolName === 'string' && toolName.startsWith('mcp__') ? toolName.slice(toolName.lastIndexOf('__') + 2) : toolName;
+}
+
+/** True when a tool call writes a file the guard tracks: a write tool of TDD_WRITE_TOOLS, or an MCP write of this plugin. */
+export function isTddWriteCall(toolName, toolInput) {
+  if (TDD_WRITE_TOOLS.has(toolName)) return true;
+  const writes = TDD_MCP_WRITE_TOOLS.get(bareToolName(toolName));
+  return writes !== undefined && writes(toolInput && typeof toolInput === 'object' ? toolInput : {});
+}
 
 const WRITE_PATH_FIELDS = ['file_path', 'filePath', 'notebook_path', 'path', 'file'];
+const TEST_DIRS = new Set(['test', 'tests', 'Tests', '__tests__', 'spec', 'e2e', '__mocks__', 'fixtures', 'androidTest']);
+// A .NET test project directory (MyApp.Tests, MyApp.UnitTests).
+const TEST_PROJECT_DIR = /\.[A-Za-z0-9]*Tests$/;
+// Test file names. The capital T after a lower-case letter or digit keeps Latest.cs and Contest.java out; a Java, Kotlin, PHP,
+// .NET or Swift test is named FooTest or FooTests.
+const TEST_FILE_PATTERNS = [
+  /\.test\./, /\.spec\./, /_test\.go$/, /^test_.*\.py$/, /_test\.py$/,
+  /[a-z0-9]Tests?\.(?:cs|swift|java|kt|php)$/,
+  /^conftest\.py$/, /^(?:vitest|jest|test|playwright|mocha|global)\.setup\.[cm]?[jt]sx?$/, /^setupTests\.[cm]?[jt]sx?$/,
+];
 const SOURCE_EXTENSIONS = new Set(['.ts', '.tsx', '.js', '.jsx', '.mjs', '.cjs', '.py', '.go', '.rs', '.java', '.kt', '.rb', '.php', '.cs', '.c', '.cc', '.cpp', '.h', '.hpp', '.swift', '.scala']);
 
 export const ORDER_REFUSAL = '[TDD GUARD] write the failing test first: no test file was edited since the last green test run. '
@@ -54,7 +90,7 @@ export const ORDER_REFUSAL = '[TDD GUARD] write the failing test first: no test 
 export const ORDER_REFUSAL_FIRST = '[TDD GUARD] write the failing test first: no test file was edited yet. '
   + 'Edit the test for this change, run it and watch it fail, then change the source.';
 export const STRICT_REFUSAL = '[TDD GUARD] run the test and watch it fail first: the last red run is older than the last test edit or the last green run. '
-  + 'Run the test command directly, without a pipe (|), || or ;, so that its failure is recorded. '
+  + 'Run the test command directly, without a pipe (|), || or ; and without a redirect to a file (2>&1 is fine), so that its failure is recorded. '
   + 'Accepted forms: npm test, npm run test, pnpm run test, yarn test, bun test, npx vitest, pnpm exec vitest, vitest, jest, '
   + 'pytest, uv run pytest, go test, cargo test, make test, mvn test, ./gradlew test, dotnet test, deno test, node --test.';
 
@@ -93,20 +129,17 @@ export function tddProjectRoot(cwd) {
   return start;
 }
 
-/** Path of a write relative to the project root, '/' separated; null when there is no path or it lies outside the root. */
+/** Path of a write relative to the project root, '/' separated; '.' for the root. A write that names no path targets the working
+ * directory (ast_grep_replace defaults its path to '.'). Null when the path lies outside the root. */
 export function relativeWritePath(data, cwd) {
   const root = tddProjectRoot(cwd);
-  for (const input of [data?.tool_input, data?.toolInput]) {
-    if (input === null || typeof input !== 'object' || Array.isArray(input)) continue;
-    for (const field of WRITE_PATH_FIELDS) {
-      const value = input[field];
-      if (typeof value !== 'string' || value.trim() === '') continue;
-      const rel = relative(root, resolve(cwd, value));
-      if (rel === '' || rel === '..' || rel.startsWith(`..${sep}`) || isAbsolute(rel)) return null;
-      return rel.split(sep).join('/');
-    }
-  }
-  return null;
+  const named = [data?.tool_input, data?.toolInput]
+    .filter((input) => input !== null && typeof input === 'object' && !Array.isArray(input))
+    .flatMap((input) => WRITE_PATH_FIELDS.map((field) => input[field]))
+    .find((value) => typeof value === 'string' && value.trim() !== '');
+  const rel = relative(root, resolve(cwd, named ?? '.'));
+  if (rel === '..' || rel.startsWith(`..${sep}`) || isAbsolute(rel)) return null;
+  return rel === '' ? '.' : rel.split(sep).join('/');
 }
 
 /**
@@ -126,11 +159,19 @@ export function bashWriteRels(command, cwd) {
   return rels;
 }
 
+/** The built-in detection: a test file, or a test directory or a path under one (relative path, '/' separated). */
+function isBuiltinTestPath(rel) {
+  const parts = rel.split('/');
+  const name = parts[parts.length - 1];
+  if (parts.some((part) => TEST_DIRS.has(part) || TEST_PROJECT_DIR.test(part))) return true;
+  return TEST_FILE_PATTERNS.some((pattern) => pattern.test(name));
+}
+
 // The hardening keeps every path a command names, the metadata changes too: chmod, touch and the other metadata commands change the guard files as well.
 const hardeningJudge = { ...anyPathJudge, keep: () => true };
 
 /**
- * The writes of a write tool call (Write, Edit, MultiEdit, NotebookEdit) or a Bash command, whatever their place, as `{what, path}`: `what` is the
+ * The writes of a write tool call (isTddWriteCall) or a Bash command, whatever their place, as `{what, path}`: `what` is the
  * command the scanner found (the tool name for a write tool), `path` an absolute path. The Bash targets the scanner cannot read to its end are not
  * listed. Other tools write nothing and give no path.
  */
@@ -141,12 +182,14 @@ export function absoluteWriteTargets(toolName, data, cwd) {
     if (typeof command !== 'string' || command.trim() === '') return [];
     return bashWriteTargets(tokenizeBash(command), { cwd, judge: hardeningJudge }).filter((t) => !t.unread).map((t) => ({ what: t.what, path: t.path }));
   }
+  // A patch call also names the files of its patch headers, resolved against the root the patch writer uses.
+  const patch = TDD_PATCH_WRITE_TOOLS.has(bareToolName(toolName));
+  const root = patch ? patchWriterRoot(cwd) : cwd;
   const targets = [];
   for (const input of [data?.tool_input, data?.toolInput]) {
     if (input === null || typeof input !== 'object' || Array.isArray(input)) continue;
-    for (const field of WRITE_PATH_FIELDS) {
-      const value = input[field];
-      if (typeof value === 'string' && value.trim() !== '') targets.push({ what: toolName, path: resolve(cwd, value) });
+    for (const value of [...WRITE_PATH_FIELDS.map((field) => input[field]), ...(patch ? patchTargetsOf(input) : [])]) {
+      if (typeof value === 'string' && value.trim() !== '') targets.push({ what: toolName, path: resolve(root, value) });
     }
   }
   return targets;
@@ -204,6 +247,8 @@ function globMayNameGuard(path, rulesRoot, stateRoot) {
 
 // The rules of the guard: <rules root>/tdd-guard/rules.json (the rules root: resolveTddRulesRoot), read by every decision. A field the file
 // has replaces the default field of the same name. testPaths, ignore: globs over the path relative to the project ('/' separated; `*` is one segment, `**` any number).
+// While testPaths holds every default glob, the built-in detection (isBuiltinTestPath) applies too: it also knows Tests/, androidTest/,
+// *.Tests project directories, FooTest.java and the other JVM, .NET, PHP and Swift names, conftest.py and the test setup files.
 // sourceExt: the extensions of the guarded source files.
 export const DEFAULT_TDD_RULES = Object.freeze({
   testPaths: ['**/*.test.*', '**/*.spec.*', '**/*_test.go', '**/test_*.py', '**/*_test.py', '**/test/**', '**/tests/**', '**/__tests__/**', '**/spec/**', '**/e2e/**', '**/__mocks__/**', '**/fixtures/**'],
@@ -254,8 +299,9 @@ function compiledRules(rules) {
   return { ...rules, testRes: rules.testPaths.map(globToRegExp), ignoreRes: rules.ignore.map(globToRegExp), exts: new Set(rules.sourceExt) };
 }
 
-/** A test file: the path (relative, '/' separated) matches a testPaths glob. */
+/** A test file: the path (relative, '/' separated) matches a testPaths glob, or the built-in detection while testPaths keeps every default glob. */
 export function isTestPath(rel, rules = DEFAULT_TDD_RULES) {
+  if (DEFAULT_TDD_RULES.testPaths.every((glob) => rules.testPaths.includes(glob)) && isBuiltinTestPath(rel)) return true;
   return compiledRules(rules).testRes.some((re) => re.test(rel));
 }
 
@@ -264,7 +310,27 @@ export function isGuardedSource(rel, rules = DEFAULT_TDD_RULES) {
   const compiled = compiledRules(rules);
   if (!compiled.exts.has(extname(rel.split('/').pop()))) return false;
   if (compiled.ignoreRes.some((re) => re.test(rel))) return false;
-  return !compiled.testRes.some((re) => re.test(rel));
+  return !isTestPath(rel, rules);
+}
+
+function isDirectoryPath(path) {
+  try {
+    return statSync(path).isDirectory();
+  } catch {
+    return false;
+  }
+}
+
+/** True when the rules refuse a write to `rel` (relative to `root`): a source file (isGuardedSource), or a write of an ast-grep or LSP
+ * tool to a directory or a pattern (the built-in writers and the patch group name files). A pattern (`src/**`, `src/*.Core`) and a path without an extension are refused; a path with an extension is refused only when
+ * it is a directory on disk (`src/MyApp.Core`), checked with statSync. Test files and test directories are not guarded. */
+export function isGuardedWrite(toolName, rel, root, rules = DEFAULT_TDD_RULES) {
+  if (isGuardedSource(rel, rules)) return true;
+  if (TDD_WRITE_TOOLS.has(toolName) || TDD_PATCH_WRITE_TOOLS.has(bareToolName(toolName))) return false;
+  if (rel.split('/').includes('.omc') || isTestPath(rel, rules)) return false;
+  const name = basename(rel);
+  if (name.includes('*') || extname(name) === '') return true;
+  return isDirectoryPath(join(root, rel));
 }
 
 const isStamp = (value) => typeof value === 'number' && Number.isFinite(value);
@@ -285,10 +351,35 @@ export function tddWriteRefusal(mode, state) {
   return isStamp(green) ? ORDER_REFUSAL : ORDER_REFUSAL_FIRST;
 }
 
-/** The state fields that a successful write (TDD_WRITE_TOOLS) sets: `lastTestEditAt` when the path is a test file. */
-export function tddFieldsOfWrite(data, cwd, rules = DEFAULT_TDD_RULES) {
-  const rel = relativeWritePath(data, cwd);
-  return rel !== null && isTestPath(rel, rules) ? ['lastTestEditAt'] : [];
+/** The project-relative paths ('/' separated) that a write call names. A built-in writer or an ast-grep or LSP tool names one
+ * (relativeWritePath). A patch or text call names its path fields and the files of its patch headers, resolved against the project
+ * root as the MCP writer resolves them. Paths outside the root are left out. */
+export function tddWriteTargets(toolName, data, cwd) {
+  return tddTargets(toolName, data, cwd, patchTargetsOf);
+}
+
+// The targets of tddWriteTargets. patchPaths gives the files a patch input names (all of its headers, or only the written ones).
+function tddTargets(toolName, data, cwd, patchPaths) {
+  if (!TDD_PATCH_WRITE_TOOLS.has(bareToolName(toolName))) {
+    const rel = relativeWritePath(data, cwd);
+    return rel === null ? [] : [rel];
+  }
+  const root = patchWriterRoot(cwd);
+  const inputs = [data?.tool_input, data?.toolInput].filter((input) => input !== null && typeof input === 'object' && !Array.isArray(input));
+  const values = inputs.flatMap((input) => [...WRITE_PATH_FIELDS.map((field) => input[field]), ...patchPaths(input)]);
+  const rels = [];
+  for (const value of values) {
+    if (typeof value !== 'string' || value.trim() === '') continue;
+    const rel = relative(root, resolve(root, value));
+    if (rel === '' || rel === '..' || rel.startsWith(`..${sep}`) || isAbsolute(rel)) continue;
+    rels.push(rel.split(sep).join('/'));
+  }
+  return rels;
+}
+
+/** The state fields that a successful write (isTddWriteCall) sets: `lastTestEditAt` when one of its paths is a test file. */
+export function tddFieldsOfWrite(toolName, data, cwd, rules = DEFAULT_TDD_RULES) {
+  return tddTargets(toolName, data, cwd, patchWrittenTargetsOf).some((rel) => isTestPath(rel, rules)) ? ['lastTestEditAt'] : [];
 }
 
 /**
@@ -308,6 +399,39 @@ const TEST_SUBCOMMANDS = new Map([
   ['make', 'test'], ['gradle', 'test'], ['./gradlew', 'test'],
 ]);
 
+// Tools with leading options between the tool and its subcommand (`npm --silent test`, `pnpm --filter x test`, `mvn -q test`), with the
+// options that take a value. Their options are skipped.
+const OPTION_TOOLS = new Map([
+  ['npm', ['--prefix', '-w', '--workspace']], ['pnpm', ['--filter', '-F', '--dir', '-C']], ['yarn', ['--cwd']], ['bun', []],
+  ['npx', ['-p', '--package']], ['bunx', ['--package']], ['mvn', ['-f', '-pl', '-P', '-s', '-rf']], ['make', ['-C', '-f']],
+  ['./gradlew', ['-p']], ['gradle', ['-p']], ['cargo', []], ['dotnet', []],
+]);
+// Wrappers that run the command after them: `poetry run pytest`, `bundle exec rspec`, `uv run pytest`.
+const RUN_WRAPPERS = new Map([['poetry', ['run']], ['bundle', ['exec']], ['uv', ['run']]]);
+const TIMEOUT_VALUE_FLAGS = new Set(['-k', '-s', '--kill-after', '--signal']);
+
+function skipLeadingOptions(args, valueFlags) {
+  let i = 0;
+  while (i < args.length && (args[i].startsWith('-') || args[i].startsWith('+'))) {
+    i += valueFlags.includes(args[i]) ? 2 : 1;
+  }
+  return args.slice(i);
+}
+
+/** The words of a test command without its wrappers (`timeout N`, `poetry run`, `yarn <runner>`) and leading options. */
+function unwrapTestWords(words) {
+  let rest = words;
+  if (rest[0] === 'timeout') {
+    let i = 1;
+    while (i < rest.length && rest[i].startsWith('-')) i += TIMEOUT_VALUE_FLAGS.has(rest[i]) ? 2 : 1;
+    if (i < rest.length && /^\d+(?:\.\d+)?[smhd]?$/.test(rest[i])) rest = rest.slice(i + 1);
+  }
+  if (RUN_WRAPPERS.get(rest[0])?.includes(rest[1])) rest = rest.slice(2);
+  if (OPTION_TOOLS.has(rest[0])) rest = [rest[0], ...skipLeadingOptions(rest.slice(1), OPTION_TOOLS.get(rest[0]))];
+  if (rest[0] === 'yarn' && TEST_RUNNERS.has(rest[1])) rest = rest.slice(1);
+  return rest;
+}
+
 function isCompileOnlyTestInvocation(words) {
   if (words.some((word) => word === '--no-run' || word.startsWith('--no-run='))) return true;
   if (words[0] === 'go' && words[1] === 'test') {
@@ -320,13 +444,17 @@ function isCompileOnlyTestInvocation(words) {
   if (words.some((word) => word === '--listTests' || word === '--list-tests' || word === '--listTests=true' || word === '--list-tests=true')) return true;
   // A help-only invocation prints usage and runs nothing (`node --test --help`, `go test -h`, `pytest --help`).
   if (words.some((word) => word === '--help' || word === '-h')) return true;
+  // `--version` prints the version and `vitest list` prints the test names: neither runs a test.
+  if (words.some((word) => word === '--version')) return true;
+  const runner = words.findIndex((word) => TEST_RUNNERS.has(word));
+  if (runner >= 0 && words[runner] === 'vitest' && words[runner + 1] === 'list') return true;
   return false;
 }
 
 /**
  * True for a single test command: the runners of the test list (npm test, npm run test, pnpm exec vitest, npx vitest, go test,
  * cargo test, bun test, uv run pytest, make test, pytest ...). A leading `cd <dir> &&` is allowed, since the exit code is then the
- * test's. Any other shell operator (a pipe, ||, ;, &, a subshell, a further &&) makes it not one: its exit code is not the test's.
+ * test's. Any other shell operator (a pipe, ||, ;, &, a subshell, a further &&) makes it not one: its exit code is not the test's. A file descriptor duplication (`2>&1`) is allowed; a redirection to a file makes it not one.
  */
 export function isTestCommand(command) {
   if (typeof command !== 'string') return false;
@@ -339,12 +467,25 @@ export function isTestCommand(command) {
     && tokens[1].type === 'word'
     && tokens[2].type === 'op' && tokens[2].value === '&&';
   const body = cdPrefix ? tokens.slice(3) : tokens;
-  if (body.some((token) => token.type === 'op' || token.type === 'redir')) return false;
-  const words = body.filter((token) => token.type === 'word').map((token) => String(wordValue(token, source) ?? ''));
+  const words = [];
+  for (let i = 0; i < body.length; i += 1) {
+    const token = body[i];
+    if (token.type === 'op') return false;
+    if (token.type === 'redir') {
+      // A file descriptor duplication (2>&1) keeps the exit code of the test; its digits are the target, not an argument.
+      // A redirection to a file is not a test run.
+      const target = body[i + 1];
+      if ((token.value !== '>&' && token.value !== '<&') || target?.type !== 'word' || !/^\d+$/.test(String(wordValue(target, source) ?? ''))) return false;
+      i += 1;
+      continue;
+    }
+    if (token.type === 'word') words.push(String(wordValue(token, source) ?? ''));
+  }
   while (words.length > 0 && /^[A-Za-z_][A-Za-z0-9_]*=/.test(words[0])) words.shift();
-  const [first, second, third] = words;
+  const effective = unwrapTestWords(words);
+  const [first, second, third] = effective;
   if (first === undefined) return false;
-  if (isCompileOnlyTestInvocation(words)) return false;
+  if (isCompileOnlyTestInvocation(effective)) return false;
   if (TEST_RUNNERS.has(first)) return true;
   if ((first === 'npx' || first === 'bunx') && TEST_RUNNERS.has(second)) return true;
   if (PACKAGE_MANAGERS.has(first)) {
@@ -353,7 +494,6 @@ export function isTestCommand(command) {
     if (second === 'exec' && TEST_RUNNERS.has(third)) return true;
   }
   if (TEST_SUBCOMMANDS.has(first) && TEST_SUBCOMMANDS.get(first) === second) return true;
-  if (first === 'uv' && second === 'run' && third === 'pytest') return true;
   if (first === 'node' && second === '--test') return true;
   return (first === 'python' || first === 'python3') && second === '-m' && third === 'pytest';
 }
@@ -364,8 +504,8 @@ export function isTestCommand(command) {
  * caller decides; see post-tool-verifier.mjs). A PostToolUse event without a failure marker is an exit code 0: Claude Code
  * reports a non-zero exit as a failure.
  */
-export function tddFieldsOfBash(command, { failed }) {
-  if (!isTestCommand(command)) return [];
+export function tddFieldsOfBash(command, { failed, output }) {
+  if (!isTestCommand(command) || tddTestNotRun(output)) return [];
   return failed ? ['lastRedAt'] : ['lastGreenAt'];
 }
 
@@ -377,7 +517,7 @@ function taskIdValue(value) {
 
 function taskIdFromObject(value) {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
-  for (const key of ['task_id', 'taskId', 'bash_id', 'bashId', 'id']) {
+  for (const key of ['task_id', 'taskId', 'bash_id', 'bashId', 'backgroundTaskId', 'id']) {
     const id = taskIdValue(value[key]);
     if (id) return id;
   }
@@ -443,8 +583,32 @@ export function tddTaskOutputTerminal(status) {
   return !(status && TASK_OUTPUT_NON_TERMINAL.has(status));
 }
 
+// No test ran: the runner found no test script or no test files (npm, bun, yarn, vitest, jest). Such a run is neither red nor green,
+// unless the same output also shows that tests ran (TEST_EVIDENCE_PATTERNS): a monorepo may print one such line for a package
+// without tests and a summary for another package.
+const TEST_NOT_RUN_PATTERN = /\bMissing script:|\bScript not found\b|\bCommand \\?"test\\?" not found|\bCouldn't find a script named|\bNo test files found\b|\bNo tests found\b/;
+// Evidence that tests ran: a non-zero count of passed or failed tests (a zero count is no evidence), a FAIL or ok line (in a
+// JSON-stringified output the line break is the two characters \n), a `--- PASS:` or `--- FAIL:` line (Go), a `test result:` line
+// (Cargo), a `Passed!` or `Failed!` line (dotnet) and a `BUILD SUCCESS` or `BUILD FAILED` line (Maven).
+const TEST_EVIDENCE_PATTERNS = [
+  /\b[1-9]\d*\s+(?:passed|failed|passing|failing)\b/i,
+  /(?:^|\\n|\n)\s*(?:FAIL|FAILED|ok)\b/m,
+  /^\s*--- (?:PASS|FAIL):/m,
+  /\btest result:/i,
+  /\b(?:Passed|Failed)!/,
+  /\bBUILD (?:SUCCESS|FAILED)\b/,
+];
+
+/** True when the output of a test command says that no test ran and shows no evidence that one did. The callers record neither a red nor
+ * a green run for it: foreground (tddFieldsOfBash), TaskOutput and the output file of a background run. */
+export function tddTestNotRun(output) {
+  const text = typeof output === 'string' ? output : output && typeof output === 'object' ? JSON.stringify(output) : '';
+  return TEST_NOT_RUN_PATTERN.test(text) && !TEST_EVIDENCE_PATTERNS.some((pattern) => pattern.test(text));
+}
+
 /** True when a TaskOutput result reports a failed test command. */
 export function tddTaskOutputFailed(output, status) {
+  if (tddTestNotRun(output)) return false;
   if (status && /^(?:fail(?:ed|ure)?|error|cancelled|canceled|timeout|timed_out|killed|aborted)$/.test(status)) return true;
   const text = typeof output === 'string' ? output : output && typeof output === 'object' ? JSON.stringify(output) : '';
   if (/^(?:Error: )?Exit code [1-9]\d*\s*$/m.test(text)) return true;
@@ -465,12 +629,25 @@ const GO_TEST_VALUE_FLAGS = new Set([
   '-installsuffix', '-mod', '-modfile', '-overlay', '-p', '-pkgdir', '-toolexec', '-C',
 ]);
 
-function goTestTargets(command) {
-  if (typeof command !== 'string' || !/\bgo\s+test\b/.test(command)) return null;
+/** The words of a command without its redirections: `2>&1` and `> file` are not arguments, so their targets are dropped too.
+ * Null when the command does not tokenize. */
+function commandArgWords(command) {
   const source = command.trim();
   const { tokens, errors } = tokenizeBash(source);
   if (errors.length > 0) return null;
-  const words = tokens.filter((token) => token.type === 'word').map((token) => String(wordValue(token, source) ?? ''));
+  const words = [];
+  for (let i = 0; i < tokens.length; i += 1) {
+    const token = tokens[i];
+    if (token.type === 'redir') { i += 1; continue; }
+    if (token.type === 'word') words.push(String(wordValue(token, source) ?? ''));
+  }
+  return words;
+}
+
+function goTestTargets(command) {
+  if (typeof command !== 'string' || !/\bgo\s+test\b/.test(command)) return null;
+  const words = commandArgWords(command);
+  if (words === null) return null;
   const goIndex = words.indexOf('go');
   if (goIndex < 0 || words[goIndex + 1] !== 'test') return null;
   const args = words.slice(goIndex + 2);
@@ -492,10 +669,8 @@ function goTestTargets(command) {
 // tags, so a file guarded by `//go:build integration` belongs to the package set of `go test -tags=integration ./...`.
 function goInvocationTags(command) {
   if (typeof command !== 'string') return [];
-  const source = command.trim();
-  const { tokens, errors } = tokenizeBash(source);
-  if (errors.length > 0) return [];
-  const words = tokens.filter((token) => token.type === 'word').map((token) => String(wordValue(token, source) ?? ''));
+  const words = commandArgWords(command);
+  if (words === null) return [];
   const goIndex = words.indexOf('go');
   if (goIndex < 0 || words[goIndex + 1] !== 'test') return [];
   const args = words.slice(goIndex + 2);
@@ -715,9 +890,8 @@ function effectiveTestCwd(command, cwd) {
 function cargoTestRoot(command, cwd) {
   if (typeof command !== 'string') return null;
   const source = command.trim();
-  const { tokens, errors } = tokenizeBash(source);
-  if (errors.length > 0) return null;
-  const words = tokens.filter((token) => token.type === 'word').map((token) => String(wordValue(token, source) ?? ''));
+  const words = commandArgWords(source);
+  if (words === null) return null;
   const cargoIndex = words.indexOf('cargo');
   if (cargoIndex < 0 || words[cargoIndex + 1] !== 'test') return null;
   let dir = effectiveTestCwd(source, cwd);
@@ -731,10 +905,8 @@ function cargoTestRoot(command, cwd) {
 }
 
 function cargoTargetSelection(command) {
-  const source = command.trim();
-  const { tokens, errors } = tokenizeBash(source);
-  if (errors.length > 0) return null;
-  const words = tokens.filter((token) => token.type === 'word').map((token) => String(wordValue(token, source) ?? ''));
+  const words = commandArgWords(command);
+  if (words === null) return null;
   const cargoIndex = words.indexOf('cargo');
   if (cargoIndex < 0 || words[cargoIndex + 1] !== 'test') return null;
   const args = words.slice(cargoIndex + 2);
@@ -1108,12 +1280,9 @@ export function recordTddFields(path, fields) {
   }
 }
 
-/** The three rules that the model check (tdd-model-guard.mjs) applies, the text of instructions.md by default. */
-export const DEFAULT_TDD_INSTRUCTIONS = [
-  '1. It implements behaviour that no failing test asks for yet.',
-  '2. It implements more than the failing test requires.',
-  '3. It adds more than one new test at once.',
-].join('\n') + '\n';
+/** The rule that the model check (tdd-model-guard.mjs) applies, the text of instructions.md by default. */
+export const DEFAULT_TDD_INSTRUCTIONS =
+  '1. The test state says no red test run came after the last test edit: the failing test for this change has not been seen to fail.\n';
 
 /** The rules of the model check from <rules root>/tdd-guard/instructions.md, or null when the file is absent or empty. */
 export function readTddInstructions(rulesRoot) {
