@@ -590,6 +590,8 @@ With `OMC_REPLY_ROUTES=1` the reply-listener daemon also reads chat messages tha
 
 `omc channel launch` starts Claude Code with the `omc-channel` MCP server, which pushes events from channel sources into the session. It needs `OMC_CHANNEL=1` and an interactive session (Claude Code channels are a research preview; the organization must also allow them with `channelsEnabled`). The server is kept out of the shared MCP registry, so ordinary sessions do not run its sources.
 
+`OMC_CHANNEL_SOURCES` names the sources that the server starts; the inbox is the default when it is unset. Every source needs `OMC_CHANNEL=1`.
+
 ```bash
 OMC_CHANNEL=1 omc channel launch --sources inbox -- --model sonnet
 OMC_CHANNEL=1 omc channel print-config --sources inbox

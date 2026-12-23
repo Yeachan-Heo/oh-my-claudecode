@@ -132,7 +132,6 @@ import { resolvePluginDirArg } from '../lib/plugin-dir.js';
 import { launchCommand } from './launch.js';
 import { describeActiveModelProfile, runModelProfileCommand } from './model-profile.js';
 import { interopCommand } from './interop.js';
-import { registerVoiceCommand } from './commands/voice.js';
 import { askCommand, ASK_USAGE } from './ask.js';
 import { asideCommand } from './aside.js';
 import { adaptCommand, ADAPT_OPS, ADAPT_TARGETS } from './commands/adapt.js';
@@ -2899,8 +2898,6 @@ program.addCommand(buildPolicyCommand());
 program.addCommand(guiCommand());
 program.addCommand(remoteCommand());
 program.addCommand(profileCommand());
-
-registerVoiceCommand(program);
 
 /**
  * Returns the fully-configured commander program.
