@@ -1,6 +1,6 @@
 import { afterAll, describe, expect, it } from 'vitest';
 import { execFileSync, spawnSync } from 'child_process';
-import { copyFileSync, mkdirSync, mkdtempSync, readdirSync, rmSync, symlinkSync } from 'fs';
+import { copyFileSync, mkdirSync, mkdtempSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { dirname, join, resolve } from 'path';
 import { fileURLToPath } from 'url';
@@ -221,6 +221,75 @@ describe('pre-tool-use template source extension detection', () => {
       const output = runPreToolUseHookRaw('Write', { file_path: allowed }, '/home/project', env);
       expect(hasDelegationNotice(output)).toBe(!hostIsWindows);
       expect(hasDelegationNotice(runPreToolUseHookRaw('Write', { file_path: rejected }, '/home/project', env))).toBe(true);
+    });
+
+    describe('skill curator lock', () => {
+      // A learned skill under a throwaway OMC_HOME, with its usage record locked or unlocked.
+      function learnedSkillWithUsage(locked: boolean): { home: string; skill: string } {
+        const home = mkdtempSync(join(tmpdir(), 'omc-pre-tool-curator-'));
+        const skill = join(home, 'learned.md');
+        writeFileSync(skill, '---\nid: learned\nname: learned\ndescription: d\ntriggers: [x]\nsource: extracted\n---\n\n# learned\n');
+        const curatorDir = join(home, 'omc-home', 'state', 'skill-curator');
+        mkdirSync(curatorDir, { recursive: true });
+        writeFileSync(join(curatorDir, 'usage.json'), JSON.stringify({
+          [skill]: { injections: 1, firstSeen: 1, lastInjected: 1, pinned: false, locked, adopted: false, state: 'active' },
+        }));
+        return { home, skill };
+      }
+
+      function curatorDecision(output: Record<string, unknown>): { decision?: string; reason?: string } {
+        const hookSpecificOutput = output.hookSpecificOutput as { permissionDecision?: string; permissionDecisionReason?: string } | undefined;
+        return { decision: hookSpecificOutput?.permissionDecision, reason: hookSpecificOutput?.permissionDecisionReason };
+      }
+
+      it.each(['Edit', 'Write'])('denies %s on a locked learned skill in the standalone template', (tool) => {
+        const { home, skill } = learnedSkillWithUsage(true);
+        try {
+          const decision = curatorDecision(runPreToolUseHookRaw(
+            tool,
+            { file_path: skill, old_string: 'a', new_string: 'b', content: 'c' },
+            home,
+            { OMC_HOME: join(home, 'omc-home'), OMC_SKILL_CURATOR: '1' },
+          ));
+
+          expect(decision.decision).toBe('deny');
+          expect(decision.reason).toContain('is a locked learned skill');
+        } finally {
+          rmSync(home, { recursive: true, force: true });
+        }
+      });
+
+      it('passes an unlocked learned skill when OMC_SKILL_CURATOR=1', () => {
+        const { home, skill } = learnedSkillWithUsage(false);
+        try {
+          const decision = curatorDecision(runPreToolUseHookRaw(
+            'Edit',
+            { file_path: skill, old_string: 'a', new_string: 'b' },
+            home,
+            { OMC_HOME: join(home, 'omc-home'), OMC_SKILL_CURATOR: '1' },
+          ));
+
+          expect(decision.decision).not.toBe('deny');
+        } finally {
+          rmSync(home, { recursive: true, force: true });
+        }
+      });
+
+      it('passes a locked learned skill when OMC_SKILL_CURATOR is unset', () => {
+        const { home, skill } = learnedSkillWithUsage(true);
+        try {
+          const decision = curatorDecision(runPreToolUseHookRaw(
+            'Edit',
+            { file_path: skill, old_string: 'a', new_string: 'b' },
+            home,
+            { OMC_HOME: join(home, 'omc-home'), OMC_SKILL_CURATOR: undefined },
+          ));
+
+          expect(decision.decision).not.toBe('deny');
+        } finally {
+          rmSync(home, { recursive: true, force: true });
+        }
+      });
     });
 
     it('keeps absolute project metadata and CLAUDE_CONFIG_DIR decisions in parity', () => {
