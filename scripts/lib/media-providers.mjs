@@ -23,8 +23,9 @@ export const MUSIC_MIN_TIMEOUT_MS = 120_000;
 export const RESULT_GRACE_MS = 60_000;
 // A cancel is sent after the attempt's deadline, so it has its own budget.
 const CANCEL_TIMEOUT_MS = 30_000;
-// A poll and the JSON of a reply get this window, and so does a request of a download; a cancel has its own. The start gets the
-// attempt's window (see falAdapter.start). None of them is cut to the attempt's remaining time.
+// A poll and the JSON of a reply get this window; a cancel has its own, and the start gets the attempt's window (see
+// falAdapter.start). The file download of a finished result is not under this window: it gets the time left until its result
+// deadline (see saveDownload). None of these is cut to the attempt's remaining time.
 const REQUEST_TIMEOUT_MS = 30_000;
 export const DEFAULT_FAL_BASE_URL = 'https://queue.fal.run';
 export const PROVIDER_NAMES = ['fal', 'command'];
