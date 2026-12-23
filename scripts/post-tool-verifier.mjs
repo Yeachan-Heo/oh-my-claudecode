@@ -7,7 +7,6 @@ import { Buffer } from 'node:buffer';
  * Cross-platform: Windows, macOS, Linux
  */
 
-import { Buffer } from 'node:buffer';
 import process from 'node:process';
 import { execFileSync } from 'child_process';
 import { createHash } from 'crypto';

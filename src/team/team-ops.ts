@@ -93,7 +93,6 @@ import {
   type PublishTaskRecoveryCheckpointInput,
 } from './task-recovery-checkpoint.js';
 import { canonicalizeTeamConfigWorkers } from './worker-canonicalization.js';
-import { workerWorktreeHead } from './git-worktree.js';
 import { isTeamRoutingEnabled } from './routing-state.js';
 import { recordTrackRecordOutcome, trackRecordKey } from './track-record.js';
 

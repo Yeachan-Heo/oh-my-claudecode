@@ -307,10 +307,6 @@ export function trackTempFile({ stateDir, sessionId, filePath, tmpRoot, scratchp
     // A session that tracks a file is live: an ended mark left by an earlier sweep no longer applies to it.
     writeTempTracked(file, { endedAt: null, entries: data.entries });
     return true;
-    });
-    // A session that tracks a file is live: an ended mark left by an earlier sweep no longer applies to it.
-    writeTempTracked(file, { endedAt: null, entries: data.entries });
-    return true;
   });
   return locked.acquired ? locked.value : false;
 }

@@ -315,6 +315,7 @@ const STANDALONE_HOOK_LIB_FILES = [
   'bounded-git-timeout.mjs',
   'cache-occupancy.mjs',
   'config-dir.mjs',
+  'completion-claim.mjs',
   'end-gates.mjs',
   'finalize-config.mjs',
   'finalize-receipts.mjs',

@@ -48,10 +48,6 @@ const REPLY_TOKEN_RULES: ReadonlyArray<readonly [pattern: RegExp, replacement: s
   rule === BEARER_RULE ? REPLY_BEARER_RULE : rule === BOT_RULE ? TOKEN_BOT_RULE : rule,
 );
 
-const TOKEN_SHAPED_RULES: ReadonlyArray<TokenRule> = TOKEN_RULES.map((rule) =>
-  rule === BEARER_RULE ? TOKEN_BEARER_RULE : rule === BOT_RULE ? TOKEN_BOT_RULE : rule,
-);
-
 // Prose mode: the Bot and Bearer scheme words are a value only after an Authorization header names them
 // (`Authorization: Bot <token>`). Elsewhere `bot comment` or `robot arm` in text is not a credential. The standalone
 // Bearer rule is not run in prose mode; a caller that also runs maskSecrets still has `bearer <8+ chars>` masked anywhere
