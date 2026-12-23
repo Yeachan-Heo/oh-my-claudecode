@@ -10,6 +10,7 @@ import { choiceOf, noulProbability, scoreOf } from './jev-answers.mjs';
 import { maskHighConfidenceSecrets } from './jev-mask.mjs';
 import { jevModeFor, recordJevShadow } from './jev-shadow.mjs';
 import { offRecordMarkedSync } from './off-record-gate.mjs';
+import { INTENT_CHARS } from './content-rule-when.mjs';
 import { loadSecretLiterals, maskStoredSecretsIn } from './secret-literals.mjs';
 
 /** The judgment point the judges ask (scripts/lib/jev-points.mjs). */
@@ -47,27 +48,33 @@ function criteriaOf(spec) {
   return {};
 }
 
-/** The questions of a rule's classifier blocks, keyed by the block name, in the form the judgment point takes. */
-export function judgeQuestions(classifier) {
+/**
+ * The questions of a rule's classifier blocks, keyed by the block name, in the form the judgment point takes. Only the question text
+ * is masked: the block names and the choices come from the rule file, and the answers are matched against them.
+ */
+export function judgeQuestions(classifier, literals) {
   const questions = {};
   for (const [name, spec] of Object.entries(classifier)) {
-    questions[name] = { type: spec.type, instructions: spec.question, criteria: criteriaOf(spec) };
+    questions[name] = { type: spec.type, instructions: maskStoredSecretsIn(spec.question, literals), criteria: criteriaOf(spec) };
   }
   return questions;
 }
 
-/** The text a judge sees: the stored secret values masked first (a cut could leave part of one), then the known patterns, then the cap. */
-function cappedMasked(text, literals) {
-  return maskHighConfidenceSecrets(maskStoredSecretsIn(String(text ?? ''), literals)).slice(0, JUDGE_TEXT_CHARS);
+/**
+ * The text a judge sees, cut to `limit` characters: the stored secret values masked first, then the known patterns, then the cut. A cut
+ * before the masking could leave part of a stored value, so the masking always runs on the whole text.
+ */
+function cappedMasked(text, literals, limit = JUDGE_TEXT_CHARS) {
+  return maskHighConfidenceSecrets(maskStoredSecretsIn(String(text ?? ''), literals)).slice(0, limit);
 }
 
-/** The state the judge sees: the tool, the masked input and output (no output before the call), and the intent. */
+/** The state the judge sees: the tool, the masked input and output (no output before the call), and the intent (its start). */
 function judgeState({ tool, input, output, intent }, literals) {
   return {
     tool: maskStoredSecretsIn(tool, literals),
     input: cappedMasked(input, literals),
     ...(output === undefined ? {} : { output: cappedMasked(output, literals) }),
-    intent: cappedMasked(intent, literals),
+    intent: cappedMasked(intent, literals, INTENT_CHARS),
   };
 }
 
@@ -102,8 +109,8 @@ function factsOf(classifier, answers) {
  * Asks the judge about one rule's classifier blocks. Returns { facts } with the answers, or { error } with a short reason when
  * an answer is not there in time or the budget is spent (the caller writes a judge-error row), or null when no answer is
  * awaited: the point is off, the session is off-record (nothing is sent), or the point is in shadow mode (sent and recorded,
- * the rule gets no fact). The stored secret values are masked in every question sent here; when the secret store cannot be read
- * the question is not sent and the error is 'secrets'. `budget` is the mutable { left } of one hook call, starting at JUDGE_BUDGET_MS.
+ * the rule gets no fact). The stored secret values are masked in the question text of every request sent here; when the secret store
+ * cannot be read the question is not sent and the error is 'secrets'. `budget` is the mutable { left } of one hook call, starting at JUDGE_BUDGET_MS.
  */
 export function judgeRule({ classifier, state, sessionId, budget }) {
   const mode = jevModeFor(JUDGE_POINT, process.env);
@@ -119,7 +126,7 @@ export function judgeRule({ classifier, state, sessionId, budget }) {
     result = recordJevShadow({
       point: JUDGE_POINT,
       state: judgeState(state, literals),
-      questions: maskStoredSecretsIn(judgeQuestions(classifier), literals),
+      questions: judgeQuestions(classifier, literals),
       waitForAnswer: true,
     });
   } catch {
