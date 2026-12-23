@@ -261,6 +261,29 @@ describe('session resources: reading', () => {
     expect(text).not.toContain('B'.repeat(9));
   });
 
+  it('keeps the tail of a single turn longer than the budget', async () => {
+    writeTranscript(projectDir, SESSION_A, [user(`${'A'.repeat(40_000)}KONIEC`)]);
+    const client = await connect(true);
+
+    const text = await readText(client, SESSION_A);
+
+    expect(text.length).toBeLessThanOrEqual(MAX_CHARS);
+    expect(text.endsWith('KONIEC')).toBe(true);
+  });
+
+  it('leaves out a meta entry, which is not conversation', async () => {
+    writeTranscript(projectDir, SESSION_A, [
+      user('zwykla wiadomosc'),
+      { ...user('TRESC-META'), isMeta: true },
+    ]);
+    const client = await connect(true);
+
+    const text = await readText(client, SESSION_A);
+
+    expect(text).toContain('zwykla wiadomosc');
+    expect(text).not.toContain('TRESC-META');
+  });
+
   it('names a session from its first 64 KB only, so an ai-title further in is not read', async () => {
     writeTranscript(projectDir, SESSION_A, [
       user('pierwsze pytanie'),
