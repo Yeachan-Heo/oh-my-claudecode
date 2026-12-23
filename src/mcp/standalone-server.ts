@@ -29,7 +29,6 @@ import { installCrashHandlers } from '../../scripts/lib/crash-log.cjs';
 import { TOOL_CATEGORIES } from '../constants/index.js';
 import { onSshHostsChanged, watchSshHostFiles } from '../lib/ssh-hosts.js';
 import { terminateActiveSshProcesses } from '../tools/ssh-tools.js';
-import { configureCustomTools, notifyCustomToolsChanged, reloadCustomTools } from '../tools/custom/state.js';
 import { killActiveCustomCommands } from '../tools/custom/command-tool.js';
 
 hardenWindowsExeSearch();

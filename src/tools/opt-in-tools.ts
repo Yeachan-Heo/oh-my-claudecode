@@ -27,9 +27,7 @@ import { telegramTools } from './telegram-tools.js';
 import { remoteTools } from './remote-tools.js';
 import { githubTools } from './github-tools.js';
 import { researchLedgerTool } from './research-ledger-tools.js';
-import { sqliteTools } from './sqlite-tools.js';
 import { gitlabTools } from './gitlab-tools.js';
-import { telegramTools } from './telegram-tools.js';
 import { xReadTools } from './x-read-tools.js';
 import { mediaFrameTool } from './media-tools.js';
 import { documentTools } from './document-tools.js';
@@ -45,33 +43,33 @@ export type OptInEnv = Record<string, string | undefined>;
 
 /** One short line per opt-in group, shown in the server instructions while the group is enabled. */
 const GROUP_INSTRUCTIONS: Record<string, string> = {
-  [TOOL_CATEGORIES.SQLITE]: 'sqlite: sqlite_read reads SQLite databases, read-only.',
+  [TOOL_CATEGORIES.SQLITE]: 'sqlite: sqlite_read, read-only.',
   [TOOL_CATEGORIES.MERMAID]: 'mermaid: render_mermaid renders diagrams.',
-  [TOOL_CATEGORIES.ARCHIVE]: 'archive: archive_read lists and reads zip files.',
-  [TOOL_CATEGORIES.CONFLICT]: 'conflict: conflict_list, conflict_resolve.',
-  [TOOL_CATEGORIES.GITHUB]: 'github: github_view shows issues, PRs and diffs.',
-  [TOOL_CATEGORIES.GITLAB]: 'gitlab: gitlab_view reads MRs, issues, CI, files.',
-  [TOOL_CATEGORIES.TELEGRAM]: 'telegram: telegram_send_file sends a file.',
+  [TOOL_CATEGORIES.ARCHIVE]: 'archive: archive_read lists/reads zips.',
+  [TOOL_CATEGORIES.CONFLICT]: 'conflict: conflict_list, _resolve.',
+  [TOOL_CATEGORIES.GITHUB]: 'github: github_view shows issues, PRs.',
+  [TOOL_CATEGORIES.GITLAB]: 'gitlab: gitlab_view reads MRs, CI.',
+  [TOOL_CATEGORIES.TELEGRAM]: 'telegram: telegram_send_file.',
   [TOOL_CATEGORIES.CODEGRAPH]: 'codegraph: queries the code index.',
   [TOOL_CATEGORIES.HINDSIGHT]: 'hindsight: hindsight_recall, _retain, _reflect.',
   [TOOL_CATEGORIES.RESEARCH]: 'research: research_ledger.',
   [TOOL_CATEGORIES.SSH]: 'ssh: ssh_exec runs on a registered host.',
-  [TOOL_CATEGORIES.IMAGE]: 'image: generate_image creates and edits images.',
+  [TOOL_CATEGORIES.IMAGE]: 'image: generate_image makes/edits images.',
   [TOOL_CATEGORIES.PATH]: 'path: oc_path edits a JSON, YAML or MD value.',
-  [TOOL_CATEGORIES.GEOIP]: 'geoip: ip_lookup, from a local database.',
-  [TOOL_CATEGORIES.ACP]: 'acp: acp_run prompts an external coding agent.',
-  [TOOL_CATEGORIES.BINARY]: 'binary: binary_open analyzes a binary with Ghidra.',
+  [TOOL_CATEGORIES.GEOIP]: 'geoip: ip_lookup, local database.',
+  [TOOL_CATEGORIES.ACP]: 'acp: acp_run prompts a coding agent.',
+  [TOOL_CATEGORIES.BINARY]: 'binary: binary_open analyzes via Ghidra.',
   [TOOL_CATEGORIES.ARTIFACT]: 'artifact: artifact_publish, _list, _delete.',
   [TOOL_CATEGORIES.SANDBOX]: 'sandbox: snapshot and fork worktrees.',
-  [TOOL_CATEGORIES.EFFECT]: 'effect: effect_commit sends a protected effect.',
-  [TOOL_CATEGORIES.CUSTOM]: 'custom: tools from custom tool directories.',
-  [TOOL_CATEGORIES.DOCUMENT]: 'document: document_read reads docx, xlsx, pptx text.',
-  [TOOL_CATEGORIES.REMOTE]: 'remote: remote_task runs on another host.',
+  [TOOL_CATEGORIES.EFFECT]: 'effect: effect_commit sends protected effects.',
+  [TOOL_CATEGORIES.CUSTOM]: 'custom: user tools.',
+  [TOOL_CATEGORIES.DOCUMENT]: 'document: document_read.',
+  [TOOL_CATEGORIES.REMOTE]: 'remote: remote_task on other hosts.',
   [TOOL_CATEGORIES.MEMORY_DIRECTIVES]: 'memory-directives: project_memory_remove_directive.',
   [TOOL_CATEGORIES.PATCH]: 'patch: apply_patch, _undo.',
   [TOOL_CATEGORIES.ENCODING]: 'encoding: text_read, text_edit.',
-  [TOOL_CATEGORIES.X]: 'x: x_read reads X posts via xAI.',
-  [TOOL_CATEGORIES.CODE]: 'code: code_* find definitions, callers, tests, history.',
+  [TOOL_CATEGORIES.X]: 'x: x_read reads X posts.',
+  [TOOL_CATEGORIES.CODE]: 'code: code_* search the code.',
 };
 
 /**
@@ -165,12 +163,6 @@ export function buildCustomTools(env: OptInEnv = process.env): ToolDef[] {
   return isToolGroupEnabled(TOOL_CATEGORIES.CUSTOM, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS)
     ? tagCategory([customToolsReloadTool, ...getCustomTools()], TOOL_CATEGORIES.CUSTOM)
     : [];
-}
-
-/** Named in OMC_ENABLE_TOOLS and not disabled; the acp group also needs the ACP switch OMC_ACP=1. */
-function groupOn(group: string, env: OptInEnv = process.env): boolean {
-  if (!isToolGroupEnabled(group, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS)) return false;
-  return group !== TOOL_CATEGORIES.ACP || isAcpEnabled(env);
 }
 
 /**
