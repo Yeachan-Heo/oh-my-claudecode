@@ -7,7 +7,7 @@
 
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { execFileSync } from 'node:child_process';
-import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
+import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import process from 'node:process';
@@ -627,5 +627,36 @@ describe('composeToolOutput: a Bash command wrapped by secret proxy keeps its fi
     const command = "omc secret proxy --names API_KEY -- bash -c 'git status'";
     const out = compressed({ tool_name: 'Bash', session_id: 'sess-wrapped', tool_input: { command }, tool_response: bashResult(gitStatusOutput()) }, { OMC_COMPRESS_OUTPUT: 'shadow' });
     expect(out.savings).toEqual([expect.objectContaining({ tool: 'Bash', kind: 'filter', rule: 'git-status', shadow: true })]);
+  });
+});
+
+describe('the hook with an unreadable secret store', () => {
+  it.each(['1', 'shadow'])('stores, indexes and references no original while the store cannot be read (OMC_COMPRESS_OUTPUT=%s)', (mode) => {
+    const omcHome = mkdtempSync(join(tmpdir(), 'omc-compress-secrets-'));
+    try {
+      mkdirSync(join(omcHome, 'secrets'), { recursive: true });
+      writeFileSync(join(omcHome, 'secrets', 'store.json'), 'not json');
+      // Not a credential pattern, so only the stored literals could mask it, and the store that holds them cannot be read.
+      const VALUE = 'plain-stored-value-4c1e9b';
+      const session = `sess-broken-store-${mode}`;
+      const stdout = bigLog().replace('ERROR: connection refused on port 5432', `ERROR: ${VALUE} refused on port 5432`);
+      const out = runHook(
+        { tool_name: 'Bash', session_id: session, tool_response: bashResult(stdout) },
+        { OMC_HOME: omcHome, OMC_ENABLE_TOOLS: 'secrets', OMC_COMPRESS_OUTPUT: mode, OMC_OUTPUT_INDEX: '1' },
+      );
+
+      expect(out.hookSpecificOutput.additionalContext).toContain('[SECRETS] the secret store cannot be read');
+      expect(JSON.stringify(out)).not.toContain('[omc-compressed: ');
+      expect(JSON.stringify(out)).not.toContain('output_fetch');
+      expect(existsSync(join(stateRoot, 'state', 'compress', session))).toBe(false);
+      expect(existsSync(join(stateRoot, 'state', 'fts', 'output.db'))).toBe(false);
+      const written = existsSync(stateRoot) ? (readdirSync(stateRoot, { recursive: true }) as string[]) : [];
+      for (const name of written) {
+        const file = join(stateRoot, name);
+        if (statSync(file).isFile()) expect(readFileSync(file, 'utf8')).not.toContain(VALUE);
+      }
+    } finally {
+      rmSync(omcHome, { recursive: true, force: true });
+    }
   });
 });
