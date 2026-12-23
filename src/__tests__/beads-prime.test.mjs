@@ -13,7 +13,7 @@ import { dirname, isAbsolute, join, relative } from 'node:path';
 import process from 'node:process';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
-import { toolLaunch } from '../../scripts/beads-prime.mjs';
+import { ensureGoBinOnPath, toolLaunch } from '../../scripts/beads-prime.mjs';
 
 const REPO_ROOT = join(dirname(fileURLToPath(import.meta.url)), '..', '..');
 const HOOK = join(REPO_ROOT, 'scripts', 'beads-prime.mjs');
@@ -186,6 +186,17 @@ posixDescribe('beads-prime SessionStart hook: taskTool beads', () => {
     expect(result.stdout.trim()).toBe('');
   }, 60_000);
 
+  it('prints nothing when the user settings run bd prime through command and args', () => {
+    const ctx = setup({
+      taskTool: 'beads',
+      settings: { hooks: { SessionStart: [{ matcher: '*', hooks: [{ type: 'command', command: 'bd', args: ['prime', '--hook-json'] }] }] } },
+    });
+    installFakeBd(ctx);
+    const result = runHook(ctx);
+    expect(result.status).toBe(0);
+    expect(result.stdout.trim()).toBe('');
+  }, 60_000);
+
   it('caps the injected text at 9500 characters', () => {
     const ctx = setup({ taskTool: 'beads' });
     installFakeBd(ctx);
@@ -267,15 +278,16 @@ posixDescribe('beads-prime SessionStart hook: install in a remote web session', 
     ]);
   }, 120_000);
 
-  it('appends the Go bin directory to CLAUDE_ENV_FILE once', async () => {
+  it('appends the directory go reports as its bin directory to CLAUDE_ENV_FILE once', async () => {
     const ctx = setup({ taskTool: 'beads' });
+    installFake(ctx, 'go', FAKE_GO);
     const envFile = join(ctx.home, 'claude-env');
     const env = { OMC_BEADS_WEB_INSTALL: '1', CLAUDE_CODE_REMOTE: 'true', CLAUDE_ENV_FILE: envFile };
     runHook(ctx, { env });
     runHook(ctx, { env });
     await waitFor(() => installFinished(ctx));
-    const exported = readFileSync(envFile, 'utf8').split('\n').filter(line => line === 'export PATH="$PATH:$HOME/go/bin"');
-    expect(exported).toHaveLength(1);
+    const exported = readFileSync(envFile, 'utf8').split('\n').filter(line => line.startsWith('export PATH='));
+    expect(exported).toEqual([`export PATH="$PATH:${join(ctx.home, 'gopath', 'bin')}"`]);
   }, 60_000);
 
   describe('install lock', () => {
@@ -310,6 +322,22 @@ posixDescribe('beads-prime SessionStart hook: install in a remote web session', 
       await waitFor(() => installFinished(ctx));
       expect(callLines(ctx)).toContain('npm install -g @beads/bd');
     }, 120_000);
+  });
+});
+
+posixDescribe('beads-prime ensureGoBinOnPath', () => {
+  it('writes one double-quoted PATH export, and the shell reads back the directory unchanged', () => {
+    const ctx = setup({});
+    const envFile = join(ctx.home, 'claude-env');
+    const dir = '/opt/my go/"bin"/$HOME/`bin`/\\x';
+    ensureGoBinOnPath(envFile, dir);
+    ensureGoBinOnPath(envFile, dir);
+    expect(readFileSync(envFile, 'utf8').split('\n').filter(Boolean)).toHaveLength(1);
+    const path = execFileSync('sh', ['-c', `. "${envFile}" && printf %s "$PATH"`], {
+      env: { PATH: '/usr/bin:/bin' },
+      encoding: 'utf8',
+    });
+    expect(path).toBe(`/usr/bin:/bin:${dir}`);
   });
 });
 

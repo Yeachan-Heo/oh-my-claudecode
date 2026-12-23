@@ -30,7 +30,7 @@ describe('skills/beads resources/plan-to-beads.md', () => {
 
   it('reads the most recent plan by default and delegates to the executor agent', () => {
     const text = readFileSync(RESOURCE, 'utf8');
-    expect(text).toContain('~/.claude/plans/');
+    expect(text).toContain('ls -t "${CLAUDE_CONFIG_DIR:-$HOME/.claude}"/plans/*.md');
     expect(text).toContain('executor');
     expect(text).not.toContain('general-purpose');
   });

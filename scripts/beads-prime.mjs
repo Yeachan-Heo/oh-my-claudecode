@@ -30,7 +30,6 @@ const INSTALL_TIMEOUT_MS = 600_000;
 const INSTALL_FLAG = '--install-beads';
 // Above the sum of the three step limits (npm, go, bd init), so a live install keeps its lock.
 const INSTALL_LOCK_STALE_MS = 4 * INSTALL_TIMEOUT_MS;
-const GO_BIN_PATH_LINE = 'export PATH="$PATH:$HOME/go/bin"';
 
 function parseObject(text) {
   try {
@@ -50,12 +49,15 @@ function readJsonFile(path) {
 }
 
 // A user SessionStart hook that runs `bd prime` makes this hook silent, so the prime is never printed twice.
+// The command may sit in `command` alone or be split between `command` and `args`; both are read.
 function userRunsBdPrime(settingsPaths) {
   return settingsPaths.some((path) => {
     const groups = readJsonFile(path)?.hooks?.SessionStart;
     return Array.isArray(groups) && groups.some((group) =>
-      (Array.isArray(group?.hooks) ? group.hooks : []).some((hook) =>
-        typeof hook?.command === 'string' && /\bbd prime\b/.test(hook.command)));
+      (Array.isArray(group?.hooks) ? group.hooks : []).some((hook) => {
+        const words = [hook?.command, ...(Array.isArray(hook?.args) ? hook.args : [])];
+        return /\bbd prime\b/.test(words.filter((word) => typeof word === 'string').join(' '));
+      }));
   });
 }
 
@@ -105,27 +107,33 @@ function runBdPrime(cwd) {
   return { ok: false, reason: 'bd prime printed no additionalContext' };
 }
 
-// Remote sessions start with a fresh PATH; the Go install location is added through CLAUDE_ENV_FILE once.
-function ensureGoBinOnPath(envFile) {
-  if (!envFile) return;
+// Remote sessions start with a fresh PATH. The Go bin directory of goBinDir is added through CLAUDE_ENV_FILE, once per line.
+// The directory sits in double quotes in the sourced file, so $, `, " and \ are escaped.
+export function ensureGoBinOnPath(envFile, dir) {
+  if (!envFile || !dir) return;
+  const line = `export PATH="$PATH:${dir.replace(/[\\"$`]/g, '\\$&')}"`;
   try {
     const current = existsSync(envFile) ? readFileSync(envFile, 'utf8') : '';
-    if (!current.split('\n').includes(GO_BIN_PATH_LINE)) appendFileSync(envFile, `${GO_BIN_PATH_LINE}\n`);
+    if (!current.split('\n').includes(line)) appendFileSync(envFile, `${line}\n`);
   } catch {
-    // The hook and its install child put the Go bin directory on their own PATH (addGoBinToPath).
+    // The hook and its install child put the Go bin directory on their own PATH (addToPath).
   }
 }
 
-// `go install` writes bd to GOBIN, or else to the bin directory of the first GOPATH entry. That directory joins this process's
-// PATH, which the install child inherits, so bdAvailable and runBdPrime find the new bd. go runs in the temporary directory,
-// so the go.mod of the project is not read.
-function addGoBinToPath() {
+// `go install` writes bd to GOBIN, or else to the bin directory of the first GOPATH entry. Empty when go does not answer.
+// go runs in the temporary directory, so the go.mod of the project is not read.
+function goBinDir() {
   const result = spawnTool('go', ['env', 'GOBIN', 'GOPATH'], { cwd: tmpdir(), encoding: 'utf8', timeout: 5000 });
-  if (result.status !== 0) return;
+  if (result.status !== 0) return '';
   const [gobin = '', gopath = ''] = result.stdout.split(/\r?\n/).map((line) => line.trim());
-  const dir = gobin || (gopath ? join(gopath.split(delimiter)[0], 'bin') : '');
+  return gobin || (gopath ? join(gopath.split(delimiter)[0], 'bin') : '');
+}
+
+// The Go bin directory joins this process's PATH, which the install child inherits, so bdAvailable and runBdPrime find the new bd.
+function addToPath(dir) {
+  if (!dir) return;
   const entries = (process.env.PATH ?? '').split(delimiter);
-  if (dir && !entries.includes(dir)) process.env.PATH = [...entries, dir].join(delimiter);
+  if (!entries.includes(dir)) process.env.PATH = [...entries, dir].join(delimiter);
 }
 
 // One install at a time: the lock is created exclusively, and a lock older than the stale limit is replaced.
@@ -198,7 +206,7 @@ function installBeads(cwd, omcRoot) {
         env: { ...process.env, CGO_ENABLED: '1', GOFLAGS: '-tags=gms_pure_go' },
       });
       note(`go install github.com/steveyegge/beads/cmd/bd@latest: exit ${go.status}`);
-      addGoBinToPath();
+      addToPath(goBinDir());
     }
     if (bdAvailable(cwd) && !existsSync(join(cwd, '.beads'))) {
       const init = spawnTool('bd', ['init', '--quiet'], { cwd, stdio: 'ignore', timeout: INSTALL_TIMEOUT_MS });
@@ -219,9 +227,10 @@ function installBeads(cwd, omcRoot) {
 
 async function maybeInstallBeads(cwd) {
   if (process.env.OMC_BEADS_WEB_INSTALL !== '1' || process.env.CLAUDE_CODE_REMOTE !== 'true') return;
-  addGoBinToPath();
+  const goBin = goBinDir();
+  addToPath(goBin);
   if (bdAvailable(cwd)) return;
-  ensureGoBinOnPath(process.env.CLAUDE_ENV_FILE);
+  ensureGoBinOnPath(process.env.CLAUDE_ENV_FILE, goBin);
   startBeadsInstall(cwd, await resolveOmcStateRoot(cwd));
 }
 
