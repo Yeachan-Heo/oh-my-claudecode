@@ -9,7 +9,7 @@ import process from 'node:process';
 import { fileURLToPath } from 'node:url';
 import { processSubagentStop } from '../hooks/subagent-tracker/index.ts';
 import { runForegroundSessionEndCleanup } from '../hooks/session-end/index.ts';
-import { listLocks, releaseLock } from '../cli/commands/file-claims.ts';
+import { listLocks, locksCommand, releaseLock } from '../cli/commands/file-claims.ts';
 import {
   claimFile,
   fileClaimPath,
@@ -446,6 +446,22 @@ describe('omc locks', () => {
   it('lists the claims and exits 0', () => {
     trackerState('s1', { a1: 'running' });
     claimFile({ stateDir, filePath: file('src/x.ts'), agentId: 'a1', sessionId: 's1', tool: 'Edit', now: Date.now() });
-    expect(listLocks({ directory: project })).toBe(0);
+    const logs = [];
+    const log = console.log;
+    console.log = (...args) => logs.push(args.join(' '));
+    try {
+      expect(listLocks({ directory: project })).toBe(0);
+    } finally {
+      console.log = log;
+    }
+    expect(logs).toHaveLength(1);
+    expect(logs[0].startsWith(`live  ${file('src/x.ts')}  agent a1  since `)).toBe(true);
+  });
+
+  it('registers the list and release commands, and release takes --force', () => {
+    const names = locksCommand().commands.map((c) => c.name()).sort();
+    expect(names).toEqual(['list', 'release']);
+    const release = locksCommand().commands.find((c) => c.name() === 'release');
+    expect(release.options.map((o) => o.long)).toContain('--force');
   });
 });
