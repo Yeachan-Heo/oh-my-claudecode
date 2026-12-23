@@ -185,14 +185,14 @@ function hookEnv() {
   };
 }
 
-function callTool(toolName, toolInput) {
+function callTool(toolName, toolInput, cwd = projectDir) {
   const payload = {
     hook_event_name: 'PreToolUse',
     tool_name: toolName,
     tool_input: toolInput,
     session_id: SESSION,
     tool_use_id: `t-${Math.random().toString(36).slice(2, 8)}`,
-    cwd: projectDir,
+    cwd,
   };
   return spawnSync(process.execPath, [HOOK_PATH], {
     input: JSON.stringify(payload),
@@ -280,6 +280,16 @@ describe('custom tool policies: a file runs only after trust', () => {
     expect(decisionOf(denied)).toBe('deny');
     expect(reasonOf(denied)).toContain('foo is refused');
     expect(decisionOf(callTool('Bash', { command: 'ls' }))).toBe('allow');
+  });
+
+  it('runs a trusted policy file of the project root for a call made in a subdirectory', () => {
+    mkdirSync(join(projectDir, '.git'));
+    try {
+      trustPolicyFile({ path: writeCustom('no-foo.mjs', FOO_POLICY), home: homeDir });
+      expect(decisionOf(callTool('Bash', { command: 'foo' }, join(projectDir, 'src')))).toBe('deny');
+    } finally {
+      rmSync(join(projectDir, '.git'), { recursive: true, force: true });
+    }
   });
 
   it('loses trust when the file changes, until it is trusted again', () => {

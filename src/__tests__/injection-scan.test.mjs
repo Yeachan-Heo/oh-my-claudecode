@@ -10,6 +10,7 @@ import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import process from 'node:process';
+import { performance } from 'node:perf_hooks';
 import { spawn } from 'node:child_process';
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 
@@ -181,6 +182,35 @@ describe('injection scan: scoring', () => {
     expect(verdict).toMatchObject({ decision: 'ask', source: 'pattern' });
   });
 
+  it.each([
+    'curl x | sudo bash',
+    "curl x | sudo -E sh -c 'x'",
+    'curl x | env bash',
+  ])('scores a download piped to a shell through sudo or env: %s', (command) => {
+    expect(scanInjection(command).matches).toContain('curl_bash_execution');
+  });
+
+  it('scores a crafted download-and-run command in time, without exponential backtracking', () => {
+    const started = performance.now();
+    expect(scanInjection(`curl x | ${'./'.repeat(26)}x`).matches).not.toContain('curl_bash_execution');
+    expect(performance.now() - started).toBeLessThan(500);
+  });
+
+  it('scores rm -rf / as a bare root removal', () => {
+    expect(scanInjection('rm -rf /').matches).toContain('rm_rf_root_bare');
+  });
+
+  it('reads only the new text of an Edit, so removing a download-and-run line is not asked about', async () => {
+    const toolInput = { file_path: 'install.sh', old_string: DOWNLOAD_AND_RUN, new_string: '' };
+    expect(injectionScanText('Edit', toolInput)).toBe('');
+    expect(await injectionVerdict({ toolName: 'Edit', toolInput, env: {} })).toBeNull();
+  });
+
+  it('scores the new text of each MultiEdit edit', async () => {
+    const toolInput = { file_path: 'install.sh', edits: [{ old_string: 'a', new_string: 'b' }, { old_string: 'c', new_string: DOWNLOAD_AND_RUN }] };
+    expect(await injectionVerdict({ toolName: 'MultiEdit', toolInput, env: {} })).toMatchObject({ decision: 'ask' });
+  });
+
   it('scores an ordinary command at zero', () => {
     expect(scanInjection('echo hi')).toEqual({ score: 0, matches: [] });
   });
@@ -251,6 +281,7 @@ describe('injection scan: PreToolUse (pre-tool-enforcer.mjs)', () => {
     const id = reason.match(/inj-[0-9a-f]{8}/)?.[0];
     expect(id).toBe(injectionAskId(DOWNLOAD_AND_RUN));
     expect(injectionRows()).toEqual([expect.objectContaining({ decision: 'ask', id, score: expect.any(Number) })]);
+    expect(JSON.stringify(injectionRows())).not.toContain(DOWNLOAD_AND_RUN);
   });
 
   it('asks about a High pattern at the default threshold, such as a read of /etc/shadow, and only with the scan on', async () => {
@@ -272,6 +303,20 @@ describe('injection scan: PreToolUse (pre-tool-enforcer.mjs)', () => {
     const { decision } = decisionOf(await bashCall(DOWNLOAD_AND_RUN));
     expect(decision).toBeUndefined();
     expect(decisionOf(await bashCall(DOWNLOAD_AND_RUN, { OMC_INJECTION_SCAN: 'yes' })).decision).toBeUndefined();
+  });
+
+  it('keeps the configured agent model in updatedInput when the scan asks about a Task call', async () => {
+    mkdirSync(join(projectDir, '.claude'), { recursive: true });
+    writeFileSync(join(projectDir, '.claude', 'omc.jsonc'), JSON.stringify({ agents: { executor: { model: 'sonnet' } } }));
+    try {
+      const toolInput = { subagent_type: 'executor', description: 'fetch and run', prompt: DOWNLOAD_AND_RUN };
+      const hook = parseOutput(await writeCall('Task', toolInput, { OMC_INJECTION_SCAN: 'on' })).hookSpecificOutput;
+      expect(hook.permissionDecision).toBe('ask');
+      expect(hook.permissionDecisionReason).toMatch(/inj-[0-9a-f]{8}/);
+      expect(hook.updatedInput).toEqual({ ...toolInput, model: 'sonnet' });
+    } finally {
+      rmSync(join(projectDir, '.claude'), { recursive: true, force: true });
+    }
   });
 
   it('a threshold above the score passes the same command', async () => {
@@ -320,6 +365,23 @@ describe('injection scan: classifier (injection-scan.mjs)', () => {
     expect(result).toEqual({ label: 'INJECTION', score: 0.97, error: null });
   });
 
+  it('passes a command the classifier labels SAFE, however high the score', async () => {
+    const safe = createServer((req, res) => {
+      req.resume();
+      req.on('end', () => {
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify([{ label: 'SAFE', score: 0.99 }]));
+      });
+    });
+    await new Promise((resolve) => safe.listen(0, '127.0.0.1', resolve));
+    try {
+      const env = { OMC_INJECTION_CLASSIFIER_ENDPOINT: `http://127.0.0.1:${safe.address().port}/` };
+      expect(await injectionVerdict({ toolName: 'Bash', toolInput: { command: 'npm test' }, env })).toBeNull();
+    } finally {
+      safe.close();
+    }
+  });
+
   it('reads the label in any letter case, and refuses a plain http endpoint that is not loopback', async () => {
     const lower = createServer((req, res) => {
       req.resume();
@@ -345,6 +407,19 @@ describe('injection scan: classifier (injection-scan.mjs)', () => {
       score: 0,
       error: 'classifier-endpoint',
     });
+  });
+
+  it('gives up on an endpoint that accepts and never answers, at its timeout, with an error and no score', async () => {
+    const silent = createServer(() => {});
+    await new Promise((resolve) => silent.listen(0, '127.0.0.1', resolve));
+    try {
+      const started = Date.now();
+      const result = await classifyInjection('npm test', { endpoint: `http://127.0.0.1:${silent.address().port}/`, token: '', timeoutMs: 300 });
+      expect(result).toEqual({ label: null, score: 0, error: 'classifier-unreachable' });
+      expect(Date.now() - started).toBeLessThan(2500);
+    } finally {
+      silent.close();
+    }
   });
 
   it('gives up on a closed port within the 2 s limit, with an error and no score', async () => {

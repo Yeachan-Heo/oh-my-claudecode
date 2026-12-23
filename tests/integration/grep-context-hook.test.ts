@@ -235,6 +235,23 @@ describe('grep context hook', () => {
     expect(lastStatus(tmp)).toBe('skipped-repeat');
   });
 
+  it('annotates the same Bash search run in another directory', () => {
+    const cwd = project();
+    const tmp = tempDir('omc-grep-dir-key-');
+    const command = 'grep -rn needle .';
+    expect(runHook(bash(command, './a.ts:3:  return needle(x);'), { cwd, tmp }).context).toContain('a.ts:3 w funkcji alpha');
+    const other = project();
+    expect(runHook(bash(command, './a.ts:3:  return needle(x);'), { cwd: other, tmp }).context).toContain('a.ts:3 w funkcji alpha');
+  });
+
+  it('annotates a Grep search that repeats the first one with another option', () => {
+    const cwd = project();
+    const tmp = tempDir('omc-grep-input-key-');
+    expect(runHook(grepTool('a.ts:3:  return needle(x);'), { cwd, tmp }).context).toContain('a.ts:3 w funkcji alpha');
+    const insensitive = grepTool('a.ts:3:  return needle(x);', { pattern: 'needle', '-i': true });
+    expect(runHook(insensitive, { cwd, tmp }).context).toContain('a.ts:3 w funkcji alpha');
+  });
+
   it('skips a hit in a file type it does not read (README.md) and records skipped-unsupported', () => {
     const cwd = project();
     const tmp = tempDir('omc-grep-unsupported-');

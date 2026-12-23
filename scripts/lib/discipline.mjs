@@ -18,7 +18,14 @@ const EDIT_TOOLS = new Set(['Edit', 'Write', 'MultiEdit', 'NotebookEdit']);
 const VERIFY_TOOLS = new Set(['vitest', 'jest', 'tsc', 'eslint', 'ruff', 'mypy', 'pytest', 'phpunit', 'rspec']);
 const PACKAGE_MANAGERS = new Set(['npm', 'pnpm', 'yarn', 'bun']);
 // Flags that make a runner print or list instead of checking: `eslint --version` verifies nothing.
-const NO_CHECK_FLAGS = new Set(['--version', '-v', '-V', '--help', '-h', '--listTests', '--list', '--collect-only', '--watch']);
+const NO_CHECK_FLAGS = new Set(['--version', '--help', '-h', '--listTests', '--list', '--collect-only', '--watch']);
+// A version flag given alone prints the version and checks nothing. The flags are per runner: `pytest -v` runs the suite.
+const VERSION_FLAGS = new Map([
+  ['eslint', ['-v', '-V']], ['tsc', ['-v', '-V']], ['jest', ['-v', '-V']], ['vitest', ['-v', '-V']],
+  ['ruff', ['-V']], ['mypy', ['-V']], ['pytest', ['-V']], ['rspec', ['-v']],
+]);
+// A package manager runs a script by name: `npm run lint`, `pnpm lint`, `yarn test:unit`. Only these named checks count.
+const CHECK_SCRIPT = /^(test(:[\w.-]+)?|lint|typecheck)$/;
 // Edits of these files are not counted: docs and the state of the workflow are not what a check verifies.
 const NON_CODE_EXTENSIONS = new Set(['.md', '.mdx', '.txt', '.rst', '.adoc']);
 
@@ -48,20 +55,35 @@ function readJson(file) {
   }
 }
 
+// The switch file is user configuration in ~/.omc, not workspace state.
+function configPath(home) {
+  const omcDir = join(home, '.omc');
+  return join(omcDir, DISCIPLINE_CONFIG_FILE);
+}
+
 /** True when discipline mode is on: OMC_DISCIPLINE=1 or 0 decides; otherwise the config file's `enabled` does. */
 export function disciplineOn(env = process.env, home = homedir()) {
   const value = String(env?.OMC_DISCIPLINE ?? '').trim();
   if (value === '1') return true;
   if (value === '0') return false;
-  return existsSync(join(home, '.omc', DISCIPLINE_CONFIG_FILE)) && readJson(join(home, '.omc', DISCIPLINE_CONFIG_FILE)).enabled === true;
+  return existsSync(configPath(home)) && readJson(configPath(home)).enabled === true;
 }
 
 /** Writes the switch file `{enabled, since}` atomically. Returns its path. */
 export function writeDisciplineConfig(enabled, home = homedir(), now = new Date()) {
-  const file = join(home, '.omc', DISCIPLINE_CONFIG_FILE);
+  const file = configPath(home);
   mkdirSync(dirname(file), { recursive: true });
   atomicWriteFileSync(file, `${JSON.stringify({ enabled, since: now.toISOString() }, null, 2)}\n`);
   return file;
+}
+
+// The tool a command runs and its arguments: `npx tsc -V`, `pnpm exec tsc -v` and `pnpm tsc -v` all run tsc.
+function runnerOf(words) {
+  const [first, second, third] = words;
+  if (first === 'npx' || first === 'bunx') return { tool: second, args: words.slice(2) };
+  if (PACKAGE_MANAGERS.has(first) && second === 'exec') return { tool: third, args: words.slice(3) };
+  if (first !== 'npm' && PACKAGE_MANAGERS.has(first) && VERIFY_TOOLS.has(second)) return { tool: second, args: words.slice(2) };
+  return { tool: first, args: words.slice(1) };
 }
 
 /** True for a single verification command: a test, lint or typecheck runner, with no shell operator (its exit code is the check's). */
@@ -74,9 +96,18 @@ export function isVerifyCommand(command) {
   if (words.some((word) => NO_CHECK_FLAGS.has(word))) return false;
   const [first, second, third] = words;
   if (first === undefined) return false;
+  const { tool, args } = runnerOf(words);
+  if (args.length === 1 && VERSION_FLAGS.get(tool)?.includes(args[0])) return false;
   if ((first === 'npx' || first === 'bunx') && VERIFY_TOOLS.has(second)) return true;
   if (VERIFY_TOOLS.has(first)) return true;
-  if (PACKAGE_MANAGERS.has(first) && second === 'test') return true;
+  if (PACKAGE_MANAGERS.has(first)) {
+    if (second === 'run' || second === 'run-script') return CHECK_SCRIPT.test(third ?? '');
+    if (second === 'exec') return VERIFY_TOOLS.has(third);
+    // pnpm, yarn and bun also run a tool by name: `pnpm vitest run`, `yarn eslint .`.
+    if (first !== 'npm' && VERIFY_TOOLS.has(second)) return true;
+    // npm has one shortcut, `npm test`; pnpm, yarn and bun also run a script named by their first argument.
+    return first === 'npm' ? second === 'test' : CHECK_SCRIPT.test(second ?? '');
+  }
   if ((first === 'go' || first === 'cargo' || first === 'make') && second === 'test') return true;
   return (first === 'python' || first === 'python3') && second === '-m' && third === 'pytest';
 }
@@ -85,13 +116,22 @@ function readState(path) {
   return existsSync(path) ? readJson(path) : {};
 }
 
-/** Applies `change(state)` to the state file under its lock and writes the result atomically. */
+/**
+ * Applies `change(state)` to the state file under its lock and writes the result atomically. Returns true only when the write
+ * landed. withStateFileLockSync reports a lock it did not acquire by returning `{ acquired: false }`, not by throwing, so that
+ * result is checked here, and any error of the write is a failure too.
+ */
 function update(path, change) {
-  mkdirSync(dirname(path), { recursive: true });
-  withStateFileLockSync(path, () => {
-    const state = readState(path);
-    atomicWriteFileSync(path, `${JSON.stringify(change(state), null, 2)}\n`);
-  });
+  try {
+    mkdirSync(dirname(path), { recursive: true });
+    const result = withStateFileLockSync(path, () => {
+      const state = readState(path);
+      atomicWriteFileSync(path, `${JSON.stringify(change(state), null, 2)}\n`);
+    });
+    return result.acquired === true;
+  } catch {
+    return false;
+  }
 }
 
 /** True for an edit of code: not a Markdown or text file, and not a file under `.omc`. */
@@ -103,10 +143,11 @@ function isCodeEdit(filePath) {
 }
 
 /** Counts one successful edit of code (`lastEditSeq`) or one passing check (`lastVerifySeq`). Sequence numbers only grow. */
-export function recordDisciplineEvent(path, { toolName, command, filePath, failed = false }) {
+export function recordDisciplineEvent(path, { toolName, command, filePath, failed = false, background = false }) {
   if (failed) return;
   const isEdit = EDIT_TOOLS.has(toolName);
-  if (isEdit ? !isCodeEdit(filePath) : !(toolName === 'Bash' && isVerifyCommand(command))) return;
+  // A check started with run_in_background is still running when PostToolUse arrives: it has not passed yet.
+  if (isEdit ? !isCodeEdit(filePath) : !(toolName === 'Bash' && !background && isVerifyCommand(command))) return;
   const field = isEdit ? 'lastEditSeq' : 'lastVerifySeq';
   update(path, (state) => {
     const seq = (Number.isInteger(state.seq) ? state.seq : 0) + 1;
@@ -116,7 +157,10 @@ export function recordDisciplineEvent(path, { toolName, command, filePath, faile
 
 /**
  * The Stop gate: a block when the last edit has no passing check after it and the message claims completion. After
- * MAX_BLOCKS_PER_EDIT blocks for one edit it releases the stop. Returns null when there is nothing to say.
+ * MAX_BLOCKS_PER_EDIT blocks for one edit it releases the stop. Returns null when there is nothing to say. The block
+ * does not spend its counter by itself: the caller calls `count()` when the block goes out as a block. `count()` returns true
+ * only when the counter was written; a block whose counter is not written must not go out. A caller that releases the Stop
+ * instead (a soft exit) does not call it, so the release spends nothing.
  */
 export function disciplineStopBlock(path, message) {
   const state = readState(path);
@@ -126,6 +170,13 @@ export function disciplineStopBlock(path, message) {
   if (!claimsCompletion(message)) return null;
   const blocks = state.blockedSeq === edit && Number.isInteger(state.blocks) ? state.blocks : 0;
   if (blocks >= MAX_BLOCKS_PER_EDIT) return null;
-  update(path, (current) => ({ ...current, blockedSeq: edit, blocks: blocks + 1 }));
-  return { decision: 'block', reason: STOP_REASON };
+  return {
+    decision: 'block',
+    reason: STOP_REASON,
+    discipline: true,
+    count: () => update(path, (current) => {
+      const spent = current.blockedSeq === edit && Number.isInteger(current.blocks) ? current.blocks : 0;
+      return { ...current, blockedSeq: edit, blocks: spent + 1 };
+    }),
+  };
 }

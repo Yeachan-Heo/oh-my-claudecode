@@ -26,3 +26,18 @@ Injection patterns (scripts/lib/injection-scan.mjs)
   License:   Apache License, Version 2.0 (http://www.apache.org/licenses/LICENSE-2.0)
   Used:      regular expressions of eight threat patterns; the risk levels are mapped to weights.
   Changes:   the Rust regular expressions are written as JavaScript regular expressions; only the patterns named in the source file are included.
+
+claude-octopus (https://github.com/nyldn/claude-octopus), MIT License, Copyright (c) 2026 nyldn
+  The refine skill (skills/refine/SKILL.md) and its rubric profiles
+  (skills/refine/references/rubrics.json) are adapted from claude-octopus's
+  refinement rubrics; the PRD categories come from its prd-score command.
+
+gajae-code (https://github.com/Yeachan-Heo/gajae-code), MIT License
+  The parts listed below are ported from or adapted from gajae-code. Copyright 2025-2026 Yeachan-Heo and
+  Gajae Code Contributors.
+  - src/cli/aside.ts (the aside helper);
+  - src/features/session-import/ (claude, codex, detect, discover, render, types);
+  - src/lib/github-view-cache.ts, src/lib/research-ledger.ts, src/lib/ssh-host-info.ts;
+  - src/tools/archive-reader.ts, src/tools/codegraph-tools.ts, src/tools/github-tools.ts,
+    src/tools/sqlite-sql.ts, src/tools/ssh-tools.ts;
+  - skills/ui-design-qa/SKILL.md (adapted from docs/ui-design-visual-qa.md).

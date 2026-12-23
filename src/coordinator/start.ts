@@ -79,10 +79,11 @@ function realpathOrSelf(path: string): string {
   }
 }
 
-function assertUnderRoots(cwd: string, env: NodeJS.ProcessEnv): void {
+export function assertUnderRoots(cwd: string, env: NodeJS.ProcessEnv): void {
   const roots = allowedRoots(env);
-  const real = realpathOrSelf(cwd);
-  if (!roots.some((root) => real === root || real.startsWith(root + sep))) {
+  // An empty cwd names no directory; resolving it would name the process directory instead.
+  const real = cwd === '' ? null : realpathOrSelf(cwd);
+  if (real === null || !roots.some((root) => real === root || real.startsWith(root.endsWith(sep) ? root : root + sep))) {
     throw new CoordinatorError('root_not_allowed', `${cwd} is outside OMC_COORDINATOR_MCP_ROOTS`);
   }
 }
@@ -120,6 +121,14 @@ function profileMain(profile: string, cwd: string): string | undefined {
 
 function isStalePending(entry: RegistryEntry): boolean {
   return entry.id === null && Date.parse(entry.createdAt) < Date.now() - PENDING_CLAIM_MS;
+}
+
+/** The permissions of a settings file: the mode, which a resume keeps (its argv has no mode flag), and the deny choice. */
+function permissionsOf(mode: string | undefined, deny: boolean): Record<string, unknown> | undefined {
+  const body: Record<string, unknown> = {};
+  if (mode !== undefined) body.defaultMode = mode;
+  if (deny) body.denyInsteadOfPrompting = true;
+  return Object.keys(body).length > 0 ? body : undefined;
 }
 
 export async function startSession(args: StartArgs, env: NodeJS.ProcessEnv): Promise<StartedSession> {
@@ -180,7 +189,8 @@ export async function startSession(args: StartArgs, env: NodeJS.ProcessEnv): Pro
         ...(profile ? { OMC_MODEL_PROFILE: profile } : {}),
       },
       hooks: coordinatedSessionHooks(),
-      permissions: args.deny_instead_of_prompting === true ? { denyInsteadOfPrompting: true } : undefined,
+      model,
+      permissions: permissionsOf(permissionMode, args.deny_instead_of_prompting === true),
     });
     const started = startBackgroundSession({
       starter: starterOf(env),

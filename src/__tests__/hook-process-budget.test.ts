@@ -54,7 +54,7 @@ const EXPECTED_LINUX: Record<string, number> = {
   SubagentStop: 2,
   PreCompact: 1,
   InstructionsLoaded: 2,
-  Stop: 14, // workflow-drift-guard.mjs, code-simplifier.mjs, stop-dispatch.mjs and auto-check.mjs stop run as children so they can be killed on timeout (2 processes each); context-guard-stop.mjs is a Worker thread (1).
+  Stop: 14, // workflow-drift-guard.mjs and code-simplifier.mjs run as children so they can be killed on timeout; stop-dispatch.mjs (2 processes) starts on every Stop, with OMC_STOP_PRIMARY on or off; auto-check.mjs stop child
   StopFailure: 1,
   SessionEnd: 1,
 };
@@ -71,7 +71,7 @@ const EXPECTED_WINDOWS: Record<string, number> = {
   SubagentStop: 3,
   PreCompact: 1,
   InstructionsLoaded: 3,
-  Stop: 20, // workflow-drift-guard.mjs, code-simplifier.mjs, stop-dispatch.mjs and auto-check.mjs stop run as children so they can be killed on timeout (3 processes each); context-guard-stop.mjs is a Worker thread (1).
+  Stop: 20, // workflow-drift-guard.mjs and code-simplifier.mjs run as children so they can be killed on timeout; stop-dispatch.mjs (3 processes); auto-check.mjs stop child
   StopFailure: 1,
   SessionEnd: 1,
 };

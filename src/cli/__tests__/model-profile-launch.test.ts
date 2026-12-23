@@ -61,6 +61,11 @@ describe('withProfileMainModel', () => {
   it('leaves the args alone when the profile has no main model', () => {
     expect(withProfileMainModel(['--print'], undefined)).toEqual(['--print']);
   });
+
+  it('puts --model before a bare -- so claude reads it as a flag', () => {
+    expect(withProfileMainModel(['--print', '--', 'task text'], 'haiku')).toEqual(['--print', '--model', 'haiku', '--', 'task text']);
+    expect(withProfileMainModel(['--', '--model', 'opus'], 'haiku')).toEqual(['--model', 'haiku', '--', '--model', 'opus']);
+  });
 });
 
 const SHORTCIRCUIT = Symbol('child_process mock short-circuit');

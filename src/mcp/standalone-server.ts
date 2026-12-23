@@ -20,7 +20,7 @@ import { registerStandaloneShutdownHandlers } from './standalone-shutdown.js';
 import { cleanupOwnedBridgeSessions } from '../tools/python-repl/bridge-manager.js';
 import { terminateActiveGhProcesses } from '../lib/gh-process.js';
 import { buildListToolsResponse, getEnabledTools } from './tool-registry.js';
-import { disconnectAll as disconnectAllLsp } from '../tools/lsp/index.js';
+import { closeLspOnShutdown } from '../tools/lsp/shutdown.js';
 import { optInInstructions } from '../tools/opt-in-tools.js';
 import { isToolGroupEnabled, parseEnabledGroups } from '../../scripts/lib/tool-groups.mjs';
 import { TOOL_CATEGORIES } from '../constants/index.js';
@@ -43,8 +43,8 @@ type StandaloneCallToolRequestRegistrar = (
   handler: StandaloneCallToolHandler,
 ) => void;
 
-// Opt-in groups with a registered tool add one index line naming them; the default server sends no instructions.
-const instructions = optInInstructions(getEnabledTools(process.env.OMC_DISABLE_TOOLS));
+// Opt-in groups add one instructions line each; the default server sends no instructions.
+const instructions = optInInstructions(process.env);
 // The ssh group changes its tool description while the server runs (the host list), so it declares listChanged.
 const sshGroupEnabled = isToolGroupEnabled(
   TOOL_CATEGORIES.SSH,
@@ -70,7 +70,7 @@ const server = new Server(
 
 // Session transcripts of the current project as resources (OMC_SESSION_RESOURCES=1).
 if (sessionResources) {
-  registerSessionResources(server, resolveToWorktreeRoot(process.env.CLAUDE_PROJECT_DIR));
+  registerSessionResources(server, resolveToWorktreeRoot(process.env.CLAUDE_PROJECT_DIR), process.env.CLAUDE_PROJECT_DIR);
 }
 
 // List available tools — delegates to tool-registry so tests exercise the same path.
@@ -141,7 +141,7 @@ async function gracefulShutdown(signal: string): Promise<void> {
     // Best-effort — do not block exit
   }
   try {
-    await disconnectAllLsp();
+    await closeLspOnShutdown();
   } catch {
     // Best-effort — do not block exit
   }

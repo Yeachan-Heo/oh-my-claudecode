@@ -1,4 +1,4 @@
-// Tool policy files outside the catalog: custom files in .omc/tool-policies/ (project) and ~/.omc/tool-policies/ (user). A file
+// Tool policy files outside the catalog: custom files in .omc/tool-policies/ (project root) and ~/.omc/tool-policies/ (user). A file
 // runs only while its real path and SHA-256 are recorded in ~/.omc/tool-policy-trust.json, which `omc tool-policy trust` writes.
 // Policy code is not sandboxed, so it runs in a worker thread (tool-policy-worker.mjs) under OMC_TOOL_POLICY_TIMEOUT_MS. The worker
 // loads the bytes that were hashed, through a data: URL, so the code that runs is the code that was checked.
@@ -9,6 +9,7 @@ import { existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, renameS
 import { homedir } from 'os';
 import { basename, dirname, isAbsolute, join, relative, resolve } from 'path';
 import { Worker } from 'worker_threads';
+import { projectRootOf } from './tool-policy-catalog.mjs';
 
 export const DEFAULT_TIMEOUT_MS = 3000;
 
@@ -18,7 +19,8 @@ export const trustFilePath = (home = homedir()) => join(home, '.omc', 'tool-poli
 
 export const packsRoot = (home = homedir()) => join(home, '.omc', 'tool-policy-packs');
 
-const customDirs = (cwd, home) => [join(cwd, '.omc', 'tool-policies'), join(home, '.omc', 'tool-policies')];
+// The project directory sits in the project root, like the project switch files (scopePath in tool-policy.mjs).
+const customDirs = (cwd, home) => [join(projectRootOf(cwd, home), '.omc', 'tool-policies'), join(home, '.omc', 'tool-policies')];
 
 export function policyTimeoutMs(env = process.env) {
   const value = Number.parseInt(env.OMC_TOOL_POLICY_TIMEOUT_MS ?? '', 10);
