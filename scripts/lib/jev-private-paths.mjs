@@ -8,11 +8,13 @@
  * times) or written as a JSON or JavaScript escape (a \u or \x escape of / or \, after up to eight backslashes). A listed
  * path counts only up to the end of a name (not as the start of a longer one, nor before a dot and more of the name).
  *
- * An entry is compared as the user wrote it: what stands before it is not checked, as before the drive forms. The drive
- * forms the mask derives from a drive letter count with a left boundary: a Windows entry gives its Git Bash form (/c/...)
- * and its WSL form (/mnt/c/...), a Git Bash entry gives "c:/..." and its WSL form. "c:" and "/c/" count after no name
- * character, "." or "~" (after a JSON escape letter \n, \t, \r they count too); "/mnt/c/" counts after anything but a
- * separator. So an entry "/c/src" hides "bindings/c/src" as before, while a Windows entry "C:\src" does not hide it.
+ * An entry is compared as the user wrote it: a plain match with a whole name at its end, nothing before it checked, as before
+ * the drive forms. The forms the mask derives from a drive letter (driveForms; the left boundary of derivedFormLeft in jev-mask.mjs,
+ * shared with the compaction hook): a Windows entry gives its Git Bash form (/c/...), its WSL form (/mnt/c/...) and "c:/...", a
+ * Git Bash entry gives "c:/..." and its WSL form. A Git Bash form ("/c/...") counts after no name character, ".", "~", "-" or "/"
+ * (after a JSON escape letter \n, \t, \r it counts too): so an entry "C:\src" does not hide "bindings/c/src" or "lib/c/src", while
+ * an entry "/c/src" hides "bindings/c/src" as before. "c:" and the WSL form have no such boundary: an entry "c:/vault" hides
+ * "xc:/vault" (a longer name the mask may hide too).
  * An entry shorter than three characters without its trailing separators ("/", "C:", "~/") is skipped by the mask: it
  * would hide too much. A bare drive ("C:", "/c", "/mnt/c") still counts as an entry for the context-pruning excerpt
  * (pruningExcerpt). The first 200 entries are read.
@@ -20,7 +22,8 @@
  * Only the name of a path is hidden by the mask, not what was read from a file under it. pruningExcerpt sends the
  * text of a tool result only for a Read of an explicit file path that lies outside the list: the path is read with ~,
  * ".." and the directory of the call resolved, a drive-less rooted path on the drive of the call, and the file and each
- * listed path with its links resolved (realpath; an error other than a missing path withholds). While any entry is set
+ * listed path with its links resolved (realpath; an error other than a missing path withholds). A relative listed path is read
+ * from the directory of the call, so a relative entry that is a link counts too; while that directory is not known, Read withholds. While any entry is set
  * it sends nothing of any other tool.
  *
  * Not recognized by the mask: any other percent-encoded character, HTML entities, base64, environment variables ($HOME,
@@ -29,7 +32,7 @@
 
 import { realpathSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { driveForms } from './jev-mask.mjs';
+import { derivedFormLeft, driveForms, NAME_END } from './jev-mask.mjs';
 import { holdsPartOfKey, withheldText } from './jev-key-check.mjs';
 
 /** What a private path becomes. */
@@ -66,11 +69,6 @@ const escapeRegExp = (text) => text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 // A path as the mask compares it: every separator a single "/", none at the end.
 const normalize = (path) => flatten(path).replace(/\/+/g, '/').replace(/\/$/, '');
 
-// The left boundary of a drive form the code derives from a letter, read on the flattened text: the start, a character that is
-// not a name, "." or "~" (a run of separators is one slash), or a JSON escape letter (\n, \t, \r) behind a separator. The escape is
-// a boundary whatever stands before it: the flattened text reads "x\n/c/x" as "x/n/c/x", so "/c/" follows the letter n.
-// A folder named n, t or r before "/c/" counts too; that is the price of reading the escape without the JSON text.
-const DRIVE_FORM_BOUNDARY = '(?:(?<![\\p{L}\\p{N}_/.~-])|(?<=\\/[ntr]))';
 
 /**
  * A function that returns its text with the private paths of this environment replaced, or undefined when the
@@ -87,7 +85,7 @@ export function privatePathMask(env, { bareDrives = false, extra = [] } = {}) {
     .flatMap((entry) => (entry.startsWith('~/') ? [entry, ...homeDirectories(env).map((home) => normalize(home + entry.slice(1)))] : [entry]))
     // An entry shorter than three characters ("/", "~/", "ab") is skipped; a bare drive is skipped too unless it is counted.
     .filter((entry) => entry.length >= 3 || (bareDrives && BARE_DRIVE.test(entry)));
-  // The drive forms the code derives from a letter of an entry: only these get the left boundary of DRIVE_FORM_BOUNDARY.
+  // The drive forms derived from a letter of an entry: only these get the left boundary of derivedFormLeft (jev-mask.mjs).
   const derived = typed.flatMap((entry) => driveForms(entry).slice(1));
   const forms = [...new Set([...typed, ...derived])];
   if (forms.length === 0) return undefined;
@@ -97,14 +95,12 @@ export function privatePathMask(env, { bareDrives = false, extra = [] } = {}) {
     // "/..." starts at the first separator of a run only, so the scan of a long run is linear; any other entry may
     // follow one ("./name", "file:///C:/...").
     if (written.has(form)) return form.startsWith('/') ? `(?<!/)${body}` : body;
-    // A drive form derived from a letter: "c:" and "/c/" name their place as a whole name (DRIVE_FORM_BOUNDARY); a WSL form
-    // ("/mnt/c") has no left boundary but a separator: a UNC path has a distribution name before it.
-    if (/^[a-z]:/i.test(form) || /^\/[a-z](?:\/|$)/i.test(form)) return `${DRIVE_FORM_BOUNDARY}${body}`;
-    return `(?<!/)${body}`;
+    // A form derived from a drive letter has the left boundary of jev-mask.mjs (derivedFormLeft), the same one the hook reads.
+    return `${derivedFormLeft(form)}${body}`;
   });
   // The path, what is under it to the end of the token, and never a part of a longer name.
   const listed = new RegExp(
-    `(?:${sources.join('|')})(?:/[^\\s"'\\x60;|&<>(),]*)?(?![\\p{L}\\p{N}_-]|\\.{1,8}[\\p{L}\\p{N}_-])`,
+    `(?:${sources.join('|')})(?:/[^\\s"'\\x60;|&<>(),]*)?${NAME_END}`,
     'giu',
   );
   const hide = (text) => {
@@ -190,15 +186,27 @@ function fileRealPaths(paths) {
   return out;
 }
 
-// The real paths of the listed paths that exist (a link is the path it points at); undefined on a read error. A bare drive is
-// not resolved: "C:" is the current directory of that drive.
-function listedRealPaths(env) {
+// A relative listed path as it is spelled from the directory of the call; undefined when that directory is not known.
+function relativeTo(cwd, entry, env) {
+  const dirs = typeof cwd === 'string' ? expandHome(cwd, env) : undefined;
+  if (!dirs || !dirs.every((dir) => ABSOLUTE_PATH.test(dir))) return undefined;
+  return dirs.flatMap((dir) => {
+    const joined = `${dir}/${entry}`;
+    return [joined, dotSegments(joined)];
+  });
+}
+
+// The real paths of the listed paths that exist (a link is the path it points at); undefined on a read error, or when a relative
+// entry cannot be read from the directory of the call (the excerpt then withholds). A bare drive is not resolved: "C:" is the
+// current directory of that drive.
+function listedRealPaths(env, cwd) {
   const out = [];
   for (const entry of String(env.OMC_JEV_COMPACT_PRIVATE_PATHS ?? '').split(',').slice(0, MAX_ENTRIES).map((e) => e.trim())) {
-    const spellings = entry.startsWith('~') ? expandHome(entry, env) ?? [] : [entry];
+    const short = normalize(entry);
+    if (short.length < 3 || BARE_DRIVE.test(short)) continue;
+    const spellings = entry.startsWith('~') ? expandHome(entry, env) ?? [] : ABSOLUTE_PATH.test(entry) ? [entry] : relativeTo(cwd, entry, env);
+    if (spellings === undefined) return undefined;
     for (const path of spellings) {
-      const short = normalize(path);
-      if (short.length < 3 || BARE_DRIVE.test(short) || !ABSOLUTE_PATH.test(path)) continue;
       const real = realPathOf(path);
       if (real === undefined) return undefined;
       if (real !== null) out.push(real);
@@ -223,7 +231,7 @@ export function pruningExcerpt(text, call, env) {
   const written = typeof file === 'string' && file !== '' ? readPaths(file, call.cwd, env) : undefined;
   if (!written) return '';
   const real = fileRealPaths(written);
-  const listed = listedRealPaths(env);
+  const listed = listedRealPaths(env, call.cwd);
   if (!real || !listed) return '';
   const listing = privatePathMask(env, { bareDrives: true, extra: listed });
   if ([...written, ...real].some((path) => listing(path) !== path)) return '';

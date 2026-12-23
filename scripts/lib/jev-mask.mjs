@@ -524,6 +524,29 @@ export function driveForms(form) {
   return [form];
 }
 
+// The right end of a listed form, one definition for the path mask and the compaction hook: no name character after it, nor a dot
+// and a name character ("/c/src.bak" is not "/c/src"). A form followed by more dots and a name is a longer name the mask hides too.
+export const NAME_END = '(?![\\p{L}\\p{N}_-])(?!\\.[\\p{L}\\p{N}_-])';
+// The left boundary of a Git Bash form ("/c/x") that driveForms derives from a drive letter, read on text where every run of slashes
+// and backslashes is one "/": nothing that is a name character, ".", "~", "-" or "/" stands before it, or a JSON escape letter (n, t, r)
+// behind a separator ("x\n/c/x" reads "x/n/c/x"). A folder named n, t or r before "/c/" counts too.
+const GIT_BASH_FORM_LEFT = '(?:(?<![\\p{L}\\p{N}_/.~-])|(?<=\\/[ntr]))';
+/**
+ * The left boundary of a form driveForms derives from a drive letter: "/c/x" has the Git Bash boundary; "c:/x" and the WSL form
+ * "/mnt/c/x" have none ("c:" counts after anything, and a UNC path has a distribution name before a WSL form).
+ */
+export function derivedFormLeft(form) {
+  return /^\/[a-z](?:\/|$)/i.test(form) ? GIT_BASH_FORM_LEFT : '';
+}
+/**
+ * The source of a RegExp that finds a form derived from a drive letter in text read with every run of slashes as one "/": its left
+ * boundary, the form with each "/" as a run of slashes, and NAME_END. The path mask and the compaction hook both build their matches from it.
+ */
+export function derivedFormSource(form) {
+  const body = form.split('/').map((part) => part.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('/+');
+  return `${derivedFormLeft(form)}${body}${NAME_END}`;
+}
+
 // The narrow profile: credential shapes that are certain by their form. Unlike maskSecrets it has no long-string rule, no rule for
 // field names in other languages, no keyword assignment rule and no rule for names that are not environment names. No rule matches
 // across a line end, so a text cut after a line end masks the same as the whole text (the tool-result masker scans long results in parts).

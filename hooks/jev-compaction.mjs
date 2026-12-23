@@ -273,7 +273,7 @@
  * src/__tests__/jev-compaction-module.test.mjs locks their parity.
  */
 
-import { driveForms, maskPrivateKeys, maskSecrets } from '../scripts/lib/jev-mask.mjs';
+import { derivedFormSource, driveForms, maskPrivateKeys, maskSecrets } from '../scripts/lib/jev-mask.mjs';
 import { RESIDUAL_SECRET, archiveMaskedLong, cleanForJevLong, maskResidualLines } from '../scripts/lib/jev-series-mask.mjs';
 import { BREAKER_MAX_SECONDS, BREAKER_SECONDS, JEV_POINTS, POINT_DEFAULT_EXCERPT_CHARS, PRIORITY_SHARE } from '../scripts/lib/jev-points.mjs';
 import { holdsPartOfKey, withheldText } from '../scripts/lib/jev-key-check.mjs';
@@ -1721,32 +1721,24 @@ const PATH_ESCAPE = /(?<!\\)\\+u([0-9a-fA-F]{4})|%(?:[0-7][0-9a-fA-F]|(?:[cC][2-
 const PATH_DECODE_MAX = 4194304;
 const pathEscape = (all, code) => (code !== undefined ? String.fromCharCode(parseInt(code, 16)) : decodeURIComponent(all));
 
-// A listed path as the user wrote it is compared as it always was: a plain match. The drive forms the code derives from its drive
-// letter (driveForms: "/c/x" and "/mnt/c/x" of "C:\x", "c:/x" of "/c/x") name their place as a whole name: no name character
-// after it, so "/c/srcutil.c" does not name "/c/src". "c:" and "/c/" have a left boundary too: nothing, or a character that is
-// not a name, "." or "~", or a JSON escape letter (n, t, r) behind a separator ("x\n/c/x" reads "x/n/c/x"). A WSL form (/mnt/c/x)
-// has none: a UNC path has a distribution name before it. The text is read with every run of slashes and backslashes as one slash.
-const DRIVE_FORM_LEFT = /^(?:[a-z]:|\/[a-z](?:\/|$))/;
-const NAME_CHAR = /[\p{L}\p{N}_-]/u;
-const NAME_OR_DOT = /[\p{L}\p{N}_.~-]/u;
-const isNameChar = (c) => c !== undefined && NAME_CHAR.test(c);
-const isNameOrDot = (c) => c !== undefined && NAME_OR_DOT.test(c);
-// Whether the drive form at i starts a name: nothing, or a character that is not a name or "." or "~"; or a JSON escape letter
-// (n, t, r) behind a separator, whatever stands before the separator ("x\n/c/x" reads "x/n/c/x").
-const driveFormStarts = (v, i) => !isNameOrDot(v[i - 1]) || (/[ntr]/.test(v[i - 1]) && v[i - 2] === '/');
-// Whether the derived drive form q is named in v as a whole name.
-function namedDriveForm(v, q) {
-  const left = DRIVE_FORM_LEFT.test(q);
-  for (let i = v.indexOf(q); i >= 0; i = v.indexOf(q, i + 1)) {
-    const end = i + q.length;
-    const rightOk = !isNameChar(v[end]) && !(v[end] === '.' && isNameChar(v[end + 1]));
-    if ((!left || driveFormStarts(v, i)) && rightOk) return true;
+// The forms of a list: each entry and the drive forms driveForms derives from it. The directory readers (privateEntry, relativeTails,
+// prefixes, edge) compare these; a form is a start of a directory or a part of a path, so they need no boundary of their own.
+const pathForms = (privatePaths) => privatePaths.flatMap((p) => driveForms(p));
+// A listed path as the user wrote it is compared as it always was: a plain match. The forms derived from its drive letter are
+// found with the one boundary and right end of jev-mask.mjs (derivedFormSource), the same the path mask reads. The text is read
+// with every run of slashes and backslashes as one slash.
+const derivedMatchers = new Map();
+function derivedNamed(v, q) {
+  let re = derivedMatchers.get(q);
+  if (re === undefined) {
+    re = new RegExp(derivedFormSource(q), 'u');
+    derivedMatchers.set(q, re);
   }
-  return false;
+  return re.test(v);
 }
 function namesForm(v, p) {
   if (v.includes(p)) return true;
-  return driveForms(p).slice(1).some((q) => namedDriveForm(v, q));
+  return driveForms(p).slice(1).some((q) => derivedNamed(v, q));
 }
 
 function namesPrivatePath(value, privatePaths) {
@@ -1790,7 +1782,7 @@ export function sentInputJson(input, privatePaths, keep) {
 function anySecretPath(input, privatePaths) {
   let seen = 0;
   const parts = [];
-  const edge = JOIN_EDGE_CHARS + Math.max(0, ...privatePaths.flatMap((p) => driveForms(p)).map((p) => p.length));
+  const edge = JOIN_EDGE_CHARS + Math.max(0, ...pathForms(privatePaths).map((p) => p.length));
   // A key is a first part only (a directory as a key); as a second part a field name would make `.ssh/<field>`.
   const named = (text, key) => {
     if (namesSecretPath(text, privatePaths)) return true;
@@ -1810,7 +1802,7 @@ function anySecretPath(input, privatePaths) {
   };
   if (walk(input, 0)) return true;
   // A private path cut at one of its slashes: the end of a string that is its first part.
-  const prefixes = privatePaths.flatMap((p) => [...p.matchAll(/(?<=.)\//g)].map((m) => p.slice(0, m.index)));
+  const prefixes = pathForms(privatePaths).flatMap((p) => [...p.matchAll(/(?<=.)\//g)].map((m) => p.slice(0, m.index)));
   const wantsChild = (end) => prefixes.length > 0 && prefixes.some((x) => end.toLowerCase().endsWith(x));
   const endOf = (a) => (a.last.startsWith('/') ? a.last : `/${a.last}`).replace(/\/$/, '');
   let joins = 0;
@@ -2088,7 +2080,7 @@ const undriven = (path) => path.replace(/^(?:[a-z]:|(?:\/mnt)?\/[a-z](?=\/))/, '
 const privateEntry = (dir, privatePaths) => {
   const v = dir.replace(/[\\/]+/g, '/').toLowerCase();
   const starts = [v, undriven(v)];
-  return privatePaths.find((p) => !p || (isAbsolutePath(p) ? starts.some((x) => x === p || x.startsWith(`${p}/`)) : `/${v}/`.includes(`/${p}/`)));
+  return pathForms(privatePaths).find((p) => !p || (isAbsolutePath(p) ? starts.some((x) => x === p || x.startsWith(`${p}/`)) : `/${v}/`.includes(`/${p}/`)));
 };
 // A path as the entries are kept (one slash for a run of slashes and backslashes, lower case), a leading ~, $HOME or $env:USERPROFILE as the home directory.
 // A UNC share (\\server\share) keeps its two leading slashes, so that resolvePath can keep its root; privateEntry reads it with one. The provider that
@@ -2129,7 +2121,7 @@ function relativeTails(dir, privatePaths) {
   // The start of an entry from a root is the whole of `dir` (the slash that opens such an entry stands for the root alone); that of another entry ends it,
   // by whole segments.
   const bare = undriven(dir);
-  for (const p of privatePaths) for (let k = p.indexOf('/'); k >= 0; k = p.indexOf('/', k + 1)) {
+  for (const p of pathForms(privatePaths)) for (let k = p.indexOf('/'); k >= 0; k = p.indexOf('/', k + 1)) {
     const head = p.slice(0, k);
     if (dir === head || bare === head || (!isAbsolutePath(p) && dir.endsWith(`/${head}`))) tails.push([p.slice(k + 1), p]);
   }
