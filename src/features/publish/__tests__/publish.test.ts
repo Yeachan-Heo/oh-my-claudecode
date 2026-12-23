@@ -271,6 +271,11 @@ describe('T1c the page holds no secret of the Jev masks, of the Cookie and Autho
     ['a passwd with an equals sign and spaces', 'passwd=correct horse', 'horse'],
     ['a quoted token whose second line holds the secret', 'token="fakeline one\nZmyslone88" tail', 'Zmyslone88'],
     ['a quoted password with a space after the colon, whose second line holds the secret', 'password: "fakeline one\nZmyslone88"', 'Zmyslone88'],
+    ['a bot password with spaces', 'the bot password: correct horse battery', 'horse battery'],
+    ['a Bearer password with spaces', 'the Bearer password: correct horse battery', 'horse battery'],
+    ['a quoted password and a quoted token whose second line holds the secret', 'connect(password=pw, token="aaa\nZmyslone99")', 'Zmyslone99'],
+    ['a bot token with a quoted value and a word after it', 'set bot token="<your token>" in .env', 'your token'],
+    ['a quoted password flag with spaces', 'mysql --password "correct horse battery"', 'horse battery'],
   ];
 
   it.each(cases)('masks %s on the page, and the final check passes', async (_label, text, secret) => {
@@ -1073,6 +1078,70 @@ describe('the staging folder', () => {
   });
 });
 
+describe('T8 code after a label quote stays, and a masked value runs to its closing quote', () => {
+  it('keeps the code that follows a label quote in a line of code, and writes no class on the messages', async () => {
+    const code = 'k = input("API key: ")\nif not k:\n    raise SystemExit\nprint("ok")';
+    const { fetchFn, calls } = cloudflareFake({ projectStatus: 200 });
+    const result = await publishSession({
+      projectRoot: root,
+      sessionId: 'abc',
+      targets: [textTarget([code])],
+      confirm: true,
+      env: CLOUD_ENV,
+      fetchFn,
+    });
+    expect(result.exitCode).toBe(0);
+    const page = (await pageTexts(calls)).join('\n');
+    expect(page).toContain('if not k:');
+    expect(page).toContain('raise SystemExit');
+    expect(page).not.toContain('class=');
+  });
+
+  it('masks a JSON password with spaces up to its closing quote, and keeps the next field', async () => {
+    const { fetchFn, calls } = cloudflareFake({ projectStatus: 200 });
+    const result = await publishSession({
+      projectRoot: root,
+      sessionId: 'abc',
+      targets: [textTarget(['{"password": "x y", "user": "bob"}'])],
+      confirm: true,
+      env: CLOUD_ENV,
+      fetchFn,
+    });
+    expect(result.exitCode).toBe(0);
+    const page = (await pageTexts(calls)).join('\n');
+    expect(page).not.toContain('x y');
+    expect(page).toContain('bob');
+  });
+
+  it('masks a value that does not close within the limit up to the end of the text', async () => {
+    const { fetchFn, calls } = cloudflareFake({ projectStatus: 200 });
+    const result = await publishSession({
+      projectRoot: root,
+      sessionId: 'abc',
+      targets: [textTarget([`token: "${'word '.repeat(420)}SECRETTAIL`])],
+      confirm: true,
+      env: CLOUD_ENV,
+      fetchFn,
+    });
+    expect(result.exitCode).toBe(0);
+    expect((await pageTexts(calls)).join('\n')).not.toContain('SECRETTAIL');
+  });
+
+  it('masks a quoted value after a label that sits inside an earlier masked value', async () => {
+    const { fetchFn, calls } = cloudflareFake({ projectStatus: 200 });
+    const result = await publishSession({
+      projectRoot: root,
+      sessionId: 'abc',
+      targets: [textTarget(["input(\"token: \"), secret = 'linia1\nsay \"x\"\nZmyslone'"])],
+      confirm: true,
+      env: CLOUD_ENV,
+      fetchFn,
+    });
+    expect(result.exitCode).toBe(0);
+    expect((await pageTexts(calls)).join('\n')).not.toContain('Zmyslone');
+  });
+});
+
 describe('T4 consent', () => {
   it('without confirm it prints what would be published, exits 2 and sends nothing', async () => {
     const result = await publishSession({
@@ -1089,6 +1158,7 @@ describe('T4 consent', () => {
     expect(text).toContain('1 masked');
     expect(text).toContain('expected https://omc-demo.pages.dev');
     expect(text).toContain('--yes');
+    expect(text).toContain('review the messages before you consent');
     expect(text).not.toContain('Not masked');
     expect(existsSync(join(root, '.omc', 'artifacts'))).toBe(false);
   });

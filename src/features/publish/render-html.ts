@@ -64,30 +64,71 @@ function escapedLine(text: string): string {
 
 /** A password, passwd or passphrase with a value of no quotes: the rest of its line is masked, spaces included. */
 const PASSWORD_LINE = /(password|passwd|passphrase)(["']?[ \t]*[:=][ \t]*)(?![ \t]*["'])[^\r\n]+/gi;
-/** A secret label before a quoted value: the value is masked up to its closing quote, which may be on a later line. */
-const SECRET_LABEL_QUOTE = /(key|token|secret|password|passwd|passphrase|pwd|pass|credentials?)["']?[ \t]*[:=][ \t]*(["'])/gi;
-/** The most characters of a quoted value that are masked. A value that does not close within the limit is masked up to it. */
+/**
+ * A secret label before a quoted value, after `:` or `=`, or a secret flag before one (`--password "..."`). The value is masked
+ * up to its closing quote, which may be on a later line.
+ */
+const SECRET_LABEL_QUOTE =
+  /(?:(?:key|token|secret|password|passwd|passphrase|pwd|pass|credentials?)["']?[ \t]*[:=]|--(?:password|passwd|passphrase|token|secret|pwd|pass)[ \t]+)[ \t]*(?<quote>["'])/gi;
+/** The most characters of a quoted value that are masked. A value that does not close within the limit is masked to the end of the text. */
 const QUOTED_SECRET_LIMIT = 2000;
 
 /**
  * Masks what the key-shape rules leave open: the rest of a line after a password label with an unquoted value, and a quoted
  * value after a secret label up to its closing quote. Ordinary code can be masked too; the page is never refused for it.
  */
-function maskAssignedSecrets(text: string): string {
-  const unquoted = text.replace(PASSWORD_LINE, (_match, label: string, separator: string) => `${label}${separator}****`);
+/** The most passes of the assigned-value and token rules over one text: a pass can expose a value that the next one masks. */
+const MASK_PASSES = 8;
+
+/** True when the quote at `quotePos` opens a value: an even number of the same quotes, not escaped, stand before it on its line. */
+function opensValue(text: string, quotePos: number, quote: string): boolean {
+  let count = 0;
+  for (let i = text.lastIndexOf('\n', quotePos - 1) + 1; i < quotePos; i++) {
+    if (text[i] === quote && text[i - 1] !== '\\') count++;
+  }
+  return count % 2 === 0;
+}
+
+/**
+ * Masks each quoted value after a secret label or flag, up to its closing quote, or to the end of the text when the quote does not
+ * close within QUOTED_SECRET_LIMIT. Overlapping values become one span, so a label inside a masked value cannot end the mask early.
+ */
+function maskQuotedSecrets(text: string): string {
+  const spans: Array<[number, number]> = [];
+  for (const match of text.matchAll(SECRET_LABEL_QUOTE)) {
+    const start = (match.index ?? 0) + match[0].length;
+    const quote = match.groups?.quote ?? '"';
+    if (!opensValue(text, start - 1, quote)) continue;
+    let end = start;
+    while (end < text.length && text[end] !== quote) {
+      if (end - start >= QUOTED_SECRET_LIMIT) {
+        end = text.length;
+        break;
+      }
+      end += text[end] === '\\' ? 2 : 1;
+    }
+    spans.push([start, Math.min(end, text.length)]);
+  }
+  spans.sort((a, b) => a[0] - b[0]);
   let out = '';
   let copied = 0;
-  for (const match of unquoted.matchAll(SECRET_LABEL_QUOTE)) {
-    const start = (match.index ?? 0) + match[0].length;
-    if (start < copied) continue; // inside a value that is already masked
-    const quote = match[2] ?? '"';
-    const stop = Math.min(unquoted.length, start + QUOTED_SECRET_LIMIT);
-    let end = start;
-    while (end < stop && unquoted[end] !== quote) end += unquoted[end] === '\\' ? 2 : 1;
-    out += `${unquoted.slice(copied, start)}****`;
-    copied = Math.min(end, stop);
+  for (const [start, end] of spans) {
+    if (start < copied) {
+      copied = Math.max(copied, end);
+      continue;
+    }
+    out += `${text.slice(copied, start)}****`;
+    copied = end;
   }
-  return out + unquoted.slice(copied);
+  return out + text.slice(copied);
+}
+
+/**
+ * Masks what the key-shape rules leave open: a quoted value after a secret label or flag, then the rest of a line after a password
+ * label with an unquoted value. Ordinary code can be masked too; the page is never refused for it.
+ */
+function maskAssignedSecrets(text: string): string {
+  return maskQuotedSecrets(text).replace(PASSWORD_LINE, (_match, label: string, separator: string) => `${label}${separator}****`);
 }
 
 /**
@@ -99,9 +140,14 @@ function maskAssignedSecrets(text: string): string {
 export function redactSession(session: PublishSession): { session: PublishSession; masks: number } {
   let masks = 0;
   const mask = (text: string): string => {
-    // The Jev masks run first, so a secret of any shape is hidden before the key-shape pass. The `***` they leave may be
-    // read as a key-shape value and turned into `****`; either way the final check of the artifact core finds no change.
-    const masked = maskAssignedSecrets(redactTokens(maskSecrets(text, { keepGitHashes: true }), { keyShapes: true }));
+    // The Jev masks run first, so a secret of any shape is hidden before the key-shape rules. Then the assigned-value rules and
+    // the token rules run again until the text stops changing: each can expose a value that the other one masks.
+    let masked: string = maskSecrets(text, { keepGitHashes: true });
+    for (let pass = 0; pass < MASK_PASSES; pass++) {
+      const next: string = redactTokens(maskAssignedSecrets(masked), { keyShapes: true });
+      if (next === masked) break;
+      masked = next;
+    }
     if (masked !== text) masks++;
     return masked;
   };
@@ -119,7 +165,7 @@ export function redactSession(session: PublishSession): { session: PublishSessio
 export function renderSessionPage(session: PublishSession): Record<string, string> {
   const title = escapedLine(session.title);
   const messages = session.messages
-    .map((message) => `<article class="${escapeHtml(message.role)}"><h2>${escapedLine(message.role)}</h2><p>${escapedLine(message.text)}</p></article>`)
+    .map((message) => `<article><h2>${escapedLine(message.role)}</h2><p>${escapedLine(message.text)}</p></article>`)
     .join('\n');
   const html = [
     '<!doctype html>',
