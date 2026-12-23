@@ -1,3 +1,4 @@
+/* global console */
 // Edit claims: one owner per file while OMC_FILE_LOCKS=1 (scripts/lib/file-edit-claims.mjs).
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
