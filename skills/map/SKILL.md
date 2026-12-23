@@ -101,6 +101,8 @@ Read the selected recipe before following it. Report its named unavailable-host 
 | Shipping prose needs the standard | `technical-writing`; TS type discipline: `typescript-best-practices` |
 | A prompt, skill or spec must shrink for a model reader without losing rules | `compress-file` (manual: `/oh-my-claudecode:compress-file`) |
 | The period's authored work needs summarizing | `what-did-i-get-done` |
+| Reference pages need their pattern and structure taken apart | `content-anatomy` (manual: `/oh-my-claudecode:content-anatomy`) |
+| The owner's own asks across sessions need a goal map or a request progress ledger | `owner-goals` (manual: `/oh-my-claudecode:owner-goals`) |
 | A queue must land as one stacked PR chain | `stacked-delivery`; watch state: `babysit` |
 | A measured target needs climbing over multiple rounds | `hillclimb` |
 | A hook must be written or its misfire debugged | `hook-author` — run `/oh-my-claudecode:hook-author` manually |

@@ -66,9 +66,11 @@ are summarized once per upstream source here rather than file-by-file.
 | `ketchup` skill | idea | pstack ketchup | session catch-up with executive summary and status lines |
 | `ketchup-video` skill | idea | pstack ketchup-video | session catch-up as a short subtitled slide video |
 | `what-did-i-get-done` skill | idea | pstack what-did-i-get-done | authored-commit summaries grouped by theme |
+| `owner-goals` skill | port (Apache-2.0) | claude-mem owner-goals export and request-progress | owner-typed prompt export with provenance check; quote-checked goal store; request ledger with progress bands |
 | `fix-ci` skill | idea | pstack fix-ci | real/flaky/environmental CI failure classification |
 | `fix-merge-conflicts` skill | idea | pstack fix-merge-conflicts | both-intent-preserving non-interactive resolution |
 | `get-pr-comments` skill | idea | pstack get-pr-comments | review-thread dedupe and fix/dismiss/ask triage |
+| `content-anatomy` skill | mechanism | claude-octopus skill-content-pipeline and skill-security-framing (MIT) | 1-5 page anatomy; URL rules reimplemented; hosts pre-checked through DNS (not a rebinding guard) |
 | `debate` skill | idea | [claude-octopus](https://github.com/nyldn/claude-octopus) debate-kickoff (MIT) | multi-model debate in rounds over `omc ask`, read-only seats, synthesis without applying the verdict |
 | `scripts/debate-tally.mjs` | mechanism | claude-octopus council-verdicts (MIT) | verdict counting, quorum and panel-independence statuses re-expressed in OMC's own code |
 | `hook-author` skill | idea | crush | hook authoring and debugging through a gate script on a sample event; own text and probe, no text or code ported |
