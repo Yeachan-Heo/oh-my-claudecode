@@ -77,10 +77,6 @@ export async function runAcpTurn(options: TurnOptions): Promise<TurnResult> {
   if (resume && !resume.agentSessionId) {
     throw new AcpError('ACP_RESUME_UNSUPPORTED', `ACP_RESUME_UNSUPPORTED: session ${resume.id} has no agent session to continue`);
   }
-  if (isSession && process.platform === 'win32') {
-    // The control socket is a file path, which Node on Windows does not accept for IPC: refused before the adapter starts.
-    throw new AcpError('ACP_PLATFORM_UNSUPPORTED', 'ACP_PLATFORM_UNSUPPORTED: session mode needs a POSIX host (its control socket is a file path)');
-  }
   const now = new Date().toISOString();
   const base: SessionRecord = resume ?? {
     id: newRunId(),

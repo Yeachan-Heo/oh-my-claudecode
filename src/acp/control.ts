@@ -4,9 +4,10 @@
  *   {"op":"steer","text":"..."}  queue an instruction for the next prompt of the same session
  *   {"op":"cancel"}              cancel the turn (session/cancel)
  */
-import { existsSync, unlinkSync } from 'node:fs';
+import { unlinkSync } from 'node:fs';
 import { createConnection, createServer, type Server, type Socket } from 'node:net';
 import { AcpError } from './jsonrpc.js';
+import { socketIsFile } from './registry.js';
 
 export type ControlRequest = { op: 'steer'; text: string } | { op: 'cancel' };
 
@@ -19,7 +20,10 @@ export interface ControlServer {
   close(): Promise<void>;
 }
 
-/** A socket that a live server answers on: a turn of this session is running. */
+/**
+ * A socket that a live server answers on: a turn of this session is running. A named pipe whose instances are all busy (EBUSY) has a
+ * live server too; a missing socket or pipe (ENOENT) or a socket file nobody listens on (ECONNREFUSED) does not.
+ */
 function isLive(path: string): Promise<boolean> {
   return new Promise((resolve) => {
     const probe = createConnection(path);
@@ -27,7 +31,7 @@ function isLive(path: string): Promise<boolean> {
       probe.destroy();
       resolve(true);
     });
-    probe.once('error', () => resolve(false));
+    probe.once('error', (error) => resolve((error as NodeJS.ErrnoException).code === 'EBUSY'));
   });
 }
 
@@ -37,10 +41,8 @@ function isLive(path: string): Promise<boolean> {
  * sends nothing cannot hold the close.
  */
 export async function listenControl(path: string, handlers: ControlHandlers): Promise<ControlServer> {
-  if (existsSync(path)) {
-    if (await isLive(path)) throw new AcpError('ACP_SESSION_BUSY', `ACP_SESSION_BUSY: a turn is already listening on ${path}`);
-    unlinkSync(path);
-  }
+  if (await isLive(path)) throw new AcpError('ACP_SESSION_BUSY', `ACP_SESSION_BUSY: a turn is already listening on ${path}`);
+  if (socketIsFile(path)) unlinkSync(path);
   const sockets = new Set<Socket>();
   const server: Server = createServer((socket) => {
     sockets.add(socket);
@@ -64,7 +66,7 @@ export async function listenControl(path: string, handlers: ControlHandlers): Pr
     close: () =>
       new Promise<void>((resolve) => {
         server.close(() => {
-          if (existsSync(path)) unlinkSync(path);
+          if (socketIsFile(path)) unlinkSync(path);
           resolve();
         });
         for (const socket of sockets) socket.destroy();

@@ -4,6 +4,7 @@
  * A session has no daemon. Its record says whether a turn is running (status running, with the adapter and owner
  * pids and the control socket); between turns it is idle and the next turn resumes the agent session.
  */
+import { createHash } from 'node:crypto';
 import { closeSync, existsSync, mkdirSync, openSync, readFileSync, readdirSync, unlinkSync, writeSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { atomicWriteJsonSync } from '../lib/atomic-write.js';
@@ -95,13 +96,25 @@ export function isPidAlive(pid: number): boolean {
   }
 }
 
-/** Control socket of a running turn: .omc/state/acp/<id>.sock. */
+/**
+ * Control endpoint of a running turn: .omc/state/acp/<id>.sock on POSIX. On Windows it is a named pipe, which is not a file: its name
+ * carries a hash of the project's acp directory, so two projects never share a pipe, and the session id.
+ */
 export function socketPathFor(cwd: string, id: string): string {
+  if (process.platform === 'win32') {
+    const dirHash = createHash('sha256').update(acpDir(cwd)).digest('hex').slice(0, 16);
+    return `\\\\.\\pipe\\omc-acp-${dirHash}-${id}`;
+  }
   const path = join(acpDir(cwd), `${id}.sock`);
   if (path.length > SOCKET_PATH_MAX) {
     throw new AcpError('ACP_SOCKET_PATH_TOO_LONG', `control socket path is ${path.length} bytes, over ${SOCKET_PATH_MAX}: ${path}`);
   }
   return path;
+}
+
+/** A POSIX control socket is a file that can be checked and removed. A Windows named pipe is not on disk. */
+export function socketIsFile(path: string): boolean {
+  return process.platform !== 'win32' && existsSync(path);
 }
 
 /** Writes the record atomically: a concurrent reader (the heartbeat, another omc acp command) never sees a truncated file. */

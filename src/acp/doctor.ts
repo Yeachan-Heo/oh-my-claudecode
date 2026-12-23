@@ -2,10 +2,10 @@
  * Diagnostics for `omc acp doctor`: the adapter's --version, and reaping of orphaned adapters.
  */
 import { spawn } from 'node:child_process';
-import { existsSync, unlinkSync } from 'node:fs';
+import { unlinkSync } from 'node:fs';
 import type { AcpAgentSpec } from './config.js';
 import { adapterEnv } from './client.js';
-import { listSessions, saveSession, socketPathFor, touch, type SessionRecord } from './registry.js';
+import { listSessions, saveSession, socketIsFile, socketPathFor, touch, type SessionRecord } from './registry.js';
 import { processStartedAt } from './process-identity.js';
 
 const PROBE_TIMEOUT_MS = 10_000;
@@ -96,7 +96,7 @@ export async function reapOrphans(cwd: string, now: number = Date.now()): Promis
     }
     if (record.mode === 'session') {
       const socket = socketPathFor(cwd, record.id);
-      if (existsSync(socket)) unlinkSync(socket);
+      if (socketIsFile(socket)) unlinkSync(socket);
     }
     const next = { ...record, status: 'closed' as const };
     delete next.ownerPid;
