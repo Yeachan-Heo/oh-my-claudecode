@@ -23,7 +23,7 @@ const refusal = (code, reason) => ({ ok: false, code, reason });
 /**
  * Pool token of the reservation of one team: the same token admits, commits and releases it. It names the state root of the
  * team (canonicalTeamOmcRoot of the directory it was started from), so a team of the same name in another state root holds its own
- * reservation, and a release from another directory does not touch it.
+ * reservation, and a release for another state root does not touch it.
  */
 export function teamSpendToken(teamStateRoot, teamName) {
   return `team:${JSON.stringify([teamStateRoot, teamName])}`;

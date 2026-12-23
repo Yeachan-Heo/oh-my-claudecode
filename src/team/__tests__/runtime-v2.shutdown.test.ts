@@ -359,7 +359,7 @@ describe('shutdownTeamV2 detached worktree cleanup', () => {
     }
 
     it('releases the reservation of a team started from a subdirectory when that subdirectory shuts it down', async () => {
-      // With OMC_STATE_DIR set, every directory of the repo shares one OMC root; the test needs one root per directory.
+      // The default layout: the team state of every directory of the repo is anchored at the repository root.
       delete process.env.OMC_STATE_DIR;
       const subdir = join(repoDir, 'packages', 'app');
       mkdirSync(subdir, { recursive: true });
@@ -374,12 +374,14 @@ describe('shutdownTeamV2 detached worktree cleanup', () => {
     });
 
     it('keeps apart the reservations of two teams of one name in two state roots', async () => {
-      // With OMC_STATE_DIR set, both directories would share one OMC root and one token; unset, each keeps its own root.
+      // The default layout: each repository has its own state root. A subdirectory shares the root of its repository, so the
+      // second team lives in a nested repository of its own.
       delete process.env.OMC_STATE_DIR;
       const appDir = join(repoDir, 'packages', 'app');
       const libDir = join(repoDir, 'packages', 'lib');
       mkdirSync(appDir, { recursive: true });
       mkdirSync(libDir, { recursive: true });
+      execFileSync('git', ['init'], { cwd: libDir, stdio: 'pipe' });
       await createTeamFixtureAt('shutdown-spend-same-name', appDir);
       await createTeamFixtureAt('shutdown-spend-same-name', libDir);
       await admitTeamSpendOf('shutdown-spend-same-name', appDir);

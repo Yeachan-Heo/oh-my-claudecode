@@ -22,7 +22,7 @@ import { existsSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmuxExec } from '../tmux-utils.js';
 import { getOmcRoot } from '../../lib/worktree-paths.js';
-import { canonicalTeamOmcRoot } from '../../team/state-paths.js';
+import { canonicalTeamOmcRoot, teamOmcRoot } from '../../team/state-paths.js';
 import { replanStateAnchor } from '../../features/replan-hints/config.js';
 
 const HELP_TOKENS = new Set(['--help', '-h', 'help']);
@@ -295,7 +295,7 @@ function slugifyTask(task: string): string {
 
 export function resolveAvailableTeamName(baseName: string, cwd: string): string {
   const sanitizedBase = slugifyTask(baseName);
-  const stateRoot = join(getOmcRoot(cwd), 'state', 'team');
+  const stateRoot = join(teamOmcRoot(cwd), 'state', 'team');
   const teamDir = (name: string) => join(stateRoot, name);
   if (!existsSync(teamDir(sanitizedBase))) return sanitizedBase;
 
@@ -866,7 +866,7 @@ async function handleTeamStart(parsed: ParsedTeamArgs, cwd: string): Promise<voi
   const { admitTeamStartOf, releaseTeamStartOf } = await import('../../features/usage-ledger/index.js');
   // The reservation lives in the pool of the repo root (the hook reads it there, as in the shutdown below), and it is keyed by the
   // team's own state root: the canonical OMC root of the directory the team state is written under, the same root the shutdown
-  // computes. Another directory never releases it.
+  // computes. A directory with another state root never releases it.
   const stateRoot = getOmcRoot(replanStateAnchor(cwd));
   const launchStateRoot = canonicalTeamOmcRoot(cwd);
   const { plan } = await startupPlanOf(parsed, tasks, effectiveWorkerCount, launchTeamName, cwd);
