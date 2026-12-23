@@ -20,7 +20,7 @@ import {
   closeSync,
 } from "fs";
 import { stripLeadingUtf8Bom } from './lib/utf8-bom.mjs';
-import { DISCIPLINE_UNWRITTEN_MESSAGE, blockGoesOut, evaluateEndGates } from './lib/end-gates.mjs';
+import { evaluateEndGates, settleEndGate, settledBlockOutput } from './lib/end-gates.mjs';
 import { createHash } from 'node:crypto';
 import { spawnSync } from "child_process";
 import { join, dirname, resolve, normalize, sep } from "path";
@@ -1576,10 +1576,9 @@ async function main() {
       await checkAutoresearch(directory, stateSessionId, data);
       // The finalize gate on re-entry releases with a message and never blocks. The discipline gate may block here; its block
       // spends its counter when it goes out.
-      const reentryEndGate = evaluateEndGates({ directory, omcRoot, sessionId: hasValidSessionId ? sessionId : "", data, reentry: true });
+      const reentryEndGate = settleEndGate(evaluateEndGates({ directory, omcRoot, sessionId: hasValidSessionId ? sessionId : "", data, reentry: true }));
       if (reentryEndGate?.decision === "block") {
-        if (blockGoesOut(reentryEndGate)) console.log(JSON.stringify({ decision: "block", reason: reentryEndGate.reason }));
-        else console.log(JSON.stringify({ continue: true, suppressOutput: true, systemMessage: DISCIPLINE_UNWRITTEN_MESSAGE }));
+        console.log(JSON.stringify(settledBlockOutput(reentryEndGate)));
         return;
       }
       console.log(JSON.stringify(reentryEndGate ?? { continue: true, suppressOutput: true }));
@@ -1918,13 +1917,10 @@ async function main() {
     }
 
     // Finalize gate: a completion claim needs valid finalize receipts for HEAD (no-op unless OMC_FINALIZE=1).
-    let endGate = evaluateEndGates({ directory, omcRoot, sessionId: hasValidSessionId ? sessionId : "", data, reentry: false });
+    const endGate = settleEndGate(evaluateEndGates({ directory, omcRoot, sessionId: hasValidSessionId ? sessionId : "", data, reentry: false }));
     if (endGate?.decision === "block") {
-      if (blockGoesOut(endGate)) {
-        console.log(JSON.stringify({ decision: "block", reason: endGate.reason }));
-        return;
-      }
-      endGate = { continue: true, suppressOutput: true, systemMessage: DISCIPLINE_UNWRITTEN_MESSAGE };
+      console.log(JSON.stringify(settledBlockOutput(endGate)));
+      return;
     }
     // No blocking needed. A finalize release keeps its system message.
     console.log(JSON.stringify(endGate ?? { continue: true, suppressOutput: true }));

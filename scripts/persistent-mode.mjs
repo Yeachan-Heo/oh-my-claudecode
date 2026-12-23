@@ -37,7 +37,7 @@ import { loadContextText } from './lib/context-text-loader.mjs';
 import { isAuthenticationError, isContextLimitStop, isUserAbort, stopReasonValues } from './lib/stop-reasons.mjs';
 import { denialLogDir, keyHash, writeDenialRow } from "./lib/jev-denial-counter.mjs";
 import { stalledWaiters, stalledWaitersNotice } from "./lib/stalled-waiters.mjs";
-import { DISCIPLINE_UNWRITTEN_MESSAGE, blockGoesOut, evaluateEndGates } from "./lib/end-gates.mjs";
+import { DISCIPLINE_UNWRITTEN_MESSAGE, evaluateEndGates, settleEndGate, settledBlockOutput } from "./lib/end-gates.mjs";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = dirname(__filename);
@@ -2185,13 +2185,12 @@ async function main() {
       // The finalize gate on re-entry releases with a message and never blocks (see the re-entry note above). The discipline
       // gate may block here; its block spends its counter when it goes out.
       const reentryUltragoal = readStateFileWithSession(stateDir, globalStateDir, "ultragoal-state.json", sessionId);
-      const reentryEndGate = evaluateEndGates({
+      const reentryEndGate = settleEndGate(evaluateEndGates({
         directory, omcRoot, sessionId: hasValidSessionId ? sessionId : "", data, reentry: true,
         ultragoalActive: reentryUltragoal.state?.active === true && !isUltragoalTerminalState(reentryUltragoal.state, omcRoot),
-      });
+      }));
       if (reentryEndGate?.decision === "block") {
-        if (blockGoesOut(reentryEndGate)) emit({ decision: "block", reason: reentryEndGate.reason });
-        else emit({ continue: true, suppressOutput: true, systemMessage: DISCIPLINE_UNWRITTEN_MESSAGE });
+        emit(settledBlockOutput(reentryEndGate));
         return;
       }
       if (reentryEndGate) {
@@ -2449,19 +2448,23 @@ async function main() {
       if (sessionMatches && !isUltragoalTerminalState(ultragoal.state, omcRoot)) {
         // The finalize gate is read once for this Stop. Every exit of the ultragoal block goes through ultragoalRelease or the
         // block output below, so a completion claim is checked on the release paths too and no release message is replaced.
-        const finalizeGate = evaluateEndGates({ directory, omcRoot, sessionId: hasValidSessionId ? sessionId : "", data, reentry: false, ultragoalActive: true });
+        let finalizeGate = evaluateEndGates({ directory, omcRoot, sessionId: hasValidSessionId ? sessionId : "", data, reentry: false, ultragoalActive: true });
         let finalizeText = finalizeGate ? (finalizeGate.reason ?? finalizeGate.systemMessage) : "";
         let finalizeBlocks = finalizeGate?.decision === "block";
         // An ultragoal block carries the finalize reason; it does not spend the finalize block budget, since the ultragoal blocks anyway.
         // A discipline reason carried the same way is a block that goes out, so it spends the discipline counter.
-        // A discipline block goes out only when its counter is written. When it is not, the block is dropped: its reason is not
-        // carried, and the ultragoal decides as it does without discipline.
+        // A discipline block goes out only when its counter is written. When it is not, the Stop takes the finalize verdict as it
+        // is without discipline (the gate's fallback), and DISCIPLINE_UNWRITTEN_MESSAGE is attached to the output.
+        let disciplineNote = "";
         const spendDiscipline = () => {
-          if (!finalizeGate.discipline || finalizeGate.count()) return true;
-          finalizeBlocks = false;
-          finalizeText = DISCIPLINE_UNWRITTEN_MESSAGE;
-          return false;
+          if (!finalizeGate?.discipline || finalizeGate.count()) return true;
+          finalizeGate = finalizeGate.fallback;
+          disciplineNote = DISCIPLINE_UNWRITTEN_MESSAGE;
+          finalizeBlocks = finalizeGate?.decision === "block";
+          finalizeText = [finalizeGate?.reason ?? finalizeGate?.systemMessage, disciplineNote].filter(Boolean).join("\n");
+          return finalizeBlocks;
         };
+        const ultragoalBlock = (reason) => ({ ...stopBlockOutput(reason), ...(disciplineNote ? { systemMessage: disciplineNote } : {}) });
         const withFinalizeBlock = (reason) => {
           if (!finalizeBlocks || !spendDiscipline()) return reason;
           return `${reason}\n${finalizeGate.reason}`;
@@ -2471,7 +2474,7 @@ async function main() {
         const finalizeBlock = () => {
           if (!spendDiscipline()) return false;
           if (!finalizeGate.discipline) finalizeGate.count();
-          emit(stopBlockOutput(finalizeGate.reason));
+          emit(ultragoalBlock(finalizeGate.reason));
           return true;
         };
         const ultragoalRelease = (systemMessage) => {
@@ -2554,7 +2557,7 @@ async function main() {
                 return;
               }
               writeJsonFile(ultragoal.path, ultragoal.state);
-              emit(stopBlockOutput(withFinalizeBlock(`[ULTRAGOAL: BLOCKED] ${blocksAfter} Stop blocks without progress (progress condition: work-state hash and the calls between blocks, threshold ${MAX_BLOCKS_WITHOUT_PROGRESS + 1}). End the turn with a line \`BLOCKED: <reason, at least 20 characters>\`; do not continue the loop.`)));
+              emit(ultragoalBlock(withFinalizeBlock(`[ULTRAGOAL: BLOCKED] ${blocksAfter} Stop blocks without progress (progress condition: work-state hash and the calls between blocks, threshold ${MAX_BLOCKS_WITHOUT_PROGRESS + 1}). End the turn with a line \`BLOCKED: <reason, at least 20 characters>\`; do not continue the loop.`)));
               return;
             }
             if (finalizeBlocks && finalizeBlock()) return;
@@ -2594,7 +2597,7 @@ async function main() {
           }
 
           // The finalize gate adds its reason to this block; it does not block on its own here.
-          emit(stopBlockOutput(withFinalizeBlock(reason)));
+          emit(ultragoalBlock(withFinalizeBlock(reason)));
           return;
         }
         const newCount = (ultragoal.state.reinforcement_count || 0) + 1;
@@ -2629,7 +2632,7 @@ async function main() {
         }
 
         // The finalize gate adds its reason to this block; it does not block on its own here.
-        emit(stopBlockOutput(withFinalizeBlock(reason)));
+        emit(ultragoalBlock(withFinalizeBlock(reason)));
         return;
       }
     }
@@ -2889,13 +2892,10 @@ async function main() {
     }
 
     // Finalize gate: a completion claim needs valid finalize receipts for HEAD (no-op unless OMC_FINALIZE=1).
-    let endGate = evaluateEndGates({ directory, omcRoot, sessionId: hasValidSessionId ? sessionId : "", data, reentry: false });
+    const endGate = settleEndGate(evaluateEndGates({ directory, omcRoot, sessionId: hasValidSessionId ? sessionId : "", data, reentry: false }));
     if (endGate?.decision === "block") {
-      if (blockGoesOut(endGate)) {
-        emit({ decision: "block", reason: endGate.reason });
-        return;
-      }
-      endGate = { continue: true, suppressOutput: true, systemMessage: DISCIPLINE_UNWRITTEN_MESSAGE };
+      emit(settledBlockOutput(endGate));
+      return;
     }
 
     // No blocking needed. A finalize release keeps its system message; the idle notification and the learner hint still go out.

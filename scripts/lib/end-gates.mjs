@@ -6,8 +6,8 @@
 // calls it only when the block goes out. An ultragoal Stop whose block carries the finalize reason does not call the finalize
 // count(), but does call the discipline count(). A re-entrant Stop (stop_hook_active) is never blocked by the finalize gate:
 // it releases with a message. The discipline gate may block a re-entrant Stop; its counter bounds that block like any other.
-// A discipline block goes out only when its counter is written (blockGoesOut); otherwise the caller releases the Stop with
-// DISCIPLINE_UNWRITTEN_MESSAGE.
+// A discipline block carries its fallback: the finalize verdict as it is without discipline. settleEndGate spends the discipline
+// counter when the block goes out; when the counter is not written, the Stop takes the fallback with DISCIPLINE_UNWRITTEN_MESSAGE.
 import { Buffer } from 'node:buffer';
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
@@ -61,12 +61,20 @@ function messageTail(data) {
   return text.length > MAX_MESSAGE_CHARS ? text.slice(-MAX_MESSAGE_CHARS) : text;
 }
 
-function gate({ directory, omcRoot, sessionId, data, reentry, ultragoalActive }) {
-  if (sessionId && SESSION_ID_RE.test(sessionId) && disciplineOn()) {
+// withoutDiscipline evaluates the finalize gate alone: it is the fallback of a discipline block (see settleEndGate).
+function gate({ directory, omcRoot, sessionId, data, reentry, ultragoalActive, withoutDiscipline = false }) {
+  if (!withoutDiscipline && sessionId && SESSION_ID_RE.test(sessionId) && disciplineOn()) {
+    let block = null;
     try {
-      const block = disciplineStopBlock(join(sessionDir(omcRoot, sessionId), DISCIPLINE_STATE_FILE), messageTail(data));
-      if (block) return block;
+      block = disciplineStopBlock(join(sessionDir(omcRoot, sessionId), DISCIPLINE_STATE_FILE), messageTail(data));
     } catch { /* the discipline gate never breaks the stop */ }
+    if (block) {
+      let fallback = null;
+      try {
+        fallback = gate({ directory, omcRoot, sessionId, data, reentry, ultragoalActive, withoutDiscipline: true });
+      } catch { /* a failed finalize evaluation leaves no fallback: the discipline block stands alone */ }
+      return { ...block, fallback };
+    }
   }
   if (process.env.OMC_FINALIZE !== '1' || !sessionId || !SESSION_ID_RE.test(sessionId)) return null;
   const dir = sessionDir(omcRoot, sessionId);
@@ -121,10 +129,23 @@ function gate({ directory, omcRoot, sessionId, data, reentry, ultragoalActive })
 /** The system message of a Stop released because the discipline counter cannot be written: no discipline block goes out. */
 export const DISCIPLINE_UNWRITTEN_MESSAGE = '[OMC DISCIPLINE] The discipline counter (state/sessions/<id>/discipline.json) cannot be written, so this Stop is released without a discipline block.';
 
-/** Spends the counter of a block that is about to go out. A discipline block goes out only when its counter was written. */
-export function blockGoesOut(block) {
-  const written = block.count();
-  return !block.discipline || written === true;
+/**
+ * Spends the counter of the gate's block that is about to go out, and returns what goes out: null, a release, or a block.
+ * A discipline block goes out only when its counter is written. When it is not, the Stop takes the block's fallback (the finalize
+ * verdict without discipline) with DISCIPLINE_UNWRITTEN_MESSAGE attached.
+ */
+export function settleEndGate(result) {
+  if (result?.decision !== 'block') return result ?? null;
+  const written = result.count();
+  if (!result.discipline || written === true) return result;
+  const fallback = settleEndGate(result.fallback ?? null);
+  if (fallback?.decision === 'block') return { decision: 'block', reason: fallback.reason, systemMessage: DISCIPLINE_UNWRITTEN_MESSAGE };
+  return { continue: true, suppressOutput: true, systemMessage: [fallback?.systemMessage, DISCIPLINE_UNWRITTEN_MESSAGE].filter(Boolean).join('\n') };
+}
+
+/** The Stop output of a block that goes out: its reason, and its system message when the discipline counter was not written. */
+export function settledBlockOutput(settled) {
+  return { decision: 'block', reason: settled.reason, ...(settled.systemMessage ? { systemMessage: settled.systemMessage } : {}) };
 }
 
 /**

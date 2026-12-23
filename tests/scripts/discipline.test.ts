@@ -10,7 +10,7 @@ import { cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, 
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { DISCIPLINE_UNWRITTEN_MESSAGE, evaluateEndGates } from '../../scripts/lib/end-gates.mjs';
+import { DISCIPLINE_UNWRITTEN_MESSAGE, evaluateEndGates, requireFinalize, settleEndGate } from '../../scripts/lib/end-gates.mjs';
 import { DISCIPLINE_DIRECTIVE, disciplineOn, isVerifyCommand, recordDisciplineEvent } from '../../scripts/lib/discipline.mjs';
 
 const REPO = join(fileURLToPath(import.meta.url), '..', '..', '..');
@@ -392,6 +392,68 @@ describe('Stop hook discipline counter (persistent-mode.mjs and its standalone t
     expect(out.decision).toBeUndefined();
     expect(String(out.systemMessage)).toContain(DISCIPLINE_UNWRITTEN_MESSAGE);
     expect(readState().blocks).toBeUndefined();
+  });
+});
+
+describe('finalize gate when the discipline counter cannot be written', () => {
+  let savedFinalize: string | undefined;
+  beforeEach(() => {
+    savedFinalize = process.env.OMC_FINALIZE;
+    process.env.OMC_FINALIZE = '1';
+  });
+  afterEach(() => {
+    if (savedFinalize === undefined) delete process.env.OMC_FINALIZE; else process.env.OMC_FINALIZE = savedFinalize;
+  });
+
+  it('a finalize block goes out with the unwritten-counter message, and the discipline counter is not spent', () => {
+    process.env.OMC_DISCIPLINE = '1';
+    const omcRoot = join(dir, 'omc');
+    const sessionDir = join(omcRoot, 'state', 'sessions', SID);
+    mkdirSync(sessionDir, { recursive: true });
+    const path = join(sessionDir, 'discipline.json');
+    recordDisciplineEvent(path, { toolName: 'Edit', filePath: join(ws, 'src', 'a.ts') });
+    // A mutation lock that is not a lock: the counter write is refused.
+    writeFileSync(`${path}.mutation.lock`, 'not a lock file');
+    // A configured finalize section with no receipt for HEAD: the finalize verdict is BLOCKED.
+    mkdirSync(join(ws, '.claude'), { recursive: true });
+    writeFileSync(join(ws, '.claude', 'omc.jsonc'), `${JSON.stringify({ finalize: { commands: [{ name: 'unit', run: 'npm run test' }] } })}\n`);
+    requireFinalize(omcRoot, SID);
+    const block = evaluateEndGates({ directory: ws, omcRoot, sessionId: SID, data: { last_assistant_message: 'Fixed the bug.' } });
+    expect(block).toMatchObject({ decision: 'block', discipline: true });
+    expect(settleEndGate(block)).toMatchObject({
+      decision: 'block',
+      reason: expect.stringContaining('[OMC FINALIZE]'),
+      systemMessage: DISCIPLINE_UNWRITTEN_MESSAGE,
+    });
+    expect(existsSync(path) ? JSON.parse(readFileSync(path, 'utf8')) : {}).not.toHaveProperty('blocks');
+  });
+});
+
+describe('Stop hook (persistent-mode.mjs) with an active ultragoal and discipline mode', () => {
+  it('adds the discipline reason to the ultragoal block and spends the discipline counter', () => {
+    POST_EDIT(ON);
+    // An active ultragoal state of this session and project, so the ultragoal branch of the Stop hook blocks.
+    writeFileSync(join(omcRootOfState(), 'state', 'sessions', SID, 'ultragoal-state.json'), `${JSON.stringify({
+      active: true, session_id: SID, project_path: ws, started_at: new Date().toISOString(),
+    })}\n`);
+    const lines = runHook('persistent-mode.mjs', { hook_event_name: 'Stop', last_assistant_message: 'Fixed the bug.' }, ON).trim().split('\n').filter(Boolean);
+    expect(JSON.parse(lines[lines.length - 1])).toMatchObject({ decision: 'block', reason: expect.stringContaining('Files were edited') });
+    expect(readState().blocks).toBe(1);
+  });
+
+  it('leaves the discipline counter as it is when the ultragoal Stop is released as an acknowledged blocked exit', () => {
+    POST_EDIT(ON);
+    writeFileSync(join(omcRootOfState(), 'state', 'sessions', SID, 'ultragoal-state.json'), `${JSON.stringify({
+      active: true, session_id: SID, project_path: ws, started_at: new Date().toISOString(),
+    })}\n`);
+    runHook('persistent-mode.mjs', { hook_event_name: 'Stop', last_assistant_message: 'Fixed the bug.' }, ON);
+    expect(readState().blocks).toBe(1);
+    // The soft exit (progress switch on, a BLOCKED line) is a release: the counter is not spent by it.
+    runHook('persistent-mode.mjs', {
+      hook_event_name: 'Stop',
+      last_assistant_message: 'Fixed the bug.\nBLOCKED: waiting for the owner to grant the deploy token',
+    }, { ...ON, OMC_JEV_STOP_PROGRESS: '1' });
+    expect(readState().blocks).toBe(1);
   });
 });
 
