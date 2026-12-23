@@ -331,7 +331,7 @@ function commandWordForms(command) {
   ];
 }
 
-// The links one walk may follow. A loop cannot be written through: past this many, the walk keeps the link's own name.
+// The links one walk may follow. A loop or a longer chain is not walked: past this many, walkPath returns null, and touchesStore refuses it.
 const MAX_SYMLINK_HOPS = 40;
 // The separators of a path: a backslash separates only on Windows.
 const PATH_SEPARATORS = sep === '\\' ? /[\\/]+/ : /\/+/;
@@ -348,7 +348,7 @@ function canonical(path, base) {
 
 // A path walked the way the kernel walks it, part by part: a `..` climbs from the directory reached so far, a symbolic link is followed
 // to its target and walked the same way, and a dangling link is followed too, so a write through it creates the target. A part that does
-// not exist yet is kept, so a write to it lands where it lands.
+// not exist yet is kept, so a write to it lands where it lands. Returns null when the walk meets more than MAX_SYMLINK_HOPS links.
 function walkPath(path) {
   const { root } = parse(path);
   const pending = path.slice(root.length).split(PATH_SEPARATORS);
@@ -361,14 +361,16 @@ function walkPath(path) {
       current = dirname(current);
       continue;
     }
-    const link = hops < MAX_SYMLINK_HOPS ? readLinkOrNull(join(current, part)) : null;
+    const link = readLinkOrNull(join(current, part));
     if (link === null) {
       current = join(current, part);
       continue;
     }
+    if (hops >= MAX_SYMLINK_HOPS) return null;
     hops += 1;
     const linkRoot = parse(link).root;
-    if (linkRoot !== '') current = linkRoot;
+    // A target from the root without a drive letter (`\Users\u` on Windows) stays on the drive of the directory that holds the link.
+    if (linkRoot !== '') current = resolve(current, linkRoot);
     pending.unshift(...link.slice(linkRoot.length).split(PATH_SEPARATORS));
   }
   return current;
@@ -387,8 +389,9 @@ function within(child, parent) {
 }
 
 // True when a reading of a tool path and a reading of the store overlap: the path is the store or lies in it or, with `holds`, the path
-// is a folder that holds the store.
+// is a folder that holds the store. A null reading or root is a walk that ran out of links, its place unknown: it counts as a hit.
 function touchesStore(readings, roots, holds) {
+  if (readings.includes(null) || roots.includes(null)) return true;
   return readings.some((reading) => roots.some((root) => within(reading, root) || (holds && within(root, reading))));
 }
 

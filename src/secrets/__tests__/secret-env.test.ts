@@ -103,6 +103,33 @@ describe('the store is out of reach of the MCP file, patch and folder tools', ()
     expect(denial('Read', { file_path: 'src/../docs/x.md' })).toBeNull();
   });
 
+  it('refuses a path whose links loop, and a chain of 41 links; a chain of 40 into an ordinary folder is allowed', () => {
+    // Directory links with absolute targets: junctions on Windows, which need no privilege. Each target exists when its link is made.
+    const link = (target: string, path: string) => symlinkSync(target, path, process.platform === 'win32' ? 'junction' : 'dir');
+    const chain = (prefix: string, count: number, end: string) => {
+      for (let i = count - 1; i >= 0; i--) link(i === count - 1 ? end : join(project, `${prefix}${i + 1}`), join(project, `${prefix}${i}`));
+    };
+    mkdirSync(join(project, 'b'));
+    link(join(project, 'b'), join(project, 'a'));
+    rmSync(join(project, 'b'), { recursive: true });
+    link(join(project, 'a'), join(project, 'b'));
+    expect(denial('Read', { file_path: 'a/store.json' })).not.toBeNull();
+    expect(denial('Write', { file_path: 'b/new.json' })).not.toBeNull();
+    const elsewhere = join(home, 'elsewhere');
+    mkdirSync(elsewhere);
+    chain('f', 40, elsewhere);
+    expect(denial('Read', { file_path: 'f0/notes.txt' })).toBeNull();
+    chain('g', 41, elsewhere);
+    expect(denial('Read', { file_path: 'g0/notes.txt' })).not.toBeNull();
+  });
+
+  it.skipIf(process.platform !== 'win32')('refuses a junction to the store folder, which Windows creates without privilege', () => {
+    symlinkSync(dir, join(project, 'to-store'), 'junction');
+    expect(denial('Read', { file_path: 'to-store/store.json' })).not.toBeNull();
+    expect(denial('Write', { file_path: 'to-store/new.json' })).not.toBeNull();
+    expect(denial('Write', { file_path: 'fresh.txt' })).toBeNull();
+  });
+
   it.each(['apply_patch', 'mcp__t__apply_patch', 'mcp__plugin_oh-my-claudecode_t__apply_patch'])('refuses %s when one of its files is the store file', (tool) => {
     const patch = (...lines: string[]) => ({ input: ['*** Begin Patch', ...lines, '*** End Patch'].join('\n') });
     expect(denial(tool, patch('*** Update File: ../omc/secrets/store.json', '@@', '-x', '+y'))).not.toBeNull();
