@@ -211,7 +211,7 @@ function isRegisteredWorktreePath(repoRoot: string, wtPath: string): boolean {
 
 /**
  * The repository that owns the worktree at wtPath when its `.git` file names a registration other than gitRoot's.
- * Returns the owning common dir, or undefined when the path is not registered elsewhere. Fails closed: an unreadable
+ * Returns the owning common dir, or undefined when the path is not registered elsewhere or the registration its pointer names is gone. Fails closed: an unreadable
  * pointer or an undeterminable gitRoot counts as foreign, so the caller preserves the directory.
  */
 function foreignWorktreeRegistration(gitRoot: string, wtPath: string): string | undefined {
@@ -220,6 +220,8 @@ function foreignWorktreeRegistration(gitRoot: string, wtPath: string): string | 
   const pointer = /^gitdir:\s*(.+?)\s*$/m.exec(readFileSync(dotGit, 'utf-8'));
   if (!pointer) return dotGit;
   const gitdir = resolve(wtPath, pointer[1]);
+  // A pointer to a registration that no longer exists belongs to no repository: the directory is a plain copy, not another repository's worktree.
+  if (!existsSync(gitdir)) return undefined;
   const owner = basename(dirname(gitdir)) === 'worktrees' ? dirname(dirname(gitdir)) : gitdir;
   let ours: string;
   try {
@@ -785,12 +787,12 @@ export function removeWorkerWorktree(
 
   withFileLockSync(metaLockPath, () => {
     // The worktree is registered in the repository it was created from. For a team started in a submodule that is the
-    // submodule, while the state root (repoRoot) is the superproject's .omc. Metadata without repoRoot falls back to leaderCwd.
+    // submodule, while the state root (repoRoot) is the superproject's .omc. Metadata whose repoRoot is gone falls back to leaderCwd.
     const entry = readMetadata(repoRoot, teamName).find((item) => item.workerName === workerName);
-    const gitRoot = entry?.repoRoot ?? leaderCwd;
+    const gitRoot = entry?.repoRoot && existsSync(entry.repoRoot) ? entry.repoRoot : leaderCwd;
     const owner = foreignWorktreeRegistration(gitRoot, wtPath);
     if (owner) {
-      const error = new Error(`worktree_foreign_registration: preserving ${wtPath}, its .git file names ${owner} rather than ${gitRoot}`);
+      const error = new Error(`worktree_foreign_registration: preserving ${wtPath}, its .git file names ${owner} rather than ${gitRoot}; check that the directory holds nothing you need, remove that directory by hand, then retry the team shutdown`);
       (error as Error & { code?: string }).code = 'worktree_foreign_registration';
       throw error;
     }

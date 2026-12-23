@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { execFileSync } from 'child_process';
-import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'fs';
 import { dirname, join } from 'path';
 import { tmpdir } from 'os';
 import { cleanupTeamWorktrees, ensureWorkerWorktree, removeWorkerWorktree } from '../git-worktree.js';
@@ -106,5 +106,34 @@ describe('worktree registration follows the repository that created it', () => {
 
     expect(cleanupTeamWorktrees(teamName, repo)).toEqual({ removed: [workerName], preserved: [] });
     expect(existsSync(info.path)).toBe(false);
+  });
+
+  /** Rewrites the recorded repoRoot of every worker entry, as when the repository that created the worktree has moved or been deleted. */
+  function recordRepoRoot(repo: string, repoRoot: string): void {
+    const metadataPath = join(repo, '.omc', 'state', 'team', teamName, 'worktrees.json');
+    const entries = JSON.parse(readFileSync(metadataPath, 'utf-8')) as Array<{ repoRoot?: string }>;
+    for (const entry of entries) entry.repoRoot = repoRoot;
+    writeFileSync(metadataPath, JSON.stringify(entries), 'utf-8');
+  }
+
+  it('removes a clean worktree whose recorded repoRoot is gone, using the leader repository', () => {
+    const repo = initRepo(join(base, 'repo'));
+    const info = ensureWorkerWorktree(teamName, workerName, repo, { mode: 'named' })!;
+    recordRepoRoot(repo, join(base, 'gone'));
+
+    expect(() => removeWorkerWorktree(teamName, workerName, repo, repo)).not.toThrow();
+    expect(existsSync(info.path)).toBe(false);
+  });
+
+  it('refuses a registration of another repository with instructions when the recorded repoRoot is gone', () => {
+    const repo = initRepo(join(base, 'repo'));
+    const other = initRepo(join(base, 'other'));
+    const info = ensureWorkerWorktree(teamName, workerName, repo, { mode: 'named' })!;
+    recordRepoRoot(repo, join(base, 'gone'));
+
+    expect(() => removeWorkerWorktree(teamName, workerName, repo, other)).toThrow(
+      /worktree_foreign_registration.*remove that directory by hand, then retry the team shutdown/,
+    );
+    expect(existsSync(join(info.path, '.git'))).toBe(true);
   });
 });
