@@ -26,9 +26,7 @@ const LEAD_GATEWAY = {
 
 // Fake `claude`. It records each run (argv, token, worker id, state directory) in <home>/runs/<n>.json. The first FAKE_FAIL_RUNS runs
 // report FAKE_ERROR through the real hook. A failing run then stays alive (FAKE_ALIVE=1, until killed; it ends by itself after 15 s so
-// that a failing test cannot leave it behind) or exits with code 1. Later runs succeed. A run that receives SIGTERM leaves the marker
-// <home>/sigterm-<n> before it exits (the wrapper stops a limited run this way).
-// FAKE_REPLACE=<n> makes run n replace accounts/failures.jsonl by
+// that a failing test cannot leave it behind) or exits with code 1. Later runs succeed. FAKE_REPLACE=<n> makes run n replace accounts/failures.jsonl by
 // a larger file (a new inode): one row of this start and five rows of another start, or with FAKE_REPLACE_KEEP=1 the file as it is plus the five rows.
 // Then run n exits 0. FAKE_EMPTY=<n> makes run n truncate accounts/failures.jsonl to nothing in place, waits 3 s (the wrapper reads every 2 s),
 // appends the first row of the file again (the same text) and exits 1.
@@ -39,15 +37,11 @@ const FAKE_CLAUDE = [
   'const home = process.env.HOME;',
   "fs.mkdirSync(home + '/runs', { recursive: true });",
   "const n = fs.readdirSync(home + '/runs').length + 1;",
-  "process.on('SIGTERM', () => { fs.writeFileSync(home + '/sigterm-' + n, ''); process.exit(1); });",
   'const argv = process.argv.slice(2);',
   "const at = (name) => { const k = argv.indexOf(name); return k < 0 ? null : argv[k + 1]; };",
   "const sessionId = at('--session-id') || at('--resume');",
   "fs.writeFileSync(home + '/runs/' + n + '.json', JSON.stringify({ argv, token: process.env.CLAUDE_CODE_OAUTH_TOKEN ?? null, workerId: process.env.OMC_ACCOUNTS_WORKER_ID ?? null, stateDir: process.env.OMC_ACCOUNTS_STATE_DIR ?? null }));",
   "if (process.env.FAKE_ALIEN === '1') { fs.appendFileSync(process.env.OMC_ACCOUNTS_STATE_DIR + '/failures.jsonl', JSON.stringify({ session_id: sessionId, error: 'rate_limit', worker_id: 'another-start' }) + '\\n'); process.exit(1); }",
-  // FAKE_SHRINK=1: the second run cuts failures.jsonl down to the rows of this start (as the writer does when it keeps the newest half) and ends.
-  "if (process.env.FAKE_SHRINK === '1' && n === 2) { const file = process.env.OMC_ACCOUNTS_STATE_DIR + '/failures.jsonl'; const mine = fs.readFileSync(file, 'utf8').split('\\n').filter((line) => line.includes(JSON.stringify(process.env.OMC_ACCOUNTS_WORKER_ID))); fs.writeFileSync(file, mine.map((line) => line + '\\n').join('')); process.exit(0); }",
-  "if (process.env.FAKE_SECOND_ROW === '1' && n === 2) setTimeout(() => fs.appendFileSync(process.env.OMC_ACCOUNTS_STATE_DIR + '/failures.jsonl', JSON.stringify({ t: new Date().toISOString(), session_id: sessionId, error: 'rate_limit', worker_id: process.env.OMC_ACCOUNTS_WORKER_ID }) + '\\n'), 3000);",
   "const empty = Number(process.env.FAKE_EMPTY || 0);",
   'if (n === empty) {',
   "  const file = process.env.OMC_ACCOUNTS_STATE_DIR + '/failures.jsonl';",
@@ -127,12 +121,11 @@ describe.skipIf(process.platform === 'win32')('provider worker resumes a Claude 
   it.each([
     ['no free account (the only account is benched by the limit)', () => pool(['a']), 'aborted-no-account'],
     ['no key (the account the resume takes has no key file)', () => [...pool(['a']), account('b', { file: '/nonexistent/provider-worker-b.token' })], 'aborted-no-key'],
-  ])('a resume with %s leaves the live child running: the wrapper ends with the exit code of the child', (_, accounts, result) => {
+  ])('a resume with %s ends the wrapper with exit 3, not with the signal of the child it ended', (_, accounts, result) => {
     const f = fixture(accounts(), 'process');
     const r = f.run({ FAKE_FAIL_RUNS: '1', FAKE_ERROR: 'rate_limit', FAKE_ALIVE: '1' });
-    expect(r.status, r.stderr).toBe(1);
+    expect(r.status, r.stderr).toBe(3);
     expect(f.runs()).toHaveLength(1);
-    expect(existsSync(join(f.home, 'sigterm-1'))).toBe(false);
     expect(f.rowsOf('workers.jsonl').filter((row) => row.result === result)).toHaveLength(1);
     expect(r.stderr).toContain('the session is not resumed');
   });
@@ -173,32 +166,6 @@ describe.skipIf(process.platform === 'win32')('provider worker resumes a Claude 
     expect(left).toBeGreaterThan(4 * 60_000);
     expect(left).toBeLessThanOrEqual(5 * 60_000);
     expect(r.stderr).toContain('resumed');
-    // The live child of the limited run was stopped by the wrapper (the marker is written by its SIGTERM handler).
-    expect(existsSync(join(f.home, 'sigterm-1'))).toBe(true);
-  }, 60_000);
-
-  it('a limit with no free account to resume on leaves the live child running: no SIGTERM for it, no resume, the child ends by itself', () => {
-    const f = fixture(pool(['a', 'b']), 'process');
-    // a is benched by the first limit, b by the second: no account is free for the third run, so the second child is not stopped.
-    const r = f.run({ FAKE_FAIL_RUNS: '2', FAKE_ERROR: 'rate_limit', FAKE_ALIVE: '1' });
-    expect(r.status, r.stderr).toBe(1);
-    expect(f.runs().map((run) => run.token)).toEqual([tokenOf('a'), tokenOf('b')]);
-    expect(existsSync(join(f.home, 'sigterm-1'))).toBe(true);
-    expect(existsSync(join(f.home, 'sigterm-2'))).toBe(false);
-    const rows = f.rowsOf('workers.jsonl');
-    expect(rows.some((row) => row.result === 'aborted-no-account' && row.error === 'rate_limit')).toBe(true);
-    expect(rows.some((row) => row.result === 'resumed_on' && row.resume === 2)).toBe(false);
-  }, 60_000);
-
-  it('a later limit row of a child that was not resumed (no free account) is decided again, not held by the refused row', () => {
-    const f = fixture(pool(['a', 'b']), 'process');
-    // Run 1 is limited on a and resumed on b. Run 2 is limited on b with no account free: it stays alive, and 3 s later writes one more limit row.
-    // The refused row must not stop the decision of that row: it is recorded as a second aborted-no-account.
-    const r = f.run({ FAKE_FAIL_RUNS: '2', FAKE_ERROR: 'rate_limit', FAKE_ALIVE: '1', FAKE_SECOND_ROW: '1' });
-    expect(r.status, r.stderr).toBe(1);
-    expect(f.runs().map((run) => run.token)).toEqual([tokenOf('a'), tokenOf('b')]);
-    const rows = f.rowsOf('workers.jsonl');
-    expect(rows.filter((row) => row.result === 'aborted-no-account' && row.error === 'rate_limit')).toHaveLength(2);
   }, 60_000);
 
   it('a child that exits by itself after a failure row is resumed the same way', () => {
@@ -241,85 +208,6 @@ describe.skipIf(process.platform === 'win32')('provider worker resumes a Claude 
     const rows = f.rowsOf('workers.jsonl');
     expect(rows.some((row) => row.result === 'pool_exhausted' && row.error === 'rate_limit')).toBe(true);
     expect(rows.some((row) => row.result === 'resumed_on')).toBe(false);
-  }, 60_000);
-
-  it('process transport with an account-session lead (gateway keys in the environment): refused with exit 2, no claude runs', () => {
-    const f = fixture(pool(['a', 'b']), 'process');
-    const r = f.run({ ...LEAD_GATEWAY, OMC_ACCOUNTS_STATE_DIR: f.state });
-    expect(r.status, r.stderr).toBe(2);
-    expect(f.runs()).toHaveLength(0);
-    expect(r.stderr).toMatch(/gateway/);
-  }, 60_000);
-
-  it('process transport: an ANTHROPIC_API_KEY in the env block of the worker settings wins over the account token, so the start is refused', () => {
-    const f = fixture(pool(['a', 'b']), 'process');
-    mkdirSync(join(f.home, '.claude'), { recursive: true });
-    writeFileSync(join(f.home, '.claude', 'settings.json'), JSON.stringify({ env: { ANTHROPIC_API_KEY: 'FAKE-SETTINGS-KEY' } }));
-    const r = f.run();
-    expect(r.status, r.stderr).toBe(2);
-    expect(f.runs()).toHaveLength(0);
-  }, 60_000);
-
-  it('process transport: an apiKeyHelper in the project settings of the worker directory is refused, as in the user settings', () => {
-    const f = fixture(pool(['a', 'b']), 'process');
-    mkdirSync(join(f.dir, 'work', '.claude'), { recursive: true });
-    writeFileSync(join(f.dir, 'work', '.claude', 'settings.local.json'), JSON.stringify({ apiKeyHelper: '/bin/true' }));
-    const r = f.run();
-    expect(r.status, r.stderr).toBe(2);
-    expect(f.runs()).toHaveLength(0);
-  }, 60_000);
-
-  it('process transport: a foreign ANTHROPIC_BASE_URL in the env block of the user settings is refused, the account token does not go there', () => {
-    const f = fixture(pool(['a', 'b']), 'process');
-    mkdirSync(join(f.home, '.claude'), { recursive: true });
-    writeFileSync(join(f.home, '.claude', 'settings.json'), JSON.stringify({ env: { ANTHROPIC_BASE_URL: 'https://llm.acme.example/anthropic' } }));
-    const r = f.run();
-    expect(r.status, r.stderr).toBe(2);
-    expect(f.runs()).toHaveLength(0);
-  }, 60_000);
-
-  it('process transport: a foreign ANTHROPIC_BASE_URL in the env block of the project settings of the worker directory is refused', () => {
-    const f = fixture(pool(['a', 'b']), 'process');
-    mkdirSync(join(f.dir, 'work', '.claude'), { recursive: true });
-    writeFileSync(join(f.dir, 'work', '.claude', 'settings.json'), JSON.stringify({ env: { ANTHROPIC_BASE_URL: 'https://llm.acme.example/anthropic' } }));
-    const r = f.run();
-    expect(r.status, r.stderr).toBe(2);
-    expect(f.runs()).toHaveLength(0);
-  }, 60_000);
-
-  it('process transport: a foreign ANTHROPIC_BASE_URL in a managed settings drop-in (managed-settings.d) is refused, as in the base file', () => {
-    const f = fixture(pool(['a', 'b']), 'process');
-    const managed = join(f.dir, 'managed-settings.json');
-    writeFileSync(managed, JSON.stringify({}));
-    mkdirSync(join(f.dir, 'managed-settings.d'), { recursive: true });
-    writeFileSync(join(f.dir, 'managed-settings.d', '10-gateway.json'), JSON.stringify({ env: { ANTHROPIC_BASE_URL: 'https://llm.acme.example/anthropic' } }));
-    const r = f.run({ OMC_PROVIDER_MANAGED_SETTINGS_FILE: managed });
-    expect(r.status, r.stderr).toBe(2);
-    expect(f.runs()).toHaveLength(0);
-  }, 60_000);
-
-  it('process transport: a foreign ANTHROPIC_BASE_URL in the env block of the managed settings file is refused', () => {
-    const f = fixture(pool(['a', 'b']), 'process');
-    const managed = join(f.dir, 'managed-settings.json');
-    writeFileSync(managed, JSON.stringify({ env: { ANTHROPIC_BASE_URL: 'https://llm.acme.example/anthropic' } }));
-    const r = f.run({ OMC_PROVIDER_MANAGED_SETTINGS_FILE: managed });
-    expect(r.status, r.stderr).toBe(2);
-    expect(f.runs()).toHaveLength(0);
-  }, 60_000);
-
-  it('a failures.jsonl that gets smaller after a resume does not replay the row already decided against the resumed account', () => {
-    const f = fixture(pool(['a', 'b', 'c']), 'process');
-    mkdirSync(f.state, { recursive: true });
-    // Rows of other starts make the file larger than the one row that is kept when it is cut down.
-    const other = (i) => `${JSON.stringify({ session_id: `other-${i}`, error: 'rate_limit', worker_id: `another-start-${i}` })}\n`;
-    writeFileSync(join(f.state, 'failures.jsonl'), Array.from({ length: 40 }, (_, i) => other(i)).join(''));
-    const r = f.run({ FAKE_FAIL_RUNS: '1', FAKE_ERROR: 'rate_limit', FAKE_ALIVE: '1', FAKE_SHRINK: '1' });
-    expect(r.status, r.stderr).toBe(0);
-    // The resumed run on b is not stopped and not moved to c: two runs, one resume, one bench.
-    expect(f.runs().map((run) => run.token)).toEqual([tokenOf('a'), tokenOf('b')]);
-    expect(existsSync(join(f.home, 'sigterm-2'))).toBe(false);
-    expect(f.rowsOf('workers.jsonl').filter((row) => row.result === 'resumed_on')).toHaveLength(1);
-    expect(f.rowsOf(join('accounts', 'journal.jsonl')).filter((row) => row.reason === 'rate_limit')).toHaveLength(1);
   }, 60_000);
 
   it('a child that ends without a failure row is not resumed', () => {

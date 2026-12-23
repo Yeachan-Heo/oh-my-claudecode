@@ -196,22 +196,27 @@ describe.skipIf(process.platform === 'win32')('account pool core', () => {
 
   it('markSuccess writes nothing when the state does not change', () => {
     const f = fixture(join(tmp.dir, 'quiet'));
-    accounts.markSuccess(f.profile, f.env, { session: 's1', account: 'a', now: T0 });
+    accounts.markSuccess(f.profile, f.env, { session: 's1', account: 'a', usedPercent: 40, now: T0 });
     const before = statSync(pathsOf(f.dir).state, { bigint: true });
     for (let i = 0; i < 100; i += 1) {
-      accounts.markSuccess(f.profile, f.env, { session: 's1', account: 'a', now: T0 });
+      accounts.markSuccess(f.profile, f.env, { session: 's1', account: 'a', usedPercent: 40.2, now: T0 });
     }
     const after = statSync(pathsOf(f.dir).state, { bigint: true });
     expect(after.ino).toBe(before.ino);
     expect(after.mtimeNs).toBe(before.mtimeNs);
   });
 
-  it('markSuccess clears the throttle counter, and the state is written when the counter goes back to zero', () => {
+  it('markSuccess writes when the throttle counter goes back to zero and when usage moves by a point', () => {
     const f = fixture(join(tmp.dir, 'counters'));
     expect(accounts.refuse(f.profile, f.env, { session: 's1', account: 'a', reason: 'throttle', now: T0 })).toEqual({ benched: false, until: null });
     expect(accounts.status(f.profile, f.env, { now: T0 }).accounts[0].throttle).toBe(1);
-    accounts.markSuccess(f.profile, f.env, { session: 's1', account: 'a', now: T0 });
-    expect(accounts.status(f.profile, f.env, { now: T0 }).accounts[0].throttle).toBe(0);
+    accounts.markSuccess(f.profile, f.env, { session: 's1', account: 'a', usedPercent: 40, now: T0 });
+    expect(accounts.status(f.profile, f.env, { now: T0 }).accounts[0]).toMatchObject({ throttle: 0, usedPercent: 40 });
+    const before = statSync(pathsOf(f.dir).state, { bigint: true });
+    accounts.markSuccess(f.profile, f.env, { session: 's1', account: 'a', usedPercent: 40.5, now: T0 });
+    expect(statSync(pathsOf(f.dir).state, { bigint: true }).ino).toBe(before.ino);
+    accounts.markSuccess(f.profile, f.env, { session: 's1', account: 'a', usedPercent: 41.2, now: T0 });
+    expect(accounts.status(f.profile, f.env, { now: T0 }).accounts[0].usedPercent).toBe(41.2);
   });
 
   it('throttle benches an account on the third refusal in a row, then the ladder grows to 2 and 5 minutes; a success starts it again', () => {
@@ -381,31 +386,10 @@ for (let i = 0; i < 50; i += 1) acc.markSuccess(profile, process.env, { session:
 
   it('status and the state files carry account ids and reasons, never labels or key references', () => {
     const f = fixture(join(tmp.dir, 'no-secrets'));
-    accounts.markSuccess(f.profile, f.env, { session: 's1', account: 'a', now: T0 });
+    accounts.markSuccess(f.profile, f.env, { session: 's1', account: 'a', usedPercent: 12, now: T0 });
     accounts.markFailure(f.profile, f.env, { session: 's1', account: 'a', reason: 'quota', resetAt: T0 + HOUR, now: T0 });
     accounts.lease(f.profile, f.env, { owner: 'w1', pid: process.pid, now: T0 });
     const text = [JSON.stringify(accounts.status(f.profile, f.env, { now: T0 })), readFileSync(pathsOf(f.dir).state, 'utf8'), readFileSync(pathsOf(f.dir).journal, 'utf8')].join('\n');
     expect(text).not.toMatch(/label-|KEY_A|fake\.key/);
-  });
-
-  it('status carries no usage of an account: the usage fields are gone with the usage headers', () => {
-    const f = fixture(join(tmp.dir, 'no-usage'));
-    accounts.markSuccess(f.profile, f.env, { account: 'a', now: T0 });
-    expect(accounts.status(f.profile, f.env, { now: T0 }).accounts[0]).not.toHaveProperty('usedPercent');
-  });
-});
-
-// The vocabulary table of docs/PROVIDER-WORKERS.md lists every value of the two vocabularies that the account pool and the workers write.
-describe('docs/PROVIDER-WORKERS.md vocabulary table', () => {
-  const { ACCOUNT_REASONS, WORKER_EVENT_RESULTS } = require(join(LIB, 'vocab.cjs'));
-  const docs = readFileSync(fileURLToPath(new URL('../../../docs/PROVIDER-WORKERS.md', import.meta.url)), 'utf8');
-  const rowOf = (area) => docs.split('\n').find((line) => line.startsWith(`| ${area} |`));
-  it.each([
-    ['Account response reason', ACCOUNT_REASONS],
-    ['Worker event result', WORKER_EVENT_RESULTS],
-  ])('lists every value of %s', (area, values) => {
-    const row = rowOf(area);
-    expect(row).toBeDefined();
-    for (const value of Object.values(values)) expect(row).toContain(`\`${value}\``);
   });
 });

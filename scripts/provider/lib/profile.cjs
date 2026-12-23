@@ -103,6 +103,7 @@ const PROFILE_DEFAULTS = Object.freeze({
   accountPool: Object.freeze({
     enabled: false,
     transport: 'gateway',
+    ranking: 'balanced',
     quotaRetryAfterSeconds: 60,
     quotaBodyPatterns: Object.freeze([]),
     throttleBenchAfter: 3,
@@ -206,7 +207,7 @@ const rule = {
     return { [keys[0]]: rule.str(v[keys[0]], `${p}.${keys[0]}`) };
   },
   account: (v, p) => {
-    if (!isPlain(v)) fail(p, 'an object with the account fields id, label, type, key and optionally priority, roles');
+    if (!isPlain(v)) fail(p, 'an object with the account fields id, label, type, key and optionally priority, maxUsedPercent, roles');
     for (const key of Object.keys(v)) {
       if (!ACCOUNT_FIELDS.includes(key)) fail(`${p}.${key}`, `a known account field (${ACCOUNT_FIELDS.join(', ')})`);
     }
@@ -221,6 +222,7 @@ const rule = {
       key: rule.apiKey(v.key, `${p}.key`),
     };
     if (v.priority !== undefined) entry.priority = rule.int(0)(v.priority, `${p}.priority`);
+    if (v.maxUsedPercent !== undefined) entry.maxUsedPercent = rule.num(0, 100)(v.maxUsedPercent, `${p}.maxUsedPercent`);
     if (v.roles !== undefined) entry.roles = rule.strs(v.roles, `${p}.roles`);
     return entry;
   },
@@ -237,7 +239,7 @@ const rule = {
   },
 };
 
-const ACCOUNT_FIELDS = ['id', 'label', 'type', 'key', 'priority', 'roles'];
+const ACCOUNT_FIELDS = ['id', 'label', 'type', 'key', 'priority', 'maxUsedPercent', 'roles'];
 const ACCOUNT_TYPES = ['api-key', 'oauth-token'];
 const ACCOUNT_ID = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/;
 
@@ -375,6 +377,7 @@ const SCHEMA = {
   accountPool: {
     enabled: rule.bool,
     transport: rule.oneOf('gateway', 'process'),
+    ranking: rule.oneOf('balanced', 'earliest-reset'),
     quotaRetryAfterSeconds: rule.int(0),
     quotaBodyPatterns: rule.regexes,
     throttleBenchAfter: rule.int(1),
@@ -601,6 +604,10 @@ function loadProfile(env = process.env, { name, file, onWarning } = {}) {
     profile.accounts = [singleAccount(profile.apiKey)];
     delete profile.apiKey;
   }
+  // The process transport puts the account token into the child as CLAUDE_CODE_OAUTH_TOKEN: an api-key account there would be sent as a login token.
+  if (profile.accountPool.transport === 'process' && accountsOf(profile).some((entry) => entry.type !== 'oauth-token')) {
+    throw new ProfileError('bad_field', `provider profile "${chosen}": accountPool.transport "process" takes only oauth-token accounts; an api-key account cannot be its login token`);
+  }
   for (const field of warnings) warn(`provider profile: unknown field ${field} ignored`);
 
   for (const [variable, dotted, check] of ENV_OVERRIDES) {
@@ -615,12 +622,6 @@ function loadProfile(env = process.env, { name, file, onWarning } = {}) {
   requireFields(profile, chosen);
   profile.localService = profile.localService ? localServiceOf(profile.localService, profile.baseUrl, chosen) : null;
   checkFallback(profile, chosen, doc.profiles);
-  // The process transport hands the account token to the child as CLAUDE_CODE_OAUTH_TOKEN: only a subscription (oauth-token) account has one.
-  // Checked with the pool off too (a process resume does not need it) and after the key file override, which makes an api-key account.
-  if (profile.accountPool.transport === 'process') {
-    const other = accountsOf(profile).find((entry) => entry.type !== 'oauth-token');
-    if (other) throw new ProfileError('bad_field', `provider profile field profiles.${chosen}.accountPool.transport: the process transport takes oauth-token accounts only; account ${other.id} is ${other.type}`);
-  }
   profile.name = chosen;
   profile.file = path;
   profile.stateDir = profile.stateDir ? resolve(expandHome(profile.stateDir)) : null;

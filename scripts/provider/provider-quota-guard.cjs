@@ -202,7 +202,7 @@ function stopMatching(pattern, dir, env, inject = {}) {
 // The project directory is named the way Claude Code names it (shared encoder: underscores, spaces, non-ASCII, paths over 200 chars).
 function newestSession(cwd, env) {
   if (!cwd) return '';
-  const dir = join(env.CLAUDE_CONFIG_DIR || env.OMC_CLAUDE_CONFIG_DIR || join(homedir(), '.claude'), 'projects', encodeProjectPath(cwd));
+  const dir = join(env.CLAUDE_CONFIG_DIR || join(homedir(), '.claude'), 'projects', encodeProjectPath(cwd));
   let list;
   try { list = readdirSync(dir).filter((f) => f.endsWith('.jsonl')).map((f) => ({ f, m: statSync(join(dir, f)).mtimeMs })); } catch { return ''; }
   if (!list.length) return '';

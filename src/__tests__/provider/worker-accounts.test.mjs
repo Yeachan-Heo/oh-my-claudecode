@@ -224,11 +224,10 @@ describe.skipIf(process.platform === 'win32')('provider worker of a Claude role 
     expect(r.called).toBe(false);
   });
 
-  it('process transport: gateway keys left in the lead environment without the pool marker stay out of the child, which gets the leased token only', () => {
+  it('process transport: the gateway keys of the lead environment stay out of the child, which gets the leased token only', () => {
     const token = 'oauth-fixture-TOKEN-0123456789';
     const f = fixture([account('sub', { file: keyFile(token) }, { type: 'oauth-token' })], { enabled: true, transport: 'process' });
-    // A full account session on the gateway is refused (worker-resume.test.mjs); without the marker the lead is no such session.
-    const r = f.run({ ...LEAD_GATEWAY, OMC_ACCOUNT_POOL: undefined, OMC_ACCOUNTS_STATE_DIR: f.state });
+    const r = f.run({ ...LEAD_GATEWAY, OMC_ACCOUNTS_STATE_DIR: f.state });
     expect(r.status, r.stderr).toBe(0);
     const seen = f.seen();
     expect(seen.env.ANTHROPIC_BASE_URL).toBeNull();

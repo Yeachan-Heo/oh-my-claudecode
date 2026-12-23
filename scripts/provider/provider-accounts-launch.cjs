@@ -182,7 +182,7 @@ function startProcessResume(profile) {
   const keyVariables = accountsOf(profile).map((item) => item.key.env).filter(Boolean);
   const configDir = configDirOf(process.env, homedir());
   const env = {
-    ...withoutVariables(withoutGatewayEnv(process.env), [...keyVariables, ...CREDENTIAL_VARIABLES, 'OMC_ACCOUNTS_GUARD']),
+    ...withoutVariables(withoutGatewayEnv(process.env), [...keyVariables, ...CREDENTIAL_VARIABLES]),
     CLAUDE_CODE_OAUTH_TOKEN: read.key,
     CLAUDE_CODE_SUBPROCESS_ENV_SCRUB: '1',
     ...claudeConfigDirEnvOf(process.env, homedir()),

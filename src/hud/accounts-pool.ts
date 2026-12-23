@@ -1,7 +1,6 @@
 /**
  * HUD line for an account session: the account of this session, its mode (auto, soft pin, hard pin), the bench still in force and the last
- * change of account with its reset time, and the rate limit notice of this session with the next free account and the file that holds the command
- * that resumes it there.
+ * change of account with its reset time, and the rate limit notice of this session with the command that resumes it on the next account.
  * The state comes from OMC_ACCOUNTS_STATE_DIR (set by the account session launcher). The HUD reads only the pool state, the journal and the
  * notice there: no usage API, no credential file, no rate limits from stdin. Ids and reasons only; no label.
  */
@@ -24,11 +23,9 @@ export interface AccountPoolView {
   benched: { reason: string; reset: number } | null;
   /** Last change of account of this session; null when there was none. */
   lastChange: AccountChange | null;
-  /**
-   * Rate limit notice of this session (one hour old at most): the account that hit the limit, the next free one (null when none) and the command
-   * that resumes the session there (null when there is none or it is not printable). The command is the one the hook wrote.
-   */
-  notice: { session: string; account: string; next: string | null; command: string | null } | null;
+  /** Rate limit notice of this session (one hour old at most): the account that hit the limit and the next free one, null when none. `command` is null
+   * when no account is free or when the command is longer than NOTICE_COMMAND_MAX; `file` is the notice file that holds the command. */
+  notice: { session: string; account: string; next: string | null; command: string | null; file: string } | null;
   /** True when the gateway process recorded in proxy.pid is not running (a session with the gateway marker only). */
   gatewayDown: boolean;
 }
@@ -36,16 +33,28 @@ export interface AccountPoolView {
 const nonEmpty = (value: string | undefined): string | null => (value && value.trim() !== '' ? value.trim() : null);
 const NOTICE_MAX_AGE_MS = 3_600_000;
 const SESSION_NAME_RE = /^[A-Za-z0-9_.-]{1,128}$/;
-// The longest command the hook can have written with real paths; a longer value is not a resume command.
-const COMMAND_MAX = 4096;
+
+// The command of a notice as the HUD shows it: no control characters (an escape sequence in the file must not reach the terminal). A command longer than
+// NOTICE_COMMAND_MAX is no command at all: a cut one would resume the session with a broken id, so the HUD names the notice file instead. Null when
+// nothing printable is left or the command is too long.
+const NOTICE_COMMAND_MAX = 4096;
+function printableCommand(text: string): string | null {
+  const kept = Array.from(text).filter((ch) => {
+    const code = ch.codePointAt(0) ?? 0;
+    return code >= 0x20 && (code < 0x7f || code > 0x9f);
+  });
+  const clean = kept.join('').trim();
+  return clean === '' || clean.length > NOTICE_COMMAND_MAX ? null : clean;
+}
 
 // The notice file of a session (accounts/notices/<session>.json, written by scripts/accounts-notice.mjs), or null when there is none, it is
 // unreadable or it is older than an hour.
 function noticeOf(accountsDir: string, sessionId: string | null, now: number): AccountPoolView['notice'] {
   if (sessionId === null || !SESSION_NAME_RE.test(sessionId)) return null;
+  const file = join(accountsDir, 'notices', `${sessionId}.json`);
   let raw: { t?: unknown; account?: unknown; next?: unknown; command?: unknown } | null;
   try {
-    raw = JSON.parse(readFileSync(join(accountsDir, 'notices', `${sessionId}.json`), 'utf8'));
+    raw = JSON.parse(readFileSync(file, 'utf8'));
   } catch {
     return null;
   }
@@ -57,18 +66,9 @@ function noticeOf(accountsDir: string, sessionId: string | null, now: number): A
     session: sessionId,
     account: raw.account,
     next: typeof raw.next === 'string' ? raw.next : null,
-    command: printableCommand(raw.command),
+    command: typeof raw.command === 'string' ? printableCommand(raw.command) : null,
+    file,
   };
-}
-
-// The resume command of a notice when it is one line of printable characters (an escape sequence in the file must not reach a terminal); otherwise null.
-function printableCommand(value: unknown): string | null {
-  if (typeof value !== 'string' || value.length === 0 || value.length > COMMAND_MAX) return null;
-  for (const char of value) {
-    const code = char.charCodeAt(0);
-    if (code < 32 || (code >= 127 && code <= 159)) return null;
-  }
-  return value;
 }
 
 /** The state directory of an account session, or null outside one. */
@@ -149,28 +149,20 @@ function lastChangeLabel(change: AccountChange): string {
   return `${move} (${causeWord(change.cause)}, reset ${formatTime(change.reset)})`;
 }
 
-// The notice: the account that hit the limit and the next free account. The command itself is not on the status line (it is longer than a terminal
-// row); the line names the file that holds it.
+// The notice: the account that hit the limit, then the command that resumes this session on the next free account (ids only).
 function noticeLabel(notice: NonNullable<AccountPoolView['notice']>): string {
-  if (notice.next === null) return `limit on ${notice.account}, no free account`;
-  return `limit on ${notice.account}, free account: ${notice.next}`;
+  // The writer sets no command without a next account, so a next account with no command means the command is too long for the line.
+  if (notice.command === null && notice.next !== null) return `limit on ${notice.account}, continue on ${notice.next}: command in ${notice.file}`;
+  if (notice.command === null) return `limit on ${notice.account}, no free account`;
+  return `limit on ${notice.account}, continue: ${notice.command}`;
 }
 
-/**
- * One line for the HUD. Segments are joined with " | "; the HUD joins them with its dim separator and wraps at it: a segment that fits the width stays whole, so the free account
- * and the command file (`notices/<session>.txt` under OMC_ACCOUNTS_STATE_DIR) stay visible at 80 columns.
- */
+/** One line for the HUD. */
 export function renderAccountPool(view: AccountPoolView): string {
-  const segments = [[`pool: ${view.accountId ?? 'no account yet'}`, MODE_LABEL[view.mode]].join(' · ')];
-  if (view.notice) {
-    segments.push(noticeLabel(view.notice));
-    // The hook writes the file for every notice that names a next account.
-    if (view.notice.next !== null) segments.push(`full command: notices/${view.notice.session}.txt`);
-  }
-  const rest: string[] = [];
-  if (view.benched) rest.push(`benched (${causeWord(view.benched.reason)}) until ${formatTime(view.benched.reset)}`);
-  if (view.lastChange) rest.push(lastChangeLabel(view.lastChange));
-  if (view.gatewayDown) rest.push('account gateway down');
-  if (rest.length > 0) segments.push(rest.join(' · '));
-  return segments.join(' | ');
+  const parts = [`pool: ${view.accountId ?? 'no account yet'}`, MODE_LABEL[view.mode]];
+  if (view.notice) parts.push(noticeLabel(view.notice));
+  if (view.benched) parts.push(`benched (${causeWord(view.benched.reason)}) until ${formatTime(view.benched.reset)}`);
+  if (view.lastChange) parts.push(lastChangeLabel(view.lastChange));
+  if (view.gatewayDown) parts.push('account gateway down');
+  return parts.join(' · ');
 }

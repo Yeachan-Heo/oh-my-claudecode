@@ -2,7 +2,8 @@
 // Account pool core: the state of the provider accounts of a profile and the rules that pick an account for a session.
 // The state lives in <stateDir>/accounts/ (directory mode 0700):
 //   state.json        session -> account, own pin (soft or strict) and away flag, a global pin, benches per account and per
-//                     model, benchedUntil per account (the end of its last account bench), throttle and 403 counters, worker leases
+//                     model, benchedUntil per account (the end of its last account bench), usage per account (percent and
+//                     reset, from the answer headers), throttle and 403 counters, worker leases
 //   journal.jsonl     one row per change of a session's account, of a pin, of a bench or of a lease, and one row per session
 //                     whose request went to the fallback profile; rotated at journalMaxBytes
 //   failures.jsonl    one row per StopFailure of an account session (scripts/accounts-notice.mjs); rotated at 1 MB; status lists the last failures
@@ -40,6 +41,12 @@ const COUNTER_FIELDS = ['throttle', 'forbidden', 'bodyPattern', 'throttleBenches
 const SESSION_TOUCH_MS = DAY_MS;
 // A state file written this recently is reread on every call: two writes of one size inside one clock tick can share a key.
 const RECENT_WRITE_MS = 2000;
+// Usage of an account that the answers do not tell: ranked as this, never as full.
+const UNKNOWN_USED_PERCENT = 50;
+// The answer headers that carry the usage of an account: the used percent and the reset (epoch seconds). A name stays null
+// until a recording of real answers from the owner's probe (scripts/provider/probe-foreign-token.sh) shows that the answers
+// carry it; a null name gives no usage.
+const USAGE_HEADERS = Object.freeze({ percent: null, resetAt: null });
 const SESSION_RE = /^(?!\.{1,2}$)(?!__proto__$)[A-Za-z0-9_.-]{1,128}$/;
 const REASON_RE = /^[a-z_]{1,32}$/;
 
@@ -56,7 +63,7 @@ const plainOr = (v) => (isPlain(v) ? v : {});
 const own = (object, key) => (object && Object.prototype.hasOwnProperty.call(object, key) ? object[key] : undefined);
 
 function emptyState() {
-  return { version: 1, sessions: {}, globalPin: null, bench: { accounts: {}, models: {} }, benchedUntil: {}, counters: {}, leases: {} };
+  return { version: 1, sessions: {}, globalPin: null, bench: { accounts: {}, models: {} }, benchedUntil: {}, usage: {}, counters: {}, leases: {} };
 }
 
 function normalize(raw) {
@@ -68,6 +75,7 @@ function normalize(raw) {
     globalPin: isPlain(s.globalPin) ? s.globalPin : null,
     bench: { accounts: plainOr(bench.accounts), models: plainOr(bench.models) },
     benchedUntil: plainOr(s.benchedUntil),
+    usage: plainOr(s.usage),
     counters: plainOr(s.counters),
     leases: plainOr(s.leases),
   };
@@ -264,20 +272,33 @@ function nearestReset(profile, state, model, now, only = null) {
 
 const compare = (a, b) => (a === b ? 0 : a < b ? -1 : 1);
 
-
-// The free accounts of `order` (the pool's accounts, or a role's), in the order a new choice takes them, without `skip`: priority first (lower
-// first), then the account whose last bench ended first, then the list order. Accounts that never had a bench come after the ones that did.
+// The free accounts of `order` (the pool's accounts, or a role's), in the order a new choice takes them, without `skip`. The
+// preference list comes first: priority, and an account over its own maxUsedPercent goes behind the others. Then the ranking
+// mode: balanced takes the lowest usage, earliest-reset takes the earliest reset and then the lowest usage. Then the account
+// whose last bench ended first, then the list order. Accounts that never had a bench come after the ones that did.
 function rankFree(profile, state, { order, model, now, skip, avoid }) {
   const entries = new Map(accountsOf(profile).map((entry) => [entry.id, entry]));
+  const byReset = profile.accountPool.ranking === 'earliest-reset';
   const rows = order
     .filter((id) => id !== skip && !avoid.includes(id) && blockOf(state, id, model, now) === null)
-    .map((id, index) => ({
-      id,
-      index,
-      priority: entries.get(id).priority ?? Infinity,
-      benched: own(state.benchedUntil, id) ?? Infinity,
-    }));
-  rows.sort((x, y) => compare(x.priority, y.priority) || compare(x.benched, y.benched) || compare(x.index, y.index));
+    .map((id, index) => {
+      const entry = entries.get(id);
+      const usage = own(state.usage, id);
+      const percent = usage && usage.percent !== null ? usage.percent : null;
+      const over = percent !== null && entry.maxUsedPercent !== undefined && percent >= entry.maxUsedPercent;
+      return {
+        id,
+        index,
+        over: over ? 1 : 0,
+        priority: entry.priority ?? Infinity,
+        resetAt: usage && usage.resetAt !== null && usage.resetAt !== undefined ? usage.resetAt : Infinity,
+        percent: percent ?? UNKNOWN_USED_PERCENT,
+        benched: own(state.benchedUntil, id) ?? Infinity,
+      };
+    });
+  rows.sort((x, y) =>
+    compare(x.over, y.over) || compare(x.priority, y.priority) || (byReset ? compare(x.resetAt, y.resetAt) : 0)
+    || compare(x.percent, y.percent) || compare(x.benched, y.benched) || compare(x.index, y.index));
   return rows.map((row) => row.id);
 }
 
@@ -558,12 +579,32 @@ function lastQuota(profile, env, account) {
   }
 }
 
-// A request of a session succeeded. The session gets its first account, and the counters of the account are cleared. The pool keeps no usage
-// of an account: no answer header of the provider carries one that the pool reads.
-function markSuccess(profile, env, { session = null, account, now = Date.now() } = {}) {
+// The usage of an account read from the headers of one of its answers: { usedPercent, resetAt } (resetAt in milliseconds).
+// A value that the table does not name, that the answer lacks or that is out of range is undefined.
+function usageFromHeaders(headers, table = USAGE_HEADERS) {
+  const number = (name) => {
+    const raw = name && headers ? headers[name] : undefined;
+    const text = typeof raw === 'string' ? raw.trim() : '';
+    return /^\d+(\.\d+)?$/.test(text) ? Number(text) : undefined;
+  };
+  const percent = number(table.percent);
+  const reset = number(table.resetAt);
+  return {
+    usedPercent: percent !== undefined && percent <= 100 ? percent : undefined,
+    resetAt: reset === undefined ? undefined : reset * 1000,
+  };
+}
+
+// A request of a session succeeded. The session gets its first account, the counters are cleared, and the usage of the
+// account is kept when it moved by at least one point or its reset changed.
+function markSuccess(profile, env, { session = null, account, usedPercent, resetAt, now = Date.now() } = {}) {
   const name = session === null ? null : checkName(session, 'session');
   checkAccount(profile, account);
   checkNow(now);
+  if (usedPercent !== undefined && !(Number.isFinite(usedPercent) && usedPercent >= 0 && usedPercent <= 100)) {
+    throw new AccountsError('bad_argument', 'usedPercent must be a number from 0 to 100');
+  }
+  if (resetAt !== undefined && !Number.isFinite(resetAt)) throw new AccountsError('bad_argument', 'resetAt must be a time in milliseconds');
   transact(profile, env, now, (state, at) => {
     const rows = [];
     if (name !== null) {
@@ -576,6 +617,20 @@ function markSuccess(profile, env, { session = null, account, now = Date.now() }
     }
     const counter = own(state.counters, account);
     if (counter) for (const field of COUNTER_FIELDS) counter[field] = 0;
+    if (usedPercent !== undefined || resetAt !== undefined) {
+      const previous = own(state.usage, account);
+      const next = {
+        percent: usedPercent ?? (previous ? previous.percent ?? null : null),
+        resetAt: resetAt ?? (previous ? previous.resetAt ?? null : null),
+        at,
+      };
+      const prevPercent = previous ? previous.percent ?? null : null;
+      const prevReset = previous ? previous.resetAt ?? null : null;
+      const moved = next.percent === null || prevPercent === null
+        ? next.percent !== prevPercent
+        : Math.abs(prevPercent - next.percent) >= 1;
+      if (!previous || moved || prevReset !== next.resetAt) state.usage[account] = next;
+    }
     return { result: null, rows };
   });
 }
@@ -612,7 +667,7 @@ function lastReasons(dir) {
   return found;
 }
 
-// The state of the pool for the status command: benches still in force, counters, leases per account, and the pins.
+// The state of the pool for the status command: benches still in force, usage, counters, leases per account, and the pins.
 // Ids and reasons only.
 function status(profile, env, { now = Date.now() } = {}) {
   checkNow(now);
@@ -625,11 +680,14 @@ function status(profile, env, { now = Date.now() } = {}) {
     for (const [model, entry] of Object.entries(own(state.bench.models, id) ?? {})) {
       if (entry.until > now) benched.push({ model, reason: entry.reason, reset: entry.reset });
     }
+    const usage = own(state.usage, id);
     const counter = own(state.counters, id);
     return {
       id,
       last: last.get(id) ?? null,
       benched,
+      usedPercent: usage ? usage.percent : null,
+      usedAt: usage ? usage.at : null,
       throttle: counter ? counter.throttle : 0,
       forbidden: counter ? counter.forbidden : 0,
       leases: Object.values(state.leases).filter((lease) => lease.account === id).length,
@@ -779,6 +837,8 @@ module.exports = {
   saveLastQuota,
   lastQuota,
   markSuccess,
+  usageFromHeaders,
+  USAGE_HEADERS,
   status,
   pin,
   unpin,

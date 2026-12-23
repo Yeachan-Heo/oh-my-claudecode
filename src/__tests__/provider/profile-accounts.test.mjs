@@ -70,22 +70,6 @@ describe.skipIf(process.platform === 'win32')('provider profile accounts', () =>
     expect(result.message).toContain('accountPool.transport');
   });
 
-  it('the process transport takes oauth-token accounts only: an api-key account in the pool is a bad_field error that names it', () => {
-    const dir = join(tmp.dir, 'transport-key');
-    const oauth = fakeKeyFile(join(dir, 'oauth'));
-    const apiKey = fakeKeyFile(join(dir, 'api'));
-    const { file, env } = writeAccounts(join(dir, 'cfg'), [account('main', { file: oauth }, { type: 'oauth-token' }), account('spare', { file: apiKey }, { type: 'api-key' })]);
-    const doc = JSON.parse(readFileSync(file, 'utf8'));
-    doc.profiles.acme.accountPool = { enabled: true, transport: 'process' };
-    writeFileSync(file, `${JSON.stringify(doc, null, 2)}\n`, { mode: 0o600 });
-    const result = codeOf(() => profile.loadProfile(env));
-    expect(result).toMatchObject({ code: 'bad_field', exit: 2 });
-    expect(result.message).toContain('spare');
-    doc.profiles.acme.accountPool = { enabled: true, transport: 'gateway' };
-    writeFileSync(file, `${JSON.stringify(doc, null, 2)}\n`, { mode: 0o600 });
-    expect(profile.loadProfile(env).profile.accountPool.transport).toBe('gateway');
-  });
-
   it('accountPool.transport process takes only oauth-token accounts: an api-key account is a bad_field error with exit 2', () => {
     const dir = join(tmp.dir, 'process-apikey');
     const k = fakeKeyFile(join(dir, 'k'));
@@ -182,6 +166,7 @@ describe.skipIf(process.platform === 'win32')('provider profile accounts', () =>
     expect(profile.loadProfile(env).profile.accountPool).toEqual({
       enabled: false,
       transport: 'gateway',
+      ranking: 'balanced',
       quotaRetryAfterSeconds: 60,
       quotaBodyPatterns: [],
       throttleBenchAfter: 3,

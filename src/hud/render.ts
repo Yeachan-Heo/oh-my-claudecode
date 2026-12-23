@@ -554,9 +554,7 @@ export async function render(
   }
 
   if (enabledElements.accountPool && context.accountPool) {
-    // The pool line joins its segments with the plain separator. The main line wraps at the dim separator, so the segments are joined with that one:
-    // a segment of the pool then wraps on its own, as the other elements do.
-    rendered.set("accountPool", renderAccountPool(context.accountPool).split(PLAIN_SEPARATOR).join(DIM_SEPARATOR));
+    rendered.set("accountPool", renderAccountPool(context.accountPool));
   }
 
   // -- detail-group elements --

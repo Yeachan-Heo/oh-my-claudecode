@@ -89,7 +89,7 @@ function subscriptionSettingsRefusal({ configDir, projectDir, settingsArgs }) {
   }
   const defaults = [join(configDir, 'settings.json'), join(configDir, 'settings.local.json'), ...managed, ...projectSettingSources(projectDir).map((source) => source.file)];
   for (const file of defaults) {
-    const refusal = fileRefusal(file, managed.includes(file) ? 'the managed settings file' : 'the settings file', false);
+    const refusal = fileRefusal(file, 'the settings file', false);
     if (refusal) return refusal;
   }
   for (const value of settingsArgValues(settingsArgs)) {

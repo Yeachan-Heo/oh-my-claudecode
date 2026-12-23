@@ -636,7 +636,7 @@ describe('layout element ordering', () => {
       ...createMockContext(),
       accountPool: { accountId: 'b', mode: 'soft', benched: null, lastChange: null, notice: null, gatewayDown: true },
     }, createLayoutConfig()));
-    expect(inSession).toContain('pool: b · pinned (soft) | account gateway down');
+    expect(inSession).toContain('pool: b · pinned (soft) · account gateway down');
   });
 
   it('leaves the login account label out of an account session, also when the pool line is off', async () => {
