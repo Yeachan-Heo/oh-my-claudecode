@@ -4,7 +4,8 @@
  *
  * OMC_DELIVERY_CHECK_COMMAND holds an absolute path to a script outside the repository. It receives one JSON request
  * on stdin and prints one JSON verdict on stdout: {"verdict": "accepted" | "pending" | "repair" | "refused", "reason"}.
- * The script runs without a shell, with LANG=C only; it sets its own PATH and HOME. On Windows the script is a .mjs, .cjs
+ * The script runs without a shell, with a clean environment: only LANG=C, and SYSTEMROOT on Windows. OMC sets neither PATH nor HOME for it;
+ * what the OS adds at process start is not restricted here. On Windows the script is a .mjs, .cjs
  * or .js file that Node runs (a Windows file has no shebang), and the POSIX owner and mode checks do not apply there.
  * Every failure (a bad path, a non-zero exit, a timeout, output that is not a verdict) is reported as "refused": the
  * gate closes on error.
@@ -12,7 +13,7 @@
 
 import { execFileSync, spawnSync } from 'node:child_process';
 import { lstatSync, realpathSync } from 'node:fs';
-import { dirname, isAbsolute, sep } from 'node:path';
+import { dirname, isAbsolute, resolve, sep } from 'node:path';
 
 const SCHEMA = 'omc.delivery-check/v1';
 const DEFAULT_TIMEOUT_S = 300;
@@ -60,7 +61,8 @@ function git(args, cwd) {
 }
 
 function repositoryTop(cwd) {
-  return realpathSync(git(['rev-parse', '--show-toplevel'], cwd));
+  // realpathSync.native resolves 8.3 short names on Windows, which the JS realpathSync does not; resolve turns git's C:/ into C:\.
+  return realpathSync.native(resolve(git(['rev-parse', '--show-toplevel'], cwd)));
 }
 
 const WINDOWS_SCRIPT = /\.(mjs|cjs|js)$/i;
@@ -91,7 +93,7 @@ export function validateCheckPath(scriptPath, cwd) {
     if ((stat.mode & 0o022) !== 0) return 'the check command must not be writable by group or others';
     if ((stat.mode & 0o100) === 0) return 'the check command must be executable';
   }
-  const directory = realpathSync(dirname(scriptPath));
+  const directory = realpathSync.native(dirname(scriptPath));
   if (insideDirectory(directory, top, windows)) return 'the check command must live outside the repository';
   return null;
 }

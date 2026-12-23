@@ -624,6 +624,80 @@ describe('delivery check of PowerShell calls', () => {
     expect(() => readFileSync(record, 'utf8')).toThrow();
   });
 
+  it.each([
+    ['a push in $(...) of a double-quoted text', 'Write-Host "$(git push origin main)"'],
+    ['a push in $(...) of an assignment', '$o = "$(git push origin main)"'],
+    ['a push in $(...) of a here-double string', 'Write-Host @"\n$(git push origin main)\n"@'],
+  ])('runs the check for %s', (_name, command) => {
+    const repo = makeRepo();
+    const { script, record } = recordingCheck({ verdict: 'accepted' });
+    const run = runHook(psPayload(command, repo), repo, { OMC_DELIVERY_CHECK_COMMAND: script });
+    expect(run.status).toBe(0);
+    expect(JSON.parse(JSON.parse(readFileSync(record, 'utf8')).stdin).stage).toBe('push');
+  });
+
+  it.each([
+    ['a git alias made with Set-Alias', 'Set-Alias g git; g push origin main'],
+    ['a git alias made with sal', 'sal g git; g push origin main'],
+    ['a git alias made with nal', 'nal p git; p push origin main'],
+    ['a call through a command expression', '& (Get-Command git) push origin main'],
+    ['a dot-sourced call through a variable', '. $tool push origin main'],
+    ['a .NET script block', "[scriptblock]::Create('git push origin main').Invoke()"],
+    ['an Invoke-Expression of a built text', 'Invoke-Expression ("git " + "push origin main")'],
+    ['a command with a variable that may name git', 'cmd /c $cmd push'],
+    ['a process started by Start-Process, whose text is not read', 'Start-Process notepad'],
+    ['a git call whose subcommand is in parentheses', 'git ($sub) origin main'],
+    ['a dot-call whose name is in parentheses', '. ($tool) push origin main'],
+    ['an alias whose name is in parentheses', 'Set-Alias ("g") git; g push origin main'],
+  ])('refuses %s, which the reader cannot read', (_name, command) => {
+    const repo = makeRepo();
+    const { script } = recordingCheck({ verdict: 'accepted' });
+    const run = runHook(psPayload(command, repo), repo, { OMC_DELIVERY_CHECK_COMMAND: script });
+    expect(run.status).toBe(2);
+    expect(run.stderr).toContain('cannot be read');
+  });
+
+  it('refuses a push whose directory is a variable, which the reader cannot place', () => {
+    const repo = makeRepo();
+    const { script, record } = recordingCheck({ verdict: 'accepted' });
+    const run = runHook(psPayload('Set-Location -Path $dir; git push origin main', repo), repo, { OMC_DELIVERY_CHECK_COMMAND: script });
+    expect(run.status).toBe(2);
+    expect(run.stderr).toContain('cannot be read');
+    expect(() => readFileSync(record, 'utf8')).toThrow();
+  });
+
+  it.each([
+    ['a foreach that holds a git call with a variable', 'foreach ($r in $repos) { git -C $r status }'],
+    ['a pipe into Where-Object with a variable test', 'git branch | Where-Object { $_ -match "x" }'],
+    ['an assignment of a git output and a property read', '$f = git diff --name-only; $f.Count'],
+    ['a here-string assignment whose text has a full stop, used by gh', `$body = @'\n...zdanie z kropką.\n'@; gh pr create --body $body`],
+    ['a condition on $LASTEXITCODE after git', 'git status; if ($LASTEXITCODE -ne 0) { exit 1 }'],
+    ['a static .NET property with a :: and no call', '[Console]::OutputEncoding = [Text.Encoding]::UTF8; git log --oneline'],
+    ['a static .NET method that only combines paths', "[IO.Path]::Combine('a', 'b')"],
+    ['a :: inside a double-quoted commit message', 'git commit -m "fix std::move"'],
+    ['a git merge-base, which reads no push or merge', 'git merge-base HEAD main'],
+    ['a git apply, which reads no push or merge', 'git apply --check x.patch'],
+    ['a git diff-tree and diff-index, which read no push or merge', 'git diff-tree HEAD; git diff-index HEAD'],
+    ['a git merge-tree, which reads no push or merge', 'git merge-tree HEAD main HEAD'],
+  ])('lets %s through without a check', (_name, command) => {
+    const repo = makeRepo();
+    const { script, record } = recordingCheck({ verdict: 'repair' });
+    const run = runHook(psPayload(command, repo), repo, { OMC_DELIVERY_CHECK_COMMAND: script });
+    expect(run.status).toBe(0);
+    expect(() => readFileSync(record, 'utf8')).toThrow();
+  });
+
+  it.each(['Set-Location -Path', 'Push-Location -LiteralPath'])('follows %s to the directory it names, not the payload directory', (verb) => {
+    const repo = makeRepo();
+    const elsewhere = tempDir('omc-delivery-elsewhere-');
+    const { script, record } = recordingCheck({ verdict: 'accepted' });
+    const run = runHook(psPayload(`${verb} '${repo}'; git push origin main`, elsewhere), elsewhere, {
+      OMC_DELIVERY_CHECK_COMMAND: script,
+    });
+    expect(run.status).toBe(0);
+    expect(JSON.parse(JSON.parse(readFileSync(record, 'utf8')).stdin).cwd).toBe(repo);
+  });
+
   it.runIf(process.platform === 'win32')('lets a real git push through on Windows when the .cjs check accepts it', () => {
     const remote = tempDir('omc-delivery-remote-');
     execFileSync('git', ['init', '-q', '--bare', remote], { env: { ...process.env, ...GIT_ENV } });
@@ -668,5 +742,15 @@ describe('delivery check script path under the Windows rules', () => {
     const script = join(repo, 'check.mjs');
     writeFileSync(script, 'process.stdout.write(\'{"verdict":"accepted"}\');\n');
     expect(asWindows(() => validateCheckPath(script, repo))).toContain('must live outside the repository');
+  });
+
+  // A script inside the repository that is named by its 8.3 short name must still count as inside it (Windows only).
+  it.runIf(process.platform === 'win32')('still refuses a script inside the repository when it is named by its 8.3 short name', () => {
+    const repo = makeRepo();
+    const script = join(repo, 'check.mjs');
+    writeFileSync(script, 'process.exit(0)\n');
+    const short = execFileSync('cmd.exe', ['/d', '/c', `for %I in ("${script}") do @echo %~sI`], { encoding: 'utf8' }).trim();
+    expect(short).not.toBe(script);
+    expect(validateCheckPath(short, repo)).toContain('must live outside the repository');
   });
 });

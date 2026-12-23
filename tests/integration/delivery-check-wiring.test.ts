@@ -89,9 +89,17 @@ type HookEntry = { if?: string; onFailure?: string; timeout?: number; args: stri
 const HOOKS = JSON.parse(readFileSync(join(root, 'hooks', 'hooks.json'), 'utf8')) as {
   hooks: Record<string, Array<{ matcher?: string; hooks: HookEntry[] }>>;
 };
-const DELIVERY_ENTRIES = (HOOKS.hooks.PreToolUse ?? [])
-  .flatMap((entry) => entry.hooks)
-  .filter((hook) => hook.args.some((arg) => arg.endsWith('delivery-check-hook.mjs')));
+// The delivery entries under one matcher of PreToolUse.
+const deliveryEntries = (matcher: string): HookEntry[] =>
+  (HOOKS.hooks.PreToolUse ?? [])
+    .filter((entry) => entry.matcher === matcher)
+    .flatMap((entry) => entry.hooks)
+    .filter((hook) => hook.args.some((arg) => arg.endsWith('delivery-check-hook.mjs')));
+const DELIVERY_ENTRIES = [...deliveryEntries('Bash'), ...deliveryEntries('PowerShell')];
+
+// Whether the PowerShell entries start the check for a command: the PowerShell entry has no `if` rule, so every call starts it.
+const startsForPowerShell = (command: string): boolean =>
+  deliveryEntries('PowerShell').some((hook) => hook.if === undefined || matchesIf(hook.if, command));
 
 describe('hooks.json delivery entries', () => {
   it.each([
@@ -118,13 +126,19 @@ describe('hooks.json delivery entries', () => {
     expect(DELIVERY_ENTRIES.some((hook) => hook.if !== undefined && matchesIf(hook.if, command))).toBe(true);
   });
 
-  it('pins the two `if` rules of the delivery entries as hooks.json writes them', () => {
-    expect(DELIVERY_ENTRIES.map((hook) => hook.if).sort()).toEqual([
-      'Bash(*gh *)',
-      'Bash(*git *)',
-      'PowerShell(*gh *)',
-      'PowerShell(*git *)',
-    ]);
+  it('pins the two Bash `if` rules, and one PowerShell entry with no `if` rule', () => {
+    expect(deliveryEntries('Bash').map((hook) => hook.if).sort()).toEqual(['Bash(*gh *)', 'Bash(*git *)']);
+    expect(deliveryEntries('PowerShell').map((hook) => hook.if)).toEqual([undefined]);
+  });
+
+  it.each([
+    'git.exe push origin main',
+    'gh.exe pr merge 7',
+    '& "git" push origin main',
+    "& 'C:\\Program Files\\Git\\cmd\\git.exe' push origin main",
+    'Write-Host "$(git push origin main)"',
+  ])('starts the PowerShell check for %s', (command) => {
+    expect(startsForPowerShell(command)).toBe(true);
   });
 
   it('gives each entry a timeout that covers the whole check budget of one hook call', () => {
