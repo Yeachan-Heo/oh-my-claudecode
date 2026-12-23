@@ -135,7 +135,7 @@ import type { SessionEndInput } from "./session-end/index.js";
 import type { StopContext } from "./todo-continuation/index.js";
 // Security: wrap untrusted file content to prevent prompt injection
 import { wrapUntrustedFileContent } from "../agents/prompt-helpers.js";
-import { isOffRecordEgress } from "../../scripts/lib/off-record-gate.mjs";
+import { isOffRecordEgress, offRecordMarkedSync } from "../../scripts/lib/off-record-gate.mjs";
 import { setJudgmentSessionId } from "./jev/resolver.js";
 import {
   isHookShadowEnabled,
@@ -2332,8 +2332,11 @@ async function processSessionStart(input: HookInput): Promise<HookOutput> {
   const { checkIncompleteTodos } = await import("./todo-continuation/index.js");
   const { buildAgentsOverlay } = await import("./agents-overlay.js");
 
+  // An off-record session sends nothing: the marker is read once and gates the auto-update check and the reply listener below.
+  const offRecord = offRecordMarkedSync(sessionId);
+
   // Trigger silent auto-update check (non-blocking, checks config internally)
-  initSilentAutoUpdate();
+  if (!offRecord) initSilentAutoUpdate();
 
   // Send session-start notification (non-blocking, swallows errors)
   if (sessionId) {
@@ -2347,7 +2350,7 @@ async function processSessionStart(input: HookInput): Promise<HookOutput> {
   }
 
   // Start reply listener daemon if configured (non-blocking, swallows errors)
-  if (sessionId) {
+  if (sessionId && !offRecord) {
     Promise.all([
       import("../notifications/reply-listener.js"),
       import("../notifications/config.js"),

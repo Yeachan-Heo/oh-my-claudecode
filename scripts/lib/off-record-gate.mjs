@@ -8,7 +8,7 @@
  * state directory. The marker depends only on the session id, so every reader finds it whatever the working
  * directory of the hook is. A session without a marker, or without a session id, is on record.
  */
-import { existsSync, rmSync, writeFileSync } from "node:fs";
+import { lstatSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { ensureDirSync } from "./atomic-write.mjs";
 
@@ -51,11 +51,21 @@ export function offRecordMarkerPath(sessionId, env = process.env) {
   return logDir ? join(logDir, "off-record", markerName(sessionId)) : undefined;
 }
 
-/** Synchronous egress check: the switch is on and the session's marker exists. */
+/**
+ * Synchronous egress check: the switch is on and the session's marker is present. The entry is looked up with lstat, so a
+ * dangling symlink counts as present. Only a path that is absent (ENOENT, or a parent that is not a directory) is on record;
+ * any other failure to read the entry counts as off-record.
+ */
 export function offRecordMarkedSync(sessionId, env = process.env) {
   if (!offRecordSwitchOn(env)) return false;
   const path = offRecordMarkerPath(sessionId, env);
-  return path !== undefined && existsSync(path);
+  if (path === undefined) return false;
+  try {
+    lstatSync(path);
+    return true;
+  } catch (error) {
+    return error?.code !== "ENOENT" && error?.code !== "ENOTDIR";
+  }
 }
 
 /**
