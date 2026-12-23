@@ -852,24 +852,6 @@ export async function teamClaimTask(
 }
 
 /**
- * Track record write for a finished task. The switch is decided at team start and stored in the config:
- * worker processes never get OMC_TEAM_TRACK_RECORD. Shared by the status transition and the CLI verdict publish.
- */
-export async function recordTeamTrackRecordOutcome(
-  teamName: string,
-  cwd: string,
-  owner: string,
-  outcome: 'completed' | 'failed',
-  durationMs: number,
-): Promise<void> {
-  const config = await teamReadConfig(teamName, cwd);
-  if (!config || config.track_record_enabled !== true) return;
-  const worker = config.workers.find((candidate) => candidate.name === owner);
-  if (!worker?.worker_cli) return;
-  await recordTrackRecordOutcome(cwd, trackRecordKey(worker.worker_cli, worker.role), { kind: outcome, durationMs });
-}
-
-/**
  * Whether a worker worktree status entry is leader overlay that completion ignores: the root AGENTS.md while it is still the installed
  * overlay, and untracked `.claude/` content. A tracked change in `.claude/` is the worker's own work.
  */
@@ -954,6 +936,24 @@ export async function completionMetadataFor(
   if (refusal !== undefined) return { worktree_completion_refusal: refusal };
   const head = workerWorktreeHead(wtPath);
   return head ? { worktree_completion_commit: head } : undefined;
+}
+
+/**
+ * Track record write for a finished task. The switch is decided at team start and stored in the config:
+ * worker processes never get OMC_TEAM_TRACK_RECORD. Shared by the status transition and the CLI verdict publish.
+ */
+export async function recordTeamTrackRecordOutcome(
+  teamName: string,
+  cwd: string,
+  owner: string,
+  outcome: 'completed' | 'failed',
+  durationMs: number,
+): Promise<void> {
+  const config = await teamReadConfig(teamName, cwd);
+  if (!config || config.track_record_enabled !== true) return;
+  const worker = config.workers.find((candidate) => candidate.name === owner);
+  if (!worker?.worker_cli) return;
+  await recordTrackRecordOutcome(cwd, trackRecordKey(worker.worker_cli, worker.role), { kind: outcome, durationMs });
 }
 
 export async function teamTransitionTaskStatus(
