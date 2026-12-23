@@ -10,17 +10,18 @@ import { homedir } from 'os';
 import { basename, dirname, isAbsolute, join, relative, resolve } from 'path';
 import { Worker } from 'worker_threads';
 import { projectRootOf } from './tool-policy-catalog.mjs';
+import { projectOmcDir, userOmcDir } from './state-root.mjs';
 
 export const DEFAULT_TIMEOUT_MS = 3000;
 
 export const sha256 = (bytes) => createHash('sha256').update(bytes).digest('hex');
 
-export const trustFilePath = (home = homedir()) => join(home, '.omc', 'tool-policy-trust.json');
+export const trustFilePath = (home = homedir()) => join(userOmcDir(home), 'tool-policy-trust.json');
 
-export const packsRoot = (home = homedir()) => join(home, '.omc', 'tool-policy-packs');
+export const packsRoot = (home = homedir()) => join(userOmcDir(home), 'tool-policy-packs');
 
 // The project directory sits in the project root, like the project switch files (scopePath in tool-policy.mjs).
-const customDirs = (cwd, home) => [join(projectRootOf(cwd, home), '.omc', 'tool-policies'), join(home, '.omc', 'tool-policies')];
+const customDirs = (cwd, home) => [join(projectOmcDir(projectRootOf(cwd, home)), 'tool-policies'), join(userOmcDir(home), 'tool-policies')];
 
 export function policyTimeoutMs(env = process.env) {
   const value = Number.parseInt(env.OMC_TOOL_POLICY_TIMEOUT_MS ?? '', 10);
