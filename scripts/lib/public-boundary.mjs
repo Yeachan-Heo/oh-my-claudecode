@@ -1084,19 +1084,22 @@ const UNNAMED_ADDRESS_DENIAL =
 /**
  * The denial reason for a tool call that would send text outside the machine, or null when it may go.
  *
- * @param {{ toolName: string, toolInput: Record<string, unknown>, cwd: string, configPath: string }} call
+ * A shell call reads `toolInput.command`; `commands` (the bash commands of a sandbox_batch, in order) takes its place. Each command is
+ * read from `cwd` on its own: a commit or a branch change made by an earlier one counts for the later ones, a `cd` does not.
+ *
+ * @param {{ toolName: string, toolInput: Record<string, unknown>, commands?: string[], cwd: string, configPath: string }} call
  * @returns {string | null}
  */
-export function publicBoundaryDenial({ toolName, toolInput, cwd, configPath }) {
+export function publicBoundaryDenial({ toolName, toolInput, commands, cwd, configPath }) {
   const isShell = toolName === 'Bash' || toolName === 'PowerShell';
   const powershell = toolName === 'PowerShell';
   const isMcpWrite = MCP_GITHUB_TOOL.test(toolName) && !MCP_GITHUB_READ.test(MCP_GITHUB_TOOL.exec(toolName)[1]);
   if (!isShell && !isMcpWrite) return null;
   // The commands that send text are found before the settings are read: a read (git status) is never refused by them.
-  const command = isShell && typeof toolInput.command === 'string' ? toolInput.command : '';
+  const texts = isShell ? (commands ?? [typeof toolInput.command === 'string' ? toolInput.command : '']) : [];
+  const state = { changed: false, branched: false };
   // A here-document inside a word (`--title "$(cat <<'T' ...)"`) feeds that substitution, not a command of the line.
-  const heredocs = powershell ? [] : heredocsOf(command);
-  const sends = isMcpWrite ? [] : shellSends(command, cwd, powershell, heredocs);
+  const sends = texts.flatMap((command) => shellSends(command, cwd, powershell, powershell ? [] : heredocsOf(command), state));
   if (!isMcpWrite && sends.length === 0) return null;
   let settings;
   try {
