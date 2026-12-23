@@ -59,6 +59,16 @@ describe('wiki page revisions (OMC_WIKI_HISTORY=1)', () => {
     return { revision, recordedAt: TIME, supersededAt: TIME, op: 'write', bytes: Buffer.from(`version ${revision}`), ...extra };
   }
 
+  it('stores a repeated version once: a row written again for the same revision replaces the row it left', () => {
+    const wiki = wikiRoot();
+    appendSnapshotUnsafe(wiki, 'page.md', snapshot(1, { op: 'correct', requestId: 'req-once' }));
+    appendSnapshotUnsafe(wiki, 'page.md', { ...snapshot(1, { op: 'correct', requestId: 'req-once' }), recordedAt: '2026-01-02T00:00:00.000Z' });
+
+    const rows = readHistoryRows(wiki, 'page.md');
+    expect(rows).toHaveLength(1);
+    expect(rows[0]).toMatchObject({ revision: 1, op: 'correct', requestId: 'req-once', recordedAt: TIME });
+  });
+
   it('removes the history of a page after the archive mark of its undone merge is lifted', () => {
     const wiki = wikiRoot();
     appendSnapshotUnsafe(wiki, 'page.md', snapshot(1, { archived: true, op: 'merge', requestId: 'req-live' }));

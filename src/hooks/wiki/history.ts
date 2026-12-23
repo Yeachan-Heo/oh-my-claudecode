@@ -125,7 +125,7 @@ export function appendSnapshotUnsafe(wikiDir: string, filename: string, snapshot
   atomicWriteFileSync(join(dir, `${snapshot.revision}.md`), snapshot.bytes);
 
   const rows = readHistoryRows(wikiDir, filename);
-  rows.push({
+  const row: HistoryRow = {
     revision: snapshot.revision,
     recordedAt: snapshot.recordedAt,
     supersededAt: snapshot.supersededAt,
@@ -133,7 +133,14 @@ export function appendSnapshotUnsafe(wikiDir: string, filename: string, snapshot
     ...(snapshot.requestId !== undefined ? { requestId: snapshot.requestId } : {}),
     ...(snapshot.archived ? { archived: true } : {}),
     sha256: sha256Hex(snapshot.bytes),
-  });
+  };
+  // A step repeated after an interruption stores the same version again: its row replaces the row it left, keeping the time it was recorded.
+  const last = rows[rows.length - 1];
+  if (last?.revision === row.revision && last.sha256 === row.sha256) {
+    rows[rows.length - 1] = { ...row, recordedAt: last.recordedAt };
+  } else {
+    rows.push(row);
+  }
   writeRowsUnsafe(dir, foldOldest(rows, dir));
 }
 
