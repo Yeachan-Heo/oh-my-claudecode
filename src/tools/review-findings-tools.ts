@@ -19,8 +19,8 @@ import { roundsEnabled } from '../features/review-rounds/switch.js';
 
 /** A review id is the id of the session that saved it: a file name without a path. */
 export const REVIEW_ID_PATTERN = /^(?!\.)[A-Za-z0-9._-]{1,200}$/;
-/** The full SHA of a commit: 40 hexadecimal characters. */
-export const HEAD_SHA_PATTERN = /^[0-9a-f]{40}$/i;
+/** The full SHA of a commit: 40 hexadecimal characters (SHA-1) or 64 (SHA-256). */
+export const HEAD_SHA_PATTERN = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/i;
 const SHORT_SUMMARY_MAX = 60;
 
 export const REVIEW_SCHEMA_VERSION = 1;
@@ -82,7 +82,7 @@ const findingSchemaWithoutAxes = findingSchema.omit({ direction: true, baseline:
 
 const REPORT_FINDINGS_LIST = 'The complete list. An empty array means nothing was found.';
 const HEAD_SHA_DESCRIPTION =
-  'Full 40-character SHA of the reviewed commit. For a pull request, the pull request head. omc review submit publishes only a review that names the current head.';
+  'Full SHA (40 or 64 hexadecimal characters) of the reviewed commit. For a pull request, the pull request head. omc review submit publishes only a review that names the current head.';
 const headShaInput = z.string().regex(HEAD_SHA_PATTERN).optional();
 
 /** The report_findings input while OMC_REVIEW_ROUNDS=1 is set: a required headSha, a profile, and the direction and baseline axes of each finding. */

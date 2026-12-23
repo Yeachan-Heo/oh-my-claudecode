@@ -365,7 +365,7 @@ describe('report_findings', () => {
 
   it('tells the review skill to report the findings with the tool', () => {
     const sentence =
-      'If the `report_findings` tool is available, call it with the final findings (and again with outcomes after fixes; that call repeats the same `headSha` and `profile`); a failed call is reported and never changes the review. Pass `headSha` with the full 40-character SHA of the commit reviewed (for a pull request, its head, as `git rev-parse HEAD` of that checkout gives it): `omc review submit` refuses a review that names another head, so after a new push repeat the review. While OMC_REVIEW_ROUNDS=1, `headSha` is required, also for a review without a pull request. After a /clear, pass the `session` argument when the current session id is known: without it the call saves under the id the server started in, and the reply names that id.';
+      'If the `report_findings` tool is available, call it with the final findings (and again with outcomes after fixes; that call repeats the same `headSha` and `profile`); a failed call is reported and never changes the review. Pass `headSha` with the full SHA (40 or 64 hexadecimal characters) of the commit reviewed (for a pull request, its head, as `git rev-parse HEAD` of that checkout gives it): `omc review submit` refuses a review that names another head, so after a new push repeat the review. While OMC_REVIEW_ROUNDS=1, `headSha` is required, also for a review without a pull request. After a /clear, pass the `session` argument when the current session id is known: without it the call saves under the id the server started in, and the reply names that id.';
     expect(readFileSync(new URL('../../../skills/review/SKILL.md', import.meta.url), 'utf8')).toContain(sentence);
   });
 
@@ -385,6 +385,15 @@ describe('report_findings', () => {
     const refused = await call({ findings: [lib], headSha: 'abc123' });
     expect(refused.isError).toBe(true);
     expect((JSON.parse(readFileSync(join(reviewsDir, 'sess-1.json'), 'utf8')) as { headSha?: string }).headSha).toBe('a'.repeat(40));
+  });
+
+  it('stores a 64-character head SHA (SHA-256) in lower case, and refuses a length between 40 and 64', async () => {
+    const ok = await call({ findings: [lib], headSha: 'B'.repeat(64) });
+    expect(ok.isError).toBeUndefined();
+    expect((JSON.parse(readFileSync(join(reviewsDir, 'sess-1.json'), 'utf8')) as { headSha?: string }).headSha).toBe('b'.repeat(64));
+
+    const between = await call({ findings: [lib], headSha: 'c'.repeat(50) });
+    expect(between.isError).toBe(true);
   });
 
   it('stores no head SHA when the call names none', async () => {

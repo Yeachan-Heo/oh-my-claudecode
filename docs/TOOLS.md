@@ -1659,7 +1659,7 @@ While a group is enabled, the server sends one instructions line for it.
 
 Saves the findings of a code review in this session as typed data; the review verdict comes from the saved findings. The file belongs to the session: a later call replaces the whole list. The tool saves under the session id the server started in, which `/clear` does not change. After a `/clear`, pass `session` with the current session id; without it the reply names the id it saved under.
 
-Pass `headSha`, the full 40-character SHA of the reviewed commit (the pull request head for a pull request review). It is optional for saving; `omc review submit` publishes only a review that names the current head, and refuses one that names none or another. While `OMC_REVIEW_ROUNDS=1` is set it is required (for a review without a pull request, the output of `git rev-parse HEAD`), and the tool also takes `profile` (`docs-nav` or `full`) and the `direction` and `baseline` axes of each finding.
+Pass `headSha`, the full SHA (40 or 64 hexadecimal characters) of the reviewed commit (the pull request head for a pull request review). It is optional for saving; `omc review submit` publishes only a review that names the current head, and refuses one that names none or another. While `OMC_REVIEW_ROUNDS=1` is set it is required (for a review without a pull request, the output of `git rev-parse HEAD`), and the tool also takes `profile` (`docs-nav` or `full`) and the `direction` and `baseline` axes of each finding.
 
 ```
 report_findings(findings=[{severity: "HIGH", confidence: "HIGH", file: "src/auth.ts", line: 42, summary: "Token is not checked.", failureScenario: "A request without a token reaches the handler."}])

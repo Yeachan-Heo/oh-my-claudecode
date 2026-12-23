@@ -454,7 +454,8 @@ export function submitReview(options: SubmitOptions): SubmitResult {
   // Without the account the reviews cannot be told apart from others, so none is read, reused or dismissed.
   const reviews: Reviews = login === undefined ? [] : listReviews(gh, pullPath);
   const coverage: SubmitResult['coverage'] = planCoversPull(plan, listPullFiles(gh, pullPath)) ? 'proven' : 'unproven';
-  const dismissalsEligible = login !== undefined && event === 'COMMENT' && coverage === 'proven';
+  // A saved REQUEST CHANGES keeps the earlier blocking review, also when its blocking finding is deferred and the round publishes COMMENT.
+  const dismissalsEligible = login !== undefined && event === 'COMMENT' && coverage === 'proven' && saved.verdict !== 'REQUEST CHANGES';
 
   const posted = login === undefined ? undefined : findPostedReview(reviews, login, headSha, report, event);
   const reusedId = posted?.id;
