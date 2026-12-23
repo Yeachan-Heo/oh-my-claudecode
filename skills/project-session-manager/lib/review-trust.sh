@@ -225,6 +225,19 @@ psm_review_decide() {
     return 0
 }
 
+# Guard of the SKILL.md review steps 4, 7 and 8. With OMC_PSM_REVIEW_SANDBOX set to anything but off (an unknown value counts
+# as set), the review runs only through psm.sh review, so a step refuses with exit 4 before it creates or starts anything.
+# Empty or off passes (exit 0) and the step runs as before.
+# Usage: psm_review_skill_guard <step number>
+psm_review_skill_guard() {
+    local mode="${OMC_PSM_REVIEW_SANDBOX:-}"
+    if [[ -z "$mode" || "$mode" == off ]]; then
+        return 0
+    fi
+    echo "error|OMC_PSM_REVIEW_SANDBOX=${mode}: SKILL.md review step $1 is refused; run the review with: (cd <skill directory> && bash psm.sh review <ref>)"
+    return 4
+}
+
 # Extra claude arguments of a review session: the sandbox settings file lives outside the worktree.
 # For a PR that is not from a collaborator or has escalations (dont_ask 1) claude runs in permission mode dontAsk
 # with a fixed tool list (Read, Grep, Glob, git and gh inspection, omc verify-pr exec). The list is not limited to
