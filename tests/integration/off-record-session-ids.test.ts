@@ -5,7 +5,7 @@
  * Each case has a control with an unmarked session, so a case cannot pass because the path was never reached. Stub HTTP, no network.
  */
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { createServer, type Server } from "node:http";
 import { createRequire } from "node:module";
 import { cpSync, existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
@@ -14,7 +14,6 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { offRecordNearMiss, setOffRecord } from "../../scripts/lib/off-record-gate.mjs";
 import { relayCrashes } from "../../scripts/lib/crash-relay.mjs";
-import { main as launcherMain } from "../../scripts/jev-session.mjs";
 
 const require = createRequire(import.meta.url);
 const { recordCrash } = require("../../scripts/lib/crash-log.cjs") as {
@@ -180,10 +179,16 @@ describe("launcher sets its session id before the Jev query", () => {
     await new Promise((resolve) => server.close(resolve));
   });
 
-  async function startWith(sessionId: string): Promise<number> {
-    process.env.CLAUDE_CODE_SESSION_ID = sessionId;
-    const starter = process.execPath;
-    return launcherMain(["--brief", brief, "--cwd", join(tmp, "project"), "--dry-run"], { ...process.env, OMC_JEV_SESSION_STARTER: starter });
+  // The launcher runs as its own process: its Jev query is synchronous, so inside this process the stub server could not answer it.
+  async function startWith(sessionId: string): Promise<void> {
+    const args = [join(PROJECT_ROOT, "scripts", "jev-session.mjs"), "--role", "worker", "--name", "off-record-ids", "--brief", brief, "--cwd", join(tmp, "project"), "--dry-run"];
+    const env = { ...process.env, CLAUDE_CODE_SESSION_ID: sessionId, OMC_JEV_SESSION_STARTER: process.execPath };
+    const code = await new Promise<number | null>((resolve, reject) => {
+      const child = spawn(process.execPath, args, { env, stdio: "ignore" });
+      child.on("error", reject);
+      child.on("close", resolve);
+    });
+    expect(code).toBe(0);
   }
 
   it("an off-record session asks Jev for nothing", async () => {

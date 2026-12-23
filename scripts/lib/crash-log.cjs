@@ -118,12 +118,16 @@ function rotateIfNeeded(file) {
   fs.renameSync(file, `${file}.1`);
 }
 
+// The home directory by the rule of lib/off-record-gate.mjs; undefined when the environment names none.
+function userHomeDir(env) {
+  return env.OS === 'Windows_NT' ? env.USERPROFILE || env.HOME : env.HOME;
+}
+
 // The off-record marker of a session, read by the rule of lib/off-record-gate.mjs (this module is CommonJS and cannot import it).
 // True only with the switch on (OMC_OFF_RECORD=1), a session id, and its marker file in <Jev log directory>/off-record.
 function isOffRecordSession(sessionId, env = process.env) {
   if (String(env.OMC_OFF_RECORD ?? '').trim() !== '1' || !sessionId) return false;
-  const home = env.OS === 'Windows_NT' ? env.USERPROFILE || env.HOME : env.HOME;
-  const logDir = env.OMC_JEV_LOG_DIR || (home ? join(home, '.omc', 'state', 'jev') : undefined);
+  const logDir = env.OMC_JEV_LOG_DIR || (userHomeDir(env) ? join(userHomeDir(env), '.omc', 'state', 'jev') : undefined);
   if (!logDir) return false;
   return fs.existsSync(join(logDir, 'off-record', String(sessionId).replace(/[^A-Za-z0-9_-]/g, '_').slice(0, 80)));
 }
