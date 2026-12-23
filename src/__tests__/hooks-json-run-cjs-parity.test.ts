@@ -26,7 +26,7 @@ interface HookCommand {
 interface HooksJson {
   hooks: Record<string, Array<{ matcher?: string; hooks: HookCommand[] }>>;
 }
-type Seed = 'project-memory' | 'project-directive' | 'rules' | 'learned' | 'update-cache' | 'accounts-journal';
+type Seed = 'project-memory' | 'project-directive' | 'rules' | 'learned' | 'update-cache' | 'accounts-journal' | 'skill-states';
 interface Scenario {
   id: string;
   script: string;
@@ -99,6 +99,9 @@ const SEEDS: Record<Seed, (home: string, proj: string) => void> = {
   },
   rules: (_home, proj) =>
     write(join(proj, '.claude', 'rules', 'ts.md'), '---\npaths:\n  - "src/**/*.ts"\n---\n\nAlways use strict equality.\n'),
+  // The user file turns tdd off, so the skill states switch (OMC_SKILL_STATES=1) has a denial to produce.
+  'skill-states': (home) =>
+    write(join(home, '.claude', '.omc-config.json'), JSON.stringify({ skills: { disabled: ['tdd'] } })),
   learned: (home, proj) => {
     write(join(home, '.claude', 'skills', 'omc-learned', 'flaky-vitest', 'SKILL.md'),
       '---\nname: flaky-vitest\ndescription: Fix flaky vitest timers\ntriggers:\n  - flaky vitest\n  - fake timers\n---\n\nUse vi.useFakeTimers().\n');
@@ -119,6 +122,9 @@ const stop = (message: string, extra: Record<string, unknown> = {}) =>
 const SCENARIOS: Scenario[] = [
   { id: 'kd-ralph', script: 'keyword-detector.mjs', payload: { hook_event_name: 'UserPromptSubmit', prompt: 'ralph: fix the failing test in src/a.ts until it passes' } },
   { id: 'kd-plain', script: 'keyword-detector.mjs', payload: { hook_event_name: 'UserPromptSubmit', prompt: 'what does src/a.ts do?' } },
+  { id: 'skill-state-expansion', script: 'skill-state-expansion.mjs', payload: { hook_event_name: 'UserPromptExpansion', command_name: 'oh-my-claudecode:tdd', prompt: '/oh-my-claudecode:tdd' } },
+  { id: 'skill-state-expansion-block', script: 'skill-state-expansion.mjs', seed: ['skill-states'], env: { OMC_SKILL_STATES: '1' }, payload: { hook_event_name: 'UserPromptExpansion', command_name: 'oh-my-claudecode:tdd', prompt: '/oh-my-claudecode:tdd' } },
+  { id: 'pte-skill-state-deny', script: 'pre-tool-enforcer.mjs', seed: ['skill-states'], env: { OMC_SKILL_STATES: '1' }, payload: pre('Skill', { skill: 'oh-my-claudecode:tdd' }) },
   { id: 'si-match', script: 'skill-injector.mjs', seed: ['learned'], payload: { hook_event_name: 'UserPromptSubmit', prompt: 'I have a flaky vitest test with fake timers, help' } },
   { id: 'tom-text', script: 'skill-injector.mjs', env: { OMC_TOP_OF_MIND_TEXT: 'Never push to main' }, payload: { hook_event_name: 'UserPromptSubmit', prompt: 'hi' }, expectStdout: ['<top-of-mind>', 'Never push to main'] },
   { id: 'tom-directives', script: 'skill-injector.mjs', seed: ['project-directive'], env: { OMC_TOP_OF_MIND_DIRECTIVES: '1' }, payload: { hook_event_name: 'UserPromptSubmit', prompt: 'hi' }, expectStdout: ['<top-of-mind>', 'Never use rm -rf'] },
