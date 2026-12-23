@@ -9,6 +9,7 @@ import { fileURLToPath } from 'node:url';
 import { makeTmp, writeProfile, stubProxyProcess, waitProcessGone, PLACEHOLDER_KEY } from './_helpers.mjs';
 
 const LAUNCH = fileURLToPath(new URL('../../../scripts/provider/provider-launch.cjs', import.meta.url));
+const PROBE = fileURLToPath(new URL('../../../scripts/provider/probe-model-window.sh', import.meta.url));
 const QUOTA_URL = 'https://quota.acme.example/api/monitor/usage/quota/limit';
 const limit5h = (percentage) => ({ type: 'TOKENS_LIMIT', unit: 3, number: 5, percentage, nextResetTime: Date.now() + 3600_000 });
 const limitWeek = (percentage) => ({ type: 'TOKENS_LIMIT', unit: 6, number: 1, percentage, nextResetTime: Date.now() + 3 * 86400_000 });
@@ -30,6 +31,42 @@ function serveQuota(reply) {
     close: () => new Promise((closed) => server.close(() => closed())),
   })));
 }
+
+// A models.dev payload with one agent model of a first-party provider.
+const REGISTRY = { zai: { models: { 'glm-5': { id: 'glm-5', tool_call: true, modalities: { output: ['text'] }, limit: { context: 1000000, output: 131072 } } } } };
+
+// Model registry on loopback. `answer` gives the body of each request, or null to stay silent until the server closes
+// the connections. hits counts the requests.
+function serveRegistry(answer) {
+  const state = { hits: 0 };
+  const server = createServer((req, res) => {
+    state.hits += 1;
+    const body = answer();
+    if (body === null) return;
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end(json(body));
+  });
+  return new Promise((done) => server.listen(0, '127.0.0.1', () => done({
+    state,
+    url: `http://127.0.0.1:${server.address().port}/api.json`,
+    close: () => new Promise((closed) => { server.closeAllConnections(); server.close(() => closed()); }),
+  })));
+}
+
+// Command lines of the detached refresh child of one state directory (the child names the directory on its command line).
+const refreshChildLines = (stateDir) => spawnSync('ps', ['-eo', 'pid=,args='], { encoding: 'utf8' }).stdout
+  .split('\n').filter((line) => line.includes('model-catalog.cjs') && line.includes(stateDir));
+
+// Polls a condition until it holds; throws after timeoutMs.
+async function waitUntil(check, timeoutMs = 15000) {
+  const until = Date.now() + timeoutMs;
+  while (!check()) {
+    if (Date.now() > until) throw new Error('the condition did not hold in time');
+    await wait(50);
+  }
+}
+
+const waitRefreshChildGone = (stateDir) => waitUntil(() => refreshChildLines(stateDir).length === 0);
 
 describe.skipIf(process.platform === 'win32')('provider session launcher', () => {
   let tmp;
@@ -470,6 +507,62 @@ describe.skipIf(process.platform === 'win32')('provider session launcher', () =>
       expect(u.env.OMC_ALLOW_LOOPBACK_PROXY_PORT).toBe('33177');
       expect(JSON.stringify(u)).not.toContain(PLACEHOLDER_KEY);
     } finally { await stub.stop(); }
+  });
+
+  it('the window probe: both levels get CLAUDE_CODE_MAX_CONTEXT_TOKENS=128000 in the env block of the settings the session reads, and the m-big window', () => {
+    const f = fixture();
+    const stub = join(f.dir, 'probe-claude');
+    writeFileSync(stub, `#!/bin/sh\nwhile [ $# -gt 0 ]; do if [ "$1" = "--settings" ]; then cp "$2" "${f.dir}/seen-$$.json"; fi; shift; done\n`, { mode: 0o755 });
+    const r = spawnSync('bash', [PROBE], { encoding: 'utf8', env: { PATH: process.env.PATH, OMC_PROVIDER_PROFILES_FILE: f.file, OMC_PROVIDER_CLAUDE_BIN: stub } });
+    expect(r.status, r.stderr).toBe(0);
+    const seen = readdirSync(f.dir).filter((n) => /^seen-\d+\.json$/.test(n)).map((n) => JSON.parse(readFileSync(join(f.dir, n), 'utf8')));
+    expect(seen).toHaveLength(2);
+    for (const copy of seen) {
+      expect(copy.env.CLAUDE_CODE_MAX_CONTEXT_TOKENS).toBe('128000');
+      expect(copy.modelSettings['m-big'].autoCompactWindow).toBe(150000);
+    }
+  });
+
+  it('(N4) with both model catalog switches on, a refused start (no key) exits 3, does not call claude and sends the registry no request; a start goes on (exit 0, claude called) and the silent registry does not hold it', async () => {
+    const registry = await serveRegistry(() => null);
+    const switches = (url) => ({ OMC_PROVIDER_MODEL_CATALOG: '1', OMC_PROVIDER_MODEL_CATALOG_REFRESH: '1', OMC_PROVIDER_MODEL_CATALOG_URL: url });
+    try {
+      const refused = fixture({ apiKey: { file: '/nonexistent/provider.key' } });
+      const r = await refused.run(bg(refused, 'p'), switches(registry.url));
+      expect(r.status).toBe(3);
+      expect(r.called).toBe(false);
+      expect(registry.state.hits).toBe(0);
+
+      const f = fixture();
+      const began = Date.now();
+      const started = await f.run(bg(f, 'p'), switches(registry.url));
+      expect(started.status, started.stderr).toBe(0);
+      expect(started.called).toBe(true);
+      // The refresh gives up after 10 s; the launcher must not wait for it.
+      expect(Date.now() - began).toBeLessThan(5000);
+      // The refresh child reached the registry (the request is the positive control of the refused start above).
+      await waitUntil(() => registry.state.hits === 1);
+      await registry.close();
+      await waitRefreshChildGone(join(f.dir, 'state'));
+    } finally {
+      await registry.close();
+    }
+  });
+
+  it('(N4b) a refresh against a loopback registry writes its payload to the catalog cache, and the refresh child exits before the test ends', async () => {
+    const registry = await serveRegistry(() => REGISTRY);
+    try {
+      const f = fixture();
+      const r = await f.run(bg(f, 'p'), { OMC_PROVIDER_MODEL_CATALOG: '1', OMC_PROVIDER_MODEL_CATALOG_REFRESH: '1', OMC_PROVIDER_MODEL_CATALOG_URL: registry.url });
+      expect(r.status, r.stderr).toBe(0);
+      const cache = join(f.dir, 'state', 'catalog', 'models.json');
+      await waitUntil(() => existsSync(cache));
+      await waitRefreshChildGone(join(f.dir, 'state'));
+      expect(JSON.parse(readFileSync(cache, 'utf8')).models['glm-5']).toEqual({ context: 1000000, output: 131072 });
+      expect(registry.state.hits).toBe(1);
+    } finally {
+      await registry.close();
+    }
   });
 
   it('(N3) without a profile file the launcher exits with 2 and does not call claude', async () => {

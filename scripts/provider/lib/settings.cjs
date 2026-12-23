@@ -125,6 +125,10 @@ function installShims(profile, env = process.env, { target, extra = {}, kind = '
   return dir;
 }
 
+// Whether the subagent roles of the account pool are in use: the pool is on and some account lists roles. Only then the start hook
+// writes the role files (OMC_PROVIDER_AGENT_ROLES, see scripts/subagent-tracker.mjs); the switch is read when the session starts.
+const agentRolesOn = (profile) => profile.accountPool.enabled === true && accountsOf(profile).some((account) => Array.isArray(account.roles) && account.roles.length > 0);
+
 // Adds everything the provider does to a session settings object: env block (provider env, markers,
 // PATH with shims, optional token and prefixes), apiKeyHelper or the token itself, the executor
 // permission allow-list, and the guard hook.
@@ -160,6 +164,7 @@ function addProvider(settings, opts) {
     ...(key ? { ANTHROPIC_AUTH_TOKEN: key } : {}),
     OMC_PROVIDER_GUARD: guardEnv(profile),
     OMC_PROVIDER_STATE_DIR: stateDirOf(profile, env),
+    ...(agentRolesOn(profile) ? { OMC_PROVIDER_AGENT_ROLES: '1' } : {}),
     ...(profile.modelIdPrefixes.length ? { OMC_PROVIDER_MODEL_PREFIXES: profile.modelIdPrefixes.join(',') } : {}),
     ...(proxyPort ? { OMC_ALLOW_LOOPBACK_PROXY_PORT: String(proxyPort) } : {}),
   };
