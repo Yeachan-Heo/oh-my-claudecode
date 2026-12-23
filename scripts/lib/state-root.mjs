@@ -23,10 +23,10 @@ import { closeSync, constants, existsSync, fstatSync, openSync, readFileSync, re
 import { createHash } from 'crypto';
 import { execFileSync } from 'child_process';
 import { homedir, tmpdir } from 'os';
-import { pathToFileURL } from 'url';
+import { fileURLToPath, pathToFileURL } from 'url';
 
-function findWorkspaceRoot(directory) {
-  if (process.env.OMC_DISABLE_MULTIREPO === '1') return null;
+function findWorkspaceRoot(directory, env = process.env) {
+  if (env.OMC_DISABLE_MULTIREPO === '1') return null;
   const home = resolve(homedir());
   let cursor = resolve(directory);
   while (true) {
@@ -234,6 +234,16 @@ function resolveDistStateRoot(directory, mod) {
   return (typeof resolveRoot === 'function' ? resolveRoot(directory) : null) ?? directory;
 }
 
+// The URL of the built worktree-paths module projectIdentifierOf (owner-goals) loads: CLAUDE_PLUGIN_ROOT when it is set, otherwise
+// the checkout this file sits in (scripts/lib/state-root.mjs -> ../../dist). resolveOmcStateRoot does not use it: it takes the built
+// module from CLAUDE_PLUGIN_ROOT alone. An empty CLAUDE_PLUGIN_ROOT opts out, and so does a standalone install, which has no dist
+// beside its scripts/lib. Returns '' when there is no module to load.
+function builtWorktreePathsUrl() {
+  const pluginRoot = process.env.CLAUDE_PLUGIN_ROOT ?? join(dirname(fileURLToPath(import.meta.url)), '..', '..');
+  const distPath = pluginRoot ? join(pluginRoot, 'dist', 'lib', 'worktree-paths.js') : '';
+  return distPath && existsSync(distPath) ? pathToFileURL(distPath).href : '';
+}
+
 /**
  * Resolve the .omc root directory, respecting OMC_STATE_DIR.
  *
@@ -296,6 +306,32 @@ export async function projectOmcRoot(directory) {
   // (git cannot be spawned) uses the inline resolver. A timeout or a non-zero exit keeps the built resolver, so the state of
   // one repository stays in one tree.
   return resolveOmcStateRoot(root, !inWorkspace && probe.gitAbsent);
+}
+
+/**
+ * Project identifier of a working tree: the name of its centralized OMC state directory (getProjectIdentifier in
+ * src/lib/worktree-paths.ts). Delegates to the built module of the checkout (CLAUDE_PLUGIN_ROOT, else the dist beside this file); otherwise mirrors it, so a
+ * standalone install (no dist) names the same directories.
+ *
+ * @param {string} directory - Worktree root directory
+ * @param {NodeJS.ProcessEnv} [env] - Environment OMC_DISABLE_MULTIREPO is read from
+ * @returns {Promise<string>} Project identifier, `<name>-<16 hex characters>`
+ */
+export async function projectIdentifierOf(directory, env = process.env) {
+  const distUrl = builtWorktreePathsUrl();
+  if (distUrl) {
+    const mod = await import(distUrl);
+    return mod.getProjectIdentifier(directory, env);
+  }
+  const workspaceRoot = findWorkspaceRoot(directory, env);
+  if (workspaceRoot) return workspaceIdentifier(workspaceRoot);
+  const primaryRoot = primaryGitRoot(resolve(directory));
+  let source = primaryRoot;
+  try {
+    source = execFileSync('git', ['remote', 'get-url', 'origin'], { cwd: directory, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], windowsHide: true, timeout: 5000, env: gitEnv() }).trim() || primaryRoot;
+  } catch {}
+  const hash = createHash('sha256').update(source).digest('hex').slice(0, 16);
+  return `${basename(primaryRoot).replace(/[^a-zA-Z0-9_-]/g, '_')}-${hash}`;
 }
 
 /**

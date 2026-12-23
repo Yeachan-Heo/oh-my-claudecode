@@ -220,15 +220,15 @@ describe('post-tool-formatter (PostToolUse via post-tool-rules-injector.mjs, opt
     expect(readFileSync(join(proj, 'node_modules', 'dep', 'index.ts'), 'utf8')).toBe('const  x=1');
   });
 
-  // OMC_AUTO_CHECK names no feature of this tree: it must not silence the formatter.
-  it('still formats when OMC_AUTO_CHECK=1 is set in the environment', () => {
+  // With OMC_AUTO_CHECK=1 the auto check hook formats the edit itself before its lint (auto-check.mjs). The hooks of one
+  // event run in parallel, so a second formatter run here would race it on the same file.
+  it('leaves the file to the auto check hook when OMC_AUTO_CHECK=1', () => {
     writeUserConfig({ stub: { command: [process.execPath, 'stub-fmt.mjs', '$FILE'], extensions: ['.ts'] } });
     write(join(proj, 'stub-fmt.mjs'), STUB_FORMATTER);
     write(join(proj, 'a.ts'), 'const  x=1');
 
-    const out = runHook(editPayload('a.ts'), { OMC_FORMATTER: '1', OMC_AUTO_CHECK: '1' });
-    expect(readFileSync(join(proj, 'a.ts'), 'utf8')).toBe('const x = 1;\n');
-    expect(out.hookSpecificOutput?.additionalContext).toContain('formatted by stub');
+    expect(runHook(editPayload('a.ts'), { OMC_FORMATTER: '1', OMC_AUTO_CHECK: '1' })).toEqual({ continue: true });
+    expect(readFileSync(join(proj, 'a.ts'), 'utf8')).toBe('const  x=1');
   });
 
   it.each(['Write', 'MultiEdit', 'Edit'])('formats the file after a %s and tells the model', (tool) => {

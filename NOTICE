@@ -1,5 +1,7 @@
 Third-party notices
 
+This file lists third-party material whose text or data is used in this repository, as required by the licenses of that material.
+
 aider (https://github.com/Aider-AI/aider), Apache License 2.0
   The repository map in src/tools/repo-map-tools.ts follows the ranking described
   in aider's repository map article: files are nodes of a graph linked by the
@@ -15,6 +17,21 @@ loopx (https://github.com/loopx-project/loopx), Apache License 2.0
   src/lib/egress/proxy.ts and src/lib/egress/supervisor.ts are ported from
   examples/ssh_reverse_proxy_supervisor.py. The code is rewritten in TypeScript on the Node.js network API,
   and the sudo branch of the stale-listener cleanup is left out.
+
+Security patterns (scripts/lib/security-patterns.mjs)
+  Source:    anthropics/claude-plugins-official, plugins/security-guidance/hooks/patterns.py
+             (the copy in the hermes-agent plugins/security-guidance directory is a verbatim fork)
+  Copyright: Anthropic, PBC. and the security-guidance contributors
+  License:   Apache License, Version 2.0 (http://www.apache.org/licenses/LICENSE-2.0)
+  Used:      rule names, path filters and regular expressions; the fix hints are written for this repository.
+  Changes:   the Python expressions are written as JavaScript regular expressions; the upstream rule telemetry is not included.
+
+Injection patterns (scripts/lib/injection-scan.mjs)
+  Source:    block/goose, crates/goose/src/security/patterns.rs
+  Copyright: the goose authors
+  License:   Apache License, Version 2.0 (http://www.apache.org/licenses/LICENSE-2.0)
+  Used:      regular expressions of eight threat patterns; the risk levels are mapped to weights.
+  Changes:   the Rust regular expressions are written as JavaScript regular expressions; only the patterns named in the source file are included.
 
 claude-octopus (https://github.com/nyldn/claude-octopus), MIT License, Copyright (c) 2026 nyldn
   The refine skill (skills/refine/SKILL.md) and its rubric profiles
