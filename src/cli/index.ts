@@ -2388,8 +2388,8 @@ compressCmd
   .addHelpText('after', `
 Examples:
   $ omc compress trust                          Trust the rules file of this project`)
-  .action(() => {
-    process.exit(compressTrustCommand());
+  .action(async () => {
+    process.exit(await compressTrustCommand());
   });
 
 // Knowledge Work context mode: dev, knowledge or auto (the keyword hook's note needs OMC_KNOWLEDGE_MODE=1).

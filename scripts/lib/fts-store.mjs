@@ -639,14 +639,15 @@ function fetchLines(row, regex, startLine, limit, contextLines) {
 }
 
 /**
- * The newest sources of one session, newest first, at most `limit`. A null `session` matches the sources stored without one. Each
+ * The newest sources of one session that the main agent stored (a subagent's sources are left out), newest first, at most `limit`.
+ * A null `session` matches the sources stored without one. Each
  * has `sha`, `kind`, `tool`, `created` (ms) and `bytes` (UTF-8 size of the original). Returns [] when the index is off.
  */
 export function listSources(store, { session = null, limit = DEFAULT_SEARCH_LIMIT } = {}) {
   if (!Number.isInteger(limit) || limit < 1 || limit > MAX_SEARCH_LIMIT) throw new TypeError(`limit must be 1..${MAX_SEARCH_LIMIT}`);
   if (!store) return [];
   return run(store, [], (db) => db.prepare(
-    'SELECT sha, kind, tool, created, bytes FROM sources WHERE session IS ? ORDER BY created DESC, id DESC LIMIT ?',
+    'SELECT sha, kind, tool, created, bytes FROM sources WHERE session IS ? AND agent IS NULL ORDER BY created DESC, id DESC LIMIT ?',
   ).all(session, limit));
 }
 

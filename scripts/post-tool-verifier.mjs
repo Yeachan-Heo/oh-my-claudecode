@@ -1498,7 +1498,7 @@ function resultText(toolName, value) {
 }
 
 // The command of a Bash call, or null. The input is either the object of the call or its command text. A secret proxy wrapper is
-// unwrapped to the command it runs, so the filter of that command applies.
+// unwrapped to the command it runs, so the rules and the filter of that command apply.
 function bashCommand(data) {
   const input = data.tool_input || data.toolInput || {};
   const command = typeof input === 'string' ? input : typeof input.command === 'string' ? input.command : null;
@@ -1514,10 +1514,9 @@ function contentBlocks(value) {
 /**
  * Cuts one text. The first matching rule of the rules file (scripts/lib/compress-rules.mjs, trusted project rules included) cuts
  * it first; a Bash result then goes through the filter of its command (scripts/lib/command-filters/), then through the generic
- * compressor. Returns `{ text, saving }`, the cut text with its marker and the savings row (`rule` names the rule and the
- * filter), or null; a passthrough rule leaves the text, and a text that already carries the marker is not cut again. In `on`
- * mode the masked original goes to `<stateRoot>/state/compress/<session>/`; in `shadow` mode the same cut and marker are
- * computed and nothing is written or indexed. Throws on a failure.
+ * compressor. Returns `{ text, saving }`, the cut text with its marker and the savings row, which names the rule and the filter in
+ * `rule`, or null: for a text that already carries the marker, for a passthrough rule and when nothing cuts the text. In `on` mode
+ * the masked original is stored; in `shadow` mode its path is named and nothing is written or indexed. Throws on a failure.
  */
 function cutText(toolName, text, data, mode, stateRoot, rules) {
   if (isCompressedOutput(text)) return null;
@@ -1532,7 +1531,7 @@ function cutText(toolName, text, data, mode, stateRoot, rules) {
   if (ruled && (before - Buffer.byteLength(ruled.text, 'utf8') < COMPRESS_MIN_SAVED_BYTES
     || before - Buffer.byteLength(ruled.text, 'utf8') < before * COMPRESS_MIN_SAVED_RATIO)) ruled = null;
   const filter = toolName === 'Bash' ? runCommandFilter(command, ruled ? ruled.text : text) : null;
-  // The generic compressor takes a filtered or rule-cut text as its input; its original is stored below, so it gets no store there.
+  // The generic compressor takes a filtered or rule-cut text as its input; its original is stored below, so it gets no store here.
   const result = compressToolOutput({
     toolName,
     text: filter ? filter.text : ruled ? ruled.text : text,
@@ -1541,20 +1540,25 @@ function cutText(toolName, text, data, mode, stateRoot, rules) {
   if (!filter && !result && !ruled) return null;
   const kind = result ? result.kind : filter ? 'filter' : 'rule';
   let out = result ? result.text : filter ? filter.text : ruled.text;
-  const rule = [ruled && ruled.id, filter && filter.id].filter(Boolean).join('+') || null;
   // With OMC_OUTPUT_INDEX=1 the original is also indexed, so output_fetch can read it by the sha12 that the marker names.
+  // Shadow mode indexes nothing and names the sha12 that the `on` mode would give, so its saving has the size of the `on` row.
   const indexOn = process.env.OMC_OUTPUT_INDEX === '1';
   const indexed = indexOn && !shadow
     ? indexOriginal(stateRoot, { session, agent: data.agent_id || data.agentId || null, toolName, text })
     : null;
-  // A JSON result that only the generic compressor cut carries its own marker and original. Any other cut, and any cut after
-  // a filter or a rule, gets the original stored here and the marker added. Shadow mode names the path (and, with the index
-  // on, the sha12) the original would have, so its saving has the size of the `on` mode row.
+  // A JSON result that the generic compressor cut (a table or a cut of items) carries its own marker, which names the original but
+  // no sha; minified JSON carries none. The output_fetch line names the sha12 of such a cut when the index holds the original.
+  // A filtered or rule-cut result gets neither from the generic compressor (its store is null), so the original is stored here and
+  // the common marker added whatever the kind, as for any other kind.
+  // Shadow mode names the path the original would have, so its saving has the size of the `on` mode row.
   if (filter || ruled || kind !== 'json') {
     const path = shadow ? originalPath(stateRoot ?? '', session, text) : storeOriginal(stateRoot, session, text).path;
     const sha12 = shadow && indexOn ? basename(path, '.txt') : indexed;
     const compressedBytes = Buffer.byteLength(out, 'utf8');
     out = `${out}\n${compressedMarker({ originalBytes: before, compressedBytes, kind, path, sha12 })}`;
+  } else {
+    const sha12 = shadow && indexOn ? basename(originalPath(stateRoot ?? '', session, text), '.txt') : indexed;
+    if (sha12 !== null && out.includes('\n[omc-compressed: ')) out = `${out}\n[omc-output: output_fetch {sha: ${sha12}} reads the original]`;
   }
   const saving = {
     ts: new Date().toISOString(),
@@ -1562,7 +1566,7 @@ function cutText(toolName, text, data, mode, stateRoot, rules) {
     agent: data.agent_id || data.agentId || null,
     tool: toolName,
     kind,
-    rule,
+    rule: [ruled && ruled.id, filter && filter.id].filter(Boolean).join('+') || null,
     before,
     after: Buffer.byteLength(out, 'utf8'),
     shadow,
@@ -1601,8 +1605,8 @@ function compressResult(composed, toolName, value, data, mode, stateRoot, rules)
 }
 
 /**
- * Composes what the hook returns beside its analysis, in a fixed order. (1) With OMC_REDACT_TOOL_OUTPUT=1, or OMC_COMPRESS_OUTPUT set, the tool result is masked
- * first, so a credential is masked before the element tree of a computer-use result is cut and before any compression. (2) With OMC_COMPUTER=1 the element tree
+ * Composes what the hook returns beside its analysis, in a fixed order. (1) With OMC_REDACT_TOOL_OUTPUT=1, or with OMC_COMPRESS_OUTPUT set for a tool
+ * that the compression or the element tree cut takes, the tool result is masked first, so a credential is masked before the element tree of a computer-use result is cut and before any compression. (2) With OMC_COMPUTER=1 the element tree
  * of that result is cut (computer-observe.mjs). (3) With OMC_COMPRESS_OUTPUT the masked result is cut (see compressResult), first by the rules files
  * (see compress-rules.mjs); a computer-use
  * result is not cut again while OMC_COMPUTER=1, because a second cut could drop the focused rows. (4) The text of the
@@ -1689,10 +1693,11 @@ export function composeToolOutput(data, message = '', { budgetMs = REDACT_BUDGET
     }
   }
 
-  if (mode && masked && !treeHandled && !NO_REPLACE.has(toolName) && compressTools().has(toolName)) {
+  // A masked text with withheld characters (masking ran out of time) is not cut: the cut would store it as the original.
+  if (mode && masked && masked.unscanned === 0 && !treeHandled && !NO_REPLACE.has(toolName) && compressTools().has(toolName)) {
     let rules = [];
     try {
-      const loaded = loadCompressRules(ruleFilePaths({ projectDir: data.cwd || process.cwd() }));
+      const loaded = loadCompressRules(ruleFilePaths({ stateRoot }));
       rules = loaded.rules;
       const session = data.session_id || data.sessionId || 'unknown';
       if (mode === 'on' && loaded.notices.length > 0 && stateRoot && claimCompressNotice(stateRoot, session)) ruleNotice = loaded.notices.join(' ');

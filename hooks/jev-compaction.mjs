@@ -50,7 +50,7 @@
  * threshold at most).
  *
  * Facts before a compaction (OMC_MEMORY_FLUSH=active|shadow; off when unset, and only with the point on). Once per compaction cycle, when the
- * main loop's context reaches the host's threshold less MEMORY_FLUSH_SOFT_TOKENS, a fork of the session names at most 8 facts that the files do not
+ * main loop's context reaches the lower of the host's threshold and its own threshold (OMC_JEV_COMPACT_AT_PERCENT, when set) less MEMORY_FLUSH_SOFT_TOKENS, a fork of the session names at most 8 facts that the files do not
  * hold. The answer, masked and cut to 1 200 bytes with its header, goes to <state dir>/memory-flush/<session>.md, and SessionStart after the
  * compaction adds it as one block (scripts/lib/memory-flush-restore.mjs). `shadow` writes only a record. A failed request writes no file, and so
  * does an answer that lands after a compaction started.
@@ -9036,7 +9036,7 @@ async function compact($, e, next) {
 }
 
 // The facts before a compaction (OMC_MEMORY_FLUSH=active|shadow): once per compaction cycle, when the context of the main loop reaches the
-// threshold of the host less MEMORY_FLUSH_SOFT_TOKENS, the model names the facts of the session that the files do not hold, and the answer is
+// lower of the host's threshold and the own one less MEMORY_FLUSH_SOFT_TOKENS, the model names the facts of the session that the files do not hold, and the answer is
 // written for the SessionStart after the compaction (scripts/lib/memory-flush-restore.mjs). `shadow` writes only the record. The cycle is marked
 // before the request, so a failed request does not ask again in the same cycle. Runs in the background and never rejects.
 async function memoryFlush($, cfg) {
@@ -9050,13 +9050,20 @@ async function memoryFlush($, cfg) {
     if (!Number.isFinite(tokens) || tokens <= 0 || !cfg.memoryDir) return;
     const detail = await $.session.usage({ breakdown: 'summary' });
     const win = await resolveWindow($, cfg, detail, usage);
-    if (!win || !memoryFlushDue(tokens, win.threshold)) return;
+    if (!win) return;
+    // The own threshold (OMC_JEV_COMPACT_AT_PERCENT, point active) compacts from atPercent of the window: the facts are due at the lower of the two,
+    // so they are saved before whichever compacts first.
+    const ownLimit = cfg.mode === 'active' && cfg.atPercent !== undefined ? (cfg.atPercent * win.window) / 100 : Infinity;
+    if (!memoryFlushDue(tokens, Math.min(win.threshold, ownLimit))) return;
     session.memoryFlushed = true;
     let sessionId;
     try { sessionId = await $.session.id(); } catch { sessionId = undefined; }
     if (typeof sessionId !== 'string' || sessionId === '') return;
     const record = { ts: isoNow(), point: POINT, event: 'memory_flush', session_id: sessionId, agent_id: null, tokens, threshold: win.threshold };
     if (cfg.memoryFlush === 'shadow') { await writeRecord($, cfg, { ...record, result: 'shadow' }); return; }
+    // The file of the previous cycle must not come back as the current facts: in active it is emptied before the request (an empty file reads as none).
+    // A failed write does not stop the request.
+    try { await $.fs.write(`${cfg.memoryDir}/${memoryFlushFileName(sessionId)}`, ''); } catch { /* the request goes on */ }
     const got = await withDeadline($, Promise.resolve().then(() => $.model.fork({ prompt: memoryFlushPrompt() })), MEMORY_FLUSH_MS);
     const reply = got.value;
     if (reply?.isAnswered !== true) {
@@ -9121,6 +9128,9 @@ async function ownThreshold($, e, next) {
     }
     const window = session.compactWindow;
     if (!Number.isFinite(window) || window <= 0 || tokens * 100 < cfg.atPercent * window) return result;
+    // The facts of this cycle are still being requested (memoryFlush): the compaction waits for them, since a compaction that starts first leaves the answer
+    // without a file. The turn is not held; the next turn asks again once the request has settled.
+    if (cfg.memoryFlush === 'active' && session.memoryFlushRun) return result;
     // After a compaction the context has to grow by OWN_MIN_GAIN of the window first, counted from the
     // lowest usage since it and at most from the threshold: a compaction that ends above the threshold
     // would else be asked for again as soon as the turn gap allows (right away after /compact or the

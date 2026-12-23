@@ -52,9 +52,9 @@ export const TOOL_CATEGORIES = {
   SANDBOX_RUN: 'sandbox-run',
   EFFECT: 'effect',
   ARTIFACT: 'artifact',
-  MEM: 'mem',
   CUSTOM: 'custom',
   DOCUMENT: 'document',
+  MEM: 'mem',
   REVIEW: 'review',
   SECRETS: 'secrets',
 } as const;

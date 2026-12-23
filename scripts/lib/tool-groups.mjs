@@ -54,9 +54,9 @@ const DISABLE_TOOLS_GROUP_MAP = {
   'sandbox-run': 'sandbox-run',
   'effect': 'effect',
   'artifact': 'artifact',
-  'mem': 'mem',
   'custom': 'custom',
   'document': 'document',
+  'mem': 'mem',
   'secrets': 'secrets',
 };
 
@@ -86,9 +86,9 @@ const OPT_IN_GROUPS = [
   'sandbox-run',
   'effect',
   'artifact',
-  'mem',
   'custom',
   'document',
+  'mem',
   'review',
   'secrets',
 ];
