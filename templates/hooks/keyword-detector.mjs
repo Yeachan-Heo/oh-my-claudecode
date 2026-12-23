@@ -1917,6 +1917,11 @@ async function main() {
       )));
       return;
     }
+    // An off autopilot starts no named workflow, as the plugin keyword detector does.
+    if (workflowInvocation.kind === 'valid' && keywordSkillDenied('autopilot', directory)) {
+      console.log(JSON.stringify({ continue: true, suppressOutput: true }));
+      return;
+    }
     if (workflowInvocation.kind === 'valid') {
       try {
         if (!isWorkflowRuntimeSupported()) throw new Error('named autopilot workflow profiles require Linux with flock');

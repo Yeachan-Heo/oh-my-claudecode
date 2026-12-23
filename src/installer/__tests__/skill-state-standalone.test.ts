@@ -1,45 +1,40 @@
-import { copyFileSync, cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { spawnSync } from 'node:child_process';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { skillStatesCommand } from '../../cli/commands/skill-states.js';
-import { HOOKS_SETTINGS_CONFIG_NODE } from '../hooks.js';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-const REPO = process.cwd();
-const TEMPLATES = join(REPO, 'templates', 'hooks');
-const LIB = join(REPO, 'scripts', 'lib');
-const SAVED_ENV = {
-  CLAUDE_CONFIG_DIR: process.env.CLAUDE_CONFIG_DIR,
-  CLAUDE_PLUGIN_ROOT: process.env.CLAUDE_PLUGIN_ROOT,
-  OMC_SKILL_STATES: process.env.OMC_SKILL_STATES,
-};
+type Installer = typeof import('../index.js');
+type SkillStates = typeof import('../../cli/commands/skill-states.js');
 
 let tmp: string;
 let project: string;
+let claudeDir: string;
 let hooksDir: string;
+let skillStatesCommand: SkillStates['skillStatesCommand'];
 
-beforeEach(() => {
+beforeEach(async () => {
   tmp = mkdtempSync(join(tmpdir(), 'omc-skill-standalone-'));
   project = join(tmp, 'project');
-  hooksDir = join(tmp, 'hooks');
+  claudeDir = join(tmp, 'claude');
+  hooksDir = join(claudeDir, 'hooks');
   mkdirSync(project, { recursive: true });
-  // Mirror the standalone payload: entrypoints in hooks/, shared helpers in hooks/lib/.
-  mkdirSync(join(hooksDir, 'lib'), { recursive: true });
-  for (const name of ['pre-tool-use.mjs', 'keyword-detector.mjs', 'skill-state-expansion.mjs']) {
-    copyFileSync(join(TEMPLATES, name), join(hooksDir, name));
-  }
-  cpSync(LIB, join(hooksDir, 'lib'), { recursive: true });
-  process.env.CLAUDE_CONFIG_DIR = join(tmp, 'claude');
-  process.env.CLAUDE_PLUGIN_ROOT = REPO;
-  process.env.OMC_SKILL_STATES = '1';
+  // Install into a temporary config dir the way a user without the plugin does; the hooks then read skills from its skills/.
+  vi.resetModules();
+  vi.stubEnv('CLAUDE_CONFIG_DIR', claudeDir);
+  vi.stubEnv('CLAUDE_PLUGIN_ROOT', undefined);
+  vi.stubEnv('HOME', tmp);
+  vi.stubEnv('USERPROFILE', tmp);
+  vi.stubEnv('OMC_HOME', join(tmp, '.omc'));
+  vi.stubEnv('OMC_SKILL_STATES', '1');
+  const installer: Installer = await import('../index.js');
+  const result = installer.install({ skipClaudeCheck: true, skipHud: true });
+  expect(result.success).toBe(true);
+  ({ skillStatesCommand } = await import('../../cli/commands/skill-states.js'));
 });
 
 afterEach(() => {
-  for (const [key, value] of Object.entries(SAVED_ENV)) {
-    if (value === undefined) delete process.env[key];
-    else process.env[key] = value;
-  }
+  vi.unstubAllEnvs();
   rmSync(tmp, { recursive: true, force: true });
 });
 
@@ -53,17 +48,15 @@ function runHook(script: string, payload: Record<string, unknown>): string {
 }
 
 describe('standalone install without the plugin: skill states', () => {
-  it('wires UserPromptExpansion to the expansion hook in the settings config', () => {
-    const commands = HOOKS_SETTINGS_CONFIG_NODE.hooks.UserPromptExpansion.flatMap((group) =>
+  it('installs the expansion hook, its gate library, and the UserPromptExpansion wiring', () => {
+    const settings = JSON.parse(readFileSync(join(claudeDir, 'settings.json'), 'utf8'));
+    const commands = settings.hooks.UserPromptExpansion.flatMap((group: { hooks: { command: string }[] }) =>
       group.hooks.map((hook) => hook.command),
     );
     expect(commands).toEqual([expect.stringContaining('skill-state-expansion.mjs')]);
-  });
-
-  it('lists the expansion template and the gate library in the standalone payload', () => {
-    const installer = readFileSync(join(REPO, 'src', 'installer', 'index.ts'), 'utf8');
-    expect(installer).toContain("'skill-state-expansion.mjs',\n] as const;");
-    expect(installer).toContain("'skill-state-gates.mjs',\n  'skill-states.mjs',");
+    expect(existsSync(join(hooksDir, 'skill-state-expansion.mjs'))).toBe(true);
+    expect(existsSync(join(hooksDir, 'lib', 'skill-state-gates.mjs'))).toBe(true);
+    expect(existsSync(join(hooksDir, 'lib', 'skill-states.mjs'))).toBe(true);
   });
 
   it('blocks a disabled skill on the typed command and the Skill tool paths', async () => {
@@ -86,6 +79,18 @@ describe('standalone install without the plugin: skill states', () => {
     ).toContain('"permissionDecision":"deny"');
   });
 
+  it('suggests a Skill call for an enabled skill named as a Task type, and none once it is disabled', async () => {
+    const payload = {
+      hook_event_name: 'PreToolUse',
+      tool_name: 'Task',
+      tool_input: { subagent_type: 'oh-my-claudecode:tdd' },
+    };
+    expect(runHook('pre-tool-use.mjs', payload)).toContain('Skill(skill=');
+
+    await skillStatesCommand(['disable', 'tdd'], { cwd: project });
+    expect(runHook('pre-tool-use.mjs', payload)).not.toContain('Skill(skill=');
+  });
+
   it('keeps a disabled skill out of keyword routing and routes it while on', async () => {
     const enabled = runHook('keyword-detector.mjs', { hook_event_name: 'UserPromptSubmit', prompt: 'ralph' });
     expect(enabled).toContain('ralph');
@@ -93,6 +98,15 @@ describe('standalone install without the plugin: skill states', () => {
     await skillStatesCommand(['disable', 'ralph'], { cwd: project });
     const disabled = runHook('keyword-detector.mjs', { hook_event_name: 'UserPromptSubmit', prompt: 'ralph' });
     expect(disabled).not.toContain('oh-my-claudecode:ralph');
+  });
+
+  it('starts no named autopilot workflow while autopilot is off', async () => {
+    const prompt = '/autopilot --workflow missing-flow build the thing';
+    await skillStatesCommand(['disable', 'autopilot'], { cwd: project });
+
+    const out = runHook('keyword-detector.mjs', { hook_event_name: 'UserPromptSubmit', prompt });
+    expect(out).toContain('"suppressOutput":true');
+    expect(out).not.toContain('AUTOPILOT WORKFLOW ERROR');
   });
 
   it('allows the skill again once it is enabled for the project', async () => {

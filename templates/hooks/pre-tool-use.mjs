@@ -316,6 +316,15 @@ function buildCanonicalSkillRegistry() {
   return registry;
 }
 
+/**
+ * Opt-in skill states: a skill that is off for this user or project is not suggested as a Skill call.
+ * Returns the skill, or null when it is off.
+ */
+function resolvableSkill(primary, directory) {
+  const denied = skillStateDenialForName(`oh-my-claudecode:${primary}`, { cwd: directory, skillsDirs: getPluginSkillsDirs() });
+  return denied ? null : { primary };
+}
+
 /** Resolve a Task/Agent identifier to a bundled skill's canonical primary. */
 function resolveBundledSkill(subagentType, directory) {
   const { name, namespaced } = splitAgentNamespace(subagentType);
@@ -324,7 +333,7 @@ function resolveBundledSkill(subagentType, directory) {
   if (agentDefinitionExists(foldedName, directory, namespaced)) return null;
 
   const canonicalPrimary = buildCanonicalSkillRegistry().get(foldedName);
-  if (canonicalPrimary) return { primary: canonicalPrimary };
+  if (canonicalPrimary) return resolvableSkill(canonicalPrimary, directory);
   if (!namespaced) return null;
   if (!isSkillVisibleToUser(foldedName)) return null;
 
@@ -338,7 +347,7 @@ function resolveBundledSkill(subagentType, directory) {
       } catch {
         // Keep the directory name when the file cannot be parsed.
       }
-      return { primary: toSafeSkillName(primary) };
+      return resolvableSkill(toSafeSkillName(primary), directory);
     }
   }
   return null;
