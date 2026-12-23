@@ -6,7 +6,7 @@
 
 import type { PolicyDocument } from './schema.js';
 import type { PolicyFinding } from './types.js';
-import { RULE_PATHS, readPath } from './vocabulary.js';
+import { allowListCovers, RULE_PATHS, readPath } from './vocabulary.js';
 
 export const CONFORMANCE_WEAKER = 'policy/policy-conformance-weaker';
 export const CONFORMANCE_MISSING = 'policy/policy-conformance-missing';
@@ -46,7 +46,7 @@ export function comparePolicies(base: PolicyDocument, file: PolicyDocument): Pol
       findings.push(finding(CONFORMANCE_WEAKER, path, `${path} is empty, which allows every entry, but the base policy restricts it`));
       continue;
     }
-    const extra = fileList.filter((entry) => !baseList.includes(entry));
+    const extra = fileList.filter((entry) => !allowListCovers(path, baseList, entry));
     if (extra.length > 0) {
       findings.push(finding(CONFORMANCE_WEAKER, path, `${path} adds ${extra.map((entry) => `"${entry}"`).join(', ')}, which the base policy does not allow`));
     }

@@ -18,18 +18,18 @@ import { defaultOmcState, type OmcStateSource, type ReplyState } from './omc-sta
 import type { PolicyDocument } from './schema.js';
 import { effectiveDocument } from './scopes.js';
 import type { PolicyFinding } from './types.js';
-import { CANONICAL_TEAM_ROLES, type ReplyPlatform, type WorkerProfile } from './vocabulary.js';
+import { allowListCovers, CANONICAL_TEAM_ROLES, PROFILE_LIST_PATH, type ReplyPlatform, type WorkerProfile } from './vocabulary.js';
 
 export interface CheckOptions {
   /** The effective OMC security configuration; read only when the policy requires an OMC switch. */
   security: () => SecurityConfig;
   /** The OMC state that the team and ingress rules read; the repository's configuration by default, read only when a rule names it. */
   omc?: OmcStateSource;
-  /** The team role that is checked: its worker profile and provider only. Without a role, the configured roles' providers; with OMC_POLICY_ALL_ROLES=1, every canonical role's worker profile and provider. */
+  /** The team role that is checked: its scopes, worker profile and provider. Without a role, every canonical team role except the orchestrator, which is pinned to claude. */
   role?: string;
 }
 
-type CheckContext = CheckOptions & { evidence: PolicyEvidence; omc: OmcStateSource; allRoles: boolean };
+type CheckContext = CheckOptions & { evidence: PolicyEvidence; omc: OmcStateSource };
 
 /** The label of the managed settings sources in the evidence (evidence.ts). */
 const MANAGED_SETTINGS_LABEL = 'settings.managed';
@@ -328,44 +328,33 @@ function securityRules(ctx: CheckContext, flags: string[]): PolicyFinding[] {
 
 type RoleRouting = NonNullable<NonNullable<PolicyDocument['team']>['roleRouting']>;
 
-/** The provider of each role the policy checks: the role's entry, or claude where the role has none (the default). */
-function roleRoutingRules(ctx: CheckContext, section: RoleRouting, routing: Record<string, string>): PolicyFinding[] {
-  // With OMC_POLICY_ALL_ROLES=1 and no role, every canonical role is checked, so a role without an entry is checked on its default provider too.
-  const roles = ctx.role !== undefined ? [ctx.role]
-    : ctx.allRoles ? [...new Set([...CANONICAL_TEAM_ROLES, ...Object.keys(routing)])]
-    : Object.keys(routing);
+/** The provider rules of one checked role, on the provider that the runtime routes it to (see omc-state.ts roleRouting). */
+function roleRoutingRules(role: string, section: RoleRouting, routing: Record<string, string>): PolicyFinding[] {
+  const provider = routing[role];
+  const ocPath = `team.roleRouting.${role}.provider`;
   const findings: PolicyFinding[] = [];
-  for (const role of roles) {
-    const provider = routing[role] ?? 'claude';
-    const ocPath = `team.roleRouting.${role}.provider`;
-    if (section.allowProviders !== undefined && !section.allowProviders.includes(provider)) {
-      findings.push(finding(
-        'policy/team-role-provider-disallowed',
-        ocPath,
-        `the ${role} role routes to "${provider}", which the policy does not allow`,
-        `Route the ${role} role to one of: ${section.allowProviders.join(', ')}`,
-      ));
-    }
-    if (section.denyProviders?.includes(provider)) {
-      findings.push(finding(
-        'policy/team-role-provider-denied',
-        ocPath,
-        `the ${role} role routes to "${provider}", which the policy denies`,
-        `Route the ${role} role to a provider that the policy does not deny`,
-      ));
-    }
+  if (section.allowProviders !== undefined && !section.allowProviders.includes(provider)) {
+    findings.push(finding(
+      'policy/team-role-provider-disallowed',
+      ocPath,
+      `the ${role} role routes to "${provider}", which the policy does not allow`,
+      `Route the ${role} role to one of: ${section.allowProviders.join(', ')}`,
+    ));
+  }
+  if (section.denyProviders?.includes(provider)) {
+    findings.push(finding(
+      'policy/team-role-provider-denied',
+      ocPath,
+      `the ${role} role routes to "${provider}", which the policy denies`,
+      `Route the ${role} role to a provider that the policy does not deny`,
+    ));
   }
   return findings;
 }
 
-/** The read profile is stricter than guarded (read tools only, no edits), so an allow-list that names guarded allows it too. */
-function profileAllowed(allowed: string[], profile: WorkerProfile): boolean {
-  return allowed.includes(profile) || (profile === 'read' && allowed.includes('guarded'));
-}
-
 /** The permission profile of a checked role's team worker, when the policy names the profiles it may run. */
 function workerProfileRules(allowed: string[], role: string, profile: WorkerProfile): PolicyFinding[] {
-  if (profileAllowed(allowed, profile)) return [];
+  if (allowListCovers(PROFILE_LIST_PATH, allowed, profile)) return [];
   return [finding(
     'policy/team-worker-profile-disallowed',
     'team.workers.allowPermissionProfiles',
@@ -378,7 +367,7 @@ function openReply(platform: ReplyPlatform, ocPath: string): PolicyFinding {
   return finding(
     'policy/ingress-reply-open',
     ocPath,
-    `reply platform "${platform}" has no authorized user, so anyone who can post in it can send a reply`,
+    `reply platform "${platform}" is enabled with no authorized user, so OMC ignores every reply on it`,
     `Add an authorized user id for ${platform} to the OMC reply configuration`,
   );
 }
@@ -418,9 +407,7 @@ function ingressRules(reply: NonNullable<NonNullable<PolicyDocument['ingress']>[
 
 /** Every rule the policy names, run against the evidence. Findings are sorted by check id, then by path. */
 export function checkPolicy(policy: PolicyDocument, evidence: PolicyEvidence, options: CheckOptions): PolicyFinding[] {
-  // A plain check (no role) reads every canonical role only under OMC_POLICY_ALL_ROLES=1; by default it reads the configured roles.
-  const allRoles = options.role === undefined && process.env.OMC_POLICY_ALL_ROLES === '1';
-  const ctx: CheckContext = { evidence, security: options.security, omc: options.omc ?? defaultOmcState(evidence.cwd), role: options.role, allRoles };
+  const ctx: CheckContext = { evidence, security: options.security, omc: options.omc ?? defaultOmcState(evidence.cwd) };
   // The global rules, with the scopes of the checked role merged in (the global rules alone without a role).
   const doc = effectiveDocument(policy, options.role === undefined ? undefined : { role: options.role });
   const findings: PolicyFinding[] = [];
@@ -433,15 +420,21 @@ export function checkPolicy(policy: PolicyDocument, evidence: PolicyEvidence, op
   if (doc.omc?.requireSecurity && doc.omc.requireSecurity.length > 0) {
     findings.push(...securityRules(ctx, doc.omc.requireSecurity));
   }
-  const roleRouting = doc.team?.roleRouting;
-  if (roleRouting) {
-    findings.push(...withEvidence('team.roleRouting', () => ctx.omc.roleRouting(), (routing) => roleRoutingRules(ctx, roleRouting, routing)));
+  // Team rules depend on the role: each checked role is judged on the scopes that select it. The orchestrator is not checked,
+  // since it is pinned to claude and takes no worker profile. Without a role, every other canonical role is checked.
+  const roles: readonly string[] = options.role === undefined ? CANONICAL_TEAM_ROLES : [options.role];
+  const checkedRoles = roles.filter((role) => role !== 'orchestrator');
+  const routed = checkedRoles.flatMap((role) => {
+    const roleRouting = effectiveDocument(policy, { role }).team?.roleRouting;
+    return roleRouting === undefined ? [] : [{ role, roleRouting }];
+  });
+  if (routed.length > 0) {
+    findings.push(...withEvidence('team.roleRouting', () => ctx.omc.roleRouting(), (routing) =>
+      routed.flatMap(({ role, roleRouting }) => roleRoutingRules(role, roleRouting, routing))));
   }
-  // The worker profile depends on the role: a checked role is checked alone. Without one, the rule runs for every canonical
-  // role only under OMC_POLICY_ALL_ROLES=1, each under the profiles that its own scopes allow (the global ones included).
-  const workerRoles: readonly string[] = options.role !== undefined ? [options.role] : allRoles ? CANONICAL_TEAM_ROLES : [];
+  // An unreadable state is the same for every role, so one unobservable finding stands for all of them.
   let workersUnreadable = false;
-  for (const role of workerRoles) {
+  for (const role of checkedRoles) {
     const allowedProfiles = effectiveDocument(policy, { role }).team?.workers?.allowPermissionProfiles;
     if (allowedProfiles === undefined || workersUnreadable) continue;
     const found = withEvidence('team.workers', () => ctx.omc.workerProfile(role), (profile) => workerProfileRules(allowedProfiles, role, profile));

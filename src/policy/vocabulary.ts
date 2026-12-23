@@ -44,6 +44,15 @@ export const RULE_PATHS = {
   ],
 } as const;
 
+/** The allow-list path of the worker permission profiles: read is stricter than guarded, so a list that names guarded allows read too. */
+export const PROFILE_LIST_PATH = 'team.workers.allowPermissionProfiles';
+
+/** Whether an allow-list at `path` allows `entry`: a profile list allows read through guarded, every other list only by equality. */
+export function allowListCovers(path: string, list: readonly string[], entry: string): boolean {
+  if (path === PROFILE_LIST_PATH && entry === 'read') return list.includes('read') || list.includes('guarded');
+  return list.includes(entry);
+}
+
 /** The value at a dotted path, or undefined. */
 export function readPath(data: object, path: string): unknown {
   let node: unknown = data;
