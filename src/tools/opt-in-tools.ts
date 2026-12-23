@@ -50,7 +50,7 @@ const GROUP_INSTRUCTIONS: Record<string, string> = {
   [TOOL_CATEGORIES.MERMAID]: 'mermaid: render_mermaid diagrams.',
   [TOOL_CATEGORIES.ARCHIVE]: 'archive: archive_read reads zips.',
   [TOOL_CATEGORIES.CONFLICT]: 'conflict: conflict_list/_resolve.',
-  [TOOL_CATEGORIES.GITHUB]: 'github: github_view: issues, PRs, diffs.',
+  [TOOL_CATEGORIES.GITHUB]: 'github: github_view: PRs, issues.',
   [TOOL_CATEGORIES.TELEGRAM]: 'telegram: telegram_send_file.',
   [TOOL_CATEGORIES.CODEGRAPH]: 'codegraph: codegraph queries code.',
   [TOOL_CATEGORIES.HINDSIGHT]: 'hindsight: hindsight_recall/_retain/_reflect.',
@@ -61,11 +61,11 @@ const GROUP_INSTRUCTIONS: Record<string, string> = {
   [TOOL_CATEGORIES.PATH]: 'path: oc_path edits JSON/YAML/MD.',
   [TOOL_CATEGORIES.GEOIP]: 'geoip: ip_lookup, local DB.',
   [TOOL_CATEGORIES.SSH_FILES]: 'ssh-files: ssh_read/write/edit/search.',
-  [TOOL_CATEGORIES.GITLAB]: 'gitlab: gitlab_view: MRs, issues, CI.',
+  [TOOL_CATEGORIES.GITLAB]: 'gitlab: gitlab_view: MRs, CI.',
   [TOOL_CATEGORIES.ACP]: 'acp: acp_run runs an agent.',
   [TOOL_CATEGORIES.BINARY]: 'binary: binary_open runs Ghidra.',
   [TOOL_CATEGORIES.ARTIFACT]: 'artifact: artifact_publish/_list/_delete.',
-  [TOOL_CATEGORIES.SANDBOX]: 'sandbox: snapshot/fork/destroy worktrees.',
+  [TOOL_CATEGORIES.SANDBOX]: 'sandbox: fork worktrees.',
   [TOOL_CATEGORIES.EFFECT]: 'effect: effect_commit.',
   [TOOL_CATEGORIES.CUSTOM]: 'custom: user tools.',
   [TOOL_CATEGORIES.DOCUMENT]: 'document: document_read: docx/xlsx/pptx.',
@@ -74,7 +74,7 @@ const GROUP_INSTRUCTIONS: Record<string, string> = {
   [TOOL_CATEGORIES.MEMORY_DIRECTIVES]: 'memory-directives: project_memory_remove_directive.',
   [TOOL_CATEGORIES.PATCH]: 'patch: apply_patch, _undo.',
   [TOOL_CATEGORIES.ENCODING]: 'encoding: text_read/text_edit.',
-  [TOOL_CATEGORIES.X]: 'x: x_read reads X posts.',
+  [TOOL_CATEGORIES.X]: 'x: x_read: X posts.',
 };
 
 /**
