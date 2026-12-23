@@ -1218,6 +1218,26 @@ describe('T8 code after a label quote stays, and a masked value runs to its clos
     expect((await pageTexts(calls)).join('\n')).not.toContain('Zmyslone');
   });
 
+  const oddQuoteCases: Array<[string, string]> = [
+    ["the users' credential: 'correct horse battery'", 'horse battery'],
+    ["x = N'abc', token = 'fakeline one\nZmyslone88'", 'Zmyslone88'],
+    ['dir = "C:\\\\", token = "line one\nZmyslone88"', 'Zmyslone88'],
+  ];
+
+  it.each(oddQuoteCases)('masks the value after a label when an odd number of quotes stands earlier on its line: %j', async (text, secret) => {
+    const { fetchFn, calls } = cloudflareFake({ projectStatus: 200 });
+    const result = await publishSession({
+      projectRoot: root,
+      sessionId: 'abc',
+      targets: [textTarget([text])],
+      confirm: true,
+      env: CLOUD_ENV,
+      fetchFn,
+    });
+    expect(result.exitCode).toBe(0);
+    expect((await pageTexts(calls)).join('\n')).not.toContain(secret);
+  });
+
   const stringPrefixCases: Array<[string, string]> = [
     ["iv = b'abc'; credential = 'correct horse battery'", 'horse battery'],
     ["iv = b'abc', token = 'fakeline one\nZmyslone88'", 'Zmyslone88'],

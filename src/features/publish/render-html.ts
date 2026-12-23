@@ -78,6 +78,8 @@ const SECRET_LABEL_QUOTE =
   /(?:(?:key|token|secret|password|passwd|passphrase|pwd|pass|credentials?)["']?[ \t]*[:=]|--(?:password|passwd|passphrase|token|secret|pwd|pass)[ \t]+)[ \t]*(?<quote>["'])/gi;
 /** The most characters of a quoted value that are masked. A value that does not close within the limit is masked to the end of the text. */
 const QUOTED_SECRET_LIMIT = 2000;
+/** What may stand after a closing quote: a closing bracket, a comma, a semicolon, a plus or a white space. */
+const AFTER_CLOSING_QUOTE = /[)\]},;+\s]/;
 
 /** The most passes of the assigned-value and token rules over one text: a pass can expose a value that the next one masks. */
 const MASK_PASSES = 8;
@@ -96,27 +98,34 @@ const isApostrophe = (text: string, at: number): boolean =>
  */
 function maskQuotedSecrets(text: string): string {
   const spans: Array<[number, number]> = [];
-  // The quotes before `read` on its line, by kind, not escaped and not apostrophes between letters (a quote after a string prefix is one). The matches do not overlap, so
-  // the text is read once, forwards, and a value opens when an even number of its kind stands before it on its line.
+  // The quotes before `read` on its line, by kind, not escaped (an odd number of backslashes stands before them) and not apostrophes
+  // between letters (a quote after a string prefix is one). The matches do not overlap, so the text is read once, forwards.
   let doubles = 0;
   let singles = 0;
+  let slashes = 0;
   let read = 0;
   for (const match of text.matchAll(SECRET_LABEL_QUOTE)) {
     const start = (match.index ?? 0) + match[0].length;
     const quote = match.groups?.quote ?? '"';
     for (; read < start - 1; read++) {
       const char = text[read];
+      const escaped = slashes % 2 === 1;
       if (char === '\n') {
         doubles = 0;
         singles = 0;
-      } else if (char === '"' && text[read - 1] !== '\\') {
+      } else if (char === '"' && !escaped) {
         doubles++;
-      } else if (char === "'" && text[read - 1] !== '\\' && !isApostrophe(text, read)) {
+      } else if (char === "'" && !escaped && !isApostrophe(text, read)) {
         singles++;
       }
+      slashes = char === '\\' ? slashes + 1 : 0;
     }
+    // A quote opens a value when an even number of its kind stands before it on its line. An odd number makes it a closing quote, as in
+    // `input("API key: ")`, when a character that may follow a closing quote stands after it, or the text ends; otherwise it still opens.
+    const after = text[start];
+    const closes = (quote === "'" ? singles : doubles) % 2 !== 0 && (after === undefined || AFTER_CLOSING_QUOTE.test(after));
     // A flag value opens whatever stands before it on its line: a quote in the prose of the same line does not change that.
-    if (!match[0].startsWith('--') && (quote === "'" ? singles : doubles) % 2 !== 0) continue;
+    if (!match[0].startsWith('--') && closes) continue;
     let end = start;
     while (end < text.length && text[end] !== quote) {
       if (end - start >= QUOTED_SECRET_LIMIT) {
