@@ -1631,7 +1631,29 @@ describe.skipIf(process.platform === 'win32')('wire translation (OpenAI-compatib
       { answer: `> \`\`\`\n> ${SHIM_CALL}\n> \`\`\``, content: text(`> \`\`\`\n> ${SHIM_CALL}\n> \`\`\``), stop: 'end_turn' },
       { answer: `- \`\`\`\n  x\n  \`\`\`\n${SHIM_CALL}`, content: [...text('- ```\n  x\n  ```'), readUse], stop: 'tool_use' },
       { answer: `\`\`\`npm test\`\`\` runs the tests.\n${SHIM_CALL}`, content: [...text('```npm test``` runs the tests.'), readUse], stop: 'tool_use' },
+      { answer: `1. Format:\n\n    ~~~\n    ${SHIM_CALL}\n    ~~~`, content: text(`1. Format:\n\n    ~~~\n    ${SHIM_CALL}\n    ~~~`), stop: 'end_turn' },
+      { answer: `10. Format:\n\n     ~~~\n     ${SHIM_CALL}\n  ~~~`, content: text(`10. Format:\n\n     ~~~\n     ${SHIM_CALL}\n  ~~~`), stop: 'end_turn' },
+      { answer: `1. Format:\n\n    ~~~\n    x\n    ~~~\n${SHIM_CALL}`, content: [...text('1. Format:\n\n    ~~~\n    x\n    ~~~'), readUse], stop: 'tool_use' },
+      { answer: `> \`\`\`\n> x\n${SHIM_CALL}`, content: [...text('> ```\n> x'), readUse], stop: 'tool_use' },
+      { answer: `\`\`\`\n${SHIM_CALL}`, content: text(`\`\`\`\n${SHIM_CALL}`), stop: 'end_turn' },
       { answer: twoTicks, content: [expect.objectContaining({ type: 'tool_use', name: 'Bash', input: { command: 'echo a`b' } }), expect.objectContaining({ type: 'tool_use', name: 'Read', input: { file_path: '/c`d' } })], stop: 'tool_use' },
+      { answer: `\`\`\`\n    \`\`\`\n${SHIM_CALL}\n    \`\`\`\n\`\`\``, content: text(`\`\`\`\n    \`\`\`\n${SHIM_CALL}\n    \`\`\`\n\`\`\``), stop: 'end_turn' },
+      { answer: `Type:\n\n    \`\`\`\n\nExample:\n\`\`\`\n${SHIM_CALL}\n\`\`\``, content: text(`Type:\n\n    \`\`\`\n\nExample:\n\`\`\`\n${SHIM_CALL}\n\`\`\``), stop: 'end_turn' },
+      { answer: `Type:\n\n    \`\`\`\n\nReading now.\n${SHIM_CALL}`, content: [...text('Type:\n\n    ```\n\nReading now.'), readUse], stop: 'tool_use' },
+      { answer: `- \`\`\`\n  code\n\nExample:\n\`\`\`\n${SHIM_CALL}\n\`\`\``, content: text(`- \`\`\`\n  code\n\nExample:\n\`\`\`\n${SHIM_CALL}\n\`\`\``), stop: 'end_turn' },
+      { answer: `- a\n  - b\n    - \`\`\`\n      ls\n      \`\`\`\n\n${SHIM_CALL}`, content: [...text('- a\n  - b\n    - ```\n      ls\n      ```'), readUse], stop: 'tool_use' },
+      { answer: `- a\n  - b\n    - \`\`\`\n      ls\n      \`\`\`\n\n\`\`\`\n${SHIM_CALL}\n\`\`\``, content: text(`- a\n  - b\n    - \`\`\`\n      ls\n      \`\`\`\n\n\`\`\`\n${SHIM_CALL}\n\`\`\``), stop: 'end_turn' },
+      { answer: `- Example:\n\n\t~~~\n\t${SHIM_CALL}\n\t~~~`, content: text(`- Example:\n\n\t~~~\n\t${SHIM_CALL}\n\t~~~`), stop: 'end_turn' },
+      { answer: `- Example:\n\n\t\`\`\`\n\n\t${SHIM_CALL}\n\t\`\`\``, content: text(`- Example:\n\n\t\`\`\`\n\n\t${SHIM_CALL}\n\t\`\`\``), stop: 'end_turn' },
+      { answer: `1.\tExample:\n\n\t~~~\n\t${SHIM_CALL}\n\t~~~`, content: text(`1.\tExample:\n\n\t~~~\n\t${SHIM_CALL}\n\t~~~`), stop: 'end_turn' },
+      { answer: `-\t~~~\n\t${SHIM_CALL}\n\t~~~`, content: text(`-\t~~~\n\t${SHIM_CALL}\n\t~~~`), stop: 'end_turn' },
+      { answer: `>\t~~~\n>\t${SHIM_CALL}\n>\t~~~`, content: text(`>\t~~~\n>\t${SHIM_CALL}\n>\t~~~`), stop: 'end_turn' },
+      { answer: `- a\n\n  ~~~\n  x\n\t~~~\n\n  ${SHIM_CALL}`, content: [...text('- a\n\n  ~~~\n  x\n\t~~~'), readUse], stop: 'tool_use' },
+      { answer: `1. Example:\n   \`\`\`\n${SHIM_CALL}\n   \`\`\``, content: text(`1. Example:\n   \`\`\`\n${SHIM_CALL}\n   \`\`\``), stop: 'end_turn' },
+      { answer: `- Format:\n  ~~~\n${SHIM_CALL}\n  ~~~`, content: text(`- Format:\n  ~~~\n${SHIM_CALL}\n  ~~~`), stop: 'end_turn' },
+      { answer: `- a\n## Format\n  ~~~\n${SHIM_CALL}\n  ~~~`, content: text(`- a\n## Format\n  ~~~\n${SHIM_CALL}\n  ~~~`), stop: 'end_turn' },
+      { answer: `- a\n---\n  ~~~\n${SHIM_CALL}\n  ~~~`, content: text(`- a\n---\n  ~~~\n${SHIM_CALL}\n  ~~~`), stop: 'end_turn' },
+      { answer: `- a\n  \`\`\`\n\n${SHIM_CALL}`, content: text(`- a\n  \`\`\`\n\n${SHIM_CALL}`), stop: 'end_turn' },
     ];
     const fake = await fakeProvider((rec, res, n) => json(res, 200, {
       id: `chatcmpl-q${n}`,
@@ -1648,6 +1670,49 @@ describe.skipIf(process.platform === 'win32')('wire translation (OpenAI-compatib
         expect(reply.json().stop_reason, answer).toBe(stop);
       }
       expect(JSON.parse(fake.requests[0].body).messages[0].content).toContain('A call inside a fenced code block or inside backticks is only an example');
+    } finally {
+      await c.stop();
+    }
+  });
+
+  it('tool shim: 50 000 code spans in one paragraph are paired in one pass, and the call after them is read in time', async () => {
+    const readUse = expect.objectContaining({ type: 'tool_use', name: 'Read', input: { file_path: '/a' } });
+    const prose = '`a` '.repeat(50000).trim();
+    const fake = await fakeProvider((rec, res) => json(res, 200, {
+      id: 'chatcmpl-spans',
+      choices: [{ message: { role: 'assistant', content: `${prose} ${SHIM_CALL}` }, finish_reason: 'stop' }],
+      usage: { prompt_tokens: 1, completion_tokens: 1 },
+    }));
+    const c = newCase('shim-spans', { models: SHIM_MODELS });
+    c.env.OMC_PROVIDER_TOOL_SHIM = '1';
+    const port = await startProxy(c, fake.url);
+    try {
+      const started = Date.now();
+      const reply = await post(port, '/v1/messages', shimUser);
+      expect(Date.now() - started).toBeLessThan(1000);
+      expect(reply.json().content).toEqual([{ type: 'text', text: prose }, readUse]);
+      expect(reply.json().stop_reason).toBe('tool_use');
+    } finally {
+      await c.stop();
+    }
+  });
+
+  it('tool shim: containers nested deeper than 32 are text, so 5000 list markers and 20 000 blank lines are read in time', async () => {
+    const markers = '- '.repeat(5000).trim();
+    const fake = await fakeProvider((rec, res) => json(res, 200, {
+      id: 'chatcmpl-depth',
+      choices: [{ message: { role: 'assistant', content: `${markers}${'\n'.repeat(20000)}${SHIM_CALL}` }, finish_reason: 'stop' }],
+      usage: { prompt_tokens: 1, completion_tokens: 1 },
+    }));
+    const c = newCase('shim-depth', { models: SHIM_MODELS });
+    c.env.OMC_PROVIDER_TOOL_SHIM = '1';
+    const port = await startProxy(c, fake.url);
+    try {
+      const started = Date.now();
+      const reply = await post(port, '/v1/messages', shimUser);
+      expect(Date.now() - started).toBeLessThan(1000);
+      expect(reply.json().content).toEqual([{ type: 'text', text: markers }, expect.objectContaining({ type: 'tool_use', name: 'Read', input: { file_path: '/a' } })]);
+      expect(reply.json().stop_reason).toBe('tool_use');
     } finally {
       await c.stop();
     }
@@ -1801,6 +1866,29 @@ describe.skipIf(process.platform === 'win32')('wire translation (OpenAI-compatib
       const reply = await post(port, '/v1/messages', { ...shimUser, model: 'plain-model' });
       expect(JSON.parse(fake.requests[0].body).tools[0].function.name).toBe('Read');
       expect(reply.json().content).toEqual([{ type: 'text', text: SHIM_CALL }]);
+    } finally {
+      await c.stop();
+    }
+  });
+
+  it('tool shim stream: an unclosed fence hides the call in the stream too: the whole text streams as text', async () => {
+    const fake = await fakeProvider((rec, res) => {
+      sseHead(res);
+      chunk(res, { id: 'c8', choices: [{ delta: { content: 'Format:\n```\n' }, finish_reason: null }] });
+      chunk(res, { id: 'c8', choices: [{ delta: { content: SHIM_CALL }, finish_reason: null }] });
+      chunk(res, { id: 'c8', choices: [{ delta: {}, finish_reason: 'stop' }] });
+      res.write('data: [DONE]\n\n');
+      res.end();
+    });
+    const c = newCase('shim-stream-fence', { models: SHIM_MODELS });
+    c.env.OMC_PROVIDER_TOOL_SHIM = '1';
+    const port = await startProxy(c, fake.url);
+    try {
+      const reply = await post(port, '/v1/messages', { ...shimUser, stream: true });
+      const events = sseEvents(reply.text);
+      expect(events.some((e) => e.event === 'content_block_start' && e.data.content_block.type === 'tool_use')).toBe(false);
+      expect(events.filter((e) => e.event === 'content_block_delta' && e.data.delta.type === 'text_delta').map((e) => e.data.delta.text).join('')).toBe(`Format:\n\`\`\`\n${SHIM_CALL}`);
+      expect(events.find((e) => e.event === 'message_delta').data.delta.stop_reason).toBe('end_turn');
     } finally {
       await c.stop();
     }
