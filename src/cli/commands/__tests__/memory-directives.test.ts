@@ -1,9 +1,9 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'fs';
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
 import { clearWorktreeCache } from '../../../lib/worktree-paths.js';
-import { loadProjectMemory, saveProjectMemory } from '../../../hooks/project-memory/storage.js';
+import { getMemoryPath, loadProjectMemory, saveProjectMemory } from '../../../hooks/project-memory/storage.js';
 import { SCHEMA_VERSION } from '../../../hooks/project-memory/constants.js';
 import type { ProjectMemory, UserDirective } from '../../../hooks/project-memory/types.js';
 import { projectMemoryReadTool } from '../../../tools/memory-tools.js';
@@ -116,6 +116,23 @@ describe('omc memory directives', () => {
     const second = await memoryDirectivesRemoveCommand(target, { workingDirectory: project }, logger);
     expect(second).toBe(1);
     expect(logs.join('\n')).toContain('directive not found');
+  });
+
+  // Before the fix the list printed 'No project memory' with no error, and remove said the memory does not exist.
+  it('reports an unreadable memory file instead of an empty or missing memory', async () => {
+    const memoryPath = getMemoryPath(project);
+    writeFileSync(memoryPath, '{not json');
+
+    const { logs, logger } = captureLogger();
+    await expect(memoryDirectivesListCommand({ workingDirectory: project }, logger)).rejects.toThrow(
+      `project memory file is unreadable: ${memoryPath}`,
+    );
+    expect(logs).toEqual([]);
+
+    const code = await memoryDirectivesRemoveCommand('dir-00000000', { workingDirectory: project }, logger);
+    expect(code).toBe(1);
+    expect(logs.join('\n')).toContain(`project memory file is unreadable: ${memoryPath}`);
+    expect(readFileSync(memoryPath, 'utf-8')).toBe('{not json');
   });
 
   it('reports a failed save and exits 1 instead of reporting removal', async () => {
