@@ -290,6 +290,10 @@ async function runClaudeMcp(
       throw new McpCommandError(`claude CLI was not found on PATH; nothing was ${outcome}.`);
     }
     if (failure.killed) {
+      // On Windows only cmd.exe is killed, so a removal may still complete after the timeout: the user checks the list instead.
+      if (subcommand === 'remove') {
+        throw new McpCommandError(`claude mcp remove did not finish within ${timeoutMs / 1000} s; the removal may have completed, so check \`claude mcp list\`.`);
+      }
       throw new McpCommandError(`claude mcp ${subcommand} did not finish within ${timeoutMs / 1000} s; nothing was ${outcome}.`);
     }
     const stderr = (failure.stderr ?? '').trim();

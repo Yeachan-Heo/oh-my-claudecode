@@ -175,6 +175,9 @@ describe('omc mobile', () => {
     });
 
     it('refuses a user-scope enable when the Claude config already holds a mobile entry, and keeps both files', async () => {
+      mkdirSync(join(root, 'omc'), { recursive: true });
+      const registryBefore = JSON.stringify({ other: { command: 'node', args: ['x.js'] } });
+      writeFileSync(registryPath(), registryBefore);
       const before = JSON.stringify({ mcpServers: { mobile: { command: 'custom' } } });
       writeFileSync(claudeConfigPath(), before);
 
@@ -183,17 +186,19 @@ describe('omc mobile', () => {
       expect(code).toBe(1);
       expect(printed()).toContain('--force');
       expect(readFileSync(claudeConfigPath(), 'utf8')).toBe(before);
-      expect(existsSync(registryPath())).toBe(false);
+      expect(readFileSync(registryPath(), 'utf8')).toBe(registryBefore);
     });
 
     it('with --scope user and --force replaces a mobile entry that only the Claude config holds', async () => {
+      mkdirSync(join(root, 'omc'), { recursive: true });
+      writeFileSync(registryPath(), JSON.stringify({ other: { command: 'node', args: ['x.js'] } }));
       writeFileSync(claudeConfigPath(), JSON.stringify({ mcpServers: { mobile: { command: 'custom' } } }));
 
       const code = await runMobileEnable({ scope: 'user', force: true });
 
       expect(code).toBe(0);
       expect(printed()).toContain('Replaced mobile');
-      expect(JSON.parse(readFileSync(registryPath(), 'utf8'))).toEqual({ mobile: { ...MOBILE_ENTRY, timeout: 15 } });
+      expect(JSON.parse(readFileSync(registryPath(), 'utf8'))).toEqual({ other: { command: 'node', args: ['x.js'] }, mobile: { ...MOBILE_ENTRY, timeout: 15 } });
     });
 
     it('exits 1 and names the Claude config when the registry is written but the corrupt Claude config cannot be synced', async () => {
@@ -232,6 +237,19 @@ describe('omc mobile', () => {
       expect(code).toBe(1);
       expect(JSON.parse(readFileSync(registryPath(), 'utf8'))).toHaveProperty('mobile');
       expect(printed()).toContain('manual [mcp_servers.mobile] table kept, no entry written');
+    });
+
+    it('refuses a user-scope enable over a manual Codex mobile table without --force, names the file and says to remove the table by hand', async () => {
+      mkdirSync(join(root, '.codex'), { recursive: true });
+      writeFileSync(join(root, '.codex', 'config.toml'), '[mcp_servers.mobile]\ncommand = "manual"\n');
+
+      const code = await runMobileEnable({ scope: 'user' });
+
+      expect(code).toBe(1);
+      expect(existsSync(registryPath())).toBe(false);
+      expect(printed()).toContain('config.toml');
+      expect(printed()).toContain('remove that table by hand');
+      expect(printed()).not.toContain('pass --force');
     });
   });
 
@@ -293,6 +311,19 @@ describe('omc mobile', () => {
       expect(code).toBe(1);
       expect(JSON.parse(readFileSync(registryPath(), 'utf8'))).toEqual({});
       expect(printed()).toContain(`NOT synced to:\n  ${claudeConfigPath()}: not valid JSON, left unchanged`);
+    });
+
+    it('with --scope user removes the Claude entry on a second disable once the corrupt Claude config is repaired, not nothing to remove', async () => {
+      expect(await runMobileEnable({ scope: 'user' })).toBe(0);
+      writeFileSync(claudeConfigPath(), '{ not json');
+      expect(await runMobileDisable({ scope: 'user' })).toBe(1);
+      writeFileSync(claudeConfigPath(), JSON.stringify({ mcpServers: { mobile: MOBILE_ENTRY } }));
+
+      const code = await runMobileDisable({ scope: 'user' });
+
+      expect(code).toBe(0);
+      expect(JSON.parse(readFileSync(claudeConfigPath(), 'utf8')).mcpServers?.mobile).toBeUndefined();
+      expect(printed()).not.toContain('nothing to remove');
     });
   });
 

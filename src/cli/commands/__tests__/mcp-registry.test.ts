@@ -330,11 +330,11 @@ describe('omc mcp add', () => {
     expect(msvcrtArgv(cmdPass(call[3]))).toEqual(['claude', 'mcp', 'remove', '--scope', 'project', 'acme-plain']);
   });
 
-  it('stops a hung claude mcp remove at the timeout and removes nothing', async () => {
+  it('stops a hung claude mcp remove at the timeout and tells the user to check claude mcp list, not that nothing was removed', async () => {
     writeFileSync(join(root, 'bin', 'claude'), '#!/bin/sh\nexec sleep 5\n');
     chmodSync(join(root, 'bin', 'claude'), 0o755);
 
-    await expect(removeMcpServer('project', 'acme-plain', 200)).rejects.toThrow('did not finish within 0.2 s; nothing was removed.');
+    await expect(removeMcpServer('project', 'acme-plain', 200)).rejects.toThrow('did not finish within 0.2 s; the removal may have completed, so check `claude mcp list`.');
   });
 
   it('refuses a Windows command line that still carries a cmd.exe character, before cmd.exe starts', () => {
