@@ -8,7 +8,7 @@ import { randomInt } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
 import { getGlobalOmcStatePath } from "../../utils/paths.js";
 import type { NotificationResult } from "../types.js";
-import { allowFilePath, readAllowFile } from "./inbound.js";
+import { allowFilePath } from "./inbound.js";
 import type { PlatformAdapter } from "./registry.js";
 import { writeSecureJson } from "./secure-json.js";
 
@@ -91,6 +91,17 @@ export function issuePairingCode(
 
 export type ApprovalResult = { ok: true; senderId: string } | { ok: false; error: string };
 
+/** The top-level object of the allow file: {} when the file does not exist, null when it cannot be read or parsed. */
+function readAllowRecord(file: string): Record<string, unknown> | null {
+  if (!existsSync(file)) return {};
+  try {
+    const parsed: unknown = JSON.parse(readFileSync(file, "utf-8"));
+    return typeof parsed === "object" && parsed !== null && !Array.isArray(parsed) ? (parsed as Record<string, unknown>) : null;
+  } catch {
+    return null;
+  }
+}
+
 /** Add the sender of a pending code to the allow file. An unknown code is refused and leaves every file unchanged. */
 export function approvePairing(
   platform: string,
@@ -103,9 +114,16 @@ export function approvePairing(
   const entry = pending.codes[key];
   if (entry === undefined) return { ok: false, error: `no pending pairing code ${key} for ${platform}` };
 
-  const allowed = readAllowFile(paths.allowFile);
+  // A missing file starts empty; a file that cannot be read or parsed is refused, not replaced, and its other keys are kept.
+  const record = readAllowRecord(paths.allowFile);
+  if (record === null || (record.senders !== undefined && !Array.isArray(record.senders))) {
+    return { ok: false, error: `allow file ${paths.allowFile} cannot be read; fix or remove it, then pair again` };
+  }
+  const allowed = Array.isArray(record.senders)
+    ? record.senders.filter((item): item is string => typeof item === "string")
+    : [];
   if (!allowed.includes(entry.senderId)) allowed.push(entry.senderId);
-  writeSecureJson(paths.allowFile, { senders: allowed });
+  writeSecureJson(paths.allowFile, { ...record, senders: allowed });
 
   delete pending.codes[key];
   writeSecureJson(paths.pendingFile, pending);

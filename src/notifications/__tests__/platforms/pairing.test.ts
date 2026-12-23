@@ -62,6 +62,23 @@ describe("pairing", () => {
     expect(senderAllowed("fake-chat", "carol", {}, paths.allowFile)).toBe(false);
   });
 
+  it("refuses approval while the allow file is malformed and leaves it unchanged", () => {
+    const { code } = issuePairingCode("fake-chat", "frank", paths, 0);
+    writeFileSync(paths.allowFile, "{not json");
+
+    expect(approvePairing("fake-chat", code, paths, 0).ok).toBe(false);
+    expect(readFileSync(paths.allowFile, "utf-8")).toBe("{not json");
+    expect(JSON.parse(readFileSync(paths.pendingFile, "utf-8")).codes[code]).toBeDefined();
+  });
+
+  it("keeps the other top-level keys of the allow file when approving", () => {
+    const { code } = issuePairingCode("fake-chat", "gina", paths, 0);
+    writeFileSync(paths.allowFile, JSON.stringify({ senders: ["alice"], note: "keep" }));
+
+    expect(approvePairing("fake-chat", code, paths, 0).ok).toBe(true);
+    expect(JSON.parse(readFileSync(paths.allowFile, "utf-8"))).toEqual({ senders: ["alice", "gina"], note: "keep" });
+  });
+
   it("sends the code to the owner once per unknown sender", async () => {
     const send = vi.fn(async (_payload: NotificationPayload) => ({ platform: "fake-chat", success: true }));
     const adapter: PlatformAdapter = { id: "fake-chat", send };
