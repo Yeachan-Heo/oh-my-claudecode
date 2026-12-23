@@ -104,6 +104,18 @@ describe('ha_call_service', () => {
     expect(stub.rest[0].body).toMatchObject({ title: 'OMC' });
   });
 
+  it('masks reply tokens in objects nested inside arrays of data and says so in the reply', async () => {
+    const secret = 'abcdefghijklmnopqrstuvwxyz012345';
+    const result = await call('ha_call_service', {
+      domain: 'persistent_notification',
+      service: 'create',
+      data: { items: [{ nested: { message: `use Bearer ${secret} now` } }] },
+    });
+    expect(stub.rest).toHaveLength(1);
+    expect(JSON.stringify(stub.rest[0].body)).not.toContain(secret);
+    expect(result.content[0].text).toContain('masked before sending');
+  });
+
   it('merges data into the body', async () => {
     await call('ha_call_service', {
       domain: 'climate',

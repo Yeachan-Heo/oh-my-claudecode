@@ -172,9 +172,11 @@ async function handleCallService(args: unknown): Promise<Reply> {
   if (entity_id !== undefined && !ENTITY_ID.test(entity_id)) return invalid('ha_call_service', 'entity_id is malformed');
   return withConnection('ha_call_service', async (conn) => {
     const serviceData = data === undefined ? {} : (redactTextFields(data) as Record<string, unknown>);
+    const masked = data !== undefined && JSON.stringify(serviceData) !== JSON.stringify(data);
     const body = { ...serviceData, ...(entity_id !== undefined ? { entity_id } : {}) };
     await haRest(defaultChannelHttp, conn, 'POST', `/api/services/${domain}/${service}`, body);
-    return `Called ${domain}.${service}${entity_id !== undefined ? ` on ${entity_id}` : ''}.`;
+    const note = masked ? ' Some text in the data was masked before sending.' : '';
+    return `Called ${domain}.${service}${entity_id !== undefined ? ` on ${entity_id}` : ''}.${note}`;
   });
 }
 
