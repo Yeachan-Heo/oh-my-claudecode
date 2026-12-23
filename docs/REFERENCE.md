@@ -16,7 +16,7 @@ The plugin ships agents, skills, command files, and one configured MCP server. A
 - [Legacy MCP Team Runtime Tools (Deprecated)](#legacy-mcp-team-runtime-tools-deprecated-opt-in-only)
 - [Agents (19 Total)](#agents-19-total)
 - [Goal Workflow UX: `/goal`, Ralph, Team, Ultragoal](#goal-workflow-ux-goal-ralph-team-ultragoal)
-- [Skills (166 Total)](#skills-166-total)
+- [Skills (167 Total)](#skills-167-total)
 - [Slash Commands](#slash-commands)
 - [Shipyard Methodology](./shipyard.md) — governed delivery & shared harness map
 - [Claude Code `/goal` Adapter Design](#claude-code-goal-adapter-design)
@@ -798,6 +798,22 @@ omc session import --discover codex|claude
 - A conversation longer than 5000 messages keeps its last 5000 messages.
 - Secrets are masked as `***`. The masking is the wide profile of the compaction masking (`maskSecrets`), so an identifier of 32 or more letters and digits in the conversation text (a UUID, a 32-character hash) is masked too. The session id in the provenance and the document name is kept as the source wrote it.
 
+### `omc instructions`
+
+```bash
+OMC_INSTRUCTIONS=1 omc instructions plan [--target AGENTS.md|CLAUDE.md]
+OMC_INSTRUCTIONS=1 omc instructions propose [--target AGENTS.md|CLAUDE.md]
+OMC_INSTRUCTIONS=1 omc instructions install-workflow
+```
+
+- Proposes the explicit project-memory rules for `AGENTS.md` or `CLAUDE.md` as one reviewed PR on `omc/instructions`. The workflow is in the `/oh-my-claudecode:instructions-promote` skill. Every command exits 2 without `OMC_INSTRUCTIONS=1`.
+- `plan` fetches `omc/instructions`, reads the closed PRs, and refreshes `.omc/instructions-decisions-<hash>.json` when a decline changed. It writes no instruction file.
+- `propose` pushes the branch as the bot and names the sha of `omc/instructions` it read, so a commit pushed meanwhile makes the push fail. A commit by a person on the branch makes omc leave the branch alone while its PR is open; the PR gets one comment.
+- After the PR is closed or merged (by merge commit, squash or rebase), the next `propose` starts a fresh branch from the base and replaces `omc/instructions` on origin. No branch deletion is needed.
+- A PR closed without merging declines the rules it added. The closed-PR workflow posts their ids as a comment marker, trusted only from the `OMC_INSTRUCTIONS_BOT` login (default `github-actions`). Closing the PR and leaving its branch as it is declines those rules; writing a rule's line on the branch again accepts it.
+- As far as GitHub documents the `pull_request` `closed` event, a PR closed with a merge conflict does not start the closed-PR workflow, so no decline is recorded and the next `plan` proposes the same rules again. This was not verified on a live repository. To decline such a rule, delete its line from the PR branch by hand: a deleted line counts as a decline.
+- `node <omc-repo>/scripts/probe-instructions-gh.mjs` reads the PRs of the branch with `gh` and checks the JSON shapes that omc parses. It writes nothing.
+
 ### `omc aside`
 
 ```bash
@@ -1004,6 +1020,34 @@ omc mcp add @owner/server --scope project --yes             # Claude Code projec
 - A sensitive value is stored in plain text in the entry's args, because the Smithery CLI takes `--config` only as a JSON string on its command line. The OMC registry is always written with mode `0600`; a Claude or Codex config file that the add creates is `0600` too, and a directory created for them is `0700`. An existing Claude or Codex config keeps its mode, so when one of them is readable by other local users the command warns with its path before the value is written; run `chmod 600` on that file to keep the value from them
 - Refused while `disableRemoteMcp` is on (`OMC_SECURITY=strict` or the config file)
 - Without `--yes`, a `y` answer is required; any other answer leaves everything unchanged and exits `1`
+
+### `omc mcp servers`, `omc mcp tools`, `omc mcp call`
+
+List MCP servers and call their tools from the shell. `tools` and `call` are off unless `OMC_MCP_CALL=1` is set. `call` refuses the computer-control server, a server whose name contains `cua` in any letter case or whose command or argument file name contains `cua-driver` (an ad hoc `--stdio` one included), and starts nothing: its tools run only as MCP tools in a session where the computer-use guard runs. `tools` and `servers` still list it.
+
+```bash
+omc mcp servers --json
+OMC_MCP_CALL=1 omc mcp tools github --json
+OMC_MCP_CALL=1 omc mcp call github search_repositories query=omc --json
+OMC_MCP_CALL=1 omc mcp call docs lookup --args '{"topic":"stdio"}'
+OMC_MCP_CALL=1 omc mcp call scratch echo text=hi --stdio 'node ./server.mjs'
+```
+
+- Servers come from four sources, each shown with its source name: `user` (the `mcpServers` of the Claude config, `CLAUDE_MCP_CONFIG_PATH` or `~/.claude.json`), `local` (`projects[<project>].mcpServers` of that config, which is where `claude mcp add` stores a server by default; the project is the root of the working directory's repository, which for a linked worktree is its main checkout (for a worktree of a bare repository, the bare repository's directory), or the directory itself outside a repository), `project` (the `.mcp.json` of the working directory) and `plugin`. A local server overrides a project server, and a project server overrides a user server, of the same name
+- A plugin server is named `plugin:<plugin>:<server>`. A plugin counts when `plugins/installed_plugins.json` in the Claude config directory lists it with user scope or with this project (a local install wins over a project one, which wins over a user one), and it is enabled. Its `enabledPlugins` flag in `settings.json` of that directory, then in the project's `.claude/settings.json` and local settings, decides it; without a flag it is enabled unless its manifest sets `defaultEnabled` to `false` (a manifest that cannot be read leaves it off). The marketplace entry's `defaultEnabled` is not read, and neither are the dependencies of a plugin. Its servers come from its `.mcp.json` and from the `mcpServers` of `.claude-plugin/plugin.json`: a path to a `.json` file, an inline map, or an array of both. A file holds either an `mcpServers` map or, as plugin `.mcp.json` files often do, a flat map of name to entry; a later entry overrides an earlier one of the same name. An MCP bundle (`.mcpb`, `.dxt`) or a URL in that array is skipped with a warning. In `command`, `args`, `env`, `url` and `headers`, `${CLAUDE_PLUGIN_ROOT}` is the plugin's install path, `${CLAUDE_PLUGIN_DATA}` is `<Claude config directory>/plugins/data/<id>` (created on first use; `<id>` has every character outside letters, digits, `_` and `-` replaced by `-`), and `${CLAUDE_PROJECT_DIR}` is the working directory. A `stdio` plugin server also gets these three as environment variables
+- The project's `.claude/settings.local.json` is read from the repository root when `omc mcp` runs in a subdirectory of a repository, and from the main checkout's root in a linked worktree (a worktree of a bare repository has no main checkout, so its own root is used). Outside a repository, on Windows, or when that root is the home directory or is owned by another user, the working directory's file is used
+- A server that the project's `disabledMcpServers` in the Claude config lists (turned off with `/mcp`) is shown as `disabled`, and `tools` and `call` exit `2` for it. A project `.mcp.json` server that `disabledMcpjsonServers` lists (in the settings files, or in the Claude config's entry for the project) is shown the same way and refused even with `--allow-project-servers`. Names match as Claude Code matches them: a character outside `a-z`, `A-Z`, `0-9`, `_` and `-` counts as `_` on both sides, and a name that starts with `plugin:` must match exactly
+- A plugin file or a project `.mcp.json` that cannot be read is skipped with a warning on stderr that names its path; the command goes on. A settings file that cannot be read stops every plugin server and every project server from starting, with a warning that names it; the other servers still load. A blank settings file counts as a missing one. A repository that cannot be read (its `.git` file, or the `commondir` that file names; only a missing `commondir` marks a submodule, and any other read error, such as a permission error, counts as unreadable) turns every server of the project off and starts no plugin, with a warning that names the repository. The Claude config itself must be valid JSON, or the command exits `1`. A server that uses `${user_config.X}` (a plugin user setting, which omc does not fill in) is listed, and `tools` and `call` exit `2` for it
+- Servers that Claude Code keeps elsewhere, such as managed settings, are not read; a server missing from the list can be run ad hoc with `--stdio` or `--url`
+- A project `.mcp.json` server runs only with `--allow-project-servers`; without it the command exits `2`
+- `--stdio '<command line>'` (split on spaces) or `--url <url>` runs an ad hoc server under the given name without saving it; `--url` is a streamable HTTP server, so SSE needs a configured server with `type: "sse"`
+- Transports: `command` (stdio), `url` (streamable HTTP; `type: "streamable-http"` is the same), `type: "sse"` (SSE); `type: "ws"` is refused. Any other `type` makes that entry `unsupported` in `servers`; `tools` and `call` refuse it, and the other entries are still listed
+- A `url` with a user name or password (`https://user:token@host/mcp`) is refused with exit `2` before any connection; the message names neither the URL nor the credentials. Put the token in `headers`.
+- A stdio server gets only the MCP SDK's default variables (basics such as `HOME`, `PATH` and `USER`) and its `env` block; other shell variables, such as a token or a proxy setting, are not passed. Pass them in `env` with `${VAR}`
+- `${VAR}` and `${VAR:-default}` in command, args, env, url and headers are read from the environment; `${VAR:-default}` uses the literal default when `VAR` is unset or empty. An unset variable without a default exits `2`
+- `call` takes `key=value` pairs; a value that parses as JSON keeps its type (`3`, `true`, `{...}`), any other value is text. An integer beyond 2^53 stays text, so its digits are not rounded; `--args` is parsed by `JSON.parse`, which does round such numbers. `--args` takes a JSON object; a key given in both is an error
+- `servers` prints names, sources (`user`, `local`, `project` or `plugin`) and transports only, never env or header values
+- Exit codes: `0` success, `1` the server failed, the tool is unknown, the tool reported an error, or the server answered `401` (OMC keeps no OAuth tokens and does not use Claude Code's login: put a token in the server's `headers`, or make the call from a Claude Code session; for `--url` the message names no login command), `2` usage error or the switch is off
 
 ### `omc docs export`
 
@@ -1337,7 +1381,7 @@ Autopilot continues to own cancel, resume, cleanup, state inspection, HUD, and S
 
 V1 deliberately defers `stageModels` and all model/provider/role routing, inline/no-spawn execution, dynamic commands/modes/state files, arbitrary stages/prompts/plugins and control-flow extensions, and the separate custom-skill inline-array frontmatter parser mismatch. See [ADR 03487](./adr/03487-named-autopilot-stage-profiles.md) for the decision record.
 
-## Skills (166 Total)
+## Skills (167 Total)
 
 Includes bundled workflow, utility, domain, and compatibility skills. Runtime truth comes from the builtin skill loader scanning `skills/*/SKILL.md` and expanding aliases declared in frontmatter.
 
@@ -1426,6 +1470,7 @@ Marketplace/plugin installs compact the native plugin `skills/*/SKILL.md` files 
 | `interrogate`             | Adversarial three-reviewer panel over a diff or design; run-proven findings, severity-merged verdict | `/oh-my-claudecode:interrogate`             |
 | `in-your-own-words`       | Play back the goal, problem, and success check before work starts              | `/oh-my-claudecode:in-your-own-words`       |
 | `issues`                  | Open-issue register in the state root: list, add, resolve, show. Manual only                  | `/oh-my-claudecode:issues`                  |
+| `instructions-promote`    | Propose project-memory rules for AGENTS.md or CLAUDE.md as a reviewed PR (needs `OMC_INSTRUCTIONS=1`) | `/oh-my-claudecode:instructions-promote`    |
 | `ketchup`                 | Catch up on everything since your last message, with status lines              | `/oh-my-claudecode:ketchup`                 |
 | `ketchup-video`           | Catch up like `ketchup`, as a short subtitled video of slides                  | `/oh-my-claudecode:ketchup-video`           |
 | `km`                      | Knowledge Work context mode (dev, knowledge, auto) via `omc km`; the hook note also needs `OMC_KNOWLEDGE_MODE=1` ([FEATURES](FEATURES.md#knowledge-work-context)) | `/oh-my-claudecode:km`                      |
