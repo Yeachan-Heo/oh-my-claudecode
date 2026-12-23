@@ -24,7 +24,7 @@ import { bordaRound, openBordaRound } from '../../refine/borda.js';
 import { askWithOmc, runJudgePair } from '../../refine/judges.js';
 import { correctRubric, initRun, loadRun, RefineError, runStatus, stopRun, type RunStatus } from '../../refine/ledger.js';
 import { writeReport } from '../../refine/report.js';
-import { getOmcRoot } from '../../lib/worktree-paths.js';
+import { getOmcRoot, resolveSessionStateAnchor } from '../../lib/worktree-paths.js';
 
 // Run and pair ids name files under the run directory: a plain word, no separator and no dot-dot.
 const SAFE_ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
@@ -37,7 +37,7 @@ function safeId(id: string, what: string): string {
 // The runs live under the omc state root of the project (getOmcRoot), as the other state of the project does, so a sub-directory or a
 // sibling repository of a workspace sees the same runs.
 function runsRoot(): string {
-  return join(getOmcRoot(process.cwd()), 'refine');
+  return join(getOmcRoot(resolveSessionStateAnchor(process.cwd())), 'refine');
 }
 
 function resolveRun(runId: string): string {

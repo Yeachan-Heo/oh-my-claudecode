@@ -824,7 +824,7 @@ export function horizonSessionId(): string {
 // The horizon reads the goals of the legacy layout (.omc/ultragoal/goals.json) and the session's quota state, so the packet is the one the hooks computed.
 async function assertCurrentHorizonBasis(cwd: string, basis: string): Promise<void> {
   const sessionId = horizonSessionId();
-  const horizon = currentHorizon({ omcRoot: getOmcRoot(cwd), sessionId });
+  const horizon = currentHorizon({ omcRoot: getOmcRoot(resolveSessionStateAnchor(cwd)), sessionId });
   if (horizon?.basis === basis) return;
   const recoveryPath = join(ultragoalDir(cwd), HORIZON_RECOVERY);
   await mkdir(ultragoalDir(cwd), { recursive: true });
