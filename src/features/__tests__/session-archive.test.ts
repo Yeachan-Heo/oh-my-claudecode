@@ -337,9 +337,17 @@ describe('omc session prune removes every copy of a session', () => {
     const opened = join(archiveDir, 'open', `${SESSION}.jsonl`);
     expect(existsSync(opened)).toBe(true);
 
+    // Staged files of archives killed before their rename: the session's own goes with it, another session's stays.
+    const staged = join(archiveDir, PROJECT, `${SESSION}.jsonl.gz.4242.1700000000000.tmp`);
+    const otherStaged = join(archiveDir, PROJECT, `${OTHER}.jsonl.gz.4242.1700000000000.tmp`);
+    writeFileSync(staged, 'partial');
+    writeFileSync(otherStaged, 'partial');
+
     expect(sessionPruneCommand({ keepDays: 0, maxEntries: 0, yes: true }, logger())).toBe(0);
     expect(existsSync(opened)).toBe(false);
     expect(existsSync(join(archiveDir, PROJECT, `${SESSION}.jsonl.gz`))).toBe(false);
+    expect(existsSync(staged)).toBe(false);
+    expect(existsSync(otherStaged)).toBe(true);
     expect(listArchives()).toHaveLength(0);
   });
 });

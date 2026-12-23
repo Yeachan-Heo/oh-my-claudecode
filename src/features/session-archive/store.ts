@@ -475,6 +475,12 @@ export function deleteArchives(metas: ArchiveMeta[]): void {
     const dir = join(archiveRoot(), meta.project);
     rmSync(join(dir, `${meta.sessionId}.meta.json`), { force: true });
     rmSync(join(dir, `${meta.sessionId}.jsonl.gz`), { force: true });
+    // Staged files of an archive that was killed before its rename: `<session id>.jsonl.gz.<pid>.<time>.tmp`.
+    if (existsSync(dir)) {
+      for (const name of readdirSync(dir)) {
+        if (name.startsWith(`${meta.sessionId}.jsonl.gz.`) && name.endsWith('.tmp')) rmSync(join(dir, name), { force: true });
+      }
+    }
     rmSync(join(dir, meta.sessionId), { recursive: true, force: true });
     rmSync(join(archiveRoot(), OPEN_DIR, `${meta.sessionId}.jsonl`), { force: true });
   }
