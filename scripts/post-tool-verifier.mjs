@@ -1503,33 +1503,51 @@ function bashCommand(data) {
   return typeof input.command === 'string' ? input.command : null;
 }
 
+// The text blocks of an MCP result: the array itself, or the `content` array of an object. Null for any other shape.
+function contentBlocks(value) {
+  if (Array.isArray(value)) return value;
+  return isPlainObject(value) && Array.isArray(value.content) ? value.content : null;
+}
+
 /**
- * Cuts the text of a masked result. A Bash result goes first through the filter of its command (scripts/lib/command-filters/,
- * rule id in the saving), then through the generic compressor. In `on` mode the masked original goes to
- * `<stateRoot>/state/compress/<session>/`, the cut text (with its marker) replaces the text in `composed.updatedToolOutput`,
- * and the saving is added to `composed.savings`. In `shadow` mode the same cut and marker are computed and counted, and
- * nothing is written or replaced. Throws on a failure;
- * composeToolOutput keeps the result as it was then.
+ * Cuts one text. A Bash result goes first through the filter of its command (scripts/lib/command-filters/, rule id in the
+ * saving), then through the generic compressor. Returns `{ text, saving }`, the cut text with its marker and the savings row,
+ * or null; a text that already carries the marker is left as it is. In `on` mode the masked original is stored (and, with
+ * OMC_OUTPUT_INDEX=1, indexed); in `shadow` mode its path is named and nothing is written. Throws on a failure.
  */
-function compressResult(composed, toolName, value, data, mode, stateRoot) {
-  const shape = resultText(toolName, value);
-  if (!shape || isCompressedOutput(shape.text)) return;
+function cutText(toolName, text, data, mode, stateRoot) {
+  if (isCompressedOutput(text)) return null;
   const session = data.session_id || data.sessionId || 'unknown';
   const shadow = mode === 'shadow';
   if (!shadow && !stateRoot) throw new Error('tool-result compression needs a state root');
-  const before = Buffer.byteLength(shape.text, 'utf8');
-  const filter = toolName === 'Bash' ? runCommandFilter(unwrapSecretProxy(bashCommand(data)), shape.text) : null;
+  const before = Buffer.byteLength(text, 'utf8');
+  const filter = toolName === 'Bash' ? runCommandFilter(unwrapSecretProxy(bashCommand(data)), text) : null;
   // The generic compressor takes a filtered text as its input; its original is stored below, so it gets no store here.
-  const cut = compressToolOutput({
+  const result = compressToolOutput({
     toolName,
-    text: filter ? filter.text : shape.text,
+    text: filter ? filter.text : text,
     store: filter ? null : { stateRoot: stateRoot ?? '', session, dryRun: shadow },
   });
-  if (!filter && !cut) return;
+  if (!filter && !result) return null;
 
-  const kind = cut ? cut.kind : 'filter';
-  let text = cut ? cut.text : filter.text;
-  const saving = (after) => ({
+  const kind = result ? result.kind : 'filter';
+  let out = result ? result.text : filter.text;
+  // With OMC_OUTPUT_INDEX=1 the original is also indexed, so output_fetch can read it by the sha12 that the marker names.
+  const indexOn = process.env.OMC_OUTPUT_INDEX === '1';
+  const indexed = indexOn && !shadow
+    ? indexOriginal(stateRoot, { session, agent: data.agent_id || data.agentId || null, toolName, text })
+    : null;
+  // A JSON result from the generic compressor carries its own marker and original. A filtered result gets neither from it (its
+  // store is null), so the original is stored here and the marker added whatever the kind.
+  // Shadow mode names the path (and, with the index on, the sha12) the original would have, so its saving has the size of the
+  // `on` mode row.
+  if (filter || kind !== 'json') {
+    const path = shadow ? originalPath(stateRoot ?? '', session, text) : storeOriginal(stateRoot, session, text).path;
+    const sha12 = shadow && indexOn ? basename(path, '.txt') : indexed;
+    const compressedBytes = Buffer.byteLength(out, 'utf8');
+    out = `${out}\n${compressedMarker({ originalBytes: before, compressedBytes, kind, path, sha12 })}`;
+  }
+  const saving = {
     ts: new Date().toISOString(),
     session,
     agent: data.agent_id || data.agentId || null,
@@ -1537,26 +1555,40 @@ function compressResult(composed, toolName, value, data, mode, stateRoot) {
     kind,
     rule: filter ? filter.id : null,
     before,
-    after,
+    after: Buffer.byteLength(out, 'utf8'),
     shadow,
-  });
+  };
+  return { text: out, saving };
+}
 
-  // With OMC_OUTPUT_INDEX=1 the original is also indexed, so output_fetch can read it by the sha12 that the marker names.
-  const indexOn = process.env.OMC_OUTPUT_INDEX === '1';
-  const indexed = indexOn && !shadow
-    ? indexOriginal(stateRoot, { session, agent: data.agent_id || data.agentId || null, toolName, text: shape.text })
-    : null;
-  // A JSON result carries its own marker and original; the other kinds get the original stored here and the marker added.
-  // Shadow mode names the path (and, with the index on, the sha12) the original would have, so its saving has the size of the
-  // `on` mode row.
-  if (kind !== 'json') {
-    const path = shadow ? originalPath(stateRoot ?? '', session, shape.text) : storeOriginal(stateRoot, session, shape.text).path;
-    const sha12 = shadow && indexOn ? basename(path, '.txt') : indexed;
-    const compressedBytes = Buffer.byteLength(text, 'utf8');
-    text = `${text}\n${compressedMarker({ originalBytes: before, compressedBytes, kind, path, sha12 })}`;
+/**
+ * Cuts the text of a masked result. A string result or Bash stdout is cut as one text. An MCP result (`mcp__` name) is cut block by
+ * block: each `{type:'text'}` block is cut on its own and the other blocks stay as they are. The replacement is then the block list,
+ * the form the masking replacement already takes for an MCP `content` result (docs/HOOKS.md). The savings rows go to
+ * `composed.savings`, and the replacement is set in `on` mode only. Throws on a failure; composeToolOutput keeps the result then.
+ */
+function compressResult(composed, toolName, value, data, mode, stateRoot) {
+  const shape = resultText(toolName, value);
+  if (shape) {
+    const cut = cutText(toolName, shape.text, data, mode, stateRoot);
+    if (!cut) return;
+    if (mode !== 'shadow') composed.updatedToolOutput = shape.key === null ? cut.text : { ...value, [shape.key]: cut.text };
+    composed.savings.push(cut.saving);
+    return;
   }
-  if (!shadow) composed.updatedToolOutput = shape.key === null ? text : { ...value, [shape.key]: text };
-  composed.savings.push(saving(Buffer.byteLength(text, 'utf8')));
+  const blocks = toolName.startsWith('mcp__') ? contentBlocks(value) : null;
+  if (!blocks) return;
+  const savings = [];
+  const cutBlocks = blocks.map((block) => {
+    if (!isPlainObject(block) || block.type !== 'text' || typeof block.text !== 'string') return block;
+    const cut = cutText(toolName, block.text, data, mode, stateRoot);
+    if (!cut) return block;
+    savings.push(cut.saving);
+    return { ...block, text: cut.text };
+  });
+  if (savings.length === 0) return;
+  if (mode !== 'shadow') composed.updatedToolOutput = cutBlocks;
+  composed.savings.push(...savings);
 }
 
 /**
@@ -2002,7 +2034,8 @@ async function main() {
         if (contentSession) contentRules = postToolContentDecision(contentSession, { toolName, toolInput, toolResponseTexts: toolResponseTexts(rawResponse) });
       } catch { /* the content rules are skipped for this call */ }
     }
-    // Generate contextual message, then compose it with the tool result (masking, see composeToolOutput)
+
+    // Generate contextual message, then compose it with the tool result (masking and cutting, see composeToolOutput)
     const stateRootForCompose = compressMode() ? await resolveOmcStateRoot(directory).catch(() => null) : null;
     const pageRecoveryHint = process.env.OMC_PAGE_RECOVERY === '1' ? blockedOutputHint(toolName, toolInput, rawResponse) : null;
     const baseMessage = combineMessages(

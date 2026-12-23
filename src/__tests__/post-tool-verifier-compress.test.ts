@@ -20,7 +20,7 @@ import { resolveOmcStateRoot } from '../../scripts/lib/state-root.mjs';
 const HOOK_PATH = fileURLToPath(new URL('../../scripts/post-tool-verifier.mjs', import.meta.url));
 const KEY = 'sk-ant-api03-a1B2c3D4e5F6g7H8i9J0k1L2m3N4o5P6';
 const bytes = (text: string) => Buffer.byteLength(text, 'utf8');
-const SWITCHES = ['OMC_COMPRESS_OUTPUT', 'OMC_COMPRESS_TOOLS', 'OMC_REDACT_TOOL_OUTPUT'] as const;
+const SWITCHES = ['OMC_COMPRESS_OUTPUT', 'OMC_COMPRESS_TOOLS', 'OMC_COMPUTER', 'OMC_REDACT_TOOL_OUTPUT'] as const;
 
 // About 60 KB of distinct lines with an error line and a summary line; the key sits in the middle, where the cut drops it.
 const bigLog = () => {
@@ -293,6 +293,14 @@ describe('composeToolOutput: masking and content rules with the cut', () => {
     expect(out.updatedToolOutput.stdout).not.toContain('[omc-compressed: ');
   });
 
+  it('writes a budget row when the withheld text replaces the result with the compression alone', () => {
+    const out = withEnv({ OMC_COMPRESS_OUTPUT: '1' }, () =>
+      composeToolOutput({ tool_name: 'Bash', session_id: 'sess-budget', tool_response: bashResult(bigLog()) }, '', { stateRoot, budgetMs: 0 }),
+    );
+    expect(out.updatedToolOutput.stdout).toBe('[output withheld: not scanned]');
+    expect(out.rows).toEqual([expect.objectContaining({ tool_name: 'Bash', reason: 'budget' })]);
+  });
+
   it('keeps the content rules text in the message with the switch on', () => {
     const out = withEnv({ OMC_COMPRESS_OUTPUT: '1' }, () =>
       composeToolOutput({ tool_name: 'Bash', session_id: 'sess-rules', tool_response: bashResult(bigLog()) }, 'message', {
@@ -316,8 +324,17 @@ describe('composeToolOutput: the other default tools and OMC_COMPRESS_TOOLS', ()
     }
   });
 
-  it('keeps an object result of a default tool whose shape is not known', () => {
-    const out = compressed({ tool_name: 'Grep', tool_response: { content: bigLog() } }, { OMC_COMPRESS_OUTPUT: '1' });
+  it('masks but does not cut an object result of a default tool whose shape is not known', () => {
+    const out = compressed({ tool_name: 'Grep', tool_response: { content: bigLog() } }, { OMC_COMPRESS_OUTPUT: '1', OMC_COMPRESS_TOOLS: 'Grep' });
+    expect(out.updatedToolOutput).toEqual({ content: expect.any(String) });
+    expect(out.updatedToolOutput.content).not.toContain(KEY);
+    expect(out.updatedToolOutput.content).not.toContain('[omc-compressed: ');
+    expect(out.updatedToolOutput.content).toContain('ERROR: connection refused on port 5432');
+  });
+
+  it('keeps an object result of a default tool whose shape is not known when masking changed nothing', () => {
+    const plain = bigLog().replace(`ANTHROPIC_API_KEY=${KEY}`, 'no credential here');
+    const out = compressed({ tool_name: 'Grep', tool_response: { content: plain } }, { OMC_COMPRESS_OUTPUT: '1', OMC_COMPRESS_TOOLS: 'Grep' });
     expect(out.updatedToolOutput).toBeUndefined();
   });
 
@@ -326,6 +343,112 @@ describe('composeToolOutput: the other default tools and OMC_COMPRESS_TOOLS', ()
     expect(compressed(data, { OMC_COMPRESS_OUTPUT: '1' }).updatedToolOutput).toBeUndefined();
     const named = compressed(data, { OMC_COMPRESS_OUTPUT: '1', OMC_COMPRESS_TOOLS: 'mcp__srv__search' });
     expect(named.updatedToolOutput).toEqual(expect.stringContaining('[omc-compressed: '));
+  });
+});
+
+describe('composeToolOutput: an MCP result in content blocks', () => {
+  const image = { type: 'image', data: 'iVBORw0KGgo=', mimeType: 'image/png' };
+  const mcpOn = { OMC_COMPRESS_OUTPUT: '1', OMC_COMPRESS_TOOLS: 'mcp__srv__search' };
+  type Block = { type: string; text?: string };
+
+  it('cuts each text block of an array, and keeps the array and the other blocks', () => {
+    const out = compressed({ tool_name: 'mcp__srv__search', session_id: 'sess-mcp-array', tool_response: [{ type: 'text', text: bigLog() }, image] }, mcpOn);
+    const blocks = out.updatedToolOutput as Block[];
+
+    expect(Array.isArray(blocks)).toBe(true);
+    expect(blocks).toHaveLength(2);
+    expect(blocks[0].type).toBe('text');
+    expect(blocks[0].text).toContain('[omc-compressed: ');
+    expect(bytes(blocks[0].text!)).toBeLessThan(bytes(bigLog()));
+    expect(blocks[1]).toEqual(image);
+    expect(out.savings).toHaveLength(1);
+  });
+
+  it('cuts the content list of an object result, and returns the cut blocks', () => {
+    const out = compressed({ tool_name: 'mcp__srv__search', session_id: 'sess-mcp-content', tool_response: { content: [{ type: 'text', text: bigLog() }, image] } }, mcpOn);
+    const blocks = out.updatedToolOutput as Block[];
+
+    expect(Array.isArray(blocks)).toBe(true);
+    expect(blocks[0].text).toContain('[omc-compressed: ');
+    expect(blocks[1]).toEqual(image);
+  });
+
+  it('keeps a block list whose texts are short as it is', () => {
+    const out = compressed({ tool_name: 'mcp__srv__search', session_id: 'sess-mcp-small', tool_response: [{ type: 'text', text: 'short' }, image] }, mcpOn);
+
+    expect(out.updatedToolOutput).toBeUndefined();
+    expect(out.savings).toEqual([]);
+  });
+
+  it('counts the cut block in shadow mode and replaces nothing', () => {
+    const out = compressed({ tool_name: 'mcp__srv__search', session_id: 'sess-mcp-shadow', tool_response: [{ type: 'text', text: bigLog() }] }, { OMC_COMPRESS_OUTPUT: 'shadow', OMC_COMPRESS_TOOLS: 'mcp__srv__search' });
+
+    expect(out.updatedToolOutput).toBeUndefined();
+    expect(out.savings).toHaveLength(1);
+  });
+});
+
+describe('composeToolOutput: a computer-use result whose element tree is cut', () => {
+  it('keeps the tree cut and its focused row, and does not compress the result again', () => {
+    const tool = 'mcp__cua__get_window_state';
+    // The focused row is past the first lines and before the last ones, which the compression would drop.
+    const rows = Array.from({ length: 700 }, (_, i) => `[${i}] AXButton "${'x'.repeat(40)} ${i}"`);
+    rows[350] = '[350] AXTextField "name" focused';
+    const composed = compressed(
+      { tool_name: tool, session_id: 'sess-tree', tool_response: { content: [{ type: 'text', text: rows.join('\n') }] } },
+      { OMC_COMPUTER: '1', OMC_COMPRESS_OUTPUT: '1', OMC_COMPRESS_TOOLS: tool },
+    );
+    expect(composed.updatedToolOutput[0].text).toContain('[tree trimmed:');
+    expect(composed.updatedToolOutput[0].text).toContain(rows[350]);
+    expect(composed.savings).toEqual([]);
+  });
+
+  // A credential in the focused row: the replacement holds it masked, with the redaction switch on or off.
+  const keyTool = 'mcp__cua__get_window_state';
+  const keyTree = (count: number, focusAt: number) =>
+    Array.from({ length: count }, (_, i) =>
+      i === focusAt ? `[${i}] AXTextField "ANTHROPIC_API_KEY=${KEY}" focused` : `[${i}] AXButton "${'x'.repeat(40)} ${i}"`,
+    ).join('\n');
+  const keyResponse = (text: string) => ({ content: [{ type: 'text', text }] });
+
+  it.each(['0', '1'])('masks a large tree with a credential in its focused row (OMC_REDACT_TOOL_OUTPUT=%s)', (redact) => {
+    const composed = compressed(
+      { tool_name: keyTool, session_id: `sess-tree-key-${redact}`, tool_response: keyResponse(keyTree(700, 350)) },
+      { OMC_COMPUTER: '1', OMC_COMPRESS_OUTPUT: '1', OMC_COMPRESS_TOOLS: keyTool, OMC_REDACT_TOOL_OUTPUT: redact },
+    );
+    const text = composed.updatedToolOutput[0].text as string;
+    expect(text).toContain('[tree trimmed:');
+    expect(text).toMatch(/\[350\] AXTextField .*focused/);
+    expect(text).not.toContain(KEY);
+    expect(composed.savings).toEqual([]);
+  });
+
+  it('masks a large tree in shadow mode with the redaction switch off', () => {
+    const composed = compressed(
+      { tool_name: keyTool, session_id: 'sess-tree-key-shadow', tool_response: keyResponse(keyTree(700, 350)) },
+      { OMC_COMPUTER: '1', OMC_COMPRESS_OUTPUT: 'shadow', OMC_COMPRESS_TOOLS: keyTool },
+    );
+    expect(composed.updatedToolOutput[0].text).toContain('[tree trimmed:');
+    expect(composed.updatedToolOutput[0].text).not.toContain(KEY);
+  });
+
+  it('masks a small tree with a credential and does not compress it, with the switch on and the redaction switch off', () => {
+    const composed = compressed(
+      { tool_name: keyTool, session_id: 'sess-tree-small-key', tool_response: keyResponse(keyTree(120, 60)) },
+      { OMC_COMPUTER: '1', OMC_COMPRESS_OUTPUT: '1', OMC_COMPRESS_TOOLS: keyTool },
+    );
+    expect(composed.updatedToolOutput[0].text).not.toContain(KEY);
+    expect(composed.updatedToolOutput[0].text).toMatch(/\[60\] AXTextField .*focused/);
+    expect(composed.savings).toEqual([]);
+  });
+
+  it('leaves a small tree without a credential unchanged, with the switch on', () => {
+    const composed = compressed(
+      { tool_name: keyTool, session_id: 'sess-tree-small-plain', tool_response: keyResponse(keyTree(120, 60).replace(KEY, 'plain')) },
+      { OMC_COMPUTER: '1', OMC_COMPRESS_OUTPUT: '1', OMC_COMPRESS_TOOLS: keyTool },
+    );
+    expect(composed.updatedToolOutput).toBeUndefined();
+    expect(composed.savings).toEqual([]);
   });
 });
 
@@ -399,6 +522,21 @@ describe('the hook process', () => {
     expect(sessions).toContain('hook-same-day');
   });
 
+  it('prunes the log again once the stamp is more than a day old', () => {
+    const old = new Date(Date.now() - 40 * 24 * 3600 * 1000).toISOString();
+    appendFileSync(savingsPath(), JSON.stringify({ ts: old, session: 'old-stale', agent: null, tool: 'Bash', kind: 'log', rule: null, before: 60000, after: 3000, shadow: true }) + '\n');
+    const stamp = `${savingsPath()}.pruned`;
+    writeFileSync(stamp, '');
+    const dayAgo = new Date(Date.now() - 2 * 24 * 3600 * 1000);
+    utimesSync(stamp, dayAgo, dayAgo);
+
+    runHook({ tool_name: 'Bash', session_id: 'hook-stale-stamp', tool_response: bashResult(bigLog()) }, { OMC_COMPRESS_OUTPUT: 'shadow' });
+
+    const sessions = readFileSync(savingsPath(), 'utf8').trim().split('\n').map((line) => JSON.parse(line).session);
+    expect(sessions).not.toContain('old-stale');
+    expect(sessions).toContain('hook-stale-stamp');
+  });
+
   it('removes the stored originals of sessions idle for 30 days, with the old rows', () => {
     const idle = join(stateRoot, 'state', 'compress', 'sess-idle');
     mkdirSync(idle, { recursive: true });
@@ -411,5 +549,64 @@ describe('the hook process', () => {
 
     expect(existsSync(idle)).toBe(false);
     expect(existsSync(join(stateRoot, 'state', 'compress', 'sess-store'))).toBe(true);
+  });
+});
+
+describe('composeToolOutput: a stored secret literal in the shadow and on modes, and a failed masking', () => {
+  const LIT = 'stored-literal-7f3a9c2e';
+  const MASK_NOTICE = '[REDACT] masking failed';
+  const withLiteral = (data: Record<string, unknown>, env: Record<string, string>) =>
+    withEnv(env, () => composeToolOutput(data, '', { stateRoot, literals: [LIT] }));
+  const literalStdout = bigLog().replace('ERROR: connection refused on port 5432', `ERROR: ${LIT} refused on port 5432`);
+  const failingResponse = () => {
+    const response = {};
+    Object.defineProperty(response, 'stdout', { enumerable: true, get() { throw new Error('boom'); } });
+    return response;
+  };
+
+  it.each(['shadow', '1'])('masks a credential and the literal in a computer-use tree (OMC_COMPRESS_OUTPUT=%s)', (mode) => {
+    const rows = Array.from({ length: 700 }, (_, i) => (i === 350 ? `[350] AXTextField "${KEY} ${LIT}" focused` : `[${i}] AXButton "${'x'.repeat(40)} ${i}"`));
+    const out = withLiteral(
+      { tool_name: 'mcp__cua__get_window_state', session_id: `sess-lit-tree-${mode}`, tool_response: { content: [{ type: 'text', text: rows.join('\n') }] } },
+      { OMC_COMPUTER: '1', OMC_COMPRESS_OUTPUT: mode },
+    );
+    const text = out.updatedToolOutput[0].text as string;
+    expect(text).toContain('[tree trimmed:');
+    expect(text).toMatch(/\[350\] AXTextField .*focused/);
+    expect(text).not.toContain(KEY);
+    expect(text).not.toContain(LIT);
+  });
+
+  it('replaces the Bash stdout with its masked text in shadow mode when a literal is stored', () => {
+    const out = withLiteral({ tool_name: 'Bash', session_id: 'sess-lit-shadow', tool_response: bashResult(literalStdout) }, { OMC_COMPRESS_OUTPUT: 'shadow' });
+    expect(out.updatedToolOutput.stdout).toContain('ERROR:');
+    expect(out.updatedToolOutput.stdout).not.toContain(LIT);
+    expect(out.updatedToolOutput.stdout).not.toContain(KEY);
+  });
+
+  it('stores the masked original and replaces the stdout in on mode, with neither the literal nor the credential', () => {
+    const session = 'sess-lit-on';
+    const out = withLiteral({ tool_name: 'Bash', session_id: session, tool_response: bashResult(literalStdout) }, { OMC_COMPRESS_OUTPUT: '1' });
+    const replacement = JSON.stringify(out.updatedToolOutput);
+    expect(replacement).not.toContain(LIT);
+    expect(replacement).not.toContain(KEY);
+    const dir = join(stateRoot, 'state', 'compress', session);
+    const originals = readdirSync(dir).map((name) => readFileSync(join(dir, name), 'utf8'));
+    expect(originals.length).toBeGreaterThan(0);
+    for (const original of originals) {
+      expect(original).not.toContain(LIT);
+      expect(original).not.toContain(KEY);
+    }
+  });
+
+  it.each(['shadow', '1'])('replaces the result with the masking notice when masking fails with a stored literal (OMC_COMPRESS_OUTPUT=%s)', (mode) => {
+    const out = withLiteral({ tool_name: 'Bash', tool_response: failingResponse() }, { OMC_COMPRESS_OUTPUT: mode });
+    expect(out.updatedToolOutput).toBe(MASK_NOTICE);
+    expect(out.message).toContain(MASK_NOTICE);
+  });
+
+  it('sets no replacement when masking fails with the compression alone and no stored literal', () => {
+    const out = withEnv({ OMC_COMPRESS_OUTPUT: '1' }, () => composeToolOutput({ tool_name: 'Bash', tool_response: failingResponse() }, '', { stateRoot }));
+    expect(out.updatedToolOutput).toBeUndefined();
   });
 });
