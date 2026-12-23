@@ -64,11 +64,13 @@ describe('observation source of the mem index', () => {
     expect(hits.every((hit) => hit.kind === 'observation')).toBe(true);
   });
 
-  it('indexes nothing without the switch', () => {
+  it('indexes no observation without the switch, though the transcript is indexed', () => {
     delete process.env.OMC_OBSERVATIONS;
     const store = openMemStore(root);
 
-    expect(indexMemSources(store, root)).toBe(0);
+    indexMemSources(store, root);
+
+    expect(searchMem(store, root, { query: 'auth', kind: 'observation' })).toEqual([]);
   });
 
   it('leaves observations out of a default search, and finds summaries with kind summary', () => {

@@ -470,6 +470,7 @@ describe('observer run', () => {
     }
     const stored = JSON.stringify([observation, summary]) + indexed;
     expect(indexed).toContain('kept');
+    expect(indexed).toContain('learned:');
     expect(stored).not.toContain('AAAAAAAAAAAAAAAAAAAA');
     expect(stored).not.toContain('BBBBBBBBBBBBBBBBBBBB');
     expect(stored).not.toContain('hidden');

@@ -247,11 +247,14 @@ export interface MemSearchOptions {
 
 /**
  * The rows of the project that match the query, best first, one per row id. An observation or summary row counts only when its
- * session belongs to the project; the filter runs before the limit, so other projects' rows never take a slot.
+ * session belongs to the project. The filter runs on the pool that search returns: at most SEARCH_CANDIDATES (50) best sources
+ * across both tables. Rows of other projects in that pool take no slot of the result, but they can push this project's own rows
+ * out of the pool, so the result may hold fewer than `limit` rows.
  */
 export function searchMem(store: FtsStore | null, projectRoot: string, options: MemSearchOptions): MemHit[] {
   const limit = options.limit ?? 10;
   if (!Number.isInteger(limit) || limit < 1 || limit > 20) throw new TypeError('limit must be 1..20');
+  if (!store) return [];
   const hits = search(store, options.query, {
     limit: SEARCH_CANDIDATES,
     kind: options.kind ?? kindOf(projectRoot),
