@@ -1080,6 +1080,19 @@ async function main() {
 
     const rawDirectory = data.cwd || data.directory || process.cwd();
     const directory = validateCwd(rawDirectory);
+    // A /clear or /resume hands the teams of this host to the new session. It also runs outside git and outside a workspace: the
+    // SessionEnd marker belongs to the host. Needs the plugin dist (CLAUDE_PLUGIN_ROOT); without it the team keeps its previous leader.
+    const transitionSessionId = data.sessionId || data.session_id || data.sessionid || '';
+    if ((data.source === 'clear' || data.source === 'resume') && transitionSessionId && process.env.CLAUDE_PLUGIN_ROOT) {
+      try {
+        const { rebindSessionOwnedTeamsOnTransition } = await import(
+          pathToFileURL(join(process.env.CLAUDE_PLUGIN_ROOT, 'dist', 'hooks', 'session-end', 'index.js')).href
+        );
+        await rebindSessionOwnedTeamsOnTransition(directory ?? rawDirectory, transitionSessionId, data.source);
+      } catch (error) {
+        process.stderr.write(`[OMC] session-start: team leader hand-over not run: ${error?.message ?? error}\n`);
+      }
+    }
     if (directory === null) {
       // No workspace here, but the registry update checks do not need one, so
       // the HUD update cache still refreshes for users who launch Claude Code
@@ -1126,18 +1139,6 @@ async function main() {
     let pendingRestore = null;
     let pendingRestoreMessage = null;
 
-    // A /clear or /resume hands the teams of this host to the new session: SessionEnd left a marker for the host.
-    // Needs the plugin dist (CLAUDE_PLUGIN_ROOT); without it the team keeps its previous leader.
-    if ((data.source === 'clear' || data.source === 'resume') && sessionId && process.env.CLAUDE_PLUGIN_ROOT) {
-      try {
-        const { rebindSessionOwnedTeamsOnTransition } = await import(
-          pathToFileURL(join(process.env.CLAUDE_PLUGIN_ROOT, 'dist', 'hooks', 'session-end', 'index.js')).href
-        );
-        await rebindSessionOwnedTeamsOnTransition(directory, sessionId, data.source);
-      } catch {
-        // dist/ is missing or the hand-over failed: the team keeps its previous owner.
-      }
-    }
 
     // Restore the newest PreCompact checkpoint after compaction (issue #3730).
     // Only fires when Claude Code signals the session resumed from compaction

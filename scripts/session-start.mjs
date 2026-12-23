@@ -1958,6 +1958,19 @@ async function main() {
 
     const rawDirectory = data.cwd || data.directory || process.cwd();
     const directory = validateCwd(rawDirectory);
+    // A /clear or /resume hands the teams of this host to the new session. It also runs outside git and outside a workspace: the
+    // SessionEnd marker belongs to the host, and SessionEnd does not depend on a workspace either.
+    const transitionSessionId = data.sessionId || data.session_id || data.sessionid || '';
+    if ((data.source === 'clear' || data.source === 'resume') && transitionSessionId) {
+      try {
+        const { rebindSessionOwnedTeamsOnTransition } = await import(
+          pathToFileURL(join(getRuntimeBaseDir(), 'dist', 'hooks', 'session-end', 'index.js')).href
+        );
+        await rebindSessionOwnedTeamsOnTransition(directory ?? rawDirectory, transitionSessionId, data.source);
+      } catch (error) {
+        process.stderr.write(`[OMC] session-start: team leader hand-over not run: ${error?.message ?? error}\n`);
+      }
+    }
     if (directory === null) {
       // No workspace here, but the registry update checks do not need one, so
       // the HUD update cache still refreshes for users who launch Claude Code
@@ -2117,17 +2130,6 @@ async function main() {
 
     // On-request handoff (opt-in OMC_HANDOFF=1): a clear in the same host process injects the handoff file the session recorded.
     // The block is fitted after the other messages, and claimed only once the final context carries it (see below).
-    // A /clear or /resume hands the teams of this host to the new session: SessionEnd left a marker for the host.
-    if ((data.source === 'clear' || data.source === 'resume') && sessionId) {
-      try {
-        const { rebindSessionOwnedTeamsOnTransition } = await import(
-          pathToFileURL(join(getRuntimeBaseDir(), 'dist', 'hooks', 'session-end', 'index.js')).href
-        );
-        await rebindSessionOwnedTeamsOnTransition(directory, sessionId, data.source);
-      } catch {
-        // dist/ is missing or the hand-over failed: the team keeps its previous owner.
-      }
-    }
     let handoffClaim = null;
     if (data.source === 'clear' && sessionId && process.env.OMC_HANDOFF === '1') {
       try {

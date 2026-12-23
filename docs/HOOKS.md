@@ -510,6 +510,14 @@ Fires when a session ends.
 
 Saves agent activity, token usage, and other session data to `.omc/sessions/`. If configured, sends completion notifications via Discord, Telegram, or Slack.
 
+#### Team leader hand-over on `/clear` and `/resume`
+
+A `/clear` or `/resume` keeps the workflow in the same pane, so the teams led by the ending session move to the new session. The SessionEnd hook records the ending session in a marker under the state root, keyed by the host process (`OMC_SESSION_OWNER_PID`, else the parent process). The SessionStart of the new session hands the teams over, inside a git worktree and outside git alike. Three rules apply:
+
+- A `/resume` into another conversation in the same process moves the live team to that conversation too. The team then closes with force when that conversation ends normally.
+- The marker acts for 30 minutes. A hand-over that fails leaves the marker for the next SessionStart of the same host, and an end that comes before the hand-over keeps the earlier leader sessions in the marker. A failure is printed on stderr.
+- In the template install (`templates/hooks`) the hand-over needs `CLAUDE_PLUGIN_ROOT`. Without it the team keeps the ended session as its leader and must be closed by hand.
+
 #### Last reply in session-idle notifications (`OMC_NOTIFY_LAST_REPLY`)
 
 Opt-in. Set `OMC_NOTIFY_LAST_REPLY=1` to send the first 1500 characters of the last assistant reply in the `session-idle` notification, token-redacted, and in the `{{lastAssistantMessage}}` template variable. The reply is sent only at a verbosity that shows the tmux pane tail (every level except `minimal`); it then replaces the tail. The reply is shown in a code block, so its Markdown does not break the message (a ``` inside the reply is written as `'''`). The reply leaves the machine with the message, so it stays off by default. With the variable unset, the payload and the message are the same as before the switch existed: the pane tail is sent and no reply is sent. The template variable renders empty while the switch is off.

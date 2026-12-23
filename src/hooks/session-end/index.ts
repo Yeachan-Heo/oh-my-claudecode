@@ -13,7 +13,7 @@ import { completeForegroundCleanup, completeForegroundCleanupAndSealCore, prepar
 import { planChainEnqueue } from './chain-enqueuer.js';
 import { spawnSessionEndWorker } from './worker.js';
 import { currentProcessStartIdentity, PROCESS_START_PROBE_TIMEOUT_MS } from '../../team/team-owner-epoch.js';
-import { teamTransitionHostPid, teamTransitionMarkerPath, teamTransitionRoot, type TeamLeaderTransitionMarker } from './team-leader-transition.js';
+import { readPendingTransitionMarker, teamTransitionHostPid, teamTransitionMarkerPath, teamTransitionRoot } from './team-leader-transition.js';
 import { replayFileName } from '../subagent-tracker/session-replay.js';
 import {
   AGENT_YIELD_DIRS,
@@ -802,8 +802,7 @@ export async function findSessionOwnedTeams(directory: string, sessionId: string
 const TEAM_KEEPING_SESSION_END_REASONS = new Set(['clear', 'resume']);
 
 // The marker is written by the SessionEnd hook of a /clear or /resume (team-leader-transition.ts). The SessionStart of the successor
-// session hands the team over. A marker older than this does not act.
-const TEAM_TRANSITION_MAX_AGE_MS = 30 * 60_000;
+// session hands the teams over; the marker's age limit is TEAM_TRANSITION_MAX_AGE_MS in that module.
 // A SessionStart that finds teams of another leader but no marker waits this long in total for the SessionEnd of its host.
 const TEAM_TRANSITION_MARKER_WAIT_MS = 500;
 const TEAM_TRANSITION_MARKER_POLL_MS = 50;
@@ -847,30 +846,31 @@ export async function rebindSessionOwnedTeamsOnTransition(directory: string, ses
     await waitForTransitionMarker(markerPath);
     if (!fs.existsSync(markerPath)) return [];
   }
-  // The probe comes before the marker is read and removed: a probe that fails keeps the marker for a later SessionStart of this host.
+  // The probe comes before the marker is read: a probe that fails keeps the marker for a later SessionStart of this host.
   const hostStartedAt = currentProcessStartIdentity(hostPid, PROCESS_START_PROBE_TIMEOUT_MS);
   if (!hostStartedAt) return [];
-  let parsed: unknown = null;
-  try { parsed = JSON.parse(fs.readFileSync(markerPath, 'utf8')); } catch { parsed = null; }
-  fs.rmSync(markerPath, { force: true });
-  const marker = parsed as Partial<TeamLeaderTransitionMarker> | null;
-  if (!marker || marker.schema_version !== 1 || marker.reason !== source
-    || typeof marker.session_id !== 'string' || marker.session_id === sessionId
-    || marker.host_pid !== hostPid || marker.host_started_at !== hostStartedAt
-    || typeof marker.created_at !== 'string') return [];
-  const ageMs = Date.now() - Date.parse(marker.created_at);
-  if (!Number.isFinite(ageMs) || ageMs < 0 || ageMs > TEAM_TRANSITION_MAX_AGE_MS) return [];
+  const marker = readPendingTransitionMarker(markerPath, hostPid, hostStartedAt);
+  if (!marker || marker.reason !== source) {
+    fs.rmSync(markerPath, { force: true });
+    return [];
+  }
 
-  const predecessorSessionId = marker.session_id;
+  // The marker is removed only when every predecessor's teams are handed over: a failed hand-over leaves it for the next SessionStart of this host.
   const { rebindTeamLeaderSession } = await import('../../team/monitor.js');
   const moved: string[] = [];
-  for (const teamName of await findSessionOwnedTeams(root, predecessorSessionId)) {
-    try {
-      if (await rebindTeamLeaderSession(teamName, root, predecessorSessionId, sessionId)) moved.push(teamName);
-    } catch {
-      // The team keeps its previous owner; that owner's cleanup preserves it on a keeping reason.
+  let complete = true;
+  for (const predecessorSessionId of marker.session_ids) {
+    if (predecessorSessionId === sessionId) continue;
+    for (const teamName of await findSessionOwnedTeams(root, predecessorSessionId)) {
+      try {
+        if (await rebindTeamLeaderSession(teamName, root, predecessorSessionId, sessionId)) moved.push(teamName);
+      } catch (error) {
+        complete = false;
+        process.stderr.write(`[omc] team ${teamName}: leader hand-over from session ${predecessorSessionId} failed: ${error instanceof Error ? error.message : String(error)}\n`);
+      }
     }
   }
+  if (complete) fs.rmSync(markerPath, { force: true });
   return moved;
 }
 
