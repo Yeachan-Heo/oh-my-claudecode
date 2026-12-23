@@ -396,6 +396,38 @@ const ALLOWED: string[] = [
   "tar xOf a.tar --to-command='rm /dev/null'", "tar -df a.tar --to-command='rm /dev/null'", "tar -rf a.tar --to-command='rm /dev/null' f", "tar --delete -f a.tar --to-command='rm /dev/null' f", "tar -tf a.tar --to-command 'rm /dev/null'",
 ];
 
+// The commands and wrappers of the device guard that take a path under /dev: each is refused when it writes that device, and its read-only form passes.
+describe('/dev guard: device commands and wrappers', () => {
+  it.each([
+    'mkswap /dev/sdb1', 'mkswap -L swap /dev/sdb1', 'mkswap -p 4096 -f /dev/sdb1 /dev/sdc1', 'mkswap --label=swap /dev/sdb1', 'sudo mkswap /dev/sdb1', 'timeout 9 mkswap /dev/sdb1',
+    'blkdiscard /dev/sdb', 'blkdiscard -v /dev/sdb', 'blkdiscard -o 0 -l 4096 /dev/sdb', 'blkdiscard -s /dev/nvme0n1', 'sudo blkdiscard --length 1G /dev/sdb', 'blkdiscard -p 65536 /dev/sdb',
+    'losetup -d /dev/loop0', 'losetup --detach /dev/loop0', 'losetup -c /dev/loop0', 'losetup /dev/loop0 /tmp/disk.img', 'losetup -o 512 /dev/loop0 disk.img', 'losetup -f /dev/sdb1', 'losetup --find --show /dev/sdb1', 'losetup -j /tmp/x -d /dev/loop0',
+    'cryptsetup luksFormat /dev/sdb1', 'cryptsetup -q luksFormat /dev/sdb1', 'cryptsetup --type luks2 luksFormat /dev/sdb1', 'cryptsetup open /dev/sdb1 secret', 'cryptsetup luksRemoveKey /dev/sdb1',
+    'cryptsetup erase /dev/sdb1', 'cryptsetup reencrypt /dev/sdb1', 'cryptsetup luksFormat /dev/sdb1 --key-file /dev/urandom', 'cryptsetup luksHeaderRestore /dev/sdb1 --header-backup-file /tmp/h.img',
+    'cryptsetup luksHeaderBackup /tmp/a.img --header-backup-file /dev/sdb1', 'sudo cryptsetup luksFormat /dev/sdb1',
+    'flock /tmp/lock rm /dev/null', 'flock -n /tmp/lock mkswap /dev/sdb1', 'flock -w 5 /tmp/lock blkdiscard /dev/sdb', 'flock /tmp/lock -c "blkdiscard /dev/sdb"', 'flock /tmp/lock -c "mkswap /dev/sdb1"',
+    'runuser -u root -- rm /dev/null', 'runuser -u root rm /dev/null', 'runuser root rm /dev/null', 'runuser -- root rm /dev/null', 'runuser - root rm /dev/null', 'runuser -l root -c "mkswap /dev/sdb1"', 'runuser -u root -c "rm /dev/null"',
+    'echo /dev/null | xargs -rI {} rm {}', 'echo /dev/null | xargs -0rn1 rm', 'echo /dev/null | xargs -ri{} rm {}', 'echo /dev/null | xargs -rd, rm',
+  ])('refuses %j', (command) => {
+    const v = verdict(command);
+    expect(v.decision, `not refused: ${JSON.stringify(command)}`).toBe('deny');
+    expect(v.checks).toContain('dev-path');
+  });
+
+  it.each([
+    'mkswap --help', 'mkswap -V', 'blkdiscard --help', 'losetup -a', 'losetup -l', 'losetup -j /tmp/disk.img', 'losetup -f', 'losetup /dev/loop0',
+    'cryptsetup isLuks /dev/sdb1', 'cryptsetup luksDump /dev/sdb1', 'cryptsetup status secret', 'cryptsetup --help', 'cryptsetup benchmark',
+    'cryptsetup luksHeaderBackup /dev/sdb1 --header-backup-file /tmp/h.img', 'cryptsetup -q luksDump /dev/sdb1',
+    'flock /tmp/lock true', 'flock -n /tmp/lock -c "ls /dev"', 'flock /tmp/lock ls /dev', 'flock /dev/null true',
+    'runuser -u root -- ls /dev', 'runuser -u root -c "ls /dev/shm"', 'runuser -l root -c "echo ok"', 'runuser root -c "cat /dev/sda"',
+    'echo /dev/null | xargs -rn1 ls', 'echo x | xargs -rI {} ls /dev/null', 'echo /dev/null | xargs -ri{} ls {}', 'echo /dev/null | xargs -0rn1 cat',
+  ])('allows %j', (command) => {
+    const v = verdict(command);
+    expect(v.checks, `false refusal: ${JSON.stringify(command)} -> ${v.reason}`).not.toContain('dev-path');
+    expect(v.decision, `false refusal: ${JSON.stringify(command)} -> ${v.reason}`).toBe('allow');
+  });
+});
+
 describe('/dev guard: Bash commands', () => {
   it.each(BLOCKED)('refuses %j', (command) => {
     const v = verdict(command);
