@@ -65,6 +65,12 @@ function escapedLine(text: string): string {
 /** A password, passwd or passphrase with a value of no quotes: the rest of its line is masked, spaces included. */
 const PASSWORD_LINE = /(password|passwd|passphrase)(["']?[ \t]*[:=][ \t]*)(?![ \t]*["'])[^\r\n]+/gi;
 /**
+ * A password label right after the word Bearer, with a value on its line: the rest of the line is masked before the Jev masks, whose
+ * Bearer rule would take the label for the token and leave the value. A label with no value after it on its line is left to the rules
+ * that follow.
+ */
+const BEARER_PASSWORD_LINE = /(\bBearer[ \t]+(?:password|passwd|passphrase)["']?[ \t]*[:=])[ \t]*(?=[^ \t\r\n])[^\r\n]+/gi;
+/**
  * A secret label before a quoted value, after `:` or `=`, or a secret flag before one (`--password "..."`). The value is masked
  * up to its closing quote, which may be on a later line.
  */
@@ -136,10 +142,11 @@ function maskAssignedSecrets(text: string): string {
 export function redactSession(session: PublishSession): { session: PublishSession; masks: number } {
   let masks = 0;
   const mask = (text: string): string => {
-    // The assigned-value rules read the raw text first: a label such as `Bearer password:` is still whole for them, so the password
-    // is masked with its label. Then the Jev masks run. Then the assigned-value rules and the token rules run again until the text
-    // stops changing: each can expose a value that the other one masks.
-    let masked: string = maskSecrets(maskAssignedSecrets(text), { keepGitHashes: true });
+    // The Jev masks run first: they read the field names and key headers (`{"Key":"DB_PASSWORD","Value":"x"}`), which a label rule would
+    // mask before they are read. Only a password label right after Bearer is masked before them, as their Bearer rule would take the label
+    // for the token. Then the assigned-value rules and the token rules run again until the text stops changing: each can expose a value
+    // that the other one masks.
+    let masked: string = maskSecrets(text.replace(BEARER_PASSWORD_LINE, '$1****'), { keepGitHashes: true });
     for (let pass = 0; pass < MASK_PASSES; pass++) {
       const next: string = redactTokens(maskAssignedSecrets(masked), { keyShapes: true });
       if (next === masked) break;
