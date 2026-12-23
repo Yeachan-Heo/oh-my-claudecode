@@ -3,7 +3,7 @@ import { execFileSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { finalizeCheck, finalizeInit, finalizeRun } from '../cli/commands/finalize.js';
+import { finalizeCheck, finalizeInit, finalizeRequire, finalizeRun } from '../cli/commands/finalize.js';
 import { loadConfig } from '../config/loader.js';
 import { getOmcRoot } from '../lib/worktree-paths.js';
 // @ts-expect-error the finalize core is a standalone hook-safe JavaScript module
@@ -219,6 +219,36 @@ describe('the finalize section of a repository is read at its top-level', () => 
   });
 });
 
+describe('a subdirectory of the repository reads and arms the state the Stop hook reads', () => {
+  it('finalize run and then finalize check in the subdirectory give COMPLETE', async () => {
+    const dir = makeProject('check-after-run-subdir', {});
+    writeProjectFinalize(dir, [{ name: 'unit', run: 'true', lane: 'unit' }]);
+    const sub = join(dir, 'packages', 'app');
+    mkdirSync(sub, { recursive: true });
+    expect(await finalizeRun({ cwd: sub, out: () => undefined })).toBe(0);
+    const lines: string[] = [];
+    expect(finalizeCheck({ cwd: sub, out: (line) => lines.push(line) })).toBe(0);
+    expect(lines[0]).toBe('verdict: COMPLETE');
+  });
+
+  it('finalize require in the subdirectory arms the gate that the Stop hook reads at the repository top-level', () => {
+    const dir = makeProject('require-subdir', {});
+    writeProjectFinalize(dir, [{ name: 'unit', run: 'true', lane: 'unit' }]);
+    const sub = join(dir, 'packages', 'app');
+    mkdirSync(sub, { recursive: true });
+    const savedFinalize = process.env.OMC_FINALIZE;
+    process.env.OMC_FINALIZE = '1';
+    try {
+      expect(finalizeRequire({ cwd: sub, session: 'require-subdir', out: () => undefined })).toBe(0);
+      const out = evaluateEndGates({ directory: dir, omcRoot: join(dir, '.omc'), sessionId: 'require-subdir', data: { last_assistant_message: 'all done' }, reentry: false });
+      expect(out?.decision).toBe('block');
+    } finally {
+      if (savedFinalize === undefined) delete process.env.OMC_FINALIZE;
+      else process.env.OMC_FINALIZE = savedFinalize;
+    }
+  });
+});
+
 describe('an unreadable project config is reported, not read as no section', () => {
   it('finalize check and finalize run say that the file cannot be read', async () => {
     const dir = makeProject('config-broken', {});
@@ -239,6 +269,7 @@ describe('finalize run refuses a command entry it cannot run, and runs the comma
     ['a name that climbs out of receipts/', { name: '../review', run: 'true' }, 'plain identifier'],
     ['no run', { name: 'unit' }, 'non-empty run'],
     ['a name longer than 64 characters', { name: 'a'.repeat(65), run: 'true' }, 'longer than 64 characters'],
+    ['a misspelt key', { name: 'unit', run: 'true', timeoutsec: 30 }, '"timeoutsec"'],
   ])('%s: exit 1 with a message that names the problem', async (label, command, message) => {
     const dir = makeProject(`refuse-${label.replace(/\W+/g, '-')}`, {});
     writeProjectFinalize(dir, [command as { name: string; run: string }]);

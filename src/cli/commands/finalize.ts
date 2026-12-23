@@ -1,6 +1,6 @@
 import { existsSync, readFileSync } from "fs";
 import { join } from "path";
-import { getOmcRoot } from "../../lib/worktree-paths.js";
+import { getOmcRoot, resolveSessionStateAnchor } from "../../lib/worktree-paths.js";
 // @ts-expect-error the finalize core is a standalone hook-safe JavaScript module
 import { commandProblems, FINALIZE_LANES, recordReview, repoState, runCheck } from "../../../scripts/lib/finalize-receipts.mjs";
 // @ts-expect-error the finalize core is a standalone hook-safe JavaScript module
@@ -122,7 +122,7 @@ export function finalizeCheck({ cwd, lanes, json = false, out = console.log }: F
     return printVerdict({ verdict: "BLOCKED", reasons: [error instanceof Error ? error.message : String(error)], missing: [] }, json, out);
   }
   const result = evaluateFinalize(cwd, {
-    omcRoot: getOmcRoot(cwd),
+    omcRoot: getOmcRoot(resolveSessionStateAnchor(cwd)),
     config,
     lanes,
     network: true,
@@ -145,7 +145,7 @@ export function finalizeRequire({ cwd, session, json = false, out = console.log 
     return 1;
   }
   try {
-    requireFinalize(getOmcRoot(cwd), sessionId);
+    requireFinalize(getOmcRoot(resolveSessionStateAnchor(cwd)), sessionId);
   } catch (error) {
     out(`omc finalize require: ${error instanceof Error ? error.message : String(error)}`);
     return 1;
@@ -177,7 +177,7 @@ export function finalizeRecordReview({ cwd, verdict, evidence, out = console.log
     out("omc finalize record-review: --evidence must say what was reviewed.");
     return 1;
   }
-  const state = repoState(cwd, getOmcRoot(cwd));
+  const state = repoState(cwd, getOmcRoot(resolveSessionStateAnchor(cwd)));
   if (!state.head) {
     out("omc finalize record-review: the repository has no commit to review.");
     return 1;
@@ -214,9 +214,10 @@ export async function finalizeRun({ cwd, out = console.log }: FinalizeRunOptions
     for (const problem of problems) out(`omc finalize run: ${problem.reason}`);
     return 1;
   }
-  // The commands run at the repository top-level, where the config and the receipts are.
+  // The commands run at the repository top-level, where the config is. The receipts go to the state root that the Stop hook reads
+  // for the directory the run was started in (the same anchor as every other finalize reader).
   const root = projectRoot(cwd);
-  const omcRoot = getOmcRoot(root);
+  const omcRoot = getOmcRoot(resolveSessionStateAnchor(cwd));
   const state = repoState(root, omcRoot);
   if (!state.head) {
     out("omc finalize run: the repository has no commit to test.");
