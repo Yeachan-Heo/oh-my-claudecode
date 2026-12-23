@@ -671,12 +671,12 @@ export function reserveTeamInstance(
 }
 
 /** Return the minimal config projection safe to write before startup effects. */
-export function buildTeamInstancePendingConfig(input: BoundTeamInstance): TeamInstancePendingConfig {
+export function buildTeamInstancePendingConfig(input: BoundTeamInstance, leaderCwd: string): TeamInstancePendingConfig {
   const binding = bindingFromBoundInput(input);
   return {
     name: binding.team_name,
     instance_id: binding.instance_id,
-    leader_cwd: binding.cwd,
+    leader_cwd: leaderCwd,
     team_state_root: binding.state_root,
     lifecycle_state: 'starting',
   };

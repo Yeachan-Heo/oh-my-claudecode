@@ -41,6 +41,7 @@ import {
   absPath,
   canonicalTeamStatePath,
   teamStateRoot,
+  canonicalTeamCwd,
   teamOmcRoot,
   teamWorkspaceHash,
 } from "./state-paths.js";
@@ -8009,7 +8010,11 @@ export async function startTeamV2(
       ? { instanceId: config.instanceId }
       : {}),
   });
-  const leaderCwd = instance.cwd;
+  // leaderCwd is the working directory of the team: the leader panel, worker
+  // panels and worktrees, and git. It is the directory the team was started
+  // from. Team identity and state (locks, reservations, state root) stay at
+  // instance.cwd, the repository root, and state paths anchor on it themselves.
+  const leaderCwd = canonicalTeamCwd(resolve(config.cwd));
 
   // Resolve routing snapshot ONCE at team creation. The snapshot is immutable
   // for the team's lifetime (stickiness per plan AC-10): spawn/scaleUp/restart
@@ -8220,12 +8225,12 @@ export async function startTeamV2(
   // Clean up any stale reservations from dead processes BEFORE acquiring the lifecycle lock.
   // This prevents nested lock acquisition and ensures old dead-owner reservations don't block startup.
   try {
-    await cleanupStaleReservations(sanitized, leaderCwd);
+    await cleanupStaleReservations(sanitized, instance.cwd);
   } catch {
     // Best-effort; proceed even if cleanup fails
   }
 
-  return withTeamInstanceLifecycleLock(leaderCwd, sanitized, async () => {
+  return withTeamInstanceLifecycleLock(instance.cwd, sanitized, async () => {
     // A binary swapped after preflight is refused before any state exists.
     for (const [agentType, attestation] of Object.entries(resolvedBinaryAttestations)) {
       assertWorkerBinaryAttested(agentType, attestation);
@@ -8263,7 +8268,7 @@ export async function startTeamV2(
       await rollbackStartedNativeWorktreeStartup({ ...args, instance });
     };
     try {
-      const pendingConfig = buildTeamInstancePendingConfig(instance);
+      const pendingConfig = buildTeamInstancePendingConfig(instance, leaderCwd);
       const pendingConfigPath = absPath(leaderCwd, TeamPaths.config(sanitized));
       await mkdir(join(pendingConfigPath, ".."), { recursive: true });
       await writeFile(
