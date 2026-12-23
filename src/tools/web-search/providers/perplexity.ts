@@ -5,7 +5,8 @@
  */
 
 import { answerRow, resultRow } from '../row.js';
-import type { ProviderContext, WebRow, WebSearchRequest } from '../types.js';
+import { maskSecrets } from '../secrets.js';
+import { WebSearchError, type ProviderContext, type WebRow, type WebSearchRequest } from '../types.js';
 import { listAt, pathOf, requestJson } from './http.js';
 
 const SEARCH_ENDPOINT = 'https://api.perplexity.ai/search';
@@ -18,12 +19,22 @@ export async function searchPerplexity(req: WebSearchRequest, ctx: ProviderConte
   return searchViaOpenRouter(req, ctx, ctx.env.OPENROUTER_API_KEY?.trim() ?? '');
 }
 
+// A 200 response that carries an `error` field is a failure of the provider. An empty list would be cached as a result.
+function rejectErrorBody(body: unknown, env: NodeJS.ProcessEnv): void {
+  const error = pathOf(body, ['error']);
+  if (error === undefined || error === null) return;
+  const detail = pathOf(body, ['error', 'message']);
+  const text = typeof detail === 'string' && detail !== '' ? `: ${maskSecrets(detail, env)}` : '';
+  throw new WebSearchError('perplexity', `the response reports an error${text}`);
+}
+
 async function searchPerplexityApi(req: WebSearchRequest, ctx: ProviderContext, key: string): Promise<WebRow[]> {
   const body = await requestJson('perplexity', ctx, SEARCH_ENDPOINT, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${key}` },
     body: JSON.stringify({ query: req.query, max_results: req.count }),
   });
+  rejectErrorBody(body, ctx.env);
   return listAt(body, ['results']).flatMap((item) => {
     const row = resultRow({
       title: pathOf(item, ['title']),
@@ -42,7 +53,12 @@ async function searchViaOpenRouter(req: WebSearchRequest, ctx: ProviderContext, 
     headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${key}` },
     body: JSON.stringify({ model: OPENROUTER_MODEL, messages: [{ role: 'user', content: req.query }] }),
   });
+  rejectErrorBody(body, ctx.env);
   const message = pathOf(body, ['choices', 0, 'message']);
+  // A response without an answer is a failure too. An empty list would be cached as a result.
+  if (typeof message !== 'object' || message === null) {
+    throw new WebSearchError('perplexity', 'the OpenRouter response has no answer');
+  }
   const rows: WebRow[] = [];
   const answer = answerRow(pathOf(message, ['content']));
   if (answer) rows.push(answer);

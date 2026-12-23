@@ -61,13 +61,18 @@ describe('web_search reply framing', () => {
     expect(text.split('\n')[0]).toContain('"truncated":true');
   });
 
-  it('never splits a surrogate pair when it cuts a text', async () => {
-    const text = await run([{ title: 'Emoji', url: 'https://e.example', description: '\u{1F600}'.repeat(5000) }]);
-    const rows = text.split('\n').filter((line) => line.startsWith('{"kind"'));
-    expect(rows).toHaveLength(1);
-    const parsed = JSON.parse(rows[0]) as WebRow;
-    expect(parsed.snippet ?? '').not.toMatch(/[\uD800-\uDBFF]$/);
-    expect(Buffer.byteLength(text, 'utf8')).toBeLessThanOrEqual(WEB_SEARCH_BUDGET_BYTES);
+  it('never splits a surrogate pair when it cuts a text', () => {
+    // Two rows share one limit. Across the budgets below, the common cap lands on an odd and an even count of
+    // code units for the emoji run, so a unit-level cut leaves a lone surrogate, which JSON writes as an escape.
+    const rows: WebRow[] = [
+      { kind: 'results', url: 'https://e.example/1', snippet: '\u{1F600}'.repeat(5000) },
+      { kind: 'results', url: 'https://e.example/2', snippet: `a${'\u{1F600}'.repeat(5000)}` },
+    ];
+    for (let budget = 1000; budget < 1200; budget += 1) {
+      const text = frameWebSearch(rows, { provider: 'brave', cached: false }, budget);
+      expect(text).not.toMatch(/\\ud[89ab][0-9a-f]{2}/i);
+      expect(Buffer.byteLength(text, 'utf8')).toBeLessThanOrEqual(budget);
+    }
   });
 
   it('keeps the reply within 12,000 bytes when the snippet holds whitespace variants of the end marker', async () => {

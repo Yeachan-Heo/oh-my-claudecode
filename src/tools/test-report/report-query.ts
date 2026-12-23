@@ -239,12 +239,15 @@ function detailText(snapshot: ReportSnapshot, input: DetailQuery): string {
         totalLength: field.length,
       },
     );
-  let end = safeEnd(field, Math.min(field.length, input.offset + MAX_DETAIL_CHARS));
-  // Shorten by the bytes over the budget: the JSON of a fragment is at least one byte per character.
-  while (!fits(build(end)) && end > input.offset) {
-    const over = Buffer.byteLength(build(end), 'utf8') - MAX_RESULT_BYTES;
-    end = safeEnd(field, Math.max(input.offset, end - over));
+  // The result grows with its fragment, so a binary search finds the longest fragment that fits the budget.
+  let low = input.offset;
+  let high = Math.min(field.length, input.offset + MAX_DETAIL_CHARS);
+  while (low < high) {
+    const middle = Math.ceil((low + high) / 2);
+    if (fits(build(safeEnd(field, middle)))) low = middle;
+    else high = middle - 1;
   }
+  const end = safeEnd(field, low);
   if (end === input.offset && end < field.length) {
     throw new ExplorerError('REPORT_TOO_LARGE', 'A detail fragment cannot fit the result budget.');
   }

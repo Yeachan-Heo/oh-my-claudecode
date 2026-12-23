@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, it } from 'vitest';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { buildWebSearchTools } from '../../web-search-tools.js';
 import { clearCache } from '../cache.js';
 import type { FetchInit, FetchLike, WebEnv } from '../types.js';
@@ -95,6 +95,48 @@ describe('web_search with Brave', () => {
     expect(result.isError).toBe(true);
     expect(textOf(result)).toContain('BRAVE_API_KEY');
     expect(calls).toHaveLength(0);
+  });
+
+  it('calls the provider again once the cache window has passed', async () => {
+    const start = Date.parse('2026-01-01T00:00:00Z');
+    vi.useFakeTimers();
+    try {
+      vi.setSystemTime(start);
+      const { calls, fetchImpl } = fakeFetch(200, braveBody);
+      const env = { BRAVE_API_KEY: 'k' };
+      await search(env, fetchImpl, { query: 'same' });
+      vi.setSystemTime(start + 15 * 60_000 - 1);
+      expect(textOf(await search(env, fetchImpl, { query: 'same' }))).toContain('"cached":true');
+      vi.setSystemTime(start + 15 * 60_000);
+      await search(env, fetchImpl, { query: 'same' });
+      expect(calls).toHaveLength(2);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('keys the cache by count, so another count calls the provider again', async () => {
+    const { calls, fetchImpl } = fakeFetch(200, braveBody);
+    const [tool] = buildWebSearchTools({ BRAVE_API_KEY: 'k' }, fetchImpl);
+    await tool.handler({ query: 'same', count: 5 });
+    const other = await tool.handler({ query: 'same', count: 10 });
+    expect(calls).toHaveLength(2);
+    expect(textOf(other)).toContain('"cached":false');
+  });
+
+  it('does not cache a failed search, so the next call asks the provider again', async () => {
+    let attempts = 0;
+    const fetchImpl: FetchLike = async () => {
+      attempts += 1;
+      const failed = attempts === 1;
+      return { ok: !failed, status: failed ? 500 : 200, text: async () => (failed ? 'down' : JSON.stringify(braveBody)) };
+    };
+    const env = { BRAVE_API_KEY: 'k' };
+    expect((await search(env, fetchImpl, { query: 'same' })).isError).toBe(true);
+    const second = await search(env, fetchImpl, { query: 'same' });
+    expect(second.isError).toBeFalsy();
+    expect(textOf(second)).toContain('"cached":false');
+    expect(attempts).toBe(2);
   });
 
   it('rejects an empty query before any request is sent', async () => {
