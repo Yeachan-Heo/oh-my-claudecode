@@ -8,7 +8,7 @@
 
 import { Buffer } from 'node:buffer';
 
-/** Characters of the last user message the `intent` key reads: its start. */
+/** Characters of the last user message the `intent` key reads and the judges see: its start. */
 export const INTENT_CHARS = 200;
 /** Tool calls the `recent_calls` key reads: the last ones of the transcript. */
 export const RECENT_CALLS = 5;
@@ -153,7 +153,7 @@ function keyHolds(key, value, call) {
     case 'exit_code':
       return compareNumber(parseComparison(value), call.exitCode);
     case 'intent':
-      return typeof call.intent === 'string' && call.intent !== '' && patternOf(value).test(call.intent);
+      return typeof call.intent === 'string' && call.intent !== '' && patternOf(value).test(call.intent.slice(0, INTENT_CHARS));
     case 'goal':
       return typeof call.goal === 'string' && call.goal !== '' && patternOf(value).test(call.goal);
     case 'recent_calls':
@@ -175,11 +175,14 @@ export function contextKeysOf(when) {
   return when === undefined ? [] : Object.keys(when).filter((key) => key === 'intent' || key === 'goal' || key === 'recent_calls');
 }
 
-/** The start of the last user message of a transcript (the entries of transcript-reader.mjs), or '' when there is none. */
+/**
+ * The whole last user message of a transcript (the entries of transcript-reader.mjs), or '' when there is none. It is not cut here: a
+ * cut before the secret masking could leave part of a stored value, so the cut to INTENT_CHARS happens after it.
+ */
 export function intentOf(entries) {
   for (let index = entries.length - 1; index >= 0; index--) {
     const entry = entries[index];
-    if (entry.kind === 'user' && typeof entry.text === 'string') return entry.text.slice(0, INTENT_CHARS);
+    if (entry.kind === 'user' && typeof entry.text === 'string') return entry.text;
   }
   return '';
 }

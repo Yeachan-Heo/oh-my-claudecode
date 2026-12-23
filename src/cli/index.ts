@@ -2791,7 +2791,9 @@ changeWindowCmd
   .requiredOption('--as <outcome>', 'landed or dropped')
   .action((options) => {
     process.exitCode = changeWindowResolve({ cwd: process.cwd(), id: options.id, as: options.as });
+  });
 
+/**
  * Review command - Show a code review saved by the report_findings tool
  */
 program
