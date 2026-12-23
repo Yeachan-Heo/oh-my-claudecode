@@ -24,6 +24,7 @@ import {
   type MediaKind,
 } from '../../../scripts/lib/media-jobs.mjs';
 import { providerChain, readMediaConfig, timeoutFor } from '../../../scripts/lib/media-providers.mjs';
+import { isOffRecordEgress } from '../../../scripts/lib/off-record-gate.mjs';
 
 type ToolResult = { content: Array<{ type: 'text'; text: string }>; isError?: boolean };
 
@@ -104,6 +105,10 @@ function liveMsOf(kind: MediaKind): number | undefined {
 }
 
 async function handleCall(kind: MediaKind, args: unknown): Promise<ToolResult> {
+  // The same off-record marker as the PreToolUse refusal (docs/JEV.md). The session id is the one this server read at its start.
+  if (isOffRecordEgress({ sessionId: process.env.CLAUDE_CODE_SESSION_ID })) {
+    return fail(`${kind}_generate is refused: this session is off-record.`);
+  }
   const input = mediaInput.safeParse(args);
   if (!input.success) {
     const details = input.error.issues.map((issue) => `${issue.path.join('.') || 'input'}: ${issue.message}`).join('; ');
