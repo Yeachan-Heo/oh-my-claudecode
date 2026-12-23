@@ -558,7 +558,7 @@ describe('email source in the omc-channel runtime', () => {
       const stderr: string[] = [];
       const child = spawn(process.execPath, ['--import', TSX_LOADER, entry], {
         cwd: root,
-        env: { ...process.env, OMC_CHANNEL_SOURCES: 'email', OMC_EMAIL: email },
+        env: { ...process.env, OMC_CHANNEL: '1', OMC_CHANNEL_SOURCES: 'email', OMC_EMAIL: email },
         stdio: ['pipe', 'ignore', 'pipe'],
       });
       child.stderr?.on('data', (chunk: Buffer) => stderr.push(chunk.toString('utf8')));

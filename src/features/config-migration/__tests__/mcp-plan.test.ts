@@ -4,7 +4,104 @@ import { tmpdir } from 'os';
 import { join } from 'path';
 
 import { parseCodexMcpRegistryEntries } from '../../../installer/mcp-registry.js';
+import { applyMigrationPlan, rollbackMigration } from '../apply.js';
 import { buildMigrationPlan, publicMigrationPlan } from '../plan.js';
+
+describe('config migration: applying MCP servers to a project', () => {
+  let testRoot: string;
+  let projectDir: string;
+  let codexDir: string;
+  let originalEnv: NodeJS.ProcessEnv;
+
+  beforeEach(() => {
+    originalEnv = { ...process.env };
+    testRoot = mkdtempSync(join(tmpdir(), 'omc-migrate-apply-mcp-'));
+    codexDir = join(testRoot, '.codex');
+    projectDir = join(testRoot, 'project');
+    mkdirSync(codexDir, { recursive: true });
+    mkdirSync(projectDir, { recursive: true });
+    process.env.HOME = testRoot;
+    process.env.CODEX_HOME = codexDir;
+    process.env.CLAUDE_CONFIG_DIR = join(testRoot, '.claude');
+    process.env.CLAUDE_MCP_CONFIG_PATH = join(testRoot, '.claude.json');
+    process.env.OMC_HOME = join(testRoot, '.omc');
+    process.env.OMC_MCP_REGISTRY_PATH = join(testRoot, '.omc', 'mcp-registry.json');
+  });
+
+  afterEach(() => {
+    for (const key of Object.keys(process.env)) {
+      if (!(key in originalEnv)) delete process.env[key];
+    }
+    Object.assign(process.env, originalEnv);
+    rmSync(testRoot, { recursive: true, force: true });
+  });
+
+  it('writes a Cursor url server with no type as an http server, and a command server unchanged', () => {
+    mkdirSync(join(projectDir, '.cursor'), { recursive: true });
+    writeFileSync(join(projectDir, '.cursor', 'mcp.json'), JSON.stringify({
+      mcpServers: { remote: { url: 'https://example.test/mcp' }, local: { command: 'node' } },
+    }));
+
+    const plan = buildMigrationPlan({ from: 'cursor', scope: 'project', projectRoot: projectDir });
+    applyMigrationPlan(plan, { overwrite: false });
+
+    const written = JSON.parse(readFileSync(join(projectDir, '.mcp.json'), 'utf-8')).mcpServers;
+    expect(written.remote).toMatchObject({ url: 'https://example.test/mcp', type: 'http' });
+    expect(written.local).toMatchObject({ command: 'node' });
+    expect(written.local.type).toBeUndefined();
+  });
+
+  it('warns that a secret in an argument is written to .mcp.json, and keeps it out of the preview', () => {
+    writeFileSync(join(codexDir, 'config.toml'), [
+      '[mcp_servers.db]',
+      'command = "npx"',
+      'args = ["server-postgres", "postgresql://user:pw-secret@host/db"]',
+      '',
+    ].join('\n'));
+
+    const plan = buildMigrationPlan({ from: 'codex', scope: 'project', projectRoot: projectDir });
+
+    expect(plan.sideEffects).toEqual([
+      `plaintext env, header, argument or url values of db will be written to ${join(projectDir, '.mcp.json')} (usually committed)`,
+    ]);
+    expect(JSON.stringify(publicMigrationPlan(plan))).not.toContain('pw-secret');
+  });
+
+  it('warns about a -e PGPASSWORD argument written to .mcp.json, and keeps its value out of the preview', () => {
+    writeFileSync(join(codexDir, 'config.toml'), [
+      '[mcp_servers.pg]',
+      'command = "docker"',
+      'args = ["run", "-e", "PGPASSWORD=hunter2-value", "postgres-mcp"]',
+      '',
+    ].join('\n'));
+
+    const plan = buildMigrationPlan({ from: 'codex', scope: 'project', projectRoot: projectDir });
+
+    expect(plan.sideEffects).toEqual([
+      `plaintext env, header, argument or url values of pg will be written to ${join(projectDir, '.mcp.json')} (usually committed)`,
+    ]);
+    expect(JSON.stringify(publicMigrationPlan(plan))).not.toContain('hunter2-value');
+  });
+
+  it('restores a project server as the file held it, with keys the import does not carry, when .mcp.json changed after apply', () => {
+    writeFileSync(join(codexDir, 'config.toml'), '[mcp_servers.beta]\ncommand = "beta-bin"\n');
+    const mcpPath = join(projectDir, '.mcp.json');
+    writeFileSync(mcpPath, JSON.stringify({ mcpServers: { beta: { command: 'own-bin', cwd: '/work' } } }));
+
+    const plan = buildMigrationPlan({ from: 'codex', scope: 'project', projectRoot: projectDir });
+    const { id } = applyMigrationPlan(plan, { overwrite: true });
+    const changed = JSON.parse(readFileSync(mcpPath, 'utf-8'));
+    changed.mcpServers.gamma = { command: 'gamma-bin' };
+    writeFileSync(mcpPath, JSON.stringify(changed));
+
+    const result = rollbackMigration(id, projectDir);
+
+    expect(result.refused).toEqual([]);
+    const restored = JSON.parse(readFileSync(mcpPath, 'utf-8')).mcpServers;
+    expect(restored.beta).toEqual({ command: 'own-bin', cwd: '/work' });
+    expect(restored).toHaveProperty('gamma');
+  });
+});
 
 describe('config migration plan: MCP servers', () => {
   let testRoot: string;
@@ -28,7 +125,10 @@ describe('config migration plan: MCP servers', () => {
   });
 
   afterEach(() => {
-    process.env = originalEnv;
+    for (const key of Object.keys(process.env)) {
+      if (!(key in originalEnv)) delete process.env[key];
+    }
+    Object.assign(process.env, originalEnv);
     rmSync(testRoot, { recursive: true, force: true });
   });
 
@@ -148,9 +248,13 @@ describe('config migration plan: MCP servers', () => {
       'command = "alpha-bin"',
       '',
     ].join('\n'));
+    mkdirSync(join(testRoot, '.cursor'), { recursive: true });
+    writeFileSync(join(testRoot, '.cursor', 'mcp.json'), JSON.stringify({
+      mcpServers: { cursorOnly: { command: 'cursor-bin' } },
+    }));
     mkdirSync(join(projectDir, '.cursor'), { recursive: true });
     writeFileSync(join(projectDir, '.cursor', 'mcp.json'), JSON.stringify({
-      mcpServers: { cursorOnly: { command: 'cursor-bin' } },
+      mcpServers: { projectOnly: { command: 'project-bin' } },
     }));
     mkdirSync(join(testRoot, '.omc'), { recursive: true });
     writeFileSync(join(testRoot, '.omc', 'mcp-registry.json'), JSON.stringify({
@@ -192,8 +296,8 @@ describe('config migration plan: MCP servers', () => {
     const plan = buildMigrationPlan({ from: 'codex', scope: 'project', projectRoot: projectDir });
 
     expect(plan.sideEffects).toEqual([
-      `plaintext env or header values of fresh will be written to ${mcpFile} (usually committed)`,
-      `with --overwrite, plaintext env or header values of beta will also be written to ${mcpFile} (usually committed)`,
+      `plaintext env, header, argument or url values of fresh will be written to ${mcpFile} (usually committed)`,
+      `with --overwrite, plaintext env, header, argument or url values of beta will also be written to ${mcpFile} (usually committed)`,
     ]);
   });
 
@@ -203,6 +307,8 @@ describe('config migration plan: MCP servers', () => {
       mcpServers: {
         disabledOne: { command: 'node', disabled: true },
         refOne: { command: 'node', args: ['$' + '{env:TOKEN}'] },
+        wsOne: { command: 'node', args: ['$' + '{workspaceFolder}/server.js'] },
+        upperOne: { command: 'node', args: ['$' + '{API_KEY:-none}'] },
         clean: { command: 'node' },
       },
     }));
@@ -213,7 +319,10 @@ describe('config migration plan: MCP servers', () => {
     expect(byName.get('disabledOne')).toMatchObject({ action: 'conflict' });
     expect(byName.get('disabledOne')?.reason).toMatch(/disabled/);
     expect(byName.get('refOne')).toMatchObject({ action: 'conflict' });
-    expect(byName.get('refOne')?.reason).toMatch(/environment-variable reference/);
+    expect(byName.get('refOne')?.reason).toMatch(/variable reference \$\{env:TOKEN\}/);
+    expect(byName.get('wsOne')).toMatchObject({ action: 'conflict' });
+    expect(byName.get('wsOne')?.reason).toMatch(/variable reference \$\{workspaceFolder\}/);
+    expect(byName.get('upperOne')).toMatchObject({ action: 'add' });
     expect(byName.get('clean')).toMatchObject({ action: 'add' });
   });
 });

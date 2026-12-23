@@ -38,7 +38,14 @@ vi.mock("https", async () => {
   };
 });
 
-import { runNotifySend, type NotifySendDeps } from "../commands/notify.js";
+import { notifyCommand, runNotifySend, type NotifySendDeps } from "../commands/notify.js";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+import { homedir } from "node:os";
+import { basename, join } from "node:path";
+import { setOffRecord } from "../../../scripts/lib/off-record-gate.mjs";
+import { issuePairingCode, pairingPaths } from "../../notifications/platforms/pairing.js";
+import { registerPlatform } from "../../notifications/platforms/registry.js";
 
 const config: NotificationConfig = {
   enabled: true,
@@ -60,11 +67,21 @@ function deps(overrides: Partial<NotifySendDeps> = {}): NotifySendDeps {
       throw new Error("readStdin should not be called");
     },
     stdinIsTTY: true,
+    checkFile: (path: string) => path,
     ...overrides,
   };
 }
 
-const ENV_KEYS = ["OMC_NOTIFY_SEND", "OMC_NOTIFY_SEND_FILE_IN_PROJECT", "OMC_TELEGRAM", "OMC_SLACK"] as const;
+const ENV_KEYS = [
+  "OMC_NOTIFY_SEND",
+  "OMC_NOTIFY_SEND_FILE_IN_PROJECT",
+  "OMC_TELEGRAM",
+  "OMC_TELEGRAM_BOT_TOKEN",
+  "OMC_TELEGRAM_CHAT_ID",
+  "OMC_SLACK",
+  "OMC_OFF_RECORD",
+  "CLAUDE_CODE_SESSION_ID",
+] as const;
 let saved: Record<string, string | undefined>;
 
 beforeEach(() => {
@@ -72,6 +89,8 @@ beforeEach(() => {
   process.env.OMC_NOTIFY_SEND = "1";
   process.env.OMC_TELEGRAM = "1";
   delete process.env.OMC_SLACK;
+  delete process.env.OMC_OFF_RECORD;
+  delete process.env.CLAUDE_CODE_SESSION_ID;
   delete process.env.OMC_NOTIFY_SEND_FILE_IN_PROJECT;
   telegram.requests.length = 0;
   telegram.status = 200;
@@ -315,5 +334,116 @@ describe("runNotifySend", () => {
     expect(outcome.stdout).toHaveLength(1);
     const parsed = JSON.parse(outcome.stdout[0]) as { results: Array<{ platform: string; success: boolean }> };
     expect(parsed.results.map((result) => [result.platform, result.success])).toEqual([["telegram", true]]);
+  });
+
+  it("refuses to send from an off-record session and sends nothing", async () => {
+    process.env.OMC_OFF_RECORD = "1";
+    setOffRecord({ sessionId: "sess-off", offRecord: true });
+    try {
+      const outcome = await runNotifySend({ to: "telegram", message: "hello" }, deps({ sessionId: "sess-off" }));
+
+      expect(outcome.code).toBe(2);
+      expect(outcome.stderr.join("\n")).toContain("off-record");
+      expect(telegram.requests).toHaveLength(0);
+    } finally {
+      setOffRecord({ sessionId: "sess-off", offRecord: false });
+    }
+  });
+
+  it("sends from an on-record session while the off-record switch is on", async () => {
+    process.env.OMC_OFF_RECORD = "1";
+
+    const outcome = await runNotifySend({ to: "telegram", message: "hello" }, deps({ sessionId: "sess-on" }));
+
+    expect(outcome.code).toBe(0);
+    expect(telegram.requests).toHaveLength(1);
+  });
+});
+
+describe("notifyCommand", () => {
+  const startDir = process.cwd();
+  let project: string;
+  let spies: Array<{ mockRestore(): void }> = [];
+
+  beforeEach(() => {
+    project = mkdtempSync(join(homedir(), "omc-notify-file-"));
+    spawnSync("git", ["init", "-q"], { cwd: project, windowsHide: true });
+    mkdirSync(join(project, "packages", "a"), { recursive: true });
+    writeFileSync(join(project, "README.md"), "project readme\n");
+    writeFileSync(join(project, "packages", "a", "README.md"), "package readme\n");
+    process.env.OMC_TELEGRAM_BOT_TOKEN = "123456:ABC";
+    process.env.OMC_TELEGRAM_CHAT_ID = "-1001";
+    process.env.OMC_NOTIFY_SEND_FILE_IN_PROJECT = "1";
+    spies = [vi.spyOn(console, "log").mockImplementation(() => {}), vi.spyOn(console, "error").mockImplementation(() => {})];
+  });
+
+  afterEach(() => {
+    process.chdir(startDir);
+    for (const spy of spies) spy.mockRestore();
+    rmSync(project, { recursive: true, force: true });
+    process.exitCode = undefined;
+  });
+
+  it("reads a relative --file from the directory the command runs in", async () => {
+    process.chdir(join(project, "packages", "a"));
+
+    await notifyCommand().parseAsync(["send", "--to", "telegram", "--file", "README.md", "--quiet"], { from: "user" });
+
+    expect(telegram.requests).toHaveLength(1);
+    expect(sentText()).toBe("package readme");
+  });
+
+  it("refuses a relative --file that resolves outside the project and sends nothing", async () => {
+    const outside = join(project, "..", `${basename(project)}-outside.txt`);
+    writeFileSync(outside, "outside\n");
+    try {
+      process.chdir(join(project, "packages", "a"));
+
+      await notifyCommand().parseAsync(["send", "--to", "telegram", "--file", `../../../${basename(outside)}`], { from: "user" });
+
+      expect(process.exitCode).toBe(2);
+      expect(telegram.requests).toHaveLength(0);
+    } finally {
+      rmSync(outside, { force: true });
+    }
+  });
+
+  it("refuses to send from the off-record session named by CLAUDE_CODE_SESSION_ID and sends nothing", async () => {
+    process.env.OMC_OFF_RECORD = "1";
+    process.env.CLAUDE_CODE_SESSION_ID = "sess-off-cli";
+    setOffRecord({ sessionId: "sess-off-cli", offRecord: true });
+    try {
+      await notifyCommand().parseAsync(["send", "--to", "telegram", "hello"], { from: "user" });
+
+      expect(process.exitCode).toBe(2);
+      expect(console.error).toHaveBeenCalledWith(expect.stringContaining("off-record"));
+      expect(telegram.requests).toHaveLength(0);
+    } finally {
+      setOffRecord({ sessionId: "sess-off-cli", offRecord: false });
+    }
+  });
+
+  it("approves a pairing code for a platform whose adapter takes pairing", async () => {
+    registerPlatform({ id: "pair-chat", send: async () => ({ platform: "pair-chat", success: true }) });
+    const paths = pairingPaths("pair-chat");
+    try {
+      const { code } = issuePairingCode("pair-chat", "alice", paths);
+
+      await notifyCommand().parseAsync(["pair", "approve", "pair-chat", code], { from: "user" });
+
+      expect(process.exitCode).toBeUndefined();
+      expect(console.log).toHaveBeenCalledWith("Paired pair-chat sender alice");
+      expect(JSON.parse(readFileSync(paths.allowFile, "utf-8"))).toEqual({ senders: ["alice"] });
+    } finally {
+      rmSync(paths.pendingFile, { force: true });
+      rmSync(paths.allowFile, { force: true });
+    }
+  });
+
+  it("says that the platform takes no pairing when its adapter cannot send a code", async () => {
+    await notifyCommand().parseAsync(["pair", "approve", "ntfy", "ABCDEF"], { from: "user" });
+
+    expect(console.error).toHaveBeenCalledWith(expect.stringContaining("takes no pairing"));
+    expect(process.exitCode).toBe(1);
   });
 });

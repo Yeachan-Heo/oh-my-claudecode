@@ -233,6 +233,47 @@ describe("notify() -> session-registry integration", () => {
     );
   });
 
+  it("registers feishu messageId in session registry after a chat POST", async () => {
+    const fetchMock = vi.fn(async (input: string | URL, _init?: RequestInit) => {
+      const url = String(input);
+      const data = url.includes("/open-apis/auth/v3/tenant_access_token/internal")
+        ? { code: 0, msg: "ok", tenant_access_token: "t-1", expire: 7200 }
+        : { code: 0, msg: "ok", data: { message_id: "om_sent_1" } };
+      return new Response(JSON.stringify(data), { status: 200, headers: { "Content-Type": "application/json" } });
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    mockGetNotificationConfig.mockReturnValue({
+      enabled: true,
+      feishu: {
+        enabled: true,
+        appId: "cli_test",
+        appSecret: "secret_test",
+        chatId: "oc_chat1",
+      },
+    });
+
+    const result = await notify("session-start", {
+      sessionId: "sess-feishu",
+      projectPath: "/test/project",
+    });
+
+    expect(result).not.toBeNull();
+    expect(result!.results).toContainEqual(expect.objectContaining({ platform: "feishu", success: true, messageId: "om_sent_1" }));
+    expect(fetchMock.mock.calls.some(([url, init]) => String(url).includes("/open-apis/im/v1/messages?receive_id_type=chat_id") && init?.method === "POST")).toBe(true);
+
+    expect(mockRegisterMessage).toHaveBeenCalledTimes(1);
+    expect(mockRegisterMessage).toHaveBeenCalledWith(
+      expect.objectContaining({
+        platform: "feishu",
+        messageId: "om_sent_1",
+        sessionId: "sess-feishu",
+        tmuxPaneId: "%42",
+        event: "session-start",
+      }),
+    );
+  });
+
   it("registers both discord-bot and telegram messageIds when both succeed", async () => {
     vi.stubGlobal(
       "fetch",

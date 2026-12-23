@@ -4,7 +4,7 @@
  */
 import { copyFileSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
-import { getOmcRoot } from '../../lib/worktree-paths.js';
+import { getOmcRoot, resolveSessionStateAnchor } from '../../lib/worktree-paths.js';
 
 export interface AgentSessionRecord {
   id: string;
@@ -16,7 +16,7 @@ export interface AgentSessionRecord {
 }
 
 function storeFile(cwd: string): string {
-  return join(getOmcRoot(cwd), 'state', 'acp', 'agent-sessions.json');
+  return join(getOmcRoot(resolveSessionStateAnchor(cwd)), 'state', 'acp', 'agent-sessions.json');
 }
 
 function readStore(cwd: string): Record<string, AgentSessionRecord> {
