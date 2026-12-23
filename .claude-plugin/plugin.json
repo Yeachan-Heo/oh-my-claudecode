@@ -69,6 +69,7 @@
     "./skills/guard/",
     "./skills/handoff/",
     "./skills/harbor/",
+    "./skills/healthcheck/",
     "./skills/hillclimb/",
     "./skills/hook-author/",
     "./skills/how/",
