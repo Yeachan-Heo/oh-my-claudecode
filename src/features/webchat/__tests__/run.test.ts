@@ -3,6 +3,7 @@ import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'nod
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { readClipboardText } from '../clipboard.js';
+import { WEBCHAT_HEADER } from '../pack.js';
 import { runWebchatLoop, type WebchatRunIo } from '../run.js';
 
 const FENCE = '```';
@@ -68,17 +69,61 @@ describe('omc webchat run', () => {
 
   it('does not apply when the answer at the prompt is not an empty line', async () => {
     let reads = 0;
+    const nextLine = vi.fn(async () => 'n');
     const io = fakeIo({
       readClipboard: () => {
         reads += 1;
         return reads === 1 ? '' : `a.txt\n${FENCE}\nchanged\n${FENCE}\n`;
       },
-      nextLine: vi.fn(async () => 'n'),
+      nextLine,
     });
 
     await runWebchatLoop(root, io, { intervalMs: 1, maxPolls: 3 });
 
+    expect(nextLine).toHaveBeenCalledTimes(1);
+    expect(io.log).toHaveBeenCalledWith('Skipped.');
+    expect(io.log).not.toHaveBeenCalledWith('Applied.');
     expect(readFileSync(join(root, 'a.txt'), 'utf-8')).toBe('one\n');
+  });
+
+  it('does not offer the context package itself when it comes back from the clipboard', async () => {
+    let reads = 0;
+    const nextLine = vi.fn(async () => '');
+    const io = fakeIo({
+      readClipboard: () => {
+        reads += 1;
+        return reads === 1 ? '' : `${WEBCHAT_HEADER}\na.txt\n${FENCE}\nchanged\n${FENCE}\n`;
+      },
+      nextLine,
+    });
+
+    await runWebchatLoop(root, io, { intervalMs: 1, maxPolls: 2 });
+
+    expect(nextLine).not.toHaveBeenCalled();
+    expect(readFileSync(join(root, 'a.txt'), 'utf-8')).toBe('one\n');
+  });
+
+  it('copies again after a failed copy, and logs the same failure once', async () => {
+    let signature = 'before';
+    let sleeps = 0;
+    let copies = 0;
+    const io = fakeIo({
+      fileSignature: () => signature,
+      copyClipboard: vi.fn(() => {
+        copies += 1;
+        if (copies === 2) throw new Error('boom');
+        return 'wl-copy';
+      }),
+      sleep: async () => {
+        sleeps += 1;
+        if (sleeps === 1) signature = 'after';
+      },
+    });
+
+    await runWebchatLoop(root, io, { intervalMs: 1, maxPolls: 3 });
+
+    expect(io.copyClipboard).toHaveBeenCalledTimes(3);
+    expect(vi.mocked(io.log).mock.calls.filter(([line]) => line === 'Not copied: boom')).toHaveLength(1);
   });
 
   it('copies the package again when a listed file changes', async () => {
@@ -197,11 +242,14 @@ describe('omc webchat run', () => {
   });
 
   it('never asks for confirmation for text without a valid block', async () => {
+    let reads = 0;
     const nextLine = vi.fn(async () => '');
-    const io = fakeIo({ readClipboard: () => 'hello there', nextLine });
+    // The first read is the baseline; the text read after it differs, so it is offered and has no block to ask about.
+    const io = fakeIo({ readClipboard: () => (reads++ === 0 ? '' : 'hello there'), nextLine });
 
     await runWebchatLoop(root, io, { intervalMs: 1, maxPolls: 2 });
 
+    expect(io.log).not.toHaveBeenCalledWith('Changes found in the clipboard:');
     expect(nextLine).not.toHaveBeenCalled();
   });
 });

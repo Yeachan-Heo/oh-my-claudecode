@@ -10,7 +10,7 @@ vi.mock('fs', async (importOriginal) => {
 });
 import { execFileSync, spawn } from 'child_process';
 import * as childProcess from 'child_process';
-import { mkdirSync, rmSync, existsSync, readFileSync, statSync, writeFileSync, utimesSync } from 'fs';
+import { mkdirSync, rmSync, existsSync, readFileSync, readlinkSync, statSync, writeFileSync, utimesSync } from 'fs';
 import * as fsModule from 'fs';
 import { join } from 'path';
 import { tmpdir } from 'os';
@@ -25,6 +25,9 @@ import {
   withFileLock,
   lockPathFor,
 } from '../lib/file-lock.js';
+
+// PID namespace this process records in lock payloads on Linux (undefined elsewhere, where no namespace is recorded).
+const ownPidNs = process.platform === 'linux' ? readlinkSync('/proc/self/ns/pid') : undefined;
 
 describe('file-lock', () => {
   let testDir: string;
@@ -113,6 +116,208 @@ describe('file-lock', () => {
 
       // Cleanup
       rmSync(lockPath, { force: true });
+    });
+
+    it.skipIf(process.platform === 'win32')('should take over a lock whose live PID now has another start identity', () => {
+      const spy = vi.spyOn(platform, 'getProcessStartIdentitySync').mockReturnValue('reused-start');
+      try {
+        const lockPath = join(testDir, 'test.lock');
+        writeFileSync(lockPath, JSON.stringify({ pid: process.pid, timestamp: Date.now(), start: 'original-start', ...(ownPidNs ? { ns: ownPidNs } : {}) }));
+        const oldTime = new Date(Date.now() - 60_000);
+        utimesSync(lockPath, oldTime, oldTime);
+
+        const handle = acquireFileLockSync(lockPath, { staleLockMs: 1000 });
+        expect(handle).not.toBeNull();
+        releaseFileLockSync(handle!);
+      } finally {
+        spy.mockRestore();
+      }
+    });
+
+    it('should keep a lock held by a live PID with the same start identity', () => {
+      const spy = vi.spyOn(platform, 'getProcessStartIdentitySync').mockReturnValue('same-start');
+      try {
+        const lockPath = join(testDir, 'test.lock');
+        writeFileSync(lockPath, JSON.stringify({ pid: process.pid, timestamp: Date.now(), start: 'same-start', ...(ownPidNs ? { ns: ownPidNs } : {}) }));
+        const oldTime = new Date(Date.now() - 60_000);
+        utimesSync(lockPath, oldTime, oldTime);
+
+        expect(acquireFileLockSync(lockPath, { staleLockMs: 1000 })).toBeNull();
+      } finally {
+        spy.mockRestore();
+      }
+    });
+
+    it('should keep a legacy lock without a start identity held by a live PID', () => {
+      const spy = vi.spyOn(platform, 'getProcessStartIdentitySync').mockReturnValue('other-start');
+      try {
+        const lockPath = join(testDir, 'test.lock');
+        writeFileSync(lockPath, JSON.stringify({ pid: process.pid, timestamp: Date.now() }));
+        const oldTime = new Date(Date.now() - 60_000);
+        utimesSync(lockPath, oldTime, oldTime);
+
+        expect(acquireFileLockSync(lockPath, { staleLockMs: 1000 })).toBeNull();
+      } finally {
+        spy.mockRestore();
+      }
+    });
+
+    it.skipIf(process.platform === 'win32')('should keep a lock held by a live PID whose current start identity is unreadable', () => {
+      // The owner is the parent process: the own identity read in createLock must not satisfy the assertion.
+      const spy = vi.spyOn(platform, 'getProcessStartIdentitySync').mockReturnValue(null);
+      try {
+        const lockPath = join(testDir, 'test.lock');
+        writeFileSync(lockPath, JSON.stringify({ pid: process.ppid, timestamp: Date.now(), start: 'recorded-start', ...(ownPidNs ? { ns: ownPidNs } : {}) }));
+        const oldTime = new Date(Date.now() - 60_000);
+        utimesSync(lockPath, oldTime, oldTime);
+
+        expect(acquireFileLockSync(lockPath, { staleLockMs: 1000 })).toBeNull();
+        expect(spy).toHaveBeenCalledWith(process.ppid);
+      } finally {
+        spy.mockRestore();
+      }
+    });
+
+    it.skipIf(process.platform === 'win32')('should keep a lock held by a live PID written in another PID namespace with another start identity', () => {
+      const spy = vi.spyOn(platform, 'getProcessStartIdentitySync').mockReturnValue('reused-start');
+      try {
+        const lockPath = join(testDir, 'test.lock');
+        writeFileSync(lockPath, JSON.stringify({ pid: process.ppid, timestamp: Date.now(), start: 'original-start', ns: 'pid:[1]' }));
+        const oldTime = new Date(Date.now() - 60_000);
+        utimesSync(lockPath, oldTime, oldTime);
+
+        expect(acquireFileLockSync(lockPath, { staleLockMs: 1000 })).toBeNull();
+        expect(spy).not.toHaveBeenCalledWith(process.ppid);
+      } finally {
+        spy.mockRestore();
+      }
+    });
+
+    it.skipIf(process.platform !== 'linux')('should keep a lock without a PID namespace held by a live PID on linux', () => {
+      const spy = vi.spyOn(platform, 'getProcessStartIdentitySync').mockReturnValue('reused-start');
+      try {
+        const lockPath = join(testDir, 'test.lock');
+        writeFileSync(lockPath, JSON.stringify({ pid: process.ppid, timestamp: Date.now(), start: 'original-start' }));
+        const oldTime = new Date(Date.now() - 60_000);
+        utimesSync(lockPath, oldTime, oldTime);
+
+        expect(acquireFileLockSync(lockPath, { staleLockMs: 1000 })).toBeNull();
+        expect(spy).not.toHaveBeenCalledWith(process.ppid);
+      } finally {
+        spy.mockRestore();
+      }
+    });
+
+    it.skipIf(process.platform === 'win32')('should keep a fresh lock written between the owner read and its removal', () => {
+      const lockPath = join(testDir, 'test.lock');
+      const judged = JSON.stringify({ pid: process.ppid, timestamp: Date.now() - 60_000, start: 'original-start', ...(ownPidNs ? { ns: ownPidNs } : {}) });
+      const fresh = JSON.stringify({ pid: process.pid, timestamp: Date.now(), start: 'own-start', ...(ownPidNs ? { ns: ownPidNs } : {}) });
+      writeFileSync(lockPath, judged);
+      const oldTime = new Date(Date.now() - 60_000);
+      utimesSync(lockPath, oldTime, oldTime);
+
+      let swapped = false;
+      const spy = vi.spyOn(platform, 'getProcessStartIdentitySync').mockImplementation((pid: number) => {
+        if (pid === process.ppid && !swapped) {
+          // The owner is judged reused here; another process takes the path before this process removes the judged lock.
+          swapped = true;
+          writeFileSync(lockPath, fresh);
+          return 'reused-start';
+        }
+        return pid === process.pid ? 'own-start' : null;
+      });
+      try {
+        expect(acquireFileLockSync(lockPath, { staleLockMs: 1000 })).toBeNull();
+        expect(swapped).toBe(true);
+        expect(readFileSync(lockPath, 'utf-8')).toBe(fresh);
+      } finally {
+        spy.mockRestore();
+      }
+    });
+
+    it.skipIf(process.platform !== 'linux')('should record the own PID namespace in the lock payload on linux', () => {
+      const lockPath = join(testDir, 'test.lock');
+      const handle = acquireFileLockSync(lockPath);
+      expect(handle).not.toBeNull();
+
+      const payload = JSON.parse(readFileSync(lockPath, 'utf-8'));
+      expect(payload.ns).toBe(readlinkSync('/proc/self/ns/pid'));
+      releaseFileLockSync(handle!);
+    });
+
+    it.skipIf(process.platform === 'win32')('should record the own start identity in the lock payload', () => {
+      const lockPath = join(testDir, 'test.lock');
+      const handle = acquireFileLockSync(lockPath);
+      expect(handle).not.toBeNull();
+
+      const payload = JSON.parse(readFileSync(lockPath, 'utf-8'));
+      expect(payload.start).toBe(getProcessStartIdentitySync(process.pid) ?? undefined);
+      releaseFileLockSync(handle!);
+    });
+
+    it.skipIf(process.platform === 'win32')('should read the own start identity at most once per process', () => {
+      const lockPath = join(testDir, 'test.lock');
+      releaseFileLockSync(acquireFileLockSync(lockPath)!);
+
+      const spy = vi.spyOn(platform, 'getProcessStartIdentitySync');
+      try {
+        for (let i = 0; i < 3; i++) {
+          const handle = acquireFileLockSync(lockPath);
+          expect(handle).not.toBeNull();
+          releaseFileLockSync(handle!);
+        }
+        expect(spy).not.toHaveBeenCalled();
+      } finally {
+        spy.mockRestore();
+      }
+    });
+
+    it('should neither record nor trust a start identity on win32', () => {
+      const originalPlatform = Object.getOwnPropertyDescriptor(process, 'platform')!;
+      const spy = vi.spyOn(platform, 'getProcessStartIdentitySync').mockReturnValue('reused-start');
+      Object.defineProperty(process, 'platform', { value: 'win32', configurable: true, enumerable: true, writable: false });
+      try {
+        const lockPath = join(testDir, 'test.lock');
+        const handle = acquireFileLockSync(lockPath);
+        expect(handle).not.toBeNull();
+        expect(JSON.parse(readFileSync(lockPath, 'utf-8')).start).toBeUndefined();
+        releaseFileLockSync(handle!);
+
+        // A legacy payload with a start identity still holds the lock while its live PID is alive.
+        writeFileSync(lockPath, JSON.stringify({ pid: process.pid, timestamp: Date.now(), start: 'original-start' }));
+        const oldTime = new Date(Date.now() - 60_000);
+        utimesSync(lockPath, oldTime, oldTime);
+        expect(acquireFileLockSync(lockPath, { staleLockMs: 1000 })).toBeNull();
+        expect(spy).not.toHaveBeenCalled();
+      } finally {
+        Object.defineProperty(process, 'platform', originalPlatform);
+        spy.mockRestore();
+      }
+    });
+
+    it.skipIf(process.platform === 'win32')('should read the own start identity before creating the lock file', async () => {
+      const lockPath = join(testDir, 'order.lock');
+      const probes: boolean[] = [];
+      // A fresh module instance has an empty per-process identity cache, so the first lock must probe.
+      vi.resetModules();
+      vi.doMock('../platform/index.js', async (importOriginal) => ({
+        ...(await importOriginal<typeof import('../platform/index.js')>()),
+        getProcessStartIdentitySync: () => {
+          probes.push(existsSync(lockPath));
+          return 'ticks:9';
+        },
+      }));
+      try {
+        const fresh = await import('../lib/file-lock.js');
+        const handle = fresh.acquireFileLockSync(lockPath);
+        expect(handle).not.toBeNull();
+        expect(probes).toEqual([false]);
+        expect(JSON.parse(readFileSync(lockPath, 'utf-8')).start).toBe('ticks:9');
+        fresh.releaseFileLockSync(handle!);
+      } finally {
+        vi.doUnmock('../platform/index.js');
+        vi.resetModules();
+      }
     });
 
     it('should keep a fresh incomplete payload during grace but reap a proven dead PID immediately', () => {
