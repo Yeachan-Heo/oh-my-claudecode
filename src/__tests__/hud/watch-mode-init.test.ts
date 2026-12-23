@@ -201,6 +201,7 @@ describe('HUD watch mode initialization', () => {
       resolveToWorktreeRoot: vi.fn((cwd?: string) => cwd ?? '/tmp/worktree'),
       resolveTranscriptPath: vi.fn((transcriptPath?: string) => transcriptPath),
       getOmcRoot: vi.fn(() => '/tmp/worktree/.omc'),
+      resolveSessionStateAnchor: (directory: string) => directory,
       resolveSessionStatePaths: vi.fn(
         (_name: string, sessionId: string | undefined, root: string, options: { fileName: string }) => {
           const path = `${root}/.omc/state/${sessionId ? `sessions/${sessionId}/` : ''}${options.fileName}`;

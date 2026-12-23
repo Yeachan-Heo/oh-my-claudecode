@@ -1,8 +1,8 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
-import { join } from 'path';
-import { resolvePatchTarget } from '../paths.js';
+import { join, win32 } from 'path';
+import { nearestAncestor, resolvePatchTarget } from '../paths.js';
 
 const sandbox = vi.hoisted(() => ({ root: '' }));
 
@@ -29,6 +29,21 @@ beforeEach(() => {
 
 afterEach(() => {
   rmSync(base, { recursive: true, force: true });
+});
+
+describe('nearestAncestor', () => {
+  it('returns the nearest ancestor that holds, with Windows paths', () => {
+    expect(nearestAncestor('C:\\x\\y\\a.txt', (p) => p === 'C:\\x', win32.dirname, 'a.txt')).toBe('C:\\x');
+  });
+
+  it('ends with an error at the fixed point of dirname, for a drive or share that does not exist', () => {
+    expect(() => nearestAncestor('Z:\\x\\a.txt', () => false, win32.dirname, 'Z:\\x\\a.txt')).toThrow(
+      'Cannot resolve Z:\\x\\a.txt',
+    );
+    expect(() => nearestAncestor('\\\\nieistnieje\\udzial\\a.txt', () => false, win32.dirname, 'a.txt')).toThrow(
+      'Cannot resolve a.txt',
+    );
+  });
 });
 
 describe('resolvePatchTarget', () => {
@@ -64,9 +79,45 @@ describe('resolvePatchTarget', () => {
     expect(() => resolvePatchTarget(join(outside, 'new.txt'), false)).toThrow('outside the project root');
   });
 
+  it('resolves an absolute path that names the project through a link, and still refuses .git through it', () => {
+    symlinkSync(sandbox.root, join(base, 'alias'));
+    expect(resolvePatchTarget(join(base, 'alias', 'inside.txt'), true)).toEqual({
+      path: join(sandbox.root, 'inside.txt'),
+      exists: true,
+    });
+    expect(() => resolvePatchTarget(join(base, 'alias', '.git', 'config'), false)).toThrow('inside .git');
+  });
+
+  it('refuses an absolute path through a .git that is a link to a directory inside the project', () => {
+    mkdirSync(join(sandbox.root, 'proj'));
+    mkdirSync(join(sandbox.root, 'gitstore'));
+    writeFileSync(join(sandbox.root, 'gitstore', 'config'), '[core]\n');
+    symlinkSync(join(sandbox.root, 'gitstore'), join(sandbox.root, 'proj', '.git'));
+    expect(() => resolvePatchTarget(join(sandbox.root, 'proj', '.git', 'config'), true)).toThrow('inside .git');
+    expect(() => resolvePatchTarget('proj/.git/config', true)).toThrow('inside .git');
+  });
+
   it('refuses .git/config, also with another letter case', () => {
     expect(() => resolvePatchTarget('.git/config', false)).toThrow('inside .git');
     expect(() => resolvePatchTarget('.GIT/config', false)).toThrow('inside .git');
+  });
+
+  it('refuses the 8.3 short name of .git, which Windows resolves to it', () => {
+    expect(() => resolvePatchTarget('GIT~1/config', false)).toThrow('inside .git');
+    expect(() => resolvePatchTarget('git~2/hooks/pre-commit', false)).toThrow('inside .git');
+  });
+
+  it('refuses .git with a stream name, or with a trailing dot or space that Windows drops', () => {
+    expect(() => resolvePatchTarget('.git::$INDEX_ALLOCATION/config', false)).toThrow('inside .git');
+    expect(() => resolvePatchTarget('.git./config', false)).toThrow('inside .git');
+    expect(() => resolvePatchTarget('.git /config', false)).toThrow('inside .git');
+  });
+
+  it('allows names that only start like .git', () => {
+    expect(resolvePatchTarget('.github/x.txt', false)).toEqual({
+      path: join(sandbox.root, '.github', 'x.txt'),
+      exists: false,
+    });
   });
 
   it('refuses the project root itself', () => {
