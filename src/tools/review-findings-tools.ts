@@ -112,7 +112,6 @@ type ReportFindingsInput = z.infer<typeof reportFindingsRoundsSchema>;
 function reportFindingsSchema(roundsOn: boolean) {
   return roundsOn ? reportFindingsRoundsSchema : reportFindingsPlainSchema;
 }
-}
 
 export interface StoredFinding {
   id?: string;
