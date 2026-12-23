@@ -222,7 +222,10 @@ export interface QueuedWindow {
   attempts: number;
 }
 
-/** Handed-over windows waiting for the model. A full queue refuses the newest live window; an old live window is skipped. */
+/**
+ * Handed-over windows waiting for the model. A full queue refuses the newest live window; an old live window is skipped.
+ * A live window goes ahead of the history reads still waiting (see nextIndex).
+ */
 export class WindowQueue {
   private readonly items: QueuedWindow[] = [];
 
@@ -253,13 +256,32 @@ export class WindowQueue {
 
   take(now: number): QueuedWindow | undefined {
     for (;;) {
-      const item = this.items.shift();
-      if (!item) return undefined;
+      const index = this.nextIndex();
+      if (index < 0) return undefined;
+      const [item] = this.items.splice(index, 1);
       if (!item.delivery.replay && now - item.queuedAt > this.maxWaitMs) {
         this.log('skipped a window that waited too long for the model');
         continue;
       }
       return item;
     }
+  }
+
+  /**
+   * The index of the window to write next. A live window goes before the history reads queued ahead of it, unless an
+   * earlier queued window of its chat is still waiting: the windows of one chat are written in the order they were
+   * queued. Otherwise the oldest window goes.
+   */
+  private nextIndex(): number {
+    if (this.items.length === 0) return -1;
+    const chats = new Set<string>();
+    for (let index = 0; index < this.items.length; index += 1) {
+      const item = this.items[index];
+      const chat = item.window.chatId;
+      if (chats.has(chat)) continue;
+      chats.add(chat);
+      if (!item.delivery.replay) return index;
+    }
+    return 0;
   }
 }

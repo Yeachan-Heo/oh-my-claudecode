@@ -184,6 +184,36 @@ describe('replay keeps every window', () => {
   });
 });
 
+describe('live windows and history reads share the queue', () => {
+  it('writes a live window of another chat ahead of a history read that outlasts the wait limit, and keeps the history in order', async () => {
+    let now = T0;
+    const written: string[] = [];
+    const logs: string[] = [];
+    const observer: ChatObserver = new ChatObserver({
+      sourceId: 'slack',
+      windows: { ...DEFAULT_WINDOW_OPTIONS, maxLines: 1 },
+      includeDirect: false,
+      onlyChats: [],
+      now: () => now,
+      log: message => logs.push(message),
+      handle: async window => {
+        // Each write takes 30 s on the clock, and the timer moves the observer's clock along with it.
+        now += 30_000;
+        observer.tick(now);
+        written.push(window.lines[0].text);
+      },
+    });
+    const backlog = Array.from({ length: 25 }, (_, i) => event({ id: `b${i}`, ts: T0 + i, chatId: 'chat-b', chatName: 'Backlog', thread: `t${i}`, text: `backlog ${i}` }));
+    for (const line of backlog) observer.accept(line, T0, { replay: true });
+    observer.accept(event({ id: 'a1', ts: T0, chatId: 'chat-a', chatName: 'Live', text: 'live a' }), T0);
+    await observer.settle();
+    // The 25 history windows take 12.5 minutes, longer than the 10-minute wait: the live window is written among them, not skipped.
+    expect(written).toContain('live a');
+    expect(written.filter(text => text !== 'live a')).toEqual(backlog.map(line => line.text));
+    expect(logs).toEqual([]);
+  });
+});
+
 describe('model extraction', () => {
   it('sends the window with the secret masked and asks for a single answer', async () => {
     const prompts: string[] = [];
