@@ -2,7 +2,7 @@
  * The tmux adapter of the panel quota wait on native Windows (providerIdentity and providerRunning in tmux-detector.ts).
  * tmux is replaced by the mocked tmux-utils wrappers and Win32_Process by a mocked execFileSync; the platform is set to
  * win32 for each test. Native Windows has no process groups: the program in a pane is the one direct child of the pane's
- * root process, and a shell in the pane is never sent a key.
+ * root process, and a shell in the pane is sent a key only when it has no child.
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { panelQuotaTmux } from '../../features/rate-limit-wait/tmux-detector.js';
@@ -95,12 +95,29 @@ describe('panel quota wait on native Windows', () => {
   });
 
   describe('providerRunning', () => {
-    it('a shell in the pane is never sent a key, with a child or without one: the table is not read', () => {
+    it('a shell in the pane with no child is not running: the key goes to it', () => {
       vi.mocked(tmuxExec).mockReturnValueOnce('0 4242 pwsh\n');
+      vi.mocked(execFileSync).mockReturnValueOnce('0 0\n4242 100 7000\n5000 1 9\n');
       expect(panelQuotaTmux.providerRunning(PANE)).toBe(false);
+      expect(vi.mocked(execFileSync).mock.calls[0][0]).toBe('powershell');
+    });
+
+    it('a shell in the pane with a child runs a wrapper script or the provider: the wait holds, no key', () => {
       vi.mocked(tmuxExec).mockReturnValueOnce('0 4242 cmd.exe\n');
+      vi.mocked(execFileSync).mockReturnValueOnce(TABLE);
+      expect(panelQuotaTmux.providerRunning(PANE)).toBe(true);
+    });
+
+    it('a shell whose only child is older than it is a reused PID, not its child: the key goes to it', () => {
+      vi.mocked(tmuxExec).mockReturnValueOnce('0 4242 pwsh\n');
+      vi.mocked(execFileSync).mockReturnValueOnce('0 0\n4242 100 7000\n4243 4242 1000\n');
       expect(panelQuotaTmux.providerRunning(PANE)).toBe(false);
-      expect(vi.mocked(execFileSync)).not.toHaveBeenCalled();
+    });
+
+    it('a shell whose process table cannot be read is not told apart: null', () => {
+      vi.mocked(tmuxExec).mockReturnValueOnce('0 4242 pwsh\n');
+      vi.mocked(execFileSync).mockImplementationOnce(() => { throw Object.assign(new Error('spawn powershell ENOENT'), { code: 'ENOENT' }); });
+      expect(panelQuotaTmux.providerRunning(PANE)).toBeNull();
     });
 
     it('a program in the pane that is not a shell runs in the foreground: the key goes to it, through the identity check', () => {

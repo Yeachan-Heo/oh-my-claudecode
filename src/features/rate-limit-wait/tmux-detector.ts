@@ -412,6 +412,8 @@ const PRIVATE_SOCKET_NAME = /^o-[0-9a-z]+-[0-9a-z]+-[0-9a-f]{8}\.sock$/;
  * shorter list would be taken for the whole inventory.
  */
 function privateTmuxSockets(): string[] | null {
+  // Native Windows lists no private endpoint: an entry is told apart as a socket by lstat().isSocket() and by its owner
+  // by process.getuid(), and Windows provides neither (getuid is undefined there), so no entry could be listed.
   if (process.platform === 'win32') return [];
   const directory = privateTmuxSocketDirectory();
   let names: string[];
@@ -1041,8 +1043,9 @@ export const panelQuotaTmux = {
  * name alone does not mean the provider is gone: the terminal's foreground process group tells. At the
  * prompt it is the shell's own group; while a wrapper script or the provider runs it is another group.
  *
- * Native Windows has no process groups, so a shell there is never a provider that can be told apart from its own prompt:
- * the result is false and no key goes to the shell.
+ * Native Windows has no process groups, so a shell there counts as running when it has a child in the process table (a
+ * wrapper script or the provider started by the shell), and as exited when it has none: the table tells the prompt from
+ * a child, see windowsShellHasChild.
  */
 function paneProviderRunning(paneId: string, socket?: string, server?: string): boolean | null {
   if (!isTmuxAvailable() || !isValidPaneId(paneId)) {
@@ -1066,7 +1069,7 @@ function paneProviderRunning(paneId: string, socket?: string, server?: string): 
     if (!paneCurrentCommandLooksReady(command)) {
       return true;
     }
-    if (process.platform === 'win32') return false;
+    if (process.platform === 'win32') return windowsShellHasChild(panePid);
     return shellHasForegroundJob(panePid);
   } catch {
     return null;
@@ -1130,6 +1133,17 @@ function windowsProgramIdentity(panePid: number): string | null {
   if (children === null || children.length !== 1) return null;
   const [child] = children;
   return `${child.pid}:${child.startTicks}`;
+}
+
+/**
+ * Whether a shell in the pane runs anything on native Windows: a wrapper script or the provider started by the shell is
+ * its child, and the shell at its own prompt has none. Only a child whose start time is known and not older than the shell
+ * counts (windowsChildrenOf); null when the process table cannot be read.
+ */
+function windowsShellHasChild(shellPid: string): boolean | null {
+  if (!/^\d+$/.test(shellPid)) return null;
+  const children = readWindowsChildrenSync(Number(shellPid));
+  return children === null ? null : children.length > 0;
 }
 
 /** True when a job other than the shell itself holds the terminal of the pane's shell; null when ps cannot tell. */
