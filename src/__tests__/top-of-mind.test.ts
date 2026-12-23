@@ -188,6 +188,21 @@ describe('top-of-mind block (UserPromptSubmit, added by skill-injector)', () => 
     expect(context).not.toContain('Prefer tabs');
   });
 
+  // Before the fix the expired directive was in the block: only priority and text were checked.
+  it('leaves out a high-priority directive whose expiry has passed', () => {
+    writeFile(join(proj, '.omc', 'project-memory.json'), JSON.stringify(projectMemory([
+      { timestamp: 1, directive: 'Freeze src/legacy', context: '', source: 'explicit', priority: 'high', expiresAt: Date.now() - 1000 },
+      { timestamp: 2, directive: 'Never use rm -rf', context: '', source: 'explicit', priority: 'high', expiresAt: Date.now() + 3_600_000 },
+    ])));
+
+    const run = runHook({ OMC_TOP_OF_MIND_DIRECTIVES: '1' });
+
+    expect(run.status).toBe(0);
+    const context = contextOf(run.stdout) ?? '';
+    expect(context).toContain('Never use rm -rf');
+    expect(context).not.toContain('Freeze src/legacy');
+  });
+
   it('cleans each directive when OMC_CONTEXT_TEXT_SANITIZE is on, and writes the text as it is', () => {
     writeFile(join(proj, '.omc', 'project-memory.json'), JSON.stringify(projectMemory([
       {

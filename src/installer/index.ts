@@ -322,6 +322,7 @@ const STANDALONE_HOOK_LIB_FILES = [
   'effect-accept.mjs',
   'effect-guard.mjs',
   'model-routing-override-message.mjs',
+  'patch-targets.mjs',
   'plan-turn-guard.mjs',
   'precompact-publisher.mjs',
   'precompact-restore.mjs',
@@ -1535,6 +1536,9 @@ const PLUGIN_SYNC_PAYLOAD = [
   '.mcp.json',
   'README.md',
   'LICENSE',
+  // The ported skill scripts are Apache-2.0 files, so their notice and the license text travel with them.
+  'NOTICE-qwen-code.md',
+  'LICENSES',
   'package.json',
 ] as const;
 
