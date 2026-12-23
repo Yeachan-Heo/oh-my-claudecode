@@ -16,7 +16,7 @@ import { runGraders, type GradeSource, type GraderOutcome, type Grader } from '.
 export const DEFAULT_ACTIVE_WINDOW_SECONDS = 120;
 
 // Version of the grader rules. A record stored by other rules holds results the current rules would not give, so it is graded again.
-export const GRADER_RULES_VERSION = 2;
+export const GRADER_RULES_VERSION = 3;
 
 const SESSION_ID = /^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/;
 

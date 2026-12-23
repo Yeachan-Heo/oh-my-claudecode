@@ -527,7 +527,7 @@ describe('omc session grade', () => {
     const file = recordFile(root, `${SESSION}.json`);
     expect(file).toBeDefined();
     const record = JSON.parse(readFileSync(file as string, 'utf-8')) as { graders: Record<string, unknown> };
-    delete record.graders.rules;
+    record.graders.rules = 2; // the version before GRADER_RULES_VERSION 3: its results are graded again
     writeFileSync(file as string, JSON.stringify(record));
     const logger = newLogger();
 
