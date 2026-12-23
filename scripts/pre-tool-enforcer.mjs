@@ -18,7 +18,7 @@ import { getClaudeConfigDir } from './lib/config-dir.mjs';
 import { privatePathEntries, privatePathMask } from './lib/jev-private-paths.mjs';
 import { downscaledReadInput, isDownscaleCandidate } from './lib/png-resize.mjs';
 import { walkKernelPath, WRITE_PATH_FIELDS as PLAN_WRITE_PATH_FIELDS, WRITE_TOOLS as PLAN_WRITE_TOOLS } from './lib/kernel-path.mjs';
-import { PATCH_UNDO_TOOL, PATCH_WRITE_TOOL, patchTargetsOf, patchWriterRoot } from './lib/patch-targets.mjs';
+import { CONFLICT_WRITE_TOOL, PATCH_UNDO_TOOL, PATCH_WRITE_TOOL, patchTargetsOf, patchWriterRoot } from './lib/patch-targets.mjs';
 import { carefulLabel, freezeVerdict, guardOmcRoot, readGuardState } from './lib/session-guard.mjs';
 import { renewCacheOccupancy } from './lib/cache-occupancy.mjs';
 import { planDirectories } from './lib/plan-reminder.mjs';
@@ -3397,9 +3397,9 @@ const wholeTexts = [];
 // plan-write-guard.jsonl in OMC_JEV_LOG_DIR or <state dir>/jev, with decision allow or deny; a call without agent_type or
 // with another agent_type adds one row with decision allow and a reason.
 
-/** Every write tool the guards below check: the built-in writers, and the patch and text tools of the opt-in groups. */
+/** Every write tool the guards below check: the built-in writers, the patch and text tools, and conflict_resolve of the opt-in groups. */
 function isWriteTool(toolName) {
-  return PLAN_WRITE_TOOLS.has(toolName) || PATCH_WRITE_TOOL.test(toolName);
+  return PLAN_WRITE_TOOLS.has(toolName) || PATCH_WRITE_TOOL.test(toolName) || CONFLICT_WRITE_TOOL.test(toolName);
 }
 const PLAN_WRITE_DIR = join('.omc', 'plans');
 const PLAN_WRITE_EXT = '.md';
