@@ -31,6 +31,9 @@ export interface CheckOptions {
 
 type CheckContext = CheckOptions & { evidence: PolicyEvidence; omc: OmcStateSource; allRoles: boolean };
 
+/** The label of the managed settings sources in the evidence (evidence.ts). */
+const MANAGED_SETTINGS_LABEL = 'settings.managed';
+
 function finding(checkId: string, ocPath: string, message: string, fixHint: string): PolicyFinding {
   return { checkId, ocPath, message, fixHint };
 }
@@ -210,7 +213,17 @@ function hookCommands(evidence: PolicyEvidence): { command: string; source: Sett
 
 function hookRules(ctx: CheckContext, section: NonNullable<PolicyDocument['hooks']>): PolicyFinding[] {
   const findings: PolicyFinding[] = [];
-  const commands = hookCommands(ctx.evidence);
+  // The highest source that sets disableAllHooks decides. Managed settings switch off every hook. Any other source
+  // switches off only the hooks outside the managed settings, as Claude Code does.
+  const switchSetting = settingValues(ctx.evidence, ['disableAllHooks'])[0];
+  const allCommands = hookCommands(ctx.evidence);
+  let commands = allCommands;
+  if (switchSetting?.value === true) {
+    commands = switchSetting.source.label === MANAGED_SETTINGS_LABEL
+      ? []
+      : allCommands.filter((hook) => hook.source.label === MANAGED_SETTINGS_LABEL);
+  }
+  const switchedOffBy = switchSetting?.value === true ? switchSetting.source.file : undefined;
   for (const required of section.requireCommands ?? []) {
     // The name must stand as a whole word in the command: "pre-tool-enforcer" does not match "pre-tool-enforcer-old".
     const escaped = required.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
@@ -219,8 +232,10 @@ function hookRules(ctx: CheckContext, section: NonNullable<PolicyDocument['hooks
       findings.push(finding(
         'policy/hooks-required-missing',
         'policy.jsonc:hooks.requireCommands',
-        `no hook command contains "${required}"`,
-        `Add a hook that runs "${required}" to .claude/settings.json`,
+        `no hook command in the settings files contains "${required}"; hooks that enabled plugins bring in are not read`,
+        switchedOffBy === undefined
+          ? `Add a hook that runs "${required}" to .claude/settings.json, unless an enabled plugin already provides it`
+          : `Remove disableAllHooks from ${switchedOffBy}, or add a hook that runs "${required}" to .claude/settings.json`,
       ));
     }
   }
@@ -237,6 +252,9 @@ function hookRules(ctx: CheckContext, section: NonNullable<PolicyDocument['hooks
   return findings;
 }
 
+/** A variable name whose last word is a credential word: NPM_TOKEN, DB_PASSWORD, OPENAI_API_KEY. */
+const CREDENTIAL_NAME = /(?:^|[_-])(?:TOKEN|SECRET|PASSWORD|PASSWD|KEY|CREDENTIALS?)$/i;
+
 function envRules(ctx: CheckContext, section: NonNullable<PolicyDocument['env']>): PolicyFinding[] {
   const findings: PolicyFinding[] = [];
   for (const source of ctx.evidence.settings) {
@@ -251,10 +269,12 @@ function envRules(ctx: CheckContext, section: NonNullable<PolicyDocument['env']>
           `Remove "${name}" from env in ${source.file}`,
         ));
       }
-      if (section.denyPlaintextSecrets === true && typeof value === 'string') {
-        // The scan sees the name and the value together, so a key such as API_KEY= is read as a credential label.
-        const hits = classifyPrivateText(`${name}=${value}`, new Set([CATEGORY_CREDENTIAL]));
-        if (hits.length > 0) {
+      if (section.denyPlaintextSecrets === true && typeof value === 'string' && value.trim() !== '') {
+        // A non-empty value is a plaintext credential when its name ends in a credential word (ANTHROPIC_AUTH_TOKEN,
+        // DB_PASSWORD), or when its shape is a credential's under any name. A credential word at the start or in the
+        // middle of a name (TOKEN_BUDGET, PASSWORD_STORE_DIR) is not one.
+        const credential = CREDENTIAL_NAME.test(name) || classifyPrivateText(value, new Set([CATEGORY_CREDENTIAL])).length > 0;
+        if (credential) {
           findings.push(finding(
             'policy/env-plaintext-secret',
             ocPathOf(source, ['env', name]),
@@ -270,20 +290,25 @@ function envRules(ctx: CheckContext, section: NonNullable<PolicyDocument['env']>
 
 function pluginRules(ctx: CheckContext, section: NonNullable<PolicyDocument['plugins']>): PolicyFinding[] {
   const findings: PolicyFinding[] = [];
+  // The closest source that names a plugin decides it, so a false in the project file overrides a true in the user file.
+  const effective = new Map<string, { enabled: unknown; source: SettingsSource }>();
   for (const { value, source } of settingValues(ctx.evidence, ['enabledPlugins'])) {
     if (value === null || typeof value !== 'object' || Array.isArray(value)) continue;
     for (const [plugin, enabled] of Object.entries(value as JsonObject)) {
-      if (enabled !== true) continue;
-      const denied = (section.deny ?? []).includes(plugin);
-      const notAllowed = section.allow !== undefined && section.allow.length > 0 && !section.allow.includes(plugin);
-      if (denied || notAllowed) {
-        findings.push(finding(
-          'policy/plugins-denied',
-          ocPathOf(source, ['enabledPlugins', plugin]),
-          denied ? `plugin "${plugin}" is denied by the policy` : `plugin "${plugin}" is not in the policy allow-list`,
-          `Disable "${plugin}" in enabledPlugins of ${source.file}`,
-        ));
-      }
+      if (!effective.has(plugin)) effective.set(plugin, { enabled, source });
+    }
+  }
+  for (const [plugin, { enabled, source }] of effective) {
+    if (enabled !== true) continue;
+    const denied = (section.deny ?? []).includes(plugin);
+    const notAllowed = section.allow !== undefined && section.allow.length > 0 && !section.allow.includes(plugin);
+    if (denied || notAllowed) {
+      findings.push(finding(
+        'policy/plugins-denied',
+        ocPathOf(source, ['enabledPlugins', plugin]),
+        denied ? `plugin "${plugin}" is denied by the policy` : `plugin "${plugin}" is not in the policy allow-list`,
+        `Disable "${plugin}" in enabledPlugins of ${source.file}`,
+      ));
     }
   }
   return findings;

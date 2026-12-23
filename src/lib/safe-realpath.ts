@@ -8,6 +8,11 @@ export interface SafeRealpathOptions {
    * error other than ENOENT throws instead of falling back to the lexical path.
    */
   strict?: boolean;
+  /**
+   * Resolve with realpathSync.native. On Windows the JS realpath keeps 8.3 short
+   * names (GIT~1) as they are, so a path must be resolved natively to see the name it has on disk.
+   */
+  native?: boolean;
 }
 
 /**
@@ -18,8 +23,9 @@ export interface SafeRealpathOptions {
  */
 export function safeRealpath(p: string, options: SafeRealpathOptions = {}): string {
   const strict = options.strict === true;
+  const realpath = options.native === true ? realpathSync.native : realpathSync;
   try {
-    return realpathSync(p);
+    return realpath(p);
   } catch (err) {
     if (strict && errorCode(err) !== "ENOENT") throw err;
 
@@ -32,7 +38,7 @@ export function safeRealpath(p: string, options: SafeRealpathOptions = {}): stri
       current = parent;
     }
     try {
-      return join(realpathSync(current), ...segments);
+      return join(realpath(current), ...segments);
     } catch (fallbackErr) {
       if (strict) throw fallbackErr;
       return resolve(p);

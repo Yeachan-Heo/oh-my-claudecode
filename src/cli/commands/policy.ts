@@ -206,7 +206,7 @@ export function policyFixCommand(options: PolicyFixOptions): number {
     const findings = checkPolicy(file.policy, evidence, { security: () => getSecurityConfig(cwd) });
     const plan = planFixes(file.policy, findings, evidence);
     for (const change of plan.changes) console.log(`fix: ${describeChange(change)} in ${LOCAL_SETTINGS_RELATIVE_PATH}`);
-    printFindings(plan.manual, false);
+    if (plan.manual.length > 0) printFindings(plan.manual, false);
     if (plan.changes.length === 0 && plan.manual.length === 0) {
       console.log('policy fix: nothing to repair');
       return 0;

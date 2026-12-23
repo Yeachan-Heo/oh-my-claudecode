@@ -12,6 +12,7 @@
  */
 import { maskSecrets } from '../../../scripts/lib/jev-mask.mjs';
 import { redactTokens } from '../../notifications/redact.js';
+import { stripAnsi } from '../../utils/string-width.js';
 
 const MARKER = /\*\*\*/g;
 
@@ -24,6 +25,31 @@ function markerCount(text: string): number {
  * already held is not counted.
  */
 export function redactImportedText(text: string): { value: string; redactions: number } {
-  const masked = maskSecrets(redactTokens(text, { prose: true }), { keepGitHashes: true });
-  return { value: masked, redactions: Math.max(0, markerCount(masked) - markerCount(text)) };
+  const visible = stripAnsi(text);
+  const masked = maskSecrets(redactTokens(visible, { prose: true }), { keepGitHashes: true });
+  return { value: masked, redactions: Math.max(0, markerCount(masked) - markerCount(visible)) };
+}
+
+/**
+ * Redact every string leaf of a JSON value before serialization: JSON encodes control characters such as ESC, so
+ * redacting only the serialized line would leave a coloured credential split across escape text.
+ */
+export function redactJsonValue(value: unknown, redact: (text: string) => string): unknown {
+  if (typeof value === 'string') return redact(value);
+  if (Array.isArray(value)) return value.map((item) => redactJsonValue(item, redact));
+  if (value !== null && typeof value === 'object') {
+    return Object.fromEntries(
+      Object.entries(value as Record<string, unknown>).map(([key, item]) => [key, redactJsonValue(item, redact)]),
+    );
+  }
+  return value;
+}
+
+/**
+ * Redact a JSON value for evidence: redact decoded string values first, serialize, then redact the serialized text again
+ * so contextual rules keep field-name context such as `"password":"..."`.
+ */
+export function redactJsonEvidence(value: unknown, redact: (text: string) => string): string {
+  const serialized = JSON.stringify(redactJsonValue(value, redact)) ?? 'null';
+  return redact(serialized);
 }
