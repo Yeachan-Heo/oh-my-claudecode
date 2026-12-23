@@ -54,6 +54,7 @@ function runPreToolEnforcerWithEnv(
       // threshold cannot mask the gate these tests assert on.
       OMC_READ_BUDGET: '',
       OMC_READ_BUDGET_MAX_LINES: '',
+      CLAUDE_CODE_MANAGED_SETTINGS_PATH: '',
       OMC_ROUTING_FORCE_INHERIT: '',
       OMC_SUBAGENT_MODEL: '',
       CLAUDE_MODEL: '',
@@ -3433,6 +3434,52 @@ describe('pre-tool-enforcer read budget enforcement (issue #4054)', () => {
       const out = hookOutputOf(
         runPreToolEnforcerWithEnv(
           { tool_name: 'Read', toolInput: { file_path: filePath }, cwd: sub, session_id: 'session-rb-skel-sub' },
+          { OMC_READ_SKELETON: '1' },
+        ),
+      );
+      expect(out.updatedInput).toBeUndefined();
+      expect(out.permissionDecision).toBe('deny');
+    });
+
+    it('gives no skeleton while an organization policy source exists, and gates it instead', () => {
+      writeReadBudgetConfig({ maxLines: 50, mode: 'deny' });
+      const configDir = join(tempDir, '.test-home', '.claude');
+      mkdirSync(configDir, { recursive: true });
+      writeFileSync(join(configDir, 'remote-settings.json'), '{}');
+      const filePath = join(tempDir, 'big.ts');
+      writeFileSync(filePath, skeletonSource());
+
+      const out = hookOutputOf(readFullFile(filePath, 'session-rb-skel-org', { OMC_READ_SKELETON: '1' }));
+      expect(out.updatedInput).toBeUndefined();
+      expect(out.permissionDecision).toBe('deny');
+    });
+
+    it('gives no skeleton in auto mode, and gates it instead', () => {
+      writeReadBudgetConfig({ maxLines: 50, mode: 'deny' });
+      const filePath = join(tempDir, 'big.ts');
+      writeFileSync(filePath, skeletonSource());
+
+      const out = hookOutputOf(
+        runPreToolEnforcerWithEnv(
+          { tool_name: 'Read', toolInput: { file_path: filePath }, cwd: tempDir, session_id: 'session-rb-skel-auto', permission_mode: 'auto' },
+          { OMC_READ_SKELETON: '1' },
+        ),
+      );
+      expect(out.updatedInput).toBeUndefined();
+      expect(out.permissionDecision).toBe('deny');
+    });
+
+    it('gives no skeleton in auto mode while an organization policy source exists', () => {
+      writeReadBudgetConfig({ maxLines: 50, mode: 'deny' });
+      const configDir = join(tempDir, '.test-home', '.claude');
+      mkdirSync(configDir, { recursive: true });
+      writeFileSync(join(configDir, 'remote-settings.json'), '{}');
+      const filePath = join(tempDir, 'big.ts');
+      writeFileSync(filePath, skeletonSource());
+
+      const out = hookOutputOf(
+        runPreToolEnforcerWithEnv(
+          { tool_name: 'Read', toolInput: { file_path: filePath }, cwd: tempDir, session_id: 'session-rb-skel-auto-org', permission_mode: 'auto' },
           { OMC_READ_SKELETON: '1' },
         ),
       );
