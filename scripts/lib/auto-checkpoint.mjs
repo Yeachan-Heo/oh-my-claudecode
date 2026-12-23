@@ -11,20 +11,28 @@
 
 import { mkdirSync, readFileSync, renameSync, rmdirSync, statSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
-import { pathToFileURL } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { maskSecrets } from './jev-mask.mjs';
-import { commitTurnChanges, dirtySnapshot, saveDirtyTracked } from './auto-commit.mjs';
+import { commitTurnChanges, dirtySnapshot, repoRoot, saveDirtyTracked } from './auto-commit.mjs';
+import { TOOLPRUNE_MCP_PREFIX } from './toolprune.mjs';
 
-const WRITE_TOOLS = new Set(['Write', 'Edit', 'MultiEdit', 'NotebookEdit', 'Bash']);
+const WRITE_TOOLS = new Set(['Write', 'Edit', 'MultiEdit', 'NotebookEdit', 'Bash', 'PowerShell', 'ast_grep_replace', 'lsp_rename', 'python_repl']);
+// The OMC tool server names its tools mcp__plugin_oh-my-claudecode_t__<name> in the plugin and mcp__t__<name> in an SDK session.
+const OMC_MCP_PREFIXES = [TOOLPRUNE_MCP_PREFIX, 'mcp__t__'];
 const SESSION_ID = /^[A-Za-z0-9_-]{1,128}$/;
 const PROMPT_CHARS = 80;
 const SNAPSHOT_TIMEOUT_MS = 8000;
-const CHECKPOINT_MODULE = new URL('../../dist/features/checkpoint/index.js', import.meta.url);
 // Parallel PreToolUse hooks of one session wait for each other for at most LOCK_WAIT_MS (the hook timeout is 60 s).
 // A lock older than LOCK_STALE_MS was left by a killed process.
 const LOCK_WAIT_MS = 20_000;
 const LOCK_STALE_MS = 60_000;
 const LOCK_POLL = new Int32Array(new SharedArrayBuffer(4));
+
+/** The tool name without the OMC server prefix; other MCP servers keep their full name. */
+function bareToolName(toolName) {
+  const prefix = OMC_MCP_PREFIXES.find((candidate) => toolName.startsWith(candidate));
+  return prefix ? toolName.slice(prefix.length) : toolName;
+}
 
 function statePath(stateDir, sessionId) {
   return join(stateDir, 'sessions', sessionId, 'auto-checkpoint.json');
@@ -92,6 +100,12 @@ function agentLabel(agentId) {
   return safe || 'main';
 }
 
+/** Turn commits are on: OMC_AUTO_COMMIT=1 and the auto-commit switch is not in OMC_SKIP_HOOKS. */
+function turnCommitsOn() {
+  const skipHooks = (process.env.OMC_SKIP_HOOKS || '').split(',').map((s) => s.trim());
+  return process.env.OMC_AUTO_COMMIT === '1' && !skipHooks.includes('auto-commit');
+}
+
 /**
  * UserPromptSubmit: start a new turn of the session. Records the prompt and, when turn commits are on, the dirty files
  * at this point, so that the turn commit later leaves out what the user had changed before the turn.
@@ -101,14 +115,23 @@ export async function onTurn({ sessionId, prompt, cwd, stateDir }) {
   const path = statePath(stateDir, sessionId);
   const previous = readState(path);
   const masked = maskSecrets(prompt).replace(/\s+/g, ' ').trim();
+  const commits = turnCommitsOn();
   const state = {
     turn: (previous?.turn ?? 0) + 1,
     prompt: masked.slice(0, PROMPT_CHARS),
     snapshots: [],
-    startDirty: process.env.OMC_AUTO_COMMIT === '1' ? dirtySnapshot(cwd) : {},
+    // The repository the turn starts in: the turn commit runs only at a Stop in that same repository.
+    root: commits ? repoRoot(cwd) : null,
+    startDirty: {},
     saved: false,
+    wrote: false,
     notified: previous?.notified === true,
   };
+  if (commits) {
+    // Until the snapshot of the dirty files is taken, the previous turn's state must not stand: a turn whose snapshot fails commits nothing.
+    writeState(path, { ...state, commitFailed: true });
+    state.startDirty = dirtySnapshot(cwd);
+  }
   writeState(path, state);
 }
 
@@ -119,13 +142,18 @@ export async function onTurn({ sessionId, prompt, cwd, stateDir }) {
  * that starts while the save or the checkpoint runs waits for it and writes after it.
  */
 export async function onPreTool({ sessionId, toolName, agentId, cwd, stateDir }) {
-  if (!SESSION_ID.test(sessionId) || !WRITE_TOOLS.has(toolName)) return;
+  if (!SESSION_ID.test(sessionId) || typeof toolName !== 'string' || !WRITE_TOOLS.has(bareToolName(toolName))) return;
   const path = statePath(stateDir, sessionId);
   await withStateLock(path, async () => {
     const state = readState(path);
     if (!state || !Number.isInteger(state.turn)) return;
+    // A write tool ran in this turn: the Stop of the turn has something of its own to commit.
+    if (state.wrote !== true) {
+      state.wrote = true;
+      writeState(path, state);
+    }
 
-    if (process.env.OMC_AUTO_COMMIT === '1' && process.env.OMC_AUTO_COMMIT_DIRTY !== 'off' && state.saved !== true) {
+    if (turnCommitsOn() && process.env.OMC_AUTO_COMMIT_DIRTY !== 'off' && state.saved !== true) {
       state.saved = true;
       writeState(path, state);
       const outcome = saveDirtyTracked(cwd);
@@ -138,16 +166,16 @@ export async function onPreTool({ sessionId, toolName, agentId, cwd, stateDir })
     const key = `${state.turn}:${agent}`;
     const snapshots = Array.isArray(state.snapshots) ? state.snapshots : [];
     if (snapshots.includes(key)) return;
-    // The first snapshot of a turn writes no ref when the tree is unchanged since the previous point. Later agents of the
-    // same turn always get their own point, so the agents of one turn stay apart in the list.
-    const firstOfTurn = snapshots.length === 0;
     // The key is recorded before the snapshot: a failed or slow snapshot is not retried by every later tool call.
     state.snapshots = [...snapshots, key];
     writeState(path, state);
 
-    const checkpoint = await import(CHECKPOINT_MODULE);
-    const label = `auto t${state.turn} ${agent}: ${state.prompt}`;
-    checkpoint.createCheckpoint(cwd, label, { shadowFallback: true, skipIfUnchanged: firstOfTurn, timeoutMs: SNAPSHOT_TIMEOUT_MS });
+    // Every agent's first write of a turn is recorded. An unchanged tree writes no point: the turn's alias names the session's
+    // newest point, so --turn still finds the state the turn started from.
+    const checkpoint = await import(pathToFileURL(join(dirname(fileURLToPath(import.meta.url)), '..', '..', 'dist', 'features', 'checkpoint', 'index.js')).href);
+    // The session is part of the label: turn numbers count per session.
+    const label = `auto t${state.turn} ${sessionId}/${agent}: ${state.prompt}`;
+    checkpoint.recordTurnPoint(cwd, sessionId, state.turn, label, { shadowFallback: true, timeoutMs: SNAPSHOT_TIMEOUT_MS });
     checkpoint.pruneCheckpoints(cwd, { prefix: 'auto ', ...checkpoint.autoCheckpointLimits(), shadowFallback: true });
   });
 }
@@ -161,8 +189,13 @@ export async function onStop({ sessionId, cwd, stateDir }) {
   const path = statePath(stateDir, sessionId);
   const state = readState(path);
   if (!state || !Number.isInteger(state.turn)) return { notice: false };
+  // Nothing to commit without a write tool in the turn, and nothing outside the repository the turn started in.
+  if (state.wrote !== true || repoRoot(cwd) !== (state.root ?? null)) return { notice: false };
 
-  const outcome = commitTurnChanges(cwd, { sessionId, turn: state.turn, prompt: state.prompt, startDirty: state.startDirty ?? {} });
+  // A save of the user's files failed in this turn: committing now would take those files into the turn commit.
+  const outcome = state.commitFailed === true
+    ? { failed: true }
+    : commitTurnChanges(cwd, { sessionId, turn: state.turn, prompt: state.prompt, startDirty: state.startDirty ?? {} });
   const notice = outcome.failed && state.notified !== true;
   if (notice) state.notified = true;
   if (outcome.failed) state.commitFailed = true;

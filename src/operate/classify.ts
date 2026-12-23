@@ -3,6 +3,7 @@
  * wording comes from analyzePaneContent, and the pane state from classifyPane; this module adds the classes those
  * two do not have: working, completed, stalled, awaiting_input, api_error, context_full and pane_dead.
  */
+import { hasLiveResumeMenuPrompt, hasLiveWaitAndContinuePrompt } from '../features/rate-limit-wait/tmux-detector.js';
 import type { PaneAnalysisResult } from '../features/rate-limit-wait/types.js';
 import type { PaneState } from '../team/pane-readiness.js';
 import type { TranscriptEntry } from './transcript.js';
@@ -25,7 +26,8 @@ export const QUIET_AFTER_MS = 120_000;
 
 /**
  * The last non-empty lines of a screen where an error or a question counts: the live prompt, the latest error and a
- * permission dialog sit there. Earlier output (a summary, a source listing) does not.
+ * permission dialog sit there. Earlier output (a summary, a source listing) does not. Decoration does not count
+ * toward them: see DECORATION_LINE_PATTERNS.
  */
 export const DECISION_TAIL_LINES = 6;
 
@@ -42,6 +44,24 @@ export const ASKS_FOR_INPUT_PATTERNS: readonly RegExp[] = [
   /\ballow (?:once|always)\b/i,
 ];
 
+/**
+ * The OMC HUD footer lines. They mirror OMC_HUD_STATUS_LINE_PATTERN and OMC_HUD_MODE_LINE_PATTERN in tmux-detector.ts.
+ */
+const HUD_LINE_PATTERNS: readonly RegExp[] = [
+  /^\s*\[OMC#[^\]\s]+\](?:\s*\|.*)?\s*$/i,
+  /^\s*⏵⏵\s+.*\(shift\+tab to cycle\)/i,
+];
+
+/**
+ * Lines of the input frame and the footer that carry no decision: rules, the empty input field and the OMC HUD. Other
+ * footer lines still count toward DECISION_TAIL_LINES.
+ */
+const DECORATION_LINE_PATTERNS: readonly RegExp[] = [
+  /^\s*[-─━═]{3,}\s*$/,
+  /^\s*(?:❯|>)\s*$/,
+  ...HUD_LINE_PATTERNS,
+];
+
 export interface PaneObservation {
   paneAlive: boolean;
   content: string;
@@ -55,30 +75,67 @@ export interface PaneObservation {
 }
 
 function decisionTail(content: string): string {
-  return content.split('\n').filter((line) => line.trim() !== '').slice(-DECISION_TAIL_LINES).join('\n');
+  return content
+    .split('\n')
+    .filter((line) => line.trim() !== '' && !DECORATION_LINE_PATTERNS.some((pattern) => pattern.test(line)))
+    .slice(-DECISION_TAIL_LINES)
+    .join('\n');
+}
+
+function asksForInput(tail: string): boolean {
+  return ASKS_FOR_INPUT_PATTERNS.some((pattern) => pattern.test(tail));
+}
+
+/** The non-empty lines of a screen without the OMC HUD footer, read the way the tmux detector reads a live menu. */
+function screenLines(content: string): string[] {
+  return content.split(/\r?\n/).filter((line) => line.trim() !== '' && !HUD_LINE_PATTERNS.some((pattern) => pattern.test(line)));
 }
 
 /**
- * One class for the observation. The order decides when several apply: a dead pane first, then a limit screen, then,
- * once the pane and its transcript are quiet, a provider error, a full context, a question at the bottom of the screen,
- * and the quiet rules. Anything not decided yet is working. Earlier output and a working pane carry the same words, so
- * the error and question patterns only count on a quiet screen and only in its last lines. A turn that has ended with
- * assistant text is not stopped by an error word: the summary may name one.
+ * A limit screen whose live menu is at its bottom: the limit message above option 1, the same check the omc wait daemon
+ * makes before it sends the key 1. The limit wording alone is talk about limits; the menu is the screen.
+ */
+export function hasLiveLimitMenu(observation: PaneObservation): boolean {
+  if (!observation.analysis.isBlocked) return false;
+  const lines = screenLines(observation.content);
+  return hasLiveResumeMenuPrompt(lines) || hasLiveWaitAndContinuePrompt(lines);
+}
+
+/**
+ * A question or a trust dialog that waits for a key. It needs no quiet window: the start prompt checks it before anything
+ * is typed into the pane.
+ */
+export function screenAsksForInput(observation: PaneObservation): boolean {
+  return observation.state.kind === 'trust' || asksForInput(decisionTail(observation.content));
+}
+
+/**
+ * One class for the observation. The order decides when several apply: a dead pane first, then a window the transcript
+ * shows open, then a limit: the transcript's own limit row, or a live limit menu in a turn that has not ended. Then, once
+ * the pane and its transcript are quiet, a provider error, a full context, a question at the bottom of the screen, and the
+ * quiet rules. Anything not decided yet is working. Earlier output and a working pane carry the same words, so the error
+ * and question patterns only count on a quiet screen and only in its last lines. A turn that has ended with assistant text
+ * is not stopped by an error or a question word: the summary may name one.
  */
 export function classify(observation: PaneObservation): PaneClass {
   if (!observation.paneAlive) return 'pane_dead';
-  if (observation.analysis.isBlocked) return 'rate_limited';
+  // A tool call that opens a window for the user waits for the answer; the transcript is the proof, not the screen. It
+  // comes before the limit, since such a window may offer a "Retry" option that reads like a limit menu.
+  if (observation.lastEntry === 'window_open') return 'awaiting_input';
+  // The provider's own limit row needs no menu. The loop sends a key only when the menu is live (hasLiveLimitMenu).
+  if (observation.lastEntry === 'usage_limit') return 'rate_limited';
+  const turnEnded = observation.lastEntry === 'assistant_text';
+  if (!turnEnded && hasLiveLimitMenu(observation)) return 'rate_limited';
   const transcriptQuiet = observation.transcriptUnchangedMs === null || observation.transcriptUnchangedMs >= QUIET_AFTER_MS;
   const quiet = observation.paneUnchangedMs >= QUIET_AFTER_MS && transcriptQuiet;
-  if (quiet) {
-    const turnEnded = observation.lastEntry === 'assistant_text';
-    const tail = decisionTail(observation.content);
-    if (!turnEnded && API_ERROR_PATTERN.test(tail)) return 'api_error';
-    if (!turnEnded && CONTEXT_FULL_PATTERN.test(tail)) return 'context_full';
-    if (observation.state.kind === 'trust' || ASKS_FOR_INPUT_PATTERNS.some((pattern) => pattern.test(tail))) {
-      return 'awaiting_input';
-    }
-    return turnEnded ? 'completed' : 'stalled';
+  if (!quiet) return 'working';
+  const tail = decisionTail(observation.content);
+  if (!turnEnded) {
+    if (observation.lastEntry === 'context_full' || CONTEXT_FULL_PATTERN.test(tail)) return 'context_full';
+    if (observation.lastEntry === 'api_error' || API_ERROR_PATTERN.test(tail)) return 'api_error';
   }
-  return 'working';
+  if (observation.state.kind === 'trust' || (!turnEnded && asksForInput(tail))) {
+    return 'awaiting_input';
+  }
+  return turnEnded ? 'completed' : 'stalled';
 }

@@ -13,6 +13,7 @@ export interface ProbeTokens {
   telegramBotToken?: string;
   discordBotToken?: string;
   slackBotToken?: string;
+  slackAppToken?: string;
 }
 
 const PROBE_TIMEOUT_MS = 10_000;
@@ -37,7 +38,7 @@ export async function probePlatforms(
     );
   }
   if (tokens.slackBotToken) {
-    probes.slack = await probeSlack(fetchImpl, tokens.slackBotToken);
+    probes.slack = await probeSlack(fetchImpl, tokens.slackBotToken, tokens.slackAppToken);
   }
   return probes;
 }
@@ -65,9 +66,16 @@ async function probeGet(
   }
 }
 
-async function probeSlack(fetchImpl: typeof fetch, token: string): Promise<PlatformProbe> {
+/** The bot token is checked with auth.test; a given app token with apps.connections.open, the call the daemon makes. */
+async function probeSlack(fetchImpl: typeof fetch, botToken: string, appToken?: string): Promise<PlatformProbe> {
+  const bot = await probeSlackMethod(fetchImpl, "https://slack.com/api/auth.test", botToken);
+  if (!bot.ok || appToken === undefined) return bot;
+  return probeSlackMethod(fetchImpl, "https://slack.com/api/apps.connections.open", appToken);
+}
+
+async function probeSlackMethod(fetchImpl: typeof fetch, url: string, token: string): Promise<PlatformProbe> {
   try {
-    const response = await fetchImpl("https://slack.com/api/auth.test", {
+    const response = await fetchImpl(url, {
       method: "POST",
       headers: { Authorization: `Bearer ${token}` },
       signal: AbortSignal.timeout(PROBE_TIMEOUT_MS),

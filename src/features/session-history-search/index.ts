@@ -91,6 +91,14 @@ function getClaudeWorktreeParent(projectRoot: string): string | null {
   return normalizedRoot.slice(0, idx) || null;
 }
 
+/** The roots that belong to a project: its root, the directory it was given as, and the main repository and Claude worktree parent of the root. */
+export function currentProjectRootsOf(projectRoot: string, literalDirectory: string): string[] {
+  return [projectRoot, literalDirectory]
+    .concat(getMainRepoRoot(projectRoot) ?? [])
+    .concat(getClaudeWorktreeParent(projectRoot) ?? [])
+    .filter((value, index, arr): value is string => Boolean(value) && arr.indexOf(value) === index);
+}
+
 export function buildCurrentProjectTargets(projectRoot: string, transcriptProjectRoots: string[] = [projectRoot]): SessionTarget[] {
   const claudeDir = getClaudeConfigDir();
   const projectRoots = new Set<string>(transcriptProjectRoots);
@@ -277,7 +285,7 @@ function buildArchiveTargets(projectRoots?: string[]): SessionTarget[] {
   return targets;
 }
 
-function isWithinProject(projectPath: string | undefined, projectRoots: string[]): boolean {
+export function isWithinProject(projectPath: string | undefined, projectRoots: string[]): boolean {
   if (!projectPath) {
     return false;
   }
@@ -659,10 +667,7 @@ export async function searchSessionHistory(
   const projectFilter = scopeMode === 'project' ? rawOptions.project : undefined;
   const literalWorkingDirectory = rawOptions.workingDirectory ? resolve(rawOptions.workingDirectory) : workingDirectory;
 
-  const currentProjectRoots = workspace ? [workspace.root] : [currentProjectRoot, literalWorkingDirectory]
-    .concat(getMainRepoRoot(currentProjectRoot) ?? [])
-    .concat(getClaudeWorktreeParent(currentProjectRoot) ?? [])
-    .filter((value, index, arr): value is string => Boolean(value) && arr.indexOf(value) === index);
+  const currentProjectRoots = workspace ? [workspace.root] : currentProjectRootsOf(currentProjectRoot, literalWorkingDirectory);
 
   const transcriptProjectRoots = currentProjectRoots.filter((root) => isWithinProject(root, [currentProjectRoot]));
 

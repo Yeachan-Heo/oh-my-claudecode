@@ -25,10 +25,13 @@ export class PendingChannelStore {
     this.deadPath = join(dir, 'dead.jsonl');
   }
 
-  append(event: { eventId: string; content: string; meta: Record<string, string | number> }): void {
+  /** Stores the event as pending. Returns false, and stores nothing, when an event with this id is already pending. */
+  append(event: { eventId: string; content: string; meta: Record<string, string | number> }): boolean {
+    if (this.read().some((row) => row.eventId === event.eventId)) return false;
     mkdirSync(this.dir, { recursive: true, mode: 0o700 });
     const row: PendingChannelEvent = { ...event, redeliveries: 0 };
     appendFileSync(this.pendingPath, `${JSON.stringify(row)}\n`, { mode: 0o600 });
+    return true;
   }
 
   /** Removes the event. Returns false when no pending event has this id. */

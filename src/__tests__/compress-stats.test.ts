@@ -4,6 +4,7 @@
  * it directly, except the retention test, which goes through the writer.
  */
 
+import { execFileSync } from 'node:child_process';
 import { mkdtempSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, relative } from 'node:path';
@@ -104,9 +105,19 @@ describe('omc compress stats', () => {
 
     const result = capture(() => compressStatsCommand({ json: true }, project, NOW));
 
-    expect(JSON.parse(result.out)).toMatchObject({ rows: 1, before: 60000, after: 6000, saved: 54000, shadow: 1 });
+    expect(JSON.parse(result.out)).toMatchObject({
+      rows: 1,
+      before: 60000,
+      after: 6000,
+      saved: 54000,
+      shadow: 1,
+      shadowBefore: 40000,
+      shadowAfter: 1000,
+      shadowSaved: 39000,
+      shadowPct: 97.5,
+    });
     const text = capture(() => compressStatsCommand({}, project, NOW));
-    expect(text.out).toContain('shadow calls (not replaced, left out of the totals): 1');
+    expect(text.out).toContain('shadow calls (not replaced, left out of the totals): 1, which would save 39000 B (97.5%)');
   });
 
   it('drops rows older than the retention when the log is next written', () => {
@@ -130,8 +141,8 @@ describe('omc compress stats', () => {
 
     expect(result.code).toBe(0);
     expect(JSON.parse(result.out).groups).toEqual([
-      { key: 'a1', rows: 2, before: 80000, after: 24000, saved: 56000, pct: 70, shadow: 0 },
-      { key: 'a2', rows: 1, before: 5000, after: 5000, saved: 0, pct: 0, shadow: 0 },
+      { key: 'a1', rows: 2, before: 80000, after: 24000, saved: 56000, pct: 70, shadow: 0, shadowBefore: 0, shadowAfter: 0, shadowSaved: 0, shadowPct: 0 },
+      { key: 'a2', rows: 1, before: 5000, after: 5000, saved: 0, pct: 0, shadow: 0, shadowBefore: 0, shadowAfter: 0, shadowSaved: 0, shadowPct: 0 },
     ]);
   });
 
@@ -309,5 +320,31 @@ describe('omc compress simulate', () => {
 
     expect(result.code).toBe(1);
     expect(result.err).toContain('missing.log');
+  });
+});
+
+describe('omc compress stats without OMC_STATE_DIR', () => {
+  it('reads the log the hook writes under the git root when run from a subdirectory', () => {
+    const repo = mkdtempSync(join(tmpdir(), 'omc-compress-stats-repo-'));
+    const savedStateDir = process.env.OMC_STATE_DIR;
+    delete process.env.OMC_STATE_DIR;
+    try {
+      execFileSync('git', ['init', '-q', repo]);
+      const sub = join(repo, 'pkg', 'inner');
+      mkdirSync(sub, { recursive: true });
+      // The hook writes its log under the git root, not under the directory it runs in.
+      const file = savingsLogPath(getOmcRoot(repo));
+      mkdirSync(dirname(file), { recursive: true });
+      writeFileSync(file, `${JSON.stringify(row({ before: 1000, after: 200 }))}\n`);
+
+      const result = capture(() => compressStatsCommand({ json: true }, sub, NOW));
+
+      expect(result.code).toBe(0);
+      expect(JSON.parse(result.out)).toMatchObject({ rows: 1, before: 1000, after: 200, saved: 800 });
+    } finally {
+      if (savedStateDir === undefined) delete process.env.OMC_STATE_DIR;
+      else process.env.OMC_STATE_DIR = savedStateDir;
+      rmSync(repo, { recursive: true, force: true });
+    }
   });
 });

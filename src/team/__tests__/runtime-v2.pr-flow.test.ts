@@ -4,6 +4,7 @@ import { mkdtemp, readFile, rm, writeFile } from 'fs/promises';
 import { writeFileSync } from 'fs';
 import { join } from 'path';
 import { tmpdir } from 'os';
+import { TeamPaths, absPath } from '../state-paths.js';
 
 // The team PR flow at the entry point: startTeamV2 stores the flow and its base branch in the team config, and forces named worktrees.
 // Tmux and the provider launch are mocked as in runtime-v2.gemini-preflight.test.ts; git and the team state are real.
@@ -232,6 +233,45 @@ describe('runtime-v2 PR flow wiring', () => {
     expect(config?.pr_flow_base_branch).toBeUndefined();
   });
 
+  // The stack base switch is read by the completing process from the team config, so start must store it in config.json and manifest.json.
+  it('stores the stack base switch in config.json and manifest.json when the switch is on', async () => {
+    vi.stubEnv('OMC_TEAM_STACK_BASE', '1');
+    const { startTeamV2 } = await import('../runtime-v2.js');
+
+    await startTeamV2({
+      teamName: 'stack-base-on',
+      workerCount: 1,
+      agentTypes: ['claude'],
+      tasks: [{ subject: 'Task', description: 'Do it' }],
+      cwd,
+      pluginConfig: {},
+    });
+
+    const config = JSON.parse(await readFile(absPath(cwd, TeamPaths.config('stack-base-on')), 'utf-8'));
+    const manifest = JSON.parse(await readFile(absPath(cwd, TeamPaths.manifest('stack-base-on')), 'utf-8'));
+    expect(config.stack_base).toBe(true);
+    expect(manifest.stack_base).toBe(true);
+  });
+
+  it('stores no stack base when the switch is off', async () => {
+    vi.stubEnv('OMC_TEAM_STACK_BASE', '');
+    const { startTeamV2 } = await import('../runtime-v2.js');
+
+    await startTeamV2({
+      teamName: 'stack-base-off',
+      workerCount: 1,
+      agentTypes: ['claude'],
+      tasks: [{ subject: 'Task', description: 'Do it' }],
+      cwd,
+      pluginConfig: {},
+    });
+
+    const config = JSON.parse(await readFile(absPath(cwd, TeamPaths.config('stack-base-off')), 'utf-8'));
+    const manifest = JSON.parse(await readFile(absPath(cwd, TeamPaths.manifest('stack-base-off')), 'utf-8'));
+    expect(config).not.toHaveProperty('stack_base');
+    expect(manifest).not.toHaveProperty('stack_base');
+  });
+
   // The worker's start: the pane env, the overlay on disk and the startup instruction follow the team's stored decision.
   it.each([
     ['on', '1', true],
@@ -257,6 +297,53 @@ describe('runtime-v2 PR flow wiring', () => {
     expect(overlay.includes(PR_LINE)).toBe(expectedOn);
     expect(instruction).toBeDefined();
     expect(instruction!.includes(PR_LINE)).toBe(expectedOn);
+  });
+
+  // The track-record switch is decided at start and stored in both config.json and manifest.json; workers never get the variable.
+  it.each([
+    ['on', '1', true],
+    ['off', '', false],
+  ] as const)('stores the track-record switch %s in config.json and manifest.json', async (_label, value, expected) => {
+    vi.stubEnv('OMC_TEAM_TRACK_RECORD', value);
+    const { startTeamV2 } = await import('../runtime-v2.js');
+    const teamName = `track-record-${expected ? 'on' : 'off'}`;
+
+    await startTeamV2({
+      teamName,
+      workerCount: 1,
+      agentTypes: ['claude'],
+      tasks: [{ subject: 'Task', description: 'Do it' }],
+      cwd,
+      pluginConfig: {},
+    });
+
+    const stateDir = join(cwd, '.omc', 'state', 'team', teamName);
+    const config = JSON.parse(await readFile(join(stateDir, 'config.json'), 'utf8')) as { track_record_enabled?: boolean };
+    const manifest = JSON.parse(await readFile(join(stateDir, 'manifest.json'), 'utf8')) as { track_record_enabled?: boolean };
+    expect(config.track_record_enabled).toBe(expected);
+    expect(manifest.track_record_enabled).toBe(expected);
+  });
+
+  // Without config.json the team config is rebuilt from the manifest alone: both readers must keep the switch.
+  it('reads the track-record switch from the manifest when config.json is gone', async () => {
+    vi.stubEnv('OMC_TEAM_TRACK_RECORD', '1');
+    const { startTeamV2 } = await import('../runtime-v2.js');
+    const { readTeamConfig } = await import('../monitor.js');
+    const { teamReadConfig } = await import('../team-ops.js');
+    const teamName = 'track-record-manifest-only';
+
+    await startTeamV2({
+      teamName,
+      workerCount: 1,
+      agentTypes: ['claude'],
+      tasks: [{ subject: 'Task', description: 'Do it' }],
+      cwd,
+      pluginConfig: {},
+    });
+    await rm(join(cwd, '.omc', 'state', 'team', teamName, 'config.json'));
+
+    expect((await readTeamConfig(teamName, cwd))?.track_record_enabled).toBe(true);
+    expect((await teamReadConfig(teamName, cwd))?.track_record_enabled).toBe(true);
   });
 
   it('refuses OMC_TEAM_RESUME_BRANCH when the worktree mode is disabled', async () => {

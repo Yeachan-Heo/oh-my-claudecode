@@ -1,8 +1,10 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
-import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "fs";
-import { tmpdir } from "os";
-import { join } from "path";
+import { spawnSync } from "child_process";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "fs";
+import { homedir, tmpdir } from "os";
+import { delimiter, dirname, join, relative } from "path";
 import { acquireFileLockSync, releaseFileLockSync } from "../../../lib/file-lock.js";
+import { clearWorktreeCache, getOmcRoot } from "../../../lib/worktree-paths.js";
 import { clearFeishuTokenCache } from "../../../notifications/feishu.js";
 import {
   drainReviewNotifications,
@@ -57,6 +59,8 @@ interface LarkOptions {
 
 interface FakeLark {
   sends: Array<{ receive_id: string; msg_type: string; content: string }>;
+  /** Every POST the fake received, failed ones included. */
+  attempts: Array<{ receive_id: string; msg_type: string; content: string; uuid?: string }>;
   readbacks: number;
   tokenRequests: number;
   memberRequests: number;
@@ -65,7 +69,7 @@ interface FakeLark {
 
 /** Fake Feishu API: tenant token, chat members, text send and message readback with the given mentions. */
 function installLark(options: LarkOptions = {}): FakeLark {
-  const api: FakeLark = { sends: [], readbacks: 0, tokenRequests: 0, memberRequests: 0, failedSends: 0 };
+  const api: FakeLark = { sends: [], attempts: [], readbacks: 0, tokenRequests: 0, memberRequests: 0, failedSends: 0 };
   const pages = options.memberPages ?? [options.members ?? ["ou_a"]];
   vi.stubGlobal(
     "fetch",
@@ -87,11 +91,13 @@ function installLark(options: LarkOptions = {}): FakeLark {
         });
       }
       if (init?.method === "POST") {
+        const body = JSON.parse(String(init.body)) as FakeLark["attempts"][number];
+        api.attempts.push(body);
         if (api.failedSends < (options.failSends ?? 0)) {
           api.failedSends++;
           return jsonResponse({ code: options.sendErrorCode ?? 230001, msg: "send failed" });
         }
-        api.sends.push(JSON.parse(String(init.body)));
+        api.sends.push(body);
         return jsonResponse({ code: 0, msg: "ok", data: { message_id: `om_${api.sends.length}` } });
       }
       api.readbacks++;
@@ -149,6 +155,14 @@ describe("review-notify", () => {
     expect(lark.readbacks).toBe(1);
   });
 
+  it("sends for a commented_verified request and records sent_verified", async () => {
+    const lark = installLark();
+    const result = await sendReviewRequest(env(), { ...verified, status: "commented_verified" }, SUMMARY);
+
+    expect(result.results).toEqual([expect.objectContaining({ status: "sent_verified" })]);
+    expect(lark.sends).toHaveLength(1);
+  });
+
   it("records sent_unverified when the sent message does not mention the reviewer", async () => {
     installLark({ readbackMentions: [] });
     const result = await sendReviewRequest(env(), verified, SUMMARY);
@@ -190,6 +204,22 @@ describe("review-notify", () => {
 
     expect(lark.sends).toHaveLength(0);
     expect(result.results).toEqual([expect.objectContaining({ status: "skipped", reason: "github_not_verified" })]);
+  });
+
+  it("sends the same uuid on every attempt of one ledger key, and another uuid for another head", async () => {
+    const lark = installLark({ failSends: 1 });
+    const failed = await sendReviewRequest(env(), verified, SUMMARY);
+    expect(failed.results).toEqual([expect.objectContaining({ status: "failed", reason: "feishu_error" })]);
+    const retried = await sendReviewRequest(env(), verified, SUMMARY);
+    expect(retried.results).toEqual([expect.objectContaining({ status: "sent_verified" })]);
+
+    const [firstUuid, retryUuid] = lark.attempts.map((attempt) => attempt.uuid);
+    expect(firstUuid).toMatch(/^[0-9a-f]{32}$/);
+    expect(retryUuid).toBe(firstUuid);
+
+    const nextHead = env({ readPullRequest: (url) => ({ url, headRefOid: "def456", state: "OPEN" }) });
+    await sendReviewRequest(nextHead, verified, SUMMARY);
+    expect(lark.attempts[2].uuid).not.toBe(firstUuid);
   });
 
   it("answers duplicate for the same request and head without a second message", async () => {
@@ -269,6 +299,10 @@ describe("review-notify", () => {
     const retried = await drainReviewNotifications(env());
     expect(retried.results).toEqual([expect.objectContaining({ status: "sent_verified" })]);
     expect(lark.sends).toHaveLength(1);
+    // The failed attempt and the drain retry carry one uuid: Feishu keeps at most one message for it.
+    const [failedUuid, retriedUuid] = lark.attempts.map((attempt) => attempt.uuid);
+    expect(failedUuid).toMatch(/^[0-9a-f]{32}$/);
+    expect(retriedUuid).toBe(failedUuid);
   });
 
   it("records a failed readback as sent_unverified with the message id and does not post it again", async () => {
@@ -446,6 +480,129 @@ describe("review-notify delivery window", () => {
     expect(inDeliveryWindow(new Date("2026-12-18T23:30:00+01:00"), policy)).toBe(true);
     expect(inDeliveryWindow(new Date("2026-12-18T05:59:00+01:00"), policy)).toBe(true);
     expect(inDeliveryWindow(new Date("2026-12-18T12:00:00+01:00"), policy)).toBe(false);
+  });
+});
+
+describe.skipIf(process.platform === "win32")("review-notify command with the production adapters", () => {
+  const BEFORE_SEND_INPUT = "before-send-input.json";
+  let projectDir: string;
+  let previousCwd: string;
+
+  function writeExecutable(path: string, body: string): void {
+    mkdirSync(dirname(path), { recursive: true });
+    writeFileSync(path, `#!/bin/sh\n${body}\n`, "utf8");
+    chmodSync(path, 0o755);
+  }
+
+  /** Writes the config where the command reads it: the OMC state dir of the project, private and not committed. */
+  function writeProjectConfig(): string {
+    const root = getOmcRoot();
+    mkdirSync(root, { recursive: true });
+    const path = join(root, "review-notify.json");
+    writeFileSync(
+      path,
+      JSON.stringify({
+        delivery_policy: { timezone: "Europe/Berlin", allowed_local_time: { start: "09:00", end: "17:00" }, outside_window: "queue_without_send" },
+        before_send: [join(projectDir, "before-send.sh")],
+        sinks: [
+          {
+            sink_kind: "lark_chat",
+            sink_instance_key: "review-lane",
+            destination_id: CHAT,
+            reviewer_identities: { Alice: "ou_a" },
+          },
+        ],
+      }),
+    );
+    chmodSync(path, 0o600);
+    return path;
+  }
+
+  /** Runs `omc review-notify <args>` through the real program and returns its exit code and printed output. */
+  async function runCli(args: string[]): Promise<{ exitCode: unknown; stdout: string; stderr: string }> {
+    vi.resetModules();
+    const { buildProgram } = await import("../../index.js");
+    const exit = vi.spyOn(process, "exit").mockImplementation((() => undefined) as never);
+    const stdout = vi.spyOn(process.stdout, "write").mockImplementation(() => true);
+    const stderr = vi.spyOn(process.stderr, "write").mockImplementation(() => true);
+    try {
+      await buildProgram().parseAsync(["node", "omc", "review-notify", ...args]);
+      return {
+        exitCode: exit.mock.calls[0]?.[0],
+        stdout: stdout.mock.calls.map(([chunk]) => String(chunk)).join(""),
+        stderr: stderr.mock.calls.map(([chunk]) => String(chunk)).join(""),
+      };
+    } finally {
+      exit.mockRestore();
+      stdout.mockRestore();
+      stderr.mockRestore();
+    }
+  }
+
+  beforeEach(() => {
+    previousCwd = process.cwd();
+    projectDir = mkdtempSync(join(homedir(), "omc-review-notify-project-"));
+    const binDir = join(projectDir, "bin");
+    // The gh stand-in answers only the pr view call review-notify makes, with the exact arguments; any other call fails.
+    writeExecutable(
+      join(binDir, "gh"),
+      `if [ "$*" = "pr view ${PR_URL} --json url,headRefOid,state" ]; then\n  echo '{"url":"${PR_URL}","headRefOid":"abc123","state":"OPEN"}'\n  exit 0\nfi\necho "unexpected gh call: $*" 1>&2\nexit 9`,
+    );
+    // The real before_send command: it keeps its stdin for the test and allows the message.
+    writeExecutable(join(projectDir, "before-send.sh"), `cat > "${join(projectDir, BEFORE_SEND_INPUT)}"\necho '{"decision":"allow"}'`);
+    writeFileSync(join(projectDir, "request.json"), JSON.stringify(verified));
+    spawnSync("git", ["init", "-q"], { cwd: projectDir });
+    process.chdir(projectDir);
+    vi.stubEnv("PATH", `${binDir}${delimiter}${process.env.PATH ?? ""}`);
+    vi.stubEnv("OMC_CLI_SKIP_PARSE", "1");
+    vi.stubEnv("OMC_REVIEW_NOTIFY", "1");
+    vi.stubEnv("OMC_STATE_DIR", "");
+    vi.stubEnv("OMC_FEISHU_APP_ID", "cli_test");
+    vi.stubEnv("OMC_FEISHU_APP_SECRET", "secret_test");
+    vi.stubEnv("OMC_FEISHU_DOMAIN", "lark");
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(MORNING);
+    clearWorktreeCache();
+    clearFeishuTokenCache();
+  });
+
+  afterEach(() => {
+    process.chdir(previousCwd);
+    vi.useRealTimers();
+    vi.unstubAllEnvs();
+    vi.unstubAllGlobals();
+    clearWorktreeCache();
+    rmSync(projectDir, { recursive: true, force: true });
+  });
+
+  it("sends one verified message through omc review-notify send, with the real gh call, before_send and uuid", async () => {
+    const lark = installLark();
+    writeProjectConfig();
+    const run = await runCli(["send", "--request-result", join(projectDir, "request.json"), "--reviewer-summary", SUMMARY]);
+
+    expect(run.exitCode).toBe(0);
+    expect(JSON.parse(run.stdout)).toMatchObject({ results: [expect.objectContaining({ status: "sent_verified" })] });
+    expect(lark.sends).toHaveLength(1);
+    expect(lark.attempts[0].uuid).toMatch(/^[0-9a-f]{32}$/);
+    expect(JSON.parse(readFileSync(join(projectDir, BEFORE_SEND_INPUT), "utf8"))).toEqual({
+      pr: PR_URL,
+      reviewer: "alice",
+      head_sha: "abc123",
+      sink: "review-lane",
+    });
+  });
+
+  it("refuses a review-notify.json that git tracks, before before_send runs", async () => {
+    const lark = installLark();
+    const path = writeProjectConfig();
+    // -f: the project's .omc may be ignored by a .gitignore; the test stages the file on purpose.
+    spawnSync("git", ["add", "-f", "--", relative(projectDir, path)], { cwd: projectDir });
+    const run = await runCli(["send", "--request-result", join(projectDir, "request.json"), "--reviewer-summary", SUMMARY]);
+
+    expect(run.exitCode).toBe(1);
+    expect(run.stderr).toContain("is tracked by git");
+    expect(existsSync(join(projectDir, BEFORE_SEND_INPUT))).toBe(false);
+    expect(lark.attempts).toHaveLength(0);
   });
 });
 
