@@ -3534,6 +3534,23 @@ function bashWordText(parts) {
   }).join('');
 }
 
+// True when a word the shell reads in part (a NUL stands for an expansion) may read as the target text: the literal parts sit in place and
+// the expansions stand for any text, so hook-"$X" may be hook-integrity.
+function mayRead(word, target) {
+  const segments = word.split('\u0000');
+  if (segments.length === 1) return word === target;
+  const [first, ...rest] = segments;
+  const last = rest.pop();
+  if (!target.startsWith(first)) return false;
+  let text = target.slice(first.length);
+  for (const middle of rest) {
+    const at = text.indexOf(middle);
+    if (at < 0) return false;
+    text = text.slice(at + middle.length);
+  }
+  return text.endsWith(last);
+}
+
 const STORE_MAX_DEPTH = 8;
 
 // True when a Bash text runs `omc hook-integrity store`. The words are read as the shell reads them, so st"ore" and sto\re are the store; a
@@ -3571,9 +3588,18 @@ function runsBaselineStore(src, depth = 0, heredocBody = false) {
   collect(tokens);
   const joined = words.join(' ');
   if (/(?:^|\s)hook-integrity\s+store(?=\s|$)/.test(joined)) return true;
-  // An unreadable word (NUL) after the name counts only after a bin name (omc, omc-cli, oh-my-claudecode, the bundled cli.cjs): `grep -rn hook-integrity "$DIR"` is a search, not a store.
+  // After a bin name (omc, omc-cli, oh-my-claudecode, oh-my-claudecode.js, the bundled cli.cjs) come the hook-integrity word, which may itself be
+  // partly unreadable (hook-"$X"), and its verb. An unreadable verb may be store and is refused, and so is a literal store. A literal verify, another
+  // literal word or no word passes: `grep -rn hook-integrity "$DIR"` is a search, not a store.
   // A here-document body the tokenizer cannot read (an apostrophe in a commit message) keeps only the name rule above: its backtick name is text.
-  if ((!heredocBody || errors.length === 0) && /\b(?:omc|omc-cli|oh-my-claudecode|cli\.cjs)\s+hook-integrity\s+\u0000(?=\s|$)/.test(joined)) return true;
+  if (!heredocBody || errors.length === 0) {
+    const parts = joined.split(/\s+/);
+    for (let i = 0; i + 1 < parts.length; i += 1) {
+      if (!/\b(?:omc|omc-cli|oh-my-claudecode(?:\.js)?|cli\.cjs)$/.test(parts[i]) || !mayRead(parts[i + 1], 'hook-integrity')) continue;
+      const verb = parts[i + 2];
+      if (verb !== undefined && (verb === 'store' || verb.includes('\u0000'))) return true;
+    }
+  }
   for (const [list, fromBody] of [[bodies, true], [texts, false]]) {
     for (const text of list) if (text !== src && runsBaselineStore(text, depth + 1, fromBody)) return true;
   }

@@ -613,6 +613,8 @@ describe('hook integrity baseline and verification', () => {
     'rm -rf ~/unrelated-dir',
     'cat ~/.omc/hook-integrity/x.json',
     'omc hook-integrity verify',
+    'omc hook-integrity "verify"',
+    'omc hook-"$X" verify',
     'touch ~/unrelated-file',
     `git commit -m "fix: hook-integrity doesn't skip"`,
     'grep -rn hook-integrity "$DIR"',
@@ -640,6 +642,11 @@ describe('hook integrity baseline and verification', () => {
     `S=store; oh-my-claudecode hook-integrity "$S"`,
     `S=store; omc-cli hook-integrity "$S"`,
     'S=store; node "$CLAUDE_PLUGIN_ROOT/bridge/cli.cjs" hook-integrity "$S"',
+    'S=st; omc hook-integrity "${S}ore"',
+    'omc hook-integrity st"$(echo ore)"',
+    'S=st; omc hook-integrity "$S"ore',
+    'S=store; node bin/oh-my-claudecode.js hook-integrity "$S"',
+    'omc hook-"$X" store',
   ])('pre-tool-enforcer refuses a Bash command that runs omc hook-integrity store: %s', (command) => {
     const run = bashGuard(command, { OMC_HOOK_INTEGRITY: 'enforce', OMC_STATE_DIR: join(root, 'home', '.omc') });
     expect(run.stdout).toContain('"permissionDecision":"deny"');
