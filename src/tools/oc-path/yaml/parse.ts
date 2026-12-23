@@ -4,8 +4,9 @@ import type { YamlAst } from "./ast.js";
 
 export function parseYaml(raw: string): YamlAst {
   // The library checks every key of a map against all earlier keys of that map: n keys cost n(n-1)/2 comparisons.
-  // Parse without that check first. Only a document where some map may repeat a key is parsed again with the library
-  // default, so its tree and errors are the library's own.
+  // Parse without that check first. A document is parsed again with the library default when it has any error or some
+  // map may repeat a key. A tag such as !!pairs or !!omap can replace a map that holds a repeated key with its first pair
+  // and report only the tag error, so the unchecked tree may no longer contain the repeated key.
   const lineCounter = new LineCounter();
   const unchecked = parseDocument(raw, {
     keepSourceTokens: true,
@@ -13,7 +14,7 @@ export function parseYaml(raw: string): YamlAst {
     lineCounter,
     uniqueKeys: false,
   });
-  if (!mayRepeatMapKey(unchecked)) {
+  if (unchecked.errors.length === 0 && !mayRepeatMapKey(unchecked)) {
     return { kind: "yaml", raw, doc: unchecked, lineCounter };
   }
   const checkedLineCounter = new LineCounter();
