@@ -1653,39 +1653,44 @@ export function composeToolOutput(data, message = '', { budgetMs = REDACT_BUDGET
     }
   };
 
-  // Every switch off and no stored literal: the element tree is cut on the result as the host sent it, as on dev.
-  const masking = redactOn || literalsOn || Boolean(mode) || pressureOn;
+  // Both switches off, no OMC_PRESSURE_OUTPUT on this result and no stored secret literal: the element tree is cut on the result as the
+  // host sent it, as on dev.
   let masked = null;
-  if (!masking) {
+  if (!redactOn && !mode && !pressureOn && literals.length === 0) {
     const observed = cut(rawResponse);
     if (observed.changed && !NO_REPLACE.has(toolName)) composed.updatedToolOutput = replacementValue(toolName, observed.value);
   }
 
-  // With either switch, with a stored literal, and with OMC_PRESSURE_OUTPUT on a Bash result, the result is masked, and the cuts and
-  // the replacement below use the masked value only. A failed masking with OMC_REDACT_TOOL_OUTPUT=1 or a stored literal withholds the
-  // result; without them it sets no replacement, so the result stays as the host sent it.
-  if (masking) {
+  // With either switch, a stored secret literal, or OMC_PRESSURE_OUTPUT on a Bash result, the result is masked, and the cuts and the
+  // replacement below use the masked value only. With the compression or the pressure cut alone a failed masking sets no
+  // replacement, so the result stays as the host sent it.
+  if (redactOn || mode || pressureOn || literals.length > 0) {
+    // The stored secret literals are always masked in the replacement; the credential patterns only where their masking is wanted:
+    // with OMC_REDACT_TOOL_OUTPUT=1, with OMC_PRESSURE_OUTPUT (the cut stores the original), with the compression switch, or when the
+    // element tree cut of a computer-use tool reads the masked text (not when the literals alone replace the result of another tool).
+    const compressing = mode === 'on' && compressTools().has(toolName);
+    const patterns = redactOn || pressureOn || (mode !== null && (literals.length === 0 || compressing || (computerUseEnabled() && isComputerTool(toolName))));
+    const maskRequired = redactOn || literals.length > 0;
     try {
-      masked = redactToolResponse(toolName, rawResponse, { budgetMs, literals, patterns: redactOn || Boolean(mode) || pressureOn });
-      if (NO_REPLACE.has(toolName)) {
-        if ((redactOn || literalsOn) && masked.changed) {
+      masked = redactToolResponse(toolName, rawResponse, { budgetMs, literals, patterns });
+      if (maskRequired && NO_REPLACE.has(toolName)) {
+        if (masked.changed) {
           notices.push(`[REDACT] ${toolName} output contains a credential pattern and could not be masked`);
           composed.rows.push({ tool_name: toolName, size: masked.chars, reason: 'no-replace' });
         }
-      } else {
+      } else if (!NO_REPLACE.has(toolName)) {
         const observed = cut(masked.value);
-        // The masked value replaces the result when masking changed it and the replacement is masked (OMC_REDACT_TOOL_OUTPUT=1, a
-        // stored literal, or the compression of this tool with OMC_COMPRESS_OUTPUT=1), or when the element tree cut changed it.
-        const maskReplaces = redactOn || literalsOn || (mode === 'on' && compressTools().has(toolName));
+        // The masked value replaces the result when masking changed it and the replacement is masked (OMC_REDACT_TOOL_OUTPUT=1, a stored
+        // secret literal, or the compression of this tool with OMC_COMPRESS_OUTPUT=1), or when the element tree cut changed it.
+        const maskReplaces = maskRequired || compressing;
         const replaces = observed.changed || (masked.changed && maskReplaces);
         if (replaces) composed.updatedToolOutput = observed.value;
-        // A withheld part is logged with OMC_REDACT_TOOL_OUTPUT=1 or a stored literal, and also when it is in the replacement with the
-        // compression alone.
-        if (masked.unscanned > 0 && (redactOn || literalsOn || replaces)) composed.rows.push({ tool_name: toolName, size: masked.unscanned, reason: 'budget' });
+        // A withheld part is logged with OMC_REDACT_TOOL_OUTPUT=1, and also when it is in the replacement with the compression alone.
+        if (masked.unscanned > 0 && (redactOn || replaces)) composed.rows.push({ tool_name: toolName, size: masked.unscanned, reason: 'budget' });
       }
     } catch {
       masked = null;
-      if (redactOn || literalsOn) {
+      if (maskRequired) {
         notices.push(REDACT_FAILED_NOTICE);
         composed.rows.push({ tool_name: toolName, reason: 'error' });
         // A tool in NO_REPLACE keeps its result (the host rejects a replacement of it); every other result is replaced by the notice.
@@ -1710,19 +1715,15 @@ export function composeToolOutput(data, message = '', { budgetMs = REDACT_BUDGET
     }
   }
 
-  if (redactOn || literalsOn) {
-    let maskedMessage = '';
-    try {
-      const withoutLiterals = maskSecretLiterals(text, literals);
-      maskedMessage = redactOn ? maskHighConfidenceSecrets(withoutLiterals) : withoutLiterals;
-    } catch {
-      // The message is the notice alone: its text is not returned unmasked.
-      if (!notices.includes(REDACT_FAILED_NOTICE)) notices.push(REDACT_FAILED_NOTICE);
-    }
-    composed.message = combineMessages(maskedMessage, ...notices);
-  } else {
-    composed.message = combineMessages(text, ...notices);
+  let maskedMessage = '';
+  try {
+    const literalMasked = maskSecretLiterals(text, literals);
+    maskedMessage = redactOn ? maskHighConfidenceSecrets(literalMasked) : literalMasked;
+  } catch {
+    // The message is the notice alone: its text is not returned unmasked.
+    if (!notices.includes(REDACT_FAILED_NOTICE)) notices.push(REDACT_FAILED_NOTICE);
   }
+  composed.message = combineMessages(maskedMessage, ...notices);
   return composed;
 }
 
