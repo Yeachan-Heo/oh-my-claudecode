@@ -184,8 +184,9 @@ const JSON_OPEN_TRIES = 32;
 
 /**
  * The header of a block in a line, after its prefix: at the start of the line, or after a JSON string that opens in the line, as in
- * `{"text": "token: >-`. The openers are tried from the right and the first one that reads as a header wins, so a comment after the header
- * that has quotes of its own does not hide it. `start` is where the header begins in `rest`; `groups` are its named groups.
+ * `{"text": "token: >-`. The openers are tried from the right and the first one that reads as a header wins, whatever its key: a quoted
+ * text after the real header that reads as a header with another key (`{"a":"token: >- # see, "a: |`) takes its place, and the secret
+ * header to its left is then not seen. `start` is where the header begins in `rest`; `groups` are its named groups.
  */
 function findBlockHeader(rest: string): { start: number; groups: Record<string, string | undefined> } | undefined {
   const match = BLOCK_HEADER.exec(rest);
@@ -204,7 +205,8 @@ function findBlockHeader(rest: string): { start: number; groups: Record<string, 
  * key, blank lines included while the block lasts. The block ends at the first non-blank line at or left of the key's column; that line
  * and the text after it are left as they are. Under a real header only a real line break ends a block line: a serialized `\n` or a lone
  * CR stays in the line, so a secret split by it is masked whole. Under a serialized header (a JSON text) every break ends a line, so a real
- * line break after the block still ends it. A masked line keeps its prefix and indentation, and the header's indicator becomes `****` only
+ * line break after the block still ends it. A line that ends the block is cut at its serialized breaks, so a header after one is read as on
+ * any other line. A masked line keeps its prefix and indentation, and the header's indicator becomes `****` only
  * once a content line is masked; otherwise the header stays for the other masks. Runs before them, so they read no block indicator that was
  * masked.
  */
@@ -216,17 +218,27 @@ function maskBlockScalars(text: string): string {
   let header = -1; // index in `out` of the header line, replaced by `head` and `****` once a content line is masked
   let head = '';
   let index = 0;
+  // The prefix, the text after it, and the indentation that counts. The whole line's leading white space counts too.
+  const measure = (line: string) => {
+    const prefix = BLOCK_LINE_PREFIX.exec(line)?.[0] ?? '';
+    const rest = line.slice(prefix.length);
+    const indent = rest.length - rest.trimStart().length;
+    return { prefix, rest, indent, measured: Math.max(line.length - line.trimStart().length, indent) };
+  };
   while (index < parts.length) {
     // Under a real header a break that is not a real newline stays in the line, so the line runs on to the next real break.
     let end = index;
     while (column >= 0 && !written && end + 2 < parts.length && !(parts[end + 1] ?? '').includes('\n')) end += 2;
-    const line = parts.slice(index, end + 1).join('');
+    let line = parts.slice(index, end + 1).join('');
+    let shape = measure(line);
+    // A run that ends the block is cut back to its first line: its serialized breaks end lines, so a header after one is read.
+    if (end > index && shape.rest.trim() !== '' && shape.measured <= column) {
+      end = index;
+      line = parts[index] ?? '';
+      shape = measure(line);
+    }
     const brk = parts[end + 1];
-    const prefix = BLOCK_LINE_PREFIX.exec(line)?.[0] ?? '';
-    const rest = line.slice(prefix.length);
-    const indent = rest.length - rest.trimStart().length;
-    // The leading white space of the whole line counts too: the padding of a numbered line is no part of the content.
-    const measured = Math.max(line.length - line.trimStart().length, indent);
+    const { prefix, rest, indent, measured } = shape;
     let masked = line;
     if (column >= 0 && rest.trim() === '') {
       // a blank line keeps the block

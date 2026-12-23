@@ -353,6 +353,8 @@ describe('T1 render: a YAML block under a secret key is masked, the text around 
     ['a JSON object whose header comment has a bracket and a quote', '{"a":"token: >- # [ "b"\n  Zmyslone77"}', ['Zmyslone77'], ['token:']],
     ['a JSON array whose first item has a colon, and whose second item opens with the header', '["a: b", "token: >-\n  Zmyslone77"]', ['Zmyslone77'], ['token:']],
     ['a JSON object whose value is an array that opens with the header', '{"list": [ "token: >-\n  Zmyslone77"]}', ['Zmyslone77'], ['token:']],
+    ['a JSON line that ends a real block, with a serialized break after its header', 'password: |\n  abc\n{"cfg":"token: >-\\n  Zmyslone88"}', ['abc', 'Zmyslone88'], ['token:']],
+    ['three blocks in a row, the last two with a JSON header and a serialized break', 'password: |\n  abc\n{"cfg":"token: >-\\n  Zmyslone88"}\n{"cfg":"apiKey: |\\n  Zmyslone89"}', ['abc', 'Zmyslone88', 'Zmyslone89'], ['token:', 'apiKey:']],
     ['a line ending with an arrow, and the code below it', 'items.forEach((key) =>\n  run(key);', [], ['items.forEach((key) =>', '  run(key);']],
     ['a Rust match arm with an arrow', 'Some(token) =>\n  handle(token);', [], ['Some(token) =>', '  handle(token);']],
     ['a test callback with an arrow', "test('passes', async () =>\n  run();", [], ["test('passes', async () =>", '  run();']],
