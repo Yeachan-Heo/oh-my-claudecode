@@ -2610,13 +2610,6 @@ async function main() {
       prompt = recordSwitch.rest;
     }
 
-    // Channel stream (OMC_CHANNEL_STREAM): the turn starts; the reply daemon draws its progress draft from these rows.
-    if (process.env.OMC_CHANNEL_STREAM) {
-      try {
-        (await import('./lib/progress-draft.mjs')).recordChannelStreamRow('UserPromptSubmit', data, directory);
-      } catch { /* never breaks the hook */ }
-    }
-
     // Opt-in automatic checkpoints and turn commits (OMC_AUTO_CHECKPOINT=1, OMC_AUTO_COMMIT=1): start the turn. Fail-open.
     if (process.env.OMC_AUTO_CHECKPOINT === '1' || process.env.OMC_AUTO_COMMIT === '1') {
       try {
