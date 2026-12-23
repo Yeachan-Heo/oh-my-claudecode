@@ -713,6 +713,8 @@ export function runClientHook({ name, previousDir, args }) {
   const root = repoRoot(process.cwd());
   const config = effectiveConfig(root);
   if (config === null) {
+    // Without a config only a ref update that creates a commit is refused. Fetch, branch and the other ref updates pass.
+    if (name === 'reference-transaction' && (args[0] !== 'prepared' || !introducesCommit(root, input))) return 0;
     process.stderr.write(NO_CONFIG_MESSAGE);
     return 1;
   }

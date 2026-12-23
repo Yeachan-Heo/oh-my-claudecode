@@ -291,6 +291,27 @@ describe.skipIf(process.platform === 'win32')('change window git hooks', () => {
     expect(ledgerEntries(repo).map((entry) => entry.kind)).toEqual(['push']);
   });
 
+  it('keeps fetch and branch working once the config is removed, and still refuses a commit', () => {
+    const repo = makeRepo();
+    const remote = mkdtempSync(join(tmpdir(), 'omc-change-window-remote-'));
+    dirs.push(remote);
+    git(remote, ['init', '-q', '--bare']);
+    stageFile(repo, 'a.txt');
+    setNow(AFTER);
+    git(repo, ['commit', '-q', '-m', 'first']);
+    git(repo, ['remote', 'add', 'origin', remote]);
+    git(repo, ['push', '-q', 'origin', 'HEAD:refs/heads/main']);
+    expect(changeWindowInstall({ cwd: repo, ...WEEKDAY_WINDOW, out: captured().out })).toBe(0);
+
+    rmSync(join(repo, '.omc'), { recursive: true, force: true });
+    expect(gitResult(repo, ['fetch', '-q', 'origin']).status).toBe(0);
+    expect(gitResult(repo, ['branch', 'side']).status).toBe(0);
+    stageFile(repo, 'b.txt');
+    const rejected = gitResult(repo, ['commit', '-q', '-m', 'second']);
+    expect(rejected.status).not.toBe(0);
+    expect(rejected.stderr).toContain('no change window config');
+  });
+
   it('strict mode rejects a commit made with --no-verify inside the window', () => {
     const repo = makeRepo();
     expect(changeWindowInstall({ cwd: repo, ...WEEKDAY_WINDOW, mode: 'strict', out: captured().out })).toBe(0);
