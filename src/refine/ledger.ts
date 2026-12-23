@@ -7,17 +7,20 @@
  * when a pair is reserved, before any model is called. Reading status never reserves or calls anything.
  */
 
-import { appendFileSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { appendFileSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync } from 'node:fs';
 import { createHash, randomBytes } from 'node:crypto';
 import { tmpdir } from 'node:os';
 import { extname, join, resolve } from 'node:path';
 import { freezeRubric, profileRubric, RubricChangedError, type Rubric } from '../../scripts/rubric-score.mjs';
+import { atomicWriteJsonSync } from '../lib/atomic-write.js';
 
 export const CALLS_FILE = 'calls.jsonl';
 export const ITERATIONS_FILE = 'iterations.jsonl';
 export const BORDA_FILE = 'borda.jsonl';
 export const CORRECTIONS_FILE = 'rubric-corrections.jsonl';
 export const CALLS_PER_PAIR = 2;
+// Providers that run read-only through `omc ask --read-only` (the same list as scripts/run-provider-advisor.js).
+export const READ_ONLY_JUDGES: readonly string[] = ['claude', 'codex', 'gemini'];
 
 export type StopReason = 'target_met' | 'rounds' | 'stall' | 'budget' | 'time' | 'stopped' | 'borda-converged' | 'borda-ceiling';
 
@@ -109,8 +112,9 @@ export function loadRun(dir: string): RunRecord {
 }
 
 // dir is not persisted: JSON.stringify drops the undefined value, and loadRun sets it from the path it was given.
+// Written atomically: an interrupted write must not leave a torn run.json that every later command fails to parse.
 function saveRun(run: RunRecord): void {
-  writeFileSync(join(run.dir, 'run.json'), `${JSON.stringify({ ...run, dir: undefined }, null, 2)}\n`);
+  atomicWriteJsonSync(join(run.dir, 'run.json'), { ...run, dir: undefined });
 }
 
 export function loadRunRubric(dir: string): Rubric {
@@ -130,11 +134,16 @@ function rubricSha256(rubric: Rubric): string {
 
 /** Throws rubric-changed when the rubric differs from the frozen one. A correction is the only way to change it. */
 export function assertRubricUnchanged(dir: string, rubric: Rubric): void {
+  let sha256: string;
   try {
-    freezeRubric(dir, rubric);
+    ({ sha256 } = freezeRubric(dir, rubric));
   } catch (error) {
     if (error instanceof RubricChangedError) throw new RefineError('rubric-changed', 'rubric changed after the baseline');
     throw error;
+  }
+  // A correction that stopped between writing the new lock and saving run.json leaves the two apart: refuse until it is finished.
+  if (sha256 !== loadRun(dir).rubricSha256) {
+    throw new RefineError('rubric-changed', 'rubric.lock and run.json disagree: a rubric correction did not finish');
   }
 }
 
@@ -154,6 +163,17 @@ export function initRun(options: InitOptions): RunRecord {
   }
   if (!Number.isInteger(maxCalls) || maxCalls < CALLS_PER_PAIR) throw new RefineError('invalid-input', '--max-calls must allow one pair');
   if (judges.length !== 2 || judges[0] === judges[1]) throw new RefineError('invalid-input', 'two different judge providers are required');
+  const notReadOnly = judges.filter((judge) => !READ_ONLY_JUDGES.includes(judge));
+  if (notReadOnly.length > 0) {
+    throw new RefineError('invalid-input', `judges must be read-only providers (${READ_ONLY_JUDGES.join(', ')}); got ${notReadOnly.join(', ')}`);
+  }
+  // The profile is read before the run directory exists: an unknown profile must not leave an empty run behind.
+  let profile: Rubric;
+  try {
+    profile = profileRubric(options.profile);
+  } catch (error) {
+    throw new RefineError('invalid-input', `--profile: ${(error as Error).message}`);
+  }
 
   const target = resolve(options.target);
   const originalBytes = readFileSync(target);
@@ -164,7 +184,7 @@ export function initRun(options: InitOptions): RunRecord {
   const originalFile = `original${extname(target)}`;
   copyFileSync(target, join(dir, originalFile));
   // The goal is part of the frozen rubric: it is the aggregate target the verdict is computed against.
-  const rubric: Rubric = { ...profileRubric(options.profile), aggregateTarget: goal };
+  const rubric: Rubric = { ...profile, aggregateTarget: goal };
   const { sha256 } = freezeRubric(dir, rubric);
 
   const run: RunRecord = {

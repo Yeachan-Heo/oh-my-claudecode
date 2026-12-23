@@ -61,24 +61,24 @@ psm_validate_worktree_result() {
         [[ "$remainder" == *"|"* ]] || break
         remainder="${remainder#*|}"
     done
-    local status="${fields[0]}"
+    local result_status="${fields[0]}"
     local count="${#fields[@]}"
-    local path="${fields[1]:-}"
+    local result_path="${fields[1]:-}"
     local branch="${fields[2]:-}"
-    case "$status" in
+    case "$result_status" in
         created|exists)
             # Required fields must be present and not whitespace-only, or the caller
             # could launch tmux in an empty/unusable working directory.
             case "$schema" in
                 pr)
-                    if [[ "$count" -ne 2 ]] || [[ "$path" =~ ^[[:space:]]*$ ]]; then
-                        log_error "Malformed worktree result: invalid $status record"
+                    if [[ "$count" -ne 2 ]] || [[ "$result_path" =~ ^[[:space:]]*$ ]]; then
+                        log_error "Malformed worktree result: invalid $result_status record"
                         return 1
                     fi
                     ;;
                 branched)
-                    if [[ "$count" -ne 3 ]] || [[ "$path" =~ ^[[:space:]]*$ ]] || [[ "$branch" =~ ^[[:space:]]*$ ]]; then
-                        log_error "Malformed worktree result: invalid $status record"
+                    if [[ "$count" -ne 3 ]] || [[ "$result_path" =~ ^[[:space:]]*$ ]] || [[ "$branch" =~ ^[[:space:]]*$ ]]; then
+                        log_error "Malformed worktree result: invalid $result_status record"
                         return 1
                     fi
                     ;;
@@ -248,7 +248,7 @@ cmd_review() {
         alias=$(echo "$repo" | tr '/' '-')
     fi
 
-    # Determine local path
+    # Determine the local checkout
     if [[ -z "$local_path" || ! -d "$local_path" ]]; then
         # Clone if needed
         local_path="${HOME}/Workspace/$(basename "$repo")"
@@ -289,9 +289,9 @@ cmd_review() {
 
     # Render PR review context file into the worktree so Claude starts with full task context
     local context_rel=".psm/review.md"
-    local context_file="${worktree_path}/${context_rel}"
-    mkdir -p "$(dirname "$context_file")"
-    if ! psm_render_template "$SCRIPT_DIR/templates/pr-review.md" \
+    local context_rc=0
+    psm_write_worktree_file "$worktree_path" "$context_rel" \
+            psm_render_template "$SCRIPT_DIR/templates/pr-review.md" \
             "PR_NUMBER=${pr_number}" \
             "PR_TITLE=${pr_title}" \
             "PR_AUTHOR=${pr_author}" \
@@ -300,7 +300,11 @@ cmd_review() {
             "BASE_BRANCH=${base_branch}" \
             "PR_BODY=${pr_body}" \
             "CHANGED_FILES=${changed_files}" \
-            > "$context_file"; then
+            || context_rc=$?
+    if [[ $context_rc -eq 3 ]]; then
+        psm_discard_new_worktree "$local_path" "$worktree_path" >/dev/null || log_error "Could not remove $worktree_path; delete it by hand"
+        return 1
+    elif [[ $context_rc -ne 0 ]]; then
         log_warn "Failed to render review template; Claude will start without task context"
         context_rel=""
     fi
@@ -327,7 +331,7 @@ cmd_review() {
             # Launch Claude Code with review context so it starts on the PR task
             if [[ "$no_claude" != "true" ]]; then
                 log_info "Launching Claude Code..."
-                psm_launch_claude "$session_name" "$context_rel"
+                psm_launch_claude "$session_name" "$context_rel" || log_warn "Review prompt not sent; the session is kept. Attach with: tmux attach -t $session_name"
             fi
         fi
     fi
@@ -427,7 +431,7 @@ cmd_fix() {
         alias=$(echo "$repo" | tr '/' '-')
     fi
 
-    # Determine local path
+    # Determine the local checkout
     if [[ -z "$local_path" || ! -d "$local_path" ]]; then
         local_path="${HOME}/Workspace/$(basename "${repo:-$alias}")"
         if [[ ! -d "$local_path" ]]; then
@@ -470,16 +474,20 @@ cmd_fix() {
 
     # Render issue fix context file into the worktree so Claude starts with full task context
     local fix_context_rel=".psm/fix.md"
-    local fix_context_file="${worktree_path}/${fix_context_rel}"
-    mkdir -p "$(dirname "$fix_context_file")"
-    if ! psm_render_template "$SCRIPT_DIR/templates/issue-fix.md" \
+    local context_rc=0
+    psm_write_worktree_file "$worktree_path" "$fix_context_rel" \
+            psm_render_template "$SCRIPT_DIR/templates/issue-fix.md" \
             "ISSUE_NUMBER=${issue_number}" \
             "ISSUE_TITLE=${issue_title}" \
             "ISSUE_URL=${issue_url}" \
             "ISSUE_LABELS=${issue_labels}" \
             "ISSUE_BODY=${issue_body}" \
             "BRANCH_NAME=${branch_name}" \
-            > "$fix_context_file"; then
+            || context_rc=$?
+    if [[ $context_rc -eq 3 ]]; then
+        psm_discard_new_worktree "$local_path" "$worktree_path" >/dev/null || log_error "Could not remove $worktree_path; delete it by hand"
+        return 1
+    elif [[ $context_rc -ne 0 ]]; then
         log_warn "Failed to render issue fix template; Claude will start without task context"
         fix_context_rel=""
     fi
@@ -492,7 +500,7 @@ cmd_fix() {
     psm_create_tmux_session "$session_name" "$worktree_path"
 
     if [[ "$no_claude" != "true" ]]; then
-        psm_launch_claude "$session_name" "$fix_context_rel"
+        psm_launch_claude "$session_name" "$fix_context_rel" || log_warn "Fix prompt not sent; the session is kept. Attach with: tmux attach -t $session_name"
     fi
 
     # Create metadata
@@ -566,7 +574,7 @@ cmd_feature() {
 
     psm_create_tmux_session "$session_name" "$worktree_path"
     local feature_prompt="Implement feature \"${feature_name}\" for project ${project}. Working branch: ${branch_name}. Build the feature, add tests, and open a PR when ready: gh pr create --title \"feat: ${feature_name}\""
-    psm_launch_claude "$session_name" "$feature_prompt"
+    psm_launch_claude "$session_name" "$feature_prompt" || log_warn "Feature prompt not sent; the session is kept. Attach with: tmux attach -t $session_name"
 
     psm_add_session "$session_id" "feature" "$project" "feat-${safe_name}" "$branch_name" "$base" "$session_name" "$worktree_path" "$local_path" "{}"
 
@@ -749,7 +757,7 @@ cmd_status() {
 
     if [[ "$cwd" == "$worktree_root"* ]]; then
         local meta_file="${cwd}/.psm-session.json"
-        if [[ -f "$meta_file" ]]; then
+        if [[ -f "$meta_file" && ! -L "$meta_file" ]]; then
             cat "$meta_file" | jq .
             return 0
         fi

@@ -1,4 +1,5 @@
-import { mkdtempSync, realpathSync, rmSync } from "fs";
+import { spawnSync } from "child_process";
+import { mkdtempSync, readFileSync, realpathSync, rmSync, utimesSync, writeFileSync } from "fs";
 import { tmpdir } from "os";
 import { join } from "path";
 import { afterEach, describe, expect, it } from "vitest";
@@ -27,6 +28,16 @@ afterEach(() => {
   while (tempDirs.length > 0) rmSync(tempDirs.pop() as string, { recursive: true, force: true });
   delete process.env.OMC_GRAPH_WAITS;
 });
+
+/** The interrupted process is gone: its lock stays behind with the pid of a dead process and an old mtime, as a crash leaves it. */
+function leaveLockOfDeadProcess(runsRoot: string): void {
+  const lockPath = join(runsRoot, "run-gate-runner", "owner.lock");
+  const payload = JSON.parse(readFileSync(lockPath, "utf8")) as Record<string, unknown>;
+  const exited = spawnSync(process.execPath, ["-e", ""]);
+  writeFileSync(lockPath, JSON.stringify({ ...payload, pid: exited.pid }));
+  const past = new Date(Date.now() - 60 * 60_000);
+  utimesSync(lockPath, past, past);
+}
 
 /** `wait` (gate) -> `next` -> `term`; `recover` (conditional route gate_failed) -> `term` when `withRecover`. */
 function gateGraph(withRecover: boolean): GraphDescriptorInput {
@@ -107,6 +118,31 @@ function options(runsRoot: string, executor: RecordingExecutor, gatePrompter: Ga
 }
 
 describe("runGraph with a gate node", () => {
+  it("resumes a gate wait interrupted before any step committed, without suspension", async () => {
+    process.env.OMC_GRAPH_WAITS = "1";
+    const runsRoot = makeRunsRoot();
+    const sealed = sealGraphDescriptor(gateGraph(false));
+    const controller = new AbortController();
+    let polls = 0;
+    const interrupted: GatePrompter = {
+      open: () => undefined,
+      close: () => undefined,
+      poll: () => {
+        polls += 1;
+        if (polls === 3) controller.abort();
+        return null;
+      },
+    };
+    await expect(
+      runGraph(sealed, { ...options(runsRoot, new RecordingExecutor(), interrupted), signal: controller.signal }),
+    ).rejects.toThrow("graph run aborted");
+    leaveLockOfDeadProcess(runsRoot);
+    const executor = new RecordingExecutor();
+    const result = await runGraph(sealed, options(runsRoot, executor, scriptedGate(["satisfied"])));
+    expect(result.terminal).toBe("succeeded");
+    expect(executor.calls).toContain("next");
+  });
+
   it("runs the next node only after the gate is satisfied", async () => {
     process.env.OMC_GRAPH_WAITS = "1";
     const runsRoot = makeRunsRoot();

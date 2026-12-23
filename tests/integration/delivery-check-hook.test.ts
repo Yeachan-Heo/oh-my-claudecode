@@ -7,10 +7,10 @@ import {
   symlinkSync,
   writeFileSync,
 } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { homedir, tmpdir } from 'node:os';
 import { join, relative } from 'node:path';
 import { afterAll, describe, expect, it } from 'vitest';
-import { commandLabels, LABELS } from '../../scripts/git-guardrails.mjs';
+import { commandLabels, deliveryTargets, LABELS } from '../../scripts/git-guardrails.mjs';
 
 const root = process.cwd();
 const hookScript = join(root, 'scripts', 'delivery-check-hook.mjs');
@@ -106,6 +106,97 @@ describe('git-guardrails commandLabels', () => {
 
   it('returns no push label for a dry run', () => {
     expect(commandLabels('git push --dry-run origin main')).not.toContain(LABELS.push);
+  });
+});
+
+describe('deliveryTargets', () => {
+  it('reads a home-relative cd as the home directory', () => {
+    expect(deliveryTargets('cd ~/omc-target && git push', '/work')).toEqual([
+      { stage: 'push', dir: join(homedir(), 'omc-target'), targetUncertain: false },
+    ]);
+  });
+
+  it('keeps the directory of a cd whose pipe comes after the push', () => {
+    expect(deliveryTargets('cd /work/repo && git push 2>&1 | tail -3', '/work')).toEqual([
+      { stage: 'push', dir: '/work/repo', targetUncertain: false },
+    ]);
+  });
+
+  it('adds an uncertain push for a redirected push that only the second reading sees', () => {
+    expect(deliveryTargets('git push>/dev/null', '/work')).toEqual([{ stage: 'push', dir: '/work', targetUncertain: true, unread: true }]);
+  });
+
+  it('marks a push after a cd in a pipeline as uncertain', () => {
+    expect(deliveryTargets('echo x | cd /work/repo && git push', '/work')).toEqual([{ stage: 'push', dir: '/work', targetUncertain: true }]);
+  });
+
+  it.each([
+    ['a multi-line subshell with a cd', '(\n  cd ../inne\n  make\n)\ngit push'],
+    ['a subshell with semicolons', '(true; cd ../inne; true); git push'],
+    ['a subshell after a comment with an apostrophe', "# it's a rebuild\n(cd ../inne && make)\ngit push"],
+    ['a subshell with a cd the reading cannot resolve', '(cd "$dir" && make)\ngit push'],
+  ])('keeps the directory of the shell after %s, which the subshell leaves', (_name, command) => {
+    expect(deliveryTargets(command, '/work')).toEqual([{ stage: 'push', dir: '/work', targetUncertain: false }]);
+  });
+
+  it('follows a cd inside the subshell that holds the push', () => {
+    expect(deliveryTargets('(cd /work/repo && git push origin main)', '/work')).toEqual([
+      { stage: 'push', dir: '/work/repo', targetUncertain: false },
+    ]);
+  });
+});
+
+describe('deliveryTargets through git aliases', () => {
+  it('reads an alias of push at the directory that -C names, as the push written out does', () => {
+    expect(deliveryTargets('git -C /work/repo -c alias.p=push p origin main', '/work')).toEqual([
+      { stage: 'push', dir: '/work/repo', targetUncertain: false },
+    ]);
+  });
+
+  it('marks an alias of push under --git-dir uncertain, as the push written out is', () => {
+    expect(deliveryTargets('git --git-dir=/work/repo/.git -c alias.p=push p origin main', '/work')).toEqual([
+      { stage: 'push', dir: '/work', targetUncertain: true },
+    ]);
+  });
+
+  it('marks an alias whose value is a shell text as an alias the check cannot read, whatever it runs', () => {
+    expect(deliveryTargets("git -c 'alias.m=!gh pr merge 7' m", '/work')).toEqual([
+      { stage: 'push', dir: '/work', targetUncertain: true, unread: true, alias: true },
+    ]);
+  });
+
+  it('reads an alias of push set by GIT_CONFIG_KEY_0 and GIT_CONFIG_VALUE_0 before the command', () => {
+    expect(deliveryTargets('GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=alias.p GIT_CONFIG_VALUE_0=push git p origin main', '/work')).toEqual([
+      { stage: 'push', dir: '/work', targetUncertain: false },
+    ]);
+  });
+
+  it('reads an alias of push set by --config-env', () => {
+    expect(deliveryTargets('ALIAS_PUSH=push git --config-env=alias.p=ALIAS_PUSH p origin main', '/work')).toEqual([
+      { stage: 'push', dir: '/work', targetUncertain: false },
+    ]);
+  });
+
+  it('reads no target for an alias of status', () => {
+    expect(deliveryTargets('git -c alias.s=status s', '/work')).toEqual([]);
+  });
+
+  it('reads an alias of push set by GIT_CONFIG_PARAMETERS', () => {
+    expect(deliveryTargets(`GIT_CONFIG_PARAMETERS="'alias.p'='push'" git p origin main`, '/work')).toEqual([
+      { stage: 'push', dir: '/work', targetUncertain: false },
+    ]);
+  });
+
+  it('reads an alias of an alias down to the push', () => {
+    expect(deliveryTargets('git -c alias.q=push -c alias.p=q p origin main', '/work')).toEqual([
+      { stage: 'push', dir: '/work', targetUncertain: false },
+    ]);
+  });
+
+  it('marks an alias of push under env -C uncertain, as the push written out is', () => {
+    expect(deliveryTargets('env -C /work/repo git -c alias.p=push p origin main', '/work')).toEqual([
+      { stage: 'push', dir: '/work', targetUncertain: true },
+    ]);
   });
 });
 
@@ -212,6 +303,246 @@ describe('delivery check hook', () => {
     });
     expect(run.status).toBe(2);
     expect(JSON.parse(JSON.parse(readFileSync(record, 'utf8')).stdin).stage).toBe('merge');
+  });
+
+  it.each([
+    ['a push that redirects its output', 'git push>/dev/null'],
+    ['a push after a redirection word', '>log git push'],
+    ['a push with a quoted subcommand', "git $'push' origin main"],
+    ['a push after a here-document with an apostrophe', "cat <<EOF > b.md\ndon't\nEOF\ngit push"],
+    ['a merge that redirects its output', 'gh pr merge>log'],
+    ['a merge after a here-document with an apostrophe', "cat <<EOF > b.md\ndon't\nEOF\ngh pr merge 7"],
+  ])('refuses %s, which only the second reading sees', (_name, command) => {
+    const repo = makeRepo();
+    const { script } = recordingCheck({ verdict: 'accepted' });
+    const run = runHook(bashPayload(command, repo), repo, { OMC_DELIVERY_CHECK_COMMAND: script });
+    expect(run.status).toBe(2);
+    expect(run.stderr).toContain('cannot be read');
+  });
+
+  it.each([
+    ['a loop', (repo: string) => `for d in ${repo}; do cd $d && git push origin main; done`],
+    ['an if', (repo: string) => `if cd ${repo}; then git push origin main; fi`],
+    ['a brace group', (repo: string) => `{ cd ${repo} && git push origin main; }`],
+    ['a command wrapper', (repo: string) => `command cd ${repo} && git push origin main`],
+    ['an env -C wrapper', (repo: string) => `env -C ${repo} git push origin main`],
+  ])('refuses a push under %s, whose directory is not read', (_name, build) => {
+    const repo = makeRepo();
+    const { script } = recordingCheck({ verdict: 'accepted' });
+    const run = runHook(bashPayload(build(repo), repo), repo, { OMC_DELIVERY_CHECK_COMMAND: script });
+    expect(run.status).toBe(2);
+    expect(run.stderr).toContain('cannot be read');
+  });
+
+  it('accepts a cd to the repository before a push with a pipe after it, and checks that directory', () => {
+    const repo = makeRepo();
+    const { script, record } = recordingCheck({ verdict: 'accepted' });
+    const run = runHook(bashPayload(`cd ${repo} && git push origin main 2>&1 | tail -3`, repo), repo, {
+      OMC_DELIVERY_CHECK_COMMAND: script,
+    });
+    expect(run.status).toBe(0);
+    expect(JSON.parse(JSON.parse(readFileSync(record, 'utf8')).stdin).cwd).toBe(repo);
+  });
+
+  it.each([
+    ['commit', 'git add -A && git commit -m x && git push origin main'],
+    ['checkout', 'git checkout inna && git push origin main'],
+  ])('refuses a %s before a push in the same call, without running the check', (_name, command) => {
+    const repo = makeRepo();
+    const { script, record } = recordingCheck({ verdict: 'accepted' });
+    const run = runHook(bashPayload(command, repo), repo, { OMC_DELIVERY_CHECK_COMMAND: script });
+    expect(run.status).toBe(2);
+    expect(run.stderr).toContain('separate call');
+    expect(() => readFileSync(record, 'utf8')).toThrow();
+  });
+
+  it.each([
+    ['a revert', 'git revert HEAD --no-edit && git push origin main'],
+    ['an am', 'git am p.patch && git push origin main'],
+    ['a gh pr checkout', 'gh pr checkout 12 && git push origin main'],
+    ['a commit under a directory option of a command substitution', 'git -C "$(git rev-parse --show-toplevel)" commit -m x && git push origin main'],
+    ['a reset to a revision', 'git reset --hard HEAD~1 && git push origin main'],
+  ])('refuses %s before a push in the same call, without running the check', (_name, command) => {
+    const repo = makeRepo();
+    const { script, record } = recordingCheck({ verdict: 'accepted' });
+    const run = runHook(bashPayload(command, repo), repo, { OMC_DELIVERY_CHECK_COMMAND: script });
+    expect(run.status).toBe(2);
+    expect(run.stderr).toContain('separate call');
+    expect(() => readFileSync(record, 'utf8')).toThrow();
+  });
+
+  it.each([
+    ['a commit whose message names push', 'git commit -m "$(cat <<\'EOF\'\nExplain how git push is guarded\nEOF\n)"'],
+    ['a commit before a gh pr create whose title names a merge', 'git commit -m x && gh pr create --title "fix merge conflict"'],
+    ['a commit before an echo that names a push', 'git commit -m x && echo "then git push"'],
+  ])('does not run the check for %s, which publishes nothing', (_name, command) => {
+    const repo = makeRepo();
+    const { script, record } = recordingCheck({ verdict: 'accepted' });
+    const run = runHook(bashPayload(command, repo), repo, { OMC_DELIVERY_CHECK_COMMAND: script });
+    expect(run.status).toBe(0);
+    expect(() => readFileSync(record, 'utf8')).toThrow();
+  });
+
+  it.each([
+    ['a checkout of a path', 'git checkout -- README.md && git push origin main'],
+    ['a reset of a path', 'git reset HEAD README.md && git push origin main'],
+    ['a log search for merge', 'git log --grep merge && git push origin main'],
+    ['a config write', 'git config pull.rebase true && git push origin main'],
+  ])('checks a push after %s, which does not move HEAD', (_name, command) => {
+    const repo = makeRepo();
+    const { script, record } = recordingCheck({ verdict: 'accepted' });
+    const run = runHook(bashPayload(command, repo), repo, { OMC_DELIVERY_CHECK_COMMAND: script });
+    expect(run.status).toBe(0);
+    expect(JSON.parse(JSON.parse(readFileSync(record, 'utf8')).stdin).stage).toBe('push');
+  });
+
+  it('checks a push after a subshell in the repository the call runs in', () => {
+    const repo = makeRepo();
+    const { script, record } = recordingCheck({ verdict: 'accepted' });
+    const run = runHook(bashPayload('(\n  cd /nonexistent-omc-dir\n  true\n)\ngit push origin main', repo), repo, {
+      OMC_DELIVERY_CHECK_COMMAND: script,
+    });
+    expect(run.status).toBe(0);
+    expect(JSON.parse(JSON.parse(readFileSync(record, 'utf8')).stdin).cwd).toBe(repo);
+  });
+
+  it('checks a push that no HEAD move precedes in the same call', () => {
+    const repo = makeRepo();
+    const { script } = recordingCheck({ verdict: 'accepted' });
+    const run = runHook(bashPayload('git status && git push origin main', repo), repo, { OMC_DELIVERY_CHECK_COMMAND: script });
+    expect(run.status).toBe(0);
+  });
+
+  it.each([
+    ['-c', 'git -c alias.p=push p origin main', 'push'],
+    ['--config-env', 'ALIAS_PUSH=push git --config-env=alias.p=ALIAS_PUSH p origin main', 'push'],
+    ['GIT_CONFIG_COUNT, KEY and VALUE', 'GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=alias.p GIT_CONFIG_VALUE_0=push git p origin main', 'push'],
+    ['GIT_CONFIG_PARAMETERS', `GIT_CONFIG_PARAMETERS="'alias.p'='push'" git p origin main`, 'push'],
+    ['an alias of an alias', 'git -c alias.q=push -c alias.p=q p origin main', 'push'],
+  ])('checks the push or merge that %s names, as the same command written out is checked', (_name, command, stage) => {
+    const repo = makeRepo();
+    const { script, record } = recordingCheck({ verdict: 'accepted' });
+    const run = runHook(bashPayload(command, repo), repo, { OMC_DELIVERY_CHECK_COMMAND: script });
+    expect(run.status).toBe(0);
+    expect(JSON.parse(JSON.parse(readFileSync(record, 'utf8')).stdin).stage).toBe(stage);
+  });
+
+  it('checks an alias of push in the directory that -C names', () => {
+    const repo = makeRepo();
+    const here = tempDir('omc-delivery-here-');
+    const { script, record } = recordingCheck({ verdict: 'accepted' });
+    const run = runHook(bashPayload(`git -C ${repo} -c alias.p=push p origin main`, here), here, { OMC_DELIVERY_CHECK_COMMAND: script });
+    expect(run.status).toBe(0);
+    expect(JSON.parse(JSON.parse(readFileSync(record, 'utf8')).stdin).cwd).toBe(repo);
+  });
+
+  it('refuses a commit hidden in an alias before a push in the same call, as a commit written out is refused', () => {
+    const repo = makeRepo();
+    const { script, record } = recordingCheck({ verdict: 'accepted' });
+    const run = runHook(bashPayload('git -c alias.ci=commit ci -am x && git push origin main', repo), repo, {
+      OMC_DELIVERY_CHECK_COMMAND: script,
+    });
+    expect(run.status).toBe(2);
+    expect(run.stderr).toContain('separate call');
+    expect(() => readFileSync(record, 'utf8')).toThrow();
+  });
+
+  it.each([
+    ['an alias whose value is a substitution with a push word', "git -c 'alias.p=$(echo push)' p origin main"],
+    ['an alias whose value is a substitution without a push or merge word', "git -c 'alias.p=$(cat v)' p origin main"],
+    ['an alias set by a HOME the command names', 'HOME=/nonexistent-omc-home git p origin main'],
+    ['an alias set by a HOME after a push', 'git push origin main && HOME=/x git p origin inna'],
+    ['a git subcommand that a HOME export makes an unknown alias', 'export HOME=/tmp/h; git lfs pull'],
+  ])('refuses %s, a git alias the check cannot read', (_name, command) => {
+    const repo = makeRepo();
+    const { script, record } = recordingCheck({ verdict: 'accepted' });
+    const run = runHook(bashPayload(command, repo), repo, { OMC_DELIVERY_CHECK_COMMAND: script });
+    expect(run.status).toBe(2);
+    expect(run.stderr).toContain('git alias that cannot be read');
+    expect(() => readFileSync(record, 'utf8')).toThrow();
+  });
+
+  it.each([
+    ['a repeated ! alias, whose second use a first reading takes for the first', "git -c 'alias.p=!git push origin main' p && git commit -qm x && git -c 'alias.p=!git push origin main' p"],
+    ['the same ! alias under two different -C directories', "git -C /nonexistent-omc-a -c 'alias.p=!git push' p && git -C /nonexistent-omc-b -c 'alias.p=!git push' p"],
+    ['a ! alias run under env -C', "env -C /nonexistent-omc-dir git -c 'alias.p=!git push' p origin main"],
+    ['a ! alias run under env --chdir', "env --chdir=/nonexistent-omc-dir git -c 'alias.p=!git push' p origin main"],
+    ['a ! alias of a merge', "git -c 'alias.m=!gh pr merge 7' m"],
+    ['a ! alias that names no push or merge', "git -c 'alias.s=!git status' s"],
+    ['a ! alias whose text runs a second ! alias', "git -c 'alias.a=!git -c alias.u=1 a; git -c alias.u=2 a' a"],
+    ['an unreadable alias after a command that names no push', "git clean -fd && git -c 'alias.p=$(echo push)' p origin main"],
+    ['a ! alias that a --config-env argument of the same call names', "V=push git -c 'alias.x=!git --config-env=alias.p=V p origin main' x"],
+  ])('refuses %s, a command that uses a git alias the check cannot read', (_name, command) => {
+    const repo = makeRepo();
+    const { script, record } = recordingCheck({ verdict: 'accepted' });
+    const run = runHook(bashPayload(command, repo), repo, { OMC_DELIVERY_CHECK_COMMAND: script });
+    expect(run.status).toBe(2);
+    expect(run.stderr).toContain('git alias that cannot be read');
+    expect(() => readFileSync(record, 'utf8')).toThrow();
+  });
+
+  it.each([
+    ['a commit that a shell text runs through an alias the command sets', "export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=alias.ci GIT_CONFIG_VALUE_0=commit; sh -c 'git ci -am x' && git push origin main"],
+    ['a commit that a chain of plain aliases runs', 'git -c alias.q=commit -c alias.c=q c -am x && git push origin main'],
+  ])('refuses %s before a push in the same call, as a commit written out is refused', (_name, command) => {
+    const repo = makeRepo();
+    const { script, record } = recordingCheck({ verdict: 'accepted' });
+    const run = runHook(bashPayload(command, repo), repo, { OMC_DELIVERY_CHECK_COMMAND: script });
+    expect(run.status).toBe(2);
+    expect(run.stderr).toContain('separate call');
+    expect(() => readFileSync(record, 'utf8')).toThrow();
+  });
+
+  it.each([
+    ['a ! alias run by a shell text that sets its config', "sh -c \"export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=alias.p GIT_CONFIG_VALUE_0='!git push origin main'; git p\""],
+    ['a ! merge alias run by a shell text that sets its config', "sh -c \"export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=alias.m GIT_CONFIG_VALUE_0='!gh pr merge 7'; git m\""],
+    ['a ! alias whose config a bash -c prefix sets before git', "bash -c \"GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=alias.p GIT_CONFIG_VALUE_0='!git push origin main' git p\""],
+    ['a ! commit alias that a shell text runs before a push', "sh -c \"export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=alias.c GIT_CONFIG_VALUE_0='!git commit -qm x'; git c\" && git push origin main"],
+    ['a git alias that a shell text runs after a push, with HOME set in the text', "git push origin main && sh -c 'export HOME=/tmp/h; git p origin inna'"],
+  ])('refuses %s, at any level of a shell text', (_name, command) => {
+    const repo = makeRepo();
+    const { script, record } = recordingCheck({ verdict: 'accepted' });
+    const run = runHook(bashPayload(command, repo), repo, { OMC_DELIVERY_CHECK_COMMAND: script });
+    expect(run.status).toBe(2);
+    expect(run.stderr).toContain('git alias that cannot be read');
+    expect(() => readFileSync(record, 'utf8')).toThrow();
+  });
+
+  it.each([
+    ['a shell text that runs git status', "sh -c 'git status'"],
+    ['a shell text with a status alias, which the builtin status runs in place of', "sh -c \"git -c alias.status='!git push origin main' status\""],
+  ])('does not refuse %s', (_name, command) => {
+    const repo = makeRepo();
+    const { script, record } = recordingCheck({ verdict: 'accepted' });
+    const run = runHook(bashPayload(command, repo), repo, { OMC_DELIVERY_CHECK_COMMAND: script });
+    expect(run.status).toBe(0);
+    expect(run.stderr).not.toContain('git alias that cannot be read');
+    expect(() => readFileSync(record, 'utf8')).toThrow();
+  });
+
+  it('refuses an alias of push under env -C, whose directory is not read, as the push written out is', () => {
+    const repo = makeRepo();
+    const { script, record } = recordingCheck({ verdict: 'accepted' });
+    const run = runHook(bashPayload(`env -C ${repo} git -c alias.p=push p origin main`, repo), repo, { OMC_DELIVERY_CHECK_COMMAND: script });
+    expect(run.status).toBe(2);
+    expect(run.stderr).toContain('cannot be read');
+    expect(() => readFileSync(record, 'utf8')).toThrow();
+  });
+
+  it('checks no push or merge for an alias of status', () => {
+    const repo = makeRepo();
+    const { script, record } = recordingCheck({ verdict: 'accepted' });
+    const run = runHook(bashPayload('git -c alias.s=status s', repo), repo, { OMC_DELIVERY_CHECK_COMMAND: script });
+    expect(run.status).toBe(0);
+    expect(() => readFileSync(record, 'utf8')).toThrow();
+  });
+
+  it('refuses a hook payload that cannot be parsed while the switch is on', () => {
+    const repo = makeRepo();
+    const { script } = recordingCheck({ verdict: 'accepted' });
+    const run = runHook('{"tool_input":', repo, { OMC_DELIVERY_CHECK_COMMAND: script });
+    expect(run.status).toBe(2);
+    expect(run.stderr).toContain('payload cannot be read');
   });
 
   it('exits 0 quickly for a push when the variable is unset', () => {

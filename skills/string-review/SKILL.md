@@ -20,9 +20,9 @@ Suggest changes only. Do not edit any string without user approval.
 
 When reviewing the oh-my-claudecode repository, look in these places:
 
-- Hook messages: `scripts/*.mjs`.
+- Hook messages: `scripts/**/*.mjs`, `src/hooks/`, `templates/hooks/`.
 - CLI output: `src/cli/`.
-- MCP tool descriptions: `src/tools/*.ts`.
+- MCP tool descriptions: `src/tools/**/*.ts`, `src/mcp/`.
 
 ## Core principles
 

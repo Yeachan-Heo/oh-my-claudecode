@@ -24,6 +24,7 @@ interface RunnerExports {
   resolveTrustedSessionEndTarget(resolution: Resolution, extraArgs: string[]): unknown;
   resolveGenericChildCommand(targetPath: string, extraArgs: string[], platform: NodeJS.Platform): string[];
   accountsNoticePreCheck(targetPath: string, env: Record<string, string | undefined>): number | null;
+  deliveryCheckPreCheck(targetPath: string, env: Record<string, string | undefined>): number | null;
   resolveHookTimeoutMs(targetPath: string, extraArgs: string[]): { event: string; timeoutMs: number } | null;
 }
 
@@ -43,7 +44,7 @@ const HOOKS = JSON.parse(readFileSync(join(REPO_ROOT, 'hooks', 'hooks.json'), 'u
 const EXPECTED_LINUX: Record<string, number> = {
   UserPromptSubmit: 3,
   SessionStart: 6,
-  PreToolUse: 6,
+  PreToolUse: 4,
   PermissionRequest: 1,
   PostToolUse: 3,
   PostToolUseFailure: 2,
@@ -59,7 +60,7 @@ const EXPECTED_LINUX: Record<string, number> = {
 const EXPECTED_WINDOWS: Record<string, number> = {
   UserPromptSubmit: 3,
   SessionStart: 9,
-  PreToolUse: 8,
+  PreToolUse: 4,
   PermissionRequest: 1,
   PostToolUse: 3,
   PostToolUseFailure: 3,
@@ -82,6 +83,8 @@ function nodeProcessesForHook(hook: HookCommand, platform: NodeJS.Platform): num
   if (!existsSync(targetPath)) throw new Error(`hook target is missing: ${targetPath}`);
   // Outside an account session (no OMC_ACCOUNTS_STATE_DIR) the account notice exits in run.cjs, before its own process starts.
   if (runner.accountsNoticePreCheck(targetPath, {}) === 0) return 1;
+  // With OMC_DELIVERY_CHECK_COMMAND unset the delivery check exits in run.cjs too; the budget is pinned with the switch unset.
+  if (runner.deliveryCheckPreCheck(targetPath, {}) === 0) return 1;
 
   const resolution: Resolution = { targetPath, trustedPluginRoot: REPO_ROOT };
   if (runner.resolveWorkerTarget(resolution, extraArgs)) return 1;
@@ -123,6 +126,13 @@ describe('hook process budget (hooks/hooks.json through scripts/run.cjs)', () =>
     expect(runner.resolveHookTimeoutMs(notice, ['prompt'])).toEqual({ event: 'UserPromptSubmit', timeoutMs: 30000 });
     expect(runner.resolveHookTimeoutMs(notice, ['stop'])).toEqual({ event: 'Stop', timeoutMs: 5000 });
     expect(runner.resolveHookTimeoutMs(notice, ['failure'])).toEqual({ event: 'StopFailure', timeoutMs: 5000 });
+  });
+
+  it('the delivery check exits in run.cjs while its switch is unset, and only there', () => {
+    const hook = join(REPO_ROOT, 'scripts', 'delivery-check-hook.mjs');
+    expect(runner.deliveryCheckPreCheck(hook, {})).toBe(0);
+    expect(runner.deliveryCheckPreCheck(hook, { OMC_DELIVERY_CHECK_COMMAND: '/x/check.cjs' })).toBeNull();
+    expect(runner.deliveryCheckPreCheck(join(REPO_ROOT, 'scripts', 'session-start.mjs'), {})).toBeNull();
   });
 
   it('registers no PostCompact hook: it would start node on every compaction with the switch off', () => {

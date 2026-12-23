@@ -9,7 +9,7 @@ import {
 } from '../goal-workflows/claude-goal-snapshot.js';
 import { readModeState, writeModeState } from '../lib/mode-state-io.js';
 import { resolveHostBashSessionId, resolveSessionId } from '../lib/session-id.js';
-import { getOmcRoot } from '../lib/worktree-paths.js';
+import { getOmcRoot, resolveSessionStateAnchor } from '../lib/worktree-paths.js';
 import { currentHorizon } from '../../scripts/lib/quota-horizon.mjs';
 import { currentTreeBinding, TREE_BINDING_BUDGET_MS, type TreeBinding } from '../lib/tree-binding.js';
 import { readTrackingState } from '../hooks/subagent-tracker/index.js';
@@ -274,7 +274,7 @@ function iso(now = new Date()): string {
 }
 
 export function ultragoalDir(cwd: string, planId?: string): string {
-  const omcRoot = getOmcRoot(cwd);
+  const omcRoot = getOmcRoot(resolveSessionStateAnchor(cwd));
   if (planId) {
     if (!/^[a-zA-Z0-9][a-zA-Z0-9._-]*$/.test(planId)) {
       throw new UltragoalError(`Invalid plan id: ${planId}. Allowed chars: a-z, 0-9, dot, underscore, hyphen.`);
@@ -301,7 +301,7 @@ export function ultragoalLedgerPath(cwd: string, planId?: string): string {
  * Returns an empty array when the plans/ subdir doesn't exist.
  */
 export async function listUltragoalPlanIds(cwd: string): Promise<string[]> {
-  const dir = join(getOmcRoot(cwd), 'ultragoal', ULTRAGOAL_PLANS_SUBDIR);
+  const dir = join(getOmcRoot(resolveSessionStateAnchor(cwd)), 'ultragoal', ULTRAGOAL_PLANS_SUBDIR);
   try {
     const entries = await readdir(dir, { withFileTypes: true });
     return entries
@@ -330,7 +330,7 @@ export async function resolveActivePlanId(cwd: string, explicitPlanId?: string):
     return explicitPlanId;
   }
   // Legacy single-plan takes precedence when present.
-  if (existsSync(join(getOmcRoot(cwd), 'ultragoal', ULTRAGOAL_GOALS))) return undefined;
+  if (existsSync(join(getOmcRoot(resolveSessionStateAnchor(cwd)), 'ultragoal', ULTRAGOAL_GOALS))) return undefined;
   const plans = await listUltragoalPlanIds(cwd);
   if (plans.length === 1) return plans[0];
   if (plans.length === 0) return undefined;
@@ -353,7 +353,7 @@ export function recordSessionPlanId(cwd: string, planId: string | undefined): vo
     if (!state?.active) continue;
     // Only a plan directory that exists is recorded. The legacy plan (no id) clears the field, so the Stop hook never reads a
     // plan that is no longer the one the command worked on.
-    const recorded = planId && existsSync(join(getOmcRoot(cwd), 'ultragoal', 'plans', planId)) ? planId : undefined;
+    const recorded = planId && existsSync(join(getOmcRoot(resolveSessionStateAnchor(cwd)), 'ultragoal', 'plans', planId)) ? planId : undefined;
     if (state.plan_id === recorded) return;
     if (!writeModeState('ultragoal', { ...state, plan_id: recorded }, cwd, sessionId)) {
       console.warn(`[ultragoal] could not record plan_id ${recorded ?? '(none)'} in the state of session ${sessionId}; the Stop hook keeps the previous plan.`);
@@ -831,7 +831,7 @@ export function horizonSessionId(): string {
 // The horizon reads the goals of the legacy layout (.omc/ultragoal/goals.json) and the session's quota state, so the packet is the one the hooks computed.
 async function assertCurrentHorizonBasis(cwd: string, basis: string): Promise<void> {
   const sessionId = horizonSessionId();
-  const horizon = currentHorizon({ omcRoot: getOmcRoot(cwd), sessionId });
+  const horizon = currentHorizon({ omcRoot: getOmcRoot(resolveSessionStateAnchor(cwd)), sessionId });
   if (horizon?.basis === basis) return;
   const recoveryPath = join(ultragoalDir(cwd), HORIZON_RECOVERY);
   await mkdir(ultragoalDir(cwd), { recursive: true });
@@ -1487,12 +1487,20 @@ export async function recordUserBlocker(cwd: string, options: RecordUserBlockerO
   return { plan, goal };
 }
 
-export function buildClaudeGoalInstruction(goal: UltragoalItem, plan: UltragoalPlan): string {
-  if (claudeGoalMode(plan) === 'aggregate') return buildAggregateClaudeGoalInstruction(goal, plan);
-  return buildPerStoryClaudeGoalInstruction(goal, plan);
+const planFileAt = { brief: ultragoalBriefPath, goals: ultragoalGoalsPath, ledger: ultragoalLedgerPath };
+
+/** A plan file as the model reads it from cwd: relative to cwd, and the same file wherever the state root is (git root, OMC_STATE_DIR). */
+export function planPathFromCwd(cwd: string, planId: string | undefined, file: keyof typeof planFileAt): string {
+  return repoRelative(cwd, planFileAt[file](cwd, planId));
 }
 
-function buildPerStoryClaudeGoalInstruction(goal: UltragoalItem, plan: UltragoalPlan): string {
+/** `cwd` is the directory the instruction is shown from; the CLI runs in it. */
+export function buildClaudeGoalInstruction(goal: UltragoalItem, plan: UltragoalPlan, cwd: string = process.cwd()): string {
+  if (claudeGoalMode(plan) === 'aggregate') return buildAggregateClaudeGoalInstruction(goal, plan, cwd);
+  return buildPerStoryClaudeGoalInstruction(goal, plan, cwd);
+}
+
+function buildPerStoryClaudeGoalInstruction(goal: UltragoalItem, plan: UltragoalPlan, cwd: string): string {
   const createPayload = {
     condition: goal.objective,
     ...(goal.tokenBudget ? { token_budget: goal.tokenBudget } : {}),
@@ -1500,8 +1508,8 @@ function buildPerStoryClaudeGoalInstruction(goal: UltragoalItem, plan: Ultragoal
   const finalStory = isFinalRunCompletionCandidate(plan, goal);
   return [
     'Ultragoal active-goal handoff',
-    `Plan: ${plan.goalsPath}`,
-    `Ledger: ${plan.ledgerPath}`,
+    `Plan: ${planPathFromCwd(cwd, plan.planId, 'goals')}`,
+    `Ledger: ${planPathFromCwd(cwd, plan.planId, 'ledger')}`,
     `Goal: ${goal.id} — ${goal.title}`,
     '',
     'Claude /goal integration constraints (model-facing — OMC cannot mutate Claude /goal state from a shell):',
@@ -1539,7 +1547,7 @@ function buildPerStoryClaudeGoalInstruction(goal: UltragoalItem, plan: Ultragoal
   ].filter((line): line is string => line !== null).join('\n');
 }
 
-function buildAggregateClaudeGoalInstruction(goal: UltragoalItem, plan: UltragoalPlan): string {
+function buildAggregateClaudeGoalInstruction(goal: UltragoalItem, plan: UltragoalPlan, cwd: string): string {
   const objective = plan.claudeObjective ?? aggregateClaudeObjective(plan.goals, plan.planId);
   const finalStory = isFinalRunCompletionCandidate(plan, goal);
   const statusOutputProof = plan.claudeObjectiveProof === 'status-output';
@@ -1548,8 +1556,8 @@ function buildAggregateClaudeGoalInstruction(goal: UltragoalItem, plan: Ultragoa
   const checkpointStatus = finalStory && !statusOutputProof ? 'complete' : 'active';
   return [
     'Ultragoal aggregate-goal handoff',
-    `Plan: ${plan.goalsPath}`,
-    `Ledger: ${plan.ledgerPath}`,
+    `Plan: ${planPathFromCwd(cwd, plan.planId, 'goals')}`,
+    `Ledger: ${planPathFromCwd(cwd, plan.planId, 'ledger')}`,
     `Goal: ${goal.id} — ${goal.title}`,
     '',
     'Claude /goal integration constraints (model-facing — OMC cannot mutate Claude /goal state from a shell):',

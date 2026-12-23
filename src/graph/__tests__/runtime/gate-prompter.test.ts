@@ -83,7 +83,7 @@ describe("gate prompter poll", () => {
     const prompter = createGatePrompter({
       runsRoot,
       runId: "run-gate-files",
-      ghRunner: ghAnswering({ state: "MERGED", mergedAt: "2026-12-18T10:00:00Z" }),
+      ghRunner: ghAnswering({ state: "MERGED", mergedAt: new Date(START + MIN).toISOString() }),
     });
     prompter.open(request(), START);
     expect(prompter.poll(request(), START + MIN)).toBe("satisfied");
@@ -116,6 +116,34 @@ describe("gate prompter poll", () => {
     prompter.open(request({ timeout_ms: 5 * MIN }), START);
     expect(prompter.poll(request({ timeout_ms: 5 * MIN }), START + 6 * MIN)).toBe("expired");
     expect(messages).toEqual([]);
+  });
+});
+
+describe("gate prompter diagnosis", () => {
+  it("reports a diagnosis once per change, not on every poll", () => {
+    const runsRoot = makeRunsRoot("run-gate-files");
+    let reply: { status: number | null; stdout: string; stderr: string } = { status: 1, stdout: "", stderr: "boom" };
+    const lines: string[] = [];
+    const prompter = createGatePrompter({
+      runsRoot,
+      runId: "run-gate-files",
+      ghRunner: () => reply,
+      reporter: (line) => void lines.push(line),
+    });
+    prompter.open(request(), START);
+    expect(prompter.poll(request(), START + MIN)).toBeNull();
+    expect(prompter.poll(request(), START + 2 * MIN)).toBeNull();
+    expect(lines).toHaveLength(1);
+    expect(lines[0]).toContain("gh call failed");
+
+    reply = { status: null, stdout: "", stderr: "" };
+    expect(prompter.poll(request(), START + 3 * MIN)).toBeNull();
+    expect(lines).toHaveLength(2);
+    expect(lines[1]).toContain("gh unavailable");
+
+    reply = { status: 0, stdout: JSON.stringify({ state: "OPEN" }), stderr: "" };
+    expect(prompter.poll(request(), START + 4 * MIN)).toBeNull();
+    expect(lines).toHaveLength(2);
   });
 });
 

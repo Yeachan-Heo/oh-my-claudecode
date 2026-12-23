@@ -28,6 +28,8 @@ function writePayloadTree(root: string, version = '9.9.9-test'): void {
   writeFile(join(root, '.mcp.json'), '{}\n');
   writeFile(join(root, 'README.md'), '# readme\n');
   writeFile(join(root, 'LICENSE'), 'MIT\n');
+  writeFile(join(root, 'NOTICE-qwen-code.md'), '# Notice\n');
+  writeFile(join(root, 'LICENSES', 'Apache-2.0.txt'), 'Apache License\n');
   writeFile(join(root, 'package.json'), JSON.stringify({ name: 'oh-my-claude-sisyphus', version }, null, 2));
 }
 
@@ -35,6 +37,25 @@ async function freshInstaller() {
   vi.resetModules();
   return await import('../index.js');
 }
+
+describe('copyPluginSyncPayload license files', () => {
+  it('copies the qwen-code notice and the Apache-2.0 text, which the ported skill scripts must carry', async () => {
+    vi.resetModules();
+    const { copyPluginSyncPayload } = await import('../index.js');
+    const sourceRoot = mkdtempSync(join(tmpdir(), 'omc-sync-license-src-'));
+    const targetRoot = mkdtempSync(join(tmpdir(), 'omc-sync-license-dst-'));
+    try {
+      writePayloadTree(sourceRoot);
+      const result = copyPluginSyncPayload(sourceRoot, [targetRoot]);
+      expect(result.errors).toEqual([]);
+      expect(existsSync(join(targetRoot, 'NOTICE-qwen-code.md'))).toBe(true);
+      expect(existsSync(join(targetRoot, 'LICENSES', 'Apache-2.0.txt'))).toBe(true);
+    } finally {
+      rmSync(sourceRoot, { recursive: true, force: true });
+      rmSync(targetRoot, { recursive: true, force: true });
+    }
+  });
+});
 
 describe('syncInstalledPluginPayload', () => {
   let tempRoot: string;
