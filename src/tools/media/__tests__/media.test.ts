@@ -239,7 +239,7 @@ describe('media providers: settings, chain and adapters (08.2)', () => {
     const handle = await ADAPTERS.fal.start({ kind: 'video', prompt: 'x', config, env });
     const states: string[] = [];
     for (let i = 0; i < 10; i += 1) {
-      const { state } = await ADAPTERS.fal.poll(handle, { config, env });
+      const { state } = await ADAPTERS.fal.poll(handle, { env });
       states.push(state);
       if (state === 'done') break;
     }
@@ -270,10 +270,10 @@ describe('media providers: settings, chain and adapters (08.2)', () => {
 
     const runTo = async (prompt: string) => {
       const handle = await ADAPTERS.command.start({ kind: 'video', prompt, config, env });
-      let poll = await ADAPTERS.command.poll(handle, { config, env });
+      let poll = await ADAPTERS.command.poll(handle, { env });
       for (let i = 0; i < 100 && poll.state === 'running'; i += 1) {
         await pause(20);
-        poll = await ADAPTERS.command.poll(handle, { config, env });
+        poll = await ADAPTERS.command.poll(handle, { env });
       }
       return { handle, poll };
     };
