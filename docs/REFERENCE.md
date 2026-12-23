@@ -186,6 +186,9 @@ For configurable skill reviews in deep-interview, ralplan, and omc-review, see [
 | `OMC_TEAM_TASK_LEASE_MS` | _(unset: 15 min)_ | Team task claim lease length in milliseconds (claim, renewal, recovery adoption). Non-positive or non-numeric values use 15 min; values above 4 h are capped at 4 h. See [Team Task Claim Lease Length](FEATURES.md#team-task-claim-lease-length). |
 | `OMC_TEAM_PHASE_STRICT_FAILURES` | _(unset)_ | Set to `1` to use the strict failure rules in `inferPhase` (`src/team/phase-controller.ts`): a `permanentlyFailed` task never has retries left, and the team is `failed` once nothing is pending or in progress and no explicitly failed task has retries left, even when some tasks completed. Unset keeps the default rules. |
 | `OMC_AGENT_PREFLIGHT_CONTEXT_THRESHOLD` | _(unset)_ | Retired: the agent-spawn preflight context gate was removed, so the variable has no effect. Setting it prints one notice per session at SessionStart. Use `OMC_CONTEXT_GUARD_THRESHOLD` with `context-guard-stop.mjs` instead (see [HOOKS.md](HOOKS.md#pretooluse)). |
+| `OMC_KEEP_AWAKE` | _(unset)_ | Set to `1` to keep the computer awake while a session works. Each tool use and prompt extends the session lease to 900 s. The Stop hook shortens it to 300 s (`STOP_GRACE_SEC` in `scripts/lib/keep-awake.mjs`), so the computer may sleep about 300 s after a turn ends; the next tool use or prompt extends it again. When the Stop payload lists background work (`background_tasks` or `session_crons` is non-empty), the Stop hook keeps the 900 s lease instead. A host whose Stop payload carries neither field gives OMC no such signal, so background work there does not keep the computer awake after a Stop. Background work that runs longer than the lease does not keep the computer awake, unless a tool call runs in the meantime. The session end releases the lease. This works only when OMC is installed as a plugin: a standalone install (`templates/hooks`) runs none of these hooks, so the variable does nothing there and prints nothing. A detached holder runs one OS inhibitor (`caffeinate` on macOS, `systemd-inhibit` on Linux, PowerShell on Windows) while any lease is live; the holder runs in the keep-awake state directory, not in the directory the session started in. Lease files that ended more than an hour ago are removed when the holder checks them. If the inhibitor program is missing, one `systemMessage` says so. If the inhibitor exits or fails while a lease is live, the holder ends, one `systemMessage` says so, and OMC starts a new holder only after 10 minutes. Warning: with the screen locked the session keeps running, and on Linux manual suspend is blocked too. |
+| `OMC_KEEP_AWAKE_TTL_SEC` | `900` | Lease length in seconds used with `OMC_KEEP_AWAKE=1` when it is longer than 900, for tools that run more than 15 minutes without a hook. Values that are not positive numbers are ignored. |
+| `OMC_KEEP_AWAKE_POLL_MS` | `5000` | How often the holder checks the leases, in milliseconds. Positive integers only; other values use the default. |
 | `OMC_AGENT_EXTRA_DISALLOWED_TOOLS` | _(unset)_ | Comma-separated tool names or patterns appended to every agent's `disallowedTools` list, for example `mcp__server__*`; the value `desktop` expands to the eight desktop-app patterns. Unset or empty changes nothing. Reaches the SDK agent definitions and the legacy `~/.claude/agents/` copy, not agent files that Claude Code reads from the plugin; the bundled agent files already list the desktop patterns themselves. See [Extra disallowed tools](#extra-disallowed-tools-omc_agent_extra_disallowed_tools). |
 
 #### Headless factory and AFK settings
@@ -993,6 +996,24 @@ omc integration-branch sync --execute  # move the local integration branch
 - `--refresh-remotes` fetches only the configured remote-tracking refs; the command never pushes or changes source branches
 - Output is JSON; exit codes: `0` success, `1` a sync that did not finish (for example a merge conflict), `2` invalid state
 - Requires Git 2.36 or later
+
+### `omc fleet`
+
+`--repo` takes `[HOST/]OWNER/REPO`. Without a host it resolves like gh: `GH_HOST`, else the only host in gh's `hosts.yml`, else `github.com`. Every registry key, lock key and gh call uses the canonical `HOST/owner/repo` (lowercase), so `o/r`, `github.com/O/R` and a GHES host never split one PR into two entries. `list` and `sweep` without `--repo` use the repository gh resolves in the working directory, with its host.
+
+Registry of PRs under babysit. A PR that babysit stops on is escalated to a human. Off unless `OMC_FLEET=1` is set.
+
+```bash
+OMC_FLEET=1 omc fleet record --repo owner/repo --pr 123 --round 3 --verdict progress
+OMC_FLEET=1 omc fleet list [--repo owner/repo] [--json]
+OMC_FLEET=1 omc fleet sweep [--repo owner/repo]
+OMC_FLEET=1 omc fleet rearm --repo owner/repo --pr 123
+```
+
+- `record` takes the PR over (`omc:takeover`). After `OMC_FLEET_MAX_ROUNDS` recorded rounds (default 8), or three failed rounds in a row, the PR gets `omc:needs-human` and one comment. `blocked` and `failed` both count as failed rounds; every recorded round counts toward `OMC_FLEET_MAX_ROUNDS`, so a poll that only waits is not recorded
+- `sweep` releases takeovers of PRs stopped longer than `OMC_FLEET_AUTO_RELEASE_DAYS` (default 3), at most three per run; `omc:needs-human` stays
+- `rearm` clears an escalation after a person has looked at the PR
+- The registry is `pr-fleet.json` in the OMC state directory; a corrupt file is an error, not a reset
 
 ### `omc sandbox`
 
