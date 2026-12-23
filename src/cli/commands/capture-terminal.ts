@@ -252,7 +252,7 @@ function writeEvidence(out: string, capture: TerminalCapture): void {
 }
 
 /** The escape sequences stripAnsi removes: they are not text for the masking. */
-const ESCAPE_SEQUENCE = /(\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\))/;
+const ESCAPE_SEQUENCE = /(\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[ -/]*[0-~])/;
 
 /** The only escape sequences the masked ANSI evidence keeps: SGR colour and style codes. */
 const SGR_SEQUENCE = /^\x1b\[[0-9;]*m$/;
@@ -263,8 +263,10 @@ const SGR_SEQUENCE = /^\x1b\[[0-9;]*m$/;
  * other escape sequence is dropped, because its payload (an OSC 8 hyperlink URL, for example) is not part of the plain
  * text that masking sees and could carry a credential into the ANSI evidence.
  */
+// The prose pass masks the value of an Authorization header that names Bot or Bearer, of any length. The token-shaped pass
+// masks a bare Bot or Bearer token that has no header word before it.
 function maskTerminalText(text: string): string {
-  return maskSecrets(redactTokens(text, { prose: true }));
+  return maskSecrets(redactTokens(redactTokens(text, { prose: true }), { tokenShapedAuthorization: true }));
 }
 
 function maskAnsiText(ansi: string): string {

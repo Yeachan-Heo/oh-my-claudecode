@@ -40,6 +40,8 @@ export interface DecodedTextFile {
   eol: LineEnds;
   /** 1 for a byte order mark, valid UTF-8 or a named encoding; the guess otherwise. */
   confidence: number;
+  /** True when the encoding is the statistical guess. A guess can be wrong on a short or mostly ASCII file, so a write needs the name. */
+  guessed: boolean;
   /** The text without the byte order mark. */
   text: string;
 }
@@ -112,6 +114,7 @@ export function decodeTextFile(bytes: Buffer, requested?: string): DecodedTextFi
   const bom = sniffBom(bytes);
   let encoding: string;
   let confidence = 1;
+  let guessed = false;
   if (requested !== undefined) {
     knownEncoding(requested);
     if (bom && !sameEncoding(bom.name, requested)) {
@@ -126,6 +129,7 @@ export function decodeTextFile(bytes: Buffer, requested?: string): DecodedTextFi
     encoding = 'utf-8';
   } else {
     ({ name: encoding, confidence } = guessEncoding(bytes));
+    guessed = true;
   }
 
   const body = bytes.subarray(bom ? bom.bytes.length : 0);
@@ -139,6 +143,7 @@ export function decodeTextFile(bytes: Buffer, requested?: string): DecodedTextFi
     bom: bom ? Buffer.from(bom.bytes) : Buffer.alloc(0),
     eol: lineEndsOf(text),
     confidence,
+    guessed,
     text,
   };
 }

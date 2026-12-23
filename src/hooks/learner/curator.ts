@@ -15,6 +15,7 @@ import {
   openSync,
   readdirSync,
   readFileSync,
+  realpathSync,
   renameSync,
   statSync,
   unlinkSync,
@@ -145,6 +146,55 @@ export function liveUsageRecord(record: SkillUsageRecord | undefined): SkillUsag
   return record?.state === 'archived' ? undefined : record;
 }
 
+/** Real path of a usage key, following symlinks, so a symlink alias and the real path name the same file. */
+function canonicalUsagePath(path: string): string {
+  try {
+    return realpathSync(path);
+  } catch {
+    const parent = dirname(path);
+    return parent === path ? path : join(canonicalUsagePath(parent), basename(path));
+  }
+}
+
+/** Every usage key that names the file at path: the key itself and any key that is a symlink alias of it. */
+function usageKeysForPath(usage: SkillUsageMap, path: string): string[] {
+  const real = canonicalUsagePath(path);
+  return Object.keys(usage).filter((key) => key === path || canonicalUsagePath(key) === real);
+}
+
+/** The live usage records that name the file at path, one per usage key. */
+function liveUsageRecordsForPath(usage: SkillUsageMap, path: string): SkillUsageRecord[] {
+  return usageKeysForPath(usage, path).flatMap((key) => liveUsageRecord(usage[key]) ?? []);
+}
+
+/**
+ * Folds the live records of one file into one view: a flag holds when any record sets it, so a lock stored under a
+ * symlink alias holds for the real path too. Returns a new object; the records themselves are not changed.
+ */
+function mergeLiveRecords(records: SkillUsageRecord[]): SkillUsageRecord | undefined {
+  const [first, ...rest] = records;
+  if (!first) return undefined;
+  const merged: SkillUsageRecord = { ...first };
+  for (const record of rest) {
+    merged.pinned ||= record.pinned;
+    merged.locked ||= record.locked;
+    merged.adopted ||= record.adopted;
+    merged.injections = Math.max(merged.injections, record.injections);
+    if (record.lastInjected !== null && (merged.lastInjected === null || record.lastInjected > merged.lastInjected)) {
+      merged.lastInjected = record.lastInjected;
+    }
+    if ((record.restoredAt ?? 0) > (merged.restoredAt ?? 0)) merged.restoredAt = record.restoredAt;
+  }
+  const sessionIds = records.flatMap((record) => record.sessionIds ?? []);
+  if (sessionIds.length > 0) merged.sessionIds = [...new Set(sessionIds)];
+  return merged;
+}
+
+/** The usage record of the file at path, as one view over its symlink aliases; undefined when no live record names it. */
+export function usageRecordForPath(usage: SkillUsageMap, path: string): SkillUsageRecord | undefined {
+  return mergeLiveRecords(liveUsageRecordsForPath(usage, path));
+}
+
 /**
  * Counts one injection for each path once per session. Called by markSkillsInjected, and starts or continues the
  * observation run, so the idle clock has a start after the first injection. Without a session ID every call counts,
@@ -224,7 +274,7 @@ export function planCuration(
   config: CurationConfig = DEFAULT_CURATION_CONFIG,
 ): CurationEntry[] {
   return skills.map((skill): CurationEntry => {
-    const record = liveUsageRecord(usage[skill.path]);
+    const record = usageRecordForPath(usage, skill.path);
     const lastUsed = record?.lastInjected ?? null;
     // A file written after the last injection is a new generation at this path; the old use must not archive it.
     const newGeneration = lastUsed === null || skill.mtimeMs > lastUsed;
@@ -316,18 +366,26 @@ export function moveFile(from: string, to: string): void {
   }
 }
 
+/** Errors from linkSync that mean a hard link is not possible here: another device, or a filesystem without hard links. */
+const NO_HARD_LINK_CODES = new Set(['EXDEV', 'EPERM', 'ENOSYS', 'ENOTSUP']);
+
 /**
- * Moves a file without ever replacing an existing destination. A hard link is atomic and refuses an existing file; across
- * devices, where a link is impossible, the destination is created exclusively before the copy.
+ * Moves a file without ever replacing an existing destination. A hard link is atomic and refuses an existing file. Where
+ * a link is not possible, the destination is created exclusively before the copy, and the source is removed only after
+ * the copy succeeds.
  */
 function moveFileNoClobber(from: string, to: string): void {
   mkdirSync(dirname(to), { recursive: true });
+  let linked = false;
   try {
     linkSync(from, to);
+    linked = true;
+  } catch (error) {
+    if (!NO_HARD_LINK_CODES.has((error as NodeJS.ErrnoException).code ?? '')) throw error;
+  }
+  if (linked) {
     unlinkSync(from);
     return;
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== 'EXDEV') throw error;
   }
   closeSync(openSync(to, 'wx'));
   try {
@@ -514,7 +572,7 @@ export function purgeArchived(archive: string, path: string, now: number): void 
 export function archiveSkill(path: string, now: number, options: { requireIdle?: boolean; trackingStartedAt?: number } = {}): string {
   return withCuratorLock(() => {
     // Recheck the protection flags under the lifecycle lock: a pin or lock that lands after planning must win.
-    const record = liveUsageRecord(readSkillUsage()[path]);
+    const record = usageRecordForPath(readSkillUsage(), path);
     if (record?.pinned) throw new Error(`pinned skills are not archived: ${path}`);
     if (record?.locked) throw new Error(`locked skills are not archived: ${path}`);
     if (options.requireIdle) {
@@ -644,12 +702,23 @@ export function setSkillFlag(
   now: number,
 ): void {
   withCuratorLock(() => {
-    const snapshot: { before?: SkillUsageRecord; createdJson?: string } = {};
+    const snapshot = {
+      removed: [] as [string, SkillUsageRecord][],
+      before: undefined as SkillUsageRecord | undefined,
+      previous: false,
+      createdJson: '',
+    };
     updateUsage((usage) => {
-      const current = usage[path];
-      snapshot.before = current ? { ...current } : undefined;
-      const record = liveUsageRecord(current) ?? newUsageRecord(now);
+      // One record per file: the live records of its symlink aliases fold into the record written under path.
+      const record = mergeLiveRecords(liveUsageRecordsForPath(usage, path)) ?? newUsageRecord(now);
+      snapshot.previous = record[flag];
       record[flag] = value;
+      snapshot.before = usage[path];
+      for (const key of usageKeysForPath(usage, path)) {
+        if (key === path) continue;
+        snapshot.removed.push([key, usage[key]]);
+        delete usage[key];
+      }
       usage[path] = record;
       snapshot.createdJson = JSON.stringify(record);
     });
@@ -658,17 +727,16 @@ export function setSkillFlag(
     } catch (error) {
       try {
         updateUsage((usage) => {
-          const { before, createdJson } = snapshot;
+          const { removed, before, previous, createdJson } = snapshot;
           const record = usage[path];
-          if (before?.state === 'archived' && record && JSON.stringify(record) === createdJson) {
-            // The change replaced an archived record and nothing has touched the record since: it goes back as it was.
-            usage[path] = before;
-          } else if (before) {
+          if (record && JSON.stringify(record) === createdJson) {
+            // Nothing has touched the record since the change: the aliases and the record before it go back as they were.
+            if (before) usage[path] = before;
+            else delete usage[path];
+            for (const [key, old] of removed) usage[key] = old;
+          } else if (record) {
             // Only the flag this change set goes back; the rest of the record may have moved on.
-            if (record) record[flag] = before[flag];
-          } else if (record && JSON.stringify(record) === createdJson) {
-            // No record existed before, and the one this change created is untouched: remove it.
-            delete usage[path];
+            record[flag] = previous;
           }
         });
       } catch {
@@ -680,7 +748,7 @@ export function setSkillFlag(
 }
 
 export function isSkillLocked(path: string): boolean {
-  return liveUsageRecord(readSkillUsage()[path])?.locked === true;
+  return usageRecordForPath(readSkillUsage(), path)?.locked === true;
 }
 
 // ---------------------------------------------------------------------------

@@ -61,6 +61,9 @@ const PRIVATE_HOST = /^(localhost|.*\.localhost|0\.0\.0\.0|127\.\d+\.\d+\.\d+|10
 // Names that resolve only inside a network: multicast DNS, a private DNS zone, or a home or corporate suffix.
 const INTERNAL_SUFFIX = /\.(local|internal|lan|corp|home|home\.arpa|intranet|localdomain)$/i;
 const JINA_TITLE_LINE = /^\s*Title:([^\n]*)/;
+// Jina answers 200 for a page it could not fetch and says so in the header above `Markdown Content:`.
+const JINA_WARNING_RE = /^Warning: Target URL returned error (\d{3})/m;
+const JINA_HEADER_SCAN_CHARS = 1024;
 const decoder = new TextDecoder();
 
 function isJsonObject(text) {
@@ -135,15 +138,26 @@ function pageTitle(text, route) {
   return match ? match[1].replace(/\s+/g, ' ').trim().toLowerCase() : '';
 }
 
+/** The header Jina puts above its markdown; without the marker, the start of the text. */
+function jinaHeader(text) {
+  const head = text.slice(0, TITLE_SCAN_CHARS);
+  const end = head.indexOf('Markdown Content:');
+  return end === -1 ? head.slice(0, JINA_HEADER_SCAN_CHARS) : head.slice(0, end);
+}
+
 /**
  * Judge a 200 body: null when it looks like real content, otherwise why it is not
- * ('rate_limited', 'stub' or 'too_small'). `floorKey` names the MIN_BODY_BYTES entry.
+ * ('rate_limited', 'target_error:<status>', 'stub', 'too_small' or 'not_json'). `floorKey` names the MIN_BODY_BYTES entry.
  */
 export function validateBody(bytes, floorKey, targetUrl) {
   const text = decoder.decode(bytes);
   const title = pageTitle(text, floorKey);
   const small = bytes.length < SMALL_BODY_BYTES;
   if (RATE_LIMIT_RE.test(title) || (small && RATE_LIMIT_RE.test(text))) return 'rate_limited';
+  if (floorKey === 'jina') {
+    const warning = JINA_WARNING_RE.exec(jinaHeader(text));
+    if (warning) return `target_error:${warning[1]}`;
+  }
   // An interstitial or a redirect stub is a stub at any size; only a plain short body is too small.
   if (INTERSTITIAL_TITLES.some((candidate) => title.includes(candidate))) return 'stub';
   // A small page whose only job is bouncing back to the blocked host (the AMP-cache failure mode).

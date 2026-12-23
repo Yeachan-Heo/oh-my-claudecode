@@ -396,29 +396,41 @@ async function startChrome(profile, env, stateRoot, timeoutMs) {
   });
   child.on('error', (error) => startErrors.push(error));
   child.unref();
-  const chromeStart = startTimeOf(child.pid);
-  let webSocketDebuggerUrl;
+  const starting = {
+    chromePid: child.pid,
+    chromeStart: startTimeOf(child.pid),
+    port,
+    webSocketDebuggerUrl: null,
+    startedAt: new Date().toISOString(),
+  };
+  // The record goes down before the endpoint is awaited. A launcher killed during that wait leaves a record of its Chrome,
+  // so the next session of this profile finds that Chrome, stops it, and starts its own.
+  let recorded = false;
   try {
-    webSocketDebuggerUrl = await waitForVersion(`http://127.0.0.1:${port}`, child, startErrors, timeoutMs);
+    writeState(stateRoot, profile.name, starting);
+    recorded = true;
+    const webSocketDebuggerUrl = await waitForVersion(`http://127.0.0.1:${port}`, child, startErrors, timeoutMs);
+    const state = { ...starting, webSocketDebuggerUrl };
+    writeState(stateRoot, profile.name, state);
+    return state;
   } catch (error) {
-    // A Chrome that never answered holds the user-data-dir and no state record points to it: stop it here, and wait.
+    // A Chrome that never answered holds the user-data-dir: stop it here and wait. Its record goes only once it is gone.
     if (!hasExited(child)) await stopAndWait(child.pid);
+    if (recorded) rmSync(statePath(stateRoot, profile.name), { force: true });
     throw error;
   }
-  return { chromePid: child.pid, chromeStart, port, webSocketDebuggerUrl, startedAt: new Date().toISOString() };
 }
 
 /**
  * A recorded managed Chrome is reusable when it is still the recorded process and its DevTools endpoint answers. A
- * recorded pid that now belongs to another process is not signalled.
+ * recorded pid that now belongs to another process is not signalled. Resolves to the endpoint of a reusable Chrome, or null.
  */
 async function managedReusable(state, stateRoot, profileName) {
-  if (!state || !ownsPid(state.chromePid, state.chromeStart)) return false;
+  if (!state || !ownsPid(state.chromePid, state.chromeStart)) return null;
   // A busy Chrome can miss one probe, so it is probed a few times before it is judged unresponsive.
   for (let attempt = 0; attempt < PROBE_ATTEMPTS; attempt++) {
     try {
-      await discoverWebSocket(`http://127.0.0.1:${state.port}`);
-      return true;
+      return await discoverWebSocket(`http://127.0.0.1:${state.port}`);
     } catch {
       await sleep(PROBE_RETRY_MS);
     }
@@ -431,7 +443,7 @@ async function managedReusable(state, stateRoot, profileName) {
     );
   }
   await stopAndWait(state.chromePid);
-  return false;
+  return null;
 }
 
 function signalPid(pid, signal) {
@@ -481,8 +493,9 @@ export async function acquireBrowser({
       return { wsEndpoint, chromePid: null };
     }
     let state = readState(stateRoot, profile.name);
-    let startedChrome = false;
-    if (!(await managedReusable(state, stateRoot, profile.name))) {
+    let wsEndpoint = await managedReusable(state, stateRoot, profile.name);
+    const startedChrome = wsEndpoint === null;
+    if (startedChrome) {
       // Port choice and the Chrome start share one lock, so two profiles starting at once never pick the same port. The
       // name starts with a dot, which no profile name can, so it never equals a profile's own lock.
       state = await withLock(
@@ -490,13 +503,12 @@ export async function acquireBrowser({
         () => startChrome(profile, env, stateRoot, startTimeoutMs),
         lockTimeoutMs,
       );
-      startedChrome = true;
+      wsEndpoint = state.webSocketDebuggerUrl;
     }
-    let stateWritten = false;
     try {
-      if (startedChrome) {
-        writeState(stateRoot, profile.name, state);
-        stateWritten = true;
+      // A reused record that a killed launcher left without its endpoint gets the endpoint that answered.
+      if (!startedChrome && state.webSocketDebuggerUrl !== wsEndpoint) {
+        writeState(stateRoot, profile.name, { ...state, webSocketDebuggerUrl: wsEndpoint });
       }
       writeLease(stateRoot, profile.name, ownerPid);
     } catch (error) {
@@ -508,11 +520,11 @@ export async function acquireBrowser({
           const detail = cleanupError instanceof Error ? cleanupError.message : String(cleanupError);
           throw new Error(`${original}; failed to stop newly started Chrome ${state.chromePid}: ${detail}`, { cause: error });
         }
-        if (stateWritten) rmSync(statePath(stateRoot, profile.name), { force: true });
+        rmSync(statePath(stateRoot, profile.name), { force: true });
       }
       throw error;
     }
-    return { wsEndpoint: state.webSocketDebuggerUrl, chromePid: state.chromePid };
+    return { wsEndpoint, chromePid: state.chromePid };
   }, lockTimeoutMs);
 }
 
