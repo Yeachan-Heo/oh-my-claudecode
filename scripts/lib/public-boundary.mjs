@@ -76,6 +76,12 @@ const REPOSITORY_NAME = /^GIT_(?:DIR|WORK_TREE)(?:=|$)/;
 const POWERSHELL_REPOSITORY_VARIABLE = /^\$\{?env:GIT_(?:DIR|WORK_TREE)(?:\}|=|$)/i;
 // The builtins that set the variables they name.
 const SETTING_BUILTINS = new Set(['declare', 'export', 'local', 'mapfile', 'readarray', 'read', 'readonly', 'typeset']);
+// The options of read, mapfile and readarray that take a value. A value is no name the builtin sets (`read -p "$MSG" ans` sets ans).
+const BUILTIN_VALUE_OPTIONS = new Map([
+  ['read', new Set('adinNptu')],
+  ['mapfile', new Set('cCdnOsu')],
+  ['readarray', new Set('cCdnOsu')],
+]);
 // The body of `$(cat <<'DELIM' ... DELIM)` with a quoted delimiter, when it is alone in a word.
 const CAT_HEREDOC = /^\$\(\s*cat\s+<<-?(['"])([^'"\s]+)\1[ \t]*\n([\s\S]*?)\n[ \t]*\2[ \t]*\s*\)$/;
 // Marks a word that a shell expansion may change (a parameter, a command substitution, an arithmetic expansion, a
@@ -545,18 +551,43 @@ function assignedRepository(words, argv, exported) {
 function setsRepositoryVariable(words, argv, powershell) {
   if (powershell) return words.some((word) => POWERSHELL_REPOSITORY_VARIABLE.test(word.replace(UNKNOWN_WORD, '')));
   if (argv.length === 0) return words.some((word) => REPOSITORY_ASSIGNMENT.test(word));
-  const name = commandName(argv[0]);
+  // `builtin` and `eval` run the command that follows them, so that command is the one read (`eval export GIT_DIR=<dir>`).
+  let at = 0;
+  while (argv[at] === 'builtin' || argv[at] === 'eval') at += 1;
+  const command = argv.slice(at);
+  if (command.length === 0) return false;
+  const name = commandName(command[0]);
   if (name === 'printf') {
-    const at = argv.indexOf('-v');
-    return at >= 0 && namesRepositoryVariable(argv[at + 1]);
+    const v = command.indexOf('-v');
+    return v >= 0 && namesRepositoryVariable(command[v + 1]);
   }
-  return SETTING_BUILTINS.has(name) && argv.slice(1).some(namesRepositoryVariable);
+  if (!SETTING_BUILTINS.has(name)) return false;
+  const operands = BUILTIN_VALUE_OPTIONS.has(name)
+    ? operandsAfterOptions(command.slice(1), BUILTIN_VALUE_OPTIONS.get(name))
+    : command.slice(1);
+  return operands.some(namesRepositoryVariable);
 }
 
 // Whether a word that a builtin sets names GIT_DIR or GIT_WORK_TREE. A name that a shell expansion makes (`export $NAME=<dir>`) is
 // taken as one: its value is not known.
 function namesRepositoryVariable(word) {
   return word !== undefined && (word.startsWith(UNKNOWN_WORD) || REPOSITORY_NAME.test(word));
+}
+
+// The operands of a builtin after its options, read as getopt reads them: an option is a word that starts with -, and an option in
+// valueLetters takes the rest of its word or the next word. Options end at the first operand or at --.
+function operandsAfterOptions(args, valueLetters) {
+  let at = 0;
+  while (at < args.length && args[at].startsWith('-') && args[at] !== '-') {
+    if (args[at] === '--') {
+      at += 1;
+      break;
+    }
+    const letters = [...args[at].slice(1)];
+    const value = letters.findIndex((letter) => valueLetters.has(letter));
+    at += value === letters.length - 1 ? 2 : 1;
+  }
+  return args.slice(at);
 }
 
 // The global flags of gh that take their value from the next word: the repository and the host. Their value is no group or verb.
@@ -1146,11 +1177,14 @@ function shellSends(command, cwd, powershell, heredocs, state = { changed: false
       if (depth >= MAX_SHELL_DEPTH) {
         sends.push({ unreadable: true, dir: commandDir });
       } else {
-        const inner = { ...state };
+        // The variables this command sets before its name (`GIT_DIR=<dir> bash -c '...'`) reach that text, where the repository is not
+        // known. Only what the text itself sets reaches the commands after it.
+        const inherits = Object.keys(assigned).length > 0;
+        const inner = { ...state, exported: state.exported || inherits };
         sends.push(...shellSends(text, commandDir, false, heredocsOf(text), inner, depth + 1));
         state.changed = inner.changed;
         state.branched = inner.branched;
-        state.exported = inner.exported;
+        if (!inherits) state.exported = inner.exported;
       }
     }
   }
