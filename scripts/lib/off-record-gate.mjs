@@ -8,7 +8,10 @@
  * log directory is OMC_JEV_LOG_DIR, else ~/.omc/state/jev: the same directory the compaction module uses as its
  * state directory. The marker depends only on the session id, so every reader finds it whatever the working
  * directory of the hook is. A session without a marker, or without a session id, is on record. A marker that cannot
- * be read (any error other than "no such file") is off-record: the state of the session is then unknown.
+ * be read is off-record: any error other than "no such file", and "no such file" under a path that has a file as an
+ * ancestor (Windows reports that as ENOENT). Switching a session off also leaves an empty trace at
+ * <Jev log directory>/off-record-seen/<session id>. `omc: on-record` removes the marker but not the trace, and the
+ * autonomous memory skips every session with a trace, so no part of it is read.
  */
 import { rmSync, statSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
@@ -57,12 +60,43 @@ function markerName(sessionId) {
   return String(sessionId ?? "").replace(/[^A-Za-z0-9_-]/g, "_").slice(0, 80);
 }
 
+// The Jev log directory: OMC_JEV_LOG_DIR, else ~/.omc/state/jev. Undefined when neither is known.
+function jevLogDirOf(env) {
+  const home = env.OS === "Windows_NT" ? env.USERPROFILE || env.HOME : env.HOME;
+  return env.OMC_JEV_LOG_DIR || (home ? join(home, ".omc", "state", "jev") : undefined);
+}
+
 /** The marker file of a session, or undefined when no session id or no home directory is known. */
 export function offRecordMarkerPath(sessionId, env = process.env) {
   if (!sessionId) return undefined;
-  const home = env.OS === "Windows_NT" ? env.USERPROFILE || env.HOME : env.HOME;
-  const logDir = env.OMC_JEV_LOG_DIR || (home ? join(home, ".omc", "state", "jev") : undefined);
+  const logDir = jevLogDirOf(env);
   return logDir ? join(logDir, "off-record", markerName(sessionId)) : undefined;
+}
+
+// The trace of a session that was ever switched off-record. Its own directory: the marker directory keeps only the markers that stand.
+function offRecordTracePath(sessionId, env) {
+  if (!sessionId) return undefined;
+  const logDir = jevLogDirOf(env);
+  return logDir ? join(logDir, "off-record-seen", markerName(sessionId)) : undefined;
+}
+
+// Whether a marker file stands, or cannot be read. ENOENT means absent, unless an ancestor of the path is a file: the first
+// existing ancestor decides then.
+function markerStandsSync(path) {
+  try {
+    statSync(path);
+    return true;
+  } catch (error) {
+    if (error?.code !== "ENOENT") return true;
+  }
+  for (let dir = dirname(path); ; dir = dirname(dir)) {
+    try {
+      return !statSync(dir).isDirectory();
+    } catch (error) {
+      if (error?.code !== "ENOENT") return true;
+    }
+    if (dirname(dir) === dir) return false;
+  }
 }
 
 /**
@@ -72,20 +106,28 @@ export function offRecordMarkerPath(sessionId, env = process.env) {
 export function offRecordMarkedSync(sessionId, env = process.env) {
   if (!offRecordSwitchOn(env)) return false;
   const path = offRecordMarkerPath(sessionId, env);
-  if (path === undefined) return false;
-  try {
-    statSync(path);
-    return true;
-  } catch (error) {
-    return error?.code !== "ENOENT";
-  }
+  return path !== undefined && markerStandsSync(path);
 }
 
 /**
- * Record the switch for a session by writing or removing its marker. Off needs the switch (OMC_OFF_RECORD=1): without
- * it no file is written. On always removes the marker, so a session switched back on stays on record even when the
- * switch is unset later. Returns true when the marker now stands as asked, false when it could not be recorded.
- * A write error is thrown to the caller.
+ * Whether the session was ever switched off-record: its trace stands, whatever the switch and the marker say now. The
+ * autonomous memory reads it and skips the session as a whole. A trace that cannot be read counts as present.
+ */
+export function offRecordEverSync(sessionId, env = process.env) {
+  const path = offRecordTracePath(sessionId, env);
+  return path !== undefined && markerStandsSync(path);
+}
+
+function touchSync(path) {
+  ensureDirSync(dirname(path));
+  writeFileSync(path, "");
+}
+
+/**
+ * Record the switch for a session. Off needs the switch (OMC_OFF_RECORD=1): without it no file is written. Off writes the
+ * trace and then the marker. On removes the marker only: the session is on record for the learner and the senders again,
+ * and the trace keeps it out of the autonomous memory. Returns true when the marker now stands as asked, false when it
+ * could not be recorded. A write error is thrown to the caller.
  */
 export function setOffRecord({ sessionId, offRecord }, env = process.env) {
   const markerPath = offRecordMarkerPath(sessionId, env);
@@ -94,8 +136,9 @@ export function setOffRecord({ sessionId, offRecord }, env = process.env) {
     return markerPath !== undefined;
   }
   if (!offRecordSwitchOn(env) || !markerPath) return false;
-  ensureDirSync(dirname(markerPath));
-  writeFileSync(markerPath, "");
+  // The trace goes first: if the marker cannot be written, the session is still kept out of the autonomous memory.
+  touchSync(offRecordTracePath(sessionId, env));
+  touchSync(markerPath);
   return true;
 }
 

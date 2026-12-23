@@ -13,7 +13,7 @@ import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { atomicWriteFileSync } from './lib/atomic-write.mjs';
-import { offRecordMarkedSync } from './lib/off-record-gate.mjs';
+import { offRecordEverSync } from './lib/off-record-gate.mjs';
 import { readTranscript } from './lib/transcript-reader.mjs';
 import { projectSkillsDir, resolveOmcStateRoot } from './lib/state-root.mjs';
 import { hardenWindowsExeSearch } from './lib/windows-search.mjs';
@@ -106,7 +106,7 @@ function projectTranscriptDir(memoryRoot) {
 }
 
 // Sessions of the project that are idle for MIN_IDLE_MS to MAX_IDLE_MS, newest first. The excluded session is left out, and so is
-// an off-record session (its marker, see off-record-gate.mjs): its transcript is never read.
+// a session that was ever off-record (its trace, see off-record-gate.mjs, which `on-record` leaves in place): its transcript is never read.
 function idleSessions(dir, now, excludeSession, env) {
   if (!existsSync(dir)) return [];
   const sessions = [];
@@ -114,7 +114,7 @@ function idleSessions(dir, now, excludeSession, env) {
     if (!name.endsWith('.jsonl')) continue;
     const sid = name.slice(0, -'.jsonl'.length);
     if (!SESSION_ID_PATTERN.test(sid) || sid === excludeSession) continue;
-    if (offRecordMarkedSync(sid, env)) continue;
+    if (offRecordEverSync(sid, env)) continue;
     const file = join(dir, name);
     const stat = statSync(file);
     if (!stat.isFile()) continue;

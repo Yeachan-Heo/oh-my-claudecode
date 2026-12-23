@@ -8,6 +8,7 @@ import { tmpdir } from 'node:os';
 import { basename, join } from 'node:path';
 import { URL, fileURLToPath } from 'node:url';
 import { afterAll, describe, expect, it } from 'vitest';
+import { setOffRecord } from '../../scripts/lib/off-record-gate.mjs';
 
 const PIPELINE = fileURLToPath(new URL('../../scripts/auto-memory.mjs', import.meta.url));
 const HOUR = 60 * 60 * 1000;
@@ -257,6 +258,20 @@ describe('auto memory pipeline: off-record sessions', () => {
     const logDir = join(box.root, 'jev');
     markOffRecord(logDir, 'secret');
     const result = rebuild(box, box.project, [], { OMC_OFF_RECORD: '1', OMC_JEV_LOG_DIR: logDir });
+    expect(result.status).toBe(0);
+    expect(calls(box)).toHaveLength(0);
+    expect(existsSync(join(storeOf(box, box.project), 'raw', 'secret.md'))).toBe(false);
+  });
+
+  it('does not read a session switched off, used, and switched back on: the trace keeps it out of the memory', () => {
+    const box = sandbox();
+    const logDir = join(box.root, 'jev');
+    const env = { OMC_OFF_RECORD: '1', OMC_JEV_LOG_DIR: logDir };
+    expect(setOffRecord({ sessionId: 'secret', offRecord: true }, env)).toBe(true);
+    writeSession(box, box.project, 'secret', { idleMs: 20 * HOUR });
+    expect(setOffRecord({ sessionId: 'secret', offRecord: false }, env)).toBe(true);
+    expect(existsSync(join(logDir, 'off-record', 'secret'))).toBe(false);
+    const result = rebuild(box, box.project, [], env);
     expect(result.status).toBe(0);
     expect(calls(box)).toHaveLength(0);
     expect(existsSync(join(storeOf(box, box.project), 'raw', 'secret.md'))).toBe(false);
