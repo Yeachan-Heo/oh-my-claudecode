@@ -556,4 +556,33 @@ describe('content rules, judges (classifier) on tool output', () => {
     expect(judgeRequests.some((body) => body.includes('[REDACTED]'))).toBe(true);
     expect(judgeRequests.some((body) => body.includes(plain))).toBe(false);
   }, 60000);
+
+  it('sends no stored secret value to the judge in the tool input before the call, when the value has no known pattern', async () => {
+    // A made-up value that matches no credential pattern: the pre-tool judge sees the call input, which only the stored-literal masking can hide.
+    const plain = 'zapas-pre-7e2d9a41';
+    resetRules();
+    store.setSecret(join(tmp, 'omc', 'secrets'), { name: 'PRE_KEY', kind: 'env', value: plain, allowedHosts: [] });
+    writeRule('.omc/rules/judge-in.md', ['on: tool-input', 'classifier.risky: { type: noul, question: "Is this risky?" }', 'when: { "noul.risky": ">=0.7" }'].join('\n'), 'Judged input rule.');
+    judgeAnswers = { risky: { type: 'noul', noul: 0.9, confidence: 0.9 } };
+    const env = { OMC_JEV: 'content-rule-judge:active', OMC_JEV_ENDPOINT: endpoint, OMC_ENABLE_TOOLS: 'secrets', OMC_HOME: join(tmp, 'omc') };
+    outputOf(await runHook(PRE_SCRIPT, { hook_event_name: 'PreToolUse', tool_name: 'Bash', tool_input: { command: `echo ${plain}` }, tool_use_id: 'pre-judge-input' }, env));
+    expect(judgeRequests.some((body) => body.includes('Is this risky?'))).toBe(true);
+    expect(judgeRequests.some((body) => body.includes('echo [REDACTED]'))).toBe(true);
+    expect(judgeRequests.some((body) => body.includes(plain))).toBe(false);
+  }, 60000);
+
+  it('sends no stored secret value to the judge in the intent, when the value has no known pattern', async () => {
+    // The intent is the start of the last user message: the stored value sits in it, and no known pattern matches it.
+    const plain = 'zapas-intent-3f8b06c5';
+    resetRules();
+    store.setSecret(join(tmp, 'omc', 'secrets'), { name: 'INTENT_KEY', kind: 'env', value: plain, allowedHosts: [] });
+    writeRule('.omc/rules/judge-intent.md', ['on: tool-output', 'classifier.risky: { type: noul, question: "Is this risky?" }', 'when: { "noul.risky": ">=0.7" }'].join('\n'), 'Judged intent rule.');
+    judgeAnswers = { risky: { type: 'noul', noul: 0.9, confidence: 0.9 } };
+    const transcript = writeTranscript('intent-secret.jsonl', [userText(`deploy with ${plain}`)]);
+    const env = { OMC_JEV: 'content-rule-judge:active', OMC_JEV_ENDPOINT: endpoint, OMC_ENABLE_TOOLS: 'secrets', OMC_HOME: join(tmp, 'omc') };
+    const context = await postAdditionalContext('ls', CLEAN_OUTPUT, env, { transcript_path: transcript });
+    expect(context).toContain('Judged intent rule.');
+    expect(judgeRequests.some((body) => body.includes('deploy with [REDACTED]'))).toBe(true);
+    expect(judgeRequests.some((body) => body.includes(plain))).toBe(false);
+  }, 60000);
 });

@@ -10,6 +10,7 @@ import { choiceOf, noulProbability, scoreOf } from './jev-answers.mjs';
 import { maskHighConfidenceSecrets } from './jev-mask.mjs';
 import { jevModeFor, recordJevShadow } from './jev-shadow.mjs';
 import { offRecordMarkedSync } from './off-record-gate.mjs';
+import { loadSecretLiterals, maskStoredSecretsIn } from './secret-literals.mjs';
 
 /** The judgment point the judges ask (scripts/lib/jev-points.mjs). */
 export const JUDGE_POINT = 'content-rule-judge';
@@ -55,17 +56,18 @@ export function judgeQuestions(classifier) {
   return questions;
 }
 
-function cappedMasked(text) {
-  return maskHighConfidenceSecrets(String(text ?? '')).slice(0, JUDGE_TEXT_CHARS);
+/** The text a judge sees: the stored secret values masked first (a cut could leave part of one), then the known patterns, then the cap. */
+function cappedMasked(text, literals) {
+  return maskHighConfidenceSecrets(maskStoredSecretsIn(String(text ?? ''), literals)).slice(0, JUDGE_TEXT_CHARS);
 }
 
 /** The state the judge sees: the tool, the masked input and output (no output before the call), and the intent. */
-function judgeState({ tool, input, output, intent }) {
+function judgeState({ tool, input, output, intent }, literals) {
   return {
-    tool,
-    input: cappedMasked(input),
-    ...(output === undefined ? {} : { output: cappedMasked(output) }),
-    intent: cappedMasked(intent),
+    tool: maskStoredSecretsIn(tool, literals),
+    input: cappedMasked(input, literals),
+    ...(output === undefined ? {} : { output: cappedMasked(output, literals) }),
+    intent: cappedMasked(intent, literals),
   };
 }
 
@@ -100,20 +102,24 @@ function factsOf(classifier, answers) {
  * Asks the judge about one rule's classifier blocks. Returns { facts } with the answers, or { error } with a short reason when
  * an answer is not there in time or the budget is spent (the caller writes a judge-error row), or null when no answer is
  * awaited: the point is off, the session is off-record (nothing is sent), or the point is in shadow mode (sent and recorded,
- * the rule gets no fact). `budget` is the mutable { left } of one hook call, starting at JUDGE_BUDGET_MS.
+ * the rule gets no fact). The stored secret values are masked in every question sent here; when the secret store cannot be read
+ * the question is not sent and the error is 'secrets'. `budget` is the mutable { left } of one hook call, starting at JUDGE_BUDGET_MS.
  */
 export function judgeRule({ classifier, state, sessionId, budget }) {
   const mode = jevModeFor(JUDGE_POINT, process.env);
   if (mode === 'off' || offRecordMarkedSync(sessionId)) return null;
   if (mode === 'active' && budget.left < JUDGE_BUDGET_MS) return { error: 'budget' };
+  // This is the one place every judge question passes through: the input, the output, the intent and the questions go out masked.
+  const { literals, notice } = loadSecretLiterals();
+  if (notice) return { error: 'secrets' };
   const started = Date.now();
   let result;
   let failed = false;
   try {
     result = recordJevShadow({
       point: JUDGE_POINT,
-      state: judgeState(state),
-      questions: judgeQuestions(classifier),
+      state: judgeState(state, literals),
+      questions: maskStoredSecretsIn(judgeQuestions(classifier), literals),
       waitForAnswer: true,
     });
   } catch {
