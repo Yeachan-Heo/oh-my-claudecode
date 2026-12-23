@@ -50,11 +50,11 @@ export const MANUAL_SKILLS: Array<{ name: string; maxBytes: number }> = [
   { name: 'string-review', maxBytes: 4000 },
   { name: 'tech-debt-audit', maxBytes: 6000 },
   { name: 'test-audit', maxBytes: 4096 },
+  { name: 'test-failures', maxBytes: 4000 },
   { name: 'ultraqa', maxBytes: 700 },
   { name: 'ultrawork', maxBytes: 700 },
   { name: 'webchat', maxBytes: 1400 },
   { name: 'writer-memory', maxBytes: 700 },
-  { name: 'test-failures', maxBytes: 4000 },
 ];
 
 // Repo-level scripts a skill tells the user to run from the repository root, by skill name.
