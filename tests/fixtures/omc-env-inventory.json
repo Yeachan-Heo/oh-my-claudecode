@@ -710,11 +710,11 @@
       "class": "public"
     },
     {
-      "name": "OMC_MEMORY_UTILITY",
+      "name": "OMC_MEMORY_SCOPE",
       "class": "public"
     },
     {
-      "name": "OMC_MEMORY_SCOPE",
+      "name": "OMC_MEMORY_UTILITY",
       "class": "public"
     },
     {
