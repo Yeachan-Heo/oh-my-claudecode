@@ -6,7 +6,7 @@
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { isAbsolute, join, relative, resolve, sep } from 'path';
-import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 
 vi.unmock('child_process');
 vi.unmock('node:child_process');
@@ -108,6 +108,95 @@ function parseOutput(result: ReturnType<typeof runHook>): Record<string, any> | 
     return JSON.parse(text.split('\n').filter(Boolean).pop() ?? 'null');
   }
 }
+
+describe('planner write guard and the patch and text writers', () => {
+  // These calls run the guard, which writes its log: the log is cleared on both sides so no other test reads these rows.
+  beforeEach(() => rmSync(logPath, { force: true }));
+  afterEach(() => rmSync(logPath, { force: true }));
+
+  it('denies apply_patch from the planner when the patch names a source file', () => {
+    const input = { input: ['*** Begin Patch', '*** Update File: src/a.js', '@@', '-x', '+y', '*** End Patch'].join('\n') };
+    expect(verdictOf(callTool('mcp__t__apply_patch', '', { input }))).toBe('deny');
+  });
+
+  it('denies apply_patch from the planner when any one of its files is outside .omc/plans', () => {
+    const input = {
+      input: ['*** Begin Patch', '*** Add File: .omc/plans/ok.md', '+ok', '*** Update File: src/a.js', '@@', '-x', '+y', '*** End Patch'].join('\n'),
+    };
+    expect(verdictOf(callTool('mcp__t__apply_patch', '', { input }))).toBe('deny');
+  });
+
+  it('allows apply_patch from the planner when every file is a plan file', () => {
+    const input = { input: ['*** Begin Patch', '*** Add File: .omc/plans/ok.md', '+ok', '*** End Patch'].join('\n') };
+    expect(verdictOf(callTool('mcp__t__apply_patch', '', { input }))).toBe('allow');
+  });
+
+  it('denies apply_patch_undo from the planner', () => {
+    const call = callTool('mcp__t__apply_patch_undo', '', { input: { id: '00000000-0000-4000-8000-000000000000' } });
+    expect(verdictOf(call)).toBe('deny');
+    expect(reasonOf(call)).toContain('cannot undo patches');
+  });
+
+  it('allows apply_patch_undo from an unguarded agent', () => {
+    const call = callTool('mcp__t__apply_patch_undo', '', {
+      agentType: 'oh-my-claudecode:executor',
+      input: { id: '00000000-0000-4000-8000-000000000000' },
+    });
+    expect(verdictOf(call)).toBe('allow');
+  });
+
+  it('denies text_edit from the planner on a source file', () => {
+    expect(verdictOf(callTool('mcp__t__text_edit', 'src/a.js'))).toBe('deny');
+  });
+
+  it('denies apply_patch from the planner when an Update header has no space after the colon', () => {
+    const input = { input: ['*** Begin Patch', '*** Update File:src/a.js', '@@', '-x', '+y', '*** End Patch'].join('\n') };
+    expect(verdictOf(callTool('mcp__t__apply_patch', '', { input }))).toBe('deny');
+  });
+
+  it('denies apply_patch from the planner when a tab follows the colon of an Add header', () => {
+    const input = { input: ['*** Begin Patch', '*** Add File:\tsrc/a.js', '+x', '*** End Patch'].join('\n') };
+    expect(verdictOf(callTool('mcp__t__apply_patch', '', { input }))).toBe('deny');
+  });
+
+  it('denies a CRLF apply_patch from the planner that names a source file', () => {
+    const input = { input: ['*** Begin Patch', '*** Update File: src/a.js', '@@', '-x', '+y', '*** End Patch'].join('\r\n') };
+    expect(verdictOf(callTool('mcp__t__apply_patch', '', { input }))).toBe('deny');
+  });
+
+  it('denies apply_patch from the planner when its patch text names no file the guard can read', () => {
+    const input = { input: ['*** Begin Patch', '*** Add File:', '+x', '*** End Patch'].join('\n') };
+    expect(verdictOf(callTool('mcp__t__apply_patch', '', { input }))).toBe('deny');
+  });
+
+  it('denies apply_patch from the planner through a Move to header that leaves the plan directory', () => {
+    const input = { input: ['*** Begin Patch', '*** Update File: .omc/plans/a.md', '*** Move to: src/a.ts', '@@', '-x', '+y', '*** End Patch'].join('\n') };
+    expect(verdictOf(callTool('mcp__t__apply_patch', '', { input }))).toBe('deny');
+  });
+
+  it('denies apply_patch from the planner through a Delete File header that names a source file', () => {
+    // The plan file is named first, so only the Delete File header can deny the call.
+    const input = { input: ['*** Begin Patch', '*** Update File: .omc/plans/a.md', '@@', '-x', '+y', '*** Delete File: src/a.js', '*** End Patch'].join('\n') };
+    expect(verdictOf(callTool('mcp__t__apply_patch', '', { input }))).toBe('deny');
+  });
+
+  it.each(['\r', '\u2028', '\u2029'])('denies a planner header whose path holds a line break character %j that the parser keeps', (separator) => {
+    // The parser keeps this character in the path, and resolves `.omc/plans/a.md<sep>/../../../src/x.js` to src/x.js.
+    const input = { input: ['*** Begin Patch', `*** Add File: .omc/plans/a.md${separator}/../../../src/x.js`, '+evil', '*** End Patch'].join('\n') };
+    expect(verdictOf(callTool('mcp__t__apply_patch', '', { input }))).toBe('deny');
+  });
+
+  it('denies a review-records.jsonl write by any agent, through every write tool, while the strict gate is on', () => {
+    const records = '.omc/state/review-records.jsonl';
+    const gate = { agentType: null, guard: null, extraEnv: { OMC_ULTRAGOAL_STRICT_GATE: '1' } };
+    const text = callTool('mcp__t__text_edit', records, { ...gate, field: 'path' });
+    expect(verdictOf(text), 'text_edit').toBe('deny');
+    expect(reasonOf(text)).toContain('REVIEW RECORDS GUARD');
+    const patch = { input: ['*** Begin Patch', `*** Add File: ${records}`, '+{}', '*** End Patch'].join('\n') };
+    expect(verdictOf(callTool('mcp__t__apply_patch', '', { ...gate, input: patch })), 'apply_patch').toBe('deny');
+    expect(verdictOf(callTool('Write', records, gate)), 'Write').toBe('deny');
+  });
+});
 
 function verdictOf(result: ReturnType<typeof runHook>): 'allow' | 'deny' {
   expect(result.status, result.stderr).toBe(0);
@@ -822,6 +911,13 @@ describe('plan phase write guard (OMC_PLAN_PHASE_WRITE_GUARD=1)', () => {
       expect(text, tool).toMatch(/\/oh-my-claudecode:cancel/);
       expect(text, tool).not.toContain('state_clear');
     }
+  });
+
+  it('denies main-session text_edit and apply_patch writes outside the allowed roots while ralplan is active', () => {
+    writeModeState(omcRoot, 'ralplan', liveState());
+    expect(verdictOf(phaseCall('mcp__t__text_edit', '', { input: { path: 'src/a.ts' } })), 'text_edit').toBe('deny');
+    const input = { input: '*** Begin Patch\n*** Update File: src/a.ts\n@@\n-x\n+y\n*** End Patch' };
+    expect(verdictOf(phaseCall('mcp__t__apply_patch', '', { input })), 'apply_patch').toBe('deny');
   });
 
   it('allows the main session to write plans, specs and state under the OMC state root', () => {
