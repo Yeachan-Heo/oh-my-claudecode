@@ -3568,11 +3568,13 @@ export async function buildRecoveryPaneContext(
   paneAttemptId: string,
   instanceId: TeamInstanceId,
 ): Promise<PendingRecoveryPane> {
+  const recoveryConfig = await readTeamConfig(input.teamName, input.cwd);
+  // The container name is keyed on the team's leader_cwd, which may be a subdirectory of the recovery cwd.
   const currentProviderPath = currentLaunchBinaryPath(
     descriptor,
     input.teamName,
     sagaInput.workerName,
-    input.cwd,
+    recoveryConfig?.leader_cwd ?? input.cwd,
   );
   const sameProviderPath =
     process.platform === "win32"
@@ -3582,7 +3584,6 @@ export async function buildRecoveryPaneContext(
   const agentType = descriptor.provider;
   const workerCwd = worker.working_dir ?? input.cwd;
   const promptMode = isPromptModeAgent(agentType);
-  const recoveryConfig = await readTeamConfig(input.teamName, input.cwd);
   const providerEnv = {
     ...getModelWorkerEnv(
       input.teamName,
@@ -6512,7 +6513,7 @@ async function runRecoverDeadWorkerV2OwnerAttempt(
             launchDescriptor,
             input.teamName,
             sagaInput.workerName,
-            input.cwd,
+            config.leader_cwd ?? input.cwd,
           );
           const sameProviderPath =
             process.platform === "win32"
@@ -6751,7 +6752,7 @@ async function runRecoverDeadWorkerV2OwnerAttempt(
           );
           // A killed pane can leave its container running under the deterministic name, and the new spawn would fail on that name.
           // Only a new spawn needs the name free: an adopted live pane keeps its container.
-          removeWorkerContainer(launchDescriptor, input.teamName, sagaInput.workerName, input.cwd);
+          removeWorkerContainer(launchDescriptor, input.teamName, sagaInput.workerName, config.leader_cwd ?? input.cwd);
           pending.startupContext = await spawnOwnedWorkerInPane(
             config.tmux_session,
             pending.ownership,
@@ -11709,15 +11710,17 @@ export async function shutdownTeamV2(
 
   // Stopping a pane stops only the runtime client; a worker container is removed by name.
   // Every container is tried before the shutdown is reported failed, so one failure does not leave the others running.
+  // Container names are keyed on the team's leader_cwd, not on the directory the command runs from.
+  const containerCwd = config.leader_cwd ?? cwd;
   const containerFailures: string[] = [];
   for (const worker of config.workers) {
     if (
       !worker.launch_descriptor ||
-      !isContainerLaunch(worker.launch_descriptor, sanitized, worker.name, cwd)
+      !isContainerLaunch(worker.launch_descriptor, sanitized, worker.name, containerCwd)
     )
       continue;
     try {
-      removeWorkerContainer(worker.launch_descriptor, sanitized, worker.name, cwd);
+      removeWorkerContainer(worker.launch_descriptor, sanitized, worker.name, containerCwd);
     } catch (err) {
       containerFailures.push(
         `${worker.name}: ${err instanceof Error ? err.message : String(err)}`,
