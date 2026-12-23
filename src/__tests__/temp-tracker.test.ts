@@ -83,9 +83,9 @@ describe('classifyTempFile', () => {
 
     expect(classifyTempFile(makeFile('test_c.py', join(root, 'claude-1000')))).toBeNull();
 
-    // The session scratchpad lives under a claude-* tree of the temp root, so the segment rule is what excludes it.
-    const scratchpad = makeFile('test_s.py', join(root, 'claude-1000', 'session', 'scratchpad'));
-    expect(classifyTempFile(scratchpad, { tmpRoot: root })).toBeNull();
+    const scratch = join(root, 'work', 'scratch-dir');
+    const inScratch = makeFile('test_s.py', scratch);
+    expect(classifyTempFile(inScratch, { scratchpadDir: scratch })).toBeNull();
 
     // The alternative root exists, so the rejection is the path rule's doing and not a missing directory.
     const other = join(root, 'elsewhere');
@@ -105,14 +105,14 @@ describe('classifyTempFile', () => {
     expect(classifyTempFile(outside, { tmpRoot: root })?.category).toBe('test');
   });
 
-  it('treats folders whose names start with two dots as inside, for the scope, project directory and .git checks', () => {
+  it('treats folders whose names start with two dots as inside, for the scope, scratchpad and .git checks', () => {
     // '..cache' is a folder name, not a parent step: only a relative path that is exactly '..' or starts with '../' leaves the folder.
     const dotted = makeFile('test_dotted.py', join(root, '..cache'));
     expect(classifyTempFile(dotted)?.category).toBe('test');
 
-    const project = join(root, 'work', 'project-dir');
-    const inDottedProject = makeFile('test_ds.py', join(project, '..sub'));
-    expect(classifyTempFile(inDottedProject, { projectDir: project })).toBeNull();
+    const scratch = join(root, 'work', 'scratch-dir');
+    const inDottedScratch = makeFile('test_ds.py', join(scratch, '..sub'));
+    expect(classifyTempFile(inDottedScratch, { scratchpadDir: scratch })).toBeNull();
 
     const repo = join(root, '..repo');
     mkdirSync(join(repo, '.git'), { recursive: true });
