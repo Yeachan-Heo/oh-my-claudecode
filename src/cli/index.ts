@@ -82,6 +82,7 @@ import {
   backupRestoreCommand,
   backupVerifyCommand,
 } from './commands/backup.js';
+import { sessionStuckCommand } from './commands/session-stuck.js';
 import { qualityGatesListCommand } from './commands/quality-gates.js';
 import { teamCommand } from './commands/team.js';
 import { stackCommand } from './commands/stack.js';
@@ -119,6 +120,7 @@ import { rtkCheckCommand } from './commands/rtk-check.js';
 import { fleetCommand } from './commands/fleet.js';
 import { goalCommand } from './commands/goal.js';
 import { cronCommand } from './commands/cron.js';
+import { repoRecapCommand } from './commands/repo-recap.js';
 import { factoryCommand } from './commands/factory.js';
 import { webchatCommand } from './commands/webchat.js';
 import { watchCommand } from './commands/watch.js';
@@ -126,6 +128,7 @@ import { sshCommand } from './commands/ssh.js';
 import { mcpCommand } from './commands/mcp-registry.js';
 import { remoteCommand } from './commands/remote.js';
 import { registerTermCommand } from './commands/term.js';
+import { guiCommand } from './commands/gui.js';
 import { warnIfWin32 } from './win32-warning.js';
 import { autoresearchCommand } from './autoresearch.js';
 import { parseHudWatchInterval, runHudWatchLoop } from './hud-watch.js';
@@ -1325,7 +1328,9 @@ Examples:
   $ omc session search notify-hook --since 7d
   $ omc session search provider-routing --project all --json
   $ omc session friction report --since 24h
-  $ omc session friction report --json`);
+  $ omc session friction report --json
+  $ omc session stuck 4242
+  $ omc session stuck "no output for 10 minutes"`);
 
 sessionCmd
   .command('search <query>')
@@ -1391,6 +1396,14 @@ sessionCmd
       json: options.json,
       workingDirectory: process.cwd(),
     });
+  });
+
+sessionCmd
+  .command('stuck [target]')
+  .description('Diagnose stuck Claude Code sessions (read-only: never signals a process)')
+  .action(async (target: string | undefined) => {
+    const exitCode = await sessionStuckCommand(target);
+    if (exitCode !== 0) process.exit(exitCode);
   });
 
 /**
@@ -2074,6 +2087,20 @@ program
     process.exitCode = result.code;
   });
 
+const computerCmd = program
+  .command('computer')
+  .description('Computer use over the qwen-cua-driver server (opt-in: OMC_COMPUTER=1)');
+
+computerCmd
+  .command('doctor')
+  .description('Check that this host can run computer use (on Linux: that DISPLAY is set)')
+  .action(async () => {
+    const { computerDoctorCommand } = await import('./commands/computer.js');
+    const result = computerDoctorCommand();
+    console.log(result.stdout);
+    process.exitCode = result.code;
+  });
+
 /**
  * Team command - CLI API for team worker lifecycle operations
  * Exposes OMC's `omc team api` interface.
@@ -2258,6 +2285,7 @@ program.addCommand(rtkCheckCommand());
 program.addCommand(fleetCommand());
 program.addCommand(goalCommand());
 if (process.env.OMC_CRON === '1') program.addCommand(cronCommand());
+program.addCommand(repoRecapCommand());
 program.addCommand(factoryCommand());
 program.addCommand(webchatCommand());
 program.addCommand(watchCommand());
@@ -2265,6 +2293,7 @@ program.addCommand(sshCommand());
 program.addCommand(mcpCommand());
 program.addCommand(acpCommand());
 if (plansCommandEnabled()) program.addCommand(plansCommand());
+program.addCommand(guiCommand());
 program.addCommand(remoteCommand());
 
 /**
