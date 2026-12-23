@@ -29,6 +29,7 @@ import {
 import {
   acquireBrowser,
   clearStaleLock,
+  ownsPid,
   releaseBrowser,
   resolveAttachEndpoint,
   startTimeOf,
@@ -935,6 +936,14 @@ describe.runIf(NODE_22_OR_NEWER)('launcher run, enable, disable, doctor', () => 
       bystander.kill();
     }
   }, 60_000);
+});
+
+describe('managed Chrome ownership', () => {
+  it('takes a live pid for the recorded Chrome only when the recorded start identity reads back equal, on every platform', () => {
+    expect(ownsPid(process.pid, undefined)).toBe(false);
+    expect(ownsPid(process.pid, null)).toBe(false);
+    expect(ownsPid(process.pid, 'start-identity-of-no-process')).toBe(false);
+  });
 });
 
 describe('npx invocation', () => {
