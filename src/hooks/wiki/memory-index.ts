@@ -354,16 +354,18 @@ function notepadDoc(root: string): MemoryDoc[] {
 /**
  * First and last line of each entry of a top-level array in the project memory file. The file is written as
  * JSON.stringify(memory, null, 2), so an entry starts at indentation 4 and its later lines carry 4 more spaces.
- * An entry not found in that form is cited at line 1.
+ * An entry not found in that form is cited at line 1. A file saved with CRLF line endings is searched as LF: JSON reads both
+ * the same way, and the line numbers do not change.
  */
 function entryLines(text: string, key: string, entries: readonly unknown[]): Array<{ start: number; end: number }> {
-  let cursor = text.indexOf(`"${key}": [`);
+  const lf = text.replace(/\r\n/g, '\n');
+  let cursor = lf.indexOf(`"${key}": [`);
   return entries.map((entry) => {
     const block = JSON.stringify(entry, null, 2).split('\n').join('\n    ');
-    const at = cursor < 0 ? -1 : text.indexOf(block, cursor);
+    const at = cursor < 0 ? -1 : lf.indexOf(block, cursor);
     if (at < 0) return { start: 1, end: 1 };
     cursor = at + block.length;
-    const start = text.slice(0, at).split('\n').length;
+    const start = lf.slice(0, at).split('\n').length;
     return { start, end: start + block.split('\n').length - 1 };
   });
 }

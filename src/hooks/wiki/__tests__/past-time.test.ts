@@ -8,7 +8,7 @@ import path from 'path';
 import os from 'os';
 import { writePage } from '../storage.js';
 import { queryWiki } from '../query.js';
-import { mkdirSync, writeFileSync } from 'fs';
+import { copyFileSync, mkdirSync, writeFileSync } from 'fs';
 import { wikiHistoryTool, wikiListTool, wikiLookupTool, wikiQueryTool, wikiReadIndexTool, wikiReadTool } from '../../../tools/wiki-tools.js';
 import { runWikiLifecycle } from '../lifecycle.js';
 import { WIKI_SCHEMA_VERSION } from '../types.js';
@@ -324,5 +324,15 @@ describe('reads at an earlier time (OMC_WIKI_HISTORY=1)', () => {
 
     expect(at12).toHaveLength(1);
     expect(at21).toHaveLength(0);
+  });
+
+  it('reads the other pages at an earlier time when a page file has path parts in its name', () => {
+    writeRate(FIRST_WRITE, 'alpha text');
+    // writePage refuses such a name; the copy is a page file of the wiki all the same.
+    copyFileSync(path.join(tempDir, '.omc', 'wiki', 'rate.md'), path.join(tempDir, '.omc', 'wiki', 'release..notes.md'));
+
+    const at12 = queryWiki(tempDir, 'alpha', { knownAsOf: '2026-01-12T00:00:00.000Z' });
+
+    expect(at12.map(match => match.page.frontmatter.title)).toEqual(['Rate']);
   });
 });

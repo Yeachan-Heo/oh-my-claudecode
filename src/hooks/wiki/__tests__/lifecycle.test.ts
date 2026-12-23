@@ -803,6 +803,7 @@ describe('wiki lifecycle operations (OMC_WIKI_HISTORY=1)', () => {
   });
 
   it('returns the stored undo when a crash came after the target was marked undone and before the undo receipt', () => {
+    const wiki = path.join(tempDir, '.omc', 'wiki');
     seed('seu.md', 'seu', 'SEU is a university.');
     seed('southeast-university.md', 'Southeast University', 'The same university.');
     runWikiLifecycle(tempDir, {

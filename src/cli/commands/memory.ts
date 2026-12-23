@@ -236,12 +236,15 @@ export async function memoryHistoryCommand(
     logger.error('omc memory history needs OMC_WIKI_HISTORY=1');
     return 1;
   }
-  // The same reference and refusal as wiki_history: a name with a path part is not a page of this wiki, and no history is read for it.
-  const filename = resolvePageReference(root, slug, true);
-  if (unsafePageFilename(filename)) {
+  // A name with a path part is refused before it is resolved: resolution turns a title into a safe name, so
+  // "../../../x" would read x.md. No history is read for it.
+  if (unsafePageFilename(slug)) {
     logger.error(`Wiki page not found: ${slug}`);
     return 1;
   }
+  // A bare name is the filename of a page or of its stored history first ("my_page" is my_page.md), and a title after that.
+  const named = `${slug}.md`;
+  const filename = resolvePageReference(root, named, true) === named ? named : resolvePageReference(root, slug, true);
   if (options.asOf === undefined && options.knownAsOf === undefined) {
     const versions = listPageVersions(root, filename);
     if (versions.length === 0) {
