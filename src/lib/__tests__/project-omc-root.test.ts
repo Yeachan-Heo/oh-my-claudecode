@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { execFileSync } from 'child_process';
-import { mkdirSync, mkdtempSync, rmSync } from 'fs';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
 import { projectOmcRoot } from '../worktree-paths.js';
@@ -30,6 +30,20 @@ describe('projectOmcRoot', () => {
     mkdirSync(sub, { recursive: true });
     execFileSync('git', ['init', '-q', repo]);
     expect(projectOmcRoot(sub, { ...process.env, OMC_STATE_DIR: '' })).toBe(join(repo, '.omc'));
+  });
+
+  it('ignores a workspace marker in the temp directory: a project there gets its own .omc, a repository there its repository .omc', () => {
+    const ws = join(dir, 'ws');
+    const plain = join(ws, 'plain');
+    const repo = join(ws, 'repo');
+    mkdirSync(ws);
+    writeFileSync(join(ws, '.omc-workspace'), '{}');
+    mkdirSync(plain);
+    mkdirSync(repo);
+    execFileSync('git', ['init', '-q', repo]);
+    const env = { ...process.env, OMC_STATE_DIR: '' };
+    expect(projectOmcRoot(plain, env)).toBe(join(plain, '.omc'));
+    expect(projectOmcRoot(repo, env)).toBe(join(repo, '.omc'));
   });
 
   it('gives two non-git directories two different roots', () => {

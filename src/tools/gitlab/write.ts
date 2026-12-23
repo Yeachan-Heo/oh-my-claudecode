@@ -151,6 +151,12 @@ async function updateMergeRequest(target: GitlabTarget, input: WriteInput): Prom
 async function addNote(target: GitlabTarget, input: WriteInput): Promise<string> {
   const iid = required(input.iid, 'iid', 'mr_note');
   const body = required(input.body, 'body', 'mr_note');
+  if (input.path === undefined && (input.line !== undefined || input.old_line !== undefined)) {
+    throw new Error('line and old_line name a line of a file: give the path too, or drop them for a general note');
+  }
+  if (input.path !== undefined && input.discussion_id !== undefined) {
+    throw new Error('path cannot be set on a reply to a discussion: a reply has no position in the diff');
+  }
   const base = `${projectEndpoint(target.project)}/merge_requests/${iid}`;
   if (input.discussion_id !== undefined) {
     // The reply endpoint takes no internal flag, so GitLab would publish the reply: it is refused before anything is sent.

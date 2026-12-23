@@ -217,6 +217,16 @@ describe('x_read', () => {
     expect(text).toContain('UNTRUSTED CLI RESPONSE');
   });
 
+  it('does not follow a redirect: the key and the prompt are sent once, to the configured URL', async () => {
+    respond = (_req, res) => {
+      res.writeHead(307, { location: `http://127.0.0.1:${port}/elsewhere/responses` });
+      res.end();
+    };
+    const result = await tool('x_read').handler({ url: 'https://x.com/jack/status/20' });
+    expect(result.isError).toBe(true);
+    expect(requests.map((request) => request.path)).toEqual(['/v1/responses']);
+  });
+
   it('keeps only the final answer for a profile and limits x_search to that handle', async () => {
     respond = (_req, res) =>
       json(res, 200, {

@@ -89,18 +89,23 @@ function remainingMs(deadlineAt: number): number {
 }
 
 /**
- * Writes a 4x4 contact sheet of evenly spaced frames of `file` to `outFile` (PNG) and returns the duration of the
- * video in seconds, or null when ffmpeg does not report one. Both ffmpeg runs share `deadlineAt`.
+ * Writes a 4x4 contact sheet of 16 frames of `file` to `outFile` (PNG), evenly spaced over the video, and returns its
+ * duration in seconds. A video whose duration ffmpeg does not report gets no sheet, since its frames cannot be spaced.
+ * Both ffmpeg runs share `deadlineAt`.
  */
 export async function writeContactSheet(
   file: string,
   outFile: string,
   deadlineAt: number,
-): Promise<{ duration: number | null }> {
+): Promise<{ duration: number }> {
   // Without an output file ffmpeg exits with an error after it has printed the banner, which is all this run is for.
   const probe = await runFfmpeg(['-hide_banner', '-i', file], remainingMs(deadlineAt));
   const duration = durationFromBanner(probe.stderr);
-  const interval = duration !== null && duration > SHEET_FRAMES ? Math.ceil(duration / SHEET_FRAMES) : 1;
+  if (duration === null || duration <= 0) {
+    throw new Error('ffmpeg reported no duration, so the frames cannot be spaced evenly');
+  }
+  // The fps filter emits one frame per slot of duration / 16 seconds, from the first frame on: 16 slots, evenly spaced.
+  const rate = (SHEET_FRAMES / duration).toFixed(6);
   // A sheet left by an earlier run at the same path must not pass for this run's output.
   rmSync(outFile, { force: true });
   const sheet = await runFfmpeg(
@@ -112,7 +117,7 @@ export async function writeContactSheet(
       '-i',
       file,
       '-vf',
-      `fps=1/${interval},scale=320:-2,tile=4x4`,
+      `fps=${rate},scale=320:-2,tile=4x4`,
       '-frames:v',
       '1',
       outFile,

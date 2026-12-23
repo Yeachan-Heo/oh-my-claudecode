@@ -524,6 +524,27 @@ describe.skipIf(IS_WINDOWS)('gitlab_write', () => {
     expect(glabArgs()).toEqual([]);
   });
 
+  it('refuses line or old_line without a path, and a path on a reply, before glab runs', async () => {
+    const lineOnly = await tool.handler({ op: 'mr_note', project: 'g/s/p', iid: 5, line: 10, body: 'nit' });
+    expect(lineOnly.isError).toBe(true);
+    expect(textOf(lineOnly)).toContain('give the path too');
+    const oldLineOnly = await tool.handler({ op: 'mr_note', project: 'g/s/p', iid: 5, old_line: 3, body: 'nit' });
+    expect(oldLineOnly.isError).toBe(true);
+    expect(textOf(oldLineOnly)).toContain('give the path too');
+    const reply = await tool.handler({
+      op: 'mr_note',
+      project: 'g/s/p',
+      iid: 5,
+      path: 'a.ts',
+      line: 10,
+      discussion_id: 'abcdef01',
+      body: 'done',
+    });
+    expect(reply.isError).toBe(true);
+    expect(textOf(reply)).toContain('a reply has no position in the diff');
+    expect(glabArgs()).toEqual([]);
+  });
+
   it('checks out a merge request into one worktree, however often it is asked for', async () => {
     process.env.FAKE_GIT_REMOTE = 'git@gitlab.com:g/s/p.git';
     const first = await tool.handler({ op: 'mr_checkout', project: 'g/s/p', iid: 5 });

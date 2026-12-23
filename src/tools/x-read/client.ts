@@ -59,6 +59,8 @@ export async function callXSearch(call: XSearchCall): Promise<unknown> {
         max_turns: 2,
         reasoning: { effort: 'low' },
       }),
+      // A redirect would resend the key and the prompt to a place the URL check above never saw.
+      redirect: 'error',
       signal: controller.signal,
     });
     const text = await readBounded(response);

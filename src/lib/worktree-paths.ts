@@ -1388,7 +1388,9 @@ export function getOmcRoot(
  * <project>/.omc outside them. getOmcRoot outside git is ~/.omc, which every such project would share, so it is not used there.
  */
 export function projectOmcRoot(project: string, env: NodeJS.ProcessEnv = process.env): string {
-  const workspaceRoot = findWorkspaceRoot(project, env);
+  const marker = findWorkspaceRoot(project, env);
+  // A marker in a sensitive place (the temp directory, home) anchors nothing, as in getOmcRoot.
+  const workspaceRoot = marker !== null && !isSensitiveStateLocation(marker) ? marker : null;
   const gitRoot = getGitTopLevel(project);
   if (workspaceRoot === null && gitRoot === null) return join(project, '.omc');
   // getOmcRoot is called with the top level, so a subdirectory of a repository uses the repository's .omc.

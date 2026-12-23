@@ -152,7 +152,7 @@ async function describeVideo(item, { media, deadlineAt, omcRoot, project }) {
   const sheet = relative(project, sheetFile).split(sep).join('/');
   return [
     `[Video] ${item.path}`,
-    `duration: ${duration === null ? 'unknown' : `${duration.toFixed(1)} s`}`,
+    `duration: ${duration.toFixed(1)} s`,
     `contact sheet (16 frames, 4x4): ${sheet}, read it with the Read tool`,
     'for one frame at full size, use the media_frame tool with the path and a position',
   ].join('\n');

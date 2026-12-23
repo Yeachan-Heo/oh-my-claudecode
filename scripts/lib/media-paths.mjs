@@ -60,6 +60,8 @@ function acceptFile(name, cwd, roots) {
   if (link.isSymbolicLink()) {
     if (!underProject && !(roots.home !== null && within(real, roots.home))) return null;
   } else if (!underProject) {
+    // Outside the working directory only an absolute name counts, so ../x cannot reach a file beside the project.
+    if (!isAbsolute(name)) return null;
     const uid = process.getuid?.();
     if (uid !== undefined && info.uid !== uid) return null;
   }
