@@ -20,6 +20,10 @@ export interface HookIntegrityEntry {
 
 export function hookIntegrityMode(env?: NodeJS.ProcessEnv): 'warn' | 'enforce' | null;
 export function listHookFiles(pluginRoot: string): HookFile[];
+export function hookImportClosure(
+  pluginRoot: string,
+  entries: string[],
+): { files: string[]; missing: { rel: string; from: string | null }[] };
 export function readBaseline(stateRoot: string, pluginRoot: string): HookBaseline | null;
 export function storeBaseline(pluginRoot: string, stateRoot: string, rels?: string[], version?: string): string;
 export function ensureBaseline(pluginRoot: string, stateRoot: string): { stored: boolean };

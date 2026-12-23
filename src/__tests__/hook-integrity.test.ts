@@ -132,6 +132,8 @@ describe('hook integrity baseline and verification', () => {
       { rel: 'hooks/jev-compaction.mjs', event: null },
       { rel: 'scripts/a.mjs', event: 'PreToolUse' },
       { rel: 'scripts/b.mjs', event: 'PostToolUse' },
+      { rel: 'scripts/lib/hook-timeout.cjs', event: null },
+      { rel: 'scripts/lib/windows-search.cjs', event: null },
       { rel: 'scripts/run.cjs', event: null },
     ]);
   });
@@ -142,7 +144,13 @@ describe('hook integrity baseline and verification', () => {
     expect(statSync(file).mode & 0o777).toBe(0o444);
     const baseline = readBaseline(await stateRoot(), plugin);
     expect(baseline?.version).toBe('1.0.0');
-    expect(Object.keys(baseline?.files ?? {}).sort()).toEqual(['scripts/a.mjs', 'scripts/b.mjs', 'scripts/run.cjs']);
+    expect(Object.keys(baseline?.files ?? {}).sort()).toEqual([
+      'scripts/a.mjs',
+      'scripts/b.mjs',
+      'scripts/lib/hook-timeout.cjs',
+      'scripts/lib/windows-search.cjs',
+      'scripts/run.cjs',
+    ]);
   });
 
   it('checkFile reports Tampered for the changed file and Verified for the other one', async () => {
@@ -178,6 +186,8 @@ describe('hook integrity baseline and verification', () => {
     expect(before).toEqual([
       ['scripts/a.mjs', 'NoBaseline'],
       ['scripts/b.mjs', 'NoBaseline'],
+      ['scripts/lib/hook-timeout.cjs', 'NoBaseline'],
+      ['scripts/lib/windows-search.cjs', 'NoBaseline'],
       ['scripts/run.cjs', 'NoBaseline'],
     ]);
     storeBaseline(plugin, sr);
@@ -186,6 +196,8 @@ describe('hook integrity baseline and verification', () => {
     expect(verifyHookIntegrity(plugin, sr).map((e) => [e.rel, e.state])).toEqual([
       ['scripts/a.mjs', 'NotInstalled'],
       ['scripts/b.mjs', 'OrphanedHash'],
+      ['scripts/lib/hook-timeout.cjs', 'Verified'],
+      ['scripts/lib/windows-search.cjs', 'Verified'],
       ['scripts/run.cjs', 'Verified'],
     ]);
   });
@@ -237,6 +249,45 @@ describe('hook integrity baseline and verification', () => {
     const run = runHook('a.mjs', { OMC_HOOK_INTEGRITY: 'enforce' });
     expect(run.status).toBe(0);
     expect(existsSync(join(marks, 'ran-a'))).toBe(true);
+  });
+
+  it('a local module a hook imports, transitively, is hashed: a changed one is Tampered and the hook is refused under enforce', async () => {
+    const sr = await stateRoot();
+    writeFileSync(join(plugin, 'scripts', 'lib', 'deep.mjs'), 'export const deep = 1;\n');
+    writeFileSync(join(plugin, 'scripts', 'lib', 'helper.mjs'), "import './deep.mjs';\nexport const helper = 1;\n");
+    writeFileSync(join(plugin, 'scripts', 'a.mjs'), `import './lib/helper.mjs';\n${hookScript('ran-a')}`);
+    expect(listHookFiles(plugin).map((e) => e.rel)).toEqual(expect.arrayContaining(['scripts/lib/deep.mjs', 'scripts/lib/helper.mjs']));
+    storeBaseline(plugin, sr);
+    expect(checkFile(plugin, 'scripts/lib/deep.mjs', sr)).toBe('Verified');
+    writeFileSync(join(plugin, 'scripts', 'lib', 'deep.mjs'), 'export const deep = 2;\n');
+    expect(verifyHookIntegrity(plugin, sr).find((e) => e.rel === 'scripts/lib/deep.mjs')?.state).toBe('Tampered');
+    expect(verifyHookIntegrity(plugin, sr).find((e) => e.rel === 'scripts/a.mjs')?.state).toBe('Verified');
+    const run = runHook('a.mjs', { OMC_HOOK_INTEGRITY: 'enforce' });
+    const out = JSON.parse(run.stdout.trim());
+    expect(out.hookSpecificOutput.permissionDecision).toBe('deny');
+    expect(existsSync(join(marks, 'ran-a'))).toBe(false);
+  });
+
+  it('a local module no hook imports is not hashed', () => {
+    writeFileSync(join(plugin, 'scripts', 'lib', 'unused.mjs'), 'export {};\n');
+    expect(listHookFiles(plugin).map((e) => e.rel)).not.toContain('scripts/lib/unused.mjs');
+  });
+
+  it('an ordinary update that changes a hook and the modules it imports raises no alarm until the new version stores its baseline', async () => {
+    const sr = await stateRoot();
+    writeFileSync(join(plugin, 'scripts', 'lib', 'helper.mjs'), 'export const helper = 1;\n');
+    writeFileSync(join(plugin, 'scripts', 'a.mjs'), `import './lib/helper.mjs';\n${hookScript('ran-a')}`);
+    storeBaseline(plugin, sr);
+    writeFileSync(join(plugin, '.claude-plugin', 'plugin.json'), JSON.stringify({ name: 'fixture', version: '1.0.1' }));
+    writeFileSync(join(plugin, 'scripts', 'lib', 'helper.mjs'), "import './extra.mjs';\nexport const helper = 2;\n");
+    writeFileSync(join(plugin, 'scripts', 'lib', 'extra.mjs'), 'export const extra = 3;\n');
+    writeFileSync(join(plugin, 'scripts', 'a.mjs'), `import './lib/helper.mjs';\n${hookScript('ran-a')}// 1.0.1\n`);
+    expect(verifyHookIntegrity(plugin, sr).map((e) => e.state)).not.toContain('Tampered');
+    const run = runHook('a.mjs', { OMC_HOOK_INTEGRITY: 'enforce' });
+    expect(run.stdout).not.toContain('"permissionDecision":"deny"');
+    expect(existsSync(join(marks, 'ran-a'))).toBe(true);
+    expect(ensureBaseline(plugin, sr)).toEqual({ stored: true });
+    expect(verifyHookIntegrity(plugin, sr).every((e) => e.state === 'Verified')).toBe(true);
   });
 
   it('pre-tool-enforcer refuses a Write into the baseline directory only with the switch on', async () => {

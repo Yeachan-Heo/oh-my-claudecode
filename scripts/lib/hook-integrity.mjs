@@ -6,7 +6,7 @@
 // malicious package or a process that also rewrites the baseline outside a session.
 import { createHash } from 'node:crypto';
 import { chmodSync, existsSync, lstatSync, readFileSync, realpathSync } from 'node:fs';
-import { join, relative, resolve, sep } from 'node:path';
+import { dirname, join, relative, resolve, sep } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { atomicWriteFileSync } from './atomic-write.mjs';
 import { resolveOmcStateRoot } from './state-root.mjs';
@@ -43,9 +43,49 @@ function pluginVersion(pluginRoot) {
   return typeof manifest?.version === 'string' ? manifest.version : '';
 }
 
+// A relative import in the forms the hooks use: static import, export from, a literal import() and require().
+const LOCAL_IMPORT_RE = /(?:import\s+(?:[^'"()]+?\s+from\s+)?|import\s*\(|export\s+\*\s+from\s+|export\s+\{[^}]*\}\s+from\s+|require\s*\()\s*['"](\.[^'"]+)['"]/g;
+// The directories a hook module may import from. An import that leaves them (dist/, node_modules/) names no file this check hashes.
+const HOOK_MODULE_DIRS = new Set(['hooks', 'scripts']);
+
 /**
- * The hook scripts of a plugin root, sorted by path: the commands and modules of hooks/hooks.json, plus scripts/run.cjs. `event`
- * is the event of the hook that runs the script, or null for a module and for the runner.
+ * The local modules imported by the given plugin-relative files, transitively: a relative import of a .mjs, .cjs or .js file inside
+ * scripts/ or hooks/. `files` lists the given files and the modules that exist, sorted. `missing` lists the given files and the imports
+ * that name no file, as { rel, from }: `from` is the importing file, or null for a given file. A missing import is not hashed.
+ */
+export function hookImportClosure(pluginRoot, entries) {
+  const root = resolve(pluginRoot);
+  const present = new Set();
+  const missing = [];
+  const seen = new Set();
+  const pending = entries.map((rel) => ({ rel, from: null }));
+  while (pending.length > 0) {
+    const { rel, from } = pending.pop();
+    if (seen.has(rel)) continue;
+    seen.add(rel);
+    const abs = join(root, ...rel.split('/'));
+    let source;
+    try {
+      source = readFileSync(abs, 'utf8');
+    } catch {
+      missing.push({ rel, from });
+      continue;
+    }
+    present.add(rel);
+    for (const match of source.matchAll(LOCAL_IMPORT_RE)) {
+      const spec = match[1];
+      if (!/\.(?:mjs|cjs|js)$/.test(spec)) continue;
+      const target = pluginRelativePath(root, resolve(dirname(abs), spec));
+      if (target === null || !HOOK_MODULE_DIRS.has(target.split('/')[0])) continue;
+      pending.push({ rel: target, from: rel });
+    }
+  }
+  return { files: [...present].sort(), missing };
+}
+
+/**
+ * The hook scripts of a plugin root, sorted by path: the commands and modules of hooks/hooks.json, scripts/run.cjs, and every local
+ * module they import (hookImportClosure). `event` is the event of the hook that runs the script, or null for a module, a helper and the runner.
  */
 export function listHookFiles(pluginRoot) {
   const found = new Map();
@@ -67,6 +107,9 @@ export function listHookFiles(pluginRoot) {
     }
   }
   found.set('scripts/run.cjs', null);
+  for (const rel of hookImportClosure(pluginRoot, [...found.keys()]).files) {
+    if (!found.has(rel)) found.set(rel, null);
+  }
   return [...found.keys()].sort().map((rel) => ({ rel, event: found.get(rel) }));
 }
 
@@ -165,13 +208,21 @@ export function pluginRelativePath(pluginRoot, absolutePath) {
 /**
  * The state of one hook target for scripts/run.cjs: { rel, event, state }. `event` is the event of the hook in hooks.json, or null.
  * The baseline's state root is the one of the plugin root, not of the working directory. A target outside the plugin root has state null.
+ * A tampered local module the target imports (hookImportClosure) makes the state Tampered as well.
  */
 export async function gateHookTarget(pluginRoot, targetPath) {
   const rel = pluginRelativePath(pluginRoot, targetPath);
   if (rel === null) return { rel: null, event: null, state: null };
   const stateRoot = await resolveOmcStateRoot(pluginRoot);
   const event = listHookFiles(pluginRoot).find((entry) => entry.rel === rel)?.event ?? null;
-  return { rel, event, state: checkFile(pluginRoot, rel, stateRoot) };
+  let state = checkFile(pluginRoot, rel, stateRoot);
+  if (state !== HOOK_INTEGRITY_STATES.tampered) {
+    const modules = hookImportClosure(pluginRoot, [rel]).files.filter((dep) => dep !== rel);
+    if (modules.some((dep) => checkFile(pluginRoot, dep, stateRoot) === HOOK_INTEGRITY_STATES.tampered)) {
+      state = HOOK_INTEGRITY_STATES.tampered;
+    }
+  }
+  return { rel, event, state };
 }
 
 // Entry point for scripts/run.cjs, which is synchronous and cannot import this ESM module: argv is --gate <pluginRoot> <targetPath>.

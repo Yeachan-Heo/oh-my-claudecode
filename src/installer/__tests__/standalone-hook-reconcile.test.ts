@@ -1392,6 +1392,18 @@ describe('install() standalone hook integrity baseline', () => {
     expect(states.filter((e) => e.state !== 'Verified').map((e) => e.rel)).toEqual(['keyword-detector.mjs']);
   });
 
+  it('reports a standalone hook library changed after the install as Tampered', async () => {
+    process.env.OMC_HOOK_INTEGRITY = 'enforce';
+    const { install } = await loadInstaller();
+    install({ force: true, skipClaudeCheck: true });
+
+    const hooksDir = join(testClaudeDir, 'hooks');
+    writeFileSync(join(hooksDir, 'lib', 'regular-file.mjs'), '// changed\n');
+    const states = verifyHookIntegrity(hooksDir, getOmcRoot(hooksDir));
+    expect(states.find((e) => e.rel === 'lib/regular-file.mjs')?.state).toBe('Tampered');
+    expect(states.filter((e) => e.state !== 'Verified').map((e) => e.rel)).toEqual(['lib/regular-file.mjs']);
+  });
+
   it('refreshes the baseline of an earlier opt-in install when a later install runs without OMC_HOOK_INTEGRITY', async () => {
     process.env.OMC_HOOK_INTEGRITY = 'warn';
     const { install } = await loadInstaller();
