@@ -305,6 +305,12 @@ async function pollLeased(poll: MailboxPoll, lease: string, owner: LeaseOwner, l
     notBeforeMs = Date.now() - FIRST_POLL_WINDOW_MINUTES * 60_000;
     poll.log(`no cursor and no email/state.json: sending only mail of the last ${FIRST_POLL_WINDOW_MINUTES} minutes`);
   }
+  if (notBeforeMs !== undefined) {
+    // A listing that prints no date for an envelope takes the Date header of its message, so the window still applies.
+    for (const envelope of envelopes) {
+      envelope.sentMs ??= await headerDateMs(poll, envelope.id);
+    }
+  }
   const plan = planPoll(envelopes, stored, notBeforeMs);
   if (plan.renumbered) {
     poll.log(`mailbox UIDs fell below the cursor ${stored?.lastUid ?? 0}: cursor moved to ${plan.base.lastUid}, nothing delivered`);
@@ -345,6 +351,14 @@ async function pollLeased(poll: MailboxPoll, lease: string, owner: LeaseOwner, l
   if (stored === undefined && holdsLease(lease, owner)) {
     raiseCursor(file, listing.highest);
   }
+}
+
+/** The Date header of one message in ms, or undefined when it has none or it is not a date. A failed read stops the poll. */
+async function headerDateMs(poll: MailboxPoll, id: number): Promise<number | undefined> {
+  const value = headerValue(parseMessage(await readMessage(poll, id)).headers, 'date');
+  if (value === undefined) return undefined;
+  const ms = Date.parse(value);
+  return Number.isNaN(ms) ? undefined : ms;
 }
 
 /** Fails with one readable line unless the himalaya on PATH is the 3.x line. The source calls it once, at start. */

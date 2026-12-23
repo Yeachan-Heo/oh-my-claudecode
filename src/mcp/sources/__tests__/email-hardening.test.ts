@@ -140,16 +140,19 @@ describe('the first poll of an account without a cursor', () => {
   const when = (minutesAgo: number): string =>
     `${new Date(Date.now() - minutesAgo * 60_000).toISOString().slice(0, 16).replace('T', ' ')}+00:00`;
 
-  it('sends only the mail of the window, and nothing older or undated, then nothing again', async () => {
+  it('sends the mail of the window; an envelope without a date takes the Date header of its message, then nothing again', async () => {
     const listed = [
-      { id: 51, from: SENDER, subject: 'old', has_attachment: false, date: when(180) },
-      { id: 52, from: SENDER, subject: 'new', has_attachment: false, date: when(5) },
-      { id: 53, from: SENDER, subject: 'newer', has_attachment: false, date: when(4) },
-      { id: 54, from: SENDER, subject: 'undated', has_attachment: false },
+      { id: '51', from: [{ name: null, email: SENDER }], subject: 'old', hasAttachment: false, date: when(180) },
+      { id: '52', from: [{ name: null, email: SENDER }], subject: 'new', hasAttachment: false, date: when(5) },
+      { id: '53', from: [{ name: null, email: SENDER }], subject: 'newer', hasAttachment: false, date: when(4) },
+      { id: '54', from: [{ name: null, email: SENDER }], subject: 'no list date, Date header in window', hasAttachment: false },
+      { id: '55', from: [{ name: null, email: SENDER }], subject: 'no list date, Date header old', hasAttachment: false },
     ];
     const run: HimalayaRunner = async (args) => {
-      if (args[0] === 'envelope') return JSON.stringify(listed);
-      return `From: ${SENDER}\r\nSubject: hi\r\nMessage-ID: <${args[2]}@example.org>\r\n\r\nhello\r\n`;
+      if (args[0] === 'envelope') return JSON.stringify({ envelopes: listed, nextPage: null });
+      const minutesAgo = args[2] === '54' ? 2 : args[2] === '55' ? 180 : undefined;
+      const date = minutesAgo === undefined ? '' : `Date: ${new Date(Date.now() - minutesAgo * 60_000).toUTCString()}\r\n`;
+      return `From: ${SENDER}\r\nSubject: hi\r\nMessage-ID: <${args[2]}@example.org>\r\n${date}\r\nhello\r\n`;
     };
     const emitted: ChannelEvent[] = [];
     const logged: string[] = [];
@@ -158,6 +161,8 @@ describe('the first poll of an account without a cursor', () => {
         config: config({ trustFrom: true }),
         omcRoot,
         stateDir: stateDir(),
+        mailboxDir: mailboxDir(),
+        admits: () => true,
         run,
         emit: async (event) => {
           emitted.push(event);
@@ -166,11 +171,11 @@ describe('the first poll of an account without a cursor', () => {
         log: (line) => logged.push(line),
       });
     await first();
-    expect(emitted.map((event) => event.eventId)).toEqual(['email-52', 'email-53']);
-    expect(cursor()).toBe(54);
+    expect(emitted.map((event) => event.eventId)).toEqual(['email-52', 'email-53', 'email-54']);
+    expect(cursor()).toBe(55);
     expect(logged.some((line) => line.includes('no cursor'))).toBe(true);
     await first();
-    expect(emitted).toHaveLength(2);
+    expect(emitted).toHaveLength(3);
   });
 });
 
@@ -183,7 +188,17 @@ describe('one poll per account', () => {
 
   /** The poll of one session: its own lease owner, and an emit that the test controls. */
   const sessionPoll = (lease: LeaseOwner, run: HimalayaRunner, emit: MailboxPoll['emit']): Promise<void> =>
-    pollMailbox({ config: config({ trustFrom: true }), omcRoot, stateDir: stateDir(), run, emit, log: () => undefined, lease });
+    pollMailbox({
+      config: config({ trustFrom: true }),
+      omcRoot,
+      stateDir: stateDir(),
+      mailboxDir: mailboxDir(),
+      admits: () => true,
+      run,
+      emit,
+      log: () => undefined,
+      lease,
+    });
 
   it('two sessions on one account hand a mail over once: the second one waits for the lease', async () => {
     setCursor(1);
@@ -197,7 +212,9 @@ describe('one poll per account', () => {
       release = resolve;
     });
     const run = vi.fn(async (args: readonly string[]) => {
-      if (args[0] === 'envelope') return JSON.stringify([{ id: 2, from: SENDER, subject: 'hi', has_attachment: false }]);
+      if (args[0] === 'envelope') {
+        return JSON.stringify({ envelopes: [{ id: '2', from: [{ name: null, email: SENDER }], subject: 'hi', hasAttachment: false }], nextPage: null });
+      }
       return mail('');
     });
     const holding: MailboxPoll['emit'] = async (event) => {
@@ -222,7 +239,7 @@ describe('one poll per account', () => {
 
   it('keeps the lease after a poll and gives it up when the source stops', async () => {
     setCursor(1);
-    const lists = vi.fn(async (args: readonly string[]) => (args[0] === 'envelope' ? '[]' : ''));
+    const lists = vi.fn(async (args: readonly string[]) => (args[0] === 'envelope' ? '{"envelopes":[],"nextPage":null}' : ''));
     const listings = (): number => lists.mock.calls.filter(([args]) => args[0] === 'envelope').length;
     await sessionPoll(owner(1001), lists, async () => true);
     expect(holdsLease(leaseFile(stateDir(), AGENT), owner(1001))).toBe(true);
@@ -241,7 +258,7 @@ describe('one poll per account', () => {
       if (args[0] === 'envelope') throw new Error('himalaya envelope list failed');
       return '';
     });
-    const lists = vi.fn(async (args: readonly string[]) => (args[0] === 'envelope' ? '[]' : ''));
+    const lists = vi.fn(async (args: readonly string[]) => (args[0] === 'envelope' ? '{"envelopes":[],"nextPage":null}' : ''));
     const listings = (): number => lists.mock.calls.filter(([args]) => args[0] === 'envelope').length;
     const lease = leaseFile(stateDir(), AGENT);
     const a = clocked(1001);
@@ -369,7 +386,8 @@ describe('a listing with an entry it cannot list, and a mail deleted while the p
   });
 
   it('sets the cursor at the first start from a listing that exits 3, past the unlisted entry', async () => {
-    const run = vi.fn(async () => {
+    const run = vi.fn(async (args: readonly string[]) => {
+      if (args[0] !== 'envelope') return mail('');
       throw new HimalayaPartial(
         'envelope list',
         JSON.stringify({
