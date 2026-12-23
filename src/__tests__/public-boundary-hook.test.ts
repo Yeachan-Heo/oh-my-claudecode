@@ -439,6 +439,28 @@ describe('public boundary guard: gh flags, unreadable text, shell forms and push
     expect(reasonOf(bash('echo "see docs" | gh issue comment 1 -F -'))).toContain('cannot be read');
   });
 
+  it('refuses a body file over 256 KiB, even when its first 256 KiB are clean', () => {
+    const big = join(tmp, 'big.md');
+    writeFileSync(big, `${'clean\n'.repeat(50000)}log in /home/ala/proj\n`);
+    expect(reasonOf(bash(`gh pr create --title t --body-file ${big}`))).toContain('cannot be read');
+  });
+
+  it('reads the text of bash -c and sh -c as a command line, and allows a shell text with a clean body', () => {
+    expect(reasonOf(bash(`bash -c 'gh issue create --title t --body "log in /home/ala/proj"'`))).toContain('local_path');
+    expect(reasonOf(bash(`sh -c 'gh issue create --title t --body "see docs"'`))).toBeNull();
+    expect(reasonOf(bash(`bash -c 'echo "$HOME"'`))).toBeNull();
+  });
+
+  it('refuses a shell text whose command word a shell expansion sets', () => {
+    expect(reasonOf(bash('bash -c "$CMD --title t --body see"'))).toContain('cannot be read');
+  });
+
+  it('refuses a gh write or a git push that xargs runs, whose input is not read', () => {
+    expect(reasonOf(bash('xargs gh issue create --title t --body "see docs"'))).toContain('cannot be read');
+    expect(reasonOf(bash(`xargs -n 1 git push origin ${branch}`))).toContain('cannot be read');
+    expect(reasonOf(bash('echo x | xargs cat'))).toBeNull();
+  });
+
   it('refuses a body file that does not exist when the check runs', () => {
     expect(reasonOf(bash(`gh pr create --title t --body-file ${join(tmp, 'missing.md')}`))).toContain('cannot be read');
   });
@@ -527,6 +549,34 @@ describe('public boundary guard: gh flags, unreadable text, shell forms and push
     const head = git(['rev-parse', 'HEAD']).trim();
     rmSync(join(repo, '.git', 'objects', head.slice(0, 2), head.slice(2)));
     expect(reasonOf(bash(`git push origin ${branch}`))).toContain('cannot be read');
+  });
+
+  it('checks the commits of a first push that names its remote, when the branch has no upstream', () => {
+    git(['branch', '--unset-upstream']);
+    try {
+      commitNotes('clean\n/home/ala/x\n');
+      expect(reasonOf(bash(`git push -u origin ${branch}`))).toContain('local_path');
+    } finally {
+      git(['branch', `--set-upstream-to=origin/${branch}`]);
+    }
+  });
+
+  it('reads the source of a refspec that names another branch than the one checked out', () => {
+    git(['checkout', '-q', '-b', 'leak']);
+    commitNotes('clean\n/home/ala/x\n');
+    git(['checkout', '-q', branch]);
+    try {
+      expect(reasonOf(bash('git push origin leak'))).toContain('local_path');
+      expect(reasonOf(bash(`git push origin ${branch}`))).toBeNull();
+    } finally {
+      git(['branch', '-D', 'leak']);
+    }
+  });
+
+  it('sends nothing for a deletion refspec, and refuses a refspec source that a shell expansion sets', () => {
+    commitNotes('clean\n/home/ala/x\n');
+    expect(reasonOf(bash('git push origin :gone'))).toBeNull();
+    expect(reasonOf(bash('git push origin "$B"'))).toContain('cannot be read');
   });
 
   it('refuses a push after a rebase --continue on a detached HEAD, which has no upstream', () => {

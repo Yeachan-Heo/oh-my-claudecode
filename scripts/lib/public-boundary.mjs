@@ -6,16 +6,19 @@
  * (the text of its flags and body files, and the standard input given by a here-document of the same command), a
  * `git push` (the added lines of each commit that the remote does not have yet, and their messages, for a remote that
  * publicRemotes names), and a GitHub MCP write (every string of its input). The shell forms read are the plain command,
- * one with leading environment assignments, wrappers (env, sudo, command, time), reserved words, `timeout`, a `cd`
- * before the command, a path to gh or git, and the PowerShell tool. Not read: `bash -c`, `xargs` and subshells, a push
- * with no upstream (a first push), and a refspec that names another branch than the one checked (HEAD is the checked
- * commit). A text that cannot be read (a shell expansion, a file that does not exist) refuses the write.
+ * one with leading environment assignments, wrappers (env, sudo, command, time), reserved words, `timeout`, `xargs`, a
+ * `cd` before the command, a path to gh or git, and the PowerShell tool. The text of a shell's `-c` option is read as a
+ * command line of its own. Under `xargs` a gh write or a git push is refused, since its input is not known. A push reads
+ * the source of each refspec it names (HEAD when it names none; `--all`, `--mirror` and `--tags` read the branches, all
+ * refs and the tags). Not read: a command inside a command substitution, the script file of a shell, and a bare push with
+ * no upstream, whose remote is not known. A text that cannot be read (a shell expansion, a file that does not exist, a
+ * file over 256 KiB) refuses the write.
  * The denial reason names the category and the line, never the matched text.
  */
 
 import { execFileSync } from 'child_process';
 import { Buffer } from 'buffer';
-import { closeSync, existsSync, readFileSync, readSync } from 'fs';
+import { closeSync, existsSync, fstatSync, readFileSync, readSync } from 'fs';
 import { homedir } from 'os';
 import { basename, join, resolve } from 'path';
 import { BOUNDED_GIT_TIMEOUT_MS } from './bounded-git-timeout.mjs';
@@ -23,7 +26,7 @@ import { openRegularFile } from './regular-file.mjs';
 import { classifyPrivateText, compileExpressions, PUBLIC_BOUNDARY_CATEGORIES } from './public-safe-text.mjs';
 import { RESERVED_BEFORE_COMMAND, tokenizeBash, tokenizePowerShell, wordValue } from './shell-parse.mjs';
 
-// Bytes read from a body file or a gist file: the rest of a longer file is not read.
+// The largest body or gist file that is read. A longer file is unreadable, so the write it belongs to is refused.
 export const PUBLIC_BOUNDARY_READ_BYTES = 256 * 1024;
 // The largest output read from git for a push. A larger range is refused, not skipped.
 const PUSH_GIT_MAX_BUFFER = 64 * 1024 * 1024;
@@ -76,6 +79,20 @@ const COMMIT_MAKERS = new Set(['commit', 'merge', 'rebase', 'cherry-pick', 'am',
 // Git subcommands that change the branch HEAD names: a bare push after one of them has no known upstream. A rebase changes
 // the branch only with a branch argument (see rebaseNamesBranch), so it is read in shellSends.
 const BRANCH_MAKERS = new Set(['checkout', 'switch']);
+// The shells that run the text of their -c option as a command line. A shell text nested deeper than MAX_SHELL_DEPTH is refused.
+const SHELLS = new Set(['sh', 'bash', 'dash', 'ash', 'ksh', 'zsh', 'mksh', 'rbash', 'yash', 'fish', 'csh', 'tcsh']);
+const SHELL_TEXT_OPTION = /^-[A-Za-z]*c[A-Za-z]*$/;
+const MAX_SHELL_DEPTH = 8;
+// The options of xargs that take a value in the next word (the others are switches or take their value attached). A replace
+// option puts the input of xargs into the command text.
+const XARGS_VALUE_OPTIONS = new Set(['-n', '-I', '-L', '-P', '-d', '-E', '-s', '-a', '--max-args', '--max-procs', '--max-lines', '--max-chars', '--delimiter', '--arg-file']);
+const XARGS_REPLACE_OPTION = /^(?:-I|-i|--replace)/;
+// The revisions that the push options --all, --mirror and --tags send, in the form git log reads them.
+const PUSH_FLAG_SOURCES = new Map([
+  ['--all', '--branches'],
+  ['--mirror', '--all'],
+  ['--tags', '--tags'],
+]);
 // GitHub MCP tools whose name starts with one of these verbs only read; every other GitHub MCP tool is checked.
 const MCP_GITHUB_TOOL = /^mcp__.*github.*__(.+)$/i;
 const MCP_GITHUB_READ = /^(?:get|list|search|read|view|fetch|download)(?:_|$)/i;
@@ -208,7 +225,7 @@ function expandHome(path) {
   return path === '~' || path.startsWith('~/') ? join(homedir(), path.slice(1)) : path;
 }
 
-// The first 256 KiB of a regular file, or null when it cannot be read (the write then gets no verdict from it).
+// The text of a regular file of at most 256 KiB, or null when it cannot be read or is longer (the write then gets no verdict from it).
 function readBoundedFile(path) {
   let fd;
   try {
@@ -217,6 +234,7 @@ function readBoundedFile(path) {
     return null;
   }
   try {
+    if (fstatSync(fd).size > PUBLIC_BOUNDARY_READ_BYTES) return null;
     const buffer = Buffer.alloc(PUBLIC_BOUNDARY_READ_BYTES);
     const read = readSync(fd, buffer, 0, buffer.length, 0);
     return buffer.subarray(0, read).toString('utf8');
@@ -360,7 +378,7 @@ function commandName(word) {
 }
 
 // The words of a simple command without what stands in front of the command name: environment assignments, reserved
-// words, wrappers, and the options and duration of `timeout`.
+// words, wrappers, the options of `xargs`, and the options and duration of `timeout`.
 function unwrapped(words) {
   let i = 0;
   while (i < words.length) {
@@ -374,6 +392,10 @@ function unwrapped(words) {
       while (i < words.length && words[i].startsWith('-')) i += WRAPPER_VALUE_OPTIONS.has(words[i]) ? 2 : 1;
     } else if (RESERVED_BEFORE_COMMAND.has(word)) {
       i += 1;
+    } else if (name === 'xargs') {
+      // xargs runs its command after its options; an option that takes a value takes the word after it.
+      i += 1;
+      while (i < words.length && words[i].startsWith('-')) i += XARGS_VALUE_OPTIONS.has(words[i]) ? 2 : 1;
     } else if (name === 'timeout') {
       i += 1;
       while (i < words.length && words[i].startsWith('-')) i += TIMEOUT_VALUE_OPTIONS.has(words[i]) ? 2 : 1;
@@ -582,6 +604,24 @@ function pushRemote(named, dir) {
   return upstream.trim().split('/')[0];
 }
 
+// The revisions that a push sends, from the words after the push subcommand: the source of each refspec (`src`, `+src` or
+// `src:dst`; a deletion `:dst` sends none), then the branches, refs or tags of --all, --mirror and --tags. HEAD when the push
+// names no refspec and none of those options. Null when a refspec cannot be read (a shell expansion).
+function pushSources(words) {
+  const refspecs = words.filter((word) => !word.startsWith('-')).slice(1);
+  const sources = [];
+  for (const spec of refspecs) {
+    if (spec.includes(UNKNOWN_WORD)) return null;
+    const colon = spec.indexOf(':');
+    const source = (colon < 0 ? spec : spec.slice(0, colon)).replace(/^\+/, '');
+    if (source !== '') sources.push(source);
+  }
+  const flagged = [...PUSH_FLAG_SOURCES].filter(([flag]) => words.includes(flag)).map(([, source]) => source);
+  sources.push(...flagged);
+  if (refspecs.length === 0 && flagged.length === 0) sources.push('HEAD');
+  return sources;
+}
+
 // A remote matches a pattern when the whole address matches it (`*` stands for any run of characters).
 function remoteMatches(url, patterns) {
   if (patterns.length === 0) return true;
@@ -592,8 +632,9 @@ function remoteMatches(url, patterns) {
 }
 
 // The texts of a push: the added lines of each commit that the remote does not have, and the commit messages. The commits
-// are `HEAD` without the remote-tracking refs of the remote the push names. A push to a remote that publicRemotes does
-// not name has no text here. A push without an upstream has none either, unless a commit or a branch change comes before it in the same command, which refuses it. When the range cannot be read, the result is one
+// are the sources of the refspecs (see pushSources) without the remote-tracking refs of the remote the push names. A push to
+// a remote that publicRemotes does not name has no text here. A push without a named remote and without an upstream has none
+// either: no remote is known, and a commit or a branch change before it in the same command refuses it. When the range cannot be read, the result is one
 // `unreadable` entry, and the push is refused.
 function pushTexts(argv, cwd, settings, afterChange, afterBranch) {
   const { index, dir } = gitInvocation(argv, cwd);
@@ -612,8 +653,12 @@ function pushTexts(argv, cwd, settings, afterChange, afterBranch) {
   const addresses = pushUrls === null ? [remote] : pushUrls.split('\n').map((line) => line.trim()).filter((line) => line !== '');
   if (!addresses.some((address) => remoteMatches(address, settings.publicRemotes))) return [];
   if (afterChange) return [{ refused: COMMIT_BEFORE_PUSH_DENIAL }];
-  if (git(dir, ['rev-parse', '--verify', '--quiet', '@{push}']) === null) return [];
-  const range = ['HEAD', '--not', `--remotes=${remote}`];
+  // A commit or a branch change before this push refuses it above when the remote is public, so a source named HEAD is read
+  // here only when the branch has not moved since the hook started.
+  const sources = pushSources(argv.slice(index + 1));
+  if (sources === null) return [{ unreadable: true }];
+  if (sources.length === 0) return [];
+  const range = [...sources, '--not', `--remotes=${remote}`, '--'];
   const diff = git(dir, ['log', '-p', '-m', '--unified=0', '--no-color', '--no-ext-diff', '--format=', ...range], PUSH_GIT_MAX_BUFFER);
   const messages = git(dir, ['log', '--format=%B', ...range], PUSH_GIT_MAX_BUFFER);
   if (diff === null || messages === null) return [{ unreadable: true }];
@@ -640,29 +685,74 @@ function rebaseNamesBranch(argv, at) {
   return positional >= (root ? 1 : 2);
 }
 
+// The here-documents of a shell text that are not inside a word: a here-document inside a word feeds that substitution.
+function heredocsOf(command) {
+  const parsed = tokenizeBash(command);
+  return parsed.heredocs.filter((heredoc) => !parsed.tokens.some((token) => token.type === 'word' && token.start < heredoc.redirStart && heredoc.redirStart < token.end));
+}
+
+// The text that a shell runs with its -c option: the word after that option. Null when the command has no -c.
+function shellText(argv) {
+  const option = argv.findIndex((word, k) => k > 0 && SHELL_TEXT_OPTION.test(word));
+  return option < 0 ? null : (argv[option + 1] ?? null);
+}
+
+// The options of the xargs that runs argv, when the words before argv hold one. Null when no xargs runs argv.
+function xargsOptions(words, argv) {
+  const prefix = words.slice(0, words.length - argv.length);
+  const at = prefix.findIndex((word) => commandName(word) === 'xargs');
+  return at < 0 ? null : prefix.slice(at + 1);
+}
+
 // The simple commands of a shell line that send text out, each with the directory it runs in (null when that is not
 // known) and whether a commit or a branch change comes before it on the line.
-function shellSends(command, cwd, powershell, heredocs) {
+function shellSends(command, cwd, powershell, heredocs, state = { changed: false, branched: false }, depth = 0) {
   const sends = [];
   let dir = cwd;
-  let changed = false;
-  let branched = false;
   const commands = powershell ? powerShellCommands(command).map((words) => ({ words, start: 0, end: 0 })) : simpleCommands(command);
   for (let index = 0; index < commands.length; index += 1) {
-    const argv = unwrapped(commands[index].words);
+    const { words } = commands[index];
+    const argv = unwrapped(words);
     if (argv.length === 0) continue;
-    if (commandName(argv[0]) === 'cd') {
+    const name = commandName(argv[0]);
+    const unknown = argv[0].includes(UNKNOWN_WORD);
+    // Under xargs the input is appended to the command, and a replace option puts it in the command text: a gh write, a git
+    // push or a shell text that xargs runs is not known, and neither is a command word that a shell expansion sets.
+    const xargs = xargsOptions(words, argv);
+    if (xargs !== null && (unknown || sendsText(argv, dir) || (SHELLS.has(name) && xargs.some((word) => XARGS_REPLACE_OPTION.test(word))))) {
+      sends.push({ unreadable: true, dir });
+      continue;
+    }
+    // A command word that a shell expansion sets is not known inside a shell text, where it may be a gh write or a push.
+    if (unknown && depth > 0) {
+      sends.push({ unreadable: true, dir });
+      continue;
+    }
+    if (name === 'cd') {
       dir = cdTarget(argv, dir);
       continue;
     }
     if (sendsText(argv, dir)) {
-      sends.push({ argv, dir, afterChange: changed, afterBranch: branched, stdin: stdinHeredocs(commands, index, heredocs, command) });
+      sends.push({ argv, dir, afterChange: state.changed, afterBranch: state.branched, stdin: stdinHeredocs(commands, index, heredocs, command) });
     }
-    if (commandName(argv[0]) === 'git') {
+    if (name === 'git') {
       const { subcommand, index: at } = gitInvocation(argv, dir);
-      if (COMMIT_MAKERS.has(subcommand)) changed = true;
+      if (COMMIT_MAKERS.has(subcommand)) state.changed = true;
       if (BRANCH_MAKERS.has(subcommand) || (subcommand === 'rebase' && rebaseNamesBranch(argv, at))) {
-        branched = true;
+        state.branched = true;
+      }
+    }
+    // A shell whose -c text is a command line: it is read in the directory and after the changes before it. A commit or a
+    // branch change it makes counts for the commands after it; a directory it changes does not.
+    const text = SHELLS.has(name) ? shellText(argv) : null;
+    if (text !== null) {
+      if (depth >= MAX_SHELL_DEPTH) {
+        sends.push({ unreadable: true, dir });
+      } else {
+        const inner = { ...state };
+        sends.push(...shellSends(text, dir, false, heredocsOf(text), inner, depth + 1));
+        state.changed = inner.changed;
+        state.branched = inner.branched;
       }
     }
   }
@@ -674,7 +764,7 @@ function denialFor(hit) {
 }
 
 const UNREADABLE_DENIAL =
-  '[PUBLIC BOUNDARY] the text, the commit range or the directory of this write cannot be read, so the write is refused. Pass the literal text, write the file in an earlier command, or give a plain path.';
+  '[PUBLIC BOUNDARY] the text, the commit range, the directory, the shell text or a file of this write cannot be read (a file over 256 KiB counts as unreadable), so the write is refused. Pass the literal text, write the file in an earlier command, or give a plain path.';
 
 const COMMIT_BEFORE_PUSH_DENIAL =
   '[PUBLIC BOUNDARY] a commit or a branch change comes before this push in the same command, so the commits it sends are not known yet. Run the push in its own command.';
@@ -696,11 +786,7 @@ export function publicBoundaryDenial({ toolName, toolInput, cwd, configPath }) {
   // The commands that send text are found before the settings are read: a read (git status) is never refused by them.
   const command = isShell && typeof toolInput.command === 'string' ? toolInput.command : '';
   // A here-document inside a word (`--title "$(cat <<'T' ...)"`) feeds that substitution, not a command of the line.
-  const parsed = powershell ? null : tokenizeBash(command);
-  const heredocs =
-    parsed === null
-      ? []
-      : parsed.heredocs.filter((heredoc) => !parsed.tokens.some((token) => token.type === 'word' && token.start < heredoc.redirStart && heredoc.redirStart < token.end));
+  const heredocs = powershell ? [] : heredocsOf(command);
   const sends = isMcpWrite ? [] : shellSends(command, cwd, powershell, heredocs);
   if (!isMcpWrite && sends.length === 0) return null;
   let settings;
@@ -715,8 +801,9 @@ export function publicBoundaryDenial({ toolName, toolInput, cwd, configPath }) {
     }
     return null;
   }
-  for (const { argv, dir, afterChange, afterBranch, stdin } of sends) {
-    if (dir === null) return UNREADABLE_DENIAL;
+  for (const send of sends) {
+    if (send.unreadable || send.dir === null) return UNREADABLE_DENIAL;
+    const { argv, dir, afterChange, afterBranch, stdin } = send;
     const entries = isGhWrite(argv) ? ghEntries(argv, dir, stdin, powershell) : pushTexts(argv, dir, settings, afterChange, afterBranch);
     for (const entry of entries) {
       if (entry.refused) return entry.refused;
