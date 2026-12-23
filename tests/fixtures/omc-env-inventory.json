@@ -290,6 +290,10 @@
       "class": "public"
     },
     {
+      "name": "OMC_FLEET_AUTO_RELEASE_DAYS",
+      "class": "public"
+    },
+    {
       "name": "OMC_FLEET_GH_PID_FILE",
       "class": "internal"
     },
@@ -1143,6 +1147,10 @@
     },
     {
       "name": "OMC_TEAM_SKIP_READY_WAIT",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_TEAM_STACK_BASE",
       "class": "internal"
     },
     {

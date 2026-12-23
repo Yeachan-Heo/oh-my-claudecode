@@ -423,25 +423,9 @@ const entries = await readLedger(path);
 - Cells starting with a formula character are `'`-prefixed; tabs/newlines flatten; append-only, history is never rewritten
 - Vocabulary credit: pstack orch ledger (see docs/CREDITS.md)
 
-## Local Voice Conversation
-
-Internal library behind the Telegram voice note sent by `OMC_VOICE_TELEGRAM_REPLY`: it converts reply text to speech text and writes the WAV. Everything is off by default.
-
-### Variables
-
-| Variable | Default | Behavior |
-|----------|---------|----------|
-| `OMC_VOICE_REWRITE` | deterministic | `model` rewrites the reply with `claude -p --model haiku`; any failure or 8 seconds falls back to the deterministic text. |
-
-The file engine runs without `OMC_*` variables and without credential variables: any name with `KEY`, `TOKEN`, `SECRET`, `PASSWORD` or `CREDENTIALS` as an underscore-delimited segment (`*_API_KEY`, `*_TOKEN`, `AWS_SECRET_ACCESS_KEY`, `AWS_ACCESS_KEY_ID`).
-
-### Implementation
-
-- Modules: `src/voice/` (`speech-text.ts`, `tts.ts`). The model variant runs `claude` with no tools, no settings, no MCP servers, in an empty directory (on Windows through `cmd.exe`, so a `claude.cmd` shim can start), and kills its whole process group on timeout or on an over-long reply.
-
 ## Telegram Voice Messages
 
-A Telegram voice message that replies to a registered session message is transcribed and passed to the session as text. An idle session's reply can be sent back as a voice note. Both switches are off by default. The voice note is spoken in `voice.voiceId` from `.omc-config.json`, or in the engine default.
+A Telegram voice message that replies to a registered session message is transcribed and passed to the session as text. An idle session's reply can be sent back as a voice note. Both switches are off by default. The reply text is turned into speech text before it is read. The voice note is spoken in `voice.voiceId` from `.omc-config.json`, or in the engine default.
 
 ### Variables
 
@@ -454,10 +438,14 @@ A Telegram voice message that replies to a registered session message is transcr
 | `OMC_VOICE_STT_URL` | none | OpenAI-compatible `/v1/audio/transcriptions` endpoint. Must be `https://`, or `http://` only for `localhost`, `127.0.0.1` or `::1`; any other URL is refused before a request is sent. The response is read up to 256 KiB. |
 | `OMC_VOICE_STT_KEY` | none | Bearer token for `OMC_VOICE_STT_URL`. Never printed. |
 | `OMC_VOICE_TTS_WAV_CMD` | off; unset, the platform file form (`say -o` on macOS, `espeak-ng -w` on Linux) | Argv template that writes a WAV file, for Telegram voice notes only, with `{text_path}`, `{audio_path}` (the file to write) and `{voice}`; run without a shell. It must contain `{audio_path}`. |
+| `OMC_VOICE_REWRITE` | deterministic | `model` rewrites the reply with `claude -p --model haiku`; any failure or 8 seconds falls back to the deterministic text. |
+
+The file engine runs without `OMC_*` variables and without credential variables: any name with `KEY`, `TOKEN`, `SECRET`, `PASSWORD` or `CREDENTIALS` as an underscore-delimited segment (`*_API_KEY`, `*_TOKEN`, `AWS_SECRET_ACCESS_KEY`, `AWS_ACCESS_KEY_ID`).
 
 ### Implementation
 
-- Modules: `src/notifications/telegram-voice.ts`, `src/notifications/reply-listener.ts`, `src/voice/` (`stt.ts`, `tts.ts`, `config.ts`).
+- Modules: `src/notifications/telegram-voice.ts`, `src/notifications/reply-listener.ts`, `src/voice/` (`speech-text.ts`, `stt.ts`, `tts.ts`, `config.ts`).
+- The `model` variant of `OMC_VOICE_REWRITE` runs `claude` with no tools, no settings, no MCP servers, in an empty directory (on Windows through `cmd.exe`, so a `claude.cmd` shim can start), and kills its whole process group on timeout or on an over-long reply.
 - Needs `ffmpeg` and a built `dist/`.
 
 ## Jev Task-Size Configuration
@@ -658,6 +646,7 @@ Registry of the PRs that babysit keeps moving, and escalation to a human when ba
 |----------|---------|----------|
 | `OMC_FLEET` | off | The feature is on only when set to exactly `1` (`fleetEnabled(env)`). Recording and rearm refuse to run while `FleetContext.enabled` is false, before any `gh` call. |
 | `OMC_FLEET_MAX_ROUNDS` | `8` | Positive integer ceiling on recorded rounds before escalation (`readFleetSettings(env)`). Unset or empty takes the default; a malformed value throws `FleetError` instead of being guessed. |
+| `OMC_FLEET_AUTO_RELEASE_DAYS` | `3` | Positive number of days (fractions allowed) a stopped PR waits before `sweepFleetPrs` releases its `omc:takeover`; `omc:needs-human` stays. Unset or empty takes the default; a malformed value throws `FleetError` instead of being guessed. |
 
 ### State
 
@@ -685,17 +674,19 @@ const rearmed = rearmFleetPr(ctx, 'owner/repo', 12);
 ```
 
 - `FleetVerdict` is one of `progress`, `waiting`, `ready`, `blocked`, `failed`; `blocked` and `failed` count toward the failure streak.
-- `FleetEntry` records `rounds`, `lastRound`, `lastVerdict`, `consecutiveFailures`, `takeover`, `armId`, `armedAt`, `needsHumanAt`, `escalationPendingAt` and `rearmPendingAt`.
+- `FleetEntry` records `rounds`, `lastRound`, `lastVerdict`, `consecutiveFailures`, `takeover`, `generation` (a new id for each arm), `armedAt`, `needsHumanAt` (set before the escalation's `gh` calls), `escalationApplied` (true once the label and comment are done), `labelApplied` (the label reached GitHub, so its later removal is a rearm), `labelBaselineAt` (GitHub's time of the last needs-human label event before the stop's first add, or `null` when there was none; absent on entries written before it existed), `notifiedAt` (the comment that notified the stop; GitHub's time for an imported stop), `rearmPending` and `rearmIntentAt` (a rearm's intent, written before its label edits), `restoreTakeover` (a release's restore intent) and `releasedAt`.
 - `recordFleetRound(ctx, input)` validates the `RoundInput` with Zod before any `gh` call or state write (invalid values such as negative/non-integer rounds throw `FleetError`), finishes any persisted rearm intent first, takes the PR over on the first record (creates `omc:takeover` and `omc:needs-human` labels as needed, then adds `omc:takeover`), persists the round, and escalates once thresholds are met.
-- `rearmFleetPr(ctx, repo, pr)` clears an escalation after a person has looked at the PR: persists `rearmPendingAt` before editing labels, removes `omc:needs-human` (a 404 is tolerated), restores `omc:takeover`, resets `rounds` and `consecutiveFailures` to 0, clears `needsHumanAt`/`escalationPendingAt`/`rearmPendingAt`, and sets a new `armId` and `armedAt`. If a label edit fails or the process exits mid-rearm, a later `rearmFleetPr` or `recordFleetRound` finishes the pending rearm.
+- `rearmFleetPr(ctx, repo, pr)` clears an escalation after a person has looked at the PR: persists `rearmPending` and `rearmIntentAt` before editing labels, restores `omc:takeover` first and then removes `omc:needs-human` (a 404 is tolerated), resets `rounds` and `consecutiveFailures` to 0, clears `needsHumanAt`, `escalationApplied`, `labelApplied`, `notifiedAt`, `restoreTakeover` and `rearmPending`, and sets a new `generation` and `armedAt`. If a label edit fails or the process exits mid-rearm, a later `rearmFleetPr` or `recordFleetRound` finishes the pending rearm.
 
 ### Escalation rules
 
 - Thresholds: after `OMC_FLEET_MAX_ROUNDS` records (default 8), or 3 consecutive `blocked`/`failed` rounds in a row; a non-failure verdict resets the streak.
-- Escalation adds `omc:needs-human` and posts one comment carrying `<!-- omc-fleet needs-human -->` plus an arm key (`<!-- omc-fleet arm:<armId> -->`), only when this arm has no marker comment yet (legacy marker comments without an arm key fall back to the `armedAt` timestamp).
-- The round and a pending escalation marker (`escalationPendingAt`) are persisted under the registry lock before the `gh` calls and stay set independently of later verdicts, so a failed or interrupted escalation retries on the next record even if the failure streak resets. `needsHumanAt` is set only once the label and comment effects complete.
+- Escalation adds `omc:needs-human` and posts one comment carrying `<!-- omc-fleet needs-human -->` and `<!-- omc-fleet escalation:<generation> -->`. A comment carrying the current generation's escalation marker counts for the stop whatever its date. A retry also accepts a needs-human comment with no current-generation marker only when GitHub dates it at or after that stop's label, within a small clock tolerance, so an earlier stop's comment never notifies a later one.
+- The round and the stop (`needsHumanAt`, with `escalationApplied` false) are persisted under the registry lock before the `gh` calls and stay set independently of later verdicts, so a failed or interrupted escalation retries on the next record even if the failure streak resets. `escalationApplied` is set only once the label and comment effects complete.
+- Before a stop's first label add, its `labelBaselineAt` is stored: GitHub's time of the last needs-human label event before that add. A retry keeps the stored value. A stop is dated only by a label event later than its baseline, so a label that an earlier stop left on the timeline never makes a new stop look rearmed. An entry without `labelBaselineAt` (written before the field existed) is never dated from the timeline: its stop is kept and its escalation is retried.
 - A per-PR effects lock serializes escalation and rearm GitHub calls across processes; concurrent records leave pending work to the lock holder, and a lock holding a complete payload from a dead owner is reaped immediately only once its tracked `gh` child process (published by `defaultGhRunner` to the lock's `.child` file with its PID and process-start identity) is also gone, is not a zombie, and does not have a confirmed mismatched start identity (an unavailable identity falls back to PID liveness), so a surviving child finishes before another process resumes and a reused PID cannot hold the lock. Incomplete payloads and in-flight child markers keep a 30 s grace period so a paused publisher is not preempted. `rearmFleetPr` waits for the same lock so an in-flight escalation cannot re-apply `omc:needs-human` after a rearm.
-- After a rearm, the new `armId` makes marker comments from the old arm no longer count even if timestamps overlap, so the next escalation posts a fresh comment.
+- After a rearm, the new `generation` makes an earlier stop's marker comments stop counting, so the next escalation posts a fresh comment.
+- `listFleetPrs(ctx, repo)` lists the open PRs under `omc:takeover` with their `FleetPrState` (working, conflicting, ci-red, idle or needs-human). `sweepFleetPrs(ctx, repo)` releases at most `AUTO_RELEASE_LIMIT` (3) takeovers per run, of PRs whose stop is older than `OMC_FLEET_AUTO_RELEASE_DAYS`: it removes `omc:takeover`, keeps `omc:needs-human` and posts the `<!-- omc-fleet auto-release -->` comment. A pending rearm of a PR is finished before that PR's release is considered.
 
 ---
 
@@ -730,6 +721,8 @@ effectRecordPath(stateDir, scope, key): string;
 no_change`. `intent` is written only by `beginEffect`. A terminal transition needs a receipt whose `decision` is that
 state, and a non-terminal state takes no receipt; `accepted`, `rejected` and `no_change` never change again, so a replay
 returns the stored decision and receipt.
+
+While one caller holds the accept fence of a record (`<record>.accept.lock`, beside the record file), another caller of the same key does not query the provider and does not move the record: it returns the stored outcome. While the accept runs on a dispatched record it returns `outcome_unknown`; while the record is still in intent it returns `outcome_unknown` with a message to retry. The fence is never taken from a live holder. A fence whose holder is gone (its PID is dead, or another process has taken the PID, judged by the start identity the fence records) is reclaimed after two provider rounds (the timeout plus the kill grace each). A taken PID cannot be told on Windows, where no start identity is recorded, nor on Linux across PID namespaces or with an unreadable namespace: there the live PID keeps the fence. That age is a heuristic, not a guarantee: only the parent ends the provider tree, so a detached provider child can still run after the fence is reclaimed.
 
 A scope is canonical lower case, matches `[a-z0-9][a-z0-9_-]*` (no dots, which Windows would strip) and is not a Win32
 device name (`con`, `nul`, `com1` and so on), so two scopes cannot share a directory on a case-insensitive filesystem.

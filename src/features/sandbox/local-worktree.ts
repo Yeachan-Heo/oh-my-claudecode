@@ -3,14 +3,15 @@
  * files), a branch is a detached git worktree under `.omc/sandboxes/`. Filesystem only: no process state is captured.
  */
 
-import { execFileSync } from 'child_process';
+import { spawnSync, type SpawnSyncOptionsWithStringEncoding } from 'child_process';
 import { createHash, randomBytes } from 'crypto';
-import { existsSync, lstatSync, mkdtempSync, realpathSync, rmSync } from 'fs';
+import { existsSync, lstatSync, mkdtempSync, readdirSync, realpathSync, rmSync } from 'fs';
 import { tmpdir } from 'os';
-import { dirname, isAbsolute, join, relative, resolve, sep } from 'path';
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'path';
 import { createCheckpoint } from '../checkpoint/index.js';
+import { readRegularFile } from '../../../scripts/lib/regular-file.mjs';
 import { lockPathFor, withFileLockSync } from '../../lib/file-lock.js';
-import { resolveOmcPath } from '../../lib/worktree-paths.js';
+import { OmcPaths, findWorkspaceRoot, resolveOmcPath } from '../../lib/worktree-paths.js';
 import {
   PARENT_HOLDER,
   branchHolder,
@@ -35,14 +36,27 @@ import {
 } from './spi.js';
 
 const GIT_MAX_BUFFER_BYTES = 256 * 1024 * 1024;
-/** Every git call this provider makes is bounded: a checkout hook or a lock wait must not freeze the MCP event loop. */
+/** Bound on one git call: a checkout hook that blocks must fail the sandbox command, not stall the server. */
 const GIT_TIMEOUT_MS = 60_000;
 /** How long a registry update waits for another sandbox command to finish its own. */
 const REGISTRY_LOCK_TIMEOUT_MS = 30_000;
 
+/** Options for a local_worktree provider. */
 export interface LocalWorktreeOptions {
-  /** Bound for one git call; exposed so a test can prove a stalled checkout hook ends in an error. */
   readonly gitTimeoutMs?: number;
+}
+
+/** The timeout of the synchronous provider call now running. Calls are synchronous, so one slot is enough. */
+let activeGitTimeoutMs = GIT_TIMEOUT_MS;
+
+function withGitTimeout<T>(timeoutMs: number, fn: () => T): T {
+  const previous = activeGitTimeoutMs;
+  activeGitTimeoutMs = timeoutMs;
+  try {
+    return fn();
+  } finally {
+    activeGitTimeoutMs = previous;
+  }
 }
 /** The repository's own worktree: the only parent a local_worktree snapshot is taken from. */
 export const LOCAL_WORKTREE_HANDLE: SandboxHandle = {
@@ -83,27 +97,69 @@ function isInside(parent: string, path: string): boolean {
   return rel !== '' && !isAbsolute(rel) && rel.split(sep)[0] !== '..';
 }
 
+/**
+ * Resolves a path to its physical form even when it does not exist: the deepest existing ancestor is resolved with
+ * realpath and the missing components are appended, so a path through a symlinked state directory compares in the
+ * same namespace as the sandbox root.
+ */
+function resolveThroughExisting(path: string): string {
+  const missing: string[] = [];
+  let current = path;
+  while (!existsSync(current)) {
+    missing.unshift(basename(current));
+    const parent = dirname(current);
+    if (parent === current) return path;
+    current = parent;
+  }
+  return join(realpathSync(current), ...missing);
+}
+
+/** Whether `path` is strictly below `parent` once symlinks are resolved. */
+function isInsideResolved(parent: string, path: string): boolean {
+  let resolvedParent = parent;
+  try {
+    resolvedParent = realpathSync(parent);
+  } catch {
+    // No parent directory: nothing below it can exist, so the lexical form decides.
+  }
+  return isInside(resolvedParent, resolveThroughExisting(path));
+}
+
 function git(
   cwd: string,
   args: readonly string[],
-  options: { env?: NodeJS.ProcessEnv; input?: string; gitDir?: string; timeoutMs?: number } = {},
+  options: { env?: NodeJS.ProcessEnv; input?: string; gitDir?: string } = {},
 ): string {
+  const timeoutMs = activeGitTimeoutMs;
   // The error names the subcommand the caller asked for, not the `--git-dir` argument that precedes it.
   const argv = options.gitDir !== undefined ? ['--git-dir', options.gitDir, ...args] : args;
-  try {
-    return execFileSync('git', argv, {
-      cwd,
-      encoding: 'utf8',
-      maxBuffer: GIT_MAX_BUFFER_BYTES,
-      timeout: options.timeoutMs ?? GIT_TIMEOUT_MS,
-      ...(options.env ? { env: options.env } : {}),
-      ...(options.input !== undefined ? { input: options.input } : {}),
-      windowsHide: true,
-    }).trim();
-  } catch (error) {
-    const detail = String((error as { stderr?: unknown }).stderr ?? '').trim() || (error as Error).message;
-    throw new SandboxError('git_failed', `git ${args[0]} failed: ${detail}`);
+  const spawnOptions: SpawnSyncOptionsWithStringEncoding & { detached: boolean } = {
+    cwd,
+    encoding: 'utf8',
+    maxBuffer: GIT_MAX_BUFFER_BYTES,
+    timeout: timeoutMs,
+    ...(options.env ? { env: options.env } : {}),
+    ...(options.input !== undefined ? { input: options.input } : {}),
+    // A new process group lets a timed-out git take its checkout hooks with it instead of leaving them running.
+    detached: process.platform !== 'win32',
+    windowsHide: true,
+  };
+  const result = spawnSync('git', argv, spawnOptions);
+  const failure = result.error as { code?: unknown; message?: unknown } | undefined;
+  const timedOut = failure?.code === 'ETIMEDOUT' || result.signal != null;
+  if (timedOut && process.platform !== 'win32' && result.pid) {
+    try {
+      process.kill(-result.pid, 'SIGKILL');
+    } catch {
+      // The group is already gone.
+    }
   }
+  if (failure || result.status !== 0) {
+    const detail = String(result.stderr ?? '').trim() || String(failure?.message ?? '');
+    const reason = timedOut ? `timed out after ${timeoutMs} ms` : detail;
+    throw new SandboxError('git_failed', `git ${args[0]} failed: ${reason}`);
+  }
+  return (result.stdout ?? '').trim();
 }
 
 /**
@@ -185,7 +241,10 @@ function isRegisteredWorktree(gitDir: string, location: string): boolean {
  * temporarily unavailable.
  */
 function removeBranchWorktree(gitDir: string, location: string): void {
-  if (isRegisteredWorktree(gitDir, location)) gitInDir(gitDir, ['worktree', 'remove', '--force', location]);
+  const registered = isRegisteredWorktree(gitDir, location);
+  // Git refuses to remove a checkout whose `.git` is gone, even with --force: the directory goes first, then its registration.
+  if (!existsSync(join(location, '.git'))) rmSync(location, { recursive: true, force: true });
+  if (registered) gitInDir(gitDir, ['worktree', 'remove', '--force', location]);
   rmSync(location, { recursive: true, force: true });
 }
 
@@ -506,16 +565,188 @@ function assertRemovableBranchLocation(
   if (!isOwnWorktree(gitDir, realLocation)) throw unsafe('which belongs to another repository');
 }
 
+function descendantWorktrees(gitDir: string, parent: string): string[] {
+  const live: string[] = [];
+  // Records are separated by a blank line. A record git marks prunable whose directory is gone is no live worktree.
+  for (const record of gitInDir(gitDir, ['worktree', 'list', '--porcelain']).split('\n\n')) {
+    const lines = record.split('\n');
+    const line = lines.find((entry) => entry.startsWith('worktree '));
+    if (!line) continue;
+    const path = line.slice('worktree '.length);
+    if (lines.some((entry) => entry.startsWith('prunable')) && !existsSync(path)) continue;
+    if (isInsideResolved(parent, path)) live.push(path);
+  }
+  return live;
+}
+
+/** Whether the checkouts' registries share their directory with other checkouts: OMC_STATE_DIR or a workspace marker decides. */
+function hasSharedStateRoot(location: string): boolean {
+  return Boolean(process.env.OMC_STATE_DIR) || findWorkspaceRoot(location) !== null;
+}
+
+/** Whether the registry file at `path` may hold snapshots. A missing file holds none; an unreadable or unparsable one may. */
+function holdsSnapshots(path: string): boolean {
+  let text: string;
+  try {
+    text = readRegularFile(path);
+  } catch (error) {
+    // A registry that is not a regular file (a FIFO, a directory) or cannot be read may hold a snapshot.
+    return (error as { code?: unknown }).code !== 'ENOENT';
+  }
+  try {
+    const registry = JSON.parse(text) as { snapshots?: Record<string, unknown> };
+    return !registry.snapshots || Object.keys(registry.snapshots).length > 0;
+  } catch {
+    // An unparsable registry may hold a snapshot, so treat it as occupied.
+    return true;
+  }
+}
+
+/** The registry files and module stores that still hold snapshots under a branch, as full paths. */
+interface HeldSnapshots {
+  registries: string[];
+  stores: string[];
+}
+
+/**
+ * What still holds snapshots under a branch: deleting the branch would strand their refs. Without a shared state root a
+ * checkout's provider writes its registry under the branch's own `.omc/state/sandbox`, which is read whole, so git is not
+ * asked about the checkouts. A checkout with its own workspace marker writes under its own `.omc` instead, so the
+ * registries of the checkouts that still have a `.git` are also asked for by path. A checkout without `.git` is skipped:
+ * git would answer for the enclosing repository. A shared state root holds the registries of other checkouts too, and a
+ * registry records no root path to match them by, so there the registries are asked for by the checkouts' paths, and the
+ * module stores under the branch's git directory are scanned as well: a deinitialized checkout has no path left to ask,
+ * and its module store keeps the retention refs of the snapshots it took.
+ */
+function heldSnapshots(commonDir: string, location: string): HeldSnapshots {
+  const held: HeldSnapshots = { registries: [], stores: [] };
+  if (!existsSync(location)) return held;
+  const candidates = new Set<string>();
+  if (hasSharedStateRoot(location)) {
+    for (const checkout of branchCheckouts(location)) candidates.add(registryPathFor(checkout));
+    const gitDir = branchGitDir(commonDir, location);
+    if (gitDir !== undefined) {
+      for (const store of moduleStoresUnder(join(gitDir, 'modules'))) {
+        if (holdsRetentionRefs(gitDir, store)) held.stores.push(store);
+      }
+    }
+  } else {
+    const dir = join(location, OmcPaths.STATE, 'sandbox');
+    for (const name of registryNames(dir)) candidates.add(join(dir, name));
+    for (const checkout of branchCheckouts(location)) {
+      if (existsSync(join(checkout, '.git'))) candidates.add(registryPathFor(checkout));
+    }
+  }
+  held.registries = [...candidates].filter((path) => holdsSnapshots(path));
+  return held;
+}
+
+/** The names of the registry files in `dir`; a missing directory holds none. */
+function registryNames(dir: string): string[] {
+  let names: string[];
+  try {
+    names = readdirSync(dir);
+  } catch (error) {
+    if ((error as { code?: unknown }).code === 'ENOENT') return [];
+    throw new SandboxError('registry_invalid', `cannot read ${dir}: ${(error as Error).message}`);
+  }
+  return names.filter((name) => /^registry-.+\.json$/.test(name));
+}
+
+/** The git directory of a branch's checkout, whose `modules/` holds the stores of its submodules, or undefined when none names it. */
+function branchGitDir(commonDir: string, location: string): string | undefined {
+  if (existsSync(join(location, '.git'))) return moduleStore(location);
+  // Without a `.git`, `rev-parse` would name the enclosing repository: the admin directory is matched by the `gitdir` file.
+  const admins = join(commonDir, 'worktrees');
+  if (!existsSync(admins)) return undefined;
+  const checkout = realpathSync(location);
+  for (const name of readdirSync(admins)) {
+    const admin = join(admins, name);
+    try {
+      if (realpathSync(dirname(readRegularFile(join(admin, 'gitdir')).trim())) === checkout) return admin;
+    } catch {
+      // An admin directory without a readable `gitdir` file names no checkout.
+    }
+  }
+  return undefined;
+}
+
+/** The module stores below `modulesDir`, nested ones included; a submodule name with slashes nests its store in directories. */
+function moduleStoresUnder(modulesDir: string): string[] {
+  if (!existsSync(modulesDir)) return [];
+  const stores: string[] = [];
+  for (const entry of readdirSync(modulesDir, { withFileTypes: true })) {
+    if (!entry.isDirectory()) continue;
+    const path = join(modulesDir, entry.name);
+    if (existsSync(join(path, 'HEAD')) && existsSync(join(path, 'objects'))) {
+      stores.push(path, ...moduleStoresUnder(join(path, 'modules')));
+    } else {
+      stores.push(...moduleStoresUnder(path));
+    }
+  }
+  return stores;
+}
+
+/** Whether a module store holds a retention ref of a snapshot or a module pin, under either prefix. */
+function holdsRetentionRefs(gitDir: string, store: string): boolean {
+  const refs = git(gitDir, [
+    '--git-dir',
+    store,
+    '--work-tree',
+    store,
+    'for-each-ref',
+    '--count=1',
+    '--format=%(refname)',
+    'refs/omc/sandbox',
+    'refs/omc/sandboxes',
+  ]);
+  return refs !== '';
+}
+
+/** The held snapshots' locations for the refusal: the registries' directories in full, and the module stores. */
+function describeHeld(held: HeldSnapshots): string {
+  const parts: string[] = [];
+  const dirs = [...new Set(held.registries.map((path) => dirname(path)))];
+  if (dirs.length > 0) parts.push(`registries in ${dirs.join(', ')}`);
+  if (held.stores.length > 0) parts.push(`module stores ${held.stores.join(', ')}`);
+  return parts.join('; ');
+}
+
+/**
+ * The toplevel of the branch root and of each submodule checked out in it, nested ones included. A directory without its
+ * own `.git` is no repository: git would answer for the enclosing one, so it is read by its own path and its submodules
+ * are not asked about. An interrupted removal leaves such a directory behind.
+ */
+function branchCheckouts(location: string): string[] {
+  if (!existsSync(join(location, '.git'))) return [canonicalPath(location)];
+  const checkouts = [repoToplevel(location)];
+  for (const path of checkedOutSubmodules(location)) checkouts.push(...branchCheckouts(join(location, path)));
+  return checkouts;
+}
+
+/**
+ * The paths of the gitlinks in a checkout's index that are checked out. The index lists them whether or not `.gitmodules`
+ * declares them, and `git submodule status` would miss the undeclared ones and any path it cannot parse. A deinitialized
+ * submodule has no `.git` left, so it is skipped.
+ */
+function checkedOutSubmodules(location: string): string[] {
+  return git(location, ['ls-files', '-s', '-z'])
+    .split('\0')
+    .filter((entry) => entry.startsWith('160000 '))
+    .map((entry) => entry.slice(entry.indexOf('\t') + 1))
+    .filter((path) => existsSync(join(location, path, '.git')));
+}
+
 export function createLocalWorktreeProvider(cwd: string, options: LocalWorktreeOptions = {}): SandboxProvider {
-  const timeoutMs = options.gitTimeoutMs ?? GIT_TIMEOUT_MS;
-  const root = repoToplevel(cwd);
+  const gitTimeoutMs = options.gitTimeoutMs ?? GIT_TIMEOUT_MS;
+  const root = withGitTimeout(gitTimeoutMs, () => repoToplevel(cwd));
   const registryKey = registryKeyFor(root);
   const registryPath = registryPathFor(root);
   const refPrefix = retentionRefPrefix(registryKey);
   const modulePrefix = moduleRefPrefix(registryKey);
   const sandboxesRoot = resolveOmcPath('sandboxes', root);
-  const repoGitDir = moduleStore(root);
-  const gitCommonDir = commonGitDir(root);
+  const repoGitDir = withGitTimeout(gitTimeoutMs, () => moduleStore(root));
+  const gitCommonDir = withGitTimeout(gitTimeoutMs, () => commonGitDir(root));
   // The sandbox's own files must not enter a snapshot, or a fork would restore them into the branch. A path below a
   // symlinked state directory is excluded at the symlink, which git accepts and a path below it would not.
   const ownPaths = [
@@ -531,7 +762,6 @@ export function createLocalWorktreeProvider(cwd: string, options: LocalWorktreeO
   /** Runs one read-modify-write of the registry under its lock, so concurrent sandbox commands do not lose updates. */
   const update = <T>(mutate: (registry: SandboxRegistry) => T): T =>
     withFileLockSync(lockPathFor(registryPath), () => mutate(load()), { timeoutMs: REGISTRY_LOCK_TIMEOUT_MS });
-  const runGit = (args: readonly string[]): string => git(root, args, { timeoutMs });
 
   return {
     id: 'local_worktree',
@@ -542,14 +772,18 @@ export function createLocalWorktreeProvider(cwd: string, options: LocalWorktreeO
       // The checkpoint and the registry entry that holds it are made under the registry lock. An unchanged tree gives
       // the same shadow commit, so a release that ran between the two could delete that very ref, and the update would
       // then register a snapshot whose commit no longer exists.
-      return update((registry) => {
-        const shortId = createCheckpoint(root, `sandbox:${handle.sandbox_id}`, { exclude: ownPaths, refPrefix });
-        const nativeRef = runGit(['rev-parse', '--verify', `${shortId}^{commit}`]);
+      return withGitTimeout(gitTimeoutMs, () => update((registry) => {
+        const shortId = createCheckpoint(root, `sandbox:${handle.sandbox_id}`, {
+          exclude: ownPaths,
+          refPrefix,
+          gitTimeoutMs,
+        });
+        const nativeRef = git(root, ['rev-parse', '--verify', `${shortId}^{commit}`]);
         // An unchanged tree gives the same shadow commit, so the record may already exist with its branch holders.
         const existing = registry.snapshots[nativeRef];
         let modulePins: ModulePin[] = [];
         try {
-          const tree = runGit(['rev-parse', `${nativeRef}^{tree}`]);
+          const tree = git(root, ['rev-parse', `${nativeRef}^{tree}`]);
           // A fork restores only the committed gitlink of a submodule, so a snapshot of a module with local changes
           // would report a filesystem it never captured.
           const dirty = dirtySubmodules(root, tree);
@@ -609,11 +843,11 @@ export function createLocalWorktreeProvider(cwd: string, options: LocalWorktreeO
           }
           throw error;
         }
-      });
+      }));
     },
 
     fork(snapshotId: string): SandboxBranchHandle {
-      return update((registry) => {
+      return withGitTimeout(gitTimeoutMs, () => update((registry) => {
         const found = findSnapshot(registry, snapshotId);
         if (!found) throw new SandboxError('snapshot_not_found', `unknown snapshot "${snapshotId}"`);
 
@@ -627,7 +861,7 @@ export function createLocalWorktreeProvider(cwd: string, options: LocalWorktreeO
           // The branch must hold every file the snapshot captured, so the parent's sparse patterns are not applied to
           // it: a file outside the parent's cone, materialized and edited, is in the snapshot tree but would be left
           // out of a sparse checkout here.
-          runGit(['-c', 'core.sparseCheckout=false', 'worktree', 'add', '--detach', location, found.ref]);
+          git(root, ['-c', 'core.sparseCheckout=false', 'worktree', 'add', '--detach', location, found.ref]);
           materializeSubmodules(root, location, moduleStore(root));
           found.record.holders.push(branchHolder(branchIsolationId));
           registry.branches[branchIsolationId] = {
@@ -657,11 +891,11 @@ export function createLocalWorktreeProvider(cwd: string, options: LocalWorktreeO
           egress_policy_id: null,
           achieved_fidelity: achieved,
         };
-      });
+      }));
     },
 
     destroy(branchIsolationId: string): boolean {
-      return update((registry) => {
+      return withGitTimeout(gitTimeoutMs, () => update((registry) => {
         // hasOwn: an id such as `__proto__` must not resolve to an inherited property.
         const branch = Object.hasOwn(registry.branches, branchIsolationId) ? registry.branches[branchIsolationId] : undefined;
         if (!branch) {
@@ -673,6 +907,20 @@ export function createLocalWorktreeProvider(cwd: string, options: LocalWorktreeO
         // The location comes from the registry file: never remove a path outside the sandboxes directory, and never
         // follow a symlink out of it.
         assertRemovableBranchLocation(gitCommonDir, sandboxesRoot, branchIsolationId, branch.location);
+        const descendants = descendantWorktrees(gitCommonDir, branch.location);
+        if (descendants.length > 0) {
+          throw new SandboxError(
+            'branch_has_descendants',
+            `branch ${branchIsolationId} contains live worktrees: ${descendants.join(', ')}; destroy them first`,
+          );
+        }
+        const held = heldSnapshots(gitCommonDir, branch.location);
+        if (held.registries.length + held.stores.length > 0) {
+          throw new SandboxError(
+            'branch_has_snapshots',
+            `branch ${branchIsolationId} contains snapshots still held (${describeHeld(held)}); restore their checkouts before release (git submodule update --init in the branch, or git worktree repair where a .git is gone), then release them`,
+          );
+        }
         removeBranchWorktree(gitCommonDir, branch.location);
         delete registry.branches[branchIsolationId];
         const gone = dropHolder(registry, branch.snapshot_ref, branchHolder(branchIsolationId));
@@ -685,11 +933,11 @@ export function createLocalWorktreeProvider(cwd: string, options: LocalWorktreeO
         const pinsChanged = flushPendingModulePinRemovals(repoGitDir, modulePrefix, registry);
         if (flushPendingRefRemovals(gitCommonDir, registry, refPrefix) || pinsChanged) save(registry);
         return true;
-      });
+      }));
     },
 
     release(snapshotId: string): boolean {
-      return update((registry) => {
+      return withGitTimeout(gitTimeoutMs, () => update((registry) => {
         const found = findSnapshot(registry, snapshotId);
         const released = found?.record.holders.includes(PARENT_HOLDER) ?? false;
         const gone = released && found ? dropHolder(registry, found.ref, PARENT_HOLDER) : undefined;
@@ -701,7 +949,7 @@ export function createLocalWorktreeProvider(cwd: string, options: LocalWorktreeO
         const pinsChanged = flushPendingModulePinRemovals(repoGitDir, modulePrefix, registry);
         if (flushPendingRefRemovals(gitCommonDir, registry, refPrefix) || pinsChanged) save(registry);
         return released;
-      });
+      }));
     },
 
     list(): SandboxListing {
