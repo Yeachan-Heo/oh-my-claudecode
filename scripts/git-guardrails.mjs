@@ -1532,6 +1532,8 @@ function destructiveCommandLabel(command, cwd) {
     // reads a here-document body line as a command, and a body is data, not an assignment.
     const parsed = tokenizeBash(command);
     const assigned = assignedValues(parsedSubcommands(command, parsed.tokens, parsed.heredocs));
+    // A config write counts wherever the splitter finds it, a here-document body included: git config writes the file that the later git commands read.
+    if (writesConfigSource(commands)) assigned.set(CONFIG_WRITTEN, ['']);
     // A cd or pushd before the destructive command moves the directory of the commands after it. Parentheses and pipes run a command in a
     // subshell, which this reading does not follow: a cd in such a text makes the directory uncertain.
     const grouped = /[()|]/.test(command);
