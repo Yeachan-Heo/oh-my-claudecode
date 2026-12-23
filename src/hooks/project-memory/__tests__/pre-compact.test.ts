@@ -127,6 +127,29 @@ describe("Project Memory PreCompact Handler", () => {
     expect(result.systemMessage).toContain("[Recent Learnings]");
   });
 
+  it("should not inject when the only directive has expired", async () => {
+    mockedFindProjectRoot.mockReturnValue("/test");
+    mockedLoadProjectMemory.mockResolvedValue(
+      createBaseMemory({
+        userDirectives: [
+          {
+            timestamp: Date.now() - 60_000,
+            directive: "Old rule",
+            context: "",
+            source: "explicit",
+            priority: "high",
+            expiresAt: Date.now() - 1,
+          },
+        ],
+      }),
+    );
+
+    const result = await processPreCompact(baseInput);
+
+    expect(result.continue).toBe(true);
+    expect(result.systemMessage).toBeUndefined();
+  });
+
   it("should not inject when memory has no critical info", async () => {
     mockedFindProjectRoot.mockReturnValue("/test");
     mockedLoadProjectMemory.mockResolvedValue(createBaseMemory());
