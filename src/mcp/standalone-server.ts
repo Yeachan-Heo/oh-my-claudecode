@@ -21,16 +21,17 @@ import { cleanupOwnedBridgeSessions } from '../tools/python-repl/bridge-manager.
 import { terminateActiveGhProcesses } from '../lib/gh-process.js';
 import { stopAllResearchRunners } from '../lib/research-runner.js';
 import { allTools, buildAllTools, buildListToolsResponse, builtinToolNames, getEnabledTools, type ToolDef } from './tool-registry.js';
-import { disconnectAll as disconnectAllLsp } from '../tools/lsp/index.js';
+import { closeLspOnShutdown } from '../tools/lsp/shutdown.js';
 import { optInInstructions } from '../tools/opt-in-tools.js';
 import { killActiveCodegraphChildren } from '../tools/codegraph-tools.js';
-import { configureCustomTools, notifyCustomToolsChanged, reloadCustomTools } from '../tools/custom/state.js';
 import { closeAllExtServers, configureExtManager, isExtManagerEnabled } from './ext-manager.js';
 import { isToolGroupEnabled, parseEnabledGroups } from '../../scripts/lib/tool-groups.mjs';
 import { installCrashHandlers } from '../../scripts/lib/crash-log.cjs';
 import { TOOL_CATEGORIES } from '../constants/index.js';
 import { onSshHostsChanged, watchSshHostFiles } from '../lib/ssh-hosts.js';
 import { terminateActiveSshProcesses } from '../tools/ssh-tools.js';
+import { configureCustomTools, notifyCustomToolsChanged, reloadCustomTools } from '../tools/custom/state.js';
+import { killActiveCustomCommands } from '../tools/custom/command-tool.js';
 
 hardenWindowsExeSearch();
 installCrashHandlers('mcp');
@@ -78,6 +79,8 @@ const server = new Server(
 
 // The built-in tools, and the custom tools once main() has loaded them.
 let serverTools: ToolDef[] = allTools;
+// The start-up load of the custom tools, started once the host has initialized the session.
+let customToolsStartup: Promise<void> | undefined;
 
 // List available tools — delegates to tool-registry so tests exercise the same path.
 server.setRequestHandler(ListToolsRequestSchema, async () => buildListToolsResponse(undefined, serverTools));
@@ -97,8 +100,13 @@ const setStandaloneCallToolRequestHandler =
 
 setStandaloneCallToolRequestHandler(CallToolRequestSchema, async (request) => {
   const { name, arguments: args } = request.params;
-
-  const tool = getStandaloneTools().find(t => t.name === name);
+  // Built-in tools answer at once. A name that is not loaded yet may be a custom tool still in the start-up load, so only then
+  // wait for that load and look again.
+  let tool = getStandaloneTools().find(t => t.name === name);
+  if (!tool && customToolsStartup) {
+    await customToolsStartup;
+    tool = getStandaloneTools().find(t => t.name === name);
+  }
   if (!tool) {
     return {
       content: [{ type: 'text', text: `Unknown tool: ${name}` }],
@@ -129,6 +137,7 @@ async function gracefulShutdown(signal: string): Promise<void> {
   terminateActiveGhProcesses();
   // Hard deadline: exit even if cleanup hangs (e.g. unresponsive LSP server)
   const forceExitTimer = setTimeout(() => {
+    killActiveCustomCommands();
     killActiveCodegraphChildren();
     terminateActiveGhProcesses();
     process.exit(1);
@@ -140,6 +149,7 @@ async function gracefulShutdown(signal: string): Promise<void> {
   // Before the first await: the Python bridge cleanup can use the whole force-exit budget, and a CodeGraph query
   // left behind then has lost its deadline with this process.
   try {
+    killActiveCustomCommands();
     killActiveCodegraphChildren();
   } catch {
     // Best-effort — do not block exit
@@ -165,7 +175,7 @@ async function gracefulShutdown(signal: string): Promise<void> {
     // Best-effort — do not block exit
   }
   try {
-    await disconnectAllLsp();
+    await closeLspOnShutdown();
   } catch {
     // Best-effort — do not block exit
   }
@@ -211,7 +221,7 @@ async function main() {
     // The custom tools load once the host has initialized the session, so a slow or broken custom file cannot hold up the
     // handshake or the built-in tools. The load ends with the same notification as a reload.
     server.oninitialized = () => {
-      void loadCustomToolsAtStart();
+      customToolsStartup = loadCustomToolsAtStart();
     };
   }
   if (extManagerEnabled) {

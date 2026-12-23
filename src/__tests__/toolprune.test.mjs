@@ -30,6 +30,7 @@ import {
 import { resolveOmcStateRoot } from '../../scripts/lib/state-root.mjs';
 import { buildAllTools } from '../mcp/tool-registry.js';
 
+const LSP_CODE_ACTIONS = `${TOOLPRUNE_MCP_PREFIX}lsp_code_actions`;
 const LSP_RENAME = `${TOOLPRUNE_MCP_PREFIX}lsp_rename`;
 const NOW = 1_800_000_000;
 
@@ -115,11 +116,11 @@ describe('candidates', () => {
 describe('proposeTools', () => {
   it('proposes the candidates unused in the last five sessions of the project that have at least twenty calls each', () => {
     const project = '/work/p';
-    const counts = usageExcept(['NotebookEdit', LSP_RENAME]);
+    const counts = usageExcept(['NotebookEdit', LSP_CODE_ACTIONS]);
     const stats = statsOf(
       [1, 2, 3, 4, 5, 6].map((n) => session(project, { ...counts, Read: 30 }, n * 100)),
     );
-    expect(proposeTools(stats, project, { sessions: 5, minCalls: 20 })).toEqual(['NotebookEdit', LSP_RENAME]);
+    expect(proposeTools(stats, project, { sessions: 5, minCalls: 20 })).toEqual(['NotebookEdit', LSP_CODE_ACTIONS]);
   });
 
   it('proposes nothing with four qualifying sessions', () => {
@@ -165,10 +166,10 @@ describe('proposeTools', () => {
 
   it('counts a call made under the mcp__t__ name as a use of the plugin name', () => {
     const project = '/work/p';
-    const counts = { Read: 30, mcp__t__lsp_rename: 1 };
+    const counts = { Read: 30, mcp__t__lsp_code_actions: 1 };
     const stats = statsOf([1, 2, 3, 4, 5].map((n) => session(project, counts, n * 100)));
     const proposal = proposeTools(stats, project, { sessions: 5, minCalls: 20 });
-    expect(proposal).not.toContain(LSP_RENAME);
+    expect(proposal).not.toContain(LSP_CODE_ACTIONS);
     expect(proposal).toContain('NotebookEdit');
   });
 });
@@ -178,6 +179,12 @@ it('never proposes python_repl or lsp_goto_definition, which the scientist and c
   expect(TOOLPRUNE_CANDIDATES).not.toContain(python);
   expect(TOOLPRUNE_CANDIDATES).not.toContain(`${TOOLPRUNE_MCP_PREFIX}lsp_goto_definition`);
   expect(TOOLPRUNE_NEVER_PRUNED).toContain(python);
+});
+
+it('never proposes lsp_rename, which the refactor skill previews with', () => {
+  const rename = `${TOOLPRUNE_MCP_PREFIX}lsp_rename`;
+  expect(TOOLPRUNE_CANDIDATES).not.toContain(rename);
+  expect(TOOLPRUNE_NEVER_PRUNED).toContain(rename);
 });
 
 function filesUnder(dir) {
@@ -207,7 +214,7 @@ describe('applyToolPruneAtSessionStart', () => {
   const APPLY = { OMC_TOOLPRUNE: 'apply' };
   // Six sessions of the repository, all more than an hour old, that use every candidate except the two named ones.
   const quietStats = (repo) =>
-    statsOf([1, 2, 3, 4, 5, 6].map((n) => session(repo, usageExcept(['NotebookEdit', LSP_RENAME]), n * 100 + 3600)));
+    statsOf([1, 2, 3, 4, 5, 6].map((n) => session(repo, usageExcept(['NotebookEdit', LSP_CODE_ACTIONS]), n * 100 + 3600)));
 
   it('writes nothing and returns nothing unless the mode is apply', () => {
     withTempDir((repo) => {
@@ -229,7 +236,7 @@ describe('applyToolPruneAtSessionStart', () => {
       expect(notice).toContain('unsetting OMC_TOOLPRUNE');
       expect(notice.length).toBeLessThan(200);
       const settings = JSON.parse(readFileSync(join(repo, '.claude', 'settings.local.json'), 'utf8'));
-      expect(settings.permissions.deny).toEqual(['NotebookEdit', LSP_RENAME]);
+      expect(settings.permissions.deny).toEqual(['NotebookEdit', LSP_CODE_ACTIONS]);
       // The same proposal again changes nothing and returns nothing.
       expect(applyToolPruneAtSessionStart(repo, { env: APPLY, statsFile, nowSec: NOW })).toBeNull();
     });
@@ -251,7 +258,7 @@ describe('applyToolPruneAtSessionStart', () => {
       const sub = join(repo, 'src');
       const statsFile = join(repo, 'stats.json');
       // The quiet sessions were recorded under the subdirectory; the live one under the project root.
-      const stats = statsOf([1, 2, 3, 4, 5, 6].map((n) => session(sub, usageExcept(['NotebookEdit', LSP_RENAME]), n * 100 + 3600)));
+      const stats = statsOf([1, 2, 3, 4, 5, 6].map((n) => session(sub, usageExcept(['NotebookEdit', LSP_CODE_ACTIONS]), n * 100 + 3600)));
       stats.sessions.live = session(repo, { Read: 1 }, 600);
       writeFileSync(statsFile, JSON.stringify(stats));
       expect(applyToolPruneAtSessionStart(sub, { env: { ...APPLY, CLAUDE_PROJECT_DIR: repo }, statsFile, nowSec: NOW })).toBeNull();
@@ -313,15 +320,15 @@ describe('the ownership record location', () => {
       mkdirSync(one);
       mkdirSync(two);
       expect(applyTools(one, ['NotebookEdit']).ok).toBe(true);
-      expect(applyTools(two, [LSP_RENAME]).ok).toBe(true);
+      expect(applyTools(two, [LSP_CODE_ACTIONS]).ok).toBe(true);
       expect(dirname(toolPruneRecordPath(one))).toBe(join(one, '.omc', 'state', 'toolprune'));
       expect(existsSync(toolPruneRecordPath(one))).toBe(true);
       expect(existsSync(toolPruneRecordPath(two))).toBe(true);
 
       expect(restoreTools(one)).toMatchObject({ ok: true, removed: ['NotebookEdit'] });
       const twoSettings = JSON.parse(readFileSync(join(two, '.claude', 'settings.local.json'), 'utf8'));
-      expect(twoSettings.permissions.deny).toEqual([LSP_RENAME]);
-      expect(restoreTools(two)).toMatchObject({ ok: true, removed: [LSP_RENAME] });
+      expect(twoSettings.permissions.deny).toEqual([LSP_CODE_ACTIONS]);
+      expect(restoreTools(two)).toMatchObject({ ok: true, removed: [LSP_CODE_ACTIONS] });
     }));
   });
 
@@ -349,12 +356,12 @@ describe('one record per project under a shared anchored root', () => {
     mkdirSync(join(two, '.claude'), { recursive: true });
     writeFileSync(join(two, '.claude', 'settings.local.json'), JSON.stringify({ permissions: { deny: ['NotebookEdit'] } }));
     expect(applyTools(one, ['NotebookEdit'])).toMatchObject({ ok: true, added: ['NotebookEdit'] });
-    expect(applyTools(two, [LSP_RENAME])).toMatchObject({ ok: true, added: [LSP_RENAME] });
+    expect(applyTools(two, [LSP_CODE_ACTIONS])).toMatchObject({ ok: true, added: [LSP_CODE_ACTIONS] });
     // Both records sit under the anchored root, in two files: one per project.
     expect(dirname(toolPruneRecordPath(one))).toBe(join(await resolveOmcStateRoot(one), 'state', 'toolprune'));
     expect(toolPruneRecordPath(two)).not.toBe(toolPruneRecordPath(one));
 
-    expect(restoreTools(two)).toMatchObject({ ok: true, removed: [LSP_RENAME] });
+    expect(restoreTools(two)).toMatchObject({ ok: true, removed: [LSP_CODE_ACTIONS] });
     expect(JSON.parse(readFileSync(join(two, '.claude', 'settings.local.json'), 'utf8')).permissions.deny).toEqual(['NotebookEdit']);
     expect(restoreTools(one)).toMatchObject({ ok: true, removed: ['NotebookEdit'] });
     expect(JSON.parse(readFileSync(join(one, '.claude', 'settings.local.json'), 'utf8')).permissions.deny).toEqual([]);
@@ -399,8 +406,28 @@ describe('one record per project under a shared anchored root', () => {
     }));
   });
 });
+import { chmodSync } from 'node:fs';
 
 describe('applyTools and restoreTools', () => {
+  it.skipIf(process.getuid?.() === 0)('puts the ownership file back when the settings cannot be written', () => {
+    withTempDir((repo) => {
+      mkdirSync(join(repo, '.claude'), { recursive: true });
+      const settingsPath = join(repo, '.claude', 'settings.local.json');
+      writeFileSync(settingsPath, '{"model":"opus"}\n');
+      chmodSync(join(repo, '.claude'), 0o555);
+      try {
+        expect(applyTools(repo, ['WebSearch']).ok).toBe(false);
+      } finally {
+        chmodSync(join(repo, '.claude'), 0o755);
+      }
+      writeFileSync(settingsPath, JSON.stringify({ model: 'opus', permissions: { deny: ['WebSearch'] } }));
+
+      restoreTools(repo);
+
+      expect(JSON.parse(readFileSync(settingsPath, 'utf8')).permissions.deny).toEqual(['WebSearch']);
+    });
+  });
+
   it('adds the deny rules next to the user entries and restores only the rules it added', () => {
     withTempDir((repo) => {
       mkdirSync(join(repo, '.claude'), { recursive: true });
@@ -410,15 +437,15 @@ describe('applyTools and restoreTools', () => {
         JSON.stringify({ model: 'opus', permissions: { deny: ['Bash(rm -rf *)', 'WebFetch'] } }, null, 2),
       );
 
-      const applied = applyTools(repo, ['WebFetch', 'NotebookEdit', LSP_RENAME]);
-      expect(applied).toMatchObject({ ok: true, added: ['NotebookEdit', LSP_RENAME] });
+      const applied = applyTools(repo, ['WebFetch', 'NotebookEdit', LSP_CODE_ACTIONS]);
+      expect(applied).toMatchObject({ ok: true, added: ['NotebookEdit', LSP_CODE_ACTIONS] });
       const afterApply = JSON.parse(readFileSync(settingsPath, 'utf8'));
       expect(afterApply.model).toBe('opus');
-      expect(afterApply.permissions.deny).toEqual(['Bash(rm -rf *)', 'WebFetch', 'NotebookEdit', LSP_RENAME]);
+      expect(afterApply.permissions.deny).toEqual(['Bash(rm -rf *)', 'WebFetch', 'NotebookEdit', LSP_CODE_ACTIONS]);
       const state = JSON.parse(readFileSync(toolPruneRecordPath(repo), 'utf8'));
-      expect(state.tools).toEqual(['NotebookEdit', LSP_RENAME]);
+      expect(state.tools).toEqual(['NotebookEdit', LSP_CODE_ACTIONS]);
 
-      expect(restoreTools(repo)).toMatchObject({ ok: true, removed: ['NotebookEdit', LSP_RENAME] });
+      expect(restoreTools(repo)).toMatchObject({ ok: true, removed: ['NotebookEdit', LSP_CODE_ACTIONS] });
       const afterRestore = JSON.parse(readFileSync(settingsPath, 'utf8'));
       expect(afterRestore.permissions.deny).toEqual(['Bash(rm -rf *)', 'WebFetch']);
       expect(afterRestore.model).toBe('opus');
@@ -448,10 +475,124 @@ describe('applyTools and restoreTools', () => {
     });
   });
 
+  it('writes no deny rule when the ownership file cannot be written', () => {
+    withTempDir((repo) => {
+      // .omc/state is a file, so the ownership file has no directory to be written into.
+      mkdirSync(join(repo, '.omc'), { recursive: true });
+      writeFileSync(join(repo, '.omc', 'state'), 'not a directory');
+      expect(applyTools(repo, ['NotebookEdit']).ok).toBe(false);
+      expect(existsSync(join(repo, '.claude', 'settings.local.json'))).toBe(false);
+    });
+  });
+
   it('applies nothing when there is nothing new to add', () => {
     withTempDir((repo) => {
       expect(applyTools(repo, [])).toMatchObject({ ok: true, added: [] });
       expect(existsSync(join(repo, '.claude', 'settings.local.json'))).toBe(false);
+    });
+  });
+
+  function writeSettings(repo, deny) {
+    mkdirSync(join(repo, '.claude'), { recursive: true });
+    writeFileSync(join(repo, '.claude', 'settings.local.json'), JSON.stringify({ permissions: { deny } }));
+  }
+
+  function readDeny(repo) {
+    return JSON.parse(readFileSync(join(repo, '.claude', 'settings.local.json'), 'utf8')).permissions.deny;
+  }
+
+  // A file that an older version wrote inside the project. Later versions never read it, so it changes nothing.
+  const olderRecordPath = (repo) => join(repo, '.omc', 'state', 'toolprune.json');
+
+  function plantOlderRecord(repo, tools) {
+    mkdirSync(dirname(olderRecordPath(repo)), { recursive: true });
+    writeFileSync(olderRecordPath(repo), JSON.stringify({ schemaVersion: 1, tools }));
+  }
+
+  it('restore keeps a user rule with a candidate name although an older project file lists it', () => {
+    withTempDir((repo) => {
+      writeSettings(repo, ['WebFetch', 'NotebookEdit']);
+      plantOlderRecord(repo, ['NotebookEdit']);
+
+      expect(restoreTools(repo)).toEqual({ ok: true, removed: [], unrecorded: [], legacy: ['NotebookEdit'] });
+      expect(readDeny(repo)).toEqual(['WebFetch', 'NotebookEdit']);
+      expect(existsSync(olderRecordPath(repo))).toBe(true);
+    });
+  });
+
+  it('apply keeps a user rule with a candidate name although an older project file lists it', () => {
+    withTempDir((repo) => {
+      writeSettings(repo, ['WebFetch', 'NotebookEdit']);
+      plantOlderRecord(repo, ['NotebookEdit']);
+
+      expect(applyTools(repo, [])).toEqual({ ok: true, added: [] });
+      expect(applyTools(repo, [LSP_CODE_ACTIONS])).toEqual({ ok: true, added: [LSP_CODE_ACTIONS] });
+      expect(readDeny(repo)).toEqual(['WebFetch', 'NotebookEdit', LSP_CODE_ACTIONS]);
+      expect(JSON.parse(readFileSync(toolPruneRecordPath(repo), 'utf8')).tools).toEqual([LSP_CODE_ACTIONS]);
+      expect(existsSync(olderRecordPath(repo))).toBe(true);
+
+      expect(restoreTools(repo)).toEqual({ ok: true, removed: [LSP_CODE_ACTIONS], unrecorded: [], legacy: ['NotebookEdit'] });
+      expect(readDeny(repo)).toEqual(['WebFetch', 'NotebookEdit']);
+      expect(existsSync(olderRecordPath(repo))).toBe(true);
+    });
+  });
+
+  it('a broken older project file does not block restore of a valid record', () => {
+    withTempDir((repo) => {
+      writeSettings(repo, ['WebFetch']);
+      expect(applyTools(repo, ['NotebookEdit'])).toEqual({ ok: true, added: ['NotebookEdit'] });
+      mkdirSync(dirname(olderRecordPath(repo)), { recursive: true });
+      writeFileSync(olderRecordPath(repo), '{ "schemaVersion": 1, "tools": [ ');
+
+      expect(restoreTools(repo)).toEqual({ ok: true, removed: ['NotebookEdit'], unrecorded: [], legacy: [] });
+      expect(readDeny(repo)).toEqual(['WebFetch']);
+      expect(readFileSync(olderRecordPath(repo), 'utf8')).toBe('{ "schemaVersion": 1, "tools": [ ');
+    });
+  });
+
+  it('restore without a record names the rules an older project file lists that settings still deny, and removes none', () => {
+    withTempDir((repo) => {
+      writeSettings(repo, ['WebFetch', 'NotebookEdit', LSP_RENAME]);
+      plantOlderRecord(repo, ['NotebookEdit', LSP_RENAME]);
+
+      expect(restoreTools(repo)).toEqual({ ok: true, removed: [], unrecorded: [], legacy: ['NotebookEdit', LSP_RENAME] });
+      expect(readDeny(repo)).toEqual(['WebFetch', 'NotebookEdit', LSP_RENAME]);
+      expect(existsSync(olderRecordPath(repo))).toBe(true);
+    });
+  });
+
+  it('restore with a record removes only the rules the record names, and names the older file rules it does not name', () => {
+    withTempDir((repo) => {
+      writeSettings(repo, ['WebFetch']);
+      expect(applyTools(repo, [LSP_CODE_ACTIONS])).toEqual({ ok: true, added: [LSP_CODE_ACTIONS] });
+      writeSettings(repo, ['WebFetch', LSP_CODE_ACTIONS, 'NotebookEdit']);
+      plantOlderRecord(repo, [LSP_CODE_ACTIONS, 'NotebookEdit']);
+
+      expect(restoreTools(repo)).toEqual({ ok: true, removed: [LSP_CODE_ACTIONS], unrecorded: [], legacy: ['NotebookEdit'] });
+      expect(readDeny(repo)).toEqual(['WebFetch', 'NotebookEdit']);
+      expect(existsSync(olderRecordPath(repo))).toBe(true);
+    });
+  });
+
+  it('restore neither names nor removes a rule of an older project file that is not a known tool', () => {
+    withTempDir((repo) => {
+      writeSettings(repo, ['WebFetch', 'mcp__other__tool']);
+      plantOlderRecord(repo, ['WebFetch', 'mcp__other__tool', 'Read\u001b[31m']);
+      expect(restoreTools(repo)).toEqual({ ok: true, removed: [], unrecorded: [], legacy: [] });
+      expect(readDeny(repo)).toEqual(['WebFetch', 'mcp__other__tool']);
+
+      expect(applyTools(repo, ['NotebookEdit'])).toEqual({ ok: true, added: ['NotebookEdit'] });
+      plantOlderRecord(repo, ['WebFetch']);
+      expect(restoreTools(repo)).toEqual({ ok: true, removed: ['NotebookEdit'], unrecorded: [], legacy: [] });
+      expect(readDeny(repo)).toEqual(['WebFetch', 'mcp__other__tool']);
+    });
+  });
+
+  it('restore without any record names lsp_rename, which an older version offered as a candidate', () => {
+    withTempDir((repo) => {
+      writeSettings(repo, ['WebFetch', LSP_RENAME]);
+      expect(restoreTools(repo)).toEqual({ ok: true, removed: [], unrecorded: [LSP_RENAME], legacy: [] });
+      expect(readDeny(repo)).toEqual(['WebFetch', LSP_RENAME]);
     });
   });
 });
