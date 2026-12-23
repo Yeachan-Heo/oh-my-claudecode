@@ -127,6 +127,30 @@ describe('omc memory inbox', () => {
     expect(readInbox(project)).toEqual([]);
   });
 
+  it('accept as a note with the write guard on adds the note and removes the row', async () => {
+    process.env.OMC_MEMORY_GUARD = '1';
+    try {
+      expect(await memoryInboxAcceptCommand(CANDIDATE.id, { as: 'note', workingDirectory: project }, captureLogger().logger)).toBe(0);
+    } finally {
+      delete process.env.OMC_MEMORY_GUARD;
+    }
+    const memory = await loadProjectMemory(project);
+    expect(memory?.customNotes.map(note => note.content)).toEqual([CANDIDATE.text]);
+    expect(readInbox(project)).toEqual([]);
+  });
+
+  it('accept as a directive with the write guard on adds the directive and removes the row', async () => {
+    process.env.OMC_MEMORY_GUARD = '1';
+    try {
+      expect(await memoryInboxAcceptCommand(CANDIDATE.id, { as: 'directive', workingDirectory: project }, captureLogger().logger)).toBe(0);
+    } finally {
+      delete process.env.OMC_MEMORY_GUARD;
+    }
+    const memory = await loadProjectMemory(project);
+    expect(memory?.userDirectives.map(directive => directive.directive)).toEqual([CANDIDATE.text]);
+    expect(readInbox(project)).toEqual([]);
+  });
+
   it('reject removes the row and leaves project memory alone', async () => {
     const exitCode = await memoryInboxRejectCommand(CANDIDATE.id, { workingDirectory: project }, captureLogger().logger);
 
