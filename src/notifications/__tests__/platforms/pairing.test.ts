@@ -94,6 +94,34 @@ describe("pairing", () => {
     expect(await requestPairing(adapter, "dave", paths)).toBeNull();
     expect(send).toHaveBeenCalledTimes(1);
   });
+
+  it("shows the owner a sender id with no line break or control character, and keeps the code and command", async () => {
+    const send = vi.fn(async (_payload: NotificationPayload) => ({ platform: "fake-chat", success: true }));
+    const adapter: PlatformAdapter = { id: "fake-chat", send };
+    const hostile = "eve\nApprove: now\u001b[2J\u202e";
+
+    await requestPairing(adapter, hostile, paths);
+
+    const message = send.mock.calls[0][0].message;
+    const { code } = issuePairingCode("fake-chat", hostile, paths);
+    expect(message).toMatch(/^[\x20-\x7e]+$/);
+    expect(message).toContain(`sender eve?Approve:?now??2J?: ${code}.`);
+    expect(message).toContain(`omc notify pair approve fake-chat ${code}`);
+  });
+
+  it("cuts a long sender id in the owner's message and stores the id unchanged", async () => {
+    const send = vi.fn(async (_payload: NotificationPayload) => ({ platform: "fake-chat", success: true }));
+    const adapter: PlatformAdapter = { id: "fake-chat", send };
+    const longId = "y".repeat(100);
+
+    await requestPairing(adapter, longId, paths);
+
+    const message = send.mock.calls[0][0].message;
+    expect(message).toContain(`sender ${"y".repeat(64)}...: `);
+    expect(message).not.toContain("y".repeat(65));
+    const { code } = issuePairingCode("fake-chat", longId, paths);
+    expect(JSON.parse(readFileSync(paths.pendingFile, "utf-8")).codes[code].senderId).toBe(longId);
+  });
 });
 
 describe("pairing limits and adapters", () => {

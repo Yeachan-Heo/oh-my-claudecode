@@ -138,6 +138,18 @@ function dropPendingCode(paths: PairingPaths, code: string): void {
   writeSecureJson(paths.pendingFile, pending);
 }
 
+/** Longest sender id the owner sees; the stored and matched id is never shortened. */
+const SENDER_SHOWN_MAX = 64;
+
+/**
+ * The sender id as the owner reads it in a pairing message. The id is text from the platform, so characters outside
+ * the id alphabet (line breaks, control characters, spaces) become '?' and a long id is cut.
+ */
+function displaySenderId(senderId: string): string {
+  const shown = senderId.replace(/[^A-Za-z0-9._@:+-]/g, "?");
+  return shown.length > SENDER_SHOWN_MAX ? `${shown.slice(0, SENDER_SHOWN_MAX)}...` : shown;
+}
+
 /**
  * Send the pairing code for a sender that is not allowed. Only the first request for a sender is sent; repeats
  * return null so an unknown sender cannot flood the owner. A send that fails or throws drops the code, so the
@@ -156,7 +168,7 @@ export async function requestPairing(
     result = await adapter.send({
       event: "ask-user-question",
       sessionId: "pairing",
-      message: `Pairing code for ${adapter.id} sender ${senderId}: ${code}. Approve with: omc notify pair approve ${adapter.id} ${code}`,
+      message: `Pairing code for ${adapter.id} sender ${displaySenderId(senderId)}: ${code}. Approve with: omc notify pair approve ${adapter.id} ${code}`,
       timestamp: new Date().toISOString(),
     });
   } catch (error) {
