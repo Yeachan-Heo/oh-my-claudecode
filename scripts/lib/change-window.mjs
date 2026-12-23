@@ -262,9 +262,9 @@ function restoreLocalConfig(root, key, value) {
 
 // Restores a key that the window replaced, but only while the key still holds the window's value. A value set after the install
 // belongs to someone else: it is left in place and the user is told.
-function restoreWindowConfig(root, key, windowValue, previous) {
+function restoreWindowConfig(root, key, previous) {
   const current = localConfig(root, key);
-  if (current !== windowValue) {
+  if (!isWindowWiring(root, current, key === 'core.hooksPath' ? HOOKS_NAME : SSH_NAME)) {
     process.stderr.write(`change window: ${key} is ${current === null ? 'unset' : `"${current}"`}, not the window's value; left unchanged\n`);
     return false;
   }
@@ -272,16 +272,35 @@ function restoreWindowConfig(root, key, windowValue, previous) {
   return true;
 }
 
+// The git values that the window writes itself name its hooks directory or its SSH wrapper in the common directory. Such a value is
+// recognised by its end once resolved against the root: the same when the repository moved or was copied, when the path is missing,
+// and whatever its spelling (relative, trailing slash, shell quotes). The same rule decides install, adoption and uninstall.
+function isWindowWiring(root, value, name) {
+  if (value === null) return false;
+  const text = value.trim();
+  const unquoted = /^'(.*)'$/.exec(text) ?? /^"(.*)"$/.exec(text);
+  const path = unquoted ? unquoted[1].replaceAll("'\\''", "'") : text;
+  return resolve(root, path).replace(/\\/g, '/').endsWith(`/${WIRING_NAME}/${name}`);
+}
+
+// A saved value that names the window's own wiring is never kept as the previous one: the git default stands in for it.
+function repairLocator(root, locator) {
+  if (isWindowWiring(root, locator.previousHooksDir, HOOKS_NAME)) locator.previousHooksDir = join(commonDirOf(root), HOOKS_NAME);
+  if (isWindowWiring(root, locator.hooksPath, HOOKS_NAME)) locator.hooksPath = null;
+  if (isWindowWiring(root, locator.sshLocal, SSH_NAME)) locator.sshLocal = null;
+  if (isWindowWiring(root, locator.sshPrevious, SSH_NAME)) locator.sshPrevious = null;
+}
+
 // Reinstall and partial uninstall: a git value that the user set after the install is neither the window's value nor the saved
 // one. It becomes the saved value, so the window runs it and the last uninstall gives it back.
 function adoptUserWiring(root, locator) {
   const hooksPath = localConfig(root, 'core.hooksPath');
-  if (hooksPath !== hooksDirOf(root) && hooksPath !== locator.hooksPath) {
+  if (hooksPath !== hooksDirOf(root) && hooksPath !== locator.hooksPath && !isWindowWiring(root, hooksPath, HOOKS_NAME)) {
     locator.hooksPath = hooksPath;
     locator.previousHooksDir = previousHooksDirOf(root);
   }
   const sshCommand = localConfig(root, 'core.sshCommand');
-  if (sshCommand !== shellQuote(sshWrapperOf(root)) && sshCommand !== locator.sshLocal) {
+  if (sshCommand !== shellQuote(sshWrapperOf(root)) && sshCommand !== locator.sshLocal && !isWindowWiring(root, sshCommand, SSH_NAME)) {
     locator.sshLocal = sshCommand;
     const effective = gitOptional(root, ['config', '--get', 'core.sshCommand']);
     locator.sshPrevious = effective === null ? null : effective.replace(/\n$/, '');
@@ -406,6 +425,7 @@ export function installChangeWindow(root, config) {
   } else {
     adoptUserWiring(root, locator);
   }
+  repairLocator(root, locator);
   const template = readFileSync(scriptPath('change-window-hooks', WRAPPER_NAME), 'utf8');
   const entry = scriptPath(ENTRY_NAME);
   mkdirSync(dirname(configOf(root)), { recursive: true });
@@ -441,7 +461,7 @@ function syncSshWiring(root, locator, entry) {
     git(root, ['config', '--local', 'core.sshCommand', shellQuote(sshWrapperOf(root))]);
     locator.sshManaged = true;
   } else if (locator.sshManaged) {
-    restoreWindowConfig(root, 'core.sshCommand', shellQuote(sshWrapperOf(root)), locator.sshLocal);
+    restoreWindowConfig(root, 'core.sshCommand', locator.sshLocal);
     rmSync(sshWrapperOf(root), { force: true });
     locator.sshManaged = false;
   }
@@ -466,8 +486,8 @@ export function uninstallChangeWindow(root) {
     return { installed, remaining: [...locator.worktrees], left: [] };
   }
   const left = [];
-  if (!restoreWindowConfig(root, 'core.hooksPath', hooksDirOf(root), locator.hooksPath)) left.push('core.hooksPath');
-  if (locator.sshManaged && !restoreWindowConfig(root, 'core.sshCommand', shellQuote(sshWrapperOf(root)), locator.sshLocal)) {
+  if (!restoreWindowConfig(root, 'core.hooksPath', locator.hooksPath)) left.push('core.hooksPath');
+  if (locator.sshManaged && !restoreWindowConfig(root, 'core.sshCommand', locator.sshLocal)) {
     left.push('core.sshCommand');
   }
   rmSync(wiringDirOf(root), { recursive: true, force: true });
@@ -533,7 +553,13 @@ export function hookCommand(hook, args, platform = process.platform) {
 }
 
 /** Runs the hook that the window replaced, with the git arguments and standard input. Its exit code is returned. */
+// Set in the environment of a previous hook that a wrapper runs: the hook name and its directory. A wrapper that finds its own hook
+// and directory there was called by that hook, so it does not run the hook again and only checks the window.
+const RUNNING_PREVIOUS_ENV = 'OMC_CHANGE_WINDOW_RUNNING_PREVIOUS';
+
 function runPreviousHook(name, previousDir, args, input) {
+  const running = `${name}\n${previousDir}`;
+  if (process.env[RUNNING_PREVIOUS_ENV] === running) return 0;
   if (!existsSync(previousDir)) {
     process.stderr.write(`change window: the previous hooks directory ${previousDir} does not exist; its hooks do not run\n`);
     return 0;
@@ -541,9 +567,10 @@ function runPreviousHook(name, previousDir, args, input) {
   const hook = join(previousDir, name);
   if (!isExecutable(hook)) return 0;
   const { command, args: argv } = hookCommand(hook, args);
+  const env = { ...process.env, [RUNNING_PREVIOUS_ENV]: running };
   const result = input === undefined
-    ? spawnSync(command, argv, { stdio: 'inherit' })
-    : spawnSync(command, argv, { input, stdio: ['pipe', 'inherit', 'inherit'] });
+    ? spawnSync(command, argv, { stdio: 'inherit', env })
+    : spawnSync(command, argv, { input, stdio: ['pipe', 'inherit', 'inherit'], env });
   if (result.error) throw result.error;
   return result.status ?? 1;
 }
@@ -603,7 +630,7 @@ function commitLanded(root, entry) {
 }
 
 // A push is landed when the remote-tracking ref of each branch it sent holds the commit it sent. The target is the remote and the
-// remote ref of the pre-push line. A push that is not a fast forward lands only when that ref equals the sent commit. A push
+// remote ref of the pre-push line. A push that is not a fast forward lands when that ref holds the sent commit and not the replaced one. A push
 // without a known target (the SSH route, a tag) and a push with a deletion stay pending.
 function pushLanded(root, entry) {
   if (!entry.remote || entry.pushes.length === 0) return false;
@@ -611,7 +638,10 @@ function pushLanded(root, entry) {
     if (ZERO_OID.test(sha) || !ref.startsWith('refs/heads/')) return false;
     const tracking = `refs/remotes/${entry.remote}/${ref.slice('refs/heads/'.length)}`;
     if (!isFastForward(root, remoteSha, sha)) {
-      return gitOptional(root, ['rev-parse', '-q', '--verify', tracking])?.trim() === sha;
+      if (gitOptional(root, ['rev-parse', '-q', '--verify', tracking])?.trim() === sha) return true;
+      // A commit made above the sent one, before reconcile, moves the tracking ref past it: the push has still landed when the
+      // replaced sha is no longer on that ref.
+      return OBJECT_ID.test(remoteSha) && isAncestor(root, sha, tracking) && !isAncestor(root, remoteSha, tracking);
     }
     const holders = gitOptional(root, ['for-each-ref', '--contains', sha, '--format=%(refname)', tracking]);
     return holders !== null && holders.split('\n').includes(tracking);
@@ -622,7 +652,12 @@ function pushLanded(root, entry) {
 // remote sha is not a fast forward.
 function isFastForward(root, remoteSha, sha) {
   if (ZERO_OID.test(remoteSha)) return true;
-  return OBJECT_ID.test(remoteSha ?? '') && gitOptional(root, ['merge-base', '--is-ancestor', remoteSha, sha]) !== null;
+  return isAncestor(root, remoteSha, sha);
+}
+
+// True when `ancestor` is `descendant` or one of its ancestors. An object id that is not known is not an ancestor.
+function isAncestor(root, ancestor, descendant) {
+  return OBJECT_ID.test(ancestor ?? '') && gitOptional(root, ['merge-base', '--is-ancestor', ancestor, descendant]) !== null;
 }
 
 function changeLanded(root, entry) {
@@ -665,7 +700,7 @@ export function runSshRoute({ args }) {
   const now = changeWindowNow(root);
   if (!isBlocked(now, config)) return 0;
   // git sends the ref lines to the remote through this route, not to the hook, so the commits of the push are not known here.
-  return refuse(root, 'push', sshPushIdentity(), nextEligibleAt(now, config), now);
+  return refuse(root, 'push', sshPushIdentity(root), nextEligibleAt(now, config), now);
 }
 
 /**
@@ -757,8 +792,13 @@ function withoutCredentials(address) {
 }
 
 // The identity of a push on the SSH route. The route sees no commits, so each refusal is its own entry: the identity is unique.
-function sshPushIdentity() {
-  return { heads: [], branch: null, indexTree: null, diffSha256: digest(randomUUID()) };
+function sshPushIdentity(root) {
+  return {
+    heads: [],
+    branch: gitOptional(root, ['symbolic-ref', '-q', '--short', 'HEAD'])?.trim() ?? null,
+    indexTree: null,
+    diffSha256: digest(randomUUID()),
+  };
 }
 
 // The ref lines ("<local ref> <local sha> <remote ref> <remote sha>") of a push: the sha sent, the remote ref and the remote sha it
