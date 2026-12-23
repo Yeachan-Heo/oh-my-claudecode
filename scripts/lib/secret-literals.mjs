@@ -22,7 +22,7 @@ const SECRET_NAMED_IN_COMMAND = /\{\{omc-secret:([A-Z][A-Z0-9_]{1,63})\}\}|\bomc
 // only, and masked like an env value. Each such read is audited. When a value the command used cannot be read, the output of that
 // command is withheld whole: `withheld` is the notice that replaces it, and it names the item or the store and the reason, never a
 // value. Synchronous: the SubagentStop hook reads the literals on a path that cannot await.
-export function loadSecretLiterals(toolInput) {
+export function loadSecretLiterals(toolInput, budgetMs = OP_MASK_READ_BUDGET_MS) {
   const result = (literals, notice = '', withheld = '') => ({ literals, notice, withheld });
   if (!process.env.OMC_ENABLE_TOOLS) return result([]);
   const command = typeof toolInput?.command === 'string' ? toolInput.command : '';
@@ -34,7 +34,7 @@ export function loadSecretLiterals(toolInput) {
     const items = entries.filter((entry) => entry.source === 'op' && entry.policy !== 'deny' && named.includes(entry.name));
     const values = [];
     const unread = [];
-    const deadline = Date.now() + OP_MASK_READ_BUDGET_MS;
+    const deadline = Date.now() + budgetMs;
     for (const item of items) {
       const left = deadline - Date.now();
       if (left <= 0) {

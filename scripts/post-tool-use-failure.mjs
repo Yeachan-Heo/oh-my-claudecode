@@ -408,6 +408,9 @@ function exitAfterAgentPoolTimeout() {
   process.stdout.write('', () => process.exit(process.exitCode ?? 0));
 }
 
+// The 1Password reads of this hook: its timeout in hooks.json is 3 seconds, shorter than the one of PostToolUse.
+const OP_MASK_READ_BUDGET_MS = 1_500;
+
 async function main() {
   // Skip guard: honor DISABLE_OMC and OMC_SKIP_HOOKS (see issues #838, #3253).
   // Token `post-tool-use-failure` is preferred; `post-tool-use` is accepted for
@@ -432,7 +435,7 @@ async function main() {
     // The stored secret literals (secret-mask.mjs, the same as the PostToolUse hook). A sink that writes or sends call text gets
     // maskedData; a sink that only matches a path, a command or the error reads data. When a value the command used cannot be read,
     // data carries the notice in place of its output and error, so no sink receives them.
-    const { literals: secretLiterals, notice: secretNotice, withheld: secretWithheld } = loadSecretLiterals(parsed.tool_input || parsed.toolInput);
+    const { literals: secretLiterals, notice: secretNotice, withheld: secretWithheld } = loadSecretLiterals(parsed.tool_input || parsed.toolInput, OP_MASK_READ_BUDGET_MS);
     const data = secretWithheld ? withheldCallData(parsed, secretWithheld) : parsed;
     const maskedData = maskedCallData(data, secretLiterals);
 
