@@ -155,6 +155,8 @@ vi.mock('../model-contract.js', async (importOriginal) => ({
   resolveValidatedBinaryPath: modelContractMocks.resolveValidatedBinaryPath,
   getWorkerEnv: modelContractMocks.getWorkerEnv,
   withPrFlowEnv: (await importOriginal<typeof import('../model-contract.js')>()).withPrFlowEnv,
+  hostLaunchBinary: (await importOriginal<typeof import('../model-contract.js')>()).hostLaunchBinary,
+  buildValidatedWorkerLaunchDescriptor: (await importOriginal<typeof import('../model-contract.js')>()).buildValidatedWorkerLaunchDescriptor,
   resolveDefaultWorkerModel: modelContractMocks.resolveDefaultWorkerModel,
   validateWorkerLaunchDescriptor: modelContractMocks.validateWorkerLaunchDescriptor,
   assertHeadlessSupported: () => {},
@@ -213,6 +215,7 @@ vi.mock('../git-worktree.js', () => ({
 vi.mock('../runtime-owner-client.js', () => ({ resolveRuntimeCliPath: () => '/runtime-cli.js' }));
 vi.mock('../worker-launch-ack.js', () => workerLaunchMocks);
 
+import { installCustomProviders } from '../custom-providers.js';
 import { scaleDown, scaleUp } from '../scaling.js';
 
 describe('scaleUp launch config', () => {
@@ -597,6 +600,74 @@ describe('scaleUp launch config', () => {
     );
   });
 
+  it('rolls a scale-up back when the stored route names a provider that is not registered', async () => {
+    config = makeConfig({
+      resolved_routing: {
+        executor: {
+          primary: { provider: 'mycli', model: 'mycli-model', agent: 'executor' },
+          fallback: { provider: 'claude', model: '', agent: 'executor' },
+        },
+      } as TeamConfig['resolved_routing'],
+      resolved_routing_roles: undefined,
+    });
+
+    const result = await scaleUp(
+      'demo-team',
+      1,
+      'codex',
+      [{ subject: 'demo', description: 'demo task', owner: 'worker-1', role: 'executor' }],
+      cwd,
+      { OMC_TEAM_SCALING_ENABLED: '1' } as NodeJS.ProcessEnv,
+    );
+
+    expect(result).toEqual({
+      ok: false,
+      error: 'Routed provider mycli for worker-1 is not a registered team provider',
+    });
+    expect(tmuxSessionMocks.splitTeamWorkerPaneWithEvidence).not.toHaveBeenCalled();
+  });
+
+  it('starts a scale-up worker on a custom provider the team routes to', async () => {
+    const configHome = join(cwd, 'config');
+    await mkdir(join(configHome, 'claude-omc'), { recursive: true });
+    await writeFile(
+      join(configHome, 'claude-omc', 'config.jsonc'),
+      JSON.stringify({ team: { customProviders: { mycli: { binary: 'mycli' } } } }),
+    );
+    vi.stubEnv('XDG_CONFIG_HOME', configHome);
+    vi.stubEnv('OMC_TEAM_CUSTOM_PROVIDERS', '1');
+    modelContractMocks.buildWorkerArgv.mockReturnValue(['/usr/bin/mycli', '--model', 'mycli-model']);
+    config = makeConfig({
+      resolved_routing: {
+        executor: {
+          primary: { provider: 'mycli', model: 'mycli-model', agent: 'executor' },
+          fallback: { provider: 'claude', model: '', agent: 'executor' },
+        },
+      } as TeamConfig['resolved_routing'],
+      resolved_routing_roles: undefined,
+    });
+
+    try {
+      const result = await scaleUp(
+        'demo-team',
+        1,
+        'codex',
+        [{ subject: 'demo', description: 'demo task', owner: 'worker-1', role: 'executor' }],
+        cwd,
+        { OMC_TEAM_SCALING_ENABLED: '1' } as NodeJS.ProcessEnv,
+      );
+
+      expect(result).toMatchObject({ ok: true });
+      expect(modelContractMocks.buildWorkerArgv).toHaveBeenCalledWith(
+        'mycli',
+        expect.objectContaining({ model: 'mycli-model' }),
+      );
+    } finally {
+      vi.unstubAllEnvs();
+      installCustomProviders({});
+    }
+  });
+
   it('keeps the caller provider when the owned task has no explicit role', async () => {
     modelContractMocks.resolveDefaultWorkerModel.mockReturnValue('codex-config-model');
     modelContractMocks.buildWorkerArgv.mockReturnValue(['/usr/bin/codex', '--model', 'codex-config-model']);
@@ -714,6 +785,29 @@ describe('scaleUp launch config', () => {
       expect(tmuxSessionMocks.spawnOwnedWorkerInPane).toHaveBeenCalled();
     } finally {
       vi.unstubAllEnvs();
+    }
+  });
+
+  it.skipIf(process.platform === 'win32')('attests the container runtime the pane runs, not the provider, on a container scale-up', async () => {
+    // The runtime lives outside the system temp dir: the CLI path check refuses temp locations.
+    const runtimeDir = await mkdtemp(join(process.cwd(), '.scale-attest-runtime-'));
+    vi.stubEnv('OMC_WORKER_BINARY_ATTEST', '1');
+    vi.stubEnv('PATH', [runtimeDir, process.env.PATH ?? ''].join(':'));
+    try {
+      const dockerPath = join(runtimeDir, 'docker');
+      await writeFile(dockerPath, '#!/bin/sh\nexit 0\n');
+      await chmod(dockerPath, 0o755);
+      const result = await scaleUp('demo-team', 1, 'codex', [{ subject: 'demo', description: 'demo task' }], cwd,
+        { OMC_TEAM_SCALING_ENABLED: '1', OMC_TEAM_EXECUTION_BACKEND: 'docker', OMC_TEAM_CONTAINER_IMAGE: 'img:1' } as NodeJS.ProcessEnv);
+
+      expect(result).toMatchObject({ ok: true });
+      const spawned = tmuxSessionMocks.spawnOwnedWorkerInPane.mock.calls[0]?.[2] as
+        { launchBinary?: string; binaryAttestation?: { path?: string } } | undefined;
+      expect(spawned?.launchBinary).toBe(dockerPath);
+      expect(spawned?.binaryAttestation?.path).toBe(spawned?.launchBinary);
+    } finally {
+      vi.unstubAllEnvs();
+      await rm(runtimeDir, { recursive: true, force: true });
     }
   });
 

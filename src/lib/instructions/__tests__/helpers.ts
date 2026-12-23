@@ -36,6 +36,15 @@ const HUMAN_ENV: Record<string, string> = {
 /** A gh double: logs its arguments and answers from JSON files in FAKE_GH_DIR. */
 const FAKE_GH = `#!/bin/sh
 echo "$*" >> "$FAKE_GH_DIR/calls.log"
+case "$1 $2 $*" in
+  "pr list "*"--state closed"*) ;;
+  "pr list "*)
+    if [ -f "$FAKE_GH_DIR/race" ]; then
+      read -r race_origin race_sha < "$FAKE_GH_DIR/race"
+      rm -f "$FAKE_GH_DIR/race"
+      git --git-dir="$race_origin" update-ref "refs/heads/${INSTRUCTIONS_BRANCH}" "$race_sha"
+    fi ;;
+esac
 case "$1 $2" in
   "pr list")
     case "$*" in
@@ -171,40 +180,17 @@ export function humanCommit(sandbox: Sandbox, transform: (text: string) => strin
 }
 
 /**
- * Runs `run` while a pre-push hook is in effect: the first push of the instruction branch moves origin's branch to
- * `sha` before it is sent, as a person pushing in between would. The hook directory is given through GIT_CONFIG_*
- * so the machine's own core.hooksPath cannot hide it. Only `run` sees the hook.
+ * Runs `run` so that a person's commit lands on origin's instruction branch after the branch was read and before the
+ * push: the first `gh pr list --state open` that `run` makes moves the branch to `sha` (see FAKE_GH). A push that names
+ * the sha it read fails in that window, while a plain --force would overwrite the person's commit.
  */
 export async function personPushesFirst<T>(sandbox: Sandbox, sha: string, run: () => Promise<T>): Promise<T> {
-  const hooks = join(sandbox.base, 'hooks');
-  const marker = join(sandbox.base, 'raced');
-  mkdirSync(hooks, { recursive: true });
-  const hook = join(hooks, 'pre-push');
-  writeFileSync(
-    hook,
-    `#!/bin/sh
-while read local_ref local_sha remote_ref remote_sha; do
-  if [ "$remote_ref" = "refs/heads/${INSTRUCTIONS_BRANCH}" ] && [ ! -e "${marker}" ]; then
-    touch "${marker}"
-    git --git-dir="${sandbox.origin}" update-ref "refs/heads/${INSTRUCTIONS_BRANCH}" "${sha}"
-  fi
-done
-exit 0
-`,
-    { mode: 0o755 },
-  );
-  chmodSync(hook, 0o755);
-  const keys = ['GIT_CONFIG_COUNT', 'GIT_CONFIG_KEY_0', 'GIT_CONFIG_VALUE_0'];
-  const previous = keys.map((key) => process.env[key]);
-  Object.assign(process.env, { GIT_CONFIG_COUNT: '1', GIT_CONFIG_KEY_0: 'core.hooksPath', GIT_CONFIG_VALUE_0: hooks });
+  const race = join(sandbox.ghDir, 'race');
+  writeFileSync(race, `${sandbox.origin} ${sha}\n`);
   try {
     return await run();
   } finally {
-    keys.forEach((key, index) => {
-      const value = previous[index];
-      if (value === undefined) delete process.env[key];
-      else process.env[key] = value;
-    });
+    rmSync(race, { force: true });
   }
 }
 

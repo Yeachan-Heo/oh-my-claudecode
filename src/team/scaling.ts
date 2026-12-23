@@ -25,6 +25,7 @@ import {
   removeWorkerContainer,
   resolveValidatedBinaryPath,
   validateWorkerLaunchDescriptor,
+  hostLaunchBinary,
   type CliAgentType,
 } from "./model-contract.js";
 import {
@@ -130,7 +131,9 @@ import {
   TeamInstanceError,
   withTeamInstanceLifecycleLock,
 } from "./team-instance.js";
-import { isKnownProvider, listKnownProviders } from "./providers.js";
+import { isBuiltinAgentType, isKnownProvider, listKnownProviders } from "./providers.js";
+import { customProviderFingerprint } from "./custom-providers.js";
+import { registerTeamCustomProviders } from "../config/loader.js";
 
 // ── Environment gate ──────────────────────────────────────────────────────────
 
@@ -414,6 +417,7 @@ export async function scaleUpOwned(
   env: NodeJS.ProcessEnv = process.env,
 ): Promise<ScaleUpResult | ScaleError> {
   assertScalingEnabled(env);
+  registerTeamCustomProviders(cwd);
   const cliAgentType = asCliAgentType(agentType);
 
   if (!Number.isInteger(count) || count < 1) {
@@ -790,6 +794,11 @@ export async function scaleUpOwned(
         }
       };
 
+      // Containers started by this scale-up, removed by name on rollback: the pane kill stops only the runtime client.
+      const createdContainers: Array<{
+        workerName: string;
+        descriptor: Parameters<typeof removeWorkerContainer>[0];
+      }> = [];
       const rollbackScaleUp = async (
         error: string,
         paneId?: string,
@@ -998,6 +1007,18 @@ export async function scaleUpOwned(
           await cleanupIdentity(worker.name);
           if (idx >= 0 && !preserveIdentity.has(worker.name))
             config.workers.splice(idx, 1);
+        }
+        for (const container of createdContainers) {
+          try {
+            removeWorkerContainer(
+              container.descriptor,
+              sanitized,
+              container.workerName,
+              leaderCwd,
+            );
+          } catch {
+            cleanupFailures.push(`${container.workerName}:container:remove_failed`);
+          }
         }
         for (const pending of pendingWorktrees) {
           if (preserveIdentity.has(pending.workerName)) {
@@ -1259,12 +1280,16 @@ export async function scaleUpOwned(
           if (routedPair) {
             const { primary } = routedPair;
             const primaryProvider = primary.provider;
-            if (isKnownProvider(primaryProvider)) {
-              workerAgentType = primaryProvider;
-              workerModel = primary.model;
-              workerReasoningEffort = primary.reasoningEffort;
-              workerCliHome = primary.cliHome;
+            if (!isKnownProvider(primaryProvider)) {
+              // A stored route names the provider the team runs on; starting another CLI would silently change it.
+              return await rollbackScaleUp(
+                `Routed provider ${primaryProvider} for ${workerName} is not a registered team provider`,
+              );
             }
+            workerAgentType = primaryProvider;
+            workerModel = primary.model;
+            workerReasoningEffort = primary.reasoningEffort;
+            workerCliHome = primary.cliHome;
             if (!workerModel) {
               const modelEnv =
                 workerAgentType === "claude" ||
@@ -1297,7 +1322,7 @@ export async function scaleUpOwned(
             assertHeadlessSupported(workerAgentType);
             clearResolvedPathCache();
             launchBinary = resolveValidatedBinaryPath(workerAgentType);
-            launchAttestation = attestWorkerBinary(workerAgentType, launchBinary);
+            launchAttestation = attestWorkerBinary(workerAgentType, hostLaunchBinary(launchBinary, env));
           } catch (error) {
             return await rollbackScaleUp(
               `Failed strict provider preflight for ${workerName} (${workerAgentType}): ${error instanceof Error ? error.message : String(error)}`,
@@ -1364,6 +1389,9 @@ export async function scaleUpOwned(
                 model: workerModel ?? null,
                 binary: launchBinary,
                 args: [...launchArgs],
+                ...(isBuiltinAgentType(workerAgentType)
+                  ? {}
+                  : { provider_config_sha256: customProviderFingerprint(workerAgentType) }),
                 ...(launchAttestation ? { binary_attestation: launchAttestation } : {}),
               });
             } catch (error) {
@@ -1380,6 +1408,7 @@ export async function scaleUpOwned(
                   teamName: sanitized,
                   workerName,
                   cwd: workerCwd,
+                  leaderCwd,
                   resolvedBinaryPath: launchBinary,
                   ...(workerModel ? { model: workerModel } : {}),
                   ...(workerReasoningEffort
@@ -1398,6 +1427,7 @@ export async function scaleUpOwned(
               );
             }
           }
+          createdContainers.push({ workerName, descriptor: launchDescriptor });
           // Re-attest before the split allocates a pane, as startup does: a refusal then leaves no pane whose
           // termination a failed scale-up would have to track without a launch receipt.
           try {
@@ -2722,9 +2752,9 @@ export async function scaleDownOwned(
       }
 
       for (const w of targetWorkers) {
-        if (w.launch_descriptor && isContainerLaunch(w.launch_descriptor, sanitized, w.name)) {
+        if (w.launch_descriptor && isContainerLaunch(w.launch_descriptor, sanitized, w.name, leaderCwd)) {
           try {
-            removeWorkerContainer(w.launch_descriptor, sanitized, w.name);
+            removeWorkerContainer(w.launch_descriptor, sanitized, w.name, leaderCwd);
           } catch (err) {
             const reason = `Failed to remove container for ${w.name}: ${err instanceof Error ? err.message : String(err)}`;
             await markScaleDownFailed(reason);

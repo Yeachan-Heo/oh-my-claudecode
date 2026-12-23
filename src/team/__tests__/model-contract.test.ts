@@ -1,6 +1,8 @@
 import { describe, it, expect, vi } from 'vitest';
 import { spawnSync } from 'child_process';
 import { realpathSync } from 'fs';
+import { homedir } from 'os';
+import { join, sep } from 'path';
 import {
   getContract,
   buildLaunchArgs,
@@ -674,6 +676,48 @@ describe('model-contract', () => {
 
       expect(env.CLAUDE_CONFIG_DIR).toBeUndefined();
       expect(env.CLAUDE_CODE_EFFORT_LEVEL).toBeUndefined();
+    });
+
+    it('gives a Claude worker the config directory of a lead that has only OMC_CLAUDE_CONFIG_DIR (scrubbed CLAUDE_CONFIG_DIR)', () => {
+      const env = getWorkerEnv('my-team', 'worker-1', 'claude', {
+        OMC_CLAUDE_CONFIG_DIR: '/home/tester/.claude-work',
+      });
+
+      expect(env.CLAUDE_CONFIG_DIR).toBe('/home/tester/.claude-work');
+    });
+
+    it('gives a Claude worker no config directory when OMC_CLAUDE_CONFIG_DIR is the default ~/.claude', () => {
+      const env = getWorkerEnv('my-team', 'worker-1', 'claude', { OMC_CLAUDE_CONFIG_DIR: join(homedir(), '.claude') });
+      expect(env.CLAUDE_CONFIG_DIR).toBeUndefined();
+    });
+
+    it('gives a Claude worker no config directory when OMC_CLAUDE_CONFIG_DIR is the default ~/.claude with a trailing separator', () => {
+      const env = getWorkerEnv('my-team', 'worker-1', 'claude', { OMC_CLAUDE_CONFIG_DIR: `${join(homedir(), '.claude')}${sep}` });
+      expect(env.CLAUDE_CONFIG_DIR).toBeUndefined();
+    });
+
+    it('gives a Claude worker the config directory when OMC_CLAUDE_CONFIG_DIR is another directory', () => {
+      expect(getWorkerEnv('my-team', 'worker-1', 'claude', { OMC_CLAUDE_CONFIG_DIR: '/home/tester/.claude-work' }).CLAUDE_CONFIG_DIR).toBe('/home/tester/.claude-work');
+      expect(getWorkerEnv('my-team', 'worker-1', 'claude', { OMC_CLAUDE_CONFIG_DIR: `/home/tester/.claude-work${sep}` }).CLAUDE_CONFIG_DIR).toBe(`/home/tester/.claude-work${sep}`);
+    });
+
+    it('takes OMC_CLAUDE_CONFIG_DIR for a Claude worker when CLAUDE_CONFIG_DIR is empty, and keeps CLAUDE_CONFIG_DIR when set', () => {
+      expect(getWorkerEnv('my-team', 'worker-1', 'claude', {
+        CLAUDE_CONFIG_DIR: '',
+        OMC_CLAUDE_CONFIG_DIR: '/home/tester/.claude-work',
+      }).CLAUDE_CONFIG_DIR).toBe('/home/tester/.claude-work');
+      expect(getWorkerEnv('my-team', 'worker-1', 'claude', {
+        CLAUDE_CONFIG_DIR: '/home/tester/.claude-own',
+        OMC_CLAUDE_CONFIG_DIR: '/home/tester/.claude-work',
+      }).CLAUDE_CONFIG_DIR).toBe('/home/tester/.claude-own');
+    });
+
+    it('does not turn OMC_CLAUDE_CONFIG_DIR into CLAUDE_CONFIG_DIR for a non-Claude worker', () => {
+      const env = getWorkerEnv('my-team', 'worker-1', 'codex', {
+        OMC_CLAUDE_CONFIG_DIR: '/home/tester/.claude-work',
+      });
+
+      expect(env.CLAUDE_CONFIG_DIR).toBeUndefined();
     });
 
     it('rejects invalid team names', () => {

@@ -48,11 +48,9 @@ describe('team.customProviders validation', () => {
       .toThrow(/team\.customProviders\.mycli\.effortFlag/);
   });
 
-  it('accepts only the two output formats', () => {
-    expect(() => validateCustomProviders({ mycli: { binary: 'mycli', outputFormat: 'json' } }))
-      .toThrow(/team\.customProviders\.mycli\.outputFormat/);
-    expect(validateCustomProviders({ mycli: { binary: 'mycli', outputFormat: 'jsonl-last-message' } }))
-      .toEqual({ mycli: { binary: 'mycli', outputFormat: 'jsonl-last-message' } });
+  it('rejects outputFormat, which is not a field of the entry', () => {
+    expect(() => validateCustomProviders({ mycli: { binary: 'mycli', outputFormat: 'jsonl-last-message' } }))
+      .toThrow('[OMC] team.customProviders.mycli.outputFormat: field is not allowed');
   });
 
   it('rejects a section that is not an object', () => {

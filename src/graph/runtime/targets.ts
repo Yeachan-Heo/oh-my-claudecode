@@ -7,10 +7,11 @@
  */
 import { execFileSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, rmSync } from "node:fs";
-import { isAbsolute, join, relative, resolve, sep } from "node:path";
+import { existsSync, mkdirSync, readFileSync, realpathSync, renameSync, rmSync } from "node:fs";
+import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 
 import { atomicWriteFileSync } from "../../lib/atomic-write.js";
+import { getOmcRoot } from "../../lib/worktree-paths.js";
 import {
   buildContainerRemoveArgv,
   buildContainerRunArgv,
@@ -42,6 +43,7 @@ export class GraphTargetError extends Error {
 }
 
 const GIT_TIMEOUT_MS = 60_000;
+const GIT_MAX_BUFFER_BYTES = 64 * 1024 * 1024;
 const TAR_TIMEOUT_MS = 120_000;
 const TARGET_NAME = /^[A-Za-z][A-Za-z0-9_-]{0,63}$/;
 const KUBE_NAMESPACE = /^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$/;
@@ -57,9 +59,18 @@ export function assertGraphTargetsEnabled(env: NodeJS.ProcessEnv): void {
   }
 }
 
-/** Registry location for the project in `cwd`. */
+/** Repo root of `cwd`, or `cwd` itself outside a git repository. */
+function repoTopLevel(cwd: string): string {
+  try {
+    return gitOutput(cwd, ["rev-parse", "--show-toplevel"]).trim();
+  } catch {
+    return cwd;
+  }
+}
+
+/** Registry location for the project in `cwd`: the OMC state root of its repo, so a start below the root uses the same file. */
 export function graphTargetRegistryPath(cwd: string): string {
-  return join(cwd, ".omc", "graph-targets.json");
+  return join(getOmcRoot(repoTopLevel(cwd)), "graph-targets.json");
 }
 
 /** Validates one registry entry and returns it in its canonical shape. */
@@ -150,6 +161,10 @@ export interface ResolvedGraphTarget {
    * files marked export-ignore are absent, export-subst is expanded, submodule directories are empty and there is no .git.
    */
   readonly archive: string;
+  /** Host path of the directory nodes start in: the workspace, or its subdirectory when the run started below the repo root. */
+  readonly workdir: string;
+  /** Start directory relative to the repo root with `/` separators; empty at the root. */
+  readonly subdir: string;
 }
 
 export interface PrepareGraphTargetOptions {
@@ -158,7 +173,7 @@ export interface PrepareGraphTargetOptions {
   readonly targetName?: string;
   readonly runsRoot: string;
   readonly runId: string;
-  /** Repository whose committed HEAD the run executes. */
+  /** Directory the run starts in. The committed HEAD of its repository is executed; the directory is the node start directory. */
   readonly repoDir: string;
   readonly registryPath: string;
 }
@@ -170,6 +185,7 @@ function gitOutput(cwd: string, args: readonly string[]): string {
       encoding: "utf8",
       windowsHide: true,
       timeout: GIT_TIMEOUT_MS,
+      maxBuffer: GIT_MAX_BUFFER_BYTES,
       stdio: ["ignore", "pipe", "pipe"],
     });
   } catch (error) {
@@ -212,23 +228,41 @@ function writeTargetRecord(runDir: RunDirHandle, record: TargetRecord): void {
   });
 }
 
-/** Writes the `git archive` of `revision` to the run's source.tar; kubernetes targets stream this file. */
+/** Writes the `git archive` of `revision` to `archive`; kubernetes targets stream this file. */
 function writeRevisionArchive(repoDir: string, revision: string, archive: string): void {
-  gitOutput(repoDir, ["archive", "--format=tar", `--output=${archive}`, revision]);
+  // Written under a staging name and renamed into place, so a reader of the archive never sees a partial file.
+  const staging = join(dirname(archive), `.source-${randomBytes(6).toString("hex")}.tar`);
+  try {
+    gitOutput(repoDir, ["archive", "--format=tar", `--output=${staging}`, revision]);
+    renameSync(staging, archive);
+  } catch (error) {
+    rmSync(staging, { force: true });
+    throw error;
+  }
 }
 
-/** Replaces the run workspace with the unpacked run archive. */
+/**
+ * Unpacks the run archive into the run workspace. The files go to a staging directory that is renamed into
+ * place, so a workspace is either complete or absent. An existing workspace is kept as it is: it may already
+ * hold files a node wrote, and a second start racing this one must not delete them.
+ */
 function extractRevisionArchive(archive: string, workspace: string): void {
-  rmSync(workspace, { recursive: true, force: true });
-  mkdirSync(workspace, { recursive: true });
+  if (existsSync(workspace)) return;
+  const staging = join(dirname(workspace), `.workspace-${randomBytes(6).toString("hex")}`);
+  mkdirSync(staging, { recursive: true });
   try {
-    execFileSync("tar", ["-x", "--no-same-owner", "-f", archive, "-C", workspace], {
+    execFileSync("tar", ["-x", "--no-same-owner", "-f", archive, "-C", staging], {
       windowsHide: true,
       timeout: TAR_TIMEOUT_MS,
       stdio: ["ignore", "pipe", "pipe"],
     });
+    renameSync(staging, workspace);
   } catch (error) {
-    throw new GraphTargetError(`cannot extract the revision: ${error instanceof Error ? error.message : String(error)}`);
+    rmSync(staging, { recursive: true, force: true });
+    // A concurrent start that renamed its extraction first left a complete workspace in place.
+    if (!existsSync(workspace)) {
+      throw new GraphTargetError(`cannot extract the revision: ${error instanceof Error ? error.message : String(error)}`);
+    }
   }
 }
 
@@ -239,13 +273,6 @@ function repoRelativePath(repoDir: string, path: string): string | undefined {
   return rel.split(sep).join("/");
 }
 
-/** A `git status --porcelain -z` entry that is an untracked path under one of the runtime-state roots. */
-function isRuntimeStateEntry(entry: string, stateRoots: readonly string[]): boolean {
-  if (!entry.startsWith("?? ")) return false;
-  const path = entry.slice(3);
-  return stateRoots.some((root) => path === root || path.startsWith(`${root}/`));
-}
-
 /**
  * Refuses a first start on a working tree with changes. Runtime state is not a change: the run
  * directories of this repo's own runs (default .omc/graph-runs) and the target registry are left out
@@ -253,11 +280,13 @@ function isRuntimeStateEntry(entry: string, stateRoots: readonly string[]): bool
  * even inside the runs root.
  */
 function assertCleanTree(repoDir: string, runsRoot: string, registryPath: string): void {
-  const stateRoots = [repoRelativePath(repoDir, runsRoot), repoRelativePath(repoDir, registryPath)].filter(
-    (root): root is string => root !== undefined,
-  );
-  const entries = gitOutput(repoDir, ["status", "--porcelain", "-z", "--untracked-files=all"]).split("\0");
-  if (entries.some((entry) => entry !== "" && !isRuntimeStateEntry(entry, stateRoots))) {
+  // The state roots are excluded in the git command itself, so their files never reach the output.
+  const stateExclusions = [repoRelativePath(repoDir, runsRoot), repoRelativePath(repoDir, registryPath)]
+    .filter((root): root is string => root !== undefined)
+    .map((root) => `:(top,exclude)${root}`);
+  const trackedChanges = gitOutput(repoDir, ["status", "--porcelain", "-z", "--untracked-files=no"]);
+  const untracked = gitOutput(repoDir, ["ls-files", "--others", "--exclude-standard", "-z", "--", ".", ...stateExclusions]);
+  if (trackedChanges !== "" || untracked !== "") {
     throw new GraphTargetError("working tree has uncommitted changes: commit them or use the local target");
   }
 }
@@ -288,11 +317,25 @@ export function prepareGraphTarget(options: PrepareGraphTargetOptions): Resolved
   }
   const target = registry[targetName]!;
 
-  const repoDir = resolve(options.repoDir);
+  // The run executes the committed HEAD of the whole repository; the start directory is a directory inside it.
+  const startDir = realpathSync(resolve(options.repoDir));
+  const repoDir = gitOutput(startDir, ["rev-parse", "--show-toplevel"]).trim();
+  const subdir = relative(repoDir, startDir).split(sep).join("/");
   const revision = gitOutput(repoDir, ["rev-parse", "--verify", "HEAD"]).trim();
-  const workspace = join(runDir.path, "workspace");
-  const archive = join(runDir.path, "source.tar");
-  const resolved: ResolvedGraphTarget = { name: targetName, target, revision, workspace, archive };
+  if (subdir !== "") {
+    try {
+      gitOutput(repoDir, ["cat-file", "-e", `${revision}:${subdir}`]);
+    } catch {
+      throw new GraphTargetError(
+        `start directory "${subdir}" is not part of revision ${revision}: start in a directory that the commit contains`,
+      );
+    }
+  }
+  // Keyed by revision: a revision never reads the extraction or the archive of another one, even when a start was interrupted.
+  const workspace = join(runDir.path, `workspace-${revision}`);
+  const archive = join(runDir.path, `source-${revision}.tar`);
+  const workdir = subdir === "" ? workspace : join(workspace, subdir);
+  const resolved: ResolvedGraphTarget = { name: targetName, target, revision, workspace, archive, workdir, subdir };
 
   if (stored !== undefined) {
     if (stored.name !== targetName) {
@@ -327,11 +370,16 @@ export function prepareGraphTarget(options: PrepareGraphTargetOptions): Resolved
   return resolved;
 }
 
-/** Where the run workspace is mounted, or extracted, and where every command node starts. */
+/** Where the run workspace is mounted in a container target. */
 export const CONTAINER_WORKDIR = "/work";
 
-/** Pod script: unpack the revision archive from stdin, then run the command with `sh -c`. */
-const KUBERNETES_SCRIPT = `mkdir -p ${CONTAINER_WORKDIR} && tar -x -C ${CONTAINER_WORKDIR} && cd ${CONTAINER_WORKDIR} && sh -c "$1"`;
+/**
+ * Directory a pod unpacks the revision archive into. It lies under /tmp, which an image without root can write.
+ */
+export const POD_WORKDIR = "/tmp/omc-work";
+
+/** Pod script; $1 unpack directory, $2 start directory inside it, $3 command. Unpacks the archive from stdin, then runs the command with `sh -c`. */
+const KUBERNETES_SCRIPT = `mkdir -p "$1" && tar -x -C "$1" && cd "$1/$2" && sh -c "$3"`;
 
 /** Unique name of one node attempt: a docker container or a Kubernetes pod (DNS label, lowercase). */
 export function graphNodeName(runId: string, nodeId: string): string {
@@ -344,6 +392,8 @@ export function graphNodeName(runId: string, nodeId: string): string {
 export interface TargetCommandLaunch {
   /** docker, podman or kubectl; resolved through PATH. */
   readonly binary: string;
+  /** Name of the container or pod the launch creates. */
+  readonly name: string;
   readonly argv: readonly string[];
   /** Runtime call that removes the container or pod when the client is stopped by a timeout. */
   readonly removeArgv: readonly string[];
@@ -355,6 +405,8 @@ export interface TargetCommandOptions {
   readonly runId: string;
   readonly nodeId: string;
   readonly command: string;
+  /** Limit of the node. A pod may wait for its start up to this long. */
+  readonly timeoutMs: number;
   /** Environment variable names forwarded into a container with `-e NAME`; values never enter argv. Containers only. */
   readonly envNames: readonly string[];
   /**
@@ -376,6 +428,7 @@ export function graphTargetCommandLaunch(
     const keyArgs = options.idempotencyKey === undefined ? [] : [`--env=GRAPH_IDEMPOTENCY_KEY=${options.idempotencyKey}`];
     return {
       binary: "kubectl",
+      name,
       argv: [
         ...scope,
         "run",
@@ -383,6 +436,7 @@ export function graphTargetCommandLaunch(
         "--rm",
         "-i",
         "--restart=Never",
+        `--pod-running-timeout=${Math.max(1, Math.ceil(options.timeoutMs / 1000))}s`,
         `--image=${spec.image}`,
         ...keyArgs,
         "--command",
@@ -391,6 +445,8 @@ export function graphTargetCommandLaunch(
         "-c",
         KUBERNETES_SCRIPT,
         "sh",
+        POD_WORKDIR,
+        target.subdir,
         options.command,
       ],
       removeArgv: [...scope, "delete", "pod", name, "--ignore-not-found", "--wait=false"],
@@ -407,17 +463,26 @@ export function graphTargetCommandLaunch(
   }
   return {
     binary: spec.kind,
+    name,
     argv: buildContainerRunArgv({
       name,
+      runtime: spec.kind,
       image: spec.image,
       workspace: target.workspace,
-      workdir: CONTAINER_WORKDIR,
+      mountPoint: CONTAINER_WORKDIR,
+      workdir: target.subdir === "" ? CONTAINER_WORKDIR : `${CONTAINER_WORKDIR}/${target.subdir}`,
       envNames: options.envNames,
       mounts: [],
       maskGit: false,
       uid,
       gid,
-      providerArgv: ["sh", "-c", options.command],
+      tty: false,
+      // Rootless podman maps the container's uid 0 to the host user, so only a non-root caller needs keep-id.
+      ...(uid === 0 ? { keepId: false as const } : {}),
+      // Podman copies its own proxy variables into a container unless told not to; the client keeps them, the container does not get them.
+      ...(spec.kind === "podman" ? { httpProxy: false as const } : {}),
+      entrypoint: "sh",
+      providerArgv: ["-c", options.command],
     }),
     removeArgv: buildContainerRemoveArgv(name),
     stdinArchive: undefined,
