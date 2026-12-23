@@ -128,6 +128,8 @@ export interface TeamTask {
   metadata?: Record<string, unknown>;
   blocked_by?: string[];
   depends_on?: string[];
+  /** Named worktree mode only: a task in depends_on whose completion commit (metadata.worktree_completion_commit) this task's worktree starts from. */
+  base_task_id?: string;
   version?: number;
   claim?: TeamTaskClaim;
   /** Launch attempt of the claim that reached a terminal status; `claim` is cleared on that transition. */
@@ -406,6 +408,8 @@ export interface TeamManifestV2 {
   pr_flow_base_branch?: string;
   /** Track record switch decided at team start from OMC_TEAM_TRACK_RECORD=1. Absent in older teams: off. */
   track_record_enabled?: boolean;
+  /** Stacked task bases (OMC_TEAM_STACK_BASE=1 at team start). Absent when the switch was off. Read by the process that completes a task. */
+  stack_base?: true;
   lifecycle_profile?: 'default' | 'linked_ralph';
   leader_pane_id: string | null;
   hud_pane_id: string | null;
@@ -520,6 +524,8 @@ export interface TeamConfig {
   pr_flow_base_branch?: string;
   /** Track record switch decided at team start from OMC_TEAM_TRACK_RECORD=1. Absent in older teams: off. */
   track_record_enabled?: boolean;
+  /** Stacked task bases (OMC_TEAM_STACK_BASE=1 at team start). Absent when the switch was off. Read by the process that completes a task. */
+  stack_base?: true;
   lifecycle_profile?: 'default' | 'linked_ralph';
   leader_pane_id: string | null;
   hud_pane_id: string | null;
@@ -758,7 +764,7 @@ export type TaskReadiness =
 /** Result of claiming a task */
 export type ClaimTaskResult =
   | { ok: true; task: TeamTaskV2; claimToken: string }
-  | { ok: false; error: 'claim_conflict' | 'blocked_dependency' | 'task_not_found' | 'already_terminal' | 'worker_not_found'; dependencies?: string[] };
+  | { ok: false; error: 'claim_conflict' | 'blocked_dependency' | 'task_not_found' | 'already_terminal' | 'worker_not_found' | 'stack_base_unavailable'; dependencies?: string[]; reason?: string };
 
 /** Result of transitioning a task status */
 export type TransitionTaskResult =
