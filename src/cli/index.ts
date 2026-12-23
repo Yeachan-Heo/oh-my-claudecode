@@ -56,6 +56,7 @@ import { doctorTeamRoutingCommand } from './commands/doctor-team-routing.js';
 import { doctorJevCommand } from './commands/doctor-jev.js';
 import { crashListCommand, crashReportCommand, crashShowCommand, printCrashReport } from './commands/crash.js';
 import { doctorBinaryCommand } from './commands/doctor-binary.js';
+import { doctorMcpCommand } from './commands/doctor-mcp.js';
 import { jevStatusCommand } from './commands/jev-status.js';
 import { runTmpCommand, type TmpAction, type TmpResult } from './commands/tmp.js';
 import { kmCommand } from './commands/km.js';
@@ -72,6 +73,7 @@ import {
 import { secretCommand } from './commands/secret.js';
 import { prPrecheckCommand } from './commands/pr-precheck.js';
 import { capabilitiesCheckCommand, capabilitiesLockCommand } from './commands/capabilities.js';
+import { tddGuardInitCommand } from './commands/tdd-guard.js';
 import { sessionSearchCommand } from './commands/session-search.js';
 import { sessionFrictionReportCommand } from './commands/session-friction-report.js';
 import { SPARKSHELL_USAGE, sparkshellCommand } from './commands/sparkshell.js';
@@ -94,6 +96,7 @@ import {
   memorySearchCommand,
   memoryStatusCommand,
 } from './commands/memory.js';
+import { instructionsCommand } from './commands/instructions.js';
 import { sessionTimelineCommand } from './commands/session-timeline.js';
 import { sessionTurnsCommand } from './commands/session-turns.js';
 import { sessionUsageCommand } from './commands/session-usage.js';
@@ -147,8 +150,10 @@ import { factoryCommand } from './commands/factory.js';
 import { webchatCommand } from './commands/webchat.js';
 import { watchCommand } from './commands/watch.js';
 import { sshCommand } from './commands/ssh.js';
+import { egressTunnelCommand } from './commands/egress-tunnel.js';
 import { mcpCommand } from './commands/mcp-registry.js';
 import { mobileCommand } from './commands/mobile.js';
+import { addMcpCallCommands } from './commands/mcp-call.js';
 import { remoteCommand } from './commands/remote.js';
 import { guiCommand } from './commands/gui.js';
 import { registerTermCommand } from './commands/term.js';
@@ -1863,6 +1868,25 @@ tmpCmd
   });
 
 /**
+ * TDD guard command: writes the defaults of its rules and instructions files under the state root of the project (tdd-guard/)
+ */
+const tddGuardCmd = program
+  .command('tdd-guard')
+  .description('Manage the TDD guard rules of the project');
+
+tddGuardCmd
+  .command('init')
+  .description('Write the default rules.json and instructions.md under the state root tdd-guard/ (existing files are kept)')
+  .addHelpText('after', `
+Examples:
+  $ omc tdd-guard init
+`)
+  .action(async () => {
+    const exitCode = await tddGuardInitCommand();
+    process.exit(exitCode);
+  });
+
+/**
  * Doctor command - Diagnostic tools
  */
 const doctorCmd = program
@@ -1877,6 +1901,7 @@ Examples:
   $ omc doctor team-routing                     Probe /team role-routing provider CLIs
   $ omc doctor jev                              Check the Jev key, endpoint and model
   $ omc doctor binary                           Check Ghidra, the JDK and pyghidra for the binary tools
+  $ omc doctor mcp                              List this project's MCP servers and their status
   $ omc doctor --team-routing                   Same as above (flag form)
   $ omc doctor --plugin-dir /path/to/plugin     Run diagnostics against a specific plugin dir`)
   .hook('preAction', (thisCommand) => {
@@ -1931,6 +1956,18 @@ Examples:
   .action(async (_options, command) => {
     const exitCode = await doctorBinaryCommand({ json: command.optsWithGlobals().json ?? false });
     process.exit(exitCode);
+  });
+
+doctorCmd
+  .command('mcp')
+  .description('List the MCP servers of this project as claude mcp list reports them (exit 1 when a server in mcp.required is not connected)')
+  .addHelpText('after', `
+Examples:
+  $ omc doctor mcp                              Show each server's status
+
+Servers named in mcp.required of .omc-config.json are marked (required). The exit code is 1 when one of them is not connected or the list cannot be read.`)
+  .action(() => {
+    process.exit(doctorMcpCommand());
   });
 
 doctorCmd
@@ -2400,7 +2437,7 @@ program
 
 program
   .command('tasks [words...]')
-  .description('Show the task lists of the agents of a session, or edit the main list: done|drop|start|rm <n|text>, append <text>, export [file], import [file], events tail|export|prune|serve (opt-in: OMC_TASK_LIST=1; the event journal: OMC_TASK_JOURNAL=1)')
+  .description('Show the task lists of the agents of a session, or edit the main list: done|drop|start|rm <n|text>, append <text>, export [file], import [file], events tail|export|prune|serve (opt-in: OMC_TASK_LIST=1; the event journal: OMC_TASK_JOURNAL=1), ado status|projects|push|pull|sync (opt-in: OMC_TASK_ADO=1)')
   .option('-s, --session <id>', 'The session (default: CLAUDE_CODE_SESSION_ID, which the host sets in Bash)')
   .option('--agent <key>', 'Show the list of one agent only (main or an agent id); an edit refuses it')
   .option('--json', 'Print the lists as JSON')
@@ -2409,6 +2446,17 @@ program
   .option('--follow', 'events tail: keep printing new records every second')
   .option('--exit-on-stdin-eof', 'events tail with --follow: stop when stdin closes')
   .option('--port <n>', 'events serve: the loopback port (0 picks a free one, default 0)')
+  .option('--dry-run', 'ado push, pull and sync: print what would be sent or saved, and write nothing')
+  .option('--pull-only', 'ado sync: only pull from Azure DevOps')
+  .option('--push-only', 'ado sync: only push to Azure DevOps')
+  .option('--reconcile', 'ado sync: run the reconciliation scan now (not with --pull-only or --push-only)')
+  .option('--prefer-ado', 'ado pull and sync: on a conflict the Azure DevOps version wins')
+  .option('--prefer-local', 'ado pull and sync: on a conflict the local version wins')
+  .option('--prefer-newer', 'ado pull and sync: on a conflict the newer version wins (default)')
+  .option('--area-path <path>', 'ado pull and sync: pull only work items under this area path')
+  .option('--iteration-path <path>', 'ado pull and sync: pull only work items under this iteration path')
+  .option('--types <list>', 'ado pull and sync: pull only these work item types (comma-separated)')
+  .option('--states <list>', 'ado pull and sync: pull only these states (comma-separated)')
   .action(async (words: string[], options) => {
     const { tasksCommand } = await import('./commands/tasks.js');
     const result = await tasksCommand(words, {
@@ -2420,6 +2468,17 @@ program
       follow: options.follow ?? false,
       exitOnStdinEof: options.exitOnStdinEof ?? false,
       port: options.port,
+      ado: {
+        dryRun: options.dryRun === true,
+        pullOnly: options.pullOnly === true,
+        pushOnly: options.pushOnly === true,
+        reconcile: options.reconcile === true,
+        prefer: [options.preferAdo && 'ado', options.preferLocal && 'local', options.preferNewer && 'newer'].filter(Boolean) as string[],
+        areaPath: options.areaPath,
+        iterationPath: options.iterationPath,
+        types: options.types,
+        states: options.states,
+      },
     });
     if (result.stdout !== '') console.log(result.stdout);
     if (result.stderr) console.error(result.stderr);
@@ -2661,7 +2720,11 @@ program.addCommand(factoryCommand());
 program.addCommand(webchatCommand());
 program.addCommand(watchCommand());
 program.addCommand(sshCommand());
-program.addCommand(mcpCommand());
+program.addCommand(egressTunnelCommand());
+const mcp = mcpCommand().description('Find, add, list and call MCP servers');
+addMcpCallCommands(mcp);
+program.addCommand(mcp);
+program.addCommand(instructionsCommand());
 program.addCommand(guiCommand());
 program.addCommand(acpCommand());
 if (plansCommandEnabled()) program.addCommand(plansCommand());

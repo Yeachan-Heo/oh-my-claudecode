@@ -123,6 +123,28 @@ describe('proposeTools', () => {
     expect(proposeTools(stats, project, { sessions: 5, minCalls: 20 })).toEqual(['NotebookEdit', LSP_CODE_ACTIONS]);
   });
 
+  it('reads only the five newest sessions: a use in the sixth, oldest one does not withdraw a candidate', () => {
+    const project = '/work/p';
+    const counts = usageExcept(['NotebookEdit', LSP_CODE_ACTIONS]);
+    // The third argument is the age in seconds: 600 is the oldest of the six sessions.
+    const stats = statsOf([
+      session(project, { ...counts, NotebookEdit: 1, Read: 30 }, 600),
+      ...[1, 2, 3, 4, 5].map((n) => session(project, { ...counts, Read: 30 }, n * 100)),
+    ]);
+    expect(proposeTools(stats, project, { sessions: 5, minCalls: 20 })).toEqual(['NotebookEdit', LSP_CODE_ACTIONS]);
+  });
+
+  it('withdraws a candidate that one of the five newest sessions used', () => {
+    const project = '/work/p';
+    const counts = usageExcept(['NotebookEdit', LSP_CODE_ACTIONS]);
+    // Age 100 seconds: the newest of the six sessions.
+    const stats = statsOf([
+      session(project, { ...counts, NotebookEdit: 1, Read: 30 }, 100),
+      ...[2, 3, 4, 5, 6].map((n) => session(project, { ...counts, Read: 30 }, n * 100)),
+    ]);
+    expect(proposeTools(stats, project, { sessions: 5, minCalls: 20 })).toEqual([LSP_CODE_ACTIONS]);
+  });
+
   it('proposes nothing with four qualifying sessions', () => {
     const project = '/work/p';
     const stats = statsOf([1, 2, 3, 4].map((n) => session(project, usageExcept([]), n * 100)));
@@ -131,12 +153,23 @@ describe('proposeTools', () => {
 
   it('does not count sessions of another project or sessions below the call threshold', () => {
     const project = '/work/p';
+    // The four project sessions leave NotebookEdit unused. A fifth session counted by mistake (another project, or Read:5
+    // below the threshold) uses no NotebookEdit, so it would make NotebookEdit proposable.
     const stats = statsOf([
-      ...[1, 2, 3, 4].map((n) => session(project, usageExcept([]), n * 100)),
-      session('/work/other', usageExcept(['NotebookEdit'])),
+      ...[1, 2, 3, 4].map((n) => session(project, usageExcept(['NotebookEdit']), n * 100)),
+      session('/work/other', { Read: 20 }),
       session(project, { Read: 5 }, 900),
     ]);
     expect(proposeTools(stats, project, { sessions: 5, minCalls: 20 })).toEqual([]);
+  });
+
+  it('counts a session of exactly minCalls calls as qualifying', () => {
+    const project = '/work/p';
+    const stats = statsOf([
+      ...[1, 2, 3, 4].map((n) => session(project, usageExcept(['NotebookEdit']), n * 100)),
+      session(project, { Read: 20 }, 500),
+    ]);
+    expect(proposeTools(stats, project, { sessions: 5, minCalls: 20 })).toEqual(['NotebookEdit']);
   });
 
   it('never lists Bash, and reads the thresholds it is given', () => {
@@ -530,7 +563,7 @@ describe('applyTools and restoreTools', () => {
         chmodSync(join(repo, '.claude'), 0o755);
       }
       writeFileSync(settingsPath, JSON.stringify({ permissions: { deny: ['NotebookEdit'] } }));
-      expect(restoreTools(repo)).toEqual({ ok: true, removed: [] });
+      expect(restoreTools(repo)).toEqual({ ok: true, removed: [], unrecorded: ['NotebookEdit'], legacy: [] });
       expect(JSON.parse(readFileSync(settingsPath, 'utf8')).permissions.deny).toEqual(['NotebookEdit']);
     });
   });
