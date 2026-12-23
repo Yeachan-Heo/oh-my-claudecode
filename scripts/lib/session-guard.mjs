@@ -102,7 +102,8 @@ function writeTargetsOf(toolName, toolInput) {
 
 // For a write call with a frozen directory: the first path of the call that the kernel does not reach inside that directory
 // ({ path, frozen }), or null. A path that cannot be resolved is outside. apply_patch_undo names no path, so it is refused. Other
-// tools, and calls without a path, are not judged. The paths resolve against cwd (the writer's root for the patch and text tools).
+// tools, and calls without a path, are not judged. The paths resolve against cwd (the writer's root for the patch and text tools, see
+// writeGuardCwd in pre-tool-enforcer.mjs).
 export function freezeVerdict(toolName, toolInput, cwd, guard) {
   if (!guard?.freeze) return null;
   if (PATCH_UNDO_TOOL.test(toolName)) return { path: 'apply_patch_undo', frozen: guard.freeze };
