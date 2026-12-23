@@ -171,7 +171,8 @@ export function resolveRoute(
     if (route.thread !== undefined && route.thread !== message.thread) continue;
     if (!route.allowFrom.includes(message.senderId)) continue;
 
-    const paneId = route.target.pane ?? paneOfSession(route.target.session ?? "") ?? null;
+    // An empty pane id is no pane: a session registered without a tmux pane reports "", which must not reach the pane calls.
+    const paneId = route.target.pane ?? (paneOfSession(route.target.session ?? "") || null);
     const key = `${routeName(index, route)}|${conversationKey(message, route.scope)}`;
     return { route, key, paneId };
   }
