@@ -404,6 +404,8 @@ export interface TeamManifestV2 {
   worktree_mode?: 'disabled' | 'detached' | 'named';
   /** Base branch of the pull requests of the team PR flow (OMC_TEAM_PR_FLOW=1 at start). Absent when the flow is off. */
   pr_flow_base_branch?: string;
+  /** Track record switch decided at team start from OMC_TEAM_TRACK_RECORD=1. Absent in older teams: off. */
+  track_record_enabled?: boolean;
   lifecycle_profile?: 'default' | 'linked_ralph';
   leader_pane_id: string | null;
   hud_pane_id: string | null;
@@ -509,6 +511,8 @@ export interface TeamConfig {
   worktree_mode?: 'disabled' | 'detached' | 'named';
   /** Base branch of the pull requests of the team PR flow (OMC_TEAM_PR_FLOW=1 at start). Absent when the flow is off. */
   pr_flow_base_branch?: string;
+  /** Track record switch decided at team start from OMC_TEAM_TRACK_RECORD=1. Absent in older teams: off. */
+  track_record_enabled?: boolean;
   lifecycle_profile?: 'default' | 'linked_ralph';
   leader_pane_id: string | null;
   hud_pane_id: string | null;
