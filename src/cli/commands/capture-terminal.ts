@@ -514,6 +514,12 @@ const SGR_SEQUENCE = /^\x1b\[[0-9;]*m$/;
 
 type TextSanitizer = (text: string) => string;
 
+// The prose pass masks the value of an Authorization header that names Bot or Bearer, of any length. The token-shaped pass
+// masks a bare Bot or Bearer token that has no header word before it.
+function maskTerminalText(text: string): string {
+  return maskSecrets(redactTokens(redactTokens(text, { prose: true }), { tokenShapedAuthorization: true }));
+}
+
 /**
  * A mask the sanitizers insert: a run of `*`, a second run after a space (`*** ***`), and the quote a mask may end with. Inside JSON that
  * quote is escaped (`***\"`), so the backslashes before it are part of the mask too.
@@ -640,7 +646,7 @@ export async function captureTerminalCommand(options: CaptureTerminalOptions): P
   // Undefined with --no-mask and nothing to redact: the capture is written as it was read.
   const sanitize: TextSanitizer | undefined =
     mask || redacting
-      ? (text) => (mask ? maskSecrets(redactTokens(redact(text), { prose: true })) : redact(text))
+      ? (text) => (mask ? maskTerminalText(redact(text)) : redact(text))
       : undefined;
   try {
     let capture: TerminalCapture;

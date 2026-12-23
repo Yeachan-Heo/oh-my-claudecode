@@ -116,6 +116,7 @@ import { lookoutCommand } from './lookout.js';
 import { mcpFilterCommand } from './mcp-filter.js';
 import { intakeCommand } from './commands/intake.js';
 import { rtkCheckCommand } from './commands/rtk-check.js';
+import { fleetCommand } from './commands/fleet.js';
 import { goalCommand } from './commands/goal.js';
 import { cronCommand } from './commands/cron.js';
 import { factoryCommand } from './commands/factory.js';
@@ -2094,7 +2095,7 @@ program
   .option('-s, --session <id>', 'The session (default: CLAUDE_CODE_SESSION_ID, which the host sets in Bash)')
   .option('--agent <key>', 'Show the list of one agent only (main or an agent id); an edit refuses it')
   .option('--json', 'Print the lists as JSON')
-  .option('--since <n>', 'events tail: the checkpoint to read after (default 0)')
+  .option('--since <n>', 'events tail and export: the checkpoint to read after (default 0)')
   .option('--limit <n>', 'events tail: at most this many records per read (1 to 10000, default 1000)')
   .option('--follow', 'events tail: keep printing new records every second')
   .option('--exit-on-stdin-eof', 'events tail with --follow: stop when stdin closes')
@@ -2283,6 +2284,7 @@ program.addCommand(lookoutCommand());
 program.addCommand(mcpFilterCommand());
 program.addCommand(intakeCommand());
 program.addCommand(rtkCheckCommand());
+program.addCommand(fleetCommand());
 program.addCommand(goalCommand());
 if (process.env.OMC_CRON === '1') program.addCommand(cronCommand());
 program.addCommand(factoryCommand());

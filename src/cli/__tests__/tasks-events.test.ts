@@ -32,7 +32,8 @@ const save = (n: number, processEnv = env()) =>
 const events = (argv: string[], options: Partial<TasksOptions> = {}) =>
   tasksCommand(['events', ...argv], { cwd: CWD, processEnv: env(), ...options });
 
-const seqsOf = (lines: string[]) => lines.map((line) => JSON.parse(line).seq);
+// Each chunk of the output is a batch of records: one JSON line per record, so a chunk is split on its newlines.
+const seqsOf = (chunks: string[]) => chunks.flatMap((chunk) => chunk.split('\n')).filter((line) => line !== '').map((line) => JSON.parse(line).seq);
 
 beforeAll(() => {
   TMP = mkdtempSync(join(tmpdir(), 'omc-tasks-events-'));
@@ -80,6 +81,33 @@ describe('omc tasks events', () => {
     expect(JSON.parse(result.stderr ?? '').code).toBe('events_journal_truncated');
   });
 
+  it('export honors --since: it writes the records after the checkpoint', async () => {
+    const lines: string[] = [];
+    const result = await events(['export'], { since: '5', write: (text: string) => lines.push(text) });
+
+    expect(result.code).toBe(0);
+    expect(seqsOf(lines)).toEqual([6, 7, 8]);
+  });
+
+  it('export ends with code 0 when the reader closes the pipe while a batch waits for drain', async () => {
+    const logs = join(TMP, 'epipe-export-logs');
+    const exportEnv = env({ OMC_TASK_LIST_LOG_DIR: logs, OMC_TASK_JOURNAL_RETAIN_ROWS: '0', OMC_TASK_JOURNAL_RETAIN_DAYS: '0' });
+    L.recordListCall(
+      { session_id: 'epipe-export-session', tool_name: LIST_TOOL, tool_input: { items: [{ content: 'task 1', status: 'pending' }] }, tool_use_id: 'epipe-export-1' },
+      exportEnv,
+    );
+    const writeSpy = vi.spyOn(process.stdout, 'write').mockImplementation((() => false) as unknown as typeof process.stdout.write);
+    try {
+      const running = events(['export'], { processEnv: exportEnv });
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      process.stdout.emit('error', Object.assign(new Error('write EPIPE'), { code: 'EPIPE' }));
+      const result = await running;
+      expect(result.code).toBe(0);
+    } finally {
+      writeSpy.mockRestore();
+    }
+  });
+
   it('export waits for stdout to drain when the stream applies backpressure between batches', async () => {
     const logs = join(TMP, 'backpressure-logs');
     for (let n = 1; n <= 2; n += 1) {
@@ -114,6 +142,27 @@ describe('omc tasks events', () => {
     }
   });
 
+  it('tail ends with code 0 when the reader closes the pipe while a record waits for drain', async () => {
+    const logs = join(TMP, 'epipe-logs');
+    L.recordListCall(
+      { session_id: 'epipe-session', tool_name: LIST_TOOL, tool_input: { items: [{ content: 'task 1', status: 'pending' }] }, tool_use_id: 'epipe-1' },
+      env({ OMC_TASK_LIST_LOG_DIR: logs, OMC_TASK_JOURNAL_RETAIN_ROWS: '0', OMC_TASK_JOURNAL_RETAIN_DAYS: '0' }),
+    );
+    const writeSpy = vi.spyOn(process.stdout, 'write').mockImplementation((() => false) as unknown as typeof process.stdout.write);
+    try {
+      const running = tasksCommand(['events', 'tail'], {
+        cwd: CWD,
+        processEnv: env({ OMC_TASK_LIST_LOG_DIR: logs, OMC_TASK_JOURNAL_RETAIN_ROWS: '0', OMC_TASK_JOURNAL_RETAIN_DAYS: '0' }),
+      });
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      process.stdout.emit('error', Object.assign(new Error('write EPIPE'), { code: 'EPIPE' }));
+      const result = await running;
+      expect(result.code).toBe(0);
+    } finally {
+      writeSpy.mockRestore();
+    }
+  });
+
   it('follows new records until stdin closes, then exits 0', async () => {
     const stdin = new PassThrough();
     const lines: string[] = [];
@@ -138,7 +187,9 @@ describe('omc tasks events', () => {
   });
 
   it('follows a backlog of more records than one batch without waiting a second between full batches', async () => {
-    const since = L.readJournal(0, 1, env()).floor - 1;
+    const retained = L.readJournal(0, 1, env());
+    if (retained.floor === null) throw new Error('a pruned journal is read with its listing');
+    const since = retained.floor - 1;
     const expected = L.readJournal(Math.max(since, 0), 1000, env()).records.length;
     expect(expected).toBeGreaterThanOrEqual(3);
     const stdin = new PassThrough();
@@ -216,6 +267,75 @@ describe('omc tasks events export with an unreadable record in the middle of the
     expect(result.code).toBe(2);
     expect(JSON.parse(result.stderr ?? '')).toEqual({ code: 'events_journal_hole', seq: 2 });
     expect(existsSync(join(CWD, 'hole.jsonl'))).toBe(false);
+  });
+});
+
+describe('omc tasks events with a record missing from the middle of the journal', () => {
+  const missingLogs = () => join(TMP, 'missing-logs');
+
+  beforeAll(() => {
+    for (let n = 1; n <= 3; n += 1) {
+      L.recordListCall(
+        { session_id: 'missing-session', tool_name: LIST_TOOL, tool_input: { items: Array.from({ length: n }, (_, i) => ({ content: `task ${i + 1}`, status: 'pending' })) }, tool_use_id: `missing-${n}` },
+        env({ OMC_TASK_LIST_LOG_DIR: missingLogs(), OMC_TASK_JOURNAL_RETAIN_ROWS: '0', OMC_TASK_JOURNAL_RETAIN_DAYS: '0' }),
+      );
+    }
+    rmSync(join(missingLogs(), 'journal', '000000000002.json'));
+  });
+
+  it('tail prints the records before the gap and exits 2 with events_journal_hole', async () => {
+    const lines: string[] = [];
+    const result = await events(['tail'], { processEnv: env({ OMC_TASK_LIST_LOG_DIR: missingLogs() }), write: (text: string) => lines.push(text) });
+
+    expect(result.code).toBe(2);
+    expect(JSON.parse(result.stderr ?? '')).toEqual({ code: 'events_journal_hole', seq: 2 });
+    expect(seqsOf(lines)).toEqual([1]);
+  });
+
+  it('export refuses the whole journal with the same hole and writes no file', async () => {
+    const result = await events(['export', 'missing.jsonl'], { processEnv: env({ OMC_TASK_LIST_LOG_DIR: missingLogs() }) });
+
+    expect(result.code).toBe(2);
+    expect(JSON.parse(result.stderr ?? '')).toEqual({ code: 'events_journal_hole', seq: 2 });
+    expect(existsSync(join(CWD, 'missing.jsonl'))).toBe(false);
+  });
+});
+
+describe('omc tasks events with the newest record missing from the journal', () => {
+  const lastLogs = () => join(TMP, 'last-logs');
+
+  beforeAll(() => {
+    for (let n = 1; n <= 3; n += 1) {
+      L.recordListCall(
+        { session_id: 'last-session', tool_name: LIST_TOOL, tool_input: { items: Array.from({ length: n }, (_, i) => ({ content: `task ${i + 1}`, status: 'pending' })) }, tool_use_id: `last-${n}` },
+        env({ OMC_TASK_LIST_LOG_DIR: lastLogs(), OMC_TASK_JOURNAL_RETAIN_ROWS: '0', OMC_TASK_JOURNAL_RETAIN_DAYS: '0' }),
+      );
+    }
+    rmSync(join(lastLogs(), 'journal', '000000000003.json'));
+  });
+
+  it('tail prints the records before the missing newest one and exits 2 with events_journal_hole', async () => {
+    const lines: string[] = [];
+    const result = await events(['tail'], { processEnv: env({ OMC_TASK_LIST_LOG_DIR: lastLogs() }), write: (text: string) => lines.push(text) });
+
+    expect(result.code).toBe(2);
+    expect(JSON.parse(result.stderr ?? '')).toEqual({ code: 'events_journal_hole', seq: 3 });
+    expect(seqsOf(lines)).toEqual([1, 2]);
+  });
+
+  it('tail refuses a checkpoint right before the missing record as truncated, with the floor after the head', async () => {
+    const result = await events(['tail'], { since: '2', processEnv: env({ OMC_TASK_LIST_LOG_DIR: lastLogs() }), write: () => {} });
+
+    expect(result.code).toBe(2);
+    expect(JSON.parse(result.stderr ?? '')).toEqual({ code: 'events_journal_truncated', since: 2, floor: 4, head: 3 });
+  });
+
+  it('export refuses the journal with the same hole and writes no file', async () => {
+    const result = await events(['export', 'last.jsonl'], { processEnv: env({ OMC_TASK_LIST_LOG_DIR: lastLogs() }) });
+
+    expect(result.code).toBe(2);
+    expect(JSON.parse(result.stderr ?? '')).toEqual({ code: 'events_journal_hole', seq: 3 });
+    expect(existsSync(join(CWD, 'last.jsonl'))).toBe(false);
   });
 });
 
