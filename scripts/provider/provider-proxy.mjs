@@ -1612,7 +1612,9 @@ function startServer(opts, auth, clientToken, onReady) {
       // Per-request context: the path and method must travel with this request alone, because a
       // retry resumes after a sleep while other requests run through the same handler.
       const pathOnly = target.split('?')[0];
-      if (pathOnly === '/v1/messages/count_tokens' && (wire.usesTranslation(models) || wire.usesTranslation(fallbackRoute?.models))) {
+      // The fallback route sends requests to its tiers and to its vision agent only (vision.prepareTurn); other extra models never get one.
+      const fallbackAgents = fallbackRoute ? Object.fromEntries(Object.entries(fallbackRoute.models.extra).filter(([, entry]) => entry.vision === true && entry.agent === true)) : {};
+      if (pathOnly === '/v1/messages/count_tokens' && (wire.usesTranslation(models) || wire.usesTranslation({ ...fallbackRoute?.models, extra: fallbackAgents }))) {
         status = 404;
         sendJson(res, 404, { type: 'error', error: { type: 'not_found_error', message: 'count_tokens is not available through this provider' } });
         return;

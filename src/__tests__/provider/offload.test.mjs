@@ -240,12 +240,18 @@ describe.skipIf(process.platform === 'win32')('offload worker (provider-offload.
   }, SLOW);
 
   it('refuses a task whose tier uses wireApi kiro, with no provider call', async () => {
-    const ctx = await setup({ models: { ...MODELS, haiku: { id: 'small-model', wireApi: 'kiro' } } });
+    // opus and sonnet translate too: a profile translates all of its tiers or none (profile.cjs requireFields), so only then it loads.
+    const models = {
+      opus: { id: 'big-model', wireApi: 'chat-completions' },
+      sonnet: { id: 'mid-model', wireApi: 'chat-completions' },
+      haiku: { id: 'small-model', wireApi: 'kiro' },
+    };
+    const ctx = await setup({ models });
     ctx.env.OMC_KIRO = '1';
     writeFileSync(join(ctx.project, 'notes.txt'), 'n\n');
     const { code, answer } = await run(ctx, { task: 'sum', text: 'q', files: ['notes.txt'] });
     expect(code).toBe(2);
-    expect(answer.error).toContain('wireApi kiro');
+    expect(answer.error).toContain('offload does not run on a Kiro tier');
     expect(answer.error).not.toContain(KEY);
     expect(ctx.provider.requests).toHaveLength(0);
   }, SLOW);
