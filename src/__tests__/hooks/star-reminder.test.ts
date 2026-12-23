@@ -348,13 +348,37 @@ describe('star reminder line at session start (session-start.mjs)', () => {
     expect(readState().shownAt).toBeNull();
   }, 60_000);
 
-  it('stays silent with the switch off and writes no state and no gh call', () => {
+  it('stays silent with the switch off or unset, and the stored state stays as it was', () => {
+    // A stored state that would show the line with the switch on: the switch alone keeps it hidden.
+    seedState({ checkedAt: new Date().toISOString(), starred: false, shownAt: null });
+    for (const config of [{ silentAutoUpdate: false }, { starReminder: false }]) {
+      setConfig(config);
+      const { out } = runStart({});
+      expect(out.systemMessage ?? '').not.toContain(LINE);
+      expect(readState()).toMatchObject({ starred: false, shownAt: null });
+    }
+  }, 60_000);
+
+  it('makes no gh call with the switch off, even when the check is due', async () => {
+    // No state yet, so the check is due: only the switch keeps gh from running.
     setConfig({ silentAutoUpdate: false });
 
     const { out } = runStart({});
     expect(out.systemMessage ?? '').not.toContain(LINE);
-    expect(existsSync(stateFile)).toBe(false);
+    // The check runs in a background child: wait for it before asserting that gh was not called.
+    await new Promise((resolve) => setTimeout(resolve, 1_000));
     expect(existsSync(marker)).toBe(false);
+    expect(existsSync(stateFile)).toBe(false);
+  }, 60_000);
+
+  it('does not show the request to an Agent SDK run', () => {
+    setConfig({ starReminder: true });
+    seedState({ checkedAt: new Date().toISOString(), starred: false, shownAt: null });
+
+    for (const entrypoint of ['sdk-ts', 'sdk-py']) {
+      expect(runStart({}, { env: { CLAUDE_CODE_ENTRYPOINT: entrypoint } }).out.systemMessage ?? '').not.toContain(LINE);
+    }
+    expect(readState().shownAt).toBeNull();
   }, 60_000);
 
   it('checks in the background, returns within the hook budget, and then stops asking', async () => {
@@ -378,7 +402,7 @@ describe('star reminder line at session start (session-start.mjs)', () => {
     const empty = join(root, 'no-gh');
     mkdirSync(empty, { recursive: true });
 
-    const { ms } = runStart({}, { pathDirs: [empty] });
+    const { ms } = runStart({}, { env: { PATH: empty } });
     expect(ms).toBeLessThan(5_000);
 
     await waitFor(() => existsSync(stateFile));
