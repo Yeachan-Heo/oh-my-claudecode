@@ -27,6 +27,7 @@ import { identity, pathIdentity, publishCacheOccupancy, readOccupiedPluginRoots 
 import { SESSION_OWNER_PROBE_MS, claimSession, ownershipMode, resolveHostPid } from './lib/session-owner.mjs';
 import { loadContextText, loadEnvelope } from './lib/context-text-loader.mjs';
 import { changeWindowAdvisory } from './lib/change-window.mjs';
+import { presenceHintCheck } from './lib/presence-hint.mjs';
 import { wishSummary } from './lib/wishlist.mjs';
 import { isTruthyProviderFlag } from './lib/provider-env-helpers.mjs';
 import { resolveInnerTimeoutMs } from './lib/hook-timeout.cjs';
@@ -183,6 +184,8 @@ const POST_TOOL_FAILURE_PROCESS_PROBE_MAX_MS = 2000;
 const SESSION_START_HOOK_TIMEOUT_MS = 5000;
 const SESSION_START_OCCUPANCY_PROBE_MAX_MS = 2000;
 const SESSION_START_OUTPUT_RESERVE_MS = 750;
+// The presence line is the least important context, so its read gets a short share of the inner budget.
+const SESSION_START_PRESENCE_BUDGET_MS = 1000;
 const ABSORBED_STEP_BUDGET_MS = 1000;
 const WORKSPACE_TREE_BUDGET_MS = 400;
 const POST_TOOL_FAILURE_DEFERRED_WAIT_MS = 30_000;
@@ -2378,6 +2381,16 @@ async function main() {
       messages.push(MODEL_ROUTING_OVERRIDE_MESSAGE);
     }
 
+    // The record is committed only after the output carries the line (see below).
+    let commitPresenceLine = () => {};
+    const presenceBudgetMs = Math.min(SESSION_START_PRESENCE_BUDGET_MS, SESSION_START_INNER_MS - performance.now() - SESSION_START_OUTPUT_RESERVE_MS);
+    const presence = presenceBudgetMs > 0
+      ? await presenceHintCheck(join(omcRoot, 'state'), sessionId, true, presenceBudgetMs)
+      : { line: '', commit() {} };
+    const presenceLine = presence.line;
+    commitPresenceLine = presence.commit;
+    if (presenceLine) messages.push(presenceLine);
+
     // Check for ralph loop state
     // Session-scoped ONLY when session_id exists — no legacy fallback
     let ralphState = null;
@@ -2833,6 +2846,7 @@ ${framed}
         };
       }
       console.log(JSON.stringify(output));
+      if (presenceLine && additionalContext.includes(presenceLine)) commitPresenceLine();
       // Recorded only after the line reached the output: a cut line is asked again at the next startup.
       if (starReminderLine && output.systemMessage?.includes(starReminderLine)) {
         try { markStarReminderShown(Date.now()); } catch { /* the request repeats next session */ }

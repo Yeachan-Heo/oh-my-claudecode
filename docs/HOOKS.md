@@ -1541,6 +1541,10 @@ Each matching notification then starts one extra node process, so add it only if
 |----------|---------|-------------|
 | `OMC_GRAPH_WAITS` | (unset) | `1` enables `human-ask` nodes: a node that waits for a person's answer without blocking its sibling branches. Descriptors with such a node are refused without it. With `omc graph run --suspend-when-blocked`, a run whose only remaining work is an open question exits 22; rerun it with the same run id to resume. A run interrupted before its first committed step is refused on rerun (exit 20). |
 
+## User Presence Hint
+
+With `OMC_PRESENCE_HINT=1`, the SessionStart hook adds a `user_presence=<state>` line to its context, and the UserPromptSubmit hook adds the line when the state has changed since the last reading. The hint is off unless the switch is set. The presence variables are listed in [REFERENCE.md](REFERENCE.md#user-presence-switches).
+
 ## Scripted Cron and Plan Switches
 
 Both features are off unless their variable is set; the command is not registered otherwise.
