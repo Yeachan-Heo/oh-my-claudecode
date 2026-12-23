@@ -29,7 +29,6 @@ const BODY_LIMIT_BYTES = 64 * 1024;
 const WATCH_TIMEOUT_MS = 25_000;
 /** How many coordinator calls one open-items read runs at the same time. */
 const SESSION_CALLS_AT_ONCE = 4;
-const LOOPBACK_HOSTNAMES = ['localhost', '127.0.0.1', '[::1]'];
 
 /** Loopback addresses in the forms a host argument and a Host header use. */
 export function isLoopbackHost(host: string): boolean {
@@ -188,7 +187,8 @@ export function createHubServer(options: HubServerOptions): Server {
   const { env, secret, publicUrl } = options;
   const coordinatorEnv = coordinatorEnvOf(env);
   const call: HubCall = options.call ?? ((name, args) => callCoordinatorTool(name, args, { env: coordinatorEnv }));
-  const allowedHostnames = new Set([...LOOPBACK_HOSTNAMES, ...(publicUrl ? [publicUrl.hostname.toLowerCase()] : [])]);
+  // A Host header is accepted when isLoopbackHost, the same predicate the CLI uses for --host, or when it is the public URL host.
+  const publicHostname = publicUrl?.hostname.toLowerCase();
   const secretDigest = secret === undefined ? undefined : digest(secret);
   const secureCookie = publicUrl?.protocol === 'https:';
 
@@ -322,7 +322,7 @@ export function createHubServer(options: HubServerOptions): Server {
 
   async function handle(req: IncomingMessage, res: ServerResponse): Promise<void> {
     const hostname = hostnameOf(headerText(req, 'host'));
-    if (hostname === undefined || !allowedHostnames.has(hostname)) {
+    if (hostname === undefined || !(isLoopbackHost(hostname) || hostname === publicHostname)) {
       return sendError(res, 403, 'host_not_allowed', 'the Host header is neither loopback nor the public URL host');
     }
     const url = new URL(req.url ?? '/', 'http://hub.invalid');

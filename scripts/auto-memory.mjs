@@ -56,8 +56,9 @@ const SUMMARY_ROLE = 'You merge the extracts of earlier sessions of one software
 const SKILL_HEADING = /^## ([a-z0-9][a-z0-9-]{1,60})\s*$/;
 const SKILL_NAME = /^[a-z0-9][a-z0-9-]{1,60}$/;
 
+// Masked before it is cut: a secret that crossed the cut would no longer match the mask.
 const clip = (text, max) => {
-  const value = String(text ?? '');
+  const value = mask(String(text ?? ''));
   return value.length > max ? `${value.slice(0, max)}...` : value;
 };
 
@@ -72,8 +73,9 @@ export function condense(entries) {
     else if (entry.kind === 'tool_result') lines.push(`${tag}RESULT: ${clip(entry.text, 300)}`);
     else if (entry.kind === 'compaction') lines.push('[context compacted]');
   }
-  const text = lines.join('\n');
-  return mask(text.length > CONDENSED_CHARS ? text.slice(text.length - CONDENSED_CHARS) : text);
+  // Masked as a whole before the newest window is taken: the window start may cut a secret that spans the joined text.
+  const text = mask(lines.join('\n'));
+  return text.length > CONDENSED_CHARS ? text.slice(text.length - CONDENSED_CHARS) : text;
 }
 
 const extractPrompt = (condensed) => `${EXTRACTION_LINE}\nWrite the extract of the transcript below.\n\n<transcript>\n${condensed}\n</transcript>\n`;

@@ -3,7 +3,7 @@ import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { appendCoordinatorEvent, coordinatorEventsPath } from '../../../scripts/lib/coordinator-events.mjs';
+import { appendCoordinatorEvent, coordinatorEventsPath, recordTurnCompleted } from '../../../scripts/lib/coordinator-events.mjs';
 import { readEvents, watchEvents } from '../events.js';
 import { callCoordinatorTool } from '../tools.js';
 
@@ -43,6 +43,14 @@ describe('coordinator events', () => {
     expect(typeof row.created_at).toBe('string');
     expect(String(row.last_assistant_message)).toContain('***');
     expect(rows[0]).not.toContain('sk-abcdefghijklmnopqrstuvwxyz123456');
+  });
+
+  it('masks a secret in the last assistant message that crosses the cut to TURN_TEXT_MAX_CHARS', () => {
+    const key = 'events-boundary-key';
+    // The token starts at 15990: the cut at 16000 keeps its first ten characters, which the mask cannot match alone.
+    const message = `${'ok '.repeat(10_000).slice(0, 15_990)}AKIAIOSFODNN7EXAMPLE and more`;
+    expect(recordTurnCompleted({ session_id: 'boundary-session', last_assistant_message: message }, { OMC_COORDINATOR_SESSION_KEY: key })).toBe(true);
+    expect(readFileSync(coordinatorEventsPath(key), 'utf8')).not.toContain('IOSFOD');
   });
 
   it('twenty parallel appends from twenty processes give twenty valid rows', async () => {

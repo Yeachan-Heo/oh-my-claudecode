@@ -61,6 +61,28 @@ describe('read_artifacts', () => {
     expect(paths).toEqual(['artifacts/report.txt', 'plans/plan.md']);
   });
 
+  it('the listing does not follow a symbolic link out of the root, to a file or to a directory', async () => {
+    const outsideFile = join(repo, 'outside-listed.txt');
+    const outsideDir = join(repo, 'outside-listed');
+    const fileLink = join(repo, '.omc', 'artifacts', 'listed-link.txt');
+    const dirLink = join(repo, '.omc', 'plans', 'listed-dir');
+    mkdirSync(outsideDir, { recursive: true });
+    writeFileSync(outsideFile, 'outside\n');
+    writeFileSync(join(outsideDir, 'loot.txt'), 'loot\n');
+    symlinkSync(outsideFile, fileLink);
+    symlinkSync(outsideDir, dirLink);
+    try {
+      const result = await callCoordinatorTool('read_artifacts', { session: KEY }, CALL);
+      const paths = (result as { data: { files: Array<{ path: string }> } }).data.files.map((file) => file.path).sort();
+      expect(paths).toEqual(['artifacts/report.txt', 'plans/plan.md']);
+    } finally {
+      rmSync(fileLink, { force: true });
+      rmSync(dirLink, { force: true });
+      rmSync(outsideFile, { force: true });
+      rmSync(outsideDir, { recursive: true, force: true });
+    }
+  });
+
   it('reads one file by its relative path', async () => {
     const result = await callCoordinatorTool('read_artifacts', { session: KEY, path: 'plans/plan.md' }, CALL);
     expect(result).toMatchObject({ ok: true, data: { path: 'plans/plan.md', content: '# plan\n' } });

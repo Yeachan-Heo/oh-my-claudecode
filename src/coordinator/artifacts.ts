@@ -1,4 +1,4 @@
-import { existsSync, readdirSync, readFileSync, realpathSync, statSync } from 'node:fs';
+import { existsSync, lstatSync, readdirSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import { isAbsolute, join, relative, sep } from 'node:path';
 import { appendCoordinatorEvent } from '../../scripts/lib/coordinator-events.mjs';
 import { maskSecrets } from '../../scripts/lib/jev-mask.mjs';
@@ -41,16 +41,16 @@ function rootOf(key: string, fallback: string): string {
   return omcRootOf(dir);
 }
 
+// Symbolic links are skipped, not followed: a link to a file or a directory outside the root would list paths outside it.
 function walk(root: string, relativeDir: string, out: Array<{ path: string; bytes: number }>): void {
   const dir = join(root, relativeDir);
-  if (!existsSync(dir)) return;
-  for (const name of readdirSync(dir)) {
+  if (!existsSync(dir) || !lstatSync(dir).isDirectory()) return;
+  for (const entry of readdirSync(dir, { withFileTypes: true })) {
     if (out.length >= MAX_LISTED) return;
-    const rel = `${relativeDir}/${name}`;
-    const full = join(root, rel);
-    const info = statSync(full);
-    if (info.isDirectory()) walk(root, rel, out);
-    else if (info.isFile()) out.push({ path: rel, bytes: info.size });
+    if (entry.isSymbolicLink()) continue;
+    const rel = `${relativeDir}/${entry.name}`;
+    if (entry.isDirectory()) walk(root, rel, out);
+    else if (entry.isFile()) out.push({ path: rel, bytes: lstatSync(join(root, rel)).size });
   }
 }
 
