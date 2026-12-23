@@ -6,7 +6,7 @@
  */
 
 import { Buffer } from 'node:buffer';
-import { getOmcRoot } from '../../lib/worktree-paths.js';
+import { getOmcRoot, resolveSessionStateAnchor } from '../../lib/worktree-paths.js';
 import { readSavingsRows, savingsLogPath, type SavingsRow } from '../../../scripts/lib/compress-savings-log.mjs';
 import { readRegularFile } from '../../../scripts/lib/regular-file.mjs';
 import {
@@ -144,7 +144,7 @@ export function compressStatsCommand(
   }
   let rows: SavingsRow[];
   try {
-    rows = readSavingsRows(savingsLogPath(getOmcRoot(directory)), windowStart(since, now));
+    rows = readSavingsRows(savingsLogPath(getOmcRoot(resolveSessionStateAnchor(directory))), windowStart(since, now));
   } catch (error) {
     console.error(`omc compress stats: ${(error as Error).message}`);
     return 1;

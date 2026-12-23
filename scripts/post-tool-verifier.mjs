@@ -1528,10 +1528,11 @@ function cutText(toolName, text, data, mode, stateRoot) {
   const indexed = indexOn && !shadow
     ? indexOriginal(stateRoot, { session, agent: data.agent_id || data.agentId || null, toolName, text })
     : null;
-  // A JSON result carries its own marker and original; the other kinds get the original stored here and the marker added.
+  // A JSON result from the generic compressor carries its own marker and original. A filtered result gets neither from it (its
+  // store is null), so the original is stored here and the marker added whatever the kind.
   // Shadow mode names the path (and, with the index on, the sha12) the original would have, so its saving has the size of the
   // `on` mode row.
-  if (kind !== 'json') {
+  if (filter || kind !== 'json') {
     const path = shadow ? originalPath(stateRoot ?? '', session, text) : storeOriginal(stateRoot, session, text).path;
     const sha12 = shadow && indexOn ? basename(path, '.txt') : indexed;
     const compressedBytes = Buffer.byteLength(out, 'utf8');

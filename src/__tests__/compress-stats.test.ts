@@ -4,6 +4,7 @@
  * it directly, except the retention test, which goes through the writer.
  */
 
+import { execFileSync } from 'node:child_process';
 import { mkdtempSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, relative } from 'node:path';
@@ -319,5 +320,31 @@ describe('omc compress simulate', () => {
 
     expect(result.code).toBe(1);
     expect(result.err).toContain('missing.log');
+  });
+});
+
+describe('omc compress stats without OMC_STATE_DIR', () => {
+  it('reads the log the hook writes under the git root when run from a subdirectory', () => {
+    const repo = mkdtempSync(join(tmpdir(), 'omc-compress-stats-repo-'));
+    const savedStateDir = process.env.OMC_STATE_DIR;
+    delete process.env.OMC_STATE_DIR;
+    try {
+      execFileSync('git', ['init', '-q', repo]);
+      const sub = join(repo, 'pkg', 'inner');
+      mkdirSync(sub, { recursive: true });
+      // The hook writes its log under the git root, not under the directory it runs in.
+      const file = savingsLogPath(getOmcRoot(repo));
+      mkdirSync(dirname(file), { recursive: true });
+      writeFileSync(file, `${JSON.stringify(row({ before: 1000, after: 200 }))}\n`);
+
+      const result = capture(() => compressStatsCommand({ json: true }, sub, NOW));
+
+      expect(result.code).toBe(0);
+      expect(JSON.parse(result.out)).toMatchObject({ rows: 1, before: 1000, after: 200, saved: 800 });
+    } finally {
+      if (savedStateDir === undefined) delete process.env.OMC_STATE_DIR;
+      else process.env.OMC_STATE_DIR = savedStateDir;
+      rmSync(repo, { recursive: true, force: true });
+    }
   });
 });
