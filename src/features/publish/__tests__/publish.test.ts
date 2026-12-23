@@ -285,6 +285,10 @@ describe('T1c the page holds no secret of the Jev masks, of the Cookie and Autho
     ['a ParameterKey and ParameterValue pair with a password name', '{"ParameterKey":"DBPassword","ParameterValue":"Zmyslone77"}', 'Zmyslone77'],
     ['a password label with a trailing space and its value on the next line', 'password: \nZmyslone77', 'Zmyslone77'],
     ['a YAML block password whose value is on the next line', 'password: |\n  Zmyslone77', 'Zmyslone77'],
+    ['a YAML folded password block', 'password: >-\n  Zmyslone77', 'Zmyslone77'],
+    ['a YAML folded token block', 'token: >-\n  Zmyslone77', 'Zmyslone77'],
+    ['a YAML literal password block, its first line', 'password: |\n  Zmyslone77\n  Zmyslone88', 'Zmyslone77'],
+    ['a YAML literal password block, its second line', 'password: |\n  Zmyslone77\n  Zmyslone88', 'Zmyslone88'],
     ['a private key built from concatenated string lines', 'const privateKey = "-----BEGIN PRIVATE KEY-----\\n" +\n"MIIEfakeZmyslone1234\\n" +\n"-----END PRIVATE KEY-----"', 'MIIEfakeZmyslone1234'],
   ];
 
@@ -300,6 +304,43 @@ describe('T1c the page holds no secret of the Jev masks, of the Cookie and Autho
     });
     expect(result.exitCode).toBe(0);
     expect((await pageTexts(calls)).join('\n')).not.toContain(secret);
+  });
+});
+
+describe('T1 render: a YAML block under a secret label is masked, the text after the block is not', () => {
+  it.each([
+    ['a folded password block', 'password: >-\n  Zmyslone77\n  Zmyslone88'],
+    ['a literal token block', 'token: |\n  Zmyslone77\n  Zmyslone88'],
+    ['a keep-chomping password block in a list item', '- password: >+\n    Zmyslone77\n    Zmyslone88'],
+  ])('masks every line indented deeper than %s, and keeps the text after the block', (_label, block) => {
+    const session: PublishSession = {
+      id: 'abc',
+      title: 'Demo',
+      messages: [{ role: 'user', text: `config:\n${block}\nplain text after the block` }],
+    };
+    const text = redactSession(session).session.messages[0]?.text ?? '';
+    expect(text).not.toContain('Zmyslone77');
+    expect(text).not.toContain('Zmyslone88');
+    expect(text).toContain('config:\n');
+    expect(text).toMatch(/\nplain text after the block$/);
+  });
+});
+
+describe('T1d a staging folder that cannot be made ends the publish with an error result', () => {
+  it('returns exit 1 and sends nothing when the state folder is a file', async () => {
+    writeFileSync(join(root, '.omc'), 'not a folder');
+    const { fetchFn, calls } = cloudflareFake({ projectStatus: 200 });
+    const result = await publishSession({
+      projectRoot: root,
+      sessionId: 'abc',
+      targets: [textTarget(['hello'])],
+      confirm: true,
+      env: CLOUD_ENV,
+      fetchFn,
+    });
+    expect(result.exitCode).toBe(1);
+    expect(result.lines.join('\n')).toContain('Publish failed');
+    expect(calls).toHaveLength(0);
   });
 });
 

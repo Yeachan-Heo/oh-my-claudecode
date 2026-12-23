@@ -76,6 +76,12 @@ const BEARER_LABEL = /\bBearer(?=[ \t]+(?:password|passwd|passphrase)["']?[ \t]*
  */
 const SECRET_LABEL_QUOTE =
   /(?:(?:key|token|secret|password|passwd|passphrase|pwd|pass|credentials?)["']?[ \t]*[:=]|--(?:password|passwd|passphrase|token|secret|pwd|pass)[ \t]+)[ \t]*(?<quote>["'])/gi;
+/**
+ * A secret label that opens a YAML block scalar (`password: >-`, `token: |`, `- password: >+`, with an optional indentation indicator,
+ * chomping indicator, tag or comment). Group 1 is the column of the key, group 2 the label through its separator; the indicators are masked.
+ */
+const SECRET_BLOCK_HEADER =
+  /^([ \t]*(?:-[ \t]+)*)([\w.-]*?(?:key|token|secret|password|passwd|passphrase|pwd|pass|credentials?)["']?[ \t]*[:=][ \t]*(?:[!&]\S*[ \t]+)?)[|>](?:[1-9][+-]?|[+-][1-9]?)?(?:[ \t]+#[^\r\n]*)?\r?$/i;
 /** The most characters of a quoted value that are masked. A value that does not close within the limit is masked to the end of the text. */
 const QUOTED_SECRET_LIMIT = 2000;
 /**
@@ -155,6 +161,35 @@ function maskQuotedSecrets(text: string): string {
 }
 
 /**
+ * Masks every line of a YAML block scalar that follows a secret label: the header's indicators, then each following line indented deeper
+ * than the key, blank lines included while the block lasts. The block ends at the first non-blank line at or left of the key's column;
+ * that line and the text after it are left as they are. Runs before the other masks, so they read no block indicator that was masked.
+ */
+function maskBlockScalars(text: string): string {
+  const lines = text.split('\n');
+  let column = -1;
+  for (let index = 0; index < lines.length; index++) {
+    const line = lines[index] ?? '';
+    const cr = line.endsWith('\r') ? '\r' : '';
+    if (column >= 0) {
+      if (line.trim() === '') continue;
+      const indent = line.length - line.trimStart().length;
+      if (indent > column) {
+        lines[index] = `${line.slice(0, indent)}****${cr}`;
+        continue;
+      }
+      column = -1;
+    }
+    const header = SECRET_BLOCK_HEADER.exec(line);
+    if (header) {
+      column = header[1]?.length ?? 0;
+      lines[index] = `${header[1]}${header[2]}****${cr}`;
+    }
+  }
+  return lines.join('\n');
+}
+
+/**
  * Masks what the key-shape rules leave open: a quoted value after a secret label or flag, then the rest of a line after a password
  * label with an unquoted value. Ordinary code can be masked too; the page is never refused for it.
  */
@@ -175,7 +210,7 @@ export function redactSession(session: PublishSession): { session: PublishSessio
     // next: they read the field names and key headers (`{"Key":"DB_PASSWORD","Value":"x"}`), which a label rule would mask before they are
     // read. Then the assigned-value rules and the token rules run again until the text stops changing: each can expose a value that the other
     // one masks.
-    let masked: string = maskSecrets(text.replace(BEARER_LABEL, '$&,'), { keepGitHashes: true });
+    let masked: string = maskSecrets(maskBlockScalars(text).replace(BEARER_LABEL, '$&,'), { keepGitHashes: true });
     for (let pass = 0; pass < MASK_PASSES; pass++) {
       const next: string = redactTokens(maskAssignedSecrets(masked), { keyShapes: true });
       if (next === masked) break;
