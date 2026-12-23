@@ -33,6 +33,7 @@ import {
   ADAPTERS,
   isAllowedMediaUrl,
   providerChain,
+  providerMessage,
   readMediaConfig,
   saveDownload,
   timeoutFor,
@@ -215,6 +216,18 @@ describe('media providers: settings, chain and adapters (08.2)', () => {
     const started = ADAPTERS.fal.start({ kind: 'video', prompt: 'x', config, env: { FAL_KEY: 'SECRETKEY123' } });
     await expect(started).rejects.toThrow(/500/);
     await expect(started).rejects.not.toThrow(/SECRETKEY123/);
+  });
+
+  it('fal: the key is removed from an error body before the body is cut to the excerpt', async () => {
+    const key = 'Q'.repeat(80);
+    const base = await localServer((_req, res) => {
+      res.writeHead(500, { 'content-type': 'text/plain' });
+      res.end(`${'x'.repeat(240)}${key}`);
+    });
+    const config = readMediaConfig(configDirWith({ media: { falBaseUrl: base, models: { video: { fal: 'fal-ai/t' } } } }));
+    const env = { FAL_KEY: key };
+    const error = await ADAPTERS.fal.start({ kind: 'video', prompt: 'x', config, env }).catch((caught: unknown) => caught);
+    expect(providerMessage(error, env)).not.toMatch(/Q/);
   });
 
   it('fal: the start is not cut to one request window; it gets the time left until the attempt deadline', async () => {

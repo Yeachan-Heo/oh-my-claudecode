@@ -143,7 +143,7 @@ function transientError(message) {
   return Object.assign(new Error(message), { transient: true });
 }
 
-/** A non-2xx reply. Only 429 and 5xx are transient. The text is the provider's own error, cut to the excerpt length. */
+/** A non-2xx reply. Only 429 and 5xx are transient. The text is the provider's own error, whole: providerMessage removes the key before it cuts the message. */
 function httpError(what, response, text) {
   const transient = response.status === 429 || response.status >= 500;
   return Object.assign(new Error(`${what} failed (${response.status})${text ? `: ${text}` : ''}`), { transient });
@@ -163,7 +163,7 @@ async function falFetch(url, key, { method = 'GET', body, timeoutMs = REQUEST_TI
   } catch (error) {
     throw transientError(`fal request failed (${error?.cause?.code ?? error?.name ?? 'network error'})`);
   }
-  if (!response.ok) throw httpError('fal request', response, excerpt(await response.text().catch(() => '')));
+  if (!response.ok) throw httpError('fal request', response, await response.text().catch(() => ''));
   return response;
 }
 
