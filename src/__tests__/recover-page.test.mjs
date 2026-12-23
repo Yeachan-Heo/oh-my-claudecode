@@ -2,9 +2,10 @@
 import { describe, expect, it, vi } from 'vitest';
 import process from 'process';
 import { spawnSync } from 'node:child_process';
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import {
   main,
   pivotCandidates,
@@ -242,6 +243,52 @@ describe('recoverPage API-first pivot', () => {
     expect(result.tried.at(-1)).toEqual({ route: 'api-pivot', outcome: 'ok' });
   });
 
+  it('gives the pivot its own time budget when the archive routes have used the first one', async () => {
+    let clock = 0;
+    const web = fakeWeb((url) => (url === API_URL ? { body: JSON.stringify({ text: 'x'.repeat(4096) }) } : null));
+    const fetch = async (url, init) => {
+      if (!String(url).startsWith('https://ex.com/')) clock += 100_000;
+      return web.fetch(url, init);
+    };
+
+    const result = await recoverPage(ARTICLE_URL, { fetch, env: { OMC_PAGE_RECOVERY: '1' }, now: () => clock, pivot: true });
+
+    expect(web.urls()).toContain(API_URL);
+    expect(result).toMatchObject({ ok: true, route: 'api-pivot', source: API_URL });
+  });
+
+  it('lists as next only the addresses no JSON answer settled, after a pivot run that found nothing', async () => {
+    const web = fakeWeb((url) => (ladderMisses(url) ? null : { body: page(6144, 'Just a moment...') }));
+
+    const result = await recoverPage(ARTICLE_URL, { fetch: web.fetch, env: { OMC_PAGE_RECOVERY: '1' }, now: () => 0, pivot: true });
+
+    expect(result).toMatchObject({ ok: false, code: 3 });
+    expect(result.tried.some((entry) => entry.route === 'api-pivot')).toBe(true);
+    expect(result.next.pivot).toEqual(['https://ex.com/graphql']);
+  });
+
+  it('keeps a sitemap that answers in another format as a lead after a pivot run', async () => {
+    const web = fakeWeb((url) => (url === 'https://ex.com/sitemap.xml' ? { body: `<urlset>${'x'.repeat(6144)}</urlset>` } : null));
+
+    const result = await recoverPage(ARTICLE_URL, { fetch: web.fetch, env: { OMC_PAGE_RECOVERY: '1' }, now: () => 0, pivot: true });
+
+    expect(result.tried).toContainEqual({ route: 'api-pivot', outcome: 'not_json' });
+    expect(result.next.pivot).toEqual(['https://ex.com/graphql', 'https://ex.com/sitemap.xml']);
+  });
+
+  it('caps the pivot at 25 s after the archive routes, so one run stays under 120 s', async () => {
+    let clock = 0;
+    const fetch = async (url) => {
+      clock += String(url).startsWith('https://ex.com/') ? 10_000 : 91_000;
+      return { status: 404, url: String(url), arrayBuffer: async () => new ArrayBuffer(0) };
+    };
+
+    const result = await recoverPage(ARTICLE_URL, { fetch, env: { OMC_PAGE_RECOVERY: '1' }, now: () => clock, pivot: true });
+
+    expect(result.tried.filter((entry) => entry.route === 'api-pivot')).toHaveLength(3);
+    expect(result.tried.at(-1)).toEqual({ route: 'budget', outcome: 'exhausted' });
+  });
+
   it('tries at most six candidates, never GraphQL, and reports a stub for each', async () => {
     const web = fakeWeb((url) => (ladderMisses(url) ? null : { body: page(6144, 'Just a moment...') }));
 
@@ -354,6 +401,23 @@ describe('recover-page main with --pivot', () => {
   });
 });
 
+describe('recover-page main with --pivot and OMC_PAGE_RECOVERY=1', () => {
+  it('sends the pivot request to the API address and exits 0 with the API answer', async () => {
+    const web = fakeWeb((url) => (url === 'https://ex.com/api/a' ? { body: JSON.stringify({ text: 'x'.repeat(4096) }) } : null));
+    const stdout = vi.spyOn(process.stdout, 'write').mockImplementation(() => true);
+    const stderr = vi.spyOn(process.stderr, 'write').mockImplementation(() => true);
+    try {
+      const code = await main([ARTICLE_URL, '--pivot'], { env: { OMC_PAGE_RECOVERY: '1' }, fetch: web.fetch });
+      expect(code).toBe(0);
+      expect(web.urls()).toContain('https://ex.com/api/a');
+      expect(stderr.mock.calls.map((call) => String(call[0])).join('')).not.toContain('--pivot needs OMC_PAGE_RECOVERY=1');
+    } finally {
+      stdout.mockRestore();
+      stderr.mockRestore();
+    }
+  });
+});
+
 describe('pivotCandidates', () => {
   it('lists same-host API, .json, GraphQL, alternate feeds, feed, RSS and sitemap in order', () => {
     const candidates = pivotCandidates(
@@ -426,6 +490,15 @@ describe('validateBody and recoverPage failure reasons', () => {
   it('reads the title of a Jina markdown page from its leading Title line, and rejects an interstitial there', () => {
     const markdown = `Title: Just a moment...\n\nURL Source: https://ex.com/a\n\n${'x'.repeat(1024)}`;
     expect(validateBody(bytes(markdown), 'jina', ARTICLE_URL)).toBe('stub');
+  });
+
+  it('does not hand over a Jina page that reports the target answered with an error', async () => {
+    const markdown = `Title: Page not found\n\nURL Source: https://ex.com/a\n\nWarning: Target URL returned error 403: Forbidden\n\nMarkdown Content:\n${'x'.repeat(1024)}`;
+    expect(validateBody(bytes(markdown), 'jina', ARTICLE_URL)).toBe('target_error:403');
+    const web = fakeWeb((url) => (url.startsWith('https://r.jina.ai/') ? { body: markdown } : null));
+    const result = await recoverPage(ARTICLE_URL, { fetch: web.fetch, env: { JINA_API_KEY: 'key-1' }, now: () => 0 });
+    expect(result.ok).toBe(false);
+    expect(result.tried).toContainEqual({ route: 'jina', outcome: 'target_error:403' });
   });
 
   it('applies the rate-limit title check to a Jina markdown page too', async () => {
@@ -534,6 +607,35 @@ describe('recover-page CLI refusal', () => {
 });
 
 describe('recover-page CLI', () => {
+  it('the installer hook templates do not read OMC_PAGE_RECOVERY, as the docs say (plugin hooks only)', () => {
+    const templates = join(dirname(SCRIPT), '..', 'templates');
+    const hits = readdirSync(templates, { recursive: true })
+      .map(String)
+      .filter((name) => statSync(join(templates, name)).isFile())
+      .filter((name) => readFileSync(join(templates, name), 'utf8').includes('OMC_PAGE_RECOVERY'));
+    expect(hits).toEqual([]);
+  });
+
+  it('runs as the entry when the script path goes through a symlinked directory', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'recover-page-link-'));
+    try {
+      const link = join(dir, 'linked');
+      symlinkSync(dirname(SCRIPT), link);
+      const run = spawnSync(process.execPath, [join(link, 'recover-page.mjs'), 'https://ex.com/a?token=x'], { encoding: 'utf-8', timeout: 20_000 });
+      // main ran, so the refusal is printed and exit is 2; before the fix the script exited 0 with no output.
+      expect(run.status, run.stderr).toBe(2);
+      expect(run.stderr).toMatch(/refused.*query/);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('imported with no script path (node -e), the module loads and runs nothing', () => {
+    const run = spawnSync(process.execPath, ['--input-type=module', '-e', `import ${JSON.stringify(pathToFileURL(SCRIPT).href)};`], { encoding: 'utf-8', timeout: 20_000 });
+    expect(run.status, run.stderr).toBe(0);
+    expect(run.stdout).toBe('');
+  });
+
   it('exits 2 for a URL that is not http or https, without any request', () => {
     const run = spawnSync(process.execPath, [SCRIPT, 'ftp://ex.com/a'], { encoding: 'utf-8' });
 

@@ -7,7 +7,7 @@
 import { describe, expect, it } from 'vitest';
 import { mkdtempSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync, existsSync } from 'fs';
 import { execFileSync, spawn } from 'child_process';
-import { basename, dirname, join } from 'path';
+import { dirname, join } from 'path';
 import { tmpdir } from 'os';
 import { fileURLToPath, URL } from 'url';
 import { once } from 'events';
@@ -23,11 +23,12 @@ import {
   restoreTools,
   toolPruneMode,
   toolPruneProjectKey,
+  toolPruneRestoreDirs,
   toolPruneThresholds,
 } from '../../scripts/lib/toolprune.mjs';
 import { buildAllTools } from '../mcp/tool-registry.js';
 
-const LSP_RENAME = `${TOOLPRUNE_MCP_PREFIX}lsp_rename`;
+const LSP_CODE_ACTIONS = `${TOOLPRUNE_MCP_PREFIX}lsp_code_actions`;
 const NOW = 1_800_000_000;
 const POST_TOOL_VERIFIER = fileURLToPath(new URL('../../scripts/post-tool-verifier.mjs', import.meta.url));
 
@@ -40,26 +41,61 @@ function repoWithSubdirectory() {
   return { root, repo: realpathSync(repo), sub: join(realpathSync(repo), 'sub') };
 }
 
-describe('tool pruning: one project key and the state under the git root', () => {
+describe('tool pruning: one project key, the rules in the session directory', () => {
   const APPLY = { OMC_TOOLPRUNE: 'apply' };
 
-  it('SessionStart in a subdirectory reads the sessions of the repository and writes the state under its root', () => {
+  it('SessionStart in a subdirectory reads the sessions of the repository and writes the rules to that subdirectory', () => {
     const { root, repo, sub } = repoWithSubdirectory();
     try {
       const statsFile = join(root, 'stats.json');
       // Six quiet sessions of the repository (updated more than the quiet window ago), none of which used NotebookEdit.
-      const sessions = [1, 2, 3, 4, 5, 6].map((n) => session(repo, usageExcept(['NotebookEdit', LSP_RENAME]), 7200 + n));
+      const sessions = [1, 2, 3, 4, 5, 6].map((n) => session(repo, usageExcept(['NotebookEdit', LSP_CODE_ACTIONS]), 7200 + n));
       writeFileSync(statsFile, JSON.stringify(statsOf(sessions)));
 
       const notice = applyToolPruneAtSessionStart(sub, { env: APPLY, statsFile, nowSec: NOW });
 
       expect(notice).not.toBeNull();
-      expect(existsSync(join(repo, '.omc', 'state', 'toolprune.json'))).toBe(true);
-      expect(existsSync(join(sub, '.omc'))).toBe(false);
-      expect(JSON.parse(readFileSync(join(repo, '.claude', 'settings.local.json'), 'utf8')).permissions.deny).toContain('NotebookEdit');
+      expect(existsSync(join(sub, '.omc', 'state', 'toolprune.json'))).toBe(true);
+      expect(existsSync(join(repo, '.omc'))).toBe(false);
+      expect(JSON.parse(readFileSync(join(sub, '.claude', 'settings.local.json'), 'utf8')).permissions.deny).toContain('NotebookEdit');
     } finally {
       rmSync(root, { recursive: true, force: true });
     }
+  });
+
+  it('restore finds the rules in the session directory and in the project root that earlier versions wrote to', () => {
+    const { root, repo, sub } = repoWithSubdirectory();
+    try {
+      expect(applyTools(sub, ['NotebookEdit']).ok).toBe(true);
+      expect(applyTools(repo, [LSP_CODE_ACTIONS]).ok).toBe(true);
+
+      expect(restoreTools(toolPruneRestoreDirs(sub, {}))).toEqual({ ok: true, removed: ['NotebookEdit', LSP_CODE_ACTIONS] });
+      expect(JSON.parse(readFileSync(join(sub, '.claude', 'settings.local.json'), 'utf8')).permissions.deny).toEqual([]);
+      expect(JSON.parse(readFileSync(join(repo, '.claude', 'settings.local.json'), 'utf8')).permissions.deny).toEqual([]);
+      expect(existsSync(join(sub, '.omc', 'state', 'toolprune.json'))).toBe(false);
+      expect(existsSync(join(repo, '.omc', 'state', 'toolprune.json'))).toBe(false);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it('writes the rules to the repository the session runs in, not to a workspace root above it', () => {
+    withTempDir((dir) => {
+      const workspace = realpathSync(dir);
+      writeFileSync(join(workspace, '.omc-workspace'), '');
+      const repo = join(workspace, 'repo');
+      mkdirSync(repo);
+      const statsFile = join(workspace, 'stats.json');
+      // The statistics are keyed by the workspace root, as the PostToolUse verifier keys them.
+      writeFileSync(statsFile, JSON.stringify(statsOf([1, 2, 3, 4, 5, 6].map((n) => session(workspace, usageExcept(['NotebookEdit', LSP_CODE_ACTIONS]), n * 100 + 3600)))));
+
+      const notice = applyToolPruneAtSessionStart(repo, { env: { ...APPLY, CLAUDE_PROJECT_DIR: repo }, statsFile, nowSec: NOW });
+
+      expect(notice).not.toBeNull();
+      expect(JSON.parse(readFileSync(join(repo, '.claude', 'settings.local.json'), 'utf8')).permissions.deny).toEqual(['NotebookEdit', LSP_CODE_ACTIONS]);
+      expect(existsSync(join(workspace, '.claude'))).toBe(false);
+      expect(existsSync(join(workspace, '.omc'))).toBe(false);
+    });
   });
 
   it('the PostToolUse verifier records the repository root as the project of a session run from a subdirectory', () => {
@@ -104,7 +140,7 @@ describe('tool pruning: one project key and the state under the git root', () =>
       const statsFile = join(dir, 'stats.json');
       const project = join(dir, 'project');
       mkdirSync(project, { recursive: true });
-      const sessions = [1, 2, 3, 4, 5, 6].map((n) => session(project, usageExcept(['NotebookEdit', LSP_RENAME]), 7200 + n));
+      const sessions = [1, 2, 3, 4, 5, 6].map((n) => session(project, usageExcept(['NotebookEdit', LSP_CODE_ACTIONS]), 7200 + n));
       writeFileSync(statsFile, JSON.stringify(statsOf(sessions)));
 
       expect(applyToolPruneAtSessionStart(project, { env: APPLY, statsFile, nowSec: NOW })).not.toBeNull();
@@ -197,11 +233,11 @@ describe('candidates', () => {
 describe('proposeTools', () => {
   it('proposes the candidates unused in the last five sessions of the project that have at least twenty calls each', () => {
     const project = '/work/p';
-    const counts = usageExcept(['NotebookEdit', LSP_RENAME]);
+    const counts = usageExcept(['NotebookEdit', LSP_CODE_ACTIONS]);
     const stats = statsOf(
       [1, 2, 3, 4, 5, 6].map((n) => session(project, { ...counts, Read: 30 }, n * 100)),
     );
-    expect(proposeTools(stats, project, { sessions: 5, minCalls: 20 })).toEqual(['NotebookEdit', LSP_RENAME]);
+    expect(proposeTools(stats, project, { sessions: 5, minCalls: 20 })).toEqual(['NotebookEdit', LSP_CODE_ACTIONS]);
   });
 
   it('counts a tool used in a newer session with too few calls to qualify, so that use is not proposed for pruning', () => {
@@ -247,26 +283,23 @@ describe('proposeTools', () => {
   it('proposes no tool that the skills, agents, commands or AGENTS.md name, because the guidance tells the model to call it', () => {
     const repo = join(dirname(fileURLToPath(import.meta.url)), '..', '..');
     const sources = [join(repo, 'AGENTS.md'), ...filesUnder(join(repo, 'skills')), ...filesUnder(join(repo, 'agents')), ...filesUnder(join(repo, 'commands'))];
-    const guidance = sources.map(guidanceOf).join('\n');
-    expect(candidatesNamedIn(guidance)).toEqual([]);
+    const guidance = sources.map((file) => withoutDisallowedToolsLine(readFileSync(file, 'utf8'))).join('\n');
+    expect(namedCandidates(guidance)).toEqual([]);
   });
 
-  it('still names a candidate that a skill mentions in its body, while its disallowed-tools line and ban sentence do not count', () => {
-    withTempDir((dir) => {
-      const skill = join(dir, 'SKILL.md');
-      writeFileSync(skill, '---\nname: x\ndescription: Edits notebooks. Works on them.\ndisallowed-tools: Write NotebookEdit\n---\n\nCall NotebookEdit on the file.\n');
-      expect(candidatesNamedIn(guidanceOf(skill))).toEqual(['NotebookEdit']);
-      writeFileSync(skill, '---\nname: x\ndescription: Returns a verdict and does not edit files (Write, Edit, and NotebookEdit are disallowed).\ndisallowed-tools: Write Edit NotebookEdit\n---\n\nNo other mention.\n');
-      expect(candidatesNamedIn(guidanceOf(skill))).toEqual([]);
-    });
+  it('still detects a candidate named in a skill description or body, and skips only the frontmatter disallowed-tools line', () => {
+    const named = (text) => namedCandidates(withoutDisallowedToolsLine(text));
+    expect(named('---\ndescription: uses NotebookEdit\ndisallowed-tools: NotebookEdit\n---\n\nBody.\n')).toEqual(['NotebookEdit']);
+    expect(named('---\ndescription: x\ndisallowed-tools: NotebookEdit\n---\n\nRun NotebookEdit.\n')).toEqual(['NotebookEdit']);
+    expect(named('---\ndescription: x\ndisallowed-tools: NotebookEdit\n---\n\nBody.\n')).toEqual([]);
   });
 
   it('counts a call made under the mcp__t__ name as a use of the plugin name', () => {
     const project = '/work/p';
-    const counts = { Read: 30, mcp__t__lsp_rename: 1 };
+    const counts = { Read: 30, mcp__t__lsp_code_actions: 1 };
     const stats = statsOf([1, 2, 3, 4, 5].map((n) => session(project, counts, n * 100)));
     const proposal = proposeTools(stats, project, { sessions: 5, minCalls: 20 });
-    expect(proposal).not.toContain(LSP_RENAME);
+    expect(proposal).not.toContain(LSP_CODE_ACTIONS);
     expect(proposal).toContain('NotebookEdit');
   });
 });
@@ -278,34 +311,27 @@ it('never proposes python_repl or lsp_goto_definition, which the scientist and c
   expect(TOOLPRUNE_NEVER_PRUNED).toContain(python);
 });
 
+it('never proposes lsp_rename, which the refactor skill previews with', () => {
+  const rename = `${TOOLPRUNE_MCP_PREFIX}lsp_rename`;
+  expect(TOOLPRUNE_CANDIDATES).not.toContain(rename);
+  expect(TOOLPRUNE_NEVER_PRUNED).toContain(rename);
+});
+
+// The frontmatter `disallowed-tools:` line forbids a tool; it does not ask the model to call it.
+function withoutDisallowedToolsLine(text) {
+  return text.replace(/^(---\n[\s\S]*?\n---\n)/, (block) => block.replace(/^disallowed-tools:.*\n/m, ''));
+}
+
+function namedCandidates(guidance) {
+  return TOOLPRUNE_CANDIDATES
+    .map((name) => name.replace(TOOLPRUNE_MCP_PREFIX, ''))
+    .filter((bare) => new RegExp(`(?<![A-Za-z0-9])${bare}(?![A-Za-z0-9_])`).test(guidance));
+}
+
 function filesUnder(dir) {
   return readdirSync(dir, { withFileTypes: true }).flatMap((entry) =>
     entry.isDirectory() ? filesUnder(join(dir, entry.name)) : [join(dir, entry.name)],
   );
-}
-
-// The guidance a file gives the model. The frontmatter of a SKILL.md names the tools the skill refuses in its `disallowed-tools:`
-// line and in the description sentence that states the ban; those mentions are not guidance to call the tool, so they are dropped.
-function guidanceOf(file) {
-  const text = readFileSync(file, 'utf8');
-  const frontmatter = basename(file) === 'SKILL.md' ? /^---\n([\s\S]*?)\n---\n/.exec(text) : null;
-  if (!frontmatter) return text;
-  const kept = frontmatter[1]
-    .split('\n')
-    .filter((line) => !line.startsWith('disallowed-tools:'))
-    .map((line) =>
-      line.startsWith('description:')
-        ? line.split(/(?<=\.)\s+/).filter((sentence) => !/\bdisallowed\b/.test(sentence)).join(' ')
-        : line,
-    )
-    .join('\n');
-  return kept + text.slice(frontmatter[0].length);
-}
-
-function candidatesNamedIn(text) {
-  return TOOLPRUNE_CANDIDATES
-    .map((name) => name.replace(TOOLPRUNE_MCP_PREFIX, ''))
-    .filter((bare) => new RegExp(`(?<![A-Za-z0-9])${bare}(?![A-Za-z0-9_])`).test(text));
 }
 
 describe('quietCheck', () => {
@@ -329,7 +355,7 @@ describe('applyToolPruneAtSessionStart', () => {
   const APPLY = { OMC_TOOLPRUNE: 'apply' };
   // Six sessions of the repository, all more than an hour old, that use every candidate except the two named ones.
   const quietStats = (repo) =>
-    statsOf([1, 2, 3, 4, 5, 6].map((n) => session(repo, usageExcept(['NotebookEdit', LSP_RENAME]), n * 100 + 3600)));
+    statsOf([1, 2, 3, 4, 5, 6].map((n) => session(repo, usageExcept(['NotebookEdit', LSP_CODE_ACTIONS]), n * 100 + 3600)));
 
   it('writes nothing and returns nothing unless the mode is apply', () => {
     withTempDir((repo) => {
@@ -351,7 +377,7 @@ describe('applyToolPruneAtSessionStart', () => {
       expect(notice).toContain('unsetting OMC_TOOLPRUNE');
       expect(notice.length).toBeLessThan(200);
       const settings = JSON.parse(readFileSync(join(repo, '.claude', 'settings.local.json'), 'utf8'));
-      expect(settings.permissions.deny).toEqual(['NotebookEdit', LSP_RENAME]);
+      expect(settings.permissions.deny).toEqual(['NotebookEdit', LSP_CODE_ACTIONS]);
       // The same proposal again changes nothing and returns nothing.
       expect(applyToolPruneAtSessionStart(repo, { env: APPLY, statsFile, nowSec: NOW })).toBeNull();
     });
@@ -373,7 +399,7 @@ describe('applyToolPruneAtSessionStart', () => {
       const sub = join(repo, 'src');
       const statsFile = join(repo, 'stats.json');
       // The quiet sessions were recorded under the subdirectory; the live one under the project root.
-      const stats = statsOf([1, 2, 3, 4, 5, 6].map((n) => session(sub, usageExcept(['NotebookEdit', LSP_RENAME]), n * 100 + 3600)));
+      const stats = statsOf([1, 2, 3, 4, 5, 6].map((n) => session(sub, usageExcept(['NotebookEdit', LSP_CODE_ACTIONS]), n * 100 + 3600)));
       stats.sessions.live = session(repo, { Read: 1 }, 600);
       writeFileSync(statsFile, JSON.stringify(stats));
       expect(applyToolPruneAtSessionStart(sub, { env: { ...APPLY, CLAUDE_PROJECT_DIR: repo }, statsFile, nowSec: NOW })).toBeNull();
@@ -405,7 +431,28 @@ describe('toolPruneProjectKey', () => {
   });
 });
 
+import { chmodSync } from 'node:fs';
+
 describe('applyTools and restoreTools', () => {
+  it.skipIf(process.getuid?.() === 0)('puts the ownership file back when the settings cannot be written', () => {
+    withTempDir((repo) => {
+      mkdirSync(join(repo, '.claude'), { recursive: true });
+      const settingsPath = join(repo, '.claude', 'settings.local.json');
+      writeFileSync(settingsPath, '{"model":"opus"}\n');
+      chmodSync(join(repo, '.claude'), 0o555);
+      try {
+        expect(applyTools(repo, ['WebSearch']).ok).toBe(false);
+      } finally {
+        chmodSync(join(repo, '.claude'), 0o755);
+      }
+      writeFileSync(settingsPath, JSON.stringify({ model: 'opus', permissions: { deny: ['WebSearch'] } }));
+
+      restoreTools([repo]);
+
+      expect(JSON.parse(readFileSync(settingsPath, 'utf8')).permissions.deny).toEqual(['WebSearch']);
+    });
+  });
+
   it('adds the deny rules next to the user entries and restores only the rules it added', () => {
     withTempDir((repo) => {
       mkdirSync(join(repo, '.claude'), { recursive: true });
@@ -415,15 +462,15 @@ describe('applyTools and restoreTools', () => {
         JSON.stringify({ model: 'opus', permissions: { deny: ['Bash(rm -rf *)', 'WebFetch'] } }, null, 2),
       );
 
-      const applied = applyTools(repo, ['WebFetch', 'NotebookEdit', LSP_RENAME]);
-      expect(applied).toMatchObject({ ok: true, added: ['NotebookEdit', LSP_RENAME] });
+      const applied = applyTools(repo, ['WebFetch', 'NotebookEdit', LSP_CODE_ACTIONS]);
+      expect(applied).toMatchObject({ ok: true, added: ['NotebookEdit', LSP_CODE_ACTIONS] });
       const afterApply = JSON.parse(readFileSync(settingsPath, 'utf8'));
       expect(afterApply.model).toBe('opus');
-      expect(afterApply.permissions.deny).toEqual(['Bash(rm -rf *)', 'WebFetch', 'NotebookEdit', LSP_RENAME]);
+      expect(afterApply.permissions.deny).toEqual(['Bash(rm -rf *)', 'WebFetch', 'NotebookEdit', LSP_CODE_ACTIONS]);
       const state = JSON.parse(readFileSync(join(repo, '.omc', 'state', 'toolprune.json'), 'utf8'));
-      expect(state.tools).toEqual(['NotebookEdit', LSP_RENAME]);
+      expect(state.tools).toEqual(['NotebookEdit', LSP_CODE_ACTIONS]);
 
-      expect(restoreTools(repo)).toMatchObject({ ok: true, removed: ['NotebookEdit', LSP_RENAME] });
+      expect(restoreTools([repo])).toMatchObject({ ok: true, removed: ['NotebookEdit', LSP_CODE_ACTIONS] });
       const afterRestore = JSON.parse(readFileSync(settingsPath, 'utf8'));
       expect(afterRestore.permissions.deny).toEqual(['Bash(rm -rf *)', 'WebFetch']);
       expect(afterRestore.model).toBe('opus');
@@ -450,6 +497,27 @@ describe('applyTools and restoreTools', () => {
       expect(result.message).toContain('settings.local.json');
       expect(readFileSync(settingsPath, 'utf8')).toBe(broken);
       expect(existsSync(join(repo, '.omc', 'state', 'toolprune.json'))).toBe(false);
+    });
+  });
+
+  it('restore keeps the rules it already removed when a later directory refuses, and names that directory', () => {
+    withTempDir((first) => withTempDir((second) => {
+      applyTools(first, ['NotebookEdit']);
+      applyTools(second, [LSP_CODE_ACTIONS]);
+      writeFileSync(join(second, '.claude', 'settings.local.json'), '{ "permissions": ');
+      const result = restoreTools([first, second]);
+      expect(result).toMatchObject({ ok: false, removed: ['NotebookEdit'] });
+      expect(result.message).toContain(second);
+    }));
+  });
+
+  it('writes no deny rule when the ownership file cannot be written', () => {
+    withTempDir((repo) => {
+      // .omc/state is a file, so the ownership file has no directory to be written into.
+      mkdirSync(join(repo, '.omc'), { recursive: true });
+      writeFileSync(join(repo, '.omc', 'state'), 'not a directory');
+      expect(applyTools(repo, ['NotebookEdit']).ok).toBe(false);
+      expect(existsSync(join(repo, '.claude', 'settings.local.json'))).toBe(false);
     });
   });
 

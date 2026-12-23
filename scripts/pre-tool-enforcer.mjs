@@ -15,6 +15,7 @@ import { execFileSync } from 'child_process';
 import { fileURLToPath, pathToFileURL } from 'url';
 import { getClaudeConfigDir } from './lib/config-dir.mjs';
 import { walkKernelPath, WRITE_PATH_FIELDS as PLAN_WRITE_PATH_FIELDS, WRITE_TOOLS as PLAN_WRITE_TOOLS } from './lib/kernel-path.mjs';
+import { PATCH_UNDO_TOOL, PATCH_WRITE_TOOL, patchTargetsOf, patchWriterRoot } from './lib/patch-targets.mjs';
 import { carefulLabel, freezeVerdict, guardOmcRoot, readGuardState } from './lib/session-guard.mjs';
 import { renewCacheOccupancy } from './lib/cache-occupancy.mjs';
 import { planDirectories } from './lib/plan-reminder.mjs';
@@ -47,6 +48,9 @@ import { bashInterceptRules, denyBashCommand, interceptCoveredCommands, rewriteB
 import { openContentRules, preToolContentDecision } from './lib/content-rules.mjs';
 import { generatedFileMarker } from './lib/generated-file-guard.mjs';
 import { isAskContractOn, readDeepInterviewState, validateAsk } from './lib/ask-contract.mjs';
+import { isGuardedWrite, isTddSkill, isTddWriteCall, readTddState, recordTddFields, tddProjectRoot, tddWriteTargets, TDD_STATE_FILE, TDD_STATE_NAME, tddGuardMode, tddModelOn, tddStateOn, tddWriteRefusal } from './lib/tdd-guard.mjs';
+import { hasPlanId, ultragoalPlanDir, ultragoalPlanTerminal } from './lib/ultragoal-plan.mjs';
+import { evaluateEffectGuard } from './lib/effect-guard.mjs';
 import { skillCuratorLockDeny } from './lib/skill-curator-lock.mjs';
 import { isBroadDirectory } from './lib/broad-directory.mjs';
 
@@ -1626,7 +1630,8 @@ function generateSlopWarning(data, toolName) {
     .join('\n');
   let warned = shouldWarnForSlopFallbackLanguage(data, toolName, inspectedText);
   let appliedAction = null;
-  const applyAnswer = isSlopWarningApplyEnabled();
+  // The heuristic inspects only SLOP_RISK_TOOL_NAMES, so only their calls wait for and take the active answer.
+  const applyAnswer = isSlopWarningApplyEnabled() && SLOP_RISK_TOOL_NAMES.has(toolName);
   const jevResult = recordSlopWarningShadow(toolName, toolInput, warned, data.permission_mode, applyAnswer);
   if (applyAnswer) {
     // Only an active answer decides; shadow, degraded and missing answers keep the heuristic.
@@ -2078,7 +2083,8 @@ function normalizePhase(value) {
   return typeof value === 'string' && value.trim().length > 0 ? value.trim().toLowerCase() : '';
 }
 
-function isUltragoalTerminalState(state, directory) {
+// omcRoot is the state root the hook resolved (resolveOmcStateRoot), the same root the Stop hook reads the plan from.
+function isUltragoalTerminalState(state, omcRoot) {
   if (!state || typeof state !== 'object') return true;
   if (state.active === false) return true;
   if (typeof state.completed_at === 'string' && state.completed_at.length > 0) return true;
@@ -2087,14 +2093,11 @@ function isUltragoalTerminalState(state, directory) {
   const phase = normalizePhase(state.current_phase ?? state.phase ?? state.status);
   if (phase && ULTRAGOAL_TERMINAL_PHASES.has(phase)) return true;
 
-  const plan = readJsonFile(join(directory, '.omc', 'ultragoal', 'goals.json'));
-  if (!plan || typeof plan !== 'object') return false;
-  if (plan.aggregateCompletion?.status === 'complete') return true;
-  if (!Array.isArray(plan.goals) || plan.goals.length === 0) return false;
-  return plan.goals.every(goal => {
-    const status = normalizePhase(goal?.status);
-    return status === 'complete' || status === 'review_blocked';
-  });
+  // Plan-aware judgement with OMC_JEV_STOP_PROGRESS=1 or when the state names a plan (the same rule as the Stop hook);
+  // otherwise the legacy goals.json decides, as before.
+  const planAware = isDenialSwitchOn('OMC_JEV_STOP_PROGRESS') || hasPlanId(state.plan_id);
+  const planDir = planAware ? ultragoalPlanDir(omcRoot, state.plan_id) : join(omcRoot, 'ultragoal');
+  return ultragoalPlanTerminal(readJsonFile(join(planDir, 'goals.json')), planAware);
 }
 
 function readSessionModeState(stateDir, mode, sessionId) {
@@ -2112,7 +2115,7 @@ function readSessionModeState(stateDir, mode, sessionId) {
   return { state: null, path: '' };
 }
 
-function getExpectedUltragoalObjective(state, directory) {
+function getExpectedUltragoalObjective(state, omcRoot) {
   const candidates = [
     state?.claude_goal_objective,
     state?.claudeGoalObjective,
@@ -2126,7 +2129,7 @@ function getExpectedUltragoalObjective(state, directory) {
     if (typeof value === 'string' && value.trim()) return value.trim();
   }
 
-  const plan = readJsonFile(join(directory, '.omc', 'ultragoal', 'goals.json'));
+  const plan = readJsonFile(join(omcRoot, 'ultragoal', 'goals.json'));
   if (typeof plan?.claudeObjective === 'string' && plan.claudeObjective.trim()) return plan.claudeObjective.trim();
   if (typeof plan?.aggregateCompletion?.objective === 'string' && plan.aggregateCompletion.objective.trim()) {
     return plan.aggregateCompletion.objective.trim();
@@ -2283,7 +2286,7 @@ function extractClaudeGoalSnapshot(data, sessionId, cwd) {
 }
 
 const CANCEL_CLI_SUBCOMMAND_PATTERN = /^(?:state\s+(?:clear|read|write|list-active|get-status)|cancel)(?:\s|$)/;
-const ULTRAGOAL_CLI_SUBCOMMAND_PATTERN = /^ultragoal\s+(?:create(?:-goals)?|complete(?:-goals)?|next|start-next|status|checkpoint|record-review-blockers|record-user-blocker|add-goal|list-plans)(?:\s|$)/;
+const ULTRAGOAL_CLI_SUBCOMMAND_PATTERN = /^ultragoal\s+(?:create(?:-goals)?|complete(?:-goals)?|next|start-next|status|checkpoint|record-review-blockers|record-user-blocker|add-goal|list-plans|steer|classify-blocker)(?:\s|$)/;
 
 function isCancelSkillBootstrapTool(toolName, toolInput) {
   const skillName = extractSkillName(toolInput);
@@ -2324,7 +2327,7 @@ function activeUltragoalState(stateDir, directory, sessionId) {
   if (!state?.active) return null;
   if (isStaleModeState(state)) return null;
   if (state.project_path && resolve(String(state.project_path)) !== resolve(directory)) return null;
-  if (isUltragoalTerminalState(state, directory)) return null;
+  if (isUltragoalTerminalState(state, dirname(stateDir))) return null;
   if (isAwaitingConfirmation(state)) return null;
   return state;
 }
@@ -2339,7 +2342,7 @@ function evaluateUltragoalPreToolEnforcement(stateDir, directory, sessionId, dat
   const state = activeUltragoalState(stateDir, directory, sessionId);
   if (!state) return null;
 
-  const expected = getExpectedUltragoalObjective(state, directory);
+  const expected = getExpectedUltragoalObjective(state, dirname(stateDir));
   const actual = extractClaudeGoalSnapshot(data, sessionId, directory);
   // With the text cleaning switch on the deny reason shows the expected objective cleaned and not cut, so the objectives are
   // compared in their cleaned form: a goal typed from that text matches an expected objective that contains a removed character.
@@ -2637,11 +2640,12 @@ const SKILL_PROTECTION_MAP = {
   'deep-interview': 'heavy',
   review: 'medium', 'external-context': 'medium',
   'ai-slop-cleaner': 'medium',
-  sciomc: 'medium', learner: 'medium', 'omc-setup': 'medium',
+  // The retired-name stubs (sciomc, learner, mcp-setup, writer-memory, ...) are absent on purpose: they keep no state.
+  'omc-setup': 'medium',
   setup: 'medium',        // alias for omc-setup
-  'mcp-setup': 'medium', 'project-session-manager': 'medium',
+  'project-session-manager': 'medium',
   psm: 'medium',          // alias for project-session-manager
-  'writer-memory': 'medium', 'ralph-init': 'medium',
+  'ralph-init': 'medium',
   release: 'medium',
 
   // === Heavy protection (long-running, 10 reinforcements) ===
@@ -3205,10 +3209,6 @@ const wholeTexts = [];
 // (fail-open). With the guard on, each call of a guarded tool adds one row to
 // plan-write-guard.jsonl in OMC_JEV_LOG_DIR or <state dir>/jev, with decision allow or deny; a call without agent_type or
 // with another agent_type adds one row with decision allow and a reason.
-// The patch and text tools of the opt-in tool groups (MCP names). apply_patch names its files in the patch text.
-const PATCH_WRITE_TOOL = /(^|__)(apply_patch|text_edit)$/;
-// The headers the patch parser reads (src/tools/patch/parser.ts): the path follows the colon, and a space after it is optional.
-const PATCH_PATH_LINE = /^\*\*\* (?:Add File|Update File|Delete File|Move to):(.*)$/gm;
 
 /** Every write tool the guards below check: the built-in writers, and the patch and text tools of the opt-in groups. */
 function isWriteTool(toolName) {
@@ -3292,9 +3292,24 @@ function appendPlanWriteGuardRow(data, toolName, stateDir, row) {
 // so no file-writing tool may write it, for any agent. Each denial is one row in review-records-guard.jsonl.
 const REVIEW_RECORDS_FILE = 'review-records.jsonl';
 
+// Built-in writers resolve relative paths against the call's cwd. The patch and text tools resolve them against the writer's
+// project root (patchWriterRoot), the same root the TDD guard and the freeze use. The two can differ when Claude runs from a
+// subdirectory or a directory without Git.
+function writeGuardCwd(toolName, data, directory) {
+  const cwd = typeof data?.cwd === 'string' && data.cwd !== '' ? data.cwd : directory;
+  return PATCH_WRITE_TOOL.test(toolName) ? patchWriterRoot(cwd) : cwd;
+}
+
+// The records count for the gate under each switch that reads them: the strict gate, the boundary review, or a reviewer list.
+function reviewRecordsGuardOn(env = process.env) {
+  return env.OMC_ULTRAGOAL_STRICT_GATE === '1'
+    || env.OMC_ULTRAGOAL_BOUNDARY_REVIEW === '1'
+    || String(env.OMC_ULTRAGOAL_STRICT_REVIEWERS ?? '').trim() !== '';
+}
+
 function evaluateReviewRecordsGuard(toolName, data, directory, stateDir) {
-  if (process.env.OMC_ULTRAGOAL_STRICT_GATE !== '1' || !isWriteTool(toolName)) return null;
-  const cwd = typeof data.cwd === 'string' && data.cwd !== '' ? data.cwd : directory;
+  if (!reviewRecordsGuardOn() || !isWriteTool(toolName)) return null;
+  const cwd = writeGuardCwd(toolName, data, directory);
   const recordsPath = writeToolTargets(data).find((candidate) => basename(resolve(cwd, candidate)) === REVIEW_RECORDS_FILE);
   if (recordsPath === undefined) return null;
   appendGuardLogRow(data, toolName, stateDir, 'review-records-guard', { decision: 'deny', path: recordsPath.slice(0, 300) });
@@ -3311,7 +3326,7 @@ function evaluateReviewRecordsGuard(toolName, data, directory, stateDir) {
 // The absolute targets of a write tool call (writeToolTargets), resolved against the call's cwd. Empty for any other tool.
 function writeTargetPaths(toolName, data, directory) {
   if (!isWriteTool(toolName)) return [];
-  const cwd = typeof data?.cwd === 'string' && data.cwd !== '' ? data.cwd : directory;
+  const cwd = writeGuardCwd(toolName, data, directory);
   return writeToolTargets(data).map((target) => resolve(cwd, target));
 }
 
@@ -3351,16 +3366,48 @@ function patchInputs(data) {
     .map((input) => input.input);
 }
 
-// Every file a patch names in its Add, Update, Delete and Move to headers, read as the parser reads them (trimmed).
+// Every file a patch names in its Add, Update, Delete and Move to headers, from both input fields (patchTargetsOf).
 function patchWriteTargets(data) {
-  return patchInputs(data)
-    .flatMap((text) => [...text.matchAll(PATCH_PATH_LINE)].map((match) => match[1].trim()))
-    .filter((path) => path !== '');
+  return [data.tool_input, data.toolInput].flatMap(patchTargetsOf);
 }
 
 // Every path a write tool call names: its path fields (planWriteTargets) and the files of its patch text (patchWriteTargets).
 function writeToolTargets(data) {
   return [...planWriteTargets(data), ...patchWriteTargets(data)];
+}
+
+// Opt-in TDD guard (OMC_TDD_GUARD, lib/tdd-guard.mjs). The tdd skill arms it for the session; then a write to a guarded source
+// file is refused until the test step the mode needs is recorded by the PostToolUse hooks. Only the state is read here.
+// Fail-open: an error gives no refusal.
+async function evaluateTddGuard(toolName, data, directory) {
+  if (!tddStateOn(process.env)) return null;
+  const mode = tddGuardMode(process.env);
+  const model = tddModelOn(process.env);
+  try {
+    const sessionId = typeof data.session_id === 'string' && data.session_id !== '' ? data.session_id : undefined;
+    const { readPath, writePath } = await resolveSessionStatePathsForHook(directory, TDD_STATE_NAME, sessionId, { fileName: TDD_STATE_FILE });
+    if (toolName === 'Skill') {
+      const toolInput = data.toolInput || data.tool_input || {};
+      if (isTddSkill(toolInput.skill || toolInput.skill_name || toolInput.skillName || toolInput.command)) recordTddFields(writePath, ['skillAt']);
+      return null;
+    }
+    if (!isTddWriteCall(toolName, data.tool_input ?? data.toolInput)) return null;
+    const cwd = typeof data.cwd === 'string' && data.cwd !== '' ? data.cwd : directory;
+    const sources = tddWriteTargets(toolName, data, cwd).filter((rel) => isGuardedWrite(toolName, rel, tddProjectRoot(cwd)));
+    if (sources.length === 0) return null;
+    const state = readTddState(readPath);
+    let refusal = mode === null ? null : tddWriteRefusal(mode, state);
+    if (refusal === null && model) {
+      // The model check (OMC_TDD_GUARD_MODEL=1) is loaded only while it is on. It judges every source file of the call.
+      const { modelTddRefusal } = await import('./lib/tdd-model-guard.mjs');
+      refusal = await modelTddRefusal({ rels: sources, data, state });
+    }
+    if (refusal === null) return null;
+    return {
+      continue: true,
+      hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason: refusal },
+    };
+  } catch { return null; }
 }
 
 function evaluatePlanWriteGuard(toolName, data, directory, stateDir) {
@@ -3377,11 +3424,29 @@ function evaluatePlanWriteGuard(toolName, data, directory, stateDir) {
       });
       return null;
     }
+    if (PATCH_UNDO_TOOL.test(toolName)) {
+      const id = [data?.tool_input, data?.toolInput]
+        .filter((input) => input !== null && typeof input === 'object' && !Array.isArray(input) && typeof input.id === 'string')
+        .map((input) => input.id)[0] ?? '';
+      appendPlanWriteGuardRow(data, toolName, stateDir, {
+        agent_type: agentType.slice(0, 200),
+        path: id.slice(0, 300),
+        decision: 'deny',
+      });
+      return {
+        continue: true,
+        hookSpecificOutput: {
+          hookEventName: 'PreToolUse',
+          permissionDecision: 'deny',
+          permissionDecisionReason: `[PLAN WRITE GUARD] The planner cannot undo patches; it may write only Markdown files under ${PLAN_WRITE_DIR}/.`,
+        },
+      };
+    }
     const filePaths = writeToolTargets(data);
     // A patch whose text names no file cannot be checked, so it is refused rather than read as a call with no target.
     const unnamedPatch = filePaths.length === 0 && patchInputs(data).length > 0;
     if (filePaths.length === 0 && !unnamedPatch) return null;
-    const cwd = typeof data.cwd === 'string' && data.cwd !== '' ? data.cwd : directory;
+    const cwd = writeGuardCwd(toolName, data, directory);
     const deniedPath = filePaths.find((candidate) => !planWritePathAllowed(candidate, cwd));
     const allowed = deniedPath === undefined && !unnamedPatch;
     const filePath = deniedPath ?? filePaths[0] ?? '';
@@ -3527,9 +3592,26 @@ function evaluatePlanPhaseWriteGuard(toolName, data, directory, stateDir, sessio
     if (hasAgentType) return null;
     const mode = activePlanPhaseMode(stateDir, sessionId);
     if (mode === null || otherModeLive(stateDir, sessionId)) return null;
+    if (PATCH_UNDO_TOOL.test(toolName)) {
+      appendPlanWriteGuardRow(data, toolName, stateDir, {
+        point: 'plan-phase-write-guard',
+        agent_type: null,
+        mode,
+        path: '',
+        decision: 'deny',
+      });
+      return {
+        continue: true,
+        hookSpecificOutput: {
+          hookEventName: 'PreToolUse',
+          permissionDecision: 'deny',
+          permissionDecisionReason: `[PLAN PHASE WRITE GUARD] ${mode} planning is active in this session, so apply_patch_undo is refused. Code changes wait until the user approves them and the work moves to an execution mode. To stop planning, the user runs /oh-my-claudecode:cancel.`,
+        },
+      };
+    }
     const filePaths = writeToolTargets(data);
     if (filePaths.length === 0) return null;
-    const cwd = typeof data.cwd === 'string' && data.cwd !== '' ? data.cwd : directory;
+    const cwd = writeGuardCwd(toolName, data, directory);
     const roots = planPhaseWriteRoots(stateDir, cwd);
     const deniedPath = filePaths.find((candidate) => !omcWritePathAllowed(candidate, roots, cwd));
     if (deniedPath === undefined) return null;
@@ -3611,6 +3693,21 @@ async function main() {
     await setJevHookContext(data);
     await resolveJevSessionFiles(data, directory);
 
+    // Effect acceptance guard (.omc/effect-accept.json): a protected Bash or MCP call is denied before it runs, so the
+    // effect reaches the provider through effect_commit instead. A model call that writes the rules file is denied too.
+    const effectGuard = evaluateEffectGuard(toolName, data.toolInput ?? data.tool_input ?? {}, omcRoot, directory);
+    if (effectGuard) {
+      emitPreToolUseOutput({
+        continue: true,
+        hookSpecificOutput: {
+          hookEventName: 'PreToolUse',
+          permissionDecision: 'deny',
+          permissionDecisionReason: effectGuard.reason,
+        },
+      }, data);
+      return;
+    }
+
     // Opt-in agent pool (OMC_JEV_POOL=1): refuses Agent/Task calls over the ceiling before any Jev query.
     if (toolName === 'Task' || toolName === 'Agent') {
       const poolDeny = evaluateAgentPool(toolName, data, stateDir);
@@ -3628,12 +3725,22 @@ async function main() {
           ? data.sessionId
           : '';
 
+    // Opt-in temp tracking (OMC_TEMP_CLEANUP=track|clean): an Edit, MultiEdit or Write of a tracked temp file is marked for the PostToolUse of this call.
+    if (process.env.OMC_TEMP_CLEANUP && sessionId) {
+      try {
+        const temp = await import(pathToFileURL(join(dirname(fileURLToPath(import.meta.url)), 'lib', 'temp-tracker.mjs')).href);
+        if (temp.tempCleanupMode() !== 'off') {
+          temp.markTempRewrite({ stateDir, sessionId, toolName, toolInput: data.toolInput ?? data.tool_input, toolUseId: data.tool_use_id });
+        }
+      } catch { /* never breaks the hook */ }
+    }
+
     // Opt-in session guard (OMC_SESSION_GUARD=1, lib/session-guard.mjs): a session with a state set by session-guard-cli.mjs.
     // A frozen directory refuses the write tools outside it here. The careful mode asks before a destructive Bash command, further
     // down, after the guards that may refuse the call, so their deny always wins over the ask. Without a state nothing here applies.
     const sessionGuard = process.env.OMC_SESSION_GUARD === '1' && sessionId ? await readGuardState(guardOmcRoot(), sessionId) : null;
     if (sessionGuard) {
-      const cwd = typeof data.cwd === 'string' && data.cwd !== '' ? data.cwd : directory;
+      const cwd = writeGuardCwd(toolName, data, directory);
       const frozen = freezeVerdict(toolName, data.toolInput || data.tool_input, cwd, sessionGuard);
       if (frozen) {
         const reason = `[GUARD] Writes are frozen to "${frozen.frozen}", so "${frozen.path.slice(0, 300)}" is refused. Run the guard skill with unfreeze to lift the freeze.`;
@@ -3692,6 +3799,20 @@ async function main() {
       emitPreToolUseOutput(roleBashDeny, data);
       return;
     }
+    // Skill curator lock (OMC_SKILL_CURATOR=1): a learned skill the user locked is changed only by the user.
+    const curatorLockReason = skillCuratorLockDeny(toolName, data.toolInput || data.tool_input || {}, directory);
+    if (curatorLockReason) {
+      emitPreToolUseOutput({
+        continue: true,
+        hookSpecificOutput: {
+          hookEventName: 'PreToolUse',
+          permissionDecision: 'deny',
+          permissionDecisionReason: denialReasonWithCounter('skill-curator-lock', curatorLockReason, data, stateDir),
+        },
+      }, data);
+      return;
+    }
+
     // Opt-in content rules (OMC_CONTENT_RULES=1, content-rules.mjs): a rule whose condition matches the tool input denies the call, or
     // adds its text (remind). Placed before every side effect of this call (the routing records, the question notice, the flow trace,
     // the Bash rewrite, the read budget), so a denied call leaves none behind. A failure here skips only these rules.
@@ -3716,19 +3837,7 @@ async function main() {
       }, data);
       return;
     }
-    // Skill curator lock (OMC_SKILL_CURATOR=1): a learned skill the user locked is changed only by the user.
-    const curatorLockReason = skillCuratorLockDeny(toolName, data.toolInput || data.tool_input || {}, directory);
-    if (curatorLockReason) {
-      emitPreToolUseOutput({
-        continue: true,
-        hookSpecificOutput: {
-          hookEventName: 'PreToolUse',
-          permissionDecision: 'deny',
-          permissionDecisionReason: denialReasonWithCounter('skill-curator-lock', curatorLockReason, data, stateDir),
-        },
-      }, data);
-      return;
-    }
+
     // The remind text is attached to the output of this call, unless the output denies or blocks (withContentRuleContext).
     contentRuleContext = contentDecision?.remind ?? null;
 
@@ -3743,6 +3852,14 @@ async function main() {
     const acpRunDeny = evaluateAcpRunGuard(toolName, data, stateDir);
     if (acpRunDeny) {
       emitPreToolUseOutput(acpRunDeny, data);
+      return;
+    }
+
+    // Opt-in TDD guard (OMC_TDD_GUARD=1|strict|always|always-strict): a source write before its test step is refused.
+    const tddDeny = await evaluateTddGuard(toolName, data, directory);
+    if (tddDeny) {
+      tddDeny.hookSpecificOutput.permissionDecisionReason = denialReasonWithCounter('tdd-guard', tddDeny.hookSpecificOutput.permissionDecisionReason, data, stateDir);
+      emitPreToolUseOutput(tddDeny, data);
       return;
     }
     // Opt-in root search guard (OMC_ROOT_SEARCH_GUARD=1): refuses recursive searches of the filesystem root and of the home directory

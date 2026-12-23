@@ -8,6 +8,8 @@
 // an argv array for the caller to run; summarizeProfile reads parsed JSON.
 
 import { join } from 'node:path';
+import { createRequire } from 'node:module';
+const { maskSpecific } = createRequire(import.meta.url)('../provider/lib/redact.cjs');
 
 export class PerformanceInputError extends Error {}
 
@@ -148,6 +150,11 @@ function frameOf(value) {
   const frame = { name: requireText(raw.name, 'frame.name') };
   if (raw.file != null && raw.file !== '') frame.file = requireText(raw.file, 'frame.file');
   if (raw.line != null) frame.line = requireNumber(raw.line, 'frame.line');
+  if (raw.column != null) frame.column = requireNumber(raw.column, 'frame.column');
+  if (raw.scriptId != null) {
+    if (typeof raw.scriptId !== 'string' && typeof raw.scriptId !== 'number') fail('frame.scriptId');
+    frame.scriptId = String(raw.scriptId);
+  }
   return frame;
 }
 
@@ -248,11 +255,11 @@ export function summarizeProfile(profile, { top = 15 } = {}) {
       return summarize(name, frames, requireText(item.unit, 'unit'), (add) => {
         if (item.type === 'sampled') {
           const samples = requireArray(item.samples, 'samples');
-          const weights = requireArray(item.weights, 'weights');
-          if (samples.length !== weights.length) fail('sample/weight counts differ');
+          const weights = item.weights === undefined ? null : requireArray(item.weights, 'weights');
+          if (weights !== null && samples.length !== weights.length) fail('sample/weight counts differ');
           let total = 0;
           samples.forEach((sample, i) => {
-            const weight = requireNumber(weights[i], 'weight');
+            const weight = weights === null ? 1 : requireNumber(weights[i], 'weight');
             total += weight;
             add(requireArray(sample, 'stack'), weight);
           });
@@ -303,17 +310,35 @@ export function summarizeProfile(profile, { top = 15 } = {}) {
         parents.set(child, parent);
       }
     });
-    const frames = nodes.map((node) => {
+    const frameIds = new Map();
+    const frames = [];
+    const nodeFrames = nodes.map((node) => {
       const call = requireObject(node.callFrame, 'callFrame');
-      return frameOf({
+      const frame = frameOf({
         name: call.functionName || '(anonymous)',
         file: call.url || undefined,
         line: typeof call.lineNumber === 'number' && call.lineNumber >= 0 ? call.lineNumber + 1 : undefined,
+        column: typeof call.columnNumber === 'number' && call.columnNumber >= 0 ? call.columnNumber + 1 : undefined,
+        scriptId: call.scriptId,
       });
+      const key = JSON.stringify([
+        frame.name,
+        frame.file ?? null,
+        frame.line ?? null,
+        frame.column ?? null,
+        frame.scriptId ?? null,
+      ]);
+      let id = frameIds.get(key);
+      if (id === undefined) {
+        id = frames.length;
+        frameIds.set(key, id);
+        frames.push(frame);
+      }
+      return id;
     });
     const samples = profile.samples;
-    const weights = requireArray(profile.timeDeltas, 'timeDeltas');
-    if (samples.length !== weights.length) fail('sample/timeDelta counts differ');
+    const deltas = requireArray(profile.timeDeltas, 'timeDeltas');
+    if (samples.length !== deltas.length) fail('sample/timeDelta counts differ');
     const start = requireNumber(profile.startTime, 'startTime');
     const end = requireNumber(profile.endTime, 'endTime');
     if (end < start) fail('profile end precedes start');
@@ -321,13 +346,29 @@ export function summarizeProfile(profile, { top = 15 } = {}) {
       // Repeated leaves are aggregated first, then each distinct call chain
       // is expanded once instead of once per sample.
       consume(samples.length);
+      // timeDeltas[i] is the gap from the previous timestamp to sample i. Raw timestamps are accumulated first; V8 and
+      // `node --cpu-prof` can emit a negative gap when samples are recorded out of order, so only the projected clock
+      // never moves back (as speedscope reads them).
+      const rawTimes = new Array(samples.length);
+      let raw = start;
+      deltas.forEach((delta, i) => {
+        if (typeof delta !== 'number' || !Number.isFinite(delta)) fail('timeDelta must be finite');
+        raw += delta;
+        rawTimes[i] = raw;
+      });
+      let previous = start;
+      const times = rawTimes.map((time) => {
+        previous = Math.max(previous, time);
+        return previous;
+      });
+      if (previous > end + Math.max(1, (end - start) * 1e-6)) fail('V8 samples exceed declared duration');
+      // As Chrome DevTools does, a sample is charged the time until the next sample; the last one runs to endTime.
       const leaves = new Map();
-      let total = 0;
       samples.forEach((id, i) => {
         const leaf = ids.get(id);
         if (leaf === undefined) fail('unknown V8 sample node');
-        const weight = requireNumber(weights[i], 'timeDelta');
-        total += weight;
+        const next = i + 1 < times.length ? times[i + 1] : end;
+        const weight = Math.max(0, next - times[i]);
         const existing = leaves.get(leaf);
         if (existing) {
           existing.weight += weight;
@@ -347,9 +388,8 @@ export function summarizeProfile(profile, { top = 15 } = {}) {
           stack.push(current);
           current = parents.get(current);
         }
-        add(stack.reverse(), weight, count);
+        add(stack.reverse().map((node) => nodeFrames[node]), weight, count);
       }
-      if (total > end - start + Math.max(1, (end - start) * 1e-6)) fail('V8 samples exceed declared duration');
     })];
   } else {
     fail('unsupported profile: expected Speedscope or V8 CPU JSON');
@@ -428,7 +468,11 @@ function parseHeapGraph(text) {
 }
 
 const nodeTypeName = (graph, i) => graph.nodeTypes[graph.nodes[i * graph.nf + graph.iType]];
-const nodeName = (graph, i) => String(graph.strings[graph.nodes[i * graph.nf + graph.iName]]);
+// V8 stores an empty name for anonymous closures; label them so rows and --retainers can name them.
+const nodeName = (graph, i) => {
+  const name = String(graph.strings[graph.nodes[i * graph.nf + graph.iName]]);
+  return name === '' && nodeTypeName(graph, i) === 'closure' ? '(anonymous)' : name;
+};
 const nodeSize = (graph, i) => graph.nodes[i * graph.nf + graph.iSize];
 const edgeTypeName = (graph, flat) => graph.edgeTypes[graph.edges[flat * graph.ef + graph.eType]];
 
@@ -595,6 +639,52 @@ export function retainerReport(text, className, { depth = RETAINER_DEPTH } = {})
   return { class: className, samples };
 }
 
+const UNSAFE_TEXT = /[\u0000-\u001f\u007f-\u009f\u200b-\u200f\u2028-\u202e\u2060-\u2069\ufeff]/g;
+const SEPARATOR_TEXT = /[\u0000-\u001f\u007f-\u009f\u2028\u2029]/g;
+const DISPLAY_TEXT_CAP = 200;
+
+/**
+ * Masks credential-shaped values in a heap snapshot string with the patterns of
+ * scripts/provider/lib/redact.cjs. Two variants are masked: first with control
+ * characters and U+2028/U+2029 turned into spaces (and invisible characters removed),
+ * so a token that ends at a separator still ends at a word boundary; then with all of
+ * them removed, so one inside a token cannot split it. When only one variant holds a
+ * credential, its masked form is used. When both do and their masked forms show different
+ * characters, the name is replaced whole, since neither form alone is known to hide the
+ * credential. Forms that differ only in whitespace (a separator became a space in one of
+ * them) show the same characters and the first is used. Text without a credential shape
+ * is returned unchanged.
+ */
+function maskHeapText(value) {
+  const raw = String(value);
+  const variants = [raw.replace(SEPARATOR_TEXT, ' ').replace(UNSAFE_TEXT, ''), raw.replace(UNSAFE_TEXT, '')];
+  const changed = variants.map((plain) => ({ plain, masked: maskSpecific(plain) })).filter((v) => v.masked !== v.plain);
+  if (changed.length === 0) return raw;
+  if (changed.length === 1) return changed[0].masked;
+  const [first, second] = changed;
+  return first.masked.replace(/\s/g, '') === second.masked.replace(/\s/g, '') ? first.masked : '[REDACTED]';
+}
+
+/**
+ * Makes a name from a heap snapshot safe for text output: credential-shaped values
+ * are masked first, then control and bidi characters are escaped, then the result is capped.
+ * Snapshot strings can come from untrusted code, so they are never printed raw.
+ */
+function printableName(value) {
+  const escaped = maskHeapText(value).replace(UNSAFE_TEXT, (ch) => `\\u${ch.charCodeAt(0).toString(16).padStart(4, '0')}`);
+  return escaped.length > DISPLAY_TEXT_CAP ? `${escaped.slice(0, DISPLAY_TEXT_CAP)}...` : escaped;
+}
+
+/** The --json result with the masking of text output applied to every string in it. */
+export function maskHeapResult(value) {
+  if (typeof value === 'string') return maskHeapText(value);
+  if (Array.isArray(value)) return value.map(maskHeapResult);
+  if (value !== null && typeof value === 'object') {
+    return Object.fromEntries(Object.entries(value).map(([key, item]) => [key, maskHeapResult(item)]));
+  }
+  return value;
+}
+
 function formatTable(header, rows) {
   const table = [header, ...rows];
   const widths = header.map((_, column) => Math.max(...table.map((row) => row[column].length)));
@@ -606,7 +696,7 @@ export function formatHeapText(result) {
   if (!Array.isArray(result)) {
     if (!result.samples.length) return `no object or closure named ${result.class}\n`;
     return `${result.samples.map(({ chain, end }) => {
-      const path = chain.map((entry) => (entry.edge === undefined ? entry.name : `${entry.name} --${entry.edge}-->`));
+      const path = chain.map((entry) => (entry.edge === undefined ? printableName(entry.name) : `${printableName(entry.name)} --${printableName(entry.edge)}-->`));
       return `${path.join(' ')}  [end: ${end}]`;
     }).join('\n')}\n`;
   }
@@ -614,11 +704,11 @@ export function formatHeapText(result) {
   if ('countDelta' in result[0]) {
     return `${formatTable(
       ['countDelta', 'sizeDelta', 'name'],
-      result.map((row) => [String(row.countDelta), String(row.sizeDelta), row.name]),
+      result.map((row) => [String(row.countDelta), String(row.sizeDelta), printableName(row.name)]),
     )}\n`;
   }
   return `${formatTable(
     ['count', 'selfSize', 'name'],
-    result.map((row) => [String(row.count), String(row.selfSize), row.name]),
+    result.map((row) => [String(row.count), String(row.selfSize), printableName(row.name)]),
   )}\n`;
 }
