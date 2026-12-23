@@ -3,7 +3,7 @@ import { execFileSync, spawnSync } from 'node:child_process';
 import { existsSync, lstatSync, mkdtempSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
-import { readBaseline, verifyHookIntegrity } from '../../../scripts/lib/hook-integrity.mjs';
+import { readBaseline, storeBaseline, verifyHookIntegrity } from '../../../scripts/lib/hook-integrity.mjs';
 import { getOmcRoot } from '../../lib/worktree-paths.js';
 import { resolveOmcStateRoot } from '../../../scripts/lib/state-root.mjs';
 
@@ -79,6 +79,7 @@ const STANDALONE_HOOK_LIB_FILES = [
   'plan-turn-guard.mjs',
   'precompact-publisher.mjs',
   'precompact-restore.mjs',
+  'private-tags.mjs',
   'regular-file.mjs',
   'session-guard.mjs',
   'shell-options.mjs',
@@ -182,6 +183,50 @@ describe('install() standalone hook reconciliation', () => {
       expect(readFileSync(join(testClaudeDir, 'hooks', 'lib', filename))).toEqual(
         readFileSync(join(process.cwd(), 'scripts', 'lib', filename)),
       );
+    }
+  });
+
+  it('keeps a private block out of the state files of the installed keyword detector with OMC_PRIVATE_TAGS=1', async () => {
+    const { install } = await loadInstaller();
+    expect(install({ force: true, skipClaudeCheck: true }).success).toBe(true);
+
+    const stateDir = mkdtempSync(join(tmpdir(), 'omc-standalone-private-state-'));
+    const cwd = mkdtempSync(join(tmpdir(), 'omc-standalone-private-cwd-'));
+    try {
+      // Runs the installed template, not scripts/keyword-detector.mjs: the hook imports its private-tags helper from hooks/lib.
+      execFileSync(process.execPath, [join(testClaudeDir, 'hooks', 'keyword-detector.mjs')], {
+        cwd,
+        input: JSON.stringify({
+          hook_event_name: 'UserPromptSubmit',
+          cwd,
+          session_id: 'sess-standalone-private',
+          prompt: 'ralph this task in src/app.ts <private>token=abc</private> now',
+        }),
+        encoding: 'utf-8',
+        env: {
+          ...process.env,
+          NODE_ENV: 'test',
+          DISABLE_OMC: '',
+          OMC_SKIP_HOOKS: '',
+          OMC_TEAM_WORKER: '',
+          CLAUDE_PLUGIN_ROOT: '',
+          CLAUDE_CONFIG_DIR: testClaudeDir,
+          HOME: testHomeDir,
+          USERPROFILE: testHomeDir,
+          OMC_STATE_DIR: stateDir,
+          OMC_PRIVATE_TAGS: '1',
+        },
+        timeout: 15000,
+      });
+
+      const jsonFiles = readdirSync(stateDir, { recursive: true, encoding: 'utf-8' }).filter((entry) => entry.endsWith('.json'));
+      const stored = jsonFiles.map((entry) => readFileSync(join(stateDir, entry), 'utf-8')).join('\n');
+      // The prompt is stored without its private block, so a stored prompt proves the hook ran.
+      expect(stored).toContain('src/app.ts');
+      expect(stored).not.toContain('token=abc');
+    } finally {
+      rmSync(stateDir, { recursive: true, force: true });
+      rmSync(cwd, { recursive: true, force: true });
     }
   });
 
@@ -1345,6 +1390,35 @@ describe('install() standalone hook integrity baseline', () => {
     const states = verifyHookIntegrity(hooksDir, getOmcRoot(hooksDir));
     expect(states.find((e) => e.rel === 'keyword-detector.mjs')?.state).toBe('Tampered');
     expect(states.filter((e) => e.state !== 'Verified').map((e) => e.rel)).toEqual(['keyword-detector.mjs']);
+  });
+
+  it('reports a standalone hook library changed after the install as Tampered', async () => {
+    process.env.OMC_HOOK_INTEGRITY = 'enforce';
+    const { install } = await loadInstaller();
+    install({ force: true, skipClaudeCheck: true });
+
+    const hooksDir = join(testClaudeDir, 'hooks');
+    writeFileSync(join(hooksDir, 'lib', 'regular-file.mjs'), '// changed\n');
+    const states = verifyHookIntegrity(hooksDir, getOmcRoot(hooksDir));
+    expect(states.find((e) => e.rel === 'lib/regular-file.mjs')?.state).toBe('Tampered');
+    expect(states.filter((e) => e.state !== 'Verified').map((e) => e.rel)).toEqual(['lib/regular-file.mjs']);
+  });
+
+  it('refreshes the baseline of an earlier opt-in install when a later install runs without OMC_HOOK_INTEGRITY', async () => {
+    process.env.OMC_HOOK_INTEGRITY = 'warn';
+    const { install } = await loadInstaller();
+    expect(install({ force: true, skipClaudeCheck: true }).success).toBe(true);
+
+    const hooksDir = join(testClaudeDir, 'hooks');
+    // The earlier install stored the hashes of other bytes: the next install copies the current templates over them.
+    writeFileSync(join(hooksDir, 'keyword-detector.mjs'), '// earlier version\n');
+    storeBaseline(hooksDir, getOmcRoot(hooksDir), STANDALONE_BASELINE_FILES, '0.0.0');
+    delete process.env.OMC_HOOK_INTEGRITY;
+
+    expect(install({ force: true, skipClaudeCheck: true }).success).toBe(true);
+    const states = verifyHookIntegrity(hooksDir, getOmcRoot(hooksDir));
+    expect(states.filter((e) => e.state !== 'Verified')).toEqual([]);
+    expect(readBaseline(getOmcRoot(hooksDir), hooksDir)?.version).not.toBe('0.0.0');
   });
 
   it('stores no baseline while OMC_HOOK_INTEGRITY is unset', async () => {

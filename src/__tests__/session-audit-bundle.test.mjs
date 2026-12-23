@@ -52,6 +52,7 @@ function run(args, { env = {}, cwd = work } = {}) {
   const base = { ...process.env, CLAUDE_CONFIG_DIR: cfg, HOME: root, NODE_ENV: 'test' };
   delete base.OMC_STATE_DIR;
   delete base.CLAUDE_PLUGIN_ROOT;
+  delete base.OMC_PRIVATE_TAGS;
   return spawnSync(process.execPath, [BUNDLE, ...args], { encoding: 'utf8', cwd, env: { ...base, ...env }, timeout: 60000 });
 }
 
@@ -182,6 +183,22 @@ describe('session audit bundle', () => {
     const off = run(['--session', sid, '--cwd', work], { env: { OMC_STATE_DIR: join(root, 'state-private-off') } });
     expect(off.status, off.stderr).toBe(0);
     expect(readFileSync(JSON.parse(off.stdout).bundlePath, 'utf8')).toContain('secret plan');
+  });
+
+  it('drops private tags from a Bash result in the bundle only with OMC_PRIVATE_TAGS=1', () => {
+    const sid = 'sess-private-result';
+    writeSessionTranscript(sid, [
+      line({ type: 'assistant', sessionId: sid, timestamp: ts(1), message: { id: 'msg_bash', role: 'assistant', content: [{ type: 'tool_use', id: 'toolu_bash', name: 'Bash', input: { command: 'cat config' } }], usage: { input_tokens: 1, output_tokens: 1 } } }),
+      line({ type: 'user', sessionId: sid, timestamp: ts(2), message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'toolu_bash', content: 'visible line <private>result secret</private> after' }] } }),
+    ].join('\n') + '\n');
+    const on = run(['--session', sid, '--cwd', work], { env: { OMC_STATE_DIR: join(root, 'state-private-result-on'), OMC_PRIVATE_TAGS: '1' } });
+    expect(on.status, on.stderr).toBe(0);
+    const onBundle = readFileSync(JSON.parse(on.stdout).bundlePath, 'utf8');
+    expect(onBundle).toContain('visible line');
+    expect(onBundle).not.toContain('result secret');
+    const off = run(['--session', sid, '--cwd', work], { env: { OMC_STATE_DIR: join(root, 'state-private-result-off') } });
+    expect(off.status, off.stderr).toBe(0);
+    expect(readFileSync(JSON.parse(off.stdout).bundlePath, 'utf8')).toContain('result secret');
   });
 
   it('keeps every line of the bundle file under 2000 characters, even for an 8000-character request', () => {
@@ -628,6 +645,22 @@ describe('session audit bundle', () => {
     expect(bundle.taskNotifications).toHaveLength(1);
     expect(textOf(bundle.taskNotifications[0].text)).toContain('<task-id>bg1</task-id>');
     expect(textOf(bundle.taskNotifications[0].text)).toContain('Background agent finished.');
+  });
+
+  it('keeps a system notice whose envelope follows a long preface out of user requests and in the evidence', () => {
+    const sid = 'sess-notice-preface';
+    const notice = '[SYSTEM NOTIFICATION - NOT USER INPUT]\nThis is an automated background-task event, NOT a message from the user.\n\n<task-notification>\n<task-id>bg2</task-id>\n<status>completed</status>\n<summary>Second agent finished.</summary>\n</task-notification>';
+    writeSessionTranscript(sid, [
+      line({ type: 'user', sessionId: sid, timestamp: ts(1), message: { role: 'user', content: 'First request.' } }),
+      line({ type: 'user', sessionId: sid, timestamp: ts(2), message: { role: 'user', content: notice } }),
+      line({ type: 'user', sessionId: sid, timestamp: ts(3), message: { role: 'user', content: 'Second request.' } }),
+    ].join('\n') + '\n');
+    const r = run(['--session', sid, '--cwd', work], { env: { OMC_STATE_DIR: join(root, 'state-notice-preface') } });
+    expect(r.status, r.stderr).toBe(0);
+    const bundle = JSON.parse(readFileSync(JSON.parse(r.stdout).bundlePath, 'utf8'));
+    expect(bundle.userRequests.map((q) => textOf(q.text))).toEqual(['First request.', 'Second request.']);
+    expect(bundle.taskNotifications).toHaveLength(1);
+    expect(textOf(bundle.taskNotifications[0].text)).toContain('<task-id>bg2</task-id>');
   });
 
   it('does not take the compact summary or a meta record for a user request', () => {

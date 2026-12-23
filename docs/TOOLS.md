@@ -23,6 +23,7 @@ Unlike skills that users invoke directly, tools are used internally by agents du
 - [CodeGraph](#codegraph) — Code graph questions through the CodeGraph CLI (opt-in with `OMC_ENABLE_TOOLS=codegraph`)
 - [Desktop](#desktop) — Read a desktop window and act on its elements (opt-in with `OMC_DESKTOP=1`, Linux X11)
 - [Research Ledger](#research-ledger) — Claim and evidence ledger for research runs (opt-in with `OMC_ENABLE_TOOLS=research`)
+- [SSH](#ssh) — Runs commands and works on files on hosts from the ssh host registry (opt-in with `OMC_ENABLE_TOOLS=ssh` or `ssh-files`)
 - [Semantic Index](#semantic-index) — Find code by meaning from a local or remote embedding model (opt-in with `OMC_SEMANTIC_INDEX=1`)
 - [Skills](#skills) — Internal skill management tools
 - [Deepinit Manifest](#deepinit-manifest) — Incremental AGENTS.md regeneration manifest
@@ -1218,6 +1219,42 @@ Hosts come from two files: `ssh-hosts.json` in the OMC config root (user) and `s
 
 While the group is enabled, the server tells the client when a registry file changes, so the next tool list shows the new hosts without a restart.
 
+### File tools
+
+The file tools work under the root that a host has in the registry, on the host itself. They need python3 and a POSIX shell there and install nothing. They are registered only when `OMC_ENABLE_TOOLS` names `ssh-files`. A host without a root is refused with the advice to add one.
+
+#### `ssh_read`
+
+Reads a text file under the host root. Lines are numbered from 1. A read returns at most 50 KB; `more: use start=N` in the output gives the next window. Files over 16 MiB are refused.
+
+```
+ssh_read(host="prod", path="app/main.ts", start=1, lines=200)
+```
+
+Paths are relative to the root. A `..` or a link that leaves the root is refused with `outside_root`. The output is untrusted data.
+
+#### `ssh_write`
+
+Writes a whole file under the host root and creates missing directories. The new file keeps the content as sent. An existing file keeps its owner, group and mode, which needs the account to own the file or to be root: otherwise the write is refused with `permission` and nothing changes. A path with a `.git` segment (in any letter case), a path that resolves into a `.git` directory, and a path inside the metadata directory that a `.git` link or gitdir file in the root points to are refused with `git_metadata`.
+
+```
+ssh_write(host="prod", path="notes/todo.txt", content="...", expected_sha256="...")
+```
+
+With `expected_sha256` (the sha256 from the last read) the write is refused with `stale` when the file changed. The request is sent once: a failed connection is reported as `connection_failed` and is not retried.
+
+#### `ssh_edit`
+
+Replaces exact text in a file. `old_text` must occur once unless `replace_all` is true. The file keeps its UTF-8 byte order mark, its line ending style (CRLF or LF) and its owner, group and mode; `old_text` and `new_text` may use either. `expected_sha256` works as in `ssh_write`, and the owner rule (`permission`) and the `.git` refusal (`git_metadata`) are the same as in `ssh_write`.
+
+#### `ssh_search`
+
+Searches the text files under the host root with a regular expression, one line at a time. Output lines are `path:line: text`, up to about 40 KB. Git decides the file list only when the nearest `.git` at or above the root is a real directory owned by the account that runs the search: then the files that `.gitignore` lists are skipped, and nothing above that `.git` is looked at. A root the repository ignores as a whole, because it lies in an ignored directory or a rule names it, is searched as plain files: every file under it is searched. A root whose contents a rule ignores lists the names git keeps: a rule such as `*` with `!*/` and `!*.ts` keeps the `.ts` files and leaves an ignored `.env` out. When git keeps nothing in such a root but dot files, as with `/log/*` and `!/log/.keep`, the root is searched as plain files too. When git fails (a `check-ignore` or `ls-files` error, or no git on the host), the tree is walked the same way. A `.git` that is a file or a link (a submodule or a worktree) ends the search with no repository: every file under the root is searched and `.gitignore` is not applied. So is a `.git` owned by another account, and a root with no `.git` above it, where no git command runs and a bare-repository layout written into the root is read as plain files. `incomplete: true` means an entry was skipped that the search could not look at: a directory without search permission, a file that cannot be read, a loop of links, a link whose target cannot be read, a directory that git warns it cannot open, or a directory the walk cannot open; also a path that leaves the root, or a nested repository or submodule (its files are not listed by the parent repository); a link to a directory, a tracked file that is no longer on the disk, and a dangling link inside the root are not counted. Files over 16 MiB and binary files are not searched.
+
+```
+ssh_search(host="prod", pattern="TODO", glob="*.ts")
+```
+
 ### Registry commands
 
 `omc ssh` writes both registry files. `omc ssh list` reads them.
@@ -1231,8 +1268,6 @@ omc ssh remove prod
 ```
 
 `add` refuses a name that is already in the same registry. `--trust-host` adds the key to `~/.ssh/known_hosts` only after a yes; a no leaves the registry and known_hosts unchanged. `--scope` is `user` by default; `list` shows both registries.
-
-### Tool
 
 #### `ssh_exec`
 
@@ -1458,6 +1493,29 @@ Deletes the objects that an artifact's receipt lists, then the receipt. Data the
 
 ```
 artifact_delete(id="demo")
+```
+
+## Conflict
+
+Git merge conflicts in a file. Registered only when `OMC_ENABLE_TOOLS` names `conflict`.
+
+### Tools
+
+#### `conflict_list`
+
+Lists the conflict blocks of a file, numbered from 1 in file order on each call. Each line gives the block number, its line range (from the `<<<<<<<` line to the `>>>>>>>` line), the number of lines in the `ours`, `base` and `theirs` sides (`base=none` for a 2-way block), and an 8-character hash of the block. Scans the first 10 MB of the file.
+
+```
+conflict_list(path="src/app.ts")
+```
+
+#### `conflict_resolve`
+
+Replaces one block, markers included, with one side (`take`: `ours`, `theirs`, `base` or `both`) or with `content`. Give the block number and the hash from `conflict_list`; when the block no longer has that hash, the call is refused and `conflict_list` has to run again. In `content`, a line that is exactly `@ours`, `@theirs`, `@base` or `@both` is replaced by that side. `base` works only on a 3-way block. The reply counts the conflicts left. Keeps CRLF line endings and the file mode. A symbolic link stays a link, and its target gets the new text. The path must be inside the project. The file must be valid UTF-8 and writable: a file that is not is refused and left as it is. The rewrite replaces the file's inode, so hard links keep the old text and the owner and extended attributes are not kept.
+
+```
+conflict_resolve(path="src/app.ts", block=1, hash="3f9a1c2e", take="ours")
+conflict_resolve(path="src/app.ts", block=2, hash="b04d7e11", content="@ours\n@theirs")
 ```
 
 ---

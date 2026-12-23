@@ -54,7 +54,11 @@ import { generatedFileMarker } from './lib/generated-file-guard.mjs';
 import { isAskContractOn, readDeepInterviewState, validateAsk } from './lib/ask-contract.mjs';
 import { SANDBOX_TOOL_PATTERN, sandboxImportDenial, sandboxRuns } from './lib/sandbox-guard.mjs';
 import { isToolGroupEnabled } from './lib/tool-groups.mjs';
-import { isGuardedWrite, isTddSkill, isTddWriteCall, readTddState, recordTddFields, tddProjectRoot, tddWriteTargets, TDD_STATE_FILE, TDD_STATE_NAME, tddGuardMode, tddModelOn, tddStateOn, tddWriteRefusal } from './lib/tdd-guard.mjs';
+import { hookIntegrityMode } from './lib/hook-integrity.mjs';
+import { bashWriteTargets, anyPathJudge } from './lib/bash-write-targets.mjs';
+import { tokenizeBash } from './lib/shell-parse.mjs';
+import { rewriteBashCommand as rtkRewriteBashCommand } from './lib/rtk-rewrite.mjs';
+import { absoluteWriteTargets, bashWriteRels, isGuardedSource, isGuardedWrite, isTddSkill, isTddWriteCall, isTestCommand, readTddRules, readTddState, recordTddFields, tddProjectRoot, tddStateTarget, tddWriteTargets, TDD_STATE_FILE, TDD_STATE_NAME, tddGuardMode, tddModelOn, tddStateOn, tddWriteRefusal } from './lib/tdd-guard.mjs';
 import { hasPlanId, ultragoalPlanDir, ultragoalPlanTerminal } from './lib/ultragoal-plan.mjs';
 import { evaluateEffectGuard } from './lib/effect-guard.mjs';
 import { skillCuratorLockDeny } from './lib/skill-curator-lock.mjs';
@@ -3276,9 +3280,13 @@ const wholeTexts = [];
 // plan-write-guard.jsonl in OMC_JEV_LOG_DIR or <state dir>/jev, with decision allow or deny; a call without agent_type or
 // with another agent_type adds one row with decision allow and a reason.
 
-/** Every write tool the guards below check: the built-in writers, and the patch and text tools of the opt-in groups. */
+// The resolve tool of the opt-in conflict group (src/tools/conflict-tools.ts) writes the file named in its `path` argument, which
+// it resolves from the working directory. It is not in PATCH_WRITE_TOOL: that pattern takes the paths from the git root.
+const CONFLICT_WRITE_TOOL = /(^|__)conflict_resolve$/;
+
+/** Every write tool the guards below check: the built-in writers, the patch and text tools, and conflict_resolve of the opt-in groups. */
 function isWriteTool(toolName) {
-  return PLAN_WRITE_TOOLS.has(toolName) || PATCH_WRITE_TOOL.test(toolName);
+  return PLAN_WRITE_TOOLS.has(toolName) || PATCH_WRITE_TOOL.test(toolName) || CONFLICT_WRITE_TOOL.test(toolName);
 }
 const PLAN_WRITE_DIR = join('.omc', 'plans');
 const PLAN_WRITE_EXT = '.md';
@@ -3425,6 +3433,67 @@ function planWriteTargets(data) {
     .filter((value) => typeof value === 'string' && value.trim() !== '');
 }
 
+// The judge of the Bash part of the hook integrity guard: a leading ~ is the home directory. A path the scanner cannot place keeps its text
+// (a variable leaves a NUL in it, a relative path after a cd it cannot follow stays relative), and the guard reads it as unread.
+const integrityJudge = {
+  ...anyPathJudge,
+  locate(raw, follow, resolve, cwd) {
+    const path = raw === '~' || raw.startsWith('~/') ? homedir() + raw.slice(1) : raw;
+    return anyPathJudge.locate(path, follow, resolve, cwd) ?? (path === '' ? null : path);
+  },
+};
+
+// One segment of a path against one segment of the baseline: a wildcard (* ? and [...]) matches the names it can match.
+function segmentMatches(pattern, name) {
+  if (!/[*?[]/.test(pattern)) return pattern === name;
+  const re = pattern.replace(/\[[^\]]*\]|[*?[]|[^*?[]+/g, (token) => {
+    if (token === '*') return '.*';
+    if (token === '?' || (token.length > 1 && token.startsWith('[') && token.endsWith(']'))) return '.';
+    return token === '[' ? '\\[' : token.replace(/[.+^${}()|\\\]]/g, '\\$&');
+  });
+  return new RegExp(`^${re}$`).test(name);
+}
+
+// True when a path names the baseline directory, one of its parents or a path inside it: every segment the path shares with the baseline
+// matches. Only an absolute path with no NUL is placed; any other text is decided by the unread check of the guard.
+function overlapsBaseline(path, baselineDir) {
+  if (!isAbsolute(path) || path.includes('\u0000')) return false;
+  const want = baselineDir.split(sep).filter(Boolean);
+  return path.split(sep).filter(Boolean).slice(0, want.length).every((segment, i) => segmentMatches(segment, want[i]));
+}
+
+// Hook integrity (OMC_HOOK_INTEGRITY=warn|enforce): the baseline directory <state root of the plugin>/hook-integrity is written by the hooks
+// and by omc hook-integrity only. A write tool call, or a Bash command, that writes into that directory, into one of its parents (rm -rf
+// of the state root) or by a wildcard that matches one of them is refused. So is a Bash command with a target the scanner cannot place
+// (a variable, ~user, a relative path after a cd it cannot follow) when it names the baseline or .omc. Fail-open: an error gives no refusal.
+async function evaluateHookIntegrityGuard(toolName, data, directory) {
+  if (!hookIntegrityMode(process.env) || (toolName !== 'Bash' && !isWriteTool(toolName))) return null;
+  try {
+    const cwd = typeof data?.cwd === 'string' && data.cwd !== '' ? data.cwd : directory;
+    const baselineDir = join(await resolveOmcStateRoot(join(dirname(fileURLToPath(import.meta.url)), '..')), 'hook-integrity');
+    const command = toolName === 'Bash' ? (data?.tool_input?.command ?? data?.toolInput?.command) : null;
+    const scanned = typeof command === 'string' ? bashWriteTargets(tokenizeBash(command), { cwd, judge: integrityJudge }) : [];
+    const paths = toolName === 'Bash'
+      ? scanned.filter((target) => !target.unread).map((target) => target.path)
+      : absoluteWriteTargets(toolName, data, cwd).map((target) => target.path);
+    const inside = paths.some((path) => overlapsBaseline(path, baselineDir));
+    const unreadNamed = scanned.some((target) => target.unread || !isAbsolute(target.path) || target.path.includes('\u0000'))
+      && /hook-integrity|\.omc/.test(command);
+    // `omc hook-integrity store` replaces the baseline from the current files, so a Bash command that runs it is refused too.
+    const storesBaseline = typeof command === 'string' && /\bhook-integrity\s+store\b/.test(command);
+    if (!inside && !unreadNamed && !storesBaseline) return null;
+    return {
+      hookSpecificOutput: {
+        hookEventName: 'PreToolUse',
+        permissionDecision: 'deny',
+        permissionDecisionReason: 'hook-integrity: the baseline under the OMC state directory is written by the hooks and omc hook-integrity only.',
+      },
+    };
+  } catch {
+    return null;
+  }
+}
+
 // The `input` text of a patch tool call (apply_patch). Empty when the call carries none.
 function patchInputs(data) {
   return [data.tool_input, data.toolInput]
@@ -3442,6 +3511,28 @@ function writeToolTargets(data) {
   return [...planWriteTargets(data), ...patchWriteTargets(data)];
 }
 
+// Hardening (OMC_TDD_GUARD_HARDEN=1, with the TDD guard on): the state and the rules change only by the hooks and by omc tdd-guard. Reading
+// them stays allowed. It runs before the effect guard (see main), so a refused removal of the state root names this rule. Fail-open: an error
+// gives no refusal.
+async function evaluateTddHardenGuard(toolName, data, directory, stateRoot) {
+  if (!tddStateOn(process.env) || process.env.OMC_TDD_GUARD_HARDEN !== '1') return null;
+  if (toolName !== 'Bash' && !isTddWriteCall(toolName, data.tool_input ?? data.toolInput)) return null;
+  try {
+    const rulesRoot = await resolveTddRulesRoot(directory);
+    const guardCwd = typeof data.cwd === 'string' && data.cwd !== '' ? data.cwd : directory;
+    const target = tddStateTarget(toolName, data, guardCwd, { rulesDir: join(rulesRoot, 'tdd-guard'), stateRoot });
+    if (target === null) return null;
+    return {
+      continue: true,
+      hookSpecificOutput: {
+        hookEventName: 'PreToolUse',
+        permissionDecision: 'deny',
+        permissionDecisionReason: `[TDD GUARD] tdd-guard state and rules are changed by hooks and by omc tdd-guard only: "${target.path.slice(0, 300)}" is refused. Reading it stays allowed.`,
+      },
+    };
+  } catch { return null; }
+}
+
 // Opt-in TDD guard (OMC_TDD_GUARD, lib/tdd-guard.mjs). The tdd skill arms it for the session; then a write to a guarded source
 // file is refused until the test step the mode needs is recorded by the PostToolUse hooks. Only the state is read here.
 // Fail-open: an error gives no refusal.
@@ -3457,16 +3548,24 @@ async function evaluateTddGuard(toolName, data, directory) {
       if (isTddSkill(toolInput.skill || toolInput.skill_name || toolInput.skillName || toolInput.command)) recordTddFields(writePath, ['skillAt']);
       return null;
     }
-    if (!isTddWriteCall(toolName, data.tool_input ?? data.toolInput)) return null;
+    if (toolName !== 'Bash' && !isTddWriteCall(toolName, data.tool_input ?? data.toolInput)) return null;
     const cwd = typeof data.cwd === 'string' && data.cwd !== '' ? data.cwd : directory;
-    const sources = tddWriteTargets(toolName, data, cwd).filter((rel) => isGuardedWrite(toolName, rel, tddProjectRoot(cwd)));
+    const { rules, error: rulesError } = readTddRules(rulesRoot);
+    if (rulesError !== null) appendGuardLogRow(data, toolName, stateDir, 'tdd-guard', { decision: 'rules-default', reason: rulesError });
+    // A write call names its paths; a Bash command names every path its write targets name (the unread ones pass).
+    const toolInput = data.toolInput || data.tool_input || {};
+    const sources = toolName === 'Bash'
+      ? bashWriteRels(toolInput.command, cwd).filter((rel) => isGuardedSource(rel, rules))
+      : tddWriteTargets(toolName, data, cwd).filter((rel) => isGuardedWrite(toolName, rel, tddProjectRoot(cwd), rules));
     if (sources.length === 0) return null;
+    // The state decides for the call, whatever its targets. The model check is asked once for the call, with every guarded path in
+    // its prompt: one claude call per target would outlast the hook's time limit.
     const state = readTddState(readPath);
     let refusal = mode === null ? null : tddWriteRefusal(mode, state);
     if (refusal === null && model) {
       // The model check (OMC_TDD_GUARD_MODEL=1) is loaded only while it is on. It judges every source file of the call.
       const { modelTddRefusal } = await import('./lib/tdd-model-guard.mjs');
-      refusal = await modelTddRefusal({ rels: sources, data, state });
+      refusal = await modelTddRefusal({ rels: sources, data, state, rulesRoot });
     }
     if (refusal === null) return null;
     return {
@@ -3847,6 +3946,21 @@ async function main() {
       } catch { /* keep-awake never breaks the hook */ }
     }
 
+    // Hook integrity (OMC_HOOK_INTEGRITY=warn|enforce) and the TDD hardening (OMC_TDD_GUARD_HARDEN=1) refuse first: a command that reaches
+    // their guard files is refused with their reason, not with the effect guard's.
+    const integrityDeny = await evaluateHookIntegrityGuard(toolName, data, directory);
+    if (integrityDeny) {
+      integrityDeny.hookSpecificOutput.permissionDecisionReason = denialReasonWithCounter('hook-integrity', integrityDeny.hookSpecificOutput.permissionDecisionReason, data, stateDir);
+      emitPreToolUseOutput(integrityDeny, data);
+      return;
+    }
+    const hardenDeny = await evaluateTddHardenGuard(toolName, data, directory, omcRoot);
+    if (hardenDeny) {
+      hardenDeny.hookSpecificOutput.permissionDecisionReason = denialReasonWithCounter('tdd-guard', hardenDeny.hookSpecificOutput.permissionDecisionReason, data, stateDir);
+      emitPreToolUseOutput(hardenDeny, data);
+      return;
+    }
+
     // Effect acceptance guard (.omc/effect-accept.json): a protected Bash or MCP call is denied before it runs, so the
     // effect reaches the provider through effect_commit instead. A model call that writes the rules file is denied too.
     const effectGuard = evaluateEffectGuard(toolName, data.toolInput ?? data.tool_input ?? {}, omcRoot, directory);
@@ -4037,7 +4151,7 @@ async function main() {
     }
 
     // Opt-in TDD guard (OMC_TDD_GUARD=1|strict|always|always-strict): a source write before its test step is refused.
-    const tddDeny = await evaluateTddGuard(toolName, data, directory);
+    const tddDeny = await evaluateTddGuard(toolName, data, directory, omcRoot);
     if (tddDeny) {
       tddDeny.hookSpecificOutput.permissionDecisionReason = denialReasonWithCounter('tdd-guard', tddDeny.hookSpecificOutput.permissionDecisionReason, data, stateDir);
       emitPreToolUseOutput(tddDeny, data);
@@ -4659,6 +4773,16 @@ async function main() {
         updatedToolInput = { ...bashInput, command: rewrite.command };
         updatedInputNote = rewrite.note;
       }
+    }
+
+    // Opt-in rtk rewrite (OMC_RTK, rtk-rewrite.mjs): rtk shortens the command text that the model reads. One updatedInput per call, so it
+    // is skipped after an intercept rewrite. Not in auto mode (a changed input may be rejected there) and not on the Codex path (its
+    // updatedInput gets an allow decision). With the TDD guard on, a test command keeps its text: the PostToolUse recorder reads the
+    // command it ran, and a rtk prefix would hide the test run from the guard.
+    if (toolName === 'Bash' && !updatedToolInput && data.permission_mode !== 'auto' && !isCodexPreToolUse(data)
+      && !(tddStateOn(process.env) && isTestCommand(bashCommand))) {
+      const rtkCommand = rtkRewriteBashCommand(bashCommand, { stateDir });
+      if (rtkCommand !== null) updatedToolInput = { ...bashInput, command: rtkCommand };
     }
 
     // Carry any per-agent model injection (issue #3242) even when the advisory

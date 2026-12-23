@@ -790,13 +790,13 @@ omc session compare <idA> <idB>
 omc session export <id> --format md --out session.md
 ```
 
-- Read one session transcript (and its `subagents/` transcripts) from the current project; `--project all` reads every local project
+- Read one session transcript from the current project; `timeline`, `turns`, `usage` and `compare` also read its `subagents/` transcripts; `--project all` reads every local project
 - `timeline` lists prompts, tool calls, compactions, and subagent calls in time order
 - `turns` prints one line per user turn with tool calls and response characters
 - `usage` sums input, output, and cache tokens per model; a repeated message id counts once
 - `compare` prints the difference of turns, tool calls per tool, tokens, and duration (second minus first)
 - `export` writes markdown or JSON without thinking blocks; tool results are cut at 2000 characters unless `--full`; `--out` refuses to overwrite without `--force`
-- `timeline`, `turns`, `compare`, and `export` exit with code 1 and print `session not found: <id>` for an unknown id; `--no-subagents` leaves subagent transcripts out
+- `timeline`, `turns`, `compare`, and `export` exit with code 1 and print `session not found: <id>` for an unknown id; `--no-subagents` leaves subagent transcripts out of `timeline`, `turns`, `usage` and `compare`; `export` reads the main transcript only
 
 ### `omc memory rebuild | view | clear | skills list | skills promote` (autonomous memory, opt-in)
 
@@ -804,7 +804,7 @@ With `OMC_AUTO_MEMORY=1`, a rebuild reads the earlier sessions of this project t
 
 - `rebuild [--limit N]` runs one rebuild of this project now. `--limit` is from 1 to 8 (default 8). Without `OMC_AUTO_MEMORY=1` it exits with code 2 before it starts anything.
 - `view` prints the summary; `clear` deletes the store of this project only.
-- `skills list` lists the skill drafts; `skills promote <name> [--force]` copies one draft into `.omc/skills`. A rebuild never writes drafts into the project.
+- `skills list` lists the skill drafts; `skills promote <name> [--force]` moves one draft into `.omc/skills` and writes it with triggers, so the learner loads it. A rebuild never writes drafts into the project.
 - The store is `<omc state root>/auto-memory/<name>-<hash>/`, one directory per project directory (the hash is of its real path). Each store keeps the extracts (`raw/`), the registry of the sessions read (`jobs.json`), the summary (`memory_summary.md`) and the index (`MEMORY.md`).
 - The summary and the drafts are heuristic. Check them against the repository before relying on them.
 
@@ -850,6 +850,7 @@ omc capture-terminal --from-file run.ans --cols 100 --rows 30 --out evidence/run
 - `--from-file` reads ANSI text saved earlier; `--cols` and `--rows` record its size (default 80x24) and apply only to `--from-file`
 - Secrets in the captured text are masked by the same rules as the compaction masking (`maskSecrets`) in every file; `--no-mask` writes the text as captured
 - Exit codes: 0 written, 1 capture or write failed, 2 usage error (give exactly one of `--pane` or `--from-file`)
+- A model call that cannot start, times out or exits with an error stops the rebuild without recording the session, so the next rebuild reads it again. Without a login the claude child has no credentials (it runs with the Claude login only, not with `ANTHROPIC_API_KEY`), so a rebuild writes nothing for that user.
 
 ### `omc session discover`
 
@@ -892,27 +893,6 @@ omc checkpoint rollback <id> --force
 - `rollback` restores the worktree and index and removes files created after the snapshot (`git clean -fd` keeps ignored paths such as `node_modules`)
 - `rollback` refuses to discard uncommitted changes unless `--force` is passed
 - Requires a git repository; no external storage is involved
-
-### `omc finalize`
-
-Completion gate with receipts. The commands work without any switch; the Stop-hook gate and the ultragoal final-checkpoint check run only with `OMC_FINALIZE=1` (default off). The project lists its checks in the `finalize` section of `.claude/omc.jsonc` (`commands` with `name`, `run`, optional `lane` and `timeoutSec`; `requirePr` and `requireReview`, both default false). Only the project file is read, at the repository top-level (also when the command runs in a subdirectory), and the commands run there; a `finalize` section in the user config is ignored. A command `name` is the receipt file name, so it must be a plain identifier (letters, digits, `.`, `_`, `-`) and unique; `run` must be a non-empty string. A malformed config is reported as `cannot be read` by `check`, `run` and the ultragoal checkpoint (the Stop hook blocks with that message, up to its block limit).
-
-```bash
-omc finalize init            # propose commands from package.json
-omc finalize init --yes      # save the proposal (after you confirm it)
-omc finalize run             # run every command and write its receipt
-omc finalize check [--lanes unit,types-lint] [--json]
-omc finalize record-review --verdict APPROVE --evidence "what was reviewed"   # a review set by hand
-omc finalize require --session <id>
-```
-
-- A receipt is valid only for the commit it was produced on, and only while the working tree is clean outside the OMC state directory. A new commit makes every receipt stale. `omc finalize run` refuses a repository without a commit or with uncommitted changes, so commit the work (and the finalize section) first. Receipts and reviews are kept per repository, so repositories that share one state root do not overwrite each other.
-- A command without a `lane` is always required. A laned command is required when its lane is selected: by `--lanes`, or, in the ultragoal checkpoint, by the lanes of the changed paths (every command counts when no path changed or the base counts no commit). The lanes are `unit`, `types-lint`, `qa`, `code-review` and `architect-review`; `--lanes` with an empty or unknown list is BLOCKED (exit 1, and with `--json` a verdict). The ultragoal checkpoint refuses lanes that no command covers: add a command without a `lane` or with one of those lanes.
-- `check` exits 0 only for `COMPLETE`. `NOT_CONFIGURED` (no section) and `OWNER_CONFIRMATION_REQUIRED` exit non-zero.
-- With `OMC_FINALIZE=1` the Stop hook blocks a completion claim while receipts for HEAD are missing, and only in a session armed with `omc finalize require --session <id>` (an ultragoal stop is always checked; without the marker this applies only to the plugin hook, the standalone template checks an ultragoal stop only in an armed session). It names the missing commands. It blocks at most 3 times per session and commit; a block that an ultragoal Stop already carries does not count. A stop_hook_active re-entry never blocks: it releases the stop with a message. A question sentence is not a claim when it opens with an auxiliary, or with a wh-word (what, which, how, why, when, where, who), unless a statement with a subject comes before a comma and a separate question with an auxiliary or "want" follows it; a wh-question whose second word is an auxiliary ("How should we ...") is always a question, or with want; a leading and, so, but, ok, okay, also or now is skipped first. A claim before the question still counts, and `Done, want me to push?` and `When all tests passed I marked it done, shall I push?` are claims. It blocks at most 3 times per session and commit, and an unreadable config blocks the same way with its parse error. The soft releases (an acknowledged BLOCKED exit, a human_blocked blocker, a background wait) do not block: they only inform, and the finalize text goes into their system message.
-- The provider advisor's final GO records an approval for HEAD only with `OMC_FINALIZE=1`, a task diff (`OMC_TEAM_WORKTREE_PATH` or `OMC_PROVIDER_FILE_ROOT`), a clean working tree, and at least one commit between `OMC_PROVIDER_ADVISOR_DIFF_BASE` and HEAD. The default base is HEAD, which never gives an approval, so set `OMC_PROVIDER_ADVISOR_DIFF_BASE` to the base commit. With `OMC_FINALIZE=1` the advisor prints on stderr why the GO is not recorded.
-- `omc finalize init` rewrites `.claude/omc.jsonc` as plain JSON, so comments in that file are not kept. Its section is written to the repository top-level config.
-- A pull request receipt (`requirePr`) is kept only while `check` sees the PR open at HEAD; any other answer, including a failed `gh`, clears it. `timeoutSec` is limited to 2147483 seconds (the largest timer delay). A receipt also records the sha256 of the command's `run`, so changing `run` makes its receipt stale.
 
 ### `omc integration-branch`
 
@@ -969,23 +949,47 @@ OMC_SANDBOX=1 omc sandbox release <snapshot-id>
 - Filesystem only: no process state, no network fence. The state is in `.omc/state/sandbox/`, one registry file per repository: sub-repositories that share a workspace `.omc/` each see only their own snapshots and branches
 - `fork` of an unknown snapshot id fails with `snapshot_not_found` and exit code 1
 
+### `omc finalize`
+
+Completion gate with receipts. The commands work without any switch; the Stop-hook gate and the ultragoal final-checkpoint check run only with `OMC_FINALIZE=1` (default off). The project lists its checks in the `finalize` section of `.claude/omc.jsonc` (`commands` with `name`, `run`, optional `lane` and `timeoutSec`; `requirePr` and `requireReview`, both default false). Only the project file is read, at the repository top-level (also when the command runs in a subdirectory), and the commands run there; a `finalize` section in the user config is ignored. A command `name` is the receipt file name, so it must be a plain identifier (letters, digits, `.`, `_`, `-`) and unique; `run` must be a non-empty string. A malformed config is reported as `cannot be read` by `check`, `run` and the ultragoal checkpoint (the Stop hook blocks with that message, up to its block limit).
+
+```bash
+omc finalize init            # propose commands from package.json
+omc finalize init --yes      # save the proposal (after you confirm it)
+omc finalize run             # run every command and write its receipt
+omc finalize check [--lanes unit,types-lint] [--json]
+omc finalize record-review --verdict APPROVE --evidence "what was reviewed"   # a review set by hand
+omc finalize require --session <id>
+```
+
+- A receipt is valid only for the commit it was produced on, and only while the working tree is clean outside the OMC state directory. A new commit makes every receipt stale. `omc finalize run` refuses a repository without a commit or with uncommitted changes, so commit the work (and the finalize section) first. Receipts and reviews are kept per repository, so repositories that share one state root do not overwrite each other.
+- A command without a `lane` is always required. A laned command is required when its lane is selected: by `--lanes`, or, in the ultragoal checkpoint, by the lanes of the changed paths (every command counts when no path changed or the base counts no commit). The lanes are `unit`, `types-lint`, `qa`, `code-review` and `architect-review`; `--lanes` with an empty or unknown list is BLOCKED (exit 1, and with `--json` a verdict). The ultragoal checkpoint refuses lanes that no command covers: add a command without a `lane` or with one of those lanes.
+- `check` exits 0 only for `COMPLETE`. `NOT_CONFIGURED` (no section) and `OWNER_CONFIRMATION_REQUIRED` exit non-zero.
+- With `OMC_FINALIZE=1` the Stop hook blocks a completion claim while receipts for HEAD are missing, and only in a session armed with `omc finalize require --session <id>` (an ultragoal stop is always checked; without the marker this applies only to the plugin hook, the standalone template checks an ultragoal stop only in an armed session). It names the missing commands. It blocks at most 3 times per session and commit; a block that an ultragoal Stop already carries does not count. A stop_hook_active re-entry never blocks: it releases the stop with a message. A question sentence is not a claim when it opens with an auxiliary, or with a wh-word (what, which, how, why, when, where, who), unless a statement with a subject comes before a comma and a separate question with an auxiliary or "want" follows it; a wh-question whose second word is an auxiliary ("How should we ...") is always a question, or with want; a leading and, so, but, ok, okay, also or now is skipped first. A claim before the question still counts, and `Done, want me to push?` and `When all tests passed I marked it done, shall I push?` are claims. It blocks at most 3 times per session and commit, and an unreadable config blocks the same way with its parse error. The soft releases (an acknowledged BLOCKED exit, a human_blocked blocker, a background wait) do not block: they only inform, and the finalize text goes into their system message.
+- The provider advisor's final GO records an approval for HEAD only with `OMC_FINALIZE=1`, a task diff (`OMC_TEAM_WORKTREE_PATH` or `OMC_PROVIDER_FILE_ROOT`), a clean working tree, and at least one commit between `OMC_PROVIDER_ADVISOR_DIFF_BASE` and HEAD. The default base is HEAD, which never gives an approval, so set `OMC_PROVIDER_ADVISOR_DIFF_BASE` to the base commit. With `OMC_FINALIZE=1` the advisor prints on stderr why the GO is not recorded.
+- `omc finalize init` rewrites `.claude/omc.jsonc` as plain JSON, so comments in that file are not kept. Its section is written to the repository top-level config.
+- A pull request receipt (`requirePr`) is kept only while `check` sees the PR open at HEAD; any other answer, including a failed `gh`, clears it. `timeoutSec` is limited to 2147483 seconds (the largest timer delay). A receipt also records the sha256 of the command's `run`, so changing `run` makes its receipt stale.
+- `omc finalize run --ci-evidence signed.json --ci-bundle bundle.json --ci-public-key pub.pem` verifies the record for HEAD. It needs `OMC_CI_EVIDENCE=1` (default off), and the flags exit 1 without it. The public key is the one the caller names: the check shows that the bundle was signed by that key, not who holds it, so name a key you control; OMC does not pin it. A finalize command whose name is a job of that CI run gets its receipt from the run and is not run again. The other commands run as usual.
+
 ### `omc ci-evidence`
 
 Signed evidence that one push run passed on GitHub. The commands run only when you type them; no hook calls them. OMC reads the run through `gh api`, so `gh` holds the credentials and OMC never reads or passes a token.
 
 ```bash
-omc ci-evidence collect --policy ci-policy.json --run <id> --attempt <n> --out bundle.json
-omc ci-evidence challenge --bundle bundle.json --out challenge.json
-omc ci-evidence sign --bundle bundle.json --challenge challenge.json --key key.pem --policy ci-policy.json --out signed.json
-omc ci-evidence verify --bundle bundle.json --signature signed.json --public-key pub.pem
+# Keep every file outside the repository: finalize run refuses untracked files in the working tree.
+EVIDENCE=~/evidence
+omc ci-evidence collect --policy $EVIDENCE/ci-policy.json --run <id> --attempt <n> --out $EVIDENCE/bundle.json
+omc ci-evidence challenge --bundle $EVIDENCE/bundle.json --out $EVIDENCE/challenge.json
+omc ci-evidence sign --bundle $EVIDENCE/bundle.json --challenge $EVIDENCE/challenge.json --key $EVIDENCE/key.pem --policy $EVIDENCE/ci-policy.json --out $EVIDENCE/signed.json
+omc ci-evidence verify --bundle $EVIDENCE/bundle.json --signature $EVIDENCE/signed.json --public-key $EVIDENCE/pub.pem
 ```
 
-- Policy (`ci-policy.json`): `repository`, `repositoryId`, `workflowId`, `workflowPath`, `branch`, `commit` (40 lowercase hex), `checks` (job name to the step names that must succeed), `pins` (path to SHA-256). Limits: 32 pinned files, 32 checked jobs, 32 steps per job, 100 jobs in the run, 256 KiB per document, a result at most 7 days old. A missing field or an exceeded limit exits 2.
-- `collect` accepts only a successful `push` run of the policy repository, workflow, branch and commit. Each required step must have succeeded exactly once. Each pinned path must be a regular file in the commit whose content has the pinned SHA-256.
+- Policy (`ci-policy.json`): `repository`, `repositoryId`, `workflowId`, `workflowPath`, `branch`, `commit` (40 lowercase hex), `checks` (job name to the step names that must succeed), `pins` (path to SHA-256). Limits: 32 pinned files, 32 checked jobs, 32 steps per job, 100 jobs in the run, 256 KiB per document, a result at most 7 days old. `pins` must include the workflow file at `workflowPath`, since the step names come from it. A missing field, a missing workflow pin or an exceeded limit exits 2.
+- `collect` accepts only a successful `push` run of the policy repository, workflow, branch and commit. Each required step must have succeeded exactly once. Each pinned path must be a regular file in the commit whose content has the pinned SHA-256. GitHub reports no completion time for the run attempt itself, so the bundle's `completed_at` is the latest `completed_at` of the attempt's jobs; `sign` reads the same value, and the 7-day limit is measured from it.
 - A challenge carries a 32-byte random nonce and is valid for one hour. Its nonce is journaled in `<state>/ci-evidence/nonces.jsonl`. `sign` accepts a challenge once.
-- `sign` collects the run again and refuses unless the bundle digest is reproduced. The key is an Ed25519 PEM. The key and the challenge must be single-link regular files with mode 0600.
+- `sign` collects the run again and refuses unless the bundle digest is reproduced. The key is an Ed25519 PEM. The key and the challenge must be single-link regular files with mode 0600. On Windows Node cannot report that mode, so the mode check is skipped there (as in `atomic-write.ts`); the single-link and regular-file checks still apply.
 - `collect`, `challenge` and `sign` exit 2 on a refused input and write no file. `verify` exits 0 when the record matches and 1 otherwise.
-- `omc finalize run --ci-evidence signed.json --ci-bundle bundle.json --ci-public-key pub.pem` verifies the record for HEAD. It needs `OMC_CI_EVIDENCE=1` (default off), and the flags exit 1 without it. A finalize command whose name is a job of that CI run gets its receipt from the run and is not run again. The other commands run as usual.
+- `omc finalize run --ci-evidence signed.json --ci-bundle bundle.json --ci-public-key pub.pem` verifies the record for HEAD. It needs `OMC_CI_EVIDENCE=1` (default off), and the flags exit 1 without it. The public key is the one the caller names: the check shows that the bundle was signed by that key, not who holds it, so name a key you control; OMC does not pin it. A finalize command whose name is a job of that CI run gets its receipt from the run and is not run again. The other commands run as usual.
 - Boundaries: the evidence states what GitHub reports for the run. It does not show that the test set was complete or that the runner was not altered. Keep the signing key outside the agent's working directory. Evidence is not archived with immutable retention.
 
 ### `omc lookout`
@@ -1519,7 +1523,7 @@ Marketplace/plugin installs compact the native plugin `skills/*/SKILL.md` files 
 | `string-review`           | Review user-facing strings for clarity, brevity and style; suggests changes, never edits without approval | `/oh-my-claudecode:string-review`           |
 | `stuck`                   | Read-only diagnosis of stuck Claude Code sessions; never signals a process     | `/oh-my-claudecode:stuck`                   |
 | `team`                    | Coordinated multi-agent workflow                                               | `/oh-my-claudecode:team`                    |
-| `team-report`             | Team activity report from GitHub and Discord (manual; needs `OMC_TEAM_REPORT=1`) | `/oh-my-claudecode:team-report`             |
+| `team-report`             | Team activity report from GitHub and Discord (manual; needs `OMC_TEAM_REPORT=1`; commits count only from each repository's default branch; on Windows `schedule` takes only `--period day`) | `/oh-my-claudecode:team-report`             |
 | `teach`                   | Explain a subsystem by composing how and why, with a landing check             | `/oh-my-claudecode:teach`                   |
 | `tech-debt-audit`         | Whole-repo debt audit: churn and hot zones, nine cited dimensions, ranked TECH_DEBT_AUDIT.md; edits no source | `/oh-my-claudecode:tech-debt-audit`         |
 | `technical-writing`       | Layered prose standard for docs, RFCs, PR descriptions, commit messages        | `/oh-my-claudecode:technical-writing`       |

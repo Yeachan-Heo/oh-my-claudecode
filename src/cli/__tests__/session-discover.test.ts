@@ -208,6 +208,27 @@ describe('omc session discover', () => {
     expect(text).not.toContain('-la');
   });
 
+  it('prints no assignment value, path or option value in text and JSON output', async () => {
+    writeJsonl(join(projectDir, `${SESSION}.jsonl`), [
+      ...bashCall('2026-03-09T10:00:00.000Z', 'msg-env', 'tu-env', 'API_KEY=sk-secret curl https://example.test', 10),
+      ...bashCall('2026-03-09T10:00:10.000Z', 'msg-cd', 'tu-cd', 'cd /srv/tajne && npm test', 10),
+      ...bashCall('2026-03-09T10:00:20.000Z', 'msg-git', 'tu-git', 'git -C /repo/tajne log', 10),
+    ]);
+    const text = newLogger();
+    expect(await sessionDiscoverCommand({ rtk: false, workingDirectory: repoRoot }, text)).toBe(0);
+    const json = newLogger();
+    expect(await sessionDiscoverCommand({ json: true, rtk: false, workingDirectory: repoRoot }, json)).toBe(0);
+
+    for (const output of [String(text.log.mock.calls[0][0]), String(json.log.mock.calls[0][0])]) {
+      // The family names are printed, so the check cannot pass on empty output.
+      expect(output).toContain('npm test');
+      expect(output).toContain('git log');
+      expect(output).not.toContain('sk-secret');
+      expect(output).not.toContain('example.test');
+      expect(output).not.toContain('tajne');
+    }
+  });
+
   it('exits 1 for an unknown session and for an invalid --since', async () => {
     writeJsonl(join(projectDir, `${SESSION}.jsonl`), mainRows());
     const unknown = newLogger();

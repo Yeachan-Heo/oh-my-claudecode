@@ -281,6 +281,12 @@ describe('plan write guard (pre-tool-enforcer.mjs)', () => {
     }
   });
 
+  it('denies conflict_resolve from the planner outside the plans directory and allows a plan file', () => {
+    expect(verdictOf(callTool('mcp__t__conflict_resolve', 'src/a.js', { field: 'path' }))).toBe('deny');
+    expect(verdictOf(callTool('mcp__t__conflict_resolve', '.omc/plans/x.md', { field: 'path' }))).toBe('allow');
+    expect(verdictOf(callTool('mcp__t__conflict_resolve', 'src/a.js', { field: 'path', agentType: null }))).toBe('allow');
+  });
+
   it('lets tools outside the four through for the planner', () => {
     for (const tool of ['Read', 'Bash', 'Grep']) {
       expect(verdictOf(callTool(tool, 'src/a.js')), tool).toBe('allow');

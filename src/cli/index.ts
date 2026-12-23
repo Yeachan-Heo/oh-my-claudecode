@@ -137,13 +137,13 @@ import { goalCommand } from './commands/goal.js';
 import { cronCommand } from './commands/cron.js';
 import { teamReportCommand } from './commands/team-report.js';
 import { factoryCommand } from './commands/factory.js';
-import { sshCommand } from './commands/ssh.js';
-import { mcpCommand } from './commands/mcp-registry.js';
-import { mobileCommand } from './commands/mobile.js';
 import { registerTermCommand } from './commands/term.js';
 import { repoRecapCommand } from './commands/repo-recap.js';
 import { webchatCommand } from './commands/webchat.js';
 import { watchCommand } from './commands/watch.js';
+import { sshCommand } from './commands/ssh.js';
+import { mcpCommand } from './commands/mcp-registry.js';
+import { mobileCommand } from './commands/mobile.js';
 import { remoteCommand } from './commands/remote.js';
 import { guiCommand } from './commands/gui.js';
 import { profileCommand } from './commands/profile.js';
@@ -1631,22 +1631,6 @@ program
   });
 
 /**
- * Capture-terminal command - save a pane or saved ANSI text as UI and TUI review evidence
- */
-program
-  .command('capture-terminal')
-  .description('Save a terminal pane or saved ANSI text as review evidence (text, ANSI, HTML, metadata)')
-  .option('--pane <id>', 'Pane to capture: tmux %N, cmux surface, or herdr wN:pM')
-  .option('--from-file <file>', 'Read ANSI text from this file instead of a pane')
-  .requiredOption('--out <dir>', 'Directory to write the evidence files into')
-  .option('--cols <n>', 'Width recorded for --from-file in metadata.json (default 80)', integerOption(1))
-  .option('--rows <n>', 'Height recorded for --from-file in metadata.json (default 24)', integerOption(1))
-  .option('--no-mask', 'Write the captured text unmasked. Masking is on by default: it also masks 32+ character mixed ids (UUIDs, hashes) and, when it changes the text, drops the colour of the ANSI file and the HTML')
-  .action(async (options) => {
-    process.exitCode = await captureTerminalCommand(options);
-  });
-
-/**
  * Skill curator command - status, curation, locks, archive and restore of learned skills
  */
 program
@@ -1843,8 +1827,9 @@ Examples:
 hookIntegrityCmd
   .command('store')
   .description('Write the baseline of the hook scripts, replacing an existing one')
-  .action(async () => {
-    const exitCode = await hookIntegrityStoreCommand();
+  .option('--root <path>', 'Hook directory to store, e.g. ~/.claude/hooks for a standalone install (default: the plugin root)')
+  .action(async (options) => {
+    const exitCode = await hookIntegrityStoreCommand({ root: options.root });
     process.exit(exitCode);
   });
 
@@ -2726,13 +2711,13 @@ if (process.env.OMC_TEAM_REPORT === '1') program.addCommand(teamReportCommand())
 program.addCommand(factoryCommand());
 program.addCommand(sshCommand());
 program.addCommand(mcpCommand());
-program.addCommand(acpCommand());
-if (plansCommandEnabled()) program.addCommand(plansCommand());
-if (process.env.OMC_MOBILE === '1') program.addCommand(mobileCommand());
 program.addCommand(repoRecapCommand());
 program.addCommand(webchatCommand());
 program.addCommand(watchCommand());
 program.addCommand(guiCommand());
+program.addCommand(acpCommand());
+if (plansCommandEnabled()) program.addCommand(plansCommand());
+if (process.env.OMC_MOBILE === '1') program.addCommand(mobileCommand());
 program.addCommand(remoteCommand());
 program.addCommand(profileCommand());
 

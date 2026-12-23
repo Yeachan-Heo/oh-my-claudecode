@@ -99,6 +99,7 @@ fs.appendFileSync(process.env.FAKE_LOG, JSON.stringify({
   anthropicBaseUrl: process.env.ANTHROPIC_BASE_URL ?? null,
   prompt: stdin,
 }) + '\\n');
+if (process.env.FAKE_FAIL_ON && stdin.includes(process.env.FAKE_FAIL_ON)) process.exit(1);
 if (process.env.FAKE_SLEEP_MS) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, Number(process.env.FAKE_SLEEP_MS));
 const result = phase === 'summary'
   ? (process.env.FAKE_SUMMARY ?? 'Summary line.')
@@ -217,6 +218,23 @@ describe('auto memory pipeline: switch and selection', () => {
     expect(existsSync(join(storeOf(box, box.project), 'memory_summary.md'))).toBe(true);
   }, 120000);
 
+  it('stops at a session whose call fails: three failed runs, then the next run reads the older session', () => {
+    const box = sandbox();
+    writeSession(box, box.project, 'bad-session', { idleMs: 13 * HOUR, firstUser: 'POISON: the build breaks.' });
+    writeSession(box, box.project, 'old-session', { idleMs: 72 * HOUR });
+    const env = { FAKE_FAIL_ON: 'POISON' };
+    for (let attempt = 1; attempt <= 3; attempt += 1) {
+      expect(rebuild(box, box.project, [], env).status).toBe(0);
+      expect(calls(box).filter((c) => c.phase === 'extract')).toHaveLength(attempt);
+      expect(existsSync(join(storeOf(box, box.project), 'raw', 'old-session.md'))).toBe(false);
+    }
+    expect(rebuild(box, box.project, [], env).status).toBe(0);
+    expect(calls(box).filter((c) => c.phase === 'extract')).toHaveLength(4);
+    expect(existsSync(join(storeOf(box, box.project), 'raw', 'old-session.md'))).toBe(true);
+    const jobs = JSON.parse(readFileSync(join(storeOf(box, box.project), 'jobs.json'), 'utf8'));
+    expect(jobs['bad-session']).toMatchObject({ state: 'failed', attempts: 3 });
+  }, 120000);
+
   it.skipIf(process.getuid?.() === 0)('records a transcript that cannot be read as failed, so the same file time is not read again', () => {
     const box = sandbox();
     const file = writeSession(box, box.project, 'locked', { idleMs: 20 * HOUR });
@@ -290,9 +308,27 @@ describe('auto memory pipeline: model call and files', () => {
     expect(second.status).toBe(0);
     expect(calls(box).filter((c) => c.phase === 'extract')).toHaveLength(1);
   });
+  it('stops at a call that could not start, records no failure, and the next rebuild reads the session', () => {
+    const box = sandbox();
+    writeSession(box, box.project, 'waiting', { idleMs: 20 * HOUR });
+    expect(rebuild(box, box.project, [], { OMC_CLAUDE_CHILD_BIN: join(box.root, 'no-such-claude') }).status).toBe(0);
+    expect(existsSync(join(storeOf(box, box.project), 'jobs.json'))).toBe(false);
+    expect(rebuild(box, box.project).status).toBe(0);
+    expect(existsSync(join(storeOf(box, box.project), 'raw', 'waiting.md'))).toBe(true);
+  });
 });
 
 describe('auto memory pipeline: skill drafts and CLI commands', () => {
+  it('gives a promoted skill draft the triggers the learner needs to load it', () => {
+    const box = sandbox();
+    writeSession(box, box.project, 'old', { idleMs: 20 * HOUR });
+    const summary = 'Build notes.\nSKILLS:\n## release-checklist\nRun the tests before tagging.\n';
+    expect(rebuild(box, box.project, [], { FAKE_SUMMARY: summary }).status).toBe(0);
+    expect(run(box, ['skills', 'promote', 'release-checklist', '--project', box.project]).status).toBe(0);
+    const promoted = readFileSync(join(box.project, '.omc', 'skills', 'release-checklist.md'), 'utf8');
+    expect(promoted).toMatch(/^triggers:\n {2}- 'release-checklist'\n {2}- 'release'\n {2}- 'checklist'$/m);
+  });
+
   it('writes skill drafts to skills/ outside .omc/skills, lists them, promotes one once, and masks the drafts', () => {
     const box = sandbox();
     writeSession(box, box.project, 'old', { idleMs: 20 * HOUR });

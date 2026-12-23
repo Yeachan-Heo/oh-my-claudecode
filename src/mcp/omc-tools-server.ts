@@ -13,6 +13,7 @@ import { TOOL_CATEGORIES, type ToolCategory } from "../constants/index.js";
 import { bindCodegraphTool, codegraphTool } from "../tools/codegraph-tools.js";
 import { createMemTools } from "../tools/mem-tools.js";
 import { createSshTools } from "../tools/ssh-tools.js";
+import { createSshFileTools } from "../tools/ssh-file-tools.js";
 import { allTools as registryTools } from "./tool-registry.js";
 import { filterDisabledTools, tagCategory } from "./disable-tools.js";
 export { DISABLE_TOOLS_GROUP_MAP, parseDisabledGroups } from "./disable-tools.js";
@@ -54,7 +55,10 @@ function bindToSession(t: ToolDef, context?: OmcToolContext): ToolDef {
   const workingDirectory = context?.workingDirectory;
   if (workingDirectory === undefined) return t;
   if (t.name === codegraphTool.name) return bindCodegraphTool(workingDirectory) as ToolDef;
-  if (t.name === 'ssh_exec') return { ...t, ...(createSshTools(workingDirectory)[0] as unknown as ToolDef) };
+  const sshTool = [...createSshTools(workingDirectory), ...createSshFileTools(workingDirectory)].find(
+    (tool) => tool.name === t.name,
+  );
+  if (sshTool) return { ...t, ...(sshTool as unknown as ToolDef) };
   const memTool = createMemTools(workingDirectory).find((def) => def.name === t.name);
   return memTool ? (memTool as unknown as ToolDef) : t;
 }
