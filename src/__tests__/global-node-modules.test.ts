@@ -99,8 +99,9 @@ describe('addGlobalNodeModulesToPath', () => {
     expect(npmRoot).toHaveBeenCalledWith(700);
     expect(process.env.NODE_PATH?.split(delimiter)).toContain(root);
 
+    // A memory file that does not exist: the root remembered above must not answer for the default budget.
     const defaults = vi.fn(() => null);
-    addGlobalNodeModulesToPath({ resolvable: () => false, candidates: [], npmRoot: defaults, memoryFile: memoryFile() });
+    addGlobalNodeModulesToPath({ resolvable: () => false, candidates: [], npmRoot: defaults, memoryFile: join(tmp, 'none', 'napi-root.json') });
     expect(defaults).toHaveBeenCalledWith(1000);
   });
 

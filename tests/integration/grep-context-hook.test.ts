@@ -53,10 +53,14 @@ interface HookRun {
 }
 
 function runHook(payload: unknown, options: { cwd: string; env?: Record<string, string>; tmp?: string }): HookRun {
+  const tmp = options.tmp ?? tempDir('omc-grep-tmp-');
+  // os.tmpdir() reads TMPDIR on POSIX and TEMP or TMP on Windows: all three point at the same folder.
   const env: Record<string, string> = {
     PATH: process.env.PATH ?? '',
     HOME: options.cwd,
-    TMPDIR: options.tmp ?? tempDir('omc-grep-tmp-'),
+    TMPDIR: tmp,
+    TEMP: tmp,
+    TMP: tmp,
     OMC_GREP_CONTEXT: '1',
     ...options.env,
   };
