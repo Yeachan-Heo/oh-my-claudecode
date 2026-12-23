@@ -75,7 +75,10 @@ const UNKNOWN_WORD = '\u0000';
 const EXPANSION_PARTS = new Set(['param', 'cmdsub', 'procsub', 'arith', 'backtick', 'group']);
 // Git subcommands that make or move commits, tags or branches: a push after one of them in the same command sends refs and
 // commits that the hook cannot know yet.
-const COMMIT_MAKERS = new Set(['commit', 'merge', 'rebase', 'cherry-pick', 'am', 'reset', 'checkout', 'switch', 'pull', 'revert', 'tag', 'branch', 'update-ref']);
+const COMMIT_MAKERS = new Set(['commit', 'merge', 'rebase', 'cherry-pick', 'am', 'reset', 'checkout', 'switch', 'pull', 'revert', 'update-ref']);
+// `branch` and `tag` make or move a ref only when they name one and do not list or delete refs (see makesRef).
+const REF_VERBS = new Set(['branch', 'tag']);
+const REF_LIST_FLAGS = new Set(['-l', '--list', '-d', '-D', '--delete', '--show-current', '--contains', '--no-contains', '--merged', '--no-merged', '--points-at', '--sort', '--format', '--column']);
 // Git subcommands that change the branch HEAD names: a bare push after one of them has no known upstream. A rebase changes
 // the branch only with a branch argument (see rebaseNamesBranch), so it is read in shellSends.
 const BRANCH_MAKERS = new Set(['checkout', 'switch']);
@@ -391,8 +394,10 @@ function powerShellCommands(command) {
 // The name of a command word: its basename without a directory or an .exe suffix.
 function commandName(word) {
   const name = basename(word.replace(/\\/g, '/')).replace(/\.exe$/i, '');
-  // The last slash can lie inside an expansion (`${GH:-/usr/bin/gh}`): what follows it is then no name, so it is unknown.
-  return /[})`]/.test(name) ? UNKNOWN_WORD : name;
+  // An expansion that holds the last slash (`${GH:-/usr/bin/gh}`, `$(cat /x/tool)`, `$CMD`) leaves its `}`, `)`, backtick or `$`,
+  // or the marker itself, in the name: what follows the slash is then no name, so it is unknown. A word with no expansion is
+  // read as it is (a literal `}` is a word, not a name).
+  return word.includes(UNKNOWN_WORD) && /[\u0000$})`]/.test(name) ? UNKNOWN_WORD : name;
 }
 
 // The words of a simple command without what stands in front of the command name: environment assignments, reserved
@@ -461,8 +466,19 @@ function gitInvocation(argv, cwd) {
   return { subcommand: null, index: -1, dir };
 }
 
+// The global flags of gh that take their value from the next word: the repository and the host. Their value is no group or verb.
+const GH_GLOBAL_VALUE_FLAGS = new Set(['-R', '--repo', '--hostname']);
+
+// The group, the verb and the arguments after the verb of a gh command, after its global flags.
+function ghWords(argv) {
+  let at = 1;
+  while (at < argv.length && argv[at].startsWith('-')) at += GH_GLOBAL_VALUE_FLAGS.has(argv[at]) ? 2 : 1;
+  return { group: argv[at], action: argv[at + 1], rest: argv.slice(at + 2) };
+}
+
 function isGhWrite(argv) {
-  return commandName(argv[0]) === 'gh' && GH_GROUPS.has(argv[1]) && GH_ACTIONS.has(argv[2]);
+  const { group, action } = ghWords(argv);
+  return commandName(argv[0]) === 'gh' && GH_GROUPS.has(group) && GH_ACTIONS.has(action);
 }
 
 // A simple command that sends text out: a gh write, or a git push.
@@ -537,7 +553,7 @@ function fileEntry(where, path, cwd, powershell) {
 // Text a `gh` write sends: the text of its value flags, the body files, and the gist files. The standard input (`-`) is
 // an entry of its own: the caller reads it from the here-documents of the command.
 function ghWriteTexts(argv, cwd, powershell) {
-  const [, group, action, ...rest] = argv;
+  const { group, action, rest } = ghWords(argv);
   const kinds = ghValueFlags(group, action);
   const switches = ghCommandSwitchFlags(group, action);
   const texts = [];
@@ -627,24 +643,31 @@ function defaultPushRemote(dir, remotes) {
   return remotes.length === 1 ? remotes[0].name : 'origin';
 }
 
-// The non-empty lines of a git URL listing.
-function urlsOf(text) {
-  return text.split('\n').map((line) => line.trim()).filter((line) => line !== '');
+// The configured remotes of the repository that have an address, each with its fetch URLs and its push URLs, read from one
+// `git remote -v`. A configuration section that names no URL (such as `[remote "x"] prune = true`) is no remote here. Null
+// when git cannot list them (the directory of the push is unknown or is not a repository), so the push cannot be read.
+function configuredRemotes(dir) {
+  const listing = git(dir, ['remote', '-v']);
+  if (listing === null) return null;
+  const remotes = new Map();
+  for (const line of listing.split('\n')) {
+    const match = /^(\S+)\t(.+) \((fetch|push)\)$/.exec(line);
+    if (match === null) continue;
+    const [, name, url, kind] = match;
+    if (!remotes.has(name)) remotes.set(name, { name, fetch: [], urls: [] });
+    if (kind === 'fetch') remotes.get(name).fetch.push(url);
+    else remotes.get(name).urls.push(url);
+  }
+  return [...remotes.values()];
 }
 
-// The configured remotes of the repository, each with its fetch URLs and its push URLs. Null when git cannot list them (the
-// directory of the push is unknown or is not a repository), so the push cannot be read.
-function configuredRemotes(dir) {
-  const names = git(dir, ['remote']);
-  if (names === null) return null;
-  const remotes = [];
-  for (const name of urlsOf(names)) {
-    const fetch = git(dir, ['remote', 'get-url', '--all', name]);
-    const push = git(dir, ['remote', 'get-url', '--push', '--all', name]);
-    if (fetch === null || push === null) return null;
-    remotes.push({ name, fetch: urlsOf(fetch), urls: urlsOf(push) });
-  }
-  return remotes;
+// Whether a `branch` or `tag` command makes or moves a ref: it names one (an operand after the subcommand) and does not list,
+// delete or show refs. `git branch` and `git tag` alone list them, and `git branch -d old` deletes one; neither sends a commit.
+function makesRef(subcommand, argv, at) {
+  if (!REF_VERBS.has(subcommand)) return false;
+  const words = argv.slice(at + 1);
+  if (words.some((word) => REF_LIST_FLAGS.has(word.split('=')[0]) || /^-n\d*$/.test(word))) return false;
+  return words.some((word) => !word.startsWith('-'));
 }
 
 // The operands of git push after its subcommand (the remote, then the refspecs), its long option names, whether it deletes,
@@ -723,7 +746,12 @@ function remoteMatches(url, patterns) {
 
 // The reason for a push whose commit range git cannot read in time. A remote with no fetched refs leaves nothing out, so it
 // is fetched first. An address that no remote names is added as a remote first.
-function unreadablePushDenial(dir, remote) {
+function unreadablePushDenial(dir, remote, sources) {
+  // A source that names no commit (a tag or branch that does not exist, a pattern) is the reason, whatever the fetched refs
+  // are. A source that starts with -- is a git log option (--all, --branches, --tags), not a ref.
+  if (sources.some((source) => !source.startsWith('--') && git(dir, ['rev-parse', '--verify', '--quiet', `${source}^{commit}`]) === null)) {
+    return SOURCE_DENIAL;
+  }
   if (remote === null) return UNNAMED_ADDRESS_DENIAL;
   const fetched = git(dir, ['for-each-ref', '--count=1', '--format=%(refname)', `refs/remotes/${remote}/`]);
   return fetched !== null && fetched.trim() === '' ? UNFETCHED_REMOTE_DENIAL : UNREADABLE_DENIAL;
@@ -774,7 +802,7 @@ function pushTexts(argv, cwd, settings, afterChange, afterBranch) {
   const diff = git(dir, ['log', '-p', '-m', '--unified=0', '--no-color', '--no-ext-diff', '--format=', ...range], PUSH_GIT_MAX_BUFFER);
   const messages = git(dir, ['log', '--format=%B', ...range], PUSH_GIT_MAX_BUFFER);
   // A range that git cannot read is refused: a source that names no commit yet (a ref the command makes, a pattern) is not known.
-  if (diff === null || messages === null) return [{ refused: unreadablePushDenial(dir, owner?.name ?? null) }];
+  if (diff === null || messages === null) return [{ refused: unreadablePushDenial(dir, owner?.name ?? null, sources) }];
   const texts = [];
   for (const [file, lines] of addedLinesByFile(diff)) texts.push({ where: `pushed diff of ${file}`, lines });
   texts.push({ where: 'pushed commit message', lines: numbered(messages) });
@@ -865,10 +893,16 @@ function hasShellText(argv) {
 // every word of eval. A replace string there is the action that xargs fills in from its input.
 function actionWords(argv, dir) {
   switch (commandName(argv[0])) {
-    case 'gh':
-      return argv.slice(0, 3);
-    case 'git':
-      return argv.slice(0, gitInvocation(argv, dir).index + 1);
+    case 'gh': {
+      // The group and the verb. The path of gh api is an argument, not an action.
+      const { group, action } = ghWords(argv);
+      return group === 'api' ? [group] : [group, action].filter((word) => word !== undefined);
+    }
+    case 'git': {
+      // The subcommand only: the directory of `git -C <dir>` is an argument.
+      const { subcommand, index } = gitInvocation(argv, dir);
+      return subcommand === null ? [] : [argv[index]];
+    }
     case 'eval':
       return argv;
     default:
@@ -885,8 +919,14 @@ function replaceInAction(argv, replace, dir) {
 // without a group and a verb, or an eval without text.
 function inputIsAction(argv, dir) {
   switch (commandName(argv[0])) {
-    case 'gh':
-      return argv.length < 3;
+    case 'gh': {
+      // Input that xargs appends fills the group, then the verb. It is a gh write when the verb is still missing after a group
+      // that takes one (`gh issue` with input `create`), or when the group is unknown or missing.
+      const { group, action } = ghWords(argv);
+      if (group === undefined || group.includes(UNKNOWN_WORD)) return true;
+      if (!GH_GROUPS.has(group)) return false;
+      return action === undefined || action.includes(UNKNOWN_WORD);
+    }
     case 'git':
       return gitInvocation(argv, dir).subcommand === null;
     case 'eval':
@@ -953,7 +993,7 @@ function shellSends(command, cwd, powershell, heredocs, state = { changed: false
     }
     if (name === 'git') {
       const { subcommand, index: at } = gitInvocation(argv, dir);
-      if (COMMIT_MAKERS.has(subcommand)) state.changed = true;
+      if (COMMIT_MAKERS.has(subcommand) || makesRef(subcommand, argv, at)) state.changed = true;
       if (BRANCH_MAKERS.has(subcommand) || (subcommand === 'rebase' && rebaseNamesBranch(argv, at))) {
         state.branched = true;
       }
@@ -986,6 +1026,9 @@ const COMMIT_BEFORE_PUSH_DENIAL =
 
 const BRANCH_BEFORE_PUSH_DENIAL =
   '[PUBLIC BOUNDARY] a branch change comes before this bare push in the same command, so the upstream it would name is not known yet. Run the push in its own command, and name the remote.';
+
+const SOURCE_DENIAL =
+  '[PUBLIC BOUNDARY] a source of this push names no commit (a tag or branch that does not exist yet, or a pattern), so the commits it sends are not known. Name an existing commit or ref, or create the ref in an earlier command.';
 
 const UNFETCHED_REMOTE_DENIAL =
   '[PUBLIC BOUNDARY] the commits of this push cannot be read in time, and the remote has no fetched refs to leave out. Run git fetch <remote>, then push to <remote> by its name.';
