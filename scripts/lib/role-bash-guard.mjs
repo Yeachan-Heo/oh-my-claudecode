@@ -5,11 +5,13 @@
 // permissions (and the writes outside /tmp, .omc and /dev/null) but lets the test runners and scripts run. The profile
 // 'verify' is weaker than 'readonly' by design; the limits are listed in docs/HOOKS.md.
 //
-// Exports: evaluateRoleBash(command, profile) and evaluateRoleToolCall(profile, toolName, toolInput) -> { ok, reason };
+// Exports: evaluateRoleBash(command, profile, options) and evaluateRoleToolCall(profile, toolName, toolInput, options) -> { ok, reason };
+// options: { teamApi: true } lets a team worker run `omc team api`; { ownWorkerDir } lets it Edit files under its own worker directory;
 // roleGuardsTool(profile, toolName); roleBashGuardMode(env), roleBashGuardRoles(env) -> Map<agentType, profile>; roleBashAllowedSummary(profile, omitted);
 // parseRoleBashRoles(text); ROLE_BASH_GUARD_MODES, ROLE_BASH_GUARD_PROFILES, DEFAULT_ROLE_BASH_GUARD_ROLES.
 
 import process from 'node:process';
+import { resolve, sep } from 'node:path';
 import { splitSimpleCommands } from './bash-segments.mjs';
 import { devUnwrap, parseGetopt, perlInPlaceFiles, sedInPlaceFiles } from './dev-guard.mjs';
 import { longOption } from './shell-wrappers.mjs';
@@ -166,7 +168,14 @@ function readonlyArgv(words, table, top) {
   return optionsAllowed(rule, unwrapped.args);
 }
 
-function readonlySegment(segment) {
+// The team API of a team worker (`omc team api ...`): the protocol calls that claim tasks and write the worker's status. Only a team worker
+// gets it (options.teamApi); a role that runs as a subagent does not change the team state.
+const teamApiCommand = (words) => words.length >= 3 && commandPathAllowed(words[0]) && commandName(words[0]) === 'omc' && words[1] === 'team' && words[2] === 'api';
+
+// The protocol file of a team worker: an Edit under its own worker directory (the read profile writes its status and heartbeat there).
+const ownWorkerFile = (dir, file) => typeof dir === 'string' && dir !== '' && typeof file === 'string' && resolve(file).startsWith(resolve(dir) + sep);
+
+function readonlySegment(segment, options) {
   if (segment.operatorBefore === '&') return refuse('background job (&)');
   if (segment.assignments.length > 0) return refuse('assignment before the command');
   for (const r of segment.redirects) {
@@ -174,14 +183,15 @@ function readonlySegment(segment) {
       return refuse(`redirection ${r.operator}${r.target}`);
     }
   }
+  if (options.teamApi && teamApiCommand(segment.words)) return ALLOW;
   return readonlyArgv(segment.words, READONLY_COMMANDS, true);
 }
 
-function evaluateReadonly(command) {
+function evaluateReadonly(command, options) {
   const split = splitSimpleCommands(command);
   if (!split.ok) return refuse(split.reason);
   for (const segment of split.segments) {
-    const verdict = readonlySegment(segment);
+    const verdict = readonlySegment(segment, options);
     if (!verdict.ok) return verdict;
   }
   return ALLOW;
@@ -259,8 +269,8 @@ function evaluateVerify(command, depth) {
 }
 
 // The verdict on a command text under a profile: { ok: true } or { ok: false, reason }.
-export function evaluateRoleBash(command, profile) {
-  if (profile === 'readonly') return evaluateReadonly(command);
+export function evaluateRoleBash(command, profile, options = {}) {
+  if (profile === 'readonly') return evaluateReadonly(command, options);
   if (profile === 'verify') return evaluateVerify(command, 0);
   return refuse(`unknown profile ${profile}`);
 }
@@ -299,7 +309,7 @@ const OC_PATH_TOOL = /(^|__)oc_path$/;
 export function roleGuardsTool(profile, toolName) {
   if (toolName === 'Bash' || toolName === 'Monitor' || toolName === 'PowerShell') return true;
   return profile === 'readonly' && (
-    toolName === 'NotebookEdit' || toolName === 'MultiEdit' || /(^|__)ast_grep_replace$/.test(toolName)
+    toolName === 'Edit' || toolName === 'Write' || toolName === 'NotebookEdit' || toolName === 'MultiEdit' || /(^|__)ast_grep_replace$/.test(toolName)
     || BINARY_WRITE_TOOL.test(toolName) || LSP_REPLACE_TOOL.test(toolName) || LSP_RENAME_TOOL.test(toolName)
     || OC_PATH_TOOL.test(toolName)
   );
@@ -309,12 +319,15 @@ export function roleGuardsTool(profile, toolName) {
 // in both profiles, because its text is not read. The read-only profile refuses the file writers, ast_grep_replace unless dryRun is true,
 // the binary tools that change the project or run code (binary_edit, binary_script), lsp_replace_symbol, lsp_rename with apply true,
 // and oc_path set unless dryRun is true.
-export function evaluateRoleToolCall(profile, toolName, toolInput) {
+export function evaluateRoleToolCall(profile, toolName, toolInput, options = {}) {
   if (toolName === 'Bash' || toolName === 'Monitor') {
-    return evaluateRoleBash(typeof toolInput?.command === 'string' ? toolInput.command : '', profile);
+    return evaluateRoleBash(typeof toolInput?.command === 'string' ? toolInput.command : '', profile, options);
   }
   if (toolName === 'PowerShell') return refuse('PowerShell commands are not read by the role guard');
-  if (profile === 'readonly' && (toolName === 'NotebookEdit' || toolName === 'MultiEdit')) return refuse(`${toolName} writes files`);
+  if (profile === 'readonly' && toolName === 'Edit') {
+    return ownWorkerFile(options.ownWorkerDir, toolInput?.file_path) ? ALLOW : refuse('Edit writes files outside the worker directory');
+  }
+  if (profile === 'readonly' && (toolName === 'Write' || toolName === 'NotebookEdit' || toolName === 'MultiEdit')) return refuse(`${toolName} writes files`);
   if (profile === 'readonly' && /(^|__)ast_grep_replace$/.test(toolName) && toolInput?.dryRun === false) {
     return refuse('ast_grep_replace with dryRun false writes files');
   }

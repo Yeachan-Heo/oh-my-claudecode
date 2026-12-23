@@ -64,9 +64,10 @@ const CODEX_POLICY_KEYS: ReadonlySet<string> = new Set(['approval_policy', 'sand
 
 /**
  * Tools the read profile denies. Edit and Bash are not denied: a deny rule beats an allow rule, so denying them would
- * also block the team API rule and the protocol write. Host allow rules for Edit and Bash therefore still apply.
+ * also block the team API rule and the protocol write. Host allow rules for Edit and Bash therefore still apply here, and
+ * the PreToolUse hook judges them for the worker (scripts/pre-tool-enforcer.mjs, evaluateTeamReadWorker), using OMC_TEAM_ROLE.
  */
-const READ_PROFILE_DENIED_TOOLS: readonly string[] = ['Write', 'NotebookEdit'];
+const READ_PROFILE_DENIED_TOOLS: readonly string[] = ['Write', 'NotebookEdit', 'MultiEdit', 'PowerShell', 'Monitor'];
 
 /** The CLI name that `resolveOmcCliPrefix` returns when the `omc` binary is the team API command. */
 const OMC_CLI_BINARY = 'omc';

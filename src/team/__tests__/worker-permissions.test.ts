@@ -251,6 +251,9 @@ describe('read profile for roles without Write and Edit', () => {
         '--disallowedTools',
         'Write',
         'NotebookEdit',
+        'MultiEdit',
+        'PowerShell',
+        'Monitor',
         '--add-dir',
         '/s',
       ]);

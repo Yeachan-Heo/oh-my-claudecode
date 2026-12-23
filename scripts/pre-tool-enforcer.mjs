@@ -46,7 +46,7 @@ import { denialMarker, denialStateFileName, isDenialSwitchOn, registerDenial } f
 import { JEV_POINTS } from './lib/jev-points.mjs';
 import { loadContextText } from './lib/context-text-loader.mjs';
 import { recordTurnTool } from './lib/plan-turn-guard.mjs';
-import { evaluateRoleToolCall, roleBashAllowedSummary, roleBashGuardMode, roleBashGuardRoles, roleGuardsTool } from './lib/role-bash-guard.mjs';
+import { DEFAULT_ROLE_BASH_GUARD_ROLES, evaluateRoleToolCall, parseRoleBashRoles, roleBashAllowedSummary, roleBashGuardMode, roleBashGuardRoles, roleGuardsTool } from './lib/role-bash-guard.mjs';
 import { bashInterceptRules, denyBashCommand, interceptCoveredCommands, rewriteBashCommand } from './lib/bash-intercept.mjs';
 import { openContentRules, preToolContentDecision } from './lib/content-rules.mjs';
 import { generatedFileMarker } from './lib/generated-file-guard.mjs';
@@ -3531,10 +3531,46 @@ function evaluatePlanWriteGuard(toolName, data, directory, stateDir) {
   } catch { return null; }
 }
 
+// A team worker of a read role (OMC_TEAM_ROLE, set by the team launch) is judged by the read-only profile in every mode. The team read
+// profile (src/team/worker-permissions.ts) cannot deny Edit or Bash in its flags: the host allow rules would then also refuse the protocol
+// write and the team API. So here Edit is allowed only under the worker's own directory, and Bash only as `omc team api` or a read-only
+// command. A refusal is written to role-bash-guard.jsonl, and so is a failure of the check, which refuses the call too. Returns a deny
+// output, null when the call passes, or undefined when this check does not judge the call.
+function evaluateTeamReadWorker(toolName, data, stateDir) {
+  const role = String(process.env.OMC_TEAM_ROLE ?? '').trim();
+  if (role === '') return undefined;
+  const profile = parseRoleBashRoles(DEFAULT_ROLE_BASH_GUARD_ROLES).get(`oh-my-claudecode:${role}`);
+  if (profile !== 'readonly' || !roleGuardsTool(profile, toolName)) return undefined;
+  const workerName = String(process.env.OMC_TEAM_WORKER ?? '').split('/').pop();
+  const stateRoot = String(process.env.OMC_TEAM_STATE_ROOT ?? '').trim();
+  const ownWorkerDir = stateRoot && workerName ? join(stateRoot, 'workers', workerName) : undefined;
+  const base = { team_role: role.slice(0, 200), profile };
+  const deny = (reason) => ({
+    continue: true,
+    hookSpecificOutput: {
+      hookEventName: 'PreToolUse',
+      permissionDecision: 'deny',
+      permissionDecisionReason: `[ROLE BASH] team worker ${role} runs with a read-only shell: ${reason}. Allowed: ${roleBashAllowedSummary(profile, interceptCoveredCommands(bashInterceptRules().rules))}.`,
+    },
+  });
+  try {
+    const verdict = evaluateRoleToolCall(profile, toolName, data.tool_input ?? data.toolInput, { teamApi: true, ownWorkerDir });
+    if (verdict.ok) return null;
+    appendGuardLogRow(data, toolName, stateDir, 'role-bash-guard', { ...base, decision: 'deny', reason: verdict.reason.slice(0, 300) });
+    return deny(verdict.reason);
+  } catch (error) {
+    const reason = String(error?.message ?? error).slice(0, 300);
+    appendGuardLogRow(data, toolName, stateDir, 'role-bash-guard', { ...base, decision: 'error', reason });
+    return deny(`the guard failed (${reason})`);
+  }
+}
+
 // Opt-in role Bash guard (OMC_ROLE_BASH_GUARD=shadow|deny; roles in OMC_ROLE_BASH_GUARD_ROLES, see role-bash-guard.mjs). A call of a
 // role in the map that the profile judges adds one row to role-bash-guard.jsonl: allow, would-deny (shadow) or deny (deny mode,
 // which refuses the call). Tools the profile does not judge, and calls without a listed agent_type, add no row.
 function evaluateRoleBashGuard(toolName, data, stateDir) {
+  const teamWorker = evaluateTeamReadWorker(toolName, data, stateDir);
+  if (teamWorker) return teamWorker;
   const mode = roleBashGuardMode();
   if (mode === 'off') return null;
   const agentType = typeof data?.agent_type === 'string' ? data.agent_type.trim() : '';

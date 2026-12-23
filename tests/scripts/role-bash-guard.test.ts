@@ -2,7 +2,7 @@
  * Tests of scripts/lib/role-bash-guard.mjs: the read-only profile (readonly) and the verify profile (verify).
  */
 import { describe, expect, it } from 'vitest';
-import { evaluateRoleBash, parseRoleBashRoles } from '../../scripts/lib/role-bash-guard.mjs';
+import { evaluateRoleBash, evaluateRoleToolCall, parseRoleBashRoles, roleGuardsTool } from '../../scripts/lib/role-bash-guard.mjs';
 
 const ro = (command: string) => evaluateRoleBash(command, 'readonly').ok;
 const vf = (command: string) => evaluateRoleBash(command, 'verify').ok;
@@ -234,6 +234,53 @@ describe('verify profile', () => {
   it('refuses a command text the splitter cannot read', () => {
     expect(vf('echo `rm x`')).toBe(false);
     expect(vf('(cd x; npm test)')).toBe(false);
+  });
+});
+
+describe('readonly profile: file writers, Monitor, PowerShell and the team worker', () => {
+  const worker = '/state/workers/w1';
+
+  it('refuses Edit, Write, MultiEdit and NotebookEdit outside a team worker directory', () => {
+    expect(evaluateRoleToolCall('readonly', 'Edit', { file_path: '/repo/a.ts' }).ok).toBe(false);
+    expect(evaluateRoleToolCall('readonly', 'Write', { file_path: '/repo/a.ts' }).ok).toBe(false);
+    expect(evaluateRoleToolCall('readonly', 'MultiEdit', { file_path: '/repo/a.ts' }).ok).toBe(false);
+    expect(evaluateRoleToolCall('readonly', 'NotebookEdit', { notebook_path: '/repo/n.ipynb' }).ok).toBe(false);
+  });
+
+  it('lets a team worker Edit only its own worker directory, never Write', () => {
+    const options = { ownWorkerDir: worker };
+    expect(evaluateRoleToolCall('readonly', 'Edit', { file_path: `${worker}/status.json` }, options).ok).toBe(true);
+    expect(evaluateRoleToolCall('readonly', 'Edit', { file_path: `${worker}/../w2/status.json` }, options).ok).toBe(false);
+    expect(evaluateRoleToolCall('readonly', 'Edit', { file_path: '/state/workers/w10/status.json' }, options).ok).toBe(false);
+    expect(evaluateRoleToolCall('readonly', 'Edit', { file_path: '/repo/a.ts' }, options).ok).toBe(false);
+    expect(evaluateRoleToolCall('readonly', 'Edit', { file_path: worker }, options).ok).toBe(false);
+    expect(evaluateRoleToolCall('readonly', 'Edit', {}, options).ok).toBe(false);
+    expect(evaluateRoleToolCall('readonly', 'Write', { file_path: `${worker}/status.json` }, options).ok).toBe(false);
+  });
+
+  it('lets a team worker run only the team API, and refuses it for a subagent', () => {
+    const team = { teamApi: true };
+    expect(evaluateRoleBash('omc team api claim-task --json', 'readonly', team).ok).toBe(true);
+    expect(evaluateRoleBash('omc team api claim-task', 'readonly').ok).toBe(false);
+    expect(evaluateRoleBash('omc team api x; rm -rf x', 'readonly', team).ok).toBe(false);
+    expect(evaluateRoleBash('omc team', 'readonly', team).ok).toBe(false);
+    expect(evaluateRoleBash('./omc team api x', 'readonly', team).ok).toBe(false);
+  });
+
+  it('refuses Bash writes, and Monitor and PowerShell writes, with the read commands allowed', () => {
+    expect(evaluateRoleToolCall('readonly', 'Bash', { command: 'rm -rf x' }).ok).toBe(false);
+    expect(evaluateRoleToolCall('readonly', 'Bash', { command: 'git status && rg foo src' }).ok).toBe(true);
+    expect(evaluateRoleToolCall('readonly', 'Monitor', { command: 'rm x' }).ok).toBe(false);
+    expect(evaluateRoleToolCall('readonly', 'Monitor', { command: 'cat x' }).ok).toBe(true);
+    expect(evaluateRoleToolCall('readonly', 'PowerShell', { command: 'Get-Content x' }).ok).toBe(false);
+  });
+
+  it('judges Edit for the read profile only, and leaves Read, Grep and Glob unjudged', () => {
+    expect(roleGuardsTool('readonly', 'Edit')).toBe(true);
+    expect(roleGuardsTool('verify', 'Edit')).toBe(false);
+    expect(roleGuardsTool('readonly', 'Read')).toBe(false);
+    expect(roleGuardsTool('readonly', 'Grep')).toBe(false);
+    expect(roleGuardsTool('readonly', 'Glob')).toBe(false);
   });
 });
 
