@@ -126,7 +126,11 @@ export const generateImageTool: ToolDef = {
       const gif = input.data.gif;
       const requestArgs: ImageArgs = gif ? { ...input.data, output_format: 'png', count: 1 } : input.data;
       const options = resolveImageOptions(requestArgs);
-      if (gif && options.size) checkSpriteSheetSize(options.size, gif.frame_count);
+      if (gif && options.size) {
+        // The advice names a size option the provider takes: gemini and openrouter take only aspect_ratio.
+        const sizeOption = UNSUPPORTED_OPTIONS[config.provider].includes('image_size') ? 'aspect_ratio' : 'image_size';
+        checkSpriteSheetSize(options.size, gif.frame_count, sizeOption);
+      }
       const provider = providerFor(config.provider);
       const inputImages = await resolveInputImages(input.data.input_images ?? [], controller.signal);
       const prompt = gif

@@ -156,6 +156,50 @@ describe('generate_image: gif', () => {
     expect(readFileSync(path!).equals(sheet)).toBe(true);
   });
 
+  it('cuts a sheet of 6 cells in a 3 by 2 grid, read left to right and then top to bottom', async () => {
+    const colours = Array.from({ length: 6 }, (_, k) => [k * 40, 255 - k * 40, 128]);
+    const data = new Uint8Array(6 * 4 * 4);
+    for (let y = 0; y < 4; y++) {
+      for (let x = 0; x < 6; x++) {
+        const cell = Math.floor(y / 2) * 3 + Math.floor(x / 2);
+        data.set([...colours[cell], 255], (y * 6 + x) * 4);
+      }
+    }
+    fetchMock.mockResolvedValueOnce(
+      new Response(JSON.stringify({ data: [{ b64_json: encodePng({ width: 6, height: 4, data }).toString('base64') }] }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      }),
+    );
+    const result = await generateImageTool.handler({ subject: 'a fox', gif: { frame_count: 6 } });
+    expect(result.isError).toBeUndefined();
+    expect(String(sentBody().prompt)).toContain('3 columns and 2 rows');
+
+    const path = textOf(result).match(/\/\S*artifacts\/images\/[0-9a-f]{16}\.gif/)?.[0];
+    const decoded = decodeGif(readFileSync(path!));
+    expect(decoded.frames).toHaveLength(6);
+    expect(decoded.frames.map((frame) => [frame.image.width, frame.image.height])).toEqual(Array(6).fill([2, 2]));
+    expect(decoded.frames.map((frame) => [frame.image.data[0], frame.image.data[1], frame.image.data[2]])).toEqual(colours);
+  });
+
+  it('accepts a 16:9 gif: the sheet is 1536 by 1024 and its 9 cells are cut from it', async () => {
+    const result = await generateImageTool.handler({ subject: 'a fox', gif: {}, aspect_ratio: '16:9' });
+    expect(result.isError).toBeUndefined();
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(sentBody().size).toBe('1536x1024');
+    const path = textOf(result).match(/\/\S*artifacts\/images\/[0-9a-f]{16}\.gif/)?.[0];
+    expect(decodeGif(readFileSync(path!)).frames).toHaveLength(9);
+  });
+
+  it('names aspect_ratio, not image_size, as the option that fixes a gemini sheet too tall for its grid', async () => {
+    process.env.OMC_IMAGE_PROVIDER = 'gemini';
+    const result = await generateImageTool.handler({ subject: 'a fox', gif: { frame_count: 3 }, aspect_ratio: '9:16' });
+    expect(result.isError).toBe(true);
+    expect(textOf(result)).toContain('Choose a frame_count or an aspect_ratio whose grid fits.');
+    expect(textOf(result)).not.toContain('image_size');
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
   it('refuses a frame_count above 16, before any request', async () => {
     const result = await generateImageTool.handler({ subject: 'a fox', gif: { frame_count: 17 } });
     expect(result.isError).toBe(true);
