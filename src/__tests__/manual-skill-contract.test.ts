@@ -93,6 +93,15 @@ describe('graph-design guidance', () => {
     expect(text).toContain('does not reach later nodes');
     expect(text).toContain('exits non-zero');
   });
+
+  it('names the node fields, the command environment, both approval modes, and every node text to accept', () => {
+    expect(text).toContain('idempotency_key_template');
+    expect(text).toContain('allowlisted environment');
+    expect(text).toContain('--approval-mode remote');
+    expect(text).toContain('`fields` for human-ask');
+    expect(text).toContain('`gate` for gate nodes');
+    expect(text).not.toContain('It runs only interactively');
+  });
 });
 
 describe('actions-audit --report-only and decision log', () => {

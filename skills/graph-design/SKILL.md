@@ -33,9 +33,9 @@ Read repository guidance (AGENTS.md, CONTRIBUTING, README), scripts (package.jso
 
 ## Node kinds and limits
 
-- `command`: one shell line. `effect_policy` is `side_effect_free` or `idempotent`; built-in executors reject `reconcile`.
-- `agent`: read-only, with only Read, Glob and Grep. An agent that must change files is a command node instead; say so when you propose one.
-- `human-approval`: exactly one fixed outgoing edge. It runs only interactively (`! omc graph run <file>`).
+- `command`: one shell line. `effect_policy` is `side_effect_free`, or `idempotent` with an `idempotency_key_template`; built-in executors reject `reconcile`. Every node needs `id` and `title`; executable nodes also need `timeout_ms`, `max_attempts` and `effect_policy`. The exact fields are in the Descriptor Schema of the graph skill, and `omc graph validate` lists any field it rejects.
+- `agent`: read-only, with only Read, Glob and Grep. An agent that must change files is a command node instead; say so when you propose one. Command nodes get an allowlisted environment (see Command trust boundary in the graph skill), so a key exported in your shell is not passed to them.
+- `human-approval`: exactly one fixed outgoing edge. With the default `--approval-mode stdin` it runs only interactively (`! omc graph run <file>`); with `--approval-mode remote` the approval is written to a file and decided with `omc graph approvals decide`.
 - `human-ask` and `gate`: need `OMC_GRAPH_WAITS=1`; see the graph skill.
 - `conditional` and `back_edge`: built-in executors emit a route only with `OMC_GRAPH_OUTPUT_ROUTE=on` (a `ROUTE:` or `SCORE:` line of the node result; see the graph skill). Without it the run fails with `route_required`. Prefer `fixed` edges and `fan_out`/`join` pairs.
 
@@ -59,7 +59,7 @@ Explain the repository evidence behind each check. Draw the graph in an inline A
 [Verify]     terminal: exit 0 ends the run as succeeded
 ```
 
-Right below the diagram, quote each node's authored text verbatim in a labeled fenced text block: `instructions` for agent nodes, `command` for command nodes, `prompt` for human-approval nodes. Structural nodes need no text.
+Right below the diagram, quote each node's authored text verbatim in a labeled fenced text block: `instructions` for agent nodes, `command` for command nodes, `prompt` and `fields` for human-ask nodes, `prompt` for human-approval nodes, and `gate` for gate nodes. Structural nodes need no text.
 
 Invite feedback. After each revision, show the updated diagram and all current node texts together. Wait for explicit acceptance; silence is not acceptance.
 
