@@ -170,7 +170,8 @@ describe.skipIf(process.platform !== 'win32')('windows file ACL readers on real 
 
   it('does not report a file that Everyone is denied', () => {
     const file = privateFile('denied.json');
-    icacls(file, '/deny', `*${EVERYONE_SID}:(R)`);
+    // RD, not R: R also denies the attributes, and then the cleanup of the test folder fails with EPERM on lstat.
+    icacls(file, '/deny', `*${EVERYONE_SID}:(RD)`);
     expect(windowsReadableByOthers(file)).toBe(false);
   });
 
