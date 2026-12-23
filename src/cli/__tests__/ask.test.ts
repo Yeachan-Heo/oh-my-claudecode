@@ -652,6 +652,45 @@ describe('run-provider-advisor script contract', () => {
     }
   });
 
+  it('writes no .json sibling of the artifact without OMC_ASK_ARTIFACT_JSON=1', () => {
+    const wd = mkdtempSync(join(tmpdir(), 'omc-ask-sidecar-off-'));
+    try {
+      const binDir = writeFakeProviderBinary(wd, 'claude');
+      const result = runAdvisorScript(
+        ['claude', '--print', 'no sidecar'],
+        wd,
+        { PATH: `${binDir}:${process.env.PATH || ''}` },
+      );
+
+      expect(result.status).toBe(0);
+      const artifactPath = result.stdout.trim();
+      expect(existsSync(artifactPath)).toBe(true);
+      expect(existsSync(artifactPath.replace(/\.md$/, '.json'))).toBe(false);
+    } finally {
+      rmSync(wd, { recursive: true, force: true });
+    }
+  });
+
+  it('writes the provider run next to the artifact with OMC_ASK_ARTIFACT_JSON=1', () => {
+    const wd = mkdtempSync(join(tmpdir(), 'omc-ask-sidecar-on-'));
+    try {
+      const binDir = writeFakeProviderBinary(wd, 'claude');
+      const result = runAdvisorScript(
+        ['claude', '--print', 'sidecar contract'],
+        wd,
+        { PATH: `${binDir}:${process.env.PATH || ''}`, OMC_ASK_ARTIFACT_JSON: '1' },
+      );
+
+      expect(result.status).toBe(0);
+      const sidecar = JSON.parse(readFileSync(result.stdout.trim().replace(/\.md$/, '.json'), 'utf8')) as Record<string, unknown>;
+      expect(Object.keys(sidecar).sort()).toEqual(['exitCode', 'provider', 'stderr', 'stdout']);
+      expect(sidecar).toMatchObject({ provider: 'claude', exitCode: 0 });
+      expect(String(sidecar.stdout)).toContain('FAKE_PROVIDER_OK:sidecar contract');
+    } finally {
+      rmSync(wd, { recursive: true, force: true });
+    }
+  });
+
   it('accepts OMX original-task alias in Phase-1 with deprecation warning', () => {
     const wd = mkdtempSync(join(tmpdir(), 'omc-ask-original-alias-'));
     try {
@@ -1970,6 +2009,68 @@ describe('scripts/lib/provider-args.mjs', () => {
     expect(buildProviderArgs('copilot', 'p', { model: 'gpt-x' })).toEqual([
       '-p', 'p', '--no-ask-user', '--model', 'gpt-x',
     ]);
+  });
+
+  it('keeps the copilot prompt off argv when it is piped on stdin, whatever cmd.exe would read in it', () => {
+    const prompt = 'review & run | cat < a > b "quoted"\n<tag>\n--agent-prompt';
+    expect(buildProviderArgs('copilot', prompt, { pipePromptViaStdin: true })).toEqual(['--no-ask-user']);
+    expect(buildProviderArgs('copilot', prompt, { pipePromptViaStdin: true, model: 'gpt-x' })).toEqual([
+      '--no-ask-user', '--model', 'gpt-x',
+    ]);
+    expect(buildProviderArgs('copilot', prompt)).toEqual(['-p', prompt, '--no-ask-user']);
+  });
+
+  it('on Windows pipes the copilot prompt over stdin, never argv', () => {
+    const wd = mkdtempSync(join(tmpdir(), 'omc-ask-copilot-win32-stdin-'));
+    const prompt = 'review & run | cat < a > b "quoted"\n<tag>\n--agent-prompt';
+    try {
+      const capturePath = join(wd, 'spawn-sync-calls.json');
+      const preludePath = writeSpawnSyncCapturePrelude(wd); // sets process.platform = win32
+      const result = runAdvisorScriptWithPrelude(preludePath, ['copilot', '--prompt', prompt], wd, {
+        SPAWN_CAPTURE_PATH: capturePath,
+        OMC_COPILOT_CLI: '1',
+        OMC_COPILOT_DEFAULT_MODEL: '',
+        OMC_EXTERNAL_MODELS_DEFAULT_COPILOT_MODEL: '',
+      });
+
+      expect(result.error).toBeUndefined();
+      expect(result.status).toBe(0);
+      const calls = JSON.parse(readFileSync(capturePath, 'utf8')) as Array<{
+        command: string;
+        args: string[];
+        options: { shell: boolean; input: string | null };
+      }>;
+      expect(calls).toHaveLength(2);
+      expect(calls[0]).toMatchObject({ command: 'copilot', args: ['--version'] });
+      expect(calls[1]).toMatchObject({
+        command: 'copilot',
+        args: ['--no-ask-user'],
+        options: { shell: true, input: prompt },
+      });
+    } finally {
+      rmSync(wd, { recursive: true, force: true });
+    }
+  });
+
+  it('on Windows refuses a copilot model with cmd.exe metacharacters before the launch', () => {
+    const wd = mkdtempSync(join(tmpdir(), 'omc-ask-copilot-win32-model-'));
+    try {
+      const capturePath = join(wd, 'spawn-sync-calls.json');
+      const preludePath = writeSpawnSyncCapturePrelude(wd); // sets process.platform = win32
+      const result = runAdvisorScriptWithPrelude(preludePath, ['copilot', '--prompt', 'ship it'], wd, {
+        SPAWN_CAPTURE_PATH: capturePath,
+        OMC_COPILOT_CLI: '1',
+        OMC_COPILOT_DEFAULT_MODEL: 'a&b',
+        OMC_EXTERNAL_MODELS_DEFAULT_COPILOT_MODEL: '',
+      });
+
+      expect(result.status).toBe(1);
+      expect(result.stderr).toContain('model "a&b" has characters cmd.exe would interpret');
+      const calls = JSON.parse(readFileSync(capturePath, 'utf8')) as Array<{ args: string[] }>;
+      expect(calls.map((call) => call.args)).toEqual([['--version']]);
+    } finally {
+      rmSync(wd, { recursive: true, force: true });
+    }
   });
 
   it('maps each provider to its CLI binary', () => {

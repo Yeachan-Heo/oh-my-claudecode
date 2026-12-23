@@ -23,6 +23,7 @@ import { publishSessionEndBootstrap } from '../foreground-bootstrap.js';
 import { prepareCoreManifest, readSessionEndJob } from '../cleanup-manifest.js';
 import { factoryStateDir } from '../chain-enqueuer.js';
 import { spawnSessionEndWorker } from '../worker.js';
+import { readCuratorSessions, registerSkillCuratorSession } from '../../learner/curator.js';
 
 const tempRoots: string[] = [];
 
@@ -138,5 +139,25 @@ describe('publishSessionEndBootstrap chain wiring (plugin session-end path)', ()
 
     // No ledger means no chain; a null manifest or failed worker costs nothing.
     expect(chainDecisions(dir)).toEqual([]);
+  });
+
+  it('removes the ended session from the skill curator active sessions', async () => {
+    const dir = tempDir();
+    const home = join(dir, 'omc-home');
+    const saved = { OMC_HOME: process.env.OMC_HOME, OMC_SKILL_CURATOR: process.env.OMC_SKILL_CURATOR };
+    process.env.OMC_HOME = home;
+    process.env.OMC_SKILL_CURATOR = '1';
+    try {
+      registerSkillCuratorSession('sess-end', Date.now());
+
+      await publishSessionEndBootstrap(bootstrapInput(dir, 'sess-end'));
+
+      expect(readCuratorSessions().active).toEqual({});
+    } finally {
+      if (saved.OMC_HOME === undefined) delete process.env.OMC_HOME;
+      else process.env.OMC_HOME = saved.OMC_HOME;
+      if (saved.OMC_SKILL_CURATOR === undefined) delete process.env.OMC_SKILL_CURATOR;
+      else process.env.OMC_SKILL_CURATOR = saved.OMC_SKILL_CURATOR;
+    }
   });
 });

@@ -465,7 +465,7 @@ function resolveOptions(parsed, env) {
   opts.recordHeadersFile = recordHeaders ? resolve(expandHome(recordHeaders)) : null;
   opts.moaEnabled = env.OMC_MOA === '1';
   opts.moaTargets = resolveMoaTargets(profile, env);
-  if (opts.pool && profile.accountPool.fallbackProfile) checkFallbackStateDir(profile, env);
+  if (opts.pool && profile.accountPool.fallbackProfile) opts.fallbackModels = loadFallbackProfile(profile, env).models;
   return opts;
 }
 
@@ -834,7 +834,8 @@ async function answerTranslated(res, upstreamRes, route, opts, secrets) {
       sendJson(res, 502, wireErrorBody(502, 'upstream stream is encoded'));
       return;
     }
-    await streamTranslated(res, upstreamRes, wire.createStreamTranslator(route.wireApi, { model: route.model, ids: route.ids }));
+    const redact = (text) => redactText(text, secrets);
+    await streamTranslated(res, upstreamRes, wire.createStreamTranslator(route.wireApi, { model: route.model, ids: route.ids, redact }));
     return;
   }
   const buffer = await collectBody(upstreamRes, opts.maxBufferedBodyBytes);
@@ -844,8 +845,9 @@ async function answerTranslated(res, upstreamRes, route, opts, secrets) {
     if (text === null) throw new wire.WireError('upstream answer could not be decoded', 502);
     sendJson(res, 200, wire.toAnthropicResponse(route.wireApi, JSON.parse(text), route.model, route.ids));
   } catch (error) {
+    const status = error instanceof wire.WireError ? error.status : 502;
     const message = error instanceof wire.WireError ? error.message : 'upstream answer could not be translated';
-    sendJson(res, 502, wireErrorBody(502, message));
+    sendJson(res, status, wireErrorBody(status, redactText(message, secrets)));
   }
 }
 
@@ -1091,7 +1093,6 @@ function startServer(opts, auth, clientToken, onReady) {
     return ids;
   };
   const models = opts.profile ? opts.profile.models : null;
-
   // Mixture of agents. A claude-moa-<preset> request asks the reference models (text only, no tools, no system) and gives
   // their answers to the aggregator as one advice block. Only the aggregator's request goes on to the upstream as the client's request.
   // The advice is keyed by session, agent, preset and turn (moa.adviceKeyOf), so no request reads the advice of another conversation.
@@ -1379,13 +1380,27 @@ function startServer(opts, auth, clientToken, onReady) {
       // Per-request context: the path and method must travel with this request alone, because a
       // retry resumes after a sleep while other requests run through the same handler.
       const pathOnly = target.split('?')[0];
-      if (pathOnly === '/v1/messages/count_tokens' && wire.usesTranslation(models)) {
+      if (pathOnly === '/v1/messages/count_tokens' && (wire.usesTranslation(models) || wire.usesTranslation(fallbackRoute?.models))) {
         status = 404;
         sendJson(res, 404, { type: 'error', error: { type: 'not_found_error', message: 'count_tokens is not available through this provider' } });
         return;
       }
+      const ctx = { upstream: opts.upstream, opts, path: opts.upstream.basePath + target, method: req.method, target };
       const session = accountsLib.sessionName(req.headers['x-claude-code-session-id']);
-      // Mixture of agents rewrites the body first; the wire translation then applies to the aggregator's request.
+      if (opts.moaEnabled && opts.profile && req.method === 'GET' && requestPath === '/v1/models') {
+        const outside = keyOutsidePool(req);
+        // Rebuilding the list with the presets needs the full document; a conditional request could return 304 and lose
+        // every upstream model. Fetch an unconditional list and return it as 200.
+        const listHeaders = { ...req.headers };
+        for (const name of ['if-match', 'if-none-match', 'if-modified-since', 'if-unmodified-since', 'if-range']) {
+          delete listHeaders[name];
+        }
+        const upstream = outside === null ? null : await upstreamModelList(ctx, buildUpstreamHeaders(listHeaders, opts.upstream.url.host, outside, 0, req.method), abort.signal);
+        status = 200;
+        const presets = moa.presetModels(opts.profile);
+        sendJson(res, 200, upstream === null ? { data: presets } : { ...upstream, data: [...upstream.data, ...presets] });
+        return;
+      }
       let upstreamBody = body.body;
       if (req.method === 'POST' && requestPath === '/v1/messages') {
         const prepared = await prepareMoa(req, body.body, abort.signal);
@@ -1405,6 +1420,9 @@ function startServer(opts, auth, clientToken, onReady) {
         }
         if (prepared) upstreamBody = prepared.body;
       }
+      // Translation applies to the body that goes upstream, so a mixture-of-agents request is translated as the aggregator's request.
+      // The body before translation is kept for a fallback profile, which takes it in its own wire format.
+      const source = upstreamBody;
       let route = null;
       try {
         route = wireRoute(models, req.method, pathOnly, upstreamBody, toolIdsFor(req.headers));
@@ -1414,39 +1432,27 @@ function startServer(opts, auth, clientToken, onReady) {
         sendJson(res, error.status, wireErrorBody(error.status, error.message));
         return;
       }
-      const payload = route ? route.body : upstreamBody;
-      const ctx = { upstream: opts.upstream, opts, path: opts.upstream.basePath + (route ? route.path : target), method: req.method, target };
-      if (opts.moaEnabled && opts.profile && req.method === 'GET' && requestPath === '/v1/models') {
-        const outside = keyOutsidePool(req);
-        // Rebuilding the list with the presets needs the full document; a conditional request could return 304 and lose
-        // every upstream model. Fetch an unconditional list and return it as 200.
-        const listHeaders = { ...req.headers };
-        for (const name of ['if-match', 'if-none-match', 'if-modified-since', 'if-unmodified-since', 'if-range']) {
-          delete listHeaders[name];
-        }
-        const upstream = outside === null ? null : await upstreamModelList(ctx, buildUpstreamHeaders(listHeaders, opts.upstream.url.host, outside, 0, req.method), abort.signal);
-        status = 200;
-        const presets = moa.presetModels(opts.profile);
-        sendJson(res, 200, upstream === null ? { data: presets } : { ...upstream, data: [...upstream.data, ...presets] });
-        return;
+      if (route) {
+        upstreamBody = route.body;
+        ctx.path = opts.upstream.basePath + route.path;
       }
       if (pool) {
         const outcome = await poolRequest({
-          req, res, body: payload, xlate: route, route: mainRoute, ctx, abort, session,
+          req, res, body: upstreamBody, source, xlate: route, ctx, abort, session, route: mainRoute,
           agent: req.headers['x-claude-code-agent-id'],
         });
         status = outcome.status;
         attempts = outcome.attempts;
         return;
       }
-      const headers = buildUpstreamHeaders(req.headers, opts.upstream.url.host, key, payload.length, req.method);
+      const headers = buildUpstreamHeaders(req.headers, opts.upstream.url.host, key, upstreamBody.length, req.method);
       if (route) headers['accept-encoding'] = 'identity';
 
       let retries = 0;
       let wasRetried = false;
       for (;;) {
         attempts++;
-        const result = await attemptOnce(ctx, headers, payload, abort.signal);
+        const result = await attemptOnce(ctx, headers, upstreamBody, abort.signal);
         if (result.aborted) return;
 
         let held = null;
@@ -1642,14 +1648,15 @@ function startServer(opts, auth, clientToken, onReady) {
   }
 
   // The fallback request of an exhausted pool: the model is mapped to the fallback profile's, the body is translated when that model
-  // translates, and the request goes to the fallback upstream. Null when the fallback cannot take it.
-  function toFallback(pool, body, ctx, session, req) {
+  // translates, and the request goes to the fallback upstream. `source` is the body the client sent, before any translation.
+  // Null when the fallback cannot take it.
+  function toFallback(pool, source, ctx, session, req) {
     if (!fallbackRoute) return null;
-    const doc = parseBody(body);
+    const doc = parseBody(source);
     if (doc === null || typeof doc.model !== 'string') return null;
     const model = mapModel(pool.view(), fallbackRoute.pool.view(), doc.model);
     if (model === null || hasThinkingBlock(doc)) return null;
-    const rewritten = replaceModel(body, model);
+    const rewritten = replaceModel(source, model);
     if (rewritten === null) return null;
     let translated = null;
     try {
@@ -1685,7 +1692,7 @@ function startServer(opts, auth, clientToken, onReady) {
   // twice on the account, then once on the next account without a bench, then answered. When no account is free, the request
   // goes to the fallback profile (allowFallback, which is false for a request already there) or gets the local answer. `xlate` is
   // the translation of the request (null when it goes to the provider unchanged). Resolves { status, attempts }.
-  async function poolRequest({ req, res, body, xlate, ctx, abort, session, agent, route, allowFallback = true }) {
+  async function poolRequest({ req, res, body, source, xlate, ctx, abort, session, agent, route, allowFallback = true }) {
     // env is the environment of the route: the fallback profile's own when the request is on the fallback route.
     const { pool, gateOf, env } = route;
     const tries = new Map(); // account -> attempts of this request by answer kind
@@ -1709,7 +1716,7 @@ function startServer(opts, auth, clientToken, onReady) {
           return { status: final.status, attempts };
         }
         // Only an exhausted pool goes to the fallback profile. A strict pin (pinned_exhausted) never moves: it gets its own answer.
-        const via = allowFallback && pick.reason === 'exhausted' ? toFallback(pool, body, ctx, session, req) : null;
+        const via = allowFallback && pick.reason === 'exhausted' ? toFallback(pool, source, ctx, session, req) : null;
         if (via) {
           const nested = await poolRequest({
             req, res, body: via.body, xlate: via.xlate, ctx: via.ctx, abort, session, agent, route: via.route, allowFallback: false,
@@ -1909,8 +1916,8 @@ function fallbackEnvOf(env) {
   return copy;
 }
 
-// Refuses a fallback profile whose state directory is the one of the profile: both pools would then keep one accounts/state.json.
-function checkFallbackStateDir(profile, env) {
+// Loads the fallback profile. Refuses one whose state directory is the one of the profile: both pools would then keep one accounts/state.json.
+function loadFallbackProfile(profile, env) {
   const fallbackEnv = fallbackEnvOf(env);
   let fallback;
   try {
@@ -1922,6 +1929,7 @@ function checkFallbackStateDir(profile, env) {
   if (stateDirOf(fallback, fallbackEnv) === stateDirOf(profile, env)) {
     throw new OptionError(`the fallback profile ${fallback.name} and the profile ${profile.name} share a state directory; give ${fallback.name} its own stateDir`);
   }
+  return fallback;
 }
 
 function serve(opts, env) {
@@ -1975,11 +1983,12 @@ function serve(opts, env) {
 
 // --- control commands -----------------------------------------------------------------------------
 
-function pidGone(pid) {
+export function pidGone(pid) {
   try {
     process.kill(pid, 0);
-  } catch {
-    return true;
+  } catch (error) {
+    // EPERM means the process exists under another uid: it is alive, and lockOwnerAlive treats it the same way.
+    return error?.code === 'ESRCH';
   }
   try {
     // A zombie still answers signal 0; its state letter is Z.
@@ -1997,7 +2006,7 @@ function runningServer(dir) {
   return proxyState.isLive(state) ? state : null;
 }
 
-async function stopServer(dir, state) {
+export async function stopServer(dir, state) {
   try {
     process.kill(state.pid, 'SIGTERM');
   } catch { /* gone already */ }
@@ -2010,7 +2019,9 @@ async function stopServer(dir, state) {
     const killDeadline = Date.now() + STOP_WAIT_MS;
     while (Date.now() < killDeadline && !pidGone(state.pid)) await pause(STOP_POLL_MS);
   }
+  if (!pidGone(state.pid)) return false; // still alive: the state files stay, so status and a later stop still find it
   removeStateFiles(dir);
+  return true;
 }
 
 function lockOwnerAlive(lock) {
@@ -2113,10 +2124,11 @@ const limitOf = (opts) => (opts.pool ? opts.profile.accountPool.maxConcurrencyPe
 // started with, so `start` replaces it when this value differs. Empty without translation, so a profile without it matches a server that
 // predates this field (its health document has no `translation`).
 const TIER_ORDER = ['opus', 'sonnet', 'haiku'];
+// The translation of the profile and of its fallback profile, as the running server must have it to be reused.
 const translationOf = (opts) => {
-  const models = opts.profile ? opts.profile.models : null;
-  if (!wire.usesTranslation(models)) return '';
-  return JSON.stringify(TIER_ORDER.map((tier) => [models[tier]?.id ?? null, models[tier]?.wireApi ?? 'anthropic']));
+  const models = [opts.profile ? opts.profile.models : null, opts.fallbackModels ?? null];
+  if (!models.some((list) => wire.usesTranslation(list))) return '';
+  return JSON.stringify(models.map((list) => TIER_ORDER.map((tier) => [list?.[tier]?.id ?? null, list?.[tier]?.wireApi ?? 'anthropic'])));
 };
 
 // Start check. Without the pool one key source must yield a key. With the pool at least one account must; accounts
@@ -2137,29 +2149,33 @@ function checkKeys(opts, env) {
   return true;
 }
 
-async function commandStart(opts, env) {
+export async function commandStart(opts, env) {
   if (!checkKeys(opts, env)) return EXIT.MISSING;
   const dir = opts.stateDir;
   mkdirSync(dir, { recursive: true, mode: 0o700 });
 
+  // Returns the exit code when start is finished (a live server is reused, or it could not be stopped), null to start.
   const alreadyRunning = async (state) => {
     if (normalizeTarget(state.target) !== opts.upstream.target) {
-      await stopServer(dir, state);
-      return false;
+      if (await stopServer(dir, state)) return null;
+      process.stderr.write(`provider-proxy: pid=${state.pid} runs another target and could not be stopped; its state files are kept\n`);
+      return EXIT.FAILURE;
     }
     const health = await proxyState.probeHealth(state.port, HEALTH_TIMEOUT_MS);
     if (health && (health.translation ?? '') !== translationOf(opts)) {
-      await stopServer(dir, state);
-      return false;
+      if (await stopServer(dir, state)) return null;
+      process.stderr.write(`provider-proxy: pid=${state.pid} runs other model translation and could not be stopped; its state files are kept\n`);
+      return EXIT.FAILURE;
     }
     const limit = health ? health.limit : '?';
     const note = health && limit !== limitOf(opts) ? '; changing the limit requires stop and start' : '';
     process.stdout.write(`already running pid=${state.pid} port=${state.port} limit=${limit}${note}\n`);
-    return true;
+    return EXIT.OK;
   };
 
   let state = runningServer(dir);
-  if (state && (await alreadyRunning(state))) return EXIT.OK;
+  const early = state ? await alreadyRunning(state) : null;
+  if (early !== null) return early;
 
   const lock = await acquireStartLock(dir);
   if (!lock) {
@@ -2169,7 +2185,8 @@ async function commandStart(opts, env) {
   try {
     // Another starter may have finished while this one waited for the lock.
     state = runningServer(dir);
-    if (state && (await alreadyRunning(state))) return EXIT.OK;
+    const late = state ? await alreadyRunning(state) : null;
+    if (late !== null) return late;
     removeStateFiles(dir); // stale files of a killed server
 
     const tokenFile = ensureClientToken(opts);
@@ -2200,7 +2217,7 @@ async function commandStart(opts, env) {
   }
 }
 
-async function commandStop(dir) {
+export async function commandStop(dir) {
   const state = runningServer(dir);
   if (!state) {
     removeStateFiles(dir);
@@ -2209,7 +2226,10 @@ async function commandStop(dir) {
     process.stdout.write('not running\n');
     return EXIT.OK;
   }
-  await stopServer(dir, state);
+  if (!(await stopServer(dir, state))) {
+    process.stderr.write(`provider-proxy: pid=${state.pid} is still running after the stop; its state files are kept\n`);
+    return EXIT.FAILURE;
+  }
   process.stdout.write(`stopped pid=${state.pid} counters=${join(dir, 'counters.json')}\n`);
   return EXIT.OK;
 }

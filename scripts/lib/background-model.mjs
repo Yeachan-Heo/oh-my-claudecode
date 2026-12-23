@@ -7,8 +7,9 @@
  * scripts/provider/lib/claude-child.cjs, as before. The text of the messages is masked before it leaves this process.
  */
 import { createRequire } from 'node:module';
-import { join } from 'node:path';
-import { EndpointProfileError, isLocalEndpoint, loadEndpointRegistry, poolOf } from './endpoint-profiles.mjs';
+import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
+import { EndpointProfileError, isLocalEndpoint, keysFor, loadEndpointRegistry, poolOf } from './endpoint-profiles.mjs';
 import { ProviderCallError, complete } from './openai-compat-client.mjs';
 import { resolveOmcStateRoot } from './state-root.mjs';
 
@@ -17,8 +18,6 @@ const { mask } = require('../provider/lib/redact.cjs');
 const { runClaudeChild } = require('../provider/lib/claude-child.cjs');
 
 const BACKENDS = ['claude', 'endpoint'];
-// The profiles whose first use this process has already printed (one notice per profile and process).
-const announced = new Set();
 
 /** The backend of the background calls: `claude` (default) or `endpoint`. Any other value is fatal. */
 export function backgroundBackendOf(env = process.env) {
@@ -27,18 +26,29 @@ export function backgroundBackendOf(env = process.env) {
   return value;
 }
 
-/** The text and the cost of the answer of `claude --output-format json`, or null when the call failed or the answer is empty. */
-export function answerOf(result) {
-  if (!result || result.error || result.timedOut || result.code !== 0) return null;
-  const last = String(result.stdout || '').trim().split('\n').pop() ?? '';
-  let parsed;
+// The last line of the stdout of `claude --output-format json` as an object, or null when it is not one.
+function answerObjectOf(result) {
   try {
-    parsed = JSON.parse(last);
+    const parsed = JSON.parse(String(result.stdout || '').trim().split('\n').pop() ?? '');
+    return parsed && typeof parsed === 'object' ? parsed : null;
   } catch {
     return null;
   }
+}
+
+/** The text and the cost of the answer of `claude --output-format json`, or null when the call failed or the answer is empty or an error. */
+export function answerOf(result) {
+  if (!result || result.error || result.timedOut || result.code !== 0) return null;
+  const parsed = answerObjectOf(result);
   if (!parsed || parsed.is_error || typeof parsed.result !== 'string' || !parsed.result.trim()) return null;
   return { text: parsed.result.trim(), costUsd: typeof parsed.total_cost_usd === 'number' ? parsed.total_cost_usd : 0 };
+}
+
+// What became of a claude call without an answer: 'unstarted' (the binary did not start), 'failed' (the time limit ended it, it
+// exited with an error or its answer is an error, is_error) or 'empty' (the call worked, the answer is empty).
+function claudeCallOf(call) {
+  if (call.error) return 'unstarted';
+  return call.timedOut || call.code !== 0 || answerObjectOf(call)?.is_error === true ? 'failed' : 'empty';
 }
 
 /**
@@ -67,7 +77,8 @@ export function endpointPoolOf(env = process.env, onWarning) {
 export function backgroundRefusal(env = process.env) {
   try {
     if (backgroundBackendOf(env) !== 'endpoint') return undefined;
-    endpointPoolOf(env, () => {});
+    // The key check complete() makes per profile, run here so an ambiguous key pool is refused before any session is read.
+    for (const profile of endpointPoolOf(env, () => {})) keysFor(profile, env, profile.role);
     return undefined;
   } catch (error) {
     return error.message;
@@ -84,31 +95,44 @@ async function defaultHoldFile() {
   return join(await resolveOmcStateRoot(process.cwd()), 'state', 'endpoint-hold.json');
 }
 
-// The first use of a remote profile in this process prints what may leave the machine: the masked messages.
-function announceFirstUse(profile, messages, purpose) {
-  if (isLocalEndpoint(profile.baseUrl) || announced.has(profile.name)) return;
-  announced.add(profile.name);
-  const text = messages.map((message) => `[${message.role}]\n${message.content}`).join('\n');
-  process.stderr.write(`[omc] ${purpose}: may send to endpoint profile "${profile.name}" (masked text follows)\n${text}\n`);
+// The first use of a remote profile is recorded in the state directory, once per profile name and address. The pipeline runs as a
+// detached child of the session start with no terminal, so a line on stderr would be lost. The record names the profile, the
+// address and the purpose. Returns true when this call wrote the record.
+export function recordFirstUse(stateDir, profile, purpose) {
+  if (isLocalEndpoint(profile.baseUrl)) return false;
+  const file = join(stateDir, 'endpoint-first-use.json');
+  let seen;
+  try {
+    seen = JSON.parse(readFileSync(file, 'utf8'));
+  } catch {
+    seen = {};
+  }
+  if (seen[profile.name]?.baseUrl === profile.baseUrl) return false;
+  seen[profile.name] = { baseUrl: profile.baseUrl, purpose, at: new Date().toISOString() };
+  mkdirSync(stateDir, { recursive: true });
+  writeFileSync(file, `${JSON.stringify(seen, null, 2)}\n`);
+  return true;
 }
 
 /**
  * One background call. `messages` is [{role, content}]. For the claude backend the system messages form the role and the
  * other messages the prompt. Resolves { text, costUsd, backend, profile? }; throws ProviderCallError (kind retriable,
- * exhausted, fatal or refused).
+ * exhausted, fatal or refused). An error of the claude backend also carries `claudeCall` (unstarted, failed or empty).
  */
 export async function completeInBackground({ purpose, messages, model, maxTurns = 1, env = process.env, holdFile, timeoutMs, onWarning }) {
   const outgoing = messages.map(({ role, content }) => ({ role, content: mask(String(content ?? '')) }));
   if (backgroundBackendOf(env) === 'claude') {
     const role = outgoing.filter((message) => message.role === 'system').map((message) => message.content).join('\n');
     const prompt = outgoing.filter((message) => message.role !== 'system').map((message) => message.content).join('\n');
-    const answer = answerOf(await runClaudeChild({ env, role, model, prompt, maxTurns }));
-    if (!answer) throw new ProviderCallError('fatal', `${purpose}: the claude call gave no answer`);
+    const call = await runClaudeChild({ env, role, model, prompt, maxTurns });
+    const answer = answerOf(call);
+    if (!answer) throw Object.assign(new ProviderCallError('fatal', `${purpose}: the claude call gave no answer`), { claudeCall: claudeCallOf(call) });
     return { text: answer.text, costUsd: answer.costUsd, backend: 'claude' };
   }
   const pool = endpointPoolOf(env, onWarning);
-  // Every profile of the pool is named before the first call: a fallback may take the text after a hold or a 401.
-  for (const profile of pool) announceFirstUse(profile, outgoing, purpose);
-  const reply = await complete({ pool, messages: outgoing, env, holdFile: holdFile ?? (await defaultHoldFile()), timeoutMs });
+  const holdPath = holdFile ?? (await defaultHoldFile());
+  // Every profile of the pool is recorded before the first call: a fallback may take the text after a hold or a 401.
+  for (const profile of pool) recordFirstUse(dirname(holdPath), profile, purpose);
+  const reply = await complete({ pool, messages: outgoing, env, holdFile: holdPath, timeoutMs });
   return { text: reply.text, costUsd: 0, backend: 'endpoint', profile: reply.profile };
 }
