@@ -505,7 +505,7 @@ function ipv6Groups(address) {
  */
 function isPublicIpv6(groups) {
   if (groups[0] >> 13 !== 1) return false;
-  if (groups[0] === 0x2002 || groups[0] >> 4 === 0x3ff) return false;
+  if (groups[0] === 0x2002 || (groups[0] === 0x3fff && groups[1] >> 12 === 0)) return false;
   return !(groups[0] === 0x2001 && (groups[1] === 0 || groups[1] === 0x0db8));
 }
 
@@ -520,8 +520,8 @@ function isPublicAddress(address) {
 }
 
 /**
- * True when every address the host name resolves to is public. A failed lookup, a lookup over DNS_LOOKUP_TIMEOUT_MS and an
- * empty answer are refused.
+ * True when every address the host name resolves to is public. A failed lookup and a lookup over DNS_LOOKUP_TIMEOUT_MS are
+ * transient: the caller retries them. An empty answer and an address that is not public are refused (false).
  */
 async function isPublicHost(hostname) {
   const name = hostname.replace(/^\[(.*)\]$/, '$1');
@@ -532,8 +532,8 @@ async function isPublicHost(hostname) {
   let records;
   try {
     records = await Promise.race([lookup(name, { all: true, verbatim: true }), timedOut]);
-  } catch {
-    return false;
+  } catch (error) {
+    throw transientError(`name lookup failed (${error?.code ?? error?.message ?? 'lookup error'})`);
   } finally {
     clearTimeout(timer);
   }

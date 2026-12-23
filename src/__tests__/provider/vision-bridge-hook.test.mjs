@@ -7,7 +7,7 @@ import { spawn } from 'node:child_process';
 import http from 'node:http';
 import { join } from 'node:path';
 import { fileURLToPath, URL } from 'node:url';
-import { mkdirSync, writeFileSync } from 'node:fs';
+import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { makeTmp, writeProfile } from './_helpers.mjs';
 import { CLI_END, CLI_END_ESCAPED } from '../../../scripts/vision-bridge.mjs';
 import { CLI_END as TOOL_OUTPUT_CLI_END, CLI_END_ESCAPED as TOOL_OUTPUT_CLI_END_ESCAPED } from '../../tools/tool-output.ts';
@@ -34,6 +34,7 @@ Module._resolveFilename = function (request, ...rest) {
 
 const RUN = fileURLToPath(new URL('../../../scripts/run.cjs', import.meta.url));
 const HOOK = fileURLToPath(new URL('../../../scripts/vision-bridge.mjs', import.meta.url));
+const HOOKS_JSON = fileURLToPath(new URL('../../../hooks/hooks.json', import.meta.url));
 const KEY = 'FAKE-KEY-VISION-0123456789';
 const PNG_BASE64 = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8DwHwAFBQIAX8jx0gAAAABJRU5ErkJggg==';
 // The image result of Read in the shape the hook accepts (assumed; the owner's shape probe confirms it).
@@ -71,9 +72,9 @@ function answerText(text) {
 }
 
 // Runs the runner with the hook and the given environment and JSON input; resolves to the exit code and the whole stdout.
-function runHookRaw(env, input) {
+function runHookRaw(env, input, cwd = process.cwd()) {
   return new Promise((done, fail) => {
-    const child = spawn(process.execPath, [RUN, HOOK], { env, stdio: ['pipe', 'pipe', 'pipe'] });
+    const child = spawn(process.execPath, [RUN, HOOK], { env, cwd, stdio: ['pipe', 'pipe', 'pipe'] });
     let out = '';
     child.stdout.on('data', (chunk) => { out += chunk; });
     child.on('error', fail);
@@ -83,8 +84,8 @@ function runHookRaw(env, input) {
 }
 
 // Runs the hook and resolves to the parsed last stdout line. Output that is not JSON, an empty output included, rejects.
-async function runHook(env, input) {
-  const { stdout } = await runHookRaw(env, input);
+async function runHook(env, input, cwd) {
+  const { stdout } = await runHookRaw(env, input, cwd);
   return JSON.parse(stdout.trim().split('\n').pop());
 }
 
@@ -225,11 +226,43 @@ describe('vision bridge hook (Read of an image)', () => {
     expect(requests).toHaveLength(0);
   });
 
+  it('keeps the image and sends nothing when the project config of CLAUDE_PROJECT_DIR sets disableExternalLLM, from any working directory', async () => {
+    const project = join(tmp.dir, `project-${Math.random().toString(36).slice(2, 8)}`);
+    mkdirSync(join(project, '.claude'), { recursive: true });
+    writeFileSync(join(project, '.claude', 'omc.jsonc'), '{"security":{"disableExternalLLM":true}}');
+    const elsewhere = join(tmp.dir, `elsewhere-${Math.random().toString(36).slice(2, 8)}`);
+    mkdirSync(elsewhere, { recursive: true });
+    const out = await runHook(sessionEnv({ CLAUDE_PROJECT_DIR: project }), READ_INPUT, elsewhere);
+    expect(out).toEqual({ continue: true });
+    expect(requests).toHaveLength(0);
+  });
+
+  it('keeps the image and sends nothing when the working directory holds a project config that sets disableExternalLLM', async () => {
+    const project = join(tmp.dir, `project-${Math.random().toString(36).slice(2, 8)}`);
+    mkdirSync(join(project, '.claude'), { recursive: true });
+    writeFileSync(join(project, '.claude', 'omc.jsonc'), '{"security":{"disableExternalLLM":true}}');
+    const empty = join(tmp.dir, `empty-${Math.random().toString(36).slice(2, 8)}`);
+    mkdirSync(empty, { recursive: true });
+    const out = await runHook(sessionEnv({ CLAUDE_PROJECT_DIR: empty }), READ_INPUT, project);
+    expect(out).toEqual({ continue: true });
+    expect(requests).toHaveLength(0);
+  });
+
   it('changes nothing without a provider profile', async () => {
     const env = { PATH: process.env.PATH, HOME: join(tmp.dir, 'empty-home'), OMC_VISION_BRIDGE: '1' };
     const out = await runHook(env, READ_INPUT);
     expect(out).toEqual({ continue: true });
     expect(requests).toHaveLength(0);
+  });
+});
+
+describe('vision bridge hook registration', () => {
+  it('runs with a hooks.json timeout of two vision attempts of 30 s each plus a margin', () => {
+    const { hooks } = JSON.parse(readFileSync(HOOKS_JSON, 'utf8'));
+    const bridge = Object.values(hooks).flat().flatMap((group) => group.hooks ?? [])
+      .filter((hook) => hook.args?.some((arg) => arg.endsWith('/scripts/vision-bridge.mjs')));
+    expect(bridge).toHaveLength(1);
+    expect(bridge[0].timeout).toBeGreaterThanOrEqual(2 * 30 + 30);
   });
 });
 

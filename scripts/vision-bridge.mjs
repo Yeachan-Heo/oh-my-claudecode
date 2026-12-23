@@ -87,7 +87,11 @@ function externalLlmDisabled(env) {
   const configDir = process.platform === 'win32'
     ? env.APPDATA || join(homedir(), 'AppData', 'Roaming')
     : env.XDG_CONFIG_HOME || join(homedir(), '.config');
-  return [join(configDir, 'claude-omc', 'config.jsonc'), join(process.cwd(), '.claude', 'omc.jsonc')].some(hasDisabledExternalLlm);
+  // The project config is read from CLAUDE_PROJECT_DIR and from the working directory of the hook: a `cd` moves the second one,
+  // and either file that disables external use is enough.
+  const projectDirs = [env.CLAUDE_PROJECT_DIR, process.cwd()].filter(Boolean);
+  const files = [join(configDir, 'claude-omc', 'config.jsonc'), ...projectDirs.map((dir) => join(dir, '.claude', 'omc.jsonc'))];
+  return files.some(hasDisabledExternalLlm);
 }
 
 // OMC_SKIP_HOOKS names the hooks to skip: post-tool-use skips every PostToolUse script, vision-bridge skips this one.

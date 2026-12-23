@@ -40,9 +40,10 @@ import {
   timeoutFor,
 } from '../../../../scripts/lib/media-providers.mjs';
 
-// The name lookups of the download guard. A name listed here answers with its addresses (or fails with its error); any other
+// The name lookups of the download guard. A name listed here answers with its addresses, fails with its error, or never answers
+// ('hang'); any other
 // name is looked up for real.
-const dnsAnswers = vi.hoisted(() => new Map<string, Array<{ address: string; family: number }> | Error>());
+const dnsAnswers = vi.hoisted(() => new Map<string, Array<{ address: string; family: number }> | Error | 'hang'>());
 vi.mock('node:dns/promises', async (importOriginal) => {
   const actual = await importOriginal<typeof import('node:dns/promises')>();
   return {
@@ -50,6 +51,7 @@ vi.mock('node:dns/promises', async (importOriginal) => {
     lookup: (hostname: string, options: never) => {
       const answer = dnsAnswers.get(hostname);
       if (answer === undefined) return actual.lookup(hostname, options);
+      if (answer === 'hang') return new Promise<never>(() => undefined);
       return answer instanceof Error ? Promise.reject(answer) : Promise.resolve(answer);
     },
   };
@@ -500,13 +502,86 @@ describe('media providers: settings, chain and adapters (08.2)', () => {
     }
   });
 
-  it('refuses an https output whose name does not resolve, and fetches nothing', async () => {
+  it('a name that does not resolve is a transient failure: it is retried, and nothing is fetched', async () => {
     dnsAnswers.set('gone.example.test', Object.assign(new Error('getaddrinfo ENOTFOUND gone.example.test'), { code: 'ENOTFOUND' }));
     const spy = vi.spyOn(globalThis, 'fetch').mockRejectedValue(new Error('fetch must not run'));
     try {
       await expect(
         saveDownload({ url: 'https://gone.example.test/a.mp4', trustedBase: 'https://queue.fal.run' }, join(omcRoot, 'media', 'gone'), 1024),
+      ).rejects.toMatchObject({ transient: true });
+      expect(spy).not.toHaveBeenCalled();
+    } finally {
+      spy.mockRestore();
+      dnsAnswers.clear();
+    }
+  });
+
+  it('a name lookup that runs past 5 s is a transient failure, and nothing is fetched', { timeout: 15_000 }, async () => {
+    dnsAnswers.set('slow.example.test', 'hang');
+    const spy = vi.spyOn(globalThis, 'fetch').mockRejectedValue(new Error('fetch must not run'));
+    try {
+      await expect(
+        saveDownload({ url: 'https://slow.example.test/a.mp4', trustedBase: 'https://queue.fal.run' }, join(omcRoot, 'media', 'slow'), 1024),
+      ).rejects.toMatchObject({ transient: true });
+      expect(spy).not.toHaveBeenCalled();
+    } finally {
+      spy.mockRestore();
+      dnsAnswers.clear();
+    }
+  });
+
+  it('a download from an https name whose every address is public is fetched', async () => {
+    // 3ff0::1 lies outside the documentation block 3fff::/20, so it is public.
+    dnsAnswers.set('clip.example.test', [
+      { address: '93.184.216.34', family: 4 },
+      { address: '3ff0::1', family: 6 },
+      { address: '2606:4700::1111', family: 6 },
+    ]);
+    const spy = vi.spyOn(globalThis, 'fetch').mockResolvedValue(
+      new Response(Buffer.from('clip'), { status: 200, headers: { 'content-type': 'video/mp4' } }),
+    );
+    try {
+      const saved = await saveDownload(
+        { url: 'https://clip.example.test/a.mp4', trustedBase: 'https://queue.fal.run' },
+        join(omcRoot, 'media', 'public'),
+        1024,
+      );
+      expect(saved).toMatchObject({ sizeBytes: 4, mimeType: 'video/mp4' });
+      expect(spy).toHaveBeenCalledTimes(1);
+    } finally {
+      spy.mockRestore();
+      dnsAnswers.clear();
+    }
+  });
+
+  it('a name with one non-public address among public ones is refused, and nothing is fetched', async () => {
+    dnsAnswers.set('mixed.example.test', [
+      { address: '93.184.216.34', family: 4 },
+      { address: '10.0.0.7', family: 4 },
+    ]);
+    const spy = vi.spyOn(globalThis, 'fetch').mockRejectedValue(new Error('fetch must not run'));
+    try {
+      await expect(
+        saveDownload({ url: 'https://mixed.example.test/a.mp4', trustedBase: 'https://queue.fal.run' }, join(omcRoot, 'media', 'mixed'), 1024),
       ).rejects.toThrow('The output URL is not allowed.');
+      expect(spy).not.toHaveBeenCalled();
+    } finally {
+      spy.mockRestore();
+      dnsAnswers.clear();
+    }
+  });
+
+  it('refuses every IPv6 address that is not public, and fetches nothing', async () => {
+    const addresses = ['::1', 'fe80::1', 'fd00::1', '::ffff:127.0.0.1', '64:ff9b::7f00:1', '2002::1', '2001::1', '2001:db8::1', '3fff:0fff::1'];
+    const spy = vi.spyOn(globalThis, 'fetch').mockRejectedValue(new Error('fetch must not run'));
+    try {
+      for (const [index, address] of addresses.entries()) {
+        const host = `v6-${index}.example.test`;
+        dnsAnswers.set(host, [{ address, family: 6 }]);
+        await expect(
+          saveDownload({ url: `https://${host}/a.mp4`, trustedBase: 'https://queue.fal.run' }, join(omcRoot, 'media', `v6-${index}`), 1024),
+        ).rejects.toThrow('The output URL is not allowed.');
+      }
       expect(spy).not.toHaveBeenCalled();
     } finally {
       spy.mockRestore();
