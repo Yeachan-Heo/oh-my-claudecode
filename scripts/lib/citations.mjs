@@ -7,8 +7,12 @@ import { existsSync, readFileSync, statSync } from 'node:fs';
 import { isAbsolute, relative, resolve, sep } from 'node:path';
 
 // `path:line` or `path:from-to`. A file extension is required so prose such as `e.g.:3` does not match. A path may start
-// with `.` (`.github/workflows/ci.yml`), `./` or `../`; the last two resolve outside the repository and are reported.
-const CITATION = /(?<![\w./-])(\/?(?:\.{1,2}\/)?\.?[A-Za-z0-9_][\w./-]*\.[A-Za-z0-9]+):(\d+)(?:-(\d+))?/g;
+// with `.` (`.github/workflows/ci.yml`), `./`, or any number of `../` segments; a `../` can climb out of the repository,
+// and such a citation is reported as missing. Segments may hold route syntax: `[id]`, `[[...slug]]`, `(group)`, `@scope`
+// and `+page`. REPO_PATH is the same path without a line, for a backticked path token.
+const PATH_PATTERN = String.raw`\/?(?:\.{1,2}\/)*\.?[A-Za-z0-9_](?:[\w.@+-]|\/|\[\[[\w.-]+\]\]|\[[\w.-]+\]|\([\w.-]+\))*\.[A-Za-z0-9]+`;
+const CITATION = new RegExp(String.raw`(?<![\w./-])(${PATH_PATTERN}):(\d+)(?:-(\d+))?`, 'g');
+export const REPO_PATH = new RegExp(`^${PATH_PATTERN}$`);
 
 export function isFile(path) {
   return existsSync(path) && statSync(path).isFile();

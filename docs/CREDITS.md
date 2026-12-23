@@ -23,6 +23,7 @@ are summarized once per upstream source here rather than file-by-file.
 | ----------- | ---- | ------ | ----- |
 | `agent-quality` skill | text | [hermes-agent](https://github.com/NousResearch/hermes-agent) (Nous Research, MIT) | troubleshooting checklist from `apps/docs/content/en/guides/troubleshooting-agent-quality.md`, rewritten for Claude Code and OMC commands |
 | `code-wiki` skill | text | [hermes-agent](https://github.com/NousResearch/hermes-agent) `optional-skills/software-development/code-wiki/SKILL.md` (MIT) | page list, Mermaid pitfalls and state-file fields carried over and adapted; verifier written for OMC |
+| `code-wiki` citations (`scripts/lib/citations.mjs`) | port | [claude-mem](https://github.com/thedotmack/claude-mem) `plugin/skills/pathfinder/SKILL.md` (Apache-2.0) | citation rules ported in approach; repository checks written for OMC |
 | `pr` summary visuals | idea | [show-me](https://github.com/humanlayer/skills/blob/main/plugins/show-me/skills/show-me/SKILL.md) (Dex Horthy, Humanlayer) | smallest visual that proves the change |
 | `pr` merge-danger framing | idea | [mattpocock/skills](https://github.com/mattpocock/skills) | |
 | `arena` skill | idea | pstack arena | N-candidate bakeoff re-expressed on OMC's Task fan-out and `omc team` worktree isolation |

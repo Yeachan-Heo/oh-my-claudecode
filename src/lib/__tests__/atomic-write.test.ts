@@ -1041,6 +1041,26 @@ describe('atomicReplaceUserFileSync', () => {
       chmodSync(filePath, 0o644);
     }
   });
+
+  it.skipIf(process.platform === 'win32' || process.getuid?.() === 0)('writes a writable file in place when its directory refuses a temporary file and allowInPlace is set', () => {
+    const directory = makeDirectory('readonly-dir');
+    const filePath = join(directory, 'a.ts');
+    writeFileSync(filePath, 'old\n');
+    chmodSync(filePath, 0o644);
+    const expected = userFileSnapshot(filePath);
+    chmodSync(directory, 0o555);
+
+    try {
+      expect(() => atomicReplaceUserFileSync(filePath, 'new\n', expected)).toThrow(/EACCES|EPERM/);
+      expect(readFileSync(filePath, 'utf8')).toBe('old\n');
+
+      expect(atomicReplaceUserFileSync(filePath, 'new\n', expected, undefined, { allowInPlace: true })).toEqual({ fallback: true });
+      expect(readFileSync(filePath, 'utf8')).toBe('new\n');
+      expect(statSync(filePath).mode & 0o777).toBe(0o644);
+    } finally {
+      chmodSync(directory, 0o755);
+    }
+  });
 });
 
 describe('sameFileIdentity (BigInt file ids)', () => {
