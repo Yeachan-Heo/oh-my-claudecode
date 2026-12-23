@@ -182,11 +182,15 @@ describe('omc mcp servers, tools and call', () => {
         projects: {
           [process.cwd()]: {
             mcpServers: {
-              shared: { command: 'local-shared' },
+              shared: STUB_ENTRY,
               localOnly: { command: 'local-only' },
             },
           },
         },
+      }));
+
+      writeFileSync(join(projectDir, '.mcp.json'), JSON.stringify({
+        mcpServers: { shared: { command: 'project-shared' } },
       }));
 
       expect(await run(['servers', '--json'])).toBe(0);
@@ -196,6 +200,10 @@ describe('omc mcp servers, tools and call', () => {
         { name: 'shared', source: 'local', transport: 'stdio' },
         { name: 'localOnly', source: 'local', transport: 'stdio' },
       ]);
+
+      logSpy.mockClear();
+      expect(await run(['call', 'shared', 'echo', 'text=local', '--json'])).toBe(0);
+      expect(loggedJson()).toEqual({ content: [{ type: 'text', text: 'local' }] });
     });
 
     it('finds local-scope servers under the git root from a subdirectory, and runs them without --allow-project-servers', async () => {
@@ -246,6 +254,115 @@ describe('omc mcp servers, tools and call', () => {
       logSpy.mockClear();
       expect(await run(['call', 'plugin:demo:stub', 'echo', 'text=via-plugin', '--json'])).toBe(0);
       expect(loggedJson()).toEqual({ content: [{ type: 'text', text: 'via-plugin' }] });
+    });
+
+    it('lists the servers of a plugin .mcp.json written without the mcpServers key, and calls them', async () => {
+      const plugin = join(root, 'plugin-plain');
+      mkdirSync(plugin);
+      writeFileSync(join(plugin, '.mcp.json'), JSON.stringify({ plain: STUB_ENTRY }));
+      writePluginRegistry({ 'plain@market': [{ scope: 'user', installPath: plugin }] }, { 'plain@market': true });
+
+      expect(await run(['servers', '--json'])).toBe(0);
+      expect(loggedJson()).toEqual([
+        { name: 'stub', source: 'user', transport: 'stdio' },
+        { name: 'plugin:plain:plain', source: 'plugin', transport: 'stdio' },
+      ]);
+
+      logSpy.mockClear();
+      expect(await run(['call', 'plugin:plain:plain', 'echo', 'text=flat', '--json'])).toBe(0);
+      expect(loggedJson()).toEqual({ content: [{ type: 'text', text: 'flat' }] });
+    });
+
+    it('marks the servers that disabledMcpServers lists as disabled, and tools and call refuse them', async () => {
+      writeFileSync(join(root, 'claude.json'), JSON.stringify({
+        mcpServers: { stub: STUB_ENTRY, live: STUB_ENTRY },
+        projects: { [process.cwd()]: { disabledMcpServers: ['stub', 'plugin:off:stubby'] } },
+      }));
+      const plugin = join(root, 'plugin-off');
+      mkdirSync(plugin);
+      writeFileSync(join(plugin, '.mcp.json'), JSON.stringify({ mcpServers: { stubby: STUB_ENTRY } }));
+      writePluginRegistry({ 'off@market': [{ scope: 'user', installPath: plugin }] }, { 'off@market': true });
+
+      expect(await run(['servers', '--json'])).toBe(0);
+      expect(loggedJson()).toEqual([
+        { name: 'stub', source: 'user', transport: 'stdio', disabled: true },
+        { name: 'live', source: 'user', transport: 'stdio' },
+        { name: 'plugin:off:stubby', source: 'plugin', transport: 'stdio', disabled: true },
+      ]);
+
+      logSpy.mockClear();
+      expect(await run(['servers'])).toBe(0);
+      expect(printedOutput()).toContain('stub  user  stdio  disabled');
+      expect(printedOutput()).not.toContain('live  user  stdio  disabled');
+
+      expect(await run(['tools', 'stub'])).toBe(2);
+      expect(await run(['call', 'plugin:off:stubby', 'echo'])).toBe(2);
+      expect(await run(['call', 'live', 'echo', 'text=on', '--json'])).toBe(0);
+    });
+
+    it('finds local-scope servers of a linked worktree under its main checkout', async () => {
+      const main = join(root, 'main');
+      mkdirSync(join(main, '.git', 'worktrees', 'wt'), { recursive: true });
+      writeFileSync(join(main, '.git', 'worktrees', 'wt', 'commondir'), '../..\n');
+      const worktree = join(root, 'wt');
+      mkdirSync(worktree);
+      process.chdir(worktree);
+      const mainPath = join(process.cwd(), '..', 'main');
+      writeFileSync(join(worktree, '.git'), `gitdir: ${join(mainPath, '.git', 'worktrees', 'wt')}\n`);
+      writeFileSync(join(root, 'claude.json'), JSON.stringify({
+        projects: { [mainPath]: { mcpServers: { stubMain: STUB_ENTRY } } },
+      }));
+
+      expect(await run(['servers', '--json'])).toBe(0);
+      expect(loggedJson()).toEqual([{ name: 'stubMain', source: 'local', transport: 'stdio' }]);
+
+      logSpy.mockClear();
+      expect(await run(['call', 'stubMain', 'echo', 'text=worktree', '--json'])).toBe(0);
+      expect(loggedJson()).toEqual({ content: [{ type: 'text', text: 'worktree' }] });
+    });
+
+    it('skips a plugin whose files cannot be read, with a warning, and lists the other plugins', async () => {
+      const broken = join(root, 'plugin-broken');
+      mkdirSync(broken);
+      writeFileSync(join(broken, '.mcp.json'), '{"mcpServers": {');
+      const bom = join(root, 'plugin-bom');
+      mkdirSync(bom);
+      writeFileSync(join(bom, '.mcp.json'), `\uFEFF${JSON.stringify({ mcpServers: { bommed: STUB_ENTRY } })}`);
+      const nulls = join(root, 'plugin-nulls');
+      mkdirSync(nulls);
+      writeFileSync(join(nulls, '.mcp.json'), JSON.stringify({ mcpServers: { nothing: null } }));
+      writePluginRegistry(
+        {
+          'broken@market': [{ scope: 'user', installPath: broken }],
+          'bom@market': [{ scope: 'user', installPath: bom }],
+          'nulls@market': [{ scope: 'user', installPath: nulls }],
+        },
+        { 'broken@market': true, 'bom@market': true, 'nulls@market': true },
+      );
+
+      expect(await run(['servers', '--json'])).toBe(0);
+      expect(loggedJson()).toEqual([
+        { name: 'stub', source: 'user', transport: 'stdio' },
+        { name: 'plugin:bom:bommed', source: 'plugin', transport: 'stdio' },
+        { name: 'plugin:nulls:nothing', source: 'plugin', transport: 'unsupported' },
+      ]);
+      expect(printedOutput()).toContain('Warning: skipped plugin broken@market');
+    });
+
+    it('refuses a plugin server that uses ${user_config.X}, which omc mcp cannot fill in', async () => {
+      const plugin = join(root, 'plugin-cfg');
+      mkdirSync(plugin);
+      writeFileSync(join(plugin, '.mcp.json'), JSON.stringify({
+        mcpServers: { cfg: { command: process.execPath, args: [STUB_PATH], env: { TOKEN: '${user_config.token}' } } },
+      }));
+      writePluginRegistry({ 'cfg@market': [{ scope: 'user', installPath: plugin }] }, { 'cfg@market': true });
+
+      expect(await run(['servers', '--json'])).toBe(0);
+      expect(loggedJson()).toEqual([
+        { name: 'stub', source: 'user', transport: 'stdio' },
+        { name: 'plugin:cfg:cfg', source: 'plugin', transport: 'stdio' },
+      ]);
+      expect(await run(['call', 'plugin:cfg:cfg', 'echo'])).toBe(2);
     });
 
     it('substitutes ${CLAUDE_PLUGIN_ROOT} with the install path, and reads the servers that the plugin manifest names by file', async () => {
@@ -311,12 +428,13 @@ describe('omc mcp servers, tools and call', () => {
     });
 
     it('reports a config that is not valid JSON without quoting it, so a secret in it stays out of the output', async () => {
-      writeFileSync(join(root, 'claude.json'), '{"mcpServers": {"x": {"env": {"TOKEN": "unclosed-secret-value"}}},}');
+      writeFileSync(join(root, 'claude.json'), '{"mcpServers": {"x": {"env": {"TOKEN": unclosed-secret-value}}}}');
 
       expect(await run(['servers'])).toBe(1);
 
       expect(printedOutput()).toContain('not valid JSON');
       expect(printedOutput()).not.toContain('unclosed-secret-value');
+      expect(printedOutput()).not.toContain('unclosed-s');
     });
   });
 
