@@ -3775,6 +3775,26 @@ async function main() {
       return;
     }
 
+    // Each program of a sandbox call (bash, python or node) is judged by the effect guard as a Bash command, so a run cannot remove
+    // or forge the effect state that a Bash call cannot touch. Outside evaluateSandboxGuard: its fail-open catch does not cover this.
+    if (SANDBOX_TOOL_PATTERN.test(toolName)) {
+      const sandboxCwd = typeof data.cwd === 'string' && data.cwd !== '' ? data.cwd : directory;
+      for (const run of sandboxRuns(toolName, data.tool_input ?? data.toolInput)) {
+        const sandboxEffectGuard = evaluateEffectGuard('Bash', { command: run.code }, omcRoot, sandboxCwd);
+        if (sandboxEffectGuard) {
+          emitPreToolUseOutput({
+            continue: true,
+            hookSpecificOutput: {
+              hookEventName: 'PreToolUse',
+              permissionDecision: 'deny',
+              permissionDecisionReason: sandboxEffectGuard.reason,
+            },
+          }, data);
+          return;
+        }
+      }
+    }
+
     // Opt-in agent pool (OMC_JEV_POOL=1): refuses Agent/Task calls over the ceiling before any Jev query.
     if (toolName === 'Task' || toolName === 'Agent') {
       const poolDeny = evaluateAgentPool(toolName, data, stateDir);

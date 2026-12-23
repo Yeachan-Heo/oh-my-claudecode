@@ -408,3 +408,49 @@ describe('effect acceptance guard through the production hook entry', () => {
     }
   });
 });
+
+describe('effect acceptance guard of sandbox runs', () => {
+  const SANDBOX_RUN = (code: string) => ({ tool_name: 'mcp__t__sandbox_run', tool_input: { language: 'bash', code } });
+  const SANDBOX_BATCH = (commands: string[]) => ({ tool_name: 'mcp__t__sandbox_batch', tool_input: { commands } });
+  const PUBLISH_RULE = { tool: 'Bash', match: 'npm publish', effect_kind: 'publish' };
+
+  it('denies a sandbox_run bash program that removes the rules file', () => {
+    writeRules([RELEASE_RULE]);
+
+    const run = runHook(SANDBOX_RUN('rm .omc/effect-accept.json'));
+    expect(run.status, run.detail).toBe(0);
+    expect(run.denied).toBe(true);
+    expect(run.reason).toContain('[EFFECT GUARD]');
+  });
+
+  it('denies a sandbox_run bash program that a Bash rule covers, and allows one that no rule covers', () => {
+    writeRules([PUBLISH_RULE]);
+
+    const covered = runHook(SANDBOX_RUN('npm publish'));
+    expect(covered.status, covered.detail).toBe(0);
+    expect(covered.denied).toBe(true);
+    expect(covered.reason).toContain('"publish"');
+
+    const uncovered = runHook(SANDBOX_RUN('npm pack'));
+    expect(uncovered.status, uncovered.detail).toBe(0);
+    expect(uncovered.denied).toBe(false);
+  });
+
+  it('judges every bash command of a sandbox_batch call', () => {
+    writeRules([PUBLISH_RULE, RELEASE_RULE]);
+
+    const covered = runHook(SANDBOX_BATCH(['echo ok', 'npm publish']));
+    expect(covered.status, covered.detail).toBe(0);
+    expect(covered.denied).toBe(true);
+    expect(covered.reason).toContain('"publish"');
+
+    const removal = runHook(SANDBOX_BATCH(['echo ok', 'rm .omc/effect-accept.json']));
+    expect(removal.status, removal.detail).toBe(0);
+    expect(removal.denied).toBe(true);
+    expect(removal.reason).toContain('[EFFECT GUARD]');
+
+    const uncovered = runHook(SANDBOX_BATCH(['echo ok', 'npm pack']));
+    expect(uncovered.status, uncovered.detail).toBe(0);
+    expect(uncovered.denied).toBe(false);
+  });
+});
