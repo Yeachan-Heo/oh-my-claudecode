@@ -295,39 +295,60 @@ const SUBSTITUTION = '\u0000';
 // A reading is a state: its flags (direct, helm, after registry, waiting for a value). Readings in one state read every later word alike,
 // so only the earliest tool of each state is kept: programSeenAt needs only the earliest tool named in a command before an offset. The
 // states are therefore at most 16, however many tools the words name.
+const READ_DIRECT = 1;
+const READ_HELM = 2;
+const READ_AFTER_REGISTRY = 4;
+const READ_PENDING = 8;
+const NO_TOOLS = Object.freeze([]);
 function createLoginReader() {
-  let states = [];
+  // slot[flags] is the earliest tool mark of the reading with these flags, or -1: 16 slots, one per set of the four flags
+  let slot = new Int32Array(16).fill(-1);
+  let next = new Int32Array(16);
+  // whether slot holds a reading, and whether next does (set while it is filled)
+  let any = false;
+  let nextAny = false;
+  const put = (table, flags, mark) => {
+    if (table[flags] === -1 || mark < table[flags]) table[flags] = mark;
+    nextAny = true;
+  };
   return {
     reset() {
-      states = [];
+      slot.fill(-1);
+      any = false;
     },
     feed(value, mark, start) {
+      // no reading is open and the word starts no tool: nothing to read (the common case, so it costs no more than this)
+      if (!any && start === null) return NO_TOOLS;
       const substitution = value === SUBSTITUTION;
-      const found = [];
-      const next = new Map();
-      const keep = (s) => {
-        const key = `${Number(s.direct)}${Number(s.helm)}${Number(s.afterRegistry)}${Number(s.pending)}`;
-        const old = next.get(key);
-        if (old === undefined || s.mark < old.mark) next.set(key, s);
-      };
-      for (const s of states) {
-        if (s.pending) {
-          keep({ ...s, pending: false });
-          if (substitution) keep(s);
+      const login = LOGIN_WORD.test(value);
+      const dash = value.startsWith('-');
+      const registry = REGISTRY_WORD.test(value);
+      let tools = NO_TOOLS;
+      next.fill(-1);
+      nextAny = false;
+      for (let flags = 0; flags < 16; flags++) {
+        const m = slot[flags];
+        if (m === -1) continue;
+        if (flags & READ_PENDING) {
+          // the word is the value of the option before it
+          put(next, flags & ~READ_PENDING, m);
+          if (substitution) put(next, flags, m);
         } else if (substitution) {
-          keep(s);
-        } else if ((s.direct || s.afterRegistry) && LOGIN_WORD.test(value)) {
-          found.push(s.mark);
-        } else if (value.startsWith('-')) {
-          keep(s);
-          if (!value.includes('=')) keep({ ...s, pending: true });
-        } else if (s.helm && !s.afterRegistry && REGISTRY_WORD.test(value)) {
-          keep({ ...s, afterRegistry: true });
+          put(next, flags, m);
+        } else if ((flags & (READ_DIRECT | READ_AFTER_REGISTRY)) && login) {
+          if (tools === NO_TOOLS) tools = [];
+          tools.push(m);
+        } else if (dash) {
+          put(next, flags, m);
+          if (!value.includes('=')) put(next, flags | READ_PENDING, m);
+        } else if ((flags & READ_HELM) && !(flags & READ_AFTER_REGISTRY) && registry) {
+          put(next, flags | READ_AFTER_REGISTRY, m);
         }
       }
-      if (start !== null) keep({ mark, direct: start.direct, helm: start.helm, afterRegistry: false, pending: false });
-      states = [...next.values()];
-      return found;
+      if (start !== null) put(next, (start.direct ? READ_DIRECT : 0) | (start.helm ? READ_HELM : 0), mark);
+      [slot, next] = [next, slot];
+      any = nextAny;
+      return tools;
     },
   };
 }
