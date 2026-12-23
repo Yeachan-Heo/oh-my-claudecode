@@ -8,7 +8,7 @@
  * launcher stops Chrome. A recorded pid is signalled only when its start time still matches, so a reused pid is left
  * alone. All state changes run under a lock directory, so two launchers cannot both start Chrome.
  */
-import { spawn, spawnSync } from 'node:child_process';
+import { spawn } from 'node:child_process';
 import { mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync, existsSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import {
@@ -21,6 +21,7 @@ import {
   refusePersonalProfile,
 } from './browser-profiles.mjs';
 import { detectBrowser } from './browser-detect.mjs';
+import { processStartIdentity } from './state-lock.mjs';
 
 const START_TIMEOUT_MS = 20_000;
 const LOCK_TIMEOUT_MS = 30_000;
@@ -47,33 +48,24 @@ export function isAlive(pid) {
 }
 
 /**
- * The start time of a process, which changes when its pid is reused. Linux reads /proc; other Unix systems ask ps.
- * Returns null where neither works, such as Windows.
+ * The start identity of a process, which changes when its pid is reused: processStartIdentity from state-lock.mjs (field 22
+ * of /proc/<pid>/stat on Linux, the start time ps reports on macOS, the start ticks PowerShell reports on Windows). Null
+ * when it cannot be read.
  */
 export function startTimeOf(pid) {
-  try {
-    const stat = readFileSync(`/proc/${pid}/stat`, 'utf8');
-    // Fields after the command name start at field 3 (state); starttime is field 22.
-    return stat.slice(stat.lastIndexOf(')') + 2).split(' ')[19] ?? null;
-  } catch {
-    // No /proc: ask ps below.
-  }
-  const ps = spawnSync('ps', ['-o', 'lstart=', '-p', String(pid)], { encoding: 'utf8' });
-  const out = ps.status === 0 ? ps.stdout.trim() : '';
-  return out === '' ? null : out;
+  const identity = processStartIdentity(pid);
+  return identity === 'absent' ? null : identity;
 }
 
 /**
- * Whether `pid` is still the process recorded with start time `recorded`. A record without a start time (written by an
- * older launcher) is not trusted. Where the start time cannot be read on this platform, the live pid is taken as the
- * recorded process, which is what the launcher did before start times were recorded.
+ * Whether `pid` is still the process recorded with start identity `recorded`. Only a recorded identity that reads back equal
+ * proves it. A record without one (written by an older launcher, or when the identity could not be read) and an identity that
+ * cannot be read now prove nothing, so the pid is not taken for the recorded process and is never signalled.
  */
 export function ownsPid(pid, recorded) {
   if (!isAlive(pid)) return false;
-  if (recorded === undefined) return false;
-  const current = startTimeOf(pid);
-  if (recorded === null || current === null) return true;
-  return current === recorded;
+  if (typeof recorded !== 'string' || recorded === '') return false;
+  return startTimeOf(pid) === recorded;
 }
 
 const sleep = (ms) => new Promise((resolveSleep) => setTimeout(resolveSleep, ms));
@@ -252,7 +244,19 @@ function staleOwnerOf(lockPath) {
   const space = owner.indexOf(' ');
   const pid = Number(space < 0 ? owner : owner.slice(0, space));
   const start = space < 0 ? '' : owner.slice(space + 1);
-  return ownsPid(pid, start === '' ? null : start) ? null : owner;
+  return lockOwnerLive(pid, start) ? null : owner;
+}
+
+/**
+ * Whether a lock owner is alive. A live pid whose identity reads back different from the identity the owner recorded is
+ * another process, so the lock is stale. An owner without a recorded identity, or whose identity cannot be read now, counts as
+ * live: a lock is never taken from a process that may still hold it.
+ */
+function lockOwnerLive(pid, start) {
+  if (!isAlive(pid)) return false;
+  if (start === '') return true;
+  const current = startTimeOf(pid);
+  return current === null || current === start;
 }
 
 function directoryIdentity(path) {
@@ -394,6 +398,7 @@ async function startChrome(profile, env, stateRoot, timeoutMs) {
   });
   child.on('error', (error) => startErrors.push(error));
   child.unref();
+  // A Chrome whose identity cannot be read is recorded without one: ownsPid never signals a record without an identity.
   const starting = {
     chromePid: child.pid,
     chromeStart: startTimeOf(child.pid),

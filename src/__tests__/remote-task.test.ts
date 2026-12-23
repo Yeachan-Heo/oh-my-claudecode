@@ -576,6 +576,13 @@ describe.skipIf(!posix)('run slots', () => {
     expect(existsSync(slot)).toBe(true);
   });
 
+  it('takes the slot of a record that has no start identity, since its pid may belong to another process now', () => {
+    const legacy = writeSlot('legacy', 0, { pid: process.pid, id: 'older-writer', started: new Date().toISOString(), workspace: ws });
+    const slot = acquireSlot('legacy', { pid: process.pid, id: 'new', started: new Date().toISOString(), workspace: ws }) as string;
+    expect(slot).toBe(legacy);
+    expect(JSON.parse(readFileSync(legacy, 'utf8')).id).toBe('new');
+  });
+
   it('does not take over a dead slot while another taker holds the takeover lock', () => {
     const dir = join(home, 'remote-runs', 'lock');
     const dead = writeSlot('lock', 0, { pid: 999_999_999, id: 'dead', started: new Date().toISOString(), workspace: ws });
@@ -714,6 +721,19 @@ describe.skipIf(!posix)('omc remote', () => {
       const revoked = await captureLog(() => remoteCommand().parseAsync(['revoke', 'ops'], { from: 'user' }));
       expect(revoked.join('\n')).toContain('stopped 1 run');
       await exited;
+    } finally {
+      run.kill();
+    }
+  });
+
+  it('revoke does not signal a run whose slot record has no start identity', async () => {
+    const run = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' });
+    const pid = run.pid as number;
+    try {
+      writeSlot('ops', 0, { pid, id: 'older-writer', started: new Date().toISOString(), workspace: ws });
+      const revoked = await captureLog(() => remoteCommand().parseAsync(['revoke', 'ops'], { from: 'user' }));
+      expect(revoked.join('\n')).toContain('stopped 0 runs');
+      expect(processAlive(pid)).toBe(true);
     } finally {
       run.kill();
     }

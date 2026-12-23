@@ -3,11 +3,11 @@
 // the permission ceiling and the run slots of each grant. scripts/remote-serve.mjs and `omc remote` both use it.
 // The files live in the OMC config root, the same root as getGlobalOmcConfigRoot() in src/utils/paths.ts.
 
-import { execFileSync } from 'child_process';
 import { randomUUID } from 'crypto';
 import { closeSync, linkSync, mkdirSync, openSync, readdirSync, readFileSync, realpathSync, statSync, unlinkSync, writeFileSync } from 'fs';
 import { homedir } from 'os';
 import { isAbsolute, join, relative, sep } from 'path';
+import { processStartIdentity } from './state-lock.mjs';
 
 /** Run slots per grant. A run holds one slot until it settles. */
 export const REMOTE_SLOT_LIMIT = 16;
@@ -114,29 +114,23 @@ export function pidAlive(pid) {
   }
 }
 
-/** The start time of a process, so a pid that was reused by another process is not taken for the runner. Null when unknown. */
+/**
+ * The start identity of a process, so a pid that was reused by another process is not taken for the runner: the identity of
+ * processStartIdentity (state-lock.mjs) on every platform. Null when it cannot be read.
+ */
 export function processStart(pid) {
-  if (process.platform === 'win32') return null;
-  if (process.platform === 'linux') {
-    try {
-      const stat = readFileSync(`/proc/${pid}/stat`, 'utf8');
-      // Field 22 is the start time; the fields after the command name start at its closing parenthesis.
-      return stat.slice(stat.lastIndexOf(')') + 2).split(' ')[19] ?? null;
-    } catch {
-      return null;
-    }
-  }
-  try {
-    return execFileSync('ps', ['-o', 'lstart=', '-p', String(pid)], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim() || null;
-  } catch {
-    return null;
-  }
+  const identity = processStartIdentity(pid);
+  return identity === 'absent' ? null : identity;
 }
 
-/** Whether the run of a slot record is still alive: its pid runs, and it is still the process that wrote the record. */
+/**
+ * Whether the run of a slot record is still alive: its pid runs, and it is still the process that wrote the record. A record
+ * without a start identity (an older writer, or a writer that could not read one) is not trusted: its pid may belong to another
+ * process now, so the slot counts as free and the pid is never signalled.
+ */
 function runnerAlive(record) {
   if (!pidAlive(record.pid)) return false;
-  if (record.pidStart === undefined || record.pidStart === null) return true;
+  if (typeof record.pidStart !== 'string' || record.pidStart === '') return false;
   return processStart(record.pid) === record.pidStart;
 }
 
