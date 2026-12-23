@@ -25,8 +25,12 @@ const UNREADABLE = 'a command the guard cannot read';
 let root = '';
 let base = '';
 let stateDir = '';
+let savedProjectDir: string | undefined;
 
 beforeEach(() => {
+  // freezeVerdict resolves the project root from CLAUDE_PROJECT_DIR before the cwd, so a value inherited from the shell would change the expected root.
+  savedProjectDir = process.env.CLAUDE_PROJECT_DIR;
+  delete process.env.CLAUDE_PROJECT_DIR;
   root = mkdtempSync(join(tmpdir(), 'session-guard-lib-'));
   base = realpathSync(root);
   stateDir = join(base, 'state');
@@ -35,6 +39,8 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  if (savedProjectDir === undefined) delete process.env.CLAUDE_PROJECT_DIR;
+  else process.env.CLAUDE_PROJECT_DIR = savedProjectDir;
   rmSync(root, { recursive: true, force: true });
 });
 
