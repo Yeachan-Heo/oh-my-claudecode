@@ -186,7 +186,9 @@ describe('windowsChildrenOf', () => {
 
 describe('readWindowsChildrenSync', () => {
   it('lists the trusted children of a listed parent, and is null when the table is unreadable', () => {
-    expect(readWindowsChildrenSync(4242, vi.fn(() => TABLE_TEXT))).toMatchObject([{ pid: 4243, startTicks: '1795000000456' }]);
+    // No row names 4242 as parent without a start time: that is the null case below, not a list.
+    const trusted = '4242|100|1795000000123|pwsh.exe|pwsh\n4243|4242|1795000000456|claude.exe|claude --resume\n5000|1|1795000000999|explorer.exe|explorer\n';
+    expect(readWindowsChildrenSync(4242, vi.fn(() => trusted))).toMatchObject([{ pid: 4243, startTicks: '1795000000456' }]);
     expect(readWindowsChildrenSync(4242, vi.fn(() => { throw new Error('boom'); }))).toBeNull();
   });
 
