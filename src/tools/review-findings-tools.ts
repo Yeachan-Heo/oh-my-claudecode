@@ -8,7 +8,7 @@
  * qwen-code (Apache-2.0).
  */
 
-import { readFileSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { z } from 'zod';
 import { atomicWriteJsonSync } from '../lib/atomic-write.js';
@@ -153,12 +153,13 @@ export function compressSummary(summary: string, max = SHORT_SUMMARY_MAX): strin
   return `${cut.trimEnd()}…`;
 }
 
-// Tab and line feed are part of prose fields; every other control character is refused.
+const CONTROL_CHARACTER = /\p{Cc}/u;
+
+// Tab and line feed are part of prose fields; every other control character (C0, DEL and C1) is refused.
 function hasControlCharacter(text: string, lineBreaksAllowed: boolean): boolean {
-  for (let i = 0; i < text.length; i++) {
-    const code = text.charCodeAt(i);
-    if (lineBreaksAllowed && (code === 0x09 || code === 0x0a)) continue;
-    if (code < 0x20 || code === 0x7f) return true;
+  for (const character of text) {
+    if (lineBreaksAllowed && (character === '\t' || character === '\n')) continue;
+    if (CONTROL_CHARACTER.test(character)) return true;
   }
   return false;
 }
@@ -279,6 +280,15 @@ async function reportFindingsHandler(args: unknown): Promise<ToolReply> {
   const problem = checkFindings(parsed.data.findings);
   if (problem !== undefined) return fail(problem);
 
+  const file = reviewFilePath(reviewId);
+  // The report path that `omc review save-artifact` attached belongs to the review, not to one list of findings: it carries over.
+  // A damaged file is reported and left as it is, so the path is not lost by an overwrite.
+  let reportPath: string | undefined;
+  try {
+    reportPath = existsSync(file) ? readStoredReview(file).reportPath : undefined;
+  } catch (error) {
+    return fail(`${error instanceof Error ? error.message : String(error)}. The findings were not saved: fix or remove the file and call again.`);
+  }
   const findings = sortFindings(parsed.data.findings.map(storeFinding));
   const review: StoredReview = {
     schemaVersion: REVIEW_SCHEMA_VERSION,
@@ -287,9 +297,10 @@ async function reportFindingsHandler(args: unknown): Promise<ToolReply> {
     updatedAt: new Date().toISOString(),
     verdict: reviewVerdict(findings),
     openQuestions: openQuestionsOf(findings),
+    ...(reportPath !== undefined ? { reportPath } : {}),
     findings,
   };
-  atomicWriteJsonSync(reviewFilePath(reviewId), review);
+  atomicWriteJsonSync(file, review);
   const saved = `Saved ${review.findings.length} finding(s) for review ${reviewId}: verdict ${review.verdict}. Nothing else changed.`;
   // /clear does not change the id the server started in: without `session` the findings may land on an old review's file.
   return ok(explicitSession ? saved : `${saved} The id is the session the server started in: after /clear, pass session with the current session id to save under it.`);

@@ -32,7 +32,10 @@ if (command === 'capabilities') {
     process.exitCode = 2;
   } else {
     const text = readFileSync(file, 'utf8');
-    console.log(`occurrences: ${text.split(value).length - 1}`);
+    // The transcript holds its text as JSON lines, where a quote or a backslash in the value is escaped: both forms count.
+    const forms = new Set([value, JSON.stringify(value).slice(1, -1)]);
+    const occurrences = [...forms].reduce((sum, form) => sum + (text.split(form).length - 1), 0);
+    console.log(`occurrences: ${occurrences}`);
   }
 } else {
   console.error('usage: secret-probe.mjs capabilities | transcript <file.jsonl> <probe value>');

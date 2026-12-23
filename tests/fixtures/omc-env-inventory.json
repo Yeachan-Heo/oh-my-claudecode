@@ -290,6 +290,10 @@
       "class": "public"
     },
     {
+      "name": "OMC_FLEET_AUTO_RELEASE_DAYS",
+      "class": "public"
+    },
+    {
       "name": "OMC_FLEET_GH_PID_FILE",
       "class": "internal"
     },
@@ -928,6 +932,26 @@
     {
       "name": "OMC_SECURITY",
       "class": "internal"
+    },
+    {
+      "name": "OMC_SEMANTIC_API_KEY",
+      "class": "public"
+    },
+    {
+      "name": "OMC_SEMANTIC_BASE_URL",
+      "class": "public"
+    },
+    {
+      "name": "OMC_SEMANTIC_INDEX",
+      "class": "public"
+    },
+    {
+      "name": "OMC_SEMANTIC_MODEL",
+      "class": "public"
+    },
+    {
+      "name": "OMC_SEMANTIC_PROVIDER",
+      "class": "public"
     },
     {
       "name": "OMC_SESSIONEND_CLEANUP_BUDGET_MS",
