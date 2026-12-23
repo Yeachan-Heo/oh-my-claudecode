@@ -84,6 +84,11 @@ const MASK_PASSES = 8;
 
 /** A letter on each side of an apostrophe, as in `Here's` or `don't`: such an apostrophe is not a quote. */
 const isLetter = (char: string | undefined): boolean => char !== undefined && /\p{L}/u.test(char);
+/** A string prefix on its own before a quote, as in `b'abc'` or `Rb"..."`: the quote after it opens a string literal. */
+const STRING_PREFIX_BEFORE = /(?<![\p{L}\p{N}_])(?:rb|br|fr|rf|[bfru])$/iu;
+/** Whether the quote at `at` is an apostrophe: a letter on each side of it, and no string prefix in front of it. */
+const isApostrophe = (text: string, at: number): boolean =>
+  isLetter(text[at - 1]) && isLetter(text[at + 1]) && !STRING_PREFIX_BEFORE.test(text.slice(Math.max(0, at - 3), at));
 
 /**
  * Masks each quoted value after a secret label or flag, up to its closing quote, or to the end of the text when the quote does not
@@ -91,7 +96,7 @@ const isLetter = (char: string | undefined): boolean => char !== undefined && /\
  */
 function maskQuotedSecrets(text: string): string {
   const spans: Array<[number, number]> = [];
-  // The quotes before `read` on its line, by kind, not escaped and not apostrophes between letters. The matches do not overlap, so
+  // The quotes before `read` on its line, by kind, not escaped and not apostrophes between letters (a quote after a string prefix is one). The matches do not overlap, so
   // the text is read once, forwards, and a value opens when an even number of its kind stands before it on its line.
   let doubles = 0;
   let singles = 0;
@@ -106,7 +111,7 @@ function maskQuotedSecrets(text: string): string {
         singles = 0;
       } else if (char === '"' && text[read - 1] !== '\\') {
         doubles++;
-      } else if (char === "'" && text[read - 1] !== '\\' && !(isLetter(text[read - 1]) && isLetter(text[read + 1]))) {
+      } else if (char === "'" && text[read - 1] !== '\\' && !isApostrophe(text, read)) {
         singles++;
       }
     }
