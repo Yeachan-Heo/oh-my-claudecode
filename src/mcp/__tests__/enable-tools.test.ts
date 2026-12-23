@@ -105,6 +105,8 @@ const BUDGET_BYTES: Record<string, number> = {
   // tools are read at start-up and are not part of the fixed budget.
   custom: 450,
   document: 550,
+  review: 3000,
+  secrets: 1100,
 };
 
 let savedHome: string | undefined;
@@ -193,9 +195,7 @@ describe('OMC_ENABLE_TOOLS budget', () => {
   // Groups whose tools are not in this tree yet. Their budget rows are checked only for being empty, so a tool that lands in one
   // of them fails here until the group leaves this list. Every other group must list at least one tool, so a row that stops
   // registering its tools, or a tool that loses its category, fails the budget test rather than passing on zero bytes.
-  const GROUPS_WITHOUT_TOOLS = [
-    'image',
-  ];
+  const GROUPS_WITHOUT_TOOLS: string[] = [];
   const toolsOfGroup = (group: string) =>
     buildAllTools(ALL_GATES).filter((tool) => tool.category === group);
 
@@ -232,7 +232,7 @@ describe('OMC_ENABLE_TOOLS budget', () => {
 
   it('names every group that this tree registers behind a gate or by plain enablement, under every gate on', () => {
     expect(optInInstructions(buildAllTools(ALL_GATES))).toBe(
-      'Opt-in tool groups on: sqlite, mermaid, archive, conflict, github, telegram, codegraph, hindsight, research, ssh, remote, path, geoip, memory-directives, patch, encoding, acp, binary, sandbox, effect, artifact, custom, document',
+      'Opt-in tool groups on: sqlite, mermaid, archive, conflict, github, telegram, codegraph, hindsight, research, ssh, remote, image, path, geoip, memory-directives, patch, encoding, acp, binary, sandbox, effect, artifact, custom, document, review, secrets',
     );
   });
 
