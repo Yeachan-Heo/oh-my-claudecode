@@ -10,7 +10,8 @@
 
 const { spawn, spawnSync } = require('child_process');
 const { PassThrough, Writable } = require('stream');
-const { existsSync, readFileSync, realpathSync, writeSync } = require('fs');
+const { existsSync, lstatSync, readFileSync, realpathSync, writeSync } = require('fs');
+const { createHash } = require('crypto');
 const path = require('path');
 const { join, basename, dirname } = path;
 const { pathToFileURL } = require('url');
@@ -1142,16 +1143,68 @@ function startHookTiming(targetPath, args) {
 // Returns null when the hook runs. A tampered hook gives one of two outcomes: under warn a
 // stderr line and the hook still runs; under enforce a PreToolUse hook is refused with a permission decision, and any other hook is
 // skipped with a systemMessage. A failed check runs the hook (fail-open).
-function hookIntegrityOutcome(entryPath) {
-  const mode = String(process.env.OMC_HOOK_INTEGRITY ?? '').trim();
-  if (mode !== 'warn' && mode !== 'enforce') return null;
-  const pluginRoot = dirname(dirname(entryPath));
+// The checker (scripts/lib/hook-integrity.mjs) is loaded by the gate from the tree it checks, so run.cjs compares it with the baseline first.
+// A symbolic link or a changed checker gives the file's relative path (Tampered); a missing baseline entry gives no verdict (NoBaseline).
+const CHECKER_REL = 'scripts/lib/hook-integrity.mjs';
+
+function checkerTampered(pluginRoot) {
+  const checker = join(__dirname, 'lib', 'hook-integrity.mjs');
+  let stat;
+  try { stat = lstatSync(checker); } catch { return null; }
+  if (stat.isSymbolicLink()) return CHECKER_REL;
+  try {
+    // The state root comes from state-root.mjs in a child of its own: resolveOmcStateRoot is async, and the checker is not loaded here.
+    const probe = spawnSync(process.execPath, ['-e', 'import(require("url").pathToFileURL(process.argv[1]).href).then((m) => m.resolveOmcStateRoot(process.argv[2])).then((root) => process.stdout.write(root))', join(__dirname, 'lib', 'state-root.mjs'), pluginRoot], {
+      encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 2000, windowsHide: true,
+    });
+    if (probe.status !== 0 || !probe.stdout) return null;
+    // The record and the version rule mirror baselinePath and loadPattern of scripts/lib/hook-integrity.mjs.
+    const key = createHash('sha256').update(realpathSync(pluginRoot)).digest('hex').slice(0, 16);
+    const record = JSON.parse(readFileSync(join(probe.stdout, 'hook-integrity', `${key}.json`), 'utf8'));
+    const manifest = JSON.parse(readFileSync(join(pluginRoot, '.claude-plugin', 'plugin.json'), 'utf8'));
+    const version = typeof manifest?.version === 'string' ? manifest.version : '';
+    if (version && record?.version !== version) return null;
+    const expected = record?.files?.[CHECKER_REL];
+    if (typeof expected !== 'string') return null;
+    return createHash('sha256').update(readFileSync(checker)).digest('hex') === expected ? null : CHECKER_REL;
+  } catch {
+    return null;
+  }
+}
+
+// The event of the hook in hooks.json that runs entryPath, or null (the listing hook-integrity.mjs reads).
+function hookEventOf(pluginRoot, entryPath) {
+  const rel = path.relative(pluginRoot, entryPath).split(path.sep).join('/');
+  let hooks;
+  try { hooks = JSON.parse(readFileSync(join(pluginRoot, 'hooks', 'hooks.json'), 'utf8')); } catch { return null; }
+  for (const [event, groups] of Object.entries(hooks?.hooks ?? {})) {
+    for (const group of Array.isArray(groups) ? groups : []) {
+      for (const hook of Array.isArray(group?.hooks) ? group.hooks : []) {
+        for (const arg of Array.isArray(hook?.args) ? hook.args : []) {
+          if (String(arg).endsWith(`/${rel}`)) return event;
+        }
+      }
+    }
+  }
+  return null;
+}
+
+function gateVerdict(pluginRoot, entryPath) {
   const gate = spawnSync(process.execPath, [join(__dirname, 'lib', 'hook-integrity.mjs'), '--gate', pluginRoot, entryPath], {
     encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 2000, windowsHide: true,
   });
   if (gate.status !== 0) return null;
-  let verdict;
-  try { verdict = JSON.parse(gate.stdout); } catch { return null; }
+  try { return JSON.parse(gate.stdout); } catch { return null; }
+}
+
+function hookIntegrityOutcome(entryPath) {
+  const mode = String(process.env.OMC_HOOK_INTEGRITY ?? '').trim();
+  if (mode !== 'warn' && mode !== 'enforce') return null;
+  const pluginRoot = dirname(dirname(entryPath));
+  const tampered = checkerTampered(pluginRoot);
+  const verdict = tampered
+    ? { state: 'Tampered', tampered, event: hookEventOf(pluginRoot, entryPath) }
+    : gateVerdict(pluginRoot, entryPath);
   if (verdict?.state !== 'Tampered') return null;
   const name = basename(entryPath);
   if (mode === 'warn') return { stderr: `[run.cjs] hook ${name} differs from its baseline (hook-integrity): ${verdict.tampered}\n` };

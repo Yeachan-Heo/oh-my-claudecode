@@ -51,13 +51,24 @@ function pluginRoot(options: HookIntegrityOptions): string | null {
 
 const NO_PLUGIN_ROOT = 'omc hook-integrity: no plugin root found (pass --root or set CLAUDE_PLUGIN_ROOT)';
 
-/** Runs `omc hook-integrity verify`. Returns 1 when a script is tampered, when nothing is listed, or when no root is found. */
-export async function hookIntegrityVerifyCommand(options: HookIntegrityOptions = {}): Promise<number> {
+/** The plugin root, or null after a message: no root is found, or the root is not an existing path (--root or CLAUDE_PLUGIN_ROOT). */
+function existingPluginRoot(options: HookIntegrityOptions): string | null {
   const root = pluginRoot(options);
   if (root === null) {
     console.error(NO_PLUGIN_ROOT);
-    return 1;
+    return null;
   }
+  if (!existsSync(root)) {
+    console.error(`omc hook-integrity: plugin root does not exist: ${root}`);
+    return null;
+  }
+  return root;
+}
+
+/** Runs `omc hook-integrity verify`. Returns 1 when a script is tampered, when nothing is listed, or when no root is found. */
+export async function hookIntegrityVerifyCommand(options: HookIntegrityOptions = {}): Promise<number> {
+  const root = existingPluginRoot(options);
+  if (root === null) return 1;
   const stateRoot = await resolveOmcStateRoot(root);
   const entries = verifyHookIntegrity(root, stateRoot);
   if (options.json) {
@@ -80,11 +91,8 @@ export async function hookIntegrityVerifyCommand(options: HookIntegrityOptions =
  * directory without hooks.json (a standalone install) has no baseline whose file list it could keep, or when no root is found.
  */
 export async function hookIntegrityStoreCommand(options: HookIntegrityOptions = {}): Promise<number> {
-  const root = pluginRoot(options);
-  if (root === null) {
-    console.error(NO_PLUGIN_ROOT);
-    return 1;
-  }
+  const root = existingPluginRoot(options);
+  if (root === null) return 1;
   const stateRoot = await resolveOmcStateRoot(root);
   // Without hooks.json the files come from the baseline being replaced; an empty list would store a baseline that checks nothing.
   const kept = existsSync(join(root, 'hooks', 'hooks.json'))

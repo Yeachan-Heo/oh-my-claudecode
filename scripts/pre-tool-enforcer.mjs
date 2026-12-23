@@ -52,8 +52,8 @@ import { openContentRules, preToolContentDecision } from './lib/content-rules.mj
 import { generatedFileMarker } from './lib/generated-file-guard.mjs';
 import { isAskContractOn, readDeepInterviewState, validateAsk } from './lib/ask-contract.mjs';
 import { hookIntegrityMode } from './lib/hook-integrity.mjs';
-import { bashWriteTargets, anyPathJudge } from './lib/bash-write-targets.mjs';
-import { tokenizeBash } from './lib/shell-parse.mjs';
+import { bashWriteTargets, anyPathJudge, subLists } from './lib/bash-write-targets.mjs';
+import { ansiValue, tokenizeBash } from './lib/shell-parse.mjs';
 import { rewriteBashCommand as rtkRewriteBashCommand } from './lib/rtk-rewrite.mjs';
 import { absoluteWriteTargets, bashWriteRels, isGuardedSource, isGuardedWrite, isTddSkill, isTddWriteCall, isTestCommand, readTddRules, readTddState, recordTddFields, tddProjectRoot, tddStateTarget, tddWriteTargets, TDD_STATE_FILE, TDD_STATE_NAME, tddGuardMode, tddModelOn, tddStateOn, tddWriteRefusal } from './lib/tdd-guard.mjs';
 import { hasPlanId, ultragoalPlanDir, ultragoalPlanTerminal } from './lib/ultragoal-plan.mjs';
@@ -3496,6 +3496,7 @@ function planWriteTargets(data) {
 // (a variable leaves a NUL in it, a relative path after a cd it cannot follow stays relative), and the guard reads it as unread.
 const integrityJudge = {
   ...anyPathJudge,
+  keep: () => true, // a mode, owner, ACL or time change of the baseline or of its parents is refused too (as in hardeningJudge of the TDD guard)
   locate(raw, follow, resolve, cwd) {
     const path = raw === '~' || raw.startsWith('~/') ? homedir() + raw.slice(1) : raw;
     return anyPathJudge.locate(path, follow, resolve, cwd) ?? (path === '' ? null : path);
@@ -3521,6 +3522,43 @@ function overlapsBaseline(path, baselineDir) {
   return path.split(sep).filter(Boolean).slice(0, want.length).every((segment, i) => segmentMatches(segment, want[i]));
 }
 
+// The text of a Bash word as the shell reads it: quotes and escapes removed. An expansion, or an ANSI-C text that does not decode, is a NUL,
+// so it never reads as a part of the command name.
+function bashWordText(parts) {
+  return parts.map((p) => {
+    if (p.kind === 'lit') return p.text.replace(/\\\n/g, '').replace(/\\(.)/gs, '$1');
+    if (p.kind === 'single') return p.text;
+    if (p.kind === 'ansi') return (p.closed ? ansiValue(p.text) : null) ?? '\u0000';
+    if (p.kind === 'double') return p.parts.map((q) => (q.kind === 'lit' ? q.text.replace(/\\(?:\n|([$`"\\]))/g, '$1') : '\u0000')).join('');
+    return '\u0000';
+  }).join('');
+}
+
+const STORE_MAX_DEPTH = 8;
+
+// True when a Bash text runs `omc hook-integrity store`. The words are read as the shell reads them, so st"ore" and sto\re are the store; a
+// word that holds the name, or a here-document, is read as a command of its own (bash -c, eval, a substitution). The words are joined by spaces,
+// so the name is found across the words of one command and an expansion right after it counts as store.
+function runsBaselineStore(src, depth = 0) {
+  if (depth > STORE_MAX_DEPTH) return /hook-integrity\s+store/.test(src);
+  const { tokens, heredocs, errors } = tokenizeBash(src);
+  if (errors.length) return src.includes('hook-integrity');
+  const words = [];
+  const texts = heredocs.map((h) => h.body ?? '');
+  const collect = (list) => {
+    for (const token of list) {
+      if (token.type !== 'word') continue;
+      const text = bashWordText(token.parts);
+      words.push(text);
+      if (text.includes('hook-integrity') && text !== src) texts.push(text);
+      for (const inner of subLists(token.parts)) collect(inner);
+    }
+  };
+  collect(tokens);
+  if (/(?:^|\s)hook-integrity\s+(?:store|\u0000)(?=\s|$)/.test(words.join(' '))) return true;
+  return texts.some((text) => text !== src && runsBaselineStore(text, depth + 1));
+}
+
 // Hook integrity (OMC_HOOK_INTEGRITY=warn|enforce): the baseline directory <state root of the plugin>/hook-integrity is written by the hooks
 // and by omc hook-integrity only. A write tool call, or a Bash command, that writes into that directory, into one of its parents (rm -rf
 // of the state root) or by a wildcard that matches one of them is refused. So is a Bash command with a target the scanner cannot place
@@ -3539,7 +3577,7 @@ async function evaluateHookIntegrityGuard(toolName, data, directory) {
     const unreadNamed = scanned.some((target) => target.unread || !isAbsolute(target.path) || target.path.includes('\u0000'))
       && /hook-integrity|\.omc/.test(command);
     // `omc hook-integrity store` replaces the baseline from the current files, so a Bash command that runs it is refused too.
-    const storesBaseline = typeof command === 'string' && /\bhook-integrity\s+store\b/.test(command);
+    const storesBaseline = typeof command === 'string' && runsBaselineStore(command);
     if (!inside && !unreadNamed && !storesBaseline) return null;
     return {
       hookSpecificOutput: {
