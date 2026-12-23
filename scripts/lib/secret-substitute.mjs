@@ -10,6 +10,7 @@ import { realpathSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { resolve, sep } from 'node:path';
 import { issueNonce, loadEntries, secretsDir } from './secret-store.mjs';
+import { patchTargetsOf, patchWriterRoot } from './patch-targets.mjs';
 
 const MARKER = /\{\{omc-secret:([A-Z][A-Z0-9_]{1,63})\}\}/g;
 const MARKER_START = /\{\{omc-secret:/;
@@ -28,6 +29,11 @@ const STORE_NAMED_IN_SHELL = /\.omc\/secrets\b|OMC_HOME\}?\/secrets\b|secrets\/(
 const SHELL_TOOLS = new Set(['Bash', 'PowerShell', 'Monitor']);
 const STORE_TOOLS = new Set(['Read', 'Edit', 'Write', 'MultiEdit', 'NotebookEdit']);
 const SEARCH_TOOLS = new Set(['Grep', 'Glob']);
+// The MCP tools (any server prefix) that open the file at their `path`; the patch tool, whose files are named in the patch text; and the
+// tools that take a folder: artifact_publish publishes the folder at `dir`, repo_map reads the folder at `path`.
+const FILE_TOOLS = /(^|__)(text_read|text_edit|archive_read|sqlite_read|binary_open|telegram_send_file)$/;
+const PATCH_TOOLS = /(^|__)apply_patch$/;
+const FOLDER_TOOLS = /(^|__)(artifact_publish|repo_map)$/;
 const STORE_DENIED = '[SECRETS] the secret store is not read or changed by the agent: it holds every stored value. Use secret_list for the names, or ask the person to set a value.';
 const HEREDOC_START = /<<(-?)[ \t]*(?:'([^'\n]+)'|"([^"\n]+)"|\\?([^\s;&|<>()'"`]+))/y;
 // Why a marker in this context is not replaced, by the context of shellContexts.
@@ -229,6 +235,15 @@ export function rewriteSecretCommand(command, { dir = secretsDir(), now = Date.n
   return { command: `omc secret proxy --names ${protectedNames.join(',')} -- bash -c ${shellQuote(replaced)}` };
 }
 
+// The command a protected marker's wrapper runs: `omc secret proxy --names NAMES -- bash -c '<command>'`, the command quoted as
+// rewriteSecretCommand quotes it (each quote written as '\''). Returns that command, or the text unchanged when it is no such wrapper.
+const PROXY_WRAPPER = new RegExp(String.raw`^\s*(?:${OMC_BINARY})\s+secret\s+proxy\s+--names\s+\S+\s+--\s+bash\s+-c\s+'((?:[^']|'\\'')*)'\s*$`, 'i');
+
+export function unwrapSecretProxy(command) {
+  const match = PROXY_WRAPPER.exec(command);
+  return match ? match[1].replace(/'\\''/g, "'") : command;
+}
+
 // The words a shell runs, for the check of a model command, in three forms: the quotes and apostrophes are removed, or the quotes,
 // apostrophes and backticks are removed, so "omc" and a backtick inside a word read as the bare command; or the line continuations
 // are joined and the backslash escapes resolved (o\mc and omc s\ecret read as omc and secret), with the quotes, apostrophes and
@@ -264,7 +279,8 @@ const separators = (text) => text.replace(/[\\/]+/g, '/');
 /**
  * The refusal for a call that reads, searches or changes the secret store, or for a shell command (Bash, PowerShell or Monitor)
  * that names it, or null. The store holds every value in plain text, so the agent's file tools may not reach it (a Grep whose
- * search root contains it is refused too). The shell check reads the text of the command: it is a guard, not a sandbox.
+ * search root contains it is refused too; so are the MCP tools that open a file or folder, and the files of a patch). The shell check
+ * reads the text of the command: it is a guard, not a sandbox.
  */
 export function secretStoreDenial(toolName, toolInput, { dir = secretsDir(), cwd = process.cwd() } = {}) {
   const input = toolInput && typeof toolInput === 'object' ? toolInput : {};
@@ -273,12 +289,32 @@ export function secretStoreDenial(toolName, toolInput, { dir = secretsDir(), cwd
     const storeDir = separators(resolve(dir));
     return STORE_NAMED_IN_SHELL.test(command) || command.toLowerCase().includes(storeDir.toLowerCase()) ? STORE_DENIED : null;
   }
-  if (!STORE_TOOLS.has(toolName) && !SEARCH_TOOLS.has(toolName)) return null;
   const root = canonical(dir, cwd);
   if (STORE_TOOLS.has(toolName)) {
     const file = input.file_path ?? input.notebook_path ?? input.path;
     return typeof file === 'string' && within(canonical(file, cwd), root) ? STORE_DENIED : null;
   }
-  const scope = canonical(typeof input.path === 'string' ? input.path : cwd, cwd);
-  return within(root, scope) || within(scope, root) ? STORE_DENIED : null;
+  if (SEARCH_TOOLS.has(toolName)) {
+    const scope = canonical(typeof input.path === 'string' ? input.path : cwd, cwd);
+    return within(root, scope) || within(scope, root) ? STORE_DENIED : null;
+  }
+  return mcpStoreDenial(toolName, input, root, cwd);
+}
+
+// The store as the MCP tools reach it, from the paths each names. Relative paths resolve from the session directory and from the
+// writer's root (patchWriterRoot), the two places a tool may resolve them, so a path that lands in the store from either is refused.
+function mcpStoreDenial(toolName, input, root, cwd) {
+  if (!PATCH_TOOLS.test(toolName) && !FILE_TOOLS.test(toolName) && !FOLDER_TOOLS.test(toolName)) return null;
+  const bases = [cwd, patchWriterRoot(cwd)];
+  if (PATCH_TOOLS.test(toolName)) {
+    return patchTargetsOf(input).some((target) => bases.some((base) => within(canonical(target, base), root))) ? STORE_DENIED : null;
+  }
+  if (FILE_TOOLS.test(toolName)) {
+    return typeof input.path === 'string' && bases.some((base) => within(canonical(input.path, base), root)) ? STORE_DENIED : null;
+  }
+  const folder = input.dir ?? input.path;
+  return typeof folder === 'string' && bases.some((base) => {
+    const scope = canonical(folder, base);
+    return within(root, scope) || within(scope, root);
+  }) ? STORE_DENIED : null;
 }

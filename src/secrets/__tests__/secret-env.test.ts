@@ -1,10 +1,11 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { spawnSync } from 'node:child_process';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import * as store from '../../../scripts/lib/secret-store.mjs';
-import { denyModelSecretGet, rewriteSecretCommand } from '../../../scripts/lib/secret-substitute.mjs';
+import { denyModelSecretGet, rewriteSecretCommand, secretStoreDenial, unwrapSecretProxy } from '../../../scripts/lib/secret-substitute.mjs';
+import { isTestCommand } from '../../../scripts/lib/tdd-guard.mjs';
 import { secretCommand } from '../../cli/commands/secret.js';
 
 const VALUE = 'sk-env-value-5150';
@@ -34,6 +35,81 @@ afterEach(() => {
   }
   process.exitCode = undefined;
   rmSync(home, { recursive: true, force: true });
+});
+
+describe('the store is out of reach of the MCP file, patch and folder tools', () => {
+  const FILE_TOOL_NAMES = ['text_read', 'text_edit', 'archive_read', 'sqlite_read', 'binary_open', 'telegram_send_file', 'mcp__t__text_read', 'mcp__plugin_oh-my-claudecode_t__text_edit'];
+  let project: string;
+  let storeFile: string;
+
+  beforeEach(() => {
+    project = join(home, 'project');
+    mkdirSync(project);
+    writeFileSync(join(project, 'notes.txt'), 'plain text\n');
+    storeFile = join(dir, 'store.json');
+  });
+
+  const denial = (tool: string, input: unknown) => secretStoreDenial(tool, input, { dir, cwd: project });
+
+  it.each(FILE_TOOL_NAMES)('refuses %s on the store file, by absolute and by relative path', (tool) => {
+    expect(denial(tool, { path: storeFile })).not.toBeNull();
+    expect(denial(tool, { path: '../omc/secrets/store.json' })).not.toBeNull();
+  });
+
+  it.each(FILE_TOOL_NAMES)('allows %s on an ordinary file of the project', (tool) => {
+    expect(denial(tool, { path: 'notes.txt' })).toBeNull();
+    expect(denial(tool, { path: join(project, 'notes.txt') })).toBeNull();
+  });
+
+  it.skipIf(process.platform === 'win32')('refuses a link in the project that points to the store file', () => {
+    symlinkSync(storeFile, join(project, 'link.json'));
+    expect(denial('text_read', { path: 'link.json' })).not.toBeNull();
+  });
+
+  it.each(['apply_patch', 'mcp__t__apply_patch', 'mcp__plugin_oh-my-claudecode_t__apply_patch'])('refuses %s when one of its files is the store file', (tool) => {
+    const patch = (...lines: string[]) => ({ input: ['*** Begin Patch', ...lines, '*** End Patch'].join('\n') });
+    expect(denial(tool, patch('*** Update File: ../omc/secrets/store.json', '@@', '-x', '+y'))).not.toBeNull();
+    expect(denial(tool, patch(`*** Delete File: ${storeFile}`))).not.toBeNull();
+    expect(denial(tool, patch('*** Update File: notes.txt', `*** Move to: ${storeFile}`, '@@', '-x', '+y'))).not.toBeNull();
+    expect(denial(tool, patch('*** Add File: notes.txt', '+ok'))).toBeNull();
+  });
+
+  it('refuses a folder that holds the store file or lies in the store folder', () => {
+    expect(denial('artifact_publish', { dir: home, provider: 's3' })).not.toBeNull();
+    expect(denial('artifact_publish', { dir, provider: 's3' })).not.toBeNull();
+    expect(denial('repo_map', { path: home })).not.toBeNull();
+    expect(denial('mcp__t__repo_map', { path: dir })).not.toBeNull();
+  });
+
+  it('allows a folder that neither holds the store file nor lies in the store folder', () => {
+    expect(denial('artifact_publish', { dir: project, provider: 's3' })).toBeNull();
+    expect(denial('repo_map', { path: project })).toBeNull();
+  });
+});
+
+describe('a protected secret command is judged as the command it runs', () => {
+  it('unwraps the proxy wrapper to the command inside it, with the quote escape undone', () => {
+    const wrapped = "omc secret proxy --names TOKEN -- bash -c 'npx vitest run -t \"it'\\''s\"'";
+    expect(unwrapSecretProxy(wrapped)).toBe('npx vitest run -t "it\'s"');
+  });
+
+  it('recognises the test run inside the wrapper, which the wrapper itself hides', () => {
+    const wrapped = "omc secret proxy --names TOKEN -- bash -c 'npm test'";
+    expect(isTestCommand(wrapped)).toBe(false);
+    expect(isTestCommand(unwrapSecretProxy(wrapped))).toBe(true);
+  });
+
+  it('leaves a command that is not a proxy wrapper as it is', () => {
+    expect(unwrapSecretProxy('npm test')).toBe('npm test');
+    expect(unwrapSecretProxy('omc secret proxy doctor')).toBe('omc secret proxy doctor');
+  });
+
+  it('unwraps the wrapper that rewriteSecretCommand writes for a protected marker', () => {
+    store.setSecret(dir, { name: 'TOKEN', kind: 'protected', value: 'tok-protected-5150', allowedHosts: ['api.test'] });
+    const rewritten = rewriteSecretCommand('npm test -- {{omc-secret:TOKEN}}', { dir });
+    expect(rewritten?.command).toMatch(/^omc secret proxy --names TOKEN -- bash -c /);
+    expect(unwrapSecretProxy(rewritten?.command ?? '')).toBe('npm test -- ${TOKEN}');
+  });
 });
 
 describe('env secrets in a Bash command', () => {
