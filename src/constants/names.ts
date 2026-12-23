@@ -49,10 +49,10 @@ export const TOOL_CATEGORIES = {
   SANDBOX: 'sandbox',
   EFFECT: 'effect',
   ARTIFACT: 'artifact',
-  REVIEW: 'review',
-  SECRETS: 'secrets',
   CUSTOM: 'custom',
   DOCUMENT: 'document',
+  REVIEW: 'review',
+  SECRETS: 'secrets',
 } as const;
 export type ToolCategory = typeof TOOL_CATEGORIES[keyof typeof TOOL_CATEGORIES];
 

@@ -51,9 +51,9 @@ const DISABLE_TOOLS_GROUP_MAP = {
   'sandbox': 'sandbox',
   'effect': 'effect',
   'artifact': 'artifact',
-  'secrets': 'secrets',
   'custom': 'custom',
   'document': 'document',
+  'secrets': 'secrets',
 };
 
 // Groups that are off until OMC_ENABLE_TOOLS names them.
@@ -81,10 +81,10 @@ const OPT_IN_GROUPS = [
   'sandbox',
   'effect',
   'artifact',
-  'review',
-  'secrets',
   'custom',
   'document',
+  'review',
+  'secrets',
 ];
 
 function parseGroupList(value) {

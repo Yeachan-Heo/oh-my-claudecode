@@ -20,6 +20,7 @@ import { encodeProjectPath } from './lib/encode-project-path.mjs';
 import { resolveOmcStateRoot, resolveSessionStatePathsForHook } from './lib/state-root.mjs';
 import { isTddWriteCall, isTestCommand, recordTddBackgroundTest, recordTddFields, tddBackgroundOutputPathOfLaunch, tddBackgroundTaskIdOfLaunch, tddFieldsOfBackgroundRead, tddFieldsOfBash, tddFieldsOfTaskOutput, tddFieldsOfWrite, tddStateOn, tddTaskOutputFailed, tddTaskOutputStatus, tddTaskOutputTaskId, tddTaskOutputTerminal, tddTestNotRun, TDD_STATE_FILE, TDD_STATE_NAME } from './lib/tdd-guard.mjs';
 import { readStdin } from './lib/stdin.mjs';
+import { unwrapSecretProxy } from './lib/secret-substitute.mjs';
 import { resolveContextPercent } from './lib/context-usage.mjs';
 import { BOUNDED_GIT_TIMEOUT_MS } from './lib/bounded-git-timeout.mjs';
 import { recordJevApplied, recordJevShadow, setJevHookContext, setJevSessionId } from './lib/jev-shadow.mjs';
@@ -31,9 +32,10 @@ import { loadContextText } from './lib/context-text-loader.mjs';
 import { offRecordMarkedSync } from './lib/off-record-gate.mjs';
 import { maskHighConfidenceSecrets } from './lib/jev-mask.mjs';
 import { NO_REPLACE, REDACT_BUDGET_MS, appendRedactRows, redactToolResponse, replacementValue, withheldToolResponse } from './lib/tool-output-redact.mjs';
+import { maskSecretLiterals } from './lib/secret-mask.mjs';
+import { loadSecretLiterals, maskedCallData, maskStoredSecretsIn, withheldCallData, withheldResponse } from './lib/secret-literals.mjs';
 import { computerUseEnabled } from './lib/computer-use.mjs';
 import { observeComputerResult } from './computer-observe.mjs';
-import { maskSecretLiterals } from './lib/secret-mask.mjs';
 import { appendToolResponseProbe } from './lib/tool-response-probe.mjs';
 import { blockedOutputHint } from './lib/page-recovery-hint.mjs';
 import { toolPruneMode, toolPruneProjectKey } from './lib/toolprune.mjs';
@@ -1404,14 +1406,14 @@ function listReplyOutput(text) {
 
 // The question of a foreground agent: the Agent result whose first text block starts with `NEED: ...`. A background
 // launch has no report yet; its question comes with the SubagentStop of the agent.
-function foregroundNeed(toolName, toolInput, rawResponse) {
+function foregroundNeed(toolName, toolInput, rawResponse, literals) {
   if (!isAgentDelegationTool(toolName) || isBackgroundToolInvocation(toolInput)) return null;
   if (!isRecord(rawResponse) || rawResponse.status === 'async_launched') return null;
   if (typeof rawResponse.agentId !== 'string' || rawResponse.agentId === '') return null;
   const block = Array.isArray(rawResponse.content)
     ? rawResponse.content.find((item) => isRecord(item) && item.type === 'text' && typeof item.text === 'string')
     : undefined;
-  const need = parseNeed(block?.text);
+  const need = parseNeed(block?.text, literals);
   return need ? { agentId: rawResponse.agentId, ...need } : null;
 }
 
@@ -1419,7 +1421,7 @@ function foregroundNeed(toolName, toolInput, rawResponse) {
 // also recorded when the agent stops; this result reports it unless a hand-over of the main conversation already did. The questions of background
 // agents that ended since the last PostToolUse of the main conversation are handed over here; a PostToolUse inside an
 // agent leaves them for the parent.
-async function subagentNeedMessage(toolName, toolInput, rawResponse, data, directory, maxChars = Infinity) {
+async function subagentNeedMessage(toolName, toolInput, rawResponse, data, directory, maxChars = Infinity, literals = []) {
   // Best-effort, like the other opt-in steps: a failure here (for example an unresolvable state root) must not drop the
   // rest of the hook's output, the masked tool output above all.
   try {
@@ -1444,9 +1446,9 @@ async function subagentNeedMessage(toolName, toolInput, rawResponse, data, direc
       used += cost;
       return true;
     };
-    const foreground = foregroundNeed(toolName, toolInput, rawResponse);
+    const foreground = foregroundNeed(toolName, toolInput, rawResponse, literals);
     if (!inSubagent && foreground) {
-      const reminder = needReminder(foreground);
+      const reminder = needReminder(foreground, literals);
       // Claim only what fits: an overflow question stays pending for a later PostToolUse instead of being lost.
       if (reminder.length <= maxChars && (!sessionDir || claimForegroundNeed(sessionDir, foreground.agentId))) {
         pushReminder(reminder);
@@ -1456,7 +1458,7 @@ async function subagentNeedMessage(toolName, toolInput, rawResponse, data, direc
       const remaining = maxChars === Infinity
         ? Infinity
         : Math.max(0, maxChars - used - (reminders.length > 0 ? 3 : 0));
-      for (const need of takeSubagentNeeds(sessionDir, remaining)) reminders.push(needReminder(need));
+      for (const need of takeSubagentNeeds(sessionDir, remaining, literals)) reminders.push(needReminder(need, literals));
     }
     return reminders.join(' | ');
   } catch {
@@ -1466,68 +1468,6 @@ async function subagentNeedMessage(toolName, toolInput, rawResponse, data, direc
 
 const REDACT_FAILED_NOTICE = '[REDACT] masking failed';
 const CUT_FAILED_NOTICE = '[OBSERVE] the element tree was not trimmed';
-
-// The replacement of a withheld tool result: every text field is emptied and the notice takes the place of stdout, so the result keeps
-// the shape the tool gave (a Bash result is an object of stdout, stderr and flags). A result that is not an object becomes the notice.
-function withheldResponse(response, notice) {
-  if (typeof response !== 'object' || response === null || Array.isArray(response)) return notice;
-  const replaced = {};
-  for (const [key, value] of Object.entries(response)) replaced[key] = typeof value === 'string' ? '' : value;
-  replaced.stdout = notice;
-  return replaced;
-}
-
-// The masking literals of the stored secrets (secret-mask.mjs) while the secrets group is on; none otherwise. A 1Password item keeps
-// no value in the store: when the command names it, its value is read again here, in memory only, and masked like an env value. Each
-// such read is audited. When a value the command used cannot be read, the output of that command is withheld whole: `withheld` is the
-// notice that replaces it, and it names the item or the store and the reason, never a value.
-// One budget for the 1Password reads of one command, well below the hook's limit. An item whose read starts after the budget is
-// spent is not read and counts as unread, so the output is withheld.
-const OP_MASK_READ_BUDGET_MS = 4_000;
-// The secret a command uses: the marker the model wrote, or the nonce read that the hook wrote in its place.
-const SECRET_NAMED_IN_COMMAND = /\{\{omc-secret:([A-Z][A-Z0-9_]{1,63})\}\}|\bomc secret get ([A-Z][A-Z0-9_]{1,63}) --nonce\b/g;
-
-async function loadSecretLiterals(toolInput) {
-  const none = { literals: [], withheld: '' };
-  if (!process.env.OMC_ENABLE_TOOLS) return none;
-  const command = typeof toolInput?.command === 'string' ? toolInput.command : '';
-  const named = [...new Set([...command.matchAll(SECRET_NAMED_IN_COMMAND)].map((match) => match[1] ?? match[2]))];
-  const withhold = (reason) => ({ literals: [], withheld: `[REDACT] the output is withheld: ${reason}` });
-  try {
-    const { isToolGroupEnabled } = await import('./lib/tool-groups.mjs');
-    if (!isToolGroupEnabled('secrets', process.env.OMC_ENABLE_TOOLS, process.env.OMC_DISABLE_TOOLS)) return none;
-    const store = await import('./lib/secret-store.mjs');
-    const { secretMaskLiterals } = await import('./lib/secret-mask.mjs');
-    const entries = store.loadEntries(store.secretsDir());
-    const items = entries.filter((entry) => entry.source === 'op' && entry.policy !== 'deny' && named.includes(entry.name));
-    if (items.length === 0) return { literals: secretMaskLiterals(entries), withheld: '' };
-    const { opRead } = await import('./lib/onepassword.mjs');
-    const { recordAudit } = await import('./lib/secret-audit.mjs');
-    const values = [];
-    const unread = [];
-    const deadline = Date.now() + OP_MASK_READ_BUDGET_MS;
-    for (const item of items) {
-      const left = deadline - Date.now();
-      if (left <= 0) {
-        unread.push(`${item.name} (skipped)`);
-        continue;
-      }
-      const read = opRead(item.ref, { deadlineMs: left });
-      try {
-        recordAudit(store.secretsDir(), { name: item.name, decision: read.ok ? 'read' : 'read-failed', reason: 'output masking' });
-      } catch {
-        // The value is only used for masking: a row that cannot be written does not stop the masking.
-      }
-      if (read.ok) values.push({ value: read.value });
-      else unread.push(`${item.name} (${read.status})`);
-    }
-    if (unread.length > 0) return withhold(`the 1Password value of ${unread.join(', ')} could not be read to mask it`);
-    return { literals: secretMaskLiterals([...entries, ...values]), withheld: '' };
-  } catch {
-    // Without the store no value of the command's secrets is known, so its output cannot be masked: it is withheld.
-    return named.length === 0 ? none : withhold(`the secrets store cannot be read to mask ${named.join(', ')}`);
-  }
-}
 
 /**
  * Composes what the hook returns beside its analysis, in a fixed order. (1) The tool result is masked first, so a credential is
@@ -1614,7 +1554,37 @@ export function composeToolOutput(data, message = '', { budgetMs = REDACT_BUDGET
 // the one the PreToolUse hook wrote (scripts/lib/agent-yield.mjs). Undefined when the subagent yielded nothing or the switch is off.
 const AGENT_YIELD_CONTEXT_MAX_BYTES = 4096;
 
-async function agentYieldMessage(toolName, data, rawResponse, directory) {
+// The keys whose value may be the task list as a JSON string (a model sends an array argument of an MCP tool as a string).
+const LIST_JSON_FIELDS = new Set(['items', 'todos']);
+
+// Masks the text fields of a task list call. Its keys, status and taskId are the list's own vocabulary, so a stored value that is part of
+// one of them (such as "progress" in "in_progress") is left alone.
+function maskListText(value, literals) {
+  if (literals.length === 0) return value;
+  if (Array.isArray(value)) return value.map(item => (typeof item === 'string' ? maskStoredSecretsIn(item, literals) : maskListText(item, literals)));
+  if (value !== null && typeof value === 'object') {
+    const textFields = new Set(['content', 'subject', 'description', 'note', 'phase', 'append', 'done', 'drop', 'start']);
+    return Object.fromEntries(Object.entries(value).map(([key, item]) => [key, textFields.has(key) ? maskStoredSecretsIn(item, literals) : LIST_JSON_FIELDS.has(key) && typeof item === 'string' ? maskListJsonText(item, literals) : maskListText(item, literals)]));
+  }
+  return value;
+}
+
+// The items or todos of a call sent as a JSON string: the string is parsed, its text fields are masked and it is written back as JSON.
+// A string that holds a JSON string is unwrapped again, so a list encoded twice is masked the same way; each unwrap shortens the text, so this ends.
+// A string that parses to anything but an array is not a list: it is masked whole, as text.
+function maskListJsonText(text, literals) {
+  let parsed;
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    return maskStoredSecretsIn(text, literals);
+  }
+  if (typeof parsed === 'string') return JSON.stringify(maskListJsonText(parsed, literals));
+  if (!Array.isArray(parsed)) return maskStoredSecretsIn(text, literals);
+  return JSON.stringify(maskListText(parsed, literals));
+}
+
+async function agentYieldMessage(toolName, data, rawResponse, directory, secretLiterals) {
   if (process.env.OMC_AGENT_YIELD !== '1' || (toolName !== 'Agent' && toolName !== 'Task')) return undefined;
   const agentId = typeof rawResponse?.agentId === 'string' ? rawResponse.agentId : '';
   if (!agentId) return undefined;
@@ -1624,8 +1594,10 @@ async function agentYieldMessage(toolName, data, rawResponse, directory) {
     const file = yieldRecordFile(await resolveOmcStateRoot(directory), hookSessionId(data), agentId);
     const structured = file === undefined ? undefined : structuredOf(readYieldRecord(file));
     if (structured === undefined) return undefined;
-    // Masked as the rest of the context is with OMC_REDACT_TOOL_OUTPUT=1, before the cut: a token cut in half would not be masked.
-    const json = process.env.OMC_REDACT_TOOL_OUTPUT === '1' ? maskHighConfidenceSecrets(JSON.stringify(structured)) : JSON.stringify(structured);
+    // Masked before the cut, as the rest of the context is: the stored secrets first, then the credential patterns with
+    // OMC_REDACT_TOOL_OUTPUT=1. A token cut in half would not be masked.
+    const masked = maskStoredSecretsIn(structured, secretLiterals);
+    const json = process.env.OMC_REDACT_TOOL_OUTPUT === '1' ? maskHighConfidenceSecrets(JSON.stringify(masked)) : JSON.stringify(masked);
     const truncated = Buffer.byteLength(json, 'utf8') > AGENT_YIELD_CONTEXT_MAX_BYTES;
     // The cut is by bytes; a character split by the cut decodes as U+FFFD at the end, and that is dropped.
     const value = truncated
@@ -1649,12 +1621,18 @@ async function main() {
 
   try {
     const input = await readStdin();
-    const data = JSON.parse(input);
+    const parsed = JSON.parse(input);
+    // The stored secret literals (secret-mask.mjs). A sink that writes or sends call text gets maskedData, the call with the literals
+    // masked; a sink that only matches a path, a command or a hook field reads data. When a value the command used cannot be read,
+    // its output cannot be masked: data carries the notice in place of the output, so no sink receives it.
+    const { literals: secretLiterals, notice: secretNotice, withheld: secretWithheld } = loadSecretLiterals(parsed.tool_input || parsed.toolInput);
+    const data = secretWithheld ? withheldCallData(parsed, secretWithheld) : parsed;
+    const maskedData = maskedCallData(data, secretLiterals);
     // Opt-in shape probe of the tool result (OMC_PROBE_TOOL_RESPONSE=<file>): records the shape and never changes the answer.
-    if (process.env.OMC_PROBE_TOOL_RESPONSE) appendToolResponseProbe(process.env.OMC_PROBE_TOOL_RESPONSE, data);
-    if (process.env.OMC_HERDR_BRIDGE === '1') await import('./lib/herdr-bridge.mjs').then((m) => m.reportHerdrHook('PostToolUse', data), () => {});
+    if (process.env.OMC_PROBE_TOOL_RESPONSE) appendToolResponseProbe(process.env.OMC_PROBE_TOOL_RESPONSE, maskedData);
+    if (process.env.OMC_HERDR_BRIDGE === '1') await import('./lib/herdr-bridge.mjs').then((m) => m.reportHerdrHook('PostToolUse', maskedData), () => {});
     contextText = await loadContextText();
-    await setJevHookContext(data);
+    await setJevHookContext(maskedData);
 
     // Opt-in shell checks (OMC_SHELL_CHECKS=1): record known Bash/PowerShell error classes. Never affects the hook.
     if (process.env.OMC_SHELL_CHECKS === '1' && (data?.tool_name === 'Bash' || data?.tool_name === 'PowerShell')) {
@@ -1662,7 +1640,7 @@ async function main() {
         const { hasShellToolError, recordShellToolErrors } = await import('./lib/shell-checks.mjs');
         if (hasShellToolError(data)) {
           const stateRoot = await resolveOmcStateRoot(data.cwd || data.directory || process.cwd());
-          recordShellToolErrors('post-tool-verifier', data, { logDir: join(stateRoot, 'state', 'shell-checks') });
+          recordShellToolErrors('post-tool-verifier', maskedData, { logDir: join(stateRoot, 'state', 'shell-checks') });
         }
       } catch { /* best-effort */ }
     }
@@ -1673,7 +1651,10 @@ async function main() {
       (toolName === 'Write' || toolName === 'Edit') && hasStructuredWriteSuccess(rawResponse, toolName);
     const structuredWriteFailure =
       (toolName === 'Write' || toolName === 'Edit') && hasStructuredWriteFailure(rawResponse);
-    const toolOutput = typeof rawResponse === 'string' ? rawResponse : JSON.stringify(rawResponse);
+    // The stored secrets (secret-mask.mjs) are masked before anything is cut from the output: a cut can split a value, and a split value
+    // is no longer a literal. The analysis and the messages read only this masked text.
+    const rawOutput = typeof rawResponse === 'string' ? rawResponse : JSON.stringify(rawResponse);
+    const toolOutput = maskSecretLiterals(rawOutput, secretLiterals);
     const { clipped: clippedToolOutput, wasTruncated } = clipToolOutputForAnalysis(toolName, toolOutput);
     const sessionId = data.session_id || data.sessionId || 'unknown';
     // The finished tool answers its own pending permission or question only; a parallel call leaves another entry in place.
@@ -1701,14 +1682,18 @@ async function main() {
       try {
         const lib = await import(pathToFileURL(join(__dirname, 'lib', 'jev-task-list.mjs')).href);
         if (lib.isListTool(toolName, lib.agentKey(data)) && !lib.skipped('post-tool-use')) {
-          listRecord = lib.recordListCall(data, await lib.hookEnv(data));
+          // The list keeps the call with the stored literals masked first: its own rules would turn a literal into a masked token (sk-***)
+          // before the reply could find it.
+          const listInput = maskListText(toolInput, secretLiterals);
+          listRecord = lib.recordListCall({ ...maskedData, tool_input: listInput }, await lib.hookEnv(data));
           if (lib.LIST_TOOL_RE.test(toolName)) {
             // A call the list does not take is named first. Without a saved list the call is judged on an empty one, and a call that carries items
             // and was not saved keeps the host's output.
-            const refusal = listRecord || toolInput.items === undefined ? lib.updateRejection(listRecord?.items ?? [], toolInput) : null;
+            const refusal = listRecord || toolInput.items === undefined ? lib.updateRejection(listRecord?.items ?? [], listInput) : null;
             const listText = listRecord ? lib.renderList(listRecord) : null;
             const text = refusal ? [`Not applied: ${refusal}`, listText].filter(Boolean).join('\n') : listText;
-            if (text) listOutput = listReplyOutput(text);
+            // The reply replaces the output the model reads, so it is masked with the stored secret literals as the rest of the output is.
+            if (text) listOutput = listReplyOutput(maskSecretLiterals(text, secretLiterals));
           }
         }
       } catch { /* never breaks the hook */ }
@@ -1717,7 +1702,7 @@ async function main() {
     // Opt-in report chart (OMC_REPORT_METRIC=1): saves the chart of a report_metric call for the HUD. Never affects the hook.
     if (process.env.OMC_REPORT_METRIC === '1') {
       try {
-        await (await import(pathToFileURL(join(__dirname, 'lib', 'report-metric.mjs')).href)).recordReportMetric(data);
+        await (await import(pathToFileURL(join(__dirname, 'lib', 'report-metric.mjs')).href)).recordReportMetric(maskedData);
       } catch { /* never breaks the hook */ }
     }
 
@@ -1725,7 +1710,7 @@ async function main() {
     // changed no file and resolves no error, so it is not recorded.
     if ((process.env.OMC_JEV || '').includes('compaction') && !structuredWriteFailure) {
       try {
-        (await import(pathToFileURL(join(__dirname, 'lib', 'jev-compaction-state.mjs')).href)).recordCompactionState('post', data, process.env, listRecord);
+        (await import(pathToFileURL(join(__dirname, 'lib', 'jev-compaction-state.mjs')).href)).recordCompactionState('post', maskedData, process.env, listRecord);
       } catch { /* never breaks the hook */ }
     }
 
@@ -1749,8 +1734,8 @@ async function main() {
           directory,
           sessionId: data.session_id || data.sessionId || '',
           toolName,
-          toolInput,
-          toolResponse: rawResponse,
+          toolInput: maskStoredSecretsIn(toolInput, secretLiterals),
+          toolResponse: maskStoredSecretsIn(rawResponse, secretLiterals),
         });
       } catch { /* best-effort: never breaks the hook */ }
     }
@@ -1780,7 +1765,7 @@ async function main() {
     // Append Bash commands to ~/.bash_history for terminal recall
     if ((toolName === 'Bash' || toolName === 'bash') && getBashHistoryConfig()) {
       const command = typeof toolInput === 'string' ? toolInput : (toolInput.command || '');
-      appendToBashHistory(command);
+      appendToBashHistory(maskStoredSecretsIn(command, secretLiterals));
     }
 
     // Process <remember> tags from Task agent output
@@ -1831,7 +1816,8 @@ async function main() {
         let backgroundResult = null;
         let backgroundRead = null;
         if (isBashTool) {
-          const command = typeof toolInput.command === 'string' ? toolInput.command : '';
+          // A protected secret's command runs under `omc secret proxy ... -- bash -c '<command>'`: the test is the inner command.
+          const command = unwrapSecretProxy(typeof toolInput.command === 'string' ? toolInput.command : '');
           if (isBackgroundToolInvocation(toolInput) || typeof rawResponse?.backgroundTaskId === 'string') {
             const launchText = tddResponseText(rawResponse, clippedToolOutput);
             const outputPath = tddBackgroundOutputPathOfLaunch(launchText);
@@ -1841,7 +1827,7 @@ async function main() {
             }
           } else {
             const outcome = tddBashOutcome(rawResponse, clippedToolOutput);
-            if (!outcome.interrupted) fields = tddFieldsOfBash(toolInput.command, { failed: outcome.failed, output: outcome.text });
+            if (!outcome.interrupted) fields = tddFieldsOfBash(command, { failed: outcome.failed, output: outcome.text });
           }
         } else if (isTaskOutputTool) {
           const taskId = tddTaskOutputTaskId(toolInput, toolOutput);
@@ -1873,7 +1859,7 @@ async function main() {
         }
         if (fields.length > 0 || backgroundLaunch || backgroundResult || backgroundRead) {
           const { writePath } = await resolveSessionStatePathsForHook(directory, TDD_STATE_NAME, data.session_id || data.sessionId || undefined, { fileName: TDD_STATE_FILE });
-          if (backgroundLaunch) recordTddBackgroundTest(writePath, backgroundLaunch.taskId, backgroundLaunch.command, backgroundLaunch.outputPath);
+          if (backgroundLaunch) recordTddBackgroundTest(writePath, backgroundLaunch.taskId, backgroundLaunch.command, backgroundLaunch.outputPath, secretLiterals);
           if (backgroundResult) tddFieldsOfTaskOutput(writePath, backgroundResult.taskId, { failed: backgroundResult.failed });
           if (backgroundRead) tddFieldsOfBackgroundRead(writePath, backgroundRead.filePath, { failed: backgroundRead.failed, cwd: directory, goPackageSuccess: backgroundRead.goPackageSuccess, goPackageCount: backgroundRead.goPackageCount, cargoResultSuccess: backgroundRead.cargoResultSuccess, cargoResultCount: backgroundRead.cargoResultCount, completedTasks: backgroundRead.completedTasks });
           if (fields.length > 0) recordTddFields(writePath, fields);
@@ -1902,15 +1888,15 @@ async function main() {
     const baseMessage = combineMessages(
       generateMessage(toolName, clippedToolOutput, sessionId, toolCount, directory, {
         wasTruncated,
-        rawLength: toolOutput.length,
+        rawLength: rawOutput.length,
         structuredWriteSuccess,
         structuredWriteFailure,
         toolInput,
       }),
-      await maybeBuildPreemptiveCompactionMessage(toolName, data, directory),
+      await maybeBuildPreemptiveCompactionMessage(toolName, maskedData, directory),
     );
     // Build response - use hookSpecificOutput.additionalContext for PostToolUse
-    const yieldMessage = await agentYieldMessage(toolName, data, rawResponse, directory);
+    const yieldMessage = await agentYieldMessage(toolName, data, rawResponse, directory, secretLiterals);
     // cleanHookOutput bounds additionalContext to HOOK_OUTPUT_MAX_CHARS. Pending questions are claimed only up to the
     // room left beside the rest of this answer, so a question that a bound would cut was never marked as handed over.
     const needMessageBudget = contextText
@@ -1925,18 +1911,18 @@ async function main() {
             - 1024,
         )
       : Infinity;
-    const secretMasking = await loadSecretLiterals(toolInput);
     const composed = composeToolOutput(
       data,
       combineMessages(
         baseMessage,
-        secretMasking.withheld,
+        secretNotice,
+        secretWithheld,
         pageRecoveryHint,
         process.env.OMC_SUBAGENT_QUESTIONS === '1'
-          ? await subagentNeedMessage(toolName, toolInput, rawResponse, data, directory, needMessageBudget)
+          ? await subagentNeedMessage(toolName, toolInput, rawResponse, data, directory, needMessageBudget, secretLiterals)
           : '',
       ),
-      { contentRules, literals: secretMasking.literals, withheld: secretMasking.withheld },
+      { contentRules, literals: secretLiterals, withheld: secretWithheld },
     );
 
     const response = { continue: true };

@@ -1,0 +1,100 @@
+// The stored secret literals and the call text masked with them, shared by the PostToolUse hook (post-tool-verifier.mjs) and the
+// PostToolUseFailure hook (post-tool-use-failure.mjs). Both hooks mask what they write or send with the same literals, so a stored
+// value stays out of the state files, the shell history and the messages to the model.
+
+import { opRead } from './onepassword.mjs';
+import { recordAudit } from './secret-audit.mjs';
+import { maskSecretLiterals, secretMaskLiterals } from './secret-mask.mjs';
+import { loadEntries, secretsDir } from './secret-store.mjs';
+import { isToolGroupEnabled } from './tool-groups.mjs';
+
+// The masking literals of the stored secrets while the secrets group is on; none otherwise. A store that cannot be read gives none,
+// and the notice says so: the output then is not masked, and the model is told that.
+export const SECRET_STORE_UNREADABLE_NOTICE = '[SECRETS] the secret store cannot be read: stored values are not masked in this output. Repair the store file (secrets/store.json).';
+
+// One budget for the 1Password reads of one command, well below the hook's limit. An item whose read starts after the budget is
+// spent is not read and counts as unread, so the output is withheld.
+const OP_MASK_READ_BUDGET_MS = 4_000;
+// The secret a command uses: the marker the model wrote, or the nonce read that the hook wrote in its place.
+const SECRET_NAMED_IN_COMMAND = /\{\{omc-secret:([A-Z][A-Z0-9_]{1,63})\}\}|\bomc secret get ([A-Z][A-Z0-9_]{1,63}) --nonce\b/g;
+
+// A 1Password item keeps no value in the store: when the command of the call names it, its value is read again here, in memory
+// only, and masked like an env value. Each such read is audited. When a value the command used cannot be read, the output of that
+// command is withheld whole: `withheld` is the notice that replaces it, and it names the item or the store and the reason, never a
+// value. Synchronous: the SubagentStop hook reads the literals on a path that cannot await.
+export function loadSecretLiterals(toolInput) {
+  const result = (literals, notice = '', withheld = '') => ({ literals, notice, withheld });
+  if (!process.env.OMC_ENABLE_TOOLS) return result([]);
+  const command = typeof toolInput?.command === 'string' ? toolInput.command : '';
+  const named = [...new Set([...command.matchAll(SECRET_NAMED_IN_COMMAND)].map((match) => match[1] ?? match[2]))];
+  const withhold = (reason) => result([], '', `[REDACT] the output is withheld: ${reason}`);
+  try {
+    if (!isToolGroupEnabled('secrets', process.env.OMC_ENABLE_TOOLS, process.env.OMC_DISABLE_TOOLS)) return result([]);
+    const entries = loadEntries(secretsDir());
+    const items = entries.filter((entry) => entry.source === 'op' && entry.policy !== 'deny' && named.includes(entry.name));
+    const values = [];
+    const unread = [];
+    const deadline = Date.now() + OP_MASK_READ_BUDGET_MS;
+    for (const item of items) {
+      const left = deadline - Date.now();
+      if (left <= 0) {
+        unread.push(`${item.name} (skipped)`);
+        continue;
+      }
+      const read = opRead(item.ref, { deadlineMs: left });
+      try {
+        recordAudit(secretsDir(), { name: item.name, decision: read.ok ? 'read' : 'read-failed', reason: 'output masking' });
+      } catch {
+        // The value is only used for masking: a row that cannot be written does not stop the masking.
+      }
+      if (read.ok) values.push({ value: read.value });
+      else unread.push(`${item.name} (${read.status})`);
+    }
+    if (unread.length > 0) return withhold(`the 1Password value of ${unread.join(', ')} could not be read to mask it`);
+    return result(secretMaskLiterals([...entries, ...values]));
+  } catch {
+    // Without the store no value of the command's secrets is known, so its output cannot be masked: it is withheld.
+    return named.length === 0 ? result([], SECRET_STORE_UNREADABLE_NOTICE) : withhold(`the secrets store cannot be read to mask ${named.join(', ')}`);
+  }
+}
+
+// The replacement of a withheld tool result: every text field is emptied and the notice takes the place of stdout, so the result keeps
+// the shape the tool gave (a Bash result is an object of stdout, stderr and flags). A result that is not an object becomes the notice.
+export function withheldResponse(response, notice) {
+  if (typeof response !== 'object' || response === null || Array.isArray(response)) return notice;
+  const replaced = {};
+  for (const [key, value] of Object.entries(response)) replaced[key] = typeof value === 'string' ? '' : value;
+  replaced.stdout = notice;
+  return replaced;
+}
+
+// The hook input with the output and the error of a withheld command replaced by the notice.
+export function withheldCallData(data, notice) {
+  const replaced = { ...data };
+  for (const field of ['tool_response', 'toolOutput']) if (field in data) replaced[field] = withheldResponse(data[field], notice);
+  if ('error' in data) replaced.error = notice;
+  return replaced;
+}
+
+// Every string and key of a value, masked with the stored secret literals. The masking is per string, before the value is written as JSON,
+// so a quote or a backslash in a secret does not hide it.
+export function maskStoredSecretsIn(value, literals) {
+  if (literals.length === 0) return value;
+  if (typeof value === 'string') return maskSecretLiterals(value, literals);
+  if (Array.isArray(value)) return value.map(item => maskStoredSecretsIn(item, literals));
+  if (value !== null && typeof value === 'object') {
+    return Object.fromEntries(Object.entries(value).map(([key, item]) => [maskSecretLiterals(key, literals), maskStoredSecretsIn(item, literals)]));
+  }
+  return value;
+}
+
+// The fields of a hook input that carry the call's own text: its input, its response (both spellings) and its error. The Jev compaction
+// state and the context-pruning excerpt read them, so they get the text with the stored secret literals masked, keys included, as the rest
+// of the output does. Without stored secrets the input is returned as it is.
+const CALL_TEXT_FIELDS = ['tool_input', 'toolInput', 'tool_response', 'toolOutput', 'error'];
+export function maskedCallData(data, literals) {
+  if (literals.length === 0) return data;
+  const masked = { ...data };
+  for (const field of CALL_TEXT_FIELDS) if (field in data) masked[field] = maskStoredSecretsIn(data[field], literals);
+  return masked;
+}
