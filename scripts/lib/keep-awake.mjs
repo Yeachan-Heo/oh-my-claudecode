@@ -44,17 +44,52 @@ export function keepAwakePollMs(env = process.env) {
   return Number.isSafeInteger(ms) && ms > 0 ? ms : DEFAULT_POLL_MS;
 }
 
+/** The inhibitor platform: 'wsl' on a WSL host, where the Windows host sleeps, otherwise process.platform. */
+export function keepAwakePlatform(env = process.env) {
+  if (process.platform !== 'linux') return process.platform;
+  return isWsl(env) ? 'wsl' : 'linux';
+}
+
+// The WSL rule of src/platform/index.ts (isWSL) and scripts/provider/lib/settings.cjs: WSLENV is set, or the kernel release names Microsoft.
+function isWsl(env) {
+  if (env.WSLENV !== undefined) return true;
+  try {
+    return readFileSync('/proc/version', 'utf8').toLowerCase().includes('microsoft');
+  } catch {
+    return false;
+  }
+}
+
 /** The program that holds the sleep inhibitor on a platform, or null when none exists there. */
 export function inhibitorProgram(platform) {
   if (platform === 'darwin') return 'caffeinate';
   if (platform === 'linux') return 'systemd-inhibit';
+  if (platform === 'wsl') return 'powershell.exe';
   if (platform === 'win32') return 'powershell';
   return null;
 }
 
-/** The argv that holds a sleep inhibitor until the process with `holderPid` ends. */
+/** The stdio of the inhibitor: the WSL one reads its stdin, which the holder keeps open until it ends (see inhibitorCommand). */
+export function inhibitorStdio(platform) {
+  return platform === 'wsl' ? ['pipe', 'ignore', 'ignore'] : 'ignore';
+}
+
+/**
+ * The argv that holds a sleep inhibitor until the process with `holderPid` ends. On 'wsl' the Linux pid means nothing to Windows, so the
+ * script ends on the end of its stdin instead: the holder never writes to it, and the pipe closes when the holder ends or is killed.
+ */
 export function inhibitorCommand(platform, holderPid) {
   if (platform === 'darwin') return ['caffeinate', '-i', '-w', String(holderPid)];
+  if (platform === 'wsl') {
+    const script = [
+      "$ErrorActionPreference = 'Stop'",
+      `$t = Add-Type -MemberDefinition '[DllImport("kernel32.dll")] public static extern uint SetThreadExecutionState(uint esFlags);' -Name Power -Namespace OmcKeepAwake -PassThru`,
+      `if ($t::SetThreadExecutionState([uint32]2147483649) -eq 0) { exit 1 }`,
+      '[void][Console]::In.ReadToEnd()',
+    ].join('\n');
+    // -EncodedCommand keeps the quotes of the script out of the argv that WSL interop passes to Windows.
+    return ['powershell.exe', '-NoProfile', '-NonInteractive', '-EncodedCommand', Buffer.from(script, 'utf16le').toString('base64')];
+  }
   if (platform === 'linux') {
     return [
       'systemd-inhibit',
@@ -214,6 +249,14 @@ export function beatHolder(path = holderPath()) {
   }
 }
 
+/** Why no inhibitor can run on `platform`, or null when one can. On WSL the inhibitor is reached through interop, so interop must be on. */
+function inhibitorMissing(platform, program, env) {
+  if (!program) return `there is no sleep inhibitor on ${platform}`;
+  if (platform === 'wsl' && env.WSL_INTEROP === undefined) return 'WSL interop is off';
+  if (!commandOnPath(program, env)) return `"${program}" was not found on PATH`;
+  return null;
+}
+
 /** True when a process with `pid` exists, is not a zombie and is one of this user's processes (EPERM is another user's). */
 function pidAlive(pid) {
   if (!Number.isSafeInteger(pid) || pid <= 0) return false;
@@ -277,14 +320,16 @@ export function recordInhibitorFailure(command) {
  */
 export function ensureHolder(env = process.env) {
   const dir = keepAwakeDir();
-  const program = inhibitorProgram(process.platform);
+  const platform = keepAwakePlatform(env);
+  const program = inhibitorProgram(platform);
   const marker = join(dir, UNAVAILABLE_FILE);
-  if (!program || !commandOnPath(program, env)) {
+  const missing = inhibitorMissing(platform, program, env);
+  if (missing) {
     if (existsSync(marker)) return null;
     ensureDirSync(dir);
-    atomicWriteFileSync(marker, JSON.stringify({ command: program ?? process.platform }));
-    const why = program ? `"${program}" was not found on PATH` : `there is no sleep inhibitor on ${process.platform}`;
-    return `[OMC KEEP AWAKE] ${why}, so the computer may sleep while the session works. Install it or unset OMC_KEEP_AWAKE.`;
+    atomicWriteFileSync(marker, JSON.stringify({ command: program ?? platform }));
+    const fix = platform === 'wsl' ? 'Turn on WSL interop and Windows PATH, or unset OMC_KEEP_AWAKE.' : 'Install it or unset OMC_KEEP_AWAKE.';
+    return `[OMC KEEP AWAKE] ${missing}, so the computer may sleep while the session works. ${fix}`;
   }
   rmSync(marker, { force: true });
   ensureDirSync(dir);

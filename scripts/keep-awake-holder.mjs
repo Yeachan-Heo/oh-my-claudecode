@@ -5,7 +5,18 @@
 // ends the holder the same way, after it records the failure. It reads no session input.
 import { spawn } from 'child_process';
 import { rmSync } from 'fs';
-import { beatHolder, hasLiveLease, holderPath, inhibitorCommand, keepAwakeDir, keepAwakePollMs, readHolder, recordInhibitorFailure } from './lib/keep-awake.mjs';
+import {
+  beatHolder,
+  hasLiveLease,
+  holderPath,
+  inhibitorCommand,
+  inhibitorStdio,
+  keepAwakeDir,
+  keepAwakePlatform,
+  keepAwakePollMs,
+  readHolder,
+  recordInhibitorFailure,
+} from './lib/keep-awake.mjs';
 import { withStateFileLockSync } from './lib/state-lock.mjs';
 
 function run() {
@@ -20,9 +31,10 @@ function run() {
   const startInhibitor = () => {
     if (inhibitorStarted) return;
     inhibitorStarted = true;
-    const [command, ...args] = inhibitorCommand(process.platform, process.pid) ?? [];
+    const platform = keepAwakePlatform(process.env);
+    const [command, ...args] = inhibitorCommand(platform, process.pid) ?? [];
     if (!command) return;
-    inhibitor = spawn(command, args, { stdio: 'ignore', windowsHide: true });
+    inhibitor = spawn(command, args, { stdio: inhibitorStdio(platform), windowsHide: true });
     const failed = () => {
       inhibitor = null;
       try {
@@ -36,8 +48,12 @@ function run() {
     inhibitor.on('exit', failed);
   };
 
+  // The WSL inhibitor ends when its stdin closes, which the exit of this process also does: that covers a holder that is killed.
   const finish = () => {
-    if (inhibitor) inhibitor.kill();
+    if (inhibitor) {
+      inhibitor.stdin?.destroy();
+      inhibitor.kill();
+    }
     process.exit(0);
   };
 
