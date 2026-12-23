@@ -335,7 +335,9 @@ function stateDirOf(root) {
 function isOwnWorktree(root, worktree) {
   if (worktree === root) return true;
   const common = gitOptional(worktree, ['rev-parse', '--git-common-dir']);
-  return common !== null && resolve(worktree, common.replace(/\n$/, '')) === commonDirOf(root);
+  // git cannot tell where a worktree of a moved repository keeps its common directory, so the worktree stays listed while its config exists.
+  if (common === null) return existsSync(configOf(worktree));
+  return realpathSync(resolve(worktree, common.replace(/\n$/, ''))) === realpathSync(commonDirOf(root));
 }
 
 // The hooks, the SSH wrapper and the locator are shared by every worktree of the repository, so they live in the git common
@@ -454,7 +456,7 @@ export function installChangeWindow(root, config) {
       NODE: process.execPath,
       ENTRY: entry,
       HOOK: name,
-      PREVIOUS: previousHooksDirFor(root, locator),
+      PREVIOUS: resolve(root, previousHooksDirFor(root, locator)),
     });
   }
   git(root, ['config', '--local', 'core.hooksPath', hooksDir]);
@@ -491,7 +493,7 @@ function syncSshWiring(root, locator, entry) {
  */
 export function uninstallChangeWindow(root) {
   const locator = readLocator(root);
-  if (locator === null) return { installed: false, remaining: [], left: [] };
+  if (locator === null) return { installed: false, remaining: [], left: [], restored: false };
   const installed = locator.worktrees.includes(root);
   rmSync(configOf(root), { force: true });
   locator.worktrees = locator.worktrees.filter((worktree) => worktree !== root && existsSync(configOf(worktree)) && isOwnWorktree(root, worktree));
@@ -499,7 +501,7 @@ export function uninstallChangeWindow(root) {
     adoptUserWiring(root, locator);
     syncSshWiring(root, locator, scriptPath(ENTRY_NAME));
     atomicWriteFileSync(locatorOf(root), `${JSON.stringify(locator, null, 2)}\n`);
-    return { installed, remaining: [...locator.worktrees], left: [] };
+    return { installed, remaining: [...locator.worktrees], left: [], restored: false };
   }
   const left = [];
   if (!restoreWindowConfig(root, 'core.hooksPath', locator.hooksPath)) left.push('core.hooksPath');
@@ -507,7 +509,7 @@ export function uninstallChangeWindow(root) {
     left.push('core.sshCommand');
   }
   rmSync(wiringDirOf(root), { recursive: true, force: true });
-  return { installed, remaining: [], left };
+  return { installed, remaining: [], left, restored: true };
 }
 
 function wrapperIsIntact(path, entry) {

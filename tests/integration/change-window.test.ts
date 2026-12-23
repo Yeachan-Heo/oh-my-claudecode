@@ -213,6 +213,46 @@ describe('change window install and uninstall', () => {
     expect(git(repo, ['config', '--local', '--get', 'core.hooksPath']).trim()).toContain('omc-change-window');
   });
 
+  it('uninstall in a copy that was never installed removes the copied wiring and says so', () => {
+    const repo = makeRepo();
+    stageFile(repo, 'a.txt');
+    setNow(AFTER);
+    git(repo, ['commit', '-q', '-m', 'first']);
+    expect(changeWindowInstall({ cwd: repo, ...WEEKDAY_WINDOW, out: captured().out })).toBe(0);
+
+    const copy = join(mkdtempSync(join(tmpdir(), 'omc-change-window-copy-')), 'copy');
+    dirs.push(dirname(copy));
+    cpSync(repo, copy, { recursive: true });
+    const uninstall = captured();
+    expect(changeWindowUninstall({ cwd: copy, out: uninstall.out })).toBe(0);
+    expect(uninstall.lines).toEqual(['change window uninstalled; the previous git hook settings are restored']);
+    expect(gitResult(copy, ['config', '--local', '--get', 'core.hooksPath']).status).toBe(1);
+    expect(git(repo, ['config', '--local', '--get', 'core.hooksPath']).trim()).toContain('omc-change-window');
+  });
+
+  it('keeps a linked worktree whose git fails while its config exists, and uninstall in the moved repository names it', () => {
+    const repo = makeRepo();
+    stageFile(repo, 'a.txt');
+    setNow(AFTER);
+    git(repo, ['commit', '-q', '-m', 'first']);
+    const side = join(mkdtempSync(join(tmpdir(), 'omc-change-window-linked-')), 'side');
+    dirs.push(dirname(side));
+    git(repo, ['worktree', 'add', '-q', '-b', 'side', side]);
+    expect(changeWindowInstall({ cwd: side, ...WEEKDAY_WINDOW, out: captured().out })).toBe(0);
+
+    // The repository moves before git worktree repair: the .git file of the worktree names the old common directory, so git fails in it.
+    const moved = join(mkdtempSync(join(tmpdir(), 'omc-change-window-moved-')), 'moved');
+    dirs.push(dirname(moved));
+    renameSync(repo, moved);
+    clockRoots = [moved];
+    expect(changeWindowInstall({ cwd: moved, ...WEEKDAY_WINDOW, out: captured().out })).toBe(0);
+    expect(gitResult(side, ['rev-parse', '--git-common-dir']).status).not.toBe(0);
+
+    const uninstall = captured();
+    expect(changeWindowUninstall({ cwd: moved, out: uninstall.out })).toBe(0);
+    expect(uninstall.lines.join('\n')).toContain(`it stays installed in ${realpathSync(side)}`);
+  });
+
   it('does not keep a window hooks path spelled relative with a trailing slash as the previous one', () => {
     const repo = makeRepo();
     stageFile(repo, 'a.txt');
@@ -288,6 +328,16 @@ describe('change window install and uninstall', () => {
       else process.env.OMC_CHANGE_WINDOW_RUNNING_PREVIOUS = saved;
     }
     expect(ledgerEntries(repo)).toHaveLength(1);
+  });
+
+  it('writes the replaced hooks directory into the wrapper as the absolute path the guard keys on', () => {
+    const repo = makeRepo();
+    writeExecutable(join(repo, '.githooks', 'pre-commit'), '#!/bin/sh\necho ran >> hook-ran\n');
+    git(repo, ['config', 'core.hooksPath', '.githooks/']);
+    expect(changeWindowInstall({ cwd: repo, ...WEEKDAY_WINDOW, out: captured().out })).toBe(0);
+
+    const wrapper = readFileSync(join(repo, '.git', 'omc-change-window', 'hooks', 'pre-commit'), 'utf8');
+    expect(wrapper).toContain(`'${join(realpathSync(repo), '.githooks')}'`);
   });
 
   it('runs the replaced hook once when the entry is missing, and the guard stops the loop through it', () => {

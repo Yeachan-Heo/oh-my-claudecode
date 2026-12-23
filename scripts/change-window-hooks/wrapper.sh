@@ -6,6 +6,7 @@
 # be checked. The other hooks pass.
 if [ ! -x @NODE@ ] || [ ! -f @ENTRY@ ]; then
   # The guard of the entry, keyed the same way: a previous hook that calls this wrapper again does not run the replaced hook twice.
+  # The install writes the replaced hooks directory as an absolute path without a trailing slash, the value the module keys on.
   running="$(printf '%s\n%s\n%s' @HOOK@ @PREVIOUS@ "$(git rev-parse --show-toplevel 2>/dev/null)")"
   if [ -x @PREVIOUS@/@HOOK@ ] && [ "${OMC_CHANGE_WINDOW_RUNNING_PREVIOUS:-}" != "$running" ]; then
     OMC_CHANGE_WINDOW_RUNNING_PREVIOUS="$running" @PREVIOUS@/@HOOK@ "$@" || exit $?
