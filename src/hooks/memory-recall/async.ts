@@ -157,14 +157,16 @@ export function startRecallWorker(input: {
   child.stdin?.on('error', () => {
     // The worker closed its stdin early: it is not reading the prompt, so it cannot answer.
   });
-  child.stdin?.end(JSON.stringify({ root: input.root, sessionId: input.sessionId, prompt: input.prompt, runId }));
   child.unref();
+  // The worker reads its prompt from stdin before it does anything else, so the prompt is written last: the worker can settle
+  // the handle only after its pid is recorded here, and this read-then-write cannot lose its result.
   if (child.pid !== undefined) {
     const current = readHandle(path);
     if (current?.runId === runId) {
       writeHandle(path, { ...current, pid: child.pid, procStart: strictProcessStartIdentityForPlatform(child.pid) });
     }
   }
+  child.stdin?.end(JSON.stringify({ root: input.root, sessionId: input.sessionId, prompt: input.prompt, runId }));
   return runId;
 }
 

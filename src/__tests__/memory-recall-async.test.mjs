@@ -38,11 +38,13 @@ function writeRollbackPage(cwd) {
   });
 }
 
-// A fake `claude` binary on the OMC_CLAUDE_CHILD_BIN seam: sleeps, then prints one JSON answer line, or exits with a code.
-function fakeClaude(dir, { seconds = 2, ids, exitCode = 0 }) {
+// A fake `claude` binary on the OMC_CLAUDE_CHILD_BIN seam: waits (sleeps, or until the gate file exists), then prints one JSON
+// answer line, or exits with a code.
+function fakeClaude(dir, { seconds = 2, ids, exitCode = 0, gate }) {
   const file = join(dir, `fake-claude-${Math.random().toString(36).slice(2)}.sh`);
   const answer = ids === undefined ? '' : `printf '%s\\n' '${JSON.stringify({ result: JSON.stringify({ ids }), is_error: false })}'`;
-  writeFileSync(file, `#!/bin/sh\nsleep ${seconds}\n${answer}\nexit ${exitCode}\n`);
+  const wait = gate === undefined ? `sleep ${seconds}` : `while [ ! -e '${gate}' ]; do sleep 0.05; done`;
+  writeFileSync(file, `#!/bin/sh\n${wait}\n${answer}\nexit ${exitCode}\n`);
   chmodSync(file, 0o755);
   return file;
 }
@@ -212,6 +214,31 @@ describe('memory recall delivered in the background (OMC_MEMORY_RECALL_DELIVERY=
     expect(readFileSync(bridge.recallFailedLogPath(cwd), 'utf-8')).toContain('"event":"recall_failed"');
   });
 
+  it('has the worker pid recorded before the worker starts: the worker reads its prompt only after that record', async () => {
+    const cwd = tempDir('recall-async-pid-');
+    const handlePath = bridge.recallHandlePath(cwd, 'pid-1');
+    const marker = join(cwd, 'probe.json');
+    // A probe worker: at its start it reads the handle and writes the pid it sees next to its own pid.
+    const probe = join(cwd, 'probe-worker.mjs');
+    writeFileSync(probe, [
+      "import { readFileSync, writeFileSync } from 'node:fs';",
+      "let raw = '';",
+      'for await (const chunk of process.stdin) raw += chunk;',
+      `const handle = JSON.parse(readFileSync(${JSON.stringify(handlePath)}, 'utf-8'));`,
+      `writeFileSync(${JSON.stringify(marker)}, JSON.stringify({ runId: JSON.parse(raw).runId, seenPid: handle.pid, selfPid: process.pid }));`,
+    ].join('\n'));
+    const runId = bridge.recallAsyncStart({ cwd, sessionId: 'pid-1', prompt: PAST_PROMPT, workerScript: probe, env: process.env });
+    const seen = await pollUntil(() => {
+      try {
+        return JSON.parse(readFileSync(marker, 'utf-8'));
+      } catch {
+        return null;
+      }
+    });
+    expect(seen.runId).toBe(runId);
+    expect(seen.seenPid).toBe(seen.selfPid);
+  });
+
   it('starts no worker for a prompt the recall does not serve: the no-recall line, a slash command, a host message', () => {
     const cwd = tempDir('recall-async-gate-');
     writeRollbackPage(cwd);
@@ -308,8 +335,14 @@ describe('memory recall delivered in the background (OMC_MEMORY_RECALL_DELIVERY=
   it('leaves the delivery to the main thread: a PostToolUse of a subagent does not take it', async () => {
     const cwd = tempDir('recall-async-agent-');
     writeRollbackPage(cwd);
-    const env = asyncEnv(fakeClaude(cwd, { seconds: 0, ids: ['wiki:deploy-rollback'] }));
-    runHook(recallPayload(cwd, 'agent-1', PAST_PROMPT), env);
+    // The worker waits for the gate file, which the test creates only after the prompt hook has returned: the hook never sees
+    // the worker settled, whatever the speed of the machine.
+    const gate = join(cwd, 'worker.gate');
+    const env = asyncEnv(fakeClaude(cwd, { ids: ['wiki:deploy-rollback'], gate }));
+    const hook = runHook(recallPayload(cwd, 'agent-1', PAST_PROMPT), env);
+    expect(hook.status).toBe(0);
+    expect(additionalContextOf(hook.stdout)).not.toContain('wiki:deploy-rollback');
+    writeFileSync(gate, '');
     expect(await pollUntil(() => readHandle(cwd, 'agent-1')?.settledAt)).toBeTruthy();
     const inSubagent = spawnSync(NODE, [POST_SCRIPT], {
       cwd,
