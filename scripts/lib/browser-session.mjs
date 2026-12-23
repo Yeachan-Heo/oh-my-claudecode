@@ -9,7 +9,7 @@
  * is left alone; a Chrome whose start time cannot be read is neither signalled nor replaced. All state changes run under a
  * lock directory, so two launchers cannot both start Chrome.
  */
-import { spawn, spawnSync } from 'node:child_process';
+import { spawn } from 'node:child_process';
 import { mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync, existsSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import {
