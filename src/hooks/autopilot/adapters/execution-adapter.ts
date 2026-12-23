@@ -32,19 +32,19 @@ function uniqueRequestedAgentTypes(
 /**
  * The Stop hook runs in a process that never loaded the config, so its custom-provider registry is empty there.
  * With the switch on and a custom provider among the team's agent types, register the providers of the team directory.
- * A broken `team.customProviders` entry must not stop the hook: it logs one line and returns the custom agent types
- * that stay unregistered, so the prompt leaves them out.
+ * A broken `team.customProviders` entry must not stop the hook: it logs one line. The custom agent types that stay
+ * unregistered are returned whether registration failed or succeeded (a missing user file registers an empty section),
+ * so the prompt names them as unavailable instead of falling back to the implicit team.
  */
 function registerStageCustomProviders(agentTypes: readonly string[], directory: string): string[] {
   if (process.env.OMC_TEAM_CUSTOM_PROVIDERS !== "1") return [];
   if (agentTypes.every((agentType) => isBuiltinAgentType(agentType))) return [];
   try {
     registerTeamCustomProviders(directory);
-    return [];
   } catch (error) {
     console.warn(`[OMC] autopilot execution: team.customProviders not registered: ${(error as Error).message}`);
-    return agentTypes.filter((agentType) => !isKnownProvider(agentType));
   }
+  return agentTypes.filter((agentType) => !isKnownProvider(agentType));
 }
 
 function hasCliTeamAgentTypes(agentTypes: readonly string[]): boolean {

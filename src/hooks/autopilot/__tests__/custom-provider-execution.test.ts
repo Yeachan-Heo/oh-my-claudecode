@@ -84,6 +84,18 @@ describe("autopilot team agent types naming a custom provider", () => {
     warn.mockRestore();
   });
 
+  it("names a custom provider as unavailable when the user config file is broken", () => {
+    vi.stubEnv("OMC_TEAM_CUSTOM_PROVIDERS", "1");
+    writeFileSync(join(tempDir, "config", "claude-omc", "config.jsonc"), '{ "team": { "customProviders": ');
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+
+    const prompt = executionAdapter.getPrompt(pipelineContext(["mycli"], tempDir));
+
+    expect(prompt).not.toContain("omc team 1:mycli ");
+    expect(prompt).toContain("### Unavailable Worker Types\n\nmycli:");
+    error.mockRestore();
+  });
+
   it("rejects the same provider name while the switch is off", () => {
     vi.stubEnv("OMC_TEAM_CUSTOM_PROVIDERS", "0");
     validateTeamConfig({ team: { customProviders } } as unknown as PluginConfig);
