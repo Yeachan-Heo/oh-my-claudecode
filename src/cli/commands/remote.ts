@@ -67,7 +67,8 @@ function revokeRuns(name: string): number {
   for (const run of unstopped) {
     console.log(`not stopped: pid ${run.pid} (run ${run.id}): ${run.reason}`);
   }
-  return 0;
+  // A run that is still alive after revoke is not a success.
+  return unstopped.length > 0 ? 1 : 0;
 }
 
 /** Runs a command and maps a thrown error to a message and exit code 1. Sets the exit code only when it is not 0. */

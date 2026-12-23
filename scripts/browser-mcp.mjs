@@ -35,6 +35,7 @@ import {
   managedState,
   releaseBrowser,
   resolveAttachEndpoint,
+  unverifiedChromeAdvice,
 } from './lib/browser-session.mjs';
 
 hardenWindowsExeSearch();
@@ -220,12 +221,12 @@ function lockPresent(path) {
   }
 }
 
-/** A Chrome whose start identity cannot be read keeps its record and is not signalled: its pid is printed for a manual stop. */
+/** A Chrome whose start identity cannot be read keeps its record and is not signalled: the operator is told which file to delete. */
 function reportUnstoppedChrome(released) {
   if (released.unstoppedPid === undefined) return;
   console.error(
-    `omc-browser: Chrome pid ${released.unstoppedPid} was not stopped: its start identity cannot be read. ` +
-      'Stop that process by hand; its record is kept.',
+    `omc-browser: Chrome pid ${released.unstoppedPid} was not stopped: its start identity cannot be read; its state file ${released.unstoppedFile} is kept. ` +
+      unverifiedChromeAdvice(released.unstoppedPid, released.unstoppedFile),
   );
 }
 
@@ -264,7 +265,7 @@ async function doctor({ profile, deep, env, out, problem }) {
     const state = managedState(profile.name);
     if (state?.running) report('ok', 'cdp', `running on port ${state.port}`);
     else if (state?.unverified) {
-      report('warn', 'cdp', `Chrome pid ${state.pid} on port ${state.port} has no readable start identity; the launcher will not signal it`);
+      report('warn', 'cdp', `Chrome pid ${state.pid} on port ${state.port} has no readable start identity; the launcher will not signal it. State file ${state.file}. ${unverifiedChromeAdvice(state.pid, state.file)}`);
     } else report('ok', 'cdp', 'started on demand in ports 18800-18899');
     // lstat, not existsSync: a SingletonLock is a symlink to `<host>-<pid>`, and existsSync reads through it to a pid that
     // may be gone. The lock of the managed Chrome that the state file records as running is this launcher's own.

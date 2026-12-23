@@ -729,13 +729,17 @@ describe.skipIf(!posix)('omc remote', () => {
   it('revoke does not signal a run whose slot record has no start identity', async () => {
     const run = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' });
     const pid = run.pid as number;
+    const savedExitCode = process.exitCode;
     try {
       writeSlot('ops', 0, { pid, id: 'older-writer', started: new Date().toISOString(), workspace: ws });
       const revoked = await captureLog(() => remoteCommand().parseAsync(['revoke', 'ops'], { from: 'user' }));
       expect(revoked.join('\n')).toContain('stopped 0 runs');
       expect(revoked.join('\n')).toContain(`not stopped: pid ${pid} (run older-writer)`);
+      // A run that is still alive after revoke makes the command fail.
+      expect(process.exitCode).toBe(1);
       expect(processAlive(pid)).toBe(true);
     } finally {
+      process.exitCode = savedExitCode;
       run.kill();
     }
   });

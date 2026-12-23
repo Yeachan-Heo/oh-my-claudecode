@@ -4,7 +4,9 @@ import { mkdtempSync, rmSync, writeFileSync } from 'fs';
 import { once } from 'events';
 import { tmpdir } from 'os';
 import { join } from 'path';
+// @ts-expect-error Local helper module is JavaScript, loaded directly by the tests.
 import { ownsPid, startTimeOf } from '../../scripts/lib/browser-session.mjs';
+// @ts-expect-error Local helper module is JavaScript, loaded directly by the tests.
 import { compareStartIdentity } from '../../scripts/lib/state-lock.mjs';
 import { acquireSlot, freeSlots, listLiveRuns, revokeGrant } from '../../scripts/lib/remote-runs.mjs';
 

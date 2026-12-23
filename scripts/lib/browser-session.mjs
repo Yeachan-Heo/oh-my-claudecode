@@ -119,6 +119,11 @@ function statePath(stateRoot, profileName) {
   return join(stateRoot, `${profileName}.json`);
 }
 
+/** What the operator is told about a Chrome whose start identity cannot be read: which file to delete, and when. */
+export function unverifiedChromeAdvice(pid, file) {
+  return `If pid ${pid} is that Chrome, stop it by hand, then delete ${file}. If pid ${pid} is not that Chrome, delete ${file} and do not stop the process.`;
+}
+
 function readState(stateRoot, profileName) {
   const path = statePath(stateRoot, profileName);
   if (!existsSync(path)) return null;
@@ -454,10 +459,11 @@ async function managedReusable(state, stateRoot, profileName) {
     }
   }
   if (identity === 'unknown') {
-    // Neither signalled nor overwritten: the record stays, so the process can be stopped by hand.
+    // Neither signalled nor overwritten: the record stays until the operator decides which process and file to remove.
+    const file = statePath(stateRoot, profileName);
     throw new Error(
       `Chrome ${state.chromePid} of browser profile ${profileName} has no readable start identity and does not answer on port ${state.port}; ` +
-        `stop pid ${state.chromePid} by hand; its record is kept`,
+        `its state file ${file} is kept. ${unverifiedChromeAdvice(state.chromePid, file)}`,
     );
   }
   // Other live sessions may be using this Chrome: it is not stopped under them. Their leases keep it.
@@ -497,7 +503,11 @@ async function stopAndWait(pid, stillOurs) {
     ['SIGKILL', KILL_TIMEOUT_MS],
   ]) {
     if (!isAlive(pid)) return;
-    if (!stillOurs()) throw new Error(`pid ${pid} is not confirmed to be the recorded Chrome; it was not signalled`);
+    if (!stillOurs()) {
+      // The Chrome may have exited while its identity was read: an exit is not a reused pid.
+      if (!isAlive(pid)) return;
+      throw new Error(`pid ${pid} is not confirmed to be the recorded Chrome; it was not signalled`);
+    }
     signalPid(pid, signal);
     if (await waitForExit(pid, timeoutMs)) return;
   }
@@ -563,7 +573,8 @@ export async function acquireBrowser({
 
 /**
  * Remove this session's lease. When no live lease remains, stop the managed Chrome and clear its state. Returns { stopped,
- * unstoppedPid }: unstoppedPid is set when the Chrome's identity cannot be read; it is not signalled and its record is kept.
+ * unstoppedPid, unstoppedFile }: unstoppedPid is set when the Chrome's identity cannot be read; it is not signalled, its record is
+ * kept, and unstoppedFile is that record's path.
  */
 export async function releaseBrowser({ profile, ownerPid }) {
   const stateRoot = browserStateDir();
@@ -586,18 +597,18 @@ export async function releaseBrowser({ profile, ownerPid }) {
       }
     }
     rmSync(join(stateRoot, profile.name), { recursive: true, force: true });
-    if (unstoppedPid !== null) return { stopped: false, unstoppedPid };
+    if (unstoppedPid !== null) return { stopped: false, unstoppedPid, unstoppedFile: statePath(stateRoot, profile.name) };
     return { stopped: profile.mode === 'managed' };
   });
 }
 
 /**
- * Current managed state for diagnostics: { running, unverified, pid, port } or null when no state is recorded. `unverified` is
+ * Current managed state for diagnostics: { running, unverified, pid, port, file } or null when no state is recorded. `unverified` is
  * a record whose Chrome has no readable start identity.
  */
 export function managedState(profileName) {
   const state = readState(browserStateDir(), profileName);
   if (!state) return null;
   const identity = chromeIdentity(state.chromePid, state.chromeStart);
-  return { running: identity === 'same', unverified: identity === 'unknown', pid: state.chromePid, port: state.port };
+  return { running: identity === 'same', unverified: identity === 'unknown', pid: state.chromePid, port: state.port, file: statePath(browserStateDir(), profileName) };
 }

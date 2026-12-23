@@ -933,6 +933,8 @@ describe.runIf(NODE_22_OR_NEWER)('launcher run, enable, disable, doctor', () => 
       const result = launcher(sb, ['run'], { FAKE_NPX_ID: 'nostart' });
       expect(result.status).not.toBe(0);
       expect(`${result.stdout}${result.stderr}`).toContain(`pid ${bystander.pid}`);
+      expect(`${result.stdout}${result.stderr}`).toContain(`delete ${join(browserStateDir(sb), 'omc.json')}`);
+      expect(`${result.stdout}${result.stderr}`).toContain('do not stop the process');
       expect(isAlive(bystander.pid as number)).toBe(true);
       expect(existsSync(join(browserStateDir(sb), 'omc.json'))).toBe(true);
     } finally {

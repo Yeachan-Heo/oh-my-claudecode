@@ -130,13 +130,14 @@ export function recordedStartIdentity(pid) {
     return identity === 'absent' ? null : identity;
   }
   if (process.platform === 'linux') {
+    // Linux records field 22 of /proc only. ps would give date text that never equals that number, so a readable record would
+    // look like another process; an unreadable /proc entry is unknown.
     try {
       const stat = readFileSync(`/proc/${pid}/stat`, 'utf8');
       // Field 22 is the start time; the fields after the command name start at its closing parenthesis.
-      const start = stat.slice(stat.lastIndexOf(')') + 2).split(' ')[19];
-      if (start) return start;
+      return stat.slice(stat.lastIndexOf(')') + 2).split(' ')[19] || null;
     } catch {
-      // No readable /proc entry: ask ps below.
+      return null;
     }
   }
   const ps = spawnSync('ps', ['-o', 'lstart=', '-p', String(pid)], { encoding: 'utf8' });
