@@ -3015,6 +3015,9 @@ def tick(state):
             raise OSError(f'the pause file {PAUSE_FILE} could not be removed: the removal is at the next tick tried again')
         state.pop('unlink_pending', None)
         log('RESUMED (pause file removed on retry): waiting tool calls continue')
+    # any pause (five-hour, weekly or a model bucket) can last for days: the hook, its interpreter or the settings entry can be removed meanwhile
+    if any_active(state) and (LAST_WIRING_CHECK[0] is None or time.monotonic() - LAST_WIRING_CHECK[0] >= A.warn_every):
+        hook_check('pause')
     usage = read_usage()
     pct, reset_ts, age = usage['five'][0], usage['five'][1], usage['age']
     problem = usage['problem']
@@ -3039,9 +3042,7 @@ def tick(state):
             model_weekly_tick(state, usage)
             return
     else:
-        # paused: the hook, its interpreter or the settings entry can be removed while a pause lasts for hours
-        if LAST_WIRING_CHECK[0] is None or time.monotonic() - LAST_WIRING_CHECK[0] >= A.warn_every:
-            hook_check('pause')
+        # paused: the five-hour pause is left as soon as the window resets early, or when the reset time is reached
         if fresh and pct < RESUME_BELOW:
             leave_pause(state, f'window reset seen early: 5h {pct} %')
             return
