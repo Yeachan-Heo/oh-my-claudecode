@@ -3,7 +3,7 @@
  * the server instructions and the start-up warning for unknown group names.
  */
 import { spawn, type ChildProcess } from 'child_process';
-import { mkdtempSync, rmSync } from 'fs';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
@@ -15,9 +15,10 @@ import { OPT_IN_GROUPS } from '../../../scripts/lib/tool-groups.mjs';
 const PROJECT_ROOT = join(import.meta.dirname, '../../..');
 const ALL_GROUPS = OPT_IN_GROUPS.join(',');
 
-// The environment of the budget tests: every opt-in group on, plus every gate switch the tree knows (OMC_ACP for acp).
-// A registration gated by a new OMC_* switch adds it to this object.
-const ALL_GATES = { OMC_ENABLE_TOOLS: ALL_GROUPS, OMC_ACP: '1' };
+// The environment of the budget tests: every opt-in group on, plus every gate switch the tree knows. A switch that a
+// registration checks (OMC_ACP for acp_run) belongs here; a tree with a new gate adds it to this object. A provider key
+// (FAL_KEY) and a fal model per kind in the config file (written in beforeAll) register the media tools, so both are set here too.
+const ALL_GATES = { OMC_ENABLE_TOOLS: ALL_GROUPS, OMC_ACP: '1', FAL_KEY: 'test-key' };
 
 /** A registered tool of the given category: the index reads only the name and the category. */
 const tool = (name: string, category: string): ToolDef => ({ name, category }) as unknown as ToolDef;
@@ -110,11 +111,13 @@ const BUDGET_BYTES: Record<string, number> = {
   document: 550,
   review: 3000,
   secrets: 1100,
+  media: 2400, // video_generate and music_generate with FAL_KEY and the fal models written in beforeAll; estimated by hand, not measured yet
 };
 
 let savedHome: string | undefined;
 let savedOmcHome: string | undefined;
 let savedXdgConfigHome: string | undefined;
+let savedClaudeConfigDir: string | undefined;
 let savedCwd: string;
 let emptyHome: string;
 
@@ -129,6 +132,15 @@ beforeAll(() => {
   process.env.HOME = emptyHome;
   process.env.OMC_HOME = join(emptyHome, 'omc-home');
   delete process.env.XDG_CONFIG_HOME;
+  // The media config is read from the Claude config dir: a fresh one that holds only the media models above, so a developer's settings do not change the budget.
+  savedClaudeConfigDir = process.env.CLAUDE_CONFIG_DIR;
+  process.env.CLAUDE_CONFIG_DIR = join(emptyHome, 'claude-config');
+  // The media tools register from the config file: a fal model for each kind (media-providers.mjs, readMediaConfig).
+  mkdirSync(process.env.CLAUDE_CONFIG_DIR, { recursive: true });
+  writeFileSync(
+    join(process.env.CLAUDE_CONFIG_DIR, '.omc-config.json'),
+    JSON.stringify({ media: { models: { video: { fal: 'fal-ai/video-test' }, music: { fal: 'fal-ai/music-test' } } } }),
+  );
   process.chdir(emptyHome);
 });
 
@@ -140,6 +152,8 @@ afterAll(() => {
   else process.env.OMC_HOME = savedOmcHome;
   if (savedXdgConfigHome === undefined) delete process.env.XDG_CONFIG_HOME;
   else process.env.XDG_CONFIG_HOME = savedXdgConfigHome;
+  if (savedClaudeConfigDir === undefined) delete process.env.CLAUDE_CONFIG_DIR;
+  else process.env.CLAUDE_CONFIG_DIR = savedClaudeConfigDir;
   rmSync(emptyHome, { recursive: true, force: true });
 });
 
@@ -156,7 +170,7 @@ describe('default registry', () => {
   });
 
   it('keeps the default ListTools payload free of instructions', () => {
-    expect(optInInstructions(getEnabledTools(undefined, buildAllTools({})))).toBeUndefined();
+    expect(optInInstructions(buildAllTools({}))).toBeUndefined();
   });
 
   it('registers project_memory_remove_directive only when the memory-directives group is named', () => {
@@ -183,20 +197,14 @@ describe('OMC_ENABLE_TOOLS budget', () => {
     }
   });
 
-  // Groups whose tools are not in this tree yet. Their budget rows are checked only for being empty, so a tool that lands in one
-  // of them fails here until the group leaves this list. Every other group must list at least one tool, so a row that stops
-  // registering its tools, or a tool that loses its category, fails the budget test rather than passing on zero bytes.
-  const GROUPS_WITHOUT_TOOLS: string[] = [];
+  // Every group must list at least one tool, so a row that stops registering its tools, or a tool that loses its category,
+  // fails the budget test rather than passing on zero bytes.
   const toolsOfGroup = (group: string) =>
     buildAllTools(ALL_GATES).filter((tool) => tool.category === group);
 
   for (const group of OPT_IN_GROUPS) {
     it(`keeps the ListTools entries of group ${group} within ${BUDGET_BYTES[group]} bytes`, () => {
       const tools = toolsOfGroup(group);
-      if (GROUPS_WITHOUT_TOOLS.includes(group)) {
-        expect(tools, `group ${group} has no tools in this tree`).toHaveLength(0);
-        return;
-      }
       expect(tools.length, `group ${group} must register its tools`).toBeGreaterThan(0);
       const entries = buildListToolsResponse('', tools).tools;
       const bytes = entries.reduce((sum, entry) => sum + Buffer.byteLength(JSON.stringify(entry)), 0);
@@ -223,7 +231,7 @@ describe('OMC_ENABLE_TOOLS budget', () => {
 
   it('names every group that this tree registers behind a gate or by plain enablement, under every gate on', () => {
     expect(optInInstructions(buildAllTools(ALL_GATES))).toBe(
-      'Opt-in tool groups on: sqlite, mermaid, archive, conflict, github, gitlab, telegram, codegraph, hindsight, research, ssh, ssh-files, remote, image, path, geoip, memory-directives, patch, encoding, acp, binary, sandbox, effect, artifact, x, custom, document, review, secrets',
+      'Opt-in tool groups on: sqlite, mermaid, archive, conflict, github, gitlab, telegram, codegraph, hindsight, research, ssh, ssh-files, remote, image, path, geoip, memory-directives, patch, encoding, acp, binary, sandbox, effect, artifact, x, custom, document, review, secrets, media',
     );
   });
 
@@ -288,9 +296,7 @@ describe('OMC_ENABLE_TOOLS budget', () => {
 
   it('gives the acp instruction only together with the ACP switch, as it registers acp_run only then', () => {
     expect(optInInstructions(buildAllTools({ OMC_ENABLE_TOOLS: 'acp' }))).toBeUndefined();
-    expect(optInInstructions(buildAllTools({ OMC_ENABLE_TOOLS: 'acp', OMC_ACP: '1' }))).toBe(
-      'Opt-in tool groups on: acp',
-    );
+    expect(optInInstructions(buildAllTools({ OMC_ENABLE_TOOLS: 'acp', OMC_ACP: '1' }))).toBe('Opt-in tool groups on: acp');
     expect(
       optInInstructions(buildAllTools({ OMC_ENABLE_TOOLS: 'acp', OMC_ACP: '1', OMC_DISABLE_TOOLS: 'acp' })),
     ).toBeUndefined();

@@ -858,6 +858,7 @@
       "TeamCliAccount",
       "TeamConfigBlock",
       "TeamCostMode",
+      "TeamCustomProviderConfig",
       "TeamOpsConfig",
       "TeamRoleAssignmentSpec",
       "TeamRoleProvider",

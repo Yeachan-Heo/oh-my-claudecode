@@ -47,8 +47,9 @@ const EXPECTED_LINUX: Record<string, number> = {
   UserPromptExpansion: 1,
   SessionStart: 8,
   PreToolUse: 6,
-  PermissionRequest: 1,
-  PostToolUse: 3,
+  PermissionRequest: 3,
+  Notification: 2,
+  PostToolUse: 5, // media-wake.mjs (matcher ^mcp__plugin_oh-my-claudecode_t__(video|music)_generate$) adds one non-trusted entry: 2 processes
   PostToolUseFailure: 2,
   SubagentStart: 2,
   SubagentStop: 2,
@@ -64,8 +65,9 @@ const EXPECTED_WINDOWS: Record<string, number> = {
   UserPromptExpansion: 1,
   SessionStart: 12,
   PreToolUse: 6,
-  PermissionRequest: 1,
-  PostToolUse: 3,
+  PermissionRequest: 4,
+  Notification: 3,
+  PostToolUse: 6, // media-wake.mjs (matcher ^mcp__plugin_oh-my-claudecode_t__(video|music)_generate$) adds one non-trusted entry: 3 processes
   PostToolUseFailure: 3,
   SubagentStart: 3,
   SubagentStop: 3,
