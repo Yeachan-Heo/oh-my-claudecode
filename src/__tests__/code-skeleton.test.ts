@@ -1,8 +1,13 @@
-import { describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import * as sg from '@ast-grep/napi';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+
+import { setSecret } from '../../scripts/lib/secret-store.mjs';
 
 // @ts-expect-error Local hook helper is a JS module loaded directly by the tests.
-import { codeSkeleton } from '../../scripts/lib/code-skeleton.mjs';
+import { codeSkeleton, writeReadSkeleton } from '../../scripts/lib/code-skeleton.mjs';
 
 function errorCount(language: 'TypeScript' | 'Python', source: string): number {
   let count = 0;
@@ -147,5 +152,44 @@ describe('code skeleton of a large source file (OMC_READ_SKELETON)', () => {
   it('returns null for a file without an elidable body and for an unsupported extension', () => {
     expect(codeSkeleton('/work/short.ts', 'export function f() {\n  return 1;\n}\n', 'short.ts')).toBeNull();
     expect(codeSkeleton('/work/notes.md', tsSource(40, 72), 'notes.md')).toBeNull();
+  });
+});
+
+describe('the read skeleton with a stored secret (OMC_ENABLE_TOOLS=secrets)', () => {
+  const VALUE = 'sk-skeleton-secret-5d1e';
+  let home: string;
+  let root: string;
+  let saved: Record<string, string | undefined>;
+
+  beforeEach(() => {
+    saved = { OMC_HOME: process.env.OMC_HOME, OMC_ENABLE_TOOLS: process.env.OMC_ENABLE_TOOLS };
+    home = mkdtempSync(join(tmpdir(), 'omc-skeleton-home-'));
+    root = mkdtempSync(join(tmpdir(), 'omc-skeleton-root-'));
+    process.env.OMC_HOME = home;
+    process.env.OMC_ENABLE_TOOLS = 'secrets';
+    setSecret(join(home, 'secrets'), { name: 'SKELETON_KEY', kind: 'env', value: VALUE });
+  });
+
+  afterEach(() => {
+    for (const [name, value] of Object.entries(saved)) {
+      if (value === undefined) delete process.env[name];
+      else process.env[name] = value;
+    }
+    rmSync(home, { recursive: true, force: true });
+    rmSync(root, { recursive: true, force: true });
+  });
+
+  it('keeps the value out of a signature in the skeleton file under state/skeleton', () => {
+    const original = tsSource(40, 72).replace('export function fn1(a: number): number {', `export function fn1(a: number, token = '${VALUE}'): number {`);
+    const file = join(root, 'big.ts');
+    writeFileSync(file, original);
+    expect(codeSkeleton(file, original, 'big.ts')).toContain(VALUE);
+
+    const written: string | null = writeReadSkeleton(file, root, 'big.ts');
+    expect(written).not.toBeNull();
+    expect(written).toContain(join('state', 'skeleton'));
+    const text = readFileSync(written as string, 'utf-8');
+    expect(text).toContain("export function fn1(a: number, token = '[REDACTED]'): number {");
+    expect(text).not.toContain(VALUE);
   });
 });
