@@ -291,6 +291,18 @@ describe('council diff masking', () => {
     expect(masked).not.toContain('correct-horse-battery');
   });
 
+  it('names a quoted documentation file by its header, so its hunks are documentation', () => {
+    const diff = [
+      'diff --git "a/docs/przegl\\304\\205d.md" "b/docs/przegl\\304\\205d.md"',
+      '--- "a/docs/przegl\\304\\205d.md"',
+      '+++ "b/docs/przegl\\304\\205d.md"',
+      '@@ -1 +1 @@',
+      '+Use the flag OMC_COUNCIL_LIMIT_STEP to set it.',
+      '',
+    ].join('\n');
+    expect(diffSources(diff).map((source) => source.doc)).toEqual([true]);
+  });
+
   it('reads a rename as code only when both of its names are code files', () => {
     const diff = [
       'diff --git a/config/app.yml b/config/app.ts',

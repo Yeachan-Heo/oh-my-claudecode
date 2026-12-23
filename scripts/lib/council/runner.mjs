@@ -181,7 +181,8 @@ function maskDiffLine(line, code, unmarked) {
 export function diffSources(diff) {
   if (!diff) return [];
   return diff.split(/(?=^diff --git )/m).filter(Boolean).map((chunk) => {
-    const name = /^diff --git a\/.* b\/(.*?)\r?$/m.exec(chunk)?.[1] ?? 'git diff';
+    const names = headerNames(chunk.split('\n'));
+    const name = names?.[1] ?? 'git diff';
     return sourceFromFile(name, chunk);
   });
 }
