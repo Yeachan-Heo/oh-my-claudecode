@@ -72,13 +72,18 @@ const CAT_HEREDOC = /^\$\(\s*cat\s+<<-?(['"])([^'"\s]+)\1[ \t]*\n([\s\S]*?)\n[ \
 // Marks a word that a shell expansion may change (a parameter, a command substitution, an arithmetic expansion, a
 // backquote, a PowerShell variable). Its text is not known, so a text or file argument with it refuses the write.
 const UNKNOWN_WORD = '\u0000';
+// A brace list (`{gh,pr}`, `/usr/bin/{gh,pr}`) that the shell expands into several words: the name it gives is not known.
+const BRACE_LIST = /\{[^{}]*,[^{}]*\}/;
 const EXPANSION_PARTS = new Set(['param', 'cmdsub', 'procsub', 'arith', 'backtick', 'group']);
 // Git subcommands that make or move commits, tags or branches: a push after one of them in the same command sends refs and
 // commits that the hook cannot know yet.
 const COMMIT_MAKERS = new Set(['commit', 'merge', 'rebase', 'cherry-pick', 'am', 'reset', 'checkout', 'switch', 'pull', 'revert', 'update-ref']);
 // `branch` and `tag` make or move a ref only when they name one and do not list or delete refs (see makesRef).
 const REF_VERBS = new Set(['branch', 'tag']);
-const REF_LIST_FLAGS = new Set(['-l', '--list', '-d', '-D', '--delete', '--show-current', '--contains', '--no-contains', '--merged', '--no-merged', '--points-at', '--sort', '--format', '--column']);
+// The options that list or delete refs. --sort, --format and --column do not: with a name they still create one (measured with git 2.47).
+const REF_LIST_FLAGS = new Set(['-l', '--list', '-d', '-D', '--delete', '--show-current', '--contains', '--no-contains', '--merged', '--no-merged', '--points-at']);
+// The options that take their value in the next word (`--sort refname`): that word is no ref name.
+const REF_VALUE_FLAGS = new Set(['--sort', '--format']);
 // Git subcommands that change the branch HEAD names: a bare push after one of them has no known upstream. A rebase changes
 // the branch only with a branch argument (see rebaseNamesBranch), so it is read in shellSends.
 const BRANCH_MAKERS = new Set(['checkout', 'switch']);
@@ -393,6 +398,7 @@ function powerShellCommands(command) {
 
 // The name of a command word: its basename without a directory or an .exe suffix.
 function commandName(word) {
+  if (BRACE_LIST.test(word)) return UNKNOWN_WORD;
   const name = basename(word.replace(/\\/g, '/')).replace(/\.exe$/i, '');
   // An expansion that holds the last slash (`${GH:-/usr/bin/gh}`, `$(cat /x/tool)`, `$CMD`) leaves its `}`, `)`, backtick or `$`,
   // or the marker itself, in the name: what follows the slash is then no name, so it is unknown. A word with no expansion is
@@ -651,7 +657,8 @@ function configuredRemotes(dir) {
   if (listing === null) return null;
   const remotes = new Map();
   for (const line of listing.split('\n')) {
-    const match = /^(\S+)\t(.+) \((fetch|push)\)$/.exec(line);
+    // A partial clone adds its filter after the fetch address: `origin\tURL (fetch) [blob:none]`.
+    const match = /^(\S+)\t(.+) \((fetch|push)\)(?: \[[^\]]*\])?$/.exec(line);
     if (match === null) continue;
     const [, name, url, kind] = match;
     if (!remotes.has(name)) remotes.set(name, { name, fetch: [], urls: [] });
@@ -663,11 +670,38 @@ function configuredRemotes(dir) {
 
 // Whether a `branch` or `tag` command makes or moves a ref: it names one (an operand after the subcommand) and does not list,
 // delete or show refs. `git branch` and `git tag` alone list them, and `git branch -d old` deletes one; neither sends a commit.
+// Measured with git 2.47: `branch --color never` and `branch --abbrev 7` make a ref (the value is a name); `branch -a x`, `branch -r x`
+// are refused by git, so they make none; `branch -u origin/main x` needs x to exist; `tag -v v0` verifies a tag that must exist.
 function makesRef(subcommand, argv, at) {
   if (!REF_VERBS.has(subcommand)) return false;
   const words = argv.slice(at + 1);
   if (words.some((word) => REF_LIST_FLAGS.has(word.split('=')[0]) || /^-n\d*$/.test(word))) return false;
-  return words.some((word) => !word.startsWith('-'));
+  if (subcommand === 'branch' && words.some((word) => upstreamOption(word) || remoteListOption(word))) return false;
+  if (subcommand === 'tag' && words.some((word) => word === '-v' || word === '--verify')) return false;
+  for (let i = 0; i < words.length; i += 1) {
+    const word = words[i];
+    if (word === '--') return i + 1 < words.length;
+    if (REF_VALUE_FLAGS.has(word)) i += 1;
+    else if (!word.startsWith('-')) return true;
+  }
+  return false;
+}
+
+// The option of git branch that sets or unsets the upstream of a branch: -u (a short cluster such as -upub/main carries the
+// value), --set-upstream-to, --unset-upstream. It makes no ref: git refuses a branch that does not exist.
+function upstreamOption(word) {
+  if (word.startsWith('--')) return word === '--unset-upstream' || word === '--set-upstream' || word.startsWith('--set-upstream-to');
+  return /^-[A-Za-z]*u/.test(word);
+}
+
+// The option of git branch that lists all or remote-tracking refs (-a, -r, --all, --remotes). git refuses a branch name with it.
+function remoteListOption(word) {
+  return word === '--all' || word === '--remotes' || /^-(?!-)[A-Za-z]*[ar]/.test(word);
+}
+
+// Whether a git branch command sets or unsets the upstream of a branch: the remote a bare push takes changes with it.
+function setsUpstream(argv, at) {
+  return argv.slice(at + 1).some(upstreamOption);
 }
 
 // The operands of git push after its subcommand (the remote, then the refspecs), its long option names, whether it deletes,
@@ -994,7 +1028,7 @@ function shellSends(command, cwd, powershell, heredocs, state = { changed: false
     if (name === 'git') {
       const { subcommand, index: at } = gitInvocation(argv, dir);
       if (COMMIT_MAKERS.has(subcommand) || makesRef(subcommand, argv, at)) state.changed = true;
-      if (BRANCH_MAKERS.has(subcommand) || (subcommand === 'rebase' && rebaseNamesBranch(argv, at))) {
+      if (BRANCH_MAKERS.has(subcommand) || (subcommand === 'rebase' && rebaseNamesBranch(argv, at)) || (subcommand === 'branch' && setsUpstream(argv, at))) {
         state.branched = true;
       }
     }

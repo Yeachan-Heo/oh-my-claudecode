@@ -771,6 +771,49 @@ describe('public boundary guard: gh flags, unreadable text, shell forms and push
     expect(reasonOf(bash('git tag -a v9 -m m && git push origin v9'))).toContain('in the same command');
   });
 
+  it('refuses a bare push after a branch command that sets or unsets the upstream, and reads a named push', () => {
+    writeConfig({ publicRemotes: ['git@example.org:priv/*'] });
+    expect(reasonOf(bash('git branch --set-upstream-to=pub/main && git push'))).toContain('in the same command');
+    expect(reasonOf(bash('git branch -upub/main && git push'))).toContain('in the same command');
+    expect(reasonOf(bash('git branch -u pub/main && git push'))).toContain('in the same command');
+    expect(reasonOf(bash('git branch --unset-upstream && git push'))).toContain('in the same command');
+    expect(reasonOf(bash(`git branch --set-upstream-to=pub/main && git push origin ${branch}`))).toBeNull();
+    expect(reasonOf(bash('git branch -u pub/main'))).toBeNull();
+  });
+
+  it('makes a ref only for a name: listing, verifying and -a or -r make none, while --color, --abbrev, --sort or --format with a name create one', () => {
+    writeConfig({ publicRemotes: ['git@example.org:priv/*'] });
+    expect(reasonOf(bash(`git tag -v v0 && git push origin ${branch}`))).toBeNull();
+    expect(reasonOf(bash(`git branch -a --color never && git push origin ${branch}`))).toBeNull();
+    expect(reasonOf(bash(`git branch -r newx && git push origin ${branch}`))).toBeNull();
+    expect(reasonOf(bash(`git branch --sort refname && git push origin ${branch}`))).toBeNull();
+    expect(reasonOf(bash(`git branch --color never && git push origin ${branch}`))).toContain('in the same command');
+    expect(reasonOf(bash(`git branch --abbrev 7 && git push origin ${branch}`))).toContain('in the same command');
+    expect(reasonOf(bash(`git branch --sort=refname newd && git push origin ${branch}`))).toContain('in the same command');
+    expect(reasonOf(bash(`git tag --sort=refname tg1 && git push origin ${branch}`))).toContain('in the same command');
+  });
+
+  it('leaves out the refs of a partial-clone remote, whose fetch line carries its filter, so a push to another public remote reads only its own commits', () => {
+    writeConfig({ publicRemotes: ['git@example.org:priv/*'] });
+    commitNotes('/home/ala/x\n', 'old public history');
+    git(['remote', 'add', 'mirror', 'git@example.org:priv/mirror']);
+    git(['remote', 'add', 'fork', 'git@example.org:priv/fork']);
+    git(['update-ref', 'refs/remotes/mirror/main', 'HEAD']);
+    git(['config', 'remote.mirror.partialclonefilter', 'blob:none']);
+    try {
+      expect(reasonOf(bash('git push fork HEAD'))).toBeNull();
+    } finally {
+      git(['remote', 'remove', 'mirror']);
+      git(['remote', 'remove', 'fork']);
+    }
+  });
+
+  it('refuses a shell text whose command word is a brace list, since the shell runs the commands the list gives', () => {
+    expect(reasonOf(bash("bash -c '{gh,pr,create,--body,/home/ala/x}'"))).toContain('cannot be read');
+    expect(reasonOf(bash("bash -c '/usr/bin/{gh,pr} create --body /home/ala/x'"))).toContain('cannot be read');
+    expect(reasonOf(bash("bash -c '{ echo hi; }'"))).toBeNull();
+  });
+
   it('names the source of a push that names no commit, whatever the fetched refs are', () => {
     writeConfig({ publicRemotes: ['git@example.org:priv/*'] });
     expect(reasonOf(bash('git push origin tag v0-none'))).toContain('names no commit');
