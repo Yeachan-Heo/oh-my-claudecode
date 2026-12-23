@@ -193,7 +193,7 @@ function sameFile(path, expected) {
 
 function reconcileEmergencyPublicationTemps(filePath, authorizeState) {
   const directory = dirname(filePath);
-  const base = filePath.slice(directory.length + 1).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const base = basename(filePath).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
   const pattern = new RegExp(`^${base}\\.emergency-(journal\\.json|recovery\\.claim|quarantine\\.[0-9a-f-]{36}\\.payload)\\.(\\d+)\\.([^.]+)\\.([0-9a-f-]{36})\\.tmp$`, 'i');
   let names;
   try { names = readdirSync(directory); } catch (error) { return error?.code === 'ENOENT'; }
@@ -250,7 +250,7 @@ function recoveryGenerationsAuthorized(filePath, journal, authorizeState) {
  * claim publications are never attributable to the caller and must survive. */
 function hasUnattributableRecoveryClaimArtifact(filePath, recoveryClaim) {
   const directory = dirname(filePath);
-  const base = filePath.slice(directory.length + 1).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const base = basename(filePath).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
   const tempPattern = new RegExp(`^${base}\\.emergency-recovery\\.claim\\.\\d+\\.[^.]+\\.[0-9a-f-]{36}\\.tmp$`, 'i');
   try {
     if (readdirSync(directory).some((name) => tempPattern.test(name))) return true;
@@ -392,7 +392,12 @@ function recoverDeadEmergencyStateFile(filePath, authorizeState) {
     return removeOwnedEmergencyArtifacts(journalPath, journal, true);
   }
   if (hasPrimary) {
-    if (!hasQuarantine && journal.phase === 'prepared' && digest(filePath) === originalDigest) {
+    // The transaction already completed, or an unrelated replacement won before
+    // capture: the newer primary stays and only this journal is finished.
+    // An unreadable primary (digest null) is not evidence of a replacement.
+    const primaryDigest = digest(filePath);
+    if (!hasQuarantine && (journal.phase === 'published' || (journal.phase === 'prepared' && primaryDigest !== null && primaryDigest !== originalDigest))) return finalize();
+    if (!hasQuarantine && journal.phase === 'prepared' && primaryDigest === originalDigest) {
       if (intent === 'publish' && digest(payloadPath) !== intendedDigest) return false;
       if (!owned()) return false;
       if (!captureAndUnlinkPrimary(filePath, journal.quarantinePath, originalDigest)) {

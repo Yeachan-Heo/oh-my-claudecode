@@ -6,6 +6,8 @@ import { describe, expect, it } from 'vitest';
 const REPO_ROOT = join(__dirname, '..', '..');
 const CHILD_PROCESS_METHODS = new Set(['exec', 'execSync', 'execFile', 'execFileSync', 'spawn', 'spawnSync']);
 const INSTALLED_HOOK_TEMPLATE_ROOT = 'templates/hooks';
+// Hook library modules that no hooks.json entry or installed template names, so the scripts/ pattern cannot reach them.
+const HOOK_LIBRARY_SOURCES = ['scripts/lib/patch-targets.mjs'];
 
 interface ProductionSource {
   path: string;
@@ -43,7 +45,8 @@ function productionManifest(): ProductionSource[] {
   );
   const installedTemplates = walkFiles(join(REPO_ROOT, INSTALLED_HOOK_TEMPLATE_ROOT), (path) => path.endsWith('.mjs'));
 
-  return [...new Set([...sourceFiles, ...registeredScripts, ...installedTemplates])]
+  const hookLibraries = HOOK_LIBRARY_SOURCES.map((path) => join(REPO_ROOT, path));
+  return [...new Set([...sourceFiles, ...registeredScripts, ...installedTemplates, ...hookLibraries])]
     .sort()
     .map((path) => ({ path: toForwardSlash(relative(REPO_ROOT, path)), content: readFileSync(path, 'utf8') }));
 }
@@ -54,7 +57,8 @@ function genericHookManifest(): ProductionSource[] {
       .map((match) => join(REPO_ROOT, 'scripts', match[1]!)),
   );
   const installedTemplates = walkFiles(join(REPO_ROOT, INSTALLED_HOOK_TEMPLATE_ROOT), (path) => path.endsWith('.mjs'));
-  return [...new Set([...registeredScripts, ...installedTemplates])]
+  const hookLibraries = HOOK_LIBRARY_SOURCES.map((path) => join(REPO_ROOT, path));
+  return [...new Set([...registeredScripts, ...installedTemplates, ...hookLibraries])]
     .sort()
     .map((path) => ({ path: toForwardSlash(relative(REPO_ROOT, path)), content: readFileSync(path, 'utf8') }));
 }
@@ -326,8 +330,11 @@ const OWNED_NESTED_GIT_FILES = [
   'scripts/pre-tool-enforcer.mjs',
   'scripts/code-simplifier.mjs',
   'templates/hooks/code-simplifier.mjs',
+  'scripts/lib/patch-targets.mjs',
 ];
-const OWNED_NESTED_GIT_CALL_COUNT = 8;
+// Git child-process calls in the owned files: eight in the hooks and templates, plus the patchWriterRoot lookup in
+// scripts/lib/patch-targets.mjs, which the write guard reaches. Listing that file here also pins its timeout to BOUNDED_GIT_TIMEOUT_MS.
+const OWNED_NESTED_GIT_CALL_COUNT = 9;
 
 // Tier 2 (ownership): the owned #3493 sites must use the shared BOUNDED_GIT_TIMEOUT_MS
 // constant specifically — not merely "some positive timeout" (tier 1). This resolves the

@@ -859,12 +859,16 @@ export function extractModelProfileFlag(args: string[]): {
 
 /**
  * Add `--model <main>` for the profile's main model, unless the call already
- * names a model. Without a main model the args are returned unchanged.
+ * names a model. Without a main model the args are returned unchanged. The flag
+ * goes before a bare `--`: claude reads everything after it as positional text.
  */
 export function withProfileMainModel(args: string[], main: string | undefined): string[] {
   if (!main) return args;
-  if (args.some((arg) => arg === '--model' || arg.startsWith('--model='))) return args;
-  return [...args, '--model', main];
+  const end = args.indexOf('--');
+  const flags = end === -1 ? args : args.slice(0, end);
+  if (flags.some((arg) => arg === '--model' || arg.startsWith('--model='))) return args;
+  const at = end === -1 ? args.length : end;
+  return [...args.slice(0, at), '--model', main, ...args.slice(at)];
 }
 
 /**
