@@ -2102,7 +2102,8 @@ async function main() {
 
     // [CC] sets stop_hook_active when a Stop hook is already running.
     // Never emit another decision:block in that re-entrant path: doing so trips
-    // [CC]'s safety override for repeatedly blocked Stop hooks.
+    // [CC]'s safety override for repeatedly blocked Stop hooks. The discipline gate's block, below, is the exception:
+    // it is bounded by its own counter (MAX_BLOCKS_PER_EDIT per edit).
     //
     // That re-entry is also the Stop that carries the reviewer verdict for the
     // prompt we just blocked with, so it still has to be consumed: delegate for
@@ -2181,12 +2182,18 @@ async function main() {
 
       // Finalize a mission that expired during the forced continuation.
       await checkAutoresearch(directory, stateSessionId, data);
-      // Finalize gate on re-entry: it releases with a message and never blocks (see the re-entry note above).
+      // The finalize gate on re-entry releases with a message and never blocks (see the re-entry note above). The discipline
+      // gate may block here; its block spends its counter when it goes out.
       const reentryUltragoal = readStateFileWithSession(stateDir, globalStateDir, "ultragoal-state.json", sessionId);
       const reentryEndGate = evaluateEndGates({
         directory, omcRoot, sessionId: hasValidSessionId ? sessionId : "", data, reentry: true,
         ultragoalActive: reentryUltragoal.state?.active === true && !isUltragoalTerminalState(reentryUltragoal.state, omcRoot),
       });
+      if (reentryEndGate?.decision === "block") {
+        reentryEndGate.count();
+        emit({ decision: "block", reason: reentryEndGate.reason });
+        return;
+      }
       if (reentryEndGate) {
         emit(reentryEndGate);
         return;
@@ -2446,7 +2453,12 @@ async function main() {
         const finalizeText = finalizeGate ? (finalizeGate.reason ?? finalizeGate.systemMessage) : "";
         const finalizeBlocks = finalizeGate?.decision === "block";
         // An ultragoal block carries the finalize reason; it does not spend the finalize block budget, since the ultragoal blocks anyway.
-        const withFinalizeBlock = (reason) => (finalizeBlocks ? `${reason}\n${finalizeGate.reason}` : reason);
+        // A discipline reason carried the same way is a block that goes out, so it spends the discipline counter.
+        const withFinalizeBlock = (reason) => {
+          if (!finalizeBlocks) return reason;
+          if (finalizeGate.discipline) finalizeGate.count();
+          return `${reason}\n${finalizeGate.reason}`;
+        };
         // A hard release ends the Stop. A finalize block takes its place: no release row is written and no release text is sent.
         const finalizeBlock = () => {
           finalizeGate.count();
@@ -2572,8 +2584,7 @@ async function main() {
           }
 
           // The finalize gate adds its reason to this block; it does not block on its own here.
-          const ultragoalGate = finalizeGate;
-          emit(stopBlockOutput(ultragoalGate?.decision === "block" ? `${reason}\n${ultragoalGate.reason}` : reason));
+          emit(stopBlockOutput(withFinalizeBlock(reason)));
           return;
         }
         const newCount = (ultragoal.state.reinforcement_count || 0) + 1;
@@ -2608,8 +2619,7 @@ async function main() {
         }
 
         // The finalize gate adds its reason to this block; it does not block on its own here.
-        const ultragoalGate = finalizeGate;
-        emit(stopBlockOutput(ultragoalGate?.decision === "block" ? `${reason}\n${ultragoalGate.reason}` : reason));
+        emit(stopBlockOutput(withFinalizeBlock(reason)));
         return;
       }
     }

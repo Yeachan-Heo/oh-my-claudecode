@@ -1,8 +1,11 @@
 // End gates of the Stop hook. Each gate returns nothing (no effect) or a Stop output: a block, or a release that carries
-// a system message. The finalize gate blocks a completion claim while the finalize receipts for HEAD are missing.
+// a system message. The discipline gate runs first; its block carries its own count() (state/sessions/<id>/discipline.json).
+// The finalize gate blocks a completion claim while the finalize receipts for HEAD are missing.
 // The gate blocks at most MAX_BLOCKS_PER_HEAD times per session and HEAD, counted in state/sessions/<id>/finalize-gate.json.
-// A config that cannot be read blocks the same way, with its parse error. The count is written by the block's count() when the caller emits the block; a caller whose own block already carries the
-// reason (an ultragoal Stop) does not call it. A re-entrant Stop (stop_hook_active) is never blocked by this gate: it releases with a message.
+// A config that cannot be read blocks the same way, with its parse error. A block's count() writes its counter, and the caller
+// calls it only when the block goes out. An ultragoal Stop whose block carries the finalize reason does not call the finalize
+// count(), but does call the discipline count(). A re-entrant Stop (stop_hook_active) is never blocked by the finalize gate:
+// it releases with a message. The discipline gate may block a re-entrant Stop; its counter bounds that block like any other.
 import { Buffer } from 'node:buffer';
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
@@ -60,8 +63,7 @@ function gate({ directory, omcRoot, sessionId, data, reentry, ultragoalActive })
   if (sessionId && SESSION_ID_RE.test(sessionId) && disciplineOn()) {
     try {
       const block = disciplineStopBlock(join(sessionDir(omcRoot, sessionId), DISCIPLINE_STATE_FILE), messageTail(data));
-      // The discipline gate records its block while it reads the counters, so count() has nothing left to write.
-      if (block) return { ...block, count: () => {} };
+      if (block) return block;
     } catch { /* the discipline gate never breaks the stop */ }
   }
   if (process.env.OMC_FINALIZE !== '1' || !sessionId || !SESSION_ID_RE.test(sessionId)) return null;
@@ -115,7 +117,7 @@ function gate({ directory, omcRoot, sessionId, data, reentry, ultragoalActive })
 }
 
 /**
- * The gate for one Stop. Returns null (nothing to say), a block `{ decision: "block", reason }`, or a release with a
+ * The gate for one Stop. Returns null (nothing to say), a block `{ decision: "block", reason, count }`, or a release with a
  * system message. `reentry` is true when the host set stop_hook_active. A failure inside the gate has no effect on the
  * stop: the result is null, so the caller's own output still goes out.
  */

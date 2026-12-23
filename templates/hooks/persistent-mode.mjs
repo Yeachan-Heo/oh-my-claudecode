@@ -1574,8 +1574,14 @@ async function main() {
 
       // Finalize a mission that expired during the forced continuation.
       await checkAutoresearch(directory, stateSessionId, data);
-      // The finalize gate on re-entry releases with a message and never blocks.
+      // The finalize gate on re-entry releases with a message and never blocks. The discipline gate may block here; its block
+      // spends its counter when it goes out.
       const reentryEndGate = evaluateEndGates({ directory, omcRoot, sessionId: hasValidSessionId ? sessionId : "", data, reentry: true });
+      if (reentryEndGate?.decision === "block") {
+        reentryEndGate.count();
+        console.log(JSON.stringify({ decision: "block", reason: reentryEndGate.reason }));
+        return;
+      }
       console.log(JSON.stringify(reentryEndGate ?? { continue: true, suppressOutput: true }));
       return;
     }

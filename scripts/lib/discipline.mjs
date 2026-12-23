@@ -148,7 +148,9 @@ export function recordDisciplineEvent(path, { toolName, command, filePath, faile
 
 /**
  * The Stop gate: a block when the last edit has no passing check after it and the message claims completion. After
- * MAX_BLOCKS_PER_EDIT blocks for one edit it releases the stop. Returns null when there is nothing to say.
+ * MAX_BLOCKS_PER_EDIT blocks for one edit it releases the stop. Returns null when there is nothing to say. The block
+ * does not spend its counter by itself: the caller calls `count()` when the block goes out as a block. A caller that
+ * releases the Stop instead (a soft exit) does not call it, so the release spends nothing.
  */
 export function disciplineStopBlock(path, message) {
   const state = readState(path);
@@ -158,6 +160,13 @@ export function disciplineStopBlock(path, message) {
   if (!claimsCompletion(message)) return null;
   const blocks = state.blockedSeq === edit && Number.isInteger(state.blocks) ? state.blocks : 0;
   if (blocks >= MAX_BLOCKS_PER_EDIT) return null;
-  update(path, (current) => ({ ...current, blockedSeq: edit, blocks: blocks + 1 }));
-  return { decision: 'block', reason: STOP_REASON };
+  return {
+    decision: 'block',
+    reason: STOP_REASON,
+    discipline: true,
+    count: () => update(path, (current) => {
+      const spent = current.blockedSeq === edit && Number.isInteger(current.blocks) ? current.blocks : 0;
+      return { ...current, blockedSeq: edit, blocks: spent + 1 };
+    }),
+  };
 }

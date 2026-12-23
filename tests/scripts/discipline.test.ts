@@ -75,6 +75,12 @@ function stop(message: string) {
   return evaluateEndGates({ directory: ws, omcRoot: omcRootOfState(), sessionId: SID, data: { last_assistant_message: message } });
 }
 
+/** A block that goes out spends its counter: the caller calls the block's count() when it emits the block. */
+function emitted(result: unknown): void {
+  expect(result).toMatchObject({ decision: 'block' });
+  (result as { count: () => void }).count();
+}
+
 /** The state file that the hooks wrote in the sandbox, and the omc root above it. */
 function omcRootOfState(): string {
   const found: string[] = [];
@@ -196,10 +202,37 @@ describe('the discipline gate in the end gates', () => {
         ultragoalActive: false,
         ...overrides,
       });
-      expect(gate({})).toMatchObject({ decision: 'block' });
-      expect(gate({ reentry: true })).toMatchObject({ decision: 'block' });
-      expect(gate({ data: { last_assistant_message: 'Done with the change, shall I run the tests?' } })).toMatchObject({ decision: 'block' });
+      emitted(gate({}));
+      emitted(gate({ reentry: true }));
+      emitted(gate({ data: { last_assistant_message: 'Done with the change, shall I run the tests?' } }));
       expect(gate({})).toBeNull();
+    } finally {
+      if (saved === undefined) delete process.env.OMC_DISCIPLINE;
+      else process.env.OMC_DISCIPLINE = saved;
+    }
+  });
+
+  it('does not spend the counter of a block that the caller releases instead, as an ultragoal soft exit does', () => {
+    const omcRoot = join(dir, 'omc');
+    const path = join(omcRoot, 'state', 'sessions', SID, 'discipline.json');
+    mkdirSync(join(omcRoot, 'state', 'sessions', SID), { recursive: true });
+    recordDisciplineEvent(path, { toolName: 'Edit', filePath: join(ws, 'src', 'a.ts') });
+    const saved = process.env.OMC_DISCIPLINE;
+    process.env.OMC_DISCIPLINE = '1';
+    try {
+      const gate = () => evaluateEndGates({
+        directory: ws,
+        omcRoot,
+        sessionId: SID,
+        data: { last_assistant_message: 'Done.' },
+        reentry: false,
+        ultragoalActive: true,
+      });
+      // A soft exit of an ultragoal Stop computes the block and releases the Stop without emitting it: nothing is counted.
+      for (let i = 0; i < 5; i += 1) expect(gate()).toMatchObject({ decision: 'block' });
+      // Emitted blocks spend the counter: after MAX_BLOCKS_PER_EDIT of them the gate releases.
+      for (let i = 0; i < 3; i += 1) emitted(gate());
+      expect(gate()).toBeNull();
     } finally {
       if (saved === undefined) delete process.env.OMC_DISCIPLINE;
       else process.env.OMC_DISCIPLINE = saved;
@@ -235,12 +268,12 @@ describe('Stop gate after PostToolUse counters', () => {
     expect(stop('Fixed the bug.')).toMatchObject({ decision: 'block' });
   });
 
-  it('releases the stop after three blocks for one edit, and a new edit blocks again', () => {
+  it('releases the stop after three emitted blocks for one edit, and a new edit blocks again', () => {
     process.env.OMC_DISCIPLINE = '1';
     POST_EDIT(ON);
-    expect(stop('Fixed the bug.')).toMatchObject({ decision: 'block' });
-    expect(stop('Fixed the bug.')).toMatchObject({ decision: 'block' });
-    expect(stop('Fixed the bug.')).toMatchObject({ decision: 'block' });
+    emitted(stop('Fixed the bug.'));
+    emitted(stop('Fixed the bug.'));
+    emitted(stop('Fixed the bug.'));
     expect(stop('Fixed the bug.')).toBeNull();
 
     POST_EDIT(ON);

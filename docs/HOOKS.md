@@ -923,7 +923,7 @@ Limits: the guard checks only the write tools listed above, so a `Bash` command 
 
 #### Discipline mode (`session-start.mjs`, `post-tool-verifier.mjs`, `end-gates.mjs`)
 
-Opt-in gates for development work (`scripts/lib/discipline.mjs`). Off by default. `omc discipline on|off|status` writes `~/.omc/discipline.json`. The session start adds a `<discipline>` directive. Each successful edit and each passing test, lint or typecheck run (no pipe, `||`, `;` or `&&`) is counted per session in `state/sessions/<id>/discipline.json`. The Stop gate blocks a completion claim while the last edit has no passing check after it, at most three times for that edit.
+Opt-in gates for development work (`scripts/lib/discipline.mjs`). Off by default. `omc discipline on|off|status` writes `~/.omc/discipline.json`. The session start adds a `<discipline>` directive. Each successful edit and each passing test, lint or typecheck run (no pipe, `||`, `;` or `&&`) is counted per session in `state/sessions/<id>/discipline.json`. The Stop gate blocks a completion claim while the last edit has no passing check after it, at most three times for that edit. The mode works only in an install as a plugin: the standalone install (`templates/hooks`) does not record edits, so its gate never blocks.
 
 | Variable | Default | Description |
 |----------|---------|-------------|
