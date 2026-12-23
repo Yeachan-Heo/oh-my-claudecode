@@ -101,6 +101,7 @@ export async function publishSession(input: PublishSessionInput): Promise<Publis
         lines: [
           `Publish ${input.sessionId}: ${session.messages.length} message(s), ${masked.masks} masked.`,
           `Destination: ${destination}.`,
+          'Masking recognizes known secret shapes and labels; review the messages before you consent.',
           'Anyone with the link can open the page. Re-run with --yes to publish.',
         ],
       };
