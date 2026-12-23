@@ -64,6 +64,13 @@ describe('omc refine exit codes when the rubric changed', () => {
     expect(process.exitCode).toBe(4);
   });
 
+  it('exits 1 for a round below 0 in record, which the rubric check does not reach', async () => {
+    const assessment = join(root, 'a.json');
+    writeFileSync(assessment, JSON.stringify({ pairId: 'p0', sha256: 'abc', judges: [] }));
+    await run(['record', runId, assessment, '--round=-1', '--candidate', candidate, '--guards', 'pass']);
+    expect(process.exitCode).toBe(1);
+  });
+
   it('exits 1 for another refusal of judge, such as an unknown run', async () => {
     await run(['judge', 'no-such-run', 'p0', '--candidate', candidate]);
     expect(process.exitCode).toBe(1);

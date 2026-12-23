@@ -1861,6 +1861,13 @@ const SUBSTITUTED_TEXT = /\$\(|`/;
 // A parameter expansion as substitutedStage reads a word: the text as written (wordValue keeps it), a $ that does not open a substitution ($x, ${x}, $1).
 // A $ in single quotes matches too: that refusal is an unread target, never a claim that the word runs.
 const PARAMETER_TEXT = /\$(?!\()/;
+// A whole $( ) substitution of echo with at most one plain word, or of printf with one: the guard reads its result, the word (or '' for echo alone).
+const READABLE_SUBSTITUTION = /^\$\((?:\s*echo(?:\s+([A-Za-z0-9_][\w./-]*))?|\s*printf\s+([A-Za-z0-9_][\w./-]*))?\s*\)$/;
+// The result of a substitution the guard reads (READABLE_SUBSTITUTION), or null for any other text: it may run several commands or give a result not known.
+function substitutionResult(text) {
+  const match = READABLE_SUBSTITUTION.exec(text);
+  return match === null ? null : (match[1] ?? match[2] ?? '');
+}
 // True when words name a push argument: a separate word equal to push, also after an option (`git --no-pager push`, `git -p push`). The guard does not know
 // which options take a value, so `--event push` and `--grep push` count too: the refusal is an unread target, not a claim that they push. `src/push.test.ts`
 // and `--no-push` are other words and do not count.
@@ -1885,7 +1892,9 @@ function substitutedStage(words) {
   // A parameter in the git subcommand: the call is unread whatever the variable holds (git $sub status), so it is refused.
   if (invocation && !invocation.label && PARAMETER_TEXT.test(invocation.subcommand)) return 'push';
   if (invocation && !invocation.label && SUBSTITUTED_TEXT.test(invocation.subcommand)) {
-    return /\bpush\b/.test(invocation.subcommand) || namesPushArgument([invocation.subcommand, ...invocation.args]) ? 'push' : null;
+    if (/\bpush\b/.test(invocation.subcommand) || namesPushArgument([invocation.subcommand, ...invocation.args])) return 'push';
+    // A substitution that is not read (`$(printf p; echo ush)`, a backtick text) may run another command or give a push: it is an unread push.
+    return substitutionResult(invocation.subcommand) === null ? 'push' : null;
   }
   const action = ghPrAction(words);
   if (action !== null && SUBSTITUTED_TEXT.test(action) && words.some((word) => /\bmerge\b/.test(word))) return 'merge';

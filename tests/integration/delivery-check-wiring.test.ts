@@ -369,6 +369,28 @@ describe('deliveryTargets', () => {
   });
 
   it.each([
+    ['a push after a variable holds the subcommand', 'sub=push; git $sub origin main', 'push'],
+    ['a push after a quoted variable holds the subcommand', 'sub=push; git "$sub" origin main', 'push'],
+    ['a push after a variable holds the program', '"$g" push origin main', 'push'],
+    ['a merge after a variable holds the gh group', 'gh $x merge 7', 'merge'],
+    ['a merge after a variable holds the gh pr action', 'gh pr "$a" 7', 'merge'],
+    ['a push that a substitution of echo names', 'git $(echo push) origin main', 'push'],
+    ['a subcommand substitution of two commands', 'git $(printf p; echo ush) origin main', 'push'],
+  ])('refuses %s as an unread %s target', (_name, command, stage) => {
+    expect(deliveryTargets(command, '/here').some((target) => target.unread === true && target.stage === stage)).toBe(true);
+  });
+
+  it.each([
+    ['an add of a file held in a variable', 'git add "$f"'],
+    ['a commit whose message is held in a variable', 'git commit -m "$m"'],
+    ['a log of a range held in a variable', 'git log $range'],
+    ['a status in a directory held in a variable', 'git -C "$d" status'],
+    ['a diff of two variables', 'git diff $a $b'],
+  ])('does not read %s as a push or merge', (_name, command) => {
+    expect(deliveryTargets(command, '/here')).toEqual([]);
+  });
+
+  it.each([
     ['a -C in a substitution of the git subcommand', "git $(echo '-C /other ')push origin main", 'push'],
     ['a -C in a substitution of the command word', "$(echo 'env -C /other ')git push origin main", 'push'],
     ['a -C in a backtick substitution of the git subcommand', "git `echo '-C /other '`push origin main", 'push'],
