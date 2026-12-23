@@ -948,7 +948,10 @@ describe.skipIf(process.platform === 'win32')('change window repository hooks', 
     // Another clone pushes a commit that this repository never fetched: the remote main now holds it, unknown here.
     const other = join(mkdtempSync(join(tmpdir(), 'omc-change-window-other-')), 'clone');
     dirs.push(dirname(other));
-    git(dirname(other), ['clone', '-q', remote, other]);
+    // The bare remote's HEAD points at master, so the clone names main and takes the identity makeRepo sets in the repository.
+    git(dirname(other), ['clone', '-q', '-b', 'main', remote, other]);
+    for (const key of ['user.email', 'user.name']) git(other, ['config', key, git(repo, ['config', '--get', key]).trim()]);
+    git(other, ['config', 'commit.gpgsign', 'false']);
     stageFile(other, 'c.txt');
     git(other, ['commit', '-q', '-m', 'unknown']);
     git(other, ['push', '-q', 'origin', 'HEAD:refs/heads/main']);
