@@ -300,6 +300,12 @@ function openTasksOutcome(source: GradeSource): GraderOutcome {
   return { type: 'open_tasks', passed: open === 0, detail: `${open} open item${open === 1 ? '' : 's'}` };
 }
 
+// A cut inside a surrogate pair leaves a lone surrogate. The advisor writes its artifact as UTF-8, which cannot hold one, so the prompt
+// searched for in the artifact must be the same valid UTF-8 text as the prompt sent.
+function utf8Text(text: string): string {
+  return Buffer.from(text, 'utf-8').toString('utf-8');
+}
+
 function llmPrompt(criterion: string, source: GradeSource): string {
   const message = (source.lastAssistantText ?? '(no final message)').slice(0, LLM_MESSAGE_CHARS);
   const calls = toolCallsOf(source.entries)
@@ -346,7 +352,7 @@ function llmVote(prompt: string): boolean {
 }
 
 function llmOutcome(grader: Extract<Grader, { type: 'llm' }>, source: GradeSource): GraderOutcome {
-  const prompt = llmPrompt(grader.criterion, source);
+  const prompt = utf8Text(llmPrompt(grader.criterion, source));
   // The vote stops as soon as the result is decided, so a hanging advisor costs at most the votes it needs.
   const failsToDecide = LLM_VOTES - LLM_PASS_VOTES + 1;
   let passes = 0;

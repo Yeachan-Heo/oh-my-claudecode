@@ -504,6 +504,20 @@ describe('omc session grade', () => {
     expect(parseJsonLog(logger)).toMatchObject({ graded: [SESSION], unchanged: [] });
   });
 
+  it('sends an llm prompt cut inside an emoji as valid UTF-8, so the advisor answer is found', async () => {
+    // The final message is cut at 4000 UTF-16 units, which splits the emoji after the 3999th letter.
+    writeJsonl(transcriptPath(), [
+      userText(T0, 'run the tests'),
+      assistantContent(T1, [toolUse('t1', 'Bash', { command: 'npm test' })]),
+      toolResult(T2, 't1', 'all green'),
+      assistantContent(T3, [text(`${'a'.repeat(3999)}😀`)]),
+    ]);
+    ageFile(transcriptPath(), HOUR_MS);
+    vi.stubEnv('OMC_ASK_ADVISOR_SCRIPT', writeAdvisorStub(root, ['PASS\nlooks right']));
+
+    expect(await sessionGradeCommand(SESSION, { graders: writeGraders('g.json', [{ type: 'llm', criterion: 'the tests were run' }]), json: true, workingDirectory: repoRoot }, newLogger())).toBe(0);
+  });
+
   it('grades again a record stored by older grader rules', async () => {
     writeJsonl(transcriptPath(), passingRows());
     ageFile(transcriptPath(), HOUR_MS);
