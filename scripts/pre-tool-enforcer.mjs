@@ -15,8 +15,8 @@ import { execFileSync } from 'child_process';
 import { fileURLToPath, pathToFileURL } from 'url';
 import { createRequire } from 'module';
 import { getClaudeConfigDir } from './lib/config-dir.mjs';
-import { privatePathMask } from './lib/jev-private-paths.mjs';
-import { downscaledReadInput } from './lib/png-resize.mjs';
+import { privatePathEntries, privatePathMask } from './lib/jev-private-paths.mjs';
+import { downscaledReadInput, isDownscaleCandidate } from './lib/png-resize.mjs';
 import { walkKernelPath, WRITE_PATH_FIELDS as PLAN_WRITE_PATH_FIELDS, WRITE_TOOLS as PLAN_WRITE_TOOLS } from './lib/kernel-path.mjs';
 import { PATCH_UNDO_TOOL, PATCH_WRITE_TOOL, patchTargetsOf, patchWriterRoot } from './lib/patch-targets.mjs';
 import { carefulLabel, freezeVerdict, guardOmcRoot, readGuardState } from './lib/session-guard.mjs';
@@ -36,6 +36,7 @@ import { resolveConfiguredAgentModel } from './lib/agent-model-config.mjs';
 import { isModelOverlayEnabled, rememberAgentCallModel, sessionDirFor } from './lib/model-overlay.mjs';
 import { BOUNDED_GIT_TIMEOUT_MS } from './lib/bounded-git-timeout.mjs';
 import { isSkillVisibleToUser } from './lib/skill-entitlements.mjs';
+import { bundledSkillKey, resolveSkillStatesFailOpen, skillStateDenialReason, skillStateOf, skillStatesEnabled } from './lib/skill-states.mjs';
 import { matchesOmcCliSubcommand } from './lib/omc-cli-match.mjs';
 import { isJevAppliedLogEnabled, isJevShadowOptedIn, jevModeFor, jevNoulOf, recordJevApplied, recordJevShadow, setJevHookContext, setJevSessionId } from './lib/jev-shadow.mjs';
 import { pointerSecretPath } from './lib/jev-pointer-secret-path.mjs';
@@ -482,7 +483,7 @@ function toSafeSkillName(name) {
  * loadSkillsFromDirectory's entitlement filter. Hidden skills must never be
  * suggested as invocable, even when their directory exists on disk.
  */
-let cachedCanonicalSkillRegistry = null;
+const canonicalSkillRegistryByDirectory = new Map();
 
 /**
  * Build the canonical bundled-skill registry exactly like the runtime loader
@@ -494,10 +495,12 @@ let cachedCanonicalSkillRegistry = null;
  * - the first claim of a name wins (seenNames dedup), so a directory whose
  *   name is claimed as another skill's alias is not registered under its own
  *   name.
+ * Skill states are read for `directory`, the working directory of the hook call, and the registry is cached per directory.
  * Returns Map<lowercaseName, primaryName>.
  */
-function buildCanonicalSkillRegistry() {
-  if (cachedCanonicalSkillRegistry) return cachedCanonicalSkillRegistry;
+function buildCanonicalSkillRegistry(directory) {
+  const cached = canonicalSkillRegistryByDirectory.get(directory);
+  if (cached) return cached;
   const registry = new Map();
   for (const skillsDir of getPluginSkillsDirs()) {
     let entries = [];
@@ -524,6 +527,8 @@ function buildCanonicalSkillRegistry() {
         continue;
       }
       const primary = toSafeSkillName(parsed.primary || entry.name);
+      // Opt-in skill states: a skill that is off under its registered name is left out, aliases included.
+      if (isSkillOffByState(primary, directory)) continue;
       const allNames = [primary, ...parsed.aliases.map(toSafeSkillName)];
       for (const candidate of allNames) {
         const key = candidate.toLowerCase();
@@ -532,7 +537,7 @@ function buildCanonicalSkillRegistry() {
       }
     }
   }
-  cachedCanonicalSkillRegistry = registry;
+  canonicalSkillRegistryByDirectory.set(directory, registry);
   return registry;
 }
 
@@ -632,7 +637,7 @@ function resolveBundledSkill(subagentType, directory) {
   if (agentDefinitionExists(foldedName, directory, namespaced)) return null;
   // Canonical registry first: covers primaries and aliases (incl. collisions
   // like learner -> skillify, cancel-ralph -> cancel).
-  const canonicalPrimary = buildCanonicalSkillRegistry().get(foldedName);
+  const canonicalPrimary = buildCanonicalSkillRegistry(directory).get(foldedName);
   if (canonicalPrimary) return { primary: canonicalPrimary };
   // Bare identifiers stop here: the directory shortcut is reserved for the
   // pinned plugin namespace so native/session-defined agents (e.g. `Plan`)
@@ -653,7 +658,10 @@ function resolveBundledSkill(subagentType, directory) {
       } catch {
         // Keep the directory name when the file cannot be parsed.
       }
-      return { primary: toSafeSkillName(primary) };
+      const safePrimary = toSafeSkillName(primary);
+      // Opt-in skill states: an off skill is not suggested under its registered name.
+      if (isSkillOffByState(safePrimary, directory)) return null;
+      return { primary: safePrimary };
     }
   }
   return null;
@@ -2690,6 +2698,45 @@ function isForceInheritEnabled() {
   return config.routing?.forceInherit === true;
 }
 
+// Opt-in skill states (OMC_SKILL_STATES=1, scripts/lib/skill-states.mjs). A skill that is off for this user is left out of
+// the registry and denied at the Skill tool. A config file that cannot be read enforces nothing; the other file still applies.
+let cachedSkillStateLists = null;
+let cachedSkillStateCwd;
+function skillStateListsForHook(cwd) {
+  if (!cachedSkillStateLists || cachedSkillStateCwd !== cwd) {
+    cachedSkillStateLists = resolveSkillStatesFailOpen({ cwd });
+    cachedSkillStateCwd = cwd;
+  }
+  return cachedSkillStateLists;
+}
+
+function isSkillOffByState(name, directory) {
+  return skillStatesEnabled() && skillStateOf(name, skillStateListsForHook(directory)).state === 'off';
+}
+
+// The skill name a Skill tool call gives, as the call gives it; undefined when it gives none.
+function rawSkillNameOf(data) {
+  const toolInput = data.toolInput || data.tool_input || {};
+  const rawSkill = toolInput.skill || toolInput.skill_name || toolInput.skillName || toolInput.command || '';
+  return typeof rawSkill === 'string' && rawSkill.trim() ? rawSkill.trim() : undefined;
+}
+
+function evaluateSkillStateDeny(rawSkillName, directory) {
+  if (!skillStatesEnabled()) return null;
+  const key = bundledSkillKey(rawSkillName, { skillsDirs: getPluginSkillsDirs(), cwd: directory });
+  if (!key) return null;
+  const state = skillStateOf(key, skillStateListsForHook(directory));
+  if (state.state !== 'off') return null;
+  return {
+    continue: true,
+    hookSpecificOutput: {
+      hookEventName: 'PreToolUse',
+      permissionDecision: 'deny',
+      permissionDecisionReason: skillStateDenialReason(key, state.by, { cwd: directory }),
+    },
+  };
+}
+
 function extractSkillName(toolInput) {
   if (!toolInput || typeof toolInput !== 'object') return null;
   const rawSkill = toolInput.skill || toolInput.skill_name || toolInput.skillName || toolInput.command || null;
@@ -2866,14 +2913,15 @@ ${hookOutput.additionalContext}`
   return merged;
 }
 
-// The real path of `path`; for a path that does not exist yet, the real path of its nearest existing ancestor with the rest appended.
+// The real path of `path` as realpathSync.native spells it: the plain realpathSync keeps an 8.3 short name on Windows (RUNNER~1), where git and os.tmpdir() may give the long one, so the paths compared must come from the native call. For a path that does not exist yet (ENOENT, or ENOTDIR when a parent is a file), the real path of its nearest existing ancestor with the rest appended. Any other error gives null, and the caller makes no copy.
 function realpathOfNearest(path) {
   const rest = [];
   let current = resolve(path);
   for (;;) {
     try {
-      return join(realpathSync(current), ...rest);
-    } catch {
+      return join(realpathSync.native(current), ...rest);
+    } catch (error) {
+      if (error?.code !== 'ENOENT' && error?.code !== 'ENOTDIR') return null;
       const parent = dirname(current);
       if (parent === current) return resolve(path);
       rest.unshift(basename(current));
@@ -2890,8 +2938,8 @@ function isWithin(path, root) {
 
 // Image downscale (OMC_IMAGE_DOWNSCALE=1, lib/png-resize.mjs): a full Read of a PNG above OMC_IMAGE_MAX_PX reads a copy of it. No copy is made when the
 // file, its real path or the copies directory lies outside the project (CLAUDE_PROJECT_DIR, else the working directory), in auto mode (an input changed
-// without a decision may be rejected there, as the Bash rewrite is also skipped), when a Read rule (deny or ask) sits in a settings file of this project or of the user (any such rule switches the function off for every read), when an organization policy source of the host exists (its policy is not read, so the presence alone counts: the managed settings files, the server-managed cache and the hybrid settings state of the config directory, the macOS managed preferences plists; on Windows and in WSL the function is always off), when the file or its real path is a private
-// path of OMC_JEV_COMPACT_PRIVATE_PATHS, or when a settings file cannot be read. The note names the original and both sizes.
+// without a decision may be rejected there, as the Bash rewrite is also skipped), when a Read rule (deny or ask) sits in a settings file of this project or of the user (any such rule switches the function off for every read), when an organization policy source of the host exists (its policy is not read, so the presence alone counts: the managed settings files, the server-managed cache and the hybrid settings state of the config directory, the macOS managed preferences plists; on Windows the `Settings` value under `HKLM` or `HKCU` `SOFTWARE\Policies\ClaudeCode` counts as well, and a Windows managed settings file counts like the file of the system; in WSL the function is always off), when the file or its real path is a private
+// path of OMC_JEV_COMPACT_PRIVATE_PATHS, when a settings file cannot be read, or when a path cannot be resolved (other than a missing one). The note names the original and both sizes.
 function imageDownscaleOf(toolName, toolInput, directory, stateDir, permissionMode) {
   if (process.env.OMC_IMAGE_DOWNSCALE !== '1' || toolName !== 'Read' || typeof toolInput.file_path !== 'string' || !stateDir) return null;
   if (permissionMode === 'auto') return null;
@@ -2900,9 +2948,20 @@ function imageDownscaleOf(toolName, toolInput, directory, stateDir, permissionMo
   const original = resolve(cwd, toolInput.file_path);
   const realOriginal = realpathOfNearest(original);
   const realProject = realpathOfNearest(projectDir);
-  if (!isWithin(realOriginal, realProject) || !isWithin(realpathOfNearest(join(stateDir, 'images')), realProject)) return null;
+  const realImages = realpathOfNearest(join(stateDir, 'images'));
+  if (!realOriginal || !realProject || !realImages || !isWithin(realOriginal, realProject) || !isWithin(realImages, realProject)) return null;
+  // A private path is matched as the user wrote it (a short 8.3 name stays short); its real path is matched after the candidate check, below.
   const hidePaths = privatePathMask(process.env);
   if (hidePaths && (hidePaths(original) !== original || hidePaths(realOriginal) !== realOriginal)) return null;
+  // The policy check (a registry read on Windows) runs only for a PNG whose header is above the bound (isDownscaleCandidate): every other Read stops here.
+  // That test reads no pixels, so an interlaced, 16-bit or tRNS PNG above the bound still gets the check, and then no copy.
+  if (!isDownscaleCandidate({ toolName, toolInput: { ...toolInput, file_path: original }, cwd })) return null;
+  // An absolute private entry also counts as its real path, the spelling realpathOfNearest gives (a link, or a short 8.3 name on Windows). Only a candidate
+  // pays for these realpaths, and only the entries privatePathMask reads (the first 200) are resolved.
+  const realEntries = privatePathEntries(process.env).filter((entry) => isAbsolute(entry)).map((entry) => realpathOfNearest(entry));
+  if (realEntries.includes(null)) return null;
+  const hideRealPaths = privatePathMask({ OMC_JEV_COMPACT_PRIVATE_PATHS: realEntries.join(',') });
+  if (hideRealPaths && (hideRealPaths(original) !== original || hideRealPaths(realOriginal) !== realOriginal)) return null;
   try {
     const settings = createRequire(import.meta.url)('./provider/lib/settings.cjs');
     if (settings.orgPolicyPresent(getClaudeConfigDir())) return null;
@@ -4008,6 +4067,16 @@ async function main() {
       return;
     }
 
+    // Opt-in skill states come first: a Skill call refused for a disabled skill is no skill call for the TDD guard or the flow trace.
+    if (toolName === 'Skill') {
+      const stateDeny = evaluateSkillStateDeny(rawSkillNameOf(data), directory);
+      if (stateDeny) {
+        stateDeny.hookSpecificOutput.permissionDecisionReason = denialReasonWithCounter('skill-state', stateDeny.hookSpecificOutput.permissionDecisionReason, data, stateDir);
+        emitPreToolUseOutput(stateDeny, data);
+        return;
+      }
+    }
+
     // Opt-in TDD guard (OMC_TDD_GUARD=1|strict|always|always-strict): a source write before its test step is refused.
     const tddDeny = await evaluateTddGuard(toolName, data, directory);
     if (tddDeny) {
@@ -4102,8 +4171,7 @@ async function main() {
           return;
         }
         // Pass rawSkillName to distinguish OMC skills from project custom skills (issue #1581)
-        const rawSkill = toolInput.skill || toolInput.skill_name || toolInput.skillName || toolInput.command || '';
-        const rawSkillName = typeof rawSkill === 'string' && rawSkill.trim() ? rawSkill.trim() : undefined;
+        const rawSkillName = rawSkillNameOf(data);
         writeSkillActiveState(stateDir, skillName, sid, rawSkillName);
         confirmSkillModeStates(stateDir, skillName, sid);
       }
