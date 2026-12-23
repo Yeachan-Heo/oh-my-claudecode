@@ -46,17 +46,26 @@ describe('isToolGroupEnabled', () => {
 });
 
 describe('group names', () => {
-  it('has nineteen opt-in groups, each a category of the registry', () => {
-    // The eleven earlier opt-in groups, plus path, geoip, acp, binary, memory-directives, edit, debug and artifact.
-    expect(OPT_IN_GROUPS).toHaveLength(19);
+  it('has twenty-eight opt-in groups, each a category of the registry', () => {
+    // The eleven earlier opt-in groups, plus path, geoip, acp, binary, artifact and sandbox, sandbox-run, effect, custom, document, mem, remote, memory-directives, patch, encoding, edit, debug.
+    expect(OPT_IN_GROUPS).toHaveLength(28);
+    expect(OPT_IN_GROUPS).toContain('sandbox-run');
     expect(OPT_IN_GROUPS).toContain('path');
     expect(OPT_IN_GROUPS).toContain('geoip');
+    expect(OPT_IN_GROUPS).toContain('mem');
+    expect(OPT_IN_GROUPS).toContain('sandbox');
+    expect(OPT_IN_GROUPS).toContain('effect');
+    expect(OPT_IN_GROUPS).toContain('custom');
+    expect(OPT_IN_GROUPS).toContain('document');
+    expect(OPT_IN_GROUPS).toContain('remote');
     expect(OPT_IN_GROUPS).toContain('memory-directives');
     expect(OPT_IN_GROUPS).toContain('acp');
     expect(OPT_IN_GROUPS).toContain('binary');
+    expect(OPT_IN_GROUPS).toContain('mem');
+    expect(OPT_IN_GROUPS).toContain('sandbox');
+    expect(OPT_IN_GROUPS).toContain('effect');
     expect(OPT_IN_GROUPS).toContain('edit');
     expect(OPT_IN_GROUPS).toContain('debug');
-    expect(OPT_IN_GROUPS).toContain('memory-directives');
     for (const group of OPT_IN_GROUPS) {
       expect(Object.values(TOOL_CATEGORIES)).toContain(group);
       expect(SHARED_GROUP_MAP[group], group).toBe(group);

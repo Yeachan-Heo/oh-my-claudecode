@@ -13,6 +13,7 @@ import process from 'node:process';
 import { splitSimpleCommands } from './bash-segments.mjs';
 import { devUnwrap, parseGetopt, perlInPlaceFiles, sedInPlaceFiles } from './dev-guard.mjs';
 import { longOption } from './shell-wrappers.mjs';
+import { SANDBOX_TOOL_PATTERN, sandboxRuns } from './sandbox-guard.mjs';
 
 export const ROLE_BASH_GUARD_MODES = ['off', 'shadow', 'deny'];
 export const ROLE_BASH_GUARD_PROFILES = ['readonly', 'verify'];
@@ -85,8 +86,9 @@ function optionsAllowed(rule, args) {
   return ALLOW;
 }
 
-// A directory that git -C may enter: the current one or a relative path that stays under it.
-const gitDirAllowed = (dir) => dir === '.' || (dir !== '' && !dir.startsWith('/') && !/[$`]/.test(dir) && !/(^|\/)\.\.(\/|$)/.test(dir));
+// A directory that git -C may enter: the current one or a relative path that stays under it. The shell expands a brace, a glob or a
+// leading ~ before git reads the value (`-C{/etc,.}` becomes `-C/etc -C.`), so those are refused too, and so are $ and backtick.
+const gitDirAllowed = (dir) => dir === '.' || (dir !== '' && !dir.startsWith('/') && !dir.startsWith('~') && !/[$`{}*?[\]]/.test(dir) && !/(^|\/)\.\.(\/|$)/.test(dir));
 
 function gitArgv(args) {
   let i = 0;
@@ -192,7 +194,7 @@ const VERIFY_DENIED_COMMANDS = new Set(['rm', 'mv', 'cp', 'dd', 'truncate', 'chm
 const SHELL_NAMES = new Set(['sh', 'bash', 'dash', 'zsh', 'ksh', 'ash', 'mksh', 'rbash', 'yash']);
 const HEREDOC_INTERPRETERS = new Set(['python', 'python3', 'node']); // the only commands that may read a here-document: their input is code, as their -c is
 const WRITE_OPERATORS = new Set(['>', '>>', '>|', '&>', '&>>', '<>']);
-const WRITABLE_PREFIXES = ['/tmp/', '${TMPDIR}/', '$TMPDIR/', '.omc/'];
+const WRITABLE_PREFIXES = ['/tmp/', '.omc/'];
 
 // A redirection or a tee operand that may write: /dev/null, or a path under one of the writable prefixes with no expansion and no '..'.
 function writeTargetAllowed(target) {
@@ -296,7 +298,7 @@ const OC_PATH_TOOL = /(^|__)oc_path$/;
 
 // Whether a profile judges a tool at all: Bash, Monitor and PowerShell always; the read-only profile also the file writers it refuses.
 export function roleGuardsTool(profile, toolName) {
-  if (toolName === 'Bash' || toolName === 'Monitor' || toolName === 'PowerShell') return true;
+  if (toolName === 'Bash' || toolName === 'Monitor' || toolName === 'PowerShell' || SANDBOX_TOOL_PATTERN.test(toolName)) return true;
   return profile === 'readonly' && (
     toolName === 'NotebookEdit' || toolName === 'MultiEdit' || /(^|__)ast_grep_replace$/.test(toolName)
     || BINARY_WRITE_TOOL.test(toolName) || LSP_REPLACE_TOOL.test(toolName) || LSP_RENAME_TOOL.test(toolName)
@@ -311,6 +313,16 @@ export function roleGuardsTool(profile, toolName) {
 export function evaluateRoleToolCall(profile, toolName, toolInput) {
   if (toolName === 'Bash' || toolName === 'Monitor') {
     return evaluateRoleBash(typeof toolInput?.command === 'string' ? toolInput.command : '', profile);
+  }
+  if (SANDBOX_TOOL_PATTERN.test(toolName)) {
+    // The bash runs of a sandbox call are read under the profile. A python or node run is refused: the profile cannot read a program
+    // in those languages, and the sandbox guard checks only its imports.
+    for (const run of sandboxRuns(toolName, toolInput)) {
+      if (run.language !== 'bash') return refuse(`${toolName} runs ${run.language || 'code'}, which the role guard does not read`);
+      const verdict = evaluateRoleBash(run.code, profile);
+      if (!verdict.ok) return verdict;
+    }
+    return ALLOW;
   }
   if (toolName === 'PowerShell') return refuse('PowerShell commands are not read by the role guard');
   if (profile === 'readonly' && (toolName === 'NotebookEdit' || toolName === 'MultiEdit')) return refuse(`${toolName} writes files`);

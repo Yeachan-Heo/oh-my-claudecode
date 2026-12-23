@@ -97,7 +97,7 @@
         ]
       },
       {
-        "matcher": "Bash",
+        "matcher": "Bash|mcp__plugin_oh-my-claudecode_t__sandbox_run|mcp__plugin_oh-my-claudecode_t__sandbox_batch|mcp__t__sandbox_run|mcp__t__sandbox_batch",
         "hooks": [
           {
             "type": "command",
@@ -106,6 +106,20 @@
             "args": [
               "${CLAUDE_PLUGIN_ROOT}/scripts/run.cjs",
               "${CLAUDE_PLUGIN_ROOT}/scripts/git-guardrails.mjs"
+            ]
+          }
+        ]
+      },
+      {
+        "matcher": "^mcp__(?:(?!__).)*[Cc][Uu][Aa]",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node",
+            "timeout": 5,
+            "args": [
+              "${CLAUDE_PLUGIN_ROOT}/scripts/run.cjs",
+              "${CLAUDE_PLUGIN_ROOT}/scripts/computer-guard.mjs"
             ]
           }
         ]

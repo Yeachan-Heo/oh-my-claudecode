@@ -5,12 +5,18 @@ export type { AppliedRule, CompressChainItem, CompressRule, RuleSource } from '.
 
 export interface RuleFilePaths {
   user: string;
-  project: string;
+  project: string | null;
   trust: string;
 }
 
 export function readRulesFile(file: string, source: RuleSource): CompressRule[];
-export function ruleFilePaths(options?: { projectDir?: string; home?: string }): RuleFilePaths;
-export function trustRuleFile(projectFile: string, trustFile: string, now?: Date): { sha256: string; path: string };
+export function hashText(text: string): string;
+export function ruleFilePaths(options?: { stateRoot?: string | null; home?: string }): RuleFilePaths;
+export function trustRuleFile(
+  projectFile: string,
+  trustFile: string,
+  now?: Date,
+  expectedSha256?: string | null,
+): { sha256: string; path: string };
 export function loadCompressRules(paths: RuleFilePaths): { rules: CompressRule[]; notices: string[] };
 export function claimCompressNotice(stateRoot: string, session: string): boolean;

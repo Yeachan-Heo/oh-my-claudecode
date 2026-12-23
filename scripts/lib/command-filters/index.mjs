@@ -23,19 +23,22 @@ const MAX_FILTER_INPUT_BYTES = 4 * 1024 * 1024;
 const filters = [];
 
 /**
- * Adds a filter: `{ id, match, apply, fixtures }`. `match` is a RegExp without the g or y flag, tested against the trimmed
+ * Adds a filter: `{ id, match, refuse, apply, fixtures }`; `refuse`, when set, is a RegExp without the g or y flag that keeps the filter off the commands it matches. `match` is a RegExp without the g or y flag, tested against the trimmed
  * command; `apply(text)` returns the cut text; `fixtures` lists `{ file, command }` samples under fixtures/command-output/.
  * The first registered filter whose `match` fits a command wins. Throws on invalid input or a repeated id.
  */
-export function registerCommandFilter({ id, match, apply, fixtures }) {
+export function registerCommandFilter({ id, match, refuse, apply, fixtures }) {
   if (typeof id !== 'string' || id === '') throw new TypeError('a command filter needs an id');
   if (!(match instanceof RegExp) || match.global || match.sticky) {
     throw new TypeError(`command filter ${id} needs a RegExp match without the g or y flag`);
   }
+  if (refuse !== undefined && (!(refuse instanceof RegExp) || refuse.global || refuse.sticky)) {
+    throw new TypeError(`command filter ${id} needs a RegExp refuse without the g or y flag`);
+  }
   if (typeof apply !== 'function') throw new TypeError(`command filter ${id} needs an apply function`);
   if (!Array.isArray(fixtures)) throw new TypeError(`command filter ${id} needs a fixtures array`);
   if (filters.some((filter) => filter.id === id)) throw new Error(`command filter ${id} is registered already`);
-  filters.push({ id, match, apply, fixtures });
+  filters.push({ id, match, refuse, apply, fixtures });
 }
 
 /** The filter for a command text: `{ id, apply }`, or null when no filter applies. */
@@ -43,7 +46,7 @@ export function filterFor(command) {
   if (typeof command !== 'string') return null;
   const text = command.trim();
   if (text === '' || COMPOUND.test(text) || text.startsWith('rtk ')) return null;
-  const filter = filters.find((candidate) => candidate.match.test(text));
+  const filter = filters.find((candidate) => candidate.match.test(text) && !candidate.refuse?.test(text));
   return filter ? { id: filter.id, apply: filter.apply } : null;
 }
 

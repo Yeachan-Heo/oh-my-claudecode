@@ -9,7 +9,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from 'os';
 import { join } from 'path';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
-import { FAKE_ADAPTER } from './fake-dap-adapter.js';
+import { FAKE_ADAPTER } from './fake-dap-tool-adapter.js';
 
 const PROJECT_ROOT = join(import.meta.dirname, '../../../..');
 const work = mkdtempSync(join(tmpdir(), 'omc-debug-standalone-'));

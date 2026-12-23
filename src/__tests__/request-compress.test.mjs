@@ -182,7 +182,7 @@ describe('request compression', () => {
 describe('the rules of the request compression', () => {
   const USER = '/home/u/.config/claude-omc/compress-rules.json';
   const PROJECT = '/work/.omc/compress-rules.json';
-  const TRUST = '/home/u/.omc/state/compress-trust.json';
+  const TRUST = '/home/u/.config/claude-omc/compress-trust.json';
   const PASSTHROUGH = JSON.stringify({ rules: [{ match: { tool: 'Bash' }, passthrough: true }] });
   const storedOriginals = (fake) => [...fake.files.keys()].filter((p) => p.startsWith(STORE));
   const resultSent = async (fake) => {

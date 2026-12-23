@@ -50,7 +50,7 @@
  * threshold at most).
  *
  * Facts before a compaction (OMC_MEMORY_FLUSH=active|shadow; off when unset, and only with the point on). Once per compaction cycle, when the
- * main loop's context reaches the host's threshold less MEMORY_FLUSH_SOFT_TOKENS, a fork of the session names at most 8 facts that the files do not
+ * main loop's context reaches the lower of the host's threshold and its own threshold (OMC_JEV_COMPACT_AT_PERCENT, when set) less MEMORY_FLUSH_SOFT_TOKENS, a fork of the session names at most 8 facts that the files do not
  * hold. The answer, masked and cut to 1 200 bytes with its header, goes to <state dir>/memory-flush/<session>.md, and SessionStart after the
  * compaction adds it as one block (scripts/lib/memory-flush-restore.mjs). `shadow` writes only a record. A failed request writes no file, and so
  * does an answer that lands after a compaction started.
@@ -990,6 +990,7 @@ export async function readConfig($) {
     OMC_JEV_COMPACT_NOTIFICATIONS: await $.env.get('OMC_JEV_COMPACT_NOTIFICATIONS'),
     OMC_JEV_COMPACT_HOOK_ROWS: await $.env.get('OMC_JEV_COMPACT_HOOK_ROWS'),
     OMC_JEV_COMPACT_SHORT_TAIL: await $.env.get('OMC_JEV_COMPACT_SHORT_TAIL'),
+    OMC_JEV_COMPACT_THINKING_SUMMARY: await $.env.get('OMC_JEV_COMPACT_THINKING_SUMMARY'),
     CLAUDE_CODE_AUTO_COMPACT_WINDOW: await $.env.get('CLAUDE_CODE_AUTO_COMPACT_WINDOW'),
     CLAUDE_CONFIG_DIR: await $.env.get('CLAUDE_CONFIG_DIR'),
     OMC_JEV_COMPACT_PRIVATE_PATHS: await $.env.get('OMC_JEV_COMPACT_PRIVATE_PATHS'),
@@ -1215,6 +1216,8 @@ export async function readConfig($) {
     taskState: String(env.OMC_JEV_COMPACT_TASK_STATE ?? '').trim() === '1',
     // Host attachments (off unless 1 or true): the user rows of text lose their handle, so the host's old attachments in their groups do not come back.
     hostAttachments: ['1', 'true'].includes(String(env.OMC_JEV_COMPACT_HOST_ATTACHMENTS ?? '').trim().toLowerCase()),
+    // Thinking summary (off unless 1 or active): any kept thinking runs the built-in summary, as before the kept-thinking rule (a rollback without a source edit).
+    thinkingSummary: ['1', 'active'].includes(String(env.OMC_JEV_COMPACT_THINKING_SUMMARY ?? '').trim().toLowerCase()),
     // Owner tail (off unless active): the newest message of the user and the text of the answers after it stay word for word. The three options act only with it.
     ownerTail: String(env.OMC_JEV_COMPACT_OWNER_TAIL ?? '').trim() === 'active',
     ownerTailCrossSession: crossSessionMode(env.OMC_JEV_COMPACT_OWNER_TAIL_CROSS_SESSION),
@@ -8178,6 +8181,7 @@ async function decide($, e, cfg, record, started, pending, regretPins = []) {
   // keptThinking > 0 restores the earlier rule.
   const keptThinking = messages.filter((m, i) => i >= keepFrom && m.role === 'assistant' && m.handle && !m.text && !(m.toolUses || []).length).length;
   record.kept_thinking = keptThinking;
+  if (cfg.thinkingSummary && keptThinking > 0) return { fallback: 'thinking_in_tail' };
   if (tailRedacted(messages, api, keepFrom)) return { fallback: 'thinking_in_tail' };
   // The host restores a delivery after a row that keeps its handle, but a result row that is rebuilt carries it as
   // text, which would split the kept message: the summary runs instead.
@@ -8922,7 +8926,6 @@ async function checkpointRun($, e, cfg, record, decision) {
     return decision;
   };
   if (!CHECKPOINT_TRIGGERS.includes(e.trigger) || e.agentId !== undefined) return fail('trigger');
-  if (typeof $.model?.complete !== 'function') return fail('no_model_api');
   if (session.checkpointTurn !== undefined && session.turnCount - session.checkpointTurn < MIN_TURNS_BETWEEN) return fail('too_soon');
   // The protected rows of the owner tail are not part of any cut: the checkpoint leaves the tail as the summary would not.
   if (record.owner_tail_applied === true) return fail('owner_tail');
@@ -9113,7 +9116,7 @@ async function compact($, e, next) {
 }
 
 // The facts before a compaction (OMC_MEMORY_FLUSH=active|shadow): once per compaction cycle, when the context of the main loop reaches the
-// threshold of the host less MEMORY_FLUSH_SOFT_TOKENS, the model names the facts of the session that the files do not hold, and the answer is
+// lower of the host's threshold and the own one less MEMORY_FLUSH_SOFT_TOKENS, the model names the facts of the session that the files do not hold, and the answer is
 // written for the SessionStart after the compaction (scripts/lib/memory-flush-restore.mjs). `shadow` writes only the record. The cycle is marked
 // before the request, so a failed request does not ask again in the same cycle. Runs in the background and never rejects.
 async function memoryFlush($, cfg) {
@@ -9125,13 +9128,20 @@ async function memoryFlush($, cfg) {
     if (!Number.isFinite(tokens) || tokens <= 0 || !cfg.memoryDir) return;
     const detail = await $.session.usage({ breakdown: 'summary' });
     const win = await resolveWindow($, cfg, detail, usage);
-    if (!win || !memoryFlushDue(tokens, win.threshold)) return;
+    if (!win) return;
+    // The own threshold (OMC_JEV_COMPACT_AT_PERCENT, point active) compacts from atPercent of the window: the facts are due at the lower of the two,
+    // so they are saved before whichever compacts first.
+    const ownLimit = cfg.mode === 'active' && cfg.atPercent !== undefined ? (cfg.atPercent * win.window) / 100 : Infinity;
+    if (!memoryFlushDue(tokens, Math.min(win.threshold, ownLimit))) return;
     session.memoryFlushed = true;
     let sessionId;
     try { sessionId = await $.session.id(); } catch { sessionId = undefined; }
     if (typeof sessionId !== 'string' || sessionId === '') return;
     const record = { ts: isoNow(), point: POINT, event: 'memory_flush', session_id: sessionId, agent_id: null, tokens, threshold: win.threshold };
     if (cfg.memoryFlush === 'shadow') { await writeRecord($, cfg, { ...record, result: 'shadow' }); return; }
+    // The file of the previous cycle must not come back as the current facts: in active it is emptied before the request (an empty file reads as none).
+    // A failed write does not stop the request.
+    try { await $.fs.write(`${cfg.memoryDir}/${memoryFlushFileName(sessionId)}`, ''); } catch { /* the request goes on */ }
     const got = await withDeadline($, Promise.resolve().then(() => $.model.fork({ prompt: memoryFlushPrompt() })), MEMORY_FLUSH_MS);
     const reply = got.value;
     if (reply?.isAnswered !== true) {
@@ -9293,6 +9303,9 @@ async function ownThreshold($, e, next) {
     }
     const window = session.compactWindow;
     if (!Number.isFinite(window) || window <= 0 || tokens * 100 < cfg.atPercent * window) return result;
+    // The facts of this cycle are still being requested (memoryFlush): the compaction waits for them, since a compaction that starts first leaves the answer
+    // without a file. The turn is not held; the next turn asks again once the request has settled.
+    if (cfg.memoryFlush === 'active' && session.memoryFlushRun) return result;
     // After a compaction the context has to grow by OWN_MIN_GAIN of the window first, counted from the
     // lowest usage since it and at most from the threshold: a compaction that ends above the threshold
     // would else be asked for again as soon as the turn gap allows (right away after /compact or the
@@ -9499,7 +9512,7 @@ async function readRequestRules($, cfg) {
   if (typeof cwd === 'string' && cwd !== '') {
     const project = `${await projectRootOf($, slash(cwd))}/.omc/compress-rules.json`;
     const projectText = await readText($, project);
-    const trust = await readText($, `${cfg.home}/.omc/state/compress-trust.json`);
+    const trust = await readText($, `${slash(configDir)}/claude-omc/compress-trust.json`);
     if (projectText !== undefined && trustedHashesOf(trust).has(await sha256Hex(projectText))) load(projectText, 'project', project);
   }
   return rules;
