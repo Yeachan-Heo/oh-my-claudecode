@@ -136,9 +136,26 @@ describe('maskSecrets: a quoted private key on the line after its name', () => {
     expect(maskSecrets('token:\n"---abcdef"')).not.toContain('abcdef');
   });
 
-  it('keeps a quoted certificate block after a name line unchanged', () => {
-    const text = 'const build =\n  "-----BEGIN CERTIFICATE-----\\n" +\n  "MIIEabc\\n" +\n  "-----END CERTIFICATE-----\\n";';
-    expect(maskSecrets(text)).toBe(text);
+  it('reads a quoted certificate header after a token name as a value: only a private key header is kept', () => {
+    expect(maskSplitValues('token:\n"-----BEGIN CERTIFICATE-----"')).toBe('token:\n"*** ***"');
+  });
+
+  it.each([
+    ['a double quote', 'password:\n"-----BEGIN PRIVATE KEY-----abc-----END PRIVATE KEY-----" Hunter2zz9'],
+    ['no quote', 'password:\n-----BEGIN PRIVATE KEY-----abc-----END PRIVATE KEY----- Hunter2zz9'],
+  ])('masks a secret after the END line of a key on the same line (%s)', (_label, text) => {
+    const out = maskSecrets(text);
+    expect(out).not.toContain('abc');
+    expect(out).not.toContain('Hunter2zz9');
+  });
+
+  it('keeps the header of a key that a serialized line holds, masks its body, and a second pass changes nothing', () => {
+    // The text as a JSON string writes it: each line break and each quote is a backslash and one character.
+    const keyed = String.raw`token:\n\"-----BEGIN PRIVATE KEY-----***-----END PRIVATE KEY-----\"`;
+    expect(maskSplitValues(keyed)).toBe(keyed);
+    const out = maskSecrets(String.raw`token:\n\"-----BEGIN PRIVATE KEY-----abc-----END PRIVATE KEY-----\"`);
+    expect(out).not.toContain('abc');
+    expect(maskSecrets(out)).toBe(out);
   });
 
   it('shell-checks.mjs masks the key the same way, and a second pass changes nothing', () => {
@@ -153,7 +170,7 @@ describe('maskSecrets: a quoted private key on the line after its name', () => {
     expect(maskListText(out)).toBe(out);
   });
 
-  it('the series mask keeps the key body out of the text', () => {
+  it('parity control: the series copy keeps the quoted key body out of the text (the split rule itself is tested on maskSecrets above)', () => {
     expect(cleanForJevLong(quotedKey('"'))).not.toContain(BODY);
   });
 });

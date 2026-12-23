@@ -20,11 +20,11 @@
  * file too, and a hooks module may import only plain files of its plugin.
  */
 export function maskSecrets(text, { keepGitHashes = false } = {}) {
-  // The private key blocks run first (a pair value holding a key block is masked as a block), then the split rule reads what they leave. Every other rule then reads that same
-  // text and only reports what it would mask, so none can erase the field name, the separator, the quote or the marker that another
-  // one needs, whatever their order (src/__tests__/jev-mask.test.mjs pins it with keys that start with each kind of token). What each
-  // rule masks is joined with the rest, and a part masked twice is masked once. Then the long-string rule reads the result, and the
-  // whole is read once more, which only adds masking.
+  // The private key blocks run first (a pair value holding a key block is masked as a block), then the split rule reads what they
+  // leave. Every other rule then reads that same text and only reports what it would mask, so none can erase the field name, the
+  // separator, the quote or the marker that another one needs, whatever their order (src/__tests__/jev-mask.test.mjs pins it with
+  // keys that start with each kind of token). What each rule masks is joined with the rest, and a part masked twice is masked once.
+  // Then the long-string rule reads the result, and the whole is read once more, which only adds masking.
   return maskRules(maskSplitValues(maskPrivateKeys(text)), [
     // [pattern, what of a match stays (a length, or a function of the match; by default its first group), what replaces the rest].
     // URL credentials (a function rule: urlPasswordParts reads the password in one scan), headers, flags and the word rules that need a marker:
@@ -131,14 +131,20 @@ const NAMED_VALUE = new RegExp(String.raw`((?:api[_-]?key|access[_-]?key|client[
 // A value on the line after its name: a name line that holds a secret keyword and its separator, with no value after the separator on the
 // line (a closing quote alone is no value: `TOKEN:`, `X-Api-Key=`, `echo "API_TOKEN:"`), takes as its value the first run of the next line that holds a letter or a digit
 // (after blank lines), the last such run of that line (`echo <value>`), and any run of at least four characters with a letter and a digit.
-// A line that is no value is skipped: a markdown heading, a `---` delimiter, a PEM private key header (after an optional quote, and also
-// with its first word already masked by the value rules, `"*** PRIVATE KEY-----`), or a `Name: value` field of its own (a header
-// or a key). A serialized line break (`\n` in a JSON text) is a line break too. Where a value starts on the name line, the KEY= and name:
+// A line that is no value is skipped: a markdown heading, a `---` delimiter, or a `Name: value` field of its own (a header or a key).
+// A PEM private key header is no value either, but the rest of its line is one: the header is kept (after an optional quote or escaped
+// quote, as the key rule leaves it, `-----BEGIN PRIVATE KEY-----***-----END PRIVATE KEY-----`, or with its first word masked by a value
+// rule, `"*** PRIVATE KEY-----`), and the words after it on that line are masked, so a secret placed after a key's END is read.
+// A serialized line break (`\n` in a JSON text) is a line break too. Where a value starts on the name line, the KEY= and name:
 // value rules read it (their whitespace crosses the line break), so this rule reads only the rest. Linear: every line is read once.
 const SPLIT_BREAK = /(\r\n?|[\n\u0085\u2028\u2029]|(?<!\\)\\+(?:(?:r\\+)?[nr]|u(?:00(?:0[a-dA-D]|85)|202[89])))/;
 const SPLIT_KEYWORD = String.raw`(?=[A-Za-z0-9_]*(?:KEY|TOKEN|SECRET|PASSWORD|PASSWD|PASS|PWD|CREDENTIALS?))[A-Za-z0-9_]+`;
 const SPLIT_NAME = new RegExp(String.raw`(?:^|[^\p{L}\p{N}_])(?=${SPLIT_KEYWORD}\b["'\]]*[^\S\n]*[:=])${SPLIT_KEYWORD}\b["'\]]*[^\S\n]*[:=](?![^\S\n]*(?:(?!\\+$)[^\s"'&;|)]|\\*["'][^\S\n]*\S))`, 'iu');
-const SPLIT_NOT_VALUE = /^[^\S\n]*(?:#{1,6}(?:\s|$)|-{3,}|[A-Za-z][A-Za-z0-9_.-]*:(?:\s|$)|["'`]?(?:-{4,5} ?BEGIN |\*\*\* )?[A-Z0-9 -]*PRIVATE KEY(?: BLOCK)? ?-{4,5})/;
+const SPLIT_NOT_VALUE = /^[^\S\n]*(?:#{1,6}(?:\s|$)|-{3,}|[A-Za-z][A-Za-z0-9_.-]*:(?:\s|$))/;
+// The PEM private key header of a value line: an indent, an optional quote or escaped quote, then `-----BEGIN ` (or the `*** ` of a value
+// rule that masked its first word), the type, `PRIVATE KEY`, and the END part the key rule leaves on the same line. The prefix is
+// mandatory, so a run of spaces before it is read once, not once per start.
+const SPLIT_KEY_HEAD = /^[^\S\n]*(?:\\*["'`])?(?:-{4,5} ?BEGIN |\*\*\* )[A-Z0-9 -]*PRIVATE KEY(?: BLOCK)? ?-{4,5}(?:\*\*\*(?:-{4,5} ?END [A-Z0-9 -]*PRIVATE KEY(?: BLOCK)? ?-{4,5})?)?/;
 const SPLIT_VALUE_RUN = /[^\s"'&;|()]+/g;
 const SPLIT_VALUE_WORD = /[\p{L}\p{N}]/u;
 function splitValueLineMasked(line) {
@@ -164,8 +170,10 @@ function maskSplitValues(text, name = SPLIT_NAME) {
     if (!name.test(lines[i])) continue;
     let at = i + 2;
     while (at < lines.length && /^[ \t]*$/.test(lines[at])) at += 2; // blank lines between the name and the value
-    if (at >= lines.length || SPLIT_NOT_VALUE.test(lines[at])) continue;
-    const masked = splitValueLineMasked(lines[at]);
+    if (at >= lines.length) continue;
+    const keyHead = SPLIT_KEY_HEAD.exec(lines[at])?.[0] ?? '';
+    if (!keyHead && SPLIT_NOT_VALUE.test(lines[at])) continue;
+    const masked = keyHead + splitValueLineMasked(lines[at].slice(keyHead.length));
     if (masked !== lines[at]) { lines[at] = masked; changed = true; }
   }
   return changed ? lines.join('') : text;
