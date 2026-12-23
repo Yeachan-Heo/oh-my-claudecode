@@ -1118,7 +1118,7 @@ describe('Builtin Skills', () => {
       const names = listBuiltinSkillNames({ includeAliases: true });
 
       // swarm alias removed in #1131; learner retired in 5.0.0; cancel-ralph and psm remain; sdd added in #4703; agent-topology, agent-quality, standup, video-pipeline, goal-draft, co-change, blue-green-deploy, pr-program, actions-audit, repo-health, data-analysis, bot-webhook-ui, learn-codebase, beads, doc-sync, release-watch, plan-clusters, design-audit, pathfinder and screenpipe added as real skill directories; km added with the work context mode; doc-delivery added with the docs export; whats-new added with the decision ledger; compress-file, design-lineage, issues, guard, extragoal, plan-attest, webchat, curate-skills, connectors, aside, ui-design-qa, import-session, debate, hook-author, healthcheck, session-audit, blocked-page-recovery, browser, integration-branch, perf-diagnosis, refine, api-design, string-review, adversarial-qa, agent-reproduce-align, agent-reproduce-feature, ccg, deep-dive, find-simplifications, learner, mcp-setup, merge-readiness, omc-reference, omc-teams, prompt-craft, refactor, repo-hygiene, sciomc, tech-debt-audit, test-audit, ultraqa, ultrawork, writer-memory and migrate-config added as real skill directories (157 canonical + 2 aliases)
-      expect(names).toHaveLength(163); // 161 canonical + 2 aliases
+      expect(names).toHaveLength(165); // 163 canonical + 2 aliases
       expect(names).toContain('ai-slop-cleaner');
       expect(names).toContain('autoresearch');
       expect(names).toContain('self-improve');

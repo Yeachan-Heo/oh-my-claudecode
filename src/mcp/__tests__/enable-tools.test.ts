@@ -151,7 +151,7 @@ describe('default registry', () => {
   });
 
   it('keeps the default ListTools payload free of instructions', () => {
-    expect(optInInstructions([])).toBeUndefined();
+    expect(optInInstructions(getEnabledTools(undefined, buildAllTools({})))).toBeUndefined();
   });
 
   it('registers project_memory_remove_directive only when the memory-directives group is named', () => {
@@ -185,7 +185,7 @@ describe('OMC_ENABLE_TOOLS budget', () => {
     'image',
   ];
   const toolsOfGroup = (group: string) =>
-    buildAllTools({ OMC_ENABLE_TOOLS: ALL_GROUPS, OMC_ACP: '1' }).filter((tool) => tool.category === group);
+    buildAllTools(ALL_GATES).filter((tool) => tool.category === group);
 
   for (const group of OPT_IN_GROUPS) {
     it(`keeps the ListTools entries of group ${group} within ${BUDGET_BYTES[group]} bytes`, () => {
@@ -220,7 +220,7 @@ describe('OMC_ENABLE_TOOLS budget', () => {
 
   it('names every group that this tree registers behind a gate or by plain enablement, under every gate on', () => {
     expect(optInInstructions(buildAllTools(ALL_GATES))).toBe(
-      'Opt-in tool groups on: sqlite, mermaid, archive, conflict, github, telegram, codegraph, hindsight, research, ssh, path, geoip, acp, binary, memory-directives, artifact',
+      'Opt-in tool groups on: sqlite, mermaid, archive, conflict, github, telegram, codegraph, hindsight, research, ssh, remote, path, geoip, memory-directives, patch, encoding, acp, binary, sandbox, effect, artifact, custom, document',
     );
   });
 
