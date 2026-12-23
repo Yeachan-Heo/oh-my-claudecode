@@ -707,7 +707,7 @@ export function routeInbound(
  * of a pane may belong to an earlier session in that pane, so a pane route leaves its waiting entry to match by pane.
  */
 export function routeDisposition(match: RouteMatch): InboundDisposition {
-  return { accepted: true, sessionId: match.route.target.session, paneId: match.paneId };
+  return { accepted: true, sessionId: match.route.target.session, paneId: match.paneId ?? undefined };
 }
 
 /** Messages of the chat adapters that are already handled: a redelivered message is injected once. */
@@ -763,7 +763,7 @@ async function handleAdapterMessage(
 }
 
 /** handleAdapterMessage with the result the durable queue acts on next to the disposition the adapter gets back. */
-async function processAdapterMessage(
+export async function processAdapterMessage(
   message: InboundMessage,
   config: ReplyListenerDaemonConfig,
   state: ReplyListenerState,
@@ -823,11 +823,13 @@ async function actOnAdapterDecision(
       log(`${message.platform} message ${message.messageId} is not a reply and has no route; not injected`);
       break;
     case "route":
-      if (!routeInbound(message, config)) {
+      if (!routeInbound(message, config, null)) {
         log(`WARN: ${message.platform} route ${decision.match.key} was not queued`);
         prompt = "failed";
         break;
       }
+      // routeInbound logs a route without a pane and queues nothing: that message is dropped, not delivered.
+      if (decision.match.paneId === null) break;
       prompt = "delivered";
       // A message the activation keeps as context is queued but not accepted: no waiting entry is made for it.
       if (chatRouting().activation.injects(decision.match, message)) disposition = routeDisposition(decision.match);

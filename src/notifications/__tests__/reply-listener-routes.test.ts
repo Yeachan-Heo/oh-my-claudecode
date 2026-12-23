@@ -14,6 +14,7 @@ import {
   resetBotIdentitiesForTests,
   pollTelegram,
   RateLimiter,
+  processAdapterMessage,
   routeDisposition,
   routeInbound,
   type ReplyListenerDaemonConfig,
@@ -819,6 +820,32 @@ describe("chat routes on Slack", () => {
     expect(routeInbound(slackMessage("C903", "1.3", "omc run tests", cutoff - 1000), config, cutoff)).toBe(true);
     await deliverRoutedMessages(config, state, rateLimiter);
 
+    expect(sendToPane).not.toHaveBeenCalled();
+  });
+});
+
+describe("chat routes of an adapter message whose session has no pane", () => {
+  it("is dropped, not delivered, and accepted by no route", async () => {
+    const config: ReplyListenerDaemonConfig = {
+      ...daemonConfig(),
+      routes: parseReplyRoutes([
+        { platform: "slack-bot", chat: "C904", target: { session: "s-route-no-pane" }, allowFrom: ["U1"], activation: "always" },
+      ]),
+    };
+    const message: InboundMessage = {
+      platform: "slack-bot",
+      chat: "C904",
+      senderId: "U1",
+      sender: "alice",
+      messageId: "1.4",
+      text: "omc run tests",
+      sentAt: Date.now(),
+    };
+
+    const outcome = await processAdapterMessage(message, config, daemonState(), rateLimiter);
+
+    expect(outcome).toEqual({ prompt: "dropped", disposition: { accepted: false } });
+    await deliverRoutedMessages(config, daemonState(), rateLimiter);
     expect(sendToPane).not.toHaveBeenCalled();
   });
 });
