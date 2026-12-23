@@ -87,8 +87,9 @@ import { parseReadyTimeoutMs } from "./ready-timeout.js";
 import {
   TeamPaths,
   absPath,
-  canonicalTeamCwd,
   canonicalTeamStatePath,
+  teamIdentityCwd,
+  teamOmcRoot,
   teamStateRoot as resolveTeamStateRoot,
 } from "./state-paths.js";
 import { writeWorkerOverlay } from "./worker-bootstrap.js";
@@ -104,7 +105,6 @@ import {
   restoreWorktreeRootAgents,
   type TeamWorktreeMode,
 } from "./git-worktree.js";
-import { getOmcRoot } from "../lib/worktree-paths.js";
 import {
   currentProcessStartIdentity,
   isProcessIdentityDead,
@@ -288,7 +288,7 @@ async function assertScalingInstanceUnderLock(
   if (
     config.name !== teamName ||
     (config.leader_cwd !== undefined &&
-      canonicalTeamCwd(config.leader_cwd) !== canonicalTeamCwd(cwd))
+      teamIdentityCwd(config.leader_cwd) !== teamIdentityCwd(cwd))
   ) {
     throw new Error("team_instance_mismatch");
   }
@@ -1310,7 +1310,7 @@ export async function scaleUpOwned(
           let worktree: ReturnType<typeof ensureWorkerWorktree> = null;
           if (worktreeMode !== "disabled") {
             const worktreePath = join(
-              getOmcRoot(leaderCwd),
+              teamOmcRoot(leaderCwd),
               "team",
               sanitized,
               "worktrees",

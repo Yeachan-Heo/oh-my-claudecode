@@ -101,11 +101,11 @@ function isSafeWorkspaceRoot(workspaceRoot) {
 async function resolveOmcStateRoot(directory) {
   const pluginRoot = process.env.CLAUDE_PLUGIN_ROOT;
   if (pluginRoot) {
-    const distPath = join(pluginRoot, 'dist', 'lib', 'worktree-paths.js');
+    const distPath = join(pluginRoot, 'dist', 'team', 'state-paths.js');
     if (existsSync(distPath)) {
       const { pathToFileURL } = require('url');
-      const { getOmcRoot } = await import(pathToFileURL(distPath).href);
-      return getOmcRoot(directory);
+      const { teamOmcRoot } = await import(pathToFileURL(distPath).href);
+      return teamOmcRoot(directory);
     }
   }
 

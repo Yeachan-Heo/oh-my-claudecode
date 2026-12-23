@@ -18,7 +18,7 @@ import type { RoleAssignment } from '../shared/types.js';
 
 import { WORKER_NAME_SAFE_PATTERN } from './contracts.js';
 
-import { TeamPaths, absPath, canonicalTeamCwd, canonicalTeamStatePath } from './state-paths.js';
+import { TeamPaths, absPath, canonicalTeamStatePath, teamIdentityCwd } from './state-paths.js';
 import { withProcessIdentityFileLock } from './process-identity-lock.js';
 import type {
   TeamConfig,
@@ -395,7 +395,7 @@ function isPendingTeamInstanceConfig(
     || typeof value.leader_cwd !== 'string'
     || typeof value.team_state_root !== 'string'
     || value.lifecycle_state !== 'starting') return false;
-  return canonicalTeamCwd(value.leader_cwd) === binding.cwd
+  return teamIdentityCwd(value.leader_cwd) === binding.cwd
     && canonicalTeamStatePath(binding.cwd, value.team_state_root) === binding.state_root;
 }
 
@@ -966,7 +966,7 @@ export async function commitInitialTeamConfigUnderLock(
   cwd: string,
   instance: TeamInstanceBinding,
 ): Promise<void> {
-  if (canonicalTeamCwd(cwd) !== instance.cwd
+  if (teamIdentityCwd(cwd) !== instance.cwd
     || config.name !== instance.team_name
     || config.instance_id === undefined
     || config.instance_id.toLowerCase() !== instance.instance_id) {

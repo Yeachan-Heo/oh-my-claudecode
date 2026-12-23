@@ -20,7 +20,7 @@ import { atomicWriteJson, ensureDirWithMode, validateResolvedPath } from './fs-u
 import { validateWorktreeRemovalTarget } from '../lib/worktree-cleanup-safety.js';
 import { sanitizeName } from './tmux-session.js';
 import { withFileLockSync } from '../lib/file-lock.js';
-import { getOmcRoot } from '../lib/worktree-paths.js';
+import { teamOmcRoot } from './state-paths.js';
 import {
   preserveDirtyWorktree,
   preserveMaxBytesFromEnv,
@@ -98,7 +98,7 @@ export interface WorktreeRootAgentsRestoreResult {
 
 /** Get canonical native team worktree path for a worker. */
 export function getWorktreePath(repoRoot: string, teamName: string, workerName: string): string {
-  return join(getOmcRoot(repoRoot), 'team', sanitizeName(teamName), 'worktrees', sanitizeName(workerName));
+  return join(teamOmcRoot(repoRoot), 'team', sanitizeName(teamName), 'worktrees', sanitizeName(workerName));
 }
 
 /**
@@ -281,16 +281,16 @@ function isWorktreeDirtyExcept(wtPath: string, ignoredRootPaths: string[] = []):
 
 /** Get worktree metadata path. */
 function getMetadataPath(repoRoot: string, teamName: string): string {
-  return join(getOmcRoot(repoRoot), 'state', 'team', sanitizeName(teamName), 'worktrees.json');
+  return join(teamOmcRoot(repoRoot), 'state', 'team', sanitizeName(teamName), 'worktrees.json');
 }
 
 function getLegacyMetadataPath(repoRoot: string, teamName: string): string {
-  return join(getOmcRoot(repoRoot), 'state', 'team-bridge', sanitizeName(teamName), 'worktrees.json');
+  return join(teamOmcRoot(repoRoot), 'state', 'team-bridge', sanitizeName(teamName), 'worktrees.json');
 }
 
 
 function getWorkerStateDir(repoRoot: string, teamName: string, workerName: string): string {
-  return join(getOmcRoot(repoRoot), 'state', 'team', sanitizeName(teamName), 'workers', sanitizeName(workerName));
+  return join(teamOmcRoot(repoRoot), 'state', 'team', sanitizeName(teamName), 'workers', sanitizeName(workerName));
 }
 
 function getRootAgentsBackupPath(repoRoot: string, teamName: string, workerName: string): string {
@@ -329,10 +329,10 @@ export function installWorktreeRootAgents(
   overlayContent: string,
 ): void {
   // The worker worktree, its root AGENTS.md, and the backup all live under
-  // getOmcRoot(repoRoot) — which in a .omc-workspace layout sits ABOVE repoRoot.
+  // teamOmcRoot(repoRoot) — which in a .omc-workspace layout sits ABOVE repoRoot.
   // Validate against the shared OMC root (and the worktree itself for AGENTS.md),
   // not the sub-repo, or multi-repo writes throw false path-traversal errors.
-  const omcRoot = getOmcRoot(repoRoot);
+  const omcRoot = teamOmcRoot(repoRoot);
   validateResolvedPath(worktreePath, omcRoot);
   const agentsPath = join(worktreePath, 'AGENTS.md');
   validateResolvedPath(agentsPath, worktreePath);
@@ -372,7 +372,7 @@ export function restoreWorktreeRootAgents(
   repoRoot: string,
   worktreePath?: string,
 ): WorktreeRootAgentsRestoreResult {
-  const omcRoot = getOmcRoot(repoRoot);
+  const omcRoot = teamOmcRoot(repoRoot);
   const backupPath = getRootAgentsBackupPath(repoRoot, teamName, workerName);
   validateResolvedPath(backupPath, omcRoot);
   const backup = readRootAgentsBackup(repoRoot, teamName, workerName);
@@ -473,7 +473,7 @@ export function workerWorktreeChanged(
 
 
 function listRootAgentsBackupIssues(repoRoot: string, teamName: string, entries: WorktreeInfo[]): WorktreeMetadataReadIssue[] {
-  const workersDir = join(getOmcRoot(repoRoot), 'state', 'team', sanitizeName(teamName), 'workers');
+  const workersDir = join(teamOmcRoot(repoRoot), 'state', 'team', sanitizeName(teamName), 'workers');
   if (!existsSync(workersDir)) return [];
   const knownWorkers = new Set(entries.map((entry) => sanitizeName(entry.workerName)));
   const issues: WorktreeMetadataReadIssue[] = [];
@@ -500,8 +500,8 @@ function listRootAgentsBackupIssues(repoRoot: string, teamName: string, entries:
 /** Write native worktree metadata. */
 function writeMetadata(repoRoot: string, teamName: string, entries: WorktreeInfo[]): void {
   const metaPath = getMetadataPath(repoRoot, teamName);
-  validateResolvedPath(metaPath, join(getOmcRoot(repoRoot), 'state', 'team'));
-  ensureDirWithMode(join(getOmcRoot(repoRoot), 'state', 'team', sanitizeName(teamName)));
+  validateResolvedPath(metaPath, join(teamOmcRoot(repoRoot), 'state', 'team'));
+  ensureDirWithMode(join(teamOmcRoot(repoRoot), 'state', 'team', sanitizeName(teamName)));
   atomicWriteJson(metaPath, entries);
 }
 
@@ -523,7 +523,7 @@ function forgetMetadataUnlocked(repoRoot: string, teamName: string, workerName: 
 function forgetLegacyMetadataUnlocked(repoRoot: string, teamName: string, workerName: string): void {
   const legacyPath = getLegacyMetadataPath(repoRoot, teamName);
   if (!existsSync(legacyPath)) return;
-  validateResolvedPath(legacyPath, join(getOmcRoot(repoRoot), 'state', 'team-bridge'));
+  validateResolvedPath(legacyPath, join(teamOmcRoot(repoRoot), 'state', 'team-bridge'));
   let legacy: unknown;
   try {
     legacy = JSON.parse(readFileSync(legacyPath, 'utf-8'));
@@ -602,7 +602,7 @@ export function ensureWorkerWorktree(
   const branch = mode === 'named'
     ? (options.resumeBranch ?? getBranchName(teamName, workerName))
     : 'HEAD';
-  validateResolvedPath(wtPath, join(getOmcRoot(repoRoot), 'team'));
+  validateResolvedPath(wtPath, join(teamOmcRoot(repoRoot), 'team'));
 
   try {
     execFileSync('git', ['worktree', 'prune'], { cwd: repoRoot, stdio: 'pipe', windowsHide: true });
@@ -627,7 +627,7 @@ export function ensureWorkerWorktree(
     return info;
   }
 
-  const wtDir = join(getOmcRoot(repoRoot), 'team', sanitizeName(teamName), 'worktrees');
+  const wtDir = join(teamOmcRoot(repoRoot), 'team', sanitizeName(teamName), 'worktrees');
   ensureDirWithMode(wtDir);
 
   // A resumed branch that exists only on origin starts from its remote commit: the work the user named, not the leader's HEAD.
@@ -696,7 +696,7 @@ export function checkWorkerWorktreeRemovalSafety(
 
   validateWorktreeRemovalTarget({
     candidatePath: wtPath,
-    expectedRoots: [join(getOmcRoot(repoRoot), 'team', sanitizeName(teamName), 'worktrees')],
+    expectedRoots: [join(teamOmcRoot(repoRoot), 'team', sanitizeName(teamName), 'worktrees')],
     mainRepoRoots: [repoRoot],
   });
 
@@ -818,7 +818,7 @@ export function removeWorkerWorktree(
     if (existsSync(wtPath) && !isRegisteredWorktreePath(repoRoot, wtPath)) {
       validateWorktreeRemovalTarget({
         candidatePath: wtPath,
-        expectedRoots: [join(getOmcRoot(repoRoot), 'team', sanitizeName(teamName), 'worktrees')],
+        expectedRoots: [join(teamOmcRoot(repoRoot), 'team', sanitizeName(teamName), 'worktrees')],
         mainRepoRoots: [repoRoot],
       });
       rmSync(wtPath, { recursive: true, force: true });

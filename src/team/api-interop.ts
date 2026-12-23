@@ -1,10 +1,10 @@
 import { existsSync, readFileSync } from 'node:fs';
 import { dirname, join, resolve as resolvePath } from 'node:path';
-import { getOmcRoot } from '../lib/worktree-paths.js';
 import {
-  canonicalTeamCwd,
   canonicalTeamStatePath,
   canonicalTeamStateRoot,
+  teamIdentityCwd,
+  teamOmcRoot,
   teamStateRoot,
 } from './state-paths.js';
 import {
@@ -263,7 +263,7 @@ function parseTaskDelegationPlan(value: unknown): TeamTaskDelegationPlan {
 
 function teamStateExists(teamName: string, candidateCwd: string): boolean {
   if (!TEAM_NAME_SAFE_PATTERN.test(teamName)) return false;
-  const teamRoot = join(getOmcRoot(candidateCwd), 'state', 'team', teamName);
+  const teamRoot = join(teamOmcRoot(candidateCwd), 'state', 'team', teamName);
   return existsSync(join(teamRoot, 'config.json')) || existsSync(join(teamRoot, 'tasks')) || existsSync(teamRoot);
 }
 
@@ -451,7 +451,7 @@ function resolveTeamWorkingDirectoryFromMetadata(
   teamName: string,
   candidateCwd: string,
 ): string | null {
-  const teamRoot = join(getOmcRoot(candidateCwd), 'state', 'team', teamName);
+  const teamRoot = join(teamOmcRoot(candidateCwd), 'state', 'team', teamName);
   if (!existsSync(teamRoot)) return null;
 
   const resolveValidatedLeaderCwd = (path: string): string | null => {
@@ -459,7 +459,7 @@ function resolveTeamWorkingDirectoryFromMetadata(
     if (!metadata?.leaderCwd || !metadata.teamStateRoot) return null;
     try {
       if (!teamStateRootsMatch(teamName, metadata.leaderCwd, metadata.teamStateRoot, teamRoot, candidateCwd)) return null;
-      return canonicalTeamCwd(metadata.leaderCwd);
+      return teamIdentityCwd(metadata.leaderCwd);
     } catch {
       return null;
     }
@@ -494,11 +494,11 @@ function resolveTeamWorkingDirectory(teamName: string, preferredCwd: string): st
         normalizedTeamName,
         leaderCwd,
         envTeamStateRoot,
-        join(getOmcRoot(leaderCwd), 'state', 'team', normalizedTeamName),
+        join(teamOmcRoot(leaderCwd), 'state', 'team', normalizedTeamName),
         leaderCwd,
       )
     ) {
-      return canonicalTeamCwd(leaderCwd);
+      return teamIdentityCwd(leaderCwd);
     }
 
     const envWorkingDirectory = stateRootToWorkingDirectory(envTeamStateRoot.trim());
