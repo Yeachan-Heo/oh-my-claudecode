@@ -617,6 +617,34 @@ describe.skipIf(process.platform === 'win32')('change window repository hooks', 
     }
   });
 
+  it('a refused SSH push gets one entry per new commit, and a closed entry is pending again when refused again', () => {
+    const repo = makeRepo();
+    stageFile(repo, 'a.txt');
+    setNow(AFTER);
+    git(repo, ['commit', '-q', '-m', 'first']);
+    expect(changeWindowInstall({ cwd: repo, ...WEEKDAY_WINDOW, mode: 'strict', out: captured().out })).toBe(0);
+    const wrapper = join(repo, '.git', 'omc-change-window', 'ssh');
+    const push = () => spawnSync(wrapper, ['host', "git-receive-pack 'repo'"], { cwd: repo, encoding: 'utf8' });
+
+    setNow(INSIDE);
+    expect(push().status).toBe(1);
+    const first = ledgerEntries(repo)[0].change_id as string;
+    expect(changeWindowResolve({ cwd: repo, id: first, as: 'landed', out: captured().out })).toBe(0);
+
+    setNow(AFTER);
+    stageFile(repo, 'b.txt');
+    git(repo, ['commit', '-q', '-m', 'second']);
+    setNow(INSIDE);
+    expect(push().status).toBe(1);
+    expect(ledgerEntries(repo)).toHaveLength(2);
+    const second = ledgerEntries(repo)[1].change_id as string;
+    expect(second).not.toBe(first);
+
+    expect(changeWindowResolve({ cwd: repo, id: second, as: 'dropped', out: captured().out })).toBe(0);
+    expect(push().status).toBe(1);
+    expect(ledgerEntries(repo).map((entry) => entry.state)).toEqual(['landed', 'pending']);
+  });
+
   it('strict mode refuses an SSH push from a worktree without a config of its own inside the window', () => {
     const repo = makeRepo();
     stageFile(repo, 'a.txt');

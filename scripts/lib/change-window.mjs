@@ -600,8 +600,8 @@ export function runSshRoute({ args }) {
   if (config.mode !== 'strict') return 0;
   const now = changeWindowNow(root);
   if (!isBlocked(now, config)) return 0;
-  // git sends the ref lines to the remote through this route, not to the hook, so the refused push names no commits.
-  return refuse(root, 'push', pushIdentity(root, ''), nextEligibleAt(now, config), now);
+  // git sends the ref lines to the remote through this route, not to the hook, so the commits of the push are not known here.
+  return refuse(root, 'push', sshPushIdentity(root, args), nextEligibleAt(now, config), now);
 }
 
 /**
@@ -677,6 +677,17 @@ function pushIdentity(root, input) {
   };
 }
 
+// The identity of a push on the SSH route: the checked-out HEAD and the ssh arguments, which name the target of the push.
+function sshPushIdentity(root, args) {
+  const head = gitOptional(root, ['rev-parse', '-q', '--verify', 'HEAD'])?.trim() ?? null;
+  return {
+    heads: head === null ? [] : [head],
+    branch: gitOptional(root, ['symbolic-ref', '-q', '--short', 'HEAD'])?.trim() ?? null,
+    indexTree: null,
+    diffSha256: digest(JSON.stringify(args)),
+  };
+}
+
 // The new values of the ref lines ("<local ref> <local sha> <remote ref> <remote sha>") that name a commit. Deletions send none.
 function pushedCommits(input) {
   return input.split('\n').map((line) => line.trim().split(' ')[1] ?? '').filter((sha) => OBJECT_ID.test(sha) && !ZERO_OID.test(sha));
@@ -686,8 +697,15 @@ function pushedCommits(input) {
 function recordChange(root, kind, identity, now) {
   const checkout = realpathSync(root);
   const changeId = digest(JSON.stringify([kind, checkout, identity.heads, identity.branch, identity.indexTree, identity.diffSha256]));
-  const existing = readLedger(root).find((entry) => entry.change_id === changeId);
-  if (existing) return existing;
+  const entries = readLedger(root);
+  const existing = entries.find((entry) => entry.change_id === changeId);
+  if (existing) {
+    if (existing.state === 'pending') return existing;
+    // The same change refused again is open again: the operation was refused, so the change is still not delivered.
+    const reopened = { ...existing, state: 'pending', resolvedAt: undefined };
+    writeLedger(root, entries.map((entry) => (entry.change_id === changeId ? reopened : entry)));
+    return reopened;
+  }
   const entry = { change_id: changeId, kind, ...identity, checkout, at: formatInstant(now), state: 'pending' };
   mkdirSync(stateDirOf(root), { recursive: true });
   appendFileSync(ledgerOf(root), `${JSON.stringify(entry)}\n`, { mode: 0o600 });
