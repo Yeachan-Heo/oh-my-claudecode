@@ -257,7 +257,8 @@ describe('session link', () => {
     writeMarker(omcRoot, 'sess-old', { tmux_pane: '%7', started_at: '2026-01-01T00:00:00.000Z' });
     writeMarker(omcRoot, 'sess-new', { tmux_pane: '%7', started_at: '2026-01-02T00:00:00.000Z' });
     const link = { paneId: '%7', panePid: '4242', tmuxSocket: TEST_TMUX_SOCKET, sessionId: 'sess-old', transcriptPath: null };
-    const check = verifySessionLink(omcRoot, link);
+    // The program start is injected: a real `ps` on a host with a live pid 4242 could drop one of the two markers.
+    const check = verifySessionLink(omcRoot, link, { programStartedAt: () => null });
     expect(check.ok).toBe(false);
     expect(check.ok ? '' : check.reason).toContain('sess-new');
   });
