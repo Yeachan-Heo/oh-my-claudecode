@@ -78,7 +78,7 @@ export interface StatuslineStdin {
 }
 export interface TodoItem {
     content: string;
-    status: 'pending' | 'in_progress' | 'completed';
+    status: 'pending' | 'in_progress' | 'completed' | 'abandoned';
     activeForm?: string;
 }
 export interface ActiveAgent {

@@ -69,10 +69,11 @@ describe('Builtin Skills', () => {
   });
 
   describe('createBuiltinSkills()', () => {
-    it('should return correct number of skills (85 canonical + 2 aliases)', () => {
+    it('should return correct number of skills (160 canonical + 2 aliases)', () => {
       const skills = createBuiltinSkills();
-      // 87 entries: 85 canonical skills + 2 aliases (cancel-ralph, psm)
-      expect(skills).toHaveLength(87);
+      // 162 entries: 160 canonical skills (88 + agent-topology, agent-quality, standup, video-pipeline, goal-draft, co-change, blue-green-deploy, pr-program, actions-audit, repo-health, data-analysis, bot-webhook-ui, learn-codebase, beads, doc-sync, release-watch, plan-clusters, design-audit, pathfinder, screenpipe, km, doc-delivery and whats-new + compress-file + design-lineage + issues + guard + extragoal + plan-attest + webchat + curate-skills + connectors + aside + ui-design-qa + import-session + debate + hook-author + computer-use + repo-recap + semantic-grep-install + stuck + healthcheck + session-audit + blocked-page-recovery + browser + integration-branch + perf-diagnosis + refine + api-design + string-review + adversarial-qa + agent-reproduce-align + agent-reproduce-feature + ccg + deep-dive + find-simplifications + learner + mcp-setup + merge-readiness + omc-reference + omc-teams + prompt-craft + refactor + repo-hygiene + sciomc + tech-debt-audit + test-audit + ultraqa + ultrawork + writer-memory) + 2 aliases (cancel-ralph, psm)
+      expect(skills).toHaveLength(162);
+      expect(skills.map((skill) => skill.name)).toContain('webchat');
     });
 
     it('should return an array of BuiltinSkill objects', () => {
@@ -124,93 +125,168 @@ describe('Builtin Skills', () => {
       // Surface after the 5.0.0 retirement, including debug/remember/verify
       // which were ungated in 5.0.0.
       const expectedSkills = [
+        'accounts',
+        'actions-audit',
+        'adversarial-qa',
         'agent-doc-discipline',
+        'agent-quality',
+        'agent-reproduce-align',
+        'agent-reproduce-feature',
+        'agent-topology',
         'ai-slop-cleaner',
+        'api-design',
         'architect',
         'architecture-survey',
         'arena',
         'ask',
+        'aside',
         'ask-navigator',
         'autopilot',
         'autoresearch',
         'babysit',
+        'beads',
         'benchmark-checklist',
         'blast-radius',
+        'blocked-page-recovery',
+        'blue-green-deploy',
+        'bot-webhook-ui',
         'bro',
+        'browser',
         'cancel',
         'cancel-ralph',
+        'ccg',
+        'co-change',
+        'compress-file',
+        'computer-use',
         'configure-notifications',
+        'connectors',
         'correct',
         'create-formal-verification-skill',
         'create-verification-skill',
+        'curate-skills',
+        'data-analysis',
+        'debate',
         'debug',
+        'deep-dive',
         'deep-interview',
         'deepinit',
+        'design-lineage',
+        'design-audit',
         'diagram',
+        'doc-delivery',
+        'doc-sync',
+        'docs-audit',
         'drydock',
         'execute',
         'external-context',
+        'extragoal',
+        'figma',
         'figure-it-out',
+        'find-simplifications',
         'fix-ci',
         'fix-merge-conflicts',
         'get-pr-comments',
+        'goal-draft',
         'graph',
+        'guard',
+        'handoff',
         'harbor',
+        'healthcheck',
         'hillclimb',
+        'hook-author',
         'how',
         'hud',
         'in-your-own-words',
+        'import-session',
+        'integration-branch',
         'intent',
         'interrogate',
+        'issues',
         'ketchup',
         'ketchup-video',
+        'km',
         'launch',
+        'learn-codebase',
+        'learner',
         'loft',
         'maintain-formal-verification-skill',
         'maintain-verification-skill',
         'map',
+        'mcp-setup',
+        'merge-readiness',
         'minimal-code-discipline',
         'minimal-prose-discipline',
         'models',
         'omc-doctor',
         'omc-plan',
+        'omc-reference',
+        'plan-attest',
         'omc-review',
         'omc-setup',
+        'pathfinder',
+        'omc-teams',
         'pr',
+        'perf-diagnosis',
+        'pr-program',
         'personal-mode',
+        'plan-clusters',
         'principles',
         'project-session-manager',
+        'prompt-craft',
         'psm',
         'ralph',
         'ralplan',
         'recall',
+        'refactor',
+        'refine',
         'reframe',
         'reflect',
         'refit',
         'release',
+        'release-watch',
         'remember',
+        'repo-health',
+        'repo-hygiene',
+        'repo-recap',
         'research',
+        'sciomc',
         'sdd',
+        'screenpipe',
         'self-improve',
+        'semantic-grep-install',
+        'session-audit',
         'session-flow',
         'sharpen',
         'stacked-delivery',
+        'standup',
         'statechart',
+        'string-review',
+        'stuck',
         'show-me-your-work',
         'skill',
         'skillify',
+        'task-list',
         'tdd',
         'teach',
         'team',
+        'tech-debt-audit',
+        'test-audit',
         'technical-writing',
         'trace',
         'typescript-best-practices',
+        'ui-design-qa',
         'ultragoal',
+        'ultraqa',
+        'ultrawork',
         'verify',
+        'video-pipeline',
         'visual-verdict',
+        'webchat',
         'what-did-i-get-done',
+        'whats-new',
         'why',
         'wiki',
+        'writer-memory',
     
       ];
 
@@ -243,6 +319,40 @@ describe('Builtin Skills', () => {
       expect(listBuiltinSkillNames({ includeAliases: true })).toContain('cancel-ralph');
     });
 
+  });
+
+  describe('agent-topology skill (coordination cost audit)', () => {
+    const readBody = () => readFileSync(join(import.meta.dirname, '../../skills/agent-topology/SKILL.md'), 'utf8');
+
+    it('is manual-only', () => {
+      expect(readBody()).toMatch(/^disable-model-invocation: true$/m);
+    });
+
+    it('keeps the output contract headings in order', () => {
+      const body = readBody();
+      const contract = body.slice(body.indexOf('## Output Contract'));
+      const phrases = [
+        'Verdict',
+        'Boundary table',
+        'What the single expert would have produced',
+        'For each boundary kept',
+        'Confidence and basis',
+      ];
+      let last = -1;
+      for (const phrase of phrases) {
+        const index = contract.indexOf(phrase);
+        expect(index, phrase).toBeGreaterThan(last);
+        last = index;
+      }
+    });
+
+    it('carries no octopus-specific names', () => {
+      const body = readBody();
+      expect(body).not.toContain('octo:');
+      expect(body).not.toContain('OCTOPUS_');
+      // claude-octopus workflow names; neither is a skill, command or agent in this tree.
+      expect(body).not.toMatch(/`(debate|council)`/);
+    });
   });
 
   describe('getBuiltinSkill()', () => {
@@ -330,7 +440,8 @@ describe('Builtin Skills', () => {
       expect(skill?.template).toContain('`.omc/specs/deep-interview-{slug}.md`');
       expect(skill?.template).toContain('Why now: {one_sentence_targeting_rationale}');
       expect(skill?.template).toContain('cite the repo evidence');
-      expect(skill?.template).toContain('Ontology-style question for scope-fuzzy tasks');
+      const examples = readFileSync(join(originalCwd, 'skills', 'deep-interview', 'examples.md'), 'utf-8');
+      expect(examples).toContain('Ontology-style question for scope-fuzzy tasks');
       expect(skill?.template).toContain('Every round explicitly names the weakest dimension and why it is the next target');
       expect(skill?.argumentHint).toContain('--autoresearch');
       expect(skill?.template).toContain('zero-learning-curve setup lane for the stateful `autoresearch` skill');
@@ -359,7 +470,9 @@ describe('Builtin Skills', () => {
       expect(t).toContain('rotate targeting across active components');
       expect(t).toContain('topology.last_targeted_component_id');
       expect(t).toContain('## Topology');
-      expect(t).toContain('user-confirmed deferral reason');
+      const specTemplate = readFileSync(join(originalCwd, 'skills', 'deep-interview', 'spec-template.md'), 'utf-8');
+      expect(specTemplate).toContain('## Topology');
+      expect(specTemplate).toContain('user-confirmed deferral reason');
       expect(t).toContain('Phase 4 must cover each confirmed component in `## Topology` or explicitly list a user-confirmed deferral');
       expect(t).toContain('Review UI` is the one detailed component');
       expect(t).toContain('must not collapse or stand in for the less-detailed sibling components');
@@ -460,9 +573,12 @@ describe('Builtin Skills', () => {
 
       expect(t).toContain('resolved threshold for this run'); // Purpose/Execution_Policy
       expect(t).toContain('Gate: ≤15% ambiguity');    // ASCII pipeline diagram
-      expect(t).toContain('(threshold: 15%)');        // Early-exit example message
-      expect(t).toContain('ambiguity ≤ 15%');         // Advanced pipeline description
-      expect(t).toContain('"ambiguityThreshold": 0.15,'); // Advanced config snippet
+      // Helper files are not rendered; they keep the markers that the model substitutes.
+      const examplesFile = readFileSync(join(originalCwd, 'skills', 'deep-interview', 'examples.md'), 'utf-8');
+      expect(examplesFile).toContain('(threshold: <resolvedThresholdPercent>)'); // Early-exit example message
+      const referenceFile = readFileSync(join(originalCwd, 'skills', 'deep-interview', 'reference.md'), 'utf-8');
+      expect(referenceFile).toContain('ambiguity ≤ <resolvedThresholdPercent>'); // Advanced pipeline description
+      expect(referenceFile).toContain('"ambiguityThreshold": <resolvedThreshold>,'); // Advanced config snippet
 
       // Ensure none of the conflicting hardcoded 20% signals remain at those sites
       expect(t).not.toContain('(default: 20%)');
@@ -473,8 +589,51 @@ describe('Builtin Skills', () => {
       expect(t).not.toContain('"ambiguityThreshold": 0.2,');
     });
 
+    it('splits deep-interview into a core SKILL.md and three helper files', () => {
+      const skillDir = join(originalCwd, 'skills', 'deep-interview');
+      const helperNames = ['spec-template.md', 'examples.md', 'reference.md'];
+      const raw = readFileSync(join(skillDir, 'SKILL.md'), 'utf-8');
+      const template = getBuiltinSkill('deep-interview')?.template ?? '';
+
+      // The loader lists bundled helper files in the rendered template.
+      expect(template).toContain('Phase 0: Resolve Ambiguity Threshold');
+      expect(template).toContain('Round 0');
+      for (const name of helperNames) {
+        expect(template).toContain(`\`${name}\``);
+      }
+
+      // The core part ends with the arguments line.
+      const coreLines = raw.trimEnd().split('\n');
+      expect(coreLines[coreLines.length - 1]).toBe('Task: {{ARGUMENTS}}');
+
+      // Every link to a helper file sits on a line with the Phase 0 threshold sentence.
+      const rawLines = raw.split('\n');
+      for (const name of helperNames) {
+        const linkLines = rawLines.filter((line) => line.includes(`](${name})`));
+        expect(linkLines.length, `link to ${name}`).toBeGreaterThan(0);
+        for (const line of linkLines) {
+          expect(line, `threshold sentence next to ${name}`).toMatch(/threshold values from Phase 0/);
+        }
+      }
+
+      // Helper files use only the three threshold markers and no hardcoded default.
+      const knownMarkers = new Set(['<resolvedThreshold>', '<resolvedThresholdPercent>', '<resolvedThresholdSource>']);
+      for (const name of helperNames) {
+        const text = readFileSync(join(skillDir, name), 'utf-8');
+        for (const marker of text.match(/<resolved[A-Za-z]*>/g) ?? []) {
+          expect(knownMarkers.has(marker), `${name} uses unknown marker ${marker}`).toBe(true);
+        }
+        expect(text, name).not.toContain('20%');
+        expect(text, name).not.toMatch(/(?<![\d.])0\.2(?!\d)/);
+      }
+
+      // The core does not point at a moved section with "below".
+      expect(raw).not.toMatch(/(Frontier Rounds Mode|Challenge Agent Modes|Ambiguity Score Interpretation|Brownfield vs Greenfield Weights|Integration with Ralplan Gate) below/);
+    });
+
     it('preserves non-OMC hooks when fixing legacy settings hooks (issue #4277)', () => {
-      const raw = readFileSync(join(originalCwd, 'skills', 'omc-doctor', 'SKILL.md'), 'utf-8');
+      // The fix for a legacy hook is a guide section of the skill (printed on request), so the rules are read from both.
+      const raw = readFileSync(join(originalCwd, 'skills', 'omc-doctor', 'SKILL.md'), 'utf-8') + readFileSync(join(originalCwd, 'scripts', 'omc-doctor-guide.md'), 'utf-8');
       const fingerprintIndex: {
         schemaVersion: number;
         provenance: { algorithm: string; tagCount: number };
@@ -659,8 +818,9 @@ describe('Builtin Skills', () => {
       expect(raw).toContain('settings files were read, threshold was resolved');
       expect(raw).toContain('ambiguity drops below <resolvedThresholdPercent>');
       expect(raw).toContain('Gate: ≤<resolvedThresholdPercent> ambiguity');
-      expect(raw).toContain('"ambiguityThreshold": <resolvedThreshold>,');
-      expect(raw).toContain('At or below the resolved threshold');
+      const referenceRaw = readFileSync(join(originalCwd, 'skills', 'deep-interview', 'reference.md'), 'utf-8');
+      expect(referenceRaw).toContain('"ambiguityThreshold": <resolvedThreshold>,');
+      expect(referenceRaw).toContain('At or below the resolved threshold');
       expect(raw).toContain('Normalize oversized initial context before state init');
       expect(raw).toContain('prompt-safe initial-context summary');
       expect(raw).toContain('Wait until the summary exists before ambiguity scoring');
@@ -671,7 +831,8 @@ describe('Builtin Skills', () => {
       expect(raw).toContain('before designing Round 1 questions');
       expect(raw).toContain('`.omc/specs/deep-interview-{slug}.md` exactly');
       expect(raw).toContain('Ephemeral interview artifacts');
-      expect(raw).toContain('`.omc/state/` or in-memory state via `state_write`');
+      const specTemplateRaw = readFileSync(join(originalCwd, 'skills', 'deep-interview', 'spec-template.md'), 'utf-8');
+      expect(specTemplateRaw).toContain('`.omc/state/` or in-memory state via `state_write`');
       expect(raw).toContain('Round 0: Topology Enumeration Gate');
       expect(raw).toContain('before any Phase 2 ambiguity scoring');
       expect(raw).toContain('"topology": {');
@@ -848,11 +1009,15 @@ describe('Builtin Skills', () => {
     it('should accept native Windows psmux before emitting WSL-required team guidance', () => {
       const skill = getBuiltinSkill('team');
       expect(skill).toBeDefined();
-      expect(skill?.template).toContain('Windows psmux tmux-compatible gate');
-      expect(skill?.template).toContain('do **not** tell users that `/team` requires WSL');
-      expect(skill?.template).toContain('Treat a successful psmux-backed `tmux -V` as tmux available');
-      expect(skill?.template).toContain('continue the normal Team flow; do not emit WSL-required guidance');
-      expect(skill?.template).toContain('Only when no tmux-compatible binary is available');
+      // The psmux gate is a section of the team skill's reference.md, which SKILL.md points to.
+      const skillPath = getBuiltinSkillPath('team');
+      expect(skillPath).toBeDefined();
+      const doc = `${skill?.template}\n${readFileSync(join(skillPath!, '..', 'reference.md'), 'utf8')}`;
+      expect(doc).toContain('Windows psmux tmux-compatible gate');
+      expect(doc).toContain('do **not** tell users that `/team` requires WSL');
+      expect(doc).toContain('Treat a successful psmux-backed `tmux -V` as tmux available');
+      expect(doc).toContain('continue the normal Team flow; do not emit WSL-required guidance');
+      expect(doc).toContain('Only when no tmux-compatible binary is available');
     });
 
     it('documents fail-closed provider preflight instead of implicit Claude fallback', () => {
@@ -901,7 +1066,9 @@ describe('Builtin Skills', () => {
     it('should return canonical skill names by default', () => {
       const names = listBuiltinSkillNames();
 
-      expect(names).toHaveLength(85);
+      // 160 canonical skills: 88 + agent-topology, agent-quality (manual skill, disable-model-invocation), standup, video-pipeline, goal-draft, co-change, blue-green-deploy, pr-program, actions-audit (manual skill), repo-health (manual skill), data-analysis, bot-webhook-ui, learn-codebase, beads, doc-sync, release-watch, plan-clusters, design-audit, pathfinder, screenpipe, km, doc-delivery and whats-new + compress-file + design-lineage + issues + guard + extragoal + plan-attest + webchat + curate-skills + connectors + aside + ui-design-qa + import-session + debate + hook-author + computer-use + repo-recap + semantic-grep-install + stuck + healthcheck (manual skill) + session-audit + blocked-page-recovery + browser + integration-branch + perf-diagnosis + refine + api-design + string-review + adversarial-qa + agent-reproduce-align + agent-reproduce-feature + ccg + deep-dive + find-simplifications + learner + mcp-setup + merge-readiness + omc-reference + omc-teams + prompt-craft + refactor + repo-hygiene + sciomc + tech-debt-audit + test-audit + ultraqa + ultrawork + writer-memory + docs-audit + figma.
+      expect(names).toHaveLength(160);
+      expect(names).toContain('webchat');
       expect(names).toContain('ai-slop-cleaner');
       expect(names).toContain('minimal-code-discipline');
       expect(names).toContain('launch');
@@ -910,12 +1077,14 @@ describe('Builtin Skills', () => {
       expect(names).toContain('drydock');
       expect(names).toContain('ask');
       expect(names).toContain('ask-navigator');
+      expect(names).toContain('aside');
       expect(names).toContain('autopilot');
       expect(names).toContain('autoresearch');
       expect(names).toContain('cancel');
       expect(names).toContain('configure-notifications');
       expect(names).toContain('execute');
       expect(names).toContain('self-improve');
+      expect(names).toContain('session-audit');
       expect(names).toContain('session-flow');
       expect(names).toContain('ultragoal');
       expect(names).toContain('omc-plan');
@@ -942,8 +1111,8 @@ describe('Builtin Skills', () => {
     it('should include aliases when explicitly requested', () => {
       const names = listBuiltinSkillNames({ includeAliases: true });
 
-      // swarm alias removed in #1131; learner retired in 5.0.0; cancel-ralph and psm remain; sdd added in #4703
-      expect(names).toHaveLength(87);
+      // swarm alias removed in #1131; learner retired in 5.0.0; cancel-ralph and psm remain; sdd added in #4703; agent-topology, agent-quality, standup, video-pipeline, goal-draft, co-change, blue-green-deploy, pr-program, actions-audit, repo-health, data-analysis, bot-webhook-ui, learn-codebase, beads, doc-sync, release-watch, plan-clusters, design-audit, pathfinder and screenpipe added as real skill directories; km added with the work context mode; doc-delivery added with the docs export; whats-new added with the decision ledger; compress-file, design-lineage, issues, guard, extragoal, computer-use, repo-recap, semantic-grep-install, stuck, plan-attest, webchat, curate-skills, connectors, aside, ui-design-qa, import-session, debate, hook-author, healthcheck, session-audit, blocked-page-recovery, browser, integration-branch, perf-diagnosis, refine, api-design, string-review, adversarial-qa, agent-reproduce-align, agent-reproduce-feature, ccg, deep-dive, find-simplifications, learner, mcp-setup, merge-readiness, omc-reference, omc-teams, prompt-craft, refactor, repo-hygiene, sciomc, tech-debt-audit, test-audit, ultraqa, ultrawork, writer-memory added as real skill directories (160 canonical + 2 aliases)
+      expect(names).toHaveLength(162); // 160 canonical + 2 aliases
       expect(names).toContain('ai-slop-cleaner');
       expect(names).toContain('autoresearch');
       expect(names).toContain('self-improve');
@@ -1002,7 +1171,8 @@ describe('Builtin Skills', () => {
       expect(names).toContain('verify');
       expect(names).toContain('debug');
       expect(names).toContain('skillify');
-      expect(names).not.toContain('stuck');
+      // stuck is an ungated manual skill: every user sees it, ant or not.
+      expect(names).toContain('stuck');
       expect(names).not.toContain('lorem-ipsum');
     });
   });

@@ -8,11 +8,18 @@
  */
 
 import { z } from "zod";
-import { readFileSync, readdirSync, statSync, writeFileSync } from "fs";
+import { closeSync, fstatSync, openSync, readFileSync, readdirSync, statSync } from "fs";
 import { join, extname, resolve, normalize, relative, isAbsolute } from "path";
 import { createRequire } from "module";
 import { probeGitTopLevel } from "../lib/worktree-paths.js";
+import {
+  formatGroupedFiles,
+  groupedOutputRoot,
+  isGroupedOutputEnabled,
+} from "./grouped-file-output.js";
 import { isToolPathRestricted } from "../lib/security-config.js";
+import { safeRealpath } from "../lib/safe-realpath.js";
+import { atomicReplaceUserFileSync, type UserFileSnapshot } from "../lib/atomic-write.js";
 
 // Dynamic import for @ast-grep/napi
 // Graceful degradation: if the module is not available (e.g., in bundled/plugin context),
@@ -26,11 +33,11 @@ let sgModule: typeof import("@ast-grep/napi") | null = null;
 let sgLoadFailed = false;
 let sgLoadError = "";
 const AST_GREP_INSTALL_COMMAND = "npm install -g @ast-grep/napi@0.31";
-const AST_GREP_RECOVERY_GUIDANCE =
+export const AST_GREP_RECOVERY_GUIDANCE =
   `Install the supported runtime with: ${AST_GREP_INSTALL_COMMAND}\n` +
   "Then restart Claude Code (or the MCP server) so @ast-grep/napi is reloaded.";
 
-async function getSgModule(): Promise<typeof import("@ast-grep/napi") | null> {
+export async function getSgModule(): Promise<typeof import("@ast-grep/napi") | null> {
   if (sgLoadFailed) {
     return null;
   }
@@ -92,6 +99,29 @@ export function validateToolPath(inputPath: string): string {
     );
   }
 
+  // The lexical check does not follow symlinks. Compare real paths as well, so a
+  // link under the root cannot reach a file outside it. A path that cannot be
+  // resolved (for example a dangling link) is refused.
+  let realRoot: string;
+  let realPath: string;
+  try {
+    realRoot = safeRealpath(normalizedRoot, { strict: true });
+    realPath = safeRealpath(normalizedPath, { strict: true });
+  } catch (error) {
+    throw new Error(
+      `Path restricted: '${inputPath}' cannot be resolved (${(error as Error).message}). ` +
+        `Disable via security.restrictToolPaths in .claude/omc.jsonc or unset OMC_SECURITY.`,
+    );
+  }
+
+  const realRel = relative(realRoot, realPath);
+  if (realRel.startsWith("..") || isAbsolute(realRel)) {
+    throw new Error(
+      `Path restricted: '${inputPath}' resolves outside the project root '${projectRoot}'. ` +
+        `Disable via security.restrictToolPaths in .claude/omc.jsonc or unset OMC_SECURITY.`,
+    );
+  }
+
   return resolved;
 }
 
@@ -99,7 +129,7 @@ export function validateToolPath(inputPath: string): string {
  * Convert lowercase language string to ast-grep Lang enum value
  * This provides type-safe language conversion without using 'as any'
  */
-function toLangEnum(
+export function toLangEnum(
   sg: typeof import("@ast-grep/napi"),
   language: string,
 ): import("@ast-grep/napi").Lang {
@@ -170,7 +200,7 @@ export type SupportedLanguage = (typeof SUPPORTED_LANGUAGES)[number];
 /**
  * Map file extensions to ast-grep language identifiers
  */
-const EXT_TO_LANG: Record<string, string> = {
+export const EXT_TO_LANG: Record<string, string> = {
   ".js": "javascript",
   ".mjs": "javascript",
   ".cjs": "javascript",
@@ -202,26 +232,60 @@ const EXT_TO_LANG: Record<string, string> = {
   ".yml": "yaml",
 };
 
+/** A bound on a directory walk: it stops at the deadline (ms since the epoch) or after maxEntries entries. `seen` counts across calls that share the object. */
+export interface WalkLimit {
+  deadline: number;
+  maxEntries: number;
+  seen: number;
+  /** Set when the walk stopped at the limit, so the listing is incomplete. */
+  stopped?: boolean;
+}
+
 /**
  * Get files matching the language in a directory
  */
-function getFilesForLanguage(
+export function getFilesForLanguage(
   dirPath: string,
   language: string,
   maxFiles = 1000,
+  limit?: WalkLimit,
 ): string[] {
-  const files: string[] = [];
-  const extensions = Object.entries(EXT_TO_LANG)
-    .filter(([_, lang]) => lang === language)
-    .map(([ext]) => ext);
+  return getFilesForLanguages(dirPath, [language], maxFiles, limit).get(language) ?? [];
+}
+
+/**
+ * Get the files matching each language in a directory, in one walk. `maxFiles` caps each language. `limit` counts every entry
+ * once, so the languages share it; when it stops the walk, `limit.stopped` is set and the listing is incomplete.
+ */
+export function getFilesForLanguages(
+  dirPath: string,
+  languages: readonly string[],
+  maxFiles = 1000,
+  limit?: WalkLimit,
+): Map<string, string[]> {
+  const files = new Map<string, string[]>(languages.map((lang) => [lang, []]));
+  const langOf = new Map<string, string>();
+  for (const [ext, lang] of Object.entries(EXT_TO_LANG)) {
+    if (files.has(lang)) langOf.set(ext, lang);
+  }
+
+  // The walk stops when every language is full or at the limit: checked before each directory is read and before each entry.
+  const done = (): boolean => {
+    if (limit && (limit.seen > limit.maxEntries || Date.now() > limit.deadline)) {
+      limit.stopped = true;
+      return true;
+    }
+    return [...files.values()].every((list) => list.length >= maxFiles);
+  };
 
   function walk(dir: string) {
-    if (files.length >= maxFiles) return;
+    if (done()) return;
 
     try {
       const entries = readdirSync(dir, { withFileTypes: true });
       for (const entry of entries) {
-        if (files.length >= maxFiles) return;
+        if (limit) limit.seen += 1;
+        if (done()) return;
 
         const fullPath = join(dir, entry.name);
 
@@ -241,10 +305,8 @@ function getFilesForLanguage(
             walk(fullPath);
           }
         } else if (entry.isFile()) {
-          const ext = extname(entry.name).toLowerCase();
-          if (extensions.includes(ext)) {
-            files.push(fullPath);
-          }
+          const lang = langOf.get(extname(entry.name).toLowerCase());
+          if (lang !== undefined) files.get(lang)?.push(fullPath);
         }
       }
     } catch {
@@ -263,7 +325,8 @@ function getFilesForLanguage(
   }
 
   if (stat.isFile()) {
-    return [resolvedPath];
+    for (const lang of languages) files.set(lang, [resolvedPath]);
+    return files;
   }
 
   walk(resolvedPath);
@@ -271,11 +334,9 @@ function getFilesForLanguage(
 }
 
 /**
- * Format a match result for display
+ * Format the numbered source lines of a match, with context
  */
-function formatMatch(
-  filePath: string,
-  matchText: string,
+function formatMatchLines(
   startLine: number,
   endLine: number,
   context: number,
@@ -293,7 +354,7 @@ function formatMatch(
     return `${prefix} ${lineNum.toString().padStart(4)}: ${line}`;
   });
 
-  return `${filePath}:${startLine}\n${numberedLines.join("\n")}`;
+  return numberedLines.join("\n");
 }
 
 /**
@@ -382,11 +443,10 @@ Note: Patterns must be valid AST nodes for the language.`,
       }
       const lang = toLangEnum(sg, language);
 
-      const results: string[] = [];
-      let totalMatches = 0;
+      const hits: { file: string; startLine: number; body: string }[] = [];
 
       for (const filePath of files) {
-        if (totalMatches >= maxResults) break;
+        if (hits.length >= maxResults) break;
 
         try {
           const content = readFileSync(filePath, "utf-8");
@@ -394,30 +454,24 @@ Note: Patterns must be valid AST nodes for the language.`,
           const matches = root.findAll(pattern);
 
           for (const match of matches) {
-            if (totalMatches >= maxResults) break;
+            if (hits.length >= maxResults) break;
 
             const range = match.range();
             const startLine = range.start.line + 1;
             const endLine = range.end.line + 1;
 
-            results.push(
-              formatMatch(
-                filePath,
-                match.text(),
-                startLine,
-                endLine,
-                context,
-                content,
-              ),
-            );
-            totalMatches++;
+            hits.push({
+              file: filePath,
+              startLine,
+              body: formatMatchLines(startLine, endLine, context, content),
+            });
           }
         } catch {
           // Skip files that fail to parse
         }
       }
 
-      if (results.length === 0) {
+      if (hits.length === 0) {
         return {
           content: [
             {
@@ -428,12 +482,17 @@ Note: Patterns must be valid AST nodes for the language.`,
         };
       }
 
-      const header = `Found ${totalMatches} match(es) in ${files.length} file(s)\nPattern: ${pattern}\n\n`;
+      const header = `Found ${hits.length} match(es) in ${files.length} file(s)\nPattern: ${pattern}\n\n`;
+      const body = isGroupedOutputEnabled()
+        ? formatGroupedFiles(hits, { root: groupedOutputRoot() })
+        : hits
+            .map((hit) => `${hit.file}:${hit.startLine}\n${hit.body}`)
+            .join("\n\n---\n\n");
       return {
         content: [
           {
             type: "text" as const,
-            text: header + results.join("\n\n---\n\n"),
+            text: header + body,
           },
         ],
       };
@@ -535,10 +594,23 @@ IMPORTANT: dryRun=true (default) only previews changes. Set dryRun=false to appl
         line: number;
       }[] = [];
       let totalReplacements = 0;
+      const failed: { file: string; message: string }[] = [];
+      const fallbackFiles: string[] = [];
 
       for (const filePath of files) {
         try {
-          const content = readFileSync(filePath, "utf-8");
+          // Read through a descriptor: the identity and mtime taken here are what the
+          // write checks the file against.
+          const fd = openSync(filePath, "r");
+          let content: string;
+          let snapshot: UserFileSnapshot;
+          try {
+            const stats = fstatSync(fd, { bigint: true });
+            snapshot = { dev: stats.dev, ino: stats.ino, mtimeMs: stats.mtimeMs };
+            content = readFileSync(fd, "utf-8");
+          } finally {
+            closeSync(fd);
+          }
           const root = sg.parse(lang, content).root();
           const matches = root.findAll(pattern);
 
@@ -613,6 +685,12 @@ IMPORTANT: dryRun=true (default) only previews changes. Set dryRun=false to appl
 
           // Apply the kept edits from end to start
           let newContent = content;
+          const fileChanges: {
+            file: string;
+            before: string;
+            after: string;
+            line: number;
+          }[] = [];
           for (const edit of keptEdits.reverse()) {
             const before = newContent.slice(edit.start, edit.end);
             newContent =
@@ -620,24 +698,39 @@ IMPORTANT: dryRun=true (default) only previews changes. Set dryRun=false to appl
               edit.replacement +
               newContent.slice(edit.end);
 
-            changes.push({
+            fileChanges.push({
               file: filePath,
               before,
               after: edit.replacement,
               line: edit.line,
             });
-            totalReplacements++;
           }
 
           if (!dryRun && edits.length > 0) {
-            writeFileSync(filePath, newContent, "utf-8");
+            try {
+              // The path restriction applies to the resolved target, checked right before the write.
+              validateToolPath(safeRealpath(filePath, { strict: true }));
+              if (atomicReplaceUserFileSync(filePath, newContent, snapshot).fallback) {
+                fallbackFiles.push(filePath);
+              }
+            } catch (error) {
+              // A write failure is reported, not counted as a replacement.
+              failed.push({
+                file: filePath,
+                message: error instanceof Error ? error.message : String(error),
+              });
+              continue;
+            }
           }
+
+          changes.push(...fileChanges);
+          totalReplacements += fileChanges.length;
         } catch {
           // Skip files that fail to parse
         }
       }
 
-      if (changes.length === 0) {
+      if (changes.length === 0 && failed.length === 0) {
         return {
           content: [
             {
@@ -651,15 +744,28 @@ IMPORTANT: dryRun=true (default) only previews changes. Set dryRun=false to appl
       const mode = dryRun ? "DRY RUN (no changes applied)" : "CHANGES APPLIED";
       const header = `${mode}\n\nFound ${totalReplacements} replacement(s) in ${files.length} file(s)\nPattern: ${pattern}\nReplacement: ${replacement}\n\n`;
 
-      const changeList = changes
-        .slice(0, 50)
-        .map((c) => `${c.file}:${c.line}\n  - ${c.before}\n  + ${c.after}`)
-        .join("\n\n");
+      const shownChanges = changes.slice(0, 50);
+      const changeList = isGroupedOutputEnabled()
+        ? formatGroupedFiles(
+            shownChanges.map((c) => ({
+              file: c.file,
+              body: `${c.line}:\n  - ${c.before}\n  + ${c.after}`,
+            })),
+            { root: groupedOutputRoot() },
+          )
+        : shownChanges
+            .map((c) => `${c.file}:${c.line}\n  - ${c.before}\n  + ${c.after}`)
+            .join("\n\n");
 
       const footer =
         changes.length > 50
           ? `\n\n... and ${changes.length - 50} more changes`
           : "";
+
+      const notices = [
+        ...fallbackFiles.map((file) => `Written in place (rename refused): ${file}`),
+        ...failed.map((f) => `Failed to write ${f.file}: ${f.message}`),
+      ].join("\n");
 
       return {
         content: [
@@ -669,6 +775,7 @@ IMPORTANT: dryRun=true (default) only previews changes. Set dryRun=false to appl
               header +
               changeList +
               footer +
+              (notices ? `\n\n${notices}` : "") +
               (dryRun ? "\n\nTo apply changes, run with dryRun: false" : ""),
           },
         ],

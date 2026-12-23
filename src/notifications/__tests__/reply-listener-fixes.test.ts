@@ -1,0 +1,375 @@
+/**
+ * Regression tests for review findings on the reply listener: the Slack gate of processSlackSocketMessage, the daemon's
+ * own start identity, the cursors reset across a restart unless switched on, the `--` before literal text in send-keys, and the
+ * CLAUDE_CONFIG_DIR forwarded to the daemon.
+ */
+
+import { describe, it, expect, vi, beforeAll, beforeEach, afterEach, afterAll } from "vitest";
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+
+// The state paths are fixed when reply-listener.ts is loaded, so the state directory must be set before that.
+const stateHome = await vi.hoisted(async () => {
+  const { mkdtempSync } = await import("node:fs");
+  const { tmpdir } = await import("node:os");
+  const { join } = await import("node:path");
+  const dir = mkdtempSync(join(tmpdir(), "omc-reply-fixes-"));
+  process.env.OMC_HOME = dir;
+  return dir;
+});
+
+const mocks = vi.hoisted(() => ({
+  capturePaneContent: vi.fn(),
+  sendToPane: vi.fn(),
+  tmuxExec: vi.fn(),
+  spawn: vi.fn(),
+}));
+
+vi.mock("../../cli/tmux-utils.js", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../../cli/tmux-utils.js")>();
+  return { ...actual, tmuxExec: mocks.tmuxExec };
+});
+
+vi.mock("../../features/rate-limit-wait/tmux-detector.js", async (importOriginal) => {
+  const actual =
+    await importOriginal<typeof import("../../features/rate-limit-wait/tmux-detector.js")>();
+  return {
+    ...actual,
+    capturePaneContent: mocks.capturePaneContent,
+    sendToPane: mocks.sendToPane,
+    isTmuxAvailable: () => true,
+  };
+});
+
+vi.mock("child_process", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("child_process")>();
+  return { ...actual, spawn: mocks.spawn };
+});
+
+import { getProcessStartIdentity } from "../../platform/index.js";
+import {
+  buildReplyInjectionSteps,
+  createMinimalDaemonEnv,
+  processSlackSocketMessage,
+  RateLimiter,
+  recordDaemonStartIdentity,
+  sendReplyInjectionSteps,
+  SlackConnectionStateTracker,
+  startReplyListener,
+  type ReplyListenerDaemonConfig,
+  type ReplyListenerState,
+} from "../reply-listener.js";
+
+const STATE_DIR = join(stateHome, "state");
+const STATE_FILE = join(STATE_DIR, "reply-listener-state.json");
+const PID_FILE = join(STATE_DIR, "reply-listener.pid");
+
+const configWith = (maxMessageLength: number, includePrefix = false) =>
+  ({ includePrefix, maxMessageLength }) as unknown as ReplyListenerDaemonConfig;
+
+beforeAll(() => {
+  mkdirSync(STATE_DIR, { recursive: true });
+});
+
+beforeEach(() => {
+  vi.clearAllMocks();
+  rmSync(PID_FILE, { force: true });
+  rmSync(STATE_FILE, { force: true });
+});
+
+afterAll(() => {
+  rmSync(stateHome, { recursive: true, force: true });
+  delete process.env.OMC_HOME;
+});
+
+describe("Slack messages are injected only from authorized users", () => {
+  const slackConfig = {
+    includePrefix: false,
+    maxMessageLength: 500,
+    authorizedSlackUserIds: ["U_OWNER"],
+  } as unknown as ReplyListenerDaemonConfig;
+
+  beforeEach(() => {
+    mocks.capturePaneContent.mockReturnValue("Claude Code session output");
+    mocks.sendToPane.mockReturnValue(true);
+  });
+
+  const slackMessage = (user: string, text: string): string =>
+    JSON.stringify({
+      type: "events_api",
+      envelope_id: "E1",
+      payload: { event: { type: "message", user, text, ts: "1700000000.000100" } },
+    });
+
+  const processSlack = async (user: string, config: ReplyListenerDaemonConfig): Promise<boolean> => {
+    const connection = new SlackConnectionStateTracker();
+    connection.onAuthenticated();
+    const state = { errors: 0, messagesInjected: 0 } as unknown as ReplyListenerState;
+    const result = await processSlackSocketMessage(
+      slackMessage(user, "hello"),
+      connection,
+      "%5",
+      config,
+      state,
+      new RateLimiter(10),
+    );
+    return result.injected;
+  };
+
+  it("an authorized user's reply is injected (control)", async () => {
+    await expect(processSlack("U_OWNER", slackConfig)).resolves.toBe(true);
+    expect(mocks.sendToPane).toHaveBeenCalledTimes(1);
+  });
+
+  it("a user outside authorizedSlackUserIds is rejected and nothing reaches the pane", async () => {
+    await expect(processSlack("U_ATTACKER", slackConfig)).resolves.toBe(false);
+    expect(mocks.sendToPane).not.toHaveBeenCalled();
+  });
+
+  it("an empty authorizedSlackUserIds rejects every user (fail-closed)", async () => {
+    const noOneAllowed = { ...slackConfig, authorizedSlackUserIds: [] } as unknown as ReplyListenerDaemonConfig;
+    await expect(processSlack("U_OWNER", noOneAllowed)).resolves.toBe(false);
+    expect(mocks.sendToPane).not.toHaveBeenCalled();
+  });
+
+  it("a config without authorizedSlackUserIds rejects every user (fail-closed)", async () => {
+    const unset = { includePrefix: false, maxMessageLength: 500 } as unknown as ReplyListenerDaemonConfig;
+    await expect(processSlack("U_OWNER", unset)).resolves.toBe(false);
+    await expect(processSlack("U_ATTACKER", unset)).resolves.toBe(false);
+    expect(mocks.sendToPane).not.toHaveBeenCalled();
+  });
+
+  it("an event without a user (a bot message) is rejected even when the list is not empty", async () => {
+    const botMessage = JSON.stringify({
+      type: "events_api",
+      envelope_id: "E1",
+      payload: { event: { type: "message", bot_id: "B_BOT", text: "hello", ts: "1700000000.000100" } },
+    });
+    const connection = new SlackConnectionStateTracker();
+    connection.onAuthenticated();
+    const state = { errors: 0, messagesInjected: 0 } as unknown as ReplyListenerState;
+    const result = await processSlackSocketMessage(botMessage, connection, "%5", slackConfig, state, new RateLimiter(10));
+    expect(result.injected).toBe(false);
+    expect(mocks.sendToPane).not.toHaveBeenCalled();
+  });
+
+  it("a rejected user does not use up a rate-limit token, so the owner's reply still gets through", async () => {
+    const connection = new SlackConnectionStateTracker();
+    connection.onAuthenticated();
+    const state = { errors: 0, messagesInjected: 0 } as unknown as ReplyListenerState;
+    const oneToken = new RateLimiter(1);
+    await processSlackSocketMessage(slackMessage("U_ATTACKER", "spam"), connection, "%5", slackConfig, state, oneToken);
+    const owner = await processSlackSocketMessage(slackMessage("U_OWNER", "hello"), connection, "%5", slackConfig, state, oneToken);
+    expect(owner.injected).toBe(true);
+    expect(mocks.sendToPane).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("the daemon records its own start identity", () => {
+  const daemonState = (generation: string): ReplyListenerState =>
+    ({
+      isRunning: true,
+      pid: process.pid,
+      startedAt: null,
+      lastPollAt: null,
+      telegramLastUpdateId: null,
+      discordLastMessageId: null,
+      messagesInjected: 0,
+      errors: 0,
+      generation,
+    }) as ReplyListenerState;
+
+  it("writes it to its state file and PID record", async () => {
+    const state = daemonState("gen-1");
+    writeFileSync(PID_FILE, JSON.stringify({ pid: process.pid, generation: "gen-1" }));
+    writeFileSync(STATE_FILE, JSON.stringify(state));
+
+    await recordDaemonStartIdentity(state);
+
+    // getProcessStartIdentity returns null where the platform has no identity; then nothing is recorded.
+    const identity = await getProcessStartIdentity(process.pid);
+    expect(identity === null || typeof identity === "string").toBe(true);
+    expect(JSON.parse(readFileSync(STATE_FILE, "utf-8")).processStartIdentity).toBe(identity ?? undefined);
+    expect(JSON.parse(readFileSync(PID_FILE, "utf-8"))).toEqual({
+      pid: process.pid,
+      generation: "gen-1",
+      processStartIdentity: identity ?? undefined,
+    });
+  });
+
+  it("a state write after the helper keeps the identity, as the poll loop's later writes do", async () => {
+    const state = daemonState("gen-1");
+    writeFileSync(PID_FILE, JSON.stringify({ pid: process.pid, generation: "gen-1" }));
+    writeFileSync(STATE_FILE, JSON.stringify(state));
+
+    await recordDaemonStartIdentity(state);
+    writeFileSync(STATE_FILE, JSON.stringify({ ...state, messagesInjected: 1 }, null, 2));
+
+    const identity = await getProcessStartIdentity(process.pid);
+    expect(JSON.parse(readFileSync(STATE_FILE, "utf-8"))).toMatchObject({
+      messagesInjected: 1,
+      processStartIdentity: identity ?? undefined,
+    });
+  });
+
+  it("leaves both files alone when the PID record names another process", async () => {
+    const state = daemonState("gen-1");
+    const pidBefore = JSON.stringify({ pid: process.pid + 1, generation: "gen-1" });
+    const stateBefore = JSON.stringify(state);
+    writeFileSync(PID_FILE, pidBefore);
+    writeFileSync(STATE_FILE, stateBefore);
+
+    await recordDaemonStartIdentity(state);
+
+    expect(readFileSync(PID_FILE, "utf-8")).toBe(pidBefore);
+    expect(readFileSync(STATE_FILE, "utf-8")).toBe(stateBefore);
+  });
+
+  it("leaves both files alone when the PID record carries another daemon generation", async () => {
+    const state = daemonState("gen-1");
+    const pidBefore = JSON.stringify({ pid: process.pid, generation: "gen-2" });
+    const stateBefore = JSON.stringify(state);
+    writeFileSync(PID_FILE, pidBefore);
+    writeFileSync(STATE_FILE, stateBefore);
+
+    await recordDaemonStartIdentity(state);
+
+    expect(readFileSync(PID_FILE, "utf-8")).toBe(pidBefore);
+    expect(readFileSync(STATE_FILE, "utf-8")).toBe(stateBefore);
+  });
+
+  it("does not create a state file when there is no PID record", async () => {
+    await recordDaemonStartIdentity(daemonState("gen-1"));
+
+    expect(existsSync(PID_FILE)).toBe(false);
+    expect(existsSync(STATE_FILE)).toBe(false);
+  });
+});
+
+describe("starting the listener again resets the cursors unless OMC_REPLY_CARRY_CURSORS is 1", () => {
+  const PREVIOUS_STATE = {
+    isRunning: false,
+    pid: null,
+    startedAt: null,
+    lastPollAt: null,
+    telegramLastUpdateId: 4200,
+    discordLastMessageId: "123456789012345678",
+    feishuLastCreateTimeMs: 1700000000000,
+    feishuLastMessageIds: ["om_1"],
+    messagesInjected: 3,
+    errors: 0,
+  };
+
+  beforeEach(() => {
+    writeFileSync(STATE_FILE, JSON.stringify(PREVIOUS_STATE));
+    mocks.spawn.mockReturnValue({ pid: 999999, unref: () => {} });
+  });
+
+  afterEach(() => {
+    delete process.env.OMC_REPLY_CARRY_CURSORS;
+  });
+
+  it("default: the cursors start from null, so a restart does not replay the backlog", () => {
+    const response = startReplyListener({} as ReplyListenerDaemonConfig);
+
+    expect(response.success).toBe(true);
+    expect(JSON.parse(readFileSync(STATE_FILE, "utf-8"))).toMatchObject({
+      isRunning: true,
+      pid: 999999,
+      telegramLastUpdateId: null,
+      discordLastMessageId: null,
+    });
+    expect(JSON.parse(readFileSync(STATE_FILE, "utf-8")).feishuLastCreateTimeMs).toBeUndefined();
+    expect(JSON.parse(readFileSync(STATE_FILE, "utf-8")).feishuLastMessageIds).toBeUndefined();
+  });
+
+  it("switch on: telegram, discord and feishu cursors survive startReplyListener", () => {
+    process.env.OMC_REPLY_CARRY_CURSORS = "1";
+
+    const response = startReplyListener({} as ReplyListenerDaemonConfig);
+
+    expect(response.success).toBe(true);
+    expect(JSON.parse(readFileSync(STATE_FILE, "utf-8"))).toMatchObject({
+      isRunning: true,
+      pid: 999999,
+      telegramLastUpdateId: 4200,
+      discordLastMessageId: "123456789012345678",
+      feishuLastCreateTimeMs: 1700000000000,
+      feishuLastMessageIds: ["om_1"],
+    });
+  });
+
+  it("switch on without a previous state: the cursors still start from null", () => {
+    process.env.OMC_REPLY_CARRY_CURSORS = "1";
+    rmSync(STATE_FILE, { force: true });
+
+    expect(startReplyListener({} as ReplyListenerDaemonConfig).success).toBe(true);
+
+    expect(JSON.parse(readFileSync(STATE_FILE, "utf-8"))).toMatchObject({
+      telegramLastUpdateId: null,
+      discordLastMessageId: null,
+    });
+  });
+
+  it("switch on with an unreadable previous state: the cursors still start from null", () => {
+    process.env.OMC_REPLY_CARRY_CURSORS = "1";
+    writeFileSync(STATE_FILE, "{not json");
+
+    expect(startReplyListener({} as ReplyListenerDaemonConfig).success).toBe(true);
+
+    expect(JSON.parse(readFileSync(STATE_FILE, "utf-8"))).toMatchObject({
+      telegramLastUpdateId: null,
+      discordLastMessageId: null,
+    });
+  });
+
+  it("the other counters start at zero, with and without the switch", () => {
+    startReplyListener({} as ReplyListenerDaemonConfig);
+    expect(JSON.parse(readFileSync(STATE_FILE, "utf-8"))).toMatchObject({ messagesInjected: 0, errors: 0 });
+
+    process.env.OMC_REPLY_CARRY_CURSORS = "1";
+    startReplyListener({} as ReplyListenerDaemonConfig);
+    expect(JSON.parse(readFileSync(STATE_FILE, "utf-8"))).toMatchObject({ messagesInjected: 0, errors: 0 });
+  });
+});
+
+describe("literal reply text starts after -- in send-keys only when it begins with a hyphen", () => {
+  it("a reply that begins with a hyphen is passed to tmux after --", () => {
+    mocks.tmuxExec.mockReturnValue("");
+    const steps = buildReplyInjectionSteps("- use postgres instead", "discord", configWith(500));
+
+    expect(sendReplyInjectionSteps("%5", steps)).toBe(true);
+    expect(mocks.tmuxExec).toHaveBeenCalledWith(
+      ["send-keys", "-t", "%5", "-l", "--", "- use postgres instead"],
+      expect.anything(),
+    );
+  });
+
+  it.each(["-R", "--force"])("the option-like reply %s is passed after --", (reply) => {
+    mocks.tmuxExec.mockReturnValue("");
+    const steps = buildReplyInjectionSteps(reply, "discord", configWith(500));
+
+    expect(sendReplyInjectionSteps("%5", steps)).toBe(true);
+    expect(mocks.tmuxExec).toHaveBeenCalledWith(["send-keys", "-t", "%5", "-l", "--", reply], expect.anything());
+  });
+
+  it("an ordinary reply is passed exactly as on dev, without --", () => {
+    mocks.tmuxExec.mockReturnValue("");
+    const steps = buildReplyInjectionSteps("approved", "discord", configWith(500));
+
+    expect(sendReplyInjectionSteps("%5", steps)).toBe(true);
+    expect(mocks.tmuxExec).toHaveBeenCalledWith(["send-keys", "-t", "%5", "-l", "approved"], expect.anything());
+  });
+});
+
+describe("the daemon environment forwards CLAUDE_CONFIG_DIR", () => {
+  it("keeps the config directory of the profile that started the listener", () => {
+    const configDir = join(stateHome, "claude-config");
+    process.env.CLAUDE_CONFIG_DIR = configDir;
+    try {
+      expect(createMinimalDaemonEnv().CLAUDE_CONFIG_DIR).toBe(configDir);
+    } finally {
+      delete process.env.CLAUDE_CONFIG_DIR;
+    }
+  });
+});

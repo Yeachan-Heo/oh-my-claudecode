@@ -5,7 +5,7 @@
 
 import { describe, it, expect } from 'vitest';
 import { execFileSync, execSync } from 'child_process';
-import { join } from 'path';
+import { isAbsolute, join } from 'path';
 import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync, cpSync } from 'fs';
 import { tmpdir } from 'os';
 import process from 'process';
@@ -151,10 +151,10 @@ function writeRalplanStateFixture(tempDir, sessionId, overrides = {}) {
 describe('session statistics keyed by payload ids (plain keys)', () => {
   const IDS = ['__proto__', 'constructor', 'toString', 'hasOwnProperty'];
   // Runs one hook process per tool name, so the later calls read the statistics the earlier ones wrote.
-  const recordCalls = (tempDir, sessionId, tools) => {
+  const recordCalls = (tempDir, sessionId, tools, extraEnv = {}) => {
     const configDir = join(tempDir, '.claude');
     mkdirSync(configDir, { recursive: true });
-    const env = { HOME: tempDir, USERPROFILE: tempDir, CLAUDE_CONFIG_DIR: configDir };
+    const env = { HOME: tempDir, USERPROFILE: tempDir, CLAUDE_CONFIG_DIR: configDir, ...extraEnv };
     for (const toolName of tools) {
       runPostToolVerifier(
         { session_id: sessionId, cwd: tempDir, tool_name: toolName, tool_input: { file_path: join(tempDir, 'README.md') }, tool_response: 'ok' },
@@ -188,6 +188,46 @@ describe('session statistics keyed by payload ids (plain keys)', () => {
       expect(session.total_calls).toBe(2);
       expect(session.tool_counts['__proto__']).toBe(1);
       expect(session.tool_counts.Read).toBe(1);
+    });
+  });
+
+  it('records the project root (cwd of the hook payload) with the statistics of each session with OMC_TOOLPRUNE=propose', () => {
+    withTempDir((tempDir) => {
+      const saved = recordCalls(tempDir, 'session-in-project', ['Read'], { OMC_TOOLPRUNE: 'propose' });
+      expect(saved.sessions['session-in-project']).toMatchObject({ project: tempDir, total_calls: 1 });
+    });
+  });
+
+  it('keeps the project of a session whose later calls ran in a subdirectory after a cd (OMC_TOOLPRUNE=propose)', () => {
+    withTempDir((tempDir) => {
+      const configDir = join(tempDir, '.claude');
+      mkdirSync(join(tempDir, 'src'), { recursive: true });
+      const env = { HOME: tempDir, USERPROFILE: tempDir, CLAUDE_CONFIG_DIR: configDir, OMC_TOOLPRUNE: 'propose', CLAUDE_PROJECT_DIR: '' };
+      const call = (cwd) => runPostToolVerifier({ session_id: 'session-moved', cwd, tool_name: 'Read', tool_input: { file_path: join(tempDir, 'README.md') }, tool_response: 'ok' }, env);
+      call(tempDir);
+      call(join(tempDir, 'src'));
+      const saved = JSON.parse(readFileSync(join(configDir, '.session-stats.json'), 'utf8'));
+      expect(saved.sessions['session-moved']).toMatchObject({ project: tempDir, total_calls: 2 });
+    });
+  });
+
+  it('takes the project from CLAUDE_PROJECT_DIR when the hook runs in a subdirectory (OMC_TOOLPRUNE=propose)', () => {
+    withTempDir((tempDir) => {
+      const configDir = join(tempDir, '.claude');
+      const sub = join(tempDir, 'src');
+      mkdirSync(sub, { recursive: true });
+      const env = { HOME: tempDir, USERPROFILE: tempDir, CLAUDE_CONFIG_DIR: configDir, OMC_TOOLPRUNE: 'propose', CLAUDE_PROJECT_DIR: tempDir };
+      runPostToolVerifier({ session_id: 'session-sub-first', cwd: sub, tool_name: 'Read', tool_input: { file_path: join(tempDir, 'README.md') }, tool_response: 'ok' }, env);
+      const saved = JSON.parse(readFileSync(join(configDir, '.session-stats.json'), 'utf8'));
+      expect(saved.sessions['session-sub-first']).toMatchObject({ project: tempDir, total_calls: 1 });
+    });
+  });
+
+  it('writes no project path into the statistics with OMC_TOOLPRUNE unset', () => {
+    withTempDir((tempDir) => {
+      const saved = recordCalls(tempDir, 'session-no-project', ['Read']);
+      expect(saved.sessions['session-no-project']).toMatchObject({ total_calls: 1 });
+      expect(saved.sessions['session-no-project']).not.toHaveProperty('project');
     });
   });
 
@@ -1687,5 +1727,81 @@ describe('Agent is handled like Task', () => {
 
       expect(out.hookSpecificOutput?.additionalContext).toContain('Background task launched');
     }
+  });
+});
+
+describe('Bash tool name is matched without regard to letter case (review finding, issue #20)', () => {
+  it.each(['Bash', 'bash'])('%s failure with a non-zero exit reports the failure reminder', (toolName) => {
+    const out = runPostToolVerifier({
+      tool_name: toolName,
+      tool_input: { command: 'git status' },
+      tool_response: 'Error: Exit code 1\nfatal: not a git repository',
+      session_id: `bash-case-${toolName}`,
+    });
+
+    expect(out.hookSpecificOutput?.additionalContext).toContain('Command failed. Please investigate the error and fix before continuing.');
+  });
+});
+
+describe('blocked WebFetch page recovery hint (OMC_PAGE_RECOVERY)', () => {
+  it('adds the recovery hint for a 403 WebFetch result with the switch on', () => {
+    const out = runPostToolVerifier(
+      {
+        tool_name: 'WebFetch',
+        tool_input: { url: 'https://example.com/a' },
+        tool_response: 'Request failed with status code 403 Forbidden',
+        session_id: 'page-recovery-403',
+      },
+      { OMC_PAGE_RECOVERY: '1' },
+    );
+
+    const context = out.hookSpecificOutput?.additionalContext ?? '';
+    expect(context).toContain('blocked-page-recovery/SKILL.md');
+    expect(context).toContain('example.com');
+    // A hook's text is not expanded by Claude Code and the Bash shell has no CLAUDE_PLUGIN_ROOT, so both paths must be absolute.
+    expect(context).not.toContain('${CLAUDE_PLUGIN_ROOT}');
+    const skill = /Read (\S+SKILL\.md)/.exec(context)?.[1];
+    const recover = /node "([^"]+recover-page\.mjs)"/.exec(context)?.[1];
+    expect(skill && isAbsolute(skill) && existsSync(skill)).toBe(true);
+    expect(recover && isAbsolute(recover) && existsSync(recover)).toBe(true);
+  });
+
+  it('recognises a bot-wall title in an object response', () => {
+    const out = runPostToolVerifier(
+      {
+        tool_name: 'WebFetch',
+        tool_input: { url: 'https://example.com/a' },
+        tool_response: { result: '<title>Just a moment...</title>' },
+        session_id: 'page-recovery-wall',
+      },
+      { OMC_PAGE_RECOVERY: '1' },
+    );
+
+    expect(out.hookSpecificOutput?.additionalContext).toContain('blocked-page-recovery/SKILL.md');
+  });
+
+  it('does not hint for a long page that only mentions 403 Forbidden', () => {
+    const out = runPostToolVerifier(
+      {
+        tool_name: 'WebFetch',
+        tool_input: { url: 'https://example.com/a' },
+        tool_response: `403 Forbidden ${'x'.repeat(6000)}`,
+        session_id: 'page-recovery-long',
+      },
+      { OMC_PAGE_RECOVERY: '1' },
+    );
+
+    expect(out.hookSpecificOutput?.additionalContext ?? '').not.toContain('blocked-page-recovery');
+  });
+
+  it('adds no hint without the switch', () => {
+    const out = runPostToolVerifier({
+      tool_name: 'WebFetch',
+      tool_input: { url: 'https://example.com/a' },
+      tool_response: 'Request failed with status code 403 Forbidden',
+      session_id: 'page-recovery-off',
+    });
+
+    expect(out.hookSpecificOutput?.additionalContext ?? '').not.toContain('blocked-page-recovery');
   });
 });

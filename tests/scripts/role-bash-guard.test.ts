@@ -1,0 +1,248 @@
+/**
+ * Tests of scripts/lib/role-bash-guard.mjs: the read-only profile (readonly) and the verify profile (verify).
+ */
+import { describe, expect, it } from 'vitest';
+import { evaluateRoleBash, parseRoleBashRoles } from '../../scripts/lib/role-bash-guard.mjs';
+
+const ro = (command: string) => evaluateRoleBash(command, 'readonly').ok;
+const vf = (command: string) => evaluateRoleBash(command, 'verify').ok;
+
+describe('readonly profile: commands and pipelines', () => {
+  it('lets read-only commands through, also in a pipeline', () => {
+    expect(ro('rg foo src | head -20')).toBe(true);
+    expect(ro('ls -la')).toBe(true);
+    expect(ro('uniq a')).toBe(true);
+    expect(ro('ls -la | grep x && pwd')).toBe(true);
+  });
+
+  it('refuses a write redirection, a clobbering one, an input-output one and an assignment before the command', () => {
+    expect(ro('ls > out.txt')).toBe(false);
+    expect(ro('ls >| out.txt')).toBe(false);
+    expect(ro('ls <> out.txt')).toBe(false);
+    expect(ro('FOO=1 ls')).toBe(false);
+  });
+
+  it('accepts the read-only redirections and refuses the others', () => {
+    expect(ro('ls 2>&1 >/dev/null')).toBe(true);
+    expect(ro('ls 2>/dev/null')).toBe(true);
+    expect(ro('ls &>/dev/null')).toBe(true);
+    expect(ro('ls &>> out')).toBe(false);
+  });
+
+  it('refuses a command that is not on the list and a sed or perl in-place edit', () => {
+    expect(ro('rm x')).toBe(false);
+    expect(ro('sed -i s/a/b/ f')).toBe(false);
+  });
+
+  it('refuses a background job and an operator the splitter cannot read', () => {
+    expect(ro('ls & rm x')).toBe(false);
+    expect(ro('ls\nrm x')).toBe(false);
+    expect(ro('echo $(rm x)')).toBe(false);
+  });
+
+  it('refuses a command word that is a relative path, though the basename is on the list', () => {
+    expect(ro('./ls')).toBe(false);
+    expect(ro('/bin/ls')).toBe(true);
+  });
+
+  it('refuses a wrapper around a command that is not on the list', () => {
+    expect(ro('env rm x')).toBe(false);
+    expect(ro('timeout 5 rm x')).toBe(false);
+    expect(ro('env ls')).toBe(true);
+  });
+});
+
+describe('readonly profile: options of the listed commands', () => {
+  it('refuses the forbidden options of rg, tree, file, sort, date and find', () => {
+    expect(ro('rg --pre cat x')).toBe(false);
+    expect(ro('rg --pre-glob "*" x')).toBe(false);
+    expect(ro('rg --hostname-bin x y')).toBe(false);
+    expect(ro('tree -o out')).toBe(false);
+    expect(ro('tree --output out')).toBe(false);
+    expect(ro('file -C x')).toBe(false);
+    expect(ro('file --compile x')).toBe(false);
+    expect(ro('sort -o out a')).toBe(false);
+    expect(ro('sort --output out a')).toBe(false);
+    expect(ro('sort --compress-program x a')).toBe(false);
+    expect(ro('date -s "2020"')).toBe(false);
+    expect(ro('date --set 2020')).toBe(false);
+    expect(ro('find . -name x -delete')).toBe(false);
+    expect(ro('find . -exec rm {} ;')).toBe(false);
+    expect(ro('find . -fprint out')).toBe(false);
+    expect(ro('find . -name x -print0')).toBe(true);
+  });
+
+  it('refuses a forbidden short option in a cluster or glued to its value, and a long one by its prefix or its value', () => {
+    expect(ro('sort -ro out a')).toBe(false);
+    expect(ro('sort -uo out f')).toBe(false);
+    expect(ro('sort -oout f')).toBe(false);
+    expect(ro('sort --outp=x f')).toBe(false);
+    expect(ro('tree -Co out')).toBe(false);
+  });
+
+  it('refuses uniq with two positional arguments, because the second is the output file', () => {
+    expect(ro('uniq a b')).toBe(false);
+    expect(ro('uniq a')).toBe(true);
+  });
+});
+
+describe('readonly profile: git', () => {
+  it('lets the read-only subcommands through', () => {
+    expect(ro('git log --oneline -5')).toBe(true);
+    expect(ro('git status')).toBe(true);
+    expect(ro('git -C src log -1')).toBe(true);
+  });
+
+  it('refuses configuration, directories outside the working one, and the subcommands that change state', () => {
+    expect(ro('git -c core.pager=sh log')).toBe(false);
+    expect(ro('git --git-dir=/x log')).toBe(false);
+    expect(ro('git -C /etc log')).toBe(false);
+    expect(ro('git -C ../other log')).toBe(false);
+    expect(ro('git checkout .')).toBe(false);
+    expect(ro('git -C ~ status')).toBe(false);
+    expect(ro('git -C ~/src status')).toBe(false);
+    expect(ro('git -C ~root status')).toBe(false);
+    expect(ro('git -C ~- status')).toBe(false);
+    expect(ro('git -C~ status')).toBe(false);
+    expect(ro('git -C{~,.} status')).toBe(false);
+    expect(ro('git -C{/etc,.} log')).toBe(false);
+    expect(ro('git -C {/etc,.} log')).toBe(false);
+    expect(ro('git -C{..,.} status')).toBe(false);
+    expect(ro('git -C s*c status')).toBe(false);
+    expect(ro('git -C s[r]c status')).toBe(false);
+    expect(ro('git branch')).toBe(false);
+    expect(ro('git stash')).toBe(false);
+  });
+
+  it('refuses the output and external-program options of the subcommands, also glued or abbreviated', () => {
+    expect(ro('git diff --output=x')).toBe(false);
+    expect(ro('git diff --ext-diff')).toBe(false);
+    expect(ro('git show --textconv HEAD')).toBe(false);
+    expect(ro('git diff --no-index a b')).toBe(false);
+    expect(ro('git grep --open-files-in-pager=rm x')).toBe(false);
+    expect(ro('git grep --op=rm x')).toBe(false);
+    expect(ro('git grep -Osh x')).toBe(false);
+  });
+});
+
+describe('readonly profile: xargs and the OMC CLI', () => {
+  it('lets xargs run only the read-only commands, with its own options', () => {
+    expect(ro("find . -name '*.ts' -print0 | xargs -0 grep -l foo")).toBe(true);
+    expect(ro('find . | xargs rm')).toBe(false);
+    expect(ro('echo -delete | xargs find .')).toBe(false);
+    expect(ro("printf '%s\\n' -o out | xargs sort")).toBe(false);
+    expect(ro('find . | xargs -I{} cat {}')).toBe(false);
+    expect(ro('find . | xargs -i cat {}')).toBe(false);
+    expect(ro('find . | xargs --replace cat {}')).toBe(false);
+  });
+
+  it('lets the OMC state reads through and refuses the state writes', () => {
+    expect(ro('omc state read ralph')).toBe(true);
+    expect(ro('omc state list-active')).toBe(true);
+    expect(ro('omc state clear ralph')).toBe(false);
+  });
+});
+
+describe('ANSI-C words', () => {
+  it('matches the options, the command names and the write targets on the decoded value of a $\'...\' word', () => {
+    expect(ro("find . $'-\\x64elete'")).toBe(false);
+    expect(ro("sort $'-\\x6f' /tmp/x f")).toBe(false);
+    expect(ro("git $'-\\x63' x")).toBe(false);
+    expect(vf("$'\\x72m' -rf src")).toBe(false);
+    expect(vf("echo x > $'/tmp/\\x2e\\x2e/etc/x'")).toBe(false);
+  });
+
+  it('lets a $\'...\' word through when its decoded value is allowed', () => {
+    expect(ro("find . $'-\\x6eame' '*.ts'")).toBe(true);
+    expect(vf("echo x > $'/tmp/\\x61'")).toBe(true);
+  });
+
+  it('refuses a $\'...\' word whose escapes do not decode', () => {
+    expect(ro("cat $'\\q'")).toBe(false);
+    expect(ro("echo $'a\\nb'")).toBe(false);
+    expect(vf("$'\\x72m\\0' -rf src")).toBe(false);
+  });
+
+  it('refuses a $\'...\' word with a control escape in both profiles, though bash decodes \\t and \\n exactly (fail-closed, see docs/HOOKS.md)', () => {
+    expect(ro("git log --format=$'%h\\t%s'")).toBe(false);
+    expect(vf("printf $'%s\\n' x | tee /tmp/out")).toBe(false);
+    expect(vf("FOO=$'a\\nb' npm test")).toBe(false);
+    expect(vf("grep -P $'\\t' file")).toBe(false);
+  });
+});
+
+describe('verify profile', () => {
+  it('lets the test runners and scripts run, with the redirections to the test output', () => {
+    expect(vf('npm test')).toBe(true);
+    expect(vf('npx vitest run src/a.test.ts 2>&1')).toBe(true);
+    expect(vf("bash -c 'npm test'")).toBe(true);
+    expect(vf('timeout 60 npm test')).toBe(true);
+    expect(vf('CI=1 npm test')).toBe(true);
+  });
+
+  it('refuses writes outside /tmp, .omc and /dev/null, and writes through an expansion or a parent directory', () => {
+    expect(vf('echo x > src/a.ts')).toBe(false);
+    expect(vf('echo x > /etc/a')).toBe(false);
+    expect(vf('echo x > /tmp/../etc/a')).toBe(false);
+    expect(vf('echo x > /tmp/$NAME')).toBe(false);
+    expect(vf('echo x > /tmp/a')).toBe(true);
+    expect(vf('echo x > .omc/a.txt')).toBe(true);
+    expect(vf('echo x >| src/a.ts')).toBe(false);
+    expect(vf('echo x &>> src/a.ts')).toBe(false);
+    expect(vf('echo x >&file')).toBe(false);
+  });
+
+  it('does not take the text of $TMPDIR for a temp directory, so a write through it is refused', () => {
+    expect(vf('echo x > ${TMPDIR}/owned')).toBe(false);
+    expect(vf('echo x > $TMPDIR/owned')).toBe(false);
+    expect(vf('export TMPDIR=/etc; echo x > ${TMPDIR}/owned')).toBe(false);
+    expect(vf('echo x | tee ${TMPDIR}/owned')).toBe(false);
+    expect(vf('git -C ~ status')).toBe(false);
+  });
+
+  it('refuses the commands that change files, also behind a wrapper or in a shell -c', () => {
+    expect(vf('rm -rf dist')).toBe(false);
+    expect(vf('env rm x')).toBe(false);
+    expect(vf('timeout 5 rm x')).toBe(false);
+    expect(vf("bash -c 'rm x'")).toBe(false);
+    expect(vf('bash -o pipefail -c "rm x"')).toBe(false);
+    expect(vf('mv a b')).toBe(false);
+    expect(vf('git commit -m x')).toBe(false);
+    expect(vf('git checkout .')).toBe(false);
+    expect(vf('find . -exec rm {} ;')).toBe(false);
+  });
+
+  it('refuses tee outside the writable places, and sed or perl in-place edits', () => {
+    expect(vf('echo x | tee src/a.ts')).toBe(false);
+    expect(vf('echo x | tee /tmp/a')).toBe(true);
+    expect(vf('sed -i s/a/b/ f')).toBe(false);
+    expect(vf('perl -pi -e s/a/b/ f')).toBe(false);
+  });
+
+  it('refuses a shell that reads its script from its input, and a text nested deeper than three levels', () => {
+    expect(vf('echo "rm x" | bash')).toBe(false);
+    expect(vf('eval eval eval true')).toBe(true);
+    expect(vf('eval eval eval eval true')).toBe(false);
+  });
+
+  it('lets python read a here-document from its input and refuses the other commands that read one', () => {
+    expect(vf("python3 - <<'EOF'\nprint('x')\nEOF")).toBe(true);
+    expect(vf("bash <<'EOF'\nrm x\nEOF")).toBe(false);
+    expect(vf("cat <<'EOF'\nx\nEOF")).toBe(false);
+  });
+
+  it('refuses a command text the splitter cannot read', () => {
+    expect(vf('echo `rm x`')).toBe(false);
+    expect(vf('(cd x; npm test)')).toBe(false);
+  });
+});
+
+describe('role map', () => {
+  it('reads agent type and profile pairs and skips the entries with another profile', () => {
+    const roles = parseRoleBashRoles('oh-my-claudecode:executor=readonly, oh-my-claudecode:verifier=verify, x=other');
+    expect([...roles.entries()]).toEqual([
+      ['oh-my-claudecode:executor', 'readonly'],
+      ['oh-my-claudecode:verifier', 'verify'],
+    ]);
+  });
+});
