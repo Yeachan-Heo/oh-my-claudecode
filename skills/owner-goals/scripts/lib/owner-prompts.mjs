@@ -177,7 +177,7 @@ async function readClaudeTranscript(file) {
       const text = ownerTextOf(stripMemoryTags(entry.text ?? '')) ?? '';
       if (text) prompts.push({ epoch, tool: 'claude', project, cwd, session: entry.sessionId ?? basename(file, '.jsonl'), text });
     } else if (entry.role === 'assistant' && (entry.kind === 'text' || entry.kind === 'tool_use')) {
-      const piece = entry.kind === 'text' ? entry.text ?? '' : unescapeJsonText(entry.input ?? '');
+      const piece = entry.kind === 'text' ? entry.text ?? '' : unescapeJsonText(entry.inputJson ?? '');
       const record = records.get(entry.ts) ?? { epoch, parts: [] };
       record.parts.push(piece);
       records.set(entry.ts, record);

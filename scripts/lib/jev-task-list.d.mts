@@ -83,6 +83,8 @@ export function skipped(eventToken: string, env?: NodeJS.ProcessEnv): boolean;
 export function updateRejection(items: TaskListItem[], input: unknown): string | null;
 /** The text the list keeps for a text: trimmed, masked and cut as the list saves it. */
 export function listTextOf(text: string): string;
+/** The items of the list after one call, or null when the call is not taken: another tool, a refused list call, or a broken file the call does not replace. */
+export function nextList(record: { items?: unknown } | null, data: Partial<TaskListCallInput>, env?: NodeJS.ProcessEnv, broken?: boolean): TaskListItem[] | null;
 
 /** One record of the event journal: the list after one published fold, and the operation of the last call that fold took in. */
 export interface JournalRecord {
