@@ -106,6 +106,44 @@ describe('council diff masking', () => {
     expect(maskDiff(diff)).toBe(diff);
   });
 
+  const MARKERS = ['+', '-', ' '];
+  const ORDINARY_LINES = [
+    'const key = item.id;',
+    'key: string;',
+    'if (token === expected)',
+    'authorization: string;',
+    'cookie: req.headers.cookie,',
+    'clearCookie: () => void;',
+    'headers: { authorization: apiKey },',
+    '// expects bearer authentication',
+  ];
+  // Each secret line with its secret value, which must go, and a name that must stay.
+  const SECRET_LINES: Array<[string, string, string]> = [
+    ['export DB_PASSWORD=Zq8vTr51xW', 'Zq8vTr51xW', 'DB_PASSWORD'],
+    ['  - POSTGRES_PASSWORD=Zq8vTr51xW', 'Zq8vTr51xW', 'POSTGRES_PASSWORD'],
+    ['  API_KEY: "9f8a77c1d2e3"', '9f8a77c1d2e3', 'API_KEY'],
+    ['const apiKey = "9f8a77c1d2e3";', '9f8a77c1d2e3', 'const apiKey'],
+    ['"client_secret": "Zq8vTr51xW",', 'Zq8vTr51xW', 'client_secret'],
+    ['aws_secret_access_key = wJalr7XUtnFEMI', 'wJalr7XUtnFEMI', 'aws_secret_access_key'],
+    ['const google = "AIzaSyD9mKq3vT7xLp2wNc8rBh4YjE6uFgHs1Qa";', 'AIzaSyD9mKq3vT7xLp2wNc8rBh4YjE6uFgHs1Qa', 'const google'],
+  ];
+  it.each(MARKERS.flatMap((marker) => ORDINARY_LINES.map((line): [string, string] => [marker, line])))(
+    'keeps the line %j unchanged',
+    (marker, line) => {
+      const diff = `@@ -1 +1 @@\n${marker}${line}\n`;
+      expect(maskDiff(diff)).toBe(diff);
+    },
+  );
+  it.each(MARKERS.flatMap((marker) => SECRET_LINES.map(([line, secret, name]): [string, string, string, string] => [marker, line, secret, name])))(
+    'masks the secret of the line %j and keeps its name',
+    (marker, line, secret, name) => {
+      const masked = maskDiff(`@@ -1 +1 @@\n${marker}${line}\n`);
+      expect(masked).not.toContain(secret);
+      expect(masked).toContain(name);
+      expect(masked.split('\n')[1]?.[0]).toBe(marker);
+    },
+  );
+
   it('keeps the text BEGIN PRIVATE KEY without its END line unchanged', () => {
     const diff = '@@ -1 +1 @@\n+const marker = "BEGIN PRIVATE KEY";\n+const next = 1;\n';
     expect(maskDiff(diff)).toBe(diff);
