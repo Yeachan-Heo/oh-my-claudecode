@@ -48,6 +48,8 @@ export const TOOL_CATEGORIES = {
   SANDBOX: 'sandbox',
   EFFECT: 'effect',
   ARTIFACT: 'artifact',
+  CUSTOM: 'custom',
+  DOCUMENT: 'document',
   REVIEW: 'review',
   SECRETS: 'secrets',
 } as const;

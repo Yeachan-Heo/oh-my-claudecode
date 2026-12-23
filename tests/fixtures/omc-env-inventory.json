@@ -2,6 +2,14 @@
   "about": "OMC_* environment variables read by production code under src/ (literal process.env reads including through local aliases, defaulted bindings, typed environment parameters, local readers, constants and iterated literal lists). class: public when README.md or docs/ mention the name, internal otherwise. Review the class per name; the test tests/lint/omc-env-inventory.test.ts fails on any read missing from this list and on any listed name that is no longer read.",
   "variables": [
     {
+      "name": "OMC_ACCOUNTS_GUARD",
+      "class": "public"
+    },
+    {
+      "name": "OMC_ACCOUNTS_PROFILE",
+      "class": "public"
+    },
+    {
       "name": "OMC_ACCOUNTS_STATE_DIR",
       "class": "public"
     },
@@ -122,6 +130,10 @@
       "class": "public"
     },
     {
+      "name": "OMC_CLAUDE_CONFIG_DIR",
+      "class": "public"
+    },
+    {
       "name": "OMC_CLI_SKIP_PARSE",
       "class": "internal"
     },
@@ -131,6 +143,10 @@
     },
     {
       "name": "OMC_CODEX_DEFAULT_MODEL",
+      "class": "public"
+    },
+    {
+      "name": "OMC_COMPUTER",
       "class": "public"
     },
     {
@@ -156,6 +172,10 @@
     {
       "name": "OMC_CURSOR_DEFAULT_MODEL",
       "class": "internal"
+    },
+    {
+      "name": "OMC_CUSTOM_TOOLS_PATHS",
+      "class": "public"
     },
     {
       "name": "OMC_DAEMON_CONFIG_FILE",
@@ -284,6 +304,10 @@
     {
       "name": "OMC_FEISHU_DOMAIN",
       "class": "internal"
+    },
+    {
+      "name": "OMC_FINALIZE",
+      "class": "public"
     },
     {
       "name": "OMC_FLEET",
@@ -440,6 +464,22 @@
     {
       "name": "OMC_HUD_UNBUILT_VERSION",
       "class": "internal"
+    },
+    {
+      "name": "OMC_IMAGE_API_KEY",
+      "class": "public"
+    },
+    {
+      "name": "OMC_IMAGE_BASE_URL",
+      "class": "public"
+    },
+    {
+      "name": "OMC_IMAGE_MODEL",
+      "class": "public"
+    },
+    {
+      "name": "OMC_IMAGE_PROVIDER",
+      "class": "public"
     },
     {
       "name": "OMC_INTEGRATION_BRANCH",
@@ -754,6 +794,10 @@
       "class": "public"
     },
     {
+      "name": "OMC_PROFILES_DIR",
+      "class": "public"
+    },
+    {
       "name": "OMC_PROJECT_MEMORY_FRAME",
       "class": "public"
     },
@@ -879,6 +923,10 @@
     },
     {
       "name": "OMC_REPO_MAP",
+      "class": "public"
+    },
+    {
+      "name": "OMC_RESEARCH_MIN_RUNS",
       "class": "public"
     },
     {
@@ -1343,6 +1391,10 @@
     },
     {
       "name": "OMC_TRUST_PROJECT_SKILLS",
+      "class": "public"
+    },
+    {
+      "name": "OMC_TRUST_PROJECT_TOOLS",
       "class": "public"
     },
     {
