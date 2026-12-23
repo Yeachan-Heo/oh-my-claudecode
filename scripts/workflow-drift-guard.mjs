@@ -14,7 +14,6 @@ import { readPlanTurnState, recordPlanTurnBlock, shouldBlockPlanTurn } from './l
 import { execFileSync } from 'child_process';
 import { existsSync, readFileSync } from 'fs';
 import { extname, join } from 'path';
-import { claimsCompletion } from './lib/completion-claim.mjs';
 
 hardenWindowsExeSearch();
 
@@ -22,10 +21,21 @@ const { readStdin } = await import(new URL('./lib/stdin.mjs', import.meta.url));
 
 const HOOK_NAME = 'workflow-drift-guard';
 const CODE_EXTENSIONS = new Set(['.js', '.jsx', '.ts', '.tsx', '.mjs', '.cjs', '.mts', '.cts', '.py', '.sh', '.bash', '.zsh', '.go', '.rs', '.java', '.kt', '.kts', '.swift', '.rb', '.php', '.cs', '.c', '.cc', '.cpp', '.h', '.hpp']);
+// Russian completion claims join the English ones: готово, сделано, исправил,
+// исправлено, починил, выполнено, "всё работает", "всё ок". A claim negated right
+// before it ("не готово", "ещё не исправил", "почти готово") or asked ("Готово?",
+// "Исправил ли …") does not count, and neither does bare past tense such as
+// "сделал первую часть", which reports progress. \b is ASCII-only in JS, so the
+// Russian branch uses \p{L} lookarounds. Future auxiliaries can precede or
+// follow the predicate ("будет готово", "готово будет").
+const ENGLISH_COMPLETION_RE = /\b(?:done|complete[sd]?|finished|implemented|fixed|resolved|all set|ready\s+(?:for\s+(?:review|merge|release|qa|testing)|to\s+(?:merge|ship|release|submit)))\b/iu;
+const RUSSIAN_COMPLETION_RE = /(?<![\p{L}\p{N}_])(?<!(?<![\p{L}\p{N}_])(?:не|почти|частично|наполовину|буду|будешь|будет|будем|будете|будут)\s+(?:[\p{L}\p{N}_-]+\s+){0,2})(?:готово|готов[аы]?\s+к\s+(?:ревью|мерж\p{L}*|слиянию|релизу|деплою|выкатке|проверке|review|merge)|сделано|выполнено|выполнен[аы]?|исправлено|исправлен[аы]?|исправил[аи]?|починено|починил[аи]?|пофиксил[аи]?|реализовано|доделано|завершено|устранено|(?:вс[её]|теперь|снова|опять|уже|наконец)\s+работает|работает\s+(?:корректно|правильно|как\s+надо|как\s+ожидалось|исправно|стабильно)|вс[её]\s+(?:ок|окей|в\s+порядке))(?![\p{L}\p{N}_])(?!\s+(?:ли|буду|будешь|будет|будем|будете|будут)(?![\p{L}\p{N}_]))/iu;
+const QUESTION_END_RE = /\?[)\]"'”’!?]*$/u;
 const WORD_RE = /^[A-Za-z0-9][A-Za-z0-9._/-]*$/;
 const NAME_TOKEN_RE = /^[A-Za-z0-9][A-Za-z0-9._/+:-]*$/;
 const RESERVED_CANDIDATES = new Set(['this', 'that', 'it', 'something', 'yes', 'no', 'not']);
 const BARE_BINARY_REJECTED = new Set(['please', 'pick', 'choose', 'select', 'use', 'can', 'could', 'do', 'does', 'is', 'are', 'should', 'would', 'will', 'which', 'what', 'who', 'where', 'when', 'why', 'how']);
+const DECLARATION_AFTER_AUXILIARY = new Set(['be', 'been', 'have']);
 const ACTION_AUXILIARIES = new Set(['am', 'are', 'be', 'been', 'being', 'can', 'could', 'did', 'do', 'does', 'had', 'has', 'have', 'is', 'may', 'might', 'must', 'shall', 'should', 'was', 'were', 'will', 'would']);
 const LIVENESS_STATUSES = ['ruled out', 'eliminated', 'discarded', 'not viable', 'no longer an option', 'already chosen', 'already selected', 'already resolved'];
 const CARDINALITY_STATUSES = ['ruled out', 'eliminated', 'discarded', 'not viable', 'no longer an option', 'resolved', 'already chosen', 'already selected', 'already resolved'];
@@ -56,10 +66,75 @@ const BLOCKER_PATTERNS = [
   { kind: 'skipped test', pattern: /\b(?:it|test|describe)\.skip\s*\(\s*(?:\)|,|$)/i },
   { kind: 'focused test', pattern: /\b(?:it|test|describe)\.only\s*\(/i },
   { kind: 'placeholder TODO', pattern: /\bTODO\b(?:\([^)]*\))?\s*:?\s*(?:implement|fix|replace|stub|placeholder|later|follow[- ]?up|wire|add\b|fill)/i },
-  { kind: 'unimplemented throw', pattern: /throw\s+new\s+Error\s*\(\s*["'`](?:TODO|Not implemented|unimplemented|stub)/i },
+  // The message is a string literal, which the scan text blanks. `throw new Error(`
+  // is read in code only (no strings, no comments), and the literal is read from
+  // the raw line at the same offset.
+  { kind: 'unimplemented throw', pattern: /throw\s+new\s+Error\s*\(/gi, literal: /^\s*["'`](?:TODO|Not implemented|unimplemented|stub)/i },
   { kind: 'placeholder return', pattern: /\breturn\s+(?:null|undefined)\s*;?\s*\/\/\s*(?:TODO|stub|placeholder|not implemented)/i },
   { kind: 'placeholder implementation', pattern: /\b(?:stub|placeholder|not implemented|unimplemented)\s+(?:implementation|branch|path|test|coverage)\b/i },
 ];
+
+// Korean completion claims mirror the English list, e.g. 완료했다/완성했다 (done,
+// complete), 끝났다/마쳤다 (finished), 구현했다 (implemented), 고쳤다 (fixed), 해결했다
+// (resolved), 다 됐다 (all set), 리뷰 준비가 됐다/병합할 준비가 됐다 (ready for
+// review/merge), and 완료 at the end of a sentence or line. Only declarative past
+// forms count, so the negatives that follow the verb (완료하지 못했다, 끝나지 않았다)
+// never match; 수정했다 (edited) is left out because it reports progress. A claim
+// prefixed by 미, negated by a word such as 안/못 right before it, softened by a word
+// such as 거의/일부/대부분 within two words (markdown emphasis such as **
+// between them does not hide the word), or asked ("끝났나요?", "**고쳤어요**?") does
+// not count. Neither does a claim quoted as reported speech ("완료했습니다"라고
+// 말할 수 없습니다), and the softener also reaches a compound such as 거의
+// 구현완료 by skipping up to six letters glued to the claim; the bound keeps the
+// lookbehind linear on long runs of Hangul. Word tokens leave out _ so they
+// never overlap the emphasis markers, which keeps the lookbehind linear on
+// long ____ rule lines. Word boundaries also read _ as markdown, so
+// __고쳤습니다__ counts and __못__ still negates, while a claim followed by _
+// and a letter (구현됨_여부) is an identifier.
+// Korean compounds without spaces (구현완료), so there is no leading word
+// boundary; \b is ASCII-only in JS anyway.
+const KOREAN_COMPLETION_CLAIM_RE = /(?<!미)(?<!(?<![\p{L}\p{N}])(?:안|못|덜)[*_~]*\s+[*_~]*)(?<!(?<![\p{L}\p{N}])(?:거의|일부분|일부|부분적으로|부분|절반|반쯤|반만|대부분)(?:만|을|를|은|는|의|이|가)?[*_~]*\s+(?:[*_~]*[\p{L}\p{N}-]+[*_~]*\s+){0,2}[*_~]*[\p{L}\p{N}]{0,6})(?:(?:완료|완성|구현|해결|마무리)(?:했|하였|됐|되었)(?:습니다|어요|다|음)|(?:완료|완성|구현|해결|마무리)됨|(?:끝났|끝냈|마쳤|고쳤)(?:습니다|어요|다|음)|(?<![\p{L}\p{N}])다\s+(?:됐|되었)(?:습니다|어요|다|음)|(?:(?:리뷰|검토|QA)\s*|(?:병합|머지|배포|릴리스|출시)\s*(?:할\s+)?)준비가?\s*(?:됐|되었|끝났)(?:습니다|어요|다|음)|완료(?:입니다)?(?=(?:[\s*_~]|\p{Extended_Pictographic}|️)*(?:[.!]|$)))(?!_*[\p{L}\p{N}])(?![*_~]*["'”’」』]\s*(?:이)?라[고는])(?![\s.…*_~]*[?？])/imu;
+
+// The question exemption is off unless OMC_DRIFT_GUARD_QUESTION_EXEMPT=1. Off, an
+// English completion word anywhere in the message is a claim, as on dev.
+function questionExemptionOn() {
+  return process.env.OMC_DRIFT_GUARD_QUESTION_EXEMPT === '1';
+}
+
+function claimsCompletion(message) {
+  const exempt = questionExemptionOn();
+  if (KOREAN_COMPLETION_CLAIM_RE.test(message)) return true;
+  if (!exempt && ENGLISH_COMPLETION_RE.test(message)) return true;
+  // Fold soft wraps before stripping emphasis. Preserve paragraph breaks,
+  // explicit hard breaks and new Markdown blocks as clause boundaries.
+  const folded = message.replace(/\r\n?/g, '\n')
+    // A heading ends its own block even when ordinary prose follows.
+    .replace(/^[ \t]*#{1,6}[ \t][^\n]*\n/gm, '$&\n')
+    .replace(/(?<!  |\\|\n)\n(?![ \t]*(?:\n|>|(?:[-+*]|\d+[.)]|#{1,6})[ \t]))/g, ' ');
+  // Strip emphasis at word edges without splitting snake_case identifiers.
+  const plain = folded.replace(/(?<![\p{L}\p{N}_])(\*{1,3}|_{1,3})([^*_\r\n]+)\1(?![\p{L}\p{N}_])/gu, '$2');
+  // A question may extend beyond the matched phrase. Keep separate assertions.
+  // A sentence ends at . ! ? ; (and any closing brackets or quotes after it) only
+  // before a space or the end, so `index.ts` stays whole.
+  for (const clause of plain.split(/[\r\n]|(?<=[.!?;]+[)\]"'”’]*)(?=\s|$)/u)) {
+    if (exempt && ENGLISH_COMPLETION_RE.test(clause) && !isEnglishQuestion(clause)) return true;
+    if (!QUESTION_END_RE.test(clause) && RUSSIAN_COMPLETION_RE.test(clause)) return true;
+  }
+  return false;
+}
+
+// A clause ending in ? (closing brackets, quotes and !? marks may follow) is a
+// question. An English question also opens with an auxiliary, so a claim with a
+// question after it, such as "Done, want me to push?", still counts as a claim.
+// A declaration in the same clause keeps it a claim: "Should be fixed now, can you
+// retry?" and "Have implemented all of it, want me to push?" are claims.
+// Consulted only with OMC_DRIFT_GUARD_QUESTION_EXEMPT=1.
+function isEnglishQuestion(clause) {
+  if (!QUESTION_END_RE.test(clause)) return false;
+  const [first = '', second = ''] = clause.replace(/^[\s("'“‘\[*_~]+/u, '').split(/[\s?]/u);
+  if (!ACTION_AUXILIARIES.has(first.toLowerCase())) return false;
+  return !DECLARATION_AFTER_AUXILIARY.has(second.replace(/[^A-Za-z]/g, '').toLowerCase()) && !ENGLISH_COMPLETION_RE.test(second);
+}
 
 function skippedByEnv() {
   if (process.env.DISABLE_OMC === '1' || process.env.DISABLE_OMC === 'true') return true;
@@ -135,7 +210,11 @@ function addedLinesForPath(cwd, path) {
   } catch { return []; }
 }
 
-function stripQuotedAndRegexLiterals(line) {
+// keepComments: the scan text keeps comment text for the blocker patterns; the
+// code-only text blanks comments, so a pattern can ignore them.
+function stripQuotedAndRegexLiterals(line, keepComments = true) {
+  // A line that continues a block comment (` * text`) is comment text as a whole.
+  if (/^\s*\*(?:\s|$)/.test(line)) return keepComments ? line : ' '.repeat(line.length);
   let result = '';
   let quote = '';
   let escaped = false;
@@ -170,7 +249,19 @@ function stripQuotedAndRegexLiterals(line) {
       result += ' ';
       continue;
     }
-    if (char === '/' && prev !== '/' && prev !== '*' && /[=(:,\[]/.test(prev.trim() || '=')) {
+    // A comment keeps its text and its quotes: an apostrophe in `// don't` would
+    // otherwise open a string that blanks the rest of the line.
+    if (char === '/' && line[index + 1] === '/') return result + (keepComments ? line.slice(index) : ' '.repeat(line.length - index));
+    if (char === '#' && (index === 0 || /\s/.test(prev))) return result + (keepComments ? line.slice(index) : ' '.repeat(line.length - index));
+    if (char === '/' && line[index + 1] === '*') {
+      // A block comment on one line: its text and quotes stay, and code after `*/` is read as usual.
+      const close = line.indexOf('*/', index + 2);
+      const stop = close < 0 ? line.length : close + 2;
+      result += keepComments ? line.slice(index, stop) : ' '.repeat(stop - index);
+      index = stop - 1;
+      continue;
+    }
+    if (char === '/' && line[index + 1] !== '*' && startsRegexLiteral(line, index)) {
       inRegex = true;
       result += ' ';
       continue;
@@ -180,11 +271,21 @@ function stripQuotedAndRegexLiterals(line) {
   return result;
 }
 
-function blockerScanText(text) {
-  const stripped = stripQuotedAndRegexLiterals(text);
-  const commentIndex = stripped.indexOf('//');
-  if (commentIndex >= 0) return stripped.slice(commentIndex);
-  return stripped;
+// A slash divides only after an operand: an identifier, a number, a closing
+// bracket or brace, a closed string, the * that ends a block comment, or the <
+// of a JSX closing tag. Everywhere else it opens a regex literal, so an operator
+// such as =>, && or ! is covered without listing each one. A keyword such as
+// return is not an operand, and whitespace before the slash does not count, so
+// `a / b` divides while `return /x/` and `l => /x/` open a regex.
+function startsRegexLiteral(line, index) {
+  let end = index - 1;
+  while (end >= 0 && /\s/.test(line[end])) end -= 1;
+  if (end < 0) return true;
+  const tail = line.slice(Math.max(0, end - 16), end + 1);
+  if (/(?:^|[^\p{L}\p{N}_$.])(?:return|typeof|case|void|throw|await|yield|else|do)$/u.test(tail)) return true;
+  if (tail.endsWith('=>')) return true;
+  // A path (./x, ~/x), a postfix ++ or --, and a shell redirect (> /x) all end in an operand or an operator that cannot start a regex.
+  return !/[\p{L}\p{N}_$)\]}'"`*<>.~+-]$/u.test(tail);
 }
 
 // One `git diff` for all changed code files instead of one spawn per path
@@ -291,9 +392,13 @@ function findCompletionBlockers(cwd) {
       ? wholeFileLines(cwd, path)
       : (batched && batched.has(path) ? batched.get(path) : addedLinesForPath(cwd, path));
     lines.forEach(({ lineNumber, text }) => {
-      const scanText = blockerScanText(text);
-      for (const { kind, pattern } of BLOCKER_PATTERNS) {
-        if (pattern.test(scanText)) {
+      const scanText = stripQuotedAndRegexLiterals(text);
+      const codeText = stripQuotedAndRegexLiterals(text, false);
+      for (const { kind, pattern, literal } of BLOCKER_PATTERNS) {
+        const matched = literal
+          ? [...codeText.matchAll(pattern)].some(match => literal.test(text.slice(match.index + match[0].length)))
+          : pattern.test(scanText);
+        if (matched) {
           blockers.push({ path, line: lineNumber, kind, text: text.trim().slice(0, 160) });
           break;
         }
@@ -566,6 +671,7 @@ function hasAmbiguousPreviousLine(masked, question) {
   return previousLine !== '' && !/[.!?]$/.test(previousLine);
 }
 
+
 function stripBalancedOuterEmphasis(value) {
   const pairs = [['**', '**'], ['__', '__'], ['*', '*'], ['_', '_']];
   for (const [opening, closing] of pairs) {
@@ -737,6 +843,7 @@ function parseEnumerationWithSuffix(value) {
   }
   return parses.length === 1 ? parses[0] : null;
 }
+
 
 function parseLivenessClause(value) {
   for (const status of LIVENESS_STATUSES) {

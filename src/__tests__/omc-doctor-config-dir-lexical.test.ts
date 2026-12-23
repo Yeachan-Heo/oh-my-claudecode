@@ -426,11 +426,11 @@ describe('omc-doctor: no shell line uses $C outside the block that sets it', () 
   test('every line of the skill that uses $S sits in a shell block that sets it first, with the same locator line', () => {
     expect(locatorLine).not.toBe('');
     const users = bashBlocks().filter((block) => /\$\{?S\b/.test(block.replace(locatorLine, '')));
-    // Nine blocks use $S: seven run the eight commands (Step 1 and the npm line share one), the Guide block prints a section,
+    // Ten blocks use $S: eight run the nine commands (Step 1 and the npm line share one), the Guide block prints a section,
     // and the CLAUDE.md fix runs the coordinator script.
-    expect(users).toHaveLength(9);
-    // Eleven calls: the eight commands, the call of the Guide block and the check of each of the two cache repair blocks that the guide can be printed.
-    expect(skillAndGuide.match(/^node "\$S" /gm)).toHaveLength(11);
+    expect(users).toHaveLength(10);
+    // Twelve calls: the nine commands, the call of the Guide block and the check of each of the two cache repair blocks that the guide can be printed.
+    expect(skillAndGuide.match(/^node "\$S" /gm)).toHaveLength(12);
     for (const block of users) {
       const lines = block.split('\n');
       const set = lines.indexOf(locatorLine);

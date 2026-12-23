@@ -44,6 +44,7 @@ Skills are reusable workflow templates that can be invoked via `/oh-my-claudecod
 | `deepinit/SKILL.md` | deepinit | Generate hierarchical AGENTS.md |
 | `research/SKILL.md` | research | Investigate an open question and return grounded, sourced findings |
 | `external-context/SKILL.md` | external-context | Invoke parallel document-specialist agents for external web searches and documentation lookup |
+| `extragoal/SKILL.md` | extragoal | External review gate for a finished branch: a read-only reviewer from another model family judges the diff (user-invoked only) |
 | `autoresearch/SKILL.md` | autoresearch | Stateful single-mission improvement loop with strict evaluator contract and markdown decision logs |
 | `trace/SKILL.md` | trace | Evidence-driven tracing lane orchestrating competing tracer hypotheses |
 
@@ -67,6 +68,7 @@ Skills are reusable workflow templates that can be invoked via `/oh-my-claudecod
 | `doc-delivery/SKILL.md` | doc-delivery | Manual Markdown export to PPTX, DOCX, PDF or Markdown via omc docs export, after the user confirms the text |
 | `drydock/SKILL.md` | drydock | Shipyard harness scaffold: 4-pillar shared environment, two faces seeded on day one (CLAUDE.md + GLOSSARY.md), other surfaces on first use, with --check drift audit |
 | `harbor/SKILL.md` | harbor | Shipyard intake gate: sweeps external issues and PRs, verifies claims, hands the maintainer a signature docket |
+| `healthcheck/SKILL.md` | healthcheck | Read-only host risk audit with staged hardening that needs approval |
 | `loft/SKILL.md` | loft | Shipyard shape-before-steel discipline: throwaway artifacts answer design questions prose cannot settle |
 | `refit/SKILL.md` | refit | Cross-session environment retrospective: OMC instruments (trace, friction, logs, notepads) in, user-approved fixes out onto checks/steering/tooling/information surfaces |
 | `session-flow/SKILL.md` | session-flow | Reorient in the current session with an evidence-backed flow map |

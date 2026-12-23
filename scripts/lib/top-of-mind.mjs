@@ -3,7 +3,7 @@
 /**
  * Top-of-mind block: repeats a fixed text in every turn, so rules do not fade from context. skill-injector.mjs adds it
  * to its UserPromptSubmit output. Sources, in order: OMC_TOP_OF_MIND_TEXT, the file named by OMC_TOP_OF_MIND_FILE (a
- * leading ~/ is expanded), and with OMC_TOP_OF_MIND_DIRECTIVES=1 the high-priority user directives of project memory.
+ * leading ~/ is expanded), and with OMC_TOP_OF_MIND_DIRECTIVES=1 the high-priority user directives of project memory that have not expired.
  *
  * Idea from goose's top-of-mind MCP (Apache-2.0, documentation/docs/mcp/tom-mcp.md). The code is written for OMC.
  * The host limits each additionalContext field to 10 000 characters and moves a longer one to a file, so the whole
@@ -73,6 +73,12 @@ function readOptionalFile(path) {
   }
 }
 
+// An expiry that has passed ends the directive, as in isDirectiveActive (directive-lifecycle.ts). Only a finite number
+// counts, so an entry with null or text in expiresAt never expires.
+function isExpired(directive, now) {
+  return typeof directive.expiresAt === 'number' && Number.isFinite(directive.expiresAt) && now >= directive.expiresAt;
+}
+
 // High-priority directives of the project memory of the prompt's project. The storage module comes from dist/,
 // so without a build the directives are skipped and the other sources still apply.
 async function readHighPriorityDirectives(projectRoot) {
@@ -84,8 +90,9 @@ async function readHighPriorityDirectives(projectRoot) {
   if (!storage) return [];
   const memory = await storage.loadProjectMemory(projectRoot);
   if (!Array.isArray(memory?.userDirectives)) return [];
+  const now = Date.now();
   return memory.userDirectives
-    .filter(directive => directive && directive.priority === 'high' && typeof directive.directive === 'string')
+    .filter(directive => directive && directive.priority === 'high' && typeof directive.directive === 'string' && !isExpired(directive, now))
     .map(directive => directive.directive.trim());
 }
 
