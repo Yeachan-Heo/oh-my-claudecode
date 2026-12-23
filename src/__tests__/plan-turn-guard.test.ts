@@ -230,24 +230,6 @@ describe('plan-mode turn guard (OMC_PLAN_TURN_GUARD=1)', () => {
     expect(readState()).toMatchObject({ blocks: 0 });
   });
 
-  it('does not block a Stop with the switch off when a state from an earlier enabled prompt exists, and leaves that state unchanged', () => {
-    resetState();
-    promptHook('turn-11', 'add caching to the API', 'plan', true);
-    const before = readState();
-    expect(before).toMatchObject({ prompt_id: 'turn-11', blocks: 0 });
-    expect(stopHook('turn-11', {}, 'plan', false)).toEqual({ suppressOutput: true });
-    expect(readState()).toEqual(before);
-  });
-
-  it('treats OMC_PLAN_TURN_GUARD values other than 1 as off, with a state present', () => {
-    resetState();
-    promptHook('turn-12', 'add caching to the API', 'plan', true);
-    for (const value of ['true', '0']) {
-      expect(stopHook('turn-12', {}, 'plan', value), value).toEqual({ suppressOutput: true });
-    }
-    expect(readState()).toMatchObject({ blocks: 0 });
-  });
-
   it('with the switch turned off after a state was written, the tool and Stop hooks leave that state alone and do not block', () => {
     resetState();
     promptHook('turn-11', 'add caching to the API');

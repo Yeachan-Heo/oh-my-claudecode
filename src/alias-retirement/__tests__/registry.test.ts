@@ -173,7 +173,7 @@ describe('alias-retirement registry', () => {
     // directory; an addition, not an alias retirement.
     // Raised 167 -> 168 canonical when code-wiki shipped as a real skill
     // directory; an addition, not an alias retirement.
-    // Raised 160 -> 161 canonical when discipline shipped as a real skill directory;
+    // Raised 168 -> 169 canonical when discipline shipped as a real skill directory;
     // an addition, not an alias retirement.
     const all = createBuiltinSkills();
     expect(all).toHaveLength(171);
