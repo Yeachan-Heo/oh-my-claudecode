@@ -959,6 +959,8 @@ describe('git-guardrails hook', () => {
     ['{ eval "export HOME=/tmp/h"; }; git x', 'git alias to inspect'],
     // The key of a config write is the first word: a key a shell may expand is refused, whatever the words after it are.
     ['sh -c \'git config "$NAME" push\'; git lfs pull', 'git alias to inspect'],
+    // An option that takes a word of its own puts the key after it: every word is read, so the unreadable key after -f FILE is refused.
+    ['git config --file /tmp/c.cfg "$KEY" push; git lfs pull', 'git alias to inspect'],
   ];
 
   it.each(destructive)('blocks %s', async (command, label) => {
