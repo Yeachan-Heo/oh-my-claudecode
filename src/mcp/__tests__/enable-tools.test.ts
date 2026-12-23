@@ -184,8 +184,7 @@ describe('OMC_ENABLE_TOOLS budget', () => {
   const GROUPS_WITHOUT_TOOLS = [
     'image',
   ];
-  const toolsOfGroup = (group: string) =>
-    buildAllTools(ALL_GATES).filter((tool) => tool.category === group);
+  const toolsOfGroup = (group: string) => buildAllTools(ALL_GATES).filter((tool) => tool.category === group);
 
   for (const group of OPT_IN_GROUPS) {
     it(`keeps the ListTools entries of group ${group} within ${BUDGET_BYTES[group]} bytes`, () => {
@@ -218,6 +217,12 @@ describe('OMC_ENABLE_TOOLS budget', () => {
     expect(Buffer.byteLength(instructions as string)).toBeLessThanOrEqual(1000);
   });
 
+  it('names every group that this tree registers behind a gate or by plain enablement, under every gate on', () => {
+    expect(optInInstructions(buildAllTools(ALL_GATES))).toBe(
+      'Opt-in tool groups on: sqlite, mermaid, archive, conflict, github, telegram, codegraph, hindsight, research, ssh, remote, path, geoip, memory-directives, patch, encoding, acp, binary, sandbox, effect, artifact, custom, document',
+    );
+  });
+
   it('sends instructions exactly when the registry with every gate on has an opt-in tool', () => {
     const tools = buildAllTools(ALL_GATES);
     const hasOptInTool = tools.some(
@@ -226,12 +231,6 @@ describe('OMC_ENABLE_TOOLS budget', () => {
     const instructions = optInInstructions(tools);
     expect(instructions === undefined).toBe(!hasOptInTool);
     expect(Buffer.byteLength(instructions ?? '')).toBeLessThanOrEqual(1000);
-  });
-
-  it('names every group that this tree registers behind a gate or by plain enablement, under every gate on', () => {
-    expect(optInInstructions(buildAllTools(ALL_GATES))).toBe(
-      'Opt-in tool groups on: sqlite, mermaid, archive, conflict, github, telegram, codegraph, hindsight, research, ssh, remote, path, geoip, memory-directives, patch, encoding, acp, binary, sandbox, effect, artifact, custom, document',
-    );
   });
 
   it('names in the index exactly the opt-in groups with a registered tool, for every OMC_DISABLE_TOOLS setting', () => {
@@ -295,9 +294,7 @@ describe('OMC_ENABLE_TOOLS budget', () => {
 
   it('gives the acp instruction only together with the ACP switch, as it registers acp_run only then', () => {
     expect(optInInstructions(buildAllTools({ OMC_ENABLE_TOOLS: 'acp' }))).toBeUndefined();
-    expect(optInInstructions(buildAllTools({ OMC_ENABLE_TOOLS: 'acp', OMC_ACP: '1' }))).toBe(
-      'Opt-in tool groups on: acp',
-    );
+    expect(optInInstructions(buildAllTools({ OMC_ENABLE_TOOLS: 'acp', OMC_ACP: '1' }))).toBe('Opt-in tool groups on: acp');
     expect(
       optInInstructions(buildAllTools({ OMC_ENABLE_TOOLS: 'acp', OMC_ACP: '1', OMC_DISABLE_TOOLS: 'acp' })),
     ).toBeUndefined();

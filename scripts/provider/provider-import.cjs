@@ -13,7 +13,7 @@
 // 3 off, or preview only (no terminal and no --yes). A key never comes from the input: a key field in a link, payload or
 // manifest is refused, and no message prints a key value.
 
-const { chmodSync, copyFileSync, existsSync, mkdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } = require('node:fs');
+const { chmodSync, copyFileSync, existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, renameSync, statSync, unlinkSync, writeFileSync } = require('node:fs');
 const { dirname, resolve } = require('node:path');
 const { isIP } = require('node:net');
 const dns = require('node:dns');
@@ -252,12 +252,22 @@ function normalize(fields, origin) {
     if (typeof value !== 'string' || !value.trim()) throw new ImportError(`${field} is required`);
     return value.trim();
   };
-  const models = listOf(fields.models);
+  // The preview prints these values, and a link, payload or manifest from someone else wrote them. A control or format character
+  // (CR, ESC, a bidi mark) would overwrite the line the user reads before consent, so such a value is refused.
+  const shown = (value, field) => {
+    if (/[\p{Cc}\p{Cf}]/u.test(value)) throw new ImportError(`${field} has a control or format character`);
+    return value;
+  };
+  const models = listOf(fields.models).map((model) => shown(model, 'models'));
   if (models.length === 0) throw new ImportError('models: at least one model is required');
+  const name = text(fields.name, 'name');
+  const baseUrl = text(fields.base_url, 'base_url');
+  // A URL is printable ASCII with no space (RFC 3986): an internationalised host is written in punycode, so the address line shows the host that is used.
+  if (!/^[\x21-\x7e]+$/.test(baseUrl)) throw new ImportError('base_url must be printable ASCII without spaces; write an internationalised host in punycode');
   return {
-    name: text(fields.name, 'name'),
-    baseUrl: text(fields.base_url, 'base_url'),
-    protocol: text(fields.protocol, 'protocol'),
+    name,
+    baseUrl,
+    protocol: shown(text(fields.protocol, 'protocol'), 'protocol'),
     models,
     notImported: NOT_IMPORTED.filter((key) => fields[key] !== undefined),
   };
@@ -477,10 +487,57 @@ function writeAtomic(file, text) {
   renameSync(tmp, file);
 }
 
+// The name of the one profile of the file, when the file names no defaultProfile and the new profile is another one; else null.
+// loadProfile selects a sole profile only while there is no defaultProfile, so a second profile would end that selection.
+function soleProfileNeedingDefault(current, name) {
+  if (current === null) return null;
+  const root = scanObject(current, skipSpace(current, 0));
+  if (root.members.some((member) => member.key === 'defaultProfile')) return null;
+  const profiles = root.members.find((member) => member.key === 'profiles');
+  const names = scanObject(current, profiles.valueStart).members.map((member) => member.key);
+  return names.length === 1 && names[0] !== name ? names[0] : null;
+}
+
+function withDefaultProfile(text, name) {
+  const root = scanObject(text, skipSpace(text, 0));
+  const last = root.members[root.members.length - 1];
+  return text.slice(0, last.valueEnd) + `,\n  "defaultProfile": ${JSON.stringify(name)}` + text.slice(last.valueEnd);
+}
+
+// The file a write lands in. A symbolic link keeps its link: the new text goes to the file the link points to.
+function writeTargetOf(file) {
+  try {
+    return realpathSync(file);
+  } catch (error) {
+    if (error.code !== 'ENOENT') throw error;
+    if (lstatSync(file, { throwIfNoEntry: false })?.isSymbolicLink()) throw new ImportError('the profiles file is a dangling symbolic link, nothing was written');
+    return file;
+  }
+}
+
+// The names of the profiles of the file that load as the file is now. Each one must still load after the write.
+function loadingProfileNames(env, file, text) {
+  const root = scanObject(text, skipSpace(text, 0));
+  const profiles = root.members.find((member) => member.key === 'profiles');
+  return scanObject(text, profiles.valueStart).members.map((member) => member.key).filter((name) => {
+    try {
+      loadProfile(env, { name, file, onWarning: () => {} });
+      return true;
+    } catch {
+      return false;
+    }
+  });
+}
+
 async function writeProfile(plan, env, opts) {
-  const current = existsSync(plan.file) ? readFileSync(plan.file, 'utf8') : null;
+  const file = writeTargetOf(plan.file);
+  const current = existsSync(file) ? readFileSync(file, 'utf8') : null;
   const body = JSON.stringify(plan.entry, null, 2).replace(/\n/g, '\n    ');
-  const next = upsertProfile(current ?? '{\n  "profiles": {}\n}\n', plan.name, body, opts.replace);
+  let next = upsertProfile(current ?? '{\n  "profiles": {}\n}\n', plan.name, body, opts.replace);
+  const kept = plan.target === 'providers' ? soleProfileNeedingDefault(current, plan.name) : null;
+  if (kept !== null) next = withDefaultProfile(next, kept);
+  // Another profile can name the replaced one (accountPool.fallbackProfile), so every profile that loads now is checked after the write.
+  const others = plan.target === 'providers' && current !== null ? loadingProfileNames(env, file, current).filter((name) => name !== plan.name) : [];
   if (plan.target === 'endpoints') {
     const { parseEndpointRegistry } = await endpointModule();
     try {
@@ -490,19 +547,20 @@ async function writeProfile(plan, env, opts) {
     }
   }
   if (current !== null) {
-    copyFileSync(plan.file, `${plan.file}.bak`);
-    chmodSync(`${plan.file}.bak`, 0o600);
+    copyFileSync(file, `${file}.bak`);
+    chmodSync(`${file}.bak`, 0o600);
   }
-  writeAtomic(plan.file, next);
+  writeAtomic(file, next);
   if (plan.target === 'providers') {
     try {
-      loadProfile(env, { name: plan.name, file: plan.file, onWarning: () => {} });
+      for (const name of [plan.name, ...others]) loadProfile(env, { name, file, onWarning: () => {} });
     } catch (error) {
-      if (current === null) unlinkSync(plan.file);
-      else writeAtomic(plan.file, current);
-      throw new ImportError(`the profile does not load, the file was restored: ${error.message}`);
+      if (current === null) unlinkSync(file);
+      else writeAtomic(file, current);
+      throw new ImportError(`a profile does not load after the write, the file was restored: ${error.message}`);
     }
   }
+  return kept;
 }
 
 function askOnTerminal(question) {
@@ -527,8 +585,9 @@ async function runImport(argv, io) {
     const answer = await io.prompt('Write this profile? [y/N] ');
     if (!/^y(es)?$/i.test(String(answer).trim())) throw new ImportError('nothing written: not confirmed', 1);
   }
-  await writeProfile(plan, io.env, opts);
+  const kept = await writeProfile(plan, io.env, opts);
   io.stdout.write(`wrote ${plan.name} to ${plan.file}\n`);
+  if (kept !== null) io.stdout.write(`set defaultProfile to ${kept}, so the existing profile stays the selected one\n`);
   return 0;
 }
 
