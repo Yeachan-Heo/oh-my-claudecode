@@ -892,6 +892,8 @@ describe('git-guardrails hook', () => {
     ['git -c alias.b=\'branch -D\' b feature/x', 'git branch -D'],
     ['git -c alias.r=\'reset --hard\' -C /tmp r', 'git reset --hard'],
     ['GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=alias.r GIT_CONFIG_VALUE_0=\'reset --hard\' git r', 'git reset --hard'],
+    // A value longer than 512 characters is read as the NAME=value word it is: the blanks after reset --hard split no further word, so the alias is reset --hard.
+    [`GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=alias.r GIT_CONFIG_VALUE_0='reset --hard${' '.repeat(600)}' git r`, 'git reset --hard'],
     ['env GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=alias.r GIT_CONFIG_VALUE_0=\'reset --hard\' git r', 'git reset --hard'],
     ['ZV=\'reset --hard\' git --config-env alias.r=ZV r', 'git reset --hard'],
     ['ZV=\'reset --hard\' git --config-env=alias.r=ZV r', 'git reset --hard'],
