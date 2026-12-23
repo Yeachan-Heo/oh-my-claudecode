@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import { dirname, join } from 'node:path';
 import { Command } from 'commander';
-import { getOmcRoot } from '../../lib/worktree-paths.js';
+import { getOmcRoot, resolveSessionStateAnchor } from '../../lib/worktree-paths.js';
 import { ChatObserver, replayEvents, runSource } from '../../features/chat-observer/observer.js';
 import { windowOptionsFromEnv } from '../../features/chat-observer/constants.js';
 import { loadContacts, type Contacts } from '../../features/chat-observer/contacts.js';
@@ -195,12 +195,14 @@ export function observeCommand(): Command {
         return;
       }
       try {
+        // The state of a repository lives at its root, so a run from a subdirectory writes there and creates no .omc of its own.
+        const root = resolveSessionStateAnchor(options.root);
         if (options.replay) {
-          await runReplay({ ...options, replay: options.replay });
+          await runReplay({ ...options, root, replay: options.replay });
         } else if (options.source === 'imessage') {
-          await runImessage(options);
+          await runImessage({ ...options, root });
         } else if (options.source === 'slack' && options.slackSource) {
-          await runSlack({ ...options, slackSource: options.slackSource });
+          await runSlack({ ...options, root, slackSource: options.slackSource });
         } else {
           fail('pass --replay <file.jsonl>, --source imessage, or --source slack --slack-source <name>.', 2);
         }
@@ -248,6 +250,7 @@ export function observeCommand(): Command {
         fail('pass --dry-run and --root after `slack add`: the parent command does not pass them on.', 2);
         return;
       }
+      const root = resolveSessionStateAnchor(options.root);
       process.exitCode = await runSlackAdd({
         name: options.name,
         channelIds: options.channel,
@@ -255,7 +258,7 @@ export function observeCommand(): Command {
         dryRun: options.dryRun ?? false,
         membersNotified: options.membersNotified ?? false,
         token: process.env.OMC_OBSERVER_SLACK_TOKEN,
-        sourcesFile: slackSourcesFile(options.root),
+        sourcesFile: slackSourcesFile(root),
         now: Date.now,
         log: logLine,
         error: logLine,

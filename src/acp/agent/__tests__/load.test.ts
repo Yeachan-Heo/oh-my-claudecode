@@ -109,6 +109,32 @@ describe('session/load (06.4)', () => {
     await restarted.close();
   });
 
+  it('replays a tool result with is_error as a failed tool call', async () => {
+    const cwd = workdir();
+    const projectDir = join(configDir, 'projects', encodeProjectPath(cwd));
+    mkdirSync(projectDir, { recursive: true });
+    writeFileSync(
+      join(projectDir, `${SDK_SESSION}.jsonl`),
+      [
+        { type: 'user', message: { role: 'user', content: 'run it' } },
+        { type: 'assistant', message: { role: 'assistant', content: [{ type: 'tool_use', id: 'tu-err', name: 'Bash', input: { command: 'false' } }] } },
+        { type: 'user', message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'tu-err', content: 'exit 1', is_error: true }] } },
+        { type: 'user', message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'tu-ok', content: 'fine' }] } },
+      ].map((record) => JSON.stringify(record)).join('\n') + '\n',
+    );
+    const first = await startSession(cwd);
+    await first.agent.request('session/prompt', { sessionId: first.sessionId, prompt: [{ type: 'text', text: 'hi' }] });
+    await first.agent.close();
+
+    const restarted = new AgentHarness(ENV);
+    await restarted.request('session/load', { sessionId: first.sessionId, cwd, mcpServers: [] });
+
+    const replayed = restarted.updates();
+    expect(replayed).toContainEqual(expect.objectContaining({ sessionUpdate: 'tool_call_update', toolCallId: 'tu-err', status: 'failed' }));
+    expect(replayed).toContainEqual(expect.objectContaining({ sessionUpdate: 'tool_call_update', toolCallId: 'tu-ok', status: 'completed' }));
+    await restarted.close();
+  });
+
   it('rejects an id that was never saved with -32602', async () => {
     const cwd = workdir();
     const agent = new AgentHarness(ENV);
