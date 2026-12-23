@@ -2,7 +2,7 @@
 // claude is never started. The fake records its arguments and environment and answers with the text given in the environment.
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, truncateSync, utimesSync, writeFileSync } from 'node:fs';
 import process from 'node:process';
 import { tmpdir } from 'node:os';
 import { basename, join } from 'node:path';
@@ -26,6 +26,7 @@ fs.appendFileSync(process.env.FAKE_LOG, JSON.stringify({
   prompt: stdin,
 }) + '\\n');
 if (process.env.FAKE_FAIL_ON && stdin.includes(process.env.FAKE_FAIL_ON)) process.exit(1);
+if (process.env.FAKE_STEAL_LEASE) fs.writeFileSync(process.env.FAKE_STEAL_LEASE, JSON.stringify({ owner: 'other', expiresAt: Date.now() + 3600000 }));
 if (process.env.FAKE_SLEEP_MS) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, Number(process.env.FAKE_SLEEP_MS));
 const result = phase === 'summary'
   ? (process.env.FAKE_SUMMARY ?? 'Summary line.')
@@ -130,6 +131,14 @@ describe('auto memory pipeline: switch and selection', () => {
     expect(calls(box).filter((c) => c.phase === 'extract')).toHaveLength(1);
   }, 120000);
 
+  it('does not read a top-level agent-*.jsonl as a session: a subagent transcript belongs to its session', () => {
+    const box = sandbox();
+    writeSession(box, box.project, 'agent-old', { idleMs: 20 * HOUR });
+    expect(rebuild(box, box.project).status).toBe(0);
+    expect(calls(box)).toHaveLength(0);
+    expect(existsSync(join(storeOf(box, box.project), 'raw'))).toBe(false);
+  });
+
   it('retries the summary on a later rebuild when the summary call failed, and reports the failure', () => {
     const box = sandbox();
     writeSession(box, box.project, 'old', { idleMs: 20 * HOUR });
@@ -185,6 +194,30 @@ describe('auto memory pipeline: switch and selection', () => {
     expect(JSON.parse(result.stdout.trim()).status).toBe('busy');
     expect(calls(box)).toHaveLength(0);
   });
+
+  it('stops the run when another process takes the lease during a model call: no further call and no summary', () => {
+    const box = sandbox();
+    writeSession(box, box.project, 'old-1', { idleMs: 20 * HOUR });
+    writeSession(box, box.project, 'old-2', { idleMs: 30 * HOUR });
+    const lease = join(storeOf(box, box.project), 'lease.json');
+    expect(rebuild(box, box.project, [], { FAKE_STEAL_LEASE: lease }).status).toBe(0);
+    expect(calls(box).filter((c) => c.phase === 'extract')).toHaveLength(1);
+    expect(calls(box).filter((c) => c.phase === 'summary')).toHaveLength(0);
+  }, 120000);
+
+  it('leaves a subagent transcript over the size limit out of the extract, and reads the rest of the session', () => {
+    const box = sandbox();
+    writeSession(box, box.project, 'old', { idleMs: 20 * HOUR });
+    const subagents = join(transcriptDir(box, box.project), 'old', 'subagents');
+    mkdirSync(subagents, { recursive: true });
+    const big = join(subagents, 'agent-big.jsonl');
+    writeFileSync(big, JSON.stringify({ type: 'user', timestamp: new Date().toISOString(), message: { role: 'user', content: 'SUBAGENT-MARKER: the large one.' } }) + '\n');
+    truncateSync(big, 64 * 1024 * 1024 + 1);
+    expect(rebuild(box, box.project).status).toBe(0);
+    const prompts = calls(box).filter((c) => c.phase === 'extract').map((c) => c.prompt);
+    expect(prompts).toHaveLength(1);
+    expect(prompts[0]).not.toContain('SUBAGENT-MARKER');
+  }, 120000);
 });
 
 describe('auto memory pipeline: model call and files', () => {

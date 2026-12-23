@@ -15,6 +15,7 @@ import { homedir, tmpdir } from 'os';
 import { getClaudeConfigDir } from './lib/config-dir.mjs';
 import { renewCacheOccupancy } from './lib/cache-occupancy.mjs';
 import { isSkillVisibleToUser } from './lib/skill-entitlements.mjs';
+import { skillStateDenialForName } from './lib/skill-state-gates.mjs';
 import { stripLeadingUtf8Bom } from './lib/utf8-bom.mjs';
 
 hardenWindowsExeSearch();
@@ -315,6 +316,15 @@ function buildCanonicalSkillRegistry() {
   return registry;
 }
 
+/**
+ * Opt-in skill states: a skill that is off for this user or project is not suggested as a Skill call.
+ * Returns the skill, or null when it is off.
+ */
+function resolvableSkill(primary, directory) {
+  const denied = skillStateDenialForName(`oh-my-claudecode:${primary}`, { cwd: directory, skillsDirs: getPluginSkillsDirs() });
+  return denied ? null : { primary };
+}
+
 /** Resolve a Task/Agent identifier to a bundled skill's canonical primary. */
 function resolveBundledSkill(subagentType, directory) {
   const { name, namespaced } = splitAgentNamespace(subagentType);
@@ -323,7 +333,7 @@ function resolveBundledSkill(subagentType, directory) {
   if (agentDefinitionExists(foldedName, directory, namespaced)) return null;
 
   const canonicalPrimary = buildCanonicalSkillRegistry().get(foldedName);
-  if (canonicalPrimary) return { primary: canonicalPrimary };
+  if (canonicalPrimary) return resolvableSkill(canonicalPrimary, directory);
   if (!namespaced) return null;
   if (!isSkillVisibleToUser(foldedName)) return null;
 
@@ -337,7 +347,7 @@ function resolveBundledSkill(subagentType, directory) {
       } catch {
         // Keep the directory name when the file cannot be parsed.
       }
-      return { primary: toSafeSkillName(primary) };
+      return resolvableSkill(toSafeSkillName(primary), directory);
     }
   }
   return null;
@@ -1868,6 +1878,21 @@ async function main() {
     const skillAgentDeny = evaluateSkillAsAgentCall(toolName, toolInput, directory);
     if (skillAgentDeny) {
       emitPreToolUseOutput(skillAgentDeny, data);
+      return;
+    }
+  }
+
+  // Opt-in skill states (OMC_SKILL_STATES=1): a Skill call for a skill that is off for this user or project is denied
+  // before it activates anything.
+  if (toolName === 'Skill' || toolName === 'skill') {
+    const toolInput = data.tool_input || data.toolInput || {};
+    const rawSkill = toolInput.skill || toolInput.skill_name || toolInput.skillName || toolInput.command;
+    const skillStateDeny = skillStateDenialForName(rawSkill, { cwd: directory, skillsDirs: getPluginSkillsDirs() });
+    if (skillStateDeny) {
+      emitPreToolUseOutput({
+        continue: true,
+        hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason: skillStateDeny },
+      }, data);
       return;
     }
   }

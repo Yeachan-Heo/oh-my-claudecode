@@ -569,22 +569,18 @@ function mergeMissions(previous: MissionBoardState | null, teamMissions: Mission
 }
 
 function collectTeamMissions(directory: string, config: Required<MissionBoardConfig>): MissionBoardMission[] {
-  // A team writes its state under the cwd it was launched from (team CLI: getOmcRoot(cwd)). A team launched at the
-  // git root is found through the anchor; one launched from a subdirectory keeps its own .omc, so both are read.
-  const missions = new Map<string, MissionBoardMission>();
-  for (const root of new Set([resolveSessionStateAnchor(directory), directory])) {
-    const teamsRoot = join(getOmcRoot(root), 'state', 'team');
-    if (!existsSync(teamsRoot)) continue;
+  // Team state lives under the repository's session anchor, whatever subdirectory the team was started from.
+  const missions: MissionBoardMission[] = [];
+  const teamsRoot = join(getOmcRoot(resolveSessionStateAnchor(directory)), 'state', 'team');
+  if (existsSync(teamsRoot)) {
     for (const entry of readdirSync(teamsRoot, { withFileTypes: true })) {
       if (!entry.isDirectory()) continue;
       const mission = collectTeamMission(join(teamsRoot, entry.name), entry.name, config);
       if (!mission) continue;
-      // The same team name at the root and in a subdirectory: the entry updated more recently wins.
-      const seen = missions.get(mission.id);
-      if (!seen || parseTime(mission.updatedAt) > parseTime(seen.updatedAt)) missions.set(mission.id, mission);
+      missions.push(mission);
     }
   }
-  return [...missions.values()];
+  return missions;
 }
 
 /**
