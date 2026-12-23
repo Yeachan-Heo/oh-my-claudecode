@@ -2,7 +2,7 @@ import { execFileSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
-import { afterAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 
 // Regression tests for the state-root resolver's git-root probe. The probe
 // used to spawn git and swallow ENOENT as "not a repository", silently
@@ -15,7 +15,17 @@ const longTmp = realpathSync(tmpdir());
 
 const fixtures: string[] = [];
 
+// '' keeps the built module out: every case here runs the inline fallback (builtWorktreePathsUrl in state-root.mjs).
+let savedPluginRoot: string | undefined;
+
+beforeAll(() => {
+  savedPluginRoot = process.env.CLAUDE_PLUGIN_ROOT;
+  process.env.CLAUDE_PLUGIN_ROOT = '';
+});
+
 afterAll(() => {
+  if (savedPluginRoot === undefined) delete process.env.CLAUDE_PLUGIN_ROOT;
+  else process.env.CLAUDE_PLUGIN_ROOT = savedPluginRoot;
   for (const dir of fixtures) rmSync(dir, { recursive: true, force: true });
 });
 
@@ -30,16 +40,13 @@ function freshGitRepo(): string {
 // PATH for the duration of the async resolution, restoring afterwards.
 async function resolveWithoutGit(resolveFn: (dir: string) => Promise<string>, dir: string): Promise<string> {
   const savedPath = process.env.PATH;
-  const savedPluginRoot = process.env.CLAUDE_PLUGIN_ROOT;
   const savedStateDir = process.env.OMC_STATE_DIR;
-  delete process.env.CLAUDE_PLUGIN_ROOT;
   delete process.env.OMC_STATE_DIR;
   process.env.PATH = '';
   try {
     return await resolveFn(dir);
   } finally {
     if (savedPath !== undefined) process.env.PATH = savedPath;
-    if (savedPluginRoot !== undefined) process.env.CLAUDE_PLUGIN_ROOT = savedPluginRoot;
     if (savedStateDir !== undefined) process.env.OMC_STATE_DIR = savedStateDir;
   }
 }

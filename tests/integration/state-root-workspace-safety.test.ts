@@ -34,7 +34,8 @@ async function withEnv<T>(vars: Record<string, string | undefined>, fn: () => Pr
   }
 }
 
-const UNSET_STATE_ENV = { OMC_STATE_DIR: undefined, CLAUDE_PLUGIN_ROOT: undefined, OMC_DISABLE_MULTIREPO: undefined };
+// CLAUDE_PLUGIN_ROOT '' keeps the built module out, so the mjs case runs the inline mirror that the cjs case is compared with.
+const UNSET_STATE_ENV = { OMC_STATE_DIR: undefined, CLAUDE_PLUGIN_ROOT: '', OMC_DISABLE_MULTIREPO: undefined };
 
 describe('state-root: workspace marker safety in the inline fallback', () => {
   it.skipIf(process.platform === 'win32')('refuses a marker in /tmp itself, whatever TMPDIR says', async () => {

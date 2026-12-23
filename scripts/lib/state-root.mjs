@@ -7,7 +7,7 @@
  * hook scripts, respecting the OMC_STATE_DIR environment variable.
  *
  * Delegates to getOmcRoot() from dist/lib/worktree-paths.js (the canonical
- * implementation) when CLAUDE_PLUGIN_ROOT is available. Falls back to inline
+ * implementation) when that built module is there (see builtWorktreePathsUrl). Falls back to inline
  * logic when dist is not built — this should never happen in production, but
  * provides a safe fallback during development or first-run scenarios.
  *
@@ -23,7 +23,7 @@ import { closeSync, constants, existsSync, fstatSync, openSync, readFileSync, re
 import { createHash } from 'crypto';
 import { execFileSync } from 'child_process';
 import { homedir, tmpdir } from 'os';
-import { pathToFileURL } from 'url';
+import { fileURLToPath, pathToFileURL } from 'url';
 
 function findWorkspaceRoot(directory, env = process.env) {
   if (env.OMC_DISABLE_MULTIREPO === '1') return null;
@@ -174,6 +174,15 @@ function resolveDistStateRoot(directory, mod) {
   return (typeof resolveRoot === 'function' ? resolveRoot(directory) : null) ?? directory;
 }
 
+// The URL of the built worktree-paths module the canonical resolvers come from: CLAUDE_PLUGIN_ROOT when it is set, otherwise the
+// checkout this file sits in (scripts/lib/state-root.mjs -> ../../dist). An empty CLAUDE_PLUGIN_ROOT opts out, and so does a
+// standalone install, which has no dist beside its scripts/lib. Returns '' when there is no module to load.
+function builtWorktreePathsUrl() {
+  const pluginRoot = process.env.CLAUDE_PLUGIN_ROOT ?? join(dirname(fileURLToPath(import.meta.url)), '..', '..');
+  const distPath = pluginRoot ? join(pluginRoot, 'dist', 'lib', 'worktree-paths.js') : '';
+  return distPath && existsSync(distPath) ? pathToFileURL(distPath).href : '';
+}
+
 /**
  * Resolve the .omc root directory, respecting OMC_STATE_DIR.
  *
@@ -181,13 +190,10 @@ function resolveDistStateRoot(directory, mod) {
  * @returns {Promise<string>} Absolute path to the .omc root
  */
 export async function resolveOmcStateRoot(directory) {
-  const pluginRoot = process.env.CLAUDE_PLUGIN_ROOT;
-  if (pluginRoot) {
-    const distPath = join(pluginRoot, 'dist', 'lib', 'worktree-paths.js');
-    if (existsSync(distPath)) {
-      const mod = await import(pathToFileURL(distPath).href);
-      return mod.getOmcRoot(resolveDistStateRoot(directory, mod));
-    }
+  const distUrl = builtWorktreePathsUrl();
+  if (distUrl) {
+    const mod = await import(distUrl);
+    return mod.getOmcRoot(resolveDistStateRoot(directory, mod));
   }
 
   // Inline fallback: preserve the canonical non-git identity used by the
@@ -233,10 +239,9 @@ export async function resolveOmcStateRoot(directory) {
  * @returns {Promise<string>} Project identifier, `<name>-<16 hex characters>`
  */
 export async function projectIdentifierOf(directory, env = process.env) {
-  const pluginRoot = process.env.CLAUDE_PLUGIN_ROOT;
-  const distPath = pluginRoot ? join(pluginRoot, 'dist', 'lib', 'worktree-paths.js') : '';
-  if (distPath && existsSync(distPath)) {
-    const mod = await import(pathToFileURL(distPath).href);
+  const distUrl = builtWorktreePathsUrl();
+  if (distUrl) {
+    const mod = await import(distUrl);
     return mod.getProjectIdentifier(directory, env);
   }
   const workspaceRoot = findWorkspaceRoot(directory, env);

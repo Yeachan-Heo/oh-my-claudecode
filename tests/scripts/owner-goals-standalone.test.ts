@@ -1,6 +1,6 @@
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import { execFileSync, spawnSync } from 'node:child_process';
-import { cpSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs';
+import { cpSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -76,15 +76,45 @@ describe('owner-goals in a standalone install', () => {
     expect(result.status, result.stderr).toBe(0);
   });
 
-  it('names the project of a git repository without the built module', () => {
+  it('names a project the way the built module does: a git repository with an origin, a workspace marker, and OMC_DISABLE_MULTIREPO', async () => {
     const config = standaloneConfig();
+    const stateRoot = pathToFileURL(join(config, 'scripts', 'lib', 'state-root.mjs')).href;
+    const built = (await import(pathToFileURL(join(REPO, 'dist', 'lib', 'worktree-paths.js')).href)) as {
+      getProjectIdentifier: (worktreeRoot?: string, env?: NodeJS.ProcessEnv) => string;
+    };
     const repo = join(root, 'repo-x');
     mkdirSync(repo, { recursive: true });
     execFileSync('git', ['init', '-q', repo]);
-    const stateRoot = pathToFileURL(join(config, 'scripts', 'lib', 'state-root.mjs')).href;
-    const probe = `const { projectIdentifierOf } = await import(${JSON.stringify(stateRoot)});\nconsole.log(await projectIdentifierOf(${JSON.stringify(repo)}));`;
+    execFileSync('git', ['-C', repo, 'remote', 'add', 'origin', 'https://example.test/repo-x.git']);
+    const workspace = join(root, 'workspace-a');
+    mkdirSync(workspace, { recursive: true });
+    writeFileSync(join(workspace, '.omc-workspace'), '{"id":"proj-a"}');
+    const cases: Array<[string, Record<string, string>]> = [
+      [repo, {}],
+      [workspace, {}],
+      [repo, { OMC_DISABLE_MULTIREPO: '1' }],
+    ];
+    for (const [dir, env] of cases) {
+      const probe = `const { projectIdentifierOf } = await import(${JSON.stringify(stateRoot)});\nconsole.log(await projectIdentifierOf(${JSON.stringify(dir)}, ${JSON.stringify(env)}));`;
+      const result = spawnSync(process.execPath, ['--input-type=module', '-e', probe], { encoding: 'utf8', cwd: root, env: childEnv() });
+      expect(result.status, result.stderr).toBe(0);
+      expect(result.stdout.trim(), dir).toBe(built.getProjectIdentifier(dir, env));
+    }
+  });
+});
+
+describe('projectIdentifierOf in a plugin checkout without CLAUDE_PLUGIN_ROOT', () => {
+  it('takes the built module from the checkout, so a marker with a byte-order mark names the same project', async () => {
+    const workspace = join(root, 'workspace-b');
+    mkdirSync(workspace, { recursive: true });
+    // The built module trims the byte-order mark before it parses the marker; the inline copy could not parse it.
+    writeFileSync(join(workspace, '.omc-workspace'), '\uFEFF{"id":"proj-b"}');
+    const built = (await import(pathToFileURL(join(REPO, 'dist', 'lib', 'worktree-paths.js')).href)) as {
+      getProjectIdentifier: (worktreeRoot?: string, env?: NodeJS.ProcessEnv) => string;
+    };
+    const probe = `const { projectIdentifierOf } = await import(${JSON.stringify(pathToFileURL(join(LIB, 'state-root.mjs')).href)});\nconsole.log(await projectIdentifierOf(${JSON.stringify(workspace)}));`;
     const result = spawnSync(process.execPath, ['--input-type=module', '-e', probe], { encoding: 'utf8', cwd: root, env: childEnv() });
     expect(result.status, result.stderr).toBe(0);
-    expect(result.stdout.trim()).toMatch(/^repo-x-[0-9a-f]{16}$/);
+    expect(result.stdout.trim()).toBe(built.getProjectIdentifier(workspace, childEnv()));
   });
 });
