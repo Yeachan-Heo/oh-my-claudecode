@@ -13,7 +13,8 @@ import type {
   PipelineContext,
 } from "../pipeline-types.js";
 import { resolveAutopilotPlanPath } from "../../../config/plan-output.js";
-import { isKnownProvider } from "../../../team/providers.js";
+import { registerTeamCustomProviders } from "../../../config/loader.js";
+import { isBuiltinAgentType, isKnownProvider } from "../../../team/providers.js";
 
 export const EXECUTION_COMPLETION_SIGNAL = "PIPELINE_EXECUTION_COMPLETE";
 
@@ -26,6 +27,16 @@ function uniqueRequestedAgentTypes(
   agentTypes: readonly string[] | undefined,
 ): string[] {
   return [...new Set((agentTypes ?? []).filter(Boolean))];
+}
+
+/**
+ * The Stop hook runs in a process that never loaded the config, so its custom-provider registry is empty there.
+ * With the switch on and a custom provider among the team's agent types, register the providers of the team directory.
+ */
+function registerStageCustomProviders(agentTypes: readonly string[], directory: string): void {
+  if (process.env.OMC_TEAM_CUSTOM_PROVIDERS !== "1") return;
+  if (agentTypes.every((agentType) => isBuiltinAgentType(agentType))) return;
+  registerTeamCustomProviders(directory);
 }
 
 function hasCliTeamAgentTypes(agentTypes: readonly string[]): boolean {
@@ -83,6 +94,7 @@ export const executionAdapter: PipelineStageAdapter = {
     const requestedAgentTypes = uniqueRequestedAgentTypes(
       context.config.team?.agentTypes,
     );
+    registerStageCustomProviders(requestedAgentTypes, context.directory);
     const useCliTeamRuntime =
       isTeam && hasCliTeamAgentTypes(requestedAgentTypes);
 

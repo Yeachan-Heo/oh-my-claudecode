@@ -1,4 +1,7 @@
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { validateAutopilotConfig, validateTeamConfig } from "../../../config/loader.js";
 import type { PluginConfig } from "../../../shared/types.js";
 import { installCustomProviders } from "../../../team/custom-providers.js";
@@ -11,10 +14,10 @@ function autopilotConfig(agentTypes: string[]): PluginConfig {
   return { autopilot: { team: { agentTypes } } } as unknown as PluginConfig;
 }
 
-function pipelineContext(agentTypes: string[]): PipelineContext {
+function pipelineContext(agentTypes: string[], directory = "/work/repo"): PipelineContext {
   return {
     idea: "add a feature",
-    directory: "/work/repo",
+    directory,
     planPath: "/work/repo/.omc/plans/plan.md",
     config: {
       planning: false,
@@ -27,17 +30,41 @@ function pipelineContext(agentTypes: string[]): PipelineContext {
 }
 
 describe("autopilot team agent types naming a custom provider", () => {
+  let tempDir: string;
+  let originalConfigHome: string | undefined;
+
+  beforeEach(() => {
+    // The registry starts empty, as in the Stop hook process: only the user config can fill it.
+    installCustomProviders({});
+    tempDir = mkdtempSync(join(tmpdir(), "omc-stage-custom-providers-"));
+    originalConfigHome = process.env.XDG_CONFIG_HOME;
+    process.env.XDG_CONFIG_HOME = join(tempDir, "config");
+    mkdirSync(join(tempDir, "config", "claude-omc"), { recursive: true });
+    writeFileSync(
+      join(tempDir, "config", "claude-omc", "config.jsonc"),
+      JSON.stringify({ team: { customProviders } }),
+    );
+  });
+
   afterEach(() => {
+    if (originalConfigHome === undefined) delete process.env.XDG_CONFIG_HOME;
+    else process.env.XDG_CONFIG_HOME = originalConfigHome;
+    rmSync(tempDir, { recursive: true, force: true });
     vi.unstubAllEnvs();
     installCustomProviders({});
   });
 
-  it("accepts the registered provider and puts it in the execution prompt", () => {
+  it("registers the user's custom providers from an empty registry and puts the provider in the execution prompt", () => {
     vi.stubEnv("OMC_TEAM_CUSTOM_PROVIDERS", "1");
-    validateTeamConfig({ team: { customProviders } } as unknown as PluginConfig);
 
+    expect(executionAdapter.getPrompt(pipelineContext(["mycli"], tempDir))).toContain("omc team 1:mycli ");
     expect(() => validateAutopilotConfig(autopilotConfig(["mycli"]))).not.toThrow();
-    expect(executionAdapter.getPrompt(pipelineContext(["mycli"]))).toContain("omc team 1:mycli ");
+  });
+
+  it("leaves the registry empty and the prompt without the provider while the switch is off", () => {
+    vi.stubEnv("OMC_TEAM_CUSTOM_PROVIDERS", "0");
+
+    expect(executionAdapter.getPrompt(pipelineContext(["mycli"], tempDir))).not.toContain("omc team 1:mycli ");
   });
 
   it("rejects the same provider name while the switch is off", () => {
