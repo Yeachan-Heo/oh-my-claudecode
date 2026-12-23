@@ -27,6 +27,9 @@ import { telegramTools } from './telegram-tools.js';
 import { remoteTools } from './remote-tools.js';
 import { githubTools } from './github-tools.js';
 import { researchLedgerTool } from './research-ledger-tools.js';
+import { documentTools } from './document-tools.js';
+import { getCustomTools } from './custom/state.js';
+import { customToolsReloadTool } from './custom/reload-tool.js';
 import { artifactTools } from './artifact-tools.js';
 import { artifactProviders } from './artifact/providers.js';
 import { reportFindingsTool } from './review-findings-tools.js';
@@ -42,27 +45,29 @@ export type OptInEnv = Record<string, string | undefined>;
 const GROUP_INSTRUCTIONS: Record<string, string> = {
   [TOOL_CATEGORIES.SQLITE]: 'sqlite: sqlite_read, read-only.',
   [TOOL_CATEGORIES.MERMAID]: 'mermaid: render_mermaid.',
-  [TOOL_CATEGORIES.ARCHIVE]: 'archive: archive_read reads zip files.',
+  [TOOL_CATEGORIES.ARCHIVE]: 'archive: archive_read reads zips.',
   [TOOL_CATEGORIES.CONFLICT]: 'conflict: conflict_list, _resolve.',
   [TOOL_CATEGORIES.GITHUB]: 'github: github_view shows issues, PRs, diffs.',
   [TOOL_CATEGORIES.TELEGRAM]: 'telegram: telegram_send_file.',
-  [TOOL_CATEGORIES.CODEGRAPH]: 'codegraph: codegraph queries code.',
+  [TOOL_CATEGORIES.CODEGRAPH]: 'codegraph: codegraph code index.',
   [TOOL_CATEGORIES.HINDSIGHT]: 'hindsight: hindsight_recall, _retain, _reflect.',
   [TOOL_CATEGORIES.RESEARCH]: 'research: research_ledger.',
-  [TOOL_CATEGORIES.SSH]: 'ssh: ssh_exec runs a command on an ssh host.',
-  [TOOL_CATEGORIES.REMOTE]: 'remote: remote_task runs on another OMC host.',
+  [TOOL_CATEGORIES.SSH]: 'ssh: ssh_exec on registered hosts.',
+  [TOOL_CATEGORIES.REMOTE]: 'remote: remote_task on another host.',
   [TOOL_CATEGORIES.IMAGE]: 'image: generate_image.',
-  [TOOL_CATEGORIES.PATH]: 'path: oc_path edits a JSON, YAML, Markdown value.',
-  [TOOL_CATEGORIES.GEOIP]: 'geoip: ip_lookup, local database.',
-  [TOOL_CATEGORIES.ACP]: 'acp: acp_run prompts an external agent.',
+  [TOOL_CATEGORIES.PATH]: 'path: oc_path edits JSON/YAML/Markdown.',
+  [TOOL_CATEGORIES.GEOIP]: 'geoip: ip_lookup, local db.',
+  [TOOL_CATEGORIES.ACP]: 'acp: acp_run prompts a coding agent.',
   [TOOL_CATEGORIES.BINARY]: 'binary: binary_open runs Ghidra.',
   [TOOL_CATEGORIES.ARTIFACT]: 'artifact: artifact_publish, _list, _delete.',
-  [TOOL_CATEGORIES.SANDBOX]: 'sandbox: snapshot, fork, destroy, release, list.',
-  [TOOL_CATEGORIES.EFFECT]: 'effect: effect_commit sends a protected effect.',
+  [TOOL_CATEGORIES.SANDBOX]: 'sandbox: snapshot and fork worktrees.',
+  [TOOL_CATEGORIES.EFFECT]: 'effect: effect_commit: protected effects.',
+  [TOOL_CATEGORIES.CUSTOM]: 'custom: user tools.',
+  [TOOL_CATEGORIES.DOCUMENT]: 'document: document_read: docx/xlsx/pptx.',
   [TOOL_CATEGORIES.REVIEW]: 'review: report_findings.',
-  [TOOL_CATEGORIES.SECRETS]: 'secrets: secret_request, _list, _delete; no values.',
+  [TOOL_CATEGORIES.SECRETS]: 'secrets: secret_request/list/delete; no values.',
   [TOOL_CATEGORIES.MEMORY_DIRECTIVES]: 'memory-directives: project_memory_remove_directive.',
-  [TOOL_CATEGORIES.PATCH]: 'patch: apply_patch and _undo.',
+  [TOOL_CATEGORIES.PATCH]: 'patch: apply_patch, _undo.',
   [TOOL_CATEGORIES.ENCODING]: 'encoding: text_read, text_edit.',
   [TOOL_CATEGORIES.TEST_REPORT]: 'testreport: test_report_import, _query.',
   [TOOL_CATEGORIES.WEB]: 'web: web_search returns untrusted text.',
@@ -127,6 +132,9 @@ export function buildOptInTools(env: OptInEnv = process.env): ToolDef[] {
     ...(isToolGroupEnabled(TOOL_CATEGORIES.ARTIFACT, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS)
       ? tagCategory(artifactTools({ providers: artifactProviders(env) }), TOOL_CATEGORIES.ARTIFACT)
       : []),
+    ...(isToolGroupEnabled(TOOL_CATEGORIES.DOCUMENT, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS)
+      ? tagCategory(documentTools as unknown as ToolDef[], TOOL_CATEGORIES.DOCUMENT)
+      : []),
     ...(isToolGroupEnabled(TOOL_CATEGORIES.REVIEW, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS)
       ? tagCategory([reportFindingsTool as unknown as ToolDef], TOOL_CATEGORIES.REVIEW)
       : []),
@@ -144,6 +152,17 @@ export function buildOptInTools(env: OptInEnv = process.env): ToolDef[] {
     ...(isToolGroupEnabled(TOOL_CATEGORIES.WEB, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS)
       ? tagCategory(buildWebSearchTools(env), TOOL_CATEGORIES.WEB) : []),
   ];
+}
+
+/**
+ * Tools of the custom group: custom_tools_reload and the custom tools loaded by the standalone server. The group is served by
+ * the standalone registry only (tool-registry.ts buildAllTools). Only the standalone server configures the custom tool source
+ * (standalone-server.ts main), so the in-process server (omc-tools-server.ts) and the SDK aggregate (tools/index.ts) leave it out.
+ */
+export function buildCustomTools(env: OptInEnv = process.env): ToolDef[] {
+  return isToolGroupEnabled(TOOL_CATEGORIES.CUSTOM, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS)
+    ? tagCategory([customToolsReloadTool, ...getCustomTools()], TOOL_CATEGORIES.CUSTOM)
+    : [];
 }
 
 /** Named in OMC_ENABLE_TOOLS and not disabled; the acp group also needs the ACP switch OMC_ACP=1. */

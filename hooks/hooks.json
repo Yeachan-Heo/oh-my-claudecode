@@ -129,6 +129,34 @@
             ]
           }
         ]
+      },
+      {
+        "matcher": "PowerShell",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node",
+            "timeout": 600,
+            "args": [
+              "${CLAUDE_PLUGIN_ROOT}/scripts/run.cjs",
+              "${CLAUDE_PLUGIN_ROOT}/scripts/delivery-check-hook.mjs"
+            ]
+          }
+        ]
+      },
+      {
+        "matcher": "^mcp__(?:(?!__).)*[Cc][Uu][Aa]",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node",
+            "timeout": 5,
+            "args": [
+              "${CLAUDE_PLUGIN_ROOT}/scripts/run.cjs",
+              "${CLAUDE_PLUGIN_ROOT}/scripts/computer-guard.mjs"
+            ]
+          }
+        ]
       }
     ],
     "PermissionRequest": [

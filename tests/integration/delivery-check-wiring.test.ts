@@ -3,7 +3,7 @@
 import { execFileSync, spawnSync } from 'node:child_process';
 import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join, relative } from 'node:path';
+import { join, relative, resolve } from 'node:path';
 import { afterAll, describe, expect, it } from 'vitest';
 import { commandLabels, deliveryTargets, MERGE_LABEL } from '../../scripts/git-guardrails.mjs';
 import { checkTimeoutMs, deliveryCheckTimeoutMs, GIT_TIMEOUT_MS, MAX_TIMEOUT_S, runDeliveryCheck } from '../../scripts/lib/delivery-check.mjs';
@@ -76,10 +76,10 @@ function runHook(command: string, cwd: string, env: Record<string, string>): num
   return result.status;
 }
 
-// The `if` rule of a Bash hook entry: `Bash(<pattern>)`, where each `*` matches any text and the rest is literal. This is how this file
-// reads the rule, not Claude Code's own matcher, which is not in this repository; the rule strings themselves are pinned below.
+// The `if` rule of a delivery entry: `Bash(<pattern>)` or `PowerShell(<pattern>)`, where each `*` matches any text and the rest is literal.
+// This is how this file reads the rule, not Claude Code's own matcher, which is not in this repository; the rule strings themselves are pinned below.
 function matchesIf(rule: string, command: string): boolean {
-  const match = /^Bash\((.*)\)$/.exec(rule);
+  const match = /^(?:Bash|PowerShell)\((.*)\)$/.exec(rule);
   if (!match) return false;
   const source = (match[1] as string).split('*').map((part) => part.replace(/[.+?^${}()|[\]\\]/g, '\\$&')).join('.*');
   return new RegExp(`^${source}$`).test(command);
@@ -89,9 +89,17 @@ type HookEntry = { if?: string; onFailure?: string; timeout?: number; args: stri
 const HOOKS = JSON.parse(readFileSync(join(root, 'hooks', 'hooks.json'), 'utf8')) as {
   hooks: Record<string, Array<{ matcher?: string; hooks: HookEntry[] }>>;
 };
-const DELIVERY_ENTRIES = (HOOKS.hooks.PreToolUse ?? [])
-  .flatMap((entry) => entry.hooks)
-  .filter((hook) => hook.args.some((arg) => arg.endsWith('delivery-check-hook.mjs')));
+// The delivery entries under one matcher of PreToolUse.
+const deliveryEntries = (matcher: string): HookEntry[] =>
+  (HOOKS.hooks.PreToolUse ?? [])
+    .filter((entry) => entry.matcher === matcher)
+    .flatMap((entry) => entry.hooks)
+    .filter((hook) => hook.args.some((arg) => arg.endsWith('delivery-check-hook.mjs')));
+const DELIVERY_ENTRIES = [...deliveryEntries('Bash'), ...deliveryEntries('PowerShell')];
+
+// Whether the PowerShell entries start the check for a command: the PowerShell entry has no `if` rule, so every call starts it.
+const startsForPowerShell = (command: string): boolean =>
+  deliveryEntries('PowerShell').some((hook) => hook.if === undefined || matchesIf(hook.if, command));
 
 describe('hooks.json delivery entries', () => {
   it.each([
@@ -112,12 +120,25 @@ describe('hooks.json delivery entries', () => {
     'sudo git push origin main',
     'GH_TOKEN=x gh pr merge 7 --squash',
     'cd ../other && gh pr merge 7 --squash',
+    "Set-Location '../other'; git push origin main",
+    '& git push origin main',
   ])('start the hook for %s', (command) => {
     expect(DELIVERY_ENTRIES.some((hook) => hook.if !== undefined && matchesIf(hook.if, command))).toBe(true);
   });
 
-  it('pins the two `if` rules of the delivery entries as hooks.json writes them', () => {
-    expect(DELIVERY_ENTRIES.map((hook) => hook.if).sort()).toEqual(['Bash(*gh *)', 'Bash(*git *)']);
+  it('pins the two Bash `if` rules, and one PowerShell entry with no `if` rule', () => {
+    expect(deliveryEntries('Bash').map((hook) => hook.if).sort()).toEqual(['Bash(*gh *)', 'Bash(*git *)']);
+    expect(deliveryEntries('PowerShell').map((hook) => hook.if)).toEqual([undefined]);
+  });
+
+  it.each([
+    'git.exe push origin main',
+    'gh.exe pr merge 7',
+    '& "git" push origin main',
+    "& 'C:\\Program Files\\Git\\cmd\\git.exe' push origin main",
+    'Write-Host "$(git push origin main)"',
+  ])('starts the PowerShell check for %s', (command) => {
+    expect(startsForPowerShell(command)).toBe(true);
   });
 
   it('gives each entry a timeout that covers the whole check budget of one hook call', () => {
@@ -176,19 +197,19 @@ describe('deliveryTargets', () => {
 
   it('reads -C and ignores --work-tree when both are given', () => {
     expect(deliveryTargets('git -C /a --work-tree=/b push origin main', '/here')).toEqual([
-      { stage: 'push', dir: '/a', targetUncertain: false },
+      { stage: 'push', dir: resolve('/a'), targetUncertain: false },
     ]);
   });
 
   it('reads the directory of git -C', () => {
     expect(deliveryTargets('git -C /other/repo push origin main', '/here')).toEqual([
-      { stage: 'push', dir: '/other/repo', targetUncertain: false },
+      { stage: 'push', dir: resolve('/other/repo'), targetUncertain: false },
     ]);
   });
 
   it('follows a cd before the push', () => {
     expect(deliveryTargets('cd /other/repo && git push origin main', '/here')).toEqual([
-      { stage: 'push', dir: '/other/repo', targetUncertain: false },
+      { stage: 'push', dir: resolve('/other/repo'), targetUncertain: false },
     ]);
   });
 
@@ -311,7 +332,7 @@ describe('deliveryTargets', () => {
     ['a loop with a redirection in a subshell', '(for f in a; do echo $f; done > log) ; cd /repo && git push origin main'],
     ['a subshell in a loop in a subshell', '(for f in a; do (if b; then :; fi); done) && cd /repo && git push origin main'],
   ])('reads the directory after a cd that follows %s', (_name, command) => {
-    expect(deliveryTargets(command, '/here')).toEqual([{ stage: 'push', dir: '/repo', targetUncertain: false }]);
+    expect(deliveryTargets(command, '/here')).toEqual([{ stage: 'push', dir: resolve('/repo'), targetUncertain: false }]);
   });
 
   it.each([
@@ -550,10 +571,12 @@ describe('delivery check budget', () => {
   it('creates the hook budget once, before the checks, and passes it to every check', () => {
     const source = readFileSync(hookScript, 'utf8');
     expect(source.match(/const deadlineMs = /g)).toHaveLength(1);
-    const loop = source.indexOf('for (const { stage, dir, targetUncertain, unread } of checks) {');
+    // The loop header lists the fields of each check; a field added to it must not break this test.
+    const loop = source.search(/for \(const \{[^}]*\} of checks\) \{/);
     expect(loop).toBeGreaterThan(-1);
     expect(source.indexOf('const deadlineMs = ')).toBeLessThan(loop);
-    expect(source).toMatch(/runDeliveryCheck\(\{[^}]*\bdeadlineMs\b[^}]*\}\)/);
+    const call = source.search(/runDeliveryCheck\(\{[^}]*\bdeadlineMs\b[^}]*\}\)/);
+    expect(call).toBeGreaterThan(loop);
   });
 });
 
