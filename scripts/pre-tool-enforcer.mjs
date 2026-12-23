@@ -3911,7 +3911,10 @@ async function main() {
         agentId: typeof data.agent_id === 'string' ? data.agent_id : '',
         stateDir,
       });
-      if (contentSession) contentDecision = preToolContentDecision(contentSession, { toolName, toolInput: data.toolInput || data.tool_input || {} });
+      if (contentSession) {
+        const bashCommands = sandboxRuns(toolName, data.tool_input ?? data.toolInput).filter((run) => run.language === 'bash').map((run) => run.code);
+        contentDecision = preToolContentDecision(contentSession, { toolName, toolInput: data.toolInput || data.tool_input || {}, bashCommands });
+      }
     } catch { /* the content rules are skipped for this call */ }
     if (contentDecision?.deny) {
       emitPreToolUseOutput({

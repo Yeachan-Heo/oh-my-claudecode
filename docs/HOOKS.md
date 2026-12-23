@@ -838,7 +838,7 @@ The `readonly` role summary (`[ROLE BASH]` message) leaves out the commands that
 
 #### Content Rules (`OMC_CONTENT_RULES`)
 
-Opt-in rule files that match the text of a tool call, a tool response or the final assistant message. Default off: `OMC_CONTENT_RULES=1` turns them on. The hooks read the rules from `dist/hooks/rules-injector`, so a build is needed; without `dist/` there are no content rules and one `dist-missing` row per agent and session.
+Opt-in rule files that match the text of a tool call, a tool response or the final assistant message. Default off: `OMC_CONTENT_RULES=1` turns them on. The hooks read the rules from `dist/hooks/rules-injector`, so a build is needed; without `dist/` there are no content rules and one `dist-missing` row per agent and session. A bash program of a `sandbox_run` or `sandbox_batch` call is matched as a `Bash` call with its command text, so a rule with `tools: [Bash]` applies to it; a python or node program is matched under the sandbox tool name only.
 
 Where the rules are: `.omc/rules/` in the project, `~/.omc/rules/`, `.github/instructions` and `.cursor/rules`. A rule file has a `condition`. A file in `.claude/rules`, or in the rules directory of `CLAUDE_CONFIG_DIR` (`~/.claude/rules` by default), with a `condition` is skipped (the host loads those directories itself; the row says `host-loaded-dir`). Project `.omc/rules/` is ignored by git in repositories that ignore `.omc/`: put a rule that the team must share in `.github/instructions` or `.cursor/rules`.
 
