@@ -399,7 +399,7 @@ describe('omc mcp add', () => {
     expect(printed()).toContain(`this replaces existing entry acme-plain in ${claudeConfigPath()}`);
   });
 
-  // Mode bits: on Windows the ACL reader is covered by src/lib/__tests__/windows-acl.test.ts.
+  // Mode bits: on Windows the ACL is covered by src/cli/commands/__tests__/mcp-registry-windows.test.ts.
   it.skipIf(process.platform === 'win32')('warns with the file name before a sensitive value goes into a Codex config other users can read', async () => {
     mkdirSync(join(root, '.codex'), { recursive: true });
     const codex = join(root, '.codex', 'config.toml');

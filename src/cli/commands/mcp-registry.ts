@@ -8,6 +8,7 @@
 import { execFile } from 'node:child_process';
 import { existsSync, statSync } from 'node:fs';
 import { createInterface } from 'node:readline';
+import { dirname } from 'node:path';
 import { promisify } from 'node:util';
 import { Command, Option } from 'commander';
 import chalk from 'chalk';
@@ -29,6 +30,7 @@ import {
   findUnifiedMcpEntryLocations,
   getClaudeMcpConfigPath,
   getCodexConfigPath,
+  getUnifiedMcpRegistryPath,
 } from '../../installer/mcp-registry.js';
 import { integerOption } from '../utils/integer-option.js';
 
@@ -199,20 +201,32 @@ function hasSecretValue(value: InputValue | undefined): boolean {
  */
 function readableByOthers(paths: readonly string[]): { path: string; unreadable?: string }[] {
   return paths.flatMap((path) => {
-    if (!existsSync(path)) return [];
     if (process.platform === 'win32') {
+      const checked = nearestExistingPath(path);
+      if (!checked) return [];
       try {
-        return windowsReadableByOthers(path) ? [{ path }] : [];
+        return windowsReadableByOthers(checked) ? [{ path }] : [];
       } catch (error) {
         return [{ path, unreadable: error instanceof Error ? error.message : String(error) }];
       }
     }
     try {
-      return (statSync(path).mode & 0o044) !== 0 ? [{ path }] : [];
+      return existsSync(path) && (statSync(path).mode & 0o044) !== 0 ? [{ path }] : [];
     } catch {
       return [];
     }
   });
+}
+
+/** The path itself when it exists, else the nearest existing folder above it: a new file takes the ACL of its folder. Undefined when there is none. */
+function nearestExistingPath(path: string): string | undefined {
+  let current = path;
+  while (!existsSync(current)) {
+    const parent = dirname(current);
+    if (parent === current) return undefined;
+    current = parent;
+  }
+  return current;
 }
 
 /**
@@ -347,7 +361,11 @@ export async function runMcpAdd(qualifiedName: string, options: McpAddOptions, i
       const restrict = process.platform === 'win32'
         ? 'its ACL is kept; remove the other accounts from it to restrict it.'
         : 'its mode is kept. Run chmod 600 on it to restrict it.';
-      for (const access of readableByOthers([getClaudeMcpConfigPath(), getCodexConfigPath()])) {
+      // On Windows the OMC registry gets the same value, so it is checked too; its POSIX mode is always 0600.
+      const sensitivePaths = process.platform === 'win32'
+        ? [getUnifiedMcpRegistryPath(), getClaudeMcpConfigPath(), getCodexConfigPath()]
+        : [getClaudeMcpConfigPath(), getCodexConfigPath()];
+      for (const access of readableByOthers(sensitivePaths)) {
         console.log(chalk.yellow(access.unreadable
           ? `Warning: sensitive input ${inputs} will be written to ${access.path}, and its permissions cannot be read (${access.unreadable}), so it is not known whether other local users can read it.`
           : `Warning: sensitive input ${inputs} will be written to ${access.path}, which other local users can read; ${restrict}`));
