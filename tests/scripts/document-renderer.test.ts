@@ -264,7 +264,7 @@ function runLocator({
     cpSync(join(PLUGIN_ROOT, 'scripts', 'lib'), join(pkgRoot, 'scripts', 'lib'), { recursive: true });
   }
   const text = locatorBlock()
-    .split('<format>').join(format)
+    .split("'<format>'").join(shellQuote(format))
     .split(" --available-skill '<name>'").join('')
     .split(" --renderer '<name>'").join('')
     .split(" --template '<template>'").join(templatePath === undefined ? '' : ` --template ${shellQuote(templatePath)}`)
@@ -324,6 +324,18 @@ describe('doc-delivery SKILL.md: step 4 runs the script command', () => {
   it('the locator quotes the skill name and the Markdown path as single-quoted words after --', () => {
     expect(SKILL_MD).toContain("-- '<file.md>'");
     expect(SKILL_MD).toContain("--available-skill '<name>'");
+  });
+
+  it('the format is a single-quoted word in the block and in the manual command, and the quoting rule names it', () => {
+    expect(SKILL_MD).toContain("--format '<format>'");
+    expect(SKILL_MD).toContain("--to '<format>'");
+    expect(SKILL_MD).not.toMatch(/--(?:format|to) <format>/);
+    expect(SKILL_MD).toContain('(`<name>`, `<template>`, `<format>`, `<file.md>`, `<file>`;');
+  });
+
+  it('the manual command writes a name that starts with - as ./<name>', () => {
+    const step4 = SKILL_MD.split('\n').find((line) => line.startsWith('4. '));
+    expect(step4).toContain('write a name that starts with `-` as `./<name>` in `<file.md>` and `<file>`');
   });
 });
 
