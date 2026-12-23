@@ -90,8 +90,6 @@ import { sessionCompareCommand } from './commands/session-compare.js';
 import { sessionExportCommand } from './commands/session-export.js';
 import { runAutoMemoryCommand } from './commands/memory-auto.js';
 import { jqCommand, JQ_USAGE } from './commands/jq.js';
-import { captureTerminalCommand } from './commands/capture-terminal.js';
-import { sessionImportCommand } from './commands/session-import.js';
 import { qualityGatesListCommand } from './commands/quality-gates.js';
 import { teamCommand } from './commands/team.js';
 import { ralphthonCommand } from './commands/ralphthon.js';
@@ -341,17 +339,6 @@ docsCmd
     process.exit(docsExportCommand(file, options));
   });
 
-/**
- * Aside command - Run the external Aside CLI (explicit opt-in; OMC never installs it)
- */
-program
-  .command('aside [args...]')
-  .description('Run the external Aside CLI (exec, prompt, account, mcp, repl)')
-  .helpOption(false)
-  .allowUnknownOption()
-  .action(async (args: string[]) => {
-    process.exitCode = await asideCommand(args || []);
-  });
 /**
  * Sparkshell command - Run one command and print a short model summary of its output (needs OMC_SPARKSHELL=1)
  */
