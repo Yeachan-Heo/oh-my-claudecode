@@ -138,8 +138,7 @@ function verifyPath(raw, base, options = {}) {
 
 // The refusal of a path that an answer may write: the name rules of verifyPath, for a path that may not exist yet (so there
 // is no realpath). rel is the slash-separated path relative to the worktree; the caller refuses symbolic links and paths
-// outside it. Trailing dots and spaces are dropped on every platform, so a write of `.git./x` is refused on Linux too.
-// Returns the refusal reason, or null when the path may be written.
+// outside it. Returns the refusal reason, or null when the path may be written.
 function writeRefusal(raw, rel, env = process.env) {
   if (credentialPatterns(env).some((re) => caseless(re).test(raw))) return CREDENTIAL_REFUSAL;
   return locationRefusal(rel);
@@ -486,7 +485,7 @@ function buildInput({ env, question, planSection, context, token }) {
   let totalBytes = 0;
   let embeddedCount = 0;
   for (const { raw, real } of named) {
-    const rel = baseReal ? relative(baseReal, real).split(sep).join('/') : real;
+    const rel = baseReal ? slashed(relative(baseReal, real), nodePath) : real;
     let st = null;
     try { st = statSync(real); } catch { st = null; }
     if (!st || !st.isFile()) return { refused: true, status: ADVISOR_STATUSES.REFUSED_PATH, message: `path ${raw} refused (not a regular file)` };

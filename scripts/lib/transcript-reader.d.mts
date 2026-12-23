@@ -8,9 +8,9 @@ export interface TranscriptEntry {
   tool: string | null;
   toolUseId: string | null;
   target: string | null;
+  input: Record<string, unknown> | null;
   /** The input field `target` comes from; null unless the entry is a tool_use with a target. */
   targetKey: string | null;
-  isError: boolean | null;
   /** The is_error flag: set on tool_result entries, null on the others. */
   isError: boolean | null;
   text: string | null;

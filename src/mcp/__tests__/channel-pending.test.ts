@@ -1,16 +1,26 @@
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import type { Notification } from '@modelcontextprotocol/sdk/types.js';
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { EventEmitter } from 'node:events';
+import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest';
+import { PendingChannelStore } from '../channel-pending.js';
 import { createChannelServer } from '../channel-server.js';
-import { planChannelSources, sourceInstructions, startChannelSources } from '../channel-runtime.js';
+import {
+  planChannelSources,
+  runChannelSources,
+  sourceInstructions,
+  startChannelSources,
+} from '../channel-runtime.js';
 import { registerChannelSource } from '../channel-sources.js';
 
 // The factory emits one event only in the session where emitOnStart is set. Later sessions replay it from the pending file.
 let emitOnStart = false;
+// Set by the wiring source: how often it started and whether its signal was aborted.
+let wiringStarts = 0;
+let wiringEnded = false;
 
 beforeAll(() => {
   registerChannelSource(
@@ -20,6 +30,47 @@ beforeAll(() => {
     },
     { durable: true, singleton: true, trusted: true },
   );
+  registerChannelSource(
+    'wiring-fake',
+    (ctx) =>
+      new Promise<void>((resolve) => {
+        wiringStarts += 1;
+        void ctx.emit({ content: 'wired' });
+        ctx.signal.addEventListener(
+          'abort',
+          () => {
+            wiringEnded = true;
+            resolve();
+          },
+          { once: true },
+        );
+      }),
+    { trusted: true },
+  );
+  // Emits the same event id twice: the second emit must not send it again while the first one is pending.
+  registerChannelSource(
+    'durable-repeat',
+    async (ctx) => {
+      await ctx.emit({ content: 'deploy finished', eventId: 'e1' });
+      await ctx.emit({ content: 'deploy finished', eventId: 'e1' });
+    },
+    { durable: true, singleton: true, trusted: true },
+  );
+});
+
+describe('PendingChannelStore', () => {
+  it('keeps one pending entry per event id: a repeated append is refused and nothing is redelivered twice', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'omc-pending-dedupe-'));
+    try {
+      const store = new PendingChannelStore(dir);
+      const event = { eventId: 'durable-fake:e1', content: 'deploy finished', meta: { kind: 'note' } };
+      expect(store.append(event)).toBe(true);
+      expect(store.append(event)).toBe(false);
+      expect(store.takeForRedelivery().map((row) => row.eventId)).toEqual(['durable-fake:e1']);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });
 
 async function waitFor(predicate: () => boolean, timeoutMs = 3000): Promise<void> {
@@ -104,5 +155,72 @@ describe('durable channel source', () => {
     expect(readFileSync(join(pendingDir, 'pending.jsonl'), 'utf8')).toBe('');
     expect(readFileSync(join(pendingDir, 'dead.jsonl'), 'utf8')).toContain('"eventId":"durable-fake:e1"');
     await last.runtime.close();
+  });
+
+  it('sends an event once when its source emits the same id again while the event is pending', async () => {
+    const plan = planChannelSources(['durable-repeat'], { omcRoot });
+    const server = createChannelServer(sourceInstructions(plan));
+    const client = new Client({ name: 'channel-test', version: '1.0.0' });
+    const received: Notification[] = [];
+    client.fallbackNotificationHandler = async (notification) => {
+      received.push(notification);
+    };
+    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+    await server.connect(serverTransport);
+    await client.connect(clientTransport);
+    const runtime = startChannelSources(server, plan, { allowedSenders: new Set() });
+
+    await waitFor(() => received.length === 1);
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    expect(received).toHaveLength(1);
+    expect(metaOf(received[0])).toEqual({ event_id: 'durable-repeat:e1' });
+    await runtime.close();
+  });
+});
+
+describe('runChannelSources', () => {
+  it('starts the sources when the client initializes, delivers their events, and ends them when the process stops', async () => {
+    const omcRoot = mkdtempSync(join(tmpdir(), 'omc-channel-wiring-'));
+    const processRef = Object.assign(new EventEmitter(), { stdin: new EventEmitter() });
+    try {
+      const plan = planChannelSources(['wiring-fake'], { omcRoot });
+      const client = new Client({ name: 'channel-test', version: '1.0.0' });
+      const received: Notification[] = [];
+      client.fallbackNotificationHandler = async (notification) => {
+        received.push(notification);
+      };
+      const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+      const stopped = runChannelSources({ plan, transport: serverTransport, allowedSenders: new Set(), processRef });
+
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      expect(wiringStarts).toBe(0);
+      await client.connect(clientTransport);
+      await waitFor(() => received.length === 1);
+      expect(metaOf(received[0])).toEqual({});
+
+      processRef.stdin.emit('end');
+      await expect(stopped).resolves.toBe('stdin end');
+      expect(wiringEnded).toBe(true);
+    } finally {
+      rmSync(omcRoot, { recursive: true, force: true });
+    }
+  });
+
+  it('releases the leases of its plan when the process stops before the client sends initialized', async () => {
+    const omcRoot = mkdtempSync(join(tmpdir(), 'omc-channel-uninitialized-'));
+    const processRef = Object.assign(new EventEmitter(), { stdin: new EventEmitter() });
+    const lease = join(omcRoot, 'state', 'channel', 'durable-fake.lease');
+    try {
+      const plan = planChannelSources(['durable-fake'], { omcRoot });
+      expect(existsSync(lease)).toBe(true);
+      const [, serverTransport] = InMemoryTransport.createLinkedPair();
+      const stopped = runChannelSources({ plan, transport: serverTransport, allowedSenders: new Set(), processRef });
+
+      processRef.stdin.emit('end');
+      await expect(stopped).resolves.toBe('stdin end');
+      expect(existsSync(lease)).toBe(false);
+    } finally {
+      rmSync(omcRoot, { recursive: true, force: true });
+    }
   });
 });

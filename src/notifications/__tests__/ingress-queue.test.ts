@@ -50,6 +50,18 @@ describe("ingress queue", () => {
     queue.close();
   });
 
+  it("marks a row dead at once when its reply may have reached the pane", async () => {
+    const queue = openIngressQueue(":memory:");
+    const id = queue.enqueue("slack", { paneId: "%1", text: "maybe" }, 0);
+    const deliver = vi.fn(async () => "dead" as const);
+
+    await expect(drainIngress(queue, deliver, () => 0)).resolves.toEqual({ delivered: 0, failed: 1 });
+    await expect(drainIngress(queue, deliver, () => 1_000_000)).resolves.toEqual({ delivered: 0, failed: 0 });
+    expect(deliver).toHaveBeenCalledTimes(1);
+    expect(queue.listDead()).toMatchObject([{ id, state: "dead", lastError: "not injected, not retried" }]);
+    queue.close();
+  });
+
   it("resubmits a dead row once and delivers it with one injection", async () => {
     const queue = openIngressQueue(":memory:");
     const id = queue.enqueue("telegram", { paneId: "%3", text: "again" }, 0);
@@ -58,7 +70,7 @@ describe("ingress queue", () => {
     expect(queue.resubmit(id, 500)).toBe(true);
     expect(queue.resubmit(id, 500)).toBe(false);
 
-    const deliver = vi.fn(async () => true);
+    const deliver = vi.fn(async () => "delivered" as const);
     const result = await drainIngress(queue, deliver, () => 500);
 
     expect(result).toEqual({ delivered: 1, failed: 0 });
@@ -72,7 +84,9 @@ describe("ingress queue", () => {
     queue.enqueue("telegram", { text: "a" }, 0);
     queue.enqueue("telegram", { text: "b" }, 0);
 
-    const deliver = vi.fn(async (row: { payload: unknown }) => (row.payload as { text: string }).text === "a");
+    const deliver = vi.fn(async (row: { payload: unknown }) =>
+      (row.payload as { text: string }).text === "a" ? ("delivered" as const) : ("retry" as const),
+    );
     const result = await drainIngress(queue, deliver, () => 0);
 
     expect(result).toEqual({ delivered: 1, failed: 1 });
@@ -96,7 +110,7 @@ describe("ingress queue on disk", () => {
     const file = join(dir, "ingress.sqlite");
     const queue = openIngressQueue(file);
     const id = queue.enqueue("telegram", { paneId: "%3", text: "secret reply" }, 0);
-    await drainIngress(queue, async () => true, () => 0);
+    await drainIngress(queue, async () => "delivered" as const, () => 0);
     queue.close();
 
     const raw = new Database(file);
@@ -117,7 +131,7 @@ describe("ingress queue on disk", () => {
       .run(new Date(0).toISOString());
     raw.close();
 
-    await expect(drainIngress(queue, async () => true, () => 0)).resolves.toEqual({ delivered: 1, failed: 0 });
+    await expect(drainIngress(queue, async () => "delivered" as const, () => 0)).resolves.toEqual({ delivered: 1, failed: 0 });
     expect(queue.listDead()).toMatchObject([{ platform: "telegram", state: "dead", lastError: "unreadable payload" }]);
     queue.close();
   });

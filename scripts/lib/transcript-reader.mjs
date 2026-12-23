@@ -14,12 +14,13 @@
 // 'tool_result', 'image', 'compaction'.
 // `target` of a tool_use entry is the first target field of its input, and `targetKey` names that field (file_path, path,
 // notebook_path, command, pattern, url or description); both are null for other entries.
+// `input` is the input object of a tool call; it is null on other kinds.
 // `usage` is set on the first entry of a record only, so a sum over entries counts a record once.
 // `line` numbers the records of one file from 1 (lines that are not JSON objects are not numbered), so the entries
 // of one record share it. `agent` is the subagent file name (agent-<id>) for entries read from a subagent transcript.
 //
 // readTranscript also returns `lastAssistantText` (the last assistant text of the main session) and `filesTouched`
-// (the unique paths of Write and Edit calls, in order of first use).
+// (the unique paths of Write, Edit and NotebookEdit calls that did not fail, in order of first use).
 //
 // Format probe: `node scripts/lib/transcript-reader.mjs --stats <file>` prints the counts of usage rows, repeated
 // message ids, sidechain rows and compaction rows as JSON.
@@ -52,8 +53,6 @@ function targetOf(input) {
   return null;
 }
 
-// Tools whose target is a file the session changed.
-const WRITE_TOOLS = new Set(['Write', 'Edit']);
 // Background task notifications arrive as user-role text without isMeta; they are evidence, not user requests. The envelope
 // is a notification by itself, or it sits in a system notice (under a system header, possibly after a long preface, or in a
 // row with promptSource system). A typed prompt that holds an envelope is not a notification unless it is a bare envelope.
@@ -68,6 +67,8 @@ function isTaskNotification(record, text) {
   if (!TASK_NOTIFICATION_ENVELOPE.test(trimmed)) return false;
   return record.promptSource === 'system' || (record.promptSource !== 'typed' && SYSTEM_NOTIFICATION_HEADER.test(trimmed));
 }
+// Tools whose target is a file the session changed.
+const WRITE_TOOLS = new Set(['Write', 'Edit', 'NotebookEdit']);
 
 // Text of a tool result: a plain string, or the text blocks of a content array.
 function resultText(content) {
@@ -128,11 +129,12 @@ function lastAssistantTextOf(entries) {
   return null;
 }
 
-// Unique paths of the Write and Edit calls, in order of first use.
+// Unique paths of the Write, Edit and NotebookEdit calls that did not fail, in order of first use.
 function filesTouchedOf(entries) {
+  const failed = new Set(entries.filter((entry) => entry.kind === 'tool_result' && entry.isError).map((entry) => entry.toolUseId));
   const paths = new Set();
   for (const entry of entries) {
-    if (entry.kind === 'tool_use' && WRITE_TOOLS.has(entry.tool) && entry.target) paths.add(entry.target);
+    if (entry.kind === 'tool_use' && WRITE_TOOLS.has(entry.tool) && entry.target && !failed.has(entry.toolUseId)) paths.add(entry.target);
   }
   return [...paths];
 }
