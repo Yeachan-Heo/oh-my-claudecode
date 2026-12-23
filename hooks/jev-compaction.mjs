@@ -1049,9 +1049,7 @@ export async function readConfig($) {
     // A leading ~ matches both as written (in a command) and expanded to the home directory.
     .flatMap((p) => (homeForPrivatePaths && /^~(?=$|[\\/])/.test(p) ? [p, slash(homeForPrivatePaths) + p.slice(1)] : [p]))
     // Runs of slashes and backslashes as one slash, as in namesSecretPath.
-    .map((p) => p.replace(/[\\/]+/g, '/').replace(/\/$/, '').toLowerCase())
-    // A drive letter also in its Git Bash and WSL spellings (driveForms, shared with the path mask).
-    .flatMap((p) => driveForms(p));
+    .map((p) => p.replace(/[\\/]+/g, '/').replace(/\/$/, '').toLowerCase());
   const endpoint = env.OMC_JEV_ENDPOINT || DEFAULT_ENDPOINT;
   // The model the requests ask for: surrounding whitespace trimmed, empty or absent = the default alias.
   const model = String(env.OMC_JEV_MODEL ?? '').trim() || JEV_MODEL;
@@ -1723,30 +1721,32 @@ const PATH_ESCAPE = /(?<!\\)\\+u([0-9a-fA-F]{4})|%(?:[0-7][0-9a-fA-F]|(?:[cC][2-
 const PATH_DECODE_MAX = 4194304;
 const pathEscape = (all, code) => (code !== undefined ? String.fromCharCode(parseInt(code, 16)) : decodeURIComponent(all));
 
-// A form with a drive letter names its place as a whole name at its right end: no name character after it, so "/c/srcutil.c"
-// does not name "/c/src". "C:" (c:/x) has no left boundary. The Git Bash form (/c/x) names it only after a separator, after a JSON escape
-// letter or at the start, not after a name character, "." or "~": "bindings/c/src/foo.c", "./c/src" and "~/c/src" are not C drive.
-// The text is read with every run of slashes and backslashes as one slash, so "\nC:\x" reads "/nC:/x" and "\n/c/x" reads "/n/c/x".
-// A WSL form (/mnt/c/x) has no left boundary: a UNC path has a distribution name before it. Forms without a drive letter keep the plain match.
-const SLASH_DRIVE_FORM = /^\/[a-z](?:\/|$)/;
-const WHOLE_DRIVE_FORM = /^(?:[a-z]:|\/[a-z](?:\/|$)|\/mnt\/[a-z](?:\/|$))/;
+// A listed path as the user wrote it is compared as it always was: a plain match. The drive forms the code derives from its drive
+// letter (driveForms: "/c/x" and "/mnt/c/x" of "C:\x", "c:/x" of "/c/x") name their place as a whole name: no name character
+// after it, so "/c/srcutil.c" does not name "/c/src". "c:" and "/c/" have a left boundary too: nothing, or a character that is
+// not a name, "." or "~", or a JSON escape letter (n, t, r) behind a separator ("x\n/c/x" reads "x/n/c/x"). A WSL form (/mnt/c/x)
+// has none: a UNC path has a distribution name before it. The text is read with every run of slashes and backslashes as one slash.
+const DRIVE_FORM_LEFT = /^(?:[a-z]:|\/[a-z](?:\/|$))/;
 const NAME_CHAR = /[\p{L}\p{N}_-]/u;
 const NAME_OR_DOT = /[\p{L}\p{N}_.~-]/u;
 const isNameChar = (c) => c !== undefined && NAME_CHAR.test(c);
 const isNameOrDot = (c) => c !== undefined && NAME_OR_DOT.test(c);
-// Whether the Git Bash form at i starts a name: nothing, or a character that is not a name or "." or "~"; or a JSON escape letter
+// Whether the drive form at i starts a name: nothing, or a character that is not a name or "." or "~"; or a JSON escape letter
 // (n, t, r) behind a separator, whatever stands before the separator ("x\n/c/x" reads "x/n/c/x").
-const slashDriveStarts = (v, i) => !isNameOrDot(v[i - 1]) || (/[ntr]/.test(v[i - 1]) && v[i - 2] === '/');
-function namesForm(v, p) {
-  if (!WHOLE_DRIVE_FORM.test(p)) return v.includes(p);
-  const slashDrive = SLASH_DRIVE_FORM.test(p);
-  for (let i = v.indexOf(p); i >= 0; i = v.indexOf(p, i + 1)) {
-    const end = i + p.length;
-    const leftOk = !slashDrive || slashDriveStarts(v, i);
+const driveFormStarts = (v, i) => !isNameOrDot(v[i - 1]) || (/[ntr]/.test(v[i - 1]) && v[i - 2] === '/');
+// Whether the derived drive form q is named in v as a whole name.
+function namedDriveForm(v, q) {
+  const left = DRIVE_FORM_LEFT.test(q);
+  for (let i = v.indexOf(q); i >= 0; i = v.indexOf(q, i + 1)) {
+    const end = i + q.length;
     const rightOk = !isNameChar(v[end]) && !(v[end] === '.' && isNameChar(v[end + 1]));
-    if (leftOk && rightOk) return true;
+    if ((!left || driveFormStarts(v, i)) && rightOk) return true;
   }
   return false;
+}
+function namesForm(v, p) {
+  if (v.includes(p)) return true;
+  return driveForms(p).slice(1).some((q) => namedDriveForm(v, q));
 }
 
 function namesPrivatePath(value, privatePaths) {
@@ -1790,7 +1790,7 @@ export function sentInputJson(input, privatePaths, keep) {
 function anySecretPath(input, privatePaths) {
   let seen = 0;
   const parts = [];
-  const edge = JOIN_EDGE_CHARS + Math.max(0, ...privatePaths.map((p) => p.length));
+  const edge = JOIN_EDGE_CHARS + Math.max(0, ...privatePaths.flatMap((p) => driveForms(p)).map((p) => p.length));
   // A key is a first part only (a directory as a key); as a second part a field name would make `.ssh/<field>`.
   const named = (text, key) => {
     if (namesSecretPath(text, privatePaths)) return true;

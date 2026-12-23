@@ -4,26 +4,30 @@
  * what is under it becomes PRIVATE_PATH_MARKER; without a usable entry nothing changes.
  *
  * A path is read in any letter case, a run of slashes and backslashes of any length is one separator, and a leading
- * ~/ also stands for the home directory. A path with a drive letter is also read in its Git Bash form (/c/...) and its
- * WSL form (/mnt/c/...). A separator may also be percent-encoded (%2F, %5C, encoded once, twice or three times) or written
- * as a JSON or JavaScript escape (a \u or \x escape of / or \, after up to eight backslashes). A listed path counts only
- * up to the end of a name (not as the start of a longer one, nor before a dot and more of the name).
+ * ~/ also stands for the home directory. A separator may also be percent-encoded (%2F, %5C, encoded once, twice or three
+ * times) or written as a JSON or JavaScript escape (a \u or \x escape of / or \, after up to eight backslashes). A listed
+ * path counts only up to the end of a name (not as the start of a longer one, nor before a dot and more of the name).
  *
- * What stands before a listed path is checked for a drive form only. "C:" has no left boundary. The Git Bash form
- * ("/c/...") counts after a separator, after a JSON escape letter (\n, \t, \r) or at the start, but not after a name
- * character, "." or "~": "bindings/c/src", "./c/src" and "~/c/src" are not C drive. Any other entry counts after a
- * separator too ("./name/a"). An entry shorter than three characters without its trailing separators ("/", "C:", "~/")
- * is skipped by the mask: it would hide too much. A bare drive ("C:", "/c", "/mnt/c") still counts as an entry for the
- * context-pruning excerpt (pruningExcerpt). The first 200 entries are read.
+ * An entry is compared as the user wrote it: what stands before it is not checked, as before the drive forms. The drive
+ * forms the mask derives from a drive letter count with a left boundary: a Windows entry gives its Git Bash form (/c/...)
+ * and its WSL form (/mnt/c/...), a Git Bash entry gives "c:/..." and its WSL form. "c:" and "/c/" count after no name
+ * character, "." or "~" (after a JSON escape letter \n, \t, \r they count too); "/mnt/c/" counts after anything but a
+ * separator. So an entry "/c/src" hides "bindings/c/src" as before, while a Windows entry "C:\src" does not hide it.
+ * An entry shorter than three characters without its trailing separators ("/", "C:", "~/") is skipped by the mask: it
+ * would hide too much. A bare drive ("C:", "/c", "/mnt/c") still counts as an entry for the context-pruning excerpt
+ * (pruningExcerpt). The first 200 entries are read.
  *
  * Only the name of a path is hidden by the mask, not what was read from a file under it. pruningExcerpt sends the
- * text of a tool result only for a Read of an explicit file path that lies outside the list (after ~, .. and the
- * directory of the call are resolved); while any entry is set it sends nothing of any other tool.
+ * text of a tool result only for a Read of an explicit file path that lies outside the list: the path is read with ~,
+ * ".." and the directory of the call resolved, a drive-less rooted path on the drive of the call, and the file and each
+ * listed path with its links resolved (realpath; an error other than a missing path withholds). While any entry is set
+ * it sends nothing of any other tool.
  *
  * Not recognized by the mask: any other percent-encoded character, HTML entities, base64, environment variables ($HOME,
  * %USERPROFILE%), "." and ".." segments inside a path, and a path written relative to a directory above the listed one.
  */
 
+import { realpathSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { driveForms } from './jev-mask.mjs';
 import { holdsPartOfKey, withheldText } from './jev-key-check.mjs';
@@ -38,6 +42,12 @@ const MAX_ENTRIES = 200;
 const BARE_DRIVE = /^(?:[a-z]:|\/[a-z]|\/mnt\/[a-z])$/i;
 // A Windows drive or a rooted path: a path that does not need the directory of a call to be read.
 const ABSOLUTE_PATH = /^(?:[\\/]|[a-z]:)/i;
+// "C:x": a path relative to the current directory of drive C, which the hook does not know.
+const DRIVE_RELATIVE = /^[a-z]:(?![\\/])/i;
+// "/cygdrive/c/...": the Cygwin spelling of a drive.
+const CYGDRIVE = /^\/cygdrive\/([a-z])(?=\/|$)/i;
+// The errors of a path that names no file: nothing is there, so nothing can be read through it.
+const MISSING = new Set(['ENOENT', 'ENOTDIR']);
 
 // The home directories a leading ~ stands for; a system that cannot tell one adds none.
 const homeDirectories = (env) => {
@@ -56,40 +66,41 @@ const escapeRegExp = (text) => text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 // A path as the mask compares it: every separator a single "/", none at the end.
 const normalize = (path) => flatten(path).replace(/\/+/g, '/').replace(/\/$/, '');
 
-// The left boundary of the Git Bash form "/c/...", read on the flattened text: the start, a character that is not a name,
-// "." or "~" (a run of separators is one slash), or a JSON escape letter (\n, \t, \r) behind a separator. The escape is a
-// boundary whatever stands before it: the flattened text reads "x\n/c/x" as "x/n/c/x", so "/c/" follows the letter n.
+// The left boundary of a drive form the code derives from a letter, read on the flattened text: the start, a character that is
+// not a name, "." or "~" (a run of separators is one slash), or a JSON escape letter (\n, \t, \r) behind a separator. The escape is
+// a boundary whatever stands before it: the flattened text reads "x\n/c/x" as "x/n/c/x", so "/c/" follows the letter n.
 // A folder named n, t or r before "/c/" counts too; that is the price of reading the escape without the JSON text.
-const SLASH_DRIVE_BOUNDARY = '(?:(?<![\\p{L}\\p{N}_/.~-])|(?<=\\/[ntr]))';
+const DRIVE_FORM_BOUNDARY = '(?:(?<![\\p{L}\\p{N}_/.~-])|(?<=\\/[ntr]))';
 
 /**
  * A function that returns its text with the private paths of this environment replaced, or undefined when the
  * environment lists none. A marker that is already in the text stays as it is.
  *
  * `bareDrives` also counts a bare drive entry ("C:\", "/c", "/mnt/c") that the entry length rule would skip; the excerpt
- * of context-pruning reads the list with it, so a list that holds only a drive is not empty.
+ * of context-pruning reads the list with it, so a list that holds only a drive is not empty. `extra` adds entries that are
+ * not in the list (the real paths of its links, see pruningExcerpt).
  */
-export function privatePathMask(env, { bareDrives = false } = {}) {
-  const forms = String(env.OMC_JEV_COMPACT_PRIVATE_PATHS ?? '')
-    .split(',')
-    .slice(0, MAX_ENTRIES)
+export function privatePathMask(env, { bareDrives = false, extra = [] } = {}) {
+  const typed = [...String(env.OMC_JEV_COMPACT_PRIVATE_PATHS ?? '').split(',').slice(0, MAX_ENTRIES), ...extra]
     .map((entry) => normalize(entry.trim()))
     // Only an entry with a name after "~/" stands for a home directory: "~" and "~/" are short entries, skipped below.
     .flatMap((entry) => (entry.startsWith('~/') ? [entry, ...homeDirectories(env).map((home) => normalize(home + entry.slice(1)))] : [entry]))
     // An entry shorter than three characters ("/", "~/", "ab") is skipped; a bare drive is skipped too unless it is counted.
-    // Its other spellings are not added to a skipped entry.
-    .filter((entry) => entry.length >= 3 || (bareDrives && BARE_DRIVE.test(entry)))
-    .flatMap(driveForms);
+    .filter((entry) => entry.length >= 3 || (bareDrives && BARE_DRIVE.test(entry)));
+  // The drive forms the code derives from a letter of an entry: only these get the left boundary of DRIVE_FORM_BOUNDARY.
+  const derived = typed.flatMap((entry) => driveForms(entry).slice(1));
+  const forms = [...new Set([...typed, ...derived])];
   if (forms.length === 0) return undefined;
-  const sources = [...new Set(forms)].map((form) => {
+  const written = new Set(typed);
+  const sources = forms.map((form) => {
     const body = form.split('/').map(escapeRegExp).join('/+');
     // "/..." starts at the first separator of a run only, so the scan of a long run is linear; any other entry may
     // follow one ("./name", "file:///C:/...").
-    // "C:" names its place without a left boundary. "/c/..." names it as a whole name after a separator (SLASH_DRIVE_BOUNDARY).
-    // A WSL form ("/mnt/x") has no left boundary: a UNC path has a distribution name before it.
-    if (/^[a-z]:/i.test(form)) return body;
-    if (/^\/[a-z](?:\/|$)/i.test(form)) return `${SLASH_DRIVE_BOUNDARY}${body}`;
-    return form.startsWith('/') ? `(?<!/)${body}` : body;
+    if (written.has(form)) return form.startsWith('/') ? `(?<!/)${body}` : body;
+    // A drive form derived from a letter: "c:" and "/c/" name their place as a whole name (DRIVE_FORM_BOUNDARY); a WSL form
+    // ("/mnt/c") has no left boundary but a separator: a UNC path has a distribution name before it.
+    if (/^[a-z]:/i.test(form) || /^\/[a-z](?:\/|$)/i.test(form)) return `${DRIVE_FORM_BOUNDARY}${body}`;
+    return `(?<!/)${body}`;
   });
   // The path, what is under it to the end of the token, and never a part of a longer name.
   const listed = new RegExp(
@@ -130,19 +141,28 @@ function expandHome(path, env) {
 }
 
 // The spellings a Read of `file` may open, read absolute: the path as written and with "." and ".." resolved, for each
-// home a leading ~ may stand for. A relative path is read from the directory of the call. Undefined when the path cannot
-// be read exactly: an environment variable, an encoded character or a URL scheme in it, a "~name", or a relative path
-// without a directory that is absolute.
+// home a leading ~ may stand for. A relative path is read from the directory of the call, a rooted one (\Users\u) on the
+// drive of that directory. Undefined when the path cannot be read exactly: an environment variable, an encoded character
+// or a URL scheme in it, a "~name", a relative path without a directory that is absolute, or "C:x" (a drive-relative path).
 function readPaths(file, cwd, env) {
   if (/[$%]|:\/\//.test(file)) return undefined;
-  const files = expandHome(file, env);
+  const cygdrive = CYGDRIVE.exec(file);
+  const files = expandHome(cygdrive ? `${cygdrive[1]}:${file.slice(cygdrive[0].length)}` : file, env);
   if (!files) return undefined;
   const dirs = typeof cwd === 'string' ? expandHome(cwd, env) : undefined;
   if (dirs && !dirs.every((dir) => ABSOLUTE_PATH.test(dir))) return undefined;
   const out = [];
   for (const path of files) {
+    if (DRIVE_RELATIVE.test(path)) return undefined;
     if (ABSOLUTE_PATH.test(path)) {
       out.push(path, dotSegments(path));
+      // A rooted path without a drive ("\Users\u") also names the drive of the directory of the call.
+      if (/^[\\/](?![\\/])/.test(path) && dirs) {
+        for (const dir of dirs) {
+          const drive = /^[a-z]:/i.exec(dir)?.[0];
+          if (drive) out.push(drive + path, dotSegments(drive + path));
+        }
+      }
     } else {
       if (!dirs) return undefined;
       for (const dir of dirs) {
@@ -154,21 +174,59 @@ function readPaths(file, cwd, env) {
   return out;
 }
 
+// The real path of `path` (its links resolved); null when nothing is there, undefined on any other read error.
+function realPathOf(path) {
+  try { return realpathSync.native(path); } catch (error) { return MISSING.has(error?.code) ? null : undefined; }
+}
+
+// The real paths of the spellings of a file that exist; undefined on a read error.
+function fileRealPaths(paths) {
+  const out = [];
+  for (const path of paths) {
+    const real = realPathOf(path);
+    if (real === undefined) return undefined;
+    if (real !== null) out.push(real);
+  }
+  return out;
+}
+
+// The real paths of the listed paths that exist (a link is the path it points at); undefined on a read error. A bare drive is
+// not resolved: "C:" is the current directory of that drive.
+function listedRealPaths(env) {
+  const out = [];
+  for (const entry of String(env.OMC_JEV_COMPACT_PRIVATE_PATHS ?? '').split(',').slice(0, MAX_ENTRIES).map((e) => e.trim())) {
+    const spellings = entry.startsWith('~') ? expandHome(entry, env) ?? [] : [entry];
+    for (const path of spellings) {
+      const short = normalize(path);
+      if (short.length < 3 || BARE_DRIVE.test(short) || !ABSOLUTE_PATH.test(path)) continue;
+      const real = realPathOf(path);
+      if (real === undefined) return undefined;
+      if (real !== null) out.push(real);
+    }
+  }
+  return out;
+}
+
 /**
  * The excerpt that context-pruning sends for a tool result of `call` ({ tool, input, cwd }): the text with the private
  * paths hidden, or nothing. While an entry is set (a bare drive counts) nothing is sent but the result of a Read whose
- * explicit file_path, read with ~ and ".." resolved against the directory of the call, lies outside every listed path.
- * A Read of a path that is listed, relative while the directory of the call is unknown, or written with an environment
- * variable, an encoded character or a URL scheme is withheld, and so is every other tool (Bash, Grep, Glob, Task, Agent,
- * TaskOutput, MCP tools, ...): their input or output may name or hold a private file. With no entry the text comes back as it is.
+ * explicit file_path, read with ~ and ".." resolved against the directory of the call, lies outside every listed path,
+ * with its links resolved on both sides. A Read of a path that is listed, relative while the directory of the call is
+ * unknown, drive-relative, or written with an environment variable, an encoded character or a URL scheme is withheld, and
+ * so is every other tool (Bash, Grep, Glob, Task, Agent, TaskOutput, MCP tools, ...): their input or output may name or hold
+ * a private file. With no entry the text comes back as it is.
  */
 export function pruningExcerpt(text, call, env) {
-  const listing = privatePathMask(env, { bareDrives: true });
-  if (!listing) return text;
+  if (!privatePathMask(env, { bareDrives: true })) return text;
   if (String(call?.tool ?? '').toLowerCase() !== 'read') return '';
   const file = call?.input?.file_path;
-  const paths = typeof file === 'string' && file !== '' ? readPaths(file, call.cwd, env) : undefined;
-  if (!paths || paths.some((path) => listing(path) !== path)) return '';
+  const written = typeof file === 'string' && file !== '' ? readPaths(file, call.cwd, env) : undefined;
+  if (!written) return '';
+  const real = fileRealPaths(written);
+  const listed = listedRealPaths(env);
+  if (!real || !listed) return '';
+  const listing = privatePathMask(env, { bareDrives: true, extra: listed });
+  if ([...written, ...real].some((path) => listing(path) !== path)) return '';
   // The text of a file outside the list: its listed names hidden (a bare drive alone hides no text; see the mask).
   const hide = privatePathMask(env) ?? ((value) => value);
   return hide(text);

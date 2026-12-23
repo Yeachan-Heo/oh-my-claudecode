@@ -5,12 +5,12 @@
  */
 
 import { execFile } from 'node:child_process';
-import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { homedir, tmpdir } from 'node:os';
 import { join, parse } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { describe, expect, it } from 'vitest';
+import { afterAll, describe, expect, it } from 'vitest';
 
 import { omitSecretLines } from '../../hooks/jev-compaction.mjs';
 import { driveForms } from '../../scripts/lib/jev-mask.mjs';
@@ -43,6 +43,9 @@ describe('privatePathMask: a drive letter in the Windows, Git Bash and WSL spell
     expect(gitBash(text)).toBe(`open ${M}`);
   });
 
+  it('does not hide the Git Bash form of a Windows entry after a name character', () => {
+    expect(windows('cc -I/c/Users/u/Ledger/q3.csv')).toBe('cc -I/c/Users/u/Ledger/q3.csv');
+  });
   it('does not hide a longer name that starts the same way', () => {
     expect(windows('open /c/Users/u/Ledgers/q3.csv')).toBe('open /c/Users/u/Ledgers/q3.csv');
   });
@@ -147,24 +150,27 @@ describe('a drive letter in the spellings of a listed path', () => {
   });
   it('a Git Bash entry does not hide a longer name that only ends the same way', () => {
     const hideSrc = maskOf('/c/src');
-    expect(hideSrc('open bindings/c/src/foo.c')).toBe('open bindings/c/src/foo.c');
+    expect(hideSrc('open bindings/c/src/foo.c')).toBe(`open bindings${M}`);
     expect(hideSrc('open /c/srcutil.c')).toBe('open /c/srcutil.c');
     expect(hideSrc('open /c/src/a.c')).toBe(`open ${M}`);
   });
-  it('the compaction hook reads the same boundaries: a whole name of the drive only', () => {
-    const forms = ['/c/src'].flatMap(driveForms);
-    expect(omitSecretLines('bindings/c/src/foo.c', forms)).toBe('bindings/c/src/foo.c');
-    expect(omitSecretLines('/c/srcutil.c', forms)).toBe('/c/srcutil.c');
-    expect(omitSecretLines('/c/src/a.c', forms)).toBe(SECRET_LINE);
-    expect(omitSecretLines('/mnt/c/src/a.c', forms)).toBe(SECRET_LINE);
+  it('the compaction hook reads the drive forms derived from a Windows entry as a whole name; an entry as written as before', () => {
+    const derived = ['c:/src'];
+    expect(omitSecretLines('bindings/c/src/foo.c', derived)).toBe('bindings/c/src/foo.c');
+    expect(omitSecretLines('/c/srcutil.c', derived)).toBe('/c/srcutil.c');
+    expect(omitSecretLines('-I/c/src/a.c', derived)).toBe('-I/c/src/a.c');
+    expect(omitSecretLines('/c/src/a.c', derived)).toBe(SECRET_LINE);
+    expect(omitSecretLines('/mnt/c/src/a.c', derived)).toBe(SECRET_LINE);
+    expect(omitSecretLines('-I/c/src/a.c', ['/c/src'])).toBe(SECRET_LINE);
+    expect(omitSecretLines('bindings/c/src/foo.c', ['/c/src'])).toBe(SECRET_LINE);
   });
   it('the Git Bash form after a JSON escape letter keeps its place in the mask; a "." or "~" before it does not', () => {
     const hideSrc = maskOf('/c/src');
     expect(hideSrc('x\\n/c/src/a.c')).toBe(`x\\n${M}`);
     expect(hideSrc('x\\t/c/src/a.c')).toBe(`x\\t${M}`);
     expect(hideSrc('x\\r/c/src/a.c')).toBe(`x\\r${M}`);
-    expect(hideSrc('./c/src/a.c')).toBe('./c/src/a.c');
-    expect(hideSrc('~/c/src/a.c')).toBe('~/c/src/a.c');
+    expect(hideSrc('./c/src/a.c')).toBe(`.${M}`);
+    expect(hideSrc('~/c/src/a.c')).toBe(`~${M}`);
   });
   it('the compaction hook holds a bare drive entry in its three spellings, and a drive form after a JSON escape letter', () => {
     const forms = ['d:'].flatMap(driveForms);
@@ -174,7 +180,7 @@ describe('a drive letter in the spellings of a listed path', () => {
     expect(omitSecretLines('x\\nD:\\x', forms)).toBe(SECRET_LINE);
   });
   it('the compaction hook reads the Git Bash form after a JSON escape letter, and not after "." or "~"', () => {
-    const forms = ['/c/src'].flatMap(driveForms);
+    const forms = ['c:/src'];
     for (const escape of ['\\n', '\\t', '\\r']) expect(omitSecretLines(`x${escape}/c/src/a.c`, forms), escape).toBe(SECRET_LINE);
     expect(omitSecretLines('./c/src/a.c', forms)).toBe('./c/src/a.c');
     expect(omitSecretLines('~/c/src/a.c', forms)).toBe('~/c/src/a.c');
@@ -265,7 +271,10 @@ describe('post-tool-verifier: the excerpt context-pruning sends, read from the r
     expect(await sentExcerpts({ tool_name: 'Read', tool_input: { file_path: '../private/q3.csv' }, tool_response: 'Q3 total: 4711 EUR' }, ({ priv }) => priv)).toEqual(['']);
   }, 60_000);
   it('a Read of a path under ~ in the list: nothing is sent', async () => {
-    expect(await sentExcerpts({ tool_name: 'Read', tool_input: { file_path: '~/vault/q3.csv' }, tool_response: 'Q3 total: 4711 EUR' }, '~/vault')).toEqual(['']);
+    expect(await sentExcerpts({ tool_name: 'Read', tool_input: { file_path: '~/vault/q3.csv' }, tool_response: 'Q3 total: 4711 EUR' }, ({ home }) => join(home, 'vault'))).toEqual(['']);
+  }, 60_000);
+  it('a Read of a path that climbs out of ~ into the list: nothing is sent', async () => {
+    expect(await sentExcerpts({ tool_name: 'Read', tool_input: { file_path: '~/../private/q3.csv' }, tool_response: 'Q3 total: 4711 EUR' }, ({ priv }) => priv)).toEqual(['']);
   }, 60_000);
   it('a Read of a file outside the list: its first line is sent with the listed path hidden', async () => {
     expect(await sentExcerpts(({ priv }) => ({ tool_name: 'Read', tool_input: { file_path: '../readme.md' }, tool_response: `see ${priv}/q3.csv for totals` }), ({ priv }) => priv)).toEqual([`see ${M} for totals`]);
@@ -393,6 +402,31 @@ describe('privatePathMask: spellings of a listed path', () => {
       expect(omitSecretLines(text, ['kappa-box']), text).not.toBe(text);
       expect(hide(text), text).toContain(M);
     }
+  });
+});
+
+describe('pruningExcerpt: links and drive-relative paths', () => {
+  const root = mkdtempSync(join(tmpdir(), 'pruning-link-'));
+  const priv = join(root, 'private');
+  const cwd = join(root, 'project');
+  mkdirSync(priv);
+  mkdirSync(cwd);
+  writeFileSync(join(priv, 'q3.csv'), 'Q3 total: 4711 EUR\n');
+  symlinkSync(priv, join(cwd, 'link'));
+  afterAll(() => rmSync(root, { recursive: true, force: true }));
+  const text = 'Q3 total: 4711 EUR';
+  it('sends nothing of a Read through a link into a listed directory', () => {
+    expect(pruningExcerpt(text, { tool: 'Read', input: { file_path: join(cwd, 'link', 'q3.csv') }, cwd }, { OMC_JEV_COMPACT_PRIVATE_PATHS: priv })).toBe('');
+  });
+  it('sends nothing of a Read of a listed path that a link points at', () => {
+    expect(pruningExcerpt(text, { tool: 'Read', input: { file_path: join(priv, 'q3.csv') }, cwd }, { OMC_JEV_COMPACT_PRIVATE_PATHS: join(cwd, 'link') })).toBe('');
+  });
+  it.each([
+    ['\\Users\\u\\Ledger\\q3.csv', 'C:\\work'],
+    ['C:Ledger\\q3.csv', 'C:\\Users\\u'],
+    ['/cygdrive/c/Users/u/Ledger/q3.csv', '/work'],
+  ])('sends nothing of a Read of %s', (file_path, dir) => {
+    expect(pruningExcerpt(text, { tool: 'Read', input: { file_path }, cwd: dir }, { OMC_JEV_COMPACT_PRIVATE_PATHS: 'C:\\Users\\u\\Ledger' })).toBe('');
   });
 });
 

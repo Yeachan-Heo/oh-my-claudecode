@@ -10,7 +10,7 @@ export const PRIVATE_PATH_MARKER: string;
  */
 export function privatePathMask(
   env: Record<string, string | undefined>,
-  options?: { bareDrives?: boolean },
+  options?: { bareDrives?: boolean; extra?: string[] },
 ): ((text: string) => string) | undefined;
 
 /** The tool call a tool result belongs to, as pruningExcerpt reads it. */
