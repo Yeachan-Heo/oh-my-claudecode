@@ -799,6 +799,8 @@ function runGenericChild(targetPath, extraArgs, timeoutMs, manifestHook, options
       env: {
         ...process.env,
         OMC_SESSION_OWNER_PID: process.env.OMC_SESSION_OWNER_PID || String(process.ppid),
+        // Internal, not a user setting: the process that started this runner, for the SessionStart host reader (session-recover.mjs).
+        OMC_HOOK_RUNNER_PARENT_PID: String(process.ppid),
       },
       windowsHide: true,
       detached: true,

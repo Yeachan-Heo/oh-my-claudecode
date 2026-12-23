@@ -91,9 +91,10 @@ the user manager. A user unit may not inherit the shell PATH, so use absolute pa
 
 `omc recover list` also prints `unknown  host-unreadable` for a session whose recorded host could not be read this time: the
 process table read failed, the start time did not read, or (on Windows) SessionStart could not read the host when it wrote the
-record. On Windows the host is read with one PowerShell call that SessionStart bounds to 2 s, so the hook answers inside its 5 s
-budget; a read that times out is recorded as unreadable, never as a host of another process. Such a session is not listed as interrupted, and `resume` and
-`auto` never resume it. The JSON output lists only the interrupted sessions.
+record. On Windows SessionStart writes the record with the host unread and returns at once; a detached, hidden process that the hook starts
+reads the process table once and writes the host into the record of that start. Until it does, the session is unknown. A read that
+fails (no PowerShell, a policy block, the time limit) leaves the record unreadable, never a host of another process. Such a session is
+not listed as interrupted, and `resume` and `auto` never resume it. The JSON output lists only the interrupted sessions.
 
 ## Exit codes
 
@@ -107,8 +108,8 @@ budget; a read that times out is recorded as unreadable, never as a host of anot
 ## Limits
 
 - The host process is found by its command line, so a claude binary installed in another layout is not found, and its
-  sessions are never listed. On Windows the host is read with `Get-CimInstance Win32_Process` (PowerShell): the process,
-  its parent and its command line. It matches `claude.exe`, and `node.exe` or `bun.exe` running claude-code's `cli.js`.
+  sessions are never listed. On Windows the detached host reader reads the process table once with `Get-CimInstance Win32_Process`
+  (PowerShell), from the runner's parent (the claude process, passed down by run.cjs) or the hook's ancestors. It matches `claude.exe`, and `node.exe` or `bun.exe` running claude-code's `cli.js`.
   A Windows parent is accepted only when its start time reads and is not later than the child's, since a pid can be reused.
   Resume on Windows goes through tmux; whether psmux serves the same command is not verified on a live host.
 - The permission mode is recorded only when the SessionStart input carries it. Whether the host sends it there is not

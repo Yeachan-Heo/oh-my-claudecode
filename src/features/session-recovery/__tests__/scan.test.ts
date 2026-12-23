@@ -103,12 +103,21 @@ describe('scanSessions: unknown hosts', () => {
     });
   });
 
-  it('a record whose host could not be read when SessionStart wrote it is unknown, whatever the process table says', () => {
+  it('a record whose host could not be read when SessionStart wrote it is unknown, whatever the process table says, on the same boot', () => {
+    const f = fixture();
+    seed(f, { record: { hostPid: null, hostStart: null, hostUnreadable: true } });
+    expect(scanSessions({ globalRoot: f.globalRoot, bootTime: 1000, processInfo: GONE })).toMatchObject({
+      candidates: [],
+      unknown: [{ sessionId: 'abc' }],
+    });
+  });
+
+  it('a record whose host could not be read is interrupted after a restart, with reason boot-changed: the restart ended that host', () => {
     const f = fixture();
     seed(f, { record: { hostPid: null, hostStart: null, hostUnreadable: true } });
     expect(scanSessions({ globalRoot: f.globalRoot, bootTime: 5000, processInfo: GONE })).toMatchObject({
-      candidates: [],
-      unknown: [{ sessionId: 'abc' }],
+      candidates: [{ sessionId: 'abc', reason: 'boot-changed' }],
+      unknown: [],
     });
   });
 

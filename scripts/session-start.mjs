@@ -399,7 +399,7 @@ function resolveSessionPluginOccupancy(deadline) {
     ),
   );
   const occupancy = readOccupiedPluginRoots(configDir, { includePids: [ownerPid], probeTimeoutMs });
-  publishCacheOccupancy(process.env.CLAUDE_PLUGIN_ROOT, configDir, ownerPid, occupancy.identities.get(ownerPid) ?? null);
+  publishCacheOccupancy(process.env.CLAUDE_PLUGIN_ROOT, configDir, ownerPid, occupancy.identities.get(ownerPid) ?? null, probeTimeoutMs);
   return occupancy;
 }
 
@@ -1963,7 +1963,8 @@ ${cleanBlock(summary)}
 }
 
 async function main() {
-  const sessionStartDeadline = Date.now() + SESSION_START_HOOK_TIMEOUT_MS;
+  // The runner kills the hook at its inner budget (SESSION_START_INNER_MS), not at the hooks.json limit, so the deadline follows it.
+  const sessionStartDeadline = Date.now() + Math.max(0, SESSION_START_INNER_MS - performance.now());
   try {
     contextText = await loadContextText();
     const input = await readStdin();

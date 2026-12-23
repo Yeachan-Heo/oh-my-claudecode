@@ -1,5 +1,5 @@
-import { type ChildProcess, spawn } from 'node:child_process';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { type ChildProcess, execFileSync, spawn } from 'node:child_process';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -17,6 +17,22 @@ const loadLib = () => import(pathToFileURL(join(REPO, 'scripts', 'lib', 'session
 const START_FORMAT = /^\w{3} \w{3} \d{1,2} \d{2}:\d{2}:\d{2} \d{4}$/;
 /** PowerShell starts in seconds on a loaded runner; the tests below each run one or more PowerShell calls. */
 const PS_TEST_TIMEOUT_MS = 30_000;
+
+/** Polls `read` until it returns a value (not undefined); throws when the time is up. A read that fails counts as not yet. */
+async function waitFor<T>(read: () => T | undefined, timeoutMs: number): Promise<T> {
+  const deadline = Date.now() + timeoutMs;
+  for (;;) {
+    let value: T | undefined;
+    try {
+      value = read();
+    } catch {
+      value = undefined;
+    }
+    if (value !== undefined) return value;
+    if (Date.now() > deadline) throw new Error('timed out waiting for the host reader');
+    await new Promise((resolve) => setTimeout(resolve, 250));
+  }
+}
 
 function sleeper(): ChildProcess {
   return spawn(process.execPath, ['-e', 'setTimeout(() => {}, 60000)'], { stdio: 'ignore', windowsHide: true });
@@ -100,6 +116,8 @@ describe.skipIf(process.platform !== 'win32')('session recovery on Windows (Win3
     const globalRoot = mkdtempSync(join(tmpdir(), 'omc-recover-win-global-'));
     const omcRoot = mkdtempSync(join(tmpdir(), 'omc-recover-win-omc-'));
     roots.push(globalRoot, omcRoot);
+    mkdirSync(join(omcRoot, 'state', 'sessions', 's1'), { recursive: true });
+    writeFileSync(join(omcRoot, 'state', 'sessions', 's1', 'recover.json'), JSON.stringify({ hostPid: 2147483646, hostStart: 'Tue Dec 22 09:00:00 2026', hostUnreadable: false }));
     lib.recordSessionForRecovery({
       omcRoot,
       directory: omcRoot,
@@ -114,12 +132,43 @@ describe.skipIf(process.platform !== 'win32')('session recovery on Windows (Win3
     expect(record).toMatchObject({ hostPid: null, hostStart: null, hostUnreadable: true });
   });
 
+  it('without a lookup the hook writes the record unread at once, clearing the earlier host, and does not wait for PowerShell', async () => {
+    const lib = await loadLib();
+    const globalRoot = mkdtempSync(join(tmpdir(), 'omc-recover-win-global-'));
+    const omcRoot = mkdtempSync(join(tmpdir(), 'omc-recover-win-omc-'));
+    roots.push(globalRoot, omcRoot);
+    const dir = join(omcRoot, 'state', 'sessions', 's2');
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, 'recover.json'), JSON.stringify({ hostPid: 2147483646, hostStart: 'Tue Dec 22 09:00:00 2026', hostUnreadable: false }));
+    const started = Date.now();
+    lib.recordSessionForRecovery({ omcRoot, directory: omcRoot, data: {}, sessionId: 's2', env: { OMC_RECOVER: '1', OMC_STATE_DIR: globalRoot, OMC_HOOK_RUNNER_PARENT_PID: String(process.pid) } });
+    expect(Date.now() - started).toBeLessThan(1000);
+    const record = JSON.parse(readFileSync(join(dir, 'recover.json'), 'utf-8'));
+    expect(record).toMatchObject({ hostPid: null, hostStart: null, hostUnreadable: true });
+    expect(typeof record.startToken).toBe('string');
+  }, PS_TEST_TIMEOUT_MS);
+
+  it('the host reader writes only the record of its own start, and records a readable table with no claude host as no host', async () => {
+    const lib = await loadLib();
+    const omcRoot = mkdtempSync(join(tmpdir(), 'omc-recover-win-token-'));
+    roots.push(omcRoot);
+    const dir = join(omcRoot, 'state', 'sessions', 's3');
+    mkdirSync(dir, { recursive: true });
+    const unread = { startToken: 'start-b', hostPid: null, hostStart: null, hostUnreadable: true, machineId: lib.machineIdNow(), hostname: lib.hostnameNow() };
+    writeFileSync(join(dir, 'recover.json'), JSON.stringify(unread));
+    lib.readHostIntoRecord({ omcRoot, sid: 's3', startToken: 'start-a', hookPid: process.pid, runnerParent: process.pid });
+    expect(JSON.parse(readFileSync(join(dir, 'recover.json'), 'utf-8'))).toEqual(unread);
+    lib.readHostIntoRecord({ omcRoot, sid: 's3', startToken: 'start-b', hookPid: process.pid, runnerParent: process.pid });
+    expect(JSON.parse(readFileSync(join(dir, 'recover.json'), 'utf-8'))).toMatchObject({ startToken: 'start-b', hostPid: null, hostUnreadable: false });
+  }, PS_TEST_TIMEOUT_MS);
+
   it('SessionStart through run.cjs records its claude host within the hook budget', async () => {
     const base = mkdtempSync(join(tmpdir(), 'omc-hook-budget-'));
     roots.push(base);
     const stateDir = join(base, 'omc');
     const project = join(base, 'project');
     mkdirSync(project, { recursive: true });
+    execFileSync('git', ['init', '--quiet'], { cwd: project, stdio: 'ignore' });
     // The fake claude host: a node process whose command line names claude-code/cli.js, as the real host does. It starts the hook
     // the way Claude Code does (node run.cjs <hook>, the event on stdin). Its output goes to a file, so the test does not wait on
     // pipes that the hook's background children could hold.
@@ -134,24 +183,31 @@ describe.skipIf(process.platform !== 'win32')('session recovery on Windows (Win3
       'const started = Date.now();',
       `const r = spawnSync(process.execPath, [${JSON.stringify(join(REPO, 'scripts', 'run.cjs'))}, ${JSON.stringify(join(REPO, 'scripts', 'session-start.mjs'))}], { input: ${JSON.stringify(event)}, stdio: ['pipe', openSync(${JSON.stringify(hookOut)}, 'w'), 'ignore'], env: process.env, windowsHide: true, timeout: 30000 });`,
       `writeFileSync(${JSON.stringify(hostResult)}, JSON.stringify({ ms: Date.now() - started, status: r.status }));`,
+      // Stays alive: the detached host reader reads the process table after the hook has returned, and this process must still be there.
+      'setInterval(() => {}, 1000);',
     ].join('\n'));
     const host = spawn(process.execPath, [cli], {
       env: { ...process.env, CLAUDE_PLUGIN_ROOT: REPO, OMC_RECOVER: '1', OMC_STATE_DIR: stateDir },
       stdio: 'ignore',
       windowsHide: true,
     });
-    await new Promise<void>((resolve, reject) => {
-      host.once('error', reject);
-      host.once('exit', () => resolve());
-    });
-    const { ms, status } = JSON.parse(readFileSync(hostResult, 'utf-8'));
-    expect(status).toBe(0);
-    // hooks.json gives SessionStart 5 s. The runner kills a hook that overruns its inner budget before it prints anything, so the
-    // answer on stdout is the proof that the hook finished in time.
-    expect(ms).toBeLessThan(5000);
-    expect(readFileSync(hookOut, 'utf-8')).toContain('"continue":true');
-    const record = JSON.parse(readFileSync(join(stateDir, 'non-git', 'state', 'sessions', 'budget1', 'recover.json'), 'utf-8'));
-    // A slow PowerShell gives unreadable, never the pid of another process.
-    expect(record.hostPid === host.pid || record.hostUnreadable === true).toBe(true);
-  }, 60_000);
+    const recordPath = join(project, '.omc', 'state', 'sessions', 'budget1', 'recover.json');
+    try {
+      await waitFor(() => (existsSync(hostResult) ? true : undefined), 40_000);
+      const { ms, status } = JSON.parse(readFileSync(hostResult, 'utf-8'));
+      expect(status).toBe(0);
+      // hooks.json gives SessionStart 5 s. The runner kills a hook that overruns its inner budget before it prints anything, so the
+      // answer on stdout is the proof that the hook finished in time.
+      expect(ms).toBeLessThan(5000);
+      expect(readFileSync(hookOut, 'utf-8')).toContain('"continue":true');
+      // The detached reader writes the record of this start: the host is the fake claude process, the parent the runner received.
+      const record = await waitFor(() => {
+        const parsed = JSON.parse(readFileSync(recordPath, 'utf-8'));
+        return parsed.hostUnreadable === false ? parsed : undefined;
+      }, 20_000);
+      expect(record).toMatchObject({ hostPid: host.pid, hostUnreadable: false });
+    } finally {
+      host.kill();
+    }
+  }, 90_000);
 });

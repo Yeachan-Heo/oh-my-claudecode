@@ -167,11 +167,15 @@ function hostUnknown(record: RecoverRecord): boolean {
   return (typeof record.hostPid === 'number' && typeof record.hostStart === 'string') || record.hostUnreadable === true;
 }
 
+/** The record names a boot time that differs from this one by more than the tolerance: the machine restarted after the session started. */
+function restartedSince(record: RecoverRecord, bootTime: number): boolean {
+  return typeof record.bootTime === 'number' && Math.abs(bootTime - record.bootTime) > BOOT_CHANGE_TOLERANCE_SECONDS;
+}
+
 function candidateOf(session: JudgedSession, bootTime: number): RecoverCandidate {
   const { record } = session;
   const transcriptPath = typeof record.transcript_path === 'string' ? record.transcript_path : undefined;
-  const recordedBoot = typeof record.bootTime === 'number' ? record.bootTime : undefined;
-  const restarted = recordedBoot !== undefined && Math.abs(bootTime - recordedBoot) > BOOT_CHANGE_TOLERANCE_SECONDS;
+  const restarted = restartedSince(record, bootTime);
   return {
     sessionId: session.open.sessionId,
     kind: classify(transcriptPath),
@@ -195,7 +199,9 @@ export function scanSessions(options: ScanOptions = {}): SessionScan {
   const candidates: RecoverCandidate[] = [];
   const unknown: UnknownSession[] = [];
   for (const session of judgeSessions(options)) {
-    if (session.alive === false) {
+    // A host that could not be read is unknown, unless the machine restarted since: the restart ended that host too.
+    const lostAcrossRestart = session.record.hostUnreadable === true && restartedSince(session.record, bootTime) && !foreignHost(session.record);
+    if (session.alive === false || lostAcrossRestart) {
       candidates.push(candidateOf(session, bootTime));
     } else if (hostUnknown(session.record) && !foreignHost(session.record) && !unknown.some((u) => u.sessionId === session.open.sessionId)) {
       unknown.push({

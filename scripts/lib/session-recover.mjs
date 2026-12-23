@@ -7,9 +7,11 @@
  */
 
 import { appendFileSync, existsSync, mkdirSync, readFileSync, readlinkSync, realpathSync, rmSync, writeFileSync } from 'fs';
-import { execFileSync } from 'child_process';
+import { execFileSync, spawn } from 'child_process';
+import { randomUUID } from 'crypto';
 import { homedir, hostname, uptime } from 'os';
 import { dirname, join, resolve } from 'path';
+import { fileURLToPath } from 'url';
 import { maskSecrets } from './jev-mask.mjs';
 import { resolveOmcStateRoot } from './state-root.mjs';
 
@@ -100,11 +102,10 @@ const HOST_SEARCH_DEPTH = 8;
 const HOST_START_TOLERANCE_SECONDS = 5;
 
 /**
- * The most a Windows host read may take. The SessionStart hook has 3500 ms (hooks.json: 5 s less the 1500 ms Windows cushion, see
- * hook-timeout.cjs). 600 ms of that go to the cold start of the runner and its supervisor (WINDOWS_GENERIC_STARTUP_MS). The read
- * takes at most 2000 ms, which leaves the rest of the budget to the hook itself. A read that times out is recorded as unreadable.
+ * The most the detached Windows host reader may wait for PowerShell. No hook waits for it: the SessionStart hook writes the record
+ * as unreadable and returns. A read that times out leaves the record unreadable.
  */
-const WINDOWS_HOST_READ_TIMEOUT_MS = 2000;
+const WINDOWS_HOST_READER_TIMEOUT_MS = 8000;
 
 /** A boot time that differs by more than this many seconds from the recorded one means the machine restarted. */
 export const BOOT_CHANGE_TOLERANCE_SECONDS = 120;
@@ -169,13 +170,39 @@ function windowsChain(pid, depth, timeout) {
     timeout,
     windowsHide: true,
   });
+  return parseWin32Rows(out, `pid ${pid}`);
+}
+
+/** The pid table of the JSON rows a Win32_Process script prints. Throws on a row without the expected fields. */
+function parseWin32Rows(out, label) {
   const table = new Map();
   for (const row of [].concat(JSON.parse(out.trim() || '[]'))) {
     if (!Number.isInteger(row?.pid) || !Number.isInteger(row.ppid) || typeof row.start !== 'string' || typeof row.args !== 'string') {
-      throw new Error(`unexpected Win32_Process row for pid ${pid}`);
+      throw new Error(`unexpected Win32_Process row for ${label}`);
     }
     table.set(row.pid, { ppid: row.ppid, start: row.start, args: row.args });
   }
+  return table;
+}
+
+/**
+ * Every process of the table, from Win32_Process in ONE PowerShell call. Only the detached host reader calls it, never a hook.
+ * Throws when PowerShell cannot answer or the table has no row for the reader's own process: such a table cannot be trusted.
+ */
+function windowsProcessTable(timeout) {
+  const script = [
+    'try { [Console]::OutputEncoding = [System.Text.Encoding]::UTF8 } catch { }',
+    `$rows = @(Get-CimInstance -ClassName Win32_Process | ForEach-Object { $start = ''; if ($null -ne $_.CreationDate) { $start = $_.CreationDate.ToUniversalTime().ToString('ddd MMM d HH:mm:ss yyyy', [System.Globalization.CultureInfo]::InvariantCulture) }; [pscustomobject]@{ pid = [uint32]$_.ProcessId; ppid = [uint32]$_.ParentProcessId; start = $start; args = [string]$_.CommandLine } })`,
+    'ConvertTo-Json -InputObject @($rows) -Compress',
+  ].join('; ');
+  const out = execFileSync(windowsPowerShell(), ['-NoProfile', '-NonInteractive', '-Command', script], {
+    encoding: 'utf8',
+    stdio: ['ignore', 'pipe', 'ignore'],
+    timeout,
+    windowsHide: true,
+  });
+  const table = parseWin32Rows(out, 'the process table');
+  if (!table.has(process.pid)) throw new Error('process table has no row for this process');
   return table;
 }
 
@@ -242,23 +269,13 @@ function parentLinkHolds(child, parent) {
 }
 
 /**
- * The lookup the hook searches its claude host with. On Windows the ancestors come from ONE PowerShell call: a call costs 1.6-2 s,
- * and the hook has a 3.5 s budget. Elsewhere each ancestor is read with ps.
- */
-function hookLookup(lookup) {
-  if (lookup) return lookup;
-  if (process.platform !== 'win32') return processInfo;
-  const table = windowsChain(process.ppid, HOST_SEARCH_DEPTH, WINDOWS_HOST_READ_TIMEOUT_MS);
-  return (pid) => table.get(pid) ?? null;
-}
-
-/**
- * The claude host of the hook: `host` is null when none is found. `unreadable` is set on Windows when the process table could not
- * be read (no PowerShell, a policy block, the time limit). Such a session is shown as unknown, not as one without a host.
+ * The claude host of the hook, searched with `lookup` (processInfo unless a test injects one). `unreadable` is set on Windows when the
+ * process table could not be read: such a session is shown as unknown, not as one without a host. A Windows hook does not come here
+ * without a lookup (see recordSessionForRecovery), so no hook reads the Windows table on its own.
  */
 function readHost(lookup) {
   try {
-    return { host: hostProcess(process.ppid, hookLookup(lookup)), unreadable: false };
+    return { host: hostProcess(process.ppid, lookup ?? processInfo), unreadable: false };
   } catch {
     return { host: null, unreadable: process.platform === 'win32' };
   }
@@ -401,10 +418,53 @@ export function recordSessionForRecovery({ omcRoot, directory, data, sessionId, 
     hostname: hostnameNow(),
     pidNamespace: pidNamespaceNow(),
   };
-  // The previous host goes first. A hook stopped during the read leaves no host, so an older session's pid is never taken for this one.
-  writeRecoverRecord(omcRoot, sessionId, { ...fields, hostPid: null, hostStart: null, hostUnreadable: false });
+  if (process.platform === 'win32' && lookup === undefined) {
+    // The hook never waits for PowerShell here. The record says the host is unread, and a detached reader writes it; the token ties
+    // that write to this start only.
+    const startToken = randomUUID();
+    writeRecoverRecord(omcRoot, sessionId, { ...fields, startToken, hostPid: null, hostStart: null, hostUnreadable: true });
+    spawnHostReader([omcRoot, sessionId, startToken, String(process.pid), String(runnerParentPid(env) ?? 0)]);
+    return;
+  }
+  // The host is read before the one write, so a hook stopped during the read keeps the host of the earlier record.
   const { host, unreadable } = readHost(lookup);
   writeRecoverRecord(omcRoot, sessionId, { ...fields, hostPid: host?.pid ?? null, hostStart: host?.start ?? null, hostUnreadable: unreadable });
+}
+
+/** The pid of the process that started the hook runner (run.cjs passes it down on every hook spawn). Internal, not a user setting. */
+function runnerParentPid(env) {
+  const pid = Number(env.OMC_HOOK_RUNNER_PARENT_PID);
+  return Number.isSafeInteger(pid) && pid > 1 ? pid : null;
+}
+
+/** Starts the Windows host reader detached and hidden. The hook does not wait for it, and its output goes nowhere. */
+function spawnHostReader(args) {
+  const child = spawn(process.execPath, [fileURLToPath(new URL('./session-recover-host.mjs', import.meta.url)), ...args], {
+    detached: true,
+    stdio: 'ignore',
+    windowsHide: true,
+  });
+  child.on('error', () => {});
+  child.unref();
+}
+
+/**
+ * The Windows host reader (run by scripts/lib/session-recover-host.mjs). It reads the process table once and writes the claude host
+ * into the record, but only while that record still carries this start's token. The search starts at the runner's parent, which
+ * outlives the hook, and falls back to the hook's own ancestors. A failed read leaves the record unreadable.
+ */
+export function readHostIntoRecord({ omcRoot, sid, startToken, hookPid, runnerParent }) {
+  let table;
+  try {
+    table = windowsProcessTable(WINDOWS_HOST_READER_TIMEOUT_MS);
+  } catch {
+    return;
+  }
+  const lookup = (pid) => table.get(pid) ?? null;
+  const host = hostProcess(runnerParent, lookup) ?? hostProcess(hookPid, lookup);
+  const record = readRecoverRecord(omcRoot, sid);
+  if (!record || record.startToken !== startToken || record.hostUnreadable !== true) return;
+  writeRecoverRecord(omcRoot, sid, { ...record, hostPid: host?.pid ?? null, hostStart: host?.start ?? null, hostUnreadable: false });
 }
 
 export function truncateUtf8(text, maxBytes) {

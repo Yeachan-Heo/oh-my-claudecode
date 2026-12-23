@@ -294,6 +294,30 @@ describe('claude host process', () => {
     expect(lib.hostAlive({ hostPid: 77, hostStart: 'Tue Dec 22 09:00:00 2026', machineId: lib.machineIdNow(), hostname: lib.hostnameNow() }, () => ({ ppid: 1, start: 'Dienstag', args: 'bash' }))).toBe(null);
   });
 
+  it('the earlier host stays in the record while the read runs: a read that stops keeps it, and a finished read replaces it', async () => {
+    const lib = await loadLib();
+    const globalRoot = mkdtempSync(join(tmpdir(), 'omc-recover-earlier-global-'));
+    const omcRoot = mkdtempSync(join(tmpdir(), 'omc-recover-earlier-omc-'));
+    roots.push(globalRoot, omcRoot);
+    const dir = join(omcRoot, 'state', 'sessions', 's1');
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, 'recover.json'), JSON.stringify({ hostPid: 2147483646, hostStart: 'Tue Dec 22 09:00:00 2026', hostUnreadable: false }));
+    let hostDuringRead: unknown;
+    lib.recordSessionForRecovery({
+      omcRoot,
+      directory: omcRoot,
+      data: {},
+      sessionId: 's1',
+      env: { OMC_RECOVER: '1', OMC_STATE_DIR: globalRoot },
+      lookup: () => {
+        hostDuringRead = JSON.parse(readFileSync(join(dir, 'recover.json'), 'utf-8')).hostPid;
+        return null;
+      },
+    });
+    expect(hostDuringRead).toBe(2147483646);
+    expect(JSON.parse(readFileSync(join(dir, 'recover.json'), 'utf-8'))).toMatchObject({ hostPid: null, hostUnreadable: false });
+  });
+
   it('hostAlive is null for a record from another host name, whatever the boot time', async () => {
     const lib = await loadLib();
     const record = { hostPid: 77, hostStart: 'Tue Dec 22 09:00:00 2026', machineId: lib.machineIdNow(), hostname: 'omc-other-host', bootTime: lib.bootTimeNow() };
