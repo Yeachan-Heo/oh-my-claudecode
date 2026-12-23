@@ -459,10 +459,6 @@ function sweepSessionFile(file, { stateDir, endingSessionId, now, dryRun, budget
         continue;
       }
     }
-    if (reason === OTHER_TEMP_ROOT) {
-      keep.push(entry);
-      continue;
-    }
     appendLog(stateDir, now, 'DROPPED', entry.path, reason);
     changed = true;
   }
