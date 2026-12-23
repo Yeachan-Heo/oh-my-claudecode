@@ -38,7 +38,7 @@ import { recallTools } from '../tools/recall-tools.js';
 import { isSharedMemoryEnabled } from '../lib/shared-memory.js';
 import { TOOL_CATEGORIES, type ToolCategory } from '../constants/index.js';
 import { filterDisabledTools, tagCategory } from './disable-tools.js';
-import { buildOptInTools, type OptInEnv } from '../tools/opt-in-tools.js';
+import { buildOptInTools, outputToolsEnabled, type OptInEnv } from '../tools/opt-in-tools.js';
 import { z } from 'zod';
 import { zodToJsonSchema } from '../tools/zod-json-schema.js';
 import { desktopTools, desktopToolsEnabled } from '../tools/desktop/index.js';
@@ -114,8 +114,8 @@ export function buildAllTools(env: OptInEnv = process.env): ToolDef[] {
     ...(env.OMC_AGENT_YIELD === '1'
       ? [{ ...(agentYieldTool as unknown as ToolDef), category: TOOL_CATEGORIES.AGENT }]
       : []),
-    // Opt-in: the output tools are registered only when OMC_OUTPUT_INDEX=1 is set when the server starts.
-    ...(env.OMC_OUTPUT_INDEX === '1'
+    // Opt-in: the output tools are registered with OMC_OUTPUT_INDEX=1 or the sandbox-run group when the server starts.
+    ...(outputToolsEnabled(env)
       ? tagCategory(outputTools as unknown as ToolDef[], TOOL_CATEGORIES.OUTPUT)
       : []),
     // Opt-in: the recall tool is registered only when OMC_RECALL_SEARCH=1 is set when the server starts.

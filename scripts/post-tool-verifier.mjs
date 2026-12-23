@@ -1533,22 +1533,23 @@ function cutText(toolName, text, data, mode, stateRoot, rules) {
   let out = result ? result.text : filter ? filter.text : ruled.text;
   // With OMC_OUTPUT_INDEX=1 the original is also indexed, so output_fetch can read it by the sha12 that the marker names.
   // Shadow mode indexes nothing and names the sha12 that the `on` mode would give, so its saving has the size of the `on` row.
-  const indexed = process.env.OMC_OUTPUT_INDEX === '1';
-  const indexedSha = indexed && !shadow
+  const indexOn = process.env.OMC_OUTPUT_INDEX === '1';
+  const indexed = indexOn && !shadow
     ? indexOriginal(stateRoot, { session, agent: data.agent_id || data.agentId || null, toolName, text })
     : null;
-  const sha12 = indexed && shadow ? basename(originalPath(stateRoot ?? '', session, text), '.txt') : indexedSha;
   // A JSON result that the generic compressor cut (a table or a cut of items) carries its own marker, which names the original but
   // no sha; minified JSON carries none. The output_fetch line names the sha12 of such a cut when the index holds the original.
   // A filtered or rule-cut result gets neither from the generic compressor (its store is null), so the original is stored here and
   // the common marker added whatever the kind, as for any other kind.
   // Shadow mode names the path the original would have, so its saving has the size of the `on` mode row.
-  if (kind === 'json' && !filter && !ruled) {
-    if (sha12 !== null && out.includes('\n[omc-compressed: ')) out = `${out}\n[omc-output: output_fetch {sha: ${sha12}} reads the original]`;
-  } else {
+  if (filter || ruled || kind !== 'json') {
     const path = shadow ? originalPath(stateRoot ?? '', session, text) : storeOriginal(stateRoot, session, text).path;
+    const sha12 = shadow && indexOn ? basename(path, '.txt') : indexed;
     const compressedBytes = Buffer.byteLength(out, 'utf8');
     out = `${out}\n${compressedMarker({ originalBytes: before, compressedBytes, kind, path, sha12 })}`;
+  } else {
+    const sha12 = shadow && indexOn ? basename(originalPath(stateRoot ?? '', session, text), '.txt') : indexed;
+    if (sha12 !== null && out.includes('\n[omc-compressed: ')) out = `${out}\n[omc-output: output_fetch {sha: ${sha12}} reads the original]`;
   }
   const saving = {
     ts: new Date().toISOString(),

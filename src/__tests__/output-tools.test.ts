@@ -5,9 +5,10 @@
  */
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { execFileSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, realpathSync, rmSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 
 import { add, closeStore, openStore } from '../../scripts/lib/fts-store.mjs';
 import { compressedMarker } from '../../scripts/lib/tool-output-compress.mjs';
@@ -18,6 +19,7 @@ import { clearWorktreeCache, getOmcRoot, validateWorkingDirectory } from '../lib
 import { resolveOmcStateRoot } from '../../scripts/lib/state-root.mjs';
 
 const SWITCHES = ['OMC_STATE_DIR', 'OMC_OUTPUT_INDEX', 'OMC_DISABLE_TOOLS', 'OMC_COMPRESS_OUTPUT', 'OMC_COMPRESS_TOOLS'] as const;
+const HOOK_PATH = fileURLToPath(new URL('../../scripts/post-tool-verifier.mjs', import.meta.url));
 const ON = { OMC_OUTPUT_INDEX: '1' };
 const REPLY_MAX_BYTES = 3000;
 const bytes = (text: string) => Buffer.byteLength(text, 'utf8');
@@ -149,12 +151,36 @@ describe('output_fetch: slices, patterns and the bound of a reply', () => {
     const body = log60k();
     const sha = indexEntry({ sourceKey: 'fetch-slice', kind: 'tool:Bash', tool: 'Bash', text: body });
     const reply = await call('output_fetch', { sha, offset: 100, limit: 50 });
-    const [meta, ...rest] = replyText(reply).split('\n');
+    // The reply is framed as untrusted data: the meta line is the first line inside the frame.
+    const lines = replyText(reply).split('\n');
+    const meta = lines.find((line) => line.startsWith('[output_fetch ')) ?? '';
 
     expect(reply.isError).toBeUndefined();
     expect(meta).toContain('next_offset=150');
     expect(meta).toContain('total_lines=1200');
-    expect(rest.join('\n')).toBe(body.slice(100, 150));
+    const text = lines.slice(lines.indexOf(meta) + 1, lines.indexOf('--- END UNTRUSTED CLI RESPONSE ---')).join('\n');
+    expect(text).toBe(body.slice(100, 150));
+  });
+
+  it('pages through a non-ASCII output: each reply is within 3 000 bytes, and next_offset continues where the text ends', async () => {
+    const body = `${'ż'.repeat(4000)}END`;
+    const sha = indexEntry({ sourceKey: 'fetch-pages', kind: 'tool:WebFetch', tool: 'WebFetch', text: body });
+    let offset = 0;
+    let next = '';
+    let collected = '';
+    for (let page = 0; page < 10 && next !== 'null'; page += 1) {
+      const reply = await call('output_fetch', { sha, offset });
+      const text = replyText(reply);
+      expect(bytes(text)).toBeLessThanOrEqual(REPLY_MAX_BYTES);
+      const lines = text.split('\n');
+      const meta = lines.find((line) => line.startsWith('[output_fetch ')) ?? '';
+      next = /next_offset=(\d+|null)/.exec(meta)?.[1] ?? '';
+      expect(next, meta).not.toBe('');
+      collected += lines.slice(lines.indexOf(meta) + 1, lines.indexOf('--- END UNTRUSTED CLI RESPONSE ---')).join('\n');
+      if (next !== 'null') offset = Number(next);
+    }
+    expect(next).toBe('null');
+    expect(collected).toBe(body);
   });
 
   it('keeps a reply of non-ASCII text within 3 000 bytes', async () => {
@@ -223,6 +249,15 @@ describe('output_search: sources, limit and the bound of a reply', () => {
     expect(hitsOf(await call('output_search', { query: 'bulkword', limit: 2 }))).toBe(2);
     expect(hitsOf(await call('output_search', { query: 'bulkword' }))).toBe(8);
     expect((await call('output_search', { query: 'bulkword', limit: 9 })).isError).toBe(true);
+  });
+
+  it('returns exactly the hits that limit asks for, and frames them as untrusted data', async () => {
+    for (let i = 0; i < 9; i += 1) indexEntry({ sourceKey: `short-${i}`, kind: 'tool:Grep', tool: 'Grep', text: `shortword line ${i}` });
+    const two = replyText(await call('output_search', { query: 'shortword', limit: 2 }));
+    expect(two.match(/sha=[0-9a-f]{12}/g)).toHaveLength(2);
+    expect(two).toContain('UNTRUSTED CLI RESPONSE');
+    const eight = replyText(await call('output_search', { query: 'shortword', limit: 8 }));
+    expect(eight.match(/sha=[0-9a-f]{12}/g)).toHaveLength(8);
   });
 });
 
@@ -320,18 +355,36 @@ describe('compressed tool results point at their original', () => {
     expect(compressedMarker(base)).toBe('[omc-compressed: 61440→7210 B, kind=log, original: /state/compress/s/abc.txt]');
   });
 
-  it('the hook indexes the original with the switch on, and output_fetch reads it back by the marker sha', async () => {
-    const response = { stdout: log60k(), stderr: '', interrupted: false, isImage: false };
-    const out = withEnv({ OMC_COMPRESS_OUTPUT: '1', OMC_OUTPUT_INDEX: '1' }, () =>
-      composeToolOutput({ tool_name: 'Bash', session_id: 'sess-index', agent_id: 'a9', tool_response: response }, '', { stateRoot: omcRoot() }),
-    );
-    const stdout = out.updatedToolOutput.stdout as string;
+  it('the hook, run as a process with both switches, indexes the original, and output_fetch reads it back by the marker sha', async () => {
+    // The hook computes its state root from the payload cwd, as in production; the tool reads the same root from the project cwd.
+    const cwd = validateWorkingDirectory();
+    const input = { hook_event_name: 'PostToolUse', cwd, tool_name: 'Bash', session_id: 'sess-index', agent_id: 'a9', tool_response: { stdout: log60k(), stderr: '', interrupted: false, isImage: false } };
+    const hook = JSON.parse(execFileSync('node', [HOOK_PATH], {
+      cwd,
+      input: JSON.stringify(input),
+      encoding: 'utf-8',
+      env: { ...process.env, OMC_STATE_DIR: stateDir, OMC_COMPRESS_OUTPUT: '1', OMC_OUTPUT_INDEX: '1' },
+    }));
+    const stdout = hook.hookSpecificOutput.updatedToolOutput.stdout as string;
     const match = /output_fetch \{sha: ([0-9a-f]{12})\}/.exec(stdout);
     expect(match, stdout.slice(-300)).not.toBeNull();
 
     const reply = await call('output_fetch', { sha: match![1], pattern: 'FAIL src/pool', context_lines: 0 });
     expect(reply.isError).toBeUndefined();
     expect(replyText(reply)).toContain('FAIL src/pool.test.ts: timeout after 5000 ms');
+  });
+
+  it('shadow mode counts the size of the on-mode text with the hint and writes nothing to the index', () => {
+    const response = { stdout: log60k(), stderr: '', interrupted: false, isImage: false };
+    const data = { tool_name: 'Bash', session_id: 'sess-shadow', tool_response: response };
+    const stateRoot = mkdtempSync(join(stateDir, 'shadow-'));
+    const shadow = withEnv({ OMC_COMPRESS_OUTPUT: 'shadow', OMC_OUTPUT_INDEX: '1' }, () => composeToolOutput(data, '', { stateRoot }));
+    expect(shadow.updatedToolOutput).toBeUndefined();
+    expect(existsSync(join(stateRoot, 'state', 'fts', 'output.db'))).toBe(false);
+
+    const on = withEnv({ OMC_COMPRESS_OUTPUT: '1', OMC_OUTPUT_INDEX: '1' }, () => composeToolOutput(data, '', { stateRoot }));
+    expect(on.updatedToolOutput.stdout).toContain('output_fetch {sha: ');
+    expect(shadow.savings[0].after).toBe(on.savings[0].after);
   });
 
   it('the hook adds no hint without the index switch', () => {

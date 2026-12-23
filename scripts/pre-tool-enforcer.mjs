@@ -49,6 +49,8 @@ import { bashInterceptRules, denyBashCommand, interceptCoveredCommands, rewriteB
 import { openContentRules, preToolContentDecision } from './lib/content-rules.mjs';
 import { generatedFileMarker } from './lib/generated-file-guard.mjs';
 import { isAskContractOn, readDeepInterviewState, validateAsk } from './lib/ask-contract.mjs';
+import { SANDBOX_TOOL_PATTERN, sandboxImportDenial, sandboxRuns } from './lib/sandbox-guard.mjs';
+import { isToolGroupEnabled } from './lib/tool-groups.mjs';
 import { isGuardedWrite, isTddSkill, isTddWriteCall, readTddState, recordTddFields, tddProjectRoot, tddWriteTargets, TDD_STATE_FILE, TDD_STATE_NAME, tddGuardMode, tddModelOn, tddStateOn, tddWriteRefusal } from './lib/tdd-guard.mjs';
 import { hasPlanId, ultragoalPlanDir, ultragoalPlanTerminal } from './lib/ultragoal-plan.mjs';
 import { evaluateEffectGuard } from './lib/effect-guard.mjs';
@@ -2832,7 +2834,7 @@ function isDevFileCall(toolName) {
   return ['Write', 'Edit', 'MultiEdit', 'NotebookEdit'].includes(toolName);
 }
 
-// Warnings of the opt-in shell checks (OMC_SHELL_CHECKS=1) ride on whatever output the hook emits, unless it denies.
+// Notes of the Bash checks (the opt-in shell checks, OMC_SHELL_CHECKS=1, and the snapshot note of the git guardrails) ride on whatever output the hook emits, unless it denies.
 let shellCheckContext = '';
 function withShellCheckContext(output) {
   if (!shellCheckContext || !output || typeof output !== 'object') return output;
@@ -3474,6 +3476,67 @@ function evaluatePlanWriteGuard(toolName, data, directory, stateDir) {
   } catch { return null; }
 }
 
+// The checks of the Bash tool for one bash command of a sandbox run that this hook makes: { deny } with the reason, or { notes } for the
+// context of the call. The git guardrails are not among them: the git-guardrails hook judges the sandbox tools too (hooks.json matcher).
+async function bashCommandChecks(command, data, cwd, stateDir) {
+  const notes = [];
+  if (process.env.OMC_SHELL_CHECKS === '1') {
+    const { runShellChecks } = await import('./lib/shell-checks.mjs');
+    const verdict = runShellChecks('Bash', { tool_name: 'Bash', tool_input: { command }, cwd }, { logDir: join(stateDir, 'shell-checks') });
+    if (verdict?.decision === 'deny' && verdict.reason) return { deny: verdict.reason };
+    if (verdict?.context) notes.push(verdict.context);
+  }
+  if (process.env.OMC_ROOT_SEARCH_GUARD === '1') {
+    const { rootSearchTarget } = await import('./lib/root-search.mjs');
+    const rootHit = rootSearchTarget('Bash', { command }, { cwd });
+    if (rootHit) return { deny: rootHit.reason };
+  }
+  return { notes };
+}
+
+// Sandbox guard (sandbox_run and sandbox_batch of this server, judged while the sandbox-run group is enabled). A python or node program that
+// imports a module on the deny list is refused. A bash run gets the checks of the Bash tool (bashCommandChecks), the Bash intercept
+// (OMC_BASH_INTERCEPT) included; the role profiles of a bash run are in evaluateRoleBashGuard. Returns the hook output of a deny, or null;
+// the notes of the checks ride on the output of a passing call. In the careful mode (sessionGuard) the label of a destructive bash run is
+// kept in sandboxCarefulLabel, and main asks with it after every guard that can refuse the call has passed, as for a Bash call. The git
+// guardrails of a bash run are judged by the git-guardrails hook. Fail-open: an error here passes the call.
+let sandboxCarefulLabel = null;
+
+async function evaluateSandboxGuard(toolName, data, stateDir, sessionGuard, directory) {
+  sandboxCarefulLabel = null;
+  if (!SANDBOX_TOOL_PATTERN.test(toolName)) return null;
+  if (!isToolGroupEnabled('sandbox-run', process.env.OMC_ENABLE_TOOLS, process.env.OMC_DISABLE_TOOLS)) return null;
+  try {
+    const rules = bashInterceptRules().rules;
+    const cwd = typeof data.cwd === 'string' && data.cwd !== '' ? data.cwd : directory;
+    const notes = [];
+    let careful = null;
+    for (const run of sandboxRuns(toolName, data.tool_input ?? data.toolInput)) {
+      let reason = sandboxImportDenial(run.language, run.code);
+      if (!reason && run.language === 'bash') {
+        reason = denyBashCommand(run.code, rules)?.reason ?? null;
+        if (!reason) {
+          const checks = await bashCommandChecks(run.code, data, cwd, stateDir);
+          reason = checks.deny ?? null;
+          notes.push(...(checks.notes ?? []));
+        }
+        if (!reason && sessionGuard?.careful && careful === null) careful = carefulLabel(run.code) || null;
+      }
+      if (!reason) continue;
+      appendGuardLogRow(data, toolName, stateDir, 'sandbox-guard', { decision: 'deny', reason: reason.slice(0, 300) });
+      return {
+        continue: true,
+        hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason: reason },
+      };
+    }
+    if (notes.length) shellCheckContext = [shellCheckContext, ...notes].filter(Boolean).join('\n\n');
+    sandboxCarefulLabel = careful;
+  } catch (error) {
+    appendGuardLogRow(data, toolName, stateDir, 'sandbox-guard', { decision: 'error', reason: String(error?.message ?? error).slice(0, 300) });
+  }
+  return null;
+}
+
 // Opt-in role Bash guard (OMC_ROLE_BASH_GUARD=shadow|deny; roles in OMC_ROLE_BASH_GUARD_ROLES, see role-bash-guard.mjs). A call of a
 // role in the map that the profile judges adds one row to role-bash-guard.jsonl: allow, would-deny (shadow) or deny (deny mode,
 // which refuses the call). Tools the profile does not judge, and calls without a listed agent_type, add no row.
@@ -3712,6 +3775,28 @@ async function main() {
       return;
     }
 
+    // Each program of a sandbox call (bash, python or node) is judged by the effect guard as a Bash command, so a run cannot remove
+    // or forge the effect state that a Bash call cannot touch. Outside evaluateSandboxGuard: its fail-open catch does not cover this.
+    if (SANDBOX_TOOL_PATTERN.test(toolName)) {
+      const sandboxCwd = typeof data.cwd === 'string' && data.cwd !== '' ? data.cwd : directory;
+      for (const run of sandboxRuns(toolName, data.tool_input ?? data.toolInput)) {
+        // A bash program is judged as it is; a python or node program is judged with its interpreter name, as Bash judges `node -e`.
+        const command = run.language === 'bash' ? run.code : `${run.language} ${run.code}`;
+        const sandboxEffectGuard = evaluateEffectGuard('Bash', { command }, omcRoot, sandboxCwd);
+        if (sandboxEffectGuard) {
+          emitPreToolUseOutput({
+            continue: true,
+            hookSpecificOutput: {
+              hookEventName: 'PreToolUse',
+              permissionDecision: 'deny',
+              permissionDecisionReason: sandboxEffectGuard.reason,
+            },
+          }, data);
+          return;
+        }
+      }
+    }
+
     // Opt-in agent pool (OMC_JEV_POOL=1): refuses Agent/Task calls over the ceiling before any Jev query.
     if (toolName === 'Task' || toolName === 'Agent') {
       const poolDeny = evaluateAgentPool(toolName, data, stateDir);
@@ -3828,7 +3913,12 @@ async function main() {
         agentId: typeof data.agent_id === 'string' ? data.agent_id : '',
         stateDir,
       });
-      if (contentSession) contentDecision = preToolContentDecision(contentSession, { toolName, toolInput: data.toolInput || data.tool_input || {} });
+      if (contentSession) {
+        const bashCommands = SANDBOX_TOOL_PATTERN.test(toolName)
+          ? sandboxRuns(toolName, data.tool_input ?? data.toolInput).filter((run) => run.language === 'bash').map((run) => run.code)
+          : [];
+        contentDecision = preToolContentDecision(contentSession, { toolName, toolInput: data.toolInput || data.tool_input || {}, bashCommands });
+      }
     } catch { /* the content rules are skipped for this call */ }
     if (contentDecision?.deny) {
       emitPreToolUseOutput({
@@ -3866,6 +3956,16 @@ async function main() {
       emitPreToolUseOutput(tddDeny, data);
       return;
     }
+
+    const sandboxOutput = await evaluateSandboxGuard(toolName, data, stateDir, sessionGuard, directory);
+    if (sandboxOutput) {
+      if (sandboxOutput.hookSpecificOutput.permissionDecision === 'deny') {
+        sandboxOutput.hookSpecificOutput.permissionDecisionReason = denialReasonWithCounter('sandbox-guard', sandboxOutput.hookSpecificOutput.permissionDecisionReason, data, stateDir);
+      }
+      emitPreToolUseOutput(sandboxOutput, data);
+      return;
+    }
+
     // Opt-in root search guard (OMC_ROOT_SEARCH_GUARD=1): refuses recursive searches of the filesystem root and of the home directory
     // in Grep, Glob and Bash calls. Fail-open: any error here leaves the hook behaving as without the guard.
     if (process.env.OMC_ROOT_SEARCH_GUARD === '1' && (toolName === 'Grep' || toolName === 'Glob' || toolName === 'Bash')) {
@@ -4400,21 +4500,20 @@ async function main() {
     }
     message = combineHookMessages(delegationHint, slopWarning, message);
 
-    // Opt-in session guard, careful mode: asks before a destructive Bash command. It comes after every guard above that can refuse the
-    // call, so their deny wins, and before the Bash rewrites, which see the command as the user wrote it.
-    if (sessionGuard?.careful && toolName === 'Bash') {
-      const label = carefulLabel(bashCommand);
-      if (label) {
-        emitPreToolUseOutput({
-          continue: true,
-          hookSpecificOutput: {
-            hookEventName: 'PreToolUse',
-            permissionDecision: 'ask',
-            permissionDecisionReason: `[GUARD] ${label}: confirm to run it, or lift the careful mode with the guard skill.`,
-          },
-        }, data);
-        return;
-      }
+    // Opt-in session guard, careful mode: asks before a destructive Bash command, or before a destructive bash run of a sandbox call (its
+    // label is kept by evaluateSandboxGuard). It comes after every guard above that can refuse the call, so their deny wins, and before
+    // the Bash rewrites, which see the command as the user wrote it.
+    const carefulLabelOfCall = sandboxCarefulLabel ?? (sessionGuard?.careful && toolName === 'Bash' ? carefulLabel(bashCommand) : null);
+    if (carefulLabelOfCall) {
+      emitPreToolUseOutput({
+        continue: true,
+        hookSpecificOutput: {
+          hookEventName: 'PreToolUse',
+          permissionDecision: 'ask',
+          permissionDecisionReason: `[GUARD] ${carefulLabelOfCall}: confirm to run it, or lift the careful mode with the guard skill.`,
+        },
+      }, data);
+      return;
     }
 
     // Opt-in Bash rewrites (OMC_BASH_INTERCEPT): the command text changes through updatedInput and rewriteNote says why. Decided here, last,

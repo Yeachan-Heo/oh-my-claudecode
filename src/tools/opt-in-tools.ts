@@ -15,7 +15,7 @@ import { patchTools } from './patch-tools.js';
 import { encodingTools } from './encoding-tools.js';
 import { hindsightTools } from './hindsight-tools.js';
 import { codegraphTool } from './codegraph-tools.js';
-import { sandboxTools } from './sandbox-tools.js';
+import { sandboxTools as worktreeSandboxTools } from './sandbox-tools.js';
 import { effectTools } from './effect-tools.js';
 import { createRenderMermaidTool } from './mermaid-tools.js';
 import { isAcpEnabled } from '../acp/config.js';
@@ -28,29 +28,33 @@ import { telegramTools } from './telegram-tools.js';
 import { sqliteTools } from './sqlite-tools.js';
 import { artifactTools } from './artifact-tools.js';
 import { artifactProviders } from './artifact/providers.js';
+import { memTools } from './mem-tools.js';
+import { sandboxTools } from './sandbox/sandbox-tools.js';
 
 /** The environment the registry reads: passed in, so tests do not change process.env. */
 export type OptInEnv = Record<string, string | undefined>;
 
 /** One short line per opt-in group, shown in the server instructions while the group is enabled. */
 const GROUP_INSTRUCTIONS: Record<string, string> = {
-  [TOOL_CATEGORIES.SQLITE]: 'sqlite: sqlite_read reads SQLite databases, read-only.',
-  [TOOL_CATEGORIES.MERMAID]: 'mermaid: render_mermaid renders diagrams.',
-  [TOOL_CATEGORIES.ARCHIVE]: 'archive: archive_read lists and reads zip files.',
+  [TOOL_CATEGORIES.SQLITE]: 'sqlite: sqlite_read, read-only.',
+  [TOOL_CATEGORIES.MERMAID]: 'mermaid: render_mermaid.',
+  [TOOL_CATEGORIES.ARCHIVE]: 'archive: archive_read reads zip, tar, tar.gz.',
   [TOOL_CATEGORIES.CONFLICT]: 'conflict: conflict_list, conflict_resolve.',
-  [TOOL_CATEGORIES.GITHUB]: 'github: github_view shows issues, pull requests and diffs.',
-  [TOOL_CATEGORIES.TELEGRAM]: 'telegram: telegram_send_file sends a file to a chat.',
-  [TOOL_CATEGORIES.CODEGRAPH]: 'codegraph: codegraph queries the code index.',
+  [TOOL_CATEGORIES.GITHUB]: 'github: github_view shows issues, PRs.',
+  [TOOL_CATEGORIES.TELEGRAM]: 'telegram: telegram_send_file.',
+  [TOOL_CATEGORIES.CODEGRAPH]: 'codegraph: codegraph queries code.',
   [TOOL_CATEGORIES.HINDSIGHT]: 'hindsight: hindsight_recall, _retain, _reflect.',
   [TOOL_CATEGORIES.RESEARCH]: 'research: research_ledger.',
-  [TOOL_CATEGORIES.SSH]: 'ssh: ssh_exec runs a command on a registered host.',
-  [TOOL_CATEGORIES.IMAGE]: 'image: generate_image creates and edits images.',
-  [TOOL_CATEGORIES.PATH]: 'path: oc_path edits one JSON, YAML or Markdown value.',
+  [TOOL_CATEGORIES.SSH]: 'ssh: ssh_exec on a registered host.',
+  [TOOL_CATEGORIES.IMAGE]: 'image: generate_image.',
+  [TOOL_CATEGORIES.PATH]: 'path: oc_path edits a JSON, YAML or Markdown value.',
   [TOOL_CATEGORIES.GEOIP]: 'geoip: ip_lookup, from a local database.',
-  [TOOL_CATEGORIES.ACP]: 'acp: acp_run sends one prompt to an external coding agent.',
-  [TOOL_CATEGORIES.BINARY]: 'binary: binary_open analyzes a binary with Ghidra.',
+  [TOOL_CATEGORIES.ACP]: 'acp: acp_run asks an external coding agent.',
+  [TOOL_CATEGORIES.BINARY]: 'binary: binary_open uses Ghidra.',
   [TOOL_CATEGORIES.ARTIFACT]: 'artifact: artifact_publish, _list, _delete.',
+  [TOOL_CATEGORIES.MEM]: 'mem: mem_search, _timeline, _get on transcripts.',
   [TOOL_CATEGORIES.SANDBOX]: 'sandbox: snapshot, fork, destroy, release and list worktrees.',
+  [TOOL_CATEGORIES.SANDBOX_RUN]: 'sandbox-run: sandbox_run, _batch run code (pass intent for big output); store_add indexes files/URLs; output_search, _fetch.',
   [TOOL_CATEGORIES.EFFECT]: 'effect: effect_commit sends a protected effect.',
   [TOOL_CATEGORIES.MEMORY_DIRECTIVES]: 'memory-directives: project_memory_remove_directive.',
   [TOOL_CATEGORIES.PATCH]: 'patch: apply_patch and _undo.',
@@ -107,7 +111,7 @@ export function buildOptInTools(env: OptInEnv = process.env): ToolDef[] {
     ...(isToolGroupEnabled(TOOL_CATEGORIES.BINARY, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS)
       ? tagCategory(binaryTools as unknown as ToolDef[], TOOL_CATEGORIES.BINARY) : []),
     ...(isToolGroupEnabled(TOOL_CATEGORIES.SANDBOX, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS)
-      ? tagCategory(sandboxTools as unknown as ToolDef[], TOOL_CATEGORIES.SANDBOX) : []),
+      ? tagCategory(worktreeSandboxTools as unknown as ToolDef[], TOOL_CATEGORIES.SANDBOX) : []),
     ...(isToolGroupEnabled(TOOL_CATEGORIES.EFFECT, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS)
       ? (tagCategory(effectTools, TOOL_CATEGORIES.EFFECT) as ToolDef[]) : []),
     ...(isToolGroupEnabled(TOOL_CATEGORIES.GITHUB, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS)
@@ -116,7 +120,19 @@ export function buildOptInTools(env: OptInEnv = process.env): ToolDef[] {
     ...(isToolGroupEnabled(TOOL_CATEGORIES.ARTIFACT, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS)
       ? tagCategory(artifactTools({ providers: artifactProviders(env) }), TOOL_CATEGORIES.ARTIFACT)
       : []),
+    ...(isToolGroupEnabled(TOOL_CATEGORIES.MEM, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS)
+      ? tagCategory(memTools as unknown as ToolDef[], TOOL_CATEGORIES.MEM) : []),
+    ...(isToolGroupEnabled(TOOL_CATEGORIES.SANDBOX_RUN, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS)
+      ? tagCategory(sandboxTools as unknown as ToolDef[], TOOL_CATEGORIES.SANDBOX_RUN) : []),
   ];
+}
+
+/**
+ * The output tools (output_search, output_fetch) are on with OMC_OUTPUT_INDEX=1, and with the sandbox-run group, whose replies name
+ * them. OMC_DISABLE_TOOLS=output still hides them, by their category. Each registry adds them once, from this function.
+ */
+export function outputToolsEnabled(env: OptInEnv = process.env): boolean {
+  return env.OMC_OUTPUT_INDEX === '1' || isToolGroupEnabled(TOOL_CATEGORIES.SANDBOX_RUN, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS);
 }
 
 /** Named in OMC_ENABLE_TOOLS and not disabled; the acp group also needs the ACP switch OMC_ACP=1. */
