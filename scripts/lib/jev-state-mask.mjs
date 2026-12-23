@@ -3359,19 +3359,29 @@ function lexShell(text) {
       const separated = (a, b) => !a.key && !b.key && /^\s*,\s*$/.test(text.slice(a.end, b.open));
       const adjacent = new Array(tokens.length);
       for (let k = 1; k < tokens.length; k++) adjacent[k] = separated(tokens[k - 1], tokens[k]);
+      // A login word right after its tool (`docker login`, `helm registry login`) is read as before. The reader (createLoginReader)
+      // adds the tools it reads beside them. Both keep the tool; the caller sorts and deduplicates the events.
+      const addLogin = (toolIndex) => {
+        const tool = tokens[toolIndex];
+        const region = innermost(tool.open);
+        logins.push([tool.open, region !== -1 && regionKind[region] <= DQ]);
+        const array = tool.array;
+        if (array !== null && array.close >= 0 && !array.scoped) {
+          array.scoped = true;
+          scopes.push([array.open, array.close]);
+        }
+      };
+      for (let k = 1; k < tokens.length; k++) {
+        if (!adjacent[k] || !LOGIN_WORD.test(tokens[k].value)) continue;
+        let toolIndex = -1;
+        if (LOGIN_TOOL_WORD.test(tokens[k - 1].value)) toolIndex = k - 1;
+        else if (k >= 2 && REGISTRY_WORD.test(tokens[k - 1].value) && adjacent[k - 1] && HELM_WORD.test(tokens[k - 2].value)) toolIndex = k - 2;
+        if (toolIndex !== -1) addLogin(toolIndex);
+      }
       const login = createLoginReader();
       for (let k = 0; k < tokens.length; k++) {
         if (k === 0 || !adjacent[k]) login.reset();
-        for (const toolIndex of login.feed(tokens[k].value, k, textLoginStart(tokens[k].value))) {
-          const tool = tokens[toolIndex];
-          const region = innermost(tool.open);
-          logins.push([tool.open, region !== -1 && regionKind[region] <= DQ]);
-          const array = tool.array;
-          if (array !== null && array.close >= 0 && !array.scoped) {
-            array.scoped = true;
-            scopes.push([array.open, array.close]);
-          }
-        }
+        for (const toolIndex of login.feed(tokens[k].value, k, textLoginStart(tokens[k].value))) addLogin(toolIndex);
       }
     }
     serializedCache = { logins, scopes };
@@ -3383,6 +3393,7 @@ function lexShell(text) {
     const allWords = new RegExp(word.source, 'gi');
     const scan = (start, end, flat, depth = 0, serializedNewlines = false) => {
       let prev = null;
+      let prev2 = null;
       const login = createLoginReader();
       scanContext(start, end, flat, (from, to, value) => {
         // a program of the kind at its source position in the raw word (a shell escape such as C:\\bin\\mysql.exe or
@@ -3398,13 +3409,23 @@ function lexShell(text) {
         }
         if (!foundRaw && word.test(value)) events.push([from, flat]);
         if (kind === 'password') {
-          // a word that touches a substitution is the rest of its word (`$(cat c)-prod`, `$(pwd)/cfg`): the substitution is already read
-          if (prev !== null && prev.value === SUBSTITUTION && prev.to === from) {
-            prev.to = to;
-            return;
+          // the login word right after its tool, or after helm's registry, with blanks between them (as before the reader)
+          const blank = prev !== null && prev.to <= from && blankBetween(prev.to, from);
+          if (blank && LOGIN_WORD.test(value)) {
+            if (LOGIN_TOOL_WORD.test(prev.value)) events.push([prev.from, flat]);
+            else if (REGISTRY_WORD.test(prev.value) && prev2 !== null && prev2.to <= prev.from
+              && blankBetween(prev2.to, prev.from) && HELM_WORD.test(prev2.value)) events.push([prev2.from, flat]);
           }
-          if (prev === null || prev.to > from || !blankBetween(prev.to, from)) login.reset();
-          for (const tool of login.feed(value, from, textLoginStart(value))) events.push([tool, flat]);
+          // The reader adds the tools it reads beside these. A word that touches the word before it is the rest of one shell word
+          // (`$(pwd)` then `/cfg`, or `$(brew --prefix)` then `/bin/docker`): only a word that starts a tool is fed, and it resets nothing.
+          // Any other touching word is the rest of the substitution's word, so it is not fed.
+          const touch = prev !== null && prev.to === from;
+          const tool = textLoginStart(value);
+          if (!touch || tool !== null) {
+            if (!touch && (prev === null || prev.to > from || !blankBetween(prev.to, from))) login.reset();
+            for (const toolIndex of login.feed(value, from, tool)) events.push([toolIndex, flat]);
+          }
+          prev2 = prev;
           prev = { from, to, value };
         }
       }, (at) => {
@@ -3760,8 +3781,20 @@ function secretArguments(array, baseAt) {
     if (!bases.has(i)) bases.set(i, baseAt(i));
     return bases.get(i);
   };
-  // the login subcommand of a login tool (`docker login`, `/usr/bin/docker login`, `docker --context x login`), or of helm after `registry`
-  // (`helm registry login`); a base name that is unknown may be any of them (createLoginReader)
+  // The login subcommand: the element before it is a login tool (`docker login`, `/usr/bin/docker login`), or it is `registry` after helm
+  // (`helm registry login`). The reader (createLoginReader) reads the options between them too; both are kept.
+  const loginAt = (i) => {
+    if (!(typeof array[i] === 'string' && /^login$/i.test(array[i]))) return false;
+    if (i >= 1 && typeof array[i - 1] === 'string') {
+      const base = baseOf(i - 1);
+      if (base === null || LOGIN_TOOL_NAME.test(base)) return true;
+    }
+    if (i >= 2 && typeof array[i - 1] === 'string' && /^registry$/i.test(array[i - 1]) && typeof array[i - 2] === 'string') {
+      const base = baseOf(i - 2);
+      return base === null || HELM_NAME.test(base);
+    }
+    return false;
+  };
   const login = createLoginReader();
   const loginStart = (i) => {
     const base = baseOf(i);
@@ -3794,7 +3827,10 @@ function secretArguments(array, baseAt) {
     if (first.size < needed.size) {
       for (const kind of programsOf(baseOf(i))) if (needed.has(kind) && !first.has(kind)) first.set(kind, i);
     }
-    if (needed.has('password') && !first.has('password') && login.feed(element, i, loginStart(i)).length > 0) first.set('password', i);
+    if (needed.has('password') && !first.has('password')) {
+      const read = login.feed(element, i, loginStart(i)).length > 0;
+      if (read || loginAt(i)) first.set('password', i);
+    }
     for (const rule of OPTION_RULES) {
       if (rule.program !== undefined && !(first.get(rule.program) < i)) continue;
       if (rule.alone.test(element)) {

@@ -1673,6 +1673,17 @@ describe('maskJevState: the decisions of the table, one by one', () => {
     expect(asArgv(['helm', 'registry', '--debug', 'login', '-p', SECRET])).toEqual(['helm', 'registry', '--debug', 'login', '-p', '***']);
     expect(asArgv(['helm', '--insecure-skip-tls-verify', 'registry', 'login', '-p', SECRET])).toEqual(['helm', '--insecure-skip-tls-verify', 'registry', 'login', '-p', '***']);
   });
+  it('masks the password of a login whose tool is glued to a substitution (`$(pwd)/docker`), in text and in arrays', () => {
+    // the word after a substitution is the rest of its shell word, and a tool name in it still starts the login
+    expect(asText(`$(brew --prefix)/bin/docker login -p ${SECRET}`)).toBe('$(brew --prefix)/bin/docker login -p ***');
+    expect(asText(`$(pwd)/docker login -p ${SECRET}`)).toBe('$(pwd)/docker login -p ***');
+    expect(asText(`$(pwd)/docker login -u u -p ${SECRET}`)).toBe('$(pwd)/docker login -u u -p ***');
+    expect(asText(`$(go env GOPATH)/bin/helm registry login -p ${SECRET}`)).toBe('$(go env GOPATH)/bin/helm registry login -p ***');
+    expect(asText(`\`pwd\`/nerdctl login -p ${SECRET}`)).toBe('`pwd`/nerdctl login -p ***');
+    expect(asText(`docker --config $(pwd)/docker login -p ${SECRET}`)).toBe('docker --config $(pwd)/docker login -p ***');
+    expect(asArgv(['$(pwd)/docker', 'login', '-p', SECRET])).toEqual(['$(pwd)/docker', 'login', '-p', '***']);
+    expect(asArgv(['$(pwd)/helm', 'registry', 'login', '-p', SECRET])).toEqual(['$(pwd)/helm', 'registry', 'login', '-p', '***']);
+  });
 });
 
 describe('maskJevState: random commands, each with one option, against the table', () => {
