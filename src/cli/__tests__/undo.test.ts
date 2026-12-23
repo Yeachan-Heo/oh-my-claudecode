@@ -118,4 +118,55 @@ describe('omc undo', () => {
     expect(result.message).toMatch(/would be overwritten.*b\.ts/);
     expect(readFileSync(join(repo, 'b.ts'), 'utf8')).toBe('mine\n');
   });
+
+  it('refuses when an ignored file sits where a directory of HEAD~1 is', () => {
+    // HEAD~1 has conf/a.json; the turn removes it. The user then writes an ignored file named conf.
+    mkdirSync(join(repo, 'conf'));
+    writeFileSync(join(repo, 'conf', 'a.json'), '{}\n');
+    commitAll('chore: add conf');
+    git(['rm', '-q', '-r', 'conf']);
+    writeFileSync(join(repo, '.gitignore'), 'conf\n');
+    commitAll(TURN_SUBJECT, ['OMC-Session: s1', 'OMC-Turn: 2']);
+    writeFileSync(join(repo, 'conf'), 'mine\n');
+
+    const result = undoLastAutoCommit(repo, { yes: true });
+
+    expect(result.code).toBe(1);
+    expect(result.message).toMatch(/would be overwritten.*conf\/a\.json/);
+    expect(readFileSync(join(repo, 'conf'), 'utf8')).toBe('mine\n');
+  });
+
+  it('refuses when a nested repository sits where a directory of HEAD~1 is', () => {
+    // HEAD~1 has lib/x.js; the turn removes it. The user then clones a repository into lib/.
+    mkdirSync(join(repo, 'lib'));
+    writeFileSync(join(repo, 'lib', 'x.js'), 'x0\n');
+    commitAll('chore: add lib');
+    git(['rm', '-q', '-r', 'lib']);
+    commitAll(TURN_SUBJECT, ['OMC-Session: s1', 'OMC-Turn: 2']);
+    mkdirSync(join(repo, 'lib'));
+    execFileSync('git', ['init', '-q'], { cwd: join(repo, 'lib') });
+    writeFileSync(join(repo, 'lib', 'x.js'), 'mine\n');
+
+    const result = undoLastAutoCommit(repo, { yes: true });
+
+    expect(result.code).toBe(1);
+    expect(result.message).toMatch(/would be overwritten.*lib\/x\.js/);
+    expect(readFileSync(join(repo, 'lib', 'x.js'), 'utf8')).toBe('mine\n');
+  });
+
+  it('refuses when an untracked directory sits where a file of HEAD~1 is', () => {
+    // HEAD~1 has the file c; the turn removes it. The user then creates a directory c with their own file.
+    writeFileSync(join(repo, 'c'), 'c0\n');
+    commitAll('chore: add c');
+    git(['rm', '-q', 'c']);
+    commitAll(TURN_SUBJECT, ['OMC-Session: s1', 'OMC-Turn: 2']);
+    mkdirSync(join(repo, 'c'));
+    writeFileSync(join(repo, 'c', 'mine.txt'), 'mine\n');
+
+    const result = undoLastAutoCommit(repo, { yes: true });
+
+    expect(result.code).toBe(1);
+    expect(result.message).toMatch(/would be overwritten by undo: c$/);
+    expect(readFileSync(join(repo, 'c', 'mine.txt'), 'utf8')).toBe('mine\n');
+  });
 });

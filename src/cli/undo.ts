@@ -23,6 +23,18 @@ function refuse(message: string): UndoResult {
   return { code: 1, message };
 }
 
+/**
+ * Whether an ancestor directory of `path` is untracked: a file (ignored or not) at that name, or a nested repository, which git
+ * lists as `name/`. A reset writing `path` would replace that entry.
+ */
+function hasUntrackedAncestor(path: string, untracked: ReadonlySet<string>): boolean {
+  for (let slash = path.indexOf('/'); slash > 0; slash = path.indexOf('/', slash + 1)) {
+    const ancestor = path.slice(0, slash);
+    if (untracked.has(ancestor) || untracked.has(`${ancestor}/`)) return true;
+  }
+  return false;
+}
+
 /** Undo the HEAD commit when it is an automatic turn commit; with yes false, only report what would be undone. */
 export function undoLastAutoCommit(cwd: string, options: { yes: boolean }): UndoResult {
   let root: string;
@@ -70,7 +82,7 @@ export function undoLastAutoCommit(cwd: string, options: { yes: boolean }): Undo
   } catch {
     return refuse('HEAD has no parent commit to return to; undo refused');
   }
-  const overwritten = previous.filter((path) => untracked.has(path) || untrackedDirs.has(path));
+  const overwritten = previous.filter((path) => untracked.has(path) || untrackedDirs.has(path) || hasUntrackedAncestor(path, untracked));
   if (overwritten.length > 0) {
     return refuse(`untracked file(s) would be overwritten by undo: ${overwritten.join(', ')}`);
   }
