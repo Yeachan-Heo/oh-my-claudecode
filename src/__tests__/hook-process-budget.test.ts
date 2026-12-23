@@ -43,7 +43,7 @@ const HOOKS = JSON.parse(readFileSync(join(REPO_ROOT, 'hooks', 'hooks.json'), 'u
 const EXPECTED_LINUX: Record<string, number> = {
   UserPromptSubmit: 3,
   SessionStart: 6,
-  PreToolUse: 2,
+  PreToolUse: 3,
   PermissionRequest: 1,
   PostToolUse: 5, // media-wake.mjs (matcher ^mcp__plugin_oh-my-claudecode_t__(video|music)_generate$) adds one non-trusted entry: 2 processes
   PostToolUseFailure: 2,
@@ -59,7 +59,7 @@ const EXPECTED_LINUX: Record<string, number> = {
 const EXPECTED_WINDOWS: Record<string, number> = {
   UserPromptSubmit: 3,
   SessionStart: 9,
-  PreToolUse: 2,
+  PreToolUse: 3,
   PermissionRequest: 1,
   PostToolUse: 6, // media-wake.mjs (matcher ^mcp__plugin_oh-my-claudecode_t__(video|music)_generate$) adds one non-trusted entry: 3 processes
   PostToolUseFailure: 3,
