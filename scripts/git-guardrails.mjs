@@ -417,6 +417,12 @@ function wrapperOption(spec, a) {
 // `+=`: the rest of the word is not read, so the test is linear in the word length, and a false match only blocks more.
 const isAssignment = (word) =>
   (word.length > 512 ? /^[A-Za-z_][A-Za-z0-9_]*(\[|\+?=)/ : /^[A-Za-z_][A-Za-z0-9_]*(\[[\s\S]*\])?\+?=/).test(word);
+// A NAME=value, NAME+=value or NAME[i]=value word (isAssignment) read as the name it sets and its value. The name of an append has no '+'; `append` tells it apart.
+function assignmentOf(word) {
+  const eq = word.indexOf('=');
+  const append = word[eq - 1] === '+';
+  return { name: word.slice(0, append ? eq - 1 : eq), value: word.slice(eq + 1), append };
+}
 const joinTexts = (first, second) => (first === undefined ? second : `${first}\n${second}`);
 // The shell text a text option runs: its value. For env -S the words after the option are the words env runs after the text, so they are
 // quoted and added to it, each one kept as one word.
@@ -741,12 +747,11 @@ function includesSource(words, from) {
 // A NAME=value word that sets a config location (a file, a system, or a home that git reads its config from), or an include: a GIT_CONFIG_KEY_n with
 // an include key, or GIT_CONFIG_PARAMETERS with one.
 function setsSourceWord(word) {
-  const eq = word.indexOf('=');
-  if (eq === -1) return false;
-  const name = word.slice(0, eq);
+  if (!word.includes('=')) return false;
+  const { name, value } = assignmentOf(word);
   if (CONFIG_LOCATION_NAMES.includes(name)) return true;
-  if (/^GIT_CONFIG_KEY_\d+$/.test(name)) return INCLUDE_VALUE.test(word.slice(eq + 1));
-  return name === 'GIT_CONFIG_PARAMETERS' && INCLUDE_VALUE.test(word.slice(eq + 1));
+  if (/^GIT_CONFIG_KEY_\d+$/.test(name)) return INCLUDE_VALUE.test(value);
+  return name === 'GIT_CONFIG_PARAMETERS' && INCLUDE_VALUE.test(value);
 }
 
 // The shell assignments that stay for the rest of the text: export, declare, typeset, local and readonly words, and a bare NAME=value (no command word).
@@ -783,12 +788,14 @@ function assignedValues(commands, inherited = new Map()) {
   const assigned = new Map(inherited);
   for (const words of commands) {
     for (const word of assigningWords(words)) {
-      const eq = word.indexOf('=');
-      const name = word.slice(0, eq);
-      const value = word.slice(eq + 1);
+      const { name, value, append } = assignmentOf(word);
+      // NAME+=value appends to the value in effect, and the guard cannot read that value: the environment may set it, and the text may unset it before
+      // the append. Composing the append with the values the text gives would be a guess, so the value is stored as unknown (UNDECODED), and the readers
+      // of the name refuse it (unreadableConfig, hookConfigLabel).
+      const known = append ? UNDECODED + value : value;
       // The same assignment read twice (the words of a command, and again through the inherited assignments that hold them) is one value.
       const values = assigned.get(name) ?? [];
-      if (!values.includes(value)) assigned.set(name, [...values, value]);
+      if (!values.includes(known)) assigned.set(name, [...values, known]);
     }
   }
   if (writesConfigSource(commands)) assigned.set(CONFIG_WRITTEN, ['']);
@@ -886,6 +893,8 @@ function configParameterItems(text) {
 
 // A name a shell may change before git reads it: a $ or a backtick, or an undecoded word. The guard does not expand a name, so it cannot read it.
 const unreadableName = (name) => name.includes(UNDECODED) || /[$`]/.test(name);
+// A value the guard cannot read (an append, see assignedValues): it holds UNDECODED.
+const unknownValue = (value) => value.includes(UNDECODED);
 
 // Whether a setting that may define an alias cannot be read: a -c setting or a --config-env setting without '=' or with a name that unreadableName
 // refuses; a GIT_CONFIG_KEY_n with such a name, or with no GIT_CONFIG_VALUE_n in the text (its value comes from outside the command); a GIT_CONFIG_PARAMETERS
@@ -895,13 +904,16 @@ function unreadableConfig(invocation, assigned) {
     const text = setting ?? env;
     const eq = text.indexOf('=');
     if (eq === -1 || unreadableName(text.slice(0, eq))) return true;
+    if (env !== undefined && (assigned.get(env.slice(eq + 1)) ?? []).some(unknownValue)) return true;
   }
   for (const [name, keys] of assigned) {
     const number = /^GIT_CONFIG_KEY_(\d+)$/.exec(name)?.[1];
     if (number === undefined) continue;
-    if (keys.some(unreadableName) || !assigned.has(`GIT_CONFIG_VALUE_${number}`)) return true;
+    const values = assigned.get(`GIT_CONFIG_VALUE_${number}`);
+    if (keys.some(unreadableName) || values === undefined || values.some(unknownValue)) return true;
   }
   for (const value of assigned.get('GIT_CONFIG_PARAMETERS') ?? []) {
+    if (unknownValue(value)) return true;
     const items = configParameterItems(value);
     if (items === null) return true;
     if (items.some((item) => item.indexOf('=') === -1 || unreadableName(item.slice(0, item.indexOf('='))))) return true;

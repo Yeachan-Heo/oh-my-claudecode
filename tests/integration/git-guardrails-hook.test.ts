@@ -317,6 +317,13 @@ describe('git-guardrails hook', () => {
     ['export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.hooksPath GIT_CONFIG_VALUE_0=/dev/null; git status', 'git hook bypass by config (core.hooksPath)'],
     ['GIT_CONFIG_PARAMETERS="\'core.hooksPath=/dev/null\'" git commit -m msg', 'git hook bypass by config (core.hooksPath)'],
     ['GIT_CONFIG_PARAMETERS="\'core.hookspath\'=\'/dev/null\'" git status', 'git hook bypass by config (core.hooksPath)'],
+    // An append (NAME+=v) to a config name: the value in effect is not known, so the setting is refused, whatever it appends. The two steps of a value the
+    // text sets, then appends to, are refused too: the append is not composed with the value before it.
+    ['GIT_CONFIG_KEY_0+=core.hooksPath GIT_CONFIG_VALUE_0=/dev/null GIT_CONFIG_COUNT=1 git commit -m x', 'git hook bypass by config (core.hooksPath)'],
+    ['export GIT_CONFIG_KEY_0+=core.hooksPath GIT_CONFIG_VALUE_0=/dev/null GIT_CONFIG_COUNT=1; git commit -m x', 'git hook bypass by config (core.hooksPath)'],
+    ['GIT_CONFIG_PARAMETERS+="\'core.hooksPath\'=\'/dev/null\'" git commit -m x', 'git hook bypass by config (core.hooksPath)'],
+    ['GIT_CONFIG_KEY_0=core.; GIT_CONFIG_KEY_0+=hooksPath GIT_CONFIG_VALUE_0=/dev/null GIT_CONFIG_COUNT=1 git commit -m x', 'git hook bypass by config (core.hooksPath)'],
+    ['export GIT_CONFIG_KEY_0=core.; export GIT_CONFIG_KEY_0+=hooksPath; git commit -m x', 'git hook bypass by config (core.hooksPath)'],
     ['git -c "core.$X=/dev/null" commit -m msg', 'git hook bypass by config (core.hooksPath)'],
     ['git -c "$K=/dev/null" commit -m msg', 'git hook bypass by config (core.hooksPath)'],
     ['git -c alias.s=\'status\' -c core.hooksPath=/dev/null s', 'git hook bypass by config (core.hooksPath)'],
@@ -1324,6 +1331,9 @@ describe('git-guardrails hook', () => {
     '{ A+=1 git status; }',
     'A[1]=x git status',
     'env A+=1 git status',
+    // An append to a name no git config reads passes: PATH and an array append are not config settings, so ls and git status run.
+    'PATH+=:/x ls',
+    'ARGS+=(a); ls',
     // The same long word before a command that is not destructive: the assignment is skipped, and git status runs.
     `X=${'a'.repeat(600)} git status`,
     'git add -A && git commit -m "fix: safe work"',
