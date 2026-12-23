@@ -46,6 +46,20 @@ function message(overrides: Partial<InboundMessage> = {}): InboundMessage {
   };
 }
 
+describe("resolveRoute with a session target", () => {
+  it("takes a session whose registry entry has an empty pane id as no pane", () => {
+    const [route] = parseReplyRoutes([{ ...TELEGRAM_ROUTE, target: { session: "run-1" } }]);
+
+    expect(resolveRoute(message(), [route], () => "")?.paneId).toBeNull();
+  });
+
+  it("returns the pane of the session's registry entry", () => {
+    const [route] = parseReplyRoutes([{ ...TELEGRAM_ROUTE, target: { session: "run-1" } }]);
+
+    expect(resolveRoute(message(), [route], () => "%9")?.paneId).toBe("%9");
+  });
+});
+
 describe("parseReplyRoutes", () => {
   it("rejects a telegram route without allowFrom, because telegram has no sender check today", () => {
     expect(() => parseReplyRoutes([{ ...TELEGRAM_ROUTE, allowFrom: undefined }])).toThrow(
