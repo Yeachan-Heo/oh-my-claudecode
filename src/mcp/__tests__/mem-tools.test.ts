@@ -191,6 +191,26 @@ describe('mem_search layer argument', () => {
     const result = await callTool('mem_search', { query: 'postgres', layer: 'transcript-000000000000' });
     expect(result.isError).toBe(true);
   });
+
+  it('finds its own observation behind more than 20 newer rows of other sessions', async () => {
+    const db = openEvents(getOmcRoot(PROJECT_ROOT))!;
+    try {
+      const insertObservation = db.prepare(
+        'INSERT INTO observations (session, ts, type, title, narrative, files, concepts) VALUES (?, ?, ?, ?, ?, ?, ?)',
+      );
+      for (let i = 0; i < 25; i += 1) {
+        insertObservation.run('sess-other', Date.parse('2026-12-02T10:00:00.000Z') + i * 1000, 'discovery', `Other ${i}`, 'postgres postgres postgres pool timed out', '', '');
+      }
+    } finally {
+      closeEvents(db);
+    }
+    const search = await callTool('mem_search', { query: 'postgres', layer: 'observation' });
+    expect(search.isError).toBeFalsy();
+    expect(search.content[0].text).toContain('Pool timeout');
+    expect(search.content[0].text).not.toContain('Other ');
+    const entry = await callTool('mem_get', { ids: [firstId(search.content[0].text)] });
+    expect(entry.content[0].text).toContain('postgres pool timed out');
+  });
 });
 
 describe('mem-search skill', () => {

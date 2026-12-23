@@ -1,5 +1,6 @@
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
-import { homedir } from 'node:os';
+import { execFileSync } from 'node:child_process';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { acquireLease } from '../../scripts/lib/auto-memory-store.mjs';
@@ -18,6 +19,7 @@ import {
   summaryRows,
 } from '../../scripts/lib/observation-store.mjs';
 import { getMem, indexMemSources, openMemStore, searchMem } from '../../src/features/mem-search/index.js';
+import { encodeProjectPath } from '../../src/utils/encode-project-path.js';
 import { getOmcRoot } from '../../src/lib/worktree-paths.js';
 
 const ON = { OMC_OBSERVATIONS: '1' };
@@ -80,16 +82,35 @@ describe('observer output parsing', () => {
 describe('observer run', () => {
   let root: string;
   let omcRoot: string;
+  let savedClaudeConfigDir: string | undefined;
+  let savedStateDir: string | undefined;
 
+  // Each test has its own state root and Claude config dir, so no test sees another test's events, calls or leases.
   beforeEach(() => {
-    root = mkdtempSync(join(homedir(), 'omc-observer-'));
+    root = mkdtempSync(join(tmpdir(), 'omc-observer-'));
+    execFileSync('git', ['init', '-q'], { cwd: root, stdio: 'ignore' });
+    savedClaudeConfigDir = process.env.CLAUDE_CONFIG_DIR;
+    savedStateDir = process.env.OMC_STATE_DIR;
+    process.env.CLAUDE_CONFIG_DIR = join(root, 'claude');
+    process.env.OMC_STATE_DIR = join(root, 'state');
     omcRoot = getOmcRoot(root);
   });
 
   afterEach(() => {
+    if (savedClaudeConfigDir === undefined) delete process.env.CLAUDE_CONFIG_DIR;
+    else process.env.CLAUDE_CONFIG_DIR = savedClaudeConfigDir;
+    if (savedStateDir === undefined) delete process.env.OMC_STATE_DIR;
+    else process.env.OMC_STATE_DIR = savedStateDir;
     rmSync(root, { recursive: true, force: true });
     vi.restoreAllMocks();
   });
+
+  // The transcript of a session of root. The mem index owns a session's observation rows only when this transcript exists.
+  function writeSessionTranscript(session: string) {
+    const projects = join(root, 'claude', 'projects', encodeProjectPath(root));
+    mkdirSync(projects, { recursive: true });
+    writeFileSync(join(projects, `${session}.jsonl`), `${JSON.stringify({ type: 'user', sessionId: session, timestamp: '2026-12-01T10:00:00.000Z', cwd: root, message: { role: 'user', content: 'start' } })}\n`);
+  }
 
   function seed(session: string, count: number, ts = 1000) {
     const db = openEvents(omcRoot)!;
@@ -251,6 +272,7 @@ describe('observer run', () => {
 
   it('stores the observations under the ids that mem_get reads', async () => {
     seed('s1', 3);
+    writeSessionTranscript('s1');
     const runModel = vi.fn(async () => answer(observationXml(3)));
 
     await runObserver({ omcRoot, directory: root, env: ON, runModel, isOff: noOff });
@@ -423,6 +445,7 @@ describe('observer run', () => {
 
   it('masks a key and a private block in the model answer before they are stored and indexed', async () => {
     seed('s1', 1);
+    writeSessionTranscript('s1');
     const runModel = vi.fn(async () => answer('<observation><type>decision</type><title>key sk-ant-api03-AAAAAAAAAAAAAAAAAAAA</title><narrative>token <private>hidden detail</private> kept</narrative><files>a.ts</files><concepts>auth</concepts></observation><summary><learned>sk-ant-api03-BBBBBBBBBBBBBBBBBBBB and <private>hidden learning</private></learned></summary>'));
 
     await runObserver({ omcRoot, directory: root, env: ON, runModel, isOff: noOff });
@@ -446,6 +469,7 @@ describe('observer run', () => {
       closeStore(store);
     }
     const stored = JSON.stringify([observation, summary]) + indexed;
+    expect(indexed).toContain('kept');
     expect(stored).not.toContain('AAAAAAAAAAAAAAAAAAAA');
     expect(stored).not.toContain('BBBBBBBBBBBBBBBBBBBB');
     expect(stored).not.toContain('hidden');

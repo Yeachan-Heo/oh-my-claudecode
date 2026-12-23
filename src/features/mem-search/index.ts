@@ -245,7 +245,10 @@ export interface MemSearchOptions {
   limit?: number;
 }
 
-/** The rows of the project that match the query, best first, one per row id. */
+/**
+ * The rows of the project that match the query, best first, one per row id. An observation or summary row counts only when its
+ * session belongs to the project; the filter runs before the limit, so other projects' rows never take a slot.
+ */
 export function searchMem(store: FtsStore | null, projectRoot: string, options: MemSearchOptions): MemHit[] {
   const limit = options.limit ?? 10;
   if (!Number.isInteger(limit) || limit < 1 || limit > 20) throw new TypeError('limit must be 1..20');
@@ -261,7 +264,7 @@ export function searchMem(store: FtsStore | null, projectRoot: string, options: 
     if (hit.key === null || seen.has(hit.key)) continue;
     seen.add(hit.key);
     const row = getRow(store, hit.key);
-    if (!row) continue;
+    if (!row || !isProjectRow(store, projectRoot, row)) continue;
     out.push({ id: row.key, kind: row.kind, created: row.created, session: row.session, title: titleOf(row.text) });
     if (out.length === limit) break;
   }

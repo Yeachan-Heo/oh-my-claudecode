@@ -11,7 +11,6 @@ import {
   indexMemSources,
   memProjectRoot,
   openMemStore,
-  ownsSession,
   searchMem,
   timelineMem,
   titleOf,
@@ -59,8 +58,6 @@ function withIndex<T>(workingDirectory: string | undefined, use: (store: FtsStor
   }
 }
 
-// searchMem's largest limit: observation and summary rows of other projects are dropped after it, so it is the candidate count.
-const OBSERVER_CANDIDATES = 20;
 const memSearchSchema = {
   query: z.string().min(1).describe('Words to find in prior transcripts'),
   since: z.string().optional().describe('Only rows since a duration (7d, 24h) or a date'),
@@ -100,14 +97,7 @@ export function createMemTools(workingDirectory?: string) {
       try {
         return withIndex(workingDirectory, (store, root) => {
           const limit = input.limit ?? 10;
-          const hits = searchMem(store, root, {
-            query: input.query,
-            kind: input.layer,
-            since,
-            limit: input.layer === undefined ? limit : OBSERVER_CANDIDATES,
-          })
-            .filter((hit) => input.layer === undefined || ownsSession(store, root, hit.session))
-            .slice(0, limit);
+          const hits = searchMem(store, root, { query: input.query, kind: input.layer, since, limit });
           if (hits.length === 0) return ok('mem_search', 'no rows match', LIST_BYTES);
           return ok('mem_search', hits.map((hit) => listLine(hit, hit.title)).join('\n'), LIST_BYTES);
         });
