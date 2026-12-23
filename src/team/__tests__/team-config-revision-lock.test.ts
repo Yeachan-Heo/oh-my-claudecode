@@ -101,7 +101,7 @@ describe('team config revision transaction', () => {
 
   it.each([
     ['launch_attempt_id', ''],
-    ['provider', 'unknown-provider'],
+    ['provider', 'Unknown Provider'],
     ['launch_descriptor', { schema_version: 1, provider: 'codex', model: null, binary: '', args: [] }],
   ] as const)('rejects malformed scale-down worker %s evidence', (field, value) => {
     const worker = {
