@@ -5,7 +5,6 @@ import { join } from "path";
 import { LOG_FILE, SCOPES, loadToolPolicyConfig, scopePath, setPolicyEnabled, summarizeToolPolicyLog } from "../../../scripts/lib/tool-policy.mjs";
 // @ts-expect-error the tool policy core is a standalone hook-safe JavaScript module
 import { POLICIES } from "../../../scripts/lib/tool-policy-catalog.mjs";
-// @ts-expect-error the state root resolver is a standalone hook-safe JavaScript module
 import { resolveOmcStateRoot } from "../../../scripts/lib/state-root.mjs";
 
 interface PolicyInfo {
