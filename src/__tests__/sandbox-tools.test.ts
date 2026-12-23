@@ -1,5 +1,5 @@
 /**
- * The sandbox tools (sandbox_run, sandbox_batch, store_add): their registration behind OMC_ENABLE_TOOLS=sandbox and
+ * The sandbox tools (sandbox_run, sandbox_batch, store_add): their registration behind OMC_ENABLE_TOOLS=sandbox-run and
  * OMC_DISABLE_TOOLS, the run of python, node and bash in a child process with a 30 s limit, and the reply of a large
  * output: its best chunks for `intent` and its sha, which output_fetch reads back from the output index.
  */
@@ -23,8 +23,8 @@ vi.mock('node:http', async (importOriginal) => ({ ...(await importOriginal<typeo
 vi.mock('node:https', async (importOriginal) => ({ ...(await importOriginal<typeof import('node:https')>()), request: net.request }));
 
 const SWITCHES = ['OMC_STATE_DIR', 'OMC_ENABLE_TOOLS', 'OMC_DISABLE_TOOLS', 'OMC_OUTPUT_INDEX'] as const;
-// The sandbox group alone: its replies name output_fetch and output_search, which it registers without OMC_OUTPUT_INDEX.
-const SANDBOX = { OMC_ENABLE_TOOLS: 'sandbox' };
+// The sandbox-run group alone: its replies name output_fetch and output_search, which it registers without OMC_OUTPUT_INDEX.
+const SANDBOX = { OMC_ENABLE_TOOLS: 'sandbox-run' };
 const REPLY_MAX_BYTES = 3000;
 const bytes = (text: string) => Buffer.byteLength(text, 'utf8');
 
@@ -72,20 +72,20 @@ const runCreated = (word: string): number | undefined => {
 };
 
 describe('sandbox tools: registration', () => {
-  it('are not registered without OMC_ENABLE_TOOLS=sandbox', () => {
+  it('are not registered without OMC_ENABLE_TOOLS=sandbox-run', () => {
     for (const env of [{}, { OMC_ENABLE_TOOLS: 'sqlite' }]) {
       const names = buildAllTools(env).map((tool) => tool.name);
       expect(names, JSON.stringify(env)).not.toContain('sandbox_run');
     }
   });
 
-  it('are registered with OMC_ENABLE_TOOLS=sandbox in the sandbox category, with destructiveHint', () => {
+  it('are registered with OMC_ENABLE_TOOLS=sandbox-run in the sandbox-run category, with destructiveHint', () => {
     const tool = toolNamed('sandbox_run');
-    expect(tool.category).toBe('sandbox');
+    expect(tool.category).toBe('sandbox-run');
     expect(tool.annotations?.destructiveHint).toBe(true);
   });
 
-  it('register the output tools once with the sandbox group alone, and OMC_DISABLE_TOOLS=output hides them', () => {
+  it('register the output tools once with the sandbox-run group alone, and OMC_DISABLE_TOOLS=output hides them', () => {
     const names = buildAllTools(SANDBOX).map((tool) => tool.name);
     expect(names.filter((name) => name === 'output_search')).toHaveLength(1);
     expect(names.filter((name) => name === 'output_fetch')).toHaveLength(1);
@@ -98,9 +98,9 @@ describe('sandbox tools: registration', () => {
     expect(enabled).toContain('sandbox_run');
   });
 
-  it('are hidden by OMC_DISABLE_TOOLS=sandbox and only by it', () => {
+  it('are hidden by OMC_DISABLE_TOOLS=sandbox-run and only by it', () => {
     const tools = buildAllTools(SANDBOX);
-    const disabled = getEnabledTools('sandbox', tools).map((tool) => tool.name);
+    const disabled = getEnabledTools('sandbox-run', tools).map((tool) => tool.name);
     expect(disabled).not.toContain('sandbox_run');
     const other = getEnabledTools('lsp', tools).map((tool) => tool.name);
     expect(other).toContain('sandbox_run');
@@ -251,9 +251,9 @@ describe('sandbox_run: a child process with a 30 s limit', () => {
 });
 
 describe('sandbox_batch: commands in order, their outputs in the index, hits for queries', () => {
-  it('is registered in the sandbox category with destructiveHint', () => {
+  it('is registered in the sandbox-run category with destructiveHint', () => {
     const tool = toolNamed('sandbox_batch');
-    expect(tool.category).toBe('sandbox');
+    expect(tool.category).toBe('sandbox-run');
     expect(tool.annotations?.destructiveHint).toBe(true);
   });
 
@@ -326,9 +326,9 @@ describe('store_add: files, directories and URLs as doc: sources', () => {
     net.request.mockReset();
   });
 
-  it('is registered in the sandbox category with destructiveHint', () => {
+  it('is registered in the sandbox-run category with destructiveHint', () => {
     const tool = toolNamed('store_add');
-    expect(tool.category).toBe('sandbox');
+    expect(tool.category).toBe('sandbox-run');
     expect(tool.annotations?.destructiveHint).toBe(true);
   });
 

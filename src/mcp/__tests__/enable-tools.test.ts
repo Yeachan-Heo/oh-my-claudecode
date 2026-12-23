@@ -93,7 +93,7 @@ const BUDGET_BYTES: Record<string, number> = {
   effect: 1300,
   artifact: 1800,
   mem: 2400,
-  sandbox: 2400,
+  'sandbox-run': 2400,
 };
 
 let savedHome: string | undefined;

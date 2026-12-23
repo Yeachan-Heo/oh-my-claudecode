@@ -45,6 +45,7 @@ export const TOOL_CATEGORIES = {
   ACP: 'acp',
   BINARY: 'binary',
   SANDBOX: 'sandbox',
+  SANDBOX_RUN: 'sandbox-run',
   EFFECT: 'effect',
   ARTIFACT: 'artifact',
   MEM: 'mem',

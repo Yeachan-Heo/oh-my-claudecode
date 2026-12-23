@@ -113,7 +113,7 @@ export function buildAllTools(env: OptInEnv = process.env): ToolDef[] {
     ...(env.OMC_AGENT_YIELD === '1'
       ? [{ ...(agentYieldTool as unknown as ToolDef), category: TOOL_CATEGORIES.AGENT }]
       : []),
-    // Opt-in: the output tools are registered with OMC_OUTPUT_INDEX=1 or the sandbox group when the server starts.
+    // Opt-in: the output tools are registered with OMC_OUTPUT_INDEX=1 or the sandbox-run group when the server starts.
     ...(outputToolsEnabled(env)
       ? tagCategory(outputTools as unknown as ToolDef[], TOOL_CATEGORIES.OUTPUT)
       : []),

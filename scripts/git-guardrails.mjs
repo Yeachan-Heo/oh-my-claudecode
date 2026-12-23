@@ -165,12 +165,12 @@ function guardMessage(label, activeMode) {
 }
 
 // The bash commands of a hook input: the command of a Bash call, or the bash runs of a sandbox call. A sandbox tool of this server is
-// judged only while the sandbox group is enabled; a sandbox tool of another server is not ours to judge.
+// judged only while the sandbox-run group is enabled; a sandbox tool of another server is not ours to judge.
 function commandsFromPayload(payload) {
   if (!payload || typeof payload !== 'object') return [];
   const toolName = typeof payload.tool_name === 'string' ? payload.tool_name : '';
   if (SANDBOX_TOOL_PATTERN.test(toolName)) {
-    if (!isToolGroupEnabled('sandbox', process.env.OMC_ENABLE_TOOLS, process.env.OMC_DISABLE_TOOLS)) return [];
+    if (!isToolGroupEnabled('sandbox-run', process.env.OMC_ENABLE_TOOLS, process.env.OMC_DISABLE_TOOLS)) return [];
     return sandboxRuns(toolName, payload.tool_input ?? payload.toolInput)
       .filter((run) => run.language === 'bash' && run.code !== '')
       .map((run) => run.code);

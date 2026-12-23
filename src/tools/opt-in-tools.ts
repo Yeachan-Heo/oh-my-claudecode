@@ -53,7 +53,8 @@ const GROUP_INSTRUCTIONS: Record<string, string> = {
   [TOOL_CATEGORIES.BINARY]: 'binary: binary_open uses Ghidra.',
   [TOOL_CATEGORIES.ARTIFACT]: 'artifact: artifact_publish, _list, _delete.',
   [TOOL_CATEGORIES.MEM]: 'mem: mem_search, _timeline, _get on transcripts.',
-  [TOOL_CATEGORIES.SANDBOX]: 'sandbox: sandbox_run, _batch run code (pass intent for large output); store_add indexes files/URLs; sandbox_snapshot, _fork, _list, _release, _destroy: worktrees.',
+  [TOOL_CATEGORIES.SANDBOX]: 'sandbox: snapshot, fork, destroy, release and list worktrees.',
+  [TOOL_CATEGORIES.SANDBOX_RUN]: 'sandbox-run: sandbox_run, _batch run code (pass intent for big output); store_add indexes files/URLs; output_search, _fetch.',
   [TOOL_CATEGORIES.EFFECT]: 'effect: effect_commit sends a protected effect.',
   [TOOL_CATEGORIES.MEMORY_DIRECTIVES]: 'memory-directives: project_memory_remove_directive.',
   [TOOL_CATEGORIES.PATCH]: 'patch: apply_patch and _undo.',
@@ -121,17 +122,17 @@ export function buildOptInTools(env: OptInEnv = process.env): ToolDef[] {
       : []),
     ...(isToolGroupEnabled(TOOL_CATEGORIES.MEM, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS)
       ? tagCategory(memTools as unknown as ToolDef[], TOOL_CATEGORIES.MEM) : []),
-    ...(isToolGroupEnabled(TOOL_CATEGORIES.SANDBOX, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS)
-      ? tagCategory(sandboxTools as unknown as ToolDef[], TOOL_CATEGORIES.SANDBOX) : []),
+    ...(isToolGroupEnabled(TOOL_CATEGORIES.SANDBOX_RUN, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS)
+      ? tagCategory(sandboxTools as unknown as ToolDef[], TOOL_CATEGORIES.SANDBOX_RUN) : []),
   ];
 }
 
 /**
- * The output tools (output_search, output_fetch) are on with OMC_OUTPUT_INDEX=1, and with the sandbox group, whose replies name
+ * The output tools (output_search, output_fetch) are on with OMC_OUTPUT_INDEX=1, and with the sandbox-run group, whose replies name
  * them. OMC_DISABLE_TOOLS=output still hides them, by their category. Each registry adds them once, from this function.
  */
 export function outputToolsEnabled(env: OptInEnv = process.env): boolean {
-  return env.OMC_OUTPUT_INDEX === '1' || isToolGroupEnabled(TOOL_CATEGORIES.SANDBOX, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS);
+  return env.OMC_OUTPUT_INDEX === '1' || isToolGroupEnabled(TOOL_CATEGORIES.SANDBOX_RUN, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS);
 }
 
 /** Named in OMC_ENABLE_TOOLS and not disabled; the acp group also needs the ACP switch OMC_ACP=1. */

@@ -82,7 +82,7 @@ function callTool(
   }
   return spawnSync(process.execPath, [SCRIPT_PATH], {
     input: JSON.stringify(payload),
-    env: hookEnv({ OMC_ROLE_BASH_GUARD: 'deny', OMC_ENABLE_TOOLS: 'sandbox', ...extraEnv }),
+    env: hookEnv({ OMC_ROLE_BASH_GUARD: 'deny', OMC_ENABLE_TOOLS: 'sandbox-run', ...extraEnv }),
     encoding: 'utf8',
     timeout: 60000,
     windowsHide: true,
@@ -119,7 +119,7 @@ function callGitHook(
   };
   return spawnSync(process.execPath, [RUNNER, GIT_HOOK], {
     input: JSON.stringify(payload),
-    env: hookEnv({ OMC_ENABLE_TOOLS: 'sandbox', ...extraEnv }),
+    env: hookEnv({ OMC_ENABLE_TOOLS: 'sandbox-run', ...extraEnv }),
     encoding: 'utf8',
     timeout: 60000,
     windowsHide: true,
@@ -190,7 +190,7 @@ describe('sandbox guard (pre-tool-enforcer.mjs)', () => {
     expect(reasonOf(callTool(SANDBOX_BATCH, { commands: ['echo ok'], queries: [] }, EXPLORE))).toBeNull();
   });
 
-  it('judges only the sandbox tools of this server, and only while the sandbox group is enabled', () => {
+  it('judges only the sandbox tools of this server, and only while the sandbox-run group is enabled', () => {
     expect(reasonOf(callTool('mcp__inny__sandbox_run', { language: 'python', code: 'import subprocess' }))).toBeNull();
     expect(reasonOf(callTool('mcp__inny__sandbox_run', { language: 'bash', code: 'rm -rf /' }, EXPLORE))).toBeNull();
     expect(reasonOf(callTool(SANDBOX_RUN, { language: 'python', code: 'import subprocess' }, null, { OMC_ENABLE_TOOLS: undefined }))).toBeNull();
@@ -244,7 +244,7 @@ describe('sandbox tools under the git guardrails hook, with the other hooks off'
     }
   });
 
-  it('gives no git verdict to a python run, a sandbox tool of another server, or a sandbox group that is off', () => {
+  it('gives no git verdict to a python run, a sandbox tool of another server, or a sandbox-run group that is off', () => {
     const explicit = { OMC_GIT_GUARDRAILS: '1' };
     expect(gitRefusalOf(callGitHook(SANDBOX_RUN, { language: 'python', code: 'print("git reset --hard")' }, projectDir, explicit))).toBeNull();
     expect(gitRefusalOf(callGitHook('mcp__inny__sandbox_run', { language: 'bash', code: 'git reset --hard' }, projectDir, explicit))).toBeNull();

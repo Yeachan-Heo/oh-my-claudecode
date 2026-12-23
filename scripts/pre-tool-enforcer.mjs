@@ -3494,7 +3494,7 @@ async function bashCommandChecks(command, data, cwd, stateDir) {
   return { notes };
 }
 
-// Sandbox guard (sandbox_run and sandbox_batch of this server, judged while the sandbox group is enabled). A python or node program that
+// Sandbox guard (sandbox_run and sandbox_batch of this server, judged while the sandbox-run group is enabled). A python or node program that
 // imports a module on the deny list is refused. A bash run gets the checks of the Bash tool (bashCommandChecks), the Bash intercept
 // (OMC_BASH_INTERCEPT) included; the role profiles of a bash run are in evaluateRoleBashGuard. Returns the hook output of a deny, or null;
 // the notes of the checks ride on the output of a passing call. In the careful mode (sessionGuard) the label of a destructive bash run is
@@ -3505,7 +3505,7 @@ let sandboxCarefulLabel = null;
 async function evaluateSandboxGuard(toolName, data, stateDir, sessionGuard, directory) {
   sandboxCarefulLabel = null;
   if (!SANDBOX_TOOL_PATTERN.test(toolName)) return null;
-  if (!isToolGroupEnabled('sandbox', process.env.OMC_ENABLE_TOOLS, process.env.OMC_DISABLE_TOOLS)) return null;
+  if (!isToolGroupEnabled('sandbox-run', process.env.OMC_ENABLE_TOOLS, process.env.OMC_DISABLE_TOOLS)) return null;
   try {
     const rules = bashInterceptRules().rules;
     const cwd = typeof data.cwd === 'string' && data.cwd !== '' ? data.cwd : directory;
