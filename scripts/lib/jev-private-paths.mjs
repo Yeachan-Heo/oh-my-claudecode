@@ -10,7 +10,8 @@
  * dot and more of the name); what stands before it is not checked, so a relative entry also counts after a
  * separator ("./name/a"). An entry shorter than three characters without its trailing separators ("/", "C:", "~/")
  * is skipped: it would hide too much. The first 200 entries are read. Only the name of a path is hidden, not what
- * was read from a file under it. Not recognized: any other percent-encoded character, HTML entities, base64,
+ * was read from a file under it (pruningExcerpt withholds the excerpt of a private file). Not recognized: any other
+ * percent-encoded character, HTML entities, base64,
  * environment variables ($HOME, %USERPROFILE%), "." and ".." segments
  * inside a path and a path written relative to a directory above the listed one.
  */
@@ -53,13 +54,18 @@ export function privatePathMask(env) {
     .map((entry) => normalize(entry.trim()))
     // Only an entry with a name after "~/" stands for a home directory: "~" and "~/" are short entries, skipped below.
     .flatMap((entry) => (entry.startsWith('~/') ? [entry, ...homeDirectories(env).map((home) => normalize(home + entry.slice(1)))] : [entry]))
-    .flatMap(driveForms)
-    .filter((form) => form.length >= 3);
+    // An entry shorter than three characters ("/", "C:", "~/") is skipped; its other spellings are not added to it.
+    .filter((entry) => entry.length >= 3)
+    .flatMap(driveForms);
   if (forms.length === 0) return undefined;
   const sources = [...new Set(forms)].map((form) => {
     const body = form.split('/').map(escapeRegExp).join('/+');
     // "/..." starts at the first separator of a run only, so the scan of a long run is linear; any other entry may
     // follow one ("./name", "file:///C:/...").
+    // A form with a drive letter names its place only as a whole name: no name character before it ("bindings/c/src" is not
+    // "/c/src", "id:/x" is not "d:/x"). A WSL form ("/mnt/x") has no left boundary: a UNC path has a distribution name before it.
+    if (/^[a-z]:/i.test(form)) return `(?<![\\p{L}\\p{N}_-])${body}`;
+    if (/^\/[a-z](?:\/|$)/i.test(form)) return `(?<![\\p{L}\\p{N}_/-])${body}`;
     return form.startsWith('/') ? `(?<!/)${body}` : body;
   });
   // The path, what is under it to the end of the token, and never a part of a longer name.
@@ -79,15 +85,31 @@ export function privatePathMask(env) {
   return (text) => text.split(PRIVATE_PATH_MARKER).map(hide).join(PRIVATE_PATH_MARKER);
 }
 
+// A shell call: its command is not read for the paths it names, so its result is withheld while an entry is set.
+const SHELL_TOOLS = new Set(['bash', 'powershell', 'monitor']);
+// A search that is given no path searches the directory the call runs in.
+const SEARCH_TOOLS = new Set(['grep', 'glob']);
+const ABSOLUTE_PATH = /^(?:[\\/]|~|[a-z]:)/i;
+const textsOf = (value) => (typeof value === 'string' ? [value] : value && typeof value === 'object' ? Object.values(value).flatMap(textsOf) : []);
+
 /**
- * The excerpt that context-pruning sends for a tool result: empty when filePath is a private path (its name and the start
- * of its text are withheld together), otherwise the text with the private paths hidden. The mask runs before anything is
- * cut, so a cut cannot leave a part of a path.
+ * The excerpt that context-pruning sends for a tool result of `call` ({ tool, input, cwd }): the text with the private paths
+ * hidden, or nothing when the result may be the contents of a private file. Nothing is sent for a shell call; for a call
+ * whose input names a private path (file_path, path, pattern, command, ...); and for a call that reaches a file relative to
+ * the directory it runs in (a relative file_path, or a Grep or Glob without a path) while that directory is private or not
+ * known. The name and the start of the text are withheld together. The mask runs before anything is cut, so a cut cannot
+ * leave a part of a path.
  */
-export function pruningExcerpt(text, filePath, env) {
+export function pruningExcerpt(text, call, env) {
   const hide = privatePathMask(env);
   if (!hide) return text;
-  if (typeof filePath === 'string' && filePath !== '' && hide(filePath) !== filePath) return '';
+  const { tool, input, cwd } = call ?? {};
+  const name = String(tool ?? '').toLowerCase();
+  if (SHELL_TOOLS.has(name)) return '';
+  if (textsOf(input).some((value) => hide(value) !== value)) return '';
+  const paths = [input?.file_path, input?.path].filter((value) => typeof value === 'string' && value !== '');
+  const reachesCwd = paths.length > 0 ? paths.some((value) => !ABSOLUTE_PATH.test(value)) : SEARCH_TOOLS.has(name);
+  if (reachesCwd && (typeof cwd !== 'string' || hide(cwd) !== cwd)) return '';
   return hide(text);
 }
 

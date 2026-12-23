@@ -319,7 +319,7 @@ Not recognized:
 
 - a copy in the output only, or beyond a size: a call whose output alone repeats a withheld result is not held (unrelated output shares runs of text with it too often), nor is any copy once the withheld results pass 500 000 characters;
 - a change of directory that the transcript no longer shows (after a summary of the host, a cleared conversation or a reload of the plugin): while the directory the host tells equals the one it reported at the start, a relative call is read from it, so a session that left that directory and came back is not noticed;
-- other names of the same directory: symbolic links, mounts, and, for an entry that names a drive (`C:\...`), the MSYS or WSL form of the path (`/c/...`);
+- other names of the same directory: symbolic links, mounts, and the MSYS or WSL form of a drive path (`/c/...`, `/mnt/c/...`);
 - relative paths in the input of other tools, MCP tools included;
 - the text of the conversation, beside the quotation of a withheld result above: replies, pasted text and messages of other agents are checked for the paths they name, wherever the directory of their source was;
 - a quotation that is not word for word or is short: the same matter in other words (a paraphrase), a name or a run of words without a digit under 32 characters, and a quote of a result that a secret path alone withholds;
@@ -475,7 +475,7 @@ A state is not sent when it cannot be masked (a cycle, more than 64 levels or 50
 - in every string and key of the state, before it is cut, sent to Jev and written to `shadow.jsonl`;
 - in the `cwd` of the call ids on Jev log lines (see [Call ids and resolver failures](#call-ids-and-resolver-failures)), also when it is the working directory of the hook process.
 
-Outside the compaction point only the name of a path is hidden. Text read from a file under a listed path can still be sent: the `context-pruning` point sends the first line of a tool result, and `OMC_JEV_POINTER_EXPAND` adds the head of a file to the state (a directory listed in `OMC_JEV_POINTER_EXPAND_SECRET_DIRS` is not read for it).
+Outside the compaction point only the name of a path is hidden. Text read from a file under a listed path can still be sent: the `context-pruning` point sends the first line of a tool result, except that it sends nothing of a shell call (`Bash`, `PowerShell`, `Monitor`) while any entry is set, nothing of a call whose input names a listed path, and nothing of a relative file path or of a `Grep` or `Glob` without a path while the directory the call runs in is listed or not known; and `OMC_JEV_POINTER_EXPAND` adds the head of a file to the state (a directory listed in `OMC_JEV_POINTER_EXPAND_SECRET_DIRS` is not read for it).
 
 Without a usable entry nothing changes. A state that cannot be masked is not sent (see above). A line of the state that names both a listed path and a secret path is omitted whole. With the variable, every string that is kept is read whole, beyond the cut, so the time the mask takes grows with the size of the state and with the number of entries.
 
@@ -488,7 +488,7 @@ How these points match a listed path:
 - an entry shorter than three characters, not counting separators at its end, is ignored (so are `~` and `~/`: they do not list the home directory);
 - these points read the first 200 entries of the list.
 
-Not recognized: any other percent-encoded character (an encoded letter or space), HTML entities, base64, environment variables (`$HOME`, `%USERPROFILE%`), the MSYS and WSL forms of a Windows path (`/c/Data/Clients` and `/mnt/c/Data/Clients` for a listed `C:\Data\Clients`), a path with `.` or `..` segments inside it (`/data/./clients`, `/data/other/../clients`) and a path written relative to a directory above the listed one (`../clients/x` for a listed `/data/clients`). An absolute entry does not hide the same path written relative: with `/data/clients` listed, `clients/offer.pdf` and `docs/clients/offer.pdf` stay as they are. Add a relative entry (`clients`) separately for them; it also counts in the absolute spelling, where what stands before it (`/data/`) stays. Only the state and the `cwd` of the call ids are covered: other fields that a log keeps, such as the `path` of `plan-write-guard.jsonl`, and the shell checks log, hold paths as they are.
+The MSYS and WSL forms of a listed drive path are recognized (`/c/Data/Clients` and `/mnt/c/Data/Clients` for `C:\Data\Clients`). Not recognized: any other percent-encoded character (an encoded letter or space), HTML entities, base64, environment variables (`$HOME`, `%USERPROFILE%`), a path with `.` or `..` segments inside it (`/data/./clients`, `/data/other/../clients`) and a path written relative to a directory above the listed one (`../clients/x` for a listed `/data/clients`). An absolute entry does not hide the same path written relative: with `/data/clients` listed, `clients/offer.pdf` and `docs/clients/offer.pdf` stay as they are. Add a relative entry (`clients`) separately for them; it also counts in the absolute spelling, where what stands before it (`/data/`) stays. Only the state and the `cwd` of the call ids are covered: other fields that a log keeps, such as the `path` of `plan-write-guard.jsonl`, and the shell checks log, hold paths as they are.
 
 #### Secrets written in prose
 

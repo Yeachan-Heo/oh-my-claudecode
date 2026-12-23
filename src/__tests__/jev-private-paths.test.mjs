@@ -4,11 +4,16 @@
  * through maskJevState. Every path is invented.
  */
 
-import { homedir } from 'node:os';
-import { parse } from 'node:path';
+import { execFile } from 'node:child_process';
+import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
+import { createServer } from 'node:http';
+import { homedir, tmpdir } from 'node:os';
+import { join, parse } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
 
 import { omitSecretLines } from '../../hooks/jev-compaction.mjs';
+import { driveForms } from '../../scripts/lib/jev-mask.mjs';
 import { PRIVATE_PATH_MARKER, privatePathMask, pruningExcerpt, servedModelForLog } from '../../scripts/lib/jev-private-paths.mjs';
 import { JevStateMaskError, LINE_EXTENSION, SECRET_LINE, WINDOW_MARGIN, maskJevState } from '../../scripts/lib/jev-state-mask.mjs';
 
@@ -49,23 +54,145 @@ describe('pruningExcerpt: what context-pruning sends of a tool result', () => {
     ['a Windows path', 'C:\\Users\\u\\Ledger\\q3.csv'],
     ['a Git Bash path', '/c/Users/u/Ledger/q3.csv'],
     ['a WSL path', '/mnt/c/users/U/ledger/q3.csv'],
-  ])('sends nothing of a private file given as %s: neither its name nor the start of its text', (_label, filePath) => {
-    const sent = pruningExcerpt('Q3 total: 4711 EUR\nsecond line', filePath, env);
+  ])('sends nothing of a read of a private file given as %s: neither its name nor the start of its text', (_label, file_path) => {
+    const sent = pruningExcerpt('Q3 total: 4711 EUR\nsecond line', { tool: 'Read', input: { file_path }, cwd: '/work/project' }, env);
     expect(sent).toBe('');
     expect(sent).not.toMatch(/q3|ledger|4711/i);
   });
 
   it('keeps the text of another file, with the private paths in it hidden', () => {
-    expect(pruningExcerpt('see C:\\Users\\u\\Ledger\\q3.csv', '/work/readme.md', env)).toBe(`see ${M}`);
+    expect(pruningExcerpt('see C:\\Users\\u\\Ledger\\q3.csv', { tool: 'Read', input: { file_path: '/work/readme.md' }, cwd: '/work/project' }, env)).toBe(`see ${M}`);
   });
 
   it('keeps the text when no private path is configured', () => {
-    expect(pruningExcerpt('Q3 total', 'C:\\Users\\u\\Ledger\\q3.csv', {})).toBe('Q3 total');
+    expect(pruningExcerpt('Q3 total', { tool: 'Read', input: { file_path: 'C:\\Users\\u\\Ledger\\q3.csv' }, cwd: '/work/project' }, {})).toBe('Q3 total');
   });
 
   it('keeps the text when the call names no file', () => {
-    expect(pruningExcerpt('plain text', undefined, env)).toBe('plain text');
+    expect(pruningExcerpt('plain text', { tool: 'WebFetch', input: {}, cwd: '/work/project' }, env)).toBe('plain text');
   });
+});
+
+const ROOT = fileURLToPath(new URL('../..', import.meta.url));
+
+describe('pruningExcerpt: the calls that send nothing', () => {
+  const env = { OMC_JEV_COMPACT_PRIVATE_PATHS: 'C:\\Users\\u\\Ledger' };
+  const cwd = '/work/project';
+  it.each(['Bash', 'PowerShell', 'Monitor'])('sends nothing of a %s call while an entry is set, whatever its command', (tool) => {
+    expect(pruningExcerpt('Q3 total: 4711 EUR', { tool, input: { command: 'echo hi' }, cwd }, env)).toBe('');
+  });
+  it.each([
+    ['a Grep whose path is private (Git Bash form)', 'Grep', { pattern: 'total', path: '/c/Users/u/Ledger' }],
+    ['a Grep whose path is private (WSL form)', 'Grep', { pattern: 'total', path: '/mnt/c/users/U/ledger' }],
+    ['a WebFetch that names a private path in its url', 'WebFetch', { url: 'https://example.test/?p=C:/Users/u/Ledger/q3.csv' }],
+  ])('sends nothing of %s', (_label, tool, input) => {
+    expect(pruningExcerpt('q3.csv:1:Q3 total: 4711 EUR', { tool, input, cwd }, env)).toBe('');
+  });
+  it('sends nothing of a relative file path while the directory of the call is private', () => {
+    expect(pruningExcerpt('Q3 total', { tool: 'Read', input: { file_path: 'q3.csv' }, cwd: '/c/Users/u/Ledger' }, env)).toBe('');
+  });
+  it('sends nothing of a Grep without a path while the directory of the call is not known', () => {
+    expect(pruningExcerpt('Q3 total', { tool: 'Grep', input: { pattern: 'total' } }, env)).toBe('');
+  });
+  it('keeps the text of a relative file path in a directory that is not private', () => {
+    expect(pruningExcerpt('Q3 total', { tool: 'Read', input: { file_path: 'q3.csv' }, cwd }, env)).toBe('Q3 total');
+  });
+});
+
+describe('a drive letter in the spellings of a listed path', () => {
+  it('a WSL entry names the drive in the Windows and Git Bash spellings too', () => {
+    const hideDrive = maskOf('/mnt/d');
+    expect(hideDrive('open D:\\x\\y')).toBe(`open ${M}`);
+    expect(hideDrive('open /d/x')).toBe(`open ${M}`);
+    expect(hideDrive('open /mnt/d/x')).toBe(`open ${M}`);
+    expect(hideDrive('open /data/x')).toBe('open /data/x');
+  });
+  it('a Git Bash entry does not hide a longer name that only ends the same way', () => {
+    const hideSrc = maskOf('/c/src');
+    expect(hideSrc('open bindings/c/src/foo.c')).toBe('open bindings/c/src/foo.c');
+    expect(hideSrc('open /c/srcutil.c')).toBe('open /c/srcutil.c');
+    expect(hideSrc('open /c/src/a.c')).toBe(`open ${M}`);
+  });
+  it('the compaction hook reads the same boundaries: a whole name of the drive only', () => {
+    const forms = ['/c/src'].flatMap(driveForms);
+    expect(omitSecretLines('bindings/c/src/foo.c', forms)).toBe('bindings/c/src/foo.c');
+    expect(omitSecretLines('/c/srcutil.c', forms)).toBe('/c/srcutil.c');
+    expect(omitSecretLines('/c/src/a.c', forms)).toBe(SECRET_LINE);
+    expect(omitSecretLines('/mnt/c/src/a.c', forms)).toBe(SECRET_LINE);
+  });
+  it('the compaction hook holds a bare drive entry in its three spellings, and not a name that ends in the drive letter', () => {
+    const forms = ['d:'].flatMap(driveForms);
+    expect(omitSecretLines('open D:/x', forms)).toBe(SECRET_LINE);
+    expect(omitSecretLines('open /d/x', forms)).toBe(SECRET_LINE);
+    expect(omitSecretLines('open /mnt/d/x', forms)).toBe(SECRET_LINE);
+    expect(omitSecretLines('id: 3', forms)).toBe('id: 3');
+  });
+});
+
+// A real run of the hook: a stub Jev records the request, and the excerpt of context-pruning is read from it.
+describe('post-tool-verifier: the excerpt context-pruning sends, read from the request of the real hook', () => {
+  const LIST = 'C:\\Users\\u\\Ledger';
+  async function sentExcerpts(input, list) {
+    const root = mkdtempSync(join(tmpdir(), 'pruning-excerpt-'));
+    const home = join(root, 'home');
+    const cwd = join(root, 'project');
+    mkdirSync(home, { recursive: true });
+    mkdirSync(cwd, { recursive: true });
+    const bodies = [];
+    const server = createServer((req, res) => {
+      let body = '';
+      req.setEncoding('utf8');
+      req.on('data', (chunk) => { body += chunk; });
+      req.on('end', () => {
+        bodies.push(JSON.parse(body));
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ answers: { unknown: { type: 'noul', noul: 0 } } }));
+      });
+    });
+    await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+    try {
+      const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith('OMC_JEV')));
+      Object.assign(env, {
+        HOME: home,
+        USERPROFILE: home,
+        CLAUDE_CONFIG_DIR: join(home, '.claude'),
+        CLAUDE_PLUGIN_ROOT: '',
+        DISABLE_OMC: '',
+        OMC_SKIP_HOOKS: '',
+        OMC_STATE_DIR: '',
+        TYPESAFE_API_KEY: 'test-key',
+        OMC_JEV: 'context-pruning:active',
+        OMC_JEV_LOG_DIR: join(root, 'jev-log'),
+        OMC_JEV_ENDPOINT: `http://127.0.0.1:${server.address().port}`,
+        OMC_JEV_TIMEOUT_MS: '10000',
+      });
+      if (list !== undefined) env.OMC_JEV_COMPACT_PRIVATE_PATHS = list;
+      await new Promise((resolve, reject) => {
+        const child = execFile(process.execPath, [join(ROOT, 'scripts', 'post-tool-verifier.mjs')], { cwd, encoding: 'utf8', timeout: 30_000, env }, (error) => (error ? reject(error) : resolve()));
+        child.stdin.end(JSON.stringify({ cwd, session_id: 'session-1', context_window: { used_percentage: 80 }, ...input }));
+      });
+      return bodies.flatMap((body) => (body.state?.candidates ?? []).map((candidate) => candidate.excerpt));
+    } finally {
+      await new Promise((resolve) => server.close(resolve));
+      rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
+    }
+  }
+
+  it('a Read of a private file given in the Windows spelling: nothing of it is sent', async () => {
+    expect(await sentExcerpts({ tool_name: 'Read', tool_input: { file_path: 'C:\\Users\\u\\Ledger\\q3.csv' }, tool_response: 'Q3 total: 4711 EUR\nsecond line' }, LIST)).toEqual(['']);
+  }, 60_000);
+  it('a Grep under a private directory given in the Git Bash spelling: nothing of its output is sent', async () => {
+    expect(await sentExcerpts({ tool_name: 'Grep', tool_input: { pattern: 'total', path: '/c/Users/u/Ledger', output_mode: 'content' }, tool_response: { content: 'q3.csv:1:Q3 total: 4711 EUR' } }, LIST)).toEqual(['']);
+  }, 60_000);
+  it('a Bash command that reads a private file in the WSL spelling: nothing of its output is sent', async () => {
+    expect(await sentExcerpts({ tool_name: 'Bash', tool_input: { command: 'cat /mnt/c/users/U/ledger/q3.csv' }, tool_response: 'Q3 total: 4711 EUR' }, LIST)).toEqual(['']);
+  }, 60_000);
+  it('a Read of another file: its first line is sent with the private path hidden', async () => {
+    expect(await sentExcerpts({ tool_name: 'Read', tool_input: { file_path: '/work/readme.md' }, tool_response: 'see C:\\Users\\u\\Ledger\\q3.csv for totals' }, LIST)).toEqual([`see ${M} for totals`]);
+  }, 60_000);
+  it('without a configured entry the output of a Bash command is sent as it is', async () => {
+    expect(await sentExcerpts({ tool_name: 'Bash', tool_input: { command: 'cat /mnt/c/users/U/ledger/q3.csv' }, tool_response: 'Q3 total: 4711 EUR' }, undefined)).toEqual(['Q3 total: 4711 EUR']);
+  }, 60_000);
 });
 
 describe('privatePathMask: without a usable entry', () => {

@@ -9,11 +9,19 @@ export const PRIVATE_PATH_MARKER: string;
  */
 export function privatePathMask(env: Record<string, string | undefined>): ((text: string) => string) | undefined;
 
+/** The tool call a tool result belongs to, as pruningExcerpt reads it. */
+export interface PruningCall {
+  tool?: string;
+  input?: unknown;
+  cwd?: string;
+}
+
 /**
- * The excerpt context-pruning sends for a tool result: empty when filePath is a private path (its name and the start of its
- * text are withheld together), otherwise the text with the private paths hidden.
+ * The excerpt context-pruning sends for a tool result of `call`: the text with the private paths hidden, or an empty string
+ * when the result may be the contents of a private file (a shell call, a call whose input names a private path, or a relative
+ * or unlocated search while cwd is private or unknown).
  */
-export function pruningExcerpt(text: string, filePath: string | undefined, env: Record<string, string | undefined>): string;
+export function pruningExcerpt(text: string, call: PruningCall | undefined, env: Record<string, string | undefined>): string;
 
 /**
  * The model name a response names, for the log and for `omc doctor jev`: a name that holds part of the API key of `env` is

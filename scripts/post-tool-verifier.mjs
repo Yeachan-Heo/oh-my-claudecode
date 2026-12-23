@@ -805,7 +805,6 @@ async function maybeBuildPreemptiveCompactionMessage(toolName, data, directory) 
   const toolResponse = typeof rawResponse === 'string' ? rawResponse : JSON.stringify(rawResponse);
   const firstLine = toolResponse.split(/\r?\n/, 1)[0] || '';
   const toolInput = data.tool_input || data.toolInput || {};
-  const filePath = typeof toolInput.file_path === 'string' ? toolInput.file_path : undefined;
   
   const jevResult = recordJevShadow({
     point: 'context-pruning',
@@ -816,7 +815,7 @@ async function maybeBuildPreemptiveCompactionMessage(toolName, data, directory) 
       candidates: [{
         tool: String(toolName || '').toLowerCase(),
         tokens: Math.ceil(toolResponse.length / 4),
-        excerpt: pruningExcerpt(firstLine, filePath, process.env),
+        excerpt: pruningExcerpt(firstLine, { tool: toolName, input: toolInput, cwd: data.cwd ?? directory }, process.env),
       }],
     },
     questions: CONTEXT_PRUNING_QUESTIONS,

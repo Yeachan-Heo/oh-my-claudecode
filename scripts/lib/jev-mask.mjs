@@ -510,15 +510,17 @@ export { maskSplitValues };
 
 // The spellings of a path with a drive letter that name one place: "C:/x" as Windows writes it, "/c/x" as Git Bash
 // writes it and "/mnt/c/x" under WSL. The input is a path normalized as the path mask normalizes it (single slashes, none
-// at the end). A bare drive ("C:") has no other spelling that names its place, so it stays as it is. Shared by the path
-// mask (scripts/lib/jev-private-paths.mjs) and the private path check of hooks/jev-compaction.mjs.
+// at the end). A bare drive ("C:", "/c", "/mnt/c") has the same three spellings and names the whole drive. Shared by the path
+// mask (scripts/lib/jev-private-paths.mjs) and the private path check of hooks/jev-compaction.mjs. The path mask ignores an
+// entry shorter than three characters before it is expanded, so a bare drive entry ("C:") is ignored there; the compaction
+// hook keeps it.
 export function driveForms(form) {
-  const drive = /^([a-z]):(\/.+)$/i.exec(form);
-  if (drive) return [form, `/${drive[1]}${drive[2]}`, `/mnt/${drive[1]}${drive[2]}`];
-  const mounted = /^\/mnt\/([a-z])(\/.+)$/i.exec(form);
-  if (mounted) return [form, `${mounted[1]}:${mounted[2]}`, `/${mounted[1]}${mounted[2]}`];
-  const gitBash = /^\/([a-z])(\/.+)$/i.exec(form);
-  if (gitBash) return [form, `${gitBash[1]}:${gitBash[2]}`, `/mnt/${gitBash[1]}${gitBash[2]}`];
+  const drive = /^([a-z]):(\/.*)?$/i.exec(form);
+  if (drive) return [form, `/${drive[1]}${drive[2] ?? ''}`, `/mnt/${drive[1]}${drive[2] ?? ''}`];
+  const mounted = /^\/mnt\/([a-z])(\/.*)?$/i.exec(form);
+  if (mounted) return [form, `${mounted[1]}:${mounted[2] ?? ''}`, `/${mounted[1]}${mounted[2] ?? ''}`];
+  const gitBash = /^\/([a-z])(\/.*)?$/i.exec(form);
+  if (gitBash) return [form, `${gitBash[1]}:${gitBash[2] ?? ''}`, `/mnt/${gitBash[1]}${gitBash[2] ?? ''}`];
   return [form];
 }
 
