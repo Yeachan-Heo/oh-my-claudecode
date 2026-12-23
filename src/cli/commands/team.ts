@@ -22,6 +22,7 @@ import { existsSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmuxExec } from '../tmux-utils.js';
 import { getOmcRoot } from '../../lib/worktree-paths.js';
+import { canonicalTeamOmcRoot } from '../../team/state-paths.js';
 import { replanStateAnchor } from '../../features/replan-hints/config.js';
 
 const HELP_TOKENS = new Set(['--help', '-h', 'help']);
@@ -864,9 +865,10 @@ async function handleTeamStart(parsed: ParsedTeamArgs, cwd: string): Promise<voi
   // the start fails or when the team is shut down (shutdownTeamV2).
   const { admitTeamStartOf, releaseTeamStartOf } = await import('../../features/usage-ledger/index.js');
   // The reservation lives in the pool of the repo root (the hook reads it there, as in the shutdown below), and it is keyed by the
-  // team's own state root: the directory the team state is written under. Another directory never releases it.
+  // team's own state root: the canonical OMC root of the directory the team state is written under, the same root the shutdown
+  // computes. Another directory never releases it.
   const stateRoot = getOmcRoot(replanStateAnchor(cwd));
-  const launchStateRoot = getOmcRoot(cwd);
+  const launchStateRoot = canonicalTeamOmcRoot(cwd);
   const { plan } = await startupPlanOf(parsed, tasks, effectiveWorkerCount, launchTeamName, cwd);
   const spend = await admitTeamStartOf(stateRoot, {
     agentTypes: [...plan.startupAssignments.values()].map((assignment) => assignment.agentType),
@@ -1032,7 +1034,7 @@ async function handleTeamShutdown(teamName: string, cwd: string, force: boolean)
     // With the state gone, no shutdown is left to release the team's spend reservation.
     const { releaseTeamStartOf } = await import('../../features/usage-ledger/index.js');
     // The team state is not under this directory: only the reservation of the state root of this directory is released.
-    await releaseTeamStartOf(getOmcRoot(replanStateAnchor(cwd)), { teamStateRoot: getOmcRoot(cwd), teamName });
+    await releaseTeamStartOf(getOmcRoot(replanStateAnchor(cwd)), { teamStateRoot: canonicalTeamOmcRoot(cwd), teamName });
     console.log(`No team state found for ${teamName}`);
     return;
   }

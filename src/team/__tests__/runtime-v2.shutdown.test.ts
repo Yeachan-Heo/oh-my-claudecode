@@ -19,7 +19,7 @@ import * as teamInstanceModule from '../team-instance.js';
 import * as processIdentityLockModule from '../process-identity-lock.js';
 import * as processUtilsModule from '../../platform/process-utils.js';
 import { resolveRuntimeCliPath } from '../runtime-owner-client.js';
-import { absPath, TeamPaths, teamStateRoot } from '../state-paths.js';
+import { absPath, canonicalTeamOmcRoot, TeamPaths, teamStateRoot } from '../state-paths.js';
 import { getOmcRoot } from '../../lib/worktree-paths.js';
 import { readShutdownAck } from '../monitor.js';
 
@@ -321,7 +321,7 @@ describe('shutdownTeamV2 detached worktree cleanup', () => {
 
     async function reserveTeamSpend(teamName: string): Promise<void> {
       const { admitTeamStartOf } = await import('../../features/usage-ledger/index.js');
-      const admission = await admitTeamStartOf(getOmcRoot(repoDir), { agentTypes: ['claude'], teamName, teamStateRoot: getOmcRoot(repoDir) });
+      const admission = await admitTeamStartOf(getOmcRoot(repoDir), { agentTypes: ['claude'], teamName, teamStateRoot: canonicalTeamOmcRoot(repoDir) });
       expect(admission.ok).toBe(true);
       expect(reservedTeamSpendFiles(repoDir)).toHaveLength(1);
     }
@@ -329,7 +329,7 @@ describe('shutdownTeamV2 detached worktree cleanup', () => {
     /** Admits a start of a team whose state lives under teamCwd; the reservation is held in the pool of repoDir. */
     async function admitTeamSpendOf(teamName: string, teamCwd: string): Promise<void> {
       const { admitTeamStartOf } = await import('../../features/usage-ledger/index.js');
-      const admission = await admitTeamStartOf(getOmcRoot(repoDir), { agentTypes: ['claude'], teamName, teamStateRoot: getOmcRoot(teamCwd) });
+      const admission = await admitTeamStartOf(getOmcRoot(repoDir), { agentTypes: ['claude'], teamName, teamStateRoot: canonicalTeamOmcRoot(teamCwd) });
       expect(admission.ok).toBe(true);
     }
 

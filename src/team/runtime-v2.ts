@@ -39,6 +39,7 @@ import {
 import {
   TeamPaths,
   absPath,
+  canonicalTeamOmcRoot,
   canonicalTeamStatePath,
   teamStateRoot,
   teamWorkspaceHash,
@@ -11822,7 +11823,7 @@ export async function shutdownTeamV2(
   const result = await shutdownTeamState(teamName, cwd, options);
   if (result.outcome === "cleaned") {
     const { releaseTeamStartOf } = await import("../features/usage-ledger/index.js");
-    await releaseTeamStartOf(getOmcRoot(replanStateAnchor(cwd)), { teamStateRoot: getOmcRoot(cwd), teamName });
+    await releaseTeamStartOf(getOmcRoot(replanStateAnchor(cwd)), { teamStateRoot: canonicalTeamOmcRoot(cwd), teamName });
   }
   return result;
 }
