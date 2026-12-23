@@ -23,6 +23,7 @@ import {
 import type { HumanAskRequest, RunOptions, RunResult } from '../graph/runtime/types.js';
 import { createStdinApprovalGate } from '../graph/runtime/approval.js';
 import {
+  createGatePrompter,
   createHumanAskPrompter,
   createRemoteApprovalGate,
   listPendingApprovals,
@@ -266,12 +267,32 @@ async function runAction(
     },
   });
 
+  // Gates read files and gh; an escalating gate that fails or expires posts one line to the approval-request channel.
+  const gatePrompter = createGatePrompter({
+    runsRoot,
+    runId: sealed.run_id,
+    notifier: async (message) => {
+      const { notify } = await import('../notifications/index.js');
+      await notify('approval-request', {
+        sessionId: sealed.run_id,
+        question: message,
+        message,
+        projectPath: process.cwd(),
+        reason: 'graph gate',
+        // No approval reference: a chat reply is not an approval decision, so it must not be typed into the pane that runs the graph.
+        tmuxPaneId: '',
+        tmuxSession: '',
+      });
+    },
+  });
+
   const signal = installGraphSignalCleanup();
   const options: RunOptions = {
     runsRoot,
     executors: [new CommandNodeExecutor(), new AgentNodeExecutor()],
     prompter,
     askPrompter,
+    gatePrompter,
     suspendWhenBlocked: approvalOptions.suspendWhenBlocked,
     reporter: createAsciiProgressReporter(),
     // AbortSignal only when OMC_GRAPH_SIGNAL_CLEANUP=1 (see installGraphSignalCleanup).
@@ -347,7 +368,7 @@ Exit codes:
   19  fenced out by another owner
   20  corrupt journal
   21  descriptor mismatch on resume
-  22  suspended: waiting for human answers (--suspend-when-blocked)
+  22  suspended: waiting for human answers or gates (--suspend-when-blocked)
   70  runtime crash (unmapped error)`,
     )
     .action(
