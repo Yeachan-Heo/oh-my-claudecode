@@ -804,7 +804,7 @@ describe.skipIf(process.platform === 'win32')('change window repository hooks', 
     expect(ledgerEntries(repo)[0].state).toBe('landed');
   });
 
-  it('lands a non-fast-forward push once a commit made above the sent one is on the remote-tracking ref', () => {
+  it('keeps a non-fast-forward push pending when the replaced remote sha is not known locally', () => {
     const repo = makeRepo();
     const remote = mkdtempSync(join(tmpdir(), 'omc-change-window-remote-'));
     dirs.push(remote);
@@ -813,25 +813,31 @@ describe.skipIf(process.platform === 'win32')('change window repository hooks', 
     stageFile(repo, 'a.txt');
     setNow(AFTER);
     git(repo, ['commit', '-q', '-m', 'first']);
-    git(repo, ['push', '-q', 'origin', 'HEAD:refs/heads/main']);
     const first = git(repo, ['rev-parse', 'HEAD']).trim();
-    git(repo, ['checkout', '-q', '--orphan', 'other']);
-    stageFile(repo, 'x.txt');
-    git(repo, ['commit', '-q', '-m', 'sent']);
-    const sent = git(repo, ['rev-parse', 'HEAD']).trim();
-    git(repo, ['update-ref', 'refs/remotes/origin/main', first]);
+    git(repo, ['push', '-q', 'origin', 'HEAD:refs/heads/main']);
+    stageFile(repo, 'b.txt');
+    git(repo, ['commit', '-q', '-m', 'second']);
+    git(repo, ['push', '-q', 'origin', 'HEAD:refs/heads/main']);
+    // Another clone pushes a commit that this repository never fetched: the remote main now holds it, unknown here.
+    const other = join(mkdtempSync(join(tmpdir(), 'omc-change-window-other-')), 'clone');
+    dirs.push(dirname(other));
+    git(dirname(other), ['clone', '-q', remote, other]);
+    stageFile(other, 'c.txt');
+    git(other, ['commit', '-q', '-m', 'unknown']);
+    git(other, ['push', '-q', 'origin', 'HEAD:refs/heads/main']);
+    expect(gitResult(repo, ['cat-file', '-e', `${git(other, ['rev-parse', 'HEAD']).trim()}^{commit}`]).status).not.toBe(0);
     expect(changeWindowInstall({ cwd: repo, ...WEEKDAY_WINDOW, out: captured().out })).toBe(0);
 
+    // Resetting to the first commit and force pushing it replaces the unknown remote sha, which is not an ancestor of the sent one.
+    git(repo, ['reset', '-q', '--hard', first]);
     setNow(INSIDE);
-    expect(gitResult(repo, ['push', '-q', '-f', 'origin', `${sent}:refs/heads/main`]).status).not.toBe(0);
+    expect(gitResult(repo, ['push', '-q', '-f', 'origin', `${first}:refs/heads/main`]).status).not.toBe(0);
+    expect(ledgerEntries(repo)).toHaveLength(1);
     expect(changeWindowReconcile({ cwd: repo, out: captured().out })).toBe(0);
     expect(ledgerEntries(repo)[0].state).toBe('pending');
 
-    // The forced push then lands, and a later commit is pushed on top of it: the tracking ref holds the sent commit, not the replaced one.
-    git(repo, ['update-ref', 'refs/remotes/origin/main', sent]);
-    stageFile(repo, 'z.txt');
-    git(repo, ['commit', '-q', '-m', 'above']);
-    git(repo, ['update-ref', 'refs/remotes/origin/main', 'HEAD']);
+    // Once the remote-tracking ref holds the sent commit, the push has landed.
+    git(repo, ['update-ref', 'refs/remotes/origin/main', first]);
     expect(changeWindowReconcile({ cwd: repo, out: captured().out })).toBe(0);
     expect(ledgerEntries(repo)[0].state).toBe('landed');
   });

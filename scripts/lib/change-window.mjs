@@ -630,7 +630,7 @@ function commitLanded(root, entry) {
 }
 
 // A push is landed when the remote-tracking ref of each branch it sent holds the commit it sent. The target is the remote and the
-// remote ref of the pre-push line. A push that is not a fast forward lands when that ref holds the sent commit and not the replaced one. A push
+// remote ref of the pre-push line. A push that is not a fast forward, or whose replaced sha is not known locally, lands only when that ref holds the sent commit. A push
 // without a known target (the SSH route, a tag) and a push with a deletion stay pending.
 function pushLanded(root, entry) {
   if (!entry.remote || entry.pushes.length === 0) return false;
@@ -638,10 +638,7 @@ function pushLanded(root, entry) {
     if (ZERO_OID.test(sha) || !ref.startsWith('refs/heads/')) return false;
     const tracking = `refs/remotes/${entry.remote}/${ref.slice('refs/heads/'.length)}`;
     if (!isFastForward(root, remoteSha, sha)) {
-      if (gitOptional(root, ['rev-parse', '-q', '--verify', tracking])?.trim() === sha) return true;
-      // A commit made above the sent one, before reconcile, moves the tracking ref past it: the push has still landed when the
-      // replaced sha is no longer on that ref.
-      return OBJECT_ID.test(remoteSha) && isAncestor(root, sha, tracking) && !isAncestor(root, remoteSha, tracking);
+      return gitOptional(root, ['rev-parse', '-q', '--verify', tracking])?.trim() === sha;
     }
     const holders = gitOptional(root, ['for-each-ref', '--contains', sha, '--format=%(refname)', tracking]);
     return holders !== null && holders.split('\n').includes(tracking);
