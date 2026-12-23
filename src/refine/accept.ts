@@ -160,6 +160,7 @@ export interface RecordOptions {
  */
 export function recordAssessment(options: RecordOptions): IterationRow & { judges: unknown[] } {
   const { runDir, round, candidatePath, assessment, guardsPassed } = options;
+  if (!Number.isInteger(round) || round < 0) throw new RefineError('invalid-input', 'round must be 0 or more');
   const now = options.now ?? new Date();
   const run = loadRun(runDir);
   if (run.stop) throw new RefineError(run.stop.reason, `run is stopped: ${run.stop.reason}`);

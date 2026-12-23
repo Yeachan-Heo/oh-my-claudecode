@@ -43,8 +43,8 @@ const LOCATION_ALIAS = new Map([['cd..', '..'], ['cd\\', '\\']]);
 const LEAVE = new Set(['pop-location', 'popd']);
 // Words that stand before a command and are followed by one: the command after them is read as a command.
 const RETURN_WORDS = new Set(['return', 'throw']);
-// Same list as HEAD_MOVES in git-guardrails.mjs: subcommands that move HEAD before a push or merge in one call.
-const GIT_HEAD = new Set(['commit', 'merge', 'rebase', 'cherry-pick', 'revert', 'am', 'pull', 'reset', 'checkout', 'switch']);
+// Same subcommands as HEAD_MOVES in git-guardrails.mjs: they move HEAD before a push or merge in one call. symbolic-ref and fetch are in movesHeadOf.
+const GIT_HEAD = new Set(['commit', 'merge', 'rebase', 'cherry-pick', 'revert', 'am', 'pull', 'reset', 'checkout', 'switch', 'update-ref', 'fast-import']);
 // git subcommands known not to push or merge. Any other subcommand may be an alias of push, so it is unread.
 const GIT_KNOWN = new Set([
   'add', 'apply', 'archive', 'bisect', 'blame', 'branch', 'bundle', 'cat-file', 'check-ignore', 'clean', 'clone', 'config',
@@ -389,6 +389,16 @@ function gitCall(args, dir) {
   return { dir: where, sub: args[at] ?? null, rest: args.slice(at + 1) };
 }
 
+// Whether a git subcommand with its words (rest) moves HEAD: the same rules as movesHead in git-guardrails.mjs. symbolic-ref sets or deletes
+// a ref when it has two operands or -d; with one name it only reads (symbolic-ref --short HEAD). fetch moves it with --update-head-ok.
+function movesHeadOf(sub, rest) {
+  if (GIT_HEAD.has(sub)) return true;
+  if (sub === 'symbolic-ref') {
+    return rest.some((word) => word.text === '-d' || word.text === '--delete') || rest.filter((word) => !word.text.startsWith('-')).length >= 2;
+  }
+  return sub === 'fetch' && rest.some((word) => word.text === '--update-head-ok');
+}
+
 // The gh call of one command: its top-level word, then its subcommand. Flags may stand before the subcommand (gh pr -R repo merge),
 // and -R and --repo take a value.
 function ghCall(args) {
@@ -472,7 +482,7 @@ function readWords(words, opener, depth, state, items, group) {
     if (sub === 'push') {
       const dry = call.rest.some((word) => word.text === '--dry-run' || word.text === '-n');
       if (!dry) items.push({ kind: 'delivery', stage: 'push', dir: call.dir });
-    } else if (GIT_HEAD.has(sub)) items.push({ kind: 'head' });
+    } else if (movesHeadOf(sub, call.rest)) items.push({ kind: 'head' });
     else if (!GIT_KNOWN.has(sub)) items.push({ kind: 'unread', why: `git ${call.sub.text} may be an alias of push` });
     return;
   }

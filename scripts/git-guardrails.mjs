@@ -1571,20 +1571,34 @@ function ghPrAction(tokens) {
   return tokens[pr] === 'pr' ? (tokens[skipOptions(pr + 1)] ?? null) : null;
 }
 
+// The group of gh (pr, issue, api, ...): the first word after gh and its options. Null when the command is not gh.
+function ghGroup(tokens) {
+  const command = commandStart(tokens);
+  if (!command || (command.executable !== 'gh' && command.executable !== 'gh.exe')) return null;
+  let index = command.index + 1;
+  while (index < tokens.length && tokens[index].startsWith('-')) index += GH_VALUE_OPTIONS.has(tokens[index]) ? 2 : 1;
+  return tokens[index] ?? null;
+}
+
 function isGhPrMerge(tokens) {
   return ghPrAction(tokens) === 'merge';
 }
 
 // The git subcommands that move HEAD. checkout and reset that name paths do not: a `--` before them, or two operands for reset (reset HEAD file).
-const HEAD_MOVES = new Set(['commit', 'merge', 'rebase', 'cherry-pick', 'revert', 'am', 'pull', 'reset', 'checkout', 'switch']);
+// update-ref and fast-import write refs; symbolic-ref moves HEAD when it sets or deletes a ref, and only reads it with one name (symbolic-ref --short HEAD);
+// fetch moves the branch HEAD names only with --update-head-ok.
+const HEAD_MOVES = new Set(['commit', 'merge', 'rebase', 'cherry-pick', 'revert', 'am', 'pull', 'reset', 'checkout', 'switch', 'update-ref', 'fast-import', 'symbolic-ref']);
 function movesHead(tokens) {
   if (ghPrAction(tokens) === 'checkout') return true;
   const command = commandStart(tokens);
   if (command?.executable !== 'git') return false;
   const invocation = gitInvocation(tokens);
-  if (!invocation || invocation.label || !HEAD_MOVES.has(invocation.subcommand)) return false;
+  if (!invocation || invocation.label) return false;
   const { subcommand, args } = invocation;
+  if (subcommand === 'fetch') return args.includes('--update-head-ok');
+  if (!HEAD_MOVES.has(subcommand)) return false;
   if ((subcommand === 'checkout' || subcommand === 'reset') && args.includes('--')) return false;
+  if (subcommand === 'symbolic-ref') return args.includes('-d') || args.includes('--delete') || args.filter((word) => !word.startsWith('-')).length >= 2;
   return !(subcommand === 'reset' && args.filter((word) => !word.startsWith('-')).length >= 2);
 }
 
@@ -1844,6 +1858,9 @@ function chdirWrapped(tokens) {
 
 // The $( and backtick forms of a substitution, in a word of the command line or in the text of a word.
 const SUBSTITUTED_TEXT = /\$\(|`/;
+// A parameter expansion as substitutedStage reads a word: the text as written (wordValue keeps it), a $ that does not open a substitution ($x, ${x}, $1).
+// A $ in single quotes matches too: that refusal is an unread target, never a claim that the word runs.
+const PARAMETER_TEXT = /\$(?!\()/;
 // True when words name a push argument: a separate word equal to push, also after an option (`git --no-pager push`, `git -p push`). The guard does not know
 // which options take a value, so `--event push` and `--grep push` count too: the refusal is an unread target, not a claim that they push. `src/push.test.ts`
 // and `--no-push` are other words and do not count.
@@ -1857,13 +1874,24 @@ function namesPushArgument(words) {
 function substitutedStage(words) {
   const at = skipPrefix(words, 0);
   if (at >= words.length) return null;
+  // A parameter in the command word (the program, after its wrappers): a push or merge after it is unread, whatever the variable holds ($g push, "$g" merge).
+  const command = commandStart(words);
+  if (command && !command.label && PARAMETER_TEXT.test(words[command.index])) {
+    if (namesPushArgument(words)) return 'push';
+    return words.includes('merge') ? 'merge' : null;
+  }
   if (SUBSTITUTED_TEXT.test(words[at])) return namesPushArgument(words.slice(at)) ? 'push' : null;
   const invocation = gitInvocation(words);
+  // A parameter in the git subcommand: the call is unread whatever the variable holds (git $sub status), so it is refused.
+  if (invocation && !invocation.label && PARAMETER_TEXT.test(invocation.subcommand)) return 'push';
   if (invocation && !invocation.label && SUBSTITUTED_TEXT.test(invocation.subcommand)) {
     return /\bpush\b/.test(invocation.subcommand) || namesPushArgument([invocation.subcommand, ...invocation.args]) ? 'push' : null;
   }
   const action = ghPrAction(words);
   if (action !== null && SUBSTITUTED_TEXT.test(action) && words.some((word) => /\bmerge\b/.test(word))) return 'merge';
+  // A parameter in the gh group or in the gh pr action: the call is unread whatever the variable holds (gh $x merge 7, gh pr "$a" 7).
+  const group = ghGroup(words);
+  if ((group !== null && PARAMETER_TEXT.test(group)) || (action !== null && PARAMETER_TEXT.test(action))) return 'merge';
   return null;
 }
 // An expansion of an alias the check does not read: a '!' alias (its words are a shell text) or an alias the guard cannot read (GIT_ALIAS_UNKNOWN).
