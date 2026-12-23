@@ -4,15 +4,14 @@
  * each call. Every output is framed as untrusted text, since transcripts hold outside content.
  */
 
-import { createHash } from 'node:crypto';
-import { resolve } from 'node:path';
 import { z } from 'zod';
-import { closeStore, ftsStoreUnavailableReason, listSources, type FtsStore } from '../../scripts/lib/fts-store.mjs';
+import { closeStore, ftsStoreUnavailableReason, type FtsStore } from '../../scripts/lib/fts-store.mjs';
 import {
   getMem,
   indexMemSources,
   memProjectRoot,
   openMemStore,
+  ownsSession,
   searchMem,
   timelineMem,
   titleOf,
@@ -62,22 +61,6 @@ function withIndex<T>(workingDirectory: string | undefined, use: (store: FtsStor
 
 // searchMem's largest limit: observation and summary rows of other projects are dropped after it, so it is the candidate count.
 const OBSERVER_CANDIDATES = 20;
-const TRANSCRIPT_KIND_PREFIX = 'transcript-';
-
-// The row kind of a project's transcripts: the same hash of the project root as kindOf in features/mem-search (keep them equal).
-const transcriptKindOf = (projectRoot: string): string =>
-  `${TRANSCRIPT_KIND_PREFIX}${createHash('sha256').update(resolve(projectRoot)).digest('hex').slice(0, 12)}`;
-
-/**
- * An observation or summary row has no project of its own. It belongs to the project whose transcripts hold its session: the
- * sources of that session include a transcript row of this project.
- */
-function ownsSession(store: FtsStore, projectRoot: string, session: string | null): boolean {
-  if (session === null) return false;
-  const kind = transcriptKindOf(projectRoot);
-  return listSources(store, { session, limit: OBSERVER_CANDIDATES }).some((source) => source.kind === kind);
-}
-
 const memSearchSchema = {
   query: z.string().min(1).describe('Words to find in prior transcripts'),
   since: z.string().optional().describe('Only rows since a duration (7d, 24h) or a date'),

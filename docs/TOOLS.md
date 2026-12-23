@@ -1557,7 +1557,7 @@ A transcript row is indexed only when its entry's `cwd` is the project directory
 
 #### `mem_search`
 
-Step 1 of 3. Returns one line per row: id, time (UTC), kind and a title of up to 80 characters. Only `transcript` rows are searched.
+Step 1 of 3. Returns one line per row: id, time (UTC), kind and a title of up to 80 characters. Without `layer` only `transcript` rows are searched; `layer` set to `observation` or `summary` searches those rows instead.
 
 ```
 mem_search(query="ECONNREFUSED", since="7d")

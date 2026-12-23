@@ -3,7 +3,7 @@ import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { acquireLease } from '../../scripts/lib/auto-memory-store.mjs';
-import { closeStore, openStore } from '../../scripts/lib/fts-store.mjs';
+import { closeStore } from '../../scripts/lib/fts-store.mjs';
 import { parseObserverOutput, runObserver } from '../../scripts/lib/observer.mjs';
 import {
   appendEvent,
@@ -17,9 +17,22 @@ import {
   pendingEvents,
   summaryRows,
 } from '../../scripts/lib/observation-store.mjs';
-import { getMem, searchMem } from '../../src/features/mem-search/index.js';
+import { getMem, indexMemSources, openMemStore, searchMem } from '../../src/features/mem-search/index.js';
+import { getOmcRoot } from '../../src/lib/worktree-paths.js';
 
 const ON = { OMC_OBSERVATIONS: '1' };
+
+// indexMemSources reads the observation and summary rows only while OMC_OBSERVATIONS is 1 in the process environment.
+function withObservations<T>(run: () => T): T {
+  const saved = process.env.OMC_OBSERVATIONS;
+  process.env.OMC_OBSERVATIONS = '1';
+  try {
+    return run();
+  } finally {
+    if (saved === undefined) delete process.env.OMC_OBSERVATIONS;
+    else process.env.OMC_OBSERVATIONS = saved;
+  }
+}
 const DAY = 24 * 60 * 60 * 1000;
 
 const observationXml = (count: number) => Array.from({ length: count }, (_, i) =>
@@ -70,7 +83,7 @@ describe('observer run', () => {
 
   beforeEach(() => {
     root = mkdtempSync(join(homedir(), 'omc-observer-'));
-    omcRoot = join(root, '.omc');
+    omcRoot = getOmcRoot(root);
   });
 
   afterEach(() => {
@@ -250,11 +263,12 @@ describe('observer run', () => {
       closeEvents(db);
     }
     const reference = eventsDbPath(omcRoot);
-    const store = openStore('mem', { stateRoot: omcRoot, retentionDays: null })!;
+    const store = openMemStore(root);
     try {
-      const hits = searchMem(store, { query: 'Choice', kind: 'observation', limit: 10 });
+      withObservations(() => indexMemSources(store, root));
+      const hits = searchMem(store, root, { query: 'Choice', kind: 'observation', limit: 10 });
       expect(hits.map((hit) => hit.id).sort()).toEqual(rows.map((row) => memRowId('observation', reference, row.id)).sort());
-      expect(getMem(store, memRowId('observation', reference, rows[0].id))?.text).toContain('Choice');
+      expect(getMem(store, root, memRowId('observation', reference, rows[0].id))?.text).toContain('Choice');
     } finally {
       closeStore(store);
     }
@@ -423,10 +437,11 @@ describe('observer run', () => {
       closeEvents(db);
     }
     const reference = eventsDbPath(omcRoot);
-    const store = openStore('mem', { stateRoot: omcRoot, retentionDays: null })!;
+    const store = openMemStore(root);
     let indexed = '';
     try {
-      indexed = [getMem(store, memRowId('observation', reference, observation!.id))?.text, getMem(store, memRowId('summary', reference, summary!.id))?.text].join('\n');
+      withObservations(() => indexMemSources(store, root));
+      indexed = [getMem(store, root, memRowId('observation', reference, observation!.id))?.text, getMem(store, root, memRowId('summary', reference, summary!.id))?.text].join('\n');
     } finally {
       closeStore(store);
     }

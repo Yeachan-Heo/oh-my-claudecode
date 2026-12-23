@@ -14,6 +14,7 @@ import { isAbsolute, join, resolve } from 'node:path';
 import {
   getMeta,
   getRow,
+  hasSource,
   neighbors,
   openStore,
   search,
@@ -75,7 +76,7 @@ const TITLE_CHARS = 80;
 const SEARCH_CANDIDATES = 50;
 const TRANSCRIPT_TARGETS = new Set(['project-transcript', 'legacy-transcript']);
 const EVENT_KINDS = new Set(['observation', 'summary']);
-// The observer indexes the same rows with the same limit: a smaller limit here would drop the older rows from the index.
+// The most observation rows and the most summary rows that one index pass reads from the events database.
 const OBSERVATION_LIMIT = 100000;
 
 /**
@@ -267,9 +268,19 @@ export function searchMem(store: FtsStore | null, projectRoot: string, options: 
   return out;
 }
 
-// A transcript row of this project, or an observation or summary row.
-function isProjectRow(kind: string, projectRoot: string): boolean {
-  return kind === kindOf(projectRoot) || EVENT_KINDS.has(kind);
+/**
+ * An observation or summary row has no project of its own. It belongs to the project whose transcripts hold its session: the
+ * sources of that session include a transcript row of this project.
+ */
+export function ownsSession(store: FtsStore, projectRoot: string, session: string | null): boolean {
+  if (session === null) return false;
+  return hasSource(store, { session, kind: kindOf(projectRoot) });
+}
+
+// A transcript row of this project, or an observation or summary row of a session this project owns.
+function isProjectRow(store: FtsStore, projectRoot: string, row: Row): boolean {
+  if (row.kind === kindOf(projectRoot)) return true;
+  return EVENT_KINDS.has(row.kind) && ownsSession(store, projectRoot, row.session);
 }
 
 /**
@@ -282,14 +293,17 @@ export function timelineMem(
   id: string,
   options: { before?: number; after?: number } = {},
 ): MemEntry[] | null {
+  if (!store) return null;
   const rows = neighbors(store, id, { before: options.before ?? 0, after: options.after ?? 0 });
   const anchor = rows?.find((row) => row.key === id);
-  if (rows === null || !anchor || !isProjectRow(anchor.kind, projectRoot)) return null;
-  return rows.map(entryOf);
+  if (rows === null || !anchor || !isProjectRow(store, projectRoot, anchor)) return null;
+  // The neighbours share the reference of the anchor, but an observation's neighbours can belong to other sessions: each is checked.
+  return rows.filter((row) => isProjectRow(store, projectRoot, row)).map(entryOf);
 }
 
 /** The whole row of the project with this id, or null (also for a row of another project). */
 export function getMem(store: FtsStore | null, projectRoot: string, id: string): MemEntry | null {
+  if (!store) return null;
   const row = getRow(store, id);
-  return row && isProjectRow(row.kind, projectRoot) ? entryOf(row) : null;
+  return row && isProjectRow(store, projectRoot, row) ? entryOf(row) : null;
 }

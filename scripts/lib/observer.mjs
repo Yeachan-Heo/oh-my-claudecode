@@ -7,7 +7,6 @@
 import { appendFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { acquireLease, newLeaseOwner, releaseLease, renewLease } from './auto-memory-store.mjs';
-import { closeStore, openStore, upsert } from './fts-store.mjs';
 import { offRecordMarkedSync } from './off-record-gate.mjs';
 import { providerLib } from './provider-lib.mjs';
 import {
@@ -21,7 +20,6 @@ import {
   dropPendingEvents,
   dropSessionEvents,
   eventSessions,
-  eventsDbPath,
   failureRetryAt,
   failuresUsed,
   insertObservation,
@@ -29,8 +27,6 @@ import {
   isSessionEnded,
   lastEventTime,
   markEventsProcessed,
-  memRowId,
-  observationRows,
   observationStoreUnavailableReason,
   observationsDir,
   observationsOn,
@@ -41,7 +37,6 @@ import {
   pendingEvents,
   pendingSessions,
   pruneProcessedEvents,
-  summaryRows,
 } from './observation-store.mjs';
 
 const { runClaudeChild } = providerLib('claude-child.cjs');
@@ -153,24 +148,6 @@ function logLine(dir, record) {
   appendFileSync(join(dir, 'observer.log'), `${JSON.stringify({ at: new Date().toISOString(), ...record })}\n`);
 }
 
-// Full text of the stored rows, as the index reads them. The reference is the events database: a rewrite replaces its rows.
-function indexRows(store, db, reference) {
-  upsert(store, 'observation', reference, observationRows(db, 100000).map((row) => ({
-    key: memRowId('observation', reference, row.id),
-    pos: row.id,
-    text: `${row.type}: ${row.title}\n${row.narrative}\nfiles: ${row.files}\nconcepts: ${row.concepts}`,
-    created: row.ts,
-    session: row.session,
-  })));
-  upsert(store, 'summary', reference, summaryRows(db, 100000).map((row) => ({
-    key: memRowId('summary', reference, row.id),
-    pos: row.id,
-    text: SUMMARY_FIELDS.map((name) => `${name}: ${row[name]}`).join('\n'),
-    created: row.ts,
-    session: row.session,
-  })));
-}
-
 /**
  * One observer run over the project of `omcRoot`. `exclude` is a session that is still running; off-record sessions are left
  * alone. Returns { status: 'off' | 'unavailable' | 'idle' | 'busy' } or { status: 'done', ... } with the counts of the run.
@@ -200,10 +177,8 @@ export async function runObserver({
     closeEvents(db);
     return { status: 'busy' };
   }
-  const store = openStore('mem', { stateRoot: omcRoot, retentionDays: null });
   const report = { status: 'done', sessions: 0, batches: 0, calls: 0, observations: 0, summaries: 0 };
   const maxCalls = observerMaxCalls(env);
-  const reference = eventsDbPath(omcRoot);
   try {
     pruneProcessedEvents(db, now);
     for (const session of eventSessions(db)) {
@@ -265,14 +240,12 @@ export async function runObserver({
         if (parsed.summaryStatus === 'missing_progress_content') {
           logLine(dir, { event: 'missing_progress_content', session, lastSummaryStored: false });
         }
-        if (store) indexRows(store, db, reference);
         report.batches += 1;
         report.observations += parsed.observations.length;
         if (parsed.summary) report.summaries += 1;
       }
     }
   } finally {
-    closeStore(store);
     releaseLease(dir, owner);
     closeEvents(db);
   }
