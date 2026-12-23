@@ -43,7 +43,8 @@ export function capToolText(text: string, maxBytes: number, dropped = 0): string
  * @throws Error when the path is outside the project, or does not exist.
  */
 export function resolveToolFile(path: string, options: { insideProject: boolean; workingDirectory?: string }): string {
-  const resolved = resolve(path);
+  // A relative path is relative to the session directory when one is bound, else to the process directory.
+  const resolved = options.workingDirectory === undefined ? resolve(path) : resolve(options.workingDirectory, path);
   if (!options.insideProject && !isToolPathRestricted()) return resolved;
   const root = realpathSync(toolProjectRoot(options.workingDirectory));
   const real = realpathSync(resolved);

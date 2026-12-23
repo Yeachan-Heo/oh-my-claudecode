@@ -153,7 +153,7 @@ describe('sandbox tools of a session', () => {
       const run = await tool('sandbox_run').handler({ language: 'bash', code: 'pwd' });
       expect(run.content[0].text).toContain(session);
 
-      const stored = await tool('store_add').handler({ path: join(session, 'note.txt'), label: 'session' });
+      const stored = await tool('store_add').handler({ path: 'note.txt', label: 'session' });
       expect(stored.isError).toBeUndefined();
       expect(stored.content[0].text).toContain('1 document(s) under doc:session');
     } finally {
