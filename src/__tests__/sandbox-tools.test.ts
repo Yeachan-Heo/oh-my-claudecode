@@ -530,6 +530,30 @@ describe('store_add: files, directories and URLs as doc: sources', () => {
       expectNoStoredValueInIndex();
     });
   });
+
+  it('keeps a document with a stored value masked, and keeps none while the secret store cannot be read', async () => {
+    const secrets = secretsOn();
+    try {
+      dns(PUBLIC);
+      serve({ status: 200, headers: { 'content-type': 'text/plain' }, body: `the vault page holds ${VALUE} here` });
+      const reply = await call('store_add', { url: 'https://docs.example/vault', label: 'vault' });
+      expect(reply.isError).toBeUndefined();
+      expect(replyText(reply)).toContain('1 document(s) under doc:vault');
+      const hits = replyText(await call('output_search', { query: 'vault page', source: 'doc:' }));
+      expect(hits).toContain('the vault page holds [REDACTED] here');
+      expect(hits).not.toContain(VALUE);
+      expect(stateHolds('the vault page holds [REDACTED] here')).toBe(true);
+      expect(stateHolds(VALUE)).toBe(false);
+
+      writeFileSync(join(secrets.home, 'secrets', 'store.json'), 'not json');
+      const refused = await call('store_add', { url: 'https://docs.example/other', label: 'other' });
+      expect(refused.isError).toBe(true);
+      expect(replyText(refused)).toContain('nothing is stored and the content is not shown');
+      expect(net.request).toHaveBeenCalledTimes(1);
+    } finally {
+      secrets.off();
+    }
+  });
 });
 
 // A value outside every secret pattern: only the stored literal masks it.
@@ -613,30 +637,6 @@ describe('sandbox tools with a stored secret', () => {
         expect(replyText(reply), name).toContain(UNMASKABLE_REFUSAL);
       }
     });
-  });
-
-  it('keeps a document with a stored value masked, and keeps none while the secret store cannot be read', async () => {
-    const secrets = secretsOn();
-    try {
-      dns(PUBLIC);
-      serve({ status: 200, headers: { 'content-type': 'text/plain' }, body: `the vault page holds ${VALUE} here` });
-      const reply = await call('store_add', { url: 'https://docs.example/vault', label: 'vault' });
-      expect(reply.isError).toBeUndefined();
-      expect(replyText(reply)).toContain('1 document(s) under doc:vault');
-      const hits = replyText(await call('output_search', { query: 'vault page', source: 'doc:' }));
-      expect(hits).toContain('the vault page holds [REDACTED] here');
-      expect(hits).not.toContain(VALUE);
-      expect(stateHolds('the vault page holds [REDACTED] here')).toBe(true);
-      expect(stateHolds(VALUE)).toBe(false);
-
-      writeFileSync(join(secrets.home, 'secrets', 'store.json'), 'not json');
-      const refused = await call('store_add', { url: 'https://docs.example/other', label: 'other' });
-      expect(refused.isError).toBe(true);
-      expect(replyText(refused)).toContain('nothing is stored and the content is not shown');
-      expect(net.request).toHaveBeenCalledTimes(1);
-    } finally {
-      secrets.off();
-    }
   });
 });
 
