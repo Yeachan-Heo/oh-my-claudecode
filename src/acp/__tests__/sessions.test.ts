@@ -1,12 +1,11 @@
 import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { createConnection } from 'node:net';
 import { join } from 'node:path';
-import { spawn } from 'node:child_process';
 import { describe, expect, it } from 'vitest';
 import { getOmcRoot } from '../../lib/worktree-paths.js';
 import { getProcessStartIdentitySync } from '../../platform/process-utils.js';
 import { resolveSessionTarget, saveSession } from '../registry.js';
-import { projectWithAlias, runAcp, useAcpEnv } from './support.js';
+import { deadPid, projectWithAlias, runAcp, useAcpEnv } from './support.js';
 
 /** Polls until the stub has logged the line: the adapter has the prompt (or has asked for permission), not merely a running record. */
 async function waitForLog(log: string, line: string): Promise<void> {
@@ -19,14 +18,6 @@ async function waitForLog(log: string, line: string): Promise<void> {
 }
 
 const OLD = '2000-01-01T00:00:00.000Z';
-
-/** A pid of a process that has exited, so nothing owns it. */
-async function deadPid(): Promise<number> {
-  const child = spawn(process.execPath, ['-e', '0'], { stdio: 'ignore' });
-  await new Promise((resolve) => child.once('exit', resolve));
-  return child.pid!;
-}
-
 
 describe('omc acp spawn, sessions, steer and cancel (end to end through the stub agent)', () => {
   useAcpEnv();

@@ -1,4 +1,4 @@
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import { afterEach, beforeEach, vi } from 'vitest';
 import { mkdirSync, mkdtempSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -60,6 +60,13 @@ export function adapterPid(log: string): number {
   const match = /^pid (\d+)/m.exec(readFileSync(log, 'utf8'));
   if (!match) throw new Error('stub did not record its pid');
   return Number(match[1]);
+}
+
+/** A pid of a process that has exited, so nothing owns it. */
+export async function deadPid(): Promise<number> {
+  const child = spawn(process.execPath, ['-e', '0'], { stdio: 'ignore' });
+  await new Promise((resolve) => child.once('exit', resolve));
+  return child.pid!;
 }
 
 export function isAlive(pid: number): boolean {

@@ -10,7 +10,7 @@ import { permissionContext } from '../../acp/permissions.js';
 import { sendControl } from '../../acp/control.js';
 import { runAcpTurn } from '../../acp/turn.js';
 import { probeAdapter, reapOrphans } from '../../acp/doctor.js';
-import { listSessions, resolveSessionTarget, saveSession, touch } from '../../acp/registry.js';
+import { isPidAlive, listSessions, resolveSessionTarget, saveSession, touch } from '../../acp/registry.js';
 import { AcpError } from '../../acp/jsonrpc.js';
 
 /** Exit code of a turn that was cancelled (SIGINT convention). */
@@ -152,7 +152,17 @@ export function acpCommand(): Command {
       // Closed first: the turn that ends after the cancel keeps the record closed.
       saveSession(touch({ ...record, status: 'closed' }));
       if (record.status === 'running' && record.mode === 'session') {
-        await sendControl(record.controlEndpoint, { op: 'cancel' }, record.id).catch(() => undefined);
+        try {
+          await sendControl(record.controlEndpoint, { op: 'cancel' }, record.id);
+        } catch (error) {
+          // No endpoint (a turn started by an older omc) or no listener: if the owner still runs, the turn is still running.
+          if (record.ownerPid !== undefined && isPidAlive(record.ownerPid)) {
+            const reason = error instanceof Error ? error.message : String(error);
+            console.error(`${record.id} is closed, but its running turn (pid ${record.ownerPid}) did not take the cancel: ${reason}`);
+            process.exitCode = 1;
+            return;
+          }
+        }
       }
       console.log(`closed ${record.id}`);
     });
