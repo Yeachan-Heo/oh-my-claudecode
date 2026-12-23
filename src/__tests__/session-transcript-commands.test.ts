@@ -884,7 +884,7 @@ describe('transcript reader probe', () => {
 });
 
 describe('session history command surface', () => {
-  it('lists the eight session subcommands', async () => {
+  it('lists the nine session subcommands', async () => {
     // Importing the CLI parses argv unless the skip flag is set at import time.
     vi.stubEnv('OMC_CLI_SKIP_PARSE', '1');
     const { buildProgram } = await import('../cli/index.js');

@@ -41,6 +41,7 @@ import { filterDisabledTools, tagCategory } from './disable-tools.js';
 import { OPT_IN_GROUPS } from '../../scripts/lib/tool-groups.mjs';
 import { getCustomTools } from '../tools/custom/state.js';
 import { buildCustomTools, buildOptInTools, type OptInEnv } from '../tools/opt-in-tools.js';
+import { musicGenerateTool, videoGenerateTool } from '../tools/media/tool.js';
 import { z } from 'zod';
 import { zodToJsonSchema } from '../tools/zod-json-schema.js';
 import { desktopTools, desktopToolsEnabled } from '../tools/desktop/index.js';
@@ -160,6 +161,8 @@ export function builtinToolNames(): Set<string> {
   const names = new Set(buildAllTools(env).map((tool) => tool.name).filter((name) => !custom.has(name)));
   // agents.sharedMemory.enabled=false leaves these tools out of buildAllTools, but their names stay reserved.
   for (const tool of sharedMemoryTools) names.add(tool.name);
+  // The media tools are registered only with a configured provider, which no switch turns on; their names stay reserved.
+  for (const tool of [videoGenerateTool, musicGenerateTool]) names.add(tool.name);
   return names;
 }
 
