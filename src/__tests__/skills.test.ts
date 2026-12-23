@@ -264,6 +264,7 @@ describe('Builtin Skills', () => {
         'tdd',
         'teach',
         'team',
+        'team-report',
         'tech-debt-audit',
         'test-audit',
         'technical-writing',
@@ -1063,7 +1064,7 @@ describe('Builtin Skills', () => {
 
       // 156 canonical skills: 88 + agent-topology, agent-quality (manual skill, disable-model-invocation), standup, video-pipeline, goal-draft, co-change, blue-green-deploy, pr-program, actions-audit (manual skill), repo-health (manual skill), data-analysis, bot-webhook-ui, learn-codebase, beads, doc-sync, release-watch, plan-clusters, design-audit, pathfinder, screenpipe, km, doc-delivery and whats-new + compress-file + design-lineage + issues + guard + extragoal + plan-attest + webchat + curate-skills + connectors + aside + ui-design-qa + import-session + debate + hook-author + healthcheck (manual skill) + session-audit + blocked-page-recovery + browser + integration-branch + perf-diagnosis + refine + api-design + string-review + adversarial-qa + agent-reproduce-align + agent-reproduce-feature + ccg + deep-dive + find-simplifications + learner + mcp-setup + merge-readiness + omc-reference + omc-teams + prompt-craft + refactor + repo-hygiene + sciomc + tech-debt-audit + test-audit + ultraqa + ultrawork + writer-memory.
     // 154 -> 156: mobile-qa and team-report ship as real skill directories.
-      expect(names).toHaveLength(158);
+      expect(names).toHaveLength(156);
       expect(names).toContain('webchat');
       expect(names).toContain('ai-slop-cleaner');
       expect(names).toContain('minimal-code-discipline');

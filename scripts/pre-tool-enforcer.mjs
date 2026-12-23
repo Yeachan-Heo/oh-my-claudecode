@@ -3445,6 +3445,28 @@ function writeToolTargets(data) {
   return [...planWriteTargets(data), ...patchWriteTargets(data)];
 }
 
+// Hardening (OMC_TDD_GUARD_HARDEN=1, with the TDD guard on): the state and the rules change only by the hooks and by omc tdd-guard. Reading
+// them stays allowed. It runs before the effect guard (see main), so a refused removal of the state root names this rule. Fail-open: an error
+// gives no refusal.
+async function evaluateTddHardenGuard(toolName, data, directory, stateRoot) {
+  if (!tddStateOn(process.env) || process.env.OMC_TDD_GUARD_HARDEN !== '1') return null;
+  if (toolName !== 'Bash' && !isTddWriteCall(toolName, data.tool_input ?? data.toolInput)) return null;
+  try {
+    const rulesRoot = await resolveTddRulesRoot(directory);
+    const guardCwd = typeof data.cwd === 'string' && data.cwd !== '' ? data.cwd : directory;
+    const target = tddStateTarget(toolName, data, guardCwd, { rulesDir: join(rulesRoot, 'tdd-guard'), stateRoot });
+    if (target === null) return null;
+    return {
+      continue: true,
+      hookSpecificOutput: {
+        hookEventName: 'PreToolUse',
+        permissionDecision: 'deny',
+        permissionDecisionReason: `[TDD GUARD] tdd-guard state and rules are changed by hooks and by omc tdd-guard only: "${target.path.slice(0, 300)}" is refused. Reading it stays allowed.`,
+      },
+    };
+  } catch { return null; }
+}
+
 // Opt-in TDD guard (OMC_TDD_GUARD, lib/tdd-guard.mjs). The tdd skill arms it for the session; then a write to a guarded source
 // file is refused until the test step the mode needs is recorded by the PostToolUse hooks. Only the state is read here.
 // Fail-open: an error gives no refusal.
@@ -3463,21 +3485,6 @@ async function evaluateTddGuard(toolName, data, directory, stateRoot) {
       const toolInput = data.toolInput || data.tool_input || {};
       if (isTddSkill(toolInput.skill || toolInput.skill_name || toolInput.skillName || toolInput.command)) recordTddFields(writePath, ['skillAt']);
       return null;
-    }
-    // Hardening (OMC_TDD_GUARD_HARDEN=1): the state and the rules change only by the hooks and by omc tdd-guard. Reading them stays allowed.
-    if (process.env.OMC_TDD_GUARD_HARDEN === '1' && (toolName === 'Bash' || isTddWriteCall(toolName, data.tool_input ?? data.toolInput))) {
-      const guardCwd = typeof data.cwd === 'string' && data.cwd !== '' ? data.cwd : directory;
-      const target = tddStateTarget(toolName, data, guardCwd, { rulesDir: join(rulesRoot, 'tdd-guard'), stateRoot });
-      if (target !== null) {
-        return {
-          continue: true,
-          hookSpecificOutput: {
-            hookEventName: 'PreToolUse',
-            permissionDecision: 'deny',
-            permissionDecisionReason: `[TDD GUARD] tdd-guard state and rules are changed by hooks and by omc tdd-guard only: "${target.path.slice(0, 300)}" is refused. Reading it stays allowed.`,
-          },
-        };
-      }
     }
     if (toolName !== 'Bash' && !isTddWriteCall(toolName, data.tool_input ?? data.toolInput)) return null;
     const cwd = typeof data.cwd === 'string' && data.cwd !== '' ? data.cwd : directory;
@@ -3789,6 +3796,21 @@ async function main() {
     await setJevHookContext(data);
     await resolveJevSessionFiles(data, directory);
 
+    // Hook integrity (OMC_HOOK_INTEGRITY=warn|enforce) and the TDD hardening (OMC_TDD_GUARD_HARDEN=1) refuse first: a command that reaches
+    // their guard files is refused with their reason, not with the effect guard's.
+    const integrityDeny = await evaluateHookIntegrityGuard(toolName, data, directory);
+    if (integrityDeny) {
+      integrityDeny.hookSpecificOutput.permissionDecisionReason = denialReasonWithCounter('hook-integrity', integrityDeny.hookSpecificOutput.permissionDecisionReason, data, stateDir);
+      emitPreToolUseOutput(integrityDeny, data);
+      return;
+    }
+    const hardenDeny = await evaluateTddHardenGuard(toolName, data, directory, omcRoot);
+    if (hardenDeny) {
+      hardenDeny.hookSpecificOutput.permissionDecisionReason = denialReasonWithCounter('tdd-guard', hardenDeny.hookSpecificOutput.permissionDecisionReason, data, stateDir);
+      emitPreToolUseOutput(hardenDeny, data);
+      return;
+    }
+
     // Effect acceptance guard (.omc/effect-accept.json): a protected Bash or MCP call is denied before it runs, so the
     // effect reaches the provider through effect_commit instead. A model call that writes the rules file is denied too.
     const effectGuard = evaluateEffectGuard(toolName, data.toolInput ?? data.tool_input ?? {}, omcRoot, directory);
@@ -3978,15 +4000,6 @@ async function main() {
           return;
         }
       } catch { /* fail-open */ }
-    }
-
-
-    // Hook integrity (OMC_HOOK_INTEGRITY=warn|enforce): the baseline directory is not written by the model.
-    const integrityDeny = await evaluateHookIntegrityGuard(toolName, data, directory);
-    if (integrityDeny) {
-      integrityDeny.hookSpecificOutput.permissionDecisionReason = denialReasonWithCounter('hook-integrity', integrityDeny.hookSpecificOutput.permissionDecisionReason, data, stateDir);
-      emitPreToolUseOutput(integrityDeny, data);
-      return;
     }
 
     // Opt-in shell checks (OMC_SHELL_CHECKS=1) for Bash and PowerShell commands, and for the file writers whose path field
