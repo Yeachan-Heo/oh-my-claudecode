@@ -364,4 +364,16 @@ describe('sandbox guard and the PR authority gate (OMC_PR_AUTHORITY_GATE=1)', ()
     expect(reasonOf(callTool(SANDBOX_BATCH, { commands: ['echo ok', 'OMC_PR_AUTHORITY_ACK=1 gh pr create --fill'] }, null, PR_GATE, widenedDir))).toBeNull();
     expect(reasonOf(callTool(SANDBOX_BATCH, { commands: ['OMC_PR_AUTHORITY_ACK=1 echo ok', 'gh pr create --fill'] }, null, PR_GATE, cleanDir))).toContain('in a separate call');
   });
+
+  it('allows batches whose later command names gh pr create only in an argument', () => {
+    expect(reasonOf(callTool(SANDBOX_BATCH, { commands: ['git status', "grep -rn 'gh pr create' docs"] }, null, PR_GATE, cleanDir))).toBeNull();
+    expect(reasonOf(callTool(SANDBOX_BATCH, { commands: ['git add src/a.ts', "git commit -m 'describe gh pr create'"] }, null, PR_GATE, cleanDir))).toBeNull();
+    expect(reasonOf(callTool(SANDBOX_BATCH, { commands: ['ls', "echo 'gh pr create'"] }, null, PR_GATE, cleanDir))).toBeNull();
+  });
+
+  it('refuses a batch whose later command runs gh pr create in a form the regular gate also reads', () => {
+    for (const second of ['gh pr "create" --fill', 'gh pr cre\\ate --fill', "bash -c 'gh pr create'"]) {
+      expect(reasonOf(callTool(SANDBOX_BATCH, { commands: ['echo ok', second] }, null, PR_GATE, cleanDir))).toContain('in a separate call');
+    }
+  });
 });
