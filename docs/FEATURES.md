@@ -423,25 +423,9 @@ const entries = await readLedger(path);
 - Cells starting with a formula character are `'`-prefixed; tabs/newlines flatten; append-only, history is never rewritten
 - Vocabulary credit: pstack orch ledger (see docs/CREDITS.md)
 
-## Local Voice Conversation
-
-Internal library behind the Telegram voice note sent by `OMC_VOICE_TELEGRAM_REPLY`: it converts reply text to speech text and writes the WAV. Everything is off by default.
-
-### Variables
-
-| Variable | Default | Behavior |
-|----------|---------|----------|
-| `OMC_VOICE_REWRITE` | deterministic | `model` rewrites the reply with `claude -p --model haiku`; any failure or 8 seconds falls back to the deterministic text. |
-
-The file engine runs without `OMC_*` variables and without credential variables: any name with `KEY`, `TOKEN`, `SECRET`, `PASSWORD` or `CREDENTIALS` as an underscore-delimited segment (`*_API_KEY`, `*_TOKEN`, `AWS_SECRET_ACCESS_KEY`, `AWS_ACCESS_KEY_ID`).
-
-### Implementation
-
-- Modules: `src/voice/` (`speech-text.ts`, `tts.ts`). The model variant runs `claude` with no tools, no settings, no MCP servers, in an empty directory (on Windows through `cmd.exe`, so a `claude.cmd` shim can start), and kills its whole process group on timeout or on an over-long reply.
-
 ## Telegram Voice Messages
 
-A Telegram voice message that replies to a registered session message is transcribed and passed to the session as text. An idle session's reply can be sent back as a voice note. Both switches are off by default. The voice note is spoken in `voice.voiceId` from `.omc-config.json`, or in the engine default.
+A Telegram voice message that replies to a registered session message is transcribed and passed to the session as text. An idle session's reply can be sent back as a voice note. Both switches are off by default. The reply text is turned into speech text before it is read. The voice note is spoken in `voice.voiceId` from `.omc-config.json`, or in the engine default.
 
 ### Variables
 
@@ -454,10 +438,14 @@ A Telegram voice message that replies to a registered session message is transcr
 | `OMC_VOICE_STT_URL` | none | OpenAI-compatible `/v1/audio/transcriptions` endpoint. Must be `https://`, or `http://` only for `localhost`, `127.0.0.1` or `::1`; any other URL is refused before a request is sent. The response is read up to 256 KiB. |
 | `OMC_VOICE_STT_KEY` | none | Bearer token for `OMC_VOICE_STT_URL`. Never printed. |
 | `OMC_VOICE_TTS_WAV_CMD` | off; unset, the platform file form (`say -o` on macOS, `espeak-ng -w` on Linux) | Argv template that writes a WAV file, for Telegram voice notes only, with `{text_path}`, `{audio_path}` (the file to write) and `{voice}`; run without a shell. It must contain `{audio_path}`. |
+| `OMC_VOICE_REWRITE` | deterministic | `model` rewrites the reply with `claude -p --model haiku`; any failure or 8 seconds falls back to the deterministic text. |
+
+The file engine runs without `OMC_*` variables and without credential variables: any name with `KEY`, `TOKEN`, `SECRET`, `PASSWORD` or `CREDENTIALS` as an underscore-delimited segment (`*_API_KEY`, `*_TOKEN`, `AWS_SECRET_ACCESS_KEY`, `AWS_ACCESS_KEY_ID`).
 
 ### Implementation
 
-- Modules: `src/notifications/telegram-voice.ts`, `src/notifications/reply-listener.ts`, `src/voice/` (`stt.ts`, `tts.ts`, `config.ts`).
+- Modules: `src/notifications/telegram-voice.ts`, `src/notifications/reply-listener.ts`, `src/voice/` (`speech-text.ts`, `stt.ts`, `tts.ts`, `config.ts`).
+- The `model` variant of `OMC_VOICE_REWRITE` runs `claude` with no tools, no settings, no MCP servers, in an empty directory (on Windows through `cmd.exe`, so a `claude.cmd` shim can start), and kills its whole process group on timeout or on an over-long reply.
 - Needs `ffmpeg` and a built `dist/`.
 
 ## Jev Task-Size Configuration

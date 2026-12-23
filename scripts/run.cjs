@@ -4,7 +4,7 @@
  * OMC Cross-platform hook runner (run.cjs).
  *
  * Uses process.execPath (the Node binary already running this script) to spawn
- * ordinary hooks. The two trusted UserPromptSubmit hooks run in a Worker so the
+ * ordinary hooks. The trusted prompt hooks (UserPromptSubmit and UserPromptExpansion) run in a Worker so the
  * runner retains ownership of their synchronous timeout boundary.
  */
 
@@ -153,6 +153,7 @@ const TRUSTED_WORKER_HOOKS = new Map([
   ['pre-compact.mjs', { event: 'PreCompact' }],
   ['permission-handler.mjs', { event: 'PermissionRequest' }],
   ['computer-guard.mjs', { event: 'PreToolUse' }],
+  ['skill-state-expansion.mjs', { event: 'UserPromptExpansion' }],
 ]);
 
 function resolveTrustedWorkerTimeoutMs(targetPath, manifestHook) {
