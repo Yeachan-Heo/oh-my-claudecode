@@ -456,7 +456,7 @@ export function installChangeWindow(root, config) {
       NODE: process.execPath,
       ENTRY: entry,
       HOOK: name,
-      PREVIOUS: resolve(root, previousHooksDirFor(root, locator)),
+      PREVIOUS: previousHooksDirFor(root, locator),
     });
   }
   git(root, ['config', '--local', 'core.hooksPath', hooksDir]);
@@ -571,7 +571,8 @@ export function hookCommand(hook, args, platform = process.platform) {
 }
 
 /** Runs the hook that the window replaced, with the git arguments and standard input. Its exit code is returned. */
-// Set in the environment of a previous hook that a wrapper runs: the hook name, its directory and the repository root. A wrapper that
+// Set in the environment of a previous hook that a wrapper runs: the hook name, its directory as the wrapper holds it (relative or absolute,
+// resolved in the worktree only to run the hook) and the repository root. A wrapper that
 // finds its own hook, directory and repository there was called by that hook, so it does not run the hook again and only checks the
 // window. The repository is part of the key: a hook that commits in another repository sharing the hooks directory runs its hook.
 const RUNNING_PREVIOUS_ENV = 'OMC_CHANGE_WINDOW_RUNNING_PREVIOUS';
@@ -579,11 +580,12 @@ const RUNNING_PREVIOUS_ENV = 'OMC_CHANGE_WINDOW_RUNNING_PREVIOUS';
 function runPreviousHook(root, name, previousDir, args, input) {
   const running = `${name}\n${previousDir}\n${root}`;
   if (process.env[RUNNING_PREVIOUS_ENV] === running) return 0;
-  if (!existsSync(previousDir)) {
-    process.stderr.write(`change window: the previous hooks directory ${previousDir} does not exist; its hooks do not run\n`);
+  const directory = resolve(root, previousDir);
+  if (!existsSync(directory)) {
+    process.stderr.write(`change window: the previous hooks directory ${directory} does not exist; its hooks do not run\n`);
     return 0;
   }
-  const hook = join(previousDir, name);
+  const hook = join(directory, name);
   if (!isExecutable(hook)) return 0;
   const { command, args: argv } = hookCommand(hook, args);
   const env = { ...process.env, [RUNNING_PREVIOUS_ENV]: running };
@@ -872,7 +874,7 @@ function refuse(root, kind, identity, next, now) {
 export function runClientHook({ name, previousDir, args }) {
   const input = READS_STDIN.includes(name) ? readFileSync(0, 'utf8') : undefined;
   const root = repoRoot(process.cwd());
-  const previous = runPreviousHook(root, name, resolve(root, previousDir), args, input);
+  const previous = runPreviousHook(root, name, previousDir, args, input);
   if (previous !== 0 || !GUARDED_HOOKS.includes(name)) return previous;
   const config = effectiveConfig(root);
   if (config === null) {

@@ -330,14 +330,14 @@ describe('change window install and uninstall', () => {
     expect(ledgerEntries(repo)).toHaveLength(1);
   });
 
-  it('writes the replaced hooks directory into the wrapper as the absolute path the guard keys on', () => {
+  it('writes the replaced hooks directory into the wrapper as the locator holds it, relative when configured so', () => {
     const repo = makeRepo();
     writeExecutable(join(repo, '.githooks', 'pre-commit'), '#!/bin/sh\necho ran >> hook-ran\n');
     git(repo, ['config', 'core.hooksPath', '.githooks/']);
     expect(changeWindowInstall({ cwd: repo, ...WEEKDAY_WINDOW, out: captured().out })).toBe(0);
 
     const wrapper = readFileSync(join(repo, '.git', 'omc-change-window', 'hooks', 'pre-commit'), 'utf8');
-    expect(wrapper).toContain(`'${join(realpathSync(repo), '.githooks')}'`);
+    expect(wrapper).toContain("'.githooks/'");
   });
 
   it('runs the replaced hook once when the entry is missing, and the guard stops the loop through it', () => {
@@ -1170,6 +1170,33 @@ describe.skipIf(process.platform === 'win32')('change window repository hooks', 
     expect(ledgerEntries(repo).map((entry) => entry.heads)).toEqual([[], []]);
     expect(ledgerEntries(repo)[1].change_id).not.toBe(first);
     expect(ledgerEntries(repo).map((entry) => entry.state)).toEqual(['landed', 'pending']);
+  });
+
+  it('runs the hook of the repository after the worktree that installed the window last is removed', () => {
+    const repo = makeRepo();
+    writeExecutable(join(repo, '.githooks', 'pre-commit'), '#!/bin/sh\necho ran >> hook-ran\n');
+    git(repo, ['add', '.githooks/pre-commit']);
+    setNow(AFTER);
+    git(repo, ['commit', '-q', '-m', 'first']);
+    git(repo, ['config', 'core.hooksPath', '.githooks']);
+    expect(changeWindowInstall({ cwd: repo, ...WEEKDAY_WINDOW, out: captured().out })).toBe(0);
+
+    const worktree = join(mkdtempSync(join(tmpdir(), 'omc-change-window-linked-')), 'side');
+    dirs.push(join(worktree, '..'));
+    git(repo, ['worktree', 'add', '-q', '-b', 'side', worktree]);
+    clockRoots.push(worktree);
+    setNow(AFTER);
+    expect(changeWindowInstall({ cwd: worktree, ...WEEKDAY_WINDOW, out: captured().out })).toBe(0);
+
+    stageFile(worktree, 'b.txt');
+    expect(gitResult(worktree, ['commit', '-q', '-m', 'side']).status).toBe(0);
+    expect(existsSync(join(worktree, 'hook-ran'))).toBe(true);
+
+    git(repo, ['worktree', 'remove', '--force', worktree]);
+    clockRoots = clockRoots.filter((root) => root !== worktree);
+    stageFile(repo, 'c.txt');
+    expect(gitResult(repo, ['commit', '-q', '-m', 'main']).status).toBe(0);
+    expect(existsSync(join(repo, 'hook-ran'))).toBe(true);
   });
 
   it('resolves a relative core.hooksPath in each worktree, also after the worktree that installed the window is removed', () => {
