@@ -403,7 +403,9 @@ omc team api list-tasks --input '{"team_name":"review-auth-flow"}' --json
 
 ## v5.9.0: Team State Root Is the Repository Root
 
-A team started from a subdirectory of a git repository now keeps its state, identity and name lookup at the repository root (`<repo>/.omc/state/team/<team-name>`). A team that was started from a subdirectory before this update must be shut down before the update: after it, its commands answer `team_instance_mismatch`, and no migration is provided.
+A team started from a subdirectory of a git repository now keeps its state, identity and name lookup at the repository root (`<repo>/.omc/state/team/<team-name>`). Its panels and worktrees stay in the subdirectory it was started from.
+
+A team started from a subdirectory before this update is not found after it. Its state stays in `<subdirectory>/.omc/state/team/<team-name>` and its panels keep running, so shut it down before the update, while the previous version still finds it: `omc team shutdown <team-name> --force`. No migration is provided. The exception is a team whose state root is set with `OMC_STATE_DIR` or a `.omc-workspace` layout: the state root does not change there, so such a team keeps working.
 
 ## v5.9.0: Native Team Worktree Mode (Opt-In)
 
