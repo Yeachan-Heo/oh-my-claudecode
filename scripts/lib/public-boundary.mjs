@@ -29,7 +29,7 @@ import { BOUNDED_GIT_TIMEOUT_MS } from './bounded-git-timeout.mjs';
 import { openRegularFile } from './regular-file.mjs';
 import { resolveOmcStateRoot, resolveSessionStatePathsForHook } from './state-root.mjs';
 import { classifyPrivateText, compileExpressions, PUBLIC_BOUNDARY_CATEGORIES } from './public-safe-text.mjs';
-import { absoluteWriteTargets } from './tdd-guard.mjs';
+import { absoluteWriteTargets, tddProjectRoot } from './tdd-guard.mjs';
 import { RESERVED_BEFORE_COMMAND, tokenizeBash, tokenizePowerShell, wordValue } from './shell-parse.mjs';
 
 // The largest body or gist file that is read. A longer file is unreadable, so the write it belongs to is refused.
@@ -39,6 +39,8 @@ const PUSH_GIT_MAX_BUFFER = 64 * 1024 * 1024;
 
 // The owner of the rules: a write to it is refused under the lock, as a write to the rules files is.
 export const PUBLIC_SAFE_TEXT_PATH = fileURLToPath(new URL('./public-safe-text.mjs', import.meta.url));
+// The owner of the rules as a project-relative path: a command that names it is refused, whether it reads or writes it.
+const PUBLIC_SAFE_TEXT_NAME = 'scripts/lib/public-safe-text.mjs';
 export const PUBLIC_BOUNDARY_RULES_STATE = 'public-boundary-rules';
 export const PUBLIC_BOUNDARY_RULES_FILE = 'public-boundary-rules.json';
 
@@ -199,7 +201,8 @@ function readExternalRules(path, cwd) {
   } catch {
     throw new Error('the external rules file cannot be read');
   }
-  if (isUnder(real, realOrResolved(cwd))) {
+  // The project is the repository of cwd, not cwd itself: a hook run in a subdirectory still sees the whole project.
+  if (isUnder(real, realOrResolved(tddProjectRoot(cwd)))) {
     throw new Error('the external rules file is inside the project; move it out of the project directory');
   }
   let parsed;
@@ -872,12 +875,23 @@ function remoteMatches(url, patterns) {
   });
 }
 
+// Whether a source names no commit: no ref or revision has that name, or the name is an object that is not a commit (a tree
+// or a blob). A name whose object is missing is still a commit; git cannot read it, which is a different reason.
+function namesNoCommit(dir, source) {
+  const sha = git(dir, ['rev-parse', '--verify', '--quiet', source]);
+  if (sha === null) return true;
+  const id = sha.trim();
+  if (git(dir, ['cat-file', '-e', id]) === null) return false;
+  return git(dir, ['rev-parse', '--verify', '--quiet', `${id}^{commit}`]) === null;
+}
+
 // The reason for a push whose commit range git cannot read in time. A remote with no fetched refs leaves nothing out, so it
 // is fetched first. An address that no remote names is added as a remote first.
 function unreadablePushDenial(dir, remote, sources) {
   // A source that names no commit (a tag or branch that does not exist, a pattern) is the reason, whatever the fetched refs
-  // are. A source that starts with -- is a git log option (--all, --branches, --tags), not a ref.
-  if (sources.some((source) => !source.startsWith('--') && git(dir, ['rev-parse', '--verify', '--quiet', `${source}^{commit}`]) === null)) {
+  // are. A source whose object is missing is not one: its commits cannot be read. A source that starts with -- is a git log
+  // option (--all, --branches, --tags), not a ref.
+  if (sources.some((source) => !source.startsWith('--') && namesNoCommit(dir, source))) {
     return SOURCE_DENIAL;
   }
   if (remote === null) return UNNAMED_ADDRESS_DENIAL;
@@ -1346,12 +1360,19 @@ function writesRulesFile(toolName, data, cwd, configPath, env) {
   );
 }
 
-// True when a shell command names a rules file or a snapshot: by full path, or by the snapshot or configuration file name. The scanner of
-// the write targets does not read every interpreter or variable, so a command that names the file is refused whatever it does with it.
+// True when a shell command names a rules file or a snapshot: by full path, by the owner's project-relative path, or by the
+// snapshot or configuration file name. The scanner of the write targets does not read every interpreter or variable, so a
+// command that names the file is refused whatever it does with it.
 // This is a substring match and best effort only: a name built by a glob, a concatenation or a variable, or a session directory copied
 // whole, is not matched.
 function namesRulesFile(command, configPath, env) {
-  const names = [...rulesPaths(configPath, env), PUBLIC_BOUNDARY_RULES_FILE, basename(configPath)].filter((name) => name !== '');
+  const names = [
+    ...rulesPaths(configPath, env),
+    PUBLIC_BOUNDARY_RULES_FILE,
+    basename(configPath),
+    PUBLIC_SAFE_TEXT_NAME,
+    PUBLIC_SAFE_TEXT_NAME.replaceAll('/', '\\'),
+  ].filter((name) => name !== '');
   return names.some((name) => command.includes(name));
 }
 

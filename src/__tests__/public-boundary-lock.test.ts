@@ -79,14 +79,20 @@ function startSession(extraEnv: Record<string, string | undefined> = lockEnv(), 
   expect(result.status, result.stderr).toBe(0);
 }
 
-function runHook(toolName: string, toolInput: Record<string, unknown>, extraEnv: Record<string, string | undefined> = lockEnv(), omitSession = false) {
+function runHook(
+  toolName: string,
+  toolInput: Record<string, unknown>,
+  extraEnv: Record<string, string | undefined> = lockEnv(),
+  omitSession = false,
+  cwd = repo,
+) {
   const payload = {
     hook_event_name: 'PreToolUse',
     tool_name: toolName,
     tool_input: toolInput,
     ...(omitSession ? {} : { session_id: SESSION_ID }),
     tool_use_id: `t-${Math.random().toString(36).slice(2, 8)}`,
-    cwd: repo,
+    cwd,
   };
   return spawnSync(process.execPath, [PRE_TOOL_SCRIPT], {
     input: JSON.stringify(payload),
@@ -185,6 +191,22 @@ describe('public boundary lock: external rules file', () => {
       expect(reasonOf(bash('gh pr comment 5 --body "see docs"', env))).toContain('inside the project');
     } finally {
       rmSync(inside, { force: true });
+    }
+  });
+
+  it('denies every send when the external file lies in the project root, though the hook runs in a subdirectory', () => {
+    writeRules({ orgMarkers: [] });
+    const inside = join(repo, 'public-rules.json');
+    const sub = join(repo, 'sub');
+    writeFileSync(inside, JSON.stringify({ orgMarkers: [] }));
+    mkdirSync(sub, { recursive: true });
+    try {
+      const env = lockEnv({ OMC_PUBLIC_BOUNDARY_CONFIG: inside });
+      startSession(env);
+      expect(reasonOf(runHook('Bash', { command: 'gh pr comment 5 --body "see docs"' }, env, false, sub))).toContain('inside the project');
+    } finally {
+      rmSync(inside, { force: true });
+      rmSync(sub, { recursive: true, force: true });
     }
   });
 
@@ -335,6 +357,14 @@ describe('public boundary lock: external rules file', () => {
     const owner = join(process.cwd(), 'scripts', 'lib', 'public-safe-text.mjs');
     expect(reasonOf(bash(`cat ${owner}`))).toContain('rules-locked');
     expect(reasonOf(bash('cat .omc-config.json'))).toContain('rules-locked');
+  });
+
+  it('denies a Bash command that names the owner of the rules by its project-relative path, reading or writing it', () => {
+    writeRules({ orgMarkers: [] });
+    startSession();
+    expect(reasonOf(bash('cat scripts/lib/public-safe-text.mjs'))).toContain('rules-locked');
+    expect(reasonOf(bash("python3 -c \"open('scripts/lib/public-safe-text.mjs','a').write('x')\""))).toContain('rules-locked');
+    expect(reasonOf(bash('cat scripts/lib/public-boundary.mjs'))).toBeNull();
   });
 
   it('denies a Write to a project file named like a session snapshot', () => {
