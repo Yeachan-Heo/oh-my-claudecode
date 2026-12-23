@@ -401,6 +401,64 @@ describe('omc-channel server', () => {
     expect(existsSync(join(inbox, 'b.json'))).toBe(true);
   });
 
+  it('delivers the other entries when a stranded claim cannot be released', async () => {
+    const { server, received } = await connect();
+    const exited = spawnSync(process.execPath, ['-e', '']).pid as number;
+    // The claim is released to stuck.json; a directory of that name makes the rename fail.
+    mkdirSync(join(inbox, 'stuck.json'));
+    writeFileSync(join(inbox, `stuck.json.${exited}-0123456789ab.claim`), JSON.stringify({ content: 'stranded', meta: { kind: 'note' } }));
+    writeFileSync(join(inbox, 'a.json'), JSON.stringify({ content: 'fine', meta: { kind: 'note' } }));
+
+    await deliverChannelInbox(server, inbox).catch(() => undefined);
+
+    expect(received).toHaveLength(1);
+    // The release failed, so the claim stays in the inbox under its claim name, which no poll lists.
+    expect(readdirSync(inbox).filter((name) => name.includes('.claim'))).toEqual([`stuck.json.${exited}-0123456789ab.claim`]);
+    // The directory named stuck.json is an inbox entry of its own: it cannot be read, so it moves to done/ unsent, as in 'keeps delivering the inbox when an entry cannot be read'.
+    expect(readdirSync(join(inbox, 'done')).sort()).toEqual(['a.json', 'stuck.json']);
+  });
+
+  it('lets a send in flight finish before the server stops, so its entry ends in done/', async () => {
+    const server = createChannelServer();
+    let started = false;
+    server.notification = async () => {
+      started = true;
+      await sleep(150);
+    };
+    const [, serverTransport] = InMemoryTransport.createLinkedPair();
+    const processRef = Object.assign(new EventEmitter(), { stdin: new EventEmitter() });
+    const stopped = runChannelServer({ server, transport: serverTransport, inboxDir: inbox, channelEnabled: true, pollIntervalMs: 10, processRef });
+    writeFileSync(join(inbox, 'a.json'), JSON.stringify({ content: 'in flight', meta: { kind: 'note' } }));
+    await waitFor(() => started);
+
+    processRef.stdin.emit('end');
+    await expect(stopped).resolves.toBe('stdin end');
+
+    expect(readdirSync(join(inbox, 'done'))).toEqual(['a.json']);
+  });
+
+  it('does not let a send that never ends hold the server past the wait limit', async () => {
+    const server = createChannelServer();
+    let started = false;
+    server.notification = () => {
+      started = true;
+      return new Promise<void>(() => {});
+    };
+    const [, serverTransport] = InMemoryTransport.createLinkedPair();
+    const processRef = Object.assign(new EventEmitter(), { stdin: new EventEmitter() });
+    const stopped = runChannelServer({ server, transport: serverTransport, inboxDir: inbox, channelEnabled: true, pollIntervalMs: 10, processRef });
+    writeFileSync(join(inbox, 'a.json'), JSON.stringify({ content: 'hangs', meta: { kind: 'note' } }));
+    await waitFor(() => started);
+
+    const began = Date.now();
+    processRef.stdin.emit('end');
+    await expect(stopped).resolves.toBe('stdin end');
+
+    const waited = Date.now() - began;
+    expect(waited).toBeGreaterThanOrEqual(1500);
+    expect(waited).toBeLessThan(4000);
+  }, 10_000);
+
   it('keeps delivering the inbox when a stranded claim cannot be put back', async () => {
     const { server, received } = await connect();
     writeFileSync(join(inbox, `bad.json.${NO_PROCESS}-0123456789ab.claim`), JSON.stringify({ content: 'stuck', meta: { kind: 'note' } }));

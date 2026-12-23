@@ -107,7 +107,7 @@ function blockOf(source: string, kind: 'const' | 'function', name: string): stri
   return source.slice(start, end + 1);
 }
 
-// scripts/git-guardrails.mjs has no exports and runs main() on import, so the split is observed
+// scripts/git-guardrails.mjs does not export its splitter, so the split is observed
 // through its three parser functions executed in a fresh context.
 function guardrailSplit(source: string, command: string): string[][] {
   const code = [

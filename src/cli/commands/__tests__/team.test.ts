@@ -3,6 +3,7 @@ import { existsSync } from 'fs';
 import { mkdtemp, rm, mkdir, writeFile } from 'fs/promises';
 import { join } from 'path';
 import { tmpdir } from 'os';
+import { execFileSync } from 'child_process';
 import { teamCommand, parseTeamArgs, buildStartupTasks, buildTeamLaunchTasks, resolveAvailableTeamName, resolveTeamFanoutLimit, splitTaskString, assertTeamSpawnAllowed } from '../team.js';
 
 /** Helper: capture console.log output during a callback */
@@ -35,6 +36,21 @@ async function initTeamState(teamName: string, wd: string): Promise<void> {
     tmux_session: 'test-session:0',
   }));
 }
+
+describe('team state from a subdirectory of the repository root', () => {
+  it('a name occupied at the repository root is not offered when the team is named from a subdirectory', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'omc-team-name-anchor-'));
+    try {
+      execFileSync('git', ['init', '-q'], { cwd: root, stdio: 'pipe' });
+      const sub = join(root, 'pkg', 'inner');
+      await mkdir(sub, { recursive: true });
+      await initTeamState('demo', root);
+      expect(resolveAvailableTeamName('demo', sub)).toBe('demo-2');
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+});
 
 describe('teamCommand help output', () => {
   it('prints team help for --help', async () => {

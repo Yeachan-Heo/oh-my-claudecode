@@ -160,6 +160,7 @@ jobs:
           src/hooks/rules-injector/finder-github-instructions.test.ts
           src/__tests__/windows-prompt-hook-runner.test.ts
           src/__tests__/provider/advisor.test.mjs
+          src/__tests__/provider/settings.test.mjs
           src/__tests__/png-resize.test.ts
           src/__tests__/run-cjs-generic-timeout.test.ts
           src/__tests__/run-cjs-windows-stdio-contract.test.ts
@@ -171,6 +172,7 @@ jobs:
           src/tools/lsp/__tests__/devcontainer.test.ts
           src/tools/lsp/__tests__/client-devcontainer.test.ts
           src/utils/__tests__/windows-search.test.ts
+          tests/integration/delivery-check-windows.test.ts
           tests/statechart/native-suite.test.ts
           tests/statechart/windows-smoke.test.ts
 
@@ -356,6 +358,12 @@ jobs:
           sdk_refs=$(grep -c claude-agent-sdk bridge/cli.cjs || true)
           echo "claude-agent-sdk references in bridge/cli.cjs: $sdk_refs"
           test "$sdk_refs" -le 2
+
+      # The entry-guard test skips itself when bridge/cli.cjs is absent, so the step checks the bundle exists first: a skip here would pass unchecked.
+      - name: Run the bundled CLI entry-guard test
+        run: |
+          test -f bridge/cli.cjs
+          npx vitest run tests/integration/rubric-score-bundle-entry.test.ts
 
       - name: Verify bridge omits retired merge-readiness tools
         run: |
