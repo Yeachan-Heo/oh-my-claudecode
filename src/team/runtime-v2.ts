@@ -11625,7 +11625,7 @@ export async function shutdownTeamV2(
       let worktreeCleanupFailure: string | null = null;
       let preservedWorktrees = 0;
       try {
-        const worktreeCleanup = cleanupTeamWorktrees(sanitized, cwd);
+        const worktreeCleanup = cleanupTeamWorktrees(sanitized, cwd, config?.leader_cwd);
         preservedWorktrees = worktreeCleanup.preserved.length;
       } catch (err) {
         preservedWorktrees = 1;
