@@ -41,6 +41,9 @@ const RESERVED_META_KEYS = new Set(['retention_days']);
 const ROW_COLUMNS = 'sources.row_key AS key, sources.kind AS kind, sources.ref AS ref, sources.pos AS pos, sources.sha AS sha, '
   + 'sources.session AS session, sources.agent AS agent, sources.tool AS tool, sources.created AS created, sources.body AS text';
 const DAMAGE_CODE = /^SQLITE_(CORRUPT|NOTADB)/;
+const BUSY_CODE = /^SQLITE_BUSY/;
+const BUSY_TIMEOUT_MS = 5000;
+const BUSY_RETRY_STEP_MS = 25;
 
 const SCHEMA = `
 CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
@@ -99,6 +102,8 @@ export function ftsStoreUnavailableReason() {
 
 const sha256 = (text) => createHash('sha256').update(text).digest('hex');
 const isDamage = (error) => DAMAGE_CODE.test(String(error?.code ?? ''));
+const isBusy = (error) => BUSY_CODE.test(String(error?.code ?? ''));
+const sleepSync = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
 
 function closeQuietly(db) {
   try {
@@ -155,12 +160,33 @@ function readRetention(db) {
   return value === undefined || value === 'null' ? null : Number(value);
 }
 
+// Switches the file to WAL unless it is in WAL already. Switching from a rollback journal upgrades a read lock to a write lock,
+// and SQLite returns SQLITE_BUSY at once for that upgrade without calling the busy handler (sqlite3.c, btreeInvokeBusyHandler
+// runs only with no open transaction). So this one step is retried until BUSY_TIMEOUT_MS of wall-clock time has passed since
+// the call began. One deadline covers the whole call: each attempt's busy_timeout is capped to the time left, and no new attempt
+// starts after the deadline. The busy_timeout is restored to BUSY_TIMEOUT_MS afterwards for the later statements.
+function enableWal(db) {
+  const deadline = Date.now() + BUSY_TIMEOUT_MS;
+  for (;;) {
+    db.pragma(`busy_timeout = ${deadline - Date.now()}`);
+    try {
+      if (db.pragma('journal_mode', { simple: true }) !== 'wal') db.pragma('journal_mode = WAL');
+      break;
+    } catch (error) {
+      if (!isBusy(error) || Date.now() >= deadline) throw error;
+      sleepSync(BUSY_RETRY_STEP_MS);
+      if (Date.now() >= deadline) throw error;
+    }
+  }
+  db.pragma(`busy_timeout = ${BUSY_TIMEOUT_MS}`);
+}
+
 // Opens one file with the WAL journal and a busy timeout. `retentionDays` is written only when given.
 function openDatabase(Database, file, retentionDays) {
   const db = new Database(file);
   try {
-    db.pragma('busy_timeout = 5000');
-    db.pragma('journal_mode = WAL');
+    db.pragma(`busy_timeout = ${BUSY_TIMEOUT_MS}`);
+    enableWal(db);
     migrate(db);
     if (retentionDays !== undefined) writeRetention(db, retentionDays);
     return db;
