@@ -58,6 +58,7 @@ describe.skipIf(process.platform === 'win32')('provider worker wrapper', () => {
       'const read = (n) => { try { return fs.readFileSync(home + "/" + n, "utf8"); } catch { return null; } };',
       'if (read("fake.reject") !== null && argv.includes("opus")) { fs.appendFileSync(home + "/fake.rejected", "x"); process.exit(2); }',
       'fs.writeFileSync(home + "/fake.argv", JSON.stringify(argv));',
+      "const i = argv.lastIndexOf('--settings'); if (i >= 0) { const v = argv[i + 1]; if (v.trimStart().startsWith('{')) fs.writeFileSync(home + '/fake.settings.json', v); else fs.copyFileSync(v, home + '/fake.settings.json'); }",
       'fs.writeFileSync(home + "/fake.env", JSON.stringify(Object.keys(process.env).sort()));',
       'if (process.env.ANTHROPIC_AUTH_TOKEN) fs.writeFileSync(home + "/fake.auth", process.env.ANTHROPIC_AUTH_TOKEN);',
       'fs.writeFileSync(home + "/fake.launch", process.env.OMC_WORKER_LAUNCH_ATTEMPT_ID ?? "");',
@@ -83,7 +84,7 @@ describe.skipIf(process.platform === 'win32')('provider worker wrapper', () => {
     const rows = () => (existsSync(join(state, 'workers.jsonl')) ? readFileSync(join(state, 'workers.jsonl'), 'utf8').trim().split('\n').map((l) => JSON.parse(l)) : []);
     const read = (name) => { try { return readFileSync(join(home, name), 'utf8'); } catch { return null; } };
     const run = (extraEnv = {}, args = ['--dangerously-skip-permissions', '--model', 'sonnet'], { script = WORKER_SCRIPT, binary = realClaude, fake = {}, cwd } = {}) => {
-      for (const name of ['fake.argv', 'fake.env', 'fake.auth', 'fake.rejected', 'fake.reject', 'fake.exit', 'fake.stdout', 'fake.transcript', 'fake.touch']) { try { unlinkSync(join(home, name)); } catch { /* absent */ } }
+      for (const name of ['fake.argv', 'fake.env', 'fake.auth', 'fake.rejected', 'fake.reject', 'fake.exit', 'fake.stdout', 'fake.transcript', 'fake.touch', 'fake.settings.json']) { try { unlinkSync(join(home, name)); } catch { /* absent */ } }
       for (const [name, value] of Object.entries(fake)) writeFileSync(join(home, `fake.${name}`), String(value));
       const env = { ...p.env, OMC_PROVIDER_CLAUDE_BIN: binary, ...extraEnv };
       for (const key of Object.keys(env)) if (env[key] === undefined) delete env[key];
@@ -91,10 +92,11 @@ describe.skipIf(process.platform === 'win32')('provider worker wrapper', () => {
       const argv = read('fake.argv') && JSON.parse(read('fake.argv'));
       return { ...r, called: argv !== null, argv, env: read('fake.env') && JSON.parse(read('fake.env')), auth: read('fake.auth'), rejected: read('fake.rejected') !== null };
     };
-    const settingsOf = (r) => JSON.parse(readFileSync(r.argv[r.argv.lastIndexOf('--settings') + 1], 'utf8'));
+    // The settings copy of the start is the fake claude's copy in the home (the wrapper removes its own copy when the start ends); the copy of an earlier start is removed before each start.
+    const settingsOf = (r) => (r.called ? JSON.parse(readFileSync(join(home, 'fake.settings.json'), 'utf8')) : null);
     // The same start as run(), but asynchronous: an in-process quota server can answer while the wrapper runs.
     const runAsync = (extraEnv = {}, args = ['--dangerously-skip-permissions', '--model', 'sonnet'], { fake = {} } = {}) => new Promise((done) => {
-      for (const name of ['fake.argv', 'fake.env', 'fake.auth', 'fake.exit', 'fake.stdout', 'fake.transcript']) { try { unlinkSync(join(home, name)); } catch { /* absent */ } }
+      for (const name of ['fake.argv', 'fake.env', 'fake.auth', 'fake.exit', 'fake.stdout', 'fake.transcript', 'fake.settings.json']) { try { unlinkSync(join(home, name)); } catch { /* absent */ } }
       for (const [name, value] of Object.entries(fake)) writeFileSync(join(home, `fake.${name}`), String(value));
       const env = { ...p.env, OMC_PROVIDER_CLAUDE_BIN: realClaude, ...extraEnv };
       for (const key of Object.keys(env)) if (env[key] === undefined) delete env[key];
@@ -213,15 +215,17 @@ describe.skipIf(process.platform === 'win32')('provider worker wrapper', () => {
     const r = f.run({ ...TEAM, ANTHROPIC_API_KEY: 'a', ANTHROPIC_AUTH_TOKEN: 'b', CLAUDE_CODE_OAUTH_TOKEN: 'c' });
     expect(r.status, r.stderr).toBe(0);
     const at = r.argv.indexOf('--settings');
-    const file = r.argv[at + 1];
+    const file = r.argv[at + 1]; // the path the wrapper writes the settings file at
+    const copy = join(f.home, 'fake.settings.json'); // the fake claude's copy of that file: its content and mode are read here
     const sid = r.argv[r.argv.indexOf('--session-id') + 1];
     expect(at).toBeGreaterThan(0);
+    expect(file.startsWith(join(f.state, 'worker-settings') + '/')).toBe(true);
     expect(sid).toMatch(/^[0-9a-f-]{36}$/);
-    expect(statSync(file).mode & 0o777).toBe(0o600);
+    expect(statSync(copy).mode & 0o777).toBe(0o600);
     expect(r.argv).not.toContain('--dangerously-skip-permissions');
     expect(r.argv[r.argv.indexOf('--model') + 1]).toBe('haiku');
     expect(r.argv[r.argv.indexOf('--effort') + 1]).toBe('max');
-    const u = JSON.parse(readFileSync(file, 'utf8'));
+    const u = JSON.parse(readFileSync(copy, 'utf8'));
     expect(u.env.ANTHROPIC_BASE_URL).toBe('https://llm.acme.example/anthropic');
     expect(u.env.ANTHROPIC_DEFAULT_SONNET_MODEL).toBe('acme-large[1m]');
     expect(u.env.OMC_PROVIDER).toBe('acme');
@@ -306,6 +310,7 @@ describe.skipIf(process.platform === 'win32')('provider worker wrapper', () => {
     expect(r.argv).toEqual(['-p', 'OK', '--settings', session]);
     expect(r.auth).toBe(PLACEHOLDER_KEY);
     const own = f.run({ OMC_PROVIDER_SETTINGS_FILE: session }, ['-p', '--settings', '{"model":"sonnet"}', '--', 'x'], { script: shim });
+    expect(own.status, own.stderr).toBe(0);
     expect(own.argv).toEqual(['-p', '--settings', '{"model":"sonnet"}', '--settings', session, '--', 'x']);
   });
 
@@ -510,6 +515,37 @@ describe.skipIf(process.platform === 'win32')('provider worker wrapper', () => {
         const r = f.run({ ...TEAM, CLAUDE_CONFIG_DIR: join(f.home, '.claude'), OMC_PROVIDER_QUOTA_URL: 'http://127.0.0.1:1' }, ['--model', 'sonnet'], { fake: { exit: 1, transcript } });
         expect(r.status, transcript).toBe(1);
         expect(f.rows().at(-1), transcript).toMatchObject({ result: 'end', class: expected });
+      }
+    });
+
+    it('(failure-class-6) an error record without the flag still sets the class: "error": "billing_error" gives quota, "error": "authentication_failed" gives auth', () => {
+      const f = classed();
+      const cases = [
+        ['{"type":"assistant","error":"billing_error","text":"Credit balance is too low"}', 'quota'],
+        ['{"type":"assistant","error":"authentication_failed","text":"key rejected"}', 'auth'],
+      ];
+      for (const [transcript, expected] of cases) {
+        const r = f.run({ ...TEAM, CLAUDE_CONFIG_DIR: join(f.home, '.claude'), OMC_PROVIDER_QUOTA_URL: 'http://127.0.0.1:1' }, ['--model', 'sonnet'], { fake: { exit: 1, transcript } });
+        expect(r.status, transcript).toBe(1);
+        expect(f.rows().at(-1), transcript).toMatchObject({ result: 'end', class: expected });
+      }
+    });
+
+    it('(failure-class-5) only an API error record of the transcript sets the class: an ordinary line that names an API error phrase after the newest error record does not', () => {
+      const f = classed();
+      const transcript = '{"isApiErrorMessage":true,"text":"API Error: 500"}\n{"type":"user","text":"see API Error: 429 in the client docs"}';
+      const r = f.run({ ...TEAM, CLAUDE_CONFIG_DIR: join(f.home, '.claude'), OMC_PROVIDER_QUOTA_URL: 'http://127.0.0.1:1' }, ['--model', 'sonnet'], { fake: { exit: 1, transcript } });
+      expect(r.status).toBe(1);
+      expect(f.rows().at(-1)).toMatchObject({ result: 'end', class: 'infra' });
+    });
+
+    it('(resume-equals) a caller resume given as --resume=ID or --session-id=ID starts no second session id', () => {
+      const f = classed();
+      const id = '11111111-1111-4111-8111-111111111111';
+      for (const flag of [`--resume=${id}`, `--session-id=${id}`]) {
+        const r = f.run({ ...TEAM }, ['--model', 'sonnet', flag, '-p', 'task'], { fake: { exit: 0 } });
+        expect(r.status, flag).toBe(0);
+        expect(r.argv.filter((a) => a === '--session-id' || a.startsWith('--session-id=')), flag).toEqual(flag.startsWith('--session-id=') ? [flag] : []);
       }
     });
 
@@ -1003,6 +1039,28 @@ describe.skipIf(process.platform === 'win32')('provider worker wrapper', () => {
       expect(bad.called).toBe(false);
       expect(f.rows().at(-1).result).toBe('aborted-bad-config');
       expect(readdirSync(slots).filter((n) => /^slot-/.test(n))).toEqual([]);
+    } finally { holder.kill('SIGKILL'); }
+  });
+
+  it('(21a) a provider worker of a profile with the account pool on takes no account: after a refused start (the slot limit reached, a bad limit value) no account is leased, so every account stays free', () => {
+    const keyFile = join(tmp.dir, 'provider-pool-free.key');
+    writeFileSync(keyFile, PLACEHOLDER_KEY, { mode: 0o600 });
+    const f = fixture({ apiKey: undefined, accountPool: { enabled: true }, accounts: [{ id: 'main', label: 'main', type: 'api-key', key: { file: keyFile } }], limits: { maxSessions: 1, slotWaitMs: 0 } });
+    const slots = join(f.state, 'slots');
+    const leases = () => (existsSync(join(f.state, 'accounts', 'state.json')) ? JSON.parse(readFileSync(join(f.state, 'accounts', 'state.json'), 'utf8')).leases : {});
+    mkdirSync(slots, { recursive: true, mode: 0o700 });
+    const holder = spawn('sleep', ['30'], { stdio: 'ignore' });
+    try {
+      writeFileSync(join(slots, 'slot-foreign.json'), json({ pid: holder.pid, ts: Date.now() }));
+      const full = f.run({ ...TEAM });
+      expect(full.status, full.stderr).toBe(3);
+      expect(f.rows().at(-1).result).toBe('aborted-no-slot');
+      expect(leases()).toEqual({});
+      unlinkSync(join(slots, 'slot-foreign.json'));
+      const bad = f.run({ ...TEAM, OMC_PROVIDER_MAX_SESSIONS: 'abc' });
+      expect(bad.status, bad.stderr).toBe(2);
+      expect(f.rows().at(-1).result).toBe('aborted-bad-config');
+      expect(leases()).toEqual({});
     } finally { holder.kill('SIGKILL'); }
   });
 

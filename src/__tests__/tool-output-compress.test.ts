@@ -65,11 +65,12 @@ describe('compressToolOutput: log results', () => {
     }
   });
 
-  it('returns null for the same log cut to 3 KB', () => {
-    const cut = readFixture('pytest-log.txt').split('\n').slice(0, 50).join('\n') + '\n';
+  it('returns null below 4 KiB, although the saving would be over 1 KiB and 20%', () => {
+    // 150 lines of 20 B (3 149 B): 100 would be omitted, about 2 KB, so only the 4 KiB floor refuses the text.
+    const text = fixedLines(150, 20);
 
-    expect(bytes(cut)).toBeLessThan(4096);
-    expect(compressToolOutput({ toolName: 'Bash', text: cut })).toBeNull();
+    expect(bytes(text)).toBeLessThan(4096);
+    expect(compressToolOutput({ toolName: 'Bash', text })).toBeNull();
   });
 
   it('returns null when the saving is under 1 KiB, at about 22% of the input', () => {
@@ -125,6 +126,38 @@ describe('compressToolOutput: log results', () => {
   });
 });
 
+describe('compressToolOutput: time stamps are not search hits', () => {
+  const pad = '.'.repeat(50);
+  const formats: Array<[string, (i: number) => string]> = [
+    ['ISO 8601', (i) => `2026-12-22T10:23:45Z step ${i} ${pad}`],
+    ['ISO with milliseconds', (i) => `2026-12-22 10:23:45,123 step ${i} ${pad}`],
+    ['syslog or journalctl', (i) => `Dec 22 10:23:45 host app[${i}]: step ${i} ${pad}`],
+    ['bracketed clock', (i) => `[10:23:45] step ${i} ${pad}`],
+    ['bare clock', (i) => `12:34:56 step ${i} ${pad}`],
+    ['CherryPy bracketed date', (i) => `[22/Dec/2026:10:23:45] ENGINE step ${i} ${pad}`],
+    ['slash date and time', (i) => `2026/12/22 10:23:45 step ${i} ${pad}`],
+  ];
+
+  it.each(formats)('keeps the error and summary lines of a log with %s time stamps', (_name, line) => {
+    const lines = Array.from({ length: 200 }, (_, i) => line(i));
+    lines[100] = lines[100].replace('step 100', 'ERROR connection refused on port 5432');
+    lines.push('Tests: 1 failed, 199 passed');
+    const result = compressToolOutput({ toolName: 'Bash', text: lines.join('\n') + '\n' });
+
+    expect(result).not.toBeNull();
+    expect(result!.kind).toBe('log');
+    expect(result!.text).toContain('ERROR connection refused on port 5432');
+    expect(result!.text).toContain('Tests: 1 failed, 199 passed');
+  });
+
+  it('keeps a path that starts with digits as a search hit', () => {
+    const lines = Array.from({ length: 200 }, (_, i) => `2026/raport-${i}.md:${i}: a match ${pad}`);
+    const result = compressToolOutput({ toolName: 'Bash', text: lines.join('\n') + '\n' });
+
+    expect(result!.kind).toBe('search');
+  });
+});
+
 describe('compressToolOutput: search results', () => {
   it('keeps at most 15 files and 5 hits per file, adds the count of the rest', () => {
     const text = readFixture('grep-300.txt');
@@ -144,6 +177,18 @@ describe('compressToolOutput: search results', () => {
     for (const line of hits) expect(inputLines.has(line), `not an input line: ${line}`).toBe(true);
     // 300 hits, 75 kept: 225 omitted, and every one of the 40 files has omitted hits.
     expect(result!.text.split('\n')).toContain('[+225 more matches in 40 files]');
+  });
+
+  it('keeps the error and summary lines that are not hits, and counts the other lines left out', () => {
+    const hits = Array.from({ length: 100 }, (_, i) => `src/file${i % 10}.ts:${i}:match ${'.'.repeat(60)}`);
+    const lines = [...hits.slice(0, 50), 'ERROR: 2 problems in lint', 'grep: dist: Permission denied', ...hits.slice(50), 'Found 12 errors in 3 files'];
+    const result = compressToolOutput({ toolName: 'Grep', text: lines.join('\n') + '\n' });
+
+    expect(result).not.toBeNull();
+    expect(result!.kind).toBe('search');
+    expect(result!.text).toContain('ERROR: 2 problems in lint');
+    expect(result!.text).toContain('Found 12 errors in 3 files');
+    expect(result!.text).toContain('[... 1 lines omitted]');
   });
 
   it('returns null for a Read result, whatever its text', () => {
@@ -232,17 +277,51 @@ describe('compressToolOutput: diff results', () => {
   });
 });
 
+describe('compressToolOutput: a banner line is not a diff', () => {
+  it('cuts a log that follows a --- banner as a log, with its head and tail', () => {
+    const lines = Array.from({ length: 200 }, (_, i) => `step ${String(i).padStart(3, '0')} ${'.'.repeat(60)}`);
+    const result = compressToolOutput({ toolName: 'Bash', text: ['--- build log ---', ...lines].join('\n') + '\n' });
+
+    expect(result).not.toBeNull();
+    expect(result!.kind).toBe('log');
+    expect(result!.text.startsWith(`--- build log ---\n${lines[0]}\n`)).toBe(true);
+    expect(result!.text).toContain(lines[199]);
+  });
+
+  it('keeps a change in the middle of the context of a diff that follows a banner', () => {
+    const context = (i: number) => ` context line ${String(i).padStart(3, '0')} ${'.'.repeat(60)}`;
+    const text = [
+      '--- diff ---',
+      'diff --git a/src/app.ts b/src/app.ts',
+      'index 1111111..2222222 100644',
+      '--- a/src/app.ts',
+      '+++ b/src/app.ts',
+      '@@ -1,200 +1,201 @@',
+      ...Array.from({ length: 100 }, (_, i) => context(i)),
+      '+added middle line',
+      ...Array.from({ length: 100 }, (_, i) => context(100 + i)),
+    ].join('\n') + '\n';
+    const result = compressToolOutput({ toolName: 'Bash', text });
+
+    expect(result).not.toBeNull();
+    expect(result!.kind).toBe('diff');
+    expect(result!.text).toContain('+added middle line');
+  });
+});
+
 describe('compressToolOutput: refusals', () => {
   it.each(['Read', 'Edit', 'Write', 'NotebookEdit'])('never compresses a %s result', (toolName) => {
     expect(compressToolOutput({ toolName, text: readFixture('pytest-log.txt') })).toBeNull();
   });
 
   it('does not compress its own output again', () => {
-    const result = compressToolOutput({ toolName: 'Bash', text: readFixture('pytest-log.txt') });
-    const marked = result!.text + compressedMarker({ originalBytes: 57057, compressedBytes: bytes(result!.text), kind: 'log', path: '/state/x/y.txt' });
+    // 200 lines of 65 B: over 4 KiB and far above the 20% floor, so only the marker can refuse the text.
+    const plain = fixedLines(200);
+    const marked = plain + '\n' + compressedMarker({ originalBytes: bytes(plain), compressedBytes: 1000, kind: 'log', path: '/state/x/y.txt' });
 
+    expect(compressToolOutput({ toolName: 'Bash', text: plain })).not.toBeNull();
     expect(isCompressedOutput(marked)).toBe(true);
-    expect(isCompressedOutput(readFixture('pytest-log.txt'))).toBe(false);
+    expect(isCompressedOutput(plain)).toBe(false);
     expect(compressToolOutput({ toolName: 'Bash', text: marked })).toBeNull();
   });
 

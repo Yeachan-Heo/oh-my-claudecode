@@ -6,15 +6,16 @@
  */
 
 import { execFile } from 'node:child_process';
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync, statSync } from 'node:fs';
 import { createInterface } from 'node:readline';
-import { join } from 'node:path';
 import { promisify } from 'node:util';
 import { Command, Option } from 'commander';
 import chalk from 'chalk';
 import {
   buildSmitheryStdioConfig,
   getSmitheryServer,
+  hasUrlPassword,
+  isValidSmitheryQualifiedName,
   searchSmitheryRegistry,
   toConfigName,
   type SmitheryRequiredInput,
@@ -24,12 +25,9 @@ import {
 import { isRemoteMcpDisabled } from '../../lib/security-config.js';
 import {
   addUnifiedMcpRegistryEntry,
-  claudeMcpConfigHasServer,
+  findUnifiedMcpEntryLocations,
   getClaudeMcpConfigPath,
-  getUnifiedMcpRegistryEntry,
-  hasUnifiedMcpRegistryEntry,
-  removeUnifiedMcpRegistryEntry,
-  type UnifiedMcpRegistryEntry,
+  getCodexConfigPath,
 } from '../../installer/mcp-registry.js';
 import { integerOption } from '../utils/integer-option.js';
 
@@ -40,16 +38,16 @@ export interface McpSearchOptions {
   limit?: number;
 }
 
-export type McpServerScope = 'user' | 'project';
-
 export interface McpAddOptions {
-  scope?: McpServerScope;
+  scope?: 'user' | 'project';
   input?: string[];
   yes?: boolean;
 }
 
 export interface McpAddIo {
   confirm?: (question: string) => Promise<boolean>;
+  /** Longest wait for the Claude CLI in project scope. */
+  claudeTimeoutMs?: number;
 }
 
 type InputValue = string | number | boolean;
@@ -57,7 +55,10 @@ type InputValue = string | number | boolean;
 /** A user-facing failure: printed as is, the command exits 1 and writes nothing. */
 class McpCommandError extends Error {}
 
-const QUALIFIED_NAME = /^@?[^/\s]+\/[^/\s]+$/;
+/** Longest wait for `claude mcp add-json`; a hung Claude CLI must not hold the command forever. */
+const CLAUDE_MCP_TIMEOUT_MS = 60_000;
+/** The exit status cmd.exe gives when the command is not found. */
+const CMD_COMMAND_NOT_FOUND = 9009;
 
 function readSmitheryApiKey(): string | undefined {
   return process.env.OMC_SMITHERY_API_KEY?.trim() || undefined;
@@ -162,7 +163,6 @@ function describeConfig(
   values: Record<string, InputValue>,
   sensitiveKeys: ReadonlySet<string>,
 ): SmitheryServerConfig {
-  if ('url' in config) return config;
   const shown = Object.fromEntries(
     Object.entries(values).map(([key, value]) => [key, sensitiveKeys.has(key) ? '<redacted>' : value]),
   );
@@ -187,100 +187,94 @@ function askConfirm(question: string): Promise<boolean> {
   });
 }
 
-async function addToClaudeProjectScope(name: string, config: UnifiedMcpRegistryEntry): Promise<void> {
+/** A sensitive value: a URL with a password in it, whatever the input key is called. */
+function hasSecretValue(value: InputValue | undefined): boolean {
+  return typeof value === 'string' && hasUrlPassword(value);
+}
+
+/** The files among `paths` that exist and that group or other users can read. Windows modes do not show this, so none are reported there. */
+function readableByOthers(paths: readonly string[]): string[] {
+  if (process.platform === 'win32') return [];
+  return paths.filter((path) => {
+    try {
+      return existsSync(path) && (statSync(path).mode & 0o044) !== 0;
+    } catch {
+      return false;
+    }
+  });
+}
+
+/**
+ * One argument in the MSVCRT rules that node and claude read on Windows: each quote is escaped with a backslash and the
+ * backslashes before it are doubled, so JSON inside JSON arrives unchanged. Quoted when empty or when it holds a space,
+ * a tab or a quote; otherwise bare. The caller keeps cmd.exe characters out of the argument: cmd.exe has no escape for `%` or `!`.
+ */
+export function quoteMsvcrtArg(arg: string): string {
+  if (/[\r\n\0]/.test(arg)) throw new Error('A Windows command argument cannot contain NUL, CR or LF characters');
+  if (arg.length > 0 && !/[ \t"]/.test(arg)) return arg;
+  let quoted = '"';
+  let backslashes = 0;
+  for (const char of arg) {
+    if (char === '\\') {
+      backslashes += 1;
+      continue;
+    }
+    quoted += char === '"' ? '\\'.repeat(backslashes * 2 + 1) + '"' : '\\'.repeat(backslashes) + char;
+    backslashes = 0;
+  }
+  return `${quoted}${'\\'.repeat(backslashes * 2)}"`;
+}
+
+/**
+ * The config as the JSON argument of `claude mcp add-json`. Each cmd.exe character (`& | < > ( ) ^ % !`) is written as a JSON
+ * `\uXXXX` escape. Such a character can only sit inside a JSON string, so the escape parses back to the same text and the
+ * config is unchanged, while cmd.exe, which reads the line twice on Windows, never sees it.
+ */
+export function jsonArgument(config: unknown): string {
+  return JSON.stringify(config).replace(/[&|<>()^%!]/g, (char) => `\\u${char.charCodeAt(0).toString(16).padStart(4, '0')}`);
+}
+
+/**
+ * The command line for `cmd /d /s /c`: the arguments quoted for the MSVCRT rules. No cmd.exe character may remain anywhere on
+ * the line, not even inside quotes, because the .cmd shim makes cmd.exe read the expanded line a second time. A line that
+ * still carries one is refused before cmd.exe starts.
+ */
+export function buildWindowsCmdLine(command: string, args: readonly string[]): string {
+  const line = [command, ...args.map(quoteMsvcrtArg)].join(' ');
+  if (/[&|<>()^%!]/.test(line)) {
+    throw new Error('A Windows command line cannot carry the cmd.exe characters & | < > ( ) ^ % !; nothing was added.');
+  }
+  return line;
+}
+
+async function addToClaudeProjectScope(name: string, config: SmitheryServerConfig, timeoutMs: number): Promise<void> {
+  const args = ['mcp', 'add-json', '--scope', 'project', name, jsonArgument(config)];
+  // Built before the try: a refused command line is not a failed claude call.
+  const windowsCommandLine = process.platform === 'win32' ? buildWindowsCmdLine('claude', args) : undefined;
   try {
-    await execFileAsync('claude', ['mcp', 'add-json', '--scope', 'project', name, JSON.stringify(config)]);
+    if (windowsCommandLine !== undefined) {
+      // On Windows claude is an npm .cmd shim, which execFile cannot start directly, so cmd.exe runs it as the other launchers do.
+      const comspec = process.env.COMSPEC || 'cmd.exe';
+      await execFileAsync(comspec, ['/d', '/s', '/c', windowsCommandLine], {
+        timeout: timeoutMs,
+        windowsVerbatimArguments: true,
+        windowsHide: true,
+      });
+    } else {
+      await execFileAsync('claude', args, { timeout: timeoutMs, windowsHide: true });
+    }
   } catch (error) {
-    const failure = error as NodeJS.ErrnoException & { stderr?: string };
-    if (failure.code === 'ENOENT') {
+    const failure = error as NodeJS.ErrnoException & { stderr?: string; killed?: boolean };
+    const code: unknown = failure.code;
+    if (code === 'ENOENT' || code === CMD_COMMAND_NOT_FOUND) {
       throw new McpCommandError('claude CLI was not found on PATH; nothing was added.');
+    }
+    if (failure.killed) {
+      throw new McpCommandError(`claude mcp add-json did not finish within ${timeoutMs / 1000} s; nothing was added.`);
     }
     const stderr = (failure.stderr ?? '').trim();
     throw new McpCommandError(`claude mcp add-json failed${stderr ? `: ${stderr}` : '.'}`);
   }
-}
-
-/** Project-scope servers are kept in .mcp.json at the project root (the working directory). */
-function projectMcpServers(): Record<string, unknown> {
-  const path = join(process.cwd(), '.mcp.json');
-  if (!existsSync(path)) return {};
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(readFileSync(path, 'utf8'));
-  } catch {
-    throw new McpCommandError(`${path} is not valid JSON; nothing was changed.`);
-  }
-  const servers = parsed && typeof parsed === 'object' ? (parsed as { mcpServers?: unknown }).mcpServers : undefined;
-  return servers && typeof servers === 'object' && !Array.isArray(servers) ? servers as Record<string, unknown> : {};
-}
-
-/** Whether the scope already holds a server with this name. */
-export function hasMcpServer(scope: McpServerScope, name: string): boolean {
-  return scope === 'user' ? hasUnifiedMcpRegistryEntry(name) : Object.hasOwn(projectMcpServers(), name);
-}
-
-/**
- * Writes one server entry in the scope, replacing the entry with this name when `replaces` is set. A project entry is
- * removed before its replacement is added, so the previous entry is added back when the new one cannot be added.
- */
-export async function setMcpServer(
-  scope: McpServerScope,
-  name: string,
-  config: UnifiedMcpRegistryEntry,
-  replaces: boolean,
-): Promise<string> {
-  if (scope === 'user' || !replaces) return writeMcpServer(scope, name, config, replaces);
-  const previous = projectMcpServers()[name] as UnifiedMcpRegistryEntry | undefined;
-  await removeMcpServer('project', name);
-  try {
-    await addToClaudeProjectScope(name, config);
-  } catch (error) {
-    const message = error instanceof Error ? error.message : String(error);
-    if (previous === undefined) throw error;
-    try {
-      await addToClaudeProjectScope(name, previous);
-    } catch {
-      throw new McpCommandError(`${message} The previous ${name} entry was removed and could not be restored; add it again by hand.`);
-    }
-    throw new McpCommandError(`${message} The previous ${name} entry was restored.`);
-  }
-  return `Replaced ${name} in the Claude Code project scope.`;
-}
-
-/** Writes one server entry in the scope and returns the line to print. */
-export async function writeMcpServer(
-  scope: McpServerScope,
-  name: string,
-  config: UnifiedMcpRegistryEntry,
-  replaces = false,
-): Promise<string> {
-  if (scope === 'project') {
-    await addToClaudeProjectScope(name, config);
-    return `Added ${name} to the Claude Code project scope.`;
-  }
-  const sync = addUnifiedMcpRegistryEntry(name, config);
-  return `${replaces ? 'Replaced' : 'Added'} ${name} in the OMC MCP registry (${sync.registryPath}) and synced Claude and Codex config.`;
-}
-
-/** Removes one server entry from the scope it was written to and returns the line to print. */
-export async function removeMcpServer(scope: McpServerScope, name: string): Promise<string> {
-  if (scope === 'project') {
-    try {
-      await execFileAsync('claude', ['mcp', 'remove', '--scope', 'project', name]);
-    } catch (error) {
-      const failure = error as NodeJS.ErrnoException & { stderr?: string };
-      if (failure.code === 'ENOENT') {
-        throw new McpCommandError('claude CLI was not found on PATH; nothing was removed.');
-      }
-      const stderr = (failure.stderr ?? '').trim();
-      throw new McpCommandError(`claude mcp remove failed${stderr ? `: ${stderr}` : '.'}`);
-    }
-    return `Removed ${name} from the Claude Code project scope.`;
-  }
-  const sync = removeUnifiedMcpRegistryEntry(name);
-  const line = `Removed ${name} from the OMC MCP registry (${sync.registryPath}) and synced Claude and Codex config.`;
-  if (!claudeMcpConfigHasServer(name)) return line;
-  return `${line}\n${name} is still in the Claude config (${getClaudeMcpConfigPath()}). OMC does not manage it, so remove it there by hand.`;
 }
 
 /** Adds a Smithery server to the user scope (OMC registry) or the project scope (Claude Code); returns the exit code. */
@@ -291,7 +285,7 @@ export async function runMcpAdd(qualifiedName: string, options: McpAddOptions, i
       throw new McpCommandError('Remote MCP servers are disabled (disableRemoteMcp); nothing was added.');
     }
     const trimmed = qualifiedName.trim();
-    if (!QUALIFIED_NAME.test(trimmed)) {
+    if (!isValidSmitheryQualifiedName(trimmed)) {
       throw new McpCommandError(`Expected a qualified server name like @owner/server, got "${qualifiedName}".`);
     }
 
@@ -301,7 +295,11 @@ export async function runMcpAdd(qualifiedName: string, options: McpAddOptions, i
     }
 
     const values = collectInputValues(server, options.input ?? []);
-    const sensitiveKeys = new Set(server.requiredInputs.filter((input) => input.sensitive).map((input) => input.key));
+    const sensitiveKeys = new Set(
+      server.requiredInputs
+        .filter((input) => input.sensitive || hasSecretValue(values[input.key]))
+        .map((input) => input.key),
+    );
     const sensitiveGiven = Object.keys(values).filter((key) => sensitiveKeys.has(key));
     // claude mcp add-json takes the whole config as an argument and writes project scope to the repo's .mcp.json,
     // so a secret there would be in ps output and in a file meant to be committed. Refused before anything is printed.
@@ -312,8 +310,11 @@ export async function runMcpAdd(qualifiedName: string, options: McpAddOptions, i
       ? server.config
       : buildSmitheryStdioConfig(server.name, values);
     const name = toConfigName(server.name);
-    // A user-scope add writes over an entry with the same name; the user is told before any write.
-    const replaces = scope === 'user' && getUnifiedMcpRegistryEntry(name) !== undefined;
+    // A user-scope add overwrites an entry with the same name in the OMC registry and the Claude config; the user is told
+    // which files before any write. A manual Codex table of that name is kept, so the add does not reach Codex.
+    const locations = scope === 'user' ? findUnifiedMcpEntryLocations(name) : [];
+    const overwritten = locations.filter((location) => location.target !== 'codex');
+    const replaces = overwritten.length > 0;
 
     console.log(`Server: ${server.name} (${server.display.displayName})`);
     console.log(`Scope: ${scope}`);
@@ -325,13 +326,20 @@ export async function runMcpAdd(qualifiedName: string, options: McpAddOptions, i
     for (const warning of server.warnings) {
       console.log(chalk.yellow(`Warning: ${warning}`));
     }
-    if (replaces) {
-      console.log(chalk.yellow(`Warning: this replaces existing entry ${name} in the OMC MCP registry.`));
+    for (const location of locations) {
+      console.log(chalk.yellow(location.target === 'codex'
+        ? `Warning: ${location.path} has a manual [mcp_servers.${name}] table; Codex keeps it and gets no entry from this add.`
+        : `Warning: this replaces existing entry ${name} in ${location.path}.`));
+    }
+    if (sensitiveGiven.length > 0) {
+      for (const path of readableByOthers([getClaudeMcpConfigPath(), getCodexConfigPath()])) {
+        console.log(chalk.yellow(`Warning: sensitive input ${sensitiveGiven.join(', ')} will be written to ${path}, which other local users can read; its mode is kept. Run chmod 600 on it to restrict it.`));
+      }
     }
 
     if (!options.yes) {
       const question = replaces
-        ? `Replace existing entry ${name} with this configuration? [y/N] `
+        ? `Replace existing entry ${name} in ${overwritten.map((location) => location.path).join(', ')} with this configuration? [y/N] `
         : `Add ${name} with this configuration? [y/N] `;
       const confirmed = await (io.confirm ?? askConfirm)(question);
       if (!confirmed) {
@@ -340,7 +348,30 @@ export async function runMcpAdd(qualifiedName: string, options: McpAddOptions, i
       }
     }
 
-    console.log(await writeMcpServer(scope, name, config, replaces));
+    if (scope === 'project') {
+      await addToClaudeProjectScope(name, config, io.claudeTimeoutMs ?? CLAUDE_MCP_TIMEOUT_MS);
+      console.log(`Added ${name} to the Claude Code project scope.`);
+      return 0;
+    }
+    const sync = addUnifiedMcpRegistryEntry(name, config);
+    // The registry entry is written in any case; a target the sync could not write is reported by name, and the command fails.
+    // Only the added name makes the sync fail. A manual Codex table of another name is not this add's concern, so it is information.
+    const notSynced = [
+      ...sync.unreadablePaths.map((path) => `${path}: not valid JSON, left unchanged`),
+      ...sync.codexSkippedNames
+        .filter((skipped) => skipped === name)
+        .map((skipped) => `${sync.codexConfigPath}: manual [mcp_servers.${skipped}] table kept, no entry written`),
+    ];
+    for (const skipped of sync.codexSkippedNames) {
+      if (skipped !== name) console.log(`Info: ${sync.codexConfigPath} keeps its manual [mcp_servers.${skipped}] table; ${skipped} is not changed by this add.`);
+    }
+    const verb = replaces ? 'Replaced' : 'Added';
+    if (notSynced.length > 0) {
+      console.log(`${verb} ${name} in the OMC MCP registry (${sync.registryPath}), but NOT synced to:`);
+      for (const line of notSynced) console.error(chalk.red(`  ${line}`));
+      return 1;
+    }
+    console.log(`${verb} ${name} in the OMC MCP registry (${sync.registryPath}) and synced Claude and Codex config.`);
     return 0;
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
