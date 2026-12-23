@@ -33,7 +33,7 @@ import { createDecipheriv, createHash, pbkdf2Sync, randomUUID } from 'node:crypt
 import { existsSync, mkdirSync, readdirSync, realpathSync, renameSync, rmSync, writeFileSync, chmodSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { homedir } from 'node:os';
-import { basename, dirname, isAbsolute, join, resolve, sep } from 'node:path';
+import { basename, dirname, isAbsolute, join, posix, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { hardenWindowsExeSearch } from './lib/windows-search.mjs';
 
@@ -142,7 +142,7 @@ function liveRoots(env) {
 function windowsFirefoxRoots(fs) {
   return listDirectory(fs, '/mnt')
     .filter((drive) => /^[a-z]$/i.test(drive))
-    .flatMap((drive) => listDirectory(fs, join('/mnt', drive, 'Users')).map((user) => join('/mnt', drive, 'Users', user, 'AppData', 'Roaming', 'Mozilla', 'Firefox')));
+    .flatMap((drive) => listDirectory(fs, posix.join('/mnt', drive, 'Users')).map((user) => posix.join('/mnt', drive, 'Users', user, 'AppData', 'Roaming', 'Mozilla', 'Firefox')));
 }
 
 // The names in `dir`. A missing directory is not a Windows drive. Any other error leaves the live profiles unknown, so the
@@ -158,7 +158,7 @@ function listDirectory(fs, dir) {
 
 // Windows paths are case-insensitive, and so are the drives under /mnt.
 function comparablePath(path) {
-  return path.startsWith('/mnt/') ? path.toLowerCase() : path;
+  return process.platform === 'win32' || path.startsWith('/mnt/') ? path.toLowerCase() : path;
 }
 
 // Links and case are resolved where the path exists; a missing path is compared as written.
