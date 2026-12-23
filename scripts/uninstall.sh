@@ -148,7 +148,7 @@ done
 
 # Hook registrations are pruned by name in the settings filter below. An identical known entrypoint is deleted only
 # after that filter, and only when no surviving registration still runs it (see "Removing hooks").
-known_hooks='keyword-detector session-start session-end pre-tool-use post-tool-use post-tool-use-failure persistent-mode code-simplifier stop-continuation workflow-drift-guard'
+known_hooks='keyword-detector session-start session-end pre-tool-use post-tool-use post-tool-use-failure persistent-mode code-simplifier stop-continuation workflow-drift-guard skill-state-expansion'
 hook_names_re='(keyword-detector|silent-auto-update|stop-continuation)[.]sh'
 if [[ -L "$CLAUDE_CONFIG_DIR/hooks" ]]; then
   # Nothing under a shared hooks directory belongs to this uninstall.
