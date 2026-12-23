@@ -1,7 +1,7 @@
 /**
  * `omc mcp servers`, `omc mcp tools` and `omc mcp call` - list the MCP servers of
- * the Claude config (user scope) and the project .mcp.json (project scope), and call their tools from the shell.
- * Servers that Claude Code stores with local scope, and servers from plugins, are not read.
+ * the Claude config (user and local scope), the project .mcp.json (project scope) and the enabled plugins,
+ * and call their tools from the shell.
  *
  * The client is the MCP TypeScript SDK. OMC keeps no OAuth tokens and does not use the
  * login of Claude Code: a server that answers 401 is reported with what to do instead.
@@ -9,7 +9,7 @@
  */
 
 import { existsSync, readFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import type { Command } from 'commander';
 import chalk from 'chalk';
 import { UnauthorizedError } from '@modelcontextprotocol/sdk/client/auth.js';
@@ -22,6 +22,7 @@ import type { Tool } from '@modelcontextprotocol/sdk/types.js';
 import { getClaudeMcpConfigPath } from '../../installer/mcp-registry.js';
 import { isRemoteMcpDisabled } from '../../lib/security-config.js';
 import { getRuntimePackageVersion } from '../../lib/version.js';
+import { getClaudeConfigDir } from '../../utils/config-dir.js';
 
 /** A usage error: printed as is, the command exits 2 and connects to nothing. */
 class McpUsageError extends Error {}
@@ -43,7 +44,7 @@ interface ServerTarget {
 }
 
 interface ConfiguredServer extends ServerTarget {
-  source: 'user' | 'project';
+  source: 'user' | 'project' | 'local' | 'plugin';
 }
 
 export interface McpServersOptions {
@@ -79,27 +80,127 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
-function readMcpServers(path: string): Record<string, ServerEntry> {
-  if (!existsSync(path)) return {};
-  let parsed: unknown;
+/** Reads a JSON file; a missing file is undefined. The parser's message is left out: it can quote a fragment of the file, and the file holds secrets. */
+function readJsonFile(path: string): unknown {
+  if (!existsSync(path)) return undefined;
+  const text = readFileSync(path, 'utf8');
   try {
-    parsed = JSON.parse(readFileSync(path, 'utf8'));
-  } catch (error) {
-    const message = error instanceof Error ? error.message : String(error);
-    throw new Error(`Cannot read MCP config ${path}: ${message}`);
+    return JSON.parse(text);
+  } catch {
+    throw new Error(`Cannot read MCP config ${path}: the file is not valid JSON`);
   }
+}
+
+function mcpServersOf(parsed: unknown): Record<string, ServerEntry> {
   return isRecord(parsed) && isRecord(parsed.mcpServers) ? (parsed.mcpServers as Record<string, ServerEntry>) : {};
 }
 
-/** User-scope servers from the Claude config, then project servers; a project server overrides a user server of the same name, as Claude Code resolves them. */
+/** Project keys are compared with forward slashes, so a Windows path matches a key written with either separator. */
+function normalizeKey(path: string): string {
+  return path.replace(/\\/g, '/');
+}
+
+/** The keys under which Claude Code keeps the local-scope servers of a directory: its git root when it is in a repository, then the directory itself. */
+function projectKeys(projectDir: string): string[] {
+  let root = projectDir;
+  while (!existsSync(join(root, '.git'))) {
+    const parent = dirname(root);
+    if (parent === root) return [projectDir];
+    root = parent;
+  }
+  return root === projectDir ? [projectDir] : [root, projectDir];
+}
+
+/** Local-scope servers: projects[<key>].mcpServers in the Claude config, for the first key that stores any. */
+function localServersOf(parsed: unknown, projectDir: string): Record<string, ServerEntry> {
+  const projects = isRecord(parsed) && isRecord(parsed.projects) ? parsed.projects : {};
+  for (const key of projectKeys(projectDir)) {
+    const stored = Object.entries(projects).find(([path]) => normalizeKey(path) === normalizeKey(key))?.[1];
+    if (isRecord(stored) && isRecord(stored.mcpServers)) return stored.mcpServers as Record<string, ServerEntry>;
+  }
+  return {};
+}
+
+/** Plugins with an enabledPlugins flag of true: the user settings, then the project settings, which override them. */
+function enabledPluginIds(configDir: string, projectDir: string): Set<string> {
+  const flags = new Map<string, boolean>();
+  for (const path of [
+    join(configDir, 'settings.json'),
+    join(projectDir, '.claude', 'settings.json'),
+    join(projectDir, '.claude', 'settings.local.json'),
+  ]) {
+    const settings = readJsonFile(path);
+    const enabled = isRecord(settings) && isRecord(settings.enabledPlugins) ? settings.enabledPlugins : {};
+    for (const [id, flag] of Object.entries(enabled)) {
+      if (typeof flag === 'boolean') flags.set(id, flag);
+    }
+  }
+  return new Set([...flags.entries()].filter(([, on]) => on).map(([id]) => id));
+}
+
+/** A user install applies in every directory; a project or local install only in the project it names. */
+function appliesHere(record: Record<string, unknown>, keys: string[]): boolean {
+  if (record.scope !== 'project' && record.scope !== 'local') return true;
+  return typeof record.projectPath === 'string' && keys.includes(normalizeKey(record.projectPath));
+}
+
+/** The servers of a plugin: its .mcp.json, then the mcpServers of its manifest (a path to a file, or the servers inline), which overrides a file entry of the same name. */
+function pluginMcpServers(installPath: string): Record<string, ServerEntry> {
+  const manifest = readJsonFile(join(installPath, '.claude-plugin', 'plugin.json'));
+  const declared = isRecord(manifest) ? manifest.mcpServers : undefined;
+  const servers = mcpServersOf(readJsonFile(join(installPath, '.mcp.json')));
+  if (typeof declared === 'string') return { ...servers, ...mcpServersOf(readJsonFile(join(installPath, declared))) };
+  return isRecord(declared) ? { ...servers, ...(declared as Record<string, ServerEntry>) } : servers;
+}
+
+/** Claude Code substitutes ${CLAUDE_PLUGIN_ROOT} with the install path of the plugin; so does this, in every string field of the entry. */
+function withPluginRoot(entry: ServerEntry, root: string): ServerEntry {
+  const variable = '${CLAUDE_PLUGIN_ROOT}';
+  const replace = (value: string): string => value.split(variable).join(root);
+  const replaceAll = (record: Record<string, string> | undefined): Record<string, string> | undefined =>
+    record && Object.fromEntries(Object.entries(record).map(([key, value]) => [key, typeof value === 'string' ? replace(value) : value]));
+  return {
+    ...entry,
+    command: typeof entry.command === 'string' ? replace(entry.command) : entry.command,
+    args: Array.isArray(entry.args) ? entry.args.map((arg) => (typeof arg === 'string' ? replace(arg) : arg)) : entry.args,
+    url: typeof entry.url === 'string' ? replace(entry.url) : entry.url,
+    env: replaceAll(entry.env),
+    headers: replaceAll(entry.headers),
+  };
+}
+
+/** The servers of the enabled plugins that apply here, named plugin:<plugin>:<server> as Claude Code names them, so they never share a name with a config entry. */
+function pluginServers(configDir: string, projectDir: string): Array<[string, ServerEntry]> {
+  const installed = readJsonFile(join(configDir, 'plugins', 'installed_plugins.json'));
+  const plugins = isRecord(installed) && isRecord(installed.plugins) ? installed.plugins : {};
+  const enabled = enabledPluginIds(configDir, projectDir);
+  const keys = projectKeys(projectDir).map(normalizeKey);
+  const found: Array<[string, ServerEntry]> = [];
+  for (const [id, records] of Object.entries(plugins)) {
+    if (!enabled.has(id) || !Array.isArray(records)) continue;
+    const record = records.find((item): item is Record<string, unknown> =>
+      isRecord(item) && typeof item.installPath === 'string' && appliesHere(item, keys));
+    if (record === undefined) continue;
+    const installPath = record.installPath as string;
+    const pluginName = id.split('@')[0] ?? id;
+    for (const [server, entry] of Object.entries(pluginMcpServers(installPath))) {
+      found.push([`plugin:${pluginName}:${server}`, withPluginRoot(entry, installPath)]);
+    }
+  }
+  return found;
+}
+
+/** Servers by name from the Claude config (user scope, then this project's local scope), the project .mcp.json and the enabled plugins. Local overrides project, and project overrides user, as Claude Code resolves them. */
 function configuredServers(projectDir: string): Map<string, ConfiguredServer> {
+  const claudeConfig = readJsonFile(getClaudeMcpConfigPath());
   const servers = new Map<string, ConfiguredServer>();
-  for (const [name, entry] of Object.entries(readMcpServers(getClaudeMcpConfigPath()))) {
-    servers.set(name, { name, entry, source: 'user' });
-  }
-  for (const [name, entry] of Object.entries(readMcpServers(join(projectDir, '.mcp.json')))) {
-    servers.set(name, { name, entry, source: 'project' });
-  }
+  const add = (source: ConfiguredServer['source'], found: Iterable<[string, ServerEntry]>): void => {
+    for (const [name, entry] of found) servers.set(name, { name, entry, source });
+  };
+  add('user', Object.entries(mcpServersOf(claudeConfig)));
+  add('project', Object.entries(mcpServersOf(readJsonFile(join(projectDir, '.mcp.json')))));
+  add('local', Object.entries(localServersOf(claudeConfig, projectDir)));
+  add('plugin', pluginServers(getClaudeConfigDir(), projectDir));
   return servers;
 }
 
@@ -175,7 +276,7 @@ function resolveTarget(name: string, options: McpTargetOptions): ServerTarget {
   const configured = configuredServers(process.cwd()).get(name);
   if (!configured) {
     throw new McpUsageError(
-      `No MCP server named ${name} in the Claude config (user scope) or .mcp.json (project scope). Servers that claude mcp add stored with local scope are not read. Run omc mcp servers, or pass --stdio or --url`,
+      `No MCP server named ${name} in the Claude config (user or local scope), the project .mcp.json or an enabled plugin. Run omc mcp servers, or pass --stdio or --url`,
     );
   }
   if (configured.source === 'project' && !options.allowProjectServers) {
@@ -294,7 +395,7 @@ function transportOf(server: ConfiguredServer): string {
   }
 }
 
-/** Lists the servers of the Claude config and the project .mcp.json; reads the config only, starts nothing. */
+/** Lists the servers of the Claude config, the project .mcp.json and the enabled plugins; reads config and plugin files only, starts nothing. */
 export async function runMcpServers(options: McpServersOptions): Promise<number> {
   try {
     const servers = [...configuredServers(process.cwd()).values()].map((server) => ({
@@ -353,7 +454,7 @@ export async function runMcpCall(name: string, tool: string, pairs: readonly str
 export function addMcpCallCommands(mcp: Command): void {
   mcp
     .command('servers')
-    .description('List the MCP servers in the Claude config and the project .mcp.json')
+    .description('List the MCP servers of the Claude config, the project .mcp.json and the enabled plugins')
     .option('--json', 'Print the list as JSON, without env or header values')
     .action(async (options: McpServersOptions) => {
       process.exitCode = await runMcpServers(options);

@@ -105,6 +105,18 @@ describe('omc mcp servers, tools and call', () => {
     return JSON.parse(logSpy.mock.calls.map((call) => String(call[0])).join('\n'));
   }
 
+  function printedOutput(): string {
+    return [...logSpy.mock.calls, ...errorSpy.mock.calls].map((call) => String(call[0])).join('\n');
+  }
+
+  /** Writes the plugin registry and the enabled flags of the config dir the tests stub as CLAUDE_CONFIG_DIR. */
+  function writePluginRegistry(plugins: Record<string, unknown>, enabledPlugins: Record<string, boolean>): void {
+    const configDir = join(root, 'claude-config');
+    mkdirSync(join(configDir, 'plugins'), { recursive: true });
+    writeFileSync(join(configDir, 'plugins', 'installed_plugins.json'), JSON.stringify({ version: 2, plugins }));
+    writeFileSync(join(configDir, 'settings.json'), JSON.stringify({ enabledPlugins }));
+  }
+
   beforeEach(() => {
     root = mkdtempSync(join(tmpdir(), 'omc-mcp-call-'));
     projectDir = join(root, 'project');
@@ -113,6 +125,7 @@ describe('omc mcp servers, tools and call', () => {
     process.chdir(projectDir);
     vi.stubEnv('CLAUDE_MCP_CONFIG_PATH', join(root, 'claude.json'));
     vi.stubEnv('OMC_MCP_CALL', '1');
+    vi.stubEnv('CLAUDE_CONFIG_DIR', join(root, 'claude-config'));
     writeUserConfig({ stub: STUB_ENTRY });
     logSpy = vi.spyOn(console, 'log').mockImplementation(() => {});
     errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
@@ -161,6 +174,149 @@ describe('omc mcp servers, tools and call', () => {
         { name: 'remote', source: 'user', transport: 'http' },
       ]);
       expect(await run(['tools', 'odd'])).toBe(2);
+    });
+
+    it('lists local-scope servers of this project, which override the project and user servers of the same name', async () => {
+      writeFileSync(join(root, 'claude.json'), JSON.stringify({
+        mcpServers: { stub: STUB_ENTRY, shared: { command: 'user-shared' } },
+        projects: {
+          [process.cwd()]: {
+            mcpServers: {
+              shared: { command: 'local-shared' },
+              localOnly: { command: 'local-only' },
+            },
+          },
+        },
+      }));
+
+      expect(await run(['servers', '--json'])).toBe(0);
+
+      expect(loggedJson()).toEqual([
+        { name: 'stub', source: 'user', transport: 'stdio' },
+        { name: 'shared', source: 'local', transport: 'stdio' },
+        { name: 'localOnly', source: 'local', transport: 'stdio' },
+      ]);
+    });
+
+    it('finds local-scope servers under the git root from a subdirectory, and runs them without --allow-project-servers', async () => {
+      const repo = join(root, 'repo');
+      mkdirSync(join(repo, '.git'), { recursive: true });
+      const sub = join(repo, 'packages', 'app');
+      mkdirSync(sub, { recursive: true });
+      process.chdir(sub);
+      writeFileSync(join(root, 'claude.json'), JSON.stringify({
+        projects: { [join(process.cwd(), '..', '..')]: { mcpServers: { stubLocal: STUB_ENTRY } } },
+      }));
+
+      expect(await run(['servers', '--json'])).toBe(0);
+      expect(loggedJson()).toEqual([{ name: 'stubLocal', source: 'local', transport: 'stdio' }]);
+
+      logSpy.mockClear();
+      expect(await run(['call', 'stubLocal', 'echo', 'text=local', '--json'])).toBe(0);
+      expect(loggedJson()).toEqual({ content: [{ type: 'text', text: 'local' }] });
+    });
+
+    it('lists the servers of enabled plugins as plugin:<plugin>:<server>, and calls them', async () => {
+      const plugin = join(root, 'plugin-demo');
+      mkdirSync(plugin);
+      writeFileSync(join(plugin, '.mcp.json'), JSON.stringify({
+        mcpServers: { stub: { command: process.execPath, args: [STUB_PATH] } },
+      }));
+      const off = join(root, 'plugin-off');
+      mkdirSync(off);
+      writeFileSync(join(off, '.mcp.json'), JSON.stringify({ mcpServers: { hidden: STUB_ENTRY } }));
+      const elsewhere = join(root, 'plugin-elsewhere');
+      mkdirSync(elsewhere);
+      writeFileSync(join(elsewhere, '.mcp.json'), JSON.stringify({ mcpServers: { far: STUB_ENTRY } }));
+      writePluginRegistry(
+        {
+          'demo@market': [{ scope: 'user', installPath: plugin }],
+          'off@market': [{ scope: 'user', installPath: off }],
+          'elsewhere@market': [{ scope: 'project', projectPath: join(root, 'other-project'), installPath: elsewhere }],
+        },
+        { 'demo@market': true, 'off@market': false, 'elsewhere@market': true },
+      );
+
+      expect(await run(['servers', '--json'])).toBe(0);
+      expect(loggedJson()).toEqual([
+        { name: 'stub', source: 'user', transport: 'stdio' },
+        { name: 'plugin:demo:stub', source: 'plugin', transport: 'stdio' },
+      ]);
+
+      logSpy.mockClear();
+      expect(await run(['call', 'plugin:demo:stub', 'echo', 'text=via-plugin', '--json'])).toBe(0);
+      expect(loggedJson()).toEqual({ content: [{ type: 'text', text: 'via-plugin' }] });
+    });
+
+    it('substitutes ${CLAUDE_PLUGIN_ROOT} with the install path, and reads the servers that the plugin manifest names by file', async () => {
+      const seen: unknown[] = [];
+      const http = await startHttpServer((req, res) => {
+        seen.push(req.headers['x-plugin-root']);
+        res.statusCode = 500;
+        res.end();
+      });
+      servers.push(http);
+      const plugin = join(root, 'plugin-pkg');
+      mkdirSync(join(plugin, '.claude-plugin'), { recursive: true });
+      mkdirSync(join(plugin, 'config'));
+      writeFileSync(join(plugin, '.claude-plugin', 'plugin.json'), JSON.stringify({ name: 'pkg', mcpServers: './config/servers.json' }));
+      writeFileSync(join(plugin, 'config', 'servers.json'), JSON.stringify({
+        mcpServers: {
+          fromFile: { url: `http://127.0.0.1:${http.port}/mcp`, headers: { 'X-Plugin-Root': '${CLAUDE_PLUGIN_ROOT}' } },
+        },
+      }));
+      writePluginRegistry({ 'pkg@market': [{ scope: 'user', installPath: plugin }] }, { 'pkg@market': true });
+
+      expect(await run(['servers', '--json'])).toBe(0);
+      expect(loggedJson()).toEqual([
+        { name: 'stub', source: 'user', transport: 'stdio' },
+        { name: 'plugin:pkg:fromFile', source: 'plugin', transport: 'http' },
+      ]);
+
+      logSpy.mockClear();
+      expect(await run(['call', 'plugin:pkg:fromFile', 'echo'])).toBe(1);
+      expect(seen[0]).toBe(plugin);
+    });
+
+    it('prints no secret value from any source, in text or JSON', async () => {
+      writeFileSync(join(root, 'claude.json'), JSON.stringify({
+        mcpServers: { stub: { ...STUB_ENTRY, env: { SECRET: 'user-secret-value' } } },
+        projects: {
+          [process.cwd()]: { mcpServers: { localOne: { command: 'local', env: { SECRET: 'local-secret-value' } } } },
+        },
+      }));
+      writeFileSync(join(projectDir, '.mcp.json'), JSON.stringify({
+        mcpServers: { projectOne: { command: 'project', headers: { Authorization: 'Bearer project-secret-value' } } },
+      }));
+      const plugin = join(root, 'plugin-pkg');
+      mkdirSync(plugin);
+      writeFileSync(join(plugin, '.mcp.json'), JSON.stringify({
+        mcpServers: { pluginOne: { command: 'plugin', env: { SECRET: 'plugin-secret-value' } } },
+      }));
+      writePluginRegistry({ 'pkg@market': [{ scope: 'user', installPath: plugin }] }, { 'pkg@market': true });
+
+      expect(await run(['servers', '--json'])).toBe(0);
+      expect((loggedJson() as Array<{ name: string }>).map((server) => server.name)).toEqual([
+        'stub',
+        'projectOne',
+        'localOne',
+        'plugin:pkg:pluginOne',
+      ]);
+      expect(printedOutput()).not.toContain('secret-value');
+
+      logSpy.mockClear();
+      expect(await run(['servers'])).toBe(0);
+      expect(printedOutput()).toContain('plugin:pkg:pluginOne');
+      expect(printedOutput()).not.toContain('secret-value');
+    });
+
+    it('reports a config that is not valid JSON without quoting it, so a secret in it stays out of the output', async () => {
+      writeFileSync(join(root, 'claude.json'), '{"mcpServers": {"x": {"env": {"TOKEN": "unclosed-secret-value"}}},}');
+
+      expect(await run(['servers'])).toBe(1);
+
+      expect(printedOutput()).toContain('not valid JSON');
+      expect(printedOutput()).not.toContain('unclosed-secret-value');
     });
   });
 
