@@ -32,12 +32,15 @@ const agentPoolEnabled = () => String(process.env.OMC_JEV_POOL ?? '').trim() ===
 const AGENT_POOL_STEP_LIMIT_MS = 1000;
 let agentPoolStepTimedOut = false;
 
-// A provider session names its state directory in OMC_PROVIDER_STATE_DIR; there the account pool reads the role of each subagent
-// from the file written here. Outside a provider session the variable is unset and nothing is written. A failure is not an error
-// of the hook: the subagent then takes the account of its session.
+// The role of a subagent is written only when its provider session has the account pool on and some account lists roles: settings.cjs
+// sets OMC_PROVIDER_AGENT_ROLES=1 for exactly that case. The account pool reads the file from the state directory of the session
+// (OMC_PROVIDER_STATE_DIR). Every other session writes nothing. A failure is not an error of the hook: the subagent then takes the
+// account of its session.
+const agentRolesEnabled = () => process.env.OMC_PROVIDER_AGENT_ROLES === '1';
+
 function recordAgentRole(data) {
   const stateDir = process.env.OMC_PROVIDER_STATE_DIR;
-  if (!stateDir) return;
+  if (!stateDir || !agentRolesEnabled()) return;
   try {
     writeAgentRole(join(stateDir, 'accounts'), data?.session_id, data?.agent_id, roleOf(data?.agent_type));
   } catch { /* fail-open */ }
@@ -164,7 +167,7 @@ async function main() {
   const action = process.argv[2]; // 'start' or 'stop'
 
   if (shouldSkipSubagentTracker(action)) {
-    if (agentPoolEnabled() || (action === 'start' && process.env.OMC_PROVIDER_STATE_DIR)) {
+    if (agentPoolEnabled() || (action === 'start' && agentRolesEnabled())) {
       try {
         const data = JSON.parse(await readStdin());
         if (action === 'start') recordAgentRole(data);

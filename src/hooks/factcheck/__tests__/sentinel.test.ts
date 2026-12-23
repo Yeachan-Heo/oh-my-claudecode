@@ -114,6 +114,15 @@ describe('Sentinel Health Analyzer (issue #1155)', () => {
     expect(stats.fail_count).toBe(1);
   });
 
+  it('skips JSONL lines that parse to null, primitives or arrays', () => {
+    const logPath = join(tempDir, 'null-line.jsonl');
+    writeFileSync(logPath, 'null\n42\n[]\n{"verdict":"PASS","reason":"ok"}\n');
+
+    const stats = analyzeLog(logPath);
+    expect(stats.total_runs).toBe(1);
+    expect(stats.pass_count).toBe(1);
+  });
+
   it('detects timeout from reason string', () => {
     const logPath = join(tempDir, 'timeout.jsonl');
     writeJsonl(logPath, [

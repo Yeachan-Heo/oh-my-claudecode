@@ -258,6 +258,17 @@ function readOwned(projectDir) {
   return { ok: false, message: `${STATE_RELATIVE} is not readable; nothing was changed` };
 }
 
+// Puts the ownership file back as it was before the failed call (removed when it did not exist), so a rule the user writes
+// later is not taken for one of this module's own.
+function restoreOwnershipFile(path, previous) {
+  try {
+    if (previous === null) rmSync(path, { force: true });
+    else writeFileAtomic(path, previous);
+  } catch {
+    // The settings error is reported by the caller; a stale ownership file only delays the removal of a rule.
+  }
+}
+
 /**
  * Adds a deny rule for each tool that the settings do not already deny, and records those rules as this module's own.
  * Returns { ok, added } or { ok: false, message } with no file changed.
@@ -271,13 +282,18 @@ export function applyTools(projectDir, tools) {
     const existing = new Set(current.deny);
     const added = [...new Set(tools)].filter((tool) => !existing.has(tool));
     if (added.length === 0) return { ok: true, added };
-    // The record of ownership is written first: if the settings write then fails, the record names rules that are not in the
-    // settings, and restore removes only the rules that are there. The other order would leave rules in the user's settings that
-    // no record names, so restore could not remove them.
+    // The ownership file goes first: if the settings write then fails, restore still finds the rules it owns.
+    const ownPath = join(projectDir, STATE_RELATIVE);
+    const previousOwn = existsSync(ownPath) ? readFileSync(ownPath, 'utf8') : null;
     const ownTools = [...new Set([...owned.tools, ...added])];
-    writeFileAtomic(join(projectDir, STATE_RELATIVE), `${JSON.stringify({ schemaVersion: 1, tools: ownTools }, null, 2)}\n`);
+    writeFileAtomic(ownPath, `${JSON.stringify({ schemaVersion: 1, tools: ownTools }, null, 2)}\n`);
     const settings = { ...current.settings, permissions: { ...(current.settings.permissions ?? {}), deny: [...current.deny, ...added] } };
-    writeFileAtomic(join(projectDir, SETTINGS_RELATIVE), `${JSON.stringify(settings, null, 2)}\n`);
+    try {
+      writeFileAtomic(join(projectDir, SETTINGS_RELATIVE), `${JSON.stringify(settings, null, 2)}\n`);
+    } catch (error) {
+      restoreOwnershipFile(ownPath, previousOwn);
+      throw error;
+    }
     return { ok: true, added };
   } catch (error) {
     return { ok: false, message: `tool pruning could not write the project settings: ${error.code ?? 'error'}` };

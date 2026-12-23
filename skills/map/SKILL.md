@@ -47,6 +47,7 @@ Read the selected recipe before following it. Report its named unavailable-host 
 | The question is why the code is this way | `why` |
 | A subsystem needs explaining | `how`; as a lesson: `teach` |
 | A risky change needs its blast radius mapped | `blast-radius` |
+| A two-sided decision needs models from different labs to argue both sides | `debate` — run `/oh-my-claudecode:debate` manually |
 | The same agent mistake keeps recurring | `correct` |
 | Long autonomous work needs an audit trail | `show-me-your-work` |
 | No bundled skill fits the task shape | `figure-it-out` (designs one, validated against anchors) |
@@ -88,12 +89,14 @@ Read the selected recipe before following it. Report its named unavailable-host 
 | The period's authored work needs summarizing | `what-did-i-get-done` |
 | A queue must land as one stacked PR chain | `stacked-delivery`; watch state: `babysit` |
 | A measured target needs climbing over multiple rounds | `hillclimb` |
+| A hook must be written or its misfire debugged | `hook-author` — run `/oh-my-claudecode:hook-author` manually |
 | A long session's lessons should be banked as skill edits | `reflect`; extraction: `skillify` |
 | A cross-project personal behavior profile is wanted | `personal-mode`; single facts: `remember` |
 | Multi-session work in a repo with `.beads/` needs persistent tasks | `beads` — run `/oh-my-claudecode:beads` manually |
 | A published release needs watching for 24 hours | `release-watch` — run `/oh-my-claudecode:release-watch` manually |
 | The user asks what was on screen or heard earlier | `screenpipe`; a note to keep: `remember` |
 | Several PRs in several repositories need one inventory and change watch | `pr-program` — run `/oh-my-claudecode:pr-program` manually |
+| A source query needs routing, evidence cards or an ops brief | `connectors` — manual only, needs `OMC_CONNECTORS=1` |
 
 ## Rules
 

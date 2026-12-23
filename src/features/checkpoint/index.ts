@@ -112,7 +112,7 @@ function gitBytes(repo: Repo, args: readonly string[], options: GitOptions = {})
   try {
     return execFileSync("git", args, {
       cwd: repo.cwd,
-      env: options.env ?? repo.env,
+      env: pathspecFreeEnv(options.env ?? repo.env),
       input: options.input,
       maxBuffer: GIT_MAX_BUFFER_BYTES,
       timeout,
@@ -133,6 +133,21 @@ function git(repo: Repo, args: readonly string[], options: GitOptions = {}): str
 /** A plain repository context: the enclosing git toplevel, with the process environment. */
 function plainRepo(cwd: string): Repo {
   return { cwd, env: process.env, shadow: false };
+}
+
+/**
+ * The environment for every git call that takes a path or a pathspec. Each inherited pathspec
+ * variable changes how git reads those names: GIT_LITERAL_PATHSPECS turns the `:(exclude)` magic into plain text,
+ * GIT_ICASE_PATHSPECS matches case variants that no magic overrides, and GIT_GLOB_PATHSPECS and GIT_NOGLOB_PATHSPECS
+ * make `check-ignore` refuse the path. All four are dropped; the names are passed as they are.
+ */
+function pathspecFreeEnv(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+  const scoped = { ...env };
+  delete scoped.GIT_LITERAL_PATHSPECS;
+  delete scoped.GIT_GLOB_PATHSPECS;
+  delete scoped.GIT_NOGLOB_PATHSPECS;
+  delete scoped.GIT_ICASE_PATHSPECS;
+  return scoped;
 }
 
 /** Whether the repository uses a sparse checkout, whose cone refuses a staged path outside it. */
@@ -287,7 +302,7 @@ function snapshotTree(repo: Repo, exclude: readonly string[] = []): string {
     // Nested repositories are left out with the caller's excludes: `git add` would record each as a gitlink, and a nested
     // repository without a commit fails the whole snapshot.
     const excluded = [...exclude, ...nestedRepositories(repo)];
-    const exclusions = excluded.filter((path) => !isIgnored(repo, path)).map((path) => `:(exclude)${path}`);
+    const exclusions = excluded.filter((path) => !isIgnored(repo, path)).map((path) => `:(exclude,literal)${path}`);
     git(repo, ["add", "-A", ...(sparse ? ["--sparse"] : []), "--", ".", OMC_STATE_EXCLUDE, ...exclusions], {
       env: tmpIndexEnv,
     });
@@ -296,7 +311,7 @@ function snapshotTree(repo: Repo, exclude: readonly string[] = []): string {
     // match, and `git rm --cached` is limited to the sparse cone, so the entries are listed from the index and removed
     // by name.
     if (excluded.length > 0) {
-      const listed = gitBytes(repo, ["ls-files", "-z", "--", ...excluded], { env: tmpIndexEnv });
+      const listed = gitBytes(repo, ["ls-files", "-z", "--", ...excluded.map((path) => `:(literal)${path}`)], { env: tmpIndexEnv });
       if (listed.length > 0) {
         gitBytes(repo, ["update-index", "--force-remove", "-z", "--stdin"], { env: tmpIndexEnv, input: listed });
       }
@@ -850,6 +865,7 @@ export function rollbackToCheckpoint(
   snapshotCommit(repo, `pre-rollback ${checkpointId}`);
   // The snapshot leaves .omc out, so a restore would delete a tracked .omc file as absent from the source. The exclude
   // keeps every .omc path, tracked or not, out of the restore.
+  // `:/` is a pathspec: GIT_LITERAL_PATHSPECS would read it as a literal file name and the restore would match nothing.
   git(repo, ["restore", "--source", full, "--staged", "--worktree", "--", ":/", OMC_STATE_EXCLUDE]);
   git(repo, ["clean", "-fd", "-e", ".omc"]);
 }

@@ -483,21 +483,61 @@ export function applyRegistryToClaudeSettings(
   };
 }
 
+/** The fields the registry defines for a server. Any other field of a Claude MCP entry belongs to the user and survives a sync. */
+const REGISTRY_ENTRY_FIELDS: ReadonlySet<string> = new Set(['command', 'args', 'env', 'headers', 'url', 'type', 'timeout']);
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return !!value && typeof value === 'object' && !Array.isArray(value);
+}
+
+/** Drops retired team MCP runtime entries under any name, as normalization always did. */
+function withoutRetiredTeamMcpEntries(servers: Record<string, unknown>): Record<string, unknown> {
+  return Object.fromEntries(Object.entries(servers).filter(([, entry]) => !isRetiredTeamMcpEntry(entry)));
+}
+
+/**
+ * The Claude MCP entry for a registry server. An existing entry with the same command and url keeps
+ * the fields the registry does not define (cwd, oauth, headersHelper, ...), and the registry entry sets
+ * the fields it defines. Any other existing entry is replaced by the registry entry.
+ */
+function mergeRegistryEntryIntoClaudeEntry(existing: unknown, registryEntry: UnifiedMcpRegistryEntry): Record<string, unknown> {
+  const normalized = normalizeRegistryEntry(existing);
+  if (!isRecord(existing) || !normalized || normalized.command !== registryEntry.command || normalized.url !== registryEntry.url) {
+    return { ...registryEntry };
+  }
+
+  const unknownFields = Object.fromEntries(
+    Object.entries(existing).filter(([key]) => !REGISTRY_ENTRY_FIELDS.has(key)),
+  );
+  return { ...unknownFields, ...registryEntry };
+}
+
 function syncClaudeMcpConfig(
   existingClaudeConfig: Record<string, unknown>,
   registry: UnifiedMcpRegistry,
   managedServerNames: string[] = [],
-  legacySettingsServers: UnifiedMcpRegistry = {},
+  legacySettingsServers: Record<string, unknown> = {},
 ): { claudeConfig: Record<string, unknown>; changed: boolean } {
-  const existingServers = extractClaudeMcpRegistry(existingClaudeConfig);
-  const nextServers: UnifiedMcpRegistry = { ...legacySettingsServers, ...existingServers };
+  const rawExistingServers = existingClaudeConfig.mcpServers;
+  const existingServers: Record<string, unknown> = isRecord(rawExistingServers) ? rawExistingServers : {};
+  // An entry already in ~/.claude.json overrides a legacy settings copy of the same name.
+  const currentServers = {
+    ...withoutRetiredTeamMcpEntries(legacySettingsServers),
+    ...withoutRetiredTeamMcpEntries(existingServers),
+  };
+  const registryNames = new Set(Object.keys(registry));
+  const nextServers: Record<string, unknown> = {};
 
-  for (const managedName of managedServerNames) {
-    delete nextServers[managedName];
+  for (const [name, entry] of Object.entries(currentServers)) {
+    // Only a previously managed name that has left the registry is removed. A registry server is rewritten below.
+    if (managedServerNames.includes(name) && !registryNames.has(name)) {
+      continue;
+    }
+    nextServers[name] = entry;
   }
 
   for (const [name, entry] of Object.entries(registry)) {
-    nextServers[name] = entry;
+    nextServers[name] = mergeRegistryEntryIntoClaudeEntry(currentServers[name], entry);
   }
 
   const nextClaudeConfig = { ...existingClaudeConfig };
@@ -1323,7 +1363,8 @@ export function syncUnifiedMcpRegistryTargets(
   const currentClaudeServerNames = Object.keys(extractClaudeMcpRegistry(currentClaudeConfig));
   const managedServerState = readManagedServerState(claudeConfigPath, currentClaudeServerNames);
   const managedServerNames = getManagedServerNamesForClaudeConfig(managedServerState, claudeConfigPath);
-  const legacyClaudeRegistry = extractClaudeMcpRegistry(settings);
+  const rawLegacyServers = settings.mcpServers;
+  const legacyClaudeServers: Record<string, unknown> = isRecord(rawLegacyServers) ? rawLegacyServers : {};
   const claudeConfigForBootstrap = currentClaudeServerNames.length > 0
     ? currentClaudeConfig
     : settings;
@@ -1335,7 +1376,7 @@ export function syncUnifiedMcpRegistryTargets(
   const cleanedSettings = claudeWritable
     ? applyRegistryToClaudeSettings(settings)
     : { settings, changed: false };
-  const claude = syncClaudeMcpConfig(currentClaudeConfig, registry, managedServerNames, legacyClaudeRegistry);
+  const claude = syncClaudeMcpConfig(currentClaudeConfig, registry, managedServerNames, legacyClaudeServers);
 
   const claudeNeedsWrite = claudeWritable && claude.changed;
   if (claudeNeedsWrite) {
@@ -1356,7 +1397,7 @@ export function syncUnifiedMcpRegistryTargets(
     claudeWritable
     && (
       registryState.registryExists
-      || Object.keys(legacyClaudeRegistry).length > 0
+      || Object.keys(legacyClaudeServers).length > 0
       || managedServerState.serverNames.length > 0
       || managedServerNames.length > 0
     )
