@@ -5,6 +5,22 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { gunzipSync } from 'node:zlib';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+
+// A hook that runs once after the next staged archive file is written: a session written to meanwhile.
+const hooks = vi.hoisted(() => ({ afterStage: null as (() => void) | null }));
+
+vi.mock('../../lib/atomic-write.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../lib/atomic-write.js')>();
+  return {
+    ...actual,
+    atomicWriteFileSync: (...args: Parameters<typeof actual.atomicWriteFileSync>) => {
+      actual.atomicWriteFileSync(...args);
+      const after = hooks.afterStage;
+      hooks.afterStage = null;
+      after?.();
+    },
+  };
+});
 import {
   sessionArchiveCommand,
   sessionArchivedCommand,
@@ -279,6 +295,22 @@ describe('omc session archive, archived, restore', () => {
     expect(sessionRestoreCommand(SESSION, {}, errors)).toBe(2);
     expect(String(errors.error.mock.calls[0][0])).toContain('sha256 mismatch');
     expect(existsSync(join(projectDir, `${SESSION}.jsonl`))).toBe(false);
+  });
+
+  it('refuses to archive a session changed while it is archived, and keeps the old archive as it was', () => {
+    writeTranscript(SESSION, 25);
+    expect(sessionArchiveCommand([SESSION], { move: true }, logger())).toBe(0);
+    const original = writeTranscript(SESSION, 25);
+    const old = (Date.now() - 2 * DAY_MS) / 1000;
+    utimesSync(original, old, old);
+    const gz = join(archiveDir, PROJECT, `${SESSION}.jsonl.gz`);
+    const before = readFileSync(gz);
+    hooks.afterStage = () => writeFileSync(original, `${readFileSync(original, 'utf-8')}\n`);
+
+    expect(() => archiveTranscripts(listTranscripts(), { move: true })).toThrow(/changed while archiving/);
+    expect(readFileSync(gz).equals(before)).toBe(true);
+    expect(readdirSync(join(archiveDir, PROJECT)).filter((name) => name.endsWith('.tmp'))).toEqual([]);
+    expect(existsSync(original)).toBe(true);
   });
 
   it('prints a resume command for an unpacked copy that holds the archived bytes', () => {
