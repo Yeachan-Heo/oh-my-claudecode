@@ -35,7 +35,6 @@ import {
 import { clearPendingImport, importPointer, readPendingImport } from './lib/session-import-pointer.mjs';
 import { shouldRegisterSkillCuratorSession, shouldSpawnSkillCuratorChild } from './lib/skill-curator-spawn.mjs';
 import { SEMANTIC_INDEX_BUILD_FLAG, startSemanticIndexBuild } from './lib/semantic-index-start.mjs';
-import { beadsDetectMessage } from './lib/beads-detect.mjs';
 import { batchDeliver } from './lib/batch-deliver.mjs';
 
 // Detached update-cache refresh: argv flag and the child's overall deadline.
@@ -1835,7 +1834,6 @@ function batchCollectMessage(directory) {
 // off the two read the memory that is saved. The run advisories do not read the memory and run alongside the rescan.
 // The workspace layout block (opt-in, see workspaceTreeBlock) and the repo map block (opt-in, see repoMapStartEnabled) are
 // returned apart: the main path fits them after the advisories.
-// The beads hint comes last and is opt-in (OMC_BEADS_DETECT=1), so under a tight budget it is the first advisory cut.
 async function workspaceAdvisoryMessages({ directory, omcRoot, data, sessionId, projectMemoryModules }) {
   const runs = absorbedAdvisoryMessages({ stateRoot: omcRoot }, sessionId);
   // Opt-in (OMC_ESCALATION=1): the open escalations of the project, read in-process (one small file).
@@ -1859,14 +1857,13 @@ async function workspaceAdvisoryMessages({ directory, omcRoot, data, sessionId, 
       refreshOffNotice = resolved === null ? null : repoMapRefreshOffNotice(runtimeBase, resolved);
     } catch { /* best-effort: the refresh never breaks SessionStart */ }
   }
-  const [wiki, summary, tree, repoMap, beads] = await Promise.all([
+  const [wiki, summary, tree, repoMap] = await Promise.all([
     settledStep(runAbsorbedStep('wiki', { data })),
     projectMemoryModules ? projectMemorySummaryMessage(directory, projectMemoryModules) : null,
     treeEnabled ? settledStep(workspaceTreeBlock(directory, projectMemoryModules)) : null,
     repoMapEnabled ? settledStep(runAbsorbedStep('repo-map', { directory, budgetTokens: repoMapStartTokens() })) : null,
-    settledStep(beadsDetectMessage({ cwd: directory, env: process.env })),
   ]);
-  return { advisories: [wiki, summary, escalation, ...(await runs), beads].filter(Boolean), tree, repoMap, refreshOffNotice };
+  return { advisories: [wiki, summary, escalation, ...(await runs)].filter(Boolean), tree, repoMap, refreshOffNotice };
 }
 
 // npm root -g runs synchronously in the hook process: it gets at most the time left of the hook's own budget.
@@ -2007,13 +2004,10 @@ async function main() {
       // validateCwd stops before HOME, which can itself be a checkout. Resolve
       // read-only advisory roots inside the workers, without redirecting cleanup.
       const advisories = await absorbedAdvisoryMessages({ directory: rawDirectory }, data.session_id || data.sessionId || '');
-      // The beads hint only reads the directory and its git root, so it runs here too, without a workspace marker.
-      const beads = await settledStep(beadsDetectMessage({ cwd: rawDirectory, env: process.env }));
       const additionalContext = buildSessionStartAdditionalContext([
         compaction.context ? cleanBlock(compaction.context) : '',
         ...advisories,
         await whatsNewNoticeMessage(),
-        beads,
       ].filter(Boolean));
       if (additionalContext || noWorkspaceMessage) {
         console.log(JSON.stringify({

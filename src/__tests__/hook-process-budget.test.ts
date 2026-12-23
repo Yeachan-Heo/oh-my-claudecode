@@ -39,11 +39,12 @@ const HOOKS = JSON.parse(readFileSync(join(REPO_ROOT, 'hooks', 'hooks.json'), 'u
 //   On Windows run.cjs first spawns a supervisor (--generic-child-supervisor) that spawns the script: 3.
 // Counts are exact so that a change in hooks.json or in the runner's trusted lists shows up here.
 // The pins count hook processes started by run.cjs, not the detached children session-start.mjs forks itself
-// (deferLegacyToolFailureCleanup, deferToolFailureCleanupStabilization and refreshUpdateCacheInBackground spawn them).
+// (deferLegacyToolFailureCleanup, deferToolFailureCleanupStabilization and refreshUpdateCacheInBackground spawn them),
+// nor the detached --install-beads child that beads-prime.mjs starts in a remote web session.
 const EXPECTED_LINUX: Record<string, number> = {
   UserPromptSubmit: 3,
   UserPromptExpansion: 1,
-  SessionStart: 6,
+  SessionStart: 8,
   PreToolUse: 3,
   PermissionRequest: 1,
   PostToolUse: 3,
@@ -60,7 +61,7 @@ const EXPECTED_LINUX: Record<string, number> = {
 const EXPECTED_WINDOWS: Record<string, number> = {
   UserPromptSubmit: 3,
   UserPromptExpansion: 1,
-  SessionStart: 9,
+  SessionStart: 12,
   PreToolUse: 3,
   PermissionRequest: 1,
   PostToolUse: 3,
