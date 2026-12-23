@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process';
-import { copyFileSync, cpSync, mkdirSync, mkdtempSync, rmSync } from 'node:fs';
+import { copyFileSync, cpSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -151,6 +151,37 @@ describe.each(detectors)('keyword detector quality gate for knowledge work (OMC_
 
     expect(context).toContain(EXECUTION_GATE);
     expect(context).not.toContain(PLANNING_GATE);
+  });
+
+  // The prompt has one knowledge term and one dev term, a tie, so the project files decide. The scan starts at the project
+  // root, as the work-context note does, not at the session directory.
+  it('reads the project root, not the session subdirectory, when the code lives at the root', () => {
+    const cwd = fixtureProject();
+    writeFileSync(join(cwd, 'package.json'), '{}\n');
+    writeFileSync(join(cwd, 'index.ts'), 'export {};\n');
+    mkdirSync(join(cwd, 'docs'));
+    writeFileSync(join(cwd, 'docs', 'a.md'), '# a\n');
+    writeFileSync(join(cwd, 'docs', 'b.docx'), 'b');
+    writeFileSync(join(cwd, 'docs', 'c.pdf'), 'c');
+
+    const context = run(join(cwd, 'docs'), 'autopilot: przygotuj raport o kodzie', 'session-gate-root-dev', ON);
+
+    expect(context).not.toBe('');
+    expect(context).not.toContain(GATE_START);
+  });
+
+  it('reads the project root, not the session subdirectory, when the documents live at the root', () => {
+    const cwd = fixtureProject();
+    writeFileSync(join(cwd, 'raport.md'), '# raport\n');
+    writeFileSync(join(cwd, 'notatki.docx'), 'n');
+    writeFileSync(join(cwd, 'zrodla.pdf'), 'z');
+    writeFileSync(join(cwd, 'skrypt.py'), 'print(1)\n');
+    mkdirSync(join(cwd, 'wyniki'));
+    writeFileSync(join(cwd, 'wyniki', 'analiza.py'), 'print(2)\n');
+
+    const context = run(join(cwd, 'wyniki'), 'autopilot: przygotuj raport o kodzie', 'session-gate-root-knowledge', ON);
+
+    expect(context).toContain(`${GATE_START}\n${EXECUTION_LINE}`);
   });
 
   it('gives no gate line for a review workflow, which the detector never passes to the gate', () => {

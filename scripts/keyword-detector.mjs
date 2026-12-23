@@ -3041,7 +3041,7 @@ async function main() {
       try {
         const workContext = detectWorkContext({
           prompt: cleanPrompt,
-          files: () => scanProjectFiles(directory),
+          files: () => scanProjectFiles(projectScanDirectory(directory)),
           state: readWorkContextMode(omcRoot),
         });
         const gate = workContext.context === 'knowledge' && workContext.confidence !== 'low'
