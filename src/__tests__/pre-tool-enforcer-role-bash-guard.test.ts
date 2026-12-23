@@ -223,6 +223,13 @@ describe('role Bash guard (pre-tool-enforcer.mjs)', () => {
     expect(verdictOf(callTool('mcp__t__oc_path', set, SCIENTIST))).toBe('allow');
   });
 
+  it('deny: refuses conflict_resolve for the read-only profile only; conflict_list stays allowed', () => {
+    const resolve = { path: 'a.ts', block: 1, hash: 'h', take: 'ours' };
+    expect(verdictOf(callTool('mcp__t__conflict_resolve', resolve, EXPLORE))).toBe('deny');
+    expect(verdictOf(callTool('mcp__t__conflict_list', { path: 'a.ts' }, EXPLORE))).toBe('allow');
+    expect(verdictOf(callTool('mcp__t__conflict_resolve', resolve, SCIENTIST))).toBe('allow');
+  });
+
   it('deny: python_repl stays allowed (the bridge refuses open() without the strict sandbox)', () => {
     expect(verdictOf(callTool('mcp__t__python_repl', { code: "open('x.txt','w').write('1')" }, EXPLORE))).toBe('allow');
     expect(verdictOf(callTool('mcp__t__python_repl', { code: '1+1' }, SCIENTIST))).toBe('allow');
