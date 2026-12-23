@@ -64,7 +64,7 @@ describe('alias-retirement registry', () => {
     }
   });
 
-  it('built-in loader exposes 174 entries (172 canonical + 2 aliases) after the 5.0.0 retirement', () => {
+  it('built-in loader exposes 176 entries (174 canonical + 2 aliases) after the 5.0.0 retirement', () => {
     // This is the baseline that retirement must not silently change without an eligibility receipt.
     // Raised 37 -> 40 canonical when execute/review/research shipped as real
     // skill directories; this is an addition, not an alias retirement.
@@ -122,13 +122,11 @@ describe('alias-retirement registry', () => {
     // as a real skill directory; addition, not alias retirement.
     // Raised 116 -> 117 canonical when plan-attest shipped as a real skill
     // directory; an addition, not an alias retirement.
-    // Raised 117 -> 118 canonical when webchat shipped as a real skill
+    // Raised 117 -> 118 canonical when curate-skills shipped as a real skill
     // directory; an addition, not an alias retirement.
-    // Raised 118 -> 119 canonical when curate-skills shipped as a real skill
+    // Raised 118 -> 119 canonical when connectors shipped as a real skill
     // directory; an addition, not an alias retirement.
-    // Raised 119 -> 120 canonical when connectors shipped as a real skill
-    // directory; an addition, not an alias retirement.
-    // Raised 120 -> 123 canonical when aside, ui-design-qa and import-session
+    // Raised 119 -> 122 canonical when aside, ui-design-qa and import-session
     // shipped as real skill directories; additions, not alias retirements.
     // Raised 123 -> 125 canonical when debate and hook-author shipped as real skill
     // directories; additions, not alias retirements.
@@ -183,11 +181,13 @@ describe('alias-retirement registry', () => {
     // directory; an addition, not an alias retirement.
     // Raised 171 -> 172 canonical when council shipped as a real skill
     // directory; an addition, not an alias retirement.
+    // Raised 172 -> 174 canonical when content-anatomy and owner-goals shipped as
+    // real skill directories; additions, not alias retirements.
     const all = createBuiltinSkills();
-    expect(all).toHaveLength(174);
+    expect(all).toHaveLength(176);
     const canonical = all.filter((s) => !s.aliasOf);
     const aliases = all.filter((s) => !!s.aliasOf);
-    expect(canonical).toHaveLength(172);
+    expect(canonical).toHaveLength(174);
     expect(aliases).toHaveLength(2);
     expect(aliases.map((s) => s.name).sort()).toEqual(['cancel-ralph', 'psm'].sort());
   });
