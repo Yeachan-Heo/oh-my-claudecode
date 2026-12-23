@@ -67,14 +67,13 @@ export async function collectPrompts(window) {
   return readOwnerTranscripts(files, window);
 }
 
-// The prompt as it is written: trimmed when it is very long, then with secrets masked.
+// The prompt as it is written: secrets masked first, then trimmed when it is still very long. A cut before the masking can split a secret
+// into a fragment too short for its pattern, and the fragment would be written.
 function renderedText(text) {
-  let kept = text;
-  if (text.length > MAXIMUM_PROMPT_CHARACTERS) {
-    const trimmed = text.length - MAXIMUM_PROMPT_CHARACTERS;
-    kept = `${text.slice(0, MAXIMUM_PROMPT_CHARACTERS)}\n\n[... ${trimmed} more characters, mostly pasted material, trimmed]`;
-  }
-  return maskSecrets(kept, { keepGitHashes: true });
+  const masked = maskSecrets(text, { keepGitHashes: true });
+  if (masked.length <= MAXIMUM_PROMPT_CHARACTERS) return masked;
+  const trimmed = masked.length - MAXIMUM_PROMPT_CHARACTERS;
+  return `${masked.slice(0, MAXIMUM_PROMPT_CHARACTERS)}\n\n[... ${trimmed} more characters, mostly pasted material, trimmed]`;
 }
 
 export function sectionsOf(prompts, chunks, since) {

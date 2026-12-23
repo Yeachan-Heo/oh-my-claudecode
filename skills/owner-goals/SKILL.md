@@ -25,13 +25,8 @@ before the export starts.
 
 ## Locate the scripts
 
-Each command block starts with this line, since the shell keeps no variables between calls. It sets `S` to the scripts
-folder, enters the project root, or stops when no copy of the skill is found:
-
-```bash
-for H in "${CLAUDE_SKILL_DIR}" "${CLAUDE_PLUGIN_ROOT}/skills/owner-goals" "${OMC_PLUGIN_ROOT:-}/skills/owner-goals"; do [ -f "$H/scripts/save-goals.mjs" ] && break; H=; done; [ -n "$H" ] || { N=$(node -p '(require("child_process").spawnSync("npm root -g",{encoding:"utf8",timeout:5000,shell:true}).stdout||"").trim()' 2>/dev/null); [ -n "$N" ] && H="$N/oh-my-claude-sisyphus/skills/owner-goals"; }; [ -n "$H" ] && [ -f "$H/scripts/save-goals.mjs" ] || { echo 'owner-goals scripts not found' >&2; exit 1; }; S="$H/scripts"; cd "$(node "$S/save-goals.mjs")"
-```
-
+Every command block below starts with the same locator line, since the shell keeps no variables between calls. It sets `S` to the
+scripts folder and enters the project root, or stops with `owner-goals scripts not found` when no copy of the skill is found.
 `save-goals.mjs` with no arguments prints the project root.
 
 ## Language
@@ -134,7 +129,5 @@ requests). Decisions are recorded once per session in `.omc/owner-goals/requests
 
 - Requests are grouped from Claude Code transcripts only; the export also reads Codex interactive sessions.
 - `origin.kind` and `entrypoint` are used when the host writes them; otherwise the other rules judge the record.
-- A repository whose git directory lies apart from its working tree (`git init --separate-git-dir`) does not share one store between its
-  main checkout and its worktrees. The main checkout keeps `.omc/owner-goals/` in its working tree; each linked worktree keeps it in
-  `<git directory>/.omc/owner-goals/`, because git names only that directory as the main worktree. Goals, requests and the story of one
-  side are not visible from the other. Requests are grouped per store, so a worktree's requests do not join the main checkout's.
+- A repository with a separate git directory (`git init --separate-git-dir`) keeps one store per git directory, so its main checkout and
+  its worktrees do not share goals, requests or the story. Details: `references/limits.md`.
