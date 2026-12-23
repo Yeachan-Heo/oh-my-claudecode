@@ -1111,6 +1111,7 @@ export async function runForegroundSessionEndCleanup(directory: string, sessionI
   cleanupSessionStartedMarker(directory, sessionId);
   const outcome: Record<string, unknown> = { removedTransientFiles: removed, completedAt: new Date().toISOString() };
   // Only mode clean adds the key: with the switch off the outcome keeps the shape it had before temp tracking.
+  // The literal name keeps this read in the OMC_* inventory, which scans src/ for literal reads.
   if (process.env.OMC_TEMP_CLEANUP === 'clean') outcome.tempCleanup = cleanupTrackedTempFiles(directory, sessionId);
   if (persistResult) {
     const completed = completeForegroundCleanup(directory, sessionId, outcome);
