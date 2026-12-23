@@ -1654,7 +1654,7 @@ memoryCmd
   .option('--out <file>', 'Where to write the page; by default under .omc/memory/palace/')
   .option('--people', 'Add the people view: git author names and files changed together')
   .action(async (options: { out?: string; people?: boolean }) => {
-    const exitCode = await memoryPalaceCommand(resolveProjectMemoryRoot(process.cwd()), options);
+    const exitCode = await memoryPalaceCommand(resolveProjectMemoryRoot(resolveSessionStateAnchor(process.cwd())), options);
     if (exitCode !== 0) process.exit(exitCode);
   });
 

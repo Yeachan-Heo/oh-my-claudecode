@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { execFileSync } from 'node:child_process';
-import { mkdtempSync, readFileSync, rmSync, statSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { ingestKnowledge } from '../../../hooks/wiki/ingest.js';
@@ -104,6 +104,28 @@ describe('omc memory palace', () => {
     const data = JSON.parse(block) as { people: { persons: Array<{ name: string }> } | null; history: { commits: Array<{ author?: string }> } };
     expect(data.history.commits[0].author).toBe('Palace Tester');
     expect(data.people?.persons.map(person => person.name)).toEqual(['Palace Tester']);
+  });
+
+  it('reads the repository and writes its .omc page when run from a subdirectory', async () => {
+    process.env.OMC_MEMORY_PALACE = '1';
+    const sub = join(tempDir, 'src', 'deep');
+    mkdirSync(sub, { recursive: true });
+    vi.stubEnv('OMC_CLI_SKIP_PARSE', '1');
+    vi.spyOn(process, 'cwd').mockReturnValue(sub);
+    vi.spyOn(console, 'log').mockImplementation(() => {});
+    try {
+      const { buildProgram } = await import('../../index.js');
+      await buildProgram().parseAsync(['node', 'omc', 'memory', 'palace']);
+    } finally {
+      vi.unstubAllEnvs();
+      vi.restoreAllMocks();
+    }
+
+    const dir = join(tempDir, '.omc', 'memory', 'palace');
+    const files = readdirSync(dir);
+    expect(files).toHaveLength(1);
+    expect(readFileSync(join(dir, files[0]), 'utf-8')).toContain(TITLE);
+    expect(existsSync(join(sub, '.omc'))).toBe(false);
   });
 
   it('writes to the file named by --out', async () => {
