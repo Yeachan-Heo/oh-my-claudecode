@@ -16,6 +16,7 @@ import {
   createUltragoalPlan,
   isUltragoalDone,
   listUltragoalPlanIds,
+  planPathFromCwd,
   readUltragoalPlan,
   recordFinalReviewBlockers,
   resolveActivePlanId,
@@ -239,9 +240,9 @@ export async function ultragoalCommand(args: string[]): Promise<void> {
       else {
         console.log(`ultragoal plan created: ${plan.goals.length} goal(s)`);
         if (plan.planId) console.log(`plan id: ${plan.planId}`);
-        console.log(`brief: ${plan.briefPath}`);
-        console.log(`goals: ${plan.goalsPath}`);
-        console.log(`ledger: ${plan.ledgerPath}`);
+        console.log(`brief: ${planPathFromCwd(cwd, plan.planId, 'brief')}`);
+        console.log(`goals: ${planPathFromCwd(cwd, plan.planId, 'goals')}`);
+        console.log(`ledger: ${planPathFromCwd(cwd, plan.planId, 'ledger')}`);
         if (plan.planId) {
           console.log('');
           console.log(`Subsequent commands MUST pass --plan-id ${plan.planId} (or run in a workspace where this is the only plan).`);
@@ -274,16 +275,16 @@ export async function ultragoalCommand(args: string[]): Promise<void> {
           requireSnapshot: false,
         })
         : null;
-      const usage = await usageSummaryOf(getOmcRoot(cwd), { pricingFile: process.env.OMC_PRICING_FILE || undefined });
       const blockerClassification = await lastBlockerClassification(cwd, planId);
-      if (json) printJson({ plan, summary: summarizeUltragoalPlan(plan), reconciliation, usage_summary: usage, blockerClassification });
+      const usage = await usageSummaryOf(getOmcRoot(cwd), { pricingFile: process.env.OMC_PRICING_FILE || undefined });
+      if (json) printJson({ plan, summary: summarizeUltragoalPlan(plan), reconciliation, blockerClassification, usage_summary: usage });
       else {
         printStatus(plan);
-        printUsage(usage);
         if (blockerClassification) {
           const state = blockerClassification.valid ? 'current' : 'stale: a later event changed the goal';
           console.log(`blocker classification: ${blockerClassification.classification} for ${blockerClassification.goalId} (${state}): ${blockerClassification.evidence}`);
         }
+        printUsage(usage);
         if (reconciliation && !reconciliation.ok) console.log(`claude goal warning: ${formatClaudeGoalReconciliation(reconciliation)}`);
         else if (reconciliation?.warnings.length) console.log(`claude goal warning: ${formatClaudeGoalReconciliation(reconciliation)}`);
       }

@@ -17,13 +17,13 @@ Ultragoal breaks a brief into an ordered set of goals, records start/checkpoint/
 </Use_When>
 
 <Do_Not_Use_When>
-- The task is a single small change — use direct delegation or `ralph` instead
+- The task is a single small change — use direct delegation instead
 - The user wants the assistant to literally invoke `/goal` itself from the shell — that is not possible; `omc ultragoal` only writes artifacts and prints handoff text
 - The user wants a planning-only artifact with no execution loop — use `plan` instead
 </Do_Not_Use_When>
 
 <Why_This_Exists>
-Claude Code `/goal` is a session-scoped Stop hook: it blocks the session from stopping until a condition holds, and auto-clears on success. That is a great single-session execution primitive, but it loses state across sessions and does not by itself enforce a final review gate. `omc ultragoal` adds a durable plan, ledger, and gating layer so a long multi-step initiative can survive session restarts, fresh worktrees, and review iterations while still leveraging Claude `/goal` to keep the active agent focused.
+Claude Code `/goal` is a session-scoped Stop hook: it blocks the session from stopping until a condition holds, and auto-clears on success. That is a great single-session execution primitive, but it loses state across sessions and does not by itself enforce a final review gate. `omc ultragoal` adds a durable plan, ledger, and gating layer so a long multi-step initiative can survive session restarts, fresh worktrees, and review iterations while using Claude `/goal`.
 </Why_This_Exists>
 
 <How_To_Use>
@@ -76,14 +76,7 @@ the commands below and in generated handoffs with `oh-my-claudecode.js`, or use
    For the final story, run `ai-slop-cleaner`, rerun verification, then run
    the code-reviewer agent (`recommendation`) and the architect agent
    (`architectStatus`), and pass `--quality-gate-json` containing
-   `aiSlopCleaner`, `verification`, and `codeReview` evidence (all clean).
-
-   Optional, for the final story: once its work is done and before its checkpoint, `omc ultragoal validation-plan --json`
-   lists the risk level, the lanes (`unit`, `types-lint`, `qa`, `code-review`, `architect-review`) and the changed paths.
-   Its lanes are added to the gates above, never instead of them: a level that returns only `qa` does not waive the
-   code-review, architect or ai-slop-cleaner gates. A docs-only change needs `qa`; a change under auth, migrations, data
-   deletion, public API or hook files needs all five. Pass `--risk` only to raise the level. If the plan carries a `note`,
-   no commit was counted (HEAD is already on the default branch): rerun it with `--base <commit before the story>`.
+   `aiSlopCleaner`, `verification`, and `codeReview` evidence (all clean). Optional lanes: [validation-lanes.md](validation-lanes.md).
 
 4. If the final review is not clean, do NOT mark complete. Record blockers:
    ```

@@ -143,7 +143,7 @@ const TEAM_API_OPERATION_REQUIRED_FIELDS: Record<TeamApiOperation, string[]> = {
 };
 
 const TEAM_API_OPERATION_OPTIONAL_FIELDS: Partial<Record<TeamApiOperation, string[]>> = {
-  'create-task': ['owner', 'blocked_by', 'requires_code_change', 'delegation'],
+  'create-task': ['owner', 'blocked_by', 'requires_code_change', 'delegation', 'depends_on', 'base_task_id'],
   'update-task': ['subject', 'description', 'blocked_by', 'requires_code_change', 'delegation'],
   'claim-task': ['expected_version'],
   'read-shutdown-ack': ['min_updated_at'],

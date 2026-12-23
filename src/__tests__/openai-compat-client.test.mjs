@@ -1,3 +1,4 @@
+/* global Headers */
 // OpenAI-compatible chat client (scripts/lib/openai-compat-client.mjs) against a loopback HTTP server that stands in for the provider.
 import http from 'node:http';
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
@@ -58,6 +59,19 @@ function registryOf(port, main = {}, fallback = {}) {
 
 const KEYS = { OMC_ENDPOINT_KEY_1: 'k1-secret', OMC_ENDPOINT_KEY_2: 'k2-secret' };
 const callOf = (srvPort, env, now, holdFile, extra = {}) => ({ pool: poolOf(registryOf(srvPort, extra.main, extra.fallback)), messages: MESSAGES, env, holdFile, now: () => now.t, timeoutMs: 5000 });
+
+describe('chat client: a body read that fails', () => {
+  it('a timeout or a dropped connection while the body is read is retriable; a body that is not JSON stays fatal', async () => {
+    const b = box();
+    const pool = poolOf(registryOf(1));
+    const reading = (error) => async () => ({ ok: true, status: 200, headers: new Headers(), json: async () => { throw error; } });
+    const timeout = Object.assign(new Error('This operation was aborted'), { name: 'AbortError' });
+    for (const error of [timeout, new TypeError('terminated')]) {
+      await expect(complete({ pool, messages: MESSAGES, env: KEYS, holdFile: b.hold, fetchImpl: reading(error) })).rejects.toMatchObject({ kind: 'retriable' });
+    }
+    await expect(complete({ pool, messages: MESSAGES, env: KEYS, holdFile: b.hold, fetchImpl: reading(new SyntaxError('Unexpected token')) })).rejects.toMatchObject({ kind: 'fatal' });
+  });
+});
 
 describe('chat client: failover and holds', () => {
   it('429 with Retry-After on the primary holds it for that many seconds; the fallback answers; the held profile is skipped and then tried again', async () => {

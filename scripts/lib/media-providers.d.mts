@@ -28,25 +28,27 @@ export interface MediaDownload {
 export interface MediaAdapter<H = unknown> {
   readonly name: MediaProviderName;
   available(kind: MediaKind, config: MediaConfig, env: MediaEnv): boolean;
-  start(request: { kind: MediaKind; prompt: string; config: MediaConfig; env: MediaEnv }): Promise<H>;
-  poll(handle: H, context: { env: MediaEnv; config?: MediaConfig; kind?: MediaKind }): Promise<MediaPollResult>;
+  start(request: { kind: MediaKind; prompt: string; config: MediaConfig; env: MediaEnv; deadline?: number }): Promise<H>;
+  poll(handle: H, context: { env: MediaEnv }): Promise<MediaPollResult>;
   download(handle: H, context: { env: MediaEnv; kind: MediaKind; config: MediaConfig }): Promise<MediaDownload>;
-  cancel?(handle: H): void;
+  cancel?(handle: H, context: { env: MediaEnv }): void | Promise<void>;
 }
 
 export const DEFAULT_MAX_BYTES: number;
 export const DEFAULT_TIMEOUT_MS: number;
 export const MUSIC_MIN_TIMEOUT_MS: number;
+export const RESULT_GRACE_MS: number;
 export const DEFAULT_FAL_BASE_URL: string;
 export const PROVIDER_NAMES: readonly MediaProviderName[];
 export const ADAPTERS: Record<MediaProviderName, MediaAdapter<any>>;
 export function isAllowedMediaUrl(value: string): boolean;
 export function readMediaConfig(configDir?: string): MediaConfig;
 export function timeoutFor(kind: MediaKind, config: MediaConfig): number;
+export function providerMessage(error: unknown, env: MediaEnv): string;
 export function providerChain(
   kind: MediaKind,
   config: MediaConfig,
   env: MediaEnv,
   requested: string | undefined,
 ): MediaProviderName[];
-export function saveDownload(download: MediaDownload, destBase: string, maxBytes: number): Promise<string>;
+export function saveDownload(download: MediaDownload, destBase: string, maxBytes: number, deadline?: number): Promise<string>;

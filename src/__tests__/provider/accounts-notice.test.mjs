@@ -317,6 +317,16 @@ describe.skipIf(process.platform === 'win32')('account notices', () => {
       expect(JSON.parse(readFileSync(join(p.accounts, 'failures.jsonl'), 'utf8')).error).toBe('rate_limit');
     });
 
+    it('names the spare account as next in the notice, and benches the account that hit the limit', () => {
+      const p = pool(fixture());
+      ACCOUNTS.select(p.loaded, p.env, { session: 's1' });
+      p.run(rateLimit('s1'), p.hookEnv);
+      const notice = JSON.parse(readFileSync(join(p.accounts, 'notices', 's1.json'), 'utf8'));
+      expect(notice).toMatchObject({ account: 'main', next: 'spare' });
+      const main = ACCOUNTS.status(p.loaded, p.env, { now: Date.now() }).accounts.find((item) => item.id === 'main');
+      expect(main.benched.length).toBeGreaterThan(0);
+    });
+
     it('writes no notice in a gateway session, where the gateway moves the requests', () => {
       const p = pool(fixture());
       ACCOUNTS.select(p.loaded, p.env, { session: 's1' });
@@ -328,11 +338,32 @@ describe.skipIf(process.platform === 'win32')('account notices', () => {
     it('names no next account when every account is benched, and keeps the plain terminal sequence', () => {
       const p = pool(fixture());
       ACCOUNTS.select(p.loaded, p.env, { session: 's1' });
-      for (const account of ['main', 'spare']) ACCOUNTS.markFailure(p.loaded, p.env, { account, reason: 'retry_after', resetAt: Date.now() + 3_600_000 });
+      const resetAt = Date.now() + 3_600_000;
+      for (const account of ['main', 'spare']) ACCOUNTS.markFailure(p.loaded, p.env, { account, reason: 'retry_after', resetAt });
       const r = p.run(rateLimit('s1'), p.hookEnv);
       const notice = JSON.parse(readFileSync(join(p.accounts, 'notices', 's1.json'), 'utf8'));
       expect(notice).toMatchObject({ account: 'main', next: null, command: null });
+      // The hour-long bench of the account stays as it was: the five-minute bench of the notice does not replace it.
+      const benched = ACCOUNTS.status(p.loaded, p.env, { now: Date.now() }).accounts.find((item) => item.id === 'main').benched;
+      expect(benched).toEqual([{ model: null, reason: 'retry_after', reset: resetAt }]);
       expect(JSON.parse(r.out).terminalSequence).not.toContain('\x1b]2;');
+    });
+
+    it('writes no notice for a pool worker (OMC_ACCOUNTS_WORKER_ID): the wrapper resumes it, and the terminal sequence has no command', () => {
+      const p = pool(fixture());
+      ACCOUNTS.select(p.loaded, p.env, { session: 's1' });
+      const r = p.run(rateLimit('s1'), { ...p.hookEnv, OMC_ACCOUNTS_WORKER_ID: 'worker-1' });
+      expect(existsSync(join(p.accounts, 'notices', 's1.json'))).toBe(false);
+      expect(JSON.parse(r.out).terminalSequence).not.toContain('\x1b]2;');
+    });
+
+    it('keeps a longer bench of another reason when the limit benches the same account', () => {
+      const p = pool(fixture());
+      ACCOUNTS.select(p.loaded, p.env, { session: 's1' });
+      ACCOUNTS.markFailure(p.loaded, p.env, { account: 'main', reason: 'auth_rejected', resetAt: Date.now() + 3_600_000 });
+      p.run(rateLimit('s1'), p.hookEnv);
+      const state = JSON.parse(readFileSync(join(p.accounts, 'state.json'), 'utf8'));
+      expect(state.bench.accounts.main.reason).toBe('auth_rejected');
     });
 
     it('removes the notice when the session ends a turn', () => {
@@ -344,16 +375,26 @@ describe.skipIf(process.platform === 'win32')('account notices', () => {
       expect(existsSync(join(p.accounts, 'notices', 's1.json'))).toBe(false);
     });
 
-    it('prints the command while another process holds the pool lock: the notice is not written under the lock', () => {
+    it('prints the command while another process holds the pool lock: the notice is not written under the lock', async () => {
       const p = pool(fixture());
       ACCOUNTS.select(p.loaded, p.env, { session: 's1' });
       // A live owner (this test process, a fresh time) holds the pool lock for the whole run: the notice must not wait for it.
       writeFileSync(join(p.accounts, '.lock'), json({ pid: process.pid, ts: Date.now(), token: 'held-by-test' }));
-      const r = p.run(rateLimit('s1'), p.hookEnv);
-      expect(r.status).toBe(0);
+      const child = spawn(process.execPath, [HOOK], { env: p.env, stdio: ['pipe', 'pipe', 'pipe'] });
+      let out = '';
+      child.stdout.on('data', (chunk) => { out += chunk; });
+      child.stdin.end(json(rateLimit('s1')));
+      // The terminal sequence is out in seconds while the hook still waits for the lock: the bench and the row come after it.
+      const deadline = Date.now() + 5_000;
+      while (!out.endsWith('\n') && Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 50));
+      expect(out.endsWith('\n')).toBe(true);
       const notice = JSON.parse(readFileSync(join(p.accounts, 'notices', 's1.json'), 'utf8'));
       expect(notice.command).toContain('--resume-on spare --session s1');
-      expect(JSON.parse(r.out).terminalSequence).toContain(`\x1b]2;${notice.command}\x07`);
+      expect(JSON.parse(out).terminalSequence).toContain(`\x1b]2;${notice.command}\x07`);
+      expect(existsSync(join(p.accounts, 'failures.jsonl'))).toBe(false);
+      rmSync(join(p.accounts, '.lock'), { force: true });
+      expect(await new Promise((resolve) => child.on('exit', resolve))).toBe(0);
+      expect(JSON.parse(readFileSync(join(p.accounts, 'failures.jsonl'), 'utf8').trim())).toMatchObject({ session_id: 's1', error: 'rate_limit' });
     }, 60_000);
 
     it('a rate limit of a Claude pool worker (OMC_ACCOUNTS_WORKER_ID set) writes no notice and benches nothing; its failure row carries the worker id', () => {
@@ -389,6 +430,15 @@ describe.skipIf(process.platform === 'win32')('account notices', () => {
       const main = ACCOUNTS.status(p.loaded, p.env, { now: Date.now() }).accounts.find((account) => account.id === 'main');
       expect(main.benched).toEqual([expect.objectContaining({ model: null, reason: 'rate_limit' })]);
       expect(ACCOUNTS.next(p.loaded, p.env, { session: 's2' })).toMatchObject({ ok: true, account: 'spare' });
+    });
+
+    it('a model bench of the account does not stop the whole-account bench of a rate limit', () => {
+      const p = pool(fixture());
+      ACCOUNTS.select(p.loaded, p.env, { session: 's1' });
+      ACCOUNTS.markFailure(p.loaded, p.env, { account: 'main', model: 'sonnet', reason: 'retry_after', resetAt: Date.now() + 3_600_000 });
+      p.run(rateLimit('s1'), p.hookEnv);
+      const main = ACCOUNTS.status(p.loaded, p.env, { now: Date.now() }).accounts.find((account) => account.id === 'main');
+      expect(main.benched).toContainEqual(expect.objectContaining({ model: null, reason: 'rate_limit' }));
     });
 
     it('writes no notice for an error other than rate_limit', () => {

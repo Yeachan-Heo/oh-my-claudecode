@@ -16,6 +16,9 @@
         "haiku": { "id": "qwen3:8b", "wireApi": "chat-completions" },
         "default": "sonnet"
       },
+      // The context window the server must hold: the session compacts before it. Start Ollama with OLLAMA_CONTEXT_LENGTH=32768 (llama.cpp: -c 32768).
+      // A server with a smaller context cuts the prompt without an error, and the model then loses its instructions and tool definitions.
+      "contextWindow": 32768,
       "roles": ["executor"]
     }
   }

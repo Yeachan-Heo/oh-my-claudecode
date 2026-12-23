@@ -15,7 +15,7 @@ import { randomUUID } from 'node:crypto';
 import { dirname, isAbsolute } from 'path';
 import { CANONICAL_TEAM_ROLES, CLI_HOME_VARIABLE_BY_PROVIDER, KNOWN_AGENT_NAMES, TEAM_CLI_ACCOUNT_ID } from '../shared/types.js';
 import type { CliHome, RoleAssignment } from '../shared/types.js';
-import { isBuiltinAgentType } from './providers.js';
+import { isBuiltinAgentType, isProviderName } from './providers.js';
 
 import { WORKER_NAME_SAFE_PATTERN } from './contracts.js';
 
@@ -107,6 +107,7 @@ function configFromManifest(manifest: TeamManifestV2): TeamConfig {
     workspace_mode: manifest.workspace_mode,
     worktree_mode: manifest.worktree_mode,
     ...(manifest.pr_flow_base_branch !== undefined ? { pr_flow_base_branch: manifest.pr_flow_base_branch } : {}),
+    ...(manifest.stack_base === true ? { stack_base: true } : {}),
     leader_pane_id: manifest.leader_pane_id,
     hud_pane_id: manifest.hud_pane_id,
     resize_hook_name: manifest.resize_hook_name,
@@ -130,10 +131,10 @@ function isNonEmptyString(value: unknown): value is string {
 function isOptionalExternalModelsDefaults(value: unknown): boolean {
   if (value === undefined) return true;
   if (!isRecord(value)) return false;
-  const allowed = new Set(['provider', 'codexModel', 'geminiModel', 'grokModel', 'antigravityModel', 'cursorModel', 'opencodeModel', 'blackboxModel', 'openhandsModel']);
+  const allowed = new Set(['provider', 'codexModel', 'geminiModel', 'grokModel', 'antigravityModel', 'cursorModel', 'opencodeModel']);
   if (Object.keys(value).some(key => !allowed.has(key))) return false;
   if (value.provider !== undefined && !['codex', 'gemini', 'antigravity'].includes(value.provider as string)) return false;
-  return ['codexModel', 'geminiModel', 'grokModel', 'antigravityModel', 'cursorModel', 'opencodeModel', 'blackboxModel', 'openhandsModel']
+  return ['codexModel', 'geminiModel', 'grokModel', 'antigravityModel', 'cursorModel', 'opencodeModel']
     .every(key => value[key] === undefined || value[key] === '' || isNonEmptyString(value[key]));
 }
 
@@ -163,7 +164,7 @@ function isWorkerInfo(value: unknown): boolean {
   if (!isRecord(value) || typeof value.name !== 'string' || !WORKER_NAME_SAFE_PATTERN.test(value.name) || !isSafeCounter(value.index) || value.index < 1) return false;
   return (value.role === undefined || typeof value.role === 'string')
     && (value.assigned_tasks === undefined || isStringArray(value.assigned_tasks))
-    && (value.worker_cli === undefined || isBuiltinAgentType(value.worker_cli))
+    && (value.worker_cli === undefined || isProviderName(value.worker_cli))
     && (value.pid === undefined || (isSafeCounter(value.pid) && value.pid > 0))
     && (value.pane_id === undefined || typeof value.pane_id === 'string')
     && (value.working_dir === undefined || typeof value.working_dir === 'string')
@@ -194,7 +195,7 @@ function isCliHome(value: unknown, provider: unknown): value is CliHome {
 
 function isLaunchDescriptor(value: unknown): boolean {
   return isRecord(value) && value.schema_version === 1
-    && isBuiltinAgentType(value.provider)
+    && isProviderName(value.provider)
     && (value.model === null || typeof value.model === 'string')
     && isNonEmptyString(value.binary) && isStringArray(value.args);
 }
@@ -229,7 +230,7 @@ function isScaleDownAttempt(value: unknown): boolean {
       && (worker.worktree_path === undefined || typeof worker.worktree_path === 'string')
       && (worker.worktree_created === undefined || typeof worker.worktree_created === 'boolean')
       && (worker.launch_attempt_id === undefined || isNonEmptyString(worker.launch_attempt_id))
-      && (worker.provider === undefined || isBuiltinAgentType(worker.provider))
+      && (worker.provider === undefined || isProviderName(worker.provider))
       && (worker.launch_descriptor === undefined || isLaunchDescriptor(worker.launch_descriptor)))
     && isSafeCounter(value.state_revision) && isTimestamp(value.created_at) && isTimestamp(value.updated_at)
     && (value.failure_reason === undefined || typeof value.failure_reason === 'string');
@@ -361,7 +362,7 @@ function isResolvedRoleRoute(value: unknown): value is { primary: RoleAssignment
 function isRoleAssignment(value: unknown, allowEmptyExternalModel = false): value is RoleAssignment {
   const provider = isRecord(value) ? value.provider as string : undefined;
   return isRecord(value)
-    && isBuiltinAgentType(provider)
+    && isProviderName(provider)
     && (isNonEmptyString(value.model) || (allowEmptyExternalModel && provider !== 'claude' && value.model === ''))
     && KNOWN_AGENT_NAMES.some(agent => agent === value.agent)
     && (value.cliHome === undefined || isCliHome(value.cliHome, provider));
@@ -444,13 +445,16 @@ function assertTeamInstanceConfigImmutable(
   }
 }
 
-function assertLeaderSessionIdImmutable(
+// The leader session is immutable except for the rebind that a /clear or /resume authorizes, from the ending session.
+function assertLeaderSessionIdTransition(
   current: Pick<TeamConfig, 'leader_session_id'>,
   proposed: Pick<TeamConfig, 'leader_session_id'>,
+  options: SaveTeamConfigAtRevisionOptions,
 ): void {
   const currentId = current.leader_session_id;
   const proposedId = proposed.leader_session_id;
   if (currentId === undefined && proposedId === undefined) return;
+  if (currentId !== undefined && currentId === options.leaderSessionRebind?.from && proposedId !== undefined && proposedId !== currentId) return;
   if (currentId === undefined || proposedId === undefined || currentId !== proposedId) {
     throw new Error('leader_session_id_immutable');
   }
@@ -628,6 +632,10 @@ export interface SaveTeamConfigAtRevisionOptions {
    * Authorizes clearing a fence. Release is never implied by numeric revision CAS alone.
    */
   release?: FenceReclaimAuthorization;
+  /**
+   * Authorizes the one leader_session_id change a /clear or /resume makes: from the ending session to its successor.
+   */
+  leaderSessionRebind?: { from: string };
 }
 
 const SCALE_UP_PHASES = ['reserved', 'effects', 'committed', 'failed'] as const;
@@ -791,7 +799,7 @@ export async function saveTeamConfigAtRevision(
 
     // Trust boundary: compare ownership/phase against authoritative fences BEFORE rebasing.
     assertTeamInstanceConfigImmutable(current.config, config);
-    assertLeaderSessionIdImmutable(current.config, config);
+    assertLeaderSessionIdTransition(current.config, config, options);
     assertActiveFenceOwnershipTransition(current.config, config, options);
 
     const locked = alignActiveFenceRevisions(config, config.state_revision!);
@@ -803,6 +811,24 @@ export async function saveTeamConfigAtRevision(
     await afterCommit?.();
     return true;
   });
+}
+
+/**
+ * Moves a team's leader_session_id from the session that ended with /clear or /resume to its successor.
+ * The write goes through saveTeamConfigAtRevision: the team config lock and the revision CAS both apply.
+ */
+const REBIND_LEADER_ATTEMPTS = 3;
+
+export async function rebindTeamLeaderSession(teamName: string, cwd: string, fromSessionId: string, toSessionId: string): Promise<boolean> {
+  for (let attempt = 1; attempt <= REBIND_LEADER_ATTEMPTS; attempt++) {
+    // Each attempt reads the config again: another writer may have moved the revision between the read and the write.
+    const current = await readRevisionedTeamConfig(teamName, cwd);
+    if (!current || current.config.leader_session_id !== fromSessionId) return false;
+    const proposed: TeamConfig = { ...current.config, leader_session_id: toSessionId, state_revision: current.stateRevision + 1 };
+    if (await saveTeamConfigAtRevision(proposed, current.stateRevision, cwd, undefined, { leaderSessionRebind: { from: fromSessionId } })) return true;
+  }
+  process.stderr.write(`[omc] team ${teamName}: leader hand-over to session ${toSessionId} lost ${REBIND_LEADER_ATTEMPTS} revision races; the team keeps its previous leader.\n`);
+  return false;
 }
 
 export async function readTeamManifest(teamName: string, cwd: string): Promise<TeamManifestV2 | null> {
@@ -995,6 +1021,12 @@ export async function commitInitialTeamConfigUnderLock(
   });
 }
 
+/**
+ * Plain config writer for saves that keep active fences as they are or advance a
+ * same-owner fence. It runs the fence ownership check with default options, so it
+ * cannot clear, reclaim or replace a fence owned by another operation. Fence release
+ * and reclaim go through saveTeamConfigAtRevision with explicit options.
+ */
 export async function saveTeamConfig(config: TeamConfig, cwd: string, expectedRevision?: number): Promise<void> {
   const inputIsRevisioned = Object.hasOwn(config, 'state_revision');
   if (!(inputIsRevisioned ? validateRevisionedTeamConfig(config, config.name) : validateLegacyTeamConfig(config, config.name))) {
@@ -1009,7 +1041,8 @@ export async function saveTeamConfig(config: TeamConfig, cwd: string, expectedRe
     if (current && !Object.hasOwn(current, 'state_revision') && !validateLegacyTeamConfig(current, config.name)) throw new Error('invalid_persisted_state');
     if (current) {
       assertTeamInstanceConfigImmutable(current, config);
-      assertLeaderSessionIdImmutable(current, config);
+      assertLeaderSessionIdTransition(current, config, {});
+      assertActiveFenceOwnershipTransition(current, config);
     }
     if (!current && config.tmux_server_identity !== undefined) {
       throw new Error('tmux_server_identity_immutable');

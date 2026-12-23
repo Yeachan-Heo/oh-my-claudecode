@@ -7,8 +7,8 @@
 // no import then).
 
 const { spawnSync } = require('node:child_process');
-const { accessSync, chmodSync, closeSync, constants, existsSync, fstatSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, realpathSync, renameSync, statSync, unlinkSync, writeFileSync } = require('node:fs');
-const { homedir } = require('node:os');
+const { accessSync, chmodSync, closeSync, constants, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, realpathSync, renameSync, statSync, unlinkSync, writeFileSync } = require('node:fs');
+const { homedir, userInfo } = require('node:os');
 const { basename, dirname, isAbsolute, join, resolve, win32: win32Path } = require('node:path');
 const { ProfileError, accountsOf, stateDirOf, WORKER_TOOLS, expandHome } = require('./profile.cjs');
 const { executorEnv, providerEnv } = require('./env.cjs');
@@ -71,8 +71,9 @@ function readKey(profile, env = process.env, helperPath = DEFAULT_HELPER) {
   return { key: run.stdout };
 }
 
-// PreToolUse guard command. If the guard is missing or fails, the tool call is denied (fail-closed).
-function guardCommand(guardPath) {
+// PreToolUse guard command. If the guard is missing or fails, the tool call is denied (fail-closed). `assignments` are environment assignments
+// in front of the guard process only (the account marker of an account worker).
+function guardCommand(guardPath, assignments = '') {
   const deny = JSON.stringify({
     hookSpecificOutput: {
       hookEventName: 'PreToolUse',
@@ -80,7 +81,7 @@ function guardCommand(guardPath) {
       permissionDecisionReason: 'Provider Bash guard is unavailable or exited with an error; the command is blocked (fail-closed).',
     },
   });
-  const inner = `P=${shellQuote(guardPath)}; if [ -f "$P" ]; then ${shellQuote(process.execPath)} "$P" || printf '%s\\n' ${shellQuote(deny)}; else printf '%s\\n' ${shellQuote(deny)}; fi`;
+  const inner = `P=${shellQuote(guardPath)}; if [ -f "$P" ]; then ${assignments}${shellQuote(process.execPath)} "$P" || printf '%s\\n' ${shellQuote(deny)}; else printf '%s\\n' ${shellQuote(deny)}; fi`;
   return `/bin/sh -c ${shellQuote(inner)}`;
 }
 
@@ -125,6 +126,10 @@ function installShims(profile, env = process.env, { target, extra = {}, kind = '
   return dir;
 }
 
+// Whether the subagent roles of the account pool are in use: the pool is on and some account lists roles. Only then the start hook
+// writes the role files (OMC_PROVIDER_AGENT_ROLES, see scripts/subagent-tracker.mjs); the switch is read when the session starts.
+const agentRolesOn = (profile) => profile.accountPool.enabled === true && accountsOf(profile).some((account) => Array.isArray(account.roles) && account.roles.length > 0);
+
 // Adds everything the provider does to a session settings object: env block (provider env, markers,
 // PATH with shims, optional token and prefixes), apiKeyHelper or the token itself, the executor
 // permission allow-list, and the guard hook.
@@ -160,6 +165,7 @@ function addProvider(settings, opts) {
     ...(key ? { ANTHROPIC_AUTH_TOKEN: key } : {}),
     OMC_PROVIDER_GUARD: guardEnv(profile),
     OMC_PROVIDER_STATE_DIR: stateDirOf(profile, env),
+    ...(agentRolesOn(profile) ? { OMC_PROVIDER_AGENT_ROLES: '1' } : {}),
     ...(profile.modelIdPrefixes.length ? { OMC_PROVIDER_MODEL_PREFIXES: profile.modelIdPrefixes.join(',') } : {}),
     ...(proxyPort ? { OMC_ALLOW_LOOPBACK_PROXY_PORT: String(proxyPort) } : {}),
   };
@@ -202,6 +208,21 @@ const envOf = (settings) => (settings?.env && typeof settings.env === 'object' &
 function replacesUserBaseUrl(settings, baseUrl) {
   const env = envOf(settings);
   return typeof env.ANTHROPIC_BASE_URL === 'string' && env.ANTHROPIC_BASE_URL !== '' && env.ANTHROPIC_BASE_URL !== baseUrl && env.OMC_ACCOUNT_POOL !== 'anthropic';
+}
+
+// The settings copy of a Claude worker of the account pool: the caller's own settings (its last --settings, when given; claude keeps only the
+// last one) with the guard hook added, and nothing else of the pool. No address and no token. The hook command carries the account marker and
+// the accounts directory and OMC_ACCOUNTS_GUARD (the guard configuration of an account session, as the lead's session carries it): the guard reads them
+// from its own process, because the child environment of a process transport loses the marker.
+function accountWorkerSettings(settings, { guardPath, profile, accountsDir, proxyDir }) {
+  const next = settings && typeof settings === 'object' && !Array.isArray(settings) ? settings : {};
+  const hooks = next.hooks && typeof next.hooks === 'object' ? next.hooks : {};
+  const existing = Array.isArray(hooks.PreToolUse) ? hooks.PreToolUse : [];
+  const guard = guardEnv(profile, accountGuardPatterns(accountsDir, proxyDir), [proxyDir], { accountSession: true });
+  const assignments = `OMC_ACCOUNT_POOL=anthropic OMC_ACCOUNTS_STATE_DIR=${shellQuote(accountsDir)} OMC_ACCOUNTS_GUARD=${shellQuote(guard)} `;
+  hooks.PreToolUse = [...existing.filter((entry) => !isGuardEntry(entry)), { matcher: GUARD_MATCHER, hooks: [{ type: 'command', command: guardCommand(guardPath, assignments), timeout: 10 }] }];
+  next.hooks = hooks;
+  return next;
 }
 
 // Adds an account session to a settings object: the env block gets the seven keys (the gateway address, the client token as a header, the pool
@@ -291,6 +312,26 @@ function resolveClaudeBinary(profile, env = process.env, selfPath = null) {
     if (existsSync(candidate) && usable(candidate) && !isShim(candidate)) return candidate;
   }
   return null;
+}
+
+// Copies of the provider launcher in its state directory: <profile>-<pid>.json, or the staging name of one. A copy older than `days` days goes
+// unless its launcher is still alive (EPERM counts as alive). Other names are left alone.
+const STATE_COPY_NAME = /^[A-Za-z0-9._-]+-(\d+)\.json(?:\.\d+\.tmp)?$/;
+function launcherAlive(pid) {
+  try { process.kill(pid, 0); return true; } catch (e) { return Boolean(e && e.code === 'EPERM'); }
+}
+function sweepStateCopies(dir, days = 2) {
+  const limit = Date.now() - days * 86400_000;
+  let names;
+  try { names = readdirSync(dir); } catch { return; }
+  for (const name of names) {
+    const match = STATE_COPY_NAME.exec(name);
+    if (!match || launcherAlive(Number(match[1]))) continue;
+    const file = join(dir, name);
+    try {
+      if (statSync(file).mtimeMs < limit) unlinkSync(file);
+    } catch { /* raced with another start */ }
+  }
 }
 
 // Removes stale copies (older than `days` days). Only names that match COPY_PATTERN are removed.
@@ -583,22 +624,29 @@ function settingsReadRules(file, label) {
   const permissions = permissionsOf(data, label, file);
   return ['deny', 'ask'].flatMap((list) => readRulesOf(ruleList(permissions, list, label, file).filter((rule) => rule.trim()), file));
 }
-// The managed settings file of the host: the path the host documents per system (the file applies
-// above every other level). A test or an installation passes its own path through
-// OMC_PROVIDER_MANAGED_SETTINGS_FILE, so the documented system path is never touched by a test.
+// The documented managed settings file of a platform: the path the host names per system (the file applies above every other level).
+function systemManagedSettingsFile(env = process.env, platform = process.platform) {
+  if (platform === 'darwin') return '/Library/Application Support/ClaudeCode/managed-settings.json';
+  if (platform === 'win32') return join(env.ProgramFiles || 'C:\\Program Files', 'ClaudeCode', 'managed-settings.json');
+  return '/etc/claude-code/managed-settings.json';
+}
+// The managed settings file whose Read rules are read. A test or an installation passes its own path through OMC_PROVIDER_MANAGED_SETTINGS_FILE,
+// which replaces the documented file here, so the Read rules of the documented path are never read by a test. The presence check (orgPolicyPaths)
+// still lists the documented file and its drop-ins beside the override: it only looks for them, never at their contents, so an override never hides a system policy.
 function managedSettingsFile(env = process.env) {
   const override = env.OMC_PROVIDER_MANAGED_SETTINGS_FILE;
   if (typeof override === 'string' && override.trim()) return resolve(override);
-  if (process.platform === 'darwin') return '/Library/Application Support/ClaudeCode/managed-settings.json';
-  if (process.platform === 'win32') return join(env.ProgramFiles || 'C:\\Program Files', 'ClaudeCode', 'managed-settings.json');
-  return '/etc/claude-code/managed-settings.json';
+  return systemManagedSettingsFile(env);
 }
 // The managed settings files of the host: the file of managedSettingsFile, then every *.json file of the sibling managed-settings.d directory in name order,
 // which the host merges above the base file. Hidden files (a name that starts with a dot) and names not ending in .json are ignored, as the host ignores
 // them. A missing directory holds none; any other error reading it throws, so a start that cannot see every managed file is refused like one that cannot
 // read the base file.
 function managedSettingsFiles(env = process.env) {
-  const base = managedSettingsFile(env);
+  return managedFilesOf(managedSettingsFile(env));
+}
+// A managed settings file and the managed-settings.d drop-ins beside it (see managedSettingsFiles).
+function managedFilesOf(base) {
   const dropIns = join(dirname(base), 'managed-settings.d');
   let names;
   try { names = readdirSync(dropIns); } catch (e) {
@@ -606,6 +654,58 @@ function managedSettingsFiles(env = process.env) {
     throw new Error(`managed settings directory ${dropIns} cannot be read (${(e && e.code) || 'error'}); make it readable or remove it`);
   }
   return [base, ...names.filter((name) => name.endsWith('.json') && !name.startsWith('.')).sort().map((name) => join(dropIns, name))];
+}
+// Every path whose presence makes an organization policy source of the host exist: the documented managed settings file of the platform and the file
+// of OMC_PROVIDER_MANAGED_SETTINGS_FILE when it is set (a source beside the documented one), each with its managed-settings.d drop-ins; the server-managed
+// cache and the hybrid settings state of the config directory; on macOS the managed preferences plists of the domain com.anthropic.claudecode, the device
+// plist then the plist of the user in a directory named after the user. Null when the macOS user name cannot form that path (empty, `.`, `..`, or with a
+// slash or a NUL): the caller then cannot tell which plist applies.
+function orgPolicyPaths(configDir, env = process.env, platform = process.platform, username) {
+  let plists = [];
+  if (platform === 'darwin') {
+    if (typeof username !== 'string' || username === '' || username === '.' || username === '..' || /[/\\\0]/.test(username)) return null;
+    const name = 'com.anthropic.claudecode.plist';
+    plists = [`/Library/Managed Preferences/${name}`, `/Library/Managed Preferences/${username}/${name}`];
+  }
+  const bases = [systemManagedSettingsFile(env, platform)];
+  const override = env.OMC_PROVIDER_MANAGED_SETTINGS_FILE;
+  if (typeof override === 'string' && override.trim()) bases.push(resolve(override));
+  return [...new Set(bases)].flatMap((base) => managedFilesOf(base)).concat(join(configDir, 'remote-settings.json'), ...hybridSettingsFiles(configDir), ...plists);
+}
+// Whether an organization policy source of the host exists (the paths of orgPolicyPaths). This module reads none of them, so the presence of one, whatever
+// it holds, makes the caller give up its judgment of the Read rules. A check that fails counts as present (no permission, an unreadable directory, a name
+// the system refuses), and so does every Windows host: its registry policy is not read, and no cheap proof that it is absent exists.
+const absentEntry = (e) => Boolean(e) && (e.code === 'ENOENT' || e.code === 'ENOTDIR');
+function entryPresent(file) {
+  try { lstatSync(file); return true; } catch (e) { return !absentEntry(e); }
+}
+function hybridSettingsFiles(configDir) {
+  const state = join(configDir, 'state');
+  let names;
+  try { names = readdirSync(state); } catch (e) { if (absentEntry(e)) return []; throw e; }
+  return names.filter((name) => name.startsWith('hybrid-settings') && name.endsWith('.json')).map((name) => join(state, name));
+}
+// The WSL rule of src/platform (isWSL): WSLENV is set, or the kernel release in /proc/version names Microsoft.
+function wslHost(env, procVersion) {
+  return env.WSLENV !== undefined || procVersion.toLowerCase().includes('microsoft');
+}
+function readProcVersion() {
+  try { return readFileSync('/proc/version', 'utf8'); } catch { return ''; }
+}
+// A WSL host is judged like a Windows host, and so is a host that names its policy folder through CLAUDE_CODE_MANAGED_SETTINGS_PATH (the folder is
+// not read here, so its presence counts). The organization policy paths are read through orgPolicyPaths.
+function orgPolicyPresent(configDir, env = process.env, platform = process.platform, procVersion = readProcVersion()) {
+  if (platform === 'win32' || wslHost(env, procVersion)) return true;
+  const policyFolder = env.CLAUDE_CODE_MANAGED_SETTINGS_PATH;
+  if (typeof policyFolder === 'string' && policyFolder.trim()) return true;
+  try {
+    let username;
+    if (platform === 'darwin') { try { username = userInfo().username; } catch { username = undefined; } }
+    const paths = orgPolicyPaths(configDir, env, platform, username);
+    return paths === null || paths.some(entryPresent);
+  } catch {
+    return true;
+  }
 }
 
 // Adds the restrictions to the settings copy of the worker: the rules after the ones already there,
@@ -747,12 +847,14 @@ module.exports = {
   guardCommand,
   addProvider,
   addAccountsSession,
+  accountWorkerSettings,
   replacesUserBaseUrl,
   writeSettingsCopy,
   SESSION_COPY_NAME,
   removeAccountsSession,
   ACCOUNT_ENV_KEYS,
   sweepCopies,
+  sweepStateCopies,
   shimDir,
   installShims,
   resolveClaudeBinary,
@@ -765,6 +867,8 @@ module.exports = {
   settingsReadRules,
   managedSettingsFile,
   managedSettingsFiles,
+  orgPolicyPaths,
+  orgPolicyPresent,
   addProjectRestrictions,
   anchorProjectRules,
   anchorProjectRulesFor,

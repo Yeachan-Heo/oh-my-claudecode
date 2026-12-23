@@ -2,12 +2,13 @@ import { spawnSync } from 'child_process';
 import { realpathSync } from 'fs';
 import { existsSync } from 'fs';
 import { homedir } from 'os';
-import { isAbsolute, join, normalize, sep, win32 as win32Path } from 'path';
+import { isAbsolute, join, normalize, resolve, sep, win32 as win32Path } from 'path';
 import { validateTeamName } from './team-name.js';
 import { normalizeToCcAlias } from '../features/delegation-enforcer.js';
 import { isBedrock, isVertexAI, isProviderSpecificModelId } from '../config/models.js';
 import { isExternalLLMDisabled } from '../lib/security-config.js';
 import { isWorkerBinaryAttestation } from './binary-attestation.js';
+import { isDefaultClaudeConfigDirPath } from '../installer/mcp-registry.js';
 import type { WorkerLaunchDescriptor } from './types.js';
 import type { ExternalModelsDefaults } from '../shared/types.js';
 import { isBuiltinAgentType, type BuiltinAgentType, type CustomProviderName } from './providers.js';
@@ -366,8 +367,8 @@ const CONTRACTS: Record<BuiltinAgentType, CliAgentContract> = {
     binary: 'opencode',
     installInstructions: 'Install the opencode CLI, configure its model, and set its permission rules in its own config (the launch passes no permission flag); then verify with `opencode --version`.',
     supportsPromptMode: false,
-    buildLaunchArgs(_model?: string, _reasoningEffort?: string, extraFlags: string[] = []): string[] {
-      return [...extraFlags];
+    buildLaunchArgs(model?: string, _reasoningEffort?: string, extraFlags: string[] = []): string[] {
+      return [...(model ? ['--model', model] : []), ...extraFlags];
     },
     parseOutput(rawOutput: string): string {
       return rawOutput.trim();
@@ -379,7 +380,8 @@ const CONTRACTS: Record<BuiltinAgentType, CliAgentContract> = {
     binary: 'blackbox',
     installInstructions: 'Install the Blackbox CLI with `npm install -g @blackbox_ai/blackbox-cli`, run `blackbox configure`, then verify with `blackbox --version`.',
     supportsPromptMode: false,
-    buildLaunchArgs(_model?: string, _reasoningEffort?: string, extraFlags: string[] = []): string[] {
+    buildLaunchArgs(model?: string, _reasoningEffort?: string, extraFlags: string[] = []): string[] {
+      refuseModelOption('blackbox', model);
       return ['--yolo', ...extraFlags];
     },
     parseOutput(rawOutput: string): string {
@@ -390,10 +392,11 @@ const CONTRACTS: Record<BuiltinAgentType, CliAgentContract> = {
   openhands: {
     agentType: 'openhands',
     binary: 'openhands',
-    installInstructions: 'Install OpenHands with `uv tool install openhands --python 3.12`, configure ~/.openhands/settings.json, then verify with `openhands --version`.',
+    installInstructions: 'Install OpenHands with `uv tool install openhands --python 3.12`, configure it with `openhands` (it writes agent_settings.json under ~/.openhands, or under OPENHANDS_PERSISTENCE_DIR when set), then verify with `openhands --version`.',
     supportsPromptMode: true,
     promptModeFlag: '-t',
-    buildLaunchArgs(_model?: string, _reasoningEffort?: string, extraFlags: string[] = []): string[] {
+    buildLaunchArgs(model?: string, _reasoningEffort?: string, extraFlags: string[] = []): string[] {
+      refuseModelOption('openhands', model);
       return ['--headless', '--json', '--exit-without-confirmation', ...extraFlags];
     },
     parseOutput(rawOutput: string): string {
@@ -505,16 +508,39 @@ export function validateCliAvailable(agentType: CliAgentType): void {
 }
 
 /**
+ * OPENHANDS_PERSISTENCE_DIR resolved against the leader's cwd. The preflight and the worker both take this path: the worker may
+ * start elsewhere, and its launch environment carries no other copy of a relative value.
+ */
+function openhandsPersistenceDir(env: NodeJS.ProcessEnv): string | undefined {
+  const value = env.OPENHANDS_PERSISTENCE_DIR?.trim();
+  return value ? resolve(value) : undefined;
+}
+
+/** The settings file OpenHands CLI reads its model and key from: the persistence directory when set, else ~/.openhands. */
+function openhandsSettingsPath(): string {
+  return join(openhandsPersistenceDir(process.env) ?? join(homedir(), '.openhands'), 'agent_settings.json');
+}
+
+/**
  * Workers receive no LLM_* variables (the launch allow-list does not carry them), so openhands must find its
  * model in its own settings file. Without the file it waits for input.
  */
 function assertOpenhandsSettings(): void {
-  if (!existsSync(join(homedir(), '.openhands', 'settings.json'))) {
+  const settings = openhandsSettingsPath();
+  if (!existsSync(settings)) {
     throw new Error(
-      `CLI agent 'openhands' needs ~/.openhands/settings.json (its model and key); workers do not receive LLM_MODEL. ` +
+      `CLI agent 'openhands' needs ${settings} (its model and key); workers do not receive LLM_MODEL. ` +
       `Create the file with openhands, then start the team again.`,
     );
   }
+}
+
+/** blackbox and openhands take no model option from OMC; a configured model is refused, never dropped. */
+function refuseModelOption(agentType: 'blackbox' | 'openhands', model: string | undefined): void {
+  if (!model) return;
+  throw new Error(
+    `CLI agent '${agentType}' takes no model option from OMC; its CLI picks the model from its own configuration. Remove the model.`,
+  );
 }
 
 export function resolveValidatedBinaryPath(agentType: CliAgentType): string {
@@ -707,6 +733,7 @@ export function getWorkerEnv(
         workerEnv[key] = value;
       }
     }
+    // The account session list is iterated on its own, as a literal list: the env inventory scanner reads literal lists only.
     if (env.OMC_ACCOUNT_POOL === 'anthropic') {
       for (const key of ACCOUNT_SESSION_ENV_ALLOWLIST) {
         const value = env[key];
@@ -715,6 +742,18 @@ export function getWorkerEnv(
         }
       }
     }
+    // A lead started by the provider launcher has its config directory in OMC_CLAUDE_CONFIG_DIR: CLAUDE_CONFIG_DIR is scrubbed from its
+    // subprocesses. The worker takes it from there, as src/utils/config-dir.ts does, but only when it is not the default ~/.claude: with the
+    // variable set to the default, the worker would read <dir>/.claude.json instead of ~/.claude.json (see mcp-registry.ts).
+    const leadConfigDir = env.OMC_CLAUDE_CONFIG_DIR;
+    if (workerEnv.CLAUDE_CONFIG_DIR === undefined && typeof leadConfigDir === 'string' && leadConfigDir.length > 0 && !isDefaultClaudeConfigDirPath(leadConfigDir)) {
+      workerEnv.CLAUDE_CONFIG_DIR = leadConfigDir;
+    }
+  }
+
+  if (agentType === 'openhands') {
+    const persistenceDir = openhandsPersistenceDir(env);
+    if (persistenceDir) workerEnv.OPENHANDS_PERSISTENCE_DIR = persistenceDir;
   }
 
   return workerEnv;
@@ -800,15 +839,15 @@ export function resolveDefaultWorkerModel(
   if (agentType === 'claude') return resolveClaudeWorkerModel(env);
   // A custom provider has no configured default model; its model comes from the role routing.
   if (!isBuiltinAgentType(agentType)) return undefined;
-  const providerConfigKeys: Record<Exclude<BuiltinAgentType, 'claude'>, keyof ExternalModelsDefaults> = {
+  // blackbox and openhands take no model option from OMC, so they have no default model key.
+  if (agentType === 'blackbox' || agentType === 'openhands') return undefined;
+  const providerConfigKeys: Record<Exclude<BuiltinAgentType, 'claude' | 'blackbox' | 'openhands'>, keyof ExternalModelsDefaults> = {
     codex: 'codexModel',
     gemini: 'geminiModel',
     antigravity: 'antigravityModel',
     grok: 'grokModel',
     cursor: 'cursorModel',
     opencode: 'opencodeModel',
-    blackbox: 'blackboxModel',
-    openhands: 'openhandsModel',
   };
   const configuredValue = defaults?.[providerConfigKeys[agentType]];
   const configured = typeof configuredValue === 'string' ? configuredValue.trim() : undefined;
@@ -830,7 +869,7 @@ export function resolveDefaultWorkerModel(
 export function normalizeExternalModelsDefaults(defaults?: ExternalModelsDefaults): ExternalModelsDefaults | undefined {
   if (!defaults || typeof defaults !== 'object') return undefined;
   const normalized: ExternalModelsDefaults = {};
-  for (const key of ['codexModel', 'geminiModel', 'grokModel', 'antigravityModel', 'cursorModel', 'opencodeModel', 'blackboxModel', 'openhandsModel'] as const) {
+  for (const key of ['codexModel', 'geminiModel', 'grokModel', 'antigravityModel', 'cursorModel', 'opencodeModel'] as const) {
     const value = defaults[key];
     if (typeof value === 'string' && value.trim()) normalized[key] = value.trim();
   }
@@ -849,7 +888,7 @@ export function resolveExternalModelsDefaults(
   for (const [provider, key] of [
     ['CODEX', 'codexModel'], ['GEMINI', 'geminiModel'], ['GROK', 'grokModel'],
     ['CURSOR', 'cursorModel'], ['ANTIGRAVITY', 'antigravityModel'],
-    ['OPENCODE', 'opencodeModel'], ['BLACKBOX', 'blackboxModel'], ['OPENHANDS', 'openhandsModel'],
+    ['OPENCODE', 'opencodeModel'],
   ] as const) {
     if (normalized[key]) continue;
     const value = [env[`OMC_EXTERNAL_MODELS_DEFAULT_${provider}_MODEL`], env[`OMC_${provider}_DEFAULT_MODEL`]]

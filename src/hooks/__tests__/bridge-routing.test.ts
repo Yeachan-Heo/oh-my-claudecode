@@ -1111,14 +1111,14 @@ $ ultrawork search the codebase`,
       }
     });
 
-    it.each(['/ask muse', '/oh-my-claudecode:ask muse'])('does not arm modes for keywords inside %s payloads', async (command) => {
+    it.each(['/ask muse', '/oh-my-claudecode:ask muse', '/ask copilot', '/ask opencode', '/ask blackbox', '/ask openhands'])('does not arm modes for keywords inside %s payloads', async (command) => {
       const tempDir = mkdtempSync(join(tmpdir(), 'bridge-routing-ask-muse-'));
       try {
         execFileSync('git', ['init'], { cwd: tempDir, stdio: 'pipe' });
         const sessionId = 'ask-muse-session';
         const result = await processHook('keyword-detector', {
           sessionId, directory: tempDir,
-          prompt: `${command} ralplan ralph ultrawork autopilot review`,
+          prompt: `${command} code review ralplan ralph ultrawork autopilot`,
         });
         expect(result.continue).toBe(true);
         expect(result.message).toBeUndefined();
@@ -1454,7 +1454,8 @@ $ ultrawork search the codebase`,
           missionStatePath,
           JSON.stringify({
             missions: [
-              { id: `ralph-${staleSessionId}`, source: 'session' },
+              { id: `session:${staleSessionId}:ralph`, source: 'session' },
+              { id: `session:worker-${staleSessionId}`, source: 'session' },
               { id: 'team-still-owned', source: 'team' },
             ],
           }),
@@ -1478,7 +1479,10 @@ $ ultrawork search the codebase`,
         const missionState = JSON.parse(readFileSync(missionStatePath, 'utf-8')) as {
           missions: Array<{ id: string; source: string }>;
         };
-        expect(missionState.missions).toEqual([{ id: 'team-still-owned', source: 'team' }]);
+        expect(missionState.missions).toEqual([
+          { id: `session:worker-${staleSessionId}`, source: 'session' },
+          { id: 'team-still-owned', source: 'team' },
+        ]);
         expect(existsSync(join(tempDir, '.omc', 'state', 'sessions', currentSessionId, 'session-started.json'))).toBe(true);
         expect(existsSync(legacyRalphStatePath)).toBe(true);
         expect(existsSync(otherLegacyAutopilotStatePath)).toBe(true);

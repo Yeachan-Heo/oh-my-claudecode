@@ -3,7 +3,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { PluginConfig } from '../../../shared/types.js';
-import { BUILTIN_AGENT_TYPES } from '../../../team/providers.js';
+import { BUILTIN_AGENT_TYPES, setCustomProviderNames } from '../../../team/providers.js';
 
 const mocks = vi.hoisted(() => ({ loadConfig: vi.fn(), probeTeamCli: vi.fn(), probeCli: vi.fn() }));
 
@@ -132,7 +132,28 @@ describe.skipIf(isWindows)('omc doctor providers', () => {
     await doctorProvidersCommand({ json: true });
     const report = JSON.parse(logs.join('\n')) as Report;
     const cliRows = report.providers.filter((p) => p.kind === 'cli').map((p) => p.provider).sort();
-    expect(cliRows).toEqual([...BUILTIN_AGENT_TYPES].sort());
+    expect(cliRows).toEqual([...BUILTIN_AGENT_TYPES, 'muse'].sort());
+  });
+
+  it('lists a custom team provider by its configured binary, and muse, as CLI rows', async () => {
+    mocks.loadConfig.mockReturnValue({ team: { roleRouting: {}, customProviders: { acme: { binary: 'acme-cli' } } } });
+    setCustomProviderNames(['acme']);
+    mocks.probeCli.mockImplementation((binary: string) =>
+      binary === 'acme-cli'
+        ? { found: true, path: '/opt/acme/acme-cli', version: 'acme 1.2.0' }
+        : { found: false, error: 'not installed in this test' },
+    );
+    try {
+      const code = await doctorProvidersCommand({ json: true });
+      const report = JSON.parse(logs.join('\n')) as Report;
+
+      expect(code).toBe(0);
+      expect(mocks.probeCli).toHaveBeenCalledWith('acme-cli');
+      expect(report.providers.find((p) => p.provider === 'acme')).toMatchObject({ kind: 'cli', status: 'ok' });
+      expect(report.providers.find((p) => p.provider === 'muse')).toMatchObject({ kind: 'cli', status: 'missing' });
+    } finally {
+      setCustomProviderNames([]);
+    }
   });
 
   it('rejects a version floor that is not x.y.z and a billing value other than included or paid', () => {

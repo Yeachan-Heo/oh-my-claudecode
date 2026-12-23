@@ -129,11 +129,11 @@ describe.skipIf(process.platform === 'win32')('model catalog', () => {
       expect(e.CLAUDE_CODE_AUTO_COMPACT_WINDOW).toBe('1000000');
     });
 
-    it('keeps the compaction window at least 100000 while the model window is smaller', () => {
+    it('a known default window is a hard window: the compaction window equals it, also below 100000', () => {
       const base = fixture('64k', { models: { sonnet: { id: 'fixture-64k' }, default: 'sonnet' }, cache: fixtureCache({ 'fixture-64k': { context: 64000 } }) });
       const e = sessionEnv(base);
       expect(e.CLAUDE_CODE_MAX_CONTEXT_TOKENS).toBe('64000');
-      expect(e.CLAUDE_CODE_AUTO_COMPACT_WINDOW).toBe('100000');
+      expect(e.CLAUDE_CODE_AUTO_COMPACT_WINDOW).toBe('64000');
     });
 
     it('lets an explicit profile contextWindow win over the catalog', () => {
@@ -181,7 +181,7 @@ describe.skipIf(process.platform === 'win32')('model catalog', () => {
       expect(e.CLAUDE_CODE_AUTO_COMPACT_WINDOW).toBe('200000');
     });
 
-    it('describes each tier with its own window and leaves the other tiers on their own model', () => {
+    it('describes each tier with its own window; both window variables take the smallest tier window', () => {
       const base = fixture('tiers', {
         models: { sonnet: { id: 'glm-5' }, haiku: { id: 'fixture-small', contextWindow: 128000 }, default: 'sonnet' },
         cache: fixtureCache({ 'glm-5': { context: 1000000 } }),
@@ -189,7 +189,8 @@ describe.skipIf(process.platform === 'win32')('model catalog', () => {
       const e = sessionEnv(base);
       expect(e.ANTHROPIC_DEFAULT_SONNET_MODEL_DESCRIPTION).toContain('context 1000000 tokens');
       expect(e.ANTHROPIC_DEFAULT_HAIKU_MODEL_DESCRIPTION).toContain('context 128000 tokens');
-      expect(e.CLAUDE_CODE_MAX_CONTEXT_TOKENS).toBe('1000000');
+      expect(e.CLAUDE_CODE_MAX_CONTEXT_TOKENS).toBe('128000');
+      expect(e.CLAUDE_CODE_AUTO_COMPACT_WINDOW).toBe('128000');
     });
 
     it('ignores a cache whose projection version is older or whose stamp is not a valid time', () => {
@@ -289,6 +290,15 @@ describe.skipIf(process.platform === 'win32')('model catalog', () => {
       expect(JSON.parse(readFileSync(catalog.cacheFile(dir), 'utf8')).fetchedAt).toBe(new Date(T0 + 25 * HOUR).toISOString());
     });
 
+    it('a failed refresh is not retried within 24 h: a later start with both switches on starts nothing', async () => {
+      const dir = join(tmp.dir, 'throttle');
+      mkdirSync(dir, { recursive: true });
+      const now = Date.now();
+      expect(await catalog.refreshCatalog({ stateDir: dir, fetchImpl: fakeFetch(ok({})).fetchImpl, now })).toMatchObject({ status: 'failed' });
+      expect(JSON.parse(readFileSync(catalog.attemptFile(dir), 'utf8')).attemptedAt).toBe(new Date(now).toISOString());
+      expect(catalog.startCatalogRefresh({ OMC_PROVIDER_MODEL_CATALOG: '1', OMC_PROVIDER_MODEL_CATALOG_REFRESH: '1' }, dir)).toBe(false);
+    });
+
     it('a silent upstream ends at the timeout with status failed and leaves the cache as it was', async () => {
       const dir = join(tmp.dir, 'silent');
       mkdirSync(join(dir, 'catalog'), { recursive: true });
@@ -307,8 +317,11 @@ describe.skipIf(process.platform === 'win32')('model catalog', () => {
       mkdirSync(join(dir, 'catalog'), { recursive: true });
       writeFileSync(catalog.cacheFile(dir), JSON.stringify(fixtureCache({ 'fixture-big': { context: 1000000 } }, new Date(T0).toISOString())));
       const before = readFileSync(catalog.cacheFile(dir), 'utf8');
+      // Each refused download comes 25 h after the previous attempt, so the interval after a failure never holds it back.
+      let at = T0 + 30 * HOUR;
       const refuse = async (responder) => {
-        const result = await catalog.refreshCatalog({ stateDir: dir, fetchImpl: fakeFetch(responder).fetchImpl, now: T0 + 30 * HOUR });
+        at += 25 * HOUR;
+        const result = await catalog.refreshCatalog({ stateDir: dir, fetchImpl: fakeFetch(responder).fetchImpl, now: at });
         expect(result.status).toBe('failed');
         expect(readFileSync(catalog.cacheFile(dir), 'utf8')).toBe(before);
         return result.reason;
@@ -326,6 +339,56 @@ describe.skipIf(process.platform === 'win32')('model catalog', () => {
       expect(await refuse(() => Promise.resolve(new Response(null, { status: 200 })))).toMatch(/without a body/);
       // A complete payload with no usable model.
       expect(await refuse(ok({}))).toMatch(/no usable models/);
+    });
+
+    it('a conflicting key has no entry after a refresh, even when the bundled snapshot has one', async () => {
+      const dir = join(tmp.dir, 'conflict-refresh');
+      mkdirSync(dir, { recursive: true });
+      const known = Object.keys(catalog.readBundledSnapshot().models)[0];
+      expect(known).toBeDefined();
+      const payload = {
+        zai: { models: withIds({ 'glm-5': model(1000000, 131072), [known]: model(128000, 8192) }) },
+        alibaba: { models: withIds({ [known]: model(256000, 8192) }) },
+      };
+      expect(await catalog.refreshCatalog({ stateDir: dir, fetchImpl: fakeFetch(ok(payload)).fetchImpl, now: T0 })).toMatchObject({ status: 'updated', models: 1 });
+      const cache = JSON.parse(readFileSync(catalog.cacheFile(dir), 'utf8'));
+      expect(cache.models).not.toHaveProperty(known);
+      expect(cache.models['glm-5']).toEqual({ context: 1000000, output: 131072 });
+    });
+
+    it('a failed attempt starts the 24 h interval as well, also when no cache exists', async () => {
+      const dir = join(tmp.dir, 'failed-attempt');
+      mkdirSync(dir, { recursive: true });
+      const broken = fakeFetch(() => Promise.resolve(new Response('{"zai":', { status: 200 })));
+      expect(await catalog.refreshCatalog({ stateDir: dir, fetchImpl: broken.fetchImpl, now: T0 })).toMatchObject({ status: 'failed' });
+      expect(broken.calls).toHaveLength(1);
+      expect(existsSync(catalog.cacheFile(dir))).toBe(false);
+
+      const next = fakeFetch(ok(UPSTREAM));
+      expect(await catalog.refreshCatalog({ stateDir: dir, fetchImpl: next.fetchImpl, now: T0 + 23 * HOUR })).toMatchObject({ status: 'fresh' });
+      expect(next.calls).toHaveLength(0);
+      expect(await catalog.refreshCatalog({ stateDir: dir, fetchImpl: next.fetchImpl, now: T0 + 25 * HOUR })).toMatchObject({ status: 'updated' });
+      expect(next.calls).toHaveLength(1);
+    });
+
+    it('a stamp of a failed attempt that is ahead of the clock does not block the refresh', async () => {
+      const dir = join(tmp.dir, 'future-attempt');
+      mkdirSync(join(dir, 'catalog'), { recursive: true });
+      writeFileSync(catalog.attemptFile(dir), JSON.stringify({ attemptedAt: new Date(T0 + 100 * HOUR).toISOString() }));
+      const after = fakeFetch(ok(UPSTREAM));
+      expect(await catalog.refreshCatalog({ stateDir: dir, fetchImpl: after.fetchImpl, now: T0 })).toMatchObject({ status: 'updated' });
+      expect(after.calls).toHaveLength(1);
+    });
+
+    it('takes the registry address from OMC_PROVIDER_MODEL_CATALOG_URL only for a loopback http or https URL', () => {
+      expect(catalog.refreshUrl({})).toBe(catalog.MODELS_DEV_URL);
+      expect(catalog.refreshUrl({ OMC_PROVIDER_MODEL_CATALOG_URL: '  ' })).toBe(catalog.MODELS_DEV_URL);
+      for (const loopback of ['http://127.0.0.1:9/api.json', 'http://localhost:9/api.json', 'https://[::1]:9/api.json']) {
+        expect(catalog.refreshUrl({ OMC_PROVIDER_MODEL_CATALOG_URL: loopback })).toBe(loopback);
+      }
+      for (const foreign of ['https://example.com/api.json', 'http://127.0.0.1.example.com/api.json', 'ftp://127.0.0.1/api.json', 'not a url']) {
+        expect(catalog.refreshUrl({ OMC_PROVIDER_MODEL_CATALOG_URL: foreign })).toBe(catalog.MODELS_DEV_URL);
+      }
     });
 
     it('starts nothing unless both the catalog and its refresh switch are on', () => {

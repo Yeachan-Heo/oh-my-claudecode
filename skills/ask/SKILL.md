@@ -62,9 +62,9 @@ openhands --version
   binary per the [official Antigravity instructions](https://antigravity.google) (inspect
   any installer before running it). Verify: `agy --version`
   > **Platform note:** `omc ask antigravity` is supported on macOS, Linux, and Windows.
-- **opencode** uses its own model configuration (`opencode run` for one-shot answers).
+- **opencode** uses its own model configuration (`opencode run` for one-shot answers). On Windows omc starts it without a shell, and the prompt never goes through cmd.exe. It uses an `opencode.exe` on PATH, or, for an npm install (`npm install -g opencode-ai`), the native `opencode.exe` of the `opencode-windows-<arch>` package beside the `opencode.cmd` shim. With neither it refuses to start and says what to install.
 - **blackbox** is installed with `npm install -g @blackbox_ai/blackbox-cli` and configured with `blackbox configure`. It runs under a terminal wrapper, so `omc ask blackbox` works on Linux and macOS only.
-- **openhands** is installed with `uv tool install openhands --python 3.12`. It needs `LLM_MODEL` with `LLM_API_KEY` (optionally `LLM_BASE_URL`), or a `~/.openhands/settings.json`; without either it refuses to start.
+- **openhands** is installed with `uv tool install openhands --python 3.12`. It needs `LLM_MODEL` with `LLM_API_KEY` (optionally `LLM_BASE_URL`), or an `agent_settings.json` in `~/.openhands` (or in `$OPENHANDS_PERSISTENCE_DIR` when that is set); without either it refuses to start.
 - **Gemini CLI** remains supported for enterprise/API-key use cases.
 - **Muse and Grok** require versions supporting `--prompt-file`. The wrapper uses private temporary files for prompts, including role files with YAML frontmatter. Muse runs with approvals disabled and preserves its configured sandbox behavior.
 

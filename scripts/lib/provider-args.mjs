@@ -4,6 +4,8 @@
 // Hermes agent docs (MIT): hermes-agent/apps/docs/content/en/user-guide/skills/optional/autonomous-ai-agents/
 // autonomous-ai-agents-{opencode,blackbox,openhands}.md.
 
+import { join } from 'node:path';
+
 export const PROVIDER_BINARIES = {
   claude: 'claude',
   codex: 'codex',
@@ -44,10 +46,10 @@ export function resolveCopilotModel(env = process.env) {
  * - cursor: `cursor-agent --print --force --trust --sandbox disabled <prompt>`
  * - muse: `muse exec --prompt-file <file> --approval-mode never --user-input-auto-resolve`
  *   (headless; preserves Muse's configured sandbox behavior)
- * - copilot: `copilot -p <prompt> --no-ask-user`, plus `--model <model>` when a model is set
- *   (GitHub Copilot CLI programmatic mode; no read-only mode)
+ * - copilot: `copilot -p <prompt> --no-ask-user`, or `copilot --no-ask-user` with the prompt on stdin, plus `--model <model>`
+ *   when a model is set (GitHub Copilot CLI programmatic mode; no read-only mode)
  * - opencode: `opencode run <prompt>`; a prompt that starts with `-` follows a `--` end-of-options marker
- * - blackbox: `blackbox --yolo --prompt <prompt>` (run under a terminal, see run-provider-advisor.js)
+ * - blackbox: `blackbox --yolo --prompt=<prompt>` (run under a terminal, see run-provider-advisor.js)
  * - openhands: `openhands --headless --json --exit-without-confirmation [--override-with-envs] -t <prompt>`;
  *   `--override-with-envs` only when the caller sets `overrideWithEnvs` (LLM_MODEL is set)
  */
@@ -79,8 +81,9 @@ export function buildProviderArgs(provider, prompt, { pipePromptViaStdin = false
     return ['exec', '--prompt-file', promptFile, '--approval-mode', 'never', '--user-input-auto-resolve'];
   }
   if (provider === 'copilot') {
-    // Copilot CLI programmatic mode. --no-ask-user stops it from waiting for input.
-    const args = ['-p', prompt, '--no-ask-user'];
+    // Copilot CLI programmatic mode. --no-ask-user stops it from waiting for input. With pipePromptViaStdin the prompt arrives on
+    // stdin (the documented `echo "..." | copilot`), so the prompt text never reaches argv.
+    const args = pipePromptViaStdin ? ['--no-ask-user'] : ['-p', prompt, '--no-ask-user'];
     return model ? [...args, '--model', model] : args;
   }
   if (provider === 'opencode') {
@@ -88,7 +91,8 @@ export function buildProviderArgs(provider, prompt, { pipePromptViaStdin = false
     return prompt.startsWith('-') ? ['run', '--', prompt] : ['run', prompt];
   }
   if (provider === 'blackbox') {
-    return ['--yolo', '--prompt', prompt];
+    // One argument: a separate `--prompt` value that starts with `-` (a role's `---`) is read as an option.
+    return ['--yolo', `--prompt=${prompt}`];
   }
   if (provider === 'openhands') {
     const envArgs = overrideWithEnvs ? ['--override-with-envs'] : [];
@@ -138,6 +142,12 @@ export function shouldPipePromptViaStdin(provider, prompt) {
     return prompt.includes('\n') || prompt.length > 500 || /^\s*-/.test(prompt);
   }
 
+  // copilot on Windows: the prompt goes on stdin, as the Copilot CLI documents (`echo "..." | copilot`). Through cmd.exe the prompt
+  // text would be split at spaces, and its & | < > " characters and newlines would be interpreted.
+  if (provider === 'copilot') {
+    return SHOULD_USE_WINDOWS_SHELL;
+  }
+
   // grok and muse (prompt file), cursor-agent (interactive stdin), and any other
   // provider never pipe the prompt.
   return false;
@@ -165,23 +175,74 @@ export function buildProviderEnv(provider, env = process.env) {
 }
 
 /**
- * The answer of an `openhands --json` run: the message of the last FinishAction event. Only lines that
- * start with `{` are parsed, so the banner and the farewell line are skipped. Undefined when there is none.
+/**
+ * The openhands settings file that `openhands` reads when LLM_MODEL is unset: agent_settings.json in
+ * OPENHANDS_PERSISTENCE_DIR when that is set, otherwise in ~/.openhands.
+ */
+export function openhandsSettingsPath(env, home) {
+  const persistenceDir = env.OPENHANDS_PERSISTENCE_DIR?.trim();
+  return join(persistenceDir || join(home, '.openhands'), 'agent_settings.json');
+}
+
+/**
+ * The answer of an `openhands --json` run: the message of the last FinishAction event. An event is a JSON object
+ * on one line or on several (indented); banner and header text between events is skipped. Undefined when there is none.
  */
 export function extractOpenhandsAnswer(stdout) {
   let answer;
-  for (const line of String(stdout ?? '').split('\n')) {
-    const trimmed = line.trim();
-    if (!trimmed.startsWith('{')) continue;
-    let event;
-    try {
-      event = JSON.parse(trimmed);
-    } catch {
-      continue;
-    }
+  for (const event of openhandsEvents(String(stdout ?? ''))) {
     if (event?.action?.kind === 'FinishAction' && typeof event.action.message === 'string') {
       answer = event.action.message;
     }
   }
   return answer;
+}
+
+// Top-level JSON objects of the stream. An object opens at a `{` that is the first text on its line and lies outside
+// another object. Quotes outside an object are not tracked, so banner text cannot open or close a string.
+function* openhandsEvents(text) {
+  let depth = 0;
+  let start = 0;
+  let inString = false;
+  let escaped = false;
+  let lineHasText = false;
+  for (let i = 0; i < text.length; i += 1) {
+    const ch = text[i];
+    if (inString) {
+      if (escaped) escaped = false;
+      else if (ch === '\\') escaped = true;
+      else if (ch === '"') inString = false;
+      continue;
+    }
+    if (ch === '\n') {
+      lineHasText = false;
+      continue;
+    }
+    if (ch === ' ' || ch === '\t' || ch === '\r') continue;
+    const firstOnLine = !lineHasText;
+    lineHasText = true;
+    if (depth === 0) {
+      if (ch === '{' && firstOnLine) {
+        depth = 1;
+        start = i;
+      }
+      continue;
+    }
+    if (ch === '"') {
+      inString = true;
+    } else if (ch === '{') {
+      depth += 1;
+    } else if (ch === '}') {
+      depth -= 1;
+      if (depth === 0) {
+        let event;
+        try {
+          event = JSON.parse(text.slice(start, i + 1));
+        } catch {
+          event = undefined;
+        }
+        if (event !== undefined) yield event;
+      }
+    }
+  }
 }

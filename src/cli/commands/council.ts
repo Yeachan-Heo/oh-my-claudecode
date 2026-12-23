@@ -6,7 +6,7 @@
  *   omc council wait --run-dir <dir> [--timeout <sec>]     block until summary.json exists (exit 2 on timeout)
  *   omc council status --run-dir <dir>                     print running|done and the round status
  *
- * Seats run read-only and never see the run's environment beyond the provider's own. readCouncilSettings is the only
+ * Seats run read-only. Each provider CLI gets the run's environment minus the Claude session markers (see buildProviderEnv). readCouncilSettings is the only
  * place that reads the OMC_COUNCIL_* variables; the worker receives the resolved values in request.json.
  */
 import { spawn, spawnSync } from 'child_process';
@@ -21,6 +21,10 @@ import { DEPTHS, GOALS, planPanel, type PanelPlan } from '../../../scripts/lib/c
 
 const COUNCIL_PROVIDERS = ['codex', 'gemini', 'claude'];
 const SUMMARY_FILE = 'summary.json';
+const REQUEST_FILE = 'request.json';
+const WORKER_PID_FILE = 'worker.pid';
+// A round needs two seats: quorum is two valid seats (QUORUM_MIN in runner.mjs).
+const MIN_SEATS = 2;
 const ARTIFACT_PATH_PATTERN = /(^|\s)(~\/|\.{1,2}\/|\/)\S+/;
 
 export interface CouncilFlags {
@@ -217,6 +221,9 @@ export function startCouncilRun(options: CouncilStartOptions): CouncilStartResul
   }
   // The seats a panel runs are the planned providers; a council run uses the roster.
   const seatRoster = plan ? plan.seats.map((seat) => seat.provider) : roster;
+  if (seatRoster.length < MIN_SEATS) {
+    return fail(2, `[council] a round needs at least ${MIN_SEATS} seats; the roster has ${seatRoster.length}. Set OMC_COUNCIL_ROSTER to two or more providers.`);
+  }
   if (seatRoster.some((provider) => provider !== 'claude') && isExternalLLMDisabled()) {
     return fail(
       1,
@@ -295,6 +302,7 @@ export function startCouncilRun(options: CouncilStartOptions): CouncilStartResul
   child.on('error', (error) => {
     writeFileSync(join(runDir, SUMMARY_FILE), `${JSON.stringify({ status: 'error', error: error.message }, null, 2)}\n`);
   });
+  if (child.pid !== undefined) writeFileSync(join(runDir, WORKER_PID_FILE), `${child.pid}\n`);
   child.unref();
 
   return { exitCode: 0, message: message || `[council] started ${runId}`, runId, runDir };
@@ -308,10 +316,11 @@ export interface CouncilWaitResult {
 // Polls for summary.json. Exit 0 when it exists, 2 when the timeout passes first (the round may still be running).
 export async function waitCouncilRun(options: { runDir: string; timeoutSec?: number; pollMs?: number }): Promise<CouncilWaitResult> {
   const { runDir, timeoutSec = 570, pollMs = 2000 } = options;
-  const summaryPath = join(runDir, SUMMARY_FILE);
   const deadline = Date.now() + timeoutSec * 1000;
   for (;;) {
-    if (existsSync(summaryPath)) return { exitCode: 0, message: summaryPath };
+    const state = councilRunStatus(runDir);
+    if (state.state === 'done') return { exitCode: 0, message: join(runDir, SUMMARY_FILE) };
+    if (state.state === 'error') return { exitCode: 1, message: `[council] ${state.message}` };
     if (Date.now() >= deadline) {
       return { exitCode: 2, message: `[council] timed out after ${timeoutSec}s; the round may still be running` };
     }
@@ -319,13 +328,44 @@ export async function waitCouncilRun(options: { runDir: string; timeoutSec?: num
   }
 }
 
-export type CouncilRunState = { state: 'running' } | { state: 'done'; status: string };
+export type CouncilRunState =
+  | { state: 'running' }
+  | { state: 'done'; status: string }
+  | { state: 'error'; message: string };
 
+function workerAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    // EPERM: the process exists but belongs to another user.
+    return (error as NodeJS.ErrnoException).code === 'EPERM';
+  }
+}
+
+// Done when summary.json exists. An error when request.json is missing, or when the worker started for the round has
+// exited without writing summary.json. Otherwise the round is running.
 export function councilRunStatus(runDir: string): CouncilRunState {
   const summaryPath = join(runDir, SUMMARY_FILE);
-  if (!existsSync(summaryPath)) return { state: 'running' };
-  const summary = JSON.parse(readFileSync(summaryPath, 'utf8')) as { status?: string };
-  return { state: 'done', status: summary.status ?? 'unknown' };
+  const doneState = (): CouncilRunState | null => {
+    if (!existsSync(summaryPath)) return null;
+    const summary = JSON.parse(readFileSync(summaryPath, 'utf8')) as { status?: string };
+    return { state: 'done', status: summary.status ?? 'unknown' };
+  };
+  if (!existsSync(join(runDir, REQUEST_FILE))) {
+    return { state: 'error', message: `no council run in ${runDir}: ${REQUEST_FILE} not found` };
+  }
+  const finished = doneState();
+  if (finished) return finished;
+  const pidPath = join(runDir, WORKER_PID_FILE);
+  if (existsSync(pidPath)) {
+    const pid = Number(readFileSync(pidPath, 'utf8'));
+    if (!workerAlive(pid)) {
+      // The worker writes summary.json before it exits: look once more before reporting it dead.
+      return doneState() ?? { state: 'error', message: `worker ${pid} exited without writing ${SUMMARY_FILE}` };
+    }
+  }
+  return { state: 'running' };
 }
 
 // Non-numeric input becomes NaN so that the validation in resolveMode reports it.
@@ -425,7 +465,12 @@ export function councilCommand(): Command {
     .description('Print whether a council round is running or done')
     .requiredOption('--run-dir <dir>', 'run directory printed by omc council run')
     .action((options: { runDir: string }) => {
-      console.log(JSON.stringify(councilRunStatus(options.runDir)));
+      const state = councilRunStatus(options.runDir);
+      if (state.state === 'error') {
+        printResult({ exitCode: 1, message: `[council] ${state.message}` });
+        return;
+      }
+      console.log(JSON.stringify(state));
     });
 
   return council;

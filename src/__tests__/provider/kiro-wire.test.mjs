@@ -104,7 +104,26 @@ describe('kiro request transform', () => {
       ],
     };
     const current = kiro.prepareRequest(body, ids).conversationState.currentMessage.userInputMessage;
-    expect(current.userInputMessageContext.toolResults).toEqual([{ content: [{ text: '[image omitted]' }], status: 'success', toolUseId: 'kiro-tool-2' }]);
+    expect(current.userInputMessageContext.toolResults).toEqual([{ content: [{ text: '[image]' }], status: 'success', toolUseId: 'kiro-tool-2' }]);
+    expect(current.images).toEqual([{ format: 'png', source: { bytes: 'AA==' } }]);
+  });
+
+  it('an image of an unsupported type or source inside a tool result is left out, its placeholder stays, and the request is not refused', () => {
+    const ids = new wire.ToolIds();
+    const body = {
+      model: 'auto',
+      messages: [
+        { role: 'user', content: 'Take a screenshot' },
+        { role: 'assistant', content: [{ type: 'tool_use', id: ids.toClient('kiro-tool-3'), name: 'Shot', input: {} }] },
+        { role: 'user', content: [{ type: 'tool_result', tool_use_id: ids.toClient('kiro-tool-3'), content: [
+          { type: 'image', source: { type: 'url', url: 'https://example.invalid/shot.png' } },
+          { type: 'image', source: { type: 'base64', media_type: 'image/bmp', data: 'AA==' } },
+        ] }] },
+      ],
+    };
+    const current = kiro.prepareRequest(body, ids).conversationState.currentMessage.userInputMessage;
+    expect(current.userInputMessageContext.toolResults).toEqual([{ content: [{ text: '[image]\n[image]' }], status: 'success', toolUseId: 'kiro-tool-3' }]);
+    expect(current.images).toBeUndefined();
   });
 });
 
@@ -118,13 +137,24 @@ describe('kiro event stream', () => {
     event('contextUsageEvent', { contextUsagePercentage: 3 }),
   ]);
 
-  it('translates split frames into Anthropic events in order', () => {
-    const ids = new wire.ToolIds();
+  // Runs the whole stream through a translator in 7-byte pieces and returns the Anthropic events it produced.
+  const run = (ids) => {
     const translator = new kiro.KiroStream(MODEL, ids);
     let text = translator.start();
     for (const piece of slices(stream, 7)) text += translator.push(piece);
     text += translator.end('');
-    const events = new wire.SseParser().push(text).map((data) => JSON.parse(data));
+    return new wire.SseParser().push(text).map((data) => JSON.parse(data));
+  };
+
+  it('translates split frames into Anthropic events in order', () => {
+    const ids = new wire.ToolIds();
+    const minted = [];
+    const mintClientId = ids.toClient.bind(ids);
+    ids.toClient = (providerId) => {
+      minted.push(providerId);
+      return mintClientId(providerId);
+    };
+    const events = run(ids);
     const types = events.map((e) => e.type);
     expect(types).toEqual([
       'message_start',
@@ -135,9 +165,29 @@ describe('kiro event stream', () => {
     expect(events[1].content_block).toEqual({ type: 'text', text: '' });
     expect(events[2].delta.text).toBe('Hel');
     expect(events[5].content_block.type).toBe('tool_use');
-    expect(events[5].content_block.id).toBe(ids.toClient('tu_1'));
+    // The client id is shaped toolu_... and maps back to the provider id; the call's two frames mint it once.
+    const toolId = events[5].content_block.id;
+    expect(toolId).toMatch(/^toolu_[0-9a-f]{24}$/);
+    expect(ids.toProvider(toolId)).toBe('tu_1');
+    expect(minted).toEqual(['tu_1']);
     expect(events[9].delta.stop_reason).toBe('tool_use');
     expect(events[9].usage).toEqual({ input_tokens: 10, output_tokens: 4 });
+  });
+
+  it('routes a tool result back to the provider id of the streamed call', () => {
+    const ids = new wire.ToolIds();
+    const toolId = run(ids)[5].content_block.id;
+    const body = {
+      model: 'auto',
+      messages: [
+        { role: 'user', content: 'Read a' },
+        { role: 'assistant', content: [{ type: 'tool_use', id: toolId, name: 'Read', input: { file_path: 'a' } }] },
+        { role: 'user', content: [{ type: 'tool_result', tool_use_id: toolId, content: 'contents' }] },
+      ],
+    };
+    const state = kiro.prepareRequest(body, ids).conversationState;
+    expect(state.history[1].assistantResponseMessage.toolUses[0].toolUseId).toBe('tu_1');
+    expect(state.currentMessage.userInputMessage.userInputMessageContext.toolResults[0].toolUseId).toBe('tu_1');
   });
 
   it('aggregates a complete answer into one Anthropic message', () => {

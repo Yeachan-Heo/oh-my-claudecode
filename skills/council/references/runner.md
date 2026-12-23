@@ -30,6 +30,10 @@ A concurrency limit must be a whole number of at least 1; any other value falls 
 
 The verdict reading of a debate or panel summary is in `references/verdicts.md`.
 
+## Evidence
+
+Every seat and the chair receive the attached context files and the working-tree diff against `OMC_COUNCIL_DIFF_BASE` as untrusted data. Secrets in the diff are masked before it is sent. The rules follow the file of each hunk, read from its `diff --git` line: a source code file (by extension, a closed list: ts, tsx, js, jsx, mjs, cjs, mts, cts, py, go, rs, java, kt, rb, php, c, h, cc, cpp, hpp, cs, swift, scala) gets the full rules on a quoted value of 8 or more characters with a letter and a digit, the high-confidence rules on a line that holds a digit or a URL credential, and no change on any other line. Every other file, configuration included (env, yml, json, ini, toml, properties, sh, md, no extension or an unknown name), gets the full rules on every line. A hunk with no `diff --git` line counts as configuration. Known limit: an unquoted secret in a source code file, such as `aws_secret_access_key = wJalr7XUtnFEMI`, is sent unmasked. A diff longer than 256 KiB is cut and the cut is marked in the text; quotes from the cut part are not in the evidence. A diff longer than 16 MiB is not shown, and the text says so.
+
 ## Phases
 
 1. **advice**: every seat answers the task alone.
@@ -39,7 +43,7 @@ The verdict reading of a debate or panel summary is in `references/verdicts.md`.
 
 A failed dispatch never stops the round. The round continues with the seats that answered.
 
-Each dispatch has a 10 minute limit; the process is killed after it.
+Each dispatch has a 10 minute limit. At the limit the seat's process tree is killed, and the dispatch counts as failed even when a child it started keeps stdout open.
 
 ## Run directory
 
@@ -71,8 +75,8 @@ Token counts are not reported: provider CLIs in this path do not return them.
 
 Each seat's final answer is checked, once per round.
 
-- Code quotes are inline code spans with call, block, assignment or statement shape (`(`, `)`, `{`, `}`, `=`, `;`). Other spans are ignored.
-- A quote found in an attached context file or in the diff is verified.
+- Code quotes are inline code spans of 4 to 200 characters with call, block, assignment or statement shape (`(`, `)`, `{`, `}`, `=`, `;`). Other spans and longer spans are ignored. Spans are paired from the left, so prose between two spans is never a quote.
+- A quote found in an attached context file or the diff is verified. A quote found only in the task is neither verified nor failed, and it does not ground an APPROVE.
 - A quote found only in a documentation file (`.md`, `.mdx`, `.markdown`, `.txt`, `.rst`) is neither verified nor failed, and it does not ground an APPROVE.
 - A quote found in no source is a fabricated quote.
 
@@ -87,6 +91,6 @@ Quote matching compares text after collapsing whitespace. It shows that the quot
 
 ## Exit codes
 
-- `omc council run`: 0 started (or a warning was printed), 1 off or blocked by `disableExternalLLM`, 2 bad roster, missing context file, or artifact path with `OMC_COUNCIL_REQUIRE_CONTEXT=1`.
-- `omc council wait`: 0 summary written, 2 timeout (the round may still run).
-- `omc council status`: always 0; prints `{"state":"running"}` or `{"state":"done","status":...}`.
+- `omc council run`: 0 started (or a warning was printed), 1 off or blocked by `disableExternalLLM`, 2 bad roster (fewer than two seats), missing context file, or artifact path with `OMC_COUNCIL_REQUIRE_CONTEXT=1`.
+- `omc council wait`: 0 summary written, 1 no run in `--run-dir` (no `request.json`) or the worker exited without a summary, 2 timeout (the round may still run).
+- `omc council status`: 0 with `{"state":"running"}` or `{"state":"done","status":...}`; 1 with a message for a missing run or a dead worker. The worker's PID is kept in `worker.pid` in the run directory.
