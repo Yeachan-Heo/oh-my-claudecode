@@ -1,9 +1,10 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import { createServer, type IncomingMessage, type Server } from "http";
 import type { AddressInfo } from "net";
-import { chmodSync, existsSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "fs";
+import { chmodSync, existsSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "fs";
 import { tmpdir } from "os";
 import { join } from "path";
+import { createHash } from "crypto";
 import { parseXReplyConfig, pollXMentions, type XPollOptions } from "../x-poll.js";
 
 interface FakeTweet {
@@ -63,6 +64,12 @@ let known: Map<string, FakeTweet>;
 let posts: Array<{ text: string; reply: { in_reply_to_tweet_id: string } }>;
 let requests: number;
 let failReads: boolean;
+// Every request in order: method, path without the query, the Authorization header and the body.
+let calls: Array<{ method: string; path: string; authorization?: string; body: string }>;
+// When set, the API answers 401 to any other bearer token. The token endpoint issues access-N and refresh-N, N counting renewals.
+let accepted: string | undefined;
+let tokenFail: boolean;
+let tokenCount: number;
 let dir: string;
 
 function readBody(request: IncomingMessage): Promise<string> {
@@ -92,9 +99,32 @@ beforeEach(async () => {
   posts = [];
   requests = 0;
   failReads = false;
+  calls = [];
+  accepted = undefined;
+  tokenFail = false;
+  tokenCount = 0;
   server = createServer(async (request, response) => {
     requests++;
     const body = await readBody(request);
+    const path = request.url ?? "";
+    calls.push({ method: request.method ?? "", path, authorization: request.headers.authorization, body });
+    if (path === "/2/oauth2/token") {
+      if (tokenFail) {
+        response.statusCode = 400;
+        response.end('{"error":"invalid_request"}');
+        return;
+      }
+      tokenCount++;
+      response.end(
+        JSON.stringify({ access_token: `access-${tokenCount}`, refresh_token: `refresh-${tokenCount}`, expires_in: 7200, token_type: "bearer" }),
+      );
+      return;
+    }
+    if (accepted !== undefined && request.headers.authorization !== `Bearer ${accepted}`) {
+      response.statusCode = 401;
+      response.end("{}");
+      return;
+    }
     if (request.method === "GET" && request.url?.startsWith("/2/users/777/mentions")) {
       if (failReads) {
         response.statusCode = 500;
@@ -367,6 +397,22 @@ describe("X adapter config", () => {
     });
   });
 
+  it("reads the refresh token with its client id, and the client secret when given", () => {
+    expect(parseXReplyConfig({ ...enabled, refreshToken: "refresh-token-value", clientId: "client-1" })).toMatchObject({
+      refresh: { refreshToken: "refresh-token-value", clientId: "client-1" },
+    });
+    expect(
+      parseXReplyConfig({ ...enabled, refreshToken: "refresh-token-value", clientId: "client-1", clientSecret: "secret-value" }),
+    ).toMatchObject({ refresh: { refreshToken: "refresh-token-value", clientId: "client-1", clientSecret: "secret-value" } });
+  });
+
+  it("rejects a refresh token without a client id, and a client id without a refresh token", () => {
+    expect(() => parseXReplyConfig({ ...enabled, refreshToken: "refresh-token-value" })).toThrow(
+      "clientId must be a non-empty string when refreshToken is set",
+    );
+    expect(() => parseXReplyConfig({ ...enabled, clientId: "client-1" })).toThrow("need notifications.reply.x.refreshToken");
+  });
+
   it("rejects an enabled adapter without allowFrom, so no author is trusted by default", () => {
     expect(() => parseXReplyConfig({ ...enabled, allowFrom: [] })).toThrow("x adapter needs allowFrom");
   });
@@ -519,5 +565,124 @@ describe("X mention adapter polling", () => {
 
     expect(requests).toBe(1);
     expect(JSON.parse(readFileSync(stateFile, "utf-8"))).toMatchObject({ baselined: true, sinceId: "250" });
+  });
+});
+
+describe("X mention adapter token renewal", () => {
+  const REFRESH = { refreshToken: "config-refresh", clientId: "client-1" };
+
+  function startState(file: string, oauth?: { accessToken: string; refreshToken: string; configHash: string }): string {
+    writeFileSync(join(dir, file), JSON.stringify({ baselined: true, sinceId: "1", ...(oauth === undefined ? {} : { oauth }) }));
+    return join(dir, file);
+  }
+
+  function hashOf(token: string): string {
+    return createHash("sha256").update(token).digest("hex");
+  }
+
+  /** The requests of the poll as `METHOD path authorization`; the token request's body is in `calls`. */
+  function trail(): string[] {
+    return calls.map((call) => `${call.method} ${call.path.split("?")[0]} ${call.authorization ?? "-"}`);
+  }
+
+  it("renews the token after a 401, repeats the request once, and answers with the renewed token", async () => {
+    accepted = "access-1";
+    mentions = [mention("900", "111", "@bot hi")];
+    const stateFile = startState("renew-state.json");
+    const log = vi.fn();
+    await pollXMentions(options({ accessToken: "old-access", refresh: REFRESH, stateFile, log }));
+
+    expect(trail()).toEqual([
+      "GET /2/users/777/mentions Bearer old-access",
+      "POST /2/oauth2/token -",
+      "GET /2/users/777/mentions Bearer access-1",
+      "POST /2/tweets Bearer access-1",
+    ]);
+    expect(calls[1].body).toBe("grant_type=refresh_token&refresh_token=config-refresh&client_id=client-1");
+    expect(posts).toEqual([{ text: "stub answer", reply: { in_reply_to_tweet_id: "900" } }]);
+    expect(log).not.toHaveBeenCalled();
+    expect(JSON.parse(readFileSync(stateFile, "utf-8")).oauth).toEqual({
+      accessToken: "access-1",
+      refreshToken: "refresh-1",
+      configHash: hashOf("config-refresh"),
+    });
+    expect(statSync(stateFile).mode & 0o777).toBe(0o600);
+  });
+
+  it("keeps the renewed pair in the state file: the next poll starts from it and renews with the rotated refresh token", async () => {
+    accepted = "access-1";
+    mentions = [mention("900", "111", "@bot hi")];
+    const stateFile = startState("rotate-state.json");
+    await pollXMentions(options({ accessToken: "old-access", refresh: REFRESH, stateFile }));
+
+    calls = [];
+    accepted = "access-2";
+    mentions = [mention("900", "111", "@bot hi"), mention("901", "111", "@bot again")];
+    await pollXMentions(options({ accessToken: "config-access", refresh: REFRESH, stateFile }));
+
+    expect(trail()).toEqual([
+      "GET /2/users/777/mentions Bearer access-1",
+      "POST /2/oauth2/token -",
+      "GET /2/users/777/mentions Bearer access-2",
+      "POST /2/tweets Bearer access-2",
+    ]);
+    expect(calls[1].body).toBe("grant_type=refresh_token&refresh_token=refresh-1&client_id=client-1");
+  });
+
+  it("starts from the saved pair while the configured refresh token is unchanged", async () => {
+    accepted = "saved-access";
+    mentions = [mention("900", "111", "@bot hi")];
+    const stateFile = startState("saved-state.json", {
+      accessToken: "saved-access",
+      refreshToken: "saved-refresh",
+      configHash: hashOf("config-refresh"),
+    });
+    await pollXMentions(options({ accessToken: "config-access", refresh: REFRESH, stateFile }));
+
+    expect(trail()).toEqual(["GET /2/users/777/mentions Bearer saved-access", "POST /2/tweets Bearer saved-access"]);
+  });
+
+  it("starts from the configured token once the configured refresh token has changed", async () => {
+    accepted = "config-access";
+    mentions = [mention("900", "111", "@bot hi")];
+    const stateFile = startState("changed-state.json", {
+      accessToken: "saved-access",
+      refreshToken: "saved-refresh",
+      configHash: hashOf("previous-refresh"),
+    });
+    await pollXMentions(options({ accessToken: "config-access", refresh: REFRESH, stateFile }));
+
+    expect(trail()).toEqual(["GET /2/users/777/mentions Bearer config-access", "POST /2/tweets Bearer config-access"]);
+  });
+
+  it("logs a failed renewal once, with no token, and sends one token request", async () => {
+    tokenFail = true;
+    accepted = "access-1";
+    mentions = [mention("900", "111", "@bot hi")];
+    const log = vi.fn();
+    const refresh = { ...REFRESH, clientSecret: "client-secret-value" };
+    await expect(
+      pollXMentions(options({ accessToken: "old-access", refresh, stateFile: startState("fail-state.json"), log })),
+    ).rejects.toThrow("X API HTTP 401");
+
+    const tokenRequests = calls.filter((call) => call.path === "/2/oauth2/token");
+    expect(tokenRequests).toHaveLength(1);
+    expect(tokenRequests[0].authorization).toBe(`Basic ${Buffer.from("client-1:client-secret-value").toString("base64")}`);
+    expect(posts).toEqual([]);
+    expect(log.mock.calls).toEqual([[expect.stringContaining("token renewal failed (HTTP 400)")]]);
+    const logged = JSON.stringify(log.mock.calls);
+    for (const secret of ["old-access", "config-refresh", "client-secret-value"]) expect(logged).not.toContain(secret);
+  });
+
+  it("without a refresh token, a 401 is logged as an expired token and nothing is renewed", async () => {
+    accepted = "access-1";
+    mentions = [mention("900", "111", "@bot hi")];
+    const log = vi.fn();
+    await expect(pollXMentions(options({ accessToken: "old-access", stateFile: startState("plain-state.json"), log }))).rejects.toThrow(
+      "X API HTTP 401",
+    );
+
+    expect(calls.some((call) => call.path === "/2/oauth2/token")).toBe(false);
+    expect(log).toHaveBeenCalledWith(expect.stringContaining("expired"));
   });
 });

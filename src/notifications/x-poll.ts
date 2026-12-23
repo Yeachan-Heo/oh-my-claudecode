@@ -10,17 +10,19 @@ import { execFile } from "child_process";
 import { mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from "fs";
 import { tmpdir } from "os";
 import { join } from "path";
-import { randomUUID } from "crypto";
+import { createHash, randomUUID } from "crypto";
 import { idList, idString, positiveInt } from "./inbound-router.js";
-import type { XReplyConfig } from "./types.js";
+import type { XRefresh, XReplyConfig } from "./types.js";
 
 export interface XPollOptions {
   /** API base, for example https://api.x.com (a local fake server in tests) */
   apiBase: string;
   /** Numeric id of the bot account */
   botUserId: string;
-  /** OAuth2 user access token with tweet.read, tweet.write, users.read and offline.access */
+  /** OAuth2 user access token with tweet.read, tweet.write, users.read and offline.access; used until the state holds a renewed pair */
   accessToken: string;
+  /** Renews the access token after a 401. X's user tokens live about 2 hours; without this a 401 is only logged. */
+  refresh?: XRefresh;
   /** Numeric author ids whose mentions are answered with full tools in the owner's working directory */
   allowFrom: string[];
   /** Maximum reads of the mentions endpoint per day */
@@ -40,6 +42,13 @@ export interface XPollOptions {
   log: (message: string) => void;
 }
 
+/** A token pair X issued, kept with the hash of the configured refresh token it was renewed from. */
+interface OAuthPair {
+  accessToken: string;
+  refreshToken: string;
+  configHash: string;
+}
+
 interface XPollState {
   day: string;
   reads: number;
@@ -50,6 +59,8 @@ interface XPollState {
   sessions: Record<string, string>;
   /** Ids of the answers the owner's runs posted (capped). A reply to one of them keeps the owner's tools. */
   ownPosts: string[];
+  /** The newest token pair, used while the configured refresh token is the one it came from. */
+  oauth?: OAuthPair;
 }
 
 interface XTweet {
@@ -113,6 +124,17 @@ function dayOf(date: Date): string {
   return date.toISOString().slice(0, 10);
 }
 
+/** Identifies the configured refresh token without storing it. */
+function hashOf(token: string): string {
+  return createHash("sha256").update(token).digest("hex");
+}
+
+function isOAuth(value: unknown): value is OAuthPair {
+  if (typeof value !== "object" || value === null) return false;
+  const pair = value as Partial<Record<keyof OAuthPair, unknown>>;
+  return typeof pair.accessToken === "string" && typeof pair.refreshToken === "string" && typeof pair.configHash === "string";
+}
+
 function readState(path: string, now: Date): XPollState {
   const fresh: XPollState = { day: dayOf(now), reads: 0, baselined: false, guestRuns: {}, sessions: {}, ownPosts: [] };
   let saved: Partial<XPollState>;
@@ -130,6 +152,7 @@ function readState(path: string, now: Date): XPollState {
     guestRuns: sameDay ? (saved.guestRuns ?? {}) : {},
     sessions: saved.sessions ?? {},
     ownPosts: saved.ownPosts ?? [],
+    oauth: isOAuth(saved.oauth) ? saved.oauth : undefined,
   };
 }
 
@@ -139,18 +162,108 @@ function writeState(path: string, state: XPollState): void {
   renameSync(tmp, path);
 }
 
-async function xRequest(options: XPollOptions, path: string, init: { method: string; body?: string }): Promise<unknown> {
-  const response = await fetch(`${options.apiBase}${path}`, {
-    method: init.method,
-    headers: {
-      Authorization: `Bearer ${options.accessToken}`,
-      ...(init.body === undefined ? {} : { "Content-Type": "application/json" }),
-    },
-    body: init.body,
+/** One request to the X API, parsed as JSON. Rejects on a non-2xx status. */
+type XRequest = (path: string, init: { method: string; body?: string }) => Promise<unknown>;
+
+/**
+ * The X API client of one poll. It starts with the pair the state saved for the configured refresh token, or else with
+ * the configured access token. On a 401 with a refresh token configured it renews the token once and repeats the request
+ * once. Requests that fail on the same token share one renewal, and a failed renewal is not tried again in this poll,
+ * so a revoked refresh token costs one request and one log line per poll.
+ */
+function xClient(options: XPollOptions, state: XPollState): XRequest {
+  const refresh = options.refresh;
+  const saved = refresh !== undefined && state.oauth?.configHash === hashOf(refresh.refreshToken) ? state.oauth : undefined;
+  let accessToken = saved?.accessToken ?? options.accessToken;
+  let refreshToken = saved?.refreshToken ?? refresh?.refreshToken;
+  let renewing: Promise<boolean> | undefined;
+  let renewFailed = false;
+
+  async function renewNow(): Promise<boolean> {
+    if (refresh === undefined || refreshToken === undefined || renewFailed) return false;
+    const issued = await requestRenewal(options, refresh, refreshToken);
+    if (issued === undefined) {
+      renewFailed = true;
+      return false;
+    }
+    accessToken = issued.accessToken;
+    refreshToken = issued.refreshToken;
+    // X rotates the refresh token, so the new pair is saved before the request is repeated: a crash cannot lose it.
+    state.oauth = { accessToken, refreshToken, configHash: hashOf(refresh.refreshToken) };
+    writeState(options.stateFile, state);
+    return true;
+  }
+
+  // `sent` is the token the failed request used. When it is no longer current, another request has renewed it already.
+  function renew(sent: string): Promise<boolean> {
+    if (accessToken !== sent) return Promise.resolve(true);
+    if (renewing === undefined) renewing = renewNow().finally(() => {
+      renewing = undefined;
+    });
+    return renewing;
+  }
+
+  const send = (path: string, init: { method: string; body?: string }, token: string) =>
+    fetch(`${options.apiBase}${path}`, {
+      method: init.method,
+      headers: {
+        Authorization: `Bearer ${token}`,
+        ...(init.body === undefined ? {} : { "Content-Type": "application/json" }),
+      },
+      body: init.body,
+      signal: AbortSignal.timeout(10_000),
+    });
+
+  return async (path, init) => {
+    const sent = accessToken;
+    let response = await send(path, init, sent);
+    if (response.status === 401) {
+      if (refresh === undefined) {
+        options.log("[x-poll] X API answered 401: the access token has expired or was revoked, and no refreshToken is configured to renew it");
+      } else if (await renew(sent)) {
+        response = await send(path, init, accessToken);
+      }
+    }
+    if (!response.ok) throw new Error(`X API HTTP ${response.status} for ${init.method} ${path.split("?")[0]}`);
+    return response.json();
+  };
+}
+
+/**
+ * One renewal of the token pair with the refresh token. Undefined after logging why it failed. The log holds no token and
+ * no response body.
+ */
+async function requestRenewal(
+  options: XPollOptions,
+  refresh: XRefresh,
+  refreshToken: string,
+): Promise<{ accessToken: string; refreshToken: string } | undefined> {
+  const headers: Record<string, string> = { "Content-Type": "application/x-www-form-urlencoded" };
+  if (refresh.clientSecret !== undefined) {
+    headers.Authorization = `Basic ${Buffer.from(`${refresh.clientId}:${refresh.clientSecret}`).toString("base64")}`;
+  }
+  const response = await fetch(`${options.apiBase}/2/oauth2/token`, {
+    method: "POST",
+    headers,
+    body: new URLSearchParams({ grant_type: "refresh_token", refresh_token: refreshToken, client_id: refresh.clientId }).toString(),
     signal: AbortSignal.timeout(10_000),
-  });
-  if (!response.ok) throw new Error(`X API HTTP ${response.status} for ${init.method} ${path.split("?")[0]}`);
-  return response.json();
+  }).catch(() => undefined);
+  if (response === undefined) return renewalFailed(options.log, "no response from X");
+  if (!response.ok) return renewalFailed(options.log, `HTTP ${response.status}`);
+  const issued = (await response.json().catch(() => null)) as { access_token?: unknown; refresh_token?: unknown } | null;
+  if (issued === null || typeof issued.access_token !== "string" || issued.access_token === "") {
+    return renewalFailed(options.log, "no access token in the response");
+  }
+  return {
+    accessToken: issued.access_token,
+    // X sends a new refresh token with each renewal. Without one, the refresh token used stays the current one.
+    refreshToken: typeof issued.refresh_token === "string" && issued.refresh_token !== "" ? issued.refresh_token : refreshToken,
+  };
+}
+
+function renewalFailed(log: XPollOptions["log"], reason: string): undefined {
+  log(`[x-poll] token renewal failed (${reason}); this poll is not answered. If X refused the refresh token, set a new notifications.reply.x.refreshToken and restart the reply listener`);
+  return undefined;
 }
 
 /** The posts a mention replies to or quotes, as the tweets X included in the feed. */
@@ -307,7 +420,7 @@ async function runAgent(
  * The answer in parts of at most 280 weighted characters, each part a reply to the part before it. Returns the ids of
  * the posted parts, so the caller can recognise its own answers later.
  */
-async function postAnswer(options: XPollOptions, inReplyTo: string, answer: string, maxParts: number): Promise<string[]> {
+async function postAnswer(api: XRequest, inReplyTo: string, answer: string, maxParts: number): Promise<string[]> {
   const parts: string[] = [];
   let current = "";
   let weight = 0;
@@ -325,7 +438,7 @@ async function postAnswer(options: XPollOptions, inReplyTo: string, answer: stri
   const ids: string[] = [];
   let parent = inReplyTo;
   for (const part of parts.slice(0, maxParts)) {
-    const body = (await xRequest(options, "/2/tweets", {
+    const body = (await api("/2/tweets", {
       method: "POST",
       body: JSON.stringify({ text: part, reply: { in_reply_to_tweet_id: parent } }),
     })) as { data: { id: string } };
@@ -341,6 +454,7 @@ async function postAnswer(options: XPollOptions, inReplyTo: string, answer: stri
  */
 export async function pollXMentions(options: XPollOptions): Promise<void> {
   const state = readState(options.stateFile, options.now());
+  const api = xClient(options, state);
   const tweets: XTweet[] = [];
   const included = new Map<string, XTweet>();
   let token: string | undefined;
@@ -364,7 +478,7 @@ export async function pollXMentions(options: XPollOptions): Promise<void> {
     });
     if (state.sinceId !== undefined) params.set("since_id", state.sinceId);
     if (token !== undefined) params.set("pagination_token", token);
-    const page = (await xRequest(options, `/2/users/${options.botUserId}/mentions?${params}`, { method: "GET" })) as XFeed;
+    const page = (await api(`/2/users/${options.botUserId}/mentions?${params}`, { method: "GET" })) as XFeed;
     tweets.push(...(page.data ?? []));
     pages++;
     for (const tweet of page.includes?.tweets ?? []) included.set(tweet.id, tweet);
@@ -399,13 +513,41 @@ export async function pollXMentions(options: XPollOptions): Promise<void> {
     const answer = await runAgent(options, state, tweet.author_id, contextOf(tweet, included), restricted);
     writeState(options.stateFile, state);
     if (answer === "") continue;
-    const posted = await postAnswer(options, tweet.id, answer, restricted ? ISOLATED_ANSWER_MAX_PARTS : Number.POSITIVE_INFINITY);
+    const posted = await postAnswer(api, tweet.id, answer, restricted ? ISOLATED_ANSWER_MAX_PARTS : Number.POSITIVE_INFINITY);
     if (!restricted) {
       state.ownPosts = [...state.ownPosts, ...posted].slice(-OWN_POSTS_LIMIT);
       writeState(options.stateFile, state);
     }
   }
   writeState(options.stateFile, state);
+}
+
+/**
+ * The renewal settings. A refresh token needs its client id; a client id or secret without a refresh token is an error,
+ * so a setting that would be ignored is not silently dropped.
+ */
+function parseRefresh(field: Record<string, unknown>): XRefresh | undefined {
+  if (field.refreshToken === undefined) {
+    if (field.clientId !== undefined || field.clientSecret !== undefined) {
+      throw new Error("notifications.reply.x.clientId and clientSecret need notifications.reply.x.refreshToken");
+    }
+    return undefined;
+  }
+  if (typeof field.refreshToken !== "string" || field.refreshToken.trim() === "") {
+    throw new Error("notifications.reply.x.refreshToken must be a non-empty string");
+  }
+  if (typeof field.clientId !== "string" || field.clientId.trim() === "") {
+    throw new Error("notifications.reply.x.clientId must be a non-empty string when refreshToken is set");
+  }
+  const clientSecret = field.clientSecret;
+  if (clientSecret !== undefined && (typeof clientSecret !== "string" || clientSecret.trim() === "")) {
+    throw new Error("notifications.reply.x.clientSecret must be a non-empty string");
+  }
+  return {
+    refreshToken: field.refreshToken,
+    clientId: field.clientId,
+    ...(typeof clientSecret === "string" ? { clientSecret } : {}),
+  };
 }
 
 /**
@@ -428,6 +570,7 @@ export function parseXReplyConfig(raw: unknown): XReplyConfig | undefined {
     enabled: true,
     botUserId: idString(field.botUserId, "notifications.reply.x.botUserId"),
     accessToken: field.accessToken,
+    refresh: parseRefresh(field),
     allowFrom,
     dailyReadLimit: positiveInt(field.dailyReadLimit, 100, "notifications.reply.x.dailyReadLimit"),
     guests: {
