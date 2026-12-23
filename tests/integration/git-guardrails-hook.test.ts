@@ -697,6 +697,31 @@ describe('git-guardrails hook', () => {
     // over-splitting (ANSI-C and double-quote escapes, ${...}, a no-break space, a carriage return), which bash does not
     // run as git. Keeping them is deliberate, and removing any of them is a decision for the owner.
     ['bash <<EOF\ngit push origin main\nEOF', 'git push'],
+    // A here-document that a shell runs is a script: a hook-bypass commit in its body keeps the commit label, for each shell shape.
+    ["bash <<'EOF'\ngit commit --no-verify -m x\nEOF", 'git commit --no-verify'],
+    ["bash <<'EOF'\ngit commit -n -m x\nEOF", 'git commit --no-verify'],
+    ['bash <<EOF\ngit commit --no-verify -m x\nEOF', 'git commit --no-verify'],
+    ['bash <<EOF\ngit commit -n -m x\nEOF', 'git commit --no-verify'],
+    ['sh <<EOF\ngit commit --no-verify -m x\nEOF', 'git commit --no-verify'],
+    ['sh <<EOF\ngit commit -n -m x\nEOF', 'git commit --no-verify'],
+    ['cat <<EOF | bash\ngit commit --no-verify -m x\nEOF', 'git commit --no-verify'],
+    ['cat <<EOF | bash\ngit commit -n -m x\nEOF', 'git commit --no-verify'],
+    // A shell heredoc inside a $(...) or a backtick text is a script as well.
+    ['echo $(bash <<EOF\ngit commit --no-verify -m x\nEOF\n)', 'git commit --no-verify'],
+    ['echo `bash <<EOF\ngit commit -n -m x\nEOF\n`', 'git commit --no-verify'],
+    // A here-document that a shell reads as its script, read as bash reads it: a <<- body without its leading tabs (so the nested here-document closes),
+    // a newline or a comment after | (the pipeline goes on), a group ( ) or { } as one member of a pipeline, a shell that reads stdin with -s or -,
+    // a substitution in an unquoted body that holds a shell here-document, and an escaped \$ in an unquoted body (the shell runs what it makes).
+    ['bash <<-EOF\n\tcat <<END | bash\n\tgit commit -n -m x\n\tEND\nEOF', 'git commit --no-verify'],
+    ['bash <<-EOF\n\tgit commit -n -m x\nEOF', 'git commit --no-verify'],
+    ['cat <<EOF |\ngit commit -n -m x\nEOF\nbash', 'git commit --no-verify'],
+    ['(cat <<EOF) | bash\ngit commit -n -m x\nEOF', 'git commit --no-verify'],
+    ['{ cat <<EOF; } | bash\ngit commit -n -m x\nEOF', 'git commit --no-verify'],
+    ['{ bash; } <<EOF\ngit commit -n -m x\nEOF', 'git commit --no-verify'],
+    ['bash -s <<EOF\ngit commit -n -m x\nEOF', 'git commit --no-verify'],
+    ['bash - <<EOF\ngit commit -n -m x\nEOF', 'git commit --no-verify'],
+    ['cat <<A\n$(bash <<B\ngit commit -n -m x\nB\n)\nA', 'git commit --no-verify'],
+    ['bash <<EOF\necho "\\$(git commit -n -m x)"\nEOF', 'git commit --no-verify'],
     ['cat <<EOF\n$(git push origin main)\nEOF', 'git push'],
     ['echo $(( $(git push origin main) ))', 'git push'],
     ['(( $(git push origin main) ))', 'git push'],
@@ -949,6 +974,28 @@ describe('git-guardrails hook', () => {
     expect(result.code).toBe(2);
   });
 
+  it('refuses a commit under xargs with a message to run git commit as its own command, not through xargs', async () => {
+    const result = await runHook('echo --no-verify | xargs git commit -m msg', enabled);
+    expect(result.code).toBe(2);
+    expect(result.stderr).toContain('blocked "git commit --no-verify"');
+    expect(result.stderr).toContain('Run git commit as its own command, not through xargs');
+  });
+
+  // The body of a here-document that a shell runs is read with the variables of the text, so an alias the text exports is read in it.
+  it('refuses a commit that an exported alias runs in a here-document a shell reads', async () => {
+    const command = "export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=alias.ci GIT_CONFIG_VALUE_0='commit -n'\nbash <<EOF\ngit ci -m x\nEOF";
+    const result = await runHook(command, enabled);
+    expect(result.code).toBe(2);
+    expect(result.stderr).toContain('blocked "git commit --no-verify"');
+  });
+
+  // The config location the shell sets for itself reaches the commands of its body, as it reaches the commands of a bash -c text.
+  it('refuses a non-builtin subcommand in a here-document of a shell that sets its own config location', async () => {
+    const result = await runHook('HOME=/tmp/h bash <<EOF\ngit ci -m x\nEOF', enabled);
+    expect(result.code).toBe(2);
+    expect(result.stderr).toContain('blocked "git alias to inspect"');
+  });
+
   const allowed = [
     // The contrasts of the wrappers above: the wrapper is skipped and the command behind it is not destructive, or it is not git.
     // Git config on the command line that defines no destructive alias, or an alias the command does not run.
@@ -1049,6 +1096,15 @@ describe('git-guardrails hook', () => {
     // Without xargs a separator with no script after the -c runs no text, so the plain shell is allowed where xargs is refused.
     'bash -c --',
     'bash -c -',
+    // A shell with its own script (-c TEXT, or a script file) reads no here-document body: the body is data for the command it names. A pipeline
+    // or a group with no shell reads its body as data too, and an indented <<- body is read without its tabs, so its nested here-document closes.
+    "bash -c 'cat > a.cpp' <<'EOF'\nstd::cout << x;\nEOF",
+    'bash build.sh <<EOF\nstd::cout << x;\nEOF',
+    "cat > \"$(sh -c 'echo f')\" <<EOF\nstd::cout << x;\nEOF",
+    "bash -c 'python3 -' <<'PY'\nprint(1 << 20)\nPY",
+    '(cat <<EOF) | wc -l\ngit commit -n -m x\nEOF',
+    'cat <<EOF |\ngit commit -n -m x\nEOF\nwc -l',
+    'bash <<-EOF\n\tcat > n.txt <<END\n\thello\n\tEND\nEOF',
     // A separator before any -c ends the options: the next word is a script file named -c, and the git text is its positional parameter.
     "bash -- -c 'git push -f'",
     "bash - -c 'git push -f'",
@@ -1251,6 +1307,11 @@ describe('git-guardrails hook', () => {
     "git commit -m \"$(cat <<'EOF'\nfix: the hook's \"head -n 5\" check\nEOF\n)\"",
     "git commit -m \"$(cat <<'EOF'\nfix: don't run \"git log -n 5\" twice\nEOF\n)\"",
     "echo \"$(cat <<'EOF'\nit's $(echo hi)\nEOF\n)\"",
+    // A here-document that no shell runs is data for cat or git: a hook-bypass text or an apostrophe in its body is not the flag.
+    'cat > msg.txt <<EOF\ngit commit --no-verify -m x\nEOF',
+    "cat > msg.txt <<'EOF'\ngit commit -n -m x\nEOF",
+    'cat > msg.txt <<EOF\ndon\'t use --no-verify\nEOF',
+    "git commit -F - <<'EOF'\nfix: don't run git commit -n\nEOF",
     // The same shape with other quoted delimiters, and with a parenthesis or '#' in the body of a substitution in an array assignment: the body is data.
     `git commit -m "$(cat <<"EOF"\nit's $(git push origin main)\nEOF\n)"`,
     `a=("$(cat <<\\EOF\n# it's $(git push origin main)\nEOF\n)")`,
@@ -1601,6 +1662,14 @@ describe('git-guardrails hook', () => {
     const result = await runHook(`a=(${'$('.repeat(65)}x${')'.repeat(65)}); echo done`, enabled);
     expect(result.code).toBe(2);
     expect(result.stderr).toContain('blocked "nest too deep to inspect"');
+  });
+
+  // A shell heredoc at depth 60, under the tokenizer limit: its body is read at that depth and refused with the commit label. The walk
+  // enters each nested list once, so the depth costs no more than the text does and the test finishes within its timeout.
+  it('refuses a shell heredoc nested 60 substitutions deep with the commit label', async () => {
+    const result = await runHook(`echo ${'$('.repeat(60)}bash <<EOF\ngit commit --no-verify -m x\nEOF\n${')'.repeat(60)}`, enabled);
+    expect(result.code).toBe(2);
+    expect(result.stderr).toContain('blocked "git commit --no-verify"');
   });
 
   it('registers the guard script as the Bash PreToolUse hook with a twenty-second timeout', () => {
