@@ -159,6 +159,11 @@ export function validateRegistryAgainstHooksJson(
   return issues;
 }
 
+/** The empty matcher selects every input, as `*` does; hooks.json declares UserPromptExpansion with the empty matcher. */
+function matchesEveryInput(matcher: string): boolean {
+  return matcher === '*' || matcher === '';
+}
+
 /** Registry entries applicable to one event+matcher input, in execution order. */
 export function selectApplicableEntries(
   registry: readonly HookRegistryEntry[],
@@ -169,7 +174,7 @@ export function selectApplicableEntries(
     .filter(
       (e) =>
         e.event === event &&
-        (e.matcher === '*' ||
+        (matchesEveryInput(e.matcher) ||
           (matcherInput !== undefined &&
             e.matcher.split('|').includes(matcherInput))),
     )

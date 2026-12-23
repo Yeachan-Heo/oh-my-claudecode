@@ -20,6 +20,7 @@ import {
   classifyTempFile,
   forgetTempPath,
   readTempTracked,
+  recordTempFile,
   sweepTempCleanup,
   TEMP_CLEANUP_LOG,
   TEMP_CLEANUP_MAX_PER_RUN,
@@ -87,9 +88,13 @@ describe('classifyTempFile', () => {
     const inScratch = makeFile('test_s.py', scratch);
     expect(classifyTempFile(inScratch, { scratchpadDir: scratch })).toBeNull();
 
-    // The alternative root exists, so the refusal comes from the containment check and not from a missing root.
-    mkdirSync(join(root, 'elsewhere'), { recursive: true });
-    expect(classifyTempFile(makeFile('test_d.py'), { tmpRoot: join(root, 'elsewhere') })).toBeNull();
+    // The alternative root exists and the file is real and outside it, so only the isInside rule refuses it.
+    const elsewhere = join(root, 'elsewhere');
+    mkdirSync(elsewhere);
+    const outside = makeFile('test_d.py');
+    expect(classifyTempFile(outside, { tmpRoot: elsewhere })).toBeNull();
+    // Control: the same file is tracked when its real parent is the temp root.
+    expect(classifyTempFile(outside, { tmpRoot: join(root, 'work') })?.category).toBe('test');
   });
 
   it('refuses a test file that lies outside the temp root, and tracks the same file when the root is its parent', () => {
@@ -389,6 +394,17 @@ describe('trackTempFile', () => {
 });
 
 describe('sweepTempCleanup', () => {
+  it('deletes a file tracked with a named category that its name does not give', () => {
+    const file = makeFile('notes.md');
+    const real = realpathSync(file);
+    recordTempFile({ stateDir, sessionId: 'manual', filePath: file, category: 'temp', now: new Date(Date.now() - 8 * DAY_MS) });
+
+    const result = sweepTempCleanup({ stateDir });
+
+    expect(result.deleted).toEqual([real]);
+    expect(existsSync(file)).toBe(false);
+  });
+
   it('keeps the row of a file in another temp folder, and deletes nothing', () => {
     const file = makeFile('test_other_root.py');
     const real = realpathSync(file);
