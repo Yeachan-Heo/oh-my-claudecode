@@ -25,6 +25,7 @@ import {
   removeWorkerContainer,
   resolveValidatedBinaryPath,
   validateWorkerLaunchDescriptor,
+  hostLaunchBinary,
   type CliAgentType,
 } from "./model-contract.js";
 import {
@@ -1321,7 +1322,7 @@ export async function scaleUpOwned(
             assertHeadlessSupported(workerAgentType);
             clearResolvedPathCache();
             launchBinary = resolveValidatedBinaryPath(workerAgentType);
-            launchAttestation = attestWorkerBinary(workerAgentType, launchBinary);
+            launchAttestation = attestWorkerBinary(workerAgentType, hostLaunchBinary(launchBinary, env));
           } catch (error) {
             return await rollbackScaleUp(
               `Failed strict provider preflight for ${workerName} (${workerAgentType}): ${error instanceof Error ? error.message : String(error)}`,

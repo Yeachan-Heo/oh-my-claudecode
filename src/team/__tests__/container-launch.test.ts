@@ -17,7 +17,9 @@ import {
   buildValidatedWorkerLaunchDescriptor,
   buildWorkerArgv,
   clearResolvedPathCache,
+  hostLaunchBinary,
   removeWorkerContainer,
+  validateWorkerLaunchDescriptor,
 } from '../model-contract.js';
 import { teamStateRoot } from '../state-paths.js';
 import { rollbackStartedNativeWorktreeStartup } from '../runtime-v2.js';
@@ -110,6 +112,35 @@ describe.skipIf(SKIP_ON_WINDOWS)('team container launch', () => {
       const env = { ...CONTAINER_ENV, ANTHROPIC_API_KEY: 'sekret123', OTHER: 'x' };
       expect(containerForwardedEnv(env)).toEqual({ ANTHROPIC_API_KEY: 'sekret123' });
       expect(containerForwardedEnv({ ...env, OMC_TEAM_EXECUTION_BACKEND: 'host' })).toEqual({});
+    });
+  });
+
+  describe('provider flags and attested runtime', () => {
+    it('keeps the cursor flags after the image in a container launch', () => {
+      const env = { ...process.env, ...CONTAINER_ENV };
+      const descriptor = buildValidatedWorkerLaunchDescriptor('cursor', CONFIG, [], env);
+      expect(descriptor.args[0]).toBe('run');
+      const agent = descriptor.args.indexOf('cursor-agent');
+      expect(agent).toBeGreaterThan(0);
+      expect(descriptor.args.slice(0, agent)).not.toContain('--force');
+      expect(descriptor.args.slice(0, agent)).not.toContain('--trust');
+      expect(descriptor.args.slice(agent + 1)).toEqual(expect.arrayContaining(['--force', '--trust']));
+    });
+
+    it('puts the cursor flags first on a host launch', () => {
+      const descriptor = validateWorkerLaunchDescriptor({
+        schema_version: 1,
+        provider: 'cursor',
+        model: null,
+        binary: '/usr/bin/cursor-agent',
+        args: ['-p', 'hi', '--force'],
+      });
+      expect(descriptor.args).toEqual(['--force', '--trust', '-p', 'hi']);
+    });
+
+    it('attests the container runtime, not the provider, when the team runs in containers', () => {
+      expect(hostLaunchBinary('/usr/bin/cursor-agent', { ...process.env, ...CONTAINER_ENV })).toBe(join(FAKE_BIN, 'docker'));
+      expect(hostLaunchBinary('/usr/bin/cursor-agent', {})).toBe('/usr/bin/cursor-agent');
     });
   });
 

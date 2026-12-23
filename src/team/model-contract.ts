@@ -16,6 +16,7 @@ import {
   buildContainerRemoveArgv,
   buildContainerRunArgv,
   containerNameFor,
+  containerRuntimeOfBinary,
   containerRuntimeOfDescriptor,
   readContainerTeamConfig,
   resolveExecutionBackend,
@@ -506,6 +507,15 @@ export function buildWorkerArgv(agentType: CliAgentType, config: WorkerLaunchCon
   return [binary, ...args];
 }
 
+/**
+ * The host file a worker pane runs and attests: the container runtime when workers run in containers (the pane executes
+ * it and the provider runs inside the image), otherwise the provider binary.
+ */
+export function hostLaunchBinary(providerBinary: string, env: NodeJS.ProcessEnv = process.env): string {
+  const backend = resolveExecutionBackend(env);
+  return backend === 'host' ? providerBinary : resolveContainerRuntimeBinary(backend);
+}
+
 export function validateWorkerLaunchDescriptor(value: unknown): WorkerLaunchDescriptor {
   const descriptor = value as Partial<WorkerLaunchDescriptor> | null;
   if (!descriptor || descriptor.schema_version !== 1
@@ -534,7 +544,9 @@ export function validateWorkerLaunchDescriptor(value: unknown): WorkerLaunchDesc
   if (isWorkerDescriptorTrustCheckEnabled() && isUntrustedBinaryLocation(descriptor.binary)) {
     throw new Error(`Worker launch descriptor binary '${descriptor.binary}' is in an untrusted location`);
   }
-  const args = descriptor.provider === 'cursor'
+  // The cursor flags belong to a host launch's argv. A container's argv carries them after the image, where the
+  // provider runs, so they are kept in place there.
+  const args = descriptor.provider === 'cursor' && containerRuntimeOfBinary(descriptor.binary) === undefined
     ? [
         '--force',
         '--trust',
@@ -619,8 +631,8 @@ function outsideWorkspaceMarkers(workspace: string, dirs: readonly string[]): st
 /**
  * Launch descriptor for a worker in a container. The descriptor binary is the runtime, and the
  * provider runs inside the image under its contract name, so this descriptor pins no host provider path.
- * The team start and scale-up still validate and attest the host provider binary before they call this,
- * so the provider must also be installed on the host.
+ * The team start and scale-up validate the host provider binary and attest the runtime this descriptor pins (see
+ * hostLaunchBinary) before they call this, so the provider must also be installed on the host.
  */
 function buildContainerWorkerLaunchDescriptor(
   runtime: ContainerRuntime,

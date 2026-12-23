@@ -226,9 +226,15 @@ export function containerRuntimeOfDescriptor(
   descriptor: { binary: string; args: readonly string[] },
   name: string,
 ): ContainerRuntime | undefined {
-  const base = descriptor.binary.split(/[\\/]/).pop();
-  if (base !== 'docker' && base !== 'podman') return undefined;
+  const runtime = containerRuntimeOfBinary(descriptor.binary);
+  if (!runtime) return undefined;
   const nameIndex = descriptor.args.indexOf('--name');
   if (descriptor.args[0] !== 'run' || nameIndex < 0 || descriptor.args[nameIndex + 1] !== name) return undefined;
-  return base;
+  return runtime;
+}
+
+/** The runtime a binary path names by its basename (`docker` or `podman`), or undefined for any other binary. */
+export function containerRuntimeOfBinary(binary: string): ContainerRuntime | undefined {
+  const base = binary.split(/[\\/]/).pop();
+  return base === 'docker' || base === 'podman' ? base : undefined;
 }

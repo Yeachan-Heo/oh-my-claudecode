@@ -107,6 +107,7 @@ import {
   isPromptModeAgent,
   getPromptModeArgs,
   removeWorkerContainer,
+  hostLaunchBinary,
   resolveContainerRuntimeBinary,
   resolveDefaultWorkerModel,
   resolveExternalModelsDefaults,
@@ -8323,9 +8324,10 @@ export async function startTeamV2(
     throw new Error(`cli_binary_preflight_failed:${missing}`);
   }
   for (const agentType of effectiveAgentTypes) {
+    // The attested file is the one the pane runs: the container runtime for a container team.
     const attestation = attestWorkerBinary(
       agentType,
-      resolvedBinaryPaths.get(agentType)!,
+      hostLaunchBinary(resolvedBinaryPaths.get(agentType)!),
     );
     if (attestation) resolvedBinaryAttestations.set(agentType, attestation);
   }
