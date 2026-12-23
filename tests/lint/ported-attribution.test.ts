@@ -106,9 +106,9 @@ describe('NOTICE-qwen-code.md reference notices', () => {
 });
 
 describe('NOTICE-qwen-code.md coverage', () => {
-  it('lists every Markdown file under the four ported skills, header or not', () => {
+  it('lists every Markdown file under the five ported skills, header or not', () => {
     const listed = new Set(ADAPTED.map((entry) => entry.file));
-    for (const skill of ['agent-reproduce-align', 'agent-reproduce-feature', 'repo-hygiene', 'find-simplifications']) {
+    for (const skill of ['agent-reproduce-align', 'agent-reproduce-feature', 'repo-hygiene', 'find-simplifications', 'docs-audit']) {
       for (const path of filesUnder(join(REPO_ROOT, 'skills', skill))) {
         if (!path.endsWith('.md')) continue;
         const rel = relative(REPO_ROOT, path).split(sep).join('/');

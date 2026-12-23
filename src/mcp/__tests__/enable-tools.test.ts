@@ -8,7 +8,7 @@ import { tmpdir } from 'os';
 import { join } from 'path';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { buildAllTools, buildListToolsResponse, getEnabledTools, type ToolDef } from '../tool-registry.js';
-import { optInInstructions } from '../../tools/opt-in-tools.js';
+import { buildOptInTools, optInInstructions } from '../../tools/opt-in-tools.js';
 import { TOOL_CATEGORIES } from '../../constants/index.js';
 import { OPT_IN_GROUPS } from '../../../scripts/lib/tool-groups.mjs';
 
@@ -108,6 +108,8 @@ const BUDGET_BYTES: Record<string, number> = {
   // tools are read at start-up and are not part of the fixed budget.
   custom: 450,
   document: 550,
+  review: 3000,
+  secrets: 1100,
 };
 
 let savedHome: string | undefined;
@@ -196,9 +198,7 @@ describe('OMC_ENABLE_TOOLS budget', () => {
   // Groups whose tools are not in this tree yet. Their budget rows are checked only for being empty, so a tool that lands in one
   // of them fails here until the group leaves this list. Every other group must list at least one tool, so a row that stops
   // registering its tools, or a tool that loses its category, fails the budget test rather than passing on zero bytes.
-  const GROUPS_WITHOUT_TOOLS = [
-    'image',
-  ];
+  const GROUPS_WITHOUT_TOOLS: string[] = [];
   const toolsOfGroup = (group: string) =>
     buildAllTools(ALL_GATES).filter((tool) => tool.category === group);
 
@@ -235,7 +235,7 @@ describe('OMC_ENABLE_TOOLS budget', () => {
 
   it('names every group that this tree registers behind a gate or by plain enablement, under every gate on', () => {
     expect(optInInstructions(buildAllTools(ALL_GATES))).toBe(
-      'Opt-in tool groups on: sqlite, mermaid, archive, conflict, github, telegram, codegraph, hindsight, research, ssh, ssh-files, remote, path, geoip, memory-directives, patch, encoding, acp, binary, sandbox, sandbox-run, effect, artifact, custom, document, mem',
+      'Opt-in tool groups on: sqlite, mermaid, archive, conflict, github, telegram, codegraph, hindsight, research, ssh, ssh-files, remote, image, path, geoip, memory-directives, patch, encoding, acp, binary, sandbox, sandbox-run, effect, artifact, custom, document, mem, review, secrets',
     );
   });
 
@@ -307,6 +307,11 @@ describe('OMC_ENABLE_TOOLS budget', () => {
     const stale = () => optInInstructions({ OMC_ENABLE_TOOLS: 'sqlite' } as unknown as ToolDef[]);
     expect(stale).toThrow(TypeError);
     expect(stale).toThrow('optInInstructions(tools)');
+  it('registers the research tools in the research group', () => {
+    const names = buildOptInTools({ OMC_ENABLE_TOOLS: 'research' }).map((tool) => tool.name);
+    for (const name of ['research_start', 'research_exec', 'research_complete', 'research_ledger']) {
+      expect(names, name).toContain(name);
+    }
   });
 
   it('gives the acp instruction only together with the ACP switch, as it registers acp_run only then', () => {

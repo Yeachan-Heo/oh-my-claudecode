@@ -18,6 +18,7 @@ import { atomicWriteFileSync, withStateFileLockSync } from './atomic-write.mjs';
 import { bashWriteTargets, anyPathJudge } from './bash-write-targets.mjs';
 import { resolveTddRulesRoot } from './state-root.mjs';
 import { patchTargetsOf, patchWrittenTargetsOf, patchWriterRoot } from './patch-targets.mjs';
+import { maskSecretLiterals } from './secret-mask.mjs';
 import { tokenizeBash, wordValue } from './shell-parse.mjs';
 
 export const TDD_STATE_NAME = 'tdd-guard';
@@ -1097,8 +1098,11 @@ function expectedCargoSummaryCount(command, cwd) {
   return packageRoots.reduce((sum, packageRoot) => sum + expectedCargoPackageSummaryCount(packageRoot, selection), 0);
 }
 
-/** Stores a background test command under its task id for a later TaskOutput or output-file read. */
-export function recordTddBackgroundTest(path, taskId, command, outputPath = null) {
+/**
+ * Stores a background test command under its task id for a later TaskOutput or output-file read. The test is recognized on the command
+ * as it ran; the stored command has the stored secret literals (`literals`) masked. The output path stays as it was: a read opens it.
+ */
+export function recordTddBackgroundTest(path, taskId, command, outputPath = null, literals = []) {
   if (!taskId || !isTestCommand(command)) return false;
   try {
     mkdirSync(dirname(path), { recursive: true });
@@ -1111,7 +1115,7 @@ export function recordTddBackgroundTest(path, taskId, command, outputPath = null
       const sequence = backgroundSequenceOf(state) + 1;
       state.backgroundSequence = sequence;
       tests[taskId] = {
-        command,
+        command: maskSecretLiterals(command, literals),
         testRevision: isStamp(state.lastTestEditAt) ? state.lastTestEditAt : null,
         foregroundRevision: foregroundRevisionOf(state),
         sequence,
