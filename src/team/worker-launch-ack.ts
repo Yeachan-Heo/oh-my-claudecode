@@ -8,7 +8,7 @@ import type { Writable } from 'node:stream';
 
 import { captureOwnedProcessGroup, getProcessStartIdentitySync, isProcessAlive, isProcessIdentityLive, terminateOwnedProcessGroup } from '../platform/process-utils.js';
 import type { CliAgentType } from './model-contract.js';
-import { isBuiltinAgentType } from './providers.js';
+import { isProviderName } from './providers.js';
 import { isValidTeamInstanceId, type TeamInstanceId } from './types.js';
 import { absPath, TeamPaths } from './state-paths.js';
 import { atomicWriteJson } from '../lib/atomic-write.js';
@@ -451,8 +451,9 @@ function isUuid(value: unknown): value is string {
   return typeof value === 'string' && /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(value);
 }
 
+/** Shape check only, so the bootstrap process accepts a custom provider without loading its config. */
 function isProvider(value: unknown): value is CliAgentType {
-  return isBuiltinAgentType(value);
+  return isProviderName(value);
 }
 
 function identityMatches(value: unknown, expected: WorkerLaunchIdentity): boolean {

@@ -198,6 +198,7 @@ describe('Builtin Skills', () => {
         'in-your-own-words',
         'instructions-promote',
         'import-session',
+        'instructions-promote',
         'integration-branch',
         'intent',
         'interrogate',

@@ -38,7 +38,6 @@
     "commands",
     "hooks",
     "scripts/build-contained-fs.mjs",
-    "scripts/research_runner.py",
     "scripts/postinstall-contained-fs.mjs",
     "scripts/verify-graph-contained-fs.mjs",
     "scripts",
@@ -51,6 +50,7 @@
     ".mcp.json",
     "README.md",
     "LICENSE",
+    "NOTICE",
     "NOTICE-qwen-code.md",
     "LICENSES/Apache-2.0.txt",
     "native"
@@ -105,7 +105,7 @@
     "verify:skill-entitlements": "node scripts/generate-skill-entitlements.mjs --verify",
     "generate:prompt-projections": "node scripts/generate-prompt-projections.mjs",
     "verify:prompt-projections": "node scripts/generate-prompt-projections.mjs --verify",
-    "eval:plugin": "npm run build && claude plugin eval . --scaffold --allow-tools Write Edit",
+    "eval:plugin": "npm run build && claude plugin eval . --allow-tools Write Edit",
     "build:contained-fs": "node scripts/build-contained-fs.mjs",
     "postinstall": "node scripts/postinstall-contained-fs.mjs"
   },

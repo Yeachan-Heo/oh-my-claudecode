@@ -309,7 +309,9 @@ The command prints `export HTTPS_PROXY=http://127.0.0.1:18080` for the remote ho
 
 The proxy accepts only `CONNECT host:443`. It resolves the host and dials only globally routable addresses, IPv4 first. Plain requests are refused, except a `GET` for `reverse-proxy-health.invalid`, which gets `204` from the proxy itself with no network access.
 
-ssh is started with fixed options (`ExitOnForwardFailure=yes`, `BatchMode=yes`, server keep-alives). When it exits, the supervisor waits `--retry-delay` seconds and starts it again; the proxy keeps running. `--cleanup-stale-listener` ends, after an exit, an `sshd` or `sshd-session` process of the same user that still holds the remote port. It never ends another user's process and needs no sudo.
+ssh is started with fixed options (`ExitOnForwardFailure=yes`, `BatchMode=yes`, server keep-alives). When it exits, the supervisor waits `--retry-delay` seconds and starts it again; the proxy keeps running. The proxy has no authentication. Any process on the remote host that can reach the forwarded port can send traffic out through this machine, so use the tunnel only with a remote account you trust.
+
+`--cleanup-stale-listener` runs after an exit and ends an `sshd` or `sshd-session` process of the same user that still holds the remote port. It checks the port with `ss` (or `nc`), finds the holder with `lsof` as the remote account, and retries that lookup with `sudo -n` when the account cannot see it. It never ends another user's process. The remote host needs `lsof`; without it the cleanup exits with code 68. When the port is busy and the holder cannot be found, the log reads `busy-pid-unknown` with a hint, not `none`; end that sshd-session by hand (`sudo ss -tlnp` on the remote host shows it).
 
 ## See Also
 

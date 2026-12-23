@@ -1,10 +1,10 @@
 /**
  * `omc mcp servers`, `omc mcp tools` and `omc mcp call` - list the MCP servers of
  * the Claude config (user scope) and the project .mcp.json (project scope), and call their tools from the shell.
- * Servers that Claude Code stores with local scope are not read.
+ * Servers that Claude Code stores with local scope, and servers from plugins, are not read.
  *
- * The client is the MCP TypeScript SDK. OMC keeps no OAuth tokens here: a server
- * that answers 401 is reported with the Claude Code command that logs in.
+ * The client is the MCP TypeScript SDK. OMC keeps no OAuth tokens and does not use the
+ * login of Claude Code: a server that answers 401 is reported with what to do instead.
  * `tools` and `call` start the server or connect to it, so they need OMC_MCP_CALL=1.
  */
 
@@ -39,6 +39,7 @@ interface ServerEntry {
 interface ServerTarget {
   name: string;
   entry: ServerEntry;
+  adHoc?: true;
 }
 
 interface ConfiguredServer extends ServerTarget {
@@ -68,7 +69,7 @@ type ResolvedTransport =
   | { kind: 'http' | 'sse'; url: string }
   | { kind: 'ws' };
 
-const VARIABLE = /\$\{([A-Za-z_][A-Za-z0-9_]*)\}/g;
+const VARIABLE = /\$\{([A-Za-z_][A-Za-z0-9_]*)(?::-([^}]*))?\}/g;
 
 const ENVIRONMENT_HELP = `
 Environment:
@@ -104,15 +105,19 @@ function configuredServers(projectDir: string): Map<string, ConfiguredServer> {
 
 function resolveTransport(name: string, entry: ServerEntry): ResolvedTransport {
   if (entry.type === 'ws') return { kind: 'ws' };
-  const kind = entry.type ?? (typeof entry.command === 'string' ? 'stdio' : 'http');
+  // streamable-http is the MCP name of the http transport; configurations copied from server docs use it.
+  const type = entry.type === 'streamable-http' ? 'http' : entry.type;
+  const kind = type ?? (typeof entry.command === 'string' ? 'stdio' : 'http');
   if (kind === 'stdio' && typeof entry.command === 'string') return { kind, command: entry.command };
   if ((kind === 'http' || kind === 'sse') && typeof entry.url === 'string') return { kind, url: entry.url };
   throw new McpUsageError(`Server ${name} needs a command (stdio) or a url (http or sse)`);
 }
 
+/** A ${VAR:-default} takes the default when VAR is unset or empty, as in POSIX shells. */
 function expandVariables(name: string, value: string): string {
-  return value.replace(VARIABLE, (_match, variable: string) => {
+  return value.replace(VARIABLE, (_match, variable: string, fallback: string | undefined) => {
     const resolved = process.env[variable];
+    if (fallback !== undefined && (resolved === undefined || resolved === '')) return fallback;
     if (resolved === undefined) {
       throw new McpUsageError(`Server ${name} uses \${${variable}}, which is not set`);
     }
@@ -157,11 +162,11 @@ function adHocTarget(name: string, options: McpTargetOptions): ServerTarget | un
   if (options.stdio !== undefined && options.url !== undefined) {
     throw new McpUsageError('--stdio and --url cannot be combined');
   }
-  if (options.url !== undefined) return { name, entry: { url: options.url } };
+  if (options.url !== undefined) return { name, entry: { url: options.url }, adHoc: true };
   if (options.stdio === undefined) return undefined;
   const [command, ...args] = options.stdio.trim().split(/\s+/);
   if (!command) throw new McpUsageError('--stdio needs a command');
-  return { name, entry: { command, args } };
+  return { name, entry: { command, args }, adHoc: true };
 }
 
 function resolveTarget(name: string, options: McpTargetOptions): ServerTarget {
@@ -185,13 +190,15 @@ function requireCallSwitch(): void {
   }
 }
 
-/** Values that parse as JSON keep their type (3, true, {"a":1}); anything else is text. */
+/** Values that parse as JSON keep their type (3, true, {"a":1}); anything else is text. An integer beyond 2^53 is text too, since JSON.parse would round its digits. */
 function parseValue(text: string): unknown {
+  let parsed: unknown;
   try {
-    return JSON.parse(text);
+    parsed = JSON.parse(text);
   } catch {
     return text;
   }
+  return typeof parsed === 'number' && !Number.isSafeInteger(parsed) && /^-?\d+$/.test(text) ? text : parsed;
 }
 
 /** Builds the tool arguments from --args (a JSON object) and key=value pairs; a key given twice is a usage error. */
@@ -222,14 +229,23 @@ function isUnauthorized(error: unknown): boolean {
   return error instanceof Error && 'code' in error && error.code === 401;
 }
 
+/** The 401 message names the way out: OMC has no login of its own, so a configured server needs a token in its headers. */
+function unauthorizedMessage(target: ServerTarget): string {
+  const reason = 'omc mcp does not use the login of Claude Code and keeps no OAuth tokens';
+  if (target.adHoc) {
+    return `${target.name} answered 401 Unauthorized. An ad hoc --url sends no credentials, and ${reason}. Call the server from a Claude Code session, or add it to the Claude config with a token in its headers.`;
+  }
+  return `${target.name} answered 401 Unauthorized. ${reason}. Put a token in the server's headers in the Claude config or .mcp.json, or make the call from a Claude Code session.`;
+}
+
 /** Prints a failure and returns its exit code: 2 for a usage error, 1 for anything that went wrong while connecting or calling. */
-function reportFailure(error: unknown, serverName?: string): number {
+function reportFailure(error: unknown, target?: ServerTarget): number {
   if (error instanceof McpUsageError) {
     console.error(chalk.red(`Error: ${error.message}`));
     return 2;
   }
-  if (serverName !== undefined && isUnauthorized(error)) {
-    console.error(chalk.red(`Error: ${serverName} requires authorization. Run: claude mcp login ${serverName}`));
+  if (target !== undefined && isUnauthorized(error)) {
+    console.error(chalk.red(`Error: ${unauthorizedMessage(target)}`));
     return 1;
   }
   const message = error instanceof Error ? error.message : String(error);
@@ -269,13 +285,22 @@ function printResult(result: unknown, json: boolean | undefined): void {
   }
 }
 
+/** The transport of a listed server; an entry that names no usable transport is listed as unsupported, so one bad entry does not hide the rest. */
+function transportOf(server: ConfiguredServer): string {
+  try {
+    return resolveTransport(server.name, server.entry).kind;
+  } catch {
+    return 'unsupported';
+  }
+}
+
 /** Lists the servers of the Claude config and the project .mcp.json; reads the config only, starts nothing. */
 export async function runMcpServers(options: McpServersOptions): Promise<number> {
   try {
     const servers = [...configuredServers(process.cwd()).values()].map((server) => ({
       name: server.name,
       source: server.source,
-      transport: resolveTransport(server.name, server.entry).kind,
+      transport: transportOf(server),
     }));
     if (options.json) {
       console.log(JSON.stringify(servers, null, 2));
@@ -293,9 +318,10 @@ export async function runMcpServers(options: McpServersOptions): Promise<number>
 }
 
 export async function runMcpTools(name: string, options: McpToolsOptions): Promise<number> {
+  let target: ServerTarget | undefined;
   try {
     requireCallSwitch();
-    const target = resolveTarget(name, options);
+    target = resolveTarget(name, options);
     const tools = await withClient(target, listAllTools);
     if (options.json) {
       console.log(JSON.stringify(tools, null, 2));
@@ -305,20 +331,21 @@ export async function runMcpTools(name: string, options: McpToolsOptions): Promi
     for (const tool of tools) console.log(tool.description ? `${tool.name}  ${tool.description}` : tool.name);
     return 0;
   } catch (error) {
-    return reportFailure(error, name);
+    return reportFailure(error, target);
   }
 }
 
 export async function runMcpCall(name: string, tool: string, pairs: readonly string[], options: McpCallOptions): Promise<number> {
+  let target: ServerTarget | undefined;
   try {
     requireCallSwitch();
     const args = buildToolArguments(pairs, options.args);
-    const target = resolveTarget(name, options);
+    target = resolveTarget(name, options);
     const result = await withClient(target, (client) => client.callTool({ name: tool, arguments: args }));
     printResult(result, options.json);
     return (result as { isError?: boolean }).isError === true ? 1 : 0;
   } catch (error) {
-    return reportFailure(error, name);
+    return reportFailure(error, target);
   }
 }
 
@@ -337,7 +364,7 @@ export function addMcpCallCommands(mcp: Command): void {
     .description('List the tools of an MCP server')
     .option('--json', 'Print the tools as JSON')
     .option('--stdio <command>', 'Ad hoc stdio server: a command line, split on spaces; not saved')
-    .option('--url <url>', 'Ad hoc http or sse server; not saved')
+    .option('--url <url>', 'Ad hoc streamable HTTP server; not saved (for SSE, use a configured server with type sse)')
     .option('--allow-project-servers', 'Run a server defined in the project .mcp.json')
     .addHelpText('after', ENVIRONMENT_HELP)
     .action(async (server: string, options: McpToolsOptions) => {
@@ -350,7 +377,7 @@ export function addMcpCallCommands(mcp: Command): void {
     .option('--args <json>', 'Arguments as a JSON object; a key may not also be given as key=value')
     .option('--json', 'Print the full tool result as JSON')
     .option('--stdio <command>', 'Ad hoc stdio server: a command line, split on spaces; not saved')
-    .option('--url <url>', 'Ad hoc http or sse server; not saved')
+    .option('--url <url>', 'Ad hoc streamable HTTP server; not saved (for SSE, use a configured server with type sse)')
     .option('--allow-project-servers', 'Run a server defined in the project .mcp.json')
     .addHelpText('after', ENVIRONMENT_HELP)
     .action(async (server: string, tool: string, pairs: string[] | undefined, options: McpCallOptions) => {

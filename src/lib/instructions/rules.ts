@@ -31,6 +31,14 @@ function sanitizeRuleText(text: string): string {
   return redactTokens(stripped.replace(/\s+/g, ' ').trim());
 }
 
+/**
+ * Whether the memory can justify rules in an instruction file: it holds a directive (active or expired) or a manual
+ * note. Without one, the rules it writes would be none.
+ */
+export function memoryHoldsRuleSource(memory: ProjectMemory): boolean {
+  return memory.userDirectives.length > 0 || memory.customNotes.some((note) => note.source === 'manual');
+}
+
 /** The rules to write for `memory` at time `now`, in memory order, each id once. */
 export function collectRules(memory: ProjectMemory | null, now: number): InstructionRule[] {
   if (!memory) return [];

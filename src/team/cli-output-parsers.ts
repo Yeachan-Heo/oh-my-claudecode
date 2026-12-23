@@ -1,6 +1,5 @@
 /**
- * Output parsers shared by the built-in provider contracts and the
- * user-defined providers of `team.customProviders`.
+ * Output parsers of the built-in provider contracts.
  */
 
 /**

@@ -576,8 +576,6 @@ export interface TeamCustomProviderConfig {
   effortFlag?: string;
   promptModeFlag?: string;
   supportsPromptMode?: boolean;
-  /** `jsonl-last-message`: the last assistant message is read from JSON lines, as the codex parser does. */
-  outputFormat?: 'text' | 'jsonl-last-message';
 }
 
 /** `team` config block in PluginConfig. */

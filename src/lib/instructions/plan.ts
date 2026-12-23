@@ -14,10 +14,13 @@ export interface InstructionPlan {
   removed: string[];
 }
 
+/** A block line without the '\r' that ends it in a CRLF file, so the comparison and the diff see the same text. */
+const stripCr = (line: string): string => line.replace(/\r$/, '');
+
 export function planInstructionFile(current: string, rules: InstructionRule[]): InstructionPlan {
   const after = applyInstructionBlock(current, renderRuleLines(rules));
-  const before = readInstructionBlock(current) ?? [];
-  const next = readInstructionBlock(after) ?? [];
+  const before = (readInstructionBlock(current) ?? []).map(stripCr);
+  const next = (readInstructionBlock(after) ?? []).map(stripCr);
   return {
     after,
     added: next.filter((line) => !before.includes(line)),
