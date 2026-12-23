@@ -83,8 +83,7 @@ const BUDGET_BYTES: Record<string, number> = {
   archive: 900,
   conflict: 1300,
   github: 900,
-  // 626 bytes is the telegram_send_file entry as recorded in 465f15058 (git log -S); the 26 bytes over the r3 base's 600 are unexplained.
-  telegram: 626,
+  telegram: 600,
   codegraph: 900,
   hindsight: 1200,
   research: 3100,
@@ -182,7 +181,6 @@ describe('OMC_ENABLE_TOOLS budget', () => {
   // of them fails here until the group leaves this list. Every other group must list at least one tool, so a row that stops
   // registering its tools, or a tool that loses its category, fails the budget test rather than passing on zero bytes.
   const GROUPS_WITHOUT_TOOLS = [
-    'conflict',
     'image',
   ];
   const toolsOfGroup = (group: string) =>
