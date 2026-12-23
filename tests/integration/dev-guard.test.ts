@@ -425,6 +425,7 @@ describe('/dev guard: device commands and wrappers', () => {
     'cryptsetup luksFormat /dev/urandom', 'cryptsetup -q luksFormat /dev/stdin --key-file /tmp/k < /dev/sdb', 'cryptsetup luksAddKey /dev/stdin disk.img',
     'cryptsetup luksHeaderRestore /dev/stdin --header-backup-file /tmp/h.img',
     'cryptsetup -I sha256 luksFormat /dev/sdb1', 'cryptsetup --integrity sha256 luksFormat /dev/sdb1', 'cryptsetup --integrity=sha256 luksFormat /dev/sdb1',
+    'cryptsetup luksFormat --sector-size 4096 /dev/stdin < /dev/sdb', 'cryptsetup create x /dev/stdin', 'cryptsetup token import /dev/stdin',
   ])('refuses %j', (command) => {
     const v = verdict(command);
     expect(v.decision, `not refused: ${JSON.stringify(command)}`).toBe('deny');
@@ -452,6 +453,7 @@ describe('/dev guard: device commands and wrappers', () => {
     'cd "$DIR" && cryptsetup close name', 'cd "$DIR" && cryptsetup open /tmp/disk.img name',
     'cryptsetup -I sha256 luksDump /dev/sdb1', 'cryptsetup --integrity sha256 luksDump /dev/sdb1', 'cryptsetup --integrity=sha256 luksDump /dev/sdb1',
     'cryptsetup luksFormat disk.img /dev/stdin', "su --session-command 'ls /dev' root", 'runuser -u root --session-command "ls /dev/shm"',
+    'cryptsetup luksFormat --sector-size 4096 disk.img /dev/urandom',
   ])('allows %j', (command) => {
     const v = verdict(command);
     expect(v.checks, `false refusal: ${JSON.stringify(command)} -> ${v.reason}`).not.toContain('dev-path');

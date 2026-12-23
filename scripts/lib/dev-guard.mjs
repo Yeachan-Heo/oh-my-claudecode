@@ -12,7 +12,7 @@
 // eval with literal arguments, a script given to a shell as here-document or here-string, ssh with a remote command, and the
 // wrappers sudo, doas, env, command, builtin, exec, nice, ionice, nohup, timeout, stdbuf, setsid, time, coproc, xargs, flock, runuser and busybox.
 // Also refused with a path under /dev: mkfs*, mke2fs, wipefs (erasing forms), fdisk, sfdisk, gdisk, parted (not their listing forms), mkswap, blkdiscard,
-// losetup (not its listing forms and the status of one device) and cryptsetup (its actions that only read pass; any other action refuses a path under /dev among its operands, except /dev/urandom, /dev/random and /dev/stdin in the key position (the operand after the device), which a key is read from),
+// losetup (not its listing forms and the status of one device) and cryptsetup (its actions that only read pass; any other action refuses a path under /dev among its operands, except /dev/urandom, /dev/random and /dev/stdin in the key position (the operand after the device, and only for luksFormat, luksAddKey, luksRemoveKey and luksChangeKey), which a key is read from),
 // tar and bsdtar extracting with -C or --directory (not to the standard output; with -P or --absolute-names a member with a leading slash is judged by
 // its own name and no named member is refused; the texts that tar runs, as the compress program of -I and --use-compress-program, --to-command (only when extracting to files), exec= of --checkpoint-action and the volume scripts of -F, --info-script and --new-volume-script, are scanned like eval), unzip -d (also the members named after the archive, joined
 // with the directory in force at them, after --strip-components for tar, without the members that a literal --exclude of tar names and
@@ -131,8 +131,10 @@ const devChangedIn = (value, follow = true, strict = false) => { const p = devPa
 const devLexicalIn = (value) => { const p = devPathOf(value, true, false); return p && !DEV_SCRATCH.test(p) && p !== '/dev/shm' ? p : null; }; // the text of an absolute path only: for the words of a command that are no operation target
 const devWritten = (value) => { const p = devPathOf(value); return p && !DEV_SINK.test(p) && !DEV_SCRATCH.test(p) ? p : null; }; // a path a redirect, tee or dd may not write
 
-// The /dev path a cryptsetup operand names, null when none. A key source (random bytes and stdin) is exempt only at the key position (keyAt: the operand after the device); the device itself is never exempt.
+// The /dev path a cryptsetup operand names, null when none. A key source (random bytes and stdin) is exempt only at the key position (keyAt: the operand after the device, only in CRYPTSETUP_KEY_FILE_ACTIONS); the device itself is never exempt.
 const CRYPTSETUP_KEY_SOURCE = new Set(['/dev/urandom', '/dev/random', '/dev/stdin']);
+// The actions whose operand after the device is a key file; no other action has a key position.
+const CRYPTSETUP_KEY_FILE_ACTIONS = new Set(['luksFormat', 'luksAddKey', 'luksRemoveKey', 'luksChangeKey']);
 const cryptsetupTarget = (value, keyAt) => { const p = devPathOf(value); return p === null ? devUnknownDir(value, true) : ((keyAt && CRYPTSETUP_KEY_SOURCE.has(p)) || DEV_SCRATCH.test(p) ? null : p); };
 
 // The directory that env -C TARGET starts its command in: TARGET (relative to base, or to the directory in force), null when it cannot be told.
@@ -656,14 +658,15 @@ function devExtraCommand(name, args) {
     return detaching || attaching ? hit(firstChanged([...loopdevs, ...operands])) : null;
   }
   if (name === 'cryptsetup') { // the first operand is the action: the actions that only read pass, but the header backup file they write is checked; any other action changes the devices it is given
-    const { shorts, longs, operands, values } = parseGetopt(args, 'cshdiStMoblTpI', ['--cipher', '--key-size', '--hash', '--iter-time', '--key-slot', '--key-file', '--type', '--timeout', '--header-backup-file', '--header', '--offset', '--size', '--keyfile-size', '--tries', '--keyfile-offset', '--token-id', '--volume-key-file', '--skip', '--pbkdf', '--align-payload', '--integrity']);
+    const { shorts, longs, operands, values } = parseGetopt(args, 'cshdiStMoblTpI', ['--cipher', '--key-size', '--hash', '--iter-time', '--key-slot', '--key-file', '--type', '--timeout', '--header-backup-file', '--header', '--offset', '--size', '--keyfile-size', '--tries', '--keyfile-offset', '--token-id', '--volume-key-file', '--skip', '--pbkdf', '--align-payload', '--integrity', '--sector-size', '--label', '--subsystem', '--uuid', '--pbkdf-memory', '--pbkdf-parallel', '--pbkdf-force-iterations', '--master-key-file', '--keyslot-cipher', '--keyslot-key-size', '--new-keyfile', '--new-keyfile-size', '--new-keyfile-offset', '--new-key-slot', '--new-key-size', '--new-key-description', '--new-token-id', '--new-volume-key-file', '--new-volume-key-keyring', '--priority', '--key-description', '--integrity-key-size', '--luks2-metadata-size', '--luks2-keyslots-size', '--device-size', '--active-name', '--resilience', '--resilience-hash', '--reduce-device-size', '--hotzone-size', '--block-size', '--progress-frequency', '--json-file', '--token-type', '--veracrypt-pim', '--volume-key-keyring', '--link-vk-to-keyring', '--external-tokens-path']);
     if (shorts.some((c) => c === 'V') || longs.some((l) => longIs(l, '--help', 3) || longIs(l, '--version', 3))) return null; // -h is the hash here, a value letter
     const read = CRYPTSETUP_READ.has(operands[0]) || (operands[0] === 'luksUUID' && !longs.some((l) => longIs(l, '--uuid', 3)));
-    // every operand after the action is a target, a key file too (luksFormat disk.img /dev/sdb1 would hand the device over as the key); a key source is no target only as the key file (the operand after the device), never as the device.
+    // every operand after the action is a target, a key file too (luksFormat disk.img /dev/sdb1 would hand the device over as the key); a key source is no target only as the key file (the operand after the device, for the actions in CRYPTSETUP_KEY_FILE_ACTIONS), never as the device.
     // The action is no path: a relative word there is not read (a cd the guard cannot follow would refuse the action name), an absolute one is. The mapping name
     // of close and open is no path either (close: the name; open: the device, then the name), so it is no target.
     const nameAt = operands[0] === 'close' || operands[0] === 'luksClose' ? 1 : (operands[0] === 'open' || operands[0] === 'luksOpen' ? 2 : -1);
-    const targets = read ? [] : operands.flatMap((o, i) => (i > 0 || o.startsWith('/')) && i !== nameAt ? [[o, i === 2]] : []); // [operand, key position]
+    const keyAction = CRYPTSETUP_KEY_FILE_ACTIONS.has(operands[0]);
+    const targets = read ? [] : operands.flatMap((o, i) => (i > 0 || o.startsWith('/')) && i !== nameAt ? [[o, keyAction && i === 2]] : []); // [operand, key position]
     const headers = values.filter(([key]) => key === '--header').map(([, value]) => value); // a detached header the action writes
     const backups = values.filter(([key]) => key === '--header-backup-file').map(([, value]) => value);
     for (const [o, keyAt] of targets) { const d = cryptsetupTarget(o, keyAt); if (d) return hit(d); }
