@@ -554,10 +554,12 @@ describe("pruneCheckpoints and checkpointIdForTurn", () => {
     expect(() => checkpointIdForTurn(dir, 9)).toThrow(CheckpointError);
   });
 
-  it("refuses a turn that two sessions have, lists them, and picks one with the session option", () => {
+  it("refuses a turn that two sessions have, lists them, and picks one with the session option", async () => {
     const dir = makeRepo();
     const older = recordTurnPoint(dir, "s-old", 1, "auto t1 s-old/main: task");
     writeFileSync(join(dir, "base.txt"), "v2\n");
+    // Dates are second-resolution: wait so the listing is told apart by age, oldest first.
+    await new Promise((resolve) => setTimeout(resolve, 1100));
     const newer = recordTurnPoint(dir, "s-new", 1, "auto t1 s-new/main: task");
 
     expect(() => checkpointIdForTurn(dir, 1)).toThrow(/--session[\s\S]*s-old[\s\S]*s-new/);

@@ -515,15 +515,22 @@ export function checkpointIdForTurn(
   turn: number,
   options: { shadowFallback?: boolean; session?: string } = {},
 ): string {
-  const firstOfSession = new Map<string, CheckpointEntry>();
   const repo = resolveRepo(cwd, options.shadowFallback === true);
-  const turnRefs = git(repo, ["for-each-ref", "--format=%(refname)%09%(objectname)%09%(creatordate:iso-strict)%09%(subject)", TURN_PREFIX]);
+  const turnRefs = git(repo, ["for-each-ref", "--format=%(refname)%09%(objectname)%09%(creatordate:unix)%09%(creatordate:iso-strict)%09%(subject)", TURN_PREFIX]);
+  const found: { session: string; date: number; entry: CheckpointEntry }[] = [];
   for (const line of turnRefs.split("\n")) {
-    const [ref, sha, createdAt, subject = ""] = line.split("\t");
+    const [ref, sha, unix, createdAt, subject = ""] = line.split("\t");
     const match = TURN_REF.exec(ref ?? "");
     if (!match || Number(match[2]) !== turn) continue;
-    firstOfSession.set(match[1], { id: sha.slice(0, 12), createdAt, label: subject.replace(/^omc checkpoint: /, "") });
+    found.push({
+      session: match[1],
+      date: Number(unix),
+      entry: { id: sha.slice(0, 12), createdAt, label: subject.replace(/^omc checkpoint: /, "") },
+    });
   }
+  // Oldest turn first, so the sessions are listed in the order their turns started; equal dates fall back to the session name.
+  found.sort((a, b) => a.date - b.date || (a.session < b.session ? -1 : a.session > b.session ? 1 : 0));
+  const firstOfSession = new Map(found.map((item): [string, CheckpointEntry] => [item.session, item.entry]));
   if (options.session !== undefined) {
     const entry = firstOfSession.get(options.session);
     if (!entry) throw new CheckpointError(`no automatic checkpoint for turn ${turn} in session ${options.session}`);
