@@ -667,11 +667,17 @@ function within(spec: string, file: string): boolean {
 function planPathRestore(repo: Repo, full: string, preTree: string, targets: readonly PathTarget[]): PathPlan {
   // Each listing is read once; the checks are lookups in these, never a git call per file.
   const checkpoint = new Map<string, { mode: string; sha: string }>();
-  for (const record of gitBytes(repo, ["ls-tree", "-r", "-z", full]).toString("utf8").split("\0")) {
+  // Names that are not valid UTF-8 do not survive decoding: their lookup on disk would miss the real file.
+  const undecodable = new Set<string>();
+  // latin1 maps every byte to one character, so the UTF-8 round trip below shows whether decoding lost any.
+  for (const record of gitBytes(repo, ["ls-tree", "-r", "-z", full]).toString("latin1").split("\0")) {
     if (record === "") continue;
     const tab = record.indexOf("\t");
     const [mode, , sha] = record.slice(0, tab).split(" ");
-    checkpoint.set(record.slice(tab + 1), { mode, sha });
+    const raw = Buffer.from(record.slice(tab + 1), "latin1");
+    const file = raw.toString("utf8");
+    if (!Buffer.from(file, "utf8").equals(raw)) undecodable.add(file);
+    checkpoint.set(file, { mode, sha });
   }
   const snapshot = new Set(gitBytes(repo, ["ls-tree", "-r", "-z", "--name-only", preTree]).toString("utf8").split("\0").filter(Boolean));
   const remove = new Set(
@@ -685,6 +691,9 @@ function planPathRestore(repo: Repo, full: string, preTree: string, targets: rea
   );
   const restore: string[] = [];
   for (const target of targets) {
+    if ([...undecodable].some((file) => within(target.spec, file))) {
+      throw new CheckpointError(`path "${target.path}" holds a name that is not valid UTF-8 in the checkpoint; nothing was changed`);
+    }
     const files = [...checkpoint].filter(([file]) => within(target.spec, file));
     if (files.length === 0 && ![...remove].some((file) => within(target.spec, file))) {
       throw new CheckpointError(
@@ -737,6 +746,8 @@ function checkRestoredFile(
   const stats = lstatSync(abs, { throwIfNoEntry: false });
   if (!stats) return;
   if (stats.isDirectory()) {
+    // A submodule is a gitlink: the snapshot holds its commit, not its files, so its directory is not searched.
+    if (entry.mode === "160000") return;
     if (!holdsOnlySnapshotFiles(worktree, file, snapshot)) {
       throw new CheckpointError(`"${file}" is a directory holding files the snapshot does not hold; nothing was changed`);
     }
@@ -785,7 +796,7 @@ function applyPathRestore(repo: Repo, full: string, plan: PathPlan): void {
     }
   }
   if (plan.restore.length > 0) {
-    git(repo, ["restore", "--source", full, "--staged", "--worktree", "--", ...plan.restore.map((spec) => `:(literal)${spec}`), OMC_STATE_EXCLUDE]);
+    git(repo, ["restore", "--source", full, "--staged", "--worktree", "--no-recurse-submodules", "--", ...plan.restore.map((spec) => `:(literal)${spec}`), OMC_STATE_EXCLUDE]);
   }
 }
 
