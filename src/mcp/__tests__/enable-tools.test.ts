@@ -233,7 +233,7 @@ describe('OMC_ENABLE_TOOLS budget', () => {
 
   it('names every group that this tree registers behind a gate or by plain enablement, under every gate on', () => {
     expect(optInInstructions(buildAllTools(ALL_GATES))).toBe(
-      'Opt-in tool groups on: sqlite, mermaid, archive, conflict, github, github-write, telegram, codegraph, hindsight, research, ssh, remote, path, geoip, memory-directives, patch, encoding, acp, binary, sandbox, effect, artifact, review, secrets, custom, document',
+      'Opt-in tool groups on: sqlite, mermaid, archive, conflict, github, github-write, telegram, codegraph, hindsight, research, ssh, remote, image, path, geoip, memory-directives, patch, encoding, acp, binary, sandbox, effect, artifact, custom, document, review, secrets',
     );
   });
 
