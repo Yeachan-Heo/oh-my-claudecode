@@ -18,6 +18,9 @@ const { tmpdir } = require('node:os');
 const { join } = require('node:path');
 const { ProfileError, loadProfile, stateDirOf } = require('./lib/profile.cjs');
 const { usesTranslation } = require('./lib/wire.cjs');
+const { hardenWindowsExeSearch } = require('../lib/windows-search.cjs');
+
+hardenWindowsExeSearch();
 
 const PROXY = join(__dirname, 'provider-proxy.mjs');
 const LAUNCH = join(__dirname, 'provider-launch.cjs');
