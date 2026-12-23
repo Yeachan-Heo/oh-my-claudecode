@@ -1401,6 +1401,7 @@ Marketplace/plugin installs compact the native plugin `skills/*/SKILL.md` files 
 | `api-design`              | Review an API against seven rules (consumer, naming, input, output, errors, versioning, docs); lists violations, never edits | `/oh-my-claudecode:api-design`              |
 | `agent-doc-discipline`    | Writing-time discipline for agent-facing documents: checkable rules with a why, steps first, one meaning one home | `/oh-my-claudecode:agent-doc-discipline` |
 | `agent-quality`           | Manual checklist for a session that feels less capable: model, context pressure, compaction, memory, skills | `/oh-my-claudecode:agent-quality`           |
+| `delegate`                | Permission levels for a delegate agent that acts through its own service account (mail, calendar) reached via an MCP server. Manual only | `/oh-my-claudecode:delegate`                |
 | `agent-reproduce-align`   | Manual parity loop with a reference agent (codex, claude-code): compare normalized traces, patch until the contract matches | `/oh-my-claudecode:agent-reproduce-align` |
 | `agent-reproduce-feature` | Manual capture of a reference agent feature: HTTP via mitmproxy, terminal via tmux, state diff | `/oh-my-claudecode:agent-reproduce-feature` |
 | `agent-topology`          | Audit whether a multi-agent setup earns its coordination cost, boundary by boundary, against the single-expert null | `/oh-my-claudecode:agent-topology` |

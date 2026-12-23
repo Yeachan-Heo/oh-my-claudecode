@@ -18,26 +18,53 @@ import { classifyDelegateTool, DELEGATE_CONFIG_RELATIVE_PATH, findDelegateConfig
 import { appendRegularFile } from './regular-file.mjs';
 import { walkKernelPath, WRITE_TOOLS } from './kernel-path.mjs';
 import { resolveJevLogMaxBytes, rotateJevLog } from '../jev-resolve.mjs';
+import { parseOcPath } from '../../dist/tools/oc-path/oc-path.js';
 
 const LEVEL_1_SEND_REASON = '[DELEGATE] level 1 allows read and draft only';
 const JOURNALED_CLASSES = new Set(['send', 'draft', 'admin', 'hardBlock']);
 const SHELL_TOOLS = new Set(['Bash', 'Monitor', 'PowerShell']);
 const DELEGATE_FILE_NAME = 'delegate.jsonc';
 const DELEGATE_FILE_SUFFIX = (sep + DELEGATE_CONFIG_RELATIVE_PATH).toLowerCase();
+const OC_PATH_TOOL = /(^|__)oc_path$/;
+const AST_GREP_REPLACE_TOOL = /(^|__)ast_grep_replace$/;
+const LSP_REPLACE_SYMBOL_TOOL = /(^|__)lsp_replace_symbol$/;
 const DELEGATE_FILE_REASON = '[DELEGATE] the delegate file .omc/delegate.jsonc is changed outside the session only. A shell command that names it is refused too, even to read it: read the file with the Read tool.';
 
 // A write tool aimed at the delegate file, or a shell tool (Bash, Monitor, PowerShell) whose command names it, in any case: the file
 // is changed outside the session only. A write target is refused when the path as written ends in .omc/delegate.jsonc, when the
 // kernel reaches a path that does (links followed, and the file need not exist yet), or when it reaches the same file as the delegate
 // file that governs the session (findDelegateConfigPath, expanded the same way). When the walk fails, the path as written is compared.
-// `writeTargets` are the absolute targets the hook reads from every other writer (patch, text and conflict_resolve tools).
+// `writeTargets` are the absolute targets the hook reads from the patch, text and conflict_resolve tools. The tools that name
+// their file in the input are read by namedWriteTargets.
 // The shell match is by name only: a command that reaches the file another way is not caught, and the permission rules are
 // the boundary there.
+// The files a call of oc_path, ast_grep_replace or lsp_replace_symbol writes, named in its input, as absolute paths. A call that
+// writes nothing names none. oc_path writes only for action set without dryRun true (src/tools/oc-path/tool-run.ts); its file is
+// read with the parser the tool uses (parseOcPath), and an address that does not parse writes nothing. ast_grep_replace previews
+// unless dryRun is false (src/tools/ast-tools.ts: dryRun defaults to true) and writes the path it is given. lsp_replace_symbol
+// writes its file (it refuses unless OMC_LSP_APPLY=1, which the hook does not read).
+function namedWriteTargets(toolName, input, cwd) {
+  if (OC_PATH_TOOL.test(toolName)) {
+    if (input.action !== 'set' || input.dryRun === true || typeof input.address !== 'string') return [];
+    try {
+      return [resolve(cwd, parseOcPath(input.address).file)];
+    } catch {
+      return [];
+    }
+  }
+  if (AST_GREP_REPLACE_TOOL.test(toolName)) {
+    if (input.dryRun === undefined || input.dryRun) return [];
+    return typeof input.path === 'string' ? [resolve(cwd, input.path)] : [];
+  }
+  if (LSP_REPLACE_SYMBOL_TOOL.test(toolName)) return typeof input.file === 'string' ? [resolve(cwd, input.file)] : [];
+  return [];
+}
+
 function namesDelegateFile(toolName, data, cwd, writeTargets) {
   const input = data?.tool_input ?? data?.toolInput ?? {};
   if (SHELL_TOOLS.has(toolName)) return typeof input.command === 'string' && input.command.toLowerCase().includes(DELEGATE_FILE_NAME);
   const own = WRITE_TOOLS.has(toolName) ? input.file_path ?? input.notebook_path : undefined;
-  const targets = typeof own === 'string' ? [resolve(cwd, own), ...writeTargets] : writeTargets;
+  const targets = [...(typeof own === 'string' ? [resolve(cwd, own)] : []), ...namedWriteTargets(toolName, input, cwd), ...writeTargets];
   return targets.some((path) => {
     const reached = (walkKernelPath(path, cwd) ?? path).toLowerCase();
     if (path.toLowerCase().endsWith(DELEGATE_FILE_SUFFIX) || reached.endsWith(DELEGATE_FILE_SUFFIX)) return true;

@@ -222,6 +222,67 @@ describe('delegate guard in the PreToolUse hook (sub-step 2)', () => {
     });
   });
 
+  it('denies apply_patch naming the delegate file from a subdirectory of its git working tree', async () => {
+    const project = makeProject({ level: 3, tools: TOOLS });
+    execFileSync('git', ['init', '-q'], { cwd: project.cwd });
+    const sub = join(project.cwd, 'src', 'deep');
+    mkdirSync(sub, { recursive: true });
+    const input = '*** Begin Patch\n*** Update File: .omc/delegate.jsonc\n@@\n-{}\n+{"level":1}\n*** End Patch';
+    const output = await runHook(project, { cwd: sub, tool_name: 'mcp__t__apply_patch', tool_input: { input } }, {}, sub);
+    expect(output.hookSpecificOutput).toMatchObject({
+      permissionDecision: 'deny',
+      permissionDecisionReason: expect.stringContaining('changed outside the session only'),
+    });
+  });
+
+  it('denies oc_path set on the delegate file and passes its dryRun preview', async () => {
+    const project = makeProject({ level: 3, tools: TOOLS });
+    const set = { action: 'set', address: 'oc://".omc/delegate.jsonc"/level', value: '1' };
+    const denied = await runHook(project, { tool_name: 'mcp__t__oc_path', tool_input: set });
+    expect(denied.hookSpecificOutput).toMatchObject({
+      permissionDecision: 'deny',
+      permissionDecisionReason: expect.stringContaining('changed outside the session only'),
+    });
+    const preview = await runHook(project, { tool_name: 'mcp__t__oc_path', tool_input: { ...set, dryRun: true } });
+    expect(preview.hookSpecificOutput?.permissionDecision).not.toBe('deny');
+  });
+
+  it('denies ast_grep_replace with dryRun false on the delegate file and passes its default preview', async () => {
+    const project = makeProject({ level: 3, tools: TOOLS });
+    const input = { pattern: '$A', replacement: '$A', language: 'json', path: '.omc/delegate.jsonc' };
+    const denied = await runHook(project, { tool_name: 'mcp__t__ast_grep_replace', tool_input: { ...input, dryRun: false } });
+    expect(denied.hookSpecificOutput).toMatchObject({
+      permissionDecision: 'deny',
+      permissionDecisionReason: expect.stringContaining('changed outside the session only'),
+    });
+    const preview = await runHook(project, { tool_name: 'mcp__t__ast_grep_replace', tool_input: input });
+    expect(preview.hookSpecificOutput?.permissionDecision).not.toBe('deny');
+  });
+
+  it('denies lsp_replace_symbol on the delegate file', async () => {
+    const project = makeProject({ level: 3, tools: TOOLS });
+    const tool_input = { file: '.omc/delegate.jsonc', symbol: 'level', new_body: 'level: 1' };
+    const output = await runHook(project, { tool_name: 'mcp__t__lsp_replace_symbol', tool_input });
+    expect(output.hookSpecificOutput).toMatchObject({
+      permissionDecision: 'deny',
+      permissionDecisionReason: expect.stringContaining('changed outside the session only'),
+    });
+  });
+
+  it('lets plain writes to other files through the hook', async () => {
+    const project = makeProject({ level: 3, tools: TOOLS });
+    const writes = [
+      { tool_name: 'Write', tool_input: { file_path: join(project.cwd, 'notes.md'), content: 'x' } },
+      { tool_name: 'mcp__t__oc_path', tool_input: { action: 'set', address: 'oc://"config.jsonc"/level', value: '1' } },
+      { tool_name: 'mcp__t__ast_grep_replace', tool_input: { pattern: '$A', replacement: '$A', language: 'json', path: 'config.json', dryRun: false } },
+      { tool_name: 'mcp__t__apply_patch', tool_input: { input: '*** Begin Patch\n*** Update File: notes.md\n@@\n-x\n+y\n*** End Patch' } },
+    ];
+    for (const { tool_name, tool_input } of writes) {
+      const output = await runHook(project, { tool_name, tool_input });
+      expect(output.hookSpecificOutput?.permissionDecision, tool_name).not.toBe('deny');
+    }
+  });
+
   it('finds the delegate file from a subdirectory of its git working tree', async () => {
     const project = makeProject({ level: 1, tools: TOOLS });
     execFileSync('git', ['init', '-q'], { cwd: project.cwd });
@@ -245,6 +306,13 @@ describe('delegate file lookup and self-protection', () => {
     mkdirSync(sub, { recursive: true });
     const data = { session_id: 'session-1', tool_input: { body: 'x' } };
     expect(delegateGuardDenial('mcp__gmail__send_message', data, { ...options(project), cwd: sub })).toBe('[DELEGATE] level 1 allows read and draft only');
+  });
+
+  it('refuses oc_path set on the delegate file and reads it through resolve', () => {
+    const project = makeProject({ level: 3, tools: TOOLS });
+    const set = { action: 'set', address: 'oc://".omc/delegate.jsonc"/level', value: '1' };
+    expect(delegateGuardDenial('mcp__t__oc_path', { tool_input: set }, options(project))).toContain('changed outside the session only');
+    expect(delegateGuardDenial('mcp__t__oc_path', { tool_input: { ...set, action: 'resolve' } }, options(project))).toBeNull();
   });
 
   it('does not read a delegate file above a directory outside any working tree', () => {
