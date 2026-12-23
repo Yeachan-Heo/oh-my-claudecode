@@ -1102,6 +1102,37 @@ describe.skipIf(process.platform === 'win32')('change window repository hooks', 
     expect(ledgerEntries(repo)[0].state).toBe('pending');
   });
 
+  it('reopens a refused change with the tracking ref of the new refusal', () => {
+    const repo = makeRepo();
+    const remote = mkdtempSync(join(tmpdir(), 'omc-change-window-remote-'));
+    dirs.push(remote);
+    git(remote, ['init', '-q', '--bare']);
+    git(repo, ['remote', 'add', 'origin', remote]);
+    stageFile(repo, 'a.txt');
+    setNow(AFTER);
+    git(repo, ['commit', '-q', '-m', 'first']);
+    const first = git(repo, ['rev-parse', 'HEAD']).trim();
+    git(repo, ['push', '-q', 'origin', 'HEAD:refs/heads/x']);
+    stageFile(repo, 'b.txt');
+    git(repo, ['commit', '-q', '-m', 'second']);
+    git(repo, ['push', '-q', 'origin', 'HEAD:refs/heads/x']);
+    stageFile(repo, 'c.txt');
+    git(repo, ['commit', '-q', '-m', 'third']);
+    expect(changeWindowInstall({ cwd: repo, ...WEEKDAY_WINDOW, out: captured().out })).toBe(0);
+
+    setNow(INSIDE);
+    expect(gitResult(repo, ['push', '-q', 'origin', 'HEAD:refs/heads/x']).status).not.toBe(0);
+    const id = ledgerEntries(repo)[0].change_id as string;
+    expect(changeWindowResolve({ cwd: repo, id, as: 'dropped', out: captured().out })).toBe(0);
+
+    // The tracking ref moves back to the first commit, then the same change is refused again.
+    git(repo, ['update-ref', 'refs/remotes/origin/x', first]);
+    expect(gitResult(repo, ['push', '-q', 'origin', 'HEAD:refs/heads/x']).status).not.toBe(0);
+    expect(ledgerEntries(repo)).toHaveLength(1);
+    expect(ledgerEntries(repo)[0].state).toBe('pending');
+    expect((ledgerEntries(repo)[0].pushes as unknown as Array<{ trackedSha: string }>)[0].trackedSha).toBe(first);
+  });
+
   it('does not land a recorded change on a clean checkout at reconcile', () => {
     const repo = makeRepo();
     stageFile(repo, 'a.txt');

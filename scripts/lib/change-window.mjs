@@ -852,7 +852,7 @@ function recordChange(root, kind, identity, now) {
   if (existing) {
     if (existing.state === 'pending') return existing;
     // The same change refused again is open again: the operation was refused, so the change is still not delivered.
-    const reopened = { ...existing, state: 'pending', resolvedAt: undefined };
+    const reopened = { ...existing, ...identity, state: 'pending', resolvedAt: undefined };
     writeLedger(root, entries.map((entry) => (entry.change_id === changeId ? reopened : entry)));
     return reopened;
   }
