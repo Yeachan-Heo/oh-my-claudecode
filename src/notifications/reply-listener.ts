@@ -2596,8 +2596,9 @@ interface TelegramVoiceMedia {
 
 /**
  * Transcribes one Telegram voice message and injects it as "[voice] <text>". The offset is persisted before the
- * download (AT-MOST-ONCE). Each refusal or failure is logged and leaves nothing in the pane. The transcription
- * runs inside the poll loop, so its 60 s limit bounds how long the loop waits.
+ * download (AT-MOST-ONCE). Each refusal or failure is logged and leaves nothing in the pane. Each network and
+ * process step has a 60 s limit, and the steps run in sequence inside the poll loop, so one voice message can hold the
+ * loop for several minutes.
  */
 async function handleTelegramVoice(
   config: ReplyListenerDaemonConfig,
@@ -2635,7 +2636,8 @@ async function handleTelegramVoice(
     const oggPath = join(workDir, "voice.oga");
     const wavPath = join(workDir, "voice.wav");
     await downloadTelegramFile(config.telegramBotToken ?? "", media.file_id, oggPath);
-    await runFfmpeg(["-i", oggPath, "-ar", "16000", "-ac", "1", wavPath]);
+    // -t caps the WAV at the limit the duration check enforces, so a file that understates its duration cannot grow past it.
+    await runFfmpeg(["-i", oggPath, "-t", String(VOICE_MAX_SECONDS), "-ar", "16000", "-ac", "1", wavPath]);
     const transcript = await transcribe(wavPath);
     if (transcript.text === "") {
       log(`${label} produced no text; nothing injected`);
@@ -2652,6 +2654,7 @@ async function handleTelegramVoice(
       state.messagesInjected++;
       state.voiceOrigin = { at: new Date().toISOString(), sessionId: mapping.sessionId };
       writeDaemonState(state);
+      await acknowledgeTelegramInjection(config, messageId, `[voice] ${transcript.text}`);
     } else {
       state.errors++;
     }
