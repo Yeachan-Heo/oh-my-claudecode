@@ -52,6 +52,8 @@ export const TOOL_CATEGORIES = {
   DOCUMENT: 'document',
   HOMEASSISTANT: 'homeassistant',
   VOICE: 'voice',
+  REVIEW: 'review',
+  SECRETS: 'secrets',
 } as const;
 export type ToolCategory = typeof TOOL_CATEGORIES[keyof typeof TOOL_CATEGORIES];
 

@@ -25,6 +25,7 @@ const DISABLE_TOOLS_GROUP_MAP = {
   'repo-map': 'repo-map',
   'agent': 'agent',
   'report-metric': 'report-metric',
+  'review': 'review',
   'sqlite': 'sqlite',
   'mermaid': 'mermaid',
   'archive': 'archive',
@@ -53,6 +54,7 @@ const DISABLE_TOOLS_GROUP_MAP = {
   'document': 'document',
   'homeassistant': 'homeassistant',
   'voice': 'voice',
+  'secrets': 'secrets',
 };
 
 // Groups that are off until OMC_ENABLE_TOOLS names them.
@@ -83,6 +85,8 @@ const OPT_IN_GROUPS = [
   'document',
   'homeassistant',
   'voice',
+  'review',
+  'secrets',
 ];
 
 function parseGroupList(value) {

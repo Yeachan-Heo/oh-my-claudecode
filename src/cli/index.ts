@@ -74,6 +74,7 @@ import {
 } from './commands/jev-onnx.js';
 import { runTmpCommand, type TmpAction } from './commands/tmp.js';
 import { presenceCommand } from './commands/presence.js';
+import { secretCommand } from './commands/secret.js';
 import { prPrecheckCommand } from './commands/pr-precheck.js';
 import { capabilitiesCheckCommand, capabilitiesLockCommand } from './commands/capabilities.js';
 import { publicCheckCommand } from './commands/public-check.js';
@@ -81,6 +82,7 @@ import { secretsCheckCommand } from './commands/secrets.js';
 import { buildPolicyCommand } from './commands/policy.js';
 import { sessionSearchCommand } from './commands/session-search.js';
 import { sessionFrictionReportCommand } from './commands/session-friction-report.js';
+import { SPARKSHELL_USAGE, sparkshellCommand } from './commands/sparkshell.js';
 import { memoryDirectivesListCommand, memoryDirectivesRemoveCommand } from './commands/memory-directives.js';
 import { captureTerminalCommand } from './commands/capture-terminal.js';
 import { sessionImportCommand } from './commands/session-import.js';
@@ -115,6 +117,7 @@ import { ralphthonCommand } from './commands/ralphthon.js';
 import { ultragoalCommand, ULTRAGOAL_HELP } from './commands/ultragoal.js';
 import { extragoalCommand, EXTRAGOAL_HELP } from './commands/extragoal.js';
 import { plansCommand, plansCommandEnabled } from './commands/plans.js';
+import { reviewCommand, REVIEW_HELP } from './commands/review.js';
 import { planAttestCommand } from './commands/plan-attest.js';
 import { aliasRetirementCommand, ALIAS_RETIREMENT_HELP } from './commands/alias-retirement.js';
 import { skillCuratorCommand } from './commands/skill-curator.js';
@@ -159,6 +162,7 @@ import { webchatCommand } from './commands/webchat.js';
 import { watchCommand } from './commands/watch.js';
 import { channelCommand } from './commands/channel.js';
 import { msgraphCommand } from './commands/msgraph.js';
+import { toolsCommand } from './commands/tools-serve.js';
 import { profileCommand } from './commands/profile.js';
 import { warnIfWin32 } from './win32-warning.js';
 import { autoresearchCommand } from './autoresearch.js';
@@ -326,6 +330,20 @@ program
   .allowUnknownOption()
   .action(async (args: string[]) => {
     process.exitCode = await asideCommand(args || []);
+  });
+/**
+ * Sparkshell command - Run one command and print a short model summary of its output (needs OMC_SPARKSHELL=1)
+ */
+program
+  .command('sparkshell [args...]')
+  .description('Run a command and print a short model summary of its output (needs OMC_SPARKSHELL=1)')
+  .helpOption(false)
+  .allowUnknownOption()
+  // Commander drops a `--` after the first operand unless options pass through: the wrapped command's own `--` must stay.
+  .passThroughOptions()
+  .addHelpText('after', `\n${SPARKSHELL_USAGE}`)
+  .action(async (args: string[]) => {
+    process.exitCode = await sparkshellCommand(args || []);
   });
 /**
  * Adapt command - Read adapter evidence (herdr, openclaw)
@@ -1754,11 +1772,21 @@ memorySkillsCmd
 /**
  * Capture-terminal command - save a pane or saved ANSI text as UI and TUI review evidence
  */
+const collectOption = (value: string, previous: string[]): string[] => [...previous, value];
+
 program
   .command('capture-terminal')
   .description('Save a terminal pane or saved ANSI text as review evidence (text, ANSI, HTML, metadata)')
   .option('--pane <id>', 'Pane to capture: tmux %N, cmux surface, or herdr wN:pM')
   .option('--from-file <file>', 'Read ANSI text from this file instead of a pane')
+  .option('--run <command>', 'Run this shell command in a private tmux pane and capture it (adds terminal-raw.ansi and terminal.png)')
+  .option('--input <step>', '--run step: {Enter}, {WaitFor:text}, or literal text typed into the pane (repeatable)', collectOption, [])
+  .option('--dwell-ms <ms>', '--run pause before the capture (default 500)', integerOption(0))
+  .option('--wait-for-timeout-ms <ms>', '--run longest wait for one {WaitFor:text} step (default 10000)', integerOption(1))
+  .option('--source-label <text>', '--run label written to metadata.json as source_label')
+  .option('--no-browser', '--run: skip the terminal.png screenshot (metadata png: false)')
+  .option('--redact <text>', 'Replace this literal text with *** in every evidence file (repeatable)', collectOption, [])
+  .option('--redact-regex <pattern>', 'Replace every match of this regex with *** in every evidence file (repeatable)', collectOption, [])
   .requiredOption('--out <dir>', 'Directory to write the evidence files into')
   .option('--cols <n>', 'Width recorded for --from-file in metadata.json (default 80)', integerOption(1))
   .option('--rows <n>', 'Height recorded for --from-file in metadata.json (default 24)', integerOption(1))
@@ -2809,6 +2837,21 @@ program
   });
 
 /**
+ * Review command - Show a code review saved by the report_findings tool
+ */
+program
+  .command('review')
+  .description('Show a code review saved by the report_findings tool (see omc review help)')
+  .helpOption(false)
+  .allowUnknownOption(true)
+  .allowExcessArguments(true)
+  .argument('[args...]', 'review subcommand arguments')
+  .addHelpText('after', `\n${REVIEW_HELP}`)
+  .action(async (args: string[]) => {
+    await reviewCommand(args);
+  });
+
+/**
  * Extragoal command - External review gate: a reviewer from another model family judges the branch diff
  */
 program
@@ -2881,6 +2924,7 @@ program.addCommand(rtkCheckCommand());
 program.addCommand(fleetCommand());
 program.addCommand(goalCommand());
 if (process.env.OMC_CRON === '1') program.addCommand(cronCommand());
+program.addCommand(toolsCommand());
 program.addCommand(repoRecapCommand());
 program.addCommand(factoryCommand());
 program.addCommand(sshCommand());
@@ -2897,6 +2941,7 @@ program.addCommand(msgraphCommand());
 program.addCommand(buildPolicyCommand());
 program.addCommand(guiCommand());
 program.addCommand(remoteCommand());
+program.addCommand(secretCommand());
 program.addCommand(profileCommand());
 
 /**

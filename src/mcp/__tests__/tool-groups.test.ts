@@ -46,9 +46,9 @@ describe('isToolGroupEnabled', () => {
 });
 
 describe('group names', () => {
-  it('has twenty-six opt-in groups, each a category of the registry', () => {
-    // The eleven earlier opt-in groups, plus path, geoip, acp, binary, artifact and sandbox, effect, custom, document, remote, memory-directives, patch, encoding, homeassistant and voice.
-    expect(OPT_IN_GROUPS).toHaveLength(26);
+  it('has twenty-eight opt-in groups, each a category of the registry', () => {
+    // The eleven earlier opt-in groups, plus path, geoip, acp, binary, artifact and sandbox, effect, custom, document, remote, memory-directives, patch, encoding, homeassistant, voice, review and secrets.
+    expect(OPT_IN_GROUPS).toHaveLength(28);
     expect(OPT_IN_GROUPS).toContain('path');
     expect(OPT_IN_GROUPS).toContain('geoip');
     expect(OPT_IN_GROUPS).toContain('sandbox');
@@ -59,6 +59,8 @@ describe('group names', () => {
     expect(OPT_IN_GROUPS).toContain('memory-directives');
     expect(OPT_IN_GROUPS).toContain('homeassistant');
     expect(OPT_IN_GROUPS).toContain('voice');
+    expect(OPT_IN_GROUPS).toContain('review');
+    expect(OPT_IN_GROUPS).toContain('secrets');
     expect(OPT_IN_GROUPS).toContain('acp');
     expect(OPT_IN_GROUPS).toContain('binary');
     expect(OPT_IN_GROUPS).toContain('memory-directives');

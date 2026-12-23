@@ -107,6 +107,8 @@ const BUDGET_BYTES: Record<string, number> = {
   document: 550,
   homeassistant: 2400,
   voice: 2600,
+  review: 3000,
+  secrets: 1100,
 };
 
 let savedHome: string | undefined;
@@ -196,7 +198,6 @@ describe('OMC_ENABLE_TOOLS budget', () => {
   // of them fails here until the group leaves this list. Every other group must list at least one tool, so a row that stops
   // registering its tools, or a tool that loses its category, fails the budget test rather than passing on zero bytes.
   const GROUPS_WITHOUT_TOOLS = [
-    'image',
   ];
   const toolsOfGroup = (group: string) =>
     buildAllTools(ALL_GATES).filter((tool) => tool.category === group);
@@ -234,7 +235,7 @@ describe('OMC_ENABLE_TOOLS budget', () => {
 
   it('names every group that this tree registers behind a gate or by plain enablement, under every gate on', () => {
     expect(optInInstructions(buildAllTools(ALL_GATES))).toBe(
-      'Opt-in tool groups on: sqlite, mermaid, archive, conflict, github, telegram, codegraph, hindsight, research, ssh, remote, path, geoip, memory-directives, patch, encoding, acp, binary, sandbox, effect, artifact, custom, document, homeassistant, voice',
+      'Opt-in tool groups on: sqlite, mermaid, archive, conflict, github, telegram, codegraph, hindsight, research, ssh, remote, image, path, geoip, memory-directives, patch, encoding, acp, binary, sandbox, effect, artifact, custom, document, homeassistant, voice, review, secrets',
     );
   });
 
