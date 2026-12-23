@@ -961,18 +961,6 @@ function aliasTextLabel(text, seen, assigned) {
   }
 }
 
-// Reads an alias text one level deeper than the text it runs in, under the same limit as aliasTextLabel. Past GIT_ALIAS_DEPTH levels the text is not
-// read and the result is null.
-function inAliasText(read) {
-  if (aliasTextDepth >= GIT_ALIAS_DEPTH) return null;
-  aliasTextDepth += 1;
-  try {
-    return read();
-  } finally {
-    aliasTextDepth -= 1;
-  }
-}
-
 function aliasedLabel(tokens, assigned) {
   const [original, ...expanded] = expandGitAliases(tokens, assigned);
   const label = destructiveLabel(original, assigned);
@@ -1878,16 +1866,14 @@ function substitutedStage(words) {
   if (action !== null && SUBSTITUTED_TEXT.test(action) && words.some((word) => /\bmerge\b/.test(word))) return 'merge';
   return null;
 }
-// The pushes and merges the second reading (parsedDestructiveLabel) reads, in order, as 'push', 'merge' and 'head' (a move of HEAD), and as 'hidden-push' and 'hidden-merge' for a push or merge a substitution hides (substitutedStage). It follows shell texts the same way. A text
+// The pushes and merges the second reading (parsedDestructiveLabel) reads, in order, as 'push', 'merge' and 'head' (a move of HEAD), and as 'hidden-push' and 'hidden-merge' for a push or merge a substitution hides (substitutedStage). It follows the shell texts a command runs itself (sh -c), not alias texts: deliveryTargets refuses an alias text. A text
 // the parser cannot read gives none here; commandLabels reports it as an unknown label.
-export function parsedDeliveryStages(command, seen = new Set(), out = []) {
-  if (seen.has(command)) return out;
-  seen.add(command);
+export function parsedDeliveryStages(command, inherited = new Map(), out = []) {
   const parsed = tokenizeBash(command);
   if (parsed.errors.some((e) => e.kind === 'too-deep' || e.kind === 'ambiguous') || hasUnterminatedHeredoc(parsed.tokens, parsed.heredocs)) return out;
   const subcommands = parsedSubcommands(command, parsed.tokens, parsed.heredocs);
-  // The aliases are read as destructiveCommandLabel reads them: the variables of the text, then the expansions of each command (an alias text runs in a shell).
-  const assigned = assignedValues(subcommands);
+  // The variables of the text and those it inherits from the shell text that runs it, as destructiveCommandLabel reads them. An alias text is not read here.
+  const assigned = assignedValues(subcommands, inherited);
   for (const subcommand of subcommands) {
     for (const words of expandGitAliases(subcommand, ownAssigned(subcommand, assigned))) {
       if (destructiveLabel(words) === LABELS.push) out.push('push');
@@ -1898,11 +1884,9 @@ export function parsedDeliveryStages(command, seen = new Set(), out = []) {
         const hidden = substitutedStage(words);
         if (hidden !== null) out.push(`hidden-${hidden}`);
       }
-      const nestedCommand = shellCommand(words);
-      if (nestedCommand !== null && !nestedCommand.includes(OVERSIZED)) {
-        // A text nested deeper than GIT_ALIAS_DEPTH is not read: a push and a merge in it are then unread.
-        if (inAliasText(() => parsedDeliveryStages(nestedCommand, seen, out)) === null) out.push('hidden-push', 'hidden-merge');
-      }
+      // A shell text the command runs itself (sh -c TEXT) is read as part of this text, with its variables. An alias text (an expansion) is not read.
+      const nestedCommand = words === subcommand ? shellCommand(words) : null;
+      if (nestedCommand !== null && !nestedCommand.includes(OVERSIZED)) parsedDeliveryStages(nestedCommand, assigned, out);
     }
   }
   return out;
@@ -1986,12 +1970,7 @@ function blankRanges(text, ranges) {
 // A push or merge nested in a shell text, or one the walk does not place, has an uncertain directory. A count of pushes and merges that differs
 // from the second reading (parsedDeliveryStages) leaves one target unread, which the delivery check refuses. The delivery check
 // (delivery-check-hook.mjs) runs its check in each of these directories.
-// seen: the alias texts read so far, keyed by text, directory and uncertainty, so a text that runs its alias again is read once per place. inherited:
-// the directory of the text is uncertain (an alias text run by a git command whose directory is not read).
-export function deliveryTargets(command, cwd, seen = new Set(), inherited = false) {
-  const key = JSON.stringify([command, cwd, inherited]);
-  if (seen.has(key)) return [];
-  seen.add(key);
+export function deliveryTargets(command, cwd) {
   const found = [];
   const previousBudget = activeBudget;
   activeBudget = freshBudget();
@@ -2019,15 +1998,10 @@ export function deliveryTargets(command, cwd, seen = new Set(), inherited = fals
       if (at !== -1) cursor = at + 1;
       const location = at === -1 ? null : segments[at].before;
       for (const words of expansions) {
-        const aliasText = words === tokens ? null : shellCommand(words);
-        if (aliasText !== null) {
-          // An alias text runs in the directory of the git command that runs it (-C, --git-dir): its push or merge is checked there, as the same words run
-          // directly would be. A text the command cannot place is uncertain.
-          if (aliasText.includes(OVERSIZED)) continue;
-          const target = location === null ? { dir: cwd, targetUncertain: true } : destructiveTarget(LABELS.push, tokens, location);
-          // Null when the text is nested too deeply to read: its pushes and merges are then unread markers of parsedDeliveryStages.
-          const nested = inAliasText(() => deliveryTargets(aliasText, target.dir, seen, inherited || target.targetUncertain));
-          if (nested !== null) found.push(...nested);
+        // An alias the check does not read is refused whatever it runs: a '!' alias or an alias whose value is a shell text, and an alias the guard cannot
+        // read (GIT_ALIAS_UNKNOWN). Its text is not read; the call gets an alias mark (alias: true), which the delivery check refuses first.
+        if (words !== tokens && (shellCommand(words) !== null || words.includes(GIT_ALIAS_UNKNOWN))) {
+          found.push({ stage: 'push', dir: cwd, targetUncertain: true, unread: true, alias: true });
           continue;
         }
         const isPush = destructiveLabel(words) === LABELS.push;
@@ -2060,7 +2034,6 @@ export function deliveryTargets(command, cwd, seen = new Set(), inherited = fals
       if (marker.startsWith('hidden-')) unreadStages.add(marker.slice('hidden-'.length));
     }
     for (const stage of unreadStages) found.push({ stage, dir: cwd, targetUncertain: true, unread: true });
-    if (inherited) for (const target of found) target.targetUncertain = true;
     return found;
   } finally {
     activeBudget = previousBudget;
