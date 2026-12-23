@@ -983,7 +983,7 @@ Limits of the guard: a `Bash` write (`cat > src/a.ts`, `sed -i`, a redirection i
 
 #### Public Boundary (`OMC_PUBLIC_BOUNDARY`)
 
-An opt-in guard against private text leaving the machine. It is off unless `OMC_PUBLIC_BOUNDARY=1`. A bash program of `sandbox_run` or `sandbox_batch` is checked as a `Bash` command: the commands of a batch, in order, one per line. The same check runs as the command `omc public-check` (see below).
+An opt-in guard against private text leaving the machine. It is off unless `OMC_PUBLIC_BOUNDARY=1`. A bash program of `sandbox_run` or `sandbox_batch` is checked as a `Bash` command. Each command of a batch is read on its own from the directory of the call: a commit or a branch change before it counts for the commands after it, a `cd` does not. The call is judged in the session directory and in the Git top-level of the project (`CLAUDE_PROJECT_DIR`, else the session directory), since the runner's directory is not known to the hook; a denial in either one denies the call. The programs of `python` and `node` in `sandbox_run` and `sandbox_batch` are not checked by this boundary. The same check runs as the command `omc public-check` (see below).
 
 What it checks before a write that sends text out:
 
