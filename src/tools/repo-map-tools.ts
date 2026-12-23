@@ -6,10 +6,9 @@
  * recently changed files. The code here is written from that description.
  */
 
-import { execFileSync } from "child_process";
 import { createHash } from "crypto";
-import { mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from "fs";
-import { dirname, join, relative, resolve, sep } from "path";
+import { existsSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from "fs";
+import { dirname, join, relative, resolve } from "path";
 import { z } from "zod";
 import { getOmcRoot } from "../lib/worktree-paths.js";
 import {
@@ -19,25 +18,26 @@ import {
   type SymbolDef,
   type SymbolRef,
 } from "../lib/symbol-extract.js";
+import { orderByRank, recentGitFiles, renderBody, toPosix } from "../../scripts/lib/repo-map-core.mjs";
+import {
+  BYTES_PER_TOKEN,
+  CACHE_VERSION,
+  DEFAULT_BUDGET_TOKENS,
+  MAX_BUDGET_TOKENS,
+} from "../../scripts/lib/repo-map-config.mjs";
 import {
   AST_GREP_RECOVERY_GUIDANCE,
-  getFilesForLanguage,
+  getFilesForLanguages,
   getSgModule,
   validateToolPath,
+  type WalkLimit,
 } from "./ast-tools.js";
 
 const MAX_FILES = 1000;
 const FIRST_PASS_MS = 20_000;
-const DEFAULT_BUDGET_TOKENS = 1024;
-const MAX_BUDGET_TOKENS = 4096;
-const BYTES_PER_TOKEN = 4;
-const RECENT_FILES = 20;
-const RECENT_COMMITS = 50;
-// A name defined in more files than this carries no link (common names such as `get`).
-const MAX_DEFINERS = 5;
-const DAMPING = 0.85;
-const ITERATIONS = 30;
-const CACHE_VERSION = 1;
+// The background refresh lists the folder for at most this long and this many directory entries. A manual repo_map call is not bounded.
+const REFRESH_LIST_MS = 30_000;
+const REFRESH_MAX_ENTRIES = 200_000;
 
 interface CachedFile {
   mtimeMs: number;
@@ -57,8 +57,9 @@ function text(message: string) {
   return { content: [{ type: "text" as const, text: message }] };
 }
 
-function toPosix(path: string): string {
-  return sep === "/" ? path : path.split(sep).join("/");
+/** The cached entries whose file is still in the folder: a listing cut at the limit keeps these, never the entries of deleted files. */
+function keepExisting(root: string, files: Record<string, CachedFile>): Record<string, CachedFile> {
+  return Object.fromEntries(Object.entries(files).filter(([rel]) => existsSync(join(root, rel))));
 }
 
 /** One cache file per scanned folder, under the OMC state directory. */
@@ -87,27 +88,6 @@ function writeCache(path: string, files: Record<string, CachedFile>): void {
   renameSync(tmp, path);
 }
 
-/** Files changed in the last commits, most recent first, relative to root. */
-function recentGitFiles(root: string): string[] {
-  let output: string;
-  try {
-    output = execFileSync(
-      "git",
-      ["-C", root, "log", "--relative", `-n${RECENT_COMMITS}`, "--name-only", "--format="],
-      { encoding: "utf-8", timeout: 5_000, windowsHide: true, stdio: ["ignore", "pipe", "ignore"] },
-    );
-  } catch {
-    // Not a git repository, or git is not installed: no recent files.
-    return [];
-  }
-  const seen = new Set<string>();
-  for (const line of output.split("\n")) {
-    if (line) seen.add(toPosix(line));
-    if (seen.size >= RECENT_FILES) break;
-  }
-  return [...seen];
-}
-
 /**
  * The source files to map, at most MAX_FILES of them. Files named by `priority` (focus and recently
  * changed files) come first. The rest are taken round-robin across SYMBOL_LANGUAGES, each language in
@@ -116,10 +96,11 @@ function recentGitFiles(root: string): string[] {
 function selectSourceFiles(
   root: string,
   priority: Set<string>,
+  limit?: WalkLimit,
 ): { selected: string[]; available: number; counts: [string, number][] } {
-  const perLanguage = SYMBOL_LANGUAGES.map((lang) =>
-    getFilesForLanguage(root, lang, Number.POSITIVE_INFINITY).sort(),
-  );
+  // One walk for every language: the limit counts each entry once, so the languages share it.
+  const listed = getFilesForLanguages(root, SYMBOL_LANGUAGES, Number.POSITIVE_INFINITY, limit);
+  const perLanguage = SYMBOL_LANGUAGES.map((lang) => (listed.get(lang) ?? []).sort());
   const available = perLanguage.reduce((total, files) => total + files.length, 0);
 
   const selected = new Set<string>();
@@ -214,94 +195,6 @@ async function scanFolder(
   return { scanned, cache: next, total: paths.length, partial, changed };
 }
 
-/**
- * PageRank over the files. A file links to each file that defines a name it refers to (one link per
- * defining file, weight = square root of the number of references). Files without links spread their
- * rank over the personalisation set. Returns one rank per entry of `files`.
- */
-function rankFiles(files: ScannedFile[], personal: Set<string>): number[] {
-  const n = files.length;
-  const definers = new Map<string, Set<number>>();
-  files.forEach((file, i) => {
-    for (const def of file.defs) {
-      let set = definers.get(def.name);
-      if (!set) {
-        set = new Set();
-        definers.set(def.name, set);
-      }
-      set.add(i);
-    }
-  });
-
-  const links: Map<number, number>[] = files.map(() => new Map());
-  files.forEach((file, i) => {
-    const counts = new Map<string, number>();
-    for (const ref of file.refs) counts.set(ref.name, (counts.get(ref.name) ?? 0) + 1);
-    for (const [name, count] of counts) {
-      const targets = definers.get(name);
-      if (!targets || targets.size > MAX_DEFINERS) continue;
-      for (const j of targets) {
-        if (j === i) continue;
-        links[i].set(j, (links[i].get(j) ?? 0) + Math.sqrt(count));
-      }
-    }
-  });
-  const linkTotal = links.map((map) => [...map.values()].reduce((sum, w) => sum + w, 0));
-
-  const personalIndexes = files
-    .map((file, i) => (personal.has(file.rel) ? i : -1))
-    .filter((i) => i >= 0);
-  const teleport = new Array<number>(n).fill(personalIndexes.length === 0 ? 1 / n : 0);
-  for (const i of personalIndexes) teleport[i] = 1 / personalIndexes.length;
-
-  let rank = teleport.slice();
-  for (let iteration = 0; iteration < ITERATIONS; iteration++) {
-    const next = new Array<number>(n).fill(0);
-    let dangling = 0;
-    for (let i = 0; i < n; i++) {
-      if (linkTotal[i] === 0) {
-        dangling += rank[i];
-        continue;
-      }
-      for (const [j, weight] of links[i]) {
-        next[j] += (DAMPING * rank[i] * weight) / linkTotal[i];
-      }
-    }
-    for (let i = 0; i < n; i++) {
-      next[i] += (1 - DAMPING) * teleport[i] + DAMPING * dangling * teleport[i];
-    }
-    rank = next;
-  }
-  return rank;
-}
-
-function lineCost(line: string): number {
-  return Buffer.byteLength(line) + 1;
-}
-
-/**
- * Lines of the map in rank order. A file gets its header line only with its first definition, and
- * the map stops at the first line that does not fit: a lower-ranked file is never shown before a
- * higher-ranked one is cut.
- */
-function renderBody(ranked: ScannedFile[], budgetBytes: number): string[] {
-  const lines: string[] = [];
-  let used = 0;
-  for (const file of ranked) {
-    const header = `${file.rel}:`;
-    const defLines = file.defs.map((def) => `  L${def.line} ${def.signature}`);
-    if (used + lineCost(header) + lineCost(defLines[0]) > budgetBytes) return lines;
-    lines.push(header, defLines[0]);
-    used += lineCost(header) + lineCost(defLines[0]);
-    for (const line of defLines.slice(1)) {
-      if (used + lineCost(line) > budgetBytes) return lines;
-      lines.push(line);
-      used += lineCost(line);
-    }
-  }
-  return lines;
-}
-
 // Algorithm after aider (Apache-2.0): see the file header.
 export const repoMapTool = {
   name: "repo_map",
@@ -323,11 +216,13 @@ export const repoMapTool = {
       .optional()
       .describe("Folder to map (default: current directory)"),
   },
-  handler: async (args: {
-    focus?: string[];
-    budget_tokens?: number;
-    path?: string;
-  }) => {
+  handler: (args: { focus?: string[]; budget_tokens?: number; path?: string }) => mapFolder(args),
+};
+
+async function mapFolder(
+  args: { focus?: string[]; budget_tokens?: number; path?: string },
+  limit?: WalkLimit,
+) {
     const { focus = [], budget_tokens = DEFAULT_BUDGET_TOKENS, path = "." } = args;
 
     try {
@@ -346,16 +241,13 @@ export const repoMapTool = {
         ...focus.map((file) => toPosix(relative(root, resolve(root, file)))),
         ...recentGitFiles(root),
       ]);
-      const { selected, available, counts } = selectSourceFiles(root, personal);
-      const scan = await scanFolder(root, selected, readCache(cacheFile));
-      if (scan.changed) writeCache(cacheFile, scan.cache);
+      const { selected, available, counts } = selectSourceFiles(root, personal, limit);
+      const previous = readCache(cacheFile);
+      const scan = await scanFolder(root, selected, previous);
+      // A listing cut at the limit did not reach every file: the cached entries it did not reach stay in the cache, unless their file is gone.
+      if (scan.changed) writeCache(cacheFile, limit?.stopped ? { ...keepExisting(root, previous), ...scan.cache } : scan.cache);
 
-      const ranks = rankFiles(scan.scanned, personal);
-      const ranked = scan.scanned
-        .map((file, i) => ({ file, rank: ranks[i] }))
-        .filter((entry) => entry.file.defs.length > 0)
-        .sort((a, b) => b.rank - a.rank || (a.file.rel < b.file.rel ? -1 : a.file.rel > b.file.rel ? 1 : 0))
-        .map((entry) => entry.file);
+      const ranked = orderByRank(scan.scanned, personal);
 
       const notes = [`# Repo map: ${ranked.length} files with definitions, budget ${budget_tokens} tokens`];
       if (available > selected.length) {
@@ -379,5 +271,9 @@ export const repoMapTool = {
     } catch (error) {
       return text(`Error in repo map: ${error instanceof Error ? error.message : String(error)}`);
     }
-  },
-};
+}
+
+/** The background refresh: maps the folder with the listing bounded by REFRESH_LIST_MS and maxEntries (REFRESH_MAX_ENTRIES unless a test passes less). */
+export function refreshRepoMap(directory: string, maxEntries = REFRESH_MAX_ENTRIES) {
+  return mapFolder({ path: directory }, { deadline: Date.now() + REFRESH_LIST_MS, maxEntries, seen: 0 });
+}
