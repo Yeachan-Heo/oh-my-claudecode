@@ -1,6 +1,6 @@
 import { execFileSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { Command } from 'commander';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -10,7 +10,7 @@ const NOW = Date.now();
 const SPEND_ENV = ['OMC_SPEND_CEILING_TOKENS', 'OMC_SPEND_CEILING_USD', 'OMC_SPEND_WINDOW', 'OMC_SPEND_MODE', 'OMC_SPEND_LAUNCH_BOUND_TOKENS'] as const;
 
 function workspace(tokens: number): string {
-  const dir = mkdtempSync(join(tmpdir(), 'omc-spend-status-'));
+  const dir = mkdtempSync(join(homedir(), 'omc-spend-status-'));
   execFileSync('git', ['init', '-q'], { cwd: dir, stdio: 'ignore' });
   if (tokens > 0) {
     mkdirSync(join(dir, '.omc', 'usage'), { recursive: true });
@@ -78,11 +78,11 @@ describe('omc budget status: spend ceiling block', () => {
     expect(out).toEqual({ plan: null, spend_ceiling: null });
   });
 
-  it('reports the measurement error instead of a number when the ledger is corrupt', async () => {
+  it('reports the measurement error instead of a number when a ledger file cannot be read', async () => {
     const dir = workspace(0);
     dirs.push(dir);
-    mkdirSync(join(dir, '.omc', 'usage'), { recursive: true });
-    writeFileSync(join(dir, '.omc', 'usage', 'sess-status.jsonl'), 'not json\n');
+    // The ledger file is a folder: it cannot be read, so the measurement is an error. A damaged line is skipped, not an error.
+    mkdirSync(join(dir, '.omc', 'usage', 'sess-status.jsonl'), { recursive: true });
     process.chdir(dir);
     Object.assign(process.env, { OMC_SPEND_CEILING_TOKENS: '1000000' });
     const logSpy = vi.spyOn(console, 'log').mockImplementation(() => undefined);
