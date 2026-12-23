@@ -1940,8 +1940,10 @@ function substitutedStage(words) {
 const EXEC_OPTIONS = new Set(['-exec', '-execdir', '-ok', '-okdir']);
 // A word that is one variable, $NAME or ${NAME}, once its quotes are removed. The name is the first group.
 const SINGLE_VARIABLE = /^\$\{?([A-Za-z_]\w*)\}?$/;
-// A program name that is literal: letters, digits, _, ., + and - only. A name with any other character (a $, a quote, a substitution, a glob) is not literal.
-const LITERAL_NAME = /^[\w.+-]*$/;
+// The words a program value splits into (programReadings): white space, quotes, brackets, backticks, `;`, `|`, `=`, the `}` of ${N}, and the `:-` of ${N:-X}.
+// A word that uses a variable is `$NAME` or `${NAME` (the `{` stays in the word, so `${G:-git}` splits into `${G` and `git`).
+const VALUE_SPLIT = /\s|["'()`;|=}]|:-/;
+const VALUE_VARIABLE = /^\$\{?([A-Za-z_]\w*)/;
 
 // Null when the copies of the words after the -exec options do not fit the scan budget: what those commands run is not read, so the callers refuse the call.
 function execCommands(words) {
@@ -1965,70 +1967,20 @@ function parameterProgramHit(words) {
   return programParameterHit(words, command);
 }
 
-// The words a wrapper runs before its program (sudo, env -u X git, command): the index of the first word after the wrappers, their options and (after
-// a wrapper) the assignments of env. 0 when the first word is no wrapper. An option whose value the wrapper table names takes that value too.
-function overlayEnd(words) {
-  let i = 0;
-  let wrapped = false;
-  while (i < words.length) {
-    const name = words[i].split(/[\\/]/).pop();
-    if (wrapped && /^[A-Za-z_]\w*=/.test(words[i])) {
-      i += 1;
-    } else if (Object.hasOwn(GIT_WRAPPERS, name)) {
-      wrapped = true;
-      i += 1;
-      while (i < words.length && words[i].startsWith('-')) i += GIT_WRAPPERS[name].val?.includes(words[i]) ? 2 : 1;
-    } else {
-      break;
-    }
-  }
-  return wrapped ? Math.min(i, words.length) : 0;
-}
-
-// The X of a substitution that finds a program: $(which X), $(command -v X), $(type -p X) and the same in backticks (which also by path), and ${N:-X}.
-// Null for any other text.
-const WHICH_SUBSTITUTION = [
-  /^\$\(\s*(?:[^\s()`]*[\\/])?(?:which|command\s+-v|type\s+-p)\s+([^\s()`]+)\s*\)$/,
-  /^`\s*(?:[^\s()`]*[\\/])?(?:which|command\s+-v|type\s+-p)\s+([^\s()`]+)\s*`$/,
-];
-const DEFAULT_VALUE = /^\$\{[A-Za-z_]\w*:-([^}]*)\}$/;
-function substitutedProgram(text) {
-  for (const pattern of WHICH_SUBSTITUTION) {
-    const match = pattern.exec(text);
-    if (match) return match[1];
-  }
-  const match = DEFAULT_VALUE.exec(text);
-  return match ? match[1] : null;
-}
-
-// The program a value of a variable names, in this order: 'git' or 'gh' when the whole value is one path whose last segment is that program (spaces, / and
-// \ allowed, .exe too); the program behind a wrapper (overlayEnd); the X of a substitution (substitutedProgram); a first word whose last path segment is literal:
-// 'other', unless that segment is git or gh, which is 'unknown' (`G="git -C dir"` is not read as a program). An empty value holds no program: 'other'. Any
-// other value (a $, a quote, a substitution it does not read) is 'unknown'.
-function programName(value) {
-  const text = value.trim();
-  if (text === '') return 'other';
-  const whole = text.split(/[\\/]/).pop().toLowerCase().replace(/\.exe$/, '');
-  if (whole === 'git' || whole === 'gh') return whole;
-  const words = text.split(/\s+/);
-  const end = overlayEnd(words);
-  if (end > 0) return end < words.length ? programName(words.slice(end).join(' ')) : 'other';
-  const substituted = substitutedProgram(text);
-  if (substituted !== null) return programName(substituted);
-  const segment = words[0].split(/[\\/]/).pop();
-  if (!LITERAL_NAME.test(segment)) return 'unknown';
-  const name = segment.toLowerCase().replace(/\.exe$/, '');
-  return name === 'git' || name === 'gh' ? 'unknown' : 'other';
-}
-
-// The programs a variable can hold, from the values the text assigns to it (programName). A value that is unknown may hold either program, so both are read
-// (`G=$(echo git)`); a value that names another program holds neither (`CXX=g++`, `PY="$VENV/bin/python"`).
-function programReadings(values) {
+// The programs a variable can hold, from the words of the values the text assigns to it: a word that names git or gh is that program (VALUE_SPLIT). A word
+// that uses another variable of the text holds what that variable holds, each variable read once (`seen` stops `CXX="${CXX:-g++}"`). A value with neither
+// name holds neither program (`CXX=g++`, `PY="$VENV/bin/python"`, `SUDO=""`).
+function programReadings(name, assigned, seen = new Set([name])) {
   const readings = new Set();
-  for (const value of values) {
-    const name = programName(value);
-    if (name === 'unknown') return new Set(['git', 'gh']);
-    if (name !== 'other') readings.add(name);
+  for (const value of assigned.get(name)) {
+    for (const word of value.split(VALUE_SPLIT)) {
+      const used = VALUE_VARIABLE.exec(word)?.[1];
+      if (used !== undefined && assigned.has(used) && !seen.has(used)) {
+        for (const reading of programReadings(used, assigned, new Set([...seen, used]))) readings.add(reading);
+      }
+      const program = word.split(/[\\/]/).pop().toLowerCase().replace(/\.exe$/, '');
+      if (program === 'git' || program === 'gh') readings.add(program);
+    }
   }
   return readings;
 }
@@ -2042,7 +1994,7 @@ function assignedProgramStages(words, assigned) {
   if (!command || command.label || command.scanner === 'find') return [];
   const program = SINGLE_VARIABLE.exec(words[command.index] ?? '');
   if (program === null || !assigned.has(program[1])) return [];
-  const readings = programReadings(assigned.get(program[1]));
+  const readings = programReadings(program[1], assigned);
   const rest = words.slice(command.index + 1);
   const stages = [];
   if (readings.has('git')) {
