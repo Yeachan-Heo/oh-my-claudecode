@@ -1866,7 +1866,13 @@ function substitutedStage(words) {
   if (action !== null && SUBSTITUTED_TEXT.test(action) && words.some((word) => /\bmerge\b/.test(word))) return 'merge';
   return null;
 }
-// The pushes and merges the second reading (parsedDestructiveLabel) reads, in order, as 'push', 'merge' and 'head' (a move of HEAD), and as 'hidden-push' and 'hidden-merge' for a push or merge a substitution hides (substitutedStage). It follows the shell texts a command runs itself (sh -c), not alias texts: deliveryTargets refuses an alias text. A text
+// An expansion of an alias the check does not read: a '!' alias (its words are a shell text) or an alias the guard cannot read (GIT_ALIAS_UNKNOWN).
+// Its text is not read. parsedDeliveryStages and deliveryTargets both use this test, so the same aliases are refused at every level of a command.
+function refusedAliasExpansion(subcommand, words) {
+  return words !== subcommand && (shellCommand(words) !== null || words.includes(GIT_ALIAS_UNKNOWN));
+}
+
+// The pushes and merges the second reading (parsedDestructiveLabel) reads, in order, as 'push', 'merge' and 'head' (a move of HEAD), and as 'hidden-push' and 'hidden-merge' for a push or merge a substitution hides (substitutedStage). It follows the shell texts a command runs itself (sh -c), not alias texts: an alias text the check does not read is marked 'alias' at every level (refusedAliasExpansion), and deliveryTargets refuses the call for that mark. A text
 // the parser cannot read gives none here; commandLabels reports it as an unknown label.
 export function parsedDeliveryStages(command, inherited = new Map(), out = []) {
   const parsed = tokenizeBash(command);
@@ -1876,6 +1882,8 @@ export function parsedDeliveryStages(command, inherited = new Map(), out = []) {
   const assigned = assignedValues(subcommands, inherited);
   for (const subcommand of subcommands) {
     for (const words of expandGitAliases(subcommand, ownAssigned(subcommand, assigned))) {
+      // An alias the check does not read is marked at every level, whatever else the text names.
+      if (refusedAliasExpansion(subcommand, words)) out.push('alias');
       if (destructiveLabel(words) === LABELS.push) out.push('push');
       else if (isGhPrMerge(words)) out.push('merge');
       else if (movesHead(words)) out.push('head');
@@ -1998,9 +2006,10 @@ export function deliveryTargets(command, cwd) {
       if (at !== -1) cursor = at + 1;
       const location = at === -1 ? null : segments[at].before;
       for (const words of expansions) {
-        // An alias the check does not read is refused whatever it runs: a '!' alias or an alias whose value is a shell text, and an alias the guard cannot
-        // read (GIT_ALIAS_UNKNOWN). Its text is not read; the call gets an alias mark (alias: true), which the delivery check refuses first.
-        if (words !== tokens && (shellCommand(words) !== null || words.includes(GIT_ALIAS_UNKNOWN))) {
+        // An alias the check does not read is refused whatever it runs (refusedAliasExpansion). Its text is not read; the call gets an alias mark
+        // (alias: true), which the delivery check refuses first. An alias in a shell text, which this walk does not read with the variables of that text, is
+        // marked by parsedDeliveryStages and added below.
+        if (refusedAliasExpansion(tokens, words)) {
           found.push({ stage: 'push', dir: cwd, targetUncertain: true, unread: true, alias: true });
           continue;
         }
@@ -2033,6 +2042,8 @@ export function deliveryTargets(command, cwd) {
     for (const marker of read) {
       if (marker.startsWith('hidden-')) unreadStages.add(marker.slice('hidden-'.length));
     }
+    // One alias target refuses the call, whichever reading finds the alias first; the counts above do not include it.
+    if (read.includes('alias') && !found.some((target) => target.alias)) found.push({ stage: 'push', dir: cwd, targetUncertain: true, unread: true, alias: true });
     for (const stage of unreadStages) found.push({ stage, dir: cwd, targetUncertain: true, unread: true });
     return found;
   } finally {

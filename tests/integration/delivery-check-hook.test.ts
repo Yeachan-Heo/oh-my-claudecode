@@ -493,6 +493,33 @@ describe('delivery check hook', () => {
     expect(() => readFileSync(record, 'utf8')).toThrow();
   });
 
+  it.each([
+    ['a ! alias run by a shell text that sets its config', "sh -c \"export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=alias.p GIT_CONFIG_VALUE_0='!git push origin main'; git p\""],
+    ['a ! merge alias run by a shell text that sets its config', "sh -c \"export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=alias.m GIT_CONFIG_VALUE_0='!gh pr merge 7'; git m\""],
+    ['a ! alias whose config a bash -c prefix sets before git', "bash -c \"GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=alias.p GIT_CONFIG_VALUE_0='!git push origin main' git p\""],
+    ['a ! commit alias that a shell text runs before a push', "sh -c \"export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=alias.c GIT_CONFIG_VALUE_0='!git commit -qm x'; git c\" && git push origin main"],
+    ['a git alias that a shell text runs after a push, with HOME set in the text', "git push origin main && sh -c 'export HOME=/tmp/h; git p origin inna'"],
+  ])('refuses %s, at any level of a shell text', (_name, command) => {
+    const repo = makeRepo();
+    const { script, record } = recordingCheck({ verdict: 'accepted' });
+    const run = runHook(bashPayload(command, repo), repo, { OMC_DELIVERY_CHECK_COMMAND: script });
+    expect(run.status).toBe(2);
+    expect(run.stderr).toContain('git alias that cannot be read');
+    expect(() => readFileSync(record, 'utf8')).toThrow();
+  });
+
+  it.each([
+    ['a shell text that runs git status', "sh -c 'git status'"],
+    ['a shell text with a status alias, which the builtin status runs in place of', "sh -c \"git -c alias.status='!git push origin main' status\""],
+  ])('does not refuse %s', (_name, command) => {
+    const repo = makeRepo();
+    const { script, record } = recordingCheck({ verdict: 'accepted' });
+    const run = runHook(bashPayload(command, repo), repo, { OMC_DELIVERY_CHECK_COMMAND: script });
+    expect(run.status).toBe(0);
+    expect(run.stderr).not.toContain('git alias that cannot be read');
+    expect(() => readFileSync(record, 'utf8')).toThrow();
+  });
+
   it('refuses an alias of push under env -C, whose directory is not read, as the push written out is', () => {
     const repo = makeRepo();
     const { script, record } = recordingCheck({ verdict: 'accepted' });
