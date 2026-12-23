@@ -134,15 +134,19 @@ export function dispatch({ provider, prompt, cwd, env, timeoutMs = DISPATCH_TIME
 export function maskDiff(diff) {
   return diff
     .split(/(?=^(?:@@|diff --git))/m)
-    .map((hunk) =>
-      maskPrivateKeys(hunk)
-        .split('\n')
-        .map((line) => {
-          const marker = /^[+\- ]/.test(line) ? line[0] : '';
-          return marker + maskHighConfidenceSecrets(line.slice(marker.length));
-        })
-        .join('\n'),
-    )
+    .map((hunk) => {
+      // A key block that runs to the end of the hunk takes the hunk's last newline with it, so the newline is put back.
+      const end = hunk.endsWith('\n') ? '\n' : '';
+      return (
+        maskPrivateKeys(end ? hunk.slice(0, -1) : hunk)
+          .split('\n')
+          .map((line) => {
+            const marker = /^[+\- ]/.test(line) ? line[0] : '';
+            return marker + maskHighConfidenceSecrets(line.slice(marker.length));
+          })
+          .join('\n') + end
+      );
+    })
     .join('');
 }
 

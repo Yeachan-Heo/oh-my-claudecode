@@ -145,8 +145,16 @@ describe('council diff masking', () => {
       '',
     ].join('\n');
     const masked = maskDiff(diff);
-    expect(masked).not.toContain('MIIBOgIB');
-    expect(masked).toContain('+const key = item.id;');
+    expect(masked.split('\n')).toEqual([
+      '@@ -1 +1 @@',
+      '+-----BEGIN RSA PRIVATE KEY-----***',
+      'diff --git a/src/next.ts b/src/next.ts',
+      '--- a/src/next.ts',
+      '+++ b/src/next.ts',
+      '@@ -1 +1 @@',
+      '+const key = item.id;',
+      '',
+    ]);
   });
 
   it('lets a quote of an ordinary added line pass the grounding check', () => {
