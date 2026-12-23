@@ -45,6 +45,7 @@ import { confirmedOwnedJobs, type HostBackgroundTask, type OwnedTask } from './o
 import { currentTreeBinding, TREE_BINDING_BUDGET_MS, type TreeBinding } from '../../lib/tree-binding.js';
 import { appendReviewRecord } from '../../ultragoal/review-records.js';
 import { NEED_START_HINT, parseNeed, recordSubagentNeed } from '../../../scripts/lib/subagent-need.mjs';
+import { loadSecretLiterals } from '../../../scripts/lib/secret-literals.mjs';
 
 // scripts/subagent-tracker.mjs loads the report source through this module: the inventory graph reads only the tracked dist files,
 // and dist/hooks/subagent-tracker/index.js is one of them, while report-source.js is not.
@@ -1129,7 +1130,7 @@ export function processSubagentStop(
   // for the parent, so the completion gate does not send it back; and its record is a file write that must not hold the
   // lock, where a stop that misses the lock would drop the question with its tracking update.
   const need = sessionId && input.agent_id && process.env.OMC_SUBAGENT_QUESTIONS === "1"
-    ? parseNeed(resolveSubagentReport(getOmcRoot(resolveSessionStateAnchor(input.cwd)), sessionId, input.agent_id, input).text)
+    ? parseNeed(resolveSubagentReport(getOmcRoot(resolveSessionStateAnchor(input.cwd)), sessionId, input.agent_id, input).text, loadSecretLiterals().literals)
     : null;
   // A question that could not be recorded (an invalid session id, an unsafe agent id, a failed write) is not a question: the stop then goes through the gate.
   let needRecorded = false;
