@@ -38,7 +38,7 @@ const DECLARATION_AFTER_AUXILIARY = new Set(['be', 'been', 'have']);
 export const ACTION_AUXILIARIES = new Set(['am', 'are', 'be', 'been', 'being', 'can', 'could', 'did', 'do', 'does', 'had', 'has', 'have', 'is', 'may', 'might', 'must', 'shall', 'should', 'was', 'were', 'will', 'would']);
 
 // The question exemption is off unless OMC_DRIFT_GUARD_QUESTION_EXEMPT=1. Off, an
-// English completion word anywhere in the message is a claim, as on dev.
+// English completion claim anywhere in the message counts, asked or not.
 function questionExemptionOn() {
   return process.env.OMC_DRIFT_GUARD_QUESTION_EXEMPT === '1';
 }
