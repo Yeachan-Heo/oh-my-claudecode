@@ -15,7 +15,7 @@ import { hardenWindowsExeSearch } from '../../../scripts/lib/windows-search.mjs'
 
 hardenWindowsExeSearch();
 
-// Node 22's global WebSocket, named explicitly; main() refuses older Node before it is used.
+// Node 22's global WebSocket, named explicitly; the version check below exits before it is used on older Node.
 const { WebSocket } = globalThis;
 
 const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '::1']);
