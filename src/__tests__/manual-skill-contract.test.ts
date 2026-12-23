@@ -30,6 +30,9 @@ export const MANUAL_SKILLS: Array<{ name: string; maxBytes: number }> = [
   { name: 'curate-skills', maxBytes: 3000 },
   { name: 'data-analysis', maxBytes: 4500 },
   { name: 'deep-dive', maxBytes: 700 },
+  { name: 'doc-sync', maxBytes: 8192 },
+  { name: 'docs-audit', maxBytes: 8192 },
+  { name: 'figma', maxBytes: 3584 },
   { name: 'find-simplifications', maxBytes: 6000 },
   { name: 'goal-draft', maxBytes: 9500 },
   { name: 'healthcheck', maxBytes: 3600 },
@@ -60,8 +63,9 @@ export const MANUAL_SKILLS: Array<{ name: string; maxBytes: number }> = [
   { name: 'writer-memory', maxBytes: 700 },
 ];
 
-// Repo-level scripts a skill tells the user to run from the repository root, by skill name.
+// Repo-level scripts a skill tells the user to run from the repository or plugin root, by skill name.
 const REPO_ROOT_LINKS: Partial<Record<string, string[]>> = {
+  figma: ['scripts/figma-skills.mjs'],
   'prompt-craft': ['scripts/tool-prompt-probe.mjs'],
   refine: ['scripts/rubric-score.mjs'],
 };
