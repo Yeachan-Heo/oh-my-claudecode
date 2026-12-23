@@ -974,6 +974,10 @@
       "class": "internal"
     },
     {
+      "name": "OMC_SECRETS_PROBE",
+      "class": "public"
+    },
+    {
       "name": "OMC_SECURITY",
       "class": "internal"
     },
@@ -1375,6 +1379,14 @@
     },
     {
       "name": "OMC_TODO_STOP_REASON_FIELDS",
+      "class": "public"
+    },
+    {
+      "name": "OMC_TOOLS_HTTP_ALLOW",
+      "class": "public"
+    },
+    {
+      "name": "OMC_TOOLS_HTTP_TOKEN",
       "class": "public"
     },
     {
