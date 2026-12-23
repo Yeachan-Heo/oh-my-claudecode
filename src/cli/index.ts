@@ -83,15 +83,12 @@ import {
   backupRestoreCommand,
   backupVerifyCommand,
 } from './commands/backup.js';
-import { memoryDirectivesListCommand, memoryDirectivesRemoveCommand } from './commands/memory-directives.js';
 import { sessionTimelineCommand } from './commands/session-timeline.js';
 import { sessionTurnsCommand } from './commands/session-turns.js';
 import { sessionUsageCommand } from './commands/session-usage.js';
 import { sessionCompareCommand } from './commands/session-compare.js';
 import { sessionExportCommand } from './commands/session-export.js';
 import { runAutoMemoryCommand } from './commands/memory-auto.js';
-import { captureTerminalCommand } from './commands/capture-terminal.js';
-import { sessionImportCommand } from './commands/session-import.js';
 import { qualityGatesListCommand } from './commands/quality-gates.js';
 import { finalizeCheck, finalizeInit, finalizeRecordReview, finalizeRequire, finalizeRun } from './commands/finalize.js';
 import { teamCommand } from './commands/team.js';
@@ -1683,22 +1680,6 @@ Examples:
   $ omc migrate --rollback <id>`)
   .action((options) => {
     process.exitCode = migrateCommand(options);
-  });
-
-/**
- * Capture-terminal command - save a pane or saved ANSI text as UI and TUI review evidence
- */
-program
-  .command('capture-terminal')
-  .description('Save a terminal pane or saved ANSI text as review evidence (text, ANSI, HTML, metadata)')
-  .option('--pane <id>', 'Pane to capture: tmux %N, cmux surface, or herdr wN:pM')
-  .option('--from-file <file>', 'Read ANSI text from this file instead of a pane')
-  .requiredOption('--out <dir>', 'Directory to write the evidence files into')
-  .option('--cols <n>', 'Width recorded for --from-file in metadata.json (default 80)', integerOption(1))
-  .option('--rows <n>', 'Height recorded for --from-file in metadata.json (default 24)', integerOption(1))
-  .option('--no-mask', 'Write the captured text unmasked. Masking is on by default: it also masks 32+ character mixed ids (UUIDs, hashes) and, when it changes the text, drops the colour of the ANSI file and the HTML')
-  .action(async (options) => {
-    process.exitCode = await captureTerminalCommand(options);
   });
 
 /**
