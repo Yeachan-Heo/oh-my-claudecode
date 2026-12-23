@@ -1,16 +1,17 @@
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, sep } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { GraphError, type GraphClient } from '../client.js';
 import {
   handleTranscriptNotification,
+  interruptedJobs,
   parseTranscriptResource,
   TRANSCRIPT_EXCERPT_BYTES,
   type TranscriptEvent,
 } from '../transcript.js';
 
-const RESOURCE = "communications/onlineMeetings('MEET-1')/transcripts('TR-1')";
+const RESOURCE = "users/user-1/onlineMeetings('MEET-1')/transcripts('TR-1')";
 const VTT = 'WEBVTT\n\n00:00.000 --> 00:02.000\nhello team\n';
 
 function fakeGraph(overrides: Partial<GraphClient> = {}): GraphClient {
@@ -20,9 +21,6 @@ function fakeGraph(overrides: Partial<GraphClient> = {}): GraphClient {
     listSubscriptions: vi.fn(),
     updateSubscriptionExpiration: vi.fn(),
     transcriptContent: vi.fn(async () => VTT),
-    recordingIds: vi.fn(async () => []),
-    recordingContent: vi.fn(),
-    postChatMessage: vi.fn(),
     ...overrides,
   } as unknown as GraphClient;
 }
@@ -39,7 +37,7 @@ afterEach(() => {
 
 function harness(graph: GraphClient = fakeGraph()) {
   const emit = vi.fn<(eventId: string, event: TranscriptEvent) => Promise<boolean>>(async () => true);
-  return { emit, graph, deps: { omcRoot, graph, env: {}, emit } };
+  return { emit, graph, deps: { omcRoot, graph, emit } };
 }
 
 function jobs(): Record<string, { state: string; reason?: string }> {
@@ -47,22 +45,28 @@ function jobs(): Record<string, { state: string; reason?: string }> {
 }
 
 describe('parseTranscriptResource', () => {
-  it('reads the meeting and transcript ids from quoted or path form and ignores other resources', () => {
-    expect(parseTranscriptResource(RESOURCE)).toEqual({ meetingId: 'MEET-1', transcriptId: 'TR-1' });
-    expect(parseTranscriptResource('communications/onlineMeetings/MEET-1/transcripts/TR-1')).toEqual({
+  it('reads the organizer, meeting and transcript ids from the quoted or the path form', () => {
+    expect(parseTranscriptResource(RESOURCE)).toEqual({ userId: 'user-1', meetingId: 'MEET-1', transcriptId: 'TR-1' });
+    expect(parseTranscriptResource('users/user-1/onlineMeetings/MEET-1/transcripts/TR-1')).toEqual({
+      userId: 'user-1',
       meetingId: 'MEET-1',
       transcriptId: 'TR-1',
     });
+  });
+
+  it('refuses the communications form, a subscription resource and a resource without a user', () => {
+    expect(parseTranscriptResource("communications/onlineMeetings('MEET-1')/transcripts('TR-1')")).toBeNull();
     expect(parseTranscriptResource('communications/onlineMeetings/getAllTranscripts')).toBeNull();
+    expect(parseTranscriptResource("onlineMeetings('MEET-1')/transcripts('TR-1')")).toBeNull();
   });
 });
 
 describe('transcript job', () => {
-  it('fetches the VTT once and emits one event with the meeting id and the transcript path', async () => {
+  it('fetches the VTT once, for the organizer, and emits one event with the meeting id and the transcript path', async () => {
     const { emit, graph, deps } = harness();
     expect(await handleTranscriptNotification({ id: 'n-1', resource: RESOURCE }, deps)).toBe('delivered');
 
-    expect(graph.transcriptContent).toHaveBeenCalledWith('MEET-1', 'TR-1');
+    expect(graph.transcriptContent).toHaveBeenCalledWith('user-1', 'MEET-1', 'TR-1');
     const path = join(omcRoot, 'msgraph', 'MEET-1', 'TR-1', 'transcript.vtt');
     expect(readFileSync(path, 'utf8')).toBe(VTT);
     expect(emit).toHaveBeenCalledTimes(1);
@@ -110,7 +114,7 @@ describe('transcript job', () => {
     expect(TRANSCRIPT_EXCERPT_BYTES).toBe(8 * 1024);
   });
 
-  it('records a failed fetch with its reason and emits nothing', async () => {
+  it('records a refused fetch with its reason and emits one failure event under its own id', async () => {
     const { emit, deps } = harness(
       fakeGraph({
         transcriptContent: vi.fn(async () => {
@@ -119,11 +123,15 @@ describe('transcript job', () => {
       }),
     );
     expect(await handleTranscriptNotification({ id: 'n-5', resource: RESOURCE }, { ...deps, retryDelaysMs: [] })).toBe('failed');
-    expect(emit).not.toHaveBeenCalled();
+    expect(emit).toHaveBeenCalledTimes(1);
+    const [eventId, event] = emit.mock.calls[0];
+    expect(eventId).toBe('n-5:failed');
+    expect(event.content).toContain('Graph transcript: HTTP 500');
+    expect(event.content).not.toContain('hello team');
     expect(jobs()['n-5']).toMatchObject({ state: 'failed', reason: 'Graph transcript: HTTP 500' });
   });
 
-  it('retries a failed fetch inside the same call, without a second notification, and delivers', async () => {
+  it('retries a 503 inside the same call, without a second notification, and delivers', async () => {
     let calls = 0;
     const graph = fakeGraph({
       transcriptContent: vi.fn(async () => {
@@ -139,7 +147,7 @@ describe('transcript job', () => {
     expect(jobs()['n-6']?.state).toBe('delivered');
   });
 
-  it('stops after the last retry and keeps the failed job with its reason', async () => {
+  it('stops after the last retry, keeps the failed job with its reason and emits the failure event once', async () => {
     const graph = fakeGraph({
       transcriptContent: vi.fn(async () => {
         throw new GraphError('Graph transcript: HTTP 503', 503);
@@ -148,8 +156,29 @@ describe('transcript job', () => {
     const { emit, deps } = harness(graph);
     expect(await handleTranscriptNotification({ id: 'n-8', resource: RESOURCE }, { ...deps, retryDelaysMs: [0, 0] })).toBe('failed');
     expect(graph.transcriptContent).toHaveBeenCalledTimes(3);
-    expect(emit).not.toHaveBeenCalled();
+    expect(emit.mock.calls.map((call) => call[0])).toEqual(['n-8:failed']);
     expect(jobs()['n-8']).toMatchObject({ state: 'failed', reason: 'Graph transcript: HTTP 503' });
+  });
+
+  it('retries a notification whose transcript has no content yet, and delivers when it arrives', async () => {
+    let calls = 0;
+    const graph = fakeGraph({
+      transcriptContent: vi.fn(async () => {
+        calls += 1;
+        return calls === 1 ? null : VTT;
+      }),
+    });
+    const { emit, deps } = harness(graph);
+    expect(await handleTranscriptNotification({ id: 'n-12', resource: RESOURCE }, { ...deps, retryDelaysMs: [0] })).toBe('delivered');
+    expect(graph.transcriptContent).toHaveBeenCalledTimes(2);
+    expect(emit.mock.calls[0][0]).toBe('n-12');
+  });
+
+  it('fails with the reason when the transcript has no content and no retry is set', async () => {
+    const { emit, deps } = harness(fakeGraph({ transcriptContent: vi.fn(async () => null) }));
+    expect(await handleTranscriptNotification({ id: 'n-13', resource: RESOURCE }, deps)).toBe('failed');
+    expect(jobs()['n-13']).toMatchObject({ state: 'failed', reason: 'the transcript has no content yet' });
+    expect(emit.mock.calls.map((call) => call[0])).toEqual(['n-13:failed']);
   });
 
   it('retries when the channel does not take the event', async () => {
@@ -167,11 +196,29 @@ describe('transcript job', () => {
   });
 
   it('keeps the transcript inside the msgraph folder when the meeting id has path characters', async () => {
-    const resource = "communications/onlineMeetings('../evil/x=')/transcripts('TR-9')";
+    const resource = "users/user-1/onlineMeetings('../evil/x=')/transcripts('TR-9')";
     const { emit, deps } = harness();
     await handleTranscriptNotification({ id: 'n-7', resource }, deps);
     const path = emit.mock.calls[0][1].meta.transcript_path;
     expect(path.startsWith(join(omcRoot, 'msgraph') + sep)).toBe(true);
     expect(path).not.toContain('evil');
+  });
+
+  it('lists the jobs a restart interrupted, pending or fetched, and not the delivered or failed ones', () => {
+    mkdirSync(join(omcRoot, 'msgraph'), { recursive: true });
+    const stamp = '2026-12-20T10:00:00.000Z';
+    writeFileSync(
+      join(omcRoot, 'msgraph', 'jobs.json'),
+      JSON.stringify({
+        'n-10': { state: 'pending', resource: RESOURCE, meetingId: 'MEET-1', updatedAt: stamp },
+        'n-11': { state: 'fetched', resource: RESOURCE, meetingId: 'MEET-1', updatedAt: stamp },
+        'n-14': { state: 'delivered', resource: RESOURCE, meetingId: 'MEET-1', updatedAt: stamp },
+        'n-15': { state: 'failed', resource: RESOURCE, meetingId: 'MEET-1', updatedAt: stamp },
+      }),
+    );
+    expect(interruptedJobs(omcRoot)).toEqual([
+      { id: 'n-10', resource: RESOURCE },
+      { id: 'n-11', resource: RESOURCE },
+    ]);
   });
 });

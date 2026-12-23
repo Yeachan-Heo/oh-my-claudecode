@@ -13,6 +13,7 @@ import type { StartupFailure } from '../../notifications/startup-failures.js';
 import { probeLiveness, type LivenessDeps, type LivenessResult } from '../../notifications/daemon-liveness.js';
 import { sampleProcess } from '../../features/proc-sample.js';
 import { directoryEntries, type ContactKind } from '../../notifications/observed-contacts.js';
+import { quoteForCmd } from '../tmux-utils.js';
 
 const DEFAULT_SOURCES = 'inbox';
 const DEFAULT_FRESH_SECONDS = 7 * 24 * 60 * 60;
@@ -43,7 +44,7 @@ export function channelCommand(): Command {
 
   channel
     .command('print-config')
-    .description('Print the MCP config that launch writes')
+    .description('Print the MCP config for .mcp.json (without OMC_CHANNEL, which the shell that starts claude exports)')
     .option('--sources <list>', 'comma-separated channel sources', DEFAULT_SOURCES)
     .action((options: ChannelOptions) => runPrintConfig(options));
 
@@ -56,7 +57,7 @@ export function channelCommand(): Command {
 
   const deadLetters = channel
     .command('dead-letters')
-    .description('Replies that failed injection five times (requires OMC_CHANNELS_OPS=1)');
+    .description('Replies not injected: five failed attempts, or one that may have reached the pane (requires OMC_CHANNELS_OPS=1)');
 
   deadLetters
     .command('list')
@@ -66,7 +67,7 @@ export function channelCommand(): Command {
 
   deadLetters
     .command('resubmit <id>')
-    .description('Put a dead reply back in the queue for one more injection')
+    .description('Put a dead reply back in the queue for one more injection; one that may have reached the pane can be typed twice')
     .action((id: string) => runDeadLetterResubmit(id));
 
   const directory = channel
@@ -87,26 +88,71 @@ export function channelCommand(): Command {
 
 function runLaunch(options: ChannelOptions, claudeArgs: string[]): void {
   if (!requireChannelSwitch('omc channel launch')) return;
-  const config = mcpConfig(options.sources);
+  // Only the private launch config sets the switch: the entry that print-config prints leaves it to the shell that starts claude.
+  const config = mcpConfig(options.sources, { OMC_CHANNEL: '1' });
   if (config === null) return;
   const configPath = writeMcpConfig(config);
-  const result = spawnSync(
-    'claude',
-    [
+  // The flag takes its value after '=': claude reads a space-separated value as a list of servers, which would take the arguments after it.
+  let result: ReturnType<typeof spawnSync>;
+  try {
+    result = spawnClaude([
       '--mcp-config',
       configPath,
-      '--dangerously-load-development-channels',
-      `server:${CHANNEL_SERVER_NAME}`,
+      `--dangerously-load-development-channels=server:${CHANNEL_SERVER_NAME}`,
       ...claudeArgs,
-    ],
-    { stdio: 'inherit' },
-  );
+    ]);
+  } catch (error) {
+    console.error(`Cannot start claude: ${error instanceof Error ? error.message : String(error)}`);
+    process.exitCode = 1;
+    return;
+  }
   if (result.error) {
     console.error(`Cannot start claude: ${result.error.message}`);
     process.exitCode = 1;
     return;
   }
+  if (process.platform === 'win32' && result.status === 9009) {
+    console.error('Cannot start claude: claude is not in PATH.');
+    process.exitCode = 1;
+    return;
+  }
   process.exitCode = result.status ?? 1;
+}
+
+/**
+ * Starts claude. On Windows the command always goes through cmd.exe, as runClaudeDirect in launch.ts does: a direct
+ * spawn of 'claude' searches the project directory before PATH on Node 20, so a claude.exe planted there would run.
+ * cmd.exe honours NoDefaultCurrentDirectoryInExePath, which the CLI entry sets. Elsewhere claude is spawned directly.
+ */
+function spawnClaude(args: string[]): ReturnType<typeof spawnSync> {
+  if (process.platform !== 'win32') return spawnSync('claude', args, { stdio: 'inherit' });
+  const comspec = process.env.COMSPEC || 'cmd.exe';
+  const commandLine = ['claude', ...args].map(cmdArgument).join(' ');
+  return spawnSync(comspec, ['/d', '/s', '/c', commandLine], { stdio: 'inherit', windowsVerbatimArguments: true });
+}
+
+/**
+ * One argument on the cmd.exe command line, quoted as quoteForCmd does. Four forms do not reach claude.cmd unchanged
+ * and are refused with a message: a percent sign (cmd.exe expands %name%), a line break or NUL, a backslash before a
+ * quote (the quote is read as literal, so the closing quote is lost), and a final backslash in a quoted argument (the
+ * closing quote is read as literal, so the next argument joins this one).
+ */
+function cmdArgument(arg: string): string {
+  if (/[\0\r\n%]/.test(arg)) {
+    throw new Error(
+      `an argument ${JSON.stringify(arg)} has a line break, a NUL or a % sign, which claude.cmd cannot receive through cmd.exe`,
+    );
+  }
+  if (/\\"/.test(arg)) {
+    throw new Error('an argument has a backslash before a quote, which claude.cmd cannot receive through cmd.exe');
+  }
+  const quoted = quoteForCmd(arg);
+  if (quoted !== arg && arg.endsWith('\\')) {
+    throw new Error(
+      'an argument is quoted for cmd.exe and ends with a backslash, which cmd.exe would join to the next argument',
+    );
+  }
+  return quoted;
 }
 
 function runPrintConfig(options: ChannelOptions): void {
@@ -287,14 +333,14 @@ function requireChannelSwitch(command: string): boolean {
 }
 
 /** The MCP config for the sources, or null (with the error printed) when the omc-channel bundle is missing. */
-function mcpConfig(sources: string): McpConfig | null {
+function mcpConfig(sources: string, env: Record<string, string> = {}): McpConfig | null {
   const entry = channelServerEntry(parseChannelSourceList(sources));
   if (entry === null) {
     console.error('The omc-channel bundle (bridge/channel-mcp.cjs) is missing from this installation.');
     process.exitCode = 1;
     return null;
   }
-  return { mcpServers: { [CHANNEL_SERVER_NAME]: entry } };
+  return { mcpServers: { [CHANNEL_SERVER_NAME]: { ...entry, env: { ...entry.env, ...env } } } };
 }
 
 /** Writes the config to the channel state directory, mode 0600, and returns its path. */

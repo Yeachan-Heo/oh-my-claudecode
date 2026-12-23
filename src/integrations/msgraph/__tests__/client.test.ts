@@ -104,6 +104,7 @@ describe('Graph client', () => {
     const subscription = await client.createSubscription({
       resource: 'communications/onlineMeetings/getAllTranscripts',
       notificationUrl: 'https://hooks.example.com/msgraph',
+      lifecycleNotificationUrl: 'https://hooks.example.com/msgraph',
       clientState: 'state-1',
       expirationDateTime: '2026-12-21T08:00:00.000Z',
     });
@@ -113,6 +114,7 @@ describe('Graph client', () => {
     expect(JSON.parse(post?.body ?? '')).toEqual({
       changeType: 'created',
       notificationUrl: 'https://hooks.example.com/msgraph',
+      lifecycleNotificationUrl: 'https://hooks.example.com/msgraph',
       resource: 'communications/onlineMeetings/getAllTranscripts',
       expirationDateTime: '2026-12-21T08:00:00.000Z',
       clientState: 'state-1',
@@ -126,6 +128,13 @@ describe('Graph client', () => {
     });
     const client = createGraphClient({ credentials: CREDS, fetch, now: () => NOW });
     expect((await client.listSubscriptions()).map((s) => s.id)).toEqual(['sub-1', 'sub-2']);
+  });
+
+  it('refuses a next link that is not a Graph URL, and sends the token to no other host', async () => {
+    const { fetch, seen } = fakeFetch(() => json({ value: [{ id: 'sub-1' }], '@odata.nextLink': 'https://evil.example.com/steal' }));
+    const client = createGraphClient({ credentials: CREDS, fetch, now: () => NOW });
+    await expect(client.listSubscriptions()).rejects.toBeInstanceOf(GraphError);
+    expect(seen.some((s) => s.url.includes('evil.example.com'))).toBe(false);
   });
 
   it('renews a subscription that expires within 24 hours with the new expiry', async () => {
@@ -155,19 +164,11 @@ describe('Graph client', () => {
       call.url.includes('/transcripts/TR-1/content') ? new Response('WEBVTT\n', { status: 200 }) : new Response('', { status: 404 }),
     );
     const client = createGraphClient({ credentials: CREDS, fetch, now: () => NOW });
-    expect(await client.transcriptContent('MEET-1', 'TR-1')).toBe('WEBVTT\n');
+    expect(await client.transcriptContent('user-1', 'MEET-1', 'TR-1')).toBe('WEBVTT\n');
     expect(seen.find((s) => s.url.includes('/transcripts/TR-1/content'))?.url).toBe(
-      'https://graph.microsoft.com/v1.0/communications/onlineMeetings/MEET-1/transcripts/TR-1/content?$format=text/vtt',
+      'https://graph.microsoft.com/v1.0/users/user-1/onlineMeetings/MEET-1/transcripts/TR-1/content?$format=text/vtt',
     );
-    expect(await client.transcriptContent('MEET-1', 'TR-404')).toBeNull();
-  });
-
-  it('posts a text chat message and returns its id', async () => {
-    const { fetch, seen } = fakeFetch(() => json({ id: 'msg-1' }, 201));
-    const client = createGraphClient({ credentials: CREDS, fetch, now: () => NOW });
-    expect(await client.postChatMessage('chat-1', 'hi')).toBe('msg-1');
-    const post = seen.find((s) => s.method === 'POST' && s.url.includes('/chats/chat-1/messages'));
-    expect(JSON.parse(post?.body ?? '')).toEqual({ body: { contentType: 'text', content: 'hi' } });
+    expect(await client.transcriptContent('user-1', 'MEET-1', 'TR-404')).toBeNull();
   });
 
   it('turns a Graph refusal into a GraphError that carries the error code and no secret', async () => {
@@ -176,6 +177,7 @@ describe('Graph client', () => {
     const failure = await client.createSubscription({
       resource: 'r',
       notificationUrl: 'https://hooks.example.com/msgraph',
+      lifecycleNotificationUrl: 'https://hooks.example.com/msgraph',
       clientState: 'state-1',
       expirationDateTime: '2026-12-21T08:00:00.000Z',
     }).catch((error: unknown) => error);

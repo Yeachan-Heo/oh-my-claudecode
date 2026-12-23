@@ -14,7 +14,7 @@ import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import type { IngressResult, IngressRoute } from '../ingress/http.js';
 import { holdsLease, type LeaseOwner, processLeaseOwner } from '../mcp/channel-lease.js';
-import { bodyText, dropReason, headerValue, messageIdOf, parseMessage, type EmailEnvelope } from '../mcp/sources/email-message.js';
+import { bodyText, decodeHeaderWords, dropReason, headerValue, messageIdOf, parseMessage, type EmailEnvelope } from '../mcp/sources/email-message.js';
 import { getNotificationConfig } from '../notifications/config.js';
 import { sendDiscordBot, sendTelegram } from '../notifications/dispatcher.js';
 import { redactTokens } from '../notifications/redact.js';
@@ -290,7 +290,7 @@ export async function runTriggerPoll(trigger: MailTrigger, envelopes: readonly E
 }
 
 async function pollMail(trigger: MailTrigger, run: RunHimalaya, envelope: EmailEnvelope, state: JobState): Promise<string | undefined> {
-  const raw = await run(['message', 'export', String(envelope.id), '--full']);
+  const raw = await run(['message', 'read', String(envelope.id), '--raw']);
   return handleRaw(trigger, { raw, eventKey: `mail:${trigger.account}:uid:${envelope.id}`, label: `mail ${envelope.id}`, envelope }, state);
 }
 
@@ -311,7 +311,7 @@ interface RawMail {
  */
 async function handleRaw(trigger: MailTrigger, mail: RawMail, state: JobState): Promise<string | undefined> {
   const message = parseMessage(mail.raw);
-  const messageId = messageIdOf(message.headers);
+  const messageId = messageIdOf(headerValue(message.headers, 'message-id'));
   const recorded = messageId === undefined ? mail.eventKey : `mid:${messageId}`;
   if (state.admitted === undefined) {
     if (messageId !== undefined && readHandled(handledFile(trigger.stateDir, trigger.account)).includes(recorded)) {
@@ -334,7 +334,7 @@ async function handleRaw(trigger: MailTrigger, mail: RawMail, state: JobState): 
     }
     state.admitted = {
       sender: decision.sender,
-      subject: headerValue(message.headers, 'subject') ?? '',
+      subject: decodeHeaderWords(headerValue(message.headers, 'subject') ?? ''),
       body: bodyText(mail.raw),
       messageId,
       references: headerValue(message.headers, 'references') ?? '',
@@ -492,7 +492,7 @@ export async function acceptPush(trigger: MailTrigger, body: unknown): Promise<I
     // Without raw the mail carries no authentication, so it can only be unverified and the default minimum refuses it.
     const raw = message.raw ?? syntheticMail(message, Date.now());
     const eventKey = `mail:${trigger.account}:push:${message.id}`;
-    const messageId = messageIdOf(parseMessage(raw).headers);
+    const messageId = messageIdOf(headerValue(parseMessage(raw).headers, 'message-id'));
     const id = messageId === undefined ? eventKey : `mid:${messageId}`;
     if (handled.includes(id) || queue.jobs.some((job) => job.id === id)) continue;
     enqueue(queue, {

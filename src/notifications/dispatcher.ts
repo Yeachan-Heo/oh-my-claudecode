@@ -594,6 +594,8 @@ export interface TelegramDocumentInput {
   /** Name shown in the chat. Quotes and line breaks are replaced. */
   fileName: string;
   caption?: string;
+  /** Message id to reply to, sent as reply_to_message_id. Telegram refuses an id that is not a message of the chat. */
+  replyTo?: string;
 }
 
 /**
@@ -636,6 +638,7 @@ export async function sendTelegramDocument(
   const head = Buffer.from(
     fieldPart("chat_id", config.chatId) +
       (input.caption ? fieldPart("caption", input.caption) : "") +
+      (input.replyTo ? fieldPart("reply_to_message_id", input.replyTo) : "") +
       `--${boundary}\r\nContent-Disposition: form-data; name="document"; filename="${safeName}"\r\n` +
       "Content-Type: application/octet-stream\r\n\r\n",
     "utf-8",

@@ -21,6 +21,7 @@ import {
 import { chunkBlock, formatProgressDraft, type ProgressRow } from './progress-draft.js';
 import { registerMessage } from './session-registry.js';
 import { redactTokens } from './redact.js';
+import { offRecordMarkerExists } from '../../scripts/lib/off-record-gate.mjs';
 
 /** How often the daemon checks the pointers and the rows. */
 export const CHANNEL_TICK_MS = 500;
@@ -34,7 +35,7 @@ export const DRAFT_SILENCE_MS = 20000;
 export const TYPING_INTERVAL_MS = 4000;
 /** A turn's typing stops after this many failed actions in a row. */
 const TYPING_FAILURES_MAX = 5;
-/** Typing stops after this long without a row of its turn, so a turn whose session died never shows typing for ever. */
+/** Without a progress write for this long, a turn is left over from a dead session (see progressIdle). */
 const TYPING_SILENCE_MS = 10 * 60 * 1000;
 /** The transcript is read at most this often while a turn runs. */
 const TRANSCRIPT_POLL_MS = 1000;
@@ -97,7 +98,7 @@ interface Turn {
   /** Bytes of the progress file read so far; null until the first read. */
   offset: number | null;
   rows: ProgressRow[];
-  ended: 'end' | 'interrupt' | 'error' | null;
+  ended: 'end' | 'error' | null;
   /** Text of the end row; a long text is cut there, so the transcript gives the full block. */
   endText: string | undefined;
   endCut: boolean;
@@ -199,9 +200,10 @@ function readNewRows(turn: Turn): ProgressRow[] {
 
 /**
  * The assistant's text entries written to the transcript since the turn's last read, main thread only. The turn keeps
- * a byte offset, so each second reads only the new complete lines, not the whole transcript.
+ * a byte offset, so each second reads only the new complete lines, not the whole transcript. An entry at or after
+ * `until` (the start time of the next turn) is left unread, so that turn reads it.
  */
-function readNewAssistantTexts(turn: Turn, path: string, since: string): Array<{ id: string; text: string }> {
+function readNewAssistantTexts(turn: Turn, path: string, since: string, until = Infinity): Array<{ id: string; text: string }> {
   const size = statSync(path).size;
   if (size < turn.transcriptOffset) turn.transcriptOffset = 0; // the transcript was rewritten
   if (size === turn.transcriptOffset) return [];
@@ -216,24 +218,28 @@ function readNewAssistantTexts(turn: Turn, path: string, since: string): Array<{
   }
   const lastNewline = chunk.subarray(0, read).lastIndexOf(0x0a);
   if (lastNewline === -1) return [];
-  turn.transcriptOffset += lastNewline + 1;
 
   const sinceMs = Date.parse(since);
   const texts: Array<{ id: string; text: string }> = [];
-  for (const line of chunk.subarray(0, lastNewline).toString('utf8').split('\n')) {
-    if (!line) continue;
-    let entry: Parameters<typeof textOf>[0];
+  let position = 0;
+  while (position <= lastNewline) {
+    const newline = chunk.indexOf(0x0a, position);
+    let entry: Parameters<typeof textOf>[0] | undefined;
     try {
-      entry = JSON.parse(line) as Parameters<typeof textOf>[0];
+      entry = JSON.parse(chunk.toString('utf8', position, newline)) as Parameters<typeof textOf>[0];
     } catch {
-      continue;
+      entry = undefined;
     }
+    if (entry && typeof entry.timestamp === 'string' && Date.parse(entry.timestamp) >= until) break;
+    position = newline + 1;
+    if (!entry) continue;
     if (entry.type !== 'assistant' || entry.isSidechain === true || entry.isMeta === true) continue;
     if (typeof entry.timestamp !== 'string' || !(Date.parse(entry.timestamp) >= sinceMs)) continue;
-    const text = textOf(entry).trim();
+    const text = redactTokens(textOf(entry).trim(), { keyShapes: true, tokenShapedAuthorization: true });
     if (!text) continue;
     texts.push({ id: typeof entry.uuid === 'string' ? entry.uuid : `${entry.timestamp}\n${text}`, text });
   }
+  turn.transcriptOffset += position;
   return texts;
 }
 
@@ -315,19 +321,37 @@ export class ChannelStream {
 
   private async advance(turn: Turn, now: number): Promise<void> {
     const first = turn.offset === null;
+    // The marker alone decides: a daemon started without the switch must still keep an off-record session silent.
+    if (offRecordMarkerExists(turn.sessionId, process.env)) {
+      // An off-record session sends nothing: its draft is deleted, and its rows and pointer are dropped unread.
+      // The pointer goes whichever turn wrote it: no hook writes one for this session any more, so the one on disk
+      // is an older turn's, and removePointer would keep it because the turn's start time no longer matches.
+      await this.closeDrafts(turn);
+      this.turns.delete(turn.sessionId);
+      this.dropPointer(turn.pointerPath);
+      return;
+    }
     const rows = readNewRows(turn);
-    if (first && rows.some((row) => row.kind === 'end' || row.kind === 'interrupt' || row.kind === 'error')) {
+    if (first && rows.some((row) => row.kind === 'end' || row.kind === 'error')) {
       // The turn ended before the daemon first saw it (the daemon was down): only its pointer is cleared; nothing is sent.
       this.turns.delete(turn.sessionId);
       this.removePointer(turn);
       return;
     }
-    if (rows.some((row) => row.kind === 'start') && turn.drafts.size > 0) {
-      // A new turn began while the old one never ended: its draft is closed before the new rows.
-      await this.closeDrafts(turn);
+    if (first && progressIdle(turn)) {
+      // No progress write for TYPING_SILENCE_MS: a turn left over from a dead session. Its pointer is cleared; nothing is sent.
+      this.turns.delete(turn.sessionId);
+      this.removePointer(turn);
+      return;
     }
-    for (const row of rows) this.apply(turn, row, now);
-    if (first && progressIdle(turn)) turn.typingNextAt = null;
+    for (const row of rows) {
+      if (row.kind === 'start') {
+        // A new turn starts. A turn that ended in the same read is finished first, so its last text still goes out.
+        if (turn.ended !== null) await this.finishBlocks(turn, now, Date.parse(row.ts ?? ''));
+        if (turn.drafts.size > 0) await this.closeDrafts(turn);
+      }
+      this.apply(turn, row, now);
+    }
 
     if (turn.ended === null) {
       await this.syncDrafts(turn, now);
@@ -362,7 +386,7 @@ export class ChannelStream {
         if (turn.rows.length > TURN_ROWS_MAX) turn.rows.splice(0, turn.rows.length - TURN_ROWS_MAX);
         turn.firstToolAt ??= now;
         if (turn.ended === null) {
-          // A tool row after the ten-minute stop or after a silence delete brings the typing action and the draft back.
+          // A tool row after a silence stop brings the typing action and the draft back.
           if (turn.typingNextAt === null && turn.typingFailures < TYPING_FAILURES_MAX) turn.typingNextAt = now;
           for (const draft of turn.drafts.values()) {
             if (!draft.closed) continue;
@@ -380,9 +404,8 @@ export class ChannelStream {
         turn.endCut = row.cut === true;
         turn.typingNextAt = null;
         break;
-      case 'interrupt':
       case 'error':
-        turn.ended = row.kind;
+        turn.ended = 'error';
         turn.typingNextAt = null;
         break;
       default:
@@ -427,10 +450,10 @@ export class ChannelStream {
     }
   }
 
-  /** Sends the typing action when it is due, while the turn runs and the platform has the action. */
+  /** Sends the typing action when it is due, while the turn runs and the platform has the action. Stops after DRAFT_SILENCE_MS without a row. */
   private async syncTyping(turn: Turn, now: number): Promise<void> {
     if (!this.options.flags.has('typing') || turn.typingNextAt === null || now < turn.typingNextAt) return;
-    if (now - turn.lastRowAt >= TYPING_SILENCE_MS) {
+    if (now - turn.lastRowAt >= DRAFT_SILENCE_MS) {
       turn.typingNextAt = null;
       return;
     }
@@ -470,11 +493,12 @@ export class ChannelStream {
   /**
    * Last step of a turn: the transcript is read once more, then the blocks not sent go out, then the last block.
    * The last block is the end row's text, except that a long text cut in the row is replaced by the newest
-   * transcript block. A block the transcript already gave is not sent twice.
+   * transcript block. A block the transcript already gave is not sent twice. With `until` (the start time of the next
+   * turn) the transcript is read only up to that time, so the text of the next turn stays unread for that turn.
    */
-  private async finishBlocks(turn: Turn, now: number): Promise<void> {
+  private async finishBlocks(turn: Turn, now: number, until?: number): Promise<void> {
     if (!this.options.flags.has('blocks')) return;
-    this.readBlocks(turn, now);
+    this.readBlocks(turn, now, until);
     let finalText: string | undefined;
     if (turn.ended === 'end') {
       const endText = turn.endText?.trim() ?? '';
@@ -494,11 +518,11 @@ export class ChannelStream {
   }
 
   /** Adds the transcript's new assistant text blocks to the queue. A missing or unreadable transcript adds none. */
-  private readBlocks(turn: Turn, now: number): void {
+  private readBlocks(turn: Turn, now: number, until?: number): void {
     if (turn.transcriptPath === null || !existsSync(turn.transcriptPath)) return;
     let texts: Array<{ id: string; text: string }>;
     try {
-      texts = readNewAssistantTexts(turn, turn.transcriptPath, turn.pointer.turnStartedAt);
+      texts = readNewAssistantTexts(turn, turn.transcriptPath, turn.pointer.turnStartedAt, until);
     } catch {
       return;
     }
@@ -551,8 +575,13 @@ export class ChannelStream {
   private removePointer(turn: Turn): void {
     const current = readPointer(turn.pointerPath);
     if (current?.turnStartedAt !== turn.pointer.turnStartedAt) return;
+    this.dropPointer(turn.pointerPath);
+  }
+
+  /** Deletes a pointer file; a pointer that is already gone is not an error. */
+  private dropPointer(pointerPath: string): void {
     try {
-      unlinkSync(turn.pointerPath);
+      unlinkSync(pointerPath);
     } catch {
       // Already gone.
     }

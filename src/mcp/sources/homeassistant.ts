@@ -1,7 +1,8 @@
 /**
  * Home Assistant event source for the channel server: state_changed events from the WebSocket API, filtered and
  * cooled down, sent to the session. Singleton and trusted: only one session runs it, and its events carry no sender.
- * It uses the global WebSocket, so it needs Node 22 or newer; on older Node the start fails with a readable error.
+ * It uses the global WebSocket, as the Slack Socket Mode client does: Node 22 or newer, or Node 20.10+ started with
+ * --experimental-websocket. On any other Node the start fails with a readable error.
  * Enabled by listing `homeassistant` in OMC_CHANNEL_SOURCES. The cooldown drops a change inside its window and does not
  * send it later, so the session can keep the last sent state of an entity until the next change.
  */
@@ -90,10 +91,10 @@ export function formatChange(oldState: HaState | null, newState: HaState): strin
   let phrase: string;
   switch (domain) {
     case 'climate':
-      phrase = `HVAC mode changed from '${from}' to '${to}' (current: ${String(attrs.current_temperature ?? 'unknown')}, target: ${String(attrs.temperature ?? 'unknown')})`;
+      phrase = `HVAC mode changed from '${from}' to '${to}' (current: ${clean(String(attrs.current_temperature ?? 'unknown'))}, target: ${clean(String(attrs.temperature ?? 'unknown'))})`;
       break;
     case 'sensor': {
-      const unit = typeof attrs.unit_of_measurement === 'string' ? attrs.unit_of_measurement : '';
+      const unit = typeof attrs.unit_of_measurement === 'string' ? clean(attrs.unit_of_measurement) : '';
       phrase = `changed from ${from}${unit} to ${to}${unit}`;
       break;
     }
@@ -139,7 +140,9 @@ function sleep(ms: number, signal: AbortSignal): Promise<void> {
  */
 export async function runHomeassistantSource(ctx: ChannelSourceContext, env: NodeJS.ProcessEnv): Promise<void> {
   if (typeof WebSocket === 'undefined') {
-    throw new Error('the homeassistant source needs Node 22 or newer (global WebSocket)');
+    throw new Error(
+      'the homeassistant source needs a global WebSocket: Node 22 or newer, or Node 20.10+ started with --experimental-websocket',
+    );
   }
   const token = env.HASS_TOKEN?.trim();
   if (!token) throw new Error('the homeassistant source needs HASS_TOKEN');
@@ -209,11 +212,15 @@ function runConnection(
       const change = data as HaStateChange | undefined;
       const newState = change?.new_state;
       if (!change || !newState) return;
+      // A change of attributes only (brightness, temperature, battery) keeps the state. It is not a change to send, and
+      // it must not spend the cooldown window of the entity.
+      if (change.old_state?.state === newState.state) return;
       const entityId = newState.entity_id;
       if (!shouldWatch(entityId, filters) || !gate.admit(entityId, Date.now())) return;
+      // The state is only in content, which the channel server frames as untrusted. meta goes out unframed.
       ctx.emit({
         content: formatChange(change.old_state, newState),
-        meta: { entity_id: entityId, domain: entityId.split('.')[0], state: newState.state },
+        meta: { entity_id: entityId, domain: entityId.split('.')[0] },
       }).catch((error: unknown) => {
         console.error(`[omc-channel] homeassistant: an event was not sent: ${error instanceof Error ? error.message : String(error)}`);
       });

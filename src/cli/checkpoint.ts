@@ -5,7 +5,7 @@
  * src/features/checkpoint/index.ts.
  */
 
-import { Command } from 'commander';
+import { Command, InvalidArgumentError } from 'commander';
 import chalk from 'chalk';
 import {
   autoCheckpointLimits,
@@ -46,7 +46,7 @@ function collectPath(value: string, previous: string[]): string[] {
 
 function parseTurn(value: string): number {
   const turn = Number(value);
-  if (!Number.isInteger(turn) || turn < 1) throw new Error(`--turn must be a positive integer, got "${value}"`);
+  if (!Number.isInteger(turn) || turn < 1) throw new InvalidArgumentError(`--turn must be a positive integer, got "${value}"`);
   return turn;
 }
 
@@ -120,16 +120,20 @@ export function checkpointCommand(): Command {
     .description('Restore the working tree from a checkpoint; a pre-rollback point is kept first')
     .option('--path <p>', 'Restore only this path (repeatable)', collectPath, [])
     .option('--turn <n>', 'Use the first automatic checkpoint of this turn', parseTurn)
+    .option('--session <id>', 'Session of --turn, required when several sessions have that turn')
     .option('--force', 'Required when the working tree has uncommitted changes (whole-tree rollback)', false)
-    .action((id: string | undefined, options: { path: string[]; turn?: number; force: boolean }) => {
+    .action((id: string | undefined, options: { path: string[]; turn?: number; session?: string; force: boolean }) => {
       try {
         if (id !== undefined && options.turn !== undefined) {
           throw new CheckpointError('give either <id> or --turn, not both');
         }
+        if (options.session !== undefined && options.turn === undefined) {
+          throw new CheckpointError('--session applies to --turn only');
+        }
         const cwd = process.cwd();
         const shadow = shadowFallback();
         const target = options.turn !== undefined
-          ? checkpointIdForTurn(cwd, options.turn, { shadowFallback: shadow })
+          ? checkpointIdForTurn(cwd, options.turn, { shadowFallback: shadow, session: options.session })
           : id;
         if (target === undefined) throw new CheckpointError('give a checkpoint <id> or --turn <n>');
 

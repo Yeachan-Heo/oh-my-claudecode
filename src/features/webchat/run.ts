@@ -9,7 +9,7 @@
 
 import { statSync } from 'node:fs';
 import { join } from 'node:path';
-import { applyWebchatBlocks, parseWebchatBlocks } from './patch.js';
+import { applyWebchatBlocks, parseWebchatAnswer, skippedMessage } from './patch.js';
 
 const POLL_INTERVAL_MS = 500;
 export const COPIED_MESSAGE = 'Copied code context to clipboard';
@@ -45,13 +45,18 @@ function message(error: unknown): string {
 
 /** Lists the changes of a text and waits for the answer. Returns false when the input has ended. */
 async function offerAnswer(root: string, text: string, io: WebchatRunIo): Promise<boolean> {
-  let blocks;
+  // The clipboard read blocks, so input typed during it is still in the terminal. One turn of the loop reads it into the queue before the prompt
+  // is armed, and nextLine drops it: a stray Enter cannot apply the changes.
+  await io.sleep(0);
+  let parsed;
   try {
-    blocks = parseWebchatBlocks(text, { root });
+    parsed = parseWebchatAnswer(text, { root });
   } catch (error) {
     io.log(`Not applied: ${message(error)}`);
     return true;
   }
+  for (const skip of parsed.skipped) io.log(`Warning: ${skippedMessage(skip)}`);
+  const { blocks } = parsed;
   if (blocks.length === 0) return true;
   let changes;
   try {
@@ -85,6 +90,8 @@ export async function runWebchatLoop(root: string, io: WebchatRunIo, options: We
   const interval = options.intervalMs ?? POLL_INTERVAL_MS;
   // The reason of the last failed read; a read that fails again for the same reason is not logged again.
   let readFailure: string | null = null;
+  // The reason of the last failed copy; a copy that fails again for the same reason is not logged again.
+  let copyFailure: string | null = null;
   let signature = io.fileSignature();
   io.log(copiedLine(io.copyClipboard(io.buildPack())));
   // The first read is the baseline: whatever the clipboard holds then is not offered. A reader that fails now is logged and read again.
@@ -103,14 +110,18 @@ export async function runWebchatLoop(root: string, io: WebchatRunIo, options: We
     }
     const current = io.fileSignature();
     if (current !== signature) {
-      signature = current;
       try {
         const next = io.buildPack();
         io.log(copiedLine(io.copyClipboard(next)));
+        signature = current;
         // The clipboard now holds the package; it is not an answer, so it is not offered.
         seen = next;
+        copyFailure = null;
       } catch (error) {
-        io.log(`Not copied: ${message(error)}`);
+        // The signature is kept until a copy succeeds, so the next poll copies again; a failure that repeats is logged once.
+        const reason = message(error);
+        if (reason !== copyFailure) io.log(`Not copied: ${reason}`);
+        copyFailure = reason;
       }
     }
     let text: string;

@@ -14,14 +14,17 @@ import {
   type SDKUserMessage,
 } from '@anthropic-ai/claude-agent-sdk';
 import { createOmcSession } from '../../index.js';
+import { createOmcToolsServer } from '../../mcp/omc-tools-server.js';
 import { AcpError } from '../jsonrpc.js';
 
 export type StopReason = 'end_turn' | 'cancelled' | 'max_turn_requests';
 
+/** A steered text the turn ended before the SDK received it, reported once for each, before the turn's final event. */
 export type AgentEvent =
   | { type: 'text'; text: string }
   | { type: 'tool_call'; id: string; name: string; input: unknown }
-  | { type: 'tool_call_update'; id: string; status: 'completed' | 'failed'; output?: string };
+  | { type: 'tool_call_update'; id: string; status: 'completed' | 'failed'; output?: string }
+  | { type: 'steer_dropped'; text: string };
 
 export interface PermissionRequest {
   toolUseId: string;
@@ -44,15 +47,15 @@ export interface AgentSessionOptions {
   onSessionId?: (sessionId: string) => void;
 }
 
-/** Built-in tools that only read. The SDK runs a tool in allowedTools without asking the client. */
-const READ_TOOLS = new Set(['Read', 'Glob', 'Grep', 'WebSearch', 'WebFetch', 'TodoWrite']);
-
 /**
- * Keeps the reads and the external MCP servers pre-approved. Bash, Edit, Write, Task and every OMC tool (several write
- * files or run code) are left out, so they reach canUseTool and the client decides.
+ * Built-in tools that only read. The SDK runs a tool listed in allowedTools without asking the client, so this set is the
+ * whole pre-approval. WebSearch, WebFetch, TodoWrite, external MCP tools, Bash, Edit, Write, Task and every OMC tool go
+ * through canUseTool and the client decides.
  */
+const READ_TOOLS = new Set(['Read', 'Glob', 'Grep']);
+
 function preApprovedTools(allowedTools: string[] = []): string[] {
-  return allowedTools.filter(tool => READ_TOOLS.has(tool) || (tool.startsWith('mcp__') && !tool.startsWith('mcp__t__')));
+  return allowedTools.filter(tool => READ_TOOLS.has(tool));
 }
 
 interface Turn {
@@ -69,14 +72,19 @@ export class AgentSession {
   private readonly onSessionId: ((sessionId: string) => void) | undefined;
   private turn: Turn | undefined;
   private cancelling = false;
-  /** User messages sent to the SDK whose result has not arrived: the prompt plus each steer. */
+  /** User messages sent to the SDK whose result has not arrived: the prompt, or the message being answered. */
   private pendingResults = 0;
+  /** Steered texts not yet sent to the SDK, in order. Each goes out after the result of the message before it. */
+  private readonly steers: string[] = [];
   private ended: Error | undefined;
   private sdkSessionId: string | undefined;
 
   constructor(options: AgentSessionOptions) {
     this.onSessionId = options.onSessionId;
     const base = createOmcSession({ workingDirectory: options.cwd }).queryOptions.options;
+    // The SDK connects a server to the query that uses it, and a connect() replaces the previous transport. The server
+    // cached per directory would send one session's tool results over another session's channel, so each session owns one.
+    const tools = { t: createOmcToolsServer({ workingDirectory: options.cwd }) };
     const sdkOptions = {
       ...base,
       allowedTools: preApprovedTools(base.allowedTools),
@@ -84,7 +92,7 @@ export class AgentSession {
       includePartialMessages: true,
       canUseTool: (toolName: string, input: Block, extra: { toolUseID: string }) =>
         this.permit(toolName, input, extra.toolUseID),
-      mcpServers: { ...base.mcpServers, ...options.mcpServers },
+      mcpServers: { ...base.mcpServers, ...tools, ...options.mcpServers },
       ...(options.resume !== undefined ? { resume: options.resume } : {}),
     } as Options;
     this.query = query({ prompt: this.queue, options: sdkOptions });
@@ -113,9 +121,18 @@ export class AgentSession {
     });
   }
 
-  /** Adds text to the running turn; the SDK reads it as the next user message. */
+  /**
+   * Adds text to the running turn. It is held until the result of the message before it: a message queued
+   * while a tool runs is folded into that turn by the SDK and gets no result of its own.
+   */
   steer(text: string): void {
     if (!this.turn) throw new AcpError('ACP_NOT_RUNNING', 'no prompt is running to steer');
+    this.steers.push(text);
+  }
+
+  private sendSteer(): void {
+    const text = this.steers.shift();
+    if (text === undefined) return;
     this.pendingResults += 1;
     this.queue.push(this.userMessage(text));
   }
@@ -197,9 +214,13 @@ export class AgentSession {
         }
         return;
       case 'result':
-        // One result comes per user message; an interrupted turn ends at its first result.
+        // One result comes per user message sent to the SDK. The turn ends at a result with no steer left to send.
         this.pendingResults = Math.max(0, this.pendingResults - 1);
-        if (this.pendingResults === 0 || this.cancelling) this.finishTurn(message);
+        if (this.cancelling || message.is_error === true || message.subtype !== 'success' || this.steers.length === 0) {
+          this.finishTurn(message);
+        } else {
+          this.sendSteer();
+        }
         return;
     }
   }
@@ -209,12 +230,21 @@ export class AgentSession {
     if (!turn) return;
     this.turn = undefined;
     this.pendingResults = 0;
+    this.reportDroppedSteers(turn);
     const cancelled = this.cancelling;
     this.cancelling = false;
     if (cancelled) turn.resolve('cancelled');
     else if (message.subtype === 'error_max_turns') turn.resolve('max_turn_requests');
-    else if (message.is_error === true) turn.reject(new AcpError('ACP_TURN_FAILED', `the turn failed: ${String(message.subtype)}`));
-    else turn.resolve('end_turn');
+    else if (message.is_error === true || message.subtype !== 'success') {
+      // An API error reports subtype "success" with the error text in result. Other failures report is_error false.
+      const text = typeof message.result === 'string' ? message.result : '';
+      turn.reject(new AcpError('ACP_TURN_FAILED', `the turn failed: ${text !== '' ? text : String(message.subtype)}`));
+    } else turn.resolve('end_turn');
+  }
+
+  /** Reports each steered text the SDK never received. Steers exist only while a turn runs, so the turn is the one that ends. */
+  private reportDroppedSteers(turn: Turn): void {
+    for (const text of this.steers.splice(0)) turn.handlers.onEvent({ type: 'steer_dropped', text });
   }
 
   private fail(error: Error): void {
@@ -224,6 +254,7 @@ export class AgentSession {
     if (!turn) return;
     this.turn = undefined;
     this.cancelling = false;
+    this.reportDroppedSteers(turn);
     turn.reject(error);
   }
 

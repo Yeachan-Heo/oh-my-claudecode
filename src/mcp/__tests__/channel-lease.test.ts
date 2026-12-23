@@ -1,12 +1,30 @@
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { LEASE_TTL_MS, type LeaseOwner, refreshLease } from '../channel-lease.js';
-import { planChannelSources, sourceInstructions } from '../channel-runtime.js';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { LEASE_REFRESH_MS, LEASE_TTL_MS, type LeaseOwner, refreshLease } from '../channel-lease.js';
+import { planChannelSources, sourceInstructions, startChannelSources } from '../channel-runtime.js';
+import { createChannelServer } from '../channel-server.js';
 import { registerChannelSource } from '../channel-sources.js';
 
 registerChannelSource('fake-singleton', () => {}, { singleton: true });
+// The names of the sources whose signal was aborted.
+const ended: string[] = [];
+registerChannelSource(
+  'fake-held',
+  (ctx) =>
+    new Promise<void>((resolve) => {
+      ctx.signal.addEventListener(
+        'abort',
+        () => {
+          ended.push('fake-held');
+          resolve();
+        },
+        { once: true },
+      );
+    }),
+  { singleton: true },
+);
 
 /** A fake session: its own pid, a shared clock in ms, and a set of pids that are alive. */
 function session(pid: number, clock: { now: number }, alive: Set<number>): LeaseOwner {
@@ -110,5 +128,36 @@ describe('channel singleton lease', () => {
     expect(plan.started).toEqual([]);
     expect(plan.heldElsewhere).toEqual(['fake-singleton']);
     expect(JSON.parse(readFileSync(leasePath, 'utf8')).pid).toBe(1003);
+  });
+
+  it('refreshes the lease from a timer, and stops the source once another session takes the lease', async () => {
+    const errors = vi.spyOn(console, 'error').mockImplementation(() => {});
+    vi.useFakeTimers();
+    try {
+      const plan = planChannelSources(['fake-held'], { omcRoot: dir, owner: session(1001, clock, alive) });
+      const runtime = startChannelSources(createChannelServer(), plan, { allowedSenders: new Set() });
+      const leasePath = join(dir, 'state', 'channel', 'fake-held.lease');
+
+      // Three refresh periods reach the TTL (30 s). The lease was written at 0, so it is still held by pid 1001 only if the timer refreshed it.
+      for (let tick = 1; tick <= 3; tick += 1) {
+        clock.now = tick * LEASE_REFRESH_MS;
+        await vi.advanceTimersByTimeAsync(LEASE_REFRESH_MS);
+      }
+      expect(clock.now).toBe(LEASE_TTL_MS);
+      expect(planChannelSources(['fake-held'], { omcRoot: dir, owner: session(1002, clock, alive) }).heldElsewhere).toEqual([
+        'fake-held',
+      ]);
+
+      // Another session takes the lease over. The next refresh finds another pid, and the source is stopped.
+      clock.now = 4 * LEASE_REFRESH_MS;
+      writeFileSync(leasePath, JSON.stringify({ pid: 1002, refreshedAt: clock.now }));
+      await vi.advanceTimersByTimeAsync(LEASE_REFRESH_MS);
+      expect(ended).toEqual(['fake-held']);
+      expect(errors).toHaveBeenCalledWith(expect.stringContaining('lost the lease of source fake-held'));
+      await runtime.close();
+    } finally {
+      vi.useRealTimers();
+      errors.mockRestore();
+    }
   });
 });
