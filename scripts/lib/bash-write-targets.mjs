@@ -23,6 +23,7 @@
 // the commands of tar --rsh-command and --rmt-command (remote archives), wildcard or listed (-T) archive members, commands that are not
 // listed (mkswap, blkdiscard, losetup, cryptsetup, mdadm, ...).
 
+import { lstatSync } from 'node:fs';
 import { posix } from 'node:path';
 import { tokenizeBash } from './shell-parse.mjs';
 import { envSplitText } from './shell-options.mjs';
@@ -525,7 +526,7 @@ function extraCommand(name, args) {
     if (!dirs.length && typeof scanCwd === 'string') dirs.push(scanCwd); // without -d the members go to the directory of the session
     // the claim judge claims no directory of an extraction, only the named members below
     if (!activeJudge.namesEntries) for (const value of dirs) { const f = hit(changedIn(value)); if (f) return f; }
-    return takeEach(name, archiveTargets(dirs.map((d) => (d.startsWith('/') || typeof scanCwd !== 'string' ? d : posix.join(scanCwd, d))).filter((d) => d.startsWith('/')).map((d) => posix.normalize(d)), shorts.includes('j') ? [] : members)); // -j drops the directories of the members
+    return takeEach(name, archiveTargets(dirs.map((d) => (d.startsWith('/') || typeof scanCwd !== 'string' ? d : posix.join(scanCwd, d))).filter((d) => d.startsWith('/')).map((d) => posix.normalize(d)), shorts.includes('j') ? (activeJudge.namesEntries ? members.map((m) => posix.basename(m)) : []) : members)); // -j drops the directories of the members; the claim judge names each member by its base name
   }
   if (name === 'awk' || name === 'gawk') { // -i inplace, --include=inplace: the gawk extension that rewrites the files
     const { operands, values } = parseGetopt(args, 'fvFeEilW', (n) => ['--file', '--assign', '--field-separator', '--source', '--exec', '--load'].includes(n) || longIs(n, '--include', 5));
@@ -560,7 +561,7 @@ function intoTarget(target, resolved, sources, fromDirOption, keepSlash, replace
   if (replaces || !(fromDirOption || target.endsWith('/') || activeJudge.isDirectory(resolved))) return [resolved]; // -T and ln -n replace the target itself
   const names = [];
   for (const source of sources) {
-    if (typeof source !== 'string' || source === '' || (keepSlash && source.endsWith('/'))) continue;
+    if (typeof source !== 'string' || source === '' || (keepSlash && source.endsWith('/')) || /[*?[]/.test(source)) continue; // a glob names no file either
     const base = posix.basename(source.replace(/\/+$/, ''));
     if (base === '' || base === '.' || base === '..' || base.includes('\u0000')) continue; // an expansion in the name leaves no name to claim
     if (sourceIsDirectory(source)) continue; // a directory is copied; no record is made for it
@@ -623,11 +624,13 @@ function writeCommand(name, args, fed, depth) {
     return hit(firstChanged(sources, false) ?? targets.map((t) => changedIn(t, entered, true)).find(Boolean)); // a source link is moved itself, a target link to a directory is entered
   }
   if (name === 'cp' || name === 'install' || name === 'ln' || name === 'link' || name === 'rsync') {
-    // rsync: -e, -f, -B, -M and -T take a value (-t is --times there, so it names no target directory).
-    const valueLetters = name === 'rsync' ? 'efBMT' : `tS${name === 'install' ? 'mog' : ''}`;
+    // rsync: -e, -f, -B, -M and -T take a value (-t is --times there, so it names no target directory). Only the claim judge reads these value
+    // words and the long options of install and rsync; the other judges keep the option lists of e4d3aa9cb0.
+    const claims = activeJudge.namesEntries;
+    const valueLetters = name === 'rsync' ? (claims ? 'efBMT' : '') : `tS${name === 'install' ? 'mog' : ''}`;
     const takesLong = (n) => (name === 'rsync'
-      ? RSYNC_VALUE_LONG.has(n)
-      : isTargetDirOption(n) || longIs(n, '--suffix', 4) || (name === 'install' && (longIs(n, '--mode', 3) || longIs(n, '--owner', 3) || longIs(n, '--group', 3))));
+      ? claims && RSYNC_VALUE_LONG.has(n)
+      : isTargetDirOption(n) || longIs(n, '--suffix', 4) || (claims && name === 'install' && (longIs(n, '--mode', 3) || longIs(n, '--owner', 3) || longIs(n, '--group', 3))));
     const { shorts, longs, operands, values } = parseGetopt(args, valueLetters, takesLong);
     const dirs = values.filter(([key]) => isTargetDirOption(key)).map(([, value]) => value);
     const directories = name === 'install' && (shorts.includes('d') || longs.some((l) => longIs(l, '--directory', 5)));
@@ -635,9 +638,18 @@ function writeCommand(name, args, fed, depth) {
     const sources = dirs.length ? operands : operands.slice(0, -1);
     // A plain cp onto /dev/null and the other pseudo devices only writes data into them, like a redirect. Options that attach attributes or replace the target (-a, -p, --preserve, -l, -s, -b, --remove-destination) stay refused.
     const plainCopy = name === 'cp' && !shorts.some((c) => 'aplsb'.includes(c)) && !longs.some((o) => /^--(?:archive|preserve|attributes-only|remove-destination|link|symbolic-link|backup)/.test(o));
-    const replaces = noTargetDir(shorts, longs) || (name === 'ln' && (shorts.includes('n') || longs.some((o) => longIs(o, '--no-dereference', 6)))); // -T and ln -n: a link to a directory is replaced, not entered
-    const follow = name === 'cp' && !longs.some((o) => longIs(o, '--remove-destination', 8)) ? true : replaces && name !== 'rsync' ? false : 'dir'; // cp writes through a link to a file, the others replace it
+    // -T replaces the target itself (not for rsync, where -T takes a value). ln -n replaces a link to a directory, not a real one, which is entered as
+    // without -n: the claim judge tells the two apart by lstat, the other judges replace the target as before. cp writes through a link to a file, the others replace it.
+    const lnNoDereference = name === 'ln' && (shorts.includes('n') || longs.some((o) => longIs(o, '--no-dereference', 6)));
+    const isLinkTarget = (p) => {
+      if (p.endsWith('/')) return false;
+      const abs = activeJudge.locate(p, false, true, scanCwd);
+      return abs !== null && activeJudge.isSymlink(abs);
+    };
+    const replacing = (p) => name !== 'rsync' && (noTargetDir(shorts, longs) || (lnNoDereference && (!claims || isLinkTarget(p))));
     for (const p of targets) {
+      const replaces = replacing(p);
+      const follow = name === 'cp' && !longs.some((o) => longIs(o, '--remove-destination', 8)) ? true : replaces ? false : 'dir';
       const d = changedIn(p, follow, !plainCopy);
       if (!d || (plainCopy && activeJudge.sinkDevice(d))) continue;
       if (activeJudge.namesEntries && directories) continue; // the claim judge claims no directory that install -d makes
@@ -936,6 +948,8 @@ export const anyPathJudge = {
   protectedDir: () => false,
   sinkDevice: () => false,
   nested: (what) => ({ what, unread: true }),
+  // the claim judge tells a link from a directory for ln -n; lstat, so the link itself is read
+  isSymlink: (path) => { try { return lstatSync(path).isSymbolicLink(); } catch { return false; } },
 };
 
 // More findings than this in one command are not read one by one: the rest is unread.
