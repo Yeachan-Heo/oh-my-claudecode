@@ -267,3 +267,35 @@ describe('DAP client over a socket', () => {
     expect(existsSync(join(tmpdir(), created[0]))).toBe(false);
   });
 });
+
+describe('DAP client when the adapter cannot start', () => {
+  it.each(['stdio', 'tcp', 'socket'] as const)(
+    'rejects a %s adapter whose working directory does not exist, with the spawn reason',
+    async (connectMode) => {
+      await expect(
+        spawnDapClient({
+          name: 'missing-cwd',
+          command: process.execPath,
+          args: [fakePath],
+          cwd: join(work, 'no-such-directory'),
+          connectMode,
+        }),
+      ).rejects.toThrow(/is not running: it did not start \(spawn .+ ENOENT\)/);
+    },
+  );
+
+  it.each(['stdio', 'tcp', 'socket'] as const)(
+    'rejects a %s adapter whose program does not exist, with the spawn reason',
+    async (connectMode) => {
+      await expect(
+        spawnDapClient({
+          name: 'missing-program',
+          command: join(work, 'no-such-program'),
+          args: [fakePath],
+          cwd: work,
+          connectMode,
+        }),
+      ).rejects.toThrow(/is not running: it did not start \(spawn .+ ENOENT\)/);
+    },
+  );
+});
