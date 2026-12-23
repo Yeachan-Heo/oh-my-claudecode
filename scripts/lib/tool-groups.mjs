@@ -27,6 +27,7 @@ const DISABLE_TOOLS_GROUP_MAP = {
   'report-metric': 'report-metric',
   'output': 'output',
   'recall': 'recall',
+  'review': 'review',
   'sqlite': 'sqlite',
   'mermaid': 'mermaid',
   'archive': 'archive',
@@ -55,6 +56,7 @@ const DISABLE_TOOLS_GROUP_MAP = {
   'custom': 'custom',
   'document': 'document',
   'mem': 'mem',
+  'secrets': 'secrets',
 };
 
 // Groups that are off until OMC_ENABLE_TOOLS names them.
@@ -85,6 +87,8 @@ const OPT_IN_GROUPS = [
   'custom',
   'document',
   'mem',
+  'review',
+  'secrets',
 ];
 
 function parseGroupList(value) {
