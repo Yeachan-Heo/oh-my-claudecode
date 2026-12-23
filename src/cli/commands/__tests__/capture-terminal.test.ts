@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { chmodSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { captureTeamPane } from '../../../team/tmux-session.js';
@@ -122,6 +122,96 @@ describe('captureTerminalCommand --from-file', () => {
     expect(readFileSync(join(out, 'terminal.txt'), 'utf8')).toContain('Authorization header is required for this call');
   });
 
+  it('masks a short Bot value of an Authorization header written with =, in every evidence file', async () => {
+    const dir = tempDir();
+    const fixture = join(dir, 'in.ans');
+    writeFileSync(fixture, 'headers.Authorization = "Bot abc123def456ghi"\nBot is the name of the service\n');
+    const out = join(dir, 'out');
+
+    expect(await captureTerminalCommand({ fromFile: fixture, out })).toBe(0);
+
+    for (const file of EVIDENCE_FILES) {
+      expect(readFileSync(join(out, file), 'utf8'), file).not.toContain('abc123def456ghi');
+    }
+    // The control: the word Bot in prose, with no header before it, is not a credential and stays as it is.
+    expect(readFileSync(join(out, 'terminal.txt'), 'utf8')).toContain('Bot is the name of the service');
+  });
+
+  it('drops the charset escape ESC ( that tput sgr0 writes, from every evidence file', async () => {
+    const dir = tempDir();
+    const fixture = join(dir, 'in.ans');
+    writeFileSync(fixture, '\x1b[31mred text\x1b[0m\x1b(B\x1b[m\nplain line\n');
+    const out = join(dir, 'out');
+
+    expect(await captureTerminalCommand({ fromFile: fixture, out })).toBe(0);
+
+    for (const file of EVIDENCE_FILES) {
+      expect(readFileSync(join(out, file), 'utf8'), file).not.toContain('(B');
+    }
+    expect(readFileSync(join(out, 'terminal.txt'), 'utf8')).not.toContain('\x1b');
+    expect(readFileSync(join(out, 'terminal-ansi.txt'), 'utf8')).toContain('\x1b[31m');
+  });
+
+  it('masks a bare Bot token that has no Authorization word before it', async () => {
+    const dir = tempDir();
+    const fixture = join(dir, 'in.ans');
+    writeFileSync(fixture, 'Bot NTA1MjM4NTkz.mfa.AbCdEfGhIjKlMnOpQrSt\n');
+    const out = join(dir, 'out');
+
+    expect(await captureTerminalCommand({ fromFile: fixture, out })).toBe(0);
+
+    for (const file of EVIDENCE_FILES) {
+      expect(readFileSync(join(out, file), 'utf8'), file).not.toContain('AbCdEfGhIjKlMnOpQrSt');
+    }
+  });
+
+  it('masks a quoted Authorization header value in every evidence file', async () => {
+    const dir = tempDir();
+    const fixture = join(dir, 'in.ans');
+    writeFileSync(fixture, 'Authorization: "Basic dXNlcjpwYXNz"\n');
+    const out = join(dir, 'out');
+
+    expect(await captureTerminalCommand({ fromFile: fixture, out })).toBe(0);
+
+    for (const file of EVIDENCE_FILES) {
+      expect(readFileSync(join(out, file), 'utf8'), file).not.toContain('dXNlcjpwYXNz');
+    }
+    expect(readFileSync(join(out, 'terminal.txt'), 'utf8')).toContain('Authorization: "Basic ***"');
+  });
+
+  it('masks a Telegram bot URL secret made of letters only in every evidence file', async () => {
+    const dir = tempDir();
+    const fixture = join(dir, 'in.ans');
+    const secret = `AA${'b'.repeat(33)}`;
+    writeFileSync(fixture, `https://api.telegram.org/bot123456789:${secret}/sendMessage\n`);
+    const out = join(dir, 'out');
+
+    expect(await captureTerminalCommand({ fromFile: fixture, out })).toBe(0);
+
+    for (const file of EVIDENCE_FILES) {
+      expect(readFileSync(join(out, file), 'utf8'), file).not.toContain(secret);
+    }
+  });
+
+  it('drops an OSC hyperlink payload so a credential in its URL never reaches the evidence files', async () => {
+    const dir = tempDir();
+    const fixture = join(dir, 'in.ans');
+    writeFileSync(
+      fixture,
+      '\x1b[31msee \x1b]8;;https://example.test/?api_key=sk-abcdefghijklmnop1234\x07link\x1b]8;;\x07 end\x1b[0m\n',
+    );
+    const out = join(dir, 'out');
+
+    expect(await captureTerminalCommand({ fromFile: fixture, out })).toBe(0);
+
+    for (const file of EVIDENCE_FILES) {
+      expect(readFileSync(join(out, file), 'utf8'), file).not.toContain('abcdefghijklmnop1234');
+    }
+    const ansi = readFileSync(join(out, 'terminal-ansi.txt'), 'utf8');
+    expect(ansi).toContain('\x1b[31m');
+    expect(ansi).not.toContain('\x1b]');
+  });
+
   it('masks a secret that an escape sequence splits, and writes no colour for that capture', async () => {
     const dir = tempDir();
     const fixture = join(dir, 'in.ans');
@@ -136,24 +226,6 @@ describe('captureTerminalCommand --from-file', () => {
     expect(JSON.parse(readFileSync(join(out, 'metadata.json'), 'utf8'))).toMatchObject({ ansi: false });
   });
 
-  // The escape sequences split the text. The stripped text joins `Key` and the secret, which no rule masks; the text between the
-  // sequences shows the whole secret, which the masking finds. No evidence file may keep it.
-  it.each([['sk-123456789012'], ['ghp_1234567890abcd'], ['AKIAIOSFODNN7EXAMPLE']])(
-    'masks the secret %s that only the text between escape sequences shows, in every evidence file',
-    async (secret) => {
-      const dir = tempDir();
-      const fixture = join(dir, 'in.ans');
-      writeFileSync(fixture, `\x1b[1;1HKey\x1b[1;10H${secret}\n`);
-      const out = join(dir, 'out');
-
-      expect(await captureTerminalCommand({ fromFile: fixture, out })).toBe(0);
-
-      for (const file of EVIDENCE_FILES) {
-        expect(readFileSync(join(out, file), 'utf8'), file).not.toContain(secret);
-      }
-    },
-  );
-
   it('keeps the colour of a 30-character word that the masking leaves alone, and writes no masked escape for it', async () => {
     const dir = tempDir();
     const word = 'Ab3xQ9'.repeat(5); // 30 letters and digits: below the masking length in the plain text
@@ -167,6 +239,26 @@ describe('captureTerminalCommand --from-file', () => {
     expect(ansi).not.toContain('[***');
     expect(ansi).toContain(`\x1b[32m${word}`);
     expect(readFileSync(join(out, 'terminal.txt'), 'utf8')).toContain(word);
+  });
+
+  it.skipIf(process.platform === 'win32')('replaces evidence symlinks instead of writing through them', async () => {
+    const dir = tempDir();
+    const fixture = join(dir, 'in.ans');
+    writeFileSync(fixture, 'captured text\n');
+    const out = join(dir, 'out');
+    mkdirSync(out);
+    const victim = join(dir, 'victim.txt');
+    writeFileSync(victim, 'keep me');
+    symlinkSync(victim, join(out, 'terminal.txt'));
+    symlinkSync(victim, join(out, 'metadata.json'));
+
+    expect(await captureTerminalCommand({ fromFile: fixture, out })).toBe(0);
+
+    expect(readFileSync(victim, 'utf8')).toBe('keep me');
+    for (const file of EVIDENCE_FILES) {
+      expect(lstatSync(join(out, file)).isSymbolicLink(), file).toBe(false);
+    }
+    expect(readFileSync(join(out, 'terminal.txt'), 'utf8')).toBe('captured text\n');
   });
 
   it('writes the captured text unmasked with mask: false', async () => {
@@ -188,6 +280,24 @@ describe('captureTerminalCommand --from-file', () => {
     const dir = tempDir();
     expect(await captureTerminalCommand({ pane: '%1', fromFile: join(dir, 'in.ans'), out: dir })).toBe(2);
   });
+
+  // The escape sequences split the text. The stripped text joins `Key` and the secret, which no rule masks; the text between the
+  // sequences shows the whole secret, which the masking finds. No evidence file may keep it.
+  it.each([['sk-123456789012'], ['ghp_1234567890abcd'], ['AKIAIOSFODNN7EXAMPLE']])(
+    'masks the secret %s that only the text between escape sequences shows, in every evidence file',
+    async (secret) => {
+      const dir = tempDir();
+      const fixture = join(dir, 'in.ans');
+      writeFileSync(fixture, `\x1b[1;1HKey\x1b[1;10H${secret}\n`);
+      const out = join(dir, 'out');
+
+      expect(await captureTerminalCommand({ fromFile: fixture, out })).toBe(0);
+
+      for (const file of EVIDENCE_FILES) {
+        expect(readFileSync(join(out, file), 'utf8'), file).not.toContain(secret);
+      }
+    },
+  );
 });
 
 describe.skipIf(process.platform === 'win32')('captureTerminalCommand --pane for tmux', () => {
@@ -236,6 +346,33 @@ describe.skipIf(process.platform === 'win32')('captureTerminalCommand --pane for
       const text = readFileSync(join(out, file), 'utf8');
       expect(text, file).not.toContain(secret.slice(80));
       expect(text, file).not.toContain(secret.slice(40, 90));
+    }
+  });
+
+  it('masks a secret that appears only in the later ANSI snapshot', async () => {
+    const dir = tempDir();
+    const bin = join(dir, 'bin');
+    mkdirSync(bin);
+    writeFileSync(
+      join(bin, 'tmux'),
+      [
+        '#!/bin/sh',
+        'case "$*" in',
+        '  *display-message*) echo "80 24" ;;',
+        '  *"-e -p -J"*) printf "api_key=\\033[31mcanary-value\\033[0m\\n" ;;',
+        '  *"-p -J -t"*) echo "nothing here" ;;',
+        'esac',
+        '',
+      ].join('\n'),
+    );
+    chmodSync(join(bin, 'tmux'), 0o755);
+    process.env.PATH = `${bin}${process.platform === 'win32' ? ';' : ':'}${savedPath ?? ''}`;
+    const out = join(dir, 'out');
+
+    expect(await captureTerminalCommand({ pane: '%1', out })).toBe(0);
+
+    for (const file of EVIDENCE_FILES) {
+      expect(readFileSync(join(out, file), 'utf8'), file).not.toContain('canary-value');
     }
   });
 

@@ -1702,10 +1702,24 @@ describe('maskJevState: the cost of the options is the window, not the input', (
   });
 
   it('reads repeated serialized login lists in linear time', () => {
-    const text = `[${'"docker","login","-p","x",'.repeat(8000)}"x"]`;
-    const started = cpuMs();
-    const out = maskJevState({ t: text });
-    expect(cpuMs() - started).toBeLessThan(500);
-    expect(out.t).toContain('***');
+    // Two sizes in one process, as in the test above: 2000 and 8000 repeats (about 52 KB and 208 KB), best of three runs
+    // each. Linear work gives a ratio near 4 and quadratic work near 16. The limit of 8 is the geometric middle of the two:
+    // linear has a 2x margin and quadratic is 2x over. The floor of 25 ms keeps a very fast small run from making the limit
+    // too tight. The 8000 size is the one the former absolute check used.
+    const login = (n) => `[${'"docker","login","-p","x",'.repeat(n)}"x"]`;
+    const time = (n) => {
+      const text = login(n);
+      const best = [];
+      for (let i = 0; i < 3; i++) {
+        const started = cpuMs();
+        maskJevState({ t: text });
+        best.push(cpuMs() - started);
+      }
+      return Math.min(...best);
+    };
+    const small = time(2000);
+    const large = time(8000);
+    expect(large, `${small.toFixed(0)} ms, then ${large.toFixed(0)} ms`).toBeLessThan(Math.max(small, 25) * 8);
+    expect(maskJevState({ t: login(8000) }).t).toContain('***');
   });
 });

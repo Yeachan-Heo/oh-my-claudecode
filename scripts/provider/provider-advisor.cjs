@@ -173,7 +173,9 @@ const isShimFile = (file) => { try { return readFileSync(file, 'utf8').slice(0, 
 const shimDirs = new Set([shimDir(profile, env, 'session'), shimDir(profile, env, 'worker')].map((d) => resolve(d)));
 const pathEntries = String(env.PATH || '/usr/bin:/bin').split(':').filter((p) => p && !shimDirs.has(resolve(p)) && !isShimFile(join(p, 'claude')));
 const explicitBinary = String(env.OMC_PROVIDER_ADVISOR_CLAUDE_BIN || '').trim() || profile.advisor.claudeBinary || null;
-const binary = explicitBinary || pathEntries.map((p) => join(p, 'claude')).find((c) => existsSync(c)) || null;
+const chosenBinary = explicitBinary || pathEntries.map((p) => join(p, 'claude')).find((c) => existsSync(c)) || null;
+// Resolved now, while the working directory is still the caller's: the child runs in a temporary directory.
+const binary = chosenBinary && resolve(chosenBinary);
 if (!binary || !existsSync(binary)) finish(127, S.NO_BINARY, `no claude binary (${env.OMC_PROVIDER_ADVISOR_CLAUDE_BIN ? 'OMC_PROVIDER_ADVISOR_CLAUDE_BIN' : explicitBinary ? 'advisor.claudeBinary' : 'none found on PATH'})`, question.length, 0);
 
 // A foreign ANTHROPIC_BASE_URL in the INCOMING env (not anthropic.com): refusal with exit code 2 before the clearing (the
@@ -197,6 +199,8 @@ if (isForeignProvider(env) && !ownSessionAddress()) finish(2, S.REFUSED_ENV, 'th
 
 // Env without the provider: the helpers of env.cjs plus every ANTHROPIC_*; PATH without the shim directories.
 const clean = childEnv(env);
+// The advisor child keeps the team worker context variables (the profile of the advisor reads them for the prompt).
+for (const [key, value] of Object.entries(env)) if (/^OMC_TEAM_/.test(key) && typeof value === 'string') clean[key] = value;
 clean.PATH = pathEntries.join(':');
 // Kill switches in the env of the advisor process: the advisor does not call the native advisor on its own transcript (double cost) and the OMC hooks do not load.
 // childEnv sets the same two switches for the other callers of the launcher; they stay here so the advisor's own guarantee reads in this file.

@@ -6,7 +6,7 @@ import { execFileSync } from 'child_process';
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { jqCommand } from '../jq.js';
 
 const REPO_ROOT = join(import.meta.dirname, '../../../..');
@@ -81,23 +81,97 @@ describe('omc jq', () => {
     expect(result.stderr).toMatch(/Cannot index/);
   }, 30_000);
 
-  it('exits with 2 for a --timeout outside 1 to 60000, not a whole number, or without a value', async () => {
+  it('exits with 2 and names --timeout for a value outside 1 to 60000, not a whole number, or without a value', async () => {
     for (const timeout of ['0', '60001', 'abc', '1e3', ' 5']) {
       const result = await jqCommand(['--timeout', timeout, '.'], { readStdin: noStdin });
       expect(result.code, `--timeout ${JSON.stringify(timeout)}`).toBe(2);
+      expect(result.stderr, `--timeout ${JSON.stringify(timeout)}`).toMatch(/--timeout needs/);
     }
     const missing = await jqCommand(['.', '--timeout'], { readStdin: noStdin });
     expect(missing.code).toBe(2);
+    expect(missing.stderr).toMatch(/--timeout needs/);
   });
+
+  it('accepts the largest --timeout, 60000', async () => {
+    const result = await jqCommand(['--timeout', '60000', '.'], { readStdin: stdin('1') });
+    expect(result).toEqual({ code: 0, stdout: '1\n', stderr: '' });
+  }, 30_000);
 
   it('slurps all the JSON documents of stdin into one array with -s', async () => {
     const result = await jqCommand(['-s', '-c', '.'], { readStdin: stdin('1 2') });
     expect(result).toEqual({ code: 0, stdout: '[1,2]\n', stderr: '' });
   }, 30_000);
 
-  it('reads the filter after -- even when it starts with a dash', async () => {
-    const result = await jqCommand(['-c', '--', '.a'], { readStdin: stdin('{"a":1}') });
-    expect(result).toEqual({ code: 0, stdout: '1\n', stderr: '' });
+  it('reads a filter that starts with a dash after --', async () => {
+    const result = await jqCommand(['-c', '--', '-.a'], { readStdin: stdin('{"a":1}') });
+    expect(result).toEqual({ code: 0, stdout: '-1\n', stderr: '' });
+  }, 30_000);
+
+  it('prints -r strings exactly, with their spaces and blank lines', async () => {
+    expect(await jqCommand(['-r', '.name'], { readStdin: stdin('{"name":""}') })).toEqual({
+      code: 0,
+      stdout: '\n',
+      stderr: '',
+    });
+    expect(await jqCommand(['-r', '.s'], { readStdin: stdin('{"s":"  a  "}') })).toEqual({
+      code: 0,
+      stdout: '  a  \n',
+      stderr: '',
+    });
+    expect(await jqCommand(['-r', '.[]'], { readStdin: stdin('["a",""]') })).toEqual({
+      code: 0,
+      stdout: 'a\n\n',
+      stderr: '',
+    });
+  }, 30_000);
+
+  it('prints -r output of several input documents, one line per result', async () => {
+    const result = await jqCommand(['-r', '.a'], { readStdin: stdin('{"a":"x"}\n{"a":"y"}') });
+    expect(result).toEqual({ code: 0, stdout: 'x\ny\n', stderr: '' });
+  }, 30_000);
+
+  it('prints -r strings with newlines and quotes as their text', async () => {
+    const result = await jqCommand(['-r', '.s'], { readStdin: stdin('{"s":"line 1\\nline \\"2\\""}') });
+    expect(result).toEqual({ code: 0, stdout: 'line 1\nline "2"\n', stderr: '' });
+  }, 30_000);
+
+  it('prints -r of a string, a large number and an object as jq does', async () => {
+    const result = await jqCommand(['-r', '.[]'], { readStdin: stdin('["napis", 1234567890123456, {"a":"b"}]') });
+    expect(result).toEqual({
+      code: 0,
+      stdout: 'napis\n1234567890123456\n{\n  "a": "b"\n}\n',
+      stderr: '',
+    });
+  }, 30_000);
+
+  it('exits with 3 and jq\'s message about the user filter for an unbalanced filter with -r', async () => {
+    const result = await jqCommand(['-r', '.a), (.b'], { readStdin: stdin('{"a":1,"b":2}') });
+    expect(result.code).toBe(3);
+    expect(result.stdout).toBe('');
+    expect(result.stderr).toMatch(/syntax error/);
+    expect(result.stderr).toContain('.a), (.b');
+  }, 30_000);
+
+  it('runs through the CLI program: argv after jq reaches the command, with its stdout and exit code', async () => {
+    // Importing the CLI entry parses process.argv (vitest's) unless OMC_CLI_SKIP_PARSE is set.
+    vi.stubEnv('OMC_CLI_SKIP_PARSE', '1');
+    vi.resetModules();
+    const { buildProgram } = await import('../../index.js');
+    vi.unstubAllEnvs();
+    const written: string[] = [];
+    const write = vi.spyOn(process.stdout, 'write').mockImplementation((chunk: string | Uint8Array): boolean => {
+      written.push(String(chunk));
+      return true;
+    });
+    const previousExitCode = process.exitCode;
+    try {
+      await buildProgram().parseAsync(['node', 'omc', 'jq', '-c', '.a', join(TMP, 'data.json')], { from: 'node' });
+      expect(written.join('')).toBe('"from file"\n');
+      expect(process.exitCode).toBe(0);
+    } finally {
+      write.mockRestore();
+      process.exitCode = previousExitCode;
+    }
   }, 30_000);
 
   it('exits with 2 for --arg without a value', async () => {

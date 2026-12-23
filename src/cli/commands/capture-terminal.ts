@@ -21,18 +21,21 @@
  * before masking. A run that cannot render terminal.png exits 1; metadata.json is still written, with `png: false` and
  * `png_error`. Chrome gets a throwaway profile, and `--no-sandbox` only when run as root.
  *
- * Redaction and masking act on the text between escape sequences, never inside one. The pane stream is sanitized after its
+ * Redaction and masking act on the text between escape sequences, never inside one. With masking on, `terminal-ansi.txt`
+ * keeps only SGR sequences and the pane stream loses its OSC sequences. The pane stream is sanitized after its
  * pipe has closed, on every exit path (also a failed run and a signal).
  */
 
 import { spawnSync } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { constants as osConstants, tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { pathToFileURL } from 'node:url';
 import { maskSecrets } from '../../../scripts/lib/jev-mask.mjs';
+import { atomicWriteFileSync } from '../../lib/atomic-write.js';
+import { redactTokens } from '../../notifications/redact.js';
 import { captureTeamPane, isCmuxSurfaceTarget, isHerdrPaneId } from '../../team/tmux-session.js';
 import { stripAnsi } from '../../utils/string-width.js';
 import { quoteShellArg, tmuxExec } from '../tmux-utils.js';
@@ -290,6 +293,8 @@ interface RunSettings {
   inputs: string[];
   dwellMs: number;
   waitForTimeoutMs: number;
+  /** False with `--no-mask`: the pane stream then keeps its OSC sequences. */
+  masked: boolean;
 }
 
 /** Sleeps on the calling thread, for the drain that runs in the signal handler, where nothing can be awaited. */
@@ -330,7 +335,7 @@ async function runInPrivatePane(
 ): Promise<{ capture: TerminalCapture; serverKilled: boolean }> {
   mkdirSync(out, { recursive: true });
   const streamFile = join(out, RAW_FILE);
-  writeFileSync(streamFile, '');
+  atomicWriteFileSync(streamFile, '');
   const socket = `omc-capture-${process.pid}-${randomBytes(4).toString('hex')}`;
   const tmux: TmuxRun = (args) => tmuxExec(['-L', socket, '-f', '/dev/null', ...args]);
   const doneFile = join(tmpdir(), `${socket}.done`);
@@ -367,8 +372,11 @@ async function runInPrivatePane(
       console.error(`capture-terminal: kill-server failed: ${errorMessage(error)}`);
     }
     rmSync(doneFile, { force: true });
-    if (drained) writeFileSync(streamFile, sanitizeAnsi(readFileSync(streamFile, 'utf8'), sanitize).ansi);
-    else rmSync(streamFile, { force: true });
+    if (drained) {
+      const stream = sanitizeAnsi(readFileSync(streamFile, 'utf8'), sanitize).ansi;
+      // An OSC payload (a hyperlink URL) is not text the masking sees, so it could carry a credential.
+      atomicWriteFileSync(streamFile, settings.masked ? stream.replace(OSC_SEQUENCE, '') : stream);
+    } else rmSync(streamFile, { force: true });
   };
   const onSignal = (signal: NodeJS.Signals): void => {
     try {
@@ -451,9 +459,9 @@ function readFixture(file: string, cols: number, rows: number): TerminalCapture 
 
 function writeTextEvidence(out: string, capture: TerminalCapture): void {
   mkdirSync(out, { recursive: true });
-  writeFileSync(join(out, 'terminal.txt'), capture.plain);
-  writeFileSync(join(out, 'terminal-ansi.txt'), capture.ansi);
-  writeFileSync(join(out, 'terminal.html'), htmlDocument(sgrToHtml(capture.ansi)));
+  atomicWriteFileSync(join(out, 'terminal.txt'), capture.plain);
+  atomicWriteFileSync(join(out, 'terminal-ansi.txt'), capture.ansi);
+  atomicWriteFileSync(join(out, 'terminal.html'), htmlDocument(sgrToHtml(capture.ansi)));
 }
 
 function writeMetadata(out: string, capture: TerminalCapture, extra: Record<string, unknown>): void {
@@ -466,11 +474,33 @@ function writeMetadata(out: string, capture: TerminalCapture, extra: Record<stri
     ansi: capture.ansiPreserved,
     ...extra,
   };
-  writeFileSync(join(out, 'metadata.json'), `${JSON.stringify(metadata, null, 2)}\n`);
+  atomicWriteFileSync(join(out, 'metadata.json'), `${JSON.stringify(metadata, null, 2)}\n`);
 }
 
 /** The escape sequences stripAnsi removes: they are not text for the masking. */
-const ESCAPE_SEQUENCE = /(\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\))/;
+const ESCAPE_SEQUENCE = /(\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[ -/]*[0-~])/;
+
+/** The only escape sequences the masked ANSI evidence keeps: SGR colour and style codes. */
+const SGR_SEQUENCE = /^\x1b\[[0-9;]*m$/;
+
+const OSC_SEQUENCE = /\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g;
+
+// The prose pass masks the value of an Authorization header that names Bot or Bearer, of any length. The token-shaped pass
+// masks a bare Bot or Bearer token that has no header word before it.
+function maskTerminalText(text: string): string {
+  return maskSecrets(redactTokens(redactTokens(text, { prose: true }), { tokenShapedAuthorization: true }));
+}
+
+/**
+ * Drops every escape sequence but SGR: its payload (an OSC 8 hyperlink URL, for example) is not part of the plain text that
+ * masking sees and could carry a credential into the ANSI evidence.
+ */
+function keepSgrOnly(ansi: string): string {
+  return ansi
+    .split(ESCAPE_SEQUENCE)
+    .map((part, index) => (index % 2 === 0 || SGR_SEQUENCE.test(part) ? part : ''))
+    .join('');
+}
 
 type TextSanitizer = (text: string) => string;
 
@@ -492,19 +522,17 @@ function sanitizeAnsi(ansi: string, sanitizeText: TextSanitizer): { ansi: string
 }
 
 /**
- * Sanitizes the evidence. Colour is kept only when sanitizing leaves the plain text as it was; otherwise the ANSI file and
- * the HTML carry the sanitized plain text, with no colour. A capture whose ANSI text the escape-aware pass changes takes its
- * plain text from that pass, because the plain text of a fixture is the ANSI text with the sequences removed.
+ * Sanitizes the evidence. A live pane can change between the plain and ANSI reads, so with masking on the plain text is
+ * derived from the ANSI snapshot that is written. Colour is kept only when sanitizing leaves that plain text as it was;
+ * otherwise the ANSI file and the HTML carry the sanitized plain text, with no colour.
  */
-function sanitizeCapture(capture: TerminalCapture, sanitizeText: TextSanitizer): TerminalCapture {
+function sanitizeCapture(capture: TerminalCapture, sanitizeText: TextSanitizer, masked: boolean): TerminalCapture {
   const ansi = sanitizeAnsi(capture.ansi, sanitizeText);
-  const plain = ansi.preserved ? sanitizeText(capture.plain) : ansi.text;
-  const colourSafe = plain === capture.plain && ansi.preserved;
   return {
     ...capture,
-    plain,
-    ansi: colourSafe ? ansi.ansi : plain,
-    ansiPreserved: capture.ansiPreserved && colourSafe,
+    plain: !masked && ansi.preserved ? sanitizeText(capture.plain) : ansi.text,
+    ansi: masked && ansi.preserved ? keepSgrOnly(ansi.ansi) : ansi.ansi,
+    ansiPreserved: capture.ansiPreserved && ansi.preserved,
   };
 }
 
@@ -534,7 +562,7 @@ export async function captureTerminalCommand(options: CaptureTerminalOptions): P
   } catch (error) {
     return usageError(`invalid --redact or --redact-regex: ${errorMessage(error)}`);
   }
-  const sanitize = (text: string): string => (options.mask === false ? redact(text) : maskSecrets(redact(text)));
+  const sanitize = (text: string): string => (options.mask === false ? redact(text) : maskTerminalText(redact(text)));
   try {
     let capture: TerminalCapture;
     const extra: Record<string, unknown> = {};
@@ -553,6 +581,7 @@ export async function captureTerminalCommand(options: CaptureTerminalOptions): P
           inputs: options.input ?? [],
           dwellMs: options.dwellMs ?? DEFAULT_DWELL_MS,
           waitForTimeoutMs: options.waitForTimeoutMs ?? DEFAULT_WAIT_FOR_TIMEOUT_MS,
+          masked: options.mask !== false,
         },
         sanitize,
       );
@@ -570,7 +599,7 @@ export async function captureTerminalCommand(options: CaptureTerminalOptions): P
     } else {
       return usageError('give --pane or --from-file');
     }
-    const evidence = sanitizeCapture(capture, sanitize);
+    const evidence = sanitizeCapture(capture, sanitize, options.mask !== false);
     writeTextEvidence(out, evidence);
     // The metadata is written before a failed render is reported, so the run leaves its record: png is false with the reason.
     let renderError: string | undefined;

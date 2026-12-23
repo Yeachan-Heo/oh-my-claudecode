@@ -18,6 +18,18 @@ const EXPORT_SECTIONS = [
   'Next Steps',
 ];
 const CORE_BYTE_LIMIT = 5500;
+const ADVISOR_PATH = join(import.meta.dirname, '../../scripts/run-provider-advisor.js');
+const ASK_PATH = join(import.meta.dirname, '../../src/cli/ask.ts');
+
+/** The quoted names in a constant array literal of a source file, read as text. */
+function listConstant(path: string, name: string): string[] {
+  const match = new RegExp(`const ${name} = \\[([^\\]]*)\\]`).exec(readFileSync(path, 'utf8'));
+  expect(match, `${name} in ${path}`).not.toBeNull();
+  return [...(match?.[1] ?? '').matchAll(/'([a-z-]+)'/g)].map((m) => m[1]);
+}
+
+/** Backticked lowercase provider names in a piece of skill text. */
+const backtickedNames = (text: string): string[] => [...text.matchAll(/`([a-z][a-z-]*)`/g)].map((m) => m[1]);
 
 /** Level-2 headings and the text under each, split at every line that starts with "## ". */
 function sectionsOf(text: string): Array<{ heading: string; body: string }> {
@@ -52,10 +64,20 @@ describe('brainstorm skill core', () => {
     expect(core).toContain('${CLAUDE_SKILL_DIR}/references/export-template.md');
   });
 
-  it('names the omc ask provider for each binary', () => {
-    expect(core).toContain('`agy` is `antigravity`');
-    expect(core).toContain('`cursor-agent` is `cursor`');
+  it('seats only the providers that omc ask runs with --read-only, and names the rest as skipped', () => {
+    const seats = core.slice(core.indexOf('**Seats.**'), core.indexOf('**Cost.**'));
+    const [seatPart = '', skippedPart = ''] = seats.split('Skipped:');
+    const readOnly = listConstant(ADVISOR_PATH, 'READ_ONLY_PROVIDERS');
+    const askProviders = listConstant(ASK_PATH, 'ASK_PROVIDERS');
+    // claude is the host session, so it is not a seat.
+    expect(backtickedNames(seatPart).sort()).toEqual(readOnly.filter((p) => p !== 'claude').sort());
+    expect(backtickedNames(skippedPart).sort()).toEqual(askProviders.filter((p) => !readOnly.includes(p)).sort());
     expect(core).not.toMatch(/omc ask (agy|cursor-agent)\b/);
+  });
+
+  it('keeps --read-only on the omc ask call and forbids --allow-write', () => {
+    expect(core).toContain('omc ask <provider> --read-only');
+    expect(core).toContain('Never pass `--allow-write`');
   });
 
   it('documents the --team flag', () => {
