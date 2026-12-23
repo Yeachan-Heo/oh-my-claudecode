@@ -6,7 +6,7 @@
 import { fork, spawn, spawnSync } from 'node:child_process';
 import { createServer, type RequestListener, type Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -228,6 +228,21 @@ describe('media providers: settings, chain and adapters (08.2)', () => {
     const env = { FAL_KEY: key };
     const error = await ADAPTERS.fal.start({ kind: 'video', prompt: 'x', config, env }).catch((caught: unknown) => caught);
     expect(providerMessage(error, env)).not.toMatch(/Q/);
+  });
+
+  it('command: the key is removed from stderr before the stderr is cut to the excerpt', async () => {
+    const key = 'Q'.repeat(80);
+    const script = "process.stderr.write('x'.repeat(240) + process.env.FAL_KEY); process.exit(1);";
+    const config = readMediaConfig(configDirWith({ media: { models: { video: { command: [process.execPath, '-e', script] } } } }));
+    const env = { FAL_KEY: key };
+    const handle = await ADAPTERS.command.start({ kind: 'video', prompt: 'x', config, env });
+    let polled = await ADAPTERS.command.poll(handle, { env });
+    while (polled.state === 'running') {
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      polled = await ADAPTERS.command.poll(handle, { env });
+    }
+    expect(polled.state).toBe('failed');
+    expect(providerMessage(new Error(polled.error), env)).not.toMatch(/Q/);
   });
 
   it('fal: the start is not cut to one request window; it gets the time left until the attempt deadline', async () => {
@@ -457,6 +472,36 @@ describe('media worker: runs one job (08.3)', { timeout: 20_000 }, () => {
     expect(readJob(omcRoot, job.id)).toMatchObject({ status: 'failed', error: 'too_large', outputPath: null });
     const mediaDir = join(omcRoot, 'media');
     expect(existsSync(mediaDir) ? readdirSync(mediaDir).filter((name) => name.startsWith(job.id)) : []).toEqual([]);
+  });
+
+  it('the worker gives the fal start the time left until the attempt deadline, not one request window', async () => {
+    const base = await falQueueServer({ statuses: ['COMPLETED'] });
+    const configDir = configDirWith({ media: { falBaseUrl: base, models: { video: { fal: 'fal-ai/t', timeoutMs: 120_000 } } } });
+    const job = createJob(omcRoot, { kind: 'video', prompt: 'x', candidates: ['fal'] });
+    // A preload inside the worker's own process records the timeout of every request signal, so the start's window is read there.
+    const probe = join(root, 'record-timeouts.mjs');
+    const record = join(root, 'timeouts.txt');
+    writeFileSync(
+      probe,
+      [
+        "import { appendFileSync } from 'node:fs';",
+        'const timeoutOf = AbortSignal.timeout.bind(AbortSignal);',
+        'AbortSignal.timeout = (ms) => {',
+        `  appendFileSync(${JSON.stringify(record)}, \`\${ms}\\n\`);`,
+        '  return timeoutOf(ms);',
+        '};',
+      ].join('\n'),
+    );
+    const env = { ...process.env, CLAUDE_CONFIG_DIR: configDir, FAL_KEY: 'test-key', OUT_DIR: root };
+    const code = await new Promise<number | null>((resolve) => {
+      const child = spawn(process.execPath, ['--import', pathToFileURL(probe).href, WORKER, omcRoot, job.id], { env, stdio: 'ignore' });
+      child.once('exit', (exit) => resolve(exit));
+    });
+
+    expect(code).toBe(0);
+    expect(readJob(omcRoot, job.id)).toMatchObject({ status: 'succeeded' });
+    const [start] = readFileSync(record, 'utf8').trim().split('\n');
+    expect(Number(start)).toBeGreaterThan(100_000);
   });
 
   it('a job that runs past its timeout fails with timeout and the provider request is not waited for', async () => {

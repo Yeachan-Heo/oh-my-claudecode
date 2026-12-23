@@ -253,7 +253,7 @@ const commandAdapter = {
       if (handle.stdout.length < COMMAND_OUTPUT_LIMIT) handle.stdout += chunk;
     });
     child.stderr.on('data', (chunk) => {
-      if (handle.stderr.length < ERROR_EXCERPT_CHARS) handle.stderr += chunk;
+      if (handle.stderr.length < COMMAND_OUTPUT_LIMIT) handle.stderr += chunk;
     });
     child.on('error', (error) => {
       handle.spawnError = error;
@@ -269,7 +269,8 @@ const commandAdapter = {
     if (handle.spawnError) return { state: 'failed', error: 'command could not start' };
     if (!handle.exit) return { state: 'running' };
     if (handle.exit.code === 0) return { state: 'done' };
-    return { state: 'failed', error: `command exit ${handle.exit.code}: ${excerpt(handle.stderr)}` };
+    // Not cut here: providerMessage replaces the fal key first and cuts the message to the excerpt after.
+    return { state: 'failed', error: `command exit ${handle.exit.code}: ${handle.stderr}` };
   },
   async download(handle) {
     let parsed;
