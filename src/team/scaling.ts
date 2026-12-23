@@ -1443,17 +1443,23 @@ export async function scaleUpOwned(
                 }
               : {}),
           };
-          Object.assign(
-            extraEnv,
-            externalWorkerPushGuardEnv({
+          let guardEnv: Record<string, string>;
+          try {
+            guardEnv = externalWorkerPushGuardEnv({
               agentType: workerAgentType,
               cwd: leaderCwd,
               teamName: sanitized,
               workerName,
               worktree: workerCwd,
               prFlow: extraEnv.OMC_TEAM_PR_FLOW === "1",
-            }),
-          );
+              inherited: extraEnv,
+            });
+          } catch (error) {
+            return await rollbackScaleUp(
+              error instanceof Error ? error.message : String(error),
+            );
+          }
+          Object.assign(extraEnv, guardEnv);
 
           if (worktree) {
             try {

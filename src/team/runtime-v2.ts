@@ -2341,6 +2341,7 @@ async function spawnV2Worker(
       workerName: opts.workerName,
       worktree: opts.workerCwd ?? opts.cwd,
       prFlow: envVars.OMC_TEAM_PR_FLOW === "1",
+      inherited: envVars,
     }),
   );
   const launchDescriptor = opts.launchDescriptor;
@@ -3561,6 +3562,18 @@ export async function buildRecoveryPaneContext(
       ? { OMC_TEAM_WORKTREE_PATH: worker.worktree_path }
       : {}),
   };
+  Object.assign(
+    providerEnv,
+    externalWorkerPushGuardEnv({
+      agentType,
+      cwd: input.cwd,
+      teamName: input.teamName,
+      workerName: sagaInput.workerName,
+      worktree: workerCwd,
+      prFlow: providerEnv.OMC_TEAM_PR_FLOW === "1",
+      inherited: providerEnv,
+    }),
+  );
   const gate: RecoveryActivationGate = {
     recoveryId: sagaInput.recoveryId,
     workerName: sagaInput.workerName,

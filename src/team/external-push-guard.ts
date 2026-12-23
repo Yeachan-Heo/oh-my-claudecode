@@ -1,50 +1,83 @@
-import { execFileSync } from "node:child_process";
-import {
-  chmodSync,
-  existsSync,
-  mkdirSync,
-  readdirSync,
-  rmSync,
-  symlinkSync,
-  writeFileSync,
-} from "node:fs";
-import { isAbsolute, join, resolve } from "node:path";
+import { execFileSync, spawnSync } from "node:child_process";
+import { mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
 import { teamStateRoot } from "./state-paths.js";
 
 /**
  * Push guard for an external team worker (a non-Claude provider). Its tool calls do not pass the Claude
- * PreToolUse guard, so the guard sits in git itself: a pre-push hook.
+ * PreToolUse guard, so the guard sits in git itself, in the hooks git runs.
  *
- * git runs hooks from core.hooksPath. The worker gets that path only through GIT_CONFIG_COUNT, the
- * command-scope configuration git reads from the environment, so no file of the user (no .git/config,
- * no global config, no user hook) changes. The guard directory links every hook of the user's hooks
- * directory unchanged, except pre-push, which refuses. Under the team PR flow the worker may publish
- * only its own branch to origin (the rule of scripts/lib/pr-flow-guard.mjs); every other push is refused.
+ * git runs hooks from core.hooksPath. The worker gets that path only through the command-scope
+ * configuration in GIT_CONFIG_COUNT / GIT_CONFIG_KEY_n / GIT_CONFIG_VALUE_n, so no file of the user
+ * (no .git/config, no global config, no user hook) changes. The guard directory holds one shim per
+ * hook name of githooks(5). A shim finds the user's hooks directory when git runs it, reading the
+ * configuration without the command-scope entry, and runs the user's hook at its real path with the
+ * same arguments and stdin. Husky 9 and hooks created after the worker started therefore work.
  *
- * Limit: `git push --no-verify` skips pre-push, and `gh pr merge` is not a git command at all; neither
- * is stopped here.
+ * pre-push of the team repository refuses, except under the team PR flow, where it lets through only
+ * `omc-team/<team>/<worker>` pushed to `origin` as a fast-forward (no force, no delete, no other URL).
+ * Pushes that pre-push allows then run the user's pre-push with the same stdin and arguments. Pushes
+ * from any other repository run the user's hooks unchanged.
+ *
+ * Limits: `git push --no-verify`, `git -c core.hooksPath=... push` and `env -u GIT_CONFIG_COUNT git push`
+ * bypass pre-push; `gh pr merge` is not a git command and is not stopped. The guard is a guard against
+ * accidental publication, not a sandbox.
  */
+
+/** Hook names of githooks(5) (git 2.47). Each name gets a shim in the guard directory. */
+const HOOK_NAMES = [
+  "applypatch-msg",
+  "pre-applypatch",
+  "post-applypatch",
+  "pre-commit",
+  "pre-merge-commit",
+  "prepare-commit-msg",
+  "commit-msg",
+  "post-commit",
+  "pre-rebase",
+  "post-checkout",
+  "post-merge",
+  "pre-push",
+  "pre-receive",
+  "update",
+  "proc-receive",
+  "post-receive",
+  "post-update",
+  "reference-transaction",
+  "push-to-checkout",
+  "pre-auto-gc",
+  "post-rewrite",
+  "sendemail-validate",
+  "fsmonitor-watchman",
+  "p4-changelist",
+  "p4-prepare-changelist",
+  "p4-post-changelist",
+  "p4-pre-submit",
+  "post-index-change",
+] as const;
+
 export function installExternalPushGuard(options: {
   worktree: string;
   guardDir: string;
   ownBranch?: string;
+  inherited: Record<string, string | undefined>;
 }): Record<string, string> {
-  const source = userHooksDirectory(options.worktree);
+  assertGitVersion();
+  const teamRepo = commonDirOf(options.worktree) ?? "";
   rmSync(options.guardDir, { recursive: true, force: true });
   mkdirSync(options.guardDir, { recursive: true });
-  if (source !== null && existsSync(source)) {
-    for (const entry of readdirSync(source)) {
-      if (entry === "pre-push") continue;
-      symlinkSync(join(source, entry), join(options.guardDir, entry));
-    }
+  for (const name of HOOK_NAMES) {
+    const script =
+      name === "pre-push"
+        ? prePushShim(teamRepo, options.ownBranch)
+        : forwardShim(name);
+    writeFileSync(join(options.guardDir, name), script, { mode: 0o755 });
   }
-  const hook = join(options.guardDir, "pre-push");
-  writeFileSync(hook, prePushScript(options.ownBranch), { mode: 0o755 });
-  chmodSync(hook, 0o755);
+  const count = inheritedCount(options.inherited);
   return {
-    GIT_CONFIG_COUNT: "1",
-    GIT_CONFIG_KEY_0: "core.hooksPath",
-    GIT_CONFIG_VALUE_0: options.guardDir,
+    GIT_CONFIG_COUNT: String(count + 1),
+    [`GIT_CONFIG_KEY_${count}`]: "core.hooksPath",
+    [`GIT_CONFIG_VALUE_${count}`]: options.guardDir,
   };
 }
 
@@ -56,74 +89,136 @@ export function externalWorkerPushGuardEnv(args: {
   workerName: string;
   worktree: string;
   prFlow: boolean;
+  inherited: Record<string, string | undefined>;
 }): Record<string, string> {
   if (args.agentType === "claude") return {};
-  return installExternalPushGuard({
-    worktree: args.worktree,
-    guardDir: join(
-      teamStateRoot(args.cwd, args.teamName),
-      "external-push-guard",
-      args.workerName,
-    ),
-    ...(args.prFlow
-      ? { ownBranch: `omc-team/${args.teamName}/${args.workerName}` }
-      : {}),
-  });
-}
-
-function userHooksDirectory(worktree: string): string | null {
   try {
-    const top = git(worktree, ["rev-parse", "--show-toplevel"]);
-    const configured = git(worktree, [
-      "config",
-      "--type=path",
-      "--get",
-      "core.hooksPath",
-    ]);
-    if (configured.length > 0) {
-      return isAbsolute(configured) ? configured : resolve(top, configured);
-    }
-    return resolve(worktree, git(worktree, ["rev-parse", "--git-path", "hooks"]));
-  } catch {
-    // Not a repository: there is nothing to push, and the guard still refuses.
-    return null;
-  }
-}
-
-function git(cwd: string, args: string[]): string {
-  try {
-    return execFileSync("git", ["-C", cwd, ...args], {
-      encoding: "utf8",
-      stdio: ["ignore", "pipe", "pipe"],
-    }).trim();
+    return installExternalPushGuard({
+      worktree: args.worktree,
+      guardDir: join(
+        teamStateRoot(args.cwd, args.teamName),
+        "external-push-guard",
+        args.workerName,
+      ),
+      inherited: args.inherited,
+      ...(args.prFlow
+        ? { ownBranch: `omc-team/${args.teamName}/${args.workerName}` }
+        : {}),
+    });
   } catch (error) {
-    // `git config --get` exits 1 when the key is unset: an empty value, not a failure.
-    if (args[0] === "config" && (error as { status?: number }).status === 1) {
-      return "";
-    }
-    throw error;
+    const reason = error instanceof Error ? error.message : String(error);
+    throw new Error(
+      `Cannot prepare the push guard for external worker "${args.workerName}": ${reason}`,
+    );
   }
+}
+
+/** The common git directory of the worktree, or null when it is not inside a repository. */
+function commonDirOf(worktree: string): string | null {
+  const result = spawnSync(
+    "git",
+    ["-C", worktree, "rev-parse", "--path-format=absolute", "--git-common-dir"],
+    { encoding: "utf8", env: { ...process.env, LC_ALL: "C" } },
+  );
+  if (result.error) throw result.error;
+  if (result.status === 0) return result.stdout.trim();
+  if (/not a git repository/.test(result.stderr)) return null;
+  throw new Error(
+    `git rev-parse failed in ${worktree}: ${result.stderr.trim()}`,
+  );
+}
+
+/** GIT_CONFIG_COUNT entries exist from git 2.31; --path-format and --show-scope need the same or older. */
+function assertGitVersion(): void {
+  const out = execFileSync("git", ["version"], { encoding: "utf8" });
+  const match = /git version (\d+)\.(\d+)/.exec(out);
+  const major = Number(match?.[1] ?? 0);
+  const minor = Number(match?.[2] ?? 0);
+  if (major < 2 || (major === 2 && minor < 31)) {
+    throw new Error(
+      `git 2.31 or newer is required for the external worker push guard, found: ${out.trim()}`,
+    );
+  }
+}
+
+function inheritedCount(env: Record<string, string | undefined>): number {
+  const raw = env.GIT_CONFIG_COUNT;
+  if (raw === undefined || raw === "") return 0;
+  if (!/^\d+$/.test(raw)) {
+    throw new Error(`GIT_CONFIG_COUNT is not a count: ${raw}`);
+  }
+  return Number(raw);
 }
 
 function shellQuote(value: string): string {
   return `'${value.replace(/'/g, `'\\''`)}'`;
 }
 
-function prePushScript(ownBranch: string | undefined): string {
-  const allowed = ownBranch === undefined ? "" : shellQuote(`refs/heads/${ownBranch}`);
+/**
+ * Sets `dir` to the user's hooks directory as git reads it now. The command-scope entry that points git
+ * at the guard is skipped; with no hooksPath in the user's configuration, the default is the common
+ * directory's hooks. A relative hooksPath is relative to the worktree top, where git runs hooks.
+ */
+const RESOLVE_HOOKS_DIR = [
+  "dir=",
+  "while IFS= read -r line; do",
+  "  case $line in",
+  "    command*) ;;",
+  "    *) dir=${line#*\t} ;;",
+  "  esac",
+  "done <<OMC_CONFIG",
+  "$(git config --show-scope --get-all core.hooksPath)",
+  "OMC_CONFIG",
+  '[ -n "$dir" ] || dir=$(git rev-parse --git-common-dir)/hooks',
+];
+
+function forwardShim(name: string): string {
   return [
     "#!/bin/sh",
-    "# Written by OMC for an external team worker. Not a user hook: the user's hooks are linked beside it.",
-    `allowed=${allowed}`,
-    'if [ -n "$allowed" ] && [ "$1" = origin ]; then',
-    "  ok=1",
-    "  while read -r _local_ref _local_sha remote_ref _remote_sha; do",
-    '    [ "$remote_ref" = "$allowed" ] || ok=0',
-    "  done",
-    '  if [ "$ok" = 1 ]; then exit 0; fi',
+    `# Written by OMC for an external team worker: runs the user's ${name} hook as it is when git calls this.`,
+    ...RESOLVE_HOOKS_DIR,
+    `hook="$dir/${name}"`,
+    '[ -f "$hook" ] || exit 0',
+    'exec "$hook" "$@"',
+    "",
+  ].join("\n");
+}
+
+function prePushShim(teamRepo: string, ownBranch: string | undefined): string {
+  const own = ownBranch === undefined ? "" : `refs/heads/${ownBranch}`;
+  return [
+    "#!/bin/sh",
+    "# Written by OMC for an external team worker. pre-push refuses in the team repository, except the",
+    "# worker's own branch to origin under the PR flow. Other repositories get the user's hook unchanged.",
+    ...RESOLVE_HOOKS_DIR,
+    `team=${shellQuote(teamRepo)}`,
+    `own=${shellQuote(own)}`,
+    'hook="$dir/pre-push"',
+    'if [ -z "$team" ] || [ "$(git rev-parse --path-format=absolute --git-common-dir)" = "$team" ]; then',
+    "  input=$(cat; printf x)",
+    "  input=${input%x}",
+    "  refuse=1",
+    '  if [ -n "$own" ] && [ "$1" = origin ] && [ "$2" = "$(git remote get-url origin)" ]; then',
+    "    refuse=0",
+    "    while read -r local_ref local_sha remote_ref remote_sha; do",
+    '      [ -n "$local_ref" ] || continue',
+    '      [ "$remote_ref" = "$own" ] || refuse=1',
+    "      case $local_sha in *[!0]*) ;; *) refuse=1 ;; esac",
+    '      case $remote_sha in *[!0]*) git merge-base --is-ancestor "$remote_sha" "$local_sha" || refuse=1 ;; esac',
+    "    done <<OMC_REFS",
+    "$input",
+    "OMC_REFS",
+    "  fi",
+    '  if [ "$refuse" = 1 ]; then',
+    "    echo 'omc: this worker may not push. The leader publishes the work; report the commit instead.' >&2",
+    "    exit 1",
+    "  fi",
+    '  [ -f "$hook" ] || exit 0',
+    "  printf '%s' \"$input\" | \"$hook\" \"$@\"",
+    "  exit $?",
     "fi",
-    "echo 'omc: this worker may not push. The leader publishes the work; report the commit instead.' >&2",
-    "exit 1",
+    '[ -f "$hook" ] || exit 0',
+    'exec "$hook" "$@"',
     "",
   ].join("\n");
 }
