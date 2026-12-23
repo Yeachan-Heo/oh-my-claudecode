@@ -12,21 +12,39 @@ export interface XmlElement {
 
 const NO_NAMES: ReadonlySet<string> = new Set<string>();
 
+/** A part that does not parse. The reader of a document may skip an optional part of this kind. */
+export class MalformedXml extends Error {}
+
 export function malformedXml(part: string): Error {
-  return new Error(`Malformed XML in ${part}`);
+  return new MalformedXml(`Malformed XML in ${part}`);
+}
+
+/** The most elements one package may hold in all its parts together. A worksheet of about a million cells is well inside it. */
+export const MAX_DOCUMENT_ELEMENTS = 2_000_000;
+
+/** The elements a package may still hold: every part of the package draws on the same count. */
+export interface ElementBudget {
+  remaining: number;
 }
 
 /**
  * Parses a part into a tree under a root with an empty name. Comments, processing instructions and declarations are
  * dropped. A closing tag must match the open element, and every element must close before the end of the part.
+ * The token pattern is sticky: each token must start where the previous one ended. A name never starts with '<', '!' or
+ * '?', so an unclosed comment, CDATA section or processing instruction is refused at its first character, and the scan
+ * stays linear. Each element is taken from `budget`; the element that finds it empty is refused as too large.
  */
-export function parseXml(xml: string, part: string): XmlElement {
-  const token = /<!--[\s\S]*?-->|<!\[CDATA\[([\s\S]*?)\]\]>|<\?[\s\S]*?\?>|<![^>]*>|<(\/?)([^\s\/>]+)((?:\s+[^\s=\/>]+\s*=\s*(?:"[^"]*"|'[^']*'))*)\s*(\/?)>|([^<]+)/g;
+export function parseXml(
+  xml: string,
+  part: string,
+  budget: ElementBudget = { remaining: MAX_DOCUMENT_ELEMENTS },
+): XmlElement {
+  const token =
+    /<!--[\s\S]*?-->|<!\[CDATA\[([\s\S]*?)\]\]>|<\?[\s\S]*?\?>|<!(?!--|\[CDATA\[)[^>]*>|<(\/?)([^\s\/<>!?][^\s\/<>]*)((?:\s+[^\s=\/<>]+\s*=\s*(?:"[^"]*"|'[^']*'))*)\s*(\/?)>|([^<]+)/y;
   const root: XmlElement = { name: '', attrs: new Map(), children: [] };
   const open: XmlElement[] = [root];
   let position = 0;
   for (let match = token.exec(xml); match !== null; match = token.exec(xml)) {
-    if (match.index !== position) throw malformedXml(part);
     position = token.lastIndex;
     const [, cdata, closing, qname, attrs, selfClosing, text] = match;
     const parent = open[open.length - 1];
@@ -41,6 +59,8 @@ export function parseXml(xml: string, part: string): XmlElement {
         open.pop();
       } else {
         if (open.length > MAX_XML_DEPTH) throw malformedXml(part);
+        if (budget.remaining <= 0) throw new Error(`document too large: ${part} is past the element budget of the package`);
+        budget.remaining--;
         const element: XmlElement = { name, attrs: parseAttributes(attrs), children: [] };
         parent.children.push(element);
         if (!selfClosing) open.push(element);
@@ -97,20 +117,37 @@ export function elements(el: XmlElement, name?: string): XmlElement[] {
   return found;
 }
 
-/**
- * An mc:Fallback whose parent also holds an mc:Choice. The Choice has the same content in a newer form, so the content is
- * read from the Choice only.
- */
-export function isFallbackOfChoice(parent: XmlElement, child: XmlElement): boolean {
-  return child.name === 'Fallback' && elements(parent, 'Choice').length > 0;
-}
-
-/** Every element named `name` under `el`, in document order. */
-export function descendants(el: XmlElement, name: string): XmlElement[] {
+/** The elements named `name` among the children of `el`, and among those that content controls (sdt, sdtContent) wrap. */
+export function wrappedElements(el: XmlElement, name: string): XmlElement[] {
   const found: XmlElement[] = [];
   const visit = (node: XmlElement): void => {
     for (const child of elements(node)) {
-      if (isFallbackOfChoice(node, child)) continue;
+      if (child.name === name) found.push(child);
+      else if (child.name === 'sdt' || child.name === 'sdtContent') visit(child);
+    }
+  };
+  visit(el);
+  return found;
+}
+
+/**
+ * The branch of an mc:AlternateContent that is read: the first Choice, or else the Fallback. The other branch repeats the
+ * same content for a reader that does not know the Choice, so it is not read.
+ */
+export function chosenBranch(alternate: XmlElement): XmlElement | undefined {
+  return elements(alternate, 'Choice')[0] ?? elements(alternate, 'Fallback')[0];
+}
+
+/** Every element named `name` under `el`, in document order. */
+function descendants(el: XmlElement, name: string): XmlElement[] {
+  const found: XmlElement[] = [];
+  const visit = (node: XmlElement): void => {
+    for (const child of elements(node)) {
+      if (child.name === 'AlternateContent') {
+        const branch = chosenBranch(child);
+        if (branch) visit(branch);
+        continue;
+      }
       if (child.name === name) found.push(child);
       visit(child);
     }
@@ -124,24 +161,34 @@ export function plainText(el: XmlElement): string {
   return el.children.map((child) => (typeof child === 'string' ? child : plainText(child))).join('');
 }
 
-/** The run and paragraph children that stand for a space: a tab (w:tab), a positional tab (w:ptab), a carriage return (w:cr) and a line break (w:br, a:br). */
-const SPACE_NAMES: ReadonlySet<string> = new Set(['tab', 'ptab', 'cr', 'br']);
-/** The parents of a tab or a break that are text: a run (w:r) and a paragraph (a:p). A tab stop in w:pPr is not text. */
-const SPACE_PARENTS: ReadonlySet<string> = new Set(['r', 'p']);
-
 /**
- * The character data of the elements named `textName` under `el`, in order. A tab or a break in a run is a space. The
- * elements named in `skip` are left out with everything under them, and so is an mc:Fallback next to an mc:Choice. A non-breaking
- * hyphen in a run (w:noBreakHyphen) is a hyphen.
+ * The character data of the elements named `textName` under `el`, in order. A tab or a positional tab (w:ptab) is a tab, a break or a
+ * carriage return is a line break, and a non-breaking hyphen (w:noBreakHyphen) is a hyphen. Paragraph properties (pPr) hold tab stops, not text, and are left out with the elements
+ * named in `skip`. Of an AlternateContent only one branch is read: see alternateText.
  */
 export function textOf(el: XmlElement, textName: string, skip: ReadonlySet<string> = NO_NAMES): string {
   let text = '';
   for (const child of el.children) {
     if (typeof child === 'string') continue;
     if (child.name === textName) text += plainText(child);
-    else if (SPACE_NAMES.has(child.name) && SPACE_PARENTS.has(el.name)) text += ' ';
-    else if (child.name === 'noBreakHyphen' && SPACE_PARENTS.has(el.name)) text += '-';
-    else if (!skip.has(child.name) && !isFallbackOfChoice(el, child)) text += textOf(child, textName, skip);
+    else if (child.name === 'tab' || child.name === 'ptab') text += '\t';
+    else if (child.name === 'noBreakHyphen') text += '-';
+    else if (child.name === 'br' || child.name === 'cr') text += '\n';
+    else if (child.name === 'AlternateContent') text += alternateText(child, textName, skip);
+    else if (child.name !== 'pPr' && !skip.has(child.name)) text += textOf(child, textName, skip);
   }
   return text;
+}
+
+/**
+ * The text of an mc:AlternateContent: the first Choice that has text, else the Fallback. A Choice for a newer format can hold
+ * no text of its own, as an emoji is written in its Fallback, so the Fallback then carries it.
+ */
+function alternateText(alternate: XmlElement, textName: string, skip: ReadonlySet<string>): string {
+  for (const choice of elements(alternate, 'Choice')) {
+    const text = textOf(choice, textName, skip);
+    if (text !== '') return text;
+  }
+  const fallback = elements(alternate, 'Fallback')[0];
+  return fallback ? textOf(fallback, textName, skip) : '';
 }

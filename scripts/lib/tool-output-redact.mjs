@@ -23,11 +23,6 @@ const SEGMENT_CHARS = 64 * 1024;
 
 const isObject = (value) => value !== null && typeof value === 'object' && !Array.isArray(value);
 
-// The value that is masked: for an MCP tool whose result is an object with a `content` array, that array.
-const maskedValueOf = (toolName, toolResponse) => (typeof toolName === 'string' && toolName.startsWith('mcp__') && isObject(toolResponse) && Array.isArray(toolResponse.content)
-  ? toolResponse.content
-  : toolResponse);
-
 // The end of the part that starts at `start`: after the first line end at or beyond SEGMENT_CHARS, or the end of the text. A line
 // longer than that is one part.
 function segmentEnd(text, start) {
@@ -79,7 +74,7 @@ function redactValue(value, skip, ctx) {
  * The value that replaces a tool result: for an MCP tool (`mcp__` name) whose result is an object with a `content` array, that array;
  * otherwise the result itself.
  */
-export function replacementValue(toolName, toolResponse) {
+export function maskedValueOf(toolName, toolResponse) {
   const isMcpContent = typeof toolName === 'string' && toolName.startsWith('mcp__') && isObject(toolResponse) && Array.isArray(toolResponse.content);
   return isMcpContent ? toolResponse.content : toolResponse;
 }

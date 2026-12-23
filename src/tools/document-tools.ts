@@ -8,12 +8,15 @@ import { z } from 'zod';
 import { singleErrorBlock } from '../agents/prompt-helpers.js';
 import { DOCUMENT_EXTENSIONS, documentKindOf } from './document/extract.js';
 import { readDocumentPage } from './document/read-page.js';
+import { withoutControls } from './document/units.js';
 import { runInWorker } from './run-in-worker.js';
-import { resolveToolFile, frameUntrusted } from './tool-output.js';
+import { capToolText, frameUntrusted, resolveToolFile } from './tool-output.js';
 import type { ToolDefinition } from './types.js';
 
 /** The time one read may take in the worker: the parts are inflated and parsed, and a legacy file is converted first. */
 const DOCUMENT_TIMEOUT_MS = 180_000;
+/** The most of an error message that is returned. A message can carry text of the document, such as a sheet name. */
+const MAX_ERROR_BYTES = 1024;
 
 export const documentReadTool: ToolDefinition<{
   path: z.ZodString;
@@ -48,7 +51,13 @@ export const documentReadTool: ToolDefinition<{
       const framed = frameUntrusted(text, { tool: 'document_read', source: args.path });
       return { content: [{ type: 'text' as const, text: framed }] };
     } catch (error) {
-      return singleErrorBlock(error instanceof Error ? error.message : String(error));
+      // The message can carry text of the document, so it is cut and framed like the text of a read.
+      const message = withoutControls(error instanceof Error ? error.message : String(error));
+      const framed = frameUntrusted(capToolText(message, MAX_ERROR_BYTES), {
+        tool: 'document_read',
+        source: args.path,
+      });
+      return singleErrorBlock(framed);
     }
   },
 };

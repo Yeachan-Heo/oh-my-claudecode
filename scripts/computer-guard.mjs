@@ -1,35 +1,42 @@
 #!/usr/bin/env node
 /**
- * PreToolUse guard for the computer-use tools of the qwen-cua-driver MCP server (opt-in OMC_COMPUTER=1). It denies two kinds of
- * call: launch_app of a terminal or a password manager, and a text-entry tool (type_text, paste, set_value) whose text holds a
- * credential by its form. This is a best-effort advisory guard, not a boundary: it sees only the named fields and the names
- * listed above. The reason never repeats the text. Any error allows the call.
+ * PreToolUse guard for the computer-use tools of the qwen-cua-driver MCP server (opt-in OMC_COMPUTER=1). It denies two calls:
+ * launch_app of a terminal or a password manager, and a text-typing tool whose text holds a credential by its form. The reason never
+ * repeats the text. Any error allows the call.
  */
 import { pathToFileURL } from 'node:url';
 import { readStdin } from './lib/stdin.mjs';
 import { maskHighConfidenceSecrets } from './lib/jev-mask.mjs';
 import { computerUseEnabled, isComputerTool } from './lib/computer-use.mjs';
 
-// Terminals and password managers, matched as a substring of the lower-cased launch value: a display name, a path, or a
-// bundle id (com.agilebits.onepassword7). Best-effort: the list is not exhaustive.
+// Matched as a substring of the lower-case application name: terminals and password managers with long names.
 export const DENIED_APPS = [
-  'terminal', 'konsole', 'xterm', 'kitty', 'alacritty', 'tilix', 'terminator', 'wezterm', 'iterm', 'ghostty', 'ptyxis',
-  'gnome-console', 'kgx', 'powershell', 'pwsh', 'cmd.exe', 'windowsterminal',
-  'bitwarden', 'keepass', 'keeper', '1password', 'onepassword', 'agilebits', 'lastpass', 'dashlane', 'enpass', 'nordpass',
-  'roboform', 'protonpass',
+  'terminal', 'konsole', 'xterm', 'kitty', 'alacritty', 'tilix', 'terminator', 'wezterm', 'iterm', 'powershell', 'ghostty', 'ptyxis',
+  'urxvt', 'org.gnome.console', 'gnome-console', 'windowsterminal', 'bitwarden', 'keepass', '1password', 'onepassword',
+  'agilebits', 'lastpass', 'dashlane', 'enpass', 'nordpass', 'roboform', 'protonpass', 'proton pass', 'proton-pass', 'me.proton.pass',
+  'dev.warp.', 'co.zeit.hyper',
 ];
-// Short terminal names that would match too much as substrings: compared with the last path segment, without .app or .exe.
-export const DENIED_APP_NAMES = ['foot', 'hyper', 'warp', 'bash', 'zsh', 'fish', 'sh', 'wt', 'cmd'];
+// Matched at the start of a word: keeper denies Keeper, but not Bookkeeper or Timekeeper.
+const DENIED_WORD_STARTS = [/\bkeeper/];
+// Short names: matched only as the whole program name (the last part of the path, without a .exe suffix), so 'foot' does not deny
+// 'footage'.
+export const DENIED_PROGRAMS = ['cmd', 'pwsh', 'foot', 'kgx', 'bash', 'zsh', 'fish', 'sh', 'hyper', 'warp', 'wt'];
 const APP_FIELDS = ['name', 'launch_path', 'bundle_id'];
-// The text-entry tools and the input field each one takes its text from (qwen-cua-driver contract: type_text, paste and set_value).
-const TEXT_FIELDS = { type_text: 'text', paste: 'text', set_value: 'value' };
+// The driver tools that type text, and the fields that hold the text.
+const TEXT_TOOLS = /(?:type_text|type_text_chars|set_value|paste)$/;
+const TEXT_FIELDS = ['text', 'value'];
 
-function isDeniedApp(value) {
+// The program name of a launch value: quotes, the directory and the .exe suffix are dropped.
+const programName = (value) => value.replace(/["']/g, '').trim().split(/[\\/]/).pop().toLowerCase().replace(/\.exe$/, '');
+// Checks the whole value, and each prefix that ends before a space: a path may hold spaces, and the program may take arguments,
+// as in `"C:\...\cmd.exe" /c dir`.
+const isDeniedApp = (value) => {
   const lower = value.toLowerCase();
   if (DENIED_APPS.some(app => lower.includes(app))) return true;
-  const name = lower.split(/[\\/]/).pop().replace(/\.(?:app|exe)$/, '');
-  return DENIED_APP_NAMES.includes(name);
-}
+  if (DENIED_WORD_STARTS.some(pattern => pattern.test(lower))) return true;
+  const ends = [value.length, ...[...value.matchAll(/\s/g)].map(space => space.index)];
+  return ends.some(end => DENIED_PROGRAMS.includes(programName(value.slice(0, end))));
+};
 
 /** Returns the reason to deny the call, or null when the call is allowed. */
 export function computerGuardReason(data) {
@@ -37,8 +44,7 @@ export function computerGuardReason(data) {
   if (!isComputerTool(toolName)) return null;
   const input = data.tool_input && typeof data.tool_input === 'object' ? data.tool_input : {};
 
-  const action = toolName.slice(toolName.lastIndexOf('__') + 2);
-  if (action === 'launch_app') {
+  if (/launch_app$/.test(toolName)) {
     for (const field of APP_FIELDS) {
       const value = input[field];
       if (typeof value === 'string' && isDeniedApp(value)) {
@@ -47,10 +53,11 @@ export function computerGuardReason(data) {
     }
   }
 
-  const textField = Object.hasOwn(TEXT_FIELDS, action) ? TEXT_FIELDS[action] : undefined;
-  const text = textField ? input[textField] : undefined;
-  if (typeof text === 'string' && maskHighConfidenceSecrets(text) !== text) {
-    return 'OMC computer guard: the text looks like a credential, so it was not typed.';
+  if (TEXT_TOOLS.test(toolName)) {
+    const typed = TEXT_FIELDS.map(field => input[field]).filter(value => typeof value === 'string');
+    if (typed.some(value => maskHighConfidenceSecrets(value) !== value)) {
+      return 'OMC computer guard: the text looks like a credential, so it was not typed.';
+    }
   }
   return null;
 }

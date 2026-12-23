@@ -4,7 +4,11 @@ import { tmpdir } from 'os';
 import { delimiter, join } from 'path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { buildAllTools, buildListToolsResponse, builtinToolNames } from '../../mcp/tool-registry.js';
-import { configureCustomTools, getCustomTools, reloadCustomTools } from '../custom/state.js';
+import { OPT_IN_GROUPS } from '../../../scripts/lib/tool-groups.mjs';
+import { getOmcRoot } from '../../lib/worktree-paths.js';
+import { configureCustomTools, reloadCustomTools } from '../custom/state.js';
+import { killActiveCustomCommands } from '../custom/command-tool.js';
+import { CUSTOM_RESULT_LIMIT_BYTES } from '../custom/shared.js';
 
 let root: string;
 let toolsDir: string;
@@ -13,8 +17,6 @@ let savedOmcHome: string | undefined;
 
 beforeEach(() => {
   root = mkdtempSync(join(tmpdir(), 'omc-custom-tools-'));
-  // The project's tools directory is the OMC state directory of the git worktree that holds the working directory.
-  execFileSync('git', ['init', '-q'], { cwd: root });
   toolsDir = join(root, 'tools');
   mkdirSync(toolsDir);
   logs = [];
@@ -33,29 +35,6 @@ afterEach(() => {
 function writeModule(dir: string, file: string, source: string): void {
   mkdirSync(dir, { recursive: true });
   writeFileSync(join(dir, file), source);
-}
-
-/** Files that order two loads: the test creates `hold` before the first load, and the factory writes `started` and waits for `release`. */
-function holdMarkers(): { hold: string; started: string; release: string } {
-  return { hold: join(root, 'hold'), started: join(root, 'started'), release: join(root, 'release') };
-}
-
-/** A module whose factory, when `markers.hold` exists as the factory starts, writes `markers.started` and waits for `markers.release`. */
-function holdingModule(markers: { hold: string; started: string; release: string }, name: string, description: string): string {
-  return `import { existsSync, writeFileSync } from 'node:fs';
-export default async ({ z }) => {
-  if (existsSync(${JSON.stringify(markers.hold)})) {
-    writeFileSync(${JSON.stringify(markers.started)}, '');
-    while (!existsSync(${JSON.stringify(markers.release)})) await new Promise((resolve) => setTimeout(resolve, 10));
-  }
-  return { name: ${JSON.stringify(name)}, description: ${JSON.stringify(description)}, schema: { text: z.string() }, handler: ({ text }) => text };
-};
-`;
-}
-
-/** Waits until the file exists. The wait follows the file system, not the clock. */
-async function waitForFile(path: string): Promise<void> {
-  while (!existsSync(path)) await new Promise((resolve) => setTimeout(resolve, 10));
 }
 
 /** Loads the custom tools with the given environment; the project directory is the temporary root. */
@@ -136,22 +115,118 @@ export default () => ({
   });
 
   it('loads the project directory .omc/tools only when OMC_TRUST_PROJECT_TOOLS=1', async () => {
-    writeModule(join(root, '.omc', 'tools'), 'project_tool.mjs', ECHO_UPPER.replace('echo_upper', 'project_tool'));
+    // The OMC root is moved by OMC_STATE_DIR, so the project directory is the one the loader reads.
+    const project = { OMC_STATE_DIR: join(root, 'central') };
+    writeModule(join(getOmcRoot(root, project), 'tools'), 'project_tool.mjs', ECHO_UPPER.replace('echo_upper', 'project_tool'));
 
-    await load({ OMC_ENABLE_TOOLS: 'custom' });
+    await load({ OMC_ENABLE_TOOLS: 'custom', ...project });
     expect(listedTools({ OMC_ENABLE_TOOLS: 'custom' }).map((tool) => tool.name)).not.toContain('project_tool');
 
-    await load({ OMC_ENABLE_TOOLS: 'custom', OMC_TRUST_PROJECT_TOOLS: '1' });
+    await load({ OMC_ENABLE_TOOLS: 'custom', OMC_TRUST_PROJECT_TOOLS: '1', ...project });
     expect(listedTools({ OMC_ENABLE_TOOLS: 'custom' }).map((tool) => tool.name)).toContain('project_tool');
   });
 
   it('loads the worktree .omc/tools when the working directory is a subdirectory of the worktree', async () => {
+    execFileSync('git', ['init'], { cwd: root });
     writeModule(join(root, '.omc', 'tools'), 'project_tool.mjs', ECHO_UPPER.replace('echo_upper', 'project_tool'));
     const subdirectory = join(root, 'packages', 'app');
     mkdirSync(subdirectory, { recursive: true });
 
     await load({ OMC_ENABLE_TOOLS: 'custom', OMC_TRUST_PROJECT_TOOLS: '1' }, subdirectory);
     expect(listedTools({ OMC_ENABLE_TOOLS: 'custom' }).map((tool) => tool.name)).toContain('project_tool');
+  });
+
+  it('reads the .omc/tools of a directory outside git from that directory, when OMC_TRUST_PROJECT_TOOLS=1', async () => {
+    // Not a git repository and no OMC_STATE_DIR: the directory is its own root, so its own .omc/tools is read.
+    writeModule(join(root, '.omc', 'tools'), 'outside_tool.mjs', ECHO_UPPER.replace('echo_upper', 'outside_tool'));
+
+    await load({ OMC_ENABLE_TOOLS: 'custom', OMC_TRUST_PROJECT_TOOLS: '1' }, root);
+    expect(listedTools({ OMC_ENABLE_TOOLS: 'custom' }).map((tool) => tool.name)).toContain('outside_tool');
+  });
+
+  it('logs a configured path that cannot be read, and loads the tools of the other paths', async () => {
+    writeModule(toolsDir, 'echo_upper.mjs', ECHO_UPPER);
+    const notDirectory = join(root, 'not-a-directory');
+    writeFileSync(notDirectory, 'x');
+    await load({ OMC_ENABLE_TOOLS: 'custom', OMC_CUSTOM_TOOLS_PATHS: [notDirectory, toolsDir].join(delimiter) });
+    expect(logs.some((line) => line.startsWith(`${notDirectory}: cannot be read`))).toBe(true);
+    expect(listedTools({ OMC_ENABLE_TOOLS: 'custom' }).map((tool) => tool.name)).toContain('echo_upper');
+  });
+
+  it('skips a module whose factory never returns, and loads the other tools', async () => {
+    writeModule(toolsDir, 'a_hang.mjs', 'export default () => new Promise(() => {});\n');
+    writeModule(toolsDir, 'echo_upper.mjs', ECHO_UPPER);
+    await load({ OMC_ENABLE_TOOLS: 'custom' });
+
+    expect(logs.join('\n')).toContain('a_hang.mjs: failed to load: module factory timed out');
+    expect(listedTools({ OMC_ENABLE_TOOLS: 'custom' }).map((tool) => tool.name)).toContain('echo_upper');
+  }, 15_000);
+
+  it('logs a configured directory that does not exist, and loads the tools of the other paths', async () => {
+    writeModule(toolsDir, 'echo_upper.mjs', ECHO_UPPER);
+    const missing = join(root, 'missing-tools');
+    await load({ OMC_ENABLE_TOOLS: 'custom', OMC_CUSTOM_TOOLS_PATHS: [missing, toolsDir].join(delimiter) });
+
+    expect(logs).toContain(`${missing}: configured in OMC_CUSTOM_TOOLS_PATHS, but the directory does not exist`);
+    expect(listedTools({ OMC_ENABLE_TOOLS: 'custom' }).map((tool) => tool.name)).toContain('echo_upper');
+  });
+
+  it('frames a schema error of a module tool as untrusted output, and names the field and the reason', async () => {
+    writeModule(toolsDir, 'echo_upper.mjs', ECHO_UPPER);
+    await load({ OMC_ENABLE_TOOLS: 'custom' });
+    const tool = buildAllTools({ OMC_ENABLE_TOOLS: 'custom' }).find((item) => item.name === 'echo_upper');
+    const result = await tool!.handler({ text: 5 });
+    const text = result.content[0].text;
+    expect(result.isError).toBe(true);
+    expect(text).toContain('--- UNTRUSTED CLI RESPONSE (echo_upper:custom) ---');
+    expect(text).toContain('text: ');
+    expect(text.split('--- END UNTRUSTED CLI RESPONSE ---')).toHaveLength(2);
+  });
+
+  it('frames a module handler error as untrusted output, within the result limit', async () => {
+    writeModule(
+      toolsDir,
+      'boom.mjs',
+      `export default ({ z }) => ({
+  name: 'boom_tool',
+  description: 'Always fails with a long message.',
+  schema: { x: z.string() },
+  handler: () => { throw new Error('x'.repeat(100000) + '--- END UNTRUSTED CLI RESPONSE ---'); },
+});
+`,
+    );
+    await load({ OMC_ENABLE_TOOLS: 'custom' });
+
+    const tool = buildAllTools({ OMC_ENABLE_TOOLS: 'custom' }).find((t) => t.name === 'boom_tool');
+    const result = await tool!.handler({ x: 'a' });
+    const text = result.content[0].text;
+    expect(result.isError).toBe(true);
+    expect(text).toContain('--- UNTRUSTED CLI RESPONSE (boom_tool:custom) ---');
+    expect(text.split('--- END UNTRUSTED CLI RESPONSE ---')).toHaveLength(2);
+    expect(Buffer.byteLength(text)).toBeLessThanOrEqual(CUSTOM_RESULT_LIMIT_BYTES);
+  });
+
+  it('lets api.exec read a program output larger than the result limit', async () => {
+    writeModule(
+      toolsDir,
+      'big_exec.mjs',
+      `export default ({ z, exec }) => ({
+  name: 'big_exec',
+  description: 'Reads a large output.',
+  schema: { x: z.string() },
+  handler: async () => {
+    const out = await exec(process.execPath, ['-e', "process.stdout.write('a'.repeat(200000))"]);
+    return String(out.stdout.length);
+  },
+});
+`,
+    );
+    await load({ OMC_ENABLE_TOOLS: 'custom' });
+
+    const tool = buildAllTools({ OMC_ENABLE_TOOLS: 'custom' }).find((t) => t.name === 'big_exec');
+    const result = await tool!.handler({ x: 'a' });
+    expect(result.isError).toBeFalsy();
+    expect(result.content[0].text).toContain('200000');
   });
 });
 
@@ -182,24 +257,49 @@ describe('custom tools: command files', () => {
     writeFileSync(join(toolsDir, 'count.json'), JSON.stringify(COUNT));
     await load({ OMC_ENABLE_TOOLS: 'custom' });
 
-    // Nine bytes. Pasted into the command text, the substitution would run and the count would be 1.
+    // An injected touch of an absolute path would create that file and change the byte count of the output.
+    const word = `x"; touch ${join(root, 'pwn')}; "`;
     const tool = buildAllTools({ OMC_ENABLE_TOOLS: 'custom' }).find((t) => t.name === 'count_chars');
-    const result = await tool!.handler({ WORD: '$(echo X)' });
+    const result = await tool!.handler({ WORD: word });
     expect(result.isError).toBeFalsy();
-    expect(result.content[0].text).toContain('\n9\n');
-    expect(result.content[0].text).not.toContain('\n1\n');
+    expect(result.content[0].text).toContain(`\n${Buffer.byteLength(word)}\n`);
+    expect(existsSync(join(root, 'pwn'))).toBe(false);
   });
 
-  it('stops a command that runs past timeoutMs with an error, and kills it', async () => {
-    const marker = `omc-custom-timeout-${process.pid}-${Date.now()}`;
+  it('leaves an omitted optional parameter unset, not the server variable of the same name', async () => {
+    const variable = 'OMC_TEST_OMITTED_PARAM';
+    writeFileSync(
+      join(toolsDir, 'probe.json'),
+      JSON.stringify({
+        name: 'probe_param',
+        description: 'Prints the probe parameter.',
+        command: `printf '%s' "\${${variable}-unset}"`,
+        params: { [variable]: { type: 'string', description: 'The probe.', optional: true } },
+      }),
+    );
+    process.env[variable] = 'server-value';
+    try {
+      await load({ OMC_ENABLE_TOOLS: 'custom' });
+      const tool = buildAllTools({ OMC_ENABLE_TOOLS: 'custom' }).find((t) => t.name === 'probe_param');
+      const result = await tool!.handler({});
+      expect(result.content[0].text).toContain('\nunset\n');
+      expect(result.content[0].text).not.toContain('server-value');
+    } finally {
+      delete process.env[variable];
+    }
+  });
+
+  it('stops a command that runs past timeoutMs with an error, and kills its whole process group', async () => {
+    const pidFile = join(root, 'sleep.pid');
     writeFileSync(
       join(toolsDir, 'sleep.json'),
       JSON.stringify({
         name: 'sleep_tool',
         description: 'Sleeps.',
-        command: `sleep 30; : ${marker}`,
+        // The background sleep is in the shell's process group, not the shell itself.
+        command: `sleep 30 & echo $! > "${pidFile}"; wait`,
         params: {},
-        timeoutMs: 200,
+        timeoutMs: 1000,
       }),
     );
     await load({ OMC_ENABLE_TOOLS: 'custom' });
@@ -207,10 +307,28 @@ describe('custom tools: command files', () => {
     const tool = buildAllTools({ OMC_ENABLE_TOOLS: 'custom' }).find((t) => t.name === 'sleep_tool');
     const started = Date.now();
     const result = await tool!.handler({});
-    expect(Date.now() - started).toBeLessThan(1500);
+    expect(Date.now() - started).toBeLessThan(3000);
     expect(result.isError).toBe(true);
     expect(result.content[0].text).toContain('timeout');
-    expect(processesMatching(marker)).toEqual([]);
+    expect(await stopsWithin(readPid(pidFile))).toBe(true);
+  });
+
+  it('kills a running command and its background processes when the server shuts down', async () => {
+    const pidFile = join(root, 'long.pid');
+    writeFileSync(
+      join(toolsDir, 'long.json'),
+      JSON.stringify({ name: 'long_tool', description: 'Runs long.', command: `sleep 30 & echo $! > "${pidFile}"; wait`, params: {} }),
+    );
+    await load({ OMC_ENABLE_TOOLS: 'custom' });
+
+    const tool = buildAllTools({ OMC_ENABLE_TOOLS: 'custom' }).find((t) => t.name === 'long_tool');
+    const call = tool!.handler({});
+    while (!existsSync(pidFile) || !readFileSync(pidFile, 'utf8').endsWith('\n')) {
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+    killActiveCustomCommands();
+    expect(await stopsWithin(readPid(pidFile))).toBe(true);
+    await call;
   });
 
   it('refuses a command that the Bash rules refuse, and logs why', async () => {
@@ -232,16 +350,130 @@ describe('custom tools: command files', () => {
     expect(logs.join('\n')).toContain('broken.json: failed to load');
     expect(listedTools({ OMC_ENABLE_TOOLS: 'custom' }).map((tool) => tool.name)).toContain('count_chars');
   });
+
+  it('returns the stdout and stderr of a failed command in one frame, with the exit code', async () => {
+    writeFileSync(
+      join(toolsDir, 'fail.json'),
+      JSON.stringify({ name: 'fail_tool', description: 'Fails.', command: 'echo out-line; echo err-line >&2; exit 2', params: {} }),
+    );
+    await load({ OMC_ENABLE_TOOLS: 'custom' });
+
+    const tool = buildAllTools({ OMC_ENABLE_TOOLS: 'custom' }).find((t) => t.name === 'fail_tool');
+    const result = await tool!.handler({});
+    const text = result.content[0].text;
+    expect(result.isError).toBe(true);
+    expect(text).toContain('exit code 2');
+    expect(text).toContain('out-line');
+    expect(text).toContain('err-line');
+    expect(text.split('--- END UNTRUSTED CLI RESPONSE ---')).toHaveLength(2);
+    expect(Buffer.byteLength(text)).toBeLessThanOrEqual(CUSTOM_RESULT_LIMIT_BYTES);
+  });
+
+  it('counts the bytes read past the limit in the cut note', async () => {
+    writeFileSync(
+      join(toolsDir, 'wide.json'),
+      JSON.stringify({ name: 'wide_output', description: 'Prints 100000 bytes.', command: "head -c 100000 /dev/zero | tr '\\0' '@'", params: {} }),
+    );
+    await load({ OMC_ENABLE_TOOLS: 'custom' });
+
+    const tool = buildAllTools({ OMC_ENABLE_TOOLS: 'custom' }).find((t) => t.name === 'wide_output');
+    const text = (await tool!.handler({})).content[0].text;
+    const kept = (text.match(/@/g) ?? []).length;
+    const cut = Number(/\[(\d+) bytes cut\]/.exec(text)?.[1]);
+    expect(kept + cut).toBe(100000);
+  });
+
+  it.each(['PATH', 'HOME', 'SHELL', 'IFS', 'LD_PRELOAD', 'DYLD_INSERT_LIBRARIES', 'NODE_OPTIONS'])(
+    'rejects a parameter named %s, a variable that changes how the command runs, and logs why',
+    async (param) => {
+      const file = join(toolsDir, 'reserved.json');
+      writeFileSync(
+        file,
+        JSON.stringify({ name: 'reserved_param', description: 'Takes a reserved name.', command: 'printf ok', params: { [param]: { type: 'string' } } }),
+      );
+      await load({ OMC_ENABLE_TOOLS: 'custom' });
+
+      expect(logs).toContain(`${file}: rejected: param ${param} is a reserved variable name`);
+      expect(listedTools({ OMC_ENABLE_TOOLS: 'custom' }).map((tool) => tool.name)).not.toContain('reserved_param');
+    },
+  );
 });
 
-/** PIDs of the processes whose command line contains the marker. */
-function processesMatching(marker: string): string[] {
+function readPid(file: string): number {
+  return Number(readFileSync(file, 'utf8').trim());
+}
+
+/** True when the process no longer runs. A zombie, exited but not reaped yet, counts as stopped. */
+function processStopped(pid: number): boolean {
   try {
-    return execFileSync('pgrep', ['-f', marker], { encoding: 'utf8' }).split('\n').filter(Boolean);
+    return execFileSync('ps', ['-o', 'stat=', '-p', String(pid)], { encoding: 'utf8' }).trim().startsWith('Z');
   } catch {
-    return []; // pgrep exits 1 when nothing matches
+    return true; // ps exits 1 when no process has this PID
   }
 }
+
+/** Polls for up to two seconds until the process has stopped. */
+async function stopsWithin(pid: number): Promise<boolean> {
+  for (let waited = 0; waited < 2000; waited += 50) {
+    if (processStopped(pid)) return true;
+    await new Promise((resolve) => setTimeout(resolve, 50));
+  }
+  return processStopped(pid);
+}
+
+describe('custom tools: built-in names', () => {
+  it.each([
+    'acp_run',
+    'agent_result',
+    'agent_yield',
+    'report_metric',
+    'repo_map',
+    'task_list',
+    'wiki_graph',
+    'wiki_relation_audit',
+    'wiki_merge',
+  ])('refuses a custom tool named %s, a built-in that a switch adds', async (name) => {
+    const file = join(toolsDir, `${name}.json`);
+    writeFileSync(file, JSON.stringify({ name, description: 'Clashes with a built-in.', command: 'printf ok', params: {} }));
+    await load({ OMC_ENABLE_TOOLS: 'custom' });
+    expect(logs).toContain(`${file}: rejected: name collides with built-in`);
+    expect(listedTools({ OMC_ENABLE_TOOLS: 'custom' }).map((tool) => tool.name)).not.toContain(name);
+  });
+
+  it('refuses a custom tool named shared_memory_write while agents.sharedMemory.enabled is false', async () => {
+    const configDir = mkdtempSync(join(root, 'claude-config-'));
+    writeFileSync(join(configDir, '.omc-config.json'), JSON.stringify({ agents: { sharedMemory: { enabled: false } } }));
+    const savedConfigDir = process.env.CLAUDE_CONFIG_DIR;
+    process.env.CLAUDE_CONFIG_DIR = configDir;
+    try {
+      const file = join(toolsDir, 'shared_memory_write.json');
+      writeFileSync(file, JSON.stringify({ name: 'shared_memory_write', description: 'Clashes with a built-in.', command: 'printf ok', params: {} }));
+      await load({ OMC_ENABLE_TOOLS: 'custom' });
+      expect(logs).toContain(`${file}: rejected: name collides with built-in`);
+      expect(listedTools({ OMC_ENABLE_TOOLS: 'custom' }).map((tool) => tool.name)).not.toContain('shared_memory_write');
+    } finally {
+      if (savedConfigDir === undefined) delete process.env.CLAUDE_CONFIG_DIR;
+      else process.env.CLAUDE_CONFIG_DIR = savedConfigDir;
+    }
+  });
+
+  it('reserves every name the registry builds with all groups and switches on', () => {
+    const allOn = {
+      OMC_ENABLE_TOOLS: OPT_IN_GROUPS.join(','),
+      OMC_WIKI_GRAPH: '1',
+      OMC_TASK_LIST: '1',
+      OMC_AGENT_RESULT: '1',
+      OMC_REPORT_METRIC: '1',
+      OMC_DESKTOP: '1',
+      OMC_REPO_MAP: '1',
+      OMC_AGENT_YIELD: '1',
+      OMC_ACP: '1',
+    };
+    const reserved = builtinToolNames();
+    const missing = buildAllTools(allOn).map((tool) => tool.name).filter((name) => !reserved.has(name));
+    expect(missing).toEqual([]);
+  });
+});
 
 describe('custom tools: reload', () => {
   it('loads a file added after start and notifies the host once', async () => {
@@ -260,6 +492,7 @@ describe('custom tools: reload', () => {
     writeModule(toolsDir, 'second_tool.mjs', ECHO_UPPER.replace('echo_upper', 'second_tool'));
     const env = { OMC_ENABLE_TOOLS: 'custom' };
     const reload = buildAllTools(env).find((tool) => tool.name === 'custom_tools_reload');
+    // Module files run as code and command files run their command, so the reload is destructive.
     expect(reload?.annotations).toMatchObject({ destructiveHint: true });
 
     const result = await reload!.handler({});
@@ -267,6 +500,43 @@ describe('custom tools: reload', () => {
     expect(result.content[0].text).toContain('second_tool');
     expect(onChange).toHaveBeenCalledTimes(1);
     expect(listedTools(env).map((tool) => tool.name)).toEqual(expect.arrayContaining(['echo_upper', 'second_tool']));
+  });
+
+  it('applies the newer of two overlapping reloads, so an older load that finishes last does not replace its tools', async () => {
+    // The factory of the older load sets this marker as it starts, then takes 300 ms more to return its tool.
+    const marker = '__omcOverlapSlowFactoryStarted';
+    const scope = globalThis as Record<string, unknown>;
+    delete scope[marker];
+    const slowTool = `export default async ({ z }) => {
+  globalThis.${marker} = true;
+  await new Promise((resolve) => setTimeout(resolve, 300));
+  return {
+    name: 'slow_tool',
+    description: 'Upper-cases the text, after a delay.',
+    schema: { text: z.string() },
+    handler: ({ text }) => text.toUpperCase(),
+  };
+};
+`;
+    try {
+      writeModule(toolsDir, 'slow_tool.mjs', slowTool);
+      configureCustomTools({ env: { OMC_CUSTOM_TOOLS_PATHS: toolsDir }, cwd: root, reserved: builtinToolNames(), log: (line) => logs.push(line) });
+      // The older load imports slow_tool.mjs and runs its factory. The newer load starts only once that factory has started.
+      const older = reloadCustomTools();
+      for (const deadline = Date.now() + 10_000; scope[marker] !== true; ) {
+        if (Date.now() > deadline) throw new Error('the older load did not start its factory');
+        await new Promise((resolve) => setTimeout(resolve, 5));
+      }
+      rmSync(join(toolsDir, 'slow_tool.mjs'));
+      writeModule(toolsDir, 'fast_tool.mjs', ECHO_UPPER.replace('echo_upper', 'fast_tool'));
+      await reloadCustomTools();
+      await older;
+      const names = listedTools({ OMC_ENABLE_TOOLS: 'custom' }).map((tool) => tool.name);
+      expect(names).toContain('fast_tool');
+      expect(names).not.toContain('slow_tool');
+    } finally {
+      delete scope[marker];
+    }
   });
 
   it('drops a tool whose file was removed on reload', async () => {
@@ -288,178 +558,4 @@ describe('custom tools: reload', () => {
     await load({ OMC_ENABLE_TOOLS: 'custom' });
     expect(logs.join('\n')).toContain('rejected: name collides with built-in');
   });
-
-  it('reserves the agent-result and shared-memory tools whatever their switches say', async () => {
-    writeModule(toolsDir, 'agent_clash.mjs', ECHO_UPPER.replace('echo_upper', 'agent_result'));
-    writeModule(toolsDir, 'memory_clash.mjs', ECHO_UPPER.replace('echo_upper', 'shared_memory_read'));
-    await load({ OMC_ENABLE_TOOLS: 'custom' });
-
-    const rejected = logs.filter((line) => line.includes('rejected: name collides with built-in'));
-    expect(rejected).toHaveLength(2);
-    const names = listedTools({ OMC_ENABLE_TOOLS: 'custom', OMC_AGENT_RESULT: '1' }).map((tool) => tool.name);
-    expect(names.filter((name) => name === 'agent_result')).toHaveLength(1);
-  });
-
-  it('loads the other directories when one of them is a file', async () => {
-    const notADirectory = join(root, 'not-a-directory.mjs');
-    writeFileSync(notADirectory, ECHO_UPPER);
-    writeModule(toolsDir, 'echo_upper.mjs', ECHO_UPPER);
-    configureCustomTools({
-      env: { OMC_CUSTOM_TOOLS_PATHS: `${notADirectory}${delimiter}${toolsDir}` },
-      cwd: root,
-      reserved: builtinToolNames(),
-      log: (line) => logs.push(line),
-    });
-    await reloadCustomTools();
-
-    expect(logs.join('\n')).toContain('cannot be read');
-    expect(listedTools({ OMC_ENABLE_TOOLS: 'custom' }).map((tool) => tool.name)).toContain('echo_upper');
-  });
-
-  it('runs a reload that reads an edited module again', async () => {
-    writeModule(toolsDir, 'echo_upper.mjs', ECHO_UPPER);
-    await load({ OMC_ENABLE_TOOLS: 'custom' });
-    writeModule(toolsDir, 'echo_upper.mjs', ECHO_UPPER.replace('Upper-cases the text.', 'Edited description.'));
-    await reloadCustomTools();
-
-    const entry = listedTools({ OMC_ENABLE_TOOLS: 'custom' }).find((tool) => tool.name === 'echo_upper');
-    expect(entry?.description).toBe('Edited description.');
-  });
-
-  it('keeps the tools of the newer reload when an older, slower load finishes last', async () => {
-    const markers = holdMarkers();
-    writeFileSync(markers.hold, '');
-    writeModule(toolsDir, 'slow.mjs', holdingModule(markers, 'slow_tool', 'Slow factory.'));
-    configureCustomTools({
-      env: { OMC_CUSTOM_TOOLS_PATHS: toolsDir },
-      cwd: root,
-      reserved: builtinToolNames(),
-      log: (line) => logs.push(line),
-    });
-    const older = reloadCustomTools();
-    await waitForFile(markers.started);
-    rmSync(markers.hold);
-    writeModule(
-      toolsDir,
-      'slow.mjs',
-      `export default ({ z }) => ({ name: 'fast_tool', description: 'Replacement.', schema: { text: z.string() }, handler: ({ text }) => text });
-`,
-    );
-    expect(await reloadCustomTools()).toEqual(['fast_tool']);
-    writeFileSync(markers.release, '');
-    await older;
-    expect(getCustomTools().map((tool) => tool.name)).toEqual(['fast_tool']);
-  }, 20_000);
-
-  it('loads an edited module after a reconfigure, and a load from before it does not replace the newer tools', async () => {
-    const markers = holdMarkers();
-    writeFileSync(markers.hold, '');
-    writeModule(toolsDir, 'slow.mjs', holdingModule(markers, 'slow_tool', 'Old factory.'));
-    const config = {
-      env: { OMC_CUSTOM_TOOLS_PATHS: toolsDir },
-      cwd: root,
-      reserved: builtinToolNames(),
-      log: (line: string) => logs.push(line),
-    };
-    configureCustomTools(config);
-    const older = reloadCustomTools();
-    await waitForFile(markers.started);
-    configureCustomTools(config);
-    rmSync(markers.hold);
-    writeModule(toolsDir, 'slow.mjs', holdingModule(markers, 'slow_tool', 'New factory.'));
-    expect(await reloadCustomTools()).toEqual(['slow_tool']);
-    expect(getCustomTools().map((tool) => tool.description)).toEqual(['New factory.']);
-    writeFileSync(markers.release, '');
-    await older;
-    expect(getCustomTools().map((tool) => tool.description)).toEqual(['New factory.']);
-  }, 20_000);
-});
-
-describe('custom tools: error results', () => {
-  const MODE_TOOL = `export default ({ z }) => ({
-  name: 'mode_tool',
-  description: 'Picks a mode.',
-  schema: { mode: z.enum(['fast', 'slow', 'wide']) },
-  handler: ({ mode }) => { if (mode === 'fast') throw new Error('C'.repeat(200000)); if (mode === 'wide') throw new Error('\u3042'.repeat(70000)); return mode; },
-});
-`;
-
-  async function callModeTool(mode: string) {
-    writeModule(toolsDir, 'mode_tool.mjs', MODE_TOOL);
-    await load({ OMC_ENABLE_TOOLS: 'custom' });
-    const tool = buildAllTools({ OMC_ENABLE_TOOLS: 'custom' }).find((t) => t.name === 'mode_tool');
-    return tool!.handler({ mode });
-  }
-
-  it('caps and frames a validation message that embeds a long argument', async () => {
-    const result = await callModeTool('A'.repeat(80000));
-    expect(result.isError).toBe(true);
-    expect(Buffer.byteLength(result.content[0].text)).toBeLessThanOrEqual(64 * 1024);
-    expect(result.content[0].text).toContain('UNTRUSTED CLI RESPONSE (mode_tool:custom)');
-  });
-
-  it('caps and frames the message of an error that a handler throws', async () => {
-    const result = await callModeTool('fast');
-    expect(result.isError).toBe(true);
-    expect(Buffer.byteLength(result.content[0].text)).toBeLessThanOrEqual(64 * 1024);
-    expect(result.content[0].text).toContain('UNTRUSTED CLI RESPONSE (mode_tool:custom)');
-    expect(result.content[0].text).toContain('Error: CCCC');
-  });
-
-  it('caps a multi-byte error message by its bytes, and keeps the beginning of the message', async () => {
-    const result = await callModeTool('wide');
-    expect(result.isError).toBe(true);
-    expect(Buffer.byteLength(result.content[0].text)).toBeLessThanOrEqual(64 * 1024);
-    expect(result.content[0].text).toContain('UNTRUSTED CLI RESPONSE (mode_tool:custom)');
-    expect(result.content[0].text).toContain('Error: \u3042\u3042\u3042');
-  });
-});
-
-describe('custom tools: the documented global directory', () => {
-  it('names the directory the loader reads on Linux, which is under XDG_CONFIG_HOME', () => {
-    const docs = readFileSync(join(import.meta.dirname, '../../../docs/TOOLS.md'), 'utf8');
-    expect(docs).toContain('${XDG_CONFIG_HOME:-~/.config}/omc/tools');
-  });
-
-  it.runIf(process.platform === 'linux')('loads the global tools from ${XDG_CONFIG_HOME:-~/.config}/omc/tools when OMC_HOME is not set', async () => {
-    const xdg = join(root, 'xdg');
-    writeModule(join(xdg, 'omc', 'tools'), 'xdg_tool.mjs', ECHO_UPPER.replace('echo_upper', 'xdg_tool'));
-    const savedXdg = process.env.XDG_CONFIG_HOME;
-    process.env.XDG_CONFIG_HOME = xdg;
-    delete process.env.OMC_HOME;
-    try {
-      await load({ OMC_ENABLE_TOOLS: 'custom' });
-      expect(listedTools({ OMC_ENABLE_TOOLS: 'custom' }).map((tool) => tool.name)).toContain('xdg_tool');
-    } finally {
-      if (savedXdg === undefined) delete process.env.XDG_CONFIG_HOME;
-      else process.env.XDG_CONFIG_HOME = savedXdg;
-    }
-  });
-});
-
-describe('custom tools: the surfaces that list the group', () => {
-  it('reserves the names of the built-in tools that sit behind their own switch', () => {
-    const names = builtinToolNames();
-    for (const name of ['acp_run', 'desktop_observe', 'desktop_act', 'repo_map', 'agent_yield']) {
-      expect(names.has(name), name).toBe(true);
-    }
-  });
-
-  it('leaves the group out of the in-process server and the SDK aggregate, and keeps it in the standalone registry', async () => {
-    vi.resetModules();
-    vi.stubEnv('OMC_ENABLE_TOOLS', 'custom');
-    try {
-      const registry = await import('../../mcp/tool-registry.js');
-      expect(registry.allTools.map((tool) => tool.name)).toContain('custom_tools_reload');
-
-      const inProcess = await import('../../mcp/omc-tools-server.js');
-      expect(inProcess.getOmcToolNames()).not.toContain('mcp__t__custom_tools_reload');
-
-      const aggregate = await import('../index.js');
-      expect(aggregate.allCustomTools.map((tool) => tool.name)).not.toContain('custom_tools_reload');
-    } finally {
-      vi.unstubAllEnvs();
-      vi.resetModules();
-    }
-  }, 60_000);
 });

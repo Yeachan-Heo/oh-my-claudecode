@@ -15,6 +15,12 @@ export const MAX_DOCUMENT_UNITS = 200_000;
  */
 export const PAGE_TEXT_BYTES = 40 * 1024 - 256;
 
+/** The most bytes of text one document may give, in all its units. It bounds a string that many cells repeat. */
+export const MAX_DOCUMENT_TEXT_BYTES = 64 * 1024 * 1024;
+
+/** Control characters other than tab, line feed and carriage return. A numeric reference may name one (&#27;). */
+const CONTROL_CHARS = /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f]/g;
+
 /** The most columns of a row in a Markdown table. A wider row is written as a list of its cells. */
 const MAX_TABLE_COLUMNS = 1024;
 
@@ -30,10 +36,12 @@ export interface Sheet {
 export interface Document {
   units: Unit[];
   sheets: Sheet[];
+  /** The bytes of the text taken so far. */
+  bytes: number;
 }
 
 export function newDocument(): Document {
-  return { units: [], sheets: [] };
+  return { units: [], sheets: [], bytes: 0 };
 }
 
 export function tooManyUnits(): Error {
@@ -45,8 +53,28 @@ function pushUnit(doc: Document, unit: Unit): void {
   doc.units.push(unit);
 }
 
+/** The text without control characters other than tab, line feed and carriage return. */
+export function withoutControls(text: string): string {
+  return text.replace(CONTROL_CHARS, '');
+}
+
+/** Counts `bytes` of text against the limit of the document. */
+function takeBytes(doc: Document, bytes: number): void {
+  doc.bytes += bytes;
+  if (doc.bytes > MAX_DOCUMENT_TEXT_BYTES) {
+    throw new Error(
+      `Document too large: its text exceeds ${MAX_DOCUMENT_TEXT_BYTES} bytes. Extract a part of it with a dedicated tool.`,
+    );
+  }
+}
+
 /** Adds a text unit, or several when the text is longer than a page. Empty text is not a unit. */
 export function addText(doc: Document, text: string): void {
+  takeBytes(doc, Buffer.byteLength(text));
+  pushText(doc, text);
+}
+
+function pushText(doc: Document, text: string): void {
   if (text === '') return;
   for (const part of splitText(text, PAGE_TEXT_BYTES)) pushUnit(doc, { kind: 'text', text: part });
 }
@@ -87,11 +115,13 @@ function addRows(doc: Document, sheet: number, rows: string[][]): void {
   rows.forEach((cells, index) => {
     const isHeader = index === 0;
     const width = Math.max(header.length, cells.length);
+    // Counted before the row is rendered, so a text that many cells repeat is refused before it is built.
+    takeBytes(doc, cells.reduce((sum, cell) => sum + Buffer.byteLength(cell), 0));
     const bytes = isHeader ? tableBytes(1, headerBytes, width) : tableBytes(2, headerBytes + cellsBytes(cells), width);
     if (width <= MAX_TABLE_COLUMNS && Buffer.byteLength(heading) + bytes <= PAGE_TEXT_BYTES) {
       pushUnit(doc, { kind: 'row', sheet, header: isHeader, cells });
     } else {
-      addText(doc, `${heading}${wideRow(cells)}`);
+      pushText(doc, `${heading}${wideRow(cells)}`);
     }
   });
 }
@@ -192,5 +222,5 @@ function escapeLine(text: string): string {
 }
 
 function escapeCell(text: string): string {
-  return escapeLine(text).replace(/\|/g, '\\|');
+  return escapeLine(text).replace(/\t/g, ' ').replace(/\|/g, '\\|');
 }

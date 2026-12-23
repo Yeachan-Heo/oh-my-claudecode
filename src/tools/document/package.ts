@@ -3,7 +3,15 @@
  * the entry count and the declared sizes; this module adds a limit on the parts of one document and parses each part.
  */
 import { MAX_ENTRY_BYTES, type OpenArchive } from '../archive-reader.js';
-import { descendants, elements, malformedXml, parseXml, type XmlElement } from './xml.js';
+import {
+  descendants,
+  elements,
+  MAX_DOCUMENT_ELEMENTS,
+  malformedXml,
+  parseXml,
+  type ElementBudget,
+  type XmlElement,
+} from './xml.js';
 
 /** The parts read from one package, in total, before the read is refused. */
 const MAX_DOCUMENT_BYTES = 64 * 1024 * 1024;
@@ -11,9 +19,13 @@ const MAX_DOCUMENT_BYTES = 64 * 1024 * 1024;
 /** Reads a part as its root element, or undefined when the package has no such part. */
 export type PartLoader = (name: string) => Promise<XmlElement | undefined>;
 
-/** A loader for the parts of one package. Every read of one document shares the total limit. */
-export function partLoader(archive: OpenArchive): PartLoader {
+/**
+ * A loader for the parts of one package. Every read of one document shares the total limit and the element budget of
+ * `elementLimit` elements in all.
+ */
+export function partLoader(archive: OpenArchive, elementLimit: number = MAX_DOCUMENT_ELEMENTS): PartLoader {
   let total = 0;
+  const budget: ElementBudget = { remaining: elementLimit };
   return async (name) => {
     const entry = archive.entries.get(name);
     if (!entry) return undefined;
@@ -24,7 +36,7 @@ export function partLoader(archive: OpenArchive): PartLoader {
     if (total > MAX_DOCUMENT_BYTES) {
       throw new Error(`document too large: its parts exceed ${MAX_DOCUMENT_BYTES} bytes`);
     }
-    const root = elements(parseXml(Buffer.from(await entry.read()).toString('utf8'), name))[0];
+    const root = elements(parseXml(Buffer.from(await entry.read()).toString('utf8'), name, budget))[0];
     if (!root) throw malformedXml(name);
     return root;
   };
