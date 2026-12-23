@@ -110,6 +110,14 @@ export function renderConcept(element: BundleElement, bundleId: string, at: stri
   return `${header}${element.body}`;
 }
 
+/**
+ * The text of a bundle file as the bundle reads it. A file whose frontmatter line ends with CRLF was checked out with CRLF line endings, so its
+ * lines are read as the LF text they were written as. A file whose frontmatter ends with LF keeps its bytes: a CRLF body from its source stays as it is.
+ */
+export function bundleText(text: string): string {
+  return text.startsWith('---\r\n') ? text.replace(/\r\n/g, '\n') : text;
+}
+
 /** Splits a document with a `---` frontmatter block. Throws when the block is missing or not closed. */
 function splitFrontmatter(text: string): { block: string; body: string } {
   if (!text.startsWith('---\n')) throw new Error('no frontmatter');
@@ -128,8 +136,7 @@ export interface ParsedDocument {
 
 /** Parses a bundle document. Each value is JSON; a key with no value opens a block of two-space keys. Throws on any malformed line. */
 export function parseDocument(text: string): ParsedDocument {
-  // A file checked out with CRLF line endings is read as the LF text it was written as.
-  const { block, body } = splitFrontmatter(text.replace(/\r\n/g, '\n'));
+  const { block, body } = splitFrontmatter(bundleText(text));
   const data: Record<string, unknown> = {};
   let nested: Record<string, unknown> | null = null;
   for (const line of block.split('\n')) {
@@ -218,7 +225,7 @@ export function refreshBundleIndex(files: Map<string, string>, options: { bundle
 
 /** The text of a file without its `generated` block, so a re-export that changed only the time leaves the file as it is. */
 function withoutGenerated(text: string): string {
-  return text.replace(/generated:\n {2}by: [^\n]*\n {2}at: [^\n]*\n/, '');
+  return bundleText(text).replace(/generated:\n {2}by: [^\n]*\n {2}at: [^\n]*\n/, '');
 }
 
 /** The files of a bundle directory that the bundle manages: concept files, the indexes and the log. */
@@ -274,9 +281,27 @@ function readTextOrNull(path: string): string | null {
   }
 }
 
-/** The warning for an entry of an earlier bundle that cannot be read: it is skipped, and the new bundle does not carry it. */
-export function unreadableEntryNote(path: string, reason: unknown): string {
-  return `${path}: unreadable in the earlier bundle, skipped and not carried: ${reason instanceof Error ? reason.message : String(reason)}`;
+/** An entry of an earlier bundle that readBundleDir could not read, with the reason. */
+export interface UnreadableEntry {
+  path: string;
+  reason: unknown;
+}
+
+/** A path that writeBundleDir manages: a file of a concept folder, or the root index or the log. */
+function isManagedPath(path: string): boolean {
+  const parts = path.split('/');
+  if (parts.length === 1) return path === 'index.md' || path === 'log.md';
+  return parts.length === 2 && CONCEPT_DIRS.includes(parts[0]) && parts[1].endsWith('.md');
+}
+
+/**
+ * The warning for an entry of an earlier bundle that cannot be read: it is skipped and not carried. When `files` (the new bundle) is given and
+ * writeBundleDir removes the entry's path because the new bundle does not hold it, the warning says it is removed from the bundle.
+ */
+export function unreadableEntryNote({ path, reason }: UnreadableEntry, files?: Map<string, string>): string {
+  const removed = files !== undefined && isManagedPath(path) && !files.has(path);
+  const fate = removed ? 'skipped and removed from the bundle' : 'skipped and not carried';
+  return `${path}: unreadable in the earlier bundle, ${fate}: ${reason instanceof Error ? reason.message : String(reason)}`;
 }
 
 /**

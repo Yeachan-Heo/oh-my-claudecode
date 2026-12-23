@@ -19,6 +19,7 @@ import {
   lintBundle,
   readBundleDir,
   syncMemory,
+  type UnreadableEntry,
   unreadableEntryNote,
   watchRootsFromEnv,
   writeBundleDir,
@@ -67,15 +68,20 @@ export async function memoryExportCommand(options: MemoryExportOptions): Promise
     const out = options.out === undefined ? undefined : resolve(options.out);
     const target = out ?? (options.jsonFile === undefined ? undefined : resolve(options.jsonFile));
     const skipped: string[] = [];
+    const unreadable: UnreadableEntry[] = [];
     // An unreadable entry of the folder is skipped with a warning; the bundle id still comes from the root index when that is readable.
     const existing = target !== undefined && existsSync(target)
-      ? readBundleTarget(target, (path, reason) => skipped.push(unreadableEntryNote(path, reason)))
+      ? readBundleTarget(target, (path, reason) => { unreadable.push({ path, reason }); })
       : new Map<string, string>();
     const priorId = bundleIdOf(existing);
-    if ((existing.size > 0 || skipped.length > 0) && priorId === null) throw new Error(`${target} holds files that are not a memory bundle; give an empty folder or a new file`);
+    if ((existing.size > 0 || unreadable.length > 0) && priorId === null) {
+      for (const entry of unreadable) console.error(`skipped: ${unreadableEntryNote(entry)}`);
+      throw new Error(`${target} holds files that are not a memory bundle; give an empty folder or a new file`);
+    }
     const bundleId = priorId ?? randomUUID();
     // The bundle the export writes over is passed, so skills under a skill folder left out now stay in it, as the sync push keeps them.
     const files = await buildMemoryBundle({ projectRoot: projectRootOf(options.project), bundleId, skipped, previous: existing });
+    skipped.push(...unreadable.map((entry) => unreadableEntryNote(entry, files)));
     for (const item of skipped) console.error(`skipped: ${item}`);
     if (options.jsonFile !== undefined) {
       writeFileSync(resolve(options.jsonFile), bundleToJson(files), { mode: 0o600 });

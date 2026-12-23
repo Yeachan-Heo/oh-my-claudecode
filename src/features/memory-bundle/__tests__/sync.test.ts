@@ -499,6 +499,25 @@ describe('omc memory sync', () => {
     expect(conflictTexts(b)).toContain('review A');
   });
 
+  it('syncs a skill with CRLF line endings to another device without a conflict, and both devices keep its bytes', async () => {
+    const a = tempDir('omc-sync-crlf-a-');
+    const b = tempDir('omc-sync-crlf-b-');
+    setDeviceId(a, 'a-device');
+    setDeviceId(b, 'b-device');
+    const skill = ['.omc', 'skills', 'deploy', 'SKILL.md'];
+    const text = '# deploy\r\n\r\nStep one.\r\n';
+    writeText(join(a, ...skill), text);
+    expect(await memorySyncCommand({ project: a, dir: shared })).toBe(0);
+    expect(await memorySyncCommand({ project: b, dir: shared })).toBe(0);
+    expect(await memorySyncCommand({ project: a, dir: shared })).toBe(0);
+    expect(await memorySyncCommand({ project: b, dir: shared })).toBe(0);
+
+    expect(readFileSync(join(b, ...skill), 'utf8')).toBe(text);
+    expect(readFileSync(join(a, ...skill), 'utf8')).toBe(text);
+    expect(conflictTexts(a)).toBe('');
+    expect(conflictTexts(b)).toBe('');
+  });
+
   it('keeps the local text in conflicts when the other device takes a page of the same updated time', async () => {
     const a = tempDir('omc-sync-tie-live-a-');
     const b = tempDir('omc-sync-tie-live-b-');
@@ -621,7 +640,7 @@ describe('omc memory sync', () => {
     symlinkSync(outside, join(a, '.agents', 'skills'));
     errored.length = 0;
     expect(await memorySyncCommand({ project: a, dir: shared, push: true })).toBe(0);
-    expect(errored.join('\n')).toContain('push: skipped: skills/.#x.md: unreadable in the earlier bundle, skipped and not carried');
+    expect(errored.join('\n')).toContain('push: skipped: skills/.#x.md: unreadable in the earlier bundle, skipped and removed from the bundle');
     expect(readFileSync(join(shared, deviceId, 'skills', 'agents--skills--lint.md'), 'utf8')).toContain('lint v1');
   });
 });

@@ -544,7 +544,7 @@ describe('omc memory export, lint and import', () => {
     expect(await memoryExportCommand({ project: src, out: bundle })).toBe(0);
     symlinkSync(join(target, 'missing'), join(bundle, 'skills', '.#x.md'));
     expect(await memoryExportCommand({ project: src, out: bundle })).toBe(0);
-    expect(errored.join('\n')).toContain('skipped: skills/.#x.md: unreadable in the earlier bundle, skipped and not carried');
+    expect(errored.join('\n')).toContain('skipped: skills/.#x.md: unreadable in the earlier bundle, skipped and removed from the bundle');
     expect(readdirSync(join(bundle, 'skills'))).not.toContain('.#x.md');
     expect(readBundleDir(bundle).has('skills/omc--skills--review.md')).toBe(true);
   });
@@ -602,6 +602,63 @@ describe('omc memory export, lint and import', () => {
     expect(errored.join('\n')).toContain('loop: symbolic link');
     expect(errored.join('\n')).toContain('gone: symbolic link');
     expect(readBundleDir(bundle).has('skills/omc--skills--review.md')).toBe(true);
+  });
+
+  it('keeps the CRLF line endings of a skill and a note as they are in their source, through export, lint and import', async () => {
+    writeText(join(src, '.omc', 'skills', 'crlf', 'SKILL.md'), '# crlf\r\n\r\nStep one.\r\n');
+    await writeProjectMemory(src, [note('Run npm test\r\nbefore a commit')]);
+    const bundle = join(target, 'B');
+    expect(await memoryExportCommand({ project: src, out: bundle })).toBe(0);
+    expect(readBundleDir(bundle).get('skills/omc--skills--crlf--SKILL.md')?.endsWith('\n---\n# crlf\r\n\r\nStep one.\r\n')).toBe(true);
+    expect([...readBundleDir(bundle).values()].some((text) => text.endsWith('\n---\nRun npm test\r\nbefore a commit'))).toBe(true);
+
+    expect(await memoryLintCommand(bundle, { strict: true })).toBe(0);
+    expect(await memoryImportCommand(bundle, { project: src })).toBe(0);
+    expect(readFileSync(join(src, '.omc', 'skills', 'crlf', 'SKILL.md'), 'utf8')).toBe('# crlf\r\n\r\nStep one.\r\n');
+    expect((await loadProjectMemory(src))?.customNotes.map((entry) => entry.content)).toEqual(['Run npm test\r\nbefore a commit']);
+  });
+
+  it('reads a bundle checked out with CRLF line endings as the LF text it was written as: lint is clean and an import writes LF', async () => {
+    await fixtureProject(src);
+    const bundle = join(target, 'B');
+    expect(await memoryExportCommand({ project: src, out: bundle })).toBe(0);
+    for (const [path, text] of readBundleDir(bundle)) writeFileSync(join(bundle, ...path.split('/')), text.replace(/\n/g, '\r\n'));
+    expect(await memoryLintCommand(bundle, { strict: true })).toBe(0);
+
+    const dest = tempDir('omc-bundle-autocrlf-dest-');
+    expect(await memoryImportCommand(bundle, { project: dest })).toBe(0);
+    expect(readFileSync(join(dest, '.omc', 'skills', 'review.md'), 'utf8')).toBe('# review\n\nCheck the diff first.\n');
+  });
+
+  it.skipIf(process.platform === 'win32')('carries a skill whose link chain ends in a missing folder, and drops one whose chain ends in a file gone from an existing folder', async () => {
+    writeText(join(src, '.agents', 'skills', 'lint.md'), '# lint\n');
+    const bundle = join(target, 'B');
+    expect(await memoryExportCommand({ project: src, out: bundle })).toBe(0);
+
+    // lint.md links to dotfiles/lint.md, which links to a file in a folder that is gone.
+    const gone = join(tempDir('omc-bundle-chain-gone-'), 'missing');
+    const dotfiles = tempDir('omc-bundle-chain-dotfiles-');
+    symlinkSync(join(gone, 'lint.md'), join(dotfiles, 'lint.md'));
+    rmSync(join(src, '.agents', 'skills', 'lint.md'));
+    symlinkSync(join(dotfiles, 'lint.md'), join(src, '.agents', 'skills', 'lint.md'));
+    expect(await memoryExportCommand({ project: src, out: bundle })).toBe(0);
+    expect(readBundleDir(bundle).has('skills/agents--skills--lint.md')).toBe(true);
+
+    // The chain now ends in an existing folder that no longer holds the file: the skill leaves the bundle.
+    rmSync(join(dotfiles, 'lint.md'));
+    symlinkSync(join(tempDir('omc-bundle-chain-real-'), 'lint.md'), join(dotfiles, 'lint.md'));
+    expect(await memoryExportCommand({ project: src, out: bundle })).toBe(0);
+    expect(readBundleDir(bundle).has('skills/agents--skills--lint.md')).toBe(false);
+  });
+
+  it.skipIf(process.platform === 'win32')('prints the unreadable entry of a folder that is not a bundle before the export is refused', async () => {
+    const bundle = join(target, 'B');
+    mkdirSync(bundle, { recursive: true });
+    symlinkSync(join(target, 'missing'), join(bundle, 'index.md'));
+    expect(await memoryExportCommand({ project: src, out: bundle })).toBe(1);
+    const lines = errored.join('\n');
+    expect(lines).toContain('skipped: index.md: unreadable in the earlier bundle, skipped and not carried');
+    expect(lines.indexOf('skipped: index.md')).toBeLessThan(lines.indexOf('holds files that are not a memory bundle'));
   });
 
   it('reads the skills of the project root when OMC_STATE_DIR moves the state', async () => {

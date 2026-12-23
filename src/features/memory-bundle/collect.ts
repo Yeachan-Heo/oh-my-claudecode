@@ -6,7 +6,7 @@
  * from its masked text, so the same element has the same id on every device and in every import.
  */
 import { createHash } from 'node:crypto';
-import { existsSync, lstatSync, readdirSync, readFileSync, readlinkSync, realpathSync, statSync } from 'node:fs';
+import { existsSync, lstatSync, readdirSync, readFileSync, readlinkSync, statSync } from 'node:fs';
 import { dirname, join, relative, resolve, sep } from 'node:path';
 import { directiveId } from '../../hooks/project-memory/directive-lifecycle.js';
 import { loadProjectMemory } from '../../hooks/project-memory/storage.js';
@@ -367,20 +367,27 @@ function isGone(path: string): boolean {
   }
 }
 
+/** The most links followed on the way to a skill file before the chain counts as a loop. */
+const LINK_HOPS_LIMIT = 40;
+
 /**
  * Whether a link on the way to a skill file is broken, so the skills behind it stay in the bundle. A folder link is broken when its target is
- * gone. A link to the skill file itself is broken when the folder of its target is gone or when it loops; a file gone from an existing folder
- * is not a broken link, so its skill leaves the bundle.
+ * gone. A link to the skill file itself is followed, link by link, to the first target that is not a link: it is broken when the folder of that
+ * target is gone, or when the chain loops. A file gone from an existing folder is not a broken link, so its skill leaves the bundle.
  */
 function isBrokenLink(link: string, file: string): boolean {
   if (link !== file) return !existsSync(link);
-  try {
-    realpathSync(link);
-    return false;
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') return true;
-    return !existsSync(dirname(resolve(dirname(link), readlinkSync(link))));
+  let current = link;
+  for (let hop = 0; hop < LINK_HOPS_LIMIT; hop++) {
+    try {
+      if (!lstatSync(current).isSymbolicLink()) return false;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') return true;
+      return !existsSync(dirname(current));
+    }
+    current = resolve(dirname(current), readlinkSync(current));
   }
+  return true;
 }
 
 /** Whether a symbolic link stands in a skill folder now: a skill folder itself, or a link at any depth the learner searches. */
