@@ -32,7 +32,7 @@ function timeFor(budget) {
 }
 
 /** Toplevel of the repository of a directory, or null outside git. */
-function repoRoot(cwd, budget) {
+export function repoRoot(cwd, budget) {
   try {
     return git(cwd, ['rev-parse', '--show-toplevel'], undefined, timeFor(budget)).trim() || null;
   } catch {
