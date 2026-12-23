@@ -440,6 +440,10 @@ export async function listPlanInventory(directory, options = {}) {
     expect(body).toContain('node "$H/scripts/report.mjs" status');
     expect(body).toContain('node "$H/scripts/report.mjs" periodic');
     expect(body).toContain('"${CLAUDE_PLUGIN_ROOT}/skills/manager"');
+    // The compacted body is read as text, so the note that tells the model where the report script is must come before its first command.
+    const note = body.indexOf('that directory also holds `scripts/`');
+    expect(note).toBeGreaterThan(-1);
+    expect(note).toBeLessThan(body.indexOf('```'));
   });
 
   it('reads the ledgers of the state root that OMC_STATE_DIR moves out of the repository', async () => {

@@ -24,6 +24,8 @@ Read `references/reporting.md` before writing any report, and `references/follow
 
 Parse the argument first: `status`, `report [--since <date>]`, or `route <correction>`. No argument means `status`.
 
+When this file was read as text (a compacted plugin install reads `skill-bodies/manager/SKILL.md`), `${CLAUDE_SKILL_DIR}` and `${CLAUDE_PLUGIN_ROOT}` are not substituted. Replace `${CLAUDE_SKILL_DIR}` in every command below with the directory that holds this `SKILL.md`; in `skill-bodies/manager/` that directory also holds `scripts/`.
+
 ### status
 
 Portfolio of the given repositories for the default window: the previous local midnight to now.

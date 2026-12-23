@@ -177,6 +177,8 @@ echo -e "${BLUE}Removing state and config files...${NC}"
 rm -f "$CLAUDE_CONFIG_DIR/.omc-version.json"
 rm -f "$CLAUDE_CONFIG_DIR/.omc-silent-update.json"
 rm -f "$CLAUDE_CONFIG_DIR/.omc-update.log"
+# Must match STANDALONE_PACKAGE_ROOT_FILE in src/installer/index.ts: the package root record beside the copied skill helpers.
+rm -f "$CLAUDE_CONFIG_DIR/scripts/lib/omc-package-root.json"
 
 # HUD entrypoints the user owns, as a regex alternation for the settings filter ("(?!)" matches none).
 user_hud_names='(?!)'

@@ -2365,7 +2365,11 @@ function ensureStandaloneSkillScriptHelpers(): void {
     }
     copyFileSync(sourcePath, targetPath);
   }
-  writeFileSync(join(targetDir, STANDALONE_PACKAGE_ROOT_FILE), `${JSON.stringify({ packageRoot: getPackageDir() }, null, 2)}\n`);
+  const packageRootRecord = join(targetDir, STANDALONE_PACKAGE_ROOT_FILE);
+  if (lstatSync(packageRootRecord, { throwIfNoEntry: false })?.isSymbolicLink()) {
+    unlinkSync(packageRootRecord);
+  }
+  writeFileSync(packageRootRecord, `${JSON.stringify({ packageRoot: getPackageDir() }, null, 2)}\n`);
 }
 
 function syncBundledSkillDefinitions(log: (msg: string) => void, options?: { safeStandaloneNames?: boolean }): string[] {
