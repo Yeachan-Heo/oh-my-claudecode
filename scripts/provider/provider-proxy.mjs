@@ -1709,7 +1709,7 @@ function startServer(opts, auth, clientToken, onReady) {
       // The aggregator request of a preset is translated like any other request, so the route is read from the body that goes on.
       // A mixture-of-agents request is rewritten first (the aggregator model plus the advice), then the router goes: the model it names
       // decides the account route and the wire translation below.
-      let source = upstreamBody;
+      let clientBody = upstreamBody;
       let virtualModel = null;
       if (router) {
         let routed = null;
@@ -1724,7 +1724,7 @@ function startServer(opts, auth, clientToken, onReady) {
           return;
         }
         if (routed) {
-          source = routed.body;
+          clientBody = routed.body;
           virtualModel = routed.from;
           counters.routes++;
         }
@@ -1753,7 +1753,7 @@ function startServer(opts, auth, clientToken, onReady) {
       if (abort.signal.aborted) return;
       let route = null;
       try {
-        route = wireRoute(models, req.method, pathOnly, source, toolIdsFor(req.headers));
+        route = wireRoute(models, req.method, pathOnly, clientBody, toolIdsFor(req.headers));
       } catch (error) {
         if (!(error instanceof wire.WireError)) throw error;
         status = error.status;
