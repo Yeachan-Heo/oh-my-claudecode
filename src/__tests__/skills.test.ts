@@ -226,7 +226,6 @@ describe('Builtin Skills', () => {
         'models',
         'moonshot',
         'native-first',
-        'moonshot',
         'omc-doctor',
         'omc-plan',
         'omc-reference',
