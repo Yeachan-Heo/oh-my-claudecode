@@ -325,11 +325,14 @@ function isDirectoryPath(path) {
 
 /** True when the rules refuse a write to `rel` (relative to `root`): a source file (isGuardedSource), or a write of an ast-grep or LSP
  * tool to a directory or a pattern (the built-in writers and the patch group name files). A pattern (`src/**`, `src/*.Core`) and a path without an extension are refused; a path with an extension is refused only when
- * it is a directory on disk (`src/MyApp.Core`), checked with statSync. Test files and test directories are not guarded. */
+ * it is a directory on disk (`src/MyApp.Core`), checked with statSync. Test files, test directories and the directories that an ignore or
+ * testPaths glob names are not guarded. */
 export function isGuardedWrite(toolName, rel, root, rules = DEFAULT_TDD_RULES) {
   if (isGuardedSource(rel, rules)) return true;
   if (TDD_WRITE_TOOLS.has(toolName) || TDD_PATCH_WRITE_TOOLS.has(bareToolName(toolName))) return false;
-  if (rel.split('/').includes('.omc') || isTestPath(rel, rules)) return false;
+  // A directory named by a glob (gen/**, tests/**) is matched with its trailing slash, as the glob names the files under it.
+  const dir = `${rel}/`;
+  if (rel.split('/').includes('.omc') || isTestPath(rel, rules) || isTestPath(dir, rules) || compiledRules(rules).ignoreRes.some((re) => re.test(dir))) return false;
   const name = basename(rel);
   if (name.includes('*') || extname(name) === '') return true;
   return isDirectoryPath(join(root, rel));
