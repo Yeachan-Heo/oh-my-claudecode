@@ -48,6 +48,82 @@ describe('GIF decoder', () => {
     expect(Array.from(decoded.frames[1].image.data)).toEqual(Array.from(blue));
   });
 
+  // LZW-packs palette indices with its own encoder. The code width grows by one bit once the table holds 2^width
+  // entries, as the decoder reads it; the first code after the clear code adds no entry.
+  function lzwPack(indices: number[], minCodeSize: number): Buffer {
+    const clear = 1 << minCodeSize;
+    const end = clear + 1;
+    const table = new Map<number, number>();
+    const out: number[] = [];
+    let width = minCodeSize + 1;
+    let next = end + 1;
+    let bits = 0;
+    let bitCount = 0;
+    const put = (code: number): void => {
+      bits |= code << bitCount;
+      bitCount += width;
+      while (bitCount >= 8) {
+        out.push(bits & 0xff);
+        bits >>>= 8;
+        bitCount -= 8;
+      }
+    };
+    put(clear);
+    let prefix = -1;
+    for (const index of indices) {
+      if (prefix < 0) {
+        prefix = index;
+        continue;
+      }
+      const key = prefix * 256 + index;
+      const known = table.get(key);
+      if (known !== undefined) {
+        prefix = known;
+        continue;
+      }
+      put(prefix);
+      table.set(key, next++);
+      if (next - 1 === 1 << width && width < 12) width++;
+      prefix = index;
+    }
+    put(prefix);
+    // The decoder adds the entry for the last code too, and may widen the codes before the end code.
+    if (next === 1 << width && width < 12) width++;
+    put(end);
+    if (bitCount > 0) out.push(bits & 0xff);
+    return Buffer.from(out);
+  }
+
+  function gifOf(width: number, height: number, indices: number[]): Buffer {
+    const palette = Buffer.alloc(256 * 3);
+    for (let k = 0; k < 256; k++) palette.set([k, 255 - k, k ^ 0x5a], k * 3);
+    const data = lzwPack(indices, 8);
+    const blocks: number[] = [];
+    for (let at = 0; at < data.length; at += 255) {
+      const part = data.subarray(at, at + 255);
+      blocks.push(part.length, ...part);
+    }
+    return Buffer.concat([
+      Buffer.from('GIF89a', 'ascii'),
+      Buffer.from([width & 0xff, width >> 8, height & 0xff, height >> 8, 0xf7, 0, 0]),
+      palette,
+      Buffer.from([0x2c, 0, 0, 0, 0, width & 0xff, width >> 8, height & 0xff, height >> 8, 0, 8]),
+      Buffer.from(blocks),
+      Buffer.from([0, 0x3b]),
+    ]);
+  }
+
+  it('decodes LZW data whose code width grows from 9 to 11 bits, pixel for pixel', () => {
+    let seed = 12345;
+    const indices = Array.from({ length: 2000 }, () => {
+      seed = (Math.imul(seed, 1103515245) + 12345) >>> 0;
+      return (seed >>> 16) & 0xff;
+    });
+    const decoded = decodeGif(gifOf(1000, 2, indices));
+    expect(decoded.frames).toHaveLength(1);
+    expect(Array.from(decoded.frames[0].image.data)).toEqual(indices.flatMap((k) => [k, 255 - k, k ^ 0x5a, 255]));
+  });
+
   it('refuses bytes that are not a GIF', () => {
     expect(() => decodeGif(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]))).toThrow('Not a GIF file.');
   });
