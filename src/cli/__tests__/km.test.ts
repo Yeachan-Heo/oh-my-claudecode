@@ -2,11 +2,28 @@ import { execFileSync } from 'node:child_process';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { getOmcRoot } from '../../lib/worktree-paths.js';
+import { resolveOmcCliPrefix } from '../../utils/omc-cli-rendering.js';
 import { kmCommand } from '../commands/km.js';
 
+const REPO_ROOT = join(dirname(fileURLToPath(import.meta.url)), '..', '..', '..');
+
 describe('omc km', () => {
+  it('documents the plugin-bundled CLI fallback in the km skill for a plugin-only install', () => {
+    const pluginRoot = mkdtempSync(join(tmpdir(), 'km-plugin-only-'));
+    try {
+      const prefix = resolveOmcCliPrefix({ omcAvailable: false, env: { CLAUDE_PLUGIN_ROOT: pluginRoot } as NodeJS.ProcessEnv });
+      expect(prefix).toBe('node "$CLAUDE_PLUGIN_ROOT"/bridge/cli.cjs');
+      const skill = readFileSync(join(REPO_ROOT, 'skills', 'km', 'SKILL.md'), 'utf8');
+      expect(skill).toContain('`omc km $ARGUMENTS`');
+      expect(skill).toContain(`\`${prefix} km\``);
+    } finally {
+      rmSync(pluginRoot, { recursive: true, force: true });
+    }
+  });
+
   let dir: string;
   let stateDir: string;
   let printed: string[];

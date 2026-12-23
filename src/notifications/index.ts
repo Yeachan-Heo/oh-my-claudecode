@@ -134,6 +134,14 @@ import { redactReplyTokens } from "./redact.js";
 import { basename, join } from "path";
 import { getOmcRoot } from "../lib/worktree-paths.js";
 
+// Cuts text to at most length UTF-16 units. A cut between the two halves of a surrogate pair would leave a lone
+// surrogate, so the cut moves one unit back in that case.
+function cutReply(text: string, length: number): string {
+  if (text.length <= length) return text;
+  const last = text.charCodeAt(length - 1);
+  return last >= 0xd800 && last <= 0xdbff ? text.slice(0, length - 1) : text.slice(0, length);
+}
+
 /**
  * High-level notification function.
  *
@@ -191,7 +199,7 @@ export async function notify(
     // rules must always apply to text that leaves the machine.
     const lastAssistantMessage =
       process.env.OMC_NOTIFY_LAST_REPLY === "1" && shouldIncludeTmuxTail(verbosity) && data.lastAssistantMessage
-        ? redactReplyTokens(data.lastAssistantMessage.trim()).slice(0, 1500) || undefined
+        ? cutReply(redactReplyTokens(data.lastAssistantMessage.trim()), 1500) || undefined
         : undefined;
 
     // Build the full payload

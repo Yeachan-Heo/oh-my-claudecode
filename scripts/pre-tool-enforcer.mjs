@@ -15,6 +15,7 @@ import { execFileSync } from 'child_process';
 import { fileURLToPath, pathToFileURL } from 'url';
 import { getClaudeConfigDir } from './lib/config-dir.mjs';
 import { walkKernelPath, WRITE_PATH_FIELDS as PLAN_WRITE_PATH_FIELDS, WRITE_TOOLS as PLAN_WRITE_TOOLS } from './lib/kernel-path.mjs';
+import { PATCH_UNDO_TOOL, PATCH_WRITE_TOOL, patchTargetsOf, patchWriterRoot } from './lib/patch-targets.mjs';
 import { carefulLabel, freezeVerdict, guardOmcRoot, readGuardState } from './lib/session-guard.mjs';
 import { renewCacheOccupancy } from './lib/cache-occupancy.mjs';
 import { planDirectories } from './lib/plan-reminder.mjs';
@@ -47,7 +48,7 @@ import { bashInterceptRules, denyBashCommand, interceptCoveredCommands, rewriteB
 import { openContentRules, preToolContentDecision } from './lib/content-rules.mjs';
 import { generatedFileMarker } from './lib/generated-file-guard.mjs';
 import { isAskContractOn, readDeepInterviewState, validateAsk } from './lib/ask-contract.mjs';
-import { isGuardedSource, isTddSkill, readTddState, recordTddFields, relativeWritePath, TDD_STATE_FILE, TDD_STATE_NAME, TDD_WRITE_TOOLS, tddGuardMode, tddModelOn, tddStateOn, tddWriteRefusal } from './lib/tdd-guard.mjs';
+import { isGuardedWrite, isTddSkill, isTddWriteCall, readTddState, recordTddFields, tddProjectRoot, tddWriteTargets, TDD_STATE_FILE, TDD_STATE_NAME, tddGuardMode, tddModelOn, tddStateOn, tddWriteRefusal } from './lib/tdd-guard.mjs';
 import { hasPlanId, ultragoalPlanDir, ultragoalPlanTerminal } from './lib/ultragoal-plan.mjs';
 import { evaluateEffectGuard } from './lib/effect-guard.mjs';
 import { skillCuratorLockDeny } from './lib/skill-curator-lock.mjs';
@@ -2639,11 +2640,12 @@ const SKILL_PROTECTION_MAP = {
   'deep-interview': 'heavy',
   review: 'medium', 'external-context': 'medium',
   'ai-slop-cleaner': 'medium',
-  sciomc: 'medium', learner: 'medium', 'omc-setup': 'medium',
+  // The retired-name stubs (sciomc, learner, mcp-setup, writer-memory, ...) are absent on purpose: they keep no state.
+  'omc-setup': 'medium',
   setup: 'medium',        // alias for omc-setup
-  'mcp-setup': 'medium', 'project-session-manager': 'medium',
+  'project-session-manager': 'medium',
   psm: 'medium',          // alias for project-session-manager
-  'writer-memory': 'medium', 'ralph-init': 'medium',
+  'ralph-init': 'medium',
   release: 'medium',
 
   // === Heavy protection (long-running, 10 reinforcements) ===
@@ -3207,14 +3209,6 @@ const wholeTexts = [];
 // (fail-open). With the guard on, each call of a guarded tool adds one row to
 // plan-write-guard.jsonl in OMC_JEV_LOG_DIR or <state dir>/jev, with decision allow or deny; a call without agent_type or
 // with another agent_type adds one row with decision allow and a reason.
-// The patch and text tools of the opt-in tool groups (MCP names). apply_patch names its files in the patch text;
-// apply_patch_undo names only a record id, so the planner guard refuses it rather than trying to read its targets.
-const PATCH_WRITE_TOOL = /(^|__)(apply_patch|apply_patch_undo|text_edit)$/;
-const PATCH_UNDO_TOOL = /(^|__)apply_patch_undo$/;
-// The headers the patch parser reads (src/tools/patch/parser.ts): a line that starts with one of these names, and the path follows
-// the first colon. Lines are split on LF after CRLF becomes LF, as the parser splits them; a lone CR, U+2028 or U+2029 is part of
-// the path, as it is for the parser, so the guard and the writer resolve the same text.
-const PATCH_HEADERS = ['*** Add File:', '*** Update File:', '*** Delete File:', '*** Move to:'];
 
 /** Every write tool the guards below check: the built-in writers, and the patch and text tools of the opt-in groups. */
 function isWriteTool(toolName) {
@@ -3298,28 +3292,12 @@ function appendPlanWriteGuardRow(data, toolName, stateDir, row) {
 // so no file-writing tool may write it, for any agent. Each denial is one row in review-records-guard.jsonl.
 const REVIEW_RECORDS_FILE = 'review-records.jsonl';
 
-// Built-in writers resolve relative paths against the hook cwd. The patch and text tools resolve them against the writer's
-// project root (the Git top-level), which can differ when Claude runs from a subdirectory.
-const writeGuardProjectRoots = new Map();
+// Built-in writers resolve relative paths against the call's cwd. The patch and text tools resolve them against the writer's
+// project root (patchWriterRoot), the same root the TDD guard and the freeze use. The two can differ when Claude runs from a
+// subdirectory or a directory without Git.
 function writeGuardCwd(toolName, data, directory) {
   const cwd = typeof data?.cwd === 'string' && data.cwd !== '' ? data.cwd : directory;
-  if (!PATCH_WRITE_TOOL.test(toolName)) return cwd;
-  if (writeGuardProjectRoots.has(cwd)) return writeGuardProjectRoots.get(cwd);
-  let root = cwd;
-  try {
-    const top = execFileSync('git', ['rev-parse', '--show-toplevel'], {
-      cwd,
-      encoding: 'utf-8',
-      stdio: ['pipe', 'pipe', 'pipe'],
-      timeout: BOUNDED_GIT_TIMEOUT_MS,
-      windowsHide: true,
-    }).trim();
-    if (top !== '') root = top;
-  } catch {
-    // Not a Git checkout: resolve as the hook cwd does, as the writer falls back to its working directory.
-  }
-  writeGuardProjectRoots.set(cwd, root);
-  return root;
+  return PATCH_WRITE_TOOL.test(toolName) ? patchWriterRoot(cwd) : cwd;
 }
 
 // The records count for the gate under each switch that reads them: the strict gate, the boundary review, or a reviewer list.
@@ -3388,13 +3366,9 @@ function patchInputs(data) {
     .map((input) => input.input);
 }
 
-// Every file a patch names in its Add, Update, Delete and Move to headers, read as the parser reads them (trimmed).
+// Every file a patch names in its Add, Update, Delete and Move to headers, from both input fields (patchTargetsOf).
 function patchWriteTargets(data) {
-  return patchInputs(data)
-    .flatMap((text) => text.replace(/\r\n/g, '\n').split('\n'))
-    .filter((line) => PATCH_HEADERS.some((header) => line.startsWith(header)))
-    .map((line) => line.slice(line.indexOf(':') + 1).trim())
-    .filter((path) => path !== '');
+  return [data.tool_input, data.toolInput].flatMap(patchTargetsOf);
 }
 
 // Every path a write tool call names: its path fields (planWriteTargets) and the files of its patch text (patchWriteTargets).
@@ -3417,16 +3391,16 @@ async function evaluateTddGuard(toolName, data, directory) {
       if (isTddSkill(toolInput.skill || toolInput.skill_name || toolInput.skillName || toolInput.command)) recordTddFields(writePath, ['skillAt']);
       return null;
     }
-    if (!TDD_WRITE_TOOLS.has(toolName)) return null;
+    if (!isTddWriteCall(toolName, data.tool_input ?? data.toolInput)) return null;
     const cwd = typeof data.cwd === 'string' && data.cwd !== '' ? data.cwd : directory;
-    const rel = relativeWritePath(data, cwd);
-    if (rel === null || !isGuardedSource(rel)) return null;
+    const sources = tddWriteTargets(toolName, data, cwd).filter((rel) => isGuardedWrite(toolName, rel, tddProjectRoot(cwd)));
+    if (sources.length === 0) return null;
     const state = readTddState(readPath);
     let refusal = mode === null ? null : tddWriteRefusal(mode, state);
     if (refusal === null && model) {
-      // The model check (OMC_TDD_GUARD_MODEL=1) is loaded only while it is on.
+      // The model check (OMC_TDD_GUARD_MODEL=1) is loaded only while it is on. It judges every source file of the call.
       const { modelTddRefusal } = await import('./lib/tdd-model-guard.mjs');
-      refusal = await modelTddRefusal({ rel, data, state });
+      refusal = await modelTddRefusal({ rels: sources, data, state });
     }
     if (refusal === null) return null;
     return {
@@ -3766,7 +3740,7 @@ async function main() {
     // down, after the guards that may refuse the call, so their deny always wins over the ask. Without a state nothing here applies.
     const sessionGuard = process.env.OMC_SESSION_GUARD === '1' && sessionId ? await readGuardState(guardOmcRoot(), sessionId) : null;
     if (sessionGuard) {
-      const cwd = typeof data.cwd === 'string' && data.cwd !== '' ? data.cwd : directory;
+      const cwd = writeGuardCwd(toolName, data, directory);
       const frozen = freezeVerdict(toolName, data.toolInput || data.tool_input, cwd, sessionGuard);
       if (frozen) {
         const reason = `[GUARD] Writes are frozen to "${frozen.frozen}", so "${frozen.path.slice(0, 300)}" is refused. Run the guard skill with unfreeze to lift the freeze.`;

@@ -67,6 +67,7 @@ const STANDALONE_HOOK_LIB_FILES = [
   'effect-accept.mjs',
   'effect-guard.mjs',
   'model-routing-override-message.mjs',
+  'patch-targets.mjs',
   'precompact-publisher.mjs',
   'precompact-restore.mjs',
   'session-guard.mjs',
