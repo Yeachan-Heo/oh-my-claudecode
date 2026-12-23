@@ -2137,4 +2137,41 @@ describe("subagent-tracker", () => {
       15_000,
     );
   });
+
+  it('anchors native start and stop tracking state at the git root when cwd is a subdirectory', () => {
+    const repo = mkdtempSync(join(testDir, 'repo-'));
+    execFileSync('git', ['init', '--quiet'], { cwd: repo, stdio: 'pipe' });
+    const subdir = join(repo, 'docs');
+    mkdirSync(subdir);
+    const sessionId = 'sess-subdir-anchor';
+    processSubagentStart({
+      session_id: sessionId,
+      transcript_path: join(subdir, 'transcript.jsonl'),
+      cwd: subdir,
+      permission_mode: 'default',
+      hook_event_name: 'SubagentStart',
+      agent_id: 'ag-subdir',
+      agent_type: 'general-purpose',
+      prompt: 'work in docs',
+    });
+    flushPendingWrites();
+
+    expect(readTrackingState(repo, sessionId).agents.some((a) => a.agent_id === 'ag-subdir')).toBe(true);
+    expect(existsSync(join(repo, '.omc', 'state', 'sessions', sessionId, 'subagent-tracking-state.json'))).toBe(true);
+    expect(existsSync(join(subdir, '.omc', 'state', 'sessions', sessionId, 'subagent-tracking-state.json'))).toBe(false);
+    expect(readReplayEvents(subdir, sessionId).some((event) => event.event === 'agent_start')).toBe(true);
+
+    const stopOutput = processSubagentStop({
+      session_id: sessionId,
+      transcript_path: join(subdir, 'transcript.jsonl'),
+      cwd: subdir,
+      permission_mode: 'default',
+      hook_event_name: 'SubagentStop',
+      agent_id: 'ag-subdir',
+      agent_type: 'general-purpose',
+    });
+    expect(stopOutput.continue).toBe(true);
+    expect(readTrackingState(repo, sessionId).agents.find((a) => a.agent_id === 'ag-subdir')?.status).not.toBe('running');
+    expect(readReplayEvents(subdir, sessionId).some((event) => event.event === 'agent_stop')).toBe(true);
+  });
 });

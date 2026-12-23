@@ -228,6 +228,8 @@ export interface PluginConfig {
     maxFiles?: number;
     /** Maximum directory depth to scan. Default: 4 */
     maxDepth?: number;
+    /** Leave symbolic links out of the map instead of following them. Default: false */
+    skipSymlinks?: boolean;
   };
 
   // Guards configuration (factcheck + sentinel) (issue #1155)
@@ -586,13 +588,6 @@ export interface TeamConfigBlock {
   };
 }
 
-/** CLI home of a role's worker: the variable and the directory of the account that the role uses. */
-export interface CliHome {
-  account: string;
-  variable: string;
-  dir: string;
-}
-
 /**
  * Named model profile (`modelProfiles.<name>`). Its agent, tier and team
  * routing values are layered over the base config when the profile is active.
@@ -603,6 +598,13 @@ export interface ModelProfileConfig {
   routing?: { tierModels?: NonNullable<PluginConfig['routing']>['tierModels'] };
   agents?: PluginConfig['agents'];
   team?: { roleRouting?: TeamConfigBlock['roleRouting'] };
+}
+
+/** CLI home of a role's worker: the variable and the directory of the account that the role uses. */
+export interface CliHome {
+  account: string;
+  variable: string;
+  dir: string;
 }
 
 /** Concrete resolved per-role assignment stored in `TeamConfig.resolved_routing`. */

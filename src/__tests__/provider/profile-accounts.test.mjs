@@ -80,6 +80,7 @@ describe.skipIf(process.platform === 'win32')('provider profile accounts', () =>
     writeFileSync(file, `${JSON.stringify(doc, null, 2)}\n`, { mode: 0o600 });
     const result = codeOf(() => profile.loadProfile(env));
     expect(result).toMatchObject({ code: 'bad_field', exit: 2 });
+    expect(result.message).toContain('oauth-token');
     expect(result.message).toContain('spare');
     doc.profiles.acme.accountPool = { enabled: true, transport: 'gateway' };
     writeFileSync(file, `${JSON.stringify(doc, null, 2)}\n`, { mode: 0o600 });

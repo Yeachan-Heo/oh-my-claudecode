@@ -140,11 +140,11 @@ describe('send_prompt', () => {
     expect(result).toMatchObject({ ok: false, error: { code: 'session_id_pending' } });
   });
 
-  it('a done session gets the resume with the full id and the same settings file, and returns the turn id', async () => {
+  it('a done session gets the resume with the full id and the same settings file, and returns the log end before the send as after_seq', async () => {
     registerDirect(KEY, '7c5dcf5d', true);
     appendCoordinatorEvent(KEY, { type: 'session_registered', session_id: SESSION_ID });
     const result = await callCoordinatorTool('send_prompt', { session: KEY, prompt: 'next step' }, CALL);
-    expect(result).toMatchObject({ ok: true, data: { turn_id: 1, forked: false, id: '7c5dcf5d' } });
+    expect(result).toMatchObject({ ok: true, data: { after_seq: 1, forked: false, id: '7c5dcf5d' } });
     const [resume] = calls().filter((argv) => argv.includes('--resume'));
     expect(resume).toEqual(['--bg', '--resume', SESSION_ID, '--settings', join(root, `${KEY}.json`), 'next step']);
   });
@@ -229,6 +229,7 @@ describe('register_session', () => {
   });
 
   it('with coordinator.enabled a host session is added with its session id as key and no gates', async () => {
+    setHost([{ id: '7c5dcf5d', sessionId: SESSION_ID, name: 'alpha', state: 'done', status: 'idle', cwd: root }]);
     writeFileSync(join(claudeConfig, '.omc-config.json'), JSON.stringify({ coordinator: { enabled: true } }));
     const result = await callCoordinatorTool('register_session', { session_id: SESSION_ID }, CALL);
     expect(result).toMatchObject({ ok: true, data: { key: SESSION_ID, registered: true } });

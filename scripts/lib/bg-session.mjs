@@ -9,8 +9,8 @@ import { randomUUID } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
 import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
-import { jevSessionStrict } from '../jev-resolve.mjs';
 import { readRegularFile } from './regular-file.mjs';
+import { jevSessionStrict } from './jev-session-strict.mjs';
 
 // Default start directory: --cwd, then CLAUDE_PROJECT_DIR, then the working directory of the process CLAUDE_PID (Linux: /proc/<pid>/cwd; other systems skip it), then process.cwd().
 // Claude Code does not export CLAUDE_PROJECT_DIR to the Bash tool, but exports CLAUDE_PID: the launcher called from a session inherits that session's project, not whatever `cd` the caller made.
@@ -118,10 +118,10 @@ export function settingsPathFor({ dir, name }) {
 // Writes the settings file of a background session: the `env` block (the role variables, the advisor switch, and extraEnv),
 // plus the hooks and the permissions the caller gives. The file is created with mode 0600 and never overwrites another session's file.
 // JSON.stringify leaves out undefined keys, so a caller without a name gets no OMC_SESSION_NAME.
-export function writeSettings(path, { name, role, coordinator, noAdvisor, extraEnv = {}, hooks, permissions }) {
+export function writeSettings(path, { name, role, coordinator, noAdvisor, extraEnv = {}, hooks, model, permissions }) {
   mkdirSync(join(path, '..'), { recursive: true, mode: 0o700 });
   const sessionEnv = { OMC_SESSION_ROLE: role, OMC_SESSION_NAME: name, ...(coordinator ? { OMC_SESSION_COORDINATOR: coordinator } : {}), ...(noAdvisor ? { CLAUDE_CODE_DISABLE_ADVISOR_TOOL: '1' } : {}), ...extraEnv };
-  const body = { env: sessionEnv, ...(hooks ? { hooks } : {}), ...(permissions ? { permissions } : {}) };
+  const body = { env: sessionEnv, ...(model ? { model } : {}), ...(hooks ? { hooks } : {}), ...(permissions ? { permissions } : {}) };
   writeFileSync(path, JSON.stringify(body, null, 2) + '\n', { encoding: 'utf8', mode: 0o600, flag: 'wx' });
   return path;
 }

@@ -106,9 +106,18 @@ function failureRow(data, env, session, now) {
 
 // The command that resumes a session on an account: the launcher with the profile, the account and the session. It carries no secret.
 const quote = (text) => `'${String(text).replace(/'/g, "'\\''")}'`;
-function resumeCommandOf(profile, account, session) {
+// The variables the start of the session set for itself (the profiles file and the state directory) travel with the command: a shell that runs it
+// later finds the same profile and the same pool state. Windows gets PowerShell syntax; the other shells get the POSIX form.
+const quotePowerShell = (text) => `'${String(text).replace(/'/g, "''")}'`;
+function resumeCommandOf(profile, account, session, env) {
   const launcher = join(HERE, 'provider', 'provider-accounts-launch.cjs');
-  return [`OMC_PROVIDER_PROFILE=${quote(profile)}`, quote(process.execPath), quote(launcher), '--resume-on', account, '--session', session].join(' ');
+  const variables = [['OMC_PROVIDER_PROFILE', profile], ['OMC_PROVIDER_PROFILES_FILE', nonEmpty(env.OMC_PROVIDER_PROFILES_FILE)], ['OMC_PROVIDER_STATE_DIR', nonEmpty(env.OMC_PROVIDER_STATE_DIR)]].filter(([, value]) => value !== null);
+  const launch = [process.execPath, launcher].map((path) => (process.platform === 'win32' ? quotePowerShell(path) : quote(path)));
+  const tail = ['--resume-on', account, '--session', session];
+  if (process.platform === 'win32') {
+    return [...variables.map(([name, value]) => `$env:${name} = ${quotePowerShell(value)}`), ['&', ...launch, ...tail].join(' ')].join('; ');
+  }
+  return [...variables.map(([name, value]) => `${name}=${quote(value)}`), ...launch, ...tail].join(' ');
 }
 
 // Removes the notice files older than NOTICE_MAX_AGE_MS, except the one of `keep` (the notice just written).
@@ -143,7 +152,7 @@ function writeNotice(accounts, accountsDir, env, session, now) {
     error: 'rate_limit',
     account,
     next,
-    command: next === null ? null : resumeCommandOf(profileName, next, session),
+    command: next === null ? null : resumeCommandOf(profileName, next, session, env),
   };
   const dir = join(accountsDir, 'notices');
   mkdirSync(dir, { recursive: true, mode: 0o700 });
@@ -155,14 +164,14 @@ function writeNotice(accounts, accountsDir, env, session, now) {
   return row;
 }
 
-// Benches the account of a rate limit notice for NOTICE_BENCH_MS, unless it is benched already (a longer bench of the account stays). Takes the
+// Benches the account of a rate limit notice for NOTICE_BENCH_MS, unless a whole-account bench of the account already lasts NOTICE_BENCH_MS or more (a longer bench stays). Takes the
 // pool lock, so it runs after the terminal sequence is printed.
 function benchLimited(accounts, env, notice, session, now) {
   const profileName = nonEmpty(env.OMC_ACCOUNTS_PROFILE);
   if (!profileName || notice.account === null) return;
   const { profile } = loadProfile(env, { name: profileName });
   const found = accounts.status(profile, env, { now }).accounts.find((item) => item.id === notice.account);
-  if (found && found.benched.length > 0) return;
+  if (found && found.benched.some((bench) => bench.model === null && bench.reset >= now + NOTICE_BENCH_MS)) return;
   accounts.markFailure(profile, env, { session, account: notice.account, reason: ACCOUNT_REASONS.RATE_LIMIT, resetAt: now + NOTICE_BENCH_MS, now });
 }
 
@@ -196,7 +205,8 @@ function main() {
   if (event === 'StopFailure') {
     const row = failureRow(data, env, session, now);
     let notice = null;
-    // A Claude pool worker (OMC_ACCOUNTS_WORKER_ID) has no user to show a notice to: its rows go to failures.jsonl and provider-worker.cjs resumes it.
+    // A Claude pool worker (OMC_ACCOUNTS_WORKER_ID) has no user to show a notice to: its rows go to failures.jsonl and provider-worker.cjs resumes it,
+    // benching the account itself. A command from here would start a second run.
     if (data.error === 'rate_limit' && !nonEmpty(env.OMC_ACCOUNT_POOL) && !nonEmpty(env.OMC_ACCOUNTS_WORKER_ID)) {
       try {
         notice = writeNotice(accounts, accountsDir, env, session, now);

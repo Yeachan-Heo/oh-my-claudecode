@@ -146,6 +146,20 @@ describe('keyword-detector context dedup', () => {
   });
 });
 
+describe('keyword-detector mode message dedup', () => {
+  // A mode keyword (tdd, deepsearch, analyze, code-review, security-review) writes a fixed message through the path that skips
+  // the parts the transcript holds; the skip must cover that message too.
+  it('suppresses a mode message the transcript already holds', () => {
+    const input = { ...wikiInput(), prompt: 'tdd' };
+    const { out: first } = runHook(KEYWORD_SCRIPT, input);
+    const message = first.hookSpecificOutput?.additionalContext;
+    if (!message) throw new Error('keyword detector did not emit the tdd message');
+    const transcript = writeTranscript('mode.jsonl', attachment(message));
+    const { out } = runHook(KEYWORD_SCRIPT, { ...input, transcript_path: transcript }, { OMC_CONTEXT_DEDUP: '1' });
+    expect(out).toEqual(SUPPRESSED);
+  });
+});
+
 describe('skill-injector context dedup', () => {
   // One project for the whole describe: the descriptor carries the skill file's absolute path.
   const cwd = tempDir('dedup-skill-');
@@ -203,6 +217,62 @@ describe('post-tool-rules-injector context dedup', () => {
     if (!text.includes('Use tabs for indentation.')) throw new Error('first read did not inject the rule');
     return { text, env, input };
   }
+
+  // A subagent's hook output goes to its own transcript, <session>/subagents/agent-<agent_id>.jsonl; transcript_path names the main one.
+  function subagentRead() {
+    const root = rulesProject();
+    const dir = tempDir('dedup-subagent-');
+    const home = tempDir('dedup-rules-home-');
+    const sessionId = 'rules-subagent';
+    const main = join(dir, `${sessionId}.jsonl`);
+    writeFileSync(main, attachment('Unrelated hook context that is long enough to be read.', 'PostToolUse'));
+    const env = { HOME: home, USERPROFILE: home, CLAUDE_CONFIG_DIR: join(home, 'config'), OMC_STATE_DIR: join(home, 'omc-state') };
+    const input = { cwd: root, session_id: sessionId, agent_id: 'a1', transcript_path: main, tool_name: 'Read', tool_input: { file_path: 'a.js' } };
+    const text = runHook(RULES_SCRIPT, input, env).out.hookSpecificOutput?.additionalContext ?? '';
+    if (!text.includes('Use tabs for indentation.')) throw new Error('subagent read did not inject the rule');
+    return { dir, sessionId, main, env: { ...env, OMC_CONTEXT_DEDUP: '1' }, input, text };
+  }
+
+  it('does not inject a rule again in a subagent when its block is in the subagent transcript', () => {
+    const { dir, sessionId, env, input, text } = subagentRead();
+    mkdirSync(join(dir, sessionId, 'subagents'), { recursive: true });
+    writeFileSync(join(dir, sessionId, 'subagents', 'agent-a1.jsonl'), attachment(text, 'PostToolUse'));
+    const { out } = runHook(RULES_SCRIPT, input, env);
+    expect(out.hookSpecificOutput?.additionalContext).toBeUndefined();
+  });
+
+  it('writes a rule again in a subagent when a compact_boundary follows its block in the subagent transcript', () => {
+    const { dir, sessionId, main, env, input, text } = subagentRead();
+    // The main transcript holds the block with no boundary after it; only the subagent's own transcript has the boundary.
+    writeFileSync(main, attachment(text, 'PostToolUse'));
+    mkdirSync(join(dir, sessionId, 'subagents'), { recursive: true });
+    writeFileSync(join(dir, sessionId, 'subagents', 'agent-a1.jsonl'), attachment(text, 'PostToolUse') + boundary);
+    const { out } = runHook(RULES_SCRIPT, input, env);
+    expect(out.hookSpecificOutput?.additionalContext).toContain('Use tabs for indentation.');
+  });
+
+  it('does not write a rule again in a subagent whose own transcript is missing', () => {
+    const { env, input } = subagentRead();
+    // The first read of the subagent stored the rule. With no own transcript the stored rule stays stored on every later read.
+    expect(runHook(RULES_SCRIPT, input, env).out.hookSpecificOutput?.additionalContext).toBeUndefined();
+    expect(runHook(RULES_SCRIPT, input, env).out.hookSpecificOutput?.additionalContext).toBeUndefined();
+  });
+
+  it('keeps a stored rule whose body alone is in the transcript, under another header', () => {
+    const root = tempDir('dedup-rules-body-');
+    mkdirSync(join(root, '.claude', 'rules'), { recursive: true });
+    writeFileSync(join(root, 'package.json'), '{}');
+    const body = 'Use tabs for indentation, and keep every line under eighty columns.';
+    writeFileSync(join(root, '.claude', 'rules', 'style.md'), `---\nalwaysApply: true\n---\n${body}`);
+    const home = tempDir('dedup-rules-home-');
+    const env = { HOME: home, USERPROFILE: home, CLAUDE_CONFIG_DIR: join(home, 'config'), OMC_STATE_DIR: join(home, 'omc-state') };
+    const input = { cwd: root, session_id: 'rules-body', tool_name: 'Read', tool_input: { file_path: 'a.js' } };
+    const first = runHook(RULES_SCRIPT, input, env).out.hookSpecificOutput?.additionalContext ?? '';
+    if (!first.includes(body)) throw new Error('first read did not inject the rule');
+    const transcript = writeTranscript('rules-body.jsonl', boundary + attachment(`Another header.\n${body}`, 'PostToolUse'));
+    const { out } = runHook(RULES_SCRIPT, { ...input, transcript_path: transcript }, { ...env, OMC_CONTEXT_DEDUP: '1' });
+    expect(out.hookSpecificOutput?.additionalContext).toBeUndefined();
+  });
 
   it('injects a stored rule again when its block is only before the last compact_boundary', () => {
     const root = rulesProject();

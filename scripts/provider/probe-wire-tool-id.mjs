@@ -94,9 +94,10 @@ writeFileSync(profilesFile, JSON.stringify({ defaultProfile: 'probe', profiles: 
 
 const gatewayEnv = { PATH: process.env.PATH, HOME: home, OMC_PROVIDER_PROFILES_FILE: profilesFile };
 let result;
+let stopFailure = null;
 try {
   const started = await runGateway(['start', '--profile', 'probe', '--state-dir', stateDir, '--port', '0', '--client-token', 'none'], gatewayEnv);
-  if (started.code !== 0) throw new Error(`gateway did not start (exit ${started.code})`);
+  if (started.code !== 0) throw new Error(`gateway did not start (exit ${started.code})${started.err.trim() ? `: ${started.err.trim().slice(-500)}` : ''}`);
   const port = Number(readFileSync(join(stateDir, 'proxy.port'), 'utf8'));
 
   const claude = await new Promise((done) => {
@@ -109,6 +110,9 @@ try {
         ANTHROPIC_BASE_URL: `http://127.0.0.1:${port}`,
         ANTHROPIC_API_KEY: 'probe-placeholder',
         ANTHROPIC_MODEL: model.id,
+        // Auxiliary requests of claude go to the probe model too, so each one reaches the fake and is checked against the expectation.
+        ANTHROPIC_SMALL_FAST_MODEL: model.id,
+        ANTHROPIC_DEFAULT_HAIKU_MODEL: model.id,
         DISABLE_AUTOUPDATER: '1',
         CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: '1',
       },
@@ -132,16 +136,21 @@ try {
   if (claude.error) result = `claude could not be started (${claude.error})`;
   else if (seen.mismatch) result = `provider request not as expected: ${seen.mismatch}`;
   else if (claude.code === null) result = 'claude did not finish within the time limit';
-  else if (!seen.toolResult) result = `tool result for call_abc not seen (claude exit ${claude.code}, ${requests.length} provider requests)`;
+  else if (claude.code !== 0) result = `claude exited with ${claude.code}`;
+  else if (!seen.toolResult) result = `tool result for call_abc not seen (${requests.length} provider requests)`;
+  else if (!claude.out.includes('PROBE-DONE')) result = 'claude did not print PROBE-DONE';
   else result = 'ok';
 } catch (error) {
   result = error.message;
 } finally {
   // Stop is idempotent and always runs: the gateway is a detached daemon that never stops on its own.
-  await runGateway(['stop', '--state-dir', stateDir], gatewayEnv);
+  const stopped = await runGateway(['stop', '--state-dir', stateDir], gatewayEnv);
+  if (stopped.code !== 0) stopFailure = `gateway stop failed (exit ${stopped.code})${stopped.err.trim() ? `: ${stopped.err.trim().slice(-300)}` : ''}`;
   await new Promise((done) => fake.close(done));
-  rmSync(sandbox, { recursive: true, force: true });
+  // A failed stop leaves the state directory in place, so the gateway can be stopped by hand.
+  if (stopFailure === null) rmSync(sandbox, { recursive: true, force: true });
 }
 
-console.log(`probe: ${result}`);
-process.exitCode = result === 'ok' ? 0 : 1;
+const outcome = stopFailure === null ? result : `${result}; ${stopFailure}; state kept in ${sandbox}`;
+console.log(`probe: ${outcome}`);
+process.exitCode = outcome === 'ok' ? 0 : 1;
