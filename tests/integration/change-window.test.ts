@@ -251,6 +251,7 @@ describe('change window install and uninstall', () => {
     const uninstall = captured();
     expect(changeWindowUninstall({ cwd: moved, out: uninstall.out })).toBe(0);
     expect(uninstall.lines.join('\n')).toContain(`it stays installed in ${realpathSync(side)}`);
+    expect(uninstall.lines.join('\n')).toContain(join(realpathSync(side), '.omc', 'change-window.json'));
   });
 
   it('does not keep a window hooks path spelled relative with a trailing slash as the previous one', () => {

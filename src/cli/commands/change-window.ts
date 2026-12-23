@@ -60,15 +60,19 @@ export function changeWindowInstall({ cwd, windows = [], tz, mode, out = console
 
 export function changeWindowUninstall({ cwd, out = console.log }: ChangeWindowCommonOptions): number {
   try {
-    const { installed, remaining, left, restored } = uninstallChangeWindow(repoRoot(cwd)) as {
+    const { installed, remaining, unreadable, left, restored } = uninstallChangeWindow(repoRoot(cwd)) as {
       installed: boolean;
       remaining: string[];
+      unreadable: string[];
       left: string[];
       restored: boolean;
     };
     if (remaining.length > 0) {
       const here = installed ? "uninstalled in this worktree" : "not installed in this worktree";
       out(`change window ${here}; it stays installed in ${remaining.join(", ")}, which keeps this worktree under its schedule`);
+      if (unreadable.length > 0) {
+        out(`git cannot read those worktrees; to release them, delete their config files: ${unreadable.join(", ")}`);
+      }
       return 0;
     }
     if (left.length > 0) {

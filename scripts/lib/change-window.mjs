@@ -489,11 +489,12 @@ function syncSshWiring(root, locator, entry) {
  * Removes the window of `root`. The wiring stays while another worktree still has the window installed, and is removed with
  * the git values restored once no worktree has it. `installed` tells whether `root` was in the install, and `remaining` lists
  * the worktrees that still have the window. Both are empty or false when none is installed. `left` names the git settings that
- * were changed after the install and are kept, so the caller must not report them as restored.
+ * were changed after the install and are kept, so the caller must not report them as restored. `unreadable` names the config files of
+ * the remaining worktrees that git cannot read: deleting one releases that worktree, since git cannot tell whether it still has the window.
  */
 export function uninstallChangeWindow(root) {
   const locator = readLocator(root);
-  if (locator === null) return { installed: false, remaining: [], left: [], restored: false };
+  if (locator === null) return { installed: false, remaining: [], unreadable: [], left: [], restored: false };
   const installed = locator.worktrees.includes(root);
   rmSync(configOf(root), { force: true });
   locator.worktrees = locator.worktrees.filter((worktree) => worktree !== root && existsSync(configOf(worktree)) && isOwnWorktree(root, worktree));
@@ -501,7 +502,8 @@ export function uninstallChangeWindow(root) {
     adoptUserWiring(root, locator);
     syncSshWiring(root, locator, scriptPath(ENTRY_NAME));
     atomicWriteFileSync(locatorOf(root), `${JSON.stringify(locator, null, 2)}\n`);
-    return { installed, remaining: [...locator.worktrees], left: [], restored: false };
+    const unreadable = locator.worktrees.filter((worktree) => gitOptional(worktree, ['rev-parse', '--git-common-dir']) === null);
+    return { installed, remaining: [...locator.worktrees], unreadable: unreadable.map((worktree) => configOf(worktree)), left: [], restored: false };
   }
   const left = [];
   if (!restoreWindowConfig(root, 'core.hooksPath', locator.hooksPath)) left.push('core.hooksPath');
@@ -509,7 +511,7 @@ export function uninstallChangeWindow(root) {
     left.push('core.sshCommand');
   }
   rmSync(wiringDirOf(root), { recursive: true, force: true });
-  return { installed, remaining: [], left, restored: true };
+  return { installed, remaining: [], unreadable: [], left, restored: true };
 }
 
 function wrapperIsIntact(path, entry) {
