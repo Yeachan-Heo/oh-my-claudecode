@@ -1141,22 +1141,32 @@ function buildSessionStartAdditionalContext(messages) {
 
   const budget = sessionStartBudgetFor(messages);
   let used = 0;
+  let omissionNoticeSelected = false;
   const selected = [];
   for (const message of ordered) {
     const separator = selected.length > 0 ? 1 : 0;
     if (used + separator + message.length > budget) {
       const remainingBudget = budget - used - separator;
+      if (indivisibleMessages.has(message)) {
+        // An untrusted-data envelope is never cut: its start without its closing marker would leave the rest unframed.
+        // It is left out whole. The omission notice takes its place once, when it fits and is counted in the budget; the
+        // loop goes on, so the lower-priority sections that still fit are kept.
+        const notice = sessionStartOmissionNotice(budget);
+        if (!omissionNoticeSelected && remainingBudget >= notice.length) {
+          selected.push(notice);
+          used += separator + notice.length;
+          omissionNoticeSelected = true;
+        }
+        continue;
+      }
       if (remainingBudget > 0) {
         // With the text cleaning switch or the memory frame on, the section is cut by whole lines (see compactBudgetedLines);
         // otherwise by characters, as it always was.
         const omission = () => compactBudgetedText(sessionStartOmissionNotice(budget), remainingBudget);
-        if (indivisibleMessages.has(message)) {
-          // An untrusted-data envelope is never cut: its start without its closing marker would leave the rest unframed.
-          // It is left out whole, with the omission notice when the notice fits.
-          const notice = sessionStartOmissionNotice(budget);
-          if (remainingBudget >= notice.length) selected.push(notice);
-        } else if (remainingBudget <= 120) selected.push(omission());
-        else if (contextText || projectMemoryFrameEnabled()) selected.push(compactBudgetedLines(message, remainingBudget) ?? compactBudgetedText(message, remainingBudget));
+        if (remainingBudget <= 120) {
+          // The notice is given once: an earlier left-out section may have given it already.
+          if (!omissionNoticeSelected) selected.push(omission());
+        } else if (contextText || projectMemoryFrameEnabled()) selected.push(compactBudgetedLines(message, remainingBudget) ?? compactBudgetedText(message, remainingBudget));
         else selected.push(compactBudgetedText(message, remainingBudget));
       }
       break;
@@ -1906,7 +1916,7 @@ async function workspaceAdvisoryMessages({ directory, omcRoot, data, sessionId, 
   const wikiMessage = wiki && envelopeText ? envelopeText.untrustedEnvelopeAround(wiki, 'file-content') : wiki;
   if (wikiMessage && envelopeText) indivisibleMessages.add(wikiMessage);
   if (autoMemory && envelopeText) indivisibleMessages.add(autoMemory);
-  return { advisories: [wikiMessage, summary, autoMemory, escalation, ...(await runs), beads, changeWindowAdvisory(directory)].filter(Boolean), tree, repoMap, refreshOffNotice };
+  return { advisories: [wikiMessage, summary, autoMemory, escalation, ...(await runs), beads, changeWindowAdvisory(directory)].filter(Boolean), tree, autoMemory, repoMap, refreshOffNotice };
 }
 
 // npm root -g runs synchronously in the hook process: it gets at most the time left of the hook's own budget.
@@ -2721,16 +2731,23 @@ ${contextText ? cleanBlock(cleanContent.replace(/\r\n/g, '\n')) : cleanContent}
     // Advisories absorbed from the standalone SessionStart hooks (see workspaceAdvisoryMessages). They run after the
     // restore is claimed, so a slow advisory cannot delay the publisher work. Their text is kept only when the whole
     // context, restore included, still fits, so a slow or failing step drops only its own text.
-    const { advisories: workspaceAdvisories, tree, repoMap, refreshOffNotice } = await workspaceAdvisoryMessages({ directory, omcRoot, data, sessionId, projectMemoryModules });
+    const { advisories: workspaceAdvisories, tree, autoMemory, repoMap, refreshOffNotice } = await workspaceAdvisoryMessages({ directory, omcRoot, data, sessionId, projectMemoryModules });
     if (refreshOffNotice) userMessages.push(cleanBlock(refreshOffNotice));
     const advisories = [...workspaceAdvisories, await whatsNewNoticeMessage()].filter(Boolean);
     if (advisories.length > 0) {
-      const withAdvisories = [...messages, ...advisories];
-      const withAdvisoriesContext = buildSessionStartAdditionalContext(withAdvisories);
-      const restoreAbsent = !pendingRestoreMessage || !messages.includes(pendingRestoreMessage);
-      if (restoreAbsent || withAdvisoriesContext.includes(pendingRestoreMessage)) {
-        messages = withAdvisories;
-        additionalContext = withAdvisoriesContext;
+      // The blocks fitted before the advisories (restore, handoff, plan) stay whole with them. When the advisories push one of
+      // them out, the auto memory advisory (the largest) is dropped first; all advisories are dropped only when the blocks still
+      // do not fit without it.
+      const fittedBlocks = [pendingRestoreMessage, ...handoffDelivered, ...planDelivered].filter((block) => block && messages.includes(block));
+      const fittingWith = (texts) => {
+        const candidate = [...messages, ...texts];
+        const candidateContext = buildSessionStartAdditionalContext(candidate);
+        return fittedBlocks.every((block) => candidateContext.includes(block)) ? { messages: candidate, additionalContext: candidateContext } : null;
+      };
+      const kept = fittingWith(advisories) ?? fittingWith(advisories.filter((advisory) => advisory !== autoMemory));
+      if (kept) {
+        messages = kept.messages;
+        additionalContext = kept.additionalContext;
       }
     }
 

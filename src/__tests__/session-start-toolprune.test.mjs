@@ -99,15 +99,15 @@ describe('session-start tool pruning (OMC_TOOLPRUNE)', () => {
       const { context, settings } = runSessionStart(fixture, { OMC_TOOLPRUNE: 'apply' });
       expect(context).toContain('Tool pruning removed 2 unused tool(s)');
       expect(context).toContain('omc toolprune restore');
-      expect(settings.permissions.deny).toEqual(['NotebookEdit', LSP_RENAME]);
+      expect(settings.permissions.deny).toEqual(['NotebookEdit', LSP_CODE_ACTIONS]);
     });
   }, 120000);
 
   it('keeps the deny rule the user wrote, and records only the two tools this module added', () => {
     withFixture(makeFixture({ settings: { permissions: { deny: ['Bash(rm:*)'] } } }), (fixture) => {
       const { settings, state } = runSessionStart(fixture, { OMC_TOOLPRUNE: 'apply' });
-      expect(settings.permissions.deny).toEqual(['Bash(rm:*)', 'NotebookEdit', LSP_RENAME]);
-      expect(state.tools).toEqual(['NotebookEdit', LSP_RENAME]);
+      expect(settings.permissions.deny).toEqual(['Bash(rm:*)', 'NotebookEdit', LSP_CODE_ACTIONS]);
+      expect(state.tools).toEqual(['NotebookEdit', LSP_CODE_ACTIONS]);
     });
   }, 120000);
 
