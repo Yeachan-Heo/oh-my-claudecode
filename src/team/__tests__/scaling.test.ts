@@ -503,6 +503,9 @@ describe('scaleUp duplicate worker guard', () => {
 
   it('starts a scaled-up worker in the leader directory when scale-up runs from the repository root', async () => {
     execFileSync('git', ['init'], { cwd, stdio: 'pipe' });
+    // beforeEach seeded the instance while cwd was not a repository, under the non-git state root.
+    // git init moves the workspace to its project identity, so the fixture must be seeded there.
+    await activateFixtureInstance('demo-team', cwd);
     const pkg = join(cwd, 'pkg');
     await mkdir(pkg, { recursive: true });
     const pkgReal = await realpath(pkg);
