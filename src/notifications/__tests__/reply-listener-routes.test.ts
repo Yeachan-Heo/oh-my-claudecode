@@ -19,7 +19,6 @@ import {
   type ReplyListenerDaemonConfig,
   type ReplyListenerState,
 } from "../reply-listener.js";
-import { registerMessage } from "../session-registry.js";
 import { sendToPane } from "../../features/rate-limit-wait/tmux-detector.js";
 import { tmuxExec } from "../../cli/tmux-utils.js";
 
