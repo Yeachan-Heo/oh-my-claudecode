@@ -491,6 +491,13 @@ function merge(
   effects.push({ kind: 'archive', filename: other.filename, sha256: sha256Hex(bytes), revision });
 }
 
+/** True when the last history row of a page was written by this undo request. */
+function wroteByUndo(wikiDir: string, filename: string, undoRequestId: string): boolean {
+  const rows = readHistoryRows(wikiDir, filename);
+  const last = rows[rows.length - 1];
+  return last?.op === 'undo' && last.requestId === undoRequestId;
+}
+
 /** Revert the effects of an earlier operation. Refuses when a page changed since that operation. */
 function undo(root: string, targetId: string, undoRequestId: string): void {
   const target = readReceipt(root, targetId);
@@ -539,7 +546,12 @@ function undo(root: string, targetId: string, undoRequestId: string): void {
 
     const filename = effect.filename;
     const current = join(wikiDir, filename);
-    if (!existsSync(current) || sha256Hex(readFileSync(current)) !== effect.sha256After) {
+    const present = existsSync(current);
+    // An undo that stopped after this step left its own history row as the last one: the step is done, not repeated.
+    if (wroteByUndo(wikiDir, filename, undoRequestId) && (effect.kind === 'create' ? !present : present && sha256Hex(readFileSync(current)) !== effect.sha256After)) {
+      continue;
+    }
+    if (!present || sha256Hex(readFileSync(current)) !== effect.sha256After) {
       throw new Error(`${filename} changed since ${targetId}; undo refused`);
     }
     if (effect.kind === 'create') {

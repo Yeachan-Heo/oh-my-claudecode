@@ -10,8 +10,8 @@ import os from 'os';
 import { liveRelations } from '../graph.js';
 import { runWikiLifecycle } from '../lifecycle.js';
 import { queryWiki } from '../query.js';
-import { deletePageUnsafe, listPages, readIndex, readPage, resolvePageReference, writePage } from '../storage.js';
-import { readHistoryRows, sha256Hex } from '../history.js';
+import { deletePageUnsafe, listPages, parseFrontmatter, readIndex, readPage, resolvePageReference, writePage, writePageUnsafe } from '../storage.js';
+import { readHistoryRows, readSnapshotBytes, sha256Hex } from '../history.js';
 import { ingestKnowledge } from '../ingest.js';
 import { listPageVersions, readPastPage } from '../past-time.js';
 import { WIKI_SCHEMA_VERSION } from '../types.js';
@@ -228,6 +228,65 @@ describe('wiki lifecycle operations (OMC_WIKI_HISTORY=1)', () => {
     expect(readPage(tempDir, 'auth-v2.md')?.content).toContain('edited after the correction');
     const receipt = JSON.parse(fs.readFileSync(wikiPath('.receipts/req-correct-undo.json'), 'utf-8'));
     expect(receipt.undoneBy).toBeUndefined();
+  });
+
+  it('finishes an undo that an interruption stopped after it wrote the original back', () => {
+    seed('auth.md', 'Auth', 'old text');
+    runWikiLifecycle(tempDir, {
+      action: 'correct',
+      page: 'auth.md',
+      title: 'Auth v2',
+      content: 'new text',
+      expectedRevision: 1,
+      requestId: 'req-correct-undo-mid',
+      reason: 'fixed the flow',
+    });
+    // The stopped undo wrote the original back as a new version and stopped before it removed the replacement.
+    const stored = parseFrontmatter(readSnapshotBytes(path.join(tempDir, '.omc', 'wiki'), 'auth.md', 1)!.toString('utf-8'));
+    writePageUnsafe(tempDir, { ...stored!, filename: 'auth.md' }, { op: 'undo', requestId: 'req-undo-mid' });
+
+    runWikiLifecycle(tempDir, {
+      action: 'undo',
+      target: 'req-correct-undo-mid',
+      requestId: 'req-undo-mid',
+      reason: 'not needed',
+    });
+
+    expect(listPages(tempDir)).toEqual(['auth.md']);
+    expect(readPage(tempDir, 'auth.md')?.content).toContain('old text');
+    const receipt = JSON.parse(fs.readFileSync(wikiPath('.receipts/req-correct-undo-mid.json'), 'utf-8'));
+    expect(receipt.undoneBy).toBe('req-undo-mid');
+  });
+
+  it('finishes an undo that an interruption stopped after its last step, when the same request comes again', () => {
+    seed('auth.md', 'Auth', 'old text');
+    runWikiLifecycle(tempDir, {
+      action: 'correct',
+      page: 'auth.md',
+      title: 'Auth v2',
+      content: 'new text',
+      expectedRevision: 1,
+      requestId: 'req-correct-undo-end',
+      reason: 'fixed the flow',
+    });
+    const undo = {
+      action: 'undo' as const,
+      target: 'req-correct-undo-end',
+      requestId: 'req-undo-end',
+      reason: 'not needed',
+    };
+    runWikiLifecycle(tempDir, undo);
+    // The stopped undo had done every step and stopped before it wrote its receipt.
+    fs.rmSync(wikiPath('.receipts/req-undo-end.json'));
+    const target = JSON.parse(fs.readFileSync(wikiPath('.receipts/req-correct-undo-end.json'), 'utf-8'));
+    delete target.undoneBy;
+    fs.writeFileSync(wikiPath('.receipts/req-correct-undo-end.json'), JSON.stringify(target, null, 2));
+
+    runWikiLifecycle(tempDir, undo);
+
+    expect(listPages(tempDir)).toEqual(['auth.md']);
+    expect(readPage(tempDir, 'auth.md')?.content).toContain('old text');
+    expect(JSON.parse(fs.readFileSync(wikiPath('.receipts/req-correct-undo-end.json'), 'utf-8')).undoneBy).toBe('req-undo-end');
   });
 
   it('carries to the replacement the relations whose quote the new content still holds', () => {
