@@ -44,15 +44,15 @@ import { secretTools } from './secret-tools.js';
 import { researchCompleteTool, researchExecTool, researchStartTool } from './research-notebook-tools.js';
 import { imageTools } from './image/tool.js';
 import { mediaToolsFor } from './media/tool.js';
+import { meetingsTools } from './meetings-tool.js';
 
 /** The environment the registry reads: passed in, so tests do not change process.env. */
 export type OptInEnv = Record<string, string | undefined>;
 
 /**
  * Tools of the enabled opt-in groups, each tagged with its category. With the default environment the list is empty.
- * Each group adds one row, for example:
- *   ...(isToolGroupEnabled(TOOL_CATEGORIES.SQLITE, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS)
- *     ? tagCategory(sqliteTools, TOOL_CATEGORIES.SQLITE) : []),
+ * Each group step adds one row, for example:
+ *   ...(groupOn(TOOL_CATEGORIES.SQLITE, env) ? tagCategory(sqliteTools, TOOL_CATEGORIES.SQLITE) : []),
  */
 export function buildOptInTools(env: OptInEnv = process.env): ToolDef[] {
   return [
@@ -147,6 +147,9 @@ export function buildOptInTools(env: OptInEnv = process.env): ToolDef[] {
       ? tagCategory(secretTools as unknown as ToolDef[], TOOL_CATEGORIES.SECRETS) : []),
     // The media group is not named in OMC_ENABLE_TOOLS: its tool follows the media switch of the prompt hook.
     ...(env.OMC_MEDIA_UNDERSTANDING === '1' ? tagCategory([mediaFrameTool], TOOL_CATEGORIES.MEDIA) : []),
+    ...(groupOn(TOOL_CATEGORIES.MEETINGS, env)
+      ? tagCategory(meetingsTools as unknown as ToolDef[], TOOL_CATEGORIES.MEETINGS)
+      : []),
   ];
 }
 
@@ -161,10 +164,14 @@ export function buildCustomTools(env: OptInEnv = process.env): ToolDef[] {
     : [];
 }
 
-/** Named in OMC_ENABLE_TOOLS and not disabled; the acp group also needs the ACP switch OMC_ACP=1. */
+/**
+ * Named in OMC_ENABLE_TOOLS and not disabled. The acp group also needs the ACP switch OMC_ACP=1; the meetings group needs OMC_MEETINGS=1.
+ */
 function groupOn(group: string, env: OptInEnv = process.env): boolean {
   if (!isToolGroupEnabled(group, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS)) return false;
-  return group !== TOOL_CATEGORIES.ACP || isAcpEnabled(env);
+  if (group === TOOL_CATEGORIES.ACP) return isAcpEnabled(env);
+  if (group === TOOL_CATEGORIES.MEETINGS) return env.OMC_MEETINGS === '1';
+  return true;
 }
 
 /**

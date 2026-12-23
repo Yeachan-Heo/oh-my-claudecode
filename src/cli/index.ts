@@ -54,6 +54,7 @@ import { acpCommand, reportAcpError } from './commands/acp.js';
 import { ralphCommand } from './commands/ralph.js';
 import { refineCommand } from './commands/refine.js';
 import { doctorTeamRoutingCommand } from './commands/doctor-team-routing.js';
+import { consentGrantCommand, consentListCommand, consentRevokeCommand } from './commands/consent.js';
 import { doctorJevCommand } from './commands/doctor-jev.js';
 import { crashListCommand, crashReportCommand, crashShowCommand, printCrashReport } from './commands/crash.js';
 import { doctorBinaryCommand } from './commands/doctor-binary.js';
@@ -78,7 +79,9 @@ import { secretCommand } from './commands/secret.js';
 import { prPrecheckCommand } from './commands/pr-precheck.js';
 import { capabilitiesCheckCommand, capabilitiesLockCommand } from './commands/capabilities.js';
 import { tddGuardInitCommand } from './commands/tdd-guard.js';
+import { publicCheckCommand } from './commands/public-check.js';
 import { sessionSearchCommand } from './commands/session-search.js';
+import { registerMeetCommand } from './commands/meet.js';
 import { sessionFrictionReportCommand } from './commands/session-friction-report.js';
 import { SPARKSHELL_USAGE, sparkshellCommand } from './commands/sparkshell.js';
 import { memoryDirectivesListCommand, memoryDirectivesRemoveCommand } from './commands/memory-directives.js';
@@ -108,6 +111,14 @@ import { sessionCompareCommand } from './commands/session-compare.js';
 import { sessionExportCommand } from './commands/session-export.js';
 import { runAutoMemoryCommand } from './commands/memory-auto.js';
 import { runTuneCommand } from './commands/tune.js';
+import { sessionGradeCommand, sessionGradesCommand } from './commands/session-grade.js';
+import {
+  sessionArchiveCommand,
+  sessionArchivedCommand,
+  sessionOpenCommand,
+  sessionPruneCommand,
+  sessionRestoreCommand,
+} from './commands/session-archive.js';
 import { sessionStuckCommand } from './commands/session-stuck.js';
 import { qualityGatesListCommand } from './commands/quality-gates.js';
 import { finalizeCheck, finalizeInit, finalizeRecordReview, finalizeRequire, finalizeRun } from './commands/finalize.js';
@@ -122,6 +133,16 @@ import { plansCommand, plansCommandEnabled } from './commands/plans.js';
 import { reviewCommand, REVIEW_HELP } from './commands/review.js';
 import { planAttestCommand } from './commands/plan-attest.js';
 import { skillStatesCommand, SKILLS_HELP } from './commands/skill-states.js';
+import {
+  changeWindowInstall,
+  changeWindowList,
+  changeWindowRecord,
+  changeWindowReconcile,
+  changeWindowResolve,
+  changeWindowStatus,
+  changeWindowUninstall,
+  changeWindowVerify,
+} from './commands/change-window.js';
 import { aliasRetirementCommand, ALIAS_RETIREMENT_HELP } from './commands/alias-retirement.js';
 import { skillCuratorCommand } from './commands/skill-curator.js';
 import { moaCommand, MOA_HELP } from './commands/moa.js';
@@ -145,6 +166,7 @@ import { adaptCommand, ADAPT_OPS, ADAPT_TARGETS } from './commands/adapt.js';
 import { graphCommand } from './graph.js';
 import { semanticIndexCommand } from './semantic-index.js';
 import { checkpointCommand } from './checkpoint.js';
+import { undoCommand } from './undo.js';
 import { sandboxCommand } from './sandbox.js';
 import { lookoutCommand } from './lookout.js';
 import { mcpFilterCommand } from './mcp-filter.js';
@@ -319,6 +341,8 @@ Requirements:
   .action(async () => {
     await interopCommand();
   });
+
+registerMeetCommand(program);
 
 /**
  * Ask command - Run provider advisor prompt (claude|gemini)
@@ -1490,6 +1514,7 @@ sessionCmd
   .option('--since <duration|date>', 'Only include matches since a duration (e.g. 7d, 24h) or absolute date')
   .option('--project <scope>', 'Project scope. Defaults to current project. Use "all" to search all local projects')
   .option('--workspace-only', 'Search only the active workspace history without parent or legacy fallback')
+  .option('--include-archived', 'Also search transcripts in the session archive (omc session archive)')
   .option('--json', 'Output results as JSON')
   .option('--case-sensitive', 'Match query case-sensitively')
   .option('--context <chars>', 'Approximate snippet context on each side of a match', integerOption(0), 120)
@@ -1504,6 +1529,7 @@ sessionCmd
       context: options.context,
       workingDirectory: process.cwd(),
       workspaceOnly: options.workspaceOnly,
+      includeArchived: options.includeArchived,
     });
   });
 
@@ -1633,6 +1659,57 @@ sessionCmd
       project: options.project,
       workingDirectory: process.cwd(),
     });
+    if (code !== 0) process.exit(code);
+  });
+
+sessionCmd
+  .command('grade [target]')
+  .description('Grade a saved session with graders, or store a verdict from CI')
+  .option('--graders <path>', 'Grader file (JSON array) or a directory of grader files')
+  .option('--grade <verdict>', 'Store an external verdict: pass or fail (needs --source and --ref)')
+  .option('--source <name>', 'Who gave the verdict, e.g. ci')
+  .option('--ref <url>', 'Link to the check the verdict came from')
+  .option('--reason <text>', 'Why the verdict was given')
+  .option('--all', 'Grade every project transcript changed within --since')
+  .option('--since <duration|date>', 'With --all: transcripts changed since a duration (e.g. 24h) or a date')
+  .option('--active-window <seconds>', 'Skip a transcript changed within this many seconds', integerOption(0), 120)
+  .option('--json', 'Output the result as JSON')
+  .option('--out <file>', 'Also write the JSON result to a file')
+  .addHelpText('after', `\nExamples:\n  $ omc session grade <id> --graders graders.json\n  $ omc session grade --all --since 24h --graders graders/\n  $ omc session grade <id> --grade pass --source ci --ref <url>`)
+  .action(async (target: string | undefined, options) => {
+    const code = await sessionGradeCommand(target, {
+      graders: options.graders,
+      grade: options.grade,
+      source: options.source,
+      ref: options.ref,
+      reason: options.reason,
+      all: options.all,
+      since: options.since,
+      activeWindow: options.activeWindow,
+      json: options.json,
+      out: options.out,
+      workingDirectory: process.cwd(),
+    });
+    if (code !== 0) process.exit(code);
+  });
+
+sessionCmd
+  .command('archive [ids...]')
+  .description('Copy session transcripts into the OMC archive (gzip and metadata); the original stays unless --move')
+  .option('--older-than <duration>', 'Archive transcripts idle for longer than a duration (e.g. 23d, 12h)')
+  .option('--all-closed', 'Archive transcripts idle for at least one hour')
+  .option('--move', 'Remove each original transcript once its archive is complete')
+  .action((ids: string[], options) => {
+    const code = sessionArchiveCommand(ids, options);
+    if (code !== 0) process.exit(code);
+  });
+
+sessionCmd
+  .command('grades <id>')
+  .description('Show the grades stored for one session')
+  .option('--json', 'Output the stored grades as JSON')
+  .action(async (id: string, options) => {
+    const code = await sessionGradesCommand(id, { json: options.json, workingDirectory: process.cwd() });
     if (code !== 0) process.exit(code);
   });
 
@@ -1840,6 +1917,46 @@ Examples:
   $ omc migrate --rollback <id>`)
   .action((options) => {
     process.exitCode = migrateCommand(options);
+  });
+
+sessionCmd
+  .command('archived')
+  .description('List archived session transcripts, newest first')
+  .option('--json', 'Output as JSON')
+  .option('--query <text>', 'Only sessions whose id, project or title contains the text')
+  .option('--sort <key>', 'Sort key: archivedAt (newest first)', 'archivedAt')
+  .action((options) => {
+    const code = sessionArchivedCommand(options);
+    if (code !== 0) process.exit(code);
+  });
+
+sessionCmd
+  .command('restore <id>')
+  .description('Restore an archived transcript to its original place after checking its SHA-256')
+  .option('--force', 'Overwrite the transcript when it already exists')
+  .action((id: string, options) => {
+    const code = sessionRestoreCommand(id, options);
+    if (code !== 0) process.exit(code);
+  });
+
+sessionCmd
+  .command('open <id>')
+  .description('Unpack an archived transcript and print the claude --resume command for it')
+  .action((id: string) => {
+    const code = sessionOpenCommand(id);
+    if (code !== 0) process.exit(code);
+  });
+
+sessionCmd
+  .command('prune')
+  .description('Delete archives older than --keep-days or beyond --max-entries (the newest are kept)')
+  .requiredOption('--keep-days <days>', 'Keep archives made within this many days', integerOption(0))
+  .requiredOption('--max-entries <count>', 'Keep at most this many of the newest archives', integerOption(0))
+  .option('--dry-run', 'Print the plan without deleting')
+  .option('--yes', 'Confirm the deletion')
+  .action((options) => {
+    const code = sessionPruneCommand({ keepDays: options.keepDays, maxEntries: options.maxEntries, dryRun: options.dryRun, yes: options.yes });
+    if (code !== 0) process.exit(code);
   });
 
 /**
@@ -2098,6 +2215,63 @@ Examples:
   .action(async () => {
     const exitCode = await tddGuardInitCommand();
     process.exit(exitCode);
+  });
+
+program
+  .command('public-check')
+  .description('Report private text (credentials, local paths, organization markers) in tracked, staged or ranged content')
+  .addHelpText('after', `
+Exit codes: 0 clean, 1 findings, 2 error.
+
+Examples:
+  $ omc public-check
+  $ omc public-check --staged --json
+  $ omc public-check --range origin/main`)
+  .option('--tracked', 'Scan tracked files (default)')
+  .option('--staged', 'Scan the added lines of the staged diff')
+  .option('--range <rev>', 'Scan the added lines of the diff against a revision')
+  .option('--json', 'Output as JSON')
+  .action((options) => {
+    process.exit(publicCheckCommand(options));
+  });
+
+/**
+ * Consent command - standing consents, granted by the user in a terminal
+ */
+const consentCmd = program
+  .command('consent')
+  .description('Grant, list and revoke standing consents for exact Bash commands')
+  .addHelpText('after', `
+Examples:
+  $ omc consent grant --bash "git push origin dev" --max-uses 2 --ttl 2h
+  $ omc consent list
+  $ omc consent revoke <id>`);
+
+consentCmd
+  .command('grant')
+  .description('Grant a standing consent after typing yes in a terminal')
+  .option('--bash <command>', 'The exact Bash command to allow')
+  .option('--edit <path>', 'One file to allow an edit of')
+  .option('--webfetch <host>', 'One host to allow WebFetch of')
+  .option('--max-uses <n>', 'How many times the command may run (default: 1)')
+  .option('--ttl <duration>', 'How long the consent lasts, for example 2h, 30m or 1d')
+  .option('--global', 'Allow the command in every project, not only this one')
+  .action(async (options) => {
+    process.exit(await consentGrantCommand(options));
+  });
+
+consentCmd
+  .command('list')
+  .description('List the standing consents and their status')
+  .action(async () => {
+    process.exit(await consentListCommand());
+  });
+
+consentCmd
+  .command('revoke <id>')
+  .description('Revoke a standing consent by id')
+  .action(async (id: string) => {
+    process.exit(await consentRevokeCommand(id));
   });
 
 /**
@@ -2631,6 +2805,33 @@ program
     }
   });
 
+const attention = program
+  .command('attention')
+  .description('List the sessions and OMC items that wait for you (opt-in: OMC_ATTENTION=1)')
+  .option('--json', 'Print the queue as JSON')
+  .option('--all', 'Keep the host sessions of every directory (OMC items stay those of this one)')
+  .addOption(new Option('--refresh-cache', 'Write the HUD cache and print nothing').hideHelp())
+  .action(async (options) => {
+    const { attentionCommand } = await import('./commands/attention.js');
+    const result = await attentionCommand({
+      json: options.json ?? false,
+      all: options.all ?? false,
+      refreshCache: options.refreshCache ?? false,
+    });
+    console.log(result.stdout);
+    process.exitCode = result.code;
+  });
+
+attention
+  .command('reply <sessionId> <text...>')
+  .description('Send a reply into the panel of a session that waits for you')
+  .action(async (sessionId: string, words: string[]) => {
+    const { attentionReply } = await import('./commands/attention.js');
+    const result = await attentionReply(sessionId, words.join(' '));
+    console.log(result.stdout);
+    process.exitCode = result.code;
+  });
+
 program
   .command('mission-board')
   .description('Render the opt-in mission board snapshot for the current workspace')
@@ -2916,6 +3117,76 @@ program
   });
 
 /**
+ * `omc change-window` — local schedule that blocks commits and pushes in its blocked periods (opt-in per clone).
+ */
+const collectWindow = (value: string, previous: string[]) => [...previous, value];
+const changeWindowCmd = program
+  .command('change-window')
+  .description('Repository change window: block commits and pushes in a local schedule');
+
+changeWindowCmd
+  .command('install')
+  .description('Install the git hooks of the window; --window and --tz write its config')
+  .option('--window <spec>', 'blocked period such as "mon-fri 10:00-21:00" (repeatable)', collectWindow, [])
+  .option('--tz <zone>', 'IANA timezone of the windows')
+  .option('--mode <mode>', 'hooks (commit and push hooks) or strict (also reference-transaction and the SSH route)')
+  .action((options) => {
+    process.exitCode = changeWindowInstall({ cwd: process.cwd(), windows: options.window, tz: options.tz, mode: options.mode });
+  });
+
+changeWindowCmd
+  .command('uninstall')
+  .description('Remove the window and restore the previous git hook settings')
+  .action(() => {
+    process.exitCode = changeWindowUninstall({ cwd: process.cwd() });
+  });
+
+changeWindowCmd
+  .command('verify')
+  .description('Check the installed wrappers, core.hooksPath, the config and the locator; exit 1 on any problem')
+  .action(() => {
+    process.exitCode = changeWindowVerify({ cwd: process.cwd() });
+  });
+
+changeWindowCmd
+  .command('status')
+  .description('Show the schedule, whether it blocks now, and the number of pending changes')
+  .action(() => {
+    process.exitCode = changeWindowStatus({ cwd: process.cwd() });
+  });
+
+changeWindowCmd
+  .command('list')
+  .description('List the ledger of changes')
+  .option('--state <state>', 'pending, landed, dropped or all', 'all')
+  .action((options) => {
+    process.exitCode = changeWindowList({ cwd: process.cwd(), state: options.state });
+  });
+
+changeWindowCmd
+  .command('record')
+  .description('Record the current commit as a pending change')
+  .action(() => {
+    process.exitCode = changeWindowRecord({ cwd: process.cwd() });
+  });
+
+changeWindowCmd
+  .command('reconcile')
+  .description('Mark pending changes landed when a local branch holds their tree')
+  .action(() => {
+    process.exitCode = changeWindowReconcile({ cwd: process.cwd() });
+  });
+
+changeWindowCmd
+  .command('resolve')
+  .description('Close a pending change as landed or dropped')
+  .requiredOption('--id <change-id>', 'the change id from omc change-window list')
+  .requiredOption('--as <outcome>', 'landed or dropped')
+  .action((options) => {
+    process.exitCode = changeWindowResolve({ cwd: process.cwd(), id: options.id, as: options.as });
+  });
+
+/**
  * Review command - Show a code review saved by the report_findings tool
  */
 program
@@ -3009,6 +3280,7 @@ program
 program.addCommand(graphCommand());
 program.addCommand(semanticIndexCommand());
 program.addCommand(checkpointCommand());
+program.addCommand(undoCommand());
 program.addCommand(sandboxCommand());
 program.addCommand(lookoutCommand());
 program.addCommand(mcpFilterCommand());

@@ -53,6 +53,7 @@ import { bashInterceptRules, denyBashCommand, interceptCoveredCommands, rewriteB
 import { openContentRules, preToolContentDecision } from './lib/content-rules.mjs';
 import { injectionScanEnabled, injectionVerdict } from './lib/injection-scan.mjs';
 import { securityPatternDenial, securityPatternsBlocking } from './lib/security-patterns.mjs';
+import { historyPathOf } from './lib/transcript-reader.mjs';
 import { generatedFileMarker } from './lib/generated-file-guard.mjs';
 import { anyPathJudge, bashWriteTargets } from './lib/bash-write-targets.mjs';
 import { tokenizeBash } from './lib/shell-parse.mjs';
@@ -3961,7 +3962,7 @@ function evaluateAcpRunGuard(toolName, data, stateDir) {
 
 // The egress tools an off-record session refuses (docs/JEV.md, "Off-record sessions"). An MCP tool name is mcp__<server>__<tool>:
 // the tool is the part after the last "__". Hindsight has three tools, all with the hindsight_ prefix.
-const OFF_RECORD_EGRESS_TOOLS = new Set(['telegram_send_file', 'artifact_publish', 'semantic_search', 'acp_run', 'effect_commit', 'generate_image']);
+const OFF_RECORD_EGRESS_TOOLS = new Set(['telegram_send_file', 'artifact_publish', 'semantic_search', 'acp_run', 'effect_commit', 'generate_image', 'x_read', 'video_generate', 'music_generate']);
 function offRecordEgressToolName(toolName) {
   const name = String(toolName || '');
   return name.startsWith('mcp__') ? name.slice(name.lastIndexOf('__') + 2) : name;
@@ -3983,6 +3984,39 @@ function offRecordDenyOutput(data) {
   const reason = offRecordEgressRefusal(data);
   if (!reason) return undefined;
   return { continue: true, hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason: reason } };
+}
+
+// Opt-in standing consents (OMC_STANDING_CONSENTS=1): the consent log is out of the model's reach. It sits in the Claude config
+// directory, which acceptEdits writes without a prompt, so a write there could grant a consent. The name is the one of
+// src/lib/standing-consents.ts. A write to the log (or a link to it), or a Bash, PowerShell or Monitor command that names
+// it in any letter case or runs `consent grant` (through any entry point, and by design also as text of another command),
+// is denied. These are name checks: a write that reaches the log without naming it (a glob, a variable, a script the model
+// writes and runs) is not caught. The log path is resolved as the kernel reaches it (walkKernelPath).
+const CONSENT_LOG_NAME = 'consents.jsonl';
+function evaluateConsentLogGuard(toolName, data, directory) {
+  if (process.env.OMC_STANDING_CONSENTS !== '1') return null;
+  try {
+    const logPath = walkKernelPath(join(getClaudeConfigDir(), CONSENT_LOG_NAME), directory);
+    if (logPath === null) return null;
+    const cwd = typeof data.cwd === 'string' && data.cwd !== '' ? data.cwd : directory;
+    let hit = false;
+    if (isWriteTool(toolName)) {
+      // A file system that ignores letter case (macOS, Windows) reads any case of the name as the log, and the log may not exist yet.
+      hit = writeTargetPaths(toolName, data, directory).some((target) => walkKernelPath(target, cwd)?.toLowerCase() === logPath.toLowerCase());
+    } else if (toolName === 'Bash' || toolName === 'PowerShell' || toolName === 'Monitor') {
+      const command = (data.tool_input ?? data.toolInput)?.command;
+      hit = typeof command === 'string' && (command.toLowerCase().includes(CONSENT_LOG_NAME) || /\bconsent\s+grant\b/i.test(command));
+    }
+    if (!hit) return null;
+    return {
+      continue: true,
+      hookSpecificOutput: {
+        hookEventName: 'PreToolUse',
+        permissionDecision: 'deny',
+        permissionDecisionReason: '[CONSENT] The standing consent log is written only by the user, through omc consent grant in a terminal. This call is refused.',
+      },
+    };
+  } catch { return null; }
 }
 
 // Opt-in secrets group (OMC_ENABLE_TOOLS=secrets): secret_request is for the main session only. A subagent that asks for a secret
@@ -4136,6 +4170,14 @@ async function main() {
       }
     }
 
+    // Opt-in standing consents (OMC_STANDING_CONSENTS=1): a direct write to the consent log by name, or a grant command, is refused.
+    const consentLogDeny = evaluateConsentLogGuard(toolName, data, directory);
+    if (consentLogDeny) {
+      consentLogDeny.hookSpecificOutput.permissionDecisionReason = denialReasonWithCounter('consent-log-guard', consentLogDeny.hookSpecificOutput.permissionDecisionReason, data, stateDir);
+      emitPreToolUseOutput(consentLogDeny, data);
+      return;
+    }
+
     // Opt-in plan write guard (OMC_PLANNER_WRITE_GUARD=1): the planner may write only plan files.
     if (isWriteTool(toolName)) {
       const reviewRecordsDeny = evaluateReviewRecordsGuard(toolName, data, directory, stateDir);
@@ -4203,6 +4245,8 @@ async function main() {
         sessionId: typeof data.session_id === 'string' ? data.session_id : '',
         agentId: typeof data.agent_id === 'string' ? data.agent_id : '',
         stateDir,
+        // A subagent reads only its own transcript: without one its history is '' (see historyPathOf).
+        transcriptPath: historyPathOf(typeof data.transcript_path === 'string' ? data.transcript_path : '', typeof data.session_id === 'string' ? data.session_id : '', typeof data.agent_id === 'string' ? data.agent_id : ''),
       });
       if (contentSession) contentDecision = preToolContentDecision(contentSession, { toolName, toolInput: data.toolInput || data.tool_input || {} });
     } catch { /* the content rules are skipped for this call */ }
@@ -4272,6 +4316,29 @@ async function main() {
           return;
         }
       } catch { /* fail-open */ }
+    }
+
+    // Opt-in public boundary (OMC_PUBLIC_BOUNDARY=1): private text must not leave the machine through gh, git push or a
+    // GitHub MCP write. A push whose commits cannot be read is refused: the check is not skipped.
+    if (process.env.OMC_PUBLIC_BOUNDARY === '1') {
+      const { publicBoundaryDenial } = await import('./lib/public-boundary.mjs');
+      const boundaryReason = publicBoundaryDenial({
+        toolName,
+        toolInput: data.tool_input ?? data.toolInput ?? {},
+        cwd: directory,
+        configPath: join(getClaudeConfigDir(), '.omc-config.json'),
+      });
+      if (boundaryReason) {
+        emitPreToolUseOutput({
+          continue: true,
+          hookSpecificOutput: {
+            hookEventName: 'PreToolUse',
+            permissionDecision: 'deny',
+            permissionDecisionReason: denialReasonWithCounter('public-boundary', boundaryReason, data, stateDir),
+          },
+        }, data);
+        return;
+      }
     }
 
     // Opt-in shell checks (OMC_SHELL_CHECKS=1) for Bash and PowerShell commands, and for the file writers whose path field
@@ -4347,6 +4414,16 @@ async function main() {
           }, data);
           return;
         }
+      } catch { /* fail-open */ }
+    }
+
+    // Opt-in automatic checkpoints and first-write turn saves (OMC_AUTO_CHECKPOINT=1, OMC_AUTO_COMMIT=1). Only calls that
+    // pass the checks above reach this point. Fail-open: the tool runs whatever happens here.
+    if (process.env.OMC_AUTO_CHECKPOINT === '1' || process.env.OMC_AUTO_COMMIT === '1') {
+      try {
+        const { onPreTool } = await import('./lib/auto-checkpoint.mjs');
+        const sessionId = typeof data.session_id === 'string' ? data.session_id : typeof data.sessionId === 'string' ? data.sessionId : '';
+        await onPreTool({ sessionId, toolName, agentId: data.agent_id ?? data.agentId, cwd: directory, stateDir });
       } catch { /* fail-open */ }
     }
 

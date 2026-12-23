@@ -65,6 +65,9 @@ describe("PreToolUse refusal of the egress tools follows the session of the hook
     "mcp__plugin_omc_t__acp_run",
     "mcp__plugin_omc_t__effect_commit",
     "mcp__plugin_omc_t__generate_image",
+    "mcp__plugin_omc_t__x_read",
+    "mcp__plugin_omc_t__video_generate",
+    "mcp__plugin_omc_t__music_generate",
   ])("refuses %s when the hook input session is off-record, whatever CLAUDE_CODE_SESSION_ID says", (tool) => {
     expect(hookOutput(OFF, ON, tool)).toContain('"permissionDecision":"deny"');
   });
@@ -75,6 +78,10 @@ describe("PreToolUse refusal of the egress tools follows the session of the hook
 
   it("does not refuse an unmarked session although CLAUDE_CODE_SESSION_ID is off-record", () => {
     expect(hookOutput(ON, OFF, "mcp__plugin_omc_t__telegram_send_file")).not.toContain('"permissionDecision":"deny"');
+  });
+
+  it("allows x_read in a session on record, although CLAUDE_CODE_SESSION_ID is off-record", () => {
+    expect(hookOutput(ON, OFF, "mcp__plugin_omc_t__x_read")).not.toContain('"permissionDecision":"deny"');
   });
 
   it("does not refuse a tool outside the egress list in the off-record session", () => {

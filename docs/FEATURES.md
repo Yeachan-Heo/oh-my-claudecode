@@ -464,6 +464,46 @@ The file engine runs without `OMC_*` variables and without credential variables:
 - The `model` variant of `OMC_VOICE_REWRITE` runs `claude` with no tools, no settings, no MCP servers, in an empty directory (on Windows through `cmd.exe`, so a `claude.cmd` shim can start), and kills its whole process group on timeout or on an over-long reply.
 - Needs `ffmpeg` and a built `dist/`.
 
+## Meetings
+
+Off by default. A meeting keeps a transcript of spoken lines and running notes, and can be joined from the terminal or from Discord. Everything needs `OMC_MEETINGS=1`.
+
+### Switches
+
+- `OMC_MEETINGS=1`: turns the meetings commands on. The `meetings` MCP tool is registered only with this switch and with `OMC_ENABLE_TOOLS` naming `meetings`.
+- `OMC_DISCORD_VOICE=1` (with `OMC_MEETINGS=1`): starts the Discord voice channel with the bot token of the notification config. Nothing of the Discord libraries loads with either switch unset. The channel runs only inside the reply listener daemon, so it needs replies enabled (`OMC_REPLY_ENABLED=true`, or `enabled` in the notification config file) and tmux or Herdr; without them nothing starts. A daemon that is already running does not read new switches, so restart it after you change them. Speech recognition needs `OMC_VOICE_STT_CMD` or `OMC_VOICE_STT_URL` (see [Speech recognition](#speech-recognition)): without one, each utterance is lost. Errors of the channel go to the daemon log (`reply-listener.log`). Each voice connection gets its own meeting id, which `/vc join` and `/vc status` report and the daemon log records; `omc meet transcript list` lists the meetings, and `omc meet transcript status <id>` shows the lines of one.
+- `OMC_DISCORD_VOICE_CHANNELS`: comma-separated Discord channel ids the bot may join. Unset means none.
+- `OMC_DISCORD_VOICE_FOLLOW`: comma-separated Discord user ids whose speech is transcribed. Unset means none.
+- `OMC_DISCORD_VOICE_AUTOJOIN=1`: joins an allowed channel when a followed user enters it. Off unless set.
+
+The libraries of these two features (`@discordjs/ws`, `@discordjs/rest`, `@discordjs/voice`, `opusscript` and `playwright`) are not part of the default install. Install them into the OMC package directory before you turn the switches on; without them the feature fails when it starts with a module-not-found or "not installed" error. `@discordjs/voice` needs Node 22.12 or newer: install it with `npm install @discordjs/voice@0.19.2` in the OMC package directory.
+
+### Speech recognition
+
+The Discord voice channel turns each utterance into text with a recognizer you configure. When both are set, `OMC_VOICE_STT_CMD` is used.
+
+| Variable | Default | Behavior |
+|----------|---------|----------|
+| `OMC_VOICE_STT_CMD` | none | Argv template with `{audio_path}`; prints the text on stdout. Run without a shell, without `OMC_*` and credential variables. |
+| `OMC_VOICE_STT_URL` | none | OpenAI-compatible `/v1/audio/transcriptions` endpoint. Must be `https://`, or `http://` only for `localhost`, `127.0.0.1` or `::1`; any other URL is refused before a request is sent. The response is read up to 256 KiB. |
+| `OMC_VOICE_STT_KEY` | none | Bearer token for `OMC_VOICE_STT_URL`. Never printed. |
+| `OMC_VOICE_LANG` | `en` | Language sent to the `OMC_VOICE_STT_URL` endpoint. |
+
+### Commands
+
+- `omc meet transcript start <id> [--notes-interval <minutes>]`: records the meeting and writes notes every interval (5 minutes by default) until stopped.
+- `omc meet transcript add <id> <speaker> <text...>`: appends one spoken line.
+- `omc meet transcript list`: the meetings with a transcript, newest first, each running or ended. A Discord voice meeting is ended when its connection leaves or is dropped, after the lines queued before that are written. Stopping the daemon ends it at once instead and drops the lines not yet recognised; the log counts them.
+- `omc meet transcript status <id>`: the number of lines and whether the meeting ended.
+- `omc meet transcript stop <id>`: ends the meeting. A last notes pass runs, and no more lines are accepted.
+- `omc meet join <provider> <url> --name <name> [--mic on|off]`: joins a Teams or Zoom meeting as a guest in the browser profile. The flow stops at a login, a verification code, a passcode, a CAPTCHA or an admission by the organiser and reports it for the person to handle.
+- `omc meet slack-huddle <url>`: joins a Slack huddle in the browser profile of a dedicated account, with the microphone muted.
+- In Discord, `/vc join`, `/vc leave` and `/vc status` act on the voice channel of the server. Only the users in the Discord allow-list of the notification config may run them.
+
+### Where the data is
+
+Transcripts, notes and the browser profiles (with their logins) are in `<config dir>/.omc/meetings`. The directory is created owner-only (mode 0700) and the transcript files are written owner-only (0600). Nothing deletes them: remove the files of a meeting by hand when they are no longer needed.
+
 ## Jev Task-Size Configuration
 
 Optional environment variables to customize heavy-mode suppression in active task-size mode (`OMC_JEV=task-size:active`). By default, `keyword-detector.mjs` drops heavy modes (`ralph`, `autopilot`, `ralplan`) when Jev answers `small` with confidence ≥ 0.9 AND the classifier agrees or a size prefix is found. Slash commands at prompt start are never suppressed.

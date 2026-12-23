@@ -32,6 +32,7 @@ import { atomicWriteFileSync, getStateFileLockFailureMessage, recoverEmergencySt
 import { readStdin } from './lib/stdin.mjs';
 import { checkOwner, ownershipMode, resolveHostPid } from './lib/session-owner.mjs';
 import { clearDeckEntry } from './lib/deck-events.mjs';
+import { undeliveredParts } from './lib/hook-context-dedup.mjs';
 import { resolveOmcStateRoot, resolveSessionStatePathsForHook } from './lib/state-root.mjs';
 import { parseWorkflowInvocation, selectWorkflowProfile, createWorkflowState, isValidWorkflowTrackingState, isWorkflowRuntimeSupported, resolveWorkflowStagePrompt, takeWorkflowTranscriptFailure } from './lib/workflow-profile-runtime.mjs';
 import { JEV_POINTS } from './lib/jev-points.mjs';
@@ -2580,6 +2581,14 @@ async function main() {
       if (recordCommand === 'off' && !recorded) finishOffRecordNotice = attachOffRecordNotice();
     }
 
+    // Opt-in automatic checkpoints and turn commits (OMC_AUTO_CHECKPOINT=1, OMC_AUTO_COMMIT=1): start the turn. Fail-open.
+    if (process.env.OMC_AUTO_CHECKPOINT === '1' || process.env.OMC_AUTO_COMMIT === '1') {
+      try {
+        const { onTurn } = await import('./lib/auto-checkpoint.mjs');
+        await onTurn({ sessionId, prompt, cwd: directory, stateDir: join(omcRoot, 'state') });
+      } catch { /* fail-open */ }
+    }
+
     // Strip pasted system-echo blocks BEFORE any mode-keyword dispatch runs.
     // This covers both the hasActionableKeyword() call sites AND alternative
     // matchers (e.g. isAntiSlopCleanupRequest) that bypass it. The helper
@@ -3183,9 +3192,13 @@ async function main() {
       }
     }
 
+    const transcriptPath = data.transcript_path || data.transcriptPath || '';
     if (resolved.length === 0 && additionalContextParts.length > 0) {
       if (listNotes.text) listNotes.commit();
-      console.log(JSON.stringify(createHookOutput(additionalContextParts.join(''))));
+      const fresh = undeliveredParts(additionalContextParts, transcriptPath, 'UserPromptSubmit');
+      console.log(JSON.stringify(fresh.length > 0
+        ? createHookOutput(fresh.join(''))
+        : { continue: true, suppressOutput: true }));
       quota?.commit();
       commitTaskSizeNotes();
       return;
@@ -3215,7 +3228,10 @@ async function main() {
 
     if (additionalContextParts.length > 0) {
       if (listNotes.text) listNotes.commit();
-      console.log(JSON.stringify(createHookOutput(additionalContextParts.join(''))));
+      const fresh = undeliveredParts(additionalContextParts, transcriptPath, 'UserPromptSubmit');
+      console.log(JSON.stringify(fresh.length > 0
+        ? createHookOutput(fresh.join(''))
+        : { continue: true, suppressOutput: true }));
       quota?.commit();
       commitTaskSizeNotes();
       return;

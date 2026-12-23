@@ -15,10 +15,10 @@ import { OPT_IN_GROUPS } from '../../../scripts/lib/tool-groups.mjs';
 const PROJECT_ROOT = join(import.meta.dirname, '../../..');
 const ALL_GROUPS = OPT_IN_GROUPS.join(',');
 
-// The environment of the budget tests: every opt-in group on, plus every gate switch the tree knows. A switch that a
-// registration checks (OMC_ACP for acp_run) belongs here; a tree with a new gate adds it to this object. A provider key
-// (FAL_KEY) and a fal model per kind in the config file (written in beforeAll) register the media tools, so both are set here too.
-const ALL_GATES = { OMC_ENABLE_TOOLS: ALL_GROUPS, OMC_ACP: '1', FAL_KEY: 'test-key' };
+// The environment of the budget and index tests: every opt-in group on, plus every gate switch the tree knows (OMC_ACP for acp,
+// OMC_MEETINGS for meetings). A registration gated by a new OMC_* switch adds it to this object.
+// A provider key (FAL_KEY) and a fal model per kind in the config file (written in beforeAll) register the media tools.
+const ALL_GATES = { OMC_ENABLE_TOOLS: ALL_GROUPS, OMC_ACP: '1', OMC_MEETINGS: '1', FAL_KEY: 'test-key' };
 
 /** A registered tool of the given category: the index reads only the name and the category. */
 const tool = (name: string, category: string): ToolDef => ({ name, category }) as unknown as ToolDef;
@@ -114,6 +114,7 @@ const BUDGET_BYTES: Record<string, number> = {
   review: 3000,
   secrets: 1100,
   media: 2400, // video_generate and music_generate with FAL_KEY and the fal models written in beforeAll; estimated by hand, not measured yet
+  meetings: 1600,
 };
 
 let savedHome: string | undefined;
@@ -233,7 +234,7 @@ describe('OMC_ENABLE_TOOLS budget', () => {
 
   it('names every group that this tree registers behind a gate or by plain enablement, under every gate on', () => {
     expect(optInInstructions(buildAllTools(ALL_GATES))).toBe(
-      'Opt-in tool groups on: sqlite, mermaid, archive, conflict, github, gitlab, telegram, codegraph, hindsight, research, ssh, ssh-files, remote, image, path, geoip, memory-directives, acp, binary, edit, debug, patch, encoding, sandbox, effect, artifact, x, custom, document, review, secrets, media',
+      'Opt-in tool groups on: sqlite, mermaid, archive, conflict, github, gitlab, telegram, codegraph, hindsight, research, ssh, ssh-files, remote, image, path, geoip, memory-directives, acp, binary, edit, debug, patch, encoding, sandbox, effect, artifact, x, custom, document, review, secrets, media, meetings',
     );
   });
 
@@ -299,9 +300,20 @@ describe('OMC_ENABLE_TOOLS budget', () => {
   it('gives the acp instruction only together with the ACP switch, as it registers acp_run only then', () => {
     expect(optInInstructions(buildAllTools({ OMC_ENABLE_TOOLS: 'acp' }))).toBeUndefined();
     expect(optInInstructions(buildAllTools({ OMC_ENABLE_TOOLS: 'acp', OMC_ACP: '1' }))).toBe('Opt-in tool groups on: acp');
-    expect(
-      optInInstructions(buildAllTools({ OMC_ENABLE_TOOLS: 'acp', OMC_ACP: '1', OMC_DISABLE_TOOLS: 'acp' })),
-    ).toBeUndefined();
+    expect(optInInstructions(buildAllTools({ OMC_ENABLE_TOOLS: 'acp', OMC_ACP: '1', OMC_DISABLE_TOOLS: 'acp' }))).toBeUndefined();
+  });
+
+  it('gives the meetings instruction only together with the OMC_MEETINGS switch', () => {
+    expect(optInInstructions(buildAllTools({ OMC_ENABLE_TOOLS: 'meetings' }))).toBeUndefined();
+    expect(optInInstructions(buildAllTools({ OMC_ENABLE_TOOLS: 'meetings', OMC_MEETINGS: '1' }))).toBe('Opt-in tool groups on: meetings');
+    expect(optInInstructions(buildAllTools({ OMC_ENABLE_TOOLS: 'meetings', OMC_MEETINGS: '1', OMC_DISABLE_TOOLS: 'meetings' }))).toBeUndefined();
+  });
+
+  it('lists every registered gated group under ALL_GATES, so a forgotten switch fails here', () => {
+    const index = optInInstructions(buildAllTools(ALL_GATES)) ?? '';
+    for (const group of ['acp', 'binary', 'memory-directives', 'artifact', 'conflict', 'meetings']) {
+      expect(index, group).toContain(group);
+    }
   });
 });
 

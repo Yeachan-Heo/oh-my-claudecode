@@ -3,7 +3,7 @@
 //
 // The file is streamed line by line. A line that is not a JSON object is counted in `skipped` and left out.
 // Each record gives one entry per content block:
-//   { ts, role, model, kind, tool, toolUseId, target, targetKey, input, text, chars, usage, messageId, isSidechain, agent, line,
+//   { ts, role, model, kind, tool, toolUseId, target, targetKey, input, inputJson, text, chars, usage, messageId, isSidechain, agent, line,
 //     origin, entrypoint, isMeta, sessionId, cwd }
 // A tool_result entry also has `isError`: the is_error flag of its block (a failed tool call).
 // kind: 'user' (text the user typed), 'meta' (user-role text that the transcript marks as not typed by the user: isMeta,
@@ -14,18 +14,22 @@
 // 'tool_result', 'image', 'compaction'.
 // `target` of a tool_use entry is the first target field of its input, and `targetKey` names that field (file_path, path,
 // notebook_path, command, pattern, url or description); both are null for other entries.
+// `input` is the input object of a tool call; it is null on other kinds, and when the input of a call is not an object.
 // `usage` is set on the first entry of a record only, so a sum over entries counts a record once.
-// `input` is the serialized input of a tool call, kept only when the read asks for it (`withInput`), otherwise null. `origin` is the object the host writes for a message (or null), `entrypoint` the host
+// `inputJson` is the serialized input of a tool call, kept only when the read asks for it (`withInput`), otherwise null. `origin` is the object the host writes for a message (or null), `entrypoint` the host
 // entrypoint string (or null), `isMeta` the record's meta flag, `sessionId` and `cwd` the record's session and working directory.
 // `line` numbers the records of one file from 1 (lines that are not JSON objects are not numbered), so the entries
 // of one record share it. `agent` is the subagent file name (agent-<id>) for entries read from a subagent transcript, otherwise null.
 //
+// readTranscript also returns `lastAssistantText` (the last assistant text of the main session) and `filesTouched`
+// (the unique paths of Write, Edit and NotebookEdit calls that did not fail, in order of first use).
+//
 // Format probe: `node scripts/lib/transcript-reader.mjs --stats <file>` prints the counts of usage rows, repeated
 // message ids, sidechain rows and compaction rows as JSON. `--owner-stats <file>` prints the origin kinds and entrypoints of the user records.
-import { createReadStream } from 'node:fs';
+import { accessSync, constants as fsConstants, createReadStream } from 'node:fs';
 import { readdir, stat } from 'node:fs/promises';
 import { homedir } from 'node:os';
-import { join, resolve } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
 import { pathToFileURL } from 'node:url';
 import { getClaudeConfigDir } from './config-dir.mjs';
@@ -70,6 +74,8 @@ function isTaskNotification(record, text) {
   if (!TASK_NOTIFICATION_ENVELOPE.test(trimmed)) return false;
   return record.promptSource === 'system' || (record.promptSource !== 'typed' && SYSTEM_NOTIFICATION_HEADER.test(trimmed));
 }
+// Tools whose target is a file the session changed.
+const WRITE_TOOLS = new Set(['Write', 'Edit', 'NotebookEdit']);
 
 // Text of a tool result: a plain string, or the text blocks of a content array.
 function resultText(content) {
@@ -81,7 +87,7 @@ function resultText(content) {
     .join('\n');
 }
 
-// Entries of one record (one JSONL line). The serialized tool input is kept only with `withInput`.
+// Entries of one record (one JSONL line). The serialized tool input (`inputJson`) is kept only with `withInput`.
 export function entriesOf(record, agent = null, withInput = false) {
   const ts = typeof record.timestamp === 'string' ? record.timestamp : null;
   const isSidechain = record.isSidechain === true;
@@ -93,7 +99,7 @@ export function entriesOf(record, agent = null, withInput = false) {
     cwd: typeof record.cwd === 'string' ? record.cwd : null,
   };
   if (record.type === 'system' && record.subtype === 'compact_boundary') {
-    return [{ ts, role: 'system', model: null, kind: 'compaction', tool: null, toolUseId: null, target: null, input: null, text: null, chars: 0, usage: null, messageId: null, isSidechain, agent, ...host }];
+    return [{ ts, role: 'system', model: null, kind: 'compaction', tool: null, toolUseId: null, target: null, input: null, inputJson: null, text: null, chars: 0, usage: null, messageId: null, isSidechain, agent, ...host }];
   }
   const message = isObject(record.message) ? record.message : {};
   const role = typeof message.role === 'string' ? message.role : (typeof record.type === 'string' ? record.type : null);
@@ -107,7 +113,7 @@ export function entriesOf(record, agent = null, withInput = false) {
   const entries = [];
   for (const block of blocks) {
     if (!isObject(block)) continue;
-    const base = { ts, role, model, tool: null, toolUseId: null, target: null, targetKey: null, input: null, text: null, chars: 0, messageId, isSidechain, agent, ...host };
+    const base = { ts, role, model, tool: null, toolUseId: null, target: null, targetKey: null, input: null, inputJson: null, text: null, chars: 0, messageId, isSidechain, agent, ...host };
     if (block.type === 'text' && typeof block.text === 'string') {
       const kind = role === 'user' ? (meta ? 'meta' : isTaskNotification(record, block.text) ? 'notification' : isSystemNotice(record, block.text) ? 'meta' : 'user') : 'text';
       entries.push({ ...base, kind, text: block.text, chars: block.text.length });
@@ -116,7 +122,7 @@ export function entriesOf(record, agent = null, withInput = false) {
     } else if (block.type === 'tool_use') {
       const serialized = JSON.stringify(block.input ?? null) ?? '';
       const named = targetOf(block.input);
-      entries.push({ ...base, kind: 'tool_use', tool: typeof block.name === 'string' ? block.name : null, toolUseId: typeof block.id === 'string' ? block.id : null, target: named?.value ?? null, targetKey: named?.key ?? null, input: withInput ? serialized : null, chars: serialized.length });
+      entries.push({ ...base, kind: 'tool_use', tool: typeof block.name === 'string' ? block.name : null, toolUseId: typeof block.id === 'string' ? block.id : null, target: named?.value ?? null, targetKey: named?.key ?? null, input: isObject(block.input) ? block.input : null, inputJson: withInput ? serialized : null, chars: serialized.length });
     } else if (block.type === 'tool_result') {
       const text = resultText(block.content);
       entries.push({ ...base, kind: 'tool_result', toolUseId: typeof block.tool_use_id === 'string' ? block.tool_use_id : null, isError: block.is_error === true, text, chars: text.length });
@@ -128,10 +134,29 @@ export function entriesOf(record, agent = null, withInput = false) {
   return entries;
 }
 
+// Text of the last assistant text entry of the main session; sidechain rows are left out.
+function lastAssistantTextOf(entries) {
+  for (let i = entries.length - 1; i >= 0; i -= 1) {
+    const entry = entries[i];
+    if (entry.kind === 'text' && !entry.isSidechain) return entry.text;
+  }
+  return null;
+}
+
+// Unique paths of the Write, Edit and NotebookEdit calls that did not fail, in order of first use.
+function filesTouchedOf(entries) {
+  const failed = new Set(entries.filter((entry) => entry.kind === 'tool_result' && entry.isError).map((entry) => entry.toolUseId));
+  const paths = new Set();
+  for (const entry of entries) {
+    if (entry.kind === 'tool_use' && WRITE_TOOLS.has(entry.tool) && entry.target && !failed.has(entry.toolUseId)) paths.add(entry.target);
+  }
+  return [...paths];
+}
+
 // Reads a transcript file. Throws the file system error when the file cannot be read (ENOENT for a missing file).
 // With `dedupeUserPrompts`, a user entry with the same timestamp and text as an earlier one is left out and counted in `duplicates`:
-// host compaction rewrites the user rows of a session, so the same prompt can appear twice. With `withInput`, tool entries keep their
-// serialized input (the default keeps memory low for long sessions).
+// host compaction rewrites the user rows of a session, so the same prompt can appear twice. With `withInput`, tool entries also keep their
+// serialized input in `inputJson`.
 export async function readTranscript(file, { agent = null, dedupeUserPrompts = false, withInput = false } = {}) {
   await stat(file);
   const entries = [];
@@ -155,7 +180,7 @@ export async function readTranscript(file, { agent = null, dedupeUserPrompts = f
       entries.push({ ...entry, line: records });
     }
   }
-  return { entries, skipped, records, duplicates };
+  return { entries, skipped, records, duplicates, lastAssistantText: lastAssistantTextOf(entries), filesTouched: filesTouchedOf(entries) };
 }
 
 function toEpochMs(value) {
@@ -238,6 +263,50 @@ export async function listTranscripts({
     if (mtimeMs >= lower && mtimeMs <= upper) listed.push({ ...candidate, mtimeMs });
   }
   return listed.sort((a, b) => a.mtimeMs - b.mtimeMs || (a.file < b.file ? -1 : a.file > b.file ? 1 : 0));
+}
+
+// A subagent writes its own transcript, <session>/subagents/agent-<agent_id>.jsonl, while transcript_path names the main session's
+// transcript. A subagent never reads the main transcript: when its own file cannot be read, the history is '' (no transcript).
+// Without an agent id the main transcript is the history.
+export function historyPathOf(transcriptPath, sessionId, agentId) {
+  if (!agentId) return transcriptPath;
+  const file = join(dirname(transcriptPath), sessionId, 'subagents', `agent-${agentId}.jsonl`);
+  try {
+    accessSync(file, fsConstants.R_OK);
+    return file;
+  } catch {
+    return '';
+  }
+}
+
+/** The bytes a tail read takes from the end of a transcript: the last user message and the last tool calls of a session. */
+export const TRANSCRIPT_TAIL_BYTES = 2 * 1024 * 1024;
+
+/**
+ * Reads the entries of the last `maxBytes` of a transcript, for the keys that need only its end. The line the cut falls in is
+ * dropped. A transcript smaller than the cap is read whole. Throws the file system error when the file cannot be read.
+ */
+export async function readTranscriptTail(file, { maxBytes = TRANSCRIPT_TAIL_BYTES } = {}) {
+  const { size } = await stat(file);
+  const start = Math.max(0, size - maxBytes);
+  const entries = [];
+  let skipped = 0;
+  let records = 0;
+  const lines = createInterface({ input: createReadStream(file, { encoding: 'utf8', start }), crlfDelay: Infinity });
+  let cut = start > 0;
+  for await (const raw of lines) {
+    if (cut) {
+      cut = false;
+      continue;
+    }
+    if (!raw.trim()) continue;
+    let record;
+    try { record = JSON.parse(raw); } catch { skipped += 1; continue; }
+    if (!isObject(record)) { skipped += 1; continue; }
+    records += 1;
+    for (const entry of entriesOf(record, null)) entries.push({ ...entry, line: records });
+  }
+  return { entries, skipped, records, truncated: start > 0 };
 }
 
 // Counts for the format probe. Each count is per record, not per entry.

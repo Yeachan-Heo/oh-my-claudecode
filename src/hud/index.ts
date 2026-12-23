@@ -67,6 +67,7 @@ import { spawn } from "child_process";
 import { fileURLToPath } from "url";
 import { getOmcRoot } from "../lib/worktree-paths.js";
 import { offRecordMarkedSync } from "../../scripts/lib/off-record-gate.mjs";
+import { claimAttentionRefresh, readAttentionForHud } from "../features/attention/index.js";
 import { getClaudeConfigDir, getUpdateCheckCachePath } from "../utils/config-dir.js";
 
 hardenWindowsExeSearch();
@@ -280,6 +281,30 @@ function spawnSessionSummaryScript(
         error instanceof Error ? error.message : error,
       );
     }
+  }
+}
+
+/**
+ * Start the attention refresh of `cwd` in the background, by a detached `omc attention --refresh-cache`. Like the session
+ * summary, the HUD never waits for it. Each statusline render is a new process, so the window is kept in the state root
+ * (claimAttentionRefresh), not in memory.
+ */
+function spawnAttentionRefresh(cwd: string): void {
+  // In compiled output: dist/hud/index.js -> ../cli/index.js
+  const cliPath = join(dirname(fileURLToPath(import.meta.url)), "..", "cli", "index.js");
+  if (!existsSync(cliPath) || !claimAttentionRefresh(cwd)) return;
+
+  try {
+    const child = spawn(process.execPath, [cliPath, "attention", "--refresh-cache"], {
+      cwd,
+      stdio: "ignore",
+      detached: true,
+      windowsHide: true,
+      env: process.env,
+    });
+    child.unref();
+  } catch {
+    // The HUD keeps showing the cache it has; the next claim after the window starts a refresh again.
   }
 }
 
@@ -554,6 +579,9 @@ async function mainImpl(watchMode = false, skipInit = false): Promise<void> {
       ? (await import("./metric-charts.js")).readVisibleMetricCharts(cwd, currentSessionId)
       : null;
     const jevState = config.elements.jev ? readJevStateForHud(process.env, Date.now(), settings) : null;
+    const attentionOn = config.elements.attention === true;
+    if (attentionOn && process.env.OMC_ATTENTION === "1") spawnAttentionRefresh(cwd);
+    const attention = attentionOn ? readAttentionForHud(process.env, cwd) : null;
     const contextPercent = getContextPercent(stdin);
     const payloadEstimate = estimatePayloadFromTranscriptPath(resolvedTranscriptPath);
 
@@ -635,6 +663,7 @@ async function mainImpl(watchMode = false, skipInit = false): Promise<void> {
       // The journals are read only when the element is shown: a status line with the element off would parse them on every refresh for nothing.
       accountSession: accountsDir !== null,
       accountPool: accountsDir && config.elements.accountPool !== false ? accountPoolView(accountsDir, stdin.session_id ?? null, Date.now()) : null,
+      attention,
       payloadEstimate,
       sessionId: stdin.session_id,
     };

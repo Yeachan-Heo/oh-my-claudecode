@@ -1,7 +1,8 @@
 /**
  * Memory index: a derived SQLite FTS5 database per project over wiki
  * pages, project memory notes and directives, and the notepad. With
- * OMC_EMBED_URL set, it also keeps one vector per text.
+ * OMC_EMBED_URL set, it also keeps one vector per text. An off-record session (docs/JEV.md) uses keyword search only:
+ * it sends no text to the embedding provider.
  *
  * The index is read only when OMC_MEMORY_INDEX=1. It is rebuilt when the source
  * files change (name, size and mtime of each file), into a temporary file that
@@ -22,6 +23,7 @@ import {
   readEmbedConfig,
   type EmbedConfig,
 } from '../../lib/embed-client.js';
+import { isOffRecordEgress } from '../../../scripts/lib/off-record-gate.mjs';
 import { getNotepadPath, readNotepad } from '../notepad/index.js';
 import { loadProjectMemory, readableMemoryPath } from '../project-memory/storage.js';
 import { getWikiDir, isPageFilename, parseFrontmatter, readAllPages } from './storage.js';
@@ -658,8 +660,12 @@ function decodeVector(blob: Buffer): Float32Array {
   return new Float32Array(new Uint8Array(blob).buffer);
 }
 
-/** The embedding configuration, or null when vectors are off. A bad configuration turns them off with one warning. */
+/**
+ * The embedding configuration, or null when vectors are off: in an off-record session, and for a bad configuration (one warning).
+ * Every embedding request goes through here, so the off-record gate covers the index build and both query paths.
+ */
 function configuredEmbedding(): EmbedConfig | null {
+  if (isOffRecordEgress({ sessionId: process.env.CLAUDE_CODE_SESSION_ID })) return null;
   try {
     return readEmbedConfig();
   } catch (error) {

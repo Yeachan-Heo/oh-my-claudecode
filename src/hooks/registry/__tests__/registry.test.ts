@@ -21,23 +21,16 @@ function loadInstalledHooksJson(): HooksJson {
   return raw.hooks;
 }
 
-/**
- * Every installed hook with the registry order it takes: its position among the
- * hooks sharing its event and matcher, in hooks.json array order.
- */
+/** Installed commands with their position among all same-matcher groups of an event. */
 function installedHooks(hooksJson: HooksJson) {
-  const hooks: { event: string; matcher: string; order: number; timeout?: number }[] = [];
-  for (const [event, groups] of Object.entries(hooksJson)) {
-    const positions = new Map<string, number>();
-    for (const group of groups) {
-      for (const hook of group.hooks) {
-        const order = positions.get(group.matcher) ?? 0;
-        positions.set(group.matcher, order + 1);
-        hooks.push({ event, matcher: group.matcher, order, timeout: hook.timeout });
-      }
-    }
-  }
-  return hooks;
+  return Object.entries(hooksJson).flatMap(([event, groups]) =>
+    [...new Set(groups.map((group) => group.matcher))].flatMap((matcher) =>
+      groups
+        .filter((group) => group.matcher === matcher)
+        .flatMap((group) => group.hooks)
+        .map((hook, order) => ({ event, matcher, order, hook })),
+    ),
+  );
 }
 
 describe('hook registry — derivation from installed hooks.json (#3707)', () => {
@@ -46,14 +39,13 @@ describe('hook registry — derivation from installed hooks.json (#3707)', () =>
 
   it('covers every installed command exactly once, in declared order', () => {
     const installed = installedHooks(hooksJson);
-    for (const hook of installed) {
+    for (const { event, matcher, order, hook } of installed) {
       const matches = registry.filter(
-        (e) =>
-          e.event === hook.event &&
-          e.matcher === hook.matcher &&
-          e.order === hook.order,
+        (e) => e.event === event && e.matcher === matcher && e.order === order,
       );
-      expect(matches).toHaveLength(1);
+      expect(matches.map((e) => e.entrypoint)).toEqual([
+        parseEntrypointCommand(hook.command, hook.args)?.entrypoint,
+      ]);
     }
     expect(registry.length).toBe(installed.length);
     expect(installed.length).toBeGreaterThan(0);
@@ -92,12 +84,9 @@ describe('hook registry — derivation from installed hooks.json (#3707)', () =>
   });
 
   it('mirrors installed timeouts (seconds → ms)', () => {
-    for (const hook of installedHooks(hooksJson)) {
+    for (const { event, matcher, order, hook } of installedHooks(hooksJson)) {
       const entry = registry.find(
-        (e) =>
-          e.event === hook.event &&
-          e.matcher === hook.matcher &&
-          e.order === hook.order,
+        (e) => e.event === event && e.matcher === matcher && e.order === order,
       );
       expect(entry?.timeoutMs).toBe((hook.timeout ?? 0) * 1000);
     }
@@ -197,10 +186,13 @@ describe('hook registry — selection and ordering', () => {
       'SessionStart',
       undefined,
     );
-    // Two SessionStart groups share the '*' matcher; hooks.json array order (session-start, then beads-prime) decides.
-    expect(sessionStartAll.map((e) => e.entrypoint)).toEqual([
-      'session-start.mjs',
-      'beads-prime.mjs',
+    // Three SessionStart groups share the '*' matcher; hooks.json array order (session-start, beads-prime, session-archive) decides.
+    expect(
+      sessionStartAll.map((e) => [e.entrypoint, e.timeoutMs, e.async]),
+    ).toEqual([
+      ['session-start.mjs', 5000, false],
+      ['beads-prime.mjs', 10000, false],
+      ['session-archive.mjs', 30000, true],
     ]);
     const sessionStartInit = selectApplicableEntries(
       registry,
@@ -223,8 +215,12 @@ describe('hook registry — selection and ordering', () => {
       'permission-handler.mjs',
       'session-events.mjs',
     ]);
+    // The matcher also covers the edit tools and WebFetch (standing consents, #5902); other tools get only the '*' entry.
     expect(
-      selectApplicableEntries(registry, 'PermissionRequest', 'Edit').map((e) => e.entrypoint),
+      selectApplicableEntries(registry, 'PermissionRequest', 'Edit').map((e) => e.entrypoint).sort(),
+    ).toEqual(['permission-handler.mjs', 'session-events.mjs']);
+    expect(
+      selectApplicableEntries(registry, 'PermissionRequest', 'Read').map((e) => e.entrypoint),
     ).toEqual(['session-events.mjs']);
     expect(
       selectApplicableEntries(registry, 'Notification', 'idle_prompt').map((e) => e.entrypoint),
