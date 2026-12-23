@@ -17,7 +17,7 @@ The plugin ships agents, skills, command files, and one configured MCP server. A
 - [Legacy MCP Team Runtime Tools (Deprecated)](#legacy-mcp-team-runtime-tools-deprecated-opt-in-only)
 - [Agents (19 Total)](#agents-19-total)
 - [Goal Workflow UX: `/goal`, Ralph, Team, Ultragoal](#goal-workflow-ux-goal-ralph-team-ultragoal)
-- [Skills (169 Total)](#skills-169-total)
+- [Skills (170 Total)](#skills-170-total)
 - [Slash Commands](#slash-commands)
 - [Shipyard Methodology](./shipyard.md) — governed delivery & shared harness map
 - [Claude Code `/goal` Adapter Design](#claude-code-goal-adapter-design)
@@ -1092,7 +1092,6 @@ OMC_MCP_CALL=1 omc mcp call scratch echo text=hi --stdio 'node ./server.mjs'
 - `call` takes `key=value` pairs; a value that parses as JSON keeps its type (`3`, `true`, `{...}`), any other value is text. An integer beyond 2^53 stays text, so its digits are not rounded; `--args` is parsed by `JSON.parse`, which does round such numbers. `--args` takes a JSON object; a key given in both is an error
 - `servers` prints names, sources (`user`, `local`, `project` or `plugin`) and transports only, never env or header values
 - Exit codes: `0` success, `1` the server failed, the tool is unknown, the tool reported an error, or the server answered `401` (OMC keeps no OAuth tokens and does not use Claude Code's login: put a token in the server's `headers`, or make the call from a Claude Code session; for `--url` the message names no login command), `2` usage error or the switch is off
-
 ### `omc docs export`
 
 Converts a Markdown file with a local `pandoc`. The `doc-delivery` skill runs it after the user confirms the text. Before it, the skill runs `skills/doc-delivery/scripts/document-renderer.mjs` to choose a renderer from the skills advertised in the session, a saved choice in `.omc/document-renderers.json` or `--config`, or this command; it never runs or installs a renderer.
@@ -1452,7 +1451,7 @@ Autopilot continues to own cancel, resume, cleanup, state inspection, HUD, and S
 
 V1 deliberately defers `stageModels` and all model/provider/role routing, inline/no-spawn execution, dynamic commands/modes/state files, arbitrary stages/prompts/plugins and control-flow extensions, and the separate custom-skill inline-array frontmatter parser mismatch. See [ADR 03487](./adr/03487-named-autopilot-stage-profiles.md) for the decision record.
 
-## Skills (169 Total)
+## Skills (170 Total)
 
 Includes bundled workflow, utility, domain, and compatibility skills. Runtime truth comes from the builtin skill loader scanning `skills/*/SKILL.md` and expanding aliases declared in frontmatter.
 
@@ -1552,6 +1551,7 @@ Marketplace/plugin installs compact the native plugin `skills/*/SKILL.md` files 
 | `learner`                 | Retired in 5.0.0; stub points to `remember`                                    | `/oh-my-claudecode:learner`                 |
 | `loft`                    | Shipyard shape-before-steel discipline: throwaway artifacts answer design questions | `/oh-my-claudecode:loft`              |
 | `map`                     | The yard's skill map: which skill owns which job, in delivery-loop order; routes, never executes | `/oh-my-claudecode:map`                  |
+| `mcp-call`                | Call MCP server tools from the shell with `omc mcp`; mcporter only for OAuth, a daemon or codegen | `/oh-my-claudecode:mcp-call`             |
 | `mcp-setup`               | Retired in 5.0.0; stub points to Claude Code MCP configuration                 | `/oh-my-claudecode:mcp-setup`               |
 | `merge-readiness`         | Retired in 5.0.0; stub points to `omc-review`                                      | `/oh-my-claudecode:merge-readiness`         |
 | `minimal-code-discipline` | YAGNI-ladder writing-time discipline: reuse first, shortest correct diff        | `/oh-my-claudecode:minimal-code-discipline` |
@@ -1811,6 +1811,25 @@ Key contract points:
 - OMC stores durable goal ledgers and evidence under OMC-owned logical artifacts and `.omc/`-resolved paths, not hardcoded `.omx/` paths.
 
 ---
+
+## Team Custom Providers
+
+Set `OMC_TEAM_CUSTOM_PROVIDERS=1` to enable `team.customProviders` (default off; without it the section is ignored and one warning says so). Each entry names a CLI provider that `/team` workers can run:
+
+```jsonc
+"team": {
+  "customProviders": {
+    "mycli": { "binary": "mycli", "launchArgs": ["--yes"], "modelFlag": "--model" }
+  },
+  "roleRouting": { "executor": { "provider": "mycli" } }
+}
+```
+
+- `binary` (required): a bare executable name resolved on PATH. A binary that resolves into a temporary directory of the untrusted-location list is refused.
+- `installInstructions`, `launchArgs`, `modelFlag`, `effortFlag`, `promptModeFlag`, `supportsPromptMode`: how to start the CLI. A flag is one option such as `-p` or `--model`.
+- Names match `^[a-z][a-z0-9-]{0,30}$` and may not collide with a built-in provider.
+- A worker launch records the hash of its entry. Changing the entry makes a resume fail with `provider_config_changed`.
+- Only the user config may define `team.customProviders`. With the switch on, a project `.claude/omc.jsonc` that sets it makes `loadConfig` throw, as it does for `team.accounts`, because the project file comes from the repository and an entry names an executable that workers run. With the switch off the project section is ignored like the user one, with the same warning.
 
 ## Hooks System
 

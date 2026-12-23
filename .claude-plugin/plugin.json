@@ -106,6 +106,7 @@
     "./skills/maintain-formal-verification-skill/",
     "./skills/maintain-verification-skill/",
     "./skills/map/",
+    "./skills/mcp-call/",
     "./skills/mcp-setup/",
     "./skills/merge-readiness/",
     "./skills/migrate-config/",
