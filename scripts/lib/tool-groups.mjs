@@ -49,12 +49,12 @@ const DISABLE_TOOLS_GROUP_MAP = {
   'acp': 'acp',
   'binary': 'binary',
   'sandbox': 'sandbox',
+  'sandbox-run': 'sandbox-run',
   'effect': 'effect',
   'artifact': 'artifact',
+  'mem': 'mem',
   'custom': 'custom',
   'document': 'document',
-  'mem': 'mem',
-  'sandbox-run': 'sandbox-run',
 };
 
 // Groups that are off until OMC_ENABLE_TOOLS names them.
@@ -80,12 +80,12 @@ const OPT_IN_GROUPS = [
   'acp',
   'binary',
   'sandbox',
+  'sandbox-run',
   'effect',
   'artifact',
+  'mem',
   'custom',
   'document',
-  'mem',
-  'sandbox-run',
 ];
 
 function parseGroupList(value) {
