@@ -17,6 +17,13 @@ import { resolveOmcStateRoot } from '../../scripts/lib/state-root.mjs';
 import { getOmcRoot } from '../lib/worktree-paths.js';
 import { defaultPluginRoot, hookIntegrityStoreCommand, hookIntegrityVerifyCommand, packagePluginRoot } from '../cli/commands/hook-integrity.js';
 
+// When set, fileURLToPath returns this path for every URL: the test then places the module at <plugin>/bridge/cli.cjs, as the built CLI sits.
+const moduleFile = vi.hoisted(() => ({ path: null as string | null }));
+vi.mock('url', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('url')>();
+  return { ...actual, fileURLToPath: (url: string | URL) => moduleFile.path ?? actual.fileURLToPath(url) };
+});
+
 // Hook integrity (OMC_HOOK_INTEGRITY=warn|enforce). Each test builds a small plugin root in a temp dir: hooks/hooks.json registers
 // a.mjs under PreToolUse and b.mjs under PostToolUse, both run through the real scripts/run.cjs of this repository. Every hook
 // script writes a marker file, so a test sees whether the script started. HOME and the state directory point into the temp dir.
@@ -406,6 +413,27 @@ describe('hook integrity baseline and verification', () => {
     mkdirSync(bridge, { recursive: true });
     // The bundle is <plugin>/bridge/cli.cjs. A fixed climb of three directories from src/cli/commands ends above this plugin.
     expect(defaultPluginRoot(pathToFileURL(join(bridge, 'cli.cjs')).href)).toBe(plugin);
+  });
+
+  it('verify and store without a root find the plugin above the built CLI when CLAUDE_PLUGIN_ROOT is unset', async () => {
+    // hookIntegrityVerifyCommand and hookIntegrityStoreCommand must take the default root from this module's own location: the module
+    // sits at <plugin>/bridge/cli.cjs. A copy of the climb from src/cli/commands would reach the directory above the plugin instead.
+    const bridge = join(plugin, 'bridge');
+    mkdirSync(bridge, { recursive: true });
+    const savedPluginRoot = process.env.CLAUDE_PLUGIN_ROOT;
+    delete process.env.CLAUDE_PLUGIN_ROOT;
+    moduleFile.path = join(bridge, 'cli.cjs');
+    try {
+      const log = vi.spyOn(console, 'log').mockImplementation(() => {});
+      expect(await hookIntegrityVerifyCommand({})).toBe(0);
+      expect(log.mock.calls.map((c) => String(c[0]))).toContain('WARN scripts/a.mjs');
+      expect(await hookIntegrityStoreCommand({})).toBe(0);
+      expect(Object.keys(readBaseline(await stateRoot(), plugin)?.files ?? {})).toContain('scripts/a.mjs');
+    } finally {
+      moduleFile.path = null;
+      if (savedPluginRoot === undefined) delete process.env.CLAUDE_PLUGIN_ROOT;
+      else process.env.CLAUDE_PLUGIN_ROOT = savedPluginRoot;
+    }
   });
 
   it('enforce: a hook changed after a version change runs until a baseline of the new version is stored', async () => {
