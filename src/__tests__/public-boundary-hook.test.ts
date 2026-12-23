@@ -455,6 +455,71 @@ describe('public boundary guard: gh flags, unreadable text, shell forms and push
     expect(reasonOf(bash('bash -c "$CMD --title t --body see"'))).toContain('cannot be read');
   });
 
+  it('reads the text of a bash -c whose expansion sits in a double-quoted word, once and to its end', () => {
+    commitNotes('clean\n/home/ala/x\n');
+    expect(reasonOf(bash(`bash -c "echo \\"$X\\"; git push origin ${branch}"`))).toContain('local_path');
+    expect(reasonOf(bash("bash -c \"echo 'v $V'; gh issue create --title t --body /home/ala/x\""))).toContain('local_path');
+    expect(reasonOf(bash('bash -c "cd \\"$D\\" && gh issue create --title t --body /home/ala/x"'))).toContain('cannot be read');
+  });
+
+  it('sends nothing for a delete, whether or not a local branch has the name', () => {
+    commitNotes('clean\n/home/ala/x\n');
+    expect(reasonOf(bash('git push origin --delete gone'))).toBeNull();
+    expect(reasonOf(bash('git push -d origin gone'))).toBeNull();
+    expect(reasonOf(bash('git push -qd origin gone'))).toBeNull();
+    expect(reasonOf(bash(`git push -d origin ${branch}`))).toBeNull();
+  });
+
+  it('reads the refspecs past the options of git push, and a tag as the tag it names', () => {
+    commitNotes('clean\n/home/ala/x\n');
+    git(['tag', 'v0-leak']);
+    try {
+      expect(reasonOf(bash(`git push origin -o ci.skip ${branch}`))).toContain('local_path');
+      expect(reasonOf(bash('git push origin tag v0-leak'))).toContain('local_path');
+      expect(reasonOf(bash('git push origin tag v0-none'))).toBeNull();
+      expect(reasonOf(bash('git push origin HEAD:"$B"'))).toContain('local_path');
+    } finally {
+      git(['tag', '-d', 'v0-leak']);
+    }
+  });
+
+  it('reads the branches of --branches as it reads those of --all', () => {
+    commitNotes('clean\n/home/ala/x\n');
+    expect(reasonOf(bash('git push origin --branches'))).toContain('local_path');
+    expect(reasonOf(bash('git push origin --all'))).toContain('local_path');
+  });
+
+  it('maps a push to a URL onto the remote with that push URL, and leaves out the refs of a public remote', () => {
+    commitNotes('clean\n/home/ala/x\n');
+    git(['remote', 'add', 'pub', 'https://github.com/pub/r']);
+    writeConfig({ publicRemotes: ['https://github.com/pub/*'] });
+    try {
+      expect(reasonOf(bash('git push https://github.com/pub/r HEAD'))).toContain('local_path');
+      git(['update-ref', 'refs/remotes/pub/main', 'HEAD']);
+      expect(reasonOf(bash('git push https://github.com/pub/r HEAD'))).toBeNull();
+    } finally {
+      git(['remote', 'remove', 'pub']);
+    }
+  });
+
+  it('allows xargs and shell texts that send nothing, and refuses a shell text without text under xargs', () => {
+    expect(reasonOf(bash('ls | xargs -I{} sh -c "wc -l {}"'))).toBeNull();
+    expect(reasonOf(bash('ls | xargs -0I{} sh -c "wc -l {}"'))).toBeNull();
+    expect(reasonOf(bash("bash -c '$HOME/bin/lint src'"))).toBeNull();
+    expect(reasonOf(bash("find . -print0 | xargs -0 -I{} sh -c 'grep x \"{}\"'"))).toBeNull();
+    expect(reasonOf(bash("bash -c '$(npm bin)/eslint .'"))).toBeNull();
+    expect(reasonOf(bash("bash -c '((i++))'"))).toBeNull();
+    expect(reasonOf(bash('git ls-files | xargs grep x'))).toBeNull();
+    expect(reasonOf(bash('ls | xargs -I{} grep x {}'))).toBeNull();
+    expect(reasonOf(bash('echo "gh pr merge" | xargs -0 bash -c'))).toContain('cannot be read');
+  });
+
+  it('refuses a shell text that xargs fills with its input when the text sends or names the input as a command', () => {
+    expect(reasonOf(bash('ls | xargs -I{} sh -c "gh issue create --title t --body {}"'))).toContain('cannot be read');
+    expect(reasonOf(bash("echo x | xargs -0I{} bash -c 'gh issue create --title t --body {}'"))).toContain('cannot be read');
+    expect(reasonOf(bash('ls | xargs -I{} sh -c "{} --help"'))).toContain('cannot be read');
+  });
+
   it('refuses a gh write or a git push that xargs runs, whose input is not read', () => {
     expect(reasonOf(bash('xargs gh issue create --title t --body "see docs"'))).toContain('cannot be read');
     expect(reasonOf(bash(`xargs -n 1 git push origin ${branch}`))).toContain('cannot be read');
@@ -588,12 +653,53 @@ describe('public boundary guard: gh flags, unreadable text, shell forms and push
     }
   });
 
-  it('refuses a push after a commit on a branch without an upstream, and allows a bare push there', () => {
+  it('refuses a push after a commit on a branch without an upstream', () => {
     git(['branch', '--unset-upstream']);
     try {
       expect(reasonOf(bash('git commit -q -m x && git push'))).toContain('a commit or a branch change comes before this push');
-      expect(reasonOf(bash('git push'))).toBeNull();
     } finally {
+      git(['branch', `--set-upstream-to=origin/${branch}`]);
+    }
+  });
+
+  // A bare push with no upstream has no known target before this change: it reads origin, the default remote, so it is
+  // allowed only when no commit that origin lacks holds private text.
+  it('checks a bare push with no upstream against origin, and allows it while nothing private is ahead of origin', () => {
+    git(['branch', '--unset-upstream']);
+    try {
+      expect(reasonOf(bash('git push'))).toBeNull();
+      commitNotes('clean\n/home/ala/x\n');
+      expect(reasonOf(bash('git push'))).toContain('local_path');
+    } finally {
+      git(['branch', `--set-upstream-to=origin/${branch}`]);
+    }
+  });
+
+  it('takes the remote of a bare push from its push configuration, then the default remote, then the branch remote, then origin', () => {
+    const unset = (key: string): void => {
+      try {
+        git(['config', '--unset', key]);
+      } catch {
+        // the key is not set
+      }
+    };
+    git(['branch', '--unset-upstream']);
+    git(['remote', 'add', 'pub', 'https://github.com/pub/r']);
+    writeConfig({ publicRemotes: ['https://github.com/pub/*'] });
+    commitNotes('clean\n/home/ala/x\n');
+    try {
+      expect(reasonOf(bash('git push'))).toBeNull();
+      git(['config', `branch.${branch}.remote`, 'pub']);
+      expect(reasonOf(bash('git push'))).toContain('local_path');
+      git(['config', 'remote.pushDefault', 'origin']);
+      expect(reasonOf(bash('git push'))).toBeNull();
+      git(['config', `branch.${branch}.pushRemote`, 'pub']);
+      expect(reasonOf(bash('git push'))).toContain('local_path');
+    } finally {
+      unset(`branch.${branch}.pushRemote`);
+      unset('remote.pushDefault');
+      unset(`branch.${branch}.remote`);
+      git(['remote', 'remove', 'pub']);
       git(['branch', `--set-upstream-to=origin/${branch}`]);
     }
   });
