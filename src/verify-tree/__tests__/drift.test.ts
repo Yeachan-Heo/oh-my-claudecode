@@ -63,7 +63,9 @@ function declaredTitle(call: ts.CallExpression): string | undefined {
 /** Whether a callee skips or leaves todo the block or test it is called with: `xit`, `it.skip`, `describe.todo`, `it.skipIf(cond)`. */
 function isSkippingCallee(callee: ts.Expression): boolean {
   if (ts.isIdentifier(callee)) return /^x(it|test|describe)$/.test(callee.text);
-  if (ts.isPropertyAccessExpression(callee)) return ['skip', 'skipIf', 'todo'].includes(callee.name.text);
+  if (ts.isPropertyAccessExpression(callee)) {
+    return ['skip', 'skipIf', 'todo'].includes(callee.name.text) || isSkippingCallee(callee.expression);
+  }
   if (ts.isCallExpression(callee)) return isSkippingCallee(callee.expression);
   return false;
 }
@@ -154,6 +156,8 @@ describe('verify tree drift guard', () => {
     expect(declaresTest('probe.test.ts', `it.skip('${title}', () => {});`, title)).toBe(false);
     expect(declaresTest('probe.test.ts', `it.todo('${title}');`, title)).toBe(false);
     expect(declaresTest('probe.test.ts', `describe.skip('suite', () => {\n  it('${title}', () => {});\n});`, title)).toBe(false);
+    expect(declaresTest('probe.test.ts', `describe.skip.each([1])('suite', () => {\n  it('${title}', () => {});\n});`, title)).toBe(false);
+    expect(declaresTest('probe.test.ts', `describe.each([1])('suite', () => {\n  it('${title}', () => {});\n});`, title)).toBe(true);
     expect(declaresTest('probe.test.ts', `describe('suite', () => {\n  it('${title}', () => {});\n});`, title)).toBe(true);
     expect(declaresTest('probe.test.ts', `it('${title}', () => {});`, title)).toBe(true);
     expect(declaresTest('probe.test.ts', 'test(\n  "starts one story at a time", () => {});', 'starts one story at a time')).toBe(true);
