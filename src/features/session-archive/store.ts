@@ -475,10 +475,13 @@ export function deleteArchives(metas: ArchiveMeta[]): void {
     const dir = join(archiveRoot(), meta.project);
     rmSync(join(dir, `${meta.sessionId}.meta.json`), { force: true });
     rmSync(join(dir, `${meta.sessionId}.jsonl.gz`), { force: true });
-    // Staged files of an archive that was killed before its rename: `<session id>.jsonl.gz.<pid>.<time>.tmp`.
+    // Staged files of an archive that was killed before its rename: `<session id>.jsonl.gz.<pid>.<time>.tmp`, and the
+    // temporary file of a staging write that was killed mid-write: `.<session id>.jsonl.gz.<pid>.<time>.tmp.tmp.<uuid>`.
     if (existsSync(dir)) {
       for (const name of readdirSync(dir)) {
-        if (name.startsWith(`${meta.sessionId}.jsonl.gz.`) && name.endsWith('.tmp')) rmSync(join(dir, name), { force: true });
+        const staged = name.startsWith(`${meta.sessionId}.jsonl.gz.`) && name.endsWith('.tmp');
+        const interrupted = name.startsWith(`.${meta.sessionId}.jsonl.gz.`);
+        if (staged || interrupted) rmSync(join(dir, name), { force: true });
       }
     }
     rmSync(join(dir, meta.sessionId), { recursive: true, force: true });
