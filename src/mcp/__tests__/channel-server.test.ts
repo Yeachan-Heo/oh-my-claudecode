@@ -412,7 +412,10 @@ describe('omc-channel server', () => {
     await deliverChannelInbox(server, inbox).catch(() => undefined);
 
     expect(received).toHaveLength(1);
-    expect(readdirSync(join(inbox, 'done'))).toEqual(['a.json']);
+    // The release failed, so the claim stays in the inbox under its claim name, which no poll lists.
+    expect(readdirSync(inbox).filter((name) => name.includes('.claim'))).toEqual([`stuck.json.${exited}-0123456789ab.claim`]);
+    // The directory named stuck.json is an inbox entry of its own: it cannot be read, so it moves to done/ unsent, as in 'keeps delivering the inbox when an entry cannot be read'.
+    expect(readdirSync(join(inbox, 'done')).sort()).toEqual(['a.json', 'stuck.json']);
   });
 
   it('lets a send in flight finish before the server stops, so its entry ends in done/', async () => {
@@ -424,7 +427,7 @@ describe('omc-channel server', () => {
     };
     const [, serverTransport] = InMemoryTransport.createLinkedPair();
     const processRef = Object.assign(new EventEmitter(), { stdin: new EventEmitter() });
-    const stopped = runChannelServer({ server, transport: serverTransport, inboxDir: inbox, pollIntervalMs: 10, processRef });
+    const stopped = runChannelServer({ server, transport: serverTransport, inboxDir: inbox, channelEnabled: true, pollIntervalMs: 10, processRef });
     writeFileSync(join(inbox, 'a.json'), JSON.stringify({ content: 'in flight', meta: { kind: 'note' } }));
     await waitFor(() => started);
 
@@ -443,7 +446,7 @@ describe('omc-channel server', () => {
     };
     const [, serverTransport] = InMemoryTransport.createLinkedPair();
     const processRef = Object.assign(new EventEmitter(), { stdin: new EventEmitter() });
-    const stopped = runChannelServer({ server, transport: serverTransport, inboxDir: inbox, pollIntervalMs: 10, processRef });
+    const stopped = runChannelServer({ server, transport: serverTransport, inboxDir: inbox, channelEnabled: true, pollIntervalMs: 10, processRef });
     writeFileSync(join(inbox, 'a.json'), JSON.stringify({ content: 'hangs', meta: { kind: 'note' } }));
     await waitFor(() => started);
 
