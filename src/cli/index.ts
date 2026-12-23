@@ -71,8 +71,8 @@ import {
   jevOnnxVerifyCommand,
 } from './commands/jev-onnx.js';
 import { runTmpCommand, type TmpAction } from './commands/tmp.js';
-import { prPrecheckCommand } from './commands/pr-precheck.js';
 import { secretCommand } from './commands/secret.js';
+import { prPrecheckCommand } from './commands/pr-precheck.js';
 import { capabilitiesCheckCommand, capabilitiesLockCommand } from './commands/capabilities.js';
 import { sessionSearchCommand } from './commands/session-search.js';
 import { sessionFrictionReportCommand } from './commands/session-friction-report.js';
@@ -2550,8 +2550,8 @@ program.addCommand(fleetCommand());
 program.addCommand(goalCommand());
 if (process.env.OMC_CRON === '1') program.addCommand(cronCommand());
 if (process.env.OMC_GRAPH_WAITS === '1') program.addCommand(gateCommand());
-program.addCommand(repoRecapCommand());
 program.addCommand(toolsCommand());
+program.addCommand(repoRecapCommand());
 program.addCommand(factoryCommand());
 program.addCommand(webchatCommand());
 program.addCommand(watchCommand());
@@ -2560,8 +2560,8 @@ program.addCommand(mcpCommand());
 program.addCommand(guiCommand());
 program.addCommand(acpCommand());
 if (plansCommandEnabled()) program.addCommand(plansCommand());
-program.addCommand(secretCommand());
 program.addCommand(remoteCommand());
+program.addCommand(secretCommand());
 program.addCommand(profileCommand());
 
 /**
