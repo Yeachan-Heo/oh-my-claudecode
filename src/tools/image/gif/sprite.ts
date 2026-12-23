@@ -20,14 +20,18 @@ export function spriteSheetInstruction(frameCount: number): string {
  * Refuses, before any request, a sheet of `size` (WxH) whose cells in the grid of frameCount would be over the side limit.
  * A tall sheet with a one-row grid is the case this catches: its cells keep the full height.
  */
-export function checkSpriteSheetSize(size: string, frameCount: number): void {
+export function checkSpriteSheetSize(
+  size: string,
+  frameCount: number,
+  sizeOption: 'aspect_ratio' | 'image_size',
+): void {
   const [width, height] = size.split('x').map(Number);
   const { cols, rows } = gridFor(frameCount);
   const cellWidth = Math.floor(width / cols);
   const cellHeight = Math.floor(height / rows);
   if (cellWidth > GIF_MAX_SIDE || cellHeight > GIF_MAX_SIDE) {
     throw new Error(
-      `A ${size} sheet of ${frameCount} frames in a ${cols} by ${rows} grid has ${cellWidth} by ${cellHeight} cells, over the ${GIF_MAX_SIDE} pixel side limit. Choose a frame_count or an image_size whose grid fits.`,
+      `A ${size} sheet of ${frameCount} frames in a ${cols} by ${rows} grid has ${cellWidth} by ${cellHeight} cells, over the ${GIF_MAX_SIDE} pixel side limit. Choose a frame_count or an ${sizeOption} whose grid fits.`,
     );
   }
 }
