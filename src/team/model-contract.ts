@@ -132,8 +132,8 @@ function isTrustedPrefix(resolvedPath: string): boolean {
   });
 }
 
-function assertBinaryName(binary: string): void {
-  if (!/^[A-Za-z0-9._-]+$/.test(binary)) {
+function assertBinaryName(binary: string, namePattern: RegExp): void {
+  if (!namePattern.test(binary)) {
     throw new Error(`Invalid CLI binary name: ${binary}`);
   }
 }
@@ -143,9 +143,19 @@ export function shouldLoadShellRc(): boolean {
   return false;
 }
 
+/** Options of resolveCliBinaryPath; the defaults are the checks every other caller relies on. */
+export interface CliBinaryOptions {
+  /** The characters a name may have. The name goes to `where` or `which` as one argument, never to a shell. */
+  namePattern?: RegExp;
+  /** Warn when the resolved path is outside the trusted locations. Defaults to true. */
+  warnNonStandard?: boolean;
+}
+
+const DEFAULT_BINARY_NAME = /^[A-Za-z0-9._-]+$/;
+
 /** Resolve a CLI binary on PATH, reject untrusted locations, and cache the result. */
-export function resolveCliBinaryPath(binary: string): string {
-  assertBinaryName(binary);
+export function resolveCliBinaryPath(binary: string, options: CliBinaryOptions = {}): string {
+  assertBinaryName(binary, options.namePattern ?? DEFAULT_BINARY_NAME);
   const cached = resolvedPathCache.get(binary);
   if (cached) return cached;
 
@@ -182,7 +192,7 @@ export function resolveCliBinaryPath(binary: string): string {
     throw new Error(`Resolved CLI binary '${binary}' to untrusted location: ${resolvedPath}`);
   }
 
-  if (!isTrustedPrefix(resolvedPath)) {
+  if ((options.warnNonStandard ?? true) && !isTrustedPrefix(resolvedPath)) {
     console.warn(`[omc:cli-security] CLI binary '${binary}' resolved to non-standard path: ${resolvedPath}`);
   }
 

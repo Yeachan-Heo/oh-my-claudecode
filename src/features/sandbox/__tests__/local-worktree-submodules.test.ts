@@ -13,6 +13,16 @@ import {
   withUnpushedSubmodule,
 } from './local-worktree-fixtures.js';
 
+/** The message of the error `fn` throws, or an empty string when it does not throw. */
+function messageOf(fn: () => unknown): string {
+  try {
+    fn();
+  } catch (error) {
+    return (error as Error).message;
+  }
+  return '';
+}
+
 describe('local_worktree sandbox provider', () => {
   let repo: string;
 
@@ -199,6 +209,47 @@ describe('local_worktree sandbox provider', () => {
       }
     });
   });
+  it('refuses to destroy a branch whose submodule holds a snapshot after the parent deinitialized that submodule', () => {
+    withLocalSubmodule(repo, () => {
+      const provider = createLocalWorktreeProvider(repo);
+      const snapshot = provider.snapshot(LOCAL_WORKTREE_HANDLE, { target_tier: 'filesystem_only' });
+      const branch = provider.fork(snapshot.snapshot_id);
+      createLocalWorktreeProvider(join(branch.location, 'modsub')).snapshot(LOCAL_WORKTREE_HANDLE, { target_tier: 'filesystem_only' });
+      git(repo, ['submodule', 'deinit', '-q', '-f', '--', 'modsub']);
+
+      expect(codeOf(() => provider.destroy(branch.branch_isolation_id))).toBe('branch_has_snapshots');
+    });
+  });
+
+  it('refuses to destroy a branch whose submodule holds a snapshot after the branch deinitialized that submodule', () => {
+    withLocalSubmodule(repo, () => {
+      const provider = createLocalWorktreeProvider(repo);
+      const snapshot = provider.snapshot(LOCAL_WORKTREE_HANDLE, { target_tier: 'filesystem_only' });
+      const branch = provider.fork(snapshot.snapshot_id);
+      createLocalWorktreeProvider(join(branch.location, 'modsub')).snapshot(LOCAL_WORKTREE_HANDLE, { target_tier: 'filesystem_only' });
+      git(branch.location, ['submodule', 'deinit', '-q', '-f', '--', 'modsub']);
+
+      expect(codeOf(() => provider.destroy(branch.branch_isolation_id))).toBe('branch_has_snapshots');
+    });
+  });
+
+  it('refuses to destroy a branch that holds a snapshot taken inside one of its submodules', () => {
+    withLocalSubmodule(repo, () => {
+      const provider = createLocalWorktreeProvider(repo);
+      const snapshot = provider.snapshot(LOCAL_WORKTREE_HANDLE, { target_tier: 'filesystem_only' });
+      const branch = provider.fork(snapshot.snapshot_id);
+      const module = join(branch.location, 'modsub');
+      expect(existsSync(join(module, '.git'))).toBe(true);
+      // The registry of the submodule's own provider lives in the submodule, not in the branch root.
+      const inner = createLocalWorktreeProvider(module);
+      const innerSnapshot = inner.snapshot(LOCAL_WORKTREE_HANDLE, { target_tier: 'filesystem_only' });
+
+      expect(codeOf(() => provider.destroy(branch.branch_isolation_id))).toBe('branch_has_snapshots');
+
+      expect(inner.release(innerSnapshot.snapshot_id)).toBe(true);
+      expect(provider.destroy(branch.branch_isolation_id)).toBe(true);
+    });
+  });
   it('forks without a submodule whose checkout was deleted', () => {
     withLocalSubmodule(repo, () => {
       // `.gitmodules` still declares the module, but the tree no longer carries its gitlink.
@@ -209,6 +260,54 @@ describe('local_worktree sandbox provider', () => {
       const branch = provider.fork(snapshot.snapshot_id);
 
       expect(existsSync(join(branch.location, 'modsub'))).toBe(false);
+    });
+  });
+  it('refuses to destroy a branch whose deinitialized submodule holds a snapshot under OMC_STATE_DIR', () => {
+    const stateDir = realpathSync(mkdtempSync(join(tmpdir(), 'omc-sandbox-central-')));
+    const previous = process.env.OMC_STATE_DIR;
+    process.env.OMC_STATE_DIR = stateDir;
+    try {
+      withLocalSubmodule(repo, () => {
+        const provider = createLocalWorktreeProvider(repo);
+        const snapshot = provider.snapshot(LOCAL_WORKTREE_HANDLE, { target_tier: 'filesystem_only' });
+        const branch = provider.fork(snapshot.snapshot_id);
+        const inner = createLocalWorktreeProvider(join(branch.location, 'modsub'));
+        const innerSnapshot = inner.snapshot(LOCAL_WORKTREE_HANDLE, { target_tier: 'filesystem_only' });
+        // The deinit keeps the submodule's store under the branch's git directory, with the refs of the snapshot.
+        git(branch.location, ['submodule', 'deinit', '-q', '-f', '--', 'modsub']);
+
+        expect(codeOf(() => provider.destroy(branch.branch_isolation_id))).toBe('branch_has_snapshots');
+        const refusal = messageOf(() => provider.destroy(branch.branch_isolation_id));
+        expect(refusal).toContain(join('modules', 'modsub'));
+        expect(refusal).toContain('git submodule update --init');
+
+        git(branch.location, ['submodule', 'update', '--init', '--', 'modsub']);
+        expect(inner.release(innerSnapshot.snapshot_id)).toBe(true);
+        expect(provider.destroy(branch.branch_isolation_id)).toBe(true);
+      });
+    } finally {
+      if (previous === undefined) delete process.env.OMC_STATE_DIR;
+      else process.env.OMC_STATE_DIR = previous;
+      rmSync(stateDir, { recursive: true, force: true });
+    }
+  });
+  it('refuses to destroy a branch whose submodule has its own workspace marker and holds a snapshot', () => {
+    withLocalSubmodule(repo, () => {
+      const provider = createLocalWorktreeProvider(repo);
+      const snapshot = provider.snapshot(LOCAL_WORKTREE_HANDLE, { target_tier: 'filesystem_only' });
+      const branch = provider.fork(snapshot.snapshot_id);
+      const module = realpathSync(join(branch.location, 'modsub'));
+      // The marker makes the submodule its own state root: its registry lives under its own `.omc`, not the branch's.
+      writeFileSync(join(module, '.omc-workspace'), '{}');
+      const inner = createLocalWorktreeProvider(module);
+      const innerSnapshot = inner.snapshot(LOCAL_WORKTREE_HANDLE, { target_tier: 'filesystem_only' });
+      expect(existsSync(registryPathFor(module))).toBe(true);
+
+      expect(codeOf(() => provider.destroy(branch.branch_isolation_id))).toBe('branch_has_snapshots');
+      expect(messageOf(() => provider.destroy(branch.branch_isolation_id))).toContain(dirname(registryPathFor(module)));
+
+      expect(inner.release(innerSnapshot.snapshot_id)).toBe(true);
+      expect(provider.destroy(branch.branch_isolation_id)).toBe(true);
     });
   });
   it('forks a module after the parent deinitialized it', () => {

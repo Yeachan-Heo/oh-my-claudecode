@@ -46,7 +46,7 @@ refuses every candidate with `no-baseline`.
 
 ## What to check in the output
 
-- `verdict` per judge. `unverified` means a criterion came back `null`: name it in the report, and do not record
+- `unverifiedCriteria` of each judge, not only its `verdict` (a `fail` can hide a `null`): name every criterion that came back `null` in the report, and do not record
   the baseline as `pass`.
 - `failing` and `blockers` on the row. These are the numbers later rounds must not exceed.
 - `disagreement` above 10 points is not a baseline you can trust. Still record the row, because it is the

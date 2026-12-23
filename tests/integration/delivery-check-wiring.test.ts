@@ -214,6 +214,263 @@ describe('deliveryTargets', () => {
     expect(deliveryTargets(command, '/here').every((target) => target.targetUncertain)).toBe(true);
     expect(deliveryTargets(command, '/here').length).toBeGreaterThan(0);
   });
+
+  it('reads the directory of a push whose refspec holds a substitution', () => {
+    expect(deliveryTargets('git push origin "$(git branch --show-current)"', '/here')).toEqual([
+      { stage: 'push', dir: '/here', targetUncertain: false },
+    ]);
+    expect(deliveryTargets('git push origin `git branch --show-current`', '/here')).toEqual([
+      { stage: 'push', dir: '/here', targetUncertain: false },
+    ]);
+  });
+
+  it('reads the directory of a merge whose body or environment holds a substitution', () => {
+    expect(deliveryTargets('gh pr merge 7 --squash --body "$(cat <<\'EOF\'\nthe body\nEOF\n)"', '/here')).toEqual([
+      { stage: 'merge', dir: '/here', targetUncertain: false },
+    ]);
+    expect(deliveryTargets('GH_TOKEN=$(gh auth token) gh pr merge 7', '/here')).toEqual([
+      { stage: 'merge', dir: '/here', targetUncertain: false },
+    ]);
+    expect(deliveryTargets('GH_TOKEN=`gh auth token` gh pr merge 7', '/here')).toEqual([
+      { stage: 'merge', dir: '/here', targetUncertain: false },
+    ]);
+  });
+
+  it('keeps a cd inside a substitution from moving the directory of the push after it', () => {
+    expect(deliveryTargets('git push origin "$(cd sub && git status)"', '/here')).toEqual([
+      { stage: 'push', dir: '/here', targetUncertain: false },
+    ]);
+  });
+
+  it('still refuses a push that a substitution holds, as an uncertain target', () => {
+    expect(deliveryTargets('git push origin "$(git push x)"', '/here').some((target) => target.targetUncertain)).toBe(true);
+  });
+
+  it.each([
+    ['a brace group in a pipeline', '{ echo start; cd sub; make; } | tee log; git push origin main'],
+    ['a case branch', 'case $E in prod) cd ../inne;; esac; git push origin main'],
+    ['an if branch', 'if true; then cd sub; fi; git push origin main'],
+    ['a loop', 'for d in a; do cd sub; done; git push origin main'],
+    ['a nested if', 'if a; then if b; then cd x; fi; cd y; fi; git push origin main'],
+    ['a cd after a pipe that ends its line', 'echo x |\n cd sub\n git push origin main'],
+  ])('marks the push after %s as uncertain', (_name, command) => {
+    expect(deliveryTargets(command, '/here')).toEqual([{ stage: 'push', dir: '/here', targetUncertain: true }]);
+  });
+
+  it('does not read the body of a cat that is a git commit or gh argument as a command', () => {
+    expect(deliveryTargets('git commit -m "$(cat <<\'EOF\'\ngit push origin main\nEOF\n)"', '/here')).toEqual([]);
+    expect(deliveryTargets('gh pr create -b "$(cat <<EOF\ngit push origin main\nEOF\n)"', '/here')).toEqual([]);
+    expect(deliveryTargets('git commit -m "$(cat <<-\'EOF\'\n\tgit push origin main\n\tEOF\n)" && git push origin main', '/here')).toEqual([
+      { stage: 'push', dir: '/here', targetUncertain: false },
+    ]);
+  });
+
+  it('keeps the body of a cat that writes a file as a command, so its push is uncertain', () => {
+    expect(deliveryTargets("cat <<'EOF' > notes.md\ngit push origin main\nEOF", '/here').some((target) => target.targetUncertain)).toBe(true);
+    expect(deliveryTargets("cat <<'EOF' > notes.md\ngit push origin main\nEOF\ngit push origin main", '/here').some((target) => target.targetUncertain)).toBe(true);
+  });
+
+  it('matches a word with a substitution by the rest of the word, as the splitter reads it', () => {
+    expect(deliveryTargets('git "$(echo fetch)" origin main; cd /other && git push origin main', '/here')).toEqual([
+      { stage: 'push', dir: '/other', targetUncertain: false },
+    ]);
+    expect(deliveryTargets('A=$(date) push origin main; cd /other && git push origin main', '/here')).toEqual([
+      { stage: 'push', dir: '/other', targetUncertain: false },
+    ]);
+    expect(deliveryTargets('echo "$(git push origin main)"; cd /other; git "$(echo x)" origin main', '/here').some((target) => target.targetUncertain)).toBe(true);
+    expect(deliveryTargets('gh pr "$(echo view)" 7; cd /other && gh pr merge 7', '/here')).toEqual([
+      { stage: 'merge', dir: '/other', targetUncertain: false },
+    ]);
+    expect(deliveryTargets('git push origin "$(git rev-parse HEAD)"; cd /other && git push origin main', '/here')).toEqual([
+      { stage: 'push', dir: '/here', targetUncertain: false },
+      { stage: 'push', dir: '/other', targetUncertain: false },
+    ]);
+  });
+
+  it('does not close a compound command at a case pattern named like a closer', () => {
+    expect(deliveryTargets('case $s in a) :;; done) cd /other;; esac; git push origin main', '/here')).toEqual([
+      { stage: 'push', dir: '/here', targetUncertain: true },
+    ]);
+    expect(deliveryTargets('case $s in a) :;; fi|x) cd /other;; esac; git push origin main', '/here')).toEqual([
+      { stage: 'push', dir: '/here', targetUncertain: true },
+    ]);
+  });
+
+  it.each([
+    ['an esac after |', 'case $s in x|esac) cd /other;; esac; git push origin main'],
+    ['an esac after (', 'case $s in (esac) cd /other;; esac; git push origin main'],
+  ])('does not close the case at %s, so the push after the cd is uncertain', (_name, command) => {
+    expect(deliveryTargets(command, '/here')).toEqual([{ stage: 'push', dir: '/here', targetUncertain: true }]);
+  });
+
+  it.each([
+    ['a loop in a subshell', '(for f in *.js; do node --check "$f"; done) && cd /repo && git push origin main'],
+    ['an if in a subshell', '(if [ -f x ]; then echo y; fi) && cd /repo && git push origin main'],
+    ['a brace group in a subshell', '(cd /a && { make; }) && cd /repo && git push origin main'],
+    ['a case in a subshell', '(case x in a) :;; esac) && cd /repo && git push origin main'],
+    ['a loop with a redirection in a subshell', '(for f in a; do echo $f; done > log) ; cd /repo && git push origin main'],
+    ['a subshell in a loop in a subshell', '(for f in a; do (if b; then :; fi); done) && cd /repo && git push origin main'],
+  ])('reads the directory after a cd that follows %s', (_name, command) => {
+    expect(deliveryTargets(command, '/here')).toEqual([{ stage: 'push', dir: '/repo', targetUncertain: false }]);
+  });
+
+  it.each([
+    ['a default with a substitution, quoted', 'git push origin "${BRANCH:-$(git branch --show-current)}"'],
+    ['a default with a substitution, unquoted', 'git push origin ${BRANCH:-$(git branch --show-current)}'],
+    ['an assigned default with a substitution', 'git push "${REMOTE:-origin}" "${BRANCH:=$(git rev-parse --abbrev-ref HEAD)}"'],
+    ['a default nested in a default with a substitution', 'git push origin "${X:-${Y:-$(echo a)}}"'],
+  ])('matches a push with %s as the splitter reads it', (_name, command) => {
+    expect(deliveryTargets(command, '/here')).toEqual([{ stage: 'push', dir: '/here', targetUncertain: false }]);
+  });
+
+  it('keeps the directory of each push that follows a default with a substitution', () => {
+    expect(deliveryTargets('git push origin "${X:-$(echo a)}"; cd /other && git push origin "${X:-$(echo b)}"', '/here')).toEqual([
+      { stage: 'push', dir: '/here', targetUncertain: false },
+      { stage: 'push', dir: '/other', targetUncertain: false },
+    ]);
+  });
+
+  it.each([
+    ['git $(echo) push origin main', 'push'],
+    ['git "$(echo push)" origin main', 'push'],
+    ['cd /other && git $(echo) push origin main', 'push'],
+    ['git -C /other $(echo) push origin main', 'push'],
+    ['$(echo) git push origin main', 'push'],
+    ['$(echo git) push origin main', 'push'],
+    ['gh pr $(echo) merge 7', 'merge'],
+  ])('refuses %s, which hides a %s the splitter does not read, as an unread target', (command, stage) => {
+    expect(deliveryTargets(command, '/here')).toEqual([{ stage, dir: '/here', targetUncertain: true, unread: true }]);
+  });
+
+  it('still passes a git command whose subcommand is a substitution and that names no push or merge', () => {
+    expect(deliveryTargets('git $(echo) status', '/here')).toEqual([]);
+    expect(deliveryTargets('git "$(echo fetch)" origin main', '/here')).toEqual([]);
+  });
+
+  it.each([
+    ['a -C in a substitution of the git subcommand', "git $(echo '-C /other ')push origin main", 'push'],
+    ['a -C in a substitution of the command word', "$(echo 'env -C /other ')git push origin main", 'push'],
+    ['a -C in a backtick substitution of the git subcommand', "git `echo '-C /other '`push origin main", 'push'],
+    ['a --git-dir in a substitution of the git subcommand', "git $(printf -- '--git-dir=/other/.git ')push origin main", 'push'],
+    ['a -R in a substitution of the gh pr action', "gh pr $(echo '-R o/r ')merge 7", 'merge'],
+  ])('adds an unread target for the %s, which the first reading finds in the working directory', (_name, command, stage) => {
+    expect(deliveryTargets(command, '/here').filter((target) => target.unread)).toEqual([
+      { stage, dir: '/here', targetUncertain: true, unread: true },
+    ]);
+  });
+
+  it('gives one unread target per stage, however many pushes or merges a substitution hides', () => {
+    expect(deliveryTargets('git $(echo) push origin main; git $(echo) push origin main', '/here')).toEqual([
+      { stage: 'push', dir: '/here', targetUncertain: true, unread: true },
+    ]);
+    expect(deliveryTargets('gh pr $(echo) merge 7; gh pr $(echo) merge 8', '/here')).toEqual([
+      { stage: 'merge', dir: '/here', targetUncertain: true, unread: true },
+    ]);
+  });
+
+  it('reads the directory of a push after a quoted program path that holds a substitution', () => {
+    expect(deliveryTargets('"$(git rev-parse --show-toplevel)/scripts/check.sh" && git push origin main', '/here')).toEqual([
+      { stage: 'push', dir: '/here', targetUncertain: false },
+    ]);
+  });
+
+  it.each([
+    ['a substitution followed by a literal path, which bash may run as cd /other/..', '$(echo cd /other)/..; git push origin main'],
+    ['a brace in unquoted text, which bash may expand into cd /other', '{cd,/other}"$(true)"; git push origin main'],
+    ['a brace in unquoted text after a quoted substitution', '{cd,/other/}"$(true)" && git push origin main'],
+    ['"$@" in a quoted command word, which bash splits into cd /other', 'set -- cd /other; "$@$(true)/"; git push origin main'],
+    ['"${@}" in a quoted command word, which bash splits into cd /other', 'set -- cd /other; "${@}$(true)/"; git push origin main'],
+    ['"${@:1}" in a quoted command word, which bash splits into cd /other', 'set -- cd /other; "${@:1}$(true)/"; git push origin main'],
+    ['"${x:-$@}" in a quoted command word, which bash splits into cd /other', 'set -- cd /other; "${x:-$@}$(true)/"; git push origin main'],
+    ['"${a[@]}" in a quoted command word, which bash splits into cd /other', 'a=(cd /other); "${a[@]}$(true)/"; git push origin main'],
+    ['"$" and "@" split by a backslash-newline in a quoted command word, which bash splits into cd /other', 'set -- cd /other; "$\\\n@$(true)/"; git push origin main'],
+    ['an unquoted command word that holds a substitution', '$(which node) scripts/build.mjs && git push origin main'],
+    ['an unquoted command word that holds a substitution, in a list', '$(which node) x.mjs && git push origin main'],
+    ['a command word that holds a substitution, after a status', 'git status; $(which node) x.mjs; git push'],
+  ])('still marks the push after %s as uncertain', (_name, command) => {
+    expect(deliveryTargets(command, '/here')).toEqual([{ stage: 'push', dir: '/here', targetUncertain: true }]);
+  });
+
+  it.each([
+    ['a vitest path whose argument is push.test.ts', '"$(npm prefix)/node_modules/.bin/vitest" run src/push.test.ts'],
+    ['a release script with --no-push', '"$(git rev-parse --show-toplevel)/scripts/release.sh" --no-push'],
+  ])('finds no push in %s', (_name, command) => {
+    expect(deliveryTargets(command, '/here')).toEqual([]);
+  });
+
+  it('still refuses a substituted command word before a push argument, as an unread target', () => {
+    expect(deliveryTargets('$(which docker) push registry/img:1', '/here')).toEqual([
+      { stage: 'push', dir: '/here', targetUncertain: true, unread: true },
+    ]);
+  });
+
+  it.each([
+    ['a gh run with push as the value of --event', '"$(command -v gh)" run list --event push'],
+    ['a git log with push as the value of --grep', 'git "$(echo log)" --grep "push"'],
+  ])('refuses %s as an unread target: the guard does not know which options take a value', (_name, command) => {
+    expect(deliveryTargets(command, '/here')).toEqual([{ stage: 'push', dir: '/here', targetUncertain: true, unread: true }]);
+  });
+
+  it.each([
+    ['a global flag before push, after a substituted command word', '$(which git) --no-pager push origin main'],
+    ['a quoted substituted command word, a global flag and push', '"$(command -v git)" --no-pager push origin main'],
+    ['a short global flag before push', '$(which git) -P push origin main'],
+    ['a --git-dir before push', '$(which git) --git-dir=/other/.git push origin main'],
+    ['a -C and a flag before push', '$(which git) -C /other --no-pager push'],
+    ['a global flag after a substituted git subcommand', 'git $(echo) --no-pager push origin main'],
+    ['a flag and a short option after a substituted git subcommand', 'git $(printf -- --no-pager) -p push'],
+    ['a global flag after a cd and a substituted command word', 'cd /repo && $(echo git) --no-replace-objects push origin main'],
+  ])('refuses the push hidden behind %s as an unread target', (_name, command) => {
+    expect(deliveryTargets(command, '/here')).toEqual([{ stage: 'push', dir: '/here', targetUncertain: true, unread: true }]);
+  });
+
+  it('refuses a push after a quoted program path built by a substitution, which the hidden reading adds as an unread target', () => {
+    expect(deliveryTargets('"$(brew --prefix)/bin/git" push origin main', '/here')).toEqual([
+      { stage: 'push', dir: '/here', targetUncertain: false },
+      { stage: 'push', dir: '/here', targetUncertain: true, unread: true },
+    ]);
+  });
+
+  it.each([
+    ['a command word that is a substitution', '$(true) cd /other; git push origin main'],
+    ['a command word that is a substitution, before &&', '$(true) cd /other && git push origin main'],
+    ['a command word that is a substitution naming cd', '$(echo cd) /other; git push origin main'],
+  ])('marks the push after a cd that %s hides as uncertain', (_name, command) => {
+    expect(deliveryTargets(command, '/here')).toEqual([{ stage: 'push', dir: '/here', targetUncertain: true }]);
+  });
+
+  it('reads the directory of a cd that follows a prefix assignment with a substitution', () => {
+    expect(deliveryTargets('A=$(date) cd /x; git push origin main', '/here')).toEqual([{ stage: 'push', dir: '/x', targetUncertain: false }]);
+  });
+
+  it('reads a push after 30 nested substitutions within two seconds', () => {
+    let text = 'echo x';
+    for (let i = 0; i < 30; i += 1) text = `echo $(${text})`;
+    const started = performance.now();
+    const targets = deliveryTargets(`${text}; git push origin main`, '/here');
+    // The walk is linear in the depth. A walk that reads each substitution twice takes minutes at this depth. vitest's testTimeout cannot stop a
+    // synchronous test, so the limit is checked here.
+    expect(performance.now() - started).toBeLessThan(2000);
+    expect(targets).toEqual([{ stage: 'push', dir: '/here', targetUncertain: false }]);
+  });
+
+  it.each([
+    ['a shell that reads the body', "bash <<'EOF'\ngit push origin main\nEOF"],
+    ['a cat piped to a shell', "cat <<'EOF' | sh\ngit push origin main\nEOF"],
+    ['a subshell cat piped to a shell', "(cat <<'EOF'\ngit push origin main\nEOF\n) | sh"],
+    ['a shell text of a commit substitution', 'bash -c "$(cat <<\'EOF\'\ngit push origin main\nEOF\n)"'],
+    ['an unquoted body with a substitution', 'cat <<EOF > x\n$(git push origin main)\nEOF'],
+    ['a cat in a group piped to a shell', "{\ncat <<'EOF'\ngit push origin main\nEOF\n} | sh"],
+    ['a cat in a function piped to a shell', "f() {\ncat <<'EOF'\ngit push origin main\nEOF\n}; f | sh"],
+    ['a cat that writes to a process substitution', "cat <<'EOF' > >(sh)\ngit push origin main\nEOF"],
+    ['a shell text of a commit substitution', 'git commit -m "$(bash -c "$(cat <<\'EOF\'\ngit push origin main\nEOF\n)")"'],
+    ['a group of a commit substitution', 'git commit -m "$({\ncat <<\'EOF\'\ngit push origin main\nEOF\n} | sh)"'],
+    ['a redirected cat of a commit substitution', 'git commit -m "$(cat <<\'EOF\' > s.sh\ngit push origin main\nEOF\n)"'],
+    ['a cat followed by an operator in a commit substitution', 'git commit -m "$(cat <<\'EOF\' && true\ngit push origin main\nEOF\n)"'],
+    ['a cat of an eval substitution', 'eval "$(cat <<\'EOF\'\ngit push origin main\nEOF\n)"'],
+  ])('keeps the body of %s as a command, so its push is uncertain', (_name, command) => {
+    expect(deliveryTargets(command, '/here').some((target) => target.targetUncertain)).toBe(true);
+  });
 });
 
 describe('delivery check hook targets', () => {
@@ -293,7 +550,7 @@ describe('delivery check budget', () => {
   it('creates the hook budget once, before the checks, and passes it to every check', () => {
     const source = readFileSync(hookScript, 'utf8');
     expect(source.match(/const deadlineMs = /g)).toHaveLength(1);
-    const loop = source.indexOf('for (const { stage, dir, targetUncertain } of checksFor(');
+    const loop = source.indexOf('for (const { stage, dir, targetUncertain, unread } of checks) {');
     expect(loop).toBeGreaterThan(-1);
     expect(source.indexOf('const deadlineMs = ')).toBeLessThan(loop);
     expect(source).toMatch(/runDeliveryCheck\(\{[^}]*\bdeadlineMs\b[^}]*\}\)/);

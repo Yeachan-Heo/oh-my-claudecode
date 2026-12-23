@@ -89,6 +89,16 @@ describe('omc review plan', () => {
     expect(errored.join('\n')).toContain('base');
   });
 
+  it('prints control characters of a file name as spaces in the text plan', async () => {
+    await writeFile(join(cwd, 'bad\u001b[31mname.ts'), 'export const bad = 1;\n');
+
+    await reviewCommand(['plan'], cwd);
+
+    const out = logged.join('\n');
+    expect(out).toContain('name.ts');
+    expect(out).not.toContain('\u001b');
+  });
+
   it('exits non-zero for an unknown plan option', async () => {
     await reviewCommand(['plan', '--frobnicate'], cwd);
 

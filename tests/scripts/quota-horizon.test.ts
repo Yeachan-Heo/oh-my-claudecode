@@ -261,6 +261,17 @@ describe('quota snapshot sources', () => {
     expect(snap?.fiveHourPct).toBe(78);
   });
 
+  it('reads a rate-limited cache by its last success, not by its new timestamp', () => {
+    const dir = join(configDir, 'plugins', 'oh-my-claudecode');
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, '.usage-cache-anthropic.json'), JSON.stringify({
+      timestamp: Date.now(),
+      lastSuccessAt: Date.now() - 16 * MINUTE,
+      data: { fiveHourPercent: 96, weeklyPercent: 30, fiveHourResetsAt: new Date(Date.now() + 42 * MINUTE).toISOString() },
+    }));
+    expect(readUsageSnapshot({ omcRoot, sessionId: 's1' })).toBeNull();
+  });
+
   it('returns no snapshot when both sources are older than 15 minutes', () => {
     const file = writeHudCache('s1', 78, 30, Math.floor(Date.now() / 1000) + 600);
     const old = new Date(Date.now() - 16 * MINUTE);
@@ -293,6 +304,16 @@ describe('quota horizon note', () => {
     expect(quotaHorizonNote({ omcRoot, sessionId: 's1', env })).toBeNull();
     writeHudCache('s1', 95, 30, Math.floor(Date.now() / 1000) + 42 * 60);
     expect(quotaHorizonNote({ omcRoot, sessionId: 's1', env })?.text).toContain('critical');
+  });
+
+  it('sends the packet again after an ample stretch, even when the basis is the one sent before', () => {
+    writeHudCache('s1', 78, 30, Math.floor(Date.now() / 1000) + 42 * 60);
+    quotaHorizonNote({ omcRoot, sessionId: 's1', env })?.commit();
+    writeHudCache('s1', 10, 10, Math.floor(Date.now() / 1000) + 42 * 60);
+    expect(quotaHorizonNote({ omcRoot, sessionId: 's1', env })).toBeNull();
+    expect(existsSync(join(omcRoot, 'state', 'sessions', 's1', 'quota-horizon.json'))).toBe(false);
+    writeHudCache('s1', 78, 30, Math.floor(Date.now() / 1000) + 42 * 60);
+    expect(quotaHorizonNote({ omcRoot, sessionId: 's1', env })?.text).toContain('tight');
   });
 
   it('stays silent while the quota is ample', () => {

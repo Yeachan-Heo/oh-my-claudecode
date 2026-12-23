@@ -433,13 +433,16 @@ function assertTeamInstanceConfigImmutable(
   }
 }
 
-function assertLeaderSessionIdImmutable(
+// The leader session is immutable except for the rebind that a /clear or /resume authorizes, from the ending session.
+function assertLeaderSessionIdTransition(
   current: Pick<TeamConfig, 'leader_session_id'>,
   proposed: Pick<TeamConfig, 'leader_session_id'>,
+  options: SaveTeamConfigAtRevisionOptions,
 ): void {
   const currentId = current.leader_session_id;
   const proposedId = proposed.leader_session_id;
   if (currentId === undefined && proposedId === undefined) return;
+  if (currentId !== undefined && currentId === options.leaderSessionRebind?.from && proposedId !== undefined && proposedId !== currentId) return;
   if (currentId === undefined || proposedId === undefined || currentId !== proposedId) {
     throw new Error('leader_session_id_immutable');
   }
@@ -617,6 +620,10 @@ export interface SaveTeamConfigAtRevisionOptions {
    * Authorizes clearing a fence. Release is never implied by numeric revision CAS alone.
    */
   release?: FenceReclaimAuthorization;
+  /**
+   * Authorizes the one leader_session_id change a /clear or /resume makes: from the ending session to its successor.
+   */
+  leaderSessionRebind?: { from: string };
 }
 
 const SCALE_UP_PHASES = ['reserved', 'effects', 'committed', 'failed'] as const;
@@ -780,7 +787,7 @@ export async function saveTeamConfigAtRevision(
 
     // Trust boundary: compare ownership/phase against authoritative fences BEFORE rebasing.
     assertTeamInstanceConfigImmutable(current.config, config);
-    assertLeaderSessionIdImmutable(current.config, config);
+    assertLeaderSessionIdTransition(current.config, config, options);
     assertActiveFenceOwnershipTransition(current.config, config, options);
 
     const locked = alignActiveFenceRevisions(config, config.state_revision!);
@@ -792,6 +799,24 @@ export async function saveTeamConfigAtRevision(
     await afterCommit?.();
     return true;
   });
+}
+
+/**
+ * Moves a team's leader_session_id from the session that ended with /clear or /resume to its successor.
+ * The write goes through saveTeamConfigAtRevision: the team config lock and the revision CAS both apply.
+ */
+const REBIND_LEADER_ATTEMPTS = 3;
+
+export async function rebindTeamLeaderSession(teamName: string, cwd: string, fromSessionId: string, toSessionId: string): Promise<boolean> {
+  for (let attempt = 1; attempt <= REBIND_LEADER_ATTEMPTS; attempt++) {
+    // Each attempt reads the config again: another writer may have moved the revision between the read and the write.
+    const current = await readRevisionedTeamConfig(teamName, cwd);
+    if (!current || current.config.leader_session_id !== fromSessionId) return false;
+    const proposed: TeamConfig = { ...current.config, leader_session_id: toSessionId, state_revision: current.stateRevision + 1 };
+    if (await saveTeamConfigAtRevision(proposed, current.stateRevision, cwd, undefined, { leaderSessionRebind: { from: fromSessionId } })) return true;
+  }
+  process.stderr.write(`[omc] team ${teamName}: leader hand-over to session ${toSessionId} lost ${REBIND_LEADER_ATTEMPTS} revision races; the team keeps its previous leader.\n`);
+  return false;
 }
 
 export async function readTeamManifest(teamName: string, cwd: string): Promise<TeamManifestV2 | null> {
@@ -984,6 +1009,12 @@ export async function commitInitialTeamConfigUnderLock(
   });
 }
 
+/**
+ * Plain config writer for saves that keep active fences as they are or advance a
+ * same-owner fence. It runs the fence ownership check with default options, so it
+ * cannot clear, reclaim or replace a fence owned by another operation. Fence release
+ * and reclaim go through saveTeamConfigAtRevision with explicit options.
+ */
 export async function saveTeamConfig(config: TeamConfig, cwd: string, expectedRevision?: number): Promise<void> {
   const inputIsRevisioned = Object.hasOwn(config, 'state_revision');
   if (!(inputIsRevisioned ? validateRevisionedTeamConfig(config, config.name) : validateLegacyTeamConfig(config, config.name))) {
@@ -998,7 +1029,8 @@ export async function saveTeamConfig(config: TeamConfig, cwd: string, expectedRe
     if (current && !Object.hasOwn(current, 'state_revision') && !validateLegacyTeamConfig(current, config.name)) throw new Error('invalid_persisted_state');
     if (current) {
       assertTeamInstanceConfigImmutable(current, config);
-      assertLeaderSessionIdImmutable(current, config);
+      assertLeaderSessionIdTransition(current, config, {});
+      assertActiveFenceOwnershipTransition(current, config);
     }
     if (!current && config.tmux_server_identity !== undefined) {
       throw new Error('tmux_server_identity_immutable');

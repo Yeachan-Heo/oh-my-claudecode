@@ -64,6 +64,9 @@ function countBy<T extends string>(values: readonly T[], order: readonly T[]): s
     .join(', ');
 }
 
+/** Control, format and line separator characters print as spaces, so a field of a review file cannot clear or add lines on the terminal. */
+const printable = (text: string): string => text.replace(/[\p{Cc}\p{Cf}\u2028\u2029]/gu, ' ');
+
 function describeFinding(finding: StoredFinding): string {
   const location = finding.line === undefined ? finding.file : `${finding.file}:${finding.line}`;
   const tags: string[] = [];
@@ -90,7 +93,7 @@ function showReview(file: string): void {
   if (review.openQuestions.length > 0) {
     lines.push('Open questions (not gating):', ...review.openQuestions.map(describeFinding));
   }
-  console.log(lines.join('\n'));
+  console.log(lines.map(printable).join('\n'));
 }
 
 function saveArtifact(file: string, reportArg: string, cwd: string): void {
@@ -112,7 +115,7 @@ function planText(plan: ReviewPlan): string {
   for (const unit of plan.units) lines.push(`  ${unit.name} (${unit.changedLines} lines): ${unit.files.join(', ')}`);
   for (const excluded of plan.excluded) lines.push(`Excluded ${excluded.reason}: ${excluded.path}`);
   lines.push(`Wrapper signal: ${plan.wrapperSignal ? 'yes' : 'no'}`);
-  return lines.join('\n');
+  return lines.map(printable).join('\n');
 }
 
 function submitCommand(args: string[], cwd: string): void {
@@ -199,6 +202,10 @@ function planCommand(args: string[], cwd: string): void {
 export async function reviewCommand(args: string[], cwd = process.cwd()): Promise<void> {
   const [subcommand, ...rest] = args;
   try {
+    if (subcommand === 'help' || subcommand === '--help' || subcommand === '-h') {
+      console.log(REVIEW_HELP);
+      return;
+    }
     if (subcommand === 'show' && rest.length === 1) {
       showReview(resolveReviewFile(rest[0], cwd));
       return;
@@ -218,7 +225,7 @@ export async function reviewCommand(args: string[], cwd = process.cwd()): Promis
     console.error(REVIEW_HELP);
     process.exitCode = 1;
   } catch (error) {
-    console.error(error instanceof Error ? error.message : String(error));
+    console.error(printable(error instanceof Error ? error.message : String(error)));
     process.exitCode = 1;
   }
 }

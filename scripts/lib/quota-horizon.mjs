@@ -4,7 +4,7 @@
 // it reads the session HUD statusline cache and the usage cache, never the network. Switch: OMC_QUOTA_HORIZON=1 (default off).
 
 import { createHash } from 'node:crypto';
-import { mkdirSync, readdirSync, statSync } from 'node:fs';
+import { mkdirSync, readdirSync, rmSync, statSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { atomicWriteFileSync } from './atomic-write.mjs';
 import { getClaudeConfigDir } from './config-dir.mjs';
@@ -74,6 +74,12 @@ function readHudSnapshot(omcRoot, sessionId, now) {
   }
 }
 
+// When the cache last held data from the API. A rate-limited entry keeps the data and lastSuccessAt of its last success and only takes a new
+// timestamp, so its data is as old as lastSuccessAt.
+function freshAt(cache) {
+  return typeof cache?.lastSuccessAt === 'number' ? cache.lastSuccessAt : cache?.timestamp;
+}
+
 function readUsageCacheSnapshot(now) {
   const dir = join(getClaudeConfigDir(), 'plugins', 'oh-my-claudecode');
   let names;
@@ -91,9 +97,10 @@ function readUsageCacheSnapshot(now) {
     } catch {
       continue;
     }
-    if (typeof cache?.timestamp === 'number' && (newest === null || cache.timestamp > newest.timestamp)) newest = cache;
+    const at = freshAt(cache);
+    if (typeof at === 'number' && (newest === null || at > freshAt(newest))) newest = cache;
   }
-  if (newest === null || now - newest.timestamp > MAX_STALE_MS) return null;
+  if (newest === null || now - freshAt(newest) > MAX_STALE_MS) return null;
   const data = newest.data;
   return snapshotOf(data?.fiveHourPercent, data?.weeklyPercent, data?.fiveHourResetsAt, 'usage');
 }
@@ -199,15 +206,24 @@ function sentPath(omcRoot, sessionId) {
 }
 
 /**
- * The text a hook adds to the context, as { text, commit() }, or null when there is nothing to add: the switch is off, the posture is ample, or
+ * The text a hook adds to the context, as { text, commit() }, or null when there is nothing to add: the switch is off, the posture is ample (which clears the record), or
  * the basis was already sent in this session. The record of the send is written by commit(), which the hook calls once the text is in the
  * context it answers with. A text the hook drops (a context budget, an error before the answer) is not recorded and goes out again.
  */
 export function quotaHorizonNote({ omcRoot, sessionId = sessionIdFromEnv(), now = Date.now(), env = process.env }) {
   if (!quotaHorizonEnabled(env)) return null;
   const horizon = currentHorizon({ omcRoot, sessionId, now });
-  if (!horizon || horizon.posture === 'ample') return null;
+  if (!horizon) return null;
   const statePath = sentPath(omcRoot, sessionId);
+  // Ample clears the record: a tight posture after it sends its packet again, also when its basis is the one sent before.
+  if (horizon.posture === 'ample') {
+    try {
+      rmSync(statePath, { force: true });
+    } catch {
+      // The record stays; a later tight posture sends its packet only when its basis differs.
+    }
+    return null;
+  }
   if (sentBasis(statePath) === horizon.basis) return null;
   return {
     text: horizon.text,
