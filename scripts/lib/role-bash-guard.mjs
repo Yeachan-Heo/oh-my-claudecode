@@ -18,6 +18,28 @@ import { longOption } from './shell-wrappers.mjs';
 
 export const ROLE_BASH_GUARD_MODES = ['off', 'shadow', 'deny'];
 export const ROLE_BASH_GUARD_PROFILES = ['readonly', 'verify'];
+// The deprecated role aliases of the delegation routing (DEPRECATED_ROLE_ALIASES in src/features/delegation-routing/types.ts). The hook
+// cannot import that TypeScript module, so the map is copied here; tests/scripts/role-bash-guard-alias.test.ts keeps the two in step.
+export const DELEGATION_ROLE_ALIASES = Object.freeze({
+  researcher: 'document-specialist',
+  'tdd-guide': 'test-engineer',
+  'api-reviewer': 'code-reviewer',
+  'performance-reviewer': 'code-reviewer',
+  'dependency-expert': 'document-specialist',
+  'quality-strategist': 'code-reviewer',
+  vision: 'document-specialist',
+  'quality-reviewer': 'code-reviewer',
+  'deep-executor': 'executor',
+  'build-fixer': 'debugger',
+  'harsh-critic': 'critic',
+  reviewer: 'code-reviewer',
+});
+
+// The canonical name of a role, as normalizeDelegationRole reads it. The guard's profile map is keyed by canonical names.
+export function canonicalTeamRole(role) {
+  return Object.prototype.hasOwnProperty.call(DELEGATION_ROLE_ALIASES, role) ? DELEGATION_ROLE_ALIASES[role] : role;
+}
+
 export const DEFAULT_ROLE_BASH_GUARD_ROLES = [
   ...['analyst', 'architect', 'code-reviewer', 'critic', 'document-specialist', 'explore', 'security-reviewer'].map((r) => `oh-my-claudecode:${r}=readonly`),
   ...['verifier', 'scientist'].map((r) => `oh-my-claudecode:${r}=verify`),

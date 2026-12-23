@@ -261,6 +261,17 @@ export interface ScaleError {
   error: string;
 }
 
+/**
+ * The role the worker's first owned task names itself (task.role), normalized as the start path reads it. A role that the task
+ * text routed is never returned, so a scale-up worker gets no OMC_TEAM_ROLE from it.
+ */
+export function explicitWorkerRole(tasks: readonly { role?: string }[]): CanonicalTeamRole | undefined {
+  const named = tasks[0]?.role;
+  if (!named) return undefined;
+  const normalized = normalizeDelegationRole(named);
+  return (CANONICAL_TEAM_ROLES as readonly string[]).includes(normalized) ? (normalized as CanonicalTeamRole) : undefined;
+}
+
 function scaleUpAttempt(config: TeamConfig): TeamScaleUpAttempt | undefined {
   return config.active_scale_up;
 }
@@ -1245,6 +1256,7 @@ export async function scaleUpOwned(
           // from an explicit `task.role` (user opt-in). Pre-patch semantics: callers
           // passing `--agent-type codex` stay on codex regardless of task text.
           const hasExplicitOwnedRole = ownedRoles.length === 1;
+          const permissionRole = explicitWorkerRole(workerTasks);
           const resolvedRoute =
             canonical === null
               ? undefined
@@ -1447,7 +1459,7 @@ export async function scaleUpOwned(
               workerName,
               workerAgentType,
               withPrFlowEnv(env, config.pr_flow_base_branch),
-              canonical && hasExplicitOwnedRole ? canonical : undefined,
+              permissionRole,
             ),
             ...cliHomeEnv(workerCliHome),
             OMC_TEAM_STATE_ROOT: teamStateRoot,

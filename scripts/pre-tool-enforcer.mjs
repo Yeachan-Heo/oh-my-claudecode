@@ -46,7 +46,7 @@ import { denialMarker, denialStateFileName, isDenialSwitchOn, registerDenial } f
 import { JEV_POINTS } from './lib/jev-points.mjs';
 import { loadContextText } from './lib/context-text-loader.mjs';
 import { recordTurnTool } from './lib/plan-turn-guard.mjs';
-import { DEFAULT_ROLE_BASH_GUARD_ROLES, evaluateRoleToolCall, parseRoleBashRoles, roleBashAllowedSummary, roleBashGuardMode, roleBashGuardRoles, roleGuardsTool } from './lib/role-bash-guard.mjs';
+import { canonicalTeamRole, DEFAULT_ROLE_BASH_GUARD_ROLES, evaluateRoleToolCall, parseRoleBashRoles, roleBashAllowedSummary, roleBashGuardMode, roleBashGuardRoles, roleGuardsTool } from './lib/role-bash-guard.mjs';
 import { bashInterceptRules, denyBashCommand, interceptCoveredCommands, rewriteBashCommand } from './lib/bash-intercept.mjs';
 import { openContentRules, preToolContentDecision } from './lib/content-rules.mjs';
 import { generatedFileMarker } from './lib/generated-file-guard.mjs';
@@ -3537,7 +3537,7 @@ function evaluatePlanWriteGuard(toolName, data, directory, stateDir) {
 // command. A refusal is written to role-bash-guard.jsonl, and so is a failure of the check, which refuses the call too. Returns a deny
 // output, null when the call passes, or undefined when this check does not judge the call.
 function evaluateTeamReadWorker(toolName, data, stateDir) {
-  const role = String(process.env.OMC_TEAM_ROLE ?? '').trim();
+  const role = canonicalTeamRole(String(process.env.OMC_TEAM_ROLE ?? '').trim());
   if (role === '') return undefined;
   const profile = parseRoleBashRoles(DEFAULT_ROLE_BASH_GUARD_ROLES).get(`oh-my-claudecode:${role}`);
   if (profile !== 'readonly' || !roleGuardsTool(profile, toolName)) return undefined;

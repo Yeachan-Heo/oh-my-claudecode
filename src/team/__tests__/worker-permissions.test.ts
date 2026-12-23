@@ -283,7 +283,7 @@ describe('read profile for roles without Write and Edit', () => {
     });
   });
 
-  it('claude read role without omc on the PATH falls back to the guarded profile', () => {
+  it('claude read role without omc on the PATH gets the read profile with the bridge team API rule', () => {
     const permission = resolveWorkerPermission({
       agentType: 'claude',
       role: 'architect',
@@ -292,8 +292,9 @@ describe('read profile for roles without Write and Edit', () => {
       stateRoot: '/s',
       omcAvailable: false,
     });
-    expect(permission.flags.slice(0, 2)).toEqual(['--permission-mode', 'acceptEdits']);
+    expect(permission.flags.slice(0, 2)).toEqual(['--permission-mode', 'dontAsk']);
     expect(permission.flags).toContain('Bash(node "$CLAUDE_PLUGIN_ROOT"/bridge/cli.cjs team api:*)');
+    expect(permission.flags).not.toContain('acceptEdits');
   });
 
   it('codex read role keeps workspace-write with approval never asked', () => {

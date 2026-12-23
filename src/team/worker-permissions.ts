@@ -69,9 +69,6 @@ const CODEX_POLICY_KEYS: ReadonlySet<string> = new Set(['approval_policy', 'sand
  */
 const READ_PROFILE_DENIED_TOOLS: readonly string[] = ['Write', 'NotebookEdit', 'MultiEdit', 'PowerShell', 'Monitor'];
 
-/** The CLI name that `resolveOmcCliPrefix` returns when the `omc` binary is the team API command. */
-const OMC_CLI_BINARY = 'omc';
-
 /** Name of the log that records an unreadable permission policy, in the team state root. */
 const PERMISSION_PROBE_LOG = 'permission-probe.log';
 
@@ -133,8 +130,7 @@ function guardedProfile(request: WorkerPermissionRequest, env: NodeJS.ProcessEnv
   }
   const prefix = resolveOmcCliPrefix({ env, omcAvailable: request.omcAvailable });
   if (request.role !== undefined && readOnlyAgentRoles().has(request.role)) {
-    if (prefix === OMC_CLI_BINARY) return readOnlyClaudeProfile(request, addDir);
-    // Without omc on the PATH the team API runs through the plugin bridge, which the read profile does not allow.
+    return readOnlyClaudeProfile(request, prefix, addDir);
   }
   const allowed = [`Bash(${prefix} team api:*)`, ...readWorkerAllow(request.cwd)];
   return {
@@ -152,8 +148,9 @@ function guardedProfile(request: WorkerPermissionRequest, env: NodeJS.ProcessEnv
   };
 }
 
-function readOnlyClaudeProfile(request: WorkerPermissionRequest, addDir: string[]): WorkerPermission {
-  const allowed = ['Read', 'Grep', 'Glob', `Bash(${OMC_CLI_BINARY} team api:*)`];
+function readOnlyClaudeProfile(request: WorkerPermissionRequest, prefix: string, addDir: string[]): WorkerPermission {
+  // The team API runs under the prefix the worker is told to use: `omc` on the PATH, or the plugin bridge command.
+  const allowed = ['Read', 'Grep', 'Glob', `Bash(${prefix} team api:*)`];
   // The worker writes its protocol files (ready marker, status, heartbeat, shutdown ack) in its own directory only.
   if (request.stateRoot && request.workerName) {
     allowed.push(`Edit(/${resolve(request.stateRoot, 'workers', request.workerName)}/**)`);
