@@ -8,7 +8,7 @@
  * Bash hook scripts were removed in v3.9.0.
  */
 
-import { existsSync, mkdirSync, writeFileSync, readFileSync, copyFileSync, chmodSync, readdirSync, cpSync, unlinkSync, rmSync, realpathSync, statSync, lstatSync, renameSync, openSync, closeSync, fstatSync, readSync } from 'fs';
+import { existsSync, mkdirSync, writeFileSync, readFileSync, copyFileSync, chmodSync, readdirSync, cpSync, unlinkSync, rmSync, realpathSync, statSync, lstatSync, renameSync, openSync, closeSync, fstatSync } from 'fs';
 import { createHash, randomUUID } from 'crypto';
 import { join, dirname, resolve, isAbsolute, basename, relative, sep } from 'path';
 import { fileURLToPath } from 'url';
@@ -2506,20 +2506,6 @@ interface UserFileRead {
   readonly snapshot: UserFileSnapshot;
 }
 
-/** Read a file to its end through its descriptor, so the text is the content the snapshot was taken from. */
-function readDescriptorSync(fd: number): string {
-  const chunks: Buffer[] = [];
-  let position = 0;
-  for (;;) {
-    const chunk = Buffer.alloc(64 * 1024);
-    const count = readSync(fd, chunk, 0, chunk.length, position);
-    if (count === 0) break;
-    chunks.push(chunk.subarray(0, count));
-    position += count;
-  }
-  return Buffer.concat(chunks).toString('utf-8');
-}
-
 /** Read a user file; `null` when it does not exist. */
 function readUserFileSync(filePath: string): UserFileRead | null {
   let fd: number;
@@ -2531,7 +2517,7 @@ function readUserFileSync(filePath: string): UserFileRead | null {
   }
   try {
     const stats = fstatSync(fd, { bigint: true });
-    const text = readDescriptorSync(fd);
+    const text = readFileSync(fd, 'utf-8');
     return { text, snapshot: { dev: stats.dev, ino: stats.ino, mtimeMs: stats.mtimeMs } };
   } finally {
     closeSync(fd);
