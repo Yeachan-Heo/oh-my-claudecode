@@ -21,6 +21,7 @@ import { computerUseEnabled } from './lib/computer-use.mjs';
 import { computerFailureNote } from './computer-observe.mjs';
 import { blockedErrorHint } from './lib/page-recovery-hint.mjs';
 import { loadSecretLiterals, maskedCallData } from './lib/secret-literals.mjs';
+import { unwrapSecretProxy } from './lib/secret-substitute.mjs';
 
 // ============================================================================
 // Session ID resolution (mirrors src/lib/session-id.ts — inlined for .mjs)
@@ -481,7 +482,7 @@ async function main() {
     // failed test command is a red run. A background task keeps its mapping until its TaskOutput result is recorded. A user interrupt is neither.
     if (!isInterrupt && (toolName === 'Bash' || toolName === 'TaskOutput') && tddStateOn(process.env)) {
       try {
-        const command = typeof toolInput?.command === 'string' ? toolInput.command : '';
+        const command = typeof toolInput?.command === 'string' ? unwrapSecretProxy(toolInput.command) : '';
         const edit = toolName === 'Bash' ? tddFieldsOfBashWrite(command, directory, readTddRules(await resolveTddRulesRoot(directory)).rules) : [];
         const fields = toolName === 'Bash' && isBashTestExecutionFailure(error, command) ? tddFieldsOfBash(command, { failed: true, output: error }) : [];
         if (edit.length > 0 || fields.length > 0) {

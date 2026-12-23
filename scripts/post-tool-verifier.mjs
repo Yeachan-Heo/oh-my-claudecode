@@ -37,7 +37,7 @@ import { runCommandFilter } from './lib/command-filters/index.mjs';
 import { appendSavingsRows, savingsLogPath } from './lib/compress-savings-log.mjs';
 import { maskSecretLiterals } from './lib/secret-mask.mjs';
 import { loadSecretLiterals, maskedCallData, maskStoredSecretsIn } from './lib/secret-literals.mjs';
-import { computerUseEnabled } from './lib/computer-use.mjs';
+import { computerUseEnabled, isComputerTool } from './lib/computer-use.mjs';
 import { observeComputerResult } from './computer-observe.mjs';
 import { appendToolResponseProbe } from './lib/tool-response-probe.mjs';
 import { blockedOutputHint } from './lib/page-recovery-hint.mjs';
@@ -1518,7 +1518,7 @@ function compressResult(composed, toolName, value, data, mode, stateRoot) {
   const shadow = mode === 'shadow';
   if (!shadow && !stateRoot) throw new Error('tool-result compression needs a state root');
   const before = Buffer.byteLength(shape.text, 'utf8');
-  const filter = toolName === 'Bash' ? runCommandFilter(bashCommand(data), shape.text) : null;
+  const filter = toolName === 'Bash' ? runCommandFilter(unwrapSecretProxy(bashCommand(data)), shape.text) : null;
   // The generic compressor takes a filtered text as its input; its original is stored below, so it gets no store here.
   const cut = compressToolOutput({
     toolName,
@@ -1593,24 +1593,19 @@ export function composeToolOutput(data, message = '', { budgetMs = REDACT_BUDGET
       return { changed: false, value };
     }
   };
-  // The credential patterns run with OMC_REDACT_TOOL_OUTPUT=1. The stored secret literals (secret-mask.mjs) run whenever the
-  // secrets group is on, with the patterns off unless the switch is on.
-  const patterns = process.env.OMC_REDACT_TOOL_OUTPUT === '1';
+  // The credential patterns run with OMC_REDACT_TOOL_OUTPUT=1, for a tool on the compression list in either mode (shadow masks what on
+  // would replace), or when the element tree cut of a computer-use tool reads the masked text. The stored secret literals (secret-mask.mjs)
+  // run whenever the secrets group is on.
   const mode = compressMode();
-  const compressOn = Boolean(mode) && !NO_REPLACE.has(toolName) && compressTools().has(toolName);
+  const listed = Boolean(mode) && compressTools().has(toolName);
+  const patterns = process.env.OMC_REDACT_TOOL_OUTPUT === '1' || listed || (Boolean(mode) && computerUseEnabled() && isComputerTool(toolName));
+  const compressOn = listed && !NO_REPLACE.has(toolName);
   // The masked result that the compression cuts and stores; null when there is none.
   let compressible = null;
 
   if (!patterns && literals.length === 0) {
     const observed = cut(rawResponse);
     if (observed.changed && !NO_REPLACE.has(toolName)) composed.updatedToolOutput = replacementValue(toolName, observed.value);
-    if (compressOn) {
-      try {
-        compressible = redactToolResponse(toolName, observed.value, { budgetMs }).value;
-      } catch {
-        // fail-open: without a masked text nothing is cut or stored
-      }
-    }
   } else {
     // The masking runs on the result as the host sent it, so the cuts below only see masked text.
     try {
@@ -1636,8 +1631,7 @@ export function composeToolOutput(data, message = '', { budgetMs = REDACT_BUDGET
 
   if (compressible !== null) {
     try {
-      // The cut and its stored original hold only masked text: with the patterns off, only the literals are masked above.
-      if (!patterns && literals.length > 0) compressible = redactToolResponse(toolName, compressible, { budgetMs }).value;
+      // The cut and its stored original hold only masked text: the masking above runs the patterns for every tool on the compression list.
       compressResult(composed, toolName, compressible, data, mode, stateRoot);
     } catch {
       // fail-open: the result stays as it was, with the replacement of the masking or of the element-tree cut
@@ -1861,7 +1855,7 @@ async function main() {
     // Channel stream (OMC_CHANNEL_STREAM): one tool row for the reply daemon's progress draft.
     if (process.env.OMC_CHANNEL_STREAM) {
       try {
-        (await import('./lib/progress-draft.mjs')).recordChannelStreamRow('PostToolUse', data, directory);
+        (await import('./lib/progress-draft.mjs')).recordChannelStreamRow('PostToolUse', maskedData, directory);
       } catch { /* never breaks the hook */ }
     }
 
