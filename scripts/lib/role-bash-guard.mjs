@@ -5,17 +5,41 @@
 // permissions (and the writes outside /tmp, .omc and /dev/null) but lets the test runners and scripts run. The profile
 // 'verify' is weaker than 'readonly' by design; the limits are listed in docs/HOOKS.md.
 //
-// Exports: evaluateRoleBash(command, profile) and evaluateRoleToolCall(profile, toolName, toolInput) -> { ok, reason };
+// Exports: evaluateRoleBash(command, profile, options) and evaluateRoleToolCall(profile, toolName, toolInput, options) -> { ok, reason };
+// options: { teamApi: true } lets a team worker run `omc team api`; { ownWorkerDir } lets it Edit files under its own worker directory;
 // roleGuardsTool(profile, toolName); roleBashGuardMode(env), roleBashGuardRoles(env) -> Map<agentType, profile>; roleBashAllowedSummary(profile, omitted);
 // parseRoleBashRoles(text); ROLE_BASH_GUARD_MODES, ROLE_BASH_GUARD_PROFILES, DEFAULT_ROLE_BASH_GUARD_ROLES.
 
 import process from 'node:process';
+import { resolve, sep } from 'node:path';
 import { splitSimpleCommands } from './bash-segments.mjs';
 import { devUnwrap, parseGetopt, perlInPlaceFiles, sedInPlaceFiles } from './dev-guard.mjs';
 import { longOption } from './shell-wrappers.mjs';
 
 export const ROLE_BASH_GUARD_MODES = ['off', 'shadow', 'deny'];
 export const ROLE_BASH_GUARD_PROFILES = ['readonly', 'verify'];
+// The deprecated role aliases of the delegation routing (DEPRECATED_ROLE_ALIASES in src/features/delegation-routing/types.ts). The hook
+// cannot import that TypeScript module, so the map is copied here; tests/scripts/role-bash-guard-alias.test.ts keeps the two in step.
+export const DELEGATION_ROLE_ALIASES = Object.freeze({
+  researcher: 'document-specialist',
+  'tdd-guide': 'test-engineer',
+  'api-reviewer': 'code-reviewer',
+  'performance-reviewer': 'code-reviewer',
+  'dependency-expert': 'document-specialist',
+  'quality-strategist': 'code-reviewer',
+  vision: 'document-specialist',
+  'quality-reviewer': 'code-reviewer',
+  'deep-executor': 'executor',
+  'build-fixer': 'debugger',
+  'harsh-critic': 'critic',
+  reviewer: 'code-reviewer',
+});
+
+// The canonical name of a role, as normalizeDelegationRole reads it. The guard's profile map is keyed by canonical names.
+export function canonicalTeamRole(role) {
+  return Object.prototype.hasOwnProperty.call(DELEGATION_ROLE_ALIASES, role) ? DELEGATION_ROLE_ALIASES[role] : role;
+}
+
 export const DEFAULT_ROLE_BASH_GUARD_ROLES = [
   ...['analyst', 'architect', 'code-reviewer', 'critic', 'document-specialist', 'explore', 'security-reviewer'].map((r) => `oh-my-claudecode:${r}=readonly`),
   ...['verifier', 'scientist'].map((r) => `oh-my-claudecode:${r}=verify`),
@@ -85,8 +109,9 @@ function optionsAllowed(rule, args) {
   return ALLOW;
 }
 
-// A directory that git -C may enter: the current one or a relative path that stays under it.
-const gitDirAllowed = (dir) => dir === '.' || (dir !== '' && !dir.startsWith('/') && !/[$`]/.test(dir) && !/(^|\/)\.\.(\/|$)/.test(dir));
+// A directory that git -C may enter: the current one or a relative path that stays under it. The shell expands a brace, a glob or a
+// leading ~ before git reads the value (`-C{/etc,.}` becomes `-C/etc -C.`), so those are refused too, and so are $ and backtick.
+const gitDirAllowed = (dir) => dir === '.' || (dir !== '' && !dir.startsWith('/') && !dir.startsWith('~') && !/[$`{}*?[\]]/.test(dir) && !/(^|\/)\.\.(\/|$)/.test(dir));
 
 function gitArgv(args) {
   let i = 0;
@@ -165,7 +190,22 @@ function readonlyArgv(words, table, top) {
   return optionsAllowed(rule, unwrapped.args);
 }
 
-function readonlySegment(segment) {
+// The team API of a team worker (`omc team api ...`): the protocol calls that claim tasks and write the worker's status. Only a team worker
+// gets it (options.teamApi); a role that runs as a subagent does not change the team state.
+// The bridge form of the same call, which OMC writes when `omc` is not on PATH (formatOmcCliInvocation, src/utils/omc-cli-rendering.ts):
+// `node "$CLAUDE_PLUGIN_ROOT"/bridge/cli.cjs team api ...`. The program word must be spelled that way in the source text (rawWords): a single-quoted
+// or unquoted spelling names a file called `$CLAUDE_PLUGIN_ROOT` in the working directory, not the plugin, and is refused. Nothing else counts as the team API.
+const TEAM_API_BRIDGE_PROGRAM_TEXT = '"$CLAUDE_PLUGIN_ROOT"/bridge/cli.cjs';
+const teamApiCommand = (segment) => {
+  const { words, rawWords } = segment;
+  if (words.length >= 3 && commandPathAllowed(words[0]) && commandName(words[0]) === 'omc' && words[1] === 'team' && words[2] === 'api') return true;
+  return words.length >= 4 && words[0] === 'node' && rawWords[1] === TEAM_API_BRIDGE_PROGRAM_TEXT && words[2] === 'team' && words[3] === 'api';
+};
+
+// The protocol file of a team worker: an Edit under its own worker directory (the read profile writes its status and heartbeat there).
+const ownWorkerFile = (dir, file) => typeof dir === 'string' && dir !== '' && typeof file === 'string' && resolve(file).startsWith(resolve(dir) + sep);
+
+function readonlySegment(segment, options) {
   if (segment.operatorBefore === '&') return refuse('background job (&)');
   if (segment.assignments.length > 0) return refuse('assignment before the command');
   for (const r of segment.redirects) {
@@ -173,14 +213,15 @@ function readonlySegment(segment) {
       return refuse(`redirection ${r.operator}${r.target}`);
     }
   }
+  if (options.teamApi && teamApiCommand(segment)) return ALLOW;
   return readonlyArgv(segment.words, READONLY_COMMANDS, true);
 }
 
-function evaluateReadonly(command) {
+function evaluateReadonly(command, options) {
   const split = splitSimpleCommands(command);
   if (!split.ok) return refuse(split.reason);
   for (const segment of split.segments) {
-    const verdict = readonlySegment(segment);
+    const verdict = readonlySegment(segment, options);
     if (!verdict.ok) return verdict;
   }
   return ALLOW;
@@ -192,7 +233,7 @@ const VERIFY_DENIED_COMMANDS = new Set(['rm', 'mv', 'cp', 'dd', 'truncate', 'chm
 const SHELL_NAMES = new Set(['sh', 'bash', 'dash', 'zsh', 'ksh', 'ash', 'mksh', 'rbash', 'yash']);
 const HEREDOC_INTERPRETERS = new Set(['python', 'python3', 'node']); // the only commands that may read a here-document: their input is code, as their -c is
 const WRITE_OPERATORS = new Set(['>', '>>', '>|', '&>', '&>>', '<>']);
-const WRITABLE_PREFIXES = ['/tmp/', '${TMPDIR}/', '$TMPDIR/', '.omc/'];
+const WRITABLE_PREFIXES = ['/tmp/', '.omc/'];
 
 // A redirection or a tee operand that may write: /dev/null, or a path under one of the writable prefixes with no expansion and no '..'.
 function writeTargetAllowed(target) {
@@ -258,8 +299,8 @@ function evaluateVerify(command, depth) {
 }
 
 // The verdict on a command text under a profile: { ok: true } or { ok: false, reason }.
-export function evaluateRoleBash(command, profile) {
-  if (profile === 'readonly') return evaluateReadonly(command);
+export function evaluateRoleBash(command, profile, options = {}) {
+  if (profile === 'readonly') return evaluateReadonly(command, options);
   if (profile === 'verify') return evaluateVerify(command, 0);
   return refuse(`unknown profile ${profile}`);
 }
@@ -298,7 +339,7 @@ const OC_PATH_TOOL = /(^|__)oc_path$/;
 export function roleGuardsTool(profile, toolName) {
   if (toolName === 'Bash' || toolName === 'Monitor' || toolName === 'PowerShell') return true;
   return profile === 'readonly' && (
-    toolName === 'NotebookEdit' || toolName === 'MultiEdit' || /(^|__)ast_grep_replace$/.test(toolName)
+    toolName === 'Edit' || toolName === 'Write' || toolName === 'NotebookEdit' || toolName === 'MultiEdit' || /(^|__)ast_grep_replace$/.test(toolName)
     || BINARY_WRITE_TOOL.test(toolName) || LSP_REPLACE_TOOL.test(toolName) || LSP_RENAME_TOOL.test(toolName)
     || OC_PATH_TOOL.test(toolName)
   );
@@ -308,12 +349,15 @@ export function roleGuardsTool(profile, toolName) {
 // in both profiles, because its text is not read. The read-only profile refuses the file writers, ast_grep_replace unless dryRun is true,
 // the binary tools that change the project or run code (binary_edit, binary_script), lsp_replace_symbol, lsp_rename with apply true,
 // and oc_path set unless dryRun is true.
-export function evaluateRoleToolCall(profile, toolName, toolInput) {
+export function evaluateRoleToolCall(profile, toolName, toolInput, options = {}) {
   if (toolName === 'Bash' || toolName === 'Monitor') {
-    return evaluateRoleBash(typeof toolInput?.command === 'string' ? toolInput.command : '', profile);
+    return evaluateRoleBash(typeof toolInput?.command === 'string' ? toolInput.command : '', profile, options);
   }
   if (toolName === 'PowerShell') return refuse('PowerShell commands are not read by the role guard');
-  if (profile === 'readonly' && (toolName === 'NotebookEdit' || toolName === 'MultiEdit')) return refuse(`${toolName} writes files`);
+  if (profile === 'readonly' && toolName === 'Edit') {
+    return ownWorkerFile(options.ownWorkerDir, toolInput?.file_path) ? ALLOW : refuse('Edit writes files outside the worker directory');
+  }
+  if (profile === 'readonly' && (toolName === 'Write' || toolName === 'NotebookEdit' || toolName === 'MultiEdit')) return refuse(`${toolName} writes files`);
   if (profile === 'readonly' && /(^|__)ast_grep_replace$/.test(toolName) && toolInput?.dryRun === false) {
     return refuse('ast_grep_replace with dryRun false writes files');
   }

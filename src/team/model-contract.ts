@@ -6,6 +6,7 @@ import { normalizeToCcAlias } from '../features/delegation-enforcer.js';
 import { isBedrock, isVertexAI, isProviderSpecificModelId } from '../config/models.js';
 import { isExternalLLMDisabled } from '../lib/security-config.js';
 import { isWorkerBinaryAttestation } from './binary-attestation.js';
+import { isDefaultClaudeConfigDirPath } from '../installer/mcp-registry.js';
 import type { WorkerLaunchDescriptor } from './types.js';
 import type { CliHome, ExternalModelsDefaults } from '../shared/types.js';
 import { resolveWorkerPermission, type WorkerPermission } from './worker-permissions.js';
@@ -75,7 +76,7 @@ export interface WorkerLaunchConfig {
   role?: string;
   /** Team state root; a guarded worker may write its state there. */
   stateRoot?: string;
-  /** CLI account home the worker starts with; its Codex config decides which MCP servers a read role switches off. */
+  /** CLI account of the worker; its CLI home holds the Codex policy a probe reads and the MCP servers a read role switches off. */
   cliHome?: CliHome;
   /**
    * Optional pre-validated absolute CLI binary path.
@@ -522,6 +523,7 @@ export function buildLaunchArgs(agentType: CliAgentType, config: WorkerLaunchCon
   const permission = resolveWorkerPermission({
     agentType,
     role: config.role,
+    workerName: config.workerName,
     cwd: config.cwd,
     stateRoot: config.stateRoot,
     outputFile: config.output_file,
@@ -686,6 +688,13 @@ export function getWorkerEnv(
       if (typeof value === 'string' && value.length > 0) {
         workerEnv[key] = value;
       }
+    }
+    // A lead started by the provider launcher has its config directory in OMC_CLAUDE_CONFIG_DIR: CLAUDE_CONFIG_DIR is scrubbed from its
+    // subprocesses. The worker takes it from there, as src/utils/config-dir.ts does, but only when it is not the default ~/.claude: with the
+    // variable set to the default, the worker would read <dir>/.claude.json instead of ~/.claude.json (see mcp-registry.ts).
+    const leadConfigDir = env.OMC_CLAUDE_CONFIG_DIR;
+    if (workerEnv.CLAUDE_CONFIG_DIR === undefined && typeof leadConfigDir === 'string' && leadConfigDir.length > 0 && !isDefaultClaudeConfigDirPath(leadConfigDir)) {
+      workerEnv.CLAUDE_CONFIG_DIR = leadConfigDir;
     }
   }
 

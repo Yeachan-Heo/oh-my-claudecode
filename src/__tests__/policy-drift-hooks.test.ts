@@ -1,6 +1,7 @@
 /**
- * The policy drift notice through the two hook scripts: SessionStart (scripts/session-start.mjs) and ConfigChange
- * (scripts/policy-config-change.mjs). The notice is a systemMessage for the user, never model context. Needs dist/:
+ * The policy drift notice through the SessionStart hook script (scripts/session-start.mjs). The notice is a
+ * systemMessage for the user, never model context. Claude Code drops systemMessage from a ConfigChange hook, so no
+ * such hook is registered. Needs dist/:
  * the scripts import the built policy module. Every test runs in its own temporary home and repository.
  */
 
@@ -13,7 +14,6 @@ import { policyAcceptCommand } from '../cli/commands/policy.js';
 
 const REPO_ROOT = join(import.meta.dirname, '..', '..');
 const SESSION_START = join(REPO_ROOT, 'scripts', 'session-start.mjs');
-const CONFIG_CHANGE = join(REPO_ROOT, 'scripts', 'policy-config-change.mjs');
 const CHECK_ID = 'policy/attestation-hash-mismatch';
 
 let root = '';
@@ -95,18 +95,6 @@ function runSessionStart(env: Record<string, string>): Record<string, unknown> {
   return hookOutput(result.stdout);
 }
 
-function runConfigChange(env: Record<string, string>, source: string): Record<string, unknown> {
-  const result = spawnSync(process.execPath, [CONFIG_CHANGE], {
-    cwd: repo,
-    env: hookEnv(env),
-    input: JSON.stringify({ hook_event_name: 'ConfigChange', session_id: 'policy-drift', cwd: repo, source }),
-    encoding: 'utf8',
-    timeout: 30_000,
-  });
-  expect(result.status, result.stderr).toBe(0);
-  return hookOutput(result.stdout);
-}
-
 describe.skipIf(!HAS_DIST)('policy drift at session start', () => {
   it('puts the mismatch in systemMessage and keeps it out of the model context', () => {
     const output = runSessionStart({ OMC_POLICY_SESSION_CHECK: '1' });
@@ -117,23 +105,5 @@ describe.skipIf(!HAS_DIST)('policy drift at session start', () => {
   it('prints no mismatch while the switch is off', () => {
     const output = runSessionStart({});
     expect(JSON.stringify(output)).not.toContain(CHECK_ID);
-  });
-});
-
-describe.skipIf(!HAS_DIST)('policy drift on a configuration change', () => {
-  it('reports the mismatch in systemMessage for a change of local settings, with the switch on', () => {
-    const output = runConfigChange({ OMC_POLICY_SESSION_CHECK: '1' }, 'local_settings');
-    expect(output.systemMessage).toContain(CHECK_ID);
-    expect(output.continue).toBe(true);
-  });
-
-  it('prints nothing for a source the check does not watch', () => {
-    const output = runConfigChange({ OMC_POLICY_SESSION_CHECK: '1' }, 'skills');
-    expect(output).toEqual({ continue: true, suppressOutput: true });
-  });
-
-  it('prints nothing while the switch is off', () => {
-    const output = runConfigChange({}, 'local_settings');
-    expect(output).toEqual({ continue: true, suppressOutput: true });
   });
 });

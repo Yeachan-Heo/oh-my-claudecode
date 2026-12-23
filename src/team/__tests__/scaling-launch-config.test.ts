@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { chmod, mkdir, mkdtemp, realpath, rm, writeFile } from 'fs/promises';
+import { chmod, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'fs/promises';
 import { chmodSync, existsSync, renameSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'path';
 import { tmpdir } from 'os';
@@ -457,6 +457,33 @@ describe('scaleUp launch config', () => {
       .map(call => call[2] as { name?: string; cli_home?: unknown })
       .find(worker => worker.name === 'worker-1');
     expect(activeWorker?.cli_home).toEqual({ account: 'codex-2', variable: 'CODEX_HOME', dir: '/home/tester/.codex-2' });
+  });
+
+  it('gives a scale-up read-role worker its role and its protocol files, with no worktree', async () => {
+    const { getWorkerEnv } = await vi.importActual<typeof import('../model-contract.js')>('../model-contract.js');
+    modelContractMocks.getWorkerEnv.mockImplementation(getWorkerEnv);
+    modelContractMocks.buildWorkerArgv.mockReturnValue(['/usr/bin/claude']);
+    config = makeConfig({ agent_type: 'claude' });
+
+    const result = await scaleUp(
+      'demo-team',
+      1,
+      'claude',
+      [{ subject: 'demo', description: 'demo task', owner: 'worker-1', role: 'architect' }],
+      cwd,
+      { OMC_TEAM_SCALING_ENABLED: '1' } as NodeJS.ProcessEnv,
+    );
+
+    expect(result).toMatchObject({ ok: true });
+    expect(tmuxSessionMocks.spawnOwnedWorkerInPane).toHaveBeenCalledWith(
+      'demo-session:0',
+      expect.anything(),
+      expect.objectContaining({ envVars: expect.objectContaining({ OMC_TEAM_ROLE: 'architect' }) }),
+    );
+    const workerDir = join(teamStateRoot(cwd, 'demo-team'), 'workers', 'worker-1');
+    expect(JSON.parse(await readFile(join(workerDir, 'status.json'), 'utf-8'))).toEqual({ state: 'unknown', updated_at: '' });
+    expect(JSON.parse(await readFile(join(workerDir, 'shutdown-ack.json'), 'utf-8')).status).toBe('pending');
+    expect(await readFile(join(workerDir, 'AGENTS.md'), 'utf-8')).toContain(`Edit ${join(workerDir, 'status.json')}`);
   });
 
   it('rejects scale-up with an invalid permission switch before any worker is launched', async () => {

@@ -5,22 +5,23 @@
 # Returns 0 if valid, 1 if invalid
 # Usage: validate_worktree_path <path>
 validate_worktree_path() {
-    local path="$1"
+    # Not named `path`: zsh binds that name to PATH, and this library is sourced by bash only.
+    local wt_path="$1"
     local worktree_root
     worktree_root=$(psm_get_worktree_root 2>/dev/null) || return 1
 
     # Path must exist and be a directory
-    if [[ ! -d "$path" ]]; then
+    if [[ ! -d "$wt_path" ]]; then
         return 1
     fi
 
     # Resolve to absolute paths for comparison
     local abs_path abs_root
-    abs_path=$(cd "$path" 2>/dev/null && pwd) || return 1
+    abs_path=$(cd "$wt_path" 2>/dev/null && pwd) || return 1
     abs_root=$(cd "$worktree_root" 2>/dev/null && pwd) || return 1
 
     # Check path is under root and doesn't contain ..
-    if [[ "$abs_path" != "$abs_root"/* ]] || [[ "$path" == *".."* ]]; then
+    if [[ "$abs_path" != "$abs_root"/* ]] || [[ "$wt_path" == *".."* ]]; then
         echo "error|Invalid worktree path: not under PSM root" >&2
         return 1
     fi
@@ -51,13 +52,39 @@ psm_bootstrap_review_dependencies() {
     return 0
 }
 
+# Prints nothing. Returns 0 when the clone can take extensions.worktreeConfig without a change in its behaviour:
+# core.bare must not be true, and core.worktree must not be set in the shared config. Otherwise returns 1.
+# Usage: psm_review_clone_supports_worktree_config <local_repo>
+psm_review_clone_supports_worktree_config() {
+    local local_repo="$1"
+    [[ "$(git -C "$local_repo" config --local --type=bool --get core.bare 2>/dev/null)" != true ]] || return 1
+    ! git -C "$local_repo" config --local --get core.worktree >/dev/null 2>&1
+}
+
+# Turns off the PR-tree hooks for one review worktree, for good. The clone gets extensions.worktreeConfig, which lets
+# the worktree hold its own core.hooksPath=/dev/null; git reads it for every later command run in that worktree. The
+# clone's own core.hooksPath is not changed. Git's messages go to /dev/null: the caller reads the stdout of this library.
+# Usage: psm_disable_worktree_hooks <local_repo> <worktree_path>
+psm_disable_worktree_hooks() {
+    local local_repo="$1"
+    local worktree_path="$2"
+    git -C "$local_repo" config extensions.worktreeConfig true >/dev/null 2>&1 || return 1
+    git -C "$worktree_path" config --worktree core.hooksPath /dev/null >/dev/null 2>&1 || return 1
+    return 0
+}
+
 # Create a worktree for PR review
-# Usage: psm_create_pr_worktree <local_repo> <alias> <pr_number> <pr_branch>
+# Usage: psm_create_pr_worktree <local_repo> <alias> <pr_number> <pr_branch> [assessed_sha] [skip_deps 0|1]
+# skip_deps 1 leaves the source node_modules out of the worktree (PR code must not reach host dependencies).
+# With OMC_PSM_REVIEW_SANDBOX set (not empty, not off) the worktree gets no hook from the PR tree, see psm_disable_worktree_hooks.
 psm_create_pr_worktree() {
     local local_repo="$1"
     local alias="$2"
     local pr_number="$3"
     local pr_branch="$4"
+    # The head SHA the precheck assessed; empty when the precheck did not run. The fetched head must be that commit.
+    local assessed_sha="${5:-}"
+    local skip_deps="${6:-0}"
 
     local worktree_root=$(psm_get_worktree_root)
     local worktree_path="${worktree_root}/${alias}/pr-${pr_number}"
@@ -71,20 +98,54 @@ psm_create_pr_worktree() {
     # Ensure parent directory exists
     mkdir -p "${worktree_root}/${alias}"
 
-    # Fetch the PR branch
     cd "$local_repo" || return 1
+
+    local review_sandbox=0
+    if [[ -n "${OMC_PSM_REVIEW_SANDBOX:-}" && "${OMC_PSM_REVIEW_SANDBOX}" != off ]]; then
+        review_sandbox=1
+        # Refused before anything is fetched or made: the clone's shared config would change under the extension.
+        if ! psm_review_clone_supports_worktree_config "$local_repo"; then
+            echo "error|review refused: the clone sets core.bare=true or core.worktree, which extensions.worktreeConfig would change"
+            return 1
+        fi
+    fi
+
+    # Fetch the PR branch
     git fetch origin "pull/${pr_number}/head:psm-pr-${pr_number}-review" >/dev/null 2>&1 || {
         echo "error|Failed to fetch PR #${pr_number}"
         return 1
     }
 
-    # Create worktree
-    git worktree add "$worktree_path" "psm-pr-${pr_number}-review" >/dev/null 2>&1 || {
+    if [[ -n "$assessed_sha" ]]; then
+        local fetched_sha
+        fetched_sha=$(git rev-parse --verify --quiet "psm-pr-${pr_number}-review^{commit}") || fetched_sha=""
+        if [[ "$fetched_sha" != "$assessed_sha" ]]; then
+            git branch -D "psm-pr-${pr_number}-review" >/dev/null 2>&1 || true
+            echo "error|PR #${pr_number} head moved after the precheck (assessed ${assessed_sha}, fetched ${fetched_sha:-none}); review stopped"
+            return 1
+        fi
+    fi
+
+    # Create worktree. With the switch set, the add runs with core.hooksPath=/dev/null, and the worktree then gets its own
+    # core.hooksPath=/dev/null before any other command runs in it. The array is never empty (psm.sh runs with set -u).
+    local -a review_git=(git)
+    if [[ "$review_sandbox" == 1 ]]; then
+        review_git=(git -c core.hooksPath=/dev/null)
+    fi
+    "${review_git[@]}" worktree add "$worktree_path" "psm-pr-${pr_number}-review" >/dev/null 2>&1 || {
         echo "error|Failed to create worktree"
         return 1
     }
+    if [[ "$review_sandbox" == 1 ]] && ! psm_disable_worktree_hooks "$local_repo" "$worktree_path"; then
+        psm_discard_new_worktree "$local_repo" "$worktree_path" >/dev/null 2>&1 || true
+        git -C "$local_repo" branch -D "psm-pr-${pr_number}-review" >/dev/null 2>&1 || true
+        echo "error|review refused: could not turn off the PR-tree hooks in the review worktree"
+        return 1
+    fi
 
-    psm_bootstrap_review_dependencies "$local_repo" "$worktree_path"
+    if [[ "$skip_deps" != "1" ]]; then
+        psm_bootstrap_review_dependencies "$local_repo" "$worktree_path"
+    fi
 
     echo "created|$worktree_path"
     return 0
@@ -177,6 +238,54 @@ psm_create_feature_worktree() {
     return 0
 }
 
+# Write the output of a command to a file inside a worktree. The worktree comes
+# from a pull request, so its .psm directory or the target file may be a symlink
+# pointing outside the repo, or a directory may sit where the file goes.
+#
+# Usage: psm_write_worktree_file <worktree_path> <relative_path> <command> [args...]
+#
+# Returns 3 (after printing error|...) when a symlink or file sits where the
+# directory must be, or a directory sits where the file must be; nothing is
+# written then. Returns 1 when the command or the write fails. Otherwise the
+# output goes to a temp file in the target directory and is moved over the
+# target. A symlink at the target is replaced, never written through.
+psm_write_worktree_file() {
+    local worktree_path="$1"
+    local rel_path="$2"
+    shift 2
+
+    local dir="$worktree_path"
+    if [[ "$rel_path" == */* ]]; then
+        dir="${worktree_path}/${rel_path%/*}"
+        if [[ -L "$dir" || ( -e "$dir" && ! -d "$dir" ) ]]; then
+            echo "error|Refusing to write ${rel_path}: ${rel_path%/*} is a symlink or file in the worktree" >&2
+            return 3
+        fi
+        mkdir -p -- "$dir" || return 1
+    fi
+
+    local target="${worktree_path}/${rel_path}"
+    if [[ -d "$target" && ! -L "$target" ]]; then
+        echo "error|Refusing to write ${rel_path}: a directory is in its place" >&2
+        return 3
+    fi
+
+    local tmp rc=0
+    tmp=$(mktemp "${dir}/.${rel_path##*/}.XXXXXX") || return 1
+    "$@" > "$tmp" || rc=$?
+    if [[ $rc -eq 0 && -L "$target" ]]; then
+        rm -f -- "$target" || rc=$?
+    fi
+    if [[ $rc -eq 0 ]]; then
+        mv -f -- "$tmp" "$target" || rc=$?
+    fi
+    if [[ $rc -ne 0 ]]; then
+        rm -f -- "$tmp"
+        return 1
+    fi
+    return 0
+}
+
 # Remove a worktree
 # Usage: psm_remove_worktree <local_repo> <worktree_path>
 psm_remove_worktree() {
@@ -208,6 +317,51 @@ psm_remove_worktree() {
     else
         echo "error|Refusing to delete path outside worktree root: $worktree_path" >&2
         return 1
+    fi
+
+    echo "removed|$worktree_path"
+    return 0
+}
+
+# Prints a directory's path with symlinks resolved (pwd -P); the path as given when it is missing.
+# Usage: psm_resolve_dir <dir>
+psm_resolve_dir() {
+    (cd -- "$1" 2>/dev/null && pwd -P) || printf '%s\n' "$1"
+}
+
+# Remove a worktree that the current call created and then refused to use. Call it
+# only for a worktree this call created: the refusal happens before any write, so the
+# checkout and the node_modules link from psm_bootstrap_review_dependencies are all
+# that is in it. Untracked files are removed with it; a link is removed as a link and
+# its target (the source repo's node_modules) is never followed.
+# Usage: psm_discard_new_worktree <local_repo> <worktree_path>
+psm_discard_new_worktree() {
+    local local_repo="$1"
+    local worktree_path="$2"
+
+    validate_worktree_path "$worktree_path" || return 1
+
+    cd "$local_repo" || return 1
+    if ! git worktree remove --force "$worktree_path" >/dev/null 2>&1; then
+        # Match the administrative entries while the worktree directory still exists, so both
+        # sides of the comparison are resolved with pwd -P. Entries of other worktrees stay.
+        # `git worktree prune` is not used: it would also drop the entries of worktrees whose
+        # directories are temporarily missing.
+        local wanted_gitdir admin_dir recorded dir
+        local -a stale_admin=()
+        wanted_gitdir="$(psm_resolve_dir "$worktree_path")/.git"
+        for admin_dir in "$(git rev-parse --git-common-dir)"/worktrees/*; do
+            [[ -f "$admin_dir/gitdir" ]] || continue
+            recorded="$(<"$admin_dir/gitdir")"
+            dir="$(psm_resolve_dir "$(dirname -- "$recorded")")"
+            if [[ "$dir/.git" == "$wanted_gitdir" ]]; then
+                stale_admin+=("$admin_dir")
+            fi
+        done
+        rm -rf -- "$worktree_path" || return 1
+        if (( ${#stale_admin[@]} )); then
+            rm -rf -- "${stale_admin[@]}"
+        fi
     fi
 
     echo "removed|$worktree_path"
