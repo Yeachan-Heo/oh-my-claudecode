@@ -16,7 +16,7 @@ The plugin ships agents, skills, command files, and one configured MCP server. A
 - [Legacy MCP Team Runtime Tools (Deprecated)](#legacy-mcp-team-runtime-tools-deprecated-opt-in-only)
 - [Agents (19 Total)](#agents-19-total)
 - [Goal Workflow UX: `/goal`, Ralph, Team, Ultragoal](#goal-workflow-ux-goal-ralph-team-ultragoal)
-- [Skills (159 Total)](#skills-159-total)
+- [Skills (165 Total)](#skills-165-total)
 - [Slash Commands](#slash-commands)
 - [Shipyard Methodology](./shipyard.md) — governed delivery & shared harness map
 - [Claude Code `/goal` Adapter Design](#claude-code-goal-adapter-design)
@@ -166,6 +166,7 @@ For configurable skill reviews in deep-interview, ralplan, and omc-review, see [
 | `OMC_TERM_CONTEXT_WINDOW`  | `200000`             | Context window size in tokens for the `omc term` prompt segment |
 | `OMC_WHATS_NEW_NOTICE`     | _(unset)_            | Set to `1` in the settings.json `env` block to show a session-start line when switches wait for a decision (`omc whats-new` lists them; `omc whats-new record <id> on\|off\|later` answers). Off by default |
 | `OMC_SKIP_HOOKS`           | _(unset)_            | Comma-separated list of hook names to skip                                                                                                                                                                                                                                  |
+| `OMC_SPARKSHELL`           | _(unset)_            | Set to `1` to enable `omc sparkshell -- <command>`, which runs one command without a shell and prints its exit code and a short `claude -p` summary of its output (default model `haiku`, uses the host's Claude login). Without it the command exits with code 2. |
 | `OMC_GIT_GUARDRAILS`       | _(unset)_            | `1` force-enables the destructive-git PreToolUse guard in any session; `0` disables it (immediate exit), except for a team worker under `OMC_TEAM_PR_FLOW=1`, whose PR flow check runs whatever this says (see [Team worktree mode](TEAM-WORKTREE-MODE.md)). With the variable unset, the guard is on by default while an active unattended mode (ralph/autopilot/team/ultragoal) is detected. |
 | `OMC_READ_DEDUP`           | _(unset)_            | `1` refuses a Read of a file whose content the agent still holds, unchanged since its last Read; the identical repeat goes through. See [Read dedup](HOOKS.md#read-dedup-scriptslibread-dedupmjs-omc_read_dedup1). |
 | `OMC_FORMATTER`            | _(unset)_            | `1` runs the configured formatters on the file that an Edit, Write or MultiEdit changed, and adds a note to the model context when the formatter changed it. Off by default. The probes and runs of one edit share a 2 s budget, inside the 3 s hook timeout. See [Formatter](HOOKS.md#formatter-scriptspost-tool-formattermjs-scriptslibformattermjs). |
@@ -184,6 +185,7 @@ For configurable skill reviews in deep-interview, ralplan, and omc-review, see [
 | `OMC_SKILL_STRICT_FUZZY`   | _(unset)_            | Set to `1` to make learned-skill fuzzy triggers (`matching: fuzzy`) stricter: a prompt word counts as a fragment of a trigger only when it has 4+ characters (bridge) or 3+ characters, is not a common word such as `the` or `for`, and is a prefix of the trigger or at least half its length (matcher). Off by default, so `a` or `the` can still match inside a longer trigger. |
 | `OMC_HOST_LOAD_GATE_DISABLED` | _(unset)_ | Set to any value to disable the host load gate entirely. |
 | `OMC_TEAM_STRICT_MANIFEST_READ` | _(unset)_ | Set to `1` to make team config reads reject a corrupt or unreadable `manifest.json` even when `config.json` is revisioned. Unset: a revisioned config is returned and the manifest is ignored. |
+| `OMC_KNOWLEDGE_GATES` | _(unset)_ | Set to `1` to add a completion criterion when a workflow starts on knowledge work (work context `knowledge` with medium or high confidence, see `omc km`). The keyword hook then adds an `[OMC CONTEXT: knowledge]` block with one criterion line for the first resolved workflow that has one (`ralplan`, `autopilot`, `ralph` or `ultragoal`; review workflows get none); `dev` work and prompts without a workflow keyword get nothing. |
 | `OMC_TEAM_TASK_LEASE_MS` | _(unset: 15 min)_ | Team task claim lease length in milliseconds (claim, renewal, recovery adoption). Non-positive or non-numeric values use 15 min; values above 4 h are capped at 4 h. See [Team Task Claim Lease Length](FEATURES.md#team-task-claim-lease-length). |
 | `OMC_TEAM_PHASE_STRICT_FAILURES` | _(unset)_ | Set to `1` to use the strict failure rules in `inferPhase` (`src/team/phase-controller.ts`): a `permanentlyFailed` task never has retries left, and the team is `failed` once nothing is pending or in progress and no explicitly failed task has retries left, even when some tasks completed. Unset keeps the default rules. |
 | `OMC_AGENT_PREFLIGHT_CONTEXT_THRESHOLD` | _(unset)_ | Retired: the agent-spawn preflight context gate was removed, so the variable has no effect. Setting it prints one notice per session at SessionStart. Use `OMC_CONTEXT_GUARD_THRESHOLD` with `context-guard-stop.mjs` instead (see [HOOKS.md](HOOKS.md#pretooluse)). |
@@ -794,6 +796,7 @@ omc aside repl
 ```bash
 omc capture-terminal --pane %3 --out evidence/run-1
 omc capture-terminal --from-file run.ans --cols 100 --rows 30 --out evidence/run-2
+omc capture-terminal --run 'npm run build' --input '{WaitFor:done}' --source-label build --out evidence/run-3
 ```
 
 - Saves a terminal pane as review evidence: `terminal.txt` (plain text), `terminal-ansi.txt` (ANSI SGR kept), `terminal.html` (styles rendered for a browser), and `metadata.json` (`cols`, `rows`, `capturedAt`, `command`, `source`, `ansi`)
@@ -802,7 +805,10 @@ omc capture-terminal --from-file run.ans --cols 100 --rows 30 --out evidence/run
 - `--pane` takes a tmux pane (`%N`), a cmux surface, or a herdr pane (`wN:pM`); tmux gives true ANSI, cmux and herdr give plain text and `ansi: false`
 - `--from-file` reads ANSI text saved earlier; `--cols` and `--rows` record its size (default 80x24) and apply only to `--from-file`
 - Secrets in the captured text are masked by the same rules as the compaction masking (`maskSecrets`) in every file; `--no-mask` writes the text as captured
-- Exit codes: 0 written, 1 capture or write failed, 2 usage error (give exactly one of `--pane` or `--from-file`)
+- `--redact <text>` and `--redact-regex <pattern>` (both repeatable) replace matches with `***` in every file, before masking
+- `--run <command>` starts the command in a private tmux server (its own socket, the user's tmux is not touched), captures the 120x40 pane, and kills the server in every case. Metadata records `server_killed` and leaves the command out; `--source-label` is written as `source_label`. Also writes `terminal-raw.ansi` (the pane stream) and `terminal.png`, a headless Chrome screenshot of `terminal.html` (`chrome`, `chromium` or `google-chrome` on PATH; `--no-browser` skips it and records `png: false`). Chrome runs with a throwaway profile, and with `--no-sandbox` only when run as root. A render that fails or writes no file exits 1; `metadata.json` is still written, with `png: false` and `png_error`
+- `--input` steps for `--run`, in order: `{Enter}`, `{WaitFor:text}` (polls the pane until the text appears, default limit 10000 ms, `--wait-for-timeout-ms`), or literal text typed as keys; `--dwell-ms` (default 500) pauses before the capture
+- Exit codes: 0 written, 1 capture or write failed, 2 usage error (give exactly one of `--pane`, `--from-file` or `--run`)
 
 ### `omc backup`
 
@@ -977,6 +983,27 @@ omc mcp add @owner/server --scope project --yes             # Claude Code projec
 - A sensitive value is stored in plain text in the entry's args, because the Smithery CLI takes `--config` only as a JSON string on its command line. The OMC registry is always written with mode `0600`; a Claude or Codex config file that the add creates is `0600` too, and a directory created for them is `0700`. An existing Claude or Codex config keeps its mode, so when one of them is readable by other local users the command warns with its path before the value is written; run `chmod 600` on that file to keep the value from them
 - Refused while `disableRemoteMcp` is on (`OMC_SECURITY=strict` or the config file)
 - Without `--yes`, a `y` answer is required; any other answer leaves everything unchanged and exits `1`
+
+### `omc mcp servers`, `omc mcp tools`, `omc mcp call`
+
+List MCP servers and call their tools from the shell. `tools` and `call` are off unless `OMC_MCP_CALL=1` is set.
+
+```bash
+omc mcp servers --json
+OMC_MCP_CALL=1 omc mcp tools github --json
+OMC_MCP_CALL=1 omc mcp call github search_repositories query=omc --json
+OMC_MCP_CALL=1 omc mcp call docs lookup --args '{"topic":"stdio"}'
+OMC_MCP_CALL=1 omc mcp call scratch echo text=hi --stdio 'node ./server.mjs'
+```
+
+- Servers come from the `mcpServers` of the Claude config (`CLAUDE_MCP_CONFIG_PATH` or `~/.claude.json`) and from the project `.mcp.json`; a project server overrides a user server of the same name
+- A project `.mcp.json` server runs only with `--allow-project-servers`; without it the command exits `2`
+- `--stdio '<command line>'` (split on spaces) or `--url <url>` runs an ad hoc server under the given name without saving it
+- Transports: `command` (stdio), `url` (streamable HTTP), `type: "sse"` (SSE); `type: "ws"` is refused
+- `${VAR}` in command, args, env, url and headers is read from the environment; an unset variable exits `2`
+- `call` takes `key=value` pairs; a value that parses as JSON keeps its type (`3`, `true`, `{...}`), any other value is text. `--args` takes a JSON object; a key given in both is an error
+- `servers` prints names, sources and transports only, never env or header values
+- Exit codes: `0` success, `1` the server failed, the tool is unknown, the tool reported an error, or the server answered `401` (the message names `claude mcp login <name>`; OMC keeps no OAuth tokens), `2` usage error or the switch is off
 
 ### `omc docs export`
 
@@ -1310,7 +1337,7 @@ Autopilot continues to own cancel, resume, cleanup, state inspection, HUD, and S
 
 V1 deliberately defers `stageModels` and all model/provider/role routing, inline/no-spawn execution, dynamic commands/modes/state files, arbitrary stages/prompts/plugins and control-flow extensions, and the separate custom-skill inline-array frontmatter parser mismatch. See [ADR 03487](./adr/03487-named-autopilot-stage-profiles.md) for the decision record.
 
-## Skills (159 Total)
+## Skills (165 Total)
 
 Includes bundled workflow, utility, domain, and compatibility skills. Runtime truth comes from the builtin skill loader scanning `skills/*/SKILL.md` and expanding aliases declared in frontmatter.
 
@@ -1371,6 +1398,7 @@ Marketplace/plugin installs compact the native plugin `skills/*/SKILL.md` files 
 | `doc-delivery`            | Export a Markdown document to PPTX, DOCX, PDF or Markdown after the user confirms the text; XLSX only when an advertised skill renders it. Picks a renderer skill, else local pandoc | `/oh-my-claudecode:doc-delivery`           |
 | `doc-sync`                | Post-ship documentation sync: stale paths and versions, risky sections left for the user | `/oh-my-claudecode:doc-sync`                |
 | `drydock`                 | Shipyard harness scaffold: 4-pillar shared environment, --check drift audit    | `/oh-my-claudecode:drydock`                 |
+| `eval-integrity`          | Audit someone else's evaluation (A/B, LLM judge, holdout) for integrity: PASS, FAIL, or INCONCLUSIVE; does not edit files (Write, Edit, and NotebookEdit are disallowed; Bash is not restricted) | `/oh-my-claudecode:eval-integrity`          |
 | `execute`                 | Carry an approved task through to working, verified code                       | `/oh-my-claudecode:execute`                |
 | `external-context`        | Parallel document-specialist research                                          | `/oh-my-claudecode:external-context`       |
 | `extragoal`               | External review gate: a read-only reviewer from another model family judges the branch diff (`omc extragoal review`) | `/oh-my-claudecode:extragoal`              |
@@ -1395,6 +1423,7 @@ Marketplace/plugin installs compact the native plugin `skills/*/SKILL.md` files 
 | `interrogate`             | Adversarial three-reviewer panel over a diff or design; run-proven findings, severity-merged verdict | `/oh-my-claudecode:interrogate`             |
 | `in-your-own-words`       | Play back the goal, problem, and success check before work starts              | `/oh-my-claudecode:in-your-own-words`       |
 | `issues`                  | Open-issue register in the state root: list, add, resolve, show. Manual only                  | `/oh-my-claudecode:issues`                  |
+| `instructions-promote`    | Propose project-memory rules for AGENTS.md or CLAUDE.md as a reviewed PR (needs `OMC_INSTRUCTIONS=1`) | `/oh-my-claudecode:instructions-promote`    |
 | `ketchup`                 | Catch up on everything since your last message, with status lines              | `/oh-my-claudecode:ketchup`                 |
 | `ketchup-video`           | Catch up like `ketchup`, as a short subtitled video of slides                  | `/oh-my-claudecode:ketchup-video`           |
 | `km`                      | Knowledge Work context mode (dev, knowledge, auto) via `omc km`; the hook note also needs `OMC_KNOWLEDGE_MODE=1` ([FEATURES](FEATURES.md#knowledge-work-context)) | `/oh-my-claudecode:km`                      |
@@ -1409,6 +1438,7 @@ Marketplace/plugin installs compact the native plugin `skills/*/SKILL.md` files 
 | `minimal-code-discipline` | YAGNI-ladder writing-time discipline: reuse first, shortest correct diff        | `/oh-my-claudecode:minimal-code-discipline` |
 | `minimal-prose-discipline` | Writing-time discipline for the agent's own prose: protected core, no filler, close on the action | `/oh-my-claudecode:minimal-prose-discipline` |
 | `models`                  | Setup wizard for role-based model routing (`team.roleRouting`) and panel diversity | `/oh-my-claudecode:models`              |
+| `moonshot`                | Manual four-mode plan for one large bounded change; reports Proved, Falsified, Unverified | `/oh-my-claudecode:moonshot`                |
 | `omc-doctor`              | Diagnose and fix installation issues                                           | `/oh-my-claudecode:omc-doctor`              |
 | `omc-plan`                | Strategic planning with optional interview and consensus modes                 | `/oh-my-claudecode:omc-plan`               |
 | `omc-reference`           | Retired in 5.0.0; stub points to `wiki`                                        | `/oh-my-claudecode:omc-reference`           |
@@ -1418,6 +1448,8 @@ Marketplace/plugin installs compact the native plugin `skills/*/SKILL.md` files 
 | `plan-attest`             | Show, clear or attest the approved text of a plan file; the hash is a local record, not approval | `/oh-my-claudecode:plan-attest`             |
 | `plan-clusters`           | Cluster the open issue or PR backlog into plan masters; drafts locally, writes after approval | `/oh-my-claudecode:plan-clusters`           |
 | `pr`                      | PR body assembly from OMC's paper trail: smallest visual, verify evidence, ADR-test reversibility | `/oh-my-claudecode:pr` |
+| `api-debug`               | Diagnose an HTTP or GraphQL API failure layer by layer; manual only, tokens from the environment | `/oh-my-claudecode:api-debug`               |
+| `attach-debugger`         | Attach a debugger to a Node or Python process for a live probe; manual only | `/oh-my-claudecode:attach-debugger`         |
 | `omc-teams`               | Retired in 5.0.0; stub points to `team`                                        | `/oh-my-claudecode:omc-teams`               |
 | `perf-diagnosis`          | Plan a local profiler run and read back Speedscope or V8 CPU profiles; manual only | `/oh-my-claudecode:perf-diagnosis`          |
 | `pr-program`              | Reconcile a PR program across repositories: material changes only, read-only on GitHub, monitor with `/loop` | `/oh-my-claudecode:pr-program` |
@@ -1471,6 +1503,7 @@ Marketplace/plugin installs compact the native plugin `skills/*/SKILL.md` files 
 | `ultrawork`               | Retired in 5.0.0; stub points to `execute`                                     | `/oh-my-claudecode:ultrawork`               |
 | `verify`                  | Verify that a change really works before claiming completion                    | `/oh-my-claudecode:verify`                 |
 | `video-pipeline`          | Plan a multi-agent video production run on `omc team` from an approved brief   | `/oh-my-claudecode:video-pipeline`         |
+| `visual-qa`               | Manual visual QA: A-to-J checklist, two oracles, image diff and TUI checks      | `/oh-my-claudecode:visual-qa`              |
 | `visual-verdict`          | Structured visual QA verdict for screenshot/reference comparisons              | `/oh-my-claudecode:visual-verdict`        |
 | `webchat`                 | Copy code context to a web chat by the clipboard and apply its answer (needs OMC_WEBCHAT=1) | `/oh-my-claudecode:webchat` |
 | `what-did-i-get-done`     | Summarize authored commits over a period, grouped by theme                     | `/oh-my-claudecode:what-did-i-get-done`    |
@@ -1674,7 +1707,7 @@ OMC registers hook scripts across Claude Code lifecycle events. For detailed doc
 | **SubagentStart**      | `subagent-tracker.mjs start`                                                                                      | 3s               |
 | **SubagentStop**       | `subagent-tracker.mjs stop`                                                                                       | 5s               |
 | **PreCompact**         | `pre-compact.mjs`                                                                                                 | 10s trusted Worker |
-| **Stop**               | `context-guard-stop.mjs`, `workflow-drift-guard.mjs`, `persistent-mode.mjs`, `code-simplifier.mjs`                | 5s, 10s, 20s, 10s; trusted Worker for `context-guard-stop` |
+| **Stop**               | `context-guard-stop.mjs`, `workflow-drift-guard.mjs`, `text-toolcall-guard.mjs`, `persistent-mode.mjs`, `code-simplifier.mjs`                | 5s, 10s, 3s, 20s, 10s; trusted Worker for `context-guard-stop` and `text-toolcall-guard` |
 | **SessionEnd**         | `session-end.mjs`                                                                                                 | 30s              |
 
 For each UserPromptSubmit command, 30s is the outer host fuse, including any launcher delay before `run.cjs`. Exact canonical targets use the trusted Worker branch only when their manifest event matches: the prompt hooks receive the 8s keyword-detector or 12s skill-injector execution caps, while the PreToolUse, PostToolUse, Stop, PreCompact and PermissionRequest hooks retain their manifest-derived inner budgets. Generic targets, untrusted paths, event mismatches, and invocations with extra arguments retain the isolated child-process path. A command that never starts the runner can take the entire 30s per-command fuse, and host scheduling does not imply an aggregate latency.

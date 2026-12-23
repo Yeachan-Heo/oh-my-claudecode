@@ -70,6 +70,7 @@ import {
 } from './commands/jev-onnx.js';
 import { runTmpCommand, type TmpAction } from './commands/tmp.js';
 import { compressSimulateCommand, compressStatsCommand } from './commands/compress.js';
+import { SPARKSHELL_USAGE, sparkshellCommand } from './commands/sparkshell.js';
 import { prPrecheckCommand } from './commands/pr-precheck.js';
 import { capabilitiesCheckCommand, capabilitiesLockCommand } from './commands/capabilities.js';
 import { sessionSearchCommand } from './commands/session-search.js';
@@ -85,6 +86,7 @@ import {
   backupVerifyCommand,
 } from './commands/backup.js';
 import { sessionStuckCommand } from './commands/session-stuck.js';
+import { instructionsCommand } from './commands/instructions.js';
 import { qualityGatesListCommand } from './commands/quality-gates.js';
 import { finalizeCheck, finalizeInit, finalizeRecordReview, finalizeRequire, finalizeRun } from './commands/finalize.js';
 import { teamCommand } from './commands/team.js';
@@ -128,6 +130,7 @@ import { factoryCommand } from './commands/factory.js';
 import { webchatCommand } from './commands/webchat.js';
 import { watchCommand } from './commands/watch.js';
 import { sshCommand } from './commands/ssh.js';
+import { egressTunnelCommand } from './commands/egress-tunnel.js';
 import { mcpCommand } from './commands/mcp-registry.js';
 import { remoteCommand } from './commands/remote.js';
 import { guiCommand } from './commands/gui.js';
@@ -329,6 +332,19 @@ docsCmd
   .addHelpText('after', `\nRequires pandoc on PATH. PDF also needs typst (preferred) or xelatex.\nExamples:\n  $ omc docs export notes.md --to pptx\n  $ omc docs export notes.md --to pdf --out out/notes.pdf --force`)
   .action((file: string, options: { to: string; out?: string; referenceDoc?: string; force?: boolean }) => {
     process.exit(docsExportCommand(file, options));
+  });
+
+/**
+ * Sparkshell command - Run one command and print a short model summary of its output (needs OMC_SPARKSHELL=1)
+ */
+program
+  .command('sparkshell [args...]')
+  .description('Run a command and print a short model summary of its output (needs OMC_SPARKSHELL=1)')
+  .helpOption(false)
+  .allowUnknownOption()
+  .addHelpText('after', `\n${SPARKSHELL_USAGE}`)
+  .action(async (args: string[]) => {
+    process.exitCode = await sparkshellCommand(args || []);
   });
 
 
@@ -1447,11 +1463,21 @@ memoryDirectivesCmd
 /**
  * Capture-terminal command - save a pane or saved ANSI text as UI and TUI review evidence
  */
+const collectOption = (value: string, previous: string[]): string[] => [...previous, value];
+
 program
   .command('capture-terminal')
   .description('Save a terminal pane or saved ANSI text as review evidence (text, ANSI, HTML, metadata)')
   .option('--pane <id>', 'Pane to capture: tmux %N, cmux surface, or herdr wN:pM')
   .option('--from-file <file>', 'Read ANSI text from this file instead of a pane')
+  .option('--run <command>', 'Run this shell command in a private tmux pane and capture it (adds terminal-raw.ansi and terminal.png)')
+  .option('--input <step>', '--run step: {Enter}, {WaitFor:text}, or literal text typed into the pane (repeatable)', collectOption, [])
+  .option('--dwell-ms <ms>', '--run pause before the capture (default 500)', integerOption(0))
+  .option('--wait-for-timeout-ms <ms>', '--run longest wait for one {WaitFor:text} step (default 10000)', integerOption(1))
+  .option('--source-label <text>', '--run label written to metadata.json as source_label')
+  .option('--no-browser', '--run: skip the terminal.png screenshot (metadata png: false)')
+  .option('--redact <text>', 'Replace this literal text with *** in every evidence file (repeatable)', collectOption, [])
+  .option('--redact-regex <pattern>', 'Replace every match of this regex with *** in every evidence file (repeatable)', collectOption, [])
   .requiredOption('--out <dir>', 'Directory to write the evidence files into')
   .option('--cols <n>', 'Width recorded for --from-file in metadata.json (default 80)', integerOption(1))
   .option('--rows <n>', 'Height recorded for --from-file in metadata.json (default 24)', integerOption(1))
@@ -2402,8 +2428,10 @@ program.addCommand(factoryCommand());
 program.addCommand(webchatCommand());
 program.addCommand(watchCommand());
 program.addCommand(sshCommand());
+program.addCommand(egressTunnelCommand());
 program.addCommand(mcpCommand());
 program.addCommand(guiCommand());
+program.addCommand(instructionsCommand());
 program.addCommand(acpCommand());
 if (plansCommandEnabled()) program.addCommand(plansCommand());
 program.addCommand(remoteCommand());

@@ -15,10 +15,10 @@ import { recordTddFields, tddFieldsOfBash, tddFieldsOfTaskOutput, tddStateOn, td
 // Opt-in repeated-failure series helpers (OMC_JEV_FAILURE_SERIES=1): the series key, the nudge
 // and final thresholds. Unused while the switch is off.
 import { errorSeriesKey, finalThreshold, nudgeThreshold } from './lib/jev-failure-signature.mjs';
+import { blockedErrorHint } from './lib/page-recovery-hint.mjs';
 // Opt-in computer use (OMC_COMPUTER=1): the note after a failed call of the qwen-cua-driver tools.
 import { computerUseEnabled } from './lib/computer-use.mjs';
 import { computerFailureNote } from './computer-observe.mjs';
-import { blockedErrorHint } from './lib/page-recovery-hint.mjs';
 
 // ============================================================================
 // Session ID resolution (mirrors src/lib/session-id.ts — inlined for .mjs)

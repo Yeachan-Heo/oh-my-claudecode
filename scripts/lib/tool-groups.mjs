@@ -41,12 +41,14 @@ const DISABLE_TOOLS_GROUP_MAP = {
   'image': 'image',
   'path': 'path',
   'geoip': 'geoip',
-  'memory-directives': 'memory-directives',
-  'patch': 'patch',
-  'encoding': 'encoding',
   'desktop': 'desktop',
   'acp': 'acp',
   'binary': 'binary',
+  'edit': 'edit',
+  'debug': 'debug',
+  'patch': 'patch',
+  'encoding': 'encoding',
+  'memory-directives': 'memory-directives',
   'sandbox': 'sandbox',
   'sandbox-run': 'sandbox-run',
   'effect': 'effect',
@@ -54,6 +56,9 @@ const DISABLE_TOOLS_GROUP_MAP = {
   'mem': 'mem',
   'custom': 'custom',
   'document': 'document',
+  'info': 'info',
+  'ext': 'ext',
+  'skill-mcp': 'skill-mcp',
 };
 
 // Groups that are off until OMC_ENABLE_TOOLS names them.
@@ -72,11 +77,13 @@ const OPT_IN_GROUPS = [
   'image',
   'path',
   'geoip',
-  'memory-directives',
-  'patch',
-  'encoding',
   'acp',
   'binary',
+  'edit',
+  'debug',
+  'patch',
+  'encoding',
+  'memory-directives',
   'sandbox',
   'sandbox-run',
   'effect',
@@ -84,6 +91,7 @@ const OPT_IN_GROUPS = [
   'mem',
   'custom',
   'document',
+  'info',
 ];
 
 function parseGroupList(value) {

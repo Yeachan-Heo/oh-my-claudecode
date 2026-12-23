@@ -19,7 +19,9 @@ export const MANUAL_SKILLS: Array<{ name: string; maxBytes: number }> = [
   { name: 'adversarial-qa', maxBytes: 6500 },
   { name: 'agent-reproduce-align', maxBytes: 8192 },
   { name: 'agent-reproduce-feature', maxBytes: 8192 },
+  { name: 'api-debug', maxBytes: 7000 },
   { name: 'api-design', maxBytes: 4000 },
+  { name: 'attach-debugger', maxBytes: 7000 },
   { name: 'blue-green-deploy', maxBytes: 6000 },
   { name: 'bot-webhook-ui', maxBytes: 4000 },
   { name: 'ccg', maxBytes: 700 },
@@ -29,12 +31,15 @@ export const MANUAL_SKILLS: Array<{ name: string; maxBytes: number }> = [
   { name: 'curate-skills', maxBytes: 3000 },
   { name: 'data-analysis', maxBytes: 4500 },
   { name: 'deep-dive', maxBytes: 700 },
+  { name: 'eval-integrity', maxBytes: 5000 },
   { name: 'find-simplifications', maxBytes: 6000 },
   { name: 'goal-draft', maxBytes: 9500 },
   { name: 'healthcheck', maxBytes: 3600 },
+  { name: 'instructions-promote', maxBytes: 3072 },
   { name: 'learner', maxBytes: 700 },
   { name: 'mcp-setup', maxBytes: 700 },
   { name: 'merge-readiness', maxBytes: 700 },
+  { name: 'moonshot', maxBytes: 3000 },
   { name: 'omc-reference', maxBytes: 700 },
   { name: 'omc-teams', maxBytes: 700 },
   { name: 'plan-attest', maxBytes: 1280 },
@@ -54,12 +59,14 @@ export const MANUAL_SKILLS: Array<{ name: string; maxBytes: number }> = [
   { name: 'test-audit', maxBytes: 4096 },
   { name: 'ultraqa', maxBytes: 700 },
   { name: 'ultrawork', maxBytes: 700 },
+  { name: 'visual-qa', maxBytes: 8000 },
   { name: 'webchat', maxBytes: 1400 },
   { name: 'writer-memory', maxBytes: 700 },
 ];
 
 // Repo-level scripts a skill tells the user to run from the repository root, by skill name.
 const REPO_ROOT_LINKS: Partial<Record<string, string[]>> = {
+  'instructions-promote': ['scripts/probe-instructions-gh.mjs'],
   'prompt-craft': ['scripts/tool-prompt-probe.mjs'],
   refine: ['scripts/rubric-score.mjs'],
 };
