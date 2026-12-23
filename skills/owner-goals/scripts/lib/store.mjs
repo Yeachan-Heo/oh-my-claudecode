@@ -41,8 +41,13 @@ export function projectRootOf(cwd) {
   if (common === null) return null;
   const commonDir = resolve(dir, common);
   if (basename(commonDir) === '.git') return realpathSync(dirname(commonDir));
-  // Outside a submodule the main working tree is the root, so every worktree of a repository shares its store; a bare repository is its own root.
-  if (gitIn(dir, ['rev-parse', '--show-superproject-working-tree']) === '') return realpathSync(mainWorktreeOf(dir) ?? commonDir);
+  // Outside a submodule a bare repository is its own root, and a linked worktree shares the store of the main working tree. The main checkout
+  // falls through to its top level even when its git directory lies apart: git worktree list names that directory, not the working tree.
+  if (gitIn(dir, ['rev-parse', '--show-superproject-working-tree']) === '') {
+    if (gitIn(dir, ['rev-parse', '--is-bare-repository']) === 'true') return realpathSync(commonDir);
+    const gitDir = gitIn(dir, ['rev-parse', '--path-format=absolute', '--git-dir']);
+    if (gitDir !== null && realpathSync(gitDir) !== realpathSync(commonDir)) return realpathSync(mainWorktreeOf(dir) ?? commonDir);
+  }
   const top = gitIn(dir, ['rev-parse', '--show-toplevel']);
   return top === null ? null : realpathSync(top);
 }
