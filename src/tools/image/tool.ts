@@ -132,6 +132,7 @@ export const generateImageTool: ToolDef = {
         checkSpriteSheetSize(options.size, gif.frame_count, sizeOption);
       }
       const provider = providerFor(config.provider);
+      provider.checkOptions?.(options);
       const inputImages = await resolveInputImages(input.data.input_images ?? [], controller.signal);
       const prompt = gif
         ? `${buildPrompt(input.data)}\n\n${spriteSheetInstruction(gif.frame_count)}`
