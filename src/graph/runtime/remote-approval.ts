@@ -443,6 +443,32 @@ export function writeApprovalDecision(
   return record;
 }
 
+/**
+ * The approval decision already recorded for a gate, or null when there is none or it cannot be read.
+ * A human-ask answer is not an approval decision.
+ */
+export function readRecordedApprovalDecision(runsRoot: string, runId: string, activationId: string): Decision | null {
+  try {
+    assertSafeContainedFileName(runId);
+    assertSafeContainedFileName(activationId);
+    if (!existsSync(join(runsRoot, runId))) return null;
+    const decision = readDecisionFile(resolveRunDirHandle(runsRoot, runId), activationId);
+    return decision !== null && !isAnswerDecision(decision) ? decision.decision : null;
+  } catch {
+    return null;
+  }
+}
+
+/** realpath of a path that exists, or null when it does not. Any other error still throws. */
+function realpathIfPresent(path: string): string | null {
+  try {
+    return realpathSync(path);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
+    throw error;
+  }
+}
+
 function readPendingRecord(runDir: RunDirHandle, activationId: string): PendingApprovalRecord | null {
   try {
     return (
@@ -521,7 +547,9 @@ export function createHumanAskPrompter(options: HumanAskPrompterOptions): HumanA
       // The roots writeHumanAnswer checked the answer against: the project root recorded when the question was opened.
       // A resumed run may run from another directory, so the cwd of this process is not the same root.
       const pending = readPendingRecord(runDir, request.activation_id);
-      const roots = [realpathSync(pending?.project_root ?? options.projectRoot), realpathSync(runDir.path)];
+      // A recorded project root that no longer exists (a removed worktree) is not a root; the run directory still is.
+      const projectRoot = realpathIfPresent(pending?.project_root ?? options.projectRoot);
+      const roots = [...(projectRoot === null ? [] : [projectRoot]), realpathSync(runDir.path)];
       const ids = { run_id: request.run_id, activation_id: request.activation_id };
       try {
         const answer = checkHumanAnswer(request.fields, decision.answer, storedFileValue(roots));

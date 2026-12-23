@@ -69,6 +69,8 @@ export function readList(sessionId: string, key: string, env?: NodeJS.ProcessEnv
 export function skipped(eventToken: string, env?: NodeJS.ProcessEnv): boolean;
 /** Why the task list tool's call is refused by the list it meets, or null when the list takes it. */
 export function updateRejection(items: TaskListItem[], input: unknown): string | null;
+/** The items of the list after one call, or null when the call is not taken: another tool, a refused list call, or a broken file the call does not replace. */
+export function nextList(record: { items?: unknown } | null, data: Partial<TaskListCallInput>, env?: NodeJS.ProcessEnv, broken?: boolean): TaskListItem[] | null;
 
 /** One record of the event journal: the list after one published fold, and the operation of the last call that fold took in. */
 export interface JournalRecord {
@@ -86,10 +88,11 @@ export interface JournalRecord {
 export interface JournalRead {
   truncated: boolean;
   since: number;
-  floor: number;
+  /** The oldest number on disk; null when the records were read in order without a listing. */
+  floor: number | null;
   head: number;
   records: JournalRecord[];
-  /** The number of a listed record that cannot be read, after the returned records: the batch stops before it. */
+  /** The number of a listed record that cannot be read, or a number missing at or below head: after the returned records the batch stops before it. */
   hole?: number;
 }
 

@@ -50,7 +50,7 @@ import {
   herdrSendPrompt,
   isHerdrWorkerAlive,
 } from "../team/herdr-session.js";
-import { isHerdrPaneId, resolveTeamMultiplexer } from "../team/tmux-session.js";
+import { isHerdrPaneId, resolveTeamMultiplexer, tmuxFormatEscape } from "../team/tmux-session.js";
 import { getCurrentHerdrPaneId } from "./tmux.js";
 import {
   lookupByMessageId,
@@ -90,7 +90,7 @@ import {
 import { writeApprovalDecision } from "../graph/runtime/remote-approval.js";
 
 import type { ReplyConfig, XReplyConfig } from "./types.js";
-import { parseMentionAllowedMentions } from "./config.js";
+import { getReplyConfig, parseMentionAllowedMentions } from "./config.js";
 import { keyShapesEnabled, redactedPrefix, redactedPreview, redactTokens } from "./redact.js";
 import {
   getProcessStartIdentity,
@@ -168,6 +168,34 @@ const DAEMON_ENV_ALLOWLIST = [
   "COMSPEC",
 ] as const;
 
+/**
+ * Provider credentials the X agent needs to run `claude`, with the base URL they are sent to: a token for a gateway must
+ * not go to the default address, so the URL travels with it. The daemon gets them only when reply.x is enabled, and they
+ * reach only the X agent's runs (see takeAgentCredentials), never the other children of the daemon. The guest runs of
+ * the X adapter drop the base URL (x-poll isolatedEnv).
+ */
+const AGENT_CREDENTIAL_KEYS = [
+  "ANTHROPIC_API_KEY",
+  "ANTHROPIC_AUTH_TOKEN",
+  "CLAUDE_CODE_OAUTH_TOKEN",
+  "ANTHROPIC_BASE_URL",
+] as const;
+
+/**
+ * Takes the provider credentials out of the daemon's environment and returns them. No child of the daemon inherits them
+ * from its environment; they are never logged or saved.
+ * @internal Exported for testing only.
+ */
+export function takeAgentCredentials(): Record<string, string> {
+  const credentials: Record<string, string> = {};
+  for (const key of AGENT_CREDENTIAL_KEYS) {
+    const value = process.env[key];
+    if (value !== undefined) credentials[key] = value;
+    delete process.env[key];
+  }
+  return credentials;
+}
+
 /** Default paths */
 const DEFAULT_STATE_DIR = getGlobalOmcStateRoot();
 const PID_FILE_PATH = join(DEFAULT_STATE_DIR, "reply-listener.pid");
@@ -182,6 +210,10 @@ export interface ReplyListenerState {
   lastPollAt: string | null;
   telegramLastUpdateId: number | null;
   discordLastMessageId: string | null;
+  /** Discord: messages sent before this time are not routed. Set by the first poll that finds the cursor empty. */
+  discordCutoffAt?: string | null;
+  /** Telegram: messages sent before this time are not routed. Set by the first poll that finds the cursor empty. */
+  telegramCutoffAt?: string | null;
   /** Feishu cursor: create_time (ms) of the newest message handled; null until the first run sets it */
   feishuLastCreateTimeMs?: number | null;
   /** Feishu message IDs handled at feishuLastCreateTimeMs (messages in the same millisecond) */
@@ -242,11 +274,17 @@ export interface DaemonResponse {
  * Only includes allowlisted variables to prevent credential leakage.
  * @internal Exported for testing only.
  */
-export function createMinimalDaemonEnv(): NodeJS.ProcessEnv {
+export function createMinimalDaemonEnv(xEnabled = false): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = {};
   for (const key of DAEMON_ENV_ALLOWLIST) {
     if (process.env[key] !== undefined) {
       env[key] = process.env[key];
+    }
+  }
+  // The provider credentials reach the daemon only for its X agent, so only when reply.x is enabled.
+  if (xEnabled) {
+    for (const key of AGENT_CREDENTIAL_KEYS) {
+      if (process.env[key] !== undefined) env[key] = process.env[key];
     }
   }
   // Forward OMC_* env vars so the daemon can call getNotificationConfig()
@@ -616,15 +654,87 @@ function chatRouting(): { batcher: InboundBatcher; activation: ChatActivation } 
 
 /**
  * Hand a message that is not a reply to a registered notification to the route that covers it. Returns false when
- * the switch is off or no route covers the message: the reply path then handles the message as before.
+ * the switch is off or no route covers the message: the reply path then handles the message as before. A covering route
+ * whose session has no pane drops the message with a warning (without its text) and returns true.
  */
-function routeInbound(message: InboundMessage, config: ReplyListenerDaemonConfig): boolean {
-  if (process.env.OMC_REPLY_ROUTES !== "1" || !config.routes || config.routes.length === 0) return false;
+export function routeInbound(
+  message: InboundMessage,
+  config: ReplyListenerDaemonConfig,
+  cutoff: number | null,
+): boolean {
+  // A message sent before the cut is consumed without a route, so the caller advances its cursor past it.
+  if (cutoff !== null && message.sentAt !== undefined && message.sentAt < cutoff) return true;
+  if (!routesEnabled(config)) return false;
   if (message.text === "") return false;
-  const match = resolveRoute(message, config.routes, (sessionId) => lookupBySessionId(sessionId)?.tmuxPaneId);
+  const match = resolveRoute(message, config.routes ?? [], (sessionId) => lookupBySessionId(sessionId)?.tmuxPaneId);
   if (!match) return false;
+  if (match.paneId === null) {
+    log(`WARN: ${match.route.platform} message dropped: the session of its route has no pane (${match.route.target.session ?? ""})`);
+    return true;
+  }
   chatRouting().batcher.push(message, match);
   return true;
+}
+
+/** True when chat routes can route a message: the switch is on and at least one route is configured. */
+function routesEnabled(config: ReplyListenerDaemonConfig): boolean {
+  return process.env.OMC_REPLY_ROUTES === "1" && (config.routes?.length ?? 0) > 0;
+}
+
+/** The wait before the first retry of a failed identity read; each further failure doubles it, up to the maximum. */
+const IDENTITY_RETRY_MIN_MS = 30_000;
+const IDENTITY_RETRY_MAX_MS = 600_000;
+
+/** Platforms whose bot identity read is failing: the current wait and the time of the next read. A successful read removes the platform. */
+const identityOutage = new Map<string, { waitMs: number; retryAt: number }>();
+
+/**
+ * Read the bot identity that chat routes and the mention check need. A failed read returns null, so the poll goes on
+ * without the routes and replies to sessions are not affected. After a failure the identity is not read again until the
+ * wait has passed; the wait doubles with each failure up to IDENTITY_RETRY_MAX_MS, so a hanging request costs one wait
+ * instead of a delay on every poll. The failure is logged once per outage.
+ */
+async function routeIdentity<T>(platform: string, read: () => Promise<T>): Promise<T | null> {
+  const outage = identityOutage.get(platform);
+  if (outage !== undefined && Date.now() < outage.retryAt) return null;
+  try {
+    const identity = await read();
+    identityOutage.delete(platform);
+    return identity;
+  } catch (error) {
+    const waitMs = outage === undefined ? IDENTITY_RETRY_MIN_MS : Math.min(outage.waitMs * 2, IDENTITY_RETRY_MAX_MS);
+    identityOutage.set(platform, { waitMs, retryAt: Date.now() + waitMs });
+    if (outage === undefined) {
+      log(
+        `WARN: ${platform} identity unavailable, chat routes skipped until it is read: ${redactTokens(error instanceof Error ? error.message : String(error))}`,
+      );
+    }
+    return null;
+  }
+}
+
+/** @internal Exported for testing only. Forgets the cached bot identities and the outage records. */
+export function resetBotIdentitiesForTests(): void {
+  telegramBotIdentity = null;
+  discordBotUserId = null;
+  identityOutage.clear();
+}
+
+const DISCORD_EPOCH_MS = 1420070400000;
+
+/** Time a Discord snowflake was created, in epoch milliseconds: its top bits count ms since the Discord epoch. */
+function discordSentAt(id: string): number {
+  return Math.floor(Number(id) / 2 ** 22) + DISCORD_EPOCH_MS;
+}
+
+/**
+ * The time before which messages are not routed, or null when they all may be. With an empty cursor the first poll
+ * after a start reads the backlog the platform still holds, and the dedup record lives in memory only: a restart would
+ * inject those messages again. A carried cursor already starts after the backlog, so it needs no cut.
+ */
+function routeCutoff(cutoffAt: string | null | undefined): number | null {
+  if (!cutoffAt) return null;
+  return Date.parse(cutoffAt);
 }
 
 const ROUTE_PLATFORM_LABEL: Record<InboundMessage["platform"], string> = {
@@ -645,18 +755,21 @@ export async function deliverRoutedMessages(
   if (!routing) return;
   for (const batch of routing.batcher.flush()) {
     const { route, paneId } = batch.match;
-    // The limit is checked before consider(): consider() takes the batch out of the activation state, so a message dropped
-    // here could not be seen again.
-    if (!rateLimiter.canProceed()) {
-      log(`WARN: Rate limit exceeded, dropping routed message ${batch.messages[0].messageId}`);
-      state.errors++;
-      continue;
-    }
-    for (const text of routing.activation.consider(batch.match, batch.messages)) {
-      const success = await injectReply(paneId, text, ROUTE_PLATFORM_LABEL[route.platform], {
-        ...config,
-        maxMessageLength: route.maxInjectChars,
-      });
+    // routeInbound batches only matches that have a pane; the check narrows the type.
+    if (paneId === null) continue;
+    const label = ROUTE_PLATFORM_LABEL[route.platform];
+    const injectionConfig = { ...config, maxMessageLength: route.maxInjectChars };
+    // consider() decides first, so a batch that injects nothing takes no token; each injection takes one token below.
+    const texts = routing.activation.consider(batch.match, batch.messages, (text) =>
+      sanitizeReplyText(text, label, injectionConfig),
+    );
+    for (const text of texts) {
+      if (!rateLimiter.canProceed()) {
+        log(`WARN: Rate limit exceeded, dropping routed message ${batch.messages[0].messageId}`);
+        state.errors++;
+        break;
+      }
+      const success = await injectReply(paneId, text, label, injectionConfig);
       if (success) {
         state.messagesInjected++;
         setImmediate(() => nameSessionPane(paneId, batch.text));
@@ -671,7 +784,7 @@ export async function deliverRoutedMessages(
  * Poll the X mentions of the bot account on the configured interval. A poll still running is not started again, and
  * a failed poll is logged without the token and retried at the next interval.
  */
-function startXPolling(x: XReplyConfig): void {
+function startXPolling(x: XReplyConfig, agentCredentials: Record<string, string>): void {
   let polling = false;
   const poll = async (): Promise<void> => {
     if (polling) return;
@@ -681,11 +794,14 @@ function startXPolling(x: XReplyConfig): void {
         apiBase: "https://api.x.com",
         botUserId: x.botUserId,
         accessToken: x.accessToken,
+        refresh: x.refresh,
         allowFrom: x.allowFrom,
         dailyReadLimit: x.dailyReadLimit,
         guests: x.guests,
+        log,
         stateFile: join(DEFAULT_STATE_DIR, "x-poll-state.json"),
         ownerCwd: homedir(),
+        agentCredentials,
         claudeCommand: "claude",
         now: () => new Date(),
       });
@@ -718,14 +834,85 @@ function nameSessionPane(paneId: string, requestText: string): void {
     const sentence = requestText.split(/[.!?\n]/)[0].trim();
     const title = Array.from(sentence).slice(0, 40).join("").trim();
     if (title === "") return;
-    tmuxExec(["select-pane", "-t", paneId, "-T", title], { stripTmux: true, timeout: 2000 });
+    tmuxExec(["select-pane", "-t", paneId, "-T", tmuxFormatEscape(title)], { stripTmux: true, timeout: 2000 });
   } catch {
     // The title is cosmetic: a pane that cannot be renamed keeps its name.
   }
 }
 
-function telegramInbound(msg: any): InboundMessage {
+/** The Telegram bot account behind the token: replies and mentions are matched against its id and username. */
+interface TelegramBot {
+  id: string;
+  username: string;
+}
+
+let telegramBotIdentity: TelegramBot | null = null;
+
+/** GET a Telegram Bot API method; resolves with the `result` of a 2xx response. */
+function telegramGet(path: string): Promise<any> {
+  return new Promise((resolve, reject) => {
+    const req = httpsRequest(
+      {
+        hostname: "api.telegram.org",
+        path,
+        method: "GET",
+        family: 4, // Force IPv4
+        timeout: 10000,
+      },
+      (res) => {
+        const chunks: Buffer[] = [];
+        res.on("data", (chunk: Buffer) => chunks.push(chunk));
+        res.on("end", () => {
+          try {
+            const body = JSON.parse(Buffer.concat(chunks).toString("utf-8"));
+            if (res.statusCode && res.statusCode >= 200 && res.statusCode < 300) {
+              resolve(body.result);
+            } else {
+              reject(new Error(`HTTP ${res.statusCode}`));
+            }
+          } catch (e) {
+            reject(e);
+          }
+        });
+      },
+    );
+
+    req.on("error", reject);
+    req.on("timeout", () => {
+      req.destroy();
+      reject(new Error("Request timeout"));
+    });
+
+    req.end();
+  });
+}
+
+/** The bot account behind the token, read once with getMe. A failed read throws; the poll retries at the next interval. */
+async function telegramBotAccount(token: string): Promise<TelegramBot> {
+  if (telegramBotIdentity !== null) return telegramBotIdentity;
+  const me = await telegramGet(`/bot${token}/getMe`);
+  if (typeof me?.id !== "number" || typeof me.username !== "string") {
+    throw new Error("Telegram getMe returned no bot identity");
+  }
+  const bot: TelegramBot = { id: String(me.id), username: me.username };
+  telegramBotIdentity = bot;
+  return bot;
+}
+
+/** A message names the bot when it has an @username mention of the bot or a text mention of its account. */
+function telegramMentionsBot(msg: any, bot: TelegramBot): boolean {
+  const text: string = msg.text ?? "";
+  const mention = `@${bot.username}`.toLowerCase();
+  return (msg.entities ?? []).some((entity: any) =>
+    entity.type === "mention"
+      ? text.slice(entity.offset, entity.offset + entity.length).toLowerCase() === mention
+      : entity.type === "text_mention" && String(entity.user?.id) === bot.id,
+  );
+}
+
+function telegramInbound(msg: any, bot: TelegramBot): InboundMessage {
   const sender = msg.from ?? {};
+  const repliedToId = msg.reply_to_message?.from?.id;
   return {
     platform: "telegram",
     chat: String(msg.chat.id),
@@ -734,7 +921,10 @@ function telegramInbound(msg: any): InboundMessage {
     sender: String(sender.username ?? sender.first_name ?? sender.id ?? ""),
     messageId: String(msg.message_id),
     text: msg.text ?? "",
-    replyToBot: msg.reply_to_message?.from?.is_bot === true,
+    // Only a reply to a message of this bot account counts as a mention; replies to other bots do not.
+    replyToBot: repliedToId !== undefined && String(repliedToId) === bot.id,
+    mentionsBot: telegramMentionsBot(msg, bot),
+    sentAt: msg.date === undefined ? undefined : msg.date * 1000,
   };
 }
 
@@ -1362,13 +1552,29 @@ function noteObservedContact(
 // Discord Polling
 // ============================================================================
 
+/** The Discord bot account behind the token, read once from /users/@me. Replies are matched against its id. */
+let discordBotUserId: string | null = null;
+
+async function discordBotAccountId(token: string): Promise<string> {
+  if (discordBotUserId !== null) return discordBotUserId;
+  const response = await fetch("https://discord.com/api/v10/users/@me", {
+    headers: { Authorization: `Bot ${token}` },
+    signal: AbortSignal.timeout(10000),
+  });
+  if (!response.ok) throw new Error(`Discord users/@me failed: HTTP ${response.status}`);
+  const me = (await response.json()) as { id?: unknown };
+  if (typeof me.id !== "string") throw new Error("Discord users/@me returned no bot id");
+  discordBotUserId = me.id;
+  return me.id;
+}
+
 /** Track when to back off Discord polling due to rate limits */
 let discordBackoffUntil = 0;
 
 /**
  * Poll Discord for new replies and inject them.
  */
-async function pollDiscord(
+export async function pollDiscord(
   config: ReplyListenerDaemonConfig,
   state: ReplyListenerState,
   rateLimiter: RateLimiter,
@@ -1387,7 +1593,14 @@ async function pollDiscord(
     return;
   }
 
+  // Captured after the check above: a closure does not keep the narrowing of a property.
+  const botToken = config.discordBotToken;
+
   try {
+    // The bot identity is read only for the routes; without it the routes are skipped and the replies go on.
+    const botId = routesEnabled(config)
+      ? await routeIdentity("discord", () => discordBotAccountId(botToken))
+      : null;
     const after = state.discordLastMessageId
       ? `?after=${state.discordLastMessageId}&limit=10`
       : "?limit=10";
@@ -1425,6 +1638,8 @@ async function pollDiscord(
       author: { id: string; username?: string };
       content: string;
       message_reference?: { message_id: string };
+      referenced_message?: { author: { id: string; bot?: boolean } } | null;
+      mentions?: Array<{ id: string }>;
     }>;
 
     if (!Array.isArray(messages) || messages.length === 0) return;
@@ -1432,6 +1647,9 @@ async function pollDiscord(
     // Process messages in chronological order (oldest first; Discord returns newest first)
     const sorted = [...messages].reverse();
 
+    // The cutoff is set once, by the first poll that finds the cursor empty, and kept for every later page and poll.
+    if (state.discordLastMessageId === null && state.discordCutoffAt === undefined) state.discordCutoffAt = state.startedAt;
+    const cutoff = routeCutoff(state.discordCutoffAt);
     for (const msg of sorted) {
       // Chat routes: a message that is not a reply to a registered notification goes to the route that covers it
       const repliedTo = msg.message_reference?.message_id
@@ -1439,6 +1657,7 @@ async function pollDiscord(
         : null;
       if (
         !repliedTo &&
+        botId !== null &&
         routeInbound(
           {
             platform: "discord-bot",
@@ -1447,8 +1666,14 @@ async function pollDiscord(
             sender: msg.author.username ?? msg.author.id,
             messageId: msg.id,
             text: msg.content,
+            // Only a reply to a message of this bot account counts as a mention; replies to other bots do not.
+            replyToBot: msg.referenced_message?.author.id === botId,
+            // A mention is a user entry of the message whose id is this bot account (Discord's `mentions` array).
+            mentionsBot: botId !== null && (msg.mentions ?? []).some((user) => user.id === botId),
+            sentAt: discordSentAt(msg.id),
           },
           config,
+          cutoff,
         )
       ) {
         state.discordLastMessageId = msg.id;
@@ -1593,52 +1818,24 @@ export async function pollTelegram(
     return;
   }
 
+  // Captured after the check above: a closure does not keep the narrowing of a property.
+  const botToken = config.telegramBotToken;
+
   try {
     const offset = state.telegramLastUpdateId
       ? state.telegramLastUpdateId + 1
       : 0;
     const path = `/bot${config.telegramBotToken}/getUpdates?offset=${offset}&timeout=0`;
 
-    const updates = await new Promise<any[]>((resolve, reject) => {
-      const req = httpsRequest(
-        {
-          hostname: "api.telegram.org",
-          path,
-          method: "GET",
-          family: 4, // Force IPv4
-          timeout: 10000,
-        },
-        (res) => {
-          const chunks: Buffer[] = [];
-          res.on("data", (chunk: Buffer) => chunks.push(chunk));
-          res.on("end", () => {
-            try {
-              const body = JSON.parse(Buffer.concat(chunks).toString("utf-8"));
-              if (
-                res.statusCode &&
-                res.statusCode >= 200 &&
-                res.statusCode < 300
-              ) {
-                resolve(body.result || []);
-              } else {
-                reject(new Error(`HTTP ${res.statusCode}`));
-              }
-            } catch (e) {
-              reject(e);
-            }
-          });
-        },
-      );
+    const updates: any[] = (await telegramGet(path)) || [];
+    // The bot identity is read only for the routes and the mention check; without it they are skipped and the replies go on.
+    const bot = routesEnabled(config)
+      ? await routeIdentity("telegram", () => telegramBotAccount(botToken))
+      : null;
 
-      req.on("error", reject);
-      req.on("timeout", () => {
-        req.destroy();
-        reject(new Error("Request timeout"));
-      });
-
-      req.end();
-    });
-
+    // The cutoff is set once, by the first poll that finds the cursor empty, and kept for every later page and poll.
+    if (state.telegramLastUpdateId === null && state.telegramCutoffAt === undefined) state.telegramCutoffAt = state.startedAt;
+    const cutoff = routeCutoff(state.telegramCutoffAt);
     for (const update of updates) {
       const msg = update.message;
       if (!msg) {
@@ -1652,7 +1849,7 @@ export async function pollTelegram(
       const repliedTo = msg.reply_to_message?.message_id
         ? lookupByMessageId("telegram", String(msg.reply_to_message.message_id))
         : null;
-      if (!repliedTo && routeInbound(telegramInbound(msg), config)) {
+      if (bot !== null && !repliedTo && routeInbound(telegramInbound(msg, bot), config, cutoff)) {
         state.telegramLastUpdateId = update.update_id;
         writeDaemonState(state);
         continue;
@@ -2097,6 +2294,7 @@ export async function recordDaemonStartIdentity(
  */
 async function pollLoop(): Promise<void> {
   log("Reply listener daemon starting poll loop");
+  const agentCredentials = takeAgentCredentials();
 
   const config = await buildDaemonConfig();
   if (!config) {
@@ -2104,7 +2302,7 @@ async function pollLoop(): Promise<void> {
     process.exit(1);
   }
 
-  if (config.x) startXPolling(config.x);
+  if (config.x) startXPolling(config.x, agentCredentials);
 
   const state = resumeDaemonState(readDaemonState());
   await recordDaemonStartIdentity(state);
@@ -2177,6 +2375,7 @@ async function pollLoop(): Promise<void> {
                   text: event.text,
                 },
                 config,
+                null,
               )
             ) {
               return;
@@ -2432,7 +2631,7 @@ export function startReplyListener(
       detached: true,
       stdio: "ignore",
       cwd: process.cwd(),
-      env: childEnv(createMinimalDaemonEnv()),
+      env: childEnv(createMinimalDaemonEnv(getReplyConfig()?.x !== undefined)),
     });
 
     child.unref();

@@ -12,9 +12,9 @@
 import { existsSync } from 'fs';
 import { readFile, mkdir, rm, writeFile, rename } from 'fs/promises';
 import { randomUUID } from 'node:crypto';
-import { dirname } from 'path';
-import { CANONICAL_TEAM_ROLES, KNOWN_AGENT_NAMES } from '../shared/types.js';
-import type { RoleAssignment } from '../shared/types.js';
+import { dirname, isAbsolute } from 'path';
+import { CANONICAL_TEAM_ROLES, CLI_HOME_VARIABLE_BY_PROVIDER, KNOWN_AGENT_NAMES, TEAM_CLI_ACCOUNT_ID } from '../shared/types.js';
+import type { CliHome, RoleAssignment, TeamRoleProvider } from '../shared/types.js';
 
 import { WORKER_NAME_SAFE_PATTERN } from './contracts.js';
 
@@ -106,6 +106,8 @@ function configFromManifest(manifest: TeamManifestV2): TeamConfig {
     workspace_mode: manifest.workspace_mode,
     worktree_mode: manifest.worktree_mode,
     ...(manifest.pr_flow_base_branch !== undefined ? { pr_flow_base_branch: manifest.pr_flow_base_branch } : {}),
+    ...(manifest.track_record_enabled !== undefined ? { track_record_enabled: manifest.track_record_enabled } : {}),
+    ...(manifest.stack_base === true ? { stack_base: true } : {}),
     leader_pane_id: manifest.leader_pane_id,
     hud_pane_id: manifest.hud_pane_id,
     resize_hook_name: manifest.resize_hook_name,
@@ -179,7 +181,16 @@ function isWorkerInfo(value: unknown): boolean {
     && (value.operational_state === undefined || ['starting', 'active', 'dead', 'stopped'].includes(value.operational_state as string))
     && (value.launch_attempt_id === undefined || isNonEmptyString(value.launch_attempt_id))
     && (value.proven_unspawned_pane === undefined || typeof value.proven_unspawned_pane === 'boolean')
-    && (value.launch_descriptor === undefined || isLaunchDescriptor(value.launch_descriptor));
+    && (value.launch_descriptor === undefined || isLaunchDescriptor(value.launch_descriptor))
+    && (value.cli_home === undefined || (isRecord(value.launch_descriptor) && isCliHome(value.cli_home, value.launch_descriptor.provider)));
+}
+
+/** A CLI home names the account directory under the variable that its provider reads its home from. */
+function isCliHome(value: unknown, provider: unknown): value is CliHome {
+  const variable = typeof provider === 'string' ? CLI_HOME_VARIABLE_BY_PROVIDER[provider as TeamRoleProvider] : undefined;
+  return isRecord(value) && variable !== undefined && value.variable === variable
+    && typeof value.account === 'string' && TEAM_CLI_ACCOUNT_ID.test(value.account)
+    && typeof value.dir === 'string' && isAbsolute(value.dir);
 }
 
 function isLaunchDescriptor(value: unknown): boolean {
@@ -353,7 +364,8 @@ function isRoleAssignment(value: unknown, allowEmptyExternalModel = false): valu
   return isRecord(value)
     && ['claude', 'codex', 'gemini', 'grok', 'cursor', 'antigravity'].includes(provider as string)
     && (isNonEmptyString(value.model) || (allowEmptyExternalModel && provider !== 'claude' && value.model === ''))
-    && KNOWN_AGENT_NAMES.some(agent => agent === value.agent);
+    && KNOWN_AGENT_NAMES.some(agent => agent === value.agent)
+    && (value.cliHome === undefined || isCliHome(value.cliHome, provider));
 }
 
 function hasMatchingActiveFenceRevisions(value: Record<string, unknown>): boolean {
@@ -433,13 +445,16 @@ function assertTeamInstanceConfigImmutable(
   }
 }
 
-function assertLeaderSessionIdImmutable(
+// The leader session is immutable except for the rebind that a /clear or /resume authorizes, from the ending session.
+function assertLeaderSessionIdTransition(
   current: Pick<TeamConfig, 'leader_session_id'>,
   proposed: Pick<TeamConfig, 'leader_session_id'>,
+  options: SaveTeamConfigAtRevisionOptions,
 ): void {
   const currentId = current.leader_session_id;
   const proposedId = proposed.leader_session_id;
   if (currentId === undefined && proposedId === undefined) return;
+  if (currentId !== undefined && currentId === options.leaderSessionRebind?.from && proposedId !== undefined && proposedId !== currentId) return;
   if (currentId === undefined || proposedId === undefined || currentId !== proposedId) {
     throw new Error('leader_session_id_immutable');
   }
@@ -617,6 +632,10 @@ export interface SaveTeamConfigAtRevisionOptions {
    * Authorizes clearing a fence. Release is never implied by numeric revision CAS alone.
    */
   release?: FenceReclaimAuthorization;
+  /**
+   * Authorizes the one leader_session_id change a /clear or /resume makes: from the ending session to its successor.
+   */
+  leaderSessionRebind?: { from: string };
 }
 
 const SCALE_UP_PHASES = ['reserved', 'effects', 'committed', 'failed'] as const;
@@ -780,7 +799,7 @@ export async function saveTeamConfigAtRevision(
 
     // Trust boundary: compare ownership/phase against authoritative fences BEFORE rebasing.
     assertTeamInstanceConfigImmutable(current.config, config);
-    assertLeaderSessionIdImmutable(current.config, config);
+    assertLeaderSessionIdTransition(current.config, config, options);
     assertActiveFenceOwnershipTransition(current.config, config, options);
 
     const locked = alignActiveFenceRevisions(config, config.state_revision!);
@@ -792,6 +811,24 @@ export async function saveTeamConfigAtRevision(
     await afterCommit?.();
     return true;
   });
+}
+
+/**
+ * Moves a team's leader_session_id from the session that ended with /clear or /resume to its successor.
+ * The write goes through saveTeamConfigAtRevision: the team config lock and the revision CAS both apply.
+ */
+const REBIND_LEADER_ATTEMPTS = 3;
+
+export async function rebindTeamLeaderSession(teamName: string, cwd: string, fromSessionId: string, toSessionId: string): Promise<boolean> {
+  for (let attempt = 1; attempt <= REBIND_LEADER_ATTEMPTS; attempt++) {
+    // Each attempt reads the config again: another writer may have moved the revision between the read and the write.
+    const current = await readRevisionedTeamConfig(teamName, cwd);
+    if (!current || current.config.leader_session_id !== fromSessionId) return false;
+    const proposed: TeamConfig = { ...current.config, leader_session_id: toSessionId, state_revision: current.stateRevision + 1 };
+    if (await saveTeamConfigAtRevision(proposed, current.stateRevision, cwd, undefined, { leaderSessionRebind: { from: fromSessionId } })) return true;
+  }
+  process.stderr.write(`[omc] team ${teamName}: leader hand-over to session ${toSessionId} lost ${REBIND_LEADER_ATTEMPTS} revision races; the team keeps its previous leader.\n`);
+  return false;
 }
 
 export async function readTeamManifest(teamName: string, cwd: string): Promise<TeamManifestV2 | null> {
@@ -984,6 +1021,12 @@ export async function commitInitialTeamConfigUnderLock(
   });
 }
 
+/**
+ * Plain config writer for saves that keep active fences as they are or advance a
+ * same-owner fence. It runs the fence ownership check with default options, so it
+ * cannot clear, reclaim or replace a fence owned by another operation. Fence release
+ * and reclaim go through saveTeamConfigAtRevision with explicit options.
+ */
 export async function saveTeamConfig(config: TeamConfig, cwd: string, expectedRevision?: number): Promise<void> {
   const inputIsRevisioned = Object.hasOwn(config, 'state_revision');
   if (!(inputIsRevisioned ? validateRevisionedTeamConfig(config, config.name) : validateLegacyTeamConfig(config, config.name))) {
@@ -998,7 +1041,8 @@ export async function saveTeamConfig(config: TeamConfig, cwd: string, expectedRe
     if (current && !Object.hasOwn(current, 'state_revision') && !validateLegacyTeamConfig(current, config.name)) throw new Error('invalid_persisted_state');
     if (current) {
       assertTeamInstanceConfigImmutable(current, config);
-      assertLeaderSessionIdImmutable(current, config);
+      assertLeaderSessionIdTransition(current, config, {});
+      assertActiveFenceOwnershipTransition(current, config);
     }
     if (!current && config.tmux_server_identity !== undefined) {
       throw new Error('tmux_server_identity_immutable');

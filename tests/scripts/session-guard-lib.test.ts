@@ -3,10 +3,12 @@
  * The hook and the CLI are tested through their own runs in src/__tests__/session-guard.test.ts.
  */
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 
 import { WRITE_PATH_FIELDS, WRITE_TOOLS } from '../../scripts/lib/kernel-path.mjs';
 import {
@@ -114,6 +116,29 @@ describe('freezeVerdict', () => {
     expect(freezeVerdict('Write', { file_path: join(base, 'src', 'out', 'x') }, base, guard())).not.toBeNull();
   });
 
+  it('denies conflict_resolve outside the frozen directory, a relative path resolved against cwd', () => {
+    const block = { block: 1, hash: 'h', take: 'ours' };
+    expect(freezeVerdict('mcp__t__conflict_resolve', { ...block, path: join(base, 'README.md') }, base, guard())).toEqual({
+      path: join(base, 'README.md'),
+      frozen: join(base, 'src'),
+    });
+    expect(freezeVerdict('conflict_resolve', { ...block, path: 'README.md' }, base, guard())).toEqual({
+      path: 'README.md',
+      frozen: join(base, 'src'),
+    });
+    expect(freezeVerdict('mcp__t__conflict_resolve', { ...block, path: 'src/../README.md' }, base, guard())).not.toBeNull();
+  });
+
+  it('passes conflict_resolve inside the frozen directory, relative paths included', () => {
+    const block = { block: 1, hash: 'h', take: 'ours' };
+    expect(freezeVerdict('mcp__t__conflict_resolve', { ...block, path: join(base, 'src', 'a.ts') }, base, guard())).toBeNull();
+    expect(freezeVerdict('mcp__t__conflict_resolve', { ...block, path: 'src/a.ts' }, base, guard())).toBeNull();
+  });
+
+  it('does not judge conflict_list, which only reads', () => {
+    expect(freezeVerdict('mcp__t__conflict_list', { path: join(base, 'README.md') }, base, guard())).toBeNull();
+  });
+
   it('judges only the write tools, calls without a path, and guards without a freeze', () => {
     expect(freezeVerdict('Bash', { command: 'rm -rf x' }, base, guard())).toBeNull();
     expect(freezeVerdict('Write', { content: 'x' }, base, guard())).toBeNull();
@@ -148,11 +173,66 @@ describe('freezeVerdict', () => {
     expect(freezeVerdict('Write', { file_path: join(base, 'src', 'file.txt', 'x') }, base, guard())).not.toBeNull();
   });
 
+  it('judges every target of the patch and text tools by their MCP names, and refuses apply_patch_undo', () => {
+    const patch = 'mcp__plugin_oh-my-claudecode_t__apply_patch';
+    const headers = (...lines: string[]) => ({ input: ['*** Begin Patch', ...lines, '*** End Patch'].join('\n') });
+    expect(freezeVerdict(patch, headers('*** Update File: src/a.ts', '@@', '-a', '+b', '*** Update File: README.md', '@@', '-a', '+b'), base, guard())).toEqual({
+      path: 'README.md',
+      frozen: join(base, 'src'),
+    });
+    expect(freezeVerdict(patch, headers('*** Update File: src/a.ts', '@@', '-a', '+b', '*** Move to: README.md'), base, guard())).not.toBeNull();
+    expect(freezeVerdict(patch, headers('*** Update File: src/a.ts', '@@', '-a', '+b'), base, guard())).toBeNull();
+    expect(freezeVerdict('mcp__plugin_oh-my-claudecode_t__text_edit', { path: 'README.md', old_string: 'a', new_string: 'b' }, base, guard())).not.toBeNull();
+    expect(freezeVerdict('mcp__plugin_oh-my-claudecode_t__text_edit', { path: 'src/a.ts', old_string: 'a', new_string: 'b' }, base, guard())).toBeNull();
+    expect(freezeVerdict('mcp__plugin_oh-my-claudecode_t__apply_patch_undo', { id: '00000000-0000-4000-8000-000000000000' }, base, guard())).toEqual({
+      path: 'apply_patch_undo',
+      frozen: join(base, 'src'),
+    });
+    expect(freezeVerdict('mcp__plugin_oh-my-claudecode_t__apply_patch_undo', { id: 'x' }, base, { careful: true, freeze: null })).toBeNull();
+  });
+
+  it('judges a patch path as the writer resolves it, before a link is followed', () => {
+    mkdirSync(join(base, 'src', 'sub'));
+    symlinkSync(join(base, 'src', 'sub'), join(base, 'other', 'link'));
+    const patch = { input: '*** Begin Patch\n*** Update File: other/link/../f.ts\n@@\n-a\n+b\n*** End Patch' };
+    expect(freezeVerdict('mcp__plugin_oh-my-claudecode_t__apply_patch', patch, base, guard())).toEqual({
+      path: 'other/link/../f.ts',
+      frozen: join(base, 'src'),
+    });
+  });
+
   it('judges every path field of a call, not only the first', () => {
     expect(freezeVerdict('Write', { file_path: join(base, 'src', 'a.ts'), path: join(base, 'README.md') }, base, guard())).toEqual({
       path: join(base, 'README.md'),
       frozen: join(base, 'src'),
     });
+  });
+});
+
+describe('patch root of the freeze in the hook (pre-tool-enforcer.mjs, OMC_SESSION_GUARD=1)', () => {
+  const REPO = join(fileURLToPath(import.meta.url), '..', '..', '..');
+  const SID = 'ses_patch_root';
+
+  it('judges a patch path against the project root (CLAUDE_PROJECT_DIR), not against the cwd of the call', async () => {
+    const omcRoot = join(base, 'omc');
+    await writeGuardState(omcRoot, SID, { careful: false, freeze: join(base, 'src'), since: 'now' });
+    mkdirSync(join(base, 'sub'));
+    const hook = (input: string) => {
+      const run = spawnSync(process.execPath, ['scripts/run.cjs', 'scripts/pre-tool-enforcer.mjs'], {
+        cwd: REPO,
+        encoding: 'utf8',
+        input: JSON.stringify({ session_id: SID, cwd: join(base, 'sub'), tool_name: 'mcp__plugin_oh-my-claudecode_t__apply_patch', tool_input: { input } }),
+        env: { PATH: process.env.PATH ?? '', HOME: base, OMC_JEV_LOG_DIR: base, OMC_JEV_QUIET: '1', OMC_SESSION_GUARD: '1', OMC_STATE_DIR: omcRoot, CLAUDE_PROJECT_DIR: base },
+        timeout: 30000,
+      });
+      const output = JSON.parse(run.stdout.trim()) as { hookSpecificOutput?: { permissionDecision?: string; permissionDecisionReason?: string } };
+      return { denied: output.hookSpecificOutput?.permissionDecision === 'deny', reason: output.hookSpecificOutput?.permissionDecisionReason ?? '' };
+    };
+    const inside = hook('*** Begin Patch\n*** Update File: src/a.ts\n@@\n-a\n+b\n*** Move to: src/b.ts\n*** End Patch');
+    expect(inside.denied, inside.reason).toBe(false);
+    const outside = hook('*** Begin Patch\n*** Update File: src/a.ts\n@@\n-a\n+b\n*** Move to: README.md\n*** End Patch');
+    expect(outside.denied, 'a move out of the frozen directory is refused').toBe(true);
+    expect(outside.reason).toContain('Writes are frozen');
   });
 });
 
