@@ -6,7 +6,7 @@
 
 import { join, resolve } from 'path';
 import { Command } from 'commander';
-import { getOmcRoot, resolveToWorktreeRoot } from '../../lib/worktree-paths.js';
+import { getGitTopLevel, getOmcRoot, getWorktreeRoot } from '../../lib/worktree-paths.js';
 // @ts-expect-error Hook runtime source is intentionally JavaScript-only.
 import { listFileClaims, releaseFileClaim } from '../../../scripts/lib/file-edit-claims.mjs';
 
@@ -22,9 +22,13 @@ interface FileClaim {
   live: boolean;
 }
 
-/** The claims live under the state root the hook uses (the git toplevel, as resolveOmcStateRoot), not under the directory the command runs in. */
+/**
+ * The claims live under the state root of the hook: the worktree root of the directory (the git toplevel under OMC_STATE_DIR), and the
+ * directory itself outside git. It never falls back to the process directory, which is another repository when the command runs elsewhere.
+ */
 function claimStateDirOf(directory: string): string {
-  return join(getOmcRoot(resolveToWorktreeRoot(directory)), 'state');
+  const root = (process.env.OMC_STATE_DIR ? getGitTopLevel(directory) : getWorktreeRoot(directory)) ?? directory;
+  return join(getOmcRoot(root), 'state');
 }
 
 /** Runs `omc locks list`: one line per claim. Returns the exit code. */
