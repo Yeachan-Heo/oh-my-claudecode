@@ -1602,6 +1602,9 @@ describe.skipIf(process.platform === 'win32')('wire translation (OpenAI-compatib
       expect(on.out).not.toContain('already running');
       expect(pid()).not.toBe(offPid);
       const onPid = pid();
+      const same = await run(args, { ...c.env, OMC_PROVIDER_TOOL_SHIM: '1' });
+      expect(same.out).toContain('already running');
+      expect(pid()).toBe(onPid);
       const back = await run(args, c.env);
       expect(back.out).not.toContain('already running');
       expect(pid()).not.toBe(onPid);
@@ -1938,6 +1941,9 @@ describe.skipIf(process.platform === 'win32')('wire translation (OpenAI-compatib
       expect(on.err).not.toContain('it is kept');
       expect(pid()).not.toBe(offPid);
       const onPid = pid();
+      const same = await run(args, { ...c.env, OMC_PROVIDER_TOOL_SHIM: '1' });
+      expect(same.out).toContain('already running');
+      expect(pid()).toBe(onPid);
       const back = await run(args, c.env);
       expect(back.code, back.err).toBe(0);
       expect(back.out).not.toContain('already running');
