@@ -60,6 +60,32 @@ function undatedMailbox(id: number, sender: string, dateMinutesAgo: number): Mai
   };
 }
 
+/** Undated mails in one list. A `broken` mail fails every read, as a damaged message does; `reads` counts the reads of each id. */
+function undatedMailboxOf(
+  mails: { id: number; dateMinutesAgo: number; broken?: boolean }[],
+): { run: HimalayaRunner; reads: Map<number, number> } {
+  const reads = new Map<number, number>();
+  const run: HimalayaRunner = vi.fn(async (args: readonly string[]) => {
+    if (args[0] === 'envelope') {
+      return JSON.stringify({
+        envelopes: mails.map((mail) => ({ id: String(mail.id), from: [{ name: null, email: SENDER }], subject: 'hi', hasAttachment: false })),
+        nextPage: null,
+      });
+    }
+    if (args[0] === 'message') {
+      const id = Number(args[2]);
+      reads.set(id, (reads.get(id) ?? 0) + 1);
+      const mail = mails.find((candidate) => candidate.id === id);
+      if (mail === undefined) throw new Error(`unexpected message: ${args.join(' ')}`);
+      if (mail.broken) throw new Error('himalaya message read failed');
+      const date = new Date(Date.now() - mail.dateMinutesAgo * 60_000).toUTCString();
+      return `From: ${SENDER}\r\nSubject: hi\r\nMessage-ID: <${id}@example.org>\r\nDate: ${date}\r\n\r\nhello\r\n`;
+    }
+    throw new Error(`unexpected call: ${args.join(' ')}`);
+  });
+  return { run, reads };
+}
+
 async function waitFor(predicate: () => boolean, timeoutMs = 8000): Promise<void> {
   const deadline = Date.now() + timeoutMs;
   while (!predicate()) {
@@ -118,14 +144,14 @@ describe('the first poll with the mail trigger on', () => {
 });
 
 describe('the first poll when the Date header cannot be read', () => {
-  const normalPoll = (mailbox: Mailbox, emitted: ChannelEvent[], logged: string[]): Promise<void> =>
+  const normalPoll = (run: HimalayaRunner, emitted: ChannelEvent[], logged: string[]): Promise<void> =>
     pollMailbox({
       config: config(AGENT),
       omcRoot,
       stateDir: stateDir(),
       mailboxDir: join(omcRoot, 'mailbox'),
       admits: () => true,
-      run: mailbox.run,
+      run,
       emit: async (event) => {
         emitted.push(event);
         return true;
@@ -138,9 +164,9 @@ describe('the first poll when the Date header cannot be read', () => {
     const emitted: ChannelEvent[] = [];
     const logged: string[] = [];
     mailbox.failReads(1);
-    await expect(normalPoll(mailbox, emitted, logged)).rejects.toThrow('himalaya message read failed');
+    await expect(normalPoll(mailbox.run, emitted, logged)).rejects.toThrow('himalaya message read failed');
     expect(existsSync(cursorFile(stateDir(), AGENT))).toBe(false);
-    await normalPoll(mailbox, emitted, logged);
+    await normalPoll(mailbox.run, emitted, logged);
     expect(emitted.map((event) => event.eventId)).toEqual(['email-31']);
     expect(readCursor(cursorFile(stateDir(), AGENT))).toEqual({ lastUid: 31 });
   });
@@ -150,13 +176,40 @@ describe('the first poll when the Date header cannot be read', () => {
     const emitted: ChannelEvent[] = [];
     const logged: string[] = [];
     mailbox.failReads(3);
-    await expect(normalPoll(mailbox, emitted, logged)).rejects.toThrow('himalaya message read failed');
+    await expect(normalPoll(mailbox.run, emitted, logged)).rejects.toThrow('himalaya message read failed');
     expect(existsSync(cursorFile(stateDir(), AGENT))).toBe(false);
-    await expect(normalPoll(mailbox, emitted, logged)).rejects.toThrow('himalaya message read failed');
+    await expect(normalPoll(mailbox.run, emitted, logged)).rejects.toThrow('himalaya message read failed');
     expect(existsSync(cursorFile(stateDir(), AGENT))).toBe(false);
-    await normalPoll(mailbox, emitted, logged);
+    await normalPoll(mailbox.run, emitted, logged);
     expect(emitted).toEqual([]);
     expect(readCursor(cursorFile(stateDir(), AGENT))).toEqual({ lastUid: 32 });
     expect(logged.some((line) => line.includes('email 32 skipped after 3 failed Date reads'))).toBe(true);
+  });
+
+  it('reads two broken mails a bounded number of times and sends the good one once', async () => {
+    const mailbox = undatedMailboxOf([
+      { id: 41, dateMinutesAgo: 5, broken: true },
+      { id: 42, dateMinutesAgo: 5, broken: true },
+      { id: 43, dateMinutesAgo: 5 },
+    ]);
+    const emitted: ChannelEvent[] = [];
+    const logged: string[] = [];
+    // Each broken mail is read three times at most. The pass that gets past both writes the cursor: five passes here.
+    let passes = 0;
+    while (!existsSync(cursorFile(stateDir(), AGENT))) {
+      passes += 1;
+      expect(passes).toBeLessThanOrEqual(3 * 2);
+      await normalPoll(mailbox.run, emitted, logged).catch(() => undefined);
+    }
+    expect(mailbox.reads.get(41)).toBe(3);
+    expect(mailbox.reads.get(42)).toBe(3);
+    expect(logged.filter((line) => line.includes('failed Date reads')).length).toBe(2);
+    // Later polls neither read the broken mails again nor send the good one twice.
+    await normalPoll(mailbox.run, emitted, logged);
+    await normalPoll(mailbox.run, emitted, logged);
+    expect(emitted.map((event) => event.eventId)).toEqual(['email-43']);
+    expect(mailbox.reads.get(41)).toBe(3);
+    expect(mailbox.reads.get(42)).toBe(3);
+    expect(readCursor(cursorFile(stateDir(), AGENT))).toEqual({ lastUid: 43 });
   });
 });

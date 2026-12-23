@@ -96,6 +96,11 @@ class ReadFailed extends Error {}
 
 /** Failed reads per envelope id in this session. After MAX_READ_FAILURES the mail is given up, so one mail cannot hold back the rest. */
 const readFailures = new Map<number, number>();
+/**
+ * Failed Date reads of the first poll, per mailbox account and envelope id. A mail with MAX_READ_FAILURES failures is not read again,
+ * so one broken mail costs at most MAX_READ_FAILURES reads. Its count is kept until the cursor exists or the mail leaves the listing.
+ */
+const dateReadFailures = new Map<string, Map<number, number>>();
 const MAX_READ_FAILURES = 3;
 /** Failed listings in a row per account lease. At MAX_LIST_FAILURES the lease is given up once no mail job waits or runs, and not taken back before its pause ends. */
 const listFailures = new Map<string, number>();
@@ -273,12 +278,13 @@ export async function pollMailbox(poll: MailboxPoll): Promise<void> {
       }
       throw error;
     }
-    // Three listings in a row failed: the lease is released to other sessions, and this one pauses one TTL before it takes it back.
+    // Three listings in a row failed: this session releases the lease and pauses its polls for one TTL, then takes the lease back.
+    // No hand-over to another session is promised.
     listFailures.delete(key);
     stopKeepAlive(lease, owner);
     releaseLease(lease, owner);
     listPauses.set(key, owner.now() + LEASE_TTL_MS);
-    poll.log(`mailbox listing failed ${failures} times in a row: the mail lease is released and this session pauses for ${LEASE_TTL_MS / 1000} s`);
+    poll.log(`mailbox listing failed ${failures} times in a row: this session releases the mail lease and pauses its polls for ${LEASE_TTL_MS / 1000} s`);
     throw error;
   }
   listFailures.delete(key);
@@ -290,6 +296,34 @@ function takeLease(path: string, owner: LeaseOwner): boolean {
   return refreshLease(path, owner) || acquireLease(path, owner);
 }
 
+/**
+ * Reads the Date header of each envelope the listing shows without a date. A mail given up after MAX_READ_FAILURES failures stays
+ * without a date, unread, and the cursor moves past it. Counts of mails that left the listing are dropped.
+ */
+async function readDates(poll: MailboxPoll, envelopes: Listing['envelopes']): Promise<void> {
+  const account = poll.config.address;
+  const failures = dateReadFailures.get(account) ?? new Map<number, number>();
+  dateReadFailures.set(account, failures);
+  const listed = new Set(envelopes.map((envelope) => envelope.id));
+  for (const id of failures.keys()) {
+    if (!listed.has(id)) failures.delete(id);
+  }
+  for (const envelope of envelopes) {
+    if (envelope.sentMs !== undefined) continue;
+    const count = failures.get(envelope.id) ?? 0;
+    if (count >= MAX_READ_FAILURES) continue;
+    try {
+      envelope.sentMs = await headerDateMs(poll, envelope.id);
+      failures.delete(envelope.id);
+    } catch (error) {
+      if (!(error instanceof ReadFailed)) throw error;
+      failures.set(envelope.id, count + 1);
+      if (count + 1 < MAX_READ_FAILURES) throw error;
+      poll.log(`email ${envelope.id} skipped after ${count + 1} failed Date reads: ${errorMessage(error)}`);
+    }
+  }
+}
+
 async function pollLeased(poll: MailboxPoll, lease: string, owner: LeaseOwner, listing: Listing): Promise<void> {
   const { envelopes } = listing;
   const file = cursorFile(poll.stateDir, poll.config.address);
@@ -297,24 +331,11 @@ async function pollLeased(poll: MailboxPoll, lease: string, owner: LeaseOwner, l
   const stored = startCursor(own, () => legacyLastId(poll.omcRoot));
   // Without a cursor the poll plans by sent time, the trigger too. An envelope the listing shows without a usable date takes the
   // Date header of its message, so the window still applies. A Date header that cannot be read stops the poll and keeps the
-  // cursor, until MAX_READ_FAILURES reads have failed; then the message is skipped with a log line.
+  // cursor, until MAX_READ_FAILURES reads have failed; then the message is skipped with a log line and not read again.
   if (stored === undefined) {
-    for (const envelope of envelopes) {
-      if (envelope.sentMs !== undefined) continue;
-      try {
-        envelope.sentMs = await headerDateMs(poll, envelope.id);
-        readFailures.delete(envelope.id);
-      } catch (error) {
-        if (!(error instanceof ReadFailed)) throw error;
-        const failures = (readFailures.get(envelope.id) ?? 0) + 1;
-        if (failures < MAX_READ_FAILURES) {
-          readFailures.set(envelope.id, failures);
-          throw error;
-        }
-        readFailures.delete(envelope.id);
-        poll.log(`email ${envelope.id} skipped after ${failures} failed Date reads: ${errorMessage(error)}`);
-      }
-    }
+    await readDates(poll, envelopes);
+  } else {
+    dateReadFailures.delete(poll.config.address);
   }
   // While the trigger is on it takes every envelope of the mailbox: one mail, one handler. Nothing goes to the session here.
   if (poll.trigger !== undefined) {
@@ -333,6 +354,7 @@ async function pollLeased(poll: MailboxPoll, lease: string, owner: LeaseOwner, l
   // The cursor is written only while this session still holds the lease.
   if (!holdsLease(lease, owner)) return;
   if (own?.lastUid !== plan.base.lastUid) writeCursor(file, plan.base);
+  if (stored === undefined) dateReadFailures.delete(poll.config.address);
   const fresh = envelopes.filter((envelope) => plan.fresh.includes(envelope.id)).sort((a, b) => a.id - b.id);
   for (const envelope of fresh) {
     if (!holdsLease(lease, owner)) {
@@ -786,8 +808,8 @@ async function startMailTrigger(ctx: ChannelSourceContext, config: EmailConfig, 
 
 /** Registers the source. Called by the server only when OMC_EMAIL=1. */
 export function registerEmailSource(): void {
-  // The lease lives in mailboxStateDir, shared by all projects. After three failed listings this session pauses its own polls
-  // (pollMailbox); no runtime is handed the lease. Another session takes it when its own source polls.
+  // The lease lives in mailboxStateDir, shared by all projects. After three failed listings this session releases the lease and
+  // pauses its own polls (pollMailbox); no runtime is handed the lease. No hand-over to another session is promised.
   registerChannelSource('email', emailSource, { singleton: true, durable: true, stateDir: mailboxStateDir });
   registerSourceReply('email', replyToEmail);
 }
