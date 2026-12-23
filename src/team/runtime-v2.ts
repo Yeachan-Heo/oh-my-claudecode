@@ -96,7 +96,7 @@ import {
 import type { TeamPhase } from "./phase-controller.js";
 import { validateTeamName } from "./team-name.js";
 import { TASK_ID_SAFE_PATTERN, WORKER_NAME_SAFE_PATTERN } from "./contracts.js";
-import { externalWorkerPushGuardEnv } from "./external-push-guard.js";
+import { externalWorkerPushGuardEnv, unlockExternalPushGuards } from "./external-push-guard.js";
 import type { CliAgentType } from "./model-contract.js";
 import {
   buildValidatedWorkerLaunchDescriptor,
@@ -7632,6 +7632,7 @@ async function rollbackUnpersistedNativeWorktreeStartup(
         return true;
       }
     }
+    unlockExternalPushGuards(teamRoot);
     await rm(teamRoot, { recursive: true, force: true });
     if (existsSync(teamRoot)) {
       await writeFailureMarker({

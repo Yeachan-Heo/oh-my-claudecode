@@ -7,7 +7,9 @@ import {
   mkdtempSync,
   readFileSync,
   readdirSync,
+  renameSync,
   rmSync,
+  unlinkSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -15,6 +17,7 @@ import { join } from "node:path";
 import {
   externalWorkerPushGuardEnv,
   installExternalPushGuard,
+  unlockExternalPushGuards,
 } from "../external-push-guard.js";
 
 const OWN = "omc-team/t/w1";
@@ -268,7 +271,8 @@ describe("external worker push guard", () => {
     });
     expect(env.GIT_CONFIG_COUNT).toBe("2");
     expect(env.GIT_CONFIG_KEY_1).toBe("core.hooksPath");
-    expect(env.GIT_CONFIG_KEY_0).toBeUndefined();
+    expect(env.GIT_CONFIG_KEY_0).toBe("user.name");
+    expect(env.GIT_CONFIG_VALUE_0).toBe("x");
     expect(env.GIT_CONFIG_VALUE_1).toContain(join("external-push-guard", "w1"));
     expect(existsSync(join(env.GIT_CONFIG_VALUE_1, "pre-push"))).toBe(true);
     expect(existsSync(join(env.GIT_CONFIG_VALUE_1, "pre-commit"))).toBe(true);
@@ -289,5 +293,115 @@ describe("external worker push guard", () => {
         inherited: {},
       }),
     ).toThrow(/external worker "w1"/);
+  });
+
+  it("expands a ~ in the user's core.hooksPath as git does, and runs the user's hooks there", () => {
+    const f = fixture();
+    const home = join(f.root, "home");
+    mkdirSync(join(home, "hooks"), { recursive: true });
+    const marker = join(f.root, "tilde-ran");
+    hook(join(home, "hooks", "pre-commit"), `echo ran >> '${posix(marker)}'`);
+    git(f.work, ["config", "core.hooksPath", "~/hooks"]);
+    const env = { ...guardFor(f), HOME: home, USERPROFILE: home };
+    const committed = git(f.work, ["commit", "-q", "--allow-empty", "-m", "tilde"], env);
+    expect(committed.status, committed.stderr).toBe(0);
+    expect(readFileSync(marker, "utf8")).toBe("ran\n");
+  });
+
+  it.skipIf(process.platform === "win32")("skips a user hook without the executable bit, as git does", () => {
+    const f = fixture();
+    const marker = join(f.root, "noexec-ran");
+    const hookPath = join(f.userHooks, "pre-commit");
+    writeFileSync(hookPath, `#!/bin/sh\necho ran >> '${posix(marker)}'\n`);
+    chmodSync(hookPath, 0o644);
+    const committed = git(f.work, ["commit", "-q", "--allow-empty", "-m", "noexec"], guardFor(f));
+    expect(committed.status, committed.stderr).toBe(0);
+    expect(existsSync(marker)).toBe(false);
+  });
+
+  it.skipIf(process.platform === "win32")("lets the worker push its own branch when pushInsteadOf rewrites the URL", () => {
+    const f = fixture();
+    git(f.work, ["config", `url.file://${f.origin}.pushInsteadOf`, f.origin]);
+    const pushed = git(f.work, ["push", "origin", `HEAD:refs/heads/${OWN}`], guardFor(f, OWN));
+    expect(pushed.status, pushed.stderr).toBe(0);
+    expect(remoteRefs(f.origin)).toContain(`refs/heads/${OWN}`);
+  });
+
+  it("guards a linked worktree of the team repository the same way", () => {
+    const f = fixture();
+    const linked = join(f.root, "linked");
+    git(f.work, ["worktree", "add", "-q", linked, "-b", "linked-branch"]);
+    const env = {
+      ...BASE_ENV,
+      ...installExternalPushGuard({ worktree: linked, guardDir: f.guardDir, ownBranch: OWN, inherited: {} }),
+    };
+    const own = git(linked, ["push", "origin", `HEAD:refs/heads/${OWN}`], env);
+    expect(own.status, own.stderr).toBe(0);
+    const other = git(linked, ["push", "origin", "HEAD:refs/heads/main"], env);
+    expect(other.status).not.toBe(0);
+    expect(remoteRefs(f.origin)).not.toContain("refs/heads/main");
+  });
+
+  // Read-only modes are not enforced on Windows, and root ignores them.
+  const skipProtection = process.platform === "win32" || (process.getuid?.() ?? 0) === 0;
+
+  it.skipIf(skipProtection)("does not let a tool replace pre-push in the guard directory, and a restart still works", () => {
+    const f = fixture();
+    const env = {
+      ...BASE_ENV,
+      ...installExternalPushGuard({ worktree: f.work, guardDir: f.guardDir, inherited: {} }),
+    };
+    const prePush = join(f.guardDir, "pre-push");
+    expect(() => writeFileSync(prePush, "#!/bin/sh\nexit 0\n")).toThrow();
+    expect(() => renameSync(prePush, `${prePush}.old`)).toThrow();
+    expect(() => unlinkSync(prePush)).toThrow();
+    const pushed = git(f.work, ["push", "origin", "HEAD:refs/heads/feature"], env);
+    expect(pushed.status).not.toBe(0);
+    expect(() =>
+      installExternalPushGuard({ worktree: f.work, guardDir: f.guardDir, inherited: {} }),
+    ).not.toThrow();
+  });
+
+  it.skipIf(skipProtection)("removes a team state root with a read-only guard directory only after it is unlocked", () => {
+    const f = fixture();
+    const teamRoot = join(f.root, "team");
+    installExternalPushGuard({
+      worktree: f.work,
+      guardDir: join(teamRoot, "external-push-guard", "w1"),
+      inherited: {},
+    });
+    expect(() => rmSync(teamRoot, { recursive: true, force: true })).toThrow();
+    unlockExternalPushGuards(teamRoot);
+    rmSync(teamRoot, { recursive: true, force: true });
+    expect(existsSync(teamRoot)).toBe(false);
+  });
+
+  it("carries the GIT_CONFIG_* variables passed through to the worker, and appends the guard after them", () => {
+    const f = fixture();
+    const saved = { ...process.env };
+    try {
+      process.env.OMC_TEAM_WORKER_ENV_PASSTHROUGH = "GIT_CONFIG_COUNT,GIT_CONFIG_KEY_0,GIT_CONFIG_VALUE_0";
+      process.env.GIT_CONFIG_COUNT = "1";
+      process.env.GIT_CONFIG_KEY_0 = "http.extraheader";
+      process.env.GIT_CONFIG_VALUE_0 = "X-Test: 1";
+      const env = externalWorkerPushGuardEnv({
+        agentType: "codex",
+        cwd: f.root,
+        teamName: "t",
+        workerName: "w1",
+        worktree: f.work,
+        prFlow: false,
+        inherited: {},
+      });
+      expect(env.GIT_CONFIG_COUNT).toBe("2");
+      expect(env.GIT_CONFIG_KEY_0).toBe("http.extraheader");
+      expect(env.GIT_CONFIG_VALUE_0).toBe("X-Test: 1");
+      expect(env.GIT_CONFIG_KEY_1).toBe("core.hooksPath");
+    } finally {
+      for (const key of Object.keys(process.env)) {
+        if (!(key in saved)) delete process.env[key];
+      }
+      Object.assign(process.env, saved);
+    }
   });
 });

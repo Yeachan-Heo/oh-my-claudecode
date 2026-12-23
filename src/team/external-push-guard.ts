@@ -1,7 +1,15 @@
 import { execFileSync, spawnSync } from "node:child_process";
-import { mkdirSync, rmSync, writeFileSync } from "node:fs";
+import {
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  readdirSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { join } from "node:path";
 import { teamStateRoot } from "./state-paths.js";
+import { buildProviderEnvironment } from "./worker-launch-ack.js";
 
 /**
  * Push guard for an external team worker (a non-Claude provider). Its tool calls do not pass the Claude
@@ -11,17 +19,25 @@ import { teamStateRoot } from "./state-paths.js";
  * configuration in GIT_CONFIG_COUNT / GIT_CONFIG_KEY_n / GIT_CONFIG_VALUE_n, so no file of the user
  * (no .git/config, no global config, no user hook) changes. The guard directory holds one shim per
  * hook name of githooks(5). A shim finds the user's hooks directory when git runs it, reading the
- * configuration without the command-scope entry, and runs the user's hook at its real path with the
- * same arguments and stdin. Husky 9 and hooks created after the worker started therefore work.
+ * configuration without the command-scope entry (with `~` and `%(prefix)/` expanded, as git does), and
+ * runs the user's hook at its real path with the same arguments and stdin. A hook without the executable
+ * bit is skipped on POSIX, as git skips it. Husky 9 and hooks created after the worker started therefore work.
+ *
+ * The guard directory and its shims are read-only (mode 0555), so a tool that installs hooks into the
+ * directory git reads cannot replace pre-push (lefthook's postinstall runs `lefthook install -f`, for one;
+ * its write then fails). OMC makes the directory writable again only to replace it or remove it, through
+ * unlockExternalPushGuards. Windows does not enforce these modes, and root ignores them.
  *
  * pre-push of the team repository refuses, except under the team PR flow, where it lets through only
- * `omc-team/<team>/<worker>` pushed to `origin` as a fast-forward (no force, no delete, no other URL).
- * Pushes that pre-push allows then run the user's pre-push with the same stdin and arguments. Pushes
- * from any other repository run the user's hooks unchanged.
+ * `omc-team/<team>/<worker>` pushed to `origin` as a fast-forward (no force, no delete, no other URL, no
+ * pushurl other than the url). Pushes that pre-push allows then run the user's pre-push with the same
+ * stdin and arguments. Pushes from any other repository run the user's hooks unchanged.
  *
  * Limits: `git push --no-verify`, `git -c core.hooksPath=... push` and `env -u GIT_CONFIG_COUNT git push`
- * bypass pre-push; `gh pr merge` is not a git command and is not stopped. The guard is a guard against
- * accidental publication, not a sandbox.
+ * bypass pre-push; `gh pr merge` is not a git command and is not stopped. A clone of the team repository
+ * and a submodule of it have another common git directory, so their pushes are taken for another
+ * repository and reach the remote without this check. The guard is a guard against accidental
+ * publication, not a sandbox.
  */
 
 /** Hook names of githooks(5) (git 2.47). Each name gets a shim in the guard directory. */
@@ -56,6 +72,9 @@ const HOOK_NAMES = [
   "post-index-change",
 ] as const;
 
+/** Directory name under the team state root that holds one guard directory per worker. */
+const GUARD_ROOT_NAME = "external-push-guard";
+
 export function installExternalPushGuard(options: {
   worktree: string;
   guardDir: string;
@@ -64,6 +83,12 @@ export function installExternalPushGuard(options: {
 }): Record<string, string> {
   assertGitVersion();
   const teamRepo = commonDirOf(options.worktree) ?? "";
+  // Every entry the worker will carry, then the guard's own entry last: the guard never drops a user value.
+  const pairs: Array<[string, string]> = [
+    ...inheritedGitConfig(options.inherited),
+    ["core.hooksPath", options.guardDir],
+  ];
+  unlockGuardDir(options.guardDir);
   rmSync(options.guardDir, { recursive: true, force: true });
   mkdirSync(options.guardDir, { recursive: true });
   for (const name of HOOK_NAMES) {
@@ -71,14 +96,19 @@ export function installExternalPushGuard(options: {
       name === "pre-push"
         ? prePushShim(teamRepo, options.ownBranch)
         : forwardShim(name);
-    writeFileSync(join(options.guardDir, name), script, { mode: 0o755 });
+    const path = join(options.guardDir, name);
+    writeFileSync(path, script, { mode: 0o755 });
+    chmodSync(path, 0o555);
   }
-  const count = inheritedCount(options.inherited);
-  return {
-    GIT_CONFIG_COUNT: String(count + 1),
-    [`GIT_CONFIG_KEY_${count}`]: "core.hooksPath",
-    [`GIT_CONFIG_VALUE_${count}`]: options.guardDir,
+  chmodSync(options.guardDir, 0o555);
+  const env: Record<string, string> = {
+    GIT_CONFIG_COUNT: String(pairs.length),
   };
+  pairs.forEach(([key, value], index) => {
+    env[`GIT_CONFIG_KEY_${index}`] = key;
+    env[`GIT_CONFIG_VALUE_${index}`] = value;
+  });
+  return env;
 }
 
 /** The guard of a team worker: none for a Claude worker, which has its own PreToolUse guard. */
@@ -97,7 +127,7 @@ export function externalWorkerPushGuardEnv(args: {
       worktree: args.worktree,
       guardDir: join(
         teamStateRoot(args.cwd, args.teamName),
-        "external-push-guard",
+        GUARD_ROOT_NAME,
         args.workerName,
       ),
       inherited: args.inherited,
@@ -111,6 +141,23 @@ export function externalWorkerPushGuardEnv(args: {
       `Cannot prepare the push guard for external worker "${args.workerName}": ${reason}`,
     );
   }
+}
+
+/**
+ * Makes every guard directory under a team state root writable again, so that the root can be removed.
+ * Call it before removing a team state root that may hold guard directories.
+ */
+export function unlockExternalPushGuards(teamStateRootDir: string): void {
+  const root = join(teamStateRootDir, GUARD_ROOT_NAME);
+  if (!existsSync(root)) return;
+  for (const name of readdirSync(root)) unlockGuardDir(join(root, name));
+}
+
+/** Makes one guard directory and its files writable, so that it can be replaced or removed. */
+function unlockGuardDir(dir: string): void {
+  if (!existsSync(dir)) return;
+  chmodSync(dir, 0o755);
+  for (const name of readdirSync(dir)) chmodSync(join(dir, name), 0o755);
 }
 
 /** The common git directory of the worktree, or null when it is not inside a repository. */
@@ -141,13 +188,32 @@ function assertGitVersion(): void {
   }
 }
 
-function inheritedCount(env: Record<string, string | undefined>): number {
+/**
+ * The git configuration entries the worker will carry from the inherited variables and from
+ * OMC_TEAM_WORKER_ENV_PASSTHROUGH, resolved the way buildProviderEnvironment resolves them at launch.
+ * Their pairs are returned again so the guard can append its own entry after them.
+ */
+function inheritedGitConfig(
+  inherited: Record<string, string | undefined>,
+): Array<[string, string]> {
+  const env = buildProviderEnvironment(inherited);
   const raw = env.GIT_CONFIG_COUNT;
-  if (raw === undefined || raw === "") return 0;
+  if (raw === undefined || raw === "") return [];
   if (!/^\d+$/.test(raw)) {
     throw new Error(`GIT_CONFIG_COUNT is not a count: ${raw}`);
   }
-  return Number(raw);
+  const pairs: Array<[string, string]> = [];
+  for (let index = 0; index < Number(raw); index++) {
+    const key = env[`GIT_CONFIG_KEY_${index}`];
+    const value = env[`GIT_CONFIG_VALUE_${index}`];
+    if (key === undefined || value === undefined) {
+      throw new Error(
+        `GIT_CONFIG_KEY_${index} or GIT_CONFIG_VALUE_${index} is missing for GIT_CONFIG_COUNT=${raw}`,
+      );
+    }
+    pairs.push([key, value]);
+  }
+  return pairs;
 }
 
 function shellQuote(value: string): string {
@@ -157,7 +223,8 @@ function shellQuote(value: string): string {
 /**
  * Sets `dir` to the user's hooks directory as git reads it now. The command-scope entry that points git
  * at the guard is skipped; with no hooksPath in the user's configuration, the default is the common
- * directory's hooks. A relative hooksPath is relative to the worktree top, where git runs hooks.
+ * directory's hooks. `--type=path` expands `~` and `%(prefix)/` as git does for hooksPath. A relative
+ * hooksPath is relative to the worktree top, where git runs hooks.
  */
 const RESOLVE_HOOKS_DIR = [
   "dir=",
@@ -167,9 +234,20 @@ const RESOLVE_HOOKS_DIR = [
   "    *) dir=${line#*\t} ;;",
   "  esac",
   "done <<OMC_CONFIG",
-  "$(git config --show-scope --get-all core.hooksPath)",
+  "$(git config --type=path --show-scope --get-all core.hooksPath)",
   "OMC_CONFIG",
   '[ -n "$dir" ] || dir=$(git rev-parse --git-common-dir)/hooks',
+];
+
+/**
+ * The user's hook runs only where git would run it: an existing file that, on POSIX, is executable.
+ * git skips a hook without the executable bit; Windows has no such bit and git runs any existing file.
+ */
+const HOOK_IS_RUNNABLE = [
+  '[ -f "$hook" ] || exit 0',
+  'if [ ! -x "$hook" ]; then',
+  "  case $(uname -s) in MINGW*|MSYS*|CYGWIN*) ;; *) exit 0 ;; esac",
+  "fi",
 ];
 
 function forwardShim(name: string): string {
@@ -178,7 +256,7 @@ function forwardShim(name: string): string {
     `# Written by OMC for an external team worker: runs the user's ${name} hook as it is when git calls this.`,
     ...RESOLVE_HOOKS_DIR,
     `hook="$dir/${name}"`,
-    '[ -f "$hook" ] || exit 0',
+    ...HOOK_IS_RUNNABLE,
     'exec "$hook" "$@"',
     "",
   ].join("\n");
@@ -198,7 +276,9 @@ function prePushShim(teamRepo: string, ownBranch: string | undefined): string {
     "  input=$(cat; printf x)",
     "  input=${input%x}",
     "  refuse=1",
-    '  if [ -n "$own" ] && [ "$1" = origin ] && [ "$2" = "$(git remote get-url origin)" ]; then',
+    "  pushurl=$(git config --get remote.origin.pushurl)",
+    // $2 is the URL git pushes to, after pushInsteadOf and pushurl; `get-url --push` gives the same URL.
+    '  if [ -n "$own" ] && [ "$1" = origin ] && { [ -z "$pushurl" ] || [ "$pushurl" = "$(git config --get remote.origin.url)" ]; } && [ "$2" = "$(git remote get-url --push origin)" ]; then',
     "    refuse=0",
     "    while read -r local_ref local_sha remote_ref remote_sha; do",
     '      [ -n "$local_ref" ] || continue',
@@ -213,11 +293,11 @@ function prePushShim(teamRepo: string, ownBranch: string | undefined): string {
     "    echo 'omc: this worker may not push. The leader publishes the work; report the commit instead.' >&2",
     "    exit 1",
     "  fi",
-    '  [ -f "$hook" ] || exit 0',
+    ...HOOK_IS_RUNNABLE.map((line) => `  ${line}`),
     "  printf '%s' \"$input\" | \"$hook\" \"$@\"",
     "  exit $?",
     "fi",
-    '[ -f "$hook" ] || exit 0',
+    ...HOOK_IS_RUNNABLE,
     'exec "$hook" "$@"',
     "",
   ].join("\n");
