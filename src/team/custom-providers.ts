@@ -9,9 +9,13 @@ import { createHash } from 'crypto';
 import type { TeamCustomProviderConfig } from '../shared/types.js';
 import type { CliAgentContract } from './model-contract.js';
 import { parseCodexJsonlOutput } from './cli-output-parsers.js';
-import { isBuiltinAgentType, setCustomProviderNames, type CustomProviderName } from './providers.js';
+import {
+  CUSTOM_PROVIDER_NAME_PATTERN,
+  isBuiltinAgentType,
+  setCustomProviderNames,
+  type CustomProviderName,
+} from './providers.js';
 
-const CUSTOM_PROVIDER_NAME = /^[a-z][a-z0-9-]{0,30}$/;
 const BARE_BINARY_NAME = /^[A-Za-z0-9._-]+$/;
 const FLAG = /^--?[A-Za-z0-9][A-Za-z0-9-]*$/;
 const OUTPUT_FORMATS = ['text', 'jsonl-last-message'] as const;
@@ -192,7 +196,7 @@ export function validateCustomProviders(raw: unknown): Record<string, TeamCustom
   const registry: Record<string, TeamCustomProviderConfig> = {};
   for (const [name, entry] of Object.entries(raw)) {
     if (isBuiltinAgentType(name)) fail(name, 'collides with built-in provider');
-    if (!CUSTOM_PROVIDER_NAME.test(name)) {
+    if (!CUSTOM_PROVIDER_NAME_PATTERN.test(name)) {
       fail(name, 'name must match /^[a-z][a-z0-9-]{0,30}$/');
     }
     registry[name] = validateEntry(name, entry);
