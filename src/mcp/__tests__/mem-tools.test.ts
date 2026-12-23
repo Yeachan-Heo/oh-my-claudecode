@@ -9,7 +9,8 @@ import { join } from 'node:path';
 import { buildAllTools, buildListToolsResponse } from '../tool-registry.js';
 import { memTools } from '../../tools/mem-tools.js';
 import { encodeProjectPath } from '../../utils/encode-project-path.js';
-import { resolveToWorktreeRoot, validateWorkingDirectory } from '../../lib/worktree-paths.js';
+import { getOmcRoot, resolveToWorktreeRoot, validateWorkingDirectory } from '../../lib/worktree-paths.js';
+import { closeEvents, openEvents } from '../../../scripts/lib/observation-store.mjs';
 import { TOOL_CATEGORIES } from '../../constants/index.js';
 
 const MEM_NAMES = ['mem_search', 'mem_timeline', 'mem_get'];
@@ -118,6 +119,63 @@ describe('mem tool handlers', () => {
     expect((await callTool('mem_search', { query: 'x', limit: 21 })).isError).toBe(true);
     const ids = Array.from({ length: 11 }, (_, index) => `${index}`.padStart(10, '0'));
     expect((await callTool('mem_get', { ids })).isError).toBe(true);
+  });
+});
+
+describe('mem_search layer argument', () => {
+  let savedObservations: string | undefined;
+
+  beforeAll(() => {
+    savedObservations = process.env.OMC_OBSERVATIONS;
+    process.env.OMC_OBSERVATIONS = '1';
+    // sess-a has transcript rows of this project; sess-other has none, so its observation belongs to another project.
+    const db = openEvents(getOmcRoot(PROJECT_ROOT))!;
+    try {
+      const insertObservation = db.prepare(
+        'INSERT INTO observations (session, ts, type, title, narrative, files, concepts) VALUES (?, ?, ?, ?, ?, ?, ?)',
+      );
+      insertObservation.run('sess-a', Date.parse('2026-12-01T10:00:03.000Z'), 'discovery', 'Pool timeout', 'postgres pool timed out', '', '');
+      insertObservation.run('sess-other', Date.parse('2026-12-01T10:00:04.000Z'), 'discovery', 'Other project', 'quasar cache warmed', '', '');
+      db.prepare('INSERT INTO summaries (session, ts, investigated, learned, completed, notes) VALUES (?, ?, ?, ?, ?, ?)')
+        .run('sess-a', Date.parse('2026-12-01T10:00:05.000Z'), 'pool limits', 'connections are capped', 'done', '');
+    } finally {
+      closeEvents(db);
+    }
+  });
+
+  afterAll(() => {
+    if (savedObservations === undefined) delete process.env.OMC_OBSERVATIONS;
+    else process.env.OMC_OBSERVATIONS = savedObservations;
+  });
+
+  it('finds an observation of this project with layer observation, and mem_get reads it', async () => {
+    const search = await callTool('mem_search', { query: 'postgres', layer: 'observation' });
+    expect(search.isError).toBeFalsy();
+    const id = firstId(search.content[0].text);
+    const entry = await callTool('mem_get', { ids: [id] });
+    expect(entry.content[0].text).toContain('postgres pool timed out');
+  });
+
+  it('finds the summary of this project with layer summary', async () => {
+    const search = await callTool('mem_search', { query: 'pool', layer: 'summary' });
+    expect(search.isError).toBeFalsy();
+    expect(search.content[0].text).toContain('investigated: pool limits');
+  });
+
+  it('returns no observation row without layer', async () => {
+    const search = await callTool('mem_search', { query: 'postgres' });
+    expect(search.content[0].text).not.toContain('postgres pool timed out');
+  });
+
+  it('does not return an observation of another project with layer observation', async () => {
+    const search = await callTool('mem_search', { query: 'quasar', layer: 'observation' });
+    expect(search.content[0].text).toContain('no rows match');
+    expect(search.content[0].text).not.toContain('Other project');
+  });
+
+  it('rejects a layer that is neither observation nor summary', async () => {
+    const result = await callTool('mem_search', { query: 'postgres', layer: 'transcript-000000000000' });
+    expect(result.isError).toBe(true);
   });
 });
 
