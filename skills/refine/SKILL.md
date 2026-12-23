@@ -25,7 +25,7 @@ Run state lives in `.omc/artifacts/refine/<slug>-<timestamp>/`: `rubric.json`, `
 
 ## Steps
 
-**0. Profile.** Pick the profile; its criteria and weights are fixed in `references/rubrics.json`. The script cannot take a new, renamed, removed or reordered criterion. Create the run directory and write `anchors.md` there before any score: one artifact-specific anchor per criterion for each score level from 0 to 4. The critic uses the anchors; the script does not read them. Do not change `anchors.md` after seeing a score.
+**0. Profile.** Pick the profile; its criteria and weights are fixed. The script cannot take a new, renamed, removed or reordered criterion. Create the run directory and write `anchors.md` there before any score: one artifact-specific anchor per criterion for each score level from 0 to 4. The critic uses the anchors; the script does not read them. Do not change `anchors.md` after seeing a score.
 
 **1. Guards before the baseline.** Choose the checks that can really run (`references/guards.md`). For `code-change`, run them in a separate git worktree built from the state on disk, never in the user's checkout. Record each check in `guards.md` with what was actually run and its result: `pass`, `fail` or `unverified`.
 
@@ -39,7 +39,7 @@ Exit 0 means scored. Exit 1 is an unexpected failure. Exit 2 is invalid input (u
 
 **3. Fix the lowest criterion.** `oh-my-claudecode:executor` works on a copy in `round-N/`. Round 1 copies the original; round N copies round-(N-1). For `code-change`, each copy is a separate git worktree. It fixes fixable `fail` guards first, then changes only what the lowest-scored non-null criterion needs, starting with any criterion below 3. A null criterion is never edited: it is unverified, and no copy can fix it. The copy is the only thing it edits. The best copy is the highest aggregate without a `fail` guard.
 
-**4. Re-score.** Run the step 1 guards on the copy and append the results to `guards.md` under `## round-N`. Spawn a fresh critic again with the same profile, the same `anchors.md` path, the updated `guards.md` path and the criterion names in order, score the copy, and run the script with the same `--run-dir`. A copy with a `fail` or `unverified` guard never gets `pass`; its verdict follows its guards. Then go back to step 3 unless a stop rule fires.
+**4. Re-score.** Run the step 1 guards on the copy and append the results to `guards.md` under `## round-N`. Spawn a fresh critic again as in step 2, with the same `anchors.md` and the updated `guards.md` path; score the copy and run the script with the same `--run-dir` and `--profile`. A copy with a `fail` or `unverified` guard never gets `pass`; its verdict follows its guards. Then go back to step 3 unless a stop rule fires.
 
 ## Stop rules
 
@@ -47,7 +47,7 @@ The first rule that matches ends the loop:
 
 1. verdict `pass` and every guard `pass`;
 2. verdict `unverified`, a guard `unverified` or a baseline `fail`, no scored criterion is below 3 and every scored criterion is 4, so none can rise, and no fixable guard `fail`: no copy can fix the open items; stop and report them;
-3. `--max-rounds` reached (default 5);
+3. `--max-rounds` reached;
 4. the aggregate did not rise in two consecutive rounds.
 
 The script's verdict: `fail` when any scored criterion is below 3, even beside a `null`; otherwise `unverified` when any criterion is `null`; otherwise `pass` only when every criterion is at least 3 and the aggregate is at least 95. A `null` never gives `pass`.
@@ -65,4 +65,4 @@ Applying the best copy over the original is the user's decision. Do not apply it
 
 ## Controller: omc refine
 
-With `OMC_REFINE=1` and `omc refine --help` working, run the loop with `omc refine init --target <file>`. Details: `docs/REFERENCE.md`, section `omc refine`; phases: `references/controller.md`. A refusal prints its exit code: report it and stop. Without the switch, `omc refine` fails with `unknown command 'refine'`: Steps 0-4 are the manual procedure.
+With `OMC_REFINE=1` and `omc refine --help` working, run the loop with `omc refine init --target <file> --profile <name> [--max-rounds N]`. Details: `${CLAUDE_PLUGIN_ROOT}/docs/REFERENCE.md`, section `omc refine`; phases: `references/controller.md`. A refusal prints its exit code: report it and stop. Without the switch, `omc refine` fails with `unknown command 'refine'`: Steps 0-4 are the manual procedure.

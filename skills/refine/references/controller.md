@@ -1,6 +1,6 @@
 # Controller: omc refine
 
-SKILL.md says when to use the controller. This file lists its phases. Its commands and exit codes are in `docs/REFERENCE.md`, section `omc refine`.
+SKILL.md says when to use the controller. This file lists its phases. Its commands and exit codes are in `../../../docs/REFERENCE.md`, section `omc refine`.
 
 The controller is registered only with `OMC_REFINE=1`. Without it, `omc refine` fails with `unknown command 'refine'`: that means the switch is off, not a refusal. Then run the manual steps 0-4 in SKILL.md.
 

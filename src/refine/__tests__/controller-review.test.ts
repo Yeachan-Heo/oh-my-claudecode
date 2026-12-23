@@ -135,6 +135,17 @@ describe('null criterion', () => {
     expect(row.verdict).toBe('unverified');
     expect(row.kept).toBe(false);
   });
+
+  it('is unverified as the baseline when a null sits beside a criterion below the minimum', () => {
+    const [first, second] = judges(4);
+    const mixed: JudgeAssessment[] = [
+      { ...(first as Extract<JudgeAssessment, { ok: true }>), criteria: (first as Extract<JudgeAssessment, { ok: true }>).criteria.map((c, i) => (i === 0 ? { ...c, score: null } : i === 1 ? { ...c, score: 0 } : c)) },
+      second as JudgeAssessment,
+    ];
+    const row = record('p0', 0, candidate, mixed);
+    expect(row.kind).toBe('original');
+    expect(row.verdict).toBe('unverified');
+  });
 });
 
 describe('pick winner', () => {
