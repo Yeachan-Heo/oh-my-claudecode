@@ -10,7 +10,7 @@ import { basename } from 'path';
 import { searchMemoryWiki, memoryIndexEnabled } from '../wiki/memory-index.js';
 import { hasActiveLifecycle, readPageFile } from '../wiki/storage.js';
 import { changesBlock, keepChangesFit, cpSlice, hintBlock, pointerBlock, precompactBlock, recalledBlock, recalledItemsFit, type ChangeItem, type MemoryItem, type PointerItem } from './format.js';
-import { isNoRecallTurn, isPastQuestion, isUserPrompt, recallGate, recallMode, sanitizeQuery, type RecallMode } from './gate.js';
+import { isNoRecallTurn, isPastQuestion, isUserPrompt, recallGate, recallMode, redactSecrets, sanitizeQuery, type RecallMode } from './gate.js';
 import { loadApprovedCandidates, overlapScore, sha256Of, wordsOf, type Candidate } from './candidates.js';
 import { appendShadow, type ShadowRow } from './log.js';
 import {
@@ -145,7 +145,7 @@ async function freeHits(root: string, query: string, now: number): Promise<FreeH
     hits.push({
       id: match.doc.id,
       title: match.doc.title,
-      text: cpSlice(match.preview.text, PREVIEW_CHARS),
+      text: cpSlice(redactSecrets(match.preview.text), PREVIEW_CHARS),
       recall: page.frontmatter.recall === true,
     });
   }
@@ -311,7 +311,7 @@ export async function runRecall(input: RecallInput): Promise<RecallResult> {
   if (mode === 'on' && judge && judge.mode === 'select' && judgeOpen && pastOK && seenReadyBefore && hintTimeout > 0) {
     const fresh = candidates.find(candidate => seenBefore[candidate.id] !== candidate.sha256);
     if (fresh && hintAllowed(state, now)) {
-      const answer = await hintFor(judge, query, cpSlice(fresh.text, 500), hintTimeout);
+      const answer = await hintFor(judge, query, cpSlice(redactSecrets(fresh.text), 500), hintTimeout);
       noteJudge(state, answer.ok ? null : answer.reason, now);
       if (answer.ok && answer.changes && answer.sentence.trim() !== '') {
         hint = hintBlock(answer.sentence);

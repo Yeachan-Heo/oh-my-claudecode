@@ -16,7 +16,8 @@ import { capLabelIndex, recalledBlock, pointerBlock, changesBlock, precompactBlo
 import { runRecall, preCompactText, postCompactClear } from '../recall.js';
 import { readShadowTail, shadowPath } from '../log.js';
 import { emptyState, readState, writeState } from '../state.js';
-import { judgeConfigFrom } from '../judge.js';
+import { loadApprovedCandidates } from '../candidates.js';
+import { endpointAllowed, hintFor, judgeConfigFrom, rerankConfigFrom, rerankScores, selectRelevant, summarizeHits } from '../judge.js';
 import { recallForPrompt } from '../bridge.js';
 
 const SESSION = 'session-recall-1';
@@ -95,6 +96,18 @@ describe('gate and query', () => {
     expect(query).not.toContain('sk-abc123');
     expect(query).not.toContain('abcdef123456');
     expect([...query].length).toBeLessThanOrEqual(512);
+  });
+
+  it('removes a code block longer than 4096 characters before the query is cut', () => {
+    const query = sanitizeQuery('```\n' + 'x'.repeat(5000) + '\n```\nhow did we deploy?');
+    expect(query).not.toContain('xxxx');
+    expect(query).toContain('how did we deploy?');
+  });
+
+  it('masks a token that crosses the old 4096-character cut before the cut', () => {
+    const token = 'Q1w2E3r4T5y6U7i8O9p0A1s2D3f4G5h6';
+    // The token starts at index 4090, so its first six characters are the last six of the old 4096-character window.
+    expect(sanitizeQuery('```x```' + ' '.repeat(4083) + token)).toBe('[redacted]');
   });
 });
 
@@ -513,6 +526,17 @@ describe('approval, past questions and secrets', () => {
     expect(result.context).toBeNull();
   });
 
+  it('keeps a directive whose expiresAt is null or text: only a finite number can lapse', async () => {
+    await saveProjectMemory(root, projectMemory({
+      userDirectives: [
+        { id: 'd1', timestamp: 1, directive: 'Null expiry directive', source: 'explicit', priority: 'high', expiresAt: null },
+        { id: 'd2', timestamp: 2, directive: 'Text expiry directive', source: 'explicit', priority: 'high', expiresAt: 'soon' },
+      ],
+    }));
+    const texts = (await loadApprovedCandidates(root, Date.now())).map(candidate => candidate.text);
+    expect(texts).toEqual(['Null expiry directive', 'Text expiry directive']);
+  });
+
   it('does not treat the words of a question about the past as a topic match', async () => {
     writePage(root, wikiPage('lint.md', 'Lint', 'x', { recall: true, recall_summary: 'Remember to run lint before commit' }));
     const result = await runRecall({ root, sessionId: SESSION, prompt: 'do you remember the port?', env: ON, now: Date.now() });
@@ -555,6 +579,63 @@ describe('approval, past questions and secrets', () => {
       fetchSpy.mockRestore();
       if (savedIndex === undefined) delete process.env.OMC_MEMORY_INDEX;
       else process.env.OMC_MEMORY_INDEX = savedIndex;
+    }
+  });
+});
+
+describe('judge and reranker addresses and requests', () => {
+  it('refuses private, link-local, CGNAT and metadata addresses and keeps the local model', () => {
+    for (const url of [
+      'https://10.0.0.1/v1',
+      'https://169.254.169.254/latest',
+      'https://172.16.0.1/v1',
+      'https://192.168.1.10/v1',
+      'https://100.64.0.1/v1',
+      'https://[fd00::1]/v1',
+      'https://[::ffff:10.0.0.1]/v1',
+      'https://localhost/v1',
+      'http://10.0.0.1:8000/v1',
+      'http://[fe80::1]:8000/v1',
+    ]) {
+      expect(endpointAllowed(url), url).toBe(false);
+      expect(judgeConfigFrom({ OMC_MEMORY_JUDGE_URL: url }), url).toBeNull();
+      expect(rerankConfigFrom({ OMC_MEMORY_RERANK_URL: url }), url).toBeNull();
+    }
+    for (const url of [
+      'http://127.0.0.1:8000/v1',
+      'http://[::1]:8000/v1',
+      'https://127.0.0.1/v1',
+      'https://judge.example/v1/chat',
+      'https://[2606:2800:220:1::1]/v1',
+    ]) {
+      expect(endpointAllowed(url), url).toBe(true);
+    }
+  });
+
+  it('sends no secret in select, summarize, hint or rerank mode', async () => {
+    const secret = 'hunter2SECRETVALUE';
+    const text = `Deploy checklist. password=${secret} lives here.`;
+    const bodies: string[] = [];
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async (_url, init) => {
+      bodies.push(String(init?.body ?? ''));
+      return new Response(JSON.stringify({
+        choices: [{ message: { content: '{"verdicts":[{"n":1,"verdict":"relevant"}],"changes":true,"sentence":"ok"}' } }],
+        results: [{ index: 0, relevance_score: 0.9 }],
+      }));
+    });
+    const judge = { url: 'http://127.0.0.1:9/judge', model: 'm', key: null, api: 'openai' as const, mode: 'select' as const };
+    try {
+      await selectRelevant(judge, 'deploy', [text], 3000);
+      await summarizeHits({ ...judge, mode: 'summarize' }, 'deploy', [text], 3000);
+      await hintFor(judge, 'deploy', text, 3000);
+      await rerankScores({ url: 'http://127.0.0.1:9', threshold: 0.6 }, 'deploy', [text], 3000);
+      expect(bodies).toHaveLength(4);
+      for (const body of bodies) {
+        expect(body).not.toContain(secret);
+        expect(body).toContain('[redacted]');
+      }
+    } finally {
+      fetchSpy.mockRestore();
     }
   });
 });

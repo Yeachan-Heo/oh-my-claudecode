@@ -57,8 +57,6 @@ export function isUserPrompt(prompt: string): boolean {
 }
 
 const QUERY_CHARS = 512;
-/** Only the start of a prompt is scanned, so the regexes below stay fast on very long input. */
-const SCAN_CHARS = 4096;
 const FENCED_CODE = /```[\s\S]*?```/g;
 // `name=value`, `name: value` and `"name": "value"` where the name says it holds a secret. The name part is short and bounded.
 // A quoted value runs to its closing quote, so commas, braces and spaces inside it are part of the secret. An unquoted
@@ -89,10 +87,10 @@ export function redactSecrets(text: string): string {
 
 /**
  * The query sent to search and to the judge: no code blocks, no secrets, at most 512 code points.
- * Secrets are replaced by `[redacted]` before anything else sees the text.
+ * Code blocks are removed and secrets masked over the whole prompt, and only then is the text cut, so a block or a
+ * secret that runs past the cut is still removed. The passes are linear in the prompt length.
  */
 export function sanitizeQuery(prompt: string): string {
-  const head = Array.from(prompt).slice(0, SCAN_CHARS).join('');
-  const text = redactSecrets(head.replace(FENCED_CODE, ' ')).replace(/\s+/g, ' ').trim();
+  const text = redactSecrets(prompt.replace(FENCED_CODE, ' ')).replace(/\s+/g, ' ').trim();
   return Array.from(text).slice(0, QUERY_CHARS).join('');
 }

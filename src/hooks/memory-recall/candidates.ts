@@ -15,6 +15,7 @@ import { createHash } from 'crypto';
 import { listClaims } from '../wiki/claims.js';
 import { hasActiveLifecycle, readAllPages } from '../wiki/storage.js';
 import { loadProjectMemory } from '../project-memory/storage.js';
+import { isDirectiveActive } from '../project-memory/directive-lifecycle.js';
 
 export interface Candidate {
   /** Public id: wiki:<slug>, claim:<id>, directive:<timestamp> or note:<timestamp>. */
@@ -66,7 +67,7 @@ export async function loadApprovedCandidates(root: string, now: number): Promise
   const memory = await loadProjectMemory(root);
   for (const directive of memory?.userDirectives ?? []) {
     if (directive.conflicted) continue;
-    if (directive.expiresAt !== undefined && directive.expiresAt <= now) continue;
+    if (!isDirectiveActive(directive, now)) continue;
     add(`directive:${directive.timestamp}`, directive.directive, directive.directive);
   }
   for (const note of memory?.customNotes ?? []) {
