@@ -1,8 +1,7 @@
 /* global process */
 // Hook integrity (OMC_HOOK_INTEGRITY=warn|enforce). A baseline holds the SHA-256 of every code file under scripts/ of a plugin root,
-// and of the hooks/ modules that hooks.json lists, at the version that stored it. scripts/run.cjs compares the target of each hook,
-// and the modules of scripts/lib and scripts/provider/lib, with the baseline before it starts; `omc hook-integrity verify` compares
-// all of them. The baseline lives in the state root of the plugin root (`~/.omc` for an installed plugin), not of the project, so one
+// and of the hooks/ modules that hooks.json lists, at the version that stored it. scripts/run.cjs compares the target of each hook
+// and every code file under scripts/ with the baseline before it starts; `omc hook-integrity verify` compares all of them. The baseline lives in the state root of the plugin root (`~/.omc` for an installed plugin), not of the project, so one
 // baseline serves every project of a user; it is written read-only (0444). It protects against a change to a file after the first
 // start of a version; it does not stop a malicious package or a process that also rewrites the baseline outside a session.
 import { createHash } from 'node:crypto';
@@ -21,8 +20,8 @@ export const HOOK_INTEGRITY_STATES = Object.freeze({
   orphanedHash: 'OrphanedHash',
 });
 
-// The directories scripts/run.cjs checks with the target of a hook: the modules the hooks load from them.
-const GATE_MODULE_DIRS = ['scripts/lib', 'scripts/provider/lib'];
+// The directories scripts/run.cjs checks with the target of a hook: every code file under them, since a hook may load any of them.
+const GATE_MODULE_DIRS = ['scripts'];
 const CODE_FILE_RE = /\.(?:mjs|cjs|js)$/;
 
 /** The mode of the switch OMC_HOOK_INTEGRITY: 'warn', 'enforce', or null when the check is off. Only the trimmed value counts. */
@@ -217,22 +216,28 @@ export function pluginRelativePath(pluginRoot, absolutePath) {
 }
 
 /**
- * The state of one hook target for scripts/run.cjs: { rel, event, state }. `event` is the event of the hook in hooks.json, or null.
+ * The state of one hook target for scripts/run.cjs: { rel, event, state, tampered }. `event` is the event of the hook in hooks.json, or null.
  * The baseline's state root is the one of the plugin root, not of the working directory. A target outside the plugin root has state null.
- * The check reads the target and every code file of GATE_MODULE_DIRS once each; a tampered one makes the state Tampered.
+ * The check reads the target and every code file of GATE_MODULE_DIRS once each; a tampered one makes the state Tampered, and `tampered`
+ * is the plugin-relative path of the first tampered file (the target comes first), or null.
  */
 export async function gateHookTarget(pluginRoot, targetPath) {
   const rel = pluginRelativePath(pluginRoot, targetPath);
-  if (rel === null) return { rel: null, event: null, state: null };
+  if (rel === null) return { rel: null, event: null, state: null, tampered: null };
   const stateRoot = await resolveOmcStateRoot(pluginRoot);
   const pattern = loadPattern(pluginRoot, stateRoot);
   // A baseline entry under those directories counts as well: a file replaced by a symbolic link is listed by the baseline alone.
   const stored = Object.keys(pattern.stored).filter((key) => GATE_MODULE_DIRS.some((dir) => key.startsWith(`${dir}/`)));
   const rels = [...new Set([rel, ...GATE_MODULE_DIRS.flatMap((dir) => codeFilesUnder(pluginRoot, dir)), ...stored])];
-  // `rels` starts with the target, so its state is the first one.
+  // `rels` starts with the target, so its state is the first one unless a file is tampered.
   const states = checkFiles(pattern, rels);
-  const state = states.includes(HOOK_INTEGRITY_STATES.tampered) ? HOOK_INTEGRITY_STATES.tampered : states[0];
-  return { rel, event: hookEvents(pluginRoot).get(rel) ?? null, state };
+  const tamperedAt = states.indexOf(HOOK_INTEGRITY_STATES.tampered);
+  return {
+    rel,
+    event: hookEvents(pluginRoot).get(rel) ?? null,
+    state: tamperedAt === -1 ? states[0] : HOOK_INTEGRITY_STATES.tampered,
+    tampered: tamperedAt === -1 ? null : rels[tamperedAt],
+  };
 }
 
 // Entry point for scripts/run.cjs, which is synchronous and cannot import this ESM module: argv is --gate <pluginRoot> <targetPath>.

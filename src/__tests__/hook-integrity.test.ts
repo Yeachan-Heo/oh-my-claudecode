@@ -308,9 +308,30 @@ describe('hook integrity baseline and verification', () => {
     writeFileSync(join(plugin, 'scripts', 'provider', 'lib', 'settings.cjs'), 'module.exports = {};\n');
     storeBaseline(plugin, sr);
     const target = join(plugin, 'scripts', 'a.mjs');
-    expect(await gateHookTarget(plugin, target)).toEqual({ rel: 'scripts/a.mjs', event: 'PreToolUse', state: 'Verified' });
+    expect(await gateHookTarget(plugin, target)).toEqual({ rel: 'scripts/a.mjs', event: 'PreToolUse', state: 'Verified', tampered: null });
     writeFileSync(join(plugin, 'scripts', 'provider', 'lib', 'settings.cjs'), 'module.exports = { changed: true };\n');
-    expect(await gateHookTarget(plugin, target)).toEqual({ rel: 'scripts/a.mjs', event: 'PreToolUse', state: 'Tampered' });
+    expect(await gateHookTarget(plugin, target)).toEqual({ rel: 'scripts/a.mjs', event: 'PreToolUse', state: 'Tampered', tampered: 'scripts/provider/lib/settings.cjs' });
+  });
+
+  it('a changed scripts/jev-resolve.mjs or scripts/post-tool-formatter.mjs makes every hook Tampered, and the verdict, the warn line and the enforce reason name the file', async () => {
+    const sr = await stateRoot();
+    writeFileSync(join(plugin, 'scripts', 'jev-resolve.mjs'), 'export const resolve = 1;\n');
+    writeFileSync(join(plugin, 'scripts', 'post-tool-formatter.mjs'), 'export const formatter = 1;\n');
+    storeBaseline(plugin, sr);
+    const target = join(plugin, 'scripts', 'a.mjs');
+    writeFileSync(join(plugin, 'scripts', 'jev-resolve.mjs'), 'export const resolve = 2;\n');
+    expect(await gateHookTarget(plugin, target)).toEqual({ rel: 'scripts/a.mjs', event: 'PreToolUse', state: 'Tampered', tampered: 'scripts/jev-resolve.mjs' });
+    const enforced = JSON.parse(runHook('a.mjs', { OMC_HOOK_INTEGRITY: 'enforce' }).stdout.trim());
+    expect(enforced.hookSpecificOutput.permissionDecision).toBe('deny');
+    expect(enforced.hookSpecificOutput.permissionDecisionReason).toContain('scripts/jev-resolve.mjs');
+    expect(existsSync(join(marks, 'ran-a'))).toBe(false);
+    writeFileSync(join(plugin, 'scripts', 'jev-resolve.mjs'), 'export const resolve = 1;\n');
+    writeFileSync(join(plugin, 'scripts', 'post-tool-formatter.mjs'), 'export const formatter = 2;\n');
+    expect(await gateHookTarget(plugin, target)).toEqual({ rel: 'scripts/a.mjs', event: 'PreToolUse', state: 'Tampered', tampered: 'scripts/post-tool-formatter.mjs' });
+    const warned = runHook('b.mjs', { OMC_HOOK_INTEGRITY: 'warn' });
+    expect(warned.status).toBe(0);
+    expect(warned.stderr).toContain('scripts/post-tool-formatter.mjs');
+    expect(existsSync(join(marks, 'ran-b'))).toBe(true);
   });
 
   it('a hooks/ module that hooks.json no longer lists is OrphanedHash', async () => {
