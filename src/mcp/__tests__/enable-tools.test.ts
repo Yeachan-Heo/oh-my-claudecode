@@ -109,6 +109,8 @@ const BUDGET_BYTES: Record<string, number> = {
   document: 550,
   media: 2400, // video_generate and music_generate with FAL_KEY and the fal models written in beforeAll; estimated by hand, not measured yet
   vision: 650,
+  review: 3000,
+  secrets: 1100,
 };
 
 let savedHome: string | undefined;

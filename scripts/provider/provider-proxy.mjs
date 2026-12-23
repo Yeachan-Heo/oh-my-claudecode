@@ -400,7 +400,8 @@ function resolveMoaTargets(profile, env) {
     // A disabled preset is never asked, so its reference profiles are not read and need no key.
     if (!preset.enabled) continue;
     for (const slot of preset.reference_models) {
-      if (!slot.profile || targets.has(slot.profile)) continue;
+      if (!slot.profile) continue;
+      if (targets.has(slot.profile)) continue;
       let other;
       try {
         other = loadProfile(env, { name: slot.profile, file: profile.file }).profile;
@@ -417,6 +418,23 @@ function resolveMoaTargets(profile, env) {
     }
   }
   return targets;
+}
+
+// The fallback profile of the gateway, read with the environment of the fallback profile (see fallbackEnvOf). A fallback that fails to
+// load for a reason inside that profile is not an error of the gateway: the gateway starts without the fallback route and warns.
+// The name is checked by the load of the main profile, so it always names a defined profile here.
+function fallbackProfileOf(profile, env) {
+  try {
+    return { profile: loadProfile(fallbackEnvOf(env), { name: profile.accountPool.fallbackProfile, file: profile.file, onWarning: () => {} }).profile, warning: null };
+  } catch (error) {
+    if (error instanceof ProfileError) {
+      return {
+        profile: null,
+        warning: `the fallback profile ${profile.accountPool.fallbackProfile} is not used: ${error.message}; the gateway starts without the fallback route; fix that profile or remove accountPool.fallbackProfile, then stop and start the gateway when it runs`,
+      };
+    }
+    throw error;
+  }
 }
 
 // Complete server options. Layers: command line, environment, profile, defaults.
@@ -506,10 +524,19 @@ function resolveOptions(parsed, env) {
   opts.recordHeadersFile = recordHeaders ? resolve(expandHome(recordHeaders)) : null;
   opts.moaEnabled = env.OMC_MOA === '1';
   opts.moaTargets = resolveMoaTargets(profile, env);
-  if (opts.pool && profile.accountPool.fallbackProfile) opts.fallbackProfile = checkFallbackStateDir(profile, env);
+  opts.fallbackProfile = null;
+  opts.fallbackWarning = null;
+  if (opts.pool && profile.accountPool.fallbackProfile) {
+    const fallback = fallbackProfileOf(profile, env);
+    if (fallback.profile) {
+      checkFallbackStateDir(profile, fallback.profile, env);
+      opts.fallbackProfile = fallback.profile;
+    } else {
+      opts.fallbackWarning = fallback.warning;
+    }
+  }
   return opts;
 }
-
 function fileStamp(file) {
   try {
     const st = statSync(file, { bigint: true });
@@ -870,13 +897,30 @@ function streamTranslated(res, upstreamRes, translator, idleMs) {
       res.end();
       done();
     };
+    // A failed stream ends with the translator's error event, and the provider stream is dropped.
+    const fail = (reason) => {
+      if (closed) return;
+      write(translator.fail(reason));
+      upstreamRes.destroy();
+      close();
+    };
     const decoder = new StringDecoder('utf8');
     write(translator.start());
     armIdle();
     upstreamRes.on('data', (chunk) => {
+      if (closed) return;
       armIdle();
       // A binary translator (Kiro) takes the raw bytes; a text translator takes decoded text.
-      write(translator.push(translator.binary ? chunk : decoder.write(chunk)));
+      let frame;
+      try {
+        frame = translator.push(translator.binary ? chunk : decoder.write(chunk));
+      } catch {
+        write(translator.fail('translation failed'));
+        upstreamRes.destroy();
+        close();
+        return;
+      }
+      write(frame);
       if (translator.finished) {
         upstreamRes.destroy();
         close();
@@ -886,15 +930,19 @@ function streamTranslated(res, upstreamRes, translator, idleMs) {
       write(translator.end(translator.binary ? '' : decoder.end()));
       close();
     });
-    upstreamRes.once('error', () => {
-      write(translator.fail('upstream stream failed'));
+    upstreamRes.once('end', () => {
+      let frame;
+      try {
+        frame = translator.end(decoder.end());
+      } catch {
+        frame = translator.fail('translation failed');
+      }
+      write(frame);
       close();
     });
+    upstreamRes.once('error', () => fail('upstream stream failed'));
     upstreamRes.once('close', () => {
-      if (!upstreamRes.complete) {
-        write(translator.fail('upstream stream ended early'));
-        close();
-      }
+      if (!upstreamRes.complete) fail('upstream stream ended early');
     });
     res.once('close', () => {
       upstreamRes.destroy();
@@ -1222,7 +1270,7 @@ function startServer(opts, auth, clientToken, onReady) {
     status: 'ok',
     port,
     upstream: opts.upstream.target,
-    translation: translationOf(opts),
+    settings: settingsOf(opts),
     values: valuesOf(opts),
     limit,
     active: gate.active,
@@ -1661,7 +1709,7 @@ function startServer(opts, auth, clientToken, onReady) {
       // The aggregator request of a preset is translated like any other request, so the route is read from the body that goes on.
       // A mixture-of-agents request is rewritten first (the aggregator model plus the advice), then the router goes: the model it names
       // decides the account route and the wire translation below.
-      let clientBody = upstreamBody;
+      let source = upstreamBody;
       let virtualModel = null;
       if (router) {
         let routed = null;
@@ -1676,7 +1724,7 @@ function startServer(opts, auth, clientToken, onReady) {
           return;
         }
         if (routed) {
-          clientBody = routed.body;
+          source = routed.body;
           virtualModel = routed.from;
           counters.routes++;
         }
@@ -1705,7 +1753,7 @@ function startServer(opts, auth, clientToken, onReady) {
       if (abort.signal.aborted) return;
       let route = null;
       try {
-        route = wireRoute(models, req.method, pathOnly, clientBody, toolIdsFor(req.headers));
+        route = wireRoute(models, req.method, pathOnly, source, toolIdsFor(req.headers));
       } catch (error) {
         if (!(error instanceof wire.WireError)) throw error;
         status = error.status;
@@ -2253,17 +2301,8 @@ function fallbackEnvOf(env) {
 }
 
 // Refuses a fallback profile whose state directory is the one of the profile: both pools would then keep one accounts/state.json.
-// Returns the loaded fallback profile.
-function checkFallbackStateDir(profile, env) {
-  const fallbackEnv = fallbackEnvOf(env);
-  let fallback;
-  try {
-    fallback = loadProfile(fallbackEnv, { name: profile.accountPool.fallbackProfile, file: profile.file, onWarning: () => {} }).profile;
-  } catch (error) {
-    if (error instanceof ProfileError) throw new OptionError(error.message);
-    throw error;
-  }
-  if (stateDirOf(fallback, fallbackEnv) === stateDirOf(profile, env)) {
+function checkFallbackStateDir(profile, fallback, env) {
+  if (stateDirOf(fallback, fallbackEnvOf(env)) === stateDirOf(profile, env)) {
     throw new OptionError(`the fallback profile ${fallback.name} and the profile ${profile.name} share a state directory; give ${fallback.name} its own stateDir`);
   }
   return fallback;
@@ -2298,6 +2337,7 @@ function serve(opts, env) {
     }
   }
   mkdirSync(opts.stateDir, { recursive: true, mode: 0o700 });
+  if (opts.fallbackWarning) process.stderr.write(`provider-proxy: ${redactText(opts.fallbackWarning)}\n`);
   if (opts.profile && opts.profile.router.enabled) {
     try {
       opts.routerModule = routerLib.loadModule(opts.profile.router.module);
@@ -2313,7 +2353,7 @@ function serve(opts, env) {
       return EXIT.MISSING;
     }
     let fallback = null;
-    if (opts.profile.accountPool.fallbackProfile) {
+    if (opts.fallbackProfile) {
       try {
         fallback = openFallback(opts, env, token);
       } catch (error) {
@@ -2471,18 +2511,20 @@ const normalizeTarget = (text) => String(text ?? '').trim().replace(/\/+$/, '');
 // Concurrency limit of the server: per account with the pool, otherwise the global limit.
 const limitOf = (opts) => (opts.pool ? opts.profile.accountPool.maxConcurrencyPerAccount : opts.maxConcurrency);
 
-// The models the server routes by: the id and wireApi of each tier of the profile and, when a fallback profile is set, of that too. A
-// request that moves to the fallback is sent with the fallback's ids and wire, and the fallback's model is named by the ids of the profile
-// (mapModel), so both sets are in the value even when the profile itself does not translate. A running server keeps the models it started
-// with, so `start` replaces it when this value differs. Empty without translation and without a fallback profile, so a profile without them
-// matches a server that predates this field (its health document has no `translation`).
+// What the server serves: the model id and wireApi of each tier of the profile and of the fallback profile, and the router settings. A
+// running server keeps what it started with; `start` compares it (see alreadyRunning) and replaces it for another target, another wire API or another model id of a translated tier. The health document carries it as `settings`.
 const TIER_ORDER = ['opus', 'sonnet', 'haiku'];
-const tiersOf = (models) => TIER_ORDER.map((tier) => [models[tier]?.id ?? null, models[tier]?.wireApi ?? 'anthropic']);
-const translationOf = (opts) => {
-  if (!opts.profile) return '';
-  const fallback = opts.fallbackProfile ?? null;
-  if (fallback === null && !wire.usesTranslation(opts.profile.models)) return '';
-  return JSON.stringify([tiersOf(opts.profile.models), fallback === null ? null : tiersOf(fallback.models)]);
+const tiersOf = (models) => TIER_ORDER.map((tier) => [models?.[tier]?.id ?? null, models?.[tier]?.wireApi ?? 'anthropic']);
+const SETTINGS_PARTS = ['models', 'fallback', 'router'];
+const settingsObjectOf = (opts) => {
+  const router = opts.profile ? opts.profile.router : null;
+  return {
+    models: opts.profile ? tiersOf(opts.profile.models) : null,
+    fallback: opts.fallbackProfile ? tiersOf(opts.fallbackProfile.models) : null,
+    router: {
+      enabled: router?.enabled ?? false, module: router?.module ?? null, virtualModels: router?.virtualModels ?? [], timeoutMs: router?.timeoutMs ?? null,
+    },
+  };
 };
 
 // The values the server applies to each request: the extra headers and body, the affinity header and the keyless mode, of the profile and of
@@ -2499,6 +2541,28 @@ const valuesOf = (opts) => {
   });
   return createHash('sha256').update(JSON.stringify(profiles.map(shape))).digest('hex');
 };
+const settingsOf = (opts) => JSON.stringify(settingsObjectOf(opts));
+// The settings a health document reports, parsed; null when it reports none (a server of an older version).
+const parsedSettingsOf = (health) => {
+  if (typeof health.settings !== 'string') return null;
+  try {
+    return JSON.parse(health.settings);
+  } catch {
+    return null;
+  }
+};
+// The wireApi of each tier of a settings part. The fallback profile's wireApis count only when both sides have a fallback profile: one
+// that appears, disappears or breaks is a settings difference (kept with a warning), not a wire API change.
+const tierWireApisOf = (tiers) => JSON.stringify(tiers?.map((tier) => tier[1]) ?? null);
+const wireApisDiffer = (running, wanted) => tierWireApisOf(running.models) !== tierWireApisOf(wanted.models)
+  || Boolean(running.fallback && wanted.fallback && tierWireApisOf(running.fallback) !== tierWireApisOf(wanted.fallback));
+// The model id of each translated tier of a settings part. A translated request goes to the id the server started with, so a changed id
+// needs a new server. The id of an anthropic tier is sent unchanged and is only reported.
+const translatedIdsOf = (tiers) => JSON.stringify(tiers?.filter((tier) => tier[1] !== 'anthropic').map((tier) => tier[0]) ?? null);
+const translatedIdsDiffer = (running, wanted) => translatedIdsOf(running.models) !== translatedIdsOf(wanted.models)
+  || Boolean(running.fallback && wanted.fallback && translatedIdsOf(running.fallback) !== translatedIdsOf(wanted.fallback));
+// True when the profile or the fallback profile translates a tier.
+const translatesOf = (opts) => wire.usesTranslation(opts.profile ? opts.profile.models : null) || wire.usesTranslation(opts.fallbackProfile?.models);
 
 // Start check. Without the pool one key source must yield a key. With the pool at least one account must; accounts
 // without a usable key are named by id and left out of the pool.
@@ -2519,11 +2583,16 @@ function checkKeys(opts, env) {
 }
 
 export async function commandStart(opts, env) {
+  if (opts.fallbackWarning) process.stderr.write(`provider-proxy: ${redactText(opts.fallbackWarning)}\n`);
   if (!checkKeys(opts, env)) return EXIT.MISSING;
   const dir = opts.stateDir;
   mkdirSync(dir, { recursive: true, mode: 0o700 });
 
   // Returns the exit code when start is finished (a live server is reused, or it could not be stopped), null to start.
+  // A running server on another target, with other wire APIs or with other ids of a translated tier is replaced. The wire APIs and the
+  // translated ids of the fallback profile count only when the running server and this start both have one. A server that reports no
+  // settings is replaced when this start translates. Any other difference (router, ids of an anthropic tier, or a fallback profile that
+  // appears, disappears or breaks) keeps the server with a warning: stopping it would cut the sessions that use it.
   const replaceServer = async (state, what) => {
     if (await stopServer(dir, state)) return null;
     process.stderr.write(`provider-proxy: pid=${state.pid} runs ${what} and could not be stopped; its state files are kept\n`);
@@ -2532,7 +2601,17 @@ export async function commandStart(opts, env) {
   const alreadyRunning = async (state) => {
     if (normalizeTarget(state.target) !== opts.upstream.target) return replaceServer(state, 'another target');
     const health = await proxyState.probeHealth(state.port, HEALTH_TIMEOUT_MS);
-    if (health && (health.translation ?? '') !== translationOf(opts)) return replaceServer(state, 'other model translation');
+    if (health && health.settings !== settingsOf(opts)) {
+      const running = parsedSettingsOf(health);
+      const wanted = settingsObjectOf(opts);
+      if (running && wireApisDiffer(running, wanted)) return replaceServer(state, 'other wire APIs');
+      if (running ? translatedIdsDiffer(running, wanted) : translatesOf(opts)) {
+        return replaceServer(state, running ? 'other model ids of a translated tier' : 'settings it does not report while the profile translates');
+      }
+      const differing = running ? SETTINGS_PARTS.filter((part) => JSON.stringify(running[part]) !== JSON.stringify(wanted[part])) : null;
+      const what = differing ? `other ${differing.join(', ')}` : 'settings that it does not report (an older server)';
+      process.stderr.write(`provider-proxy: pid=${state.pid} runs ${what}; it is kept, because stopping it would cut the sessions that use it. Run stop and then start to apply the profile\n`);
+    }
     if (health && (health.values ?? '') !== valuesOf(opts)) return replaceServer(state, 'other request values');
     const limit = health ? health.limit : '?';
     const note = health && limit !== limitOf(opts) ? '; changing the limit requires stop and start' : '';
