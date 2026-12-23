@@ -125,6 +125,7 @@ import { webchatCommand } from './commands/webchat.js';
 import { watchCommand } from './commands/watch.js';
 import { sshCommand } from './commands/ssh.js';
 import { registerTermCommand } from './commands/term.js';
+import { verifyTreeCommand } from '../verify-tree/command.js';
 import { warnIfWin32 } from './win32-warning.js';
 import { autoresearchCommand } from './autoresearch.js';
 import { parseHudWatchInterval, runHudWatchLoop } from './hud-watch.js';
@@ -2357,6 +2358,7 @@ program.addCommand(watchCommand());
 program.addCommand(sshCommand());
 program.addCommand(acpCommand());
 if (plansCommandEnabled()) program.addCommand(plansCommand());
+program.addCommand(verifyTreeCommand());
 
 /**
  * Returns the fully-configured commander program.
