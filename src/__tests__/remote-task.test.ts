@@ -14,6 +14,7 @@ import { buildOptInTools } from '../tools/opt-in-tools.js';
 import { addReplyPart, remoteTools, type ReplyParts } from '../tools/remote-tools.js';
 import { remoteCommand } from '../cli/commands/remote.js';
 import { acquireSlot, releaseSlot } from '../../scripts/lib/remote-runs.mjs';
+import { setOffRecord } from '../../scripts/lib/off-record-gate.mjs';
 
 // The takeover lock is checked with statSync. A test sets afterLockStat to act between that check and the next step,
 // which is how another taker's move is reproduced in one process. The hook runs once.
@@ -52,6 +53,9 @@ const ENV_KEYS = [
   'FAKE_CLAUDE_RELEASE',
   'FAKE_CLAUDE_HOLD',
   'FAKE_CLAUDE_RESULT_FILE',
+  'OMC_OFF_RECORD',
+  'OMC_JEV_LOG_DIR',
+  'CLAUDE_CODE_SESSION_ID',
 ] as const;
 
 // The last argument of ssh is the target, which is the grant name in these tests. Three targets behave differently:
@@ -321,6 +325,21 @@ describe.skipIf(!posix)('remote_task with a fake ssh and a fake claude', () => {
       .filter((event) => event.event === 'completion');
     expect(completions.length).toBeGreaterThan(1);
     expect(completions.map((event) => event.text ?? '').join('')).toBe(text);
+  });
+
+  it('refuses the task in an off-record session before ssh starts, and runs it in an unmarked one', async () => {
+    process.env.OMC_OFF_RECORD = '1';
+    process.env.OMC_JEV_LOG_DIR = join(root, 'jev');
+    process.env.CLAUDE_CODE_SESSION_ID = 'sid-off';
+    setOffRecord({ sessionId: 'sid-off', offRecord: true }, process.env);
+    const refused = await remoteTask.handler({ host: 'b', workspace: ws, task: 'x' });
+    expect(refused.isError).toBe(true);
+    expect(refused.content[0].text).toContain('off-record');
+    expect(existsSync(claudeLog)).toBe(false);
+    process.env.CLAUDE_CODE_SESSION_ID = 'sid-on';
+    const allowed = await remoteTask.handler({ host: 'b', workspace: ws, task: 'x' });
+    expect(allowed.isError).toBeFalsy();
+    expect(claudeRuns()).toHaveLength(1);
   });
 
   it('refuses a workspace outside the trusted list before claude starts', async () => {

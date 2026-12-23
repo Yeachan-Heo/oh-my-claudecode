@@ -97,6 +97,31 @@ function runPreToolPayloadRaw(
   }).trim();
 }
 
+describe('standalone keyword-detector answers the off-record command', () => {
+  const templatePath = join(packageRoot, 'templates', 'hooks', 'keyword-detector.mjs');
+
+  it('says with a systemMessage that the switch did not start, for off-record and on-record', () => {
+    expect(runKeywordHook(templatePath, 'omc: off-record').systemMessage).toContain('omc: off-record did not start');
+    expect(runKeywordHook(templatePath, 'omc: on-record').systemMessage).toContain('omc: on-record did not start');
+  });
+
+  it('control: an ordinary prompt gets no systemMessage', () => {
+    expect(runKeywordHook(templatePath, 'plain prompt').systemMessage).toBeUndefined();
+  });
+
+  it('gives the same notice when the hook is skipped with DISABLE_OMC=1', () => {
+    const out = JSON.parse(
+      execFileSync('node', [provisionedTemplatePath(templatePath)], {
+        cwd: hookProject,
+        input: JSON.stringify({ prompt: 'omc: off-record' }),
+        encoding: 'utf-8',
+        env: { ...process.env, DISABLE_OMC: '1' },
+      }),
+    ) as Record<string, unknown>;
+    expect(out.systemMessage).toContain('omc: off-record did not start');
+  });
+});
+
 describe('keyword-detector packaged artifacts', () => {
   it('does not ship stale pipeline keyword handling in installer templates', () => {
     const template = readFileSync(join(packageRoot, 'templates', 'hooks', 'keyword-detector.mjs'), 'utf-8');
