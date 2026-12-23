@@ -131,12 +131,13 @@ describe('stop dispatcher (OMC_STOP_PRIMARY)', () => {
     });
   }, 30_000);
 
-  it('passes a single block through unchanged', () => {
+  it('passes a single block through and names the held one-time source as deferred', () => {
     emitStub('persistent-mode', { decision: 'block', reason: 'P' });
 
     const { output } = runDispatch(dispatcherEnv(true));
 
-    expect(output).toEqual({ decision: 'block', reason: 'P' });
+    // code-simplifier is held behind the block, so the reason names it as deferred.
+    expect(output).toEqual({ decision: 'block', reason: 'P\nDeferred: code-simplifier' });
   }, 30_000);
 
   it('passes a single block with the system messages of the other sources', () => {
@@ -145,7 +146,7 @@ describe('stop dispatcher (OMC_STOP_PRIMARY)', () => {
 
     const { output } = runDispatch(dispatcherEnv(true));
 
-    expect(output).toEqual({ decision: 'block', reason: 'P', systemMessage: 'B' });
+    expect(output).toEqual({ decision: 'block', reason: 'P\nDeferred: code-simplifier', systemMessage: 'B' });
     expect(decisionRows().at(-1)).toMatchObject({ outcome: 'block', winner: 'persistent-mode' });
   }, 30_000);
 
@@ -174,7 +175,10 @@ describe('stop dispatcher (OMC_STOP_PRIMARY)', () => {
 
     const { output } = runDispatch(dispatcherEnv(true));
 
-    expect(output).toEqual({ decision: 'block', reason: JSON.stringify({ child: '1', input: stopInput() }) });
+    expect(output).toEqual({
+      decision: 'block',
+      reason: `${JSON.stringify({ child: '1', input: stopInput() })}\nDeferred: code-simplifier`,
+    });
   }, 30_000);
 
   it('blocks on the real budget-guard exit code 2, with its reason from stderr', () => {

@@ -166,6 +166,8 @@ async function recordDecision(data, results, output) {
     const dir = join(await resolveOmcStateRoot(cwd), 'state', 'sessions', sessionId);
     // The outcome follows the same order as combineStopOutputs: a stop wins over a block.
     const blocking = results.filter((result) => result.status === 'block').map((result) => result.source);
+    // A one-time source held back did not run, but combineStopOutputs names it as deferred in the reason; the log does the same.
+    const held = results.filter((result) => result.status === 'held').map((result) => result.source);
     const row = {
       at: new Date().toISOString(),
       outcome: output.continue === false ? 'stop' : output.decision === 'block' ? 'block' : 'continue',
@@ -173,7 +175,7 @@ async function recordDecision(data, results, output) {
     };
     if (row.outcome === 'block' && blocking.length > 0) {
       row.winner = blocking[0];
-      row.deferred = blocking.slice(1);
+      row.deferred = [...blocking.slice(1), ...held];
     }
     mkdirSync(dir, { recursive: true, mode: 0o700 });
     appendFileSync(join(dir, 'stop-primary.jsonl'), `${JSON.stringify(row)}\n`, { mode: 0o600 });
