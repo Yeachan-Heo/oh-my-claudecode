@@ -1,6 +1,6 @@
 /**
  * `prepare`: pins a PR round on the host. It reads the PR head through gh, checks the execution approval
- * (host and vm need one; container does not), clones the PR head into the round, snapshots the comment ids,
+ * (host, vm and microvm need one; container does not), clones the PR head into the round, snapshots the comment ids,
  * and writes context.json with the executionApproval object. The digest of context.json is returned so the
  * checker and the publisher can compare the host-held copy with the artifacts.
  */
@@ -198,7 +198,7 @@ export function commentIds(repo: string, pr: number): number[] {
     .split('\n').filter(Boolean).map(Number);
 }
 
-/** Resolves the approval for host and vm; container rounds get the isolation approval from `start`. */
+/** Resolves the approval for host, vm and microvm; container rounds get the isolation approval from `start`. */
 function resolveApproval(options: PrepareOptions, head: string, round: number, state: WatchState | undefined, repo: string): Approval {
   const { execution, pr, trustPrHead, approval } = options;
   if (execution === 'container') {

@@ -1,14 +1,14 @@
 # VM rounds
 
-`--execution vm` runs the scenario script in a microVM instead of a container. Approval is needed as for `host`
+`--execution microvm` runs the scenario script in a microVM instead of a container. Approval is needed as for `host`
 (`--trust-pr-head` or `--approval <permalink>`), and `prepare` refuses the round without it.
 
 ## Run config
 
-`omc verify-pr exec <round> --execution vm --context <context.json> --script <scenario.sh> --config <vm.json> [--timeout <seconds>]`
+`omc verify-pr exec <round> --execution microvm --context <context.json> --script <scenario.sh> --config <vm.json> [--timeout <seconds>]`
 
 In a VM `exec` takes no command: the `--script` file is the command, run once in head and once in base. A command
-given with `--execution vm` is refused.
+given with `--execution microvm` is refused.
 
 `vm.json` keys (unknown keys are refused):
 

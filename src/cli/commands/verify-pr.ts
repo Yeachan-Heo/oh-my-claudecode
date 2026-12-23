@@ -110,9 +110,9 @@ export function verifyPrCommand(program: Command): Command {
     .command('prepare <pr>')
     .description('Pin a PR head into a round and write context.json')
     .requiredOption('--repo <owner/repo>', 'repository of the PR (always explicit)')
-    .requiredOption('--execution <mode>', 'container, vm or host')
-    .option('--trust-pr-head', 'accept the PR head as trusted on this host (host and vm only)')
-    .option('--approval <permalink>', 'approval comment permalink (host and vm only)')
+    .requiredOption('--execution <mode>', 'container, vm, microvm or host')
+    .option('--trust-pr-head', 'accept the PR head as trusted on this host (host, vm and microvm only)')
+    .option('--approval <permalink>', 'approval comment permalink (host, vm and microvm only)')
     .requiredOption('--context-out <file>', 'where to write context.json')
     .option('--watch', 'register the round with the watch gate first')
     .action(guarded(async (pr: string, options: { repo: string; execution: string; trustPrHead?: boolean; approval?: string; contextOut: string; watch?: boolean }) => {
@@ -174,7 +174,7 @@ export function verifyPrCommand(program: Command): Command {
 
   group
     .command('stop <dir>')
-    .description('Remove the round container; a vm or host round has none')
+    .description('Remove the round container; a vm, microvm or host round has none')
     .action(guarded((dir: string) => {
       stopRound(dir);
       return 0;

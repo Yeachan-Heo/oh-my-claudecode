@@ -1,7 +1,7 @@
 ---
 name: verify-pr
 description: "Deep verification of one pull request: run the PR code in a container, prove A/B against the base, check the artifacts, and publish the checked verdict only on an explicit request. Manual only; it runs untrusted code."
-argument-hint: "<pr-number> --repo <owner/repo> [--execution container|vm|host] [--trust-pr-head] [--approval <permalink>] [--publish | --no-publish] [--watch]"
+argument-hint: "<pr-number> --repo <owner/repo> [--execution container|vm|microvm|host] [--trust-pr-head] [--approval <permalink>] [--publish | --no-publish] [--watch]"
 disable-model-invocation: true
 ---
 
@@ -14,8 +14,8 @@ merges, or closes anything.
 ## Inputs
 
 - `<pr-number>` and `--repo <owner/repo>`. The repository is always explicit; never infer it.
-- `--execution <container|vm|host>` is required. `container` is the recommended value and runs the PR code in an isolated container.
-  `vm` and `host` run it on this machine and need an approval. `vm` is the operator's declaration that this machine is a disposable virtual machine; OMC does not create or check that VM. Approval: `--trust-pr-head` (a maintainer decision made
+- `--execution <container|vm|microvm|host>` is required. `container` is the recommended value and runs the PR code in an isolated container.
+  `vm` and `host` run it on this machine and need an approval; `microvm` runs the scenario in a microVM that OMC starts (`references/vm.md`) and needs an approval too. `vm` is the operator's declaration that this machine is a disposable virtual machine; OMC does not create or check that VM. Approval: `--trust-pr-head` (a maintainer decision made
   here) or `--approval <permalink>` (an approval comment that carries the round marker, as `references/hard-rules.md`
   describes, and whose author has write access).
 - `--publish` posts the checked report as a PR comment; `--no-publish` (default) keeps it local.
@@ -27,12 +27,12 @@ Every subcommand refuses unless `OMC_ENABLE_VERIFY_PR=1` is set.
 
 1. `omc verify-pr prepare <n> --repo <owner/repo> --execution <mode> [--trust-pr-head | --approval <permalink>] --context-out <context.json> [--watch]`.
    Note the printed `round:` directory and `digest:`. Do not edit the round's `boundary.json` or `context.json`.
-2. Container rounds only: `omc verify-pr start --context <context.json>`. `vm` and `host` rounds have no container: skip this step.
+2. Container rounds only: `omc verify-pr start --context <context.json>`. `vm`, `microvm` and `host` rounds have no container: skip this step.
 3. Run the PR's own checks with `omc verify-pr exec <round> -- <command ...>`, once per command, on the PR head
    and then on the base. In a `vm` or `host` round the command runs on this machine in the round's clone, and its log is
    written the same way. Assertions the harness counts go into `assertions.json`; see `references/artifact-contract.md`.
    The counts are your own record: the checker checks them against each other and against the report, not against the exec logs.
-   VM rounds run one scenario script in both checkouts: `omc verify-pr exec <round> --execution vm --context <context.json>
+   MicroVM rounds run one scenario script in both checkouts: `omc verify-pr exec <round> --execution microvm --context <context.json>
    --script <scenario.sh> --config <vm.json>`; see `references/vm.md`. A VM log is the PR's own output: the scenario runs in
    the guest with the client's rights and can send a result itself, so read the limits in `references/vm.md` before relying on it.
 4. Write `report.md`, `verdict.txt`, `assertions.json`, `boundary.json` (for container rounds the gate writes it), and
@@ -45,7 +45,7 @@ Every subcommand refuses unless `OMC_ENABLE_VERIFY_PR=1` is set.
    With `--no-publish`, stop after the check and report the round directory.
    A round prepared with `--watch` is marked in the watch gate after it: `omc verify-pr watch-gate <n> --repo <owner/repo> --complete <head-sha>`
    once it is posted or finished. If the round is refused or aborted, `--release` gives its head back so the gate resyncs it.
-7. Run `omc verify-pr stop <round>` when the round is finished. It removes the container of a container round; a `vm` or `host`
+7. Run `omc verify-pr stop <round>` when the round is finished. It removes the container of a container round; a `vm`, `microvm` or `host`
    round has none to remove.
 
 ## Verdicts
