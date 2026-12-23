@@ -8,7 +8,7 @@ import {
   getCodexConfigPath,
   getUnifiedMcpRegistryPath,
   getUnifiedMcpRegistryStatePath,
-  readUnifiedMcpRegistryStrict,
+  readUnifiedMcpRegistryRawStrict,
   syncUnifiedMcpRegistryTargets,
   writeUnifiedMcpRegistry,
   type UnifiedMcpRegistry,
@@ -53,6 +53,8 @@ export interface ApplyResult {
   manifestPath: string;
   written: AppliedItem[];
   skipped: AppliedItem[];
+  /** Imported user servers that Codex keeps from its own manual [mcp_servers.<name>] table, so the import did not reach Codex. */
+  codexKept: string[];
   /** The plan's side effects, so a run that writes secrets states it in its own output. */
   sideEffects: string[];
 }
@@ -354,9 +356,9 @@ export function applyMigrationPlan(plan: MigrationPlan, options: ApplyOptions): 
     projectTarget = { path, before, mode: modeOf(path), doc, beforeEntries };
   }
 
-  // The merge read below takes the registry as the readers see it (a legacy location included), for the write. Rollback restores
+  // The merge read below takes the registry file as it is (a legacy location included), so the write changes only the imported entries. Rollback restores
   // the registry file at its main path only, the one apply writes.
-  const registryMerged = userItems.length > 0 ? readUnifiedMcpRegistryStrict() : null;
+  const registryMerged = userItems.length > 0 ? readUnifiedMcpRegistryRawStrict() : null;
   const userBefore = userItems.length > 0 ? captureUserBefore() : null;
 
   const fileBefore = new Map<string, Buffer | null>();
@@ -410,6 +412,8 @@ export function applyMigrationPlan(plan: MigrationPlan, options: ApplyOptions): 
   const started = new Set<string>();
   // Set only once the user-scope targets have been read after the sync; see captureUserAfter.
   let userAfter: UserAfter | undefined;
+  // The imported user servers that Codex keeps from its own manual table; set by the sync below.
+  let codexKept: string[] = [];
   const manifestOf = (fileRecords: FileRecord[] = files): Manifest => ({
     schemaVersion: MANIFEST_SCHEMA_VERSION,
     id,
@@ -448,7 +452,7 @@ export function applyMigrationPlan(plan: MigrationPlan, options: ApplyOptions): 
     }
 
     if (userBefore) {
-      const next: UnifiedMcpRegistry = { ...(registryMerged ?? {}) };
+      const next: Record<string, unknown> = { ...(registryMerged ?? {}) };
       try {
         for (const item of userItems) {
           const name = item.name ?? '';
@@ -458,7 +462,8 @@ export function applyMigrationPlan(plan: MigrationPlan, options: ApplyOptions): 
         // Written before the first target write: a process that dies from here on still has the records for rollback.
         atomicWriteJsonSync(manifestPath, manifestOf());
         writeUnifiedMcpRegistry(next);
-        syncUnifiedMcpRegistryTargets({});
+        const sync = syncUnifiedMcpRegistryTargets({});
+        codexKept = sync.result.codexSkippedNames.filter(name => userItems.some(item => item.name === name));
       } finally {
         // Taken also when the sync threw: rollback compares against what the targets hold now, whatever the sync left.
         userAfter = captureUserAfter();
@@ -512,7 +517,7 @@ export function applyMigrationPlan(plan: MigrationPlan, options: ApplyOptions): 
     .filter(item => !toWrite.includes(item))
     .map(item => toApplied(item, isProtoName(item) ? PROTO_NAME_REASON : item.reason));
 
-  return { id, manifestPath, written, skipped, sideEffects: plan.sideEffects };
+  return { id, manifestPath, written, skipped, codexKept, sideEffects: plan.sideEffects };
 }
 
 function readManifest(manifestPath: string, id: string): Manifest {
