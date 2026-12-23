@@ -48,6 +48,7 @@ import {
   waitDetectCommand
 } from './commands/wait.js';
 import { doctorConflictsCommand } from './commands/doctor-conflicts.js';
+import { connectorsCommand } from './commands/connectors.js';
 import { escalateCommand } from './commands/escalate.js';
 import { acpCommand, reportAcpError } from './commands/acp.js';
 import { ralphCommand } from './commands/ralph.js';
@@ -72,6 +73,9 @@ import { SPARKSHELL_USAGE, sparkshellCommand } from './commands/sparkshell.js';
 import { capabilitiesCheckCommand, capabilitiesLockCommand } from './commands/capabilities.js';
 import { sessionSearchCommand } from './commands/session-search.js';
 import { sessionFrictionReportCommand } from './commands/session-friction-report.js';
+import { memoryDirectivesListCommand, memoryDirectivesRemoveCommand } from './commands/memory-directives.js';
+import { captureTerminalCommand } from './commands/capture-terminal.js';
+import { sessionImportCommand } from './commands/session-import.js';
 import {
   backupCompareCommand,
   backupExportCommand,
@@ -79,14 +83,14 @@ import {
   backupRestoreCommand,
   backupVerifyCommand,
 } from './commands/backup.js';
-import { memoryDirectivesListCommand, memoryDirectivesRemoveCommand } from './commands/memory-directives.js';
-import { captureTerminalCommand } from './commands/capture-terminal.js';
-import { sessionImportCommand } from './commands/session-import.js';
+import { sessionStuckCommand } from './commands/session-stuck.js';
 import { instructionsCommand } from './commands/instructions.js';
 import { qualityGatesListCommand } from './commands/quality-gates.js';
 import { teamCommand } from './commands/team.js';
+import { stackCommand } from './commands/stack.js';
 import { ralphthonCommand } from './commands/ralphthon.js';
 import { ultragoalCommand, ULTRAGOAL_HELP } from './commands/ultragoal.js';
+import { extragoalCommand, EXTRAGOAL_HELP } from './commands/extragoal.js';
 import { plansCommand, plansCommandEnabled } from './commands/plans.js';
 import { planAttestCommand } from './commands/plan-attest.js';
 import { aliasRetirementCommand, ALIAS_RETIREMENT_HELP } from './commands/alias-retirement.js';
@@ -104,21 +108,28 @@ import { getRuntimePackageVersion } from '../lib/version.js';
 import { resolvePluginDirArg } from '../lib/plugin-dir.js';
 import { launchCommand } from './launch.js';
 import { interopCommand } from './interop.js';
-import { registerVoiceCommand } from './commands/voice.js';
 import { askCommand, ASK_USAGE } from './ask.js';
 import { asideCommand } from './aside.js';
+import { adaptCommand, ADAPT_OPS, ADAPT_TARGETS } from './commands/adapt.js';
 import { graphCommand } from './graph.js';
+import { semanticIndexCommand } from './semantic-index.js';
 import { checkpointCommand } from './checkpoint.js';
+import { sandboxCommand } from './sandbox.js';
 import { lookoutCommand } from './lookout.js';
 import { mcpFilterCommand } from './mcp-filter.js';
 import { intakeCommand } from './commands/intake.js';
 import { rtkCheckCommand } from './commands/rtk-check.js';
+import { fleetCommand } from './commands/fleet.js';
 import { goalCommand } from './commands/goal.js';
 import { cronCommand } from './commands/cron.js';
+import { repoRecapCommand } from './commands/repo-recap.js';
 import { factoryCommand } from './commands/factory.js';
+import { webchatCommand } from './commands/webchat.js';
+import { watchCommand } from './commands/watch.js';
 import { sshCommand } from './commands/ssh.js';
 import { egressTunnelCommand } from './commands/egress-tunnel.js';
 import { mcpCommand } from './commands/mcp-registry.js';
+import { remoteCommand } from './commands/remote.js';
 import { guiCommand } from './commands/gui.js';
 import { registerTermCommand } from './commands/term.js';
 import { warnIfWin32 } from './win32-warning.js';
@@ -256,7 +267,6 @@ Requirements:
     await interopCommand();
   });
 
-registerVoiceCommand(program);
 
 /**
  * Ask command - Run provider advisor prompt (claude|gemini)
@@ -270,6 +280,33 @@ program
     await askCommand(args || []);
   });
 
+/**
+ * Aside command - Run the external Aside CLI (explicit opt-in; OMC never installs it)
+ */
+program
+  .command('aside [args...]')
+  .description('Run the external Aside CLI (exec, prompt, account, mcp, repl)')
+  .helpOption(false)
+  .allowUnknownOption()
+  .action(async (args: string[]) => {
+    process.exitCode = await asideCommand(args || []);
+  });
+/**
+ * Adapt command - Read adapter evidence (herdr, openclaw)
+ */
+program
+  .command('adapt <target> <op>')
+  .description(`Read adapter evidence: <target> ${ADAPT_TARGETS.join('|')}, <op> ${ADAPT_OPS.join('|')}`)
+  .option('--json', 'Print JSON')
+  .action(async (target: string, op: string, options: { json?: boolean }) => {
+    process.exitCode = await adaptCommand(target, op, options);
+  });
+
+
+/**
+ * Connectors command - read-only source routing (behind OMC_CONNECTORS=1)
+ */
+program.addCommand(connectorsCommand());
 // Document export: renders a Markdown file with a local pandoc (the doc-delivery skill runs it after the user confirms the text).
 const docsCmd = program
   .command('docs')
@@ -287,17 +324,6 @@ docsCmd
     process.exit(docsExportCommand(file, options));
   });
 
-/**
- * Aside command - Run the external Aside CLI (explicit opt-in; OMC never installs it)
- */
-program
-  .command('aside [args...]')
-  .description('Run the external Aside CLI (exec, prompt, account, mcp, repl)')
-  .helpOption(false)
-  .allowUnknownOption()
-  .action(async (args: string[]) => {
-    process.exitCode = await asideCommand(args || []);
-  });
 /**
  * Sparkshell command - Run one command and print a short model summary of its output (needs OMC_SPARKSHELL=1)
  */
@@ -1319,7 +1345,9 @@ Examples:
   $ omc session search notify-hook --since 7d
   $ omc session search provider-routing --project all --json
   $ omc session friction report --since 24h
-  $ omc session friction report --json`);
+  $ omc session friction report --json
+  $ omc session stuck 4242
+  $ omc session stuck "no output for 10 minutes"`);
 
 sessionCmd
   .command('search <query>')
@@ -1385,6 +1413,14 @@ sessionCmd
       json: options.json,
       workingDirectory: process.cwd(),
     });
+  });
+
+sessionCmd
+  .command('stuck [target]')
+  .description('Diagnose stuck Claude Code sessions (read-only: never signals a process)')
+  .action(async (target: string | undefined) => {
+    const exitCode = await sessionStuckCommand(target);
+    if (exitCode !== 0) process.exit(exitCode);
   });
 
 /**
@@ -1763,11 +1799,14 @@ const planCmd = program
   .description('Plan attestation: record the approved text of a plan file');
 
 planCmd
-  .command('attest <file>')
+  .command('attest [file]')
   .description('Attest the current text of a plan file (a local record, not a human approval)')
   .option('--checkbox-only', 'Accept a change that only ticks checkboxes of the attested version')
-  .action((file: string, options: { checkboxOnly?: boolean }) => {
-    planAttestCommand(file, options);
+  .option('--show', 'Print the attested hash and the status of the plan (default plan when no file)')
+  .option('--clear', 'Remove the attested version of the plan')
+  .option('--target <selector>', 'Plan selector: root (legacy brief) or a plan id; default is the only PRD')
+  .action((file: string | undefined, options: { checkboxOnly?: boolean; show?: boolean; clear?: boolean; target?: string }) => {
+    planAttestCommand({ ...options, file });
   });
 
 // Knowledge Work context mode: dev, knowledge or auto (the keyword hook's note needs OMC_KNOWLEDGE_MODE=1).
@@ -2049,17 +2088,42 @@ program
 
 program
   .command('tasks [words...]')
-  .description('Show the task lists of the agents of a session, or edit the main list: done|drop|start|rm <n|text>, append <text>, export [file], import [file] (opt-in: OMC_TASK_LIST=1)')
+  .description('Show the task lists of the agents of a session, or edit the main list: done|drop|start|rm <n|text>, append <text>, export [file], import [file], events tail|export|prune|serve (opt-in: OMC_TASK_LIST=1; the event journal: OMC_TASK_JOURNAL=1)')
   .option('-s, --session <id>', 'The session (default: CLAUDE_CODE_SESSION_ID, which the host sets in Bash)')
   .option('--agent <key>', 'Show the list of one agent only (main or an agent id); an edit refuses it')
   .option('--json', 'Print the lists as JSON')
+  .option('--since <n>', 'events tail and export: the checkpoint to read after (default 0)')
+  .option('--limit <n>', 'events tail: at most this many records per read (1 to 10000, default 1000)')
+  .option('--follow', 'events tail: keep printing new records every second')
+  .option('--exit-on-stdin-eof', 'events tail with --follow: stop when stdin closes')
+  .option('--port <n>', 'events serve: the loopback port (0 picks a free one, default 0)')
   .action(async (words: string[], options) => {
     const { tasksCommand } = await import('./commands/tasks.js');
     const result = await tasksCommand(words, {
       session: options.session,
       agent: options.agent,
       json: options.json ?? false,
+      since: options.since,
+      limit: options.limit,
+      follow: options.follow ?? false,
+      exitOnStdinEof: options.exitOnStdinEof ?? false,
+      port: options.port,
     });
+    if (result.stdout !== '') console.log(result.stdout);
+    if (result.stderr) console.error(result.stderr);
+    process.exitCode = result.code;
+  });
+
+const computerCmd = program
+  .command('computer')
+  .description('Computer use over the qwen-cua-driver server (opt-in: OMC_COMPUTER=1)');
+
+computerCmd
+  .command('doctor')
+  .description('Check that this host can run computer use (on Linux: that DISPLAY is set)')
+  .action(async () => {
+    const { computerDoctorCommand } = await import('./commands/computer.js');
+    const result = computerDoctorCommand();
     console.log(result.stdout);
     process.exitCode = result.code;
   });
@@ -2080,6 +2144,20 @@ program
   .argument('[args...]', 'team subcommand arguments')
   .action(async (args: string[]) => {
     await teamCommand(args);
+  });
+
+/**
+ * Stack command - read-only classification of a dependent PR-stack layer (OMC_TEAM_STACK_BASE=1)
+ */
+program
+  .command('stack')
+  .description('Inspect a dependent PR-stack layer')
+  .helpOption(false)
+  .allowUnknownOption(true)
+  .allowExcessArguments(true)
+  .argument('[args...]', 'stack subcommand arguments')
+  .action(async (args: string[]) => {
+    await stackCommand(args);
   });
 
 /**
@@ -2163,6 +2241,21 @@ program
   });
 
 /**
+ * Extragoal command - External review gate: a reviewer from another model family judges the branch diff
+ */
+program
+  .command('extragoal')
+  .description('External review gate for a finished branch (see omc extragoal help)')
+  .helpOption(false)
+  .allowUnknownOption(true)
+  .allowExcessArguments(true)
+  .argument('[args...]', 'extragoal subcommand arguments')
+  .addHelpText('after', `\n${EXTRAGOAL_HELP}`)
+  .action(async (args: string[]) => {
+    await extragoalCommand(args);
+  });
+
+/**
  * Alias retirement verifier — Issue #3711
  * Read-only eligibility check + generated closure inventory. Never deletes files.
  */
@@ -2209,14 +2302,20 @@ program
  * Graph command - Execute sealed graph descriptors (graph runtime v2)
  */
 program.addCommand(graphCommand());
+program.addCommand(semanticIndexCommand());
 program.addCommand(checkpointCommand());
+program.addCommand(sandboxCommand());
 program.addCommand(lookoutCommand());
 program.addCommand(mcpFilterCommand());
 program.addCommand(intakeCommand());
 program.addCommand(rtkCheckCommand());
+program.addCommand(fleetCommand());
 program.addCommand(goalCommand());
 if (process.env.OMC_CRON === '1') program.addCommand(cronCommand());
+program.addCommand(repoRecapCommand());
 program.addCommand(factoryCommand());
+program.addCommand(webchatCommand());
+program.addCommand(watchCommand());
 program.addCommand(sshCommand());
 program.addCommand(egressTunnelCommand());
 program.addCommand(mcpCommand());
@@ -2224,6 +2323,7 @@ program.addCommand(guiCommand());
 program.addCommand(instructionsCommand());
 program.addCommand(acpCommand());
 if (plansCommandEnabled()) program.addCommand(plansCommand());
+program.addCommand(remoteCommand());
 
 /**
  * Returns the fully-configured commander program.

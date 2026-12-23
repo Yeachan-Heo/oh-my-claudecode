@@ -14,7 +14,6 @@ import type { ToolDef } from '../mcp/tool-registry.js';
 import { TOOL_CATEGORIES } from '../constants/index.js';
 import { parseDisabledGroups } from '../mcp/disable-tools.js';
 import { getRuntimePackageVersion } from '../lib/version.js';
-import { resolveSessionId } from '../lib/session-id.js';
 import { getOmcRoot, resolveSessionStatePaths } from '../lib/worktree-paths.js';
 import { getCustomTools } from './custom/state.js';
 import { capToolText, frameUntrusted } from './tool-output.js';
@@ -41,17 +40,31 @@ const MAX_BYTES = 6000;
 const PERMISSION_FILE = 'permission-mode.json';
 /** The variables the report lists. */
 const SHOWN_ENV = /^(OMC_|ANTHROPIC_|CLAUDE_)/;
-const SECRET_NAME = /KEY|TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIAL|AUTH|COOKIE|BEARER|HEADER|PRIVATE/i;
+const SECRET_NAME = /KEY|TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIAL|AUTH|COOKIE|BEARER|HEADER|PRIVATE|WEBHOOK|DSN/i;
 const MAX_VALUE_CHARS = 200;
 const META = { tool: 'omc_info', source: 'harness state' };
+
+/** The program of a hook command. Leading NAME=value assignments (quoted values included) and the arguments are not shown. */
+function hookProgram(command: string): string {
+  const rest = command.trim().replace(/^(?:[A-Za-z_][A-Za-z0-9_]*=(?:"[^"]*"|'[^']*'|\S*)(?:\s+|$))+/, '');
+  return basename(rest.split(/\s+/)[0] ?? '');
+}
 
 function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
-function readPermissionMode(): string {
-  const sessionId = resolveSessionId({ context: 'cli' });
-  if (!sessionId) return 'unknown (no session id)';
+/**
+ * The session of this MCP server: CLAUDE_CODE_SESSION_ID, the same source agent_result reads. The server keeps the id it started with,
+ * so after /clear the mode shown belongs to that earlier session; the report names the session. Without the variable the session is
+ * unknown: the hook records its mode under the host's session_id, which the server cannot otherwise see.
+ */
+function serverSessionId(): string | undefined {
+  const value = process.env.CLAUDE_CODE_SESSION_ID?.trim();
+  return value ? value : undefined;
+}
+
+function readPermissionMode(sessionId: string): string {
   try {
     const file = resolveSessionStatePaths('permission', sessionId, undefined, { fileName: PERMISSION_FILE }).sessionScoped;
     const record = JSON.parse(readFileSync(file, 'utf8')) as { permission_mode?: unknown };
@@ -66,7 +79,7 @@ const RENDERERS: Record<Section, () => Promise<string>> = {
   version: async () => `oh-my-claudecode ${getRuntimePackageVersion()}\nhost: ${process.platform} ${process.arch}, node ${process.version}`,
 
   paths: async () => {
-    const sessionId = resolveSessionId({ context: 'cli' });
+    const sessionId = serverSessionId();
     let root: string;
     try {
       root = getOmcRoot();
@@ -76,7 +89,7 @@ const RENDERERS: Record<Section, () => Promise<string>> = {
     return [
       `omc root: ${root}`,
       `state: ${join(root, 'state')}`,
-      `session: ${sessionId ?? 'none (OMC_SESSION_ID is unset)'}`,
+      `session: ${sessionId ?? 'none (CLAUDE_CODE_SESSION_ID is unset)'}`,
     ].join('\n');
   },
 
@@ -86,8 +99,12 @@ const RENDERERS: Record<Section, () => Promise<string>> = {
       .sort(([a], [b]) => a.localeCompare(b))
       .map(([name, value]) => {
         if (SECRET_NAME.test(name)) return `${name}=<set>`;
-        // The password of a URL (scheme://user:password@host) is masked; the rest of the value is shown.
-        const safe = value.replace(/^([a-z][a-z0-9+.-]*:\/\/)[^/@\s]+@/i, '$1<masked>@');
+        // A URL with an @ in it may hold a password with @, ? or # in it, so only its scheme is shown. Any other value
+        // shows its query string (often a key) masked, and the rest as it is.
+        const scheme = /^[a-z][a-z0-9+.-]*:\/\//i.exec(value);
+        const safe = scheme && value.includes('@')
+          ? `${scheme[0]}<masked>`
+          : value.replace(/^([a-z][a-z0-9+.-]*:\/\/[^\s?#]*)\?[^\s#]*/i, '$1?<masked>');
         const shown = safe.length > MAX_VALUE_CHARS ? `${safe.slice(0, MAX_VALUE_CHARS)}...` : safe;
         return `${name}=${shown}`;
       });
@@ -115,7 +132,11 @@ const RENDERERS: Record<Section, () => Promise<string>> = {
     ].join('\n');
   },
 
-  permission: async () => `permission_mode: ${readPermissionMode()}`,
+  permission: async () => {
+    const sessionId = serverSessionId();
+    if (!sessionId) return 'permission_mode: unknown (no session id)';
+    return `permission_mode: ${readPermissionMode(sessionId)} (session ${sessionId}, the one the MCP server started with)`;
+  },
 
   modes: async () => {
     const { stateListActiveTool } = await import('./state-tools.js');
@@ -127,9 +148,9 @@ const RENDERERS: Record<Section, () => Promise<string>> = {
     const { checkEnvFlags, checkHookConflicts } = await import('../cli/commands/doctor-conflicts.js');
     const conflicts = checkHookConflicts();
     const flags = checkEnvFlags();
-    // Only the program name of each hook is shown: its arguments may hold values that are not for the model.
+    // Only the program name of each hook is shown: its arguments and assignments may hold values that are not for the model.
     const lines = conflicts.map((hook) => {
-      const program = basename(hook.command.trim().split(/\s+/)[0]);
+      const program = hookProgram(hook.command);
       return `- ${hook.event}: ${hook.isOmc ? 'OMC' : 'other'} hook (${program})`;
     });
     return [

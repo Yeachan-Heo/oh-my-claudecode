@@ -13,7 +13,7 @@ import { loadAdapterConfig } from '../adapters.js';
 import { debugTool } from '../tool.js';
 import { currentSession, shutdownDebugSessions } from '../session.js';
 import { buildAllTools, buildListToolsResponse } from '../../../mcp/tool-registry.js';
-import { FAKE_ADAPTER } from './fake-dap-adapter.js';
+import { FAKE_ADAPTER } from './fake-dap-tool-adapter.js';
 
 type Result = { content: Array<{ type: 'text'; text: string }>; isError?: boolean };
 
@@ -87,7 +87,7 @@ beforeAll(() => {
   writeFileSync(join(project, 'prog.fakelang'), 'x\n');
   mkdirSync(join(project, 'pkg'), { recursive: true });
   // The user file may define any adapter; the fake is started with the Node that runs the tests. Each variant is the
-  // fake with one flag: see the flags at the top of fake-dap-adapter.ts.
+  // fake with one flag: see the flags at the top of fake-dap-tool-adapter.ts.
   const node = process.execPath;
   writeFileSync(
     join(omcHome, 'dap.json'),
@@ -100,6 +100,7 @@ beforeAll(() => {
         'fake-memory': { command: node, args: [fakePath, '--memory'] },
         'fake-conditional': { command: node, args: [fakePath, '--conditional'] },
         'fake-no-functions': { command: node, args: [fakePath, '--no-function-breakpoints'] },
+        'fake-no-extras': { command: node, args: [fakePath, '--no-extras'] },
         'fake-no-configuration-done': { command: node, args: [fakePath, '--no-configuration-done'] },
         'fake-initialized-after-launch': { command: node, args: [fakePath, '--initialized-after-launch'] },
       },
@@ -140,6 +141,40 @@ describe('debug tool lifecycle', () => {
     const second = await call({ action: 'launch', program: 'prog.py', cwd: project, adapter: 'fake' });
     expect(second.isError).toBe(true);
     expect(text(second)).toContain('still active. Terminate it before launching another.');
+  }, 30_000);
+
+  it('gives a second launch after a failed start the same start error, not already starting', async () => {
+    // The program exists, but the working directory does not: the adapter process cannot be spawned (ENOENT).
+    const launchFromMissingDir = () => call({
+      action: 'launch',
+      program: join(project, 'prog.py'),
+      cwd: join(work, 'no-such-dir'),
+      adapter: 'fake',
+    });
+    const first = await launchFromMissingDir();
+    expect(first.isError).toBe(true);
+    expect(text(first)).toContain('it did not start');
+    const second = await launchFromMissingDir();
+    expect(second.isError).toBe(true);
+    expect(text(second)).toBe(text(first));
+    expect(text(second)).not.toContain('already starting');
+  }, 30_000);
+
+  it('gives a second attach after a failed start the same start error, not already starting', async () => {
+    // The working directory does not exist: the adapter process cannot be spawned (ENOENT), so attach fails before the handshake.
+    const attachFromMissingDir = () => call({
+      action: 'attach',
+      pid: 4242,
+      cwd: join(work, 'no-such-dir'),
+      adapter: 'fake',
+    });
+    const first = await attachFromMissingDir();
+    expect(first.isError).toBe(true);
+    expect(text(first)).toContain('it did not start');
+    const second = await attachFromMissingDir();
+    expect(second.isError).toBe(true);
+    expect(text(second)).toBe(text(first));
+    expect(text(second)).not.toContain('already starting');
   }, 30_000);
 
   it('sends setBreakpoints with the line, stops on continue, and reports the frame and an evaluation', async () => {
@@ -392,10 +427,10 @@ describe('debug tool scopes and variables', () => {
 });
 
 describe('debug tool breakpoint reports and the no-session message', () => {
-  it('says to launch first when no session is active', async () => {
+  it('says to launch or attach first when no session is active', async () => {
     const result = await call({ action: 'threads' });
     expect(result.isError).toBe(true);
-    expect(text(result)).toContain('Launch first.');
+    expect(text(result)).toContain('Launch or attach first.');
   });
 
   it('reports a breakpoint the adapter did not verify, with its message', async () => {
@@ -583,9 +618,12 @@ describe('debug tool run control and breakpoints', () => {
     const set = await call({ action: 'set_instruction_breakpoint', memory_reference: '0x1000' });
     expect(set.isError).toBeFalsy();
     expect(sentCommands('setInstructionBreakpoints').at(-1)).toEqual({ breakpoints: [{ instructionReference: '0x1000' }] });
+    const second = await call({ action: 'set_instruction_breakpoint', memory_reference: '0x2000' });
+    expect(second.isError).toBeFalsy();
+    expect(sentCommands('setInstructionBreakpoints').at(-1)).toEqual({ breakpoints: [{ instructionReference: '0x1000' }, { instructionReference: '0x2000' }] });
     const removed = await call({ action: 'remove_instruction_breakpoint', memory_reference: '0x1000' });
     expect(removed.isError).toBeFalsy();
-    expect(sentCommands('setInstructionBreakpoints').at(-1)).toEqual({ breakpoints: [] });
+    expect(sentCommands('setInstructionBreakpoints').at(-1)).toEqual({ breakpoints: [{ instructionReference: '0x2000' }] });
     await call({ action: 'terminate' });
   }, 30_000);
 
@@ -598,9 +636,43 @@ describe('debug tool run control and breakpoints', () => {
     const set = await call({ action: 'set_data_breakpoint', data_id: 'd1' });
     expect(set.isError).toBeFalsy();
     expect(sentCommands('setDataBreakpoints').at(-1)).toEqual({ breakpoints: [{ dataId: 'd1', accessType: 'write' }] });
+    const second = await call({ action: 'set_data_breakpoint', data_id: 'd2' });
+    expect(second.isError).toBeFalsy();
+    expect(sentCommands('setDataBreakpoints').at(-1)).toEqual({ breakpoints: [{ dataId: 'd1', accessType: 'write' }, { dataId: 'd2', accessType: 'write' }] });
     const removed = await call({ action: 'remove_data_breakpoint', data_id: 'd1' });
     expect(removed.isError).toBeFalsy();
-    expect(sentCommands('setDataBreakpoints').at(-1)).toEqual({ breakpoints: [] });
+    expect(sentCommands('setDataBreakpoints').at(-1)).toEqual({ breakpoints: [{ dataId: 'd2', accessType: 'write' }] });
+    await call({ action: 'terminate' });
+  }, 30_000);
+
+  it('reports an instruction or data breakpoint the adapter did not verify, with its message', async () => {
+    await call({ action: 'launch', program: 'prog.py', cwd: project, adapter: 'fake' });
+    const instruction = await call({ action: 'set_instruction_breakpoint', memory_reference: '0xbad' });
+    expect(instruction.isError).toBeFalsy();
+    expect(text(instruction)).toContain('instruction 0xbad: not verified (no code at address)');
+    const data = await call({ action: 'set_data_breakpoint', data_id: 'd-bad' });
+    expect(data.isError).toBeFalsy();
+    expect(text(data)).toContain('data d-bad: not verified (address is not writable)');
+    await call({ action: 'terminate' });
+  }, 30_000);
+
+  it.each([
+    ['set_instruction_breakpoint', { memory_reference: '0x1000' }, 'supportsInstructionBreakpoints', 'setInstructionBreakpoints'],
+    ['remove_instruction_breakpoint', { memory_reference: '0x1000' }, 'supportsInstructionBreakpoints', 'setInstructionBreakpoints'],
+    ['data_breakpoint_info', { name: 'x' }, 'supportsDataBreakpoints', 'dataBreakpointInfo'],
+    ['set_data_breakpoint', { data_id: 'd1' }, 'supportsDataBreakpoints', 'setDataBreakpoints'],
+    ['remove_data_breakpoint', { data_id: 'd1' }, 'supportsDataBreakpoints', 'setDataBreakpoints'],
+    ['disassemble', { memory_reference: '0x1000', instruction_count: 2 }, 'supportsDisassembleRequest', 'disassemble'],
+    ['write_memory', { memory_reference: '0x1000', data: 'AAEC' }, 'supportsWriteMemoryRequest', 'writeMemory'],
+    ['modules', {}, 'supportsModulesRequest', 'modules'],
+    ['loaded_sources', {}, 'supportsLoadedSourcesRequest', 'loadedSources'],
+  ])('refuses %s when the adapter does not advertise %s, and sends nothing', async (action, args, capability, command) => {
+    await call({ action: 'launch', program: 'prog.py', cwd: project, adapter: 'fake-no-extras' });
+    const before = sentCommands(command).length;
+    const result = await call({ action, ...args });
+    expect(result.isError).toBe(true);
+    expect(text(result)).toContain(capability);
+    expect(sentCommands(command).length).toBe(before);
     await call({ action: 'terminate' });
   }, 30_000);
 
@@ -621,7 +693,7 @@ describe('debug tool run control and breakpoints', () => {
     const result = await call({ action: 'write_memory', memory_reference: '0x1000', data: 'AAEC' });
     expect(result.isError).toBeFalsy();
     expect(sentCommands('writeMemory').at(-1)).toEqual({ memoryReference: '0x1000', data: 'AAEC' });
-    expect(text(result)).toContain('bytes written: 3');
+    expect(text(result)).toContain('bytes written: 2');
     await call({ action: 'terminate' });
   }, 30_000);
 

@@ -9,7 +9,7 @@ import { existsSync, mkdirSync, readFileSync, readdirSync, statSync, writeFileSy
 import http from 'node:http';
 import { join } from 'node:path';
 import { fileURLToPath, URL } from 'node:url';
-import { makeTmp } from './_helpers.mjs';
+import { makeTmp, waitProcessGone } from './_helpers.mjs';
 
 const require = createRequire(import.meta.url);
 const LIB = fileURLToPath(new URL('../../../scripts/provider/lib/', import.meta.url));
@@ -49,12 +49,19 @@ function serverProcesses(dir) {
   return found;
 }
 
-function killServers(dir) {
-  for (const { pid } of serverProcesses(dir)) {
+// SIGKILL is delivered asynchronously: the process can still be listed for a moment after kill() returns. The
+// wait is bounded. Only the wait in afterAll is checked: a server that outlives it is still listed there, so the
+// check in afterAll fails on it. The wait in afterEach is not checked.
+const KILL_WAIT_MS = 5000;
+
+async function killServers(dir) {
+  const found = serverProcesses(dir);
+  for (const { pid } of found) {
     try {
       process.kill(pid, 'SIGKILL');
     } catch { /* gone */ }
   }
+  await Promise.all(found.map(({ pid }) => waitProcessGone(pid, KILL_WAIT_MS)));
 }
 
 describe.skipIf(process.platform === 'win32')('gateway account pool', () => {
@@ -66,11 +73,11 @@ describe.skipIf(process.platform === 'win32')('gateway account pool', () => {
     tmp = makeTmp('provider-accounts-gw-');
   });
   afterEach(async () => {
-    killServers(tmp.dir);
+    await killServers(tmp.dir);
     while (fakes.length) await fakes.pop().close();
   });
-  afterAll(() => {
-    killServers(tmp.dir);
+  afterAll(async () => {
+    await killServers(tmp.dir);
     expect(serverProcesses(tmp.dir)).toEqual([]);
     tmp.cleanup();
   });
@@ -641,5 +648,45 @@ describe.skipIf(process.platform === 'win32')('gateway account pool', () => {
     expect((await call(c, { agent: 'agent-rec' })).status).toBe(200);
     const rows = readFileSync(recording, 'utf8').trim().split('\n').map((line) => JSON.parse(line));
     expect(rows).toEqual([expect.objectContaining({ status: 200, agentId: 'agent-rec' })]);
+  });
+
+  // Reviewer finding: a fallback profile that breaks after start must not replace the running gateway; the restart keeps its pid.
+  it('(27) a fallback profile that breaks after start keeps the running gateway: a restart keeps the pid, exits 0 and warns', async () => {
+    const fake = await makeFake();
+    const backup = await makeFake();
+    const c = withBackup(newCase(fake, 'fallback-breaks', ['alpha', 'beta'], { fallbackProfile: 'backup' }), backup);
+    const file = join(c.dir, 'providers.jsonc');
+    const pid = () => readFileSync(join(c.proxyDir, 'proxy.pid'), 'utf8').trim();
+    expect((await start(c)).code).toBe(0);
+    const running = pid();
+    const doc = JSON.parse(readFileSync(file, 'utf8'));
+    doc.profiles.backup.models.sonnet.wireApi = 'bogus';
+    writeFileSync(file, `${JSON.stringify(doc, null, 2)}\n`, { mode: 0o600 });
+    const restarted = await start(c);
+    expect(restarted.code, restarted.err).toBe(0);
+    expect(restarted.out).toContain('already running');
+    expect(restarted.err).toContain('the fallback profile backup is not used');
+    expect(restarted.err).toContain('other fallback');
+    expect(pid()).toBe(running);
+    expect((await call(c)).status).toBe(200);
+  });
+
+  // Reviewer finding: removing accountPool.fallbackProfile from the profile keeps the running gateway as well.
+  it('(28) removing accountPool.fallbackProfile keeps the running gateway: a restart keeps the pid, exits 0 and warns', async () => {
+    const fake = await makeFake();
+    const backup = await makeFake();
+    const c = withBackup(newCase(fake, 'fallback-removed', ['alpha', 'beta'], { fallbackProfile: 'backup' }), backup);
+    const file = join(c.dir, 'providers.jsonc');
+    const pid = () => readFileSync(join(c.proxyDir, 'proxy.pid'), 'utf8').trim();
+    expect((await start(c)).code).toBe(0);
+    const running = pid();
+    const doc = JSON.parse(readFileSync(file, 'utf8'));
+    delete doc.profiles.acme.accountPool.fallbackProfile;
+    writeFileSync(file, `${JSON.stringify(doc, null, 2)}\n`, { mode: 0o600 });
+    const restarted = await start(c);
+    expect(restarted.code, restarted.err).toBe(0);
+    expect(restarted.out).toContain('already running');
+    expect(restarted.err).toContain('other fallback');
+    expect(pid()).toBe(running);
   });
 });

@@ -4,7 +4,7 @@
  */
 
 import { encodeGif } from './encode.js';
-import { checkSide } from './limits.js';
+import { GIF_MAX_SIDE, checkSide } from './limits.js';
 import { decodePng } from './png.js';
 import { gridFor, splitSheet } from './rgba.js';
 
@@ -14,6 +14,26 @@ const noun = (count: number, word: string): string => `${count} ${word}${count =
 export function spriteSheetInstruction(frameCount: number): string {
   const { cols, rows } = gridFor(frameCount);
   return `Draw a sprite sheet of ${frameCount} animation frames: ${noun(cols, 'column')} and ${noun(rows, 'row')} of equal-sized cells, one frame per cell in reading order, the same subject in every cell with a small change of pose, on one plain background.`;
+}
+
+/**
+ * Refuses, before any request, a sheet of `size` (WxH) whose cells in the grid of frameCount would be over the side limit.
+ * A tall sheet with a one-row grid is the case this catches: its cells keep the full height.
+ */
+export function checkSpriteSheetSize(
+  size: string,
+  frameCount: number,
+  sizeOption: 'aspect_ratio' | 'image_size',
+): void {
+  const [width, height] = size.split('x').map(Number);
+  const { cols, rows } = gridFor(frameCount);
+  const cellWidth = Math.floor(width / cols);
+  const cellHeight = Math.floor(height / rows);
+  if (cellWidth > GIF_MAX_SIDE || cellHeight > GIF_MAX_SIDE) {
+    throw new Error(
+      `A ${size} sheet of ${frameCount} frames in a ${cols} by ${rows} grid has ${cellWidth} by ${cellHeight} cells, over the ${GIF_MAX_SIDE} pixel side limit. Choose a frame_count or an ${sizeOption} whose grid fits.`,
+    );
+  }
 }
 
 /** The GIF made of the cells of a PNG sprite sheet, each cell one frame; the GIF loops forever. */

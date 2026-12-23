@@ -70,7 +70,8 @@ export function buildPalette(frames: Uint8Array[]): Uint8Array {
     box.sort((a, b) => channelOf(a.key, axis) - channelOf(b.key, axis));
     const total = box.reduce((sum, entry) => sum + entry.count, 0);
     let seen = 0;
-    let cut = 1;
+    // Falls back to splitting off the last colour only when the dominant colour sorts last: the loop never reaches it.
+    let cut = box.length - 1;
     for (let i = 0; i < box.length - 1; i++) {
       seen += box[i].count;
       if (seen * 2 >= total) {

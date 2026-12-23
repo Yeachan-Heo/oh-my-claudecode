@@ -59,8 +59,8 @@ function hookEnv(extra: Record<string, string | undefined> = {}): NodeJS.Process
   return env;
 }
 
-function callTool(tool: string, path: string, options: { agentType?: string | null; strict?: string; input?: string } = {}) {
-  const { agentType = null, strict = '1', input } = options;
+function callTool(tool: string, path: string, options: { agentType?: string | null; strict?: string; env?: Record<string, string>; input?: string } = {}) {
+  const { agentType = null, strict = '1', env = {}, input } = options;
   const field = tool === 'NotebookEdit' ? 'notebook_path' : 'file_path';
   const payload: Record<string, unknown> = {
     hook_event_name: 'PreToolUse',
@@ -76,7 +76,7 @@ function callTool(tool: string, path: string, options: { agentType?: string | nu
   }
   return spawnSync(process.execPath, [SCRIPT_PATH], {
     input: JSON.stringify(payload),
-    env: hookEnv({ OMC_ULTRAGOAL_STRICT_GATE: strict === '' ? undefined : strict }),
+    env: hookEnv({ OMC_ULTRAGOAL_STRICT_GATE: strict === '' ? undefined : strict, ...env }),
     encoding: 'utf8',
     timeout: 60000,
     windowsHide: true,
@@ -141,6 +141,14 @@ describe('review records guard (OMC_ULTRAGOAL_STRICT_GATE=1)', () => {
     const EDIT_FILE = 'mcp__plugin_oh-my-claudecode_t__edit_file';
     expect(decisionOf(callTool(EDIT_FILE, '', { strict: '', input: `[${RECORDS}#ABCD]\nPUT 1.=1:\n+x` }))).toBe('allow');
     expect(decisionOf(callTool(EDIT_FILE, '', { strict: '', input: `[notes.txt#ABCD]\nMV "${RECORDS}"` }))).toBe('allow');
+  });
+
+  it('denies writes to the records file when only the boundary review is on', () => {
+    expect(decisionOf(callTool('Write', RECORDS, { strict: '', env: { OMC_ULTRAGOAL_BOUNDARY_REVIEW: '1' } }))).toBe('deny');
+  });
+
+  it('denies writes to the records file when only the reviewer list is set', () => {
+    expect(decisionOf(callTool('Write', RECORDS, { strict: '', env: { OMC_ULTRAGOAL_STRICT_REVIEWERS: 'critic' } }))).toBe('deny');
   });
 
   it('allows writes to the records file when the strict gate is off', () => {

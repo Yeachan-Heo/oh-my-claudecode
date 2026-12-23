@@ -44,12 +44,17 @@ const TOOL_RESULT_SCHEMA = z.object({
 
 /**
  * The daemon cannot be used: it is not running, its socket refuses connections, or the connection broke.
- * Callers fall back to the local LSP tools on this error only.
+ * Callers may fall back to the local LSP tools only when `dispatched` is false; when it is true the call was already sent
+ * to the daemon and may have completed, so retrying it locally could apply a write twice.
  */
 export class LspDaemonUnavailableError extends Error {
-  constructor(message: string) {
+  /** Whether the call had already been sent to the daemon when the connection failed. */
+  readonly dispatched: boolean;
+
+  constructor(message: string, dispatched = false) {
     super(message);
     this.name = 'LspDaemonUnavailableError';
+    this.dispatched = dispatched;
   }
 }
 
@@ -100,6 +105,8 @@ export class LspDaemonConnection {
       socket.destroy();
     });
     socket.on('close', () => this.failAll(new LspDaemonUnavailableError('LSP daemon connection closed')));
+    // An idle connection must not keep an SDK process alive; call() refs it while a call is pending.
+    socket.unref();
   }
 
   get isClosed(): boolean {
@@ -189,9 +196,10 @@ export class LspDaemonConnection {
     const id = randomUUID();
     const timeoutMs = options.timeoutMs ?? LSP_DAEMON_CALL_TIMEOUT_MS;
     return new Promise<LspToolResult>((resolve, reject) => {
+      const { context } = options;
       let payload: string;
       try {
-        const envelope = JSON.stringify({ id, method: 'call', tool, args: resolvePathArguments(args, options.context.cwd), context: options.context });
+        const envelope = JSON.stringify({ id, method: 'call', tool, args: resolvePathArguments(args, context.cwd), context });
         if (envelope.length > LSP_DAEMON_MAX_LINE_LENGTH) {
           reject(new Error(`LSP call ${tool} exceeds ${LSP_DAEMON_MAX_LINE_LENGTH} characters`));
           return;
@@ -205,8 +213,8 @@ export class LspDaemonConnection {
           id,
           method: 'call',
           tool,
-          args: resolvePathArguments(serializedArgs as Record<string, unknown>, options.context.cwd),
-          context: options.context,
+          args: resolvePathArguments(serializedArgs as Record<string, unknown>, context.cwd),
+          context,
         });
         if (payload.length > LSP_DAEMON_MAX_LINE_LENGTH) {
           reject(new Error(`LSP call ${tool} exceeds ${LSP_DAEMON_MAX_LINE_LENGTH} characters`));
@@ -224,6 +232,7 @@ export class LspDaemonConnection {
         clearTimeout(timer);
         options.signal?.removeEventListener('abort', onAbort);
         this.pending.delete(id);
+        this.updateSocketRef();
         if (outcome instanceof Error) {
           reject(outcome);
           return;
@@ -253,10 +262,11 @@ export class LspDaemonConnection {
 
       this.pending.set(id, settle);
       options.signal?.addEventListener('abort', onAbort, { once: true });
+      this.updateSocketRef();
       try {
         this.writeLine(payload);
       } catch (error) {
-        settle(new LspDaemonUnavailableError(`cannot send LSP call: ${toError(error).message}`));
+        settle(new LspDaemonUnavailableError(`cannot send LSP call: ${toError(error).message}`, true));
       }
     });
   }
@@ -300,10 +310,19 @@ export class LspDaemonConnection {
     this.socket.write(payload + '\n');
   }
 
+  private updateSocketRef(): void {
+    if (this.closed) return;
+    if (this.pending.size > 0) this.socket.ref();
+    else this.socket.unref();
+  }
+
   private failAll(error: Error): void {
     this.closed = true;
     const settles = [...this.pending.values()];
     this.pending.clear();
-    for (const settle of settles) settle(error);
+    const dispatchedError = error instanceof LspDaemonUnavailableError
+      ? new LspDaemonUnavailableError(error.message, true)
+      : error;
+    for (const settle of settles) settle(dispatchedError);
   }
 }

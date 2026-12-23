@@ -53,14 +53,21 @@ function retryAfterOf(response) {
   return Number.isFinite(seconds) && seconds >= 0 ? Math.min(seconds * 1000, RETRY_MAX_MS) : null;
 }
 
-// Repeats a read that failed on a transient answer, waiting Retry-After or an exponential delay between the tries.
-async function retrying(attempt) {
+// Repeats a read that failed on a transient answer, waiting Retry-After or an exponential delay between the tries. A wait
+// that would end after the deadline is not started: the failure is thrown at once.
+async function retrying(attempt, deadline = Infinity) {
   for (let tries = 0; ; tries += 1) {
     try {
       return await attempt();
     } catch (error) {
       if (!(error instanceof WireError) || !error.transient || tries >= RETRY_LIMIT) throw error;
-      await sleep(error.retryAfterMs ?? Math.min(RETRY_BASE_MS * 2 ** tries, RETRY_MAX_MS));
+      const wait = error.retryAfterMs ?? Math.min(RETRY_BASE_MS * 2 ** tries, RETRY_MAX_MS);
+      if (Date.now() + wait >= deadline) {
+        // A wait that would end after the deadline is refused: the failure is one the deadline cut short.
+        error.atDeadline = true;
+        throw error;
+      }
+      await sleep(wait);
     }
   }
 }
@@ -76,10 +83,8 @@ const fileOf = (id) => (typeof id === 'string' && id !== '' ? id : null);
 // The engine id <item>#<attempt> is the custom_id unchanged.
 const customIdOf = (engineId) => engineId;
 
-// The limit covers the request until the answer's headers arrive. A JSON answer is bounded as a whole (no controller: the
-// signal is AbortSignal.timeout). A results body passes its own controller, so the timer is cleared here and the caller
-// bounds the body by its idle limit.
-async function request(method, url, apiKey, { body, multipart, controller = null } = {}) {
+// The signal bounds the request with its headers and its body. A read passes its own signal; any other request is bounded by TIMEOUT_MS.
+async function request(method, url, apiKey, { body, multipart, signal = AbortSignal.timeout(TIMEOUT_MS) } = {}) {
   const headers = { authorization: `Bearer ${apiKey}` };
   let payload;
   if (multipart !== undefined) {
@@ -89,19 +94,16 @@ async function request(method, url, apiKey, { body, multipart, controller = null
     payload = JSON.stringify(body);
   }
   let response;
-  const timer = controller === null ? null : setTimeout(() => controller.abort(), TIMEOUT_MS);
   try {
     response = await fetch(url, {
       method,
       headers,
       body: payload,
       redirect: 'error',
-      signal: controller === null ? AbortSignal.timeout(TIMEOUT_MS) : controller.signal,
+      signal,
     });
   } catch (error) {
     throw new WireError(`network error (${error.cause?.code ?? error.name}); the request may or may not have been accepted`, false, null, { transient: true });
-  } finally {
-    clearTimeout(timer);
   }
   if (!response.ok) {
     let detail = '';
@@ -130,9 +132,27 @@ async function json(response) {
   }
 }
 
-// One read of a JSON answer. The request and the body read are repeated together on a transient failure.
-function readJson(url, apiKey) {
-  return retrying(async () => json(await request('GET', url, apiKey)));
+// One read of a JSON answer. The request and the body read share one limit, the time left before the deadline capped at TIMEOUT_MS,
+// and are repeated together on a transient failure within the deadline.
+function readJson(url, apiKey, deadline = Infinity) {
+  return retrying(async () => {
+    const controller = new AbortController();
+    // A read the deadline cuts short is marked atDeadline when its timer fires: the wait reports it as still running, not as a failure.
+    const span = deadline - Date.now();
+    let fired = false;
+    const timer = setTimeout(() => {
+      fired = true;
+      controller.abort();
+    }, Math.max(1, Math.min(TIMEOUT_MS, span)));
+    try {
+      return await json(await request('GET', url, apiKey, { signal: controller.signal }));
+    } catch (error) {
+      if (fired && span < TIMEOUT_MS && error instanceof WireError) error.atDeadline = true;
+      throw error;
+    } finally {
+      clearTimeout(timer);
+    }
+  }, deadline);
 }
 
 // One request line of the input file. The model and the token cap are per request, as the reference requires.
@@ -162,7 +182,7 @@ function normalize(line) {
   const customId = typeof row.custom_id === 'string' ? row.custom_id : null;
   const code = row.response?.status_code;
   if (row.error || code !== 200) {
-    const error = row.error?.message ?? row.error?.code ?? (code === undefined ? 'unknown outcome' : `HTTP ${code}`);
+    const error = row.error?.message ?? row.response?.body?.error?.message ?? row.error?.code ?? (code === undefined ? 'unknown outcome' : `HTTP ${code}`);
     return { customId, status: 'errored', text: '', stopReason: null, toolUse: false, error: mask(String(error)).slice(0, 200) };
   }
   const choice = row.response.body?.choices?.[0] ?? {};
@@ -193,8 +213,17 @@ async function submit({ baseUrl, apiKey, requests }) {
   const form = new FormData();
   form.append('purpose', 'batch');
   form.append('file', new Blob([`${requests.map(lineOf).join('\n')}\n`], { type: 'application/jsonl' }), 'requests.jsonl');
-  const upload = await json(await request('POST', `${baseUrl}/files`, apiKey, { multipart: form }));
-  if (typeof upload?.id !== 'string' || upload.id === '') throw new WireError('the upload answer names no file id', false);
+  let upload;
+  try {
+    upload = await json(await request('POST', `${baseUrl}/files`, apiKey, { multipart: form }));
+  } catch (error) {
+    // No batch exists before the upload is answered: nothing is billed and no batch can be matched, so the refusal is definite.
+    // A lost answer or a 5xx may still have stored the file; a 4xx refusal did not.
+    error.definite = true;
+    error.uploadMayRemain = !(error.httpStatus >= 400 && error.httpStatus < 500);
+    throw error;
+  }
+  if (typeof upload?.id !== 'string' || upload.id === '') throw new WireError('the upload answer names no file id', true);
   const inputRef = upload.id;
   let batch;
   try {
@@ -209,43 +238,57 @@ async function submit({ baseUrl, apiKey, requests }) {
   return { remoteId: batch.id, inputRef };
 }
 
-// processingStatus is "ended" for a terminal batch. resultsUrl names its output file, or its error file when it has no output
-// (the error file lists the requests that failed). A terminal batch with neither file has no results at all: it is reported
-// with endedWithoutResults, and the engine settles its items with batchStatus instead of waiting for a file that will not come.
-async function status({ baseUrl, apiKey, remoteId }) {
-  const batch = await readJson(`${baseUrl}/batches/${encodeURIComponent(remoteId)}`, apiKey);
+// processingStatus is "ended" for a terminal batch. resultsUrl names its output file and errorUrl its error file (the requests that
+// failed); a batch can carry both. A terminal batch with neither has no results at all: it is reported with endedWithoutResults,
+// and the engine settles its items with batchStatus instead of waiting for a file that will not come.
+async function status({ baseUrl, apiKey, remoteId, deadline = Infinity }) {
+  const batch = await readJson(`${baseUrl}/batches/${encodeURIComponent(remoteId)}`, apiKey, deadline);
   const terminal = ENDED.includes(batch.status);
-  const fileId = fileOf(batch.output_file_id) ?? fileOf(batch.error_file_id);
+  const outputId = fileOf(batch.output_file_id);
+  const errorId = fileOf(batch.error_file_id);
   return {
     processingStatus: terminal ? 'ended' : (batch.status ?? null),
     requestCounts: batch.request_counts ?? {},
-    resultsUrl: fileId === null ? null : `${baseUrl}/files/${encodeURIComponent(fileId)}/content`,
-    endedWithoutResults: terminal && fileId === null,
+    resultsUrl: outputId === null ? null : `${baseUrl}/files/${encodeURIComponent(outputId)}/content`,
+    errorUrl: errorId === null ? null : `${baseUrl}/files/${encodeURIComponent(errorId)}/content`,
+    endedWithoutResults: terminal && outputId === null && errorId === null,
     batchStatus: batch.status ?? null,
     createdAt: isoOf(batch.created_at),
   };
 }
 
-// Streams the results file line by line. The results URL must be on the endpoint's origin, so the key never travels elsewhere.
+// Streams one results file line by line. The URL must be on the endpoint's origin, so the key never travels elsewhere.
 // The start of the download is a read (retried); the body is bounded by the idle limit, re-armed on every chunk.
-async function results({ baseUrl, apiKey, resultsUrl, idleMs = RESULTS_IDLE_MS }) {
-  if (!sameOrigin(baseUrl, resultsUrl)) throw new WireError('results_url is not on the endpoint origin', false);
+async function download(url, apiKey, idleMs, deadline = Infinity) {
   let controller = null;
-  const response = await retrying(() => {
+  let idle = null;
+  // The idle timer is capped by the deadline; a cut at the deadline is marked atDeadline.
+  let cutAtDeadline = false;
+  const arm = () => {
+    clearTimeout(idle);
+    const left = deadline - Date.now();
+    const byDeadline = left < idleMs;
+    idle = setTimeout(() => {
+      cutAtDeadline = byDeadline;
+      controller.abort();
+    }, Math.max(1, Math.min(idleMs, left)));
+  };
+  const response = await retrying(async () => {
     controller = new AbortController();
-    return request('GET', resultsUrl, apiKey, { controller });
-  });
+    arm();
+    try {
+      return await request('GET', url, apiKey, { signal: controller.signal });
+    } catch (error) {
+      clearTimeout(idle);
+      if (cutAtDeadline && error instanceof WireError) error.atDeadline = true;
+      throw error;
+    }
+  }, deadline);
   const out = [];
   const decoder = new TextDecoder();
   let pending = '';
-  let idle = null;
-  const arm = () => {
-    clearTimeout(idle);
-    idle = setTimeout(() => controller.abort(), idleMs);
-  };
   try {
     if (response.body) {
-      arm();
       for await (const chunk of response.body) {
         arm();
         pending += decoder.decode(chunk, { stream: true });
@@ -262,9 +305,28 @@ async function results({ baseUrl, apiKey, resultsUrl, idleMs = RESULTS_IDLE_MS }
     if (pending.trim() !== '') out.push(normalize(pending));
   } catch (error) {
     if (error instanceof WireError) throw error;
-    throw new WireError(`results download stopped (${error.name}); collect again`, false);
+    const stopped = new WireError(`results download stopped (${error.name}); collect again`, false);
+    if (cutAtDeadline) stopped.atDeadline = true;
+    throw stopped;
   } finally {
     clearTimeout(idle);
+  }
+  return out;
+}
+
+// The output file and the error file of a batch, read in that order: a batch can carry answers in one and failures in the other.
+async function results({ baseUrl, apiKey, resultsUrl = null, errorUrl = null, deadline = Infinity, idleMs = RESULTS_IDLE_MS }) {
+  let out = [];
+  for (const url of [resultsUrl, errorUrl]) {
+    if (url === null) continue;
+    if (!sameOrigin(baseUrl, url)) throw new WireError('results_url is not on the endpoint origin', false);
+    try {
+      out = out.concat(await download(url, apiKey, idleMs, deadline));
+    } catch (error) {
+      // The paid answers of the output file are kept when the error file is missing (404): its items have no row, and the engine
+      // fails them with 'no result line'. Any other failure of either file still fails the collect.
+      if (url !== errorUrl || error.httpStatus !== 404) throw error;
+    }
   }
   return out;
 }
@@ -272,13 +334,13 @@ async function results({ baseUrl, apiKey, resultsUrl, idleMs = RESULTS_IDLE_MS }
 // Lists batches, newest first, one page of PAGE_LIMIT at a time. Paging stops at the first page that reaches a batch created
 // before notBefore, since every later page is older. Throws when MAX_PAGES do not reach that point, or when a page is empty
 // while more follow: a partial list cannot prove a match, and a complete list is the only proof that no batch exists.
-async function list({ baseUrl, apiKey, notBefore }) {
+async function list({ baseUrl, apiKey, notBefore, deadline = Infinity }) {
   const out = [];
   let after = null;
   for (let page = 0; page < MAX_PAGES; page += 1) {
     const query = new URLSearchParams({ limit: String(PAGE_LIMIT) });
     if (after !== null) query.set('after', after);
-    const body = await readJson(`${baseUrl}/batches?${query}`, apiKey);
+    const body = await readJson(`${baseUrl}/batches?${query}`, apiKey, deadline);
     if (!Array.isArray(body?.data)) throw new WireError('the list answer has no data array', false);
     for (const batch of body.data) {
       out.push({
@@ -298,8 +360,8 @@ async function list({ baseUrl, apiKey, notBefore }) {
 }
 
 // One list call, no billing: verifies the key and the endpoint for `check`.
-async function probe({ baseUrl, apiKey }) {
-  await readJson(`${baseUrl}/batches?limit=1`, apiKey);
+async function probe({ baseUrl, apiKey, deadline = Infinity }) {
+  await readJson(`${baseUrl}/batches?limit=1`, apiKey, deadline);
 }
 
 async function cancel({ baseUrl, apiKey, remoteId }) {
@@ -326,8 +388,9 @@ async function removeFiles({ baseUrl, apiKey, remoteId, inputRef }) {
     } catch (error) {
       if (error.httpStatus !== 404) throw error;
     }
-    for (const id of [batch?.output_file_id, batch?.error_file_id]) {
-      if (typeof id === 'string' && id !== '') ids.push(id);
+    // The batch's own input file too: a record that lost its input file id still reaches it through the batch.
+    for (const id of [batch?.input_file_id, batch?.output_file_id, batch?.error_file_id]) {
+      if (typeof id === 'string' && id !== '' && !ids.includes(id)) ids.push(id);
     }
   }
   for (const id of ids) await deleteFile(baseUrl, apiKey, id);

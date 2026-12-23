@@ -47,6 +47,25 @@ changes. Use `execute` when the user wants one PR.
    receipt freshness, self or non-author mode, executed commands, and
    evidence locations. Report stale, failed, or blocked layers as such.
 
+## Sync a dependent layer
+
+When a layer's parent PR merged or its base moved, run
+`omc stack status --branch <layer> --prompt` (needs `OMC_TEAM_STACK_BASE=1`).
+The command is read-only. It prints the lifecycle state (`upstream-merged-retarget`,
+`upstream-updated-stale`, `upstream-blocked`, `up-to-date`, or `unknown`) and the
+blockers. Only an open layer can be actionable; for a closed or unknown layer, the
+command gives no sync prompt.
+
+The printed prompt covers git status, fetch, rebase and retarget, tests, and a report
+of the new head SHA. It asks the layer to rebase only after a human confirms the
+prompt. Push, force-push, merge, and messaging authority stay with the human; the
+skill's rules above still apply. Hand the prompt to the layer only after a human
+confirms it. A changed head SHA invalidates earlier receipts for that layer.
+
+Limit: when the parent branch is deleted after its PR merged, GitHub retargets the
+layer to the default branch. The command then finds no parent PR and reports
+`unknown`, so that case gets no retarget prompt. Retarget that layer by hand.
+
 ## Record and read a receipt
 
 Use the installed package's `appendVerificationReceipt`,

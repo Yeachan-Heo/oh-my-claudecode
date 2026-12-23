@@ -3,7 +3,7 @@
  * JSON parse and the short, redacted message of an error reply.
  */
 
-import { PROVIDER_BODY_MAX_BYTES, PROVIDER_OVERSIZED_MESSAGE, redactProviderText } from './guard.js';
+import { cutHead, PROVIDER_BODY_MAX_BYTES, PROVIDER_OVERSIZED_MESSAGE, redactProviderText } from './guard.js';
 
 const ERROR_EXCERPT_CHARS = 300;
 
@@ -17,7 +17,12 @@ export function providerErrorMessage(rawText: string, apiKey: string): string {
   } catch {
     message = undefined;
   }
-  return redactProviderText(message ?? 'provider returned an error', apiKey).slice(0, ERROR_EXCERPT_CHARS);
+  return providerExcerpt(message ?? 'provider returned an error', apiKey);
+}
+
+/** One text of a provider reply, masked and cut to a short excerpt. Every error text of a reply goes through it. */
+export function providerExcerpt(text: string, apiKey: string): string {
+  return cutHead(redactProviderText(text, apiKey), ERROR_EXCERPT_CHARS);
 }
 
 /** The body as text. Refused, and the stream cancelled, once it passes PROVIDER_BODY_MAX_BYTES. */
@@ -59,6 +64,8 @@ export async function postRequest(
 ): Promise<string> {
   const response = await fetch(url, {
     method: 'POST',
+    // A redirect is an error: the key, the prompt and the input images are not sent on to the host it names.
+    redirect: 'error',
     headers: typeof body === 'string' ? { ...headers, 'content-type': 'application/json' } : headers,
     body,
     signal,

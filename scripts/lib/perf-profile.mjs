@@ -148,6 +148,11 @@ function frameOf(value) {
   const frame = { name: requireText(raw.name, 'frame.name') };
   if (raw.file != null && raw.file !== '') frame.file = requireText(raw.file, 'frame.file');
   if (raw.line != null) frame.line = requireNumber(raw.line, 'frame.line');
+  if (raw.column != null) frame.column = requireNumber(raw.column, 'frame.column');
+  if (raw.scriptId != null) {
+    if (typeof raw.scriptId !== 'string' && typeof raw.scriptId !== 'number') fail('frame.scriptId');
+    frame.scriptId = String(raw.scriptId);
+  }
   return frame;
 }
 
@@ -248,11 +253,11 @@ export function summarizeProfile(profile, { top = 15 } = {}) {
       return summarize(name, frames, requireText(item.unit, 'unit'), (add) => {
         if (item.type === 'sampled') {
           const samples = requireArray(item.samples, 'samples');
-          const weights = requireArray(item.weights, 'weights');
-          if (samples.length !== weights.length) fail('sample/weight counts differ');
+          const weights = item.weights === undefined ? null : requireArray(item.weights, 'weights');
+          if (weights !== null && samples.length !== weights.length) fail('sample/weight counts differ');
           let total = 0;
           samples.forEach((sample, i) => {
-            const weight = requireNumber(weights[i], 'weight');
+            const weight = weights === null ? 1 : requireNumber(weights[i], 'weight');
             total += weight;
             add(requireArray(sample, 'stack'), weight);
           });
@@ -303,17 +308,35 @@ export function summarizeProfile(profile, { top = 15 } = {}) {
         parents.set(child, parent);
       }
     });
-    const frames = nodes.map((node) => {
+    const frameIds = new Map();
+    const frames = [];
+    const nodeFrames = nodes.map((node) => {
       const call = requireObject(node.callFrame, 'callFrame');
-      return frameOf({
+      const frame = frameOf({
         name: call.functionName || '(anonymous)',
         file: call.url || undefined,
         line: typeof call.lineNumber === 'number' && call.lineNumber >= 0 ? call.lineNumber + 1 : undefined,
+        column: typeof call.columnNumber === 'number' && call.columnNumber >= 0 ? call.columnNumber + 1 : undefined,
+        scriptId: call.scriptId,
       });
+      const key = JSON.stringify([
+        frame.name,
+        frame.file ?? null,
+        frame.line ?? null,
+        frame.column ?? null,
+        frame.scriptId ?? null,
+      ]);
+      let id = frameIds.get(key);
+      if (id === undefined) {
+        id = frames.length;
+        frameIds.set(key, id);
+        frames.push(frame);
+      }
+      return id;
     });
     const samples = profile.samples;
-    const weights = requireArray(profile.timeDeltas, 'timeDeltas');
-    if (samples.length !== weights.length) fail('sample/timeDelta counts differ');
+    const deltas = requireArray(profile.timeDeltas, 'timeDeltas');
+    if (samples.length !== deltas.length) fail('sample/timeDelta counts differ');
     const start = requireNumber(profile.startTime, 'startTime');
     const end = requireNumber(profile.endTime, 'endTime');
     if (end < start) fail('profile end precedes start');
@@ -321,13 +344,29 @@ export function summarizeProfile(profile, { top = 15 } = {}) {
       // Repeated leaves are aggregated first, then each distinct call chain
       // is expanded once instead of once per sample.
       consume(samples.length);
+      // timeDeltas[i] is the gap from the previous timestamp to sample i. Raw timestamps are accumulated first; V8 and
+      // `node --cpu-prof` can emit a negative gap when samples are recorded out of order, so only the projected clock
+      // never moves back (as speedscope reads them).
+      const rawTimes = new Array(samples.length);
+      let raw = start;
+      deltas.forEach((delta, i) => {
+        if (typeof delta !== 'number' || !Number.isFinite(delta)) fail('timeDelta must be finite');
+        raw += delta;
+        rawTimes[i] = raw;
+      });
+      let previous = start;
+      const times = rawTimes.map((time) => {
+        previous = Math.max(previous, time);
+        return previous;
+      });
+      if (previous > end + Math.max(1, (end - start) * 1e-6)) fail('V8 samples exceed declared duration');
+      // As Chrome DevTools does, a sample is charged the time until the next sample; the last one runs to endTime.
       const leaves = new Map();
-      let total = 0;
       samples.forEach((id, i) => {
         const leaf = ids.get(id);
         if (leaf === undefined) fail('unknown V8 sample node');
-        const weight = requireNumber(weights[i], 'timeDelta');
-        total += weight;
+        const next = i + 1 < times.length ? times[i + 1] : end;
+        const weight = Math.max(0, next - times[i]);
         const existing = leaves.get(leaf);
         if (existing) {
           existing.weight += weight;
@@ -347,9 +386,8 @@ export function summarizeProfile(profile, { top = 15 } = {}) {
           stack.push(current);
           current = parents.get(current);
         }
-        add(stack.reverse(), weight, count);
+        add(stack.reverse().map((node) => nodeFrames[node]), weight, count);
       }
-      if (total > end - start + Math.max(1, (end - start) * 1e-6)) fail('V8 samples exceed declared duration');
     })];
   } else {
     fail('unsupported profile: expected Speedscope or V8 CPU JSON');

@@ -31,6 +31,8 @@ export interface ProviderResult {
 export interface ImageProvider {
   /** The base URL used when OMC_IMAGE_BASE_URL is not set. */
   readonly defaultBaseUrl: string;
+  /** Refuses an option value this provider cannot send. Runs before any input is read or any request is made. */
+  checkOptions?(options: ImageOptions): void;
   /** Runs the request. `signal` ends it when the call times out. */
   generate(call: ProviderCall, signal: AbortSignal): Promise<ProviderResult>;
 }

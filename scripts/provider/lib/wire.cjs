@@ -17,6 +17,10 @@ const ERROR_TYPES = Object.freeze({
   413: 'request_too_large', 429: 'rate_limit_error',
 });
 const OVERFLOW = /context_length_exceeded|maximum context length/i;
+const PROMPT_TOO_LONG = 'capability_rejected: prompt_too_long.';
+// Content blocks the translation carries, and the ones it drops on purpose. Any other block becomes a text notice (noticeBlock).
+const TRANSLATED_BLOCKS = new Set(['text', 'image', 'tool_use', 'tool_result']);
+const DROPPED_BLOCKS = new Set(['thinking', 'redacted_thinking']);
 const TOOL_ID_LIMIT = 10000;
 // One server-sent ping frame; the caller sends it after a second without output.
 const PING_FRAME = 'event: ping\ndata: {"type":"ping"}\n\n';
@@ -32,13 +36,17 @@ class WireError extends Error {
 
 const isObject = (value) => value !== null && typeof value === 'object' && !Array.isArray(value);
 const count = (value) => (Number.isFinite(value) ? value : 0);
+const isOverflow = (code, message) => OVERFLOW.test(code) || OVERFLOW.test(message);
+// Claude Code's context-window suffix ("[1m]", "[200k]") is not part of a provider's model id: it is dropped before a
+// comparison and before the provider sees the id.
+const bareModelId = (id) => (typeof id === 'string' ? id.replace(/\[\d+[mk]\]$/i, '') : id);
 
 // The profile model entry whose id is the requested model (opus, sonnet, haiku order); null when no tier matches.
 function tierEntry(models, modelId) {
   if (!isObject(models) || typeof modelId !== 'string') return null;
   for (const tier of TIERS) {
     const entry = models[tier];
-    if (isObject(entry) && entry.id === modelId) return entry;
+    if (isObject(entry) && typeof entry.id === 'string' && bareModelId(entry.id) === bareModelId(modelId)) return entry;
   }
   return null;
 }
@@ -58,25 +66,18 @@ function usesTranslation(models) {
   return isObject(models) && TIERS.some((tier) => isObject(models[tier]) && (models[tier].wireApi ?? 'anthropic') !== 'anthropic');
 }
 
-// Claude Code expects tool ids shaped toolu_...; a provider id is mapped to one and back. The table is
-// bounded: the oldest entries leave first. A tool_result id that is not in the table goes out unchanged.
+// Claude Code expects tool ids shaped toolu_...; each provider call id gets its own toolu_ id and the table maps it back.
+// The table is bounded: the oldest entries leave first. A tool_result id that is not in the table goes out unchanged.
 class ToolIds {
   constructor(limit = TOOL_ID_LIMIT) {
     this.limit = limit;
-    this.clientByProvider = new Map();
     this.providerByClient = new Map();
   }
 
+  // A fresh id on every call: a provider may number its calls from 0 in each answer, so the id cannot derive from the provider id.
   toClient(providerId) {
-    const known = this.clientByProvider.get(providerId);
-    if (known !== undefined) return known;
-    const clientId = `toolu_${createHash('sha256').update(providerId).digest('hex').slice(0, 24)}`;
-    if (this.clientByProvider.size >= this.limit) {
-      const [oldProvider, oldClient] = this.clientByProvider.entries().next().value;
-      this.clientByProvider.delete(oldProvider);
-      this.providerByClient.delete(oldClient);
-    }
-    this.clientByProvider.set(providerId, clientId);
+    if (this.providerByClient.size >= this.limit) this.providerByClient.delete(this.providerByClient.keys().next().value);
+    const clientId = `toolu_${randomBytes(12).toString('hex')}`;
     this.providerByClient.set(clientId, providerId);
     return clientId;
   }
@@ -86,10 +87,22 @@ class ToolIds {
   }
 }
 
-// Anthropic content as a list of blocks (a plain string is one text block).
+// Anthropic content as a list of blocks (a plain string is one text block). A block the translation cannot carry stays
+// in the history of every later turn, so it becomes a text notice in its place: the turn goes on, and the model sees
+// that something was left out.
 function blocksOf(content) {
-  if (typeof content === 'string') return [{ type: 'text', text: content }];
-  return Array.isArray(content) ? content.filter(isObject) : [];
+  const blocks = typeof content === 'string' ? [{ type: 'text', text: content }] : Array.isArray(content) ? content.filter(isObject) : [];
+  return blocks.map((block) => (TRANSLATED_BLOCKS.has(block.type) || DROPPED_BLOCKS.has(block.type) ? block : noticeBlock(block)));
+}
+
+// The text that stands in for a block the translation cannot carry. Brackets and line breaks keep it apart from the text
+// around it, because chat messages join their text parts without a separator.
+function noticeBlock(block) {
+  if (block.type === 'tool_reference') {
+    return { type: 'text', text: `\n[tool reference: ${typeof block.tool_name === 'string' ? block.tool_name : 'unknown'}]\n` };
+  }
+  const type = typeof block.type === 'string' ? block.type : 'unknown';
+  return { type: 'text', text: `\n[content block of type ${type} was not passed on because the model cannot read it]\n` };
 }
 
 function systemText(system) {
@@ -111,7 +124,16 @@ function imageUrl(block) {
   throw new WireError('image source is neither base64 nor url');
 }
 
+// Only custom tools reach the provider. A server tool (web_search, ...) would become a function the provider cannot run.
+// The same check runs with and without the tool shim, so a server tool is refused the same way in both.
+function checkCustomTool(tool) {
+  if (typeof tool.type === 'string' && tool.type !== 'custom') {
+    throw new WireError(`tool "${tool.name}" is a server tool (${tool.type}) and cannot be translated`);
+  }
+}
+
 function toolDefinition(tool) {
+  checkCustomTool(tool);
   const definition = {
     name: tool.name,
     parameters: isObject(tool.input_schema) ? tool.input_schema : { type: 'object', properties: {} },
@@ -142,6 +164,18 @@ function toolInput(text) {
   }
   if (!isObject(value)) throw new WireError('upstream tool call arguments are not an object', 502);
   return value;
+}
+
+// Arguments of a tool call as an object, or null when they are not a complete JSON object (empty text is not complete).
+function completeInput(text) {
+  if (typeof text !== 'string' || text === '') return null;
+  let value;
+  try {
+    value = JSON.parse(text);
+  } catch {
+    return null;
+  }
+  return isObject(value) ? value : null;
 }
 
 function toolUseBlock(providerId, name, argumentsText, ids) {
@@ -190,7 +224,7 @@ function toChatRequest(body, ids) {
   const messages = chatMessages(body.messages ?? [], ids);
   const system = systemText(body.system);
   if (system !== '') messages.unshift({ role: 'system', content: system });
-  const out = { model: body.model, messages, stream: body.stream === true };
+  const out = { model: bareModelId(body.model), messages, stream: body.stream === true };
   if (body.max_tokens !== undefined) out.max_tokens = body.max_tokens;
   for (const key of ['temperature', 'top_p']) if (body[key] !== undefined) out[key] = body[key];
   if (Array.isArray(body.stop_sequences) && body.stop_sequences.length > 0) out.stop = body.stop_sequences;
@@ -232,7 +266,8 @@ function toResponsesRequest(body, ids) {
     }
     if (parts.length > 0) input.push({ role: 'user', content: parts });
   }
-  const out = { model: body.model, input, stream: body.stream === true };
+  // The history of each turn travels in full, so nothing is kept on the provider side.
+  const out = { model: bareModelId(body.model), input, stream: body.stream === true, store: false };
   const instructions = systemText(body.system);
   if (instructions !== '') out.instructions = instructions;
   if (body.max_tokens !== undefined) out.max_output_tokens = body.max_tokens;
@@ -266,10 +301,20 @@ function shimMessages(messages) {
   });
 }
 
+// The tools the model may call: none without a tools list, and none when tool_choice is none.
+function callableTools(body) {
+  if (!Array.isArray(body.tools) || (isObject(body.tool_choice) && body.tool_choice.type === 'none')) return [];
+  return body.tools.filter(isObject);
+}
+
+// True when the request lets the model call a tool; only then is the answer read for calls.
+const offersCalls = (body) => callableTools(body).length > 0;
+
 // The request body for a model that runs the tool shim: no tools, and the tool prompt in the system text.
 function shimRequest(body) {
-  const tools = Array.isArray(body.tools) ? body.tools.filter(isObject) : [];
-  const parts = [systemText(body.system), tools.length > 0 ? textShim.toolShimPrompt(tools) : ''].filter((part) => part !== '');
+  if (Array.isArray(body.tools)) body.tools.filter(isObject).forEach(checkCustomTool);
+  const tools = callableTools(body);
+  const parts = [systemText(body.system), tools.length > 0 ? textShim.toolShimPrompt(tools, body.tool_choice) : ''].filter((part) => part !== '');
   return { ...body, system: parts.join('\n\n'), messages: shimMessages(body.messages ?? []), tools: undefined, tool_choice: undefined };
 }
 
@@ -278,7 +323,8 @@ function shimToolUse(call, ids) {
 }
 
 // The provider request for an Anthropic request body: { path, body } with path relative to the provider base URL.
-// Fields without a provider equivalent (thinking, cache_control, metadata, output_config except effort) are not copied.
+// Fields without a provider equivalent (thinking, cache_control, metadata) are not copied. output_config.effort becomes
+// reasoning.effort on Responses only: the profile has no switch that says a chat-completions provider accepts reasoning_effort.
 // options.toolShim: the model runs the tool shim (see shimRequest).
 function prepareRequest(wireApi, body, ids, { toolShim = false } = {}) {
   const sent = toolShim ? shimRequest(body) : body;
@@ -307,7 +353,10 @@ function chatToAnthropic(json, model, ids) {
   if (!isObject(choice) || !isObject(choice.message)) throw new WireError('upstream answer has no message', 502);
   const content = [];
   if (typeof choice.message.content === 'string' && choice.message.content !== '') content.push({ type: 'text', text: choice.message.content });
+  // An answer cut at the output limit may stop inside a call's arguments; such a call is left out, so the client never runs it.
+  const cut = choice.finish_reason === 'length';
   for (const call of Array.isArray(choice.message.tool_calls) ? choice.message.tool_calls : []) {
+    if (cut && completeInput(call.function?.arguments) === null) continue;
     content.push(toolUseBlock(call.id, call.function?.name, call.function?.arguments, ids));
   }
   const usage = isObject(json.usage) ? json.usage : {};
@@ -321,19 +370,23 @@ function chatToAnthropic(json, model, ids) {
   });
 }
 
+// Arguments cut at the output limit are incomplete, so the answer is max_tokens even when a call was started.
 function responsesStopReason(toolUsed, incompleteReason) {
-  if (toolUsed) return 'tool_use';
-  return incompleteReason === 'max_output_tokens' ? 'max_tokens' : 'end_turn';
+  if (incompleteReason === 'max_output_tokens') return 'max_tokens';
+  return toolUsed ? 'tool_use' : 'end_turn';
 }
 
 function responsesToAnthropic(json, model, ids) {
   const content = [];
+  const cut = json.incomplete_details?.reason === 'max_output_tokens';
   for (const item of Array.isArray(json.output) ? json.output : []) {
     if (item.type === 'message') {
       for (const part of Array.isArray(item.content) ? item.content : []) {
         if (part.type === 'output_text' && typeof part.text === 'string' && part.text !== '') content.push({ type: 'text', text: part.text });
       }
     } else if (item.type === 'function_call') {
+      // A call cut at the output limit is left out, as in chatToAnthropic.
+      if (cut && completeInput(item.arguments) === null) continue;
       content.push(toolUseBlock(item.call_id, item.name, item.arguments, ids));
     }
   }
@@ -346,6 +399,15 @@ function responsesToAnthropic(json, model, ids) {
     inputTokens: count(usage.input_tokens),
     outputTokens: count(usage.output_tokens),
   });
+}
+
+// An answer that reports its own failure (status failed, or an error object) becomes a WireError of the class the provider
+// error has: a context overflow is a 400 with the capability token, anything else a 502 with the provider's message.
+function answerFailure(json) {
+  if (json.status !== 'failed' && !isObject(json.error)) return null;
+  const error = isObject(json.error) ? json.error : { message: 'upstream answer failed' };
+  const failure = classifyUpstreamError(502, JSON.stringify({ error }));
+  return new WireError(failure.error.message, failure.status);
 }
 
 // The calls of a shim answer become tool_use blocks after its text; the stop reason is tool_use when there is a call.
@@ -365,6 +427,8 @@ function shimMessage(message, ids) {
 // options.toolShim: the answer text may hold calls of the tool shim (see tool-shim.cjs).
 function toAnthropicResponse(wireApi, json, model, ids, { toolShim = false } = {}) {
   if (!isObject(json)) throw new WireError('upstream answer is not a JSON object', 502);
+  const failure = answerFailure(json);
+  if (failure) throw failure;
   const message = wireApi === 'responses' ? responsesToAnthropic(json, model, ids) : chatToAnthropic(json, model, ids);
   return toolShim ? shimMessage(message, ids) : message;
 }
@@ -412,13 +476,14 @@ function messageOf(error) {
 // shim: null, or { ids } when the model runs the tool shim. A shim answer is held back as text until it is complete,
 // then sent as its text without the calls and one tool_use block per call (see tool-shim.cjs).
 class AnthropicEvents {
-  constructor(model, shim = null) {
+  constructor(model, redact, shim = null) {
     this.model = model;
+    this.redact = redact;
     this.frames = [];
     this.nextIndex = 0;
-    this.textIndex = null;
-    this.toolIndex = new Map();
-    this.openIndexes = [];
+    this.textBlock = null;
+    this.toolBlocks = new Map();
+    this.queue = [];
     this.inputTokens = 0;
     this.outputTokens = 0;
     this.finished = false;
@@ -447,18 +512,39 @@ class AnthropicEvents {
     return this.take();
   }
 
-  startBlock(block) {
-    const index = this.nextIndex++;
-    this.emit('content_block_start', { index, content_block: block });
-    this.openIndexes.push(index);
-    return index;
+  // Blocks reach the client one at a time. A block opened while another is still open waits in the queue, with its
+  // events, until every block before it has stopped, so the client never sees two open blocks.
+  openBlock(content) {
+    const block = { content, index: null, events: [], closed: false };
+    this.queue.push(block);
+    this.advance();
+    return block;
   }
 
-  stopBlock(index) {
-    const at = this.openIndexes.indexOf(index);
-    if (at === -1) return;
-    this.openIndexes.splice(at, 1);
-    this.emit('content_block_stop', { index });
+  // Sends the events of the block at the front of the queue and moves on once that block has stopped.
+  advance() {
+    while (this.queue.length > 0) {
+      const block = this.queue[0];
+      if (block.index === null) {
+        block.index = this.nextIndex++;
+        this.emit('content_block_start', { index: block.index, content_block: block.content });
+      }
+      for (const [type, data] of block.events) this.emit(type, { index: block.index, ...data });
+      block.events = [];
+      if (!block.closed) return;
+      this.emit('content_block_stop', { index: block.index });
+      this.queue.shift();
+    }
+  }
+
+  blockEvent(block, type, data) {
+    block.events.push([type, data]);
+    this.advance();
+  }
+
+  closeBlock(block) {
+    block.closed = true;
+    this.advance();
   }
 
   text(delta) {
@@ -467,24 +553,24 @@ class AnthropicEvents {
   }
 
   emitText(delta) {
-    if (this.textIndex === null) this.textIndex = this.startBlock({ type: 'text', text: '' });
-    this.emit('content_block_delta', { index: this.textIndex, delta: { type: 'text_delta', text: delta } });
+    if (this.textBlock === null) this.textBlock = this.openBlock({ type: 'text', text: '' });
+    this.blockEvent(this.textBlock, 'content_block_delta', { delta: { type: 'text_delta', text: delta } });
   }
 
   stopText() {
-    if (this.textIndex === null) return;
-    this.stopBlock(this.textIndex);
-    this.textIndex = null;
+    if (this.textBlock === null) return;
+    this.closeBlock(this.textBlock);
+    this.textBlock = null;
   }
 
   hasTool(key) {
-    return this.toolIndex.has(key);
+    return this.toolBlocks.has(key);
   }
 
   tool(key, id, name) {
-    if (this.toolIndex.has(key)) return;
+    if (this.toolBlocks.has(key)) return;
     this.stopText();
-    this.toolIndex.set(key, this.startBlock({ type: 'tool_use', id, name, input: {} }));
+    this.toolBlocks.set(key, this.openBlock({ type: 'tool_use', id, name, input: {} }));
   }
 
   // Sends the held shim answer and returns the stop reason of the answer.
@@ -494,22 +580,23 @@ class AnthropicEvents {
     if (parsed.text !== '') this.emitText(parsed.text);
     for (const call of parsed.calls) {
       this.stopText();
-      const index = this.startBlock({ type: 'tool_use', id: this.shimIds.toClient(`shim-${randomBytes(12).toString('hex')}`), name: call.name, input: {} });
-      this.emit('content_block_delta', { index, delta: { type: 'input_json_delta', partial_json: JSON.stringify(call.input) } });
-      this.stopBlock(index);
+      const block = this.openBlock({ type: 'tool_use', id: this.shimIds.toClient(`shim-${randomBytes(12).toString('hex')}`), name: call.name, input: {} });
+      this.blockEvent(block, 'content_block_delta', { delta: { type: 'input_json_delta', partial_json: JSON.stringify(call.input) } });
+      this.closeBlock(block);
     }
     return parsed.calls.length > 0 ? 'tool_use' : stopReason;
   }
 
   toolArgs(key, partial) {
-    const index = this.toolIndex.get(key);
-    if (index === undefined || typeof partial !== 'string' || partial === '') return;
-    this.emit('content_block_delta', { index, delta: { type: 'input_json_delta', partial_json: partial } });
+    const block = this.toolBlocks.get(key);
+    if (block === undefined || typeof partial !== 'string' || partial === '') return;
+    this.blockEvent(block, 'content_block_delta', { delta: { type: 'input_json_delta', partial_json: partial } });
   }
 
   closeAll() {
-    for (const index of [...this.openIndexes].sort((a, b) => a - b)) this.stopBlock(index);
-    this.textIndex = null;
+    for (const block of this.queue) block.closed = true;
+    this.textBlock = null;
+    this.advance();
   }
 
   finish(stopReason) {
@@ -524,22 +611,37 @@ class AnthropicEvents {
     this.finished = true;
   }
 
-  fail(message) {
+  // A failure the provider reported inside the stream. A context overflow keeps the capability token, as the HTTP answer does.
+  failUpstream(error) {
+    const detail = isObject(error) ? error : {};
+    const failure = classifyUpstreamError(502, JSON.stringify({ error: { code: detail.code, type: detail.type, message: messageOf(error) } }));
+    this.abort(failure.error.message, failure.error.type);
+  }
+
+  // Emits the error event that ends the answer. The frames wait for take(), which push and end return.
+  abort(message, type = 'api_error') {
     if (this.finished) return;
     this.closeAll();
-    this.emit('error', { error: { type: 'api_error', message } });
+    this.emit('error', { error: { type, message: this.redact(message) } });
     this.finished = true;
+  }
+
+  // Ends the answer with an error event. Returns the frames to send; once the answer has ended, nothing new is added.
+  fail(message, type = 'api_error') {
+    this.abort(message, type);
+    return this.take();
   }
 }
 
 // Chat Completions chunks: text deltas, tool_calls with index and argument fragments, finish_reason, a usage
 // chunk (when include_usage was sent) and the [DONE] line.
 class ChatStream extends AnthropicEvents {
-  constructor(model, ids, shim) {
-    super(model, shim);
+  constructor(model, ids, redact, shim) {
+    super(model, redact, shim);
     this.ids = ids;
     this.parser = new SseParser();
     this.stopReason = null;
+    this.lastToolKey = null;
   }
 
   push(text) {
@@ -552,7 +654,7 @@ class ChatStream extends AnthropicEvents {
     for (const data of this.parser.flush()) this.chunk(data);
     if (!this.finished) {
       if (this.stopReason !== null) this.finish(this.stopReason);
-      else this.fail('upstream stream ended before the answer completed');
+      else this.abort('upstream stream ended before the answer completed');
     }
     return this.take();
   }
@@ -567,11 +669,11 @@ class ChatStream extends AnthropicEvents {
     try {
       json = JSON.parse(data);
     } catch {
-      this.fail('upstream stream carried invalid JSON');
+      this.abort('upstream stream carried invalid JSON');
       return;
     }
     if (isObject(json.error)) {
-      this.fail(messageOf(json.error));
+      this.failUpstream(json.error);
       return;
     }
     if (isObject(json.usage)) {
@@ -583,10 +685,16 @@ class ChatStream extends AnthropicEvents {
     const delta = isObject(choice.delta) ? choice.delta : {};
     if (typeof delta.content === 'string' && delta.content !== '') this.text(delta.content);
     for (const call of Array.isArray(delta.tool_calls) ? delta.tool_calls : []) {
-      const key = call.index ?? 0;
+      const hasId = typeof call.id === 'string' && call.id !== '';
+      // The index names the call. Without an index a new id opens a call, and a fragment without id continues the last one.
+      let key;
+      if (Number.isInteger(call.index)) key = call.index;
+      else if (hasId) key = `id:${call.id}`;
+      else key = this.lastToolKey ?? 0;
+      this.lastToolKey = key;
       if (!this.hasTool(key)) {
-        if (typeof call.id !== 'string' || call.id === '') {
-          this.fail('upstream tool call has no id');
+        if (!hasId) {
+          this.abort('upstream tool call has no id');
           return;
         }
         this.tool(key, this.ids.toClient(call.id), typeof call.function?.name === 'string' ? call.function.name : '');
@@ -602,8 +710,8 @@ class ChatStream extends AnthropicEvents {
 
 // Responses stream events, told apart by their type field.
 class ResponsesStream extends AnthropicEvents {
-  constructor(model, ids, shim) {
-    super(model, shim);
+  constructor(model, ids, redact, shim) {
+    super(model, redact, shim);
     this.ids = ids;
     this.parser = new SseParser();
   }
@@ -616,7 +724,7 @@ class ResponsesStream extends AnthropicEvents {
   end(text = '') {
     for (const data of this.parser.push(text)) this.event(data);
     for (const data of this.parser.flush()) this.event(data);
-    if (!this.finished) this.fail('upstream stream ended before the answer completed');
+    if (!this.finished) this.abort('upstream stream ended before the answer completed');
     return this.take();
   }
 
@@ -626,7 +734,7 @@ class ResponsesStream extends AnthropicEvents {
     try {
       json = JSON.parse(data);
     } catch {
-      this.fail('upstream stream carried invalid JSON');
+      this.abort('upstream stream carried invalid JSON');
       return;
     }
     switch (json.type) {
@@ -634,7 +742,7 @@ class ResponsesStream extends AnthropicEvents {
         const item = isObject(json.item) ? json.item : {};
         if (item.type === 'function_call') {
           if (typeof item.call_id !== 'string' || item.call_id === '') {
-            this.fail('upstream tool call has no id');
+            this.abort('upstream tool call has no id');
             return;
           }
           this.tool(json.output_index, this.ids.toClient(item.call_id), typeof item.name === 'string' ? item.name : '');
@@ -653,12 +761,12 @@ class ResponsesStream extends AnthropicEvents {
         const usage = isObject(response.usage) ? response.usage : {};
         this.inputTokens = count(usage.input_tokens);
         this.outputTokens = count(usage.output_tokens);
-        this.finish(responsesStopReason(this.toolIndex.size > 0, response.incomplete_details?.reason));
+        this.finish(responsesStopReason(this.toolBlocks.size > 0, response.incomplete_details?.reason));
         return;
       }
       case 'response.failed':
       case 'error':
-        this.fail(messageOf(json.response?.error ?? json.error ?? json));
+        this.failUpstream(json.response?.error ?? json.error ?? json);
         return;
       default:
         return;
@@ -669,10 +777,10 @@ class ResponsesStream extends AnthropicEvents {
 // Translator for one streamed answer: start() once, push(text) for each provider chunk, end(rest) at the end of the
 // provider stream, fail(message) when the stream breaks. Each call returns the Anthropic event text to send.
 // options.toolShim: the model runs the tool shim, so the answer text is held back and read for calls.
-function createStreamTranslator(wireApi, { model, ids, toolShim = false }) {
+function createStreamTranslator(wireApi, { model, ids, redact, toolShim = false }) {
   const shim = toolShim ? { ids } : null;
-  if (wireApi === 'responses') return new ResponsesStream(model, ids, shim);
-  return new ChatStream(model, ids, shim);
+  if (wireApi === 'responses') return new ResponsesStream(model, ids, redact, shim);
+  return new ChatStream(model, ids, redact, shim);
 }
 
 // --- errors ---------------------------------------------------------------------------------------
@@ -693,8 +801,8 @@ function classifyUpstreamError(status, body) {
     ?? (isObject(json) && typeof json.message === 'string' && json.message !== '' ? json.message : null)
     ?? (text.trim().slice(0, 2000) || `upstream answered ${status}`);
   const code = error ? String(error.code ?? error.type ?? '') : '';
-  if (OVERFLOW.test(code) || OVERFLOW.test(message)) {
-    return { status: 400, error: { type: 'invalid_request_error', message: `capability_rejected: prompt_too_long. ${message}` } };
+  if (isOverflow(code, message)) {
+    return { status: 400, error: { type: 'invalid_request_error', message: `${PROMPT_TOO_LONG} ${message}` } };
   }
   return { status, error: { type: ERROR_TYPES[status] ?? 'api_error', message } };
 }
@@ -706,6 +814,7 @@ module.exports = {
   PING_FRAME,
   wireApiFor,
   toolShimFor,
+  offersCalls,
   usesTranslation,
   prepareRequest,
   toAnthropicResponse,

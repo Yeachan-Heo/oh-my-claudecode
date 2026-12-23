@@ -31,6 +31,8 @@ import { skillsTools } from '../tools/skills-tools.js';
 import { taskListTool } from '../tools/task-list-tools.js';
 import { agentResultTool } from '../tools/agent-result-tools.js';
 import { reportMetricTool } from '../tools/report-metric-tools.js';
+import { semanticSearchTool } from '../tools/semantic-tools.js';
+import { semanticIndexEnabled } from '../features/semantic-index/config.js';
 import { repoMapTool } from '../tools/repo-map-tools.js';
 import { agentYieldTool } from '../tools/agent-yield-tools.js';
 import { isSharedMemoryEnabled } from '../lib/shared-memory.js';
@@ -118,6 +120,10 @@ export function buildAllTools(env: OptInEnv = process.env): ToolDef[] {
     ...(env.OMC_AGENT_YIELD === '1'
       ? [{ ...(agentYieldTool as unknown as ToolDef), category: TOOL_CATEGORIES.AGENT }]
       : []),
+    // Opt-in: the semantic_search tool is registered only when OMC_SEMANTIC_INDEX=1 is set when the server starts.
+    ...(semanticIndexEnabled(env)
+      ? [{ ...(semanticSearchTool as unknown as ToolDef), category: TOOL_CATEGORIES.SEMANTIC }]
+      : []),
     // Opt-in: the extension manager and the tools it has enabled are registered only when OMC_EXT_MANAGER=1 is set when the server starts.
     ...(isExtManagerEnabled(env)
       ? tagCategory([...extManagerTools, ...getExtTools()], TOOL_CATEGORIES.EXT)
@@ -126,7 +132,6 @@ export function buildAllTools(env: OptInEnv = process.env): ToolDef[] {
     ...(env.OMC_SKILL_MCP === '1' ? tagCategory(skillMcpTools, TOOL_CATEGORIES.SKILL_MCP) : []),
     // Opt-in groups (OMC_ENABLE_TOOLS): off unless named.
     ...buildOptInTools(env),
-    // The custom group is standalone-only: omc-tools-server.ts leaves it out of the in-process server.
     ...buildCustomTools(env),
   ];
 }
@@ -134,26 +139,38 @@ export function buildAllTools(env: OptInEnv = process.env): ToolDef[] {
 /** All tools of the standalone server, read from process.env when the module loads. */
 export const allTools: ToolDef[] = buildAllTools();
 
+/** The group selectors: the registry reads them, but they are not switches, so the probe below never sets them. */
+const GROUP_SELECTORS = new Set(['OMC_ENABLE_TOOLS', 'OMC_DISABLE_TOOLS']);
+
 /**
- * Names of the built-in tools: every opt-in group and every tool behind its own switch included, the loaded custom tools
- * left out. A custom tool may not take one of these names. The shared-memory tools are reserved whatever the config says:
- * agents.sharedMemory.enabled leaves them out of the list, not their names out of the reserved set.
+ * Names of the built-in tools: every opt-in group, the switch-gated tools included, the loaded custom tools left out.
+ * A custom tool may not take one of these names.
+ *
+ * The switches are not listed by hand. The registry is built with every OMC_ key it reads set to 1: a pass that reads a
+ * key not set yet sets it and builds again, until a pass reads no new key. So a switch the registry reads is reserved as
+ * soon as it exists.
  */
 export function builtinToolNames(): Set<string> {
-  const env = {
-    OMC_ENABLE_TOOLS: OPT_IN_GROUPS.join(','),
-    OMC_TASK_LIST: '1',
-    OMC_AGENT_RESULT: '1',
-    OMC_ACP: '1',
-    OMC_DESKTOP: '1',
-    OMC_REPO_MAP: '1',
-    OMC_AGENT_YIELD: '1',
-    OMC_EXT_MANAGER: '1',
-    OMC_SKILL_MCP: '1',
-  };
+  const env: Record<string, string> = { OMC_ENABLE_TOOLS: OPT_IN_GROUPS.join(',') };
+  for (;;) {
+    const read = new Set<string>();
+    buildAllTools(
+      new Proxy(env, {
+        get: (target, key) => {
+          if (typeof key === 'string' && key.startsWith('OMC_')) read.add(key);
+          return Reflect.get(target, key);
+        },
+      }),
+    );
+    const unset = [...read].filter((key) => !(key in env) && !GROUP_SELECTORS.has(key));
+    if (unset.length === 0) break;
+    for (const key of unset) env[key] = '1';
+  }
   const custom = new Set(getCustomTools().map((tool) => tool.name));
-  const names = [...buildAllTools(env), ...(sharedMemoryTools as unknown as ToolDef[])].map((tool) => tool.name);
-  return new Set(names.filter((name) => !custom.has(name)));
+  const names = new Set(buildAllTools(env).map((tool) => tool.name).filter((name) => !custom.has(name)));
+  // agents.sharedMemory.enabled=false leaves these tools out of buildAllTools, but their names stay reserved.
+  for (const tool of sharedMemoryTools) names.add(tool.name);
+  return names;
 }
 
 /** Tools currently enabled for standalone ListTools after OMC_DISABLE_TOOLS filtering. */
