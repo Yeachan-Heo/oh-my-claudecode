@@ -368,7 +368,7 @@ describe('extension manager in the standalone server', () => {
       server.send({ id: 3, method: 'tools/call', params: { name: 'ext_enable', arguments: { name: 'echo' } } });
       const enabled = (await server.waitFor((message) => message.id === 3)) as unknown as CallReply;
       expect(enabled.result?.isError).toBeFalsy();
-      expect(replyText(enabled)).toContain('Enabled echo: say');
+      expect(replyText(enabled)).toContain('Enabled echo: ext__echo__say');
 
       await server.waitFor((message) => message.method === 'notifications/tools/list_changed');
       expect((await server.listTools(4)).map((tool) => tool.name)).toContain('ext__echo__say');
