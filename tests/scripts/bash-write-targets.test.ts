@@ -87,6 +87,12 @@ describe('bashWriteTargets: write targets by command kind', () => {
     expect(targetsOf('echo x > src/a.ts', 'C:\\proj')).toEqual(['C:\\proj\\src\\a.ts']);
     expect(targetsOf('echo x > C:/proj/a.ts', CWD)).toEqual(['C:\\proj\\a.ts']);
     expect(targetsOf('cd C:/proj && echo x > a.ts', CWD)).toEqual(['C:\\proj\\a.ts']);
+    expect(targetsOf("echo x > 'C:\\proj\\a.ts'", CWD)).toEqual(['C:\\proj\\a.ts']);
+  });
+
+  it('an unzip member lands under a drive-letter working directory, as under a POSIX one', () => {
+    expect(targetsOf('unzip a.zip api.pb.go', 'C:\\proj')).toEqual(['C:\\proj', 'C:\\proj\\api.pb.go']);
+    expect(targetsOf('unzip a.zip api.pb.go', CWD)).toEqual(['/ws', '/ws/api.pb.go']);
   });
 
   it('a text nested deeper than the limit is unread', () => {

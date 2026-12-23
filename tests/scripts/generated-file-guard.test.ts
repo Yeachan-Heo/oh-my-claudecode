@@ -199,10 +199,19 @@ describe('generated-file guard through the production hook entry', () => {
     const write = runHook({ tool_name: 'Bash', tool_input: { command: 'echo x > api.pb.go' } }, ON);
     expect(write.denied, `redirect: ${write.detail}`).toBe(true);
     expect(write.reason).toContain('api.pb.go');
+    expect(write.reason).toContain('-destination=FILE');
     const read = runHook({ tool_name: 'Bash', tool_input: { command: 'cat api.pb.go' } }, ON);
     expect(read.denied, `cat: ${read.reason}`).toBe(false);
     const clean = runHook({ tool_name: 'Bash', tool_input: { command: 'echo x > fresh.ts' } }, ON);
     expect(clean.denied, `a file that is not generated: ${clean.reason}`).toBe(false);
+  });
+
+  it('allows a Bash removal of a generated file, so that a stale file can be cleared before the generator runs', () => {
+    for (const command of ['rm -f api.pb.go', 'rm -f *.pb.go', 'rm -f a.ts && protoc --go_out=. api.proto']) {
+      const run = runHook({ tool_name: 'Bash', tool_input: { command } }, ON);
+      expect(run.status, `${command}: ${run.detail}`).toBe(0);
+      expect(run.denied, `${command} removes a generated file, reason: ${run.reason}`).toBe(false);
+    }
   });
 
   it('denies a Monitor command that writes a generated file', () => {

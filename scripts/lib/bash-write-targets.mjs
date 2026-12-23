@@ -528,7 +528,8 @@ function extraCommand(name, args) {
     }
     if (!dirs.length && typeof scanCwd === 'string') dirs.push(scanCwd); // without -d the members go to the directory of the session
     for (const value of dirs) { const f = hit(changedIn(value)); if (f) return f; }
-    return takeEach(name, archiveTargets(dirs.map((d) => (d.startsWith('/') || typeof scanCwd !== 'string' ? d : posix.join(scanCwd, d))).filter((d) => d.startsWith('/')).map((d) => posix.normalize(d)), shorts.includes('j') ? [] : members)); // -j drops the directories of the members
+    const absoluteDirs = dirs.map((d) => (isAbsolutePath(d) ? absoluteDir(d) : typeof scanCwd !== 'string' ? d : joinDir(scanCwd, d)));
+    return takeEach(name, archiveTargets(absoluteDirs, shorts.includes('j') ? [] : members)); // -j drops the directories of the members
   }
   if (name === 'awk' || name === 'gawk') { // -i inplace, --include=inplace: the gawk extension that rewrites the files
     const { operands, values } = parseGetopt(args, 'fvFeEilW', (n) => ['--file', '--assign', '--field-separator', '--source', '--exec', '--load'].includes(n) || longIs(n, '--include', 5));
@@ -893,9 +894,9 @@ function unreadLabel(parsed) {
 // The paths of the archive members of one command, each joined with the extraction directories. The /dev judge keeps the members that
 // reach /dev (archiveMemberInDev); the lexical judge names every member path.
 function archiveTargets(dirs, members) {
-  if (!activeJudge.lexicalMembers) return [archiveMemberInDev(dirs, members)];
-  const absolute = dirs.filter((d) => d.startsWith('/'));
-  return members.flatMap((m) => (m.startsWith('/') ? [changedIn(m)] : absolute.map((d) => changedIn(posix.join(d, m)))));
+  if (!activeJudge.lexicalMembers) return [archiveMemberInDev(dirs.filter((d) => d.startsWith('/')), members)];
+  const absolute = dirs.filter((d) => isAbsolutePath(d));
+  return members.flatMap((m) => (m.startsWith('/') ? [changedIn(m)] : absolute.map((d) => changedIn(joinDir(d, m)))));
 }
 
 // The first path of a list that the walk keeps as a finding of this command (take on each, in order), or null.

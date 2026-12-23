@@ -384,7 +384,7 @@ export function tddFieldsOfWrite(toolName, data, cwd, rules = DEFAULT_TDD_RULES)
 }
 
 /** The `what` of a bashWriteTargets target that removes a path: rm, unlink, rmdir, find -delete, or find or xargs given one of them. */
-const REMOVAL_TARGET = /^(?:rm|unlink|rmdir|find -delete|(?:find -exec|xargs) (?:rm|unlink|rmdir))$/;
+export const REMOVAL_TARGET = /^(?:rm|unlink|rmdir|find -delete|(?:find -exec|xargs) (?:rm|unlink|rmdir))$/;
 
 /**
  * The state fields that a Bash command sets as a test edit: `lastTestEditAt` when one of its write targets is a test file, as a Write of
