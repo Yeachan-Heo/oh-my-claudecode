@@ -7,9 +7,9 @@
 // the model wrote it. A 1Password item is read the same way, but its policy is checked first and every decision is audited
 // (secret-audit.mjs).
 
-import { lstatSync, readlinkSync, realpathSync } from 'node:fs';
+import { readlinkSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { basename, dirname, join, resolve, sep } from 'node:path';
+import { dirname, isAbsolute, join, parse, resolve, sep } from 'node:path';
 import { recordAudit } from './secret-audit.mjs';
 import { grantActive, issueNonce, loadEntries, secretsDir } from './secret-store.mjs';
 import { patchTargetsOf, patchWriterRoot } from './patch-targets.mjs';
@@ -331,47 +331,47 @@ function commandWordForms(command) {
   ];
 }
 
-// The links a path may pass through before the walk in realPathOf gives up: a loop cannot be written through, so the path stands.
+// The links one walk may follow. A loop cannot be written through: past this many, the walk keeps the link's own name.
 const MAX_SYMLINK_HOPS = 40;
+// The separators of a path: a backslash separates only on Windows.
+const PATH_SEPARATORS = sep === '\\' ? /[\\/]+/ : /\/+/;
 
-// An absolute path of a tool argument: `~` expanded, relative paths taken from the session directory, symbolic links followed. A
-// path that does not exist yet is resolved at its deepest existing part, so a write to it through a link lands where it lands.
+// The absolute readings of a tool argument: `~` expanded, a relative path taken from `base` (the session directory or the writer's root).
+// The first reading removes the `..` from the text before any link is followed, as the tools that normalize a path read it. The second
+// is the kernel's walk, where a `..` climbs from the real directory reached so far. With to-store a link to the store folder,
+// to-store/../secrets/store.json is the store in the second reading only. A path is refused when either reading lands in the store.
 function canonical(path, base) {
-  const expanded = path === '~' || path.startsWith('~/') ? resolve(homedir(), path.slice(2)) : path;
-  return realPathOf(resolve(base, expanded), 0);
+  const expanded = path === '~' || path.startsWith('~/') ? `${homedir()}${path.slice(1)}` : path;
+  const whole = isAbsolute(expanded) ? expanded : `${base}${sep}${expanded}`;
+  return [walkPath(resolve(base, expanded)), walkPath(whole)];
 }
 
-// The longest existing prefix of an absolute path with its symbolic links resolved, plus the missing rest. A dangling link is followed
-// to its target: a write through it creates the target. The same walk as realPathOf in browser-profiles.mjs, which this hook does not
-// import (that module brings in the browser code, and is not one of the standalone hook libraries).
-function realPathOf(path, hops) {
-  let existing = path;
-  const rest = [];
-  while (!entryExists(existing)) {
-    const parent = dirname(existing);
-    if (parent === existing) break;
-    rest.unshift(basename(existing));
-    existing = parent;
-  }
-  try {
-    return join(realpathSync(existing), ...rest);
-  } catch {
-    const link = readLinkOrNull(existing);
-    if (link !== null && hops < MAX_SYMLINK_HOPS) {
-      const parent = realPathOf(dirname(existing), hops + 1);
-      return realPathOf(resolve(parent, link, ...rest), hops + 1);
+// A path walked the way the kernel walks it, part by part: a `..` climbs from the directory reached so far, a symbolic link is followed
+// to its target and walked the same way, and a dangling link is followed too, so a write through it creates the target. A part that does
+// not exist yet is kept, so a write to it lands where it lands.
+function walkPath(path) {
+  const { root } = parse(path);
+  const pending = path.slice(root.length).split(PATH_SEPARATORS);
+  let current = root;
+  let hops = 0;
+  while (pending.length > 0) {
+    const part = pending.shift();
+    if (part === '' || part === '.') continue;
+    if (part === '..') {
+      current = dirname(current);
+      continue;
     }
-    return join(existing, ...rest);
+    const link = hops < MAX_SYMLINK_HOPS ? readLinkOrNull(join(current, part)) : null;
+    if (link === null) {
+      current = join(current, part);
+      continue;
+    }
+    hops += 1;
+    const linkRoot = parse(link).root;
+    if (linkRoot !== '') current = linkRoot;
+    pending.unshift(...link.slice(linkRoot.length).split(PATH_SEPARATORS));
   }
-}
-
-function entryExists(path) {
-  try {
-    lstatSync(path);
-    return true;
-  } catch {
-    return false;
-  }
+  return current;
 }
 
 function readLinkOrNull(path) {
@@ -384,6 +384,12 @@ function readLinkOrNull(path) {
 
 function within(child, parent) {
   return child === parent || child.startsWith(parent.endsWith(sep) ? parent : `${parent}${sep}`);
+}
+
+// True when a reading of a tool path and a reading of the store overlap: the path is the store or lies in it or, with `holds`, the path
+// is a folder that holds the store.
+function touchesStore(readings, roots, holds) {
+  return readings.some((reading) => roots.some((root) => within(reading, root) || (holds && within(root, reading))));
 }
 
 // A shell command with one separator: PowerShell and Windows paths write a backslash where POSIX shells write a slash.
@@ -402,32 +408,28 @@ export function secretStoreDenial(toolName, toolInput, { dir = secretsDir(), cwd
     const storeDir = separators(resolve(dir));
     return STORE_NAMED_IN_SHELL.test(command) || command.toLowerCase().includes(storeDir.toLowerCase()) ? STORE_DENIED : null;
   }
-  const root = canonical(dir, cwd);
+  const roots = canonical(dir, cwd);
   if (STORE_TOOLS.has(toolName)) {
     const file = input.file_path ?? input.notebook_path ?? input.path;
-    return typeof file === 'string' && within(canonical(file, cwd), root) ? STORE_DENIED : null;
+    return typeof file === 'string' && touchesStore(canonical(file, cwd), roots, false) ? STORE_DENIED : null;
   }
   if (SEARCH_TOOLS.has(toolName)) {
-    const scope = canonical(typeof input.path === 'string' ? input.path : cwd, cwd);
-    return within(root, scope) || within(scope, root) ? STORE_DENIED : null;
+    return touchesStore(canonical(typeof input.path === 'string' ? input.path : cwd, cwd), roots, true) ? STORE_DENIED : null;
   }
-  return mcpStoreDenial(toolName, input, root, cwd);
+  return mcpStoreDenial(toolName, input, roots, cwd);
 }
 
 // The store as the MCP tools reach it, from the paths each names. Relative paths resolve from the session directory and from the
 // writer's root (patchWriterRoot), the two places a tool may resolve them, so a path that lands in the store from either is refused.
-function mcpStoreDenial(toolName, input, root, cwd) {
+function mcpStoreDenial(toolName, input, roots, cwd) {
   if (!PATCH_TOOLS.test(toolName) && !FILE_TOOLS.test(toolName) && !FOLDER_TOOLS.test(toolName)) return null;
   const bases = [cwd, patchWriterRoot(cwd)];
   if (PATCH_TOOLS.test(toolName)) {
-    return patchTargetsOf(input).some((target) => bases.some((base) => within(canonical(target, base), root))) ? STORE_DENIED : null;
+    return patchTargetsOf(input).some((target) => bases.some((base) => touchesStore(canonical(target, base), roots, false))) ? STORE_DENIED : null;
   }
   if (FILE_TOOLS.test(toolName)) {
-    return typeof input.path === 'string' && bases.some((base) => within(canonical(input.path, base), root)) ? STORE_DENIED : null;
+    return typeof input.path === 'string' && bases.some((base) => touchesStore(canonical(input.path, base), roots, false)) ? STORE_DENIED : null;
   }
   const folder = input.dir ?? input.path;
-  return typeof folder === 'string' && bases.some((base) => {
-    const scope = canonical(folder, base);
-    return within(root, scope) || within(scope, root);
-  }) ? STORE_DENIED : null;
+  return typeof folder === 'string' && bases.some((base) => touchesStore(canonical(folder, base), roots, true)) ? STORE_DENIED : null;
 }

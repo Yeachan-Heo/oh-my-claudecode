@@ -89,6 +89,20 @@ describe('the store is out of reach of the MCP file, patch and folder tools', ()
     expect(denial('Write', { file_path: 'fresh.txt' })).toBeNull();
   });
 
+  it.skipIf(process.platform === 'win32')('refuses a path whose .. climbs out of a link, read as the text and as the kernel walks it', () => {
+    symlinkSync(dir, join(project, 'to-store'));
+    mkdirSync(join(home, 'elsewhere'));
+    symlinkSync(join(home, 'elsewhere'), join(project, 'up'));
+    // The kernel climbs from the store folder: to-store/.. is the omc folder, so to-store/../secrets is the store, existing file or new.
+    expect(denial('Read', { file_path: 'to-store/../secrets/store.json' })).not.toBeNull();
+    expect(denial('Write', { file_path: 'to-store/../secrets/new.json' })).not.toBeNull();
+    expect(denial('text_read', { path: 'to-store/../secrets/store.json' })).not.toBeNull();
+    // Read as text, up/../.. is home, so up/../../omc/secrets is the store; the kernel climbs from the link's target and lands elsewhere.
+    expect(denial('Read', { file_path: 'up/../../omc/secrets/store.json' })).not.toBeNull();
+    expect(denial('Write', { file_path: 'up/../../omc/secrets/new.json' })).not.toBeNull();
+    expect(denial('Read', { file_path: 'src/../docs/x.md' })).toBeNull();
+  });
+
   it.each(['apply_patch', 'mcp__t__apply_patch', 'mcp__plugin_oh-my-claudecode_t__apply_patch'])('refuses %s when one of its files is the store file', (tool) => {
     const patch = (...lines: string[]) => ({ input: ['*** Begin Patch', ...lines, '*** End Patch'].join('\n') });
     expect(denial(tool, patch('*** Update File: ../omc/secrets/store.json', '@@', '-x', '+y'))).not.toBeNull();
