@@ -1069,6 +1069,9 @@ Examples:
       process.exit(1);
     }
     console.log(chalk.green(`\u2713 Update telemetry ${action === 'on' ? 'enabled' : 'disabled'}`));
+    if (action === 'on' && process.env.OMC_DISABLE_TELEMETRY === '1') {
+      console.log('  OMC_DISABLE_TELEMETRY=1 keeps it off in this environment.');
+    }
   });
 
 /**

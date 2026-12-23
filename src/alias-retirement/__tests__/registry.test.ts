@@ -156,7 +156,9 @@ describe('alias-retirement registry', () => {
     // Raised 152 -> 154 canonical when agent-reproduce-align and
     // agent-reproduce-feature shipped as real skill directories; this is an addition,
     // not an alias retirement.
-    // Raised 154 -> 158 canonical when computer-use, repo-recap,
+    // Raised 154 -> 155 canonical when migrate-config shipped as a real skill
+    // directory; an addition, not an alias retirement.
+    // Raised 155 -> 159 canonical when computer-use, repo-recap,
     // semantic-grep-install and stuck shipped as real skill directories; additions,
     // not alias retirements.
     const all = createBuiltinSkills();

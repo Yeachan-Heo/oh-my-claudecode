@@ -59,7 +59,7 @@ export function getUnifiedMcpRegistryPath(): string {
   return process.env.OMC_MCP_REGISTRY_PATH?.trim() || getGlobalOmcConfigPath('mcp-registry.json');
 }
 
-function getUnifiedMcpRegistryStatePath(): string {
+export function getUnifiedMcpRegistryStatePath(): string {
   return getGlobalOmcStatePath('mcp-registry-state.json');
 }
 
@@ -1277,9 +1277,13 @@ export function parseCodexMcpRegistryEntries(content: string): ParsedCodexMcpReg
     }
 
     if (line.startsWith('[[')) {
-      // An array of tables under a server is not modelled either.
-      const arrayName = /^\[\[mcp_servers\.([A-Za-z0-9_-]+)[.\]\s]/.exec(line)?.[1];
-      if (arrayName) unsupportedNames.add(arrayName);
+      // An array of tables under a server is not modelled either. The server name is bare or quoted: [[mcp_servers.x.tools]], [[mcp_servers."x".tools]].
+      const arrayMatch = /^\[\[mcp_servers\.(?:"([^"]+)"|([A-Za-z0-9_-]+))[.\]\s]/.exec(line);
+      const arrayName = arrayMatch?.[1] ?? arrayMatch?.[2];
+      if (arrayName && CODEX_MCP_SERVER_NAME_PATTERN.test(arrayName)) {
+        unsupportedNames.add(arrayName);
+        dropField(arrayName, stripTomlTrailingComment(line));
+      }
       flushCurrent();
       continue;
     }
@@ -1295,8 +1299,9 @@ export function parseCodexMcpRegistryEntries(content: string): ParsedCodexMcpReg
 
     const key = parseTomlKey(rawKey);
     if (!key) {
-      // A dotted key (env.EXTRA = "1") is not modelled: the server it sits in is never in sync.
+      // A dotted key (env.EXTRA = "1") is not modelled: the server it sits in is never in sync, and the key is reported.
       unsupportedNames.add(currentName);
+      dropField(currentName, currentSection === 'server' ? rawKey.trim() : `${currentSection}.${rawKey.trim()}`);
       continue;
     }
     let value = rawValueParts.join('=').trim();
@@ -1474,25 +1479,26 @@ export function readUnifiedMcpRegistry(): UnifiedMcpRegistry {
 }
 
 /**
- * readUnifiedMcpRegistry for a caller that writes the registry back: a registry file that exists but is not valid JSON
- * throws, so the file is never replaced by the servers of one import.
+ * readUnifiedMcpRegistry for a caller that reads the registry before a write: a registry file that exists but is not valid JSON
+ * throws. The error names the file and does not quote it, because the file can hold secrets.
  */
 export function readUnifiedMcpRegistryStrict(): UnifiedMcpRegistry {
+  return normalizeRegistry(readUnifiedMcpRegistryRawStrict());
+}
+
+/**
+ * The registry as the file holds it, every key kept, for a write that changes only the entries it adds. Without a registry file,
+ * the Claude MCP servers the first sync would bootstrap from.
+ */
+export function readUnifiedMcpRegistryRawStrict(): Record<string, unknown> {
   for (const registryPath of getUnifiedMcpRegistryPathCandidates()) {
-    if (existsSync(registryPath)) {
-      const parsed: unknown = JSON.parse(readFileSync(registryPath, 'utf-8'));
-      // Valid JSON that is not an object (`[]`, `null`) is as much a bad registry file as invalid JSON.
-      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-        throw new Error(`Expected a JSON object in ${registryPath}`);
-      }
-      return normalizeRegistry(parsed);
-    }
+    if (existsSync(registryPath)) return readRawRegistryFileStrict(registryPath);
   }
   return extractClaudeMcpRegistry(readJsonObject(getClaudeMcpConfigPath()));
 }
 
 /** Writes the unified registry file atomically; `syncUnifiedMcpRegistryTargets` applies it to the hosts. */
-export function writeUnifiedMcpRegistry(registry: UnifiedMcpRegistry): void {
+export function writeUnifiedMcpRegistry(registry: Record<string, unknown>): void {
   const registryPath = getUnifiedMcpRegistryPath();
   ensureParentDir(registryPath);
   atomicWriteJsonSync(registryPath, registry);
@@ -1628,7 +1634,7 @@ function isReadableClaudeConfig(path: string): boolean {
 }
 
 // The same first-existing lookup that loadOrBootstrapRegistry uses, so sync and inspect read the same file.
-function findExistingUnifiedMcpRegistryPath(): string | undefined {
+export function findExistingUnifiedMcpRegistryPath(): string | undefined {
   return getUnifiedMcpRegistryPathCandidates().find(candidate => existsSync(candidate));
 }
 
