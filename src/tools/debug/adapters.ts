@@ -79,6 +79,18 @@ function dlvAttachArguments(target: AttachTarget): Record<string, unknown> {
   return target.pid !== undefined ? { processId: target.pid } : genericAttachArguments(target);
 }
 
+/** lldb-dap does not read a host/port pair; a remote target is the connect:// command of LLDB. */
+function lldbAttachArguments(target: AttachTarget): Record<string, unknown> {
+  if (target.pid !== undefined) return { pid: target.pid };
+  return { attachCommands: [`process connect ${lldbRemoteUrl(target.host ?? '127.0.0.1', target.port)}`] };
+}
+
+/** An IPv6 literal needs brackets inside a URL; LLDB would read the extra colons as part of the address. */
+function lldbRemoteUrl(host: string, port: number | undefined): string {
+  const bracketed = host.includes(':') && !host.startsWith('[') ? `[${host}]` : host;
+  return `connect://${bracketed}:${port}`;
+}
+
 /** Built-in adapters. The user file may change or replace them; the project file cannot. */
 const BUILTIN_ADAPTERS: Record<string, AdapterSpec> = {
   gdb: {
@@ -104,7 +116,7 @@ const BUILTIN_ADAPTERS: Record<string, AdapterSpec> = {
     attachDefaults: {},
     acceptsDirectoryProgram: false,
     skipAttachRequest: false,
-    attachArguments: genericAttachArguments,
+    attachArguments: lldbAttachArguments,
     installHint: 'Install LLDB and put lldb-dap on PATH.',
   },
   codelldb: {
@@ -122,7 +134,11 @@ const BUILTIN_ADAPTERS: Record<string, AdapterSpec> = {
   },
   debugpy: {
     command: 'python3',
-    args: ['-m', 'debugpy.adapter'],
+    // A -c bootstrap, not -m: it drops the cwd that Python prepends while keeping user-site packages, which -I/-s would drop.
+    args: [
+      '-c',
+      'import sys; sys.path[:] = [p for p in sys.path if p not in ("", ".")]; import runpy; runpy.run_module("debugpy.adapter", run_name="__main__", alter_sys=True)',
+    ],
     connectMode: 'stdio',
     fileTypes: ['.py'],
     rootMarkers: ['pyproject.toml', 'setup.py', 'requirements.txt', 'Pipfile'],
@@ -145,19 +161,6 @@ const BUILTIN_ADAPTERS: Record<string, AdapterSpec> = {
     skipAttachRequest: false,
     attachArguments: dlvAttachArguments,
     installHint: 'Install Delve: go install github.com/go-delve/delve/cmd/dlv@latest.',
-  },
-  rdbg: {
-    command: 'rdbg',
-    args: ['--open', '--command', '--'],
-    connectMode: 'stdio',
-    fileTypes: ['.rb', '.rake', '.gemspec'],
-    rootMarkers: ['Gemfile', 'Rakefile', '.ruby-version'],
-    launchDefaults: { type: 'rdbg' },
-    attachDefaults: { type: 'rdbg' },
-    acceptsDirectoryProgram: false,
-    skipAttachRequest: false,
-    attachArguments: genericAttachArguments,
-    installHint: 'Install the debug gem: gem install debug.',
   },
 };
 
@@ -224,19 +227,30 @@ export function findExecutable(command: string, cwd: string): string | null {
   if (isAbsolute(command) || command.includes('/') || command.includes('\\')) {
     return firstExecutable(executableNames(resolve(cwd, command)));
   }
-  for (const dir of (process.env.PATH ?? '').split(delimiter)) {
-    if (!dir) continue;
-    const found = firstExecutable(executableNames(join(dir, command)));
+  const path = process.env.PATH === undefined ? defaultExecutablePath() : process.env.PATH;
+  for (const dir of path.split(delimiter)) {
+    // A relative PATH entry belongs to the adapter's cwd, not to the host process's working directory. On POSIX an
+    // empty entry means the cwd too ('::/usr/bin'); on Windows an empty entry is not a search directory.
+    const searchDir = dir === '' ? (process.platform === 'win32' ? null : resolve(cwd)) : isAbsolute(dir) ? dir : resolve(cwd, dir);
+    if (!searchDir) continue;
+    const found = firstExecutable(executableNames(join(searchDir, command)));
     if (found) return found;
   }
   return null;
 }
 
-/** On Windows a command is a file with one of the PATHEXT extensions (gdb is gdb.exe), so each is tried after the name. */
+/** What execvp searches when PATH is absent: glibc's _CS_PATH on Linux and macOS. */
+function defaultExecutablePath(): string {
+  return process.platform === 'win32' ? process.env.Path ?? '' : '/usr/local/bin:/usr/bin:/bin';
+}
+
+/** On Windows a command is a file with one of the PATHEXT extensions (gdb is gdb.exe). The PATHEXT launchers come
+ * before the extensionless name: npm installs a POSIX shim beside the .cmd launcher, and the shim cannot start on Windows. */
 function executableNames(path: string): string[] {
   if (process.platform !== 'win32') return [path];
   const extensions = (process.env.PATHEXT ?? '.COM;.EXE;.BAT;.CMD').split(';').filter(Boolean);
-  return [path, ...extensions.map((extension) => path + extension)];
+  if (extensions.includes(extname(path).toLowerCase())) return [path];
+  return [...extensions.map((extension) => path + extension), path];
 }
 
 function firstExecutable(candidates: string[]): string | null {

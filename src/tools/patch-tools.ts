@@ -5,6 +5,7 @@
  */
 
 import { z } from 'zod';
+import { createHash } from 'crypto';
 import { realpathSync } from 'fs';
 import { join, relative } from 'path';
 import { getOmcRoot, validateWorkingDirectory } from '../lib/worktree-paths.js';
@@ -30,10 +31,15 @@ Context must match the file; trailing spaces and typographic punctuation are ign
 const UNDO_DESCRIPTION =
   'Restore the files of an apply_patch result: changed files get their bytes from before the patch, added files are removed. Pass the id that apply_patch returned. Use it for patch changes, which /rewind does not track.';
 
-/** Paths of the patch are relative to the project root, and the undo records live under the omc state directory. */
+/**
+ * Paths of the patch are relative to the project root, and the undo records live under the omc state directory. Records
+ * of each canonical project root have their own directory, so repositories that share an `.omc` workspace never see or
+ * undo each other's patches.
+ */
 function patchLocation(): { root: string; undoDir: string } {
   const root = realpathSync(validateWorkingDirectory());
-  return { root, undoDir: join(getOmcRoot(root), 'state', 'patch-undo') };
+  const project = createHash('sha256').update(root).digest('hex');
+  return { root, undoDir: join(getOmcRoot(root), 'state', 'patch-undo', project) };
 }
 
 function formatApplied(applied: AppliedPatch, root: string): string {

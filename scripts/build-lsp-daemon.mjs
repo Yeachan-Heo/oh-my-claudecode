@@ -15,6 +15,13 @@ const outfile = process.argv[2] ?? 'bridge/lsp-daemon.cjs';
 await mkdir(dirname(outfile), { recursive: true });
 
 const banner = `
+if (process.platform === 'win32') {
+  for (const key of Object.keys(process.env)) {
+    if (key.toUpperCase() === 'NODEFAULTCURRENTDIRECTORYINEXEPATH') delete process.env[key];
+  }
+  process.env.NoDefaultCurrentDirectoryInExePath = '1';
+}
+
 const importMetaUrl = require("url").pathToFileURL(__filename);
 
 // Resolve global npm modules for native package imports

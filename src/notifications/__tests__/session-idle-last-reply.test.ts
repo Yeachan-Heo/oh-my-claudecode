@@ -99,6 +99,12 @@ describe("session-idle carries the last assistant reply", () => {
     expect(message).not.toContain("Last reply");
   });
 
+  // Before the fix the 1500th unit was the high half of an emoji, so the sent reply ended in a lone surrogate.
+  it("does not leave a lone surrogate when the cut falls inside an emoji", async () => {
+    await notify("session-idle", { sessionId: "s", lastAssistantMessage: "x".repeat(1499) + "😀y" });
+    expect(mockDispatch.mock.calls[0][2].lastAssistantMessage).toBe("x".repeat(1499));
+  });
+
   it("cuts the reply to 1500 characters", async () => {
     const message = await idleMessage({ lastAssistantMessage: "x".repeat(5000) });
     expect(message).toContain("x".repeat(1500));
@@ -141,5 +147,11 @@ describe("session-idle carries the last assistant reply", () => {
     const message = await idleMessage({ lastAssistantMessage: "klucz sk-ant-api03-abcdefghijklmnop koniec" });
     expect(message).toContain("klucz sk-ant-api****");
     expect(message).not.toContain("abcdefghijklmnop");
+  });
+
+  it("masks a short Bearer value in the reply", async () => {
+    const message = await idleMessage({ lastAssistantMessage: "header Bearer abc123xyz koniec" });
+    expect(message).toContain("header Bearer **** koniec");
+    expect(message).not.toContain("abc123xyz");
   });
 });

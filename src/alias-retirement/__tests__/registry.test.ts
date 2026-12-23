@@ -64,7 +64,19 @@ describe('alias-retirement registry', () => {
     }
   });
 
+<<<<<<< 6df73afe723298c034601bd04a8a5426521bb4f4
+  it('built-in loader exposes 158 entries (156 canonical + 2 aliases) after the 5.0.0 retirement', () => {
+||||||| merged common ancestors
+<<<<<<<<< Temporary merge branch 1
+  it('built-in loader exposes 124 entries (122 canonical + 2 aliases) after the 5.0.0 retirement', () => {
+||||||||| 60fd103643
+  it('built-in loader exposes 117 entries (115 canonical + 2 aliases) after the 5.0.0 retirement', () => {
+=========
+  it('built-in loader exposes 121 entries (119 canonical + 2 aliases) after the 5.0.0 retirement', () => {
+>>>>>>>>> Temporary merge branch 2
+=======
   it('built-in loader exposes 131 entries (129 canonical + 2 aliases) after the 5.0.0 retirement', () => {
+>>>>>>> 82f282ac84d546816748fb918fd4024c89df9199
     // This is the baseline that retirement must not silently change without an eligibility receipt.
     // Raised 37 -> 40 canonical when execute/review/research shipped as real
     // skill directories; this is an addition, not an alias retirement.
@@ -118,16 +130,95 @@ describe('alias-retirement registry', () => {
     // directories; additions, not alias retirements.
     // Raised 111 -> 115 canonical when compress-file, design-lineage, issues and
     // guard shipped as real skill directories; additions, not alias retirements.
+<<<<<<< 6df73afe723298c034601bd04a8a5426521bb4f4
+    // Raised 115 -> 116 canonical when extragoal (external review gate) shipped
+    // as a real skill directory; addition, not alias retirement.
+    // Raised 116 -> 117 canonical when plan-attest shipped as a real skill
+    // directory; an addition, not an alias retirement.
+    // Raised 117 -> 118 canonical when webchat shipped as a real skill
+    // directory; an addition, not an alias retirement.
+    // Raised 118 -> 119 canonical when curate-skills shipped as a real skill
+    // directory; an addition, not an alias retirement.
+    // Raised 119 -> 120 canonical when connectors shipped as a real skill
+    // directory; an addition, not an alias retirement.
+    // Raised 120 -> 123 canonical when aside, ui-design-qa and import-session
+    // shipped as real skill directories; additions, not alias retirements.
+    // Raised 123 -> 125 canonical when debate and hook-author shipped as real skill
+||||||| merged common ancestors
+<<<<<<<<< Temporary merge branch 1
+    // Raised 115 -> 122 canonical when blocked-page-recovery, browser, curate-skills, eval-integrity, integration-branch, moonshot, perf-diagnosis shipped as real skill
+=======
     // Raised 129 -> 122 canonical when blocked-page-recovery, browser, curate-skills, eval-integrity, integration-branch, moonshot, perf-diagnosis shipped as real skill
+>>>>>>> 82f282ac84d546816748fb918fd4024c89df9199
     // directories; additions, not alias retirements.
+<<<<<<< 6df73afe723298c034601bd04a8a5426521bb4f4
+    // Raised 125 -> 126 canonical when healthcheck shipped as a real skill
+    // directory; addition, not alias retirement.
+    // Raised 126 -> 127 canonical when session-audit shipped as a real skill
+    // directory; an addition, not an alias retirement.
+    // Raised 127 -> 131 canonical when blocked-page-recovery, browser,
+    // integration-branch and perf-diagnosis shipped as real skill directories;
+    // additions, not alias retirements.
+    // Raised 131 -> 134 canonical when refine, api-design and string-review
+    // shipped as real skill directories; additions, not alias retirements.
+    // Raised 134 -> 146 canonical when the eleven retired-name stubs and
+    // adversarial-qa shipped as real skill directories; this is an addition,
+    // not an alias retirement.
+    // Raised 146 -> 149 canonical when tech-debt-audit, find-simplifications and
+    // repo-hygiene shipped as real skill directories; this is an addition, not an
+    // alias retirement.
+    // Raised 149 -> 150 canonical when test-audit shipped as a real skill
+    // directory; this is an addition, not an alias retirement.
+    // Raised 150 -> 151 canonical when refactor shipped as a real skill directory;
+    // this is an addition, not an alias retirement.
+    // Raised 151 -> 152 canonical when prompt-craft shipped as a real skill directory;
+    // this is an addition, not an alias retirement.
+    // Raised 152 -> 154 canonical when agent-reproduce-align and
+    // agent-reproduce-feature shipped as real skill directories; this is an addition,
+    // not an alias retirement.
+    // Raised 154 -> 156 canonical when eval-integrity and moonshot shipped as real
+    // skill directories; additions, not alias retirements.
+||||||| merged common ancestors
+||||||||| 60fd103643
+=========
+    // Raised 115 -> 119 canonical when aside, import-session, session-audit,
+    // ui-design-qa shipped as real skill directories; additions, not alias
+    // retirements.
+>>>>>>>>> Temporary merge branch 2
+=======
     // Raised 115 -> 129 canonical when api-debug, aside, attach-debugger,
     // import-session, session-audit, ui-design-qa, visual-qa shipped as real
     // skill directories; additions, not alias retirements.
+>>>>>>> 82f282ac84d546816748fb918fd4024c89df9199
     const all = createBuiltinSkills();
+<<<<<<< 6df73afe723298c034601bd04a8a5426521bb4f4
+    expect(all).toHaveLength(158);
+||||||| merged common ancestors
+<<<<<<<<< Temporary merge branch 1
+    expect(all).toHaveLength(124);
+||||||||| 60fd103643
+    expect(all).toHaveLength(117);
+=========
+    expect(all).toHaveLength(121);
+>>>>>>>>> Temporary merge branch 2
+=======
     expect(all).toHaveLength(131);
+>>>>>>> 82f282ac84d546816748fb918fd4024c89df9199
     const canonical = all.filter((s) => !s.aliasOf);
     const aliases = all.filter((s) => !!s.aliasOf);
+<<<<<<< 6df73afe723298c034601bd04a8a5426521bb4f4
+    expect(canonical).toHaveLength(156);
+||||||| merged common ancestors
+<<<<<<<<< Temporary merge branch 1
+    expect(canonical).toHaveLength(122);
+||||||||| 60fd103643
+    expect(canonical).toHaveLength(115);
+=========
+    expect(canonical).toHaveLength(119);
+>>>>>>>>> Temporary merge branch 2
+=======
     expect(canonical).toHaveLength(129);
+>>>>>>> 82f282ac84d546816748fb918fd4024c89df9199
     expect(aliases).toHaveLength(2);
     expect(aliases.map((s) => s.name).sort()).toEqual(['cancel-ralph', 'psm'].sort());
   });

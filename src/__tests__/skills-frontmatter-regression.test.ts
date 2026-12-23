@@ -115,8 +115,10 @@ describe('shipped skill frontmatter', () => {
     // disable-model-invocation cannot be called through the Skill tool, so a
     // detector target must stay model-invoked.
     // The ralplan follow-up phase set and the phase normaliser name phases, not skills (`handoff` is one of them), so they are left out.
+    // The banter filter lists typed keyword texts (`ultrawork` is one), not skill targets, so it is left out too.
     const detector = readFileSync(KEYWORD_DETECTOR, 'utf-8')
       .replace(/const RALPLAN_FOLLOWUP_TERMINAL_PHASES = new Set\(\[[\s\S]*?\]\);/, '')
+      .replace(/\[[^\]]*\]\.includes\(normalizedKeyword\)/, '')
       .split('\n')
       .filter((line) => !/\bphase\b/i.test(line))
       .join('\n');
@@ -126,6 +128,7 @@ describe('shipped skill frontmatter', () => {
       expect(quotedTarget.test(detector), `${skillName} is a keyword-detector target`).toBe(false);
     }
   });
+
   it('keeps aside manual-only, so its entry stays out of the always-on listing', () => {
     expect(parseShippedSkillFrontmatter('aside')['disable-model-invocation']).toBe(true);
   });

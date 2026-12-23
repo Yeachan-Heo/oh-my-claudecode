@@ -1,6 +1,7 @@
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'fs';
+import { execFileSync } from 'child_process';
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
-import { join } from 'path';
+import { dirname, join } from 'path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { resolveOmcPath } from '../../lib/worktree-paths.js';
 import { sessionImportCommand } from '../commands/session-import.js';
@@ -45,6 +46,23 @@ describe('omc session import command', () => {
 
     expect(code).toBe(2);
     expect(errors.join('\n')).toContain('Usage: omc session import');
+  });
+
+  it('queues an import from a subdirectory into the imports directory of the repository root, where the session start looks', async () => {
+    delete process.env.OMC_STATE_DIR;
+    const repo = join(root, 'repo');
+    mkdirSync(join(repo, 'src'), { recursive: true });
+    execFileSync('git', ['init', '-q'], { cwd: repo });
+    const source = join(repo, 'src', 'rollout.jsonl');
+    writeFileSync(source, `${ROLLOUT}\n`);
+
+    const code = await sessionImportCommand(source, { cwd: join(repo, 'src'), nextSession: true });
+
+    expect(code).toBe(0);
+    const documentLine = logs.find((line) => line.startsWith('Document: '));
+    const importsDir = dirname(documentLine!.slice('Document: '.length));
+    expect(importsDir).toBe(join(realpathSync(repo), '.omc', 'imports'));
+    expect(existsSync(join(importsDir, 'pending.json'))).toBe(true);
   });
 
   it('imports a file into the OMC imports directory under OMC_STATE_DIR and prints the document path', async () => {
@@ -112,6 +130,24 @@ describe('omc session import command', () => {
     const marker = JSON.parse(readFileSync(join(importsDir, 'pending.json'), 'utf8')) as { document: string };
     expect(marker.document).toMatch(/^cli-import-[0-9a-f]{8}\.md$/);
     expect(existsSync(join(importsDir, marker.document))).toBe(true);
+  });
+
+  it.skipIf(process.platform === 'win32')('with --next-session, replaces a pending.json symlink instead of writing through it', async () => {
+    const source = join(root, 'rollout.jsonl');
+    writeFileSync(source, `${ROLLOUT}\n`);
+    const importsDir = resolveOmcPath('imports', root);
+    mkdirSync(importsDir, { recursive: true });
+    const victim = join(root, 'victim.txt');
+    writeFileSync(victim, 'keep me');
+    symlinkSync(victim, join(importsDir, 'pending.json'));
+
+    const code = await sessionImportCommand(source, { cwd: root, nextSession: true });
+
+    expect(code).toBe(0);
+    expect(readFileSync(victim, 'utf8')).toBe('keep me');
+    expect(lstatSync(join(importsDir, 'pending.json')).isSymbolicLink()).toBe(false);
+    const marker = JSON.parse(readFileSync(join(importsDir, 'pending.json'), 'utf8')) as { document: string };
+    expect(marker.document).toMatch(/^cli-import-[0-9a-f]{8}\.md$/);
   });
 
   it('exits 2 when a file and --discover are both given', async () => {

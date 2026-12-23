@@ -35,16 +35,32 @@ export const TOOL_CATEGORIES = {
   IMAGE: 'image',
   PATH: 'path',
   GEOIP: 'geoip',
+  MEMORY_DIRECTIVES: 'memory-directives',
   REPORT_METRIC: 'report-metric',
+  PATCH: 'patch',
+  ENCODING: 'encoding',
   DESKTOP: 'desktop',
   AGENT: 'agent',
   ACP: 'acp',
   BINARY: 'binary',
+<<<<<<< 6df73afe723298c034601bd04a8a5426521bb4f4
+  SANDBOX: 'sandbox',
+  EFFECT: 'effect',
+||||||| merged common ancestors
+<<<<<<<<< Temporary merge branch 1
+  PATCH: 'patch',
+  ENCODING: 'encoding',
+||||||||| 60fd103643
+=========
+  MEMORY_DIRECTIVES: 'memory-directives',
+>>>>>>>>> Temporary merge branch 2
+=======
   EDIT: 'edit',
   DEBUG: 'debug',
   PATCH: 'patch',
   ENCODING: 'encoding',
   MEMORY_DIRECTIVES: 'memory-directives',
+>>>>>>> 82f282ac84d546816748fb918fd4024c89df9199
   ARTIFACT: 'artifact',
 } as const;
 export type ToolCategory = typeof TOOL_CATEGORIES[keyof typeof TOOL_CATEGORIES];

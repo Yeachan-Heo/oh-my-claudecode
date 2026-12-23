@@ -48,6 +48,23 @@ describe('docs/REFERENCE.md count headings', () => {
     expect(headingTotal(doc, 'Skills')).toBe(installed.skills.length);
   });
 
+  it('keeps every Skills table row in the one table block under the heading', () => {
+    const lines = doc.split('\n');
+    const start = lines.findIndex((line) => line.startsWith('## Skills ('));
+    const end = lines.findIndex((line, idx) => idx > start && line.startsWith('## '));
+    const section = lines.slice(start, end);
+    const header = section.findIndex((line) => line.startsWith('| Skill '));
+    let blockEnd = header;
+    while (blockEnd < section.length && section[blockEnd].startsWith('|')) blockEnd++;
+    const rowsInBlock = section.slice(header, blockEnd).filter((line) => line.startsWith('| `')).length;
+    const rowsInSection = section.filter((line) => line.startsWith('| `')).length;
+    expect(rowsInBlock).toBe(rowsInSection);
+    // Every line of the table is a three-cell row (or its separator), so a two-cell command row cannot sit in it.
+    for (const line of section.slice(header, blockEnd)) {
+      expect(line.split('|').length - 2, line).toBe(3);
+    }
+  });
+
   it('Agents (N Total) equals the agent files', () => {
     const agents = readdirSync(join(REPO_ROOT, 'agents')).filter((name) => name.endsWith('.md'));
     expect(headingTotal(doc, 'Agents')).toBe(agents.length);

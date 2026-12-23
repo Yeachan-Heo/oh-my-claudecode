@@ -22,7 +22,7 @@ import { execFileSync } from 'child_process';
 import { createHash } from 'crypto';
 import { basename, dirname, isAbsolute, join, relative, sep } from 'path';
 import { fileURLToPath } from 'url';
-import { getOmcRoot } from '../../lib/worktree-paths.js';
+import { getOmcRoot, resolveSessionStateAnchor } from '../../lib/worktree-paths.js';
 import type { CompactCheckpoint } from './index.js';
 
 /** @deprecated no replacement; removal in the next major */
@@ -356,7 +356,7 @@ function checkpointOrderForSession(
   sessionId: string,
 ): CheckpointOrder | null {
   try {
-    const omcRoot = getOmcRoot(directory);
+    const omcRoot = getOmcRoot(resolveSessionStateAnchor(directory));
     const context = getCanonicalCheckpointContext(omcRoot);
     if (!context) return null;
     const resolved = resolveContainedRegularPath(context, omcRoot, checkpointPath);
@@ -503,7 +503,7 @@ function newestSessionMarkerClaim(
 function isCheckpointRestored(directory: string, sessionId: string, checkpointPath: string): boolean {
   try {
     if (!isValidSessionId(sessionId)) return false;
-    const omcRoot = getOmcRoot(directory);
+    const omcRoot = getOmcRoot(resolveSessionStateAnchor(directory));
     const target = getRestoreMarkerTarget(omcRoot, sessionId);
     if (!target) return false;
     const newest = newestSessionMarkerClaim(directory, target, sessionId);
@@ -526,7 +526,7 @@ export function markCheckpointRestored(
 ): RestoreMarkerStatus {
   if (!isValidSessionId(sessionId)) return 'invalid_session_id';
   try {
-    const omcRoot = getOmcRoot(directory);
+    const omcRoot = getOmcRoot(resolveSessionStateAnchor(directory));
     if (!ensureRestoreMarkerTarget(omcRoot, sessionId)) return 'unsupported';
     const target = getRestoreMarkerTarget(omcRoot, sessionId);
     if (!target) return 'failed';
@@ -630,7 +630,7 @@ function sortNewestFirst(candidates: ScoredCandidate[]): ScoredCandidate[] {
 /** @deprecated no replacement; removal in the next major */
 export function findLatestCheckpointForRestore(directory: string, sessionId: string): RestoreCandidate {
   if (!isValidSessionId(sessionId)) return { ok: false, reason: 'invalid_session_id' };
-  const omcRoot = getOmcRoot(directory);
+  const omcRoot = getOmcRoot(resolveSessionStateAnchor(directory));
   const checkpointDir = join(omcRoot, 'state', 'checkpoints');
   const context = getCanonicalCheckpointContext(omcRoot);
   if (!context) return { ok: false, reason: 'missing' };

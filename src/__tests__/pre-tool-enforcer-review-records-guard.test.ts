@@ -59,8 +59,16 @@ function hookEnv(extra: Record<string, string | undefined> = {}): NodeJS.Process
   return env;
 }
 
+<<<<<<< 6df73afe723298c034601bd04a8a5426521bb4f4
+function callTool(tool: string, path: string, options: { agentType?: string | null; strict?: string; env?: Record<string, string> } = {}) {
+  const { agentType = null, strict = '1', env = {} } = options;
+||||||| merged common ancestors
+function callTool(tool: string, path: string, options: { agentType?: string | null; strict?: string } = {}) {
+  const { agentType = null, strict = '1' } = options;
+=======
 function callTool(tool: string, path: string, options: { agentType?: string | null; strict?: string; input?: string } = {}) {
   const { agentType = null, strict = '1', input } = options;
+>>>>>>> 82f282ac84d546816748fb918fd4024c89df9199
   const field = tool === 'NotebookEdit' ? 'notebook_path' : 'file_path';
   const payload: Record<string, unknown> = {
     hook_event_name: 'PreToolUse',
@@ -76,7 +84,7 @@ function callTool(tool: string, path: string, options: { agentType?: string | nu
   }
   return spawnSync(process.execPath, [SCRIPT_PATH], {
     input: JSON.stringify(payload),
-    env: hookEnv({ OMC_ULTRAGOAL_STRICT_GATE: strict === '' ? undefined : strict }),
+    env: hookEnv({ OMC_ULTRAGOAL_STRICT_GATE: strict === '' ? undefined : strict, ...env }),
     encoding: 'utf8',
     timeout: 60000,
     windowsHide: true,
@@ -137,12 +145,24 @@ describe('review records guard (OMC_ULTRAGOAL_STRICT_GATE=1)', () => {
     expect(decisionOf(callTool('Write', join(projectDir, '.omc', 'ultragoal', 'ledger.jsonl'), { agentType: EXECUTOR }))).toBe('allow');
   });
 
+<<<<<<< 6df73afe723298c034601bd04a8a5426521bb4f4
+  it('denies writes to the records file when only the boundary review is on', () => {
+    expect(decisionOf(callTool('Write', RECORDS, { strict: '', env: { OMC_ULTRAGOAL_BOUNDARY_REVIEW: '1' } }))).toBe('deny');
+  });
+
+  it('denies writes to the records file when only the reviewer list is set', () => {
+    expect(decisionOf(callTool('Write', RECORDS, { strict: '', env: { OMC_ULTRAGOAL_STRICT_REVIEWERS: 'critic' } }))).toBe('deny');
+  });
+
+||||||| merged common ancestors
+=======
   it('lets an edit_file section that names the records file through when the strict gate is off', () => {
     const EDIT_FILE = 'mcp__plugin_oh-my-claudecode_t__edit_file';
     expect(decisionOf(callTool(EDIT_FILE, '', { strict: '', input: `[${RECORDS}#ABCD]\nPUT 1.=1:\n+x` }))).toBe('allow');
     expect(decisionOf(callTool(EDIT_FILE, '', { strict: '', input: `[notes.txt#ABCD]\nMV "${RECORDS}"` }))).toBe('allow');
   });
 
+>>>>>>> 82f282ac84d546816748fb918fd4024c89df9199
   it('allows writes to the records file when the strict gate is off', () => {
     expect(decisionOf(callTool('Write', RECORDS, { strict: '' }))).toBe('allow');
   });
