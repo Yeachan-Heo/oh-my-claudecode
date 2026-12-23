@@ -480,6 +480,12 @@ function markDelivered(omcRoot: string, job: MediaJob): MediaJob {
   return job.delivered ? job : (updateJob(omcRoot, job.id, { delivered: true }) ?? job);
 }
 
+/** A too_large job has a paid output that was not saved: its location and the limit it went over, as the media tool shows it. */
+function oversizedNote(job: MediaJob): string {
+  if (!job.oversized) return '';
+  return `; the paid output at ${job.oversized.location} is over the ${job.oversized.limitBytes}-byte limit (media.maxMb)`;
+}
+
 function mediaView(job: MediaJob) {
   return {
     job_id: job.id,
@@ -488,6 +494,7 @@ function mediaView(job: MediaJob) {
     provider: job.provider,
     outputPath: job.outputPath,
     error: job.error,
+    oversized: job.oversized ?? null,
     attempts: job.attempts.map(({ provider, status, error }) => ({ provider, status, error })),
   };
 }
@@ -525,7 +532,7 @@ async function generateMedia(kind: MediaKind, flags: MediaFlags): Promise<Done> 
     await interruptible((interrupted) => waitForJob(omcRoot, kind, started.job.id, timeoutMs, interrupted)),
   );
   if (job.status !== 'succeeded' || job.outputPath === null) {
-    throw new InferError('failed', `the ${kind} job ${job.id} failed: ${job.error ?? 'no output'}`);
+    throw new InferError('failed', `the ${kind} job ${job.id} failed: ${job.error ?? 'no output'}${oversizedNote(job)}`);
   }
   const outputs: Output[] = [{ type: 'json', value: mediaView(job) }];
   const bytes = statSync(job.outputPath).size;

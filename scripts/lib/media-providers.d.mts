@@ -36,7 +36,7 @@ export interface MediaAdapter<H = unknown> {
     env: MediaEnv;
     deadline?: number;
   }): Promise<H>;
-  poll(handle: H, context: { env: MediaEnv; config?: MediaConfig; kind?: MediaKind }): Promise<MediaPollResult>;
+  poll(handle: H, context: { env: MediaEnv }): Promise<MediaPollResult>;
   download(handle: H, context: { env: MediaEnv; kind: MediaKind; config: MediaConfig }): Promise<MediaDownload>;
   cancel?(handle: H, context: { env: MediaEnv }): void | Promise<void>;
 }

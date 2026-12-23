@@ -13,7 +13,7 @@ import { Command } from 'commander';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { clearSecurityConfigCache } from '../../../lib/security-config.js';
 import { getOmcRoot } from '../../../lib/worktree-paths.js';
-import { createJob } from '../../../../scripts/lib/media-jobs.mjs';
+import { createJob, updateJob } from '../../../../scripts/lib/media-jobs.mjs';
 import { registerInferCommand } from '../infer.js';
 
 vi.mock('../../../lib/worktree-paths.js', async (importOriginal) => {
@@ -34,6 +34,15 @@ const FAKE_MEDIA = [
   '#!/bin/sh',
   'cat > "$OUT_DIR/request.json"',
   'printf x > "$OUT_DIR/clip.mp4"',
+  'printf \'{"path":"%s"}\' "$OUT_DIR/clip.mp4"',
+  '',
+].join('\n');
+
+/** A command provider whose output is 2 MiB: over the 1 MiB limit set by the test. */
+const FAKE_MEDIA_BIG = [
+  '#!/bin/sh',
+  'cat > "$OUT_DIR/request.json"',
+  'head -c 2097152 /dev/zero > "$OUT_DIR/clip.mp4"',
   'printf \'{"path":"%s"}\' "$OUT_DIR/clip.mp4"',
   '',
 ].join('\n');
@@ -374,6 +383,38 @@ describe('omc infer', () => {
     await runInfer(['video', 'status', '--job-id', job.id, '--json']);
 
     expect(envelope().outputs[0].value).toMatchObject({ status: 'failed', error: 'worker_lost' });
+  });
+
+  it('video generate fails with too_large when the output is over the limit, and names the paid output and the limit', async () => {
+    const script = join(root, 'media-big.sh');
+    writeFileSync(script, FAKE_MEDIA_BIG);
+    chmodSync(script, 0o755);
+    writeConfig({ media: { maxMb: 1, models: { video: { command: [script] } } } });
+
+    await runInfer(['video', 'generate', '--prompt', 'clip', '--json']);
+
+    expect(envelope()).toMatchObject({ ok: false, error: { code: 'failed' } });
+    expect(envelope().error.message).toContain(`the paid output at ${join(root, 'clip.mp4')} is over the 1048576-byte limit`);
+  });
+
+  it('video status shows a too_large job with the location of its paid output and the limit', async () => {
+    writeConfig({});
+    const omcRoot = getOmcRoot(projectRoot);
+    const job = createJob(omcRoot, { kind: 'video', prompt: 'big', candidates: ['fal'] }, 1_000);
+    updateJob(omcRoot, job.id, {
+      status: 'failed',
+      error: 'too_large',
+      finishedAt: 1_000,
+      oversized: { location: 'https://v3.fal.media/out.mp4', limitBytes: 1048576 },
+    });
+
+    await runInfer(['video', 'status', '--job-id', job.id, '--json']);
+
+    expect(envelope().outputs[0].value).toMatchObject({
+      status: 'failed',
+      error: 'too_large',
+      oversized: { location: 'https://v3.fal.media/out.mp4', limitBytes: 1048576 },
+    });
   });
 
   it('embedding create refuses a remote endpoint under the strict security policy', async () => {
