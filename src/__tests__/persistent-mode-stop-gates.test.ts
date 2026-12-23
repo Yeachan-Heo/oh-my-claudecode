@@ -8,6 +8,8 @@ import * as os from "os";
 import * as path from "path";
 import { copyHookLibDir } from "./helpers/hook-lib.js";
 import { provisionStandaloneStateLockBridge } from "../installer/index.js";
+// @ts-expect-error the gate module has no type declarations
+import { requireFinalize } from "../../scripts/lib/end-gates.mjs";
 // @ts-expect-error the hook helper module has no type declarations
 import { resolveOmcStateRoot } from "../../scripts/lib/state-root.mjs";
 
@@ -310,5 +312,74 @@ describe.each(HOOKS)("Stop gates of the %s", (_label, hookOf) => {
 
     expect(out.decision).toBe("block");
     expect(String(out.reason)).toContain("Team mode active");
+  });
+});
+
+describe.each(HOOKS)("Finalize gate of the %s", (_label, hookOf) => {
+  const CLAIM = "The parser is implemented.";
+  let REPO = "";
+  let REPO_ROOT = "";
+
+  beforeAll(async () => {
+    REPO = path.join(TMP, "finalize-repo");
+    fs.mkdirSync(path.join(REPO, ".claude"), { recursive: true });
+    fs.writeFileSync(path.join(REPO, ".claude", "omc.jsonc"), JSON.stringify({ finalize: { commands: [{ name: "unit", run: "true", lane: "unit" }] } }));
+    fs.writeFileSync(path.join(REPO, "a.txt"), "a\n");
+    const git = (args: string[]) => spawnSync("git", ["-C", REPO, "-c", "user.name=t", "-c", "user.email=t@t", ...args], { encoding: "utf8" });
+    git(["init", "-q", "-b", "main"]);
+    git(["add", "."]);
+    git(["commit", "-q", "-m", "start"]);
+    process.env.OMC_STATE_DIR = STATE_DIR;
+    try {
+      REPO_ROOT = await resolveOmcStateRoot(REPO);
+    } finally {
+      delete process.env.OMC_STATE_DIR;
+    }
+  });
+
+  const claimStop = (sid: string, env: Record<string, string>, extra: Record<string, unknown> = {}) =>
+    runStop(hookOf(), sid, { cwd: REPO, last_assistant_message: CLAIM, ...extra }, env);
+
+  it("blocks a completion claim in an armed session while the receipts for HEAD are missing", () => {
+    const sid = newSession("fin-block");
+    requireFinalize(REPO_ROOT, sid);
+
+    const out = claimStop(sid, { OMC_FINALIZE: "1" });
+
+    expect(out.decision).toBe("block");
+    expect(String(out.reason)).toContain("unit");
+  });
+
+  it("releases with a message after three blocks for one HEAD", () => {
+    const sid = newSession("fin-limit");
+    requireFinalize(REPO_ROOT, sid);
+    for (let i = 0; i < 3; i++) expect(claimStop(sid, { OMC_FINALIZE: "1" }).decision).toBe("block");
+
+    const out = claimStop(sid, { OMC_FINALIZE: "1" });
+
+    expect(out.decision).toBeUndefined();
+    expect(out.continue).toBe(true);
+    expect(String(out.systemMessage)).toContain("3 blocks");
+  });
+
+  it("changes nothing with OMC_FINALIZE off, even in an armed session", () => {
+    const sid = newSession("fin-off");
+    requireFinalize(REPO_ROOT, sid);
+
+    const out = claimStop(sid, {});
+
+    expect(out.decision).toBeUndefined();
+    expect(out.continue).toBe(true);
+    expect(String(out.systemMessage ?? "")).not.toContain("finalize");
+  });
+
+  it("never blocks a re-entrant stop: it releases with a message", () => {
+    const sid = newSession("fin-reentry");
+    requireFinalize(REPO_ROOT, sid);
+
+    const out = claimStop(sid, { OMC_FINALIZE: "1" }, { stop_hook_active: true });
+
+    expect(out.decision).toBeUndefined();
+    expect(String(out.systemMessage)).toContain("released");
   });
 });
