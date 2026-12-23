@@ -12,7 +12,7 @@ export const INSTRUCTIONS_MAX_BYTES = 256 * 1024;
 export const INSTRUCTION_TARGETS = ['AGENTS.md', 'CLAUDE.md'] as const;
 export type InstructionTarget = (typeof INSTRUCTION_TARGETS)[number];
 
-const PRIVATE_KEY_BLOCK = /-----BEGIN [A-Z ]*PRIVATE KEY-----/;
+const PRIVATE_KEY_BLOCK = /-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----/i;
 const RULE_MARKER = /<!-- omc:([A-Za-z0-9_-]+) -->/;
 
 /**
