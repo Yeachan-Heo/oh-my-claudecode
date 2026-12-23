@@ -171,7 +171,7 @@ const BOOT = 5000;
 describe('omc recover', () => {
   it('an unknown session is listed as unknown, and neither resume nor auto takes it', async () => {
     const f = fixture();
-    sessionRow(f, 'abc', { hostPid: null, hostStart: null, hostUnreadable: true });
+    sessionRow(f, 'abc', { hostPid: null, hostStart: null, hostUnreadable: true, bootTime: BOOT });
     useFake(f);
     const list = captured();
     expect(await recoverListCommand({ globalRoot: f.globalRoot, bootTime: BOOT, processInfo: GONE }, list.out)).toBe(0);
