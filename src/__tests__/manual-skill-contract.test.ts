@@ -83,20 +83,38 @@ describe('graph-design guidance', () => {
   const text = readFileSync(join(ROOT, 'skills', 'graph-design', 'SKILL.md'), 'utf8');
 
   it('says a rerun with the same run_id repeats the stored result, and names how to run again', () => {
-    expect(text).toContain('repeats its stored result');
-    expect(text).toContain('a new `run_id`');
+    expect(text).toContain('repeats its stored result (success exit 0, failure exit 1) and runs no node');
+    expect(text).not.toContain('`graph succeeded`, exit 0');
+    expect(text).toContain('fails with exit 21');
+    expect(text).toContain('a new `run_id` (preferred)');
     expect(text).toContain('--runs-root <other dir>');
+    expect(text).toContain('`omc graph gc` cleans only `.omc/graph-runs`');
+    expect(text).toContain('To run an already finished descriptor again');
+    expect(text).toContain('with `!` in front of `omc graph run` for a graph with human-approval');
+    expect(text).toContain('`omc graph gc` does not clean that directory');
   });
 
-  it('says an agent answer does not stop the run, and makes a command node that exits non-zero the gate', () => {
+  it('says an agent answer does not stop the run, and makes a command check that exits non-zero the gate', () => {
+    expect(text).toContain('Command checks decide by exit code only');
+    expect(text).toContain('Without `OMC_GRAPH_OUTPUT_ROUTE=on`, an agent node');
     expect(text).toContain('does not stop the run');
     expect(text).toContain('does not reach later nodes');
+    expect(text).toContain(
+      'The minimal shape is therefore a command node that makes the change, a command check for the tests, and a command terminal node named in `terminal_verification_node_id`.',
+    );
     expect(text).toContain('exits non-zero');
+    expect(text).toContain('[Run tests]  command check: exit 0 continues');
+    expect(text).not.toContain('independent review');
+    expect(text).not.toContain('one gate');
   });
 
   it('names the node fields, the command environment, both approval modes, and every node text to accept', () => {
     expect(text).toContain('idempotency_key_template');
     expect(text).toContain('allowlisted environment');
+    expect(text).toContain('`fan_out_node_id`');
+    expect(text).toContain('`input_branch_ids`');
+    expect(text).toContain('`owner_join_id`');
+    expect(text).toContain('`branch_id`');
     expect(text).toContain('--approval-mode remote');
     expect(text).toContain('`fields` for human-ask');
     expect(text).toContain('`gate` for gate nodes');
