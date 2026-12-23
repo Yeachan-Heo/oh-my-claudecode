@@ -1616,9 +1616,10 @@ export function composeToolOutput(data, message = '', { budgetMs = REDACT_BUDGET
   // only. With the compression alone a failed masking sets no replacement, so the result stays as the host sent it.
   if (redactOn || mode || literals.length > 0) {
     // The stored secret literals are always masked in the replacement; the credential patterns only where their masking is wanted:
-    // with OMC_REDACT_TOOL_OUTPUT=1, with the compression switch, or when the element tree cut of a computer-use tool reads the masked text (not when the literals alone replace the result of another tool).
-    const compressing = mode === 'on' && compressTools().has(toolName);
-    const patterns = redactOn || (mode !== null && (literals.length === 0 || compressing || (computerUseEnabled() && isComputerTool(toolName))));
+    // with OMC_REDACT_TOOL_OUTPUT=1, for a tool on the compression list in either mode (shadow masks what on would replace), or when the element tree cut of a computer-use tool reads the masked text (not when the literals alone replace the result of another tool).
+    const listed = mode !== null && compressTools().has(toolName);
+    const compressing = mode === 'on' && listed;
+    const patterns = redactOn || listed || (mode !== null && computerUseEnabled() && isComputerTool(toolName));
     const maskRequired = redactOn || literals.length > 0;
     try {
       masked = redactToolResponse(toolName, rawResponse, { budgetMs, literals, patterns });

@@ -505,6 +505,7 @@ describe('composeToolOutput: a stored secret literal in the shadow and on modes,
     const out = withLiteral({ tool_name: 'Bash', session_id: 'sess-lit-shadow', tool_response: bashResult(literalStdout) }, { OMC_COMPRESS_OUTPUT: 'shadow' });
     expect(out.updatedToolOutput.stdout).toContain('ERROR:');
     expect(out.updatedToolOutput.stdout).not.toContain(LIT);
+    expect(out.updatedToolOutput.stdout).not.toContain(KEY);
   });
 
   it('stores the masked original and replaces the stdout in on mode, with neither the literal nor the credential', () => {
