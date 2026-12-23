@@ -97,6 +97,11 @@ describe('effect acceptance rule matching', () => {
     expect(findProtectedRule([release], 'Monitor', { command: 'gh release create v1' })).toBe(release);
   });
 
+  it('does not match a Monitor call without a command string, even when its other input has the match text', () => {
+    expect(findProtectedRule([release], 'Monitor', { description: 'gh release create v1' })).toBeUndefined();
+    expect(findProtectedRule([release], 'Monitor', { command: 42, description: 'gh release create v1' })).toBeUndefined();
+  });
+
   it('does not match when the match text is absent or differs in case', () => {
     expect(findProtectedRule([release], 'Bash', { command: 'gh release list' })).toBeUndefined();
     expect(findProtectedRule([release], 'Bash', { command: 'GH RELEASE CREATE' })).toBeUndefined();

@@ -84,7 +84,7 @@ describe('effect acceptance guard through the production hook entry', () => {
     expect(run.denied).toBe(false);
   });
 
-  it('denies a Monitor call that a rule covers or that removes the rules file, as it does a Bash call', () => {
+  it('denies a Monitor call that a rule covers or that removes the rules file, and allows an uncovered one, as for Bash', () => {
     writeRules([RELEASE_RULE]);
     const monitor = (command: string) => ({ tool_name: 'Monitor', tool_input: { command } });
 
@@ -97,6 +97,10 @@ describe('effect acceptance guard through the production hook entry', () => {
     expect(removed.status, removed.detail).toBe(0);
     expect(removed.denied).toBe(true);
     expect(removed.reason).toContain('effect-accept.json');
+
+    const uncovered = runHook(monitor('tail -f build.log'));
+    expect(uncovered.status, uncovered.detail).toBe(0);
+    expect(uncovered.denied).toBe(false);
   });
 
   it('allows a whole-tree git clean when no effect state exists', () => {
