@@ -248,9 +248,11 @@ function repoRoot(run) {
   return reply.stdout.trim();
 }
 
-// .omc/merge-gate.json at the repository root: optional protectedPaths (glob list) and mergeMethod.
-function loadConfig(root) {
-  const path = join(root, '.omc', 'merge-gate.json');
+// .omc/merge-gate.json of the repository root: optional protectedPaths (glob list) and mergeMethod.
+// The project's own .omc directory (getProjectOmcDir in the built plugin), not the state root.
+async function loadConfig(root) {
+  const api = await import(pathToFileURL(join(PLUGIN_ROOT, 'dist/lib/worktree-paths.js')).href);
+  const path = join(api.getProjectOmcDir(root), 'merge-gate.json');
   if (!existsSync(path)) return {};
   const config = JSON.parse(readFileSync(path, 'utf8'));
   if (config.mergeMethod !== undefined && !MERGE_METHODS.has(config.mergeMethod)) {
@@ -297,7 +299,7 @@ export async function main(argv, deps = {}) {
   let config;
   let ledger;
   try {
-    config = deps.config ?? loadConfig(repoRoot(run));
+    config = deps.config ?? await loadConfig(repoRoot(run));
     ledger = deps.ledger ?? await loadLedger();
   } catch (error) {
     console.error(error.message);
