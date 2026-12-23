@@ -4,7 +4,7 @@
  */
 
 import { execFileSync, spawnSync } from 'child_process';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'fs';
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -154,6 +154,10 @@ describe('public boundary guard: gh write commands', () => {
     expect(reasonOf(bash('gh release create v1.2 --notes-file ~/notes.md'))).toContain('local_path');
   });
 
+  it('reads the notes of a release whose -p switch is grouped with -n', () => {
+    expect(reasonOf(bash('gh release create v1.0.0 -pn "log in /home/ala/x"'))).toContain('local_path');
+  });
+
   it('reads the comment of gh issue close and the body of gh pr merge', () => {
     expect(reasonOf(bash('gh issue close 3 --comment "fixed in /home/ala/x"'))).toContain('local_path');
     expect(reasonOf(bash('gh pr merge 3 --body "merged from /home/ala/x"'))).toContain('local_path');
@@ -214,6 +218,8 @@ describe('public boundary guard: git push', () => {
   // Each push test starts from the same base commit, with the default configuration and the origin address.
   beforeEach(() => {
     git(['reset', '-q', '--hard', base]);
+    git(['clean', '-fdq']);
+    git(['checkout', '-q', branch]);
     git(['update-ref', `refs/remotes/origin/${branch}`, base]);
     git(['remote', 'set-url', 'origin', 'git@example.org:priv/x']);
     writeConfig({});
@@ -305,5 +311,290 @@ describe('public boundary guard: an invalid publicBoundary section', () => {
   it('still denies a git push while an expression does not compile', () => {
     writeConfig({ orgMarkers: ['acme('] });
     expect(reasonOf(bash(`git push origin ${branch}`))).toContain('the configuration cannot be read');
+  });
+});
+
+describe('public boundary guard: gh flags, unreadable text, shell forms and push ranges', () => {
+  beforeEach(() => {
+    git(['reset', '-q', '--hard', base]);
+    git(['clean', '-fdq']);
+    git(['checkout', '-q', branch]);
+    git(['update-ref', `refs/remotes/origin/${branch}`, base]);
+    git(['remote', 'set-url', 'origin', 'git@example.org:priv/x']);
+    writeConfig({});
+  });
+
+  function commitNotes(content: string, message = 'notes'): void {
+    writeFileSync(join(repo, 'notes.md'), content);
+    git(['commit', '-q', '-am', message]);
+  }
+
+  it('reads the body after a flag that takes no value in its command (review --comment, create -d, close -d)', () => {
+    expect(reasonOf(bash('gh pr review 5 --comment --body "log in /home/ala/proj"'))).toContain('local_path');
+    expect(reasonOf(bash('gh pr create --title t -d --body "log in /home/ala/proj"'))).toContain('local_path');
+    expect(reasonOf(bash('gh pr close 5 -d -c "log in /home/ala/proj"'))).toContain('local_path');
+  });
+
+  it('allows a review whose --comment is a switch and whose body is clean', () => {
+    expect(reasonOf(bash('gh pr review 5 --comment --body "see docs"'))).toBeNull();
+  });
+
+  it('reads the value of -p in gh issue create and gh pr create, which is --project', () => {
+    expect(reasonOf(bash('gh issue create -p "log in /home/ala/proj" --title t'))).toContain('local_path');
+    expect(reasonOf(bash('gh pr create -p "log in /home/ala/proj" --title t'))).toContain('local_path');
+  });
+
+  it('reads the body file of a short-flag cluster (-dF file)', () => {
+    const bodyFile = join(tmp, 'cluster.md');
+    writeFileSync(bodyFile, 'log in /home/ala/proj\n');
+    expect(reasonOf(bash(`gh pr create -dF ${bodyFile}`))).toContain('local_path');
+  });
+
+  it('does not read the file name given with -f to gist create', () => {
+    const named = join(tmp, 'named.md');
+    writeFileSync(named, '/home/ala/x\n');
+    expect(reasonOf(bash(`gh gist create -f ${named} -p`))).toBeNull();
+  });
+
+  it('refuses a short flag cluster whose next letter a shell expansion sets, when the letter before is a switch', () => {
+    expect(reasonOf(bash('gh pr review 12 -a"$B" "log in /home/ala/proj"'))).toContain('cannot be read');
+  });
+
+  it('refuses a write whose text a shell expansion may change', () => {
+    expect(reasonOf(bash('gh issue create --title t --body "$(cat /tmp/notes.md)"'))).toContain('cannot be read');
+    expect(reasonOf(bash('gh issue create --title t --body "$BODY"'))).toContain('cannot be read');
+  });
+
+  it('reads a body given with a flag and its value in one word, and refuses an unknown value', () => {
+    expect(reasonOf(bash('gh issue create --title t --body="$BODY"'))).toContain('cannot be read');
+    expect(reasonOf(bash('gh issue create --title t -b"$BODY"'))).toContain('cannot be read');
+    expect(reasonOf(bash('gh pr create --title t --body-file="$F"'))).toContain('cannot be read');
+    expect(reasonOf(bash('gh issue create --title t -$F "see docs"'))).toContain('cannot be read');
+  });
+
+  it('reads a value that a shell expansion makes unknown when it is quoted with its flag, in Bash', () => {
+    expect(reasonOf(bash('gh issue create --title t "--body=$BODY"'))).toContain('cannot be read');
+    expect(reasonOf(bash('gh issue create --title t "--body=$(cat notes.md)"'))).toContain('cannot be read');
+    expect(reasonOf(bash('gh issue create --title t --body-file=$F'))).toContain('cannot be read');
+  });
+
+  it('reads a value that a shell expansion makes unknown in each flag form, in PowerShell', () => {
+    expect(reasonOf(runHook('PowerShell', { command: 'gh issue create --title t --body="$x"' }))).toContain('cannot be read');
+    expect(reasonOf(runHook('PowerShell', { command: 'gh issue create --title t "--body=$x"' }))).toContain('cannot be read');
+    expect(reasonOf(runHook('PowerShell', { command: 'gh issue create --title t -b"$x"' }))).toContain('cannot be read');
+    expect(reasonOf(runHook('PowerShell', { command: 'gh pr create --title t --body-file=$f' }))).toContain('cannot be read');
+  });
+
+  it('reads a quoted here-document after a flag in the same word, with the literal flag kept', () => {
+    expect(reasonOf(bash("gh issue create --title t --body=\"$(cat <<'EOF'\nsee docs\nEOF\n)\""))).toBeNull();
+    expect(reasonOf(bash("gh issue create --title t --body=\"$(cat <<'EOF'\nlog in /home/ala/proj\nEOF\n)\""))).toContain('local_path');
+  });
+
+  it('does not read a repository or label flag with its value attached as an unknown flag', () => {
+    expect(reasonOf(bash('gh issue create -R"$REPO" --title t --body "see docs"'))).toBeNull();
+    expect(reasonOf(bash('gh issue create -l"$LABEL" --title t --body "see docs"'))).toBeNull();
+  });
+
+  it('reads the body after the short switches of pr review and pr merge, in Bash and PowerShell', () => {
+    expect(reasonOf(bash('gh pr review 12 -ab "log in /home/ala/proj"'))).toContain('local_path');
+    expect(reasonOf(bash('gh pr review 12 -rb "log in /home/ala/proj"'))).toContain('local_path');
+    expect(reasonOf(bash('gh pr merge 5 -sdb "log in /home/ala/proj"'))).toContain('local_path');
+    expect(reasonOf(runHook('PowerShell', { command: 'gh pr review 12 -ab "log in /home/ala/proj"' }))).toContain('local_path');
+  });
+
+  it('does not take a here-document inside a word as the standard input of the command', () => {
+    expect(reasonOf(bash("gh issue create --title t --body \"$(cat <<'EOF'\nsee docs\nEOF\n)\" -F - < notes.md"))).toContain('cannot be read');
+  });
+
+  it('refuses the standard input of a cat that also reads a file operand', () => {
+    expect(reasonOf(bash("cat notes.md - <<'EOF' | gh issue create --title t -F -\nlog in /home/ala/proj\nEOF"))).toContain('cannot be read');
+  });
+
+  it('reads the body of a quoted here-document given as a command substitution', () => {
+    expect(reasonOf(bash(`gh issue create --title t --body "$(cat <<'EOF'\nsee docs\nEOF\n)"`))).toBeNull();
+    expect(reasonOf(bash(`gh issue create --title t --body "$(cat <<'EOF'\nlog in /home/ala/proj\nEOF\n)"`))).toContain('local_path');
+  });
+
+  it('ends a short-flag cluster at a letter that is not a switch, so the body after it is read', () => {
+    expect(reasonOf(bash('gh pr create -Bmain --body "log in /home/ala/proj"'))).toContain('local_path');
+  });
+
+  it('does not read the gist id or the name given with --remove as files, and reads the file given with --add', () => {
+    expect(reasonOf(bash('gh gist edit abc123 --remove /home/ala/x'))).toBeNull();
+    const added = join(tmp, 'added.md');
+    writeFileSync(added, 'log in /home/ala/proj\n');
+    expect(reasonOf(bash(`gh gist edit abc123 --add ${added}`))).toContain('local_path');
+  });
+
+  it('reads standard input only from a here-document of its own command or of a cat piped into it', () => {
+    expect(reasonOf(bash("cat > clean.txt <<'EOF'\nsee docs\nEOF\ncat private.txt | gh issue comment 1 -F -"))).toContain('cannot be read');
+    expect(reasonOf(bash("cat <<'EOF' | gh issue create --title t -F -\nlog in /home/ala/proj\nEOF"))).toContain('local_path');
+  });
+
+  it('scans the here-document that feeds a gh write from standard input', () => {
+    expect(reasonOf(bash("gh issue create --title t --body-file - <<'EOF'\nlog in /home/ala/proj\nEOF"))).toContain('local_path');
+  });
+
+  it('refuses a gh write whose standard input is a pipe, not a here-document', () => {
+    expect(reasonOf(bash('echo "see docs" | gh issue comment 1 -F -'))).toContain('cannot be read');
+  });
+
+  it('refuses a body file that does not exist when the check runs', () => {
+    expect(reasonOf(bash(`gh pr create --title t --body-file ${join(tmp, 'missing.md')}`))).toContain('cannot be read');
+  });
+
+  it('ends a PowerShell command at a line break, and a backtick before the break continues it', () => {
+    expect(reasonOf(runHook('PowerShell', { command: "$b = 1\ngh issue create --title t --body '/home/ala/x'" }))).toContain('local_path');
+    expect(reasonOf(runHook('PowerShell', { command: "gh issue create --title t `\n--body '/home/ala/x'" }))).toContain('local_path');
+  });
+
+  it('reads a single-quoted PowerShell here-string as text, and scans it', () => {
+    expect(reasonOf(runHook('PowerShell', { command: "gh issue create --title t --body @'\nsee docs\n'@" }))).toBeNull();
+    expect(reasonOf(runHook('PowerShell', { command: "gh issue create --title t --body @'\nlog in /home/ala/proj\n'@" }))).toContain('local_path');
+  });
+
+  it('reads a PowerShell body file given with a backslash path', () => {
+    writeFileSync(join(repo, 'body.md'), 'log in /home/ala/proj\n');
+    expect(reasonOf(runHook('PowerShell', { command: 'gh pr create --title t --body-file .\\body.md' }))).toContain('local_path');
+  });
+
+  it('reads a push after a reserved word or timeout', () => {
+    commitNotes('clean\n/home/ala/x\n');
+    expect(reasonOf(bash(`if true; then git push origin ${branch}; fi`))).toContain('local_path');
+    expect(reasonOf(bash(`timeout 60 git push origin ${branch}`))).toContain('local_path');
+  });
+
+  it('refuses a push that follows a commit in the same command', () => {
+    writeFileSync(join(repo, 'notes.md'), 'clean\n/home/ala/x\n');
+    expect(reasonOf(bash(`git add notes.md && git commit -q -m notes && git push origin ${branch}`))).toContain('in the same command');
+  });
+
+  it('reads the directory set by a cd before the command', () => {
+    mkdirSync(join(repo, 'docs'), { recursive: true });
+    writeFileSync(join(repo, 'docs', 'only-here.md'), 'log in /home/ala/x\n');
+    expect(reasonOf(bash('cd docs && gh pr create --title t -F only-here.md'))).toContain('local_path');
+  });
+
+  it('reads the directory of git -C given with a home path', () => {
+    symlinkSync(repo, join(homeDir, 'rep'));
+    try {
+      commitNotes('clean\n/home/ala/x\n');
+      expect(reasonOf(bash(`git -C ~/rep push origin ${branch}`))).toContain('local_path');
+    } finally {
+      rmSync(join(homeDir, 'rep'));
+    }
+  });
+
+  it('checks a bare git push whose unpushed commit holds a local path', () => {
+    commitNotes('clean\n/home/ala/x\n');
+    expect(reasonOf(bash('git push'))).toContain('local_path');
+  });
+
+  it('checks a push to a push URL that publicRemotes names, not the fetch URL', () => {
+    commitNotes('clean\n/home/ala/x\n');
+    writeConfig({ publicRemotes: ['https://github.com/pub/*'] });
+    git(['remote', 'set-url', '--push', 'origin', 'https://github.com/pub/r']);
+    try {
+      expect(reasonOf(bash(`git push origin ${branch}`))).toContain('local_path');
+    } finally {
+      git(['config', '--unset', 'remote.origin.pushurl']);
+    }
+  });
+
+  it('checks the commits a push to another remote would add, not those of the upstream', () => {
+    commitNotes('clean\n/home/ala/x\n');
+    git(['update-ref', `refs/remotes/origin/${branch}`, 'HEAD']);
+    git(['remote', 'add', 'public', 'https://github.com/pub/r']);
+    writeConfig({ publicRemotes: ['https://github.com/pub/*'] });
+    try {
+      expect(reasonOf(bash(`git push public ${branch}`))).toContain('local_path');
+    } finally {
+      git(['remote', 'remove', 'public']);
+    }
+  });
+
+  it('refuses a push whose repository is set by an unknown --git-dir value', () => {
+    expect(reasonOf(bash(`git --git-dir="$D" push origin ${branch}`))).toContain('cannot be read');
+  });
+
+  it('checks a commit before a push only when the remote is one publicRemotes names', () => {
+    writeConfig({ publicRemotes: ['https://github.com/pub/*'] });
+    expect(reasonOf(bash(`git add notes.md && git commit -q -m notes && git push origin ${branch}`))).toBeNull();
+  });
+
+  it('refuses a push whose commits cannot be read', () => {
+    commitNotes('clean\nsecond line\n');
+    const head = git(['rev-parse', 'HEAD']).trim();
+    rmSync(join(repo, '.git', 'objects', head.slice(0, 2), head.slice(2)));
+    expect(reasonOf(bash(`git push origin ${branch}`))).toContain('cannot be read');
+  });
+
+  it('refuses a push after a rebase --continue on a detached HEAD, which has no upstream', () => {
+    git(['checkout', '-q', '--detach']);
+    try {
+      expect(reasonOf(bash('git rebase --continue && git push'))).toContain('a commit or a branch change comes before this push');
+    } finally {
+      git(['checkout', '-q', branch]);
+    }
+  });
+
+  it('refuses a push after a commit on a branch without an upstream, and allows a bare push there', () => {
+    git(['branch', '--unset-upstream']);
+    try {
+      expect(reasonOf(bash('git commit -q -m x && git push'))).toContain('a commit or a branch change comes before this push');
+      expect(reasonOf(bash('git push'))).toBeNull();
+    } finally {
+      git(['branch', `--set-upstream-to=origin/${branch}`]);
+    }
+  });
+
+  it('reads a push behind time and its option', () => {
+    commitNotes('clean\n/home/ala/x\n');
+    expect(reasonOf(bash(`time -p git push origin ${branch}`))).toContain('local_path');
+  });
+
+  it('refuses a push whose repository is set by an unknown --git-dir value, in PowerShell', () => {
+    expect(reasonOf(runHook('PowerShell', { command: `git --git-dir="$d" push origin ${branch}` }))).toContain('cannot be read');
+  });
+
+  it('refuses a bare push after a branch change, whatever the upstream of the branch before the change is', () => {
+    git(['branch', '--unset-upstream']);
+    try {
+      expect(reasonOf(bash('git checkout -q main && git push'))).toContain('in the same command');
+    } finally {
+      git(['branch', `--set-upstream-to=origin/${branch}`]);
+    }
+  });
+
+  it('refuses a bare push after a branch change when the upstream of the branch before it is private', () => {
+    writeConfig({ publicRemotes: ['https://github.com/pub/*'] });
+    expect(reasonOf(bash('git switch -q -c other && git push'))).toContain('in the same command');
+  });
+
+  it('allows a bare push after a commit when the upstream is private', () => {
+    writeConfig({ publicRemotes: ['https://github.com/pub/*'] });
+    expect(reasonOf(bash('git commit -q -m x && git push'))).toBeNull();
+  });
+
+  it('refuses a bare push after a commit when the upstream is public', () => {
+    writeConfig({ publicRemotes: ['git@example.org:priv/*'] });
+    expect(reasonOf(bash('git commit -q -m x && git push'))).toContain('in the same command');
+  });
+
+  it('refuses a bare push after a switch or a rebase that names a branch, whatever the upstream is', () => {
+    writeConfig({ publicRemotes: ['https://github.com/pub/*'] });
+    expect(reasonOf(bash('git switch -q main && git push'))).toContain('a branch change comes before this bare push');
+    expect(reasonOf(bash('git rebase upstream main && git push'))).toContain('a branch change comes before this bare push');
+    expect(reasonOf(bash('git rebase --root main && git push'))).toContain('a branch change comes before this bare push');
+  });
+
+  it('reads git rebase <upstream> as a commit, so the upstream decides a bare push after it', () => {
+    writeConfig({ publicRemotes: ['https://github.com/pub/*'] });
+    expect(reasonOf(bash('git rebase main && git push'))).toBeNull();
+    expect(reasonOf(bash('git rebase --onto main -X ours origin && git push'))).toBeNull();
+    expect(reasonOf(bash('git rebase --empty drop origin/main && git push'))).toBeNull();
+    expect(reasonOf(bash('git rebase --whitespace fix origin/main && git push'))).toBeNull();
+    writeConfig({ publicRemotes: ['git@example.org:priv/*'] });
+    expect(reasonOf(bash('git rebase -X ours --onto main origin && git push'))).toContain('a commit or a branch change comes before this push');
   });
 });

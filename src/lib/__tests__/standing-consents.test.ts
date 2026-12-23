@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { execFileSync } from 'child_process';
 import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync } from 'fs';
 import { tmpdir } from 'os';
 import { dirname, join } from 'path';
@@ -8,6 +9,7 @@ import {
   consentsLogPath,
   grantConsent,
   listConsents,
+  projectRootOf,
   revokeConsent,
 } from '../standing-consents.js';
 
@@ -115,6 +117,18 @@ describe('standing consents log', () => {
 
     expect(consumeConsent({ kind: 'bash', subject: COMMAND, projectRoot: projectB, now: T0 })).toBeNull();
     expect(consumeConsent({ kind: 'bash', subject: COMMAND, projectRoot: projectA, now: T0 })).not.toBeNull();
+  });
+
+  it('scopes a project grant to the git root when it is used from a subdirectory', () => {
+    const repo = join(tmp, 'repo');
+    const deep = join(repo, 'src', 'deep');
+    mkdirSync(deep, { recursive: true });
+    execFileSync('git', ['init', '--quiet', repo], { stdio: 'pipe' });
+    expect(projectRootOf(deep)).toBe(repo);
+
+    grantConsent({ kind: 'bash', subject: COMMAND, granularity: 'project', projectRoot: projectRootOf(repo), maxUses: 1, now: T0 });
+
+    expect(consumeConsent({ kind: 'bash', subject: COMMAND, projectRoot: projectRootOf(deep), now: T0 })).not.toBeNull();
   });
 
   it('applies a global scope in any project', () => {

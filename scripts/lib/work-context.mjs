@@ -8,8 +8,9 @@
 // the project file scan (scanProjectFiles); the hook note (KNOWLEDGE_WORK_NOTE, workContextNoteFor). Types are in
 // work-context.d.mts.
 
-import { readdirSync } from 'node:fs';
-import { join } from 'node:path';
+import { existsSync, readdirSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { dirname, join, resolve } from 'node:path';
 import { atomicWriteFileSync } from './atomic-write.mjs';
 import { readRegularFile } from './regular-file.mjs';
 
@@ -29,29 +30,33 @@ export const KNOWLEDGE_WORK_NOTE = [
 ].join('\n');
 
 // Word stems, matched at the start of a word (so 'api' matches 'api' but not 'capital').
-const KNOWLEDGE_TERMS = [
-  'raport', 'report', 'badawcz', 'research', 'literatur', 'literature', 'strategi', 'strategy',
+export const KNOWLEDGE_TERMS = [
+  'raport', 'report', 'badawcz', 'research', 'literatur', 'strategi', 'strategy',
   'prezentacj', 'presentation', 'podsumowani', 'summar', 'interview', 'market', 'stakeholder', 'proposal',
 ];
-const DEV_TERMS = [
+export const DEV_TERMS = [
   'funkcj', 'function', 'błąd', 'bug', 'test', 'wdroż', 'deploy', 'implement', 'refactor', 'debug',
   'endpoint', 'api', 'kod', 'code', 'migrac', 'migration',
 ];
 
-// Root-level files that name a code project's package manager.
-const MANIFESTS = ['package.json', 'cargo.toml', 'go.mod', 'pyproject.toml'];
+// Root-level files that name a code project's package manager or build system.
+const MANIFESTS = ['package.json', 'cargo.toml', 'go.mod', 'pyproject.toml', 'cmakelists.txt', 'makefile', 'meson.build'];
 const DOC_EXTENSIONS = new Set(['.md', '.docx', '.pdf']);
-const CODE_EXTENSIONS = new Set(['.ts', '.tsx', '.js', '.jsx', '.mjs', '.cjs', '.py', '.go', '.rs', '.java']);
+const CODE_EXTENSIONS = new Set([
+  '.ts', '.tsx', '.js', '.jsx', '.mjs', '.cjs', '.py', '.go', '.rs', '.java',
+  '.c', '.cc', '.cpp', '.cxx', '.h', '.hh', '.hpp', '.hxx',
+]);
 
 function findTerms(text, stems) {
+  const matchedStems = [];
   const words = new Set();
   for (const stem of stems) {
     const found = text.match(new RegExp(`(?<!\\p{L})${stem}\\p{L}*`, 'gu'));
     if (!found) continue;
+    matchedStems.push(stem);
     for (const word of found) words.add(word);
   }
-  const uniqueWords = [...words];
-  return { count: uniqueWords.length, words: uniqueWords };
+  return { count: matchedStems.length, words: [...words] };
 }
 
 function fileSignals(files) {
@@ -98,8 +103,39 @@ export function writeWorkContextMode(omcRoot, mode) {
 }
 
 /**
+ * The project root for a directory: the nearest git root, then (only when no git root holds the directory) the nearest
+ * workspace marker, then the directory itself. The search stops before home, so a git repo at home is the root only for
+ * a directory that is home itself. Independent of OMC_STATE_DIR so a centralized state directory never changes which
+ * files are scanned.
+ */
+export function projectScanDirectory(directory) {
+  const start = resolve(directory);
+  const home = (() => { try { return resolve(homedir()); } catch { return null; } })();
+  let cursor = start;
+  for (;;) {
+    if (cursor === home && cursor !== start) break;
+    if (existsSync(join(cursor, '.git'))) return cursor;
+    const parent = dirname(cursor);
+    if (parent === cursor) break;
+    cursor = parent;
+  }
+  if (process.env.OMC_DISABLE_MULTIREPO !== '1') {
+    cursor = start;
+    for (;;) {
+      if (cursor === home) break;
+      if (existsSync(join(cursor, '.omc-workspace'))) return cursor;
+      const parent = dirname(cursor);
+      if (parent === cursor) break;
+      cursor = parent;
+    }
+  }
+  return start;
+}
+
+/**
  * Project file paths relative to the project root, with forward slashes. The scan is breadth first, so the root's files
- * are listed before any subdirectory's, and it stops at `limit` files or at SCAN_DIRECTORY_LIMIT directories read.
+ * are listed before any subdirectory's, and it stops at `limit` files or at SCAN_DIRECTORY_LIMIT directories read and
+ * scheduled.
  * It goes two directory levels down; dot directories and node_modules are skipped.
  */
 export function scanProjectFiles(directory, limit = SCAN_FILE_LIMIT) {
@@ -119,7 +155,7 @@ export function scanProjectFiles(directory, limit = SCAN_FILE_LIMIT) {
       if (entry.isFile()) {
         if (files.length >= limit) return files;
         files.push(path);
-      } else if (entry.isDirectory() && depth < SCAN_DEPTH) {
+      } else if (entry.isDirectory() && depth < SCAN_DEPTH && queue.length < SCAN_DIRECTORY_LIMIT) {
         queue.push({ dir: join(dir, entry.name), prefix: path, depth: depth + 1 });
       }
     }

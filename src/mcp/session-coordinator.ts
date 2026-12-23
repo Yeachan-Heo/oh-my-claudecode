@@ -13,6 +13,7 @@ import { pathToFileURL } from 'node:url';
 import { callCoordinatorTool, coordinatorToolDefinitions } from '../coordinator/tools.js';
 import { deliverWebhookEvents, seedWebhookCursors, webhookTargetOf } from '../coordinator/webhook.js';
 import { readRegistry } from '../coordinator/registry.js';
+import { isSameEntryRealpath } from '../utils/entry-realpath.js';
 
 // The coordinator starts the `claude` starter: no executable in the working directory may stand in for it on Windows.
 hardenWindowsExeSearch();
@@ -45,27 +46,36 @@ export async function runSessionCoordinatorServer(): Promise<void> {
   await server.connect(new StdioServerTransport());
   const webhook = webhookTargetOf(process.env);
   if (webhook) {
-    // The rows already in the logs at start are not posted again; every row after that is posted once. The poll runs while
-    // the server runs, and a failed poll is logged, never thrown into the timer.
+    // The poll starts only once the cursors are set: a start that cannot set them stays off rather than posting the whole
+    // history. The rows already in the logs at first start are not posted; every row after that is posted once. A failed
+    // poll is logged, never thrown into the timer.
     try {
-      seedWebhookCursors(webhook, registryKeys());
+      await seedWebhookCursors(webhook, registryKeys());
+      setInterval(() => {
+        try {
+          deliverWebhookEvents(webhook, registryKeys()).catch((error: unknown) => console.error('session coordinator webhook:', error));
+        } catch (error) {
+          console.error('session coordinator webhook:', error);
+        }
+      }, WEBHOOK_INTERVAL_MS).unref();
     } catch (error) {
-      console.error('session coordinator webhook: the registry could not be read at start:', error);
+      console.error('session coordinator webhook: not started:', error);
     }
-    setInterval(() => {
-      try {
-        deliverWebhookEvents(webhook, registryKeys()).catch((error: unknown) => console.error('session coordinator webhook:', error));
-      } catch (error) {
-        console.error('session coordinator webhook:', error);
-      }
-    }, WEBHOOK_INTERVAL_MS).unref();
   }
   console.error('OMC session coordinator running on stdio');
 }
 
+/**
+ * True when argv[1] names this module's file, also through a symlink: a stale plugin version directory is relinked to the
+ * current one, so the path the client starts is not the path the module is loaded from.
+ */
+export function isEntryPoint(entryPath: string | undefined, moduleUrl: string): boolean {
+  return !!entryPath && isSameEntryRealpath(pathToFileURL(entryPath).href, moduleUrl);
+}
+
 // The bundle runs the server when it is the entry point (argv[1]); importing the module (the CLI, the tests) does not.
 const entryPoint = process.argv[1];
-if (entryPoint && import.meta.url === pathToFileURL(entryPoint).href && process.env.NODE_ENV !== 'test') {
+if (isEntryPoint(entryPoint, import.meta.url) && process.env.NODE_ENV !== 'test') {
   runSessionCoordinatorServer().catch((error) => {
     console.error('Failed to start session coordinator:', error);
     process.exit(1);
