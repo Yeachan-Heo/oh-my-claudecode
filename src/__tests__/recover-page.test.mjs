@@ -7,6 +7,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import {
+  isPrivateAddress,
   main,
   pivotCandidates,
   provenanceNote,
@@ -18,6 +19,8 @@ import {
 
 const SCRIPT = join(dirname(fileURLToPath(import.meta.url)), '..', '..', 'scripts', 'recover-page.mjs');
 const ARTICLE_URL = 'https://ex.com/a';
+// Resolver stand-in: the pivot host resolves to a public address, so the pivot tests never touch the system resolver.
+const publicHost = async () => [{ address: '93.184.216.34', family: 4 }];
 const WAYBACK_DISCOVERY = 'https://archive.org/wayback/available?url=';
 
 // Fake web: the handler maps a requested URL to a canned reply ({ body, status? }, status 200 by default), or null for a 404.
@@ -223,7 +226,7 @@ describe('recoverPage API-first pivot', () => {
   it('does not request any pivot candidate without OMC_PAGE_RECOVERY=1', async () => {
     const web = fakeWeb(() => ({ body: page(6144, 'Just a moment...') }));
 
-    const result = await recoverPage(ARTICLE_URL, { fetch: web.fetch, env: {}, now: () => 0, pivot: true });
+    const result = await recoverPage(ARTICLE_URL, { fetch: web.fetch, env: {}, now: () => 0, pivot: true, resolve: publicHost });
 
     expect(web.urls().some((url) => url.startsWith('https://ex.com/'))).toBe(false);
     expect(result.next.pivot).toContain('https://ex.com/api/a');
@@ -236,7 +239,7 @@ describe('recoverPage API-first pivot', () => {
       fetch: web.fetch,
       env: { OMC_PAGE_RECOVERY: '1' },
       now: () => 0,
-      pivot: true,
+      pivot: true, resolve: publicHost,
     });
 
     expect(result).toMatchObject({ ok: true, code: 0, route: 'api-pivot', provenance: 'live', source: API_URL });
@@ -251,7 +254,7 @@ describe('recoverPage API-first pivot', () => {
       return web.fetch(url, init);
     };
 
-    const result = await recoverPage(ARTICLE_URL, { fetch, env: { OMC_PAGE_RECOVERY: '1' }, now: () => clock, pivot: true });
+    const result = await recoverPage(ARTICLE_URL, { fetch, env: { OMC_PAGE_RECOVERY: '1' }, now: () => clock, pivot: true, resolve: publicHost });
 
     expect(web.urls()).toContain(API_URL);
     expect(result).toMatchObject({ ok: true, route: 'api-pivot', source: API_URL });
@@ -260,7 +263,7 @@ describe('recoverPage API-first pivot', () => {
   it('lists as next only the addresses no JSON answer settled, after a pivot run that found nothing', async () => {
     const web = fakeWeb((url) => (ladderMisses(url) ? null : { body: page(6144, 'Just a moment...') }));
 
-    const result = await recoverPage(ARTICLE_URL, { fetch: web.fetch, env: { OMC_PAGE_RECOVERY: '1' }, now: () => 0, pivot: true });
+    const result = await recoverPage(ARTICLE_URL, { fetch: web.fetch, env: { OMC_PAGE_RECOVERY: '1' }, now: () => 0, pivot: true, resolve: publicHost });
 
     expect(result).toMatchObject({ ok: false, code: 3 });
     expect(result.tried.some((entry) => entry.route === 'api-pivot')).toBe(true);
@@ -270,7 +273,7 @@ describe('recoverPage API-first pivot', () => {
   it('keeps a sitemap that answers in another format as a lead after a pivot run', async () => {
     const web = fakeWeb((url) => (url === 'https://ex.com/sitemap.xml' ? { body: `<urlset>${'x'.repeat(6144)}</urlset>` } : null));
 
-    const result = await recoverPage(ARTICLE_URL, { fetch: web.fetch, env: { OMC_PAGE_RECOVERY: '1' }, now: () => 0, pivot: true });
+    const result = await recoverPage(ARTICLE_URL, { fetch: web.fetch, env: { OMC_PAGE_RECOVERY: '1' }, now: () => 0, pivot: true, resolve: publicHost });
 
     expect(result.tried).toContainEqual({ route: 'api-pivot', outcome: 'not_json' });
     expect(result.next.pivot).toEqual(['https://ex.com/graphql', 'https://ex.com/sitemap.xml']);
@@ -283,7 +286,7 @@ describe('recoverPage API-first pivot', () => {
       return { status: 404, url: String(url), arrayBuffer: async () => new ArrayBuffer(0) };
     };
 
-    const result = await recoverPage(ARTICLE_URL, { fetch, env: { OMC_PAGE_RECOVERY: '1' }, now: () => clock, pivot: true });
+    const result = await recoverPage(ARTICLE_URL, { fetch, env: { OMC_PAGE_RECOVERY: '1' }, now: () => clock, pivot: true, resolve: publicHost });
 
     expect(result.tried.filter((entry) => entry.route === 'api-pivot')).toHaveLength(3);
     expect(result.tried.at(-1)).toEqual({ route: 'budget', outcome: 'exhausted' });
@@ -296,7 +299,7 @@ describe('recoverPage API-first pivot', () => {
       fetch: web.fetch,
       env: { OMC_PAGE_RECOVERY: '1' },
       now: () => 0,
-      pivot: true,
+      pivot: true, resolve: publicHost,
     });
 
     expect(result).toMatchObject({ ok: false, code: 3 });
@@ -330,7 +333,7 @@ describe('recoverPage API-first pivot', () => {
       return null;
     });
 
-    const result = await recoverPage(ARTICLE_URL, { fetch: web.fetch, env: { OMC_PAGE_RECOVERY: '1' }, now: () => 0, pivot: true });
+    const result = await recoverPage(ARTICLE_URL, { fetch: web.fetch, env: { OMC_PAGE_RECOVERY: '1' }, now: () => 0, pivot: true, resolve: publicHost });
 
     expect(result.ok).toBe(false);
     const pivotTries = result.tried.filter((entry) => entry.route === 'api-pivot');
@@ -353,7 +356,7 @@ describe('recoverPage API-first pivot', () => {
       return followed;
     };
 
-    const result = await recoverPage(ARTICLE_URL, { fetch, env: { OMC_PAGE_RECOVERY: '1' }, now: () => 0, pivot: true });
+    const result = await recoverPage(ARTICLE_URL, { fetch, env: { OMC_PAGE_RECOVERY: '1' }, now: () => 0, pivot: true, resolve: publicHost });
 
     expect(requested).not.toContain(metadata);
     expect(result.ok).toBe(false);
@@ -365,7 +368,7 @@ describe('recoverPage API-first pivot', () => {
     const copy = page(6144, 'Just a moment...', feeds);
     const web = fakeWeb((url) => (url.startsWith(WAYBACK_DISCOVERY) ? null : url.startsWith('https://web.archive.org/') ? { body: copy } : null));
 
-    await recoverPage(ARTICLE_URL, { fetch: web.fetch, env: { OMC_PAGE_RECOVERY: '1' }, now: () => 0, pivot: true });
+    await recoverPage(ARTICLE_URL, { fetch: web.fetch, env: { OMC_PAGE_RECOVERY: '1' }, now: () => 0, pivot: true, resolve: publicHost });
 
     expect(web.urls().filter((url) => url.startsWith('https://ex.com/'))).toHaveLength(6);
     expect(web.urls().some((url) => url.endsWith('/graphql'))).toBe(false);
@@ -407,7 +410,7 @@ describe('recover-page main with --pivot and OMC_PAGE_RECOVERY=1', () => {
     const stdout = vi.spyOn(process.stdout, 'write').mockImplementation(() => true);
     const stderr = vi.spyOn(process.stderr, 'write').mockImplementation(() => true);
     try {
-      const code = await main([ARTICLE_URL, '--pivot'], { env: { OMC_PAGE_RECOVERY: '1' }, fetch: web.fetch });
+      const code = await main([ARTICLE_URL, '--pivot'], { env: { OMC_PAGE_RECOVERY: '1' }, fetch: web.fetch, resolve: publicHost });
       expect(code).toBe(0);
       expect(web.urls()).toContain('https://ex.com/api/a');
       expect(stderr.mock.calls.map((call) => String(call[0])).join('')).not.toContain('--pivot needs OMC_PAGE_RECOVERY=1');
@@ -416,6 +419,177 @@ describe('recover-page main with --pivot and OMC_PAGE_RECOVERY=1', () => {
       stderr.mockRestore();
     }
   });
+});
+
+describe('recoverPage pivot host check, redirects, leads, budget and array answers', () => {
+  const API_URL = 'https://ex.com/api/a';
+  const loopback = async () => [{ address: '127.0.0.1', family: 4 }];
+  const pivotOpts = (overrides) => ({ env: { OMC_PAGE_RECOVERY: '1' }, now: () => 0, pivot: true, resolve: publicHost, ...overrides });
+
+  it.each(['10.0.0.5', '127.0.0.1', '169.254.169.254', '100.64.0.1', '::1', 'fe80::1', 'fd12:3456::1', '::ffff:10.0.0.1', '::ffff:7f00:1', '::ffff:a9fe:a9fe'])(
+    'refuses a pivot whose host resolves to %s, and sends no request to it',
+    async (address) => {
+      const web = fakeWeb(() => null);
+      const result = await recoverPage(ARTICLE_URL, { fetch: web.fetch, ...pivotOpts({ resolve: async () => [{ address }] }) });
+
+      expect(result).toMatchObject({ ok: false, code: 3, next: { pivot: [] } });
+      expect(result.tried).toContainEqual({ route: 'pivot-dns', outcome: 'refused:private_address' });
+      expect(web.urls().some((url) => url.startsWith('https://ex.com/'))).toBe(false);
+    },
+  );
+
+  it('refuses a host with one private address among public ones', async () => {
+    const web = fakeWeb(() => null);
+    const resolve = async () => [{ address: '93.184.216.34' }, { address: '192.168.1.9' }];
+
+    const result = await recoverPage(ARTICLE_URL, { fetch: web.fetch, ...pivotOpts({ resolve }) });
+
+    expect(result.tried).toContainEqual({ route: 'pivot-dns', outcome: 'refused:private_address' });
+    expect(web.urls().some((url) => url.startsWith('https://ex.com/'))).toBe(false);
+  });
+
+  it.each([
+    ['a lookup error', async () => { throw new Error('ENOTFOUND'); }],
+    ['an empty answer', async () => []],
+  ])('refuses the pivot on %s, and sends no request to the host', async (_label, resolve) => {
+    const web = fakeWeb(() => null);
+
+    const result = await recoverPage(ARTICLE_URL, { fetch: web.fetch, ...pivotOpts({ resolve }) });
+
+    expect(result.tried).toContainEqual({ route: 'pivot-dns', outcome: 'refused:dns_failed' });
+    expect(web.urls().some((url) => url.startsWith('https://ex.com/'))).toBe(false);
+  });
+
+  it('resolves the blocked host once, and before the first pivot request', async () => {
+    const events = [];
+    const web = fakeWeb(() => null);
+    const fetch = async (url, init) => {
+      if (String(url).startsWith('https://ex.com/')) events.push('request');
+      return web.fetch(url, init);
+    };
+    const resolve = async (host) => {
+      events.push(`lookup:${host}`);
+      return [{ address: '93.184.216.34' }];
+    };
+
+    await recoverPage(ARTICLE_URL, { fetch, ...pivotOpts({ resolve }) });
+
+    expect(events.filter((event) => event.startsWith('lookup:'))).toEqual(['lookup:ex.com']);
+    expect(events.indexOf('lookup:ex.com')).toBeLessThan(events.indexOf('request'));
+  });
+
+  it('skips the host check with allowPrivate, so a host that resolves to loopback is queried', async () => {
+    const resolve = vi.fn(loopback);
+    const web = fakeWeb((url) => (url === API_URL ? { body: JSON.stringify({ text: 'x'.repeat(4096) }) } : null));
+
+    const result = await recoverPage(ARTICLE_URL, { fetch: web.fetch, ...pivotOpts({ resolve, allowPrivate: true }) });
+
+    expect(result).toMatchObject({ ok: true, route: 'api-pivot', source: API_URL });
+    expect(resolve).not.toHaveBeenCalled();
+  });
+
+  it('does not follow a redirect from a pivot candidate: the target is neither looked up nor requested', async () => {
+    const calls = [];
+    const fetch = async (url, init = {}) => {
+      calls.push(`fetch:${url}`);
+      if (String(url) === API_URL) {
+        calls.push(`redirect:${init.redirect}`);
+        return new globalThis.Response('', { status: 302, headers: { location: 'https://internal.example/x' } });
+      }
+      return new globalThis.Response('', { status: 404 });
+    };
+    const resolve = async (host) => {
+      calls.push(`lookup:${host}`);
+      return [{ address: '93.184.216.34' }];
+    };
+
+    const result = await recoverPage(ARTICLE_URL, { fetch, ...pivotOpts({ resolve }) });
+
+    expect(result.tried).toContainEqual({ route: 'api-pivot', outcome: 'error' });
+    expect(calls).toContain('redirect:manual');
+    expect(calls.some((call) => call.includes('internal.example'))).toBe(false);
+  });
+
+  it('settles an API or .json address that answered HTML, so it is not listed as a lead', async () => {
+    const web = fakeWeb((url) => (url === API_URL || url === 'https://ex.com/a.json' ? { body: page(6144) } : null));
+
+    const result = await recoverPage(ARTICLE_URL, { fetch: web.fetch, ...pivotOpts() });
+
+    expect(result.tried).toContainEqual({ route: 'api-pivot', outcome: 'not_json' });
+    expect(result.next.pivot).toEqual(['https://ex.com/graphql']);
+  });
+
+  it('keeps an alternate feed that answered HTML as a lead', async () => {
+    const copy = page(6144, 'Just a moment...', '<link rel="alternate" type="application/rss+xml" href="/feed.xml">');
+    const web = fakeWeb((url) => {
+      if (url.startsWith(WAYBACK_DISCOVERY)) return { body: waybackSnapshot() };
+      if (url.startsWith('https://web.archive.org/web/')) return { body: copy };
+      if (url === 'https://ex.com/feed.xml') return { body: page(6144) };
+      return null;
+    });
+
+    const result = await recoverPage(ARTICLE_URL, { fetch: web.fetch, ...pivotOpts() });
+
+    expect(result.tried).toContainEqual({ route: 'api-pivot', outcome: 'not_json' });
+    expect(result.next.pivot).toEqual(['https://ex.com/graphql', 'https://ex.com/feed.xml']);
+  });
+
+  it('does not take a JSON array of a usable size as a pivot hit', async () => {
+    const array = JSON.stringify(Array.from({ length: 300 }, (_, id) => ({ id, title: 'post' })));
+    expect(validateBody(new TextEncoder().encode(array), 'api_pivot', ARTICLE_URL)).toBe('not_json');
+    const web = fakeWeb((url) => (url === API_URL ? { body: array } : null));
+
+    const result = await recoverPage(ARTICLE_URL, { fetch: web.fetch, ...pivotOpts() });
+
+    expect(result.ok).toBe(false);
+    expect(result.tried).toContainEqual({ route: 'api-pivot', outcome: 'not_json' });
+  });
+
+  it('drops the archive budget mark when the pivot starts on its own budget and succeeds', async () => {
+    let clock = 0;
+    const fetch = async (url) => {
+      const target = String(url);
+      if (target.startsWith(WAYBACK_DISCOVERY)) clock += 91_000; // the archive phase spends the whole 90 s budget
+      if (target === API_URL) return new globalThis.Response(JSON.stringify({ text: 'x'.repeat(4096) }), { status: 200 });
+      return new globalThis.Response('', { status: 404 });
+    };
+
+    const result = await recoverPage(ARTICLE_URL, { fetch, ...pivotOpts({ now: () => clock }) });
+
+    expect(result).toMatchObject({ ok: true, route: 'api-pivot', source: API_URL });
+    expect(result.tried).toEqual([{ route: 'api-pivot', outcome: 'ok' }]);
+  });
+
+  it('keeps one budget mark when the archive phase and the pivot both run out of time', async () => {
+    let clock = 0;
+    const fetch = async (url) => {
+      const target = String(url);
+      if (target.startsWith(WAYBACK_DISCOVERY)) clock += 91_000;
+      if (target.startsWith('https://ex.com/')) clock += 30_000; // each pivot request costs 30 s
+      return new globalThis.Response('', { status: 404 });
+    };
+
+    const result = await recoverPage(ARTICLE_URL, { fetch, ...pivotOpts({ now: () => clock }) });
+
+    expect(result.tried.filter((entry) => entry.route === 'budget')).toEqual([{ route: 'budget', outcome: 'exhausted' }]);
+    expect(result.tried.at(-1)).toEqual({ route: 'budget', outcome: 'exhausted' });
+  });
+});
+
+describe('isPrivateAddress', () => {
+  it.each(['10.1.2.3', '127.0.0.1', '169.254.0.1', '172.16.0.1', '172.31.255.255', '192.168.0.1', '100.64.0.1', '0.0.0.0', '::', '::1', 'fe80::1', 'fd00::1', 'fc00::1', '::127.0.0.1', '::ffff:127.0.0.1', '::ffff:7f00:1', '::ffff:a9fe:a9fe', '64:ff9b::a00:1', 'not-an-address'])(
+    'treats %s as private',
+    (address) => {
+      expect(isPrivateAddress(address)).toBe(true);
+    },
+  );
+
+  it.each(['93.184.216.34', '172.32.0.1', '100.128.0.1', '2606:2800:220:1::1', '::ffff:93.184.216.34', '64:ff9b::5db8:d822'])(
+    'treats %s as public',
+    (address) => {
+      expect(isPrivateAddress(address)).toBe(false);
+    },
+  );
 });
 
 describe('pivotCandidates', () => {
