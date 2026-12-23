@@ -1505,7 +1505,7 @@ async function drainAdapterInbound(
 }
 
 /** Injects every queued reply that is due. Called once per poll cycle while OMC_CHANNELS_OPS=1 or a webhook channel runs. */
-async function drainIngressQueue(
+export async function drainIngressQueue(
   config: ReplyListenerDaemonConfig,
   state: ReplyListenerState,
   rateLimiter: RateLimiter,
