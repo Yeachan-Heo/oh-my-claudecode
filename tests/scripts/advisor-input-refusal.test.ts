@@ -51,9 +51,14 @@ describe('advisor input: the name rules of a write', () => {
     },
   );
 
-  it('still refuses a target on another drive, for verifyTarget', () => {
-    const verdict = verifyTarget('D:\\repo\\out\\f.md', 'c:\\repo', { realpathFn: (p) => p, platform: 'win32' });
+  // The name lies under the base, so the lexical check passes; the directory resolves to another drive, and only the drive letter
+  // comparison of verifyTarget refuses it.
+  it('still refuses a target whose directory resolves to another drive, for verifyTarget', () => {
+    const verdict = verifyTarget('C:\\repo\\out\\f.md', 'C:\\repo', {
+      realpathFn: (p) => (p === 'C:\\repo\\out' ? 'D:\\repo\\out' : p),
+      platform: 'win32',
+    });
 
-    expect(verdict.refusal).toMatch(/outside the worktree/);
+    expect(verdict.refusal).toMatch(/leads outside the worktree/);
   });
 });
