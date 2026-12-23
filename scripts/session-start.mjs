@@ -2030,18 +2030,16 @@ async function main() {
       // validateCwd stops before HOME, which can itself be a checkout. Resolve
       // read-only advisory roots inside the workers, without redirecting cleanup.
       const advisories = await absorbedAdvisoryMessages({ directory: rawDirectory }, data.session_id || data.sessionId || '');
-      // Finished media jobs live under the same non-git root as the advisories above.
-      const mediaBlock = await mediaStartBlock(unscopedOmcRoot);
+      // Finished media jobs live under the state root the media tool writes to, the one the workspace path resolves.
+      const mediaBlock = isTopLevelSession(data) ? await mediaStartBlock(await resolveOmcStateRoot(rawDirectory)) : null;
       // The beads hint only reads the directory and its git root, so it runs here too, without a workspace marker.
       const beads = await settledStep(beadsDetectMessage({ cwd: rawDirectory, env: process.env }));
-      const additionalContext = buildSessionStartAdditionalContext([
-        compaction.context ? cleanBlock(compaction.context) : '',
-        ...advisories,
-        mediaBlock?.full ?? '',
-        await whatsNewNoticeMessage(),
-        beads,
-      ].filter(Boolean));
-      if (mediaBlock) commitDeliveredStartBlocks([mediaBlock], [mediaBlock.full], additionalContext);
+      const beforeMedia = [compaction.context ? cleanBlock(compaction.context) : '', ...advisories].filter(Boolean);
+      const afterMedia = [await whatsNewNoticeMessage(), beads].filter(Boolean);
+      // The media notice is delivered only when it fits the final context, as in the workspace path.
+      const mediaDelivered = mediaBlock ? fitStartBlocks([...beforeMedia, ...afterMedia], [mediaBlock], resolveSessionStartContextBudget()) : [];
+      const additionalContext = buildSessionStartAdditionalContext([...beforeMedia, ...mediaDelivered, ...afterMedia]);
+      if (mediaDelivered.length > 0) commitDeliveredStartBlocks([mediaBlock], mediaDelivered, additionalContext);
       if (additionalContext || noWorkspaceMessage) {
         console.log(JSON.stringify({
           continue: true,
@@ -2670,7 +2668,7 @@ ${contextText ? cleanBlock(cleanContent.replace(/\r\n/g, '\n')) : cleanContent}
 
     // Finished media jobs (OMC_ENABLE_TOOLS=media): a child step reads the notice. Its jobs are marked delivered below only once the
     // notice is in the final context; otherwise the next start reports them again. Without the media group nothing is forked.
-    const mediaBlock = await mediaStartBlock(omcRoot);
+    const mediaBlock = isTopLevelSession(data) ? await mediaStartBlock(omcRoot) : null;
     const mediaDelivered = mediaBlock ? fitStartBlocks(messages, [mediaBlock], resolveSessionStartContextBudget()) : [];
     if (mediaDelivered.length > 0) {
       messages = [...messages, ...mediaDelivered];
