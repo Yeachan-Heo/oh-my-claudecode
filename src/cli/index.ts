@@ -81,6 +81,7 @@ import { capabilitiesCheckCommand, capabilitiesLockCommand } from './commands/ca
 import { tddGuardInitCommand } from './commands/tdd-guard.js';
 import { publicCheckCommand } from './commands/public-check.js';
 import { sessionSearchCommand } from './commands/session-search.js';
+import { registerMeetCommand } from './commands/meet.js';
 import { sessionFrictionReportCommand } from './commands/session-friction-report.js';
 import { SPARKSHELL_USAGE, sparkshellCommand } from './commands/sparkshell.js';
 import { memoryDirectivesListCommand, memoryDirectivesRemoveCommand } from './commands/memory-directives.js';
@@ -329,6 +330,8 @@ Requirements:
   .action(async () => {
     await interopCommand();
   });
+
+registerMeetCommand(program);
 
 /**
  * Ask command - Run provider advisor prompt (claude|gemini)

@@ -79,6 +79,7 @@ import {
 } from "./telegram-voice.js";
 
 import type { ReplyConfig, XReplyConfig } from "./types.js";
+import type { DiscordVoiceSession } from "../meetings/discord-voice.js";
 import { getReplyConfig, parseMentionAllowedMentions } from "./config.js";
 import { keyShapesEnabled, redactedPrefix, redactedPreview, redactTokens } from "./redact.js";
 import {
@@ -1290,6 +1291,9 @@ async function discordBotAccountId(token: string): Promise<string> {
 /** Track when to back off Discord polling due to rate limits */
 let discordBackoffUntil = 0;
 
+/** Voice channel of the meetings feature; null unless OMC_MEETINGS=1 and OMC_DISCORD_VOICE=1. */
+let discordVoice: DiscordVoiceSession | null = null;
+
 /**
  * Poll Discord for new replies and inject them.
  */
@@ -1351,7 +1355,7 @@ export async function pollDiscord(
 
     const messages = (await response.json()) as Array<{
       id: string;
-      author: { id: string; username?: string };
+      author: { id: string; username?: string; bot?: boolean };
       content: string;
       message_reference?: { message_id: string };
       referenced_message?: { author: { id: string; bot?: boolean } } | null;
@@ -2112,6 +2116,31 @@ export async function recordDaemonStartIdentity(
 /**
  * Main daemon polling loop
  */
+/**
+ * Starts the Discord voice channel when both switches are on and a bot token is set. Resolves with the session, or with
+ * null when the channel stays off or fails to start. A start failure is logged and never ends the poll loop. The
+ * channel's own log lines (speech recognition, /vc) go to the same log, not to the stderr of the detached daemon.
+ */
+export async function startDiscordVoiceChannel(
+  discordBotToken: string | undefined,
+  authorizedDiscordUserIds: string[],
+  env: NodeJS.ProcessEnv,
+  logMessage: (message: string) => void,
+): Promise<DiscordVoiceSession | null> {
+  if (!discordBotToken || env.OMC_MEETINGS !== "1" || env.OMC_DISCORD_VOICE !== "1") return null;
+  try {
+    const { discordVoiceEnabled, discordVoiceConfigFromEnv, productionDeps, startDiscordVoice } = await import("../meetings/discord-voice.js");
+    if (!discordVoiceEnabled()) return null;
+    return await startDiscordVoice(discordVoiceConfigFromEnv(env, authorizedDiscordUserIds, discordBotToken), {
+      ...productionDeps(),
+      log: (message: string) => logMessage(redactTokens(message)),
+    });
+  } catch (e: unknown) {
+    logMessage(`WARN: Discord voice channel not started: ${redactTokens(e instanceof Error ? e.message : String(e))}`);
+    return null;
+  }
+}
+
 async function pollLoop(): Promise<void> {
   log("Reply listener daemon starting poll loop");
   const agentCredentials = takeAgentCredentials();
@@ -2141,6 +2170,12 @@ async function pollLoop(): Promise<void> {
 
   const rateLimiter = new RateLimiter(config.rateLimitPerMinute);
   let lastPruneAt = Date.now();
+
+  // Discord voice channel (/vc, transcript). Not awaited: the gateway connect must not hold the poll loop.
+  startDiscordVoiceChannel(config.discordBotToken, config.authorizedDiscordUserIds, process.env, log).then((session) => {
+    discordVoice = session;
+    if (session) log("Discord voice channel started");
+  });
 
   // Start Slack Socket Mode listener if configured
   let slackSocket: import("./slack-socket.js").SlackSocketClient | null = null;
@@ -2298,6 +2333,8 @@ async function pollLoop(): Promise<void> {
   const shutdown = () => {
     log("Shutdown signal received");
     state.isRunning = false;
+    discordVoice?.stop();
+    discordVoice = null;
     if (slackSocket) {
       slackSocket.stop();
       slackSocket = null;

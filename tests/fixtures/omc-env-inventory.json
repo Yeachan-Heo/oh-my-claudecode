@@ -326,6 +326,22 @@
       "class": "internal"
     },
     {
+      "name": "OMC_DISCORD_VOICE",
+      "class": "public"
+    },
+    {
+      "name": "OMC_DISCORD_VOICE_AUTOJOIN",
+      "class": "public"
+    },
+    {
+      "name": "OMC_DISCORD_VOICE_CHANNELS",
+      "class": "public"
+    },
+    {
+      "name": "OMC_DISCORD_VOICE_FOLLOW",
+      "class": "public"
+    },
+    {
       "name": "OMC_DISCORD_WEBHOOK_URL",
       "class": "internal"
     },
@@ -799,6 +815,10 @@
     },
     {
       "name": "OMC_MEDIA_UNDERSTANDING",
+      "class": "public"
+    },
+    {
+      "name": "OMC_MEETINGS",
       "class": "public"
     },
     {
