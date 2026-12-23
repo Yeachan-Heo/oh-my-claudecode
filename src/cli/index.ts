@@ -74,9 +74,9 @@ import {
   jevOnnxVerifyCommand,
 } from './commands/jev-onnx.js';
 import { presenceCommand } from './commands/presence.js';
+import { compressSimulateCommand, compressStatsCommand } from './commands/compress.js';
 import { prPrecheckCommand } from './commands/pr-precheck.js';
 import { verifyPrCommand } from './commands/verify-pr.js';
-import { compressSimulateCommand, compressStatsCommand } from './commands/compress.js';
 import { advisorCommand } from './commands/advisor.js';
 import { capabilitiesCheckCommand, capabilitiesLockCommand } from './commands/capabilities.js';
 import { publicCheckCommand } from './commands/public-check.js';

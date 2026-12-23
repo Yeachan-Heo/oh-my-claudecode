@@ -1609,6 +1609,7 @@ Marketplace/plugin installs compact the native plugin `skills/*/SKILL.md` files 
 | `loft`                    | Shipyard shape-before-steel discipline: throwaway artifacts answer design questions | `/oh-my-claudecode:loft`              |
 | `map`                     | The yard's skill map: which skill owns which job, in delivery-loop order; routes, never executes | `/oh-my-claudecode:map`                  |
 | `mcp-setup`               | Retired in 5.0.0; stub points to Claude Code MCP configuration                 | `/oh-my-claudecode:mcp-setup`               |
+| `mem-search`              | Manual three-step search of prior session transcripts (search, timeline, get) through the opt-in `mem` tool group | `/oh-my-claudecode:mem-search`              |
 | `merge-readiness`         | Retired in 5.0.0; stub points to `omc-review`                                      | `/oh-my-claudecode:merge-readiness`         |
 | `mcp-call`                | Call MCP server tools from the shell with `omc mcp`; mcporter only for OAuth, a daemon or codegen | `/oh-my-claudecode:mcp-call`             |
 | `mem-search`              | Manual three-step search of prior session transcripts (search, timeline, get) through the opt-in `mem` tool group | `/oh-my-claudecode:mem-search`              |

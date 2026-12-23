@@ -16,6 +16,7 @@ const doc = readFileSync(join(PROJECT_ROOT, 'docs/TOOLS.md'), 'utf-8');
 const SAVED = process.env.OMC_TASK_LIST;
 const SAVED_ENABLE = process.env.OMC_ENABLE_TOOLS;
 const SAVED_WIKI_GRAPH = process.env.OMC_WIKI_GRAPH;
+const SAVED_OUTPUT_INDEX = process.env.OMC_OUTPUT_INDEX;
 const SAVED_SEMANTIC = process.env.OMC_SEMANTIC_INDEX;
 
 async function loadRegistry(taskList: string | undefined, enableTools?: string, wikiGraph?: string, outputIndex?: string) {
@@ -38,6 +39,8 @@ afterEach(() => {
   else process.env.OMC_ENABLE_TOOLS = SAVED_ENABLE;
   if (SAVED_WIKI_GRAPH === undefined) delete process.env.OMC_WIKI_GRAPH;
   else process.env.OMC_WIKI_GRAPH = SAVED_WIKI_GRAPH;
+  if (SAVED_OUTPUT_INDEX === undefined) delete process.env.OMC_OUTPUT_INDEX;
+  else process.env.OMC_OUTPUT_INDEX = SAVED_OUTPUT_INDEX;
   if (SAVED_SEMANTIC === undefined) delete process.env.OMC_SEMANTIC_INDEX;
   else process.env.OMC_SEMANTIC_INDEX = SAVED_SEMANTIC;
   vi.resetModules();

@@ -21,7 +21,7 @@ const SWITCHES = [
   'OMC_AGENT_RESULT',
   'CLAUDE_CODE_SESSION_ID',
 ] as const;
-const SANDBOX_ENV = { OMC_ENABLE_TOOLS: 'sandbox', OMC_OUTPUT_INDEX: '1' };
+const SANDBOX_ENV = { OMC_ENABLE_TOOLS: 'sandbox-run', OMC_OUTPUT_INDEX: '1' };
 const STORED_ENV = { ...SANDBOX_ENV, OMC_STORED_SOURCE: '1' };
 const SHA_IN_TEXT = /sha=([0-9a-f]{12})/;
 const bytes = (text: string) => Buffer.byteLength(text, 'utf8');

@@ -1,6 +1,7 @@
 /**
- * Runs one program of the sandbox tools in a child process of the project. The program is written to stdin: python and
- * node read it from `-`, bash with `-s`. The child leads a process group of its own, so a timeout ends everything it started.
+ * Runs one program of the sandbox tools in a child process of the project. python and node read the program from stdin (`-`).
+ * bash gets it as an argument (`-c`) and its stdin is closed: a command that reads stdin cannot take the rest of a program.
+ * The child leads a process group of its own, so a timeout ends everything it started.
  */
 
 import { spawn } from 'node:child_process';
@@ -25,10 +26,10 @@ export interface RunResult {
   cut: boolean;
 }
 
-const INTERPRETERS: Record<SandboxLanguage, { command: string; args: string[] }> = {
-  python: { command: process.platform === 'win32' ? 'python' : 'python3', args: ['-'] },
-  node: { command: process.execPath, args: ['-'] },
-  bash: { command: 'bash', args: ['-s'] },
+const INTERPRETERS: Record<SandboxLanguage, { command: string; args: string[]; codeInArgs: boolean }> = {
+  python: { command: process.platform === 'win32' ? 'python' : 'python3', args: ['-'], codeInArgs: false },
+  node: { command: process.execPath, args: ['-'], codeInArgs: false },
+  bash: { command: 'bash', args: ['-c'], codeInArgs: true },
 };
 
 /**
@@ -36,11 +37,11 @@ const INTERPRETERS: Record<SandboxLanguage, { command: string; args: string[] }>
  * to the environment of the child.
  */
 export function runProgram(language: SandboxLanguage, code: string, extraEnv: Record<string, string> = {}): Promise<RunResult> {
-  const { command, args } = INTERPRETERS[language];
+  const { command, args, codeInArgs } = INTERPRETERS[language];
   return new Promise((resolve, reject) => {
     const cwd = validateWorkingDirectory();
     const env = { ...process.env, ...extraEnv };
-    const child = spawn(command, args, { cwd, env, detached: true, stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true });
+    const child = spawn(command, codeInArgs ? [...args, code] : args, { cwd, env, detached: true, stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true });
     const out: Buffer[] = [];
     const err: Buffer[] = [];
     let outSize = 0;
@@ -88,6 +89,7 @@ export function runProgram(language: SandboxLanguage, code: string, extraEnv: Re
     child.on('close', (exitCode) => answer(exitCode));
     // The program may exit before it reads its stdin; that write error is not a failure of the run.
     child.stdin.on('error', () => {});
-    child.stdin.end(code);
+    if (codeInArgs) child.stdin.end();
+    else child.stdin.end(code);
   });
 }

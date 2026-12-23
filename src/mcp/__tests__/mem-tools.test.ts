@@ -20,7 +20,7 @@ let savedClaudeConfigDir: string | undefined;
 let savedStateDir: string | undefined;
 
 function line(sessionId: string, timestamp: string, text: string): string {
-  return JSON.stringify({ type: 'user', sessionId, timestamp, message: { role: 'user', content: text } });
+  return JSON.stringify({ type: 'user', sessionId, timestamp, cwd: PROJECT_ROOT, message: { role: 'user', content: text } });
 }
 
 function callTool(name: string, args: Record<string, unknown>) {

@@ -97,11 +97,12 @@ const BUDGET_BYTES: Record<string, number> = {
   encoding: 2000,
   acp: 900,
   binary: 2500,
-  sandbox: 4400,
+  sandbox: 2000,
   effect: 1300,
   artifact: 1800,
   channels: 1500,
   mem: 2400,
+  'sandbox-run': 2400,
   // The group's built-in entries only (custom_tools_reload, 446 bytes with its destructive hint and its description): the user's
   // tools are read at start-up and are not part of the fixed budget.
   custom: 450,
