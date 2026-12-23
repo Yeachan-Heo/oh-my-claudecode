@@ -841,6 +841,9 @@ export async function executeTeamApiOperation(
           return { ok: false, operation, error: { code: 'invalid_input', message: 'team_name, from_worker, to_worker, body are required' } };
         }
 
+        const config = await teamReadConfig(teamName, cwd);
+        if (!config) throw new Error(`Team ${teamName} not found`);
+
         let message: Awaited<ReturnType<typeof sendDirectMessage>> | null = null;
         const target = await findWorkerDispatchTarget(teamName, toWorker, cwd);
         const notificationOutcome = await queueDirectMailboxMessage({

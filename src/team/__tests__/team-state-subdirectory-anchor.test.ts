@@ -199,14 +199,14 @@ describe('team state created from a repository subdirectory', () => {
       const cleanup = await executeTeamApiOperation('cleanup', { team_name: TEAM }, other);
       expect(cleanup).toMatchObject({ ok: false, operation: 'cleanup' });
 
-      // A send from another identity may persist into that identity's own
-      // state; the invariant asserted here is that the team's state is untouched.
-      await executeTeamApiOperation('send-message', {
+      const sent = await executeTeamApiOperation('send-message', {
         team_name: TEAM,
         from_worker: 'leader-fixed',
         to_worker: WORKER,
         body: 'message from elsewhere',
       }, other);
+      expect(sent).toMatchObject({ ok: false, operation: 'send-message' });
+      expect(existsSync(teamRootAt(other))).toBe(false);
     }
 
     expect(runtimeMocks.shutdownTeamV2).not.toHaveBeenCalled();
