@@ -1,5 +1,5 @@
 import { execFileSync, spawnSync } from 'node:child_process';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { afterAll, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -194,6 +194,23 @@ describe('change window install and uninstall', () => {
 
     expect(changeWindowUninstall({ cwd: moved, out: captured().out })).toBe(0);
     expect(gitResult(moved, ['config', '--local', '--get', 'core.hooksPath']).status).toBe(1);
+  });
+
+  it('uninstall in a copied repository removes the window that the original listed for it', () => {
+    const repo = makeRepo();
+    stageFile(repo, 'a.txt');
+    setNow(AFTER);
+    git(repo, ['commit', '-q', '-m', 'first']);
+    expect(changeWindowInstall({ cwd: repo, ...WEEKDAY_WINDOW, out: captured().out })).toBe(0);
+
+    const copy = join(mkdtempSync(join(tmpdir(), 'omc-change-window-copy-')), 'copy');
+    dirs.push(dirname(copy));
+    cpSync(repo, copy, { recursive: true });
+    expect(changeWindowInstall({ cwd: copy, ...WEEKDAY_WINDOW, out: captured().out })).toBe(0);
+
+    expect(changeWindowUninstall({ cwd: copy, out: captured().out })).toBe(0);
+    expect(gitResult(copy, ['config', '--local', '--get', 'core.hooksPath']).status).toBe(1);
+    expect(changeWindowVerify({ cwd: repo, out: captured().out })).toBe(0);
   });
 
   it('does not keep a window hooks path spelled relative with a trailing slash as the previous one', () => {

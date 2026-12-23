@@ -330,6 +330,14 @@ function stateDirOf(root) {
   return join(root, STATE_DIR);
 }
 
+// A worktree listed in the locator belongs to this repository only when its git common directory is ours. A copied .git (cp -r)
+// still lists the worktrees of the original, and uninstall in the copy must not keep the window for them.
+function isOwnWorktree(root, worktree) {
+  if (worktree === root) return true;
+  const common = gitOptional(worktree, ['rev-parse', '--git-common-dir']);
+  return common !== null && resolve(worktree, common.replace(/\n$/, '')) === commonDirOf(root);
+}
+
 // The hooks, the SSH wrapper and the locator are shared by every worktree of the repository, so they live in the git common
 // directory. Removing a worktree or running `git clean` in one does not remove them, so git keeps running the replaced hooks.
 function commonDirOf(root) {
@@ -430,6 +438,7 @@ export function installChangeWindow(root, config) {
       worktrees: [],
     };
   } else {
+    locator.worktrees = locator.worktrees.filter((worktree) => isOwnWorktree(root, worktree));
     adoptUserWiring(root, locator);
   }
   repairLocator(root, locator);
@@ -485,7 +494,7 @@ export function uninstallChangeWindow(root) {
   if (locator === null) return { installed: false, remaining: [], left: [] };
   const installed = locator.worktrees.includes(root);
   rmSync(configOf(root), { force: true });
-  locator.worktrees = locator.worktrees.filter((worktree) => worktree !== root && existsSync(configOf(worktree)));
+  locator.worktrees = locator.worktrees.filter((worktree) => worktree !== root && existsSync(configOf(worktree)) && isOwnWorktree(root, worktree));
   if (locator.worktrees.length > 0) {
     adoptUserWiring(root, locator);
     syncSshWiring(root, locator, scriptPath(ENTRY_NAME));
