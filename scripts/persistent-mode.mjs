@@ -21,6 +21,8 @@ import {
   closeSync,
 } from "fs";
 import { stripLeadingUtf8Bom } from './lib/utf8-bom.mjs';
+import { recordTurnCompleted } from './lib/coordinator-events.mjs';
+import { clearDeckEntry } from './lib/deck-events.mjs';
 import { createHash } from "node:crypto";
 import { spawn, spawnSync } from "child_process";
 import { join, dirname, resolve, normalize, sep } from "path";
@@ -45,6 +47,12 @@ const SAFE_CONTINUE = { continue: true, suppressOutput: true };
 // checkAutoresearch returns this for a terminal mission only under OMC_STOP_GATE_INACTIVE_FALLTHROUGH=1: the lower-priority
 // checks (team, OMC Teams) run first, and the release is the fallback. A distinct object, so it is never mistaken for SAFE_CONTINUE.
 const AUTORESEARCH_INACTIVE = { continue: true, suppressOutput: true };
+
+// One turn ends once: the coordinator's turn_completed row is written by the first exit that ends the turn.
+let turnRecorded = false;
+// The Stop input of this run, once it is read. Declared here, not beside recordTurnEnd(): the skip path and the safety timer
+// call writeSafeContinue(), which reads it through recordTurnEnd(), before the module reaches a later declaration (TDZ ReferenceError).
+let stopInput = null;
 // Below the 20 s hooks.json timeout minus the run.cjs cushion (1.5 s on Windows), so that the
 // Jev requests and the bridge delegation of one Stop event are not cut by this watchdog.
 const DEFAULT_SAFETY_TIMEOUT_MS = 18000;
@@ -155,6 +163,8 @@ function writeSafeContinue(onFlushed) {
     return;
   }
   safeContinueStarted = true;
+  // The safety exits (the watchdog, an exception in main) end the turn too, so they record it like an emitted release.
+  recordTurnEnd();
   const finish = () => {
     if (safeContinueFlushed) return;
     safeContinueFlushed = true;
@@ -1941,10 +1951,22 @@ const wholeTexts = [];
 // With the switch on, every text that a Stop output carries is cleaned and bounded here, at the one place where the hook emits, so
 // that no branch (a delegation to the bridge, a fallback, a tool error notice, a workflow stage prompt) can skip it. With the
 // switch off the output is written as it is.
-function emit(output) {
+// A release (an output that lets the Stop through) ends the turn, and the turn is recorded in the session coordinator's log from
+// here, so every release path records it, not only the last one. A block never ends the turn. turnEnds: false is for the one
+// release that leaves the turn open (owned async work still running). Before stopInput is read (skip path, safety timer during
+// module load) it is null, so nothing is recorded and no ReferenceError is thrown.
+function recordTurnEnd() {
+  if (turnRecorded || !stopInput) return;
+  turnRecorded = true;
+  recordTurnCompleted(stopInput); // a no-op unless the session is coordinated or registered; never throws
+}
+
+function emit(output, { turnEnds = true } = {}) {
   if (terminalExitStarted) return;
   stopBlocking = output?.decision === 'block';
   console.log(JSON.stringify(contextText ? contextText.cleanHookOutput(output, { whole: wholeTexts }) : output));
+  // A release (continue true) and a stop of the host (continue false) both end the turn; a block keeps it running.
+  if (turnEnds && (output?.continue === true || output?.continue === false) && output.decision !== "block") recordTurnEnd();
 }
 
 // The reviewer prompt that the bridge composes quotes the original task, the completion claim and the earlier reviewer feedback
@@ -2049,6 +2071,9 @@ async function main() {
       writeSafeContinue();
       return;
     }
+    stopInput = data;
+    // The turn ended: no permission, question or idle prompt of it is pending any more, whether or not this Stop blocks.
+    clearDeckEntry(data.session_id || data.sessionId);
     herdrStopInput = data;
     setJevSessionId(data.session_id || data.sessionId, data.agent_id || data.agentId);
 
@@ -2105,7 +2130,7 @@ async function main() {
     }
 
     if (hasPendingOwnedAsyncWork(stateDir, sessionId, subagentTrackingPath, data)) {
-      emit({ continue: true, suppressOutput: true });
+      emit({ continue: true, suppressOutput: true }, { turnEnds: false });
       return;
     }
 

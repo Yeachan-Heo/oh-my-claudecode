@@ -25,11 +25,12 @@ const processIdentity = vi.hoisted(() => ({
   getProcessStartIdentity: vi.fn(async () => 'test-process-start'),
   isProcessIdentityLive: vi.fn(async () => 'dead' as const),
 }));
+const actionRunnerDefault = vi.hoisted(() => async (_context: unknown, execute: () => Promise<void>) => {
+  await execute();
+  return { code: 'completed', completed: true };
+});
 const actionRunner = vi.hoisted(() => ({
-  runSessionEndAction: vi.fn(async (_context: unknown, execute: () => Promise<void>) => {
-    await execute();
-    return { code: 'completed', completed: true };
-  }),
+  runSessionEndAction: vi.fn(actionRunnerDefault),
 }));
 
 const releaseFaults = vi.hoisted(() => ({ remaining: 0, stallMs: 0, calls: 0 }));
@@ -55,7 +56,18 @@ vi.mock('../cleanup-manifest.js', async (importOriginal) => {
   };
 });
 vi.mock('../../../platform/process-utils.js', () => processIdentity);
-vi.mock('../action-runner.js', () => actionRunner);
+vi.mock('../action-runner.js', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../action-runner.js')>()),
+  ...actionRunner,
+}));
+vi.mock('../../../lib/presence.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../../lib/presence.js')>();
+  return { ...actual, readSessionEndPresence: vi.fn(async () => ({ state: 'active' as const, source: 'cmd' as const, idleSeconds: 3 })) };
+});
+vi.mock('../../../notifications/config.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../../notifications/config.js')>();
+  return { ...actual, getNotificationConfig: vi.fn(actual.getNotificationConfig) };
+});
 // executeSpawnNext must never reach the real spawn in tests; the self-heal test
 // asserts the backstop hands the enqueued chain to it.
 vi.mock('../spawn-next.js', async (importOriginal) => {
@@ -65,8 +77,11 @@ vi.mock('../spawn-next.js', async (importOriginal) => {
 
 import { claimSessionEndAction, claimSessionEndJob, isManifestTerminal, sessionEndJobPath, sessionEndJobsDirectory, markSessionEndActionRunner, mutateSessionEndJob, releaseSessionEndJob, prepareCoreManifest, readSessionEndJob, sealCoreManifest, sealWikiManifest, takeSessionEndDiscoveryPage } from '../cleanup-manifest.js';
 import { processSessionEndWorker, reconcileSessionEndJobs, workerEnvironment } from '../worker.js';
+import { runnerEnvironment } from '../action-runner.js';
 import { AFK_INCLUDE_USER_SETTINGS_ENV, executeSpawnNext } from '../spawn-next.js';
 import { getGlobalOmcStateRoot } from '../../../utils/paths.js';
+import { readSessionEndPresence } from '../../../lib/presence.js';
+import { getNotificationConfig } from '../../../notifications/config.js';
 
 const directories: string[] = [];
 let previousHome: string | undefined;
@@ -88,6 +103,7 @@ afterEach(() => {
   releaseFaults.stallMs = 0;
   releaseFaults.calls = 0;
   reapHooks.afterReap = null;
+  actionRunner.runSessionEndAction.mockImplementation(actionRunnerDefault);
   processIdentity.getProcessStartIdentity.mockResolvedValue('test-process-start');
   for (const directory of directories.splice(0)) rmSync(directory, { recursive: true, force: true });
   vi.useRealTimers();
@@ -360,12 +376,6 @@ describe('SessionEnd durable worker', () => {
   it('producer-absent self-heal: enqueued chain advances via executeSpawnNext after grace', async () => {
     vi.useFakeTimers();
     vi.stubEnv(AFK_INCLUDE_USER_SETTINGS_ENV, '0');
-    // mockResolvedValue in earlier tests replaces the executing hoisted mock;
-    // restore the behavior that runs executeSessionEndAction's callback.
-    actionRunner.runSessionEndAction.mockImplementation(async (_context: unknown, execute: () => Promise<void>) => {
-      await execute();
-      return { code: 'completed', completed: true };
-    });
     const directory = project();
     const sessionId = 'selfheal-chain-advance';
     const chain = { outcome: 'success', reason: 'prompt_input_exit', routeTable: { 'success:*': { stage: 'launch', skill: 'launch' } }, sessionId, intentId: 'i-selfheal', includeUserSettings: true };
@@ -394,13 +404,12 @@ describe('SessionEnd durable worker', () => {
     expect(vi.mocked(executeSpawnNext)).toHaveBeenCalledTimes(1);
     expect(vi.mocked(executeSpawnNext)).toHaveBeenCalledWith(chain, directory);
     expect(readSessionEndJob(directory, sessionId)!.actions['spawn-next']).toMatchObject({ status: 'completed', attempts: 1 });
-    // Restore the mock shape later tests in this file inherit (mock
-    // implementations survive clearAllMocks).
-    actionRunner.runSessionEndAction.mockResolvedValue({ code: 'completed', completed: true });
   });
 
   it('fails closed after grace when a wiki-first manifest never receives core, without a 250ms recovery loop', async () => {
     vi.useFakeTimers();
+    // The expected wiki-capture outcome is the runner's completed result; the real action body is not run here.
+    actionRunner.runSessionEndAction.mockResolvedValue({ code: 'completed', completed: true });
     const directory = project();
     const sessionId = 'wiki-first-core-missing';
     expect(sealWikiManifest(directory, sessionId, { capture: 'sealed-wiki-payload' })).not.toBeNull();
@@ -618,7 +627,72 @@ describe('SessionEnd durable worker', () => {
     expect(vi.getTimerCount()).toBe(0);
   });
 
+  it('records the worker presence reading in the manifest and gives the notification profile choice to index.ts', async () => {
+    vi.stubEnv('OMC_PRESENCE_GATE', '1');
+    vi.stubEnv('OMC_PRESENCE_SKIP_EVENTS', 'session-end');
+    vi.stubEnv('OMC_PRESENCE_PROFILE_ACTIVE', 'at-desk');
+    vi.stubEnv('OMC_PRESENCE_PROFILE_AWAY', 'away-profile');
+    vi.stubEnv('OMC_NOTIFY_PROFILE', '');
+    const real = await vi.importActual<typeof import('../index.js')>('../index.js');
+    const directory = project();
+    const sessionId = 'presence-reading-path';
+    expect(prepareCoreManifest(directory, sessionId, { initialTeamNames: [] })).not.toBeNull();
+    expect(sealCoreManifest(directory, sessionId)).not.toBeNull();
+    expect(sealWikiManifest(directory, sessionId)).not.toBeNull();
+
+    actions.runSessionEndNotifications.mockImplementationOnce(async () => {
+      await real.runSessionEndNotifications(directory, sessionId, true);
+      return undefined;
+    });
+
+    await processSessionEndWorker({ directory, sessionId });
+
+    expect(readSessionEndPresence).toHaveBeenCalledTimes(1);
+    expect(readSessionEndJob(directory, sessionId)?.presence).toMatchObject({ state: 'active', source: 'cmd' });
+    expect(getNotificationConfig).toHaveBeenCalledWith('at-desk');
+  });
+
+  it('reads no presence and chooses no profile while the presence switches are off', async () => {
+    vi.stubEnv('OMC_PRESENCE_GATE', '');
+    vi.stubEnv('OMC_PRESENCE_PROFILE_ACTIVE', '');
+    vi.stubEnv('OMC_PRESENCE_PROFILE_AWAY', '');
+    vi.stubEnv('OMC_NOTIFY_PROFILE', '');
+    const directory = project();
+    const sessionId = 'presence-switches-off';
+    const real = await vi.importActual<typeof import('../index.js')>('../index.js');
+    expect(prepareCoreManifest(directory, sessionId, { initialTeamNames: [] })).not.toBeNull();
+    expect(sealCoreManifest(directory, sessionId)).not.toBeNull();
+    expect(sealWikiManifest(directory, sessionId)).not.toBeNull();
+
+    actions.runSessionEndNotifications.mockImplementationOnce(async () => {
+      await real.runSessionEndNotifications(directory, sessionId, true);
+      return undefined;
+    });
+
+    await processSessionEndWorker({ directory, sessionId });
+
+    expect(readSessionEndPresence).not.toHaveBeenCalled();
+    expect(readSessionEndJob(directory, sessionId)?.presence).toBeUndefined();
+    // OMC_NOTIFY_PROFILE is set to '' here, so index.ts:980-981 returns that explicit value and no presence profile is chosen.
+    expect(getNotificationConfig).toHaveBeenCalledWith('');
+  });
+
   describe('workerEnvironment()', () => {
+    it('forwards the presence inputs to the worker and on to the notification runner', () => {
+      const saved = process.env;
+      const presence = { OMC_PRESENCE_GATE: '1', OMC_PRESENCE_CMD: 'ssh laptop idle', SSH_AUTH_SOCK: '/tmp/ssh-agent.sock', TMUX: '/tmp/tmux-1000/default,1,0', DISPLAY: ':0', XAUTHORITY: '/run/user/1000/gdm/Xauthority' };
+      process.env = { ...saved, ...presence };
+      try {
+        const worker = workerEnvironment();
+        expect(worker).toMatchObject(presence);
+        // The action runner reads its environment from the worker's process.env, so the chain is run from the worker's environment.
+        process.env = worker;
+        expect(runnerEnvironment({ actionName: 'notification' } as Parameters<typeof runnerEnvironment>[0])).toMatchObject(presence);
+      } finally {
+        process.env = saved;
+      }
+    });
+
     it('passes through the notifier target variables the action runner reads', () => {
       vi.stubEnv('OMC_DISCORD_WEBHOOK_URL', 'https://discord.com/api/webhooks/1/tok');
       vi.stubEnv('OMC_DISCORD_NOTIFIER_CHANNEL', '123456');

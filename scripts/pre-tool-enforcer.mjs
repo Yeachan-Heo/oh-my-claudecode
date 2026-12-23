@@ -57,10 +57,12 @@ import { generatedFileMarker } from './lib/generated-file-guard.mjs';
 import { anyPathJudge, bashWriteTargets } from './lib/bash-write-targets.mjs';
 import { tokenizeBash } from './lib/shell-parse.mjs';
 import { isAskContractOn, readDeepInterviewState, validateAsk } from './lib/ask-contract.mjs';
+import { writeDeckEntry } from './lib/deck-events.mjs';
 import { hasPlanId, ultragoalPlanDir, ultragoalPlanTerminal } from './lib/ultragoal-plan.mjs';
 import { evaluateEffectGuard } from './lib/effect-guard.mjs';
 import { skillCuratorLockDeny } from './lib/skill-curator-lock.mjs';
 import { rewriteBashCommand as rtkRewriteBashCommand } from './lib/rtk-rewrite.mjs';
+import { editFileTargets, isEditFileTool } from './lib/edit-file-targets.mjs';
 import { isBroadDirectory } from './lib/broad-directory.mjs';
 import { bashWriteRels, isGuardedSource, isGuardedWrite, isTddSkill, isTddWriteCall, isTestCommand, readTddRules, readTddState, recordTddFields, tddProjectRoot, tddStateTarget, tddWriteTargets, TDD_STATE_FILE, TDD_STATE_NAME, tddGuardMode, tddModelOn, tddStateOn, tddWriteRefusal, REMOVAL_TARGET } from './lib/tdd-guard.mjs';
 
@@ -2881,7 +2883,7 @@ function isCodexPreToolUse(input) {
 
 // The file writers reach the opt-in shell checks whatever their path field says: a relative path (read from the cwd of the input) or a symbolic link can name /dev.
 function isDevFileCall(toolName) {
-  return ['Write', 'Edit', 'MultiEdit', 'NotebookEdit'].includes(toolName);
+  return ['Write', 'Edit', 'MultiEdit', 'NotebookEdit'].includes(toolName) || isEditFileTool(toolName);
 }
 
 // Warnings of the opt-in shell checks (OMC_SHELL_CHECKS=1) ride on whatever output the hook emits, unless it denies.
@@ -3437,9 +3439,9 @@ const wholeTexts = [];
 // plan-write-guard.jsonl in OMC_JEV_LOG_DIR or <state dir>/jev, with decision allow or deny; a call without agent_type or
 // with another agent_type adds one row with decision allow and a reason.
 
-/** Every write tool the guards below check: the built-in writers, the patch and text tools, and conflict_resolve of the opt-in groups. */
+/** Every write tool the guards below check: the built-in writers, edit_file, the patch and text tools, and conflict_resolve of the opt-in groups. */
 function isWriteTool(toolName) {
-  return PLAN_WRITE_TOOLS.has(toolName) || PATCH_WRITE_TOOL.test(toolName) || CONFLICT_WRITE_TOOL.test(toolName);
+  return PLAN_WRITE_TOOLS.has(toolName) || isEditFileTool(toolName) || PATCH_WRITE_TOOL.test(toolName) || CONFLICT_WRITE_TOOL.test(toolName);
 }
 const PLAN_WRITE_DIR = join('.omc', 'plans');
 const PLAN_WRITE_EXT = '.md';
@@ -3530,12 +3532,17 @@ function appendPlanWriteGuardRow(data, toolName, stateDir, row) {
 // so no file-writing tool may write it, for any agent. Each denial is one row in review-records-guard.jsonl.
 const REVIEW_RECORDS_FILE = 'review-records.jsonl';
 
-// Built-in writers resolve relative paths against the call's cwd. The patch and text tools resolve them against the writer's
-// project root (patchWriterRoot), the same root the TDD guard and the freeze use. The two can differ when Claude runs from a
-// subdirectory or a directory without Git.
+// Built-in writers resolve relative paths against the call's cwd. The patch, text and edit_file tools resolve them against the
+// writer's project root (patchWriterRoot), the same root the TDD guard and the freeze use. The two can differ when Claude runs
+// from a subdirectory or a directory without Git.
+// The cwd the call names, else the hook's directory. freezeVerdict takes this cwd and resolves the writer root itself.
+function callCwd(data, directory) {
+  return typeof data?.cwd === 'string' && data.cwd !== '' ? data.cwd : directory;
+}
+
 function writeGuardCwd(toolName, data, directory) {
-  const cwd = typeof data?.cwd === 'string' && data.cwd !== '' ? data.cwd : directory;
-  return PATCH_WRITE_TOOL.test(toolName) ? patchWriterRoot(cwd) : cwd;
+  const cwd = callCwd(data, directory);
+  return PATCH_WRITE_TOOL.test(toolName) || isEditFileTool(toolName) ? patchWriterRoot(cwd) : cwd;
 }
 
 // The records count for the gate under each switch that reads them: the strict gate, the boundary review, or a reviewer list.
@@ -3548,7 +3555,7 @@ function reviewRecordsGuardOn(env = process.env) {
 function evaluateReviewRecordsGuard(toolName, data, directory, stateDir) {
   if (!reviewRecordsGuardOn() || !isWriteTool(toolName)) return null;
   const cwd = writeGuardCwd(toolName, data, directory);
-  const recordsPath = writeToolTargets(data).find((candidate) => basename(resolve(cwd, candidate)) === REVIEW_RECORDS_FILE);
+  const recordsPath = writeToolTargets(toolName, data).find((candidate) => basename(resolve(cwd, candidate)) === REVIEW_RECORDS_FILE);
   if (recordsPath === undefined) return null;
   appendGuardLogRow(data, toolName, stateDir, 'review-records-guard', { decision: 'deny', path: recordsPath.slice(0, 300) });
   return {
@@ -3565,7 +3572,7 @@ function evaluateReviewRecordsGuard(toolName, data, directory, stateDir) {
 function writeTargetPaths(toolName, data, directory) {
   if (!isWriteTool(toolName)) return [];
   const cwd = writeGuardCwd(toolName, data, directory);
-  return writeToolTargets(data).map((target) => resolve(cwd, target));
+  return writeToolTargets(toolName, data).map((target) => resolve(cwd, target));
 }
 
 // The paths a Bash or Monitor command writes or moves (bashWriteTargets with anyPathJudge), resolved against the call's cwd. A removal
@@ -3629,8 +3636,13 @@ function patchWriteTargets(data) {
 }
 
 // Every path a write tool call names: its path fields (planWriteTargets) and the files of its patch text (patchWriteTargets).
-function writeToolTargets(data) {
-  return [...planWriteTargets(data), ...patchWriteTargets(data)];
+function writeToolTargets(toolName, data) {
+  return [...planWriteTargets(data), ...patchWriteTargets(data), ...editWriteTargets(toolName, data)];
+}
+
+// Every file the sections of an edit_file call name in its `input` text.
+function editWriteTargets(toolName, data) {
+  return isEditFileTool(toolName) ? patchInputs(data).flatMap((input) => editFileTargets(input)) : [];
 }
 
 // TDD state hardening (OMC_TDD_GUARD_HARDEN=1, with the TDD guard on): the state and the rules change only by the hooks and by omc
@@ -3732,9 +3744,9 @@ function evaluatePlanWriteGuard(toolName, data, directory, stateDir) {
         },
       };
     }
-    const filePaths = writeToolTargets(data);
+    const filePaths = writeToolTargets(toolName, data);
     // A patch whose text names no file cannot be checked, so it is refused rather than read as a call with no target.
-    const unnamedPatch = filePaths.length === 0 && patchInputs(data).length > 0;
+    const unnamedPatch = filePaths.length === 0 && !isEditFileTool(toolName) && patchInputs(data).length > 0;
     if (filePaths.length === 0 && !unnamedPatch) return null;
     const cwd = writeGuardCwd(toolName, data, directory);
     const deniedPath = filePaths.find((candidate) => !planWritePathAllowed(candidate, cwd));
@@ -3899,7 +3911,7 @@ function evaluatePlanPhaseWriteGuard(toolName, data, directory, stateDir, sessio
         },
       };
     }
-    const filePaths = writeToolTargets(data);
+    const filePaths = writeToolTargets(toolName, data);
     if (filePaths.length === 0) return null;
     const cwd = writeGuardCwd(toolName, data, directory);
     const roots = planPhaseWriteRoots(stateDir, cwd);
@@ -4109,8 +4121,7 @@ async function main() {
     // down, after the guards that may refuse the call, so their deny always wins over the ask. Without a state nothing here applies.
     const sessionGuard = process.env.OMC_SESSION_GUARD === '1' && sessionId ? await readGuardState(guardOmcRoot(), sessionId) : null;
     if (sessionGuard) {
-      const cwd = writeGuardCwd(toolName, data, directory);
-      const frozen = freezeVerdict(toolName, data.toolInput || data.tool_input, cwd, sessionGuard);
+      const frozen = freezeVerdict(toolName, data.toolInput || data.tool_input, callCwd(data, directory), sessionGuard);
       if (frozen) {
         const reason = `[GUARD] Writes are frozen to "${frozen.frozen}", so "${frozen.path.slice(0, 300)}" is refused. Run the guard skill with unfreeze to lift the freeze.`;
         emitPreToolUseOutput({
@@ -4710,6 +4721,24 @@ async function main() {
         }
       } catch {
         // Notification not available, skip
+      }
+    }
+
+    // Stream Deck entry: the question waits for the operator (written only while deck.enabled is on).
+    if (toolName === 'AskUserQuestion') {
+      try {
+        const questions = (data.toolInput || data.tool_input || {}).questions || [];
+        writeDeckEntry({
+          sessionId: data.session_id || data.sessionId || '',
+          kind: 'question',
+          toolName,
+          toolUseId: data.tool_use_id || data.toolUseId || null,
+          // One line per question: the operator's screen shows the first question first, and the reply matches its first line.
+          question: questions.map(q => q?.question || '').filter(Boolean).join('\n'),
+          env: process.env,
+        });
+      } catch {
+        // The entry is advisory: the question proceeds either way.
       }
     }
 

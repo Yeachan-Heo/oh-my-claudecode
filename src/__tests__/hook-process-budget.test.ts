@@ -49,8 +49,9 @@ const EXPECTED_LINUX: Record<string, number> = {
   UserPromptExpansion: 1,
   SessionStart: 8,
   PreToolUse: 6,
-  PermissionRequest: 1,
-  PostToolUse: 7,
+  PermissionRequest: 3,
+  Notification: 2,
+  PostToolUse: 8, // media-wake.mjs and auto-check.mjs add one non-trusted entry each; the grep context hook exits in run.cjs while its switch is unset
   PostToolUseFailure: 2,
   SubagentStart: 2,
   SubagentStop: 2,
@@ -66,8 +67,9 @@ const EXPECTED_WINDOWS: Record<string, number> = {
   UserPromptExpansion: 1,
   SessionStart: 12,
   PreToolUse: 6,
-  PermissionRequest: 1,
-  PostToolUse: 9,
+  PermissionRequest: 4,
+  Notification: 3,
+  PostToolUse: 10, // media-wake.mjs and auto-check.mjs add one non-trusted entry each; the grep context hook exits in run.cjs while its switch is unset
   PostToolUseFailure: 3,
   SubagentStart: 3,
   SubagentStop: 3,
