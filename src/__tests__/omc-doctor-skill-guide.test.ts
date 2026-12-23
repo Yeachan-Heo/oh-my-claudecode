@@ -1,9 +1,9 @@
 import { spawnSync } from 'node:child_process';
-import { copyFileSync, existsSync, mkdirSync, mkdtempSync, rmSync } from 'node:fs';
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { describe, expect, test } from 'vitest';
-import { backupDir, bashBlocks, blockOf, CACHE_VERSIONS, CLAUDE_MD_OPTOUT, CLAUDE_MD_VERSION, commands, digitVersions, GUIDE_CALL, GUIDE_GUARD, guideSection, guideText, locatorLine, makeCache, movedAside, PLUGIN_ID, ROOT, runnable, skillText, STEP1, writeRegistry } from './helpers/omc-doctor-cache-fixture.js';
+import { backupDir, bashBlocks, blockOf, CACHE_VERSIONS, CLAUDE_MD_OPTOUT, CLAUDE_MD_VERSION, commands, digitVersions, GUIDE_CALL, GUIDE_GUARD, guideSection, guideText, locatorLine, makeCache, movedAside, PLUGIN_ID, read, ROOT, runnable, SECRET_GATE, skillText, STEP1, writeRegistry } from './helpers/omc-doctor-cache-fixture.js';
 
 // The skill leaves the details of the rarer cases to a guide file beside the script (scripts/omc-doctor-guide.md), which
 // `node "$S" guide <section>` prints. These tests keep the two halves of that split together: every reference of the skill
@@ -32,7 +32,7 @@ describe('omc-doctor: the skill and its guide point at each other', () => {
   test('the guide file has the sections the skill is written for, and the Guide paragraph lists exactly them', () => {
     expect(sectionNames).toEqual([
       'channel-unknown', 'channel-plugin-dir', 'latest-grammar', 'versions-order', 'cache-guard', 'paths-and-locator',
-      'step-7', 'step-8', 'fix-legacy-hooks', 'fix-legacy-script-files', 'fix-stale-cache', 'fix-missing-claude-md', 'fix-legacy-curl-content',
+      'step-7', 'step-8', 'step-9', 'fix-legacy-hooks', 'fix-legacy-script-files', 'fix-stale-cache', 'fix-missing-claude-md', 'fix-legacy-curl-content',
     ]);
     expect(guideStart).toBeGreaterThan(0);
     expect(guideEnd).toBeGreaterThan(guideStart);
@@ -54,6 +54,15 @@ describe('omc-doctor: the skill and its guide point at each other', () => {
     for (const name of sectionNames) {
       expect({ name, named: skillOutsideGuide.includes(`guide section \`${name}\``) }).toEqual({ name, named: true });
     }
+  });
+
+  test('Step 9 keeps no shell block in the skill: guide section step-9 holds the locator and the secret-scan-hint call', () => {
+    const step9 = heading('Step 9: Check for a Secret Scanner');
+    expect(step9).not.toContain('```');
+    expect(step9).toContain('Print guide section `step-9` with the Guide block above');
+    const section = guideSection('step-9');
+    expect(section).toContain(locatorLine);
+    expect(section).toContain('node "$S" secret-scan-hint');
   });
 
   test('the guide does not point at a place of the skill by its position', () => {
@@ -210,5 +219,72 @@ describe.skipIf(!posix)('omc-doctor: a payload without the guide file', { timeou
         expect(without.stdout.length).toBeGreaterThan(0);
       }
     });
+  });
+});
+
+// The secret scanner hint is opt-in: each block that runs it begins with the gate, so with the switch unset it makes no call (a
+// `node` on the PATH that records its call would show one), and the skill steps say when to run it.
+describe.skipIf(!posix)('omc-doctor: the secret scanner hint runs only with OMC_SECRET_HINT=1', { timeout: 60_000 }, () => {
+  const hintBlocks: Array<[string, string]> = [
+    ['deepinit Step 6', bashBlocks(read('skills/deepinit/SKILL.md')).find((block) => block.includes('secret-scan-hint'))!],
+    ['omc-doctor Step 9', bashBlocks(guideSection('step-9')).find((block) => block.includes('secret-scan-hint'))!],
+  ];
+  // The environment of a block: this checkout is the plugin root, and OMC_SECRET_HINT is set only as a test says.
+  const blockEnv = (extra: Record<string, string>): Record<string, string> => {
+    const env: Record<string, string> = { ...(process.env as Record<string, string>), CLAUDE_PLUGIN_ROOT: ROOT, GIT_CONFIG_GLOBAL: '/dev/null' };
+    delete env.OMC_SECRET_HINT;
+    return { ...env, ...extra };
+  };
+  const runHintBlock = (block: string, cwd: string, env: Record<string, string>) =>
+    spawnSync('bash', ['-c', runnable(block)], { encoding: 'utf8', cwd, timeout: 30_000, env });
+
+  test('the skill steps say to run the hint only when OMC_SECRET_HINT is 1, and each block begins with the gate', () => {
+    expect(heading('Step 9: Check for a Secret Scanner')).toContain('Run this step only when `OMC_SECRET_HINT` is `1`');
+    expect(read('skills/deepinit/SKILL.md')).toContain('Run this step only when `OMC_SECRET_HINT` is `1`');
+    for (const [label, block] of hintBlocks) {
+      expect({ label, first: block.split('\n')[0] }).toEqual({ label, first: SECRET_GATE });
+    }
+  });
+
+  test('the skill reads the switch before it prints the guide section, and a silent run is not a skipped step', () => {
+    expect(heading('Step 9: Check for a Secret Scanner')).toContain('printenv OMC_SECRET_HINT');
+    expect(heading('Step 9: Check for a Secret Scanner')).toContain('print no guide section');
+    expect(read('skills/deepinit/SKILL.md')).toContain('ends at its first line, without a hint and without a node call');
+  });
+
+  test('with the switch unset or 0, each block exits 0, prints nothing and makes no node call', () => {
+    for (const [label, block] of hintBlocks) {
+      for (const value of [undefined, '0']) {
+        const base = mkdtempSync(path.join(tmpdir(), 'omc-secret-hint-off-'));
+        try {
+          const bin = path.join(base, 'bin');
+          mkdirSync(bin);
+          const marker = path.join(base, 'node-ran');
+          // A node that records its call and fails, first on the PATH: any call the block makes shows up as the marker and status 97.
+          writeFileSync(path.join(bin, 'node'), `#!/bin/sh\ntouch '${marker}'\nexit 97\n`, { mode: 0o755 });
+          const env = blockEnv(value === undefined ? {} : { OMC_SECRET_HINT: value });
+          env.PATH = `${bin}${path.delimiter}${process.env.PATH ?? ''}`;
+          const run = runHintBlock(block, base, env);
+          expect({ label, value, status: run.status, stdout: run.stdout, stderr: run.stderr, ran: existsSync(marker) })
+            .toEqual({ label, value, status: 0, stdout: '', stderr: '', ran: false });
+        } finally {
+          rmSync(base, { recursive: true, force: true });
+        }
+      }
+    }
+  });
+
+  test('with the switch set to 1, each block prints the recommendation for a repository without a scanner', () => {
+    const repo = mkdtempSync(path.join(tmpdir(), 'omc-secret-hint-repo-'));
+    try {
+      expect(spawnSync('git', ['init', '-q'], { cwd: repo, encoding: 'utf8' }).status).toBe(0);
+      for (const [label, block] of hintBlocks) {
+        const run = runHintBlock(block, repo, blockEnv({ OMC_SECRET_HINT: '1' }));
+        expect({ label, status: run.status, stderr: run.stderr }).toEqual({ label, status: 0, stderr: '' });
+        expect({ label, names: run.stdout.includes('gitleaks') }).toEqual({ label, names: true });
+      }
+    } finally {
+      rmSync(repo, { recursive: true, force: true });
+    }
   });
 });

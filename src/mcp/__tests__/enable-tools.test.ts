@@ -76,7 +76,7 @@ const BUDGET_BYTES: Record<string, number> = {
   archive: 900,
   conflict: 1300,
   github: 900,
-  telegram: 626,
+  telegram: 600,
   codegraph: 900,
   hindsight: 1200,
   research: 3100,
@@ -84,9 +84,13 @@ const BUDGET_BYTES: Record<string, number> = {
   image: 2600,
   path: 3000,
   geoip: 600,
+  'memory-directives': 700,
+  patch: 1700,
+  encoding: 2000,
   acp: 900,
   binary: 2500,
-  'memory-directives': 700,
+  sandbox: 2000,
+  effect: 1300,
   artifact: 1800,
 };
 
@@ -161,9 +165,24 @@ describe('OMC_ENABLE_TOOLS budget', () => {
     }
   });
 
+  // Groups whose tools are not in this tree yet. Their budget rows are checked only for being empty, so a tool that lands in one
+  // of them fails here until the group leaves this list. Every other group must list at least one tool, so a row that stops
+  // registering its tools, or a tool that loses its category, fails the budget test rather than passing on zero bytes.
+  const GROUPS_WITHOUT_TOOLS = [
+    'conflict',
+    'image',
+  ];
+  const toolsOfGroup = (group: string) =>
+    buildAllTools({ OMC_ENABLE_TOOLS: ALL_GROUPS, OMC_ACP: '1' }).filter((tool) => tool.category === group);
+
   for (const group of OPT_IN_GROUPS) {
     it(`keeps the ListTools entries of group ${group} within ${BUDGET_BYTES[group]} bytes`, () => {
-      const tools = buildAllTools({ OMC_ENABLE_TOOLS: ALL_GROUPS, OMC_ACP: '1' }).filter((tool) => tool.category === group);
+      const tools = toolsOfGroup(group);
+      if (GROUPS_WITHOUT_TOOLS.includes(group)) {
+        expect(tools, `group ${group} has no tools in this tree`).toHaveLength(0);
+        return;
+      }
+      expect(tools.length, `group ${group} must register its tools`).toBeGreaterThan(0);
       const entries = buildListToolsResponse('', tools).tools;
       const bytes = entries.reduce((sum, entry) => sum + Buffer.byteLength(JSON.stringify(entry)), 0);
       expect(bytes).toBeLessThanOrEqual(BUDGET_BYTES[group]);
@@ -174,6 +193,7 @@ describe('OMC_ENABLE_TOOLS budget', () => {
     const tools = buildAllTools({ OMC_ENABLE_TOOLS: ALL_GROUPS, OMC_ACP: '1' }).filter(
       (tool) => tool.category !== undefined && (OPT_IN_GROUPS as string[]).includes(tool.category),
     );
+    expect(tools.length).toBeGreaterThan(0);
     for (const tool of tools) {
       expect(tool.annotations, tool.name).toBeDefined();
       expect((tool.describe?.() ?? tool.description).length, tool.name).toBeLessThanOrEqual(4096);
