@@ -1912,7 +1912,8 @@ async function workspaceAdvisoryMessages({ directory, omcRoot, data, sessionId, 
   let refreshOffNotice = null;
   if (repoMapEnabled) {
     try {
-      const { astGrepResolves, npmGlobalRoot, refreshRepoMapInBackground } = await import('./lib/repo-map-start.mjs');
+      const { astGrepResolves, refreshRepoMapInBackground } = await import('./lib/repo-map-start.mjs');
+      const { npmGlobalRoot } = await import('./lib/global-node-modules.mjs');
       const runtimeBase = getRuntimeBaseDir();
       const globalRoot = () => npmGlobalRoot(npmRootTimeoutMs());
       refreshRepoMapInBackground(directory, runtimeBase, { stateRoot: omcRoot, globalRoot });

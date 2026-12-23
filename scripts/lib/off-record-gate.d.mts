@@ -23,7 +23,10 @@ export function offRecordMarkerPath(sessionId: string | undefined, env?: Record<
 /** Synchronous egress check: the switch is on and the session's marker exists. */
 export function offRecordMarkedSync(sessionId: string | undefined, env?: Record<string, string | undefined>): boolean;
 
-/** Write or remove the session's marker. Returns true when the marker now stands as asked. */
+/** Whether the session was ever switched off-record: its trace or its marker stands, whatever the switch says now. */
+export function offRecordEverSync(sessionId: string | undefined, env?: Record<string, string | undefined>): boolean;
+
+/** Write the session's trace and marker (off), or remove the marker (on). Returns true when the marker now stands as asked. */
 export function setOffRecord(
   input: { sessionId: string | undefined; offRecord: boolean },
   env?: Record<string, string | undefined>,
