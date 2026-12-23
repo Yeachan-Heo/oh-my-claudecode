@@ -1,14 +1,22 @@
 #!/usr/bin/env node
 // Detached worker of one media job: node media-worker.mjs <omcRoot> <jobId>. The tool starts it detached and does not wait.
-// It tries the job's providers in order. A provider's start request is repeated up to the configured retries when the
-// provider answers with a retryable error. Each attempt starts a request, polls it until it is done, failed or past its
-// timeout, and then saves the output under <omcRoot>/media. The job file records every attempt, so a failed provider is
-// visible even when a later one succeeds. SIGTERM or SIGINT cancels the running request at the provider and fails the job
-// with `cancelled`.
+// It tries the job's providers in order. Each attempt starts a request, polls it until it is done, failed or past its
+// timeout, and then saves the output under <omcRoot>/media. A transient failure of a poll or a download (no reply, a
+// timed-out request, 408, 429, 5xx) is retried until the attempt's deadline. A start is paid, so it is repeated only up to the
+// configured retries (0 by default), and only when the provider answers that the repeat is safe. A request that may still run
+// is cancelled before the next provider starts. SIGTERM or SIGINT cancels the running request at the provider and fails the
+// job with `cancelled`. The job file records every attempt, so a failed provider is visible even when a later one succeeds.
 
 import { join } from 'node:path';
 import { TERMINAL_STATES, readJob, updateJob } from './lib/media-jobs.mjs';
-import { ADAPTERS, readMediaConfig, saveDownload, timeoutFor } from './lib/media-providers.mjs';
+import {
+  ADAPTERS,
+  RESULT_GRACE_MS,
+  providerMessage,
+  readMediaConfig,
+  saveDownload,
+  timeoutFor,
+} from './lib/media-providers.mjs';
 import { hardenWindowsExeSearch } from './lib/windows-search.mjs';
 
 hardenWindowsExeSearch();
@@ -48,32 +56,39 @@ function failure(code, message) {
   return Object.assign(new Error(message), { code });
 }
 
-/** Cancels the provider request of a handle. Best effort: the job is already ending, so a failed cancel is not reported. */
-async function cancelRemote(adapter, handle) {
+/** Runs `action` again while it fails with a transient error, until `deadline` or an interrupt. Then the last error is thrown. */
+async function retryTransient(deadline, action) {
+  for (;;) {
+    try {
+      return await action();
+    } catch (error) {
+      if (!error?.transient || interrupted || Date.now() >= deadline) throw error;
+      await sleep(POLL_INTERVAL_MS);
+    }
+  }
+}
+
+/** Cancels a request that may still run and waits for the answer, so the next provider starts only after it. Returns null, or the message of a failed cancel. */
+async function cancelRequest(adapter, handle, env) {
   try {
-    await adapter.cancel?.(handle);
-  } catch {
-    // The provider keeps its own record of the request; the job's outcome does not depend on this call.
+    await adapter.cancel(handle, { env });
+    return null;
+  } catch (error) {
+    return providerMessage(error, env);
   }
 }
 
 /**
- * One provider attempt. Returns { ok, outputPath, artifact } or { ok: false, code, retryable }; the attempt record is filled
- * in place. Only a failure of the start request is retryable: a request that was accepted is cancelled, not sent again.
+ * One provider attempt. Returns { ok, outputPath, artifact } or { ok: false, code, oversized, retryable, retryAfterMs }; the
+ * attempt record is filled in place. Only a failure of the start request is retryable: a request that was accepted is
+ * cancelled, not sent again.
  */
 async function runAttempt(job, name, config, attempt) {
   const adapter = ADAPTERS[name];
   const deadline = Date.now() + timeoutFor(job.kind, config);
   const env = process.env;
-  // After an interrupt every failure is a cancellation, including the abort error of the request that was running.
-  const fail = (error, retryable) => {
-    const code = interrupted ? 'cancelled' : (error?.code ?? 'provider_error');
-    attempt.status = 'failed';
-    attempt.error = code;
-    return { ok: false, code, retryable, retryAfterMs: error?.retryAfterMs };
-  };
-
   let handle;
+  let finished = false; // the provider reported done or failed, so its request is no longer running
   try {
     if (interrupted) throw failure('cancelled', 'The job was cancelled.');
     // The key is the job id: a repeated start of this job reaches the provider with the same key. The caller's key only reuses
@@ -84,54 +99,34 @@ async function runAttempt(job, name, config, attempt) {
       idempotencyKey: job.id,
       config,
       env,
+      deadline,
       signal: stop.signal,
     });
-  } catch (error) {
-    return fail(error, error?.retryable === true);
-  }
-
-  // The request is accepted. A transient poll error (no reply, a timeout, 408, 429 or 5xx) is polled again until the deadline. The
-  // request is cancelled at the provider on an interrupt, a timeout or an error that ends the poll, but not when the provider itself
-  // reports the job failed. A poll sends no new request, so a repeat does not bill the job twice.
-  try {
     for (;;) {
       if (interrupted) throw failure('cancelled', 'The job was cancelled.');
-      let reply;
-      try {
-        reply = await adapter.poll(handle, { env, signal: stop.signal });
-      } catch (error) {
-        if (error?.transient === true && !interrupted && Date.now() < deadline) {
-          await sleep(POLL_INTERVAL_MS);
-          continue;
-        }
-        throw error;
+      // A poll sends no new request, so a repeat does not bill the job twice.
+      const { state, error } = await retryTransient(deadline, () => adapter.poll(handle, { env, signal: stop.signal }));
+      if (state === 'done') {
+        finished = true;
+        break;
       }
-      if (reply.state === 'done') break;
-      if (reply.state === 'failed') throw Object.assign(failure('provider_error', reply.error), { providerFailed: true });
+      if (state === 'failed') {
+        finished = true;
+        throw failure('provider_error', error);
+      }
       if (Date.now() >= deadline) throw failure('timeout', 'The provider did not finish within the timeout.');
       await sleep(POLL_INTERVAL_MS);
     }
-  } catch (error) {
-    if (error?.providerFailed !== true) await cancelRemote(adapter, handle);
-    return fail(error, false);
-  }
-
-  // The output is ready at the provider: a failed download or save does not cancel the request, and a transient download error is
-  // retried until the deadline.
-  try {
-    let download;
-    for (;;) {
-      try {
-        download = await adapter.download(handle, { env, kind: job.kind, config, signal: stop.signal });
-        break;
-      } catch (error) {
-        if (error?.transient !== true || interrupted || Date.now() >= deadline) throw error;
-        await sleep(POLL_INTERVAL_MS);
-      }
-    }
+    // A finished result is already paid for, so it gets its download window even when the attempt's deadline has passed.
+    const resultDeadline = Math.max(deadline, Date.now() + RESULT_GRACE_MS);
+    const download = await retryTransient(resultDeadline, () =>
+      adapter.download(handle, { env, kind: job.kind, config, signal: stop.signal }),
+    );
     // An interrupt during the download must not end in a saved file: the job is cancelled.
     if (interrupted) throw failure('cancelled', 'The job was cancelled.');
-    const saved = await saveDownload(download, join(omcRoot, 'media', job.id), config.maxBytes, stop.signal);
+    const saved = await retryTransient(resultDeadline, () =>
+      saveDownload(download, join(omcRoot, 'media', job.id), config.maxBytes, resultDeadline, stop.signal),
+    );
     attempt.status = 'succeeded';
     return {
       ok: true,
@@ -139,7 +134,15 @@ async function runAttempt(job, name, config, attempt) {
       artifact: { mimeType: saved.mimeType, sizeBytes: saved.sizeBytes, sha256: saved.sha256 },
     };
   } catch (error) {
-    return fail(error, false);
+    // After an interrupt every failure is a cancellation, including the abort error of the request that was running.
+    const code = interrupted ? 'cancelled' : (error?.code ?? 'provider_error');
+    attempt.status = 'failed';
+    attempt.error = code;
+    attempt.message = providerMessage(error, env);
+    if (handle && !finished && adapter.cancel) attempt.cancelError = await cancelRequest(adapter, handle, env);
+    // Only a start failure (no handle) may be retried: a request that was accepted is not sent again.
+    const retryable = handle === undefined && error?.retryable === true;
+    return { ok: false, code, oversized: error?.oversized ?? null, retryable, retryAfterMs: error?.retryAfterMs };
   }
 }
 
@@ -178,6 +181,11 @@ async function run() {
       }
       lastCode = result.code;
       updateJob(omcRoot, job.id, { attempts });
+      // An output over the limit is already paid for, and the next provider would pay for it again: the chain stops here.
+      if (result.code === 'too_large') {
+        finishWith({ status: 'failed', error: lastCode, oversized: result.oversized });
+        return;
+      }
       if (!result.retryable || interrupted || tries >= config.models[job.kind].retries) break;
       // The provider's Retry-After when it sent one, else 1 s, 2 s, 4 s and so on; never more than MAX_RETRY_DELAY_MS.
       await sleep(Math.min(result.retryAfterMs ?? 1000 * 2 ** tries, MAX_RETRY_DELAY_MS));

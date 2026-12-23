@@ -1144,7 +1144,7 @@ The first call to a host runs a short probe that records its system and shell. T
 
 This tool does not stop the model from running `ssh` through the Bash tool. The registry gives the list of hosts and the usage notes, not isolation.
 
-### Tool
+---
 
 ## Patch
 
@@ -1229,9 +1229,11 @@ Starts a run with `researchSessionID`, `title` and `goal`. The optional `dataPat
 
 Runs Python code (`code`) in the run, with an optional `timeout` in seconds (1 to 600, default 60). The code runs outside the `python_repl` sandbox: it can read files in the project and import modules. The project root is the working directory. Each run has one interpreter, so variables persist between calls of the same run. Each call adds one notebook cell: stdout is a stream output, and an exception is an error output. stderr of a successful call stays in the cell metadata. The result is capped at 16 KB.
 
-A call past its time limit stops the interpreter, and the state of the run is lost. The next call starts a new interpreter. A reply of more than 16 MiB stops the interpreter the same way. A cell keeps at most 1 MiB each of stdout, stderr, the error message and the traceback; the rest is cut with a `[truncated N characters]` marker. Without an interpreter (no `.venv` in the project and no `python3` on PATH) the call is refused with advice.
+A call past its time limit stops the interpreter, and the state of the run is lost. The next call starts a new interpreter. A reply of more than 16 MiB stops the interpreter the same way. The result of a call shows stdout, then stderr in its own section, then the error and its traceback; a long stdout is cut before the error, which keeps its place. A cell keeps at most 1 MiB each of stdout, stderr, the error message and the traceback; the rest is cut with a `[truncated N characters]` marker. Without an interpreter (no `.venv` in the project and no Python on PATH: `python3`, or `python` on Windows) the call is refused with advice.
 
 `research_exec` is refused while the Python sandbox is on (the `pythonSandbox` setting, or `OMC_SECURITY=strict`), and the refusal names the setting. A run then uses `python_repl` only.
+
+`research_exec` can write files in the project. Its code runs outside the sandbox with the rights of the user, and the runner does not stop a write. The scientist role is told never to write project files; that is an instruction to the model, not a guarantee of the tool.
 
 #### `research_complete`
 
@@ -1466,7 +1468,7 @@ Image generation through an image provider. It is registered only when the `imag
 
 #### `generate_image`
 
-Generates an image from a prompt (subject, scene, style and the other fields of the schema). With `input_images` it edits: each source is a file inside the project (a relative path is taken from the project root) or an `https://` URL, up to 35 MiB each. A file outside the project and an `http://` URL are refused. The image is saved under `.omc/artifacts/images/` with mode `0600`, named by its content hash, and the path is returned. The image itself does not go into the model context. Each call has a 3 minute limit; a provider reply over 64 MB is refused. Provider text in errors is redacted, and the key is masked. The prose a provider writes with its images is returned inside an untrusted frame, cut to 4096 characters.
+Generates an image from a prompt (subject, scene, style and the other fields of the schema). With `input_images` it edits: each source is a file inside the project (a relative path is taken from the project root) or an `https://` URL, up to 35 MiB each, and 64 MiB together: a call whose sources pass 64 MiB is refused, and the source that passes it is not sent. A file outside the project and an `http://` URL are refused. The image is saved under `.omc/artifacts/images/` with mode `0600`, named by its content hash, and the path is returned. The image itself does not go into the model context. Each call has a 3 minute limit; a provider reply over 64 MB is refused. Provider text in errors is redacted, and the key is masked. The prose a provider writes with its images is returned inside an untrusted frame, cut to 4096 characters.
 
 The options `output_format`, `quality`, `background`, `complexity`, `count`, `output_compression`, `frame_count` and `frame_duration_ms` are only for the `openai` provider: another provider refuses a call that sets one of them. `input_images` takes at most 16 images per call. The `openai` provider uses the Images API only.
 
@@ -1499,7 +1501,7 @@ A tool is registered only when a provider exists for its kind. Providers are set
 - `command` runs the executable without a shell. It gets `{"kind", "prompt"}` as JSON on stdin and must print `{"path": "<absolute file>"}` on stdout.
 - `gateway` posts to a media gateway at `media.gatewayBaseUrl` (checked like `falBaseUrl`), with the model id of `media.models.<kind>.gateway`. The start request carries the job id as `idempotency_key`, so a repeated start of one job is one request to the gateway. `retries` (0 to 5, for each kind) repeats a start that the gateway answers with 429 or a 5xx. The job is polled until the gateway reports `completed`. A transient poll error (no reply, a timed-out or reset connection, 408, 429 or a 5xx) is polled again until the timeout; any other 4xx fails the poll. The request is cancelled with DELETE on an interrupt, on a timeout or when a poll ends with an error; it is not cancelled when the gateway reports the job failed, or when the download fails.
 
-The provider order is the `model` argument of the call, then `primary`, then `fallbacks`; without any of them, every provider that has its settings is tried in the order `fal`, `command`, `gateway`. A failed attempt passes the job to the next provider. The output is written to `.omc/media/<job_id>.<ext>`; a file over `maxMb` (16 by default) fails the job with `too_large`. A `music` timeout below 120 s is raised to 120 s. A `status` or `list` call never starts a request. `disableExternalLLM` refuses `generate`.
+The provider order is the `model` argument of the call, then `primary`, then `fallbacks`; without any of them, every provider that has its settings is tried in the order `fal`, `command`, `gateway`. A failed attempt passes the job to the next provider, except `too_large`: an output over `maxMb` (16 by default) fails the job at once and records its location (the output URL, or the file a `command` wrote) and the limit in the job's `oversized` field, so no other provider pays for it. The output is written to `.omc/media/<job_id>.<ext>`. A poll or a download that fails with a network error, a timed-out request, HTTP 408, 429 or 5xx is retried until the attempt's `timeoutMs`; a start is repeated only as `retries` allows (0 by default), because it sends paid work; it waits for the time left until the attempt's `timeoutMs`, never less than 30 s. Any other 4xx ends the attempt at once. Each fal or gateway API request (a poll, the JSON of a reply) has its own 30 s window and is not cut to the time left of its attempt; a cancel has its own 30 s too. The start gets the whole window of its attempt instead, because it is paid. The timeout is decided after each reply, so a reply that arrives late is still used. A finished result gets its file download until the later of the attempt's timeout and 60 s after it finished; that download is not cut to its own 30 s window. A fal request still running at the timeout is cancelled through its `cancel_url` before the next provider starts; a failed cancel is recorded in the attempt. Each attempt records its error message, cut to 300 characters and without `FAL_KEY`, and its cancel error. A `music` timeout below 120 s is raised to 120 s. A `status` or `list` call never starts a request. `disableExternalLLM` refuses `generate`.
 
 ---
 

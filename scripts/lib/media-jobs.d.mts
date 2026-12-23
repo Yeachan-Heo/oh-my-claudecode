@@ -6,6 +6,8 @@ export interface MediaAttempt {
   status: 'running' | 'succeeded' | 'failed';
   startedAt: number;
   error?: string;
+  message?: string;
+  cancelError?: string | null;
 }
 
 /** The saved output's type and checksum. Its path is the job's outputPath. */
@@ -32,6 +34,7 @@ export interface MediaJob {
   createdAt: number;
   updatedAt: number;
   finishedAt: number | null;
+  oversized?: { location: string; limitBytes: number } | null;
 }
 
 export const MEDIA_KINDS: readonly MediaKind[];
@@ -50,7 +53,8 @@ export function createJob(
 ): MediaJob;
 export function listJobs(omcRoot: string, kind?: MediaKind): MediaJob[];
 export function undeliveredSummary(omcRoot: string, limit?: number): string | null;
-export function reportUndelivered(omcRoot: string, limit?: number): string | null;
+export function undeliveredNotice(omcRoot: string, limit?: number): { text: string; jobIds: string[] } | null;
+export function markMediaJobsDelivered(omcRoot: string, jobIds: string[]): void;
 export function findReusableJob(
   omcRoot: string,
   kind: MediaKind,

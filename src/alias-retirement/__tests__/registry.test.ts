@@ -159,8 +159,8 @@ describe('alias-retirement registry', () => {
     // Raised 152 -> 154 canonical when agent-reproduce-align and
     // agent-reproduce-feature shipped as real skill directories; this is an addition,
     // not an alias retirement.
-    // Raised 154 -> 155 canonical when council shipped as a real skill directory; an
-    // addition, not an alias retirement.
+    // Raised 154 -> 155 canonical when council shipped as a real skill
+    // directory; an addition, not an alias retirement.
     const all = createBuiltinSkills();
     expect(all).toHaveLength(157);
     const canonical = all.filter((s) => !s.aliasOf);
