@@ -1982,17 +1982,13 @@ async function main() {
       const unscopedOmcRoot = process.env.OMC_STATE_DIR
         ? resolve(process.env.OMC_STATE_DIR, 'non-git')
         : join(homedir(), '.omc');
-      // Session recovery record and pending question (OMC_RECOVER=1) outside a workspace: only the home-scoped root above is
-      // touched here. Written before the occupancy probe below, which can run out of its deadline and stop the hook.
+      // Session recovery record (OMC_RECOVER=1) outside a workspace: only the home-scoped root above is touched here. Written before
+      // the occupancy probe below, which can run out of its deadline and stop the hook.
       const noWorkspaceSessionId = data.session_id || data.sessionId || '';
-      let outsidePendingBlock = '';
+      let recover = null;
       try {
-        const recover = await import(pathToFileURL(join(__dirname, 'lib', 'session-recover.mjs')).href);
+        recover = await import(pathToFileURL(join(__dirname, 'lib', 'session-recover.mjs')).href);
         recover.recordSessionForRecovery({ omcRoot: unscopedOmcRoot, directory: rawDirectory, data, sessionId: noWorkspaceSessionId });
-        const pending = data.source === 'resume' && noWorkspaceSessionId
-          ? recover.pendingQuestionBlock(unscopedOmcRoot, noWorkspaceSessionId)
-          : null;
-        if (pending) outsidePendingBlock = `<session-restore>\n\n${pending}\n\n</session-restore>\n\n---\n`;
       } catch {
         // Recovery records are advisory: never break session start on a write error.
       }
@@ -2002,6 +1998,17 @@ async function main() {
         deferToolFailureCleanupStabilization(unscopedOmcRoot);
       } catch {
         // Legacy-state cleanup is best-effort on the no-workspace fast path.
+      }
+      // The pending question (OMC_RECOVER=1) is read after the probe: pendingQuestionBlock removes the saved copy,
+      // and the probe can stop the hook.
+      let outsidePendingBlock = '';
+      try {
+        const pending = data.source === 'resume' && noWorkspaceSessionId
+          ? recover.pendingQuestionBlock(unscopedOmcRoot, noWorkspaceSessionId)
+          : null;
+        if (pending) outsidePendingBlock = `<session-restore>\n\n${pending}\n\n</session-restore>\n\n---\n`;
+      } catch {
+        // The pending question is advisory: a read error never breaks session start.
       }
       refreshUpdateCacheInBackground();
       runSkillCuratorInBackground(data.source, data.session_id || data.sessionId || '');
@@ -2094,16 +2101,8 @@ async function main() {
       }
     }
 
-    // Pending AskUserQuestion (OMC_RECOVER=1): a resumed session gets back the question it had open, once.
-    if (data.source === 'resume' && sessionId) {
-      try {
-        const { pendingQuestionBlock } = await import(pathToFileURL(join(__dirname, 'lib', 'session-recover.mjs')).href);
-        const pendingBlock = pendingQuestionBlock(omcRoot, sessionId);
-        if (pendingBlock) messages.push(`<session-restore>\n\n${pendingBlock}\n\n</session-restore>\n\n---\n`);
-      } catch {
-        // The pending question is advisory: a read error never breaks session start.
-      }
-    }
+    // The pending question's place among the messages. Its text is read after the occupancy probe below (see there).
+    const pendingQuestionSlot = messages.length;
 
     // Jev compaction (opt-in point `compaction`): move the hooks module's records to
     // compaction.jsonl; after a compaction that used the built-in summary, add the work-state registry.
@@ -2212,6 +2211,17 @@ async function main() {
       // below and the stale-cache GC scan further down. `includePids` covers
       // the configured owner even before its own record exists.
       occupancyResolution = resolveSessionPluginOccupancy(sessionStartDeadline);
+    }
+    // Pending AskUserQuestion (OMC_RECOVER=1): a resumed session gets back the question it had open, once. Read after the probe:
+    // pendingQuestionBlock removes the saved copy, and the probe can stop the hook before the text reaches the context.
+    if (data.source === 'resume' && sessionId) {
+      try {
+        const { pendingQuestionBlock } = await import(pathToFileURL(join(__dirname, 'lib', 'session-recover.mjs')).href);
+        const pendingBlock = pendingQuestionBlock(omcRoot, sessionId);
+        if (pendingBlock) messages.splice(pendingQuestionSlot, 0, `<session-restore>\n\n${pendingBlock}\n\n</session-restore>\n\n---\n`);
+      } catch {
+        // The pending question is advisory: a read error never breaks session start.
+      }
     }
     reconcileAbandonedSessionStarts(omcRoot, sessionId);
     reconcileSessionEndJobsInBackground(getRuntimeBaseDir(), directory);

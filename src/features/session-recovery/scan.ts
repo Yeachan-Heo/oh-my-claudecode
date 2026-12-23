@@ -139,21 +139,24 @@ function judgeSessions(options: ScanOptions): JudgedSession[] {
   const globalRoot = options.globalRoot ?? globalStateRoot();
   const lookup = options.processInfo ?? processInfo;
 
-  const seen = new Set<string>();
+  // A session whose host is gone is judged once. A session whose host cannot be read stays open: a later state root may still
+  // show its host gone. A state root the index lists again is read once.
+  const gone = new Set<string>();
+  const readRoots = new Set<string>();
   const judged: JudgedSession[] = [];
   for (const row of readJsonLinesFile(recoverIndexPath(globalRoot))) {
     const project = asObject(row);
     const projectRoot = project?.projectRoot;
     const omcRoot = project?.omcRoot;
-    if (typeof projectRoot !== 'string' || typeof omcRoot !== 'string') continue;
+    if (typeof projectRoot !== 'string' || typeof omcRoot !== 'string' || readRoots.has(omcRoot)) continue;
+    readRoots.add(omcRoot);
     for (const open of openStarts(omcRoot)) {
-      if (seen.has(open.sessionId) || !modeStillActive(omcRoot, open)) continue;
+      if (gone.has(open.sessionId) || !modeStillActive(omcRoot, open)) continue;
       const record = readRecoverRecord(omcRoot, open.sessionId);
       if (!record) continue;
       const alive = hostAlive(record, lookup);
       if (alive === true) continue;
-      // One judgment per session: a second index row with the same state root must not list the session again.
-      seen.add(open.sessionId);
+      if (alive === false) gone.add(open.sessionId);
       judged.push({ open, record, projectRoot, omcRoot, alive });
     }
   }
@@ -203,6 +206,8 @@ export function scanSessions(options: ScanOptions = {}): SessionScan {
   const candidates: RecoverCandidate[] = [];
   const unknown: UnknownSession[] = [];
   for (const session of judgeSessions(options)) {
+    // A session is listed once, even when more than one state root holds it with a gone host.
+    if (candidates.some((candidate) => candidate.sessionId === session.open.sessionId)) continue;
     // A host that could not be read is unknown, unless the machine restarted since: the restart ended that host too.
     const lostAcrossRestart = session.record.hostUnreadable === true && restartedSince(session.record, bootTime) && !foreignHost(session.record);
     if (session.alive === false || lostAcrossRestart) {

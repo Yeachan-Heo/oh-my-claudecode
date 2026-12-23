@@ -45,6 +45,50 @@ function started(child: ChildProcess): Promise<void> {
   });
 }
 
+/** A stand-in for the claude host: a node process whose command line names claude-code/cli.js, as the real host does. */
+function fakeClaude(base: string, args: string[] = []): ChildProcess {
+  const cli = join(base, 'node_modules', '@anthropic-ai', 'claude-code', 'cli.js');
+  mkdirSync(dirname(cli), { recursive: true });
+  writeFileSync(cli, 'setTimeout(() => {}, 60000);');
+  return spawn(process.execPath, [cli, ...args], { stdio: 'ignore', windowsHide: true });
+}
+
+/** The omc state roots the recover index lists under a state dir: recordProject writes one row per root. Unparsable lines are skipped. */
+function indexedOmcRoots(stateDir: string): string[] {
+  const index = join(stateDir, 'recover', 'projects.jsonl');
+  if (!existsSync(index)) return [];
+  const found: string[] = [];
+  for (const line of readFileSync(index, 'utf-8').split('\n')) {
+    try {
+      const omcRoot = JSON.parse(line)?.omcRoot;
+      if (typeof omcRoot === 'string') found.push(omcRoot);
+    } catch {
+      // a line still being written
+    }
+  }
+  return found;
+}
+
+/** The recover record of session `sid` in the state roots the index lists; undefined while none exists. */
+function recordUnder(stateDir: string, sid: string): Record<string, unknown> | undefined {
+  for (const omcRoot of indexedOmcRoots(stateDir)) {
+    const path = join(omcRoot, 'state', 'sessions', sid, 'recover.json');
+    if (existsSync(path)) return JSON.parse(readFileSync(path, 'utf-8'));
+  }
+  return undefined;
+}
+
+/** The state dir, its recover index and each record the index names, as they are on disk. Printed when the host never lands in a record. */
+function stateDump(stateDir: string, sid: string): string {
+  const index = join(stateDir, 'recover', 'projects.jsonl');
+  const lines = [`state dir ${stateDir}`, `index ${index}: ${existsSync(index) ? readFileSync(index, 'utf-8') : '(missing)'}`];
+  for (const omcRoot of indexedOmcRoots(stateDir)) {
+    const path = join(omcRoot, 'state', 'sessions', sid, 'recover.json');
+    lines.push(`record ${path}: ${existsSync(path) ? readFileSync(path, 'utf-8') : '(missing)'}`);
+  }
+  return lines.join('\n');
+}
+
 // Real processes on a real Windows runner: Win32_Process answers for them, no stub table. Skipped elsewhere.
 describe.skipIf(process.platform !== 'win32')('session recovery on Windows (Win32_Process)', () => {
   it('processInfo reads a live child: its parent is this process, its start is a ps-style UTC time, its command line is there', async () => {
@@ -89,6 +133,16 @@ describe.skipIf(process.platform !== 'win32')('session recovery on Windows (Win3
     expect(() => lib.hostProcess(500, (pid: number) => reused[pid] ?? null)).toThrow();
     const parent: Record<number, { ppid: number; start: string; args: string }> = { 500: hook, 400: claude('Tue Dec 22 09:00:00 2026'), 0: { ppid: 0, start: 'Tue Dec 22 08:00:00 2026', args: 'System Idle Process' } };
     expect(lib.hostProcess(500, (pid: number) => parent[pid] ?? null)).toEqual({ pid: 400, start: 'Tue Dec 22 09:00:00 2026' });
+  });
+
+  it('hostProcess gives null for a complete chain with no claude host: the chain ends at pid 0', async () => {
+    const lib = await loadLib();
+    const chain: Record<number, { ppid: number; start: string; args: string }> = {
+      500: { ppid: 400, start: 'Tue Dec 22 10:00:00 2026', args: 'node.exe run.cjs session-start.mjs' },
+      400: { ppid: 0, start: 'Tue Dec 22 09:00:00 2026', args: 'C:\\Windows\\explorer.exe' },
+      0: { ppid: 0, start: 'Tue Dec 22 08:00:00 2026', args: 'System Idle Process' },
+    };
+    expect(lib.hostProcess(500, (pid: number) => chain[pid] ?? null)).toBeNull();
   });
 
   it('isClaudeHost names claude.exe and node or bun running claude-code/cli.js from a Windows path, quoted or not', async () => {
@@ -148,7 +202,7 @@ describe.skipIf(process.platform !== 'win32')('session recovery on Windows (Win3
     expect(typeof record.startToken).toBe('string');
   }, PS_TEST_TIMEOUT_MS);
 
-  it('the host reader writes only the record of its own start, and records a readable table with no claude host as no host', async () => {
+  it('the host reader writes only the record of its own start, and records the claude host of a readable table', async () => {
     const lib = await loadLib();
     const omcRoot = mkdtempSync(join(tmpdir(), 'omc-recover-win-token-'));
     roots.push(omcRoot);
@@ -156,10 +210,17 @@ describe.skipIf(process.platform !== 'win32')('session recovery on Windows (Win3
     mkdirSync(dir, { recursive: true });
     const unread = { startToken: 'start-b', hostPid: null, hostStart: null, hostUnreadable: true, machineId: lib.machineIdNow(), hostname: lib.hostnameNow() };
     writeFileSync(join(dir, 'recover.json'), JSON.stringify(unread));
-    lib.readHostIntoRecord({ omcRoot, sid: 's3', startToken: 'start-a', hookPid: process.pid, runnerParent: process.pid, writtenAt: Date.now() });
-    expect(JSON.parse(readFileSync(join(dir, 'recover.json'), 'utf-8'))).toEqual(unread);
-    lib.readHostIntoRecord({ omcRoot, sid: 's3', startToken: 'start-b', hookPid: process.pid, runnerParent: process.pid, writtenAt: Date.now() });
-    expect(JSON.parse(readFileSync(join(dir, 'recover.json'), 'utf-8'))).toMatchObject({ startToken: 'start-b', hostPid: null, hostUnreadable: false });
+    // The chain is the fake claude's own: it is the first link, so the answer does not depend on how deep the runner sits.
+    const claude = fakeClaude(omcRoot);
+    try {
+      await started(claude);
+      lib.readHostIntoRecord({ omcRoot, sid: 's3', startToken: 'start-a', hookPid: process.pid, runnerParent: claude.pid, writtenAt: Date.now() });
+      expect(JSON.parse(readFileSync(join(dir, 'recover.json'), 'utf-8'))).toEqual(unread);
+      lib.readHostIntoRecord({ omcRoot, sid: 's3', startToken: 'start-b', hookPid: process.pid, runnerParent: claude.pid, writtenAt: Date.now() });
+      expect(JSON.parse(readFileSync(join(dir, 'recover.json'), 'utf-8'))).toMatchObject({ startToken: 'start-b', hostPid: claude.pid, hostUnreadable: false });
+    } finally {
+      claude.kill();
+    }
   }, PS_TEST_TIMEOUT_MS);
 
   it('a dead runner parent and a dead hook leave the record unreadable: a broken chain never writes a host', async () => {
@@ -195,12 +256,15 @@ describe.skipIf(process.platform !== 'win32')('session recovery on Windows (Win3
     roots.push(omcRoot);
     const dir = join(omcRoot, 'state', 'sessions', 's7');
     mkdirSync(dir, { recursive: true });
+    // The claude host is the runner's parent and carries the long command line too: its chain is its own, whatever the runner depth.
+    const claude = fakeClaude(omcRoot, ['x'.repeat(30_000)]);
     try {
-      await Promise.all(children.map(started));
+      await Promise.all([...children, claude].map(started));
       writeFileSync(join(dir, 'recover.json'), JSON.stringify({ startToken: 'start-big', hostPid: null, hostStart: null, hostUnreadable: true }));
-      lib.readHostIntoRecord({ omcRoot, sid: 's7', startToken: 'start-big', hookPid: process.pid, runnerParent: children[0].pid, writtenAt: Date.now() });
-      expect(JSON.parse(readFileSync(join(dir, 'recover.json'), 'utf-8'))).toMatchObject({ startToken: 'start-big', hostPid: null, hostUnreadable: false });
+      lib.readHostIntoRecord({ omcRoot, sid: 's7', startToken: 'start-big', hookPid: process.pid, runnerParent: claude.pid, writtenAt: Date.now() });
+      expect(JSON.parse(readFileSync(join(dir, 'recover.json'), 'utf-8'))).toMatchObject({ startToken: 'start-big', hostPid: claude.pid, hostUnreadable: false });
     } finally {
+      claude.kill();
       for (const child of children) child.kill();
     }
   }, PS_TEST_TIMEOUT_MS);
@@ -234,7 +298,6 @@ describe.skipIf(process.platform !== 'win32')('session recovery on Windows (Win3
       stdio: 'ignore',
       windowsHide: true,
     });
-    const recordPath = join(project, '.omc', 'state', 'sessions', 'budget1', 'recover.json');
     try {
       await waitFor(() => (existsSync(hostResult) ? true : undefined), 40_000);
       const { ms, status } = JSON.parse(readFileSync(hostResult, 'utf-8'));
@@ -244,11 +307,17 @@ describe.skipIf(process.platform !== 'win32')('session recovery on Windows (Win3
       expect(ms).toBeLessThan(5000);
       expect(readFileSync(hookOut, 'utf-8')).toContain('"continue":true');
       // The detached reader writes the record of this start: the host is the fake claude process, the parent the runner received.
-      const record = await waitFor(() => {
-        const parsed = JSON.parse(readFileSync(recordPath, 'utf-8'));
-        return parsed.hostUnreadable === false ? parsed : undefined;
-      }, 20_000);
-      expect(record).toMatchObject({ hostPid: host.pid, hostUnreadable: false });
+      // The state root is the one the hook computed under OMC_STATE_DIR: the recover index it wrote names it.
+      let record: Record<string, unknown> | undefined;
+      try {
+        record = await waitFor(() => {
+          const parsed = recordUnder(stateDir, 'budget1');
+          return parsed?.hostUnreadable === false ? parsed : undefined;
+        }, 20_000);
+      } catch (error) {
+        throw new Error(`${(error as Error).message}\n${stateDump(stateDir, 'budget1')}`);
+      }
+      expect(record, stateDump(stateDir, 'budget1')).toMatchObject({ hostPid: host.pid, hostUnreadable: false });
     } finally {
       host.kill();
     }

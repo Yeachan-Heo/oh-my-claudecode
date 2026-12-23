@@ -137,6 +137,20 @@ describe('scanSessions: unknown hosts', () => {
     expect(scanSessions({ globalRoot: f.globalRoot, bootTime: 5000, processInfo: GONE }).candidates).toHaveLength(1);
     expect(scanSessions({ globalRoot: f.globalRoot, bootTime: 1000, processInfo: GONE }).unknown).toHaveLength(1);
   });
+  it('one session under two state roots, unread in the first and gone in the second, is a candidate once', () => {
+    const f = fixture();
+    seed(f, { record: { hostPid: null, hostStart: null, hostUnreadable: true } });
+    // The same session id under a second project (its cwd moved): the record there names a host that is gone.
+    const g: Fixture = { globalRoot: f.globalRoot, project: join(f.project, '..', 'moved'), omcRoot: join(f.project, '..', 'moved', '.omc') };
+    mkdirSync(join(g.omcRoot, 'state', 'runs'), { recursive: true });
+    seed(g);
+    const rows = [f, g].map((root) => `${JSON.stringify({ projectRoot: root.project, omcRoot: root.omcRoot, ts: '2026-12-16T08:00:00Z' })}\n`);
+    writeFileSync(join(f.globalRoot, 'recover', 'projects.jsonl'), rows.join(''));
+    const scanned = scanSessions({ globalRoot: f.globalRoot, bootTime: 1000, processInfo: GONE });
+    expect(scanned.candidates).toHaveLength(1);
+    expect(scanned.candidates[0]).toMatchObject({ sessionId: 'abc', omcRoot: g.omcRoot, reason: 'host-exited' });
+    expect(scanned.unknown).toEqual([]);
+  });
 });
 
 describe('scanRecoverableSessions', () => {
