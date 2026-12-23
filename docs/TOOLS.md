@@ -39,7 +39,6 @@ Unlike skills that users invoke directly, tools are used internally by agents du
 - [Image](#image) — Generates and edits images with a provider (opt-in with `OMC_ENABLE_TOOLS=image`)
 - [Document](#document) — Reads the text of docx, xlsx and pptx files (opt-in with `OMC_ENABLE_TOOLS=document`)
 - [Remote Tasks](#remote-tasks) — Runs a task on another OMC host through ssh (opt-in with `OMC_ENABLE_TOOLS=remote`)
-- [Image](#image) — Generates and edits images with a provider (opt-in with `OMC_ENABLE_TOOLS=image`)
 - [Vision](#vision) — Describe images with the profile's vision model (opt-in with `OMC_ENABLE_TOOLS=vision`)
 - [Custom Tools](#custom-tools) — Tools from user files in the custom tool directories (opt-in with `OMC_ENABLE_TOOLS=custom`, standalone server only)
 - [Secrets](#secrets-opt-in-group-secrets) — Stored secrets kept out of the conversation (opt-in with `OMC_ENABLE_TOOLS=secrets`)
@@ -1707,7 +1706,6 @@ The standalone server sends one instructions line, `Opt-in tool groups on: sqlit
 | `vision` | `vision_describe` |
 | `review` | `report_findings` |
 | `secrets` | `secret_request`, `secret_list`, `secret_delete` |
-| `media` | `video_generate`, `music_generate` (only with a configured provider) |
 
 ### Review findings (`review`)
 

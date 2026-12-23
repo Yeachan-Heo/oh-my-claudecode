@@ -89,8 +89,6 @@ const STANDALONE_HOOK_LIB_FILES = [
   'whats-new-manifest.mjs',
   'whats-new-notice.mjs',
   'windows-search.mjs',
-  'whats-new-manifest.mjs',
-  'whats-new-notice.mjs',
   'work-context.mjs',
   'workflow-profile-runtime.mjs',
   'workflow-stage-prompts.mjs',

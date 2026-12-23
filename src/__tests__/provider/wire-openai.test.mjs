@@ -5,6 +5,7 @@
 // "anthropic") must reach the provider byte for byte unchanged.
 import { describe, expect, it, beforeAll, afterAll, afterEach } from 'vitest';
 import { spawn } from 'node:child_process';
+import { EventEmitter } from 'node:events';
 import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
 import http from 'node:http';
@@ -13,6 +14,7 @@ import { createRequire } from 'node:module';
 import { fileURLToPath } from 'node:url';
 import { gzipSync } from 'node:zlib';
 import { fakeKeyFile, makeTmp } from './_helpers.mjs';
+import { streamTranslated } from '../../../scripts/provider/provider-proxy.mjs';
 
 const SCRIPT = fileURLToPath(new URL('../../../scripts/provider/provider-proxy.mjs', import.meta.url));
 const KEY = 'FAKE-KEY-WIRE-0123456789';
@@ -822,6 +824,26 @@ describe.skipIf(process.platform === 'win32')('wire translation (OpenAI-compatib
     }
   }, 15000);
 
+  it('a translator that throws when the provider stream ends answers with one translation failure and closes the answer', async () => {
+    const translator = {
+      binary: false,
+      finished: false,
+      stopKnown: false,
+      start: () => 'start;',
+      push: (text) => text,
+      end: () => { throw new Error('translator end failed'); },
+      fail: (message) => `fail:${message};`,
+    };
+    const written = [];
+    const res = { writeHead() {}, write: (text) => { written.push(text); return true; }, once() {}, end() { written.push('<end>'); } };
+    const upstreamRes = Object.assign(new EventEmitter(), { pause() {}, resume() {}, destroy() {}, complete: true });
+    const answered = streamTranslated(res, upstreamRes, translator, 120000);
+    upstreamRes.emit('data', Buffer.from('partial'));
+    upstreamRes.emit('end');
+    await answered;
+    expect(written).toEqual(['start;', 'partial', 'fail:translation failed;', '<end>']);
+  });
+
   it('a provider that goes silent after its headers ends the stream with an error event naming the silence', async () => {
     const fake = await fakeProvider((rec, res) => {
       sseHead(res);
@@ -889,6 +911,44 @@ describe.skipIf(process.platform === 'win32')('wire translation (OpenAI-compatib
       const doc = JSON.parse(readFileSync(c.file, 'utf8'));
       doc.profiles.acme.models.opus.id = 'chat-model-2';
       writeFileSync(c.file, `${JSON.stringify(doc, null, 2)}\n`, { mode: 0o600 });
+      const changed = await run(args, c.env);
+      expect(changed.code, changed.err).toBe(0);
+      expect(changed.out).not.toContain('already running');
+      expect(pid()).not.toBe(running);
+    } finally {
+      await run(['stop', '--state-dir', c.stateDir], c.env);
+    }
+  }, 60000);
+
+  it('a start with a fallback profile that has extra headers keeps a running server without a fallback, and replaces one whose fallback headers differ', async () => {
+    const fake = await fakeProvider((rec, res) => json(res, 200, chatOk('ok')));
+    const c = newCase('fallback-values', { pool: true, models: PLAIN });
+    const args = ['start', '--profile', 'acme', '--upstream', fake.url, '--state-dir', c.stateDir, '--port', '0',
+      '--client-token', 'none', '--idle-timeout', '120', '--retry-base-delay-ms', '5', '--retry-max-delay-ms', '20'];
+    const pid = () => readFileSync(join(c.stateDir, 'proxy.pid'), 'utf8').trim();
+    const setBackup = (extraHeaders) => {
+      const doc = JSON.parse(readFileSync(c.file, 'utf8'));
+      doc.profiles.acme.accountPool.fallbackProfile = 'backup';
+      doc.profiles.backup = {
+        baseUrl: fake.url, stateDir: join(c.dir, 'state-backup'), accounts: [poolAccount(c.dir, 'gamma', BACKUP_KEY)],
+        accountPool: { enabled: true }, models: PLAIN, extraHeaders,
+      };
+      writeFileSync(c.file, `${JSON.stringify(doc, null, 2)}\n`, { mode: 0o600 });
+    };
+    try {
+      const first = await run(args, c.env);
+      expect(first.code, first.err).toBe(0);
+      const running = pid();
+      // The fallback profile appears with extra headers: the running server keeps its settings and values, with a warning.
+      setBackup({ 'x-zapas': 'one' });
+      const appeared = await run(args, c.env);
+      expect(appeared.code, appeared.err).toBe(0);
+      expect(appeared.out).toContain('already running');
+      expect(appeared.err).toContain('other fallback');
+      expect(appeared.err).not.toContain('other request values');
+      expect(pid()).toBe(running);
+      // Both profiles have a fallback and its extra headers differ: the server is replaced.
+      setBackup({ 'x-zapas': 'two' });
       const changed = await run(args, c.env);
       expect(changed.code, changed.err).toBe(0);
       expect(changed.out).not.toContain('already running');

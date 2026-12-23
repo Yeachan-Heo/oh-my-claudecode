@@ -849,7 +849,7 @@ function sendTranslatedError(res, upstreamRes, buffer, secrets) {
 // socket pauses the provider read until it drains. The provider may stay silent for idleMs at most (pings do not count);
 // after that the answer ends with an error, unless its stop reason has arrived. The answer also ends as soon as the translator has finished, even while the
 // provider keeps its connection open.
-function streamTranslated(res, upstreamRes, translator, idleMs) {
+export function streamTranslated(res, upstreamRes, translator, idleMs) {
   return new Promise((done) => {
     res.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-cache' });
     let closed = false;
@@ -927,13 +927,9 @@ function streamTranslated(res, upstreamRes, translator, idleMs) {
       }
     });
     upstreamRes.once('end', () => {
-      write(translator.end(translator.binary ? '' : decoder.end()));
-      close();
-    });
-    upstreamRes.once('end', () => {
       let frame;
       try {
-        frame = translator.end(decoder.end());
+        frame = translator.end(translator.binary ? '' : decoder.end());
       } catch {
         frame = translator.fail('translation failed');
       }
@@ -1272,6 +1268,7 @@ function startServer(opts, auth, clientToken, onReady) {
     upstream: opts.upstream.target,
     settings: settingsOf(opts),
     values: valuesOf(opts),
+    fallbackValues: fallbackValuesOf(opts),
     limit,
     active: gate.active,
     queued: gate.queued,
@@ -2527,20 +2524,17 @@ const settingsObjectOf = (opts) => {
   };
 };
 
-// The values the server applies to each request: the extra headers and body, the affinity header and the keyless mode, of the profile and of
-// its fallback profile. A running server keeps the values it started with, so `start` replaces it when this digest differs. Empty while
-// both profiles keep their defaults, so a server that predates this field matches them. Only the digest reaches the health document.
-const valuesOf = (opts) => {
-  if (!opts.profile) return '';
-  const profiles = [opts.profile, opts.fallbackProfile ?? null];
-  const plain = (profile) => Object.keys(profile.extraHeaders).length === 0 && Object.keys(profile.extraBody).length === 0
-    && profile.sessionAffinityHeader === null && !isKeyless(profile);
-  if (profiles.every((profile) => profile === null || plain(profile))) return '';
-  const shape = (profile) => (profile === null ? null : {
-    extraHeaders: profile.extraHeaders, extraBody: profile.extraBody, sessionAffinityHeader: profile.sessionAffinityHeader, keyless: isKeyless(profile),
-  });
-  return createHash('sha256').update(JSON.stringify(profiles.map(shape))).digest('hex');
-};
+// The request values the server applies to each request of a profile: the extra headers and body, the affinity header and the keyless mode.
+// A running server keeps the values it started with, so `start` replaces it when this digest differs. Empty while the profile keeps its
+// defaults, so a server that predates this field matches them. Only the digest reaches the health document.
+const isPlainValues = (profile) => Object.keys(profile.extraHeaders).length === 0 && Object.keys(profile.extraBody).length === 0
+  && profile.sessionAffinityHeader === null && !isKeyless(profile);
+const valuesDigest = (profile) => (isPlainValues(profile) ? '' : createHash('sha256').update(JSON.stringify({
+  extraHeaders: profile.extraHeaders, extraBody: profile.extraBody, sessionAffinityHeader: profile.sessionAffinityHeader, keyless: isKeyless(profile),
+})).digest('hex'));
+const valuesOf = (opts) => (opts.profile ? valuesDigest(opts.profile) : '');
+// The digest of the fallback profile's values; null when there is no fallback profile.
+const fallbackValuesOf = (opts) => (opts.fallbackProfile ? valuesDigest(opts.fallbackProfile) : null);
 const settingsOf = (opts) => JSON.stringify(settingsObjectOf(opts));
 // The settings a health document reports, parsed; null when it reports none (a server of an older version).
 const parsedSettingsOf = (health) => {
@@ -2590,7 +2584,7 @@ export async function commandStart(opts, env) {
 
   // Returns the exit code when start is finished (a live server is reused, or it could not be stopped), null to start.
   // A running server on another target, with other wire APIs or with other ids of a translated tier is replaced. The wire APIs and the
-  // translated ids of the fallback profile count only when the running server and this start both have one. A server that reports no
+  // translated ids and the request values of the fallback profile count only when the running server and this start both have one. A server that reports no
   // settings is replaced when this start translates. Any other difference (router, ids of an anthropic tier, or a fallback profile that
   // appears, disappears or breaks) keeps the server with a warning: stopping it would cut the sessions that use it.
   const replaceServer = async (state, what) => {
@@ -2613,6 +2607,11 @@ export async function commandStart(opts, env) {
       process.stderr.write(`provider-proxy: pid=${state.pid} runs ${what}; it is kept, because stopping it would cut the sessions that use it. Run stop and then start to apply the profile\n`);
     }
     if (health && (health.values ?? '') !== valuesOf(opts)) return replaceServer(state, 'other request values');
+    const runningFallback = health?.fallbackValues ?? null;
+    const wantedFallback = fallbackValuesOf(opts);
+    if (health && runningFallback !== null && wantedFallback !== null && runningFallback !== wantedFallback) {
+      return replaceServer(state, 'other request values of the fallback profile');
+    }
     const limit = health ? health.limit : '?';
     const note = health && limit !== limitOf(opts) ? '; changing the limit requires stop and start' : '';
     process.stdout.write(`already running pid=${state.pid} port=${state.port} limit=${limit}${note}\n`);
