@@ -53,7 +53,6 @@ import {
   type StandaloneToolResult,
 } from './standalone-handlers.js';
 import type { Sdk2Connection } from './sdk2/server.js';
-import { terminateActiveSshProcesses } from '../tools/ssh-tools.js';
 
 hardenWindowsExeSearch();
 installCrashHandlers('mcp');
