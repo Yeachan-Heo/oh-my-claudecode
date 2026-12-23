@@ -186,6 +186,14 @@ describe('session guard: freeze for the write tools', () => {
     expect(decisionOf(callTool('Write', { file_path: join(projectDir, 'README.md') }, { sessionId: 'ses guard x' }))).toBe('deny');
     clearState('ses guard x');
   });
+
+  it('denies conflict_resolve outside the frozen directory and passes it inside', () => {
+    setState(SESSION, { careful: false, freeze: join(projectDir, 'src') });
+    const outside = callTool('mcp__t__conflict_resolve', { path: join(projectDir, 'README.md'), block: 1, hash: 'h', take: 'ours' });
+    expect(decisionOf(outside)).toBe('deny');
+    expect(reasonOf(outside)).toContain(join(projectDir, 'src'));
+    expect(decisionOf(callTool('mcp__t__conflict_resolve', { path: join(projectDir, 'src', 'a.ts'), block: 1, hash: 'h', take: 'ours' }))).toBe('allow');
+  });
 });
 
 describe('session guard: careful mode for Bash', () => {
@@ -417,6 +425,12 @@ describe('standing consents: the consent log is out of the model reach', () => {
     rmSync(consentLog());
     expect(decisionOf(callTool('Write', { file_path: consentLog(), content: '{}' }, { env: ON }))).toBe('deny');
     expect(decisionOf(callTool('Bash', { command: `printf '{}' >> ${consentLog()}` }, { env: ON }))).toBe('deny');
+  });
+
+  it('denies a write to the log in another letter case before the first grant creates it', () => {
+    rmSync(consentLog());
+    const upper = consentLog().replace('consents.jsonl', 'Consents.JSONL');
+    expect(decisionOf(callTool('Write', { file_path: upper, content: '{}' }, { env: ON }))).toBe('deny');
   });
 
   it('denies a Bash or PowerShell command that names the log in another letter case', () => {

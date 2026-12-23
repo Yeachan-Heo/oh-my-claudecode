@@ -94,6 +94,27 @@ describe('issue-create diagnostics: collect', () => {
     expect(report.shell).toBe('zsh');
     expect(report.plugins).not.toContain('corp.internal');
   });
+
+  it('keeps a WSL2 kernel release in the report, and the lint accepts it', async () => {
+    const { collect, lintDraft } = await loadDiag();
+    const report = collect({
+      run: () => '2.0.0 (Claude Code)',
+      env: { CLAUDE_CONFIG_DIR: join(dir, 'no-such-config') },
+      kernel: '5.15.167.4-microsoft-standard-WSL2',
+    });
+    expect(report.system).toContain('5.15.167.4-microsoft-standard-WSL2');
+    expect(lintDraft(FULL_DRAFT.replace('OMC 5.0.0, Linux.', `${report.system}.`))).toEqual([]);
+  });
+
+  it('prints the environment report as JSON when run without arguments', () => {
+    const result = spawnSync(process.execPath, [DIAG], {
+      encoding: 'utf-8',
+      timeout: CHILD_TIMEOUT_MS,
+      env: { ...process.env, CLAUDE_CONFIG_DIR: join(dir, 'no-such-config') },
+    });
+    expect(result.status).toBe(0);
+    expect(Object.keys(JSON.parse(result.stdout)).sort()).toEqual(['claude', 'node', 'omc', 'plugins', 'shell', 'system', 'terminal']);
+  });
 });
 
 describe('issue-create diagnostics: --log --around excerpt', () => {
@@ -114,6 +135,34 @@ describe('issue-create diagnostics: --log --around excerpt', () => {
   it('fails when the pattern matches no line', async () => {
     const { excerpt } = await loadDiag();
     expect(() => excerpt('one\ntwo\n', 'ERROR')).toThrow(/no line matches/);
+  });
+
+  it('masks a secret whose name stands on the line above the window', async () => {
+    const { excerpt } = await loadDiag();
+    const lines = Array.from({ length: 200 }, (_, i) => `line ${i + 1}`);
+    // The window of the match at line 100 starts at line 80: the name is on line 79 and the value starts the window.
+    lines[78] = 'password:';
+    lines[79] = 'hunter2';
+    lines[99] = 'ERROR boom';
+    const out = excerpt(lines.join('\n'), 'ERROR');
+    expect(out).toContain('ERROR boom');
+    expect(out).not.toContain('hunter2');
+  });
+
+  it('prints the excerpt with --log and --around, masked', () => {
+    const log = join(dir, 'app.log');
+    const token = `ghp_${'a1'.repeat(18)}`;
+    const lines = Array.from({ length: 200 }, (_, i) => `line ${i + 1}`);
+    lines[99] = `ERROR boom ${token} in ${homedir()}/work/app.log`;
+    writeFileSync(log, lines.join('\n'));
+    const result = spawnSync(process.execPath, [DIAG, '--log', log, '--around', 'ERROR'], {
+      encoding: 'utf-8',
+      timeout: CHILD_TIMEOUT_MS,
+    });
+    expect(result.status).toBe(0);
+    expect(result.stdout.trimEnd().split('\n')).toHaveLength(40);
+    expect(result.stdout).toContain('ERROR boom ghp_*** in [path]');
+    expect(result.stdout).not.toContain(token);
   });
 });
 
@@ -172,6 +221,24 @@ describe('issue-create diagnostics: --lint-draft', () => {
     expect(problems[1]).toContain('https://db.internal.example/x');
   });
 
+  it('reports a private path that a GitHub link or a ~/.claude path would hide from the sanitizer', async () => {
+    const { lintDraft } = await loadDiag();
+    const link = `${FULL_DRAFT}Source: https://github.com/Yeachan-Heo/oh-my-claudecode/blob/main/acme-client/app.md#L10\n`;
+    const config = `${FULL_DRAFT}Config: ~/.claude/settings.json and ~/.omc/state\n`;
+    const saved = process.env.OMC_JEV_COMPACT_PRIVATE_PATHS;
+    try {
+      delete process.env.OMC_JEV_COMPACT_PRIVATE_PATHS;
+      expect(lintDraft(link)).toEqual([]);
+      expect(lintDraft(config)).toEqual([]);
+      process.env.OMC_JEV_COMPACT_PRIVATE_PATHS = 'acme-client,~/.claude/settings.json';
+      expect(lintDraft(link).some((p) => p.startsWith('unredacted: line 11: ')), 'link').toBe(true);
+      expect(lintDraft(config).some((p) => p.startsWith('unredacted: line 11: ')), 'config').toBe(true);
+    } finally {
+      if (saved === undefined) delete process.env.OMC_JEV_COMPACT_PRIVATE_PATHS;
+      else process.env.OMC_JEV_COMPACT_PRIVATE_PATHS = saved;
+    }
+  });
+
   it('reports a private path next to an allowed GitHub link, and names the path', async () => {
     const { lintDraft } = await loadDiag();
     const problems = lintDraft(`${FULL_DRAFT}Duplicate https://github.com/a/b/issues/1 at /srv/private/app.log\n`);
@@ -219,6 +286,64 @@ describe('issue-create diagnostics: --lint-draft', () => {
     expect(host.some((p) => p.startsWith('unredacted: line 11: '))).toBe(true);
     const path = lintDraft(`${FULL_DRAFT}Run /srv/x/bin/y\n`);
     expect(path.some((p) => p.startsWith('unredacted: line 11: '))).toBe(true);
+  });
+
+  it('accepts a details block with its closing tags', async () => {
+    const { lintDraft } = await loadDiag();
+    const draft = `${FULL_DRAFT}<details>\n<summary>Polski</summary>\n\nOpis.\n</details>\n`;
+    expect(lintDraft(draft)).toEqual([]);
+  });
+
+  it('accepts built-in commands, Claude Code settings and memory files, ~/.claude, ~/.omc and a GitHub blob link', async () => {
+    const { lintDraft } = await loadDiag();
+    const draft = FULL_DRAFT.replace('1. Run the start command.', '1. Run /clear, then /plugin and /compact.')
+      .concat('Edit .claude/settings.local.json and CLAUDE.local.md.\n')
+      .concat('Config: ~/.claude/settings.json and ~/.omc/state.\n')
+      .concat('Config: ~/.claude/ and ~/.claude.json\n')
+      .concat('Source: https://github.com/Yeachan-Heo/oh-my-claudecode/blob/main/docs/REFERENCE.md#L10\n');
+    expect(lintDraft(draft)).toEqual([]);
+  });
+
+  it('accepts a full commit only in the blob segment of a GitHub link, and rejects it elsewhere', async () => {
+    const { lintDraft } = await loadDiag();
+    const sha = '3f2a9c1d8e4b7a6051c2d3e4f5a6b7c8d9e0f1a2';
+    expect(lintDraft(`${FULL_DRAFT}Source: https://github.com/Yeachan-Heo/oh-my-claudecode/blob/${sha}/docs/REFERENCE.md#L10\n`)).toEqual([]);
+    const elsewhere = [
+      `Tag: https://github.com/Yeachan-Heo/oh-my-claudecode/releases/tag/${sha}`,
+      `File: https://github.com/Yeachan-Heo/oh-my-claudecode/blob/main/${sha}`,
+      `Source: https://git.corp.internal/blob/${sha}/app.md`,
+    ];
+    for (const line of elsewhere) {
+      expect(lintDraft(`${FULL_DRAFT}${line}\n`).some((p) => p.startsWith('unredacted: line 11: ')), line).toBe(true);
+    }
+  });
+
+  it('accepts the Claude Code commands of the list, and rejects a path that starts with one', async () => {
+    const { lintDraft } = await loadDiag();
+    const draft = FULL_DRAFT.replace('1. Run the start command.', '1. Run /mcp, /hooks, /agents, /resume, /status, /context and /init.');
+    expect(lintDraft(draft)).toEqual([]);
+    for (const line of ['Run /hooks/deploy.sh now.', 'Run /mcp-server now.']) {
+      expect(lintDraft(`${FULL_DRAFT}${line}\n`).some((p) => p.startsWith('unredacted: line 11: ')), line).toBe(true);
+    }
+  });
+
+  it('still rejects an address, a host, a home path and a private directory', async () => {
+    const { lintDraft } = await loadDiag();
+    const lines = [
+      'Address 10.0.0.5 in the log.',
+      'Host build.corp.local failed.',
+      'Run /home/anna/app now.',
+      'Config ~/.claude/projects/-home-anna-app/session.jsonl.',
+      'Config ~/.claude\\projects\\-home-anna-acme\\s.jsonl',
+      'Config ~/.claude%APPDATA%\\app.log',
+      'Config ~/.claude/żółta-firma/notes.md',
+      'Config ~/.claude/@acme/client.md',
+      'Config ~/.claude.json.bak',
+      'Source https://git.corp.internal/blob/main/app.md',
+    ];
+    for (const line of lines) {
+      expect(lintDraft(`${FULL_DRAFT}${line}\n`).some((p) => p.startsWith('unredacted: line 11: ')), line).toBe(true);
+    }
   });
 
   it('takes --type from the command line', () => {
@@ -302,6 +427,28 @@ describe('issue-create and contribute-fix text', () => {
       expect(skill.indexOf(step), step).toBeGreaterThan(consent);
     }
     expect(skill).toContain('never to `origin`');
+  });
+
+  it('names the base branch from CONTRIBUTING and passes the title and the base to gh pr create', () => {
+    const skill = readFileSync(CONTRIBUTE_SKILL, 'utf-8');
+    expect(skill).toContain('CONTRIBUTING.md');
+    expect(skill).toContain('origin/<base>');
+    const consent = skill.indexOf('Stop for consent');
+    const publish = skill.indexOf('Publish after consent');
+    expect(skill.slice(consent, publish)).toContain('title');
+    const create = skill.split('\n').find((line) => line.includes('gh pr create')) ?? '';
+    expect(create).toContain('--base <base>');
+    expect(create).toContain('--title "$(cat "<title-file>")"');
+  });
+
+  it('limits the OMC version, the OMC report and the plugin list to an issue against OMC', () => {
+    const skill = readFileSync(ISSUE_SKILL, 'utf-8');
+    const step = skill.split('\n').find((line) => line.startsWith('3. **Environment and version.**')) ?? '';
+    const omc = step.indexOf('Only for an issue against the OMC repository');
+    expect(omc).toBeGreaterThan(-1);
+    expect(step.indexOf('gh release view')).toBeGreaterThan(omc);
+    expect(step.indexOf('For any other repository')).toBeGreaterThan(step.indexOf('gh release view'));
+    expect(step).toContain('leave out the OMC version and the plugin list');
   });
 
   it('keeps the temporary clone path literal in each command', () => {

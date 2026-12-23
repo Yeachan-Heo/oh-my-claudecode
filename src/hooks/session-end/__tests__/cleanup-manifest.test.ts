@@ -312,4 +312,26 @@ describe('durable SessionEnd cleanup manifest', () => {
     const replacement = claimSessionEndJob(directory, sessionId, 'replacement', 'identity', Date.now() + 5_000)!;
     expect(claimSessionEndAction(directory, sessionId, replacement.owner!.nonce, 'callback', Date.now() + 5_000)).toBeNull();
   });
+
+  it('gives each session its own action idempotencyKey when a wiki-first manifest takes core payloads', () => {
+    const directory = project();
+    const callbackKey = (sessionId: string, transcriptPath: string): string | undefined => {
+      expect(sealWikiManifest(directory, sessionId)).not.toBeNull();
+      return prepareCoreManifest(directory, sessionId, { transcriptPath })?.actions.callback.idempotencyKey;
+    };
+    const keyA = callbackKey('wiki-first-a', '/tmp/a');
+    const keyB = callbackKey('wiki-first-b', '/tmp/b');
+    const keySamePayload = callbackKey('wiki-first-c', '/tmp/a');
+    expect(keyA).toBeDefined();
+    expect(keyB).not.toBe(keyA);
+    expect(keySamePayload).not.toBe(keyA);
+  });
+
+  it('gives two fresh manifests with the same payload their own action idempotencyKey', () => {
+    const directory = project();
+    const keyA = prepareCoreManifest(directory, 'fresh-a', {})?.actions.callback.idempotencyKey;
+    const keyB = prepareCoreManifest(directory, 'fresh-b', {})?.actions.callback.idempotencyKey;
+    expect(keyA).toBeDefined();
+    expect(keyB).not.toBe(keyA);
+  });
 });

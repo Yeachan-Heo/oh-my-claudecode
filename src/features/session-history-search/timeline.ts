@@ -34,13 +34,17 @@ export function timelineOf(records: TranscriptRecord[]): TimelineEvent[] {
     .map((item) => item.event);
 }
 
+// One line per event: control characters and runs of whitespace become one space, and the text is shortened to PREVIEW_CHARS.
+function previewOf(text: string): string {
+  const compacted = text.replace(/[\p{Cc}\s]+/gu, ' ').trim();
+  return compacted.length > PREVIEW_CHARS ? `${compacted.slice(0, PREVIEW_CHARS)}…` : compacted;
+}
+
 function detailOf(event: TimelineEvent): string {
-  if (event.kind === 'prompt') {
-    const compacted = (event.text ?? '').replace(/\s+/g, ' ').trim();
-    return compacted.length > PREVIEW_CHARS ? `${compacted.slice(0, PREVIEW_CHARS)}…` : compacted;
-  }
+  if (event.kind === 'prompt') return previewOf(event.text ?? '');
   if (event.kind === 'compaction') return 'context compacted';
-  return event.target ? `${event.tool} ${event.target}` : `${event.tool}`;
+  const target = previewOf(event.target ?? '');
+  return target ? `${event.tool} ${target}` : `${event.tool}`;
 }
 
 export function formatTimeline(events: TimelineEvent[]): string {
