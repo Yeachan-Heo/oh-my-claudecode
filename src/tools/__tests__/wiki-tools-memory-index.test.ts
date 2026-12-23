@@ -5,6 +5,7 @@ import { tmpdir } from 'os';
 import { join } from 'path';
 import { wikiAddTool, wikiQueryTool, wikiReadIndexTool } from '../wiki-tools.js';
 import { clearWorktreeCache } from '../../lib/worktree-paths.js';
+import { saveProjectMemory } from '../../hooks/project-memory/storage.js';
 
 function textOf(result: unknown): string {
   return (result as { content: Array<{ text: string }> }).content.map(item => item.text).join('\n');
@@ -49,13 +50,34 @@ describe('wiki_query and wiki_read with OMC_MEMORY_INDEX=1', () => {
     expect(read).toContain('Deploy with the release script.');
   });
 
-  it('says how many indexed documents and which scopes it searched when nothing matches', async () => {
+  it('says how many indexed wiki pages and which scopes it searched when nothing matches', async () => {
     await wikiAddTool.handler({ title: 'deploy', content: 'Deploy with the release script.', workingDirectory: root });
 
     const text = textOf(await wikiQueryTool.handler({ query: 'zzzqqq', workingDirectory: root }));
 
     expect(text).toContain('No wiki pages match "zzzqqq".');
-    expect(text).toContain('searched 1 indexed document in scopes project');
+    expect(text).toContain('searched 1 indexed wiki page in scopes project');
     expect(text).not.toContain('in .omc/wiki');
+  });
+
+  it('counts only the wiki pages it searched when a project note is indexed too', async () => {
+    await wikiAddTool.handler({ title: 'deploy', content: 'Deploy with the release script.', workingDirectory: root });
+    await saveProjectMemory(root, {
+      version: '1.0.0',
+      lastScanned: Date.now(),
+      projectRoot: root,
+      techStack: { languages: [], frameworks: [], packageManager: null, runtime: null },
+      build: { buildCommand: null, testCommand: null, lintCommand: null, devCommand: null, scripts: {} },
+      conventions: { namingStyle: null, importStyle: null, testPattern: null, fileOrganization: null },
+      structure: { isMonorepo: false, workspaces: [], mainDirectories: [], gitBranches: null },
+      customNotes: [{ timestamp: 5, source: 'manual', category: 'env', content: 'Use pnpm.' }],
+      directoryMap: {},
+      hotPaths: [],
+      userDirectives: [],
+    } as never);
+
+    const text = textOf(await wikiQueryTool.handler({ query: 'zzzqqq', workingDirectory: root }));
+
+    expect(text).toContain('searched 1 indexed wiki page in scopes project');
   });
 });

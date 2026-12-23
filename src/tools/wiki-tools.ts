@@ -85,12 +85,15 @@ function searchedSuffix(root: string, pages: number): string {
   return ` (searched ${pages} page${pages === 1 ? '' : 's'} in ${basename(root)}/.omc/wiki)`;
 }
 
-/** Searched-scope suffix for an index search with no hits: the number of indexed documents and the scopes read. */
+/** Searched-scope suffix for an index search with no hits: the number of indexed wiki pages in the scopes read. */
 async function indexedSuffix(root: string): Promise<string> {
   const store = await openMemoryIndex(root);
   try {
-    const count = store.db.prepare('SELECT COUNT(*) AS n FROM documents').get() as { n: number };
-    return ` (searched ${count.n} indexed document${count.n === 1 ? '' : 's'} in scopes ${memoryScopes().join(', ')})`;
+    const scopes = memoryScopes();
+    const count = store.db
+      .prepare(`SELECT COUNT(*) AS n FROM documents WHERE kind = 'wiki' AND scope IN (${scopes.map(() => '?').join(', ')})`)
+      .get(...scopes) as { n: number };
+    return ` (searched ${count.n} indexed wiki page${count.n === 1 ? '' : 's'} in scopes ${scopes.join(', ')})`;
   } finally {
     store.close();
   }
