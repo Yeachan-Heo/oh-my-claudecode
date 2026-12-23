@@ -10,7 +10,7 @@ import { permissionContext } from '../../acp/permissions.js';
 import { sendControl } from '../../acp/control.js';
 import { runAcpTurn } from '../../acp/turn.js';
 import { probeAdapter, reapOrphans } from '../../acp/doctor.js';
-import { listSessions, resolveSessionTarget, saveSession, socketPathFor, touch } from '../../acp/registry.js';
+import { listSessions, resolveSessionTarget, saveSession, touch } from '../../acp/registry.js';
 import { AcpError } from '../../acp/jsonrpc.js';
 
 /** Exit code of a turn that was cancelled (SIGINT convention). */
@@ -127,7 +127,7 @@ export function acpCommand(): Command {
     .action(async (target: string | undefined, options: { cwd: string; message: string }) => {
       assertAcpEnabled();
       const record = resolveSessionTarget(options.cwd, target);
-      await sendControl(socketPathFor(options.cwd, record.id), { op: 'steer', text: options.message }, record.id);
+      await sendControl(record.controlEndpoint, { op: 'steer', text: options.message }, record.id);
       console.log(`queued for ${record.id}`);
     });
 
@@ -138,7 +138,7 @@ export function acpCommand(): Command {
     .action(async (target: string | undefined, options: { cwd: string }) => {
       assertAcpEnabled();
       const record = resolveSessionTarget(options.cwd, target);
-      await sendControl(socketPathFor(options.cwd, record.id), { op: 'cancel' }, record.id);
+      await sendControl(record.controlEndpoint, { op: 'cancel' }, record.id);
       console.log(`cancel sent to ${record.id}`);
     });
 
@@ -152,7 +152,7 @@ export function acpCommand(): Command {
       // Closed first: the turn that ends after the cancel keeps the record closed.
       saveSession(touch({ ...record, status: 'closed' }));
       if (record.status === 'running' && record.mode === 'session') {
-        await sendControl(socketPathFor(options.cwd, record.id), { op: 'cancel' }, record.id).catch(() => undefined);
+        await sendControl(record.controlEndpoint, { op: 'cancel' }, record.id).catch(() => undefined);
       }
       console.log(`closed ${record.id}`);
     });

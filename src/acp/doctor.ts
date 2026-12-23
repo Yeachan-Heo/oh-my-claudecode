@@ -5,7 +5,7 @@ import { spawn } from 'node:child_process';
 import { unlinkSync } from 'node:fs';
 import type { AcpAgentSpec } from './config.js';
 import { adapterEnv } from './client.js';
-import { listSessions, saveSession, socketIsFile, socketPathFor, touch, type SessionRecord } from './registry.js';
+import { listSessions, saveSession, socketIsFile, touch, type SessionRecord } from './registry.js';
 import { processStartedAt } from './process-identity.js';
 
 const PROBE_TIMEOUT_MS = 10_000;
@@ -94,14 +94,12 @@ export async function reapOrphans(cwd: string, now: number = Date.now()): Promis
       await waitForExit(record.adapterPid!, REAP_ESCALATION_MS);
       if (isRecordedAdapterAlive(record)) signalGroup(record.adapterPid!, 'SIGKILL');
     }
-    if (record.mode === 'session') {
-      const socket = socketPathFor(cwd, record.id);
-      if (socketIsFile(socket)) unlinkSync(socket);
-    }
+    if (record.controlEndpoint !== undefined && socketIsFile(record.controlEndpoint)) unlinkSync(record.controlEndpoint);
     const next = { ...record, status: 'closed' as const };
     delete next.ownerPid;
     delete next.adapterPid;
     delete next.adapterStartedAt;
+    delete next.controlEndpoint;
     if (unidentified) next.adapterPid = record.adapterPid;
     saveSession(touch(next));
     if (unidentified) result.unstopped.push({ id: record.id, pid: record.adapterPid! });

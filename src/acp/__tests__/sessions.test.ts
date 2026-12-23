@@ -4,7 +4,8 @@ import { join } from 'node:path';
 import { spawn } from 'node:child_process';
 import { describe, expect, it } from 'vitest';
 import { getOmcRoot } from '../../lib/worktree-paths.js';
-import { resolveSessionTarget, saveSession, socketPathFor } from '../registry.js';
+import { getProcessStartIdentitySync } from '../../platform/process-utils.js';
+import { resolveSessionTarget, saveSession } from '../registry.js';
 import { projectWithAlias, runAcp, useAcpEnv } from './support.js';
 
 /** Polls until the stub has logged the line: the adapter has the prompt (or has asked for permission), not merely a running record. */
@@ -136,7 +137,10 @@ describe('omc acp spawn, sessions, steer and cancel (end to end through the stub
     const { cwd } = projectWithAlias(['--mode', 'pong']);
     await runAcp(['spawn', 'stub', '--cwd', cwd, '--task', 'ping', '--mode', 'session', '--label', 'demo']);
     const id = resolveSessionTarget(cwd, 'demo').id;
-    writeFileSync(join(getOmcRoot(cwd), 'state', 'acp', `${id}.claim`), String(process.pid));
+    writeFileSync(
+      join(getOmcRoot(cwd), 'state', 'acp', `${id}.claim`),
+      JSON.stringify({ pid: process.pid, startedAt: getProcessStartIdentitySync(process.pid) }),
+    );
 
     await expect(runAcp(['spawn', '--cwd', cwd, '--task', 'again', '--resume', 'demo'])).rejects.toThrow('ACP_SESSION_BUSY');
   });
@@ -145,7 +149,7 @@ describe('omc acp spawn, sessions, steer and cancel (end to end through the stub
     const { cwd, log } = projectWithAlias(['--mode', 'pong', '--delay-ms', '3000']);
     const turn = runAcp(['spawn', 'stub', '--cwd', cwd, '--task', 'ping', '--mode', 'session', '--label', 'demo']);
     await waitForLog(log, 'prompt ping');
-    const socket = createConnection(socketPathFor(cwd, resolveSessionTarget(cwd, 'demo').id));
+    const socket = createConnection(resolveSessionTarget(cwd, 'demo').controlEndpoint as string);
     try {
       await new Promise((resolve, reject) => {
         socket.once('connect', resolve);

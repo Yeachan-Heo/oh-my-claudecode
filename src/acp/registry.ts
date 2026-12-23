@@ -4,11 +4,12 @@
  * A session has no daemon. Its record says whether a turn is running (status running, with the adapter and owner
  * pids and the control socket); between turns it is idle and the next turn resumes the agent session.
  */
-import { createHash } from 'node:crypto';
+import { randomBytes } from 'node:crypto';
 import { closeSync, existsSync, mkdirSync, openSync, readFileSync, readdirSync, unlinkSync, writeSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { atomicWriteJsonSync } from '../lib/atomic-write.js';
 import { getOmcRoot } from '../lib/worktree-paths.js';
+import { getProcessStartIdentitySync } from '../platform/process-utils.js';
 import { AcpError } from './jsonrpc.js';
 
 export type SessionStatus = 'running' | 'idle' | 'closed';
@@ -31,6 +32,8 @@ export interface SessionRecord {
   adapterPid?: number;
   /** Start time of the adapter process (see process-identity.ts); the reap signals adapterPid only while it still matches. */
   adapterStartedAt?: string;
+  /** Control endpoint of the running session turn: a socket file on POSIX, a named pipe on Windows. Set while the turn runs, cleared when it ends. */
+  controlEndpoint?: string;
   createdAt: string;
   updatedAt: string;
   lastStopReason?: string;
@@ -49,9 +52,15 @@ function sessionsDir(cwd: string): string {
   return dir;
 }
 
+/** The owner of a turn's claim: its pid and start identity (see process-utils.ts), null where the identity could not be read. */
+interface ClaimOwner {
+  pid: number;
+  startedAt: string | null;
+}
+
 /**
- * Claim of a session's turn: .omc/state/acp/<id>.claim, created exclusively (O_EXCL) and holding the owner's pid. Two turns of one session
- * cannot both hold it; a claim whose owner process is gone is stale and is taken over.
+ * Claim of a session's turn: .omc/state/acp/<id>.claim, created exclusively (O_EXCL) and holding the owner (JSON). Two turns of one session
+ * cannot both hold it. A claim is taken over only when its owner is certainly gone (see isClaimStale).
  */
 export function claimSessionTurn(cwd: string, id: string): () => void {
   const path = join(acpDir(cwd), `${id}.claim`);
@@ -61,7 +70,8 @@ export function claimSessionTurn(cwd: string, id: string): () => void {
     try {
       const fd = openSync(path, 'wx');
       try {
-        writeSync(fd, String(process.pid));
+        const owner: ClaimOwner = { pid: process.pid, startedAt: getProcessStartIdentitySync(process.pid) };
+        writeSync(fd, JSON.stringify(owner));
       } finally {
         closeSync(fd);
       }
@@ -74,8 +84,15 @@ export function claimSessionTurn(cwd: string, id: string): () => void {
       };
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
-      const owner = Number(readFileSync(path, 'utf8'));
-      if (Number.isInteger(owner) && owner > 0 && isPidAlive(owner)) throw busy();
+      let content: string;
+      try {
+        content = readFileSync(path, 'utf8');
+      } catch (readError) {
+        // Released between the failed create and this read: the next attempt decides. Any other failure leaves the owner live.
+        if ((readError as NodeJS.ErrnoException).code === 'ENOENT') continue;
+        throw busy();
+      }
+      if (!isClaimStale(content)) throw busy();
       try {
         unlinkSync(path);
       } catch {
@@ -84,6 +101,26 @@ export function claimSessionTurn(cwd: string, id: string): () => void {
     }
   }
   throw busy();
+}
+
+/**
+ * Whether a claim names an owner that is certainly gone: its pid does not run, or it runs with another start identity (the pid was
+ * handed to another process). A claim that cannot be parsed, a pid that cannot be read, or an identity that cannot be read now, all
+ * leave the owner live.
+ */
+function isClaimStale(content: string): boolean {
+  let owner: unknown;
+  try {
+    owner = JSON.parse(content);
+  } catch {
+    return false;
+  }
+  const { pid, startedAt } = (owner ?? {}) as Partial<ClaimOwner>;
+  if (typeof pid !== 'number' || !Number.isInteger(pid) || pid <= 0) return false;
+  if (!isPidAlive(pid)) return true;
+  if (typeof startedAt !== 'string') return false;
+  const current = getProcessStartIdentitySync(pid);
+  return current !== null && current !== startedAt;
 }
 
 /** A pid that is running, or that belongs to another user (EPERM). */
@@ -97,14 +134,12 @@ export function isPidAlive(pid: number): boolean {
 }
 
 /**
- * Control endpoint of a running turn: .omc/state/acp/<id>.sock on POSIX. On Windows it is a named pipe, which is not a file: its name
- * carries a hash of the project's acp directory, so two projects never share a pipe, and the session id.
+ * Control endpoint of a session turn, chosen when the turn starts and saved in its record: .omc/state/acp/<id>.sock on POSIX. On Windows
+ * it is a named pipe, which is not a file: its name carries random bytes drawn for this turn, so a pipe name is never reused and is never
+ * computed again from the --cwd of a later command.
  */
-export function socketPathFor(cwd: string, id: string): string {
-  if (process.platform === 'win32') {
-    const dirHash = createHash('sha256').update(acpDir(cwd)).digest('hex').slice(0, 16);
-    return `\\\\.\\pipe\\omc-acp-${dirHash}-${id}`;
-  }
+export function newControlEndpoint(cwd: string, id: string): string {
+  if (process.platform === 'win32') return `\\\\.\\pipe\\omc-acp-${id}-${randomBytes(8).toString('hex')}`;
   const path = join(acpDir(cwd), `${id}.sock`);
   if (path.length > SOCKET_PATH_MAX) {
     throw new AcpError('ACP_SOCKET_PATH_TOO_LONG', `control socket path is ${path.length} bytes, over ${SOCKET_PATH_MAX}: ${path}`);
