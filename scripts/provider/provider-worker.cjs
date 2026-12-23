@@ -36,8 +36,8 @@ const { homedir } = require('node:os');
 const SIGNAL_NUMBERS = require('node:os').constants.signals;
 const { dirname, join, resolve } = require('node:path');
 const { ProfileError, accountsOf, loadProfile, stateDirOf, statePath, subscriptionNeedsGateway, translatesModels } = require('./lib/profile.cjs');
-const { advisorControls, configDirOf, executorEnv, isAccountPoolGateway, isForeignProvider, stripProviderEnv, withoutGatewayEnv } = require('./lib/env.cjs');
-const { isInlineJson, settingsArgValues, subscriptionSettingsRefusal } = require('./lib/subscription-settings.cjs');
+const { advisorControls, claudeConfigDirEnvOf, configDirOf, executorEnv, isAccountPoolGateway, isForeignProvider, stripProviderEnv, withoutGatewayEnv, withoutVariables } = require('./lib/env.cjs');
+const { isInlineJson, subscriptionSettingsRefusal } = require('./lib/subscription-settings.cjs');
 const accountsLib = require('./lib/accounts.cjs');
 const { keySourcesOf, obtainKey } = require('./lib/key-source.cjs');
 const { mask } = require('./lib/redact.cjs');
@@ -105,6 +105,21 @@ const startDirect = () => {
 };
 // --settings goes at the end (before `--` when present): the last value of a repeated option wins, so our settings win over the caller's.
 const withSettings = (args, file) => { const k = args.indexOf('--'); return k < 0 ? [...args, '--settings', file] : [...args.slice(0, k), '--settings', file, ...args.slice(k)]; };
+// The --settings values of an argument list and the list without them; the options and the `--` terminator are read as the subscription check reads them.
+const takeSettings = (args) => {
+  const end = args.indexOf('--');
+  const head = end < 0 ? args : args.slice(0, end);
+  const values = [];
+  const rest = [];
+  for (let i = 0; i < head.length; i += 1) {
+    if (head[i] === '--settings') {
+      if (i + 1 < head.length) values.push(head[i + 1]);
+      i += 1;
+    } else if (head[i].startsWith('--settings=')) values.push(head[i].slice('--settings='.length));
+    else rest.push(head[i]);
+  }
+  return { values, rest: end < 0 ? rest : [...rest, ...args.slice(end)] };
+};
 const withFlag = (args, name, value) => { const k = args.indexOf('--'); return k < 0 ? [...args, name, value] : [...args.slice(0, k), name, value, ...args.slice(k)]; };
 
 // Mode 1: a nested claude inside a provider process (env of the session inherited, including ANTHROPIC_AUTH_TOKEN with the provider key).
@@ -191,14 +206,7 @@ if (!direct && !env.OMC_TEAM_WORKER) {
   // The variable of an `env` key source of any account reaches every pane, because provider-team forwards it so that a provider role can read the key;
   // the roles that stay on Claude must not keep it (the key stays away from them). A provider role gets the key only as ANTHROPIC_AUTH_TOKEN, from the allow-list env.
   const keyVariables = accountsOf(profile).map((entry) => entry.key.env).filter(Boolean);
-  const withoutKeyVariable = (e) => {
-    const present = keyVariables.filter((name) => name in e);
-    if (present.length === 0) return e;
-    const copy = { ...e };
-    for (const name of present) delete copy[name];
-    return copy;
-  };
-  const childEnvFor = (authToken) => (onProvider ? executorEnv(env, { explicit: { ANTHROPIC_AUTH_TOKEN: authToken }, profile }) : withoutKeyVariable(isForeignProvider(env) ? stripProviderEnv(env) : env));
+  const childEnvFor = (authToken) => (onProvider ? executorEnv(env, { explicit: { ANTHROPIC_AUTH_TOKEN: authToken }, profile }) : withoutVariables(isForeignProvider(env) ? stripProviderEnv(env) : env, keyVariables));
   // The config directory of the CHILD (its user settings, its transcripts, its user instruction file), judged on the environment the
   // child is given, not on the wrapper own: the allow-list of a provider worker drops CLAUDE_CONFIG_DIR unless the profile passes it
   // through, and a pre-read from a directory the child does not load would judge other rules than the ones that bind it.
@@ -585,12 +593,14 @@ if (!direct && !env.OMC_TEAM_WORKER) {
     }
     // The guard hook of this worker, in a copy of its settings (the account marker sits in the hook command only). The caller's own --settings
     // stays in the copy: claude keeps the last --settings, so the copy replaces every one of the arguments and carries their last value.
-    const callerValues = settingsArgValues(finalArgs);
+    const caller = takeSettings(finalArgs);
     let callerSettings = {};
-    if (callerValues.length > 0) {
-      const value = callerValues[callerValues.length - 1];
+    if (caller.values.length > 0) {
+      const value = caller.values[caller.values.length - 1];
       try {
-        callerSettings = isInlineJson(value) ? JSON.parse(value) : JSON.parse(readFileSync(resolve(gitCwd, value), 'utf8'));
+        // A byte order mark and a file without text are read as the subscription check reads them.
+        const text = (isInlineJson(value) ? value : readFileSync(resolve(gitCwd, value), 'utf8')).replace(/^\uFEFF/, '');
+        if (text.trim() !== '') callerSettings = JSON.parse(text);
       } catch (e) {
         refuse(`the --settings of the arguments cannot be read for the account guard (${(e && e.code) || 'invalid JSON'})`, RESULT.ABORTED_BAD_CONFIG, 2);
       }
@@ -603,21 +613,12 @@ if (!direct && !env.OMC_TEAM_WORKER) {
     settingsLib.sweepCopies(copyDir);
     settingsLib.writeSettingsCopy(copyFile, settingsLib.accountWorkerSettings(callerSettings, { guardPath: join(__dirname, 'provider-bash-guard.cjs'), profile, accountsDir: accountsStateDir, proxyDir: proxyDir(profile, env) }));
     settingsCopy = copyFile;
-    const withoutSettings = (args) => {
-      const end = args.indexOf('--');
-      const head = end < 0 ? args : args.slice(0, end);
-      const kept = [];
-      for (let i = 0; i < head.length; i += 1) {
-        if (head[i] === '--settings') { i += 1; continue; }
-        if (head[i].startsWith('--settings=')) continue;
-        kept.push(head[i]);
-      }
-      return end < 0 ? kept : [...kept, ...args.slice(end)];
-    };
-    finalArgs = withSettings(withoutSettings(finalArgs), copyFile);
+    finalArgs = withSettings(caller.rest, copyFile);
     const taken = takeAccount();
     if (!taken.ok) refuse(taken.message, taken.result, 3);
     poolEnv.CLAUDE_CODE_SUBPROCESS_ENV_SCRUB = '1';
+    // CLAUDE_CONFIG_DIR only when the child's environment names a directory (claudeConfigDirEnvOf); OMC_CLAUDE_CONFIG_DIR always carries the directory.
+    Object.assign(poolEnv, claudeConfigDirEnvOf(childEnvFor(undefined), home));
     poolEnv.OMC_CLAUDE_CONFIG_DIR = configDir;
     poolEnv.OMC_ACCOUNTS_STATE_DIR = accountsStateDir;
     poolEnv.OMC_ACCOUNTS_WORKER_ID = accountsWorkerId;
