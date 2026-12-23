@@ -1245,19 +1245,22 @@ Set `OMC_REDACT_TOOL_OUTPUT` to `1` to have the PostToolUse hook mask credential
 
 A PostToolUse hook on Bash and Grep results. For each search hit it adds the function, method or class that holds the line as extra context. The tool output itself is not changed. A grep line without a line number adds nothing.
 
-- Switch: `OMC_GREP_CONTEXT=1` turns the hook on. Default off: without it no child process is started for these calls.
+- Switch: `OMC_GREP_CONTEXT=1` turns the hook on. Default off: without it the annotation script is not started, but the hook dispatcher (`run.cjs`) still starts a `node` process on every Bash and Grep call.
 - `OMC_GREP_GRAPH=1` adds the callers and callees of those symbols from the CodeGraph index, under the context switch. Default off. The graph is dropped for a file newer than the `.codegraph` index, and when the index or the `codegraph` CLI is missing.
 - Repeat rule: the same search within 10 minutes of an annotated one adds nothing, so a model that repeats it gets the raw result.
-- Requirements: the built `dist/` (`npm run build`) and `@ast-grep/napi`. Without them the hook adds nothing.
+- Requirements: the built `dist/` (`npm run build`) and `@ast-grep/napi`, either in the plugin's own `node_modules` or in a global npm root (`npm install -g @ast-grep/napi@0.31`). Before it loads the package, the hook puts the global root that holds it on `NODE_PATH`, as the MCP server does: the Node install prefix is read first, then the root that held the package last time (kept in the hook's state directory and checked before each use), and `npm root -g` runs only when neither holds it, with at most 1 s. Without the package the hook adds nothing, and it asks npm again only after 10 minutes. The hook takes the first directory that holds the package: when that copy fails to load, the hook does not try npm's root, so a stale copy in the Node prefix hides a working install there.
 - Budget: the annotation has 2500 ms of the hook's 5 s limit.
 - State: `last.json` and one file per session, in `omc-grep-context-<uid>` under the OS temp directory. The directory is private to the user (mode 0700); files older than a day are removed.
-- `omc doctor grep-context` reports the two switches, whether CodeGraph runs, the index age and the status of the last search.
+- `omc doctor grep-context` reports the two switches, whether `@ast-grep/napi` loads (when it is not installed, one line names the install command and the roots it looked in; there npm gets up to 5 s), whether CodeGraph runs, the index age and the status of the last search.
 
 ## Channel stream hook (`channel-stream-hook.mjs`)
 
-Registered under `Interrupt` and `StopFailure` in `hooks/hooks.json`. It records the interrupt row or the error row of the channel stream, which the reply daemon reads to remove or keep the progress draft. It writes nothing to stdout.
+Registered under `StopFailure` in `hooks/hooks.json`. It records the error row of the channel stream, which the reply daemon reads to keep the progress draft. Claude Code has no `Interrupt` hook event: after an interrupt no row comes, and the draft and the typing action end by the silence limit (20 seconds without a row). It writes nothing to stdout.
 
 - Switch: `OMC_CHANNEL_STREAM`, empty by default. It names the parts of the stream to turn on, separated by commas: `progress`, `blocks`, `typing`.
+- `OMC_CHANNEL_TYPING_INTERVAL_S`: seconds between two typing actions, `4` by default; a value that is not a positive number keeps the default. The action stops after 20 seconds without a row of the turn and starts again with the next tool row.
+- Off-record sessions (`OMC_OFF_RECORD=1`, see the off-record section) write no stream rows and send nothing; a draft already sent is deleted. The daemon decides by the session's marker file alone, so a daemon started without the switch also keeps a marked session silent.
+- Text sent to the chat (the end text of a draft and the text blocks) is masked by its token shape: known key prefixes, JWTs, Bearer and Bot values of token shape, and `NAME=value` assignments whose name contains `KEY`, `TOKEN`, `SECRET`, `PASS` and similar. The assignment rule masks the value of a plain word such as `passed: 42` as well; `redact.ts` has no option that tells a secret value from a plain one.
 - Default off: `scripts/run.cjs` exits before it starts the script when the variable is unset or empty. Each event then starts only the runner's node process, with no child, no input read and no state written. With the switch set, the script runs as a child of the runner (two node processes per event on Linux, three on Windows).
 
 ### Computer use over qwen-cua-driver (`OMC_COMPUTER=1`)

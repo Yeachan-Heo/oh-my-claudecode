@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 /**
- * Hook entry for the Interrupt and StopFailure events (hooks/hooks.json). It
- * records the interrupt or the error row of the channel stream, so the reply
+ * Hook entry for the StopFailure event (hooks/hooks.json). It records the
+ * error row of the channel stream, so the reply
  * daemon can remove the progress draft or keep it. Writes nothing to stdout;
  * with OMC_CHANNEL_STREAM unset it writes nothing at all.
  */

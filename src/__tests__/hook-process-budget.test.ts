@@ -56,7 +56,6 @@ const EXPECTED_LINUX: Record<string, number> = {
   InstructionsLoaded: 2,
   Stop: 12, // workflow-drift-guard.mjs, code-simplifier.mjs and auto-commit.mjs run as children so they can be killed on timeout
   StopFailure: 3,
-  Interrupt: 2,
   SessionEnd: 1,
   // ConfigChange runs policy-config-change.mjs on every settings change, also with OMC_POLICY_SESSION_CHECK off (the
   // switch is read inside the script, after node and run.cjs start). The cost is counted here on purpose.
@@ -77,7 +76,6 @@ const EXPECTED_WINDOWS: Record<string, number> = {
   InstructionsLoaded: 3,
   Stop: 17, // workflow-drift-guard.mjs, code-simplifier.mjs and auto-commit.mjs run as children so they can be killed on timeout
   StopFailure: 4,
-  Interrupt: 3,
   SessionEnd: 1,
   ConfigChange: 3,
 };
