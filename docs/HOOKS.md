@@ -971,6 +971,8 @@ Limits of the guard: a `Bash` write (`cat > src/a.ts`, `sed -i`, a redirection i
 
 An opt-in guard against private text leaving the machine. It is off unless `OMC_PUBLIC_BOUNDARY=1`. The same check runs as the command `omc public-check` (see below).
 
+Plugin only: the guard is a hook of the plugin (`hooks/hooks.json` runs `scripts/pre-tool-enforcer.mjs`). The standalone hook template (`templates/hooks/pre-tool-use.mjs`) does not carry it, so without the plugin `OMC_PUBLIC_BOUNDARY=1` does nothing.
+
 What it checks before a write that sends text out:
 
 - `gh issue`, `gh pr`, `gh release` and `gh gist` writes (`create`, `edit`, `comment`, `review`, `close`, `merge`, `reopen`): the values of `--body`, `--title` and `--notes` (`-b`, `-t`, `-n` in short form); of `--comment` and `-c` in `close` and `reopen` only; and of `--desc` and `-d` in `gist` only; the file of `--body-file` and `--notes-file`; and the files of `gh gist create` and `gh gist edit`: in `gh gist edit`, the value of `--add` and `-a`, and each file word after the gist id (the first word that is not a flag value). A flag that takes no value in its command is a switch, so the argument after it is read as a word of its own: `--comment` in `pr review`, and `-d` in `pr create` (`--draft`) or `pr merge` (`--delete-branch`). A flag this list does not know is a switch too; only a flag whose name a shell expansion may change refuses the write. The short switches `-a` and `-r` of `pr review`, and `-m`, `-r` and `-s` of `pr merge`, are switches as well: `gh pr review 12 -ab "..."` approves and then reads the body. A value comes after `=`, attached to a short flag (`-b=x`, `-bx`), or as the next argument; in a cluster of short flags (`-dF body.md`) the first letter that takes a value takes the rest of the cluster or the next argument. A leading `~/` in a file path is the home directory. A file longer than 256 KiB is unreadable, so its write is refused. The names given with `--filename` and `-f`, and with `--remove`, are not read as files. A `-` given as a file (`--body-file -`, `-F -`, `gh gist create -`) is the standard input: it is read from the here-documents of the same command, and a write whose standard input has no here-document is refused. Only a here-document of the write's own command is its input, or one of a `cat` piped into it; a here-document of another command on the line is not. An unquoted here-document whose body holds `$` or a backtick is refused, since a shell expansion may change it. A `$(cat <<'EOF' ... EOF)` word with a quoted delimiter is read as its body; with an unquoted delimiter the word holds a shell expansion, and its text is refused.
@@ -1034,6 +1036,8 @@ The log is `consents.jsonl` in the Claude config directory (`CLAUDE_CONFIG_DIR`)
 | `OMC_STANDING_CONSENTS` | (unset) | Only `1` enables consent use and the log protection. Any other value leaves them off. |
 
 The `PermissionRequest` matcher in `hooks/hooks.json` covers `Bash|Edit|Write|MultiEdit|NotebookEdit|WebFetch`.
+
+Plugin only: the standalone hook template (`templates/hooks/pre-tool-use.mjs`) has no consent check and no `PermissionRequest` hook, so without the plugin `OMC_STANDING_CONSENTS=1` does nothing.
 
 Limits: an `edit` consent names one path and a `webfetch` consent one host, with no patterns. The `edit` subject is the path as written under the working directory, checked after every link on the way is followed: a path that reaches another file, or a file outside the project, through a link takes no consent, and the edit is asked as usual.
 

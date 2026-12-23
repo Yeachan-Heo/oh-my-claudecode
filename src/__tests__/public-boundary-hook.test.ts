@@ -6,7 +6,7 @@
 import { execFileSync, spawnSync } from 'child_process';
 import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
-import { join } from 'path';
+import { join, relative } from 'path';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 
 vi.unmock('child_process');
@@ -233,6 +233,59 @@ describe('public boundary guard: git push', () => {
   it('denies a push to a remote that the public list does not restrict, when the outgoing diff holds a local path', () => {
     commitNotes('clean\n/home/ala/x\n');
     expect(reasonOf(bash(`git push origin ${branch}`))).toContain('local_path');
+  });
+
+  it('reads the repository a push runs in (--git-dir, -C, a relative path, GIT_DIR, env -C, sudo -D), not the directory of the hook', () => {
+    const other = join(tmp, 'other');
+    mkdirSync(other, { recursive: true });
+    const inOther = (args: string[]) =>
+      execFileSync('git', ['-C', other, ...args], {
+        encoding: 'utf8',
+        env: {
+          ...process.env,
+          HOME: homeDir,
+          GIT_CONFIG_GLOBAL: '/dev/null',
+          GIT_CONFIG_NOSYSTEM: '1',
+          GIT_AUTHOR_NAME: 't',
+          GIT_AUTHOR_EMAIL: 't@example.invalid',
+          GIT_COMMITTER_NAME: 't',
+          GIT_COMMITTER_EMAIL: 't@example.invalid',
+        },
+      });
+    inOther(['init', '-q', '-b', 'main']);
+    writeFileSync(join(other, 'notes.md'), 'clean\n/home/ala/proj/x\n');
+    inOther(['add', 'notes.md']);
+    inOther(['commit', '-q', '-m', 'notes']);
+    inOther(['remote', 'add', 'origin', 'https://github.com/pub/r']);
+    writeConfig({ publicRemotes: ['https://github.com/pub/*'] });
+    const gitDir = join(other, '.git');
+    expect(reasonOf(bash(`git --git-dir=${gitDir} push origin main`))).toContain('local_path');
+    expect(reasonOf(bash(`git --git-dir ${gitDir} push origin main`))).toContain('local_path');
+    expect(reasonOf(bash(`git --git-dir=${relative(repo, gitDir)} push origin main`))).toContain('local_path');
+    expect(reasonOf(bash(`git -C ${other} --git-dir=.git push origin main`))).toContain('local_path');
+    expect(reasonOf(bash(`GIT_DIR=${gitDir} git push origin main`))).toContain('local_path');
+    expect(reasonOf(bash(`env GIT_DIR=${gitDir} git push origin main`))).toContain('local_path');
+    expect(reasonOf(bash(`env -C ${other} git push origin main`))).toContain('local_path');
+    expect(reasonOf(bash(`sudo -D ${other} git push origin main`))).toContain('local_path');
+    expect(reasonOf(bash(`env -C ${other} gh issue create --body-file notes.md`))).toContain('local_path');
+    // A repository the command names only with an expansion, or one set by an earlier export, is not read from the hook's directory.
+    expect(reasonOf(bash('git --git-dir=$GIT_REPO_DIR push origin main'))).not.toBeNull();
+    expect(reasonOf(bash(`export GIT_DIR=${gitDir}; git push origin main`))).not.toBeNull();
+  });
+
+  it('does not leave out the commits on the tracking ref of a remote whose fetch URL is private, when its push URL is public', () => {
+    commitNotes('clean\n/home/ala/x\n');
+    writeConfig({ publicRemotes: ['https://github.com/pub/*'] });
+    const ref = `refs/remotes/origin/${branch}`;
+    const previous = git(['rev-parse', ref]).trim();
+    git(['config', 'remote.origin.pushurl', 'https://github.com/pub/r']);
+    git(['update-ref', ref, 'HEAD']);
+    try {
+      expect(reasonOf(bash(`git push origin ${branch}`))).toContain('local_path');
+    } finally {
+      git(['config', '--unset', 'remote.origin.pushurl']);
+      git(['update-ref', ref, previous]);
+    }
   });
 
   it('allows the same push when publicRemotes lists other remotes only', () => {

@@ -174,6 +174,8 @@ function collectFindings(options: PublicCheckOptions): PublicCheckFinding[] {
   const sources = [options.tracked === true, options.staged === true, options.range !== undefined].filter(Boolean);
   if (sources.length > 1) throw new PublicCheckError('choose one of --tracked, --staged or --range');
   if (options.range !== undefined && options.range.trim() === '') throw new PublicCheckError('--range needs a revision');
+  // A range that starts with a dash is a git option (--output=<file>, --ext-diff), not a revision: git would run it.
+  if (options.range !== undefined && options.range.trim().startsWith('-')) throw new PublicCheckError('--range needs a revision, not an option');
   const cwd = options.cwd ?? process.cwd();
   const root = git(cwd, ['rev-parse', '--show-toplevel']).trim();
   const settings = settingsOrThrow();

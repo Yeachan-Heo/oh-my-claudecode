@@ -60,13 +60,16 @@ const GH_COMMAND_SWITCH_FLAGS = new Map([
 ]);
 // Wrappers that run the command after them, and the options of a wrapper that take a value.
 const WRAPPERS = new Set(['env', 'command', 'exec', 'nohup', 'nice', 'time', 'sudo']);
-const WRAPPER_VALUE_OPTIONS = new Set(['-u', '-C', '-n', '-g']);
+const WRAPPER_VALUE_OPTIONS = new Set(['-u', '-C', '-n', '-g', '-D', '--chdir']);
 // `timeout [option] duration command`: the options that take a value; the duration follows the options.
 const TIMEOUT_VALUE_OPTIONS = new Set(['-s', '-k', '--signal', '--kill-after']);
 const ENV_ASSIGNMENT = /^[A-Za-z_][A-Za-z0-9_]*=/;
 const GIT_VALUE_OPTIONS = new Set(['-C', '-c', '--namespace']);
 // The git option that names the repository git works in: `--git-dir=<dir>` or `--git-dir <dir>`, and the same for --work-tree.
 const GIT_REPO_OPTION = /^--(?:git-dir|work-tree)(?:=|$)/;
+// A GIT_DIR or GIT_WORK_TREE assignment (its value is read), and a word that sets or exports one of them (`$env:GIT_DIR` in PowerShell).
+const REPOSITORY_ASSIGNMENT = /^(GIT_DIR|GIT_WORK_TREE)=([\s\S]*)$/;
+const REPOSITORY_VARIABLE = /^(?:\$env:)?GIT_(?:DIR|WORK_TREE)(?:=|$)/i;
 // The body of `$(cat <<'DELIM' ... DELIM)` with a quoted delimiter, when it is alone in a word.
 const CAT_HEREDOC = /^\$\(\s*cat\s+<<-?(['"])([^'"\s]+)\1[ \t]*\n([\s\S]*?)\n[ \t]*\2[ \t]*\s*\)$/;
 // Marks a word that a shell expansion may change (a parameter, a command substitution, an arithmetic expansion, a
@@ -256,11 +259,12 @@ function readBoundedFile(path) {
   }
 }
 
-// One git call with the bounded timeout; null when git fails or runs past the limit.
-function git(cwd, args, maxBuffer) {
+// One git call with the bounded timeout, in the repository of gitInvocation; null when git fails or runs past the limit.
+function git(repo, args, maxBuffer) {
   try {
     return execFileSync('git', ['-c', 'core.quotePath=off', ...args], {
-      cwd,
+      cwd: repo.dir,
+      env: { ...process.env, ...repo.env },
       encoding: 'utf8',
       stdio: ['ignore', 'pipe', 'ignore'],
       timeout: BOUNDED_GIT_TIMEOUT_MS,
@@ -450,26 +454,71 @@ function cdTarget(argv, dir) {
   return directoryOf(dir, operand);
 }
 
+// The directory a command runs in after the wrappers before its name: `env -C <dir>`, `sudo -D <dir>` or `sudo --chdir <dir>`.
+// Null when such a directory is not known. A `cd` in the shell is not a wrapper (see shellSends).
+function wrapperDirectory(words, argv, dir) {
+  const prefix = words.slice(0, words.length - argv.length);
+  let current = dir;
+  let wrapper = null;
+  for (let i = 0; i < prefix.length; i += 1) {
+    const word = prefix[i];
+    if (WRAPPERS.has(commandName(word))) {
+      wrapper = commandName(word);
+    } else if ((wrapper === 'env' && word === '-C') || (wrapper === 'sudo' && (word === '-D' || word === '--chdir'))) {
+      current = prefix[i + 1] === undefined ? null : directoryOf(current, prefix[i + 1]);
+      i += 1;
+    } else if (wrapper === 'sudo' && word.startsWith('--chdir=')) {
+      current = directoryOf(current, word.slice('--chdir='.length));
+    }
+  }
+  return current;
+}
+
 // The git subcommand of an argument vector (after `-C <dir>`, `-c <key=value>` and similar), with its index and the
-// directory git runs in (null when that is not known).
-function gitInvocation(argv, cwd) {
+// repository git reads (see repositoryOf). `assigned` holds the GIT_DIR and GIT_WORK_TREE values set before the command.
+function gitInvocation(argv, cwd, assigned = {}) {
   let dir = cwd;
+  // The values the command sets. An option wins over the variable of the same name, as git reads it.
+  const variables = { ...assigned };
   for (let i = 1; i < argv.length; i += 1) {
     const word = argv[i];
     if (GIT_REPO_OPTION.test(word)) {
-      // The repository git works in: an unknown value makes the repository, and so the directory, unknown.
       const attached = word.includes('=');
-      const value = attached ? word : (argv[i + 1] ?? '');
+      const value = attached ? word.slice(word.indexOf('=') + 1) : (argv[i + 1] ?? '');
       if (!attached) i += 1;
-      if (value.includes(UNKNOWN_WORD)) dir = null;
+      variables[word.startsWith('--git-dir') ? 'GIT_DIR' : 'GIT_WORK_TREE'] = value;
     } else if (GIT_VALUE_OPTIONS.has(word)) {
       if (word === '-C') dir = directoryOf(dir, argv[i + 1] ?? '.');
       i += 1;
     } else if (!word.startsWith('-')) {
-      return { subcommand: word, index: i, dir };
+      return { subcommand: word, index: i, repo: repositoryOf(dir, variables) };
     }
   }
-  return { subcommand: null, index: -1, dir };
+  return { subcommand: null, index: -1, repo: null };
+}
+
+// The repository a git call reads: the directory it runs in and the GIT_DIR and GIT_WORK_TREE values that name it, made absolute
+// from that directory (git reads a relative one from there). Null when the directory is not known, or a value is unknown or empty.
+function repositoryOf(dir, variables) {
+  if (dir === null) return null;
+  const env = {};
+  for (const [key, value] of Object.entries(variables)) {
+    const path = value === '' ? null : directoryOf(dir, value);
+    if (path === null) return null;
+    env[key] = path;
+  }
+  return { dir, env };
+}
+
+// The GIT_DIR and GIT_WORK_TREE assignments before the command name (`GIT_DIR=<dir> git push`, `env GIT_DIR=<dir> git push`). When an
+// earlier command of the line set one (`exported`, see shellSends), both are unknown unless this command assigns them.
+function assignedRepository(words, argv, exported) {
+  const variables = exported ? { GIT_DIR: UNKNOWN_WORD, GIT_WORK_TREE: UNKNOWN_WORD } : {};
+  for (const word of words.slice(0, words.length - argv.length)) {
+    const match = REPOSITORY_ASSIGNMENT.exec(word);
+    if (match) variables[match[1]] = match[2];
+  }
+  return variables;
 }
 
 // The global flags of gh that take their value from the next word: the repository and the host. Their value is no group or verb.
@@ -637,13 +686,13 @@ function ghEntries(argv, cwd, heredocs, powershell) {
 
 // The remote of a push that names none: the remote of the upstream (`@{push}`), else the push remote of the branch
 // (branch.<b>.pushRemote), the push default (remote.pushDefault), the remote of the branch (branch.<b>.remote), the only remote the repository has, and origin.
-function defaultPushRemote(dir, remotes) {
-  const upstream = git(dir, ['rev-parse', '--abbrev-ref', '@{push}']);
+function defaultPushRemote(repo, remotes) {
+  const upstream = git(repo, ['rev-parse', '--abbrev-ref', '@{push}']);
   if (upstream !== null && upstream.includes('/')) return upstream.trim().split('/')[0];
-  const branch = git(dir, ['symbolic-ref', '--short', '-q', 'HEAD'])?.trim() ?? '';
+  const branch = git(repo, ['symbolic-ref', '--short', '-q', 'HEAD'])?.trim() ?? '';
   const keys = branch === '' ? ['remote.pushDefault'] : [`branch.${branch}.pushRemote`, 'remote.pushDefault', `branch.${branch}.remote`];
   for (const key of keys) {
-    const value = git(dir, ['config', '--get', key])?.trim();
+    const value = git(repo, ['config', '--get', key])?.trim();
     if (value) return value;
   }
   return remotes.length === 1 ? remotes[0].name : 'origin';
@@ -652,8 +701,8 @@ function defaultPushRemote(dir, remotes) {
 // The configured remotes of the repository that have an address, each with its fetch URLs and its push URLs, read from one
 // `git remote -v`. A configuration section that names no URL (such as `[remote "x"] prune = true`) is no remote here. Null
 // when git cannot list them (the directory of the push is unknown or is not a repository), so the push cannot be read.
-function configuredRemotes(dir) {
-  const listing = git(dir, ['remote', '-v']);
+function configuredRemotes(repo) {
+  const listing = git(repo, ['remote', '-v']);
   if (listing === null) return null;
   const remotes = new Map();
   for (const line of listing.split('\n')) {
@@ -780,25 +829,25 @@ function remoteMatches(url, patterns) {
 
 // Whether a source names no commit: no ref or revision has that name, or the name is an object that is not a commit (a tree
 // or a blob). A name whose object is missing is still a commit; git cannot read it, which is a different reason.
-function namesNoCommit(dir, source) {
-  const sha = git(dir, ['rev-parse', '--verify', '--quiet', source]);
+function namesNoCommit(repo, source) {
+  const sha = git(repo, ['rev-parse', '--verify', '--quiet', source]);
   if (sha === null) return true;
   const id = sha.trim();
-  if (git(dir, ['cat-file', '-e', id]) === null) return false;
-  return git(dir, ['rev-parse', '--verify', '--quiet', `${id}^{commit}`]) === null;
+  if (git(repo, ['cat-file', '-e', id]) === null) return false;
+  return git(repo, ['rev-parse', '--verify', '--quiet', `${id}^{commit}`]) === null;
 }
 
 // The reason for a push whose commit range git cannot read in time. A remote with no fetched refs leaves nothing out, so it
 // is fetched first. An address that no remote names is added as a remote first.
-function unreadablePushDenial(dir, remote, sources) {
+function unreadablePushDenial(repo, remote, sources) {
   // A source that names no commit (a tag or branch that does not exist, a pattern) is the reason, whatever the fetched refs
   // are. A source whose object is missing is not one: its commits cannot be read. A source that starts with -- is a git log
   // option (--all, --branches, --tags), not a ref.
-  if (sources.some((source) => !source.startsWith('--') && namesNoCommit(dir, source))) {
+  if (sources.some((source) => !source.startsWith('--') && namesNoCommit(repo, source))) {
     return SOURCE_DENIAL;
   }
   if (remote === null) return UNNAMED_ADDRESS_DENIAL;
-  const fetched = git(dir, ['for-each-ref', '--count=1', '--format=%(refname)', `refs/remotes/${remote}/`]);
+  const fetched = git(repo, ['for-each-ref', '--count=1', '--format=%(refname)', `refs/remotes/${remote}/`]);
   return fetched !== null && fetched.trim() === '' ? UNFETCHED_REMOTE_DENIAL : UNREADABLE_DENIAL;
 }
 
@@ -808,23 +857,23 @@ function unreadablePushDenial(dir, remote, sources) {
 // whose push URL is the address named, or the default remote of a bare push (see defaultPushRemote). A push to a remote that
 // publicRemotes does not name has no text here. A deletion sends nothing. A bare push after a branch change has no known
 // remote. When the range cannot be read, the push is refused with the reason of unreadablePushDenial.
-function pushTexts(argv, cwd, settings, afterChange, afterBranch) {
-  const { index, dir } = gitInvocation(argv, cwd);
-  if (dir === null) return [{ unreadable: true }];
+function pushTexts(argv, cwd, settings, afterChange, afterBranch, assigned) {
+  const { index, repo } = gitInvocation(argv, cwd, assigned);
+  if (repo === null) return [{ unreadable: true }];
   const words = argv.slice(index + 1);
   const sources = pushSources(words);
   if (sources !== null && sources.length === 0) return [];
-  const { operands, repo } = pushOperands(words);
+  const { operands, repo: repoOption } = pushOperands(words);
   // The repository is the first operand; with none, the value of --repo names it, as git reads it.
-  const named = operands[0] ?? repo;
+  const named = operands[0] ?? repoOption;
   // A bare push after a branch change in the same command has no known target: the upstream it would name is the one of the
   // branch before that change, so the remote is not known whatever that upstream is. After a commit or a merge the branch and
   // its upstream stay, so the upstream decides as for any push.
   if (afterBranch && named === undefined) return [{ refused: BRANCH_BEFORE_PUSH_DENIAL }];
   // The remotes name the target and the refs to leave out. When git cannot list them, the push is unreadable.
-  const table = configuredRemotes(dir);
+  const table = configuredRemotes(repo);
   if (table === null) return [{ unreadable: true }];
-  const target = named ?? defaultPushRemote(dir, table);
+  const target = named ?? defaultPushRemote(repo, table);
   if (target.includes(UNKNOWN_WORD)) return [{ unreadable: true }];
   // A name that no remote has is an address: it is read as the remote whose push URL it is, when there is one. A push goes to
   // every push URL of the remote; the remote's fetch URL is not the one that receives the push.
@@ -835,8 +884,9 @@ function pushTexts(argv, cwd, settings, afterChange, afterBranch) {
   // A commit or a branch change before this push refuses it above when the remote is public, so a source named HEAD is read
   // here only when the branch has not moved since the hook started.
   if (sources === null) return [{ unreadable: true }];
-  const left = new Set(owner === undefined ? [] : [owner.name]);
-  // The refs of another remote are left out only when it is public in full: its fetch URL and all its push URLs match.
+  // The refs of a remote are left out only when it is public in full: its fetch URL and all its push URLs match. The named
+  // remote is no exception: its tracking refs follow its fetch URL, so a private fetch URL puts its commits there.
+  const left = new Set();
   if (settings.publicRemotes.length > 0) {
     for (const entry of table) {
       const urls = [...entry.fetch, ...entry.urls];
@@ -844,10 +894,10 @@ function pushTexts(argv, cwd, settings, afterChange, afterBranch) {
     }
   }
   const range = [...sources, '--not', ...[...left].map((name) => `--remotes=${name}`), '--'];
-  const diff = git(dir, ['log', '-p', '-m', '--unified=0', '--no-color', '--no-ext-diff', '--format=', ...range], PUSH_GIT_MAX_BUFFER);
-  const messages = git(dir, ['log', '--format=%B', ...range], PUSH_GIT_MAX_BUFFER);
+  const diff = git(repo, ['log', '-p', '-m', '--unified=0', '--no-color', '--no-ext-diff', '--format=', ...range], PUSH_GIT_MAX_BUFFER);
+  const messages = git(repo, ['log', '--format=%B', ...range], PUSH_GIT_MAX_BUFFER);
   // A range that git cannot read is refused: a source that names no commit yet (a ref the command makes, a pattern) is not known.
-  if (diff === null || messages === null) return [{ refused: unreadablePushDenial(dir, owner?.name ?? null, sources) }];
+  if (diff === null || messages === null) return [{ refused: unreadablePushDenial(repo, owner?.name ?? null, sources) }];
   const texts = [];
   for (const [file, lines] of addedLinesByFile(diff)) texts.push({ where: `pushed diff of ${file}`, lines });
   texts.push({ where: 'pushed commit message', lines: numbered(messages) });
@@ -1005,39 +1055,45 @@ function shellSends(command, cwd, powershell, heredocs, state = { changed: false
   for (let index = 0; index < commands.length; index += 1) {
     const { words } = commands[index];
     const argv = unwrapped(words);
+    // A repository variable that an earlier command of the line sets is exported to this one (`export GIT_DIR=<dir>`), so the
+    // repository of a push after it is not known. The variables this command sets before its name are read by assignedRepository.
+    const exported = state.exported;
+    if (words.some((word) => REPOSITORY_VARIABLE.test(word))) state.exported = true;
     if (argv.length === 0) continue;
     const name = commandName(argv[0]);
+    const commandDir = wrapperDirectory(words, argv, dir);
+    const assigned = assignedRepository(words, argv, exported);
     // A command word that a shell expansion sets is unknown when the expansion is the name (`$CMD`). With an expansion in its
     // directory (`$DIR/gh`), the name is the basename, read as it is.
     const unknown = name.includes(UNKNOWN_WORD);
     // Under xargs the input fills the replace strings, or else is appended to the command: a gh write, a git push, an unknown
     // command word, or an action that the input fills is not read.
     const xargs = xargsOf(words, argv);
-    if (xargs !== null && (unknown || sendsText(argv, dir) || (xargs.length > 0 ? replaceInAction(argv, xargs, dir) : inputIsAction(argv, dir)))) {
-      sends.push({ unreadable: true, dir });
+    if (xargs !== null && (unknown || sendsText(argv, commandDir) || (xargs.length > 0 ? replaceInAction(argv, xargs, commandDir) : inputIsAction(argv, commandDir)))) {
+      sends.push({ unreadable: true, dir: commandDir });
       continue;
     }
     // A shell that xargs runs with -c: with no text, the input becomes the command. With a replace string, the input goes into
     // the text, which is refused when it sends or holds the string in a command word. Any other shell text is read below.
     const text = SHELLS.has(name) ? shellText(argv) : null;
-    if (xargs !== null && SHELLS.has(name) && hasShellText(argv) && (text === null || (xargs.length > 0 && replaceUnsafe(text, xargs, dir, depth)))) {
-      sends.push({ unreadable: true, dir });
+    if (xargs !== null && SHELLS.has(name) && hasShellText(argv) && (text === null || (xargs.length > 0 && replaceUnsafe(text, xargs, commandDir, depth)))) {
+      sends.push({ unreadable: true, dir: commandDir });
       continue;
     }
     // A command word that a shell expansion sets is not known inside a shell text, where it may be a gh write or a push.
     if (unknown && depth > 0) {
-      sends.push({ unreadable: true, dir });
+      sends.push({ unreadable: true, dir: commandDir });
       continue;
     }
     if (name === 'cd') {
       dir = cdTarget(argv, dir);
       continue;
     }
-    if (sendsText(argv, dir)) {
-      sends.push({ argv, dir, afterChange: state.changed, afterBranch: state.branched, stdin: stdinHeredocs(commands, index, heredocs, command) });
+    if (sendsText(argv, commandDir)) {
+      sends.push({ argv, dir: commandDir, assigned, afterChange: state.changed, afterBranch: state.branched, stdin: stdinHeredocs(commands, index, heredocs, command) });
     }
     if (name === 'git') {
-      const { subcommand, index: at } = gitInvocation(argv, dir);
+      const { subcommand, index: at } = gitInvocation(argv, commandDir, assigned);
       if (COMMIT_MAKERS.has(subcommand) || makesRef(subcommand, argv, at)) state.changed = true;
       if (BRANCH_MAKERS.has(subcommand) || (subcommand === 'rebase' && rebaseNamesBranch(argv, at)) || (subcommand === 'branch' && setsUpstream(argv, at))) {
         state.branched = true;
@@ -1047,12 +1103,13 @@ function shellSends(command, cwd, powershell, heredocs, state = { changed: false
     // branch change it makes counts for the commands after it; a directory it changes does not.
     if (text !== null) {
       if (depth >= MAX_SHELL_DEPTH) {
-        sends.push({ unreadable: true, dir });
+        sends.push({ unreadable: true, dir: commandDir });
       } else {
         const inner = { ...state };
-        sends.push(...shellSends(text, dir, false, heredocsOf(text), inner, depth + 1));
+        sends.push(...shellSends(text, commandDir, false, heredocsOf(text), inner, depth + 1));
         state.changed = inner.changed;
         state.branched = inner.branched;
+        state.exported = inner.exported;
       }
     }
   }
@@ -1112,8 +1169,8 @@ export function publicBoundaryDenial({ toolName, toolInput, cwd, configPath }) {
   }
   for (const send of sends) {
     if (send.unreadable || send.dir === null) return UNREADABLE_DENIAL;
-    const { argv, dir, afterChange, afterBranch, stdin } = send;
-    const entries = isGhWrite(argv) ? ghEntries(argv, dir, stdin, powershell) : pushTexts(argv, dir, settings, afterChange, afterBranch);
+    const { argv, dir, afterChange, afterBranch, stdin, assigned } = send;
+    const entries = isGhWrite(argv) ? ghEntries(argv, dir, stdin, powershell) : pushTexts(argv, dir, settings, afterChange, afterBranch, assigned);
     for (const entry of entries) {
       if (entry.refused) return entry.refused;
       if (entry.unreadable) return UNREADABLE_DENIAL;
