@@ -392,6 +392,22 @@ describe('skills/refine guards, stop rules and LICENSE', () => {
     expect(refineGuards).toMatch(/cannot be reproduced exactly[^\n]*every check that depends on it is `unverified`/);
   });
 
+  it('rule 1: git apply accepts an empty diff, and steps 3 and 4 skip the run directory', () => {
+    expect(refineGuards).toMatch(/`git apply --binary --allow-empty`/);
+    expect(refineGuards).toMatch(/except paths under `\.omc\/artifacts\/refine\/`/);
+    expect(refineGuards).toMatch(/ignoring `\.omc\/artifacts\/refine\/`/);
+  });
+
+  it('rule 1: the worktrees of a run are removed except the best copy, whose path and command the report names', () => {
+    expect(refineGuards).toMatch(/`git worktree remove --force <dir>`, except the best copy's/);
+    expect(refineGuards).toMatch(/name its path and its removal command in the report/);
+  });
+
+  it('rule 4: a baseline fail records its failing names, so a new failure in the same check is fixable', () => {
+    expect(refineGuards).toMatch(/Record in guards\.md the names of the failing tests or errors of each baseline `fail`\./);
+    expect(refineGuards).toMatch(/or when it failed on the baseline and the copy fails a test or error that the baseline record does not list\./);
+  });
+
   it('rule 2: restores the copy-only sentence in step 3 and the do-not-apply sentence in Report', () => {
     expect(step3).toMatch(/The copy is the only thing it edits\./);
     expect(report).toMatch(/Do not apply it here\./);
