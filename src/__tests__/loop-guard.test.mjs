@@ -6,6 +6,7 @@
  * the output of post-tool-verifier.mjs in warn mode.
  */
 import { spawn, spawnSync } from 'node:child_process';
+import { createServer } from 'node:http';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -235,6 +236,50 @@ describe('loop guard in PreToolUse (OMC_LOOP_GUARD)', () => {
   }, LONG);
 });
 
+describe('loop guard spiral note with the content-rule judge in active mode', () => {
+  it('asks the judge once within its budget, and a stuck answer sets the note wording', async () => {
+    const dirs = lane();
+    const judged = [];
+    const server = createServer((req, res) => {
+      let body = '';
+      req.setEncoding('utf8');
+      req.on('data', (chunk) => { body += chunk; });
+      req.on('end', () => {
+        judged.push(body);
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ answers: { verdict: { type: 'choice', choice: 'stuck', confidence: 0.9 } }, model: 'loop-guard-stub' }));
+      });
+    });
+    await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+    try {
+      const env = {
+        OMC_LOOP_GUARD: 'warn',
+        OMC_LOOP_GUARD_SPIRAL_EDITS: '3',
+        OMC_JEV: 'content-rule-judge:active',
+        OMC_JEV_ENDPOINT: `http://127.0.0.1:${server.address().port}/v1/systemone`,
+        OMC_JEV_LOG_DIR: join(dirs.home, 'jev-logs'),
+      };
+      const edit = (index) => runHookAsync(PRE_TOOL, dirs, env, {
+        hook_event_name: 'PreToolUse',
+        tool_name: 'Edit',
+        tool_input: { file_path: 'a.ts', old_string: `a${index}`, new_string: `b${index}` },
+        session_id: 's1',
+        prompt_id: 'p1',
+        cwd: dirs.cwd,
+      });
+      const outs = [];
+      for (const index of [1, 2, 3]) outs.push(await edit(index));
+      expect(contextOf(outs[1])).not.toContain('loop guard');
+      // The judge is asked once, at the spiral note: its answer is the budgeted call that picks the wording.
+      expect(judged).toHaveLength(1);
+      expect(contextOf(outs[2])).toContain('the edits to a.ts look stuck');
+      expect(contextOf(outs[2])).not.toContain('without a check run');
+    } finally {
+      await new Promise((resolve) => server.close(resolve));
+    }
+  }, LONG);
+});
+
 describe('loop guard in PostToolUse (OMC_LOOP_GUARD=warn)', () => {
   it('the repeat warning of tool-loop-warning reaches the post-tool-verifier output', () => {
     const dirs = lane();
@@ -251,6 +296,29 @@ describe('loop guard in PostToolUse (OMC_LOOP_GUARD=warn)', () => {
     const outs = [1, 2, 3].map(post);
     expect(contextOf(outs[1])).not.toContain('[loop warning]');
     expect(contextOf(outs[2])).toContain('[loop warning]');
+  }, LONG);
+
+  it('a PostToolUse command running tool-loop-warning.mjs next to the verifier adds no second count', () => {
+    const dirs = lane();
+    const env = { OMC_LOOP_GUARD: 'warn' };
+    const registered = join(ROOT, 'scripts', 'tool-loop-warning.mjs');
+    const post = (index) => {
+      const input = {
+        hook_event_name: 'PostToolUse',
+        tool_name: 'Bash',
+        tool_input: { command: 'ls' },
+        tool_response: 'same-listing',
+        tool_use_id: `tu-${index}`,
+        session_id: 's1',
+        cwd: dirs.cwd,
+      };
+      // both run for one call, as Claude Code runs every matching PostToolUse hook
+      expect(runHook(registered, dirs, env, input).stdout.trim()).toBe('');
+      return runHook(POST_TOOL, dirs, env, input).out;
+    };
+    const outs = [1, 2, 3].map(post);
+    expect(contextOf(outs[1])).not.toContain('[loop warning]');
+    expect(contextOf(outs[2]).split('[loop warning]')).toHaveLength(2);
   }, LONG);
 });
 

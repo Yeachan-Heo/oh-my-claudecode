@@ -6,6 +6,7 @@
  */
 
 import { readStdin } from './lib/stdin.mjs';
+import { offRecordMarkedSync } from './lib/off-record-gate.mjs';
 
 // Debug logging helper - gated behind OMC_DEBUG env var
 const debugLog = (...args) => {
@@ -66,7 +67,8 @@ async function main() {
     const directory = data.cwd || data.directory || process.cwd();
     const projectRoot = findProjectRoot(directory);
 
-    if (projectRoot) {
+    // An off-record session (OMC_OFF_RECORD=1 and its marker) teaches the project memory nothing.
+    if (projectRoot && !offRecordMarkedSync(data.session_id || data.sessionId)) {
       // Learn from tool output
       await learnFromToolOutput(
         data.tool_name || data.toolName || '',

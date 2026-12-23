@@ -7,11 +7,12 @@
  * does not parse is skipped.
  *
  * Commands are argv arrays run without a shell. `{file}` in an argument is replaced by the absolute path of the edited file.
+ * `{dir}` is replaced by `.` and makes the command run in the directory of the edited file, for linters that work on a package.
  * The presets name the linter for a language; an explicit `lint` entry for the same extension wins over the preset.
  */
 
-import { readFileSync } from 'fs';
-import { extname, join } from 'path';
+import { existsSync, readFileSync } from 'fs';
+import { dirname, extname, join } from 'path';
 import { getClaudeConfigDir } from './config-dir.mjs';
 
 export const DEFAULT_MAX_FIX_ROUNDS = 3;
@@ -21,22 +22,17 @@ export const MAX_TEST_TIMEOUT_MS = 120_000;
 // The lint step of one edit has a 30 s hook budget; the command gets 20 s of it.
 export const LINT_TIMEOUT_MS = 20_000;
 
-// Linter presets (the idea of tdd-guard's LINTER_TYPE). Each command takes the file as its last argument. The linter reads the
-// configuration of the repository it runs in.
+// A preset entry: `argv`, and `bin` when the command needs a tool the project installs (node_modules/.bin, at or above the
+// session directory). Without that tool the lint step is skipped with a note instead of reporting a failure.
+const ESLINT = { argv: ['npx', '--no-install', 'eslint', '{file}'], bin: 'eslint' };
+const ESLINT_EXTENSIONS = ['.js', '.jsx', '.mjs', '.cjs', '.ts', '.tsx', '.mts', '.cts'];
+
+// Linter presets (the idea of tdd-guard's LINTER_TYPE). The linter reads the configuration of the repository it runs in.
 const PRESETS = {
-  eslint: {
-    '.js': ['npx', '--no-install', 'eslint', '{file}'],
-    '.jsx': ['npx', '--no-install', 'eslint', '{file}'],
-    '.mjs': ['npx', '--no-install', 'eslint', '{file}'],
-    '.cjs': ['npx', '--no-install', 'eslint', '{file}'],
-    '.ts': ['npx', '--no-install', 'eslint', '{file}'],
-    '.tsx': ['npx', '--no-install', 'eslint', '{file}'],
-    '.mts': ['npx', '--no-install', 'eslint', '{file}'],
-    '.cts': ['npx', '--no-install', 'eslint', '{file}'],
-  },
-  'golangci-lint': { '.go': ['golangci-lint', 'run', '{file}'] },
-  rubocop: { '.rb': ['rubocop', '{file}'] },
-  ruff: { '.py': ['ruff', 'check', '{file}'] },
+  eslint: Object.fromEntries(ESLINT_EXTENSIONS.map(ext => [ext, ESLINT])),
+  'golangci-lint': { '.go': { argv: ['golangci-lint', 'run', '{dir}'] } },
+  rubocop: { '.rb': { argv: ['rubocop', '{file}'] } },
+  ruff: { '.py': { argv: ['ruff', 'check', '{file}'] } },
 };
 
 function isArgv(value) {
@@ -54,10 +50,10 @@ function normalize(raw) {
   const section = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {};
   const lint = {};
   const preset = typeof section.preset === 'string' && Object.hasOwn(PRESETS, section.preset) ? PRESETS[section.preset] : {};
-  for (const [ext, argv] of Object.entries(preset)) lint[ext] = argv;
+  for (const [ext, entry] of Object.entries(preset)) lint[ext] = entry;
   if (section.lint && typeof section.lint === 'object' && !Array.isArray(section.lint)) {
     for (const [ext, argv] of Object.entries(section.lint)) {
-      if (isArgv(argv)) lint[ext.toLowerCase()] = argv;
+      if (isArgv(argv)) lint[ext.toLowerCase()] = { argv };
     }
   }
   return {
@@ -81,8 +77,29 @@ export function readAutoCheckConfig() {
   return normalize(section);
 }
 
-/** The argv that lints `file`, or null when no command is set for its extension. */
-export function lintArgvFor(config, file) {
-  const argv = config.lint[extname(file).toLowerCase()];
-  return argv ? argv.map(arg => arg.split('{file}').join(file)) : null;
+// On Windows the tool is a `.cmd` shim as well, so both names count there.
+function installedAbove(dir, bin) {
+  const names = process.platform === 'win32' ? [bin, `${bin}.cmd`] : [bin];
+  let current = dir;
+  for (;;) {
+    if (names.some(name => existsSync(join(current, 'node_modules', '.bin', name)))) return true;
+    const parent = dirname(current);
+    if (parent === current) return false;
+    current = parent;
+  }
+}
+
+/**
+ * The lint command for `file`, or null when no command is set for its extension. `cwd` is the directory the command runs in,
+ * unless the argv has `{dir}`: then it is the file's directory. `skip` names why the command does not run, or is null.
+ */
+export function lintArgvFor(config, file, cwd) {
+  const entry = config.lint[extname(file).toLowerCase()];
+  if (!entry) return null;
+  const argv = entry.argv.map(arg => arg.replace(/\{file\}|\{dir\}/g, token => (token === '{file}' ? file : '.')));
+  const inFileDir = entry.argv.some(arg => arg.includes('{dir}'));
+  const skip = entry.bin && !installedAbove(cwd, entry.bin)
+    ? `${entry.bin} is not installed in this project (no node_modules/.bin/${entry.bin} at or above ${cwd})`
+    : null;
+  return { argv, cwd: inFileDir ? dirname(file) : cwd, skip };
 }

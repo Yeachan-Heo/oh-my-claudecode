@@ -14,15 +14,18 @@ import { join } from 'path';
 import { execFileSync } from 'child_process';
 
 vi.mock('../worker.js', () => ({ spawnSessionEndWorker: vi.fn(() => true) }));
+// prepareSessionEndManifest calls prepareCoreManifest inside its own module, so
+// mocking prepareCoreManifest never reaches the call made by publishSessionEndBootstrap.
 vi.mock('../cleanup-manifest.js', async () => {
   const actual = await vi.importActual<typeof import('../cleanup-manifest.js')>('../cleanup-manifest.js');
-  return { ...actual, prepareCoreManifest: vi.fn(actual.prepareCoreManifest) };
+  return { ...actual, prepareSessionEndManifest: vi.fn(actual.prepareSessionEndManifest) };
 });
 
 import { publishSessionEndBootstrap } from '../foreground-bootstrap.js';
-import { prepareCoreManifest, readSessionEndJob } from '../cleanup-manifest.js';
+import { prepareSessionEndManifest, readSessionEndJob } from '../cleanup-manifest.js';
 import { factoryStateDir } from '../chain-enqueuer.js';
 import { spawnSessionEndWorker } from '../worker.js';
+import { readCuratorSessions, registerSkillCuratorSession } from '../../learner/curator.js';
 
 const tempRoots: string[] = [];
 
@@ -102,7 +105,7 @@ describe('publishSessionEndBootstrap chain wiring (plugin session-end path)', ()
     writeFileSync(join(dir, '.omc', 'factory-routes.json'), JSON.stringify({
       'success:*': { stage: 'review', skill: 'code-review' },
     }), 'utf8');
-    vi.mocked(prepareCoreManifest).mockReturnValueOnce(null as never);
+    vi.mocked(prepareSessionEndManifest).mockReturnValueOnce(null as never);
 
     await publishSessionEndBootstrap(bootstrapInput(dir, 'sess-c'));
 
@@ -131,12 +134,32 @@ describe('publishSessionEndBootstrap chain wiring (plugin session-end path)', ()
 
   it('stays silent when there is no chain to lose', async () => {
     const dir = tempDir();
-    vi.mocked(prepareCoreManifest).mockReturnValueOnce(null as never);
+    vi.mocked(prepareSessionEndManifest).mockReturnValueOnce(null as never);
     vi.mocked(spawnSessionEndWorker).mockReturnValueOnce(false);
 
     await publishSessionEndBootstrap(bootstrapInput(dir, 'sess-e'));
 
     // No ledger means no chain; a null manifest or failed worker costs nothing.
     expect(chainDecisions(dir)).toEqual([]);
+  });
+
+  it('removes the ended session from the skill curator active sessions', async () => {
+    const dir = tempDir();
+    const home = join(dir, 'omc-home');
+    const saved = { OMC_HOME: process.env.OMC_HOME, OMC_SKILL_CURATOR: process.env.OMC_SKILL_CURATOR };
+    process.env.OMC_HOME = home;
+    process.env.OMC_SKILL_CURATOR = '1';
+    try {
+      registerSkillCuratorSession('sess-end', Date.now());
+
+      await publishSessionEndBootstrap(bootstrapInput(dir, 'sess-end'));
+
+      expect(readCuratorSessions().active).toEqual({});
+    } finally {
+      if (saved.OMC_HOME === undefined) delete process.env.OMC_HOME;
+      else process.env.OMC_HOME = saved.OMC_HOME;
+      if (saved.OMC_SKILL_CURATOR === undefined) delete process.env.OMC_SKILL_CURATOR;
+      else process.env.OMC_SKILL_CURATOR = saved.OMC_SKILL_CURATOR;
+    }
   });
 });

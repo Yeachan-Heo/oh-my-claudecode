@@ -6,10 +6,11 @@
 // digest (--sha256) does that.
 
 import { spawnSync } from 'child_process';
-import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from 'fs';
+import { cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from 'fs';
 import { homedir, tmpdir } from 'os';
 import { basename, dirname, join } from 'path';
 import { fileURLToPath } from 'url';
+import { gunzipSync } from 'zlib';
 import { packFilePath, packsRoot, readJsonObject, readSums, sha256 } from './tool-policy-custom.mjs';
 import { SCOPES, scopePath, setPolicyEnabled } from './tool-policy.mjs';
 
@@ -106,10 +107,14 @@ function checkMinVersion(manifest) {
 // What `add` enables: with --all every policy; with --policy or --category the named policies and those of the categories; otherwise
 // the policies the manifest marks safeUnattended.
 function selectPolicies(available, { all, policies: wanted, categories }) {
-  if (all) return available;
+  const known = new Set(available.map((policy) => policy.category));
+  for (const category of categories) {
+    if (!known.has(category)) throw new Error(`the pack has no category ${category}`);
+  }
   for (const name of wanted) {
     if (!available.some((policy) => policy.name === name)) throw new Error(`the pack has no policy ${name}`);
   }
+  if (all) return available;
   if (wanted.length === 0 && categories.length === 0) return available.filter((policy) => policy.safeUnattended);
   return available.filter((policy) => wanted.includes(policy.name) || categories.includes(policy.category));
 }
@@ -125,21 +130,33 @@ function installPack(dir, name, home) {
   renameSync(staging, target);
 }
 
-// Removes the enabled entries of one pack from every switch file, so that a pack's policies are enabled only by its last add.
-function disablePackPolicies(name, { cwd, home }) {
+// Removes the enabled entries of one pack from every switch file where they are, except the names in keep (the policies its manifest
+// still has, which keep their scope). An empty keep removes every entry of the pack. Resolves to the names removed.
+function dropPackPolicies(name, keep, { cwd, home }) {
+  const removed = new Set();
   for (const scope of SCOPES) {
     const path = scopePath(scope, cwd, home);
     const data = readJsonObject(path);
     if (data === null || !Array.isArray(data.enabledPolicies)) continue;
-    const kept = data.enabledPolicies.filter((item) => !(typeof item === 'string' && item.startsWith(`${name}/`)));
+    const isDropped = (item) => typeof item === 'string' && item.startsWith(`${name}/`) && !keep.has(item);
+    const kept = data.enabledPolicies.filter((item) => !isDropped(item));
     if (kept.length === data.enabledPolicies.length) continue;
+    for (const item of data.enabledPolicies) if (isDropped(item)) removed.add(item);
     writeFileSync(path, `${JSON.stringify({ ...data, enabledPolicies: kept }, null, 2)}\n`);
   }
+  return [...removed];
 }
 
 // The members of an archive, checked before anything is extracted: regular files and directories only, names that are relative and
-// have no '..', and a total size within the cap. The names and the types come from two listings in the same order.
+// have no '..'. The unpacked tar stream is capped at MAX_ARCHIVE_BYTES while the gzip is read, so a gzip bomb cannot fill the disk.
+// The names and the types come from two listings in the same order. The size of the extracted files is checked after extraction.
 function checkArchive(archive) {
+  try {
+    gunzipSync(readFileSync(archive), { maxOutputLength: MAX_ARCHIVE_BYTES });
+  } catch (error) {
+    if (error?.code === 'ERR_BUFFER_TOO_LARGE') throw new Error(`archive ${basename(archive)} unpacks to more than ${MAX_ARCHIVE_BYTES} bytes`);
+    throw new Error(`cannot read ${basename(archive)}: ${error instanceof Error ? error.message : String(error)}`);
+  }
   const names = spawnSync('tar', ['-tzf', archive]);
   const entries = spawnSync('tar', ['-tvzf', archive]);
   if (names.status !== 0 || entries.status !== 0) throw new Error(`cannot list ${basename(archive)}: ${String(names.stderr)}`);
@@ -149,14 +166,23 @@ function checkArchive(archive) {
       throw new Error(`archive member ${name} is an absolute path or has ..; an archive may hold regular files and directories inside its root`);
     }
   }
-  let total = 0;
   String(entries.stdout).split('\n').filter(Boolean).forEach((line, index) => {
     if (line[0] !== '-' && line[0] !== 'd') {
       throw new Error(`${memberNames[index] ?? line} is a link or a special file; an archive may hold regular files and directories only`);
     }
-    total += Number(/^\S+\s+\S+\s+(\d+)\s/.exec(line)?.[1] ?? 0);
   });
-  if (total > MAX_ARCHIVE_BYTES) throw new Error(`archive ${basename(archive)} unpacks to more than ${MAX_ARCHIVE_BYTES} bytes`);
+}
+
+// The bytes of the extracted tree, read with lstat so a link is not followed. A file counts by its apparent size, so a sparse member
+// counts its full length whatever its stored extents are. Checked before the manifest is read.
+function extractedBytes(dir) {
+  let total = 0;
+  for (const entry of readdirSync(dir)) {
+    const path = join(dir, entry);
+    const info = lstatSync(path);
+    total += info.isDirectory() ? extractedBytes(path) : info.size;
+  }
+  return total;
 }
 
 function unpack(archive, into) {
@@ -165,6 +191,9 @@ function unpack(archive, into) {
   mkdirSync(extracted);
   const result = spawnSync('tar', ['-xzf', archive, '-C', extracted, '--no-same-owner']);
   if (result.status !== 0) throw new Error(`cannot extract ${basename(archive)}: ${String(result.stderr)}`);
+  if (extractedBytes(extracted) > MAX_ARCHIVE_BYTES) {
+    throw new Error(`archive ${basename(archive)} unpacks to more than ${MAX_ARCHIVE_BYTES} bytes`);
+  }
   if (existsSync(join(extracted, 'manifest.json'))) return extracted;
   const dirs = readdirSync(extracted, { withFileTypes: true }).filter((entry) => entry.isDirectory());
   if (dirs.length === 1 && existsSync(join(extracted, dirs[0].name, 'manifest.json'))) return join(extracted, dirs[0].name);
@@ -243,10 +272,12 @@ export async function addPack({
     checkMinVersion(manifest);
     const selected = selectPolicies(manifest.policies, { all, policies, categories });
     installPack(dir, manifest.name, home);
-    disablePackPolicies(manifest.name, { cwd, home });
+    // A re-add keeps the entries of the policies the new manifest still has, in the scope where they are; the ones it dropped are removed.
+    const current = new Set(manifest.policies.map((policy) => `${manifest.name}/${policy.name}`));
+    const removed = dropPackPolicies(manifest.name, current, { cwd, home });
     const enabled = selected.map((policy) => `${manifest.name}/${policy.name}`);
     for (const name of enabled) setPolicyEnabled({ cwd, home, scope: 'user', name, enabled: true });
-    return { name: manifest.name, enabled };
+    return { name: manifest.name, enabled, removed };
   } finally {
     cleanup();
   }
@@ -275,6 +306,6 @@ export function removePack({ name, home = homedir(), cwd = process.cwd() }) {
   const dir = join(packsRoot(home), name);
   if (!existsSync(dir)) throw new Error(`pack ${name} is not installed`);
   rmSync(dir, { recursive: true, force: true });
-  disablePackPolicies(name, { cwd, home });
+  dropPackPolicies(name, new Set(), { cwd, home });
   return { name };
 }

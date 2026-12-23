@@ -11,6 +11,7 @@ import {
 } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
+import { pathToFileURL } from 'url';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { combineStopOutputs } from '../../scripts/lib/stop-primary.mjs';
 
@@ -64,10 +65,10 @@ function stopInput(): Record<string, unknown> {
   return { session_id: SESSION_ID, cwd: project, hook_event_name: 'Stop', stop_hook_active: false };
 }
 
-function runDispatch(env: NodeJS.ProcessEnv): { output: Output; elapsedMs: number } {
+function runDispatch(env: NodeJS.ProcessEnv, extra: Record<string, unknown> = {}): { output: Output; elapsedMs: number } {
   const started = Date.now();
   const result = spawnSync(process.execPath, [DISPATCH], {
-    input: JSON.stringify(stopInput()),
+    input: JSON.stringify({ ...stopInput(), ...extra }),
     encoding: 'utf-8',
     timeout: 45_000,
     env,
@@ -76,6 +77,17 @@ function runDispatch(env: NodeJS.ProcessEnv): { output: Output; elapsedMs: numbe
   if (result.error) throw result.error;
   expect(result.status, result.stderr).toBe(0);
   return { output: JSON.parse(result.stdout.trim()) as Output, elapsedMs };
+}
+
+// The simplifier answers continue through its own switch only when the global config enables it and the project has a
+// modified tracked file; without the yield it would print a block for that file.
+function enableCodeSimplifier(): void {
+  mkdirSync(join(home, '.config', 'omc'), { recursive: true });
+  writeFileSync(join(home, '.config', 'omc', 'config.json'), JSON.stringify({ codeSimplifier: { enabled: true } }), 'utf-8');
+  writeFileSync(join(project, 'a.ts'), 'export const a = 1;\n', 'utf-8');
+  execFileSync('git', ['add', 'a.ts'], { cwd: project });
+  execFileSync('git', ['-c', 'user.name=test', '-c', 'user.email=test@example.invalid', '-c', 'commit.gpgsign=false', 'commit', '-q', '-m', 'init'], { cwd: project });
+  writeFileSync(join(project, 'a.ts'), 'export const a = 2;\n', 'utf-8');
 }
 
 function decisionRows(): Array<Record<string, unknown>> {
@@ -106,6 +118,7 @@ describe('stop dispatcher (OMC_STOP_PRIMARY)', () => {
   });
 
   it('answers the source with the highest priority and names the deferred one', () => {
+    enableCodeSimplifier();
     emitStub('workflow-drift-guard', { decision: 'block', reason: 'W' });
     emitStub('code-simplifier', { decision: 'block', reason: 'C' });
 
@@ -119,22 +132,98 @@ describe('stop dispatcher (OMC_STOP_PRIMARY)', () => {
     });
   }, 30_000);
 
-  it('passes a single block through unchanged', () => {
+  it('carries the reason of a block that loses to a higher source, since that source already wrote its state', () => {
+    emitStub('context-guard-stop', { decision: 'block', reason: 'A' });
+    emitStub('workflow-drift-guard', { decision: 'block', reason: 'W' });
+
+    const { output } = runDispatch(dispatcherEnv(true));
+
+    expect(output).toEqual({ decision: 'block', reason: 'A\nW\nDeferred: workflow-drift-guard' });
+    expect(decisionRows().at(-1)).toMatchObject({
+      outcome: 'block',
+      winner: 'context-guard-stop',
+      deferred: ['workflow-drift-guard'],
+    });
+  }, 30_000);
+
+  it('passes a single block through and names the held one-time source as deferred', () => {
+    enableCodeSimplifier();
     emitStub('persistent-mode', { decision: 'block', reason: 'P' });
 
     const { output } = runDispatch(dispatcherEnv(true));
 
-    expect(output).toEqual({ decision: 'block', reason: 'P' });
+    // code-simplifier is held behind the block, so the reason names it as deferred.
+    expect(output).toEqual({ decision: 'block', reason: 'P\nDeferred: code-simplifier' });
   }, 30_000);
 
   it('passes a single block with the system messages of the other sources', () => {
+    enableCodeSimplifier();
     emitStub('budget-guard', { continue: true, systemMessage: 'B' });
     emitStub('persistent-mode', { decision: 'block', reason: 'P' });
 
     const { output } = runDispatch(dispatcherEnv(true));
 
-    expect(output).toEqual({ decision: 'block', reason: 'P', systemMessage: 'B' });
+    expect(output).toEqual({ decision: 'block', reason: 'P\nDeferred: code-simplifier', systemMessage: 'B' });
     expect(decisionRows().at(-1)).toMatchObject({ outcome: 'block', winner: 'persistent-mode' });
+  }, 30_000);
+
+  it('keeps the hookSpecificOutput of the winning block when another block is deferred', () => {
+    enableCodeSimplifier();
+    emitStub('persistent-mode', {
+      decision: 'block',
+      reason: 'P',
+      hookSpecificOutput: { hookEventName: 'Stop', additionalContext: 'INSTRUCTION' },
+    });
+    emitStub('code-simplifier', { decision: 'block', reason: 'C' });
+
+    const { output } = runDispatch(dispatcherEnv(true));
+
+    expect(output).toEqual({
+      decision: 'block',
+      reason: 'P\nDeferred: code-simplifier',
+      hookSpecificOutput: { hookEventName: 'Stop', additionalContext: 'INSTRUCTION' },
+    });
+  }, 30_000);
+
+  it('starts each source with OMC_STOP_DISPATCH_CHILD=1 and passes the hook input on its stdin', () => {
+    enableCodeSimplifier();
+    writeStub(
+      'persistent-mode',
+      "let input = '';\nprocess.stdin.on('data', (chunk) => { input += chunk; });\nprocess.stdin.on('end', () => {\n  process.stdout.write(JSON.stringify({ decision: 'block', reason: JSON.stringify({ child: process.env.OMC_STOP_DISPATCH_CHILD, input: JSON.parse(input) }) }));\n});\n",
+    );
+
+    const { output } = runDispatch(dispatcherEnv(true));
+
+    expect(output).toEqual({
+      decision: 'block',
+      reason: `${JSON.stringify({ child: '1', input: stopInput() })}\nDeferred: code-simplifier`,
+    });
+  }, 30_000);
+
+  it('blocks on the real budget-guard exit code 2, with its reason from stderr', () => {
+    const transcript = join(project, 'transcript.jsonl');
+    writeFileSync(
+      transcript,
+      `${JSON.stringify({ type: 'assistant', message: { id: 'msg-1', usage: { input_tokens: 500, output_tokens: 500 } } })}\n`,
+      'utf-8',
+    );
+    const sessionDir = join(project, '.omc', 'state', 'sessions', SESSION_ID);
+    mkdirSync(sessionDir, { recursive: true });
+    writeFileSync(join(sessionDir, 'ralph-state.json'), JSON.stringify({ active: true }), 'utf-8');
+    // The real script, imported by a stub: it runs its own main on import and exits with its own code.
+    writeStub('budget-guard', `await import(${JSON.stringify(pathToFileURL(BUDGET_GUARD).href)});\n`);
+
+    const { output } = runDispatch(
+      { ...dispatcherEnv(true), OMC_BUDGET_ENFORCE: 'active', OMC_RUN_BUDGET_TOKENS: '100' },
+      { transcript_path: transcript },
+    );
+
+    expect(output).toEqual({ decision: 'block', reason: expect.stringContaining('Run budget exhausted') });
+    expect(decisionRows().at(-1)).toMatchObject({
+      outcome: 'block',
+      winner: 'budget-guard',
+      sources: { 'budget-guard': 'block' },
+    });
   }, 30_000);
 
   it('answers continue when no source blocks', () => {
@@ -191,9 +280,50 @@ describe('stop dispatcher (OMC_STOP_PRIMARY)', () => {
     expect(existsSync(marker)).toBe(false);
   }, 30_000);
 
+  it('does not start code-simplifier when another source blocks, so no marker is written', () => {
+    enableCodeSimplifier();
+    const marker = join(home, 'simplifier-ran.txt');
+    writeStub(
+      'code-simplifier',
+      `import { writeFileSync } from 'node:fs';\nwriteFileSync(${JSON.stringify(marker)}, 'ran');\nprocess.stdout.write('{"decision":"block","reason":"S"}');\n`,
+    );
+    emitStub('persistent-mode', { decision: 'block', reason: 'P' });
+
+    const { output } = runDispatch(dispatcherEnv(true));
+
+    expect(output).toEqual({ decision: 'block', reason: 'P\nDeferred: code-simplifier' });
+    expect(existsSync(marker)).toBe(false);
+  }, 30_000);
+
+  it('lets a block of code-simplifier alone reach the host when its switch is on', () => {
+    enableCodeSimplifier();
+    emitStub('code-simplifier', { decision: 'block', reason: 'C' });
+
+    const { output } = runDispatch(dispatcherEnv(true));
+
+    expect(output).toEqual({ decision: 'block', reason: 'C' });
+    expect(decisionRows().at(-1)).toMatchObject({ outcome: 'block', winner: 'code-simplifier', deferred: [] });
+  }, 30_000);
+
+  it('neither starts code-simplifier nor names it as deferred while its switch is off', () => {
+    const marker = join(home, 'simplifier-ran.txt');
+    writeStub(
+      'code-simplifier',
+      `import { writeFileSync } from 'node:fs';\nwriteFileSync(${JSON.stringify(marker)}, 'ran');\nprocess.stdout.write('{"decision":"block","reason":"S"}');\n`,
+    );
+    emitStub('persistent-mode', { decision: 'block', reason: 'P' });
+
+    const { output } = runDispatch(dispatcherEnv(true));
+
+    expect(output).toEqual({ decision: 'block', reason: 'P' });
+    expect(existsSync(marker)).toBe(false);
+    expect(decisionRows().at(-1)).toMatchObject({ outcome: 'block', winner: 'persistent-mode', deferred: [] });
+  }, 30_000);
+
   it.each([CONTEXT_GUARD, PERSISTENT_MODE, BUDGET_GUARD, WORKFLOW_DRIFT_GUARD, CODE_SIMPLIFIER])(
     'a hook run by the host with the switch on answers continue: %s',
     (script) => {
+      if (script === CODE_SIMPLIFIER) enableCodeSimplifier();
       const result = spawnSync(process.execPath, [script], {
         input: JSON.stringify(stopInput()),
         encoding: 'utf-8',
@@ -228,6 +358,28 @@ describe('combineStopOutputs', () => {
     ]);
 
     expect(output).toEqual({ continue: false, stopReason: 'P' });
+  });
+
+  it('names persistent-mode as deferred, without its reason, when a budget or context stop wins', () => {
+    expect(
+      combineStopOutputs([
+        result('budget-guard', 'block', { decision: 'block', reason: 'B' }),
+        result('persistent-mode', 'block', { decision: 'block', reason: 'P' }),
+      ]),
+    ).toEqual({ decision: 'block', reason: 'B\nDeferred: persistent-mode' });
+    expect(
+      combineStopOutputs([
+        result('context-guard-stop', 'block', { decision: 'block', reason: 'X' }),
+        result('persistent-mode', 'block', { decision: 'block', reason: 'P' }),
+      ]),
+    ).toEqual({ decision: 'block', reason: 'X\nDeferred: persistent-mode' });
+    // Another winner still passes the persistent-mode reason on in full.
+    expect(
+      combineStopOutputs([
+        result('workflow-drift-guard', 'block', { decision: 'block', reason: 'W' }),
+        result('persistent-mode', 'block', { decision: 'block', reason: 'P' }),
+      ]),
+    ).toEqual({ decision: 'block', reason: 'W\nP\nDeferred: persistent-mode' });
   });
 
   it('gives a single block with the joined system messages of all sources', () => {

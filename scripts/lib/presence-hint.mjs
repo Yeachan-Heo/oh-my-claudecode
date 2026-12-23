@@ -18,25 +18,14 @@ const NO_HINT = { line: '', commit() {} };
  * @returns {Promise<{line: string, commit: () => void}>} `commit` records the reading; call it only
  *   after the output that carries `line` is written, so a line that was dropped is due again.
  */
-export async function presenceHintCheck(stateDir, sessionId, force = false) {
+export async function presenceHintCheck(stateDir, sessionId, force = false, budgetMs = undefined) {
   // Checked here too so that hooks with the switch off never load dist/.
   if (process.env.OMC_PRESENCE_HINT !== '1') return NO_HINT;
   try {
     const presence = await import(pathToFileURL(PRESENCE_MODULE).href);
-    return await presence.presenceHintCheck({ stateDir, sessionId, force });
+    return await presence.presenceHintCheck({ stateDir, sessionId, force, budgetMs });
   } catch {
     return NO_HINT;
   }
 }
 
-/**
- * @param {string} stateDir
- * @param {string} sessionId
- * @param {boolean} [force]
- * @returns {Promise<string>} the line, recorded at once
- */
-export async function presenceHintLine(stateDir, sessionId, force = false) {
-  const { line, commit } = await presenceHintCheck(stateDir, sessionId, force);
-  commit();
-  return line;
-}

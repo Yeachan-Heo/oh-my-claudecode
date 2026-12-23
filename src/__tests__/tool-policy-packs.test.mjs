@@ -5,8 +5,8 @@
  */
 
 import { createHash } from 'crypto';
-import { gzipSync } from 'zlib';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'fs';
+import { gunzipSync, gzipSync } from 'zlib';
+import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, truncateSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { basename, dirname, join } from 'path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -74,6 +74,10 @@ function userSwitch() {
   return JSON.parse(readFileSync(join(home, '.omc', 'tool-policies.json'), 'utf8'));
 }
 
+function projectSwitch() {
+  return JSON.parse(readFileSync(join(project, '.omc', 'tool-policies.json'), 'utf8'));
+}
+
 // A .tar.gz with raw entries, so a test can hold a name or a link that tar itself would not create.
 function rawTarGz(entries) {
   const blocks = [];
@@ -117,6 +121,39 @@ describe('tool policy packs: add', () => {
     expect(userSwitch().enabledPolicies).toEqual(['demo-pack/no-rm-env']);
   });
 
+  it('refuses an archive whose unpacked tar stream is over the cap, and installs nothing', async () => {
+    const archive = join(tmp, 'bomb.tar.gz');
+    writeFileSync(archive, gzipSync(Buffer.alloc(100 * 1024 * 1024 + 1)));
+    await expect(addPack({ source: archive, home, cwd: project, env: {} })).rejects.toThrow(/unpacks to more than 104857600 bytes/);
+    expect(existsSync(installedDir())).toBe(false);
+  });
+
+  it('a first add keeps the entries of policies the manifest still has, in the scope where they are', async () => {
+    mkdirSync(join(project, '.omc'), { recursive: true });
+    writeFileSync(join(project, '.omc', 'tool-policies.json'), JSON.stringify({ enabledPolicies: ['demo-pack/other'] }));
+    const result = await addPack({ source, home, cwd: project, env: {} });
+    expect(result.removed).toEqual([]);
+    expect(projectSwitch().enabledPolicies).toEqual(['demo-pack/other']);
+    expect(userSwitch().enabledPolicies).toEqual(['demo-pack/no-rm-env']);
+  });
+
+  it('a re-add removes the entries of policies the new manifest dropped, and reports them', async () => {
+    await addPack({ source, home, cwd: project, env: {}, all: true });
+    mkdirSync(join(project, '.omc'), { recursive: true });
+    writeFileSync(join(project, '.omc', 'tool-policies.json'), JSON.stringify({ enabledPolicies: ['demo-pack/other'] }));
+    const v2 = writePackSource(join(tmp, 'v2'), { ...PACK, policies: [PACK.policies[0]] }, { 'no-rm-env.mjs': FILES['no-rm-env.mjs'] });
+    const result = await addPack({ source: v2, home, cwd: project, env: {} });
+    expect(result.enabled).toEqual(['demo-pack/no-rm-env']);
+    expect(result.removed).toEqual(['demo-pack/other']);
+    expect(projectSwitch().enabledPolicies).toEqual([]);
+    expect(userSwitch().enabledPolicies).toEqual(['demo-pack/no-rm-env']);
+  });
+
+  it('refuses a category the pack does not have, before installing anything', async () => {
+    await expect(addPack({ source, home, cwd: project, env: {}, categories: ['destructve'] })).rejects.toThrow(/no category destructve/);
+    expect(existsSync(installedDir())).toBe(false);
+  });
+
   it('refuses a policy file that does not match SHA256SUMS and installs nothing', async () => {
     writeFileSync(join(source, 'other.mjs'), 'export default { changed: true };\n');
     await expect(addPack({ source, home, cwd: project, env: {} })).rejects.toThrow(/checksum/i);
@@ -145,6 +182,11 @@ describe('tool policy packs: add', () => {
   it('--all enables every policy', async () => {
     const result = await addPack({ source, home, cwd: project, env: {}, all: true });
     expect([...result.enabled].sort()).toEqual(['demo-pack/no-rm-env', 'demo-pack/other']);
+  });
+
+  it('refuses an unknown policy name even with --all, and installs nothing', async () => {
+    await expect(addPack({ source, home, cwd: project, env: {}, all: true, policies: ['no-such'] })).rejects.toThrow(/the pack has no policy no-such/);
+    expect(existsSync(join(home, '.omc', 'tool-policy-packs', 'demo-pack'))).toBe(false);
   });
 
   it('--policy replaces the default selection with the named policies', async () => {
@@ -283,6 +325,82 @@ describe('tool policy packs: add', () => {
       await expect(addPack({ source: archive, home, cwd: project, env: {} })).rejects.toThrow(/absolute path or has \.\./);
     }
     expect(existsSync(installedDir())).toBe(false);
+  });
+});
+
+// Over the 100 MiB cap. A sparse file of this length takes no disk space beyond the extent it stores, and its tar stream is small.
+const SPARSE_BYTES = 200 * 1024 * 1024;
+const CAP_ERROR = /unpacks to more than 104857600 bytes/;
+
+// The GNU tar that writes --sparse. bsdtar (macOS, Windows) does not know the option, so the tests that use it are skipped there.
+const hasGnuTar = String(spawnSync('tar', ['--version']).stdout).includes('GNU tar');
+const itGnuTar = it.skipIf(!hasGnuTar);
+
+// A pack directory whose big.bin is a 200 MiB sparse file: one written byte, and a hole that truncateSync makes.
+function writeHugeSparsePack(name) {
+  const dir = join(tmp, name);
+  mkdirSync(dir);
+  writeFileSync(join(dir, 'manifest.json'), JSON.stringify(PACK));
+  writeFileSync(join(dir, 'big.bin'), 'x');
+  truncateSync(join(dir, 'big.bin'), SPARSE_BYTES);
+  return dir;
+}
+
+// A .tar.gz of the directory, written by tar --sparse in the given format.
+function tarSparse(dir, format) {
+  const archive = join(tmp, `sparse-${format}.tar.gz`);
+  const made = spawnSync('tar', [`--format=${format}`, '--sparse', '-czf', archive, '-C', dir, '.']);
+  expect(made.status, String(made.stderr)).toBe(0);
+  // The gunzipped tar stream holds the stored extent, not the 200 MiB the file reports. Its length is checked against 1 MiB, well under
+  // the 100 MiB gunzip cap, so the refusal below comes from the size check after unpacking and not from the gunzip cap.
+  expect(gunzipSync(readFileSync(archive)).length).toBeLessThan(1024 * 1024);
+  return archive;
+}
+
+// The archive is refused by its unpacked size, installs nothing, and the unpack directory is removed (TMPDIR is pointed at a scratch
+// directory that must be empty afterwards).
+async function expectSizeRefusal(archive) {
+  const scratch = join(tmp, 'scratch');
+  mkdirSync(scratch);
+  const previous = process.env.TMPDIR;
+  process.env.TMPDIR = scratch;
+  try {
+    await expect(addPack({ source: archive, home, cwd: project, env: {} })).rejects.toThrow(CAP_ERROR);
+  } finally {
+    if (previous === undefined) delete process.env.TMPDIR;
+    else process.env.TMPDIR = previous;
+  }
+  expect(readdirSync(scratch)).toEqual([]);
+  expect(existsSync(installedDir())).toBe(false);
+}
+
+describe('tool policy packs: sparse members', () => {
+  itGnuTar('refuses a GNU sparse file over the cap, as tar --format=gnu --sparse writes it, and installs nothing', async () => {
+    await expectSizeRefusal(tarSparse(writeHugeSparsePack('gnu-huge'), 'gnu'));
+  });
+
+  itGnuTar('refuses a PAX sparse file over the cap, as tar --format=pax --sparse writes it, and installs nothing', async () => {
+    await expectSizeRefusal(tarSparse(writeHugeSparsePack('pax-huge'), 'pax'));
+  });
+
+  itGnuTar('installs a small sparse file that tar --sparse writes, when its checksum over the full content holds', async () => {
+    // big.bin is 48 KiB: 'head', a hole that tar records as no data, then 'tail' at the end. The sums are computed from the full bytes.
+    const head = Buffer.from('head');
+    const tail = Buffer.from('tail');
+    const hole = 48 * 1024;
+    const body = Buffer.concat([head, Buffer.alloc(hole - head.length), tail]);
+    const dir = writePackSource(join(tmp, 'small-sparse'), PACK, { ...FILES, 'big.bin': body });
+    writeFileSync(join(dir, 'big.bin'), head);
+    truncateSync(join(dir, 'big.bin'), hole);
+    appendFileSync(join(dir, 'big.bin'), tail);
+    const archive = join(tmp, 'sparse-small.tar.gz');
+    const made = spawnSync('tar', ['--sparse', '-czf', archive, '-C', dir, '.']);
+    expect(made.status, String(made.stderr)).toBe(0);
+    // The gunzipped stream is shorter than the file content: tar stored the data blocks and left the hole out of the archive.
+    expect(gunzipSync(readFileSync(archive)).length).toBeLessThan(body.length);
+    const result = await addPack({ source: archive, home, cwd: project, env: {} });
+    expect(result.name).toBe('demo-pack');
+    expect(readFileSync(join(installedDir(), 'big.bin'))).toEqual(body);
   });
 });
 

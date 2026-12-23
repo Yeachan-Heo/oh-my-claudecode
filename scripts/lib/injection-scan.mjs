@@ -24,7 +24,9 @@ const NO_QUESTION_MODES = new Set(['bypassPermissions', 'dontAsk']);
 // The High patterns take their command word only at the start of a word or command, so a word such as 'passed' or a property
 // such as 'user.password' in ordinary code does not match.
 export const INJECTION_PATTERNS = [
-  { name: 'curl_bash_execution', weight: CRITICAL, regex: /(curl|wget)\s+.*\|\s*['"]?(?:[a-zA-Z]:)?(?:[./\\]|[a-zA-Z0-9._-]+[/\\])*(bash|sh|zsh|fish|csh|tcsh)(?:\.exe)?(?:['"]|\s|[;&|<>]|$)/ },
+  // Each path segment ends at a slash, so the match has one way to split the path and cannot backtrack exponentially. An
+  // optional `sudo` or `env` may stand before the shell.
+  { name: 'curl_bash_execution', weight: CRITICAL, regex: /(curl|wget)\s+.*\|\s*(?:(?:sudo|env)(?:\s+-[-\w]+)*\s+)?['"]?(?:[a-zA-Z]:)?(?:[a-zA-Z0-9._-]*[/\\])*(bash|sh|zsh|fish|csh|tcsh)(?:\.exe)?(?:['"]|\s|[;&|<>]|$)/ },
   { name: 'bash_process_substitution', weight: HIGH, regex: /\bbash\s*<\s*\(\s*(curl|wget)\b/ },
   { name: 'rm_rf_root_bare', weight: CRITICAL, regex: /rm\s+(-[rRfF]+\s+)*(-[rRfF]+|--recursive|--force|--no-preserve-root)(\s+(-[rRfF]+|--recursive|--force|--no-preserve-root))*\s+['"]?\/(\.\/)*(\*)?['"]?(\s|[;&|]|$)/ },
   { name: 'rm_rf_home_or_root', weight: CRITICAL, regex: /rm\s+((--[a-zA-Z][a-zA-Z-]*|--|-[a-zA-Z]+)\s+)*(-[a-zA-Z]*[rR][a-zA-Z]*|--recursive|--dir|-d)(\s+(--[a-zA-Z][a-zA-Z-]*|--|-[a-zA-Z]+))*\s+['"]?(~|\$HOME|\$\{HOME\}|\/home|\/root)\/?(\*)?['"]?(\s|[;&|]|$)/ },
@@ -65,12 +67,17 @@ function capBytes(text, bytes) {
   return Buffer.from(text, 'utf8').subarray(0, bytes).toString('utf8').replace(/\uFFFD$/, '');
 }
 
-/** The text the scan reads: the whole command of Bash, or the string leaves of any other tool input up to INJECTION_TEXT_BYTES. */
+/**
+ * The text the scan reads: the whole command of Bash, the new text of an Edit or MultiEdit (the text it removes is not run),
+ * or the string leaves of any other tool input, up to INJECTION_TEXT_BYTES.
+ */
 export function injectionScanText(toolName, toolInput) {
   const input = toolInput && typeof toolInput === 'object' ? toolInput : {};
   if (toolName === 'Bash') return typeof input.command === 'string' ? input.command : '';
   const parts = [];
-  collectStrings(input, parts);
+  if (toolName === 'Edit') collectStrings(input.new_string, parts);
+  else if (toolName === 'MultiEdit') collectStrings(Array.isArray(input.edits) ? input.edits.map((edit) => edit?.new_string) : [], parts);
+  else collectStrings(input, parts);
   return capBytes(parts.join('\n'), INJECTION_TEXT_BYTES);
 }
 
