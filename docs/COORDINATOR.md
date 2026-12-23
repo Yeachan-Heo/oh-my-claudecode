@@ -140,14 +140,15 @@ and permission requests. It starts only with `OMC_HUB=1`. Without `OMC_HUB_SECRE
 non-loopback `--host` or a `--public-url` without the secret exits with code 1 before the port opens.
 
 - Secret: sent as `Authorization: Bearer <secret>`, or set once by a visit to `/?secret=<secret>`, which stores it in an
-  `HttpOnly; SameSite=Strict` cookie and redirects to `/` without the secret in the address. The comparison is constant-time.
+  `HttpOnly; SameSite=Strict` cookie and redirects to `/` without the secret in the address. The comparison is constant-time. The secret uses only letters, digits, `_` and `-`, so the visit URL needs no encoding.
   That visit puts the secret in the request address, so a proxy or server access log in front of `--public-url` keeps it:
   scripts send the Bearer header, and those logs stay private. Wrong attempts are not limited or delayed.
 - Host and Origin: the Host header must be loopback or the `--public-url` host, which blocks DNS rebinding. A change that
   carries an Origin needs that Origin's host to be the Host header; a client with no Origin (curl, a script) is accepted
   with the secret alone. A LAN address therefore works only with `--public-url` set to that address.
-- Changes (start, prompt, stop, answer, permission decision) need the secret, `OMC_COORDINATOR_MCP_MUTATIONS=1`, and a
-  JSON body. The hub refuses a prompt that starts with `/` or `!`. It forwards only the listed start fields, so it never
+- Changes (start, prompt, stop, answer, permission decision) need the secret and `OMC_COORDINATOR_MCP_MUTATIONS=1`.
+  Every change but stop needs a JSON body; stop takes no body. The hub refuses a prompt that starts with `/` or `!`, in a message and in the first prompt
+  of a new session. The coordinator's processes never receive `OMC_HUB_SECRET`. It forwards only the listed start fields, so it never
   adds `bypassPermissions`; the coordinator's roots and refusals still apply.
 - Endpoints: `GET /api/sessions`, `GET /api/sessions/:id/events` (server-sent events of the event log), `GET /api/questions`,
   `GET /api/permissions`; `POST /api/sessions`, `POST /api/sessions/:id/prompt`, `POST /api/sessions/:id/stop`,
