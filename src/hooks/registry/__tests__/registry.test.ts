@@ -211,6 +211,7 @@ describe('hook registry — selection and ordering', () => {
       'permission-handler.mjs',
       'session-events.mjs',
     ]);
+    // The matcher also covers the edit tools and WebFetch (standing consents, #5902); other tools get no entry.
     expect(
       selectApplicableEntries(registry, 'PermissionRequest', 'Edit').map((e) => e.entrypoint),
     ).toEqual(['permission-handler.mjs', 'session-events.mjs']);

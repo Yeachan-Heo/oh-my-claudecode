@@ -3773,7 +3773,8 @@ function evaluateConsentLogGuard(toolName, data, directory) {
     const cwd = typeof data.cwd === 'string' && data.cwd !== '' ? data.cwd : directory;
     let hit = false;
     if (isWriteTool(toolName)) {
-      hit = writeTargetPaths(toolName, data, directory).some((target) => walkKernelPath(target, cwd) === logPath);
+      // A file system that ignores letter case (macOS, Windows) reads any case of the name as the log, and the log may not exist yet.
+      hit = writeTargetPaths(toolName, data, directory).some((target) => walkKernelPath(target, cwd)?.toLowerCase() === logPath.toLowerCase());
     } else if (toolName === 'Bash' || toolName === 'PowerShell' || toolName === 'Monitor') {
       const command = (data.tool_input ?? data.toolInput)?.command;
       hit = typeof command === 'string' && (command.toLowerCase().includes(CONSENT_LOG_NAME) || /\bconsent\s+grant\b/i.test(command));

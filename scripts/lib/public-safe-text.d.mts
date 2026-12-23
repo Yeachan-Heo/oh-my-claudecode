@@ -2,6 +2,7 @@
 
 export const CATEGORY_CREDENTIAL: 'credential';
 export const CATEGORY_CREDENTIAL_WORD: 'credential_word';
+export const CATEGORY_CREDENTIAL_LABEL: 'credential_label';
 export const CATEGORY_LOCAL_PATH: 'local_path';
 export const CATEGORY_REMOTE_LOCATION: 'remote_location';
 export const CATEGORY_ORG_MARKER: 'org_marker';
