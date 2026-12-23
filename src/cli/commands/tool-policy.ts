@@ -3,7 +3,6 @@ import { homedir } from "os";
 import { join, resolve } from "path";
 // @ts-expect-error the tool policy core is a standalone hook-safe JavaScript module
 import { LOG_FILE, SCOPES, decideCatalogPolicy, evaluateToolPolicies, isPackPolicyName, loadToolPolicyConfig, scopePath, setPolicyEnabled, summarizeToolPolicyLog } from "../../../scripts/lib/tool-policy.mjs";
-// @ts-expect-error the tool policy core is a standalone hook-safe JavaScript module
 import { POLICIES, bashPipelines, maskArgv } from "../../../scripts/lib/tool-policy-catalog.mjs";
 import { maskSecrets } from "../../../scripts/lib/jev-mask.mjs";
 import { searchSessionHistory } from "../../features/session-history-search/index.js";
