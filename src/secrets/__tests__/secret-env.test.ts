@@ -74,6 +74,13 @@ describe('the store is out of reach of the MCP file, patch and folder tools', ()
     expect(denial(tool, patch('*** Add File: notes.txt', '+ok'))).toBeNull();
   });
 
+  it.each(['edit_file', 'mcp__t__edit_file', 'mcp__plugin_oh-my-claudecode_t__edit_file'])('refuses %s when one of its files is the store file', (tool) => {
+    expect(denial(tool, { input: `[${storeFile}#0000]\nDEL 1` })).not.toBeNull();
+    expect(denial(tool, { input: '@@:open ../omc/secrets/store.json\n@@\n-x\n+y' })).not.toBeNull();
+    expect(denial(tool, { input: `[notes.txt#0000]\nMV ${storeFile}` })).not.toBeNull();
+    expect(denial(tool, { input: '[notes.txt#0000]\nDEL 1' })).toBeNull();
+  });
+
   it('refuses a folder that holds the store file or lies in the store folder', () => {
     expect(denial('artifact_publish', { dir: home, provider: 's3' })).not.toBeNull();
     expect(denial('artifact_publish', { dir, provider: 's3' })).not.toBeNull();

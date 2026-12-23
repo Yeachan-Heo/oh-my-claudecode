@@ -11,6 +11,7 @@ import { homedir } from 'node:os';
 import { resolve, sep } from 'node:path';
 import { issueNonce, loadEntries, secretsDir } from './secret-store.mjs';
 import { patchTargetsOf, patchWriterRoot } from './patch-targets.mjs';
+import { editFileTargets, isEditFileTool } from './edit-file-targets.mjs';
 
 const MARKER = /\{\{omc-secret:([A-Z][A-Z0-9_]{1,63})\}\}/g;
 const MARKER_START = /\{\{omc-secret:/;
@@ -279,7 +280,7 @@ const separators = (text) => text.replace(/[\\/]+/g, '/');
 /**
  * The refusal for a call that reads, searches or changes the secret store, or for a shell command (Bash, PowerShell or Monitor)
  * that names it, or null. The store holds every value in plain text, so the agent's file tools may not reach it (a Grep whose
- * search root contains it is refused too; so are the MCP tools that open a file or folder, and the files of a patch). The shell check
+ * search root contains it is refused too; so are the MCP tools that open a file or folder, and the files of a patch or an edit_file call). The shell check
  * reads the text of the command: it is a guard, not a sandbox.
  */
 export function secretStoreDenial(toolName, toolInput, { dir = secretsDir(), cwd = process.cwd() } = {}) {
@@ -304,10 +305,12 @@ export function secretStoreDenial(toolName, toolInput, { dir = secretsDir(), cwd
 // The store as the MCP tools reach it, from the paths each names. Relative paths resolve from the session directory and from the
 // writer's root (patchWriterRoot), the two places a tool may resolve them, so a path that lands in the store from either is refused.
 function mcpStoreDenial(toolName, input, root, cwd) {
-  if (!PATCH_TOOLS.test(toolName) && !FILE_TOOLS.test(toolName) && !FOLDER_TOOLS.test(toolName)) return null;
+  const editsByText = isEditFileTool(toolName);
+  if (!editsByText && !PATCH_TOOLS.test(toolName) && !FILE_TOOLS.test(toolName) && !FOLDER_TOOLS.test(toolName)) return null;
   const bases = [cwd, patchWriterRoot(cwd)];
-  if (PATCH_TOOLS.test(toolName)) {
-    return patchTargetsOf(input).some((target) => bases.some((base) => within(canonical(target, base), root))) ? STORE_DENIED : null;
+  if (editsByText || PATCH_TOOLS.test(toolName)) {
+    const targets = editsByText ? editFileTargets(input.input) : patchTargetsOf(input);
+    return targets.some((target) => bases.some((base) => within(canonical(target, base), root))) ? STORE_DENIED : null;
   }
   if (FILE_TOOLS.test(toolName)) {
     return typeof input.path === 'string' && bases.some((base) => within(canonical(input.path, base), root)) ? STORE_DENIED : null;
