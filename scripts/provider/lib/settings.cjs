@@ -15,7 +15,8 @@ const { executorEnv, providerEnv } = require('./env.cjs');
 const { canonicalPath, canonicalPattern, escapeGlob, parentOf, pathWithin, physicalPath } = require('./pathform.cjs');
 
 const DEFAULT_HELPER = join(__dirname, '..', 'provider-key-helper.cjs');
-const GUARD_MATCHER = 'Bash|Edit|Write|MultiEdit|NotebookEdit|Read|Grep|Glob';
+// Monitor runs its `command` the way Bash does, so the guard judges it by the same command rules (provider-bash-guard.cjs COMMAND_TOOLS).
+const GUARD_MATCHER = 'Bash|Monitor|Edit|Write|MultiEdit|NotebookEdit|Read|Grep|Glob';
 const EXECUTOR_TOOLS = WORKER_TOOLS.join(',');
 const SHIM_NAME_RE = /^[A-Za-z0-9._-]+$/;
 
@@ -71,8 +72,9 @@ function readKey(profile, env = process.env, helperPath = DEFAULT_HELPER) {
   return { key: run.stdout };
 }
 
-// PreToolUse guard command. If the guard is missing or fails, the tool call is denied (fail-closed).
-function guardCommand(guardPath) {
+// PreToolUse guard command. If the guard is missing or fails, the tool call is denied (fail-closed). `assignments` are environment assignments
+// in front of the guard process only (the account marker of an account worker).
+function guardCommand(guardPath, assignments = '') {
   const deny = JSON.stringify({
     hookSpecificOutput: {
       hookEventName: 'PreToolUse',
@@ -80,7 +82,7 @@ function guardCommand(guardPath) {
       permissionDecisionReason: 'Provider Bash guard is unavailable or exited with an error; the command is blocked (fail-closed).',
     },
   });
-  const inner = `P=${shellQuote(guardPath)}; if [ -f "$P" ]; then ${shellQuote(process.execPath)} "$P" || printf '%s\\n' ${shellQuote(deny)}; else printf '%s\\n' ${shellQuote(deny)}; fi`;
+  const inner = `P=${shellQuote(guardPath)}; if [ -f "$P" ]; then ${assignments}${shellQuote(process.execPath)} "$P" || printf '%s\\n' ${shellQuote(deny)}; else printf '%s\\n' ${shellQuote(deny)}; fi`;
   return `/bin/sh -c ${shellQuote(inner)}`;
 }
 
@@ -207,6 +209,21 @@ const envOf = (settings) => (settings?.env && typeof settings.env === 'object' &
 function replacesUserBaseUrl(settings, baseUrl) {
   const env = envOf(settings);
   return typeof env.ANTHROPIC_BASE_URL === 'string' && env.ANTHROPIC_BASE_URL !== '' && env.ANTHROPIC_BASE_URL !== baseUrl && env.OMC_ACCOUNT_POOL !== 'anthropic';
+}
+
+// The settings copy of a Claude worker of the account pool: the caller's own settings (its last --settings, when given; claude keeps only the
+// last one) with the guard hook added, and nothing else of the pool. No address and no token. The hook command carries the account marker and
+// the accounts directory and OMC_ACCOUNTS_GUARD (the guard configuration of an account session, as the lead's session carries it): the guard reads them
+// from its own process, because the child environment of a process transport loses the marker.
+function accountWorkerSettings(settings, { guardPath, profile, accountsDir, proxyDir }) {
+  const next = settings && typeof settings === 'object' && !Array.isArray(settings) ? settings : {};
+  const hooks = next.hooks && typeof next.hooks === 'object' ? next.hooks : {};
+  const existing = Array.isArray(hooks.PreToolUse) ? hooks.PreToolUse : [];
+  const guard = guardEnv(profile, accountGuardPatterns(accountsDir, proxyDir), [proxyDir], { accountSession: true });
+  const assignments = `OMC_ACCOUNT_POOL=anthropic OMC_ACCOUNTS_STATE_DIR=${shellQuote(accountsDir)} OMC_ACCOUNTS_GUARD=${shellQuote(guard)} `;
+  hooks.PreToolUse = [...existing.filter((entry) => !isGuardEntry(entry)), { matcher: GUARD_MATCHER, hooks: [{ type: 'command', command: guardCommand(guardPath, assignments), timeout: 10 }] }];
+  next.hooks = hooks;
+  return next;
 }
 
 // Adds an account session to a settings object: the env block gets the seven keys (the gateway address, the client token as a header, the pool
@@ -811,6 +828,7 @@ module.exports = {
   guardCommand,
   addProvider,
   addAccountsSession,
+  accountWorkerSettings,
   replacesUserBaseUrl,
   writeSettingsCopy,
   SESSION_COPY_NAME,
