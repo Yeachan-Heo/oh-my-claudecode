@@ -58,6 +58,8 @@ export interface ContentRule {
   metadata: RuleMetadata;
   /** Directory the rule's globs are relative to (the one holding its rule folder), null when there is none */
   projectRoot: string | null;
+  /** True for a user-level rule, whose projectRoot is the project of the working directory: its globs still match a file outside it */
+  userLevel: boolean;
 }
 
 /** A rule file found by the content-rule discovery, before it is read. */
@@ -70,6 +72,8 @@ export interface ContentRuleFile {
   relativePath: string;
   /** Project root of the file, null when there is none */
   projectRoot: string | null;
+  /** True for a file in a user rule directory (see projectRoot) */
+  userLevel: boolean;
   /** True when the host loads the directory itself (.claude/rules), so the host keeps the file in context */
   hostLoaded: boolean;
 }
