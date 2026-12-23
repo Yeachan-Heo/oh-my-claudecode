@@ -176,7 +176,7 @@ describe('skill tuner', () => {
     setAnswer(box, NEW_BODY);
     await tuneSkills({ directory: box.project, now: NOW });
 
-    appendReplayEvent(box.project, 'sess1', { agent: 'system', event: 'tool_use' });
+    appendReplayEvent(box.project, 'sess1', { agent: 'system', event: 'tool_start' });
     const later = await tuneSkills({ directory: box.project, now: NOW + 25 * HOUR });
 
     expect(later.calls).toBe(0);
