@@ -187,6 +187,14 @@ function contentRows(): ContentRow[] {
   return readFileSync(path, 'utf8').trim().split('\n').filter(Boolean).map((line) => JSON.parse(line) as ContentRow);
 }
 
+/** Whether the body holds more than `limit` consecutive characters of the value: a fragment of a stored value that a judge could read. */
+function holdsFragmentLongerThan(body: string, value: string, limit: number): boolean {
+  for (let start = 0; start + limit < value.length; start++) {
+    if (body.includes(value.slice(start, start + limit + 1))) return true;
+  }
+  return false;
+}
+
 function writeTranscript(name: string, lines: unknown[]): string {
   const path = join(tmp, name);
   writeFileSync(path, lines.map((line) => JSON.stringify(line)).join('\n') + '\n');
@@ -555,5 +563,101 @@ describe('content rules, judges (classifier) on tool output', () => {
     expect(judgeRequests.some((body) => body.includes('Is this risky?'))).toBe(true);
     expect(judgeRequests.some((body) => body.includes('[REDACTED]'))).toBe(true);
     expect(judgeRequests.some((body) => body.includes(plain))).toBe(false);
+  }, 60000);
+
+  it('sends no stored secret value to the judge in the tool input before the call, when the value has no known pattern', async () => {
+    // A made-up value that matches no credential pattern: the pre-tool judge sees the call input, which only the stored-literal masking can hide.
+    const plain = 'zapas-pre-7e2d9a41';
+    resetRules();
+    store.setSecret(join(tmp, 'omc', 'secrets'), { name: 'PRE_KEY', kind: 'env', value: plain, allowedHosts: [] });
+    writeRule('.omc/rules/judge-in.md', ['on: tool-input', 'classifier.risky: { type: noul, question: "Is this risky?" }', 'when: { "noul.risky": ">=0.7" }'].join('\n'), 'Judged input rule.');
+    judgeAnswers = { risky: { type: 'noul', noul: 0.9, confidence: 0.9 } };
+    const env = { OMC_JEV: 'content-rule-judge:active', OMC_JEV_ENDPOINT: endpoint, OMC_ENABLE_TOOLS: 'secrets', OMC_HOME: join(tmp, 'omc') };
+    outputOf(await runHook(PRE_SCRIPT, { hook_event_name: 'PreToolUse', tool_name: 'Bash', tool_input: { command: `echo ${plain}` }, tool_use_id: 'pre-judge-input' }, env));
+    expect(judgeRequests.some((body) => body.includes('Is this risky?'))).toBe(true);
+    expect(judgeRequests.some((body) => body.includes('echo [REDACTED]'))).toBe(true);
+    expect(judgeRequests.some((body) => body.includes(plain))).toBe(false);
+  }, 60000);
+
+  it('sends no stored secret value to the judge in the intent, when the value has no known pattern', async () => {
+    // The intent is the start of the last user message: the stored value sits in it, and no known pattern matches it.
+    const plain = 'zapas-intent-3f8b06c5';
+    resetRules();
+    store.setSecret(join(tmp, 'omc', 'secrets'), { name: 'INTENT_KEY', kind: 'env', value: plain, allowedHosts: [] });
+    writeRule('.omc/rules/judge-intent.md', ['on: tool-output', 'classifier.risky: { type: noul, question: "Is this risky?" }', 'when: { "noul.risky": ">=0.7" }'].join('\n'), 'Judged intent rule.');
+    judgeAnswers = { risky: { type: 'noul', noul: 0.9, confidence: 0.9 } };
+    const transcript = writeTranscript('intent-secret.jsonl', [userText(`deploy with ${plain}`)]);
+    const env = { OMC_JEV: 'content-rule-judge:active', OMC_JEV_ENDPOINT: endpoint, OMC_ENABLE_TOOLS: 'secrets', OMC_HOME: join(tmp, 'omc') };
+    const context = await postAdditionalContext('ls', CLEAN_OUTPUT, env, { transcript_path: transcript });
+    expect(context).toContain('Judged intent rule.');
+    expect(judgeRequests.some((body) => body.includes('deploy with [REDACTED]'))).toBe(true);
+    expect(judgeRequests.some((body) => body.includes(plain))).toBe(false);
+  }, 60000);
+
+  it('sends no fragment of a stored value longer than six characters to the judge in the intent, when the value crosses the 200-character cut', async () => {
+    // The value starts at character 191 of the last user message, so the cut at 200 falls inside it: masked after the cut, its start would reach the judge.
+    const plain = 'zapas-granica-9b47e2d1c6';
+    resetRules();
+    store.setSecret(join(tmp, 'omc', 'secrets'), { name: 'BOUNDARY_KEY', kind: 'env', value: plain, allowedHosts: [] });
+    writeRule('.omc/rules/judge-boundary.md', ['on: tool-output', 'classifier.risky: { type: noul, question: "Is this risky?" }', 'when: { "noul.risky": ">=0.7" }'].join('\n'), 'Judged boundary rule.');
+    judgeAnswers = { risky: { type: 'noul', noul: 0.9, confidence: 0.9 } };
+    const transcript = writeTranscript('intent-boundary.jsonl', [userText(`${'a'.repeat(190)} ${plain}`)]);
+    const env = { OMC_JEV: 'content-rule-judge:active', OMC_JEV_ENDPOINT: endpoint, OMC_ENABLE_TOOLS: 'secrets', OMC_HOME: join(tmp, 'omc') };
+    const context = await postAdditionalContext('ls', CLEAN_OUTPUT, env, { transcript_path: transcript });
+    expect(context).toContain('Judged boundary rule.');
+    expect(judgeRequests.some((body) => body.includes('a'.repeat(190)))).toBe(true);
+    expect(judgeRequests.some((body) => holdsFragmentLongerThan(body, plain, 6))).toBe(false);
+  }, 60000);
+
+  it('sends no fragment of a stored value longer than six characters to the judge in the tool output, when the value crosses the 2000-character cap', async () => {
+    // The value starts at character 1991 of the response, so the cap at 2000 falls inside it: the masking runs on the whole text first.
+    const plain = 'zapas-tnij-2c7f40e9';
+    resetRules();
+    store.setSecret(join(tmp, 'omc', 'secrets'), { name: 'CAP_KEY', kind: 'env', value: plain, allowedHosts: [] });
+    writeRule('.omc/rules/judge-cap.md', ['on: tool-output', 'classifier.risky: { type: noul, question: "Is this risky?" }', 'when: { "noul.risky": ">=0.7" }'].join('\n'), 'Judged cap rule.');
+    judgeAnswers = { risky: { type: 'noul', noul: 0.9, confidence: 0.9 } };
+    const env = { OMC_JEV: 'content-rule-judge:active', OMC_JEV_ENDPOINT: endpoint, OMC_ENABLE_TOOLS: 'secrets', OMC_HOME: join(tmp, 'omc') };
+    const context = await postAdditionalContext('echo hello', `${'x'.repeat(1990)} ${plain}`, env);
+    expect(context).toContain('Judged cap rule.');
+    expect(judgeRequests.some((body) => body.includes('x'.repeat(1900)))).toBe(true);
+    expect(judgeRequests.some((body) => holdsFragmentLongerThan(body, plain, 6))).toBe(false);
+  }, 60000);
+
+  it('keeps the block name and the choices unmasked and masks only the question text, when a stored value equals a block name', async () => {
+    // The block name comes from the rule file: a stored value equal to it must not rename the block, or its answer would not be found.
+    const block = 'zapasblok6d2f09a7';
+    const question = 'zapaspyt1b8e5f30';
+    resetRules();
+    store.setSecret(join(tmp, 'omc', 'secrets'), { name: 'BLOCK_KEY', kind: 'env', value: block, allowedHosts: [] });
+    store.setSecret(join(tmp, 'omc', 'secrets'), { name: 'QUESTION_KEY', kind: 'env', value: question, allowedHosts: [] });
+    writeRule('.omc/rules/judge-block.md', ['on: tool-output', `classifier.${block}: { type: noul, question: "Is ${question} risky?" }`, `when: { "noul.${block}": ">=0.7" }`].join('\n'), 'Judged block rule.');
+    judgeAnswers = { [block]: { type: 'noul', noul: 0.9, confidence: 0.9 } };
+    const env = { OMC_JEV: 'content-rule-judge:active', OMC_JEV_ENDPOINT: endpoint, OMC_ENABLE_TOOLS: 'secrets', OMC_HOME: join(tmp, 'omc') };
+    const context = await postAdditionalContext('echo hello', CLEAN_OUTPUT, env);
+    expect(context).toContain('Judged block rule.');
+    expect(judgeRequests.some((body) => body.includes(`"${block}"`))).toBe(true);
+    expect(judgeRequests.some((body) => body.includes('Is [REDACTED] risky?'))).toBe(true);
+    expect(judgeRequests.some((body) => body.includes(question))).toBe(false);
+  }, 60000);
+
+  it('sends nothing and the hook ends normally when the secret store cannot be read, in active and in shadow mode', async () => {
+    const storeFile = join(tmp, 'omc', 'secrets', 'store.json');
+    resetRules();
+    mkdirSync(dirname(storeFile), { recursive: true });
+    writeFileSync(storeFile, '{ "entries": ');
+    try {
+      writeRule('.omc/rules/judge-unreadable.md', ['on: tool-output', 'classifier.risky: { type: noul, question: "Is this risky?" }', 'when: { "noul.risky": ">=0.7" }'].join('\n'), 'Judged unreadable rule.');
+      judgeAnswers = { risky: { type: 'noul', noul: 0.9, confidence: 0.9 } };
+      for (const jev of ['content-rule-judge:active', 'content-rule-judge']) {
+        const context = await postAdditionalContext('echo hello', CLEAN_OUTPUT, { OMC_JEV: jev, OMC_JEV_ENDPOINT: endpoint, OMC_ENABLE_TOOLS: 'secrets', OMC_HOME: join(tmp, 'omc') });
+        expect(context).not.toContain('Judged unreadable rule.');
+      }
+      // A request sent by the shadow run would reach the stub shortly after its hook ends.
+      await new Promise((resolve) => setTimeout(resolve, 1500));
+      expect(judgeRequests).toHaveLength(0);
+      expect(contentRows().filter((row) => row.reason === 'judge-error' && row.detail === 'secrets')).toHaveLength(2);
+    } finally {
+      rmSync(storeFile, { force: true });
+    }
   }, 60000);
 });
