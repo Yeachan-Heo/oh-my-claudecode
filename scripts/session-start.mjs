@@ -30,6 +30,7 @@ import { identity, pathIdentity, publishCacheOccupancy, readOccupiedPluginRoots 
 import { SESSION_OWNER_PROBE_MS, claimSession, ownershipMode, resolveHostPid } from './lib/session-owner.mjs';
 import { loadContextText, loadEnvelope } from './lib/context-text-loader.mjs';
 import { presenceHintCheck } from './lib/presence-hint.mjs';
+import { changeWindowAdvisory } from './lib/change-window.mjs';
 import { isTruthyProviderFlag } from './lib/provider-env-helpers.mjs';
 import { resolveInnerTimeoutMs } from './lib/hook-timeout.cjs';
 import {
@@ -1978,7 +1979,7 @@ let envelopeText = null;
 // Messages that are left out whole when they do not fit the aggregate budget (see buildSessionStartAdditionalContext).
 const indivisibleMessages = new Set();
 // Workspace advisories absorbed from the standalone SessionStart hooks, in message order: the wiki index and the project memory
-// summary, then the run advisories. The project memory rescan saves what the wiki index and the summary read, so both run after
+// summary, then the run advisories and the change window line. The project memory rescan saves what the wiki index and the summary read, so both run after
 // it. The rescan is a child step with its own budget; the save is atomic (atomicWriteJson), so when the rescan is skipped or cut
 // off the two read the memory that is saved. The run advisories do not read the memory and run alongside the rescan. The quota
 // horizon (OMC_QUOTA_HORIZON=1) is read from the quota state at this point and is empty unless the quota is tight.
@@ -2019,7 +2020,7 @@ async function workspaceAdvisoryMessages({ directory, omcRoot, data, sessionId, 
   if (wikiMessage && envelopeText) indivisibleMessages.add(wikiMessage);
   if (autoMemory && envelopeText) indivisibleMessages.add(autoMemory);
   const quota = quotaHorizonNote({ omcRoot, sessionId });
-  return { advisories: [wikiMessage, summary, autoMemory, quota?.text, escalation, ...(await runs)].filter(Boolean), tree, autoMemory, quota, repoMap, refreshOffNotice };
+  return { advisories: [wikiMessage, summary, autoMemory, quota?.text, escalation, ...(await runs), changeWindowAdvisory(directory)].filter(Boolean), tree, autoMemory, quota, repoMap, refreshOffNotice };
 }
 
 // npm root -g runs synchronously in the hook process: it gets at most the time left of the hook's own budget.

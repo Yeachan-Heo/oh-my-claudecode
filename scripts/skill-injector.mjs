@@ -15,6 +15,7 @@
 import { readStdin } from './lib/stdin.mjs';
 import { createRequire } from 'module';
 import { loadContextText, loadEnvelope } from './lib/context-text-loader.mjs';
+import { undeliveredParts } from './lib/hook-context-dedup.mjs';
 
 const skipHooks = (process.env.OMC_SKIP_HOOKS || '').split(',').map(token => token.trim());
 const isDisabled = process.env.DISABLE_OMC === '1' ||
@@ -231,7 +232,8 @@ async function learnedSkillsContext(data) {
   if (emitted.length > 0) {
     bridge.markSkillsInjected(sessionId, emitted.map(skill => skill.path), directory);
   }
-  return message;
+  // The top-of-mind block is meant to repeat, so only the learned skills are checked against the transcript.
+  return undeliveredParts([message], data.transcript_path || data.transcriptPath, 'UserPromptSubmit').length > 0 ? message : '';
 }
 
 // Top-of-mind is off unless one of its sources is set. Its module is loaded only then, so with the switches off this

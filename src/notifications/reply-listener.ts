@@ -1225,7 +1225,7 @@ export async function injectReplyIntoHerdrPane(
   }
 }
 
-async function injectReply(
+export async function injectReply(
   paneId: string,
   text: string,
   platform: string,

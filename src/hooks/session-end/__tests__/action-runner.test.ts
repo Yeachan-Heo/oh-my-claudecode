@@ -370,6 +370,22 @@ describe('SessionEnd action runner', () => {
       expect(runnerEnvironment(context(directory, 'foreground-cleanup'))).toHaveProperty('OMC_TEMP_CLEANUP', 'clean');
     });
 
+    it('gives OMC_ATTENTION to the foreground cleanup runner and to no other action', () => {
+      vi.stubEnv('OMC_ATTENTION', '1');
+      vi.stubEnv('PATH', '/usr/bin');
+
+      const directory = mkdtempSync(join(tmpdir(), 'omc-action-runner-'));
+      directories.push(directory);
+
+      for (const name of ['callback', 'notification', 'openclaw', 'spawn-next'] as const) {
+        const ctx = context(directory, 'foreground-cleanup');
+        ctx.actionName = name;
+        ctx.action.payload = {};
+        expect(runnerEnvironment(ctx)).not.toHaveProperty('OMC_ATTENTION');
+      }
+      expect(runnerEnvironment(context(directory, 'foreground-cleanup'))).toHaveProperty('OMC_ATTENTION', '1');
+    });
+
     it('drops unrelated env vars that are not in the allow-list', () => {
       vi.stubEnv('UNRELATED_VAR', 'should-not-pass');
       vi.stubEnv('PATH', '/usr/bin');

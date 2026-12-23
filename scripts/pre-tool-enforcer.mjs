@@ -53,6 +53,7 @@ import { bashInterceptRules, denyBashCommand, interceptCoveredCommands, rewriteB
 import { openContentRules, preToolContentDecision } from './lib/content-rules.mjs';
 import { injectionScanEnabled, injectionVerdict } from './lib/injection-scan.mjs';
 import { securityPatternDenial, securityPatternsBlocking } from './lib/security-patterns.mjs';
+import { historyPathOf } from './lib/transcript-reader.mjs';
 import { generatedFileMarker } from './lib/generated-file-guard.mjs';
 import { anyPathJudge, bashWriteTargets } from './lib/bash-write-targets.mjs';
 import { tokenizeBash } from './lib/shell-parse.mjs';
@@ -3961,7 +3962,7 @@ function evaluateAcpRunGuard(toolName, data, stateDir) {
 
 // The egress tools an off-record session refuses (docs/JEV.md, "Off-record sessions"). An MCP tool name is mcp__<server>__<tool>:
 // the tool is the part after the last "__". Hindsight has three tools, all with the hindsight_ prefix.
-const OFF_RECORD_EGRESS_TOOLS = new Set(['telegram_send_file', 'artifact_publish', 'semantic_search', 'acp_run', 'effect_commit', 'generate_image', 'video_generate', 'music_generate']);
+const OFF_RECORD_EGRESS_TOOLS = new Set(['telegram_send_file', 'artifact_publish', 'semantic_search', 'acp_run', 'effect_commit', 'generate_image', 'x_read', 'video_generate', 'music_generate']);
 function offRecordEgressToolName(toolName) {
   const name = String(toolName || '');
   return name.startsWith('mcp__') ? name.slice(name.lastIndexOf('__') + 2) : name;
@@ -4244,6 +4245,8 @@ async function main() {
         sessionId: typeof data.session_id === 'string' ? data.session_id : '',
         agentId: typeof data.agent_id === 'string' ? data.agent_id : '',
         stateDir,
+        // A subagent reads only its own transcript: without one its history is '' (see historyPathOf).
+        transcriptPath: historyPathOf(typeof data.transcript_path === 'string' ? data.transcript_path : '', typeof data.session_id === 'string' ? data.session_id : '', typeof data.agent_id === 'string' ? data.agent_id : ''),
       });
       if (contentSession) contentDecision = preToolContentDecision(contentSession, { toolName, toolInput: data.toolInput || data.tool_input || {} });
     } catch { /* the content rules are skipped for this call */ }

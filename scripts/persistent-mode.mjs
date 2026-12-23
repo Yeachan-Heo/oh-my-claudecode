@@ -39,6 +39,7 @@ import { isAuthenticationError, isContextLimitStop, isUserAbort, stopReasonValue
 import { denialLogDir, keyHash, writeDenialRow } from "./lib/jev-denial-counter.mjs";
 import { stalledWaiters, stalledWaitersNotice } from "./lib/stalled-waiters.mjs";
 import { DISCIPLINE_UNWRITTEN_MESSAGE, evaluateEndGates, settleEndGate, settledBlockOutput } from "./lib/end-gates.mjs";
+import { yieldToDispatcher } from "./lib/stop-primary.mjs";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = dirname(__filename);
@@ -2057,6 +2058,7 @@ async function taskListStopReminder(data, sessionId) {
 }
 
 async function main() {
+  if (yieldToDispatcher()) return;
   try {
     if (shouldSkipPersistentModeHook()) {
       writeSafeContinue();

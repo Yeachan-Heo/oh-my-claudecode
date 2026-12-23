@@ -54,6 +54,7 @@ import { renderMissionBoard } from "./mission-board.js";
 import { renderSessionSummary } from "./elements/session-summary.js";
 import { renderLastTool } from "./elements/last-tool.js";
 import { renderJev } from "./elements/jev.js";
+import { renderAttention } from "./elements/attention.js";
 
 /**
  * ANSI escape sequence regex (matches SGR and other CSI sequences).
@@ -561,6 +562,11 @@ export async function render(
 
   if (enabledElements.accountPool && context.accountPool) {
     rendered.set("accountPool", renderAccountPool(context.accountPool));
+  }
+
+  if (enabledElements.attention && context.attention) {
+    const attention = renderAttention(context.attention);
+    if (attention) rendered.set("attention", attention);
   }
 
   // -- detail-group elements --
