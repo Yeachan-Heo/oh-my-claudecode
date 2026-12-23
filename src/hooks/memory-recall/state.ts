@@ -62,9 +62,14 @@ export function writeState(root: string, sessionId: string, state: RecallState):
   atomicWriteFileSync(path, JSON.stringify(state));
 }
 
-/** Forget what was injected, so the next turn may inject it again (after a compaction removed it). */
-export function clearDedupe(root: string, sessionId: string): void {
+/**
+ * Lets the items injected so far be injected again after a compaction removed them: the records leave the dedupe
+ * window. They stay, so a later change or removal of such an item is still reported, and the summary still lists it.
+ */
+export function expireDedupe(root: string, sessionId: string): void {
   if (!existsSync(statePath(root, sessionId))) return;
   const state = readState(root, sessionId);
-  writeState(root, sessionId, { ...state, injected: {}, freeInjected: {} });
+  const expire = (records: Record<string, InjectedRecord>): Record<string, InjectedRecord> =>
+    Object.fromEntries(Object.entries(records).map(([id, record]) => [id, { ...record, turn: Math.min(record.turn, state.turn - DEDUPE_TURNS) }]));
+  writeState(root, sessionId, { ...state, injected: expire(state.injected), freeInjected: expire(state.freeInjected) });
 }

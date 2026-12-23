@@ -1,8 +1,9 @@
 /**
  * What the recall hook may inject without a judge. An approved item is a wiki page with `recall: true` and a
  * `recall_summary`, a claim with a `recall_summary`, a project directive or a project note. Conflicted items,
- * withdrawn or superseded pages and expired directives are left out. A keyword hit on the raw wiki text is never
- * an approval; it is only a pointer (see recall.ts).
+ * withdrawn or superseded pages, and anything past its valid_until or expiry, are left out. A keyword hit on the raw
+ * wiki text is never an approval: it is a pointer, or, for a page with `recall: true`, a candidate for the judge or the
+ * reranker (see recall.ts).
  *
  * Trust: a project directive or note is taken as stored in the project memory. The directive detector writes each
  * explicit pattern hit of a user message as a directive, so a one-off instruction can be recalled later. A page or
@@ -28,6 +29,13 @@ export function sha256Of(text: string): string {
   return createHash('sha256').update(text).digest('hex');
 }
 
+/** Whether a stated end of validity (valid_until, expires_at) has passed. An unreadable date does not expire an item. */
+function expired(until: string | undefined, now: number): boolean {
+  if (!until) return false;
+  const end = Date.parse(until);
+  return !Number.isNaN(end) && end <= now;
+}
+
 /** Every approved item of the project as it is now. A missing project memory file yields no directives or notes. */
 export async function loadApprovedCandidates(root: string, now: number): Promise<Candidate[]> {
   const out: Candidate[] = [];
@@ -44,12 +52,14 @@ export async function loadApprovedCandidates(root: string, now: number): Promise
     const fm = page.frontmatter;
     const summary = fm.recall_summary?.trim() ?? '';
     if (fm.recall !== true || summary === '' || !hasActiveLifecycle(page) || fm.conflicted) continue;
+    if (expired(fm.valid_until, now)) continue;
     add(`wiki:${page.filename.replace(/\.md$/, '')}`, fm.title, summary);
   }
 
   for (const claim of listClaims(root)) {
     const summary = claim.frontmatter.recall_summary?.trim() ?? '';
     if (summary === '' || claim.frontmatter.lifecycle !== 'active') continue;
+    if (expired(claim.frontmatter.valid_until, now) || expired(claim.frontmatter.expires_at, now)) continue;
     add(`claim:${claim.frontmatter.id}`, summary, summary);
   }
 
@@ -70,6 +80,8 @@ export async function loadApprovedCandidates(root: string, now: number): Promise
 const STOP_WORDS = new Set([
   'jak', 'kiedy', 'czy', 'dla', 'nie', 'tak', 'się', 'ale', 'the', 'and', 'for', 'was', 'what', 'when',
   'how', 'that', 'this', 'with', 'from', 'why', 'did', 'are', 'have', 'has', 'you', 'our', 'we', 'use', 'used',
+  // The words of a question about the past (PAST_QUESTION in gate.ts): they say nothing about the topic.
+  'last', 'time', 'remember', 'decided', 'ostatnio', 'wcześniej', 'pamiętasz', 'ustaliliśmy', 'wybraliśmy', 'dlaczego',
 ]);
 
 /** Distinct words of at least 3 letters or digits, lowercase, without stop words. */

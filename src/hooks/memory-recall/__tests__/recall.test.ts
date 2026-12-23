@@ -7,14 +7,15 @@ import fsp from 'fs/promises';
 import { existsSync } from 'fs';
 import os from 'os';
 import path from 'path';
-import { deletePage, writePage } from '../../wiki/storage.js';
+import { deletePage, serializePage, writePage } from '../../wiki/storage.js';
+import { globalWikiDir } from '../../wiki/memory-index.js';
 import type { WikiPage, WikiPageFrontmatter } from '../../wiki/types.js';
 import { saveProjectMemory } from '../../project-memory/storage.js';
 import { isPastQuestion, isUserPrompt, sanitizeQuery } from '../gate.js';
 import { capLabelIndex, recalledBlock, pointerBlock, changesBlock, precompactBlock } from '../format.js';
 import { runRecall, preCompactText, postCompactClear } from '../recall.js';
 import { readShadowTail, shadowPath } from '../log.js';
-import { readState } from '../state.js';
+import { emptyState, readState, writeState } from '../state.js';
 import { judgeConfigFrom } from '../judge.js';
 import { recallForPrompt } from '../bridge.js';
 
@@ -210,7 +211,7 @@ describe('judge and wiki hits', () => {
   it('calls the judge when the wiki search has hits and injects the hit it marks relevant', async () => {
     const savedIndex = process.env.OMC_MEMORY_INDEX;
     process.env.OMC_MEMORY_INDEX = '1';
-    writePage(root, wikiPage('checklist.md', 'Deploy checklist', 'Deploy checklist notes in full.'));
+    writePage(root, wikiPage('checklist.md', 'Deploy checklist', 'Deploy checklist notes in full.', { recall: true }));
     const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async () => judgeAnswer([1]));
     try {
       const result = await runRecall({
@@ -232,7 +233,7 @@ describe('judge and wiki hits', () => {
   it('does not judge or inject a judged wiki hit again within the dedupe window', async () => {
     const savedIndex = process.env.OMC_MEMORY_INDEX;
     process.env.OMC_MEMORY_INDEX = '1';
-    writePage(root, wikiPage('checklist.md', 'Deploy checklist', 'Deploy checklist notes in full.'));
+    writePage(root, wikiPage('checklist.md', 'Deploy checklist', 'Deploy checklist notes in full.', { recall: true }));
     const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async () => judgeAnswer([1]));
     const env = { ...ON, OMC_MEMORY_JUDGE_URL: 'http://127.0.0.1:9/judge' };
     try {
@@ -241,6 +242,117 @@ describe('judge and wiki hits', () => {
       const second = await runRecall({ root, sessionId: SESSION, prompt: PAST_PROMPT, env, now: Date.now() });
       expect(second.context).toBeNull();
       expect(fetchSpy).toHaveBeenCalledTimes(1);
+    } finally {
+      fetchSpy.mockRestore();
+      if (savedIndex === undefined) delete process.env.OMC_MEMORY_INDEX;
+      else process.env.OMC_MEMORY_INDEX = savedIndex;
+    }
+  });
+
+  it('sends no page without recall: true to the judge and shows none of its text', async () => {
+    const savedIndex = process.env.OMC_MEMORY_INDEX;
+    process.env.OMC_MEMORY_INDEX = '1';
+    writePage(root, wikiPage('plan.md', 'Deploy plan', 'Deploy plan secret notes in full.'));
+    writePage(root, wikiPage('checklist.md', 'Deploy checklist', 'Deploy checklist notes in full.', { recall: true }));
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async () => judgeAnswer([1]));
+    try {
+      const result = await runRecall({
+        root,
+        sessionId: SESSION,
+        prompt: PAST_PROMPT,
+        env: { ...ON, OMC_MEMORY_JUDGE_URL: 'http://127.0.0.1:9/judge' },
+        now: Date.now(),
+      });
+      const requests = fetchSpy.mock.calls.map(([, init]) => String(init?.body ?? ''));
+      expect(requests).toHaveLength(1);
+      expect(requests.join('\n')).toContain('Deploy checklist notes in full.');
+      expect(requests.join('\n')).not.toContain('secret notes');
+      expect(result.context).toContain('Deploy checklist notes in full.');
+      expect(result.context ?? '').not.toContain('secret notes');
+    } finally {
+      fetchSpy.mockRestore();
+      if (savedIndex === undefined) delete process.env.OMC_MEMORY_INDEX;
+      else process.env.OMC_MEMORY_INDEX = savedIndex;
+    }
+  });
+
+  it('judges a hit from the global library by its own page flags', async () => {
+    const savedIndex = process.env.OMC_MEMORY_INDEX;
+    const savedOmcHome = process.env.OMC_HOME;
+    const savedScope = process.env.OMC_MEMORY_SCOPE;
+    process.env.OMC_MEMORY_INDEX = '1';
+    process.env.OMC_HOME = path.join(home, 'omc');
+    // The default scope is the project alone: the library is searched only with project-tagged or global.
+    process.env.OMC_MEMORY_SCOPE = 'project-tagged';
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async () => judgeAnswer([1]));
+    try {
+      // The global library is written straight into globalWikiDir(). The page writer cannot target it: every non-git
+      // directory shares the state of $HOME, so a second non-git root would write into the project wiki of `root`.
+      // The title holds a word of the prompt, so the keyword search of the library finds the page.
+      await fsp.mkdir(globalWikiDir(), { recursive: true });
+      await fsp.writeFile(
+        path.join(globalWikiDir(), 'global-checklist.md'),
+        serializePage(wikiPage('global-checklist.md', 'Deploy checklist', 'Global checklist notes in full.', { recall: true })),
+      );
+      const result = await runRecall({
+        root,
+        sessionId: SESSION,
+        prompt: PAST_PROMPT,
+        env: { ...ON, OMC_MEMORY_JUDGE_URL: 'http://127.0.0.1:9/judge' },
+        now: Date.now(),
+      });
+      expect(fetchSpy).toHaveBeenCalledTimes(1);
+      expect(result.context).toContain('global:global-checklist');
+      expect(result.context).toContain('Global checklist notes in full.');
+    } finally {
+      fetchSpy.mockRestore();
+      if (savedIndex === undefined) delete process.env.OMC_MEMORY_INDEX;
+      else process.env.OMC_MEMORY_INDEX = savedIndex;
+      if (savedOmcHome === undefined) delete process.env.OMC_HOME;
+      else process.env.OMC_HOME = savedOmcHome;
+      if (savedScope === undefined) delete process.env.OMC_MEMORY_SCOPE;
+      else process.env.OMC_MEMORY_SCOPE = savedScope;
+    }
+  });
+
+  it('injects an approved page once when the judge would also pick it as a wiki hit', async () => {
+    const savedIndex = process.env.OMC_MEMORY_INDEX;
+    process.env.OMC_MEMORY_INDEX = '1';
+    writePage(root, deployPage());
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async () => judgeAnswer([1]));
+    try {
+      const result = await runRecall({
+        root,
+        sessionId: SESSION,
+        prompt: PAST_PROMPT,
+        env: { ...ON, OMC_MEMORY_JUDGE_URL: 'http://127.0.0.1:9/judge' },
+        now: Date.now(),
+      });
+      expect(result.context?.match(/wiki:deploy/g)).toHaveLength(1);
+      expect(fetchSpy).not.toHaveBeenCalled();
+    } finally {
+      fetchSpy.mockRestore();
+      if (savedIndex === undefined) delete process.env.OMC_MEMORY_INDEX;
+      else process.env.OMC_MEMORY_INDEX = savedIndex;
+    }
+  });
+
+  it('does not start the judge when less than the reserve is left before the deadline', async () => {
+    const savedIndex = process.env.OMC_MEMORY_INDEX;
+    process.env.OMC_MEMORY_INDEX = '1';
+    writePage(root, wikiPage('checklist.md', 'Deploy checklist', 'Deploy checklist notes in full.', { recall: true }));
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async () => judgeAnswer([1]));
+    try {
+      const result = await runRecall({
+        root,
+        sessionId: SESSION,
+        prompt: PAST_PROMPT,
+        env: { ...ON, OMC_MEMORY_JUDGE_URL: 'http://127.0.0.1:9/judge' },
+        now: Date.now(),
+        deadline: Date.now() + 200,
+      });
+      expect(fetchSpy).not.toHaveBeenCalled();
+      expect(result.context).toBeNull();
     } finally {
       fetchSpy.mockRestore();
       if (savedIndex === undefined) delete process.env.OMC_MEMORY_INDEX;
@@ -287,6 +399,65 @@ describe('approved items, reminders and the deadline', () => {
     expect(result.context ?? '').not.toContain('Deploy only on Thursdays');
   });
 
+  it('saves the judge breaker, and leaves local items eligible, when the judge answers after the deadline', async () => {
+    const savedIndex = process.env.OMC_MEMORY_INDEX;
+    process.env.OMC_MEMORY_INDEX = '1';
+    await saveProjectMemory(root, projectMemory({
+      userDirectives: [{ id: 'd1', timestamp: 1, directive: 'Deploy only on Thursdays', source: 'explicit', priority: 'high' }],
+    }));
+    writePage(root, wikiPage('checklist.md', 'Deploy checklist', 'Deploy checklist notes in full.', { recall: true }));
+    const env = { ...ON, OMC_MEMORY_JUDGE_URL: 'http://127.0.0.1:9/judge' };
+    const start = Date.now();
+    const deadline = start + 1000;
+    let clock = start;
+    const clockSpy = vi.spyOn(Date, 'now').mockImplementation(() => clock);
+    // The judge hangs until its own timeout; by then the clock is past the deadline.
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation((_url, init) => new Promise<Response>((_resolve, reject) => {
+      clock = deadline + 1;
+      init?.signal?.addEventListener('abort', () => reject(new Error('aborted')));
+    }));
+    try {
+      const late = await runRecall({ root, sessionId: SESSION, prompt: PAST_PROMPT, env, now: start, deadline });
+      expect(late.context).toBeNull();
+      const saved = readState(root, SESSION);
+      expect(saved.judgeTimeouts).toBe(1);
+      expect(saved.injected).toEqual({});
+      expect(saved.freeInjected).toEqual({});
+      clockSpy.mockRestore();
+      fetchSpy.mockImplementation(async () => judgeAnswer([1]));
+      const next = await runRecall({ root, sessionId: SESSION, prompt: PAST_PROMPT, env, now: Date.now() });
+      expect(next.context).toContain('Deploy only on Thursdays');
+    } finally {
+      clockSpy.mockRestore();
+      fetchSpy.mockRestore();
+      if (savedIndex === undefined) delete process.env.OMC_MEMORY_INDEX;
+      else process.env.OMC_MEMORY_INDEX = savedIndex;
+    }
+  });
+
+  it('reports a changed page with long Polish text and the removed pages after it, over the next turns', async () => {
+    writePage(root, wikiPage('big.md', 'Big', 'Big notes in full.', { recall: true, recall_summary: 'ż'.repeat(220) }));
+    const removed = Array.from({ length: 10 }, (_, i) => `wiki:gone-${String(i).padStart(2, '0')}-${'x'.repeat(60)}`);
+    const injected = {
+      'wiki:big': { turn: 1, sha256: 'stary', preview: 'ż'.repeat(220) },
+      ...Object.fromEntries(removed.map(id => [id, { turn: 1, sha256: 'stary', preview: 'usunięta' }])),
+    };
+    writeState(root, SESSION, { ...emptyState(), turn: 1, injected });
+    const contexts: string[] = [];
+    for (let turn = 0; turn < 6; turn += 1) {
+      const result = await runRecall({ root, sessionId: SESSION, prompt: PAST_PROMPT, env: ON, now: Date.now() });
+      const context = result.context ?? '';
+      expect(Buffer.byteLength(context, 'utf8')).toBeLessThanOrEqual(600);
+      if (context === '') break;
+      contexts.push(context);
+    }
+    const text = contexts.join('\n');
+    expect(text.match(/- Updated: wiki:big/g)).toHaveLength(1);
+    const shown = text.match(/- wiki:gone-\d\d-x+/g) ?? [];
+    expect(shown).toHaveLength(10);
+    expect(new Set(shown).size).toBe(10);
+  });
+
   it('records nothing for a turn whose deadline has passed', async () => {
     writePage(root, deployPage());
     const result = await runRecall({ root, sessionId: SESSION, prompt: PAST_PROMPT, env: ON, now: Date.now(), deadline: Date.now() - 1 });
@@ -308,6 +479,7 @@ describe('approved items, reminders and the deadline', () => {
   it('reads the judge key only from an OMC_ variable', () => {
     const base = { OMC_MEMORY_JUDGE_URL: 'https://judge.example/v1/chat' };
     expect(judgeConfigFrom({ ...base, OMC_MEMORY_JUDGE_KEY_ENV: 'GITHUB_TOKEN', GITHUB_TOKEN: 'ghp_secret' })?.key).toBeNull();
+    expect(judgeConfigFrom({ ...base, OMC_MEMORY_JUDGE_KEY_ENV: 'OMC_TELEGRAM_BOT_TOKEN', OMC_TELEGRAM_BOT_TOKEN: 'tg' })?.key).toBeNull();
     expect(judgeConfigFrom({ ...base, OMC_MEMORY_JUDGE_KEY_ENV: 'OMC_MEMORY_JUDGE_KEY', OMC_MEMORY_JUDGE_KEY: 'judge-key' })?.key).toBe('judge-key');
   });
 
@@ -315,15 +487,74 @@ describe('approved items, reminders and the deadline', () => {
     const sub = path.join(root, 'sub');
     await fsp.mkdir(sub);
     await fsp.writeFile(path.join(root, 'package.json'), '{}');
-    writePage(root, deployPage());
+    await saveProjectMemory(root, projectMemory({
+      customNotes: [{ timestamp: 2, source: 'manual', category: 'inbox', content: 'Deploy notes live in the wiki' }],
+    }));
     const savedMode = process.env.OMC_MEMORY_RECALL;
     process.env.OMC_MEMORY_RECALL = 'on';
     try {
       const text = await recallForPrompt({ cwd: sub, sessionId: SESSION, prompt: PAST_PROMPT });
-      expect(text).toContain('czwartek');
+      expect(text).toContain('Deploy notes live in the wiki');
     } finally {
       if (savedMode === undefined) delete process.env.OMC_MEMORY_RECALL;
       else process.env.OMC_MEMORY_RECALL = savedMode;
+    }
+  });
+});
+
+describe('approval, past questions and secrets', () => {
+  it('does not inject an approved page past its valid_until', async () => {
+    writePage(root, wikiPage('deploy.md', 'Deploy', 'Deploy notes in full.', {
+      recall: true,
+      recall_summary: 'Deploy tylko w czwartek po 14:00',
+      valid_until: '2020-01-01T00:00:00.000Z',
+    }));
+    const result = await runRecall({ root, sessionId: SESSION, prompt: PAST_PROMPT, env: ON, now: Date.now() });
+    expect(result.context).toBeNull();
+  });
+
+  it('does not treat the words of a question about the past as a topic match', async () => {
+    writePage(root, wikiPage('lint.md', 'Lint', 'x', { recall: true, recall_summary: 'Remember to run lint before commit' }));
+    const result = await runRecall({ root, sessionId: SESSION, prompt: 'do you remember the port?', env: ON, now: Date.now() });
+    expect(result.context).toBeNull();
+  });
+
+  it('masks quoted JSON secrets, URL passwords, command-line passwords and basic auth in the query', () => {
+    const query = sanitizeQuery('{"password": "hunter2"} postgres://app:Haslo123@db/prod --password hunter2 Authorization: Basic dXNlcjpwYXNz');
+    expect(query).not.toContain('hunter2');
+    expect(query).not.toContain('Haslo123');
+    expect(query).not.toContain('dXNlcjpwYXNz');
+  });
+
+  it('redacts a whole secret value: a quoted one to its closing quote, an unquoted one to whitespace', () => {
+    expect(sanitizeQuery('password=Zx9,Qm4}rT')).toBe('[redacted]');
+    expect(sanitizeQuery('password="a,b}c\'d e"')).toBe('[redacted]');
+    expect(sanitizeQuery("password='x, \"y\" z' tail")).toBe('[redacted] tail');
+    expect(sanitizeQuery('password = "a b c" tail')).toBe('[redacted] tail');
+    expect(sanitizeQuery('{"password": "a,b c"}')).toBe('{"[redacted]}');
+    expect(sanitizeQuery('token: abc,def ghi')).toBe('[redacted] ghi');
+  });
+
+  it('drops a reranked hit below the default threshold of 0.6 when the threshold is unset', async () => {
+    const savedIndex = process.env.OMC_MEMORY_INDEX;
+    process.env.OMC_MEMORY_INDEX = '1';
+    writePage(root, wikiPage('checklist.md', 'Deploy checklist', 'Deploy checklist notes in full.', { recall: true }));
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async () =>
+      new Response(JSON.stringify({ results: [{ index: 0, relevance_score: 0.5 }] })));
+    try {
+      const result = await runRecall({
+        root,
+        sessionId: SESSION,
+        prompt: PAST_PROMPT,
+        env: { ...ON, OMC_MEMORY_RERANK_URL: 'http://127.0.0.1:9' },
+        now: Date.now(),
+      });
+      expect(fetchSpy).toHaveBeenCalledTimes(1);
+      expect(result.context).toBeNull();
+    } finally {
+      fetchSpy.mockRestore();
+      if (savedIndex === undefined) delete process.env.OMC_MEMORY_INDEX;
+      else process.env.OMC_MEMORY_INDEX = savedIndex;
     }
   });
 });
