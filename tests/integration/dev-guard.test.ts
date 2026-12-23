@@ -419,6 +419,12 @@ describe('/dev guard: device commands and wrappers', () => {
     'runuser -u root -c true -c "rm /dev/null"',
     'runuser -c "rm /dev/null" -c', 'flock /tmp/l script -c "rm /dev/null"', 'flock /tmp/l bash --command "rm /dev/null"',
     'flock /tmp/l bash -c"rm /dev/null"', 'flock /tmp/l -c true -c "rm /dev/null"',
+    'runuser -u root --session-command "rm /dev/null"', 'runuser root --session-command "rm /dev/null"', 'runuser -u root --session-command="rm /dev/null"',
+    "su --session-command 'rm /dev/null' root", "su --session-command='rm /dev/null' root", "su -lc 'rm /dev/null' root", "su -c 'ls /dev' --command 'rm /dev/null' root",
+    'losetup -d/dev/loop0', 'losetup --detach=/dev/loop0', 'losetup -c/dev/loop0', 'losetup --set-capacity=/dev/loop0',
+    'cryptsetup luksFormat /dev/urandom', 'cryptsetup -q luksFormat /dev/stdin --key-file /tmp/k < /dev/sdb', 'cryptsetup luksAddKey /dev/stdin disk.img',
+    'cryptsetup luksHeaderRestore /dev/stdin --header-backup-file /tmp/h.img',
+    'cryptsetup -I sha256 luksFormat /dev/sdb1', 'cryptsetup --integrity sha256 luksFormat /dev/sdb1', 'cryptsetup --integrity=sha256 luksFormat /dev/sdb1',
   ])('refuses %j', (command) => {
     const v = verdict(command);
     expect(v.decision, `not refused: ${JSON.stringify(command)}`).toBe('deny');
@@ -438,12 +444,14 @@ describe('/dev guard: device commands and wrappers', () => {
     'cryptsetup --header /tmp/h.img luksDump /dev/sdb1', 'cryptsetup -M luks2 luksDump /dev/sdb1', 'cryptsetup --type luks2 luksDump /dev/sdb1',
     'cryptsetup luksFormat disk.img /dev/urandom', 'cryptsetup luksAddKey disk.img /dev/stdin', 'cryptsetup luksFormat disk.img',
     'mkswap swap.img', 'blkdiscard disk.img', 'losetup -f disk.img', 'flock --wait 5 /tmp/lock true',
-    'cryptsetup luksFormat disk.img /dev/random', 'cryptsetup luksFormat /dev/urandom', 'cryptsetup luksFormat --key-file /dev/urandom disk.img',
+    'cryptsetup luksFormat disk.img /dev/random', 'cryptsetup luksFormat --key-file /dev/urandom disk.img',
     'cryptsetup luksFormat --key-file /dev/stdin disk.img', 'cd "$DIR" && cryptsetup luksFormat /tmp/disk.img',
     'runuser -c "rm /dev/null" -c "losetup /dev/loop0" root',
     'cryptsetup --keyfile-offset 4096 luksDump /dev/sdb1', 'cryptsetup --token-id 0 luksDump /dev/sdb1',
     'cryptsetup --volume-key-file /tmp/k luksDump --dump-volume-key /dev/sdb1',
     'cd "$DIR" && cryptsetup close name', 'cd "$DIR" && cryptsetup open /tmp/disk.img name',
+    'cryptsetup -I sha256 luksDump /dev/sdb1', 'cryptsetup --integrity sha256 luksDump /dev/sdb1', 'cryptsetup --integrity=sha256 luksDump /dev/sdb1',
+    'cryptsetup luksFormat disk.img /dev/stdin', "su --session-command 'ls /dev' root", 'runuser -u root --session-command "ls /dev/shm"',
   ])('allows %j', (command) => {
     const v = verdict(command);
     expect(v.checks, `false refusal: ${JSON.stringify(command)} -> ${v.reason}`).not.toContain('dev-path');

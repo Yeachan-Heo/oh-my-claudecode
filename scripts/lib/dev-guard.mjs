@@ -12,7 +12,7 @@
 // eval with literal arguments, a script given to a shell as here-document or here-string, ssh with a remote command, and the
 // wrappers sudo, doas, env, command, builtin, exec, nice, ionice, nohup, timeout, stdbuf, setsid, time, coproc, xargs, flock, runuser and busybox.
 // Also refused with a path under /dev: mkfs*, mke2fs, wipefs (erasing forms), fdisk, sfdisk, gdisk, parted (not their listing forms), mkswap, blkdiscard,
-// losetup (not its listing forms and the status of one device) and cryptsetup (its actions that only read pass; any other action refuses a path under /dev among its operands, except /dev/urandom, /dev/random and /dev/stdin, which a key is read from),
+// losetup (not its listing forms and the status of one device) and cryptsetup (its actions that only read pass; any other action refuses a path under /dev among its operands, except /dev/urandom, /dev/random and /dev/stdin in the key position (the operand after the device), which a key is read from),
 // tar and bsdtar extracting with -C or --directory (not to the standard output; with -P or --absolute-names a member with a leading slash is judged by
 // its own name and no named member is refused; the texts that tar runs, as the compress program of -I and --use-compress-program, --to-command (only when extracting to files), exec= of --checkpoint-action and the volume scripts of -F, --info-script and --new-volume-script, are scanned like eval), unzip -d (also the members named after the archive, joined
 // with the directory in force at them, after --strip-components for tar, without the members that a literal --exclude of tar names and
@@ -51,8 +51,11 @@ const CRYPTSETUP_READ = new Set(['isLuks', 'luksDump', 'luksHeaderBackup', 'stat
 const DEV_GUARD_WRAPPERS = {
   ...DEV_WRAPPERS,
   flock: { val: ['-E', '--conflict-exit-code', '-w', '--timeout', '--wait'], skip: 1, text: ['-c', '--command'] }, // flock [OPTION] FILE COMMAND, or FILE -c TEXT
-  runuser: { val: ['-u', '--user', '-g', '--group', '-G', '--supp-group', '-s', '--shell', '-w', '--whitelist-environment'], skip: 1, text: ['-c', '--command'], anywhere: true, user: ['-u', '--user'] }, // the user is the first operand, unless -u names it; the last -c TEXT before -- is the command, wherever it stands
+  runuser: { val: ['-u', '--user', '-g', '--group', '-G', '--supp-group', '-s', '--shell', '-w', '--whitelist-environment'], skip: 1, text: ['-c', '--command', '--session-command'], anywhere: true, user: ['-u', '--user'] }, // the user is the first operand, unless -u names it; the last -c TEXT before -- is the command, wherever it stands
 };
+
+// su's options: the shell texts (-c, --command, --session-command; the last one counts) and the options with a value (su has no -u: the user is an operand).
+const SU_SHELL_TEXT = { val: ['-w', '--whitelist-environment', '-g', '--group', '-G', '--supp-group', '-s', '--shell'], text: ['-c', '--command', '--session-command'] };
 
 // The only command that may recreate /dev/null from a session: atomic (the node never disappears), and allowed only as the whole command
 // (only spaces, tabs and newlines around it are ignored: bash keeps a CR or a Unicode space as part of a word, trim() would drop them).
@@ -128,9 +131,9 @@ const devChangedIn = (value, follow = true, strict = false) => { const p = devPa
 const devLexicalIn = (value) => { const p = devPathOf(value, true, false); return p && !DEV_SCRATCH.test(p) && p !== '/dev/shm' ? p : null; }; // the text of an absolute path only: for the words of a command that are no operation target
 const devWritten = (value) => { const p = devPathOf(value); return p && !DEV_SINK.test(p) && !DEV_SCRATCH.test(p) ? p : null; }; // a path a redirect, tee or dd may not write
 
-// The /dev path a cryptsetup operand names, unless the action only reads it as a key (the sources of random bytes and stdin); null when none.
+// The /dev path a cryptsetup operand names, null when none. A key source (random bytes and stdin) is exempt only at the key position (keyAt: the operand after the device); the device itself is never exempt.
 const CRYPTSETUP_KEY_SOURCE = new Set(['/dev/urandom', '/dev/random', '/dev/stdin']);
-const cryptsetupTarget = (value) => { const p = devPathOf(value); return p === null ? devUnknownDir(value, true) : (CRYPTSETUP_KEY_SOURCE.has(p) || DEV_SCRATCH.test(p) ? null : p); };
+const cryptsetupTarget = (value, keyAt) => { const p = devPathOf(value); return p === null ? devUnknownDir(value, true) : ((keyAt && CRYPTSETUP_KEY_SOURCE.has(p)) || DEV_SCRATCH.test(p) ? null : p); };
 
 // The directory that env -C TARGET starts its command in: TARGET (relative to base, or to the directory in force), null when it cannot be told.
 function devWrapperDir(target, base) {
@@ -296,8 +299,8 @@ export function devUnwrap(values, keywords = new Set(), wrappers = DEV_WRAPPERS,
     const spec = Object.hasOwn(wrappers, name) ? wrappers[name] : null;
     if (!spec) return { name, args: values.slice(at + 1), xargs, replace, dir, delim };
     if (name === 'flock' || name === 'runuser') { // the -c texts of every word after the wrapper, read as the dev guard read them (splitArgs: the last value of each): checked besides the command unwrapped below
-      const { values: texts } = splitArgs(values.slice(at + 1), ['-c', '--command']);
-      for (const k of ['-c', '--command']) if (texts[k] !== undefined) also.push(texts[k]);
+      const { values: texts } = splitArgs(values.slice(at + 1), ['-c', '--command', '--session-command']);
+      for (const k of ['-c', '--command', '--session-command']) if (texts[k] !== undefined) also.push(texts[k]);
     }
     const timeKeyword = keyword && name === 'time' && keywords.has(at);
     if (!timeKeyword) keyword = false;
@@ -646,23 +649,24 @@ function devExtraCommand(name, args) {
     return hit(firstChanged(operands));
   }
   if (name === 'losetup') { // -a, -l, -j and a status of one device (losetup /dev/loop0) only read; detaching, and attaching a file to a device, change it
-    const { shorts, longs, operands } = parseGetopt(args, 'bjoO', ['--offset', '--sector-size', '--associated', '--output', '--sizelimit', '--loop-ref']);
+    const { shorts, longs, operands, values } = parseGetopt(args, 'bcdjoO', ['--offset', '--sector-size', '--associated', '--output', '--sizelimit', '--loop-ref', '--detach', '--set-capacity']);
+    const loopdevs = values.filter(([key]) => key === 'c' || key === 'd' || longIs(key, '--detach', 3) || longIs(key, '--set-capacity', 3)).map(([, value]) => value); // -d and -c take the loop device: attached, after = or as the next word
     const detaching = shorts.some((c) => c === 'c' || c === 'd' || c === 'D') || longs.some((l) => longIs(l, '--detach', 3) || longIs(l, '--detach-all', 3) || longIs(l, '--set-capacity', 3));
     const attaching = operands.length >= 2 || (operands.length >= 1 && (shorts.includes('f') || longs.some((l) => longIs(l, '--find', 3))));
-    return detaching || attaching ? hit(firstChanged(operands)) : null;
+    return detaching || attaching ? hit(firstChanged([...loopdevs, ...operands])) : null;
   }
   if (name === 'cryptsetup') { // the first operand is the action: the actions that only read pass, but the header backup file they write is checked; any other action changes the devices it is given
-    const { shorts, longs, operands, values } = parseGetopt(args, 'cshdiStMoblTp', ['--cipher', '--key-size', '--hash', '--iter-time', '--key-slot', '--key-file', '--type', '--timeout', '--header-backup-file', '--header', '--offset', '--size', '--keyfile-size', '--tries', '--keyfile-offset', '--token-id', '--volume-key-file', '--skip', '--pbkdf', '--align-payload']);
+    const { shorts, longs, operands, values } = parseGetopt(args, 'cshdiStMoblTpI', ['--cipher', '--key-size', '--hash', '--iter-time', '--key-slot', '--key-file', '--type', '--timeout', '--header-backup-file', '--header', '--offset', '--size', '--keyfile-size', '--tries', '--keyfile-offset', '--token-id', '--volume-key-file', '--skip', '--pbkdf', '--align-payload', '--integrity']);
     if (shorts.some((c) => c === 'V') || longs.some((l) => longIs(l, '--help', 3) || longIs(l, '--version', 3))) return null; // -h is the hash here, a value letter
     const read = CRYPTSETUP_READ.has(operands[0]) || (operands[0] === 'luksUUID' && !longs.some((l) => longIs(l, '--uuid', 3)));
-    // every operand after the action is a target, a key file too (luksFormat disk.img /dev/sdb1 would hand the device over as the key), except the key sources above.
+    // every operand after the action is a target, a key file too (luksFormat disk.img /dev/sdb1 would hand the device over as the key); a key source is no target only as the key file (the operand after the device), never as the device.
     // The action is no path: a relative word there is not read (a cd the guard cannot follow would refuse the action name), an absolute one is. The mapping name
     // of close and open is no path either (close: the name; open: the device, then the name), so it is no target.
     const nameAt = operands[0] === 'close' || operands[0] === 'luksClose' ? 1 : (operands[0] === 'open' || operands[0] === 'luksOpen' ? 2 : -1);
-    const targets = read ? [] : operands.filter((o, i) => (i > 0 || o.startsWith('/')) && i !== nameAt);
+    const targets = read ? [] : operands.flatMap((o, i) => (i > 0 || o.startsWith('/')) && i !== nameAt ? [[o, i === 2]] : []); // [operand, key position]
     const headers = values.filter(([key]) => key === '--header').map(([, value]) => value); // a detached header the action writes
     const backups = values.filter(([key]) => key === '--header-backup-file').map(([, value]) => value);
-    for (const o of targets) { const d = cryptsetupTarget(o); if (d) return hit(d); }
+    for (const [o, keyAt] of targets) { const d = cryptsetupTarget(o, keyAt); if (d) return hit(d); }
     return hit(firstChanged([...(read ? [] : headers), ...backups]));
   }
   if (name === 'unzip') {
@@ -785,9 +789,9 @@ function devCommand(name, args, fed, depth) {
     return devMentions(t.tokens) ? { what: `${name} (nested too deep to inspect)`, path: '/dev' } : null;
   }
   if (name === 'eval') { const text = (args[0] === '--' ? args.slice(1) : args).join(' '); return text ? shellOf(text, depth) : null; } // -- ends the options of the builtin
-  if (name === 'su') {
-    const { values } = splitArgs(args, ['-c', '--command']);
-    return values['-c'] !== undefined || values['--command'] !== undefined ? shellOf(values['-c'] ?? values['--command'], depth) : null;
+  if (name === 'su') { // the last shell text counts, as getopt keeps it: -c, --command, --session-command, in a cluster (-lc TEXT) or after =
+    const text = lastShellText(args, 0, SU_SHELL_TEXT);
+    return text !== undefined ? shellOf(text, depth) : null;
   }
   if (name === 'ssh') { // the remote command runs on another machine, which has its own /dev and no guard of ours
     const withValue = ['-p', '-i', '-l', '-o', '-F', '-J', '-L', '-R', '-D', '-b', '-c', '-e', '-m', '-O', '-Q', '-S', '-W', '-w', '-B', '-E', '-I'];
