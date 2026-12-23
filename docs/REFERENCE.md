@@ -468,8 +468,9 @@ Default `off`. With `observe`, a prompt sent to a session that another live Clau
 
 - The owner is the host process: `OMC_SESSION_OWNER_PID` when set, otherwise the parent process of the hook. Its record is `session-owners/<session_id>.json` under the global OMC state root, so every project and worktree sees the same owner.
 - `enforce` blocks the prompt and names the command `claude --resume <id> --fork-session`. `observe` lets the prompt through and adds the same text as a system message.
-- A live owner is recognised by PID and start identity. A dead owner, or a PID now used by another process, is taken over without a notice. If the identity probe gives no answer within 500 ms, the prompt goes on with a warning.
+- A live owner is recognised by PID and start identity. A dead owner, or a PID now used by another process, is taken over without a notice. If the identity probe gives no answer within 500 ms (3 s on Windows, where PowerShell starts slowly), the prompt goes on with a warning.
 - SessionStart claims the session and SessionEnd releases it. Neither warns or blocks.
+- The check runs only in the plugin install. The standalone install copies its own hook scripts, which do not contain it, so `OMC_SESSION_OWNERSHIP` does nothing there.
 - `OMC_SKIP_HOOKS=keyword-detector` and `DISABLE_OMC=1` also turn off this check, because the prompt check runs in the keyword detector. Team workers (`OMC_TEAM_WORKER`) never check.
 
 #### Extra disallowed tools (`OMC_AGENT_EXTRA_DISALLOWED_TOOLS`)

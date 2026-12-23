@@ -42,14 +42,15 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = dirname(__filename);
 
 const SAFE_CONTINUE = { continue: true, suppressOutput: true };
+// checkAutoresearch returns this for a terminal mission only under OMC_STOP_GATE_INACTIVE_FALLTHROUGH=1: the lower-priority
+// checks (team, OMC Teams) run first, and the release is the fallback. A distinct object, so it is never mistaken for SAFE_CONTINUE.
+const AUTORESEARCH_INACTIVE = { continue: true, suppressOutput: true };
+
 // One turn ends once: the coordinator's turn_completed row is written by the first exit that ends the turn.
 let turnRecorded = false;
 // The Stop input of this run, once it is read; recordTurnEnd() reads it. Declared here, before the skip path and the safety
 // timer can call writeSafeContinue().
 let stopInput = null;
-// checkAutoresearch returns this for a terminal mission only under OMC_STOP_GATE_INACTIVE_FALLTHROUGH=1: the lower-priority
-// checks (team, OMC Teams) run first, and the release is the fallback. A distinct object, so it is never mistaken for SAFE_CONTINUE.
-const AUTORESEARCH_INACTIVE = { continue: true, suppressOutput: true };
 // Below the 20 s hooks.json timeout minus the run.cjs cushion (1.5 s on Windows), so that the
 // Jev requests and the bridge delegation of one Stop event are not cut by this watchdog.
 const DEFAULT_SAFETY_TIMEOUT_MS = 18000;
@@ -154,14 +155,14 @@ function getSafetyTimeoutMs() {
 }
 
 function writeSafeContinue(onFlushed) {
-  // The safety exits (the watchdog, an exception in main) end the turn too, so they record it like an emitted release.
-  recordTurnEnd();
   if (onFlushed) safeContinueWaiters.push(onFlushed);
   if (safeContinueStarted) {
     if (safeContinueFlushed) flushSafeContinueWaiters();
     return;
   }
   safeContinueStarted = true;
+  // The safety exits (the watchdog, an exception in main) end the turn too, so they record it like an emitted release.
+  recordTurnEnd();
   const finish = () => {
     if (safeContinueFlushed) return;
     safeContinueFlushed = true;

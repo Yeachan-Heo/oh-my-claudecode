@@ -67,8 +67,12 @@ describe('session-coordinator setup', () => {
     const missing = join(root, 'missing', 'session-coordinator-mcp.cjs');
     const claude = await setup({ client: 'claude' }, missing);
     expect(claude.exitCode).toBe(1);
-    expect(claude.lines.join('\n')).toContain('bundle_missing');
+    expect(claude.lines.join('\n')).toContain('bundle_missing: bridge/session-coordinator-mcp.cjs is missing');
+    expect(claude.lines.join('\n')).toContain('npm run build');
     expect(claude.lines.some((line) => line.startsWith('claude mcp add'))).toBe(false);
+    const printed = await setup({ client: 'codex' }, missing);
+    expect(printed.exitCode).toBe(1);
+    expect(printed.lines.join('\n')).not.toContain('[mcp_servers.omc_coordinator]');
     const codex = await setup({ client: 'codex', write: true }, missing);
     expect(codex.exitCode).toBe(1);
     expect(readFileSync(join(codexHome, 'config.toml'), 'utf8')).toBe('[model]\nname = "x"\n');
