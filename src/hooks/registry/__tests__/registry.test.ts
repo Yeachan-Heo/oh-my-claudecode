@@ -206,17 +206,12 @@ describe('hook registry — selection and ordering', () => {
       'PermissionRequest',
       'Bash',
     );
-    // Order across matcher groups is not part of the contract (order is per group); assert membership.
-    expect(bashPermission.map((e) => e.entrypoint).sort()).toEqual([
+    expect(bashPermission.map((e) => e.entrypoint)).toEqual([
       'permission-handler.mjs',
-      'session-events.mjs',
     ]);
     expect(
-      selectApplicableEntries(registry, 'PermissionRequest', 'Edit').map((e) => e.entrypoint),
-    ).toEqual(['session-events.mjs']);
-    expect(
-      selectApplicableEntries(registry, 'Notification', 'idle_prompt').map((e) => e.entrypoint),
-    ).toEqual(['session-events.mjs']);
+      selectApplicableEntries(registry, 'PermissionRequest', 'Edit'),
+    ).toEqual([]);
   });
 
   it('treats a pipe-separated matcher as a list of tool names', () => {

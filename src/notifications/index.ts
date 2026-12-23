@@ -130,18 +130,18 @@ import { dispatchNotifications } from "./dispatcher.js";
 import { getCurrentTmuxSession } from "./tmux.js";
 import { getHookConfig, resolveEventTemplate } from "./hook-config.js";
 import { interpolateTemplate } from "./template-engine.js";
-import { redactTokens } from "./redact.js";
+import { redactReplyTokens } from "./redact.js";
 import { basename, join } from "path";
 import { getOmcRoot } from "../lib/worktree-paths.js";
-import {
-  presenceGateEnabled,
-  presenceProfileForState,
-  presenceProfilesConfigured,
-  presenceSkipEvents,
-  readPresence,
-  type PresenceReading,
-} from "../lib/presence.js";
 import { isOffRecordEgress } from "../../scripts/lib/off-record-gate.mjs";
+
+// Cuts text to at most length UTF-16 units. A cut between the two halves of a surrogate pair would leave a lone
+// surrogate, so the cut moves one unit back in that case.
+function cutReply(text: string, length: number): string {
+  if (text.length <= length) return text;
+  const last = text.charCodeAt(length - 1);
+  return last >= 0xd800 && last <= 0xdbff ? text.slice(0, length - 1) : text.slice(0, length);
+}
 
 /**
  * High-level notification function.
@@ -168,21 +168,13 @@ export async function notify(
   }
 
   try {
-    // An off-record session sends nothing (OMC_OFF_RECORD=1 and the session is switched off).
-    if (isOffRecordEgress({ sessionId: data.sessionId })) {
+    // An off-record session sends nothing (OMC_OFF_RECORD=1 and the session is switched off). A graph run names its run,
+    // not its session, so the Claude Code session this process runs in is checked as well.
+    if (isOffRecordEgress({ sessionId: data.sessionId }) || isOffRecordEgress({ sessionId: process.env.CLAUDE_CODE_SESSION_ID })) {
       return null;
     }
 
-    // Presence is read at most once per call, and only when a switch needs it.
-    let presenceReading: Promise<PresenceReading> | undefined;
-    const currentPresence = (): Promise<PresenceReading> => (presenceReading ??= readPresence());
-
-    let profileName = data.profileName;
-    if (!profileName && !process.env.OMC_NOTIFY_PROFILE && presenceProfilesConfigured()) {
-      profileName = presenceProfileForState((await currentPresence()).state);
-    }
-
-    const config = getNotificationConfig(profileName);
+    const config = getNotificationConfig(data.profileName);
     if (!config || !isEventEnabled(config, event)) {
       return null;
     }
@@ -205,17 +197,6 @@ export async function notify(
       return null;
     }
 
-    // Presence gate: while the user is at the terminal, skip the listed events.
-    if (presenceGateEnabled() && presenceSkipEvents().has(event)) {
-      const reading = await currentPresence();
-      if (reading.state === "active") {
-        console.warn(
-          `[notifications] skipped ${event}: user active (source ${reading.source}, idle ${reading.idleSeconds}s)`,
-        );
-        return null;
-      }
-    }
-
     // Get tmux pane ID
     const { getCurrentTmuxPaneId } = await import("./tmux.js");
 
@@ -225,7 +206,7 @@ export async function notify(
     // rules must always apply to text that leaves the machine.
     const lastAssistantMessage =
       process.env.OMC_NOTIFY_LAST_REPLY === "1" && shouldIncludeTmuxTail(verbosity) && data.lastAssistantMessage
-        ? redactTokens(data.lastAssistantMessage.trim(), { tokenShapedAuthorization: true }).slice(0, 1500) || undefined
+        ? cutReply(redactReplyTokens(data.lastAssistantMessage.trim()), 1500) || undefined
         : undefined;
 
     // Build the full payload

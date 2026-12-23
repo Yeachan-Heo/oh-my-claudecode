@@ -109,6 +109,20 @@
             ]
           }
         ]
+      },
+      {
+        "matcher": "^mcp__(?:(?!__).)*[Cc][Uu][Aa]",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node",
+            "timeout": 5,
+            "args": [
+              "${CLAUDE_PLUGIN_ROOT}/scripts/run.cjs",
+              "${CLAUDE_PLUGIN_ROOT}/scripts/computer-guard.mjs"
+            ]
+          }
+        ]
       }
     ],
     "PermissionRequest": [
@@ -122,40 +136,6 @@
             "args": [
               "${CLAUDE_PLUGIN_ROOT}/scripts/run.cjs",
               "${CLAUDE_PLUGIN_ROOT}/scripts/permission-handler.mjs"
-            ]
-          }
-        ]
-      },
-      {
-        "matcher": "*",
-        "hooks": [
-          {
-            "type": "command",
-            "command": "node",
-            "timeout": 5,
-            "async": true,
-            "args": [
-              "${CLAUDE_PLUGIN_ROOT}/scripts/run.cjs",
-              "${CLAUDE_PLUGIN_ROOT}/scripts/session-events.mjs",
-              "deck"
-            ]
-          }
-        ]
-      }
-    ],
-    "Notification": [
-      {
-        "matcher": "idle_prompt",
-        "hooks": [
-          {
-            "type": "command",
-            "command": "node",
-            "timeout": 5,
-            "async": true,
-            "args": [
-              "${CLAUDE_PLUGIN_ROOT}/scripts/run.cjs",
-              "${CLAUDE_PLUGIN_ROOT}/scripts/session-events.mjs",
-              "deck"
             ]
           }
         ]

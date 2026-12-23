@@ -1,7 +1,10 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
+import { collectAttention } from '../../features/attention/index.js';
+import { resolveSessionStatePaths } from '../../lib/worktree-paths.js';
 import { limitOutputLines } from '../../hud/render.js';
 import { render } from '../../hud/render.js';
 import { DEFAULT_ELEMENT_ORDER, DEFAULT_HUD_CONFIG, PRESET_CONFIGS, type HudRenderContext, type HudConfig } from '../../hud/types.js';
@@ -634,7 +637,7 @@ describe('layout element ordering', () => {
 
     const inSession = stripAnsi(await render({
       ...createMockContext(),
-      accountPool: { accountId: 'b', mode: 'soft', benched: null, lastChange: null, gatewayDown: true },
+      accountPool: { accountId: 'b', mode: 'soft', benched: null, lastChange: null, notice: null, gatewayDown: true },
     }, createLayoutConfig()));
     expect(inSession).toContain('pool: b · pinned (soft) · account gateway down');
   });
@@ -987,6 +990,120 @@ describe('HUD model display', () => {
 
     expect(output).toBe('\u001b[1m[OMC#4.14.0]\u001b[0m');
     expect(output).not.toContain('Unknown');
+  });
+});
+
+describe('HUD attention queue', () => {
+  const NOW = '2026-12-18T10:00:00.000Z';
+
+  it('shows the queue while two sessions run missions and a third has a blocked one', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'hud-attention-'));
+    try {
+      const repo = join(root, 'repo');
+      const bin = join(root, 'bin');
+      mkdirSync(repo);
+      mkdirSync(bin);
+      execFileSync('git', ['init', '-q', repo]);
+
+      const rows = join(root, 'rows.json');
+      writeFileSync(
+        rows,
+        JSON.stringify([
+          { sessionId: 'A', kind: 'interactive', status: 'busy', cwd: repo },
+          { sessionId: 'B', kind: 'interactive', status: 'busy', cwd: repo },
+          { sessionId: 'C', kind: 'interactive', status: 'busy', cwd: repo },
+        ]),
+      );
+      writeFileSync(join(bin, 'claude'), `#!/bin/sh\ncat "${rows}"\n`, { mode: 0o755 });
+
+      const writeMission = (sessionId: string, status: 'running' | 'blocked'): void => {
+        const path = resolveSessionStatePaths('mission-state', sessionId, repo).sessionScoped;
+        mkdirSync(dirname(path), { recursive: true });
+        writeFileSync(
+          path,
+          JSON.stringify({
+            updatedAt: NOW,
+            missions: [
+              {
+                id: `session:${sessionId}:ultrawork:0`,
+                source: 'session',
+                name: `${sessionId} ${status}`,
+                objective: 'Build the thing',
+                createdAt: NOW,
+                updatedAt: NOW,
+                status,
+                workerCount: 1,
+                taskCounts: {
+                  total: 1,
+                  pending: 0,
+                  blocked: status === 'blocked' ? 1 : 0,
+                  inProgress: status === 'running' ? 1 : 0,
+                  completed: 0,
+                  failed: 0,
+                },
+                agents: [],
+                timeline: [],
+              },
+            ],
+          }),
+        );
+      };
+      writeMission('A', 'running');
+      writeMission('B', 'running');
+      writeMission('C', 'blocked');
+
+      const result = await collectAttention({
+        cwd: repo,
+        env: { ...process.env, PATH: `${bin}:${process.env.PATH ?? ''}` },
+      });
+      const config: HudConfig = {
+        ...DEFAULT_HUD_CONFIG,
+        elements: {
+          ...DEFAULT_HUD_CONFIG.elements,
+          omcLabel: false,
+          rateLimits: false,
+          model: false,
+          cwd: false,
+          gitRepo: false,
+          gitBranch: false,
+          attention: true,
+        },
+      };
+      const context: HudRenderContext = {
+        contextPercent: 30,
+        modelName: 'claude-sonnet-4-5',
+        ralph: null,
+        prd: null,
+        autopilot: null,
+        activeAgents: [],
+        todos: [],
+        backgroundTasks: [],
+        cwd: repo,
+        lastSkill: null,
+        rateLimitsResult: null,
+        customBuckets: null,
+        pendingPermission: null,
+        thinkingState: null,
+        sessionHealth: { durationMinutes: 10, messageCount: 5, health: 'healthy' },
+        omcVersion: '4.5.4',
+        updateAvailable: null,
+        toolCallCount: 0,
+        agentCallCount: 0,
+        skillCallCount: 0,
+        promptTime: null,
+        apiKeySource: null,
+        profileName: null,
+        sessionSummary: null,
+        attention: { generatedAt: new Date().toISOString(), cwd: repo, host: result.host, items: result.items },
+      };
+
+      const plain = stripAnsi(await render(context, config));
+
+      expect(result.host).toBe('ok');
+      expect(plain).toContain('ATTN 1: C worker-blocked');
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
   });
 });
 
