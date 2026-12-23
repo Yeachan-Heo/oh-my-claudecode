@@ -1277,9 +1277,13 @@ export function parseCodexMcpRegistryEntries(content: string): ParsedCodexMcpReg
     }
 
     if (line.startsWith('[[')) {
-      // An array of tables under a server is not modelled either.
-      const arrayName = /^\[\[mcp_servers\.([A-Za-z0-9_-]+)[.\]\s]/.exec(line)?.[1];
-      if (arrayName) unsupportedNames.add(arrayName);
+      // An array of tables under a server is not modelled either. The server name is bare or quoted: [[mcp_servers.x.tools]], [[mcp_servers."x".tools]].
+      const arrayMatch = /^\[\[mcp_servers\.(?:"([^"]+)"|([A-Za-z0-9_-]+))[.\]\s]/.exec(line);
+      const arrayName = arrayMatch?.[1] ?? arrayMatch?.[2];
+      if (arrayName && CODEX_MCP_SERVER_NAME_PATTERN.test(arrayName)) {
+        unsupportedNames.add(arrayName);
+        dropField(arrayName, stripTomlTrailingComment(line));
+      }
       flushCurrent();
       continue;
     }
@@ -1295,8 +1299,9 @@ export function parseCodexMcpRegistryEntries(content: string): ParsedCodexMcpReg
 
     const key = parseTomlKey(rawKey);
     if (!key) {
-      // A dotted key (env.EXTRA = "1") is not modelled: the server it sits in is never in sync.
+      // A dotted key (env.EXTRA = "1") is not modelled: the server it sits in is never in sync, and the key is reported.
       unsupportedNames.add(currentName);
+      dropField(currentName, currentSection === 'server' ? rawKey.trim() : `${currentSection}.${rawKey.trim()}`);
       continue;
     }
     let value = rawValueParts.join('=').trim();
@@ -1474,25 +1479,26 @@ export function readUnifiedMcpRegistry(): UnifiedMcpRegistry {
 }
 
 /**
- * readUnifiedMcpRegistry for a caller that writes the registry back: a registry file that exists but is not valid JSON
- * throws, so the file is never replaced by the servers of one import.
+ * readUnifiedMcpRegistry for a caller that reads the registry before a write: a registry file that exists but is not valid JSON
+ * throws. The error names the file and does not quote it, because the file can hold secrets.
  */
 export function readUnifiedMcpRegistryStrict(): UnifiedMcpRegistry {
+  return normalizeRegistry(readUnifiedMcpRegistryRawStrict());
+}
+
+/**
+ * The registry as the file holds it, every key kept, for a write that changes only the entries it adds. Without a registry file,
+ * the Claude MCP servers the first sync would bootstrap from.
+ */
+export function readUnifiedMcpRegistryRawStrict(): Record<string, unknown> {
   for (const registryPath of getUnifiedMcpRegistryPathCandidates()) {
-    if (existsSync(registryPath)) {
-      const parsed: unknown = JSON.parse(readFileSync(registryPath, 'utf-8'));
-      // Valid JSON that is not an object (`[]`, `null`) is as much a bad registry file as invalid JSON.
-      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-        throw new Error(`Expected a JSON object in ${registryPath}`);
-      }
-      return normalizeRegistry(parsed);
-    }
+    if (existsSync(registryPath)) return readRawRegistryFileStrict(registryPath);
   }
   return extractClaudeMcpRegistry(readJsonObject(getClaudeMcpConfigPath()));
 }
 
 /** Writes the unified registry file atomically; `syncUnifiedMcpRegistryTargets` applies it to the hosts. */
-export function writeUnifiedMcpRegistry(registry: UnifiedMcpRegistry): void {
+export function writeUnifiedMcpRegistry(registry: Record<string, unknown>): void {
   const registryPath = getUnifiedMcpRegistryPath();
   ensureParentDir(registryPath);
   atomicWriteJsonSync(registryPath, registry);
@@ -1544,6 +1550,44 @@ export function addUnifiedMcpRegistryEntry(
   if (!normalized) {
     throw new Error(`MCP entry ${name} needs a command or a url. Nothing was written.`);
   }
+  const registry = loadRegistryForWrite();
+  return writeRegistryAndSync({ ...registry, [name]: normalized });
+}
+
+/**
+ * Removes one entry from the unified MCP registry and syncs the Claude and Codex
+ * targets, so the server leaves both. The caller checks that the entry exists.
+ */
+export function removeUnifiedMcpRegistryEntry(name: string): UnifiedMcpRegistrySyncResult {
+  const registry = loadRegistryForWrite();
+  delete registry[name];
+  return writeRegistryAndSync(registry);
+}
+
+/**
+ * Whether the registry holds this name, read the way the add and remove functions read it and without writing: the
+ * registry file as written (a corrupt file throws), or the Claude config the registry would be bootstrapped from.
+ */
+export function hasUnifiedMcpRegistryEntry(name: string): boolean {
+  const existingPath = getUnifiedMcpRegistryPathCandidates().find((candidate) => existsSync(candidate));
+  const registry = existingPath
+    ? readRawRegistryFileStrict(existingPath)
+    : extractClaudeMcpRegistry(readJsonObject(getClaudeMcpConfigPath()));
+  return Object.hasOwn(registry, name);
+}
+
+/** Whether the Claude MCP config still holds a server with this name. A server that the registry does not manage stays there. */
+export function claudeMcpConfigHasServer(name: string): boolean {
+  const servers = readJsonObject(getClaudeMcpConfigPath()).mcpServers;
+  return servers !== null && typeof servers === 'object' && !Array.isArray(servers) && Object.hasOwn(servers, name);
+}
+
+/**
+ * The registry an add or remove starts from. An existing registry is written back as parsed, never normalized:
+ * normalizing would drop entries the sync cannot use and this write would then erase them. A file that is not a
+ * JSON object is an error, not an empty registry.
+ */
+function loadRegistryForWrite(): Record<string, unknown> {
   const claudeConfigPath = getClaudeMcpConfigPath();
   const existingPath = getUnifiedMcpRegistryPathCandidates().find((candidate) => existsSync(candidate));
   // The first add bootstraps the registry from the Claude config. Read as {}, a corrupt Claude config would bootstrap an
@@ -1553,16 +1597,15 @@ export function addUnifiedMcpRegistryEntry(
   }
   const currentClaudeConfig = readJsonObject(claudeConfigPath);
   const hasClaudeServers = Object.keys(extractClaudeMcpRegistry(currentClaudeConfig)).length > 0;
-  // An existing registry is written back as parsed, never normalized: normalizing would drop entries the sync
-  // cannot use and this write would then erase them. A file that is not a JSON object is an error, not an empty registry.
-  const registry = existingPath
+  return existingPath
     ? readRawRegistryFileStrict(existingPath)
     : loadOrBootstrapRegistry(hasClaudeServers ? currentClaudeConfig : {}).registry;
+}
 
+function writeRegistryAndSync(registry: Record<string, unknown>): UnifiedMcpRegistrySyncResult {
   const registryPath = getUnifiedMcpRegistryPath();
   ensureParentDir(registryPath);
-  writeMcpFileSync(registryPath, JSON.stringify({ ...registry, [name]: normalized }, null, 2), true);
-
+  writeMcpFileSync(registryPath, JSON.stringify(registry, null, 2), true);
   return syncUnifiedMcpRegistryTargets({}).result;
 }
 

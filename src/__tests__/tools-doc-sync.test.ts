@@ -63,6 +63,15 @@ describe('docs/TOOLS.md', () => {
     expect(withTaskList.filter((name) => !byDefault.includes(name))).toEqual(['task_list']);
   });
 
+  it('gives every row of the memory index table the same cells as its header', () => {
+    const start = doc.indexOf('### Memory index');
+    const end = doc.indexOf('## Task List', start);
+    expect(start).toBeGreaterThan(-1);
+    const rows = doc.slice(start, end).split('\n').filter((line) => line.startsWith('|'));
+    expect(rows.length).toBeGreaterThan(2);
+    for (const row of rows) expect(row.split('|'), row).toHaveLength(4);
+  });
+
   it('registers the meetings tool only with OMC_MEETINGS=1, as TOOLS.md says', async () => {
     const on = await loadRegistry('1', 'meetings', undefined, '1');
     expect(on.allTools.map((t) => t.name)).toContain('meetings');

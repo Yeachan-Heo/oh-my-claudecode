@@ -56,8 +56,10 @@ const SUMMARY_ROLE = 'You merge the extracts of earlier sessions of one software
 const SKILL_HEADING = /^## ([a-z0-9][a-z0-9-]{1,60})\s*$/;
 const SKILL_NAME = /^[a-z0-9][a-z0-9-]{1,60}$/;
 
+// The text masked, then cut to max characters with "..." after the cut. The mask runs before the cut: a secret that the cut would
+// split is already replaced whole, so no prefix of it that the patterns cannot match reaches the prompt.
 const clip = (text, max) => {
-  const value = String(text ?? '');
+  const value = mask(String(text ?? ''));
   return value.length > max ? `${value.slice(0, max)}...` : value;
 };
 
@@ -72,8 +74,9 @@ export function condense(entries) {
     else if (entry.kind === 'tool_result') lines.push(`${tag}RESULT: ${clip(entry.text, 300)}`);
     else if (entry.kind === 'compaction') lines.push('[context compacted]');
   }
-  const text = lines.join('\n');
-  return mask(text.length > CONDENSED_CHARS ? text.slice(text.length - CONDENSED_CHARS) : text);
+  // Masked again as a whole: a pattern can span two entries (a line break inside its separator), and the mask runs before the cut.
+  const text = mask(lines.join('\n'));
+  return text.length > CONDENSED_CHARS ? text.slice(text.length - CONDENSED_CHARS) : text;
 }
 
 const extractPrompt = (condensed) => `${EXTRACTION_LINE}\nWrite the extract of the transcript below.\n\n<transcript>\n${condensed}\n</transcript>\n`;
@@ -109,7 +112,8 @@ function idleSessions(dir, now, excludeSession) {
   if (!existsSync(dir)) return [];
   const sessions = [];
   for (const name of readdirSync(dir)) {
-    if (!name.endsWith('.jsonl')) continue;
+    // A top-level agent-*.jsonl is a subagent transcript, not a session: it is read with its session (sessionEntries).
+    if (!name.endsWith('.jsonl') || name.startsWith('agent-')) continue;
     const sid = name.slice(0, -'.jsonl'.length);
     if (!SESSION_ID_PATTERN.test(sid) || sid === excludeSession) continue;
     const file = join(dir, name);
@@ -129,6 +133,8 @@ async function sessionEntries(dir, session) {
   if (existsSync(subagents)) {
     for (const name of readdirSync(subagents).sort()) {
       if (!/^agent-.*\.jsonl$/.test(name)) continue;
+      // A subagent transcript over the size limit is left out, as a session over it is skipped (see the rebuild).
+      if (statSync(join(subagents, name)).size > MAX_TRANSCRIPT_BYTES) continue;
       const part = await readTranscript(join(subagents, name), { agent: name.slice(0, -'.jsonl'.length) });
       entries.push(...part.entries);
     }
@@ -174,7 +180,8 @@ export function parseSummaryAnswer(text) {
 
 // A skill draft: a frontmatter with the name and a description (the first line of the body), then the body. Masked.
 export function skillDraft({ name, body }) {
-  const description = firstLine(body).replace(/\s+/g, ' ').slice(0, 200);
+  // Masked before the cut, as clip does: a secret that spans the 200th character is replaced whole.
+  const description = mask(firstLine(body).replace(/\s+/g, ' ')).slice(0, 200);
   // The learner injects a skill only by its triggers, and its parser rejects a skill without any: the name and its words of
   // four characters or more.
   const triggers = [...new Set([name, ...name.split('-').filter((word) => word.length >= 4)])];
@@ -258,7 +265,8 @@ async function rebuildStore({ dir, memoryRoot, env, now, limit, excludeSession, 
       report.skipped += 1;
       continue;
     }
-    renewLease(dir, owner);
+    // A lease lost to another process stops the run: nothing more is read or written for this store.
+    if (!renewLease(dir, owner)) break;
     const call = await runClaudeChild({ env, role: EXTRACT_ROLE, model: MODEL, prompt: extractPrompt(condense(entries)), maxTurns: 1 });
     const answer = answerOf(call);
     if (!answer && callFailed(call)) {
@@ -288,7 +296,7 @@ async function rebuildStore({ dir, memoryRoot, env, now, limit, excludeSession, 
     writeJobs(dir, jobs);
   }
   if (report.extracted > 0 || (!report.unavailable && summaryIsStale(dir))) {
-    renewLease(dir, owner);
+    if (!renewLease(dir, owner)) return report;
     await summarize(env, dir, report);
   }
   return report;
