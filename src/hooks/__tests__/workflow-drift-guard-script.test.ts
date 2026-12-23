@@ -849,11 +849,11 @@ describe('workflow-drift-guard Stop hook', () => {
   });
 
   it('does not load the plan turn guard module unless OMC_PLAN_TURN_GUARD=1, and fails open when it cannot load', () => {
-    // A standalone hooks/lib copy whose plan-turn-guard.mjs throws at load, as the state-lock bridge does on a version mismatch.
+    // A hooks directory whose plan-turn-guard.mjs throws at load, as the state-lock bridge does on a version mismatch.
     const hooksDir = mkdtempSync(join(tmpdir(), 'omc-workflow-drift-broken-lib-'));
     mkdirSync(join(hooksDir, 'lib'), { recursive: true });
-    writeFileSync(join(hooksDir, 'workflow-drift-guard.mjs'), readFileSync(TEMPLATE));
-    for (const name of ['stdin.mjs', 'windows-search.mjs', 'completion-claim.mjs']) {
+    writeFileSync(join(hooksDir, 'workflow-drift-guard.mjs'), readFileSync(SCRIPT));
+    for (const name of ['stdin.mjs', 'windows-search.mjs', 'completion-claim.mjs', 'stop-primary.mjs']) {
       writeFileSync(join(hooksDir, 'lib', name), readFileSync(join(ROOT, 'scripts', 'lib', name)));
     }
     writeFileSync(join(hooksDir, 'lib', 'plan-turn-guard.mjs'), "throw new Error('bridge identity mismatch');\n");
