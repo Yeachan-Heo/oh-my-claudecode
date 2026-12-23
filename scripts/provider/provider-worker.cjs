@@ -35,7 +35,7 @@ const { randomUUID } = require('node:crypto');
 const { homedir } = require('node:os');
 const SIGNAL_NUMBERS = require('node:os').constants.signals;
 const { dirname, join, resolve } = require('node:path');
-const { ProfileError, accountsOf, loadProfile, stateDirOf, statePath, subscriptionNeedsGateway } = require('./lib/profile.cjs');
+const { ProfileError, accountsOf, loadProfile, stateDirOf, statePath, subscriptionNeedsGateway, translatesModels } = require('./lib/profile.cjs');
 const { advisorControls, claudeConfigDirEnvOf, configDirOf, executorEnv, isAccountPoolGateway, isForeignProvider, stripProviderEnv, withoutGatewayEnv, withoutVariables } = require('./lib/env.cjs');
 const { isInlineJson, subscriptionSettingsRefusal } = require('./lib/subscription-settings.cjs');
 const accountsLib = require('./lib/accounts.cjs');
@@ -276,9 +276,30 @@ if (!direct && !env.OMC_TEAM_WORKER) {
   let endpoint; let token;
   if (onProvider) {
     try { endpoint = resolveEndpoint(profile, env); } catch (e) { if (e instanceof ProfileError) fail(e.exit, `${e.message}; worker start aborted`); throw e; }
-    // With the account pool on, a subscription account is never written into a settings copy: without its gateway the start ends before any key is read.
-    if (!endpoint.viaProxy && subscriptionNeedsGateway(profile)) {
-      const reason = 'the profile has a subscription account (oauth-token): it starts only through the account gateway; worker start aborted';
+    // A subscription account is never written into a settings copy, and a translated model is answered only through the gateway:
+    // without a running gateway the start ends before any key is read.
+    const gateway = subscriptionNeedsGateway(profile);
+    // The account pool's fallback profile takes over the worker when the main one runs out (provider-proxy.mjs toFallback). Only the main
+    // profile decides whether the start needs the gateway. A broken fallback is reported on stderr with its role and the fix that clears it. Without a
+    // running gateway the worker starts without it; with one, the gateway may still use the copy it read at its start, and the warning says so. A translated fallback is reported the same way.
+    let fallback = null;
+    if (profile.accountPool?.fallbackProfile) {
+      const fallbackName = profile.accountPool.fallbackProfile;
+      try { fallback = loadProfile(env, { name: fallbackName, file: profile.file }).profile; } catch (e) {
+        if (!(e instanceof ProfileError)) throw e;
+        const text = `fallback profile "${fallbackName}" (fallback of "${profile.name}") is unusable: ${e.message}`;
+        const fix = `fix profile "${fallbackName}" or remove accountPool.fallbackProfile`;
+        const note = endpoint.viaProxy
+          ? `the worker goes on, but the running gateway may still use the copy of "${fallbackName}" it read at its start; ${fix}, then stop and start the gateway`
+          : `the worker starts without it; ${fix}`;
+        console.error(`provider-worker: ${mask(`${text}; ${note}.`)}`);
+      }
+    }
+    if (fallback && !endpoint.viaProxy && translatesModels(fallback)) console.error(`provider-worker: fallback profile "${fallback.name}" (fallback of "${profile.name}") translates its models (wireApi): it is used only through the account gateway, which is not running; the worker starts without it`);
+    if (!endpoint.viaProxy && (gateway || translatesModels(profile))) {
+      const reason = gateway
+        ? 'the profile has a subscription account (oauth-token): it starts only through the account gateway; worker start aborted'
+        : 'the profile translates its models (wireApi): it starts only through the account gateway, which is not running; worker start aborted';
       record({ ...baseRow, session_id: null, result: RESULT.ABORTED_BAD_CONFIG, reason });
       fail(3, reason);
     }
@@ -764,6 +785,8 @@ if (!direct && !env.OMC_TEAM_WORKER) {
     if (!next.ok) {
       record({ ...baseRow, session_id: row.session_id, result: next.result, reason: next.message, error, account });
       console.error(`provider-worker: ${error} on account ${account}; the session is not resumed: ${next.message}`);
+      // The child goes on under its account: a later limit row of it is decided again.
+      pendingFailure = null;
       return;
     }
     pendingFailure = { row, resume: true, next: next.lease };

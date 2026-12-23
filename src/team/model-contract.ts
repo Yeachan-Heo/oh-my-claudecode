@@ -577,12 +577,6 @@ const CLAUDE_WORKER_ENV_ALLOWLIST = [
   'CLAUDE_CODE_EFFORT_LEVEL',
 ] as const;
 
-// The env a worker is started with, its PR flow taken from the team's stored decision (pr_flow_base_branch), not from the caller's
-// process environment: a team started with the flow stays on for every worker, and one started without it stays off.
-export function withPrFlowEnv(env: NodeJS.ProcessEnv, prFlowBaseBranch: string | undefined): NodeJS.ProcessEnv {
-  return { ...env, OMC_TEAM_PR_FLOW: prFlowBaseBranch === undefined ? undefined : '1' };
-}
-
 // The account session of the lead (the keys that provider-accounts-launch adds to its settings file; ANTHROPIC_BASE_URL is in the shared list):
 // a Claude worker of the account pool joins the same gateway session. Only when the lead is that session (the pool marker): otherwise these
 // variables are the lead's own (a corporate proxy header, a state directory of its own) and stay with it. The client token is a gateway token,
@@ -595,6 +589,12 @@ const ACCOUNT_SESSION_ENV_ALLOWLIST = [
   'OMC_ACCOUNTS_PROFILE',
   'OMC_ACCOUNTS_GUARD',
 ] as const;
+
+// The env a worker is started with, its PR flow taken from the team's stored decision (pr_flow_base_branch), not from the caller's
+// process environment: a team started with the flow stays on for every worker, and one started without it stays off.
+export function withPrFlowEnv(env: NodeJS.ProcessEnv, prFlowBaseBranch: string | undefined): NodeJS.ProcessEnv {
+  return { ...env, OMC_TEAM_PR_FLOW: prFlowBaseBranch === undefined ? undefined : '1' };
+}
 
 export function getWorkerEnv(
   teamName: string,
@@ -625,13 +625,19 @@ export function getWorkerEnv(
   }
 
   if (agentType === 'claude') {
-    const keys = env.OMC_ACCOUNT_POOL === 'anthropic'
-      ? [...CLAUDE_WORKER_ENV_ALLOWLIST, ...ACCOUNT_SESSION_ENV_ALLOWLIST]
-      : CLAUDE_WORKER_ENV_ALLOWLIST;
-    for (const key of keys) {
+    for (const key of CLAUDE_WORKER_ENV_ALLOWLIST) {
       const value = env[key];
       if (typeof value === 'string' && value.length > 0) {
         workerEnv[key] = value;
+      }
+    }
+    // The account session list is iterated on its own, as a literal list: the env inventory scanner reads literal lists only.
+    if (env.OMC_ACCOUNT_POOL === 'anthropic') {
+      for (const key of ACCOUNT_SESSION_ENV_ALLOWLIST) {
+        const value = env[key];
+        if (typeof value === 'string' && value.length > 0) {
+          workerEnv[key] = value;
+        }
       }
     }
     // A lead started by the provider launcher has its config directory in OMC_CLAUDE_CONFIG_DIR: CLAUDE_CONFIG_DIR is scrubbed from its
