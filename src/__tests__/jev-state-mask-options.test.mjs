@@ -274,6 +274,23 @@ describe('maskJevState: the decisions of the table, one by one', () => {
     ['ls -a x', 'ls -a x'],
     ['pip install -U pkg:1', 'pip install -U pkg:1'],
     ['mysql -u root | tee x; ssh -p 22 host', 'mysql -u root | tee x; ssh -p 22 host'],
+    // a password on the line after a backslash (LF or CRLF) is masked, for login and for mysql
+    [`docker login -p \\\n${SECRET}`, `docker login -p \\\n***`],
+    [`docker login -p \\\r\n${SECRET}`, `docker login -p \\\r\n***`],
+    [`mysql -u a -p \\\n${SECRET}`, `mysql -u a -p \\\n***`],
+    [`mysql -u a -p \\\r\n${SECRET}`, `mysql -u a -p \\\r\n***`],
+    // a line continuation (CRLF) between the login tool and its subcommand keeps them adjacent words
+    [`docker \\\r\n  login -p ${SECRET}`, `docker \\\r\n  login -p ***`],
+    // an option with a value keeps the subcommand whatever the value looks like: a tool name, a substitution
+    [`helm --kube-context prod-oc registry login -p ${SECRET}`, 'helm --kube-context prod-oc registry login -p ***'],
+    [`helm --kube-context docker-desktop registry login -p ${SECRET}`, 'helm --kube-context docker-desktop registry login -p ***'],
+    [`docker --context my-helm login -p ${SECRET}`, 'docker --context my-helm login -p ***'],
+    [`docker --context "$(cat ctx)" login -p ${SECRET}`, 'docker --context "$(cat ctx)" login -p ***'],
+    [`docker --context $(cat ctx) login -p ${SECRET}`, 'docker --context $(cat ctx) login -p ***'],
+    // an option without a value before the subcommand of helm, before or after `registry`
+    [`helm --debug registry login -p ${SECRET}`, 'helm --debug registry login -p ***'],
+    [`helm registry --debug login -p ${SECRET}`, 'helm registry --debug login -p ***'],
+    [`helm --insecure-skip-tls-verify registry login -p ${SECRET}`, 'helm --insecure-skip-tls-verify registry login -p ***'],
     // a password that holds a separator in quotes
     [`mysql -p'a;b ${SECRET}' -e x`, 'mysql -p*** -e x'],
     // wget and the others

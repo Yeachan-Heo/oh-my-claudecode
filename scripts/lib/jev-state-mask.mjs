@@ -279,49 +279,55 @@ const LOGIN_TOOL_WORD = new RegExp(`(?:^|[^A-Za-z0-9_])(?:${LOGIN_TOOLS.join('|'
 const HELM_WORD = /(?:^|[^A-Za-z0-9_])helm(?:\.exe)?$/i;
 const LOGIN_WORD = /^login$/i;
 const REGISTRY_WORD = /^registry$/i;
-// The login subcommand, read one word at a time, in text and in an array alike. After its tool come the global options of the tool: an
-// option without `=` takes the next word as its value, so `docker --context x login` and `docker --context=x login` both read `login` as
-// the subcommand. A word that is neither an option nor the value of one ends the reading: `docker --context x run --name login -p 80:80`
-// is no login. Helm takes `registry` before `login`. Fail closed: an option that takes no value also takes the next word as one, so
-// `docker --debug run login -p 80:80` is masked too; the options of the tools are not listed, so the two cannot be told apart.
+// The word of a command substitution (`$(...)`, a backtick, `<(...)`) in text: its text is unknown, so no reading names it (see createLoginReader).
+const SUBSTITUTION = '\u0000';
+// The login subcommand, read one word at a time, in text and in an array alike, after its tool. Options may stand between them
+// (`docker --context x login`, `helm --debug registry login`, `helm registry --debug login`), and an option without `=` may take the
+// next word as its value. A word cannot show which, so every reading keeps both (see feed). A word that is neither an option, nor the
+// value of one, nor `registry` after helm ends the reading: `docker --context x run --name login -p 80:80` is no login. A value that
+// looks like a tool (`helm --kube-context prod-oc registry login`) is only a value, and a reading that starts at it runs beside the others.
+// Fail closed: an option that takes no value also takes the next word as one, so `docker --debug run login -p 80:80` is masked too; the
+// options of the tools are not listed, so the two cannot be told apart.
 // `start` is { direct, helm } for a word that starts a login tool: direct when `login` may follow it, helm when `registry` may. A word
-// with no base name is both (secretArguments). feed returns the position of the tool whose login the word is, or null; the caller
-// calls reset when two words are not adjacent in their command.
+// with no base name is both (secretArguments). `value` is SUBSTITUTION for a command substitution: a word of unknown text, which may be
+// the value of an option and is absent otherwise. feed returns the positions of the tools whose login the word is (an array, possibly
+// empty). The caller calls reset when two words are not adjacent in their command.
+// A reading is a state: its flags (direct, helm, after registry, waiting for a value). Readings in one state read every later word alike,
+// so only the earliest tool of each state is kept: programSeenAt needs only the earliest tool named in a command before an offset. The
+// states are therefore at most 16, however many tools the words name.
 function createLoginReader() {
-  let state = null;
+  let states = [];
   return {
     reset() {
-      state = null;
+      states = [];
     },
     feed(value, mark, start) {
-      if (start !== null) {
-        state = { mark, direct: start.direct, helm: start.helm, takesValue: false, afterRegistry: false };
-        return null;
+      const substitution = value === SUBSTITUTION;
+      const found = [];
+      const next = new Map();
+      const keep = (s) => {
+        const key = `${Number(s.direct)}${Number(s.helm)}${Number(s.afterRegistry)}${Number(s.pending)}`;
+        const old = next.get(key);
+        if (old === undefined || s.mark < old.mark) next.set(key, s);
+      };
+      for (const s of states) {
+        if (s.pending) {
+          keep({ ...s, pending: false });
+          if (substitution) keep(s);
+        } else if (substitution) {
+          keep(s);
+        } else if ((s.direct || s.afterRegistry) && LOGIN_WORD.test(value)) {
+          found.push(s.mark);
+        } else if (value.startsWith('-')) {
+          keep(s);
+          if (!value.includes('=')) keep({ ...s, pending: true });
+        } else if (s.helm && !s.afterRegistry && REGISTRY_WORD.test(value)) {
+          keep({ ...s, afterRegistry: true });
+        }
       }
-      if (state === null) return null;
-      const s = state;
-      if (LOGIN_WORD.test(value) && (s.direct || s.afterRegistry)) {
-        state = null;
-        return s.mark;
-      }
-      if (s.afterRegistry) {
-        state = null;
-        return null;
-      }
-      if (value.startsWith('-')) {
-        s.takesValue = !value.includes('=');
-        return null;
-      }
-      if (s.takesValue) {
-        s.takesValue = false;
-        return null;
-      }
-      if (s.helm && REGISTRY_WORD.test(value)) {
-        s.afterRegistry = true;
-        return null;
-      }
-      state = null;
-      return null;
+      if (start !== null) keep({ mark, direct: start.direct, helm: start.helm, afterRegistry: false, pending: false });
+      states = [...next.values()];
+      return found;
     },
   };
 }
@@ -386,6 +392,19 @@ function maskCredential(kind, value, closeAt = (i) => lexShell(value).closeAt(i)
     return value.slice(0, colon + 1) + MASKED_VALUE + quote + (/^[,\])}]*$/.test(after) ? after : '');
   }
   return colon === value.length - 1 ? value : value.slice(0, colon + 1) + MASKED_VALUE;
+}
+
+/**
+ * The first index at or after `i` that is no blank and no line continuation: the shell removes a backslash that ends a line (LF or CRLF),
+ * so the value of an option may start on the next line.
+ */
+function skipJoins(text, i, comma) {
+  for (;;) {
+    i = skipBlanks(text, i, comma);
+    if (text[i] !== '\\') return i;
+    if (text[i + 1] === '\n' || text[i + 1] === '\r') i += text[i + 1] === '\r' && text[i + 2] === '\n' ? 3 : 2;
+    else return i;
+  }
 }
 
 /** The first index at or after `i` that is no space or tab (and no comma, between the elements of a list written out as text). */
@@ -1605,7 +1624,8 @@ function lexShell(text) {
     if (state.timePrefix && !/\s/.test(c) && !caseContinuation) state.timePrefix = false;
     if (c === '\\') {
       if (text[i + 1] !== '\n' && text[i + 1] !== '\r') consumeWord(state);
-      i += 2;
+      // a line continuation of CRLF is three characters: its LF is no command end
+      i += text[i + 1] === '\r' && text[i + 2] === '\n' ? 3 : 2;
       continue;
     }
     if (/\s/.test(c)) {
@@ -2947,28 +2967,29 @@ function lexShell(text) {
         continue;
       }
       if (c === '#' && atWordStart && !inComment) inComment = true;
+      // A substitution at a word start is one word of unknown text (SUBSTITUTION), which may be the value of an option (createLoginReader).
       if (flat) {
         if (c === '$' && i + 1 < end && text[i + 1] === '(') {
-          if (close[i + 1] !== 0) {
-            i = afterRegion(i + 1, end);
-            atWordStart = false;
-            continue;
+          const from = i;
+          if (close[i + 1] !== 0) i = afterRegion(i + 1, end);
+          else {
+            const closeParen = flatCloseParen(i + 1, end, false, serializedNewlines);
+            onSub?.(i + 1, i + 2, closeParen, closeParen);
+            i = Math.min(closeParen + 1, end);
           }
-          const closeParen = flatCloseParen(i + 1, end, false, serializedNewlines);
-          onSub?.(i + 1, i + 2, closeParen, closeParen);
-          i = Math.min(closeParen + 1, end);
+          onWord(from, i, SUBSTITUTION);
           atWordStart = false;
           continue;
         }
         if (c === '`') {
-          if (close[i] !== 0) {
-            i = afterRegion(i, end);
-            atWordStart = false;
-            continue;
+          const from = i;
+          if (close[i] !== 0) i = afterRegion(i, end);
+          else {
+            const closeTick = flatCloseBacktick(i, end, false);
+            onSub?.(i, i + 1, closeTick, closeTick);
+            i = Math.min(closeTick + 1, end);
           }
-          const closeTick = flatCloseBacktick(i, end, false);
-          onSub?.(i, i + 1, closeTick, closeTick);
-          i = Math.min(closeTick + 1, end);
+          onWord(from, i, SUBSTITUTION);
           atWordStart = false;
           continue;
         }
@@ -2977,18 +2998,29 @@ function lexShell(text) {
           if (p < end && text[p] === '(') {
             const closeParen = flatCloseParen(p, end, false, serializedNewlines);
             onSub?.(p, p + 1, closeParen, closeParen);
-            i = Math.min(closeParen + 1, end);
+            const after = Math.min(closeParen + 1, end);
+            onWord(i, after, SUBSTITUTION);
+            i = after;
             atWordStart = false;
             continue;
           }
         }
       } else {
         if (c === '$' && i + 1 < end && text[i + 1] === '(' && close[i + 1] !== 0) {
+          const from = i;
           i = afterRegion(i + 1, end);
+          onWord(from, i, SUBSTITUTION);
           atWordStart = false;
           continue;
         }
-        if ((c === '`' || c === '(') && close[i] !== 0) {
+        if (c === '`' && close[i] !== 0) {
+          const from = i;
+          i = afterRegion(i, end);
+          onWord(from, i, SUBSTITUTION);
+          atWordStart = false;
+          continue;
+        }
+        if (c === '(' && close[i] !== 0) {
           i = afterRegion(i, end);
           atWordStart = false;
           continue;
@@ -3212,6 +3244,12 @@ function lexShell(text) {
               atWordStart = true;
               break;
             }
+            // a line continuation (CRLF) joins the lines and adds nothing to the word, as LF does
+            if (text[i + 1] === '\r' && text[i + 2] === '\n' && i + 2 < end) {
+              i += 3;
+              has = true;
+              continue;
+            }
             if (text[i + 1] !== '\n') value += text[i + 1];
             i += 2;
           } else {
@@ -3226,12 +3264,14 @@ function lexShell(text) {
         has = true;
       }
       if (has && value.length > 0) onWord(wordStart, i, value);
+      // a word whose text is only a substitution ("$(cat ctx)") is still a word, of unknown text
+      else if (has && /\$\(|`/.test(text.slice(wordStart, i))) onWord(wordStart, i, SUBSTITUTION);
     }
   };
   // The program events of a kind, from the lexed shell words of every context: a word that is a program of the kind, and (for the
   // password kind) a login phrase of adjacent words separated by blanks, so quoted words (`docker 'login'`, `'docker' login`) count too.
   // The gap between two adjacent shell words: blanks only, with escaped newlines (line continuations) allowed in between.
-  const blankBetween = (from, to) => /^(?:[ \t]|\\\n)+$/.test(text.slice(from, to));
+  const blankBetween = (from, to) => /^(?:[ \t]|\\\r?\n)+$/.test(text.slice(from, to));
   // Command boundaries and nested quoted scripts inside the quoted scripts that are scanned as flat contexts, added to the
   // lexer's marks once.
   const isSerializedRegion = (id) => {
@@ -3288,15 +3328,15 @@ function lexShell(text) {
       const login = createLoginReader();
       for (let k = 0; k < tokens.length; k++) {
         if (k === 0 || !adjacent[k]) login.reset();
-        const toolIndex = login.feed(tokens[k].value, k, textLoginStart(tokens[k].value));
-        if (toolIndex === null) continue;
-        const tool = tokens[toolIndex];
-        const region = innermost(tool.open);
-        logins.push([tool.open, region !== -1 && regionKind[region] <= DQ]);
-        const array = tool.array;
-        if (array !== null && array.close >= 0 && !array.scoped) {
-          array.scoped = true;
-          scopes.push([array.open, array.close]);
+        for (const toolIndex of login.feed(tokens[k].value, k, textLoginStart(tokens[k].value))) {
+          const tool = tokens[toolIndex];
+          const region = innermost(tool.open);
+          logins.push([tool.open, region !== -1 && regionKind[region] <= DQ]);
+          const array = tool.array;
+          if (array !== null && array.close >= 0 && !array.scoped) {
+            array.scoped = true;
+            scopes.push([array.open, array.close]);
+          }
         }
       }
     }
@@ -3315,15 +3355,17 @@ function lexShell(text) {
         // /opt/my\\ tools/curl keeps the program name there), or in the unescaped word when shell quoting split the name;
         // a quoted word is scanned from its region too, at the exact position of each of its words
         let foundRaw = false;
-        for (const match of text.slice(from, to).matchAll(allWords)) {
-          events.push([from + match.index, flat]);
-          foundRaw = true;
+        // a substitution's words are scanned in their own region, so its text is not read again here
+        if (value !== SUBSTITUTION) {
+          for (const match of text.slice(from, to).matchAll(allWords)) {
+            events.push([from + match.index, flat]);
+            foundRaw = true;
+          }
         }
         if (!foundRaw && word.test(value)) events.push([from, flat]);
         if (kind === 'password') {
           if (prev === null || prev.to > from || !blankBetween(prev.to, from)) login.reset();
-          const tool = login.feed(value, from, textLoginStart(value));
-          if (tool !== null) events.push([tool, flat]);
+          for (const tool of login.feed(value, from, textLoginStart(value))) events.push([tool, flat]);
           prev = { from, to, value };
         }
       }, (at) => {
@@ -3558,12 +3600,12 @@ function maskOptions(text) {
           end = close === -1 ? result.length : close;
         }
       } else if (rule.long) {
-        if (result[start] === '=') start++;
-        else if (result[start] === ' ' || result[start] === '\t') start = skipBlanks(result, start, false);
+        if (result[start] === '=') start = skipJoins(result, start + 1, false);
+        else if (result[start] === ' ' || result[start] === '\t') start = skipJoins(result, start, false);
         else continue;
         end = lex.wordEnd(start);
       } else {
-        start = skipBlanks(result, start, false);
+        start = skipJoins(result, start, false);
         end = lex.wordEnd(start);
       }
       if (end <= start) continue;
@@ -3713,7 +3755,7 @@ function secretArguments(array, baseAt) {
     if (first.size < needed.size) {
       for (const kind of programsOf(baseOf(i))) if (needed.has(kind) && !first.has(kind)) first.set(kind, i);
     }
-    if (needed.has('password') && !first.has('password') && login.feed(element, i, loginStart(i)) !== null) first.set('password', i);
+    if (needed.has('password') && !first.has('password') && login.feed(element, i, loginStart(i)).length > 0) first.set('password', i);
     for (const rule of OPTION_RULES) {
       if (rule.program !== undefined && !(first.get(rule.program) < i)) continue;
       if (rule.alone.test(element)) {
