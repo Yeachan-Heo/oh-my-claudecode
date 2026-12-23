@@ -148,8 +148,11 @@ describe('omc undo', () => {
     subGit(['add', '-A']);
     subGit(['commit', '-q', '-m', 'sub base']);
     git(['-c', 'protocol.file.allow=always', 'submodule', 'add', '-q', sub, 'lib']);
-    commitAll('chore(omc): add lib', ['OMC-Session: s1', 'OMC-Turn: 2']);
-    // A dirty submodule is invisible to the undo's status check; recursing resets it with the superproject.
+    commitAll('chore: add lib');
+    // The turn commit changes a.ts only, so the submodule is in the base commit the undo resets to.
+    writeFileSync(join(repo, 'a.ts'), 'a2\n');
+    commitAll(TURN_SUBJECT, ['OMC-Session: s1', 'OMC-Turn: 2']);
+    // A dirty submodule is invisible to the undo's status check (ignore=dirty); the reset does not move its commit, so its change stays.
     git(['config', 'submodule.lib.ignore', 'dirty']);
     git(['config', 'submodule.recurse', 'true']);
     writeFileSync(join(repo, 'lib', 'f.txt'), 'f user\n');
@@ -157,7 +160,7 @@ describe('omc undo', () => {
     const result = undoLastAutoCommit(repo, { yes: true });
 
     expect(result.code).toBe(0);
-    expect(headSubject()).toBe(TURN_SUBJECT);
+    expect(headSubject()).toBe('chore: add lib');
     expect(readFileSync(join(repo, 'lib', 'f.txt'), 'utf-8')).toBe('f user\n');
   });
 
