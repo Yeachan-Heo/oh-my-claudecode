@@ -4,7 +4,7 @@ import { createHash } from 'crypto';
 import { createServer, type Server } from 'node:http';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, utimesSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
-import { join } from 'path';
+import { dirname, join } from 'path';
 import Database from 'better-sqlite3';
 import {
   wikiAddIndexTool,
@@ -21,7 +21,7 @@ import { clearWorktreeCache } from '../../../lib/worktree-paths.js';
 import { ingestKnowledge } from '../ingest.js';
 import { readPage, resolvePageFilename, serializePage, writePage } from '../storage.js';
 import { WIKI_SCHEMA_VERSION } from '../types.js';
-import { collectMemoryDocs, searchMemoryWiki } from '../memory-index.js';
+import { collectMemoryDocs, memoryIndexPath, searchMemoryWiki } from '../memory-index.js';
 import { saveProjectMemory } from '../../project-memory/storage.js';
 
 const ENV_KEYS = [
@@ -396,6 +396,7 @@ describe('memory index: freshness, origin weight and MMR ranking', () => {
       if (saved[key] === undefined) delete process.env[key];
       else process.env[key] = saved[key];
     }
+    vi.restoreAllMocks();
     rmSync(root, { recursive: true, force: true });
   });
 
@@ -547,6 +548,10 @@ describe('memory index: freshness, origin weight and MMR ranking', () => {
 
     expect(await ids()).toEqual([]);
     expect((await wikiReadIndexTool.handler({ id: 'directive:9', workingDirectory: root })).isError).toBe(true);
+  });
+
+  it('runs the next test on the real clock', () => {
+    expect(vi.isMockFunction(Date.now)).toBe(false);
   });
 });
 
@@ -786,6 +791,38 @@ describe('memory index: vectors behind OMC_EMBED_URL', () => {
     expect(refusedRequests).toBe(refusedSoFar);
   });
 
+  it('records a text the endpoint refuses alone as rejected, without pausing the endpoint', async () => {
+    await addPages();
+    await wikiQueryIndexTool.handler({ query: 'rollout', workingDirectory: root });
+    await wikiAddIndexTool.handler({ title: 'Refused page', content: `${REFUSED_TEXT} Gradual notes.`, workingDirectory: root });
+
+    const result = await wikiQueryIndexTool.handler({ query: 'canary', workingDirectory: root });
+
+    expect(titles(result.content[0].text)[0]).toBe('Release plan');
+    expect(result.content[0].text).not.toContain('vector_paused');
+    const refusedSoFar = refusedRequests;
+    expect(refusedSoFar).toBeGreaterThan(0);
+
+    await wikiQueryIndexTool.handler({ query: 'rollout', workingDirectory: root });
+
+    expect(refusedRequests).toBe(refusedSoFar);
+  });
+
+  it('drops the vectors of texts that a rebuild no longer holds', async () => {
+    await addPages();
+    await wikiQueryIndexTool.handler({ query: 'rollout', workingDirectory: root });
+    await wikiAddIndexTool.handler({ title: 'Release plan', content: 'Canary notes only.', workingDirectory: root });
+    await wikiQueryIndexTool.handler({ query: 'canary', workingDirectory: root });
+
+    const db = new Database(memoryIndexPath(root), { readonly: true });
+    try {
+      const orphans = db.prepare('SELECT COUNT(*) AS n FROM vectors WHERE text_sha256 NOT IN (SELECT text_sha256 FROM documents)').get() as { n: number };
+      expect(orphans.n).toBe(0);
+    } finally {
+      db.close();
+    }
+  });
+
   it('sends at most 6000 characters of each text to the endpoint', async () => {
     await wikiAddIndexTool.handler({ title: 'Long runbook', content: 'rollout '.repeat(5000), workingDirectory: root });
 
@@ -928,5 +965,110 @@ describe('memory index: scopes project, global and project-tagged', () => {
     addGlobalPage('late-runbook.md', 'Late runbook', 'The gateway was moved to the new cluster.');
 
     expect(files((await query('gateway')).content[0].text)).toEqual(['late-runbook.md']);
+  });
+});
+
+describe('memory index: search tokens, tag case, project memory entries and fallback', () => {
+  let root: string;
+  let originalCwd: string;
+  const saved: Record<string, string | undefined> = {};
+
+  beforeEach(() => {
+    originalCwd = process.cwd();
+    for (const key of ENV_KEYS) {
+      saved[key] = process.env[key];
+      delete process.env[key];
+    }
+    process.env.OMC_MEMORY_INDEX = '1';
+    root = realpathSync(mkdtempSync(join(tmpdir(), 'memory-index-f-')));
+    execFileSync('git', ['init', '-q'], { cwd: root });
+    process.chdir(root);
+    clearWorktreeCache();
+  });
+
+  afterEach(() => {
+    process.chdir(originalCwd);
+    clearWorktreeCache();
+    for (const key of ENV_KEYS) {
+      if (saved[key] === undefined) delete process.env[key];
+      else process.env[key] = saved[key];
+    }
+    vi.restoreAllMocks();
+    rmSync(root, { recursive: true, force: true });
+  });
+
+  const titles = (text: string) => [...text.matchAll(/^### \d+\. (.*?) \(/gm)].map(m => m[1]);
+  const search = (text: string) => wikiQueryIndexTool.handler({ query: text, workingDirectory: root });
+
+  it('finds Japanese and Korean text by a substring, as query.ts does', async () => {
+    await wikiAddIndexTool.handler({ title: 'Auth', content: '認証設定を変更する', workingDirectory: root });
+    await wikiAddIndexTool.handler({ title: 'Deploy', content: '배포를 중지한다', workingDirectory: root });
+
+    expect(titles((await search('認証')).content[0].text)).toEqual(['Auth']);
+    expect(titles((await search('배포')).content[0].text)).toEqual(['Deploy']);
+  });
+
+  it('matches a tag filter without regard to letter case, also for letters outside ASCII', async () => {
+    await wikiAddIndexTool.handler({ title: 'Login', content: 'Session handling.', tags: ['Auth'], workingDirectory: root });
+    await wikiAddIndexTool.handler({ title: 'Stadt', content: 'Session in der Stadt.', tags: ['Ärger'], workingDirectory: root });
+    const byTag = (tags: string[]) => wikiQueryIndexTool.handler({ query: 'session', tags, workingDirectory: root });
+
+    expect(titles((await byTag(['auth'])).content[0].text)).toEqual(['Login']);
+    expect(titles((await byTag(['ärger'])).content[0].text)).toEqual(['Stadt']);
+  });
+
+  it('skips a project memory note without text and fills a missing timestamp, so the index still builds', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    await wikiAddIndexTool.handler({ title: 'Deploy guide', content: 'Deploy with the blue green switch.', workingDirectory: root });
+    await saveProjectMemory(root, {
+      version: '1.0.0',
+      lastScanned: Date.now(),
+      projectRoot: root,
+      techStack: { languages: [], frameworks: [], packageManager: null, runtime: null },
+      build: { buildCommand: null, testCommand: null, lintCommand: null, devCommand: null, scripts: {} },
+      conventions: { namingStyle: null, importStyle: null, testPattern: null, fileOrganization: null },
+      structure: { isMonorepo: false, workspaces: [], mainDirectories: [], gitBranches: null },
+      customNotes: [
+        { category: 'build', content: 'use pnpm' },
+        { category: 'build', timestamp: 5 },
+      ],
+      directoryMap: {},
+      hotPaths: [],
+      userDirectives: [],
+    } as never);
+
+    const notes = (await searchMemoryWiki(root, 'pnpm', { kinds: ['note'], limit: 5 }))?.matches.map(match => match.doc.id);
+    const pages = (await searchMemoryWiki(root, 'blue', { limit: 5 }))?.matches.map(match => match.doc.title);
+
+    expect(notes).toHaveLength(1);
+    expect(notes?.[0]).toMatch(/^note:/);
+    expect(pages).toEqual(['Deploy guide']);
+    expect(warn.mock.calls.some(call => String(call[0]).includes('project memory note 1 has no text'))).toBe(true);
+  });
+
+  it('falls back to keyword search when the index directory cannot be created', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    await wikiAddTool.handler({ title: 'Rollout', content: 'Gradual rollout.', workingDirectory: root });
+    const indexDir = dirname(memoryIndexPath(root));
+    mkdirSync(dirname(indexDir), { recursive: true });
+    writeFileSync(indexDir, 'a file where the index directory belongs');
+
+    const result = await wikiQueryIndexTool.handler({ query: 'rollout', workingDirectory: root });
+
+    expect(titles(result.content[0].text)).toEqual(['Rollout']);
+    expect(warn.mock.calls.some(call => String(call[0]).includes('memory index unavailable'))).toBe(true);
+  });
+
+  it('removes temporary index files left by a dead build', async () => {
+    await wikiAddTool.handler({ title: 'Rollout', content: 'Gradual rollout.', workingDirectory: root });
+    await searchMemoryWiki(root, 'rollout', { limit: 5 });
+    const stale = `${memoryIndexPath(root)}.999999999.abcdef12.tmp`;
+    writeFileSync(stale, 'left by a build that was killed');
+    await wikiAddTool.handler({ title: 'Lunch', content: 'Soup.', workingDirectory: root });
+
+    const matches = (await searchMemoryWiki(root, 'soup', { limit: 5 }))?.matches ?? [];
+
+    expect(matches.map(match => match.doc.title)).toEqual(['Lunch']);
+    expect(existsSync(stale)).toBe(false);
   });
 });

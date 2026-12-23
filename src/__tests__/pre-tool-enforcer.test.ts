@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { dirname, join } from 'path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -3515,4 +3515,42 @@ describe('pre-tool-enforcer task list status prefix', () => {
 
     expect(advisoryOf(output)).toBe('');
   });
+});
+
+// A Skill call writes skill-active-state.json only for a skill with protection, and the Stop hook blocks only on that file.
+// The retired-name stubs keep no state, so their calls must write nothing.
+describe('pre-tool-enforcer Skill activation for the retired-name stubs', () => {
+  function stateFilesUnder(dir: string): string[] {
+    return readdirSync(dir, { recursive: true, encoding: 'utf-8' }).filter((entry) => entry.endsWith('skill-active-state.json'));
+  }
+
+  // Each activation makes a git repository in the temporary directory; afterEach removes them.
+  const stubProjects: string[] = [];
+  afterEach(() => {
+    for (const dir of stubProjects.splice(0)) rmSync(dir, { recursive: true, force: true });
+  });
+
+  function activateSkill(skill: string): string {
+    const project = makeGitTemp('pte-skill-stub-');
+    stubProjects.push(project);
+    runPreToolEnforcer({
+      hook_event_name: 'PreToolUse',
+      tool_name: 'Skill',
+      tool_input: { skill },
+      session_id: 'pte-skill-stub',
+      cwd: project,
+    });
+    return project;
+  }
+
+  it('control: a skill with medium protection writes the active state the Stop hook reads', () => {
+    expect(stateFilesUnder(activateSkill('oh-my-claudecode:plan'))).not.toEqual([]);
+  });
+
+  it.each(['ultrawork', 'ultraqa', 'sciomc', 'writer-memory', 'ccg', 'deep-dive', 'learner', 'mcp-setup', 'merge-readiness', 'omc-reference', 'omc-teams'])(
+    'the %s stub writes no active state',
+    (name) => {
+      expect(stateFilesUnder(activateSkill(`oh-my-claudecode:${name}`))).toEqual([]);
+    },
+  );
 });

@@ -184,9 +184,9 @@ describe('stale-run and run-reconciliation advisories used by session-start', ()
         return null;
       }
     `);
-    // takeAuditPointer reads latest.json and then fails to write it (EACCES, a full disk): the same throw as the real module.
+    // prepareAuditPointer reads latest.json and then fails to write it (EACCES, a full disk): the same throw as the real module.
     writeFileSync(join(scripts, 'lib', 'session-audit-pointer.mjs'), `
-      export function takeAuditPointer() {
+      export function prepareAuditPointer() {
         throw new Error('EACCES: latest.json is not writable');
       }
     `);
