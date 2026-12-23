@@ -681,7 +681,7 @@ function gitInvocation(tokens, inherited = new Map()) {
 // A builtin of the same name wins in git, so the words as they stand are read too (expandGitAliases).
 
 // The label of a git alias the guard cannot read: its value is unknown, the shell may expand it, or its chain is longer than GIT_ALIAS_DEPTH.
-const ALIAS_LABEL = 'git alias to inspect';
+export const ALIAS_LABEL = 'git alias to inspect';
 // The subcommand that stands in for a refused alias. No git command has this word.
 const GIT_ALIAS_UNKNOWN = '\u0003alias';
 // The most expansions of one alias chain that are read. A longer chain is refused.
@@ -956,6 +956,18 @@ function aliasTextLabel(text, seen, assigned) {
   aliasTextDepth += 1;
   try {
     return textLabel(text, seen, assigned);
+  } finally {
+    aliasTextDepth -= 1;
+  }
+}
+
+// Reads an alias text one level deeper than the text it runs in, under the same limit as aliasTextLabel. Past GIT_ALIAS_DEPTH levels the text is not
+// read and the result is null.
+function inAliasText(read) {
+  if (aliasTextDepth >= GIT_ALIAS_DEPTH) return null;
+  aliasTextDepth += 1;
+  try {
+    return read();
   } finally {
     aliasTextDepth -= 1;
   }
@@ -1873,15 +1885,25 @@ export function parsedDeliveryStages(command, seen = new Set(), out = []) {
   seen.add(command);
   const parsed = tokenizeBash(command);
   if (parsed.errors.some((e) => e.kind === 'too-deep' || e.kind === 'ambiguous') || hasUnterminatedHeredoc(parsed.tokens, parsed.heredocs)) return out;
-  for (const words of parsedSubcommands(command, parsed.tokens, parsed.heredocs)) {
-    if (destructiveLabel(words) === LABELS.push) out.push('push');
-    else if (isGhPrMerge(words)) out.push('merge');
-    else if (movesHead(words)) out.push('head');
-    // A push or merge a substitution hides from the first reading has a marker of its own: deliveryTargets refuses it as unread whatever the other counts are.
-    const hidden = substitutedStage(words);
-    if (hidden !== null) out.push(`hidden-${hidden}`);
-    const nestedCommand = shellCommand(words);
-    if (nestedCommand !== null && !nestedCommand.includes(OVERSIZED)) parsedDeliveryStages(nestedCommand, seen, out);
+  const subcommands = parsedSubcommands(command, parsed.tokens, parsed.heredocs);
+  // The aliases are read as destructiveCommandLabel reads them: the variables of the text, then the expansions of each command (an alias text runs in a shell).
+  const assigned = assignedValues(subcommands);
+  for (const subcommand of subcommands) {
+    for (const words of expandGitAliases(subcommand, ownAssigned(subcommand, assigned))) {
+      if (destructiveLabel(words) === LABELS.push) out.push('push');
+      else if (isGhPrMerge(words)) out.push('merge');
+      else if (movesHead(words)) out.push('head');
+      // A push or merge a substitution hides from the first reading has a marker of its own: deliveryTargets refuses it as unread whatever the other counts are.
+      if (words === subcommand) {
+        const hidden = substitutedStage(words);
+        if (hidden !== null) out.push(`hidden-${hidden}`);
+      }
+      const nestedCommand = shellCommand(words);
+      if (nestedCommand !== null && !nestedCommand.includes(OVERSIZED)) {
+        // A text nested deeper than GIT_ALIAS_DEPTH is not read: a push and a merge in it are then unread.
+        if (inAliasText(() => parsedDeliveryStages(nestedCommand, seen, out)) === null) out.push('hidden-push', 'hidden-merge');
+      }
+    }
   }
   return out;
 }
@@ -1964,7 +1986,12 @@ function blankRanges(text, ranges) {
 // A push or merge nested in a shell text, or one the walk does not place, has an uncertain directory. A count of pushes and merges that differs
 // from the second reading (parsedDeliveryStages) leaves one target unread, which the delivery check refuses. The delivery check
 // (delivery-check-hook.mjs) runs its check in each of these directories.
-export function deliveryTargets(command, cwd) {
+// seen: the alias texts read so far, keyed by text, directory and uncertainty, so a text that runs its alias again is read once per place. inherited:
+// the directory of the text is uncertain (an alias text run by a git command whose directory is not read).
+export function deliveryTargets(command, cwd, seen = new Set(), inherited = false) {
+  const key = JSON.stringify([command, cwd, inherited]);
+  if (seen.has(key)) return [];
+  seen.add(key);
   const found = [];
   const previousBudget = activeBudget;
   activeBudget = freshBudget();
@@ -1973,6 +2000,8 @@ export function deliveryTargets(command, cwd) {
     const commands = shellCommands(blankRanges(command, dataHeredocRanges(command)));
     const topLevel = commands.length;
     const segments = topLevelSegments(command, cwd);
+    // The variables the commands assign: the environment their git commands read their aliases from, as destructiveCommandLabel reads them.
+    const assigned = assignedValues(commands);
     // A top-level push or merge takes its location from the segment of the walk that reads the same words, searched from the segment after the last
     // one matched: the walk and this splitter list the same commands in the same order.
     let cursor = 0;
@@ -1981,22 +2010,40 @@ export function deliveryTargets(command, cwd) {
       const nestedCommand = shellCommand(tokens);
       // An oversized text is not read here; commandLabels reports it, and the delivery check refuses a command with a label it does not know.
       if (nestedCommand !== null && !nestedCommand.includes(OVERSIZED)) appendAll(commands, shellCommands(nestedCommand));
-      const isPush = destructiveLabel(tokens) === LABELS.push;
-      if (!isPush && !isGhPrMerge(tokens)) continue;
-      const stage = isPush ? 'push' : 'merge';
+      // The commands the words run as destructiveCommandLabel reads them: the words as they stand (the first), then each alias expansion. Only a
+      // command with an alias, a push or a merge is placed; the cursor moves past those alone.
+      const expansions = expandGitAliases(tokens, ownAssigned(tokens, assigned));
+      const relevant = expansions.length > 1 || destructiveLabel(tokens) === LABELS.push || isGhPrMerge(tokens);
+      if (!relevant) continue;
       const at = index < topLevel && segments !== null ? segments.findIndex((segment, i) => i >= cursor && sameWords(segment, tokens)) : -1;
-      if (at === -1) {
-        found.push({ stage, dir: cwd, targetUncertain: true });
-        continue;
-      }
-      cursor = at + 1;
-      const location = segments[at].before;
-      if (isPush) {
-        const target = chdirWrapped(tokens) ? { dir: location.dir, targetUncertain: true } : destructiveTarget(LABELS.push, tokens, location);
-        found.push({ stage, dir: target.dir, targetUncertain: target.targetUncertain });
-      } else {
-        const uncertain = location.uncertain || chdirWrapped(tokens) || setsGitLocation(tokens, commandStart(tokens));
-        found.push({ stage, dir: location.dir, targetUncertain: uncertain });
+      if (at !== -1) cursor = at + 1;
+      const location = at === -1 ? null : segments[at].before;
+      for (const words of expansions) {
+        const aliasText = words === tokens ? null : shellCommand(words);
+        if (aliasText !== null) {
+          // An alias text runs in the directory of the git command that runs it (-C, --git-dir): its push or merge is checked there, as the same words run
+          // directly would be. A text the command cannot place is uncertain.
+          if (aliasText.includes(OVERSIZED)) continue;
+          const target = location === null ? { dir: cwd, targetUncertain: true } : destructiveTarget(LABELS.push, tokens, location);
+          // Null when the text is nested too deeply to read: its pushes and merges are then unread markers of parsedDeliveryStages.
+          const nested = inAliasText(() => deliveryTargets(aliasText, target.dir, seen, inherited || target.targetUncertain));
+          if (nested !== null) found.push(...nested);
+          continue;
+        }
+        const isPush = destructiveLabel(words) === LABELS.push;
+        if (!isPush && !isGhPrMerge(words)) continue;
+        const stage = isPush ? 'push' : 'merge';
+        if (location === null) {
+          found.push({ stage, dir: cwd, targetUncertain: true });
+          continue;
+        }
+        if (isPush) {
+          const target = chdirWrapped(words) ? { dir: location.dir, targetUncertain: true } : destructiveTarget(LABELS.push, words, location);
+          found.push({ stage, dir: target.dir, targetUncertain: target.targetUncertain });
+        } else {
+          const uncertain = location.uncertain || chdirWrapped(words) || setsGitLocation(words, commandStart(words));
+          found.push({ stage, dir: location.dir, targetUncertain: uncertain });
+        }
       }
     }
     // The second reading counts the pushes and merges of the command. A count that differs from the found ones (in either direction) means a push or
@@ -2013,6 +2060,7 @@ export function deliveryTargets(command, cwd) {
       if (marker.startsWith('hidden-')) unreadStages.add(marker.slice('hidden-'.length));
     }
     for (const stage of unreadStages) found.push({ stage, dir: cwd, targetUncertain: true, unread: true });
+    if (inherited) for (const target of found) target.targetUncertain = true;
     return found;
   } finally {
     activeBudget = previousBudget;

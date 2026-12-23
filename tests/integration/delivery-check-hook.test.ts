@@ -146,6 +146,42 @@ describe('deliveryTargets', () => {
   });
 });
 
+describe('deliveryTargets through git aliases', () => {
+  it('reads an alias of push at the directory that -C names, as the push written out does', () => {
+    expect(deliveryTargets('git -C /work/repo -c alias.p=push p origin main', '/work')).toEqual([
+      { stage: 'push', dir: '/work/repo', targetUncertain: false },
+    ]);
+  });
+
+  it('marks an alias of push under --git-dir uncertain, as the push written out is', () => {
+    expect(deliveryTargets('git --git-dir=/work/repo/.git -c alias.p=push p origin main', '/work')).toEqual([
+      { stage: 'push', dir: '/work', targetUncertain: true },
+    ]);
+  });
+
+  it('reads a merge hidden in a shell alias at the directory of the command', () => {
+    expect(deliveryTargets("git -c 'alias.m=!gh pr merge 7' m", '/work')).toEqual([
+      { stage: 'merge', dir: '/work', targetUncertain: false },
+    ]);
+  });
+
+  it('reads an alias of push set by GIT_CONFIG_KEY_0 and GIT_CONFIG_VALUE_0 before the command', () => {
+    expect(deliveryTargets('GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=alias.p GIT_CONFIG_VALUE_0=push git p origin main', '/work')).toEqual([
+      { stage: 'push', dir: '/work', targetUncertain: false },
+    ]);
+  });
+
+  it('reads an alias of push set by --config-env', () => {
+    expect(deliveryTargets('ALIAS_PUSH=push git --config-env=alias.p=ALIAS_PUSH p origin main', '/work')).toEqual([
+      { stage: 'push', dir: '/work', targetUncertain: false },
+    ]);
+  });
+
+  it('reads no target for an alias of status', () => {
+    expect(deliveryTargets('git -c alias.s=status s', '/work')).toEqual([]);
+  });
+});
+
 describe('delivery check hook', () => {
   it('passes an accepted check and gives it the request with LANG=C only', () => {
     const repo = makeRepo();
@@ -357,6 +393,59 @@ describe('delivery check hook', () => {
     const { script } = recordingCheck({ verdict: 'accepted' });
     const run = runHook(bashPayload('git status && git push origin main', repo), repo, { OMC_DELIVERY_CHECK_COMMAND: script });
     expect(run.status).toBe(0);
+  });
+
+  it.each([
+    ['-c', 'git -c alias.p=push p origin main', 'push'],
+    ['--config-env', 'ALIAS_PUSH=push git --config-env=alias.p=ALIAS_PUSH p origin main', 'push'],
+    ['GIT_CONFIG_COUNT, KEY and VALUE', 'GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=alias.p GIT_CONFIG_VALUE_0=push git p origin main', 'push'],
+    ['an alias with !gh pr merge', "git -c 'alias.m=!gh pr merge 7' m", 'merge'],
+  ])('checks the push or merge that %s names, as the same command written out is checked', (_name, command, stage) => {
+    const repo = makeRepo();
+    const { script, record } = recordingCheck({ verdict: 'accepted' });
+    const run = runHook(bashPayload(command, repo), repo, { OMC_DELIVERY_CHECK_COMMAND: script });
+    expect(run.status).toBe(0);
+    expect(JSON.parse(JSON.parse(readFileSync(record, 'utf8')).stdin).stage).toBe(stage);
+  });
+
+  it('checks an alias of push in the directory that -C names', () => {
+    const repo = makeRepo();
+    const here = tempDir('omc-delivery-here-');
+    const { script, record } = recordingCheck({ verdict: 'accepted' });
+    const run = runHook(bashPayload(`git -C ${repo} -c alias.p=push p origin main`, here), here, { OMC_DELIVERY_CHECK_COMMAND: script });
+    expect(run.status).toBe(0);
+    expect(JSON.parse(JSON.parse(readFileSync(record, 'utf8')).stdin).cwd).toBe(repo);
+  });
+
+  it('refuses a commit hidden in an alias before a push in the same call, as a commit written out is refused', () => {
+    const repo = makeRepo();
+    const { script, record } = recordingCheck({ verdict: 'accepted' });
+    const run = runHook(bashPayload('git -c alias.ci=commit ci -am x && git push origin main', repo), repo, {
+      OMC_DELIVERY_CHECK_COMMAND: script,
+    });
+    expect(run.status).toBe(2);
+    expect(run.stderr).toContain('separate call');
+    expect(() => readFileSync(record, 'utf8')).toThrow();
+  });
+
+  it.each([
+    ['an alias whose value is a substitution', "git -c 'alias.p=$(echo push)' p origin main"],
+    ['an alias set by a HOME the command names', 'HOME=/nonexistent-omc-home git p origin main'],
+  ])('refuses %s as an unread push, which the guard cannot read', (_name, command) => {
+    const repo = makeRepo();
+    const { script, record } = recordingCheck({ verdict: 'accepted' });
+    const run = runHook(bashPayload(command, repo), repo, { OMC_DELIVERY_CHECK_COMMAND: script });
+    expect(run.status).toBe(2);
+    expect(run.stderr).toContain('cannot be read');
+    expect(() => readFileSync(record, 'utf8')).toThrow();
+  });
+
+  it('checks no push or merge for an alias of status', () => {
+    const repo = makeRepo();
+    const { script, record } = recordingCheck({ verdict: 'accepted' });
+    const run = runHook(bashPayload('git -c alias.s=status s', repo), repo, { OMC_DELIVERY_CHECK_COMMAND: script });
+    expect(run.status).toBe(0);
+    expect(() => readFileSync(record, 'utf8')).toThrow();
   });
 
   it('refuses a hook payload that cannot be parsed while the switch is on', () => {

@@ -31,7 +31,9 @@ function headMovesBeforeDelivery(command, guard) {
 function checksFor(command, cwd, guard) {
   const checks = guard.deliveryTargets(command, cwd);
   const known = new Set([...Object.values(guard.LABELS), guard.MERGE_LABEL]);
-  if ((command.includes('push') || command.includes('merge')) && guard.commandLabels(command).some((label) => !known.has(label))) {
+  const unknown = guard.commandLabels(command).filter((label) => !known.has(label));
+  // An alias the guard cannot read may be a push or a merge whatever the words name (`HOME=x git p` names none), so it is refused as well.
+  if (unknown.length > 0 && (command.includes('push') || command.includes('merge') || unknown.includes(guard.ALIAS_LABEL))) {
     checks.push({ stage: 'push', dir: cwd, targetUncertain: true, unread: true });
   }
   return checks;
