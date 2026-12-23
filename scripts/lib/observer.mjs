@@ -12,15 +12,22 @@ import { offRecordMarkedSync } from './off-record-gate.mjs';
 import { providerLib } from './provider-lib.mjs';
 import {
   addCall,
+  addFailure,
   BATCH_EVENTS,
   callsUsed,
+  clearFailures,
   closeEvents,
+  dropExpiredPendingEvents,
   dropPendingEvents,
   dropSessionEvents,
   eventSessions,
   eventsDbPath,
+  failureRetryAt,
+  failuresUsed,
   insertObservation,
   insertSummary,
+  isSessionEnded,
+  lastEventTime,
   markEventsProcessed,
   memRowId,
   observationRows,
@@ -30,6 +37,7 @@ import {
   observerMaxCalls,
   openEvents,
   OBSERVER_LINE,
+  pendingCount,
   pendingEvents,
   pendingSessions,
   pruneProcessedEvents,
@@ -39,6 +47,17 @@ import {
 const { runClaudeChild } = providerLib('claude-child.cjs');
 
 export const OBSERVER_MODEL = 'haiku';
+// A failed model call is not charged to the call budget. After a failure the session waits FAILED_CALL_PAUSE_MS; each further
+// failure in a row doubles the wait, up to FAILED_CALL_MAX_PAUSE_MS. Its events stay queued until they are as old as PROCESSED_RETENTION_MS.
+const FAILED_CALL_PAUSE_MS = 5 * 60 * 1000;
+const FAILED_CALL_MAX_PAUSE_MS = 60 * 60 * 1000;
+
+/** The pause after the given number of failed calls in a row (1 or more). */
+function failurePauseMs(failures) {
+  return Math.min(FAILED_CALL_PAUSE_MS * 2 ** (failures - 1), FAILED_CALL_MAX_PAUSE_MS);
+}
+// A session with no event for this long is closed, as an ended one is: its partial batch is processed and its budget ends.
+export const IDLE_CLOSE_MS = 30 * 60 * 1000;
 const TITLE_CHARS = 200;
 const NARRATIVE_CHARS = 2000;
 const SUMMARY_FIELDS = ['investigated', 'learned', 'completed', 'notes'];
@@ -168,7 +187,12 @@ export async function runObserver({
   if (!observationsOn(env)) return { status: 'off' };
   const reason = observationStoreUnavailableReason();
   if (reason) return { status: 'unavailable', reason };
-  const db = openEvents(omcRoot, { create: false });
+  let db;
+  try {
+    db = openEvents(omcRoot, { create: false });
+  } catch (error) {
+    return { status: 'unavailable', reason: `the events database cannot be opened: ${error?.message ?? error}` };
+  }
   if (!db) return { status: 'idle' };
   const dir = observationsDir(omcRoot);
   const owner = newLeaseOwner();
@@ -188,24 +212,48 @@ export async function runObserver({
     sessions: for (const session of pendingSessions(db, exclude)) {
       if (await isOff(session)) continue;
       report.sessions += 1;
+      // A closed session gets its partial batch; a live one only full batches, so a short run of its events waits for more.
+      const closed = isSessionEnded(db, session) || now - lastEventTime(db, session) >= IDLE_CLOSE_MS;
       for (;;) {
-        if (callsUsed(db, session) >= maxCalls) {
-          dropPendingEvents(db, session);
-          break;
-        }
         const batch = pendingEvents(db, session, BATCH_EVENTS);
         if (batch.length === 0) break;
+        if (batch.length < BATCH_EVENTS && !closed) break;
+        if (callsUsed(db, session) >= maxCalls) {
+          // The budget of successful calls is spent: a closed session's events are dropped and the drop is logged. A live session keeps its events for a later run.
+          if (closed) {
+            logLine(dir, { event: 'budget_dropped', session, events: pendingCount(db, session) });
+            dropPendingEvents(db, session);
+            clearFailures(db, session);
+          } else {
+            logLine(dir, { event: 'budget_held', session, events: pendingCount(db, session) });
+          }
+          break;
+        }
+        // Events of a session whose calls keep failing are removed by age only, the same age as processed events. The newer ones stay queued.
+        if (failuresUsed(db, session) > 0) {
+          const removed = dropExpiredPendingEvents(db, session, now);
+          if (removed > 0) {
+            logLine(dir, { event: 'aged_out', session, events: removed });
+            // Nothing is left to retry: the session starts again without failures. Otherwise the pause still applies to the newer events.
+            if (pendingCount(db, session) === 0) clearFailures(db, session);
+            continue;
+          }
+        }
+        if (failureRetryAt(db, session) > now) break;
         if (!renewLease(dir, owner)) {
           logLine(dir, { event: 'lease_lost', session });
           break sessions;
         }
-        addCall(db, session);
         report.calls += 1;
         const text = modelText(await runModel({ prompt: buildObserverPrompt(batch), env }));
         if (text === null) {
-          logLine(dir, { event: 'model_failed', session });
+          const retryAt = now + failurePauseMs(failuresUsed(db, session) + 1);
+          addFailure(db, session, retryAt);
+          logLine(dir, { event: 'model_failed', session, failures: failuresUsed(db, session), retryAt: new Date(retryAt).toISOString() });
           break;
         }
+        addCall(db, session);
+        clearFailures(db, session);
         const parsed = parseObserverOutput(text);
         // The observations carry the time of the events they come from, not the time the observer ran.
         const at = batch[batch.length - 1].ts;

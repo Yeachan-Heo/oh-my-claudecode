@@ -6,7 +6,7 @@
  */
 
 import { readStdin } from './lib/stdin.mjs';
-import { bridgeContext, wantsObservationContext } from './lib/memory-bridge.mjs';
+import { bridgeContext, isNewBridgeContext, wantsObservationContext } from './lib/memory-bridge.mjs';
 import { closeEvents, eventsDbPath, observationRows, observationsOn, openEvents } from './lib/observation-store.mjs';
 import { getClaudeConfigDir } from './lib/config-dir.mjs';
 import { resolveOmcStateRoot } from './lib/state-root.mjs';
@@ -46,7 +46,9 @@ async function main() {
       rows,
       reference: eventsDbPath(omcRoot),
     });
-    if (context) console.log(JSON.stringify({ hookSpecificOutput: { hookEventName: 'PreToolUse', additionalContext: context } }));
+    if (context && isNewBridgeContext({ omcRoot, sessionId: payload.session_id, agentId: payload.agent_id, context })) {
+      console.log(JSON.stringify({ hookSpecificOutput: { hookEventName: 'PreToolUse', additionalContext: context } }));
+    }
   } catch {
     // The bridge adds context or nothing: a failure never blocks the call.
   }

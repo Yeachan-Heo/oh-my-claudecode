@@ -123,4 +123,52 @@ describe('observation capture (PostToolUse, no model call)', () => {
 
     expect(stored).toBe(false);
   });
+
+  it('removes a private block longer than the read window before the window is cut', async () => {
+    const stored = await captureObservation(
+      { session_id: 's1', tool_name: 'Bash', tool_input: { command: 'cat notes.txt' }, tool_response: { stdout: `<private>${'A'.repeat(5000)}B-secret-end</private> tail-ok`, stderr: '', interrupted: false, isImage: false } },
+      { env: ON, directory, omcRoot, isOff: notOff },
+    );
+
+    expect(stored).toBe(true);
+    const db = openEvents(omcRoot, { create: false });
+    try {
+      const [row] = pendingEvents(db!, 's1', 10);
+      expect(row.result_tail).toBe(' tail-ok');
+    } finally {
+      closeEvents(db);
+    }
+  });
+
+  it('masks a credential in the text of a Read response, where JSON escapes would hide it', async () => {
+    const stored = await captureObservation(
+      { session_id: 's1', tool_name: 'Read', tool_input: { file_path: '/p/cfg.json' }, tool_response: { type: 'text', file: { filePath: '/p/cfg.json', content: '{"access_token": "ya29.shortvalue"}', numLines: 1, startLine: 1, totalLines: 1 } } },
+      { env: ON, directory, omcRoot, isOff: notOff },
+    );
+
+    expect(stored).toBe(true);
+    const db = openEvents(omcRoot, { create: false });
+    try {
+      const [row] = pendingEvents(db!, 's1', 10);
+      expect(row.result_tail).toBe('{"access_token": "[REDACTED]"}');
+    } finally {
+      closeEvents(db);
+    }
+  });
+
+  it('masks an AWS key at the start of a line in the text of a Grep response', async () => {
+    const stored = await captureObservation(
+      { session_id: 's1', tool_name: 'Grep', tool_input: { pattern: 'AKIA' }, tool_response: { mode: 'content', numFiles: 1, content: 'first line\nAKIAIOSFODNN7EXAMPLE', numLines: 2 } },
+      { env: ON, directory, omcRoot, isOff: notOff },
+    );
+
+    expect(stored).toBe(true);
+    const db = openEvents(omcRoot, { create: false });
+    try {
+      const [row] = pendingEvents(db!, 's1', 10);
+      expect(row.result_tail).toBe('first line\nAKIA[REDACTED]');
+    } finally {
+      closeEvents(db);
+    }
+  });
 });

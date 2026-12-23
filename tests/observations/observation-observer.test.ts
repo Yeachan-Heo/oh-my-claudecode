@@ -1,5 +1,5 @@
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { acquireLease } from '../../scripts/lib/auto-memory-store.mjs';
@@ -10,6 +10,7 @@ import {
   callsUsed,
   closeEvents,
   eventsDbPath,
+  markSessionEnded,
   memRowId,
   observationRows,
   openEvents,
@@ -68,7 +69,7 @@ describe('observer run', () => {
   let omcRoot: string;
 
   beforeEach(() => {
-    root = mkdtempSync(join(tmpdir(), 'omc-observer-'));
+    root = mkdtempSync(join(homedir(), 'omc-observer-'));
     omcRoot = join(root, '.omc');
   });
 
@@ -77,11 +78,11 @@ describe('observer run', () => {
     vi.restoreAllMocks();
   });
 
-  function seed(session: string, count: number) {
+  function seed(session: string, count: number, ts = 1000) {
     const db = openEvents(omcRoot)!;
     try {
       for (let i = 0; i < count; i += 1) {
-        appendEvent(db, { session, ts: 1000 + i, tool: 'Bash', paths: null, command: `cmd ${i}`, exit_code: 0, result_tail: '' });
+        appendEvent(db, { session, ts: ts + i, tool: 'Bash', paths: null, command: `cmd ${i}`, exit_code: 0, result_tail: '' });
       }
     } finally {
       closeEvents(db);
@@ -142,7 +143,7 @@ describe('observer run', () => {
     }
   });
 
-  it('leaves the events pending when the model call fails, and still counts the call', async () => {
+  it('leaves the events pending when the model call fails, without spending the call budget', async () => {
     seed('s1', 2);
     const runModel = vi.fn(async () => ({ code: 1, stdout: '', stderr: 'boom', error: null, timedOut: false }));
 
@@ -151,7 +152,7 @@ describe('observer run', () => {
     const db = openEvents(omcRoot, { create: false })!;
     try {
       expect(pendingEvents(db, 's1', 50)).toHaveLength(2);
-      expect(callsUsed(db, 's1')).toBe(1);
+      expect(callsUsed(db, 's1')).toBe(0);
     } finally {
       closeEvents(db);
     }
@@ -274,6 +275,167 @@ describe('observer run', () => {
     } finally {
       closeEvents(db);
     }
+  });
+
+  it('holds a live session partial batch until it is full, and processes a session that has ended', async () => {
+    const now = Date.now();
+    seed('live', 3, now);
+    seed('ended', 3, now);
+    const setup = openEvents(omcRoot)!;
+    try {
+      markSessionEnded(setup, 'ended');
+    } finally {
+      closeEvents(setup);
+    }
+    const runModel = vi.fn(async () => answer(observationXml(1)));
+
+    await runObserver({ omcRoot, directory: root, env: ON, runModel, isOff: noOff, now });
+
+    expect(runModel).toHaveBeenCalledTimes(1);
+    const db = openEvents(omcRoot, { create: false })!;
+    try {
+      expect(pendingEvents(db, 'live', 50)).toHaveLength(3);
+      expect(pendingEvents(db, 'ended', 50)).toHaveLength(0);
+    } finally {
+      closeEvents(db);
+    }
+  });
+
+  it('holds a live session at its call limit and keeps its events', async () => {
+    const now = Date.now();
+    seed('s1', 45, now);
+    const runModel = vi.fn(async () => answer(observationXml(1)));
+
+    await runObserver({ omcRoot, directory: root, env: { ...ON, OMC_OBSERVER_MAX_CALLS: '1' }, runModel, isOff: noOff, now });
+
+    expect(runModel).toHaveBeenCalledTimes(1);
+    const db = openEvents(omcRoot, { create: false })!;
+    try {
+      expect(pendingEvents(db, 's1', 50)).toHaveLength(25);
+      expect(callsUsed(db, 's1')).toBe(1);
+    } finally {
+      closeEvents(db);
+    }
+  });
+
+  it('pauses a session after each failed call, doubling the pause up to an hour, and keeps its events', async () => {
+    const now = Date.now();
+    const MINUTE = 60 * 1000;
+    seed('s1', 20, now);
+    const runModel = vi.fn(async () => ({ code: 1, stdout: '', stderr: 'boom', error: null, timedOut: false }));
+    const runAt = (minutes: number) => runObserver({ omcRoot, directory: root, env: ON, runModel, isOff: noOff, now: now + minutes * MINUTE });
+
+    await runAt(0); // first failure: the pause is 5 minutes
+    await runAt(4);
+    expect(runModel).toHaveBeenCalledTimes(1);
+    await runAt(5); // second failure: the pause is 10 minutes, so the next call is due at minute 15
+    await runAt(14);
+    expect(runModel).toHaveBeenCalledTimes(2);
+    await runAt(15); // third failure: the pause is 20 minutes, due at minute 35
+    await runAt(34);
+    expect(runModel).toHaveBeenCalledTimes(3);
+    await runAt(35); // fourth failure: the pause is 40 minutes, due at minute 75
+    expect(runModel).toHaveBeenCalledTimes(4);
+
+    const db = openEvents(omcRoot, { create: false })!;
+    try {
+      expect(pendingEvents(db, 's1', 50)).toHaveLength(20);
+      expect(callsUsed(db, 's1')).toBe(0);
+    } finally {
+      closeEvents(db);
+    }
+  });
+
+  it('keeps the events of a closed session through failed calls, and removes them once they are seven days old', async () => {
+    const now = Date.now();
+    seed('s1', 2, now - 2 * 60 * 60 * 1000);
+    const runModel = vi.fn(async () => ({ code: 1, stdout: '', stderr: 'boom', error: null, timedOut: false }));
+    const runAt = (ms: number) => runObserver({ omcRoot, directory: root, env: ON, runModel, isOff: noOff, now: now + ms });
+
+    await runAt(0);
+    await runAt(5 * 60 * 1000);
+    expect(runModel).toHaveBeenCalledTimes(2);
+    const kept = openEvents(omcRoot, { create: false })!;
+    try {
+      expect(pendingEvents(kept, 's1', 50)).toHaveLength(2);
+    } finally {
+      closeEvents(kept);
+    }
+
+    await runAt(8 * DAY);
+    expect(runModel).toHaveBeenCalledTimes(2);
+    const db = openEvents(omcRoot, { create: false })!;
+    try {
+      expect(pendingEvents(db, 's1', 50)).toHaveLength(0);
+      expect(callsUsed(db, 's1')).toBe(0);
+    } finally {
+      closeEvents(db);
+    }
+    expect(readFileSync(join(omcRoot, 'state', 'observations', 'observer.log'), 'utf8')).toContain('aged_out');
+  });
+
+  it('removes only the events past the retention when a failing session has old and new events, and processes the new ones', async () => {
+    const now = Date.now();
+    const MINUTE = 60 * 1000;
+    const db = openEvents(omcRoot)!;
+    try {
+      appendEvent(db, { session: 's1', ts: now - 8 * DAY, tool: 'Bash', paths: null, command: 'old', exit_code: null, result_tail: '' });
+      appendEvent(db, { session: 's1', ts: now - 2 * MINUTE, tool: 'Bash', paths: null, command: 'fresh-1', exit_code: null, result_tail: '' });
+      appendEvent(db, { session: 's1', ts: now - MINUTE, tool: 'Bash', paths: null, command: 'fresh-2', exit_code: null, result_tail: '' });
+      markSessionEnded(db, 's1');
+    } finally {
+      closeEvents(db);
+    }
+    const failing = vi.fn(async () => ({ code: 1, stdout: '', stderr: 'boom', error: null, timedOut: false }));
+    await runObserver({ omcRoot, directory: root, env: ON, runModel: failing, isOff: noOff, now });
+    expect(failing).toHaveBeenCalledTimes(1);
+
+    const runModel = vi.fn(async () => answer(observationXml(1)));
+    await runObserver({ omcRoot, directory: root, env: ON, runModel, isOff: noOff, now: now + 6 * MINUTE });
+
+    expect(runModel).toHaveBeenCalledTimes(1);
+    const after = openEvents(omcRoot, { create: false })!;
+    try {
+      expect(after.prepare('SELECT command, processed FROM events ORDER BY id').all()).toEqual([
+        { command: 'fresh-1', processed: 1 },
+        { command: 'fresh-2', processed: 1 },
+      ]);
+      expect(observationRows(after, 50)).toHaveLength(1);
+    } finally {
+      closeEvents(after);
+    }
+    expect(readFileSync(join(omcRoot, 'state', 'observations', 'observer.log'), 'utf8')).toContain('aged_out');
+  });
+
+  it('masks a key and a private block in the model answer before they are stored and indexed', async () => {
+    seed('s1', 1);
+    const runModel = vi.fn(async () => answer('<observation><type>decision</type><title>key sk-ant-api03-AAAAAAAAAAAAAAAAAAAA</title><narrative>token <private>hidden detail</private> kept</narrative><files>a.ts</files><concepts>auth</concepts></observation><summary><learned>sk-ant-api03-BBBBBBBBBBBBBBBBBBBB and <private>hidden learning</private></learned></summary>'));
+
+    await runObserver({ omcRoot, directory: root, env: ON, runModel, isOff: noOff });
+
+    let observation: ReturnType<typeof observationRows>[number] | undefined;
+    let summary: ReturnType<typeof summaryRows>[number] | undefined;
+    const db = openEvents(omcRoot, { create: false })!;
+    try {
+      observation = observationRows(db, 50)[0];
+      summary = summaryRows(db, 50)[0];
+    } finally {
+      closeEvents(db);
+    }
+    const reference = eventsDbPath(omcRoot);
+    const store = openStore('mem', { stateRoot: omcRoot, retentionDays: null })!;
+    let indexed = '';
+    try {
+      indexed = [getMem(store, memRowId('observation', reference, observation!.id))?.text, getMem(store, memRowId('summary', reference, summary!.id))?.text].join('\n');
+    } finally {
+      closeStore(store);
+    }
+    const stored = JSON.stringify([observation, summary]) + indexed;
+    expect(stored).not.toContain('AAAAAAAAAAAAAAAAAAAA');
+    expect(stored).not.toContain('BBBBBBBBBBBBBBBBBBBB');
+    expect(stored).not.toContain('hidden');
+    expect(observation!.narrative).toContain('kept');
+    expect(summary!.learned).toContain('sk-ant-');
   });
 
   it('reports busy and calls nothing while another observer holds the lease', async () => {
