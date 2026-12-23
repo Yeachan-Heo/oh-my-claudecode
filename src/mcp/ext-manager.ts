@@ -13,9 +13,6 @@ import { loadUnifiedMcpRegistry, type UnifiedMcpRegistryEntry } from '../install
 import { capToolText, frameUntrusted } from '../tools/tool-output.js';
 import type { ToolDef } from './tool-registry.js';
 
-/** The environment the registry reads: passed in, so tests do not change process.env. */
-export type ExtEnv = Record<string, string | undefined>;
-
 /** A proxied tool result, in bytes (UTF-8), frame included. */
 const RESULT_LIMIT_BYTES = 64 * 1024;
 /** A proxied call that runs longer than this is answered with an error. */
@@ -43,10 +40,6 @@ const active = new Map<string, ActiveServer>();
 /** Names whose server is starting: a second enable of the same name is refused until the first one ends. */
 const starting = new Set<string>();
 let config: ExtConfig = { onChange: () => undefined, log: () => undefined };
-
-export function isExtManagerEnabled(env: ExtEnv = process.env): boolean {
-  return env.OMC_EXT_MANAGER === '1';
-}
 
 /** Sets the host notification and the log sink. Called once by the standalone server when it starts. */
 export function configureExtManager(next: ExtConfig): void {
