@@ -17,13 +17,25 @@
  *   when the working tree is dirty, because it discards uncommitted work.
  */
 
-import { execFileSync } from "child_process";
-import { mkdtempSync, rmSync, existsSync, lstatSync } from "fs";
+import { spawnSync, type SpawnSyncOptionsWithBufferEncoding } from "child_process";
+import { closeSync, existsSync, lstatSync, mkdtempSync, openSync, readFileSync, rmSync } from "fs";
 import { tmpdir } from "os";
 import { join, sep } from "path";
 import { z } from "zod";
 
 const GIT_TIMEOUT_MS = 60_000;
+/** Timeout of the synchronous checkpoint call now running. */
+let activeCheckpointTimeoutMs = GIT_TIMEOUT_MS;
+
+function withCheckpointGitTimeout<T>(timeoutMs: number, fn: () => T): T {
+  const previous = activeCheckpointTimeoutMs;
+  activeCheckpointTimeoutMs = timeoutMs;
+  try {
+    return fn();
+  } finally {
+    activeCheckpointTimeoutMs = previous;
+  }
+}
 /** `git ls-files --stage` prints a line per tracked file, past Node's 1 MiB default at about 10,000 files. */
 const GIT_MAX_BUFFER_BYTES = 256 * 1024 * 1024;
 const REF_PREFIX = "refs/omc/checkpoints/";
@@ -45,23 +57,92 @@ interface GitOptions {
   cwd?: string;
   env?: NodeJS.ProcessEnv;
   input?: Buffer;
+  /** False keeps git in the caller's process group, so Ctrl+C reaches it. Used by rollback, which must not outlive an interrupt. */
+  detached?: boolean;
 }
 
 /** Run git and return its raw stdout (paths in -z output are bytes, not UTF-8 text). */
 function gitBytes(args: readonly string[], options: GitOptions = {}): Buffer {
+  const timeoutMs = activeCheckpointTimeoutMs;
+  const detached = options.detached !== false && process.platform !== "win32";
+  // stderr goes to a file, not a pipe: a clean filter that outlives git would otherwise keep the pipe open and
+  // block the timeout path from ever reaching the process-group kill below.
+  // A private directory per call: a name in the shared temp directory could be a symlink planted by another user.
+  const stderrDir = mkdtempSync(join(tmpdir(), "omc-git-"));
+  const stderrPath = join(stderrDir, "stderr");
+  const stderrFd = openSync(stderrPath, "w");
   try {
-    return execFileSync("git", args, {
+    const spawnOptions: SpawnSyncOptionsWithBufferEncoding & { detached: boolean } = {
       cwd: options.cwd ?? process.cwd(),
       env: options.env ?? process.env,
       input: options.input,
       maxBuffer: GIT_MAX_BUFFER_BYTES,
-      timeout: GIT_TIMEOUT_MS,
+      timeout: timeoutMs,
+      encoding: "buffer",
+      stdio: ["pipe", "pipe", stderrFd],
+      detached,
+      windowsHide: true,
+    };
+    const result = spawnSync("git", args, spawnOptions);
+    const failure = result.error as { code?: unknown; message?: unknown } | undefined;
+    const timedOut = failure?.code === "ETIMEDOUT" || result.signal != null;
+    if (timedOut && detached && result.pid) {
+      try {
+        process.kill(-result.pid, "SIGKILL");
+      } catch {
+        // The group is already gone.
+      }
+    }
+    if (failure || result.status !== 0) {
+      const detail = readFileSync(stderrPath, "utf8").trim() || String(failure?.message ?? "");
+      const reason = timedOut ? `timed out after ${timeoutMs} ms` : detail;
+      throw new CheckpointError(`git ${args[0]} failed: ${reason}`, 1);
+    }
+    return result.stdout ?? Buffer.alloc(0);
+  } finally {
+    closeSync(stderrFd);
+    rmSync(stderrDir, { recursive: true, force: true });
+  }
+}
+
+/**
+ * Run git in its own session so a watchdog can kill the whole tree on timeout. Used for commands that may spawn
+ * clean/smudge filters, which otherwise survive a timed-out git and keep consuming CPU.
+ */
+function gitBytesGroupKilled(args: readonly string[], options: GitOptions = {}): Buffer {
+  if (process.platform === "win32" || !existsSync("/usr/bin/setsid")) return gitBytes(args, options);
+  const timeoutMs = activeCheckpointTimeoutMs;
+  // A private directory per call: a name in the shared temp directory could be a symlink planted by another user.
+  const stderrDir = mkdtempSync(join(tmpdir(), "omc-git-"));
+  const stderrPath = join(stderrDir, "stderr");
+  const stderrFd = openSync(stderrPath, "w");
+  try {
+    // The watchdog is a session of its own, so killing its group also ends its `sleep`; a git that finishes first ends the
+    // watchdog the same way. A subshell's `sleep` would outlive a kill of the subshell.
+    const script =
+      'setsid git "$@" & g=$!; ' +
+      'setsid sh -c \'sleep "$1"; kill -KILL -"$2" 2>/dev/null\' sh "$OMC_GIT_TIMEOUT" "$g" >/dev/null 2>&1 & w=$!; ' +
+      'wait "$g"; r=$?; kill -KILL -"$w" 2>/dev/null || kill -KILL "$w" 2>/dev/null; exit $r';
+    const result = spawnSync("sh", ["-c", script, "sh", ...args], {
+      cwd: options.cwd ?? process.cwd(),
+      env: { ...(options.env ?? process.env), OMC_GIT_TIMEOUT: String(Math.max(timeoutMs / 1000, 0.1)) },
+      input: options.input,
+      maxBuffer: GIT_MAX_BUFFER_BYTES,
+      encoding: "buffer",
+      stdio: ["pipe", "pipe", stderrFd],
       windowsHide: true,
     });
-  } catch (error) {
-    const err = error as { stderr?: Buffer; message: string };
-    const detail = (err.stderr?.toString("utf8") ?? err.message ?? "").trim();
-    throw new CheckpointError(`git ${args[0]} failed: ${detail}`, 1);
+    const timedOut = result.status === 137;
+    if (result.error || result.status !== 0) {
+      const detail =
+        readFileSync(stderrPath, "utf8").trim() || String((result.error as { message?: unknown } | undefined)?.message ?? "");
+      const reason = timedOut ? `timed out after ${timeoutMs} ms` : detail;
+      throw new CheckpointError(`git ${args[0]} failed: ${reason}`, 1);
+    }
+    return result.stdout ?? Buffer.alloc(0);
+  } finally {
+    closeSync(stderrFd);
+    rmSync(stderrDir, { recursive: true, force: true });
   }
 }
 
@@ -178,6 +259,8 @@ export interface CheckpointOptions {
    * namespace, so dropping its last holder never deletes a ref another caller relies on.
    */
   readonly refPrefix?: string;
+  /** Bound on each git call; defaults to 60 s. */
+  readonly gitTimeoutMs?: number;
 }
 
 /** The inputs of a checkpoint, validated at runtime as the exported API requires. */
@@ -185,6 +268,7 @@ const checkpointRequestSchema = z.object({
   label: z.string().refine((value) => value.trim().length > 0, "checkpoint label must not be empty"),
   exclude: z.array(z.string()).optional(),
   refPrefix: z.string().regex(/^refs\/[^\s]+$/, "checkpoint ref prefix must be a ref under refs/").optional(),
+  gitTimeoutMs: z.number().int().positive().optional(),
 });
 
 /**
@@ -194,11 +278,17 @@ const checkpointRequestSchema = z.object({
  * Returns the 12-char checkpoint id (abbreviated commit sha).
  */
 export function createCheckpoint(cwd: string, label: string, options: CheckpointOptions = {}): string {
-  const request = checkpointRequestSchema.safeParse({ label, exclude: options.exclude, refPrefix: options.refPrefix });
+  const request = checkpointRequestSchema.safeParse({
+    label,
+    exclude: options.exclude,
+    refPrefix: options.refPrefix,
+    gitTimeoutMs: options.gitTimeoutMs,
+  });
   if (!request.success) {
     throw new CheckpointError(request.error.issues[0]?.message ?? "invalid checkpoint request");
   }
-  const { exclude, refPrefix: requestedPrefix } = request.data;
+  const { exclude, refPrefix: requestedPrefix, gitTimeoutMs = GIT_TIMEOUT_MS } = request.data;
+  return withCheckpointGitTimeout(gitTimeoutMs, () => {
   const refPrefix = requestedPrefix ?? REF_PREFIX;
   const toplevel = repoToplevel(cwd);
   // Build a tree from the live worktree using a temporary index so the
@@ -230,7 +320,7 @@ export function createCheckpoint(cwd: string, label: string, options: Checkpoint
     const exclusions = (exclude ?? [])
       .filter((path) => !isIgnored(toplevel, path))
       .map((path) => `:(exclude,literal)${path}`);
-    git(["add", "-A", ...(sparse ? ["--sparse"] : []), "--", ...(exclusions.length > 0 ? [".", ...exclusions] : [])], {
+    gitBytesGroupKilled(["add", "-A", ...(sparse ? ["--sparse"] : []), "--", ...(exclusions.length > 0 ? [".", ...exclusions] : [])], {
       cwd: toplevel,
       env: pathspecFreeEnv(tmpIndexEnv),
     });
@@ -267,6 +357,7 @@ export function createCheckpoint(cwd: string, label: string, options: Checkpoint
   } finally {
     rmSync(tmpIndexDir, { recursive: true, force: true });
   }
+  });
 }
 
 export interface CheckpointEntry {
@@ -353,10 +444,14 @@ export function rollbackToCheckpoint(cwd: string, checkpointId: string, force = 
     );
   }
 
+  // Rollback runs git outside its own process group (see GitOptions.detached), so Ctrl+C reaches it. A timeout here stops
+  // git only, not the clean or smudge filters it started, which can outlive it. Killing the whole group would detach git
+  // from Ctrl+C again, so that cost is accepted.
   // `:/` is a pathspec: GIT_LITERAL_PATHSPECS would read it as a literal file name and the restore would match nothing.
   git(["restore", "--source", full, "--staged", "--worktree", ":/"], {
     cwd: toplevel,
     env: pathspecFreeEnv(process.env),
+    detached: false,
   });
-  git(["clean", "-fd"], { cwd: toplevel });
+  git(["clean", "-fd"], { cwd: toplevel, detached: false });
 }
