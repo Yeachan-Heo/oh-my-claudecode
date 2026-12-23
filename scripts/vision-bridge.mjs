@@ -121,6 +121,8 @@ export async function visionReplacement(data, env = process.env) {
 }
 
 async function main() {
+  // Without the switch the hook prints nothing: run.cjs ends there without starting it, and both ways give the same output.
+  if (process.env.OMC_VISION_BRIDGE !== '1') return;
   try {
     const data = JSON.parse(await readStdin());
     const replacement = await visionReplacement(data);

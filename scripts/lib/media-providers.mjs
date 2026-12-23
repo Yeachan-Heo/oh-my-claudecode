@@ -55,7 +55,11 @@ const EXTENSIONS = {
 // The abort signal of one HTTP request: the request window, and the caller's signal when there is one.
 function requestSignal(signal, timeoutMs) {
   const timeout = AbortSignal.timeout(timeoutMs);
-  return signal ? AbortSignal.any([signal, timeout]) : timeout;
+  if (!signal) return timeout;
+  // AbortSignal.any holds its sources weakly: on Node 20 a timeout source that nothing else references can be garbage
+  // collected, and the request is then never cut. A listener keeps it until it fires.
+  timeout.addEventListener('abort', () => {}, { once: true });
+  return AbortSignal.any([signal, timeout]);
 }
 
 /**
