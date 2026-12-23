@@ -292,7 +292,7 @@ describe.skipIf(process.platform === 'win32')('batch engine, OpenAI-compatible w
 
   it('a 5xx upload answer records its HTTP status and that the input file may remain; clean does not report every remote file removed', async () => {
     state.upload = 'unavailable';
-    const real = await submit('plan-upload-503.json', plan([{ id: 'w', source: 'a.md', target: 'out/w.md' }]));
+    const real = await submit('plan-upload-503.json', plan([{ id: 'u503', source: 'a.md', target: 'out/u503.md' }]));
     expect(real.status, real.stderr).toBe(1);
     expect(`${real.stdout}${real.stderr}`).toContain('the input file may have been stored at the provider');
     const task = taskOf(real.stdout) ?? taskOf(real.stderr);
