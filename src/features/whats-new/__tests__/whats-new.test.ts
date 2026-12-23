@@ -431,7 +431,7 @@ describe('whats-new consent', () => {
         CLAUDE_PLUGIN_ROOT: plugin,
         OMC_HOME: join(home, 'omc'),
         OMC_NOTIFY: '0',
-        // No detached update refresh or tool-failure stabilization: both write under CLAUDE_CONFIG_DIR or OMC_HOME while afterEach removes home.
+        // No detached update refresh: it writes under CLAUDE_CONFIG_DIR while the afterEach removes home.
         OMC_HOOK_BACKGROUND_CHILD: '1',
       };
       if (notice) env.OMC_WHATS_NEW_NOTICE = '1';
@@ -486,9 +486,8 @@ describe('whats-new consent', () => {
           CLAUDE_PLUGIN_ROOT: root,
           OMC_HOME: join(home, 'omc'),
           OMC_NOTIFY: '0',
-          OMC_WHATS_NEW_NOTICE: '1',
-          // No detached update refresh or tool-failure stabilization: both write under CLAUDE_CONFIG_DIR or OMC_HOME while afterEach removes home.
           OMC_HOOK_BACKGROUND_CHILD: '1',
+          OMC_WHATS_NEW_NOTICE: '1',
         },
       });
     } finally {
