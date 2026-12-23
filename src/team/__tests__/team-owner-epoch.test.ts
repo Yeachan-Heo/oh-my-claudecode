@@ -121,7 +121,7 @@ describe('runtime owner epochs', () => {
     expect(unbounded).not.toHaveProperty('timeout');
     expect(bounded).toMatchObject({ encoding: 'utf8', windowsHide: true, timeout: 1000 });
   });
-  it('bounds the ps probes, after a failed sysctl, when a caller passes a timeout', () => {
+  it('bounds the sysctl and ps probes when a caller passes a timeout', () => {
     const psOnly = vi.fn((file: string) => {
       if (file === '/usr/sbin/sysctl') throw new Error('sysctl missing');
       return 'Wed Jul 15 23:00:00 2026\n';
@@ -133,6 +133,18 @@ describe('runtime owner epochs', () => {
     });
     expect(processStartIdentityForPlatform(42, 'freebsd', psOnly, 1000)).toBe('freebsd:Wed Jul 15 23:00:00 2026');
     expect(psOnly).toHaveBeenLastCalledWith('ps', ['-o', 'lstart=', '-p', '42'], { encoding: 'utf8', timeout: 1000 });
+    expect(psOnly).toHaveBeenCalledWith('/usr/sbin/sysctl', ['-b', 'kern.proc.pid.42'], {
+      encoding: null, maxBuffer: 1024 * 1024, stdio: ['ignore', 'pipe', 'ignore'], timeout: 1000,
+    });
+  });
+  it('a darwin sysctl cut short by the caller bound is an unknown identity, without a ps fallback', () => {
+    const exec = vi.fn((file: string) => {
+      if (file === '/usr/sbin/sysctl') throw Object.assign(new Error('spawnSync /usr/sbin/sysctl ETIMEDOUT'), { code: 'ETIMEDOUT' });
+      return 'Wed Jul 15 23:00:00 2026\n';
+    }) as unknown as typeof import('node:child_process').execFileSync;
+    expect(processStartIdentityForPlatform(42, 'darwin', exec, 1000)).toBeNull();
+    expect(exec).toHaveBeenCalledTimes(1);
+    expect(exec).toHaveBeenCalledWith('/usr/sbin/sysctl', ['-b', 'kern.proc.pid.42'], expect.objectContaining({ timeout: 1000 }));
   });
   it('uses positive PowerShell creation ticks as a strict Windows process identity', () => {
     const ticks = '638878752000000000';

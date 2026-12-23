@@ -159,8 +159,11 @@ function probeProcessStartIdentityForPlatform(
         });
         const birth = darwinProcessStartFromKinfo(Buffer.isBuffer(raw) ? raw : Buffer.from(raw));
         if (birth) return { identity: `darwin:${birth}`, precise: true };
-      } catch {
-        // Fall through to the historical portable process listing.
+      } catch (error: unknown) {
+        // A sysctl cut short by the caller's bound is unknown. The portable listing would answer with a coarser token
+        // that the marker and hand-over comparisons do not match, so it is not consulted.
+        if ((error as NodeJS.ErrnoException).code === 'ETIMEDOUT') return { identity: null, precise: false };
+        // Any other sysctl failure falls through to the historical portable process listing.
       }
       const started = exec('ps', ['-o', 'lstart=', '-p', String(pid)], {
         encoding: 'utf8', env: { ...process.env, LC_ALL: 'C', LANG: 'C' }, ...bound,

@@ -7,7 +7,11 @@ import { join } from 'node:path';
 import { withProcessIdentityFileLock, withProcessIdentityFileLockSync } from '../process-identity-lock.js';
 import { currentProcessStartIdentity, PROCESS_START_PROBE_TIMEOUT_MS } from '../team-owner-epoch.js';
 
-const processProbe = vi.hoisted(() => ({ hang: false, timeouts: [] as Array<number | undefined> }));
+const processProbe = vi.hoisted(() => ({
+  hang: false,
+  timeouts: [] as Array<number | undefined>,
+  deadTimeouts: [] as Array<number | undefined>,
+}));
 
 // Stands in for a PowerShell start probe that never answers: the child outlives any timeout it is not given.
 const hangingPowerShell = ((_file: string, _args: readonly string[], options: ExecFileSyncOptions) =>
@@ -17,6 +21,10 @@ vi.mock('../team-owner-epoch.js', async importOriginal => {
   const actual = await importOriginal<typeof import('../team-owner-epoch.js')>();
   return {
     ...actual,
+    isProcessIdentityDead: (...args: Parameters<typeof actual.isProcessIdentityDead>) => {
+      processProbe.deadTimeouts.push(args[1]);
+      return actual.isProcessIdentityDead(...args);
+    },
     currentProcessStartIdentity: (pid?: number, timeoutMs?: number) => {
       if (!processProbe.hang) return actual.currentProcessStartIdentity(pid, timeoutMs);
       processProbe.timeouts.push(timeoutMs);
@@ -86,6 +94,7 @@ afterEach(() => {
   race.swapReclaimOnRead = null;
   processProbe.hang = false;
   processProbe.timeouts.length = 0;
+  processProbe.deadTimeouts.length = 0;
   rmSync(cwd, { recursive: true, force: true });
 });
 
@@ -103,6 +112,22 @@ describe('process identity file lock probe bound', () => {
 
     expect(Date.now() - started).toBeLessThan(10_000);
     expect(processProbe.timeouts).toEqual([PROCESS_START_PROBE_TIMEOUT_MS]);
+    expect(effect).not.toHaveBeenCalled();
+    expect(readFileSync(lockPath, 'utf8')).toBe(bytes);
+    expect(existsSync(`${lockPath}.reclaim`)).toBe(false);
+  });
+
+  it('a live owner is never taken over: the waiter probes it within the bound, times out, and leaves the lock untouched', async () => {
+    const lockPath = join(cwd, 'live-owner.lock');
+    writeFileSync(lockPath, liveRecord('live-owner'));
+    const bytes = readFileSync(lockPath, 'utf8');
+    const effect = vi.fn(() => 'ran');
+
+    await expect(withProcessIdentityFileLock(lockPath, effect, 200, PROCESS_START_PROBE_TIMEOUT_MS))
+      .rejects.toThrow('process_identity_lock_timeout');
+
+    expect(processProbe.deadTimeouts.length).toBeGreaterThan(0);
+    expect(processProbe.deadTimeouts.every(timeout => timeout === PROCESS_START_PROBE_TIMEOUT_MS)).toBe(true);
     expect(effect).not.toHaveBeenCalled();
     expect(readFileSync(lockPath, 'utf8')).toBe(bytes);
     expect(existsSync(`${lockPath}.reclaim`)).toBe(false);
