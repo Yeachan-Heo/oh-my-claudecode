@@ -624,13 +624,10 @@ export function evaluateEffectGuard(toolName, toolInput, omcRoot, baseDir) {
   const targetWrite = policyTargetReason(toolName, toolInput, rulesPath, baseDir);
   if (targetWrite) return { reason: targetWrite };
   // A name of the rules file is refused in every case. A removal of a .omc directory is refused only while a root it names has effect state.
-  if (isEffectRulesWrite(toolName, toolInput, enabled)) {
-    return {
-      reason:
-        `[EFFECT GUARD] ${toolName} writes ${EFFECT_ACCEPT_RULES_FILE} or its directory. The effect rules file is owner-managed: ` +
-        'only the owner edits it, so the model cannot remove the guard it applies.',
-    };
-  }
+  const rulesRefusal = isEffectRulesWrite(toolName, toolInput, enabled)
+    ? `${toolName} writes ${EFFECT_ACCEPT_RULES_FILE} or its directory. The effect rules file is owner-managed: ` +
+      'only the owner edits it, so the model cannot remove the guard it applies.'
+    : undefined;
   for (const root of stateRoots) {
     const journalWrite = journalWriteReason(
       toolName,
@@ -643,8 +640,10 @@ export function evaluateEffectGuard(toolName, toolInput, omcRoot, baseDir) {
       commands,
       scope?.dirs,
     );
-    if (journalWrite) return { reason: journalWrite };
+    // A call the journal refuses and that also names the rules file gets one refusal with both reasons, so neither is lost.
+    if (journalWrite) return { reason: rulesRefusal ? `${journalWrite} ${rulesRefusal}` : journalWrite };
   }
+  if (rulesRefusal) return { reason: `[EFFECT GUARD] ${rulesRefusal}` };
   if (scope?.unknown && enabled) {
     return {
       reason:
