@@ -548,6 +548,45 @@ describe.skipIf(process.platform === 'win32')('gateway request routing (router.*
     expect(JSON.parse(answer.text).model).toBe(VIRTUAL);
   });
 
+  // fallbackRoute.models: the main profile has router.visionModel and reads images itself (its haiku tier has vision true), so the
+  // image turn runs no bridge there. The fallback profile has no router.visionModel; its vision agent (extraModels.see) reaches the
+  // fallback route only through the main switch (routeModels bridgeOn). The agent is an Anthropic model, so the request goes to the
+  // fallback on /v1/messages unchanged, while the fallback tiers are translated (chat-completions).
+  it('(f) a routed image turn that falls back to a translated profile goes to its vision agent on /v1/messages', async () => {
+    const main = await fakeProvider((record, res) => {
+      res.writeHead(429, { 'content-type': 'application/json', 'retry-after': '251000' });
+      res.end('{"type":"error","error":{"type":"rate_limit_error","message":"slow down"}}');
+    });
+    const backup = await fakeProvider((record, res) => {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end('{"type":"message","model":"fb-seer","content":[{"type":"text","text":"ok"}]}');
+    });
+    const c = newCase('fallback-agent', { visionModel: true }, { ...MODELS, haiku: { id: 'acme-small', vision: true } });
+    const doc = JSON.parse(readFileSync(c.file, 'utf8'));
+    doc.profiles.acme.accountPool = { enabled: true, fallbackProfile: 'backup' };
+    const translated = { wireApi: 'chat-completions' };
+    doc.profiles.backup = {
+      baseUrl: `${backup.url}/v1`,
+      accounts: [{ id: 'gamma', label: 'gamma', type: 'api-key', key: { file: fakeKeyFile(join(c.dir, 'backup-key'), 'FAKE-KEY-GAMMA-0004') } }],
+      models: { opus: { id: 'gpt-5', ...translated }, sonnet: { id: 'gpt-5', ...translated }, haiku: { id: 'gpt-mini', ...translated }, default: 'sonnet' },
+      extraModels: { see: { id: 'fb-seer', wireApi: 'anthropic', vision: true, agent: true } },
+      stateDir: join(c.dir, 'state-backup'),
+      accountPool: { enabled: true },
+    };
+    writeFileSync(c.file, `${JSON.stringify(doc, null, 2)}\n`, { mode: 0o600 });
+    setRoute(c, { model: 'acme-small' });
+    const port = await startGateway(c, main.url);
+    const image = { type: 'image', source: { type: 'base64', media_type: 'image/png', data: 'iVBORw0KGgo=' } };
+    const request = { model: VIRTUAL, max_tokens: 16, tools: [{ name: 'Read', input_schema: { type: 'object' } }], messages: [{ role: 'user', content: [{ type: 'text', text: 'what is this' }, image] }] };
+    const answer = await post(port, request, 'sess-agent');
+    expect(answer.status).toBe(200);
+    expect(backup.seen).toHaveLength(1);
+    expect(backup.seen[0].url).toBe('/v1/messages');
+    const sent = JSON.parse(backup.seen[0].body);
+    expect(sent.model).toBe('fb-seer');
+    expect(sent.messages[0].content[1]).toEqual(image);
+  });
+
   // The method check of the router: only a POST to the messages path is routed (the gateway case is covered by the unit below).
   it('(f) the router routes a POST and passes a GET with a virtual model id in its body without calling the module', async () => {
     const dir = makeTmp('provider-router-method-');
