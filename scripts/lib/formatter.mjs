@@ -156,11 +156,19 @@ function executableSuffixes() {
   return (process.env.PATHEXT || '.EXE;.CMD;.BAT;.COM').split(';').filter(Boolean);
 }
 
-function findExecutable(name) {
+// The PATH a child environment sets, under any key case as Windows reads it; without one, the process PATH.
+function pathOf(environment) {
+  const key = Object.keys(environment).find((name) => name.toUpperCase() === 'PATH');
+  return key === undefined ? process.env.PATH : environment[key];
+}
+
+function findExecutable(name, pathValue = process.env.PATH) {
   const suffixes = executableSuffixes();
-  for (const dir of (process.env.PATH || '').split(delimiter)) {
+  // A name that already carries a PATHEXT suffix, such as eslint.CMD, is the file itself: no suffix is added to it.
+  const named = suffixes.some((suffix) => name.toUpperCase().endsWith(suffix.toUpperCase()));
+  for (const dir of (pathValue || '').split(delimiter)) {
     if (!dir) continue;
-    for (const suffix of suffixes) {
+    for (const suffix of named ? [''] : suffixes) {
       const candidate = join(dir, `${name}${suffix}`);
       if (isExecutableFile(candidate)) return candidate;
     }
@@ -413,7 +421,7 @@ async function planFor(entry, file, root, deadline) {
   const base = context.manifestDir ?? root;
   const relative = context.program === null && (command.startsWith('./') || command.startsWith('../'));
   // On Windows a bare command, such as one a user entry names, is looked up on PATH, so its .CMD or .EXE file is the program run.
-  const onPath = process.platform === 'win32' && !/[\\/]/.test(command) ? findExecutable(command) : null;
+  const onPath = process.platform === 'win32' && !/[\\/]/.test(command) ? findExecutable(command, pathOf(entry.environment ?? {})) : null;
   const program = relative ? relativeProgram(resolve(base, command)) : context.program ?? onPath ?? command;
   const argv = [program];
   for (const arg of args) {

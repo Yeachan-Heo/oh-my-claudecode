@@ -720,6 +720,60 @@ describe('post-tool-formatter (PostToolUse via post-tool-rules-injector.mjs, opt
     }
   });
 
+  // Windows: a bare command is looked up on the PATH its user config entry sets, not on the process PATH.
+  it('looks up a bare command on the PATH that its user config entry sets, on Windows', async () => {
+    const recorded = join(base, 'comspec-args.json');
+    const comspec = join(base, 'fake-cmd');
+    const entryDir = join(base, 'entry-bin');
+    writeExecutable(comspec, `#!${process.execPath}\nrequire('node:fs').writeFileSync(${JSON.stringify(recorded)}, JSON.stringify(process.argv.slice(2)));\n`);
+    write(join(proj, 'a.go'), 'package  main\n');
+    writeFileSync(join(binDir, 'mytool.CMD'), '@echo off\r\n');
+    write(join(entryDir, 'mytool.CMD'), '@echo off\r\n');
+    const savedPath = process.env.PATH;
+    const savedComSpec = process.env.ComSpec;
+    process.env.PATH = binDir;
+    process.env.ComSpec = comspec;
+    try {
+      const config = { mytool: { command: ['mytool', '$FILE'], extensions: ['.go'], environment: { PATH: entryDir } } };
+      expect(await onPlatform('win32', () => formatter.formatAfterEdit({ filePath: 'a.go', cwd: proj, config }))).toEqual({
+        changed: false,
+        formatter: 'mytool',
+        errors: [],
+      });
+      const file = realpathSync(join(proj, 'a.go'));
+      expect(JSON.parse(readFileSync(recorded, 'utf8'))).toEqual(['/d', '/s', '/c', `""${join(entryDir, 'mytool.CMD')}" "${file}""`]);
+    } finally {
+      process.env.PATH = savedPath;
+      process.env.ComSpec = savedComSpec;
+    }
+  });
+
+  // Windows: a bare command named with its PATHEXT suffix, such as mytool.CMD, is found on PATH as it is.
+  it('finds a bare command that names its .CMD suffix on PATH, on Windows', async () => {
+    const recorded = join(base, 'comspec-args.json');
+    const comspec = join(base, 'fake-cmd');
+    writeExecutable(comspec, `#!${process.execPath}\nrequire('node:fs').writeFileSync(${JSON.stringify(recorded)}, JSON.stringify(process.argv.slice(2)));\n`);
+    write(join(proj, 'a.go'), 'package  main\n');
+    writeFileSync(join(binDir, 'mytool.CMD'), '@echo off\r\n');
+    const savedPath = process.env.PATH;
+    const savedComSpec = process.env.ComSpec;
+    process.env.PATH = binDir;
+    process.env.ComSpec = comspec;
+    try {
+      const config = { mytool: { command: ['mytool.CMD', '$FILE'], extensions: ['.go'] } };
+      expect(await onPlatform('win32', () => formatter.formatAfterEdit({ filePath: 'a.go', cwd: proj, config }))).toEqual({
+        changed: false,
+        formatter: 'mytool',
+        errors: [],
+      });
+      const file = realpathSync(join(proj, 'a.go'));
+      expect(JSON.parse(readFileSync(recorded, 'utf8'))).toEqual(['/d', '/s', '/c', `""${join(binDir, 'mytool.CMD')}" "${file}""`]);
+    } finally {
+      process.env.PATH = savedPath;
+      process.env.ComSpec = savedComSpec;
+    }
+  });
+
   // Windows: beside gofmt.CMD sits the extensionless gofmt of the same tool. Only the .CMD file starts, so gofmt does not run.
   it('starts gofmt.CMD on Windows, not the extensionless gofmt beside it', async () => {
     const recorded = join(base, 'comspec-args.json');

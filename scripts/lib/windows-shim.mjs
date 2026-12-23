@@ -11,7 +11,9 @@ import { openRegularFile, readRegularFile } from './regular-file.mjs';
 
 const COMMAND_FILE = /\.(?:cmd|bat)$/i;
 const JAVASCRIPT_FILE = /\.(?:c|m)?js$/i;
-const NODE_SHEBANG = /^#!.*\bnode\b/;
+// Only the node interpreter itself, with no flags. Another interpreter (ts-node, vite-node) or a flag (env -S node --flag) would be
+// lost on the node route, so such a bin keeps the shim's own route.
+const NODE_SHEBANG = /^#!\s*(?:\S*\/)?(?:env\s+(?:-S\s+)?)?node\s*$/;
 // npm's shim names its script relative to its own directory: "%~dp0\..\prettier\bin\prettier.cjs" or "%dp0%\node_modules\...".
 const SHIM_TARGET = /"%(?:~dp0|dp0%)\\([^"]+)"/gi;
 // cmd.exe reads these even inside double quotes: a percent sign expands a variable, a bang does when delayed expansion is on
