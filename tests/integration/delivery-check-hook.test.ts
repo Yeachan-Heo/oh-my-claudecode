@@ -587,6 +587,7 @@ describe('delivery check of PowerShell calls', () => {
     ['a gh command that is not known', 'gh frobnicate pr merge 7'],
     ['a .NET call', "[System.Diagnostics.Process]::Start('git', 'push origin main')"],
     ['a string that is not closed', "git push origin 'main"],
+    ['git send-pack, which pushes', 'git send-pack origin main'],
   ])('refuses %s, which the reader cannot read', (_name, command) => {
     const repo = makeRepo();
     const { script } = recordingCheck({ verdict: 'accepted' });
@@ -634,6 +635,19 @@ describe('delivery check of PowerShell calls', () => {
   });
 
   it.each([
+    ['a git call with a variable in its -C value, then a script call', 'git -C $repo status; & $python script.py'],
+    ['a git call with a variable argument, then a quoted script path', 'git diff $base; & "$PSScriptRoot\\build.ps1"'],
+    ['a gh call with a variable argument, then a script call', 'gh pr view $n; & $python script.py'],
+    ['a git call with a variable argument, then a cmd call', 'git checkout $branch; cmd /c "npm run $task"'],
+  ])('does not run the check for %s, which names no push or merge', (_name, command) => {
+    const repo = makeRepo();
+    const { script, record } = recordingCheck({ verdict: 'repair' });
+    const run = runHook(psPayload(command, repo), repo, { OMC_DELIVERY_CHECK_COMMAND: script });
+    expect(run.status).toBe(0);
+    expect(() => readFileSync(record, 'utf8')).toThrow();
+  });
+
+  it.each([
     ['a push in $(...) of a double-quoted text', 'Write-Host "$(git push origin main)"'],
     ['a push in $(...) of an assignment', '$o = "$(git push origin main)"'],
     ['a push in $(...) of a here-double string', 'Write-Host @"\n$(git push origin main)\n"@'],
@@ -647,6 +661,7 @@ describe('delivery check of PowerShell calls', () => {
     ['a push after a Start-Process of notepad', 'Start-Process notepad; git push origin main'],
     ['a push after a StartsWith call', '$name.StartsWith("x"); git push origin main'],
     ['a push after a list that holds env', "$x -in 'dev','env'; git push origin main"],
+    ['a push as the value of a key in a hash literal', '@{ a = git push origin main }'],
   ])('runs the check for %s', (_name, command) => {
     const repo = makeRepo();
     const { script, record } = recordingCheck({ verdict: 'accepted' });

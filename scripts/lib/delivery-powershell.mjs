@@ -19,8 +19,8 @@ const SIEVE_GIT = /(?<![\p{L}\p{N}_.-])git(?:\.exe)?(?![\p{L}\p{N}_-])/iu;
 const SIEVE_GH = /(?<![\p{L}\p{N}_.-])gh(?:\.exe)?(?![\p{L}\p{N}_-])/iu;
 const SIEVE_PUSH = /(?<![\p{L}\p{N}_-])push(?![\p{L}\p{N}_-])/iu;
 const SIEVE_MERGE = /(?<![\p{L}\p{N}_-])merge(?![\p{L}\p{N}_-])/iu;
-// git or gh followed, before the end of its statement, by a $, (, @, { or &: the name or subcommand is an expression, not a word.
-const SIEVE_ASSEMBLED = /(?<![\p{L}\p{N}_.-])(?:git|gh)(?:\.exe)?(?![\p{L}\p{N}_-])[^;|&(){}\r\n]*?[$(@{&]/iu;
+// send-pack pushes as push does; the reader cannot place it (git send-pack is not a known subcommand), so the text is read and refused.
+const SIEVE_SEND_PACK = /(?<![\p{L}\p{N}_-])send-pack(?![\p{L}\p{N}_-])/iu;
 
 // A .NET call that runs a process or a text as code: a static member of these types, or a method that starts or runs something.
 // Only code is checked for these, so the same text inside a string is not a call.
@@ -81,14 +81,45 @@ function leafOf(text) {
 }
 
 // The sieve: true when the text may hold a push or a merge that the reader must read. A text with no git or gh word passes; a text with
-// git or gh passes when it has no push (git) or merge (gh) word, unless a name or subcommand is assembled from an expression.
+// A word with a $, (, @, { or & in it is an expression, not text.
+const EXPRESSION_CHAR = /[$(@{&]/;
+// git flags that take the next word as their value: -C dir, -c key=value, and --git-dir, --work-tree when no = is given.
+const GIT_VALUE_FLAGS = new Set(['-C', '-c', '--git-dir', '--work-tree']);
+
+// The index of the first word from at that is neither a flag nor a flag's value. A flag with an expression in it is not skipped: the
+// flag is then the word that may name the command.
+function skipFlags(words, at, valueFlags) {
+  let i = at;
+  while (i < words.length && words[i].startsWith('-') && !EXPRESSION_CHAR.test(words[i])) i += valueFlags.has(words[i]) ? 2 : 1;
+  return i;
+}
+
+// Whether a git or gh call of flat has an expression where its program name or subcommand is: git's subcommand after its flags, or
+// gh's top-level word and its subcommand, each after its flags. An expression in a flag's value or among the arguments is not one of them,
+// so git -C $repo status and gh pr view $n name no push or merge and do not make the text unreadable.
+function assembledName(flat) {
+  for (const match of flat.matchAll(/(?<![\p{L}\p{N}_.-])(git|gh)(?:\.exe)?(?![\p{L}\p{N}_-])/giu)) {
+    const isGh = match[1].toLowerCase() === 'gh';
+    const valueFlags = isGh ? GH_VALUE_FLAGS : GIT_VALUE_FLAGS;
+    const words = flat.slice(match.index + match[0].length).split(/[;|\r\n]/)[0].split(/\s+/).filter(Boolean);
+    let at = skipFlags(words, 0, valueFlags);
+    if (isGh) {
+      if (at < words.length && EXPRESSION_CHAR.test(words[at])) return true;
+      at = skipFlags(words, at + 1, valueFlags);
+    }
+    if (at < words.length && EXPRESSION_CHAR.test(words[at])) return true;
+  }
+  return false;
+}
+
+// git or gh passes when it has no push or send-pack (git) or merge (gh) word, unless a name or subcommand is assembled from an expression.
 function mayDeliver(command) {
   const flat = command.replace(/[`"']/g, '');
   const git = SIEVE_GIT.test(flat);
   const gh = SIEVE_GH.test(flat);
   if (!git && !gh) return false;
-  if (SIEVE_ASSEMBLED.test(flat)) return true;
-  return (git && SIEVE_PUSH.test(flat)) || (gh && SIEVE_MERGE.test(flat));
+  if (assembledName(flat)) return true;
+  return (git && (SIEVE_PUSH.test(flat) || SIEVE_SEND_PACK.test(flat))) || (gh && SIEVE_MERGE.test(flat));
 }
 
 // The index of the ) that closes a $( whose code starts at from, or -1 when the code cannot be followed: it is not closed, or it holds
@@ -250,10 +281,11 @@ function readCommands(command, depth0) {
 }
 
 // The right side of an assignment, as words: the words after its operator. The left side (a variable, a cast and a variable, a
-// property, an index, ${name}) is not read. null when the words are not an assignment.
-function assignedRight(words) {
+// property, an index, ${name}) is not read. null when the words are not an assignment. In a hash literal, @{ key = value }, the literal
+// key is followed by = and the value is a command, as the right side of an assignment is.
+function assignedRight(words, opener) {
   const [head, ...args] = words;
-  if (head.literal) return null;
+  if (head.literal) return opener === '{' && args[0]?.text === '=' ? args.slice(1) : null;
   const eq = head.text.indexOf('=');
   if (eq !== -1) {
     // $name=value (no space): the value follows the =.
@@ -310,7 +342,7 @@ function ghCall(args) {
 // and starts no call is a value, and reads as nothing.
 function readWords(words, opener, depth, state, items, group) {
   if (words.length === 0) return;
-  const right = assignedRight(words);
+  const right = assignedRight(words, opener);
   if (right !== null) {
     // The right side of an assignment is a command: $o = git push, [string]$o = git push, $r.Output = git push, ${o} = git push.
     readWords(right, '=', depth, state, items, group);
