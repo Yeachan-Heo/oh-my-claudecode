@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { Buffer } from 'node:buffer';
 /* global process, setTimeout, clearTimeout */
 // OMC Post-Tool-Use-Failure Hook (Node.js)
 // Tracks tool failures for retry guidance in Stop hook
@@ -15,6 +16,9 @@ import { recordTddFields, tddFieldsOfBash, tddFieldsOfTaskOutput, tddStateOn, td
 // Opt-in repeated-failure series helpers (OMC_JEV_FAILURE_SERIES=1): the series key, the nudge
 // and final thresholds. Unused while the switch is off.
 import { errorSeriesKey, finalThreshold, nudgeThreshold } from './lib/jev-failure-signature.mjs';
+// Opt-in computer use (OMC_COMPUTER=1): the note after a failed call of the qwen-cua-driver tools.
+import { computerUseEnabled } from './lib/computer-use.mjs';
+import { computerFailureNote } from './computer-observe.mjs';
 import { blockedErrorHint } from './lib/page-recovery-hint.mjs';
 
 // ============================================================================
@@ -425,7 +429,7 @@ async function main() {
     const data = JSON.parse(input);
 
     // A failed tool answers its own Stream Deck entry too; the failure output never reaches PostToolUse.
-    clearDeckEntry(data?.session_id || data?.sessionId, { toolUseId: data?.tool_use_id || null, toolName: data?.tool_name || null });
+    clearDeckEntry(data?.session_id || data?.sessionId, { toolUseId: data?.tool_use_id || null, toolName: data?.tool_name || null, toolInput: data?.tool_input || null });
 
     await runAgentPool(data);
 
@@ -624,6 +628,9 @@ async function main() {
       guidance = `Tool "${toolName}" failed. Analyze the error, fix the issue, and continue working.`;
     }
     if (pageRecoveryHint) guidance = `${guidance} ${pageRecoveryHint}`;
+
+    const computerNote = computerUseEnabled() ? computerFailureNote(toolName, error) : '';
+    if (computerNote) guidance = `${guidance} ${computerNote}`;
 
     console.log(JSON.stringify({
       continue: true,

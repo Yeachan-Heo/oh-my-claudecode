@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { Buffer } from 'node:buffer';
 
 /**
  * PostToolUse Hook: Verification Reminder System (Node.js)
@@ -29,7 +30,9 @@ import { JEV_POINTS } from './lib/jev-points.mjs';
 import { loadContextText } from './lib/context-text-loader.mjs';
 import { offRecordMarkedSync } from './lib/off-record-gate.mjs';
 import { maskHighConfidenceSecrets } from './lib/jev-mask.mjs';
-import { NO_REPLACE, REDACT_BUDGET_MS, appendRedactRows, redactToolResponse, withheldToolResponse } from './lib/tool-output-redact.mjs';
+import { NO_REPLACE, REDACT_BUDGET_MS, appendRedactRows, redactToolResponse, replacementValue, withheldToolResponse } from './lib/tool-output-redact.mjs';
+import { computerUseEnabled } from './lib/computer-use.mjs';
+import { observeComputerResult } from './computer-observe.mjs';
 import { appendToolResponseProbe } from './lib/tool-response-probe.mjs';
 import { blockedOutputHint } from './lib/page-recovery-hint.mjs';
 import { toolPruneMode, toolPruneProjectKey } from './lib/toolprune.mjs';
@@ -1482,29 +1485,48 @@ async function loopWarningText(data) {
 }
 
 const REDACT_FAILED_NOTICE = '[REDACT] masking failed';
+const CUT_FAILED_NOTICE = '[OBSERVE] the element tree was not trimmed';
 
 /**
- * Composes what the hook returns beside its analysis, in a fixed order. (1) The text of the content rules (OMC_CONTENT_RULES) is
- * added to the message; the rules read the original result, which the caller passes in `contentRules` already matched. (2) With
- * OMC_REDACT_TOOL_OUTPUT=1 the message, now with that text, is masked with the profile of the result. (3) The replacement of the
- * tool result is present only when masking changed something. A failure of the masking of the result replaces the result with the
- * notice, and a failure of the masking of the message replaces the message with it: no text is returned unmasked. Each failure gets
- * a log row. Returns `{ message, updatedToolOutput, rows }`; `rows` are the redaction log rows the caller
- * writes. A tool in NO_REPLACE keeps its result and gets a notice instead. `contentRules` is `{ text, commit }` or null; commit runs
- * once the text is part of the message.
+ * Composes what the hook returns beside its analysis, in a fixed order. (1) With OMC_REDACT_TOOL_OUTPUT=1 the tool result is masked
+ * first, so a credential is masked before the element tree of a computer-use result is cut. (2) With OMC_COMPUTER=1 the element tree
+ * of that result is cut (computer-observe.mjs). (3) The text of the content rules (OMC_CONTENT_RULES) is added to the message; the
+ * rules read the original result, which the caller passes in `contentRules` already matched. (4) With OMC_REDACT_TOOL_OUTPUT=1 the
+ * message, now with that text, is masked with the profile of the result. (5) The replacement of the tool result is present only
+ * when the cut or the masking changed something. A failure of the cut skips it, with a notice and a log row, and the result stays
+ * masked when OMC_REDACT_TOOL_OUTPUT=1. A failure of the content rules is caught by the caller before this call, which skips them
+ * without a notice. A failure of the masking of the result replaces the result with the notice, and a failure of the masking of
+ * the message replaces the message with it: no text is returned unmasked. Returns `{ message, updatedToolOutput, rows }`; `rows` are the redaction log rows the caller writes.
+ * A tool in NO_REPLACE keeps its result and gets a notice instead. `contentRules` is `{ text, commit }` or null; commit runs once
+ * the text is part of the message.
  */
 export function composeToolOutput(data, message = '', { budgetMs = REDACT_BUDGET_MS, contentRules = null } = {}) {
   const composed = { message, updatedToolOutput: undefined, rows: [] };
   const text = contentRules?.text ? combineMessages(message, contentRules.text) : message;
   if (contentRules?.text) contentRules.commit();
-  if (process.env.OMC_REDACT_TOOL_OUTPUT !== '1') {
-    composed.message = text;
-    return composed;
-  }
-
   const toolName = data.tool_name || data.toolName || '';
   const rawResponse = data.tool_response || data.toolOutput || '';
   const notices = [];
+  // The cut of the element tree. A failure keeps the value as it is and adds a notice and a log row.
+  const cut = (value) => {
+    if (!computerUseEnabled()) return { changed: false, value };
+    try {
+      return observeComputerResult(toolName, value);
+    } catch {
+      notices.push(CUT_FAILED_NOTICE);
+      composed.rows.push({ tool_name: toolName, reason: 'cut-error' });
+      return { changed: false, value };
+    }
+  };
+
+  if (process.env.OMC_REDACT_TOOL_OUTPUT !== '1') {
+    const observed = cut(rawResponse);
+    if (observed.changed && !NO_REPLACE.has(toolName)) composed.updatedToolOutput = replacementValue(toolName, observed.value);
+    composed.message = combineMessages(text, ...notices);
+    return composed;
+  }
+
+  // The masking runs on the result as the host sent it, so the cut below only sees masked text.
   try {
     const result = redactToolResponse(toolName, rawResponse, { budgetMs });
     if (NO_REPLACE.has(toolName)) {
@@ -1514,7 +1536,8 @@ export function composeToolOutput(data, message = '', { budgetMs = REDACT_BUDGET
       }
     } else {
       if (result.unscanned > 0) composed.rows.push({ tool_name: toolName, size: result.unscanned, reason: 'budget' });
-      if (result.changed) composed.updatedToolOutput = result.value;
+      const observed = cut(result.value);
+      if (result.changed || observed.changed) composed.updatedToolOutput = observed.value;
     }
   } catch {
     notices.push(REDACT_FAILED_NOTICE);
@@ -1602,7 +1625,7 @@ async function main() {
     const { clipped: clippedToolOutput, wasTruncated } = clipToolOutputForAnalysis(toolName, toolOutput);
     const sessionId = data.session_id || data.sessionId || 'unknown';
     // The finished tool answers its own pending permission or question only; a parallel call leaves another entry in place.
-    clearDeckEntry(data.session_id || data.sessionId, { toolUseId: data.tool_use_id || data.toolUseId || null, toolName: data.tool_name || data.toolName || null });
+    clearDeckEntry(data.session_id || data.sessionId, { toolUseId: data.tool_use_id || data.toolUseId || null, toolName: data.tool_name || data.toolName || null, toolInput: data.tool_input || data.toolInput || null });
     setJevSessionId(data.session_id || data.sessionId, data.agent_id || data.agentId);
     const directory = data.cwd || data.directory || process.cwd();
     const toolInput = data.tool_input || data.toolInput || {};
