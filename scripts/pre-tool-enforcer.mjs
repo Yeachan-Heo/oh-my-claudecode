@@ -4259,25 +4259,31 @@ async function main() {
     // GitHub MCP write. A push whose commits cannot be read is refused: the check is not skipped.
     if (process.env.OMC_PUBLIC_BOUNDARY === '1') {
       const { publicBoundaryDenial } = await import('./lib/public-boundary.mjs');
-      // A sandbox call is judged as the Bash command of its bash programs: the commands of a batch, in order, one per line.
-      const boundaryCall = SANDBOX_TOOL_PATTERN.test(toolName)
-        ? { toolName: 'Bash', toolInput: { command: sandboxRuns(toolName, data.tool_input ?? data.toolInput).filter((run) => run.language === 'bash').map((run) => run.code).join('\n') } }
+      // A sandbox call is judged as the bash programs of its call: each command of a batch is one program, read on its own.
+      const isSandbox = SANDBOX_TOOL_PATTERN.test(toolName);
+      const boundaryCall = isSandbox
+        ? { toolName: 'Bash', toolInput: {}, commands: sandboxRuns(toolName, data.tool_input ?? data.toolInput).filter((run) => run.language === 'bash').map((run) => run.code) }
         : { toolName, toolInput: data.tool_input ?? data.toolInput ?? {} };
-      const boundaryReason = publicBoundaryDenial({
-        ...boundaryCall,
-        cwd: directory,
-        configPath: join(getClaudeConfigDir(), '.omc-config.json'),
-      });
-      if (boundaryReason) {
-        emitPreToolUseOutput({
-          continue: true,
-          hookSpecificOutput: {
-            hookEventName: 'PreToolUse',
-            permissionDecision: 'deny',
-            permissionDecisionReason: denialReasonWithCounter('public-boundary', boundaryReason, data, stateDir),
-          },
-        }, data);
-        return;
+      // The runner of a sandbox call works in the Git top-level of the server's directory, which the hook cannot read for certain:
+      // the call is judged in the session directory and in the project root (patchWriterRoot), and a denial in either one denies it.
+      const boundaryDirs = isSandbox ? [...new Set([directory, patchWriterRoot(directory)])] : [directory];
+      for (const boundaryDir of boundaryDirs) {
+        const boundaryReason = publicBoundaryDenial({
+          ...boundaryCall,
+          cwd: boundaryDir,
+          configPath: join(getClaudeConfigDir(), '.omc-config.json'),
+        });
+        if (boundaryReason) {
+          emitPreToolUseOutput({
+            continue: true,
+            hookSpecificOutput: {
+              hookEventName: 'PreToolUse',
+              permissionDecision: 'deny',
+              permissionDecisionReason: denialReasonWithCounter('public-boundary', boundaryReason, data, stateDir),
+            },
+          }, data);
+          return;
+        }
       }
     }
 
