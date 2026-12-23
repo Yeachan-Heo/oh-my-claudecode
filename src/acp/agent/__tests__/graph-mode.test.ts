@@ -76,6 +76,18 @@ function runDirs(cwd: string): string[] {
 }
 
 describe('graph mode of the ACP agent (E26b-07 step 7)', () => {
+  it('advertises no mcpCapabilities and reports no modes, because a graph session has no conversation', async () => {
+    const agent = new AgentHarness(ENV, { graph: draft });
+    const init = await agent.request('initialize', { protocolVersion: 1 });
+    expectNoError(init);
+    expect(init.result.agentCapabilities.mcpCapabilities).toBeUndefined();
+
+    const created = await agent.request('session/new', { cwd: workdir(), mcpServers: [] });
+    expectNoError(created);
+    expect(created.result.modes).toBeUndefined();
+    await agent.close();
+  });
+
   it('runs the graph once per prompt and answers with the final node output', async () => {
     const cwd = workdir();
     const agent = new AgentHarness(ENV, { graph: draft });

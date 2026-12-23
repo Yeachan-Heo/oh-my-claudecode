@@ -111,7 +111,8 @@ describe('session/list, close, resume and fork (E26b-07 step 2)', () => {
 
     const resumed = await agent.request('session/resume', { sessionId, cwd, mcpServers: [] });
     expectNoError(resumed);
-    expect(resumed.result).toEqual({});
+    expect(resumed.result.modes.currentModeId).toBe('default');
+    expect(resumed.result.modes.availableModes.map((mode: { id: string }) => mode.id)).toEqual(['default', 'acceptEdits', 'plan']);
     expect(lastControl().options.resume).toBe('s3');
     expect(lastControl().options.forkSession).toBeUndefined();
     expect(agent.updates()).toHaveLength(updatesBefore);
@@ -233,6 +234,7 @@ describe('session/list, close, resume and fork (E26b-07 step 2)', () => {
     expectNoError(forked);
     const forkedId = forked.result.sessionId as string;
     expect(forkedId).not.toBe(sessionId);
+    expect(forked.result.modes.currentModeId).toBe('default');
     expect(lastControl().options.resume).toBe('s4');
     expect(lastControl().options.forkSession).toBe(true);
 

@@ -71,6 +71,9 @@ the client's own ACP documentation for the file and the keys.
   `allow_always` and `reject_always`. An `always` answer applies to that tool, whatever its input, for the rest of
   the thread; the options are named accordingly (`Always allow Bash in this thread`). A cancelled request, no answer
   or a closed connection denies the tool.
+- `session/new`, `session/load`, `session/resume` and `session/fork` return `modes`. `modes.currentModeId` is the
+  permission mode of the session's profile (`default` without one). `availableModes` lists `default`, `acceptEdits` and
+  `plan`, and `dontAsk` too when it is the current mode.
 - `session/set_mode` takes `default`, `acceptEdits` or `plan`.
 - `session/set_model` takes `modelId`. `session/set_config_option` takes `configId` `model` (a model id) or
   `thinking` (`default`, or a positive thinking budget in tokens).
@@ -91,7 +94,7 @@ Incoming lines larger than `OMC_ACP_MAX_MESSAGE_BYTES` (default 64 MiB) end the 
 
 `omc acp agent --profile <name>` applies a model profile from `modelProfiles` to every session. Its `main`
 model is the session model. Its `permissionMode` (`default`, `acceptEdits`, `plan` or `dontAsk`) replaces the
-mode `default` that a session otherwise starts in. Its `role` names an OMC agent, for example `executor`, whose prompt is added to the
+mode `default` that a session otherwise starts in, and it is the `currentModeId` the session reports. Its `role` names an OMC agent, for example `executor`, whose prompt is added to the
 system prompt. An unknown profile or role, and a malformed profile, stops the agent before it serves the editor.
 Other profiles in the config are not checked until a session selects them. The profile is read from the directory
 the process starts in (the editor's workspace, for most editors), not from each session's `cwd`.
@@ -104,7 +107,8 @@ directory of the session. A failed run is an error of the prompt. `session/cance
 prompt before its next node starts: a node already running finishes, and the prompt ends as `cancelled`.
 A graph session has no Claude conversation: `session/set_model`, `session/set_mode`,
 `session/set_config_option`, `session/load`, `session/list`, `session/resume` and `session/fork` do not apply to it
-and are not advertised, and an approval gate is denied. The descriptor path is resolved against the process
+and are not advertised, and an approval gate is denied. Graph mode also advertises no `mcpCapabilities` (its
+`mcpServers` are not used), and no session reports `modes`. The descriptor path is resolved against the process
 directory, like the profile.
 
 Both flags need `OMC_ACP_AGENT=1`.

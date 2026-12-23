@@ -108,10 +108,12 @@ describe('profile of the ACP agent (E26b-07 step 7)', () => {
 
   it('session/new applies the profile to the SDK query', async () => {
     const agent = new AgentHarness(ENV, { profile: { model: 'haiku', permissionMode: 'plan', rolePrompt: 'Role text' } });
-    expectNoError(await agent.request('session/new', { cwd: tempDir, mcpServers: [] }));
+    const created = await agent.request('session/new', { cwd: tempDir, mcpServers: [] });
+    expectNoError(created);
 
     const options = queryControls[0].options;
     expect(options.model).toBe('haiku');
+    expect(created.result.modes.currentModeId).toBe('plan');
     expect(options.permissionMode).toBe('plan');
     expect(options.systemPrompt).toContain('## Role');
     expect(options.systemPrompt.endsWith('Role text')).toBe(true);
@@ -120,13 +122,30 @@ describe('profile of the ACP agent (E26b-07 step 7)', () => {
 
   it('without a profile the session keeps the default permission mode and no model override', async () => {
     const agent = new AgentHarness(ENV);
-    expectNoError(await agent.request('session/new', { cwd: tempDir, mcpServers: [] }));
+    const created = await agent.request('session/new', { cwd: tempDir, mcpServers: [] });
+    expectNoError(created);
 
     const options = queryControls[0].options;
     expect(options.permissionMode).toBe('default');
+    expect(created.result.modes.currentModeId).toBe('default');
+    expect(created.result.modes.availableModes.map((mode: { id: string }) => mode.id)).toEqual(['default', 'acceptEdits', 'plan']);
     expect(options.model).toBeUndefined();
     expect(options.systemPrompt).not.toContain('## Role');
     await agent.close();
+  });
+
+  it('session/new reports the profile permission mode as the current mode, and dontAsk only as that mode', async () => {
+    for (const permissionMode of ['acceptEdits', 'plan', 'dontAsk'] as const) {
+      const agent = new AgentHarness(ENV, { profile: { permissionMode } });
+      const created = await agent.request('session/new', { cwd: tempDir, mcpServers: [] });
+      expectNoError(created);
+
+      expect(created.result.modes.currentModeId).toBe(permissionMode);
+      const ids = created.result.modes.availableModes.map((mode: { id: string }) => mode.id);
+      expect(ids).toContain(permissionMode);
+      expect(ids.includes('dontAsk')).toBe(permissionMode === 'dontAsk');
+      await agent.close();
+    }
   });
 
   it('refuses an unknown --profile before the agent serves the editor', async () => {

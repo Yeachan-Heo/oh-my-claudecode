@@ -8,6 +8,7 @@ import { isAbsolute, join } from 'node:path';
 import type { Readable, Writable } from 'node:stream';
 import type { McpServerConfig, PermissionMode } from '@anthropic-ai/claude-agent-sdk';
 import { readTranscript } from '../../../scripts/lib/transcript-reader.mjs';
+import type { ProfilePermissionMode } from '../../shared/types.js';
 import { getClaudeConfigDir } from '../../utils/config-dir.js';
 import { encodeProjectPath } from '../../utils/encode-project-path.js';
 import type { GraphDescriptor } from '../../graph/types.js';
@@ -22,12 +23,22 @@ import { AcpError, JsonRpcError, JsonRpcPeer, maxMessageBytes } from '../jsonrpc
 /** Modes an editor can pick (session/set_mode), mapped to the SDK permission modes. */
 const MODES: readonly PermissionMode[] = ['default', 'acceptEdits', 'plan'];
 
-/** Names of the modes, shown by the editor in session/new and session/load. */
-const MODE_NAMES: Record<string, string> = { default: 'Default', acceptEdits: 'Accept Edits', plan: 'Plan' };
+/** Names of the modes, shown by the editor in the mode state of a session. */
+const MODE_NAMES: Record<string, string> = {
+  default: 'Default',
+  acceptEdits: 'Accept Edits',
+  plan: 'Plan',
+  dontAsk: "Don't Ask",
+};
 
-/** The mode state of a new or loaded session: the SDK starts every session in the default mode. */
-function modeState(): unknown {
-  return { currentModeId: 'default', availableModes: MODES.map((id) => ({ id, name: MODE_NAMES[id] })) };
+/**
+ * The mode state of a session with a conversation. It starts in the permission mode of its profile, default without one.
+ * dontAsk is listed only as the current mode, because session/set_mode does not take it.
+ */
+function modeState(profileMode: ProfilePermissionMode | undefined): unknown {
+  const current = profileMode ?? 'default';
+  const ids: string[] = current === 'dontAsk' ? [...MODES, 'dontAsk'] : [...MODES];
+  return { currentModeId: current, availableModes: ids.map((id) => ({ id, name: MODE_NAMES[id] })) };
 }
 
 export interface AcpAgentIo {
@@ -159,7 +170,8 @@ class AcpAgentServer {
       agentCapabilities: {
         loadSession: !graph,
         sessionCapabilities: graph ? { close: {} } : { list: {}, fork: {}, resume: {}, close: {} },
-        mcpCapabilities: { http: true, sse: true },
+        // Graph mode starts no conversation, so it neither uses the mcpServers an editor sends nor advertises mcpCapabilities.
+        ...(graph ? {} : { mcpCapabilities: { http: true, sse: true } }),
       },
       authMethods: [],
     };
@@ -171,7 +183,13 @@ class AcpAgentServer {
     const now = new Date().toISOString();
     const record: AgentSessionRecord = { id: randomUUID(), cwd, createdAt: now, updatedAt: now };
     this.start(record, mcpServers);
-    return { sessionId: record.id, modes: modeState() };
+    return { sessionId: record.id, ...this.modesOf() };
+  }
+
+  /** The modes of a session with a conversation. A graph session has no conversation, so it reports no modes. */
+  private modesOf(): Record<string, unknown> {
+    if (this.settings.graph !== undefined) return {};
+    return { modes: modeState(this.settings.profile?.permissionMode) };
   }
 
   /**
@@ -187,14 +205,14 @@ class AcpAgentServer {
       const { entries } = await readTranscript(transcript);
       for (const update of historyUpdates(entries)) this.peer.notify('session/update', { sessionId: record.id, update });
     }
-    return { modes: modeState() };
+    return this.modesOf();
   }
 
   /** session/resume: continues the saved Claude session like session/load, without replaying its transcript. */
   private async resumeSession(params: unknown): Promise<unknown> {
     const { record, resume, mcpServers } = this.savedSession(params);
     await this.reopen(record, mcpServers, resume);
-    return {};
+    return this.modesOf();
   }
 
   /** session/fork: a new session that starts from the saved Claude session and leaves the original as it is. */
@@ -203,7 +221,7 @@ class AcpAgentServer {
     const now = new Date().toISOString();
     const record: AgentSessionRecord = { id: randomUUID(), cwd: source.cwd, createdAt: now, updatedAt: now };
     this.start(record, mcpServers, { resume, forkSession: true });
-    return { sessionId: record.id };
+    return { sessionId: record.id, ...this.modesOf() };
   }
 
   /** session/close: cancels a running turn and ends the live session. The saved record stays, so it can be loaded again. */
