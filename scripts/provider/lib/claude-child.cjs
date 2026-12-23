@@ -105,8 +105,15 @@ function startChild({ binary, args, env, cwd, prompt }) {
 // rejects: a start error is in `error`, the caller decides what it means. `binary` replaces the claude executable of childBinary.
 function runClaudeChild({ env, role, model, prompt, timeoutMs = CHILD_TIMEOUT_MS, binary = childBinary(env) }) {
   return new Promise((resolve) => {
-    const workDir = mkdtempSync(join(tmpdir(), 'claude-child-'));
-    const cleanEnv = childEnv(env);
+    let workDir;
+    let cleanEnv;
+    try {
+      workDir = mkdtempSync(join(tmpdir(), 'claude-child-'));
+      cleanEnv = childEnv(env);
+    } catch (error) {
+      resolve({ code: null, signal: null, stdout: '', stderr: '', timedOut: false, error: error.code || error.message });
+      return;
+    }
     let stdout = '';
     let stderr = '';
     let timedOut = false;

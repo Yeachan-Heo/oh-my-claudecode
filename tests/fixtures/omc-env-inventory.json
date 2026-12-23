@@ -290,6 +290,10 @@
       "class": "public"
     },
     {
+      "name": "OMC_FLEET_AUTO_RELEASE_DAYS",
+      "class": "public"
+    },
+    {
       "name": "OMC_FLEET_GH_PID_FILE",
       "class": "internal"
     },
@@ -955,6 +959,10 @@
     },
     {
       "name": "OMC_SESSION_ID",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_SESSION_OWNER_PID",
       "class": "internal"
     },
     {

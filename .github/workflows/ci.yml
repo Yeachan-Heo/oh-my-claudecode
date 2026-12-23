@@ -97,6 +97,13 @@ jobs:
       - name: Install dependencies
         run: npm ci
 
+      # The live test (CHROME_PATH) is skipped when no Chrome is named. This step names the runner's Chrome and fails the job
+      # when it is missing, so the live test cannot be skipped in silence.
+      - name: Name Chrome for the live browser test
+        run: |
+          test -x /usr/bin/google-chrome
+          echo "CHROME_PATH=/usr/bin/google-chrome" >> "$GITHUB_ENV"
+
       - name: Run browser launcher suites
         run: npx vitest run tests/scripts/browser-mcp.test.ts
 
@@ -153,6 +160,7 @@ jobs:
           src/hooks/rules-injector/finder-github-instructions.test.ts
           src/__tests__/windows-prompt-hook-runner.test.ts
           src/__tests__/provider/advisor.test.mjs
+          src/__tests__/png-resize.test.ts
           src/__tests__/run-cjs-generic-timeout.test.ts
           src/__tests__/run-cjs-windows-stdio-contract.test.ts
           src/__tests__/release-boundary.test.ts
@@ -171,6 +179,12 @@ jobs:
           npx vitest run --fileParallelism=false
           src/lib/__tests__/atomic-write.test.ts
           -t "legacy.*lock"
+
+      # The nested-snapshot case has a file of its own: the rest of local-worktree.test.ts uses mkfifo and symlinks.
+      - name: Run Windows sandbox nested-snapshot test
+        run: >-
+          npx vitest run --fileParallelism=false
+          src/features/sandbox/__tests__/local-worktree-nested-snapshot.test.ts
 
   native-fusion:
     name: Native fusion (Node ${{ matrix.node }}, ${{ matrix.os }})
@@ -322,6 +336,10 @@ jobs:
 
       - name: Install dependencies
         run: npm ci
+
+      # The shipping gate requires bridge/repo-map-refresh.cjs; it is gitignored, so a clean checkout builds it here.
+      - name: Generate repo map refresh bundle
+        run: node scripts/build-repo-map-refresh.mjs
 
       - name: Verify committed plugin shipping surface
         run: npm run plugin:shipping:verify
@@ -633,6 +651,9 @@ jobs:
           git cat-file -e HEAD:.github/release-body.md
           test -s .github/release-body.md
           cp .github/release-body.md "$RUNNER_TEMP/release-notes.md"
+
+      - name: Generate repo map refresh bundle
+        run: node scripts/build-repo-map-refresh.mjs
 
       - name: Verify plugin shipping surface
         run: npm run plugin:shipping:verify

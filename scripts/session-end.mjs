@@ -12,6 +12,21 @@ export async function runSessionEndHook() {
     console.log(JSON.stringify(fallback));
     return;
   }
+  // The team hand-over marker is the first action: the SessionStart of the successor session may run while the rest of this hook is still going.
+  // One load of the foreground bootstrap serves both the marker and the publish below. A failed load leaves it undefined.
+  let foreground;
+  try {
+    foreground = await import('../dist/hooks/session-end/foreground-bootstrap.js');
+    foreground.recordTeamLeaderTransition(frame.value.cwd, frame.value.session_id, frame.value.reason);
+  } catch (error) {
+    console.error('[session-end] Team leader transition marker not recorded:', error?.message ?? error);
+  }
+  if (process.env.OMC_KEEP_AWAKE === '1') {
+    try {
+      const { releaseLease } = await import('./lib/keep-awake.mjs');
+      releaseLease(frame.value.session_id);
+    } catch { /* keep-awake never breaks the hook */ }
+  }
   // The wiki capture intent is sealed first. The core bootstrap below starts the one worker, after both intents are durable.
   // An exception in one part does not skip the other. The run.cjs budget ending the process does skip the rest.
   try {
@@ -30,8 +45,8 @@ export async function runSessionEndHook() {
     console.error('[session-end] Wiki capture intent not sealed:', error?.message ?? error);
   }
   try {
-    const { publishSessionEndBootstrap } = await import('../dist/hooks/session-end/foreground-bootstrap.js');
-    console.log(JSON.stringify(await publishSessionEndBootstrap(frame.value)));
+    // With no loaded module the property read throws, and the catch prints the fallback.
+    console.log(JSON.stringify(await foreground.publishSessionEndBootstrap(frame.value)));
   } catch {
     console.log(JSON.stringify(fallback));
   }
