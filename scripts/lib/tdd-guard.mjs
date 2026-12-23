@@ -11,7 +11,7 @@
 // State: one file per session, tdd-guard.json under the state root (resolveSessionStatePathsForHook). Every write takes the
 // state lock and is atomic. Each stamp is a millisecond time that is strictly greater than every stamp already in the file,
 // so two events in the same millisecond keep their order. The decision reads the file only. Every failure lets the call through.
-import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { basename, dirname, extname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { atomicWriteFileSync, withStateFileLockSync } from './atomic-write.mjs';
 import { bashWriteTargets, anyPathJudge } from './bash-write-targets.mjs';
@@ -98,6 +98,24 @@ export function bashWriteRels(command, cwd) {
 
 // The hardening keeps every path a command names, the metadata changes too: chmod, touch and the other metadata commands change the guard files as well.
 const hardeningJudge = { ...anyPathJudge, keep: () => true };
+
+// The judge of the file edit claims (OMC_FILE_LOCKS=1): the hardening's paths, with the file that a copy or move writes into a directory named after
+// its source, and no claim of the directory of an archive extraction (bash-write-targets.mjs, namesEntries).
+const claimJudge = {
+  ...hardeningJudge,
+  namesEntries: true,
+  isDirectory: (path) => {
+    try { return statSync(path).isDirectory(); } catch { return false; }
+  },
+};
+
+/** The paths a Bash command claims for the file edit claims, as `{what, path}`; the unread ones are not listed. */
+export function absoluteClaimTargets(data, cwd) {
+  if (typeof cwd !== 'string') return [];
+  const command = data?.tool_input?.command ?? data?.toolInput?.command;
+  if (typeof command !== 'string' || command.trim() === '') return [];
+  return bashWriteTargets(tokenizeBash(command), { cwd, judge: claimJudge }).filter((t) => !t.unread).map((t) => ({ what: t.what, path: t.path }));
+}
 
 /**
  * The writes of a write tool call (Write, Edit, MultiEdit, NotebookEdit) or a Bash command, whatever their place, as `{what, path}`: `what` is the

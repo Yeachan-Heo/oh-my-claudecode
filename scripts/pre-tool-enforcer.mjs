@@ -49,7 +49,7 @@ import { generatedFileMarker } from './lib/generated-file-guard.mjs';
 import { isAskContractOn, readDeepInterviewState, validateAsk } from './lib/ask-contract.mjs';
 import { isBroadDirectory } from './lib/broad-directory.mjs';
 import { claimFile, fileLocksOn, unclaimFile } from './lib/file-edit-claims.mjs';
-import { absoluteWriteTargets, bashWriteRels, isGuardedSource, isTddSkill, readTddRules, readTddState, recordTddFields, relativeWritePath, tddStateTarget, TDD_STATE_FILE, TDD_STATE_NAME, TDD_WRITE_TOOLS, tddGuardMode, tddModelOn, tddStateOn, tddWriteRefusal } from './lib/tdd-guard.mjs';
+import { absoluteClaimTargets, bashWriteRels, isGuardedSource, isTddSkill, readTddRules, readTddState, recordTddFields, relativeWritePath, tddStateTarget, TDD_STATE_FILE, TDD_STATE_NAME, TDD_WRITE_TOOLS, tddGuardMode, tddModelOn, tddStateOn, tddWriteRefusal } from './lib/tdd-guard.mjs';
 
 // Inlined from src/config/models.ts — avoids a dist/ import so the hook works
 // before a build and stays consistent with the TypeScript source.
@@ -3341,7 +3341,7 @@ async function recordAgentFileOwnership(directory, agentId, target, sessionId) {
 const PSEUDO_DEVICE = /^\/dev\/(?:null|zero|full|random|urandom|stdout|stderr|tty|fd\/\d+|tcp\/.+|udp\/.+)$/;
 
 function fileEditTargets(toolName, data, directory) {
-  const targets = toolName === 'Bash' ? absoluteWriteTargets('Bash', data, directory).map((found) => found.path) : [writeTargetPath(toolName, data, directory)];
+  const targets = toolName === 'Bash' ? absoluteClaimTargets(data, directory).map((found) => found.path) : [writeTargetPath(toolName, data, directory)];
   return targets.filter((target) => typeof target === 'string' && target !== '/dev' && !PSEUDO_DEVICE.test(target));
 }
 

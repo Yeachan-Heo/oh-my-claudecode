@@ -503,7 +503,7 @@ function extraCommand(name, args) {
     if (shorts.some((c) => 'lhvV'.includes(c)) || longs.some((l) => l === '--list' || l === '--help' || l === '--version')) return null;
     return partedReadsOnly(operands.slice(operands[0]?.startsWith('/') ? 1 : 0)) ? null : firstChanged(operands);
   }
-  if (name === 'tar' || name === 'gtar' || name === 'bsdtar') return hit(tarExtractDir(args, name));
+  if (name === 'tar' || name === 'gtar' || name === 'bsdtar') return activeJudge.namesEntries ? null : hit(tarExtractDir(args, name)); // the claim judge claims no directory of an extraction
   if (name === 'unzip') {
     // the options come before the archive (the first word that is no option); after it every word is a pattern for a member, even one that looks like an option,
     // except -x with the patterns to leave out up to the next word with a dash, and -d with its directory
@@ -523,6 +523,7 @@ function extraCommand(name, args) {
       else { skipping = false; members.push(a); }
     }
     if (!dirs.length && typeof scanCwd === 'string') dirs.push(scanCwd); // without -d the members go to the directory of the session
+    if (activeJudge.namesEntries) return null; // the claim judge claims no directory of an extraction: the file names are not read
     for (const value of dirs) { const f = hit(changedIn(value)); if (f) return f; }
     return takeEach(name, archiveTargets(dirs.map((d) => (d.startsWith('/') || typeof scanCwd !== 'string' ? d : posix.join(scanCwd, d))).filter((d) => d.startsWith('/')).map((d) => posix.normalize(d)), shorts.includes('j') ? [] : members)); // -j drops the directories of the members
   }
@@ -544,6 +545,23 @@ const shellOf = (text, depth) => {
   return scanTokens(t.tokens, t.heredocs, depth + 1) ?? scanHeredocs(t.heredocs, depth + 1);
 };
 
+// The commands whose first operand is a mode (chmod, chattr) or an owner or group (chown, chgrp), not a file, unless --reference is given.
+const MODE_OPERAND = new Set(['chattr', 'chmod', 'chown', 'chgrp']);
+
+// The claim judge (namesEntries) names the file that a copy, move, link or install writes into a directory: the base name of each source.
+// A target is entered when the command gave it as a directory option, with a trailing slash, or when it is an existing directory. A source
+// that ends with a slash under rsync (which copies its contents) or holds an unread word names no file, so no claim is taken for it.
+function intoTarget(target, resolved, sources, fromDirOption, keepSlash) {
+  if (!(fromDirOption || target.endsWith('/') || activeJudge.isDirectory(resolved))) return [resolved];
+  const names = [];
+  for (const source of sources) {
+    if (typeof source !== 'string' || source === '' || source.includes('\u0000') || (keepSlash && source.endsWith('/'))) continue;
+    const base = posix.basename(source.replace(/\/+$/, ''));
+    if (base !== '' && base !== '.' && base !== '..') names.push(posix.join(resolved, base));
+  }
+  return names;
+}
+
 // A finding { what, path } when the command `name args` changes a path under /dev; fed: scripts fed to it on stdin.
 function writeCommand(name, args, fed, depth) {
   const hit = (path) => { // a path is a finding; a finding already taken passes
@@ -559,7 +577,8 @@ function writeCommand(name, args, fed, depth) {
     return null;
   };
   if (Object.hasOwn(WRITE_EVERY_OPERAND, name)) {
-    const { opts, operands } = splitArgs(args, WRITE_EVERY_OPERAND[name]);
+    const { opts, operands: all } = splitArgs(args, WRITE_EVERY_OPERAND[name]);
+    const operands = activeJudge.namesEntries && MODE_OPERAND.has(name) && !opts.includes('--reference') ? all.slice(1) : all;
     const follow = !WRITE_ACTS_ON_LINK.has(name) && !(WRITE_NO_DEREF.has(name) && changesLinkItself(opts, name));
     const kind = WRITE_METADATA.has(name) ? 'metadata' : 'changed';
     for (const p of operands) {
@@ -578,6 +597,15 @@ function writeCommand(name, args, fed, depth) {
     const sources = dirs.length ? operands : operands.slice(0, -1);
     const targets = dirs.length ? dirs : operands.slice(-1);
     const entered = noTargetDir(shorts, longs) ? false : 'dir'; // with -T the target is replaced even when it is a link to a directory
+    if (activeJudge.namesEntries) { // the claim judge: a move into a directory claims the file it writes there
+      const moved = firstChanged(sources, false);
+      if (moved) return moved;
+      for (const t of targets) {
+        const d = changedIn(t, entered, true);
+        for (const p of d ? intoTarget(t, d, sources, dirs.includes(t), false) : []) { const f = hit(p); if (f) return f; }
+      }
+      return null;
+    }
     return hit(firstChanged(sources, false) ?? targets.map((t) => changedIn(t, entered, true)).find(Boolean)); // a source link is moved itself, a target link to a directory is entered
   }
   if (name === 'cp' || name === 'install' || name === 'ln' || name === 'link' || name === 'rsync') {
@@ -587,11 +615,17 @@ function writeCommand(name, args, fed, depth) {
     const dirs = values.filter(([key]) => isTargetDirOption(key)).map(([, value]) => value);
     const directories = name === 'install' && (shorts.includes('d') || longs.some((l) => longIs(l, '--directory', 5)));
     const targets = dirs.length ? dirs : directories ? operands : operands.length >= 2 ? [operands[operands.length - 1]] : [];
+    const sources = dirs.length ? operands : operands.slice(0, -1);
     // A plain cp onto /dev/null and the other pseudo devices only writes data into them, like a redirect. Options that attach attributes or replace the target (-a, -p, --preserve, -l, -s, -b, --remove-destination) stay refused.
     const plainCopy = name === 'cp' && !shorts.some((c) => 'aplsb'.includes(c)) && !longs.some((o) => /^--(?:archive|preserve|attributes-only|remove-destination|link|symbolic-link|backup)/.test(o));
     const replaces = noTargetDir(shorts, longs) || (name === 'ln' && (shorts.includes('n') || longs.some((o) => longIs(o, '--no-dereference', 6)))); // -T and ln -n: a link to a directory is replaced, not entered
     const follow = name === 'cp' && !longs.some((o) => longIs(o, '--remove-destination', 8)) ? true : replaces && name !== 'rsync' ? false : 'dir'; // cp writes through a link to a file, the others replace it
-    for (const p of targets) { const d = changedIn(p, follow, !plainCopy); if (d && !(plainCopy && activeJudge.sinkDevice(d))) { const f = hit(d); if (f) return f; } }
+    for (const p of targets) {
+      const d = changedIn(p, follow, !plainCopy);
+      if (!d || (plainCopy && activeJudge.sinkDevice(d))) continue;
+      const paths = activeJudge.namesEntries && !directories ? intoTarget(p, d, sources, dirs.includes(p), name === 'rsync') : [d];
+      for (const x of paths) { const f = hit(x); if (f) return f; }
+    }
     return null;
   }
   if (name === 'dd') {

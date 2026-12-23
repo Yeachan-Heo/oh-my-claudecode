@@ -316,6 +316,41 @@ describe('pre-tool hook (OMC_FILE_LOCKS=1)', () => {
     expect(claimCount()).toBe(1);
   });
 
+  it('claims the file a chmod names, not its mode operand, so two agents on different files do not block each other', () => {
+    trackerState('s1', { a1: 'running', a2: 'running' });
+    expect(decisionOf(hook({ tool_name: 'Bash', agent_id: 'a1', tool_input: { command: `chmod +x ${file('src/a.sh')}` } }))).toBeNull();
+    expect(decisionOf(hook({ tool_name: 'Bash', agent_id: 'a2', tool_input: { command: `chmod +x ${file('src/b.sh')}` } }))).toBeNull();
+    expect(claimCount()).toBe(2);
+  });
+
+  it('denies a chmod of a file another agent claimed, and no mode operand is claimed', () => {
+    trackerState('s1', { a1: 'running', a2: 'running' });
+    hook({ tool_name: 'Bash', agent_id: 'a1', tool_input: { command: `chmod +x ${file('src/a.sh')}` } });
+    expect(decisionOf(hook({ tool_name: 'Bash', agent_id: 'a2', tool_input: { command: `chmod 755 ${file('src/a.sh')}` } }))).toBe('deny');
+  });
+
+  it('claims the file a copy writes into a directory, not the directory, so two agents copying into one directory do not block each other', () => {
+    trackerState('s1', { a1: 'running', a2: 'running' });
+    expect(decisionOf(hook({ tool_name: 'Bash', agent_id: 'a1', tool_input: { command: `cp ${file('a.ts')} ${file('src')}/` } }))).toBeNull();
+    expect(decisionOf(hook({ tool_name: 'Bash', agent_id: 'a2', tool_input: { command: `cp ${file('b.ts')} ${file('src')}/` } }))).toBeNull();
+    expect(claimCount()).toBe(2);
+  });
+
+  it('denies a copy into a directory that overwrites a file another agent claimed', () => {
+    trackerState('s1', { a1: 'running', a2: 'running' });
+    hook(editOf('a1', 'src/x.ts'));
+    const denied = hook({ tool_name: 'Bash', agent_id: 'a2', tool_input: { command: `cp ${file('other/x.ts')} ${file('src')}/` } });
+    expect(decisionOf(denied)).toBe('deny');
+    expect(reasonOf(denied)).toContain('x.ts');
+  });
+
+  it('claims no directory of a tar extraction, since the member names are not read', () => {
+    trackerState('s1', { a1: 'running', a2: 'running' });
+    expect(decisionOf(hook({ tool_name: 'Bash', agent_id: 'a1', tool_input: { command: `tar -xf ${file('pkg.tar')} -C ${file('src')}` } }))).toBeNull();
+    expect(decisionOf(hook({ tool_name: 'Bash', agent_id: 'a2', tool_input: { command: `cp ${file('b.ts')} ${file('src')}/` } }))).toBeNull();
+    expect(claimCount()).toBe(1);
+  });
+
   it('claims a scratch file under /dev/shm, so a second agent is denied for it', () => {
     trackerState('s1', { a1: 'running', a2: 'running' });
     const scratch = `/dev/shm/omc-w2-e14-${process.pid}.txt`;
