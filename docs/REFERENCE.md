@@ -16,7 +16,7 @@ The plugin ships agents, skills, command files, and one configured MCP server. A
 - [Legacy MCP Team Runtime Tools (Deprecated)](#legacy-mcp-team-runtime-tools-deprecated-opt-in-only)
 - [Agents (19 Total)](#agents-19-total)
 - [Goal Workflow UX: `/goal`, Ralph, Team, Ultragoal](#goal-workflow-ux-goal-ralph-team-ultragoal)
-- [Skills (120 Total)](#skills-120-total)
+- [Skills (121 Total)](#skills-121-total)
 - [Slash Commands](#slash-commands)
 - [Shipyard Methodology](./shipyard.md) — governed delivery & shared harness map
 - [Claude Code `/goal` Adapter Design](#claude-code-goal-adapter-design)
@@ -413,6 +413,8 @@ If a remote host already exposes an MCP endpoint, add it to your MCP registry (o
   }
 }
 ```
+
+Sync rewrites only the fields the registry defines for a server. Fields it does not know (such as `cwd`, `oauth` or `headersHelper`) stay in `~/.claude.json`, and so do entries without a `command` or `url`. A server whose `command` or `url` changed in the registry takes the registry entry as a whole.
 
 This gives OMC a coherent remote connection surface for MCP-backed tools. It does **not** make all remote files magically appear as a local workspace, and it does **not** replace SSH for arbitrary shell access.
 
@@ -881,6 +883,7 @@ omc plan attest --checkbox-only        # tick changes of "- [ ]" / "- [x]" keep 
 omc plan attest --show                 # status of the default plan: none | match | changed
 omc plan attest --show --target root   # status of the legacy brief
 omc plan attest --clear --target <plan-id>
+omc plan attest path/to/prd.md --clear  # removes the registry entry of an explicit file
 ```
 
 Records the file's current text as its attested version in the project's plan attestation registry (`state/plan-attest.json` under the OMC state root). The record is a local hash, not a human approval.
@@ -891,7 +894,7 @@ Records the file's current text as its attested version in the project's plan at
 - `--target root` selects `.omc/ultragoal/brief.md`; `--target <plan-id>` selects `.omc/ultragoal/plans/<plan-id>/brief.md`. An unknown id exits 2 and changes nothing. `--target` and a file path are mutually exclusive.
 - Usage and selector errors exit 2; other errors exit 1. With several PRDs and no file or `--target`, the command exits 2 and lists them.
 
-The UserPromptSubmit notice for changed plans is off by default; set `OMC_PLAN_ATTEST_GUARD=1` to enable it (see [HOOKS.md](./HOOKS.md#userpromptsubmit)).
+The UserPromptSubmit notice for changed plans is off by default; set `OMC_PLAN_ATTEST_GUARD=1` to enable it (see [HOOKS.md](./HOOKS.md#userpromptsubmit)). An attested plan whose file is deleted or moved gets one note per session that says the attested plan is gone; its registry entry stays in `state/plan-attest.json` until `omc plan attest <file> --clear` removes it.
 
 ## Legacy MCP Team Runtime Tools (Deprecated, Opt-In Only)
 
@@ -1115,7 +1118,7 @@ Autopilot continues to own cancel, resume, cleanup, state inspection, HUD, and S
 
 V1 deliberately defers `stageModels` and all model/provider/role routing, inline/no-spawn execution, dynamic commands/modes/state files, arbitrary stages/prompts/plugins and control-flow extensions, and the separate custom-skill inline-array frontmatter parser mismatch. See [ADR 03487](./adr/03487-named-autopilot-stage-profiles.md) for the decision record.
 
-## Skills (120 Total)
+## Skills (121 Total)
 
 Includes bundled workflow, utility, domain, and compatibility skills. Runtime truth comes from the builtin skill loader scanning `skills/*/SKILL.md` and expanding aliases declared in frontmatter.
 
@@ -1154,6 +1157,7 @@ Marketplace/plugin installs compact the native plugin `skills/*/SKILL.md` files 
 | `create-verification-skill` | Generate the project's own verify skill: commands discovered by execution, with a feature map | `/oh-my-claudecode:create-verification-skill` |
 | `maintain-formal-verification-skill` | Re-sync an existing formal verification skill after the covered code changed | `/oh-my-claudecode:maintain-formal-verification-skill` |
 | `maintain-verification-skill` | Re-sync the project verify skill when its commands drift | `/oh-my-claudecode:maintain-verification-skill` |
+| `curate-skills`           | Manual-only review of learned skills: proposes merges and patches, applies only after the user agrees, backs up and archives instead of deleting | `/oh-my-claudecode:curate-skills`           |
 | `data-analysis`           | Analyze CSV, Parquet, or JSON with DuckDB SQL and Polars through Bash; compute before loading, report query, rows, and time | `/oh-my-claudecode:data-analysis`           |
 | `debug`                   | Diagnose the current OMC session or repository state                           | `/oh-my-claudecode:debug`                   |
 | `deep-interview`          | Socratic deep interview with ambiguity gating                                  | `/oh-my-claudecode:deep-interview`                |

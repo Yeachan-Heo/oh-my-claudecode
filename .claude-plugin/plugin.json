@@ -43,6 +43,7 @@
     "./skills/correct/",
     "./skills/create-formal-verification-skill/",
     "./skills/create-verification-skill/",
+    "./skills/curate-skills/",
     "./skills/data-analysis/",
     "./skills/debate/",
     "./skills/debug/",

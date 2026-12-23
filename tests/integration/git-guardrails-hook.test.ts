@@ -198,6 +198,31 @@ describe('git-guardrails hook', () => {
       'git checkout . (working-tree discard)',
     ],
     ['git --no-pager restore .', 'git restore . (working-tree discard)'],
+    // Hook bypass: commit and push with --no-verify (or -n on commit, also in a cluster). A push with the flag is blocked by its own label.
+    ['git commit --no-verify -m "msg"', 'git commit --no-verify'],
+    ['git commit -m "msg" --no-verify', 'git commit --no-verify'],
+    ['git commit -n -m msg', 'git commit --no-verify'],
+    ['git commit -nm msg', 'git commit --no-verify'],
+    ['git commit -an -m msg', 'git commit --no-verify'],
+    ['git commit --amend --no-v --no-edit', 'git commit --no-verify'],
+    ['git -C /tmp -c user.name=agent commit -n -m msg', 'git commit --no-verify'],
+    ["sh -c 'git commit --no-verify -m msg'", 'git commit --no-verify'],
+    ['echo --no-verify | xargs git commit -m msg', 'git commit --no-verify'],
+    // The value of -F and --message is the next word, so -n after them is still a flag. -u takes only an attached value, so -n after -um is a flag too.
+    ['git commit -F msg.txt -n', 'git commit --no-verify'],
+    ['git commit --message x --no-verify', 'git commit --no-verify'],
+    ['git commit -um -n', 'git commit --no-verify'],
+    // The flag after the value of -c, -t or a long value option is still a flag.
+    ['git commit -c HEAD -n', 'git commit --no-verify'],
+    ['git commit -t msg.txt -n', 'git commit --no-verify'],
+    ['git commit --author x --no-verify', 'git commit --no-verify'],
+    // A hook-bypass commit does not hide a destructive command later in the same line: the second detector reads the commit, the search goes on.
+    ['git commit -n -m x && git reset --hard', 'git reset --hard'],
+    // A commit option word that does not decode may be the flag: refused with its own label, as the flag itself is.
+    ["git commit $'--no-verif\\u0079' -m x", 'git commit with an ambiguous ANSI-C word to inspect'],
+    ["git commit $'-\\u006e' -m x", 'git commit with an ambiguous ANSI-C word to inspect'],
+    ['git push --no-verify origin main', 'git push'],
+    ['git push origin main --no-verify', 'git push'],
     // Allowed before the shared parser was added to the guard: a redirection glued to the subcommand or to an option, a
     // redirection before the command word, between the command word and the subcommand, or before the -c flag, and an
     // ANSI-C word. Bash runs each of them as the destructive command.
@@ -746,6 +771,14 @@ describe('git-guardrails hook', () => {
     expect(result.stderr).toContain('You do not have authority');
   });
 
+  it('refuses a hook-bypass commit with a message to run it without the flag, not a claim that it destroys state', async () => {
+    const result = await runHook('git commit -n -m x', enabled);
+    expect(result.code).toBe(2);
+    expect(result.stderr).toContain('blocked "git commit --no-verify"');
+    expect(result.stderr).toContain('Run the commit without --no-verify or -n');
+    expect(result.stderr).not.toContain('destroys or publishes');
+  });
+
   const allowed = [
     // The contrasts of the wrappers above: the wrapper is skipped and the command behind it is not destructive, or it is not git.
     'timeout 5 git status',
@@ -852,6 +885,44 @@ describe('git-guardrails hook', () => {
     'A[1]=x git status',
     'env A+=1 git status',
     'git add -A && git commit -m "fix: safe work"',
+    // A --no-verify or -n that is the value of -m or -F, or text in a quoted argument, is not the flag (the false positive that closed #1772).
+    'git commit -m "--no-verify"',
+    "git commit -m '-n'",
+    'git commit -am "--no-verify"',
+    'git commit -m -n',
+    'git commit -mn',
+    'git commit -m "docs: explain --no-verify"',
+    'git commit --no-edit -m msg -- -n',
+    'git commit --amend --no-edit',
+    'git log -n 5',
+    'git log -n 5 --oneline',
+    'git commit -m msg',
+    // The commit message is data: an ANSI-C value attached to -m, -am or --message= is not an option word, and a glued redirection is not a flag.
+    "git commit -m$'a\\tb'",
+    "git commit -am$'a\\n\\nb'",
+    "git commit --message=$'x\\u2014y'",
+    'git commit -q>/dev/null -m x',
+    // The value of -F, --message and -C is the next word, and -S takes only an attached value: none of these words is the flag.
+    'git commit -F -n',
+    'git commit --message --no-verify',
+    'git commit -C -n',
+    'git commit -Sn',
+    // The value of -c, -t and the long value options is the next word, whatever it is: a flag-looking value is not the flag.
+    'git commit -c --no-verify',
+    'git commit -t --no-verify',
+    'git commit --file --no-verify',
+    'git commit --author --no-verify',
+    'git commit --date --no-verify',
+    'git commit --template --no-verify',
+    'git commit --cleanup --no-verify',
+    'git commit --reuse-message --no-verify',
+    'git commit --reedit-message --no-verify',
+    'git commit --squash --no-verify',
+    'git commit --fixup --no-verify',
+    'git commit --trailer --no-verify',
+    'git commit --pathspec-from-file --no-verify',
+    'echo git commit --no-verify',
+    "printf '%s\\n' 'git commit -n'",
     'echo git push',
     'echo "git push"',
     "echo 'git push'",
@@ -900,6 +971,8 @@ describe('git-guardrails hook', () => {
     "git $'status'",
     "echo $'\\x70ush'",
     "git commit -m $'fix\\n\\nbody'",
+    // An undecodable escape in the value of -m is not read as an option word.
+    "git commit -m $'a\\qb'",
     // Regressions of the second detector: a descriptor redirection on a command that is not git, and a dry run in a group.
     'echo {fd}>x git push',
     '{ git push --dry-run; }',
@@ -914,6 +987,9 @@ describe('git-guardrails hook', () => {
     "cat <<'EOF'\ndon't $(( $(git push origin main) ))\nEOF",
     // The usual form of a commit message: a quoted here-document inside a command substitution inside double quotes.
     "git commit -m \"$(cat <<'EOF'\nit's $(git push origin main)\nEOF\n)\"",
+    // A quoted here-document body with an apostrophe and a quoted -n or --no-verify is data, not the flag.
+    "git commit -m \"$(cat <<'EOF'\nfix: the hook's \"head -n 5\" check\nEOF\n)\"",
+    "git commit -m \"$(cat <<'EOF'\nfix: don't run \"git log -n 5\" twice\nEOF\n)\"",
     "echo \"$(cat <<'EOF'\nit's $(echo hi)\nEOF\n)\"",
     // The same shape with other quoted delimiters, and with a parenthesis or '#' in the body of a substitution in an array assignment: the body is data.
     `git commit -m "$(cat <<"EOF"\nit's $(git push origin main)\nEOF\n)"`,
@@ -1490,6 +1566,33 @@ describe('git-guardrails hook', () => {
       expect(result.code).toBe(0);
     });
 
+    it('does not block git commit --no-verify during an unattended run (opt-in only)', async () => {
+      const dir = await dirWithActiveMode('autopilot', true);
+      for (const command of [
+        'git commit --no-verify -m msg',
+        'git commit -n -m msg',
+        "git commit $'--no-verif\\u0079' -m x",
+        'echo --no-verify | xargs git commit -m msg',
+      ]) {
+        const result = await runHook(command, {}, dir, 'guardrail-test');
+        expect(result.code, command).toBe(0);
+        expect(result.stderr, command).toBe('');
+      }
+    });
+
+    it('a commit before a destructive command does not hide that command from an unattended run', async () => {
+      const dir = await dirWithActiveMode('autopilot', true);
+      for (const [command, label] of [
+        ['git commit -n -m x && git push origin main', 'git push'],
+        ['git commit --no-verify -m x; git reset --hard', 'git reset --hard'],
+        ['echo --no-verify | xargs git commit -m x && git push', 'git push'],
+      ]) {
+        const result = await runHook(command, {}, dir, 'guardrail-test');
+        expect(result.code, command).toBe(2);
+        expect(result.stderr, command).toContain(`blocked "${label}"`);
+      }
+    });
+
     it('an active mode state still allows safe commands', async () => {
       const dir = await dirWithActiveMode('autopilot', true);
       const result = await runHook('git status', {}, dir, 'guardrail-test');
@@ -1667,6 +1770,29 @@ describe('git-guardrails snapshots of a dirty worktree (OMC_PRESERVE_DIRTY)', ()
 
     expect(result.code).toBe(0);
     expect(snapshots(repo)).toEqual([]);
+  });
+
+  it('snapshots the reset that follows git commit -n without the switch', async () => {
+    const repo = dirtyRepo();
+    const result = await runHook('git commit -n -m x && git reset --hard', preserve, repo);
+
+    expect(result.code).toBe(0);
+    expect(snapshots(repo)).toHaveLength(1);
+  });
+
+  it('blocks git commit -n with the switch and takes no snapshot first', async () => {
+    const env = { OMC_GIT_GUARDRAILS: '1', ...preserve };
+    for (const [command, label] of [
+      ['git commit -n -m x', 'git commit --no-verify'],
+      ["git commit $'-\\u006e' -m x", 'git commit with an ambiguous ANSI-C word to inspect'],
+    ] as const) {
+      const repo = dirtyRepo();
+      const result = await runHook(command, env, repo);
+
+      expect(result.code, command).toBe(2);
+      expect(result.stderr, command).toContain(`blocked "${label}"`);
+      expect(snapshots(repo), command).toEqual([]);
+    }
   });
 
   it('keeps the ignored and untracked files that git clean -fdx removes, copied with the same hashes', async () => {
