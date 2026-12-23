@@ -47,6 +47,14 @@ describe.skipIf(process.platform !== 'linux')('scripts/uninstall.sh', () => {
     expect(existsSync(installed)).toBe(true);
   });
 
+  it('removes the package root record that the standalone installer writes beside the skill helpers', () => {
+    mkdirSync(join(config, 'scripts', 'lib'), { recursive: true });
+    const record = join(config, 'scripts', 'lib', 'omc-package-root.json');
+    writeFileSync(record, `${JSON.stringify({ packageRoot: join(home, 'npm-package') })}\n`);
+    uninstall();
+    expect(existsSync(record)).toBe(false);
+  });
+
   it('cancels before removing files if the Node bootstrap returns no path', () => {
     const settings = join(config, '.omc-config.json');
     writeFileSync(settings, JSON.stringify({ nodeBinary: '/bin/true' }));

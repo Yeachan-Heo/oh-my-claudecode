@@ -204,4 +204,30 @@ describe('install() bundled skill destination collisions', () => {
       readFileSync(join(getRuntimePackageRoot(), 'scripts', 'lib', 'state-root.mjs'), 'utf8'),
     );
   });
+
+  it('records the installed package root beside the standalone script helpers', async () => {
+    const { result } = await installBundledSkills();
+    const { getRuntimePackageRoot } = await freshInstaller();
+
+    expect(result.success).toBe(true);
+    const record = join(configDir, 'scripts', 'lib', 'omc-package-root.json');
+    expect(JSON.parse(readFileSync(record, 'utf8'))).toEqual({ packageRoot: getRuntimePackageRoot() });
+  });
+
+  it('replaces a symlinked package root record without modifying its target', async () => {
+    const libDir = join(configDir, 'scripts', 'lib');
+    const record = join(libDir, 'omc-package-root.json');
+    const external = join(configDir, 'external-package-root.json');
+    mkdirSync(libDir, { recursive: true });
+    writeFileSync(external, 'user-owned record target\n');
+    symlinkSync(external, record);
+
+    const { result } = await installBundledSkills();
+    const { getRuntimePackageRoot } = await freshInstaller();
+
+    expect(result.success).toBe(true);
+    expect(lstatSync(record).isSymbolicLink()).toBe(false);
+    expect(readFileSync(external, 'utf8')).toBe('user-owned record target\n');
+    expect(JSON.parse(readFileSync(record, 'utf8'))).toEqual({ packageRoot: getRuntimePackageRoot() });
+  });
 });

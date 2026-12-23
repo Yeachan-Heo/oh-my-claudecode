@@ -49,14 +49,15 @@ const EXPECTED_LINUX: Record<string, number> = {
   UserPromptExpansion: 1,
   SessionStart: 8,
   PreToolUse: 6,
-  PermissionRequest: 1,
-  PostToolUse: 5,
+  PermissionRequest: 3,
+  Notification: 2,
+  PostToolUse: 9, // project hooks as workers plus three children: the grep context hook, media-wake.mjs and auto-check.mjs
   PostToolUseFailure: 2,
   SubagentStart: 2,
   SubagentStop: 2,
   PreCompact: 1,
   InstructionsLoaded: 2,
-  Stop: 12, // workflow-drift-guard.mjs and code-simplifier.mjs run as children so they can be killed on timeout; stop-dispatch.mjs (2 processes) starts on every Stop, with OMC_STOP_PRIMARY on or off
+  Stop: 14, // workflow-drift-guard.mjs and code-simplifier.mjs run as children so they can be killed on timeout; auto-check.mjs stop child; stop-dispatch.mjs (2 processes) starts on every Stop, with OMC_STOP_PRIMARY on or off
   StopFailure: 1,
   SessionEnd: 1,
 };
@@ -66,14 +67,15 @@ const EXPECTED_WINDOWS: Record<string, number> = {
   UserPromptExpansion: 1,
   SessionStart: 12,
   PreToolUse: 6,
-  PermissionRequest: 1,
-  PostToolUse: 6,
+  PermissionRequest: 4,
+  Notification: 3,
+  PostToolUse: 12, // project hooks as workers plus three children: the grep context hook, media-wake.mjs and auto-check.mjs
   PostToolUseFailure: 3,
   SubagentStart: 3,
   SubagentStop: 3,
   PreCompact: 1,
   InstructionsLoaded: 3,
-  Stop: 17, // workflow-drift-guard.mjs and code-simplifier.mjs run as children so they can be killed on timeout; stop-dispatch.mjs (3 processes)
+  Stop: 20, // workflow-drift-guard.mjs and code-simplifier.mjs run as children so they can be killed on timeout; auto-check.mjs stop child; stop-dispatch.mjs (3 processes) starts on every Stop, with OMC_STOP_PRIMARY on or off
   StopFailure: 1,
   SessionEnd: 1,
 };

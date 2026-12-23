@@ -7,6 +7,7 @@
  */
 
 import type { TeamTaskStatus } from './contracts.js';
+import type { CliAgentType } from './model-contract.js';
 import type { WorkerBinaryAttestation } from './binary-attestation.js';
 import type { TeamPhase } from './phase-controller.js';
 import type { TeamLeaderNextAction } from './leader-nudge-guidance.js';
@@ -326,10 +327,12 @@ export interface TeamRecoveryAttempt {
 
 export interface WorkerLaunchDescriptor {
   schema_version: 1;
-  provider: 'claude' | 'codex' | 'gemini' | 'cursor' | 'grok' | 'antigravity';
+  provider: CliAgentType;
   model: string | null;
   binary: string;
   args: string[];
+  /** Set for a custom provider: sha256 of its `team.customProviders` entry when the launch was built. */
+  provider_config_sha256?: string;
   /** Identity of `binary` captured at preflight; present when OMC_WORKER_BINARY_ATTEST=1. */
   binary_attestation?: WorkerBinaryAttestation;
 }
@@ -406,6 +409,8 @@ export interface TeamManifestV2 {
   worktree_mode?: 'disabled' | 'detached' | 'named';
   /** Base branch of the pull requests of the team PR flow (OMC_TEAM_PR_FLOW=1 at start). Absent when the flow is off. */
   pr_flow_base_branch?: string;
+  /** Track record switch decided at team start from OMC_TEAM_TRACK_RECORD=1. Absent in older teams: off. */
+  track_record_enabled?: boolean;
   /** Stacked task bases (OMC_TEAM_STACK_BASE=1 at team start). Absent when the switch was off. Read by the process that completes a task. */
   stack_base?: true;
   lifecycle_profile?: 'default' | 'linked_ralph';
@@ -425,7 +430,7 @@ export interface WorkerInfo {
   name: string;
   index: number;
   role: string;
-  worker_cli?: 'codex' | 'claude' | 'gemini' | 'cursor' | 'grok' | 'antigravity';
+  worker_cli?: CliAgentType;
   assigned_tasks: string[];
   pid?: number;
   pane_id?: string;
@@ -515,6 +520,8 @@ export interface TeamConfig {
   worktree_mode?: 'disabled' | 'detached' | 'named';
   /** Base branch of the pull requests of the team PR flow (OMC_TEAM_PR_FLOW=1 at start). Absent when the flow is off. */
   pr_flow_base_branch?: string;
+  /** Track record switch decided at team start from OMC_TEAM_TRACK_RECORD=1. Absent in older teams: off. */
+  track_record_enabled?: boolean;
   /** Stacked task bases (OMC_TEAM_STACK_BASE=1 at team start). Absent when the switch was off. Read by the process that completes a task. */
   stack_base?: true;
   lifecycle_profile?: 'default' | 'linked_ralph';
