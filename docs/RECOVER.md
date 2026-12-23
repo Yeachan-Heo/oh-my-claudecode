@@ -93,8 +93,12 @@ the user manager. A user unit may not inherit the shell PATH, so use absolute pa
 process table read failed, the start time did not read, or (on Windows) SessionStart could not read the host when it wrote the
 record. On Windows SessionStart writes the record with the host unread and returns at once; a detached, hidden process that the hook starts
 reads the process table once and writes the host into the record of that start. Until it does, the session is unknown. A read that
-fails (no PowerShell, a policy block, the time limit) leaves the record unreadable, never a host of another process. Such a session is
-not listed as interrupted, and `resume` and `auto` never resume it. The JSON output lists only the interrupted sessions.
+fails (no PowerShell, a policy block, the time limit), or finds a link of the process chain missing (the runner's parent is gone or its pid
+now belongs to another process), leaves the record unreadable, never a host of another process. Such a session is not listed as
+interrupted, and `resume` and `auto` never resume it, with one exception: after a restart (the boot time changed by more than 120 s)
+it is listed with reason `boot-changed` and `auto` resumes it, because the restart ended its host. A clock step of more than 120 s
+reads as a restart too, and then a live session with an unreadable host is resumed as a duplicate. The scan does not compare the
+transcript time against the boot time, so this limit stands. The JSON output lists only the interrupted sessions.
 
 ## Exit codes
 

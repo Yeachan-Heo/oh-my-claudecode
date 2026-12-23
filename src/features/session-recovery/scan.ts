@@ -152,7 +152,8 @@ function judgeSessions(options: ScanOptions): JudgedSession[] {
       if (!record) continue;
       const alive = hostAlive(record, lookup);
       if (alive === true) continue;
-      if (alive === false) seen.add(open.sessionId);
+      // One judgment per session: a second index row with the same state root must not list the session again.
+      seen.add(open.sessionId);
       judged.push({ open, record, projectRoot, omcRoot, alive });
     }
   }
@@ -167,7 +168,10 @@ function hostUnknown(record: RecoverRecord): boolean {
   return (typeof record.hostPid === 'number' && typeof record.hostStart === 'string') || record.hostUnreadable === true;
 }
 
-/** The record names a boot time that differs from this one by more than the tolerance: the machine restarted after the session started. */
+/**
+ * The record names a boot time that differs from this one by more than the tolerance: the machine restarted after the session started.
+ * A clock step of that size reads the same way; docs/RECOVER.md states the limit.
+ */
 function restartedSince(record: RecoverRecord, bootTime: number): boolean {
   return typeof record.bootTime === 'number' && Math.abs(bootTime - record.bootTime) > BOOT_CHANGE_TOLERANCE_SECONDS;
 }

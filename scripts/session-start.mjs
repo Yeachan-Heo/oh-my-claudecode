@@ -1982,6 +1982,20 @@ async function main() {
       const unscopedOmcRoot = process.env.OMC_STATE_DIR
         ? resolve(process.env.OMC_STATE_DIR, 'non-git')
         : join(homedir(), '.omc');
+      // Session recovery record and pending question (OMC_RECOVER=1) outside a workspace: only the home-scoped root above is
+      // touched here. Written before the occupancy probe below, which can run out of its deadline and stop the hook.
+      const noWorkspaceSessionId = data.session_id || data.sessionId || '';
+      let outsidePendingBlock = '';
+      try {
+        const recover = await import(pathToFileURL(join(__dirname, 'lib', 'session-recover.mjs')).href);
+        recover.recordSessionForRecovery({ omcRoot: unscopedOmcRoot, directory: rawDirectory, data, sessionId: noWorkspaceSessionId });
+        const pending = data.source === 'resume' && noWorkspaceSessionId
+          ? recover.pendingQuestionBlock(unscopedOmcRoot, noWorkspaceSessionId)
+          : null;
+        if (pending) outsidePendingBlock = `<session-restore>\n\n${pending}\n\n</session-restore>\n\n---\n`;
+      } catch {
+        // Recovery records are advisory: never break session start on a write error.
+      }
       try {
         resolveSessionPluginOccupancy(sessionStartDeadline);
         await purgeLegacyToolFailureState(unscopedOmcRoot);
@@ -1993,22 +2007,8 @@ async function main() {
       runSkillCuratorInBackground(data.source, data.session_id || data.sessionId || '');
       // Unchanged-file read placeholder (OMC_READ_DEDUP=1): the records of this session sit under the root the hooks resolve for its cwd,
       // which is not the workspace root of the branch below. Clear that root, for the same sources as the workspace path.
-      const noWorkspaceSessionId = data.session_id || data.sessionId || '';
       if (readDedupEnabled() && noWorkspaceSessionId && ['compact', 'clear', 'resume', 'fork'].includes(data.source)) {
         await clearReadDedupSession(rawDirectory, noWorkspaceSessionId);
-      }
-      // Session recovery record and pending question (OMC_RECOVER=1) outside a workspace: only the home-scoped root above is
-      // touched here.
-      let outsidePendingBlock = '';
-      try {
-        const recover = await import(pathToFileURL(join(__dirname, 'lib', 'session-recover.mjs')).href);
-        recover.recordSessionForRecovery({ omcRoot: unscopedOmcRoot, directory: rawDirectory, data, sessionId: noWorkspaceSessionId });
-        const pending = data.source === 'resume' && noWorkspaceSessionId
-          ? recover.pendingQuestionBlock(unscopedOmcRoot, noWorkspaceSessionId)
-          : null;
-        if (pending) outsidePendingBlock = `<session-restore>\n\n${pending}\n\n</session-restore>\n\n---\n`;
-      } catch {
-        // Recovery records are advisory: never break session start on a write error.
       }
       // Jev compaction needs no workspace: a session outside a repository compacts too.
       const compaction = await jevCompactionAfterSessionStart(data, () => join(unscopedOmcRoot, 'state', 'jev'), unscopedOmcRoot);

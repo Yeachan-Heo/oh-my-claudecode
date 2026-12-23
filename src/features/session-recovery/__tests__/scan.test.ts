@@ -129,6 +129,14 @@ describe('scanSessions: unknown hosts', () => {
     seed(other, { record: { hostPid: null, hostStart: null, hostUnreadable: true, machineId: 'another-machine' } });
     expect(scanSessions({ globalRoot: other.globalRoot, bootTime: 5000, processInfo: GONE })).toEqual({ candidates: [], unknown: [] });
   });
+  it('two index rows with one state root list a session once: a candidate after a restart, unknown on the same boot', () => {
+    const f = fixture();
+    seed(f, { record: { hostPid: null, hostStart: null, hostUnreadable: true } });
+    const rows = [f.project, `${f.project}-2`].map((projectRoot) => `${JSON.stringify({ projectRoot, omcRoot: f.omcRoot, ts: '2026-12-16T08:00:00Z' })}\n`);
+    writeFileSync(join(f.globalRoot, 'recover', 'projects.jsonl'), rows.join(''));
+    expect(scanSessions({ globalRoot: f.globalRoot, bootTime: 5000, processInfo: GONE }).candidates).toHaveLength(1);
+    expect(scanSessions({ globalRoot: f.globalRoot, bootTime: 1000, processInfo: GONE }).unknown).toHaveLength(1);
+  });
 });
 
 describe('scanRecoverableSessions', () => {

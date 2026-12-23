@@ -86,7 +86,7 @@ describe.skipIf(process.platform !== 'win32')('session recovery on Windows (Win3
     const hook = { ppid: 400, start: 'Tue Dec 22 10:00:00 2026', args: 'node.exe run.cjs session-start.mjs' };
     const claude = (start: string) => ({ ppid: 0, start, args: 'C:\\Users\\u\\AppData\\Roaming\\npm\\claude.exe --resume x' });
     const reused: Record<number, { ppid: number; start: string; args: string }> = { 500: hook, 400: claude('Tue Dec 22 11:00:00 2026') };
-    expect(lib.hostProcess(500, (pid: number) => reused[pid] ?? null)).toBeNull();
+    expect(() => lib.hostProcess(500, (pid: number) => reused[pid] ?? null)).toThrow();
     const parent: Record<number, { ppid: number; start: string; args: string }> = { 500: hook, 400: claude('Tue Dec 22 09:00:00 2026'), 0: { ppid: 0, start: 'Tue Dec 22 08:00:00 2026', args: 'System Idle Process' } };
     expect(lib.hostProcess(500, (pid: number) => parent[pid] ?? null)).toEqual({ pid: 400, start: 'Tue Dec 22 09:00:00 2026' });
   });
@@ -156,10 +156,53 @@ describe.skipIf(process.platform !== 'win32')('session recovery on Windows (Win3
     mkdirSync(dir, { recursive: true });
     const unread = { startToken: 'start-b', hostPid: null, hostStart: null, hostUnreadable: true, machineId: lib.machineIdNow(), hostname: lib.hostnameNow() };
     writeFileSync(join(dir, 'recover.json'), JSON.stringify(unread));
-    lib.readHostIntoRecord({ omcRoot, sid: 's3', startToken: 'start-a', hookPid: process.pid, runnerParent: process.pid });
+    lib.readHostIntoRecord({ omcRoot, sid: 's3', startToken: 'start-a', hookPid: process.pid, runnerParent: process.pid, writtenAt: Date.now() });
     expect(JSON.parse(readFileSync(join(dir, 'recover.json'), 'utf-8'))).toEqual(unread);
-    lib.readHostIntoRecord({ omcRoot, sid: 's3', startToken: 'start-b', hookPid: process.pid, runnerParent: process.pid });
+    lib.readHostIntoRecord({ omcRoot, sid: 's3', startToken: 'start-b', hookPid: process.pid, runnerParent: process.pid, writtenAt: Date.now() });
     expect(JSON.parse(readFileSync(join(dir, 'recover.json'), 'utf-8'))).toMatchObject({ startToken: 'start-b', hostPid: null, hostUnreadable: false });
+  }, PS_TEST_TIMEOUT_MS);
+
+  it('a dead runner parent and a dead hook leave the record unreadable: a broken chain never writes a host', async () => {
+    const lib = await loadLib();
+    const omcRoot = mkdtempSync(join(tmpdir(), 'omc-recover-win-dead-'));
+    roots.push(omcRoot);
+    const dir = join(omcRoot, 'state', 'sessions', 's5');
+    mkdirSync(dir, { recursive: true });
+    const unread = { startToken: 'start-dead', hostPid: null, hostStart: null, hostUnreadable: true, machineId: lib.machineIdNow(), hostname: lib.hostnameNow() };
+    writeFileSync(join(dir, 'recover.json'), JSON.stringify(unread));
+    lib.readHostIntoRecord({ omcRoot, sid: 's5', startToken: 'start-dead', hookPid: 2147483001, runnerParent: 2147483000, writtenAt: Date.now() });
+    expect(JSON.parse(readFileSync(join(dir, 'recover.json'), 'utf-8'))).toEqual(unread);
+  }, PS_TEST_TIMEOUT_MS);
+
+  it('a runner parent that started after the record was written is a reused pid: the record stays unreadable', async () => {
+    const lib = await loadLib();
+    const omcRoot = mkdtempSync(join(tmpdir(), 'omc-recover-win-reused-'));
+    roots.push(omcRoot);
+    const dir = join(omcRoot, 'state', 'sessions', 's6');
+    mkdirSync(dir, { recursive: true });
+    const unread = { startToken: 'start-reused', hostPid: null, hostStart: null, hostUnreadable: true, machineId: lib.machineIdNow(), hostname: lib.hostnameNow() };
+    writeFileSync(join(dir, 'recover.json'), JSON.stringify(unread));
+    // The record is dated 1970: this runner (started later) cannot be the process the hook saw.
+    lib.readHostIntoRecord({ omcRoot, sid: 's6', startToken: 'start-reused', hookPid: process.pid, runnerParent: process.pid, writtenAt: 1000 });
+    expect(JSON.parse(readFileSync(join(dir, 'recover.json'), 'utf-8'))).toEqual(unread);
+  }, PS_TEST_TIMEOUT_MS);
+
+  it('the host reader reads a process table bigger than 1 MB: the record is written, not left unreadable by a full buffer', async () => {
+    const lib = await loadLib();
+    // Forty processes with 30000-character command lines make a table of about 1.2 MB, more than execFileSync's default 1 MB buffer.
+    const children = Array.from({ length: 40 }, () => spawn(process.execPath, ['-e', 'setTimeout(() => {}, 60000)', 'x'.repeat(30_000)], { stdio: 'ignore', windowsHide: true }));
+    const omcRoot = mkdtempSync(join(tmpdir(), 'omc-recover-win-big-'));
+    roots.push(omcRoot);
+    const dir = join(omcRoot, 'state', 'sessions', 's7');
+    mkdirSync(dir, { recursive: true });
+    try {
+      await Promise.all(children.map(started));
+      writeFileSync(join(dir, 'recover.json'), JSON.stringify({ startToken: 'start-big', hostPid: null, hostStart: null, hostUnreadable: true }));
+      lib.readHostIntoRecord({ omcRoot, sid: 's7', startToken: 'start-big', hookPid: process.pid, runnerParent: children[0].pid, writtenAt: Date.now() });
+      expect(JSON.parse(readFileSync(join(dir, 'recover.json'), 'utf-8'))).toMatchObject({ startToken: 'start-big', hostPid: null, hostUnreadable: false });
+    } finally {
+      for (const child of children) child.kill();
+    }
   }, PS_TEST_TIMEOUT_MS);
 
   it('SessionStart through run.cjs records its claude host within the hook budget', async () => {

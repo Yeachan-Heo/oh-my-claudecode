@@ -107,6 +107,9 @@ const HOST_START_TOLERANCE_SECONDS = 5;
  */
 const WINDOWS_HOST_READER_TIMEOUT_MS = 8000;
 
+/** The most output the process table may take. execFileSync's default is 1 MB, which a busy machine's command lines exceed. */
+const WINDOWS_PROCESS_TABLE_MAX_BYTES = 32 * 1024 * 1024;
+
 /** A boot time that differs by more than this many seconds from the recorded one means the machine restarted. */
 export const BOOT_CHANGE_TOLERANCE_SECONDS = 120;
 
@@ -199,6 +202,7 @@ function windowsProcessTable(timeout) {
     encoding: 'utf8',
     stdio: ['ignore', 'pipe', 'ignore'],
     timeout,
+    maxBuffer: WINDOWS_PROCESS_TABLE_MAX_BYTES,
     windowsHide: true,
   });
   const table = parseWin32Rows(out, 'the process table');
@@ -242,14 +246,25 @@ export function isClaudeHost(args) {
   return (name === 'node' || name === 'node.exe' || name === 'bun' || name === 'bun.exe') && CLAUDE_CLI_SCRIPT.test(tail);
 }
 
-/** The claude host of the hook: the first ancestor of `startPid` whose command isClaudeHost names. Null when none is found. */
+/** A link of the process chain is missing: the process is gone, its pid now belongs to another process, or the start pid is no process. */
+class HostChainBroken extends Error {}
+
+/**
+ * The claude host of the hook: the first ancestor of `startPid` whose command isClaudeHost names. Null when the chain reaches its root,
+ * or the search depth, without one. Throws HostChainBroken when a link is missing: the host may exist and cannot be seen, so null would
+ * claim a complete search that did not happen.
+ */
 export function hostProcess(startPid = process.ppid, lookup = processInfo) {
   let pid = startPid;
   let child = null;
-  for (let depth = 0; depth < HOST_SEARCH_DEPTH && pid > 1; depth += 1) {
+  for (let depth = 0; depth < HOST_SEARCH_DEPTH; depth += 1) {
+    if (pid <= 1) {
+      if (child === null) throw new HostChainBroken(`no process chain from pid ${startPid}`);
+      return null;
+    }
     const info = lookup(pid);
-    if (!info) return null;
-    if (child && !parentLinkHolds(child, info)) return null;
+    if (!info) throw new HostChainBroken(`pid ${pid} is not in the process table`);
+    if (child && !parentLinkHolds(child, info)) throw new HostChainBroken(`pid ${pid} does not hold the link to its child`);
     if (isClaudeHost(info.args)) return { pid, start: info.start };
     child = info;
     pid = info.ppid;
@@ -422,8 +437,9 @@ export function recordSessionForRecovery({ omcRoot, directory, data, sessionId, 
     // The hook never waits for PowerShell here. The record says the host is unread, and a detached reader writes it; the token ties
     // that write to this start only.
     const startToken = randomUUID();
+    const writtenAt = Date.now();
     writeRecoverRecord(omcRoot, sessionId, { ...fields, startToken, hostPid: null, hostStart: null, hostUnreadable: true });
-    spawnHostReader([omcRoot, sessionId, startToken, String(process.pid), String(runnerParentPid(env) ?? 0)]);
+    spawnHostReader([omcRoot, sessionId, startToken, String(process.pid), String(runnerParentPid(env) ?? 0), String(writtenAt)]);
     return;
   }
   // The host is read before the one write, so a hook stopped during the read keeps the host of the earlier record.
@@ -451,17 +467,32 @@ function spawnHostReader(args) {
 /**
  * The Windows host reader (run by scripts/lib/session-recover-host.mjs). It reads the process table once and writes the claude host
  * into the record, but only while that record still carries this start's token. The search starts at the runner's parent, which
- * outlives the hook, and falls back to the hook's own ancestors. A failed read leaves the record unreadable.
+ * outlives the hook, and falls back to the hook's own ancestors. A start pid that started after the record was written (`writtenAt`,
+ * epoch milliseconds) is a reused pid, not the process the hook saw, so it counts as missing. The record is written only when the chain
+ * is complete: a missing link, a failed read or a broken table leaves it unreadable, never a host of nothing.
  */
-export function readHostIntoRecord({ omcRoot, sid, startToken, hookPid, runnerParent }) {
+export function readHostIntoRecord({ omcRoot, sid, startToken, hookPid, runnerParent, writtenAt }) {
+  if (!Number.isFinite(writtenAt)) return;
   let table;
   try {
     table = windowsProcessTable(WINDOWS_HOST_READER_TIMEOUT_MS);
   } catch {
     return;
   }
-  const lookup = (pid) => table.get(pid) ?? null;
-  const host = hostProcess(runnerParent, lookup) ?? hostProcess(hookPid, lookup);
+  const writtenBy = writtenAt / 1000 + HOST_START_TOLERANCE_SECONDS;
+  const lookup = (pid) => {
+    const info = table.get(pid) ?? null;
+    if (!info || (pid !== runnerParent && pid !== hookPid)) return info;
+    const start = startEpochSeconds(info.start);
+    return start !== null && start <= writtenBy ? info : null;
+  };
+  let host;
+  try {
+    host = hostProcess(runnerParent, lookup) ?? hostProcess(hookPid, lookup);
+  } catch {
+    // HostChainBroken: a link of the chain is missing, so the record keeps hostUnreadable.
+    return;
+  }
   const record = readRecoverRecord(omcRoot, sid);
   if (!record || record.startToken !== startToken || record.hostUnreadable !== true) return;
   writeRecoverRecord(omcRoot, sid, { ...record, hostPid: host?.pid ?? null, hostStart: host?.start ?? null, hostUnreadable: false });
