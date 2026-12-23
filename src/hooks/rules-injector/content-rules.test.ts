@@ -31,6 +31,14 @@ afterEach(() => {
 });
 
 describe('loadContentRule state key', () => {
+  // The when block is read only with OMC_CONTENT_RULES_WHEN=1; without it the rule has no when and is not loaded.
+  beforeEach(() => {
+    process.env.OMC_CONTENT_RULES_WHEN = '1';
+  });
+  afterEach(() => {
+    delete process.env.OMC_CONTENT_RULES_WHEN;
+  });
+
   it('gives a rule with another when block another content hash', () => {
     const hashOf = (): string => {
       const file = collectContentRuleFiles(cwd).find((candidate) => candidate.relativePath === '.omc/rules/a.md');
