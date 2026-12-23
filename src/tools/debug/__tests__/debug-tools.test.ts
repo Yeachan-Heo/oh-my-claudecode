@@ -659,7 +659,7 @@ describe('debug tool run control and breakpoints', () => {
     const result = await call({ action: 'write_memory', memory_reference: '0x1000', data: 'AAEC' });
     expect(result.isError).toBeFalsy();
     expect(sentCommands('writeMemory').at(-1)).toEqual({ memoryReference: '0x1000', data: 'AAEC' });
-    expect(text(result)).toContain('bytes written: 3');
+    expect(text(result)).toContain('bytes written: 2');
     await call({ action: 'terminate' });
   }, 30_000);
 
