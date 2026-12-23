@@ -174,6 +174,33 @@ describe('turn commit behaviour in a temporary repository', () => {
     expect(git(dir, ['show', '--name-only', '--format=', 'HEAD']).split('\n')).toEqual(['a.txt']);
   });
 
+  it.each([
+    ['git add -A', ['add', '-A']],
+    ['git add -N', ['add', '-N', 'notes.txt', '.env']],
+  ])('keeps a file untracked at the turn start, which the agent then added with %s, out of every commit', (_how, stage) => {
+    const dir = repo();
+    writeFileSync(join(dir, 'notes.txt'), 'user notes\n');
+    writeFileSync(join(dir, '.env'), 'TOKEN=user\n');
+    const startDirty = autoCommit.dirtySnapshot(dir);
+    git(dir, stage);
+    writeFileSync(join(dir, 'a.txt'), 'agent\n');
+    expect(autoCommit.commitTurnChanges(dir, { ...turn, startDirty })).toEqual({ committed: true, failed: false });
+
+    // The next turn's first write saves the user's dirty files; the two files must stay out of that commit too.
+    const nextStart = autoCommit.dirtySnapshot(dir);
+    expect(autoCommit.saveDirtyTracked(dir)).toEqual({ saved: false, failed: false });
+    writeFileSync(join(dir, 'b.txt'), 'agent again\n');
+    expect(autoCommit.commitTurnChanges(dir, { ...turn, startDirty: nextStart })).toEqual({ committed: true, failed: false });
+
+    const committed = git(dir, ['log', '--format=', '--name-only', 'HEAD']).split('\n');
+    expect(committed).toEqual(expect.arrayContaining(['a.txt', 'b.txt']));
+    expect(committed).not.toContain('notes.txt');
+    expect(committed).not.toContain('.env');
+    expect(git(dir, ['ls-files']).split('\n')).toEqual(expect.arrayContaining(['.env', 'notes.txt']));
+    expect(readFileSync(join(dir, 'notes.txt'), 'utf8')).toBe('user notes\n');
+    expect(readFileSync(join(dir, '.env'), 'utf8')).toBe('TOKEN=user\n');
+  });
+
   it('keeps the user staged files staged when a git hook refuses the commit', () => {
     const dir = repo();
     writeFileSync(join(dir, 'staged.txt'), 'staged\n');

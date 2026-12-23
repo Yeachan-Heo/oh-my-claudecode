@@ -43,15 +43,29 @@ export function repoRoot(cwd, budget) {
   }
 }
 
-/** Dirty entries (tracked and untracked, excluding .omc state): { code, path }, paths relative to the toplevel. */
-function dirtyEntries(root, budget) {
-  const raw = git(root, ['status', '--porcelain=v1', '-z', '-uall', '--no-renames', '--', '.', OMC_STATE_EXCLUDE], undefined, timeFor(budget));
+/**
+ * Dirty entries (tracked and untracked, excluding .omc state): { code, path, from }, paths relative to the toplevel. Without `renames`
+ * a rename is a deletion and an addition; with it, a rename is one entry: `path` is the new name and `from` the old one.
+ */
+function dirtyEntries(root, budget, renames = false) {
+  const raw = git(root, ['status', '--porcelain=v1', '-z', '-uall', renames ? '--find-renames' : '--no-renames', '--', '.', OMC_STATE_EXCLUDE], undefined, timeFor(budget));
+  const fields = raw.split('\0');
+  const entries = [];
+  for (let index = 0; index < fields.length; index += 1) {
+    const field = fields[index];
+    if (!field) continue;
+    const code = field.slice(0, 2);
+    // -z writes a rename as "XY new\0old\0": the old name is the field after the entry.
+    let from;
+    if (renames && code[0] === 'R') {
+      index += 1;
+      from = fields[index];
+    }
+    entries.push({ code, path: field.slice(3), from });
+  }
   // A file added to the index and then deleted from the worktree (AD) is in no commit of the turn: it has no HEAD entry, and its
   // index entry is the user's. A directory in the status (a nested repository, an untracked directory, a submodule) is no file a turn can commit.
-  return raw
-    .split('\0')
-    .filter(Boolean)
-    .map((field) => ({ code: field.slice(0, 2), path: field.slice(3) }))
+  return entries
     .filter((entry) => entry.code !== 'AD')
     .filter((entry) => !entry.path.endsWith('/') && lstatSync(join(root, entry.path), { throwIfNoEntry: false })?.isDirectory() !== true);
 }
@@ -178,15 +192,28 @@ function restoreIndex(root, tree, budget = { deadline: Date.now() + RESTORE_TIME
 }
 
 /**
+ * Paths of the save commit: the tracked ones (modified, deleted, staged changes) and both names of a rename of a tracked file.
+ * An addition HEAD does not know (`A `, `AM`, or ` A` from `git add -N`) is left as the user staged it: the turn may have started
+ * it untracked, and nothing here saves it.
+ */
+function savedPaths(entries) {
+  return entries.flatMap((entry) => {
+    if (entry.from !== undefined) return [entry.path, entry.from];
+    if (entry.code === '??' || entry.code.includes('A')) return [];
+    return [entry.path];
+  });
+}
+
+/**
  * Save the user's dirty tracked files in a commit of their own, before the agent's first write of the turn.
  * Returns { saved, failed }.
  */
 export function saveDirtyTracked(cwd) {
   const root = repoRoot(cwd);
   if (!root) return { saved: false, failed: false };
-  const entries = dirtyEntries(root);
+  const entries = dirtyEntries(root, undefined, true);
   if (indexIsBusy(root, entries)) return { saved: false, failed: false };
-  const paths = entries.filter((entry) => entry.code !== '??').map((entry) => entry.path);
+  const paths = savedPaths(entries);
   if (paths.length === 0) return { saved: false, failed: false };
   let index = null;
   try {
