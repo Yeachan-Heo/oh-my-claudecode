@@ -1011,7 +1011,7 @@ omc mcp add @owner/server --scope project --yes             # Claude Code projec
 
 ### `omc docs export`
 
-Converts a Markdown file with a local `pandoc`. The `doc-delivery` skill runs it after the user confirms the text.
+Converts a Markdown file with a local `pandoc`. The `doc-delivery` skill runs it after the user confirms the text. Before it, the skill runs `skills/doc-delivery/scripts/document-renderer.mjs` to choose a renderer from the skills advertised in the session, a saved choice in `.omc/document-renderers.json` or `--config`, or this command; it never runs or installs a renderer.
 
 ```bash
 omc docs export notes.md --to pptx
@@ -1386,7 +1386,7 @@ Marketplace/plugin installs compact the native plugin `skills/*/SKILL.md` files 
 | `design-audit`            | Design audit against Dieter Rams' ten principles, with a mechanical NEW / REFINE / REDESIGN verdict | `/oh-my-claudecode:design-audit`            |
 | `discipline`              | Turn discipline mode on or off: plan, check, review and root-cause gates           | `/oh-my-claudecode:discipline`             |
 | `diagram`                 | Model-invoked visual explanations — smallest view (pseudocode, tree, Mermaid, diff) that carries the point | `/oh-my-claudecode:diagram`                |
-| `doc-delivery`            | Export a Markdown document to PPTX, DOCX, PDF or Markdown with a local pandoc, after the user confirms the text | `/oh-my-claudecode:doc-delivery`           |
+| `doc-delivery`            | Export a Markdown document to PPTX, DOCX, PDF or Markdown after the user confirms the text; XLSX only when an advertised skill renders it. Picks a renderer skill, else local pandoc | `/oh-my-claudecode:doc-delivery`           |
 | `doc-sync`                | Post-ship documentation sync: stale paths and versions, risky sections left for the user | `/oh-my-claudecode:doc-sync`                |
 | `drydock`                 | Shipyard harness scaffold: 4-pillar shared environment, --check drift audit    | `/oh-my-claudecode:drydock`                 |
 | `execute`                 | Carry an approved task through to working, verified code                       | `/oh-my-claudecode:execute`                |

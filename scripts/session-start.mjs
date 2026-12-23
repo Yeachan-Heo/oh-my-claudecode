@@ -2105,11 +2105,6 @@ async function main() {
       await clearReadDedupSession(directory, sessionId);
     }
     startAutoMemoryInBackground(directory, sessionId);
-    // Unchanged-file read placeholder (OMC_READ_DEDUP=1): after these sources the host may have dropped the earlier tool
-    // results, so no file counts as still in the conversation.
-    if (readDedupEnabled() && sessionId && ['compact', 'clear', 'resume', 'fork'].includes(data.source)) {
-      await clearReadDedupSession(directory, sessionId);
-    }
     // Changed files of the semantic index, in a detached child. Starts nothing unless OMC_SEMANTIC_INDEX=1. An
     // off-record session sends nothing to the embedding provider.
     if (!offRecordMarkedSync(sessionId)) startSemanticIndexBuild(directory, { script: __filename });
