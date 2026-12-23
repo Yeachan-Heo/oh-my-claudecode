@@ -1494,11 +1494,12 @@ function resultText(toolName, value) {
   return null;
 }
 
-// The command of a Bash call, or null. The input is either the object of the call or its command text.
+// The command of a Bash call, or null. The input is either the object of the call or its command text. A secret proxy wrapper is
+// unwrapped to the command it runs, so the filter of that command applies.
 function bashCommand(data) {
   const input = data.tool_input || data.toolInput || {};
-  if (typeof input === 'string') return input;
-  return typeof input.command === 'string' ? input.command : null;
+  const command = typeof input === 'string' ? input : typeof input.command === 'string' ? input.command : null;
+  return command === null ? null : unwrapSecretProxy(command);
 }
 
 // The text blocks of an MCP result: the array itself, or the `content` array of an object. Null for any other shape.
@@ -1635,9 +1636,9 @@ export function composeToolOutput(data, message = '', { budgetMs = REDACT_BUDGET
   // only. With the compression alone a failed masking sets no replacement, so the result stays as the host sent it.
   if (redactOn || mode || literals.length > 0) {
     // The stored secret literals are always masked in the replacement; the credential patterns only where their masking is wanted:
-    // with OMC_REDACT_TOOL_OUTPUT=1, or with the compression switch (not when the literals alone replace the result of another tool).
+    // with OMC_REDACT_TOOL_OUTPUT=1, with the compression switch, or when the element tree cut of a computer-use tool reads the masked text (not when the literals alone replace the result of another tool).
     const compressing = mode === 'on' && compressTools().has(toolName);
-    const patterns = redactOn || compressing || (mode !== null && literals.length === 0);
+    const patterns = redactOn || (mode !== null && (literals.length === 0 || compressing || (computerUseEnabled() && isComputerTool(toolName))));
     const maskRequired = redactOn || literals.length > 0;
     try {
       masked = redactToolResponse(toolName, rawResponse, { budgetMs, literals, patterns });
