@@ -149,7 +149,7 @@ describe('plan-attest argument handoff', () => {
 });
 
 describe('graph-design guidance', () => {
-  const text = readFileSync(join(ROOT, 'skills', 'graph-design', 'SKILL.md'), 'utf8');
+  const text = readFileSync(join(REPO_ROOT, 'skills', 'graph-design', 'SKILL.md'), 'utf8');
 
   it('says a rerun with the same run_id repeats the stored result, and names how to run again', () => {
     expect(text).toContain('repeats its stored result (success exit 0, failure exit 1) and runs no node');
@@ -193,7 +193,7 @@ describe('graph-design guidance', () => {
 
 describe('review units brief', () => {
   it('names the Triage result that a unit reviewer reads as its focus', () => {
-    const text = readFileSync(join(ROOT, 'skills', 'review', 'references', 'units.md'), 'utf8');
+    const text = readFileSync(join(REPO_ROOT, 'skills', 'review', 'references', 'units.md'), 'utf8');
     expect(text).toMatch(/^3\. For each unit, name its `focus`:/m);
   });
 });
