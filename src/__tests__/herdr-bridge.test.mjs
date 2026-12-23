@@ -541,25 +541,29 @@ describe('herdr lifecycle bridge: socket transport', () => {
 describe('herdr lifecycle bridge: hook budget', () => {
   it('reports within the hook budget when the state root lookup takes longer than the budget', async () => {
     // The plugin's dist module takes 400 ms to load, so the state root lookup alone outlasts the 250 ms hook budget.
+    // The report goes over the in-process socket. A CLI call would spend the budget on spawning a process, and on a loaded runner that
+    // spawn can outlast 250 ms: the hook then returns null before the report is answered (scripts/lib/herdr-bridge.mjs reportHerdrHook).
     const plugin = join(dir, 'slow-plugin');
     mkdirSync(join(plugin, 'dist', 'lib'), { recursive: true });
     writeFileSync(join(plugin, 'package.json'), '{"type":"module"}\n');
     writeFileSync(join(plugin, 'dist', 'lib', 'worktree-paths.js'), `export function getOmcRoot() {\n  const end = Date.now() + 400;\n  while (Date.now() < end) { /* busy */ }\n  return ${JSON.stringify(stateRoot)};\n}\n`);
+    const requests = [];
+    const { server, path } = await listenSocket((request) => requests.push(request));
     const previous = { ...process.env };
-    Object.assign(process.env, { ...PANE_ENV, HERDR_BIN_PATH: bin, CLAUDE_PLUGIN_ROOT: plugin });
+    Object.assign(process.env, { ...PANE_ENV, HERDR_SOCKET_PATH: path, CLAUDE_PLUGIN_ROOT: plugin });
     let outcome;
     try {
       outcome = await reportHerdrHook('UserPromptSubmit', { cwd: dir }, { budgetMs: 250 });
     } finally {
-      for (const key of Object.keys(PANE_ENV).concat(['HERDR_BIN_PATH', 'CLAUDE_PLUGIN_ROOT'])) {
+      for (const key of Object.keys(PANE_ENV).concat(['HERDR_SOCKET_PATH', 'CLAUDE_PLUGIN_ROOT'])) {
         if (previous[key] === undefined) delete process.env[key];
         else process.env[key] = previous[key];
       }
+      await new Promise((resolve) => server.close(resolve));
     }
     expect(outcome?.ok).toBe(true);
-    expect(readArgv()).toEqual([
-      'pane report-agent w1:p1 --source omc:runtime --agent claude --state working --seq N',
-    ]);
+    expect(requests.map((request) => request.method)).toEqual(['pane.report_agent']);
+    expect(existsSync(argvLog)).toBe(false);
   });
 
   it('returns within the hook budget when the binary hangs', async () => {
@@ -578,6 +582,23 @@ describe('herdr lifecycle bridge: hook budget', () => {
       }
     }
     expect(Date.now() - started).toBeLessThan(1500);
+  });
+
+  it('reportHerdrHook sends nothing with the switch unset, for the SessionEnd call session-end.mjs makes', async () => {
+    const previous = { ...process.env };
+    Object.assign(process.env, { ...PANE_ENV, HERDR_BIN_PATH: bin });
+    delete process.env.OMC_HERDR_BRIDGE;
+    let outcome;
+    try {
+      outcome = await reportHerdrHook('SessionEnd', { cwd: dir, session_id: 's1', reason: 'other' }, { stateRoot });
+    } finally {
+      for (const key of Object.keys(PANE_ENV).concat(['HERDR_BIN_PATH'])) {
+        if (previous[key] === undefined) delete process.env[key];
+        else process.env[key] = previous[key];
+      }
+    }
+    expect(outcome).toBeNull();
+    expect(existsSync(argvLog)).toBe(false);
   });
 });
 
@@ -998,7 +1019,10 @@ describe('herdr lifecycle bridge: call sites in the real hook scripts (switch on
 
   it('no hook script does any bridge work with the switch unset', async () => {
     const payload = { hook_event_name: 'PostToolUse', session_id: 's1', tool_name: 'Bash', tool_input: { command: 'echo ok' }, tool_response: { stdout: 'ok', stderr: '', interrupted: false, isImage: false } };
-    for (const script of ['keyword-detector.mjs', 'post-tool-verifier.mjs', 'session-start.mjs', 'session-end.mjs', 'persistent-mode.mjs', 'permission-handler.mjs', 'herdr-report.mjs']) {
+    // session-end.mjs is not run here. Its end-of-session worker is detached and writes into the fixture for its whole producer grace
+    // (30 s by default), so the fixture removal in afterEach fails with ENOTEMPTY. The bridge gate that session-end's SessionEnd call
+    // goes through is tested in the hook budget block.
+    for (const script of ['keyword-detector.mjs', 'post-tool-verifier.mjs', 'session-start.mjs', 'persistent-mode.mjs', 'permission-handler.mjs', 'herdr-report.mjs']) {
       await runHookScript(script, payload, { switchOn: false });
       expect(existsSync(argvLog), script).toBe(false);
     }
