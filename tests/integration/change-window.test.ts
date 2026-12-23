@@ -3,7 +3,19 @@ import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, re
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { afterAll, beforeEach, describe, expect, it, vi } from 'vitest';
-import { changeWindowAdvisory, changeWindowNow, formatInstant, hookCommand, introducesCommit, isBlocked, nextEligibleAt, normalizeConfig, parseWindowSpec, verifyChangeWindow, repoRoot } from '../../scripts/lib/change-window.mjs';
+import {
+  changeWindowAdvisory,
+  changeWindowNow,
+  formatInstant,
+  hookCommand,
+  introducesCommit,
+  isBlocked,
+  nextEligibleAt,
+  normalizeConfig,
+  parseWindowSpec,
+  repoRoot,
+  verifyChangeWindow,
+} from '../../scripts/lib/change-window.mjs';
 import {
   changeWindowInstall,
   changeWindowList,
@@ -242,6 +254,7 @@ describe('change window install and uninstall', () => {
     expect(changeWindowUninstall({ cwd: moved, out: uninstall.out })).toBe(0);
     expect(uninstall.lines.join('\n')).toContain(`it stays installed in ${realpathSync(side)}`);
     expect(uninstall.lines.join('\n')).toContain(join(realpathSync(side), '.omc', 'change-window.json'));
+    expect(uninstall.lines.join('\n')).toContain('then run omc change-window uninstall again');
   });
 
   it('does not keep a window hooks path spelled relative with a trailing slash as the previous one', () => {

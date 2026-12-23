@@ -71,7 +71,7 @@ export function changeWindowUninstall({ cwd, out = console.log }: ChangeWindowCo
       const here = installed ? "uninstalled in this worktree" : "not installed in this worktree";
       out(`change window ${here}; it stays installed in ${remaining.join(", ")}, which keeps this worktree under its schedule`);
       if (unreadable.length > 0) {
-        out(`git cannot read those worktrees; to release them, delete their config files: ${unreadable.join(", ")}`);
+        out(`git cannot read those worktrees; to release them, delete their config files: ${unreadable.join(", ")}; then run omc change-window uninstall again`);
       }
       return 0;
     }
