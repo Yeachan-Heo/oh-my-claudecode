@@ -766,6 +766,8 @@ describe('media notice at SessionStart (session-start.mjs)', () => {
     delete env.CLAUDE_PLUGIN_ROOT;
     delete env.OMC_ENABLE_TOOLS;
     delete env.OMC_DISABLE_TOOLS;
+    delete env.OMC_TEAM_WORKER;
+    delete env.CLAUDE_CODE_ENTRYPOINT;
     if (media) env.OMC_ENABLE_TOOLS = 'media';
     Object.assign(env, extraEnv);
     const result = spawnSync(process.execPath, [SESSION_START], {
@@ -795,8 +797,15 @@ describe('media notice at SessionStart (session-start.mjs)', () => {
   }
 
   /** A checkout under the working directory, not under tmpdir(): OMC does not anchor state in tmpdir (isSensitiveStateLocation). */
+  // Directories made under the working directory are removed after each test, whether or not the test passed.
+  const checkouts: string[] = [];
+  afterEach(() => {
+    for (const dir of checkouts.splice(0)) rmSync(dir, { recursive: true, force: true });
+  });
+
   function makeCheckout(): string {
     const project = mkdtempSync(join(process.cwd(), 'omc-media-start-'));
+    checkouts.push(project);
     expect(spawnSync('git', ['init', '-q'], { cwd: project }).status).toBe(0);
     return project;
   }
@@ -860,6 +869,7 @@ describe('media notice at SessionStart (session-start.mjs)', () => {
     const stateDir = join(root, 'state-dir');
     // A checkout under the working directory, not under tmpdir(): OMC does not anchor state in tmpdir (isSensitiveStateLocation).
     const home = mkdtempSync(join(process.cwd(), 'omc-media-home-'));
+    checkouts.push(home);
     expect(spawnSync('git', ['init', '-q'], { cwd: home }).status).toBe(0);
     const project = join(home, 'project');
     mkdirSync(project);
