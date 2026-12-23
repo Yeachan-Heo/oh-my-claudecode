@@ -1,4 +1,5 @@
-import { mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -36,5 +37,20 @@ describe('agent session store (06.4)', () => {
 
     saveAgentSession(record('b'));
     expect(findAgentSession(cwd, 'b')).toMatchObject({ id: 'b', sdkSessionId: 'sdk-b' });
+  });
+
+  it('keeps the store at the repository root when the working directory is a subdirectory of it', () => {
+    // Without OMC_STATE_DIR the state of a repository sits in its .omc: a session saved from a subdirectory must go there too.
+    vi.stubEnv('OMC_STATE_DIR', '');
+    const repo = realpathSync(mkdtempSync(join(tmpdir(), 'omc-acp-repo-')));
+    execFileSync('git', ['init', '-q', repo], { stdio: 'ignore' });
+    const sub = join(repo, 'packages', 'app');
+    mkdirSync(sub, { recursive: true });
+
+    saveAgentSession({ ...record('c'), cwd: sub });
+
+    expect(existsSync(join(repo, '.omc', 'state', 'acp', 'agent-sessions.json'))).toBe(true);
+    expect(existsSync(join(sub, '.omc'))).toBe(false);
+    expect(findAgentSession(sub, 'c')).toMatchObject({ id: 'c', cwd: sub });
   });
 });

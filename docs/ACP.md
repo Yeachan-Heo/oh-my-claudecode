@@ -18,7 +18,7 @@ OMC_ACP_AGENT=1 omc acp agent --check
 ```
 
 `--status --json` prints the protocol envelope. `--check` reports whether the SDK loads, whether
-`claude` is on the PATH, and whether an API key or Claude Code credentials file exists.
+`claude` is on the PATH, and whether an API key, a Claude Code credentials file or a macOS Keychain login exists.
 
 ## Editor setup
 
@@ -118,14 +118,16 @@ request needs `OMC_SERVE_TOKEN` as a bearer token, and the server refuses to sta
 OMC_ACP_AGENT=1 OMC_SERVE_TOKEN=... omc serve --port 8765
 ```
 
+A finished run stays readable for 10 minutes, and a named session closes after 10 minutes without a run. After that the run answers 404 and the next run with the same `session` starts a new conversation.
+
 | Method | Path | Result |
 | --- | --- | --- |
 | GET | `/v1/capabilities` | What this server supports |
 | POST | `/v1/runs` | `{prompt, session?}` returns 202 and `run_id` |
-| GET | `/v1/runs/:id/events` | SSE: `message.delta`, `tool.start`, `tool.end`, `approval.requested`, `run.completed`, `run.failed`, `run.cancelled` |
+| GET | `/v1/runs/:id/events` | SSE: `message.delta`, `tool.start`, `tool.end`, `approval.requested`, `steer.dropped`, `run.completed`, `run.failed`, `run.cancelled` |
 | POST | `/v1/runs/:id/approval` | `{approval_id, decision}` with `allow` or `deny` |
-| POST | `/v1/runs/:id/steer` | `{text}`; 409 `run_not_accepting_steer` unless the run is running |
+| POST | `/v1/runs/:id/steer` | `{text}`; 409 `run_not_accepting_steer` unless the run is running. The text is sent to the model only after the answer in progress ends, so the tools of that answer run on the original request first. If the turn ends by cancel, an error or the turn limit, the text is not sent to the model: the run then emits one `steer.dropped` event with `{text}` for each such text, before its final event (`run.completed`, `run.cancelled` or `run.failed`) |
 | POST | `/v1/runs/:id/stop` | Cancels the run |
-| POST | `/v1/chat/completions` | OpenAI-style reply, optionally streamed and ending with `[DONE]`; tools that need approval are denied |
+| POST | `/v1/chat/completions` | OpenAI-style reply, optionally streamed and ending with `[DONE]`; tools that need approval are denied. The conversation goes to the model as one prompt: `system` and `developer` text first, then the earlier `user` and `assistant` turns, then the last `user` message. Any other role gets 400 `unsupported_role`. Content is a string or text parts; any other part gets 400 `unsupported_content` |
 
 Requests without the bearer token get 401.

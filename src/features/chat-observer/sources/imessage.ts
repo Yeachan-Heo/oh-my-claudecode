@@ -3,6 +3,7 @@ import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { pathToFileURL } from 'node:url';
 import type { ChatEvent, ChatEventKind, ChatSource } from '../types.js';
+import { displayName } from '../render.js';
 import { PhotonCloudError } from './imessage-cloud.js';
 
 /**
@@ -85,6 +86,8 @@ const REACTION_WORDS: Record<string, string> = {
 };
 
 const MAX_RECONNECT_MS = 60_000;
+/** How many delivered events are remembered, so a second line of the same project does not deliver them again. */
+const RECENT_EVENTS = 1000;
 
 export function attachmentLabel(attachment: PhotonAttachment): string | null {
   if (attachment.isHidden) return null;
@@ -134,6 +137,12 @@ function changeOf(targetId: string, base: Base, kind: ChatEventKind, text: strin
   return { ...base, id: `${targetId}:${kind}:${base.ts}:${base.author}`, targetId, text, kind };
 }
 
+/** A one-to-one chat has no name of its own: it is named after the other party, without the full number. */
+function directName(chat: PhotonChat, raw: PhotonEvent): string {
+  const peer = chat.participants?.[0]?.address ?? (raw.isFromMe ? '' : raw.actor?.address ?? '');
+  return peer ? `Direct chat with ${displayName(peer, {})}` : 'Direct chat';
+}
+
 export interface ImessageSourceOptions {
   sdk: PhotonSdk;
   /** The lines to listen on, or a function that finds them again after a dropped stream. */
@@ -150,6 +159,7 @@ export class ImessageSource implements ChatSource {
   private readonly chats = new Map<string, PhotonChat>();
   private stopped = false;
   private readonly abort = new AbortController();
+  private readonly recent = new Set<string>();
 
   constructor(private readonly options: ImessageSourceOptions) {}
 
@@ -204,12 +214,26 @@ export class ImessageSource implements ChatSource {
       // One malformed event is logged and skipped; it must not tear down the streams of the other lines.
       try {
         const event = await this.toChatEvent(client, raw);
-        if (event) onEvent(event);
+        if (event && this.remember(event)) onEvent(event);
       } catch (error) {
         if (error instanceof PhotonCloudError) throw error;
         this.options.log(`Skipped an event that could not be read: ${error instanceof Error ? error.message : String(error)}.`);
       }
     }
+    // A stream that ends by itself is a dropped one: throwing reconnects every line, not only this one.
+    if (!this.stopped) throw new Error('the stream ended');
+  }
+
+  /** Two lines of one project can deliver the same event; only its first delivery is kept. */
+  private remember(event: ChatEvent): boolean {
+    const key = [event.chatId, event.kind, event.id, event.ts, event.author].join('|');
+    if (this.recent.has(key)) return false;
+    this.recent.add(key);
+    if (this.recent.size > RECENT_EVENTS) {
+      const [oldest] = this.recent;
+      if (oldest !== undefined) this.recent.delete(oldest);
+    }
+    return true;
   }
 
   private async toChatEvent(client: PhotonClient, raw: PhotonEvent): Promise<ChatEvent | null> {
@@ -220,7 +244,7 @@ export class ImessageSource implements ChatSource {
     if (direct && !this.options.includeDirect) return null;
     const base: Base = {
       chatId: raw.chatGuid,
-      chatName: chat.displayName || '',
+      chatName: chat.displayName || (direct ? directName(chat, raw) : ''),
       author: raw.isFromMe ? 'me' : raw.actor?.address ?? '',
       ts: raw.occurredAt.getTime(),
       direct,
@@ -233,7 +257,8 @@ export class ImessageSource implements ChatSource {
     if (known) return known;
     try {
       const chat = await client.chats.get(guid);
-      this.chats.set(guid, chat);
+      // A group without a name is asked again on the next event: its name may be set later.
+      if (chat.displayName || !chat.isGroup) this.chats.set(guid, chat);
       return chat;
     } catch (error) {
       // Not cached: the next event of this chat asks again.

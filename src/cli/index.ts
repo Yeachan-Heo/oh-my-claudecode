@@ -2650,10 +2650,10 @@ program.addCommand(mcpCommand());
 program.addCommand(guiCommand());
 program.addCommand(acpCommand());
 if (plansCommandEnabled()) program.addCommand(plansCommand());
-program.addCommand(serveCommand());
-program.addCommand(observeCommand());
 program.addCommand(remoteCommand());
 program.addCommand(profileCommand());
+program.addCommand(serveCommand());
+program.addCommand(observeCommand());
 
 /**
  * Returns the fully-configured commander program.
