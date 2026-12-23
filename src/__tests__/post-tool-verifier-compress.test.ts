@@ -15,7 +15,6 @@ import { fileURLToPath } from 'node:url';
 
 // @ts-expect-error Standalone hook runtime source is intentionally JavaScript-only.
 import { composeToolOutput } from '../../scripts/post-tool-verifier.mjs';
-// @ts-expect-error Standalone hook runtime source is intentionally JavaScript-only.
 import { resolveOmcStateRoot } from '../../scripts/lib/state-root.mjs';
 
 const HOOK_PATH = fileURLToPath(new URL('../../scripts/post-tool-verifier.mjs', import.meta.url));
@@ -562,5 +561,63 @@ describe('the hook process', () => {
 
     expect(existsSync(idle)).toBe(false);
     expect(existsSync(join(stateRoot, 'state', 'compress', 'sess-store'))).toBe(true);
+  });
+});
+
+describe('composeToolOutput: a stored secret literal in the shadow and on modes, and a failed masking', () => {
+  const LIT = 'stored-literal-7f3a9c2e';
+  const MASK_NOTICE = '[REDACT] masking failed';
+  const withLiteral = (data: Record<string, unknown>, env: Record<string, string>) =>
+    withEnv(env, () => composeToolOutput(data, '', { stateRoot, literals: [LIT] }));
+  const literalStdout = bigLog().replace('ERROR: connection refused on port 5432', `ERROR: ${LIT} refused on port 5432`);
+  const failingResponse = () => {
+    const response = {};
+    Object.defineProperty(response, 'stdout', { enumerable: true, get() { throw new Error('boom'); } });
+    return response;
+  };
+
+  it.each(['shadow', '1'])('masks a credential and the literal in a computer-use tree (OMC_COMPRESS_OUTPUT=%s)', (mode) => {
+    const rows = Array.from({ length: 700 }, (_, i) => (i === 350 ? `[350] AXTextField "${KEY} ${LIT}" focused` : `[${i}] AXButton "${'x'.repeat(40)} ${i}"`));
+    const out = withLiteral(
+      { tool_name: 'mcp__cua__get_window_state', session_id: `sess-lit-tree-${mode}`, tool_response: { content: [{ type: 'text', text: rows.join('\n') }] } },
+      { OMC_COMPUTER: '1', OMC_COMPRESS_OUTPUT: mode },
+    );
+    const text = out.updatedToolOutput[0].text as string;
+    expect(text).toContain('[tree trimmed:');
+    expect(text).toMatch(/\[350\] AXTextField .*focused/);
+    expect(text).not.toContain(KEY);
+    expect(text).not.toContain(LIT);
+  });
+
+  it('replaces the Bash stdout with its masked text in shadow mode when a literal is stored', () => {
+    const out = withLiteral({ tool_name: 'Bash', session_id: 'sess-lit-shadow', tool_response: bashResult(literalStdout) }, { OMC_COMPRESS_OUTPUT: 'shadow' });
+    expect(out.updatedToolOutput.stdout).toContain('ERROR:');
+    expect(out.updatedToolOutput.stdout).not.toContain(LIT);
+  });
+
+  it('stores the masked original and replaces the stdout in on mode, with neither the literal nor the credential', () => {
+    const session = 'sess-lit-on';
+    const out = withLiteral({ tool_name: 'Bash', session_id: session, tool_response: bashResult(literalStdout) }, { OMC_COMPRESS_OUTPUT: '1' });
+    const replacement = JSON.stringify(out.updatedToolOutput);
+    expect(replacement).not.toContain(LIT);
+    expect(replacement).not.toContain(KEY);
+    const dir = join(stateRoot, 'state', 'compress', session);
+    const originals = readdirSync(dir).map((name) => readFileSync(join(dir, name), 'utf8'));
+    expect(originals.length).toBeGreaterThan(0);
+    for (const original of originals) {
+      expect(original).not.toContain(LIT);
+      expect(original).not.toContain(KEY);
+    }
+  });
+
+  it.each(['shadow', '1'])('replaces the result with the masking notice when masking fails with a stored literal (OMC_COMPRESS_OUTPUT=%s)', (mode) => {
+    const out = withLiteral({ tool_name: 'Bash', tool_response: failingResponse() }, { OMC_COMPRESS_OUTPUT: mode });
+    expect(out.updatedToolOutput).toBe(MASK_NOTICE);
+    expect(out.message).toContain(MASK_NOTICE);
+  });
+
+  it('sets no replacement when masking fails with the compression alone and no stored literal', () => {
+    const out = withEnv({ OMC_COMPRESS_OUTPUT: '1' }, () => composeToolOutput({ tool_name: 'Bash', tool_response: failingResponse() }, '', { stateRoot }));
+    expect(out.updatedToolOutput).toBeUndefined();
   });
 });

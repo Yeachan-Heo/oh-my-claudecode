@@ -34,6 +34,10 @@ import { artifactTools } from './artifact-tools.js';
 import { artifactProviders } from './artifact/providers.js';
 import { memTools } from './mem-tools.js';
 import { sandboxTools } from './sandbox/sandbox-tools.js';
+import { reportFindingsTool } from './review-findings-tools.js';
+import { secretTools } from './secret-tools.js';
+import { researchCompleteTool, researchExecTool, researchStartTool } from './research-notebook-tools.js';
+import { imageTools } from './image/tool.js';
 
 /** The environment the registry reads: passed in, so tests do not change process.env. */
 export type OptInEnv = Record<string, string | undefined>;
@@ -42,30 +46,32 @@ export type OptInEnv = Record<string, string | undefined>;
 const GROUP_INSTRUCTIONS: Record<string, string> = {
   [TOOL_CATEGORIES.SQLITE]: 'sqlite: sqlite_read, read-only.',
   [TOOL_CATEGORIES.MERMAID]: 'mermaid: render_mermaid.',
-  [TOOL_CATEGORIES.ARCHIVE]: 'archive: archive_read reads zip/tar.',
-  [TOOL_CATEGORIES.CONFLICT]: 'conflict: conflict_list, _resolve.',
-  [TOOL_CATEGORIES.GITHUB]: 'github: github_view shows issues, PRs.',
+  [TOOL_CATEGORIES.ARCHIVE]: 'archive: archive_read reads zips.',
+  [TOOL_CATEGORIES.CONFLICT]: 'conflict: conflict_list/_resolve.',
+  [TOOL_CATEGORIES.GITHUB]: 'github: github_view: issues, PRs.',
   [TOOL_CATEGORIES.TELEGRAM]: 'telegram: telegram_send_file.',
-  [TOOL_CATEGORIES.CODEGRAPH]: 'codegraph: codegraph queries code.',
-  [TOOL_CATEGORIES.HINDSIGHT]: 'hindsight: hindsight_recall, _retain, _reflect.',
-  [TOOL_CATEGORIES.RESEARCH]: 'research: research_ledger.',
-  [TOOL_CATEGORIES.SSH]: 'ssh: ssh_exec on registered hosts.',
-  [TOOL_CATEGORIES.REMOTE]: 'remote: remote_task on another OMC host.',
-  [TOOL_CATEGORIES.IMAGE]: 'image: generate_image.',
-  [TOOL_CATEGORIES.PATH]: 'path: oc_path edits JSON/YAML/MD values.',
-  [TOOL_CATEGORIES.GEOIP]: 'geoip: ip_lookup, local database.',
-  [TOOL_CATEGORIES.ACP]: 'acp: acp_run prompts a coding agent.',
-  [TOOL_CATEGORIES.BINARY]: 'binary: binary_open uses Ghidra.',
-  [TOOL_CATEGORIES.ARTIFACT]: 'artifact: artifact_publish, _list, _delete.',
+  [TOOL_CATEGORIES.CODEGRAPH]: 'codegraph: code queries.',
+  [TOOL_CATEGORIES.HINDSIGHT]: 'hindsight: hindsight_recall/_retain/_reflect.',
+  [TOOL_CATEGORIES.RESEARCH]: 'research: research_start, research_exec, research_complete, research_ledger.',
+  [TOOL_CATEGORIES.SSH]: 'ssh: ssh_exec on hosts.',
+  [TOOL_CATEGORIES.REMOTE]: 'remote: remote_task.',
+  [TOOL_CATEGORIES.IMAGE]: 'image: generate_image makes/edits.',
+  [TOOL_CATEGORIES.PATH]: 'path: oc_path edits JSON/YAML/MD.',
+  [TOOL_CATEGORIES.GEOIP]: 'geoip: ip_lookup, local DB.',
+  [TOOL_CATEGORIES.ACP]: 'acp: acp_run runs an agent.',
+  [TOOL_CATEGORIES.BINARY]: 'binary: binary_open runs Ghidra.',
+  [TOOL_CATEGORIES.ARTIFACT]: 'artifact: artifact_publish/_list/_delete.',
   [TOOL_CATEGORIES.MEM]: 'mem: mem_search, _timeline, _get.',
-  [TOOL_CATEGORIES.SANDBOX]: 'sandbox: snapshot/fork/destroy/release/list worktrees.',
-  [TOOL_CATEGORIES.SANDBOX_RUN]: 'sandbox-run: sandbox_run, _batch (pass intent); store_add; output_search, _fetch.',
-  [TOOL_CATEGORIES.EFFECT]: 'effect: effect_commit sends protected effects.',
-  [TOOL_CATEGORIES.CUSTOM]: 'custom: user-defined tools.',
-  [TOOL_CATEGORIES.DOCUMENT]: 'document: document_read reads docx/xlsx/pptx.',
+  [TOOL_CATEGORIES.SANDBOX]: 'sandbox: snapshot/fork worktrees.',
+  [TOOL_CATEGORIES.SANDBOX_RUN]: 'sandbox-run: sandbox_run/_batch (pass intent), store_add, output_*.',
+  [TOOL_CATEGORIES.EFFECT]: 'effect: effect_commit.',
+  [TOOL_CATEGORIES.CUSTOM]: 'custom: user tools.',
+  [TOOL_CATEGORIES.DOCUMENT]: 'document: document_read: docx/xlsx/pptx.',
+  [TOOL_CATEGORIES.REVIEW]: 'review: report_findings.',
+  [TOOL_CATEGORIES.SECRETS]: 'secrets: secret_request/list/delete.',
   [TOOL_CATEGORIES.MEMORY_DIRECTIVES]: 'memory-directives: project_memory_remove_directive.',
   [TOOL_CATEGORIES.PATCH]: 'patch: apply_patch, _undo.',
-  [TOOL_CATEGORIES.ENCODING]: 'encoding: text_read, text_edit.',
+  [TOOL_CATEGORIES.ENCODING]: 'encoding: text_read/text_edit.',
 };
 
 /**
@@ -101,7 +107,10 @@ export function buildOptInTools(env: OptInEnv = process.env): ToolDef[] {
       ? tagCategory(hindsightTools, TOOL_CATEGORIES.HINDSIGHT)
       : []),
     ...(isToolGroupEnabled(TOOL_CATEGORIES.RESEARCH, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS)
-      ? tagCategory([researchLedgerTool as unknown as ToolDef], TOOL_CATEGORIES.RESEARCH)
+      ? tagCategory(
+          [researchStartTool, researchLedgerTool, researchExecTool, researchCompleteTool].map((tool) => tool as unknown as ToolDef),
+          TOOL_CATEGORIES.RESEARCH,
+        )
       : []),
     ...(isToolGroupEnabled(TOOL_CATEGORIES.SSH, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS)
       ? tagCategory(sshTools as unknown as ToolDef[], TOOL_CATEGORIES.SSH)
@@ -131,12 +140,20 @@ export function buildOptInTools(env: OptInEnv = process.env): ToolDef[] {
       ? tagCategory(memTools as unknown as ToolDef[], TOOL_CATEGORIES.MEM) : []),
     ...(isToolGroupEnabled(TOOL_CATEGORIES.SANDBOX_RUN, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS)
       ? tagCategory(sandboxTools as unknown as ToolDef[], TOOL_CATEGORIES.SANDBOX_RUN) : []),
+    ...(isToolGroupEnabled(TOOL_CATEGORIES.IMAGE, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS)
+      ? tagCategory(imageTools, TOOL_CATEGORIES.IMAGE)
+      : []),
     ...(isToolGroupEnabled(TOOL_CATEGORIES.DOCUMENT, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS)
       ? tagCategory(documentTools as unknown as ToolDef[], TOOL_CATEGORIES.DOCUMENT)
       : []),
     ...(isToolGroupEnabled(TOOL_CATEGORIES.REMOTE, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS)
       ? tagCategory(remoteTools as unknown as ToolDef[], TOOL_CATEGORIES.REMOTE)
       : []),
+    ...(isToolGroupEnabled(TOOL_CATEGORIES.REVIEW, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS)
+      ? tagCategory([reportFindingsTool as unknown as ToolDef], TOOL_CATEGORIES.REVIEW)
+      : []),
+    ...(isToolGroupEnabled(TOOL_CATEGORIES.SECRETS, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS)
+      ? tagCategory(secretTools as unknown as ToolDef[], TOOL_CATEGORIES.SECRETS) : []),
   ];
 }
 
