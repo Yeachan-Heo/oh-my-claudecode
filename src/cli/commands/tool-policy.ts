@@ -120,7 +120,7 @@ export function toolPolicySetEnabled(name: string, scope: string, enabled: boole
 export function toolPolicyTrust(file: string, ctx: ToolPolicyContext): number {
   const out = printerOf(ctx);
   try {
-    const { path, sha256 } = trustPolicyFile({ path: resolve(ctx.cwd, file), home: homeOf(ctx) }) as { path: string; sha256: string };
+    const { path, sha256 } = trustPolicyFile({ path: resolve(ctx.cwd, file), cwd: ctx.cwd, home: homeOf(ctx) }) as { path: string; sha256: string };
     out(`trusted ${path} (sha256 ${sha256})`);
     return 0;
   } catch (error) {

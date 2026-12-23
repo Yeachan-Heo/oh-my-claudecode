@@ -275,7 +275,7 @@ describe('custom tool policies: a file runs only after trust', () => {
 
   it('denies with the reason of a trusted policy file, and allows what the policy does not refuse', () => {
     const path = writeCustom('no-foo.mjs', FOO_POLICY);
-    trustPolicyFile({ path, home: homeDir });
+    trustPolicyFile({ path, cwd: projectDir, home: homeDir });
     const denied = callTool('Bash', { command: 'foo' });
     expect(decisionOf(denied)).toBe('deny');
     expect(reasonOf(denied)).toContain('foo is refused');
@@ -285,16 +285,41 @@ describe('custom tool policies: a file runs only after trust', () => {
   it('runs a trusted policy file of the project root for a call made in a subdirectory', () => {
     mkdirSync(join(projectDir, '.git'));
     try {
-      trustPolicyFile({ path: writeCustom('no-foo.mjs', FOO_POLICY), home: homeDir });
+      trustPolicyFile({ path: writeCustom('no-foo.mjs', FOO_POLICY), cwd: projectDir, home: homeDir });
       expect(decisionOf(callTool('Bash', { command: 'foo' }, join(projectDir, 'src')))).toBe('deny');
     } finally {
       rmSync(join(projectDir, '.git'), { recursive: true, force: true });
     }
   });
 
+  it('refuses to trust a policy file the hook does not read, and names the two directories it reads', () => {
+    mkdirSync(join(projectDir, '.git'));
+    const sub = join(projectDir, 'src');
+    const stray = join(sub, '.omc', 'tool-policies', 'no-foo.mjs');
+    try {
+      mkdirSync(dirname(stray), { recursive: true });
+      writeFileSync(stray, FOO_POLICY);
+      expect(() => trustPolicyFile({ path: stray, cwd: sub, home: homeDir })).toThrow(join(projectDir, '.omc', 'tool-policies'));
+      expect(() => trustPolicyFile({ path: stray, cwd: sub, home: homeDir })).toThrow(join(homeDir, '.omc', 'tool-policies'));
+      const outside = join(tmp, 'outside', 'no-foo.mjs');
+      mkdirSync(dirname(outside), { recursive: true });
+      writeFileSync(outside, FOO_POLICY);
+      expect(() => trustPolicyFile({ path: outside, cwd: sub, home: homeDir })).toThrow('is not read by the hook');
+      expect(existsSync(join(homeDir, '.omc', 'tool-policy-trust.json'))).toBe(false);
+      // The user directory is read from any working directory, so a file there is trusted from the subdirectory.
+      const user = join(homeDir, '.omc', 'tool-policies', 'user-rule.mjs');
+      mkdirSync(dirname(user), { recursive: true });
+      writeFileSync(user, FOO_POLICY);
+      expect(trustPolicyFile({ path: user, cwd: sub, home: homeDir }).sha256).toBe(sha256(FOO_POLICY));
+    } finally {
+      rmSync(join(sub, '.omc'), { recursive: true, force: true });
+      rmSync(join(projectDir, '.git'), { recursive: true, force: true });
+    }
+  });
+
   it('loses trust when the file changes, until it is trusted again', () => {
     const path = writeCustom('no-foo.mjs', FOO_POLICY);
-    trustPolicyFile({ path, home: homeDir });
+    trustPolicyFile({ path, cwd: projectDir, home: homeDir });
     writeFileSync(path, `${FOO_POLICY}// edited\n`);
     expect(decisionOf(callTool('Bash', { command: 'foo' }))).toBe('allow');
     expect(logRows()).toContainEqual(expect.objectContaining({ policy: 'no-foo.mjs', decision: 'untrusted' }));
@@ -302,14 +327,14 @@ describe('custom tool policies: a file runs only after trust', () => {
 
   it('records the real path and the SHA-256 of the file in the trust file', () => {
     const path = writeCustom('no-foo.mjs', FOO_POLICY);
-    trustPolicyFile({ path, home: homeDir });
+    trustPolicyFile({ path, cwd: projectDir, home: homeDir });
     const trust = JSON.parse(readFileSync(join(homeDir, '.omc', 'tool-policy-trust.json'), 'utf8'));
     expect(trust[realpathSync(path)]).toBe(sha256(FOO_POLICY));
   });
 
   it('allows the call and logs an error row when the policy throws', async () => {
     const path = writeCustom('boom.mjs', THROW_POLICY);
-    trustPolicyFile({ path, home: homeDir });
+    trustPolicyFile({ path, cwd: projectDir, home: homeDir });
     expect(await directCall('ls')).toBeNull();
     expect(logRows()).toContainEqual(expect.objectContaining({ policy: 'boom', decision: 'error' }));
   });
@@ -321,7 +346,7 @@ describe('custom tool policies: a file runs only after trust', () => {
     mkdirSync(join(projectDir, '.omc'), { recursive: true });
     const link = join(projectDir, '.omc', 'tool-policies');
     symlinkSync(shared, link, process.platform === 'win32' ? 'junction' : 'dir');
-    trustPolicyFile({ path: join(link, 'no-foo.mjs'), home: homeDir });
+    trustPolicyFile({ path: join(link, 'no-foo.mjs'), cwd: projectDir, home: homeDir });
     const trust = JSON.parse(readFileSync(join(homeDir, '.omc', 'tool-policy-trust.json'), 'utf8'));
     expect(trust[realpathSync(join(shared, 'no-foo.mjs'))]).toBe(sha256(FOO_POLICY));
     expect(trust[join(link, 'no-foo.mjs')]).toBeUndefined();
@@ -333,7 +358,7 @@ describe('custom tool policies: a file runs only after trust', () => {
     const trustedMarker = join(tmp, 'trusted-ran');
     const withMarker = (marker) => `import { writeFileSync } from 'fs';\nwriteFileSync(${JSON.stringify(marker)}, 'ran');\n${FOO_POLICY}`;
     writeCustom('a-untrusted.mjs', withMarker(untrustedMarker));
-    trustPolicyFile({ path: writeCustom('b-trusted.mjs', withMarker(trustedMarker)), home: homeDir });
+    trustPolicyFile({ path: writeCustom('b-trusted.mjs', withMarker(trustedMarker)), cwd: projectDir, home: homeDir });
     expect(decisionOf(callTool('Bash', { command: 'foo' }))).toBe('deny');
     expect(existsSync(trustedMarker)).toBe(true);
     expect(existsSync(untrustedMarker)).toBe(false);
@@ -341,7 +366,7 @@ describe('custom tool policies: a file runs only after trust', () => {
 
   it('gives up on a policy that runs past OMC_TOOL_POLICY_TIMEOUT_MS and allows the call', async () => {
     const path = writeCustom('spin.mjs', SPIN_POLICY);
-    trustPolicyFile({ path, home: homeDir });
+    trustPolicyFile({ path, cwd: projectDir, home: homeDir });
     const started = Date.now();
     expect(await directCall('ls', { OMC_TOOL_POLICY_TIMEOUT_MS: '500' })).toBeNull();
     expect(Date.now() - started).toBeLessThan(10000);
@@ -436,7 +461,7 @@ describe('custom tool policies: stdout and an unreadable policy directory', () =
   it('a policy that prints keeps its text out of stdout, and its deny still counts', async () => {
     const write = vi.spyOn(process.stdout, 'write');
     try {
-      trustPolicyFile({ path: writeCustom('printer.mjs', PRINT_DENY), home: homeDir });
+      trustPolicyFile({ path: writeCustom('printer.mjs', PRINT_DENY), cwd: projectDir, home: homeDir });
       writeUser({ enabledPolicies: [] });
       expect(await directCall('ls')).toMatchObject({ decision: 'deny', policy: 'printer' });
       // The worker's output reaches the parent asynchronously, so give it a turn before reading the spy.
@@ -448,7 +473,7 @@ describe('custom tool policies: stdout and an unreadable policy directory', () =
   });
 
   it('the hook output keeps the decision of a policy that prints', () => {
-    trustPolicyFile({ path: writeCustom('printer.mjs', PRINT_DENY), home: homeDir });
+    trustPolicyFile({ path: writeCustom('printer.mjs', PRINT_DENY), cwd: projectDir, home: homeDir });
     writeUser({ enabledPolicies: [] });
     const result = callTool('Bash', { command: 'ls' });
     expect(result.stdout).not.toContain('printed-by-policy');
@@ -466,14 +491,14 @@ describe('custom tool policies: stdout and an unreadable policy directory', () =
 
 describe('custom tool policies: observe mode, dry run and the strongest hit', () => {
   it('observe mode logs a trusted custom deny as would-deny and lets the call through', async () => {
-    trustPolicyFile({ path: writeCustom('no-foo.mjs', FOO_POLICY), home: homeDir });
+    trustPolicyFile({ path: writeCustom('no-foo.mjs', FOO_POLICY), cwd: projectDir, home: homeDir });
     writeUser({ enabledPolicies: [], mode: 'observe' });
     expect(await directCall('foo')).toBeNull();
     expect(logRows()).toContainEqual(expect.objectContaining({ policy: 'no-foo', decision: 'would-deny' }));
   });
 
   it('a dry run enforces in observe mode and writes no log row', async () => {
-    trustPolicyFile({ path: writeCustom('no-foo.mjs', FOO_POLICY), home: homeDir });
+    trustPolicyFile({ path: writeCustom('no-foo.mjs', FOO_POLICY), cwd: projectDir, home: homeDir });
     writeUser({ enabledPolicies: [], mode: 'observe' });
     const verdict = await evaluateToolPolicies({
       toolName: 'Bash',
@@ -489,20 +514,20 @@ describe('custom tool policies: observe mode, dry run and the strongest hit', ()
   });
 
   it('an ask beats an instruct on the same call', async () => {
-    trustPolicyFile({ path: writeCustom('a-instruct.mjs', decisionPolicy('instruct-rule', 'instruct')), home: homeDir });
-    trustPolicyFile({ path: writeCustom('b-ask.mjs', decisionPolicy('ask-rule', 'ask')), home: homeDir });
+    trustPolicyFile({ path: writeCustom('a-instruct.mjs', decisionPolicy('instruct-rule', 'instruct')), cwd: projectDir, home: homeDir });
+    trustPolicyFile({ path: writeCustom('b-ask.mjs', decisionPolicy('ask-rule', 'ask')), cwd: projectDir, home: homeDir });
     expect(await directCall('ls')).toMatchObject({ decision: 'ask', policy: 'ask-rule' });
   });
 
   it('a deny beats an ask on the same call', async () => {
-    trustPolicyFile({ path: writeCustom('a-ask.mjs', decisionPolicy('ask-rule', 'ask')), home: homeDir });
-    trustPolicyFile({ path: writeCustom('b-deny.mjs', decisionPolicy('deny-rule', 'deny')), home: homeDir });
+    trustPolicyFile({ path: writeCustom('a-ask.mjs', decisionPolicy('ask-rule', 'ask')), cwd: projectDir, home: homeDir });
+    trustPolicyFile({ path: writeCustom('b-deny.mjs', decisionPolicy('deny-rule', 'deny')), cwd: projectDir, home: homeDir });
     expect(await directCall('ls')).toMatchObject({ decision: 'deny', policy: 'deny-rule' });
   });
 
   it('equal strength keeps the earlier hit: the first file by name', async () => {
-    trustPolicyFile({ path: writeCustom('a-first.mjs', decisionPolicy('first-rule', 'instruct')), home: homeDir });
-    trustPolicyFile({ path: writeCustom('b-second.mjs', decisionPolicy('second-rule', 'instruct')), home: homeDir });
+    trustPolicyFile({ path: writeCustom('a-first.mjs', decisionPolicy('first-rule', 'instruct')), cwd: projectDir, home: homeDir });
+    trustPolicyFile({ path: writeCustom('b-second.mjs', decisionPolicy('second-rule', 'instruct')), cwd: projectDir, home: homeDir });
     expect(await directCall('ls')).toMatchObject({ decision: 'instruct', policy: 'first-rule' });
   });
 });

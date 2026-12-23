@@ -37,9 +37,30 @@ export function readJsonObject(path) {
   }
 }
 
-// Records the SHA-256 of a policy file under its real path, so the file runs until its bytes change. The trust file is replaced
-// through a temporary file. Throws when the file cannot be read.
-export function trustPolicyFile({ path, home = homedir() }) {
+// A directory's real path, or the resolved path when it does not exist, so a link and its target compare equal.
+const realOrResolved = (path) => {
+  try {
+    return realpathSync(path);
+  } catch {
+    return resolve(path);
+  }
+};
+
+// Throws unless the file is a .mjs directly in one of the two directories the hook reads (customDirs). The place is the one the file
+// was given, not its real path: the hook lists the file in that directory and then runs the file its real path names.
+function assertReadPolicyPlace(path, cwd, home) {
+  const dirs = customDirs(cwd, home);
+  const dir = realOrResolved(dirname(resolve(path)));
+  if (basename(path).endsWith('.mjs') && dirs.some((item) => realOrResolved(item) === dir)) return;
+  throw new Error(
+    `${path} is not read by the hook: put the .mjs policy file in ${dirs[0]} (the project root) or in ${dirs[1]} (the user directory), then trust it there`,
+  );
+}
+
+// Records the SHA-256 of a policy file under its real path, so the file runs until its bytes change. The file must sit where the hook
+// reads policies for cwd. The trust file is replaced through a temporary file. Throws when the place is wrong or the file cannot be read.
+export function trustPolicyFile({ path, cwd, home = homedir() }) {
+  assertReadPolicyPlace(path, cwd, home);
   const real = realpathSync(path);
   const digest = sha256(readFileSync(real));
   const file = trustFilePath(home);

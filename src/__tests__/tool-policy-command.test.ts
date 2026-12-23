@@ -361,6 +361,18 @@ describe('omc tool-policy trust', () => {
     expect(await toolPolicyTest(check)).toBe(0);
     expect(lines.join('\n')).toContain('decision: deny');
   });
+
+  it('refuses a policy file outside the directories the hook reads, and names them', () => {
+    const trustHome = join(tmp, 'trust-home-refused');
+    mkdirSync(join(project, 'src', '.omc', 'tool-policies'), { recursive: true });
+    mkdirSync(trustHome, { recursive: true });
+    writeFileSync(join(project, 'src', '.omc', 'tool-policies', 'no-foo.mjs'), FOO_POLICY);
+    const lines: string[] = [];
+    const out = (line: string) => lines.push(line);
+    expect(toolPolicyTrust('src/.omc/tool-policies/no-foo.mjs', { cwd: project, home: trustHome, out })).toBe(1);
+    expect(lines.join('\n')).toContain(join(project, '.omc', 'tool-policies'));
+    expect(lines.join('\n')).toContain(join(trustHome, '.omc', 'tool-policies'));
+  });
 });
 
 describe('tool-policy-draft skill', () => {
