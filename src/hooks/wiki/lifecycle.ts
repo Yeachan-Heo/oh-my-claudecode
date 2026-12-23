@@ -558,8 +558,9 @@ function claimsToRestore(root: string, target: WikiLifecycleReceipt, targetId: s
     const claim = readClaim(root, effect.claimId);
     if (!claim) throw new Error(`claim ${effect.claimId} is gone; undo refused`);
     for (const field of CLAIM_LINK_FIELDS) {
-      const before = effect.before[field];
-      if (before !== undefined && claim.frontmatter[field] !== effect.survivor && claim.frontmatter[field] !== before) {
+      // A link that already names the page it named before the merge was written back by an undo that stopped later on.
+      const current = claim.frontmatter[field];
+      if (effect.before[field] !== undefined && current !== effect.survivor && current !== effect.before[field]) {
         throw new Error(`${field} of claim ${effect.claimId} changed since ${targetId}; undo refused`);
       }
     }
@@ -612,6 +613,9 @@ function wroteByUndo(wikiDir: string, filename: string, undoRequestId: string): 
 function undo(root: string, targetId: string, undoRequestId: string): void {
   const target = readReceipt(root, targetId);
   if (!target) throw new Error(`no receipt for ${targetId}`);
+  // undoneBy is the last write of an undo, after every step. When it names this request, the steps are done and only the
+  // undo's receipt is missing (the caller writes it): a retry returns without running them again.
+  if (target.undoneBy === undoRequestId) return;
   if (target.action === 'undo') throw new Error('an undo cannot be undone');
   if (target.undoneBy) throw new Error(`${targetId} was already undone by ${target.undoneBy}`);
 
