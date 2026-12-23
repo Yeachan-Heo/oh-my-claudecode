@@ -192,7 +192,7 @@ describe('omc toolprune', () => {
 
     expect(await run(['restore'], {})).toBe(0);
     const printed = logs.join('\n');
-    expect(printed).toContain(`settings still denies them: ${LSP_CODE_ACTIONS}.`);
+    expect(printed).toContain(`.claude/settings.local.json still denies them: ${LSP_CODE_ACTIONS}.`);
     expect(printed).not.toContain('mcp__other__tool');
     expect(printed).not.toContain('WebFetch');
     expect(printed).not.toContain('Nothing to restore.');
