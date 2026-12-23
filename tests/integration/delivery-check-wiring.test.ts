@@ -482,6 +482,13 @@ describe('deliveryTargets', () => {
     ['a doubled chain of thirty variables ending in git, with a variable subcommand', doubledChain, ['push']],
     ['rule 4, default with a dash of a variable that is git, with a variable subcommand', 'P="${GIT-git}"; sub=push; $P $sub origin main', ['push']],
     ['rule 4, alternative with a plus of a variable that is git, with a variable subcommand', 'P="${GIT+git}"; sub=push; $P $sub origin main', ['push']],
+    ['a braced directory variable before a separator holds no program, though it holds git', 'ROOT=$(git rev-parse --show-toplevel); PY="${ROOT}/.venv/bin/python"; "$PY" "${ROOT}/scripts/check.py"', []],
+    ['a braced directory variable with a default before a separator holds no program', 'ROOT=$(git rev-parse --show-toplevel); PY="${ROOT:-.}/.venv/bin/python"; "$PY" scripts/check.py', []],
+    ['a command substitution naming git before a separator holds no program', 'PY=$(git rev-parse --show-toplevel)/.venv/bin/python; "$PY" scripts/check.py', []],
+    ['a git found by command -v with no separator after it, with a variable subcommand', 'G=$(command -v git); sub=push; $G $sub origin main', ['push']],
+    ['a path ending in a braced variable that is git, with a variable subcommand', 'p=git; G=/usr/bin/${p}; sub=push; $G $sub origin main', ['push']],
+    ['a braced variable with a colon question mark operator that is git, with a variable subcommand', 'p=git; G="${p:?brak}"; sub=push; $G $sub origin main', ['push']],
+    ['a braced variable with a percent operator that is git, with a variable subcommand', 'p=git; G="${p%/}"; sub=push; $G $sub origin main', ['push']],
   ];
 
   it.each(UNREAD_FORMS)('%s: %s', (_name, command, stages) => {

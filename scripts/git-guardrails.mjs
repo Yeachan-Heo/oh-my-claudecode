@@ -1944,6 +1944,12 @@ const SINGLE_VARIABLE = /^\$\{?([A-Za-z_]\w*)\}?$/;
 // and the `-` or `+` of ${N-X} and ${N+X} (only after `${NAME`, so `/opt/git-tools` stays one word).
 // A word that uses a variable is `$NAME` or `${NAME` (the `{` stays in the word, so `${G:-git}` splits into `${G` and `git`).
 const VALUE_SPLIT = /\s|["'()`;|=}]|:-|(?<=\$\{\w+)[-+]/;
+// An expansion that names a directory, not a program: `${NAME...}`, `$(...)` or a backtick text, with no nesting, that a path separator follows. It is removed
+// before the value is split, so `${ROOT}/.venv/bin/python` leaves `/.venv/bin/python`. The separator stays.
+const DIRECTORY_EXPANSION = /\$\{[^{}]*\}(?=[\\/])|\$\([^()]*\)(?=[\\/])|`[^`]*`(?=[\\/])/g;
+// The variable a word reads from its last path part: `$NAME` with no separator after it, or a word that starts with `${NAME` (its operator, as in `${p%/}`
+// or `${p:?x}`, is not parsed; the name is read from the start). A variable in an earlier part of the path is not read.
+const PATH_VARIABLE = /(?:^|[\\/])\$\{?([A-Za-z_]\w*)(?=[^\\/]*$)|^\$\{([A-Za-z_]\w*)/;
 
 // Null when the copies of the words after the -exec options do not fit the scan budget: what those commands run is not read, so the callers refuse the call.
 function execCommands(words) {
@@ -1974,9 +1980,10 @@ function parameterProgramHit(words) {
 function programReadings(name, assigned, seen = new Set([name])) {
   const readings = new Set();
   for (const value of assigned.get(name)) {
-    for (const word of value.split(VALUE_SPLIT)) {
+    for (const word of value.replace(DIRECTORY_EXPANSION, '').split(VALUE_SPLIT)) {
       const last = word.split(/[\\/]/).pop();
-      const used = SINGLE_VARIABLE.exec(last)?.[1];
+      const match = PATH_VARIABLE.exec(word);
+      const used = match?.[1] ?? match?.[2];
       if (used !== undefined && assigned.has(used) && !seen.has(used)) {
         seen.add(used);
         for (const reading of programReadings(used, assigned, seen)) readings.add(reading);
