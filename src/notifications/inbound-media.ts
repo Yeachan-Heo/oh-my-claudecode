@@ -12,7 +12,7 @@
  * The attachment flow follows the idea of openclaw docs/channels/slack/media.md (MIT); no text or code is copied.
  */
 
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, rmSync, rmdirSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, dirname, extname, join } from "node:path";
 import { readMediaKind } from "./media-classify.js";
@@ -70,6 +70,8 @@ export interface InboundOptions {
   inboxDir: string;
   /** Largest file that is not an image, in bytes. */
   maxBytes: number;
+  /** Longest transcript kept, in characters; a longer transcript is cut. The file paths are never cut. */
+  maxVoiceChars: number;
   /** Turns a downloaded audio file into its text; empty when nothing was said. Rejects when it cannot. */
   transcribe(audioPath: string): Promise<string>;
 }
@@ -80,13 +82,12 @@ export function attachmentPlaceholder(text: string, fileCount: number): string {
 }
 
 /**
- * The text a session gets for a message: its own text, or the placeholder when it has none and carries files, then the
- * parts. A message whose audio became a transcript keeps no placeholder: the transcript is its text.
+ * The text that goes before the parts of a message: its own text, or the placeholder when it has none and carries files.
+ * A message whose audio became a transcript keeps no placeholder: the transcript is its text.
  */
-export function messageText(text: string, fileCount: number, parts: readonly string[]): string {
+export function messageLead(text: string, fileCount: number, parts: readonly string[]): string {
   const hasTranscript = parts.some((part) => part.startsWith("[voice"));
-  const lead = hasTranscript ? text : attachmentPlaceholder(text, fileCount);
-  return [lead, ...parts].filter((part) => part !== "").join(" ");
+  return hasTranscript ? text : attachmentPlaceholder(text, fileCount);
 }
 
 /**
@@ -122,7 +123,19 @@ export async function renderInboundParts(files: readonly InboundFile[], options:
       parts.push(error instanceof AttachmentTooLargeError ? skippedTooLarge(limit) : "[attachment: unavailable]");
     }
   }
+  // Files past the limit are not saved; the session is told how many, so none goes missing without a word.
+  if (files.length > INBOUND_MAX_FILES) parts.push(`[attachment: skipped ${files.length - INBOUND_MAX_FILES}]`);
+  removeIfEmpty(options.inboxDir);
   return parts;
+}
+
+/** A message whose files were all rejected leaves no empty inbox directory behind. */
+function removeIfEmpty(dir: string): void {
+  try {
+    rmdirSync(dir);
+  } catch {
+    // Never created, or it holds saved files.
+  }
 }
 
 /** The largest size taken for a file: 8 MiB for an image (never above the configured limit), else the configured limit. */
@@ -150,7 +163,7 @@ async function transcribeInbound(file: InboundFile, options: InboundOptions): Pr
     const audioPath = join(workDir, `audio${extname(safeFileName(file.name)).toLowerCase()}`);
     await file.download(audioPath, options.maxBytes);
     const text = await options.transcribe(audioPath);
-    return text === "" ? [] : [`[voice] ${text}`];
+    return text === "" ? [] : [`[voice] ${text.slice(0, options.maxVoiceChars)}`];
   } catch {
     return ["[voice: unavailable]"];
   } finally {
@@ -192,7 +205,7 @@ export interface DiscordAttachment {
 
 /** Discord attachments as inbound files. Their CDN links need no token. */
 export function discordInboundFiles(attachments: readonly DiscordAttachment[]): InboundFile[] {
-  return attachments.slice(0, INBOUND_MAX_FILES).map((attachment) => ({
+  return attachments.map((attachment) => ({
     name: attachment.filename,
     mime: attachment.content_type,
     size: attachment.size,
@@ -213,7 +226,6 @@ export interface SlackFile {
 export function slackInboundFiles(files: readonly SlackFile[], botToken: string): InboundFile[] {
   return files
     .filter((file): file is SlackFile & { url_private_download: string } => typeof file.url_private_download === "string")
-    .slice(0, INBOUND_MAX_FILES)
     .map((file) => ({
       name: file.name,
       mime: file.mimetype,
@@ -262,6 +274,10 @@ async function fetchFollowingRedirects(url: string, headers: Record<string, stri
 async function fetchToFile(url: string, dest: string, maxBytes: number, headers: Record<string, string>): Promise<void> {
   const response = await fetchFollowingRedirects(url, headers);
   if (!response.ok) throw new Error(`HTTP ${response.status}`);
+  // A login page comes back as 200 HTML when the token lacks the scope; it is not the file.
+  const type = response.headers.get("content-type") ?? "";
+  const ext = extname(dest).toLowerCase();
+  if (type.startsWith("text/html") && ext !== ".html" && ext !== ".htm") throw new Error("a web page, not the file");
   const declared = Number(response.headers.get("content-length"));
   if (Number.isFinite(declared) && declared > maxBytes) {
     await response.body?.cancel();

@@ -94,9 +94,12 @@ function run(name: string, args: Record<string, unknown>): Promise<Result> {
 }
 
 /** The JSON inside the untrusted frame of a room_events result. */
+function framedBody(text: string): string {
+  return text.slice(text.indexOf(") ---\n") + 6, text.indexOf("\n--- END UNTRUSTED CLI RESPONSE ---"));
+}
+
 function framedJson(text: string): unknown {
-  const body = text.slice(text.indexOf(") ---\n") + 6, text.indexOf("\n--- END UNTRUSTED CLI RESPONSE ---"));
-  return JSON.parse(body);
+  return JSON.parse(framedBody(text));
 }
 
 function event(n: number) {
@@ -172,6 +175,41 @@ describe("room_events", () => {
     const body = framedJson(result.content[0].text) as { events: Array<{ text: string }> };
 
     expect(body.events.map((e) => e.text)).toEqual(["m3"]);
+  });
+
+  it("pages the events under the 16 KiB cap: the oldest first, the cursor of the last one shown, and dropped the rest", async () => {
+    const big = "x".repeat(1000);
+    for (let n = 1; n <= 40; n++) appendRoomEvent(join(paths.root, "rooms"), "telegram:-100", 50, { ...event(n), text: `${n}:${big}` });
+
+    const body = framedBody((await run("room_events", { room: "telegram:-100" })).content[0].text);
+    const page = JSON.parse(body) as { cursor: number; dropped: number; events: Array<{ cursor: number }> };
+
+    expect(Buffer.byteLength(body, "utf8")).toBeLessThanOrEqual(16 * 1024);
+    expect(page.events.length).toBeGreaterThan(0);
+    expect(page.events.length).toBeLessThan(40);
+    expect(page.events[0].cursor).toBe(1);
+    expect(page.cursor).toBe(page.events[page.events.length - 1].cursor);
+    expect(page.dropped).toBe(40 - page.events.length);
+
+    const next = JSON.parse(framedBody((await run("room_events", { room: "telegram:-100", sinceCursor: page.cursor })).content[0].text)) as {
+      events: Array<{ cursor: number }>;
+    };
+    expect(next.events[0].cursor).toBe(page.cursor + 1);
+  });
+
+  it("cuts the text of one event over the cap and marks it textTruncated", async () => {
+    appendRoomEvent(join(paths.root, "rooms"), "telegram:-100", 50, { ...event(1), text: "y".repeat(40_000) });
+
+    const body = framedBody((await run("room_events", { room: "telegram:-100" })).content[0].text);
+    const page = JSON.parse(body) as { cursor: number; dropped: number; events: Array<{ text: string; textTruncated?: boolean }> };
+
+    expect(Buffer.byteLength(body, "utf8")).toBeLessThanOrEqual(16 * 1024);
+    expect(page.events).toHaveLength(1);
+    expect(page.events[0].textTruncated).toBe(true);
+    expect(page.events[0].text.length).toBeLessThan(40_000);
+    expect(page.events[0].text).toBe("y".repeat(page.events[0].text.length));
+    expect(page.cursor).toBe(1);
+    expect(page.dropped).toBe(0);
   });
 
   it("refuses a room that is not in rooms", async () => {

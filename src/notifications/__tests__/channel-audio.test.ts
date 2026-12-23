@@ -89,6 +89,7 @@ describe("renderInboundParts with audio", () => {
       {
         inboxDir: inbox,
         maxBytes: 20 * 1024 * 1024,
+        maxVoiceChars: 500,
         transcribe: async (audioPath: string) => {
           expect(existsSync(audioPath)).toBe(true);
           return stt.text;
@@ -104,7 +105,7 @@ describe("renderInboundParts with audio", () => {
     stt.text = "";
     const parts = await inbound.renderInboundParts(
       [{ name: "quiet.mp3", mime: "audio/mpeg", download: async (dest) => writeFileSync(dest, "x") }],
-      { inboxDir: join(home, "inbox-quiet"), maxBytes: 1024, transcribe: async () => "" },
+      { inboxDir: join(home, "inbox-quiet"), maxBytes: 1024, maxVoiceChars: 500, transcribe: async () => "" },
     );
 
     expect(parts).toEqual([]);
@@ -131,7 +132,7 @@ describe("Slack and Discord audio", () => {
       },
     );
 
-    expect(text).toBe("[voice] run tests");
+    expect(text).toBe(`${reply.PARTS_SEPARATOR}[voice] run tests`);
     expect(stt.calls).toHaveLength(1);
     expect(existsSync(join(project, ".omc", "inbox", "900"))).toBe(false);
   });
@@ -156,7 +157,7 @@ describe("Slack and Discord audio", () => {
       },
     );
 
-    expect(text).toBe("[voice] run tests");
+    expect(text).toBe(`${reply.PARTS_SEPARATOR}[voice] run tests`);
     const fetchMock = vi.mocked(globalThis.fetch);
     const init = fetchMock.mock.calls[0][1] as { headers: Record<string, string> };
     expect(init.headers.Authorization).toBe("Bearer xoxb-test");
@@ -174,6 +175,6 @@ describe("Slack and Discord audio", () => {
       },
     );
 
-    expect(text).toBe("listen [voice] run tests");
+    expect(text).toBe(`listen${reply.PARTS_SEPARATOR}[voice] run tests`);
   });
 });

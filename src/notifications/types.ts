@@ -275,6 +275,8 @@ export interface NotificationResult {
   platform: NotificationPlatform;
   success: boolean;
   error?: string;
+  /** Every message id of a split message that went out, set by the chunked senders; a partial result keeps the sent parts. */
+  messageIds?: string[];
   messageId?: string; // NEW: platform message ID for reply correlation
 }
 

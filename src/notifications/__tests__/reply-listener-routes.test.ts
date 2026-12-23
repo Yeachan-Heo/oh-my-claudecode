@@ -108,6 +108,49 @@ function update(updateId: number, messageId: number, text: string, fromId: numbe
   };
 }
 
+describe("a Telegram photo caption on a route", () => {
+  const captionUpdate = {
+    update_id: 51,
+    message: {
+      message_id: 51,
+      chat: { id: 123 },
+      from: { id: 42, username: "user42" },
+      caption: "co tu jest",
+      photo: [{ file_id: "ph-1", file_unique_id: "ph-1", file_size: 10, width: 1, height: 1 }],
+    },
+  };
+
+  /** The texts sent to a pane, in order. */
+  const sentTexts = (): string[] => vi.mocked(sendToPane).mock.calls.map((call) => String((call as unknown[])[1]));
+
+  it("is not routed without OMC_CHANNEL_MEDIA=1", async () => {
+    vi.mocked(sendToPane).mockClear();
+    telegram.updates.push(captionUpdate);
+
+    const state = daemonState();
+    await pollTelegram(daemonConfig(), state, rateLimiter);
+    await deliverRoutedMessages(daemonConfig(), state, rateLimiter);
+
+    expect(sentTexts().some((text) => text.includes("co tu jest"))).toBe(false);
+  });
+
+  it("is routed with OMC_CHANNEL_MEDIA=1", async () => {
+    process.env.OMC_CHANNEL_MEDIA = "1";
+    try {
+      vi.mocked(sendToPane).mockClear();
+      telegram.updates.push(captionUpdate);
+
+      const state = daemonState();
+      await pollTelegram(daemonConfig(), state, rateLimiter);
+      await deliverRoutedMessages(daemonConfig(), state, rateLimiter);
+
+      expect(sentTexts().some((text) => text.includes("co tu jest"))).toBe(true);
+    } finally {
+      delete process.env.OMC_CHANNEL_MEDIA;
+    }
+  });
+});
+
 const originalRoutes = process.env.OMC_REPLY_ROUTES;
 
 beforeAll(() => {

@@ -146,6 +146,25 @@ import {
 } from "../lib/presence.js";
 import { isOffRecordEgress } from "../../scripts/lib/off-record-gate.mjs";
 
+import { replyMessageIds } from "./dispatcher.js";
+
+/**
+ * Registers every message id of each dispatch result for reply correlation. A split message has one id per part, so a
+ * reply to any part, not only the last, reaches the session that sent it.
+ */
+export async function registerDispatchReplies(
+  payload: NotificationPayload,
+  results: ReadonlyArray<Parameters<typeof replyMessageIds>[0]>,
+): Promise<void> {
+  for (const r of results) {
+    if (r.platform === "discord-bot" || r.platform === "telegram" || r.platform === "slack-bot" || r.platform === "feishu") {
+      for (const messageId of replyMessageIds(r)) {
+        await registerReplyMessage(payload, r.platform, messageId);
+      }
+    }
+  }
+}
+
 /** Records a message this notification sent, so a reply to that message reaches the session that sent it. */
 async function registerReplyMessage(
   payload: NotificationPayload,
@@ -419,21 +438,14 @@ export async function notify(
 
     // NEW: Register message IDs for reply correlation. A cron output takes no reply, so it never registers
     // a pane: a chat reply to it would otherwise be typed into that shell.
+    // A series that failed after some parts went out still registers those parts, so a reply to them reaches the session.
     if (
-      result.anySuccess &&
+      result.results.some((r) => replyMessageIds(r).length > 0) &&
       payload.event !== "cron-output" &&
       (payload.tmuxPaneId || payload.event === "approval-request")
     ) {
       try {
-        for (const r of result.results) {
-          if (
-            r.success &&
-            r.messageId &&
-            (r.platform === "discord-bot" || r.platform === "telegram" || r.platform === "slack-bot" || r.platform === "feishu")
-          ) {
-            await registerReplyMessage(payload, r.platform, r.messageId);
-          }
-        }
+        await registerDispatchReplies(payload, result.results);
       } catch {
         // Non-fatal: reply correlation is best-effort
       }

@@ -2,6 +2,8 @@ import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { EventEmitter } from "node:events";
+import * as https from "https";
 
 // Mock session-registry before importing notify
 const mockRegisterMessage = vi.fn();
@@ -168,6 +170,43 @@ describe("notify() -> session-registry integration", () => {
 
     expect(sent!.anySuccess).toBe(true);
     expect(mockRegisterMessage).not.toHaveBeenCalled();
+  });
+
+  it("registers the parts that went out when a later part of a split message fails", async () => {
+    // The second part is refused; the first part gets the default answer (message id 77777) and the series stops there.
+    const refuse = (_options: unknown, callback: (res: unknown) => void) => {
+      const req = new EventEmitter() as EventEmitter & { write(chunk: unknown): boolean; destroy(): void; end(): void };
+      req.write = () => true;
+      req.destroy = () => {};
+      req.end = () => {
+        const res = new EventEmitter() as EventEmitter & { statusCode: number };
+        res.statusCode = 400;
+        callback(res);
+        setImmediate(() => {
+          res.emit("data", Buffer.from(JSON.stringify({ ok: false, description: "Bad Request" })));
+          res.emit("end");
+        });
+      };
+      return req;
+    };
+    // The first part goes out through the default answer, the second is refused.
+    const answer = vi.mocked(https.request).getMockImplementation();
+    vi.mocked(https.request).mockImplementationOnce(answer!).mockImplementationOnce(refuse as never);
+    mockGetNotificationConfig.mockReturnValue({
+      enabled: true,
+      telegram: { enabled: true, botToken: "123:abc", chatId: "-100" },
+    });
+    process.env.OMC_CHANNEL_MEDIA = "1";
+    try {
+      const message = Array.from({ length: 120 }, (_, index) => `line ${index} ${"x".repeat(80)}`).join("\n");
+      await notify("session-idle", { sessionId: "sess-split", message, projectPath: "/test/project" });
+
+      expect(mockRegisterMessage).toHaveBeenCalledWith(
+        expect.objectContaining({ platform: "telegram", messageId: "77777", sessionId: "sess-split" }),
+      );
+    } finally {
+      delete process.env.OMC_CHANNEL_MEDIA;
+    }
   });
 
   it("registers discord-bot messageId in session registry after dispatch", async () => {
