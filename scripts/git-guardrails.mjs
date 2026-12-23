@@ -569,7 +569,7 @@ function commandStart(tokens) {
     if (!spec) return { executable, index, xargs, text, replace };
     if (spec.parallel) return { executable: PARALLEL, index: index + 1, text };
     // The words of a scanned wrapper are read by scanLabel. Under xargs its words can be the input: the command it runs is not known.
-    if (spec.scan) return xargs ? { executable: 'xargs', index, label: XARGS_LABEL } : { executable: SCANNED, index: index + 1, text };
+    if (spec.scan) return xargs ? { executable: 'xargs', index, label: XARGS_LABEL } : { executable: SCANNED, index: index + 1, text, scanner: executable };
     if (spec.input) xargs = true;
     else if (xargs) wrapped = true;
     const skipped = skipWrapper(tokens, index, executable, spec);
@@ -1942,7 +1942,7 @@ const PLAIN_WORD = /^[\w./\\-]+$/;
 
 function execCommands(words) {
   const command = commandStart(words);
-  if (!command || command.label || command.executable !== SCANNED) return [];
+  if (!command || command.label || command.scanner !== 'find') return [];
   const runs = [];
   for (let j = command.index; j < words.length; j += 1) {
     if (EXEC_OPTIONS.has(words[j])) runs.push(words.slice(j + 1));
@@ -1951,10 +1951,11 @@ function execCommands(words) {
 }
 
 // The stage of a call whose program is a parameter ($c push, env $c push, sudo "$P/git" $(echo push)): the call is read from its program word on. The
-// operand of a scanning wrapper is not its program: find "$DIR" -name push reads no program there.
+// operand of find is a path, not its program: find "$DIR" -name push reads no program there. The first operand of the other scanning wrappers is their
+// program (strace $c push), as before.
 function parameterProgramHit(words) {
   const command = commandStart(words);
-  if (!command || command.label || command.executable === SCANNED || !PARAMETER_TEXT.test(words[command.index] ?? '')) return null;
+  if (!command || command.label || command.scanner === 'find' || !PARAMETER_TEXT.test(words[command.index] ?? '')) return null;
   return programParameterHit(words, command);
 }
 

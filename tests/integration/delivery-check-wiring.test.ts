@@ -419,6 +419,7 @@ describe('deliveryTargets', () => {
     ['a variable program in find -exec', 'find . -exec $c push \\;', ['push']],
     ['a variable program and subcommand in find -exec, both assigned', 'c=git; sub=push; find . -exec $c $sub \\;', ['push']],
     ['a variable find operand with a push argument', 'find "$DIR" -name push', []],
+    ['a variable program behind strace, its first operand', 'strace $c push origin main', ['push']],
   ];
 
   it.each(UNREAD_FORMS)('%s: %s', (_name, command, stages) => {
