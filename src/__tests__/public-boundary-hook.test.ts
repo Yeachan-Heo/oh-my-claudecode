@@ -273,6 +273,76 @@ describe('public boundary guard: git push', () => {
     expect(reasonOf(bash(`export GIT_DIR=${gitDir}; git push origin main`))).not.toBeNull();
   });
 
+  // The repository named by the forms below. Its outgoing commit holds a local path, and its origin is public, so a push from it is
+  // refused for that path. Its directory is called `env`, so the forms also read a directory whose name is a wrapper's.
+  let named = '';
+  beforeAll(() => {
+    named = join(tmp, 'env');
+    mkdirSync(named, { recursive: true });
+    const run = (args: string[]) =>
+      execFileSync('git', ['-C', named, ...args], {
+        encoding: 'utf8',
+        env: {
+          ...process.env,
+          HOME: homeDir,
+          GIT_CONFIG_GLOBAL: '/dev/null',
+          GIT_CONFIG_NOSYSTEM: '1',
+          GIT_AUTHOR_NAME: 't',
+          GIT_AUTHOR_EMAIL: 't@example.invalid',
+          GIT_COMMITTER_NAME: 't',
+          GIT_COMMITTER_EMAIL: 't@example.invalid',
+        },
+      });
+    run(['init', '-q', '-b', 'main']);
+    writeFileSync(join(named, 'notes.md'), 'clean\n/home/ala/proj/x\n');
+    run(['add', 'notes.md']);
+    run(['commit', '-q', '-m', 'notes']);
+    run(['remote', 'add', 'origin', 'https://github.com/pub/r']);
+  });
+
+  // Each form that names the repository a push reads, or sets GIT_DIR or GIT_WORK_TREE for the push after it. `@NAMED@` is that
+  // repository, `@REPO@` the hook's own (clean), `@BRANCH@` its branch. An expected reason is a substring of the denial; null allows.
+  it.each<[string, string, string, string | null]>([
+    ['env --chdir=<dir>', 'Bash', 'env --chdir=@NAMED@ git push origin main', 'local_path'],
+    ['env --chdir <dir>', 'Bash', 'env --chdir @NAMED@ git push origin main', 'local_path'],
+    ['env -C<dir>', 'Bash', 'env -C@NAMED@ git push origin main', 'local_path'],
+    ['sudo -D<dir>', 'Bash', 'sudo -D@NAMED@ git push origin main', 'local_path'],
+    ['sudo --chdir=<dir>', 'Bash', 'sudo --chdir=@NAMED@ git push origin main', 'local_path'],
+    ['sudo --chdir <dir>', 'Bash', 'sudo --chdir @NAMED@ git push origin main', 'local_path'],
+    ['env --chdir=<dir> with a gh write', 'Bash', 'env --chdir=@NAMED@ gh issue create --body-file notes.md', 'local_path'],
+    ['GIT_DIR=<dir> before the push', 'Bash', 'GIT_DIR=@NAMED@/.git git push origin main', 'local_path'],
+    ['GIT_DIR=<dir> before a log, not the push after it', 'Bash', 'GIT_DIR=@NAMED@/.git git log && git push origin @BRANCH@', null],
+    ['export GIT_DIR=<dir>', 'Bash', 'export GIT_DIR=@NAMED@/.git; git push origin main', 'cannot be read'],
+    ['GIT_DIR=<dir> on its own line', 'Bash', 'GIT_DIR=@NAMED@/.git; git push origin main', 'cannot be read'],
+    ['GIT_WORK_TREE=<dir> on its own line', 'Bash', 'GIT_WORK_TREE=@NAMED@; git push origin main', 'cannot be read'],
+    ['declare -x GIT_DIR=<dir>', 'Bash', 'declare -x GIT_DIR=@NAMED@/.git; git push origin @BRANCH@', 'cannot be read'],
+    ['read GIT_DIR', 'Bash', 'read GIT_DIR; git push origin @BRANCH@', 'cannot be read'],
+    ['export GIT_WORK_TREE without a value', 'Bash', 'export GIT_WORK_TREE; git push origin @BRANCH@', 'cannot be read'],
+    ['export of a name that an expansion makes', 'Bash', 'export $NAME=@NAMED@/.git; git push origin @BRANCH@', 'cannot be read'],
+    ['printf -v GIT_DIR', 'Bash', 'printf -v GIT_DIR %s @NAMED@/.git; git push origin @BRANCH@', 'cannot be read'],
+    ['PowerShell $env:GIT_DIR with spaces', 'PowerShell', "$env:GIT_DIR = '@NAMED@/.git'; git push origin main", 'cannot be read'],
+    ['PowerShell $env:GIT_DIR without spaces', 'PowerShell', "$env:GIT_DIR='@NAMED@/.git'; git push origin main", 'cannot be read'],
+    ['PowerShell $env:GIT_WORK_TREE', 'PowerShell', "$env:GIT_WORK_TREE = '@NAMED@'; git push origin main", 'cannot be read'],
+    ['PowerShell ${env:GIT_DIR}', 'PowerShell', "${env:GIT_DIR} = '@NAMED@/.git'; git push origin main", 'cannot be read'],
+    ['PowerShell $env:git_dir in another case', 'PowerShell', "$env:git_dir = '@NAMED@/.git'; git push origin @BRANCH@", 'cannot be read'],
+    ['unset GIT_DIR', 'Bash', 'unset GIT_DIR && git push origin @BRANCH@', null],
+    ['grep for GIT_DIR', 'Bash', 'grep -rn GIT_DIR scripts; git push origin @BRANCH@', null],
+    ['echo GIT_DIR=', 'Bash', 'echo GIT_DIR=@NAMED@/.git >> .env && git push origin @BRANCH@', null],
+    ['git_dir= in lower case', 'Bash', 'git_dir=$(git rev-parse --git-dir); git push origin @BRANCH@', null],
+    ['git_work_tree= in lower case', 'Bash', 'git_work_tree=@NAMED@; git push origin @BRANCH@', null],
+    ['a name that starts with GIT_DIR', 'Bash', 'GIT_DIRX=@NAMED@; git push origin @BRANCH@', null],
+    ['export of another name', 'Bash', 'export OTHER_GIT_DIR=@NAMED@/.git; git push origin @BRANCH@', null],
+    ['env --chdir to the hook repository', 'Bash', 'env --chdir=@REPO@ git push origin @BRANCH@', null],
+    ['sudo -D to the hook repository', 'Bash', 'sudo -D@REPO@ git push origin @BRANCH@', null],
+    ['PowerShell that reads no variable', 'PowerShell', 'Write-Output GIT_DIR; git push origin @BRANCH@', null],
+    ['PowerShell that lists env:', 'PowerShell', 'Get-ChildItem env:; git push origin @BRANCH@', null],
+  ])('%s', (_form, tool, template, expected) => {
+    const command = template.replaceAll('@NAMED@', named).replaceAll('@REPO@', repo).replaceAll('@BRANCH@', branch);
+    const reason = reasonOf(runHook(tool, { command }));
+    if (expected === null) expect(reason).toBeNull();
+    else expect(reason).toContain(expected);
+  });
+
   it('does not leave out the commits on the tracking ref of a remote whose fetch URL is private, when its push URL is public', () => {
     commitNotes('clean\n/home/ala/x\n');
     writeConfig({ publicRemotes: ['https://github.com/pub/*'] });

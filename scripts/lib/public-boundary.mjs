@@ -67,9 +67,15 @@ const ENV_ASSIGNMENT = /^[A-Za-z_][A-Za-z0-9_]*=/;
 const GIT_VALUE_OPTIONS = new Set(['-C', '-c', '--namespace']);
 // The git option that names the repository git works in: `--git-dir=<dir>` or `--git-dir <dir>`, and the same for --work-tree.
 const GIT_REPO_OPTION = /^--(?:git-dir|work-tree)(?:=|$)/;
-// A GIT_DIR or GIT_WORK_TREE assignment (its value is read), and a word that sets or exports one of them (`$env:GIT_DIR` in PowerShell).
+// A GIT_DIR or GIT_WORK_TREE assignment (its value is read). Bash names are case-sensitive: a word that names one of them is the
+// name a builtin sets (`export GIT_DIR`, `read GIT_DIR`), see setsRepositoryVariable.
 const REPOSITORY_ASSIGNMENT = /^(GIT_DIR|GIT_WORK_TREE)=([\s\S]*)$/;
-const REPOSITORY_VARIABLE = /^(?:\$env:)?GIT_(?:DIR|WORK_TREE)(?:=|$)/i;
+const REPOSITORY_NAME = /^GIT_(?:DIR|WORK_TREE)(?:=|$)/;
+// The PowerShell variable `$env:GIT_DIR` or `${env:GIT_DIR}`, with or without `=`. PowerShell names are not case-sensitive. The word
+// starts with UNKNOWN_WORD where its `$` is (see powerShellCommands), so the marker is removed before the test.
+const POWERSHELL_REPOSITORY_VARIABLE = /^\$\{?env:GIT_(?:DIR|WORK_TREE)(?:\}|=|$)/i;
+// The builtins that set the variables they name.
+const SETTING_BUILTINS = new Set(['declare', 'export', 'local', 'mapfile', 'readarray', 'read', 'readonly', 'typeset']);
 // The body of `$(cat <<'DELIM' ... DELIM)` with a quoted delimiter, when it is alone in a word.
 const CAT_HEREDOC = /^\$\(\s*cat\s+<<-?(['"])([^'"\s]+)\1[ \t]*\n([\s\S]*?)\n[ \t]*\2[ \t]*\s*\)$/;
 // Marks a word that a shell expansion may change (a parameter, a command substitution, an arithmetic expansion, a
@@ -416,7 +422,8 @@ function unwrapped(words) {
   let i = 0;
   while (i < words.length) {
     const word = words[i];
-    const name = commandName(word);
+    // An option is never a command name: `--chdir=/srv/env` names a directory, not the env wrapper.
+    const name = word.startsWith('-') ? '' : commandName(word);
     if (ENV_ASSIGNMENT.test(word.replace(UNKNOWN_WORD, ''))) {
       i += 1;
     } else if (WRAPPERS.has(name)) {
@@ -454,21 +461,31 @@ function cdTarget(argv, dir) {
   return directoryOf(dir, operand);
 }
 
-// The directory a command runs in after the wrappers before its name: `env -C <dir>`, `sudo -D <dir>` or `sudo --chdir <dir>`.
-// Null when such a directory is not known. A `cd` in the shell is not a wrapper (see shellSends).
+// The directory option of a wrapper, read as getopt reads it: `-C<dir>` or `-C <dir>` for env, `-D<dir>` or `-D <dir>` for sudo,
+// and `--chdir=<dir>` or `--chdir <dir>` for both. Returns the value (null when the word that holds it is missing) and how many
+// words the option takes from `at`; null when the word at `at` is not that option.
+function chdirOption(wrapper, words, at) {
+  const short = wrapper === 'env' ? '-C' : '-D';
+  const word = words[at];
+  if (word === short || word === '--chdir') return { value: words[at + 1] ?? null, count: 2 };
+  if (word.startsWith('--chdir=')) return { value: word.slice('--chdir='.length), count: 1 };
+  if (word.startsWith(short)) return { value: word.slice(short.length), count: 1 };
+  return null;
+}
+
+// The directory a command runs in after the wrappers before its name, from their directory options (chdirOption). Null when such
+// a directory is not known. A `cd` in the shell is not a wrapper (see shellSends).
 function wrapperDirectory(words, argv, dir) {
   const prefix = words.slice(0, words.length - argv.length);
   let current = dir;
   let wrapper = null;
   for (let i = 0; i < prefix.length; i += 1) {
-    const word = prefix[i];
-    if (WRAPPERS.has(commandName(word))) {
-      wrapper = commandName(word);
-    } else if ((wrapper === 'env' && word === '-C') || (wrapper === 'sudo' && (word === '-D' || word === '--chdir'))) {
-      current = prefix[i + 1] === undefined ? null : directoryOf(current, prefix[i + 1]);
-      i += 1;
-    } else if (wrapper === 'sudo' && word.startsWith('--chdir=')) {
-      current = directoryOf(current, word.slice('--chdir='.length));
+    const option = wrapper === null ? null : chdirOption(wrapper, prefix, i);
+    if (option !== null) {
+      current = option.value === null ? null : directoryOf(current, option.value);
+      i += option.count - 1;
+    } else if (WRAPPERS.has(commandName(prefix[i]))) {
+      wrapper = commandName(prefix[i]);
     }
   }
   return current;
@@ -519,6 +536,27 @@ function assignedRepository(words, argv, exported) {
     if (match) variables[match[1]] = match[2];
   }
   return variables;
+}
+
+// Whether a simple command sets GIT_DIR or GIT_WORK_TREE for the commands after it on the line. In PowerShell, a word with
+// `$env:GIT_DIR` or `${env:GIT_DIR}` does. In Bash, a standalone assignment (`GIT_DIR=<dir>`) does, and so does a builtin that names
+// one of them (`export GIT_DIR=<dir>`, `declare -x`, `read GIT_DIR`, `printf -v GIT_DIR`). An assignment before a command
+// (`GIT_DIR=<dir> git log`) sets it for that command only; unset, grep, echo and `git_dir=` do not set it.
+function setsRepositoryVariable(words, argv, powershell) {
+  if (powershell) return words.some((word) => POWERSHELL_REPOSITORY_VARIABLE.test(word.replace(UNKNOWN_WORD, '')));
+  if (argv.length === 0) return words.some((word) => REPOSITORY_ASSIGNMENT.test(word));
+  const name = commandName(argv[0]);
+  if (name === 'printf') {
+    const at = argv.indexOf('-v');
+    return at >= 0 && namesRepositoryVariable(argv[at + 1]);
+  }
+  return SETTING_BUILTINS.has(name) && argv.slice(1).some(namesRepositoryVariable);
+}
+
+// Whether a word that a builtin sets names GIT_DIR or GIT_WORK_TREE. A name that a shell expansion makes (`export $NAME=<dir>`) is
+// taken as one: its value is not known.
+function namesRepositoryVariable(word) {
+  return word !== undefined && (word.startsWith(UNKNOWN_WORD) || REPOSITORY_NAME.test(word));
 }
 
 // The global flags of gh that take their value from the next word: the repository and the host. Their value is no group or verb.
@@ -852,8 +890,8 @@ function unreadablePushDenial(repo, remote, sources) {
 }
 
 // The texts of a push: the added lines of each commit that the remote does not have, and the commit messages. The commits
-// are the revisions of the refspecs (see pushSources), without the remote-tracking refs of the remote the push names and of
-// each configured remote that publicRemotes names (those refs are public already). The remote is the one named, the remote
+// are the revisions of the refspecs (see pushSources), without the remote-tracking refs that are public already (see `left`
+// below). The remote is the one named, the remote
 // whose push URL is the address named, or the default remote of a bare push (see defaultPushRemote). A push to a remote that
 // publicRemotes does not name has no text here. A deletion sends nothing. A bare push after a branch change has no known
 // remote. When the range cannot be read, the push is refused with the reason of unreadablePushDenial.
@@ -884,10 +922,13 @@ function pushTexts(argv, cwd, settings, afterChange, afterBranch, assigned) {
   // A commit or a branch change before this push refuses it above when the remote is public, so a source named HEAD is read
   // here only when the branch has not moved since the hook started.
   if (sources === null) return [{ unreadable: true }];
-  // The refs of a remote are left out only when it is public in full: its fetch URL and all its push URLs match. The named
-  // remote is no exception: its tracking refs follow its fetch URL, so a private fetch URL puts its commits there.
+  // With an empty publicRemotes, the refs of the remote the push names are left out. With publicRemotes, the refs of a remote are
+  // left out only when it is public in full: its fetch URL and all its push URLs match. The named remote is no exception then:
+  // its tracking refs follow its fetch URL, so a private fetch URL puts its commits there.
   const left = new Set();
-  if (settings.publicRemotes.length > 0) {
+  if (settings.publicRemotes.length === 0) {
+    if (owner !== undefined) left.add(owner.name);
+  } else {
     for (const entry of table) {
       const urls = [...entry.fetch, ...entry.urls];
       if (entry.fetch.length > 0 && urls.every((url) => remoteMatches(url, settings.publicRemotes))) left.add(entry.name);
@@ -1058,7 +1099,7 @@ function shellSends(command, cwd, powershell, heredocs, state = { changed: false
     // A repository variable that an earlier command of the line sets is exported to this one (`export GIT_DIR=<dir>`), so the
     // repository of a push after it is not known. The variables this command sets before its name are read by assignedRepository.
     const exported = state.exported;
-    if (words.some((word) => REPOSITORY_VARIABLE.test(word))) state.exported = true;
+    if (setsRepositoryVariable(words, argv, powershell)) state.exported = true;
     if (argv.length === 0) continue;
     const name = commandName(argv[0]);
     const commandDir = wrapperDirectory(words, argv, dir);
