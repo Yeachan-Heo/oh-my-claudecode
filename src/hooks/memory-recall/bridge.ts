@@ -7,7 +7,7 @@
 
 import { preCompactText, postCompactClear, runRecall } from './recall.js';
 import { recallMode } from './gate.js';
-import { resolveProjectMemoryRoot } from '../project-memory/root.js';
+import { resolveMemoryUtilityRoot, resolveProjectMemoryRoot } from '../project-memory/root.js';
 
 /** The internal budget of one prompt turn; the hook entry in hooks/hooks.json allows 8 s. */
 export const PROMPT_BUDGET_MS = 4000;
@@ -31,7 +31,13 @@ export async function recallForPrompt(target: HookTarget & { prompt: string }): 
   const deadline = Date.now() + PROMPT_BUDGET_MS;
   const root = resolveProjectMemoryRoot(target.cwd);
   const result = await within(
-    runRecall({ root, sessionId: target.sessionId, prompt: target.prompt, deadline }),
+    runRecall({
+      root,
+      utilityRoot: resolveMemoryUtilityRoot(target.cwd),
+      sessionId: target.sessionId,
+      prompt: target.prompt,
+      deadline,
+    }),
     PROMPT_BUDGET_MS,
     null,
   );

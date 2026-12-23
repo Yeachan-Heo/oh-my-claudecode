@@ -8,6 +8,7 @@
 
 import { execFileSync } from 'node:child_process';
 import { formatFullNotepad } from '../../hooks/notepad/index.js';
+import { resolveMemoryUtilityRoot } from '../../hooks/project-memory/root.js';
 import { loadProjectMemory } from '../../hooks/project-memory/storage.js';
 import type { CustomNote, HotPath, UserDirective } from '../../hooks/project-memory/types.js';
 import { listClaims } from '../../hooks/wiki/claims.js';
@@ -294,7 +295,7 @@ export async function collectPalaceData(root: string, options: PalaceOptions): P
       ? readInbox(root).map(row => ({ id: row.id, time: row.time, session: row.session, text: row.text, trigger: row.trigger }))
       : null,
     conflicts: openConflicts(root),
-    utility: loadProjection(root)?.subjects ?? [],
+    utility: loadProjection(resolveMemoryUtilityRoot(root))?.subjects ?? [],
     history,
     people: options.people ? peopleGraph(history.commits, claims, pages) : null,
   };

@@ -1,12 +1,13 @@
 import { execFileSync, spawn } from 'node:child_process';
-import { existsSync, mkdtempSync, rmSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { existsSync, mkdtempSync, realpathSync, rmSync } from 'node:fs';
+import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
 import {
   SCOPE_USER, startFakeService, writeProviderFiles, type FakeService,
 } from '../lib/memory-provider/__tests__/fake-memory-service.js';
 import { emptyState, writeState } from '../hooks/memory-recall/state.js';
+import { observationsPath } from '../lib/memory-utility/observations.js';
 
 const PACKAGE_ROOT = process.cwd();
 const SCRIPT = join(PACKAGE_ROOT, 'scripts', 'memory-recall.mjs');
@@ -18,7 +19,8 @@ let service: FakeService | null = null;
 let fakeHome = '';
 
 function tempDir(prefix: string): string {
-  const dir = mkdtempSync(join(tmpdir(), prefix));
+  // Projects that write OMC state live under the home directory, not under the system temp directory.
+  const dir = realpathSync(mkdtempSync(join(homedir(), prefix)));
   // A git root keeps the OMC state under the root itself (a non-git root shares $HOME/.omc).
   execFileSync('git', ['init', '-q'], { cwd: dir });
   tempDirs.push(dir);
@@ -82,10 +84,12 @@ describe('scripts/memory-recall.mjs with an external memory source', () => {
 
   it('injects five external items in the envelope from one search, with < escaped', async () => {
     const cwd = tempDir('recall-external-script-');
+    // The configuration lies outside the project: a file inside it is refused.
+    const config = tempDir('recall-external-config-');
     service = await startFakeService(() => ({ status: 200, body: sevenResults() }));
     const result = await runHook(
       { hook_event_name: 'UserPromptSubmit', session_id: 's-external-1', cwd, prompt: PAST_PROMPT },
-      { OMC_MEMORY_RECALL: 'on', ...writeProviderFiles(cwd, service.origin) },
+      { OMC_MEMORY_RECALL: 'on', ...writeProviderFiles(config, service.origin, { autoRecall: { repositoryRoot: cwd } }) },
     );
     expect(result.status).toBe(0);
     expect(service.requests).toHaveLength(1);
@@ -101,10 +105,11 @@ describe('scripts/memory-recall.mjs with an external memory source', () => {
 
   it('answers in time and adds no external context when the service never responds', async () => {
     const cwd = tempDir('recall-external-hang-');
+    const config = tempDir('recall-external-hang-config-');
     service = await startFakeService(() => 'hang');
     const result = await runHook(
       { hook_event_name: 'UserPromptSubmit', session_id: 's-external-2', cwd, prompt: PAST_PROMPT },
-      { OMC_MEMORY_RECALL: 'on', ...writeProviderFiles(cwd, service.origin, { autoRecall: { repositoryRoot: cwd, timeoutMs: 300 } }) },
+      { OMC_MEMORY_RECALL: 'on', ...writeProviderFiles(config, service.origin, { autoRecall: { repositoryRoot: cwd, timeoutMs: 300 } }) },
     );
     expect(result.status).toBe(0);
     // The search was made and abandoned at its timeout: one request, and the hook waited for the 300 ms.
@@ -117,7 +122,7 @@ describe('scripts/memory-recall.mjs with an external memory source', () => {
   });
 
   it('records an owner correction unless the utility hook is skipped by its token', async () => {
-    const correction = 'deploy notes są nieaktualne, zob. wiki:deploy';
+    const correction = 'wiki:deploy jest nieaktualne';
     const injected = { 'wiki:deploy': { turn: 2, sha256: 'a'.repeat(64), preview: 'Deploy notes.' } };
     const skipped = tempDir('recall-owner-skip-');
     writeState(skipped, 's-owner-skip', { ...emptyState(), turn: 2, injected });
@@ -126,12 +131,12 @@ describe('scripts/memory-recall.mjs with an external memory source', () => {
       { OMC_MEMORY_RECALL: 'on', OMC_MEMORY_UTILITY: '1', OMC_SKIP_HOOKS: 'memory-utility-posttool' },
     );
     expect(skipResult.status).toBe(0);
-    expect(existsSync(join(skipped, '.omc', 'memory', 'utility', 'observations.jsonl'))).toBe(false);
+    expect(existsSync(observationsPath(skipped))).toBe(false);
 
     // Control: the same prompt without the token records the correction.
     const recorded = tempDir('recall-owner-on-');
     writeState(recorded, 's-owner-on', { ...emptyState(), turn: 2, injected });
     await runHook({ hook_event_name: 'UserPromptSubmit', session_id: 's-owner-on', cwd: recorded, prompt: correction }, { OMC_MEMORY_RECALL: 'on', OMC_MEMORY_UTILITY: '1' });
-    expect(existsSync(join(recorded, '.omc', 'memory', 'utility', 'observations.jsonl'))).toBe(true);
+    expect(existsSync(observationsPath(recorded))).toBe(true);
   });
 });

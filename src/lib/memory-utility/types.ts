@@ -9,20 +9,17 @@ export const OBSERVATION_SCHEMA = 'memory_utility_observation_v0';
 export const PROJECTION_SCHEMA = 'memory_utility_projection_v0';
 export const REDUCER_VERSION = 'memory_utility_reducer_v0';
 
-/** `item`: one memory id; `set`: the complete set of ids that was recalled together; `none`: lineage only. */
-export const UTILITY_SCOPES = ['item', 'set', 'none'] as const;
+/** `item`: one memory id; `set`: the complete set of ids that was recalled together. */
+export const UTILITY_SCOPES = ['item', 'set'] as const;
 export type UtilityScope = (typeof UTILITY_SCOPES)[number];
 
 export const UTILITY_LABELS = ['helpful', 'harmful', 'neutral', 'unknown'] as const;
 export type UtilityLabel = (typeof UTILITY_LABELS)[number];
 
-/** Evidence tiers, strongest first. The order is the precedence of the reducer. */
+/** Evidence tiers that a producer writes, strongest first. The order is the precedence of the reducer. */
 export const UTILITY_EVIDENCE = [
   'owner_correction',
-  'controlled_replay',
   'deterministic_effect',
-  'evaluator_inference',
-  'insufficient',
 ] as const;
 export type UtilityEvidence = (typeof UTILITY_EVIDENCE)[number];
 

@@ -5,6 +5,7 @@
  */
 
 import { z } from 'zod';
+import safeRegex from 'safe-regex';
 import { resolveConflict, type ConflictResolution } from '../lib/memory-guard/conflicts.js';
 import { openConflicts } from '../lib/memory-guard/open-conflicts.js';
 import {
@@ -14,6 +15,7 @@ import {
   removeBlacklistEntry,
   type BlacklistEntry,
   type BlacklistKind,
+  validatePattern,
 } from '../lib/memory-guard/blacklist.js';
 import {
   candidateOf,
@@ -26,6 +28,7 @@ import {
 } from '../lib/memory-guard/items.js';
 import { deletePage, readAllPages } from '../hooks/wiki/storage.js';
 import { loadProjectMemory, saveProjectMemory, withProjectMemoryLock } from '../hooks/project-memory/storage.js';
+import { memoryRootOf } from '../hooks/project-memory/root.js';
 import { resolveWikiRoot } from './wiki-root.js';
 import { ToolDefinition } from './types.js';
 
@@ -40,8 +43,8 @@ interface MemoryConflictsArgs {
 }
 
 /** The one open conflict partner of an id. Throws when there is none or more than one. */
-function soleOtherSide(root: string, id: string): string {
-  const partners = openConflicts(root)
+function soleOtherSide(root: string, memoryRoot: string, id: string): string {
+  const partners = openConflicts(root, memoryRoot)
     .filter(conflict => conflict.a === id || conflict.b === id)
     .map(conflict => (conflict.a === id ? conflict.b : conflict.a));
   if (partners.length === 0) throw new Error(`no open conflict for ${id}`);
@@ -79,9 +82,10 @@ export const memoryConflictsTool: ToolDefinition<{
         };
       }
       const root = resolved.root;
+      const memoryRoot = memoryRootOf(args.workingDirectory);
 
       if (args.action === 'list') {
-        const open = openConflicts(root);
+        const open = openConflicts(root, memoryRoot);
         if (open.length === 0) {
           return { content: [{ type: 'text' as const, text: 'No open memory conflicts.' }] };
         }
@@ -95,14 +99,14 @@ export const memoryConflictsTool: ToolDefinition<{
           isError: true,
         };
       }
-      const other = args.other ?? soleOtherSide(root, args.id);
+      const other = args.other ?? soleOtherSide(root, memoryRoot, args.id);
       const text = await resolveConflict(root, {
         id: args.id,
         other,
         resolution: args.resolution,
         title: args.title,
         content: args.content,
-      });
+      }, memoryRoot);
       return { content: [{ type: 'text' as const, text }] };
     } catch (error) {
       return {
@@ -117,11 +121,11 @@ export const memoryConflictsTool: ToolDefinition<{
 };
 
 /** The stored wiki pages and memory items an entry matches, as ids. */
-async function matchingItems(root: string, entry: BlacklistEntry): Promise<string[]> {
+async function matchingItems(root: string, memoryRoot: string, entry: BlacklistEntry): Promise<string[]> {
   const wiki = readAllPages(root)
     .filter(page => blacklistMatches(entry, `${page.frontmatter.title}\n${wikiBody(page.content)}`))
     .map(page => wikiIdOf(page.filename));
-  const memory = await loadProjectMemory(root);
+  const memory = await loadProjectMemory(memoryRoot);
   const items = memory
     ? memoryItemsOf(memory)
       .filter(({ id, item }) => {
@@ -134,15 +138,15 @@ async function matchingItems(root: string, entry: BlacklistEntry): Promise<strin
 }
 
 /** Delete wiki pages (with their history) and remove notes and directives, by id. */
-async function removeItems(root: string, ids: string[]): Promise<void> {
+async function removeItems(root: string, memoryRoot: string, ids: string[]): Promise<void> {
   for (const id of ids.filter(isWikiId)) deletePage(root, wikiFilenameOf(id));
   const memoryIds = ids.filter(id => !isWikiId(id));
   if (memoryIds.length === 0) return;
-  await withProjectMemoryLock(root, async () => {
-    const memory = await loadProjectMemory(root);
+  await withProjectMemoryLock(memoryRoot, async () => {
+    const memory = await loadProjectMemory(memoryRoot);
     if (!memory) return;
     for (const id of memoryIds) removeMemoryItem(memory, id);
-    await saveProjectMemory(root, memory);
+    await saveProjectMemory(memoryRoot, memory);
   });
 }
 
@@ -178,13 +182,10 @@ export const memoryBlacklistTool: ToolDefinition<{
   },
   handler: async (args: MemoryBlacklistArgs) => {
     try {
+      // The wiki root of the call, resolved as the wiki tools resolve it: a directory of another repository is refused,
+      // never read in its place. The blacklist file is shared by the worktrees of the repository (blacklistPath).
       const resolved = resolveWikiRoot(args.workingDirectory);
-      if (!resolved.ok) {
-        return {
-          content: [{ type: 'text' as const, text: `Error with memory blacklist: ${resolved.error.message}` }],
-          isError: true,
-        };
-      }
+      if (!resolved.ok) throw resolved.error;
       const root = resolved.root;
 
       if (args.action === 'list') {
@@ -204,18 +205,21 @@ export const memoryBlacklistTool: ToolDefinition<{
       }
 
       if (args.pattern === undefined) throw new Error('add needs pattern');
+      const kind = args.kind ?? 'substring';
+      if (kind === 'regex') assertSafeRegex(args.pattern);
       const entry = addBlacklistEntry(root, {
         pattern: args.pattern,
-        kind: args.kind ?? 'substring',
+        kind,
         reason: args.reason ?? '',
       });
       let text = `Added blacklist entry ${entry.id} (${entry.kind}): ${JSON.stringify(entry.pattern)}`;
       if (args.sweep) {
         // The entry is stored before the sweep: a failed sweep is reported as such, and the entry stays.
         try {
-          const ids = await matchingItems(root, entry);
+          const memoryRoot = memoryRootOf(args.workingDirectory);
+          const ids = await matchingItems(root, memoryRoot, entry);
+          await removeItems(root, memoryRoot, ids);
           text += ids.length > 0 ? `\nSwept ${ids.length} stored items: ${ids.join(', ')}` : '\nSwept 0 stored items.';
-          await removeItems(root, ids);
         } catch (error) {
           return {
             content: [{
@@ -238,6 +242,17 @@ export const memoryBlacklistTool: ToolDefinition<{
     }
   },
 };
+
+/**
+ * Throws when a regex pattern is invalid or can take exponential time. safe-regex runs here, when an entry is added: the bundled
+ * server has the package, and the hook and the write checks never load it.
+ */
+function assertSafeRegex(pattern: string): void {
+  validatePattern(pattern, 'regex');
+  if (!safeRegex(new RegExp(pattern, 'i'))) {
+    throw new Error('regex pattern is unsafe: nested repetition can run in exponential time');
+  }
+}
 
 /** The memory guard tools, for the server surface when OMC_MEMORY_GUARD=1. */
 export const memoryGuardTools = [memoryConflictsTool, memoryBlacklistTool];

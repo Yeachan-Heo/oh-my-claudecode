@@ -22,17 +22,9 @@ function itemOf(projection: UtilityProjection, id = 'wiki:deploy') {
 describe('memory utility reducer', () => {
   // Pins the attenuation rule per tier at its boundary (utility -0.5, confidence 0.6). Whether one automatic
   // observation may attenuate is the owner's choice; these tests show what the rule does today.
-  it('attenuates at the boundary for owner and replay tiers, and at -0.5 and 0.6 for one deterministic effect', () => {
+  it('attenuates at the boundary for the owner tier, and at -0.5 and 0.6 for one deterministic effect', () => {
     expect(itemOf(reduceObservations([obs('o', { label: 'harmful', evidence: 'owner_correction' })]))?.attenuated).toBe(true);
-    expect(itemOf(reduceObservations([obs('r', { label: 'harmful', evidence: 'controlled_replay' })]))?.attenuated).toBe(true);
     expect(itemOf(reduceObservations([obs('d', { label: 'harmful', evidence: 'deterministic_effect' })]))?.attenuated).toBe(true);
-  });
-
-  it('does not attenuate one evaluator inference, whatever its label', () => {
-    const subject = itemOf(reduceObservations([obs('e', { label: 'harmful', evidence: 'evaluator_inference' })]));
-
-    expect(subject?.utility).toBe(-0.3);
-    expect(subject?.attenuated).toBe(false);
   });
 
   it('counts an exact replay once, whatever its created_at', () => {
@@ -64,6 +56,23 @@ describe('memory utility reducer', () => {
     expect(subject?.confidence).toBe(0.9);
     expect(subject?.attenuated).toBe(true);
     expect(subject?.review_required).toBe(false);
+  });
+
+  it('lets the latest owner verdict decide, so a later outdated attenuates an earlier helpful', () => {
+    const helpfulThenOutdated = itemOf(reduceObservations([
+      obs('h', { label: 'helpful', evidence: 'owner_correction' }),
+      obs('x', { label: 'harmful', evidence: 'owner_correction' }),
+    ]));
+    const outdatedThenHelpful = itemOf(reduceObservations([
+      obs('x', { label: 'harmful', evidence: 'owner_correction' }),
+      obs('h', { label: 'helpful', evidence: 'owner_correction' }),
+    ]));
+
+    expect(helpfulThenOutdated?.label).toBe('harmful');
+    expect(helpfulThenOutdated?.attenuated).toBe(true);
+    expect(helpfulThenOutdated?.review_required).toBe(false);
+    expect(outdatedThenHelpful?.label).toBe('helpful');
+    expect(outdatedThenHelpful?.attenuated).toBe(false);
   });
 
   it('gives unknown and a review when two observations of one tier disagree', () => {
@@ -100,14 +109,6 @@ describe('memory utility reducer', () => {
     const set = projection.subjects.find(subject => subject.kind === 'set');
     expect(set?.memory_ids).toEqual(['wiki:deploy', 'wiki:other']);
     expect(set?.attenuated).toBe(true);
-  });
-
-  it('keeps lineage-only rows out of the subjects', () => {
-    const projection = reduceObservations([
-      obs('n', { scope: 'none', memory_ids: [], label: 'unknown', evidence: 'insufficient' }),
-    ]);
-
-    expect(projection.subjects).toEqual([]);
   });
 
   it('maps utility and confidence to a rank factor bounded to 0.5 through 1.5', () => {

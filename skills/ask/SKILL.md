@@ -34,6 +34,8 @@ omc ask {{ARGUMENTS}}
 
 Agent roles analyst, architect, code-reviewer, critic, document-specialist, explore and security-reviewer run read-only by default on claude, codex and gemini; pass `--allow-write` to give them write access.
 
+For an external review of a finished branch, use `omc extragoal review` (see `docs/PROVIDER-WORKERS.md`, section "External review gate") instead of a manual `omc ask`: it fixes the verdict format and the exit codes.
+
 **Do NOT manually construct raw provider CLI commands.** Never run `codex`, `claude`, `gemini`, `agy`, `grok`, `cursor-agent`, or `muse` directly to fulfill this skill. The `omc ask` wrapper handles correct flag selection, artifact persistence, and provider-version compatibility automatically. Manually assembling provider CLI flags will produce incorrect or outdated invocations.
 
 ## Requirements

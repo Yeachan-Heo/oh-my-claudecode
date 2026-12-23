@@ -8,6 +8,8 @@ import { ingestKnowledge } from '../../../hooks/wiki/ingest.js';
 import { appendInboxRows, withInboxLock, type InboxRow } from '../../../hooks/memory-capture/inbox.js';
 import { getNotepadPath } from '../../../hooks/notepad/index.js';
 import { flagWikiPage } from '../../../lib/memory-guard/guard.js';
+import { appendObservation } from '../../../lib/memory-utility/observations.js';
+import { OBSERVATION_SCHEMA } from '../../../lib/memory-utility/types.js';
 
 /** A repository with `count` commits on main, written by fast-import in one pass. */
 function seedHistory(dir: string, count: number): void {
@@ -79,6 +81,24 @@ describe('collectPalaceData', () => {
     expect(data.utility).toEqual([]);
     expect(data.people).toBeNull();
     expect(data.history.available).toBe(false);
+  });
+
+  it('reads the utility data of the git root from a subdirectory, where the hooks write it', async () => {
+    const sub = join(tempDir, 'packages', 'app');
+    mkdirSync(sub, { recursive: true });
+    appendObservation(tempDir, {
+      schema: OBSERVATION_SCHEMA,
+      observation_id: 'o1',
+      scope: 'item',
+      memory_ids: ['wiki:deploy'],
+      label: 'harmful',
+      evidence: 'owner_correction',
+      created_at: '2026-12-18T10:00:00.000Z',
+    });
+
+    const data = await collectPalaceData(sub, { people: false });
+
+    expect(data.utility.map(subject => subject.key)).toEqual(['item:wiki:deploy']);
   });
 
   it('reads the notepad when the file exists', async () => {
