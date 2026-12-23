@@ -53,3 +53,5 @@ export declare function verifyPath(
     platform?: 'aix' | 'android' | 'darwin' | 'freebsd' | 'haiku' | 'linux' | 'openbsd' | 'sunos' | 'win32' | 'cygwin' | 'netbsd';
   },
 ): { real: string } | { refusal: string };
+// The refusal of a path an answer may write (the path may not exist yet), or null when it may be written.
+export declare function writeRefusal(raw: string, rel: string, env?: Record<string, string | undefined>): string | null;

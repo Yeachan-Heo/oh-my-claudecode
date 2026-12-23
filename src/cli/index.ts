@@ -2264,7 +2264,7 @@ program
 
 program
   .command('tasks [words...]')
-  .description('Show the task lists of the agents of a session, or edit the main list: done|drop|start|rm <n|text>, append <text>, export [file], import [file], events tail|export|prune|serve (opt-in: OMC_TASK_LIST=1; the event journal: OMC_TASK_JOURNAL=1)')
+  .description('Show the task lists of the agents of a session, or edit the main list: done|drop|start|rm <n|text>, append <text>, export [file], import [file], events tail|export|prune|serve (opt-in: OMC_TASK_LIST=1; the event journal: OMC_TASK_JOURNAL=1), ado status|projects|push|pull|sync (opt-in: OMC_TASK_ADO=1)')
   .option('-s, --session <id>', 'The session (default: CLAUDE_CODE_SESSION_ID, which the host sets in Bash)')
   .option('--agent <key>', 'Show the list of one agent only (main or an agent id); an edit refuses it')
   .option('--json', 'Print the lists as JSON')
@@ -2273,6 +2273,17 @@ program
   .option('--follow', 'events tail: keep printing new records every second')
   .option('--exit-on-stdin-eof', 'events tail with --follow: stop when stdin closes')
   .option('--port <n>', 'events serve: the loopback port (0 picks a free one, default 0)')
+  .option('--dry-run', 'ado push, pull and sync: print what would be sent or saved, and write nothing')
+  .option('--pull-only', 'ado sync: only pull from Azure DevOps')
+  .option('--push-only', 'ado sync: only push to Azure DevOps')
+  .option('--reconcile', 'ado sync: run the reconciliation scan now (not with --pull-only or --push-only)')
+  .option('--prefer-ado', 'ado pull and sync: on a conflict the Azure DevOps version wins')
+  .option('--prefer-local', 'ado pull and sync: on a conflict the local version wins')
+  .option('--prefer-newer', 'ado pull and sync: on a conflict the newer version wins (default)')
+  .option('--area-path <path>', 'ado pull and sync: pull only work items under this area path')
+  .option('--iteration-path <path>', 'ado pull and sync: pull only work items under this iteration path')
+  .option('--types <list>', 'ado pull and sync: pull only these work item types (comma-separated)')
+  .option('--states <list>', 'ado pull and sync: pull only these states (comma-separated)')
   .action(async (words: string[], options) => {
     const { tasksCommand } = await import('./commands/tasks.js');
     const result = await tasksCommand(words, {
@@ -2284,6 +2295,17 @@ program
       follow: options.follow ?? false,
       exitOnStdinEof: options.exitOnStdinEof ?? false,
       port: options.port,
+      ado: {
+        dryRun: options.dryRun === true,
+        pullOnly: options.pullOnly === true,
+        pushOnly: options.pushOnly === true,
+        reconcile: options.reconcile === true,
+        prefer: [options.preferAdo && 'ado', options.preferLocal && 'local', options.preferNewer && 'newer'].filter(Boolean) as string[],
+        areaPath: options.areaPath,
+        iterationPath: options.iterationPath,
+        types: options.types,
+        states: options.states,
+      },
     });
     if (result.stdout !== '') console.log(result.stdout);
     if (result.stderr) console.error(result.stderr);
