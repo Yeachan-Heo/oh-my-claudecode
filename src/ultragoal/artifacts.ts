@@ -10,6 +10,7 @@ import {
 import { readModeState, writeModeState } from '../lib/mode-state-io.js';
 import { resolveHostBashSessionId, resolveSessionId } from '../lib/session-id.js';
 import { getOmcRoot, resolveSessionStateAnchor } from '../lib/worktree-paths.js';
+import { currentHorizon } from '../../scripts/lib/quota-horizon.mjs';
 import { currentTreeBinding, TREE_BINDING_BUDGET_MS, type TreeBinding } from '../lib/tree-binding.js';
 import { readTrackingState } from '../hooks/subagent-tracker/index.js';
 import { roleOfAgentType } from '../hooks/subagent-tracker/stop-gate.js';
@@ -187,6 +188,8 @@ export interface StartNextOptions {
   retryFailed?: boolean;
   goalId?: string;
   planId?: string;
+  /** The quota horizon basis the caller acted on. Any other basis is refused as stale_basis (OMC_QUOTA_HORIZON=1). */
+  basis?: string;
 }
 
 export interface CheckpointOptions {
@@ -814,8 +817,40 @@ function validateQualityGate(value: unknown): UltragoalQualityGate {
   return gate as UltragoalQualityGate;
 }
 
+// The packet written when a start is refused as stale: the basis the caller gave, the current basis and packet.
+const HORIZON_RECOVERY = 'horizon-recovery.json';
+
+/**
+ * The session the quota packet is named with. The hooks name the quota cache with the host's session, so the host's session of this Bash command
+ * comes first (CLAUDE_CODE_SESSION_ID), then OMC_SESSION_ID: a shell that exports a different OMC_SESSION_ID must not change the packet read.
+ */
+export function horizonSessionId(): string {
+  return resolveHostBashSessionId() ?? resolveSessionId({ context: 'cli' }) ?? '';
+}
+
+// The horizon reads the goals of the legacy layout (.omc/ultragoal/goals.json) and the session's quota state, so the packet is the one the hooks computed.
+async function assertCurrentHorizonBasis(cwd: string, basis: string): Promise<void> {
+  const sessionId = horizonSessionId();
+  const horizon = currentHorizon({ omcRoot: getOmcRoot(resolveSessionStateAnchor(cwd)), sessionId });
+  if (horizon?.basis === basis) return;
+  const recoveryPath = join(ultragoalDir(cwd), HORIZON_RECOVERY);
+  await mkdir(ultragoalDir(cwd), { recursive: true });
+  await writeFile(recoveryPath, `${JSON.stringify({
+    givenBasis: basis,
+    basis: horizon?.basis ?? null,
+    packet: horizon?.text ?? null,
+    writtenAt: new Date().toISOString(),
+  }, null, 2)}\n`);
+  throw new UltragoalError(`stale_basis: the quota horizon basis is ${horizon?.basis ?? 'none'}, not ${basis}. The current packet is in ${repoRelative(cwd, recoveryPath)}.`);
+}
+
 export async function startNextUltragoal(cwd: string, options: StartNextOptions = {}): Promise<{ plan: UltragoalPlan; goal: UltragoalItem | null; resumed: boolean; done: boolean }> {
   const plan = await readUltragoalPlan(cwd, options.planId);
+  // The basis covers the legacy goals only: a plan of --plan-id is not what the packet describes, so a basis cannot be checked against it.
+  if (options.basis !== undefined && options.planId !== undefined) {
+    throw new UltragoalError('--basis checks the legacy ultragoal layout only; start the plan without --basis or --plan-id.');
+  }
+  if (options.basis !== undefined) await assertCurrentHorizonBasis(cwd, options.basis);
   const now = iso(options.now);
   const named = options.goalId ? plan.goals.find((goal) => goal.id === options.goalId) : undefined;
   if (options.goalId && !named) throw new UltragoalError(`Unknown ultragoal id: ${options.goalId}`);
