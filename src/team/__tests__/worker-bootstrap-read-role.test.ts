@@ -50,6 +50,10 @@ describe('read-role worker overlay', () => {
       else process.env[key] = value;
     }
     saved.clear();
+    // The team state root is not inside cwd (absPath resolves it through getOmcRoot, which honors OMC_STATE_DIR). A status written by one
+    // test must not reach the next, so both team roots of this file are removed too.
+    await rm(teamStateRoot(cwd, TEAM), { recursive: true, force: true });
+    await rm(teamStateRoot(cwd, 'other-team'), { recursive: true, force: true });
     await rm(cwd, { recursive: true, force: true });
     await rm(omcDir, { recursive: true, force: true });
   });
