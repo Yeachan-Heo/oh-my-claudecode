@@ -151,7 +151,7 @@ class Cdp {
 
 function openSocket(url) {
   return new Promise((resolve, reject) => {
-    const ws = new WebSocket(url);
+    const ws = new globalThis.WebSocket(url);
     ws.onopen = () => resolve(ws);
     ws.onerror = () => reject(new Error(`could not open inspector WebSocket ${url}`));
   });

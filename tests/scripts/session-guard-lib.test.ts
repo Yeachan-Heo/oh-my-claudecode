@@ -178,6 +178,18 @@ describe('freezeVerdict', () => {
     });
   });
 
+  it('judges every file an edit_file call names: hashline headers and find sections', () => {
+    const tool = 'mcp__plugin_oh-my-claudecode_t__edit_file';
+    const edit = (text: string) => ({ input: text });
+    expect(freezeVerdict(tool, edit('[src/a.ts#AB]\n[README.md#CD]'), base, guard())).toEqual({
+      path: 'README.md',
+      frozen: join(base, 'src'),
+    });
+    expect(freezeVerdict('edit_file', edit('@@:open README.md'), base, guard())).not.toBeNull();
+    expect(freezeVerdict(tool, edit('[src/a.ts#AB]'), base, guard())).toBeNull();
+    expect(freezeVerdict('edit_file', edit('@@:open src/a.ts'), base, guard())).toBeNull();
+  });
+
   it('judges every path field of a call, not only the first', () => {
     expect(freezeVerdict('Write', { file_path: join(base, 'src', 'a.ts'), path: join(base, 'README.md') }, base, guard())).toEqual({
       path: join(base, 'README.md'),
