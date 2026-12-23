@@ -56,7 +56,7 @@ import { JEV_PROFILE_NAMES, NAMED_ONLY_POINTS as REGISTRY_NAMED_ONLY_POINTS, POI
 import { resolveOmcStateRoot } from "./lib/state-root.mjs";
 import { appendRegularFile, readRegularFile } from "./lib/regular-file.mjs";
 import { isLoopbackJevEndpoint } from "./lib/jev-endpoint.mjs";
-import { jevEnvWithProfile, jevRegistryText, jevSelectionMayAsk, resolveJevProfile } from "./lib/jev-profile.mjs";
+import { jevEnvWithProfile, jevRegistryText, jevSelectionMayAsk, jevSelectionUsable, selectJevProfile } from "./lib/jev-profile.mjs";
 
 const DEFAULT_ENDPOINT = "https://api.typesafe.ai/v1/systemone";
 const DEFAULT_TIMEOUT_MS = 2000;
@@ -701,21 +701,10 @@ async function withEndpointProfile(env) {
   const hasPrimary = String(env.OMC_JEV_ENDPOINT_PROFILE ?? "").trim() !== "";
   const hasFallback = String(env.OMC_JEV_FALLBACK_PROFILE ?? "").trim() !== "";
   if (!hasPrimary && !hasFallback) return { env, unusable: false };
-  const registryText = jevRegistryText(env);
-  let chosen = resolveJevProfile(env, registryText, false);
-  if (hasFallback && (await primaryBreakerOpen(env, chosen))) chosen = resolveJevProfile(env, registryText, true);
-  // A named profile that cannot be used: the request is off, whatever the mode asks for (a spawn mode included).
-  if (chosen.reason) return { env: jevEnvWithProfile(env, chosen), unusable: true };
-  return { env: chosen.profile ? jevEnvWithProfile(env, chosen) : env, unusable: false };
-}
-
-async function primaryBreakerOpen(env, primary) {
-  try {
-    const breaker = await import("./lib/jev-breaker.mjs");
-    return Boolean(breaker.readBreaker(breaker.breakerSettings(env, primary.endpoint, primary.key)));
-  } catch {
-    return false;
-  }
+  const chosen = selectJevProfile(env, jevRegistryText(env));
+  // The selection of the actual breaker state is the request's. One that cannot be used (a named profile refused, or the default
+  // address with no key) makes the request off, whatever the mode asks for (a spawn mode included).
+  return { env: jevEnvWithProfile(env, chosen), unusable: !jevSelectionUsable(chosen) };
 }
 
 /**

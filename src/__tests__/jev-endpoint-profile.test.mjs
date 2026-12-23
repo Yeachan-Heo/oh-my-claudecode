@@ -211,6 +211,54 @@ describe('Jev profile refusals and gates', () => {
     expect(jevModeFor('model-routing', { ...env, OMC_JEV: 'off' })).toBe('off');
   });
 
+  it('a fallback-only profile with a closed breaker and no primary key sends nothing to the default address', async () => {
+    const dir = box();
+    const file = join(dir, 'endpoints.jsonc');
+    writeFileSync(file, REGISTRY);
+    const env = { OMC_JEV: 'model-routing:active', OMC_JEV_FALLBACK_PROFILE: 'slow', OMC_ENDPOINT_PROFILES_FILE: file, OMC_JEV_LOG_DIR: dir, OMC_JEV_BREAKER: '1', OMC_JEV_BREAKER_DIR: join(dir, 'breaker'), ...KEYS };
+    expect(jevMayAsk(env)).toBe(false);
+    expect(jevModeFor('model-routing', env)).toBe('off');
+    const sent = [];
+    const fetchFn = async (url) => {
+      sent.push(url);
+      return { ok: true, status: 200, json: async () => ({}) };
+    };
+    const result = await resolveRequest({ point: 'model-routing', state: { prompt: 'hi' }, questions: QUESTIONS, heuristic: 'sonnet' }, env, fetchFn);
+    expect(result.mode).toBe('off');
+    expect(sent).toHaveLength(0);
+  });
+
+  it('the hook copy refuses the profile fields the scripts refuse: extraBody, reasoningEffort, batchSize and remoteOk', () => {
+    const REFUSED = JSON.stringify({
+      profiles: {
+        body: { kind: 'jev', baseUrl: 'https://example.test/v1', model: 'm', keySlots: [1], extraBody: { authorization: 'x' } },
+        request: { kind: 'jev', baseUrl: 'https://example.test/v1', model: 'm', keySlots: [1], extraBody: { messages: [] } },
+        extra: { kind: 'jev', baseUrl: 'https://example.test/v1', model: 'm', keySlots: [1], extraBody: 'text' },
+        effort: { kind: 'jev', baseUrl: 'https://example.test/v1', model: 'm', keySlots: [1], reasoningEffort: 'High 1' },
+        batch: { kind: 'jev', baseUrl: 'https://example.test/v1', model: 'm', keySlots: [1], batchSize: 99 },
+        remote: { kind: 'jev', baseUrl: 'https://example.test/v1', model: 'm', keySlots: [1], remoteOk: 'yes' },
+      },
+    });
+    for (const name of ['body', 'request', 'extra', 'effort', 'batch', 'remote']) {
+      const env = { OMC_JEV_ENDPOINT_PROFILE: name, TYPESAFE_API_KEY: 'tk', ...KEYS };
+      expect(resolveJevProfile(env, REFUSED, false), name).toMatchObject({ endpoint: DEFAULT_ENDPOINT, key: undefined, reason: 'registry_invalid' });
+      expect(hookResolveJevProfile(env, REFUSED, false), name).toEqual(resolveJevProfile(env, REFUSED, false));
+    }
+  });
+
+  it('with Jev off the hook reads neither the registry nor the shared breaker', async () => {
+    const run = fakeDollar({ env: { OMC_JEV: 'off', HOME: '/home/u', OMC_JEV_ENDPOINT_PROFILE: 'fast', OMC_JEV_FALLBACK_PROFILE: 'slow', OMC_JEV_BREAKER: '1', TYPESAFE_API_KEY: 'tk', ...KEYS } });
+    run.files.set('/home/u/.config/claude-omc/endpoints.jsonc', REGISTRY);
+    const reads = [];
+    const read = run.$.fs.read;
+    run.$.fs.read = async (path) => {
+      reads.push(path);
+      return read(path);
+    };
+    expect(await readConfig(run.$)).toMatchObject({ mode: 'off' });
+    expect(reads).toEqual([]);
+  });
+
   it('the hook reads a registry that exists but cannot be read as registry_invalid: Jev is off, with Jev on or off', async () => {
     for (const OMC_JEV of ['compaction:active', 'off']) {
       const run = fakeDollar({ env: { OMC_JEV, HOME: '/home/u', OMC_JEV_ENDPOINT_PROFILE: 'fast', TYPESAFE_API_KEY: 'tk', ...KEYS } });

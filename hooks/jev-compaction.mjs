@@ -986,6 +986,10 @@ function jevKeysFor(profile, env, role) {
 const JEV_PROFILE_KINDS = ['openai-chat', 'jev'];
 const JEV_PROFILE_KEY_SLOTS = 8;
 const JEV_PROFILE_LOOPBACK_NAMES = new Set(['127.0.0.1', 'localhost', '[::1]']);
+// The field rules of resolveProfile in scripts/lib/endpoint-profiles.mjs: extraBody carries no key or request field, batchSize is 1 to 32.
+const JEV_PROFILE_MAX_BATCH = 32;
+const JEV_PROFILE_CREDENTIAL_KEY = /key|token|secret|authorization/i;
+const JEV_PROFILE_REQUEST_FIELDS = new Set(['model', 'models', 'messages', 'stream', 'max_tokens', 'max_completion_tokens']);
 
 // The address rule of checkBaseUrl in scripts/lib/endpoint-profiles.mjs: https, or http on a loopback name; no user info.
 function jevBaseUrl(text) {
@@ -1019,6 +1023,15 @@ function jevRegistryProfile(text, name) {
     if (!ok || new Set(raw.keySlots).size !== raw.keySlots.length) throw new Error('profile keySlots are not unique slots');
     keySlots = [...raw.keySlots];
   }
+  const extraBody = raw.extraBody ?? {};
+  if (extraBody === null || typeof extraBody !== 'object' || Array.isArray(extraBody)) throw new Error('profile extraBody must be an object');
+  for (const field of Object.keys(extraBody)) {
+    if (JEV_PROFILE_CREDENTIAL_KEY.test(field) || JEV_PROFILE_REQUEST_FIELDS.has(field)) throw new Error('profile extraBody field is not allowed');
+  }
+  if (raw.reasoningEffort !== undefined && !(typeof raw.reasoningEffort === 'string' && /^[a-z]{1,16}$/.test(raw.reasoningEffort))) throw new Error('profile reasoningEffort is not a word');
+  const batchSize = raw.batchSize ?? 1;
+  if (!Number.isInteger(batchSize) || batchSize < 1 || batchSize > JEV_PROFILE_MAX_BATCH) throw new Error('profile batchSize is out of range');
+  if (raw.remoteOk !== undefined && typeof raw.remoteOk !== 'boolean') throw new Error('profile remoteOk is not a boolean');
   return { kind, baseUrl, model: models[0], keySlots };
 }
 
@@ -1222,7 +1235,8 @@ export async function readConfig($) {
     }
   }
   // The endpoint profile (OMC_JEV_ENDPOINT_PROFILE, OMC_JEV_FALLBACK_PROFILE) replaces the address, model and key before the mode is read.
-  Object.assign(env, await hookJevProfile($, env));
+  // With Jev off it is not read at all: no registry file and no shared breaker.
+  if (activation !== 'off') Object.assign(env, await hookJevProfile($, env));
   // Short-circuit: if mode is 'off' after filling from settings, don't read the other settings.
   const mode = pointMode(env.OMC_JEV, env.TYPESAFE_API_KEY, env.OMC_JEV_ENDPOINT || DEFAULT_ENDPOINT, String(env.OMC_JEV_SESSION_STRICT ?? '').trim() === '1');
   // Every other variable that is a gap (the options of the stages, the breaker and the shared request limit) is read from the settings too, also when
