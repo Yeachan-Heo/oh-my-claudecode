@@ -41,6 +41,12 @@ describe('decodeTextFile', () => {
     expect(file.eol).toBe('LF');
   });
 
+  it('marks a valid UTF-8 file as not guessed, and a Shift_JIS guess as guessed', () => {
+    expect(decodeTextFile(Buffer.from('h\u00e9llo', 'utf8')).guessed).toBe(false);
+    expect(decodeTextFile(sjis('これは日本語のテキストです。\r\n改行を含みます。\r\n')).guessed).toBe(true);
+    expect(decodeTextFile(sjis('これは日本語のテキストです。\r\n改行を含みます。\r\n'), 'shift_jis').guessed).toBe(false);
+  });
+
   it('guesses a legacy encoding for Shift_JIS text that is not UTF-8', () => {
     const file = decodeTextFile(sjis('これは日本語のテキストです。\r\n改行を含みます。\r\n'));
     expect(file.encoding.toLowerCase()).toBe('shift_jis');

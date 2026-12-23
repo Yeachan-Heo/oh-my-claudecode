@@ -12,6 +12,7 @@ import { spawnSync } from 'node:child_process';
 import { existsSync, lstatSync, realpathSync, statSync } from 'node:fs';
 import { basename, dirname, extname, isAbsolute, join, relative, sep } from 'node:path';
 import { z } from 'zod';
+import { fileIdentityOf, sameFileIdentity } from '../../lib/atomic-write.js';
 import { lockPathFor, withFileLockSync } from '../../lib/file-lock.js';
 
 export const DOC_FORMATS = ['pptx', 'docx', 'pdf', 'md'] as const;
@@ -131,6 +132,10 @@ function exportLocked(input: string, outArg: string, outDir: string, format: Doc
     return fail(`output resolves outside the working directory and the output directory: ${target.path}`, 1);
   }
   if (target.path === realpathSync(input)) {
+    return fail(`the output would overwrite the input file: ${input}`, 1);
+  }
+  // A hard link to the input has another path but the same inode; the path check alone misses it.
+  if (target.exists && sameFileIdentity(fileIdentityOf(statSync(input, { bigint: true })), fileIdentityOf(statSync(target.path, { bigint: true })))) {
     return fail(`the output would overwrite the input file: ${input}`, 1);
   }
   if (target.exists && !options.force) {
