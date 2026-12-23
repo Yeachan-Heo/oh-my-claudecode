@@ -51,7 +51,7 @@ const EXPECTED_LINUX: Record<string, number> = {
   PreToolUse: 6,
   PermissionRequest: 3,
   Notification: 2,
-  PostToolUse: 8, // media-wake.mjs and auto-check.mjs add one non-trusted entry each; the grep context hook exits in run.cjs while its switch is unset
+  PostToolUse: 9, // project hooks as workers plus three children: the grep context hook, media-wake.mjs and auto-check.mjs
   PostToolUseFailure: 2,
   SubagentStart: 2,
   SubagentStop: 2,
@@ -69,7 +69,7 @@ const EXPECTED_WINDOWS: Record<string, number> = {
   PreToolUse: 6,
   PermissionRequest: 4,
   Notification: 3,
-  PostToolUse: 10, // media-wake.mjs and auto-check.mjs add one non-trusted entry each; the grep context hook exits in run.cjs while its switch is unset
+  PostToolUse: 12, // project hooks as workers plus three children: the grep context hook, media-wake.mjs and auto-check.mjs
   PostToolUseFailure: 3,
   SubagentStart: 3,
   SubagentStop: 3,
