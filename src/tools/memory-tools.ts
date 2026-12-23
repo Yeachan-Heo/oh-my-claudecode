@@ -245,9 +245,9 @@ export const projectMemoryAddNoteTool: ToolDefinition<{
 // project_memory_add_directive - Add a user directive
 // ============================================================================
 
-/** The expiry of a directive as text: an ISO time, or `never` for a directive without one. */
+/** The expiry of a directive as text: an ISO time, or `never` when the directive has no numeric expiry. */
 function formatExpiry(expiresAt: number | undefined): string {
-  return expiresAt === undefined ? 'never' : new Date(expiresAt).toISOString();
+  return typeof expiresAt !== 'number' ? 'never' : new Date(expiresAt).toISOString();
 }
 
 export const projectMemoryAddDirectiveTool: ToolDefinition<{
@@ -317,7 +317,7 @@ export const projectMemoryAddDirectiveTool: ToolDefinition<{
         const stored = findMemoryItem(memory, guardId);
         const decision = stored ? await judgeMemoryWrite(root, root, inputOf(stored), memory, guardId) : null;
         settleMemoryWrite(root, memory, guardId, decision);
-        await saveProjectMemory(root, memory);
+        await saveProjectMemory(root, memory, { throwOnError: true });
 
         return {
           content: [{
@@ -370,7 +370,7 @@ export const projectMemoryRemoveDirectiveTool: ToolDefinition<{
         }
 
         memory.userDirectives = removeDirectiveById(memory.userDirectives, id);
-        await saveProjectMemory(root, memory);
+        await saveProjectMemory(root, memory, { throwOnError: true });
 
         return {
           content: [{

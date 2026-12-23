@@ -38,10 +38,14 @@ const DISABLE_TOOLS_GROUP_MAP = {
   'image': 'image',
   'path': 'path',
   'geoip': 'geoip',
+  'memory-directives': 'memory-directives',
+  'patch': 'patch',
+  'encoding': 'encoding',
   'desktop': 'desktop',
   'acp': 'acp',
   'binary': 'binary',
-  'memory-directives': 'memory-directives',
+  'sandbox': 'sandbox',
+  'effect': 'effect',
   'artifact': 'artifact',
 };
 
@@ -60,9 +64,13 @@ const OPT_IN_GROUPS = [
   'image',
   'path',
   'geoip',
+  'memory-directives',
+  'patch',
+  'encoding',
   'acp',
   'binary',
-  'memory-directives',
+  'sandbox',
+  'effect',
   'artifact',
 ];
 
