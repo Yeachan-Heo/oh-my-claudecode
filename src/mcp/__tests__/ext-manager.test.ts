@@ -165,10 +165,12 @@ describe('extension manager', () => {
       cli: { command: 'tool', args: ['--api-key=APIKEYVAL', 'sk-SKVAL'], dormant: true },
       remote: { url: 'https://user:URLPASS@mcp.example.com:8443/sse?key=QKEYVAL', dormant: true },
       hash: { url: 'https://admin:2024#Secret@db.example/sse', dormant: true },
+      plain: { url: 'https://mcp.example.org:9000/sse?token=TOKVAL', dormant: true },
+      colon: { url: 'admin:SECRETVAL@db.example', dormant: true },
       junk: { url: 'not a url JUNKVAL', dormant: true },
     });
     const lines: string[] = [];
-    for (const query of ['pg', 'hdr', 'cli', 'remote', 'hash', 'junk']) {
+    for (const query of ['pg', 'hdr', 'cli', 'remote', 'hash', 'plain', 'colon', 'junk']) {
       lines.push(textOf(await toolNamed('ext_search').handler({ query })));
     }
     const shown = lines.join('\n');
@@ -176,7 +178,9 @@ describe('extension manager', () => {
     expect(shown).toContain('- hdr: mcp-remote (dormant)');
     expect(shown).toContain('- remote: https://<masked> (dormant)');
     expect(shown).toContain('- hash: https://<masked> (dormant)');
-    for (const secret of ['HASLO', 'PASSVAL', 'dXNlcjpwYXNz', 'COOKIEVAL', 'APIKEYVAL', 'SKVAL', 'URLPASS', 'QKEYVAL', 'JUNKVAL', '2024', 'Secret']) {
+    expect(shown).toContain('- plain: mcp.example.org:9000 (dormant)');
+    expect(textOf(await toolNamed('ext_search').handler({ query: 'admin' }))).toContain('No dormant servers match');
+    for (const secret of ['HASLO', 'PASSVAL', 'dXNlcjpwYXNz', 'COOKIEVAL', 'APIKEYVAL', 'SKVAL', 'URLPASS', 'QKEYVAL', 'TOKVAL', 'SECRETVAL', 'JUNKVAL', '2024', 'Secret']) {
       expect(shown).not.toContain(secret);
       const probe = textOf(await toolNamed('ext_search').handler({ query: secret }));
       expect(probe).toContain('No dormant servers match');
