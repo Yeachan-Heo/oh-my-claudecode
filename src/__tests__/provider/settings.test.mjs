@@ -4,7 +4,7 @@
 import { describe, expect, it, beforeAll, afterAll } from 'vitest';
 import { spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { createRequire } from 'node:module';
 import { fakeKeyFile, makeTmp, writeProfile, PLACEHOLDER_KEY } from './_helpers.mjs';
 
@@ -442,5 +442,87 @@ describe.skipIf(process.platform === 'win32')('provider settings', () => {
     ]);
     const alone = join(tmp.dir, 'managed-none', 'managed-settings.json');
     expect(settings.managedSettingsFiles({ OMC_PROVIDER_MANAGED_SETTINGS_FILE: alone })).toEqual([alone]);
+  });
+});
+
+describe('organization policy sources', () => {
+  let tmp;
+  beforeAll(() => {
+    tmp = makeTmp('org-policy-');
+  });
+  afterAll(() => {
+    tmp.cleanup();
+  });
+
+  it('orgPolicyPaths: on macOS the device plist, then the plist of the user, come last; a user name that cannot form the path gives null; other platforms list no plist', () => {
+    const config = join(tmp.dir, 'plists', 'config');
+    const env = { OMC_PROVIDER_MANAGED_SETTINGS_FILE: join(tmp.dir, 'plists', 'managed-settings.json') };
+    const device = '/Library/Managed Preferences/com.anthropic.claudecode.plist';
+    expect(settings.orgPolicyPaths(config, env, 'darwin', 'j.kowalski').slice(-2)).toEqual([device, '/Library/Managed Preferences/j.kowalski/com.anthropic.claudecode.plist']);
+    expect(settings.orgPolicyPaths(config, env, 'darwin', 'alice').slice(-2)).toEqual([device, '/Library/Managed Preferences/alice/com.anthropic.claudecode.plist']);
+    for (const name of ['', '.', '..', '../x', 'a/b', 'a\\b', 'a\0b', undefined]) {
+      expect(settings.orgPolicyPaths(config, env, 'darwin', name), String(name)).toBeNull();
+    }
+    for (const platform of ['linux', 'win32']) {
+      expect(settings.orgPolicyPaths(config, env, platform, 'alice').some((p) => p.includes('com.anthropic.claudecode.plist')), platform).toBe(false);
+    }
+  });
+  it('orgPolicyPaths: the documented system file stays a source beside OMC_PROVIDER_MANAGED_SETTINGS_FILE, and the override adds one', () => {
+    const override = join(tmp.dir, 'fixture', 'managed.json');
+    const paths = settings.orgPolicyPaths(join(tmp.dir, 'none'), { OMC_PROVIDER_MANAGED_SETTINGS_FILE: override }, 'linux');
+    expect(paths).toEqual(expect.arrayContaining(['/etc/claude-code/managed-settings.json', override]));
+  });
+
+  // The kernel release of a Linux host that is not WSL, injected into the checks that must not see a WSL host.
+  const LINUX_KERNEL = 'Linux version 6.12.0 (test kernel)';
+
+  it('orgPolicyPresent: a source that exists makes the answer true, whatever it holds; each source counts on its own; an empty drop-in directory and other entries of the state directory do not', () => {
+    const root = join(tmp.dir, 'each');
+    const config = join(root, 'config');
+    const env = { OMC_PROVIDER_MANAGED_SETTINGS_FILE: join(root, 'managed-settings.json') };
+    expect(settings.orgPolicyPresent(config, env, 'linux', LINUX_KERNEL)).toBe(false);
+    for (const file of [
+      join(root, 'managed-settings.json'),
+      join(root, 'managed-settings.d', '10-team.json'),
+      join(config, 'remote-settings.json'),
+      join(config, 'state', 'hybrid-settings-staging.json'),
+    ]) {
+      mkdirSync(dirname(file), { recursive: true });
+      writeFileSync(file, '{}');
+      expect(settings.orgPolicyPresent(config, env, 'linux', LINUX_KERNEL), file).toBe(true);
+      rmSync(file);
+      expect(settings.orgPolicyPresent(config, env, 'linux', LINUX_KERNEL), file).toBe(false);
+    }
+    mkdirSync(join(config, 'state'), { recursive: true });
+    writeFileSync(join(config, 'state', 'hybrid-settings.txt'), '{}');
+    writeFileSync(join(config, 'state', 'other.json'), '{}');
+    writeFileSync(join(root, 'managed-settings.d', 'notes.txt'), 'x');
+    expect(settings.orgPolicyPresent(config, env, 'linux', LINUX_KERNEL)).toBe(false);
+  });
+
+  it('orgPolicyPresent: a check that cannot be made counts as a source, and so does every Windows host', () => {
+    const root = join(tmp.dir, 'unchecked');
+    mkdirSync(root, { recursive: true });
+    writeFileSync(join(root, 'managed-settings.d'), 'not a directory');
+    const env = { OMC_PROVIDER_MANAGED_SETTINGS_FILE: join(root, 'managed-settings.json') };
+    expect(settings.orgPolicyPresent(join(root, 'config'), env, 'linux', LINUX_KERNEL)).toBe(true);
+    const clean = { OMC_PROVIDER_MANAGED_SETTINGS_FILE: join(tmp.dir, 'clean', 'managed-settings.json') };
+    expect(settings.orgPolicyPresent('bad\0config', clean, 'linux', LINUX_KERNEL)).toBe(true);
+    expect(settings.orgPolicyPresent(join(root, 'config'), clean, 'win32')).toBe(true);
+  });
+
+  it('orgPolicyPresent: a WSL host counts as a Windows host whatever it holds; WSL is WSLENV set or Microsoft in the kernel release', () => {
+    const config = join(tmp.dir, 'wsl', 'config');
+    const env = { OMC_PROVIDER_MANAGED_SETTINGS_FILE: join(tmp.dir, 'wsl', 'managed-settings.json') };
+    expect(settings.orgPolicyPresent(config, { ...env, WSLENV: 'WT_SESSION' }, 'linux', LINUX_KERNEL)).toBe(true);
+    expect(settings.orgPolicyPresent(config, env, 'linux', 'Linux version 5.15.167.4-microsoft-standard-WSL2')).toBe(true);
+    expect(settings.orgPolicyPresent(config, env, 'linux', LINUX_KERNEL)).toBe(false);
+  });
+
+  it('orgPolicyPresent: a non-empty CLAUDE_CODE_MANAGED_SETTINGS_PATH names a policy folder, which counts; a blank one does not', () => {
+    const config = join(tmp.dir, 'folder', 'config');
+    const env = { OMC_PROVIDER_MANAGED_SETTINGS_FILE: join(tmp.dir, 'folder', 'managed-settings.json') };
+    expect(settings.orgPolicyPresent(config, { ...env, CLAUDE_CODE_MANAGED_SETTINGS_PATH: join(tmp.dir, 'elsewhere') }, 'linux', LINUX_KERNEL)).toBe(true);
+    expect(settings.orgPolicyPresent(config, { ...env, CLAUDE_CODE_MANAGED_SETTINGS_PATH: '  ' }, 'linux', LINUX_KERNEL)).toBe(false);
   });
 });
