@@ -2242,7 +2242,8 @@ async function processPersistentMode(input: HookInput): Promise<HookOutput> {
         if (shouldWakeOpenClawOnStop(stateDir, sessionId, idleRepoState)) {
           _openclaw.wake("stop", { sessionId, projectPath: directory });
         }
-        if (shouldSendIdleNotification(stateDir, sessionId, idleRepoState)) {
+        // An off-record session sends no idle notification and records no cooldown for it.
+        if (!isOffRecordEgress({ sessionId }) && shouldSendIdleNotification(stateDir, sessionId, idleRepoState)) {
           recordIdleNotificationSent(stateDir, sessionId, idleRepoState);
           dispatchNotificationInBackground("session-idle", {
             sessionId,
@@ -2332,14 +2333,14 @@ async function processSessionStart(input: HookInput): Promise<HookOutput> {
   const { checkIncompleteTodos } = await import("./todo-continuation/index.js");
   const { buildAgentsOverlay } = await import("./agents-overlay.js");
 
-  // An off-record session sends nothing: the marker is read once and gates the auto-update check and the reply listener below.
+  // An off-record session sends nothing: the marker is read once and gates the auto-update check, the notification, the OpenClaw wake and the reply listener below.
   const offRecord = offRecordMarkedSync(sessionId);
 
   // Trigger silent auto-update check (non-blocking, checks config internally)
   if (!offRecord) initSilentAutoUpdate();
 
-  // Send session-start notification (non-blocking, swallows errors)
-  if (sessionId) {
+  // Send session-start notification and wake OpenClaw gateway (non-blocking, swallows errors)
+  if (sessionId && !offRecord) {
     dispatchNotificationInBackground("session-start", {
       sessionId,
       projectPath: directory,
@@ -2910,7 +2911,7 @@ function processPreToolUse(input: HookInput): HookOutput {
 
   // Notify when AskUserQuestion is about to execute (issue #597)
   // Fire-and-forget: notify users that input is needed BEFORE the tool blocks
-  if (input.toolName === "AskUserQuestion" && input.sessionId) {
+  if (input.toolName === "AskUserQuestion" && input.sessionId && !isOffRecordEgress({ sessionId: input.sessionId })) {
     _notify.askUserQuestion(input.sessionId, directory, input.toolInput);
     // Wake OpenClaw gateway for ask-user-question (non-blocking)
     _openclaw.wake("ask-user-question", {
@@ -2974,8 +2975,8 @@ function processPreToolUse(input: HookInput): HookOutput {
   }
 
   // Notify when a new agent is spawned via Task tool (issue #761)
-  // Fire-and-forget: verbosity filtering is handled inside notify()
-  if (isDelegationToolName(input.toolName) && input.sessionId) {
+  // Fire-and-forget: verbosity filtering is handled inside notify(); an off-record session sends nothing.
+  if (isDelegationToolName(input.toolName) && input.sessionId && !isOffRecordEgress({ sessionId: input.sessionId })) {
     const taskInput = input.toolInput as
       | {
           subagent_type?: string;
