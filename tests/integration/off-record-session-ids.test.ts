@@ -104,11 +104,11 @@ describe("the refusal runs before the skip guard, and only with OMC_OFF_RECORD=1
     expect(hookOutput(OFF, ON, TELEGRAM, { DISABLE_OMC: "1" })).not.toContain(DENY);
   });
 
-  it("a marker that cannot be read leaves the call allowed and the hook answers", () => {
+  it("a marker that cannot be read refuses the call, and the hook answers", () => {
     const blocked = join(tmp, "not-a-dir");
     writeFileSync(blocked, "");
     const out = hookOutput(OFF, ON, TELEGRAM, { OMC_JEV_LOG_DIR: join(blocked, "jev") });
-    expect(out).not.toContain(DENY);
+    expect(out).toContain(DENY);
     expect(out).toContain('"continue":true');
   });
 });

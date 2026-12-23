@@ -3,7 +3,7 @@
 import { statSync } from 'node:fs';
 import { join } from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
-import { offRecordEverSync } from '../../scripts/lib/off-record-gate.mjs';
+import { offRecordEverSync, offRecordMarkedSync } from '../../scripts/lib/off-record-gate.mjs';
 
 vi.mock('node:fs', async (importOriginal) => {
   const actual = await importOriginal();
@@ -64,5 +64,27 @@ describe('off-record: a missing trace or marker under a file (Windows ENOENT)', 
       throw enoent(path);
     });
     expect(offRecordEverSync('s1', env)).toBe(true);
+  });
+});
+
+describe('off-record: the egress check of a marker that cannot be read', () => {
+  const on = { ...env, OMC_OFF_RECORD: '1' };
+
+  it('counts a marker that cannot be read (EACCES) as present', () => {
+    statSync.mockImplementation((path) => {
+      if (path === MARKER) throw Object.assign(new Error('EACCES: permission denied'), { code: 'EACCES' });
+      throw enoent(path);
+    });
+    expect(offRecordMarkedSync('s1', on)).toBe(true);
+  });
+
+  it('counts a marker under a file (state directory that is a file) as present', () => {
+    fakeFs([[LOG, file()]]);
+    expect(offRecordMarkedSync('s1', on)).toBe(true);
+  });
+
+  it('control: a missing marker is not present', () => {
+    fakeFs([[LOG, directory()]]);
+    expect(offRecordMarkedSync('s1', on)).toBe(false);
   });
 });
