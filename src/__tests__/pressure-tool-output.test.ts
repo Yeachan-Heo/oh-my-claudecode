@@ -6,7 +6,6 @@ import { join, resolve } from 'node:path';
 
 // @ts-expect-error Standalone hook runtime source is intentionally JavaScript-only.
 import { composeToolOutput } from '../../scripts/post-tool-verifier.mjs';
-// @ts-expect-error Standalone hook runtime source is intentionally JavaScript-only.
 import { resolveOmcStateRoot } from '../../scripts/lib/state-root.mjs';
 // @ts-expect-error Standalone hook runtime source is intentionally JavaScript-only.
 import { fitToBudget, pressureBudgetChars } from '../../scripts/lib/pressure-output.mjs';
