@@ -2,6 +2,7 @@ import { spawnSync } from 'child_process';
 import { readFileSync } from 'fs';
 import type { TranscriptEntry, TranscriptRead } from '../../../scripts/lib/transcript-reader.mjs';
 import { resolveAskAdvisorScriptPath } from '../../cli/ask.js';
+import { nextList } from '../../../scripts/lib/jev-task-list.mjs';
 
 // Graders of an omc session grade run. Each one judges a session transcript and passes or fails.
 // The field names follow the grader files of plugin evals: snake_case for input_match, the rest as in those files.
@@ -219,59 +220,60 @@ interface OpenTasks {
   known: boolean;
 }
 
-// Open tasks of the three task tools: TodoWrite (todos), the task list (items and its operations), and TaskCreate with TaskUpdate.
-function openTasksOf(entries: TranscriptEntry[]): OpenTasks {
-  const calls = toolCallsOf(entries);
-  const results = resultsById(entries);
+// A call whose result is an error was refused by its tool and changed nothing.
+function failedCall(entry: TranscriptEntry, results: Map<string, TranscriptEntry>): boolean {
+  const id = entry.toolUseId;
+  return typeof id === 'string' && results.get(id)?.isError === true;
+}
+
+// The task list tool under the name the hook matches (LIST_TOOL_RE in scripts/lib/jev-task-list.mjs).
+const TASK_LIST_HOOK_NAME = 'mcp__t__task_list';
+
+// The open items of the lists of one agent: TodoWrite (its last call) and the task list.
+function agentListsOpenOf(calls: TranscriptEntry[], results: Map<string, TranscriptEntry>): OpenTasks {
   let open = 0;
   let known = true;
 
   // TodoWrite replaces the whole list on each call, so the last call decides.
-  const lastTodos = calls.filter((entry) => baseToolName(entry.tool) === 'TodoWrite').pop()?.input?.todos;
+  const lastTodos = calls.filter((entry) => baseToolName(entry.tool) === 'TodoWrite' && !failedCall(entry, results)).pop()?.input?.todos;
   if (Array.isArray(lastTodos)) open += lastTodos.filter((item) => !(isRecord(item) && item.status === 'completed')).length;
 
-  // The task list keeps its state across calls: the items of the last list, changed by done, drop, advance and start.
-  let list: Array<{ content: string; status: string }> | null = null;
-  for (const entry of calls.filter((call) => isTaskListTool(call.tool))) {
-    const input: Record<string, unknown> = entry.input ?? {};
-    if (Array.isArray(input.items)) {
-      list = input.items.filter(isRecord).map((item) => ({ content: String(item.content ?? ''), status: String(item.status ?? '') }));
-      continue;
-    }
-    const current = list;
-    if (current === null) {
-      known = false;
-      continue;
-    }
-    // A task is named by its 1-based number, or by its text.
-    const indexOf = (ref: unknown): number => {
-      const value = typeof ref === 'string' && /^\d+$/.test(ref.trim()) ? Number(ref) : ref;
-      if (typeof value === 'number') return value - 1;
-      if (typeof value === 'string') return current.findIndex((item) => item.content === value.trim());
-      return -1;
-    };
-    const setStatus = (refs: unknown[], status: string): void => {
-      for (const ref of refs) {
-        const index = indexOf(ref);
-        if (index < 0 || index >= current.length) known = false;
-        else current[index].status = status;
-      }
-    };
-    if (Array.isArray(input.done)) setStatus(input.done, 'completed');
-    if (Array.isArray(input.drop)) setStatus(input.drop, 'abandoned');
-    if (input.advance === true) {
-      const active = current.findIndex((item) => item.status === 'in_progress');
-      if (active >= 0) current[active].status = 'completed';
-      const next = current.findIndex((item) => item.status === 'pending');
-      if (next >= 0) current[next].status = 'in_progress';
-    }
-    if (input.start !== undefined) setStatus([input.start], 'in_progress');
+  // The task list keeps its state across calls the way the hook keeps it: items replace the list, and done, drop, advance and start
+  // change it, the first pending task starting by itself when none is in progress. A call the list cannot take leaves the state unknown.
+  let list: Array<{ status: string }> | null = null;
+  for (const entry of calls) {
+    if (!isTaskListTool(entry.tool) || failedCall(entry, results)) continue;
+    const next: unknown = nextList({ items: list ?? [] }, { tool_name: TASK_LIST_HOOK_NAME, tool_input: entry.input ?? {} });
+    if (Array.isArray(next)) list = next as Array<{ status: string }>;
+    else known = false;
   }
   if (list !== null) open += (list as Array<{ status: string }>).filter((item) => !TASK_CLOSED.has(item.status)).length;
+  return { open, known };
+}
+
+// Open tasks of the three task tools: TodoWrite (todos), the task list (items and its operations), and TaskCreate with TaskUpdate.
+// TodoWrite and the task list belong to one agent: the main thread and each subagent keep their own, and their open items add up.
+function openTasksOf(entries: TranscriptEntry[]): OpenTasks {
+  const calls = toolCallsOf(entries);
+  const results = resultsById(entries);
+  const byAgent = new Map<string | null, TranscriptEntry[]>();
+  for (const entry of calls) {
+    const group = byAgent.get(entry.agent) ?? [];
+    group.push(entry);
+    byAgent.set(entry.agent, group);
+  }
+  let open = 0;
+  let known = true;
+  for (const agentCalls of byAgent.values()) {
+    const lists = agentListsOpenOf(agentCalls, results);
+    open += lists.open;
+    known = known && lists.known;
+  }
 
   // TaskCreate numbers the task in its result; TaskUpdate changes or deletes that task.
   const tasks = new Map<string, string>();
   for (const entry of calls) {
+    if (failedCall(entry, results)) continue;
     const base = baseToolName(entry.tool);
     const input: Record<string, unknown> = entry.input ?? {};
     if (base === 'TaskCreate') {
@@ -298,6 +300,12 @@ function openTasksOutcome(source: GradeSource): GraderOutcome {
   return { type: 'open_tasks', passed: open === 0, detail: `${open} open item${open === 1 ? '' : 's'}` };
 }
 
+// A cut inside a surrogate pair leaves a lone surrogate. The advisor writes its artifact as UTF-8, which cannot hold one, so the prompt
+// searched for in the artifact must be the same valid UTF-8 text as the prompt sent.
+function utf8Text(text: string): string {
+  return Buffer.from(text, 'utf-8').toString('utf-8');
+}
+
 function llmPrompt(criterion: string, source: GradeSource): string {
   const message = (source.lastAssistantText ?? '(no final message)').slice(0, LLM_MESSAGE_CHARS);
   const calls = toolCallsOf(source.entries)
@@ -312,16 +320,20 @@ function llmPrompt(criterion: string, source: GradeSource): string {
   ].join('\n\n');
 }
 
-// The advisor script prints only the path of its artifact. The answer is the Raw output section of that file.
-function advisorAnswerOf(stdout: string): string {
+// The advisor script prints only the path of its artifact. The answer is the Raw output section of that file. The script writes the
+// final prompt before the raw output, and the prompt quotes the graded session, which may quote the section marker too. So the section
+// starts after the prompt as the script wrote it, and ends at the last end marker (the summary after it is fixed text).
+function advisorAnswerOf(stdout: string, prompt: string): string {
   const lines = stdout.split(/\r?\n/).map((line) => line.trim()).filter((line) => line !== '');
   const artifact = lines[lines.length - 1];
   if (!artifact) throw new Error('advisor printed no artifact path');
   const text = readFileSync(artifact, 'utf-8');
-  const start = text.indexOf(RAW_OUTPUT_START);
-  const end = start < 0 ? -1 : text.indexOf(RAW_OUTPUT_END, start);
-  if (start < 0 || end < 0) throw new Error(`advisor artifact has no Raw output section: ${artifact}`);
-  return text.slice(start + RAW_OUTPUT_START.length, end);
+  const promptSection = `## Final prompt\n\n${prompt.trim()}\n\n${RAW_OUTPUT_START}`;
+  const at = text.indexOf(promptSection);
+  const start = at < 0 ? -1 : at + promptSection.length;
+  const end = start < 0 ? -1 : text.lastIndexOf(RAW_OUTPUT_END);
+  if (start < 0 || end < start) throw new Error(`advisor artifact has no Raw output section: ${artifact}`);
+  return text.slice(start, end);
 }
 
 // One vote of the advisor: `omc ask claude --print` runs this script, read-only. A run that fails did not vote: it throws,
@@ -336,11 +348,11 @@ function llmVote(prompt: string): boolean {
   if (child.error || child.status !== 0) {
     throw new Error(`advisor run for the llm grader failed: ${child.error?.message ?? `exit ${child.status}`}`);
   }
-  return /^\s*PASS\b/i.test(advisorAnswerOf(child.stdout));
+  return /^\s*PASS\b/i.test(advisorAnswerOf(child.stdout, prompt));
 }
 
 function llmOutcome(grader: Extract<Grader, { type: 'llm' }>, source: GradeSource): GraderOutcome {
-  const prompt = llmPrompt(grader.criterion, source);
+  const prompt = utf8Text(llmPrompt(grader.criterion, source));
   // The vote stops as soon as the result is decided, so a hanging advisor costs at most the votes it needs.
   const failsToDecide = LLM_VOTES - LLM_PASS_VOTES + 1;
   let passes = 0;

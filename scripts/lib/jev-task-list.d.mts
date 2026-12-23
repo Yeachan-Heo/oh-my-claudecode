@@ -69,3 +69,5 @@ export function readList(sessionId: string, key: string, env?: NodeJS.ProcessEnv
 export function skipped(eventToken: string, env?: NodeJS.ProcessEnv): boolean;
 /** Why the task list tool's call is refused by the list it meets, or null when the list takes it. */
 export function updateRejection(items: TaskListItem[], input: unknown): string | null;
+/** The items of the list after one call, or null when the call is not taken: another tool, a refused list call, or a broken file the call does not replace. */
+export function nextList(record: { items?: unknown } | null, data: Partial<TaskListCallInput>, env?: NodeJS.ProcessEnv, broken?: boolean): TaskListItem[] | null;

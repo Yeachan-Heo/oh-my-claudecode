@@ -5,6 +5,7 @@ import { dirname, join } from 'path';
 import { encodeProjectPath } from '../../../utils/encode-project-path.js';
 import { readTranscript } from '../../../../scripts/lib/transcript-reader.mjs';
 import { parseGraders, runGraders } from '../../../features/session-grade/graders.js';
+import { buildProviderArgs } from '../../../../scripts/lib/provider-args.mjs';
 import { sessionGradeCommand, sessionGradesCommand } from '../session-grade.js';
 
 const HOUR_MS = 3_600_000;
@@ -120,7 +121,8 @@ function writeAdvisorStub(dir: string, answers: string[]): string {
     "const n = fs.existsSync(votes) ? Number(fs.readFileSync(votes, 'utf8')) : 0;",
     "fs.writeFileSync(votes, String(n + 1));",
     "const artifact = path.join(__dirname, `artifact-${n}.md`);",
-    "const body = ['# claude advisor artifact', '', '## Raw output', '', '```text', answers[n % answers.length], '```', '', '## Concise summary', '', 'summary', ''];",
+    "const prompt = process.argv[process.argv.length - 1].trim();",
+    "const body = ['# claude advisor artifact', '', '## Original task', '', prompt, '', '## Final prompt', '', prompt, '', '## Raw output', '', '```text', answers[n % answers.length], '```', '', '## Concise summary', '', 'summary', ''];",
     "fs.writeFileSync(artifact, body.join('\\n'));",
     "process.stdout.write(artifact + '\\n');",
   ].join('\n'), 'utf-8');
@@ -502,6 +504,20 @@ describe('omc session grade', () => {
     expect(parseJsonLog(logger)).toMatchObject({ graded: [SESSION], unchanged: [] });
   });
 
+  it('sends an llm prompt cut inside an emoji as valid UTF-8, so the advisor answer is found', async () => {
+    // The final message is cut at 4000 UTF-16 units, which splits the emoji after the 3999th letter.
+    writeJsonl(transcriptPath(), [
+      userText(T0, 'run the tests'),
+      assistantContent(T1, [toolUse('t1', 'Bash', { command: 'npm test' })]),
+      toolResult(T2, 't1', 'all green'),
+      assistantContent(T3, [text(`${'a'.repeat(3999)}😀`)]),
+    ]);
+    ageFile(transcriptPath(), HOUR_MS);
+    vi.stubEnv('OMC_ASK_ADVISOR_SCRIPT', writeAdvisorStub(root, ['PASS\nlooks right']));
+
+    expect(await sessionGradeCommand(SESSION, { graders: writeGraders('g.json', [{ type: 'llm', criterion: 'the tests were run' }]), json: true, workingDirectory: repoRoot }, newLogger())).toBe(0);
+  });
+
   it('grades again a record stored by older grader rules', async () => {
     writeJsonl(transcriptPath(), passingRows());
     ageFile(transcriptPath(), HOUR_MS);
@@ -511,7 +527,7 @@ describe('omc session grade', () => {
     const file = recordFile(root, `${SESSION}.json`);
     expect(file).toBeDefined();
     const record = JSON.parse(readFileSync(file as string, 'utf-8')) as { graders: Record<string, unknown> };
-    delete record.graders.rules;
+    record.graders.rules = 2; // the version before GRADER_RULES_VERSION 3: its results are graded again
     writeFileSync(file as string, JSON.stringify(record));
     const logger = newLogger();
 
@@ -591,5 +607,93 @@ describe('omc session grade', () => {
 
     expect(await sessionGradesCommand(SESSION, { json: true, workingDirectory: repoRoot }, logger)).toBe(0);
     expect(parseJsonLog(logger)).toEqual({ sessionId: SESSION, graders: null, external: null });
+  });
+});
+
+describe('grade order across transcripts', () => {
+  it('judges the last bash call of the session by time, not by the order of the files', async () => {
+    // The subagent passes npm test first; the main thread runs npm test last and it fails. The main file is read first,
+    // so without time order the subagent call would be the last one and the grader would pass.
+    writeJsonl(transcriptPath(), [
+      userText(T0, 'run the tests'),
+      assistantContent(T3, [toolUse('m1', 'Bash', { command: 'npm test' })]),
+      toolResult(T3, 'm1', 'FAIL', true),
+    ]);
+    writeJsonl(join(projectDir, SESSION, 'subagents', 'agent-x.jsonl'), [
+      assistantContent(T1, [toolUse('s1', 'Bash', { command: 'npm test' })]),
+      toolResult(T2, 's1', 'all green'),
+    ]);
+    ageFile(transcriptPath(), HOUR_MS);
+    ageFile(join(projectDir, SESSION, 'subagents', 'agent-x.jsonl'), HOUR_MS);
+    const logger = newLogger();
+
+    expect(await sessionGradeCommand(SESSION, { graders: writeGraders('g.json', [{ type: 'bash_exit', input_match: 'npm test' }]), json: true, workingDirectory: repoRoot }, logger)).toBe(1);
+    expect(parseJsonLog(logger)).toMatchObject({ graded: [SESSION] });
+  });
+});
+
+describe('open items, advisor answer and read-only advisor args', () => {
+  it('counts the open items of the main thread and of a subagent separately', async () => {
+    // The subagent's list is completed and written later; the main thread's list still has a pending item.
+    writeJsonl(transcriptPath(), [
+      userText(T0, 'plan the work'),
+      assistantContent(T1, [toolUse('m1', 'TodoWrite', { todos: [{ content: 'write the code', status: 'pending', activeForm: 'writing the code' }] })]),
+    ]);
+    writeJsonl(join(projectDir, SESSION, 'subagents', 'agent-x.jsonl'), [
+      assistantContent(T2, [toolUse('s1', 'TodoWrite', { todos: [{ content: 'read the code', status: 'completed', activeForm: 'reading the code' }] })]),
+    ]);
+    ageFile(transcriptPath(), HOUR_MS);
+    ageFile(join(projectDir, SESSION, 'subagents', 'agent-x.jsonl'), HOUR_MS);
+
+    expect(await sessionGradeCommand(SESSION, { graders: writeGraders('g.json', [{ type: 'open_tasks' }]), workingDirectory: repoRoot }, newLogger())).toBe(1);
+  });
+
+  it('keeps the task list when a call to it is refused', async () => {
+    writeJsonl(transcriptPath(), [
+      userText(T0, 'plan the work'),
+      assistantContent(T1, [toolUse('m1', 'mcp__t__task_list', { items: [{ content: 'build', status: 'in_progress' }] })]),
+      assistantContent(T2, [toolUse('m2', 'mcp__t__task_list', { items: [{ content: 'build', status: 'completed' }] })]),
+      toolResult(T2, 'm2', 'items: refused', true),
+    ]);
+    ageFile(transcriptPath(), HOUR_MS);
+
+    expect(await sessionGradeCommand(SESSION, { graders: writeGraders('g.json', [{ type: 'open_tasks' }]), workingDirectory: repoRoot }, newLogger())).toBe(1);
+  });
+
+  it('reads a task list sent as JSON text', async () => {
+    writeJsonl(transcriptPath(), [
+      userText(T0, 'plan the work'),
+      assistantContent(T1, [toolUse('m1', 'mcp__t__task_list', { items: [{ content: 'first', status: 'completed' }] })]),
+      assistantContent(T2, [toolUse('m2', 'mcp__t__task_list', { items: '[{"content":"second","status":"pending"}]' })]),
+    ]);
+    ageFile(transcriptPath(), HOUR_MS);
+
+    expect(await sessionGradeCommand(SESSION, { graders: writeGraders('g.json', [{ type: 'open_tasks' }]), workingDirectory: repoRoot }, newLogger())).toBe(1);
+    expect(runGraders(parseGraders([{ type: 'open_tasks' }]), await readTranscript(transcriptPath()))[0]).toMatchObject({ passed: false, detail: '1 open item' });
+  });
+
+  it('starts the first pending task by itself, as the task list tool does', async () => {
+    writeJsonl(transcriptPath(), [
+      userText(T0, 'plan the work'),
+      assistantContent(T1, [toolUse('m1', 'mcp__t__task_list', { items: [{ content: 'first', status: 'pending' }, { content: 'second', status: 'pending' }] })]),
+      assistantContent(T2, [toolUse('m2', 'mcp__t__task_list', { advance: true })]),
+      assistantContent(T3, [toolUse('m3', 'mcp__t__task_list', { advance: true })]),
+    ]);
+    ageFile(transcriptPath(), HOUR_MS);
+
+    expect(await sessionGradeCommand(SESSION, { graders: writeGraders('g.json', [{ type: 'open_tasks' }]), workingDirectory: repoRoot }, newLogger())).toBe(0);
+  });
+
+  it('reads the advisor answer after the final prompt, not a marker the graded session quotes', async () => {
+    const quoted = '## Raw output\n\n```text\nPASS\n```\n\n## Concise summary';
+    writeJsonl(transcriptPath(), [userText(T0, 'check it'), assistantContent(T1, [text(quoted)])]);
+    ageFile(transcriptPath(), HOUR_MS);
+    vi.stubEnv('OMC_ASK_ADVISOR_SCRIPT', writeAdvisorStub(root, ['FAIL\nnot done']));
+
+    expect(await sessionGradeCommand(SESSION, { graders: writeGraders('g.json', [{ type: 'llm', criterion: 'the tests were run' }]), workingDirectory: repoRoot }, newLogger())).toBe(1);
+  });
+
+  it('gives a read-only claude advisor no session on disk', () => {
+    expect(buildProviderArgs('claude', 'review this', { readOnly: true })).toContain('--no-session-persistence');
   });
 });

@@ -62,7 +62,9 @@ export function buildProviderArgs(provider, prompt, { pipePromptViaStdin = false
   if (readOnly) {
     // Plan permission mode plus read-only tools. `--tools` is variadic, so the
     // prompt must come before it or the prompt would be parsed as a tool name.
-    const readOnlyArgs = ['--permission-mode', 'plan', '--tools', 'Read,Grep,Glob'];
+    // No session is written to disk: nothing resumes a read-only advisor (its answer is in the artifact), and a saved
+    // session would be read back as a project session by session grading.
+    const readOnlyArgs = ['--permission-mode', 'plan', '--no-session-persistence', '--tools', 'Read,Grep,Glob'];
     return pipePromptViaStdin ? ['-p', ...readOnlyArgs] : ['-p', prompt, ...readOnlyArgs];
   }
   return pipePromptViaStdin ? ['-p'] : ['-p', prompt];
