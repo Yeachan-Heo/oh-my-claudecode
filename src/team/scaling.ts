@@ -105,6 +105,7 @@ import {
   type TeamWorktreeMode,
 } from "./git-worktree.js";
 import { getOmcRoot } from "../lib/worktree-paths.js";
+import { externalWorkerPushGuardEnv } from "./external-push-guard.js";
 import {
   currentProcessStartIdentity,
   isProcessIdentityDead,
@@ -1442,6 +1443,17 @@ export async function scaleUpOwned(
                 }
               : {}),
           };
+          Object.assign(
+            extraEnv,
+            externalWorkerPushGuardEnv({
+              agentType: workerAgentType,
+              cwd: leaderCwd,
+              teamName: sanitized,
+              workerName,
+              worktree: workerCwd,
+              prFlow: extraEnv.OMC_TEAM_PR_FLOW === "1",
+            }),
+          );
 
           if (worktree) {
             try {
