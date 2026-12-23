@@ -27,6 +27,12 @@ export async function runSessionEndHook() {
   }
   // The Stream Deck entry of a session that ends is removed: no prompt of it can be answered any more.
   clearDeckEntry(frame.value.session_id);
+  if (process.env.OMC_KEEP_AWAKE === '1') {
+    try {
+      const { releaseLease } = await import('./lib/keep-awake.mjs');
+      releaseLease(frame.value.session_id);
+    } catch { /* keep-awake never breaks the hook */ }
+  }
   // Session ownership (OMC_SESSION_OWNERSHIP): the owning host removes the owner file. No probe runs here: the SessionEnd
   // budget is short, so only the PID recorded in the file is compared.
   try {
