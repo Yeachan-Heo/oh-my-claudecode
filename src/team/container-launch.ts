@@ -164,6 +164,11 @@ export interface ContainerRunOptions {
   env?: Readonly<Record<string, string>>;
   /** Allocates a pseudo-terminal (`-t`). Interactive providers need one; prompt-mode providers do not. */
   tty: boolean;
+  /**
+   * `false` leaves out `--userns=keep-id`, which a podman run gets otherwise: a root caller has no uid to keep
+   * in a user namespace.
+   */
+  keepId?: false;
   /** Provider argv inside the container; the first word is the provider name from its contract, not a host path. */
   providerArgv: readonly string[];
 }
@@ -182,7 +187,7 @@ export function buildContainerRunArgv(options: ContainerRunOptions): string[] {
     '--name', options.name,
     '--user', `${options.uid}:${options.gid}`,
     // Rootless Podman maps the host uid to root inside the container, so `--user` alone would not own the mounts.
-    ...(options.runtime === 'podman' ? ['--userns=keep-id'] : []),
+    ...(options.runtime === 'podman' && options.keepId !== false ? ['--userns=keep-id'] : []),
     '--cap-drop', 'ALL',
     '--security-opt', 'no-new-privileges',
     '--tmpfs', '/tmp',

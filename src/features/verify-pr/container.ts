@@ -140,6 +140,8 @@ export function startContainer(options: {
   const image = options.image ?? CONTAINER_IMAGE;
   const name = `omc-verify-${context.pr}-${basename(context.roundDir)}`;
   const [subcommand, ...rest] = buildContainerRunArgv({
+    // A root caller has no uid to keep in a rootless Podman user namespace, so keep-id is left out.
+    ...(options.uid === 0 ? { keepId: false as const } : {}),
     name,
     runtime,
     image,
