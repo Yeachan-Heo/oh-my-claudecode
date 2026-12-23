@@ -956,6 +956,14 @@ store_add(path="docs", label="docs")
 store_add(url="https://example.com/notes.md", label="notes")
 ```
 
+#### `sandbox_run` with `source`
+
+With `OMC_STORED_SOURCE=1` set when the server starts, `sandbox_run` takes `source`, a saved result that the program reads from the file named by `OMC_SOURCE`: `sha:<sha>` (an output named by its `sha`, of a run or of a compressed tool result), `doc:<label>` (the documents that `store_add` indexed under the label, oldest first) or `agent:<id>` (the saved report of a subagent; needs `OMC_AGENT_RESULT=1`). The file is read-only and is removed after the run; only the program's output comes back. A source is limited to 64 MiB; `OMC_STORED_SOURCE_MAX_BYTES` sets another limit. The sources are read from the project of the server only.
+
+```
+sandbox_run(language="bash", code='grep -c "^ERR" "$OMC_SOURCE"', source="sha:78cfb852edf4")
+```
+
 ---
 
 ## Semantic Index
@@ -1248,8 +1256,6 @@ The first call to a host runs a short probe that records its system and shell. T
 
 This tool does not stop the model from running `ssh` through the Bash tool. The registry gives the list of hosts and the usage notes, not isolation.
 
-### Tool
-
 ## Patch
 
 `apply_patch` edits several project files in one call, and `apply_patch_undo` reverts that call. Both tools are in the opt-in `patch` group: set `OMC_ENABLE_TOOLS=patch`.
@@ -1289,20 +1295,6 @@ text_edit(path="src/legacy.txt", old_string="abc", new_string="xyz", encoding="S
 ```
 
 Replaces `old_string` once (or every match with `replace_all`) and keeps the encoding, byte order mark, line ends and file mode. The file must lie inside the project. The edit is refused when `new_string` has a character the encoding cannot hold, when the file does not decode and encode back to the same bytes, or when its encoding was only guessed; pass `encoding` to name it.
-Run code outside the context window. Registered only when `OMC_ENABLE_TOOLS` names the `sandbox` group (see [Enabling Tool Groups](#enabling-tool-groups)). The tools run in a child process of the project directory with a 30 s limit; `OMC_DISABLE_TOOLS=sandbox` hides them. A large output is kept in the output index as a `run:` source (the same index as `output_search` and `output_fetch`, kept for 7 days); `OMC_OUTPUT_INDEX=1` also registers `output_fetch` to read it back.
-#### `sandbox_run`
-Runs `code` as `python`, `node` or `bash`. An output of up to 3 000 bytes, with its exit status, comes back whole. A larger output comes back as its best chunks for `intent` (or its head and tail when `intent` is not given), with the `sha` of the stored output: read the rest with `output_fetch(sha=...)`. A failing program adds its exit code; a timed-out one is an error. With `OMC_ROLE_BASH_GUARD=deny`, a calling agent with a role profile is refused a `python` or `node` run (the profile cannot read the program), and its `bash` run is read under the profile as the same command would be; see [Role Bash guard](HOOKS.md#role-bash-guard-pre-tool-enforcermjs).
-sandbox_run(language="python", code="print('x'*100000+'NEEDLE')", intent="NEEDLE")
-#### `sandbox_batch`
-Runs up to 10 `commands` as bash, in order (30 s each). Each output goes to the output index. The reply gives each command's exit code, its `sha` and the head of its output; `queries` (up to 5) then list their hits among these outputs.
-sandbox_batch(commands=["npm test", "git status"], queries=["FAIL"])
-#### `store_add`
-Indexes a project file, a project directory (up to 200 text files; hidden entries and `node_modules` are skipped) or an `http(s)` URL as `doc:<label>` sources of the output index. Give exactly one of `path` and `url`. A URL goes through the SSRF check, and each redirect is checked before it is followed; a reply that is not text is refused.
-store_add(path="docs", label="docs")
-store_add(url="https://example.com/notes.md", label="notes")
-#### `sandbox_run` with `source`
-With `OMC_STORED_SOURCE=1` set when the server starts, `sandbox_run` takes `source`, a saved result that the program reads from the file named by `OMC_SOURCE`: `sha:<sha>` (an output named by its `sha`, of a run or of a compressed tool result), `doc:<label>` (the documents that `store_add` indexed under the label, oldest first) or `agent:<id>` (the saved report of a subagent; needs `OMC_AGENT_RESULT=1`). The file is read-only and is removed after the run; only the program's output comes back. A source is limited to 64 MiB; `OMC_STORED_SOURCE_MAX_BYTES` sets another limit. The sources are read from the project of the server only.
-sandbox_run(language="bash", code='grep -c "^ERR" "$OMC_SOURCE"', source="sha:78cfb852edf4")
 
 ---
 
@@ -1361,7 +1353,7 @@ Opt-in group `telegram`. It uses the Telegram notification settings (`OMC_TELEGR
 
 #### `telegram_send_file`
 
-Sends a project file to the Telegram chat as a document, without compression. Images are sent as documents too. The path must lie inside the project; files under `.git`, `.omc` and `.claude`, `.env*` files, `*.pem` and `id_rsa*` are refused. Other secret files, such as `.npmrc`, `.netrc`, `*.key`, `*.p12` or `terraform.tfstate`, are not refused: the list above is the whole refusal. Files over 50 MiB are refused. The bot token never appears in the result.
+Sends a project file to the Telegram chat, without compression. By default it goes as a document. The optional `kind` names another upload: `file` (the default, a document), `auto` (a photo for a PNG or JPEG, otherwise a document), `image` (a PNG or JPEG, sent as a photo), `video` (an MP4, sent as a video) or `voice` (an Ogg file, sent as a voice note). The bytes must match the kind, or the call is refused and nothing is sent. The path must lie inside the project; files under `.git`, `.omc` and `.claude`, `.env*` files, `*.pem` and `id_rsa*` are refused. Other secret files, such as `.npmrc`, `.netrc`, `*.key`, `*.p12` or `terraform.tfstate`, are not refused: the list above is the whole refusal. Files over 50 MiB are refused. The bot token never appears in the result.
 
 ---
 
