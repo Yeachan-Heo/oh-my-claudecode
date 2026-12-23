@@ -76,7 +76,6 @@ import { prPrecheckCommand } from './commands/pr-precheck.js';
 import { capabilitiesCheckCommand, capabilitiesLockCommand } from './commands/capabilities.js';
 import { sessionSearchCommand } from './commands/session-search.js';
 import { sessionFrictionReportCommand } from './commands/session-friction-report.js';
-import { SPARKSHELL_USAGE, sparkshellCommand } from './commands/sparkshell.js';
 import { memoryDirectivesListCommand, memoryDirectivesRemoveCommand } from './commands/memory-directives.js';
 import { captureTerminalCommand } from './commands/capture-terminal.js';
 import { sessionImportCommand } from './commands/session-import.js';
@@ -95,7 +94,6 @@ import { sessionExportCommand } from './commands/session-export.js';
 import { runAutoMemoryCommand } from './commands/memory-auto.js';
 import { instructionsCommand } from './commands/instructions.js';
 import { sessionStuckCommand } from './commands/session-stuck.js';
-import { instructionsCommand } from './commands/instructions.js';
 import { qualityGatesListCommand } from './commands/quality-gates.js';
 import { finalizeCheck, finalizeInit, finalizeRecordReview, finalizeRequire, finalizeRun } from './commands/finalize.js';
 import { teamCommand } from './commands/team.js';
@@ -356,19 +354,6 @@ docsCmd
   .addHelpText('after', `\nRequires pandoc on PATH. PDF also needs typst (preferred) or xelatex.\nExamples:\n  $ omc docs export notes.md --to pptx\n  $ omc docs export notes.md --to pdf --out out/notes.pdf --force`)
   .action((file: string, options: { to: string; out?: string; referenceDoc?: string; force?: boolean }) => {
     process.exit(docsExportCommand(file, options));
-  });
-
-/**
- * Sparkshell command - Run one command and print a short model summary of its output (needs OMC_SPARKSHELL=1)
- */
-program
-  .command('sparkshell [args...]')
-  .description('Run a command and print a short model summary of its output (needs OMC_SPARKSHELL=1)')
-  .helpOption(false)
-  .allowUnknownOption()
-  .addHelpText('after', `\n${SPARKSHELL_USAGE}`)
-  .action(async (args: string[]) => {
-    process.exitCode = await sparkshellCommand(args || []);
   });
 
 
@@ -2599,13 +2584,11 @@ program.addCommand(webchatCommand());
 program.addCommand(watchCommand());
 program.addCommand(sshCommand());
 program.addCommand(egressTunnelCommand());
-program.addCommand(egressTunnelCommand());
 const mcp = mcpCommand().description('Find, add, list and call MCP servers');
 addMcpCallCommands(mcp);
 program.addCommand(mcp);
 program.addCommand(instructionsCommand());
 program.addCommand(guiCommand());
-program.addCommand(instructionsCommand());
 program.addCommand(acpCommand());
 if (plansCommandEnabled()) program.addCommand(plansCommand());
 program.addCommand(remoteCommand());

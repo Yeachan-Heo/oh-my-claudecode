@@ -52,8 +52,6 @@ const DISABLE_TOOLS_GROUP_MAP = {
   'sandbox': 'sandbox',
   'sandbox-run': 'sandbox-run',
   'effect': 'effect',
-  'edit': 'edit',
-  'debug': 'debug',
   'artifact': 'artifact',
   'mem': 'mem',
   'custom': 'custom',

@@ -170,18 +170,6 @@ describe('default registry', () => {
     const names = buildAllTools({ OMC_ENABLE_TOOLS: 'memory-directives', OMC_DISABLE_TOOLS: 'memory-directives' }).map((tool) => tool.name);
     expect(names).not.toContain('project_memory_remove_directive');
   });
-
-  it('registers project_memory_remove_directive only when the memory-directives group is named', () => {
-    expect(buildAllTools({}).map((tool) => tool.name)).not.toContain('project_memory_remove_directive');
-    const enabled = buildAllTools({ OMC_ENABLE_TOOLS: 'memory-directives' });
-    const removal = enabled.find((tool) => tool.name === 'project_memory_remove_directive');
-    expect(removal?.category).toBe('memory-directives');
-  });
-
-  it('hides project_memory_remove_directive when OMC_DISABLE_TOOLS names the memory-directives group too', () => {
-    const names = buildAllTools({ OMC_ENABLE_TOOLS: 'memory-directives', OMC_DISABLE_TOOLS: 'memory-directives' }).map((tool) => tool.name);
-    expect(names).not.toContain('project_memory_remove_directive');
-  });
 });
 
 describe('OMC_ENABLE_TOOLS budget', () => {
@@ -195,23 +183,14 @@ describe('OMC_ENABLE_TOOLS budget', () => {
     }
   });
 
-  // Groups whose tools are not in this tree yet. Their budget rows are checked only for being empty, so a tool that lands in one
-  // of them fails here until the group leaves this list. Every other group must list at least one tool, so a row that stops
-  // registering its tools, or a tool that loses its category, fails the budget test rather than passing on zero bytes.
-  const GROUPS_WITHOUT_TOOLS = [
-    'conflict',
-    'image',
-  ];
+  // Every group must list at least one tool, so a row that stops registering its tools, or a tool that loses its category,
+  // fails the budget test rather than passing on zero bytes.
   const toolsOfGroup = (group: string) =>
     buildAllTools({ OMC_ENABLE_TOOLS: ALL_GROUPS, OMC_ACP: '1' }).filter((tool) => tool.category === group);
 
   for (const group of OPT_IN_GROUPS) {
     it(`keeps the ListTools entries of group ${group} within ${BUDGET_BYTES[group]} bytes`, () => {
       const tools = toolsOfGroup(group);
-      if (GROUPS_WITHOUT_TOOLS.includes(group)) {
-        expect(tools, `group ${group} has no tools in this tree`).toHaveLength(0);
-        return;
-      }
       expect(tools.length, `group ${group} must register its tools`).toBeGreaterThan(0);
       const entries = buildListToolsResponse('', tools).tools;
       const bytes = entries.reduce((sum, entry) => sum + Buffer.byteLength(JSON.stringify(entry)), 0);
@@ -234,54 +213,6 @@ describe('OMC_ENABLE_TOOLS budget', () => {
     const instructions = optInInstructions(buildAllTools(ALL_GATES));
     expect(instructions).toBeDefined();
     expect(Buffer.byteLength(instructions as string)).toBeLessThanOrEqual(1000);
-  });
-
-  it('names in the index exactly the opt-in groups with a registered tool, for every OMC_DISABLE_TOOLS setting', () => {
-    const registry = buildAllTools(ALL_GATES);
-    for (const disabled of [undefined, ...OPT_IN_GROUPS]) {
-      const tools = getEnabledTools(disabled, registry);
-      const instructions = optInInstructions(tools);
-      const named = instructions === undefined ? [] : instructions.replace('Opt-in tool groups on: ', '').split(', ');
-      const registered = OPT_IN_GROUPS.filter((group) => tools.some((tool) => tool.category === group));
-      expect(named, `OMC_DISABLE_TOOLS=${disabled}`).toEqual(registered);
-    }
-  });
-
-  it('adds one group name and a ", " per listed group, measured from OPT_IN_GROUPS', () => {
-    const indexBytes = (groups: readonly string[]) =>
-      Buffer.byteLength(optInInstructions(groups.map((group) => tool(`${group}_tool`, group))) ?? '');
-    for (let i = 1; i < OPT_IN_GROUPS.length; i++) {
-      const group = OPT_IN_GROUPS[i];
-      expect(
-        indexBytes(OPT_IN_GROUPS.slice(0, i + 1)) - indexBytes(OPT_IN_GROUPS.slice(0, i)),
-        group,
-      ).toBe(Buffer.byteLength(group) + 2);
-    }
-    expect(indexBytes(OPT_IN_GROUPS.slice(0, 1))).toBe(
-      Buffer.byteLength('Opt-in tool groups on: ') + Buffer.byteLength(OPT_IN_GROUPS[0]),
-    );
-  });
-
-  it('writes every listed group as one index line, in OPT_IN_GROUPS order', () => {
-    const tools = [...OPT_IN_GROUPS].reverse().map((group) => tool(`${group}_tool`, group));
-    expect(optInInstructions(tools)).toBe(`Opt-in tool groups on: ${OPT_IN_GROUPS.join(', ')}`);
-  });
-
-  it('lists a group only when the tool list holds one of its tools', () => {
-    const tools = [tool('sqlite_read', 'sqlite'), tool('render_mermaid', 'mermaid')];
-    expect(optInInstructions(tools)).toBe('Opt-in tool groups on: sqlite, mermaid');
-  });
-
-  it('leaves out a group with no registered tool', () => {
-    const tools = OPT_IN_GROUPS.filter((group) => group !== 'ssh').map((group) => tool(`${group}_tool`, group));
-    expect(optInInstructions(tools)).toBe(
-      `Opt-in tool groups on: ${OPT_IN_GROUPS.filter((group) => group !== 'ssh').join(', ')}`,
-    );
-  });
-
-  it('leaves out a group disabled in OMC_DISABLE_TOOLS, through the standalone filter', () => {
-    const tools = [tool('sqlite_read', 'sqlite'), tool('render_mermaid', 'mermaid')];
-    expect(optInInstructions(getEnabledTools('mermaid', tools))).toBe('Opt-in tool groups on: sqlite');
   });
 
   it('names in the index exactly the opt-in groups with a registered tool, for every OMC_DISABLE_TOOLS setting', () => {
