@@ -317,10 +317,12 @@ describe.skipIf(process.platform === 'win32')('account notices', () => {
       expect(JSON.parse(readFileSync(join(p.accounts, 'failures.jsonl'), 'utf8')).error).toBe('rate_limit');
     });
 
-    it('benches the account that hit the limit before the pick, so the notice never names it', () => {
+    it('names the spare account as next in the notice, and benches the account that hit the limit', () => {
       const p = pool(fixture());
       ACCOUNTS.select(p.loaded, p.env, { session: 's1' });
       p.run(rateLimit('s1'), p.hookEnv);
+      const notice = JSON.parse(readFileSync(join(p.accounts, 'notices', 's1.json'), 'utf8'));
+      expect(notice).toMatchObject({ account: 'main', next: 'spare' });
       const main = ACCOUNTS.status(p.loaded, p.env, { now: Date.now() }).accounts.find((item) => item.id === 'main');
       expect(main.benched.length).toBeGreaterThan(0);
     });
