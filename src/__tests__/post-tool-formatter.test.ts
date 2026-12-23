@@ -1,5 +1,5 @@
 import { execFileSync, spawnSync } from 'node:child_process';
-import { chmodSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { delimiter, dirname, join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -563,38 +563,137 @@ describe('post-tool-formatter (PostToolUse via post-tool-rules-injector.mjs, opt
     expect(entries[0].timeout).toBe(3);
   });
 
-  // Windows: a package bin is a shell shim and a .CMD or .BAT file needs a shell, so neither is run.
-  it('does not run a package formatter on Windows, and runs it elsewhere', async () => {
+  // Windows: npm's .cmd shim names the bin script, so the package formatter runs that script through node. Windows is emulated on Linux.
+  it('runs a package formatter on Windows through node, when its .cmd shim names the bin script', async () => {
     write(join(proj, 'package.json'), JSON.stringify({ devDependencies: { prettier: '3.0.0' } }));
-    writeExecutable(join(proj, 'node_modules', '.bin', 'prettier'), `#!${process.execPath}\nrequire('node:fs').writeFileSync(process.argv.at(-1), 'formatted\\n');\n`);
+    write(join(proj, 'node_modules', 'prettier', 'package.json'), JSON.stringify({ name: 'prettier', bin: { prettier: './bin/prettier.cjs' } }));
+    write(join(proj, 'node_modules', 'prettier', 'bin', 'prettier.cjs'), "require('node:fs').writeFileSync(process.argv.at(-1), 'formatted\\n');\n");
+    write(join(proj, 'node_modules', '.bin', 'prettier.cmd'), '@ECHO off\r\n"%~dp0\\..\\prettier\\bin\\prettier.cjs" %*\r\n');
     write(join(proj, 'a.ts'), 'const  x=1');
 
-    expect(await formatter.formatAfterEdit({ filePath: 'a.ts', cwd: proj, config: true })).toMatchObject({ changed: true, formatter: 'prettier' });
-    write(join(proj, 'a.ts'), 'const  x=1');
     expect(await onPlatform('win32', () => formatter.formatAfterEdit({ filePath: 'a.ts', cwd: proj, config: true }))).toEqual({
-      changed: false,
-      formatter: null,
+      changed: true,
+      formatter: 'prettier',
       errors: [],
     });
-    expect(readFileSync(join(proj, 'a.ts'), 'utf8')).toBe('const  x=1');
+    expect(readFileSync(join(proj, 'a.ts'), 'utf8')).toBe('formatted\n');
   });
 
-  it('does not pick a .CMD shim from PATH on Windows', async () => {
+  // Windows: a .CMD tool from PATH starts through cmd.exe with its path quoted. A fake command processor records the arguments it gets.
+  it('starts a .CMD tool from PATH on Windows through cmd.exe, with its file path quoted', async () => {
+    const recorded = join(base, 'comspec-args.json');
+    const comspec = join(base, 'fake-cmd');
+    writeExecutable(comspec, `#!${process.execPath}\nrequire('node:fs').writeFileSync(${JSON.stringify(recorded)}, JSON.stringify(process.argv.slice(2)));\n`);
     write(join(proj, 'a.go'), 'package  main\n');
     writeFileSync(join(binDir, 'gofmt.CMD'), '@echo off\r\n');
     const savedPath = process.env.PATH;
+    const savedComSpec = process.env.ComSpec;
     process.env.PATH = binDir;
+    process.env.ComSpec = comspec;
     try {
-      // A shim that is not started is not an error: the formatter is simply not found.
+      expect(await onPlatform('win32', () => formatter.formatAfterEdit({ filePath: 'a.go', cwd: proj, config: true }))).toEqual({
+        changed: false,
+        formatter: 'gofmt',
+        errors: [],
+      });
+      const file = realpathSync(join(proj, 'a.go'));
+      expect(JSON.parse(readFileSync(recorded, 'utf8'))).toEqual(['/d', '/s', '/c', `""${join(binDir, 'gofmt.CMD')}" "-w" "${file}""`]);
+    } finally {
+      process.env.PATH = savedPath;
+      process.env.ComSpec = savedComSpec;
+    }
+  });
+
+  // Windows: a Composer bin is written as pint.bat, and ./vendor/bin/pint names it without the suffix.
+  it('starts a Composer pint.BAT on Windows, found from the relative command without its suffix', async () => {
+    const recorded = join(base, 'comspec-args.json');
+    const comspec = join(base, 'fake-cmd');
+    writeExecutable(comspec, `#!${process.execPath}\nrequire('node:fs').writeFileSync(${JSON.stringify(recorded)}, JSON.stringify(process.argv.slice(2)));\n`);
+    write(join(proj, 'composer.json'), JSON.stringify({ require: { 'laravel/pint': '^1.0' } }));
+    write(join(proj, 'vendor', 'bin', 'pint.BAT'), '@echo off\r\n');
+    write(join(proj, 'a.php'), '<?php  echo 1;\n');
+    const savedComSpec = process.env.ComSpec;
+    process.env.ComSpec = comspec;
+    try {
+      expect(await onPlatform('win32', () => formatter.formatAfterEdit({ filePath: 'a.php', cwd: proj, config: true }))).toMatchObject({
+        formatter: 'pint',
+        errors: [],
+      });
+      const file = realpathSync(join(proj, 'a.php'));
+      expect(JSON.parse(readFileSync(recorded, 'utf8'))[3]).toBe(`""${join(realpathSync(proj), 'vendor', 'bin', 'pint.BAT')}" "${file}""`);
+    } finally {
+      process.env.ComSpec = savedComSpec;
+    }
+  });
+
+  // Windows: a file path with a percent sign cannot pass cmd.exe, so the tool is refused before cmd.exe starts.
+  it('refuses a file path with a percent sign on Windows, and starts no command', async () => {
+    const recorded = join(base, 'comspec-args.json');
+    const comspec = join(base, 'fake-cmd');
+    writeExecutable(comspec, `#!${process.execPath}\nrequire('node:fs').writeFileSync(${JSON.stringify(recorded)}, '');\n`);
+    write(join(proj, '100%', 'a.go'), 'package  main\n');
+    writeFileSync(join(binDir, 'gofmt.CMD'), '@echo off\r\n');
+    const savedPath = process.env.PATH;
+    const savedComSpec = process.env.ComSpec;
+    process.env.PATH = binDir;
+    process.env.ComSpec = comspec;
+    try {
+      const file = realpathSync(join(proj, '100%', 'a.go'));
+      expect(await onPlatform('win32', () => formatter.formatAfterEdit({ filePath: '100%/a.go', cwd: proj, config: true }))).toEqual({
+        changed: false,
+        formatter: null,
+        errors: [`gofmt: cannot pass ${JSON.stringify(file)} through cmd.exe`],
+      });
+      expect(existsSync(recorded)).toBe(false);
+    } finally {
+      process.env.PATH = savedPath;
+      process.env.ComSpec = savedComSpec;
+    }
+  });
+
+  // Windows: a .CMD tool that exits non-zero reports its exit status and its error text.
+  it('reports a .CMD tool on Windows that exits non-zero, with its error text', async () => {
+    const comspec = join(base, 'fake-cmd');
+    writeExecutable(comspec, `#!${process.execPath}\nprocess.stderr.write('boom\\n');\nprocess.exit(1);\n`);
+    write(join(proj, 'a.go'), 'package  main\n');
+    writeFileSync(join(binDir, 'gofmt.CMD'), '@echo off\r\n');
+    const savedPath = process.env.PATH;
+    const savedComSpec = process.env.ComSpec;
+    process.env.PATH = binDir;
+    process.env.ComSpec = comspec;
+    try {
       expect(await onPlatform('win32', () => formatter.formatAfterEdit({ filePath: 'a.go', cwd: proj, config: true }))).toEqual({
         changed: false,
         formatter: null,
-        errors: [],
+        errors: ['gofmt: exit 1: boom'],
       });
     } finally {
       process.env.PATH = savedPath;
+      process.env.ComSpec = savedComSpec;
     }
   });
+
+  // Windows: a .CMD tool that runs past the budget is killed at the budget, and the run reports it.
+  it('ends a .CMD tool on Windows that runs past the budget, and reports the kill', async () => {
+    const comspec = join(base, 'fake-cmd');
+    writeExecutable(comspec, `#!${process.execPath}\nsetTimeout(() => {}, 1500);\n`);
+    write(join(proj, 'a.go'), 'package  main\n');
+    writeFileSync(join(binDir, 'gofmt.CMD'), '@echo off\r\n');
+    const savedPath = process.env.PATH;
+    const savedComSpec = process.env.ComSpec;
+    process.env.PATH = binDir;
+    process.env.ComSpec = comspec;
+    try {
+      expect(await onPlatform('win32', () => formatter.formatAfterEdit({ filePath: 'a.go', cwd: proj, config: true, budgetMs: 300 }))).toEqual({
+        changed: false,
+        formatter: null,
+        errors: ['gofmt: SIGKILL'],
+      });
+    } finally {
+      process.env.PATH = savedPath;
+      process.env.ComSpec = savedComSpec;
+    }
+  }, 30_000);
 
   it('stays off when the config sets formatter to false, even with OMC_FORMATTER=1', () => {
     writeConfig(false);

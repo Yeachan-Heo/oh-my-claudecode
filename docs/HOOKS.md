@@ -324,7 +324,7 @@ Opt-in with `OMC_FORMATTER=1` (off by default). After a Write, Edit or MultiEdit
 
 Trust: the built-in mix, rubocop, standardrb and prettier entries run the project's own configuration code on each edit (for example a `.formatter.exs` with `require:`, or a `.rubocop.yml` that loads plugins). A cloned repository's config files therefore run code when the switch is on. Turn the switch off, or disable the entry, to stop that.
 
-Windows: the package formatters (prettier, oxfmt, biome) are not run, because their bin is a shell shim that the hook cannot start. The other built-in entries run as on other systems when their executable is on `PATH`.
+Windows: a formatter or tool that is a `.cmd` or `.bat` file runs too, the package formatters (prettier, oxfmt, biome) from `node_modules/.bin` and the tools found on `PATH` by their `PATHEXT` suffixes. The starter `scripts/lib/windows-shim.mjs` picks the way: a shim that names a JavaScript file from a package's bin field runs through node, and any other `.cmd` or `.bat` runs through `cmd.exe` with each argument quoted. A file path that holds a percent sign, a bang or a double quote is refused before `cmd.exe` starts, since `cmd.exe` expands a percent sign inside quotes, and a bang too when delayed expansion is on, and a Windows file name cannot hold a double quote; the formatter reports that as an error and runs nothing else.
 
 The PostToolUse rules handler runs the formatter in-process under its 3 s timeout, the same for every user (see the PostToolUse table above). With the switch off no formatter process starts.
 
