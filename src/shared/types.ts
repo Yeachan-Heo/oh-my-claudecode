@@ -191,6 +191,10 @@ export interface PluginConfig {
   // /team role routing configuration (scoped to /team only; distinct from delegationRouting)
   team?: TeamConfigBlock;
 
+  // Named model profiles; activeModelProfile picks one (OMC_MODEL_PROFILE overrides it)
+  modelProfiles?: Record<string, ModelProfileConfig>;
+  activeModelProfile?: string;
+
   // /autopilot pipeline and team execution configuration
   autopilot?: AutopilotConfigBlock;
 
@@ -585,6 +589,18 @@ export interface TeamConfigBlock {
   roleRouting?: Partial<Record<CanonicalTeamRole, TeamRoleAssignmentSpec>> & {
     orchestrator?: OrchestratorSpec;
   };
+}
+
+/**
+ * Named model profile (`modelProfiles.<name>`). Its agent, tier and team
+ * routing values are layered over the base config when the profile is active.
+ */
+export interface ModelProfileConfig {
+  /** Main-loop model. Read only by `omc launch --model-profile`. */
+  main?: string;
+  routing?: { tierModels?: NonNullable<PluginConfig['routing']>['tierModels'] };
+  agents?: PluginConfig['agents'];
+  team?: { roleRouting?: TeamConfigBlock['roleRouting'] };
 }
 
 /** CLI home of a role's worker: the variable and the directory of the account that the role uses. */
