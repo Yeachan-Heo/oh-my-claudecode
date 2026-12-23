@@ -130,10 +130,16 @@ export function dispatch({ provider, prompt, cwd, env, timeoutMs = DISPATCH_TIME
 
 // Source code files, by extension. Every other file (configuration, an unknown name, no extension) takes the configuration rules.
 const CODE_EXTENSIONS = new Set(['ts', 'tsx', 'js', 'jsx', 'mjs', 'cjs', 'mts', 'cts', 'py', 'go', 'rs', 'java', 'kt', 'rb', 'php', 'c', 'h', 'cc', 'cpp', 'hpp', 'cs', 'swift', 'scala']);
-// A quoted text in double quotes, apostrophes or backticks.
-const QUOTED_TEXT = /(["'`])([^"'`\r\n]*)\1/g;
-// A URL with a user part before its `@`, where a password may stand.
-const URL_CREDENTIAL = /:\/\/\S*@/;
+// A quoted text in double quotes, apostrophes or backticks. Each kind is read on its own, so another kind may stand inside it.
+const QUOTED_TEXTS = [/"([^"\r\n]*)"/g, /'([^'\r\n]*)'/g, /`([^`\r\n]*)`/g];
+// A URL credential: a `://` followed by an `@` in the same run of non-space characters (`scheme://user:password@host`). The line is
+// read run by run, so the cost stays linear in its length.
+function hasUrlCredential(text) {
+  return text.split(/\s/).some((run) => {
+    const at = run.indexOf('://');
+    return at >= 0 && run.indexOf('@', at) >= 0;
+  });
+}
 
 // True when a path from a diff header names a source code file.
 function isCodePath(path) {
@@ -144,7 +150,7 @@ function isCodePath(path) {
 
 // True when a quoted text of the line has 8 or more characters that are not white space, with a letter and a digit.
 function hasQuotedSecretShape(text) {
-  return [...text.matchAll(QUOTED_TEXT)].some(([, , content]) => {
+  return QUOTED_TEXTS.flatMap((pattern) => [...text.matchAll(pattern)]).some(([, content]) => {
     const chars = content.replace(/\s/g, '');
     return chars.length >= 8 && /[A-Za-z]/.test(chars) && /[0-9]/.test(chars);
   });
@@ -154,16 +160,17 @@ function hasQuotedSecretShape(text) {
 // so ordinary code is not touched; any other line takes the high-confidence rules.
 function maskCodeLine(text) {
   if (hasQuotedSecretShape(text)) return maskSecrets(text);
-  if (!/[0-9]/.test(text) && !URL_CREDENTIAL.test(text)) return text;
+  if (!/[0-9]/.test(text) && !hasUrlCredential(text)) return text;
   return maskHighConfidenceSecrets(text);
 }
 
-// One diff line, read without its marker. The final CR is taken off before the rules and put back after them. A hunk header keeps
-// its `@@ ... @@` range; the text after it is read as a line of the file. A configuration line takes the full rules, with no gate.
-function maskDiffLine(line, code) {
+// One diff line, read without its marker. The final CR is taken off before the rules and put back after them. A line with no marker
+// may be a hunk header: its `@@ ... @@` range is kept and the text after it is read as a line of the file. A line with a marker is a
+// line of the file whole, so a `@@` in it is content. A configuration line takes the full rules, with no gate.
+function maskDiffLine(line, code, unmarked) {
   const cr = line.endsWith('\r') ? '\r' : '';
   const body = line.slice(0, line.length - cr.length);
-  const range = /^@@ [^@]*@@ ?/.exec(body)?.[0] ?? '';
+  const range = unmarked ? (/^@@ [^@]*@@ ?/.exec(body)?.[0] ?? '') : '';
   const text = body.slice(range.length);
   return range + (code ? maskCodeLine(text) : maskSecrets(text)) + cr;
 }
@@ -178,6 +185,24 @@ export function diffSources(diff) {
   });
 }
 
+// The names of the old and the new file of a chunk that starts with a `diff --git` line, as git writes them. A rename or copy names
+// both in its `rename from`/`rename to` (or `copy from`/`copy to`) lines. Any other chunk names one file, written twice in its header:
+// `a/<name> b/<name>`, or `"a/<name>" "b/<name>"` when git quotes the name. A quoted name is read as written: git escapes only quotes and
+// backslashes by name, and no other escape changes a file extension. Null when the header is neither form (for example a prefix other
+// than `a/` and `b/`), so the file takes the configuration rules.
+function headerNames(lines) {
+  const field = (prefix) => lines.find((line) => line.startsWith(prefix))?.slice(prefix.length).replace(/\r$/, '');
+  const from = field('rename from ') ?? field('copy from ');
+  const to = field('rename to ') ?? field('copy to ');
+  if (from !== undefined && to !== undefined) return [unquotedName(from), unquotedName(to)];
+  const header = /^diff --git (?:"a\/((?:[^"\\]|\\.)*)" "b\/\1"|a\/(.*) b\/\2)\r?$/.exec(lines[0]);
+  if (!header) return null;
+  const name = header[1] ?? header[2];
+  return [name, name];
+}
+
+const unquotedName = (name) => (name.length >= 2 && name.startsWith('"') && name.endsWith('"') ? name.slice(1, -1) : name);
+
 // Masks the secrets of a diff. A hunk takes its file from the `diff --git` line that starts it, and that file decides the rules of each
 // line (see maskDiffLine). Each line is read without its diff marker (`+`, `-` or a space). A private key block runs at most to the end
 // of its hunk: a `diff --git` or `@@` line starts the next one.
@@ -189,13 +214,17 @@ export function maskDiff(diff) {
       // A key block that runs to the end of the hunk takes the hunk's last newline with it, so the newline is put back.
       const end = hunk.endsWith('\n') ? '\n' : '';
       const lines = maskPrivateKeys(end ? hunk.slice(0, -1) : hunk).split('\n');
-      const header = /^diff --git a\/.* b\/(.*?)\r?$/.exec(lines[0]);
-      if (header) code = isCodePath(header[1]);
+      // A chunk that starts with a `diff --git` line sets the rules of its file. A file whose names are not both source code, or whose
+      // header is not read, takes the configuration rules; a `@@` chunk keeps the rules of the file it belongs to.
+      if (lines[0].startsWith('diff --git ')) {
+        const names = headerNames(lines);
+        code = names !== null && names.every(isCodePath);
+      }
       return (
         lines
           .map((line) => {
             const marker = /^[+\- ]/.test(line) ? line[0] : '';
-            return marker + maskDiffLine(line.slice(marker.length), code);
+            return marker + maskDiffLine(line.slice(marker.length), code, marker === '');
           })
           .join('\n') + end
       );
@@ -207,7 +236,8 @@ export function maskDiff(diff) {
 // Secrets are masked before the cut. A diff longer than DIFF_SHOW_BYTES is cut and the cut is marked; a diff longer than
 // DIFF_READ_BYTES is not shown.
 function readDiff(cwd, base) {
-  const result = spawnSync('git', ['diff', '--no-ext-diff', '--no-textconv', base, '--'], {
+  // The prefixes are fixed, so a diff.mnemonicPrefix or diff.noprefix setting of the repository cannot change the headers maskDiff reads.
+  const result = spawnSync('git', ['diff', '--no-ext-diff', '--no-textconv', '--no-color', '--src-prefix=a/', '--dst-prefix=b/', base, '--'], {
     cwd,
     encoding: 'utf8',
     maxBuffer: DIFF_READ_BYTES,
