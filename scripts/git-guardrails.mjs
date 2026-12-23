@@ -20,7 +20,7 @@
  *   git clean -f / --force        - destroys untracked files
  *   git branch -D                 - force-deletes a branch
  *   git checkout/restore .        - discards working-tree changes
- *   git commit --no-verify, -n    - bypasses the pre-commit and commit-msg hooks
+ *   git commit --no-verify, -n    - bypasses the pre-commit and commit-msg hooks (git merge, pull and rebase --no-verify, git am -n or --no-verify: the same bypass)
  *                                   (OMC_GIT_GUARDRAILS=1 only)
  *   omc checkpoint rollback --force - restores the tree and removes files made after the checkpoint
  *   omc graph approvals decide --rollback ID --force - the same rollback, after a denial
@@ -74,6 +74,9 @@ const LABELS = {
   restore: 'git restore . (working-tree discard)',
   commit: 'git commit --no-verify',
   merge: 'git merge --no-verify',
+  pull: 'git pull --no-verify',
+  rebase: 'git rebase --no-verify',
+  am: 'git am --no-verify',
   hookConfig: 'git hook bypass by config (core.hooksPath)',
   omcRollback: 'omc checkpoint rollback --force',
   omcUndo: 'omc undo',
@@ -142,12 +145,9 @@ const GUARDED_MODES = ['ralph', 'autopilot', 'team', 'ultragoal'];
 // What a refused hook bypass runs instead: the same command without the bypass.
 function hookAdvice(label) {
   if (label === LABELS.hookConfig) {
-    return 'Run the command without a core.hooksPath setting (-c, --config-env or GIT_CONFIG_*): the guard blocks skipping the hooks, not the command.';
+    return 'Run the command without a core.hooksPath setting (-c, --config-env or GIT_CONFIG_*), or with its name written out literally when a variable builds it: the guard blocks skipping the hooks, not the command.';
   }
-  if (label === LABELS.merge || label === MERGE_UNDECODED_LABEL) {
-    return 'Run the merge without --no-verify: the guard blocks skipping the hooks, not the merge.';
-  }
-  return 'Run the commit without --no-verify or -n: the guard blocks skipping the hooks, not the commit.';
+  return BYPASS_COMMANDS.find((spec) => spec.label === label || spec.undecodedLabel === label).advice;
 }
 
 function guardMessage(label, activeMode) {
@@ -768,13 +768,21 @@ function ownAssigned(words, assigned) {
   return assigned.has(CONFIG_WRITTEN) || !setsSource(words) ? assigned : new Map(assigned).set(CONFIG_WRITTEN, ['']);
 }
 
-// The variables a command text assigns: each NAME=value word of its commands (a prefix assignment, an env word, or an export). A name given more than once
+// The words of a simple command that assign a variable: the NAME=value words before its command word (a prefix, or the words env reads), every NAME=value
+// word of export, declare, typeset, local or readonly, and every word of a command with no command word. A NAME=value word after the command word is its
+// argument: grep -rn GIT_CONFIG_KEY_0=core.hooksPath docs assigns nothing.
+function assigningWords(words) {
+  if (SHELL_ASSIGNING.has(words[0])) return words.filter(isAssignment);
+  const command = commandStart(words);
+  return (command === null ? words : words.slice(0, command.index)).filter(isAssignment);
+}
+
+// The variables a command text assigns: each assigning word of its commands (see assigningWords). A name given more than once
 // keeps every value, since the value in effect is not known. The values the text inherits (of the text a shell runs) come first.
 function assignedValues(commands, inherited = new Map()) {
   const assigned = new Map(inherited);
   for (const words of commands) {
-    for (const word of words) {
-      if (!isAssignment(word)) continue;
+    for (const word of assigningWords(words)) {
       const eq = word.indexOf('=');
       const name = word.slice(0, eq);
       const value = word.slice(eq + 1);
@@ -1211,94 +1219,94 @@ function cleanDryRun(options) {
 // The subcommands whose flags and pathspecs decide the verdict: an undecoded argument of one of them may be such a flag or pathspec.
 const DESTRUCTIVE_SUBCOMMANDS = new Set(['reset', 'clean', 'branch', 'checkout', 'restore']);
 
-// The value options of git commit: the word after one is its value, whatever it looks like (-m "--no-verify" is a message). A letter in a short
-// cluster takes the rest of the word, or the next word when the cluster ends there (-am "msg"). -u and -S take an attached value only, so they end the cluster.
+// The value options of git commit, merge, pull, rebase and am: the word after one is its value, whatever it looks like (-m "--no-verify" is a message).
+// A value letter in a short cluster takes the rest of the word, or the next word when the cluster ends there (-am "msg"). An attached letter (-u, -S)
+// takes an attached value only, so it ends the cluster.
 const COMMIT_VALUE_OPTIONS = new Set([
   '--message', '--file', '--author', '--date', '--template', '--cleanup', '--reuse-message', '--reedit-message', '--squash', '--fixup', '--trailer',
   '--pathspec-from-file',
 ]);
-const COMMIT_VALUE_LETTERS = 'mFCct';
-// A git commit whose option words do not decode: one of them may be the hook-bypass flag (commitLabel).
-const COMMIT_UNDECODED_LABEL = 'git commit with an ambiguous ANSI-C word to inspect';
-// The hook bypasses (git commit and git merge without their hooks, a core.hooksPath setting) are checked only when OMC_GIT_GUARDRAILS=1 is set, and that
-// is the only switch that blocks them: without it no hook label is computed, so the search for the first destructive label goes on to the later commands
-// of the line (an unattended mode blocks those). Read once: the hook runs as one process per call.
+const MERGE_VALUE_OPTIONS = new Set(['--message', '--strategy', '--strategy-option', '--into-name', '--cleanup']);
+const PULL_VALUE_OPTIONS = new Set([
+  '--strategy', '--strategy-option', '--cleanup', '--depth', '--deepen', '--shallow-since', '--shallow-exclude', '--refmap', '--jobs', '--upload-pack',
+  '--server-option', '--negotiation-tip',
+]);
+const REBASE_VALUE_OPTIONS = new Set(['--onto', '--exec', '--strategy', '--strategy-option']);
+const AM_VALUE_OPTIONS = new Set(['--directory', '--exclude', '--include', '--whitespace', '--patch-format']);
+// The hook bypasses (git commit, merge, pull, rebase and am without their hooks, a core.hooksPath setting) are checked only when OMC_GIT_GUARDRAILS=1 is set,
+// and that is the only switch that blocks them: without it no hook label is computed, so the search for the first destructive label goes on to the later
+// commands of the line (an unattended mode blocks those). Read once: the hook runs as one process per call.
 const HOOK_CHECKS = process.env.OMC_GIT_GUARDRAILS === '1';
-// The labels of a merge with its undecoded word (mergeLabel).
-const MERGE_UNDECODED_LABEL = 'git merge with an ambiguous ANSI-C word to inspect';
+// The hook-bypass flag of a git command that has one, read from its options before --. flag is the short letter that bypasses the hooks: -n in commit and
+// am; merge, pull and rebase read -n as --no-stat, so they have none. values are the value options, valueLetters the short letters that take a value, and
+// attached the letters that take an attached value only. label is what the guard reports; undecodedLabel is the label of a word that does not decode.
+function bypassSpec(command, flags, { flag = null, values, valueLetters, attached }) {
+  return {
+    command,
+    flag,
+    label: LABELS[command],
+    undecodedLabel: `git ${command} with an ambiguous ANSI-C word to inspect`,
+    advice: `Run the ${command} without ${flags}: the guard blocks skipping the hooks, not the ${command}.`,
+    values: new Set(values),
+    valueLetters,
+    attached,
+  };
+}
+const BYPASS_COMMANDS = [
+  bypassSpec('commit', '--no-verify or -n', { flag: 'n', values: COMMIT_VALUE_OPTIONS, valueLetters: 'mFCct', attached: 'uS' }),
+  bypassSpec('merge', '--no-verify', { values: MERGE_VALUE_OPTIONS, valueLetters: 'FmsX', attached: 'S' }),
+  bypassSpec('pull', '--no-verify', { values: PULL_VALUE_OPTIONS, valueLetters: 'sXj', attached: 'S' }),
+  bypassSpec('rebase', '--no-verify', { values: REBASE_VALUE_OPTIONS, valueLetters: 'sxXC', attached: 'S' }),
+  bypassSpec('am', '-n or --no-verify', { flag: 'n', values: AM_VALUE_OPTIONS, valueLetters: 'pC', attached: 'S' }),
+];
+const BYPASS_BY_COMMAND = new Map(BYPASS_COMMANDS.map((spec) => [spec.command, spec]));
 // The labels of a hook bypass. It discards no work, so it is never snapshotted.
-const HOOK_LABELS = new Set([LABELS.commit, COMMIT_UNDECODED_LABEL, LABELS.merge, MERGE_UNDECODED_LABEL, LABELS.hookConfig]);
+const HOOK_LABELS = new Set([...BYPASS_COMMANDS.flatMap((spec) => [spec.label, spec.undecodedLabel]), LABELS.hookConfig]);
 
-// A word of git commit that holds an ANSI-C part which does not decode. The letters before that part are read: -m, -am and --message= take the rest of
-// the word as the message, so the word is not the flag (null). A flag letter read before the part is the flag. Otherwise the word cannot be read.
-function undecodedCommitArg(arg) {
+// A word of a hook-bypass command that holds an ANSI-C part which does not decode. The letters before that part are read: a flag letter read before it is
+// the flag. A value option takes the rest of the word as its value (--message=$'...'), and so does a value letter or an attached letter (-m$'...', -u$'...'),
+// so the word is not the flag (null). Otherwise the word cannot be read.
+function undecodedBypassArg(arg, spec) {
   const prefix = arg.slice(0, arg.indexOf(UNDECODED));
-  if (prefix === '--message=') return null;
-  if (!/^-[^-]+$/.test(prefix)) return COMMIT_UNDECODED_LABEL;
+  const equals = prefix.indexOf('=');
+  if (prefix.startsWith('--') && equals !== -1 && spec.values.has(prefix.slice(0, equals))) return null;
+  if (!/^-[^-]+$/.test(prefix)) return spec.undecodedLabel;
   for (let i = 1; i < prefix.length; i += 1) {
     const letter = prefix[i];
-    if (letter === 'n') return LABELS.commit;
-    // A value letter, -u and -S take the rest of the word as their value: the undecoded part is that value.
-    if (COMMIT_VALUE_LETTERS.includes(letter) || letter === 'u' || letter === 'S') return null;
+    if (letter === spec.flag) return spec.label;
+    if (spec.valueLetters.includes(letter) || spec.attached.includes(letter)) return null;
   }
-  return COMMIT_UNDECODED_LABEL;
+  return spec.undecodedLabel;
 }
 
-// The hook-bypass flag of git commit among its options (before --): --no-verify, any unambiguous prefix of it from --no-v, or -n, also in a short cluster
-// before a value letter (-an, -nm). -mn is -m with the value n, not the flag. Under xargs the input can add the flag, so any commit is refused.
-function commitLabel(args, xargs) {
+// The hook-bypass flag of a command among its options (before --): --no-verify, any unambiguous prefix of it from --no-v, or the flag letter, also in a
+// short cluster before a value letter (-an, -nm). -mn is -m with the value n, not the flag. A value option takes the next word, so -m "--no-verify" is a
+// message. Under xargs the input can add the flag, so any such command is refused.
+function bypassLabel(args, xargs, spec) {
   if (!HOOK_CHECKS) return null;
-  if (xargs) return LABELS.commit;
+  if (xargs) return spec.label;
   for (let index = 0; index < args.length && args[index] !== '--'; index += 1) {
     const arg = args[index];
     // A word that may be an option (it starts with a dash, or with a word whose escapes do not decode) is not known when it does not decode.
     if (arg.includes(UNDECODED) && (arg.startsWith('-') || arg.startsWith(UNDECODED))) {
-      const label = undecodedCommitArg(arg);
+      const label = undecodedBypassArg(arg, spec);
       if (label) return label;
       continue;
     }
-    if (arg.length >= 6 && '--no-verify'.startsWith(arg)) return LABELS.commit;
-    if (COMMIT_VALUE_OPTIONS.has(arg)) {
-      index += 1;
-      continue;
-    }
-    if (!/^-[^-]+$/.test(arg)) continue;
-    for (let i = 0; i < arg.length - 1; i += 1) {
-      const letter = arg[i + 1];
-      if (letter === 'n') return LABELS.commit;
-      if (COMMIT_VALUE_LETTERS.includes(letter)) {
-        if (i + 1 === arg.length - 1) index += 1;
-        break;
-      }
-      if (letter === 'u' || letter === 'S') break;
-    }
-  }
-  return null;
-}
-
-// The hook-bypass flag of git merge among its options (before --): --no-verify or any unambiguous prefix of it from --no-v. Merge's -n is --no-stat,
-// not the flag. A value option takes the next word, so -m "--no-verify" is a message. Under xargs the input can add the flag, so any merge is refused.
-const MERGE_VALUE_OPTIONS = new Set(['--message', '--strategy', '--strategy-option', '--into-name', '--cleanup']);
-const MERGE_VALUE_LETTERS = 'FmsX';
-function mergeLabel(args, xargs) {
-  if (!HOOK_CHECKS) return null;
-  if (xargs) return LABELS.merge;
-  for (let index = 0; index < args.length && args[index] !== '--'; index += 1) {
-    const arg = args[index];
-    if (arg.includes(UNDECODED) && (arg.startsWith('-') || arg.startsWith(UNDECODED))) return MERGE_UNDECODED_LABEL;
-    if (arg.length >= 6 && '--no-verify'.startsWith(arg)) return LABELS.merge;
-    if (MERGE_VALUE_OPTIONS.has(arg)) {
+    if (arg.length >= 6 && '--no-verify'.startsWith(arg)) return spec.label;
+    if (spec.values.has(arg)) {
       index += 1;
       continue;
     }
     if (!/^-[^-]+$/.test(arg)) continue;
     for (let i = 1; i < arg.length; i += 1) {
       const letter = arg[i];
-      if (MERGE_VALUE_LETTERS.includes(letter)) {
+      if (letter === spec.flag) return spec.label;
+      if (spec.valueLetters.includes(letter)) {
         if (i === arg.length - 1) index += 1;
         break;
       }
-      if (letter === 'S') break;
+      if (spec.attached.includes(letter)) break;
     }
   }
   return null;
@@ -1431,8 +1439,8 @@ function destructiveLabel(tokens, inherited = new Map(), topLevel = false) {
       : LABELS.push;
   }
 
-  if (subcommand === 'commit') return commitLabel(args, xargs);
-  if (subcommand === 'merge') return mergeLabel(args, xargs);
+  const bypass = BYPASS_BY_COMMAND.get(subcommand);
+  if (bypass) return bypassLabel(args, xargs, bypass);
 
   if (subcommand === 'reset') {
     const options = optionsBeforeSeparator(args, [], RESET_LONGS);
@@ -1520,8 +1528,10 @@ function destructiveCommandLabel(command, cwd) {
   try {
     const commands = shellCommands(command);
     const topLevel = commands.length;
-    // The variables the command assigns: the environment its git commands read their aliases from.
-    const assigned = assignedValues(commands);
+    // The variables the command assigns: the environment its git commands read their aliases from. They are read from the parsed commands: the split above
+    // reads a here-document body line as a command, and a body is data, not an assignment.
+    const parsed = tokenizeBash(command);
+    const assigned = assignedValues(parsedSubcommands(command, parsed.tokens, parsed.heredocs));
     // A cd or pushd before the destructive command moves the directory of the commands after it. Parentheses and pipes run a command in a
     // subshell, which this reading does not follow: a cd in such a text makes the directory uncertain.
     const grouped = /[()|]/.test(command);
