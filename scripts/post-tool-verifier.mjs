@@ -1523,9 +1523,10 @@ function cutText(toolName, text, data, mode, stateRoot) {
   if (!filter && !result) return null;
   const kind = result ? result.kind : 'filter';
   let out = result ? result.text : filter.text;
-  // A JSON result carries its own marker and original; the other kinds get the original stored here and the marker added.
+  // A JSON result from the generic compressor carries its own marker and original. A filtered result gets neither from it (its
+  // store is null), so the original is stored here and the marker added whatever the kind.
   // Shadow mode names the path the original would have, so its saving has the size of the `on` mode row.
-  if (kind !== 'json') {
+  if (filter || kind !== 'json') {
     const path = shadow ? originalPath(stateRoot ?? '', session, text) : storeOriginal(stateRoot, session, text).path;
     const compressedBytes = Buffer.byteLength(out, 'utf8');
     out = `${out}\n${compressedMarker({ originalBytes: before, compressedBytes, kind, path })}`;
