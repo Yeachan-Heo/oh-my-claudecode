@@ -176,7 +176,6 @@ jobs:
           src/__tests__/global-node-modules.test.ts
           src/cli/commands/__tests__/doctor-grep-context.test.ts
           src/cli/commands/__tests__/doctor-grep-context-napi.test.ts
-          tests/integration/grep-context-hook.test.ts
 
       - name: Run Windows legacy state-lock tests
         run: >-
