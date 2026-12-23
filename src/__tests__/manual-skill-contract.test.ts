@@ -30,6 +30,7 @@ export const MANUAL_SKILLS: Array<{ name: string; maxBytes: number }> = [
   { name: 'curate-skills', maxBytes: 3000 },
   { name: 'data-analysis', maxBytes: 4500 },
   { name: 'deep-dive', maxBytes: 700 },
+  { name: 'design-extract', maxBytes: 3500 },
   { name: 'doc-sync', maxBytes: 8192 },
   { name: 'docs-audit', maxBytes: 8192 },
   { name: 'eval-integrity', maxBytes: 5000 },
@@ -37,10 +38,12 @@ export const MANUAL_SKILLS: Array<{ name: string; maxBytes: number }> = [
   { name: 'find-simplifications', maxBytes: 6000 },
   { name: 'goal-draft', maxBytes: 9500 },
   { name: 'healthcheck', maxBytes: 3600 },
+  { name: 'instructions-promote', maxBytes: 3072 },
   { name: 'learner', maxBytes: 700 },
   { name: 'manager', maxBytes: 8192 },
   { name: 'mcp-setup', maxBytes: 700 },
   { name: 'merge-readiness', maxBytes: 700 },
+  { name: 'mobile-qa', maxBytes: 3072 },
   { name: 'moonshot', maxBytes: 3000 },
   { name: 'omc-reference', maxBytes: 700 },
   { name: 'omc-teams', maxBytes: 700 },
@@ -58,6 +61,7 @@ export const MANUAL_SKILLS: Array<{ name: string; maxBytes: number }> = [
   { name: 'semantic-grep-install', maxBytes: 5000 },
   { name: 'string-review', maxBytes: 4000 },
   { name: 'stuck', maxBytes: 4000 },
+  { name: 'team-report', maxBytes: 4096 },
   { name: 'tech-debt-audit', maxBytes: 6000 },
   { name: 'test-audit', maxBytes: 4096 },
   { name: 'ultraqa', maxBytes: 700 },
@@ -68,6 +72,7 @@ export const MANUAL_SKILLS: Array<{ name: string; maxBytes: number }> = [
 
 // Repo-level scripts a skill tells the user to run from the repository or plugin root, by skill name.
 const REPO_ROOT_LINKS: Partial<Record<string, string[]>> = {
+  'design-extract': ['scripts/', 'scripts/cluster-colors.mjs', 'scripts/extract-tokens.mjs'],
   figma: ['scripts/figma-skills.mjs'],
   'prompt-craft': ['scripts/tool-prompt-probe.mjs'],
   refine: ['scripts/rubric-score.mjs'],
@@ -89,6 +94,19 @@ function relativeLinks(text: string): string[] {
   }
   return [...links].sort();
 }
+
+describe('refine controller switch', () => {
+  const text = readFileSync(join(SKILLS_DIR, 'refine', 'SKILL.md'), 'utf8');
+
+  it('names the OMC_REFINE=1 switch and the manual steps it falls back to', () => {
+    expect(text).toContain('OMC_REFINE=1');
+    expect(text).toContain('Steps 0-4');
+  });
+
+  it('says that an unknown command means the switch is off, not a refusal to report', () => {
+    expect(text).toContain("unknown command 'refine'");
+  });
+});
 
 describe('manual skill contract', () => {
   it('lists manual skills sorted by name, one entry each', () => {

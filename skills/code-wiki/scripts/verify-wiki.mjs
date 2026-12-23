@@ -34,9 +34,10 @@ const DIAGRAM_TYPE = /^(flowchart|graph|sequenceDiagram|classDiagram|stateDiagra
 // Statements that declare or decorate a diagram but are not nodes.
 const NON_NODE_LINE = /^(subgraph|end|classDef|class|style|linkStyle|click|direction|participant|actor|note|title|loop|alt|else|opt|par|and|rect|activate|deactivate|autonumber)\b/;
 const BACKTICK = /`([^`\n]+)`/g;
-// A backticked repository path: the citation segments (REPO_PATH) with a directory part. An absolute path is not one.
-// `path:line` is left to citations().
-const isPathToken = (token) => token.includes('/') && !token.startsWith('/') && REPO_PATH.test(token);
+// A backticked repository path: a citation path (REPO_PATH) that is not absolute. `path:line` is left to citations().
+const isRepoPath = (token) => !token.startsWith('/') && REPO_PATH.test(token);
+// Outside Key Files a backticked path needs a directory part, so a bare file name such as `index.ts` in prose is not checked.
+const isPathToken = (token) => token.includes('/') && isRepoPath(token);
 // Extensions that make `name.ext:digits` a file citation. Without one, `127.0.0.1:8080` is a host address.
 const SOURCE_EXT = /\.(c|cc|cfg|cjs|conf|cpp|cs|css|go|h|hpp|html|ini|java|js|json|jsx|kt|lock|md|mjs|mts|php|py|rb|rs|scss|sh|sql|swift|toml|ts|tsx|txt|xml|ya?ml)$/i;
 const MODULE_LINK = /\]\((?:\.\/)?(modules\/[^)\s#]+\.md)(?:#[^)\s]*)?\)/g;
@@ -211,8 +212,9 @@ function checkModulePage(ctx, file, lines, fenced, problems) {
     }
     for (const match of text.matchAll(BACKTICK)) {
       const token = match[1];
-      if (!isPathToken(token) || resolveRepoFile(ctx.root, token) !== null) continue;
-      const keyFile = inKeyFiles && KEY_FILE_PREFIX.test(text.slice(0, match.index)) && SOURCE_EXT.test(token);
+      const keyFile = inKeyFiles && KEY_FILE_PREFIX.test(text.slice(0, match.index)) && SOURCE_EXT.test(token) && isRepoPath(token);
+      if (!keyFile && !isPathToken(token)) continue;
+      if (resolveRepoFile(ctx.root, token) !== null) continue;
       if (keyFile || isDirectory(join(ctx.root, token.split('/')[0]))) {
         problems.push({ file, line, kind: 'path_missing' });
       }
@@ -220,10 +222,12 @@ function checkModulePage(ctx, file, lines, fenced, problems) {
   });
 }
 
-function checkModuleLinks(wikiDir, file, lines, problems) {
+function checkModuleLinks(wikiDir, file, lines, fenced, problems) {
   lines.forEach((text, index) => {
+    const line = index + 1;
+    if (fenced.has(line)) return;
     for (const match of text.matchAll(MODULE_LINK)) {
-      if (!isFile(join(wikiDir, match[1]))) problems.push({ file, line: index + 1, kind: 'module_missing' });
+      if (!isFile(join(wikiDir, match[1]))) problems.push({ file, line, kind: 'module_missing' });
     }
   });
 }
@@ -258,7 +262,7 @@ function checkWiki(wikiDir, root, problems) {
     const { blocks, fenced } = scanFences(lines);
     checkMermaidFences(file, blocks, problems);
     if (file.startsWith('modules/')) checkModulePage(ctx, file, lines, fenced, problems);
-    if (file === 'README.md') checkModuleLinks(wikiDir, file, lines, problems);
+    if (file === 'README.md') checkModuleLinks(wikiDir, file, lines, fenced, problems);
   }
   checkState(wikiDir, root, problems);
 }

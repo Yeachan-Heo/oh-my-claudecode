@@ -294,6 +294,26 @@ describe.skipIf(process.platform !== 'linux')('scripts/uninstall.sh', () => {
       expect(JSON.parse(readFileSync(file, 'utf8'))).toEqual({ hooks: { SessionEnd: [{ hooks: [custom] }] } });
     });
 
+    it('removes the skill-state expansion hook, its gate helpers and its registration, keeping other UserPromptExpansion entries', () => {
+      const hooks = join(config, 'hooks');
+      mkdirSync(join(hooks, 'lib'), { recursive: true });
+      const hook = join(hooks, 'skill-state-expansion.mjs');
+      copyFileSync('templates/hooks/skill-state-expansion.mjs', hook);
+      const gates = join(hooks, 'lib', 'skill-state-gates.mjs');
+      const states = join(hooks, 'lib', 'skill-states.mjs');
+      copyFileSync('scripts/lib/skill-state-gates.mjs', gates);
+      copyFileSync('scripts/lib/skill-states.mjs', states);
+      const own = { type: 'command', command: `node "${config}/hooks/skill-state-expansion.mjs"` };
+      const custom = { type: 'command', command: 'node "/opt/custom/expansion-audit.mjs"' };
+      const file = join(config, 'settings.json');
+      writeFileSync(file, JSON.stringify({ hooks: { UserPromptExpansion: [{ hooks: [own] }, { hooks: [custom] }] } }));
+      uninstall();
+      expect(existsSync(hook)).toBe(false);
+      expect(existsSync(gates)).toBe(false);
+      expect(existsSync(states)).toBe(false);
+      expect(JSON.parse(readFileSync(file, 'utf8'))).toEqual({ hooks: { UserPromptExpansion: [{ hooks: [custom] }] } });
+    });
+
     it('keeps the cache launcher for a retained custom renderer', () => {
       const hud = join(config, 'hud');
       mkdirSync(hud);

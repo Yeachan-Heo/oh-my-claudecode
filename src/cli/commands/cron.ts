@@ -86,7 +86,7 @@ type ScriptOutcome = { kind: 'silent' } | { kind: 'output'; text: string };
 
 const refuse = (message: string): CronResult => ({ exitCode: 1, message });
 
-function defaultCronEnv(): CronEnv {
+export function defaultCronEnv(): CronEnv {
   return {
     runner: defaultIntakeRunner,
     platform: process.platform,
