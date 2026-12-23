@@ -1204,6 +1204,51 @@ describe.skipIf(process.platform === 'win32')('wire translation (OpenAI-compatib
       await c.stop();
     }
   });
+
+  it('an answer cut at the output limit without a stream leaves out a call whose arguments are not complete, in both formats', async () => {
+    const fake = await fakeProvider((rec, res) => (rec.url === '/responses'
+      ? json(res, 200, { id: 'resp_cut', status: 'incomplete', incomplete_details: { reason: 'max_output_tokens' }, output: [
+        { type: 'message', content: [{ type: 'output_text', text: 'part' }] },
+        { type: 'function_call', call_id: 'call_ok', name: 'Read', arguments: '{"path":"a"}' },
+        { type: 'function_call', call_id: 'call_cut', name: 'Read', arguments: '{"pa' },
+        { type: 'function_call', call_id: 'call_empty', name: 'Read', arguments: '' },
+      ], usage: { input_tokens: 3, output_tokens: 9 } })
+      : json(res, 200, { id: 'c_cut', choices: [{ message: { role: 'assistant', content: 'part', tool_calls: [
+        { id: 'call_ok', type: 'function', function: { name: 'Read', arguments: '{"path":"a"}' } },
+        { id: 'call_cut', type: 'function', function: { name: 'Read', arguments: '{"pa' } },
+        { id: 'call_empty', type: 'function', function: { name: 'Read', arguments: '' } },
+      ] }, finish_reason: 'length' }], usage: { prompt_tokens: 3, completion_tokens: 9 } })));
+    const c = newCase('cut');
+    const port = await startProxy(c, fake.url);
+    try {
+      for (const model of ['chat-model', 'resp-model']) {
+        const reply = await post(port, '/v1/messages', { model, max_tokens: 50, messages: [{ role: 'user', content: 'read a' }] });
+        expect(reply.status, model).toBe(200);
+        expect(reply.json().stop_reason, model).toBe('max_tokens');
+        expect(reply.json().content, model).toEqual([{ type: 'text', text: 'part' }, { type: 'tool_use', id: expect.any(String), name: 'Read', input: { path: 'a' } }]);
+      }
+    } finally {
+      await c.stop();
+    }
+  });
+
+  it('responses stream: an answer cut at max_output_tokens ends with max_tokens, also when a function call was open', async () => {
+    const fake = await fakeProvider((rec, res) => {
+      sseHead(res);
+      chunk(res, { type: 'response.output_item.added', output_index: 0, item: { type: 'function_call', call_id: 'call_m', name: 'Read', arguments: '' } });
+      chunk(res, { type: 'response.function_call_arguments.delta', output_index: 0, delta: '{"pa' });
+      chunk(res, { type: 'response.incomplete', response: { status: 'incomplete', incomplete_details: { reason: 'max_output_tokens' }, usage: { input_tokens: 2, output_tokens: 50 } } });
+      res.end();
+    });
+    const c = newCase('responses-cut');
+    const port = await startProxy(c, fake.url);
+    try {
+      const reply = await post(port, '/v1/messages', { model: 'resp-model', max_tokens: 50, stream: true, tools: [{ name: 'Read', input_schema: { type: 'object' } }], messages: [{ role: 'user', content: 'read' }] });
+      expect(sseEvents(reply.text).find((e) => e.event === 'message_delta').data.delta.stop_reason).toBe('max_tokens');
+    } finally {
+      await c.stop();
+    }
+  });
 });
 
 // Unit checks of the translation functions, without the proxy: model ids, refused blocks and tools, the stream translator.

@@ -110,6 +110,7 @@ function knownBlocks(blocks, allowed) {
   return blocks.flatMap((block) => {
     if (allowed.includes(block.type)) return [block];
     if (DROPPED_BLOCKS.includes(block.type)) return [];
+    if (block.type === 'tool_reference') return [{ type: 'text', text: `[tool reference: ${typeof block.tool_name === 'string' ? block.tool_name : 'unknown'}]` }];
     return [{ type: 'text', text: `[content block "${block.type}" has no equivalent in this wire format; its content was not sent]` }];
   });
 }
@@ -275,7 +276,8 @@ function toResponsesRequest(body, ids) {
     }
     if (parts.length > 0) input.push({ role: 'user', content: parts });
   }
-  const out = { model: body.model, input, stream: body.stream === true };
+  // The history of each turn travels in full, so nothing is kept on the provider side.
+  const out = { model: body.model, input, stream: body.stream === true, store: false };
   const instructions = systemText(body.system);
   if (instructions !== '') out.instructions = instructions;
   if (body.max_tokens !== undefined) out.max_output_tokens = body.max_tokens;
@@ -317,12 +319,27 @@ function messageEnvelope({ id, model, content, stopReason, inputTokens, outputTo
   };
 }
 
+// Arguments of a tool call as an object, or null when they are not a complete JSON object (empty text is not complete).
+function completeInput(text) {
+  if (typeof text !== 'string' || text === '') return null;
+  let value;
+  try {
+    value = JSON.parse(text);
+  } catch {
+    return null;
+  }
+  return isObject(value) ? value : null;
+}
+
 function chatToAnthropic(json, model, ids) {
   const choice = Array.isArray(json.choices) ? json.choices[0] : undefined;
   if (!isObject(choice) || !isObject(choice.message)) throw new WireError('upstream answer has no message', 502);
   const content = [];
   if (typeof choice.message.content === 'string' && choice.message.content !== '') content.push({ type: 'text', text: choice.message.content });
+  // An answer cut at the output limit may stop inside a call's arguments; such a call is left out, so the client never runs it.
+  const cut = choice.finish_reason === 'length';
   for (const call of Array.isArray(choice.message.tool_calls) ? choice.message.tool_calls : []) {
+    if (cut && completeInput(call.function?.arguments) === null) continue;
     content.push(toolUseBlock(call.id, call.function?.name, call.function?.arguments, ids));
   }
   const usage = isObject(json.usage) ? json.usage : {};
@@ -336,19 +353,23 @@ function chatToAnthropic(json, model, ids) {
   });
 }
 
+// Arguments cut at the output limit are incomplete, so the answer is max_tokens even when a call was started.
 function responsesStopReason(toolUsed, incompleteReason) {
-  if (toolUsed) return 'tool_use';
-  return incompleteReason === 'max_output_tokens' ? 'max_tokens' : 'end_turn';
+  if (incompleteReason === 'max_output_tokens') return 'max_tokens';
+  return toolUsed ? 'tool_use' : 'end_turn';
 }
 
 function responsesToAnthropic(json, model, ids) {
   const content = [];
+  const cut = json.incomplete_details?.reason === 'max_output_tokens';
   for (const item of Array.isArray(json.output) ? json.output : []) {
     if (item.type === 'message') {
       for (const part of Array.isArray(item.content) ? item.content : []) {
         if (part.type === 'output_text' && typeof part.text === 'string' && part.text !== '') content.push({ type: 'text', text: part.text });
       }
     } else if (item.type === 'function_call') {
+      // A call cut at the output limit is left out, as in chatToAnthropic.
+      if (cut && completeInput(item.arguments) === null) continue;
       content.push(toolUseBlock(item.call_id, item.name, item.arguments, ids));
     }
   }

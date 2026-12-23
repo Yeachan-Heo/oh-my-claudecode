@@ -665,4 +665,53 @@ describe.skipIf(process.platform === 'win32')('gateway request routing (router.*
     expect(existsSync(orphan)).toBe(false);
     expect(existsSync(join(c.stateDir, 'route', 'sess-live.json'))).toBe(true);
   });
+
+  function rewriteChunks(model, chunks) {
+    const { FirstEventRewriter } = createRequire(import.meta.url)('../../../scripts/provider/lib/router.cjs');
+    return new Promise((done, fail) => {
+      const rewriter = new FirstEventRewriter(model);
+      const parts = [];
+      rewriter.on('data', (part) => parts.push(part));
+      rewriter.on('end', () => done(Buffer.concat(parts).toString('utf8')));
+      rewriter.on('error', fail);
+      for (const chunk of chunks) rewriter.write(chunk);
+      rewriter.end();
+    });
+  }
+
+  it('(f) a stream cut inside a multi-byte character passes every byte on, and its first event names the virtual model id', async () => {
+    const event = 'event: message_start\ndata: {"type":"message_start","message":{"id":"m4","model":"acme-small","content":[]}}\n\n';
+    const delta = 'event: content_block_delta\ndata: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"zażółć"}}\n\n';
+    const whole = Buffer.from(event + delta, 'utf8');
+    const cut = whole.indexOf(Buffer.from('ż')) + 1;
+    const out = await rewriteChunks(VIRTUAL, [whole.subarray(0, cut), whole.subarray(cut)]);
+    expect(out).toBe(event.replace('acme-small', VIRTUAL) + delta);
+  });
+
+  it('(f) a comment and a ping before message_start are passed on, and a data line without a space still gets the virtual model id', async () => {
+    const lead = ': keep-alive\n\nevent: ping\ndata: {"type":"ping"}\n\n';
+    const start = 'event: message_start\ndata:{"type":"message_start","message":{"id":"m5","model":"acme-small","content":[]}}\n\n';
+    const out = await rewriteChunks(VIRTUAL, [Buffer.from(lead + start, 'utf8')]);
+    expect(out).toBe(`${lead}event: message_start\ndata: {"type":"message_start","message":{"id":"m5","model":"${VIRTUAL}","content":[]}}\n\n`);
+  });
+
+  it('(c) the route state is kept per session and agent: a subagent does not change the previous model of the main thread', async () => {
+    const { createRouter } = createRequire(import.meta.url)('../../../scripts/provider/lib/router.cjs');
+    const dir = makeTmp('provider-router-agent-');
+    try {
+      const seen = [];
+      const mod = { route: async (request) => { seen.push(request); return { model: request.agentId === null ? 'acme-large' : 'acme-small' }; } };
+      const r = createRouter({ stateDir: join(dir.dir, 'state'), mod, virtualModels: [VIRTUAL], timeoutMs: 1000, models: MODELS, logger: { line: () => {} } });
+      const conversation = (messages) => Buffer.from(JSON.stringify({ model: VIRTUAL, max_tokens: 16, tools: [{ name: 'Read', input_schema: { type: 'object' } }], messages }));
+      const first = [{ role: 'user', content: 'first' }];
+      const continued = [...first, { role: 'assistant', content: [{ type: 'tool_use', id: 't1', name: 'Read', input: {} }] }, { role: 'user', content: [{ type: 'tool_result', tool_use_id: 't1', content: 'ok' }] }];
+      await r.route(conversation(first), { method: 'POST', pathOnly: '/v1/messages', session: 'sess-a' });
+      await r.route(conversation([{ role: 'user', content: 'sub task' }]), { method: 'POST', pathOnly: '/v1/messages', session: 'sess-a', agentId: 'agent-x' });
+      await r.route(conversation(continued), { method: 'POST', pathOnly: '/v1/messages', session: 'sess-a' });
+      expect(seen.map((request) => request.previous)).toEqual([null, null, 'acme-large']);
+      expect(seen[2].reason).toBe('continuation');
+    } finally {
+      dir.cleanup();
+    }
+  });
 });
