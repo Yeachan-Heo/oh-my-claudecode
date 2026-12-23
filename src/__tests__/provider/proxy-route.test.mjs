@@ -178,6 +178,24 @@ describe.skipIf(process.platform === 'win32')('gateway request routing (router.*
     expect(sha256(fake.seen[0].body)).toBe(sha256(body));
   });
 
+  it('(a) a running gateway whose router settings differ from the profile is kept: start warns, a restart keeps the pid and still routes', async () => {
+    const fake = await fakeProvider();
+    const c = newCase('settings-drift', {});
+    setRoute(c, { model: 'acme-small' });
+    const port = await startGateway(c, fake.url);
+    const pid = () => readFileSync(join(c.stateDir, 'proxy.pid'), 'utf8').trim();
+    const running = pid();
+    const doc = JSON.parse(readFileSync(c.file, 'utf8'));
+    doc.profiles.acme.router.virtualModels = ['omc-other'];
+    writeFileSync(c.file, `${JSON.stringify(doc, null, 2)}\n`, { mode: 0o600 });
+    const restarted = await run(['start', '--profile', 'acme', '--upstream', fake.url, '--state-dir', c.stateDir, '--port', '0', '--client-token', 'none'], c.env);
+    expect(restarted.code, restarted.err).toBe(0);
+    expect(restarted.out).toContain('already running');
+    expect(restarted.err).toContain('runs other router settings');
+    expect(pid()).toBe(running);
+    expect((await post(port, text('hi'))).status).toBe(200);
+  });
+
   it('(a) router enabled without a module file is a configuration error', async () => {
     const c = newCase('nomodule', { module: null });
     const started = await run(['start', '--profile', 'acme', '--state-dir', c.stateDir, '--port', '0', '--client-token', 'none'], c.env);

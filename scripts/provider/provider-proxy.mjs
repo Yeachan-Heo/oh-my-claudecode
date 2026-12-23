@@ -506,7 +506,14 @@ function resolveOptions(parsed, env) {
   opts.recordHeadersFile = recordHeaders ? resolve(expandHome(recordHeaders)) : null;
   opts.moaEnabled = env.OMC_MOA === '1';
   opts.moaTargets = resolveMoaTargets(profile, env);
-  if (opts.pool && profile.accountPool.fallbackProfile) opts.fallbackProfile = checkFallbackStateDir(profile, env);
+  opts.fallbackProfile = null;
+  opts.fallbackWarning = null;
+  if (opts.pool && profile.accountPool.fallbackProfile) {
+    const fallback = fallbackProfileOf(profile, env);
+    opts.fallbackProfile = fallback.profile;
+    opts.fallbackWarning = fallback.warning;
+    if (fallback.profile) checkFallbackStateDir(profile, fallback.profile, env);
+  }
   return opts;
 }
 
@@ -1224,6 +1231,7 @@ function startServer(opts, auth, clientToken, onReady) {
     upstream: opts.upstream.target,
     translation: translationOf(opts),
     values: valuesOf(opts),
+    routerSettings: routerSettingsOf(opts),
     limit,
     active: gate.active,
     queued: gate.queued,
@@ -2252,21 +2260,29 @@ function fallbackEnvOf(env) {
   return copy;
 }
 
-// Refuses a fallback profile whose state directory is the one of the profile: both pools would then keep one accounts/state.json.
-// Returns the loaded fallback profile.
-function checkFallbackStateDir(profile, env) {
-  const fallbackEnv = fallbackEnvOf(env);
-  let fallback;
+// The fallback profile named by accountPool.fallbackProfile, read with the environment of the fallback profile (see fallbackEnvOf). A
+// fallback that fails to load for a reason inside that profile is not an error of the gateway: the gateway starts without the fallback
+// route and warns, and a running gateway is kept (see alreadyRunning).
+function fallbackProfileOf(profile, env) {
   try {
-    fallback = loadProfile(fallbackEnv, { name: profile.accountPool.fallbackProfile, file: profile.file, onWarning: () => {} }).profile;
+    const loaded = loadProfile(fallbackEnvOf(env), { name: profile.accountPool.fallbackProfile, file: profile.file, onWarning: () => {} });
+    return { profile: loaded.profile, warning: null };
   } catch (error) {
-    if (error instanceof ProfileError) throw new OptionError(error.message);
+    if (error instanceof ProfileError) {
+      return {
+        profile: null,
+        warning: `the fallback profile ${profile.accountPool.fallbackProfile} is not used: ${error.message}; the gateway starts without the fallback route; fix that profile or remove accountPool.fallbackProfile, then stop and start the gateway when it runs`,
+      };
+    }
     throw error;
   }
-  if (stateDirOf(fallback, fallbackEnv) === stateDirOf(profile, env)) {
+}
+
+// Refuses a fallback profile whose state directory is the one of the profile: both pools would then keep one accounts/state.json.
+function checkFallbackStateDir(profile, fallback, env) {
+  if (stateDirOf(fallback, fallbackEnvOf(env)) === stateDirOf(profile, env)) {
     throw new OptionError(`the fallback profile ${fallback.name} and the profile ${profile.name} share a state directory; give ${fallback.name} its own stateDir`);
   }
-  return fallback;
 }
 
 // ClawRouter identity headers for the profile a request goes to, from the client's agent and session ids, and only with
@@ -2298,6 +2314,7 @@ function serve(opts, env) {
     }
   }
   mkdirSync(opts.stateDir, { recursive: true, mode: 0o700 });
+  if (opts.fallbackWarning) process.stderr.write(`provider-proxy: ${redactText(opts.fallbackWarning)}\n`);
   if (opts.profile && opts.profile.router.enabled) {
     try {
       opts.routerModule = routerLib.loadModule(opts.profile.router.module);
@@ -2313,7 +2330,7 @@ function serve(opts, env) {
       return EXIT.MISSING;
     }
     let fallback = null;
-    if (opts.profile.accountPool.fallbackProfile) {
+    if (opts.fallbackProfile) {
       try {
         fallback = openFallback(opts, env, token);
       } catch (error) {
@@ -2485,6 +2502,15 @@ const translationOf = (opts) => {
   return JSON.stringify([tiersOf(opts.profile.models), fallback === null ? null : tiersOf(fallback.models)]);
 };
 
+// Whether the running server's translation differs from the profile. While the fallback profile is broken its tiers are unknown, so the
+// fallback part the running server has is kept and only the profile's own tiers are compared.
+const translationDiffers = (running, opts) => {
+  if (opts.fallbackWarning === null) return running !== translationOf(opts);
+  const runningFallback = running === '' ? null : JSON.parse(running)[1];
+  const wanted = runningFallback === null && !wire.usesTranslation(opts.profile.models) ? '' : JSON.stringify([tiersOf(opts.profile.models), runningFallback]);
+  return running !== wanted;
+};
+
 // The values the server applies to each request: the extra headers and body, the affinity header and the keyless mode, of the profile and of
 // its fallback profile. A running server keeps the values it started with, so `start` replaces it when this digest differs. Empty while
 // both profiles keep their defaults, so a server that predates this field matches them. Only the digest reaches the health document.
@@ -2498,6 +2524,14 @@ const valuesOf = (opts) => {
     extraHeaders: profile.extraHeaders, extraBody: profile.extraBody, sessionAffinityHeader: profile.sessionAffinityHeader, keyless: isKeyless(profile),
   });
   return createHash('sha256').update(JSON.stringify(profiles.map(shape))).digest('hex');
+};
+
+// The router settings the server applies, as its health document reports them. Empty while the router is off, so a server that predates
+// this field matches a profile without a router.
+const routerSettingsOf = (opts) => {
+  if (!opts.profile || !opts.profile.router.enabled) return '';
+  const { module, virtualModels, timeoutMs } = opts.profile.router;
+  return JSON.stringify({ module, virtualModels, timeoutMs });
 };
 
 // Start check. Without the pool one key source must yield a key. With the pool at least one account must; accounts
@@ -2519,6 +2553,7 @@ function checkKeys(opts, env) {
 }
 
 export async function commandStart(opts, env) {
+  if (opts.fallbackWarning) process.stderr.write(`provider-proxy: ${redactText(opts.fallbackWarning)}\n`);
   if (!checkKeys(opts, env)) return EXIT.MISSING;
   const dir = opts.stateDir;
   mkdirSync(dir, { recursive: true, mode: 0o700 });
@@ -2532,8 +2567,12 @@ export async function commandStart(opts, env) {
   const alreadyRunning = async (state) => {
     if (normalizeTarget(state.target) !== opts.upstream.target) return replaceServer(state, 'another target');
     const health = await proxyState.probeHealth(state.port, HEALTH_TIMEOUT_MS);
-    if (health && (health.translation ?? '') !== translationOf(opts)) return replaceServer(state, 'other model translation');
-    if (health && (health.values ?? '') !== valuesOf(opts)) return replaceServer(state, 'other request values');
+    if (health && translationDiffers(health.translation ?? '', opts)) return replaceServer(state, 'other model translation');
+    // While the fallback profile is broken its values are unknown, so the values are not compared; the warning says so.
+    if (health && opts.fallbackWarning === null && (health.values ?? '') !== valuesOf(opts)) return replaceServer(state, 'other request values');
+    if (health && (health.routerSettings ?? '') !== routerSettingsOf(opts)) {
+      process.stderr.write(`provider-proxy: pid=${state.pid} runs other router settings; it is kept, because stopping it would cut the sessions that use it. Run stop and then start to apply the profile\n`);
+    }
     const limit = health ? health.limit : '?';
     const note = health && limit !== limitOf(opts) ? '; changing the limit requires stop and start' : '';
     process.stdout.write(`already running pid=${state.pid} port=${state.port} limit=${limit}${note}\n`);
