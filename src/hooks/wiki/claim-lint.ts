@@ -1,17 +1,18 @@
 /**
  * Claim checks of wiki_lint (OMC_WIKI_CLAIMS=1), run over the active claims:
- * - claim-contradiction: two claims of one subject and kind with different statements and no reaffirms link
+ * - claim-contradiction: a contradicts annotation and the claim it annotates, both live
  * - claim-health: no evidence, evidence that drifted or is missing, or a claim past its expires_at
  * - privacy-review: a claim with a recall_* field whose evidence is private
  */
 
-import { listClaims, normalizeClaimText, type Claim } from './claims.js';
+import { listLiveClaims, type Claim } from './claims.js';
 import { evidenceState, readEvidence } from './evidence.js';
+import { readPage } from './storage.js';
 import type { WikiLintIssue } from './types.js';
 
 /** Append the claim issues of the wiki to `issues`. `now` is the lint time in milliseconds. */
 export function detectClaimIssues(root: string, issues: WikiLintIssue[], now: number): void {
-  const active = listClaims(root).filter(claim => claim.frontmatter.lifecycle === 'active');
+  const active = listLiveClaims(root);
   detectContradictions(active, issues);
   for (const claim of active) {
     detectHealth(root, claim, now, issues);
@@ -19,37 +20,26 @@ export function detectClaimIssues(root: string, issues: WikiLintIssue[], now: nu
   }
 }
 
-function reaffirmLinked(a: Claim, b: Claim): boolean {
-  return (a.frontmatter.annotates === b.frontmatter.id && a.frontmatter.relation === 'reaffirms')
-    || (b.frontmatter.annotates === a.frontmatter.id && b.frontmatter.relation === 'reaffirms');
-}
-
+/** Two claims contradict only when the writer says so: a contradicts annotation and the claim it annotates. */
 function detectContradictions(active: Claim[], issues: WikiLintIssue[]): void {
-  const groups = new Map<string, Claim[]>();
+  const byId = new Map(active.map(claim => [claim.frontmatter.id, claim]));
   for (const claim of active) {
-    const key = `${claim.frontmatter.subject}\u0000${claim.frontmatter.claim_kind}`;
-    groups.set(key, [...(groups.get(key) ?? []), claim]);
-  }
-  for (const group of groups.values()) {
-    for (let i = 0; i < group.length; i++) {
-      for (let j = i + 1; j < group.length; j++) {
-        const a = group[i];
-        const b = group[j];
-        if (normalizeClaimText(a.text) === normalizeClaimText(b.text) || reaffirmLinked(a, b)) continue;
-        issues.push({
-          page: a.frontmatter.subject,
-          severity: 'warning',
-          type: 'claim-contradiction',
-          message: `Claims ${a.frontmatter.id} and ${b.frontmatter.id} about ${a.frontmatter.subject} differ: "${a.text}" and "${b.text}"`,
-        });
-      }
-    }
+    const target = claim.frontmatter.annotates === undefined ? undefined : byId.get(claim.frontmatter.annotates);
+    if (claim.frontmatter.relation !== 'contradicts' || target === undefined) continue;
+    issues.push({
+      page: target.frontmatter.subject,
+      severity: 'warning',
+      type: 'claim-contradiction',
+      message: `Claims ${target.frontmatter.id} and ${claim.frontmatter.id} about ${target.frontmatter.subject} differ: "${target.text}" and "${claim.text}"`,
+    });
   }
 }
 
 function detectHealth(root: string, claim: Claim, now: number, issues: WikiLintIssue[]): void {
   const fm = claim.frontmatter;
   const problems: string[] = [];
+  if (!readPage(root, fm.subject)) problems.push(`subject page ${fm.subject} not found`);
+  if (fm.to !== undefined && !readPage(root, fm.to)) problems.push(`relation target page ${fm.to} not found`);
   if (fm.evidence.length === 0) problems.push('no evidence');
   for (const id of fm.evidence) {
     const descriptor = readEvidence(root, id);

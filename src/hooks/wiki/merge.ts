@@ -9,7 +9,7 @@
 import { randomUUID } from 'crypto';
 import { readGraphSchema } from './relations.js';
 import { runWikiLifecycle } from './lifecycle.js';
-import { listPages, readAllPages, resolveStoredLinks } from './storage.js';
+import { isActivePage, listPages, readAllPages, resolveStoredLinks } from './storage.js';
 import { historyEnabled } from './history.js';
 import type { WikiPage } from './types.js';
 
@@ -52,7 +52,8 @@ export function runWikiMerge(root: string, input: WikiMergeInput): string {
  * or a short alias that is a subsequence of a name), and that do not have disjoint neighbours.
  */
 function proposeMerges(root: string): WikiMergeProposal[] {
-  const pages = readAllPages(root);
+  // Only active pages: apply refuses a superseded or withdrawn page.
+  const pages = readAllPages(root).filter(isActivePage);
   const byFilename = new Map(pages.map(p => [p.filename, p]));
   const neighbours = new Map(pages.map(p => [p.filename, new Set<string>()]));
   for (const page of pages) {

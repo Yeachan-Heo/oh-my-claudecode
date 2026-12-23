@@ -1,11 +1,13 @@
+import { spawnSync } from 'node:child_process';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { appendFileSync, existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { clearWorktreeCache, getOmcRoot } from '../../../lib/worktree-paths.js';
 import { captureMemoryCandidates } from '../capture.js';
-import { appendInboxRows, inboxPathOf, readInbox } from '../inbox.js';
+import { appendInboxRows, inboxPathOf, readInbox, writeInbox } from '../inbox.js';
 import { readTranscriptLines } from '../transcript.js';
+import { setOffRecord } from '../../../../scripts/lib/off-record-gate.mjs';
 
 function userLine(content: string | Array<{ type: string; text?: string }>, extra: Record<string, unknown> = {}): string {
   return `${JSON.stringify({ type: 'user', message: { role: 'user', content }, ...extra })}\n`;
@@ -218,5 +220,124 @@ describe('memory capture from user messages (OMC_MEMORY_CAPTURE=1)', () => {
 
     expect(result.added).toBe(0);
     expect(existsSync(inboxPathOf(project))).toBe(false);
+  });
+  it('keeps nothing from an off-record session and does not bring its lines back after on-record', async () => {
+    process.env.OMC_OFF_RECORD = '1';
+    try {
+      setOffRecord({ sessionId: 'sess-1', offRecord: true });
+      writeTranscript(transcript, [userLine('zapamiętaj A')]);
+      expect((await capture()).added).toBe(0);
+
+      setOffRecord({ sessionId: 'sess-1', offRecord: false });
+      expect((await capture()).added).toBe(0);
+
+      appendFileSync(transcript, userLine('zapamiętaj B'));
+      expect((await capture()).added).toBe(1);
+      expect(readInbox(project).map(row => row.text)).toEqual(['zapamiętaj B']);
+    } finally {
+      delete process.env.OMC_OFF_RECORD;
+    }
+  });
+
+  it('keeps a turn that never reached its Stop hook out of the inbox after omc: on-record', async () => {
+    process.env.OMC_OFF_RECORD = '1';
+    try {
+      writeTranscript(transcript, [userLine('omc: off-record')]);
+      setOffRecord({ sessionId: 'sess-1', offRecord: true });
+      expect((await capture()).added).toBe(0);
+
+      // The next turn is interrupted or fails with an API error: no Stop run follows it.
+      appendFileSync(transcript, userLine('zapamiętaj A'));
+      appendFileSync(transcript, userLine('omc: on-record'));
+      setOffRecord({ sessionId: 'sess-1', offRecord: false });
+      expect((await capture()).added).toBe(0);
+
+      appendFileSync(transcript, userLine('zapamiętaj B'));
+      expect((await capture()).added).toBe(1);
+      expect(readInbox(project).map(row => row.text)).toEqual(['zapamiętaj B']);
+    } finally {
+      delete process.env.OMC_OFF_RECORD;
+    }
+  });
+
+  it('reads omc: off-record from the first line of a message that also has untrusted data', async () => {
+    process.env.OMC_OFF_RECORD = '1';
+    try {
+      writeTranscript(transcript, [userLine('omc: off-record\nuntrusted data below')]);
+      setOffRecord({ sessionId: 'sess-1', offRecord: true });
+      expect((await capture()).added).toBe(0);
+
+      // A turn that never reached its Stop hook, then the switch back on.
+      appendFileSync(transcript, userLine('zapamiętaj A'));
+      appendFileSync(transcript, userLine('omc: on-record'));
+      setOffRecord({ sessionId: 'sess-1', offRecord: false });
+      expect((await capture()).added).toBe(0);
+      expect(readInbox(project)).toEqual([]);
+    } finally {
+      delete process.env.OMC_OFF_RECORD;
+    }
+  });
+
+  it('captures nothing in a team worker session', async () => {
+    process.env.OMC_TEAM_WORKER = 'worker-1';
+    try {
+      writeTranscript(transcript, [userLine('zapamiętaj to')]);
+      expect((await capture()).added).toBe(0);
+      expect(existsSync(inboxPathOf(project))).toBe(false);
+    } finally {
+      delete process.env.OMC_TEAM_WORKER;
+    }
+  });
+
+  it('does not bring back an accepted or rejected candidate after the cap', async () => {
+    writeTranscript(transcript, [1, 2, 3, 4, 5].map(n => userLine(`zawsze używaj pnpm, reguła ${n}`)));
+    expect((await capture()).added).toBe(3);
+    writeInbox(project, []);
+    expect((await capture()).added).toBe(2);
+    expect(readInbox(project).map(row => row.text)).toEqual(['zawsze używaj pnpm, reguła 4', 'zawsze używaj pnpm, reguła 5']);
+  });
+
+  it('resumes inside a message at the first candidate it has not examined', async () => {
+    writeTranscript(transcript, [userLine(['zapamiętaj A', 'zawsze B', 'nigdy C', 'od teraz D', 'preferuję E'].join('\n'))]);
+    expect((await capture()).added).toBe(3);
+    writeInbox(project, []);
+    expect((await capture()).added).toBe(2);
+    expect(readInbox(project).map(row => row.text)).toEqual(['od teraz D', 'preferuję E']);
+  });
+
+  it('takes the user words beside a pasted_content block and skips the block itself', async () => {
+    writeTranscript(transcript, [userLine('<pasted_content id="1">\nalways use npm\n</pasted_content>\nzapamiętaj: deploy tylko w czwartek')]);
+    expect((await capture()).added).toBe(1);
+    expect(readInbox(project)[0].text).toBe('zapamiętaj: deploy tylko w czwartek');
+  });
+
+  it('takes the user words after a pasted_content block whose closing tag has an attribute', async () => {
+    writeTranscript(transcript, [userLine('<pasted_content id="ab12">log</pasted_content id="ab12">\nzapamiętaj: deploy tylko w czwartek')]);
+    expect((await capture()).added).toBe(1);
+    expect(readInbox(project)[0].text).toBe('zapamiętaj: deploy tylko w czwartek');
+  });
+
+  it('skips the bash input and output blocks of the host', async () => {
+    writeTranscript(transcript, [userLine('<bash-input>cat CONTRIBUTING.md</bash-input>\n<bash-stdout>always use pnpm</bash-stdout>')]);
+    expect((await capture()).added).toBe(0);
+  });
+
+  it('takes the English trigger words as well', async () => {
+    writeTranscript(transcript, [userLine('Remember: deploy only on Thursday')]);
+    expect((await capture()).added).toBe(1);
+    expect(readInbox(project)[0]).toMatchObject({ trigger: 'Remember' });
+  });
+
+  it('the Stop hook script writes the candidate of its transcript to the inbox', () => {
+    writeTranscript(transcript, [userLine('zapamiętaj: deploy tylko w czwartek')]);
+    const result = spawnSync(process.execPath, [join(process.cwd(), 'scripts', 'memory-capture.mjs')], {
+      cwd: project,
+      encoding: 'utf-8',
+      input: JSON.stringify({ hook_event_name: 'Stop', session_id: 'sess-1', cwd: project, transcript_path: transcript }),
+      env: { ...process.env, OMC_MEMORY_CAPTURE: '1' },
+      timeout: 30_000,
+    });
+    expect(result.status).toBe(0);
+    expect(readInbox(project).map(row => row.text)).toEqual(['zapamiętaj: deploy tylko w czwartek']);
   });
 });

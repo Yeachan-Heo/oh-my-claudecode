@@ -1,20 +1,43 @@
 #!/usr/bin/env bash
 # PSM Session Registry Management
 
-# Lock file for atomic registry operations
-PSM_LOCK_FILE="${PSM_DATA_DIR:-.psm}/.psm-lock"
+# Lock file for atomic registry operations. It always lives under HOME, never under
+# the working directory: a checkout (for example a pull request worktree) can hold a
+# link named .psm that would redirect the lock file outside the user's PSM root.
+PSM_LOCK_FILE="${HOME}/.psm/.psm-lock"
 
-# Wrapper for atomic operations with file locking
+# Wrapper for atomic operations with file locking. It uses flock when the host has it. Hosts
+# without flock (macOS by default) get a mkdir lock: the lock is a directory next to the lock
+# file, it is removed when the command ends (also when the command fails), and a lock left by
+# a killed process has to be removed by hand (rmdir "${PSM_LOCK_FILE}.d").
 # Usage: psm_with_lock <command> [args...]
 psm_with_lock() {
     local timeout="${PSM_LOCK_TIMEOUT:-5}"
+    mkdir -p -- "${PSM_LOCK_FILE%/*}" || return 1
+    if command -v flock >/dev/null 2>&1; then
+        (
+            flock -w "$timeout" 200 || {
+                echo "error|Failed to acquire lock after ${timeout}s" >&2
+                return 1
+            }
+            "$@"
+        ) 200>"$PSM_LOCK_FILE"
+        return
+    fi
+    local lock_dir="${PSM_LOCK_FILE}.d" waited=0
     (
-        flock -w "$timeout" 200 || {
-            echo "error|Failed to acquire lock after ${timeout}s" >&2
-            return 1
-        }
+        until mkdir -- "$lock_dir" 2>/dev/null; do
+            if (( waited >= timeout )); then
+                echo "error|Failed to acquire lock after ${timeout}s. If no psm command is running, remove the stale lock with: rmdir -- \"${lock_dir}\"" >&2
+                exit 1
+            fi
+            sleep 1
+            (( waited++ )) || true
+        done
+        trap 'rmdir -- "$lock_dir" 2>/dev/null' EXIT
+        trap 'exit 1' INT TERM HUP
         "$@"
-    ) 200>"$PSM_LOCK_FILE"
+    )
 }
 
 # Internal: Add session to registry (must be called via psm_with_lock)
@@ -28,7 +51,9 @@ _psm_add_session_impl() {
     local tmux_session="$7"
     local worktree="$8"
     local source_repo="$9"
-    local metadata="${10:-{}}"
+    local metadata="${10:-}"
+    # Keep the default out of ${...}: a } inside the default ends the expansion early.
+    [[ -n "$metadata" ]] || metadata='{}'
     local provider="${11:-github}"
     local provider_ref="${12:-}"
 
@@ -140,21 +165,28 @@ psm_session_count() {
     jq -r '.sessions | length' "$PSM_SESSIONS"
 }
 
-# Write session metadata file in worktree
+# Write session metadata file in worktree (no write through a symlink; see psm_write_worktree_file)
 # Usage: psm_write_session_metadata <worktree_path> <session_json>
 psm_write_session_metadata() {
     local worktree_path="$1"
     local session_json="$2"
+    local dest="${worktree_path}/.psm-session.json"
+    local tmp
 
-    echo "$session_json" > "${worktree_path}/.psm-session.json"
+    # A link to a directory is refused like a directory; psm_write_worktree_file alone would replace the link.
+    if [[ -L "$dest" && -d "$dest" ]]; then
+        echo "error|${dest} is a directory" >&2
+        return 3
+    fi
+    psm_write_worktree_file "$worktree_path" ".psm-session.json" echo "$session_json"
 }
 
-# Read session metadata from worktree
+# Read session metadata from worktree; a symlink is treated as absent
 psm_read_session_metadata() {
     local worktree_path="$1"
     local meta_file="${worktree_path}/.psm-session.json"
 
-    if [[ -f "$meta_file" ]]; then
+    if [[ -f "$meta_file" && ! -L "$meta_file" ]]; then
         cat "$meta_file"
     fi
 }

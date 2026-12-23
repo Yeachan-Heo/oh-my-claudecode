@@ -558,6 +558,39 @@ export function atomicWriteFileSync(
   }
 }
 
+/** Longest chain of dangling symlinks followed when resolving a user file path (the kernel's own limit). */
+const MAX_DANGLING_LINK_HOPS = 40;
+
+/**
+ * The path a write to a user file lands in. A symlink is followed to its target so the link survives.
+ * A dangling link is followed hop by hop, each relative target resolved against the real directory that
+ * holds its link, until the path it names is not a symlink; that path is where the target is created.
+ * Any other path is returned as is.
+ */
+export function userFileWriteTarget(filePath: string): string {
+  if (!isSymbolicLinkAt(filePath)) return filePath;
+  try {
+    return fsSync.realpathSync(filePath);
+  } catch {
+    // Dangling: the link names a path that does not exist, so follow the chain below.
+  }
+  let link = filePath;
+  for (let hops = 0; hops < MAX_DANGLING_LINK_HOPS; hops++) {
+    const next = path.resolve(fsSync.realpathSync(path.dirname(link)), fsSync.readlinkSync(link));
+    if (!isSymbolicLinkAt(next)) return next;
+    link = next;
+  }
+  throw new Error(`too many levels of symbolic links: ${filePath}`);
+}
+
+function isSymbolicLinkAt(filePath: string): boolean {
+  try {
+    return fsSync.lstatSync(filePath).isSymbolicLink();
+  } catch {
+    return false;
+  }
+}
+
 /** Identity of a user file as it was read, from `fstat` of the open descriptor with BigInt fields. */
 export interface UserFileSnapshot {
   readonly dev: bigint;
@@ -568,10 +601,39 @@ export interface UserFileSnapshot {
 /** Test seam for races between the pre-publication checks and the rename. */
 export interface UserFileReplaceTestHooks {
   readonly beforeTargetRecheck?: () => void;
+  /** Mode bits for the published file; defaults to the mode of the file being replaced. */
+  readonly mode?: number;
 }
 
 /** `rename` errors that mean Windows refused to replace a file another process holds open. */
 const RENAME_REFUSAL_CODES = new Set(["EPERM", "EBUSY", "EACCES"]);
+
+/** `rename` errors on POSIX when the target is a mount point (EBUSY) or lies on another filesystem (EXDEV). */
+const MOUNT_RENAME_REFUSAL_CODES = new Set(["EBUSY", "EXDEV"]);
+
+/** Options for atomicReplaceUserFileSync. */
+export interface UserFileReplaceOptions {
+  /**
+   * Write the content into the existing file when an atomic replace is refused: a rename onto a mount point
+   * or across filesystems, or a temporary file that cannot be created in a directory without write permission.
+   * The file itself must still be writable. Off by default because the in-place write is not atomic.
+   */
+  readonly allowInPlace?: boolean;
+}
+
+/** How far a failed replace got; decides whether the failure may be written in place. */
+interface ReplaceStage {
+  readonly tempFileReady: boolean;
+  readonly renameReached: boolean;
+}
+
+function canWriteInPlace(code: string, stage: ReplaceStage, allowInPlace: boolean): boolean {
+  if (stage.renameReached) {
+    if (process.platform === "win32") return RENAME_REFUSAL_CODES.has(code);
+    return allowInPlace && MOUNT_RENAME_REFUSAL_CODES.has(code);
+  }
+  return allowInPlace && !stage.tempFileReady && (code === "EACCES" || code === "EPERM");
+}
 
 /**
  * Windows fallback for a refused rename: write the new content into the existing
@@ -630,18 +692,18 @@ function writeUserFileInPlaceSync(
  * other hard links (the rename would split them), or that was replaced or
  * modified after `expected` was read.
  *
- * Returns `{ fallback: true }` when Windows refused the rename and the content
- * was written into the existing file instead; that path is not atomic.
+ * Returns `{ fallback: true }` when the content was written into the existing file instead of
+ * being renamed over it; that path is not atomic. Windows does this for any refused rename. Other
+ * platforms do it only with `options.allowInPlace`, for the refusals listed on UserFileReplaceOptions.
  */
 export function atomicReplaceUserFileSync(
   filePath: string,
   content: string | Uint8Array,
   expected: UserFileSnapshot,
   testHooks?: UserFileReplaceTestHooks,
+  options?: UserFileReplaceOptions,
 ): { fallback: boolean } {
-  const target = fsSync.lstatSync(filePath).isSymbolicLink()
-    ? fsSync.realpathSync(filePath)
-    : filePath;
+  const target = userFileWriteTarget(filePath);
   const stats = fsSync.lstatSync(target, { bigint: true });
   if (!stats.isFile()) {
     throw new Error(`target is not a regular file: ${target}`);
@@ -669,13 +731,14 @@ export function atomicReplaceUserFileSync(
     throw new Error(`target was modified after it was read: ${target}`);
   }
 
-  const mode = Number(stats.mode) & 0o7777;
+  const mode = testHooks?.mode ?? (Number(stats.mode) & 0o7777);
   const uid = Number(stats.uid);
   const gid = Number(stats.gid);
-  let renameReached = false;
+  const stage = { tempFileReady: false, renameReached: false };
   try {
     atomicWriteFileSync(target, content, {
       beforeRename: ({ fd }) => {
+        stage.tempFileReady = true;
         testHooks?.beforeTargetRecheck?.();
         // The temporary file is private (0600); give it the target's mode and owner
         // so the published file keeps them.
@@ -693,17 +756,18 @@ export function atomicReplaceUserFileSync(
         ) {
           throw new Error(`target was replaced: ${target}`);
         }
-        renameReached = true;
+        stage.renameReached = true;
       },
     });
   } catch (error) {
-    // Only a refusal raised by the rename itself takes the in-place path; errors
-    // from earlier steps (temporary file, checks, hooks) are rethrown.
+    // Only the refusals canWriteInPlace names take the in-place path; errors from the
+    // checks and hooks are rethrown.
     const code = (error as NodeJS.ErrnoException).code ?? "";
-    if (!renameReached || process.platform !== "win32" || !RENAME_REFUSAL_CODES.has(code)) {
+    if (!canWriteInPlace(code, stage, options?.allowInPlace === true)) {
       throw error;
     }
     writeUserFileInPlaceSync(target, content, fileIdentityOf(stats));
+    if (testHooks?.mode !== undefined) fsSync.chmodSync(target, testHooks.mode);
     return { fallback: true };
   }
   return { fallback: false };

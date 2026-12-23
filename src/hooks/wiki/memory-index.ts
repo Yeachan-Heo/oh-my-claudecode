@@ -11,15 +11,14 @@
  */
 
 import { createHash, randomBytes } from 'crypto';
-import { copyFileSync, existsSync, readFileSync, readdirSync, renameSync, rmSync, statSync } from 'fs';
-import { join } from 'path';
+import { existsSync, readFileSync, readdirSync, renameSync, rmSync, statSync } from 'fs';
+import { basename, dirname, join } from 'path';
 import { getOmcRoot } from '../../lib/worktree-paths.js';
 import { getLegacyOmcDir } from '../../utils/paths.js';
 import { FtsUnavailableError, openFtsDatabase, type FtsDatabase } from '../../lib/fts-store.js';
 import {
   embedTexts,
   isRejectedInput,
-  pauseEmbedEndpoint,
   readEmbedConfig,
   type EmbedConfig,
 } from '../../lib/embed-client.js';
@@ -32,7 +31,7 @@ import { utilityEffects } from '../../lib/memory-utility/projection.js';
 import type { WikiPage } from './types.js';
 
 /** Bump when the table layout changes; a stored index with another version is rebuilt. */
-export const MEMORY_INDEX_SCHEMA_VERSION = 4;
+export const MEMORY_INDEX_SCHEMA_VERSION = 6;
 
 /**
  * BM25 column weights in the order of the memory_fts columns: title, aliases, tags, content.
@@ -243,32 +242,47 @@ export function memoryIndexPath(root: string): string {
 
 /**
  * Fold text for indexing and matching: lowercase, diacritics removed, `ł` mapped to `l`.
- * Combining marks are dropped, so the result is the folded text without offsets.
+ * Combining marks are dropped.
  */
 export function foldText(text: string): string {
-  return foldWithOffsets(text).folded;
+  return text.toLowerCase().normalize('NFD').replace(/\p{M}/gu, '').replace(/ł/g, 'l');
 }
+
+/** A CJK ideograph, kana or Hangul syllable: the ranges query.ts tokenize splits into bigrams. */
+const CJK_RUN = /[\u3040-\u30FF\u4E00-\u9FFF\uAC00-\uD7AF]/u;
+/** A run of CJK characters, or a run of letters and digits that holds no CJK character. */
+const TOKEN_RUN = /[\u3040-\u30FF\u4E00-\u9FFF\uAC00-\uD7AF]+|(?:(?![\u3040-\u30FF\u4E00-\u9FFF\uAC00-\uD7AF])[\p{L}\p{N}])+/gu;
 
 /**
- * Fold text and report, for each folded character, the UTF-16 index of the
- * original character it came from. Used to map a hit back to the original text.
+ * Search tokens of raw text with the UTF-16 index where each starts. A letter and digit run is folded. A CJK run
+ * gives, for each character, the character and then the bigram that starts at it. A query for any substring of
+ * the run yields the same tokens in the same order, so phrase queries match too.
  */
-export function foldWithOffsets(text: string): { folded: string; starts: number[] } {
-  let folded = '';
-  const starts: number[] = [];
-  for (let i = 0; i < text.length; i++) {
-    const piece = text[i].toLowerCase().normalize('NFD').replace(/\p{M}/gu, '').replace(/ł/g, 'l');
-    for (let j = 0; j < piece.length; j++) {
-      folded += piece[j];
-      starts.push(i);
+function tokenSpans(text: string): Array<{ token: string; start: number }> {
+  const spans: Array<{ token: string; start: number }> = [];
+  for (const match of text.matchAll(TOKEN_RUN)) {
+    const run = match[0];
+    const start = match.index ?? 0;
+    if (CJK_RUN.test(run)) {
+      for (let i = 0; i < run.length; i++) {
+        spans.push({ token: run[i], start: start + i });
+        if (i + 1 < run.length) spans.push({ token: run.slice(i, i + 2), start: start + i });
+      }
+    } else {
+      for (const token of foldText(run).match(/[\p{L}\p{N}]+/gu) ?? []) spans.push({ token, start });
     }
   }
-  return { folded, starts };
+  return spans;
 }
 
-/** Letter and digit runs of folded text. */
-export function tokensOf(folded: string): string[] {
-  return folded.match(/[\p{L}\p{N}]+/gu) ?? [];
+/** Search tokens of raw text, in order. The index and the queries both use these tokens. */
+export function tokensOf(text: string): string[] {
+  return tokenSpans(text).map(span => span.token);
+}
+
+/** Index text of one field: its search tokens joined by spaces, so the FTS tokenizer keeps each apart. */
+function ftsTextOf(text: string): string {
+  return tokensOf(text).join(' ');
 }
 
 function sha256Hex(data: string | Buffer): string {
@@ -347,43 +361,57 @@ async function projectMemoryDocs(root: string): Promise<MemoryDoc[]> {
     seenIds.add(id);
     return id;
   };
+  // An entry without a timestamp takes the modification time of the file; one without text is skipped.
+  const mtime = statSync(path, { throwIfNoEntry: false })?.mtimeMs ?? Date.now();
   memory.customNotes.forEach((note, index) => {
+    if (typeof note.content !== 'string') {
+      warnOnce(`project-memory-note:${index}`, `[omc] project memory note ${index} has no text and is skipped`);
+      return;
+    }
+    const timestamp = typeof note.timestamp === 'number' ? note.timestamp : mtime;
+    const category = typeof note.category === 'string' && note.category !== '' ? note.category : 'uncategorized';
     docs.push({
-      key: `note:${note.timestamp}:${index}`,
-      id: publicId('note', note.timestamp, index),
+      key: `note:${timestamp}:${index}`,
+      id: publicId('note', timestamp, index),
       kind: 'note',
       scope: 'project',
-      title: note.category,
+      title: category,
       aliases: [],
-      tags: [note.category],
+      tags: [category],
       content: note.content,
-      category: note.category,
+      category,
       confidence: null,
       origin: note.source === 'learned' ? 'inferred' : 'stated',
       sha256: sha256Hex(JSON.stringify(note)),
       path,
       lineStart: 1,
-      updatedAt: note.timestamp,
+      updatedAt: timestamp,
       expiresAt: null,
     });
   });
   memory.userDirectives.forEach((directive, index) => {
+    if (typeof directive.directive !== 'string') {
+      warnOnce(`project-memory-directive:${index}`, `[omc] project memory directive ${index} has no text and is skipped`);
+      return;
+    }
+    const context = typeof directive.context === 'string' ? directive.context : '';
+    const timestamp = typeof directive.timestamp === 'number' ? directive.timestamp : mtime;
     docs.push({
-      key: `directive:${directive.timestamp}:${index}`,
-      id: publicId('directive', directive.timestamp, index),
+      key: `directive:${timestamp}:${index}`,
+      id: publicId('directive', timestamp, index),
       kind: 'directive',
       scope: 'project',
       title: directive.directive,
       aliases: [],
       tags: [],
-      content: `${directive.directive}\n${directive.context}`,
+      content: `${directive.directive}\n${context}`,
       category: null,
       confidence: null,
       origin: directive.source === 'inferred' ? 'inferred' : 'stated',
       sha256: sha256Hex(JSON.stringify(directive)),
       path,
       lineStart: 1,
-      updatedAt: directive.timestamp,
+      updatedAt: timestamp,
       expiresAt: directive.expiresAt ?? null,
     });
   });
@@ -499,7 +527,7 @@ function embeddingText(doc: { title: string; aliases: string[]; tags: string[]; 
 const SCHEMA_STATEMENTS = [
   `CREATE TABLE IF NOT EXISTS documents (
      key TEXT PRIMARY KEY, id TEXT NOT NULL, kind TEXT NOT NULL, scope TEXT NOT NULL, title TEXT NOT NULL,
-     aliases TEXT NOT NULL, tags TEXT NOT NULL, content TEXT NOT NULL,
+     aliases TEXT NOT NULL, tags TEXT NOT NULL, tag_keys TEXT NOT NULL, content TEXT NOT NULL,
      category TEXT, confidence TEXT, origin TEXT NOT NULL, sha256 TEXT NOT NULL,
      text_sha256 TEXT NOT NULL, path TEXT NOT NULL, line_start INTEGER NOT NULL, updated_at REAL NOT NULL,
      expires_at REAL
@@ -563,8 +591,8 @@ function setMeta(db: FtsDatabase['db'], key: string, value: string): void {
 
 function insertDocs(db: FtsDatabase['db'], docs: MemoryDoc[]): void {
   const insertDoc = db.prepare(`INSERT INTO documents
-    (key, id, kind, scope, title, aliases, tags, content, category, confidence, origin, sha256, text_sha256, path, line_start, updated_at, expires_at)
-    VALUES (@key, @id, @kind, @scope, @title, @aliases, @tags, @content, @category, @confidence, @origin, @sha256, @textSha256, @path, @lineStart, @updatedAt, @expiresAt)`);
+    (key, id, kind, scope, title, aliases, tags, tag_keys, content, category, confidence, origin, sha256, text_sha256, path, line_start, updated_at, expires_at)
+    VALUES (@key, @id, @kind, @scope, @title, @aliases, @tags, @tagKeys, @content, @category, @confidence, @origin, @sha256, @textSha256, @path, @lineStart, @updatedAt, @expiresAt)`);
   const insertFts = db.prepare(
     'INSERT INTO memory_fts (title, aliases, tags, content, doc_key) VALUES (?, ?, ?, ?, ?)',
   );
@@ -578,6 +606,7 @@ function insertDocs(db: FtsDatabase['db'], docs: MemoryDoc[]): void {
         title: doc.title,
         aliases: JSON.stringify(doc.aliases),
         tags: JSON.stringify(doc.tags),
+        tagKeys: JSON.stringify(doc.tags.map(tag => tag.toLowerCase())),
         content: doc.content,
         category: doc.category,
         confidence: doc.confidence,
@@ -590,10 +619,10 @@ function insertDocs(db: FtsDatabase['db'], docs: MemoryDoc[]): void {
         expiresAt: doc.expiresAt,
       });
       insertFts.run(
-        foldText(doc.title),
-        foldText(doc.aliases.join(' ')),
-        foldText(doc.tags.join(' ')),
-        foldText(doc.content),
+        ftsTextOf(doc.title),
+        ftsTextOf(doc.aliases.join(' ')),
+        ftsTextOf(doc.tags.join(' ')),
+        ftsTextOf(doc.content),
         doc.key,
       );
     }
@@ -666,15 +695,21 @@ async function fillVectors(db: FtsDatabase['db']): Promise<void> {
       return vector ? [{ sha, vector }] : [];
     });
     const refused = batch.flatMap(([sha], index) => (vectors[index] === null ? [sha] : []));
-    const dim = accepted[0].vector.length;
-    const storedDim = metaValue(db, 'embed_dim');
-    if (storedDim !== null && Number(storedDim) !== dim) return;
+    const dim = accepted[0]?.vector.length;
+    if (dim !== undefined) {
+      const storedDim = metaValue(db, 'embed_dim');
+      if (storedDim !== null && Number(storedDim) !== dim) return;
+    }
     db.transaction(() => {
-      for (const { sha, vector } of accepted) insert.run(sha, config.model, dim, encodeVector(vector));
+      if (dim !== undefined) {
+        for (const { sha, vector } of accepted) insert.run(sha, config.model, dim, encodeVector(vector));
+      }
       for (const sha of refused) reject.run(sha, config.model);
     })();
-    setMeta(db, 'embed_model', config.model);
-    setMeta(db, 'embed_dim', String(dim));
+    if (dim !== undefined) {
+      setMeta(db, 'embed_model', config.model);
+      setMeta(db, 'embed_dim', String(dim));
+    }
     if (refused.length > 0) {
       warnOnce('embed-refused', `[omc] embedding endpoint refused ${refused.length} text(s); they stay out of vector search`);
     }
@@ -682,9 +717,9 @@ async function fillVectors(db: FtsDatabase['db']): Promise<void> {
 }
 
 /**
- * One vector per text, or null for a text the endpoint refused on its own. A batch refused as a whole is
- * retried one text at a time, so one bad text cannot stop the texts after it. When every text is refused,
- * the request itself is the problem: the endpoint is paused and the refusal is thrown.
+ * One vector per text, or null for a text the endpoint refused as input (see isRejectedInput). A batch refused
+ * as a whole is retried one text at a time, so one bad text cannot stop the texts after it. A refusal never
+ * pauses the endpoint: the caller records the null text as rejected, and it is not sent again for that model.
  */
 async function embedBatch(config: EmbedConfig, texts: string[]): Promise<Array<number[] | null>> {
   try {
@@ -701,10 +736,6 @@ async function embedBatch(config: EmbedConfig, texts: string[]): Promise<Array<n
       vectors.push(null);
     }
   }
-  if (vectors.every(vector => vector === null)) {
-    pauseEmbedEndpoint(config);
-    throw new Error('embedding endpoint refused every text of the batch');
-  }
   return vectors;
 }
 
@@ -717,6 +748,54 @@ function removeIndexFiles(path: string): void {
   for (const file of [path, `${path}-journal`, `${path}-wal`, `${path}-shm`]) rmSync(file, { force: true });
 }
 
+/** Temporary files older than this are removed even when their process may still exist. */
+const STALE_TEMP_MS = 60 * 60_000;
+
+/** Copy an index with SQLite's own VACUUM INTO, which reads a consistent snapshot while another process writes. */
+function copyIndex(from: string, to: string): void {
+  const store = openIndexDatabase(from);
+  try {
+    store.db.prepare('VACUUM INTO ?').run(to);
+  } finally {
+    store.close();
+  }
+}
+
+/** Whether a process with this id exists; EPERM means it exists under another user. */
+function processAlive(pid: number): boolean {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === 'EPERM';
+  }
+}
+
+/**
+ * Remove the temporary copies `<index>.<pid>.<hex>.tmp`, with their journal files, that a build left behind:
+ * those of a process that no longer runs, and any older than an hour.
+ */
+function removeStaleTempFiles(dbPath: string): void {
+  const dir = dirname(dbPath);
+  const prefix = `${basename(dbPath)}.`;
+  let names: string[];
+  try {
+    names = readdirSync(dir);
+  } catch {
+    return;
+  }
+  for (const name of names) {
+    if (!name.startsWith(prefix)) continue;
+    const match = /^(\d+)\.[0-9a-f]+\.tmp(?:-journal|-wal|-shm)?$/.exec(name.slice(prefix.length));
+    if (!match) continue;
+    const path = join(dir, name);
+    const modified = statSync(path, { throwIfNoEntry: false })?.mtimeMs ?? 0;
+    if (processAlive(Number(match[1])) && Date.now() - modified < STALE_TEMP_MS) continue;
+    rmSync(path, { force: true });
+  }
+}
+
 /**
  * Build the index into a temporary file and move it over the old one. A same-version index is copied
  * first, so its vector cache survives a rebuild; a forced build starts from nothing, which also drops the
@@ -726,11 +805,20 @@ function removeIndexFiles(path: string): void {
 async function buildIndex(root: string, fingerprint: string, force: boolean): Promise<void> {
   const dbPath = memoryIndexPath(root);
   const docs = await collectMemoryDocs(root);
+  removeStaleTempFiles(dbPath);
   const previous = force ? null : readState(dbPath);
-  const reusable = previous !== null && previous.version === MEMORY_INDEX_SCHEMA_VERSION;
+  let reusable = previous !== null && previous.version === MEMORY_INDEX_SCHEMA_VERSION;
   const tmp = `${dbPath}.${process.pid}.${randomBytes(4).toString('hex')}.tmp`;
   try {
-    if (reusable) copyFileSync(dbPath, tmp);
+    if (reusable) {
+      try {
+        copyIndex(dbPath, tmp);
+      } catch {
+        // An index that cannot be copied is not reused: the build starts from nothing.
+        removeIndexFiles(tmp);
+        reusable = false;
+      }
+    }
     const store = openIndexDatabase(tmp);
     try {
       const db = store.db;
@@ -739,6 +827,7 @@ async function buildIndex(root: string, fingerprint: string, force: boolean): Pr
         : 'DROP TABLE IF EXISTS documents; DROP TABLE IF EXISTS memory_fts; DROP TABLE IF EXISTS meta; DROP TABLE IF EXISTS vectors; DROP TABLE IF EXISTS rejected;');
       for (const statement of SCHEMA_STATEMENTS) db.exec(statement);
       insertDocs(db, docs);
+      db.exec('DELETE FROM vectors WHERE text_sha256 NOT IN (SELECT text_sha256 FROM documents); DELETE FROM rejected WHERE text_sha256 NOT IN (SELECT text_sha256 FROM documents);');
       await fillVectors(db);
       setMeta(db, 'fingerprint', fingerprint);
       db.pragma(`user_version = ${MEMORY_INDEX_SCHEMA_VERSION}`);
@@ -898,14 +987,10 @@ export function rankMatches(
   });
 }
 
-/** Character offset of the first query token in the content, matched as a whole letter/digit run like the index does, or 0 when none is found. */
+/** Character offset of the first query token in the content, or 0 when none is found. */
 function hitOffset(content: string, tokens: readonly string[]): number {
-  const { folded, starts } = foldWithOffsets(content);
   const wanted = new Set(tokens);
-  for (const run of folded.matchAll(/[\p{L}\p{N}]+/gu)) {
-    if (wanted.has(run[0])) return starts[run.index ?? 0];
-  }
-  return 0;
+  return tokenSpans(content).find(span => wanted.has(span.token))?.start ?? 0;
 }
 
 /** A window of at most PREVIEW_CHARS around the hit, with `…` where the content goes on. */
@@ -999,8 +1084,9 @@ function filterSql(filter: SearchFilter): { sql: string; params: unknown[] } {
     params.push(filter.category);
   }
   if (filter.tags && filter.tags.length > 0) {
-    conditions.push(`EXISTS (SELECT 1 FROM json_each(d.tags) WHERE json_each.value IN (${filter.tags.map(() => '?').join(', ')}))`);
-    params.push(...filter.tags);
+    // Tags compare lower-cased on both sides, as query.ts does; tag_keys holds the lower-cased stored tags.
+    conditions.push(`EXISTS (SELECT 1 FROM json_each(d.tag_keys) WHERE json_each.value IN (${filter.tags.map(() => '?').join(', ')}))`);
+    params.push(...filter.tags.map(tag => tag.toLowerCase()));
   }
   return { sql: conditions.join(' AND '), params };
 }
@@ -1041,14 +1127,13 @@ export async function searchMemoryWiki(
   try {
     store = await openMemoryIndex(root);
   } catch (error) {
-    if (error instanceof FtsUnavailableError) {
-      warnOnce('unavailable', `[omc] memory index unavailable, using keyword search: ${error.message}`);
-      return null;
-    }
-    throw error;
+    // Any failure to open or build the index falls back to keyword search; the reason is logged once.
+    const missing = error instanceof FtsUnavailableError;
+    warnOnce(missing ? 'unavailable' : 'index-open', `[omc] memory index unavailable, using keyword search: ${errorText(error)}`);
+    return null;
   }
   try {
-    const queryTokens = tokensOf(foldText(queryText));
+    const queryTokens = tokensOf(queryText);
     const match = matchExpression(queryTokens, options.mode ?? 'any');
     const poolSize = Math.max(options.limit * 5, CANDIDATE_MINIMUM);
     const query = await embedQuery(store.db, queryText);
@@ -1103,7 +1188,7 @@ export async function searchMemoryWiki(
       candidates.push({
         doc,
         relevance,
-        tokens: new Set(tokensOf(foldText(`${doc.title} ${doc.content}`))),
+        tokens: new Set(tokensOf(`${doc.title} ${doc.content}`)),
         vector: vectors?.get(doc.key)?.vector,
       });
     }

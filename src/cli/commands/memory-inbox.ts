@@ -4,14 +4,18 @@
  * guard (OMC_MEMORY_GUARD=1) judges the candidate. Rejecting only removes the row.
  */
 
+import { mkdir } from 'node:fs/promises';
+import { dirname } from 'node:path';
 import { readInbox, withInboxLock, writeInbox, type InboxRow } from '../../hooks/memory-capture/inbox.js';
 import { addDirective } from '../../hooks/project-memory/directive-detector.js';
 import { resolveProjectMemoryRoot } from '../../hooks/project-memory/root.js';
-import { loadProjectMemory, saveProjectMemory, withProjectMemoryLock } from '../../hooks/project-memory/storage.js';
+import { getMemoryPath, loadProjectMemory, withProjectMemoryLock } from '../../hooks/project-memory/storage.js';
+import { atomicWriteJson } from '../../lib/atomic-write.js';
+import { resolvePageFilename } from '../../hooks/wiki/index.js';
 import type { CustomNote, ProjectMemory, UserDirective } from '../../hooks/project-memory/types.js';
 import { ingestKnowledge } from '../../hooks/wiki/ingest.js';
 import { judgeMemoryWrite, settleMemoryWrite, settleWikiWrite } from '../../lib/memory-guard/guard.js';
-import { findMemoryItem, inputOf } from '../../lib/memory-guard/items.js';
+import { findMemoryItem, inputOf, wikiIdOf } from '../../lib/memory-guard/items.js';
 
 export type InboxKind = 'note' | 'directive' | 'wiki';
 
@@ -128,15 +132,24 @@ async function requireMemory(root: string): Promise<ProjectMemory> {
   return memory;
 }
 
+/**
+ * Writes project memory and throws when the file cannot be written. saveProjectMemory only logs such an error, and an
+ * accept must then keep its candidate in the inbox. The path and the format are those of saveProjectMemory.
+ */
+async function persistMemory(root: string, memory: ProjectMemory): Promise<void> {
+  await mkdir(dirname(getMemoryPath(root)), { recursive: true });
+  await atomicWriteJson(getMemoryPath(root), memory);
+}
+
 async function acceptNote(root: string, row: InboxRow): Promise<void> {
   await withProjectMemoryLock(root, async () => {
     const memory = await requireMemory(root);
     const note: CustomNote = { timestamp: Date.now(), source: 'manual', category: 'inbox', content: row.text };
     memory.customNotes = [...(Array.isArray(memory.customNotes) ? memory.customNotes : []), note].slice(-20);
     const id = `note:${note.timestamp}`;
-    const decision = await judgeMemoryWrite(root, inputOf(note), memory, id);
+    const decision = await judgeMemoryWrite(root, root, inputOf(note), memory, id);
     settleMemoryWrite(root, memory, id, decision);
-    await saveProjectMemory(root, memory);
+    await persistMemory(root, memory);
   });
 }
 
@@ -151,23 +164,36 @@ async function acceptDirective(root: string, row: InboxRow): Promise<void> {
       priority: 'normal',
     };
     memory.userDirectives = addDirective(memory.userDirectives, directive);
+    // addDirective drops the new directive when 20 higher-priority ones are kept: the candidate then stays in the inbox.
+    // A duplicate of an active directive is already there, so it counts as accepted.
+    const wanted = directive.directive.toLowerCase();
+    if (!memory.userDirectives.some(listed => listed.directive.toLowerCase() === wanted)) {
+      throw new Error('the directive list is full (20 directives); remove one with `omc memory directives remove <id>`');
+    }
     // A duplicate directive is not added, so there is nothing to judge then (as project_memory_add_directive does).
     const id = `directive:${directive.timestamp}`;
     const stored = findMemoryItem(memory, id);
-    const decision = stored ? await judgeMemoryWrite(root, inputOf(stored), memory, id) : null;
+    const decision = stored ? await judgeMemoryWrite(root, root, inputOf(stored), memory, id) : null;
     settleMemoryWrite(root, memory, id, decision);
-    await saveProjectMemory(root, memory);
+    await persistMemory(root, memory);
   });
 }
 
 async function acceptWiki(root: string, row: InboxRow, logger: LoggerLike): Promise<void> {
   const title = row.text.slice(0, WIKI_TITLE_CHARS);
   const tags = [WIKI_TAG];
-  const decision = await judgeMemoryWrite(root, { kind: 'wiki', title, text: row.text, tags, category: 'reference' });
+  // As in wiki_ingest: the page this write updates is not compared with the text written into it.
+  const decision = await judgeMemoryWrite(
+    root,
+    root,
+    { kind: 'wiki', title, text: row.text, tags, category: 'reference' },
+    undefined,
+    wikiIdOf(resolvePageFilename(root, title)),
+  );
   const result = ingestKnowledge(root, { title, content: row.text, tags, category: 'reference', sources: [row.session] });
   // The page is written at this point. A failure to save its guard flag must not keep the row: a retry would append the text again.
   try {
-    await settleWikiWrite(root, result.created[0] ?? result.updated[0], decision);
+    await settleWikiWrite(root, root, result.created[0] ?? result.updated[0], decision);
   } catch (error) {
     logger.error(`Warning: the page for ${row.id} was written, but its memory guard flag was not saved: ${error instanceof Error ? error.message : String(error)}`);
   }

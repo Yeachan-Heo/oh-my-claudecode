@@ -120,7 +120,7 @@
         ]
       },
       {
-        "matcher": "Write|Edit|MultiEdit",
+        "matcher": "^mcp__(?:(?!__).)*[Cc][Uu][Aa]",
         "hooks": [
           {
             "type": "command",
@@ -128,7 +128,7 @@
             "timeout": 5,
             "args": [
               "${CLAUDE_PLUGIN_ROOT}/scripts/run.cjs",
-              "${CLAUDE_PLUGIN_ROOT}/scripts/memory-write-guard.mjs"
+              "${CLAUDE_PLUGIN_ROOT}/scripts/computer-guard.mjs"
             ]
           }
         ]

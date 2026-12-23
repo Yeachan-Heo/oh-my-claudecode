@@ -32,7 +32,13 @@ The OMC repo's table is `references/omc-repo.json`. Pass it with `--table` inste
 
 1. Read the table. Find every rule whose `when` matches the change you are about to make. Read its `also` list and `commands` before the first edit.
 2. Make the change and its companion edits together. A file from `also` that the change does not need is still a decision: name it and say why it is skipped in the PR body.
-3. From the repo root run `node "${CLAUDE_SKILL_DIR}/scripts/check.mjs" --base <ref> --table <path>`. `--base` defaults to `origin/main`, `--table` to `.omc/co-change.json`. Exit 0 means nothing is missing. Exit 1 lists the companion files still missing. Exit 2 means the table is missing or malformed.
+3. Locate the check first. Run this command; its output is the absolute skill directory, `<skill>`. If it prints nothing, report that the skill files were not found and stop.
+
+   ```bash
+   for H in "${CLAUDE_SKILL_DIR}" "${CLAUDE_PLUGIN_ROOT}/skills/co-change" "${OMC_PLUGIN_ROOT:-}/skills/co-change"; do [ -f "$H/scripts/check.mjs" ] && break; H=; done; echo "$H"
+   ```
+
+   From the repo root run `node "<skill>/scripts/check.mjs" --base <ref> --table <path>`. `--base` defaults to `origin/main`, `--table` to `.omc/co-change.json`. Exit 0 means nothing is missing. Exit 1 lists the companion files still missing. Exit 2 means the table is missing or malformed.
 4. Run the `commands` of every fired rule and report the results.
 5. For a `material: true` rule, the PR body carries the design before the PR is opened.
 

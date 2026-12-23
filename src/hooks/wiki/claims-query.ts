@@ -3,7 +3,7 @@
  * wiki_claims, and the timeline on the claim dates (wiki_timeline). None of them write.
  */
 
-import { listClaims, readClaim, type Claim } from './claims.js';
+import { listLiveClaims, readClaim, type Claim } from './claims.js';
 import { evidenceState, readEvidence } from './evidence.js';
 import { tokenize } from './query.js';
 import { readPage } from './storage.js';
@@ -106,7 +106,18 @@ export function searchClaims(root: string, query: string, mode: ClaimSearchMode)
     }
   };
 
-  const matched = listClaims(root).filter(claim => claim.frontmatter.lifecycle === 'active' && matches(claim));
+  // A confirmation repeats the claim it reaffirms, so it is not a hit of its own. Its evidence and attribution still count
+  // for that claim: a claim is a hit when it or one of its live confirmations matches.
+  const live = listLiveClaims(root);
+  const confirmations = new Map<string, Claim[]>();
+  for (const claim of live) {
+    const target = claim.frontmatter.annotates;
+    if (claim.frontmatter.relation !== 'reaffirms' || target === undefined) continue;
+    confirmations.set(target, [...(confirmations.get(target) ?? []), claim]);
+  }
+  const matched = live.filter(claim =>
+    claim.frontmatter.relation !== 'reaffirms' &&
+    (matches(claim) || (confirmations.get(claim.frontmatter.id) ?? []).some(matches)));
   if (mode === 'route-question') {
     const counts = new Map<string, number>();
     for (const claim of matched) counts.set(claim.frontmatter.subject, (counts.get(claim.frontmatter.subject) ?? 0) + 1);
@@ -119,7 +130,11 @@ export function searchClaims(root: string, query: string, mode: ClaimSearchMode)
     matchedClaimId: claim.frontmatter.id,
     subject: claim.frontmatter.subject,
     text: claim.text,
-    evidenceSourceIds: [...claim.frontmatter.evidence],
+    // The evidence of the claim and of its confirmations that match the query.
+    evidenceSourceIds: [...new Set([
+      ...claim.frontmatter.evidence,
+      ...(confirmations.get(claim.frontmatter.id) ?? []).filter(matches).flatMap(confirmation => confirmation.frontmatter.evidence),
+    ])],
   }));
   return { mode, claims, subjects: [] };
 }
@@ -159,8 +174,8 @@ export interface TimelineResult {
  * its value, so the axis is calendar days. A claim with no value in the field is not on the timeline.
  */
 export function claimTimeline(root: string, options: TimelineOptions): TimelineResult {
-  const rows = listClaims(root)
-    .filter(claim => claim.frontmatter.lifecycle === 'active')
+  const rows = listLiveClaims(root)
+    .filter(claim => claim.frontmatter.relation !== 'reaffirms')
     .flatMap(claim => {
       const value = claim.frontmatter[options.field];
       if (typeof value !== 'string' || !/^\d{4}-\d{2}-\d{2}/.test(value)) return [];

@@ -40,7 +40,6 @@ const HOOKS = JSON.parse(readFileSync(join(REPO_ROOT, 'hooks', 'hooks.json'), 'u
 // - Trusted Worker hooks and trusted SessionEnd hooks run as Worker threads inside run.cjs: 1 process.
 // - Any other hook: run.cjs spawns the script (Linux: 2 processes in total).
 //   On Windows run.cjs first spawns a supervisor (--generic-child-supervisor) that spawns the script: 3.
-// PreToolUse counts memory-write-guard.mjs (default off, a separate hook process) on top of its two Worker hooks: +2 on Linux, +3 on Windows.
 // PostToolUse counts post-tool-grep-context.mjs (OMC_GREP_CONTEXT=1, default off) and memory-utility-posttool.mjs (OMC_MEMORY_UTILITY, default off, async) on top of its three Worker hooks: +2 each on Linux, +3 each on Windows.
 // memory-recall.mjs (OMC_MEMORY_RECALL, default off) is a separate hook process on UserPromptSubmit, PreCompact and PostCompact: +2 each on Linux, +3 on Windows.
 // PostToolUseFailure counts memory-utility-posttool.mjs (OMC_MEMORY_UTILITY, default off, async; registered for Bash failures) on top of post-tool-use-failure.mjs: +2 on Linux, +3 on Windows.
@@ -52,7 +51,7 @@ const HOOKS = JSON.parse(readFileSync(join(REPO_ROOT, 'hooks', 'hooks.json'), 'u
 const EXPECTED_LINUX: Record<string, number> = {
   UserPromptSubmit: 5,
   SessionStart: 6,
-  PreToolUse: 4,
+  PreToolUse: 3,
   PermissionRequest: 1,
   PostToolUse: 7,
   PostToolUseFailure: 4,
@@ -69,7 +68,7 @@ const EXPECTED_LINUX: Record<string, number> = {
 const EXPECTED_WINDOWS: Record<string, number> = {
   UserPromptSubmit: 6,
   SessionStart: 9,
-  PreToolUse: 5,
+  PreToolUse: 3,
   PermissionRequest: 1,
   PostToolUse: 9,
   PostToolUseFailure: 6,
@@ -186,6 +185,30 @@ describe('hook process budget (hooks/hooks.json through scripts/run.cjs)', () =>
     expect(runner.memoryHookPreCheck(utility, {})).toBe(0);
     expect(runner.memoryHookPreCheck(utility, { OMC_MEMORY_UTILITY: '1' })).toBeNull();
     expect(runner.memoryHookPreCheck(join(REPO_ROOT, 'scripts', 'post-tool-verifier.mjs'), {})).toBeNull();
+  });
+
+  it('run.cjs starts a memory hook child only when its switch is on', () => {
+    const runHook = (script: string, payload: Record<string, unknown>, extra: Record<string, string>) => spawnSync(process.execPath, [join(REPO_ROOT, 'scripts', 'run.cjs'), join(REPO_ROOT, 'scripts', script)], {
+      cwd: REPO_ROOT,
+      env: { ...process.env, CLAUDE_PLUGIN_ROOT: REPO_ROOT, OMC_MEMORY_RECALL: '', OMC_MEMORY_CAPTURE: '', ...extra },
+      input: JSON.stringify(payload),
+      encoding: 'utf-8',
+      timeout: 30_000,
+    });
+    const promptPayload = { hook_event_name: 'UserPromptSubmit', session_id: 'budget-recall', cwd: REPO_ROOT, prompt: 'hi' };
+    const stopPayload = { hook_event_name: 'Stop', stop_hook_active: false, last_assistant_message: 'Done.' };
+
+    const recallOff = runHook('memory-recall.mjs', promptPayload, {});
+    expect(recallOff.status).toBe(0);
+    expect(recallOff.stdout).toBe('');
+
+    const captureOff = runHook('memory-capture.mjs', stopPayload, {});
+    expect(captureOff.status).toBe(0);
+    expect(captureOff.stdout).toBe('');
+
+    const captureOn = runHook('memory-capture.mjs', stopPayload, { OMC_MEMORY_CAPTURE: '1' });
+    expect(captureOn.status).toBe(0);
+    expect(JSON.parse(captureOn.stdout.trim())).toMatchObject({ continue: true });
   });
 
   it('registers only the state-checkpoint script and the recall list on PreCompact', () => {

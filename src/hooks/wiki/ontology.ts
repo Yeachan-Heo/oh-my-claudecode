@@ -2,7 +2,7 @@
  * Ontology of the claims (OMC_WIKI_CLAIMS=1): the kinds and relation types a claim may use.
  *
  * The built-in dictionary is DEFAULT_CLAIM_KINDS. .omc/wiki/ontology.json adds to it. Its canonical JSON has a
- * sha256 fingerprint; while the file exists, every claim write must name that fingerprint, so a change to the
+ * sha256 fingerprint; while the file exists, every write that adds or changes a claim record (add, correct, annotate) must name that fingerprint, so a change to the
  * vocabulary is seen by the writer. Relation types come from the Relations table of SCHEMA.md when there is one.
  */
 
