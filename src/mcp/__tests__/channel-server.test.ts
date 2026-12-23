@@ -412,7 +412,7 @@ describe('message_channel through the channel server entry', () => {
     vi.restoreAllMocks();
     // Shutdown removes its once-listeners when it fires; the signal and close listeners it leaves behind are removed here.
     sources.forEach(([emitter, event], index) => {
-      for (const listener of emitter.listeners(event)) {
+      for (const listener of emitter.listeners(event) as Array<(...args: any[]) => void>) {
         if (!listenersBefore[index].has(listener)) emitter.removeListener(event, listener);
       }
     });
