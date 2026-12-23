@@ -128,44 +128,64 @@ export function dispatch({ provider, prompt, cwd, env, timeoutMs = DISPATCH_TIME
   });
 }
 
-// A run of the secret alphabet, 8 characters or more: the shape of a secret, with or without a known prefix.
-const SECRET_SHAPED_RUN = /[A-Za-z0-9+/_=-]{8,}/g;
-// A plain configuration assignment: `NAME=value` or `name: value`, indented, after `export ` or `- ` if so.
-const PLAIN_ASSIGNMENT = /^[ \t]*(?:export[ \t]+|-[ \t]+)?[A-Za-z_][A-Za-z0-9_.-]*[ \t]*[=:](?!=)[ \t]*\S.*$/;
+// Source code files, by extension. Every other file (configuration, an unknown name, no extension) takes the configuration rules.
+const CODE_EXTENSIONS = new Set(['ts', 'tsx', 'js', 'jsx', 'mjs', 'cjs', 'mts', 'cts', 'py', 'go', 'rs', 'java', 'kt', 'rb', 'php', 'c', 'h', 'cc', 'cpp', 'hpp', 'cs', 'swift', 'scala']);
+// A quoted text in double quotes, apostrophes or backticks.
+const QUOTED_TEXT = /(["'`])([^"'`\r\n]*)\1/g;
+// A URL with a user part before its `@`, where a password may stand.
+const URL_CREDENTIAL = /:\/\/\S*@/;
 
-// True when the text holds a run of the secret shape that has a letter and a digit.
-function hasSecretShape(text) {
-  return (text.match(SECRET_SHAPED_RUN) ?? []).some((run) => /[A-Za-z]/.test(run) && /[0-9]/.test(run));
+// True when a path from a diff header names a source code file.
+function isCodePath(path) {
+  const name = path.slice(path.lastIndexOf('/') + 1);
+  const dot = name.lastIndexOf('.');
+  return dot > 0 && CODE_EXTENSIONS.has(name.slice(dot + 1));
 }
 
-// True when a quoted string of the text holds a run of the secret shape.
+// True when a quoted text of the line has 8 or more characters that are not white space, with a letter and a digit.
 function hasQuotedSecretShape(text) {
-  return [...text.matchAll(/(["'])([^"'\r\n]*)\1/g)].some((match) => hasSecretShape(match[2]));
+  return [...text.matchAll(QUOTED_TEXT)].some(([, , content]) => {
+    const chars = content.replace(/\s/g, '');
+    return chars.length >= 8 && /[A-Za-z]/.test(chars) && /[0-9]/.test(chars);
+  });
 }
 
-// One diff line, read without its marker. A line with no secret shape stays as it is, so ordinary code is not touched. A secret
-// shape in quotes, or a plain assignment that does not end in `;` or `)`, takes the full rules. Any other line takes only the
-// high-confidence rules, which hold to the shapes they can read as certain.
-function maskDiffLine(body) {
-  if (!hasSecretShape(body)) return body;
-  const assignment = PLAIN_ASSIGNMENT.test(body) && !/[;)][ \t]*$/.test(body);
-  return hasQuotedSecretShape(body) || assignment ? maskSecrets(body) : maskHighConfidenceSecrets(body);
+// One line of a code file. A quoted secret shape takes the full rules. A line with no digit and no URL credential stays as it is,
+// so ordinary code is not touched; any other line takes the high-confidence rules.
+function maskCodeLine(text) {
+  if (hasQuotedSecretShape(text)) return maskSecrets(text);
+  if (!/[0-9]/.test(text) && !URL_CREDENTIAL.test(text)) return text;
+  return maskHighConfidenceSecrets(text);
 }
 
-// Masks the secrets of a diff. Each line is read without its diff marker (`+`, `-` or a space); see maskDiffLine. A private key
-// block runs at most to the end of its hunk: a `diff --git` or `@@` line starts the next one.
+// One diff line, read without its marker. The final CR is taken off before the rules and put back after them. A hunk header keeps
+// its `@@ ... @@` range; the text after it is read as a line of the file. A configuration line takes the full rules, with no gate.
+function maskDiffLine(line, code) {
+  const cr = line.endsWith('\r') ? '\r' : '';
+  const body = line.slice(0, line.length - cr.length);
+  const range = /^@@ [^@]*@@ ?/.exec(body)?.[0] ?? '';
+  const text = body.slice(range.length);
+  return range + (code ? maskCodeLine(text) : maskSecrets(text)) + cr;
+}
+
+// Masks the secrets of a diff. A hunk takes its file from the `diff --git` line that starts it, and that file decides the rules of each
+// line (see maskDiffLine). Each line is read without its diff marker (`+`, `-` or a space). A private key block runs at most to the end
+// of its hunk: a `diff --git` or `@@` line starts the next one.
 export function maskDiff(diff) {
+  let code = false;
   return diff
     .split(/(?=^(?:@@|diff --git))/m)
     .map((hunk) => {
       // A key block that runs to the end of the hunk takes the hunk's last newline with it, so the newline is put back.
       const end = hunk.endsWith('\n') ? '\n' : '';
+      const lines = maskPrivateKeys(end ? hunk.slice(0, -1) : hunk).split('\n');
+      const header = /^diff --git a\/.* b\/(.*?)\r?$/.exec(lines[0]);
+      if (header) code = isCodePath(header[1]);
       return (
-        maskPrivateKeys(end ? hunk.slice(0, -1) : hunk)
-          .split('\n')
+        lines
           .map((line) => {
             const marker = /^[+\- ]/.test(line) ? line[0] : '';
-            return marker + maskDiffLine(line.slice(marker.length));
+            return marker + maskDiffLine(line.slice(marker.length), code);
           })
           .join('\n') + end
       );

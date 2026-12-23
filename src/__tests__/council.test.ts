@@ -95,6 +95,7 @@ describe('provider argument helpers used by omc council', () => {
 describe('council diff masking', () => {
   it('keeps ordinary code that names a key, a token or a password unchanged', () => {
     const diff = [
+      'diff --git a/src/auth.ts b/src/auth.ts',
       '@@ -1,3 +1,4 @@',
       '+const key = item.id;',
       '+key: string;',
@@ -107,6 +108,10 @@ describe('council diff masking', () => {
   });
 
   const MARKERS = ['+', '-', ' '];
+  // One hunk that changes one line of a file. The file name in the header decides the rules: .ts is source code, while .env, .yml and
+  // .properties are configuration.
+  const hunkOf = (file: string, line: string, marker = '+') =>
+    `diff --git a/${file} b/${file}\n--- a/${file}\n+++ b/${file}\n@@ -1 +1 @@\n${marker}${line}\n`;
   const ORDINARY_LINES = [
     'const key = item.id;',
     'key: string;',
@@ -116,36 +121,68 @@ describe('council diff masking', () => {
     'clearCookie: () => void;',
     'headers: { authorization: apiKey },',
     '// expects bearer authentication',
+    '  publicKey: Uint8Array,',
+    'token = response.oauth2_token',
+    'apiKey: process.env.S3_KEY_ID,',
+    'const key = item.sha256Value;',
   ];
-  // Each secret line with its secret value, which must go, and a name that must stay.
-  const SECRET_LINES: Array<[string, string, string]> = [
-    ['export DB_PASSWORD=Zq8vTr51xW', 'Zq8vTr51xW', 'DB_PASSWORD'],
-    ['  - POSTGRES_PASSWORD=Zq8vTr51xW', 'Zq8vTr51xW', 'POSTGRES_PASSWORD'],
+  const GITHUB_TOKEN = `ghp_${'a1'.repeat(18)}`;
+  // Each secret line of a source file with its secret value, which must go, and a name that must stay. A secret that is not quoted is
+  // not in this list: the rules of source code do not mask it (a known limit, see skills/council/references/runner.md).
+  const CODE_SECRET_LINES: Array<[string, string, string]> = [
     ['  API_KEY: "9f8a77c1d2e3"', '9f8a77c1d2e3', 'API_KEY'],
     ['const apiKey = "9f8a77c1d2e3";', '9f8a77c1d2e3', 'const apiKey'],
+    ['const apiKey = `9f8a77c1d2e3`;', '9f8a77c1d2e3', 'const apiKey'],
+    ['const apiKey = "9f8a77c1d2e3";\r', '9f8a77c1d2e3', 'const apiKey'],
     ['"client_secret": "Zq8vTr51xW",', 'Zq8vTr51xW', 'client_secret'],
-    ['aws_secret_access_key = wJalr7XUtnFEMI', 'wJalr7XUtnFEMI', 'aws_secret_access_key'],
     ['const google = "AIzaSyD9mKq3vT7xLp2wNc8rBh4YjE6uFgHs1Qa";', 'AIzaSyD9mKq3vT7xLp2wNc8rBh4YjE6uFgHs1Qa', 'const google'],
+    [`login(user, ${GITHUB_TOKEN});`, GITHUB_TOKEN, 'login(user'],
+  ];
+  // Each secret line of a configuration file (.env, .yml, .properties) with its secret value, which must go, and a name that must stay.
+  const CONFIG_SECRET_LINES: Array<[string, string, string, string]> = [
+    ['.env', 'export DB_PASSWORD=Zq8vTr51xW', 'Zq8vTr51xW', 'DB_PASSWORD'],
+    ['.env', 'DB_PASSWORD=P@ssw0rd!2024', 'P@ssw0rd!2024', 'DB_PASSWORD'],
+    ['.env', 'DATABASE_URL=postgres://app:Sup3r!pw@db.internal/app', 'Sup3r!pw', 'DATABASE_URL'],
+    ['.env', 'PASSWORD=correct-horse-battery', 'correct-horse-battery', 'PASSWORD'],
+    ['config/app.yml', '  - POSTGRES_PASSWORD=Zq8vTr51xW', 'Zq8vTr51xW', 'POSTGRES_PASSWORD'],
+    ['config/app.yml', '  password: "P@ssw0rd!2024"', 'P@ssw0rd!2024', 'password'],
+    ['config/app.properties', 'aws_secret_access_key = wJalr7XUtnFEMI', 'wJalr7XUtnFEMI', 'aws_secret_access_key'],
   ];
   it.each(MARKERS.flatMap((marker) => ORDINARY_LINES.map((line): [string, string] => [marker, line])))(
     'keeps the line %j unchanged',
     (marker, line) => {
-      const diff = `@@ -1 +1 @@\n${marker}${line}\n`;
+      const diff = hunkOf('src/auth.ts', line, marker);
       expect(maskDiff(diff)).toBe(diff);
     },
   );
-  it.each(MARKERS.flatMap((marker) => SECRET_LINES.map(([line, secret, name]): [string, string, string, string] => [marker, line, secret, name])))(
+  it.each(MARKERS.flatMap((marker) => CODE_SECRET_LINES.map(([line, secret, name]): [string, string, string, string] => [marker, line, secret, name])))(
     'masks the secret of the line %j and keeps its name',
     (marker, line, secret, name) => {
-      const masked = maskDiff(`@@ -1 +1 @@\n${marker}${line}\n`);
+      const masked = maskDiff(hunkOf('src/auth.ts', line, marker));
       expect(masked).not.toContain(secret);
       expect(masked).toContain(name);
-      expect(masked.split('\n')[1]?.[0]).toBe(marker);
+      expect(masked.split('\n')[4]?.[0]).toBe(marker);
+    },
+  );
+  it.each(
+    MARKERS.flatMap((marker) =>
+      CONFIG_SECRET_LINES.flatMap(([file, line, secret, name]) =>
+        ['', '\r'].map((cr): [string, string, string, string, string, string] => [marker, file, `${line}${cr}`, secret, name, cr]),
+      ),
+    ),
+  )(
+    'masks the secret of the configuration line %j and keeps its name and its CR',
+    (marker, file, line, secret, name, cr) => {
+      const masked = maskDiff(hunkOf(file, line, marker));
+      expect(masked).not.toContain(secret);
+      expect(masked).toContain(name);
+      expect(masked.split('\n')[4]?.[0]).toBe(marker);
+      expect(masked.split('\n')[4]?.endsWith(cr)).toBe(true);
     },
   );
 
   it('keeps the text BEGIN PRIVATE KEY without its END line unchanged', () => {
-    const diff = '@@ -1 +1 @@\n+const marker = "BEGIN PRIVATE KEY";\n+const next = 1;\n';
+    const diff = 'diff --git a/src/auth.ts b/src/auth.ts\n@@ -1 +1 @@\n+const marker = "BEGIN PRIVATE KEY";\n+const next = 1;\n';
     expect(maskDiff(diff)).toBe(diff);
   });
 
@@ -158,6 +195,7 @@ describe('council diff masking', () => {
 
   it('masks the body of a private key block and keeps the lines after its END line', () => {
     const diff = [
+      'diff --git a/src/keys.ts b/src/keys.ts',
       '@@ -0,0 +1,3 @@',
       '+-----BEGIN OPENSSH PRIVATE KEY-----',
       '+b3BlbnNzaC1rZXktdjEAAAAABG5vbmU',
@@ -195,8 +233,21 @@ describe('council diff masking', () => {
     ]);
   });
 
+  it('masks a configuration value after the range of a hunk header and keeps the range', () => {
+    const diff = 'diff --git a/.env b/.env\n--- a/.env\n+++ b/.env\n@@ -7,7 +7,7 @@ DB_PASSWORD=Zq8vTr51xW\n';
+    const masked = maskDiff(diff);
+    expect(masked).not.toContain('Zq8vTr51xW');
+    expect(masked).toContain('@@ -7,7 +7,7 @@ DB_PASSWORD=');
+  });
+
+  it('reads a file with no source extension as configuration and a source file as code', () => {
+    const line = 'const key = item.id;';
+    expect(maskDiff(hunkOf('Makefile', line))).toContain('key = ***');
+    expect(maskDiff(hunkOf('src/auth.ts', line))).toContain(`+${line}`);
+  });
+
   it('lets a quote of an ordinary added line pass the grounding check', () => {
-    const text = maskDiff('@@ -1 +1 @@\n+const key = item.id;\n');
+    const text = maskDiff('diff --git a/src/auth.ts b/src/auth.ts\n@@ -1 +1 @@\n+const key = item.id;\n');
     const result = verifyGrounding('The seat reads `const key = item.id;` here.', {
       sources: [{ name: 'git diff', text, doc: false }],
     });
