@@ -90,7 +90,7 @@ describe("SlackSocketClient", () => {
       client.stop();
     });
 
-    it.each(["invalid_auth", "not_authed", "token_revoked", "account_inactive", "missing_scope"])(
+    it.each(["invalid_auth", "not_authed", "token_revoked", "account_inactive", "missing_scope", "not_allowed_token_type", "token_expired", "no_permission"])(
       "rejects when Slack refuses the token with %s and failOnRefusal is set",
       async (error) => {
         mockFetchFailure(error);

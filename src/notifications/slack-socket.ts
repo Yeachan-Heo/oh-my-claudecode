@@ -414,7 +414,16 @@ import { redactTokens } from './redact.js';
 const API_TIMEOUT_MS = 10_000;
 
 /** Slack errors that refuse the app token for good. Any other error is transient and is retried. */
-const REFUSAL_ERRORS = new Set(['invalid_auth', 'not_authed', 'token_revoked', 'account_inactive', 'missing_scope']);
+const REFUSAL_ERRORS = new Set([
+  'invalid_auth',
+  'not_authed',
+  'token_revoked',
+  'account_inactive',
+  'missing_scope',
+  'not_allowed_token_type',
+  'token_expired',
+  'no_permission',
+]);
 
 /** Confirmation reaction timeout */
 const REACTION_TIMEOUT_MS = 5_000;
