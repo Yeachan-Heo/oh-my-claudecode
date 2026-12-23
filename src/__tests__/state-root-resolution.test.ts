@@ -856,10 +856,8 @@ describe('team state anchored at the repository root', () => {
     expect(teamOmcRoot(sub)).toBe(teamOmcRoot(repo));
   });
 
-  it.each([
-    ['inline fallback', {}],
-    ['dist branch', { CLAUDE_PLUGIN_ROOT: REPO_ROOT }],
-  ])('state-root.cjs %s resolves a subdirectory, the root and a linked worktree as the TypeScript root does', (_label, extraEnv) => {
+  it('state-root.cjs inline fallback resolves a subdirectory, the root and a linked worktree as the TypeScript root does', () => {
+    const extraEnv = {};
     const program = `require(${JSON.stringify(STATE_ROOT_CJS)}).resolveOmcStateRoot(process.argv[1]).then((r) => console.log(r), (e) => { console.error(e.message); process.exit(3); });`;
     const run = (dir: string): string => execFileSync(NODE, ['-e', program, dir], {
       encoding: 'utf-8',
@@ -869,5 +867,25 @@ describe('team state anchored at the repository root', () => {
     expect(run(sub)).toBe(join(realpathSync(repo), '.omc'));
     expect(run(repo)).toBe(join(realpathSync(repo), '.omc'));
     expect(run(linked)).toBe(join(realpathSync(linked), '.omc'));
+  });
+
+  it('state-root.cjs dist branch takes the anchor and getOmcRoot from dist/lib/worktree-paths.js', () => {
+    // The fake plugin ships its own dist/lib/worktree-paths.js, so no build is needed. The inline fallback would answer
+    // repo/.omc, so the expected value below can only come from the dist branch.
+    const plugin = join(tempDir, 'plugin');
+    const anchor = join(tempDir, 'dist-anchor');
+    mkdirSync(join(plugin, 'dist', 'lib'), { recursive: true });
+    writeFileSync(join(plugin, 'dist', 'lib', 'worktree-paths.js'), [
+      `exports.resolveSessionStateAnchor = () => ${JSON.stringify(anchor)};`,
+      "exports.getOmcRoot = (root) => require('node:path').join(root, 'omc-via-dist');",
+      '',
+    ].join('\n'));
+    const program = `require(${JSON.stringify(STATE_ROOT_CJS)}).resolveOmcStateRoot(process.argv[1]).then((r) => console.log(r), (e) => { console.error(e.message); process.exit(3); });`;
+    const out = execFileSync(NODE, ['-e', program, sub], {
+      encoding: 'utf-8',
+      env: { ...buildHookEnv(), HOME: tempDir, USERPROFILE: tempDir, CLAUDE_PLUGIN_ROOT: plugin },
+      timeout: 15000,
+    }).trim();
+    expect(out).toBe(join(anchor, 'omc-via-dist'));
   });
 });
