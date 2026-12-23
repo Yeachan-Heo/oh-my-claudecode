@@ -130,7 +130,8 @@ async function freeHits(root: string, query: string, now: number): Promise<FreeH
   if (!memoryIndexEnabled()) return [];
   let search: Awaited<ReturnType<typeof searchMemoryWiki>>;
   try {
-    search = await searchMemoryWiki(root, query, { limit: SEARCH_LIMIT, kinds: ['wiki'] });
+    // The search masks each preview before its window is cut, so a secret cut at the window start is still masked.
+    search = await searchMemoryWiki(root, query, { limit: SEARCH_LIMIT, kinds: ['wiki'], mask: redactSecrets });
   } catch {
     return [];
   }
@@ -145,7 +146,7 @@ async function freeHits(root: string, query: string, now: number): Promise<FreeH
     hits.push({
       id: match.doc.id,
       title: match.doc.title,
-      text: cpSlice(redactSecrets(match.preview.text), PREVIEW_CHARS),
+      text: cpSlice(match.preview.text, PREVIEW_CHARS),
       recall: page.frontmatter.recall === true,
     });
   }

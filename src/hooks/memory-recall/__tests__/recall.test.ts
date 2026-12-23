@@ -99,8 +99,9 @@ describe('gate and query', () => {
   });
 
   it('removes a code block longer than 4096 characters before the query is cut', () => {
-    const query = sanitizeQuery('```\n' + 'x'.repeat(5000) + '\n```\nhow did we deploy?');
-    expect(query).not.toContain('xxxx');
+    // Short words, so only the block removal (not the long-token rule) takes them out.
+    const query = sanitizeQuery('```\n' + 'const x; '.repeat(600) + '\n```\nhow did we deploy?');
+    expect(query).not.toContain('const x');
     expect(query).toContain('how did we deploy?');
   });
 
@@ -489,6 +490,13 @@ describe('approved items, reminders and the deadline', () => {
     expect([...query].length).toBeLessThanOrEqual(512);
   });
 
+  it('masks a dotted JWT and stays linear on a run of eyJ and dashes with no dot', () => {
+    expect(sanitizeQuery('jwt eyJhbGciOi.eyJzdWIiOi.SflKxwRJ end')).toBe('jwt [redacted] end');
+    const started = Date.now();
+    expect(sanitizeQuery('eyJ-'.repeat(100_000))).toBe('[redacted]');
+    expect(Date.now() - started).toBeLessThan(2000);
+  });
+
   it('reads the judge key only from an OMC_ variable', () => {
     const base = { OMC_MEMORY_JUDGE_URL: 'https://judge.example/v1/chat' };
     expect(judgeConfigFrom({ ...base, OMC_MEMORY_JUDGE_KEY_ENV: 'GITHUB_TOKEN', GITHUB_TOKEN: 'ghp_secret' })?.key).toBeNull();
@@ -594,6 +602,9 @@ describe('judge and reranker addresses and requests', () => {
       'https://[fd00::1]/v1',
       'https://[::ffff:10.0.0.1]/v1',
       'https://localhost/v1',
+      'https://localhost./v1',
+      'https://api.localhost/v1',
+      'http://x.localhost:8000/v1',
       'http://10.0.0.1:8000/v1',
       'http://[fe80::1]:8000/v1',
     ]) {
@@ -634,6 +645,81 @@ describe('judge and reranker addresses and requests', () => {
         expect(body).not.toContain(secret);
         expect(body).toContain('[redacted]');
       }
+    } finally {
+      fetchSpy.mockRestore();
+    }
+  });
+});
+
+describe('secrets in previews and hints are masked before the window is cut', () => {
+  const TOKEN = 'Q1w2E3r4T5y6U7i8O9p0A1s2D3f4G5h6';
+  const JUDGE_ENV = { ...ON, OMC_MEMORY_JUDGE_URL: 'http://127.0.0.1:9/judge' };
+
+  function judgeAnswer(content: string): Response {
+    return new Response(JSON.stringify({ choices: [{ message: { content } }] }));
+  }
+
+  it('masks a secret whose key lies before the preview window, before the judge reads it', async () => {
+    const savedIndex = process.env.OMC_MEMORY_INDEX;
+    process.env.OMC_MEMORY_INDEX = '1';
+    const secret = 'hunter2SECRETVALUE';
+    // The 500-character window starts 200 characters before `deploy`, at the first character of the value after `password=`.
+    writePage(root, wikiPage('checklist.md', 'Deploy checklist', `Intro. password=${secret} ${'ok '.repeat(60)} deploy ${'ok '.repeat(150)}`, { recall: true }));
+    const bodies: string[] = [];
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async (_url, init) => {
+      bodies.push(String(init?.body ?? ''));
+      return judgeAnswer('{"verdicts":[{"n":1,"verdict":"relevant"}]}');
+    });
+    try {
+      const result = await runRecall({ root, sessionId: SESSION, prompt: PAST_PROMPT, env: JUDGE_ENV, now: Date.now() });
+      expect(bodies.length).toBeGreaterThan(0);
+      for (const text of [...bodies, result.context ?? '']) expect(text).not.toContain(secret);
+      expect(bodies.join('')).toContain('[redacted]');
+    } finally {
+      fetchSpy.mockRestore();
+      if (savedIndex === undefined) delete process.env.OMC_MEMORY_INDEX;
+      else process.env.OMC_MEMORY_INDEX = savedIndex;
+    }
+  });
+
+  it('masks a token that a 220-character preview cut would split', async () => {
+    const savedIndex = process.env.OMC_MEMORY_INDEX;
+    process.env.OMC_MEMORY_INDEX = '1';
+    // The token starts at index 193, so a 220-character cut before masking would leave its first 27 characters.
+    writePage(root, wikiPage('checklist.md', 'Deploy checklist', `Deploy ${'ok '.repeat(62)}${TOKEN} end of notes ${'ok '.repeat(80)}`, { recall: true }));
+    const bodies: string[] = [];
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async (_url, init) => {
+      bodies.push(String(init?.body ?? ''));
+      return judgeAnswer('{"verdicts":[{"n":1,"verdict":"relevant"}]}');
+    });
+    try {
+      const result = await runRecall({ root, sessionId: SESSION, prompt: PAST_PROMPT, env: JUDGE_ENV, now: Date.now() });
+      expect(bodies.length).toBeGreaterThan(0);
+      for (const text of [...bodies, result.context ?? '']) expect(text).not.toContain(TOKEN.slice(0, 10));
+      expect(bodies.join('')).toContain('[redacted]');
+    } finally {
+      fetchSpy.mockRestore();
+      if (savedIndex === undefined) delete process.env.OMC_MEMORY_INDEX;
+      else process.env.OMC_MEMORY_INDEX = savedIndex;
+    }
+  });
+
+  it('masks a token that the 500-character hint cut would split', async () => {
+    // The token starts at index 480, so a 500-character cut before masking would leave its first 20 characters.
+    const summary = `Deploy checklist. ${'ok '.repeat(154)}${TOKEN} end`;
+    // The first run records the candidates seen so far; the page written next is new to the hint.
+    await runRecall({ root, sessionId: SESSION, prompt: PAST_PROMPT, env: ON, now: Date.now() });
+    writePage(root, wikiPage('deploy.md', 'Deploy', 'Deploy notes in full.', { recall: true, recall_summary: summary }));
+    const bodies: string[] = [];
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async (_url, init) => {
+      bodies.push(String(init?.body ?? ''));
+      return judgeAnswer('{"changes":true,"sentence":"ok"}');
+    });
+    try {
+      await runRecall({ root, sessionId: SESSION, prompt: PAST_PROMPT, env: JUDGE_ENV, now: Date.now() });
+      expect(bodies.length).toBeGreaterThan(0);
+      for (const body of bodies) expect(body).not.toContain(TOKEN.slice(0, 10));
+      expect(bodies.join('')).toContain('[redacted]');
     } finally {
       fetchSpy.mockRestore();
     }

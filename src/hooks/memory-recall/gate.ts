@@ -68,7 +68,10 @@ const SECRET_OPTION = /(--?(?:passw(?:or)?d|pwd|token|secret|api-?key))(?:=|\s+)
 const URL_PASSWORD = /(:\/\/[^\s:/@]+:)[^\s@/]+(@)/g;
 const BEARER = /Bearer\s+[A-Za-z0-9._~+/=-]+/gi;
 const BASIC_AUTH = /Basic\s+[A-Za-z0-9+/]+=*/g;
-const JWT = /\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+/g;
+// A JWT: `eyJ`, then dot-separated segments. The second alternative takes the whole run of token characters when there is
+// no second dot, so the scan does not restart inside the run (linear, as the JWT rule of scripts/lib/jev-mask.mjs). Such a
+// run is not a JWT and is kept as it is.
+const JWT = /\beyJ(?:[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+|[A-Za-z0-9_-]*)/g;
 const AWS_KEY = /\bAKIA[0-9A-Z]{16}\b/g;
 const LONG_TOKEN = /[A-Za-z0-9_-]{32,}/g;
 
@@ -80,7 +83,7 @@ export function redactSecrets(text: string): string {
     .replace(URL_PASSWORD, '$1[redacted]$2')
     .replace(BEARER, '[redacted]')
     .replace(BASIC_AUTH, '[redacted]')
-    .replace(JWT, '[redacted]')
+    .replace(JWT, (match) => (match.includes('.') ? '[redacted]' : match))
     .replace(AWS_KEY, '[redacted]')
     .replace(LONG_TOKEN, '[redacted]');
 }

@@ -62,6 +62,9 @@ export function endpointAllowed(raw: string): boolean {
   } catch {
     return false;
   }
+  // `localhost` is refused under every spelling: with a trailing dot, or as a `.localhost` name.
+  const host = url.hostname.replace(/\.$/, '');
+  if (host === 'localhost' || host.endsWith('.localhost')) return false;
   if (LOOPBACK_LITERALS.has(url.hostname)) return url.protocol === 'http:' || url.protocol === 'https:';
   if (url.protocol !== 'https:' || !validateUrlForSSRF(raw).allowed) return false;
   const literal = url.hostname.replace(/^\[(.*)\]$/, '$1');
