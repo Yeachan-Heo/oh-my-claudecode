@@ -697,11 +697,17 @@ const INCLUDE_VALUE = /(?:^|')include(?:if)?\./i;
 const CONFIG_READ_OPTIONS = new Set(['--get', '--get-all', '--get-regexp', '--get-urlmatch', '--get-color', '--get-colorbool', '--list', '-l']);
 const CONFIG_WRITE_OPTIONS = new Set(['--add', '--replace-all', '--unset', '--unset-all', '--rename-section', '--remove-section', '--edit', '-e']);
 
+// Options after which every word of git config may be a key: one that takes a word of its own (-f FILE, --blob BLOB), or that names two sections
+// (--rename-section, --remove-section). Their words are read as keys; after any other option only the first word is the key.
+const CONFIG_ALL_WORDS_KEYS = new Set(['-f', '--file', '--blob', '--type', '--comment', '--default', '--value', '--rename-section', '--remove-section']);
+
 // The arguments of git config that write a key defining an alias or an include. A read (--get, --list) writes nothing, and a key with no value is a read.
+// The key is the first word (git config KEY VALUE): a word after it is a value, so a value the guard cannot read (git config user.name "$NAME") is not a key.
 function writesSourceKey(args) {
   if (args.some((arg) => CONFIG_READ_OPTIONS.has(arg))) return false;
-  const keys = args.filter((arg) => !arg.startsWith('-'));
-  const writes = keys.length >= 2 || args.some((arg) => CONFIG_WRITE_OPTIONS.has(arg));
+  const words = args.filter((arg) => !arg.startsWith('-'));
+  const writes = words.length >= 2 || args.some((arg) => CONFIG_WRITE_OPTIONS.has(arg));
+  const keys = args.some((arg) => CONFIG_ALL_WORDS_KEYS.has(arg)) ? words : words.slice(0, 1);
   return writes && keys.some((key) => SOURCE_KEY.test(key) || unreadableName(key));
 }
 
@@ -789,13 +795,25 @@ function writesConfigSource(commands) {
   }
 }
 
+// The wrappers that run their command in this shell: command, builtin and time (a { } group is skipped by commandStart). Another wrapper runs its command
+// in a child process, where an assignment does not reach the commands after it.
+const IN_SHELL_WRAPPERS = new Set(['command', 'builtin', 'time']);
+
+// Whether a simple command runs an eval text in this shell: eval is its command word, and the words before it are only assignments, keywords, and the
+// wrappers above (command eval, builtin eval, time eval, { eval; }).
+function runsInShell(words) {
+  const command = commandStart(words);
+  if (command?.executable !== 'eval') return false;
+  return !words.slice(0, command.index).some((word) => Object.hasOwn(GIT_WRAPPERS, word) && !IN_SHELL_WRAPPERS.has(word));
+}
+
 function writesConfigSourceAt(commands, depth, child) {
   return commands.some((words) => {
     if (configWrite(words) || (!child && setsShellSource(words)) || depth >= GIT_ALIAS_DEPTH) return true;
     const text = shellCommand(words);
     if (text === null || text.includes(OVERSIZED)) return false;
     if (text.includes(INPUT_TEXT) || text.includes(UNDECODED)) return true;
-    const inShell = words[skipPrefix(words, 0)] === 'eval';
+    const inShell = runsInShell(words);
     return writesConfigSourceAt(shellCommands(text), depth + 1, child || !inShell);
   });
 }

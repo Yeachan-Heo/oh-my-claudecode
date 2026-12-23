@@ -951,6 +951,14 @@ describe('git-guardrails hook', () => {
     ['git -c alias.c=\'commit -n\' c -m x', 'git commit --no-verify'],
     // GIT_CONFIG_PARAMETERS as git writes the key and the value apart.
     ['GIT_CONFIG_PARAMETERS="\'alias.r\'=\'reset --hard\'" git r', 'git reset --hard'],
+    // An eval text runs in this shell, also behind command, builtin, time or a { } group: a config location it sets reaches the git command after it.
+    ['eval "export HOME=/tmp/h"; git x', 'git alias to inspect'],
+    ['command eval "export HOME=/tmp/h"; git x', 'git alias to inspect'],
+    ['builtin eval "export HOME=/tmp/h"; git x', 'git alias to inspect'],
+    ['time eval "export HOME=/tmp/h"; git x', 'git alias to inspect'],
+    ['{ eval "export HOME=/tmp/h"; }; git x', 'git alias to inspect'],
+    // The key of a config write is the first word: a key a shell may expand is refused, whatever the words after it are.
+    ['sh -c \'git config "$NAME" push\'; git lfs pull', 'git alias to inspect'],
   ];
 
   it.each(destructive)('blocks %s', async (command, label) => {
@@ -967,6 +975,20 @@ describe('git-guardrails hook', () => {
     expect(result.stderr).toContain('Run the commit without --no-verify or -n');
     expect(result.stderr).not.toContain('destroys or publishes');
   });
+
+  // Forty substitutions nested in unquoted here-document bodies, each with an assignment of its own: the innermost git push is read, and the guard answers
+  // within the hook's time limit (hooks/hooks.json: 20 s for git-guardrails.mjs). The depth is under the tokenizer's nesting limit (MAX_NESTING, 64).
+  it('reads forty nested substitutions in unquoted here-documents within the hook time limit', async () => {
+    let text = 'git push origin main';
+    for (let level = 39; level >= 0; level -= 1) {
+      text = `cat <<E${level}\n$(V${level}=${level} ${text}\n)\nE${level}`;
+    }
+    const started = Date.now();
+    const result = await runHook(text, enabled);
+    expect(Date.now() - started).toBeLessThan(20_000);
+    expect(result.code).toBe(2);
+    expect(result.stderr).toContain('blocked "git push"');
+  }, 30_000);
 
   // Each level runs the alias with one more word, so the text changes at every level: only the depth limit or the scan budget ends the chain.
   it('refuses an alias chain that grows at every level', async () => {
@@ -1000,6 +1022,10 @@ describe('git-guardrails hook', () => {
     // The contrasts of the wrappers above: the wrapper is skipped and the command behind it is not destructive, or it is not git.
     // Git config on the command line that defines no destructive alias, or an alias the command does not run.
     'git -c user.name=x commit',
+    // A value after the key of a config write is not a key: only the first word is read as the key.
+    'sh -c \'git config user.name "$NAME"\'; git lfs pull',
+    // A wrapper that is not in this shell (sudo) runs eval in a child process, so its assignment does not reach git x.
+    'sudo eval "export HOME=/tmp/h"; git x',
     'git reset --soft HEAD~1',
     'git -c alias.l=\'log --oneline\' l',
     'git -c alias.r=\'reset --hard\' status',
