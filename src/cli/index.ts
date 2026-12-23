@@ -2092,7 +2092,7 @@ Examples:
   .action(async (_options, command) => {
     const exitCode = await presenceCommand({ json: command.optsWithGlobals().json ?? false });
     process.exit(exitCode);
-    });
+  });
 
 // Authority-surface precheck of a pull request, read through gh (exit 3: a maintainer decides before review).
 program
