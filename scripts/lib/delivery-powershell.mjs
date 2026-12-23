@@ -396,7 +396,13 @@ function movesHeadOf(sub, rest) {
   if (sub === 'symbolic-ref') {
     return rest.some((word) => word.text === '-d' || word.text === '--delete') || rest.filter((word) => !word.text.startsWith('-')).length >= 2;
   }
-  return sub === 'fetch' && rest.some((word) => word.text === '--update-head-ok');
+  return sub === 'fetch' && rest.some((word) => fetchMovesHead(word.text));
+}
+
+// The fetch words that move the branch HEAD names: the same as fetchMovesHead in git-guardrails.mjs (-u in a cluster of short options, --update-head-ok
+// and any prefix of it from --update-h on).
+function fetchMovesHead(text) {
+  return /^-[^-]*u/.test(text) || (text.startsWith('--update-h') && '--update-head-ok'.startsWith(text));
 }
 
 // The gh call of one command: its top-level word, then its subcommand. Flags may stand before the subcommand (gh pr -R repo merge),

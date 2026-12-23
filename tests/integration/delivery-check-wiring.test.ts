@@ -376,6 +376,10 @@ describe('deliveryTargets', () => {
     ['a merge after a variable holds the gh pr action', 'gh pr "$a" 7', 'merge'],
     ['a push that a substitution of echo names', 'git $(echo push) origin main', 'push'],
     ['a subcommand substitution of two commands', 'git $(printf p; echo ush) origin main', 'push'],
+    ['a subcommand variable after a variable program', '"$P/git" $sub origin main', 'push'],
+    ['a push that a substitution of echo names after a variable program', '"$P/git" $(echo push) origin main', 'push'],
+    ['a push after a variable program and a -C option', '"$DIR/git" -C "$d" push origin main', 'push'],
+    ['a merge that a substitution of echo names after a variable gh program', '"$P/gh" pr $(echo merge) 7', 'merge'],
   ])('refuses %s as an unread %s target', (_name, command, stage) => {
     expect(deliveryTargets(command, '/here').some((target) => target.unread === true && target.stage === stage)).toBe(true);
   });
@@ -386,6 +390,9 @@ describe('deliveryTargets', () => {
     ['a log of a range held in a variable', 'git log $range'],
     ['a status in a directory held in a variable', 'git -C "$d" status'],
     ['a diff of two variables', 'git diff $a $b'],
+    ['a push argument of find after a variable path', 'find "$DIR" -name push'],
+    ['a merge argument of a script held in a variable', '"$PY" x.py merge'],
+    ['a grep for push after a variable git program', '"$P/git" log --grep push'],
   ])('does not read %s as a push or merge', (_name, command) => {
     expect(deliveryTargets(command, '/here')).toEqual([]);
   });

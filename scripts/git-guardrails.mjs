@@ -1588,6 +1588,12 @@ function isGhPrMerge(tokens) {
 // update-ref and fast-import write refs; symbolic-ref moves HEAD when it sets or deletes a ref, and only reads it with one name (symbolic-ref --short HEAD);
 // fetch moves the branch HEAD names only with --update-head-ok.
 const HEAD_MOVES = new Set(['commit', 'merge', 'rebase', 'cherry-pick', 'revert', 'am', 'pull', 'reset', 'checkout', 'switch', 'update-ref', 'fast-import', 'symbolic-ref']);
+// The fetch words that move the branch HEAD names: --update-head-ok (-u), its long form and any prefix git reads it by (--update-head, from --update-h on),
+// and -u in a cluster of short options (-fu). --no-update-head-ok does not.
+function fetchMovesHead(word) {
+  return /^-[^-]*u/.test(word) || (word.startsWith('--update-h') && '--update-head-ok'.startsWith(word));
+}
+
 function movesHead(tokens) {
   if (ghPrAction(tokens) === 'checkout') return true;
   const command = commandStart(tokens);
@@ -1595,7 +1601,7 @@ function movesHead(tokens) {
   const invocation = gitInvocation(tokens);
   if (!invocation || invocation.label) return false;
   const { subcommand, args } = invocation;
-  if (subcommand === 'fetch') return args.includes('--update-head-ok');
+  if (subcommand === 'fetch') return args.some(fetchMovesHead);
   if (!HEAD_MOVES.has(subcommand)) return false;
   if ((subcommand === 'checkout' || subcommand === 'reset') && args.includes('--')) return false;
   if (subcommand === 'symbolic-ref') return args.includes('-d') || args.includes('--delete') || args.filter((word) => !word.startsWith('-')).length >= 2;
@@ -1868,6 +1874,23 @@ function substitutionResult(text) {
   const match = READABLE_SUBSTITUTION.exec(text);
   return match === null ? null : (match[1] ?? match[2] ?? '');
 }
+// The last segment of a program word (after the last / or \) ends in a variable, or in git or gh: only such a program makes its push or merge a hit.
+const PROGRAM_NAME_END = /(git|gh)(\.exe)?$/i;
+// The push or merge that stands in the subcommand position of a call whose program holds a parameter ($P/git push, $DOCKER push, "$P/gh" pr merge).
+// The subcommand position is the word after the program, after the global options of git, or the action after pr of gh. Null for any other word
+// (find "$DIR" -name push, "$PY" x.py merge) and for a program that is neither a variable nor ends in git or gh.
+function programParameterHit(words, command) {
+  const name = words[command.index].split(/[\\/]/).pop();
+  if (!PARAMETER_TEXT.test(name) && !PROGRAM_NAME_END.test(name)) return null;
+  if (command.executable === 'git') {
+    const invocation = gitInvocation(words);
+    const subcommand = invocation && !invocation.label ? invocation.subcommand : null;
+    return subcommand === 'push' || subcommand === 'merge' ? subcommand : null;
+  }
+  if (command.executable === 'gh' || command.executable === 'gh.exe') return ghPrAction(words) === 'merge' ? 'merge' : null;
+  const subcommand = words[command.index + 1];
+  return subcommand === 'push' || subcommand === 'merge' ? subcommand : null;
+}
 // True when words name a push argument: a separate word equal to push, also after an option (`git --no-pager push`, `git -p push`). The guard does not know
 // which options take a value, so `--event push` and `--grep push` count too: the refusal is an unread target, not a claim that they push. `src/push.test.ts`
 // and `--no-push` are other words and do not count.
@@ -1881,11 +1904,12 @@ function namesPushArgument(words) {
 function substitutedStage(words) {
   const at = skipPrefix(words, 0);
   if (at >= words.length) return null;
-  // A parameter in the command word (the program, after its wrappers): a push or merge after it is unread, whatever the variable holds ($g push, "$g" merge).
+  // A parameter in the command word (the program, after its wrappers): what runs is unread. A push or merge in its subcommand position is a hit
+  // (programParameterHit); any other call goes on to the subcommand rules below.
   const command = commandStart(words);
   if (command && !command.label && PARAMETER_TEXT.test(words[command.index])) {
-    if (namesPushArgument(words)) return 'push';
-    return words.includes('merge') ? 'merge' : null;
+    const hit = programParameterHit(words, command);
+    if (hit !== null) return hit;
   }
   if (SUBSTITUTED_TEXT.test(words[at])) return namesPushArgument(words.slice(at)) ? 'push' : null;
   const invocation = gitInvocation(words);

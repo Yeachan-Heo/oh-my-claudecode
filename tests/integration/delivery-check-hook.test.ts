@@ -377,6 +377,9 @@ describe('delivery check hook', () => {
     ['an update-ref of HEAD', 'git update-ref HEAD HEAD^ && git push origin main'],
     ['a symbolic-ref that sets HEAD', 'git symbolic-ref HEAD refs/heads/other && git push origin main'],
     ['a fetch that updates HEAD', 'git fetch . main:main --update-head-ok && git push origin main'],
+    ['a fetch that updates HEAD with -u', 'git fetch . main:main -u && git push origin main'],
+    ['a fetch that updates HEAD with -u in a cluster of short options', 'git fetch -fu . main:main && git push origin main'],
+    ['a fetch that updates HEAD with the --update-head prefix', 'git fetch . main:main --update-head && git push origin main'],
     ['a fast-import before a push', 'git fast-import < stream.txt && git push origin main'],
   ])('refuses %s before a push in the same call, without running the check', (_name, command) => {
     const repo = makeRepo();
@@ -623,6 +626,9 @@ describe('delivery check of PowerShell calls', () => {
     ['an update-ref of HEAD', 'git update-ref HEAD HEAD~1; git push origin main'],
     ['a symbolic-ref that sets HEAD', 'git symbolic-ref HEAD refs/heads/other; git push origin main'],
     ['a fetch that updates HEAD', 'git fetch . main:main --update-head-ok; git push origin main'],
+    ['a fetch that updates HEAD with -u', 'git fetch . main:main -u; git push origin main'],
+    ['a fetch that updates HEAD with -u in a cluster of short options', 'git fetch -fu . main:main; git push origin main'],
+    ['a fetch that updates HEAD with the --update-head prefix', 'git fetch . main:main --update-head; git push origin main'],
     ['a fast-import before a push', 'git fast-import; git push origin main'],
   ])('refuses %s before a push in the same call, without running the check', (_name, command) => {
     const repo = makeRepo();
@@ -631,6 +637,14 @@ describe('delivery check of PowerShell calls', () => {
     expect(run.status).toBe(2);
     expect(run.stderr).toContain('separate call');
     expect(() => readFileSync(record, 'utf8')).toThrow();
+  });
+
+  it('lets a fetch with --no-update-head-ok come before a push in the same call', () => {
+    const repo = makeRepo();
+    const { script, record } = recordingCheck({ verdict: 'accepted' });
+    const run = runHook(psPayload('git fetch --no-update-head-ok . main:main; git push origin main', repo), repo, { OMC_DELIVERY_CHECK_COMMAND: script });
+    expect(run.status).toBe(0);
+    expect(JSON.parse(JSON.parse(readFileSync(record, 'utf8')).stdin).cwd).toBe(repo);
   });
 
   it('lets a symbolic-ref that only reads HEAD come before a push in the same call', () => {
