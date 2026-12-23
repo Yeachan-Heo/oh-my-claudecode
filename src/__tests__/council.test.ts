@@ -524,15 +524,16 @@ describe('omc council run, wait and status', () => {
     writeFileSync(join(wd, 'docs', 'notes.md'), 'Notes.\n', 'utf8');
     git(['add', 'docs/notes.md']);
     git(['-c', 'user.name=test', '-c', 'user.email=test@example.invalid', 'commit', '-q', '-m', 'base']);
-    writeFileSync(join(wd, 'docs', 'notes.md'), 'Notes.\nUse the flag OMC_COUNCIL_LIMIT_STEP to set it.\n', 'utf8');
+    writeFileSync(join(wd, 'docs', 'notes.md'), 'Notes.\nconst step = OMC_COUNCIL_LIMIT_STEP;\n', 'utf8');
     const { summary } = await runCouncil(
       councilEnv({
         OMC_COUNCIL_REQUIRE_GROUNDED_APPROVE: '1',
-        COUNCIL_STUB_ANSWER: 'The notes say `Use the flag OMC_COUNCIL_LIMIT_STEP to set it.` here.\nVERDICT: APPROVE',
+        COUNCIL_STUB_ANSWER: 'The notes say `const step = OMC_COUNCIL_LIMIT_STEP;` here.\nVERDICT: APPROVE',
       }),
     );
     expect(summary?.quorum.valid).toBe(0);
     expect(summary?.seats[0].status).toBe('blind');
+    expect(summary?.seats[0].grounding.reason).toBe('ungrounded_approve');
   });
 
   it('shows the working-tree diff to every seat and the chair, cut at the limit with a marker', async () => {
