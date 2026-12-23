@@ -62,7 +62,7 @@ describe('sandbox tools: registration', () => {
     expect(tool.annotations?.destructiveHint).toBe(true);
   });
 
-  it('are hidden by OMC_DISABLE_TOOLS=sandbox and only by it', () => {
+  it('are hidden by OMC_DISABLE_TOOLS=sandbox-run and only by it', () => {
     const tools = buildAllTools(SANDBOX);
     const disabled = getEnabledTools('sandbox-run', tools).map((tool) => tool.name);
     expect(disabled).not.toContain('sandbox_run');
