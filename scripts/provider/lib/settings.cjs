@@ -636,9 +636,9 @@ function orgPolicyPaths(configDir, env = process.env, platform = process.platfor
   if (typeof override === 'string' && override.trim()) bases.push(resolve(override));
   return [...new Set(bases)].flatMap((base) => managedFilesOf(base)).concat(join(configDir, 'remote-settings.json'), ...hybridSettingsFiles(configDir), ...plists);
 }
-// Whether an organization policy source of the host exists (the paths of orgPolicyPaths). This module reads none of them, so the presence of one, whatever
-// it holds, makes the caller give up its judgment of the Read rules. A check that fails counts as present (no permission, an unreadable directory, a name
-// the system refuses), and so does every Windows host: its registry policy is not read, and no cheap proof that it is absent exists.
+// Whether an organization policy source of the host exists (the paths of orgPolicyPaths, and on Windows the registry values of registryPolicyPresent). This
+// module reads none of them, so the presence of one, whatever it holds, makes the caller give up its judgment of the Read rules. A check that fails counts
+// as present (no permission, an unreadable directory, a name the system refuses).
 const absentEntry = (e) => Boolean(e) && (e.code === 'ENOENT' || e.code === 'ENOTDIR');
 function entryPresent(file) {
   try { lstatSync(file); return true; } catch (e) { return !absentEntry(e); }
@@ -656,12 +656,39 @@ function wslHost(env, procVersion) {
 function readProcVersion() {
   try { return readFileSync('/proc/version', 'utf8'); } catch { return ''; }
 }
-// A WSL host is judged like a Windows host, and so is a host that names its policy folder through CLAUDE_CODE_MANAGED_SETTINGS_PATH (the folder is
-// not read here, so its presence counts). The organization policy paths are read through orgPolicyPaths.
-function orgPolicyPresent(configDir, env = process.env, platform = process.platform, procVersion = readProcVersion()) {
-  if (platform === 'win32' || wslHost(env, procVersion)) return true;
+// The registry keys of the Windows policy, HKLM first (managed-settings: "Windows HKLM registry" and "Windows HKCU registry"). The policy is the JSON text
+// in the `Settings` value of each key.
+const REGISTRY_POLICY_KEYS = ['HKLM\\SOFTWARE\\Policies\\ClaudeCode', 'HKCU\\SOFTWARE\\Policies\\ClaudeCode'];
+const REG_TIMEOUT_MS = 1000;
+// The state of one registry value, from the exit code of reg.exe alone (its messages depend on the language of the system): 0 when the value exists,
+// 1 when the key or the value is not found. A spawn error, a timeout, a signal or any other exit code is 'unknown'. `runner` takes the arguments of
+// spawnSync; the default is spawnSync, the tests pass their own.
+function registryValueState(key, valueName, env = process.env, runner = spawnSync) {
+  // The full path under the system root: a bare name would also be searched for in the working directory on Windows. No shell, no window.
+  const exe = win32Path.join(env.SystemRoot || 'C:\\Windows', 'System32', 'reg.exe');
+  try {
+    const result = runner(exe, ['query', key, '/v', valueName], { stdio: 'ignore', timeout: REG_TIMEOUT_MS, windowsHide: true });
+    if (result.error || result.signal) return 'unknown';
+    if (result.status === 0) return 'present';
+    if (result.status === 1) return 'absent';
+    return 'unknown';
+  } catch {
+    return 'unknown';
+  }
+}
+// Whether the Windows registry holds a policy: only 'absent' for both keys says no. Any other state for one key counts as present.
+function registryPolicyPresent(env, runner) {
+  return !REGISTRY_POLICY_KEYS.every((key) => registryValueState(key, 'Settings', env, runner) === 'absent');
+}
+// A WSL host counts as present whatever its files hold: the Windows policy chain applies there when wslInheritsWindowsSettings is set, and the docs do not
+// say how WSL reaches the Windows side, so that side is not checked from here. A host that names its policy folder through CLAUDE_CODE_MANAGED_SETTINGS_PATH
+// counts too (the folder is not read here). A Windows host is checked in its registry and then in its files like every other host. Nothing is kept between
+// calls: a policy added during a session is seen by the next call.
+function orgPolicyPresent(configDir, env = process.env, platform = process.platform, procVersion = readProcVersion(), runner = spawnSync) {
+  if (wslHost(env, procVersion)) return true;
   const policyFolder = env.CLAUDE_CODE_MANAGED_SETTINGS_PATH;
   if (typeof policyFolder === 'string' && policyFolder.trim()) return true;
+  if (platform === 'win32' && registryPolicyPresent(env, runner)) return true;
   try {
     let username;
     if (platform === 'darwin') { try { username = userInfo().username; } catch { username = undefined; } }
@@ -831,6 +858,7 @@ module.exports = {
   managedSettingsFiles,
   orgPolicyPaths,
   orgPolicyPresent,
+  registryValueState,
   addProjectRestrictions,
   anchorProjectRules,
   anchorProjectRulesFor,

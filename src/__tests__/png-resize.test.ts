@@ -10,12 +10,13 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { crc32, decodePng, downscaledReadInput, encodePng, imageMaxPx, pngSize, resizeRgba } from '../../scripts/lib/png-resize.mjs';
 
 const HOOK_PATH = join(process.cwd(), 'scripts', 'pre-tool-enforcer.mjs');
-// The hook makes no copy where orgPolicyPresent sees an organization policy source: every Windows host, a WSL host, a system managed settings
-// file, or CLAUDE_CODE_MANAGED_SETTINGS_PATH. The tests that expect a copy do not run there (copyOff); the Windows test below covers Windows.
+// The hook makes no copy where orgPolicyPresent sees an organization policy source: a WSL host, a system managed settings file, a Windows managed settings
+// file or registry value (HKLM or HKCU), or CLAUDE_CODE_MANAGED_SETTINGS_PATH. The tests that expect a copy do not run there (copyOff); on a machine with
+// no such source they run on Windows too.
 const onWin32 = process.platform === 'win32';
 const { orgPolicyPresent } = createRequire(import.meta.url)('../../scripts/provider/lib/settings.cjs');
 // Judged with the environment the hook child gets: runRead clears CLAUDE_CODE_MANAGED_SETTINGS_PATH and points the override at a file in a temporary home.
-const copyOff = onWin32 || orgPolicyPresent(join(tmpdir(), 'omc-png-resize-no-config'), { ...process.env, CLAUDE_CODE_MANAGED_SETTINGS_PATH: '', OMC_PROVIDER_MANAGED_SETTINGS_FILE: '' });
+const copyOff = orgPolicyPresent(join(tmpdir(), 'omc-png-resize-no-config'), { ...process.env, CLAUDE_CODE_MANAGED_SETTINGS_PATH: '', OMC_PROVIDER_MANAGED_SETTINGS_FILE: '' });
 
 function solid(width: number, height: number, rgba: [number, number, number, number]): { width: number; height: number; data: Uint8Array } {
   const data = new Uint8Array(width * height * 4);
@@ -113,9 +114,10 @@ describe('PreToolUse downscale of a full Read of a PNG (OMC_IMAGE_DOWNSCALE=1)',
     return path;
   }
 
-  it.runIf(onWin32)('gives the Read unchanged on Windows with the switch on and no policy source present', () => {
+  it.runIf(onWin32)('copies on Windows exactly when no policy source is present (the registry is asked for real)', () => {
     const source = writePng('win-wide.png', 2400, 1600);
-    expect(updatedInputOf(runRead({ file_path: source }, { OMC_IMAGE_DOWNSCALE: '1' }))).toBeUndefined();
+    const updated = updatedInputOf(runRead({ file_path: source }, { OMC_IMAGE_DOWNSCALE: '1' }));
+    expect(updated === undefined).toBe(copyOff);
   });
 
   it.skipIf(copyOff)('points a full Read of a PNG wider than the bound at a copy whose longer side is the bound', () => {
