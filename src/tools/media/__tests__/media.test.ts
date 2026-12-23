@@ -242,6 +242,7 @@ describe('media providers: settings, chain and adapters (08.2)', () => {
       polled = await ADAPTERS.command.poll(handle, { env });
     }
     if (polled.state !== 'failed') throw new Error('the command did not fail');
+    expect(providerMessage(new Error(polled.error), env)).toContain('[redacted]');
     expect(providerMessage(new Error(polled.error), env)).not.toMatch(/Q/);
   });
 
