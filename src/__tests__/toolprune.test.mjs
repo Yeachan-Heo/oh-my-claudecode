@@ -190,12 +190,6 @@ it('never proposes lsp_rename, which the refactor skill previews with', () => {
   expect(TOOLPRUNE_NEVER_PRUNED).toContain(rename);
 });
 
-function namedCandidates(guidance) {
-  return TOOLPRUNE_CANDIDATES
-    .map((name) => name.replace(TOOLPRUNE_MCP_PREFIX, ''))
-    .filter((bare) => new RegExp(`(?<![A-Za-z0-9])${bare}(?![A-Za-z0-9_])`).test(guidance));
-}
-
 function filesUnder(dir) {
   return readdirSync(dir, { withFileTypes: true }).flatMap((entry) =>
     entry.isDirectory() ? filesUnder(join(dir, entry.name)) : [join(dir, entry.name)],
