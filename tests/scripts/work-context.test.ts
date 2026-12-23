@@ -689,4 +689,12 @@ describe('keyword detector stage hints (OMC_STAGE_HINTS=1)', () => {
     expect(runKeywordHook(cwd, STACK_PROMPT, 'session-stage-path', env)).toContain('oh-my-claudecode:debug');
     expect(existsSync(log)).toBe(true);
   });
+
+  it('reads the project root for the hint when the session runs in a subdirectory', () => {
+    const root = fixtureProject();
+    writeFileSync(join(root, 'package.json'), '{}\n');
+    mkdirSync(join(root, 'docs'));
+    writeFileSync(join(root, 'docs', 'notes.md'), '# Notes\n');
+    expect(runKeywordHook(join(root, 'docs'), STACK_PROMPT, 'session-stage-subdir', ON)).toContain('oh-my-claudecode:debug');
+  });
 });

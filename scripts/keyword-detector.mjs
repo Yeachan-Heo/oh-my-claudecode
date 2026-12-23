@@ -2982,7 +2982,7 @@ async function main() {
           const { writePath } = await resolveSessionStatePathsForHook(directory, 'stage-hints', stageSessionId);
           const stageContext = detectWorkContext({
             prompt: cleanPrompt,
-            files: () => scanProjectFiles(directory),
+            files: () => scanProjectFiles(projectScanDirectory(directory)),
             state: readWorkContextMode(omcRoot),
           }).context;
           const stageNote = stageHintNoteFor(writePath, { prompt: cleanPrompt, context: stageContext });
