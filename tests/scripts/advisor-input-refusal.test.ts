@@ -5,9 +5,10 @@ import { fileURLToPath } from 'node:url';
 
 const REPO = join(fileURLToPath(import.meta.url), '..', '..', '..');
 const requireCjs = createRequire(import.meta.url);
-const { writeRefusal, verifyPath } = requireCjs(join(REPO, 'scripts', 'provider', 'lib', 'advisor-input.cjs')) as {
+const { writeRefusal, verifyPath, verifyTarget } = requireCjs(join(REPO, 'scripts', 'provider', 'lib', 'advisor-input.cjs')) as {
   writeRefusal: (raw: string, rel: string, env?: NodeJS.ProcessEnv) => string | null;
-  verifyPath: (raw: string, base: string, options: { realpathFn?: (p: string) => string; env?: NodeJS.ProcessEnv }) => { refusal?: string; real?: string };
+  verifyPath: (raw: string, base: string, options: { realpathFn?: (p: string) => string; env?: NodeJS.ProcessEnv; platform?: string }) => { refusal?: string; real?: string };
+  verifyTarget: (raw: string, base: string, options: { realpathFn?: (p: string) => string; env?: NodeJS.ProcessEnv; platform?: string }) => { refusal?: string; real?: string };
 };
 
 describe('advisor input: the name rules of a write', () => {
@@ -38,5 +39,21 @@ describe('advisor input: the name rules of a write', () => {
     const verdict = verifyPath('.omc./x.json', '/repo', { realpathFn: (p) => p });
 
     expect(verdict.refusal).toMatch(/component/);
+  });
+
+  // The drive letter is the only part of a Windows path compared without the case of the other segments: c: and C: are one volume.
+  it.each([['c:\\repo', 'C:\\repo\\out\\f.md'], ['C:\\repo', 'c:\\repo\\out\\f.md']])(
+    'accepts a target under base %s written with the other drive letter case %s, for verifyPath and verifyTarget alike',
+    (base, absolute) => {
+      const identity = (p: string) => p;
+      expect(verifyTarget(absolute, base, { realpathFn: identity, platform: 'win32' })).toEqual({ real: absolute });
+      expect(verifyPath(absolute, base, { realpathFn: identity, platform: 'win32' })).toEqual({ real: absolute });
+    },
+  );
+
+  it('still refuses a target on another drive, for verifyTarget', () => {
+    const verdict = verifyTarget('D:\\repo\\out\\f.md', 'c:\\repo', { realpathFn: (p) => p, platform: 'win32' });
+
+    expect(verdict.refusal).toMatch(/outside the worktree/);
   });
 });

@@ -103,6 +103,10 @@ const GIT_DIFF_FORMAT = ['--no-ext-diff', '--no-color', '--no-textconv', '--no-r
 // ' ', '+' or '-', and the line numbers depend on every context row.
 const GIT_DIFF_CONFIG = ['-c', 'diff.suppressBlankEmpty=false'];
 
+// The drive letter of a Windows path in upper case, so containment compares c: and C: as the same volume. The rest of the path
+// keeps its case: a native realpath returns the on-disk casing, and case-sensitive directories can hold distinct siblings.
+const driveCase = (p, platform) => (platform === 'win32' ? String(p).replace(/^([a-z]):/, (_, d) => `${d.toUpperCase()}:`) : p);
+
 // Verification of the path of a named file: the credential pattern on the raw path, then realpath (symlinks resolved),
 // which must lie under realpath(the base directory); the credential pattern again on the resolved path (a symlink target
 // or an 8.3 alias can spell a protected name the raw form hid); the components .git/.claude/.omc under the base and the
@@ -123,11 +127,8 @@ function verifyPath(raw, base, options = {}) {
   try { real = resolveReal(absolute); } catch { return { refusal: 'inaccessible (missing file, permissions or a broken symlink)' }; }
   let baseReal;
   try { baseReal = resolveReal(base); } catch { return { refusal: 'base directory inaccessible' }; }
-  // Containment is separator-aware the way the platform names paths. Native Windows realpath returns the actual on-disk
-  // casing, so compare segments case-sensitively (case-sensitive NTFS directories can hold distinct siblings); only the
-  // drive letter compares without case, since c: and C: name the same volume.
-  const driveCase = (p) => (platform === 'win32' ? String(p).replace(/^([a-z]):/, (_, d) => `${d.toUpperCase()}:`) : p);
-  if (!pathWithin(driveCase(real), driveCase(baseReal), platform, { caseInsensitive: false })) return { refusal: `outside the worktree (${base})` };
+  // Containment is separator-aware the way the platform names paths; segments compare case-sensitively (see driveCase).
+  if (!pathWithin(driveCase(real, platform), driveCase(baseReal, platform), platform, { caseInsensitive: false })) return { refusal: `outside the worktree (${base})` };
   // The resolved path can spell a credential name that the raw form hid (a Windows 8.3 alias, a symlink target).
   if (credentials.some((re) => caseless(re).test(real))) return { refusal: CREDENTIAL_REFUSAL };
   const rel = pathApi.relative(baseReal, real);
@@ -154,7 +155,7 @@ function verifyTarget(raw, base, { realpathFn, env = process.env, platform = pro
   let parent;
   try { baseReal = resolveReal(base); } catch { return { refusal: 'base directory inaccessible' }; }
   try { parent = resolveReal(pathApi.dirname(absolute)); } catch { return { refusal: 'the directory of the target does not exist or cannot be resolved' }; }
-  if (!pathWithin(parent, baseReal, platform, { caseInsensitive: false })) {
+  if (!pathWithin(driveCase(parent, platform), driveCase(baseReal, platform), platform, { caseInsensitive: false })) {
     return { refusal: `the directory of the target leads outside the worktree (${base}) through a symlink` };
   }
   const real = pathApi.join(parent, pathApi.basename(absolute));

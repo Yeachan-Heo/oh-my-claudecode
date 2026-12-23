@@ -1123,8 +1123,13 @@ describe.skipIf(process.platform === 'win32')('provider proxy', () => {
     expect(await pidNow()).toBe(first);
 
     write({ min_p: 0.2 });
-    expect((await boot()).out).not.toContain('already running');
-    expect(await pidNow()).not.toBe(first);
+    const restarted = await boot();
+    expect(restarted.code).toBe(0);
+    expect(restarted.out).not.toContain('already running');
+    const info = JSON.parse((await run(['status', '--json', '--profile', 'acme'], { env })).out);
+    expect(info.running).toBe(true);
+    expect(typeof info.pid).toBe('number');
+    expect(info.pid).not.toBe(first);
     expect((await run(['stop', '--profile', 'acme'], { env })).code).toBe(0);
   });
 

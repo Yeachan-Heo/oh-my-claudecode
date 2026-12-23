@@ -2433,8 +2433,9 @@ export async function commandStart(opts, env) {
       return EXIT.FAILURE;
     }
     if (health && (health.values ?? '') !== valuesOf(opts)) {
-      await stopServer(dir, state);
-      return false;
+      if (await stopServer(dir, state)) return null;
+      process.stderr.write(`provider-proxy: pid=${state.pid} runs other request values and could not be stopped; its state files are kept\n`);
+      return EXIT.FAILURE;
     }
     const limit = health ? health.limit : '?';
     const note = health && limit !== limitOf(opts) ? '; changing the limit requires stop and start' : '';

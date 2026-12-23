@@ -3,6 +3,7 @@
 // files stay and the stop is not reported as done. The signals to the server are mocked; the server itself is a
 // real child process, so that its state reads as a live proxy. No other pid is signalled.
 import { spawn } from 'node:child_process';
+import { createServer } from 'node:net';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -32,9 +33,26 @@ function startFakeServer() {
   return spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)', 'provider-proxy', '_serve'], { stdio: 'ignore' });
 }
 
-function writeState(dir, pid) {
+// A real process that answers GET /health with a document whose request values differ from the ones start is given, so start
+// must replace it. It prints ready once it listens.
+function startHealthServer(port) {
+  const script = "require('node:http').createServer((q, r) => { r.setHeader('content-type', 'application/json'); r.end(JSON.stringify({ translation: '', values: 'other-values', limit: 4 })); }).listen(Number(process.argv[3]), '127.0.0.1', () => process.stdout.write('ready\\n'));";
+  return spawn(process.execPath, ['-e', script, 'provider-proxy', '_serve', String(port)], { stdio: ['ignore', 'pipe', 'ignore'] });
+}
+
+function freePort() {
+  return new Promise((done) => {
+    const probe = createServer();
+    probe.listen(0, '127.0.0.1', () => {
+      const { port } = probe.address();
+      probe.close(() => done(port));
+    });
+  });
+}
+
+function writeState(dir, pid, port = 8787) {
   writeFileSync(join(dir, 'proxy.pid'), String(pid));
-  writeFileSync(join(dir, 'proxy.port'), '8787');
+  writeFileSync(join(dir, 'proxy.port'), String(port));
   writeFileSync(join(dir, 'proxy.target'), OWN_TARGET);
 }
 
@@ -158,6 +176,40 @@ describe.skipIf(process.platform === 'win32')('provider proxy: stop keeps a serv
         spawnGuard.refuse = false;
       }
       expect(out.stderr).toContain(`pid=${server.pid} runs another target and could not be stopped`);
+      expect(STATE_FILES.every((name) => existsSync(join(dir, name)))).toBe(true);
+    } finally {
+      server.kill('SIGKILL');
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }, 30000);
+
+  it('start: a server with other request values that cannot be stopped keeps its state, fails with a message, and no new server starts', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'proxy-start-values-'));
+    const port = await freePort();
+    const server = startHealthServer(port);
+    try {
+      await new Promise((done) => server.stdout.once('data', done));
+      writeState(dir, server.pid, port);
+      answerSignalsTo(server.pid, () => { throw errorWithCode('EPERM'); });
+      const out = captureOutput();
+      const opts = {
+        stateDir: dir,
+        upstream: { target: OWN_TARGET },
+        keySources: { env: 'PROXY_STOP_TEST_KEY' },
+        patternSources: [],
+        hostCheck: true,
+        clientToken: 'none',
+      };
+
+      spawnGuard.refuse = true;
+      try {
+        expect(await commandStart(opts, { PROXY_STOP_TEST_KEY: 'test-key' })).toBe(1);
+      } finally {
+        spawnGuard.refuse = false;
+      }
+      expect(out.stderr).toContain(`pid=${server.pid} runs other request values and could not be stopped`);
+      expect(out.stdout).not.toContain('already running');
+      expect(out.stdout).not.toContain('started');
       expect(STATE_FILES.every((name) => existsSync(join(dir, name)))).toBe(true);
     } finally {
       server.kill('SIGKILL');
