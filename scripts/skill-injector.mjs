@@ -83,16 +83,9 @@ function validateSessionId(sessionId) {
 
 // Find matching skills via the bridge (RECURSIVE discovery, persistent session cache)
 function findMatchingSkills(prompt, directory, sessionId) {
-  const matches = bridge.matchSkillsForInjection(prompt, directory, sessionId, {
+  return bridge.matchSkillsForInjection(prompt, directory, sessionId, {
     maxResults: MAX_SKILLS_PER_SESSION
   });
-
-  // Mark as injected via bridge
-  if (matches.length > 0) {
-    bridge.markSkillsInjected(sessionId, matches.map(s => s.path), directory);
-  }
-
-  return matches;
 }
 
 function compactText(text, maxChars) {
@@ -151,7 +144,7 @@ function formatSkillDescriptor(skill, sanitize = null) {
   ].filter(Boolean).join('\n'), MAX_LEARNED_SKILL_DESCRIPTOR_CHARS);
 }
 
-// Format skills for injection
+// Format skills for injection, returning only the skills whose descriptors fit the context budget.
 function formatSkillsMessage(skills, sanitize = null) {
   const header = [
     '<mnemosyne>',
@@ -164,6 +157,7 @@ function formatSkillsMessage(skills, sanitize = null) {
   const footer = '\n</mnemosyne>';
   const budget = MAX_LEARNED_SKILLS_CONTEXT_CHARS - header.length - footer.length;
   const descriptors = [];
+  const emitted = [];
   let used = 0;
 
   for (const skill of skills) {
@@ -178,10 +172,11 @@ function formatSkillsMessage(skills, sanitize = null) {
       break;
     }
     descriptors.push(`${separator}${descriptor}`);
+    emitted.push(skill);
     used += separator.length + descriptor.length;
   }
 
-  return `${header}${descriptors.join('')}${footer}`;
+  return { message: `${header}${descriptors.join('')}${footer}`, emitted };
 }
 
 // Opt-in text cleaning (OMC_CONTEXT_TEXT_SANITIZE=1 or true): the skill descriptors read from skill files are cleaned
@@ -210,7 +205,11 @@ async function learnedSkillsContext(data) {
 
   if (matchingSkills.length === 0) return '';
   const sanitize = await loadContextText();
-  return formatSkillsMessage(matchingSkills, sanitize);
+  const { message, emitted } = formatSkillsMessage(matchingSkills, sanitize);
+  if (emitted.length > 0) {
+    bridge.markSkillsInjected(sessionId, emitted.map(skill => skill.path), directory);
+  }
+  return message;
 }
 
 // Top-of-mind is off unless one of its sources is set. Its module is loaded only then, so with the switches off this
@@ -223,6 +222,11 @@ function topOfMindRequested() {
 
 // The blocks of one additionalContext field are joined with this separator.
 const CONTEXT_SEPARATOR = '\n\n';
+
+// The host field of one additionalContext is HOST_LIMIT of lib/top-of-mind.mjs. With the top-of-mind switch on, the media
+// step keeps TOP_OF_MIND_RESERVE_CHARS free (the default size of that block), so long transcripts cannot squeeze it out.
+const CONTEXT_CHARS = 9500;
+const TOP_OF_MIND_RESERVE_CHARS = 4000;
 
 // A failing top-of-mind block must not take the learned skills down with it.
 async function topOfMindContextFor(data, reservedChars) {
@@ -255,7 +259,9 @@ async function main() {
     // One additionalContext: the top-of-mind block first, then the learned skills, the code pointers and the media
     // context. The host caps the field, so the block gets the room that the others leave.
     const learned = await learnedSkillsContext(data).catch(() => '');
-    const media = (mediaOn ? await mediaContextOf(data) : null) || '';
+    const learnedUsed = learned ? learned.length + CONTEXT_SEPARATOR.length : 0;
+    const topReserved = topOfMindOn ? TOP_OF_MIND_RESERVE_CHARS + CONTEXT_SEPARATOR.length : 0;
+    const media = (mediaOn ? await mediaContextOf(data, CONTEXT_CHARS - learnedUsed - topReserved) : null) || '';
     // The code-pointers block (OMC_CODE_POINTERS=1) follows the skill descriptors in the same additionalContext.
     const pointers = data.prompt ? await promptPointerBlock(data.cwd || process.cwd(), data.prompt) : '';
     const rest = [learned, pointers, media].filter(Boolean).join(CONTEXT_SEPARATOR);
@@ -281,11 +287,13 @@ async function main() {
   }
 }
 
-async function mediaContextOf(data) {
+// The media text stays within maxChars; a failure is logged and contributes nothing.
+async function mediaContextOf(data, maxChars) {
   try {
     const { mediaContext } = await import('./lib/media-understanding.mjs');
-    return await mediaContext(data);
-  } catch {
+    return await mediaContext(data, maxChars);
+  } catch (error) {
+    console.error(`[omc media] ${error instanceof Error ? error.message : String(error)}`);
     return null;
   }
 }

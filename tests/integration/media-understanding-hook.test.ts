@@ -135,6 +135,20 @@ describe('media understanding hook: audio', () => {
     expect(calls('whisper')).toBe(2);
   });
 
+  it('marks a transcript cut at the recognizer output limit in the context, and caches none of it', () => {
+    // The recognizer's file is over the 64 KiB output limit, so the transcript is cut to it.
+    writeFileSync(join(paths.dir, 'long.txt'), 'a'.repeat(70 * 1024));
+    fake('whisper', `echo call >> "${callsFile('whisper')}"\n${PARSE_OUT}\n${CAT} "${join(paths.dir, 'long.txt')}" > "$out/$stem.txt"`);
+    const env = { OMC_MEDIA_MAX_CHARS: '2000' };
+    const context = contextOf(runHook(`przeczytaj ${paths.audio}`, env).stdout);
+    expect(context).toContain('[transcript cut: the recognizer output was over its limit; the rest of the recording was not read]');
+    expect(context).toContain('a'.repeat(1000));
+    const cacheDir = join(paths.project, '.omc', 'state', 'media-cache');
+    expect(existsSync(cacheDir) ? readdirSync(cacheDir) : []).toEqual([]);
+    runHook(`przeczytaj ${paths.audio}`, env);
+    expect(calls('whisper')).toBe(2);
+  });
+
   it('skips a file under 1024 bytes without calling a recognizer', () => {
     fakeRecognizer('whisper', 'ala ma kota');
     const small = join(paths.project, 'small.mp3');
@@ -178,6 +192,22 @@ describe('media understanding hook: audio', () => {
     expect(context).toContain('cut');
   });
 
+  it('gives each file after a cut transcript a short line that names it, and recognizes only the first', () => {
+    writeFileSync(join(paths.dir, 'long.txt'), 'a'.repeat(20000));
+    writeFileSync(join(paths.project, 'b.mp3'), Buffer.alloc(4096, 'y'));
+    writeFileSync(join(paths.project, 'c.mp3'), Buffer.alloc(4096, 'z'));
+    fake('whisper', `echo call >> "${callsFile('whisper')}"\n${PARSE_OUT}\n${CAT} "${join(paths.dir, 'long.txt')}" > "$out/$stem.txt"`);
+    const prompt = `przeczytaj ${paths.audio} ${join(paths.project, 'b.mp3')} ${join(paths.project, 'c.mp3')}`;
+    const context = contextOf(runHook(prompt, { OMC_MEDIA_MAX_CHARS: '20000' }).stdout);
+    // The media text of one prompt has CONTEXT_CHARS (9500) characters at most, as scripts/skill-injector.mjs sets it.
+    expect(context.length).toBeLessThanOrEqual(9500);
+    expect(context).toContain('cut');
+    expect(context).toContain('b.mp3 is left out');
+    expect(context).toContain('c.mp3 is left out');
+    // Only the first file has room for a transcript, so only it is recognized.
+    expect(calls('whisper')).toBe(1);
+  });
+
   it('refuses an audio file over OMC_MEDIA_MAX_BYTES in one line, before any recognizer runs', () => {
     fakeRecognizer('whisper', 'ala ma kota');
     const context = contextOf(runHook(`przeczytaj ${paths.audio}`, { OMC_MEDIA_MAX_BYTES: '2000' }).stdout);
@@ -187,10 +217,33 @@ describe('media understanding hook: audio', () => {
   });
 
   it('stops at the deadline: prints the deadline line and exits 0 before the recognizer finishes', () => {
-    fake('whisper', `${SLEEP} 2\n${PARSE_OUT}\nprintf 'late' > "$out/$stem.txt"`);
+    // The recognizer starts a child in the background that writes a marker one second later, then sleeps far past the
+    // deadline. The hook must kill the whole process tree at the deadline, so the marker must not appear afterwards.
+    const marker = join(paths.dir, 'late-marker');
+    fake('whisper', `(${SLEEP} 1; touch "${marker}") &\n${SLEEP} 10\n${PARSE_OUT}\nprintf 'late' > "$out/$stem.txt"`);
     const result = runHook(`przeczytaj ${paths.audio}`, { OMC_MEDIA_DEADLINE_MS: '200' });
     expect(result.status).toBe(0);
     expect(contextOf(result.stdout)).toContain('deadline reached');
+    expect(result.elapsed).toBeLessThan(5000);
+    // Two seconds later: the child would have written the marker after one.
+    spawnSync(SLEEP, ['2']);
+    expect(existsSync(marker)).toBe(false);
+  });
+
+  it('reads an audio file named with a leading @, as Claude Code writes a file mention', () => {
+    fakeRecognizer('whisper', 'ala ma kota');
+    const context = contextOf(runHook('przeczytaj @a.mp3').stdout);
+    expect(context).toContain('ala ma kota');
+    expect(calls('whisper')).toBe(1);
+  });
+
+  it('refuses a UNC-style name, even one that resolves to an existing file on this host, before any recognizer runs', () => {
+    fakeRecognizer('whisper', 'ala ma kota');
+    // On a POSIX host //tmp/... names the same file as the absolute path, so only the UNC check keeps it out.
+    const unc = `//${paths.audio.replace(/^\/+/, '')}`;
+    expect(runHook(`przeczytaj ${unc}`).stdout.trim()).toBe('{"continue":true,"suppressOutput":true}');
+    expect(runHook(`przeczytaj \\\\server\\share\\a.mp3`).stdout.trim()).toBe('{"continue":true,"suppressOutput":true}');
+    expect(calls('whisper')).toBe(0);
   });
 
   it('skips a link that points outside the project and the home directory', () => {
@@ -303,6 +356,36 @@ describe('media understanding hook: the switch', () => {
     const result = runHook(`przeczytaj ${paths.audio}`, { OMC_MEDIA_UNDERSTANDING: '' });
     expect(result.stdout.trim()).toBe('{"continue":true,"suppressOutput":true}');
     expect(calls('whisper')).toBe(0);
+  });
+});
+
+describe('media understanding hook: the room of the shared context field', () => {
+  // Transcripts of 10000 characters cut to 6000 each would fill the 9500 characters of the field. The room of the top-of-mind
+  // block is kept while its switch is on, and the transcripts keep the whole field while it is off.
+  function threeLongTranscripts(): string {
+    writeFileSync(join(paths.dir, 'long.txt'), 'a'.repeat(10000));
+    fake('whisper', `echo call >> "${callsFile('whisper')}"\n${PARSE_OUT}\n${CAT} "${join(paths.dir, 'long.txt')}" > "$out/$stem.txt"`);
+    return ['one', 'two', 'three']
+      .map((name) => {
+        const file = join(paths.project, `${name}.mp3`);
+        writeFileSync(file, Buffer.alloc(4096, name));
+        return file;
+      })
+      .join(' ');
+  }
+
+  it('keeps the top-of-mind block in the field when the media step and the top-of-mind switch are both on', () => {
+    const context = contextOf(runHook(`przeczytaj ${threeLongTranscripts()}`, { OMC_TOP_OF_MIND_TEXT: 'stala-dyrektywa-42' }).stdout);
+    expect(context).toContain('stala-dyrektywa-42');
+    expect(context).toContain('[Audio]');
+    expect(context.length).toBeLessThanOrEqual(9500);
+  });
+
+  it('fills the field with transcripts while the top-of-mind switch is off, within the same field limit', () => {
+    const context = contextOf(runHook(`przeczytaj ${threeLongTranscripts()}`).stdout);
+    expect(context).toContain('a'.repeat(6000));
+    expect(context).not.toContain('stala-dyrektywa-42');
+    expect(context.length).toBeLessThanOrEqual(9500);
   });
 });
 

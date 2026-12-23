@@ -4,13 +4,16 @@
  * OMC_VOICE_STT_CMD is an argv template (no shell) with `{audio_path}`; the
  * recognizer prints the text on stdout. OMC_VOICE_STT_URL is an endpoint
  * compatible with OpenAI's /v1/audio/transcriptions; OMC_VOICE_STT_KEY is sent
- * as a bearer token and never printed or put in arguments.
+ * as a bearer token and never printed or put in arguments. The language sent to
+ * the endpoint is the option, else OMC_VOICE_LANG, else en.
  */
 
 import { spawn } from "child_process";
-import { accessSync, constants as fsConstants, mkdtempSync, readFileSync, rmSync, statSync } from "fs";
+import { accessSync, closeSync, constants as fsConstants, mkdtempSync, openSync, readFileSync, readSync, rmSync, statSync } from "fs";
 import { tmpdir } from "os";
 import { basename, delimiter, extname, join } from "path";
+import { killProcessTreeSync } from "../platform/process-utils.js";
+import { validateServiceUrl } from "../utils/ssrf-guard.js";
 import { engineEnv, splitArgv } from "./tts.js";
 
 export interface TranscribeOptions {
@@ -22,9 +25,16 @@ export interface TranscribeOptions {
 export interface Transcript {
   /** Empty when nothing was said or the recognizer produced a silence phrase. */
   text: string;
+  /** Set when the transcript file was over the output limit: `text` holds only its first part. */
+  truncated?: true;
 }
 
 export const TRANSCRIBE_TIMEOUT_MS = 60_000;
+
+/** Largest recognizer output, in bytes, that is kept: stdout is stopped beyond it, and a transcript file is cut to it. */
+const STT_OUTPUT_MAX_BYTES = 64 * 1024;
+/** Largest endpoint response, in bytes, that is read. */
+const STT_RESPONSE_MAX_BYTES = 256 * 1024;
 
 /** Phrases recognizers emit for silent or noisy audio. */
 const SILENCE_PHRASES = new Set(["thank you", "thanks for watching"]);
@@ -51,12 +61,20 @@ export async function transcribe(audioPath: string, options: TranscribeOptions =
   const timeoutMs = options.timeoutMs ?? TRANSCRIBE_TIMEOUT_MS;
   const command = sttCommand(env);
   if (command) {
-    const [cmd, ...args] = splitArgv(command).map((token) => token.replace("{audio_path}", audioPath));
+    const template = splitArgv(command, "OMC_VOICE_STT_CMD");
+    // Checked before the recognizer runs: without the placeholder it would never get the recording.
+    if (!template.some((token) => token.includes("{audio_path}"))) {
+      throw new Error("OMC_VOICE_STT_CMD has no {audio_path}, so the recognizer would not get the recording");
+    }
+    const [cmd, ...args] = template.map((token) => token.replaceAll("{audio_path}", () => audioPath));
     return { text: dropSilence(await runCommand(cmd, args, engineEnv(env), timeoutMs)) };
   }
   const url = sttUrl(env);
   if (url) {
-    return { text: dropSilence(await postAudio(url, audioPath, env, options.lang ?? "en", timeoutMs)) };
+    const check = validateServiceUrl(url, { allowLoopbackHttp: true });
+    if (!check.allowed) throw new Error(`OMC_VOICE_STT_URL ${check.reason}`);
+    const lang = options.lang ?? (env.OMC_VOICE_LANG?.trim() || "en");
+    return { text: dropSilence(await postAudio(url, audioPath, env, lang, timeoutMs)) };
   }
   throw new Error("no speech recognizer: set OMC_VOICE_STT_CMD or OMC_VOICE_STT_URL");
 }
@@ -135,9 +153,9 @@ export async function transcribeQueued(audioPath: string, options: QueueOptions 
   if (statSync(audioPath).size > maxBytes) throw new Error("file is larger than OMC_MEDIA_MAX_BYTES");
 
   const lang = options.lang ?? (env.OMC_VOICE_LANG?.trim() || "en");
-  const attempts: Array<(timeoutMs: number) => Promise<string>> = [];
+  const attempts: Array<(timeoutMs: number) => Promise<Transcript>> = [];
   if (sttCommand(env) || sttUrl(env)) {
-    attempts.push(async (timeoutMs) => (await transcribe(audioPath, { ...options, env, lang, timeoutMs })).text);
+    attempts.push((timeoutMs) => transcribe(audioPath, { ...options, env, lang, timeoutMs }));
   }
   for (const recognizer of LOCAL_RECOGNIZERS) {
     const bin = findExecutable(recognizer.name, env);
@@ -158,8 +176,8 @@ export async function transcribeQueued(audioPath: string, options: QueueOptions 
       break;
     }
     try {
-      const text = await attempt(remaining);
-      if (text !== "") return { text };
+      const transcript = await attempt(remaining);
+      if (transcript.text !== "") return transcript;
       empty += 1;
       failures.push("a speech recognizer returned no text");
     } catch (error) {
@@ -170,6 +188,35 @@ export async function transcribeQueued(audioPath: string, options: QueueOptions 
   throw new Error(failures.join("; "));
 }
 
+/** The first STT_OUTPUT_MAX_BYTES bytes of a transcript file, cut back to a whole UTF-8 character. The rest is not read. */
+function readTranscript(file: string, size: number): Transcript {
+  const length = Math.min(size, STT_OUTPUT_MAX_BYTES);
+  const buffer = Buffer.alloc(length);
+  const fd = openSync(file, "r");
+  try {
+    let filled = 0;
+    while (filled < length) {
+      const read = readSync(fd, buffer, filled, length - filled, filled);
+      if (read === 0) break;
+      filled += read;
+    }
+    const text = dropSilence(wholeUtf8(buffer.subarray(0, filled)).toString("utf8"));
+    return size > STT_OUTPUT_MAX_BYTES ? { text, truncated: true } : { text };
+  } finally {
+    closeSync(fd);
+  }
+}
+
+/** The bytes without an incomplete character at the end, so a cut never leaves a broken UTF-8 sequence. */
+function wholeUtf8(bytes: Buffer): Buffer {
+  for (let i = bytes.length - 1; i >= Math.max(0, bytes.length - 4); i -= 1) {
+    if ((bytes[i] & 0xc0) === 0x80) continue; // a continuation byte: the lead byte is before it
+    const width = bytes[i] >= 0xf0 ? 4 : bytes[i] >= 0xe0 ? 3 : bytes[i] >= 0xc0 ? 2 : 1;
+    return bytes.length - i >= width ? bytes : bytes.subarray(0, i);
+  }
+  return bytes;
+}
+
 /** One local recognizer on one file: it runs in an empty scratch directory, and its transcript is the file it writes there. */
 async function runLocal(
   bin: string,
@@ -177,34 +224,47 @@ async function runLocal(
   audioPath: string,
   env: NodeJS.ProcessEnv,
   timeoutMs: number,
-): Promise<string> {
+): Promise<Transcript> {
   const outDir = mkdtempSync(join(tmpdir(), "omc-stt-"));
   try {
     await runCommand(bin, recognizer.argv(audioPath, outDir), engineEnv(env), timeoutMs, outDir);
     const transcript = join(outDir, `${basename(audioPath, extname(audioPath))}.txt`);
-    let text: string;
+    let size: number;
     try {
-      text = readFileSync(transcript, "utf8");
+      size = statSync(transcript).size;
     } catch {
       throw new Error(`speech recognizer ${recognizer.name} wrote no transcript`);
     }
-    return dropSilence(text);
+    return readTranscript(transcript, size);
   } finally {
     rmSync(outDir, { recursive: true, force: true });
   }
 }
 
+/** With `outputDir` the recognizer writes its transcript there: it runs in that directory, and its stdout is not read. */
 function runCommand(
   cmd: string,
   args: string[],
   env: NodeJS.ProcessEnv,
   timeoutMs: number,
-  cwd?: string,
+  outputDir?: string,
 ): Promise<string> {
   return new Promise((resolve, reject) => {
-    const child = spawn(cmd, args, { env, cwd, stdio: ["ignore", "pipe", "ignore"], windowsHide: true });
-    let output = "";
+    // On POSIX the recognizer leads its own process group, so a stop signals every process it started.
+    const child = spawn(cmd, args, {
+      env,
+      cwd: outputDir,
+      stdio: ["ignore", outputDir === undefined ? "pipe" : "ignore", "ignore"],
+      windowsHide: true,
+      detached: process.platform !== "win32",
+    });
+    const chunks: Buffer[] = [];
+    let size = 0;
     let settled = false;
+    const stop = () => {
+      if (child.pid !== undefined) killProcessTreeSync(child.pid, "SIGKILL");
+      child.stdout?.destroy();
+    };
     const finish = (error: Error | null, value?: string) => {
       if (settled) return;
       settled = true;
@@ -213,17 +273,22 @@ function runCommand(
       else resolve(value ?? "");
     };
     const timer = setTimeout(() => {
-      child.kill("SIGKILL");
+      stop();
       finish(new Error(`speech recognizer ${cmd} passed the time limit of ${timeoutMs} ms`));
     }, timeoutMs);
-    child.stdout.setEncoding("utf8");
-    child.stdout.on("data", (chunk: string) => {
-      output += chunk;
+    child.stdout?.on("data", (chunk: Buffer) => {
+      size += chunk.length;
+      if (size > STT_OUTPUT_MAX_BYTES) {
+        stop();
+        finish(new Error(`speech recognizer ${cmd} printed more than ${STT_OUTPUT_MAX_BYTES} bytes`));
+        return;
+      }
+      chunks.push(chunk);
     });
     child.on("error", (error) => finish(new Error(`speech recognizer ${cmd} failed to start: ${error.message}`)));
     child.on("close", (code) => {
       if (code !== 0) finish(new Error(`speech recognizer ${cmd} ended with exit code ${code}`));
-      else finish(null, output.trim());
+      else finish(null, Buffer.concat(chunks).toString("utf8").trim());
     });
   });
 }
@@ -244,7 +309,8 @@ async function postAudio(
   if (key) headers.authorization = `Bearer ${key}`;
   let response: Response;
   try {
-    response = await fetch(url, { method: "POST", body: form, headers, signal: AbortSignal.timeout(timeoutMs) });
+    // A redirect is refused: the recording must go only to the address that was checked.
+    response = await fetch(url, { method: "POST", body: form, headers, redirect: "error", signal: AbortSignal.timeout(timeoutMs) });
   } catch (error) {
     if (error instanceof Error && error.name === "TimeoutError") {
       throw new Error(`speech recognition endpoint passed the time limit of ${timeoutMs} ms`);
@@ -252,7 +318,37 @@ async function postAudio(
     throw new Error("speech recognition endpoint is unreachable");
   }
   if (!response.ok) throw new Error(`speech recognition endpoint answered HTTP ${response.status}`);
-  const body = (await response.json()) as { text?: unknown };
+  const text = await readResponseText(response, timeoutMs);
+  let body: { text?: unknown };
+  try {
+    body = JSON.parse(text) as { text?: unknown };
+  } catch {
+    throw new Error("speech recognition endpoint returned no text");
+  }
   if (typeof body.text !== "string") throw new Error("speech recognition endpoint returned no text");
   return body.text;
+}
+
+/** Reads the response body up to STT_RESPONSE_MAX_BYTES; the fetch time limit also covers this read. */
+async function readResponseText(response: Response, timeoutMs: number): Promise<string> {
+  const reader = response.body?.getReader();
+  if (!reader) return "";
+  const chunks: Uint8Array[] = [];
+  let size = 0;
+  for (;;) {
+    const next = await reader.read().catch((error: unknown) => {
+      if (error instanceof Error && error.name === "TimeoutError") {
+        throw new Error(`speech recognition endpoint passed the time limit of ${timeoutMs} ms`);
+      }
+      throw new Error("speech recognition endpoint response could not be read");
+    });
+    if (next.done) break;
+    size += next.value.byteLength;
+    if (size > STT_RESPONSE_MAX_BYTES) {
+      await reader.cancel().catch(() => undefined);
+      throw new Error(`speech recognition endpoint answered more than ${STT_RESPONSE_MAX_BYTES} bytes`);
+    }
+    chunks.push(next.value);
+  }
+  return Buffer.concat(chunks).toString("utf8");
 }

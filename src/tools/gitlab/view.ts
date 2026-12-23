@@ -5,7 +5,7 @@
  */
 
 import { redactTokens } from '../../notifications/redact.js';
-import { glabApi, glabJson, projectEndpoint, type GitlabTarget } from './glab.js';
+import { glabApi, glabJson, glabPages, listIncomplete, projectEndpoint, type GitlabTarget } from './glab.js';
 import { keepTail, saveJobTrace } from './trace.js';
 
 export type ViewOp =
@@ -133,6 +133,10 @@ const text = (value: unknown): string => (value === undefined || value === null 
 /** A text in one line: the line breaks of a note or a snippet become spaces. */
 const oneLine = (value: unknown): string => text(value).replace(/\s*\n\s*/g, ' ');
 
+/** The text of a list, with a line saying so when the list limit cut it short. */
+const withListNote = (body: string, complete: boolean, what: string): string =>
+  complete ? body : [listIncomplete(what), body].filter((part) => part !== '').join('\n');
+
 function requireIid(iid: number | undefined, op: string): number {
   if (iid === undefined) throw new Error(`iid is required for ${op}`);
   return iid;
@@ -150,14 +154,36 @@ export async function fetchMergeRequest(target: GitlabTarget, iid: number): Prom
   ].join('\n');
 }
 
+interface Change {
+  old_path?: string;
+  new_path?: string;
+  diff?: string;
+  too_large?: boolean;
+  collapsed?: boolean;
+}
+
+/** The changes of a merge request. A file that GitLab leaves out (too large, or collapsed) is named without its text. */
 export async function fetchMergeRequestDiff(target: GitlabTarget, iid: number): Promise<string> {
-  const reply = await glabJson<{ changes?: Array<{ old_path?: string; new_path?: string; diff?: string }> }>(
+  const reply = await glabJson<{ overflow?: boolean; changes?: Change[] }>(
     target,
     `${projectEndpoint(target.project)}/merge_requests/${iid}/changes`,
   );
-  return (reply.changes ?? [])
-    .map((change) => `--- a/${text(change.old_path)}\n+++ b/${text(change.new_path)}\n${text(change.diff)}`)
-    .join('\n');
+  const changes = reply.changes ?? [];
+  // The warnings and the names of the files GitLab leaves out come first: the cap of the caller keeps the start of the answer.
+  const omitted = changes.filter((change) => change.too_large === true || change.collapsed === true).map((change) => text(change.new_path));
+  const notes = [
+    ...(reply.overflow === true
+      ? ['diff incomplete: GitLab diff limits were reached, so these changes may not be all of them']
+      : []),
+    ...(omitted.length > 0 ? [`diff not shown for ${omitted.length} file(s): ${omitted.join(', ')}`] : []),
+  ];
+  const sections = changes.map((change) => {
+    const header = `--- a/${text(change.old_path)}\n+++ b/${text(change.new_path)}`;
+    if (change.too_large === true) return `${header}\n[diff not shown: too large for GitLab]`;
+    if (change.collapsed === true) return `${header}\n[diff not shown: collapsed by GitLab]`;
+    return `${header}\n${text(change.diff)}`;
+  });
+  return [...notes, ...sections].join('\n');
 }
 
 /** The discussions of a merge request. System notes (changes made by GitLab) are left out unless asked for. */
@@ -166,19 +192,16 @@ export async function fetchMergeRequestDiscussions(
   iid: number,
   includeSystem: boolean,
 ): Promise<string> {
-  const discussions = await glabJson<Discussion[]>(
-    target,
-    `${projectEndpoint(target.project)}/merge_requests/${iid}/discussions?per_page=100`,
-  );
+  const discussions = await glabPages<Discussion>(target, `${projectEndpoint(target.project)}/merge_requests/${iid}/discussions`);
   const lines: string[] = [];
-  for (const discussion of discussions) {
+  for (const discussion of discussions.items) {
     const notes = (discussion.notes ?? []).filter((note) => includeSystem || note.system !== true);
     if (notes.length === 0) continue;
     const where = discussion.position ? ` ${text(discussion.position.new_path)}:${text(discussion.position.new_line ?? discussion.position.old_line)}` : '';
     lines.push(`[${discussion.id.slice(0, 8)}]${where}`);
     for (const note of notes) lines.push(`  ${text(note.author?.username)}: ${oneLine(note.body)}`);
   }
-  return lines.join('\n');
+  return withListNote(lines.join('\n'), discussions.complete, 'discussions');
 }
 
 export async function fetchIssue(target: GitlabTarget, iid: number): Promise<string> {
@@ -238,11 +261,12 @@ async function pipelineId(target: GitlabTarget, input: ViewInput): Promise<numbe
 async function pipelineState(target: GitlabTarget, id: number): Promise<{ status: string; text: string }> {
   const base = `${projectEndpoint(target.project)}/pipelines/${id}`;
   const pipeline = await glabJson<Pipeline>(target, base);
-  const jobs = await glabJson<Job[]>(target, `${base}/jobs?per_page=100`);
-  const bridges = await glabJson<Job[]>(target, `${base}/bridges?per_page=100`);
+  const jobs = await glabPages<Job>(target, `${base}/jobs`);
+  const bridges = await glabPages<Job>(target, `${base}/bridges`);
   const status = text(pipeline.status);
-  const lines = [pipelineLine(pipeline)];
-  for (const job of [...jobs, ...bridges]) {
+  const warnings = jobs.complete && bridges.complete ? [] : [listIncomplete('jobs and bridges')];
+  const lines = [...warnings, pipelineLine(pipeline)];
+  for (const job of [...jobs.items, ...bridges.items]) {
     lines.push(`  ${text(job.stage)}/${text(job.name)} ${text(job.status)}`);
   }
   return { status, text: lines.join('\n') };
@@ -275,7 +299,7 @@ export async function watchPipeline(target: GitlabTarget, input: ViewInput, cloc
  */
 export async function fetchJobLog(target: GitlabTarget, jobId: number): Promise<string> {
   // The trace is plain text, not JSON, so it is read with the raw glab api call.
-  const raw = await glabApi(`${projectEndpoint(target.project)}/jobs/${jobId}/trace`, { host: target.namedHost });
+  const raw = await glabApi(`${projectEndpoint(target.project)}/jobs/${jobId}/trace`, { host: target.host });
   const trace = redactTokens(raw);
   const saved = saveJobTrace(target, jobId, trace);
   return `full trace: ${saved}\n${keepTail(trace, JOB_LOG_MAX_BYTES - TRACE_FRAME_RESERVE_BYTES)}`;
@@ -307,12 +331,12 @@ function searchLine(scope: string, item: SearchItem): string {
 export async function fetchSearch(op: keyof typeof SEARCH_SCOPES | 'search_projects', target: GitlabTarget, query: string): Promise<string> {
   const q = encodeURIComponent(query);
   if (op === 'search_projects') {
-    const projects = await glabJson<SearchItem[]>(target, `projects?search=${q}&simple=true&per_page=20`);
-    return projects.map((project) => searchLine('projects', project)).join('\n');
+    const projects = await glabPages<SearchItem>(target, `projects?search=${q}&simple=true`);
+    return withListNote(projects.items.map((project) => searchLine('projects', project)).join('\n'), projects.complete, 'projects');
   }
   const scope = SEARCH_SCOPES[op];
-  const items = await glabJson<SearchItem[]>(target, `${projectEndpoint(target.project)}/search?scope=${scope}&search=${q}`);
-  return items.map((item) => searchLine(scope, item)).join('\n');
+  const items = await glabPages<SearchItem>(target, `${projectEndpoint(target.project)}/search?scope=${scope}&search=${q}`);
+  return withListNote(items.items.map((item) => searchLine(scope, item)).join('\n'), items.complete, 'search results');
 }
 
 /** The text of one read operation. The operations that need a number, a path or a query refuse a request without it. */

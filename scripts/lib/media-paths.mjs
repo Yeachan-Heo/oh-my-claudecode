@@ -14,7 +14,8 @@ export const AUDIO_EXTENSIONS = ['mp3', 'wav', 'm4a', 'ogg', 'opus', 'flac', 'aa
 export const VIDEO_EXTENSIONS = ['mp4', 'mov', 'webm', 'mkv', 'avi'];
 export const MAX_MEDIA_PATHS = 3;
 
-const LEADING_WRAP = /^[("'`<[{]+/;
+const LEADING_WRAP = /^[@("'`<[{]+/;
+const UNC_PREFIX = /^[\\/]{2}/;
 const TRAILING_WRAP = /[.,;:!?)\]}>'"`]+$/;
 
 /** 'audio', 'video' or null, by the extension of the file name. */
@@ -41,6 +42,8 @@ function within(child, parent) {
 
 /** The accepted file as { path, size }, or null when the name does not point at a file the hook may read. */
 function acceptFile(name, cwd, roots) {
+  // UNC names (\\host\share, //host/share) would reach a remote host, so they are refused before any fs call.
+  if (UNC_PREFIX.test(name)) return null;
   const path = isAbsolute(name) ? name : join(cwd, name);
   let link;
   let info;

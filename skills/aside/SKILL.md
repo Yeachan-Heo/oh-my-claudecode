@@ -19,7 +19,7 @@ Examples:
 ```bash
 /oh-my-claudecode:aside "summarize the attached notes"
 /oh-my-claudecode:aside exec "check the draft for typos"
-/oh-my-claudecode:aside account status
+/oh-my-claudecode:aside account --json
 ```
 
 ## Routing

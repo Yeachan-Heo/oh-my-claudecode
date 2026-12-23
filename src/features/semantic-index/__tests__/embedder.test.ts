@@ -1,3 +1,5 @@
+import { createServer } from 'http';
+import type { AddressInfo } from 'net';
 import { fileURLToPath } from 'url';
 import * as esbuild from 'esbuild';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
@@ -21,6 +23,63 @@ function config(overrides: Partial<SemanticConfig> = {}): SemanticConfig {
 }
 
 const FAST = { retryBaseMs: 1 };
+
+interface ErrorServer {
+  url: string;
+  /** Settles when the client drops the connection. */
+  gone: Promise<void>;
+  close: () => Promise<void>;
+}
+
+/**
+ * A provider that answers every request with `status` and `body`. With `endless`, the body is never finished: it keeps
+ * streaming until the client drops the connection, which `gone` reports.
+ */
+async function startErrorServer(status: number, body: string, endless = false): Promise<ErrorServer> {
+  let markGone: () => void = () => undefined;
+  const gone = new Promise<void>((resolve) => {
+    markGone = resolve;
+  });
+  const server = createServer((req, res) => {
+    req.resume();
+    let timer: NodeJS.Timeout | undefined;
+    res.on('error', () => undefined);
+    res.on('close', () => {
+      if (timer) clearInterval(timer);
+      markGone();
+    });
+    res.writeHead(status, { 'content-type': 'text/plain' });
+    if (!endless) {
+      res.end(body);
+      return;
+    }
+    res.write(body);
+    timer = setInterval(() => {
+      if (!res.destroyed) res.write('ab '.repeat(100));
+    }, 5);
+  });
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const { port } = server.address() as AddressInfo;
+  return {
+    url: `http://127.0.0.1:${port}`,
+    gone,
+    close: () =>
+      new Promise<void>((resolve) => {
+        server.closeAllConnections();
+        server.close(() => resolve());
+      }),
+  };
+}
+
+/** The message of the error that a request rejects with. */
+async function failureMessage(run: Promise<unknown>): Promise<string> {
+  try {
+    await run;
+  } catch (error) {
+    return (error as Error).message;
+  }
+  throw new Error('expected the request to fail');
+}
 
 describe('embedTexts', () => {
   it('posts the inputs to the Ollama /api/embed route and returns the vectors in order', async () => {
@@ -118,6 +177,60 @@ describe('embedTexts', () => {
     await expect(embedTexts(config(), ['one', 'two'], FAST)).rejects.toThrow('malformed response');
   });
 
+  it('orders OpenAI-compatible rows by their index, whatever the order they arrive in', async () => {
+    server.rawBody = JSON.stringify({
+      data: [
+        { index: 1, embedding: [0, 1] },
+        { index: 0, embedding: [1, 0] },
+      ],
+    });
+    const vectors = await embedTexts(config({ provider: 'openai-compatible' }), ['one', 'two'], FAST);
+
+    expect(vectors).toEqual([
+      [1, 0],
+      [0, 1],
+    ]);
+  });
+
+  it('rejects an OpenAI-compatible row without an integer index', async () => {
+    server.rawBody = JSON.stringify({
+      data: [
+        { index: 0, embedding: [1, 0] },
+        { embedding: [0, 1] },
+      ],
+    });
+
+    await expect(embedTexts(config({ provider: 'openai-compatible' }), ['one', 'two'], FAST)).rejects.toThrow(
+      'a row has no integer index',
+    );
+  });
+
+  it('rejects an OpenAI-compatible index that repeats', async () => {
+    server.rawBody = JSON.stringify({
+      data: [
+        { index: 0, embedding: [1, 0] },
+        { index: 0, embedding: [0, 1] },
+      ],
+    });
+
+    await expect(embedTexts(config({ provider: 'openai-compatible' }), ['one', 'two'], FAST)).rejects.toThrow(
+      'index 0 appears more than once',
+    );
+  });
+
+  it('rejects an OpenAI-compatible index outside 0..count-1', async () => {
+    server.rawBody = JSON.stringify({
+      data: [
+        { index: 0, embedding: [1, 0] },
+        { index: 2, embedding: [0, 1] },
+      ],
+    });
+
+    await expect(embedTexts(config({ provider: 'openai-compatible' }), ['one', 'two'], FAST)).rejects.toThrow(
+      'index 2 is outside 0..1',
+    );
+  });
+
   it('reports an answer that is not JSON as a malformed response', async () => {
     server.rawBody = '<html>gateway</html>';
 
@@ -139,6 +252,70 @@ describe('embedTexts', () => {
 
     expect(server.requests[0].headers.authorization).toBe('Bearer key-1');
     expect(server.requests[1].headers.authorization).toBeUndefined();
+  });
+});
+
+describe('error detail of a failed answer', () => {
+  const PREFIX = 'embedding provider returned HTTP 400: ';
+
+  it('reads a bounded part of an endless body and drops the rest of the stream', async () => {
+    const failing = await startErrorServer(400, 'ab '.repeat(100), true);
+    try {
+      const message = await failureMessage(embedTexts(config({ baseUrl: failing.url }), ['some text'], FAST));
+      expect(message.startsWith(PREFIX)).toBe(true);
+      await failing.gone;
+    } finally {
+      await failing.close();
+    }
+  });
+
+  it('masks a key that crosses the 200-character cut as a whole', async () => {
+    const head = 'ab '.repeat(64); // 192 characters, so the key starts before the cut and ends after it
+    const failing = await startErrorServer(400, `${head}sk-ant-api03-${'B'.repeat(40)} tail`);
+    try {
+      const message = await failureMessage(embedTexts(config({ baseUrl: failing.url }), ['some text'], FAST));
+      expect(message).toBe(`${PREFIX}${(head + 'sk-ant-[REDACTED] tail').slice(0, 200)}`);
+    } finally {
+      await failing.close();
+    }
+  });
+
+  it('keeps no fragment of a key that the read limit cuts short', async () => {
+    // The key starts at byte 4085, so the read of 4096 bytes ends after 'sk-ant-api0', a partial token no pattern masks.
+    const body = `${'A'.repeat(3900)} ${'ab '.repeat(61)} sk-ant-api03-${'B'.repeat(40)} ${'ab '.repeat(2000)}`;
+    const failing = await startErrorServer(400, body);
+    try {
+      const message = await failureMessage(embedTexts(config({ baseUrl: failing.url }), ['some text'], FAST));
+      expect(message).toBe(`${PREFIX}[REDACTED] ${'ab '.repeat(61)} `);
+    } finally {
+      await failing.close();
+    }
+  });
+
+  it('keeps no part of a dotted key that the read limit cuts in its tail', async () => {
+    // The lead masks to 22 characters, so the key shows in the 200-character detail once its partial token is gone. The key
+    // starts at byte 4050 and the read of 4096 bytes ends 21 bytes into its tail.
+    const key = `0123456789abcdef01234567.${'Zq9-_'.repeat(8)}`;
+    const body = `${'A'.repeat(3900)} ${'B'.repeat(40)} ${'ab '.repeat(36)}${key}${' tail'.repeat(500)}`;
+    const failing = await startErrorServer(400, body);
+    try {
+      const message = await failureMessage(embedTexts(config({ baseUrl: failing.url }), ['some text'], FAST));
+      expect(message).toBe(`${PREFIX}[REDACTED] [REDACTED] ${'ab '.repeat(36)}`);
+    } finally {
+      await failing.close();
+    }
+  });
+
+  it('keeps no part of a Bearer token with dots and slashes that the read limit cuts', async () => {
+    // The lead masks to 22 characters. 'Kx.9/' is the last part of the token that the read of 4096 bytes reaches.
+    const body = `${'A'.repeat(3900)} ${'B'.repeat(40)} ${'ab '.repeat(47)} Bearer Kx.9/Lm+Qz3r${' tail'.repeat(500)}`;
+    const failing = await startErrorServer(400, body);
+    try {
+      const message = await failureMessage(embedTexts(config({ baseUrl: failing.url }), ['some text'], FAST));
+      expect(message).toBe(`${PREFIX}[REDACTED] [REDACTED] ${'ab '.repeat(47)} Bearer `);
+    } finally {
+      await failing.close();
+    }
   });
 });
 

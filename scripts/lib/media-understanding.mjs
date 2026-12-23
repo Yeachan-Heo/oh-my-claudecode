@@ -13,12 +13,13 @@
  * with a frame by position follows oh-my-pi's prompts/system/video-attachment.md (MIT).
  *
  * The host ends a hook at its timeout and then drops its whole output, so the step has its own deadline
- * (OMC_MEDIA_DEADLINE_MS): it stops at the deadline, keeps the blocks it has, and says so in one line.
+ * (OMC_MEDIA_DEADLINE_MS): it stops at the deadline, keeps the blocks it has, and says so in one line. The text of one
+ * prompt stays within the room that skill-injector.mjs passes in, so the other blocks of the same field keep their room.
  */
 
 import { createHash } from 'crypto';
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'fs';
-import { dirname, join, relative, sep } from 'path';
+import { basename, dirname, join, relative, sep } from 'path';
 import { fileURLToPath, pathToFileURL } from 'url';
 import { untrustedEnvelope } from './context-text-sanitize.mjs';
 import { findMediaPaths } from './media-paths.mjs';
@@ -29,6 +30,9 @@ const __dirname = dirname(fileURLToPath(import.meta.url));
 const MIN_AUDIO_BYTES = 1024;
 const VIDEO_MAX_BYTES = 50 * 1024 * 1024;
 const DEADLINE_LINE = '[Media] deadline reached';
+const BLOCK_SEPARATOR = '\n\n';
+// Room kept for the line that cutText adds when it cuts a transcript (that line is shorter than this).
+const CUT_NOTE_RESERVE = 100;
 
 // The transcriber and the frame functions come from the built rules injector, which is already committed on dev: the
 // shipping gate follows only a literal dist path to a committed file, and the new modules ship with the next release
@@ -57,10 +61,18 @@ function sha256(path) {
   return createHash('sha256').update(readFileSync(path)).digest('hex');
 }
 
+/** The line above a transcript that the recognizer cut at its output limit: the rest of the recording was never read. */
+const TRUNCATED_NOTE = '[transcript cut: the recognizer output was over its limit; the rest of the recording was not read]';
+
 /** The transcript cut to `maxChars`, with a line that says how many characters were left out. */
 function cutText(text, maxChars) {
   if (text.length <= maxChars) return text;
   return `${text.slice(0, maxChars)}\n[transcript cut: ${text.length - maxChars} characters left out]`;
+}
+
+/** The short line of a file with no room left: it names the file without its path. */
+function omittedLine(item) {
+  return `[Media] ${basename(item.path)} is left out: the context has no room for it`;
 }
 
 function cachePath(omcRoot, sha) {
@@ -78,36 +90,59 @@ function writeCache(omcRoot, sha, text) {
   writeFileSync(file, text, { mode: 0o600 });
 }
 
-/** One audio file: its block for the prompt context, or the deadline line when the deadline passed. */
-async function describeAudio(item, { settings, deadlineAt, omcRoot }) {
+/** A failed cache write costs only a later recognizer run, so the transcript is still returned. */
+function cacheQuietly(omcRoot, sha, text) {
+  try {
+    writeCache(omcRoot, sha, text);
+  } catch (error) {
+    console.error(`[omc media] cache not written: ${oneLine(error)}`);
+  }
+}
+
+/** One audio file: its block for the prompt context, the transcript cut to fit `room` characters, or a deadline line. */
+async function describeAudio(item, { settings, deadlineAt, omcRoot, room }) {
   if (item.size < MIN_AUDIO_BYTES) return '[Audio] (empty or corrupt file)';
   // The size is checked before the file is read, so a huge file is never hashed or sent.
   if (item.size > settings.maxBytes) return `[Audio] ${item.path}: file is larger than OMC_MEDIA_MAX_BYTES`;
+  const head = `[Audio] ${item.path}\n`;
+  const overhead = head.length + untrustedEnvelope('', 'file-content').length + CUT_NOTE_RESERVE;
+  const maxChars = Math.min(settings.maxChars, room - overhead);
+  // No room left: the file is not recognized, and its short line goes into the context instead.
+  if (!(maxChars > 0)) return omittedLine(item);
   let sha;
   let text;
+  let truncated = false;
   try {
     sha = sha256(item.path);
     text = readCache(omcRoot, sha);
     if (text === null) {
       const built = await loadBuilt();
       if (typeof built?.transcribeQueued !== 'function') throw new Error('the plugin build is missing');
-      text = (await built.transcribeQueued(item.path, { maxBytes: settings.maxBytes, deadlineAt })).text;
-      // Empty text is not cached, so a later prompt tries the recognizers again.
-      if (text !== '') writeCache(omcRoot, sha, text);
+      const transcript = await built.transcribeQueued(item.path, { maxBytes: settings.maxBytes, deadlineAt });
+      text = transcript.text;
+      truncated = transcript.truncated === true;
+      // Empty text is not cached, so a later prompt tries the recognizers again. A cut transcript is not cached either: the
+      // cache keeps no notice, so a later prompt would read it as the whole recording.
+      if (text !== '' && !truncated) cacheQuietly(omcRoot, sha, text);
     }
   } catch (error) {
     if (Date.now() >= deadlineAt) return DEADLINE_LINE;
     return `[Audio] transcription failed: ${oneLine(error)}`;
   }
-  return `[Audio] ${item.path}\n${untrustedEnvelope(cutText(text, settings.maxChars), 'file-content')}`;
+  if (truncated) {
+    const textRoom = Math.max(0, maxChars - TRUNCATED_NOTE.length - 1);
+    return `${head}${TRUNCATED_NOTE}\n${untrustedEnvelope(cutText(text, textRoom), 'file-content')}`;
+  }
+  return head + untrustedEnvelope(cutText(text, maxChars), 'file-content');
 }
 
 /** One video file: its contact sheet and duration, or the reason no sheet was made. */
 async function describeVideo(item, { media, deadlineAt, omcRoot, project }) {
   if (item.size > VIDEO_MAX_BYTES) return `[Video] ${item.path}: file is larger than 50 MB`;
-  const sheetFile = join(omcRoot, 'artifacts', 'media', `${sha256(item.path).slice(0, 16)}.png`);
+  let sheetFile;
   let duration;
   try {
+    sheetFile = join(omcRoot, 'artifacts', 'media', `${sha256(item.path).slice(0, 16)}.png`);
     mkdirSync(dirname(sheetFile), { recursive: true });
     ({ duration } = await media.writeContactSheet(item.path, sheetFile, deadlineAt));
   } catch (error) {
@@ -124,10 +159,11 @@ async function describeVideo(item, { media, deadlineAt, omcRoot, project }) {
 }
 
 /**
- * The media context of a prompt: the text the hook adds to the turn, or null when the prompt names no media. A failure
- * is answered with a line in the text and never throws, so the hook still answers the prompt.
+ * The media context of a prompt: the text the hook adds to the turn, or null when the prompt names no media. The text
+ * stays within `maxChars` characters: a transcript is cut to the room left, and a block that still does not fit is
+ * replaced by one short line. A failure is logged on stderr and answered with null, so the hook still answers the prompt.
  */
-export async function mediaContext(data) {
+export async function mediaContext(data, maxChars = Infinity) {
   try {
     const project = data.cwd || process.cwd();
     const items = findMediaPaths(data.prompt, project);
@@ -141,20 +177,35 @@ export async function mediaContext(data) {
     const omcRoot = await projectOmcRoot(project);
     const deadlineAt = Date.now() + settings.deadlineMs;
     const blocks = [];
-    for (const item of items) {
+    let used = 0;
+    const roomLeft = () => maxChars - used - (blocks.length === 0 ? 0 : BLOCK_SEPARATOR.length);
+    // Keeps the block when it fits `room`, and the file's short line otherwise. False when not even the line fits.
+    const place = (block, line, room) => {
+      const kept = block.length <= room ? block : line;
+      if (kept.length > room) return false;
+      used += (blocks.length === 0 ? 0 : BLOCK_SEPARATOR.length) + kept.length;
+      blocks.push(kept);
+      return true;
+    };
+    for (const [index, item] of items.entries()) {
       if (Date.now() >= deadlineAt) {
-        blocks.push(DEADLINE_LINE);
+        place(DEADLINE_LINE, DEADLINE_LINE, roomLeft());
         break;
       }
+      // The later files keep room for their short lines, so a file with no room left is still named.
+      const keptForLater = items
+        .slice(index + 1)
+        .reduce((sum, next) => sum + BLOCK_SEPARATOR.length + omittedLine(next).length, 0);
+      const room = roomLeft() - keptForLater;
       const block =
         item.kind === 'video'
           ? await describeVideo(item, { media, deadlineAt, omcRoot, project })
-          : await describeAudio(item, { settings, deadlineAt, omcRoot });
-      blocks.push(block);
-      if (block === DEADLINE_LINE) break;
+          : await describeAudio(item, { settings, deadlineAt, omcRoot, room });
+      if (!place(block, omittedLine(item), room) || block === DEADLINE_LINE) break;
     }
-    return blocks.join('\n\n');
-  } catch {
+    return blocks.join(BLOCK_SEPARATOR);
+  } catch (error) {
+    console.error(`[omc media] ${oneLine(error)}`);
     return null;
   }
 }

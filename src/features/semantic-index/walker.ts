@@ -5,16 +5,16 @@
  */
 
 import { readdirSync, readFileSync, statSync, type Stats } from 'fs';
-import { join } from 'path';
+import { basename, join } from 'path';
 
 export const MAX_INDEXABLE_BYTES = 1024 * 1024;
 const BINARY_PROBE_BYTES = 8000;
-const EXCLUDED_DIRECTORIES = new Set(['node_modules', 'dist', '.git', '.omc']);
+const EXCLUDED_DIRECTORIES = new Set(['node_modules', 'dist', '.git', '.omc', 'secrets', '.ssh']);
 // .env and .env.local; id_rsa and similar private keys; certificates and keys (*.pem, *.key, *.p12, *.pfx, *.keystore,
 // *.jks); tool credential files (.npmrc, .netrc, .pgpass, .git-credentials, .htpasswd, .pypirc); Terraform state
-// (*.tfstate); and files named credentials* or secrets*. Their contents need not have a token shape that mask recognises.
+// (*.tfstate and *.tfstate.*); *.env files; and files named credentials* or secrets*. Their contents need not have a token shape that mask recognises.
 const SECRET_FILE =
-  /^\.env|^id_(rsa|dsa|ecdsa|ed25519)$|\.(pem|key|p12|pfx|keystore|jks|tfstate)$|^\.(npmrc|netrc|pgpass|git-credentials|htpasswd|pypirc)$|^(credentials|secrets)/i;
+  /^\.env|\.env$|^id_(rsa|dsa|ecdsa|ed25519)$|\.(pem|key|p12|pfx|keystore|jks)$|\.tfstate(\..*)?$|^\.(npmrc|netrc|pgpass|git-credentials|htpasswd|pypirc)$|^(credentials|secrets)/i;
 
 export interface IndexableFile {
   /** Posix path relative to the project root. */
@@ -124,8 +124,10 @@ function readRules(file: string): IgnoreRule[] {
   let text: string;
   try {
     text = readFileSync(file, 'utf8');
-  } catch {
-    return []; // no ignore file, or one that cannot be read
+  } catch (error) {
+    // Only a missing file means no rules. Any other error stops the build, so its files are not indexed unfiltered.
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return [];
+    throw new Error(`cannot read ${basename(file)}: ${error instanceof Error ? error.message : String(error)}`);
   }
   return parseIgnoreRules(text);
 }

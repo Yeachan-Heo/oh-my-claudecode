@@ -88,4 +88,24 @@ describe('readSemanticConfig', () => {
       'must be an http or https URL',
     );
   });
+
+  it('refuses a base URL with credentials, a query or a fragment, without echoing the value', () => {
+    for (const url of ['https://user:s3cret@api.example.com', 'https://api.example.com/v1?key=abc', 'https://api.example.com/#frag']) {
+      const message = errorOf(() =>
+        readSemanticConfig({ ...BASE, OMC_SEMANTIC_PROVIDER: 'openai-compatible', OMC_SEMANTIC_BASE_URL: url }),
+      );
+      expect(message).toMatch(/must not contain/);
+      expect(message).not.toContain('s3cret');
+      expect(message).not.toContain('abc');
+    }
+  });
 });
+
+function errorOf(fn: () => unknown): string {
+  try {
+    fn();
+  } catch (error) {
+    return String(error);
+  }
+  return 'no error';
+}

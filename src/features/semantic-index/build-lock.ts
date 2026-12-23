@@ -41,9 +41,23 @@ function createLockFile(target: string): boolean {
     return true;
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === 'EEXIST') return false;
-    throw error;
+    return createExclusively(target);
   } finally {
     rmSync(temp, { force: true });
+  }
+}
+
+/**
+ * Creates `target` holding this pid with an exclusive write. It is the fallback where hard links are not available (exFAT,
+ * FAT32, some network shares). Returns false when `target` exists.
+ */
+function createExclusively(target: string): boolean {
+  try {
+    writeFileSync(target, String(process.pid), { flag: 'wx' });
+    return true;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'EEXIST') return false;
+    throw error;
   }
 }
 

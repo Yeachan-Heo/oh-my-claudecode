@@ -83,6 +83,14 @@ const message = (error: unknown): string => (error instanceof Error ? error.mess
 
 const fail = (text: string): ToolResult => ({ content: [{ type: 'text', text }], isError: true });
 
+const ERROR_MAX_BYTES = 2 * 1024;
+
+/** A failed call: its message can carry GitLab or git text, so it is capped and framed as untrusted data. */
+const failure = (tool: string, error: unknown): ToolResult => ({
+  content: [{ type: 'text', text: frameUntrusted(capToolText(`${tool}: ${message(error)}`, ERROR_MAX_BYTES), { tool, source: 'gitlab' }) }],
+  isError: true,
+});
+
 export async function gitlabView(args: unknown, clock: Clock = SYSTEM_CLOCK): Promise<ToolResult> {
   const parsed = viewInput.safeParse(args ?? {});
   if (!parsed.success) {
@@ -111,7 +119,7 @@ export async function gitlabView(args: unknown, clock: Clock = SYSTEM_CLOCK): Pr
     const framed = frameUntrusted(view.text, FRAME_META);
     return { content: [{ type: 'text', text: `${formatFreshnessNote(view.status, view.fetchedAt)}${framed}` }] };
   } catch (error) {
-    return fail(`gitlab_view: ${message(error)}`);
+    return failure('gitlab_view', error);
   }
 }
 
@@ -123,20 +131,24 @@ export async function gitlabWrite(args: unknown): Promise<ToolResult> {
   }
   try {
     const target = await resolveTarget(parsed.data);
-    const text = await writeText(parsed.data.op, target, parsed.data);
-    // A write can change what a stored view shows, so the views of its merge request or issue are read again.
-    if (parsed.data.iid !== undefined) {
-      dropStoredViews({
-        authKey: credentialFingerprint(credentialParts()),
-        provider: 'gitlab',
-        target: `${target.host}/${target.project}`,
-        number: parsed.data.iid,
-        kinds: [...STORED_OPS],
-      });
+    try {
+      const text = await writeText(parsed.data.op, target, parsed.data);
+      return { content: [{ type: 'text', text: frameUntrusted(capToolText(text, WRITE_MAX_BYTES), WRITE_FRAME_META) }] };
+    } finally {
+      // A write can change what a stored view shows, so the views of its merge request or issue are read again, also when
+      // the write fails part way (a merge request may already be created or changed).
+      if (parsed.data.iid !== undefined) {
+        dropStoredViews({
+          authKey: credentialFingerprint(credentialParts()),
+          provider: 'gitlab',
+          target: `${target.host}/${target.project}`,
+          number: parsed.data.iid,
+          kinds: [...STORED_OPS],
+        });
+      }
     }
-    return { content: [{ type: 'text', text: frameUntrusted(capToolText(text, WRITE_MAX_BYTES), WRITE_FRAME_META) }] };
   } catch (error) {
-    return fail(`gitlab_write: ${message(error)}`);
+    return failure('gitlab_write', error);
   }
 }
 
