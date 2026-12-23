@@ -476,7 +476,7 @@ describe('public boundary guard: gh flags, unreadable text, shell forms and push
     try {
       expect(reasonOf(bash(`git push origin -o ci.skip ${branch}`))).toContain('local_path');
       expect(reasonOf(bash('git push origin tag v0-leak'))).toContain('local_path');
-      expect(reasonOf(bash('git push origin tag v0-none'))).toContain('cannot be read');
+      expect(reasonOf(bash('git push origin tag v0-none'))).toContain('names no commit');
       expect(reasonOf(bash('git push origin HEAD:"$B"'))).toContain('local_path');
     } finally {
       git(['tag', '-d', 'v0-leak']);
@@ -504,9 +504,9 @@ describe('public boundary guard: gh flags, unreadable text, shell forms and push
 
   it('refuses a push whose source names no commit yet, a pattern or a brace list, and a ref the same command makes', () => {
     writeConfig({ publicRemotes: ['git@example.org:priv/*'] });
-    expect(reasonOf(bash('git push origin tag v9-none'))).toContain('cannot be read');
-    expect(reasonOf(bash("git push origin 'refs/heads/*:refs/heads/*'"))).toContain('cannot be read');
-    expect(reasonOf(bash("git push origin '{main,x}'"))).toContain('cannot be read');
+    expect(reasonOf(bash('git push origin tag v9-none'))).toContain('names no commit');
+    expect(reasonOf(bash("git push origin 'refs/heads/*:refs/heads/*'"))).toContain('names no commit');
+    expect(reasonOf(bash("git push origin '{main,x}'"))).toContain('names no commit');
     expect(reasonOf(bash('git tag v1 && git push origin v1'))).toContain('in the same command');
     expect(reasonOf(bash('git branch kopia && git push origin kopia'))).toContain('in the same command');
     expect(reasonOf(bash('git worktree add ../wt x && cd ../wt && git push origin HEAD'))).toContain('cannot be read');
@@ -720,7 +720,9 @@ describe('public boundary guard: gh flags, unreadable text, shell forms and push
     commitNotes('clean\nsecond line\n');
     const head = git(['rev-parse', 'HEAD']).trim();
     rmSync(join(repo, '.git', 'objects', head.slice(0, 2), head.slice(2)));
-    expect(reasonOf(bash(`git push origin ${branch}`))).toContain('cannot be read');
+    const reason = reasonOf(bash(`git push origin ${branch}`));
+    expect(reason).toContain('cannot be read');
+    expect(reason).not.toContain('names no commit');
   });
 
   it('checks the commits of a first push that names its remote, when the branch has no upstream', () => {

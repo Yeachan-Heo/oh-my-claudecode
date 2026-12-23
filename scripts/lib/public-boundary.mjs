@@ -778,12 +778,23 @@ function remoteMatches(url, patterns) {
   });
 }
 
+// Whether a source names no commit: no ref or revision has that name, or the name is an object that is not a commit (a tree
+// or a blob). A name whose object is missing is still a commit; git cannot read it, which is a different reason.
+function namesNoCommit(dir, source) {
+  const sha = git(dir, ['rev-parse', '--verify', '--quiet', source]);
+  if (sha === null) return true;
+  const id = sha.trim();
+  if (git(dir, ['cat-file', '-e', id]) === null) return false;
+  return git(dir, ['rev-parse', '--verify', '--quiet', `${id}^{commit}`]) === null;
+}
+
 // The reason for a push whose commit range git cannot read in time. A remote with no fetched refs leaves nothing out, so it
 // is fetched first. An address that no remote names is added as a remote first.
 function unreadablePushDenial(dir, remote, sources) {
   // A source that names no commit (a tag or branch that does not exist, a pattern) is the reason, whatever the fetched refs
-  // are. A source that starts with -- is a git log option (--all, --branches, --tags), not a ref.
-  if (sources.some((source) => !source.startsWith('--') && git(dir, ['rev-parse', '--verify', '--quiet', `${source}^{commit}`]) === null)) {
+  // are. A source whose object is missing is not one: its commits cannot be read. A source that starts with -- is a git log
+  // option (--all, --branches, --tags), not a ref.
+  if (sources.some((source) => !source.startsWith('--') && namesNoCommit(dir, source))) {
     return SOURCE_DENIAL;
   }
   if (remote === null) return UNNAMED_ADDRESS_DENIAL;
