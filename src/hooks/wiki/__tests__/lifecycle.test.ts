@@ -1106,6 +1106,7 @@ describe('wiki lifecycle operations (OMC_WIKI_HISTORY=1)', () => {
   });
 
   it('returns the stored undo when a crash came after the target was marked undone and before the undo receipt', () => {
+    const wiki = path.join(tempDir, '.omc', 'wiki');
     seed('seu.md', 'seu', 'SEU is a university.');
     seed('southeast-university.md', 'Southeast University', 'The same university.');
     runWikiLifecycle(tempDir, {
@@ -1123,7 +1124,6 @@ describe('wiki lifecycle operations (OMC_WIKI_HISTORY=1)', () => {
     });
     // The crash came between the target's undoneBy write and the undo's own receipt: only that receipt is gone.
     fs.unlinkSync(wikiPath('.receipts/req-undo-between.json'));
-    const wiki = path.join(tempDir, '.omc', 'wiki');
     const rowsBefore = readHistoryRows(wiki, 'southeast-university.md');
 
     const retried = runWikiLifecycle(tempDir, {

@@ -30,6 +30,17 @@ const ENV_KEYS = [
   'OMC_EMBED_URL', 'OMC_EMBED_MODEL', 'OMC_EMBED_KEY_ENV', 'OMC_MEMORY_SCOPE', 'OMC_HOME', 'OMC_WIKI_HISTORY',
 ] as const;
 
+/** 1-based first and last line of the entry holding the marker: from the `    {` above it to the `    }` or `    },` below it. */
+function entryLinesIn(lines: string[], marker: string): { line_start: number; line_end: number } {
+  const at = lines.findIndex(line => line.includes(marker));
+  expect(at).toBeGreaterThanOrEqual(0);
+  let open = at;
+  while (lines[open] !== '    {') open--;
+  let close = at;
+  while (!/^    \},?$/.test(lines[close])) close++;
+  return { line_start: open + 1, line_end: close + 1 };
+}
+
 describe('memory index: FTS5 store, folding and switch', () => {
   let root: string;
   let originalCwd: string;
@@ -1133,22 +1144,47 @@ describe('memory index: search tokens, tag case, project memory entries and fall
     const bytes = readFileSync(file);
     const lines = bytes.toString('utf-8').split('\n');
     const sha256 = createHash('sha256').update(bytes).digest('hex');
-    // The entry holding the marker line runs from the `    {` above it to the `    }` or `    },` below it (1-based).
-    const entryLinesOf = (marker: string) => {
-      const at = lines.findIndex(line => line.includes(marker));
-      expect(at).toBeGreaterThanOrEqual(0);
-      let open = at;
-      while (lines[open] !== '    {') open--;
-      let close = at;
-      while (!/^    \},?$/.test(lines[close])) close++;
-      return { line_start: open + 1, line_end: close + 1 };
-    };
+    const entryLinesOf = (marker: string) => entryLinesIn(lines, marker);
 
     const note = (await searchMemoryWiki(root, 'node', { kinds: ['note'], limit: 5 }))?.matches[0];
     expect(note?.citation).toMatchObject({ ...entryLinesOf('"pnpm needs node twenty"'), sha256, path: file });
 
     const directive = (await searchMemoryWiki(root, 'pin', { kinds: ['directive'], limit: 5 }))?.matches[0];
     expect(directive?.citation).toMatchObject({ ...entryLinesOf('"always pin pnpm"'), sha256, path: file });
+  });
+
+  it('cites the lines of the entries in a memory file saved with CRLF line endings', async () => {
+    await saveProjectMemory(root, {
+      version: '1.0.0',
+      lastScanned: Date.now(),
+      projectRoot: root,
+      techStack: { languages: [], frameworks: [], packageManager: null, runtime: null },
+      build: { buildCommand: null, testCommand: null, lintCommand: null, devCommand: null, scripts: {} },
+      conventions: { namingStyle: null, importStyle: null, testPattern: null, fileOrganization: null },
+      structure: { isMonorepo: false, workspaces: [], mainDirectories: [], gitBranches: null },
+      customNotes: [
+        { category: 'build', content: 'use pnpm', timestamp: 5 },
+        { category: 'build', content: 'pnpm needs node twenty', timestamp: 6 },
+      ],
+      directoryMap: {},
+      hotPaths: [],
+      userDirectives: [{ directive: 'always pin pnpm', context: 'per team', timestamp: 7, source: 'stated' }],
+    } as never);
+
+    // A hand-edited file may come back with CRLF line endings; the entries and their lines do not change.
+    const file = readableMemoryPath(root);
+    writeFileSync(file, readFileSync(file, 'utf-8').replace(/\n/g, '\r\n'));
+    const bytes = readFileSync(file);
+    const lines = bytes.toString('utf-8').replace(/\r\n/g, '\n').split('\n');
+    const sha256 = createHash('sha256').update(bytes).digest('hex');
+
+    const note = (await searchMemoryWiki(root, 'node', { kinds: ['note'], limit: 5 }))?.matches[0];
+    expect(note?.citation).toMatchObject({ ...entryLinesIn(lines, '"pnpm needs node twenty"'), sha256, path: file });
+    expect(note?.citation.line_start).toBeGreaterThan(1);
+
+    const directive = (await searchMemoryWiki(root, 'pin', { kinds: ['directive'], limit: 5 }))?.matches[0];
+    expect(directive?.citation).toMatchObject({ ...entryLinesIn(lines, '"always pin pnpm"'), sha256, path: file });
+    expect(directive?.citation.line_start).toBeGreaterThan(1);
   });
 
   it('falls back to keyword search when the index directory cannot be created', async () => {
