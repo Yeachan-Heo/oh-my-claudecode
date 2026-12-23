@@ -129,6 +129,7 @@ import { webchatCommand } from './commands/webchat.js';
 import { watchCommand } from './commands/watch.js';
 import { sshCommand } from './commands/ssh.js';
 import { registerTermCommand } from './commands/term.js';
+import { verifyTreeCommand } from '../verify-tree/command.js';
 import { warnIfWin32 } from './win32-warning.js';
 import { autoresearchCommand } from './autoresearch.js';
 import { parseHudWatchInterval, runHudWatchLoop } from './hud-watch.js';
@@ -1598,8 +1599,9 @@ finalizeCmd
   .command('require')
   .description('Arm the completion gate for a session (default: CLAUDE_CODE_SESSION_ID)')
   .option('--session <id>', 'session id to arm')
+  .option('--json', 'print the armed session as one JSON line')
   .action((options) => {
-    process.exitCode = finalizeRequire({ cwd: process.cwd(), session: options.session });
+    process.exitCode = finalizeRequire({ cwd: process.cwd(), session: options.session, json: options.json });
   });
 
 finalizeCmd
@@ -2556,6 +2558,7 @@ program.addCommand(sshCommand());
 program.addCommand(acpCommand());
 if (plansCommandEnabled()) program.addCommand(plansCommand());
 program.addCommand(advisorCommand());
+program.addCommand(verifyTreeCommand());
 
 /**
  * Returns the fully-configured commander program.

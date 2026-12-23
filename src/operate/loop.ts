@@ -1,28 +1,38 @@
 /**
  * The operate loop: send the goal once, then observe the pane, classify it, repair what is stuck and, when the
  * session says it is done, let the finalize gate decide. Every repair is counted against a budget per class and
- * in total. A send that the pane did not take is not counted.
+ * in total. A send that the pane did not take is not counted. One loop at a time drives a pane: a lock file names it.
  */
 import { createHash } from 'node:crypto';
+import { mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
 import { isDaemonRunning } from '../features/rate-limit-wait/daemon.js';
 import {
   analyzePaneContent,
   capturePaneContent,
   isPaneAlive,
+  paneLiveness,
+  paneProviderIdentity,
   providerRunningInPane,
   sendResumeSequence,
   sendToPaneOutcome,
 } from '../features/rate-limit-wait/tmux-detector.js';
 import { classifyPane, observePane } from '../team/pane-readiness.js';
-import { classify, type PaneClass, type PaneObservation } from './classify.js';
-import { currentBootId, isOperateStopRequested, saveOperateState, type OperateState, type OperateStatus } from './state.js';
-import { panePid, respawnPane, verifySessionLink, type SessionLink } from './session-link.js';
+import { classify, hasLiveLimitMenu, screenAsksForInput, type PaneClass, type PaneObservation } from './classify.js';
+import { currentBootId, isOperateStopRequested, operateStateDir, saveOperateState, type OperateState, type OperateStatus } from './state.js';
+import { defaultTmuxSocket, panePid, respawnPane, verifySessionLink, type SessionLink } from './session-link.js';
 import { buildRestartReceipt, writeRestartReceipt } from './receipt.js';
 import { readTranscriptSnapshot } from './transcript.js';
 // @ts-expect-error the finalize core is a standalone hook-safe JavaScript module
 import { evaluateFinalize } from '../../scripts/lib/finalize-verdict.mjs';
 
 export const DEFAULT_POLL_MS = 30_000;
+
+/**
+ * How long a delivered resume sequence counts. A limit screen that is still shown after this long gets the sequence
+ * again. The record stays when the screen goes: a limit back within this time is not answered again.
+ */
+export const RESUME_RETRY_MS = 10 * 60_000;
 
 /**
  * Fixed repair texts. They carry no mode keyword: the pane receives them as a prompt, and the keyword detector
@@ -76,11 +86,13 @@ export function startPrompt(goal: string): string {
   return singleLine(`Goal: ${goal}. Work on it until it is done, then say so.`);
 }
 
+/** The repair prompt for a completion the gate did not accept. It names every reason, and the receipts still missing. */
 export function finalizeRepairPrompt(missing: string[], reasons: string[]): string {
-  const detail = missing.length > 0
-    ? `Missing finalize receipts: ${missing.join(', ')}.`
-    : `Not verified yet: ${reasons.join('; ')}.`;
-  return singleLine(`The goal is not verified yet. ${detail} Run the missing checks with omc finalize run, fix what fails, then continue the goal.`);
+  const parts: string[] = [];
+  if (missing.length > 0) parts.push(`Missing finalize receipts: ${missing.join(', ')}.`);
+  if (reasons.length > 0) parts.push(`Not verified yet: ${reasons.join('; ')}.`);
+  if (parts.length === 0) parts.push('Not verified yet.');
+  return singleLine(`The goal is not verified yet. ${parts.join(' ')} Run the missing checks with omc finalize run, fix what fails, then continue the goal.`);
 }
 
 function linkOf(state: OperateState): SessionLink {
@@ -100,17 +112,31 @@ function socketOf(state: OperateState): string | undefined {
 
 /**
  * Checks the link before a key is sent: the marker still names the session, the pane pid is the saved one (unless
- * `checkPid` is false), and claude still runs in the pane. A pane that shows its shell would take the text as shell
- * commands. Returns the reason to stop, or null when the send may go ahead.
+ * `checkPid` is false), claude still runs in the pane, and the program in the foreground is the one the run recorded.
+ * A pane that shows its shell would take the text as shell commands. Returns the reason to stop, or null when the send
+ * may go ahead.
  */
 function sendProblem(state: OperateState, omcRoot: string, options: { checkPid?: boolean } = {}): string | null {
   const check = verifySessionLink(omcRoot, linkOf(state), options);
   if (!check.ok) return check.reason;
   const running = providerRunningInPane(state.paneId, socketOf(state));
-  if (running === true) return null;
-  return running === false
-    ? `claude is not running in pane ${state.paneId}: the pane shows its shell`
-    : `cannot tell whether claude is running in pane ${state.paneId}`;
+  if (running !== true) {
+    return running === false
+      ? `claude is not running in pane ${state.paneId}: the pane shows its shell`
+      : `cannot tell whether claude is running in pane ${state.paneId}`;
+  }
+  // The identity is recorded the first time claude runs in the pane, never from a shell. Once recorded, another program in
+  // the foreground (claude exited, vim or ssh started) is not the session the run drives, even though it is not the shell.
+  // The caller saves the state after a send.
+  const identity = paneProviderIdentity(state.paneId, socketOf(state));
+  if (state.paneIdentity === null) {
+    if (identity !== null) state.paneIdentity = identity;
+  } else if (identity === null) {
+    return `cannot tell which program holds pane ${state.paneId}`;
+  } else if (identity !== state.paneIdentity) {
+    return `another program holds pane ${state.paneId} now, not the one the run started with`;
+  }
+  return null;
 }
 
 /** One observation of the pane. Updates the change timers kept in the state. */
@@ -142,10 +168,75 @@ function observe(state: OperateState, now: number): PaneObservation {
 }
 
 /**
+ * The lock that keeps one loop on a pane. It is named by the tmux server and the pane, so a second run on the same pane
+ * (another run id, or the same run started twice) finds it taken.
+ */
+export function paneLockPath(omcRoot: string, state: OperateState): string {
+  const key = createHash('sha256').update(`${state.tmuxSocket ?? ''}\n${state.paneId}`).digest('hex').slice(0, 32);
+  return join(operateStateDir(omcRoot), `pane-${key}.lock`);
+}
+
+/** Whether the owner recorded in a lock file ("<pid> <boot id>") is a live loop of this boot. */
+function lockOwnerLive(text: string): boolean {
+  const [pidText = '', bootId = ''] = text.trim().split(/\s+/);
+  const pid = Number(pidText);
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  const boot = currentBootId();
+  if (bootId !== '' && boot !== null && bootId !== boot) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    // EPERM: the process exists but belongs to someone else, so it is still a live pid.
+    return (error as NodeJS.ErrnoException).code === 'EPERM';
+  }
+}
+
+/**
+ * Takes the pane for this loop. The file is created exclusively, so two loops cannot both take it. A lock whose owner is
+ * gone is taken over; a live owner, or a lock still being written (empty), refuses.
+ */
+function takePaneLock(omcRoot: string, state: OperateState): boolean {
+  const file = paneLockPath(omcRoot, state);
+  mkdirSync(dirname(file), { recursive: true });
+  const owner = `${process.pid} ${currentBootId() ?? ''}\n`;
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    try {
+      writeFileSync(file, owner, { flag: 'wx', mode: 0o600 });
+      return true;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
+    }
+    let holder = '';
+    try {
+      holder = readFileSync(file, 'utf-8');
+    } catch {
+      // The holder released the lock between the two calls: the next attempt takes it.
+      continue;
+    }
+    if (holder.trim() === '' || lockOwnerLive(holder)) return false;
+    rmSync(file, { force: true });
+  }
+  return false;
+}
+
+/**
  * Runs the loop until a terminal status, a status that waits for the owner, or the end of the observation window.
  * Persists the state after every step. Resuming a state that has its start prompt sent does not send it again.
+ * A pane another loop drives is not touched: the returned state says so, and the stored state is left as it is.
  */
 export async function runOperate(initial: OperateState, options: RunOperateOptions): Promise<OperateState> {
+  if (!takePaneLock(options.omcRoot, initial)) {
+    return { ...initial, status: 'blocked', reason: `another loop already drives pane ${initial.paneId}`, loopPid: null, loopBootId: null };
+  }
+  try {
+    return await driveOperate(initial, options);
+  } finally {
+    rmSync(paneLockPath(options.omcRoot, initial), { force: true });
+  }
+}
+
+async function driveOperate(initial: OperateState, options: RunOperateOptions): Promise<OperateState> {
   const clock = options.clock ?? realClock;
   const pollMs = options.pollMs ?? DEFAULT_POLL_MS;
   const state = initial;
@@ -165,9 +256,23 @@ export async function runOperate(initial: OperateState, options: RunOperateOptio
   state.loopPid = process.pid;
   state.loopBootId = currentBootId();
 
-  if (!state.promptSent) {
+  // A restart of a dead pane takes the place of the start prompt: the restarted session continues the goal from the
+  // repair prompt, and nothing is typed into a pane that shows no session.
+  const restartsDeadPane = state.restart && !state.promptSent && paneLiveness(state.paneId, socketOf(state)) === 'dead';
+  if (!state.promptSent && !restartsDeadPane) {
     const problem = sendProblem(state, options.omcRoot);
     if (problem !== null) return finish('blocked', problem);
+    // The goal is typed into the pane, so it must not reach a window that waits for an answer or a limit: a key there
+    // would answer it. No quiet window has passed at the start, so the question and trust checks read the screen now.
+    // The observation changes no key and sends nothing.
+    const observation = observe(state, clock.now());
+    const waiting = classify(observation);
+    if (waiting === 'awaiting_input' || screenAsksForInput(observation)) {
+      return finish('awaiting_input', 'the pane waits for an answer; answer it in the pane, then run omc operate resume');
+    }
+    if (waiting === 'rate_limited') {
+      return finish('blocked', 'the pane shows a limit; the start prompt was not typed in. Run omc operate resume after the limit resets');
+    }
     const outcome = sendToPaneOutcome(state.paneId, startPrompt(state.goal), true, socketOf(state));
     state.lastSend = outcome;
     state.promptSent = outcome !== 'not_attempted';
@@ -183,9 +288,11 @@ export async function runOperate(initial: OperateState, options: RunOperateOptio
     }
     state.iteration += 1;
 
-    const previous = state.lastClass;
     const observation = observe(state, clock.now());
-    const cls: PaneClass = classify(observation);
+    let cls: PaneClass = classify(observation);
+    // With --restart, a claude that exited normally leaves its shell in the pane (path A keeps it, and pane_dead stays 0):
+    // a pane that shows its shell with nothing in the foreground is a dead session for the restart.
+    if (cls !== 'working' && state.restart && providerRunningInPane(state.paneId, socketOf(state)) === false) cls = 'pane_dead';
     state.lastClass = cls;
     saveOperateState(options.omcRoot, state);
 
@@ -200,14 +307,20 @@ export async function runOperate(initial: OperateState, options: RunOperateOptio
     }
 
     if (cls === 'rate_limited') {
-      const problem = sendProblem(state, options.omcRoot);
-      if (problem !== null) return finish('blocked', problem);
-      // The rate-limit daemon of `omc wait` resumes panes it finds blocked. Without it, the loop resumes once per limit screen.
-      if (isDaemonRunning()) {
-        state.resumedBy = 'daemon';
-      } else if (previous !== 'rate_limited') {
-        sendResumeSequence(state.paneId, socketOf(state));
-        state.resumedBy = 'operate';
+      // Only a live menu takes the key 1. Without one the limit is waited out, and no key goes into the pane.
+      if (hasLiveLimitMenu(observation)) {
+        const problem = sendProblem(state, options.omcRoot);
+        if (problem !== null) return finish('blocked', problem);
+        // The rate-limit daemon of `omc wait` resumes the panes of the default tmux server. Other servers are the loop's own.
+        if (state.tmuxSocket === defaultTmuxSocket() && isDaemonRunning()) {
+          state.resumedBy = 'daemon';
+        } else if (state.resumeSentAt === null || clock.now() - state.resumeSentAt >= RESUME_RETRY_MS) {
+          // Only a delivered sequence is remembered. A failed one is sent again at the next observation.
+          if (sendResumeSequence(state.paneId, socketOf(state))) {
+            state.resumeSentAt = clock.now();
+            state.resumedBy = 'operate';
+          }
+        }
       }
       saveOperateState(options.omcRoot, state);
       await clock.sleep(pollMs);
@@ -219,14 +332,21 @@ export async function runOperate(initial: OperateState, options: RunOperateOptio
     }
 
     if (cls === 'pane_dead') {
+      // isPaneAlive reports a tmux error as a dead pane. Only an explicit answer confirms a death: tmux says the pane's process
+      // exited (#{pane_dead}), or the pane shows its shell with nothing in the foreground. A tmux error is not known yet, so
+      // the observation goes on.
+      const confirmedDead = paneLiveness(state.paneId, socketOf(state)) === 'dead' || providerRunningInPane(state.paneId, socketOf(state)) === false;
+      if (!confirmedDead) {
+        await clock.sleep(pollMs);
+        continue;
+      }
       if (!state.restart) return finish('pane_dead', 'the pane has exited; start again with --restart to resume it');
       const used = state.repairs.byClass.pane_dead ?? 0;
       if (used >= state.maxRepairsPerClass || state.repairs.total >= state.maxRepairs) {
         return finish('budget_exhausted', `restarts of the pane: ${used} of ${state.maxRepairsPerClass}; in total: ${state.repairs.total} of ${state.maxRepairs}`);
       }
-      // The pid of a respawned pane changes, and tmux may not report a dead pane by pid: only the marker is checked here.
-      // A restart needs the pane to outlive its process: path B keeps it with remain-on-exit, and path A keeps the shell.
-      const check = verifySessionLink(options.omcRoot, linkOf(state), { checkPid: false });
+      // The marker may be gone: SessionEnd removes it when claude exits normally. A marker that names another session still stops the restart.
+      const check = verifySessionLink(options.omcRoot, linkOf(state), { checkPid: false, allowRemovedMarker: true });
       if (!check.ok) return finish('blocked', check.reason);
       // The receipt comes first: a restart replaces the process, and nothing is restarted without a receipt that reads back.
       const restartReceipt = buildRestartReceipt(state, options.cwd);
@@ -241,6 +361,11 @@ export async function runOperate(initial: OperateState, options: RunOperateOptio
         return finish('blocked', `the pane could not be restarted: ${error instanceof Error ? error.message : String(error)}`);
       }
       state.panePid = panePid(state.paneId, state.tmuxSocket) ?? state.panePid;
+      // The restarted claude records its identity at the continuation's send, once it runs in the pane.
+      state.paneIdentity = null;
+      // A run whose goal never reached the pane gives its goal to the restarted session, not a repair for a goal it never got.
+      const startsGoal = !state.promptSent;
+      state.promptSent = true;
       state.repairs.total += 1;
       state.repairs.byClass.pane_dead = used + 1;
       saveOperateState(options.omcRoot, state);
@@ -250,7 +375,7 @@ export async function runOperate(initial: OperateState, options: RunOperateOptio
       // not report a dead pane by pid, so the marker and the claude check decide here, as for the restart itself.
       const continuationProblem = sendProblem(state, options.omcRoot, { checkPid: false });
       if (continuationProblem !== null) return finish('blocked', continuationProblem);
-      const sent = sendToPaneOutcome(state.paneId, REPAIR_PROMPTS.pane_dead, true, socketOf(state));
+      const sent = sendToPaneOutcome(state.paneId, startsGoal ? startPrompt(state.goal) : REPAIR_PROMPTS.pane_dead, true, socketOf(state));
       state.lastSend = sent;
       if (sent === 'unconfirmed') return finish('blocked', 'the continuation prompt may be partly typed into the pane; check the pane');
       saveOperateState(options.omcRoot, state);
