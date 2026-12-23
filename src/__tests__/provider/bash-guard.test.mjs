@@ -86,6 +86,7 @@ describe.skipIf(process.platform === 'win32')('provider bash guard', () => {
       expect(refusedWrite(join(dir, 'hooks', 'x'), vars)).toBe(true);
       expect(refusedWrite(join(dir, 'notes.txt'), vars)).toBe(false);
     }
+    expect(refusedWrite(join(process.cwd(), '~/cfg-tilde', 'settings.json'), { CLAUDE_CONFIG_DIR: '~/cfg-tilde' })).toBe(true);
   });
 
   it('(11) lets harmless commands and the worker channel `omc team api` through (claim-task, send-message, ACK)', () => {
