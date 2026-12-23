@@ -808,7 +808,7 @@ function roleRecordOf(value: unknown): Record<string, unknown> | null {
 }
 
 /**
- * A role's `account` is the CLI home of the provider the user set it for. When a later layer (the project file, or the environment) moves that role to another provider
+ * A role's `account` is the CLI home of the provider the user set it for. When a later layer (the project file, a model profile, or the environment) moves that role to another provider
  * and sets no account of its own, the inherited account would name a home variable the new provider does not have. It is dropped from
  * the layer it is given, so the later layer alone decides the role. A layer without such a role is returned unchanged.
  */
@@ -961,7 +961,8 @@ function applyModelProfile(config: PluginConfig, envName: string | undefined): P
     }
     throw new Error(`activeModelProfile "${name}" is not defined in modelProfiles (defined: ${known})`);
   }
-  return deepMerge(config, pickModelProfileOverlay(profile));
+  const overlay = pickModelProfileOverlay(profile);
+  return deepMerge(dropAccountsOfChangedProviders(config, overlay), overlay);
 }
 
 /**
