@@ -46,7 +46,7 @@ describe('isToolGroupEnabled', () => {
 });
 
 describe('group names', () => {
-  it('has twenty-six opt-in groups, each a category of the registry', () => {
+  it('has twenty-eight opt-in groups, each a category of the registry', () => {
     // The eleven earlier opt-in groups, plus path, geoip, acp, binary, artifact and sandbox, sandbox-run, effect, custom, document, mem, remote, memory-directives, patch, encoding, review, secrets.
     expect(OPT_IN_GROUPS).toHaveLength(28);
     expect(OPT_IN_GROUPS).toContain('sandbox-run');
