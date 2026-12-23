@@ -2,14 +2,14 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { isPaneAlive, providerRunningInPane, sendToPaneOutcome, capturePaneContent, sendResumeSequence } from '../../features/rate-limit-wait/tmux-detector.js';
+import { isPaneAlive, paneLiveness, providerRunningInPane, sendToPaneOutcome, capturePaneContent, sendResumeSequence } from '../../features/rate-limit-wait/tmux-detector.js';
 import { tmuxExec } from '../../cli/tmux-utils.js';
 import { getOmcRoot } from '../../lib/worktree-paths.js';
 // @ts-expect-error the finalize core is a standalone hook-safe JavaScript module
 import { runCheck } from '../../../scripts/lib/finalize-receipts.mjs';
 import { runOperate } from '../loop.js';
 import { createOperateState, readOperateState, saveOperateState, type OperateState } from '../state.js';
-import { ASSISTANT_TEXT_LINE, TOOL_RESULT_LINE, fakeClock, makeRepo, writeMarker, writeTranscript } from './helpers.js';
+import { ASSISTANT_TEXT_LINE, TOOL_RESULT_LINE, TEST_TMUX_SOCKET, fakeClock, makeRepo, writeMarker, writeTranscript } from './helpers.js';
 
 // The finalize gate is the real module here: no mock of finalize-verdict.mjs. Only the tmux layer is replaced.
 vi.mock('../../features/rate-limit-wait/tmux-detector.js', async (importOriginal) => ({
@@ -19,13 +19,14 @@ vi.mock('../../features/rate-limit-wait/tmux-detector.js', async (importOriginal
   sendToPaneOutcome: vi.fn(() => 'delivered'),
   sendResumeSequence: vi.fn(() => true),
   providerRunningInPane: vi.fn(() => true),
+  paneLiveness: vi.fn(() => 'dead'),
 }));
 
 vi.mock('../../cli/tmux-utils.js', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../../cli/tmux-utils.js')>();
   return {
     ...actual,
-    tmuxExec: vi.fn((args: string[]) => (args[0] === 'display-message' ? '4242\n' : '')),
+    tmuxExec: vi.fn((args: string[]) => (args.includes('display-message') ? '4242\n' : '')),
   };
 });
 
@@ -44,11 +45,12 @@ beforeEach(() => {
   writeMarker(omcRoot, 'sess-finalize', { tmux_pane: '%7', transcript_path: transcript });
   writeTranscript(transcript, [ASSISTANT_TEXT_LINE]);
   vi.mocked(isPaneAlive).mockReset().mockReturnValue(true);
+  vi.mocked(paneLiveness).mockReset().mockReturnValue('dead');
   vi.mocked(capturePaneContent).mockReset().mockReturnValue(COMPLETE_SCREEN);
   vi.mocked(sendToPaneOutcome).mockReset().mockReturnValue('delivered');
   vi.mocked(sendResumeSequence).mockReset().mockReturnValue(true);
   vi.mocked(providerRunningInPane).mockReset().mockReturnValue(true);
-  vi.mocked(tmuxExec).mockReset().mockImplementation((args: string[]) => (args[0] === 'display-message' ? '4242\n' : ''));
+  vi.mocked(tmuxExec).mockReset().mockImplementation((args: string[]) => (args.includes('display-message') ? '4242\n' : ''));
 });
 
 afterEach(() => {
@@ -61,7 +63,7 @@ function newState(id: string, maxIterations = 3): OperateState {
       goal: 'Ship the parser fix',
       paneId: '%7',
       panePid: '4242',
-      tmuxSocket: null,
+      tmuxSocket: TEST_TMUX_SOCKET,
       sessionId: 'sess-finalize',
       transcriptPath: transcript,
       maxIterations,
