@@ -3786,10 +3786,11 @@ function evaluateRewardRecordGuard(toolName, data, directory) {
   if (process.env.OMC_REWARD_GUARD !== '1') return null;
   try {
     let hit = false;
-    if (PLAN_WRITE_TOOLS.has(toolName)) {
-      const target = writeTargetPath(toolName, data, directory);
-      const resolved = target === null ? null : walkKernelPath(target, directory);
-      hit = resolved !== null && REWARD_DECISIONS_FILE.test(resolved);
+    if (isWriteTool(toolName)) {
+      hit = writeTargetPaths(toolName, data, directory).some((target) => {
+        const resolved = walkKernelPath(target, directory);
+        return resolved !== null && REWARD_DECISIONS_FILE.test(resolved);
+      });
     } else if (toolName === 'Bash' || toolName === 'PowerShell') {
       const command = (data.tool_input ?? data.toolInput)?.command;
       hit = typeof command === 'string' && (REWARD_APPLY_COMMAND.test(command) || (command.includes('decisions.jsonl') && REWARD_WRITE_ROUTE.test(command)));
