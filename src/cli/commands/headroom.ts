@@ -8,7 +8,9 @@
  *
  * The pid and the port live in `getGlobalOmcStatePath('headroom', 'proxy.json')`. A pidfile counts
  * only while its pid is a headroom `proxy` on the recorded port (command line), and `status` and the
- * launch also require GET /health. The child gets HEADROOM_BEACON=off unless OMC_HEADROOM_BEACON=on.
+ * launch also require GET /health. On Windows a pid whose command line cannot be read is left as it is:
+ * nothing is signalled, the pidfile stays, and the command fails with the reason. The child gets
+ * HEADROOM_BEACON=off unless OMC_HEADROOM_BEACON=on.
  * No credential is read or written here.
  */
 
@@ -171,26 +173,34 @@ function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => { setTimeout(resolve, ms); });
 }
 
-/** True when the pid of the state is a headroom `proxy` process started on the recorded port. */
-function isRecordedProxyProcess(state: HeadroomProxyState): boolean {
+/**
+ * What the pid of a pidfile is. `proxy`: a headroom `proxy` on the recorded port. `other`: a process that
+ * is not that proxy, or no live process. `unknown`: on Windows, a live pid whose command line cannot be
+ * read, so it may be the proxy and nothing may be signalled. POSIX never reports `unknown`.
+ */
+type RecordedProcess = 'proxy' | 'other' | 'unknown';
+
+function recordedProcess(state: HeadroomProxyState | null): RecordedProcess {
+  if (state === null) return 'other';
   const args = processArgs(state.pid);
-  if (args === null) return false;
+  if (args === null) return process.platform === 'win32' && isProcessAlive(state.pid) ? 'unknown' : 'other';
   const portAt = args.indexOf('--port');
   return args.includes('proxy')
     && args.some((arg) => /headroom/i.test(arg))
     && portAt >= 0
-    && args[portAt + 1] === String(state.port);
+    && args[portAt + 1] === String(state.port)
+    ? 'proxy'
+    : 'other';
 }
 
-/** The state names a running proxy: its pid is the recorded proxy and it answers GET /health. */
-async function isRunningProxy(state: HeadroomProxyState): Promise<boolean> {
-  return isRecordedProxyProcess(state) && await fetchHealth(state.port);
+/** Reason for a recorded pid that cannot be verified: nothing is signalled and its pidfile is kept. */
+function unverifiedRecordedMessage(pid: number): string {
+  return `pid ${pid} is unverified: its command line could not be read, so it is not confirmed as the Headroom proxy. Nothing was signalled and the pidfile is kept; retry once the command line can be read.`;
 }
 
-/** Signals the recorded pid only when it is verified as the proxy, then removes the pidfile. */
-function stopRecordedProxy(): void {
-  const state = readHeadroomState();
-  if (state && isRecordedProxyProcess(state)) {
+/** Ends the recorded proxy: signals its pid only when it is verified as the proxy, then removes the pidfile. */
+function endRecordedProxy(state: HeadroomProxyState | null, kind: RecordedProcess): void {
+  if (state !== null && kind === 'proxy') {
     try {
       process.kill(state.pid, 'SIGTERM');
     } catch {
@@ -217,11 +227,16 @@ export async function headroomStartCommand(
   }
 
   const running = readHeadroomState();
-  if (running && await isRunningProxy(running)) {
+  const runningKind = recordedProcess(running);
+  if (running !== null && runningKind === 'unknown') {
+    console.error(`[omc] headroom: ${unverifiedRecordedMessage(running.pid)}`);
+    return 1;
+  }
+  if (running !== null && runningKind === 'proxy' && await fetchHealth(running.port)) {
     console.log(`running ${HEADROOM_HOST}:${running.port}`);
     return 0;
   }
-  stopRecordedProxy();
+  endRecordedProxy(running, runningKind);
   // Another server on the port would answer GET /health for the child, which then fails to bind.
   if (await portAcceptsConnections(port)) {
     console.error(`[omc] headroom: ${HEADROOM_HOST}:${port} is already in use; choose another port with --port.`);
@@ -263,10 +278,14 @@ export async function headroomStartCommand(
     console.error(`[omc] headroom: no GET /health 200 on ${HEADROOM_HOST}:${port} within ${HEALTH_TIMEOUT_MS / 1000} s.`);
     return 1;
   }
-  // The answer must come from this child: it is the recorded headroom proxy on the port.
-  if (!isRecordedProxyProcess({ pid, port })) {
+  // The answer must come from this child: it is the recorded headroom proxy on the port. The pid is the
+  // child's own, known from its handle, so an unreadable command line may still stop it here.
+  const childKind = recordedProcess({ pid, port });
+  if (childKind !== 'proxy') {
     child.kill('SIGTERM');
-    console.error(`[omc] headroom: the process that answered on ${HEADROOM_HOST}:${port} is not the headroom proxy started here.`);
+    console.error(childKind === 'unknown'
+      ? `[omc] headroom: cannot verify the process started on ${HEADROOM_HOST}:${port} (pid ${pid}): its command line could not be read. It was stopped; retry.`
+      : `[omc] headroom: the process that answered on ${HEADROOM_HOST}:${port} is not the headroom proxy started here.`);
     return 1;
   }
 
@@ -320,20 +339,31 @@ export function doctorHeadroomCommand(env: NodeJS.ProcessEnv = process.env): num
 }
 
 export function headroomStopCommand(): number {
-  stopRecordedProxy();
+  const state = readHeadroomState();
+  const kind = recordedProcess(state);
+  if (state !== null && kind === 'unknown') {
+    console.error(`[omc] headroom: ${unverifiedRecordedMessage(state.pid)}`);
+    return 1;
+  }
+  endRecordedProxy(state, kind);
   console.log('stopped');
   return 0;
 }
 
 export async function headroomStatusCommand(): Promise<number> {
   const state = readHeadroomState();
-  if (state && await isRunningProxy(state)) {
+  const kind = recordedProcess(state);
+  if (state !== null && kind === 'unknown') {
+    console.log(unverifiedRecordedMessage(state.pid));
+    return 1;
+  }
+  if (state !== null && kind === 'proxy' && await fetchHealth(state.port)) {
     console.log(`running ${HEADROOM_HOST}:${state.port}`);
     return 0;
   }
   // A pidfile whose pid is not the proxy is stale. A verified proxy that does not answer keeps its
   // pidfile, so `omc headroom stop` can still end it.
-  if (state && !isRecordedProxyProcess(state)) removeHeadroomState();
+  if (state !== null && kind === 'other') removeHeadroomState();
   console.log('stopped');
   return 1;
 }
@@ -414,7 +444,11 @@ export async function resolveHeadroomLaunch(
     };
   }
   const state = readHeadroomState();
-  if (!state || !(await isRunningProxy(state))) {
+  const kind = recordedProcess(state);
+  if (state !== null && kind === 'unknown') {
+    return { ok: false, message: `--headroom cannot verify pid ${state.pid} as the Headroom proxy; see omc headroom status.` };
+  }
+  if (state === null || kind !== 'proxy' || !(await fetchHealth(state.port))) {
     return { ok: false, message: 'the Headroom proxy is not running; start it with omc headroom start.' };
   }
   return {
