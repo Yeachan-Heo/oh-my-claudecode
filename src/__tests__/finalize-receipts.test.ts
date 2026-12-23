@@ -110,7 +110,9 @@ describe('finalize receipts: limits, lanes, run text, signals and the config', (
     const repo = makeRepo('bom');
     mkdirSync(join(repo, '.claude'), { recursive: true });
     writeFileSync(join(repo, '.claude', 'omc.jsonc'), `\uFEFF${JSON.stringify({ finalize: { commands: [{ name: 'unit', run: 'true', lane: 'unit' }] } })}`);
-    expect(readProjectFinalizeSection(repo).commands).toEqual([{ name: 'unit', run: 'true', lane: 'unit' }]);
+    const section = readProjectFinalizeSection(repo);
+    expect(section).not.toBeNull();
+    expect(section?.commands).toEqual([{ name: 'unit', run: 'true', lane: 'unit' }]);
   });
 
   it('a config with an unknown lane is refused, and its message carries no control characters', () => {
