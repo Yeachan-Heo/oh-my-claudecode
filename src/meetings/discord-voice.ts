@@ -132,7 +132,15 @@ export interface DiscordVoiceConfig {
 
 export type JoinResult =
   | { status: 'joined'; guildId: string; channelId: string; meetingId: string }
-  | { status: 'refused'; reason: 'gateway-not-ready' | 'channel-not-allowed' | 'join-failed' };
+  | { status: 'refused'; reason: 'gateway-not-ready' | 'channel-not-allowed' | 'join-failed' | 'cancelled' };
+
+/** A joined channel: its connection, the meeting its lines go to, and the closer of its open utterances. */
+interface VoiceConnectionEntry {
+  channelId: string;
+  meetingId: string;
+  conn: VoiceConn;
+  closeOpen: () => void;
+}
 
 export interface VoiceConnectionInfo {
   guildId: string;
@@ -141,6 +149,7 @@ export interface VoiceConnectionInfo {
 
 export interface DiscordVoiceSession {
   joinChannel(guildId: string, channelId: string): Promise<JoinResult>;
+  /** /vc leave: drops the guild's connection and cancels a join in flight. True when either was there. */
   leaveChannel(guildId: string): boolean;
   connections(): VoiceConnectionInfo[];
   /** The transcript id of the guild's current connection: one per join, so a stop does not end the transcript for good. */
@@ -225,6 +234,8 @@ function joinText(result: JoinResult): string {
       return 'This voice channel is not allowed.';
     case 'join-failed':
       return 'Could not join the voice channel.';
+    case 'cancelled':
+      return 'The voice channel join was cancelled.';
   }
 }
 
@@ -245,11 +256,13 @@ export async function startDiscordVoice(
   const allowed = new Set(config.allowedChannels);
   const authorized = new Set(config.authorizedUserIds);
   const adapters = new Map<string, DiscordGatewayAdapterLibraryMethods>();
-  const connections = new Map<string, { channelId: string; meetingId: string; conn: VoiceConn }>();
+  const connections = new Map<string, VoiceConnectionEntry>();
   /** guild id -> user id -> voice channel id, from VOICE_STATE_UPDATE. */
   const voiceStates = new Map<string, Map<string, string>>();
   /** guild id -> the join in flight for it: its channel, and the promise the next join for the guild waits on. */
   const pendingJoins = new Map<string, { channelId: string; done: Promise<void> }>();
+  /** guild id -> how many times /vc leave or stop came for it. A join requested under an older count is cancelled. */
+  const guildEpoch = new Map<string, number>();
   /** Recognitions run one at a time, in the order the utterances ended. */
   let recognitions: Promise<void> = Promise.resolve();
   let botUserId: string | null = null;
@@ -276,8 +289,9 @@ export async function startDiscordVoice(
 
   async function recognise(meetingId: string, speaker: string, pcm: Buffer, startedAt: Date): Promise<void> {
     if (pcm.length === 0) return;
-    const dir = mkdtempSync(join(tmpdir(), 'omc-discord-voice-'));
+    let dir: string | null = null;
     try {
+      dir = mkdtempSync(join(tmpdir(), 'omc-discord-voice-'));
       const wavPath = join(dir, 'utterance.wav');
       writeFileSync(wavPath, wavFile(pcm));
       const text = (await deps.transcribe(wavPath, voiceLanguage())).trim();
@@ -286,32 +300,63 @@ export async function startDiscordVoice(
     } catch (error) {
       deps.log(`discord voice utterance not recognised: ${error instanceof Error ? error.message : String(error)}`);
     } finally {
-      rmSync(dir, { recursive: true, force: true });
+      if (dir !== null) rmSync(dir, { recursive: true, force: true });
     }
   }
 
-  function queueRecognition(meetingId: string, speaker: string, pcm: Buffer, startedAt: Date): void {
-    recognitions = recognitions.then(() => recognise(meetingId, speaker, pcm, startedAt));
+  /** Runs one job after the jobs queued before it. A job that throws is logged, and the queue goes on. */
+  function enqueue(job: () => void | Promise<void>): void {
+    recognitions = recognitions.then(job).catch((error: unknown) => {
+      deps.log(`discord voice queue job failed: ${error instanceof Error ? error.message : String(error)}`);
+    });
   }
 
-  function listenForSpeech(conn: VoiceConn, meetingId: string): void {
-    const active = new Set<string>();
+  function queueRecognition(meetingId: string, speaker: string, pcm: Buffer, startedAt: Date): void {
+    enqueue(() => recognise(meetingId, speaker, pcm, startedAt));
+  }
+
+  /** Writes the end marker of a meeting. A failure is logged: the meeting then stays open, as before. */
+  function endMeeting(meetingId: string): void {
+    try {
+      markEnded(meetingId);
+    } catch (error) {
+      deps.log(`discord voice meeting ${meetingId} not marked ended: ${error instanceof Error ? error.message : String(error)}`);
+    }
+  }
+
+  /**
+   * Turns the followed users' speech on the connection into utterances. Returns the function that closes the open ones:
+   * their recognitions are queued at once, so the caller can queue the meeting end after them.
+   */
+  function listenForSpeech(conn: VoiceConn, meetingId: string): () => void {
+    const open = new Map<string, () => void>();
     conn.onSpeakingStart((userId) => {
-      if (!followed.has(userId) || active.has(userId)) return;
-      active.add(userId);
+      if (!followed.has(userId) || open.has(userId)) return;
       const decoder = libs.createDecoder();
       let pcm: Buffer[] = [];
       let bytes = 0;
       let startedAt = new Date();
+      let closed = false;
       const cut = (): void => {
         queueRecognition(meetingId, userId, Buffer.concat(pcm), startedAt);
         pcm = [];
         bytes = 0;
         startedAt = new Date();
       };
+      // Closes the utterance once, whichever comes first: silence, a failed stream or the connection being dropped.
+      // A stream that ends later changes nothing.
+      const close = (): void => {
+        if (closed) return;
+        closed = true;
+        open.delete(userId);
+        cut();
+        decoder.destroy();
+      };
+      open.set(userId, close);
       conn.listen(
         userId,
         (packet) => {
+          if (closed) return;
           try {
             const decoded = decoder.decode(packet);
             pcm.push(decoded);
@@ -321,22 +366,22 @@ export async function startDiscordVoice(
             deps.log(`discord voice packet dropped: ${error instanceof Error ? error.message : String(error)}`);
           }
         },
-        () => {
-          active.delete(userId);
-          cut();
-          decoder.destroy();
-        },
+        close,
         (message) => deps.log(`discord voice receive failed: ${message}`),
       );
     });
+    return () => {
+      for (const close of [...open.values()]) close();
+    };
   }
 
   /** Joins are queued per guild: each one leaves the connection the guild still holds, so none is left running. */
   function joinChannel(guildId: string, channelId: string): Promise<JoinResult> {
     if (botUserId === null) return Promise.resolve<JoinResult>({ status: 'refused', reason: 'gateway-not-ready' });
     if (!allowed.has(channelId)) return Promise.resolve<JoinResult>({ status: 'refused', reason: 'channel-not-allowed' });
+    const epoch = epochOf(guildId);
     const previous = pendingJoins.get(guildId)?.done ?? Promise.resolve();
-    const result = previous.then(() => joinConnection(guildId, channelId));
+    const result = previous.then(() => joinConnection(guildId, channelId, epoch));
     const done = result.then(
       () => undefined,
       () => undefined,
@@ -348,8 +393,12 @@ export async function startDiscordVoice(
     return result;
   }
 
-  async function joinConnection(guildId: string, channelId: string): Promise<JoinResult> {
-    leaveChannel(guildId);
+  function epochOf(guildId: string): number {
+    return guildEpoch.get(guildId) ?? 0;
+  }
+
+  async function joinConnection(guildId: string, channelId: string, epoch: number): Promise<JoinResult> {
+    dropConnection(guildId);
     try {
       const conn = await libs.voice.join({
         guildId,
@@ -357,11 +406,16 @@ export async function startDiscordVoice(
         adapterCreator: adapterFor(guildId),
         readyTimeoutMs: READY_TIMEOUT_MS,
       });
+      if (epochOf(guildId) !== epoch) {
+        // /vc leave or stop came after this join was requested: the connection is dropped as soon as it is ready.
+        adapters.delete(guildId);
+        conn.destroy();
+        return { status: 'refused', reason: 'cancelled' };
+      }
       // One meeting per connection: a later join of the same channel starts a new transcript instead of appending to this one.
       connectionSeq += 1;
       const meetingId = `${meetingIdFor(channelId)}-${Date.now().toString(36)}-${connectionSeq.toString(36)}`;
-      connections.set(guildId, { channelId, meetingId, conn });
-      listenForSpeech(conn, meetingId);
+      connections.set(guildId, { channelId, meetingId, conn, closeOpen: listenForSpeech(conn, meetingId) });
       deps.log(`discord voice joined channel ${channelId} in guild ${guildId}; meeting id ${meetingId}`);
       return { status: 'joined', guildId, channelId, meetingId };
     } catch (error) {
@@ -371,30 +425,42 @@ export async function startDiscordVoice(
     }
   }
 
-  /** Forgets the guild's connection and destroys it. A connection the library already dropped throws; that is logged. */
-  function destroyConnection(guildId: string, entry: { channelId: string; meetingId: string; conn: VoiceConn }): void {
+  /**
+   * Forgets the guild's connection and destroys it. Its open utterances are closed first, so their recognitions are
+   * queued before the meeting ends. The end is queued after those recognitions, or written at once when `endNow`.
+   * A connection the library already dropped throws; that is logged.
+   */
+  function destroyConnection(guildId: string, entry: VoiceConnectionEntry, endNow = false): void {
     connections.delete(guildId);
     adapters.delete(guildId);
+    entry.closeOpen();
     try {
       entry.conn.destroy();
     } catch (error) {
       deps.log(`discord voice connection in guild ${guildId} was already gone: ${error instanceof Error ? error.message : String(error)}`);
     }
     // The meeting ends after the recognitions queued so far have written their lines, so the last line is not refused.
-    recognitions = recognitions.then(() => {
-      try {
-        markEnded(entry.meetingId);
-      } catch (error) {
-        deps.log(`discord voice meeting ${entry.meetingId} not marked ended: ${error instanceof Error ? error.message : String(error)}`);
-      }
-    });
+    if (endNow) endMeeting(entry.meetingId);
+    else enqueue(() => endMeeting(entry.meetingId));
   }
 
-  function leaveChannel(guildId: string): boolean {
+  /** Drops the guild's connection, if it holds one. */
+  function dropConnection(guildId: string): boolean {
     const entry = connections.get(guildId);
     if (!entry) return false;
     destroyConnection(guildId, entry);
     return true;
+  }
+
+  /** Invalidates the guild's joins in flight or queued: each drops its connection once ready. True when one was pending. */
+  function cancelJoins(guildId: string): boolean {
+    guildEpoch.set(guildId, epochOf(guildId) + 1);
+    return pendingJoins.has(guildId);
+  }
+
+  function leaveChannel(guildId: string): boolean {
+    const joining = cancelJoins(guildId);
+    return dropConnection(guildId) || joining;
   }
 
   function rememberVoiceState(guildId: string, userId: string, channelId: string | null): void {
@@ -434,8 +500,11 @@ export async function startDiscordVoice(
     }
     if (sub === 'leave') {
       const entry = connections.get(guildId);
+      const joining = pendingJoins.get(guildId);
       leaveChannel(guildId);
-      return answer(entry ? `Left voice channel ${entry.channelId}.` : 'Not in a voice channel.');
+      if (entry) return answer(`Left voice channel ${entry.channelId}.`);
+      if (joining) return answer(`Cancelled the join of voice channel ${joining.channelId}.`);
+      return answer('Not in a voice channel.');
     }
     if (sub === 'join') {
       const channelId = voiceStates.get(guildId)?.get(userId);
@@ -505,9 +574,11 @@ export async function startDiscordVoice(
     leaveChannel,
     meetingId: (guildId) => connections.get(guildId)?.meetingId ?? null,
     connections: () => [...connections].map(([guildId, entry]) => ({ guildId, channelId: entry.channelId })),
+    // Shutdown does not wait: the meetings are marked ended at once, and a line still being recognised is refused and logged.
     stop: () => {
       try {
-        for (const guildId of [...connections.keys()]) leaveChannel(guildId);
+        for (const guildId of [...pendingJoins.keys()]) cancelJoins(guildId);
+        for (const [guildId, entry] of [...connections]) destroyConnection(guildId, entry, true);
       } finally {
         shard.destroy();
       }

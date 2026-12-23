@@ -142,6 +142,8 @@ class FakeVoice implements VoiceLib {
   conns: FakeConn[] = [];
   serverUpdates: unknown[] = [];
   stateUpdates: unknown[] = [];
+  /** Set to hold every join until the test releases it, as the library does until the connection is ready. */
+  gate: Promise<void> | null = null;
   private readonly methods: DiscordGatewayAdapterLibraryMethods = {
     destroy: () => undefined,
     onVoiceServerUpdate: (data) => {
@@ -159,6 +161,7 @@ class FakeVoice implements VoiceLib {
       op: 4,
       d: { guild_id: options.guildId, channel_id: options.channelId, self_mute: true, self_deaf: false },
     });
+    if (this.gate) await this.gate;
     const conn = new FakeConn();
     this.conns.push(conn);
     return conn;
@@ -744,6 +747,145 @@ describe('Discord voice channel auto join rules', () => {
     h.shard.emit('VOICE_STATE_UPDATE', { guild_id: GUILD, channel_id: CHANNEL, user_id: CAROL, session_id: 's6' });
     await settle();
     expect(h.voice.joins).toEqual([{ guildId: GUILD, channelId: CHANNEL }]);
+  });
+});
+
+describe('Discord voice channel open utterances at a close', () => {
+  it('writes a line still open at leave before the meeting is marked ended', async () => {
+    const h = harness();
+    const session = await startWith(CONFIG, h);
+    await session?.joinChannel(GUILD, CHANNEL);
+    const id = session?.meetingId(GUILD) ?? '';
+    const conn = h.voice.conns[0];
+    conn.speakingStart?.(ALICE);
+    conn.listeners.get(ALICE)?.onPacket(Buffer.from([1, 2]));
+    session?.leaveChannel(GUILD);
+    // The library ends the stream after the connection is destroyed: that late end must not queue a second recognition.
+    conn.listeners.get(ALICE)?.onEnd();
+    await vi.waitFor(() => expect(isEnded(id)).toBe(true));
+    expect(readUtterances(id)).toEqual([expect.objectContaining({ speaker: ALICE, text: 'hello' })]);
+    expect(h.wavs).toHaveLength(1);
+  });
+
+  it('writes a line still open when the bot is moved to another channel before the meeting is marked ended', async () => {
+    const h = harness();
+    const session = await startWith(CONFIG, h);
+    await session?.joinChannel(GUILD, CHANNEL);
+    const id = session?.meetingId(GUILD) ?? '';
+    const conn = h.voice.conns[0];
+    conn.speakingStart?.(ALICE);
+    conn.listeners.get(ALICE)?.onPacket(Buffer.from([1, 2]));
+    h.shard.emit('VOICE_STATE_UPDATE', { guild_id: GUILD, channel_id: 'c2', user_id: BOT, session_id: 's7' });
+    conn.listeners.get(ALICE)?.onEnd();
+    await vi.waitFor(() => expect(isEnded(id)).toBe(true));
+    expect(readUtterances(id)).toHaveLength(1);
+    expect(session?.connections()).toEqual([]);
+  });
+
+  it('writes a line still open at a new join to the meeting it belongs to, and the new meeting stays open', async () => {
+    const h = harness();
+    const session = await startWith(CONFIG, h);
+    await session?.joinChannel(GUILD, CHANNEL);
+    const first = session?.meetingId(GUILD) ?? '';
+    const old = h.voice.conns[0];
+    old.speakingStart?.(ALICE);
+    old.listeners.get(ALICE)?.onPacket(Buffer.from([1, 2]));
+    await session?.joinChannel(GUILD, CHANNEL);
+    old.listeners.get(ALICE)?.onEnd();
+    const second = session?.meetingId(GUILD) ?? '';
+    expect(second).not.toBe(first);
+    await vi.waitFor(() => expect(isEnded(first)).toBe(true));
+    expect(readUtterances(first)).toHaveLength(1);
+    expect(isEnded(second)).toBe(false);
+    expect(readUtterances(second)).toEqual([]);
+  });
+});
+
+describe('Discord voice channel recognition queue', () => {
+  it('a recognition that cannot make its temporary directory is logged, and the queue still writes the next line and ends the meeting', async () => {
+    const h = harness();
+    const session = await startWith(CONFIG, h);
+    await session?.joinChannel(GUILD, CHANNEL);
+    const id = session?.meetingId(GUILD) ?? '';
+    const conn = h.voice.conns[0];
+    const savedTmpdir = process.env.TMPDIR;
+    // os.tmpdir() reads TMPDIR on each call; a directory that does not exist makes mkdtemp throw.
+    process.env.TMPDIR = join(root, 'missing');
+    try {
+      speakOnce(conn, ALICE, Buffer.from([1, 2]));
+      await vi.waitFor(() => expect(h.logs.some((line) => line.includes('not recognised'))).toBe(true));
+    } finally {
+      if (savedTmpdir === undefined) delete process.env.TMPDIR;
+      else process.env.TMPDIR = savedTmpdir;
+    }
+    speakOnce(conn, ALICE, Buffer.from([3, 4]));
+    session?.leaveChannel(GUILD);
+    await vi.waitFor(() => expect(isEnded(id)).toBe(true));
+    expect(readUtterances(id)).toHaveLength(1);
+    expect(h.wavs).toHaveLength(1);
+  });
+});
+
+describe('Discord voice channel stop', () => {
+  it('marks the meeting ended before stop returns', async () => {
+    const h = harness();
+    const session = await startWith(CONFIG, h);
+    await session?.joinChannel(GUILD, CHANNEL);
+    const id = session?.meetingId(GUILD) ?? '';
+    session?.stop();
+    expect(isEnded(id)).toBe(true);
+    expect(h.voice.conns[0].destroyed).toBe(true);
+    expect(h.shard.destroyed).toBe(true);
+  });
+
+  it('marks the meeting ended before stop returns when a line is still open, and logs the refused line', async () => {
+    const h = harness();
+    const session = await startWith(CONFIG, h);
+    await session?.joinChannel(GUILD, CHANNEL);
+    const id = session?.meetingId(GUILD) ?? '';
+    const conn = h.voice.conns[0];
+    conn.speakingStart?.(ALICE);
+    conn.listeners.get(ALICE)?.onPacket(Buffer.from([1, 2]));
+    session?.stop();
+    expect(isEnded(id)).toBe(true);
+    await vi.waitFor(() => expect(h.logs.some((line) => line.includes('has ended'))).toBe(true));
+  });
+});
+
+describe('Discord voice channel join cancelled by leave', () => {
+  it('/vc leave during a join cancels it: the connection is dropped once it is ready', async () => {
+    const h = harness();
+    let release: () => void = () => undefined;
+    h.voice.gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const session = await startWith(CONFIG, h);
+    const pending = session?.joinChannel(GUILD, CHANNEL);
+    await vi.waitFor(() => expect(h.voice.joins).toHaveLength(1));
+    expect(session?.leaveChannel(GUILD)).toBe(true);
+    release();
+    await expect(pending).resolves.toEqual({ status: 'refused', reason: 'cancelled' });
+    expect(h.voice.conns[0].destroyed).toBe(true);
+    expect(session?.connections()).toEqual([]);
+  });
+
+  it('a join requested after the leave is not cancelled', async () => {
+    const h = harness();
+    let release: () => void = () => undefined;
+    h.voice.gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const session = await startWith(CONFIG, h);
+    const first = session?.joinChannel(GUILD, CHANNEL);
+    await vi.waitFor(() => expect(h.voice.joins).toHaveLength(1));
+    session?.leaveChannel(GUILD);
+    const second = session?.joinChannel(GUILD, CHANNEL);
+    release();
+    await expect(first).resolves.toEqual({ status: 'refused', reason: 'cancelled' });
+    await expect(second).resolves.toMatchObject({ status: 'joined', guildId: GUILD, channelId: CHANNEL });
+    expect(h.voice.conns[0].destroyed).toBe(true);
+    expect(h.voice.conns[1].destroyed).toBe(false);
+    expect(session?.connections()).toEqual([{ guildId: GUILD, channelId: CHANNEL }]);
   });
 });
 
