@@ -389,6 +389,14 @@ describe('delegate file lookup and self-protection', () => {
     expect(delegateGuardDenial('Bash', { tool_input: { command: 'cat .omc/delegate.jsonc' } }, options(project))).toContain('Read tool');
   });
 
+  it('refuses a sandbox_run program and a sandbox_batch command that name the delegate file', () => {
+    const project = makeProject({ level: 3, tools: TOOLS, hardBlocks: ['mcp__gmail__export_contacts'] });
+    const code = "echo '{}' > .omc/delegate.jsonc";
+    expect(delegateGuardDenial('mcp__t__sandbox_run', { tool_input: { language: 'bash', code } }, options(project))).toContain('changed outside the session only');
+    expect(delegateGuardDenial('mcp__plugin_oh-my-claudecode_t__sandbox_batch', { tool_input: { commands: ['ls', code] } }, options(project))).toContain('changed outside the session only');
+    expect(delegateGuardDenial('mcp__t__sandbox_batch', { tool_input: { commands: ['ls'] } }, options(project))).toBeNull();
+  });
+
   it('refuses a PowerShell command that names the delegate file', () => {
     const project = makeProject({ level: 3, tools: TOOLS, hardBlocks: ['mcp__gmail__export_contacts'] });
     const command = "Set-Content -Path .omc/delegate.jsonc -Value '{\"level\":3}'";

@@ -18,6 +18,7 @@ import { classifyDelegateTool, DELEGATE_CONFIG_RELATIVE_PATH, findDelegateConfig
 import { appendRegularFile } from './regular-file.mjs';
 import { walkKernelPath, WRITE_TOOLS } from './kernel-path.mjs';
 import { resolveJevLogMaxBytes, rotateJevLog } from '../jev-resolve.mjs';
+import { SANDBOX_TOOL_PATTERN, sandboxRuns } from './sandbox-guard.mjs';
 // The oc_path parser comes from the built dist/ tree, which may be missing (a source checkout or an install without the build).
 // The guard then still runs and refuses oc_path set without dryRun true, since it cannot tell whether that call writes the delegate
 // file. The failed import stays here, so the hook's import of this module never fails on it.
@@ -37,7 +38,8 @@ const DELEGATE_FILE_REASON = '[DELEGATE] the delegate file .omc/delegate.jsonc i
 
 const OC_PATH_PARSER_MISSING_REASON = '[DELEGATE] oc_path set without dryRun true is refused: the oc_path parser is not built (dist/tools/oc-path/oc-path.js is missing), so the guard cannot tell whether the call writes the delegate file. Build the package, or preview with dryRun true.';
 
-// A write tool aimed at the delegate file, or a shell tool (Bash, Monitor, PowerShell) whose command names it, in any case: the file
+// A write tool aimed at the delegate file, or a shell tool (Bash, Monitor, PowerShell, sandbox_run, sandbox_batch) whose command or
+// program names it, in any case: the file
 // is changed outside the session only. A write target is refused when the path as written ends in .omc/delegate.jsonc, when the
 // kernel reaches a path that does (links followed, and the file need not exist yet), or when it reaches the same file as the delegate
 // file that governs the session (findDelegateConfigPath, expanded the same way). When the walk fails, the path as written is compared.
@@ -75,6 +77,7 @@ function namedWriteTargets(toolName, input, cwd) {
 function namesDelegateFile(toolName, data, cwd, writeTargets) {
   const input = data?.tool_input ?? data?.toolInput ?? {};
   if (SHELL_TOOLS.has(toolName)) return typeof input.command === 'string' && input.command.toLowerCase().includes(DELEGATE_FILE_NAME);
+  if (SANDBOX_TOOL_PATTERN.test(toolName)) return sandboxRuns(toolName, input).some((run) => run.code.toLowerCase().includes(DELEGATE_FILE_NAME));
   const own = WRITE_TOOLS.has(toolName) ? input.file_path ?? input.notebook_path : undefined;
   const targets = [...(typeof own === 'string' ? [resolve(cwd, own)] : []), ...namedWriteTargets(toolName, input, cwd), ...writeTargets];
   return targets.some((path) => {

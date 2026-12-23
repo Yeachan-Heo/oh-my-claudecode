@@ -15,6 +15,7 @@ import { resolve, sep } from 'node:path';
 import { splitSimpleCommands } from './bash-segments.mjs';
 import { devUnwrap, parseGetopt, perlInPlaceFiles, sedInPlaceFiles } from './dev-guard.mjs';
 import { longOption } from './shell-wrappers.mjs';
+import { SANDBOX_TOOL_PATTERN, sandboxRuns } from './sandbox-guard.mjs';
 
 export const ROLE_BASH_GUARD_MODES = ['off', 'shadow', 'deny'];
 export const ROLE_BASH_GUARD_PROFILES = ['readonly', 'verify'];
@@ -334,24 +335,36 @@ const LSP_REPLACE_TOOL = /(^|__)lsp_replace_symbol$/;
 const LSP_RENAME_TOOL = /(^|__)lsp_rename$/;
 // The oc_path tool writes the file on set unless dryRun is true (a missing dryRun writes).
 const OC_PATH_TOOL = /(^|__)oc_path$/;
+// The conflict_resolve tool rewrites one conflict block of a file (conflict_list only reads).
+const CONFLICT_RESOLVE_TOOL = /(^|__)conflict_resolve$/;
 
 // Whether a profile judges a tool at all: Bash, Monitor and PowerShell always; the read-only profile also the file writers it refuses.
 export function roleGuardsTool(profile, toolName) {
-  if (toolName === 'Bash' || toolName === 'Monitor' || toolName === 'PowerShell') return true;
+  if (toolName === 'Bash' || toolName === 'Monitor' || toolName === 'PowerShell' || SANDBOX_TOOL_PATTERN.test(toolName)) return true;
   return profile === 'readonly' && (
     toolName === 'Edit' || toolName === 'Write' || toolName === 'NotebookEdit' || toolName === 'MultiEdit' || /(^|__)ast_grep_replace$/.test(toolName)
     || BINARY_WRITE_TOOL.test(toolName) || LSP_REPLACE_TOOL.test(toolName) || LSP_RENAME_TOOL.test(toolName)
-    || OC_PATH_TOOL.test(toolName)
+    || OC_PATH_TOOL.test(toolName) || CONFLICT_RESOLVE_TOOL.test(toolName)
   );
 }
 
 // The verdict on one tool call of a role: { ok, reason }. Bash and Monitor run the command text under the profile. PowerShell is refused
 // in both profiles, because its text is not read. The read-only profile refuses the file writers, ast_grep_replace unless dryRun is true,
 // the binary tools that change the project or run code (binary_edit, binary_script), lsp_replace_symbol, lsp_rename with apply true,
-// and oc_path set unless dryRun is true.
+// oc_path set unless dryRun is true, and conflict_resolve.
 export function evaluateRoleToolCall(profile, toolName, toolInput, options = {}) {
   if (toolName === 'Bash' || toolName === 'Monitor') {
     return evaluateRoleBash(typeof toolInput?.command === 'string' ? toolInput.command : '', profile, options);
+  }
+  if (SANDBOX_TOOL_PATTERN.test(toolName)) {
+    // The bash runs of a sandbox call are read under the profile. A python or node run is refused: the profile cannot read a program
+    // in those languages, and the sandbox guard checks only its imports.
+    for (const run of sandboxRuns(toolName, toolInput)) {
+      if (run.language !== 'bash') return refuse(`${toolName} runs ${run.language || 'code'}, which the role guard does not read`);
+      const verdict = evaluateRoleBash(run.code, profile);
+      if (!verdict.ok) return verdict;
+    }
+    return ALLOW;
   }
   if (toolName === 'PowerShell') return refuse('PowerShell commands are not read by the role guard');
   if (profile === 'readonly' && toolName === 'Edit') {
@@ -369,6 +382,7 @@ export function evaluateRoleToolCall(profile, toolName, toolInput, options = {})
   if (profile === 'readonly' && OC_PATH_TOOL.test(toolName) && toolInput?.action === 'set' && toolInput?.dryRun !== true) {
     return refuse(`${toolName} set writes the file unless dryRun is true`);
   }
+  if (profile === 'readonly' && CONFLICT_RESOLVE_TOOL.test(toolName)) return refuse(`${toolName} rewrites a conflict block of a file`);
   return ALLOW;
 }
 

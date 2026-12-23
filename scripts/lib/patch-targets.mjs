@@ -9,6 +9,10 @@ import { BOUNDED_GIT_TIMEOUT_MS } from './bounded-git-timeout.mjs';
 
 /** The patch and text tools (any MCP server prefix), apply_patch_undo included. */
 export const PATCH_WRITE_TOOL = /(^|__)(apply_patch|apply_patch_undo|text_edit)$/;
+
+/** The resolve tool of the opt-in conflict group (src/tools/conflict-tools.ts). It writes the file named in its `path` argument, which
+ * it resolves from the working directory. It is not in PATCH_WRITE_TOOL: that pattern takes the paths from the git root. */
+export const CONFLICT_WRITE_TOOL = /(^|__)conflict_resolve$/;
 export const PATCH_UNDO_TOOL = /(^|__)apply_patch_undo$/;
 
 // The headers the patch parser reads (src/tools/patch/parser.ts): a line that starts with one of these names, and the path follows
