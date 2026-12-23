@@ -24,6 +24,7 @@ import {
   combineStopOutputs,
   isStopPrimaryEnabled,
 } from './lib/stop-primary.mjs';
+import { isCodeSimplifierEnabled, readGlobalOmcConfig } from './lib/global-omc-config.mjs';
 
 const ownDir = dirname(fileURLToPath(import.meta.url));
 const SESSION_ID_PATTERN = /^[A-Za-z0-9_-]{1,128}$/;
@@ -204,12 +205,15 @@ async function main() {
     if (limitMs === undefined) return { source, status: 'missing', output: null };
     return runSource(source, limitMs, pluginRoot, input);
   };
-  const shared = await Promise.all(PRIMARY_ORDER.filter((source) => !ONE_TIME_SOURCES.includes(source)).map(start));
+  // code-simplifier takes part only with its switch on: with it off it is neither started nor named as deferred.
+  const simplifierOn = isCodeSimplifierEnabled(readGlobalOmcConfig());
+  const sources = PRIMARY_ORDER.filter((source) => source !== 'code-simplifier' || simplifierOn);
+  const shared = await Promise.all(sources.filter((source) => !ONE_TIME_SOURCES.includes(source)).map(start));
   // A one-time source runs only when no other source blocks or stops; held back, it is listed as deferred.
   const held = shared.some((result) => result.status === 'block' || result.status === 'stop');
-  const oneTime = await Promise.all(PRIMARY_ORDER.filter((source) => ONE_TIME_SOURCES.includes(source)).map((source) =>
+  const oneTime = await Promise.all(sources.filter((source) => ONE_TIME_SOURCES.includes(source)).map((source) =>
     (held ? { source, status: 'held', output: null } : start(source))));
-  const results = PRIMARY_ORDER.map((source) => [...shared, ...oneTime].find((result) => result.source === source));
+  const results = sources.map((source) => [...shared, ...oneTime].find((result) => result.source === source));
 
   const output = combineStopOutputs(results);
   await recordDecision(data, results, output);
