@@ -145,13 +145,14 @@ export function relativeWritePath(data, cwd) {
 /**
  * The paths (relative to the project root, '/' separated) that a Bash command writes inside it, in command order; a relative target is
  * resolved against cwd. The targets the scanner cannot read to its end are not listed: they pass, as the guard reads nothing it cannot read.
+ * With contentOnly, a removal (REMOVAL_TARGET) is not listed: it leaves no content to write.
  */
-export function bashWriteRels(command, cwd) {
+export function bashWriteRels(command, cwd, { contentOnly = false } = {}) {
   if (typeof command !== 'string' || command.trim() === '' || typeof cwd !== 'string') return [];
   const root = tddProjectRoot(cwd);
   const rels = [];
   for (const target of bashWriteTargets(tokenizeBash(command), { cwd, judge: anyPathJudge })) {
-    if (target.unread) continue;
+    if (target.unread || (contentOnly && REMOVAL_TARGET.test(target.what))) continue;
     const rel = relative(root, target.path);
     if (rel === '' || rel === '..' || rel.startsWith('..' + sep) || isAbsolute(rel)) continue;
     rels.push(rel.split(sep).join('/'));
@@ -159,11 +160,13 @@ export function bashWriteRels(command, cwd) {
   return rels;
 }
 
+}
+
 // The hardening keeps every path a command names, the metadata changes too: chmod, touch and the other metadata commands change the guard files as well.
 const hardeningJudge = { ...anyPathJudge, keep: () => true };
 
 /**
- * The writes of a write tool call (Write, Edit, MultiEdit, NotebookEdit) or a Bash command, whatever their place, as `{what, path}`: `what` is the
+ * The writes of a write tool call (isTddWriteCall) or a Bash command, whatever their place, as `{what, path}`: `what` is the
  * command the scanner found (the tool name for a write tool), `path` an absolute path. The Bash targets the scanner cannot read to its end are not
  * listed. Other tools write nothing and give no path.
  */
@@ -240,6 +243,8 @@ function globMayNameGuard(path, rulesRoot, stateRoot) {
 
 // The rules of the guard: <rules root>/tdd-guard/rules.json (the rules root: resolveTddRulesRoot), read by every decision. A field the file
 // has replaces the default field of the same name. testPaths, ignore: globs over the path relative to the project ('/' separated; `*` is one segment, `**` any number).
+// While testPaths holds every default glob, the built-in detection (isBuiltinTestPath) applies too: it also knows Tests/, androidTest/,
+// *.Tests project directories, FooTest.java and the other JVM, .NET, PHP and Swift names, conftest.py and the test setup files.
 // sourceExt: the extensions of the guarded source files.
 export const DEFAULT_TDD_RULES = Object.freeze({
   testPaths: ['**/*.test.*', '**/*.spec.*', '**/*_test.go', '**/test_*.py', '**/*_test.py', '**/test/**', '**/tests/**', '**/__tests__/**', '**/spec/**', '**/e2e/**', '**/__mocks__/**', '**/fixtures/**'],
@@ -386,14 +391,17 @@ export function tddFieldsOfWrite(toolName, data, cwd, rules = DEFAULT_TDD_RULES)
   return tddTargets(toolName, data, cwd, patchWrittenTargetsOf).some((rel) => isTestPath(rel, rules)) ? ['lastTestEditAt'] : [];
 }
 
+/** The `what` of a bashWriteTargets target that removes a path: rm, unlink, rmdir, find -delete, or find or xargs given one of them. */
+export const REMOVAL_TARGET = /^(?:rm|unlink|rmdir|find -delete|(?:find -exec|xargs) (?:rm|unlink|rmdir))$/;
 
 /**
  * The state fields that a Bash command sets as a test edit: `lastTestEditAt` when one of its write targets is a test file, as a Write of
- * that file sets it. The exit code is not read: a command that writes a test file and then fails (the test run in the same command) has
- * still written it, and the refusal of the next source write would otherwise name a test that the model did write.
+ * that file sets it. A removal of a test file is not an edit (it leaves no content), so `rm` does not set it. The exit code is not read: a
+ * command that writes a test file and then fails (the test run in the same command) has still written it, and the refusal of the next
+ * source write would otherwise name a test that the model did write.
  */
 export function tddFieldsOfBashWrite(command, cwd, rules = DEFAULT_TDD_RULES) {
-  return bashWriteRels(command, cwd).some((rel) => isTestPath(rel, rules)) ? ['lastTestEditAt'] : [];
+  return bashWriteRels(command, cwd, { contentOnly: true }).some((rel) => isTestPath(rel, rules)) ? ['lastTestEditAt'] : [];
 }
 
 const TEST_RUNNERS = new Set(['vitest', 'jest', 'pytest', 'phpunit', 'rspec']);
