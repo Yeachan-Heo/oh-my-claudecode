@@ -197,6 +197,16 @@ const mocks = vi.hoisted(() => {
     input: WorkerPaneMembershipInput,
   ): Promise<boolean> => input.provider !== 'tmux' || Boolean(input.tmuxServerIdentity));
   const captureTeamPane = vi.fn(async (_paneId: string) => '');
+  // spawnSync as the fake environment answers it. `git rev-parse --git-common-dir` prints the common git directory
+  // on stdout, as git does (the push guard reads it there); every other call succeeds without output.
+  const spawnSyncReply = (
+    ...args: Parameters<typeof import('node:child_process').spawnSync>
+  ): Partial<Pick<ReturnType<typeof import('node:child_process').spawnSync>, 'status' | 'stdout' | 'stderr'>> => {
+    const [command, argv] = args;
+    return command === 'git' && Array.isArray(argv) && argv.includes('--git-common-dir')
+      ? { status: 0, stdout: '/fake-team-repo/.git\n', stderr: '' }
+      : { status: 0 };
+  };
   return {
     tmuxServerIdentity,
     createTeamSession: vi.fn(),
@@ -232,7 +242,8 @@ const mocks = vi.hoisted(() => {
     observeTmuxServerIdentity: vi.fn(async () => 'matching' as const),
     observeTeamSessionTargetPresence: vi.fn(async () => ({ kind: 'owned' as const })),
     execFile: vi.fn(),
-    spawnSync: vi.fn((..._args: Parameters<typeof import('node:child_process').spawnSync>): Pick<ReturnType<typeof import('node:child_process').spawnSync>, 'status'> => ({ status: 0 })),
+    spawnSync: vi.fn(spawnSyncReply),
+    spawnSyncReply,
     tmuxExecAsync: vi.fn(),
     autoStartupEvidence: true,
     // How the fake recovery gate publishes its provider: launched (live), exited before its first
@@ -1412,7 +1423,7 @@ describe('runtime v2 startup inbox dispatch', () => {
     mocks.sendToWorker.mockResolvedValue(true);
     mocks.applyMainVerticalLayout.mockResolvedValue(undefined);
     mocks.spawnSync.mockImplementation((...args: Parameters<typeof processActual.spawnSync>) => (
-      args[0] === 'ps' ? processActual.spawnSync(...args) : { status: 0 }
+      args[0] === 'ps' ? processActual.spawnSync(...args) : mocks.spawnSyncReply(...args)
     ));
     modelContractMocks.buildWorkerArgv.mockImplementation((agentType?: string) => [`/usr/bin/${agentType ?? 'claude'}`]);
     modelContractMocks.resolveValidatedBinaryPath.mockImplementation((agentType?: string) => `/usr/bin/${agentType ?? 'claude'}`);

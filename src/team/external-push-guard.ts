@@ -5,6 +5,7 @@ import {
   mkdirSync,
   readdirSync,
   rmSync,
+  statSync,
   writeFileSync,
 } from "node:fs";
 import { rm } from "node:fs/promises";
@@ -124,6 +125,11 @@ export function externalWorkerPushGuardEnv(args: {
 }): Record<string, string> {
   if (args.agentType === "claude") return {};
   try {
+    // The guard lives under the team state root of cwd. For a cwd that is not a directory, the state root is
+    // resolved elsewhere (getOmcRoot), so the guard would be installed outside the team without any error.
+    if (!isDirectory(args.cwd)) {
+      throw new Error(`the team cwd ${args.cwd} is not a directory`);
+    }
     return installExternalPushGuard({
       worktree: args.worktree,
       guardDir: join(
@@ -179,6 +185,15 @@ function unlockGuardDir(dir: string): void {
   }
 }
 
+/** An existing directory, following symbolic links (a team cwd may be a link to one). */
+function isDirectory(path: string): boolean {
+  try {
+    return statSync(path).isDirectory();
+  } catch {
+    return false;
+  }
+}
+
 /** A real directory, not a symbolic link: chmod and readdir follow a link out of the state root. */
 function isRealDir(path: string): boolean {
   try {
@@ -193,10 +208,17 @@ function commonDirOf(worktree: string): string | null {
   const result = spawnSync(
     "git",
     ["-C", worktree, "rev-parse", "--path-format=absolute", "--git-common-dir"],
-    { encoding: "utf8", env: { ...process.env, LC_ALL: "C" } },
+    { encoding: "utf8", env: { ...process.env, LC_ALL: "C" }, windowsHide: true },
   );
   if (result.error) throw result.error;
-  if (result.status === 0) return result.stdout.trim();
+  if (result.status === 0) {
+    // A successful exit always prints the directory. Empty or missing output is a failed read: refused here,
+    // never taken for a repository.
+    if (typeof result.stdout !== "string" || result.stdout.trim() === "") {
+      throw new Error(`git rev-parse printed no common directory in ${worktree}`);
+    }
+    return result.stdout.trim();
+  }
   if (/not a git repository/.test(result.stderr)) return null;
   throw new Error(
     `git rev-parse failed in ${worktree}: ${result.stderr.trim()}`,
@@ -205,7 +227,7 @@ function commonDirOf(worktree: string): string | null {
 
 /** GIT_CONFIG_COUNT entries exist from git 2.31; --path-format and --show-scope need the same or older. */
 function assertGitVersion(): void {
-  const out = execFileSync("git", ["version"], { encoding: "utf8" });
+  const out = execFileSync("git", ["version"], { encoding: "utf8", windowsHide: true });
   const match = /git version (\d+)\.(\d+)/.exec(out);
   const major = Number(match?.[1] ?? 0);
   const minor = Number(match?.[2] ?? 0);
