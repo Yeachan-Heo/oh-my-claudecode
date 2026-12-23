@@ -1921,7 +1921,6 @@ async function main() {
         let edit = [];
         const rules = async () => readTddRules(await resolveTddRulesRoot(directory)).rules;
         let fields = [];
-        const rules = async () => readTddRules(await resolveTddRulesRoot(directory)).rules;
         let backgroundLaunch = null;
         let backgroundResult = null;
         let backgroundRead = null;

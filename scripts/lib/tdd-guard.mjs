@@ -160,8 +160,6 @@ export function bashWriteRels(command, cwd, { contentOnly = false } = {}) {
   return rels;
 }
 
-}
-
 // The hardening keeps every path a command names, the metadata changes too: chmod, touch and the other metadata commands change the guard files as well.
 const hardeningJudge = { ...anyPathJudge, keep: () => true };
 
