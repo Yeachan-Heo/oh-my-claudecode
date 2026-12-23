@@ -577,8 +577,14 @@ describe.skipIf(process.platform === 'win32')('change window repository hooks', 
 
   it('strict mode runs GIT_SSH when no core.sshCommand is set', () => {
     const repo = makeRepo();
+    // git runs GIT_SSH as a program path, not as a shell command (`cannot run echo env-ssh` otherwise), so the stub is a file.
+    const stubDir = mkdtempSync(join(tmpdir(), 'omc-change-window-ssh-'));
+    dirs.push(stubDir);
+    const stub = join(stubDir, 'env-ssh');
+    writeFileSync(stub, '#!/bin/sh\necho env-ssh "$@"\n');
+    chmodSync(stub, 0o755);
     const saved = process.env.GIT_SSH;
-    process.env.GIT_SSH = 'echo env-ssh';
+    process.env.GIT_SSH = stub;
     try {
       expect(changeWindowInstall({ cwd: repo, ...WEEKDAY_WINDOW, mode: 'strict', out: captured().out })).toBe(0);
       setNow(AFTER);
