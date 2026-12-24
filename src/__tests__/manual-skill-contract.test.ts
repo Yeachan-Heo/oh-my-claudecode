@@ -29,6 +29,7 @@ export const MANUAL_SKILLS: Array<{ name: string; maxBytes: number }> = [
   { name: 'code-wiki', maxBytes: 8000 },
   { name: 'compress-file', maxBytes: 6000 },
   { name: 'connectors', maxBytes: 2048 },
+  { name: 'contribute-fix', maxBytes: 6000 },
   { name: 'curate-skills', maxBytes: 3000 },
   { name: 'data-analysis', maxBytes: 4500 },
   { name: 'deep-dive', maxBytes: 700 },
