@@ -1334,6 +1334,21 @@ describe.skipIf(process.platform === 'win32')('provider proxy', () => {
     expect(answer.text).not.toContain('is silent');
   });
 
+  it('(S6) a translated stream that sends its stop reason, [DONE] and closes ends once: one message_stop, no error event', async () => {
+    const c = await startSilence('s6', (res) => {
+      res.flushHeaders();
+      res.write(chatFrame({ content: 'hello' }));
+      res.write(chatFrame({}, 'stop'));
+      res.end('data: [DONE]\n\n');
+    }, 2000);
+    const answer = await streamAnswer(c);
+    expect(answer.status).toBe(200);
+    expect(answer.text).toContain('hello');
+    expect(answer.text.match(/message_stop/g)).toHaveLength(1);
+    expect(answer.text).not.toContain('upstream stream');
+    expect(answer.text).not.toContain('translation failed');
+  });
+
   it('(S4) chunks shorter than the silence limit, together longer than it, do not end the answer early', async () => {
     const words = ['one', 'two', 'three', 'four', 'five', 'six'];
     const c = await startSilence('s4', (res) => {

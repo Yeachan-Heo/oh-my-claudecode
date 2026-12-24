@@ -912,23 +912,29 @@ function streamTranslated(res, upstreamRes, translator, idleMs) {
     armIdle();
     upstreamRes.on('data', (chunk) => {
       armIdle();
-      // A binary translator (Kiro) takes the raw bytes; a text translator takes decoded text.
-      write(translator.push(translator.binary ? chunk : decoder.write(chunk)));
+      if (closed) return;
+      let frame;
+      try {
+        // A binary translator (Kiro) takes the raw bytes; a text translator takes decoded text.
+        frame = translator.push(translator.binary ? chunk : decoder.write(chunk));
+      } catch {
+        fail('translation failed');
+        return;
+      }
+      write(frame);
       if (translator.finished) {
         upstreamRes.destroy();
         close();
       }
     });
     upstreamRes.once('end', () => {
-      write(translator.end(translator.binary ? '' : decoder.end()));
-      close();
-    });
-    upstreamRes.once('end', () => {
+      if (closed) return;
       let frame;
       try {
-        frame = translator.end(decoder.end());
+        frame = translator.end(translator.binary ? '' : decoder.end());
       } catch {
-        frame = translator.fail('translation failed');
+        fail('translation failed');
+        return;
       }
       write(frame);
       close();
