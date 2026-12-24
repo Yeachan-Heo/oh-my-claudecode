@@ -163,7 +163,7 @@ export function findDevPathChange(tokenized, { cwd } = {}) {
   return bashWriteTargets(tokenized, { cwd: devCwd(cwd), judge: devJudge, first: true })[0] ?? null;
 }
 
-// The Write, Edit, MultiEdit and NotebookEdit tools: the same effect as sed -i on the path.
+// The Write, Edit, MultiEdit and NotebookEdit tools and edit_file: the same effect as sed -i on the path.
 export function checkDevFileTool(toolName, data) {
   try {
     const input = data?.tool_input || data?.toolInput || {};

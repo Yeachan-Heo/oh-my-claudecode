@@ -56,6 +56,12 @@ describe('group names', () => {
     expect(OPT_IN_GROUPS).toContain('media');
     expect(OPT_IN_GROUPS).toContain('sandbox');
     expect(OPT_IN_GROUPS).toContain('effect');
+    expect(OPT_IN_GROUPS).toContain('artifact');
+    expect(OPT_IN_GROUPS).toContain('custom');
+    expect(OPT_IN_GROUPS).toContain('document');
+    expect(OPT_IN_GROUPS).toContain('remote');
+    expect(OPT_IN_GROUPS).toContain('memory-directives');
+    expect(OPT_IN_GROUPS).toContain('info');
     expect(OPT_IN_GROUPS).toContain('patch');
     expect(OPT_IN_GROUPS).toContain('encoding');
     expect(OPT_IN_GROUPS).toContain('memory-directives');
@@ -64,7 +70,6 @@ describe('group names', () => {
     expect(OPT_IN_GROUPS).toContain('x');
     expect(OPT_IN_GROUPS).toContain('review');
     expect(OPT_IN_GROUPS).toContain('secrets');
-    expect(OPT_IN_GROUPS).toContain('info');
     expect(OPT_IN_GROUPS).toContain('acp');
     expect(OPT_IN_GROUPS).toContain('binary');
     expect(OPT_IN_GROUPS).toContain('edit');

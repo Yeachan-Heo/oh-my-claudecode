@@ -38,12 +38,16 @@ const interopTools: ToolDef[] = interopToolsEnabled
   ? tagCategory(getInteropTools() as unknown as ToolDef[], TOOL_CATEGORIES.INTEROP)
   : [];
 
-// The standalone registry's tools, with their categories and the OMC_TASK_LIST opt-in, come first.
+// The standalone registry's tools, with their categories and the OMC_TASK_LIST opt-in, come first. The skill MCP tools are left out:
+// only the standalone server closes the skill MCP servers on shutdown.
 // Custom tools are loaded by the standalone server only, so custom_tools_reload would answer with an error here.
 export const allTools: ToolDef[] = [
   // The extension manager runs in the standalone server only, which announces the list changes it makes.
   ...(registryTools as unknown as ToolDef[]).filter(
-    (tool) => tool.category !== TOOL_CATEGORIES.CUSTOM && tool.category !== TOOL_CATEGORIES.EXT,
+    (tool) =>
+      tool.category !== TOOL_CATEGORIES.CUSTOM &&
+      tool.category !== TOOL_CATEGORIES.EXT &&
+      tool.category !== TOOL_CATEGORIES.SKILL_MCP,
   ),
   ...interopTools,
 ];

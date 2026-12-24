@@ -45,6 +45,7 @@ import { buildCustomTools, buildOptInTools, type OptInEnv } from '../tools/opt-i
 import { extManagerTools, getExtTools } from './ext-manager.js';
 import { isExtManagerEnabled } from '../installer/mcp-registry.js';
 import { musicGenerateTool, videoGenerateTool } from '../tools/media/tool.js';
+import { skillMcpTools } from './skill-mcp.js';
 import { z } from 'zod';
 import { zodToJsonSchema } from '../tools/zod-json-schema.js';
 import { desktopTools, desktopToolsEnabled } from '../tools/desktop/index.js';
@@ -134,6 +135,8 @@ export function buildAllTools(env: OptInEnv = process.env): ToolDef[] {
     ...(isExtManagerEnabled(env)
       ? tagCategory([...extManagerTools, ...getExtTools()], TOOL_CATEGORIES.EXT)
       : []),
+    // Opt-in: the skill MCP tools are registered only when OMC_SKILL_MCP=1 is set when the server starts.
+    ...(env.OMC_SKILL_MCP === '1' ? tagCategory(skillMcpTools, TOOL_CATEGORIES.SKILL_MCP) : []),
     // Opt-in groups (OMC_ENABLE_TOOLS): off unless named.
     ...buildOptInTools(env),
     ...buildCustomTools(env),

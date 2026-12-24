@@ -3714,12 +3714,12 @@ function patchWriteTargets(data) {
   return [data.tool_input, data.toolInput].flatMap(patchTargetsOf);
 }
 
-// Every path a write tool call names: its path fields (planWriteTargets) and the files of its patch text (patchWriteTargets).
+// Every path a write tool call names: its path fields (planWriteTargets), the files of its patch text (patchWriteTargets) and
+// the files of its edit_file sections (editWriteTargets).
 function writeToolTargets(toolName, data) {
   return [...planWriteTargets(data), ...patchWriteTargets(data), ...editWriteTargets(toolName, data)];
 }
 
-// Every file the sections of an edit_file call name in its `input` text.
 function editWriteTargets(toolName, data) {
   return isEditFileTool(toolName) ? patchInputs(data).flatMap((input) => editFileTargets(input)) : [];
 }
