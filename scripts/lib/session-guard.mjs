@@ -91,8 +91,8 @@ function insideDirectory(path, directory) {
   return rel === '' || (rel.split(sep)[0] !== '..' && !isAbsolute(rel));
 }
 
-// The paths a write call names: the path fields of a built-in writer or of conflict_resolve; the path fields and the patch headers of a patch or text call.
-// Other tools name none.
+// The paths a write call names: the path fields of a built-in writer or of conflict_resolve; the path fields and the patch headers of
+// a patch or text call. Other tools name none.
 function writeTargetsOf(toolName, toolInput) {
   if (toolInput === null || typeof toolInput !== 'object' || Array.isArray(toolInput)) return [];
   const fields = WRITE_PATH_FIELDS.map((field) => toolInput[field]).filter((value) => typeof value === 'string' && value.trim() !== '');
