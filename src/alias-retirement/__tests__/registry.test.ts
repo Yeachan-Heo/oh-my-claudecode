@@ -161,7 +161,11 @@ describe('alias-retirement registry', () => {
     // directory; an addition, not an alias retirement.
     // Raised 164 -> 165 canonical when figma shipped as a real skill
     // directory; an addition, not an alias retirement.
-    // Raised 160 -> 162 canonical when eval-integrity and moonshot shipped as real
+    // Raised 160 -> 161 canonical when instructions-promote shipped as a real skill
+    // directory; an addition, not an alias retirement.
+    // Raised 161 -> 162 canonical when the manual mcp-call skill shipped as a real
+    // skill directory; an addition, not an alias retirement.
+    // Raised 162 -> 164 canonical when eval-integrity and moonshot shipped as real
     // skill directories; additions, not alias retirements.
     // Raised 162 -> 163 canonical when native-first shipped as a real skill
     // directory; an addition, not an alias retirement.
