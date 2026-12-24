@@ -33,8 +33,7 @@ assert_equals() {
 
 assert_contains() {
     local desc="$1" needle="$2" haystack="$3"
-    # A here-string, not a pipe: grep -q stops at the first match, and with pipefail the SIGPIPE of the writer would fail a match.
-    if grep -qF -- "$needle" <<< "$haystack"; then
+    if [[ "$haystack" == *"$needle"* ]]; then
         pass "$desc"
     else
         fail "$desc" "missing: ${needle}"
@@ -429,7 +428,7 @@ for no_claude in true false; do
     assert_contains "no_claude ${no_claude}: the tmux session is created" "new-session" "$tmux_log"
     if [[ "$no_claude" == true ]]; then
         assert_equals "no_claude true: psm.sh exits 0" "0" "$rc"
-        assert_equals "no_claude true: no command is sent to the pane" "no" "$(grep -qF send-keys <<< "$tmux_log" && echo yes || echo no)"
+        assert_equals "no_claude true: no command is sent to the pane" "no" "$([[ "$tmux_log" == *"send-keys"* ]] && echo yes || echo no)"
         assert_equals "no_claude true: claude is not started" "no" "$(exists "${case_dir}/claude.log")"
     else
         assert_contains "no_claude false: the claude command is sent to the pane" "send-keys" "$tmux_log"
