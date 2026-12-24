@@ -4,6 +4,11 @@
 export const PRIVATE_PATH_MARKER: string;
 
 /**
+ * The entries of OMC_JEV_COMPACT_PRIVATE_PATHS that the mask reads: the first 200 of them, trimmed, in order.
+ */
+export function privatePathEntries(env: Record<string, string | undefined>): string[];
+
+/**
  * A function that returns its text with the paths of OMC_JEV_COMPACT_PRIVATE_PATHS replaced by
  * PRIVATE_PATH_MARKER, or undefined when the environment lists none.
  */
