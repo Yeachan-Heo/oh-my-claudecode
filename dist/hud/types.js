@@ -69,13 +69,12 @@ export function resolveHudLabels(locale, labels) {
 export const DEFAULT_ELEMENT_ORDER = {
     line1: ['hostname', 'cwd', 'gitRepo', 'gitBranch', 'gitStatus', 'apiKeySource', 'account', 'profile'],
     main: [
-        'omcLabel', 'model', 'effort', 'claudeLabel', 'accountPool', 'enterpriseCost', 'rateLimits', 'customBuckets', 'permission', 'thinking',
+        'omcLabel', 'model', 'effort', 'claudeLabel', 'enterpriseCost', 'rateLimits', 'customBuckets', 'permission', 'thinking',
         'promptTime', 'session', 'tokens', 'ralph', 'autopilot', 'prd',
         'skills', 'lastSkill', 'contextBar', 'agents', 'background',
         'callCounts', 'lastTool', 'sessionSummary', 'jev',
     ],
-    // metrics comes after the warnings: the output is cut from its end, and a warning must not be cut by a chart.
-    detail: ['missionBoard', 'agents', 'contextWarning', 'payloadWarning', 'metrics', 'updateHint', 'todos'],
+    detail: ['missionBoard', 'agents', 'contextWarning', 'payloadWarning', 'updateHint', 'todos'],
 };
 export const DEFAULT_HUD_USAGE_POLL_INTERVAL_MS = 90 * 1000;
 export const DEFAULT_HUD_CONFIG = {
@@ -115,7 +114,6 @@ export const DEFAULT_HUD_CONFIG = {
         hostname: false,
         profile: true, // Show profile name when CLAUDE_CONFIG_DIR is set
         missionBoard: false, // Opt-in mission board for whole-run progress tracking
-        metrics: false, // Opt-in report_metric charts
         promptTime: true, // Show last prompt time by default
         sessionHealth: true,
         showSessionDuration: true,
@@ -127,7 +125,6 @@ export const DEFAULT_HUD_CONFIG = {
         showLastTool: false,
         sessionSummary: false, // Disabled by default - opt-in AI-generated session summary
         jev: true, // Renders nothing while Jev is off
-        accountPool: true, // Renders nothing outside an account session
         maxOutputLines: 4,
         safeMode: true, // Enabled by default to prevent terminal rendering corruption (Issue #346)
     },
@@ -174,7 +171,6 @@ export const PRESET_CONFIGS = {
         todos: true,
         permissionStatus: false,
         jev: true,
-        accountPool: true,
         thinking: false,
         thinkingFormat: 'text',
         apiKeySource: false,
@@ -182,7 +178,6 @@ export const PRESET_CONFIGS = {
         hostname: false,
         profile: true,
         missionBoard: false,
-        metrics: false,
         promptTime: false,
         sessionHealth: false,
         showSessionDuration: true,
@@ -222,7 +217,6 @@ export const PRESET_CONFIGS = {
         todos: true,
         permissionStatus: false,
         jev: true,
-        accountPool: true,
         thinking: true,
         thinkingFormat: 'text',
         apiKeySource: false,
@@ -230,7 +224,6 @@ export const PRESET_CONFIGS = {
         hostname: false,
         profile: true,
         missionBoard: false,
-        metrics: false,
         promptTime: true,
         sessionHealth: true,
         showSessionDuration: true,
@@ -270,7 +263,6 @@ export const PRESET_CONFIGS = {
         todos: true,
         permissionStatus: false,
         jev: true,
-        accountPool: true,
         thinking: true,
         thinkingFormat: 'text',
         apiKeySource: true,
@@ -278,7 +270,6 @@ export const PRESET_CONFIGS = {
         hostname: false,
         profile: true,
         missionBoard: false,
-        metrics: false,
         promptTime: true,
         sessionHealth: true,
         showSessionDuration: true,
@@ -318,7 +309,6 @@ export const PRESET_CONFIGS = {
         todos: true,
         permissionStatus: false,
         jev: true,
-        accountPool: true,
         thinking: true,
         thinkingFormat: 'text',
         apiKeySource: false,
@@ -326,7 +316,6 @@ export const PRESET_CONFIGS = {
         hostname: false,
         profile: true,
         missionBoard: false,
-        metrics: false,
         promptTime: true,
         sessionHealth: true,
         showSessionDuration: true,
@@ -366,7 +355,6 @@ export const PRESET_CONFIGS = {
         todos: true,
         permissionStatus: false,
         jev: true,
-        accountPool: true,
         thinking: true,
         thinkingFormat: 'text',
         apiKeySource: true,
@@ -374,7 +362,6 @@ export const PRESET_CONFIGS = {
         hostname: false,
         profile: true,
         missionBoard: false,
-        metrics: false,
         promptTime: true,
         sessionHealth: true,
         showSessionDuration: true,

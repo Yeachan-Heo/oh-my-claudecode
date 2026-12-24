@@ -8,8 +8,6 @@ import type { DevContainerContext } from './devcontainer.js';
 import type { LspServerConfig } from './servers.js';
 /** Default timeout (ms) for LSP requests. Override with OMC_LSP_TIMEOUT_MS env var. */
 export declare const DEFAULT_LSP_REQUEST_TIMEOUT_MS: number;
-/** How long opening a document waits for the server to process didOpen; part of the daemon call budget. */
-export declare const LSP_DOCUMENT_OPEN_SETTLE_MS = 100;
 export declare function getLspRequestTimeout(serverConfig: Pick<LspServerConfig, 'initializeTimeoutMs'>, method: string, baseTimeout?: number): number;
 export interface Position {
     line: number;
@@ -100,16 +98,10 @@ export declare class LspClient {
     private openDocuments;
     private persistentDocuments;
     private openTexts;
-    private pendingOpenTexts;
-    private openVersions;
     private documentOpenPromises;
     private documentOperationTails;
-    private activeDocumentOperations;
-    private heldDocumentKeys;
     private documentQueueCancellation;
     private diagnostics;
-    private diagnosticPublications;
-    private invalidatedDiagnostics;
     private diagnosticWaiters;
     private workspaceRoot;
     private serverConfig;
@@ -158,10 +150,6 @@ export declare class LspClient {
      * Handle server notifications
      */
     private handleNotification;
-    /** Version of the open document whose server URI has this diagnostic key, or undefined when it is not open. */
-    private openDocumentVersion;
-    /** Snapshot of the text the server holds (or is receiving at didOpen) for every open document at this moment. */
-    private captureOpenTexts;
     /**
      * Send a request to the server
      */
@@ -192,22 +180,10 @@ export declare class LspClient {
     private ensureDocumentOpen;
     private performDocumentOpen;
     /**
-     * Brings an already open document up to date with the file on disk. Sessions sharing a daemon reuse
-     * their server clients, so a document another session opened must not keep its stale snapshot when
-     * the file has changed. Unchanged documents keep their existing version and diagnostics.
-     */
-    private invalidateOpenDocumentDiagnostics;
-    private refreshOpenDocument;
-    /**
      * Close a document
      */
     closeDocument(filePath: string): Promise<void>;
     private closeTransientDocument;
-    /**
-     * Bring every retained document up to date with the file on disk. A shared daemon keeps documents opened by other
-     * sessions open in the same language server, and an answer for one file can depend on those buffers.
-     */
-    refreshOpenDocuments(skipFilePath?: string): Promise<boolean>;
     /**
      * Read every open document from disk again. Positions the server answers with come from its copy of a document, so a
      * file edited since it was opened must be reloaded before those positions are used to write the file.
@@ -243,7 +219,7 @@ export declare class LspClient {
     /**
      * Get document symbols
      */
-    documentSymbols(filePath: string, captureOpenText?: (openText: (filePath: string) => string | undefined) => void): Promise<DocumentSymbol[] | SymbolInformation[] | null>;
+    documentSymbols(filePath: string): Promise<DocumentSymbol[] | SymbolInformation[] | null>;
     /**
      * Search workspace symbols
      */
@@ -262,11 +238,6 @@ export declare class LspClient {
      * Only call when supportsPullDiagnostics is true.
      */
     pullDiagnostics(filePath: string): Promise<Diagnostic[]>;
-    private revalidateOpenDocumentKey;
-    private refreshInvalidatedDiagnostics;
-    private revalidateOpenDocument;
-    /** Request a fresh publication for an open document whose cached push diagnostics were invalidated. */
-    ensureFreshDiagnostics(filePath: string): Promise<void>;
     /**
      * Wait for the server to publish diagnostics for a file.
      * Resolves as soon as textDocument/publishDiagnostics fires for the URI,
@@ -281,7 +252,7 @@ export declare class LspClient {
     /**
      * Rename a symbol
      */
-    rename(filePath: string, line: number, character: number, newName: string, captureOpenText?: (openText: (filePath: string) => string | undefined) => void): Promise<WorkspaceEdit | null>;
+    rename(filePath: string, line: number, character: number, newName: string): Promise<WorkspaceEdit | null>;
     /**
      * Get code actions
      */
@@ -310,20 +281,13 @@ export declare class LspClientManager {
     private inFlightCount;
     private idleDeadlines;
     private idleTimer;
-    /**
-     * @param options.exitOnSignal Off by default. When on, a signal that no other listener is left to handle
-     *   is re-sent to the process so its default action ends it. Only the process owner should enable it.
-     */
-    constructor(options?: {
-        exitOnSignal?: boolean;
-    });
+    constructor();
     /**
      * Register process exit/signal handlers to kill all spawned LSP server processes.
      * Prevents orphaned language server processes (e.g. kotlin-language-server)
      * when the MCP bridge process exits or a claude session ends.
      */
     private registerCleanupHandlers;
-    private resolveDiscoveryContext;
     /**
      * Get or create a client for a file
      */
@@ -337,7 +301,6 @@ export declare class LspClientManager {
     private getOrCreateClient;
     private acquireClient;
     private acquireClientLease;
-    private assertNotSuperseded;
     private touchClient;
     private scheduleIdleDeadline;
     private clearIdleDeadline;

@@ -125,10 +125,8 @@ export function planChainEnqueue(directory, sessionId, reason) {
         // for the watchdog's stalled-link detection (watchdog.ts skips ledgers that
         // carry one), so it survives as a fallback — but never as an override, and
         // never unvalidated: a nested or stale copy used to halt the chain silently.
-        // A null field is an absent one (JSON serializers write `null` for unset optionals).
-        const hasLedgerTable = ledger.routeTable !== undefined && ledger.routeTable !== null;
-        const ledgerRoutes = hasLedgerTable ? normalizeRouteTable(ledger.routeTable) : null;
-        if (hasLedgerTable && !ledgerRoutes) {
+        const ledgerRoutes = ledger.routeTable === undefined ? null : normalizeRouteTable(ledger.routeTable);
+        if (ledger.routeTable !== undefined && !ledgerRoutes) {
             record('malformed-route-table', { source: 'ledger', keys: Object.keys(ledger.routeTable).slice(0, 10) });
         }
         const routeTable = readProjectRoutes(directory) ?? ledgerRoutes ?? {};
@@ -165,13 +163,12 @@ export function planChainEnqueue(directory, sessionId, reason) {
         }
         if (ledger.gate) {
             const declared = ledger.gateFacts ?? DEFAULT_GATE_FACTS;
-            // A declared mechanical pass counts only when it is the boolean true and
-            // check evidence on disk backs it; anything else is false (conservative:
+            // A declared mechanical pass must be backed by check evidence on disk;
+            // missing or failing evidence overrides the flag to false (conservative:
             // an unverified gate grades human, same as an undeclared one).
-            const facts = {
-                ...declared,
-                mechanicalChecksPassed: declared.mechanicalChecksPassed === true && verifyCheckEvidence(getOmcRoot(directory), sessionId),
-            };
+            const facts = declared.mechanicalChecksPassed === true && !verifyCheckEvidence(getOmcRoot(directory), sessionId)
+                ? { ...declared, mechanicalChecksPassed: false }
+                : declared;
             const verdict = gradeGate(ledger.gate, facts);
             if (verdict.kind === 'human') {
                 record('human-gate', { gate: ledger.gate, criterion: verdict.criterion });
@@ -180,15 +177,6 @@ export function planChainEnqueue(directory, sessionId, reason) {
             }
             record('auto-pass', { gate: ledger.gate, signerFact: verdict.signerFact });
         }
-        // Validate before taking a slot: a rejected ledger must not spend the day's quota.
-        const chain = { outcome, reason, routeTable, sessionId, intentId, tracker: ledger.tracker, visits, includeUserSettings: ledger.includeUserSettings === true };
-        try {
-            validateChainFields(chain);
-        }
-        catch (error) {
-            record('invalid-ledger', { error: error instanceof Error ? error.message : String(error) });
-            return null;
-        }
         const slot = acquireChainSlot(intentId, factoryStateDir(directory));
         if (!slot.allowed) {
             // daily-cap already left its own stop marker inside acquireChainSlot.
@@ -196,10 +184,16 @@ export function planChainEnqueue(directory, sessionId, reason) {
             return null;
         }
         try {
+            const chain = { outcome, reason, routeTable, sessionId, intentId, tracker: ledger.tracker, visits, includeUserSettings: ledger.includeUserSettings === true };
+            validateChainFields(chain);
             // ponytail: the serial window closes here, before the worker actually
             // spawns the next link; v1 accepts the small race, same as the listener.
             record('enqueued', { stage: directive.stage, skill: directive.skill });
             return chain;
+        }
+        catch (error) {
+            record('invalid-ledger', { error: error instanceof Error ? error.message : String(error) });
+            return null;
         }
         finally {
             releaseChainSlot(slot);

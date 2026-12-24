@@ -117,12 +117,6 @@ export declare function getGitTopLevel(cwd?: string): string | null;
  */
 export declare function getWorktreeRoot(cwd?: string): string | null;
 /**
- * The directory that anchors project state for `directory`: its git worktree root, or the literal git toplevel under
- * OMC_STATE_DIR (as resolveToWorktreeRoot picks it). A directory outside git is returned unchanged. Unlike
- * resolveToWorktreeRoot it neither logs nor falls back to the process cwd.
- */
-export declare function resolveSessionStateAnchor(directory: string, env?: NodeJS.ProcessEnv): string;
-/**
  * Validate that a path is safe (no traversal attacks).
  *
  * @throws Error if path contains traversal sequences
@@ -329,14 +323,6 @@ export interface ResolveSessionStatePathsOptions {
     migrate?: boolean;
     /** Exact JSON filename for transient state files outside the `*-state.json` naming scheme. */
     fileName?: string;
-    /**
-     * An explicit OMC root: one the caller already resolved, or the root of cwd-independent session state such as the session
-     * guard. The path layout is unchanged; only the root lookup is skipped, so a caller that resolved the root for other state
-     * does not resolve it twice (and stays inside its own time budget).
-     */
-    omcRoot?: string;
-    /** Hash a session ID that fails validation instead of throwing (the session guard accepts arbitrary session IDs). */
-    hashInvalidSessionId?: boolean;
 }
 /**
  * Canonical session-scoped state path resolver. Returns a branded struct so

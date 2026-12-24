@@ -251,20 +251,6 @@ export function formatWorkspaceEdit(edit) {
     }
     if (edit.documentChanges) {
         for (const docChange of edit.documentChanges) {
-            if (docChange.kind !== undefined) {
-                const renamed = docChange.newUri !== undefined;
-                if (renamed ? docChange.oldUri === undefined : docChange.uri === undefined) {
-                    throw new Error(`malformed ${docChange.kind} resource operation`);
-                }
-                const target = renamed
-                    ? `${uriToPath(docChange.oldUri ?? '')} -> ${uriToPath(docChange.newUri ?? '')}`
-                    : uriToPath(docChange.uri ?? '');
-                lines.push(`${docChange.kind}: ${target}`);
-                continue;
-            }
-            if (!docChange.textDocument || !docChange.edits) {
-                throw new Error('malformed document change');
-            }
             const path = uriToPath(docChange.textDocument.uri);
             lines.push(`File: ${path}`);
             for (const change of docChange.edits) {
@@ -291,14 +277,8 @@ export function countEdits(edit) {
         edits += Object.values(edit.changes).reduce((sum, changes) => sum + changes.length, 0);
     }
     if (edit.documentChanges) {
-        for (const doc of edit.documentChanges) {
-            files += 1;
-            if (doc.kind !== undefined)
-                continue;
-            if (!doc.edits)
-                throw new Error('malformed document change');
-            edits += doc.edits.length;
-        }
+        files += edit.documentChanges.length;
+        edits += edit.documentChanges.reduce((sum, doc) => sum + doc.edits.length, 0);
     }
     return { files, edits };
 }

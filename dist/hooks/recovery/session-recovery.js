@@ -5,7 +5,7 @@
  * Detects and fixes various error conditions that can cause session failures.
  */
 import { appendFileSync } from 'node:fs';
-import { findEmptyMessages, findEmptyMessageByIndex, findMessageByIndexNeedingThinking, findMessagesWithEmptyTextParts, findMessagesWithOrphanThinking, findMessagesWithThinkingBlocks, findMessagesWithThinkingOnly, injectTextPart, messageHasContent, prependThinkingPart, readParts, replaceEmptyTextParts, stripThinkingParts, } from './storage.js';
+import { findEmptyMessages, findEmptyMessageByIndex, findMessageByIndexNeedingThinking, findMessagesWithEmptyTextParts, findMessagesWithOrphanThinking, findMessagesWithThinkingBlocks, findMessagesWithThinkingOnly, injectTextPart, prependThinkingPart, readParts, replaceEmptyTextParts, stripThinkingParts, } from './storage.js';
 import { DEBUG, DEBUG_FILE, PLACEHOLDER_TEXT, RECOVERY_MESSAGES, } from './constants.js';
 /**
  * Debug logging utility
@@ -27,44 +27,19 @@ function getErrorMessage(error) {
     if (typeof error === 'string')
         return error.toLowerCase();
     const errorObj = error;
-    const data = errorObj.data;
-    const errorData = errorObj.error;
     const paths = [
         errorObj.data,
         errorObj.error,
         errorObj,
-        data?.error,
-        errorData?.error,
+        errorObj.data?.error,
     ];
-    // Join every candidate text, so a generic top-level message does not hide
-    // the provider's own message (same approach as parseTokenLimitError).
-    const texts = [];
     for (const obj of paths) {
         if (obj && typeof obj === 'object') {
             const msg = obj.message;
             if (typeof msg === 'string' && msg.length > 0) {
-                texts.push(msg);
+                return msg.toLowerCase();
             }
         }
-    }
-    // Read only the provider's error.message from a JSON body: the raw body
-    // would add its key names ("message") to the match. A body that is not
-    // JSON is ignored, as it was before responseBody was read.
-    const responseBody = data?.responseBody;
-    if (typeof responseBody === 'string') {
-        try {
-            const parsed = JSON.parse(responseBody);
-            const providerMessage = parsed?.error?.message;
-            if (typeof providerMessage === 'string' && providerMessage.length > 0) {
-                texts.push(providerMessage);
-            }
-        }
-        catch {
-            // Not JSON: nothing to add.
-        }
-    }
-    if (texts.length > 0) {
-        return texts.join(' ').toLowerCase();
     }
     try {
         return JSON.stringify(error).toLowerCase();
@@ -233,13 +208,13 @@ async function recoverEmptyContentMessage(sessionID, failedAssistantMsg, error) 
             }
         }
     }
-    // Try failed message ID, only when it still has no content
-    if (failedID && !messageHasContent(failedID)) {
+    // Try failed message ID
+    if (failedID) {
         if (replaceEmptyTextParts(failedID, PLACEHOLDER_TEXT)) {
-            anySuccess = true;
+            return true;
         }
-        else if (injectTextPart(sessionID, failedID, PLACEHOLDER_TEXT)) {
-            anySuccess = true;
+        if (injectTextPart(sessionID, failedID, PLACEHOLDER_TEXT)) {
+            return true;
         }
     }
     // Fix all empty messages as last resort

@@ -16,8 +16,6 @@ import { GraphSchedulerError, applyHumanAnswer, applyHumanApproval, applyNodeRes
 import { atomicWriteFileSync } from "../../lib/atomic-write.js";
 import { resolveRunDirHandle } from "./run-dir.js";
 import { computeJournalFingerprint, FileJournal } from "./journal.js";
-import { journalProductLookup } from "./products.js";
-import { evaluateWhen, parseWhenExpression, WHEN_SKIP_SUMMARY } from "../when.js";
 import { FileOwnershipFence } from "./fence.js";
 import { FileProjectionStore } from "./store.js";
 import { assertContainedFsSupported, readContainedFileNoFollow, withContainedOperations, } from "./safe-fs.js";
@@ -137,33 +135,6 @@ function nextCohortId(projection, fanoutNodeId) {
 }
 function tokenIdFor(cohortId, index) {
     return `${cohortId}-tok${index}`;
-}
-/**
- * How a `when` condition gates one attempt. `skip` means the executor is not
- * called; `unavailable` marks a condition whose product facts could not be read.
- * A node without a condition always runs.
- */
-function whenGate(node, lookup) {
-    if (node.when === undefined) {
-        return { skip: false, unavailable: false };
-    }
-    const value = evaluateWhen(parseWhenExpression(node.when), lookup);
-    if (value === "unavailable") {
-        return {
-            skip: (node.on_unavailable ?? "run") === "skip",
-            unavailable: true,
-        };
-    }
-    return { skip: value === 0, unavailable: false };
-}
-/** The result of a skipped attempt: a succeeded transition with no evidence. */
-function skippedOutput(node) {
-    return {
-        outcome: "succeeded",
-        output_summary: WHEN_SKIP_SUMMARY,
-        evidence_refs: [],
-        ...(node.skip_route !== undefined && { route: node.skip_route }),
-    };
 }
 function nextActivationIdFor(projection, targetNodeId) {
     return `${targetNodeId}-act${activationCount(projection, targetNodeId)}`;
@@ -702,28 +673,22 @@ export async function runGraph(sealed, options) {
             };
             const transitionId = transitionIdFor(candidate.activation_id, attemptNo);
             const executor = findExecutor(node.id);
-            const gate = whenGate(node, journalProductLookup(runDirHandle));
             emit({
                 type: "activation_started",
                 node_id: node.id,
                 attempt_no: attemptNo,
-                ...(gate.unavailable && { when: "unavailable" }),
-                ...(gate.skip && { skipped: true }),
             });
-            const skipped = gate.skip ? skippedOutput(node) : undefined;
             const entry = {
                 activationId: candidate.activation_id,
                 nodeId: node.id,
                 attemptNo,
                 attemptId,
                 transitionId,
-                promise: Promise.resolve()
-                    .then(() => skipped ?? executor.execute(context))
-                    .then((output) => {
+                promise: Promise.resolve().then(() => executor.execute(context).then((output) => {
                     entry.settled = output;
                 }, (_error) => {
                     entry.settled = "threw";
-                }),
+                })),
             };
             inflight.push(entry);
             return true;

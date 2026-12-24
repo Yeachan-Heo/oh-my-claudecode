@@ -16,17 +16,9 @@
  * Follows the daemon pattern from src/features/rate-limit-wait/daemon.ts
  */
 import { type SessionMapping } from "./session-registry.js";
-import { type InboundMessage } from "./inbound-router.js";
-import { type StartupFailure, type StartupPlatform } from "./startup-failures.js";
 import type { ReplyConfig } from "./types.js";
 import { type FeishuDomain } from "./feishu.js";
 import { SlackConnectionStateTracker, type SlackValidationResult } from "./slack-socket.js";
-/**
- * Takes the provider credentials out of the daemon's environment and returns them. No child of the daemon inherits them
- * from its environment; they are never logged or saved.
- * @internal Exported for testing only.
- */
-export declare function takeAgentCredentials(): Record<string, string>;
 /** Reply listener daemon state */
 export interface ReplyListenerState {
     isRunning: boolean;
@@ -35,10 +27,6 @@ export interface ReplyListenerState {
     lastPollAt: string | null;
     telegramLastUpdateId: number | null;
     discordLastMessageId: string | null;
-    /** Discord: messages sent before this time are not routed. Set by the first poll that finds the cursor empty. */
-    discordCutoffAt?: string | null;
-    /** Telegram: messages sent before this time are not routed. Set by the first poll that finds the cursor empty. */
-    telegramCutoffAt?: string | null;
     /** Feishu cursor: create_time (ms) of the newest message handled; null until the first run sets it */
     feishuLastCreateTimeMs?: number | null;
     /** Feishu message IDs handled at feishuLastCreateTimeMs (messages in the same millisecond) */
@@ -50,8 +38,6 @@ export interface ReplyListenerState {
     generation?: string;
     /** Platform-provided start identity that prevents PID-reuse signalling. */
     processStartIdentity?: string;
-    /** Platforms that refused their credentials at startup (OMC_CHANNELS_OPS=1). */
-    startupFailures?: StartupFailure[];
 }
 /** Daemon configuration (written to state file) */
 export interface ReplyListenerDaemonConfig extends ReplyConfig {
@@ -91,9 +77,7 @@ export interface DaemonResponse {
  * Only includes allowlisted variables to prevent credential leakage.
  * @internal Exported for testing only.
  */
-export declare function createMinimalDaemonEnv(xEnabled?: boolean): NodeJS.ProcessEnv;
-/** Appends a line to the reply listener log (the same redaction and rotation as the daemon). */
-export declare function logReplyListener(message: string): void;
+export declare function createMinimalDaemonEnv(): NodeJS.ProcessEnv;
 /**
  * Build daemon config from notification config.
  * Derives bot tokens, channel IDs, and reply settings from getNotificationConfig().
@@ -133,28 +117,9 @@ declare class RateLimiter {
     private timestamps;
     private readonly windowMs;
     constructor(maxPerMinute: number);
-    /** True when a slot is free. Takes no slot: call record() once the message is accepted. */
-    hasCapacity(): boolean;
-    /** Takes a slot. */
-    record(): void;
     canProceed(): boolean;
     reset(): void;
 }
-/**
- * Hand a message that is not a reply to a registered notification to the route that covers it. Returns false when
- * the switch is off or no route covers the message: the reply path then handles the message as before. A covering route
- * whose session has no pane drops the message with a warning (without its text) and returns true.
- */
-export declare function routeInbound(message: InboundMessage, config: ReplyListenerDaemonConfig, cutoff: number | null): boolean;
-/** @internal Exported for testing only. Forgets the cached bot identities and the outage records. */
-export declare function resetBotIdentitiesForTests(): void;
-/**
- * Inject the routed texts that are due. The activation of each conversation decides which texts go into its pane;
- * the rate limiter applies to every injection, as it does to replies.
- */
-export declare function deliverRoutedMessages(config: ReplyListenerDaemonConfig, state: ReplyListenerState, rateLimiter: {
-    canProceed(): boolean;
-}): Promise<void>;
 /**
  * Inject reply text into a tmux pane after verification and sanitization.
  *
@@ -187,42 +152,6 @@ export declare function sendReplyInjectionSteps(paneId: string, steps: ReplyInje
  */
 export declare function injectReplyIntoHerdrPane(paneId: string, text: string, platform: string, config: ReplyListenerDaemonConfig, mapping?: SessionMapping): Promise<boolean>;
 /**
- * True when a reply is exactly the /stop command, ignoring surrounding whitespace and letter case.
- * @internal Exported for testing only.
- */
-export declare function isStopCommand(text: string): boolean;
-/**
- * The confirmation sent back to the chat once a reply was delivered. A /stop that
- * interrupted the session is confirmed as such; every other reply keeps the injection text.
- * @internal Exported for testing only.
- */
-export declare function replyConfirmationText(text: string): string;
-/**
- * Send Escape to the session in a pane, which interrupts the current response or tool call.
- * Herdr panes go through the agent surface; tmux panes through send-keys.
- */
-export declare function sendInterruptToPane(paneId: string): Promise<boolean>;
-/**
- * Deliver one reply to the pane of its session. True when the reply reached the pane.
- * @internal Exported for testing only.
- */
-export declare function injectReply(paneId: string, text: string, platform: string, config: ReplyListenerDaemonConfig, mapping?: SessionMapping): Promise<boolean>;
-/**
- * The platforms the poll cycle and the Slack listener act on, under the same conditions. Feishu and X are
- * included so that the daemon exits 1 only when every poller failed, not when the platforms above did.
- * @internal Exported for testing only.
- */
-export declare function configuredPlatforms(config: ReplyListenerDaemonConfig): StartupPlatform[];
-/**
- * Poll Discord for new replies and inject them.
- */
-export declare function pollDiscord(config: ReplyListenerDaemonConfig, state: ReplyListenerState, rateLimiter: RateLimiter): Promise<void>;
-/**
- * Poll Telegram for new replies and inject them.
- * Uses httpsRequest with family:4 to match sendTelegram() pattern.
- */
-export declare function pollTelegram(config: ReplyListenerDaemonConfig, state: ReplyListenerState, rateLimiter: RateLimiter): Promise<void>;
-/**
  * Poll the Feishu or Lark group for replies and inject them.
  *
  * A reply is taken only from an authorized open_id, only when it mentions the bot, and only when it replies
@@ -232,19 +161,6 @@ export declare function pollTelegram(config: ReplyListenerDaemonConfig, state: R
  * @internal Exported for testing only.
  */
 export declare function pollFeishu(config: ReplyListenerDaemonConfig, state: ReplyListenerState, rateLimiter: RateLimiter): Promise<void>;
-/**
- * The state a daemon starts from: the saved state, or a fresh one, with this process as the pid. Failures saved by
- * an earlier run describe credentials that may since have been fixed, so they are cleared here.
- * @internal Exported for testing only.
- */
-export declare function resumeDaemonState(saved: ReplyListenerState | null): ReplyListenerState;
-/**
- * Record this daemon's own start identity in its state and PID record. The parent
- * records it asynchronously and may exit first, and the poll loop rewrites the state
- * from its own copy on every tick, which would drop an identity written later.
- * @internal Exported for testing only.
- */
-export declare function recordDaemonStartIdentity(state: ReplyListenerState): Promise<void>;
 /**
  * Main daemon polling loop
  */

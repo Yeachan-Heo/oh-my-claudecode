@@ -116,35 +116,6 @@ export function getClaudePermissionAskEntries(directory) {
     }
     return [...askEntries];
 }
-// Matches a glob in which each "*" stands for any run of characters. The literal pieces are found with indexOf,
-// leftmost first, so the cost stays linear in the command length; a backtracking regex grows with every "*".
-// With prefixOnly, the last piece may end the command or be followed by a word boundary, as a legacy ":*" suffix means.
-function globMatchesCommand(command, glob, prefixOnly) {
-    const pieces = glob.split('*');
-    const first = pieces[0];
-    const last = pieces[pieces.length - 1];
-    if (!command.startsWith(first)) {
-        return false;
-    }
-    let position = first.length;
-    for (const piece of pieces.slice(1, -1)) {
-        const found = command.indexOf(piece, position);
-        if (found === -1) {
-            return false;
-        }
-        position = found + piece.length;
-    }
-    if (!prefixOnly) {
-        return command.length - last.length >= position && command.endsWith(last);
-    }
-    for (let found = command.indexOf(last, position); found !== -1; found = command.indexOf(last, found + 1)) {
-        const end = found + last.length;
-        if (end === command.length || /[\s:=(["']/.test(command.charAt(end))) {
-            return true;
-        }
-    }
-    return false;
-}
 function commandMatchesPermissionPattern(command, pattern) {
     const trimmedPattern = pattern.trim();
     if (!trimmedPattern) {
@@ -155,14 +126,7 @@ function commandMatchesPermissionPattern(command, pattern) {
     }
     const normalizedPrefix = trimmedPattern.replace(/[\s:]*\*+$/, '').trimEnd();
     if (!normalizedPrefix) {
-        return true;
-    }
-    // A wildcard inside the pattern (for example "cat *.ts" or "gh * view*") is a glob over the whole command.
-    // A legacy ":*" suffix on such a pattern still marks a prefix match, so the glob is built from the prefix.
-    if (normalizedPrefix.includes('*')) {
-        return /:\*+$/.test(trimmedPattern)
-            ? globMatchesCommand(command, normalizedPrefix, true)
-            : globMatchesCommand(command, trimmedPattern, false);
+        return false;
     }
     if (!command.startsWith(normalizedPrefix)) {
         return false;
@@ -179,13 +143,6 @@ export function hasClaudePermissionAsk(directory, toolName, command) {
     if (!trimmedCommand) {
         return false;
     }
-    // The shell runs the words, not the raw text: "cat" src/a.ts runs cat, and ls  -la runs ls -la. Match the rules against
-    // the words joined by one space as well, so that a quoted command name or extra spaces cannot slip past an ask rule.
-    const commandForms = [trimmedCommand];
-    const words = tokenizeShellCommand(trimmedCommand);
-    if (words) {
-        commandForms.push(words.join(' '));
-    }
     return askEntries.some(entry => {
         if (entry === 'Bash') {
             return true;
@@ -193,8 +150,7 @@ export function hasClaudePermissionAsk(directory, toolName, command) {
         if (!entry.startsWith('Bash(') || !entry.endsWith(')')) {
             return false;
         }
-        const pattern = entry.slice(5, -1);
-        return commandForms.some(form => commandMatchesPermissionPattern(form, pattern));
+        return commandMatchesPermissionPattern(trimmedCommand, entry.slice(5, -1));
     });
 }
 export function getBackgroundTaskPermissionFallback(directory, subagentType) {
@@ -269,23 +225,19 @@ function isSensitiveRepoRelativePath(repoRelativePath) {
     return (normalized === '.git' ||
         normalized.startsWith('.git/') ||
         normalized.includes('/.git/') ||
-        normalized.endsWith('/.git') ||
         normalized === '.ssh' ||
         normalized.startsWith('.ssh/') ||
         normalized.includes('/.ssh/') ||
-        normalized.endsWith('/.ssh') ||
         normalized === 'secrets' ||
         normalized.startsWith('secrets/') ||
         normalized.includes('/secrets/') ||
-        normalized.endsWith('/secrets') ||
         normalized === '.env' ||
         normalized.startsWith('.env.') ||
         normalized.includes('/.env') ||
         normalized.includes('/.env.') ||
         normalized === 'node_modules/.cache' ||
         normalized.startsWith('node_modules/.cache/') ||
-        normalized.includes('/node_modules/.cache/') ||
-        normalized.endsWith('/node_modules/.cache'));
+        normalized.includes('/node_modules/.cache/'));
 }
 function isSafeRepoPath(cwd, inputPath, options = {}) {
     const { allowDirectory = false, requireExisting = true } = options;

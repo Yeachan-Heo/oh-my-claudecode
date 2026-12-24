@@ -8,7 +8,6 @@ import { createHash } from "crypto";
 import { readFileSync, statSync } from "fs";
 import { extname } from "path";
 import { EXT_TO_LANG, getSgModule, toLangEnum } from "../tools/ast-tools.js";
-import { maskSecrets } from "../../scripts/lib/jev-mask.mjs";
 const SIGNATURE_MAX = 120;
 const REF_MIN_LENGTH = 3;
 const fixed = (kind) => () => kind;
@@ -95,8 +94,7 @@ function makeDef(node, name, kind, parent) {
         kind,
         line: range.start.line + 1,
         endLine: range.end.line + 1,
-        // Masked before the cut, so a secret cut by the length limit is not left as a fragment that the masker cannot read.
-        signature: maskSecrets(firstLine).slice(0, SIGNATURE_MAX),
+        signature: firstLine.slice(0, SIGNATURE_MAX),
     };
     if (parent !== undefined)
         def.parent = parent;

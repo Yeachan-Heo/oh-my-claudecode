@@ -33,32 +33,3 @@ export interface AnthropicBaseUrlOptions {
  * accepted (and not warned about); every other input is validated as without the option.
  */
 export declare function validateAnthropicBaseUrl(urlString: string, options?: AnthropicBaseUrlOptions): SSRFValidationResult;
-export interface ServiceUrlOptions {
-    /** Accept plain http:// only when the host is localhost, 127.0.0.1 or ::1. */
-    allowLoopbackHttp?: boolean;
-}
-/**
- * Validate the base URL of a service the operator configures (for example a memory server). https:// is accepted for
- * any host. http:// is accepted only for a loopback host, and only with `allowLoopbackHttp`. Other schemes are refused.
- */
-export declare function validateServiceUrl(urlString: string, options?: ServiceUrlOptions): SSRFValidationResult;
-/** Resolves a host name to the addresses it currently maps to. */
-export type AddressResolver = (hostname: string) => Promise<string[]>;
-export interface PublicHttpUrlResult {
-    allowed: boolean;
-    reason?: string;
-    /** Addresses checked after name resolution (the IP literal itself for an IP host). */
-    addresses: string[];
-}
-/**
- * Stronger than validateUrlForSSRF: the name-level check runs first, then every
- * address the host name resolves to must pass the blocked-address patterns and the
- * non-public address ranges. Use it before connecting to a URL the caller did not write itself.
- *
- * This is a check at one moment. The caller must connect to the returned addresses (a pinned lookup, not a second
- * resolution of the name), and must run the same check on every redirect target. A name can resolve to other
- * addresses between this check and the connection.
- */
-export declare function validatePublicHttpUrl(urlString: string, options?: {
-    resolver?: AddressResolver;
-}): Promise<PublicHttpUrlResult>;

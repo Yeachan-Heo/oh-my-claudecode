@@ -22,13 +22,6 @@ import type { CanonicalTeamRole } from '../shared/types.js';
 import type { CliAgentType } from './model-contract.js';
 /** Roles that emit a structured verdict and therefore use the output-file contract. */
 export declare const CONTRACT_ROLES: ReadonlySet<CanonicalTeamRole>;
-/**
- * Reviewer roles judge the work and do not publish it: under the team PR flow they get no publication step and no PR line. A
- * test-engineer writes code, so it is not one of them.
- */
-export declare const REVIEWER_ROLES: ReadonlySet<CanonicalTeamRole>;
-/** The PR-flow base branch of a task of this role: undefined for a reviewer role, so its instruction has no publication step and no PR line. */
-export declare function prFlowPublishBase(role: CanonicalTeamRole | null | undefined, base: string | undefined): string | undefined;
 export type CliWorkerVerdict = 'approve' | 'revise' | 'reject';
 export type CliWorkerFindingSeverity = 'critical' | 'major' | 'minor' | 'nit';
 export interface CliWorkerFinding {

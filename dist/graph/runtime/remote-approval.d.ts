@@ -101,11 +101,6 @@ export declare function listPendingApprovals(runsRoot: string): PendingApprovalE
  * written into a directory nobody polls.
  */
 export declare function writeApprovalDecision(runsRoot: string, runId: string, activationId: string, decision: Decision, decidedBy?: string): ApprovalDecisionRecord;
-/**
- * The approval decision already recorded for a gate, or null when there is none or it cannot be read.
- * A human-ask answer is not an approval decision.
- */
-export declare function readRecordedApprovalDecision(runsRoot: string, runId: string, activationId: string): Decision | null;
 export interface HumanAskPrompterOptions {
     readonly runsRoot: string;
     readonly runId: string;

@@ -9,7 +9,7 @@
  * File permissions: 0600 (owner read/write only)
  */
 export interface SessionMapping {
-    platform: string;
+    platform: "discord-bot" | "telegram" | "slack-bot" | "feishu";
     messageId: string;
     sessionId: string;
     tmuxPaneId: string;
@@ -49,10 +49,6 @@ export declare function loadAllMappings(): SessionMapping[];
  * Returns the most recent entry when duplicates exist (last match in append-ordered JSONL).
  */
 export declare function lookupByMessageId(platform: string, messageId: string): SessionMapping | null;
-/**
- * The most recent registry entry of a session: the pane a chat route with a session target injects into.
- */
-export declare function lookupBySessionId(sessionId: string): SessionMapping | null;
 /**
  * Remove all entries for a given session ID.
  * This is a rewrite operation (infrequent - only on session-end).

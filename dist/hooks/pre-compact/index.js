@@ -10,8 +10,8 @@
  */
 import { closeSync, existsSync, openSync, readFileSync, readSync, writeFileSync, mkdirSync, readdirSync, statSync, } from "fs";
 import { createHash } from "crypto";
-import { join, relative } from "path";
-import { getOmcRoot, resolveSessionStateAnchor } from '../../lib/worktree-paths.js';
+import { join } from "path";
+import { getOmcRoot } from '../../lib/worktree-paths.js';
 import { readModeState } from '../../lib/mode-state-io.js';
 import { findPrdPath, getPrdStatus, readPrdFromPath } from '../ralph/prd.js';
 import { readBoulderState, getPlanProgress } from '../../features/boulder-state/index.js';
@@ -48,7 +48,7 @@ const compactionQueueDepth = new Map();
  * Get the checkpoint directory path
  */
 export function getCheckpointPath(directory) {
-    const checkpointDir = join(getOmcRoot(resolveSessionStateAnchor(directory)), "state", CHECKPOINT_DIR);
+    const checkpointDir = join(getOmcRoot(directory), "state", CHECKPOINT_DIR);
     if (!existsSync(checkpointDir)) {
         mkdirSync(checkpointDir, { recursive: true });
     }
@@ -58,7 +58,7 @@ export function getCheckpointPath(directory) {
  * Export wisdom from notepads to checkpoint
  */
 export async function exportWisdomToNotepad(directory) {
-    const notepadsDir = join(getOmcRoot(resolveSessionStateAnchor(directory)), "notepads");
+    const notepadsDir = join(getOmcRoot(directory), "notepads");
     if (!existsSync(notepadsDir)) {
         return { wisdom: "", exported: false };
     }
@@ -119,53 +119,7 @@ export async function saveModeSummary(directory, sessionId) {
             prompt: ralph.originalPrompt || ralph.prompt || "",
         };
     }
-    // Opt-in (OMC_PRECOMPACT_MODES=1): the ralplan phase and the ultragoal story join the checkpoint. Off by default, so the
-    // checkpoint, its restore block and the state reads at PreCompact stay as they were.
-    if (process.env.OMC_PRECOMPACT_MODES === "1") {
-        const ralplan = readModeState("ralplan", directory, sessionId, (error) => console.error("[PreCompact] Error reading ralplan-state.json:", error));
-        if (ralplan?.active) {
-            modes.ralplan = { phase: ralplan.current_phase || ralplan.phase || "unknown" };
-        }
-        const ultragoal = await activeUltragoalMode(directory, sessionId);
-        if (ultragoal)
-            modes.ultragoal = ultragoal;
-    }
     return modes;
-}
-/**
- * The ultragoal mode of a checkpoint, for the session that runs the ultragoal: its session ultragoal state must be active, and
- * then the plan's active story (activeGoalId) and artifact are recorded. The plan itself is project-wide, so without this
- * session check every session of the project would be checkpointed into a story it never started. The cycle count is the
- * consecutive stop blocks without progress that the session counted (stopProgress.blocks, kept with OMC_JEV_STOP_PROGRESS=1; 0 otherwise).
- */
-async function activeUltragoalMode(directory, sessionId) {
-    if (!sessionId)
-        return undefined;
-    const state = readModeState("ultragoal", directory, sessionId);
-    if (!state?.active)
-        return undefined;
-    // Loaded here, not at the top of the module: the ultragoal module imports the subagent tracker, and this runs only with
-    // OMC_PRECOMPACT_MODES=1.
-    const { readUltragoalPlan, resolveActivePlanId, ultragoalGoalsPath } = await import("../../ultragoal/artifacts.js");
-    let plan;
-    try {
-        plan = await readUltragoalPlan(directory, await resolveActivePlanId(directory));
-    }
-    catch {
-        return undefined;
-    }
-    if (!plan.activeGoalId)
-        return undefined;
-    const cycle = typeof state.stopProgress?.blocks === "number" ? state.stopProgress.blocks : 0;
-    // goals.json is project data: control characters become spaces, so the restore line stays one line.
-    const oneLine = (text) => text.replace(/[\u0000-\u001f\u007f]/g, " ");
-    // The artifact is the plan file as seen from the cwd (the same file a restore at the git root reads). From a git subdirectory
-    // it is the absolute path, so a restore from any directory reads the same file.
-    const goalsFile = ultragoalGoalsPath(directory, plan.planId);
-    const artifact = resolveSessionStateAnchor(directory) === directory
-        ? relative(directory, goalsFile).split("\\").join("/")
-        : goalsFile;
-    return { cycle, story: oneLine(plan.activeGoalId), artifact: oneLine(artifact) };
 }
 /**
  * Read TODO counts. The main list of the task list (items without a task id, OMC_TASK_LIST=1) and the native task store of the
@@ -201,7 +155,7 @@ async function readTodoSummary(directory, sessionId) {
     }
     const todoPaths = [
         join(directory, ".claude", "todos.json"),
-        join(getOmcRoot(resolveSessionStateAnchor(directory)), "state", "todos.json"),
+        join(getOmcRoot(directory), "state", "todos.json"),
     ];
     for (const todoPath of todoPaths) {
         if (existsSync(todoPath)) {
@@ -357,8 +311,7 @@ export function collectCurrentWork(transcriptPath) {
                     lastUserMessage = currentWorkClip(currentWorkMask(text), CURRENT_WORK_CHARS);
             }
             if (Array.isArray(content)) {
-                // Rows are read newest first; the blocks inside a row must be too.
-                for (const block of [...blocks].reverse()) {
+                for (const block of blocks) {
                     if (block?.type !== "tool_use" || !block.name)
                         continue;
                     const name = String(block.name);

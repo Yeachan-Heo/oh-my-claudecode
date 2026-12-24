@@ -49,7 +49,7 @@ export declare function createRulesInjectorHook(workingDirectory: string): {
  * user-level rule uses the nearest project marker of `cwd`. Single-file rules are not content rules.
  * The search starts at `cwd` (findRuleFiles searches from the directory of the file it is given).
  */
-export declare function collectContentRuleFiles(startDir: string): ContentRuleFile[];
+export declare function collectContentRuleFiles(cwd: string): ContentRuleFile[];
 /** Why a content rule file is not loaded. */
 export type ContentRuleSkipReason = 'unreadable' | 'host-loaded-dir' | 'invalid-field' | 'invalid-condition' | 'unsafe-condition';
 /** Options of loadContentRule: `isSafe` decides whether a condition can take long on a long text (safe-regex in the runtime). */

@@ -13,7 +13,7 @@ import { execFileSync } from 'child_process';
 import { getOmcRoot } from '../../lib/worktree-paths.js';
 import { getClaudeConfigDir } from '../../utils/config-dir.js';
 import { existsSync, readFileSync, realpathSync } from 'fs';
-import { HOOK_NAME, ALLOWED_PATH_PATTERNS, WARNED_EXTENSIONS, WRITE_EDIT_TOOLS, STRICT_ONLY_WRITE_EDIT_TOOLS, DIRECT_WORK_REMINDER, ORCHESTRATOR_DELEGATION_REQUIRED, BOULDER_CONTINUATION_PROMPT, VERIFICATION_REMINDER, SINGLE_TASK_DIRECTIVE, } from './constants.js';
+import { HOOK_NAME, ALLOWED_PATH_PATTERNS, WARNED_EXTENSIONS, WRITE_EDIT_TOOLS, DIRECT_WORK_REMINDER, ORCHESTRATOR_DELEGATION_REQUIRED, BOULDER_CONTINUATION_PROMPT, VERIFICATION_REMINDER, SINGLE_TASK_DIRECTIVE, } from './constants.js';
 import { readBoulderState, getPlanProgress, } from '../../features/boulder-state/index.js';
 import { addWorkingMemoryEntry, setPriorityContext, } from '../notepad/index.js';
 import { logAuditEntry } from './audit.js';
@@ -226,7 +226,7 @@ export function isSourceFile(filePath) {
  * Check if a tool is a write/edit tool
  */
 export function isWriteEditTool(toolName) {
-    return WRITE_EDIT_TOOLS.includes(toolName) || STRICT_ONLY_WRITE_EDIT_TOOLS.includes(toolName);
+    return WRITE_EDIT_TOOLS.includes(toolName);
 }
 function isDelegationToolName(toolName) {
     const normalizedToolName = toolName.toLowerCase();
@@ -419,10 +419,6 @@ export function processOrchestratorPreTool(input) {
     if (!isWriteEditTool(toolName)) {
         return { continue: true };
     }
-    // NotebookEdit and MultiEdit are checked only under strict enforcement
-    if (STRICT_ONLY_WRITE_EDIT_TOOLS.includes(toolName) && enforcementLevel !== 'strict') {
-        return { continue: true };
-    }
     // Extract file path from tool input.
     // Claude Code sends file_path (snake_case) for Write/Edit tools and notebook_path for NotebookEdit.
     // toolInput is the tool's own parameter object, NOT normalized by normalizeHookInput.
@@ -478,9 +474,8 @@ export function processOrchestratorPreTool(input) {
 export function processOrchestratorPostTool(input, output) {
     const { toolName, toolInput, directory } = input;
     const workDir = directory || process.cwd();
-    // Handle write/edit tools; NotebookEdit and MultiEdit only under strict enforcement
-    if (isWriteEditTool(toolName) &&
-        (!STRICT_ONLY_WRITE_EDIT_TOOLS.includes(toolName) || getEnforcementLevel(workDir) === 'strict')) {
+    // Handle write/edit tools
+    if (isWriteEditTool(toolName)) {
         const filePath = (toolInput?.file_path ?? toolInput?.filePath ?? toolInput?.path ?? toolInput?.file ?? toolInput?.notebook_path);
         if (filePath && !isAllowedPath(filePath, workDir)) {
             return {

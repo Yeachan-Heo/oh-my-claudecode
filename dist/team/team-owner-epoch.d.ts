@@ -26,11 +26,7 @@ export type OwnerFenceCheck = {
     ok: false;
     reason: 'missing' | 'malformed' | 'superseded' | 'mismatch';
 };
-/**
- * `timeoutMs` bounds the Windows PowerShell probe only when a caller passes it;
- * without it the probe runs unbounded.
- */
-export declare function processStartIdentityForPlatform(pid: number, platform?: NodeJS.Platform, exec?: typeof execFileSync, timeoutMs?: number): string | null;
+export declare function processStartIdentityForPlatform(pid: number, platform?: NodeJS.Platform, exec?: typeof execFileSync): string | null;
 export declare function isValidProcessStartIdentity(value: unknown, platform?: NodeJS.Platform): value is string;
 /**
  * Return a process creation token suitable for destructive resource
@@ -40,9 +36,7 @@ export declare function isValidProcessStartIdentity(value: unknown, platform?: N
  */
 export declare function strictProcessStartIdentityForPlatform(pid: number, platform?: NodeJS.Platform, exec?: typeof execFileSync, read?: typeof readFileSync): string | null;
 export declare function isValidStrictProcessStartIdentity(value: unknown, platform?: NodeJS.Platform): value is string;
-/** Hook callers pass `PROCESS_START_PROBE_TIMEOUT_MS`; other callers leave the probe unbounded. */
-export declare const PROCESS_START_PROBE_TIMEOUT_MS = 1000;
-export declare function currentProcessStartIdentity(pid?: number, timeoutMs?: number): string | null;
+export declare function currentProcessStartIdentity(pid?: number): string | null;
 export declare function currentStrictProcessStartIdentity(pid?: number): string | null;
 export type ProcessIdentityObservation = 'matching' | 'dead' | 'unknown';
 /**

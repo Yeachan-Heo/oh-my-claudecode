@@ -7,8 +7,7 @@
  * NO vector embeddings — search is keyword-based only (hard constraint).
  * The LLM caller synthesizes answers from returned matches.
  */
-import { readAllPages, appendLog, isActivePage, } from './storage.js';
-import { pagesAt } from './past-time.js';
+import { readAllPages, appendLog, } from './storage.js';
 /**
  * Tokenize text for search, with CJK bi-gram support.
  *
@@ -65,13 +64,10 @@ export function tokenize(text) {
  * @returns Matching pages with snippets, sorted by relevance
  */
 export function queryWiki(root, queryText, options = {}) {
-    const { tags: filterTags, category, limit = 20, knownAsOf, asOf, includeInactive = false } = options;
-    const selected = knownAsOf !== undefined || asOf !== undefined
-        ? pagesAt(root, { knownAsOf, asOf }, includeInactive)
-        : readAllPages(root);
-    const pages = includeInactive ? selected : selected.filter(isActivePage);
+    const { tags: filterTags, category, limit = 20 } = options;
+    const pages = readAllPages(root);
     const queryLower = queryText.toLowerCase();
-    const queryTerms = [...new Set(tokenize(queryText))];
+    const queryTerms = tokenize(queryText);
     const matches = [];
     for (const page of pages) {
         // Category filter
@@ -94,7 +90,7 @@ export function queryWiki(root, queryText, options = {}) {
         }
         // Title matching (weight: 5)
         const titleLower = page.frontmatter.title.toLowerCase();
-        if (queryLower.trim().length > 0 && titleLower.includes(queryLower)) {
+        if (titleLower.includes(queryLower)) {
             score += 5;
         }
         else {

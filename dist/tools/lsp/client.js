@@ -4,13 +4,12 @@
  * Manages connections to language servers using JSON-RPC 2.0 over stdio.
  * Handles server lifecycle, message buffering, and request/response matching.
  */
-import { AsyncLocalStorage } from 'async_hooks';
 import { spawn } from 'child_process';
 import { readFileSync, existsSync, realpathSync } from 'fs';
 import { basename, resolve, dirname, parse, join } from 'path';
 import { fileURLToPath, pathToFileURL } from 'url';
 import { resolveDevContainerContext, hostUriToContainerUri, containerUriToHostUri } from './devcontainer.js';
-import { getServerForFile, commandExistsAsync } from './servers.js';
+import { getServerForFile, commandExists } from './servers.js';
 /** Decimal magnitude whose integrality can be decided from the text. */
 const DECIMAL_INTEGER_TEXT = /^(?:(\d+)(?:\.(\d*))?|\.(\d+))(?:[eE]([+-]?\d+))?$/;
 /** Largest timeout delay Node.js timers preserve without overflowing to 1 ms. */
@@ -59,15 +58,13 @@ function readPositiveIntEnv(name, fallback) {
 export const DEFAULT_LSP_REQUEST_TIMEOUT_MS = (() => {
     return readPositiveIntEnv('OMC_LSP_TIMEOUT_MS', 15_000);
 })();
-/** How long opening a document waits for the server to process didOpen; part of the daemon call budget. */
-export const LSP_DOCUMENT_OPEN_SETTLE_MS = 100;
 export function getLspRequestTimeout(serverConfig, method, baseTimeout = DEFAULT_LSP_REQUEST_TIMEOUT_MS) {
     if (method === 'initialize' && serverConfig.initializeTimeoutMs) {
         return Math.max(baseTimeout, serverConfig.initializeTimeoutMs);
     }
     return baseTimeout;
 }
-/** Version the client sends with textDocument/didOpen; reloads and didChange events increment it. */
+/** Version the client sends with textDocument/didOpen. It never sends didChange. */
 const OPEN_DOCUMENT_VERSION = 1;
 /** Convert a file path to a valid file:// URI (cross-platform) */
 function fileUri(filePath) {
@@ -144,22 +141,12 @@ export class LspClient {
     // Open documents by document key, with the URI sent at didOpen: didClose must name that URI.
     openDocuments = new Map();
     persistentDocuments = new Set();
-    // Text last sent to the server, by document key. The server answers from this copy until it is updated, closed or reloaded.
+    // Text sent with didOpen, by document key. The server answers from this copy until the document is closed or reloaded.
     openTexts = new Map();
-    // Text read for an open still sending didOpen, so a concurrent edit snapshot sees the same content the server will.
-    pendingOpenTexts = new Map();
-    // LSP document version last sent with didOpen or didChange, by document key.
-    openVersions = new Map();
     documentOpenPromises = new Map();
     documentOperationTails = new Map();
-    activeDocumentOperations = new Set();
-    // Document keys whose queue slot the current async operation holds (see queueDocumentOperation).
-    heldDocumentKeys = new AsyncLocalStorage();
     documentQueueCancellation = createCancellationSignal();
     diagnostics = new Map();
-    diagnosticPublications = new Map();
-    // Diagnostic keys whose cached entries were invalidated by another document's refresh and need a fresh didOpen publish.
-    invalidatedDiagnostics = new Set();
     diagnosticWaiters = new Map();
     workspaceRoot;
     serverConfig;
@@ -189,27 +176,18 @@ export class LspClient {
         this.documentQueueCancellation = createCancellationSignal();
         this.buffer = Buffer.alloc(0);
         this.openDocuments.clear();
-        this.openTexts.clear();
         this.persistentDocuments.clear();
-        this.openVersions.clear();
-        this.pendingOpenTexts.clear();
-        this.activeDocumentOperations.clear();
-        this.invalidatedDiagnostics.clear();
         this.documentOpenPromises.clear();
         this.documentOperationTails.clear();
         this.diagnostics.clear();
-        this.diagnosticPublications.clear();
         this.buffer = Buffer.alloc(0);
         this.documentOperationTails.clear();
         this.diagnostics.clear();
         const spawnCommand = this.devContainerContext ? 'docker' : this.serverConfig.command;
-        if (!(await commandExistsAsync(spawnCommand))) {
+        if (!commandExists(spawnCommand)) {
             throw new Error(this.devContainerContext
                 ? `Docker CLI not found. Required to start '${this.serverConfig.command}' inside container ${this.devContainerContext.containerId}.`
                 : `Language server '${this.serverConfig.command}' not found.\nInstall with: ${this.serverConfig.installHint}`);
-        }
-        if (this.connectionGeneration !== connectionGeneration || this.disconnected) {
-            throw new Error('LSP client disconnected during server discovery');
         }
         return new Promise((resolve, reject) => {
             // On Windows, npm-installed binaries are .cmd scripts that require
@@ -316,16 +294,10 @@ export class LspClient {
         }
         this.cancelDiagnosticWaiters(error);
         this.openDocuments.clear();
-        this.openTexts.clear();
         this.persistentDocuments.clear();
-        this.openVersions.clear();
-        this.pendingOpenTexts.clear();
-        this.activeDocumentOperations.clear();
-        this.invalidatedDiagnostics.clear();
         this.documentOpenPromises.clear();
         this.documentOperationTails.clear();
         this.diagnostics.clear();
-        this.diagnosticPublications.clear();
         this.buffer = Buffer.alloc(0);
     }
     /**
@@ -375,12 +347,7 @@ export class LspClient {
                 this.initialized = false;
                 this.rejectPendingRequests(new Error('Client disconnected'));
                 this.openDocuments.clear();
-                this.openTexts.clear();
                 this.persistentDocuments.clear();
-                this.openVersions.clear();
-                this.pendingOpenTexts.clear();
-                this.activeDocumentOperations.clear();
-                this.invalidatedDiagnostics.clear();
                 this.documentOpenPromises.clear();
                 this.documentOperationTails.clear();
                 this.diagnostics.clear();
@@ -421,16 +388,10 @@ export class LspClient {
         }
         this.initialized = false;
         this.openDocuments.clear();
-        this.openTexts.clear();
         this.persistentDocuments.clear();
-        this.openVersions.clear();
-        this.pendingOpenTexts.clear();
-        this.activeDocumentOperations.clear();
-        this.invalidatedDiagnostics.clear();
         this.documentOpenPromises.clear();
         this.documentOperationTails.clear();
         this.diagnostics.clear();
-        this.diagnosticPublications.clear();
         this.buffer = Buffer.alloc(0);
     }
     cancelDiagnosticWaiters(error) {
@@ -553,15 +514,7 @@ export class LspClient {
         if (notification.method === 'textDocument/publishDiagnostics') {
             const params = this.translateIncomingPayload(notification.params);
             const key = uriKey(params.uri);
-            if (params.version !== undefined) {
-                const currentVersion = this.openDocumentVersion(key);
-                if (currentVersion !== undefined && params.version !== currentVersion) {
-                    return;
-                }
-            }
             this.diagnostics.set(key, params.diagnostics);
-            this.diagnosticPublications.set(key, (this.diagnosticPublications.get(key) ?? 0) + 1);
-            this.invalidatedDiagnostics.delete(key);
             // Wake any waiters registered via waitForDiagnostics()
             const waiters = this.diagnosticWaiters.get(key);
             if (waiters && waiters.length > 0) {
@@ -571,24 +524,6 @@ export class LspClient {
             }
         }
         // Handle other notifications as needed
-    }
-    /** Version of the open document whose server URI has this diagnostic key, or undefined when it is not open. */
-    openDocumentVersion(diagnosticKey) {
-        for (const [key, hostUri] of this.openDocuments) {
-            if (uriKey(hostUri) === diagnosticKey) {
-                return this.openVersions.get(key);
-            }
-        }
-        return undefined;
-    }
-    /** Snapshot of the text the server holds (or is receiving at didOpen) for every open document at this moment. */
-    captureOpenTexts() {
-        const openTexts = new Map(this.openTexts);
-        for (const [key, pending] of this.pendingOpenTexts) {
-            if (!openTexts.has(key))
-                openTexts.set(key, pending.content);
-        }
-        return (filePath) => openTexts.get(documentKey(filePath));
     }
     /**
      * Send a request to the server
@@ -766,28 +701,15 @@ export class LspClient {
      */
     async openDocument(filePath) {
         const key = documentKey(filePath);
-        const diagnosticKey = uriKey(this.openedUri(filePath));
-        const publicationsBefore = this.diagnosticPublications.get(diagnosticKey) ?? 0;
-        let documentFresh = false;
         await this.queueDocumentOperation(key, async () => {
-            documentFresh = await this.ensureDocumentOpen(filePath);
+            await this.ensureDocumentOpen(filePath);
             this.persistentDocuments.add(key);
         });
-        const dependenciesChanged = await this.refreshOpenDocuments(filePath);
-        // Revalidation queues its didChange on the shared stdin queue, so it can sit behind another document's drain wait. See
-        // revalidateOpenDocument() for why the caller does not wait for that drain.
-        if (!documentFresh || dependenciesChanged) {
-            const preserveDiagnostics = this.diagnostics.has(diagnosticKey)
-                && !this.invalidatedDiagnostics.has(diagnosticKey)
-                && (this.diagnosticPublications.get(diagnosticKey) ?? 0) > publicationsBefore;
-            await this.revalidateOpenDocument(filePath, preserveDiagnostics);
-        }
     }
     async ensureDocumentOpen(filePath) {
         const key = documentKey(filePath);
-        if (this.openDocuments.has(key)) {
-            return this.refreshOpenDocument(filePath, key);
-        }
+        if (this.openDocuments.has(key))
+            return;
         const pending = this.documentOpenPromises.get(key);
         if (pending)
             return pending;
@@ -810,96 +732,24 @@ export class LspClient {
         }
         const content = readFileSync(filePath, 'utf-8');
         const languageId = this.getLanguageId(filePath);
-        const pendingOpen = { content };
-        this.pendingOpenTexts.set(key, pendingOpen);
-        try {
-            // A reopened document needs fresh diagnostics rather than a cached result
-            // from its previous didOpen/didClose lifecycle.
-            this.diagnostics.delete(uriKey(hostUri));
-            this.invalidatedDiagnostics.delete(uriKey(hostUri));
-            await this.notifyWithBackpressure('textDocument/didOpen', {
-                textDocument: {
-                    uri,
-                    languageId,
-                    version: OPEN_DOCUMENT_VERSION,
-                    text: content
-                }
-            });
-            this.assertCurrentConnection(child, connectionGeneration);
-            this.openDocuments.set(key, hostUri);
-            this.openTexts.set(key, content);
-            this.openVersions.set(key, OPEN_DOCUMENT_VERSION);
-            // Wait a bit for the server to process the document
-            await new Promise(resolve => setTimeout(resolve, LSP_DOCUMENT_OPEN_SETTLE_MS));
-            this.assertCurrentConnection(child, connectionGeneration);
-            this.throwIfTerminal();
-            return true;
-        }
-        finally {
-            if (this.pendingOpenTexts.get(key) === pendingOpen) {
-                this.pendingOpenTexts.delete(key);
-            }
-        }
-    }
-    /**
-     * Brings an already open document up to date with the file on disk. Sessions sharing a daemon reuse
-     * their server clients, so a document another session opened must not keep its stale snapshot when
-     * the file has changed. Unchanged documents keep their existing version and diagnostics.
-     */
-    invalidateOpenDocumentDiagnostics(excludeHostUri) {
-        const excludedKey = excludeHostUri === undefined ? undefined : uriKey(excludeHostUri);
-        for (const hostUri of this.openDocuments.values()) {
-            const diagnosticKey = uriKey(hostUri);
-            if (diagnosticKey === excludedKey)
-                continue;
-            this.diagnostics.delete(diagnosticKey);
-            this.invalidatedDiagnostics.add(diagnosticKey);
-        }
-    }
-    async refreshOpenDocument(filePath, key) {
-        const sentText = this.openTexts.get(key);
-        const hostUri = this.openDocuments.get(key);
-        if (sentText === undefined || hostUri === undefined)
-            return false;
-        this.throwIfTerminal();
-        if (!existsSync(filePath)) {
-            throw new Error(`File not found: ${filePath}`);
-        }
-        const content = readFileSync(filePath, 'utf-8');
-        if (content === sentText)
-            return false;
-        const child = this.process;
-        const connectionGeneration = this.connectionGeneration;
-        const uri = this.toServerUri(hostUri);
-        const version = (this.openVersions.get(key) ?? OPEN_DOCUMENT_VERSION) + 1;
-        const previousVersion = this.openVersions.get(key);
-        // Diagnostics for the old content are stale until the server publishes for the new version. Other open documents
-        // may import this one, so invalidate their cached entries before the change notification as well. The text and
-        // version are updated before the write is queued so a concurrent request snapshot and outbound write order agree.
-        this.invalidateOpenDocumentDiagnostics(hostUri);
+        // A reopened document needs fresh diagnostics rather than a cached result
+        // from its previous didOpen/didClose lifecycle.
         this.diagnostics.delete(uriKey(hostUri));
-        this.invalidatedDiagnostics.delete(uriKey(hostUri));
-        this.openTexts.set(key, content);
-        this.openVersions.set(key, version);
-        try {
-            await this.notifyWithBackpressure('textDocument/didChange', {
-                textDocument: { uri, version },
-                contentChanges: [{ text: content }]
-            });
-            this.assertCurrentConnection(child, connectionGeneration);
-            this.throwIfTerminal();
-            return true;
-        }
-        catch (error) {
-            if (this.openTexts.get(key) === content) {
-                this.openTexts.set(key, sentText);
-                if (previousVersion === undefined)
-                    this.openVersions.delete(key);
-                else
-                    this.openVersions.set(key, previousVersion);
+        await this.notifyWithBackpressure('textDocument/didOpen', {
+            textDocument: {
+                uri,
+                languageId,
+                version: OPEN_DOCUMENT_VERSION,
+                text: content
             }
-            throw error;
-        }
+        });
+        this.assertCurrentConnection(child, connectionGeneration);
+        this.openDocuments.set(key, hostUri);
+        this.openTexts.set(key, content);
+        // Wait a bit for the server to process the document
+        await new Promise(resolve => setTimeout(resolve, 100));
+        this.assertCurrentConnection(child, connectionGeneration);
+        this.throwIfTerminal();
     }
     /**
      * Close a document
@@ -927,38 +777,8 @@ export class LspClient {
             if (this.isCurrentConnection(child, connectionGeneration)) {
                 this.openDocuments.delete(key);
                 this.openTexts.delete(key);
-                this.openVersions.delete(key);
-                if (hostUri !== undefined)
-                    this.invalidatedDiagnostics.delete(uriKey(hostUri));
             }
         }
-    }
-    /**
-     * Bring every retained document up to date with the file on disk. A shared daemon keeps documents opened by other
-     * sessions open in the same language server, and an answer for one file can depend on those buffers.
-     */
-    async refreshOpenDocuments(skipFilePath) {
-        const skipKey = skipFilePath === undefined ? undefined : documentKey(skipFilePath);
-        let changed = false;
-        for (const key of [...this.openDocuments.keys()]) {
-            if (key === skipKey)
-                continue;
-            await this.queueDocumentOperation(key, async () => {
-                const hostUri = this.openDocuments.get(key);
-                if (hostUri === undefined)
-                    return;
-                const filePath = fileURLToPath(hostUri);
-                if (!existsSync(filePath)) {
-                    changed = true;
-                    this.invalidateOpenDocumentDiagnostics(hostUri);
-                    await this.closeTransientDocument(filePath);
-                    return;
-                }
-                if (await this.refreshOpenDocument(filePath, key))
-                    changed = true;
-            });
-        }
-        return changed;
     }
     /**
      * Read every open document from disk again. Positions the server answers with come from its copy of a document, so a
@@ -995,17 +815,6 @@ export class LspClient {
         });
     }
     async queueDocumentOperation(key, operation) {
-        // An operation on this document may call back into it (hover runs openDocument). That call already holds the
-        // queue slot through the outer operation, so waiting for the slot would wait for the caller: run it now. The slot
-        // stops counting as held once its operation releases it, so detached work started inside the operation queues.
-        const heldSlot = this.heldDocumentKeys.getStore()?.get(key);
-        if (heldSlot?.held) {
-            if (this.connectionGeneration !== heldSlot.connectionGeneration) {
-                throw this.terminalError ?? new Error('LSP connection was replaced');
-            }
-            this.throwIfTerminal();
-            return operation();
-        }
         const connectionGeneration = this.connectionGeneration;
         const cancellation = this.documentQueueCancellation.promise;
         const previous = this.documentOperationTails.get(key) ?? Promise.resolve();
@@ -1019,24 +828,14 @@ export class LspClient {
             previous.then(() => true, () => true),
             cancellation.then(() => false)
         ]);
-        const heldSlots = new Map(this.heldDocumentKeys.getStore());
-        const slot = { connectionGeneration, held: true };
-        heldSlots.set(key, slot);
         try {
             if (!predecessorCompleted || this.connectionGeneration !== connectionGeneration) {
                 throw this.terminalError ?? new Error('LSP connection was replaced');
             }
             this.throwIfTerminal();
-            this.activeDocumentOperations.add(key);
-            try {
-                return await this.heldDocumentKeys.run(heldSlots, operation);
-            }
-            finally {
-                this.activeDocumentOperations.delete(key);
-            }
+            return await operation();
         }
         finally {
-            slot.held = false;
             release();
             if (this.documentOperationTails.get(key) === tail) {
                 this.documentOperationTails.delete(key);
@@ -1136,9 +935,8 @@ export class LspClient {
     /**
      * Get document symbols
      */
-    async documentSymbols(filePath, captureOpenText) {
+    async documentSymbols(filePath) {
         const uri = await this.prepareDocument(filePath);
-        captureOpenText?.(this.captureOpenTexts());
         const result = await this.request('textDocument/documentSymbol', {
             textDocument: { uri }
         });
@@ -1148,7 +946,6 @@ export class LspClient {
      * Search workspace symbols
      */
     async workspaceSymbols(query) {
-        await this.refreshOpenDocuments();
         const result = await this.request('workspace/symbol', { query });
         return this.translateIncomingPayload(result);
     }
@@ -1183,98 +980,24 @@ export class LspClient {
             code: d.code,
         }));
     }
-    async revalidateOpenDocumentKey(key, preserveDiagnostics = false) {
-        const hostUri = this.openDocuments.get(key);
-        const content = this.openTexts.get(key);
-        if (hostUri === undefined || content === undefined)
-            return;
-        this.throwIfTerminal();
-        const child = this.process;
-        const connectionGeneration = this.connectionGeneration;
-        const uri = this.toServerUri(hostUri);
-        const version = (this.openVersions.get(key) ?? OPEN_DOCUMENT_VERSION) + 1;
-        const previousVersion = this.openVersions.get(key);
-        const diagnosticKey = uriKey(hostUri);
-        this.invalidatedDiagnostics.delete(diagnosticKey);
-        if (!preserveDiagnostics)
-            this.diagnostics.delete(diagnosticKey);
-        this.openVersions.set(key, version);
-        try {
-            // A no-op didChange asks the server to rebuild this document without emitting a didClose clear. It also picks up
-            // disk changes in dependencies that were never opened as documents, such as headers included by a C++ file.
-            await this.notifyWithBackpressure('textDocument/didChange', {
-                textDocument: { uri, version },
-                contentChanges: [{ text: content }]
-            });
-            this.assertCurrentConnection(child, connectionGeneration);
-            this.throwIfTerminal();
-        }
-        catch (error) {
-            if (this.openVersions.get(key) === version) {
-                if (previousVersion === undefined)
-                    this.openVersions.delete(key);
-                else
-                    this.openVersions.set(key, previousVersion);
-            }
-            throw error;
-        }
-    }
-    async refreshInvalidatedDiagnostics(key) {
-        const hostUri = this.openDocuments.get(key);
-        if (hostUri === undefined || !this.invalidatedDiagnostics.has(uriKey(hostUri)))
-            return;
-        await this.revalidateOpenDocumentKey(key);
-    }
-    async revalidateOpenDocument(filePath, preserveDiagnostics = false) {
-        const key = documentKey(filePath);
-        await this.queueDocumentOperation(key, async () => {
-            // revalidateOpenDocumentKey queues its didChange synchronously, so the server receives it before any request the
-            // caller sends next: requests join the same FIFO stdin queue. While a write waits for drain (a didOpen of another
-            // document, for instance), the didChange cannot leave, so the caller does not wait behind it. A transport failure
-            // rejects that pending request through handleTransportFailure().
-            const revalidation = this.revalidateOpenDocumentKey(key, preserveDiagnostics);
-            if (this.notificationWaiterRejectors.size === 0) {
-                await revalidation;
-            }
-            else {
-                void revalidation.catch(() => undefined);
-            }
-        });
-    }
-    /** Request a fresh publication for an open document whose cached push diagnostics were invalidated. */
-    async ensureFreshDiagnostics(filePath) {
-        const key = documentKey(filePath);
-        const hostUri = this.openDocuments.get(key);
-        if (hostUri === undefined || !this.invalidatedDiagnostics.has(uriKey(hostUri)))
-            return;
-        await this.queueDocumentOperation(key, async () => {
-            await this.refreshInvalidatedDiagnostics(key);
-        });
-    }
     /**
      * Wait for the server to publish diagnostics for a file.
      * Resolves as soon as textDocument/publishDiagnostics fires for the URI,
      * or after `timeoutMs` milliseconds (whichever comes first).
      * This replaces fixed-delay sleeps with a notification-driven approach.
      */
-    async waitForDiagnostics(filePath, timeoutMs = 2000) {
-        this.throwIfTerminal();
-        const documentKeyValue = documentKey(filePath);
-        const openUri = this.openDocuments.get(documentKeyValue);
-        if (openUri !== undefined && this.invalidatedDiagnostics.has(uriKey(openUri))) {
-            if (this.activeDocumentOperations.has(documentKeyValue)) {
-                await this.refreshInvalidatedDiagnostics(documentKeyValue);
-            }
-            else {
-                await this.ensureFreshDiagnostics(filePath);
-            }
-        }
+    waitForDiagnostics(filePath, timeoutMs = 2000) {
         const uri = this.openedUri(filePath);
         const key = uriKey(uri);
-        this.throwIfTerminal();
+        try {
+            this.throwIfTerminal();
+        }
+        catch (error) {
+            return Promise.reject(error);
+        }
         // If diagnostics are already present, resolve immediately.
         if (this.diagnostics.has(key)) {
-            return;
+            return Promise.resolve();
         }
         return new Promise((resolve, reject) => {
             let resolved = false;
@@ -1336,9 +1059,8 @@ export class LspClient {
     /**
      * Rename a symbol
      */
-    async rename(filePath, line, character, newName, captureOpenText) {
+    async rename(filePath, line, character, newName) {
         const uri = await this.prepareDocument(filePath);
-        captureOpenText?.(this.captureOpenTexts());
         const result = await this.request('textDocument/rename', {
             textDocument: { uri },
             position: { line, character },
@@ -1417,20 +1139,16 @@ export class LspClientManager {
     inFlightCount = new Map();
     idleDeadlines = new Map();
     idleTimer = null;
-    /**
-     * @param options.exitOnSignal Off by default. When on, a signal that no other listener is left to handle
-     *   is re-sent to the process so its default action ends it. Only the process owner should enable it.
-     */
-    constructor(options = {}) {
+    constructor() {
         this.startIdleCheck();
-        this.registerCleanupHandlers(options.exitOnSignal === true);
+        this.registerCleanupHandlers();
     }
     /**
      * Register process exit/signal handlers to kill all spawned LSP server processes.
      * Prevents orphaned language server processes (e.g. kotlin-language-server)
      * when the MCP bridge process exits or a claude session ends.
      */
-    registerCleanupHandlers(exitOnSignal) {
+    registerCleanupHandlers() {
         const forceKillAll = () => {
             if (this.idleTimer) {
                 clearInterval(this.idleTimer);
@@ -1465,29 +1183,10 @@ export class LspClientManager {
         // 'exit' handler must be synchronous — forceKill() is sync
         process.on('exit', forceKillAll);
         // For signals, force-kill LSP servers but do NOT call process.exit()
-        // to allow other signal handlers (e.g., Python bridge cleanup) to run.
-        // With exitOnSignal, the listener removes itself and re-sends the signal once no listener is left.
+        // to allow other signal handlers (e.g., Python bridge cleanup) to run
         for (const sig of ['SIGTERM', 'SIGINT', 'SIGHUP']) {
-            const onSignal = () => {
-                forceKillAll();
-                if (!exitOnSignal)
-                    return;
-                process.off(sig, onSignal);
-                if (process.listenerCount(sig) === 0) {
-                    process.kill(process.pid, sig);
-                }
-            };
-            process.on(sig, onSignal);
+            process.on(sig, forceKillAll);
         }
-    }
-    async resolveDiscoveryContext(workspaceRoot) {
-        const teardown = this.disconnecting;
-        if (teardown)
-            await teardown;
-        const generation = this.clientGeneration;
-        const devContainerContext = await resolveDevContainerContext(workspaceRoot);
-        this.assertNotSuperseded(generation);
-        return devContainerContext;
     }
     /**
      * Get or create a client for a file
@@ -1498,7 +1197,7 @@ export class LspClientManager {
         if (!serverConfig) {
             return null;
         }
-        const devContainerContext = await this.resolveDiscoveryContext(workspaceRoot);
+        const devContainerContext = resolveDevContainerContext(workspaceRoot);
         const key = `${workspaceRoot}:${serverConfig.command}:${devContainerContext?.containerId ?? 'host'}`;
         while (true) {
             const client = await this.acquireClient(key, workspaceRoot, serverConfig, devContainerContext);
@@ -1518,7 +1217,7 @@ export class LspClientManager {
         if (!serverConfig) {
             throw new Error(`No language server available for: ${filePath}`);
         }
-        const devContainerContext = await this.resolveDiscoveryContext(workspaceRoot);
+        const devContainerContext = resolveDevContainerContext(workspaceRoot);
         const key = `${workspaceRoot}:${serverConfig.command}:${devContainerContext?.containerId ?? 'host'}`;
         const client = await this.acquireClientLease(key, workspaceRoot, serverConfig, devContainerContext);
         try {
@@ -1611,11 +1310,6 @@ export class LspClientManager {
                 this.inFlightCount.set(key, (this.inFlightCount.get(key) || 0) + 1);
                 return client;
             }
-        }
-    }
-    assertNotSuperseded(generation) {
-        if (generation !== this.clientGeneration || this.disconnecting) {
-            throw new Error('LSP client manager shut down during connection');
         }
     }
     touchClient(key) {

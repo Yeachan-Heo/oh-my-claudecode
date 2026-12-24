@@ -83,9 +83,7 @@ export const ACTIVATED_POINTS = new Set();
 export const NAMED_ONLY_POINTS = new Set(REGISTRY_NAMED_ONLY_POINTS);
 export function parseJevCore(env = process.env) {
     const raw = env.OMC_JEV?.trim();
-    // OMC_JEV_SESSION_STRICT=1 turns on the stricter reading (the same switch as scripts/jev-resolve.mjs jevSessionStrict): see the entries below.
-    const strict = env.OMC_JEV_SESSION_STRICT?.trim() === '1';
-    const masterOff = strict ? raw?.toLowerCase() === 'off' : raw === 'off';
+    const masterOff = raw === 'off';
     const points = new Set();
     const activatedPoints = new Set();
     const offPoints = new Set();
@@ -98,24 +96,18 @@ export function parseJevCore(env = process.env) {
     if (!masterOff)
         for (const name of profileNames ?? [])
             points.add(name);
-    if (raw && !masterOff) {
+    if (raw && raw !== 'off') {
         for (const entry of raw.split(',')) {
             const token = entry.trim();
             if (!token)
                 continue;
             const colon = token.lastIndexOf(':');
             const name = colon === -1 ? token : token.slice(0, colon);
-            const suffix = colon === -1 ? '' : token.slice(colon + 1);
-            const offSuffix = suffix.trim().toLowerCase(); // `point: off` is off, with the spaces trimmed as before
-            const modifier = strict ? offSuffix : suffix.toLowerCase();
-            // Strict: only active, shadow and off are modifiers; an entry with any other suffix is ignored.
-            if (strict && colon !== -1 && !['active', 'shadow', 'off'].includes(modifier))
-                continue;
             if (name === 'intent')
                 continue;
-            const isActive = modifier === 'active';
-            const isOff = offSuffix === 'off';
-            const isShadow = modifier === 'shadow';
+            const isActive = colon !== -1 && token.slice(colon + 1) === 'active';
+            const isOff = colon !== -1 && token.slice(colon + 1).trim().toLowerCase() === 'off';
+            const isShadow = colon !== -1 && token.slice(colon + 1) === 'shadow';
             if (name === 'all') {
                 if (isOff) {
                     // `all:off` withdraws the wildcard instead of enabling it.
@@ -126,9 +118,6 @@ export function parseJevCore(env = process.env) {
                     allPoints = true;
                     if (isActive)
                         activateAll = true;
-                    // Strict: the last `all` entry decides, so a bare `all` or `all:shadow` clears an earlier `all:active`.
-                    else if (strict)
-                        activateAll = false;
                 }
             }
             else if (isOff) {
@@ -140,12 +129,9 @@ export function parseJevCore(env = process.env) {
             else {
                 offPoints.delete(name);
                 points.add(name);
-                // Strict: the last entry of the name wins, so a bare or `point:shadow` entry as the last one clears an earlier activation;
-                // a `point:shadow` entry as the last one pins the point to shadow in both readings.
                 if (isActive)
                     activatedPoints.add(name);
-                else if (strict)
-                    activatedPoints.delete(name);
+                // The last entry of the name wins: only a `point:shadow` entry as the last one pins it to shadow.
                 if (isShadow)
                     shadowPoints.add(name);
                 else

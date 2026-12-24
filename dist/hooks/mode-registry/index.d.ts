@@ -62,14 +62,14 @@ export declare function getActiveModes(cwd: string, sessionId?: string): Executi
  * Check if any OMC mode is currently active
  *
  * @param cwd - Working directory
- * @returns true if any mode is active in the legacy path or in any session
+ * @returns true if any mode is active
  */
 export declare function isAnyModeActive(cwd: string): boolean;
 /**
  * Get the currently active exclusive mode (if any)
  *
  * @param cwd - Working directory
- * @returns The active mode (legacy path or any session) or null
+ * @returns The active mode or null
  */
 export declare function getActiveExclusiveMode(cwd: string): ExecutionMode | null;
 /**

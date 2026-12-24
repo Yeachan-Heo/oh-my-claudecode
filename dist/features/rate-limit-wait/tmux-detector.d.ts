@@ -51,9 +51,8 @@ export declare function analyzePaneContent(content: string): PaneAnalysisResult;
  * @param lines    - Number of lines to capture from each pane
  * @param stateDir - When provided, use cursor-tracked capture (getNewPaneTail) so
  *                   repeated daemon polls only surface lines written since the last
- *                   scan. Panes whose scrollback did not grow are skipped (viewport-only
- *                   changes are not checked by default), preventing stale rate-limit
- *                   messages from re-alerting after blockers are resolved.
+ *                   scan. Panes with no new output are skipped, preventing stale
+ *                   rate-limit messages from re-alerting after blockers are resolved.
  *                   When omitted, falls back to a plain capturePaneContent call.
  */
 export declare function scanForBlockedPanes(lines?: number, stateDir?: string): BlockedPane[];

@@ -1,12 +1,9 @@
 import { spawnSync } from 'child_process';
-import { realpathSync } from 'fs';
 import { isAbsolute, normalize, sep, win32 as win32Path } from 'path';
 import { validateTeamName } from './team-name.js';
 import { normalizeToCcAlias } from '../features/delegation-enforcer.js';
 import { isBedrock, isVertexAI, isProviderSpecificModelId } from '../config/models.js';
 import { isExternalLLMDisabled } from '../lib/security-config.js';
-import { isWorkerBinaryAttestation } from './binary-attestation.js';
-import { isDefaultClaudeConfigDirPath } from '../installer/mcp-registry.js';
 const resolvedPathCache = new Map();
 const DEFAULT_PATHEXT = '.COM;.EXE;.BAT;.CMD';
 function windowsPathExtensions() {
@@ -18,29 +15,8 @@ function windowsPathExtensions() {
 const UNTRUSTED_PATH_PATTERNS = [
     /^\/tmp(\/|$)/,
     /^\/var\/tmp(\/|$)/,
-    /^\/private\/tmp(\/|$)/,
-    /^\/private\/var\/tmp(\/|$)/,
     /^\/dev\/shm(\/|$)/,
 ];
-/** True when the binary, or the file it links to, sits in an untrusted directory. */
-function isUntrustedBinaryLocation(binaryPath) {
-    let realPath = binaryPath;
-    try {
-        realPath = realpathSync(binaryPath);
-    }
-    catch {
-        // Not on disk (fixture or Windows path): judge the given path alone.
-    }
-    return [binaryPath, realPath].some(candidate => UNTRUSTED_PATH_PATTERNS.some(pattern => pattern.test(candidate)));
-}
-/**
- * Opt-in (OMC_WORKER_DESCRIPTOR_TRUST_CHECK=1): refuse a persisted launch descriptor, and a resolved worker
- * binary passed to buildWorkerArgv, whose binary sits in an untrusted location. Off by default, so such a
- * descriptor resumes with the binary it names.
- */
-function isWorkerDescriptorTrustCheckEnabled(env = process.env) {
-    return env.OMC_WORKER_DESCRIPTOR_TRUST_CHECK === '1';
-}
 function getTrustedPrefixes() {
     const trusted = [
         '/usr/local/bin',
@@ -77,8 +53,8 @@ function isTrustedPrefix(resolvedPath) {
         return normalized.startsWith(withSep);
     });
 }
-function assertBinaryName(binary, namePattern) {
-    if (!namePattern.test(binary)) {
+function assertBinaryName(binary) {
+    if (!/^[A-Za-z0-9._-]+$/.test(binary)) {
         throw new Error(`Invalid CLI binary name: ${binary}`);
     }
 }
@@ -86,10 +62,9 @@ function assertBinaryName(binary, namePattern) {
 export function shouldLoadShellRc() {
     return false;
 }
-const DEFAULT_BINARY_NAME = /^[A-Za-z0-9._-]+$/;
 /** Resolve a CLI binary on PATH, reject untrusted locations, and cache the result. */
-export function resolveCliBinaryPath(binary, options = {}) {
-    assertBinaryName(binary, options.namePattern ?? DEFAULT_BINARY_NAME);
+export function resolveCliBinaryPath(binary) {
+    assertBinaryName(binary);
     const cached = resolvedPathCache.get(binary);
     if (cached)
         return cached;
@@ -118,10 +93,10 @@ export function resolveCliBinaryPath(binary, options = {}) {
     if (!(windows ? win32Path.isAbsolute(resolvedPath) : isAbsolute(resolvedPath))) {
         throw new Error(`Resolved CLI binary '${binary}' to relative path`);
     }
-    if (isUntrustedBinaryLocation(resolvedPath)) {
+    if (UNTRUSTED_PATH_PATTERNS.some(pattern => pattern.test(resolvedPath))) {
         throw new Error(`Resolved CLI binary '${binary}' to untrusted location: ${resolvedPath}`);
     }
-    if ((options.warnNonStandard ?? true) && !isTrustedPrefix(resolvedPath)) {
+    if (!isTrustedPrefix(resolvedPath)) {
         console.warn(`[omc:cli-security] CLI binary '${binary}' resolved to non-standard path: ${resolvedPath}`);
     }
     resolvedPathCache.set(binary, resolvedPath);
@@ -337,7 +312,6 @@ function resolveBinaryPath(binary) {
     validateBinaryRef(binary);
     if (isAbsolute(binary))
         return binary;
-    let resolvedPath;
     try {
         const resolver = process.platform === 'win32' ? 'where' : 'which';
         // On Windows, use $PATH: prefix to exclude cwd from search (security: #4728)
@@ -349,22 +323,13 @@ function resolveBinaryPath(binary) {
             ?.split(/\r?\n/)
             .map((line) => line.trim())
             .filter(Boolean) ?? [];
-        // Same selection as resolveCliBinaryPath: on win32 `where` lists the extensionless npm shim first.
-        const firstPath = process.platform === 'win32'
-            ? lines.find(line => windowsPathExtensions().has(win32Path.extname(line).toLowerCase())) ?? lines[0]
-            : lines[0];
+        const firstPath = lines[0];
         const isResolvedAbsolute = !!firstPath && (isAbsolute(firstPath) || win32Path.isAbsolute(firstPath));
-        resolvedPath = isResolvedAbsolute ? firstPath : undefined;
+        return isResolvedAbsolute ? firstPath : binary;
     }
     catch {
         return binary;
     }
-    if (!resolvedPath)
-        return binary;
-    if (isUntrustedBinaryLocation(resolvedPath)) {
-        throw new Error(`Resolved CLI binary '${binary}' to untrusted location: ${resolvedPath}`);
-    }
-    return resolvedPath;
 }
 export function isCliAvailable(agentType) {
     const contract = getContract(agentType);
@@ -408,9 +373,6 @@ export function buildWorkerArgv(agentType, config) {
     const binary = config.resolvedBinaryPath
         ? (() => {
             validateBinaryRef(config.resolvedBinaryPath);
-            if (isWorkerDescriptorTrustCheckEnabled() && isUntrustedBinaryLocation(config.resolvedBinaryPath)) {
-                throw new Error(`Resolved CLI binary '${contract.binary}' to untrusted location: ${config.resolvedBinaryPath}`);
-            }
             return config.resolvedBinaryPath;
         })()
         : resolveBinaryPath(contract.binary);
@@ -425,12 +387,8 @@ export function validateWorkerLaunchDescriptor(value) {
         || (descriptor.model !== null && (typeof descriptor.model !== 'string' || descriptor.model.length === 0))
         || typeof descriptor.binary !== 'string' || descriptor.binary.length === 0 || descriptor.binary.includes('\0')
         || !(isAbsolute(descriptor.binary) || win32Path.isAbsolute(descriptor.binary))
-        || !Array.isArray(descriptor.args) || descriptor.args.some(arg => typeof arg !== 'string' || arg.includes('\0'))
-        || (descriptor.binary_attestation !== undefined && !isWorkerBinaryAttestation(descriptor.binary_attestation))) {
+        || !Array.isArray(descriptor.args) || descriptor.args.some(arg => typeof arg !== 'string' || arg.includes('\0'))) {
         throw new Error('Invalid worker launch descriptor');
-    }
-    if (isWorkerDescriptorTrustCheckEnabled() && isUntrustedBinaryLocation(descriptor.binary)) {
-        throw new Error(`Worker launch descriptor binary '${descriptor.binary}' is in an untrusted location`);
     }
     getContract(descriptor.provider);
     const args = descriptor.provider === 'cursor'
@@ -446,7 +404,6 @@ export function validateWorkerLaunchDescriptor(value) {
         model: descriptor.model,
         binary: descriptor.binary,
         args,
-        ...(descriptor.binary_attestation ? { binary_attestation: descriptor.binary_attestation } : {}),
     };
 }
 export function buildValidatedWorkerLaunchDescriptor(agentType, config, appendedArgs = []) {
@@ -490,24 +447,11 @@ const WORKER_MODEL_ENV_ALLOWLIST = [
     'OMC_ANTIGRAVITY_DEFAULT_MODEL',
     'HERDR_BIN_PATH',
 ];
-// The account session of the lead (the seven keys that provider-accounts-launch adds to its settings file, ANTHROPIC_BASE_URL is
-// in the shared list): a Claude worker of the account pool joins the same gateway session. The client token is a gateway token, not an account key.
 const CLAUDE_WORKER_ENV_ALLOWLIST = [
     'CLAUDE_CONFIG_DIR',
     'CLAUDE_SECURESTORAGE_CONFIG_DIR',
     'CLAUDE_CODE_EFFORT_LEVEL',
-    'ANTHROPIC_CUSTOM_HEADERS',
-    'OMC_ACCOUNT_POOL',
-    'OMC_ALLOW_LOOPBACK_PROXY_PORT',
-    'OMC_ACCOUNTS_STATE_DIR',
-    'OMC_ACCOUNTS_PROFILE',
-    'OMC_ACCOUNTS_GUARD',
 ];
-// The env a worker is started with, its PR flow taken from the team's stored decision (pr_flow_base_branch), not from the caller's
-// process environment: a team started with the flow stays on for every worker, and one started without it stays off.
-export function withPrFlowEnv(env, prFlowBaseBranch) {
-    return { ...env, OMC_TEAM_PR_FLOW: prFlowBaseBranch === undefined ? undefined : '1' };
-}
 export function getWorkerEnv(teamName, workerName, agentType, env = process.env, role) {
     validateTeamName(teamName);
     const workerEnv = {
@@ -517,10 +461,6 @@ export function getWorkerEnv(teamName, workerName, agentType, env = process.env,
     };
     if (role) {
         workerEnv.OMC_TEAM_ROLE = role;
-    }
-    // The PR flow is a team-wide policy: the worker's git guard reads it (scripts/lib/pr-flow-guard.mjs).
-    if (env.OMC_TEAM_PR_FLOW === '1') {
-        workerEnv.OMC_TEAM_PR_FLOW = '1';
     }
     for (const key of WORKER_MODEL_ENV_ALLOWLIST) {
         const value = env[key];
@@ -534,13 +474,6 @@ export function getWorkerEnv(teamName, workerName, agentType, env = process.env,
             if (typeof value === 'string' && value.length > 0) {
                 workerEnv[key] = value;
             }
-        }
-        // A lead started by the provider launcher has its config directory in OMC_CLAUDE_CONFIG_DIR: CLAUDE_CONFIG_DIR is scrubbed from its
-        // subprocesses. The worker takes it from there, as src/utils/config-dir.ts does, but only when it is not the default ~/.claude: with the
-        // variable set to the default, the worker would read <dir>/.claude.json instead of ~/.claude.json (see mcp-registry.ts).
-        const leadConfigDir = env.OMC_CLAUDE_CONFIG_DIR;
-        if (workerEnv.CLAUDE_CONFIG_DIR === undefined && typeof leadConfigDir === 'string' && leadConfigDir.length > 0 && !isDefaultClaudeConfigDirPath(leadConfigDir)) {
-            workerEnv.CLAUDE_CONFIG_DIR = leadConfigDir;
         }
     }
     return workerEnv;
@@ -578,7 +511,7 @@ export function resolveClaudeWorkerModel(env = process.env) {
         return undefined;
     }
     // Only needed for non-standard providers
-    if (!isBedrock(env) && !isVertexAI(env)) {
+    if (!isBedrock() && !isVertexAI()) {
         return undefined;
     }
     // Direct model env vars — highest priority

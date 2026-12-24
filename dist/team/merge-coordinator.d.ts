@@ -49,7 +49,7 @@ interface PinnedMergeTarget {
 /**
  * Merge a worker's branch back to the base branch.
  * Uses --no-ff to preserve merge history.
- * On failure, aborts the merge this call started to prevent leaving repo dirty.
+ * On failure, always aborts to prevent leaving repo dirty.
  * A pinned merge returns undefined when it can no longer use the checked snapshot.
  */
 export declare function mergeWorkerBranch(workerBranch: string, baseBranch: string, repoRoot: string): MergeResult;

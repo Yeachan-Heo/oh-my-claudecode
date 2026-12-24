@@ -523,15 +523,12 @@ export function startDaemon(config) {
             ...childEnv(createMinimalDaemonEnv()),
             OMC_DAEMON_CONFIG_FILE: configPath,
         };
-        const child = spawn(process.execPath, ['-e', daemonScript], {
+        const child = spawn('node', ['-e', daemonScript], {
             detached: true,
             stdio: 'ignore',
             cwd: process.cwd(),
             env: daemonEnv,
         });
-        // A failed spawn is reported through the missing pid below; without a listener
-        // the 'error' event would be thrown into the caller.
-        child.on('error', () => { });
         child.unref();
         const pid = child.pid;
         if (pid) {
@@ -548,10 +545,6 @@ export function startDaemon(config) {
                 state,
             };
         }
-        try {
-            unlinkSync(configPath);
-        }
-        catch { /* ignore cleanup errors */ }
         return { success: false, message: 'Failed to start daemon process' };
     }
     catch (error) {

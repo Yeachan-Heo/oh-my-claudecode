@@ -10,8 +10,7 @@
  * Config edits mid-team-life do NOT change routing; user must create a new
  * team to pick up new routing. Enforced by runtime-v2 / scaling consumers.
  */
-import { isAbsolute } from 'path';
-import { CANONICAL_TEAM_ROLES, CLI_HOME_VARIABLE_BY_PROVIDER, TEAM_CLI_ACCOUNT_ID } from '../shared/types.js';
+import { CANONICAL_TEAM_ROLES } from '../shared/types.js';
 import { normalizeDelegationRole } from '../features/delegation-routing/types.js';
 import { BUILTIN_EXTERNAL_MODEL_DEFAULTS, getDefaultTierModels, } from '../config/models.js';
 /** Map canonical team role → KnownAgentName key (matches PluginConfig.agents.*). */
@@ -130,15 +129,6 @@ function resolveExternalModel(provider, raw, cfg) {
     return model(defaults?.geminiModel) ?? BUILTIN_EXTERNAL_MODEL_DEFAULTS.geminiModel;
 }
 /**
- * Model input for a Claude worker built from a role spec. An explicit non-tier id
- * of an external provider is dropped so Claude never receives it. The orchestrator
- * is pinned to claude, so its spec can name an external provider while the worker is Claude.
- */
-function claudeModelInput(spec) {
-    const externalSpec = (spec?.provider ?? 'claude') !== 'claude';
-    return externalSpec && spec?.model && !isTier(spec.model) ? undefined : spec?.model;
-}
-/**
  * Pure resolver: (canonical role, PluginConfig) → concrete RoleAssignment.
  *
  * Resolution order:
@@ -160,37 +150,11 @@ export function resolveRoleAssignment(role, cfg) {
         ? 'claude'
         : (spec?.provider ?? 'claude');
     const model = provider === 'claude'
-        ? resolveClaudeModel(canonical, claudeModelInput(spec), cfg)
+        ? resolveClaudeModel(canonical, spec?.model, cfg)
         : resolveExternalModel(provider, spec?.model, cfg);
     const agent = spec?.agent ?? ROLE_TO_AGENT[canonical];
     const reasoningEffort = spec?.reasoningEffort;
-    const cliHome = spec?.account === undefined ? undefined : cliHomeOf(canonical, provider, spec.account, cfg);
-    return { provider, model, agent, reasoningEffort, ...(cliHome ? { cliHome } : {}) };
-}
-/**
- * Env of the worker of a role that names a CLI account: its CLI home variable only. The launch allow-lists do not carry it,
- * so a role without an account never inherits one.
- */
-export function cliHomeEnv(home) {
-    return home ? { [home.variable]: home.dir } : {};
-}
-// The CLI home of the account that a role names. loadConfig validates the same rules; this guards a config built in code.
-function cliHomeOf(role, provider, account, cfg) {
-    const variable = CLI_HOME_VARIABLE_BY_PROVIDER[provider];
-    if (variable === undefined) {
-        throw new Error(`[OMC] team.roleRouting.${role}.account: provider "${provider}" has no CLI home variable`);
-    }
-    if (!TEAM_CLI_ACCOUNT_ID.test(account)) {
-        throw new Error(`[OMC] team.roleRouting.${role}.account: must be an id of 1 to 64 letters, digits, _ or -`);
-    }
-    const entry = cfg.team?.accounts?.find((item) => item.id === account);
-    if (!entry) {
-        throw new Error(`[OMC] team.roleRouting.${role}.account: unknown account "${account}". Define it in team.accounts`);
-    }
-    if (!isAbsolute(entry.key.dir)) {
-        throw new Error(`[OMC] team.roleRouting.${role}.account: account "${account}" key.dir must be an absolute path`);
-    }
-    return { account, variable, dir: entry.key.dir };
+    return { provider, model, agent, reasoningEffort };
 }
 function isCanonicalRole(value) {
     return CANONICAL_TEAM_ROLES.includes(value);
@@ -211,11 +175,14 @@ export function buildResolvedRoutingSnapshot(cfg) {
         // Fallback is always a Claude worker. Its model is the Claude-tier
         // resolution of the role's spec (so tier stickiness survives fallback),
         // NOT primary.model (which may be a codex/gemini model ID).
-        // When the spec names an external provider and spec.model is an explicit
-        // non-tier id (e.g., 'gpt-5.3-codex'), drop it for fallback so claude doesn't
+        // When primary is external and spec.model is an explicit non-tier id
+        // (e.g., 'gpt-5.3-codex'), drop it for fallback so claude doesn't
         // receive an external model id; tier names always survive.
         const spec = getRoleRoutingSpec(roleRouting, role);
-        const fallbackModelInput = claudeModelInput(spec);
+        const isExternalPrimary = primary.provider !== 'claude';
+        const fallbackModelInput = isExternalPrimary && spec?.model && !isTier(spec.model)
+            ? undefined
+            : spec?.model;
         const fallback = {
             provider: 'claude',
             model: resolveClaudeModel(role, fallbackModelInput, cfg),

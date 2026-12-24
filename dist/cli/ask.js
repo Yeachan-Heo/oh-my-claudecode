@@ -40,7 +40,7 @@ function askUsageError(reason) {
 function warnDeprecatedAlias(alias, canonical) {
     process.stderr.write(`[ask] DEPRECATED: ${alias} is deprecated; use ${canonical} instead.\n`);
 }
-export function getPackageRoot() {
+function getPackageRoot() {
     if (typeof __dirname !== 'undefined' && __dirname) {
         const currentDirName = basename(__dirname);
         const parentDirName = basename(dirname(__dirname));

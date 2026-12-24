@@ -13,10 +13,6 @@
  *   └── ...
  */
 import { type WikiPage, type WikiPageFrontmatter, type WikiLogEntry } from './types.js';
-/** Graph schema. */
-export declare const SCHEMA_FILE = "SCHEMA.md";
-/** True for a file name that holds a wiki page: a `.md` file that is not reserved. */
-export declare function isPageFilename(filename: string): boolean;
 /** Get the wiki directory path. */
 export declare function getWikiDir(root: string): string;
 /** Ensure wiki directory exists and is git-ignored. */
@@ -57,17 +53,9 @@ export declare function readAllPages(root: string): WikiPage[];
 export declare function readIndex(root: string): string | null;
 /** Read log.md content. Returns null if not found. */
 export declare function readLog(root: string): string | null;
-/** Who writes a page, recorded in the history row of the version that write replaces. */
-export interface WikiWriteMeta {
-    op: string;
-    requestId?: string;
-}
-/**
- * Write a wiki page to disk. MUST be called inside withWikiLock.
- * With OMC_WIKI_HISTORY=1 the replaced version is kept and the page gets its next revision.
- */
-export declare function writePageUnsafe(root: string, page: WikiPage, meta?: WikiWriteMeta): void;
-/** Delete a wiki page and its history. MUST be called inside withWikiLock. */
+/** Write a wiki page to disk. MUST be called inside withWikiLock. */
+export declare function writePageUnsafe(root: string, page: WikiPage): void;
+/** Delete a wiki page. MUST be called inside withWikiLock. */
 export declare function deletePageUnsafe(root: string, filename: string): boolean;
 /**
  * Regenerate index.md from all pages. MUST be called inside withWikiLock.
@@ -78,10 +66,6 @@ export declare function deletePageUnsafe(root: string, filename: string): boolea
  * - [Title](filename) — first line of content
  */
 export declare function updateIndexUnsafe(root: string): void;
-/** True for a page that is served by default: not superseded and not withdrawn. */
-export declare function isActivePage(page: WikiPage): boolean;
-/** The index.md text for these pages, grouped by category. */
-export declare function renderIndex(pages: WikiPage[], generatedAt: string): string;
 /** Append a log entry to log.md. MUST be called inside withWikiLock. */
 export declare function appendLogUnsafe(root: string, entry: WikiLogEntry): void;
 /**
@@ -93,7 +77,7 @@ export declare function appendLogUnsafe(root: string, entry: WikiLogEntry): void
  */
 export declare function writeEnvironmentUnsafe(root: string, page: WikiPage): void;
 /** Write a page with automatic locking and index/log update. */
-export declare function writePage(root: string, page: WikiPage, meta?: WikiWriteMeta): void;
+export declare function writePage(root: string, page: WikiPage): void;
 /** Delete a page with automatic locking and index update. */
 export declare function deletePage(root: string, filename: string): boolean;
 /** Append a log entry with automatic locking. */
@@ -115,12 +99,6 @@ type PageLookup = (filename: string) => WikiPage | null | undefined;
  * hash ("page-569e44af.md"). Such a page keeps its name as long as it has this title.
  */
 export declare function resolvePageFilename(root: string, title: string): string;
-/**
- * Get the filename of a page named either by its title or by its filename ("billing.md"). A name ending in .md is a
- * filename when that page exists; otherwise it is a title. A historical read also takes the filename of a page that is
- * archived by a merge but has stored versions.
- */
-export declare function resolvePageReference(root: string, name: string, historical?: boolean): string;
 /** Get the names in the [[wiki-link]] references of a text. */
 export declare function extractWikiLinkNames(content: string): string[];
 /**

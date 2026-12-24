@@ -1,6 +1,5 @@
 import * as net from 'net';
 import { randomUUID } from 'crypto';
-import { StringDecoder } from 'string_decoder';
 /**
  * Custom error types for socket communication
  */
@@ -66,7 +65,6 @@ export async function sendSocketRequest(socketPath, method, params, timeout = 60
         };
         const requestLine = JSON.stringify(request) + '\n';
         let responseBuffer = '';
-        const decoder = new StringDecoder('utf8');
         let timedOut = false;
         let settled = false;
         const MAX_RESPONSE_SIZE = 2 * 1024 * 1024; // 2MB
@@ -88,7 +86,6 @@ export async function sendSocketRequest(socketPath, method, params, timeout = 60
         if (socketPath.startsWith('tcp:')) {
             const port = parseInt(socketPath.slice(4), 10);
             if (isNaN(port) || port <= 0 || port > 65535) {
-                clearTimeout(timer);
                 reject(new Error(`Invalid TCP port in socketPath: "${socketPath}"`));
                 return;
             }
@@ -103,7 +100,7 @@ export async function sendSocketRequest(socketPath, method, params, timeout = 60
         });
         // Receive data
         socket.on('data', (chunk) => {
-            responseBuffer += decoder.write(chunk);
+            responseBuffer += chunk.toString();
             // Prevent memory exhaustion from huge responses
             if (responseBuffer.length > MAX_RESPONSE_SIZE) {
                 if (!settled) {

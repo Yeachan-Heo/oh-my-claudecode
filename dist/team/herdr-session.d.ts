@@ -27,8 +27,6 @@ export declare const HERDR_TEAM_WORKSPACE_LABEL_PREFIX = "omc-team-";
 export interface HerdrExecOptions {
     timeoutMs?: number;
     env?: NodeJS.ProcessEnv;
-    /** Explicit binary; defaults to resolveHerdrBinary(env). */
-    bin?: string;
     /** Injectable for tests. */
     execFn?: typeof execFileAsync;
 }

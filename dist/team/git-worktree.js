@@ -11,34 +11,18 @@
  * dirty team worktrees are preserved, and cleanup never force-removes dirty
  * worker changes.
  */
-import { existsSync, realpathSync, readFileSync, readdirSync, rmSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
-import { basename, dirname, join, resolve } from 'node:path';
+import { existsSync, realpathSync, readFileSync, readdirSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
+import { join, resolve } from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { atomicWriteJson, ensureDirWithMode, validateResolvedPath } from './fs-utils.js';
 import { validateWorktreeRemovalTarget } from '../lib/worktree-cleanup-safety.js';
 import { sanitizeName } from './tmux-session.js';
 import { withFileLockSync } from '../lib/file-lock.js';
-import { teamOmcRoot } from './state-paths.js';
+import { getOmcRoot } from '../lib/worktree-paths.js';
 import { preserveDirtyWorktree, preserveMaxBytesFromEnv, preserveModeFromEnv, } from '../../scripts/lib/preserve-worktree.mjs';
 /** Get canonical native team worktree path for a worker. */
 export function getWorktreePath(repoRoot, teamName, workerName) {
-    return join(teamOmcRoot(repoRoot), 'team', sanitizeName(teamName), 'worktrees', sanitizeName(workerName));
-}
-/**
- * Resolve the current branch of the repo at cwd (`git branch --show-current`).
- * Throws when cwd is not a git repo or HEAD is detached.
- */
-export function resolveLeaderBranch(cwd) {
-    const out = execFileSync('git', ['branch', '--show-current'], {
-        cwd,
-        encoding: 'utf-8',
-        stdio: 'pipe',
-        windowsHide: true,
-    }).trim();
-    if (!out) {
-        throw new Error('a non-detached leader branch is required (git branch --show-current returned empty)');
-    }
-    return out;
+    return join(getOmcRoot(repoRoot), 'team', sanitizeName(teamName), 'worktrees', sanitizeName(workerName));
 }
 /** Get branch name for a worker. */
 export function getBranchName(teamName, workerName) {
@@ -47,35 +31,13 @@ export function getBranchName(teamName, workerName) {
 function git(repoRoot, args, cwd = repoRoot) {
     return execFileSync('git', args, { cwd, encoding: 'utf-8', stdio: 'pipe', windowsHide: true }).trim();
 }
-/** OMC_TEAM_STACK_BASE=1 enables stacked task bases (base_task_id). Default off. */
-export function isStackBaseEnabled(env = process.env) {
-    return env.OMC_TEAM_STACK_BASE === '1';
-}
-function localBranchExists(repoRoot, branch) {
+function isInsideGitRepo(repoRoot) {
     try {
-        git(repoRoot, ['show-ref', '--verify', '--quiet', `refs/heads/${branch}`]);
+        git(repoRoot, ['rev-parse', '--show-toplevel']);
         return true;
     }
     catch {
         return false;
-    }
-}
-function originBranchExists(repoRoot, branch) {
-    try {
-        git(repoRoot, ['show-ref', '--verify', '--quiet', `refs/remotes/origin/${branch}`]);
-        return true;
-    }
-    catch {
-        return false;
-    }
-}
-/** Top level of the git repository that contains cwd, or undefined outside a repository. */
-function gitTopLevel(cwd) {
-    try {
-        return git(cwd, ['rev-parse', '--show-toplevel']);
-    }
-    catch {
-        return undefined;
     }
 }
 function assertCleanLeaderWorktree(repoRoot) {
@@ -130,32 +92,6 @@ function isRegisteredWorktreePath(repoRoot, wtPath) {
     catch {
         return false;
     }
-}
-/**
- * The repository that owns the worktree at wtPath when its `.git` file names a registration other than gitRoot's.
- * Returns the owning common dir, or undefined when the path is not registered elsewhere or the registration its pointer names is gone. Fails closed: an unreadable
- * pointer or an undeterminable gitRoot counts as foreign, so the caller preserves the directory.
- */
-function foreignWorktreeRegistration(gitRoot, wtPath) {
-    const dotGit = join(wtPath, '.git');
-    if (!existsSync(dotGit) || !statSync(dotGit).isFile())
-        return undefined;
-    const pointer = /^gitdir:\s*(.+?)\s*$/m.exec(readFileSync(dotGit, 'utf-8'));
-    if (!pointer)
-        return dotGit;
-    const gitdir = resolve(wtPath, pointer[1]);
-    // A pointer to a registration that no longer exists belongs to no repository: the directory is a plain copy, not another repository's worktree.
-    if (!existsSync(gitdir))
-        return undefined;
-    const owner = basename(dirname(gitdir)) === 'worktrees' ? dirname(dirname(gitdir)) : gitdir;
-    let ours;
-    try {
-        ours = resolve(gitRoot, git(gitRoot, ['rev-parse', '--git-common-dir']));
-    }
-    catch {
-        return owner;
-    }
-    return canonicalPathForComparison(owner) === canonicalPathForComparison(ours) ? undefined : owner;
 }
 function isDetached(wtPath) {
     try {
@@ -228,13 +164,13 @@ function isWorktreeDirtyExcept(wtPath, ignoredRootPaths = []) {
 }
 /** Get worktree metadata path. */
 function getMetadataPath(repoRoot, teamName) {
-    return join(teamOmcRoot(repoRoot), 'state', 'team', sanitizeName(teamName), 'worktrees.json');
+    return join(getOmcRoot(repoRoot), 'state', 'team', sanitizeName(teamName), 'worktrees.json');
 }
 function getLegacyMetadataPath(repoRoot, teamName) {
-    return join(teamOmcRoot(repoRoot), 'state', 'team-bridge', sanitizeName(teamName), 'worktrees.json');
+    return join(getOmcRoot(repoRoot), 'state', 'team-bridge', sanitizeName(teamName), 'worktrees.json');
 }
 function getWorkerStateDir(repoRoot, teamName, workerName) {
-    return join(teamOmcRoot(repoRoot), 'state', 'team', sanitizeName(teamName), 'workers', sanitizeName(workerName));
+    return join(getOmcRoot(repoRoot), 'state', 'team', sanitizeName(teamName), 'workers', sanitizeName(workerName));
 }
 function getRootAgentsBackupPath(repoRoot, teamName, workerName) {
     return join(getWorkerStateDir(repoRoot, teamName, workerName), 'worktree-root-agents.json');
@@ -262,10 +198,10 @@ function readRootAgentsBackup(repoRoot, teamName, workerName) {
  */
 export function installWorktreeRootAgents(teamName, workerName, repoRoot, worktreePath, overlayContent) {
     // The worker worktree, its root AGENTS.md, and the backup all live under
-    // teamOmcRoot(repoRoot) — which in a .omc-workspace layout sits ABOVE repoRoot.
+    // getOmcRoot(repoRoot) — which in a .omc-workspace layout sits ABOVE repoRoot.
     // Validate against the shared OMC root (and the worktree itself for AGENTS.md),
     // not the sub-repo, or multi-repo writes throw false path-traversal errors.
-    const omcRoot = teamOmcRoot(repoRoot);
+    const omcRoot = getOmcRoot(repoRoot);
     validateResolvedPath(worktreePath, omcRoot);
     const agentsPath = join(worktreePath, 'AGENTS.md');
     validateResolvedPath(agentsPath, worktreePath);
@@ -297,7 +233,7 @@ export function installWorktreeRootAgents(teamName, workerName, repoRoot, worktr
  * preserve the worktree instead of overwriting user changes.
  */
 export function restoreWorktreeRootAgents(teamName, workerName, repoRoot, worktreePath) {
-    const omcRoot = teamOmcRoot(repoRoot);
+    const omcRoot = getOmcRoot(repoRoot);
     const backupPath = getRootAgentsBackupPath(repoRoot, teamName, workerName);
     validateResolvedPath(backupPath, omcRoot);
     const backup = readRootAgentsBackup(repoRoot, teamName, workerName);
@@ -333,8 +269,7 @@ export function restoreWorktreeRootAgents(teamName, workerName, repoRoot, worktr
 }
 /** Read worktree metadata, including legacy metadata for cleanup compatibility. */
 function readMetadataResult(repoRoot, teamName) {
-    // Legacy first, so the canonical file's entry wins for a worker present in both.
-    const paths = [getLegacyMetadataPath(repoRoot, teamName), getMetadataPath(repoRoot, teamName)];
+    const paths = [getMetadataPath(repoRoot, teamName), getLegacyMetadataPath(repoRoot, teamName)];
     const byWorker = new Map();
     const issues = [];
     for (const metaPath of paths) {
@@ -357,128 +292,8 @@ function readMetadataResult(repoRoot, teamName) {
 function readMetadata(repoRoot, teamName) {
     return readMetadataResult(repoRoot, teamName).entries;
 }
-/** The current HEAD commit of a worker worktree, used to record a per-task baseline when the task is claimed. */
-export function workerWorktreeHead(wtPath) {
-    try {
-        if (!existsSync(wtPath))
-            return undefined;
-        return git(wtPath, ['rev-parse', '--verify', 'HEAD'], wtPath) || undefined;
-    }
-    catch {
-        return undefined;
-    }
-}
-/** The .omc/state hook bookkeeping of a worker worktree, which its status and its auto-commits leave out. */
-const OMC_STATE_PATH = '.omc/state';
-const OMC_STATE_EXCLUDE = `:(exclude)${OMC_STATE_PATH}`;
-/** Git's stderr for a failed git command, or the error message when git wrote none. */
-function gitFailureText(error) {
-    const stderr = error.stderr;
-    const text = stderr ? String(stderr).trim() : '';
-    return text || (error instanceof Error ? error.message : String(error));
-}
-/**
- * Whether a worker worktree has a status entry that `isOverlay` does not name. `isOverlay` gets the entry path and its two-letter
- * status code (`??` for untracked). A git failure counts as a change, so an unreadable worktree never passes as clean, and git's
- * message is returned as the cause.
- */
-export function workerWorktreeChangesOutside(wtPath, isOverlay) {
-    try {
-        const entries = execFileSync('git', ['status', '--porcelain', '--', '.', OMC_STATE_EXCLUDE], { cwd: wtPath, encoding: 'utf-8', stdio: 'pipe', windowsHide: true })
-            .split('\n')
-            .filter(line => line.trim().length > 0);
-        return { changed: entries.some(line => !isOverlay(statusEntryPath(line), line.slice(0, 2))) };
-    }
-    catch (error) {
-        return { changed: true, error: gitFailureText(error) };
-    }
-}
-/**
- * The untracked files under the pathspecs: the files `add -A` would stage there. The caller reads them before the first commit attempt,
- * so a retry after a failed unstage still knows them, although the staged files no longer list as untracked. With git's failure
- * message when the listing fails.
- */
-export function untrackedFilesUnder(wtPath, pathspecs) {
-    try {
-        const listed = execFileSync('git', ['ls-files', '--others', '--exclude-standard', '-z', '--', ...pathspecs], { cwd: wtPath, stdio: 'pipe', windowsHide: true, encoding: 'utf-8' });
-        return { files: listed.split('\0').filter(path => path.length > 0) };
-    }
-    catch (error) {
-        return { error: gitFailureText(error) };
-    }
-}
-/**
- * Commits the pending work of a worker worktree. `git add -A` stages what the repo does not ignore; then the work to leave out is
- * unstaged: the `leaveOut` paths whole, and the `untracked` files the caller listed before the first attempt, so tracked changes there still count
- * as work. The .omc/state bookkeeping is always left out. Exclude pathspecs are not given to `add`: git refuses one that names an
- * ignored path, and that refusal fails the whole add. Returns git's failure message when a step fails, undefined when the work is
- * committed or nothing was pending.
- */
-export function autoCommitWorkerWorktree(wtPath, leaveOut, untracked, message) {
-    const options = { cwd: wtPath, stdio: 'pipe', windowsHide: true };
-    try {
-        execFileSync('git', ['add', '-A', '--', '.'], options);
-        const unstage = [OMC_STATE_PATH, ...leaveOut, ...untracked];
-        execFileSync('git', ['--literal-pathspecs', 'reset', '-q', '--', ...unstage], options);
-    }
-    catch (error) {
-        return gitFailureText(error);
-    }
-    try {
-        execFileSync('git', ['diff', '--cached', '--quiet'], options);
-        return undefined;
-    }
-    catch {
-        // Exit status 1: changes are staged, so they are committed below.
-    }
-    try {
-        execFileSync('git', ['commit', '-m', message], options);
-        return undefined;
-    }
-    catch (error) {
-        return gitFailureText(error);
-    }
-}
-/**
- * Whether the worktree root AGENTS.md still holds the overlay the leader installed, unchanged by the worker. False without a readable
- * install record, so an edit that cannot be verified counts as work.
- */
-export function isInstalledRootAgentsOverlay(repoRoot, teamName, workerName, wtPath) {
-    try {
-        const backup = readRootAgentsBackup(repoRoot, teamName, workerName);
-        const agentsPath = join(wtPath, 'AGENTS.md');
-        return backup !== null && existsSync(agentsPath) && readFileSync(agentsPath, 'utf-8') === backup.installedContent;
-    }
-    catch {
-        return false;
-    }
-}
-/**
- * Whether a worker worktree changed since its baseline commit: a tracked or untracked file differs, or a commit was made after that
- * commit. A task baseline is the worker worktree's HEAD when the task was claimed; without one, the worktree creation commit is used.
- * The root AGENTS.md is the worker overlay the leader installs (installWorktreeRootAgents), so it does not count. Undefined when the
- * baseline commit or the worktree cannot be read: the caller then treats the task as changed.
- */
-export function workerWorktreeChanged(repoRoot, teamName, workerName, wtPath, baseCommitOverride) {
-    try {
-        if (!existsSync(wtPath))
-            return undefined;
-        const baseCommit = baseCommitOverride || readMetadata(repoRoot, teamName).find((entry) => entry.workerName === workerName)?.baseCommit;
-        if (!baseCommit)
-            return undefined;
-        // The root AGENTS.md is the leader-installed overlay and .omc/state/sessions is hook bookkeeping (read dedup and other session
-        // state), neither of which is a worker change that needs a pull request.
-        const excluded = ['--', '.', ':(exclude)AGENTS.md', ':(exclude).omc/state/sessions'];
-        const uncommitted = git(repoRoot, ['status', '--porcelain', ...excluded], wtPath);
-        const sinceBase = git(repoRoot, ['diff', '--name-only', baseCommit, ...excluded], wtPath);
-        return uncommitted !== '' || sinceBase !== '';
-    }
-    catch {
-        return undefined;
-    }
-}
 function listRootAgentsBackupIssues(repoRoot, teamName, entries) {
-    const workersDir = join(teamOmcRoot(repoRoot), 'state', 'team', sanitizeName(teamName), 'workers');
+    const workersDir = join(getOmcRoot(repoRoot), 'state', 'team', sanitizeName(teamName), 'workers');
     if (!existsSync(workersDir))
         return [];
     const knownWorkers = new Set(entries.map((entry) => sanitizeName(entry.workerName)));
@@ -507,8 +322,8 @@ function listRootAgentsBackupIssues(repoRoot, teamName, entries) {
 /** Write native worktree metadata. */
 function writeMetadata(repoRoot, teamName, entries) {
     const metaPath = getMetadataPath(repoRoot, teamName);
-    validateResolvedPath(metaPath, join(teamOmcRoot(repoRoot), 'state', 'team'));
-    ensureDirWithMode(join(teamOmcRoot(repoRoot), 'state', 'team', sanitizeName(teamName)));
+    validateResolvedPath(metaPath, join(getOmcRoot(repoRoot), 'state', 'team'));
+    ensureDirWithMode(join(getOmcRoot(repoRoot), 'state', 'team', sanitizeName(teamName)));
     atomicWriteJson(metaPath, entries);
 }
 function recordMetadata(repoRoot, teamName, info) {
@@ -521,26 +336,6 @@ function recordMetadata(repoRoot, teamName, info) {
 function forgetMetadataUnlocked(repoRoot, teamName, workerName) {
     const existing = readMetadata(repoRoot, teamName).filter(entry => entry.workerName !== workerName);
     writeMetadata(repoRoot, teamName, existing);
-    forgetLegacyMetadataUnlocked(repoRoot, teamName, workerName);
-}
-/** Drop the worker from the legacy file as well, or its legacy entry would come back on the next read. */
-function forgetLegacyMetadataUnlocked(repoRoot, teamName, workerName) {
-    const legacyPath = getLegacyMetadataPath(repoRoot, teamName);
-    if (!existsSync(legacyPath))
-        return;
-    validateResolvedPath(legacyPath, join(teamOmcRoot(repoRoot), 'state', 'team-bridge'));
-    let legacy;
-    try {
-        legacy = JSON.parse(readFileSync(legacyPath, 'utf-8'));
-    }
-    catch {
-        return; // An unreadable legacy file yields no entries, so nothing can come back from it.
-    }
-    if (!Array.isArray(legacy))
-        return;
-    const remaining = legacy.filter(entry => entry.workerName !== workerName);
-    if (remaining.length !== legacy.length)
-        atomicWriteJson(legacyPath, remaining);
 }
 function assertCompatibleExistingWorktree(repoRoot, wtPath, expectedBranch, mode) {
     const registeredBranch = getRegisteredWorktreeBranch(repoRoot, wtPath);
@@ -584,22 +379,15 @@ export function ensureWorkerWorktree(teamName, workerName, repoRoot, options = {
     const mode = options.mode ?? 'disabled';
     if (mode === 'disabled')
         return null;
-    if (options.resumeBranch !== undefined && mode !== 'named') {
-        throw new Error('resume_branch_requires_named_mode');
-    }
-    // Metadata names the repository's top level, so a start from a subdirectory records the same repository as a start from the root.
-    const gitRoot = gitTopLevel(repoRoot);
-    if (!gitRoot) {
+    if (!isInsideGitRepo(repoRoot)) {
         throw new Error(`not_a_git_repository: ${repoRoot}`);
     }
     if (options.requireCleanLeader !== false) {
         assertCleanLeaderWorktree(repoRoot);
     }
     const wtPath = getWorktreePath(repoRoot, teamName, workerName);
-    const branch = mode === 'named'
-        ? (options.resumeBranch ?? getBranchName(teamName, workerName))
-        : 'HEAD';
-    validateResolvedPath(wtPath, join(teamOmcRoot(repoRoot), 'team'));
+    const branch = mode === 'named' ? getBranchName(teamName, workerName) : 'HEAD';
+    validateResolvedPath(wtPath, join(getOmcRoot(repoRoot), 'team'));
     try {
         execFileSync('git', ['worktree', 'prune'], { cwd: repoRoot, stdio: 'pipe', windowsHide: true });
     }
@@ -612,7 +400,7 @@ export function ensureWorkerWorktree(teamName, workerName, repoRoot, options = {
             workerName,
             teamName,
             createdAt: new Date().toISOString(),
-            repoRoot: gitRoot,
+            repoRoot,
             mode,
             detached: isDetached(wtPath),
             created: false,
@@ -622,15 +410,10 @@ export function ensureWorkerWorktree(teamName, workerName, repoRoot, options = {
         recordMetadata(repoRoot, teamName, info);
         return info;
     }
-    const wtDir = join(teamOmcRoot(repoRoot), 'team', sanitizeName(teamName), 'worktrees');
+    const wtDir = join(getOmcRoot(repoRoot), 'team', sanitizeName(teamName), 'worktrees');
     ensureDirWithMode(wtDir);
-    // A resumed branch that exists only on origin starts from its remote commit: the work the user named, not the leader's HEAD.
     const args = mode === 'named'
-        ? (options.resumeBranch !== undefined && localBranchExists(repoRoot, branch)
-            ? ['worktree', 'add', wtPath, branch]
-            : options.resumeBranch !== undefined && originBranchExists(repoRoot, branch)
-                ? ['worktree', 'add', '-b', branch, wtPath, `origin/${branch}`]
-                : ['worktree', 'add', '-b', branch, wtPath, options.baseRef ?? 'HEAD'])
+        ? ['worktree', 'add', '-b', branch, wtPath, options.baseRef ?? 'HEAD']
         : ['worktree', 'add', '--detach', wtPath, options.baseRef ?? 'HEAD'];
     execFileSync('git', args, { cwd: repoRoot, stdio: 'pipe', windowsHide: true });
     const info = {
@@ -639,7 +422,7 @@ export function ensureWorkerWorktree(teamName, workerName, repoRoot, options = {
         workerName,
         teamName,
         createdAt: new Date().toISOString(),
-        repoRoot: gitRoot,
+        repoRoot,
         mode,
         detached: mode === 'detached',
         created: true,
@@ -660,98 +443,6 @@ export function createWorkerWorktree(teamName, workerName, repoRoot, baseBranch)
         throw new Error('worktree creation unexpectedly disabled');
     return info;
 }
-function isAncestorCommit(cwd, ancestor, descendant) {
-    try {
-        execFileSync('git', ['merge-base', '--is-ancestor', ancestor, descendant], { cwd, stdio: 'pipe', windowsHide: true });
-        return true;
-    }
-    catch {
-        return false;
-    }
-}
-/** The stack_base_unavailable error a stacked claim reports, with the reason in its message. */
-function stackBaseUnavailable(reason) {
-    const error = new Error(`stack_base_unavailable: ${reason}`);
-    error.code = 'stack_base_unavailable';
-    return error;
-}
-/**
- * Fast-forward a clean worker worktree onto the completion commit of the base task (baseRef), so a stacked task
- * starts from exactly that commit. Throws stack_base_unavailable when the worktree is missing or dirty, or HEAD and
- * the base commit have diverged. A worktree that already holds the base commit is left as it is. Never rebases or merges.
- */
-export function advanceWorkerWorktreeToBase(teamName, workerName, repoRoot, baseRef) {
-    const fail = (reason) => {
-        throw stackBaseUnavailable(reason);
-    };
-    const wtPath = getWorktreePath(repoRoot, teamName, workerName);
-    if (!existsSync(wtPath))
-        fail(`no worktree for ${workerName}`);
-    // The managed root AGENTS.md overlay is installed in every worker worktree, so it is not worker work,
-    // unless the worker edited it: the overlay is then the only dirty file and an edit to it must still block.
-    const backup = readRootAgentsBackup(repoRoot, teamName, workerName);
-    if (isWorktreeDirtyExcept(wtPath, backup ? ['AGENTS.md'] : []).dirty)
-        fail(`worktree of ${workerName} has uncommitted changes`);
-    if (backup) {
-        const agentsPath = join(wtPath, 'AGENTS.md');
-        let current = existsSync(agentsPath) ? readFileSync(agentsPath, 'utf-8') : undefined;
-        // A missing overlay of a worktree that had no AGENTS.md of its own is what a stopped install leaves behind: it is
-        // installed again from the saved copy. When that fails, the error names the saved copy and what to do with it.
-        if (current === undefined && !backup.hadOriginal) {
-            try {
-                installWorktreeRootAgents(teamName, workerName, repoRoot, wtPath, backup.installedContent);
-            }
-            catch (error) {
-                const reason = error instanceof Error ? error.message : String(error);
-                fail(`agents_dirty: the managed root AGENTS.md of ${workerName} is missing and could not be installed again (${reason}). `
-                    + `Its saved content is in ${getRootAgentsBackupPath(repoRoot, teamName, workerName)} (field installedContent): `
-                    + `write it to ${agentsPath}, then claim the task again.`);
-            }
-            current = backup.installedContent;
-        }
-        const partialInstall = backup.hadOriginal && current === (backup.originalContent ?? '');
-        // A deleted tracked overlay is a change: git does not report an ignored AGENTS.md, so it must be checked here.
-        if (current === undefined)
-            fail(`agents_dirty: ${workerName} deleted the managed root AGENTS.md`);
-        if (current !== backup.installedContent && !partialInstall) {
-            fail(`agents_dirty: ${workerName} edited the managed root AGENTS.md`);
-        }
-    }
-    if (isAncestorCommit(wtPath, baseRef, 'HEAD'))
-        return;
-    if (!isAncestorCommit(wtPath, 'HEAD', baseRef))
-        fail(`HEAD of ${workerName} has diverged from ${baseRef}`);
-    // A root AGENTS.md change in the base would block the fast-forward over the overlay: restore the original before
-    // merging, then reinstall the overlay over the base's AGENTS.md, whether the merge succeeds or throws.
-    const baseChangesAgents = backup !== null
-        && git(repoRoot, ['diff', '--name-only', 'HEAD', baseRef, '--'], wtPath).split('\n').includes('AGENTS.md');
-    if (backup && baseChangesAgents) {
-        if (!restoreWorktreeRootAgents(teamName, workerName, repoRoot, wtPath).restored) {
-            fail(`agents_dirty: ${workerName} edited the managed root AGENTS.md`);
-        }
-        try {
-            git(repoRoot, ['merge', '--ff-only', baseRef], wtPath);
-        }
-        finally {
-            installWorktreeRootAgents(teamName, workerName, repoRoot, wtPath, backup.installedContent);
-        }
-        return;
-    }
-    git(repoRoot, ['merge', '--ff-only', baseRef], wtPath);
-}
-/**
- * Claim check for the worker that owns the base task: its HEAD must already hold the base's completion commit. Its
- * worktree is left as it is, since it may hold the worker's own later commits. Throws stack_base_unavailable otherwise.
- */
-export function assertWorkerWorktreeHasBase(teamName, workerName, repoRoot, baseRef) {
-    const wtPath = getWorktreePath(repoRoot, teamName, workerName);
-    if (!existsSync(wtPath))
-        throw stackBaseUnavailable(`no worktree for ${workerName}`);
-    if (!isAncestorCommit(wtPath, baseRef, 'HEAD')) {
-        throw stackBaseUnavailable(`HEAD of ${workerName} does not contain the base commit ${baseRef}, the commit the base task completed with. `
-            + 'Put the work of this task on a branch that starts from that commit, or give the task to another worker.');
-    }
-}
 /**
  * Dry-run validation for worker worktree removal. This does not restore/remove
  * managed root AGENTS.md and does not delete backup state.
@@ -763,7 +454,7 @@ export function checkWorkerWorktreeRemovalSafety(teamName, workerName, repoRoot,
         return;
     validateWorktreeRemovalTarget({
         candidatePath: wtPath,
-        expectedRoots: [join(teamOmcRoot(repoRoot), 'team', sanitizeName(teamName), 'worktrees')],
+        expectedRoots: [join(getOmcRoot(repoRoot), 'team', sanitizeName(teamName), 'worktrees')],
         mainRepoRoots: [repoRoot],
     });
     let ignoreRootAgents = false;
@@ -772,10 +463,7 @@ export function checkWorkerWorktreeRemovalSafety(teamName, workerName, repoRoot,
         validateResolvedPath(agentsPath, wtPath);
         const currentContent = existsSync(agentsPath) ? readFileSync(agentsPath, 'utf-8') : undefined;
         const isPartialInstallOriginal = backup.hadOriginal && currentContent === (backup.originalContent ?? '');
-        // A deleted overlay is a change only when the worktree had an AGENTS.md of its own (hadOriginal): an install that
-        // stopped before the overlay was written leaves nothing to keep.
-        const deletedWithoutOriginal = currentContent === undefined && !backup.hadOriginal;
-        if (currentContent !== backup.installedContent && !isPartialInstallOriginal && !deletedWithoutOriginal) {
+        if (currentContent !== undefined && currentContent !== backup.installedContent && !isPartialInstallOriginal) {
             const error = new Error(`agents_dirty: preserving modified worktree root AGENTS.md at ${agentsPath}`);
             error.code = 'agents_dirty';
             throw error;
@@ -809,23 +497,13 @@ export function prepareWorkerWorktreeForRemoval(teamName, workerName, repoRoot, 
     }
 }
 /** Remove a worker's worktree and branch, preserving dirty worktrees and unmerged commits. */
-export function removeWorkerWorktree(teamName, workerName, repoRoot, leaderCwd = repoRoot) {
+export function removeWorkerWorktree(teamName, workerName, repoRoot) {
     const wtPath = getWorktreePath(repoRoot, teamName, workerName);
     const branch = getBranchName(teamName, workerName);
     const metaLockPath = `${getMetadataPath(repoRoot, teamName)}.lock`;
     withFileLockSync(metaLockPath, () => {
-        // The worktree is registered in the repository it was created from. For a team started in a submodule that is the
-        // submodule, while the state root (repoRoot) is the superproject's .omc. Metadata whose repoRoot is gone falls back to leaderCwd.
-        const entry = readMetadata(repoRoot, teamName).find((item) => item.workerName === workerName);
-        const gitRoot = entry?.repoRoot && existsSync(entry.repoRoot) ? entry.repoRoot : leaderCwd;
-        const owner = foreignWorktreeRegistration(gitRoot, wtPath);
-        if (owner) {
-            const error = new Error(`worktree_foreign_registration: preserving ${wtPath}, its .git file names ${owner} rather than ${gitRoot}; check that the directory holds nothing you need, remove that directory by hand, then retry the team shutdown`);
-            error.code = 'worktree_foreign_registration';
-            throw error;
-        }
-        const baseCommit = entry?.baseCommit;
-        if (hasCommitsOnlyOnWorkerRefs(gitRoot, wtPath, branch, baseCommit)) {
+        const baseCommit = readMetadata(repoRoot, teamName).find((entry) => entry.workerName === workerName)?.baseCommit;
+        if (hasCommitsOnlyOnWorkerRefs(repoRoot, wtPath, branch, baseCommit)) {
             const error = new Error(`worktree_unmerged: preserving worker worktree at ${wtPath} and branch ${branch} because they hold commits that only worker branches have; merge or discard the commits, then retry`);
             error.code = 'worktree_unmerged';
             throw error;
@@ -837,7 +515,7 @@ export function removeWorkerWorktree(teamName, workerName, repoRoot, leaderCwd =
         prepareWorkerWorktreeForRemoval(teamName, workerName, repoRoot, wtPath, { dirtyPreserved: preserving });
         if (preserving) {
             const snapshot = preserveDirtyWorktree(wtPath, {
-                commonDirOf: gitRoot,
+                commonDirOf: repoRoot,
                 maxBytes: preserveMaxBytesFromEnv(process.env.OMC_PRESERVE_MAX_BYTES),
             });
             if (preserveMode === 'require' && !snapshot.snapshotComplete) {
@@ -847,14 +525,14 @@ export function removeWorkerWorktree(teamName, workerName, repoRoot, leaderCwd =
             }
             // A registration whose directory no longer is a worktree is dropped first, so the directory is removed as a plain one below.
             try {
-                execFileSync('git', ['worktree', 'prune'], { cwd: gitRoot, stdio: 'pipe', windowsHide: true });
+                execFileSync('git', ['worktree', 'prune'], { cwd: repoRoot, stdio: 'pipe', windowsHide: true });
             }
             catch { /* ignore */ }
         }
-        const wasRegisteredWorktree = isRegisteredWorktreePath(gitRoot, wtPath);
+        const wasRegisteredWorktree = isRegisteredWorktreePath(repoRoot, wtPath);
         try {
             execFileSync('git', preserving ? ['worktree', 'remove', '--force', wtPath] : ['worktree', 'remove', wtPath], {
-                cwd: gitRoot,
+                cwd: repoRoot,
                 stdio: 'pipe',
                 windowsHide: true,
             });
@@ -869,20 +547,20 @@ export function removeWorkerWorktree(teamName, workerName, repoRoot, leaderCwd =
             // Unregistered/absent stale paths are best-effort cleanup only.
         }
         try {
-            execFileSync('git', ['worktree', 'prune'], { cwd: gitRoot, stdio: 'pipe', windowsHide: true });
+            execFileSync('git', ['worktree', 'prune'], { cwd: repoRoot, stdio: 'pipe', windowsHide: true });
         }
         catch { /* ignore */ }
         try {
-            execFileSync('git', ['branch', '-D', branch], { cwd: gitRoot, stdio: 'pipe', windowsHide: true });
+            execFileSync('git', ['branch', '-D', branch], { cwd: repoRoot, stdio: 'pipe', windowsHide: true });
         }
         catch { /* branch may not exist */ }
         // If a stale plain directory remains and it is not a registered worktree, remove it
         // only after the shared path guard proves it is an OMC team worktree child.
-        if (existsSync(wtPath) && !isRegisteredWorktreePath(gitRoot, wtPath)) {
+        if (existsSync(wtPath) && !isRegisteredWorktreePath(repoRoot, wtPath)) {
             validateWorktreeRemovalTarget({
                 candidatePath: wtPath,
-                expectedRoots: [join(teamOmcRoot(repoRoot), 'team', sanitizeName(teamName), 'worktrees')],
-                mainRepoRoots: [repoRoot, gitRoot],
+                expectedRoots: [join(getOmcRoot(repoRoot), 'team', sanitizeName(teamName), 'worktrees')],
+                mainRepoRoots: [repoRoot],
             });
             rmSync(wtPath, { recursive: true, force: true });
         }
@@ -915,7 +593,7 @@ export function inspectTeamWorktreeCleanupSafety(teamName, repoRoot) {
     };
 }
 /** Remove all safe worktrees for a team, preserving dirty worktrees and unmerged commits. */
-export function cleanupTeamWorktrees(teamName, repoRoot, leaderCwd = repoRoot) {
+export function cleanupTeamWorktrees(teamName, repoRoot) {
     const safety = inspectTeamWorktreeCleanupSafety(teamName, repoRoot);
     const entries = safety.entries;
     const removed = [];
@@ -925,7 +603,7 @@ export function cleanupTeamWorktrees(teamName, repoRoot, leaderCwd = repoRoot) {
     }
     for (const entry of entries) {
         try {
-            removeWorkerWorktree(teamName, entry.workerName, repoRoot, leaderCwd);
+            removeWorkerWorktree(teamName, entry.workerName, repoRoot);
             removed.push(entry.workerName);
         }
         catch (err) {

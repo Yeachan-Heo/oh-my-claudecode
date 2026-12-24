@@ -6,7 +6,7 @@
  */
 export { WIKI_SCHEMA_VERSION, DEFAULT_WIKI_CONFIG } from './types.js';
 // Storage
-export { getWikiDir, ensureWikiDir, withWikiLock, readPage, listPages, readAllPages, readIndex, readLog, writePage, deletePage, appendLog, titleToSlug, resolvePageFilename, resolvePageReference, resolveStoredLinks, parseFrontmatter, serializePage, 
+export { getWikiDir, ensureWikiDir, withWikiLock, readPage, listPages, readAllPages, readIndex, readLog, writePage, deletePage, appendLog, titleToSlug, resolvePageFilename, resolveStoredLinks, parseFrontmatter, serializePage, 
 // Unsafe variants (for use inside withWikiLock)
 writePageUnsafe, deletePageUnsafe, updateIndexUnsafe, appendLogUnsafe, } from './storage.js';
 // Operations

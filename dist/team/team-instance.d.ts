@@ -35,7 +35,7 @@ export declare function reserveTeamInstanceUnderLock(input: TeamInstanceRequest,
 /** Convenience form for callers that do not already own the lifecycle lock. */
 export declare function reserveTeamInstance(input: TeamInstanceRequest, options?: TeamInstanceOperationOptions): Promise<TeamInstanceReservation>;
 /** Return the minimal config projection safe to write before startup effects. */
-export declare function buildTeamInstancePendingConfig(input: BoundTeamInstance, leaderCwd: string): TeamInstancePendingConfig;
+export declare function buildTeamInstancePendingConfig(input: BoundTeamInstance): TeamInstancePendingConfig;
 /**
  * Assert the reservation and any config/manifest identity while the lifecycle
  * lock is held.  It never acquires the lock itself, preventing recursive-lock

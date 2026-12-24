@@ -2,7 +2,6 @@
  * Directive Detector
  * Detects and extracts user directives from messages and tool outputs
  */
-import { activeDirectives, directiveId } from './directive-lifecycle.js';
 /**
  * Patterns that indicate user directives
  */
@@ -38,28 +37,20 @@ export function detectDirectivesFromMessage(message) {
     const directives = [];
     const lines = message.split('\n');
     for (const line of lines) {
-        // Keep the whole matched clause ("Never modify X"), not only its capture group.
-        // The length check stays on the capture group, so the set of stored directives does not grow.
-        const clauses = DIRECTIVE_PATTERNS.flatMap(pattern => {
+        for (const pattern of DIRECTIVE_PATTERNS) {
             const match = line.match(pattern);
-            if (!match)
-                return [];
-            const captured = match[1]?.trim() || match[0].trim();
-            return captured.length > 5 ? [match[0].trim()] : [];
-        });
-        // Overlapping patterns match the same clause ("scope: X" inside "Out of scope: X"):
-        // keep the longest clause, and the first one of equal text
-        const kept = clauses.filter((clause, i) => !clauses.some((other, j) => j !== i &&
-            other.toLowerCase().includes(clause.toLowerCase()) &&
-            (other.length > clause.length || (other.length === clause.length && j < i))));
-        for (const directive of kept) {
-            directives.push({
-                timestamp: Date.now(),
-                directive: directive,
-                context: line.trim(),
-                source: 'explicit',
-                priority: isPriorityDirective(line) ? 'high' : 'normal',
-            });
+            if (match) {
+                const directive = match[1]?.trim() || match[0].trim();
+                if (directive && directive.length > 5) {
+                    directives.push({
+                        timestamp: Date.now(),
+                        directive: directive,
+                        context: line.trim(),
+                        source: 'explicit',
+                        priority: isPriorityDirective(line) ? 'high' : 'normal',
+                    });
+                }
+            }
         }
     }
     return directives;
@@ -112,15 +103,13 @@ function normalizeCommand(cmd) {
 }
 /**
  * Add directive if not duplicate
- *
- * Expired directives are dropped first, so they neither block a duplicate nor count toward the limit.
  */
-export function addDirective(directives, newDirective, now = Date.now()) {
-    const directiveList = activeDirectives(Array.isArray(directives) ? directives : [], now);
+export function addDirective(directives, newDirective) {
+    const directiveList = Array.isArray(directives) ? directives : [];
     // Check for duplicates
     const isDuplicate = directiveList.some(d => d.directive.toLowerCase() === newDirective.directive.toLowerCase());
     if (!isDuplicate) {
-        directiveList.push({ ...newDirective, id: directiveId(newDirective) });
+        directiveList.push(newDirective);
         // Keep only most recent 20 directives
         if (directiveList.length > 20) {
             directiveList.sort((a, b) => {
@@ -138,14 +127,13 @@ export function addDirective(directives, newDirective, now = Date.now()) {
 /**
  * Format directives for context injection
  */
-export function formatDirectivesForContext(directives, now = Date.now()) {
-    const active = activeDirectives(directives, now);
-    if (active.length === 0)
+export function formatDirectivesForContext(directives) {
+    if (directives.length === 0)
         return '';
     const lines = ['**User Directives (Must Follow):**'];
     // Group by priority
-    const highPriority = active.filter(d => d.priority === 'high');
-    const normalPriority = active.filter(d => d.priority === 'normal');
+    const highPriority = directives.filter(d => d.priority === 'high');
+    const normalPriority = directives.filter(d => d.priority === 'normal');
     if (highPriority.length > 0) {
         lines.push('');
         lines.push('🔴 **Critical:**');

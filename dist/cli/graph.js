@@ -7,11 +7,11 @@
 import { Command } from 'commander';
 import chalk from 'chalk';
 import { existsSync, mkdirSync, writeFileSync } from 'node:fs';
-import { join, resolve } from 'node:path';
+import { join } from 'node:path';
 import { canonicalJson, parseSealedGraphDescriptor, sealGraphDescriptor, } from '../graph/descriptor.js';
 import { EXIT_CODES, FenceError, JournalCorruptionError, } from '../graph/runtime/types.js';
 import { createStdinApprovalGate } from '../graph/runtime/approval.js';
-import { createHumanAskPrompter, createRemoteApprovalGate, listPendingApprovals, readRecordedApprovalDecision, writeApprovalDecision, writeHumanAnswer, } from '../graph/runtime/remote-approval.js';
+import { createHumanAskPrompter, createRemoteApprovalGate, listPendingApprovals, writeApprovalDecision, writeHumanAnswer, } from '../graph/runtime/remote-approval.js';
 import { listRunArtifacts } from '../graph/runtime/human-ask-files.js';
 import { fenceText } from '../notifications/formatter.js';
 import { createAsciiProgressReporter } from '../graph/runtime/progress.js';
@@ -28,7 +28,6 @@ function errorMessage(error) {
  * frozen EXIT_CODES surface.
  */
 const CRASH_EXIT_CODE = 70;
-const DEFAULT_RUNS_ROOT = '.omc/graph-runs';
 function fail(message, code) {
     console.error(chalk.red(`Error: ${message}`));
     process.exitCode = code;
@@ -45,21 +44,8 @@ function clipUtf8(text, maxBytes) {
         return text;
     return bytes.subarray(0, maxBytes).toString('utf8').replace(/\uFFFD$/, '');
 }
-/** A path as one shell word: plain paths as they are, others in single quotes (double quotes on Windows, where cmd.exe passes single quotes through). */
-function shellWord(path) {
-    if (/^[\w@%+=:,./-]+$/.test(path))
-        return path;
-    return process.platform === 'win32' ? `"${path}"` : `'${path.replace(/'/g, "'\\''")}'`;
-}
-/**
- * The command that answers a question. A non-default runs root is named, so the command finds the run from any directory.
- */
-function answerCommand(record, runsRoot) {
-    const runsRootArg = runsRoot === DEFAULT_RUNS_ROOT ? '' : ` --runs-root ${shellWord(resolve(runsRoot))}`;
-    return `omc graph approvals answer ${record.run_id} ${record.activation_id}${runsRootArg} --input answer.json`;
-}
 /** Text of a human-ask question for the notification channel: prompt, fields, deadline, answer command. */
-function questionMessage(request, record, runsRoot) {
+function questionMessage(request, record) {
     const fieldLines = request.fields.map((field) => {
         const values = field.values === undefined ? '' : `: ${field.values.join(' | ')}`;
         return `- ${field.name} (${field.type}${field.required ? ', required' : ''}${values})`;
@@ -73,7 +59,7 @@ function questionMessage(request, record, runsRoot) {
         fenceText(clipUtf8(fieldLines.join('\n'), QUESTION_FIELDS_MAX_BYTES)),
         '',
         `Deadline: ${record.deadline_at ?? 'unknown'}`,
-        `Answer: \`${answerCommand(record, runsRoot)}\``,
+        `Answer: \`omc graph approvals answer ${record.run_id} ${record.activation_id} --input answer.json\``,
     ].join('\n');
 }
 async function loadSealedDescriptor(descriptorPath, runsRoot) {
@@ -87,8 +73,7 @@ async function loadSealedDescriptor(descriptorPath, runsRoot) {
     }
     let fresh;
     try {
-        // The when switch is checked below, for new runs only, so a resume works in a shell where it is unset.
-        fresh = sealGraphDescriptor(parsedUser, { checkWhenSwitch: false });
+        fresh = sealGraphDescriptor(parsedUser);
     }
     catch (error) {
         fail(`invalid graph descriptor "${descriptorPath}": ${errorMessage(error)}`, 1);
@@ -107,13 +92,6 @@ async function loadSealedDescriptor(descriptorPath, runsRoot) {
         return null;
     }
     if (!existsSync(storedPath)) {
-        try {
-            sealGraphDescriptor(parsedUser);
-        }
-        catch (error) {
-            fail(`invalid graph descriptor "${descriptorPath}": ${errorMessage(error)}`, 1);
-            return null;
-        }
         return fresh;
     }
     let stored;
@@ -215,7 +193,7 @@ async function runAction(descriptorPath, runsRoot, approvalOptions = { approvalM
             await notify('human-ask', {
                 sessionId: record.run_id,
                 question: request.prompt_text,
-                message: questionMessage(request, record, runsRoot),
+                message: questionMessage(request, record),
                 projectPath: process.cwd(),
                 reason: `graph question: ${record.node_id}`,
                 // An empty pane and session opt out of the current-pane default: a chat reply must not be typed into a shell.
@@ -316,7 +294,7 @@ Exit codes:
             console.log(`${chalk.bold(entry.run_id)}  ${chalk.cyan(entry.activation_id)}  node=${entry.node_id}  created=${entry.created_at}`);
             console.log(`  ${entry.prompt_text.replace(/\n/g, '\n  ')}`);
             console.log(entry.kind === 'answer'
-                ? `  answer: ${answerCommand(entry, options.runsRoot)}`
+                ? `  answer: omc graph approvals answer ${entry.run_id} ${entry.activation_id} --input answer.json`
                 : `  decide: omc graph approvals decide ${entry.run_id} ${entry.activation_id} <approved|denied>`);
         }
     });
@@ -367,15 +345,8 @@ Exit codes:
             console.log(`Recorded ${chalk.bold(record.decision)} for ${chalk.cyan(activationId)} (run ${runId}).`);
         }
         catch (error) {
-            // A repeated denial that asks for a rollback goes on to the rollback: the recorded denial stands.
-            // Any other decision, or a repeat without --rollback, is still refused.
-            if (options.rollback === undefined
-                || decision !== 'denied'
-                || readRecordedApprovalDecision(options.runsRoot, runId, activationId) !== 'denied') {
-                fail(`cannot record decision: ${errorMessage(error)}`, 1);
-                return;
-            }
-            console.log(`Denial for ${chalk.cyan(activationId)} (run ${runId}) is already recorded.`);
+            fail(`cannot record decision: ${errorMessage(error)}`, 1);
+            return;
         }
         if (options.rollback !== undefined) {
             if (decision === 'approved') {
@@ -421,41 +392,25 @@ Exit codes:
         .option('--runs-root <dir>', 'Directory holding per-run state', '.omc/graph-runs')
         .option('--to <dir>', 'Copy every artifact into this directory')
         .action((runId, options) => {
-        let artifacts;
         try {
-            artifacts = listRunArtifacts(resolveRunDirHandle(options.runsRoot, runId));
+            const artifacts = listRunArtifacts(resolveRunDirHandle(options.runsRoot, runId));
+            if (artifacts.length === 0) {
+                console.log('No published artifacts.');
+                return;
+            }
+            for (const artifact of artifacts) {
+                console.log(`${artifact.sha256}  ${artifact.size}  ${artifact.name}`);
+            }
+            if (options.to !== undefined) {
+                mkdirSync(options.to, { recursive: true });
+                for (const artifact of artifacts) {
+                    // wx: never follow a link or overwrite a file already at the destination.
+                    writeFileSync(join(options.to, artifact.name), artifact.bytes, { flag: 'wx' });
+                }
+            }
         }
         catch (error) {
             fail(`cannot list artifacts: ${errorMessage(error)}`, 1);
-            return;
-        }
-        if (artifacts.length === 0) {
-            console.log('No published artifacts.');
-            return;
-        }
-        const destination = options.to;
-        if (destination !== undefined) {
-            // Every name is checked before the first copy, so a refused run copies nothing.
-            const clashes = artifacts.filter(artifact => existsSync(join(destination, artifact.name))).map(artifact => artifact.name);
-            if (clashes.length > 0) {
-                fail(`cannot copy artifacts: already in ${destination}: ${clashes.join(', ')}`, 1);
-                return;
-            }
-        }
-        for (const artifact of artifacts) {
-            console.log(`${artifact.sha256}  ${artifact.size}  ${artifact.name}`);
-        }
-        if (destination !== undefined) {
-            try {
-                mkdirSync(destination, { recursive: true });
-                for (const artifact of artifacts) {
-                    // wx: never follow a link or overwrite a file already at the destination.
-                    writeFileSync(join(destination, artifact.name), artifact.bytes, { flag: 'wx' });
-                }
-            }
-            catch (error) {
-                fail(`cannot copy artifacts: ${errorMessage(error)}`, 1);
-            }
         }
     });
     command

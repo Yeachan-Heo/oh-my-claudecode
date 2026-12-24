@@ -53,8 +53,6 @@ export interface ParsedTeamArgs {
     autoMerge: boolean;
     explicitWorkerSpec: boolean;
     noDecompose: boolean;
-    /** Print the startup preview without starting workers or writing team state. */
-    dryRun: boolean;
 }
 export declare function assertTeamSpawnAllowed(cwd: string, env?: NodeJS.ProcessEnv): Promise<void>;
 /** @internal Exported for testing */

@@ -2,9 +2,8 @@ import { childEnv } from '../../utils/windows-search.js';
 import { spawn } from 'child_process';
 import { randomUUID } from 'crypto';
 import { fileURLToPath } from 'url';
-import { claimSessionEndAction, claimSessionEndDiscoveryTickets, claimSessionEndJob, failClosedExhaustedForegroundCleanup, failClosedMissingCoreProducer, finishSessionEndAction, markSessionEndActionRunner, readSessionEndJob, reapStaleSessionEndOwner, recordSessionEndWorkerExit, recoverPreparedCoreProducer, releaseSessionEndDiscoveryTicket, releaseSessionEndJob, renewSessionEndLease, updateSessionEndActionPayload, recordSessionEndPresence } from './cleanup-manifest.js';
+import { claimSessionEndAction, claimSessionEndDiscoveryTickets, claimSessionEndJob, failClosedExhaustedForegroundCleanup, failClosedMissingCoreProducer, finishSessionEndAction, markSessionEndActionRunner, readSessionEndJob, reapStaleSessionEndOwner, recordSessionEndWorkerExit, recoverPreparedCoreProducer, releaseSessionEndDiscoveryTicket, releaseSessionEndJob, renewSessionEndLease, updateSessionEndActionPayload } from './cleanup-manifest.js';
 import { runSessionEndAction } from './action-runner.js';
-import { presenceEnvironmentKeys, readSessionEndPresence, sessionEndPresenceNeeded } from '../../lib/presence.js';
 import { armSessionEndActionWatchdog } from './action-watchdog.js';
 import { getProcessStartIdentity, isProcessIdentityLive } from '../../platform/process-utils.js';
 const WORKER_ARG = '--omc-session-end-worker';
@@ -18,7 +17,7 @@ export function workerEnvironment() {
     // APPDATA/LOCALAPPDATA are required for gh keyring-free auth lookup on Windows
     // (hosts.yml lives in %AppData%\GitHub CLI); without them every
     // worker-spawned session sees gh as unauthenticated.
-    const keys = ['PATH', 'HOME', 'USERPROFILE', ...(process.platform === 'win32' ? ['APPDATA', 'LOCALAPPDATA'] : []), 'TMPDIR', 'TEMP', 'TMP', 'SystemRoot', 'COMSPEC', 'LANG', 'LC_ALL', 'NODE_ENV', 'CLAUDE_CONFIG_DIR', 'OMC_STATE_DIR', 'OMC_HOOK_CONFIG', 'OMC_CONFIG_PATH', 'OMC_HOME', 'XDG_STATE_HOME', 'XDG_CONFIG_HOME', 'OMC_NOTIFY', 'OMC_NOTIFY_PROFILE', 'OMC_TELEGRAM', 'OMC_DISCORD', 'OMC_SLACK', 'OMC_WEBHOOK', 'OMC_DISCORD_MENTION', 'OMC_DISCORD_NOTIFIER_BOT_TOKEN', 'OMC_DISCORD_NOTIFIER_CHANNEL', 'OMC_DISCORD_WEBHOOK_URL', 'OMC_TELEGRAM_BOT_TOKEN', 'OMC_TELEGRAM_NOTIFIER_BOT_TOKEN', 'OMC_TELEGRAM_CHAT_ID', 'OMC_TELEGRAM_NOTIFIER_CHAT_ID', 'OMC_TELEGRAM_NOTIFIER_UID', 'OMC_SLACK_WEBHOOK_URL', 'OMC_SLACK_MENTION', 'OMC_SLACK_BOT_TOKEN', 'OMC_SLACK_APP_TOKEN', 'OMC_SLACK_BOT_CHANNEL', 'OMC_FEISHU', 'OMC_FEISHU_APP_ID', 'OMC_FEISHU_APP_SECRET', 'OMC_FEISHU_CHAT_ID', 'OMC_FEISHU_AUTHORIZED_OPEN_IDS', 'OMC_FEISHU_DOMAIN', 'HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY', 'NO_PROXY', 'http_proxy', 'https_proxy', 'all_proxy', 'no_proxy', 'NODE_EXTRA_CA_CERTS', 'SSL_CERT_FILE', 'SSL_CERT_DIR', 'REQUESTS_CA_BUNDLE', 'CURL_CA_BUNDLE', 'OMC_HOOK_BRIDGE', ...(process.env.NODE_ENV === 'test' ? ['OMC_SESSION_END_TEST_PRODUCER_GRACE_MS'] : []), ...presenceEnvironmentKeys(process.env)];
+    const keys = ['PATH', 'HOME', 'USERPROFILE', ...(process.platform === 'win32' ? ['APPDATA', 'LOCALAPPDATA'] : []), 'TMPDIR', 'TEMP', 'TMP', 'SystemRoot', 'COMSPEC', 'LANG', 'LC_ALL', 'NODE_ENV', 'CLAUDE_CONFIG_DIR', 'OMC_STATE_DIR', 'OMC_HOOK_CONFIG', 'OMC_CONFIG_PATH', 'OMC_HOME', 'XDG_STATE_HOME', 'XDG_CONFIG_HOME', 'OMC_NOTIFY', 'OMC_NOTIFY_PROFILE', 'OMC_TELEGRAM', 'OMC_DISCORD', 'OMC_SLACK', 'OMC_WEBHOOK', 'OMC_DISCORD_MENTION', 'OMC_DISCORD_NOTIFIER_BOT_TOKEN', 'OMC_TELEGRAM_BOT_TOKEN', 'OMC_TELEGRAM_NOTIFIER_BOT_TOKEN', 'OMC_TELEGRAM_CHAT_ID', 'OMC_TELEGRAM_NOTIFIER_UID', 'OMC_SLACK_WEBHOOK_URL', 'OMC_SLACK_MENTION', 'OMC_SLACK_BOT_TOKEN', 'OMC_SLACK_APP_TOKEN', 'OMC_SLACK_BOT_CHANNEL', 'OMC_FEISHU', 'OMC_FEISHU_APP_ID', 'OMC_FEISHU_APP_SECRET', 'OMC_FEISHU_CHAT_ID', 'OMC_FEISHU_AUTHORIZED_OPEN_IDS', 'OMC_FEISHU_DOMAIN', 'HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY', 'NO_PROXY', 'http_proxy', 'https_proxy', 'all_proxy', 'no_proxy', 'NODE_EXTRA_CA_CERTS', 'SSL_CERT_FILE', 'SSL_CERT_DIR', 'REQUESTS_CA_BUNDLE', 'CURL_CA_BUNDLE', 'OMC_HOOK_BRIDGE', ...(process.env.NODE_ENV === 'test' ? ['OMC_SESSION_END_TEST_PRODUCER_GRACE_MS'] : [])];
     // ANTHROPIC_* carries model provider auth/routing (API key, base URL, token);
     // without it worker-spawned sessions exit "Not logged in" immediately.
     const authPassthrough = Object.entries(process.env).filter(([key]) => key.startsWith('ANTHROPIC_'));
@@ -68,8 +67,7 @@ export async function executeSessionEndAction(name, payload, deadlineAt, authori
     }
     if (name === 'team-cleanup') {
         const names = current?.actions['team-cleanup'].payload.initialTeamNames;
-        const reason = current?.actions['team-cleanup'].payload.reason;
-        const result = await legacy.cleanupSessionOwnedTeams(payload.directory, payload.sessionId, Array.isArray(names) ? names.filter((name) => typeof name === 'string') : [], typeof reason === 'string' ? reason : undefined);
+        const result = await legacy.cleanupSessionOwnedTeams(payload.directory, payload.sessionId, Array.isArray(names) ? names.filter((name) => typeof name === 'string') : []);
         if (result.failed.length > 0)
             throw new Error(`team-cleanup-incomplete:${result.failed.map(item => item.teamName).join(',')}`);
         return;
@@ -104,19 +102,16 @@ export async function executeSessionEndAction(name, payload, deadlineAt, authori
     }
     return legacy.runSessionEndOpenClaw(payload.directory, payload.sessionId, true);
 }
-/** Resolves true when the owner is proven dead or mismatched, even if a bounded runner then refuses the reap. */
 async function reapIfProvenStale(payload, deadlineAt) {
     const job = readSessionEndJob(payload.directory, payload.sessionId);
     const owner = job?.owner;
     if (!owner || Date.now() < Date.parse(owner.leaseExpiresAt))
-        return false;
+        return;
     // Windows identity probes shell out to PowerShell (~300-500ms cold); a 250ms
     // budget made workers silently refuse to start / reap.
     const liveness = await isProcessIdentityLive(owner.pid, owner.processStartIdentity, Math.min(deadlineAt, Date.now() + 2_500));
-    if (liveness !== 'dead' && liveness !== 'mismatch')
-        return false;
-    reapStaleSessionEndOwner(payload.directory, payload.sessionId, owner.nonce, owner.leaseGeneration, liveness);
-    return true;
+    if (liveness === 'dead' || liveness === 'mismatch')
+        reapStaleSessionEndOwner(payload.directory, payload.sessionId, owner.nonce, owner.leaseGeneration, liveness);
 }
 function reschedulePendingWorker(payload, job) {
     if (!job || job.phase === 'complete')
@@ -143,12 +138,9 @@ function reschedulePendingWorker(payload, job) {
             : 250;
     setTimeout(() => { void processSessionEndWorker(payload); }, delay);
 }
-/**
- * A job whose claim is refused by a still-bounded runner gets one retry once every such runner deadline has passed.
- * An owner proven dead or mismatched does not block that retry, because its reap is what the retry waits for.
- */
-function retryAfterBoundedRunners(payload, job, ownerProvenStale) {
-    if (!job || (job.owner && !ownerProvenStale) || job.phase === 'complete')
+/** An ownerless job whose claim is refused by a still-bounded runner gets one retry once every such runner deadline has passed. */
+function retryAfterBoundedRunners(payload, job) {
+    if (!job || job.owner || job.phase === 'complete')
         return;
     const now = Date.now();
     const deadlines = Object.values(job.actions)
@@ -192,16 +184,12 @@ export async function processSessionEndWorker(payload) {
     if (!identity)
         return;
     let claimed = claimSessionEndJob(payload.directory, payload.sessionId, nonce, identity, deadlineAt);
-    let ownerProvenStale = false;
     if (!claimed) {
-        ownerProvenStale = await reapIfProvenStale(payload, deadlineAt);
+        await reapIfProvenStale(payload, deadlineAt);
         claimed = claimSessionEndJob(payload.directory, payload.sessionId, nonce, identity, deadlineAt);
     }
     if (!claimed || !claimed.owner) {
-        const job = readSessionEndJob(payload.directory, payload.sessionId);
-        // A live owner that won the claim after our reap is working the job itself, so no retry is needed.
-        const liveOwner = job?.owner != null && Date.now() < Date.parse(job.owner.leaseExpiresAt);
-        retryAfterBoundedRunners(payload, job, ownerProvenStale && !liveOwner);
+        retryAfterBoundedRunners(payload, readSessionEndJob(payload.directory, payload.sessionId));
         return;
     }
     let admitted = readSessionEndJob(payload.directory, payload.sessionId);
@@ -233,13 +221,6 @@ export async function processSessionEndWorker(payload) {
                 continue;
             if (name === 'wiki-capture' && before.producers.wiki.state === 'absent')
                 continue;
-            // One presence reading per job, taken before the action budget starts; both notification actions read it from the manifest.
-            if ((name === 'callback' || name === 'notification') && before.presence === undefined && sessionEndPresenceNeeded(name)) {
-                if (!recordSessionEndPresence(payload.directory, payload.sessionId, nonce, await readSessionEndPresence(deadlineAt))) {
-                    exitReason = 'presence-record-failed';
-                    break;
-                }
-            }
             const owned = claimSessionEndAction(payload.directory, payload.sessionId, nonce, name, deadlineAt);
             const action = owned?.actions[name];
             if (!owned || !action || action.status !== 'claimed' || !action.runner)

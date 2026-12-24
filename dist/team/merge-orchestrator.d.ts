@@ -34,7 +34,7 @@ export interface OrchestratorHandle {
         mergerWorktreePath: string;
     };
 }
-export type OrchestratorEventType = 'commit_observed' | 'merge_attempted' | 'merge_succeeded' | 'merge_conflict' | 'rebase_triggered' | 'rebase_skipped_in_progress' | 'rebase_succeeded' | 'rebase_conflict' | 'rebase_start_failed' | 'rebase_resolved' | 'restart_recovery';
+export type OrchestratorEventType = 'commit_observed' | 'merge_attempted' | 'merge_succeeded' | 'merge_conflict' | 'rebase_triggered' | 'rebase_skipped_in_progress' | 'rebase_succeeded' | 'rebase_conflict' | 'rebase_resolved' | 'restart_recovery';
 export declare function startMergeOrchestrator(config: OrchestratorConfig): Promise<OrchestratorHandle>;
 export declare function recoverFromRestart(config: OrchestratorConfig): Promise<{
     orphanedRebases: string[];

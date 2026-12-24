@@ -3,7 +3,7 @@
  *
  * Uses O_CREAT|O_EXCL (exclusive-create) for atomic lock acquisition.
  * The kernel guarantees at most one process succeeds in creating the file.
- * Includes PID and start-identity based stale lock detection and automatic reaping.
+ * Includes PID-based stale lock detection and automatic reaping.
  *
  * Provides both synchronous and asynchronous variants:
  * - Sync: for notepad (readFileSync-based) and state operations
@@ -22,10 +22,6 @@ export interface FileLockOptions {
     retryDelayMs?: number;
     /** Age (ms) after which a lock held by a dead PID is considered stale. Default: 30000 */
     staleLockMs?: number;
-    /** Age (ms) an incomplete or unreadable lock payload must reach before it is reaped. Default: staleLockMs */
-    incompleteGraceMs?: number;
-    /** Files holding PIDs of subprocesses owned by the lock holder; a live PID or fresh non-PID marker keeps the lock held. */
-    relatedPidFiles?: string[];
 }
 /**
  * Derive the lock file path from a data file path.

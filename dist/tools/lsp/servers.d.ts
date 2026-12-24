@@ -25,8 +25,6 @@ export declare function resolvePythonServer(): LspServerConfig;
  * Check if a command exists in PATH
  */
 export declare function commandExists(command: string): boolean;
-/** Non-blocking variant of commandExists for async callers such as the shared daemon. */
-export declare function commandExistsAsync(command: string): Promise<boolean>;
 /**
  * Get the LSP server config for a file based on its extension.
  * When workspaceRoot is provided, TypeScript files prefer a project-local
@@ -36,9 +34,9 @@ export declare function getServerForFile(filePath: string, workspaceRoot?: strin
 /**
  * Get all available servers (installed and not installed)
  */
-export declare function getAllServers(): Promise<Array<LspServerConfig & {
+export declare function getAllServers(): Array<LspServerConfig & {
     installed: boolean;
-}>>;
+}>;
 /**
  * Get the appropriate server for a language
  */

@@ -8,16 +8,10 @@ import { dirname, join } from 'node:path';
 import { checkIncompleteTasks } from '../hooks/todo-continuation/index.js';
 import { readRegularFile } from '../../scripts/lib/regular-file.mjs';
 import { getClaudeConfigDir } from '../utils/config-dir.js';
-import { getOmcRoot, resolveSessionStateAnchor } from './worktree-paths.js';
+import { getOmcRoot } from './worktree-paths.js';
 /** The key of the main thread's list (MAIN in the library). */
 const MAIN_KEY = 'main';
-const LIST_ENV_NAMES = [
-    'OMC_TASK_LIST',
-    'OMC_TASK_LIST_LOG_DIR',
-    'OMC_TASK_JOURNAL',
-    'OMC_TASK_JOURNAL_RETAIN_ROWS',
-    'OMC_TASK_JOURNAL_RETAIN_DAYS',
-];
+const LIST_ENV_NAMES = ['OMC_TASK_LIST', 'OMC_TASK_LIST_LOG_DIR'];
 // The library is imported only where it is used, so the HUD loads it for users who opted in and nobody else.
 const listLibrary = () => import('../../scripts/lib/jev-task-list.mjs');
 function readSettingsObject() {
@@ -44,11 +38,10 @@ function jsonFileNames(dir) {
     }
 }
 /**
- * The environment the list library reads. The list names, the journal switch and the journal retention values come from the
- * process environment and, when that leaves them empty, from the env block of `settings` (default: settings.json of the
- * Claude Code configuration directory; null when there is no settings file), the same block the hooks get from Claude Code.
- * Without a log directory it is the task-list directory of the project's state root, the directory the hooks use (hookEnv).
- * Unlike jevEnvironment this keeps only the names in LIST_ENV_NAMES.
+ * The environment the list library reads. OMC_TASK_LIST and OMC_TASK_LIST_LOG_DIR come from the process environment and,
+ * when that leaves them empty, from the env block of `settings` (default: settings.json of the Claude Code configuration
+ * directory; null when there is no settings file). Without a log directory it is the task-list directory of the project's
+ * state root, the directory the hooks use (hookEnv). Unlike jevEnvironment this keeps the two list names only.
  */
 export function taskListEnv(cwd, processEnv = process.env, settings) {
     const block = settingsEnvBlock(settings === undefined ? readSettingsObject() : settings);
@@ -58,9 +51,8 @@ export function taskListEnv(cwd, processEnv = process.env, settings) {
         if (!env[name] && (typeof value === 'string' || typeof value === 'number'))
             env[name] = String(value);
     }
-    if (!env.OMC_TASK_LIST_LOG_DIR) {
-        env.OMC_TASK_LIST_LOG_DIR = join(getOmcRoot(resolveSessionStateAnchor(cwd, env), env), 'state', 'task-list');
-    }
+    if (!env.OMC_TASK_LIST_LOG_DIR)
+        env.OMC_TASK_LIST_LOG_DIR = join(getOmcRoot(cwd, env), 'state', 'task-list');
     return env;
 }
 /**

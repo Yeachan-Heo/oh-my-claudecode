@@ -378,11 +378,7 @@ export function claudeDialogFocus(captured, kind) {
         return null;
     if (lines.slice(no + 2).some((line) => patternsFor('claude').idlePromptLine.test(line)))
         return 'stale';
-    const noFocused = /^\s*❯/.test(lines[no] ?? '');
-    const yesFocused = /^\s*❯/.test(yes);
-    if (noFocused === yesFocused)
-        return null;
-    return yesFocused ? 'second' : 'first';
+    return /^\s*❯/.test(yes) ? 'second' : 'first';
 }
 export function paneHasTrustPrompt(captured, provider) {
     return detectPaneTrustPromptKind(captured, provider) !== null;

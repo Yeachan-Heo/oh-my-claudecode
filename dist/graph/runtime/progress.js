@@ -22,14 +22,8 @@ export function renderProgressEvent(event) {
             return `[run] ${event.run_id} — ${event.goal}`;
         case "replayed":
             return `[replay] ${event.records} record(s) @ epoch ${event.epoch}`;
-        case "activation_started": {
-            const notes = [
-                event.when === "unavailable" ? "when unavailable" : undefined,
-                event.skipped ? "skipped by when" : undefined,
-            ].filter((note) => note !== undefined);
-            const suffix = notes.length > 0 ? ` (${notes.join(", ")})` : "";
-            return `[node] ${event.node_id} attempt #${event.attempt_no} started${suffix}`;
-        }
+        case "activation_started":
+            return `[node] ${event.node_id} attempt #${event.attempt_no} started`;
         case "node_result":
             return `[${OUTCOME_TAGS[event.outcome]}] ${event.node_id}`;
         case "run_ended":

@@ -12,7 +12,6 @@
 import { createHash, randomUUID } from 'crypto';
 import { z } from 'zod';
 import { redactTokens } from '../../notifications/redact.js';
-import { cronPathname, } from './core.js';
 const COMPATIBILITY_DATE = '2026-11-01';
 /** Payload per assets upload request, before base64 encoding. */
 const BATCH_BYTES = 15 * 1024 * 1024;
@@ -138,17 +137,6 @@ async function uploadAssets(cloudflare, script, files) {
 }
 /** The provider's own resource for a binding, derived from the script and the binding name, so it never changes. */
 const resourceName = (script, binding) => `${script}-${binding.toLowerCase().replace(/[^a-z0-9]+/g, '-')}`.slice(0, 63).replace(/-+$/, '');
-/** Every item of a list endpoint: Cloudflare answers one page at a time, so pages are read until one comes back empty. */
-async function listAll(cloudflare, path) {
-    const items = [];
-    const separator = path.includes('?') ? '&' : '?';
-    for (let page = 1;; page++) {
-        const batch = await cloudflare.api('GET', `${path}${separator}page=${page}&per_page=100`);
-        if (batch.length === 0)
-            return items;
-        items.push(...batch);
-    }
-}
 /** Creates the resource, or adopts the one an earlier, failed publish left under the same name. */
 async function provision(cloudflare, kind, name) {
     try {
@@ -168,11 +156,11 @@ async function provision(cloudflare, kind, name) {
 }
 async function find(cloudflare, kind, name) {
     if (kind === 'sqlite') {
-        const databases = await listAll(cloudflare, `/d1/database?name=${encodeURIComponent(name)}`);
+        const databases = await cloudflare.api('GET', `/d1/database?name=${encodeURIComponent(name)}`);
         return databases.find((database) => database.name === name)?.uuid;
     }
     if (kind === 'kv') {
-        const namespaces = await listAll(cloudflare, '/storage/kv/namespaces');
+        const namespaces = await cloudflare.api('GET', '/storage/kv/namespaces');
         return namespaces.find((namespace) => namespace.title === name)?.id;
     }
     try {
@@ -195,9 +183,7 @@ async function migrate(cloudflare, database, files) {
     for (const file of files) {
         if (applied.has(file.name))
             continue;
-        // A file that already ends with ';' is sent as before; only a file without a terminator (or ending in a comment) gets one.
-        const terminated = file.sql.trimEnd().endsWith(';') ? file.sql : `${file.sql}\n;`;
-        await query(`${terminated}\nINSERT INTO d1_migrations (name) VALUES ('${file.name.replaceAll("'", "''")}');`).catch((error) => {
+        await query(`${file.sql}\nINSERT INTO d1_migrations (name) VALUES ('${file.name.replaceAll("'", "''")}');`).catch((error) => {
             const reason = error instanceof Error ? error.message : String(error);
             throw new Error(`Migration ${file.name} failed, so the new server was not deployed: ${reason}`);
         });
@@ -219,17 +205,14 @@ function entryModule(server, origin, crons) {
         paths.push(cron.path ?? null);
         targets[cron.schedule] = paths;
     }
-    // The guard compares pathnames, as a request carries them. The scheduled call keeps the query.
-    const guarded = crons.flatMap((cron) => (cron.path === undefined ? [] : [cronPathname(cron.path)]));
     return [
         `import user from "./${APP}";`,
         `const origin = ${JSON.stringify(origin)};`,
         `const crons = ${JSON.stringify(targets)};`,
         `const secret = ${JSON.stringify(randomUUID())};`,
         'const header = "x-omc-cron";',
-        'const safeDecode = (path) => { try { return decodeURIComponent(path); } catch { return path; } };',
-        'const normalize = (path) => safeDecode(path).replace(/\\/+/g, "/").replace(/(.)\\/$/, "$1").toLowerCase();',
-        `const paths = new Set(${JSON.stringify(guarded)}.map(normalize));`,
+        'const normalize = (path) => decodeURIComponent(path).replace(/\\/+/g, "/").replace(/(.)\\/$/, "$1").toLowerCase();',
+        'const paths = new Set(Object.values(crons).flat().filter((path) => path !== null).map(normalize));',
         'const invoke = (method, input, env, ctx) =>',
         '  typeof user === "function" ? new user(ctx, env)[method](input) : user[method](input, env, ctx);',
         'const worker = {',
@@ -254,7 +237,7 @@ function entryModule(server, origin, crons) {
         '        await invoke("scheduled", controller, env, ctx);',
         '        continue;',
         '      }',
-        '      const response = await worker.fetch(new Request(new URL(origin + path), { headers: { [header]: secret } }), env, ctx);',
+        '      const response = await worker.fetch(new Request(new URL(path, origin), { headers: { [header]: secret } }), env, ctx);',
         '      if (!response.ok) throw new Error(path + " answered " + response.status);',
         '    }',
         '  },',

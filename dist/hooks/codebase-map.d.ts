@@ -15,8 +15,6 @@ export interface CodebaseMapOptions {
     ignorePatterns?: string[];
     /** Whether to include package.json metadata. Default: true */
     includeMetadata?: boolean;
-    /** Leave symbolic links out of the map instead of following them. Default: false */
-    skipSymlinks?: boolean;
 }
 export interface CodebaseMapResult {
     /** The formatted codebase map string */
@@ -40,7 +38,7 @@ export declare function shouldSkipEntry(name: string, isDir: boolean, ignorePatt
  */
 export declare function buildTree(dir: string, depth: number, maxDepth: number, fileCount: {
     value: number;
-}, maxFiles: number, ignorePatterns: string[], skipSymlinks?: boolean): TreeNode[];
+}, maxFiles: number, ignorePatterns: string[]): TreeNode[];
 /**
  * Render a tree of nodes to ASCII art lines.
  */

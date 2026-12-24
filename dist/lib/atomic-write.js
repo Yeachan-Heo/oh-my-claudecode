@@ -444,52 +444,8 @@ export function atomicWriteFileSync(filePath, content, hooks, operations) {
         }
     }
 }
-/** Longest chain of dangling symlinks followed when resolving a user file path (the kernel's own limit). */
-const MAX_DANGLING_LINK_HOPS = 40;
-/**
- * The path a write to a user file lands in. A symlink is followed to its target so the link survives.
- * A dangling link is followed hop by hop, each relative target resolved against the real directory that
- * holds its link, until the path it names is not a symlink; that path is where the target is created.
- * Any other path is returned as is.
- */
-export function userFileWriteTarget(filePath) {
-    if (!isSymbolicLinkAt(filePath))
-        return filePath;
-    try {
-        return fsSync.realpathSync(filePath);
-    }
-    catch {
-        // Dangling: the link names a path that does not exist, so follow the chain below.
-    }
-    let link = filePath;
-    for (let hops = 0; hops < MAX_DANGLING_LINK_HOPS; hops++) {
-        const next = path.resolve(fsSync.realpathSync(path.dirname(link)), fsSync.readlinkSync(link));
-        if (!isSymbolicLinkAt(next))
-            return next;
-        link = next;
-    }
-    throw new Error(`too many levels of symbolic links: ${filePath}`);
-}
-function isSymbolicLinkAt(filePath) {
-    try {
-        return fsSync.lstatSync(filePath).isSymbolicLink();
-    }
-    catch {
-        return false;
-    }
-}
 /** `rename` errors that mean Windows refused to replace a file another process holds open. */
 const RENAME_REFUSAL_CODES = new Set(["EPERM", "EBUSY", "EACCES"]);
-/** `rename` errors on POSIX when the target is a mount point (EBUSY) or lies on another filesystem (EXDEV). */
-const MOUNT_RENAME_REFUSAL_CODES = new Set(["EBUSY", "EXDEV"]);
-function canWriteInPlace(code, stage, allowInPlace) {
-    if (stage.renameReached) {
-        if (process.platform === "win32")
-            return RENAME_REFUSAL_CODES.has(code);
-        return allowInPlace && MOUNT_RENAME_REFUSAL_CODES.has(code);
-    }
-    return allowInPlace && !stage.tempFileReady && (code === "EACCES" || code === "EPERM");
-}
 /**
  * Windows fallback for a refused rename: write the new content into the existing
  * file. The previous content is read into memory first and written back if the
@@ -542,12 +498,13 @@ function writeUserFileInPlaceSync(target, content, identity) {
  * other hard links (the rename would split them), or that was replaced or
  * modified after `expected` was read.
  *
- * Returns `{ fallback: true }` when the content was written into the existing file instead of
- * being renamed over it; that path is not atomic. Windows does this for any refused rename. Other
- * platforms do it only with `options.allowInPlace`, for the refusals listed on UserFileReplaceOptions.
+ * Returns `{ fallback: true }` when Windows refused the rename and the content
+ * was written into the existing file instead; that path is not atomic.
  */
-export function atomicReplaceUserFileSync(filePath, content, expected, testHooks, options) {
-    const target = userFileWriteTarget(filePath);
+export function atomicReplaceUserFileSync(filePath, content, expected, testHooks) {
+    const target = fsSync.lstatSync(filePath).isSymbolicLink()
+        ? fsSync.realpathSync(filePath)
+        : filePath;
     const stats = fsSync.lstatSync(target, { bigint: true });
     if (!stats.isFile()) {
         throw new Error(`target is not a regular file: ${target}`);
@@ -570,14 +527,13 @@ export function atomicReplaceUserFileSync(filePath, content, expected, testHooks
     if (stats.mtimeMs !== expected.mtimeMs) {
         throw new Error(`target was modified after it was read: ${target}`);
     }
-    const mode = testHooks?.mode ?? (Number(stats.mode) & 0o7777);
+    const mode = Number(stats.mode) & 0o7777;
     const uid = Number(stats.uid);
     const gid = Number(stats.gid);
-    const stage = { tempFileReady: false, renameReached: false };
+    let renameReached = false;
     try {
         atomicWriteFileSync(target, content, {
             beforeRename: ({ fd }) => {
-                stage.tempFileReady = true;
                 testHooks?.beforeTargetRecheck?.();
                 // The temporary file is private (0600); give it the target's mode and owner
                 // so the published file keeps them.
@@ -595,20 +551,18 @@ export function atomicReplaceUserFileSync(filePath, content, expected, testHooks
                     !sameFileIdentity(fileIdentityOf(currentDir), fileIdentityOf(dirStats))) {
                     throw new Error(`target was replaced: ${target}`);
                 }
-                stage.renameReached = true;
+                renameReached = true;
             },
         });
     }
     catch (error) {
-        // Only the refusals canWriteInPlace names take the in-place path; errors from the
-        // checks and hooks are rethrown.
+        // Only a refusal raised by the rename itself takes the in-place path; errors
+        // from earlier steps (temporary file, checks, hooks) are rethrown.
         const code = error.code ?? "";
-        if (!canWriteInPlace(code, stage, options?.allowInPlace === true)) {
+        if (!renameReached || process.platform !== "win32" || !RENAME_REFUSAL_CODES.has(code)) {
             throw error;
         }
         writeUserFileInPlaceSync(target, content, fileIdentityOf(stats));
-        if (testHooks?.mode !== undefined)
-            fsSync.chmodSync(target, testHooks.mode);
         return { fallback: true };
     }
     return { fallback: false };

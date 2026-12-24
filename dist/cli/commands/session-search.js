@@ -1,6 +1,8 @@
 import chalk from 'chalk';
-import { terminalText } from '../../lib/terminal-text.js';
 import { searchSessionHistory, } from '../../features/session-history-search/index.js';
+function terminalText(value) {
+    return value.replace(/[\x00-\x1f\x7f-\x9f]/g, character => `\\x${character.charCodeAt(0).toString(16).padStart(2, '0')}`);
+}
 function formatTimestamp(timestamp) {
     if (!timestamp)
         return 'unknown time';
@@ -39,7 +41,6 @@ export async function sessionSearchCommand(query, options, logger = console) {
         since: options.since,
         project: options.project,
         workspaceOnly: options.workspaceOnly,
-        includeArchived: options.includeArchived,
         caseSensitive: options.caseSensitive,
         contextChars: options.context,
         workingDirectory: options.workingDirectory,

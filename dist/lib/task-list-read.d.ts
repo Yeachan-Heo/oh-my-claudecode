@@ -1,11 +1,10 @@
 import type { TodoItem } from '../hud/types.js';
 import type { TaskListItem, TaskListRecord } from '../../scripts/lib/jev-task-list.mjs';
 /**
- * The environment the list library reads. The list names, the journal switch and the journal retention values come from the
- * process environment and, when that leaves them empty, from the env block of `settings` (default: settings.json of the
- * Claude Code configuration directory; null when there is no settings file), the same block the hooks get from Claude Code.
- * Without a log directory it is the task-list directory of the project's state root, the directory the hooks use (hookEnv).
- * Unlike jevEnvironment this keeps only the names in LIST_ENV_NAMES.
+ * The environment the list library reads. OMC_TASK_LIST and OMC_TASK_LIST_LOG_DIR come from the process environment and,
+ * when that leaves them empty, from the env block of `settings` (default: settings.json of the Claude Code configuration
+ * directory; null when there is no settings file). Without a log directory it is the task-list directory of the project's
+ * state root, the directory the hooks use (hookEnv). Unlike jevEnvironment this keeps the two list names only.
  */
 export declare function taskListEnv(cwd: string, processEnv?: NodeJS.ProcessEnv, settings?: unknown): NodeJS.ProcessEnv;
 /**

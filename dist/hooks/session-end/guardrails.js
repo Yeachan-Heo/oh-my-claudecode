@@ -28,7 +28,7 @@ export function dailyChainLimit() {
  * boundary: word chars, dot, hyphen only — no separators, no traversal.
  */
 export const INTENT_ID_PATTERN = /^[\w.-]{1,256}$/;
-/** Long-lived serial lock: a live owner keeps it held; isLockStale reaps it only when the owner is dead or its PID was reused (start identity differs, same PID namespace). */
+/** Long-lived serial lock: a live owner is never stale (isLockStale requires a dead pid). */
 const SERIAL_STALE_MS = 24 * 60 * 60 * 1000;
 /** Local calendar day key, e.g. 2026-09-28. */
 export function chainDayKey(now = new Date()) {
@@ -43,29 +43,16 @@ function factoryStateDir(stateRoot) {
 function usagePath(stateRoot) {
     return join(factoryStateDir(stateRoot), "chain-usage.json");
 }
-/** Stop-marker path, or null for an intentId outside the charset (fail closed, no fs access). */
 function stopMarkerPath(intentId, stateRoot) {
-    if (!INTENT_ID_PATTERN.test(intentId))
-        return null;
     return join(factoryStateDir(stateRoot), `chain-${intentId}.stopped.json`);
 }
-/**
- * Null-prototype object: an intentId of "__proto__" must become an own key,
- * not a write to the prototype (which JSON.stringify would then drop).
- * A corrupt file or a non-object JSON value (e.g. "null") reads as empty.
- */
 function readUsageFile(stateRoot) {
-    const usage = Object.create(null);
     try {
-        const parsed = JSON.parse(readFileSync(usagePath(stateRoot), "utf-8"));
-        if (parsed !== null && typeof parsed === "object" && !Array.isArray(parsed)) {
-            Object.assign(usage, parsed);
-        }
+        return JSON.parse(readFileSync(usagePath(stateRoot), "utf-8"));
     }
     catch {
-        /* missing or unreadable: start from empty */
+        return {};
     }
-    return usage;
 }
 /**
  * Claim the right to launch the next chained session for an intent.
@@ -125,11 +112,6 @@ export function acquireChainSlot(intentId, stateRoot, now = new Date()) {
         writeFileSync(usagePath(stateRoot), JSON.stringify(usage, null, 2));
         return { allowed: true, intentId, serialLock, dateKey, linkIndex: count + 1 };
     }
-    catch (err) {
-        // Any throw after the serial lock is taken must free it, or the chain stays locked for 24 h.
-        releaseFileLockSync(serialLock);
-        throw err;
-    }
     finally {
         releaseFileLockSync(usageLock);
     }
@@ -144,7 +126,7 @@ export function releaseChainSlot(permit) {
 /** Read the audit marker left by a daily-cap rejection, if any. */
 export function readChainStopMarker(intentId, stateRoot) {
     const p = stopMarkerPath(intentId, stateRoot);
-    if (p === null || !existsSync(p))
+    if (!existsSync(p))
         return null;
     try {
         return JSON.parse(readFileSync(p, "utf-8"));
@@ -155,20 +137,14 @@ export function readChainStopMarker(intentId, stateRoot) {
 }
 /** Remove a chain's stop marker (after a human re-opens the chain). */
 export function clearChainStopMarker(intentId, stateRoot) {
-    const p = stopMarkerPath(intentId, stateRoot);
-    if (p === null)
-        return;
     try {
-        unlinkSync(p);
+        unlinkSync(stopMarkerPath(intentId, stateRoot));
     }
     catch {
         /* already gone */
     }
 }
 function writeStopMarker(marker, stateRoot) {
-    const p = stopMarkerPath(marker.intentId, stateRoot);
-    if (p === null)
-        throw new Error(`invalid intentId for stop marker: ${marker.intentId}`);
     mkdirSync(factoryStateDir(stateRoot), { recursive: true });
-    writeFileSync(p, JSON.stringify(marker, null, 2));
+    writeFileSync(stopMarkerPath(marker.intentId, stateRoot), JSON.stringify(marker, null, 2));
 }

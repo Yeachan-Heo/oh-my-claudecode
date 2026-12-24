@@ -5,7 +5,7 @@
  * to help Claude recover gracefully.
  */
 import * as fs from 'fs';
-import { TOKEN_LIMIT_PATTERNS, TOKEN_LIMIT_KEYWORDS, CONTEXT_LIMIT_RECOVERY_MESSAGE, CONTEXT_LIMIT_SHORT_MESSAGE, RECOVERY_FAILED_MESSAGE, DEBUG, DEBUG_FILE, } from './constants.js';
+import { TOKEN_LIMIT_PATTERNS, TOKEN_LIMIT_KEYWORDS, CONTEXT_LIMIT_RECOVERY_MESSAGE, CONTEXT_LIMIT_SHORT_MESSAGE, NON_EMPTY_CONTENT_RECOVERY_MESSAGE, RECOVERY_FAILED_MESSAGE, DEBUG, DEBUG_FILE, } from './constants.js';
 import { RETRY_CONFIG } from './types.js';
 function debugLog(...args) {
     if (DEBUG) {
@@ -79,12 +79,30 @@ function extractTokensFromMessage(message) {
     return null;
 }
 /**
+ * Extract message index from error text
+ */
+function extractMessageIndex(text) {
+    const match = text.match(/messages\.(\d+)/);
+    if (match) {
+        return parseInt(match[1], 10);
+    }
+    return undefined;
+}
+/**
  * Parse an error to detect if it's a token limit error
  * @deprecated no replacement; removal in the next major
  */
 export function parseTokenLimitError(err) {
     // Handle string errors
     if (typeof err === 'string') {
+        if (err.toLowerCase().includes('non-empty content')) {
+            return {
+                currentTokens: 0,
+                maxTokens: 0,
+                errorType: 'non-empty content',
+                messageIndex: extractMessageIndex(err),
+            };
+        }
         if (isTokenLimitError(err)) {
             const tokens = extractTokensFromMessage(err);
             return {
@@ -196,6 +214,15 @@ export function parseTokenLimitError(err) {
             };
         }
     }
+    // Check for non-empty content error
+    if (combinedText.toLowerCase().includes('non-empty content')) {
+        return {
+            currentTokens: 0,
+            maxTokens: 0,
+            errorType: 'non-empty content',
+            messageIndex: extractMessageIndex(combinedText),
+        };
+    }
     // Generic token limit error
     if (isTokenLimitError(combinedText)) {
         return {
@@ -244,6 +271,13 @@ function generateRecoveryMessage(parsed, state, config) {
         return {
             message: config.customMessages.context_window_limit,
             errorType: parsed?.errorType,
+        };
+    }
+    // Handle non-empty content error
+    if (parsed?.errorType?.includes('non-empty content')) {
+        return {
+            message: NON_EMPTY_CONTENT_RECOVERY_MESSAGE,
+            errorType: 'non-empty content',
         };
     }
     // Check retry limits

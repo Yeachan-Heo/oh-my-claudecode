@@ -9,6 +9,6 @@
  * the content hash, the D1 migrations recorded as Wrangler does, the resource adoption after a failed create, the
  * entry module with its cron guard, and the delete of the Worker only. Written for OMC.
  */
-import { type ArtifactProvider } from './core.js';
+import type { ArtifactProvider } from './core.js';
 /** The provider, or undefined without CLOUDFLARE_ACCOUNT_ID and CLOUDFLARE_API_TOKEN. */
 export declare function cloudflareProvider(env: NodeJS.ProcessEnv): ArtifactProvider | undefined;

@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { lstat, mkdir, readFile, readdir, rename, rm, unlink, writeFile } from 'node:fs/promises';
 import { basename, dirname, join, resolve } from 'node:path';
 import { TEAM_NAME_SAFE_PATTERN } from './contracts.js';
-import { canonicalTeamStatePath, teamIdentityCwd, canonicalTeamStateRoot, assertTeamStatePathSafe, assertTeamStatePathSafeSync, teamInstanceLifecycleLockPath, teamWorkspaceHash, TeamPaths, } from './state-paths.js';
+import { canonicalTeamCwd, canonicalTeamStatePath, canonicalTeamStateRoot, assertTeamStatePathSafe, assertTeamStatePathSafeSync, teamInstanceLifecycleLockPath, teamWorkspaceHash, TeamPaths, } from './state-paths.js';
 import { withProcessIdentityFileLock } from './process-identity-lock.js';
 import { currentProcessStartIdentity, isProcessIdentityDead, isValidProcessStartIdentity, } from './team-owner-epoch.js';
 import { isValidTeamInstanceId } from './types.js';
@@ -43,7 +43,7 @@ function validateCwd(cwd) {
     if (typeof cwd !== 'string' || cwd.trim().length === 0) {
         fail('team_instance_cwd_invalid', 'invalid_cwd');
     }
-    return teamIdentityCwd(cwd);
+    return canonicalTeamCwd(cwd);
 }
 function validateInstanceId(instanceId) {
     if (!isValidTeamInstanceId(instanceId))
@@ -94,7 +94,7 @@ function canonicalPath(path) {
 function sameBinding(a, b) {
     return a.instance_id === b.instance_id
         && a.team_name === b.team_name
-        && teamIdentityCwd(a.cwd) === b.cwd
+        && canonicalTeamCwd(a.cwd) === b.cwd
         && a.workspace_hash === b.workspace_hash
         && canonicalTeamStatePath(b.cwd, a.state_root) === canonicalPath(b.state_root);
 }
@@ -305,7 +305,7 @@ function isValidReservation(value) {
         || !isTimestamp(value.created_at)
         || !isTimestamp(value.updated_at))
         return false;
-    const recordCwd = teamIdentityCwd(value.cwd);
+    const recordCwd = canonicalTeamCwd(value.cwd);
     const recordBinding = {
         instance_id: value.instance_id,
         team_name: value.team_name,
@@ -349,7 +349,7 @@ function isValidCleanupRecord(value, binding) {
     const expected = expectedPaths(binding);
     return value.instance_id === binding.instance_id
         && value.team_name === binding.team_name
-        && teamIdentityCwd(value.cwd) === binding.cwd
+        && canonicalTeamCwd(value.cwd) === binding.cwd
         && canonicalTeamStatePath(binding.cwd, value.state_root) === canonicalPath(binding.state_root)
         && canonicalTeamStatePath(binding.cwd, value.detached_root) === canonicalPath(expected.detached)
         && canonicalTeamStatePath(binding.cwd, value.receipt_path) === expected.cleanup;
@@ -369,7 +369,7 @@ function identityFromDocument(value, binding) {
         fail('team_instance_state_corrupt', 'invalid_team_instance_id');
     }
     if (value.leader_cwd !== undefined) {
-        if (typeof value.leader_cwd !== 'string' || teamIdentityCwd(value.leader_cwd) !== binding.cwd) {
+        if (typeof value.leader_cwd !== 'string' || canonicalTeamCwd(value.leader_cwd) !== binding.cwd) {
             fail('team_instance_mismatch', 'team_cwd_binding_mismatch');
         }
     }
@@ -416,11 +416,11 @@ async function inspectTeamState(binding) {
     }
     if (identities.length === 0)
         fail('team_instance_state_unknown', 'team_state_identity_missing');
-    if (new Set(identities).size !== 1)
-        fail('team_instance_state_corrupt', 'team_state_identity_conflict');
     if (identities.some(identity => identity !== binding.instance_id.toLowerCase())) {
         fail('team_instance_newer_instance', 'team_instance_identity_mismatch');
     }
+    if (new Set(identities).size !== 1)
+        fail('team_instance_state_corrupt', 'team_state_identity_conflict');
     return { observed_state: 'bound', instance_id: identities[0] };
 }
 function bindingFromInput(input, requireInstanceId) {
@@ -523,12 +523,12 @@ export function reserveTeamInstance(input, options = {}) {
     return withTeamInstanceLifecycleLock(binding.cwd, binding.team_name, () => reserveTeamInstanceUnderLock({ teamName: binding.team_name, cwd: binding.cwd, instanceId: binding.instance_id }, options), options.timeoutMs);
 }
 /** Return the minimal config projection safe to write before startup effects. */
-export function buildTeamInstancePendingConfig(input, leaderCwd) {
+export function buildTeamInstancePendingConfig(input) {
     const binding = bindingFromBoundInput(input);
     return {
         name: binding.team_name,
         instance_id: binding.instance_id,
-        leader_cwd: leaderCwd,
+        leader_cwd: binding.cwd,
         team_state_root: binding.state_root,
         lifecycle_state: 'starting',
     };

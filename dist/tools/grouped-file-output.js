@@ -8,10 +8,6 @@ import { probeGitTopLevel } from '../lib/worktree-paths.js';
 export function isGroupedOutputEnabled() {
     return process.env.OMC_GROUPED_OUTPUT === '1';
 }
-/** The output settings of this process. Calls that run here use them; a call from a shared daemon carries its own. */
-export function currentOutputContext() {
-    return { groupedOutput: isGroupedOutputEnabled(), cwd: process.cwd() };
-}
 /**
  * Root for relative paths: the git top level of the working directory, or the
  * working directory itself when it is not inside a repository.

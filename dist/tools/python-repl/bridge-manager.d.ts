@@ -71,13 +71,6 @@ export declare function spawnBridgeServer(sessionId: string, projectDir?: string
  */
 export declare function ensureBridge(sessionId: string, projectDir?: string): Promise<BridgeMeta>;
 /**
- * Return the metadata of a live bridge for the session, or null.
- *
- * Read-only counterpart of ensureBridge: it applies the same identity and
- * socket checks but never spawns a bridge and never deletes metadata.
- */
-export declare function findLiveBridge(sessionId: string): Promise<BridgeMeta | null>;
-/**
  * Terminate a bridge process with signal escalation.
  *
  * Escalation order:

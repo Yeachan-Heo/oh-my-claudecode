@@ -19,7 +19,7 @@ const HARD_RISK_ENTRYPOINTS = new Map([
     ['pre-tool-enforcer.mjs', 'destructive-mutation'],
     ['permission-handler.mjs', 'security-boundary'],
 ]);
-const ENTRYPOINT_RE = /scripts\/([A-Za-z0-9._-]+\.mjs)"?((?:\s[^"]*)?)$/;
+const ENTRYPOINT_RE = /scripts\/([A-Za-z0-9._-]+\.mjs)((?:"|\s)[^"]*)?$/;
 const EXEC_SCRIPT_RE = /^[A-Za-z0-9._-]+\.mjs$/;
 /**
  * Parse an installed hook into entrypoint basename + trailing args.
@@ -61,22 +61,17 @@ export function buildHookRegistry(hooksJson) {
     for (const [event, groups] of Object.entries(hooksJson)) {
         if (!HOOK_EVENTS.includes(event))
             continue;
-        // Several groups may share a matcher, so `order` keeps counting across them.
-        const nextOrder = new Map();
-        for (const [groupIndex, group] of groups.entries()) {
-            for (const hook of group.hooks) {
-                const order = nextOrder.get(group.matcher) ?? 0;
-                nextOrder.set(group.matcher, order + 1);
+        for (const group of groups) {
+            group.hooks.forEach((hook, order) => {
                 const parsed = parseEntrypointCommand(hook.command, hook.args);
                 if (!parsed)
-                    continue;
+                    return;
                 const riskClass = riskClassForEntrypoint(parsed.entrypoint);
                 entries.push({
                     id: entryId(event, group.matcher, parsed.entrypoint, parsed.args),
                     event: event,
                     matcher: group.matcher,
                     order,
-                    groupIndex,
                     entrypoint: parsed.entrypoint,
                     args: parsed.args,
                     timeoutMs: (hook.timeout ?? 0) * 1000,
@@ -84,7 +79,7 @@ export function buildHookRegistry(hooksJson) {
                     riskClass,
                     failMode: failModeForRisk(riskClass),
                 });
-            }
+            });
         }
     }
     return entries;
@@ -133,7 +128,5 @@ export function selectApplicableEntries(registry, event, matcherInput) {
         (e.matcher === '*' ||
             (matcherInput !== undefined &&
                 e.matcher.split('|').includes(matcherInput))))
-        .sort((a, b) => (a.groupIndex ?? 0) - (b.groupIndex ?? 0) ||
-        a.order - b.order ||
-        a.id.localeCompare(b.id));
+        .sort((a, b) => a.order - b.order || a.id.localeCompare(b.id));
 }

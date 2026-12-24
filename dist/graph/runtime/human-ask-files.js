@@ -88,7 +88,7 @@ export function publishAnswerFiles(runDir, activationId, answer, publish) {
     const artifactsPath = join(realpathSync(runDir.path), ARTIFACTS_DIR);
     const published = { ...answer };
     const sources = publish.flatMap((field) => {
-        const value = Object.hasOwn(answer, field) ? answer[field] : undefined;
+        const value = answer[field];
         if (value === undefined)
             return [];
         if (typeof value !== "object") {
@@ -157,7 +157,7 @@ export function publishAnswerFiles(runDir, activationId, answer, publish) {
  */
 export function removePublishedFiles(runDir, answer, publish) {
     const names = publish.flatMap((field) => {
-        const value = Object.hasOwn(answer, field) ? answer[field] : undefined;
+        const value = answer[field];
         return typeof value === "object" ? [basename(value.path)] : [];
     });
     if (names.length === 0)

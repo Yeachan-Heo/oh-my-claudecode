@@ -4,11 +4,9 @@
  * CLAUDE_CODE_SESSION_ID that the host sets in Bash. The list directory comes from taskListEnv, so a value set only in the env block of
  * settings.json is found too.
  */
-import { randomBytes } from 'node:crypto';
-import { appendFileSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { readFileSync, writeFileSync } from 'node:fs';
 import { resolve } from 'node:path';
-import { ITEMS_MAX, MAIN, PHASE_MAX, listPath, pruneJournal, readJournal, recordListCall, updateRejection } from '../../../scripts/lib/jev-task-list.mjs';
-import { startTaskEventsServer } from '../../lib/task-events-server.js';
+import { ITEMS_MAX, MAIN, PHASE_MAX, listPath, recordListCall, updateRejection } from '../../../scripts/lib/jev-task-list.mjs';
 import { listSessionKeys, readAgentList, taskListEnv, } from '../../lib/task-list-read.js';
 const LIST_TOOL = 'mcp__plugin_oh-my-claudecode_t__task_list';
 /** The longest text of a task the storage takes (the list tool refuses a longer one). */
@@ -39,44 +37,6 @@ function compareKeys(a, b) {
     if (b === MAIN)
         return 1;
     return a < b ? -1 : 1;
-}
-/**
- * Runs a command that writes records: to `options.write` when given, else to stdout. Stdout holds one error listener and one drain listener for the
- * whole run: a reader that closed the pipe (EPIPE) reports it on the stream, possibly after a write that returned true. A write resolves once the
- * stream has room for the next batch (backpressure), and rejects with the stream's error once the stream has failed.
- */
-function toSink(options, run) {
-    if (options.write)
-        return run(options.write);
-    const stdout = process.stdout;
-    let broken = null;
-    let wake = null;
-    const onDrain = () => wake?.();
-    const onError = (error) => {
-        broken = error;
-        wake?.(error);
-    };
-    stdout.on('drain', onDrain);
-    stdout.on('error', onError);
-    const write = (text) => {
-        if (broken !== null)
-            return Promise.reject(broken);
-        if (stdout.write(text))
-            return Promise.resolve();
-        return new Promise((resolve, reject) => {
-            wake = (error) => {
-                wake = null;
-                if (error)
-                    reject(error);
-                else
-                    resolve();
-            };
-        });
-    };
-    return run(write).finally(() => {
-        stdout.off('drain', onDrain);
-        stdout.off('error', onError);
-    });
 }
 function renderList(record) {
     const done = record.items.filter((item) => item.status === 'completed').length;
@@ -272,8 +232,6 @@ export async function tasksCommand(argv, options = {}) {
         return listLists(options, cwd, env);
     const [action, ...words] = argv;
     const value = words.join(' ').trim();
-    if (action === 'events')
-        return eventsCommand(words, cwd, env, options);
     if (action === 'export')
         return exportMainList(value, cwd, env, options);
     if (action === 'import')
@@ -281,172 +239,6 @@ export async function tasksCommand(argv, options = {}) {
     if (EDITS.includes(action) && value !== '')
         return editMainList(action, value, cwd, env, options);
     return { code: 1, stdout: USAGE };
-}
-const EVENTS_USAGE = 'Usage: omc tasks events [tail [--since N] [--limit N] [--follow] [--exit-on-stdin-eof] | export [file] | prune | serve [--port N]]';
-const FOLLOW_MS = 1000;
-const LIMIT_DEFAULT = 1000;
-const LIMIT_MAX = 10000;
-/** A number option in its range, or the fallback when the option is absent; null when it is not a number in range. */
-function numberOption(value, fallback, min, max) {
-    if (value === undefined)
-        return fallback;
-    if (!/^\d{1,15}$/.test(value))
-        return null;
-    const n = Number(value);
-    return n >= min && n <= max ? n : null;
-}
-/** The refusal of a checkpoint below the retained window: code 2 and the window as one JSON line on stderr. */
-const windowRefused = (window) => ({
-    code: 2,
-    stdout: '',
-    stderr: JSON.stringify({ code: 'events_journal_truncated', since: window.since, floor: window.floor, head: window.head }),
-});
-/** The refusal of a record missing from the middle of the journal: code 2 and its number on stderr. */
-const holeRefused = (seq) => ({ code: 2, stdout: '', stderr: JSON.stringify({ code: 'events_journal_hole', seq }) });
-/** `omc tasks events tail|export|prune`: the event journal of the task lists (opt-in: OMC_TASK_JOURNAL=1). */
-async function eventsCommand(words, cwd, env, options) {
-    const [sub, ...rest] = words;
-    if (sub !== 'tail' && sub !== 'export' && sub !== 'prune' && sub !== 'serve')
-        return { code: 1, stdout: EVENTS_USAGE };
-    if (env.OMC_TASK_JOURNAL !== '1')
-        return { code: 1, stdout: '', stderr: JSON.stringify({ code: 'events_journal_disabled' }) };
-    if (sub === 'serve')
-        return serveJournal(options, env);
-    if (sub === 'prune')
-        return { code: 0, stdout: `Pruned ${pruneJournal(env)} records` };
-    if (sub === 'export') {
-        const since = numberOption(options.since, 0, 0, Number.MAX_SAFE_INTEGER);
-        if (since === null)
-            return { code: 1, stdout: EVENTS_USAGE };
-        return toSink(options, (write) => exportJournal(rest.join(' ').trim(), cwd, env, since, write));
-    }
-    return tailJournal(options, env);
-}
-/** `omc tasks events serve`: the journal on 127.0.0.1 until the process gets SIGINT or SIGTERM. The address it listens on is printed first. */
-async function serveJournal(options, env) {
-    const port = numberOption(options.port, 0, 0, 65535);
-    if (port === null)
-        return { code: 1, stdout: EVENTS_USAGE };
-    let server;
-    try {
-        server = await startTaskEventsServer({ env, port });
-    }
-    catch (error) {
-        return { code: 1, stdout: '', stderr: `Not served: ${error instanceof Error ? error.message : String(error)}` };
-    }
-    const write = options.write ?? ((text) => { process.stdout.write(text); });
-    write(`Listening on http://${server.host}:${server.port}\n`);
-    await new Promise((resolve) => {
-        const stop = () => { void server.close().then(resolve); };
-        process.once('SIGINT', stop);
-        process.once('SIGTERM', stop);
-    });
-    return { code: 0, stdout: '' };
-}
-/** The records after the checkpoint, oldest first. --follow keeps reading once a second, until stdin ends when --exit-on-stdin-eof is set. */
-async function tailJournal(options, env) {
-    const since = numberOption(options.since, 0, 0, Number.MAX_SAFE_INTEGER);
-    const limit = numberOption(options.limit, LIMIT_DEFAULT, 1, LIMIT_MAX);
-    if (since === null || limit === null)
-        return { code: 1, stdout: EVENTS_USAGE };
-    return toSink(options, (write) => followRecords(since, limit, options, env, write));
-}
-async function followRecords(since, limit, options, env, write) {
-    // Stdin is watched only by a follow run that asked to stop at its end. Every exit below releases it (listener removed,
-    // stream paused), so a returned command never keeps the process alive on an open pipe or terminal.
-    const stdin = options.follow && options.exitOnStdinEof ? (options.stdin ?? process.stdin) : null;
-    let stdinEnded = false;
-    const onEnd = () => { stdinEnded = true; };
-    if (stdin) {
-        stdin.on('end', onEnd);
-        stdin.resume();
-    }
-    try {
-        let cursor = since;
-        for (;;) {
-            const batch = readJournal(cursor, limit, env);
-            if (batch.truncated)
-                return windowRefused(batch);
-            try {
-                for (const record of batch.records)
-                    await write(`${JSON.stringify(record)}\n`);
-            }
-            catch (error) {
-                // A reader that closed the pipe (`| head -n 1`) ends the output; that is not a failure of the command.
-                if (error?.code === 'EPIPE')
-                    return { code: 0, stdout: '' };
-                throw error;
-            }
-            if (batch.records.length > 0)
-                cursor = batch.records[batch.records.length - 1].seq;
-            if (batch.hole !== undefined)
-                return holeRefused(batch.hole);
-            if (!options.follow || stdinEnded)
-                return { code: 0, stdout: '' };
-            // A batch that filled the limit may have more behind it: the next read is at once. Only a short batch waits for the next change.
-            if (batch.records.length < limit)
-                await new Promise((resolve) => setTimeout(resolve, FOLLOW_MS));
-        }
-    }
-    finally {
-        if (stdin) {
-            stdin.removeListener('end', onEnd);
-            stdin.pause();
-        }
-    }
-}
-/** Records read per batch by export: the journal is never held whole. */
-const EXPORT_BATCH = 1000;
-/**
- * The whole journal as JSON lines, batch by batch: to stdout (written as it is read), or to the file named, which is written under a temporary
- * name and renamed once the whole journal is read. A journal whose start is pruned, or that holds a record that cannot be read, is refused as
- * tail refuses it: nothing is handed over as whole that is not.
- */
-async function exportJournal(value, cwd, env, since, write) {
-    const path = value === '' ? null : resolve(cwd, value);
-    const temporary = path === null ? null : `${path}.${randomBytes(6).toString('hex')}.tmp`;
-    const refuse = (result) => {
-        if (temporary !== null)
-            rmSync(temporary, { force: true });
-        return result;
-    };
-    let count = 0;
-    let cursor = since;
-    try {
-        if (temporary !== null)
-            writeFileSync(temporary, '');
-        for (;;) {
-            const batch = readJournal(cursor, EXPORT_BATCH, env);
-            if (batch.truncated)
-                return refuse(windowRefused(batch));
-            if (batch.hole !== undefined)
-                return refuse(holeRefused(batch.hole));
-            if (batch.records.length === 0)
-                break;
-            const text = batch.records.map((record) => `${JSON.stringify(record)}\n`).join('');
-            if (temporary !== null)
-                appendFileSync(temporary, text);
-            else
-                await write(text);
-            count += batch.records.length;
-            cursor = batch.records[batch.records.length - 1].seq;
-        }
-    }
-    catch (error) {
-        // A reader that closed the pipe ends the export with code 0, as tail does; the temporary file is removed.
-        if (error?.code === 'EPIPE')
-            return refuse({ code: 0, stdout: '' });
-        return refuse({ code: 1, stdout: '', stderr: `Not exported: ${error instanceof Error ? error.message : String(error)}` });
-    }
-    if (path === null || temporary === null)
-        return { code: 0, stdout: '' };
-    try {
-        renameSync(temporary, path);
-    }
-    catch {
-        return refuse({ code: 1, stdout: `Not exported: cannot write ${path}` });
-    }
-    return { code: 0, stdout: `Exported ${count} records to ${path}` };
 }
 async function listLists(options, cwd, env) {
     const sessionId = sessionOf(options, env);

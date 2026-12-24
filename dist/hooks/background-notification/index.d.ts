@@ -27,7 +27,7 @@ export declare function checkBackgroundNotifications(sessionId: string, manager:
  *
  * @deprecated No replacement; removal in the next major.
  */
-export declare function processBackgroundNotification(input: BackgroundNotificationHookInput, config?: BackgroundNotificationHookConfig, manager?: BackgroundManager): BackgroundNotificationHookOutput;
+export declare function processBackgroundNotification(input: BackgroundNotificationHookInput, config?: BackgroundNotificationHookConfig): BackgroundNotificationHookOutput;
 /**
  * Handle event from BackgroundManager
  * This is called by the BackgroundManager when tasks complete

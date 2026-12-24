@@ -39,11 +39,6 @@ declare const cronSchema: z.ZodObject<{
 }>;
 export type ArtifactBinding = z.infer<typeof bindingSchema>;
 export type ArtifactCron = z.infer<typeof cronSchema>;
-/**
- * The pathname a cron path names, as a request to it carries it: the query and the fragment are not part of the path a
- * cron guard compares. The path is read after a fixed origin, so `//tasks` stays a path and `/a/../tasks` resolves.
- */
-export declare function cronPathname(path: string): string;
 /** What an artifact deploys, from its artifact.json. Without one, every file is a public static file. */
 export interface ArtifactManifest {
     /** The folder served as the public files, relative to the published folder. */
@@ -80,16 +75,16 @@ export declare const artifactReceiptSchema: z.ZodObject<{
     id: string;
     target: string;
     updated: string;
-    objects: string[];
     url: string;
+    objects: string[];
     state?: unknown;
 }, {
     provider: string;
     id: string;
     target: string;
     updated: string;
-    objects: string[];
     url: string;
+    objects: string[];
     state?: unknown;
 }>;
 export type ArtifactReceipt = z.infer<typeof artifactReceiptSchema>;

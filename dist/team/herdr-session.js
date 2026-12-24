@@ -73,16 +73,6 @@ function extractErrorDetail(stderr) {
     }
     return { code: "error", message: trimmed.slice(0, 300) };
 }
-/** stdout is an error source only when it is a Herdr error envelope. */
-function stdoutErrorEnvelope(stdout) {
-    try {
-        const parsed = JSON.parse(stdout.trim());
-        return parsed?.error ? stdout : "";
-    }
-    catch {
-        return "";
-    }
-}
 /**
  * Resolve the Herdr binary. HERDR_BIN_PATH wins when it is an absolute path to
  * an existing file (same trust-pinning as the Phase 1 bridge); otherwise the
@@ -106,7 +96,7 @@ export async function isHerdrBinaryCallable(bin = resolveHerdrBinary()) {
     });
 }
 export async function runHerdr(args, options = {}) {
-    const bin = options.bin ?? resolveHerdrBinary(options.env);
+    const bin = resolveHerdrBinary(options.env);
     if (bin === null) {
         throw new HerdrError("binary_missing", "herdr binary not found");
     }
@@ -116,15 +106,11 @@ export async function runHerdr(args, options = {}) {
         env: options.env,
         maxBuffer: 8 * 1024 * 1024,
     }).catch((error) => {
-        const stderr = String(error.stderr ?? "");
-        const errorText = stderr.trim()
-            ? stderr
-            : stdoutErrorEnvelope(String(error.stdout ?? "")) || stderr;
-        const detail = extractErrorDetail(errorText);
+        const detail = extractErrorDetail(String(error.stderr ?? error.stdout ?? ""));
         const code = error.code === "ENOENT"
             ? "binary_missing"
             : (detail?.code ?? "spawn_failed");
-        throw new HerdrError(code, detail?.message ?? error.message, errorText);
+        throw new HerdrError(code, detail?.message ?? error.message, String(error.stderr ?? ""));
     });
     const envelope = parseHerdrEnvelope(String(stdout));
     if (envelope.error) {
@@ -173,7 +159,7 @@ export async function ensureHerdrServer(options = {}) {
         throw new HerdrError("binary_missing", "herdr binary not found");
     for (let attempt = 0; attempt < 2; attempt++) {
         try {
-            await runHerdr(["agent", "list"], { env, bin, execFn: options.execFn });
+            await runHerdr(["agent", "list"], { env, execFn: options.execFn });
             return "running";
         }
         catch (error) {
@@ -203,7 +189,7 @@ export async function ensureHerdrServer(options = {}) {
             if (spawnError)
                 throw spawnError;
             try {
-                await runHerdr(["agent", "list"], { env, bin, execFn: options.execFn });
+                await runHerdr(["agent", "list"], { env, execFn: options.execFn });
                 return "started";
             }
             catch {

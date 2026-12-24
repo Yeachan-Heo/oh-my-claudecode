@@ -83,13 +83,6 @@ export declare function atomicWriteSync(filePath: string, content: string, hooks
  * @throws Error if write operation fails
  */
 export declare function atomicWriteFileSync(filePath: string, content: string | Uint8Array, hooks?: AtomicWriteHooks, operations?: AtomicWriteOperations): void;
-/**
- * The path a write to a user file lands in. A symlink is followed to its target so the link survives.
- * A dangling link is followed hop by hop, each relative target resolved against the real directory that
- * holds its link, until the path it names is not a symlink; that path is where the target is created.
- * Any other path is returned as is.
- */
-export declare function userFileWriteTarget(filePath: string): string;
 /** Identity of a user file as it was read, from `fstat` of the open descriptor with BigInt fields. */
 export interface UserFileSnapshot {
     readonly dev: bigint;
@@ -99,17 +92,6 @@ export interface UserFileSnapshot {
 /** Test seam for races between the pre-publication checks and the rename. */
 export interface UserFileReplaceTestHooks {
     readonly beforeTargetRecheck?: () => void;
-    /** Mode bits for the published file; defaults to the mode of the file being replaced. */
-    readonly mode?: number;
-}
-/** Options for atomicReplaceUserFileSync. */
-export interface UserFileReplaceOptions {
-    /**
-     * Write the content into the existing file when an atomic replace is refused: a rename onto a mount point
-     * or across filesystems, or a temporary file that cannot be created in a directory without write permission.
-     * The file itself must still be writable. Off by default because the in-place write is not atomic.
-     */
-    readonly allowInPlace?: boolean;
 }
 /**
  * Replace the content of an existing user file, keeping its mode and owner.
@@ -117,11 +99,10 @@ export interface UserFileReplaceOptions {
  * other hard links (the rename would split them), or that was replaced or
  * modified after `expected` was read.
  *
- * Returns `{ fallback: true }` when the content was written into the existing file instead of
- * being renamed over it; that path is not atomic. Windows does this for any refused rename. Other
- * platforms do it only with `options.allowInPlace`, for the refusals listed on UserFileReplaceOptions.
+ * Returns `{ fallback: true }` when Windows refused the rename and the content
+ * was written into the existing file instead; that path is not atomic.
  */
-export declare function atomicReplaceUserFileSync(filePath: string, content: string | Uint8Array, expected: UserFileSnapshot, testHooks?: UserFileReplaceTestHooks, options?: UserFileReplaceOptions): {
+export declare function atomicReplaceUserFileSync(filePath: string, content: string | Uint8Array, expected: UserFileSnapshot, testHooks?: UserFileReplaceTestHooks): {
     fallback: boolean;
 };
 /**

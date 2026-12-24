@@ -84,6 +84,7 @@ const SKILL_PROTECTION = {
     autoresearch: 'none',
     ralph: 'none',
     team: 'none',
+    'omc-teams': 'none',
     ralplan: 'none',
     'self-improve': 'none',
     cancel: 'none',
@@ -105,22 +106,21 @@ const SKILL_PROTECTION = {
     review: 'medium',
     'external-context': 'medium',
     'ai-slop-cleaner': 'medium',
+    sciomc: 'medium',
     skillify: 'medium',
+    learner: 'medium',
     'omc-setup': 'medium',
     setup: 'medium',
+    'mcp-setup': 'medium',
     'project-session-manager': 'medium',
     psm: 'medium',
+    'writer-memory': 'medium',
     'ralph-init': 'medium',
     release: 'medium',
     // === Heavy protection (long-running, 10 reinforcements) ===
     deepinit: 'heavy',
 };
-// Retired names keep no protection. The eleven that ship as pointer stubs (SKILL.md announces the removal and runs the successor's task) are
-// listed here too: a stub keeps no state, so a leftover record for one must never make the Stop hook block.
-const RETIRED_SKILL_NAMES = new Set([
-    'ultrawork', 'ultraqa', 'ccg', 'deep-dive', 'sciomc', 'learner', 'mcp-setup', 'merge-readiness',
-    'omc-reference', 'omc-teams', 'writer-memory',
-]);
+const RETIRED_SKILL_NAMES = new Set(['ultrawork', 'ccg']);
 export function getSkillProtection(skillName, rawSkillName) {
     if (rawSkillName != null && !rawSkillName.toLowerCase().startsWith('oh-my-claudecode:')) {
         return 'none';
@@ -128,7 +128,7 @@ export function getSkillProtection(skillName, rawSkillName) {
     const normalized = skillName.toLowerCase().replace(/^oh-my-claudecode:/, '');
     if (RETIRED_SKILL_NAMES.has(normalized))
         return 'none';
-    return Object.hasOwn(SKILL_PROTECTION, normalized) ? SKILL_PROTECTION[normalized] : 'none';
+    return SKILL_PROTECTION[normalized] ?? 'none';
 }
 export function getSkillConfig(skillName, rawSkillName) {
     return PROTECTION_CONFIGS[getSkillProtection(skillName, rawSkillName)];
@@ -232,9 +232,6 @@ export function upsertWorkflowSkillSlot(state, skillName, slotData = {}) {
         ...slotData,
         skill_name: normalized,
     };
-    if (typeof next.parent_skill === 'string') {
-        next.parent_skill = next.parent_skill.toLowerCase().replace(/^oh-my-claudecode:/, '');
-    }
     return {
         ...state,
         active_skills: { ...state.active_skills, [normalized]: next },
@@ -314,8 +311,7 @@ export function resolveAuthoritativeWorkflowSkill(state) {
     const isLiveAncestor = (name) => {
         if (!name)
             return false;
-        const key = name.toLowerCase().replace(/^oh-my-claudecode:/, '');
-        const parent = Object.hasOwn(state.active_skills, key) ? state.active_skills[key] : undefined;
+        const parent = state.active_skills[name];
         return !!parent && !parent.completed_at;
     };
     const roots = live.filter((s) => !isLiveAncestor(s.parent_skill ?? null));
@@ -438,15 +434,13 @@ export function writeSkillActiveStateCopies(directory, nextState, sessionId, opt
             return writeModeState(SKILL_ACTIVE_STATE_MODE, rootState, directory);
         }
         const transaction = withStateFileMutationLock(rootPath, () => {
-            // An unparsable root is treated as absent so the merge rebuilds it; failing
-            // here would leave the session copy already written and the copies diverged.
             let current = null;
             if (existsSync(rootPath)) {
                 try {
                     current = JSON.parse(readFileSync(rootPath, 'utf8'));
                 }
                 catch {
-                    current = null;
+                    return false;
                 }
             }
             const merged = mergeSharedSkillLedger(current, rootState, sessionId);
@@ -551,10 +545,8 @@ export function isSkillStateStale(state) {
     const startedAt = state.started_at
         ? new Date(state.started_at).getTime()
         : 0;
-    // An unparsable timestamp yields NaN; count it as no timestamp so the state
-    // is judged stale instead of never expiring.
-    const mostRecent = Math.max(Number.isFinite(lastChecked) ? lastChecked : 0, Number.isFinite(startedAt) ? startedAt : 0);
-    if (mostRecent <= 0)
+    const mostRecent = Math.max(lastChecked, startedAt);
+    if (mostRecent === 0)
         return true;
     const age = Date.now() - mostRecent;
     return age > (state.stale_ttl_ms || 5 * 60 * 1000);
@@ -593,7 +585,7 @@ export function checkSkillActiveState(directory, sessionId) {
         return { shouldBlock: false, message: '' };
     }
     // Orchestrators are allowed to go idle while delegated work is still active.
-    const trackingState = readTrackingState(directory, sessionId);
+    const trackingState = readTrackingState(directory);
     const staleIds = new Set(getStaleAgents(trackingState).map((a) => a.agent_id));
     const nonStaleRunning = trackingState.agents.filter((a) => a.status === 'running' && !staleIds.has(a.agent_id));
     if (nonStaleRunning.length > 0) {
