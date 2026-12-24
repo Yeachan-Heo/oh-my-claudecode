@@ -58,6 +58,7 @@ import { doctorTeamRoutingCommand } from './commands/doctor-team-routing.js';
 import { consentGrantCommand, consentListCommand, consentRevokeCommand } from './commands/consent.js';
 import { doctorProvidersCommand } from './commands/doctor-providers.js';
 import { doctorJevCommand } from './commands/doctor-jev.js';
+import { doctorPolicyCommand } from './commands/doctor-policy.js';
 import { crashListCommand, crashReportCommand, crashShowCommand, printCrashReport } from './commands/crash.js';
 import { doctorBinaryCommand } from './commands/doctor-binary.js';
 import { doctorMcpCommand } from './commands/doctor-mcp.js';
@@ -2843,6 +2844,19 @@ Examples:
 Servers named in mcp.required of .omc-config.json are marked (required). The exit code is 1 when one of them is not connected or the list cannot be read.`)
   .action(() => {
     process.exit(doctorMcpCommand());
+  });
+
+doctorCmd
+  .command('policy')
+  .description('Report where the configuration departs from .omc/policy.jsonc (exit 0 also with findings)')
+  .option('--json', 'Output as JSON')
+  .addHelpText('after', `
+Examples:
+  $ omc doctor policy                           Report the findings of the policy file
+  $ omc doctor policy --json                    Output the report as JSON`)
+  .action((_options, command) => {
+    const exitCode = doctorPolicyCommand({ json: command.optsWithGlobals().json ?? false });
+    process.exit(exitCode);
   });
 
 doctorCmd

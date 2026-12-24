@@ -14,6 +14,7 @@ import { loadConfig } from '../config/loader.js';
 import { listAgentNames, parseDisallowedTools } from '../agents/utils.js';
 import { collectEvidence, settingValues, type EvidenceOptions } from '../policy/evidence.js';
 import { resolveOmcCliPrefix } from '../utils/omc-cli-rendering.js';
+import type { WorkerProfile } from '../policy/vocabulary.js';
 import type { CliHome } from '../shared/types.js';
 import type { CliAgentType } from './model-contract.js';
 import { cliHomeEnv } from './stage-router.js';
@@ -37,9 +38,13 @@ export interface WorkerPermissionRequest {
   evidence?: EvidenceOptions;
 }
 
-/** `bypass` keeps the provider's bypass flag. `profile` and `native` drop it and launch with `flags`. */
+/**
+ * `bypass` keeps the provider's bypass flag. `profile` and `native` drop it and launch with `flags`. `profile` names the
+ * profile the policy compares with: bypass, guarded, probe (a host mode kept) or read (the read profile of a role).
+ */
 export interface WorkerPermission {
   mode: 'bypass' | 'profile' | 'native';
+  profile: WorkerProfile;
   flags: string[];
   reason: string;
 }
@@ -122,7 +127,12 @@ export function resolveWorkerPermission(request: WorkerPermissionRequest): Worke
   const env = request.env ?? process.env;
   const switchValue = readWorkerPermissionSwitch(env);
   if (switchValue === 'bypass' || (request.agentType !== 'claude' && request.agentType !== 'codex')) {
-    return { mode: 'bypass', flags: [], reason: 'provider bypass (OMC_TEAM_WORKER_PERMISSIONS is unset, bypass, or the provider has no profile)' };
+    return {
+      mode: 'bypass',
+      profile: 'bypass',
+      flags: [],
+      reason: 'provider bypass (OMC_TEAM_WORKER_PERMISSIONS is unset, bypass, or the provider has no profile)',
+    };
   }
   if (switchValue === 'probe') return probeProfile(request, env);
   return guardedProfile(request, env);
@@ -133,6 +143,7 @@ function guardedProfile(request: WorkerPermissionRequest, env: NodeJS.ProcessEnv
   if (request.agentType === 'codex') {
     return {
       mode: 'profile',
+      profile: 'guarded',
       flags: ['-s', 'workspace-write', '-a', 'never', ...addDir],
       reason: 'guarded codex worker: workspace-write, approval never asked',
     };
@@ -144,6 +155,7 @@ function guardedProfile(request: WorkerPermissionRequest, env: NodeJS.ProcessEnv
   const allowed = [`Bash(${prefix} team api:*)`, ...readWorkerAllow(request.cwd)];
   return {
     mode: 'profile',
+    profile: 'guarded',
     flags: [
       '--permission-mode',
       'acceptEdits',
@@ -166,6 +178,7 @@ function readOnlyClaudeProfile(request: WorkerPermissionRequest, prefix: string,
   }
   return {
     mode: 'profile',
+    profile: 'read',
     flags: [
       '--permission-mode',
       'dontAsk',
@@ -194,6 +207,7 @@ function probeProfile(request: WorkerPermissionRequest, env: NodeJS.ProcessEnv):
     logUnreadablePolicy(request, outcome.reason);
     return {
       mode: 'native',
+      profile: 'probe',
       flags: nativeFlags(request, env),
       reason: `permission policy unreadable (${outcome.reason}): no bypass, host mode kept`,
     };
@@ -201,11 +215,12 @@ function probeProfile(request: WorkerPermissionRequest, env: NodeJS.ProcessEnv):
   if (outcome.status === 'configured') {
     return {
       mode: 'native',
+      profile: 'probe',
       flags: nativeFlags(request, env),
       reason: 'permission policy configured: no bypass, host mode kept',
     };
   }
-  return { mode: 'bypass', flags: [], reason: 'no permission policy configured: provider bypass' };
+  return { mode: 'bypass', profile: 'bypass', flags: [], reason: 'no permission policy configured: provider bypass' };
 }
 
 /**
