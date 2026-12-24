@@ -183,12 +183,17 @@ jobs:
           src/__tests__/windows-shim.test.ts
           src/__tests__/post-tool-formatter-cmd-timeout.test.ts
           src/__tests__/post-tool-formatter-windows.test.ts
+          src/__tests__/windows-process-table.test.ts
+          src/__tests__/rate-limit-wait/panel-quota-windows-identity.test.ts
+          src/__tests__/rate-limit-wait/panel-quota-tmux.test.ts
           src/__tests__/provider/advisor.test.mjs
           src/__tests__/provider/settings.test.mjs
           src/__tests__/png-resize.test.ts
+          src/cli/__tests__/extragoal-large-prompt.test.ts
           src/__tests__/run-cjs-generic-timeout.test.ts
           src/__tests__/run-cjs-windows-stdio-contract.test.ts
           src/__tests__/release-boundary.test.ts
+          src/__tests__/process-identity.test.ts
           src/__tests__/omc-doctor-
           src/installer/__tests__/claude-md-transaction.test.ts
           src/team/__tests__/cli-detection.windows.integration.test.ts
