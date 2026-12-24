@@ -10,9 +10,9 @@
  */
 
 import { mkdirSync, readFileSync, readlinkSync, realpathSync, renameSync, rmSync, statSync, writeFileSync, existsSync, unlinkSync } from 'fs';
+import { createHash } from 'crypto';
 import { execFileSync } from 'child_process';
 import { homedir } from 'os';
-import { createHash } from 'crypto';
 import { dirname, join, resolve } from 'path';
 import { getClaudeConfigDir } from './config-dir.mjs';
 import { anchoredOmcRootSync, projectOwnOmcStatePath } from './state-root.mjs';
@@ -158,8 +158,7 @@ export function toolPruneProjectKey(directory, env = process.env) {
 }
 
 /**
- * The directory whose .claude/settings.local.json and .omc/state/toolprune.json hold the rules of this session: the session
- * start directory itself, not its project root. Claude Code reads the project settings of the directory it started in, so a
+ * The directory whose .claude/settings.local.json holds the rules of this session: the session start directory itself, not its project root. Claude Code reads the project settings of the directory it started in, so a
  * rule written to a workspace or repository root above it would not reach the session.
  */
 export function toolPruneSettingsDir(directory, env = process.env) {
@@ -373,26 +372,24 @@ export function applyTools(projectDir, tools) {
 }
 
 /**
- * Removes only the deny rules this module added, then forgets them, in each directory given (a single directory is accepted too).
- * Rules the user wrote stay. The older project file is only read: `legacy` names the known rules it lists that the settings
- * still deny, and restore removes none of them. With no record at all, `unrecorded` names the known rules the settings deny (apart
- * from `legacy`): restore cannot tell them from the user's own. Returns { ok, removed, unrecorded, legacy }, or
- * { ok: false, message, removed } at the first directory that cannot be restored: removed holds the rules taken out of the
- * directories before it, and the message names that directory.
+ * Removes only the deny rules this module added, then forgets them, in each directory given. Rules the user wrote stay. The older
+ * project file is only read: `legacy` names the known rules it lists that the settings still deny, and restore removes none of
+ * them. With no record at all, `unrecorded` names the known rules the settings deny (apart from `legacy`): restore cannot tell them
+ * from the user's own. Returns { ok, removed, unrecorded, legacy }, or { ok: false, message, removed } at the first directory that
+ * cannot be restored: removed holds the rules taken out of the directories before it, and the message names that directory.
  */
 export function restoreTools(projectDirs) {
-  const dirs = Array.isArray(projectDirs) ? projectDirs : [projectDirs];
   const removed = [];
-  const unrecorded = [];
-  const legacy = [];
-  for (const projectDir of dirs) {
+  const unrecorded = new Set();
+  const legacy = new Set();
+  for (const projectDir of projectDirs) {
     const result = restoreToolsIn(projectDir);
     if (!result.ok) return { ok: false, message: `${projectDir}: ${result.message}`, removed };
     removed.push(...result.removed);
-    unrecorded.push(...result.unrecorded);
-    legacy.push(...result.legacy);
+    for (const rule of result.unrecorded) unrecorded.add(rule);
+    for (const rule of result.legacy) legacy.add(rule);
   }
-  return { ok: true, removed, unrecorded, legacy };
+  return { ok: true, removed, unrecorded: [...unrecorded], legacy: [...legacy] };
 }
 
 function restoreToolsIn(projectDir) {
