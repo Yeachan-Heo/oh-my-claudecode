@@ -9,6 +9,7 @@ disable-model-invocation: true
 
 Requires `OMC_FOLLOW_THROUGH=1` and `notifications.followThrough` in `.omc-config.json` (`ownerId`, `sources` such as `tg:1`).
 Adapted from loopx `docs/product/use-cases/office-operations/personal-follow-through.md` (Apache-2.0).
+Stored secrets, secret-like values and (with `OMC_PRIVATE_TAGS=1`) `<private>` blocks are masked before a message or a promise is kept. A session that was ever off-record cannot add or change the text of an entry, and an off-record session sends no confirmation.
 
 ## Requirements
 
