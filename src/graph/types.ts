@@ -45,6 +45,12 @@ export interface GraphExecutableNodeBase extends GraphNodeBase {
   readonly timeout_ms: number;
   readonly max_attempts: number;
   readonly effect_policy: GraphEffectPolicy;
+  /** Run condition over product facts (OMC_GRAPH_WHEN=1); absent: always run. */
+  readonly when?: string;
+  /** What an unreadable `when` input does: run (default) or skip. */
+  readonly on_unavailable?: "run" | "skip";
+  /** Route a skipped node takes; with when, required when the node has conditional edges. */
+  readonly skip_route?: string;
 }
 
 export interface GraphAgentNode extends GraphExecutableNodeBase {

@@ -97,7 +97,7 @@ describe('run.cjs — graceful fallback for stale plugin paths', () => {
     const referenceDoc = readFileSync(join(__dirname, '..', '..', 'docs', 'REFERENCE.md'), 'utf-8');
 
     expect(hooksDoc).toContain('| `keyword-detector.mjs` | Detects magic keywords and invokes the corresponding skill | 30s outer host fuse; 8s trusted Worker limit |');
-    expect(hooksDoc).toContain('| `skill-injector.mjs` | Injects skill prompts | 30s outer host fuse; 12s trusted Worker limit |');
+    expect(hooksDoc).toContain('| `skill-injector.mjs` | Injects skill prompts and, when its switches are set, the top-of-mind block (see below) | 30s outer host fuse; 12s trusted Worker limit |');
     expect(hooksDoc).toContain('A command that never reaches `run.cjs` can consume its full 30s outer fuse.');
     expect(referenceDoc).toContain('| **UserPromptSubmit**   | `keyword-detector.mjs`, `skill-injector.mjs`');
     expect(referenceDoc).toContain('30s outer fuse per command; 8s, 12s trusted Worker limits');
@@ -548,6 +548,7 @@ describe('run.cjs trusted hook Worker selection', () => {
     ['post-tool-verifier.mjs', 'PostToolUse'],
     ['project-memory-posttool.mjs', 'PostToolUse'],
     ['post-tool-rules-injector.mjs', 'PostToolUse'],
+    ['computer-guard.mjs', 'PreToolUse'],
   ])('uses a Worker for exact trusted per-tool hook %s', (script, event) => {
     const root = join(tmpDir, `${script}-root`);
     const target = join(root, 'scripts', script);
@@ -558,6 +559,7 @@ describe('run.cjs trusted hook Worker selection', () => {
 
   it.each([
     ['context-guard-stop.mjs', 'Stop'],
+    ['text-toolcall-guard.mjs', 'Stop'],
     ['pre-compact.mjs', 'PreCompact'],
     ['permission-handler.mjs', 'PermissionRequest'],
   ])('uses a Worker for exact trusted lightweight hook %s', (script, event) => {

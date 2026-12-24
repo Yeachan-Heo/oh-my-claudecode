@@ -20,6 +20,9 @@ import {
 import { isToolPathRestricted } from "../lib/security-config.js";
 import { safeRealpath } from "../lib/safe-realpath.js";
 import { atomicReplaceUserFileSync, type UserFileSnapshot } from "../lib/atomic-write.js";
+import { AST_GREP_INSTALL_COMMAND } from "../features/enclosing-symbol/index.js";
+export { enclosingSymbols } from "../features/enclosing-symbol/index.js";
+export { codegraphExecutable, runCodegraphCli } from "./codegraph-tools.js";
 
 // Dynamic import for @ast-grep/napi
 // Graceful degradation: if the module is not available (e.g., in bundled/plugin context),
@@ -32,7 +35,6 @@ import { atomicReplaceUserFileSync, type UserFileSnapshot } from "../lib/atomic-
 let sgModule: typeof import("@ast-grep/napi") | null = null;
 let sgLoadFailed = false;
 let sgLoadError = "";
-const AST_GREP_INSTALL_COMMAND = "npm install -g @ast-grep/napi@0.31";
 export const AST_GREP_RECOVERY_GUIDANCE =
   `Install the supported runtime with: ${AST_GREP_INSTALL_COMMAND}\n` +
   "Then restart Claude Code (or the MCP server) so @ast-grep/napi is reloaded.";
@@ -241,6 +243,15 @@ export interface FilesForLanguageResult {
   truncated: boolean;
 }
 
+/** A bound on a directory walk: it stops at the deadline (ms since the epoch) or after maxEntries entries. `seen` counts across calls that share the object. */
+export interface WalkLimit {
+  deadline: number;
+  maxEntries: number;
+  seen: number;
+  /** Set when the walk stopped at the limit, so the listing is incomplete. */
+  stopped?: boolean;
+}
+
 /**
  * Get files matching the language in a directory. The walk still counts every
  * matching file after the cap, so callers can tell that `maxFiles` cut the
@@ -250,17 +261,64 @@ export function getFilesForLanguage(
   dirPath: string,
   language: string,
   maxFiles = 1000,
+  limit?: WalkLimit,
 ): FilesForLanguageResult {
-  const files: string[] = [];
-  let totalFiles = 0;
-  const extensions = Object.entries(EXT_TO_LANG)
-    .filter(([_, lang]) => lang === language)
-    .map(([ext]) => ext);
+  const { files, totals } = listFilesForLanguages(dirPath, [language], maxFiles, limit);
+  const listed = files.get(language) ?? [];
+  const totalFiles = totals.get(language) ?? 0;
+  return { files: listed, totalFiles, truncated: totalFiles > listed.length };
+}
+
+/**
+ * Get the files matching each language in a directory, in one walk. `maxFiles` caps each language. `limit` counts every entry
+ * once, so the languages share it; when it stops the walk, `limit.stopped` is set and the listing is incomplete.
+ */
+export function getFilesForLanguages(
+  dirPath: string,
+  languages: readonly string[],
+  maxFiles = 1000,
+  limit?: WalkLimit,
+): Map<string, string[]> {
+  return listFilesForLanguages(dirPath, languages, maxFiles, limit).files;
+}
+
+interface LanguagesListing {
+  files: Map<string, string[]>;
+  totals: Map<string, number>;
+}
+
+function listFilesForLanguages(
+  dirPath: string,
+  languages: readonly string[],
+  maxFiles = 1000,
+  limit?: WalkLimit,
+): LanguagesListing {
+  const files = new Map<string, string[]>(languages.map((lang) => [lang, []]));
+  const totals = new Map<string, number>(languages.map((lang) => [lang, 0]));
+  const langOf = new Map<string, string>();
+  for (const [ext, lang] of Object.entries(EXT_TO_LANG)) {
+    if (files.has(lang)) langOf.set(ext, lang);
+  }
+
+  // The walk stops at the limit: checked before each directory is read and before each entry. A matching file after
+  // maxFiles is still counted, so callers can tell that the listing was capped.
+  const limitReached = (): boolean => {
+    if (limit && (limit.seen > limit.maxEntries || Date.now() > limit.deadline)) {
+      limit.stopped = true;
+      return true;
+    }
+    return false;
+  };
 
   function walk(dir: string) {
+    if (limitReached()) return;
+
     try {
       const entries = readdirSync(dir, { withFileTypes: true });
       for (const entry of entries) {
+        if (limit) limit.seen += 1;
+        if (limitReached()) return;
+
         const fullPath = join(dir, entry.name);
 
         // Skip common non-source directories
@@ -279,10 +337,11 @@ export function getFilesForLanguage(
             walk(fullPath);
           }
         } else if (entry.isFile()) {
-          const ext = extname(entry.name).toLowerCase();
-          if (extensions.includes(ext)) {
-            totalFiles += 1;
-            if (files.length < maxFiles) files.push(fullPath);
+          const lang = langOf.get(extname(entry.name).toLowerCase());
+          if (lang !== undefined) {
+            totals.set(lang, (totals.get(lang) ?? 0) + 1);
+            const listed = files.get(lang);
+            if (listed && listed.length < maxFiles) listed.push(fullPath);
           }
         }
       }
@@ -302,11 +361,15 @@ export function getFilesForLanguage(
   }
 
   if (stat.isFile()) {
-    return { files: [resolvedPath], totalFiles: 1, truncated: false };
+    for (const lang of languages) {
+      files.set(lang, [resolvedPath]);
+      totals.set(lang, 1);
+    }
+    return { files, totals };
   }
 
   walk(resolvedPath);
-  return { files, totalFiles, truncated: totalFiles > files.length };
+  return { files, totals };
 }
 
 /**

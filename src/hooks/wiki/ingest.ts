@@ -15,12 +15,14 @@ import {
 import {
   withWikiLock,
   readPage,
+  isActivePage,
   writePageUnsafe,
   updateIndexUnsafe,
   appendLogUnsafe,
   resolvePageFilename,
   extractWikiLinkNames,
 } from './storage.js';
+import { addRelations, checkRelations, readGraphSchema } from './relations.js';
 
 /**
  * Ingest knowledge into the wiki.
@@ -41,18 +43,18 @@ export function ingestKnowledge(root: string, input: WikiIngestInput): WikiInges
     const slug = resolvePageFilename(root, input.title);
     const links = extractWikiLinks(root, input.content);
     const existing = readPage(root, slug);
-
-    if (existing) {
-      // Merge into existing page
-      const merged = mergePage(existing, input, links, now);
-      writePageUnsafe(root, merged);
-      result.updated.push(slug);
-    } else {
-      // Create new page
-      const page = createPage(slug, input, links, now);
-      writePageUnsafe(root, page);
-      result.created.push(slug);
+    if (existing && !isActivePage(existing)) {
+      throw new Error(`${slug} is ${existing.frontmatter.lifecycle}, not active; ingest refused`);
     }
+
+    // Merge into an existing page, or create a new one
+    const page = existing
+      ? mergePage(existing, input, links, now)
+      : createPage(slug, input, links, now);
+    recordRelations(root, page, input, result);
+    writePageUnsafe(root, page, { op: 'ingest' });
+    if (existing) result.updated.push(slug);
+    else result.created.push(slug);
 
     updateIndexUnsafe(root);
 
@@ -70,8 +72,35 @@ export function ingestKnowledge(root: string, input: WikiIngestInput): WikiInges
   return result;
 }
 
+/**
+ * Validate the relations of an ingest and record the accepted ones on the page.
+ * Relations are ignored with a notice when graph mode is off.
+ */
+function recordRelations(root: string, page: WikiPage, input: WikiIngestInput, result: WikiIngestResult): void {
+  if (!input.relations || input.relations.length === 0) return;
+  const schema = readGraphSchema(root);
+  if (!schema) {
+    result.notice = 'graph mode off';
+    return;
+  }
+  // A relations line that is not valid JSON is kept as raw text. Writing the new list next to it would leave two
+  // relations lines, and the next read would take the broken one, so the accepted relations would be lost.
+  if (page.frontmatter.extra?.some(line => /^relations\s*:/.test(line))) {
+    const reason = 'relations line in page is not valid JSON; fix it by hand';
+    result.rejectedRelations = [
+      ...(result.rejectedRelations ?? []),
+      ...input.relations.map(relation => ({ rel: relation.rel, to: relation.to, reason })),
+    ];
+    return;
+  }
+  const { accepted, rejected } = checkRelations(root, schema, page, input.relations, input.sources?.[0]);
+  page.frontmatter.relations = addRelations(page.frontmatter.relations ?? [], accepted);
+  result.rejectedRelations = [...(result.rejectedRelations ?? []), ...rejected];
+}
+
 /** Create a new wiki page from ingest input. */
 function createPage(slug: string, input: WikiIngestInput, links: string[], now: string): WikiPage {
+  const aliases = normalizeAliases(input.aliases ?? []);
   const frontmatter: WikiPageFrontmatter = {
     title: input.title,
     tags: [...new Set(input.tags)],
@@ -82,6 +111,7 @@ function createPage(slug: string, input: WikiIngestInput, links: string[], now: 
     category: input.category,
     confidence: input.confidence || 'medium',
     schemaVersion: WIKI_SCHEMA_VERSION,
+    ...(aliases.length > 0 ? { aliases } : {}),
   };
 
   return {
@@ -89,6 +119,20 @@ function createPage(slug: string, input: WikiIngestInput, links: string[], now: 
     frontmatter,
     content: `\n# ${input.title}\n\n${input.content}\n`,
   };
+}
+
+/** Aliases trimmed, without blanks and without case-insensitive repeats; the first spelling is kept. */
+function normalizeAliases(aliases: readonly string[]): string[] {
+  const seen = new Set<string>();
+  const kept: string[] = [];
+  for (const raw of aliases) {
+    const alias = raw.trim();
+    const key = alias.toLowerCase();
+    if (alias === '' || seen.has(key)) continue;
+    seen.add(key);
+    kept.push(alias);
+  }
+  return kept;
 }
 
 /**
@@ -102,6 +146,7 @@ function mergePage(existing: WikiPage, input: WikiIngestInput, links: string[], 
   const mergedTags = [...new Set([...existing.frontmatter.tags, ...input.tags])];
   const mergedSources = [...new Set([...existing.frontmatter.sources, ...(input.sources || [])])];
   const mergedLinks = [...new Set([...existing.frontmatter.links, ...links])];
+  const mergedAliases = normalizeAliases([...(existing.frontmatter.aliases ?? []), ...(input.aliases ?? [])]);
 
   const confidenceRank = { high: 3, medium: 2, low: 1 };
   const existingRank = confidenceRank[existing.frontmatter.confidence] || 2;
@@ -122,6 +167,7 @@ function mergePage(existing: WikiPage, input: WikiIngestInput, links: string[], 
       sources: mergedSources,
       links: mergedLinks,
       confidence: mergedConfidence,
+      ...(mergedAliases.length > 0 ? { aliases: mergedAliases } : {}),
     },
     content: appendedContent,
   };

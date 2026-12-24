@@ -7,6 +7,7 @@ import type {
   WebhookNotificationConfig,
   NotificationPayload,
   NotificationConfig,
+  NotificationPlatform,
 } from "../types.js";
 
 // Mock https.request for Telegram tests
@@ -235,6 +236,20 @@ describe("sendDiscord", () => {
     const call = vi.mocked(fetch).mock.calls[0];
     const body = JSON.parse(call[1]!.body as string);
     expect(body.allowed_mentions.roles).toEqual(["12345678901234567"]);
+  });
+
+  it("drops an invalid mention passed directly to sendDiscord instead of prefixing it", async () => {
+    const config: DiscordNotificationConfig = {
+      enabled: true,
+      webhookUrl: "https://discord.com/api/webhooks/123/abc",
+      mention: "A".repeat(2000),
+    };
+    await sendDiscord(config, { ...basePayload, message: "hello world" });
+    const call = vi.mocked(fetch).mock.calls[0];
+    const body = JSON.parse(call[1]!.body as string);
+    expect(body.content).not.toContain("AAAA");
+    expect(body.content.length).toBeLessThanOrEqual(2000);
+    expect(body.allowed_mentions.users).toBeUndefined();
   });
 
   it("truncates message to 2000 chars when no mention", async () => {
@@ -649,6 +664,42 @@ describe("sendTelegram", () => {
       error: "Proxy CONNECT timeout",
     });
     expect(stalledSocket.destroy).toHaveBeenCalledOnce();
+  });
+
+  it("keeps proxy credentials literal when they contain a bare percent sign", async () => {
+    vi.stubEnv("HTTPS_PROXY", "http://user:p%ss@proxy.example:8080");
+    const { connect } = await import("net");
+    const EventEmitter = require("events");
+    const proxySocket = new EventEmitter();
+    proxySocket.write = vi.fn(() => {
+      setImmediate(() => proxySocket.emit("data", Buffer.from("HTTP/1.1 200 OK\r\n\r\n")));
+    });
+    proxySocket.destroy = vi.fn();
+    vi.mocked(connect).mockImplementationOnce(() => {
+      setImmediate(() => proxySocket.emit("connect"));
+      return proxySocket as ReturnType<typeof connect>;
+    });
+
+    const result = await sendTelegram({
+      enabled: true, botToken: "123456:ABCdef", chatId: "999",
+    }, basePayload);
+
+    expect(result.success).toBe(true);
+    expect(proxySocket.write).toHaveBeenCalledWith(
+      expect.stringContaining(`Proxy-Authorization: Basic ${Buffer.from("user:p%ss").toString("base64")}`),
+    );
+  });
+
+  it("passes an IPv6 proxy host to net.connect without brackets", async () => {
+    vi.stubEnv("HTTPS_PROXY", "http://[::1]:8080");
+    const { connect } = await import("net");
+    const result = await sendTelegram({
+      enabled: true, botToken: "123456:ABCdef", chatId: "999",
+    }, basePayload);
+
+    expect(result.success).toBe(true);
+    const options = vi.mocked(connect).mock.calls.at(-1)![0] as unknown as Record<string, unknown>;
+    expect(options).toMatchObject({ host: "::1", port: 8080 });
   });
 
   it("handles response parse failure gracefully", async () => {
@@ -1513,6 +1564,32 @@ describe("dispatchNotifications", () => {
     // The finally block should call clearTimeout
     expect(clearTimeoutSpy).toHaveBeenCalled();
     clearTimeoutSpy.mockRestore();
+  });
+
+  it("sends only to the platforms in activePlatforms when it is given", async () => {
+    const config: NotificationConfig = {
+      enabled: true,
+      slack: {
+        enabled: true,
+        webhookUrl: "https://hooks.slack.com/services/T00/B00/xxx",
+      },
+      discord: {
+        enabled: true,
+        webhookUrl: "https://discord.com/api/webhooks/123/abc",
+      },
+    };
+    const result = await dispatchNotifications(
+      config,
+      "session-end",
+      basePayload,
+      undefined,
+      new Set<NotificationPlatform>(["slack"]),
+    );
+    expect(result.results.map((r) => r.platform)).toEqual(["slack"]);
+    expect(vi.mocked(fetch)).toHaveBeenCalledTimes(1);
+    expect(vi.mocked(fetch).mock.calls[0][0]).toBe(
+      "https://hooks.slack.com/services/T00/B00/xxx",
+    );
   });
 });
 

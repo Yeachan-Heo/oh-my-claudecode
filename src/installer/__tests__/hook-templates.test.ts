@@ -1137,13 +1137,6 @@ describe('pre-tool-use packaged artifacts', () => {
 
   it('resolves bundled skills and installed agents from the standalone config layout', () => {
     const sourceHookPath = join(packageRoot, 'templates', 'hooks', 'pre-tool-use.mjs');
-    const sourceConfigHelperPath = join(packageRoot, 'scripts', 'lib', 'config-dir.mjs');
-    const sourceCacheOccupancyHelperPath = join(packageRoot, 'scripts', 'lib', 'cache-occupancy.mjs');
-    const sourceStdinHelperPath = join(packageRoot, 'scripts', 'lib', 'stdin.mjs');
-    const sourceStateRootHelperPath = join(packageRoot, 'scripts', 'lib', 'state-root.mjs');
-    const sourceSkillEntitlementsPath = join(packageRoot, 'scripts', 'lib', 'skill-entitlements.mjs');
-    const sourceUtf8BomHelperPath = join(packageRoot, 'scripts', 'lib', 'utf8-bom.mjs');
-    const sourceWindowsSearchHelperPath = join(packageRoot, 'scripts', 'lib', 'windows-search.mjs');
     const configDir = mkdtempSync(join(tmpdir(), 'pre-tool-installed-layout-'));
     const fakeHome = mkdtempSync(join(tmpdir(), 'pre-tool-installed-home-'));
     const installedHookDir = join(configDir, 'hooks');
@@ -1154,13 +1147,7 @@ describe('pre-tool-use packaged artifacts', () => {
     mkdirSync(installedHookDir, { recursive: true });
     copyFileSync(sourceHookPath, installedHookPath);
     mkdirSync(join(installedHookDir, 'lib'), { recursive: true });
-    copyFileSync(sourceConfigHelperPath, join(installedHookDir, 'lib', 'config-dir.mjs'));
-    copyFileSync(sourceCacheOccupancyHelperPath, join(installedHookDir, 'lib', 'cache-occupancy.mjs'));
-    copyFileSync(sourceStdinHelperPath, join(installedHookDir, 'lib', 'stdin.mjs'));
-    copyFileSync(sourceStateRootHelperPath, join(installedHookDir, 'lib', 'state-root.mjs'));
-    copyFileSync(sourceSkillEntitlementsPath, join(installedHookDir, 'lib', 'skill-entitlements.mjs'));
-    copyFileSync(sourceUtf8BomHelperPath, join(installedHookDir, 'lib', 'utf8-bom.mjs'));
-    copyFileSync(sourceWindowsSearchHelperPath, join(installedHookDir, 'lib', 'windows-search.mjs'));
+    copyHookLibDir(join(installedHookDir, 'lib'));
     mkdirSync(installedSkillsDir, { recursive: true });
     writeFileSync(join(installedSkillsDir, 'SKILL.md'), '---\nname: ai-slop-cleaner\n---\nBundled skill.\n');
     mkdirSync(installedAgentsDir, { recursive: true });

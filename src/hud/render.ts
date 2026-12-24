@@ -7,6 +7,7 @@
 import type { HudRenderContext, HudConfig, LayoutConfig } from "./types.js";
 import { DEFAULT_HUD_CONFIG, DEFAULT_ELEMENT_ORDER, DEFAULT_HUD_LABELS } from "./types.js";
 import { bold, dim } from "./colors.js";
+import { renderMetrics } from "./elements/metrics.js";
 import { isRuntimePackageLocal } from "../lib/version.js";
 import { stringWidth, getCharWidth } from "../utils/string-width.js";
 import { renderRalph } from "./elements/ralph.js";
@@ -31,6 +32,7 @@ import { renderThinking } from "./elements/thinking.js";
 import { renderSession } from "./elements/session.js";
 import { renderTokenUsage } from "./elements/token-usage.js";
 import { renderEnterpriseCost } from "./elements/enterprise-cost.js";
+import { renderCostForecast } from "./elements/cost-forecast.js";
 import { renderPromptTime } from "./elements/prompt-time.js";
 import { renderAutopilot } from "./elements/autopilot.js";
 import { renderCwd } from "./elements/cwd.js";
@@ -457,6 +459,11 @@ export async function render(
     if (tokenUsage) rendered.set("tokens", tokenUsage);
   }
 
+  if (context.costForecast) {
+    const costForecast = renderCostForecast(context.costForecast);
+    if (costForecast) rendered.set("costForecast", costForecast);
+  }
+
   if (enabledElements.ralph && context.ralph) {
     const ralph = renderRalph(context.ralph, config.thresholds, hudLabels);
     if (ralph) rendered.set("ralph", ralph);
@@ -564,6 +571,17 @@ export async function render(
   ) {
     const mbLines = renderMissionBoard(context.missionBoard, config.missionBoard);
     if (mbLines.length > 0) renderedDetail.set("missionBoard", mbLines);
+  }
+
+  if (enabledElements.metrics && context.metricCharts?.length) {
+    // The full form (a title and a line per row) is for the watch loop and the full preset; the other presets keep one line per chart.
+    const metricLines = renderMetrics(
+      context.metricCharts.flatMap((agent) => agent.charts),
+      config.maxWidth,
+      enabledElements.maxOutputLines,
+      context.metricsDetailed === true || config.preset === "full",
+    );
+    if (metricLines.length > 0) renderedDetail.set("metrics", metricLines);
   }
 
   const ctxWarning = renderContextLimitWarning(

@@ -113,6 +113,8 @@ describe.each([
       'KEY without =': (n) => repeat('KEY', n),
       'A_KEY_ without =': (n) => repeat('A_KEY_', n),
       'api_key without =': (n) => repeat('api_key', n),
+      'BEGIN lines of hyphen-joined words, no key': (n) => repeat('-----BEGIN A-B-C ', n),
+      'BEGIN lines that each start a type, no key': (n) => repeat('-----BEGIN ', n),
       'token without =': (n) => repeat('token', n),
       'secret without =': (n) => repeat('secret', n),
       'pass without =': (n) => repeat('pass', n),
@@ -150,6 +152,8 @@ describe.each([
       'label words and spaces, masked': (n) => repeat('password: a: ', n),
       'pair names and serialized vertical tabs': (n) => '"a"' + String.raw`\u000b`.repeat(n / 6),
       'pair names and serialized form feeds, masked': (n) => '{"Name":"DB_PASSWORD"' + String.raw`\f`.repeat(n / 2) + ',"Value":"x"}',
+      'a name, a line break and a long run of spaces before a value, masked': (n) => 'token:\n' + ' '.repeat(n) + 'x',
+      'a name, a quoted key header of long words, masked': (n) => 'token:\n"-----BEGIN ' + 'A-'.repeat(n / 2) + 'x',
       'BEGIN and one long word': (n) => '-----BEGIN ' + 'A'.repeat(n),
       'a key of escapes without a separator': (n) => repeat(String.raw`\u0061`, n),
       'words with an escape and no separator': (n) => repeat(String.raw`p\u0061ss `, n),
@@ -282,9 +286,15 @@ describe.each([
   it('keeps what the Authorization, mysql, JWT and KEY= rules mask', () => {
     const cases = [
       ['Authorization: Bearer abcdefghijklmnop1234', 'Authorization: Bearer ***'],
+      ['Authorization: Bot NTA1MjM4NTkz.mfa.AbCdEfGhIjKl', 'Authorization: ***'],
+      ['Authorization: abc123 more words', 'Authorization: *** words'],
+      ['Authorization: Token tokenValueZ9xQ7wE5rT3', 'Authorization: Token ***'],
+      ['Authorization header is required', 'Authorization header is required'],
       ['Proxy-Authorization:   token   xyz', 'Proxy-Authorization:   token   ***'],
       ['authorization:\tbearerXYZ', 'authorization:\tbearer***'],
       ['authorization: basic', 'authorization: ***'],
+      ['Authorization: Bot NTA1MjM4NTkz.mfa.AbCdEfGhIjKlMnOpQrStUvWx', 'Authorization: ***'],
+      ['Authorization: abc123 more words', 'Authorization: *** words'],
       ['Authorization: "quoted"', 'Authorization: "quoted"'],
       ['mysql -uroot -pS3cret db', 'mysql -uroot -p*** db'],
       ['mysql -p"quoted" -pSecond', 'mysql -p"quoted" -p***'],
@@ -312,6 +322,27 @@ describe.each([
       ['name=value', 'name=value'],
     ];
     for (const [text, masked] of cases) expect({ text, masked: mask(text) }).toEqual({ text, masked });
+  });
+
+  it('masks the body of a key block whose header and END line are on one line, with 4 or 5 hyphens', () => {
+    for (const hyphens of ['----', '-----']) {
+      const text = `${hyphens}BEGIN RSA PRIVATE KEY${hyphens} HUNTER2 ${hyphens}END RSA PRIVATE KEY${hyphens}`;
+      expect({ text, left: mask(text).includes('HUNTER2') }).toEqual({ text, left: false });
+    }
+  });
+
+  it('does not overflow the stack on a BEGIN line with 5 million words', () => {
+    expect(() => mask('-----BEGIN ' + 'A '.repeat(5_000_000))).not.toThrow();
+  }, 300_000);
+
+  it('masks a key block whose header type is long or unknown, with no limit on the length of the type', () => {
+    const types = ['Q'.repeat(65) + ' ', 'FROBNITZ ', 'ECDSA-SHA2-NISTP256 ', 'A-B-'.repeat(100) + 'C ', 'Z'.repeat(5000) + ' '];
+    for (const type of types) {
+      for (const hyphens of ['-----', '----']) {
+        const text = `${hyphens}BEGIN ${type}PRIVATE KEY${hyphens}\nhunter2zz\n${hyphens}END ${type}PRIVATE KEY${hyphens}`;
+        expect({ length: type.length, left: mask(text).includes('hunter2zz') }).toEqual({ length: type.length, left: false });
+      }
+    }
   });
 
   it('masks PEM, PGP and SSH2 private key blocks, with 4 or 5 hyphens, and leaves other BEGIN lines', () => {
@@ -473,6 +504,7 @@ describe.each([
       ["sekret='https://alice:prefix&hunter2zz@example.test/path'", "sekret='***'"],
       ['klucz=https://alice:prefix&hunter2zz@example.test/path x', 'klucz=*** x'],
       ['curl https://alice:prefix&hunter2zz@example.test/path', 'curl https://alice:***@example.test/path'],
+      ['redis://:hunter2zz@127.0.0.1:6379/0', 'redis://:***@127.0.0.1:6379/0'],
       ['contraseña: hunter2zz', 'contraseña: ***'],
       ['{"contrasen\\u0303a":"hunter2zz"}', '{"contrasen\\u0303a":"***"}'],
       ['token: Bearer abcdefghijklmnop1234', 'token: *** ***'],
@@ -844,6 +876,15 @@ describe.each([
       ['eyJabcdefgh.abcdefgh.abcdefgh', 'eyJ***'],
       // A long string that no rule knows is still masked whole.
       ['id ' + 'a1'.repeat(20), 'id ***'],
+    ];
+    for (const [text, masked] of cases) expect({ text, out: mask(text) }).toEqual({ text, out: masked });
+  });
+
+  it('masks a Google API key and the ABIA and ACCA AWS key ids, also when they hold only letters', () => {
+    const cases = [
+      ['key AIza' + 'abcdefghijklmnopqrstuvwxyzABCDEFGHI', 'key AIza***'],
+      ['ABIAIOSFODNN7EXAMPLE', 'ABIA***'],
+      ['ACCAIOSFODNN7EXAMPLE', 'ACCA***'],
     ];
     for (const [text, masked] of cases) expect({ text, out: mask(text) }).toEqual({ text, out: masked });
   });
@@ -1327,9 +1368,42 @@ describe('the two copies of maskSecrets', () => {
     };
     expect(chain(shellSource).length).toBeGreaterThan(10);
     expect(chain(shellSource)).toEqual(chain(maskSource));
-    // The private key rule of maskPrivateKeys (jev-mask.mjs) is the first step of the copy, which drops the END line it matched.
+    // The private key rule of maskPrivateKeys (jev-mask.mjs) is the first step of the copy too, and both keep the END line it matched
+    // (`$1***$2`): the same text is in both files, so the copy must contain the whole rule.
     const keyRule = maskSource.slice(maskSource.indexOf('/(-{4,5} ?BEGIN'), maskSource.indexOf("'$1***$2')") + "'$1***$2')".length);
     expect(keyRule.length).toBeGreaterThan(100);
-    expect(shellSource).toContain(keyRule.replace("'$1***$2')", "'$1***')"));
+    expect(shellSource).toContain(keyRule);
   });
+});
+
+describe('URL password in jev-mask.mjs and shell-checks.mjs: an empty user, a slash, an @ inside', () => {
+  it.each([
+    ['redis://:swordfish9@127.0.0.1:6379/0', 'redis://:***@127.0.0.1:6379/0'],
+    ['https://ada:sword/fish9@example.com', 'https://ada:***@example.com'],
+    ['https://ada:pa@ss@example.com', 'https://ada:***@example.com'],
+    [`https://ada:${'x'.repeat(1100)}@example.com`, 'https://ada:***@example.com'],
+  ])('masks the password in %s in both copies', (text, asked) => {
+    expect(maskSecrets(text)).toBe(asked);
+    expect(shellChecksMaskSecrets(text)).toBe(asked);
+  });
+
+  it('pins what the URL password rule makes of a JSON line with an address after the URL: the password runs to the last @ of the run', () => {
+    // Pinned, not wished for: the password runs from the colon of `localhost:` to the @ of the address after it, so the text between
+    // them (`3000/x","email":"a`) is masked with the password. Narrowing that reading must change this expectation on purpose.
+    const text = '{"url":"http://localhost:3000/x","email":"a@b.c"}';
+    expect(maskSecrets(text)).toBe('{"url":"http://localhost:***@b.c"}');
+    expect(shellChecksMaskSecrets(text)).toBe('{"url":"http://localhost:***@b.c"}');
+  });
+
+  it('masks a password of 10 million characters with no slash, in both copies', () => {
+    const text = `https://ada:${'p'.repeat(10_000_000)}@example.com`;
+    expect(maskSecrets(text)).toBe('https://ada:***@example.com');
+    expect(shellChecksMaskSecrets(text)).toBe('https://ada:***@example.com');
+  }, 120_000);
+
+  it('masks a password of 40 million characters with slashes, in both copies', () => {
+    const text = `https://ada:${'p/'.repeat(20_000_000)}@example.com`;
+    expect(maskSecrets(text)).toBe('https://ada:***@example.com');
+    expect(shellChecksMaskSecrets(text)).toBe('https://ada:***@example.com');
+  }, 300_000);
 });

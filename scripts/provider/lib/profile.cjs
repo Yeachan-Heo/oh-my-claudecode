@@ -6,7 +6,8 @@
 
 const { existsSync, readFileSync } = require('node:fs');
 const { homedir } = require('node:os');
-const { join, resolve } = require('node:path');
+const { isAbsolute, join, resolve } = require('node:path');
+const { catalogEnabled, hasOneMillionMarker, limitsFor, loadModelCatalog, promptWindowOf } = require('./model-catalog.cjs');
 const { normalizeMoa } = require('./moa.cjs');
 
 class ProfileError extends Error {
@@ -19,8 +20,9 @@ class ProfileError extends Error {
 }
 
 const LOOPBACK_HOSTS = Object.freeze(['127.0.0.1', 'localhost', '[::1]']);
+const ENV_NAME = /^[A-Za-z_][A-Za-z0-9_]*$/;
 const WORKER_TOOLS = Object.freeze(['Bash', 'Read', 'Edit', 'Write', 'Grep', 'Glob']);
-const GUARD_BLOCKED = Object.freeze(['claude', 'claude-code', 'provider-launch', 'provider-worker', 'provider-team', 'provider-task', 'provider-slot-hold', 'provider-accounts-launch']);
+const GUARD_BLOCKED = Object.freeze(['claude', 'claude-code', 'provider-launch', 'provider-worker', 'provider-team', 'provider-task', 'provider-slot-hold', 'provider-accounts-launch', 'provider-local-service']);
 
 // Neutral defaults (see docs/PROVIDER-WORKERS.md, "Profile schema"). Values that belong to one
 // installation come from the user's profile, never from these defaults.
@@ -43,6 +45,7 @@ const PROFILE_DEFAULTS = Object.freeze({
     mcp: 'none',
     disableJev: true,
     ruleFile: null,
+    baseUrl: null,
   }),
   launch: Object.freeze({ disableJevInPrintMode: false, jevWithoutCompaction: false }),
   envPassthrough: Object.freeze({ names: Object.freeze([]), prefixes: Object.freeze([]) }),
@@ -80,6 +83,8 @@ const PROFILE_DEFAULTS = Object.freeze({
     stopGraceMs: 2000,
     logMaxBytes: 8 * 1024 * 1024,
   }),
+  // Managed local model service (see lib/local-service.cjs). null: no service; the health URL defaults to baseUrl + /models.
+  localService: null,
   guard: Object.freeze({
     blockedCommands: Object.freeze([...GUARD_BLOCKED]),
     allowedCommands: Object.freeze(['provider-advisor']),
@@ -99,6 +104,7 @@ const PROFILE_DEFAULTS = Object.freeze({
   accountPool: Object.freeze({
     enabled: false,
     transport: 'gateway',
+    ranking: 'balanced',
     quotaRetryAfterSeconds: 60,
     quotaBodyPatterns: Object.freeze([]),
     throttleBenchAfter: 3,
@@ -108,7 +114,23 @@ const PROFILE_DEFAULTS = Object.freeze({
     sharedDir: null,
     fallbackProfile: null,
   }),
+  batch: Object.freeze({ baseUrl: null, wireApi: null, apiKeyEnv: null }),
+  router: Object.freeze({
+    enabled: false,
+    module: null,
+    virtualModels: Object.freeze([]),
+    timeoutMs: 2000,
+  }),
   moa: Object.freeze({ presets: Object.freeze({}) }),
+});
+
+// Defaults of a localService section; the health URL has no fixed default (see localServiceOf).
+const LOCAL_SERVICE_DEFAULTS = Object.freeze({
+  args: Object.freeze([]),
+  cwd: null,
+  env: Object.freeze({}),
+  readyTimeoutMs: 120000,
+  idleStopMs: 0,
 });
 
 const isPlain = (v) => v !== null && typeof v === 'object' && !Array.isArray(v);
@@ -132,6 +154,25 @@ const rule = {
     // https, or plain http only for a loopback host: the key is sent to this address, so it must not travel in clear text to a remote host.
     if (parsed.protocol !== 'https:' && !(parsed.protocol === 'http:' && LOOPBACK_HOSTS.includes(parsed.hostname))) fail(p, 'an https URL, or an http URL for a loopback host (127.0.0.1, localhost or [::1])');
     return v;
+  },
+  // An absolute path: a relative command would depend on the working directory of the launcher.
+  absPath: (v, p) => {
+    if (typeof v !== 'string' || !isAbsolute(v)) fail(p, 'an absolute path');
+    return v;
+  },
+  // A loopback URL (any scheme): the local service and its health check never leave this host.
+  loopbackUrl: (v, p) => {
+    if (typeof v !== 'string') fail(p, 'a loopback URL string');
+    let parsed;
+    try { parsed = new URL(v); } catch { fail(p, 'a loopback URL string'); }
+    if (!LOOPBACK_HOSTS.includes(parsed.hostname)) fail(p, 'a URL of a loopback host (127.0.0.1, localhost or [::1])');
+    return v;
+  },
+  envMap: (v, p) => {
+    if (!isPlain(v) || Object.entries(v).some(([name, value]) => !ENV_NAME.test(name) || typeof value !== 'string')) {
+      fail(p, 'an object of environment variable names to string values');
+    }
+    return { ...v };
   },
   int: (min, max = Number.MAX_SAFE_INTEGER) => (v, p) => {
     if (!Number.isInteger(v) || v < min || v > max) fail(p, `an integer from ${min} to ${max}`);
@@ -213,7 +254,11 @@ const TIER = {
   id: rule.str,
   name: rule.str,
   description: rule.str,
+  contextWindow: rule.int(1),
+  wireApi: rule.oneOf('anthropic', 'chat-completions', 'responses'),
+  toolShim: rule.bool,
 };
+const TIERS = Object.freeze(['opus', 'sonnet', 'haiku']);
 
 // Schema tree: a function validates a leaf; a nested object describes an object section.
 const SCHEMA = {
@@ -243,6 +288,7 @@ const SCHEMA = {
     mcp: rule.oneOf('none', 'inherit'),
     disableJev: rule.bool,
     ruleFile: rule.nullableStr,
+    baseUrl: (v, p) => (v === null ? null : rule.url(v, p)),
   },
   launch: {
     disableJevInPrintMode: rule.bool,
@@ -328,9 +374,19 @@ const SCHEMA = {
     threshold: rule.int(0),
     advisorLimit: rule.int(0),
   },
+  localService: {
+    command: rule.absPath,
+    args: rule.strs,
+    cwd: rule.nullableStr,
+    env: rule.envMap,
+    healthUrl: rule.loopbackUrl,
+    readyTimeoutMs: rule.int(1),
+    idleStopMs: rule.int(0),
+  },
   accountPool: {
     enabled: rule.bool,
-    transport: rule.oneOf('gateway'),
+    transport: rule.oneOf('gateway', 'process'),
+    ranking: rule.oneOf('balanced', 'earliest-reset'),
     quotaRetryAfterSeconds: rule.int(0),
     quotaBodyPatterns: rule.regexes,
     throttleBenchAfter: rule.int(1),
@@ -339,6 +395,18 @@ const SCHEMA = {
     journalMaxBytes: rule.int(1, 2 ** 40),
     sharedDir: rule.nullableStr,
     fallbackProfile: rule.nullableStr,
+  },
+  // Batch engine (provider-batch): the endpoint, the wire name (absent: the default wire) and the name of the environment variable that holds its key.
+  batch: {
+    baseUrl: (v, p) => (v === null ? null : rule.url(v, p)),
+    wireApi: rule.nullableStr,
+    apiKeyEnv: rule.nullableStr,
+  },
+  router: {
+    enabled: rule.bool,
+    module: rule.nullableStr,
+    virtualModels: rule.strs,
+    timeoutMs: rule.int(1, 2 ** 31),
   },
   moa: (v, p) => normalizeMoa(v, p, fail),
 };
@@ -451,6 +519,10 @@ const ENV_OVERRIDES = [
   ['OMC_PROVIDER_STATE_DIR', 'stateDir', rule.str],
   ['OMC_PROVIDER_POOL_DIR', 'quota.pool.dir', rule.str],
   ['OMC_PROVIDER_STOP_PATTERN', 'quota.stopPattern', (v, p) => rule.regexes([v], p)[0]],
+  // Batch engine (provider-batch): the wire, the endpoint and the name of the key variable, for one run without editing the profile.
+  ['OMC_BATCH_PROVIDER', 'batch.wireApi', rule.str],
+  ['OMC_BATCH_BASE_URL', 'batch.baseUrl', rule.url],
+  ['OMC_BATCH_API_KEY_ENV', 'batch.apiKeyEnv', rule.str],
 ];
 
 function requireFields(profile, name) {
@@ -464,10 +536,62 @@ function requireFields(profile, name) {
   for (const tier of ['opus', 'sonnet', 'haiku']) {
     if (profile.models[tier] !== undefined) need(typeof profile.models[tier].id === 'string' && profile.models[tier].id.trim() !== '', `models.${tier}.id`);
   }
+  // A profile translates all of its tiers or none: a mix would send one tier to the translated route and another to <baseUrl>/v1/messages.
+  const wireOf = (tier) => (profile.models[tier] ?? profile.models.sonnet).wireApi ?? 'anthropic';
+  for (const tier of TIERS) {
+    const translatedTier = wireOf(tier) !== 'anthropic';
+    if (translatedTier !== (wireOf('opus') !== 'anthropic')) {
+      throw new ProfileError('bad_field', `provider profile "${name}" mixes wireApi values: models.${tier}.wireApi is "${wireOf(tier)}" but models.opus.wireApi is "${wireOf('opus')}"; set one value on every tier, or none`);
+    }
+  }
+}
+
+// Mixture-of-agents calls go to <baseUrl>/v1/messages without translation. A preset whose calls reach a profile that translates its models cannot be
+// served, so with the MoA switch on such an enabled preset is refused at load. The aggregator always runs on the main profile: a translated main profile
+// refuses every enabled preset. A reference with its own profile is checked on that profile's models.
+function checkMoaTranslation(profile, name, profiles) {
+  const translates = (models) => {
+    const wire = (tier) => (models[tier] ?? models.sonnet)?.wireApi ?? 'anthropic';
+    return wire('opus') !== 'anthropic';
+  };
+  const refuse = (presetName, role) => {
+    throw new ProfileError('bad_field', `provider profile "${name}" moa preset "${presetName}": ${role} translates its models (wireApi other than anthropic); mixture-of-agents calls are not translated, so the preset needs anthropic models there`);
+  };
+  for (const [presetName, preset] of Object.entries(profile.moa.presets)) {
+    if (!preset.enabled) continue;
+    if (translates(profile.models)) refuse(presetName, 'the main profile (aggregator and references without a profile)');
+    for (const slot of preset.reference_models) {
+      const target = profiles[slot.profile];
+      if (slot.profile && isPlain(target) && translates(isPlain(target.models) ? target.models : {})) refuse(presetName, `reference profile "${slot.profile}"`);
+    }
+  }
 }
 
 // The fallback profile serves the requests that the pool of this profile cannot serve. It needs the pool switched on, must be
 // another defined profile, and must have no fallback of its own (no chains). The chain is off while the field is null.
+// The router needs an absolute module path and at least one virtual model id, and a virtual id is not a model id of the profile.
+function checkRouter(profile, name) {
+  const router = profile.router;
+  if (!router.enabled) return;
+  const field = `profiles.${name}.router`;
+  if (router.module === null || !isAbsolute(router.module)) throw new ProfileError('bad_field', `provider profile field ${field}.module: expected an absolute path when router is enabled`);
+  if (router.virtualModels.length === 0) throw new ProfileError('bad_field', `provider profile field ${field}.virtualModels: expected at least one id when router is enabled`);
+  // A tier without its own model (haiku is optional) takes the sonnet model, as the router does.
+  const ids = ['opus', 'sonnet', 'haiku'].map((tier) => (profile.models[tier] ?? profile.models.sonnet).id);
+  if (router.virtualModels.some((id) => ids.includes(id))) throw new ProfileError('bad_field', `provider profile field ${field}.virtualModels: expected ids that are not model ids of the profile`);
+}
+
+// The tool shim writes the calls into the answer text, so its model must be translated (a wireApi other than anthropic).
+function checkToolShim(profile, name) {
+  for (const tier of ['opus', 'sonnet', 'haiku']) {
+    const entry = profile.models[tier];
+    if (!isPlain(entry) || entry.toolShim !== true) continue;
+    if ((entry.wireApi ?? 'anthropic') === 'anthropic') {
+      throw new ProfileError('bad_field', `provider profile field profiles.${name}.models.${tier}.toolShim: expected a wireApi other than anthropic`);
+    }
+  }
+}
+
 function checkFallback(profile, name, profiles) {
   const fallback = profile.accountPool.fallbackProfile;
   if (fallback === null) return;
@@ -508,6 +632,8 @@ function loadProfile(env = process.env, { name, file, onWarning } = {}) {
   const warnings = [];
   const base = JSON.parse(JSON.stringify(PROFILE_DEFAULTS));
   const profile = applyShape(SCHEMA, input, base, `profiles.${chosen}`, warnings);
+  // The defaults are copied before the file is applied, so only the file says whether contextWindow was set.
+  profile.contextWindowExplicit = input.contextWindow !== undefined;
   for (const preset of Object.values(profile.moa.presets)) {
     for (const slot of preset.reference_models) {
       if (slot.profile && !names.includes(slot.profile)) {
@@ -520,6 +646,10 @@ function loadProfile(env = process.env, { name, file, onWarning } = {}) {
     profile.accounts = [singleAccount(profile.apiKey)];
     delete profile.apiKey;
   }
+  // The process transport puts the account token into the child as CLAUDE_CODE_OAUTH_TOKEN: an api-key account there would be sent as a login token.
+  if (profile.accountPool.transport === 'process' && accountsOf(profile).some((entry) => entry.type !== 'oauth-token')) {
+    throw new ProfileError('bad_field', `provider profile "${chosen}": accountPool.transport "process" takes only oauth-token accounts; an api-key account cannot be its login token`);
+  }
   for (const field of warnings) warn(`provider profile: unknown field ${field} ignored`);
 
   for (const [variable, dotted, check] of ENV_OVERRIDES) {
@@ -530,9 +660,19 @@ function loadProfile(env = process.env, { name, file, onWarning } = {}) {
   const testUrl = testBaseUrl(env);
   if (keyFile) profile.accounts = [singleAccount({ file: keyFile })];
   if (testUrl) profile.baseUrl = testUrl;
+  if (nonEmpty(env.OMC_PROVIDER_ROUTER) === '1') profile.router.enabled = true;
 
   requireFields(profile, chosen);
+  profile.localService = profile.localService ? localServiceOf(profile.localService, profile.baseUrl, chosen) : null;
   checkFallback(profile, chosen, doc.profiles);
+  checkRouter(profile, chosen);
+  checkToolShim(profile, chosen);
+  // The tool shim is opt-in twice: models.<tier>.toolShim and OMC_PROVIDER_TOOL_SHIM=1. Without the switch every tier is off.
+  if (nonEmpty(env.OMC_PROVIDER_TOOL_SHIM) !== '1') {
+    for (const tier of ['opus', 'sonnet', 'haiku']) {
+      if (isPlain(profile.models[tier]) && profile.models[tier].toolShim === true) profile.models[tier].toolShim = false;
+    }
+  }
   profile.name = chosen;
   profile.file = path;
   profile.stateDir = profile.stateDir ? resolve(expandHome(profile.stateDir)) : null;
@@ -540,6 +680,11 @@ function loadProfile(env = process.env, { name, file, onWarning } = {}) {
   profile.quota.pool.dir = profile.quota.pool.dir ? resolve(expandHome(profile.quota.pool.dir)) : null;
   profile.worker.ruleFile = expandHome(profile.worker.ruleFile);
   profile.accounts = profile.accounts.map((entry) => (entry.key.file ? { ...entry, key: { file: resolve(expandHome(entry.key.file)) } } : entry));
+  if (env.OMC_MOA === '1') checkMoaTranslation(profile, chosen, doc.profiles);
+  if (catalogEnabled(env)) {
+    profile.windows = resolveWindows(profile, loadModelCatalog(stateDirOf(profile, env)));
+    profile.contextWindow = profile.windows[profile.models.default].contextWindow;
+  }
   return { name: chosen, file: path, profile, fromFile: true };
 }
 
@@ -548,9 +693,35 @@ function singleAccount(key) {
   return { id: 'default', label: 'default', type: 'api-key', key };
 }
 
+// The localService section with its defaults. The health URL defaults to the base URL with /models; either one must be a loopback URL.
+function localServiceOf(input, baseUrl, name) {
+  if (input.command === undefined) throw new ProfileError('bad_field', `provider profile "${name}" lacks required field localService.command`);
+  const service = { ...LOCAL_SERVICE_DEFAULTS, ...input };
+  service.healthUrl = rule.loopbackUrl(service.healthUrl ?? `${baseUrl.replace(/\/+$/, '')}/models`, 'localService.healthUrl');
+  service.cwd = service.cwd ? resolve(expandHome(service.cwd)) : null;
+  return service;
+}
+
 // The accounts of a loaded profile. Callers read the pool through here.
 function accountsOf(profile) {
   return profile.accounts;
+}
+
+// Context window of each tier, used only with the catalog switch on. A tier's own value, then the profile's contextWindow when the file sets it,
+// then a one-million id marker ("[1m]"), then the catalog's prompt window of the tier's model id, then the profile default. A tier without its own
+// entry (haiku) follows the sonnet entry. `fallback` is true when the window is only the profile default.
+const ONE_MILLION_WINDOW = 1000000;
+function resolveWindows(profile, catalogDoc) {
+  const windows = {};
+  for (const tier of TIERS) {
+    const entry = profile.models[tier] ?? profile.models.sonnet;
+    const known = promptWindowOf(limitsFor(catalogDoc, entry.id));
+    const explicit = entry.contextWindow
+      ?? (profile.contextWindowExplicit ? profile.contextWindow : undefined)
+      ?? (hasOneMillionMarker(entry.id) ? ONE_MILLION_WINDOW : undefined);
+    windows[tier] = { contextWindow: explicit ?? known ?? profile.contextWindow, fallback: explicit === undefined && known === undefined };
+  }
+  return windows;
 }
 
 // True when the account pool is on and the profile has a subscription account (type oauth-token): without the gateway that account's token would be

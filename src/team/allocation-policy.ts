@@ -114,9 +114,11 @@ function pickLeastLoaded(
  * Score each worker by role match + load penalty, pick the best.
  *
  * Scoring:
- * - Role exact match: +1.0
- * - No role hint on task (any worker acceptable): +0.5 base
- * - Load penalty: -0.2 per unit of current load
+ * - Role exact match: +10
+ * - No role hint on task (any worker acceptable): +5 base
+ * - Load penalty: -2 per unit of current load
+ *
+ * Integer scores keep exact ties exact; fractional scores drift in floating point.
  */
 function pickBestWorker(
   task: TaskAllocationInput,
@@ -126,9 +128,9 @@ function pickBestWorker(
   const scored = workers.map(w => {
     const load = loadMap.get(w.name) ?? 0;
     const roleScore = task.role
-      ? w.role === task.role ? 1.0 : 0.0
-      : 0.5; // no role hint — neutral
-    const score = roleScore - load * 0.2;
+      ? w.role === task.role ? 10 : 0
+      : 5; // no role hint — neutral
+    const score = roleScore - load * 2;
     return { worker: w, score };
   });
 

@@ -1,10 +1,11 @@
 import { existsSync, readFileSync } from 'node:fs';
 import { dirname, join, resolve as resolvePath } from 'node:path';
-import { getOmcRoot } from '../lib/worktree-paths.js';
 import {
-  canonicalTeamCwd,
   canonicalTeamStatePath,
   canonicalTeamStateRoot,
+  teamIdentityCwd,
+  TeamPaths,
+  teamOmcRoot,
   teamStateRoot,
 } from './state-paths.js';
 import {
@@ -65,13 +66,13 @@ import {
   type MailboxNotificationGuardResult,
 } from './mailbox-notification-guard.js';
 import { listDispatchRequests, markDispatchRequestDelivered, markDispatchRequestNotified } from './dispatch-queue.js';
-import { generateMailboxTriggerMessage } from './worker-bootstrap.js';
+import { generateLeaderMailboxTriggerMessage, generateMailboxTriggerMessage } from './worker-bootstrap.js';
 import { shutdownTeamV2, recoverDeadWorkerV2, readRecoverDeadWorkerV2Outcome } from './runtime-v2.js';
 import { isSafeRecoveryRequestId } from './recovery-request-store.js';
-import { inspectTeamWorktreeCleanupSafety } from './git-worktree.js';
+import { inspectTeamWorktreeCleanupSafety, workerWorktreeChanged } from './git-worktree.js';
 import { createSwallowedErrorLogger } from '../lib/swallowed-error.js';
 import { isValidTeamInstanceId } from './types.js';
-import type { RecoverDeadWorkerV2Result, TeamTaskDelegationPlan } from './types.js';
+import type { RecoverDeadWorkerV2Result, TeamConfig, TeamTaskDelegationPlan } from './types.js';
 
 const TEAM_UPDATE_TASK_MUTABLE_FIELDS = new Set(['subject', 'description', 'blocked_by', 'requires_code_change', 'delegation']);
 const TEAM_UPDATE_TASK_REQUEST_FIELDS = new Set(['team_name', 'task_id', 'workingDirectory', ...TEAM_UPDATE_TASK_MUTABLE_FIELDS]);
@@ -80,6 +81,23 @@ const WRITE_TASK_CHECKPOINT_REQUEST_FIELDS = new Set([
   'team_name', 'task_id', 'worker', 'claim_token', 'task_version', 'sequence', 'resume_payload',
 ]);
 const READ_RECOVERY_RESULT_REQUEST_FIELDS = new Set(['team_name', 'request_id']);
+const PR_RESULT_LINE = /^PR: https:\/\/\S+/m;
+
+// Whether a task may have changed files: its owner's worktree changed since this task's baseline (the worktree HEAD when the task was
+// claimed), so commits from an earlier task in a persistent worker are not attributed to a later read-only task. A task whose worktree or
+// baseline cannot be read may have changed files, so it needs the PR line.
+async function taskMayHaveChanges(teamName: string, taskId: string, config: TeamConfig, cwd: string): Promise<boolean> {
+  const task = await teamReadTask(teamName, taskId, cwd);
+  const owner = task?.owner;
+  const worker = config.workers.find((entry) => entry.name === owner);
+  if (!worker?.worktree_repo_root || !worker.worktree_path) return true;
+  const metadata = task?.metadata;
+  const baseline = typeof metadata?.worktree_baseline_commit === 'string' && metadata.worktree_baseline_commit.trim()
+    ? metadata.worktree_baseline_commit.trim()
+    : undefined;
+  return workerWorktreeChanged(worker.worktree_repo_root, teamName, worker.name, worker.worktree_path, baseline) !== false;
+}
+
 const RECOVERY_ERROR_CODES = new Set([
   'invalid_input', 'team_not_found', 'worker_not_found', 'worker_not_dead', 'runtime_v2_required',
   'invalid_persisted_state', 'runtime_owner_unavailable', 'runtime_owner_fence_lost',
@@ -246,7 +264,7 @@ function parseTaskDelegationPlan(value: unknown): TeamTaskDelegationPlan {
 
 function teamStateExists(teamName: string, candidateCwd: string): boolean {
   if (!TEAM_NAME_SAFE_PATTERN.test(teamName)) return false;
-  const teamRoot = join(getOmcRoot(candidateCwd), 'state', 'team', teamName);
+  const teamRoot = join(teamOmcRoot(candidateCwd), 'state', 'team', teamName);
   return existsSync(join(teamRoot, 'config.json')) || existsSync(join(teamRoot, 'tasks')) || existsSync(teamRoot);
 }
 
@@ -434,7 +452,7 @@ function resolveTeamWorkingDirectoryFromMetadata(
   teamName: string,
   candidateCwd: string,
 ): string | null {
-  const teamRoot = join(getOmcRoot(candidateCwd), 'state', 'team', teamName);
+  const teamRoot = join(teamOmcRoot(candidateCwd), 'state', 'team', teamName);
   if (!existsSync(teamRoot)) return null;
 
   const resolveValidatedLeaderCwd = (path: string): string | null => {
@@ -442,7 +460,7 @@ function resolveTeamWorkingDirectoryFromMetadata(
     if (!metadata?.leaderCwd || !metadata.teamStateRoot) return null;
     try {
       if (!teamStateRootsMatch(teamName, metadata.leaderCwd, metadata.teamStateRoot, teamRoot, candidateCwd)) return null;
-      return canonicalTeamCwd(metadata.leaderCwd);
+      return teamIdentityCwd(metadata.leaderCwd);
     } catch {
       return null;
     }
@@ -477,11 +495,11 @@ function resolveTeamWorkingDirectory(teamName: string, preferredCwd: string): st
         normalizedTeamName,
         leaderCwd,
         envTeamStateRoot,
-        join(getOmcRoot(leaderCwd), 'state', 'team', normalizedTeamName),
+        join(teamOmcRoot(leaderCwd), 'state', 'team', normalizedTeamName),
         leaderCwd,
       )
     ) {
-      return canonicalTeamCwd(leaderCwd);
+      return teamIdentityCwd(leaderCwd);
     }
 
     const envWorkingDirectory = stateRootToWorkingDirectory(envTeamStateRoot.trim());
@@ -614,7 +632,12 @@ function findWorkerDispatchTarget(
 {
   return teamReadConfig(teamName, cwd).then((config) => {
     if (toWorker === 'leader-fixed') {
-      return { paneId: config?.leader_pane_id ?? undefined };
+      // The relative default resolves against the leader's own cwd (config.leader_cwd), so it is kept only when that cwd is the
+      // state root's repository root. Any other leader, or a config without leader_cwd, gets the absolute state root.
+      const stateRoot = teamStateRoot(cwd, teamName);
+      const leaderCwd = config?.leader_cwd;
+      const startedAtRoot = leaderCwd !== undefined && stateRoot === join(resolvePath(leaderCwd), TeamPaths.root(teamName));
+      return { paneId: config?.leader_pane_id ?? undefined, instructionStateRoot: startedAtRoot ? undefined : stateRoot };
     }
     const recipient = config?.workers.find((worker) => worker.name === toWorker);
     return {
@@ -808,7 +831,7 @@ export async function executeTeamApiOperation(
           };
         }
         const outcome = readRecoverDeadWorkerV2Outcome(cwd, requestId);
-        return outcome
+        return outcome && outcome.team_name === teamName
           ? { ok: true, operation, data: { outcome } }
           : { ok: false, operation, error: { code: 'recovery_result_not_found', message: 'recovery_result_not_found' } };
       }
@@ -824,6 +847,9 @@ export async function executeTeamApiOperation(
           return { ok: false, operation, error: { code: 'invalid_input', message: 'team_name, from_worker, to_worker, body are required' } };
         }
 
+        const config = await teamReadConfig(teamName, cwd);
+        if (!config) throw new Error(`Team ${teamName} not found`);
+
         let message: Awaited<ReturnType<typeof sendDirectMessage>> | null = null;
         const target = await findWorkerDispatchTarget(teamName, toWorker, cwd);
         const notificationOutcome = await queueDirectMailboxMessage({
@@ -833,7 +859,9 @@ export async function executeTeamApiOperation(
           toWorkerIndex: target.workerIndex,
           toPaneId: target.paneId,
           body,
-          triggerMessage: generateMailboxTriggerMessage(teamName, toWorker, 1, target.instructionStateRoot),
+          triggerMessage: toWorker === 'leader-fixed'
+            ? generateLeaderMailboxTriggerMessage(teamName, target.instructionStateRoot)
+            : generateMailboxTriggerMessage(teamName, toWorker, 1, target.instructionStateRoot),
           cwd,
           notify: (_target, resolvedTriggerMessage, context) => notifyMailboxTarget({
             teamName,
@@ -972,8 +1000,22 @@ export async function executeTeamApiOperation(
             return { ok: false, operation, error: { code: 'invalid_input', message: (error as Error).message } };
           }
         }
+        let dependsOn: string[] | undefined;
+        if ('depends_on' in args) {
+          try {
+            dependsOn = parseValidatedTaskIdArray(args.depends_on, 'depends_on');
+          } catch (error) {
+            return { ok: false, operation, error: { code: 'invalid_input', message: (error as Error).message } };
+          }
+        }
+        if ('base_task_id' in args && (typeof args.base_task_id !== 'string' || args.base_task_id.trim() === '')) {
+          return { ok: false, operation, error: { code: 'invalid_input', message: 'base_task_id must be a task id string when provided' } };
+        }
+        const baseTaskId = typeof args.base_task_id === 'string' ? args.base_task_id.trim() : undefined;
         const task = await teamCreateTask(teamName, {
           subject, description, status: 'pending', owner: owner || undefined, blocked_by: blockedBy, requires_code_change: requiresCodeChange,
+          ...(dependsOn ? { depends_on: dependsOn } : {}),
+          ...(baseTaskId ? { base_task_id: baseTaskId } : {}),
           ...(delegation ? { delegation } : {}),
         }, cwd);
         return { ok: true, operation, data: { task } };
@@ -1084,6 +1126,15 @@ export async function executeTeamApiOperation(
         }
         if (transitionError !== undefined && typeof transitionError !== 'string') {
           return { ok: false, operation, error: { code: 'invalid_input', message: 'error must be a string when provided' } };
+        }
+        // Under the team PR flow a completed task that changed files reports its pull request on its own line. The flow is the team's stored
+        // decision, not this process's environment: the caller may run without the switch. A task that changed nothing has nothing to publish.
+        const teamConfig = await teamReadConfig(teamName, cwd);
+        const prFlowTeam = teamConfig?.pr_flow_base_branch !== undefined;
+        if (to === 'completed' && prFlowTeam
+          && !(typeof transitionResult === 'string' && PR_RESULT_LINE.test(transitionResult))
+          && teamConfig && await taskMayHaveChanges(teamName, taskId, teamConfig, cwd)) {
+          return { ok: false, operation, error: { code: 'invalid_input', message: 'result must contain PR: <url> in PR flow' } };
         }
         const result = await teamTransitionTaskStatus(
           teamName,
