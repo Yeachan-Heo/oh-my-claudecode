@@ -187,11 +187,17 @@ describe('start-context fingerprint: recording', () => {
   it('records a run outside a workspace under no-workspace:<source> in the non-git state root, and only with the switch on', () => {
     const outside = join(root, 'outside');
     const stateDir = join(root, 'omc-state');
-    mkdirSync(join(outside, '.beads'), { recursive: true });
+    mkdirSync(outside, { recursive: true });
+    // Outside a workspace the project references section is one that the start still carries.
+    mkdirSync(join(claudeDir, '.omc'), { recursive: true });
+    writeFileSync(
+      join(claudeDir, '.omc', 'references.json'),
+      JSON.stringify({ references: { docs: { path: outside, description: 'shared docs' } } }),
+    );
     const fingerprint = startFingerprintPath(join(stateDir, 'non-git'));
-    runHook({ OMC_STATE_DIR: stateDir, OMC_BEADS_DETECT: '1' }, outside);
+    runHook({ OMC_STATE_DIR: stateDir, OMC_REFERENCES: '1' }, outside);
     expect(existsSync(fingerprint)).toBe(false);
-    runHook({ OMC_START_FINGERPRINT: '1', OMC_STATE_DIR: stateDir, OMC_BEADS_DETECT: '1' }, outside);
+    runHook({ OMC_START_FINGERPRINT: '1', OMC_STATE_DIR: stateDir, OMC_REFERENCES: '1' }, outside);
     const runs = readStartFingerprintRuns(fingerprint);
     expect(runs).toHaveLength(1);
     expect(runs[0].source).toBe('no-workspace:startup');
