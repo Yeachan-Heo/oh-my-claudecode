@@ -39,6 +39,7 @@ import { testReportTools } from './test-report-tools.js';
 import { buildWebSearchTools } from './web-search-tools.js';
 import { researchCompleteTool, researchExecTool, researchStartTool } from './research-notebook-tools.js';
 import { imageTools } from './image/tool.js';
+import { ttsTools } from './tts/tool.js';
 
 /** The environment the registry reads: passed in, so tests do not change process.env. */
 export type OptInEnv = Record<string, string | undefined>;
@@ -49,20 +50,20 @@ const GROUP_INSTRUCTIONS: Record<string, string> = {
   [TOOL_CATEGORIES.MERMAID]: 'mermaid: render_mermaid diagrams.',
   [TOOL_CATEGORIES.ARCHIVE]: 'archive: archive_read reads zips.',
   [TOOL_CATEGORIES.CONFLICT]: 'conflict: conflict_list/_resolve.',
-  [TOOL_CATEGORIES.GITHUB]: 'github: github_view: issues, PRs, diffs.',
+  [TOOL_CATEGORIES.GITHUB]: 'github: github_view: PRs, issues.',
   [TOOL_CATEGORIES.TELEGRAM]: 'telegram: telegram_send_file.',
-  [TOOL_CATEGORIES.CODEGRAPH]: 'codegraph: codegraph queries code.',
+  [TOOL_CATEGORIES.CODEGRAPH]: 'codegraph: codegraph queries.',
   [TOOL_CATEGORIES.HINDSIGHT]: 'hindsight: hindsight_recall/_retain/_reflect.',
   [TOOL_CATEGORIES.RESEARCH]: 'research: research_start, research_exec, research_complete, research_ledger.',
-  [TOOL_CATEGORIES.SSH]: 'ssh: ssh_exec on registered hosts.',
-  [TOOL_CATEGORIES.REMOTE]: 'remote: remote_task on another host.',
+  [TOOL_CATEGORIES.SSH]: 'ssh: ssh_exec on hosts.',
+  [TOOL_CATEGORIES.REMOTE]: 'remote: remote_task elsewhere.',
   [TOOL_CATEGORIES.IMAGE]: 'image: generate_image makes/edits.',
   [TOOL_CATEGORIES.PATH]: 'path: oc_path edits JSON/YAML/MD.',
   [TOOL_CATEGORIES.GEOIP]: 'geoip: ip_lookup, local DB.',
   [TOOL_CATEGORIES.ACP]: 'acp: acp_run runs an agent.',
   [TOOL_CATEGORIES.BINARY]: 'binary: binary_open runs Ghidra.',
   [TOOL_CATEGORIES.ARTIFACT]: 'artifact: artifact_publish/_list/_delete.',
-  [TOOL_CATEGORIES.SANDBOX]: 'sandbox: snapshot/fork/destroy worktrees.',
+  [TOOL_CATEGORIES.SANDBOX]: 'sandbox: fork worktrees.',
   [TOOL_CATEGORIES.EFFECT]: 'effect: effect_commit.',
   [TOOL_CATEGORIES.CUSTOM]: 'custom: user tools.',
   [TOOL_CATEGORIES.DOCUMENT]: 'document: document_read: docx/xlsx/pptx.',
@@ -73,6 +74,7 @@ const GROUP_INSTRUCTIONS: Record<string, string> = {
   [TOOL_CATEGORIES.ENCODING]: 'encoding: text_read/text_edit.',
   [TOOL_CATEGORIES.TEST_REPORT]: 'testreport: test_report_import/_query.',
   [TOOL_CATEGORIES.WEB]: 'web: web_search, untrusted.',
+  [TOOL_CATEGORIES.TTS]: 'tts: tts writes speech.',
 };
 
 /**
@@ -139,6 +141,9 @@ export function buildOptInTools(env: OptInEnv = process.env): ToolDef[] {
       : []),
     ...(isToolGroupEnabled(TOOL_CATEGORIES.IMAGE, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS)
       ? tagCategory(imageTools, TOOL_CATEGORIES.IMAGE)
+      : []),
+    ...(isToolGroupEnabled(TOOL_CATEGORIES.TTS, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS)
+      ? tagCategory(ttsTools, TOOL_CATEGORIES.TTS)
       : []),
     ...(isToolGroupEnabled(TOOL_CATEGORIES.DOCUMENT, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS)
       ? tagCategory(documentTools as unknown as ToolDef[], TOOL_CATEGORIES.DOCUMENT)

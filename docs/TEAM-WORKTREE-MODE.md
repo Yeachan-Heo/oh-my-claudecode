@@ -15,7 +15,7 @@ When worktree mode is active, OMC uses this stable layout:
 | Field | Contract |
 | --- | --- |
 | Worktree root | `<repo>/.omc/team/<team-name>/worktrees/<worker-name>` |
-| Team-specific coordination root | `<repo>/.omc/state/team/<team-name>` in the leader workspace |
+| Team-specific coordination root | `<repo>/.omc/state/team/<team-name>` in the leader workspace; `<repo>` is the repository root even when the team was started from a subdirectory |
 | Worker cwd | The worker's `worktree_path` |
 | Worker coordination | `OMC_TEAM_STATE_ROOT` points back to the team-specific leader-owned coordination root |
 | Worker instructions | Worktree-root `AGENTS.md` is installed with backup/restore safeguards |

@@ -2890,7 +2890,24 @@ async function main() {
       return;
     }
 
-    // No blocking needed. A finalize release keeps its system message; the idle notification and the learner hint still go out.
+    // Research gate (OMC_RESEARCH_GATE=1): the last check, after every mode and the finalize gate, so an open research run keeps the session
+    // from ending. A Stop blocks once per turn: the re-entry of a continuation was released above. A block returns before
+    // the child Ralph release below, as a mode block does. The module is loaded only with the switch on; a failed load releases the Stop.
+    let researchGate = null;
+    if (process.env.OMC_RESEARCH_GATE === "1" && data.stop_hook_active !== true) {
+      try {
+        const { checkResearchGate } = await import(pathToFileURL(join(__dirname, "lib", "research-gate.mjs")).href);
+        researchGate = await checkResearchGate(directory, hasValidSessionId ? sessionId : undefined, process.env);
+      } catch (error) {
+        process.stderr.write(`[research-gate] Stop released: ${error?.message || error}\n`);
+      }
+    }
+    if (researchGate?.decision === "block") {
+      emit({ decision: "block", reason: researchGate.reason });
+      return;
+    }
+
+    // No blocking needed. A finalize or research release keeps its system message; the idle notification and the learner hint still go out.
     if (sessionId && shouldSendIdleNotification(stateDir)) {
       if (dispatchIdleNotificationInBackground(sessionId, directory, data.last_assistant_message)) {
         recordIdleNotificationSent(stateDir);
@@ -2899,7 +2916,8 @@ async function main() {
     // No mode blocked: a child Ralph that Jev released was what let this Stop through.
     writeChildRalphRelease();
     const output = await releaseOutput(directory, sessionId, hasValidSessionId);
-    emit(endGate?.systemMessage ? { ...output, systemMessage: [endGate.systemMessage, output.systemMessage].filter(Boolean).join("\n") } : output);
+    const messages = [endGate?.systemMessage, researchGate?.decision === "release" ? researchGate.systemMessage : undefined, output.systemMessage].filter(Boolean);
+    emit(messages.length ? { ...output, systemMessage: messages.join("\n") } : output);
   } catch (error) {
     // On any error, allow stop rather than blocking forever
     try {
