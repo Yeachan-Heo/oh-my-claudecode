@@ -30,15 +30,19 @@ import { renewCacheOccupancy } from './lib/cache-occupancy.mjs';
 import process from 'node:process';
 import { atomicWriteFileSync, getStateFileLockFailureMessage, recoverEmergencyStateFile, withStateFileLockSync } from './lib/atomic-write.mjs';
 import { readStdin } from './lib/stdin.mjs';
+import { checkOwner, ownershipMode, resolveHostPid } from './lib/session-owner.mjs';
+import { undeliveredParts } from './lib/hook-context-dedup.mjs';
 import { resolveOmcStateRoot, resolveSessionStatePathsForHook } from './lib/state-root.mjs';
 import { parseWorkflowInvocation, selectWorkflowProfile, createWorkflowState, isValidWorkflowTrackingState, isWorkflowRuntimeSupported, resolveWorkflowStagePrompt, takeWorkflowTranscriptFailure } from './lib/workflow-profile-runtime.mjs';
 import { JEV_POINTS } from './lib/jev-points.mjs';
 import { detectWorkContext, projectScanDirectory, readWorkContextMode, scanProjectFiles, workContextNoteFor } from './lib/work-context.mjs';
 import { isJevShadowOptedIn, recordJevApplied, recordJevShadow, setJevHookContext, setJevSessionId } from './lib/jev-shadow.mjs';
 import { choiceOf } from './lib/jev-answers.mjs';
+import { offRecordCommand, offRecordMarkedSync, offRecordNearMiss, setOffRecord } from './lib/off-record-gate.mjs';
 import { formatTimeEnvelope, readPromptMs, timeEnvelopeFile, writePromptMs } from './lib/time-envelope.mjs';
 import { createPrdScaffold } from './lib/ralph-startup.mjs';
 import { recordPromptShape } from './lib/plan-turn-guard.mjs';
+import { presenceHintCheck } from './lib/presence-hint.mjs';
 
 // Resolve OMC package root: CLAUDE_PLUGIN_ROOT (plugin system) or derive from this script's location
 const _omcRoot = process.env.CLAUDE_PLUGIN_ROOT ||
@@ -275,7 +279,7 @@ function applyRalphRalplanGate(matches, text, disabledKeywords) {
 }
 
 function isExplicitAskSlashInvocation(prompt) {
-  return /^\s*\/(?:oh-my-claudecode:)?ask\s+(?:claude|codex|gemini|antigravity|agy|grok|cursor|muse)\b/i.test(prompt);
+  return /^\s*\/(?:oh-my-claudecode:)?ask\s+(?:claude|codex|gemini|antigravity|agy|grok|cursor|muse|copilot)\b/i.test(prompt);
 }
 
 function isRetiredSlashInvocation(prompt) {
@@ -2248,12 +2252,21 @@ async function taskListPromptNotes(data, prompt, options) {
  * Create proper hook output with additionalContext (Claude Code hooks API)
  * The 'message' field is NOT a valid hook output - use hookSpecificOutput.additionalContext
  */
+// Presence hint for this prompt, '' when none is due (set in main before any output).
+let presenceHintForPrompt = '';
+// Records the presence reading; runs only when an output is written (see presenceHintCheck).
+let commitPresenceHintForPrompt = () => {};
+
 function createHookOutput(additionalContext) {
+  commitPresenceHintForPrompt();
+  const context = presenceHintForPrompt
+    ? [additionalContext, presenceHintForPrompt].filter(Boolean).join('\n')
+    : additionalContext;
   return {
     continue: true,
     hookSpecificOutput: {
       hookEventName: 'UserPromptSubmit',
-      additionalContext
+      additionalContext: context
     }
   };
 }
@@ -2261,6 +2274,50 @@ function createHookOutput(additionalContext) {
 const SKILL_TRIGGER_QUESTIONS = JEV_POINTS['skill-trigger'].variants.script.questionSets[0];
 
 const TASK_SIZE_QUESTIONS = JEV_POINTS['task-size'].variants.script.questionSets[0];
+
+/**
+ * Session ownership (OMC_SESSION_OWNERSHIP, scripts/lib/session-owner.mjs). Returns what this hook must say:
+ * { block: true, text } for a live other host under enforce; { block: false, text } for a message that goes with the
+ * prompt (a live other host under observe, or an owner that could not be probed); null when nothing is said.
+ */
+function sessionOwnershipNotice(sessionId) {
+  const mode = ownershipMode(process.env);
+  if (mode === 'off' || !sessionId) return null;
+  let verdict;
+  try {
+    verdict = checkOwner(sessionId, resolveHostPid(process.env));
+  } catch {
+    verdict = 'unknown';
+  }
+  if (verdict === 'own' || verdict === 'invalid') return null;
+  if (verdict === 'unknown') {
+    return { block: false, text: `Session ${sessionId} could not be checked for another running host; this prompt goes on.` };
+  }
+  return {
+    block: mode === 'enforce',
+    text: `Session ${sessionId} is in use by another running Claude Code host. Continue it in a new session with: claude --resume ${sessionId} --fork-session`,
+  };
+}
+
+/** Adds `text` as systemMessage to the single JSON this hook prints (once), as attachJevDeliveryGuardMessage does. */
+function attachSystemMessage(text) {
+  const print = console.log.bind(console);
+  let pending = text;
+  console.log = (...args) => {
+    if (pending && typeof args[0] === 'string') {
+      try {
+        const output = JSON.parse(args[0]);
+        if (output && typeof output === 'object' && !Array.isArray(output)) {
+          output.systemMessage = [output.systemMessage, pending].filter(Boolean).join('\n');
+          delete output.suppressOutput;
+          args[0] = JSON.stringify(output);
+          pending = null;
+        }
+      } catch { /* not JSON: printed as it is */ }
+    }
+    print(...args);
+  };
+}
 
 /**
  * Jev delivery guard (scripts/lib/jev-delivery-guard.mjs). Loaded only when OMC_JEV_GUARD is 1 or
@@ -2348,6 +2405,40 @@ function addTimeLine(output, line) {
  */
 let finishPlanAttestationNotice = null;
 
+/**
+ * `omc: off-record` that recorded nothing (OMC_OFF_RECORD unset, or no session id). The notice joins the single JSON this
+ * hook prints, as systemMessage (suppressOutput is dropped so it shows), and is printed on its own when the hook prints
+ * nothing else. It is shown once. Returns the function that prints it when nothing else was printed.
+ */
+const OFF_RECORD_NOT_STARTED = 'omc: off-record did not start: this session still sends as usual. Off-record needs OMC_OFF_RECORD=1 and a session id.';
+// A near miss of the command in a session that is already off-record: nothing changes, and the session stays off-record.
+const OFF_RECORD_NEAR_MISS_STAYS = 'omc: off-record was not read as the command (the first line must be exactly `omc: off-record`). This session is already off-record and stays so.';
+let finishOffRecordNotice = null;
+
+function attachOffRecordNotice(text = OFF_RECORD_NOT_STARTED) {
+  const print = console.log.bind(console);
+  let pending = text;
+  console.log = (...args) => {
+    if (pending && typeof args[0] === 'string') {
+      let output = null;
+      try { output = JSON.parse(args[0]); } catch { output = null; }
+      if (output && typeof output === 'object' && !Array.isArray(output)) {
+        output.systemMessage = [output.systemMessage, pending].filter(Boolean).join('\n');
+        delete output.suppressOutput;
+        pending = null;
+        args[0] = JSON.stringify(output);
+      }
+    }
+    print(...args);
+  };
+  return () => {
+    if (!pending) return;
+    const text = pending;
+    pending = null;
+    print(JSON.stringify({ continue: true, systemMessage: text }));
+  };
+}
+
 async function attachPlanAttestationNotice(data, omcRoot) {
   if (process.env.OMC_PLAN_ATTEST_GUARD !== '1') return null;
   try {
@@ -2387,6 +2478,15 @@ async function attachPlanAttestationNotice(data, omcRoot) {
   }
 }
 
+// The skipped paths below never record the off-record switch, so an off-record command must say that it did not start.
+const OFF_RECORD_SKIPPED = 'omc: off-record did not start: keyword detection is skipped in this process, so this session still sends as usual.';
+
+async function answerSkipped(fallback) {
+  let prompt;
+  try { prompt = extractPrompt(await readStdin()); } catch { prompt = undefined; }
+  console.log(JSON.stringify(offRecordCommand(prompt) === 'off' || offRecordNearMiss(prompt) ? { continue: true, systemMessage: OFF_RECORD_SKIPPED } : fallback));
+}
+
 // Main
 async function main() {
   // Skip guard: check OMC_SKIP_HOOKS env var (see issue #838)
@@ -2396,7 +2496,7 @@ async function main() {
     process.env.DISABLE_OMC === 'true' ||
     _skipHooks.includes('keyword-detector')
   ) {
-    console.log(JSON.stringify({ continue: true }));
+    await answerSkipped({ continue: true });
     return;
   }
 
@@ -2408,7 +2508,7 @@ async function main() {
   // Team worker guard: prevent keyword detection inside team workers to avoid
   // infinite spawning loops (worker detects "team" -> invokes team skill -> spawns more workers)
   if (process.env.OMC_TEAM_WORKER) {
-    console.log(JSON.stringify({ continue: true, suppressOutput: true }));
+    await answerSkipped({ continue: true, suppressOutput: true });
     return;
   }
 
@@ -2434,6 +2534,15 @@ async function main() {
       } catch { /* keep-awake never breaks the hook */ }
     }
     const omcRoot = await resolveOmcStateRoot(directory);
+    const ownership = sessionOwnershipNotice(sessionId);
+    if (ownership?.block) {
+      console.log(JSON.stringify({ decision: 'block', reason: ownership.text }));
+      return;
+    }
+    if (ownership) attachSystemMessage(ownership.text);
+    const presence = await presenceHintCheck(join(omcRoot, 'state'), sessionId);
+    presenceHintForPrompt = presence.line;
+    commitPresenceHintForPrompt = presence.commit;
     await attachJevDeliveryGuardMessage(data, omcRoot);
     attachTimeEnvelope(data, omcRoot);
     // Opt-in plan turn guard (OMC_PLAN_TURN_GUARD=1): records the prompt before the early exits below.
@@ -2444,6 +2553,20 @@ async function main() {
     if (!prompt) {
       console.log(JSON.stringify({ continue: true, suppressOutput: true }));
       return;
+    }
+    // The off-record switch is written before the Jev calls below, so they see it. A failed write never breaks the hook.
+    const recordCommand = offRecordCommand(prompt);
+    // A near miss of the command (`omc: off-record.`) records nothing, so it is said out loud like an off command that recorded nothing.
+    if (offRecordNearMiss(prompt)) finishOffRecordNotice = attachOffRecordNotice(offRecordMarkedSync(sessionId) ? OFF_RECORD_NEAR_MISS_STAYS : OFF_RECORD_NOT_STARTED);
+    if (recordCommand) {
+      let recorded = false;
+      try {
+        recorded = setOffRecord({ sessionId, offRecord: recordCommand === 'off' });
+      } catch {
+        // The switch stays as it was.
+      }
+      // An off-record command that recorded nothing is said out loud: the session would otherwise be taken for private.
+      if (recordCommand === 'off' && !recorded) finishOffRecordNotice = attachOffRecordNotice();
     }
 
     // Strip pasted system-echo blocks BEFORE any mode-keyword dispatch runs.
@@ -2968,7 +3091,7 @@ async function main() {
     if (resolved.length === 0) {
       const notes = [listNotes.text, ...taskSizeNotes].filter(Boolean);
       if (listNotes.text) listNotes.commit();
-      console.log(JSON.stringify(notes.length > 0
+      console.log(JSON.stringify(notes.length > 0 || presenceHintForPrompt
         ? createHookOutput(notes.join(''))
         : { continue: true, suppressOutput: true }));
       commitTaskSizeNotes();
@@ -3035,9 +3158,13 @@ async function main() {
       }
     }
 
+    const transcriptPath = data.transcript_path || data.transcriptPath || '';
     if (resolved.length === 0 && additionalContextParts.length > 0) {
       if (listNotes.text) listNotes.commit();
-      console.log(JSON.stringify(createHookOutput(additionalContextParts.join(''))));
+      const fresh = undeliveredParts(additionalContextParts, transcriptPath, 'UserPromptSubmit');
+      console.log(JSON.stringify(fresh.length > 0
+        ? createHookOutput(fresh.join(''))
+        : { continue: true, suppressOutput: true }));
       commitTaskSizeNotes();
       return;
     }
@@ -3066,7 +3193,10 @@ async function main() {
 
     if (additionalContextParts.length > 0) {
       if (listNotes.text) listNotes.commit();
-      console.log(JSON.stringify(createHookOutput(additionalContextParts.join(''))));
+      const fresh = undeliveredParts(additionalContextParts, transcriptPath, 'UserPromptSubmit');
+      console.log(JSON.stringify(fresh.length > 0
+        ? createHookOutput(fresh.join(''))
+        : { continue: true, suppressOutput: true }));
       commitTaskSizeNotes();
       return;
     }
@@ -3076,4 +3206,7 @@ async function main() {
   }
 }
 
-main().then(() => finishPlanAttestationNotice?.());
+main().then(() => {
+  finishOffRecordNotice?.();
+  finishPlanAttestationNotice?.();
+});

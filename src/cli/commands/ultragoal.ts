@@ -1,4 +1,6 @@
 import { readFile } from 'node:fs/promises';
+import { usageSummaryOf, type UsageSummary, type UsageTotals } from '../../features/usage-ledger/index.js';
+import { getOmcRoot } from '../../lib/worktree-paths.js';
 import {
   ClaudeGoalSnapshotError,
   formatClaudeGoalReconciliation,
@@ -27,6 +29,7 @@ import {
   ULTRAGOAL_DONE_LINE,
   UltragoalError,
 } from '../../ultragoal/artifacts.js';
+import { inspectUltragoal } from '../../ultragoal/inspect.js';
 import { buildValidationPlan, type ValidationLevel } from '../../ultragoal/validation-policy.js';
 
 export const ULTRAGOAL_HELP = `omc ultragoal - Durable repo-native multi-goal workflow with Claude Code /goal handoff
@@ -45,6 +48,7 @@ Usage:
   omc ultragoal checkpoint --goal-id <id> --status <complete|failed|blocked> [--evidence <text>] [--claude-goal-json <json-or-path>] [--quality-gate-json <json-or-path>] [--strict] [--plan-id <id>] [--json]
   omc ultragoal validation-plan [--base <ref>] [--risk <low|medium|high>] [--json]
   omc ultragoal status [--claude-goal-json <json-or-path>] [--plan-id <id>] [--json]
+  omc ultragoal inspect [--plan-id <id>] [--json]   (needs OMC_ULTRAGOAL_INSPECT=1)
   omc ultragoal list-plans [--json]
 
 Aliases:
@@ -81,6 +85,7 @@ Claude /goal integration:
 Environment:
   OMC_ULTRAGOAL_MAX_CANDIDATES=<n>  create-goals without --goal refuses a brief whose loose
     list yields more than <n> goals (unset or 0: no limit). Explicit --goal values are not limited.
+  OMC_ULTRAGOAL_INSPECT=1           enables inspect: a read-only check of goals.json against ledger.jsonl (exit 1 on findings).
   OMC_ULTRAGOAL_MAX_REVIEW_BLOCKERS=<n>  record-review-blockers refuses once <n> goals of the plan are review_blocked
     (unset, empty or 0: no limit; a value that is not digits only, negatives included, is invalid: no limit with a warning).
     Past the limit the refused findings stay in the ledger; hand the remaining blockers to the user, who ends the goal
@@ -161,6 +166,16 @@ function normalizeClaudeGoalMode(raw: string | undefined): 'aggregate' | 'per_st
   if (raw === 'aggregate') return 'aggregate';
   if (raw === 'per-story' || raw === 'per_story') return 'per_story';
   throw new UltragoalError('Invalid --claude-goal-mode; expected aggregate or per-story.');
+}
+
+function formatUsageLine(label: string, totals: UsageTotals): string {
+  const cost = totals.costUsd === null ? 'cost n/a' : `cost $${totals.costUsd.toFixed(4)}${totals.costPartial ? ' (partial)' : ''}`;
+  return `${label}: input ${totals.input}, output ${totals.output}, cache creation ${totals.cacheCreation}, cache read ${totals.cacheRead}, ${cost}, ${totals.durationMs} ms`;
+}
+
+function printUsage(usage: UsageSummary): void {
+  for (const [goalId, totals] of Object.entries(usage.goals)) console.log(formatUsageLine(`usage ${goalId}`, totals));
+  console.log(formatUsageLine('usage total', usage.total));
 }
 
 function printStatus(plan: Awaited<ReturnType<typeof readUltragoalPlan>>): void {
@@ -264,16 +279,32 @@ export async function ultragoalCommand(args: string[]): Promise<void> {
         })
         : null;
       const blockerClassification = await lastBlockerClassification(cwd, planId);
-      if (json) printJson({ plan, summary: summarizeUltragoalPlan(plan), reconciliation, blockerClassification });
+      const usage = await usageSummaryOf(getOmcRoot(cwd), { pricingFile: process.env.OMC_PRICING_FILE || undefined });
+      if (json) printJson({ plan, summary: summarizeUltragoalPlan(plan), reconciliation, blockerClassification, usage_summary: usage });
       else {
         printStatus(plan);
         if (blockerClassification) {
           const state = blockerClassification.valid ? 'current' : 'stale: a later event changed the goal';
           console.log(`blocker classification: ${blockerClassification.classification} for ${blockerClassification.goalId} (${state}): ${blockerClassification.evidence}`);
         }
+        printUsage(usage);
         if (reconciliation && !reconciliation.ok) console.log(`claude goal warning: ${formatClaudeGoalReconciliation(reconciliation)}`);
         else if (reconciliation?.warnings.length) console.log(`claude goal warning: ${formatClaudeGoalReconciliation(reconciliation)}`);
       }
+      return;
+    }
+
+    if (command === 'inspect' && process.env.OMC_ULTRAGOAL_INSPECT === '1') {
+      const report = await inspectUltragoal(cwd, readValue(rest, '--plan-id'));
+      if (json) printJson(report);
+      else {
+        console.log(report.findings.length === 0 ? 'ultragoal inspect: none' : `ultragoal inspect: ${report.findings.length} finding(s)`);
+        for (const finding of report.findings) {
+          console.log(`${finding.code} ${finding.goalId ?? '-'}: expected ${finding.expected}, actual ${finding.actual}`);
+        }
+        console.log(`recovery: ${report.recovery_decision}`);
+      }
+      process.exitCode = report.findings.length === 0 ? 0 : 1;
       return;
     }
 

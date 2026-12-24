@@ -105,6 +105,7 @@
     "./skills/map/",
     "./skills/mcp-setup/",
     "./skills/merge-readiness/",
+    "./skills/migrate-config/",
     "./skills/minimal-code-discipline/",
     "./skills/minimal-prose-discipline/",
     "./skills/models/",

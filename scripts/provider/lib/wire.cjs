@@ -8,7 +8,7 @@
 const { createHash, randomBytes } = require('node:crypto');
 const textShim = require('./tool-shim.cjs');
 
-const WIRE_APIS = Object.freeze(['anthropic', 'chat-completions', 'responses']);
+const WIRE_APIS = Object.freeze(['anthropic', 'chat-completions', 'responses', 'kiro']);
 const TIERS = Object.freeze(['opus', 'sonnet', 'haiku']);
 const PATHS = Object.freeze({ 'chat-completions': '/chat/completions', responses: '/responses' });
 const CHAT_STOP = Object.freeze({ stop: 'end_turn', length: 'max_tokens', tool_calls: 'tool_use', function_call: 'tool_use' });
@@ -16,14 +16,21 @@ const ERROR_TYPES = Object.freeze({
   400: 'invalid_request_error', 401: 'authentication_error', 403: 'permission_error', 404: 'not_found_error',
   413: 'request_too_large', 429: 'rate_limit_error',
 });
-const OVERFLOW = /context_length_exceeded|maximum context length/i;
-const PROMPT_TOO_LONG = 'capability_rejected: prompt_too_long.';
-// Content blocks the translation carries, and the ones it drops on purpose. Any other block becomes a text notice (noticeBlock).
-const TRANSLATED_BLOCKS = new Set(['text', 'image', 'tool_use', 'tool_result']);
-const DROPPED_BLOCKS = new Set(['thinking', 'redacted_thinking']);
+const OVERFLOW = /context_length_exceeded|maximum context length|input is too long/i;
 const TOOL_ID_LIMIT = 10000;
+const MAX_ERROR_TEXT = 2000;
+// Largest line or event a stream translator holds. A Responses completed event carries the whole answer, so the limit is generous.
+const MAX_EVENT_BYTES = 64 * 1024 * 1024;
 // One server-sent ping frame; the caller sends it after a second without output.
 const PING_FRAME = 'event: ping\ndata: {"type":"ping"}\n\n';
+// Claude Code's context-window suffix ("[1m]", "[200k]") at the end of a model id: it is not part of a provider's model id.
+const CONTEXT_SUFFIX = /\[\d+[mk]\]$/i;
+// The prefix of a local server's model name; the server knows the id without it.
+const LOCAL_PREFIX = 'local/';
+// Content blocks with no provider equivalent that are dropped on purpose: the model's own reasoning.
+const DROPPED_BLOCKS = Object.freeze(['thinking', 'redacted_thinking']);
+// OpenAI reasoning models (o-series and gpt-5) refuse max_tokens and take max_completion_tokens instead.
+const REASONING_MODEL = /^(o\d|gpt-5)/i;
 
 // A translation that fails. status is the HTTP status for the client; the message names the problem and never holds a key.
 class WireError extends Error {
@@ -39,7 +46,7 @@ const count = (value) => (Number.isFinite(value) ? value : 0);
 const isOverflow = (code, message) => OVERFLOW.test(code) || OVERFLOW.test(message);
 // Claude Code's context-window suffix ("[1m]", "[200k]") is not part of a provider's model id: it is dropped before a
 // comparison and before the provider sees the id.
-const bareModelId = (id) => (typeof id === 'string' ? id.replace(/\[\d+[mk]\]$/i, '') : id);
+const bareModelId = (id) => (typeof id === 'string' ? id.trim().replace(CONTEXT_SUFFIX, '') : id);
 
 // The profile model entry whose id is the requested model (opus, sonnet, haiku order); null when no tier matches.
 function tierEntry(models, modelId) {
@@ -49,11 +56,6 @@ function tierEntry(models, modelId) {
     if (isObject(entry) && typeof entry.id === 'string' && bareModelId(entry.id) === bareModelId(modelId)) return entry;
   }
   return null;
-}
-
-// wireApi of the tier whose id is the requested model; anthropic when no tier matches.
-function wireApiFor(models, modelId) {
-  return tierEntry(models, modelId)?.wireApi ?? 'anthropic';
 }
 
 // True when the tier of the requested model runs the tool shim (models.<tier>.toolShim, see shimRequest).
@@ -66,8 +68,31 @@ function usesTranslation(models) {
   return isObject(models) && TIERS.some((tier) => isObject(models[tier]) && (models[tier].wireApi ?? 'anthropic') !== 'anthropic');
 }
 
-// Claude Code expects tool ids shaped toolu_...; each provider call id gets its own toolu_ id and the table maps it back.
-// The table is bounded: the oldest entries leave first. A tool_result id that is not in the table goes out unchanged.
+// wireApi of the tier whose id is the requested model (opus, sonnet, haiku order). The context-window suffix is ignored on
+// both sides. A model that no tier names gets the wireApi of the sonnet tier when the profile translates (a profile translates all of its tiers or none),
+// else anthropic.
+function wireApiFor(models, modelId) {
+  if (!isObject(models) || typeof modelId !== 'string') return 'anthropic';
+  const wanted = bareModelId(modelId);
+  for (const tier of TIERS) {
+    const entry = models[tier];
+    if (isObject(entry) && typeof entry.id === 'string' && bareModelId(entry.id) === wanted) return entry.wireApi ?? 'anthropic';
+  }
+  if (!usesTranslation(models)) return 'anthropic';
+  const fallback = isObject(models.sonnet) ? models.sonnet : TIERS.map((tier) => models[tier]).find(isObject);
+  return fallback.wireApi ?? 'anthropic';
+}
+
+// The model name the provider knows: the context-window suffix and the local/ prefix are dropped.
+function providerModel(model) {
+  if (typeof model !== 'string') return model;
+  const bare = bareModelId(model);
+  return bare.startsWith(LOCAL_PREFIX) ? bare.slice(LOCAL_PREFIX.length) : bare;
+}
+
+// Claude Code expects tool ids shaped toolu_...; every provider call gets a new id of its own, so a server that numbers its
+// calls from zero in each answer never repeats an id in the history. The table maps client ids back to provider ids and is
+// bounded: the oldest entries leave first. A tool_result id that is not in the table goes out unchanged.
 class ToolIds {
   constructor(limit = TOOL_ID_LIMIT) {
     this.limit = limit;
@@ -76,8 +101,8 @@ class ToolIds {
 
   // A fresh id on every call: a provider may number its calls from 0 in each answer, so the id cannot derive from the provider id.
   toClient(providerId) {
-    if (this.providerByClient.size >= this.limit) this.providerByClient.delete(this.providerByClient.keys().next().value);
     const clientId = `toolu_${randomBytes(12).toString('hex')}`;
+    if (this.providerByClient.size >= this.limit) this.providerByClient.delete(this.providerByClient.keys().next().value);
     this.providerByClient.set(clientId, providerId);
     return clientId;
   }
@@ -87,22 +112,24 @@ class ToolIds {
   }
 }
 
-// Anthropic content as a list of blocks (a plain string is one text block). A block the translation cannot carry stays
-// in the history of every later turn, so it becomes a text notice in its place: the turn goes on, and the model sees
-// that something was left out.
+// Anthropic content as a list of blocks (a plain string is one text block).
 function blocksOf(content) {
-  const blocks = typeof content === 'string' ? [{ type: 'text', text: content }] : Array.isArray(content) ? content.filter(isObject) : [];
-  return blocks.map((block) => (TRANSLATED_BLOCKS.has(block.type) || DROPPED_BLOCKS.has(block.type) ? block : noticeBlock(block)));
+  if (typeof content === 'string') return [{ type: 'text', text: content }];
+  return Array.isArray(content) ? content.filter(isObject) : [];
 }
 
-// The text that stands in for a block the translation cannot carry. Brackets and line breaks keep it apart from the text
-// around it, because chat messages join their text parts without a separator.
-function noticeBlock(block) {
-  if (block.type === 'tool_reference') {
-    return { type: 'text', text: `\n[tool reference: ${typeof block.tool_name === 'string' ? block.tool_name : 'unknown'}]\n` };
-  }
-  const type = typeof block.type === 'string' ? block.type : 'unknown';
-  return { type: 'text', text: `\n[content block of type ${type} was not passed on because the model cannot read it]\n` };
+// The blocks this wire format can carry. A block it cannot carry becomes a text block that names it and says its content was not
+// sent, so the loss is never silent and the session goes on. Dropped blocks are skipped.
+function knownBlocks(blocks, allowed) {
+  return blocks.flatMap((block) => {
+    if (allowed.includes(block.type)) return [block];
+    if (DROPPED_BLOCKS.includes(block.type)) return [];
+    if (block.type === 'tool_reference') {
+      return [{ type: 'text', text: `\n[tool reference: ${typeof block.tool_name === 'string' ? block.tool_name : 'unknown'}]\n` }];
+    }
+    const type = typeof block.type === 'string' ? block.type : 'unknown';
+    return [{ type: 'text', text: `\n[content block of type ${type} was not passed on because the model cannot read it]\n` }];
+  });
 }
 
 function systemText(system) {
@@ -112,7 +139,8 @@ function systemText(system) {
 }
 
 function resultText(content) {
-  return blocksOf(content).filter((b) => b.type === 'text' && typeof b.text === 'string').map((b) => b.text).join('\n');
+  const blocks = knownBlocks(blocksOf(content), ['text', 'image']);
+  return blocks.filter((b) => b.type === 'text' && typeof b.text === 'string').map((b) => b.text).join('\n');
 }
 
 function imageUrl(block) {
@@ -140,6 +168,22 @@ function toolDefinition(tool) {
   };
   if (typeof tool.description === 'string') definition.description = tool.description;
   return definition;
+}
+
+// The function tools of a request. A server tool (web search and the like) has a type of its own and no input_schema, and the
+// provider cannot run it: it is left out. A request that offers only server tools, or forces one, is refused.
+function functionToolsOf(body) {
+  const tools = Array.isArray(body.tools) ? body.tools.filter(isObject) : [];
+  const functions = tools.filter((tool) => tool.type === undefined || tool.type === 'custom');
+  const choice = isObject(body.tool_choice) ? body.tool_choice : null;
+  const forced = choice !== null && choice.type === 'tool' && !functions.some((tool) => tool.name === choice.name);
+  if (tools.length > 0 && (functions.length === 0 || forced)) {
+    const blocked = tools.filter((tool) => !functions.includes(tool));
+    const names = blocked.map((tool) => (typeof tool.name === 'string' ? tool.name : '')).filter(Boolean);
+    if (forced && !functions.some((tool) => tool.name === choice.name)) names.push(String(choice.name));
+    throw new WireError(`server tools (${names.join(', ') || 'web search and the like'}) are not supported by this wire format`);
+  }
+  return functions;
 }
 
 // tool_choice: auto, any (required), none, or one named tool. `named` builds the named-tool shape of the API.
@@ -189,7 +233,7 @@ function toolUseBlock(providerId, name, argumentsText, ids) {
 function chatMessages(messages, ids) {
   const out = [];
   for (const message of messages) {
-    const blocks = blocksOf(message.content);
+    const blocks = knownBlocks(blocksOf(message.content), message.role === 'assistant' ? ['text', 'tool_use'] : ['text', 'image', 'tool_result']);
     if (message.role === 'assistant') {
       const text = blocks.filter((b) => b.type === 'text').map((b) => b.text).join('');
       const calls = blocks.filter((b) => b.type === 'tool_use').map((b) => ({
@@ -220,16 +264,23 @@ function chatMessages(messages, ids) {
   return out;
 }
 
+// The field of the output limit: max_completion_tokens for the reasoning models, which refuse max_tokens.
+function maxTokensField(model) {
+  const name = typeof model === 'string' ? model.slice(model.lastIndexOf('/') + 1) : '';
+  return REASONING_MODEL.test(name) ? 'max_completion_tokens' : 'max_tokens';
+}
+
 function toChatRequest(body, ids) {
   const messages = chatMessages(body.messages ?? [], ids);
   const system = systemText(body.system);
   if (system !== '') messages.unshift({ role: 'system', content: system });
-  const out = { model: bareModelId(body.model), messages, stream: body.stream === true };
-  if (body.max_tokens !== undefined) out.max_tokens = body.max_tokens;
+  const out = { model: body.model, messages, stream: body.stream === true };
+  if (body.max_tokens !== undefined) out[maxTokensField(body.model)] = body.max_tokens;
   for (const key of ['temperature', 'top_p']) if (body[key] !== undefined) out[key] = body[key];
   if (Array.isArray(body.stop_sequences) && body.stop_sequences.length > 0) out.stop = body.stop_sequences;
-  if (Array.isArray(body.tools) && body.tools.length > 0) {
-    out.tools = body.tools.filter(isObject).map((tool) => ({ type: 'function', function: toolDefinition(tool) }));
+  const tools = functionToolsOf(body);
+  if (tools.length > 0) {
+    out.tools = tools.map((tool) => ({ type: 'function', function: toolDefinition(tool) }));
     const choice = toolChoiceOf(body.tool_choice, (name) => ({ type: 'function', function: { name } }));
     if (choice !== undefined) out.tool_choice = choice;
   }
@@ -241,7 +292,7 @@ function toChatRequest(body, ids) {
 function toResponsesRequest(body, ids) {
   const input = [];
   for (const message of body.messages ?? []) {
-    const blocks = blocksOf(message.content);
+    const blocks = knownBlocks(blocksOf(message.content), message.role === 'assistant' ? ['text', 'tool_use'] : ['text', 'image', 'tool_result']);
     if (message.role === 'assistant') {
       for (const b of blocks) {
         if (b.type === 'text') input.push({ role: 'assistant', content: b.text });
@@ -267,15 +318,16 @@ function toResponsesRequest(body, ids) {
     if (parts.length > 0) input.push({ role: 'user', content: parts });
   }
   // The history of each turn travels in full, so nothing is kept on the provider side.
-  const out = { model: bareModelId(body.model), input, stream: body.stream === true, store: false };
+  const out = { model: body.model, input, stream: body.stream === true, store: false };
   const instructions = systemText(body.system);
   if (instructions !== '') out.instructions = instructions;
   if (body.max_tokens !== undefined) out.max_output_tokens = body.max_tokens;
   if (isObject(body.output_config) && typeof body.output_config.effort === 'string') out.reasoning = { effort: body.output_config.effort };
   for (const key of ['temperature', 'top_p']) if (body[key] !== undefined) out[key] = body[key];
-  if (Array.isArray(body.tools) && body.tools.length > 0) {
+  const tools = functionToolsOf(body);
+  if (tools.length > 0) {
     // strict: false keeps the schema as Claude Code wrote it; Responses otherwise normalizes it into strict mode.
-    out.tools = body.tools.filter(isObject).map((tool) => ({ type: 'function', ...toolDefinition(tool), strict: false }));
+    out.tools = tools.map((tool) => ({ type: 'function', ...toolDefinition(tool), strict: false }));
     const choice = toolChoiceOf(body.tool_choice, (name) => ({ type: 'function', name }));
     if (choice !== undefined) out.tool_choice = choice;
   }
@@ -323,11 +375,14 @@ function shimToolUse(call, ids) {
 }
 
 // The provider request for an Anthropic request body: { path, body } with path relative to the provider base URL.
-// Fields without a provider equivalent (thinking, cache_control, metadata) are not copied. output_config.effort becomes
-// reasoning.effort on Responses only: the profile has no switch that says a chat-completions provider accepts reasoning_effort.
+// Fields without a provider equivalent (thinking, cache_control, metadata, output_config except effort) are not copied.
+// output_config.effort becomes reasoning.effort on Responses only: the profile has no switch that says a chat-completions
+// provider accepts reasoning_effort. The model name goes out without the context-window suffix and without the local/
+// prefix (see providerModel). The local/ rule follows claw-code docs/local-openai-compatible-providers.md (MIT).
 // options.toolShim: the model runs the tool shim (see shimRequest).
 function prepareRequest(wireApi, body, ids, { toolShim = false } = {}) {
-  const sent = toolShim ? shimRequest(body) : body;
+  const request = toolShim ? shimRequest(body) : body;
+  const sent = { ...request, model: providerModel(request.model) };
   if (wireApi === 'responses') return { path: PATHS.responses, body: toResponsesRequest(sent, ids) };
   if (wireApi === 'chat-completions') return { path: PATHS['chat-completions'], body: toChatRequest(sent, ids) };
   throw new WireError(`wireApi "${wireApi}" needs no translation`);
@@ -403,10 +458,10 @@ function responsesToAnthropic(json, model, ids) {
 
 // An answer that reports its own failure (status failed, or an error object) becomes a WireError of the class the provider
 // error has: a context overflow is a 400 with the capability token, anything else a 502 with the provider's message.
-function answerFailure(json) {
+function answerFailure(json, redact) {
   if (json.status !== 'failed' && !isObject(json.error)) return null;
   const error = isObject(json.error) ? json.error : { message: 'upstream answer failed' };
-  const failure = classifyUpstreamError(502, JSON.stringify({ error }));
+  const failure = classifyUpstreamError(502, JSON.stringify({ error }), redact);
   return new WireError(failure.error.message, failure.status);
 }
 
@@ -425,9 +480,10 @@ function shimMessage(message, ids) {
 
 // The Anthropic message for a complete provider answer of the given wire format.
 // options.toolShim: the answer text may hold calls of the tool shim (see tool-shim.cjs).
-function toAnthropicResponse(wireApi, json, model, ids, { toolShim = false } = {}) {
+// redact(text) removes the known secrets from every error text.
+function toAnthropicResponse(wireApi, json, model, ids, redact = (text) => text, { toolShim = false } = {}) {
   if (!isObject(json)) throw new WireError('upstream answer is not a JSON object', 502);
-  const failure = answerFailure(json);
+  const failure = answerFailure(json, redact);
   if (failure) throw failure;
   const message = wireApi === 'responses' ? responsesToAnthropic(json, model, ids) : chatToAnthropic(json, model, ids);
   return toolShim ? shimMessage(message, ids) : message;
@@ -435,22 +491,30 @@ function toAnthropicResponse(wireApi, json, model, ids, { toolShim = false } = {
 
 // --- answers: provider stream -> Anthropic events -----------------------------------------------
 
-// Splits server-sent event text into the data payloads of complete events.
+// Splits server-sent event text into the data payloads of complete events. Throws when a line or an event outgrows limit.
 class SseParser {
-  constructor() {
+  constructor(limit = MAX_EVENT_BYTES) {
+    this.limit = limit;
     this.pending = '';
     this.data = [];
+    this.dataSize = 0;
   }
 
   push(text) {
     this.pending += text;
+    if (this.pending.length > this.limit) throw new WireError('upstream stream line is too large', 502);
     const out = [];
     let at = this.pending.indexOf('\n');
     while (at !== -1) {
       const line = this.pending.slice(0, at).replace(/\r$/, '');
       this.pending = this.pending.slice(at + 1);
       if (line === '') out.push(...this.flush());
-      else if (line.startsWith('data:')) this.data.push(line.slice(5).replace(/^ /, ''));
+      else if (line.startsWith('data:')) {
+        const value = line.slice(5).replace(/^ /, '');
+        this.dataSize += value.length;
+        if (this.dataSize > this.limit) throw new WireError('upstream stream event is too large', 502);
+        this.data.push(value);
+      }
       at = this.pending.indexOf('\n');
     }
     return out;
@@ -461,6 +525,7 @@ class SseParser {
     if (this.data.length === 0) return [];
     const text = this.data.join('\n');
     this.data = [];
+    this.dataSize = 0;
     return [text];
   }
 }
@@ -471,12 +536,22 @@ function messageOf(error) {
   return 'upstream error';
 }
 
+// The Anthropic error of a failed answer. The text is masked before it is cut, so a secret never reaches the client in pieces.
+// A context overflow becomes a 400 invalid_request_error that carries the capability token the host recognizes.
+function errorEnvelope(status, message, code, redact) {
+  const text = redact(message).slice(0, MAX_ERROR_TEXT);
+  if (OVERFLOW.test(code) || OVERFLOW.test(message)) {
+    return { status: 400, error: { type: 'invalid_request_error', message: `capability_rejected: prompt_too_long. ${text}` } };
+  }
+  return { status, error: { type: ERROR_TYPES[status] ?? 'api_error', message: text } };
+}
+
 // Anthropic event writer shared by both stream translators. Blocks stay open until their stop: text
 // closes when a tool starts; tool blocks close at the end of the answer.
 // shim: null, or { ids } when the model runs the tool shim. A shim answer is held back as text until it is complete,
 // then sent as its text without the calls and one tool_use block per call (see tool-shim.cjs).
 class AnthropicEvents {
-  constructor(model, redact, shim = null) {
+  constructor(model, redact = (text) => text, shim = null) {
     this.model = model;
     this.redact = redact;
     this.frames = [];
@@ -599,6 +674,11 @@ class AnthropicEvents {
     this.advance();
   }
 
+  // True once the provider has named the stop reason (see ChatStream).
+  get stopKnown() {
+    return false;
+  }
+
   finish(stopReason) {
     if (this.finished) return;
     const reason = this.shimText !== null ? this.emitShimAnswer(stopReason) : stopReason;
@@ -614,7 +694,7 @@ class AnthropicEvents {
   // A failure the provider reported inside the stream. A context overflow keeps the capability token, as the HTTP answer does.
   failUpstream(error) {
     const detail = isObject(error) ? error : {};
-    const failure = classifyUpstreamError(502, JSON.stringify({ error: { code: detail.code, type: detail.type, message: messageOf(error) } }));
+    const failure = classifyUpstreamError(502, JSON.stringify({ error: { code: detail.code, type: detail.type, message: messageOf(error) } }), this.redact);
     this.abort(failure.error.message, failure.error.type);
   }
 
@@ -641,22 +721,69 @@ class ChatStream extends AnthropicEvents {
     this.ids = ids;
     this.parser = new SseParser();
     this.stopReason = null;
-    this.lastToolKey = null;
+    this.callKeys = new Map(); // provider call id and index -> stream key of its block
+    this.indexKeys = new Map(); // tool_calls index -> stream key of the latest call with that index
+    this.toolCount = 0;
+    this.lastKey = null;
   }
 
   push(text) {
-    for (const data of this.parser.push(text)) this.chunk(data);
+    for (const data of this.parse(text)) this.chunk(data);
     return this.take();
   }
 
   end(text = '') {
-    for (const data of this.parser.push(text)) this.chunk(data);
+    for (const data of this.parse(text)) this.chunk(data);
     for (const data of this.parser.flush()) this.chunk(data);
     if (!this.finished) {
       if (this.stopReason !== null) this.finish(this.stopReason);
       else this.abort('upstream stream ended before the answer completed');
     }
     return this.take();
+  }
+
+  // The data payloads of the text; a stream that outgrows the parser fails here.
+  parse(text) {
+    try {
+      return this.parser.push(text);
+    } catch (error) {
+      this.abort(error.message);
+      return [];
+    }
+  }
+
+  // True once the provider has named the stop reason: a stream that then goes silent is a complete answer.
+  get stopKnown() {
+    return this.stopReason !== null;
+  }
+
+  // The stream key of a tool call fragment. A call with an id opens its own block (a server that numbers its calls from zero, or
+  // not at all, still gets one block per call); a fragment without an id goes to the block of its index, else to the last call.
+  // Null when the fragment cannot be placed, after the stream has failed.
+  toolKey(call) {
+    const index = Number.isInteger(call.index) ? call.index : null;
+    if (typeof call.id === 'string' && call.id !== '') {
+      // Two calls with one id and two indexes are two calls: the index is part of the key.
+      const callKey = index === null ? call.id : `${index}\n${call.id}`;
+      let key = this.callKeys.get(callKey);
+      if (key === undefined) {
+        key = this.toolCount++;
+        this.callKeys.set(callKey, key);
+        this.tool(key, this.ids.toClient(call.id), typeof call.function?.name === 'string' ? call.function.name : '');
+      }
+      // A fragment without an index that repeats the id goes to the last call with that id.
+      this.callKeys.set(call.id, key);
+      if (index !== null) this.indexKeys.set(index, key);
+      this.lastKey = key;
+      return key;
+    }
+    const key = index !== null ? this.indexKeys.get(index) : this.lastKey;
+    if (key === undefined || key === null) {
+      this.abort('upstream tool call has no id');
+      return null;
+    }
+    this.lastKey = key;
+    return key;
   }
 
   chunk(data) {
@@ -669,6 +796,10 @@ class ChatStream extends AnthropicEvents {
     try {
       json = JSON.parse(data);
     } catch {
+      this.abort('upstream stream carried invalid JSON');
+      return;
+    }
+    if (!isObject(json)) {
       this.abort('upstream stream carried invalid JSON');
       return;
     }
@@ -685,20 +816,9 @@ class ChatStream extends AnthropicEvents {
     const delta = isObject(choice.delta) ? choice.delta : {};
     if (typeof delta.content === 'string' && delta.content !== '') this.text(delta.content);
     for (const call of Array.isArray(delta.tool_calls) ? delta.tool_calls : []) {
-      const hasId = typeof call.id === 'string' && call.id !== '';
-      // The index names the call. Without an index a new id opens a call, and a fragment without id continues the last one.
-      let key;
-      if (Number.isInteger(call.index)) key = call.index;
-      else if (hasId) key = `id:${call.id}`;
-      else key = this.lastToolKey ?? 0;
-      this.lastToolKey = key;
-      if (!this.hasTool(key)) {
-        if (!hasId) {
-          this.abort('upstream tool call has no id');
-          return;
-        }
-        this.tool(key, this.ids.toClient(call.id), typeof call.function?.name === 'string' ? call.function.name : '');
-      }
+      if (!isObject(call)) continue;
+      const key = this.toolKey(call);
+      if (key === null) return;
       if (typeof call.function?.arguments === 'string') this.toolArgs(key, call.function.arguments);
     }
     if (choice.finish_reason) {
@@ -717,15 +837,24 @@ class ResponsesStream extends AnthropicEvents {
   }
 
   push(text) {
-    for (const data of this.parser.push(text)) this.event(data);
+    for (const data of this.parse(text)) this.event(data);
     return this.take();
   }
 
   end(text = '') {
-    for (const data of this.parser.push(text)) this.event(data);
+    for (const data of this.parse(text)) this.event(data);
     for (const data of this.parser.flush()) this.event(data);
     if (!this.finished) this.abort('upstream stream ended before the answer completed');
     return this.take();
+  }
+
+  parse(text) {
+    try {
+      return this.parser.push(text);
+    } catch (error) {
+      this.abort(error.message);
+      return [];
+    }
   }
 
   event(data) {
@@ -734,6 +863,10 @@ class ResponsesStream extends AnthropicEvents {
     try {
       json = JSON.parse(data);
     } catch {
+      this.abort('upstream stream carried invalid JSON');
+      return;
+    }
+    if (!isObject(json)) {
       this.abort('upstream stream carried invalid JSON');
       return;
     }
@@ -775,7 +908,8 @@ class ResponsesStream extends AnthropicEvents {
 }
 
 // Translator for one streamed answer: start() once, push(text) for each provider chunk, end(rest) at the end of the
-// provider stream, fail(message) when the stream breaks. Each call returns the Anthropic event text to send.
+// provider stream, fail(message) when the stream breaks. Each call returns the Anthropic event text to send; `finished`
+// turns true at the answer's end. redact(text) removes the known secrets from every error text before it is sent.
 // options.toolShim: the model runs the tool shim, so the answer text is held back and read for calls.
 function createStreamTranslator(wireApi, { model, ids, redact, toolShim = false }) {
   const shim = toolShim ? { ids } : null;
@@ -785,9 +919,9 @@ function createStreamTranslator(wireApi, { model, ids, redact, toolShim = false 
 
 // --- errors ---------------------------------------------------------------------------------------
 
-// The Anthropic error for a failed provider answer. A context overflow becomes a 400 invalid_request_error
-// that carries the capability token the host recognizes. Any other error keeps its status and the provider's text.
-function classifyUpstreamError(status, body) {
+// The Anthropic error for a failed provider answer. Any other error keeps its status and the provider's text, masked by
+// redact(text) before it is cut to MAX_ERROR_TEXT characters.
+function classifyUpstreamError(status, body, redact = (text) => text) {
   const text = Buffer.isBuffer(body) ? body.toString('utf8') : String(body ?? '');
   let json = null;
   try {
@@ -799,12 +933,9 @@ function classifyUpstreamError(status, body) {
   const message = (error && typeof error.message === 'string' && error.message !== '' ? error.message : null)
     ?? (isObject(json) && typeof json.error === 'string' && json.error !== '' ? json.error : null)
     ?? (isObject(json) && typeof json.message === 'string' && json.message !== '' ? json.message : null)
-    ?? (text.trim().slice(0, 2000) || `upstream answered ${status}`);
+    ?? (text.trim() || `upstream answered ${status}`);
   const code = error ? String(error.code ?? error.type ?? '') : '';
-  if (isOverflow(code, message)) {
-    return { status: 400, error: { type: 'invalid_request_error', message: `${PROMPT_TOO_LONG} ${message}` } };
-  }
-  return { status, error: { type: ERROR_TYPES[status] ?? 'api_error', message } };
+  return errorEnvelope(status, message, code, redact);
 }
 
 module.exports = {
@@ -820,5 +951,6 @@ module.exports = {
   toAnthropicResponse,
   createStreamTranslator,
   classifyUpstreamError,
+  AnthropicEvents,
   SseParser,
 };

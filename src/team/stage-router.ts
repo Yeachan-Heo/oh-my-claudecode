@@ -134,7 +134,7 @@ function resolveClaudeModel(
  * so tier input (or absent input) maps to the provider's builtin default. Only
  * an explicit non-tier model ID is passed through.
  */
-function resolveExternalModel(
+export function resolveExternalModel(
   provider: 'codex' | 'gemini' | 'grok' | 'cursor' | 'antigravity',
   raw: string | undefined,
   cfg: PluginConfig,

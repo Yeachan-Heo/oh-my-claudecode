@@ -58,6 +58,46 @@ Per role (canonical names: `orchestrator`, `planner`, `analyst`, `architect`,
 - unset roles keep their defaults; routing is resolved once at team start and
   frozen for that run
 
+## Profiles
+
+A named profile sets several model choices at once. Define it under
+`modelProfiles.<name>` in the user or project config. A profile can hold
+`main` (the main-loop model), `routing.tierModels`, `agents.<name>.model`, and
+`team.roleRouting`. It never holds keys, accounts, endpoints, or provider
+profiles.
+
+```jsonc
+{
+  "modelProfiles": {
+    // Cheapest: haiku for the main loop and the read-only roles
+    "cheap": { "main": "haiku", "agents": { "explore": { "model": "haiku" }, "writer": { "model": "haiku" } } },
+    // Everyday: sonnet for the main loop, opus for design
+    "daily": { "main": "sonnet", "agents": { "executor": { "model": "sonnet" }, "architect": { "model": "opus" } } },
+    // Strongest: opus everywhere that matters
+    "strong": { "main": "opus", "agents": { "executor": { "model": "opus" }, "architect": { "model": "opus" } } }
+  }
+}
+```
+
+- Select a profile with `omc model-profile <name> --use` (user config) or
+  `omc model-profile <name> --use --project` (project config). `omc model-profile
+  --list` shows the profiles and marks the active one. `omc config` shows the
+  active profile and its `main` model.
+- Selection order: `OMC_MODEL_PROFILE`, then `activeModelProfile` from the
+  project file, then from the user file. Environment overrides such as
+  `OMC_TEAM_ROLE_OVERRIDES` still win over the profile.
+- Profile values sit above the base `agents` and `routing` values of both files.
+  Under `routing.forceInherit`, agents inherit the session model and profile
+  agent models are not used.
+- An unknown name in `OMC_MODEL_PROFILE` warns and runs without a profile. An
+  unknown `activeModelProfile` in a config file fails config validation and
+  lists the defined names.
+- Team routing is frozen when a team starts, so a profile change applies from
+  the next team start.
+- `main` applies only through `omc launch --model-profile <name>`, which also
+  sets `OMC_MODEL_PROFILE` for that launch. With plain `claude`, a profile sets
+  agent and team models but not the main-loop model.
+
 ## Workflow
 
 1. Read the active config file(s) and show each role's resolved
@@ -72,6 +112,13 @@ Per role (canonical names: `orchestrator`, `planner`, `analyst`, `architect`,
    without reading credentials or making billed model calls. CLI presence,
    account entitlement, and usable credentials are separate facts. Mark unknown
    availability rather than promising access.
+   For `provider: codex`, run `omc models discover codex --json`. It asks the
+   local codex app-server for its model list and account state; it makes no
+   model call. `model` and `modelListed` cover the codex model OMC resolves by
+   default; for an explicit codex model in the role map, compare it with the
+   `models` ids. If it is not listed, warn. If `reason` is set (`not_installed`, `unauthorized`, `timeout`,
+   `error`), say the check did not run and why. The list is `entitlement:
+   unverified`: it never proves the account may use the model.
 3. Show the complete proposed role map, reasoning budget, scope, and diff.
    Confirm them together before any write. A budget is a user choice, not
    permission to silently raise effort or replace a model family.

@@ -1,5 +1,9 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
+import { mkdtempSync, rmSync } from "fs";
+import { tmpdir } from "os";
+import { join } from "path";
 import { _openclaw, processHook, resetSkipHooksCache, type HookInput } from "../bridge.js";
+import { setOffRecord } from "../../../scripts/lib/off-record-gate.mjs";
 
 describe("_openclaw.wake", () => {
   afterEach(() => {
@@ -85,6 +89,34 @@ describe("_openclaw.wake", () => {
     expect(() => _openclaw.wake("stop", {})).not.toThrow();
     expect(() => _openclaw.wake("keyword-detector", { prompt: "hello" })).not.toThrow();
     expect(() => _openclaw.wake("ask-user-question", { question: "what?" })).not.toThrow();
+  });
+
+  it("sends no wake for an off-record session, and wakes it once the session is back on record", async () => {
+    const jevLogs = mkdtempSync(join(tmpdir(), "omc-bridge-off-record-"));
+    vi.stubEnv("OMC_OPENCLAW", "1");
+    vi.stubEnv("OMC_OFF_RECORD", "1");
+    vi.stubEnv("OMC_JEV_LOG_DIR", jevLogs);
+    const wakeOpenClaw = vi.fn().mockResolvedValue(null);
+    vi.resetModules();
+    vi.doMock("../../openclaw/index.js", () => ({ wakeOpenClaw }));
+    try {
+      setOffRecord({ sessionId: "sid-off", offRecord: true });
+      const { _openclaw: fresh } = await import("../bridge.js");
+
+      fresh.wake("stop", { sessionId: "sid-off" });
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      expect(wakeOpenClaw).not.toHaveBeenCalled();
+
+      setOffRecord({ sessionId: "sid-off", offRecord: false });
+      fresh.wake("stop", { sessionId: "sid-off" });
+      for (let attempt = 0; attempt < 20 && wakeOpenClaw.mock.calls.length === 0; attempt += 1) {
+        await new Promise((resolve) => setTimeout(resolve, 10));
+      }
+      expect(wakeOpenClaw).toHaveBeenCalledWith("stop", expect.objectContaining({ sessionId: "sid-off" }));
+    } finally {
+      vi.doUnmock("../../openclaw/index.js");
+      rmSync(jevLogs, { recursive: true, force: true });
+    }
   });
 
   it("passes context fields through to wakeOpenClaw", async () => {
