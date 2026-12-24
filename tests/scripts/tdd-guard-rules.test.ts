@@ -249,7 +249,7 @@ describe('omc tdd-guard init', () => {
         await buildProgram().parseAsync(['tdd-guard', 'init'], { from: 'user' });
         expect(exit).toHaveBeenCalledWith(0);
         expect(readFileSync(join(ws, '.omc', 'tdd-guard', 'rules.json'), 'utf8')).toContain('"testPaths"');
-        expect(readFileSync(join(ws, '.omc', 'tdd-guard', 'instructions.md'), 'utf8')).toContain('1. It implements');
+        expect(readFileSync(join(ws, '.omc', 'tdd-guard', 'instructions.md'), 'utf8')).toContain('1. An edit needs a red test run after the last test edit');
       } finally {
         cwd.mockRestore();
         exit.mockRestore();
@@ -446,6 +446,15 @@ describe('TDD guard state hardening (OMC_TDD_GUARD_HARDEN=1): the state and the 
     const run = PRE_BASH(command, HARDEN);
     expect(run.denied, `${command} is refused; ${run.detail}`).toBe(true);
     expect(run.reason).toContain(HARDEN_TEXT);
+  });
+
+  it('with the effect rules file present, the TDD state text is the one given for a removal of the state directory', () => {
+    mkdirSync(join(ws, '.omc'), { recursive: true });
+    writeFileSync(join(ws, '.omc', 'effect-accept.json'), '[]');
+    const run = PRE_BASH('rm -rf .omc/state', HARDEN);
+    expect(run.denied, `the removal is refused; ${run.detail}`).toBe(true);
+    expect(run.reason).toContain(HARDEN_TEXT);
+    expect(run.reason).not.toContain('[EFFECT GUARD]');
   });
 
   it.each([

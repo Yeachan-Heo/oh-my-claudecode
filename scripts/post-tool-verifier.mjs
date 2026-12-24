@@ -1958,20 +1958,21 @@ async function main() {
     }
 
     // Opt-in TDD guard (OMC_TDD_GUARD): a successful write of a test file, and a test run (red or green), are recorded for the
-    // PreToolUse guard. A failure marker in the output of a test run makes it red; without one it is green.
+    // PreToolUse guard. A Bash command records a test file it writes as a Write does, then its test run (a failure marker in the output
+    // of a test run makes it red; without one it is green). The rules are read from the state root of the project.
     if (tddStateOn()) {
       try {
         const isBashTool = /^bash$/i.test(toolName);
         const isTaskOutputTool = /^taskoutput$/i.test(toolName);
         const isReadTool = /^read$/i.test(toolName);
         let edit = [];
-        const rules = async () => readTddRules(await resolveTddRulesRoot(directory)).rules;
         let fields = [];
+        const rules = async () => readTddRules(await resolveTddRulesRoot(directory)).rules;
         let backgroundLaunch = null;
         let backgroundResult = null;
         let backgroundRead = null;
         if (isBashTool) {
-          // A protected secret's command runs under `omc secret proxy ... -- bash -c '<command>'`: the test is the inner command.
+          // A protected secret's command runs under `omc secret proxy ... -- bash -c '<command>'`: the writes and the test are the inner command's.
           const command = unwrapSecretProxy(typeof toolInput.command === 'string' ? toolInput.command : '');
           edit = tddFieldsOfBashWrite(command, directory, await rules());
           if (isBackgroundToolInvocation(toolInput) || typeof rawResponse?.backgroundTaskId === 'string') {
