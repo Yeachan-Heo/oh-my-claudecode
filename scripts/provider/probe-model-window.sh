@@ -27,6 +27,7 @@ cat > "$settings" <<'JSON'
 }
 JSON
 
+# The owner's config directory and state directory are hidden like the real HOME: the session reads the temporary HOME only.
 unset OMC_PROVIDER_MODEL_CATALOG CLAUDE_CONFIG_DIR OMC_PROVIDER_STATE_DIR
 
 failed=0

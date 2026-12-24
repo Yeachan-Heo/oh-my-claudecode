@@ -21,6 +21,12 @@ export function decodePng(bytes: Uint8Array): RgbaImage | null;
 export function encodePng(image: RgbaImage): Buffer;
 export function resizeRgba(image: RgbaImage, maxSide: number): RgbaImage;
 export function imageMaxPx(raw: string | undefined): number;
+export function isDownscaleCandidate(options: {
+  toolName: string;
+  toolInput: unknown;
+  cwd?: string;
+  env?: Record<string, string | undefined>;
+}): boolean;
 export function downscaledReadInput(options: {
   toolName: string;
   toolInput: unknown;

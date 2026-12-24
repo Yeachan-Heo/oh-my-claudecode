@@ -1,4 +1,4 @@
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
@@ -6,6 +6,7 @@ import {
   ResearchRunnerOutputError,
   ResearchRunnerTimeoutError,
   executeInResearchRunner,
+  getResearchRunnerScriptPath,
   resolveResearchPython,
   stopAllResearchRunners,
 } from '../research-runner.js';
@@ -63,6 +64,14 @@ describe('resolveResearchPython', () => {
     } finally {
       if (platform !== undefined) Object.defineProperty(process, 'platform', platform);
     }
+  });
+});
+
+describe('getResearchRunnerScriptPath', () => {
+  it('resolves to the shipped scripts/research_runner.py from the sources', () => {
+    const scriptPath = getResearchRunnerScriptPath();
+    expect(scriptPath.endsWith(join('scripts', 'research_runner.py'))).toBe(true);
+    expect(existsSync(scriptPath)).toBe(true);
   });
 });
 
