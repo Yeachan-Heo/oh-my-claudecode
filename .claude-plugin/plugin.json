@@ -205,6 +205,7 @@
     "./skills/ultrawork/",
     "./skills/ux-adversary/",
     "./skills/verify/",
+    "./skills/verify-pr/",
     "./skills/video-pipeline/",
     "./skills/visual-qa/",
     "./skills/visual-verdict/",

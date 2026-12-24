@@ -90,6 +90,7 @@ import {
 import { advisorCommand } from './commands/advisor.js';
 import { secretCommand } from './commands/secret.js';
 import { prPrecheckCommand } from './commands/pr-precheck.js';
+import { verifyPrCommand } from './commands/verify-pr.js';
 import { capabilitiesCheckCommand, capabilitiesLockCommand } from './commands/capabilities.js';
 import { tddGuardInitCommand } from './commands/tdd-guard.js';
 import { locksCommand } from './commands/file-claims.js';
@@ -3214,6 +3215,9 @@ Examples:
   .action(async (pr: string, options: { repo?: string; json?: boolean }) => {
     process.exit(await prPrecheckCommand({ pr, repo: options.repo, json: options.json }));
   });
+
+// Deep PR verification in a container (switch: OMC_ENABLE_VERIFY_PR=1).
+verifyPrCommand(program);
 
 // Knowledge Work context mode: dev, knowledge or auto (the keyword hook's note needs OMC_KNOWLEDGE_MODE=1).
 const kmCmd = program

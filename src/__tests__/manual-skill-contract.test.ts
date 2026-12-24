@@ -78,6 +78,7 @@ export const MANUAL_SKILLS: Array<{ name: string; maxBytes: number }> = [
   { name: 'ultraqa', maxBytes: 700 },
   { name: 'ultrawork', maxBytes: 700 },
   { name: 'ux-adversary', maxBytes: 5000 },
+  { name: 'verify-pr', maxBytes: 8192 },
   { name: 'visual-qa', maxBytes: 8000 },
   { name: 'web-dogfood', maxBytes: 5500 },
   { name: 'webchat', maxBytes: 1400 },
