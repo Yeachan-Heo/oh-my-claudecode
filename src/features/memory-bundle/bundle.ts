@@ -71,9 +71,14 @@ export function canonicalJson(value: unknown): string {
   });
 }
 
-/** The version of an element: its body and meta. Two elements with the same version are the same element. */
+/**
+ * The version of an element: its body and meta. Two elements with the same version are the same element. The `revision` of a wiki page
+ * counts the writes of one device (OMC_WIKI_HISTORY=1), so it is not part of the version.
+ */
 export function versionOf(element: Pick<BundleElement, 'body' | 'meta'>): string {
-  return sha256(canonicalJson({ body: element.body, meta: element.meta }));
+  const frontmatter = element.meta.frontmatter as Record<string, unknown> | undefined;
+  const meta = frontmatter === undefined ? element.meta : { ...element.meta, frontmatter: { ...frontmatter, revision: undefined } };
+  return sha256(canonicalJson({ body: element.body, meta }));
 }
 
 /** The file that marks a bundle folder while it is being written. An interrupted write leaves it, and lint refuses that bundle. */

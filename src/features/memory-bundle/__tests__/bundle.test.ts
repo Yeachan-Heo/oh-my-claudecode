@@ -7,7 +7,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { memoryExportCommand, memoryImportCommand, memoryLintCommand } from '../../../cli/commands/memory-bundle.js';
 import { skillPathOf } from '../collect.js';
 import { loadProjectMemory, saveProjectMemory } from '../../../hooks/project-memory/storage.js';
-import { deletePage, readAllPages, writePage } from '../../../hooks/wiki/storage.js';
+import { runWikiLifecycle } from '../../../hooks/wiki/lifecycle.js';
+import { deletePage, readAllPages, readPage, writePage } from '../../../hooks/wiki/storage.js';
 import { getOmcRoot } from '../../../lib/worktree-paths.js';
 import { parseDocument, renderConcept } from '../bundle.js';
 import { readBundleDir } from '../index.js';
@@ -70,6 +71,53 @@ describe('omc memory export, lint and import', () => {
 
   afterEach(() => {
     vi.restoreAllMocks();
+    vi.unstubAllEnvs();
+  });
+
+  const wikiPage = (filename: string) => ({
+    filename,
+    frontmatter: {
+      title: filename, tags: [], created: '2026-12-01T10:00:00.000Z', updated: '2026-12-01T10:00:00.000Z', sources: [], links: [],
+      category: 'reference' as const, confidence: 'high' as const, schemaVersion: 1,
+    },
+    content: `\n${filename} text\n`,
+  });
+
+  it('keeps the lifecycle state of a page against an older bundle and takes it from a newer one', async () => {
+    vi.stubEnv('OMC_WIKI_HISTORY', '1');
+    writePage(src, wikiPage('old.md'));
+    writePage(src, wikiPage('new.md'));
+    const before = join(target, 'before');
+    expect(await memoryExportCommand({ project: src, out: before })).toBe(0);
+    const other = tempDir('omc-bundle-lifecycle-');
+    expect(await memoryImportCommand(before, { project: other })).toBe(0);
+    runWikiLifecycle(src, { action: 'supersede', page: 'new.md', replaces: ['old.md'], expectedRevision: 1, requestId: 'sup-1', reason: 'replaced' });
+    const superseded = { lifecycle: 'superseded', superseded_by: 'new.md', lifecycle_reason: 'replaced' };
+
+    logged.length = 0;
+    expect(await memoryImportCommand(before, { project: src })).toBe(0);
+    expect(logged.join('\n')).toContain('written 0, unchanged 2');
+    expect(readPage(src, 'old.md')?.frontmatter).toMatchObject(superseded);
+    expect(readPage(src, 'new.md')?.frontmatter.supersedes).toEqual(['old.md']);
+
+    const after = join(target, 'after');
+    expect(await memoryExportCommand({ project: src, out: after })).toBe(0);
+    expect(await memoryImportCommand(after, { project: other })).toBe(0);
+    expect(readPage(other, 'old.md')?.frontmatter).toMatchObject(superseded);
+    expect(readPage(other, 'new.md')?.frontmatter.supersedes).toEqual(['old.md']);
+  });
+
+  it('writes nothing on a second import with wiki history on', async () => {
+    writePage(src, wikiPage('page.md'));
+    const bundle = join(target, 'B');
+    expect(await memoryExportCommand({ project: src, out: bundle })).toBe(0);
+
+    vi.stubEnv('OMC_WIKI_HISTORY', '1');
+    const dest = tempDir('omc-bundle-history-');
+    expect(await memoryImportCommand(bundle, { project: dest })).toBe(0);
+    logged.length = 0;
+    expect(await memoryImportCommand(bundle, { project: dest })).toBe(0);
+    expect(logged.join('\n')).toContain('written 0, unchanged 1');
   });
 
   it('exports 2 notes, 1 directive, 2 wiki pages and 1 skill as 6 concept files with indexes and a log', async () => {

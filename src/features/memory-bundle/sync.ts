@@ -2,7 +2,7 @@
  * Synchronisation of the memory sets of several devices through a folder the user syncs with their own tool (Syncthing, Dropbox, git).
  * A device pushes its bundle to `<folder>/<device id>/` and pulls the bundles of the other devices.
  *
- * For each element and each device folder the sync compares three versions, each a digest of the element's masked body and meta:
+ * For each element and each device folder the sync compares three versions, each a digest of the element's masked body and meta (without a wiki page's `revision`):
  * `seen`, the version that folder held at the last pull from it; `live`, the local version now; and `incoming`, the version in the folder.
  * An incoming version equal to `live` or to `seen` changes nothing. A `live` equal to `seen` takes the incoming version, unless that version
  * is older than `live`, which then stays; on a tie of times the local text is kept as a conflict copy too. In any other case both sides changed: the strictly newer `updated` time wins, and a tie takes the incoming version. The losing text is written to

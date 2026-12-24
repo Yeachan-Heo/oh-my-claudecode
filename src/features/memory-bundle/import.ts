@@ -215,6 +215,29 @@ async function importMemoryElements(
   });
 }
 
+/** The frontmatter fields that hold the lifecycle state of a page. */
+const STATE_KEYS = ['lifecycle', 'superseded_by', 'supersedes', 'valid_from', 'valid_until', 'lifecycle_at', 'lifecycle_reason'] as const;
+
+/**
+ * The frontmatter a bundle page takes over a live page. A supersede or a withdraw changes only the frontmatter, so a bundle made
+ * before it has the same text and `updated`: the live state stays unless the bundle's `lifecycle_at` is newer. While the live page
+ * has no `lifecycle_at`, it takes the state fields it lacks from the bundle (the survivor of a supersede gets `supersedes` only).
+ */
+function withLiveState(live: WikiPageFrontmatter, incoming: WikiPageFrontmatter): WikiPageFrontmatter {
+  const changedAt = (frontmatter: WikiPageFrontmatter): number =>
+    frontmatter.lifecycle_at === undefined ? -Infinity : Date.parse(frontmatter.lifecycle_at);
+  if (changedAt(incoming) > changedAt(live)) return incoming;
+  const state = STATE_KEYS
+    .filter((key) => live.lifecycle_at !== undefined || live[key] !== undefined)
+    .map((key) => [key, live[key]]);
+  return { ...incoming, ...Object.fromEntries(state) } as WikiPageFrontmatter;
+}
+
+/** A frontmatter as the import compares it: `revision` counts the writes of one device (OMC_WIKI_HISTORY=1) and is not compared. */
+function comparableFrontmatter(filename: string, frontmatter: WikiPageFrontmatter): string {
+  return serializePage({ filename, frontmatter: { ...frontmatter, revision: undefined }, content: '' });
+}
+
 /** The wiki pages of the bundle: written when the live page differs in its body (once masked) or its frontmatter. */
 function importWikiElements(projectRoot: string, elements: BundleElement[], dryRun: boolean): Map<string, Outcome> {
   const outcome = new Map<string, Outcome>();
@@ -231,8 +254,8 @@ function importWikiElements(projectRoot: string, elements: BundleElement[], dryR
     }
     // A live body or frontmatter that masks to the bundle's stays as it is: its private block or secret is not replaced by the masked form.
     const sameBody = maskBundleText(live.content) === element.body;
-    const sameFrontmatter = serializePage({ filename, frontmatter: maskValue(live.frontmatter) as WikiPageFrontmatter, content: '' })
-      === serializePage({ filename, frontmatter, content: '' });
+    const masked = maskValue(live.frontmatter) as WikiPageFrontmatter;
+    const sameFrontmatter = comparableFrontmatter(filename, masked) === comparableFrontmatter(filename, withLiveState(masked, frontmatter));
     if (sameBody && sameFrontmatter) {
       outcome.set(key, 'unchanged');
       continue;
@@ -240,7 +263,7 @@ function importWikiElements(projectRoot: string, elements: BundleElement[], dryR
     outcome.set(key, 'updated');
     toWrite.push({
       filename,
-      frontmatter: sameFrontmatter ? live.frontmatter : frontmatter,
+      frontmatter: sameFrontmatter ? live.frontmatter : withLiveState(live.frontmatter, frontmatter),
       content: sameBody ? live.content : element.body,
     });
   }

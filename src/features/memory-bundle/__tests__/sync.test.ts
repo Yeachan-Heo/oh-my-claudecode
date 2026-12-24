@@ -7,7 +7,8 @@ import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { memoryExportCommand, memoryImportCommand, memorySyncCommand } from '../../../cli/commands/memory-bundle.js';
 import { loadProjectMemory } from '../../../hooks/project-memory/storage.js';
-import { deletePage, readAllPages, writePage } from '../../../hooks/wiki/storage.js';
+import { runWikiLifecycle } from '../../../hooks/wiki/lifecycle.js';
+import { deletePage, readAllPages, readPage, writePage } from '../../../hooks/wiki/storage.js';
 import { getOmcRoot, getWorktreeNotepadPath } from '../../../lib/worktree-paths.js';
 import { note, tempDir, writeProjectMemory, writeText } from './test-helpers.js';
 
@@ -47,6 +48,42 @@ describe('omc memory sync', () => {
 
   afterEach(() => {
     vi.restoreAllMocks();
+    vi.unstubAllEnvs();
+  });
+
+  it('keeps a page superseded on the first pull from a device that still has it active, and carries the state back', async () => {
+    vi.stubEnv('OMC_WIKI_HISTORY', '1');
+    const a = tempDir('omc-sync-lifecycle-a-');
+    const b = tempDir('omc-sync-lifecycle-b-');
+    for (const project of [a, b]) {
+      writePage(project, page('old.md', 'old text\n', '2026-12-01T10:00:00.000Z'));
+      writePage(project, page('new.md', 'new text\n', '2026-12-01T10:00:00.000Z'));
+    }
+    expect(await memorySyncCommand({ project: a, dir: shared, push: true })).toBe(0);
+    runWikiLifecycle(b, { action: 'supersede', page: 'new.md', replaces: ['old.md'], expectedRevision: 1, requestId: 'sup-1', reason: 'replaced' });
+
+    expect(await memorySyncCommand({ project: b, dir: shared })).toBe(0);
+    expect(readPage(b, 'old.md')?.frontmatter).toMatchObject({ lifecycle: 'superseded', superseded_by: 'new.md' });
+    expect(readPage(b, 'new.md')?.frontmatter.supersedes).toEqual(['old.md']);
+
+    expect(await memorySyncCommand({ project: a, dir: shared })).toBe(0);
+    expect(readPage(a, 'old.md')?.frontmatter).toMatchObject({ lifecycle: 'superseded', superseded_by: 'new.md' });
+    expect(readPage(a, 'new.md')?.frontmatter.supersedes).toEqual(['old.md']);
+  });
+
+  it('keeps no conflict copy for a wiki page that differs only in the revision each device counts', async () => {
+    vi.stubEnv('OMC_WIKI_HISTORY', '1');
+    const a = tempDir('omc-sync-revision-a-');
+    const b = tempDir('omc-sync-revision-b-');
+    writePage(a, page('same.md', 'same text\n', '2026-12-01T10:00:00.000Z'));
+    writePage(b, page('same.md', 'same text\n', '2026-12-01T10:00:00.000Z'));
+    writePage(b, page('same.md', 'same text\n', '2026-12-01T10:00:00.000Z'));
+    expect(await memorySyncCommand({ project: a, dir: shared, push: true })).toBe(0);
+
+    logged.length = 0;
+    expect(await memorySyncCommand({ project: b, dir: shared, pull: true })).toBe(0);
+    expect(logged.join('\n')).toContain('changed 0');
+    expect(readPage(b, 'same.md')?.frontmatter.revision).toBe(2);
   });
 
   it('keeps skills in their folders through an import and three sync rounds, also for two skills with one id', async () => {
