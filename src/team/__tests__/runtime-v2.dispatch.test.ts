@@ -3171,6 +3171,56 @@ describe('runtime v2 startup inbox dispatch', () => {
     }
   });
 
+  it('switches off the MCP servers of the account home of a read role, not of the leader CODEX_HOME', async () => {
+    cwd = await mkdtempFixture('omc-runtime-v2-read-role-home-');
+    const leaderHome = join(cwd, 'leader-codex');
+    const accountHome = join(cwd, 'account-codex');
+    await mkdir(leaderHome, { recursive: true });
+    await mkdir(accountHome, { recursive: true });
+    await writeFile(join(leaderHome, 'config.toml'), '[mcp_servers.leader]\ncommand = "x"\n', 'utf-8');
+    await writeFile(join(accountHome, 'config.toml'), '[mcp_servers.account]\ncommand = "y"\n', 'utf-8');
+    const xdgConfigHome = join(cwd, 'xdg');
+    const previous: Record<string, string | undefined> = {
+      XDG_CONFIG_HOME: process.env.XDG_CONFIG_HOME,
+      CODEX_HOME: process.env.CODEX_HOME,
+      OMC_TEAM_WORKER_PERMISSIONS: process.env.OMC_TEAM_WORKER_PERMISSIONS,
+    };
+    process.env.XDG_CONFIG_HOME = xdgConfigHome;
+    process.env.CODEX_HOME = leaderHome;
+    process.env.OMC_TEAM_WORKER_PERMISSIONS = 'guarded';
+    try {
+      await mkdir(join(xdgConfigHome, 'claude-omc'), { recursive: true });
+      await writeFile(join(xdgConfigHome, 'claude-omc', 'config.jsonc'), JSON.stringify({
+        team: {
+          accounts: [{ id: 'codex-2', type: 'cli', key: { dir: accountHome } }],
+          roleRouting: { 'code-reviewer': { provider: 'codex', account: 'codex-2' } },
+        },
+      }), 'utf-8');
+      process.chdir(cwd);
+      await useActualModelContractLaunchBuilder();
+
+      const { startTeamV2 } = await import('../runtime-v2.js');
+      await startTeamV2({
+        teamName: 'read-home-team',
+        workerCount: 1,
+        agentTypes: ['claude'],
+        tasks: [{ subject: 'Review component naming', description: 'code review pass for PR', role: 'code-reviewer' }],
+        cwd,
+      });
+
+      const persisted = JSON.parse(await readFile(absPath(cwd, TeamPaths.config('read-home-team')), 'utf-8'));
+      const reviewer = persisted.workers.find((worker: { role?: string }) => worker.role === 'code-reviewer');
+      expect(reviewer).toMatchObject({ worker_cli: 'codex', cli_home: { dir: accountHome } });
+      expect(reviewer.launch_descriptor.args).toContain('mcp_servers.account.enabled=false');
+      expect(reviewer.launch_descriptor.args).not.toContain('mcp_servers.leader.enabled=false');
+    } finally {
+      for (const [key, value] of Object.entries(previous)) {
+        if (value === undefined) delete process.env[key];
+        else process.env[key] = value;
+      }
+    }
+  });
+
   it('routes an inferred reviewer task to a cursor worker carrying the verdict contract (issue #3880)', async () => {
     // This is the path the removed gates blocked end to end: `team.roleRouting`
     // naming cursor for a reviewer role was rejected at config load (loader) and

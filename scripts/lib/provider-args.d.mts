@@ -10,6 +10,7 @@ export interface ProviderArgsOptions {
   readOnly?: boolean;
   model?: string;
   overrideWithEnvs?: boolean;
+  restrictArgs?: readonly string[];
 }
 
 export function buildProviderArgs(provider: string, prompt: string, options?: ProviderArgsOptions): string[];

@@ -7,13 +7,20 @@
  * permission policy configured; with a policy it drops the bypass and leaves the host's own mode in place.
  * Only Claude and Codex have profiles; the other providers keep their bypass.
  */
-import { appendFileSync, existsSync, mkdirSync, readFileSync } from 'fs';
+import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'fs';
 import { homedir } from 'os';
 import { join, resolve } from 'path';
 import { loadConfig } from '../config/loader.js';
 import { listAgentNames, parseDisallowedTools } from '../agents/utils.js';
 import { collectEvidence, settingValues, type EvidenceOptions } from '../policy/evidence.js';
 import { resolveOmcCliPrefix } from '../utils/omc-cli-rendering.js';
+import {
+  CLAUDE_EMPTY_MCP_CONFIG,
+  CODEX_FEATURE_ARGS,
+  claudeRestrictArgs,
+  codexRestrictArgs,
+  restrictedSurfaceEnabled,
+} from '../../scripts/lib/restricted-surface.mjs';
 import type { CliHome } from '../shared/types.js';
 import type { CliAgentType } from './model-contract.js';
 import { cliHomeEnv } from './stage-router.js';
@@ -29,7 +36,10 @@ export interface WorkerPermissionRequest {
   cwd?: string;
   stateRoot?: string;
   outputFile?: string;
-  /** CLI account of the worker. Its CLI home holds the policy that the probe reads. */
+  /**
+   * CLI account of the worker. Its CLI home holds the policy that the probe reads and the Codex config that decides which
+   * MCP servers a read role switches off.
+   */
   cliHome?: CliHome;
   env?: NodeJS.ProcessEnv;
   omcAvailable?: boolean;
@@ -71,6 +81,9 @@ const READ_PROFILE_DENIED_TOOLS: readonly string[] = ['Write', 'NotebookEdit', '
 
 /** Name of the log that records an unreadable permission policy, in the team state root. */
 const PERMISSION_PROBE_LOG = 'permission-probe.log';
+
+/** Name of the file that holds the empty Claude MCP configuration of a read worker on win32, in the team state root. */
+const CLAUDE_EMPTY_MCP_CONFIG_FILE = 'claude-empty-mcp.json';
 
 /**
  * Roles that deny Write and Edit but run commands: verifier runs the tests and scientist runs the analyses. The read
@@ -130,16 +143,31 @@ export function resolveWorkerPermission(request: WorkerPermissionRequest): Worke
 
 function guardedProfile(request: WorkerPermissionRequest, env: NodeJS.ProcessEnv): WorkerPermission {
   const addDir = request.stateRoot ? ['--add-dir', request.stateRoot] : [];
+  const readOnly = request.role !== undefined && readOnlyAgentRoles().has(request.role);
   if (request.agentType === 'codex') {
+    // A read role keeps its MCP servers, web search and native subagents out (the restricted surface).
+    let restricted: ReturnType<typeof codexRestrictArgs> | undefined;
+    if (readOnly && restrictedSurfaceEnabled(env, true)) {
+      const home = codexWorkerHome(env, request.cliHome);
+      if ('unknown' in home) {
+        // With an unknown home no server is switched off by name: a name may not exist in the home the worker reads.
+        // The feature switches do not depend on the home, so web search and the native subagents stay off.
+        logPermissionNote(request, `read role MCP servers stay on: ${home.unknown}`);
+        restricted = { args: [...CODEX_FEATURE_ARGS], skipped: [] };
+      } else {
+        restricted = codexRestrictArgs({ env: home.env, cwd: request.cwd });
+      }
+    }
+    for (const note of restricted?.skipped ?? []) logPermissionNote(request, note);
     return {
       mode: 'profile',
-      flags: ['-s', 'workspace-write', '-a', 'never', ...addDir],
+      flags: ['-s', 'workspace-write', '-a', 'never', ...addDir, ...(restricted?.args ?? [])],
       reason: 'guarded codex worker: workspace-write, approval never asked',
     };
   }
   const prefix = resolveOmcCliPrefix({ env, omcAvailable: request.omcAvailable });
-  if (request.role !== undefined && readOnlyAgentRoles().has(request.role)) {
-    return readOnlyClaudeProfile(request, prefix, addDir);
+  if (readOnly) {
+    return readOnlyClaudeProfile(request, prefix, addDir, env);
   }
   const allowed = [`Bash(${prefix} team api:*)`, ...readWorkerAllow(request.cwd)];
   return {
@@ -157,18 +185,20 @@ function guardedProfile(request: WorkerPermissionRequest, env: NodeJS.ProcessEnv
   };
 }
 
-function readOnlyClaudeProfile(request: WorkerPermissionRequest, prefix: string, addDir: string[]): WorkerPermission {
+function readOnlyClaudeProfile(request: WorkerPermissionRequest, prefix: string, addDir: string[], env: NodeJS.ProcessEnv): WorkerPermission {
   // The team API runs under the prefix the worker is told to use: `omc` on the PATH, or the plugin bridge command.
   const allowed = ['Read', 'Grep', 'Glob', `Bash(${prefix} team api:*)`];
   // The worker writes its protocol files (ready marker, status, heartbeat, shutdown ack) in its own directory only.
   if (request.stateRoot && request.workerName) {
     allowed.push(`Edit(/${resolve(request.stateRoot, 'workers', request.workerName)}/**)`);
   }
+  const restrict = restrictedSurfaceEnabled(env, true) ? claudeRestrictArgs(claudeMcpConfigArg(request)) : [];
   return {
     mode: 'profile',
     flags: [
       '--permission-mode',
       'dontAsk',
+      ...restrict,
       '--allowedTools',
       ...allowed,
       '--disallowedTools',
@@ -177,6 +207,19 @@ function readOnlyClaudeProfile(request: WorkerPermissionRequest, prefix: string,
     ],
     reason: 'read profile claude worker: dontAsk, read tools, team api and the own worker directory only',
   };
+}
+
+/**
+ * The Claude MCP configuration with no server, as a file in the team state root on win32. The native launch line puts
+ * double quotes around each word, which mangles the inline JSON, so a path is passed there. Other platforms, and a
+ * request without a state root, keep the inline JSON.
+ */
+function claudeMcpConfigArg(request: WorkerPermissionRequest): string | undefined {
+  if (process.platform !== 'win32' || !request.stateRoot) return undefined;
+  mkdirSync(request.stateRoot, { recursive: true });
+  const file = join(request.stateRoot, CLAUDE_EMPTY_MCP_CONFIG_FILE);
+  writeFileSync(file, CLAUDE_EMPTY_MCP_CONFIG, 'utf8');
+  return file;
 }
 
 type ProbeOutcome =
@@ -191,7 +234,7 @@ type ProbeOutcome =
 function probeProfile(request: WorkerPermissionRequest, env: NodeJS.ProcessEnv): WorkerPermission {
   const outcome = request.agentType === 'claude' ? probeClaudeSettings(request) : probeCodexSettings(request, env);
   if (outcome.status === 'unreadable') {
-    logUnreadablePolicy(request, outcome.reason);
+    logPermissionNote(request, outcome.reason);
     return {
       mode: 'native',
       flags: nativeFlags(request, env),
@@ -237,7 +280,7 @@ export type CodexWorkerHome = { env: NodeJS.ProcessEnv } | { unknown: string };
  * The Codex home a worker reads its config from. An account names it: the worker's provider env sets CODEX_HOME to the
  * account dir over any passthrough value. Without an account the leader's CODEX_HOME never reaches the worker, so the Codex
  * default applies, unless OMC_TEAM_WORKER_ENV_PASSTHROUGH names CODEX_HOME: the pane shell then takes the leader's value
- * and a login rc may replace it. That home is not known from here, so nothing is guessed (the probe reads it as unreadable).
+ * and a login rc may replace it. That home is not known from here, so nothing is guessed (see the callers).
  */
 export function codexWorkerHome(env: NodeJS.ProcessEnv, cliHome: CliHome | undefined): CodexWorkerHome {
   if (cliHome) return { env: { ...env, ...cliHomeEnv(cliHome) } };
@@ -358,7 +401,8 @@ function probeCodexConfig(home: string): ProbeOutcome {
   return { status: 'unconfigured' };
 }
 
-function logUnreadablePolicy(request: WorkerPermissionRequest, reason: string): void {
+/** Appends a permission note (an unreadable policy, or a Codex server that a read role cannot switch off) to the state root log. */
+function logPermissionNote(request: WorkerPermissionRequest, reason: string): void {
   if (!request.stateRoot) return;
   mkdirSync(request.stateRoot, { recursive: true });
   appendFileSync(join(request.stateRoot, PERMISSION_PROBE_LOG), `${new Date().toISOString()} ${request.agentType} ${reason.slice(0, 200)}\n`);

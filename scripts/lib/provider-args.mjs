@@ -74,11 +74,12 @@ export function resolveCopilotModel(env = process.env) {
  * - blackbox: `blackbox --yolo --prompt=<prompt>` (run under a terminal, see run-provider-advisor.js)
  * - openhands: `openhands --headless --json --exit-without-confirmation [--override-with-envs] -t <prompt>`;
  *   `--override-with-envs` only when the caller sets `overrideWithEnvs` (LLM_MODEL is set)
+ * `restrictArgs` (from scripts/lib/restricted-surface.mjs) is added to the read-only codex and claude arguments only.
  */
-export function buildProviderArgs(provider, prompt, { pipePromptViaStdin = false, promptFile, readOnly = false, model, overrideWithEnvs = false } = {}) {
+export function buildProviderArgs(provider, prompt, { pipePromptViaStdin = false, promptFile, readOnly = false, model, overrideWithEnvs = false, restrictArgs = [] } = {}) {
   if (provider === 'codex') {
     if (readOnly) {
-      return ['exec', '--sandbox', 'read-only', pipePromptViaStdin ? '-' : prompt];
+      return ['exec', '--sandbox', 'read-only', ...restrictArgs, pipePromptViaStdin ? '-' : prompt];
     }
     return ['exec', '--dangerously-bypass-approvals-and-sandbox', pipePromptViaStdin ? '-' : prompt];
   }
@@ -131,7 +132,7 @@ export function buildProviderArgs(provider, prompt, { pipePromptViaStdin = false
     // prompt must come before it or the prompt would be parsed as a tool name.
     // No session is written to disk: nothing resumes a read-only advisor (its answer is in the artifact), and a saved
     // session would be read back as a project session by session grading.
-    const readOnlyArgs = ['--permission-mode', 'plan', '--no-session-persistence', '--tools', 'Read,Grep,Glob'];
+    const readOnlyArgs = ['--permission-mode', 'plan', '--no-session-persistence', '--tools', 'Read,Grep,Glob', ...restrictArgs];
     return pipePromptViaStdin ? ['-p', ...readOnlyArgs] : ['-p', prompt, ...readOnlyArgs];
   }
   return pipePromptViaStdin ? ['-p'] : ['-p', prompt];
