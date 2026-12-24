@@ -2509,7 +2509,7 @@ export async function pollDiscord(
       );
       if (success) {
         state.messagesInjected++;
-        await acknowledgeDiscordInjection(config, msg, msg.content);
+        await acknowledgeDiscordInjection(config, msg);
         followPhaseReactions(config, "discord-bot", msg.id, mapping, injectedAt, text);
       } else {
         state.errors++;
