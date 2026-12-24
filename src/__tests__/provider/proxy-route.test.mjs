@@ -521,6 +521,23 @@ describe.skipIf(process.platform === 'win32')('gateway request routing (router.*
     expect(answer.text).toBe(body.replace('"model":"acme-small"', `"model":"${VIRTUAL}"`));
   });
 
+  it('(f) a deflate event stream is streamed in full whether or not it carries the zlib header: its first event names the virtual model id', async () => {
+    const body = 'event: ping\ndata: {"type":"ping"}\n\nevent: message_start\ndata: {"type":"message_start","message":{"id":"m6d","model":"acme-small","content":[]}}\n\nevent: content_block_delta\ndata: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"hi"}}\n\n';
+    for (const [name, encoded] of [['raw', zlib.deflateRawSync(body)], ['zlib', zlib.deflateSync(body)]]) {
+      const deflated = await fakeProvider((record, res) => {
+        res.writeHead(200, { 'content-type': 'text/event-stream', 'content-encoding': 'deflate' });
+        res.end(encoded);
+      });
+      const c = newCase(`deflate-${name}`, {});
+      setRoute(c, { model: 'acme-small' });
+      const port = await startGateway(c, deflated.url);
+      const answer = await post(port, JSON.stringify(text(name)), `sess-deflate-${name}`);
+      expect(answer.status).toBe(200);
+      expect(answer.headers['content-encoding']).toBeUndefined();
+      expect(answer.text).toBe(body.replace('"model":"acme-small"', `"model":"${VIRTUAL}"`));
+    }
+  });
+
   it('(f) an event stream whose media type is not lower case is streamed and rewritten like the others: a ping does not hide the model', async () => {
     const body = 'event: ping\ndata: {"type":"ping"}\n\nevent: message_start\ndata: {"type":"message_start","message":{"id":"m7","model":"acme-small","content":[]}}\n\n';
     const mixed = await fakeProvider((record, res) => {

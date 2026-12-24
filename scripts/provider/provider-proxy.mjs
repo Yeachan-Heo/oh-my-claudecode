@@ -56,7 +56,7 @@ import http from 'node:http';
 import https from 'node:https';
 import { createRequire } from 'node:module';
 import { join, resolve } from 'node:path';
-import { pipeline } from 'node:stream';
+import { pipeline, Transform } from 'node:stream';
 import { StringDecoder } from 'node:string_decoder';
 import { fileURLToPath } from 'node:url';
 import zlib from 'node:zlib';
@@ -1048,12 +1048,42 @@ function mediaTypeOf(contentType) {
   return String(contentType ?? '').split(';')[0].trim().toLowerCase();
 }
 
+// A zlib header (CMF 0x78, FLG 0x9c: default window and level). A deflate body without one is raw deflate.
+const ZLIB_HEADER = Buffer.from([0x78, 0x9c]);
+
+// Puts ZLIB_HEADER in front of a raw deflate body, so createInflate reads it. Providers send Content-Encoding: deflate with
+// or without the zlib wrapper, as decodeBody accepts both; the first two bytes tell them apart. A zlib stream starts with a
+// CMF whose low nibble is 8, and its first two bytes are a multiple of 31 as a pair.
+function zlibHeaderIfMissing() {
+  let head = Buffer.alloc(0);
+  let decided = false;
+  return new Transform({
+    transform(chunk, _encoding, callback) {
+      if (decided) {
+        callback(null, chunk);
+        return;
+      }
+      head = Buffer.concat([head, chunk]);
+      if (head.length < 2) {
+        callback();
+        return;
+      }
+      decided = true;
+      const zlibWrapped = (head[0] & 0x0f) === 8 && ((head[0] << 8) | head[1]) % 31 === 0;
+      const out = zlibWrapped ? head : Buffer.concat([ZLIB_HEADER, head]);
+      head = null;
+      callback(null, out);
+    },
+  });
+}
+
 // The decoding streams of a Content-Encoding (gzip, x-gzip, deflate, br), in the order the bytes pass them; null for any other encoding.
 function streamDecoders(contentEncoding) {
   const decoders = [];
   for (const encoding of connectionTokens(contentEncoding).filter((e) => e !== 'identity').reverse()) {
     if (encoding === 'gzip' || encoding === 'x-gzip') decoders.push(zlib.createGunzip());
-    else if (encoding === 'deflate') decoders.push(zlib.createInflate());
+    // A raw deflate body ends without the zlib check value: Z_SYNC_FLUSH ends it cleanly once its output is out, as in decodeBody.
+    else if (encoding === 'deflate') decoders.push(zlibHeaderIfMissing(), zlib.createInflate({ finishFlush: zlib.constants.Z_SYNC_FLUSH }));
     else if (encoding === 'br') decoders.push(zlib.createBrotliDecompress());
     else return null;
   }
