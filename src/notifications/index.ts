@@ -166,11 +166,13 @@ async function registerReplyMessage(
   payload: NotificationPayload,
   platform: SessionMapping["platform"],
   messageId: string,
+  threadId?: string,
 ): Promise<void> {
   const { registerMessage } = await import("./session-registry.js");
   registerMessage({
     platform,
     messageId,
+    threadId,
     sessionId: payload.sessionId,
     tmuxPaneId: payload.tmuxPaneId ?? "",
     tmuxSessionName: payload.tmuxSession || "",
@@ -462,27 +464,7 @@ export async function notify(
             r.messageId &&
             (r.platform === "discord-bot" || r.platform === "telegram" || r.platform === "slack-bot" || r.platform === "feishu" || platformAdapter(r.platform) !== undefined)
           ) {
-            const { registerMessage } = await import("./session-registry.js");
-            registerMessage({
-              platform: r.platform,
-              messageId: r.messageId,
-              threadId: r.threadId,
-              sessionId: payload.sessionId,
-              tmuxPaneId: payload.tmuxPaneId ?? "",
-              tmuxSessionName: payload.tmuxSession || "",
-              event: payload.event,
-              createdAt: new Date().toISOString(),
-              projectPath: payload.projectPath,
-              ...(payload.approval
-                ? { approvalRef: payload.approval }
-                : {}),
-              ...(payload.event === "ask-user-question" && payload.askUserQuestionPrompts?.[0]
-                ? {
-                    askUserQuestionOptionCount: payload.askUserQuestionPrompts[0].options.length,
-                    askUserQuestionAllowOther: payload.askUserQuestionPrompts[0].allowOther !== false,
-                  }
-                : {}),
-            });
+            await registerReplyMessage(payload, r.platform, r.messageId, r.threadId);
           }
         }
       } catch {

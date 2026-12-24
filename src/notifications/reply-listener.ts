@@ -1959,45 +1959,7 @@ export async function pollTelegram(
       if (success) {
         state.messagesInjected++;
 
-        // Send confirmation reply (non-critical)
-        try {
-          const replyBody = JSON.stringify({
-            chat_id: config.telegramChatId,
-            text: replyConfirmationText(text),
-            reply_to_message_id: msg.message_id,
-          });
-
-          await new Promise<void>((resolve) => {
-            const replyReq = httpsRequest(
-              {
-                hostname: "api.telegram.org",
-                path: `/bot${config.telegramBotToken}/sendMessage`,
-                method: "POST",
-                family: 4,
-                headers: {
-                  "Content-Type": "application/json",
-                  "Content-Length": Buffer.byteLength(replyBody),
-                },
-                timeout: 5000,
-              },
-              (res) => {
-                res.resume(); // Drain response
-                resolve();
-              },
-            );
-
-            replyReq.on("error", () => resolve());
-            replyReq.on("timeout", () => {
-              replyReq.destroy();
-              resolve();
-            });
-
-            replyReq.write(replyBody);
-            replyReq.end();
-          });
-        } catch (e) {
-          log(`WARN: Failed to send confirmation reply: ${e}`);
-        }
+        await acknowledgeTelegramInjection(config, msg.message_id, text);
       } else {
         state.errors++;
       }
@@ -2019,15 +1981,19 @@ interface TelegramVoiceMedia {
 }
 
 /**
- * Sends the "Injected into Claude Code session." confirmation to the Telegram chat as a reply to the injected message.
- * Non-critical: a failure is logged and does not change the injection result.
+ * Confirmation reply to a Telegram message after its reply (text or voice) was injected; `text` is what was injected.
+ * Non-critical: the request has a 5 s timeout, and a failure does not change the injection result.
  */
-async function sendTelegramInjectedConfirmation(config: ReplyListenerDaemonConfig, replyTo: number): Promise<void> {
+async function acknowledgeTelegramInjection(
+  config: ReplyListenerDaemonConfig,
+  messageId: number,
+  text: string,
+): Promise<void> {
   try {
     const replyBody = JSON.stringify({
       chat_id: config.telegramChatId,
-      text: "Injected into Claude Code session.",
-      reply_to_message_id: replyTo,
+      text: replyConfirmationText(text),
+      reply_to_message_id: messageId,
     });
 
     await new Promise<void>((resolve) => {
@@ -2123,7 +2089,7 @@ async function handleTelegramVoice(
       state.messagesInjected++;
       state.voiceOrigin = { at: new Date().toISOString(), sessionId: mapping.sessionId };
       writeDaemonState(state);
-      await sendTelegramInjectedConfirmation(config, messageId);
+      await acknowledgeTelegramInjection(config, messageId, `[voice] ${transcript.text}`);
     } else {
       state.errors++;
     }
