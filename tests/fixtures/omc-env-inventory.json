@@ -118,6 +118,10 @@
       "class": "public"
     },
     {
+      "name": "OMC_AUTO_MEMORY",
+      "class": "public"
+    },
+    {
       "name": "OMC_BG_JOBS_GATE",
       "class": "public"
     },
@@ -127,6 +131,10 @@
     },
     {
       "name": "OMC_CHANNEL",
+      "class": "public"
+    },
+    {
+      "name": "OMC_CI_EVIDENCE",
       "class": "public"
     },
     {
@@ -407,6 +415,14 @@
     },
     {
       "name": "OMC_GRAPH_WHEN",
+      "class": "public"
+    },
+    {
+      "name": "OMC_GREP_CONTEXT",
+      "class": "public"
+    },
+    {
+      "name": "OMC_GREP_GRAPH",
       "class": "public"
     },
     {
@@ -694,6 +710,10 @@
       "class": "public"
     },
     {
+      "name": "OMC_MOBILE",
+      "class": "public"
+    },
+    {
       "name": "OMC_MODEL_ALIAS_FABLE",
       "class": "internal"
     },
@@ -750,6 +770,10 @@
       "class": "internal"
     },
     {
+      "name": "OMC_OBSERVER_MAX_CALLS",
+      "class": "public"
+    },
+    {
       "name": "OMC_OPENCLAW",
       "class": "public"
     },
@@ -759,6 +783,10 @@
     },
     {
       "name": "OMC_OPENCLAW_DEBUG",
+      "class": "public"
+    },
+    {
+      "name": "OMC_OUTPUT_INDEX",
       "class": "public"
     },
     {
@@ -839,6 +867,10 @@
     },
     {
       "name": "OMC_PRESERVE_MAX_BYTES",
+      "class": "public"
+    },
+    {
+      "name": "OMC_PRIVATE_TAGS",
       "class": "public"
     },
     {
@@ -1066,6 +1098,10 @@
       "class": "internal"
     },
     {
+      "name": "OMC_SESSION_RESOURCES",
+      "class": "public"
+    },
+    {
       "name": "OMC_SESSION_START_CONTEXT_BUDGET",
       "class": "public"
     },
@@ -1115,6 +1151,10 @@
     },
     {
       "name": "OMC_SPARKSHELL",
+      "class": "public"
+    },
+    {
+      "name": "OMC_SSH_BIN",
       "class": "public"
     },
     {
@@ -1232,6 +1272,10 @@
     {
       "name": "OMC_TEAM_READY_TIMEOUT_MS",
       "class": "internal"
+    },
+    {
+      "name": "OMC_TEAM_REPORT",
+      "class": "public"
     },
     {
       "name": "OMC_TEAM_RESUME_BRANCH",

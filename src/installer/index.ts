@@ -39,6 +39,7 @@ import { executeClaudeMdTransaction, isClaudeMdEnabledInConfig } from './claude-
 import { HISTORICAL_AGENT_OWNERSHIP, type HistoricalAgentOwnership } from './historical-agent-ownership.js';
 import entitlementManifest from '../config/builtin-skill-entitlements.json' with { type: 'json' };
 import { parseHookInvocation } from '../../scripts/lib/hook-command-normalizer.mjs';
+import { hookIntegrityMode, readBaseline, storeBaseline } from '../../scripts/lib/hook-integrity.mjs';
 import { buildStatusLineCommand as buildSharedStatusLineCommand, isOmcStatusLine } from '../../scripts/lib/hud-statusline.mjs';
 
 /** Claude Code configuration directory */
@@ -327,6 +328,7 @@ const STANDALONE_HOOK_LIB_FILES = [
   'plan-turn-guard.mjs',
   'precompact-publisher.mjs',
   'precompact-restore.mjs',
+  'private-tags.mjs',
   'regular-file.mjs',
   'research-gate.mjs',
   'session-guard.mjs',
@@ -1065,6 +1067,27 @@ function ensureStandaloneHookScripts(log: (msg: string) => void): void {
   }
 
   log('  Installed standalone hook scripts');
+
+  // A standalone directory has no hooks.json, so its baseline names the files the installer just copied (read back by
+  // `omc hook-integrity verify --root`). Nothing is created unless OMC_HOOK_INTEGRITY is warn or enforce. A baseline left by an
+  // earlier opt-in install is refreshed on every install: otherwise it still names the old bytes and verify reports Tampered.
+  // A failed store (an unwritable state directory) only skips the baseline: the hooks are already in place and the switch stays opt-in.
+  const integrityMode = hookIntegrityMode();
+  if (integrityMode || readBaseline(getOmcRoot(HOOKS_DIR), HOOKS_DIR) !== null) {
+    try {
+      storeBaseline(HOOKS_DIR, getOmcRoot(HOOKS_DIR), [
+        ...STANDALONE_HOOK_TEMPLATE_FILES,
+        ...STANDALONE_HOOK_LIB_FILES.map((filename) => `lib/${filename}`),
+        'find-node.sh',
+        'lib/config-dir.sh',
+        'lib/state-lock.mjs',
+        'lib/escalation-start.mjs',
+      ], VERSION);
+      log(integrityMode ? '  Stored standalone hook integrity baseline' : '  Refreshed standalone hook integrity baseline');
+    } catch (error) {
+      log(`  Standalone hook integrity baseline not stored: ${error instanceof Error ? error.message : String(error)}`);
+    }
+  }
 }
 
 export function mergeHookGroups(

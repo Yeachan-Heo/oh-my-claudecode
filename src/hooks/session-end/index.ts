@@ -11,7 +11,7 @@ import { SESSION_END_MODE_STATE_FILES, SESSION_METRICS_MODE_FILES } from '../../
 // @ts-expect-error Hook runtime source is intentionally JavaScript-only.
 import { releaseOwnerClaims } from '../../../scripts/lib/file-edit-claims.mjs';
 import { canClearStateForSession, clearModeStateFile, clearStateFileLockedIf, readModeStateWithMeta } from '../../lib/mode-state-io.js';
-import { completeForegroundCleanup, completeForegroundCleanupAndSealCore, prepareCoreManifest, readSessionEndJob } from './cleanup-manifest.js';
+import { completeForegroundCleanup, completeForegroundCleanupAndSealCore, prepareSessionEndManifest, readSessionEndJob } from './cleanup-manifest.js';
 import { planChainEnqueue } from './chain-enqueuer.js';
 import { spawnSessionEndWorker } from './worker.js';
 import { currentProcessStartIdentity, PROCESS_START_PROBE_TIMEOUT_MS } from '../../team/team-owner-epoch.js';
@@ -24,6 +24,7 @@ import {
   sweepAgentResults,
 } from './agent-result-retention.js';
 import { getSessionEndStalePrdWarning } from '../ralph/stale-prd.js';
+import { isOffRecordEgress } from '../../../scripts/lib/off-record-gate.mjs';
 import { pruneReportMetricFiles, removeSessionReportMetrics } from '../../../scripts/lib/report-metric.mjs';
 import { isValidTeamInstanceId, isValidLeaderSessionId } from '../../team/types.js';
 import { recordSkillCuratorSessionEnd } from '../learner/curator.js';
@@ -1054,7 +1055,17 @@ function deferredSessionEndSnapshot(directory: string, sessionId: string): { met
   };
 }
 
+/**
+ * An off-record session sends nothing at its end (OMC_OFF_RECORD=1 and the session is switched off). The worker and the
+ * action runner start with an allowlisted environment that has neither OMC_OFF_RECORD nor OMC_JEV_LOG_DIR, so the state
+ * the foreground hook saw in the durable payload counts as well as the environment of this process.
+ */
+function endsOffRecord(directory: string, sessionId: string): boolean {
+  return isOffRecordEgress({ sessionId }) || readSessionEndJob(directory, sessionId)?.actions.callback.payload?.offRecord === true;
+}
+
 export async function runSessionEndCallbacks(directory: string, sessionId: string, idempotencyKey?: string, strict = false): Promise<void> {
+  if (endsOffRecord(directory, sessionId)) return;
   const { metrics, input } = deferredSessionEndSnapshot(directory, sessionId);
   const profileName = process.env.OMC_NOTIFY_PROFILE;
   const config = getNotificationConfig(profileName);
@@ -1064,6 +1075,7 @@ export async function runSessionEndCallbacks(directory: string, sessionId: strin
 }
 
 export async function runSessionEndNotifications(directory: string, sessionId: string, strict = false): Promise<void> {
+  if (endsOffRecord(directory, sessionId)) return;
   const profileName = process.env.OMC_NOTIFY_PROFILE;
   const config = getNotificationConfig(profileName);
   if (!config || !hasExplicitNotificationConfig(profileName)) return;
@@ -1073,6 +1085,7 @@ export async function runSessionEndNotifications(directory: string, sessionId: s
 }
 
 export async function runSessionEndOpenClaw(directory: string, sessionId: string, strict = false): Promise<void> {
+  if (endsOffRecord(directory, sessionId)) return;
   const { metrics, input } = deferredSessionEndSnapshot(directory, sessionId);
   const outcome = await runSessionEndDeferredAction({ name: 'openclaw-wake', class: 'best-effort', payload: { enabled: process.env.OMC_OPENCLAW === '1', reason: metrics.reason, sessionId }, budgetMs: 2_000 }, { directory, sessionId, transcriptPath: input.transcript_path ?? '', metrics, input, deadlineAt: new Date(Date.now() + 2_000).toISOString(), action: { name: 'openclaw-wake', class: 'best-effort', payload: {}, budgetMs: 2_000 } });
   if (strict && outcome.status !== 'completed' && outcome.status !== 'skipped') throw new Error(`openclaw-wake-${outcome.status}`);
@@ -1152,7 +1165,7 @@ export async function processSessionEnd(input: SessionEndInput): Promise<HookOut
     const metrics = recordSessionMetrics(directory, input);
     const payload = buildDurableSessionEndPayload(directory, input, metrics);
     const chain = planChainEnqueue(directory, input.session_id, input.reason);
-    const manifest = prepareCoreManifest(directory, input.session_id, chain ? { ...payload, chain } : payload);
+    const manifest = prepareSessionEndManifest(directory, input.session_id, chain ? { ...payload, chain } : payload);
     if (!manifest) return { continue: true };
     exportSessionSummary(directory, metrics);
     // The manifest already carries the enqueued chain, so the worker must be

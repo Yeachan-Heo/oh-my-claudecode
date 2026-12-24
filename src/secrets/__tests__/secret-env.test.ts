@@ -38,7 +38,7 @@ afterEach(() => {
 });
 
 describe('the store is out of reach of the MCP file, patch and folder tools', () => {
-  const FILE_TOOL_NAMES = ['text_read', 'text_edit', 'archive_read', 'sqlite_read', 'binary_open', 'telegram_send_file', 'mcp__t__text_read', 'mcp__plugin_oh-my-claudecode_t__text_edit'];
+  const FILE_TOOL_NAMES = ['text_read', 'text_edit', 'archive_read', 'sqlite_read', 'binary_open', 'telegram_send_file', 'conflict_list', 'conflict_resolve', 'mcp__t__text_read', 'mcp__plugin_oh-my-claudecode_t__text_edit'];
   let project: string;
   let storeFile: string;
 
@@ -79,11 +79,14 @@ describe('the store is out of reach of the MCP file, patch and folder tools', ()
     expect(denial('artifact_publish', { dir, provider: 's3' })).not.toBeNull();
     expect(denial('repo_map', { path: home })).not.toBeNull();
     expect(denial('mcp__t__repo_map', { path: dir })).not.toBeNull();
+    expect(denial('mcp__t__store_add', { label: 'x', path: home })).not.toBeNull();
+    expect(denial('store_add', { label: 'x', path: storeFile })).not.toBeNull();
   });
 
   it('allows a folder that neither holds the store file nor lies in the store folder', () => {
     expect(denial('artifact_publish', { dir: project, provider: 's3' })).toBeNull();
     expect(denial('repo_map', { path: project })).toBeNull();
+    expect(denial('store_add', { label: 'x', path: 'notes.txt' })).toBeNull();
   });
 });
 

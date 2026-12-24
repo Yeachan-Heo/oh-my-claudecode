@@ -197,6 +197,7 @@ describe('run.cjs Windows/protocol stdio contract (#3920)', () => {
       .sort();
     expect(commands).toEqual([
       'instructions-loaded-journal.mjs',
+      'observation-capture.mjs',
       'post-tool-rules-injector.mjs',
       'post-tool-use-failure.mjs',
       'project-memory-posttool.mjs',
