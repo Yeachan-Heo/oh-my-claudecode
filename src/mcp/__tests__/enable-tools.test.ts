@@ -101,6 +101,7 @@ const BUDGET_BYTES: Record<string, number> = {
   offload: 900,
   review: 3000,
   secrets: 1100,
+  tts: 1400,
 };
 
 let savedHome: string | undefined;
