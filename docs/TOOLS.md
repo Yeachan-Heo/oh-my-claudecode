@@ -922,6 +922,48 @@ agent_result(id="<agent_id>", structured=true)
 
 ---
 
+## Output Index
+
+Search and read the outputs kept from compressed tool results. Registered when `OMC_OUTPUT_INDEX=1` is set when the MCP server starts, and with the `sandbox-run` group (its replies name these tools); the index is the `output` index (`<state root>/state/fts/output.db`), kept for 7 days. A compressed tool result (`OMC_COMPRESS_OUTPUT`) names the `sha` to read with `output_fetch`: in the marker that ends a cut, or, for a JSON cut that carries its own marker, in the line after it. A JSON result cut by its whitespace only has no marker and names no sha.
+
+### Tools
+
+#### `output_search`
+
+Best hits for `query` (at most 8), each with its `sha` and kind. The text of a hit runs from the line that holds the most query words, a few characters before its first one, to the end of the hit (a reply cuts it at the bytes it has for each hit). The first chunk of a `doc:` source also shows its first line, the path or URL it was stored under, above that text, cut to 160 bytes. `source` keeps one kind (`tool:`, `run:`, `doc:`); `sort` is `rank` (default) or `recent`. `workingDirectory` picks the project whose index is read: a linked worktree has its own index, as the hook writes it, so it must be named to read its outputs.
+
+```
+output_search(query="ECONNREFUSED 5432", source="tool:")
+```
+
+#### `output_fetch`
+
+A slice of the output of `sha` (`offset`, `limit` in characters), or the lines that match `pattern` with `context_lines` around them. `sha` also takes the `output:<sha>` ref that `recall_search` names. A `pattern` with a nested quantifier (such as `(a+)+`) is refused, because it can backtrack without a bound; the check is a heuristic. The reply names `next_offset` (where the rest starts, `null` at the end) and `total_lines`. A reply is at most 3 000 bytes.
+
+```
+output_fetch(sha="78cfb852edf4", pattern="FAIL", context_lines=1)
+output_fetch(sha="78cfb852edf4", offset=100, limit=50)
+```
+
+---
+
+## Recall
+
+One query over the context stores. Registered only when `OMC_RECALL_SEARCH=1` is set when the MCP server starts. The stores are the notepad, project memory, wiki, shared memory, the output index and session history; `scopes` picks some of them (default: all six). Each scope is read in parallel and asked for up to four times `limit` (at most 40) before the word filter; an async scope that runs past 3 s is named in `scope_errors`, while a synchronous read (notepad, project memory, shared memory) is not cut off. A keyword hit (notepad, project memory, wiki, shared memory) needs at least half of the query words, counted over the whole text: a query word counts when it is a word of the text, or the start of a longer word of the text (a query word of two characters or fewer must be a whole word; a CJK word counts as a substring). The output index keeps the hits its own search matched (any word, stems included), so it is not limited to half; its score is the share of the query words counted the same way, and an output hit below 0.5 is listed after the session history hits. Session history keeps only the entries that hold every query word (score 1.00), and a `recall_search` call, or the reply of one, stored in the transcript is not a hit. Hits are labelled with their scope, duplicates by normalized text are dropped, and project scopes come before session history. A scope that fails is named in `scope_errors` and the others still answer. With `OMC_MEMORY_INDEX=1` the notepad, project-memory and wiki scopes are answered by the memory index.
+
+### Tools
+
+#### `recall_search`
+
+Hits for `query` (at most `limit`, 1 to 10, default 5). A reply is at most 3 000 bytes.
+
+```
+recall_search(query="blue green deploy")
+recall_search(query="blue green deploy", scopes=["wiki"])
+```
+
+---
+
 ## CodeGraph
 
 Questions about the project's code graph, answered by the local [CodeGraph](https://github.com/colbymchenry/codegraph) CLI. Registered only when `OMC_ENABLE_TOOLS` names the `codegraph` group. The tool is read-only: it never indexes, so run `codegraph init` in the project first. It runs the `codegraph` executable from `PATH`, or the one named by `OMC_CODEGRAPH_BIN`, which must be the absolute path of an existing executable file. Each run has a 60-second limit. On Windows the CLI must be a native `codegraph.exe`: an npm `.cmd` shim cannot be started without a shell. A `.cmd` or `.bat` named by `OMC_CODEGRAPH_BIN` is refused, and a `codegraph` on `PATH` that is only a shim is reported as not installed.
@@ -979,6 +1021,39 @@ Hits carry the path, the line range, the score and a snippet of at most 800 char
 
 ```
 semantic_search(query="user login token", limit=5, path="src/auth")
+```
+
+---
+
+## Sandbox
+
+Run code outside the context window. Registered only when `OMC_ENABLE_TOOLS` names the `sandbox-run` group (see [Enabling Tool Groups](#enabling-tool-groups)). The tools run in a child process of the project directory with a 30 s limit; `OMC_DISABLE_TOOLS=sandbox-run` hides them. A large output is kept in the output index as a `run:` source (the same index as `output_search` and `output_fetch`, kept for 7 days); `output_search` and `output_fetch` are registered with this group too, to search and read it back; `OMC_OUTPUT_INDEX=1` registers them without the group. An output that repeats is kept once, dated by its last run, and `intent` and `queries` search only the outputs of their own call.
+
+### Tools
+
+#### `sandbox_run`
+
+Runs `code` as `python`, `node` or `bash`. An output of up to 3 000 bytes, with its exit status, comes back whole. A larger output comes back as its best chunks for `intent` (or its head and tail when `intent` is not given), with the `sha` of the stored output: read the rest with `output_fetch(sha=...)`. A failing program adds its exit code; a timed-out one is an error. With `OMC_ROLE_BASH_GUARD=deny`, a calling agent with a role profile is refused a `python` or `node` run (the profile cannot read the program), and its `bash` run is read under the profile as the same command would be; see [Role Bash guard](HOOKS.md#role-bash-guard-pre-tool-enforcermjs).
+
+```
+sandbox_run(language="python", code="print('x'*100000+'NEEDLE')", intent="NEEDLE")
+```
+
+#### `sandbox_batch`
+
+Runs up to 10 `commands` as bash, in order (30 s each). Each output goes to the output index. The reply gives each command's exit code, its `sha` and the head of its output; `queries` (up to 5) then list their hits among these outputs.
+
+```
+sandbox_batch(commands=["npm test", "git status"], queries=["FAIL"])
+```
+
+#### `store_add`
+
+Indexes a project file, a project directory (up to 200 text files; hidden entries and `node_modules` are skipped) or an `http(s)` URL as `doc:<label>` sources of the output index. Give exactly one of `path` and `url`. A URL is checked before each request, redirects included: its host name is resolved, every address it resolves to must be public (loopback, private, link-local, `100.64.0.0/10`, multicast and reserved addresses are refused; an IPv6 address that embeds an IPv4 address is judged by that IPv4 address), and the connection goes to the checked address, not to the name. A reply that is not text, one with a `content-encoding` other than `identity` (the request asks for `identity`), one over 2 MB, or one with an HTTP error is refused. Storing the same label and path (or URL) again replaces the old version (a URL is stored under the URL given, whatever it redirects to, and its text starts with the address it finally came from): a changed text is indexed again and the old one is no longer found by `output_search`; an unchanged text is kept once, its `created` time is renewed, and the reply says `already indexed`.
+
+```
+store_add(path="docs", label="docs")
+store_add(url="https://example.com/notes.md", label="notes")
 ```
 
 ---
@@ -1165,9 +1240,9 @@ Arguments: `effect_kind` (lowercase, for example `release`), `effect_id` (unique
 
 An `outcome_unknown` effect is settled only by a later provider answer: a retry asks with `query`, and the journal never assigns the provider's decision itself. An effect whose provider never answers stays `outcome_unknown`; repairing that record is an owner action outside the model's tool surface, never a CLI the model can invoke.
 
-## Sandbox
+## Sandbox Worktrees
 
-The sandbox tools snapshot the working tree and fork it into isolated detached worktrees under `.omc/sandboxes/`. The parent's tracked files are not changed. Set `OMC_ENABLE_TOOLS=sandbox` to register them.
+The sandbox worktree tools snapshot the working tree and fork it into isolated detached worktrees under `.omc/sandboxes/`. The parent's tracked files are not changed. Set `OMC_ENABLE_TOOLS=sandbox` to register them. The [`sandbox_run` tools](#sandbox) have their own group, `sandbox-run`. Every git command is bounded by a 60-second timeout; a stalled checkout hook fails the call as `git_failed` and leaves no checkout behind.
 
 #### `sandbox_snapshot`
 
@@ -1472,6 +1547,29 @@ Deletes the objects that an artifact's receipt lists, then the receipt. Data the
 artifact_delete(id="demo")
 ```
 
+## Conflict
+
+Git merge conflicts in a file. Registered only when `OMC_ENABLE_TOOLS` names `conflict`.
+
+### Tools
+
+#### `conflict_list`
+
+Lists the conflict blocks of a file, numbered from 1 in file order on each call. Each line gives the block number, its line range (from the `<<<<<<<` line to the `>>>>>>>` line), the number of lines in the `ours`, `base` and `theirs` sides (`base=none` for a 2-way block), and an 8-character hash of the block. Scans the first 10 MB of the file.
+
+```
+conflict_list(path="src/app.ts")
+```
+
+#### `conflict_resolve`
+
+Replaces one block, markers included, with one side (`take`: `ours`, `theirs`, `base` or `both`) or with `content`. Give the block number and the hash from `conflict_list`; when the block no longer has that hash, the call is refused and `conflict_list` has to run again. In `content`, a line that is exactly `@ours`, `@theirs`, `@base` or `@both` is replaced by that side. `base` works only on a 3-way block. The reply counts the conflicts left. Keeps CRLF line endings and the file mode. A symbolic link stays a link, and its target gets the new text. The path must be inside the project. The file must be valid UTF-8 and writable: a file that is not is refused and left as it is. The rewrite replaces the file's inode, so hard links keep the old text and the owner and extended attributes are not kept.
+
+```
+conflict_resolve(path="src/app.ts", block=1, hash="3f9a1c2e", take="ours")
+conflict_resolve(path="src/app.ts", block=2, hash="b04d7e11", content="@ours\n@theirs")
+```
+
 ---
 
 ## IP Lookup
@@ -1603,6 +1701,38 @@ A run is `claude -p --output-format stream-json --verbose --permission-mode <mod
 
 ---
 
+## Memory Layers (`mem` group)
+
+Set `OMC_ENABLE_TOOLS=mem` to register three tools that search prior transcripts of the project in three steps: `mem_search` finds rows and returns their ids, `mem_timeline` shows the rows around one id in time order, and `mem_get` reads the chosen rows whole. Transcripts are indexed on each call, and only files that changed since the last call are read again. The index lives in the project's OMC state directory and does not expire. A row id is ten hexadecimal characters.
+
+A transcript row is indexed only when its entry's `cwd` is the project directory or lies inside it. Rows from other projects, including those in the `transcripts` folder, and entries without a `cwd` are left out. The tools take no project argument. A session that runs in a directory searches the project of that directory, and the host's project otherwise. The `mem-search` skill is always installed; `OMC_ENABLE_TOOLS=mem` only registers the three tools.
+
+#### `mem_search`
+
+Step 1 of 3. Returns one line per row: id, time (UTC), kind and a title of up to 80 characters. Only `transcript` rows are searched.
+
+```
+mem_search(query="ECONNREFUSED", since="7d")
+```
+
+#### `mem_timeline`
+
+Step 2 of 3. Returns the rows around one id, in time order. `before` and `after` take 0 to 10 rows each.
+
+```
+mem_timeline(id="3f9c0a1b2d", before=1, after=1)
+```
+
+#### `mem_get`
+
+Step 3 of 3. Returns up to 10 whole rows by id, each cut at 8000 bytes.
+
+```
+mem_get(ids=["3f9c0a1b2d"])
+```
+
+The results are framed as untrusted text, because transcripts can hold content from outside. The `mem-search` skill describes the three steps.
+
 ## Info
 
 `omc_info` reports the harness state in one text: the OMC version and host, the state paths, the `OMC_*`, `ANTHROPIC_*` and `CLAUDE_*` variables that are set (a variable whose name contains `KEY`, `TOKEN`, `SECRET`, `PASSWORD`, `WEBHOOK` or `DSN` is shown as `<set>`, and a URL value has its query string masked; a URL value with an @ in it shows only its scheme), the tool groups (`on`, `off` or `disabled`), the built-in tool surface, the custom tools, the permission mode of the session, the active modes, the hook conflicts and the LSP servers.
@@ -1619,7 +1749,6 @@ Reports the harness state.
 omc_info()
 omc_info(section="tools")
 ```
-
 ---
 
 ## Secrets (opt-in group `secrets`)
@@ -1703,6 +1832,7 @@ While a group is enabled, the server sends one instructions line for it.
 | `path` | `oc_path` |
 | `geoip` | `ip_lookup` |
 | `sandbox` | `sandbox_snapshot`, `sandbox_fork`, `sandbox_destroy`, `sandbox_release`, `sandbox_list` |
+| `sandbox-run` | `sandbox_run`, `sandbox_batch`, `store_add` (and `output_search`, `output_fetch`) |
 | `effect` | `effect_commit` |
 | `remote` | `remote_task` |
 | `memory-directives` | `project_memory_remove_directive` |
@@ -1714,6 +1844,7 @@ While a group is enabled, the server sends one instructions line for it.
 | `artifact` | `artifact_publish`, `artifact_list`, `artifact_delete` |
 | `custom` | the tools of the [custom tool directories](#custom-tools) (standalone server only) |
 | `document` | `document_read` |
+| `mem` | `mem_search`, `mem_timeline`, `mem_get` |
 | `tts` | `tts` |
 | `review` | `report_findings` |
 | `secrets` | `secret_request`, `secret_list`, `secret_delete` |
@@ -1806,11 +1937,15 @@ export OMC_DISABLE_TOOLS="lsp,python-repl,project-memory"
 | `custom` | the tools of the custom tool directories (standalone server only) |
 | `document` | `document_read` (opt-in group) |
 | `semantic` | `semantic_search`; also stops the semantic index build at SessionStart and `omc index build` |
+| `output` | `output_search`, `output_fetch` |
+| `recall` | `recall_search` |
+| `sandbox` | `sandbox_snapshot`, `sandbox_fork`, `sandbox_destroy`, `sandbox_release`, `sandbox_list` |
+| `sandbox-run` | `sandbox_run`, `sandbox_batch`, `store_add` |
 | `interop` | interop tools of the in-process server (registered with `OMC_INTEROP_TOOLS_ENABLED=1`) |
 | `effect` | `effect_commit` |
-| `sandbox` | `sandbox_snapshot`, `sandbox_fork`, `sandbox_destroy`, `sandbox_release`, `sandbox_list` |
 | `acp` | `acp_run` |
 | `binary` | all `binary_*` tools |
+| `mem` | all `mem_*` tools |
 | `tts` | `tts` (opt-in group) |
 | `review` | `report_findings` |
 | `secrets` | all `secret_*` tools |

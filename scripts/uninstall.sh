@@ -149,6 +149,14 @@ done
 # Hook registrations are pruned by name in the settings filter below. An identical known entrypoint is deleted only
 # after that filter, and only when no surviving registration still runs it (see "Removing hooks").
 known_hooks='keyword-detector session-start session-end pre-tool-use post-tool-use post-tool-use-failure persistent-mode code-simplifier stop-continuation workflow-drift-guard'
+# The shipped payload a known hook is compared with. workflow-drift-guard.mjs ships from scripts/, the others from templates/hooks/.
+bundled_hook_source() {
+  if [[ "$1" == workflow-drift-guard ]]; then
+    printf '%s\n' "$SCRIPT_DIR/workflow-drift-guard.mjs"
+  else
+    printf '%s\n' "$SCRIPT_DIR/../templates/hooks/$1.mjs"
+  fi
+}
 hook_names_re='(keyword-detector|silent-auto-update|stop-continuation)[.]sh'
 if [[ -L "$CLAUDE_CONFIG_DIR/hooks" ]]; then
   # Nothing under a shared hooks directory belongs to this uninstall.
@@ -158,7 +166,7 @@ else
     installed_hook="$CLAUDE_CONFIG_DIR/hooks/$hook.mjs"
     # Prune removed entrypoints and identical copies. Modified or linked entrypoints keep their registrations.
     if [[ ! -e "$installed_hook" && ! -L "$installed_hook" ]] ||
-        is_bundled_copy "$installed_hook" "$SCRIPT_DIR/../templates/hooks/$hook.mjs"; then
+        is_bundled_copy "$installed_hook" "$(bundled_hook_source "$hook")"; then
       hook_names_re+="|$hook[.]mjs"
     fi
   done
@@ -282,7 +290,7 @@ if [[ ! -L "$CLAUDE_CONFIG_DIR/hooks" ]]; then
   # A copy that a surviving registration still runs stays, with the helpers it loads.
   for hook in $known_hooks; do
     installed_hook="$CLAUDE_CONFIG_DIR/hooks/$hook.mjs"
-    if is_bundled_copy "$installed_hook" "$SCRIPT_DIR/../templates/hooks/$hook.mjs" && ! settings_mentions "hooks/$hook.mjs"; then
+    if is_bundled_copy "$installed_hook" "$(bundled_hook_source "$hook")" && ! settings_mentions "hooks/$hook.mjs"; then
       rm -f "$installed_hook"
     fi
   done
@@ -301,9 +309,11 @@ if [[ ! -L "$CLAUDE_CONFIG_DIR/hooks" ]]; then
   if [[ "$keep_helpers" == false && ! -L "$CLAUDE_CONFIG_DIR/hooks/lib" ]]; then
     remove_if_bundled "$CLAUDE_CONFIG_DIR/hooks/find-node.sh" "$SCRIPT_DIR/find-node.sh"
     # Must match STANDALONE_HOOK_LIB_FILES in src/installer/index.ts (enforced by tests/scripts/uninstall.test.ts).
-    for name in atomic-write.mjs beads-detect.mjs bounded-git-timeout.mjs cache-occupancy.mjs completion-claim.mjs config-dir.mjs effect-accept.mjs effect-guard.mjs end-gates.mjs finalize-config.mjs finalize-receipts.mjs finalize-verdict.mjs kernel-path.mjs model-routing-override-message.mjs patch-targets.mjs plan-turn-guard.mjs precompact-publisher.mjs precompact-restore.mjs regular-file.mjs research-gate.mjs session-guard.mjs shell-options.mjs shell-parse.mjs shell-wrappers.mjs skill-curator-lock.mjs skill-entitlements.mjs state-root.mjs stdin.mjs utf8-bom.mjs whats-new-manifest.mjs whats-new-notice.mjs windows-search.mjs work-context.mjs workflow-profile-runtime.mjs workflow-stage-prompts.mjs; do
+    for name in atomic-write.mjs beads-detect.mjs bounded-git-timeout.mjs cache-occupancy.mjs completion-claim.mjs config-dir.mjs effect-accept.mjs effect-guard.mjs end-gates.mjs finalize-config.mjs finalize-receipts.mjs finalize-verdict.mjs kernel-path.mjs model-routing-override-message.mjs patch-targets.mjs precompact-publisher.mjs precompact-restore.mjs regular-file.mjs research-gate.mjs session-guard.mjs shell-options.mjs shell-parse.mjs shell-wrappers.mjs skill-curator-lock.mjs skill-entitlements.mjs state-root.mjs stdin.mjs utf8-bom.mjs whats-new-manifest.mjs whats-new-notice.mjs windows-search.mjs work-context.mjs workflow-profile-runtime.mjs workflow-stage-prompts.mjs; do
       remove_if_bundled "$CLAUDE_CONFIG_DIR/hooks/lib/$name" "$SCRIPT_DIR/lib/$name"
     done
+    # Retired: an earlier standalone install copied it (RETIRED_STANDALONE_HOOK_LIB_FILES).
+    remove_if_bundled "$CLAUDE_CONFIG_DIR/hooks/lib/plan-turn-guard.mjs" "$SCRIPT_DIR/lib/plan-turn-guard.mjs"
     remove_if_bundled "$CLAUDE_CONFIG_DIR/hooks/lib/config-dir.sh" "$SCRIPT_DIR/lib/config-dir.sh"
     if is_state_lock_bridge "$CLAUDE_CONFIG_DIR/hooks/lib/state-lock.mjs"; then
       rm -f "$CLAUDE_CONFIG_DIR/hooks/lib/state-lock.mjs"

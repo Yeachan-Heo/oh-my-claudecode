@@ -93,6 +93,7 @@ import {
   type PublishTaskRecoveryCheckpointInput,
 } from './task-recovery-checkpoint.js';
 import { canonicalizeTeamConfigWorkers } from './worker-canonicalization.js';
+import { recordTrackRecordOutcome, trackRecordKey } from './track-record.js';
 
 // Re-export types for consumers
 export type {
@@ -389,6 +390,7 @@ function configFromManifest(manifest: TeamManifestV2): TeamConfig {
     workspace_mode: manifest.workspace_mode,
     worktree_mode: manifest.worktree_mode,
     ...(manifest.pr_flow_base_branch !== undefined ? { pr_flow_base_branch: manifest.pr_flow_base_branch } : {}),
+    ...(manifest.track_record_enabled !== undefined ? { track_record_enabled: manifest.track_record_enabled } : {}),
     ...(manifest.stack_base === true ? { stack_base: true } : {}),
     leader_pane_id: manifest.leader_pane_id,
     hud_pane_id: manifest.hud_pane_id,
@@ -476,7 +478,9 @@ export async function teamReadWorkerHeartbeat(
   cwd: string,
 ): Promise<WorkerHeartbeat | null> {
   const p = absPath(cwd, TeamPaths.heartbeat(teamName, workerName));
-  return readJsonSafe<WorkerHeartbeat>(p);
+  const heartbeat = await readJsonSafe<WorkerHeartbeat>(p);
+  // A file without last_turn_at holds no heartbeat yet (a read role's placeholder is {}): it reads as a missing file.
+  return heartbeat && typeof heartbeat.last_turn_at === 'string' ? heartbeat : null;
 }
 
 export async function teamUpdateWorkerHeartbeat(
@@ -850,6 +854,24 @@ export async function teamClaimTask(
 }
 
 /**
+ * Track record write for a finished task. The switch is decided at team start and stored in the config:
+ * worker processes never get OMC_TEAM_TRACK_RECORD. Shared by the status transition and the CLI verdict publish.
+ */
+export async function recordTeamTrackRecordOutcome(
+  teamName: string,
+  cwd: string,
+  owner: string,
+  outcome: 'completed' | 'failed',
+  durationMs: number,
+): Promise<void> {
+  const config = await teamReadConfig(teamName, cwd);
+  if (!config || config.track_record_enabled !== true) return;
+  const worker = config.workers.find((candidate) => candidate.name === owner);
+  if (!worker?.worker_cli) return;
+  await recordTrackRecordOutcome(cwd, trackRecordKey(worker.worker_cli, worker.role), { kind: outcome, durationMs });
+}
+
+/**
  * Whether a worker worktree status entry is leader overlay that completion ignores: the root AGENTS.md while it is still the installed
  * overlay, and untracked `.claude/` content. A tracked change in `.claude/` is the worker's own work.
  */
@@ -959,6 +981,7 @@ export async function teamTransitionTaskStatus(
     writeAtomic,
     appendTeamEvent: teamAppendEvent,
     markTaskCompleted: teamMarkTaskCompleted,
+    recordOutcome: ({ owner, outcome, durationMs }) => recordTeamTrackRecordOutcome(teamName, cwd, owner, outcome, durationMs),
   });
 }
 
