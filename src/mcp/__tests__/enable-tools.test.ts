@@ -179,9 +179,7 @@ describe('OMC_ENABLE_TOOLS budget', () => {
   // Groups whose tools are not in this tree yet. Their budget rows are checked only for being empty, so a tool that lands in one
   // of them fails here until the group leaves this list. Every other group must list at least one tool, so a row that stops
   // registering its tools, or a tool that loses its category, fails the budget test rather than passing on zero bytes.
-  const GROUPS_WITHOUT_TOOLS = [
-    'conflict',
-  ];
+  const GROUPS_WITHOUT_TOOLS: string[] = [];
   const toolsOfGroup = (group: string) =>
     buildAllTools({ OMC_ENABLE_TOOLS: ALL_GROUPS, OMC_ACP: '1' }).filter((tool) => tool.category === group);
 
