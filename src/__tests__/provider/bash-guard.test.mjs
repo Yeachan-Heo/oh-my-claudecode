@@ -152,6 +152,15 @@ describe.skipIf(process.platform === 'win32')('provider bash guard', () => {
     expect(a && a.hookSpecificOutput.permissionDecision === 'deny' && /fail-closed/.test(a.hookSpecificOutput.permissionDecisionReason)).toBe(true);
   });
 
+  it('(19b) Monitor takes the Bash command rules: each command gets the same answer from both tools, a refused command is refused, a watch of a log passes, a call without a command passes', () => {
+    const monitor = (command) => guard.guardResponse({ tool_name: 'Monitor', tool_input: { command } }, ENV);
+    const commands = ['claude -p x', 'pkill provider-proxy', 'echo > /home/user/work/.git/info/exclude', 'tail -f build.log', 'which claude', 'cat claude.txt'];
+    expect(commands.map((c) => denied(monitor(c))), 'Monitor answers as Bash does').toEqual(commands.map((c) => denied(respond(c))));
+    expect(denied(monitor('claude -p x')), 'claude through Monitor').toBe(true);
+    expect(monitor('tail -f build.log'), 'a watch of a log passes').toBe(null);
+    expect(monitor(''), 'a Monitor call without a command passes').toBe(null);
+  });
+
   it('(20) Edit and Write on each of the 4 protected paths give a denial with NEED: (8 of 8); MultiEdit and NotebookEdit too; a write in the task worktree passes (2 of 2)', () => {
     const home = join(tmp.dir, 'home-supervision');
     mkdirSync(join(home, '.claude'), { recursive: true });
