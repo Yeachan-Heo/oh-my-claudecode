@@ -57,7 +57,7 @@ const GROUP_INSTRUCTIONS: Record<string, string> = {
   [TOOL_CATEGORIES.HINDSIGHT]: 'hindsight: hindsight_recall/_retain/_reflect.',
   [TOOL_CATEGORIES.RESEARCH]: 'research: research_start, research_exec, research_complete, research_ledger.',
   [TOOL_CATEGORIES.SSH]: 'ssh: ssh_exec on registered hosts.',
-  [TOOL_CATEGORIES.REMOTE]: 'remote: remote_task on another host.',
+  [TOOL_CATEGORIES.REMOTE]: 'remote: remote_task.',
   [TOOL_CATEGORIES.IMAGE]: 'image: generate_image, make_gif.',
   [TOOL_CATEGORIES.PATH]: 'path: oc_path edits JSON/YAML/MD.',
   [TOOL_CATEGORIES.GEOIP]: 'geoip: ip_lookup, local DB.',
@@ -66,7 +66,7 @@ const GROUP_INSTRUCTIONS: Record<string, string> = {
   [TOOL_CATEGORIES.ARTIFACT]: 'artifact: artifact_publish/_list/_delete.',
   [TOOL_CATEGORIES.MEM]: 'mem: mem_search, _timeline, _get.',
   [TOOL_CATEGORIES.SANDBOX]: 'sandbox: fork worktrees.',
-  [TOOL_CATEGORIES.SANDBOX_RUN]: 'sandbox-run: sandbox_run/_batch (pass intent), store_add, output_*.',
+  [TOOL_CATEGORIES.SANDBOX_RUN]: 'sandbox-run: sandbox_run/_batch, store_add, output_*.',
   [TOOL_CATEGORIES.EFFECT]: 'effect: effect_commit.',
   [TOOL_CATEGORIES.CUSTOM]: 'custom: user tools.',
   [TOOL_CATEGORIES.DOCUMENT]: 'document: document_read: docx/xlsx/pptx.',
@@ -75,7 +75,7 @@ const GROUP_INSTRUCTIONS: Record<string, string> = {
   [TOOL_CATEGORIES.MEMORY_DIRECTIVES]: 'memory-directives: project_memory_remove_directive.',
   [TOOL_CATEGORIES.PATCH]: 'patch: apply_patch, _undo.',
   [TOOL_CATEGORIES.ENCODING]: 'encoding: text_read/text_edit.',
-  [TOOL_CATEGORIES.TTS]: 'tts: tts writes speech.',
+  [TOOL_CATEGORIES.TTS]: 'tts: tts.',
   [TOOL_CATEGORIES.INFO]: 'info: omc_info, harness state.',
 };
 
