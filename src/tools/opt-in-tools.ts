@@ -43,9 +43,11 @@ import { researchCompleteTool, researchExecTool, researchStartTool } from './res
 import { imageTools } from './image/tool.js';
 import { ttsTools } from './tts/tool.js';
 import { mediaToolsFor } from './media/tool.js';
+import { omcInfoTool } from './info-tools.js';
 
 /** The environment the registry reads: passed in, so tests do not change process.env. */
 export type OptInEnv = Record<string, string | undefined>;
+
 
 /**
  * Tools of the enabled opt-in groups, each tagged with its category. With the default environment the list is empty.
@@ -135,6 +137,9 @@ export function buildOptInTools(env: OptInEnv = process.env): ToolDef[] {
       : []),
     ...(isToolGroupEnabled(TOOL_CATEGORIES.REMOTE, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS)
       ? tagCategory(remoteTools as unknown as ToolDef[], TOOL_CATEGORIES.REMOTE)
+      : []),
+    ...(isToolGroupEnabled(TOOL_CATEGORIES.INFO, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS)
+      ? tagCategory([omcInfoTool], TOOL_CATEGORIES.INFO)
       : []),
     ...(isToolGroupEnabled(TOOL_CATEGORIES.REVIEW, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS)
       ? tagCategory([reportFindingsTool as unknown as ToolDef], TOOL_CATEGORIES.REVIEW)
