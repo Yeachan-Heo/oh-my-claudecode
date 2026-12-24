@@ -19,7 +19,6 @@ import { buildValidationPlan, type ValidationLane } from './validation-policy.js
 import { recordReview, repoState } from '../../scripts/lib/finalize-receipts.mjs';
 // @ts-expect-error the finalize core is a standalone hook-safe JavaScript module
 import { missingCommandReceipts } from '../../scripts/lib/finalize-verdict.mjs';
-// @ts-expect-error the finalize core is a standalone hook-safe JavaScript module
 import { readProjectFinalizeSection } from '../../scripts/lib/finalize-config.mjs';
 
 export const ULTRAGOAL_DIR = '.omc/ultragoal';

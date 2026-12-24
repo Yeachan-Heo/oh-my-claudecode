@@ -175,6 +175,20 @@ describe('content rules, PreToolUse (pre-tool-enforcer.mjs)', () => {
     expect(denyReason(bash('git push origin main'))).toBeUndefined();
   });
 
+  it('matches the bash programs of a sandbox call as Bash calls, and not its python programs', () => {
+    writeRule('.omc/rules/no-force-push-bash.md', "condition: 'git\\s+push\\s+.*--force'\naction: deny\ntools: [Bash]", 'Never force push to a shared branch.');
+    const reason = '[RULE .omc/rules/no-force-push-bash.md] Never force push to a shared branch.';
+    const sandbox = (tool_name: string, tool_input: Record<string, unknown>) =>
+      run(PRE_SCRIPT, { hook_event_name: 'PreToolUse', tool_name, tool_input, tool_use_id: `t-${Math.random().toString(36).slice(2, 8)}` });
+
+    expect(denyReason(sandbox('mcp__t__sandbox_run', { language: 'bash', code: 'git push --force origin main' }))).toBe(reason);
+    expect(denyReason(sandbox('mcp__t__sandbox_batch', { commands: ['echo ok', 'git push --force origin main'] }))).toBe(reason);
+    expect(denyReason(sandbox('mcp__t__sandbox_run', { language: 'bash', code: 'git push origin main' }))).toBeUndefined();
+    expect(denyReason(sandbox('mcp__t__sandbox_run', { language: 'python', code: "print('git push --force origin main')" }))).toBeUndefined();
+    expect(denyReason(sandbox('mcp__inny__sandbox_run', { language: 'bash', code: 'git push --force origin main' }))).toBeUndefined();
+    expect(denyReason(sandbox('mcp__inny__sandbox_batch', { commands: ['git push --force origin main'] }))).toBeUndefined();
+  });
+
   it('does not read a condition from .claude/rules and logs host-loaded-dir', () => {
     writeRule('.claude/rules/no-force-push.md', FORCE_PUSH_RULE, 'Never force push.');
     expect(denyReason(bash('git push --force origin main'))).toBeUndefined();

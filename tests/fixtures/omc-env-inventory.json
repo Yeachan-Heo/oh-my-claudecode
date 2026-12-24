@@ -118,6 +118,10 @@
       "class": "public"
     },
     {
+      "name": "OMC_AUTO_MEMORY",
+      "class": "public"
+    },
+    {
       "name": "OMC_BG_JOBS_GATE",
       "class": "public"
     },
@@ -127,6 +131,10 @@
     },
     {
       "name": "OMC_CHANNEL",
+      "class": "public"
+    },
+    {
+      "name": "OMC_CI_EVIDENCE",
       "class": "public"
     },
     {
@@ -342,6 +350,14 @@
       "class": "public"
     },
     {
+      "name": "OMC_GBRAIN_BIN",
+      "class": "public"
+    },
+    {
+      "name": "OMC_GBRAIN_SLUG_PREFIX",
+      "class": "public"
+    },
+    {
       "name": "OMC_GEMINI_DEFAULT_MODEL",
       "class": "public"
     },
@@ -403,6 +419,14 @@
     },
     {
       "name": "OMC_GRAPH_WHEN",
+      "class": "public"
+    },
+    {
+      "name": "OMC_GREP_CONTEXT",
+      "class": "public"
+    },
+    {
+      "name": "OMC_GREP_GRAPH",
       "class": "public"
     },
     {
@@ -650,6 +674,18 @@
       "class": "internal"
     },
     {
+      "name": "OMC_MEMORY_BACKUP",
+      "class": "public"
+    },
+    {
+      "name": "OMC_MEMORY_BACKUP_INTERVAL_HOURS",
+      "class": "public"
+    },
+    {
+      "name": "OMC_MEMORY_BACKUP_RETAIN",
+      "class": "public"
+    },
+    {
       "name": "OMC_MEMORY_INDEX",
       "class": "public"
     },
@@ -658,7 +694,35 @@
       "class": "public"
     },
     {
+      "name": "OMC_MEMORY_MODE",
+      "class": "public"
+    },
+    {
+      "name": "OMC_MEMORY_PUBLISH",
+      "class": "public"
+    },
+    {
+      "name": "OMC_MEMORY_PUBLISH_EXCLUDE",
+      "class": "public"
+    },
+    {
+      "name": "OMC_MEMORY_PUBLISH_GBRAIN",
+      "class": "public"
+    },
+    {
+      "name": "OMC_MEMORY_PUBLISH_NOTION",
+      "class": "public"
+    },
+    {
+      "name": "OMC_MEMORY_PUBLISH_OBSIDIAN_VAULT",
+      "class": "public"
+    },
+    {
       "name": "OMC_MEMORY_SCOPE",
+      "class": "public"
+    },
+    {
+      "name": "OMC_MEMORY_WATCH_ROOTS",
       "class": "public"
     },
     {
@@ -687,6 +751,10 @@
     },
     {
       "name": "OMC_MISSION_BOARD_SERVE",
+      "class": "public"
+    },
+    {
+      "name": "OMC_MOBILE",
       "class": "public"
     },
     {
@@ -746,6 +814,26 @@
       "class": "internal"
     },
     {
+      "name": "OMC_NOTION_AUTO_CREATE_PROPERTIES",
+      "class": "public"
+    },
+    {
+      "name": "OMC_NOTION_DATABASE_ID",
+      "class": "public"
+    },
+    {
+      "name": "OMC_NOTION_TOKEN",
+      "class": "public"
+    },
+    {
+      "name": "OMC_OBSERVATIONS",
+      "class": "public"
+    },
+    {
+      "name": "OMC_OBSERVER_MAX_CALLS",
+      "class": "public"
+    },
+    {
       "name": "OMC_OPENCLAW",
       "class": "public"
     },
@@ -755,6 +843,10 @@
     },
     {
       "name": "OMC_OPENCLAW_DEBUG",
+      "class": "public"
+    },
+    {
+      "name": "OMC_OUTPUT_INDEX",
       "class": "public"
     },
     {
@@ -835,6 +927,10 @@
     },
     {
       "name": "OMC_PRESERVE_MAX_BYTES",
+      "class": "public"
+    },
+    {
+      "name": "OMC_PRIVATE_TAGS",
       "class": "public"
     },
     {
@@ -1062,6 +1158,10 @@
       "class": "internal"
     },
     {
+      "name": "OMC_SESSION_RESOURCES",
+      "class": "public"
+    },
+    {
       "name": "OMC_SESSION_START_CONTEXT_BUDGET",
       "class": "public"
     },
@@ -1111,6 +1211,10 @@
     },
     {
       "name": "OMC_SPARKSHELL",
+      "class": "public"
+    },
+    {
+      "name": "OMC_SSH_BIN",
       "class": "public"
     },
     {
@@ -1228,6 +1332,10 @@
     {
       "name": "OMC_TEAM_READY_TIMEOUT_MS",
       "class": "internal"
+    },
+    {
+      "name": "OMC_TEAM_REPORT",
+      "class": "public"
     },
     {
       "name": "OMC_TEAM_RESUME_BRANCH",
@@ -1536,6 +1644,10 @@
     {
       "name": "OMC_VOICE_TELEGRAM_REPLY",
       "class": "public"
+    },
+    {
+      "name": "OMC_VOICE_TTS_CMD",
+      "class": "internal"
     },
     {
       "name": "OMC_VOICE_TTS_WAV_CMD",

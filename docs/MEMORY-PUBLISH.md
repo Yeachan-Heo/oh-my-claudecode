@@ -1,0 +1,130 @@
+# Publishing OMC memory
+
+OMC can publish its project memory to three outside notebooks: an Obsidian vault, a gbrain brain and a Notion database. Nothing leaves the
+disk unless publishing is switched on, and each notebook has its own switch. The one exception is `omc memory publish obsidian`, which
+writes only when you run it.
+
+**Plaintext warning.** Obsidian notes are plain Markdown, and the gbrain and Notion copies are plain text too. Anything synced by the
+vault's sync service or by the Notion workspace is visible to whoever can read it. Review the destination before you switch a sink on.
+
+## Switches
+
+A switch is on only at exactly `1`, except the Obsidian switch, which is on for any non-empty vault path.
+
+| Variable | Effect |
+|---|---|
+| `OMC_MEMORY_PUBLISH=1` | Turns queueing on. Stored wiki pages and new project notes are queued for every sink that is switched on. Without it nothing is queued, and `omc memory publish drain` sends nothing either. |
+| `OMC_MEMORY_PUBLISH_EXCLUDE` | Comma-separated project paths or names that are never queued and never drained. |
+| `OMC_MEMORY_PUBLISH_OBSIDIAN_VAULT` | Absolute path of a vault. Setting it switches the Obsidian sink on. |
+| `OMC_MEMORY_PUBLISH_GBRAIN=1` | Switches the gbrain sink on. `OMC_GBRAIN_BIN` (default `gbrain`) and `OMC_GBRAIN_SLUG_PREFIX` (default `omc`) configure it. |
+| `OMC_MEMORY_PUBLISH_NOTION=1` | Switches the Notion sink on. `OMC_NOTION_TOKEN` (an `ntn_` or `secret_` integration token), `OMC_NOTION_DATABASE_ID` (a database id or URL) and `OMC_NOTION_AUTO_CREATE_PROPERTIES` (default `true`) configure it. |
+
+The token is never written to a log.
+
+## How entries move
+
+A stored wiki page or a new project note becomes one file in `<omc state>/memory-publish/queue/`. Saving the memory does not depend on
+publishing: a missing `customNotes` array or a failed queue write does not stop the save.
+
+A detached drain process publishes the queue to each sink. It gets the environment that `childEnv` builds from the process that started
+it, and it writes its stderr to `<omc state>/memory-publish/drain.log`. Its role is the lock file `<omc state>/memory-publish/drain.pid`,
+which names the pid and the start identity of the drain process. A lock whose pid is dead, or whose pid now belongs to another process,
+does not block a new drain. A drain repeats its passes for as long as new queue files appear.
+
+A sink that fails temporarily is retried up to 5 times, with a wait of 1, 2, 4 ... seconds (at most 60 s; a `Retry-After` hint is honoured
+up to 5 minutes). After the fifth retry the sink stops for this run. The entry stays in the queue and nothing is deleted. The queue keeps
+1000 entries per project; past that the oldest is dropped and the drop is logged.
+
+A sink stops when its configuration is wrong. For Notion that is a 400 on the database query or the property schema, an Export Key
+property that is missing and cannot be added, or a token the API refuses (401, 403, 404). For gbrain it is any failure except a refusal
+of the page content, and a command that cannot start. The entries stay queued until the configuration is fixed. A refusal of the content
+itself (`too_large`, `validation`, `slug`, `content`, `frontmatter`) skips that one entry, and the sink goes on.
+
+For Notion, a block batch that fails archives its page and the entry is retried. While the blocks of a long page are sent, its queue file
+names the page; a retry archives that page only when the page is the one the entry was writing. Any other row with the same key is left
+as it is, whatever its block count. Before the create call of a page longer than 100 blocks, the queue file names it `pending`. If the answer
+to that call is lost after Notion made the page (a timeout, a 502 or a 504), the next attempt archives the page it finds under the key and
+creates the page again, so no page cut to its first batch is taken as done.
+
+Run the drain yourself with `omc memory publish drain`. It honours `OMC_MEMORY_PUBLISH` and `OMC_MEMORY_PUBLISH_EXCLUDE`: with publishing
+off it prints `published 0, skipped 0` and sends nothing.
+
+## Obsidian
+
+```bash
+omc memory publish obsidian --vault /abs/path/to/vault --source laptop [--pages auth.md,billing.md]
+```
+
+Notes go to `<vault>/OMC/<source>/<project>-<8 hex>/<page>.md`. `<project>-<8 hex>` is the project name with 8 hex digits of its full path,
+so two projects with one name stay apart. Without `--pages` every page of the project is published, in batches of 100 per run. `--pages`
+takes at most 100 names.
+
+The vault must contain a `.obsidian` directory, and `OMC/` must not be a link. A note that already exists is always skipped, so edits made
+in Obsidian are kept. The body sits in a fenced block, so embeds and links in it stay inert.
+
+## gbrain
+
+Each page is written with `gbrain put <slug>`. There are two kinds of slug:
+
+- the project page `<prefix>/projects/<name>-<8 hex>`;
+- the observation page `<prefix>/obs/<source>/<project>-<8 hex>/<key>`, which links to the project page.
+
+A page that is already in the brain is left as it is: `revision_required` and `idempotency_conflict` count as written. `--force` is never
+passed.
+
+## Importing pages from gbrain
+
+```bash
+omc memory import --from gbrain                       # preview only
+omc memory import --from gbrain --apply               # up to 50 pages
+omc memory import --from gbrain --apply --limit 200   # up to 200 pages
+omc memory import --from gbrain --apply --all         # every new page
+```
+
+`--apply` together with `--dry-run` is refused.
+
+Pages under the publish prefix are never read. The import records each page in `<omc state>/memory-import/gbrain.json`, so a repeat run
+takes the next pages, and a page that gbrain changed is taken again.
+
+Each imported page is a wiki page tagged `imported` and `gbrain`, and its `sources` carry the tag `import:gbrain:<digest>` of the gbrain page:
+
+- A page that an earlier import wrote is replaced with the new gbrain content. The `## Update` blocks added to it after the import are kept.
+- A page of another origin under the same title (written by hand or by another import) is never touched. The gbrain page is written beside
+  it, under the title `<title> (<gbrain slug>)`.
+- If that name is also held by a page of another origin, the gbrain page is skipped and recorded as skipped. It is not retried until gbrain
+  changes it.
+- A gbrain page that is renamed in gbrain is written under its new title. The copy under the old title stays in the wiki.
+
+Five `gbrain get` failures in a row stop the import with exit code 1. The pages taken before that stay taken.
+
+Imported pages are queued like any other wiki page, for Obsidian and Notion. They are not queued for the gbrain sink: the import took them
+from gbrain, and a copy sent back would return to the import as a new page.
+
+## Notion
+
+Each page becomes one row of the database, keyed by the `Export Key` property `<source>:<project>:<key>`, where `<project>` is the project
+segment described above. A row that already exists is left alone. Rows written under the earlier key format, which had no project segment,
+are not recognised and are written again.
+
+The database must be shared with the integration. `OMC_NOTION_DATABASE_ID` takes an id or a database URL. A URL with a title before the id
+works: the id is read from the end of the last path segment.
+
+With `OMC_NOTION_AUTO_CREATE_PROPERTIES` on (the default), missing properties are added on the first run. The properties are `Export Key`,
+`Type`, `Project`, `Concepts`, `Sources` and `Created`. With it set to `false`, a database without `Export Key` stops the sink. Requests are
+spaced at least 334 ms apart, and a body longer than 100 blocks is sent in batches.
+
+## Checking the setup
+
+```bash
+node scripts/probe-memory-publish.mjs
+```
+
+The probe reads the switches the way the worker does and makes read-only calls: the Notion database, one gbrain listing row, and the
+Obsidian marker directory. It prints one `ok` or `fail` line per check and exits 1 when any check fails. It fails `publish` when
+`OMC_MEMORY_PUBLISH` is not `1`. It fails Notion when `Export Key` is missing and `OMC_NOTION_AUTO_CREATE_PROPERTIES=false`. The database id
+is read as the worker reads it: from the end of the last path segment, so a URL with a title works.
+
+## Disconnect
+
+Unset the switches and restart nothing: nothing is queued while `OMC_MEMORY_PUBLISH` is off. Notes, pages and rows already published stay
+where they are; remove them in the notebook itself.

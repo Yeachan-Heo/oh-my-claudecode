@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, utimesSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { dirname, join } from 'path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -7,6 +7,7 @@ vi.unmock('child_process');
 vi.unmock('node:child_process');
 
 import { execFileSync } from 'child_process';
+import { closeEvents, eventsDbPath, insertObservation, memRowId, openEvents } from '../../scripts/lib/observation-store.mjs';
 import * as L from '../../scripts/lib/jev-task-list.mjs';
 import { clearWorktreeCache, getOmcRoot } from '../lib/worktree-paths.js';
 
@@ -54,6 +55,7 @@ function runPreToolEnforcerWithEnv(
       // threshold cannot mask the gate these tests assert on.
       OMC_READ_BUDGET: '',
       OMC_READ_BUDGET_MAX_LINES: '',
+      CLAUDE_CODE_MANAGED_SETTINGS_PATH: '',
       OMC_ROUTING_FORCE_INHERIT: '',
       OMC_SUBAGENT_MODEL: '',
       CLAUDE_MODEL: '',
@@ -3356,6 +3358,137 @@ describe('pre-tool-enforcer read budget enforcement (issue #4054)', () => {
     expect(hook.permissionDecision).toBeUndefined();
   });
 
+  it('redirects a full read of a large source file to its skeleton behind OMC_READ_SKELETON', () => {
+    writeReadBudgetConfig({ maxLines: 50, mode: 'deny' });
+    const filePath = join(tempDir, 'big.ts');
+    const lines: string[] = [];
+    for (let f = 1; f <= 40; f++) {
+      lines.push(`export function fn${f}(a: number): number {`);
+      for (let i = 0; i < 72; i++) lines.push(`  const v${i} = a + ${i};`);
+      lines.push('  return a;', '}', '');
+    }
+    const source = `${lines.join('\n')}\n`;
+    writeFileSync(filePath, source);
+
+    const first = hookOutputOf(readFullFile(filePath, 'session-rb-skel', { OMC_READ_SKELETON: '1' }));
+    expect(first.permissionDecision).toBeUndefined();
+    const skeletonPath = String((first.updatedInput as Record<string, unknown>).file_path);
+    expect(skeletonPath).toMatch(/[\\/]skeleton[\\/][0-9a-f]{12}\.ts$/);
+    const skeleton = readFileSync(skeletonPath, 'utf-8');
+    expect(Buffer.byteLength(skeleton, 'utf8')).toBeLessThanOrEqual(Buffer.byteLength(source, 'utf8') / 4);
+    for (let f = 1; f <= 40; f++) {
+      expect(skeleton).toContain(`export function fn${f}(a: number): number {`);
+    }
+
+    const second = hookOutputOf(readFullFile(filePath, 'session-rb-skel', { OMC_READ_SKELETON: '1' }));
+    expect(second.permissionDecision).toBeUndefined();
+    expect(second.updatedInput).toBeDefined();
+  });
+
+  describe('OMC_READ_SKELETON with a file that must not be shown in skeleton form', () => {
+    const skeletonSource = (): string => {
+      const lines: string[] = [];
+      for (let f = 1; f <= 10; f++) {
+        lines.push(`export function fn${f}(a: number): number {`);
+        for (let i = 0; i < 72; i++) lines.push(`  const v${i} = a + ${i};`);
+        lines.push('  return a;', '}', '');
+      }
+      return `${lines.join('\n')}\n`;
+    };
+
+    it('gives no skeleton for a file that a Read deny rule covers, and gates it instead', () => {
+      writeReadBudgetConfig({ maxLines: 50, mode: 'deny' });
+      mkdirSync(join(tempDir, '.claude'), { recursive: true });
+      writeFileSync(join(tempDir, '.claude', 'settings.json'), JSON.stringify({ permissions: { deny: ['Read(big.ts)'] } }));
+      const filePath = join(tempDir, 'big.ts');
+      writeFileSync(filePath, skeletonSource());
+
+      const out = hookOutputOf(readFullFile(filePath, 'session-rb-skel-deny', { OMC_READ_SKELETON: '1' }));
+      expect(out.updatedInput).toBeUndefined();
+      expect(out.permissionDecision).toBe('deny');
+    });
+
+    it('gives no skeleton for a file outside the working directory', () => {
+      writeReadBudgetConfig({ maxLines: 50, mode: 'deny' });
+      const outside = mkdtempSync(join(tmpdir(), 'pre-tool-enforcer-outside-'));
+      try {
+        const filePath = join(outside, 'big.ts');
+        writeFileSync(filePath, skeletonSource());
+
+        const out = hookOutputOf(readFullFile(filePath, 'session-rb-skel-outside', { OMC_READ_SKELETON: '1' }));
+        expect(out.updatedInput).toBeUndefined();
+        expect(out.permissionDecision).toBe('deny');
+      } finally {
+        rmSync(outside, { recursive: true, force: true });
+      }
+    });
+
+    it('gives no skeleton for a file a root settings rule covers when the session works in a subdirectory', () => {
+      const sub = join(tempDir, 'src');
+      mkdirSync(sub, { recursive: true });
+      writeJson(join(sub, '.omc', 'config.json'), { context: { readBudget: { maxLines: 50, mode: 'deny' } } });
+      mkdirSync(join(tempDir, '.claude'), { recursive: true });
+      writeFileSync(join(tempDir, '.claude', 'settings.json'), JSON.stringify({ permissions: { deny: ['Read(src/big.ts)'] } }));
+      const filePath = join(sub, 'big.ts');
+      writeFileSync(filePath, skeletonSource());
+
+      const out = hookOutputOf(
+        runPreToolEnforcerWithEnv(
+          { tool_name: 'Read', toolInput: { file_path: filePath }, cwd: sub, session_id: 'session-rb-skel-sub' },
+          { OMC_READ_SKELETON: '1' },
+        ),
+      );
+      expect(out.updatedInput).toBeUndefined();
+      expect(out.permissionDecision).toBe('deny');
+    });
+
+    it('gives no skeleton while an organization policy source exists, and gates it instead', () => {
+      writeReadBudgetConfig({ maxLines: 50, mode: 'deny' });
+      const configDir = join(tempDir, '.test-home', '.claude');
+      mkdirSync(configDir, { recursive: true });
+      writeFileSync(join(configDir, 'remote-settings.json'), '{}');
+      const filePath = join(tempDir, 'big.ts');
+      writeFileSync(filePath, skeletonSource());
+
+      const out = hookOutputOf(readFullFile(filePath, 'session-rb-skel-org', { OMC_READ_SKELETON: '1' }));
+      expect(out.updatedInput).toBeUndefined();
+      expect(out.permissionDecision).toBe('deny');
+    });
+
+    it('gives no skeleton in auto mode, and gates it instead', () => {
+      writeReadBudgetConfig({ maxLines: 50, mode: 'deny' });
+      const filePath = join(tempDir, 'big.ts');
+      writeFileSync(filePath, skeletonSource());
+
+      const out = hookOutputOf(
+        runPreToolEnforcerWithEnv(
+          { tool_name: 'Read', toolInput: { file_path: filePath }, cwd: tempDir, session_id: 'session-rb-skel-auto', permission_mode: 'auto' },
+          { OMC_READ_SKELETON: '1' },
+        ),
+      );
+      expect(out.updatedInput).toBeUndefined();
+      expect(out.permissionDecision).toBe('deny');
+    });
+
+    it('gives no skeleton in auto mode while an organization policy source exists', () => {
+      writeReadBudgetConfig({ maxLines: 50, mode: 'deny' });
+      const configDir = join(tempDir, '.test-home', '.claude');
+      mkdirSync(configDir, { recursive: true });
+      writeFileSync(join(configDir, 'remote-settings.json'), '{}');
+      const filePath = join(tempDir, 'big.ts');
+      writeFileSync(filePath, skeletonSource());
+
+      const out = hookOutputOf(
+        runPreToolEnforcerWithEnv(
+          { tool_name: 'Read', toolInput: { file_path: filePath }, cwd: tempDir, session_id: 'session-rb-skel-auto-org', permission_mode: 'auto' },
+          { OMC_READ_SKELETON: '1' },
+        ),
+      );
+      expect(out.updatedInput).toBeUndefined();
+      expect(out.permissionDecision).toBe('deny');
+    });
+  });
+
   it('gates a bare cat but allows piped, redirected, and ranged shell reads', () => {
     writeReadBudgetConfig({ maxLines: 50, mode: 'deny' });
     const filePath = writeFileWithLines('big.ts', 400);
@@ -3487,6 +3620,189 @@ describe('pre-tool-enforcer task list status prefix', () => {
     const output = runPreToolEnforcerWithEnv(bashInput(sid), { ...switchOn(), OMC_QUIET: '1' });
 
     expect(advisoryOf(output)).toBe('');
+  });
+});
+
+describe('pre-tool-enforcer observation timeline in the read gate (OMC_READ_GATE_HISTORY)', () => {
+  let tempDir: string;
+  const HISTORY_ON = { OMC_OBSERVATIONS: '1', OMC_READ_GATE_HISTORY: '1' };
+  const HISTORY_OFF = { OMC_OBSERVATIONS: '', OMC_READ_GATE_HISTORY: '' };
+
+  beforeEach(() => {
+    tempDir = makeGitTemp('pre-tool-enforcer-read-history-');
+  });
+
+  afterEach(() => {
+    rmSync(tempDir, { recursive: true, force: true });
+  });
+
+  function writeLines(name: string, lines: number, width = 0): string {
+    const filePath = join(tempDir, name);
+    mkdirSync(dirname(filePath), { recursive: true });
+    const pad = width > 0 ? 'x'.repeat(width) : '';
+    writeFileSync(filePath, `${Array.from({ length: lines }, (_, i) => `line ${i + 1}${pad}`).join('\n')}\n`);
+    return filePath;
+  }
+
+  function writeReadBudgetConfig(readBudget: Record<string, unknown>): void {
+    writeJson(join(tempDir, '.omc', 'config.json'), { context: { readBudget } });
+  }
+
+  // The hook resolves the state root of a git project to <project>/.omc, the root the tests seed.
+  function seed(rows: Array<{ title: string; file: string; ts: number }>): number[] {
+    const db = openEvents(join(tempDir, '.omc'))!;
+    try {
+      return rows.map((row) =>
+        insertObservation(db, 'seed-session', row.ts, {
+          type: 'decision',
+          title: row.title,
+          narrative: 'narrative',
+          files: row.file,
+          concepts: 'concept',
+        }),
+      );
+    } finally {
+      closeEvents(db);
+    }
+  }
+
+  function memIdsOf(ids: number[]): string[] {
+    const reference = eventsDbPath(join(tempDir, '.omc'));
+    return ids.map((id) => memRowId('observation', reference, id));
+  }
+
+  function readWith(filePath: string, session: string, env: Record<string, string> = HISTORY_ON) {
+    return runPreToolEnforcerWithEnv(
+      { tool_name: 'Read', toolInput: { file_path: filePath }, cwd: tempDir, session_id: session },
+      env,
+    );
+  }
+
+  function hookOutputOf(output: Record<string, unknown>): Record<string, unknown> {
+    return (output.hookSpecificOutput as Record<string, unknown>) || {};
+  }
+
+  it('puts the observations of an oversized file into the warning and the denial', () => {
+    writeReadBudgetConfig({ maxLines: 50 });
+    const filePath = writeLines('src/big.ts', 400);
+    const real = realpathSync(filePath);
+    const now = Date.now();
+    const ids = seed([
+      { title: 'Split the parser', file: real, ts: now + 1000 },
+      { title: 'Fixed the lexer crash', file: real, ts: now + 2000 },
+      { title: 'Renamed the token type', file: real, ts: now + 3000 },
+    ]);
+    const memIds = memIdsOf(ids);
+
+    const first = hookOutputOf(readWith(filePath, 'session-hist-warn'));
+    expect(first.permissionDecision).toBeUndefined();
+    const warning = String(first.additionalContext);
+    expect(warning).toContain('[OMC READ BUDGET]');
+    expect(warning).toContain('Split the parser');
+    expect(warning).toContain('Fixed the lexer crash');
+    expect(warning).toContain('Renamed the token type');
+    expect(warning.indexOf('Renamed the token type')).toBeLessThan(warning.indexOf('Split the parser'));
+    expect(warning).toContain('mem_get ids=[');
+    for (const id of memIds) expect(warning).toContain(id);
+
+    const second = hookOutputOf(readWith(filePath, 'session-hist-warn'));
+    expect(second.permissionDecision).toBe('deny');
+    const denial = String(second.permissionDecisionReason);
+    expect(denial).toContain('Renamed the token type');
+    expect(denial).toContain('Split the parser');
+    for (const id of memIds) expect(denial).toContain(id);
+  });
+
+  it('leaves the timeline out once the file changed after its newest observation', () => {
+    writeReadBudgetConfig({ maxLines: 50, mode: 'deny' });
+    const filePath = writeLines('src/big.ts', 400);
+    seed([{ title: 'Split the parser', file: realpathSync(filePath), ts: Date.now() }]);
+    const later = new Date(Date.now() + 120_000);
+    utimesSync(filePath, later, later);
+
+    const hook = hookOutputOf(readWith(filePath, 'session-hist-stale'));
+    expect(hook.permissionDecision).toBe('deny');
+    expect(String(hook.permissionDecisionReason)).not.toContain('Split the parser');
+    expect(String(hook.permissionDecisionReason)).not.toContain('mem_get');
+  });
+
+  it('stays silent for targeted reads and without the switch', () => {
+    writeReadBudgetConfig({ maxLines: 50, mode: 'deny' });
+    const filePath = writeLines('src/big.ts', 400);
+    seed([{ title: 'Split the parser', file: realpathSync(filePath), ts: Date.now() + 1000 }]);
+
+    const targeted = hookOutputOf(
+      runPreToolEnforcerWithEnv(
+        { tool_name: 'Read', toolInput: { file_path: filePath, offset: 1, limit: 20 }, cwd: tempDir, session_id: 'session-hist-targeted' },
+        HISTORY_ON,
+      ),
+    );
+    expect(targeted.permissionDecision).toBeUndefined();
+    expect(String(targeted.additionalContext ?? '')).not.toContain('Split the parser');
+
+    const off = hookOutputOf(readWith(filePath, 'session-hist-off', HISTORY_OFF));
+    expect(off.permissionDecision).toBe('deny');
+    expect(String(off.permissionDecisionReason)).not.toContain('Split the parser');
+  });
+
+  it('reads as before when the observation store is missing', () => {
+    writeReadBudgetConfig({ maxLines: 50, mode: 'deny' });
+    const filePath = writeLines('src/big.ts', 400);
+
+    const hook = hookOutputOf(readWith(filePath, 'session-hist-nostore'));
+    expect(hook.permissionDecision).toBe('deny');
+    expect(String(hook.permissionDecisionReason)).not.toContain('Observations of this file');
+  });
+
+  it('adds the timeline of a smaller file once per session and never to subagent reads', () => {
+    const filePath = writeLines('src/medium.ts', 200, 99);
+    seed([{ title: 'Cached the index', file: realpathSync(filePath), ts: Date.now() + 1000 }]);
+
+    const first = hookOutputOf(readWith(filePath, 'session-hist-ctx'));
+    expect(first.permissionDecision).toBeUndefined();
+    expect(String(first.additionalContext)).toContain('Cached the index');
+
+    const second = hookOutputOf(readWith(filePath, 'session-hist-ctx'));
+    expect(String(second.additionalContext ?? '')).not.toContain('Cached the index');
+
+    const other = hookOutputOf(readWith(filePath, 'session-hist-ctx-2'));
+    expect(String(other.additionalContext)).toContain('Cached the index');
+
+    const subagent = hookOutputOf(
+      runPreToolEnforcerWithEnv(
+        { tool_name: 'Read', toolInput: { file_path: filePath }, cwd: tempDir, session_id: 'session-hist-sub', agent_id: 'agent-1' },
+        HISTORY_ON,
+      ),
+    );
+    expect(String(subagent.additionalContext ?? '')).not.toContain('Cached the index');
+  });
+
+  it('adds nothing for a file under 8 KB', () => {
+    const filePath = writeLines('src/tiny.ts', 20);
+    seed([{ title: 'Tiny fix', file: realpathSync(filePath), ts: Date.now() + 1000 }]);
+
+    const hook = hookOutputOf(readWith(filePath, 'session-hist-tiny'));
+    expect(String(hook.additionalContext ?? '')).not.toContain('Tiny fix');
+  });
+
+  it('puts the timeline next to the skeleton of a large source file', () => {
+    writeReadBudgetConfig({ maxLines: 50, mode: 'deny' });
+    const filePath = join(tempDir, 'src', 'skeleton.ts');
+    mkdirSync(dirname(filePath), { recursive: true });
+    const lines: string[] = [];
+    for (let f = 1; f <= 40; f++) {
+      lines.push(`export function fn${f}(a: number): number {`);
+      for (let i = 0; i < 72; i++) lines.push(`  const v${i} = a + ${i};`);
+      lines.push('  return a;', '}', '');
+    }
+    writeFileSync(filePath, `${lines.join('\n')}\n`);
+    seed([{ title: 'Split the parser', file: realpathSync(filePath), ts: Date.now() + 1000 }]);
+
+    const hook = hookOutputOf(readWith(filePath, 'session-hist-skel', { ...HISTORY_ON, OMC_READ_SKELETON: '1' }));
+    expect(hook.permissionDecision).toBeUndefined();
+    expect(hook.updatedInput).toBeDefined();
+    expect(String(hook.additionalContext)).toContain('[OMC READ SKELETON]');
+    expect(String(hook.additionalContext)).toContain('Split the parser');
   });
 });
 

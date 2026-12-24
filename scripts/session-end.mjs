@@ -1,10 +1,29 @@
 #!/usr/bin/env node
 import { readSessionEndFrame } from './lib/stdin.mjs';
+import { offRecordMarkedSync } from './lib/off-record-gate.mjs';
+import { startObserverInBackground } from './lib/observer-launch.mjs';
+import { closeEvents, markSessionEnded, observationsOn, openEvents } from './lib/observation-store.mjs';
+import { resolveOmcStateRoot } from './lib/state-root.mjs';
 import { isMainThread } from 'node:worker_threads';
 import { fileURLToPath } from 'node:url';
 import { resolve } from 'node:path';
 
 const fallback = { continue: true, suppressOutput: true };
+
+// With the observation switch on, the events database of the project records that this session has ended: the observer then
+// processes its partial batch. Best effort: a failure leaves the session to the idle rule of the observer.
+async function recordSessionEnd(cwd, sessionId) {
+  if (!observationsOn(process.env) || !sessionId) return;
+  let db = null;
+  try {
+    db = openEvents(await resolveOmcStateRoot(cwd), { create: false });
+    if (db) markSessionEnded(db, sessionId);
+  } catch {
+    // The observer treats a session that is not recorded as ended as live until it is idle.
+  } finally {
+    closeEvents(db);
+  }
+}
 
 export async function runSessionEndHook() {
   const frame = await readSessionEndFrame();
@@ -27,6 +46,9 @@ export async function runSessionEndHook() {
       releaseLease(frame.value.session_id);
     } catch { /* keep-awake never breaks the hook */ }
   }
+  // The observer of the project turns the queued tool calls of this session into observations, in the background.
+  await recordSessionEnd(frame.value.cwd, frame.value.session_id);
+  startObserverInBackground({ directory: frame.value.cwd });
   // The wiki capture intent is sealed first. The core bootstrap below starts the one worker, after both intents are durable.
   // An exception in one part does not skip the other. The run.cjs budget ending the process does skip the rest.
   try {
@@ -39,7 +61,8 @@ export async function runSessionEndHook() {
     ]);
     const cwd = resolveToWorktreeRoot(frame.value.cwd);
     const sessionId = frame.value.session_id;
-    const intent = buildWikiSessionEndCaptureIntent({ cwd, session_id: sessionId });
+    // An off-record session (OMC_OFF_RECORD=1) gets no wiki capture intent.
+    const intent = offRecordMarkedSync(sessionId) ? null : buildWikiSessionEndCaptureIntent({ cwd, session_id: sessionId });
     sealWikiManifest(cwd, sessionId, intent ?? undefined);
   } catch (error) {
     console.error('[session-end] Wiki capture intent not sealed:', error?.message ?? error);
