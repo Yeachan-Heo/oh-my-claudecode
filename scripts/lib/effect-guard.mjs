@@ -4,11 +4,13 @@
 // that would remove or forge the journal records it relies on.
 
 import { existsSync, realpathSync, statSync } from 'node:fs';
+import { homedir } from 'node:os';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
+import { decodedWordValue, tokenizeBash, walkBashParts } from './shell-parse.mjs';
 import { EFFECT_ACCEPT_RULES_FILE, findProtectedRule, isEffectRulesWrite, isGuardedToolName, loadEffectAcceptRules } from './effect-accept.mjs';
 
 const WRITE_TOOLS = new Set(['Write', 'Edit', 'MultiEdit', 'NotebookEdit']);
-const SHELL_TOOLS = new Set(['Bash', 'PowerShell']);
+const SHELL_TOOLS = new Set(['Bash', 'PowerShell', 'Monitor']);
 /** A tool name that can rewrite a path, including ast_grep_replace and an MCP write tool. */
 const MUTATING_TOOL = /(write|edit|replace|patch|delete|remove|move|rename|apply|append|create)/i;
 /**
@@ -89,6 +91,264 @@ function shellTokens(command) {
 /** A prefix that names the operand of a command: `of=` (dd), `--option=` (GNU), `-Name:` (PowerShell). */
 const OPERAND_PREFIX = /^(?:of=|--[\w-]+=|-[A-Za-z][\w-]*:)/;
 
+const CD_VERBS = new Set(['cd', 'chdir', 'pushd', 'set-location', 'sl']);
+/** The commands that remove, move or rename a path. The verb is the command word, so a flag such as `--rm` is not one. */
+const REMOVAL_VERBS = new Set(['rm', 'rmdir', 'unlink', 'mv', 'move', 'ren', 'rename', 'del', 'erase', 'rd', 'remove-item', 'move-item', 'ri', 'rmtree', 'rmsync', 'rmdirsync', 'unlinksync', 'renamesync']);
+/** The commands that move a path: the source leaves its place and the destination is written. */
+const MOVE_VERBS = new Set(['mv', 'move', 'ren', 'rename', 'move-item', 'rename-item']);
+/** The commands that write a file. A redirection with `>` writes too. */
+const WRITE_VERBS = new Set(['tee', 'cp', 'touch', 'truncate', 'sed', 'perl', 'python', 'python3', 'node', 'set-content', 'add-content', 'out-file', 'new-item', 'copy-item', 'install', 'ln', 'dd', 'rsync', 'copy', 'tar', 'unzip', 'zip']);
+/** Reserved words and prefixes that may stand before the command word without being it. */
+const PREFIX_WORDS = new Set(['then', 'do', 'else', 'elif', 'if', 'while', 'until', '!', '{', 'time', 'command', 'builtin']);
+/** The prefixes whose option words (`command -v`, `time -p`) stand before the command word. */
+const OPTION_PREFIXES = new Set(['command', 'builtin', 'time']);
+/** The commands that run another command: the options and numbers after them (`nice -n 5`, `timeout 60`) stand before it. */
+const WRAPPER_PREFIXES = new Set(['sudo', 'env', 'nohup', 'nice', 'timeout']);
+/** The options of each wrapper that take their value in the next word (`sudo -u root`, `env -C dir`, `timeout -s KILL 5`). */
+const WRAPPER_VALUE_OPTIONS = new Map([
+  ['sudo', new Set(['-u', '-g', '-C', '-D', '-h', '-p', '-r', '-R', '-t', '-U', '-T'])],
+  ['env', new Set(['-u', '-C'])],
+  ['timeout', new Set(['-s', '-k'])],
+]);
+/** The long options of each wrapper that take their value in the next word (`sudo --user root`); `--user=root` takes it attached. */
+const WRAPPER_LONG_VALUE_OPTIONS = new Map([
+  ['sudo', new Set(['--user', '--group', '--chdir', '--chroot', '--host', '--prompt', '--role', '--type', '--other-user', '--command-timeout', '--close-from'])],
+  ['env', new Set(['--unset', '--chdir'])],
+  ['timeout', new Set(['--signal', '--kill-after'])],
+]);
+const ASSIGNMENT = /^[A-Za-z_][A-Za-z0-9_]*\+?=/;
+const SHELL_WRAPPERS = new Set(['bash', 'sh', 'zsh', 'dash', 'ksh', 'eval']);
+/** Text that names an `.omc` directory or the effect journal directory. */
+const STATE_TEXT = /\.omc|state[\\/]effects/i;
+const HEREDOC_OPERATORS = new Set(['<<', '<<-']);
+/** Bounds the shell texts read from substitutions and `sh -c` scripts of one call. */
+const MAX_SHELL_TEXTS = 64;
+/** The variables the guard reads: $HOME, $PWD and their braced forms. Any other `$` is an expansion it cannot read. */
+const READABLE_VARIABLE = /\$\{(HOME|PWD)\}|\$(HOME|PWD)(?!\w)/g;
+
+/**
+ * The value of a word with $HOME, $PWD and a leading ~ replaced, where `dir` is the directory the word is read in; undefined when the
+ * word holds another expansion (a variable, a command substitution, `~user`) whose value the guard cannot read.
+ */
+function readWord(word, dir) {
+  const home = homedir();
+  const expanded = word
+    .replace(READABLE_VARIABLE, (_, braced, bare) => ((braced ?? bare) === 'HOME' ? home : dir))
+    .replace(/^~(?=[/\\]|$)/, () => home);
+  return /[$`]|^~/.test(expanded) ? undefined : expanded;
+}
+
+/**
+ * The value of a word of a shell text: quotes removed, expansions as written; the written text when the word does not decode.
+ * A PowerShell word keeps its backslashes (PowerShell has no escape character) and reads each one as a path separator `/`.
+ */
+function wordOf(word, src, powershell) {
+  if (powershell) return src.slice(word.start, word.end).replace(/^(["'])([\s\S]*)\1$/, '$2').replace(/\\/g, '/');
+  return decodedWordValue(word, src) ?? src.slice(word.start, word.end);
+}
+
+/** The name of a command word without its directory: `/bin/rm` is `rm`. */
+function commandName(word) {
+  return word.replace(/^.*[\\/]/, '').toLowerCase();
+}
+
+/**
+ * The words a wrapper option takes: the option itself, and the next word when a value letter ends a short cluster (`-nu root`, `-vs KILL`)
+ * or the long option takes its value in the next word (`--user root`). A digit or a plain word is one word.
+ */
+function wrapperOptionWidth(word, wrapper) {
+  if (!word.startsWith('-')) return 1;
+  if (word.startsWith('--')) return WRAPPER_LONG_VALUE_OPTIONS.get(wrapper)?.has(word) ? 2 : 1;
+  const values = WRAPPER_VALUE_OPTIONS.get(wrapper);
+  for (let i = 1; i < word.length; i++) {
+    if (values?.has(`-${word[i]}`)) return i === word.length - 1 ? 2 : 1;
+  }
+  return 1;
+}
+
+/**
+ * A simple command: its words without the reserved words, assignments and option words before the command word, and its redirections.
+ * A wrapper (`sudo`, `env`, `nohup`, `nice`, `timeout 60`) and the options and numbers after it are set aside: the command it runs is the verb.
+ */
+function commandAt(words, targets) {
+  let k = 0;
+  let wrapper;
+  const skipped = [];
+  while (k < words.length) {
+    const word = words[k];
+    if (wrapper !== undefined && (word.startsWith('-') || /^\d/.test(word))) {
+      const width = wrapperOptionWidth(word, wrapper);
+      skipped.push(...words.slice(k, k + width));
+      k += width;
+      continue;
+    }
+    if (WRAPPER_PREFIXES.has(commandName(word))) {
+      wrapper = commandName(word);
+      k += 1;
+      continue;
+    }
+    const option = k > 0 && OPTION_PREFIXES.has(words[k - 1]) && word.startsWith('-');
+    if (!PREFIX_WORDS.has(word) && !ASSIGNMENT.test(word) && !option) break;
+    k += 1;
+  }
+  const rest = words.slice(k);
+  return {
+    verb: commandName(rest[0] ?? ''),
+    args: rest.slice(1),
+    values: [...rest, ...skipped, ...targets.map((target) => target.value)],
+    targets,
+    plain: k === 0,
+  };
+}
+
+/** The simple commands of one shell text, in source order. A here-document body is not in the tokens, so it is not a command. */
+function simpleCommands(src, tokens, powershell) {
+  const commands = [];
+  let words = [];
+  let targets = [];
+  const flush = () => {
+    if (words.length > 0 || targets.length > 0) commands.push(commandAt(words.map((word) => wordOf(word, src, powershell)), targets));
+    words = [];
+    targets = [];
+  };
+  for (let i = 0; i < tokens.length; i++) {
+    const token = tokens[i];
+    if (token.type === 'word') {
+      words.push(token);
+    } else if (token.type === 'redir') {
+      if (HEREDOC_OPERATORS.has(token.value)) continue;
+      const target = tokens[i + 1];
+      if (target?.type === 'word') {
+        const value = wordOf(target, src, powershell);
+        // PowerShell's $null is its null sink, as /dev/null is in bash.
+        targets.push({ op: token.value, value: powershell && value.toLowerCase() === '$null' ? '/dev/null' : value });
+        i += 1;
+      }
+    } else if (token.type === 'op') {
+      flush();
+    }
+  }
+  flush();
+  return commands;
+}
+
+/**
+ * The simple commands a shell text runs, in source order: those of the text, then those of each command substitution, process
+ * substitution, backquote and `sh -c` or `eval` script in it. A here-document body is data, not a command.
+ */
+function commandsOf(command, powershell) {
+  const commands = [];
+  const texts = [command];
+  for (let i = 0; i < texts.length && i < MAX_SHELL_TEXTS; i += 1) {
+    const src = texts[i];
+    const { tokens } = tokenizeBash(src);
+    // A substitution nested in another one is read with its parent, so only the outermost ones are read here.
+    walkBashParts(tokens, (part, ancestors) => {
+      if (ancestors.some((ancestor) => ancestor.kind === 'cmdsub' || ancestor.kind === 'procsub' || ancestor.kind === 'backtick')) return;
+      if (part.kind === 'cmdsub' || part.kind === 'procsub') texts.push(src.slice(part.start + 2, part.closed ? part.end - 1 : part.end));
+      else if (part.kind === 'backtick') texts.push(part.text);
+    });
+    for (const c of simpleCommands(src, tokens, powershell)) {
+      commands.push(c);
+      if (!SHELL_WRAPPERS.has(c.verb)) continue;
+      const at = c.args.indexOf('-c');
+      const script = c.verb === 'eval' ? c.args.join(' ') : at >= 0 ? c.args[at + 1] : undefined;
+      if (script !== undefined) texts.push(script);
+    }
+  }
+  return commands;
+}
+
+/** Whether a command writes a file: a write verb, or a redirection to a file. */
+function isWrite(c) {
+  return WRITE_VERBS.has(c.verb) || c.targets.some(isFileRedirection);
+}
+
+/** A redirection that writes a file (`>`, `>>`, `>|`, `&>`). A redirection to a descriptor (`>&1`, `2>&1`, `>&-`) or to /dev/null writes none. */
+function isFileRedirection(target) {
+  if (!target.op.includes('>')) return false;
+  if (target.op === '>&' && /^(\d+|-)$/.test(target.value)) return false;
+  return target.value !== '/dev/null';
+}
+
+/** Whether a command removes, moves or renames a path: a removal verb, or `xargs` or `find` given one as an argument (`find . -exec rm`). */
+function isRemoval(c) {
+  return REMOVAL_VERBS.has(c.verb) || ((c.verb === 'xargs' || c.verb === 'find') && c.args.some((arg) => REMOVAL_VERBS.has(commandName(arg))));
+}
+
+/** The subcommand of a git command: its first word that is not an option or the value of `-C` or `-c`. */
+function gitSubcommand(c) {
+  for (let i = 0; i < c.args.length; i++) {
+    if (c.args[i] === '-C' || c.args[i] === '-c') i += 1;
+    else if (!c.args[i].startsWith('-')) return c.args[i];
+  }
+  return undefined;
+}
+
+/**
+ * The directories a shell text runs in, in order: the base directory, then the directory of each cd, pushd, Set-Location and git -C
+ * target, resolved against the directory that is current at that point. `unknown` is set when a removal, a move or a write to an `.omc`
+ * or journal path names a value the guard cannot read. A cd or git -C target it cannot read sets `unknown` only when the same text also
+ * removes, moves, cleans or writes under `.omc` or the journal: only then can the directory change reach effect state.
+ * @returns {{ dirs: string[], unknown: boolean }}
+ */
+function shellScope(command, commands, baseDir) {
+  const start = resolve(baseDir);
+  const dirs = [start];
+  let cwd = start;
+  let cdUnreadable = false;
+  let textRemoves = false;
+  let textWrites = false;
+  let unknown = false;
+  for (const c of commands) {
+    if (CD_VERBS.has(c.verb)) {
+      const arg = c.args.find((word) => word === '-' || !word.startsWith('-')) ?? '~';
+      const next = arg === '-' ? undefined : readWord(arg, cwd);
+      if (next === undefined) {
+        cdUnreadable = true;
+      } else {
+        cwd = resolve(cwd, next);
+        dirs.push(cwd);
+      }
+    } else if (c.verb === 'git') {
+      const at = c.args.indexOf('-C');
+      if (at >= 0 && at + 1 < c.args.length) {
+        const next = readWord(c.args[at + 1], cwd);
+        if (next === undefined) cdUnreadable = true;
+        else dirs.push(resolve(cwd, next));
+      }
+    }
+    const removes = isRemoval(c);
+    const writes = isWrite(c);
+    textRemoves = textRemoves || removes || (c.verb === 'git' && gitSubcommand(c) === 'clean');
+    textWrites = textWrites || writes;
+    if (removes && c.values.some((value) => readWord(value, cwd) === undefined)) unknown = true;
+    if (writes && c.values.some((value) => readWord(value, cwd) === undefined && STATE_TEXT.test(value))) unknown = true;
+  }
+  const touchesState = textRemoves || (textWrites && STATE_TEXT.test(command));
+  return { dirs, unknown: unknown || (cdUnreadable && touchesState) };
+}
+
+/**
+ * The absolute paths a shell text names: the words of its commands and the path-like tokens of the whole text (a quoted script, a
+ * here-document body or a `bash -lc` string is read as text), each resolved against every directory the text runs in, with $HOME,
+ * $PWD and ~ read. An operand prefix (`of=`, `--option=`, `-Name:`) is removed. A PowerShell path reads each `\` as `/`. A value the
+ * guard cannot read is resolved as written, so a literal journal path with a variable file name still names the journal.
+ */
+function shellCandidates(command, commands, dirs, powershell) {
+  const values = [...commands.flatMap((c) => c.values), ...shellTokens(command)];
+  const paths = [];
+  for (const value of values) {
+    const text = powershell ? value.replace(/\\/g, '/') : value;
+    const token = text.replace(OPERAND_PREFIX, '').replace(/\/\*+$/, '').replace(/\/+$/, '');
+    if (token === '') continue;
+    for (const dir of dirs) {
+      paths.push(resolve(dir, readWord(token, dir) ?? token));
+    }
+  }
+  return paths;
+}
+
 /** `git clean` with force and directories or ignored files, aimed at the whole working tree rather than a named path. */
 function isDirectoryWideCleanup(command) {
   const tokens = shellTokens(command);
@@ -109,16 +369,97 @@ function isDirectoryWideCleanup(command) {
   return force && (directories || ignored) && !namedPath;
 }
 
-/** Whether a destructive command names the journal directory, one of its ancestors, or a record/permission below it. */
-function mentionsJournal(command, effectsDir, baseDir) {
+/** The redirections that write no file: a descriptor, /dev/null and, in PowerShell, $null (any case). The arrows of the journal text test. */
+const DESCRIPTOR_REDIRECTION = /\d*>&\s*(?:\d+|-)(?=["']*(?:[\s;&|()<>`]|$))/g;
+const DEVNULL_REDIRECTION = /(?:&|\d)?>>?\s*\/dev\/null(?![\w./\\-])/g;
+const POWERSHELL_NULL_REDIRECTION = /(?:&|\d)?>>?\s*\$null(?![\w./\\-])/gi;
+const ARROW = /[-=]>/g;
+/** A plain `git commit`: no option before `commit`, and no `-c` that could name a program. */
+function isPlainGitCommit(c) {
+  return c.verb === 'git' && c.args[0] === 'commit' && !c.args.some((arg) => arg.startsWith('-c'));
+}
+
+/**
+ * Whether the arrows of a Bash text are text, not a redirection. They are only when every simple command is a plain `grep` or a plain
+ * `git commit`, with no wrapper, reserved word or assignment before it, and the text has no `$`, no backquote, no `<(` or `>(` (substitutions
+ * and expansions the shell reads later), no here-document and no tokenizer error. Then a `->` or `=>` the parser does not read as a redirection
+ * is inside a quoted word. A PowerShell text never has text arrows: its quotes do not follow the bash tokenizer that reads the command.
+ */
+function arrowsAreText(command, commands) {
+  if (commands.length === 0 || /[$`]|[<>]\(/.test(command)) return false;
+  const { tokens, errors } = tokenizeBash(command);
+  if (errors.length > 0) return false;
+  if (tokens.some((token) => token.type === 'redir' && HEREDOC_OPERATORS.has(token.value))) return false;
+  return commands.every((c) => c.plain && (c.verb === 'grep' || isPlainGitCommit(c)));
+}
+
+/** The commands that only read files. A descriptor or /dev/null redirection beside them writes nothing (`cd` only changes the directory). */
+const READ_VERBS = new Set(['cat', 'grep', 'ls', 'jq', 'get-content', 'cd', 'pushd', 'set-location']);
+
+/**
+ * Whether every simple command of a shell text only reads, or is a plain `git commit`, with no wrapper before it. Only then are its descriptor
+ * and null redirections taken out of the journal text. Any other command may write the file it names (`curl -s -o J URL 2>&1`,
+ * `echo {} >/dev/null J`), so its redirections stay in the text and count as a write.
+ */
+function readsOnly(commands) {
+  return commands.length > 0 && commands.every((c) => c.plain && (READ_VERBS.has(c.verb) || isPlainGitCommit(c)));
+}
+
+/**
+ * The text the journal test reads: on a call that only reads, the redirections that write no file are taken out, and so are the arrows when
+ * they are text. Every other `>` stays, so a redirection inside a script, a here-document or a substitution still counts.
+ */
+function journalText(command, powershell, commands) {
+  let text = command;
+  if (readsOnly(commands)) {
+    text = text.replace(DESCRIPTOR_REDIRECTION, ' ').replace(DEVNULL_REDIRECTION, ' ');
+    if (powershell) text = text.replace(POWERSHELL_NULL_REDIRECTION, ' ');
+  }
+  return !powershell && arrowsAreText(command, commands) ? text.replace(ARROW, ' ') : text;
+}
+
+/** The `.omc` directory, its state directory and the journal directory of an effects directory: the paths a write must not name. */
+function journalRoots(effectsDir) {
   const effects = resolve(effectsDir);
   const stateDir = dirname(effects);
-  const roots = new Set([resolve(dirname(stateDir)), stateDir, effects]);
-  for (const token of shellTokens(command)) {
-    const target = resolve(baseDir, token.replace(OPERAND_PREFIX, ''));
-    if (roots.has(target) || isWithin(effects, target)) return true;
-  }
-  return false;
+  return new Set([resolve(dirname(stateDir)), stateDir, effects]);
+}
+
+/**
+ * Whether a destructive command names a record or permission below the journal directory, among the absolute `paths` it names. While
+ * effect state exists (`enabled`), it also names a journal root (see journalRoots): removing those removes the journal. A journal of a
+ * root that is not the hook's own (`always` false) is refused only while it has state. Without state, a write that names the hook's own
+ * roots is refused by journalWriteReason.
+ */
+function mentionsJournal(paths, effectsDir, enabled, always) {
+  const effects = resolve(effectsDir);
+  const roots = journalRoots(effectsDir);
+  return paths.some((target) => (enabled && roots.has(target)) || (isWithin(effects, target) && (always || enabled)));
+}
+
+/**
+ * Whether a simple command may run in a call that names a journal root while no effect state exists. It may read or remove, and it may
+ * move a path out of a root; its redirections and the destination of a move must not name a root or lie below the journal. Any command
+ * that writes a file (a write verb, or find or xargs given one, or given a move) is refused. A path is read from each directory the call
+ * runs in; a path that cannot be read is refused when its text names the state (`STATE_TEXT`).
+ */
+function leavesJournalRootsAlone(c, dirs, effectsDir) {
+  const roots = journalRoots(effectsDir);
+  const effects = resolve(effectsDir);
+  const movesOrWrites = (word) => WRITE_VERBS.has(commandName(word)) || MOVE_VERBS.has(commandName(word));
+  if (WRITE_VERBS.has(c.verb) || ((c.verb === 'find' || c.verb === 'xargs') && c.args.some(movesOrWrites))) return false;
+  const positional = c.args.filter((arg) => !arg.startsWith('-'));
+  const toDirectory = c.args.some((arg) => arg === '-t' || arg.startsWith('--target-directory') || /^-destination/i.test(arg));
+  const moved = MOVE_VERBS.has(c.verb) ? (toDirectory ? positional : positional.slice(-1)) : [];
+  const written = c.targets.filter(isFileRedirection).map((target) => target.value);
+  return [...moved, ...written].every((value) =>
+    dirs.every((dir) => {
+      const text = readWord(value, dir);
+      if (text === undefined) return !STATE_TEXT.test(value);
+      const target = resolve(dir, text);
+      return !roots.has(target) && !isWithin(effects, target);
+    }),
+  );
 }
 
 /** Whether a call can rewrite a path; a dry-run preview cannot. */
@@ -148,32 +489,75 @@ function mutationTargets(toolName, input, baseDir) {
   return [];
 }
 
+/** Whether an `.omc` root holds effect state: a rules file, or a journal directory. */
+function hasEffectState(omcRoot) {
+  return existsSync(join(omcRoot, EFFECT_ACCEPT_RULES_FILE)) || existsSync(join(omcRoot, 'state', 'effects'));
+}
+
+/**
+ * The `.omc` roots a call reaches: the state root of the hook and each `.omc` directory that a named path reaches. A named path reaches
+ * an `.omc` only as the directory itself, as its state (or below it) or as its rules file. Any other path below `.omc`, such as a team
+ * worker's worktree, does not: a call in such a worktree does not touch the state of the project that contains it.
+ * @param {string} omcRoot
+ * @param {string[]} paths the absolute paths the call names
+ * @returns {string[]}
+ */
+function stateRootsOf(omcRoot, paths) {
+  const roots = new Set([resolve(omcRoot)]);
+  for (const path of paths) {
+    for (let dir = path; ; dir = dirname(dir)) {
+      if (basename(dir) === '.omc' && reachesState(dir, path)) roots.add(dir);
+      if (dirname(dir) === dir) break;
+    }
+  }
+  return [...roots];
+}
+
+/** Whether a path names the `.omc` at `omc` itself, its state, or its rules file. */
+function reachesState(omc, path) {
+  const rel = relative(omc, path).toLowerCase();
+  return rel === '' || rel === EFFECT_ACCEPT_RULES_FILE || rel === 'state' || rel.startsWith(`state${sep}`);
+}
+
 /**
  * The denial for a write to the effect journal, where a forged terminal record would be replayed without the provider.
  * @param {string} toolName
  * @param {unknown} toolInput
  * @param {string} effectsDir
  * @param {string} baseDir
+ * @param {boolean} enabled whether effect state exists in the root; the directory and its ancestors are refused only then
+ * @param {boolean} always whether the root is the hook's own: its journal is refused whether or not effect state exists
+ * @param {string[] | undefined} shellPaths the absolute paths a shell command names; undefined for a file tool
+ * @param {object[] | undefined} shellCommands the simple commands of a shell command; undefined for a file tool
+ * @param {string[] | undefined} shellDirs the directories the shell call runs in; undefined for a file tool
  * @returns {string | undefined}
  */
-function journalWriteReason(toolName, toolInput, effectsDir, baseDir) {
+function journalWriteReason(toolName, toolInput, effectsDir, baseDir, enabled, always, shellPaths, shellCommands, shellDirs) {
   const input = toolInput !== null && typeof toolInput === 'object' ? toolInput : {};
   const targets = mutationTargets(toolName, input, baseDir);
   if (targets.length > 0) {
     const effectsReal = canonicalPath(effectsDir) ?? effectsDir;
     for (const value of targets) {
       const target = canonicalPath(resolvedTarget(value, baseDir)) ?? resolvedTarget(value, baseDir);
-      const atRoot = target === effectsReal && affectsJson(toolName, input);
-      const ancestor = isDirectoryAncestor(target, effectsReal) && affectsJson(toolName, input);
-      if (isWithin(effectsReal, target) || atRoot || ancestor) {
+      const atRoot = enabled && target === effectsReal && affectsJson(toolName, input);
+      const ancestor = enabled && isDirectoryAncestor(target, effectsReal) && affectsJson(toolName, input);
+      if ((isWithin(effectsReal, target) && (always || enabled)) || atRoot || ancestor) {
         return `[EFFECT GUARD] ${toolName} writes an effect journal record under ${effectsDir}. The journal is written only by effect_commit; a model-written receipt would be replayed without the provider.`;
       }
     }
     return undefined;
   }
-  if (SHELL_TOOLS.has(toolName) && typeof input.command === 'string') {
-    if (mentionsJournal(input.command, effectsDir, baseDir) && hasWriteVerb(toolName, input.command)) {
+  if (shellPaths !== undefined) {
+    // The parser reads the redirections it sees; the text test reads the rest of the text, where a `>` in a script is a redirection too.
+    const writes =
+      shellCommands.some((c) => isRemoval(c) || isWrite(c)) ||
+      hasWriteVerb(toolName, journalText(input.command, toolName === 'PowerShell', shellCommands));
+    if (mentionsJournal(shellPaths, effectsDir, enabled, always) && writes) {
       return `[EFFECT GUARD] this ${toolName} call can replace or remove an effect journal record under ${effectsDir}. Only effect_commit writes the journal.`;
+    }
+    const roots = journalRoots(effectsDir);
+    if (always && !enabled && writes && shellPaths.some((path) => roots.has(path)) && (shellCommands.length === 0 || !shellCommands.every((c) => leavesJournalRootsAlone(c, shellDirs, effectsDir)))) {
+      return `[EFFECT GUARD] this ${toolName} call writes into ${effectsDir} or the .omc that holds it, and no effect state exists. Without state only a removal, or a move out of those paths, passes, so a first journal record cannot be forged.`;
     }
   }
   return undefined;
@@ -213,6 +597,14 @@ function policyTargetReason(toolName, toolInput, rulesPath, baseDir) {
 /**
  * The denial for a call the rules file covers, or undefined when the call may run. A guarded call while the rules file
  * cannot be read is denied: a policy that cannot be read must not be mistaken for a policy that does not exist.
+ * The guard is on while effect state exists: the rules file or the journal of the state root, or of a `.omc` directory that the
+ * call names. A shell call names the paths of its words and of every token of its text, resolved against baseDir and against each cd, pushd, Set-Location and git -C
+ * target of the same command. While the guard is on it also refuses a removal of the `.omc` directory or of its state, a whole-tree
+ * cleanup, a removal, move or write through a value the guard cannot read, and a directory change through one on the same line as a
+ * removal, a move, a git clean or a write under `.omc`. Without state it refuses none of these, so a
+ * removal of an unrelated .omc or its state passes. A name of the rules file is refused in every case. A write that names the hook's own
+ * .omc, its state or its journal directory is refused whether or not state exists, unless it only removes such a path or moves something
+ * out of it (leavesJournalRootsAlone): a first record or rules file must not be forged.
  * @param {string} toolName
  * @param {unknown} toolInput
  * @param {string} omcRoot the .omc root, where the rules file and state live
@@ -222,22 +614,48 @@ function policyTargetReason(toolName, toolInput, rulesPath, baseDir) {
 export function evaluateEffectGuard(toolName, toolInput, omcRoot, baseDir) {
   const input = toolInput !== null && typeof toolInput === 'object' ? toolInput : {};
   const rulesPath = join(omcRoot, EFFECT_ACCEPT_RULES_FILE);
+  const powershell = toolName === 'PowerShell';
+  const commands = SHELL_TOOLS.has(toolName) && typeof input.command === 'string' ? commandsOf(input.command, powershell) : undefined;
+  const scope = commands === undefined ? undefined : shellScope(input.command, commands, baseDir);
+  const shellPaths = scope === undefined ? undefined : shellCandidates(input.command, commands, scope.dirs, powershell);
+  const paths = shellPaths ?? mutationTargets(toolName, input, baseDir).map((value) => resolvedTarget(value, baseDir));
+  const stateRoots = stateRootsOf(omcRoot, paths);
+  const enabled = stateRoots.some((root) => hasEffectState(root));
   const targetWrite = policyTargetReason(toolName, toolInput, rulesPath, baseDir);
   if (targetWrite) return { reason: targetWrite };
-  if (isEffectRulesWrite(toolName, toolInput)) {
+  // A name of the rules file is refused in every case. A removal of a .omc directory is refused only while a root it names has effect state.
+  const rulesRefusal = isEffectRulesWrite(toolName, toolInput, enabled)
+    ? `${toolName} writes ${EFFECT_ACCEPT_RULES_FILE} or its directory. The effect rules file is owner-managed: ` +
+      'only the owner edits it, so the model cannot remove the guard it applies.'
+    : undefined;
+  for (const root of stateRoots) {
+    const journalWrite = journalWriteReason(
+      toolName,
+      toolInput,
+      join(root, 'state', 'effects'),
+      baseDir,
+      hasEffectState(root),
+      root === resolve(omcRoot),
+      shellPaths,
+      commands,
+      scope?.dirs,
+    );
+    // A call the journal refuses and that also names the rules file gets one refusal with both reasons, so neither is lost.
+    if (journalWrite) return { reason: rulesRefusal ? `${journalWrite} ${rulesRefusal}` : journalWrite };
+  }
+  if (rulesRefusal) return { reason: `[EFFECT GUARD] ${rulesRefusal}` };
+  if (scope?.unknown && enabled) {
     return {
       reason:
-        `[EFFECT GUARD] ${toolName} writes ${EFFECT_ACCEPT_RULES_FILE} or its directory. The effect rules file is owner-managed: ` +
-        'only the owner edits it, so the model cannot remove the guard it applies.',
+        `[EFFECT GUARD] this ${toolName} call removes, moves or writes files through a value the guard cannot read, ` +
+        'while effect state exists. Run it with literal paths.',
     };
   }
-  const journalWrite = journalWriteReason(toolName, toolInput, join(omcRoot, 'state', 'effects'), baseDir);
-  if (journalWrite) return { reason: journalWrite };
   if (
+    enabled &&
     SHELL_TOOLS.has(toolName) &&
     typeof input.command === 'string' &&
-    isDirectoryWideCleanup(input.command) &&
-    (existsSync(rulesPath) || existsSync(join(omcRoot, 'state', 'effects')))
+    isDirectoryWideCleanup(input.command)
   ) {
     return {
       reason:
