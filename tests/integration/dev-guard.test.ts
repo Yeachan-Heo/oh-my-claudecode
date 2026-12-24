@@ -71,6 +71,17 @@ const BLOCKED: string[] = [
   'sudo rm /dev/null', 'sudo -u root rm /dev/null', 'sudo bash -c "rm /dev/null"', 'env rm /dev/null', 'env FOO=1 rm /dev/null',
   'FOO=1 rm /dev/null', 'command rm /dev/null', 'nice -n 10 rm /dev/null', 'nohup rm /dev/null', 'timeout 5 rm /dev/null',
   'timeout -s KILL 5 rm /dev/null', 'sudo nice -n 5 timeout 9 rm /dev/null', 'echo /dev/null | xargs rm', 'xargs rm /dev/null',
+  // xargs reads a here-string or a here-document as its input, as it reads a pipe from echo: a path under /dev there is refused too
+  'xargs rm <<< /dev/null', "xargs rm <<<'/dev/null'", 'xargs -n1 rm <<< /dev/null', 'xargs -I{} rm {} <<< /dev/null', "xargs rm <<'EOF'\n/dev/null\nEOF",
+  "xargs -I{} chmod 666 {} <<'EOF'\n/dev/null\nEOF", 'xargs rm <<< "/dev/null"', `xargs rm <<< '"/dev/null"'`, 'xargs rm <<< "a /dev/null"', 'cd /dev && xargs rm <<< null',
+  // xargs removes the quotes and backslashes of its input inside a word, so a path split by them is one path under /dev
+  `xargs rm <<< '/de"v"/null'`, `xargs rm <<< '/de\\v/null'`, `xargs rm <<< "'/de'v/null"`,
+  // inside double quotes a backslash is an ordinary character for xargs, so the quote closes before the blank and /dev/null is a word of its own
+  `xargs rm <<< '"x\\" /dev/null'`,
+  // an unquoted here-document delimiter, <<- with a tab, and -d or -0 (the delimiter changes, the input is read with the same quote rules)
+  "xargs rm <<EOF\n/dev/null\nEOF", "xargs rm <<-EOF\n\t/dev/null\nEOF", `xargs -d '\\n' rm <<< /dev/null`, 'xargs -0 rm <<< /dev/null',
+  // xargs -d and --delimiter split the input on their character (blanks and quotes are ordinary there), so a path after the delimiter is a word of its own
+  "xargs -d , rm <<< 'x,/dev/sda,y'", "xargs --delimiter=, rm <<< 'x,/dev/sda,y'", "xargs --delimiter , rm <<< 'x,/dev/sda,y'", "xargs -d, rm <<< 'x,/dev/sda,y'", "xargs -rd: rm <<< 'a:/dev/sda'", "xargs -d '\\x2c' rm <<< 'x,/dev/sda'",
   'ls /dev | xargs rm -rf', 'find /dev -name x | xargs sed -i s/a/b/',
   // long options of the wrappers with their value in the next argument, env -S, more than ten wrappers, coproc
   'sudo --user root rm /dev/null', 'sudo --chdir /tmp rm /dev/null', 'env --unset X rm /dev/null', 'env --chdir /tmp rm /dev/null', "env -S 'rm -f /dev/null'", 'env --split-string="rm /dev/null"', "env -S'rm /dev/null'",
@@ -132,7 +143,7 @@ const BLOCKED: string[] = [
   'find /dev -execdir rm {} \\;', 'find /dev -ok rm {} \\;', 'find /dev -okdir rm {} \\;', 'find . -fprint /dev/sda', "find /dev -exec sh -c 'rm {}' \\;",
   'find /dev -exec sed -i s/a/b/ {} +', "rm $'/dev/null'", 'rm /dev/null/', 'sed -l 5 -i s/a/b/ /dev/null', 'sed -sni p /dev/null', "perl -pie 's/a/b/' /dev/null",
   'rm -rf /dev*', 'rm /dev*', 'rm /dev$X', 'rm /dev/$X', "su -c 'rm /dev/null' root", "runuser -c 'rm /dev/null' x", "flock /tmp/lock -c 'rm /dev/null'",
-  'ssh user@host -p 22 "rm /dev/null"', "ssh host <<'EOF'\nrm /dev/null\nEOF", 'rsync x /dev/null', 'rsync -a --delete x/ /dev/foo/', 'link x /dev/null',
+  'ssh user@host -p 22 "rm /dev/null"', "ssh host <<'EOF'\nrm /dev/null\nEOF", 'rsync x /dev/null', 'rsync -a --delete x/ /dev/foo/', 'rsync -a a b --write-batch /dev/sda', 'link x /dev/null',
   'chattr +i /dev/null', 'setfacl -m u:x:rw /dev/null', 'setfattr -n user.x -v y /dev/null', 'sponge /dev/sda', 'echo x | sponge /dev/sda',
   'rm /dev/shm', 'mv /dev/shm /tmp/x', 'chmod 000 /dev/shm', 'cp x /dev/shmx', 'ln -s a /dev/shm/../null',
   // nesting: five levels are followed, beyond the limit a visible /dev path is refused
@@ -252,6 +263,10 @@ const ALLOWED: string[] = [
   'echo x | xargs rm', "ls -d x 2>/dev/null | xargs rm -rf", 'sort x | tee /dev/stderr | xargs -r rm -rf', 'cat /dev/null | xargs rm', 'ssh host ls /dev', "ssh host 'cat /dev/null'",
   'echo "rm /dev/null"', "echo 'rm -f /dev/null'", 'git commit -m "rm /dev/null"', "grep -r 'rm /dev/null' .", "cat <<'EOF'\nrm /dev/null\nEOF",
   'bash script.sh', "bash -c 'echo hi > /dev/null'", 'sudo ls /dev', 'sudo -u root ls /dev', "bash <<'EOF'\necho hi > /dev/null\nEOF",
+  // a here-string or a here-document to xargs that names no path under /dev, a scratch path, or a command that only reads it
+  'xargs rm <<< /tmp/x', 'xargs rm <<< /dev/shm/x', 'xargs cat <<< /dev/null', 'xargs echo <<< /dev/null', "xargs rm <<'EOF'\nx\nEOF", 'xargs -I{} cp {} ./e <<< /dev/null',
+  // a word that only looks like /dev after the split: a relative path, or a quoted word whose blank stays inside it
+  'xargs rm <<< "x/dev/null"', `xargs rm <<< '"x /dev/null"'`,
   // xargs -I puts the path in the place of the replace string, and the file after a find test such as -newer is only compared with
   'echo /dev/null | xargs -I{} cp {} ./empty', 'ls /dev/disk/by-id/* | xargs -I{} ln -s {} ./links/', "find . -newer /dev/null -name '*.tmp' | xargs rm -f", 'find . -samefile /dev/null | xargs rm', 'find . -newerBt /dev/null | xargs rm',
   'echo /dev/null | xargs -i cp {} ./e', 'echo /dev/null | xargs --replace=@ cp @ ./e', 'echo /dev/null | xargs -I @ cp @ ./e',
@@ -1230,11 +1245,25 @@ describe('/dev guard: a text the tokenizer cannot read to its end is refused', (
     expect(check('x=$(cat <<EOF\nab\\\nEOF)\nrm -f /dev/null').reason).toContain('ambiguous here-document delimiter to inspect');
   });
 
+  it('refuses an unread nested here-document body whose apostrophe hides a /dev/null removal', () => {
+    // Only OMC_SHELL_CHECKS=1 is needed: the /dev guard refuses the unread body before bash -n can allow it.
+    const result = check("x=$(cat <<EOF)\ndon't\n$(rm -f /dev/null)\nEOF\n");
+    expect(result).toMatchObject({ decision: 'deny', checks: ['dev-path'] });
+    expect(result.reason).toContain('unread nested here-document body to inspect');
+  });
+
   it('refuses the review HIGH text, whose apostrophe hides the push from the splitter, as an ambiguous here-document', () => {
     // 'ab\' and 'EOF)' close the body on the raw line only. The push after the apostrophe is refused with the delimiter label, not read.
     const high = check("x=$(cat <<EOF\nab\\\nEOF)\ndon't\n$(git push origin main)\nEOF\n)");
     expect(high).toMatchObject({ decision: 'deny', checks: ['dev-path'] });
     expect(high.reason).toContain('ambiguous here-document delimiter to inspect');
+  });
+
+  it('reads the /dev write in a substitution that follows a newline after a here-document opened on the line before', () => {
+    // The apostrophe of the outer body hides the write from the splitter. The newline inside $( ) reads no body, so rm is a command of the substitution.
+    const result = check("cat <<A\nit's\nA\ncat <<EOF $(echo a\nrm -f /dev/sda)\nx\nEOF\n");
+    expect(result).toMatchObject({ decision: 'deny', checks: ['dev-path'] });
+    expect(result.reason).toMatch(/\/dev\/sda/);
   });
 
   it('refuses a redirection operator that a backslash-newline splits, and a join before a here-document delimiter', () => {

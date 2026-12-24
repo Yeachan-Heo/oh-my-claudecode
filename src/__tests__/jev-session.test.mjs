@@ -19,13 +19,45 @@ import { clearTimeout, setTimeout } from 'node:timers';
 import { Buffer } from 'node:buffer';
 import { afterAll, beforeAll, describe, it } from 'vitest';
 import { LAUNCHER_IN_FLIGHT_MS, launcherGate, successorUseLine } from '../../scripts/lib/jev-handoff.mjs';
+import { namedLauncherMode, resolveLauncherMode } from '../../scripts/jev-session.mjs';
 
 const ROOT = fileURLToPath(new URL('../..', import.meta.url));
 const SCRIPT = join(ROOT, 'scripts', 'jev-session.mjs');
 const SLOW = 180_000;
 const CLEANUPS = [];
-afterAll(() => {
-  for (const path of CLEANUPS.splice(0)) rmSync(path, { recursive: true, force: true });
+const SERVER_CLOSERS = [];
+const ACTIVE_CHILDREN = new Set();
+const RETRYABLE_REMOVE_CODES = new Set(['ENOTEMPTY', 'EBUSY', 'EPERM', 'EACCES']);
+const pause = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+async function removePath(path) {
+  let lastError;
+  for (let attempt = 0; attempt < 20; attempt++) {
+    try {
+      rmSync(path, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+      return;
+    } catch (error) {
+      lastError = error;
+      if (!RETRYABLE_REMOVE_CODES.has(error?.code)) throw error;
+      await pause(100);
+    }
+  }
+  throw lastError;
+}
+
+async function stopChildren() {
+  await Promise.all([...ACTIVE_CHILDREN].map((child) => new Promise((resolve) => {
+    if (child.exitCode !== null || child.signalCode !== null) { resolve(); return; }
+    const timer = setTimeout(resolve, 2_000);
+    child.once('close', () => { clearTimeout(timer); resolve(); });
+    try { child.kill(); } catch { clearTimeout(timer); resolve(); }
+  })));
+}
+
+afterAll(async () => {
+  await stopChildren();
+  for (const close of SERVER_CLOSERS.splice(0).reverse()) await close();
+  for (const path of CLEANUPS.splice(0)) await removePath(path);
 });
 function tempDir(prefix = 'jev-session-') {
   const dir = mkdtempSync(join(tmpdir(), prefix));
@@ -95,10 +127,8 @@ console.log(JSON.stringify(Array.from({ length: n }, () => ({ pid: null }))));
       });
     });
     await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+    SERVER_CLOSERS.push(() => new Promise((resolve) => server.close(resolve)));
     port = server.address().port;
-  });
-  afterAll(async () => {
-    await new Promise((resolve) => server.close(resolve));
   });
 
   // Answers by question name, in the reverse order of the questions (an answer taken by position would be caught).
@@ -130,13 +160,26 @@ console.log(JSON.stringify(Array.from({ length: n }, () => ({ pid: null }))));
   function run(argv, env, script = SCRIPT) {
     return new Promise((resolve, reject) => {
       const child = spawn(process.execPath, [script, ...argv], { cwd: project, env, windowsHide: true });
+      ACTIVE_CHILDREN.add(child);
       let stdout = '';
       let stderr = '';
-      const timer = setTimeout(() => { child.kill(); reject(new Error('jev-session: timeout')); }, 90_000);
+      let timedOut = false;
+      let settled = false;
+      const finish = (fn, value) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        ACTIVE_CHILDREN.delete(child);
+        fn(value);
+      };
+      const timer = setTimeout(() => { timedOut = true; child.kill(); }, 90_000);
       child.stdout.on('data', (chunk) => { stdout += chunk; });
       child.stderr.on('data', (chunk) => { stderr += chunk; });
-      child.on('error', reject);
-      child.on('close', (code) => { clearTimeout(timer); resolve({ code, stdout, stderr }); });
+      child.on('error', (error) => finish(reject, error));
+      child.on('close', (code) => {
+        if (timedOut) { finish(reject, new Error('jev-session: timeout')); return; }
+        finish(resolve, { code, stdout, stderr });
+      });
     });
   }
 
@@ -408,7 +451,16 @@ console.log(JSON.stringify(Array.from({ length: n }, () => ({ pid: null }))));
   // A helper process that stands for a Claude Code process: `sleep` started in a directory (Linux: /proc/<pid>/cwd).
   async function withProcess(dir, fn) {
     const child = spawn('sleep', ['120'], { cwd: dir, stdio: 'ignore' });
-    try { await new Promise((resolve) => setTimeout(resolve, 100)); return await fn(child.pid); } finally { child.kill(); }
+    ACTIVE_CHILDREN.add(child);
+    try { await new Promise((resolve) => setTimeout(resolve, 100)); return await fn(child.pid); }
+    finally {
+      await new Promise((resolve) => {
+        if (child.exitCode !== null || child.signalCode !== null) { resolve(); return; }
+        const timer = setTimeout(resolve, 2_000);
+        child.once('close', () => { ACTIVE_CHILDREN.delete(child); clearTimeout(timer); resolve(); });
+        try { child.kill(); } catch { ACTIVE_CHILDREN.delete(child); clearTimeout(timer); resolve(); }
+      });
+    }
   }
 
   it.skipIf(!linuxOnly)('(G1) without --cwd the start directory is the directory of the process CLAUDE_PID, not the directory of the call; the row carries cwd_source=CLAUDE_PID', async () => {
@@ -439,7 +491,9 @@ console.log(JSON.stringify(Array.from({ length: n }, () => ({ pid: null }))));
     }
   }, SLOW);
   // A directory outside any repository, so that its ancestors have no .git
-  const newBase = () => tempDir('jev-session-trust-');
+  // The real path of the base: the trust keys and the walk of the check then agree on hosts whose temporary directory is a symbolic link.
+  const newBase = () => realpathSync(tempDir('jev-session-trust-'));
+  const SESSION_STRICT = { OMC_JEV_SESSION_STRICT: '1' }; // the real-path trust walk and the worktree listing (G9-G12); by default the released walk runs (G13)
   it('(G4) a directory that is not trusted in .claude.json (CLAUDE_CONFIG_DIR): exit 2, the --cwd advice, no starter, no row in sessions.jsonl, no query to Jev', async () => {
     const base = newBase();
     const trusted = join(base, 'trusted');
@@ -482,6 +536,7 @@ console.log(JSON.stringify(Array.from({ length: n }, () => ({ pid: null }))));
     const gitdir = join(main, '.git', 'worktrees', 'w1');
     for (const dir of [gitdir, worktree]) mkdirSync(dir, { recursive: true });
     writeFileSync(join(gitdir, 'commondir'), '../..\n');
+    writeFileSync(join(gitdir, 'gitdir'), `${join(worktree, '.git')}\n`); // git writes the back-link of a linked worktree into its admin directory
     writeFileSync(join(worktree, '.git'), `gitdir: ${gitdir}\n`);
     const broken = join(base, 'worktrees', 'w2');
     mkdirSync(broken, { recursive: true });
@@ -524,6 +579,100 @@ console.log(JSON.stringify(Array.from({ length: n }, () => ({ pid: null }))));
       assert.ok(r.result.code === 2 && r.result.stderr.includes('(source: CLAUDE_PROJECT_DIR)'), js({ code: r.result.code, stderr: r.result.stderr.slice(0, 300) }));
     } finally { removeConfig(); }
   }, SLOW);
+  it('(G9) a symbolic link under a trusted directory that points at an untrusted directory is not trusted: the session runs in the real directory, so that one decides', async () => {
+    const base = newBase();
+    const trusted = join(base, 'trusted');
+    const outside = join(base, 'outside');
+    for (const dir of [trusted, outside]) mkdirSync(dir, { recursive: true });
+    const escape = join(trusted, 'escape');
+    symlinkSync(outside, escape);
+    writeConfig({ projects: { [trusted]: { hasTrustDialogAccepted: true } } });
+    try {
+      const r = await start({ args: ['--cwd', escape], env: SESSION_STRICT });
+      assert.ok(r.result.code === 2 && r.argv === null && r.queries.length === 0, js({ code: r.result.code, argv: r.argv, queries: r.queries.length, stderr: r.result.stderr.slice(0, 300) }));
+      const control = await start({ args: ['--cwd', trusted] });
+      assert.equal(control.result.code, 0, `the trusted directory itself: exit ${control.result.code}: ${control.result.stderr.slice(0, 200)}`);
+    } finally { removeConfig(); }
+  }, SLOW);
+  it('(G10) a .git file whose commondir names a trusted repository that does not list this directory as a worktree is not trusted, even with a back-link written by the same directory', async () => {
+    const base = newBase();
+    const main = join(base, 'main');
+    const forged = join(base, 'forged');
+    const fake = join(forged, 'fake-git');
+    for (const dir of [join(main, '.git'), fake]) mkdirSync(dir, { recursive: true });
+    writeFileSync(join(forged, '.git'), `gitdir: ${fake}\n`);
+    writeFileSync(join(fake, 'commondir'), `${join(main, '.git')}\n`);
+    writeFileSync(join(fake, 'gitdir'), `${join(forged, '.git')}\n`);
+    writeConfig({ projects: { [main]: { hasTrustDialogAccepted: true } } });
+    try {
+      const r = await start({ args: ['--cwd', forged], env: SESSION_STRICT });
+      assert.ok(r.result.code === 2 && r.argv === null && r.queries.length === 0, js({ code: r.result.code, argv: r.argv, queries: r.queries.length, stderr: r.result.stderr.slice(0, 300) }));
+    } finally { removeConfig(); }
+  }, SLOW);
+
+  it('(G11) a linked worktree whose back-link is missing is unclear: the start goes on (exit 0); a back-link that names a path which no longer exists (a moved worktree) refuses (exit 2)', async () => {
+    const base = newBase();
+    const main = join(base, 'main');
+    const worktree = join(base, 'worktrees', 'w1');
+    const gitdir = join(main, '.git', 'worktrees', 'w1');
+    for (const dir of [gitdir, worktree]) mkdirSync(dir, { recursive: true });
+    writeFileSync(join(gitdir, 'commondir'), '../..\n');
+    writeFileSync(join(worktree, '.git'), `gitdir: ${gitdir}\n`);
+    try {
+      writeConfig({ projects: { [main]: { hasTrustDialogAccepted: true } } });
+      let r = await start({ args: ['--cwd', worktree], env: SESSION_STRICT });
+      assert.equal(r.result.code, 0, `a worktree without a back-link: exit ${r.result.code}: ${r.result.stderr.slice(0, 200)}`);
+      writeFileSync(join(gitdir, 'gitdir'), `${join(base, 'moved', 'w1', '.git')}\n`);
+      r = await start({ args: ['--cwd', worktree], env: SESSION_STRICT });
+      assert.equal(r.result.code, 2, `a worktree moved away from its back-link: exit ${r.result.code}`);
+    } finally { removeConfig(); }
+  }, SLOW);
+  it('(G12) a trusted key stored under the own path of a symbolic link trusts that directory, as the unresolved path did before the real-path walk', async () => {
+    const base = newBase();
+    const real = join(base, 'real');
+    const alias = join(base, 'alias');
+    mkdirSync(real, { recursive: true });
+    symlinkSync(real, alias);
+    writeConfig({ projects: { [alias]: { hasTrustDialogAccepted: true } } });
+    try {
+      const r = await start({ args: ['--cwd', alias], env: SESSION_STRICT });
+      assert.equal(r.result.code, 0, `a trusted key under the link path: exit ${r.result.code}: ${r.result.stderr.slice(0, 200)}`);
+    } finally { removeConfig(); }
+  }, SLOW);
+
+  it('(G13) without OMC_JEV_SESSION_STRICT the trust check keeps the released walk: a symbolic link under a trusted directory counts as trusted, and a linked worktree whose main repository is trusted counts too', async () => {
+    const base = newBase();
+    const trusted = join(base, 'trusted');
+    const outside = join(base, 'outside');
+    for (const dir of [trusted, outside]) mkdirSync(dir, { recursive: true });
+    symlinkSync(outside, join(trusted, 'escape'));
+    const main = join(base, 'main');
+    const forged = join(base, 'forged');
+    const fake = join(forged, 'fake-git');
+    for (const dir of [join(main, '.git'), fake]) mkdirSync(dir, { recursive: true });
+    writeFileSync(join(forged, '.git'), `gitdir: ${fake}\n`);
+    writeFileSync(join(fake, 'commondir'), `${join(main, '.git')}\n`);
+    writeConfig({ projects: { [trusted]: { hasTrustDialogAccepted: true }, [main]: { hasTrustDialogAccepted: true } } });
+    try {
+      const escape = await start({ args: ['--cwd', join(trusted, 'escape')] });
+      assert.equal(escape.result.code, 0, `the released walk trusts the link path: exit ${escape.result.code}: ${escape.result.stderr.slice(0, 200)}`);
+      const linked = await start({ args: ['--cwd', forged] });
+      assert.equal(linked.result.code, 0, `the released walk trusts the main repository: exit ${linked.result.code}: ${linked.result.stderr.slice(0, 200)}`);
+    } finally { removeConfig(); }
+  }, SLOW);
+
+  it('(G14) the launcher mode of a named entry: a bad suffix is ignored only with OMC_JEV_SESSION_STRICT, by default it reads as shadow; the suffix is case-insensitive in both; OFF is the switch only with it', () => {
+    const named = (value, env = {}) => namedLauncherMode({ OMC_JEV: value, ...env });
+    assert.equal(named('session-routing:active,session-routing:abc'), 'shadow', 'released: the bad suffix is a shadow entry');
+    assert.equal(named('session-routing:active,session-routing:abc', SESSION_STRICT), 'active', 'strict: the bad suffix is ignored');
+    assert.equal(named('session-routing:abc', SESSION_STRICT), undefined, 'strict: no named entry left');
+    assert.equal(named('session-routing: active'), 'shadow', 'released: a space before the suffix keeps it as is');
+    assert.equal(named('session-routing: active', SESSION_STRICT), 'active', 'strict: the suffix is trimmed');
+    assert.equal(named('session-routing:ACTIVE'), 'active', 'the suffix ignores case, as the TS config does');
+    assert.equal(named('session-routing:ACTIVE', SESSION_STRICT), 'active');
+    assert.equal(resolveLauncherMode({}, { OMC_JEV: 'OFF' }), 'shadow');
+    assert.equal(resolveLauncherMode({}, { OMC_JEV: 'OFF', ...SESSION_STRICT }), 'off');
+  });
 
   // --- starter: --starter, OMC_JEV_SESSION_STARTER, default claude ---
   it('(H) the starter: --starter wins over OMC_JEV_SESSION_STARTER, and the default is `claude`', async () => {

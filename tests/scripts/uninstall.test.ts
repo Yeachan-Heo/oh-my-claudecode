@@ -286,6 +286,26 @@ describe.skipIf(process.platform !== 'linux')('scripts/uninstall.sh', () => {
       expect(JSON.parse(readFileSync(file, 'utf8'))).toEqual({ hooks: { SessionEnd: [{ hooks: [custom] }] } });
     });
 
+    it('removes the skill-state expansion hook, its gate helpers and its registration, keeping other UserPromptExpansion entries', () => {
+      const hooks = join(config, 'hooks');
+      mkdirSync(join(hooks, 'lib'), { recursive: true });
+      const hook = join(hooks, 'skill-state-expansion.mjs');
+      copyFileSync('templates/hooks/skill-state-expansion.mjs', hook);
+      const gates = join(hooks, 'lib', 'skill-state-gates.mjs');
+      const states = join(hooks, 'lib', 'skill-states.mjs');
+      copyFileSync('scripts/lib/skill-state-gates.mjs', gates);
+      copyFileSync('scripts/lib/skill-states.mjs', states);
+      const own = { type: 'command', command: `node "${config}/hooks/skill-state-expansion.mjs"` };
+      const custom = { type: 'command', command: 'node "/opt/custom/expansion-audit.mjs"' };
+      const file = join(config, 'settings.json');
+      writeFileSync(file, JSON.stringify({ hooks: { UserPromptExpansion: [{ hooks: [own] }, { hooks: [custom] }] } }));
+      uninstall();
+      expect(existsSync(hook)).toBe(false);
+      expect(existsSync(gates)).toBe(false);
+      expect(existsSync(states)).toBe(false);
+      expect(JSON.parse(readFileSync(file, 'utf8'))).toEqual({ hooks: { UserPromptExpansion: [{ hooks: [custom] }] } });
+    });
+
     it('keeps the cache launcher for a retained custom renderer', () => {
       const hud = join(config, 'hud');
       mkdirSync(hud);
@@ -468,6 +488,59 @@ describe.skipIf(process.platform !== 'linux')('scripts/uninstall.sh', () => {
       expect(existsSync(helper)).toBe(true);
       if (kind === 'dangling') expect(readlinkSync(hook)).toBe('missing.mjs');
       else execFileSync(process.execPath, [hook], { cwd: home, env: { HOME: home, CLAUDE_CONFIG_DIR: config }, input: '{}' });
+    });
+
+    it('keeps a helper that a custom-named hook imports', () => {
+      mkdirSync(join(config, 'hooks/lib'), { recursive: true });
+      const hook = join(config, 'hooks/custom.mjs');
+      const helper = join(config, 'hooks/lib/windows-search.mjs');
+      copyFileSync('scripts/lib/windows-search.mjs', helper);
+      writeFileSync(hook, "import './lib/windows-search.mjs';\nconsole.log('custom');\n");
+      const file = join(config, 'settings.json');
+      const settings = { hooks: { SessionEnd: [{ hooks: [{ type: 'command', command: `node "${hook}"` }] }] } };
+      writeFileSync(file, JSON.stringify(settings));
+      uninstall();
+      expect(JSON.parse(readFileSync(file, 'utf8'))).toEqual(settings);
+      expect(existsSync(helper)).toBe(true);
+      expect(execFileSync(process.execPath, [hook], { encoding: 'utf8' })).toBe('custom\n');
+    });
+
+    it('keeps a bundled hook and its registration when the command passes a Node option', () => {
+      mkdirSync(join(config, 'hooks/lib'), { recursive: true });
+      const hook = join(config, 'hooks/session-end.mjs');
+      copyFileSync('templates/hooks/session-end.mjs', hook);
+      for (const lib of ['stdin.mjs', 'state-root.mjs', 'windows-search.mjs']) {
+        copyFileSync(`scripts/lib/${lib}`, join(config, 'hooks/lib', lib));
+      }
+      const file = join(config, 'settings.json');
+      const settings = { hooks: { SessionEnd: [{ hooks: [{ type: 'command', command: `node --no-warnings "${hook}"` }] }] } };
+      writeFileSync(file, JSON.stringify(settings));
+      uninstall();
+      expect(JSON.parse(readFileSync(file, 'utf8'))).toEqual(settings);
+      expect(existsSync(hook)).toBe(true);
+      execFileSync(process.execPath, ['--no-warnings', hook], { cwd: home, env: { HOME: home, CLAUDE_CONFIG_DIR: config }, input: '{}' });
+    });
+
+    it('keeps the find-node bootstrap and its config helper for a kept hook registered through it', () => {
+      mkdirSync(join(config, 'hooks/lib'), { recursive: true });
+      const hook = join(config, 'hooks/session-end.mjs');
+      const find = join(config, 'hooks/find-node.sh');
+      const configDir = join(config, 'hooks/lib/config-dir.sh');
+      writeFileSync(hook, "console.log('custom');\n");
+      copyFileSync('scripts/find-node.sh', find);
+      copyFileSync('scripts/lib/config-dir.sh', configDir);
+      writeFileSync(join(config, '.omc-config.json'), JSON.stringify({ nodeBinary: process.execPath }));
+      const file = join(config, 'settings.json');
+      const settings = { hooks: { SessionEnd: [{ hooks: [{ type: 'command', command: `sh "${find}" "${hook}"` }] }] } };
+      writeFileSync(file, JSON.stringify(settings));
+      uninstall();
+      expect(JSON.parse(readFileSync(file, 'utf8'))).toEqual(settings);
+      expect(existsSync(find)).toBe(true);
+      expect(existsSync(configDir)).toBe(true);
+      expect(existsSync(join(config, '.omc-config.json'))).toBe(true);
+      expect(execFileSync('sh', [find, hook], {
+        encoding: 'utf8', env: { PATH: process.env.PATH, HOME: home, CLAUDE_CONFIG_DIR: config },
+      })).toBe('custom\n');
     });
 
     it('preserves default tilde hooks and HUD when uninstalling a custom config', () => {

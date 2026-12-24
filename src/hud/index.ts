@@ -19,6 +19,7 @@ import {
   stabilizeContextPercent,
 } from "./stdin.js";
 import { parseTranscript } from "./transcript.js";
+import { hudTodos } from "../lib/task-list-read.js";
 import {
   readHudState,
   readHudConfig,
@@ -34,8 +35,10 @@ import {
   readJevStateForHud,
 } from "./omc-state.js";
 import { getUsage, getSubscriptionInfo } from "./usage-api.js";
+import { accountPoolView, accountsStateDir } from "./accounts-pool.js";
 import { executeCustomProvider } from "./custom-rate-provider.js";
 import { render } from "./render.js";
+import { resolveCostForecastSettings, updateCostForecast } from "./cost-forecast.js";
 import { detectApiKeySource } from "./elements/api-key-source.js";
 import { refreshMissionBoardState } from "./mission-board.js";
 import { sanitizeOutput } from "./sanitize.js";
@@ -63,6 +66,7 @@ import { join, basename, dirname } from "path";
 import { spawn } from "child_process";
 import { fileURLToPath } from "url";
 import { getOmcRoot } from "../lib/worktree-paths.js";
+import { offRecordMarkedSync } from "../../scripts/lib/off-record-gate.mjs";
 import { getClaudeConfigDir, getUpdateCheckCachePath } from "../utils/config-dir.js";
 
 hardenWindowsExeSearch();
@@ -191,6 +195,21 @@ export function _resetSummarySpawnTimestamp(): void {
 /** @internal Get the tracked summary process PID — used by tests only. */
 export function _getSummaryProcessPid(): number | null {
   return summaryProcessPid;
+}
+
+/**
+ * Whether the HUD spawns the session summary now. Debounced: the cache must be absent or older than 60 seconds, so the
+ * HUD does not spawn a child on every poll (every ~1s); the child script still checks turn-count freshness itself.
+ * An off-record session sends nothing, so its summary is not generated (OMC_OFF_RECORD=1 and the session is switched off).
+ * @internal Exported for tests.
+ */
+export function sessionSummarySpawnDue(
+  sessionId: string,
+  sessionSummary: SessionSummaryState | null,
+  now: number,
+): boolean {
+  const stale = !sessionSummary?.generatedAt || now - new Date(sessionSummary.generatedAt).getTime() > 60_000;
+  return stale && !offRecordMarkedSync(sessionId);
 }
 
 /**
@@ -382,6 +401,9 @@ async function mainImpl(watchMode = false, skipInit = false): Promise<void> {
       callCountStatePath: getCallCountStatePath(cwd, currentSessionId),
     });
 
+    // Todos fall back to the agent's task list when the transcript has none (opt-in: OMC_TASK_LIST=1)
+    const todos = await hudTodos(transcriptData.todos, cwd, currentSessionId, settings);
+
     // Initialize HUD state (cleanup stale/orphaned tasks)
     // Must happen after cwd resolution so cleanup targets the correct project directory
     if (!skipInit) {
@@ -429,9 +451,12 @@ async function mainImpl(watchMode = false, skipInit = false): Promise<void> {
     // Merge Claude Code stdin generic buckets with API/cache-specific fields.
     // Stdin owns fresher five-hour/seven-day values, while getUsage() may provide
     // Sonnet/Opus weekly, monthly, extra, stale, and error metadata.
-    const stdinRateLimits = getRateLimitsFromStdin(stdin);
+    // In an account session (OMC_ACCOUNTS_STATE_DIR) neither source is used: the usage API and the credential file describe the login of
+    // this config directory, and stdin rate_limits describe the account that answered last. The pool state gives the account view.
+    const accountsDir = accountsStateDir();
+    const stdinRateLimits = accountsDir ? null : getRateLimitsFromStdin(stdin);
     const usageResult =
-      config.elements.rateLimits === false
+      config.elements.rateLimits === false || accountsDir
         ? null
         : await getUsage({ clientVersion: stdin.version });
     const rateLimitsResult =
@@ -508,14 +533,7 @@ async function mainImpl(watchMode = false, skipInit = false): Promise<void> {
       const omcStateDir = join(getOmcRoot(cwd), "state");
       sessionSummary = readSessionSummary(omcStateDir, currentSessionId);
 
-      // Debounce: only spawn script if cache is absent or older than 60 seconds.
-      // This prevents spawning a child process on every HUD poll (every ~1s).
-      // The child script still checks turn-count freshness internally.
-      const shouldSpawn =
-        !sessionSummary?.generatedAt ||
-        Date.now() - new Date(sessionSummary.generatedAt).getTime() > 60_000;
-
-      if (shouldSpawn) {
+      if (sessionSummarySpawnDue(currentSessionId, sessionSummary, Date.now())) {
         spawnSessionSummaryScript(
           resolvedTranscriptPath,
           omcStateDir,
@@ -529,19 +547,40 @@ async function mainImpl(watchMode = false, skipInit = false): Promise<void> {
     const missionBoard = missionBoardEnabled
       ? await refreshMissionBoardState(cwd, config.missionBoard, currentSessionId ?? undefined)
       : null;
+    // report_metric charts of this session, read only when the element is on (the hook writes them while OMC_REPORT_METRIC=1).
+    // An agent's charts leave the HUD 10 minutes after the tracker records its completion.
+    // Loaded only when the element is on: the metric charts module imports the subagent tracker, which the HUD does not otherwise need.
+    const metricCharts = config.elements.metrics && currentSessionId
+      ? (await import("./metric-charts.js")).readVisibleMetricCharts(cwd, currentSessionId)
+      : null;
     const jevState = config.elements.jev ? readJevStateForHud(process.env, Date.now(), settings) : null;
     const contextPercent = getContextPercent(stdin);
     const payloadEstimate = estimatePayloadFromTranscriptPath(resolvedTranscriptPath);
 
     // Read subscription info for enterprise detection (best-effort).
     // Rate-limit rendering must not depend on this metadata being present.
-    const subscriptionInfo = (() => {
-      try {
-        return getSubscriptionInfo() ?? { subscriptionType: null, rateLimitTier: null };
-      } catch {
-        return { subscriptionType: null, rateLimitTier: null };
-      }
-    })();
+    // getSubscriptionInfo reads the credential file, so an account session does not call it.
+    const subscriptionInfo = accountsDir
+      ? { subscriptionType: null, rateLimitTier: null }
+      : (() => {
+          try {
+            return getSubscriptionInfo() ?? { subscriptionType: null, rateLimitTier: null };
+          } catch {
+            return { subscriptionType: null, rateLimitTier: null };
+          }
+        })();
+
+    // Cost forecast for the rest of the run (opt-in: OMC_COST_FORECAST=1 or showCostForecast).
+    const costForecastSettings = resolveCostForecastSettings(process.env, config.elements, config.thresholds);
+    const costForecast = costForecastSettings.enabled
+      ? updateCostForecast({
+          directory: cwd,
+          sessionId: stdin.session_id || currentSessionId || undefined,
+          todos,
+          costUsd: stdin.cost?.total_cost_usd,
+          settings: costForecastSettings,
+        })
+      : null;
 
     // Build render context
     const context: HudRenderContext = {
@@ -554,10 +593,12 @@ async function mainImpl(watchMode = false, skipInit = false): Promise<void> {
       prd,
       autopilot,
       activeAgents: transcriptData.agents.filter((a) => a.status === "running"),
-      todos: transcriptData.todos,
+      todos,
       backgroundTasks: getRunningTasks(hudState),
       cwd,
       missionBoard,
+      metricCharts,
+      metricsDetailed: watchMode,
       lastSkill: transcriptData.lastActivatedSkill || null,
       rateLimitsResult,
       customBuckets,
@@ -590,6 +631,10 @@ async function mainImpl(watchMode = false, skipInit = false): Promise<void> {
       sessionSummary,
       lastToolName: transcriptData.lastToolName,
       jevState,
+      costForecast,
+      // The journals are read only when the element is shown: a status line with the element off would parse them on every refresh for nothing.
+      accountSession: accountsDir !== null,
+      accountPool: accountsDir && config.elements.accountPool !== false ? accountPoolView(accountsDir, stdin.session_id ?? null, Date.now()) : null,
       payloadEstimate,
       sessionId: stdin.session_id,
     };

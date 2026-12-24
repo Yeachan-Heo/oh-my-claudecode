@@ -3,14 +3,15 @@ import { spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { addCache, backupDir, CACHE_VERSIONS, CLAUDE_MD_OPTOUT, CLAUDE_MD_VERSION, codeOf, commands, configDirBlocks, configDirCode, configDirLine, configDirScript, flatCode, PLUGIN_ID, realEntries, runBlock, runnable, SCRIPT, scriptSection, scriptText, STEP1, writeRegistry } from './helpers/omc-doctor-cache-fixture.js';
+import { addCache, backupDir, CACHE_VERSIONS, CLAUDE_MD_OPTOUT, CLAUDE_MD_VERSION, codeOf, commands, configDirBlocks, configDirCode, configDirLine, configDirScript, flatCode, PLUGIN_ID, realEntries, runBlock, runnable, SCRIPT, scriptSection, scriptText, skillAndGuide, STEP1, writeRegistry } from './helpers/omc-doctor-cache-fixture.js';
 
 // CLAUDE_CONFIG_DIR may hold a literal home path (`~`, `~/x`, `~\x`), for example from a settings env block; the
 // runtime expands it (scripts/lib/config-dir.mjs). Every command of the omc-doctor script and every shell block of the
 // skill that computes the directory must expand it the same way, so none of them probes a `~` directory under the
 // working directory.
-// The shell blocks as written (they are run), selected by what they read outside their comment lines.
-const blocks = configDirBlocks();
+// The shell blocks as written (they are run), selected by what they read outside their comment lines. Some of them are in the
+// guide that the skill prints on request, so the blocks are taken from both.
+const blocks = configDirBlocks(skillAndGuide);
 const EXPAND = String.raw`const configured = (process.env.CLAUDE_CONFIG_DIR || '').trim(); const configDir = !configured ? path.join(home, '.claude') : configured === '~' ? home : /^~[/\\]/.test(configured) ? path.join(home, configured.slice(2)) : path.normalize(configured);`;
 // The expansion is config-dir.sh, which the blocks source as their first line. A relative value is made absolute against the
 // physical working directory (pwd -P), then folded as text the way the runtime folds it (path.normalize), whether or not the
@@ -76,12 +77,13 @@ describe('omc-doctor: every command computes the config directory with one expre
   });
 
   test('every shell block that reads the variable starts with the same expansion line and reads it nowhere else', () => {
-    expect(blocks).toHaveLength(5);
+    expect(blocks).toHaveLength(6);
     const standard = blocks.filter((block) => block.split('\n').includes(configDirLine));
-    expect(standard).toHaveLength(4);
+    expect(standard).toHaveLength(5);
     for (const block of standard) {
       expect(block.split('\n')[0]).toBe(configDirLine);
-      expect(block.split('\n').filter((l) => !l.startsWith('#')).join('\n')).not.toContain('CLAUDE_CONFIG_DIR');
+      const code = block.split('\n').filter((l) => !l.startsWith('#')).join('\n');
+      expect(code.replaceAll('CLAUDE_CONFIG_DIR="$C"', '')).not.toContain('CLAUDE_CONFIG_DIR');
     }
     const runtime = blocks.find((block) => !standard.includes(block));
     expect(runtime?.split('\n')[0]).toBe('node --version || echo "Node for Ralph: MISSING"');
@@ -163,11 +165,12 @@ describe('omc-doctor: a config directory given as a home path reaches the real d
       profile(w.alt);
       mkdirSync(path.join(w.alt, 'agents'), { recursive: true });
       for (const configured of ['~/.claude-alt', '~\\.claude-alt', '  ~/.claude-alt  ']) {
-        const [step3, step4, step5, step7, fix] = blocks;
+        const [step3, step4, step5, step7, claudeFix, fix] = blocks;
         expect(runShell(w, step3, configured)).toContain('keyword-detector.sh');
         expect(runShell(w, step4, configured)).toContain('Has OMC config');
         expect(runShell(w, step5, configured)).toContain('Config dir writable');
         expect(runShell(w, step7, configured)).toContain('total');
+        expect(runShell(w, `${claudeFix.split('\n')[0]}\nprintf %s "$C"`, configured)).toBe(w.alt);
         expect(runShell(w, `${fix}\nprintf %s "$C"`, configured)).toBe(w.alt);
       }
       expect(runShell(w, `${PRELUDE}\nprintf %s "$C"`, '~')).toBe(w.home);

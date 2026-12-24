@@ -16,6 +16,7 @@ import type { FailMode, RiskClass } from '../../workflow/registry.js';
 /** Lifecycle events present in hooks/hooks.json (the installed registration). */
 export const HOOK_EVENTS = [
   'UserPromptSubmit',
+  'UserPromptExpansion',
   'SessionStart',
   'PreToolUse',
   'PermissionRequest',
@@ -25,7 +26,9 @@ export const HOOK_EVENTS = [
   'SubagentStop',
   'PreCompact',
   'Stop',
+  'StopFailure',
   'SessionEnd',
+  'InstructionsLoaded',
 ] as const;
 export type HookEvent = (typeof HOOK_EVENTS)[number];
 
@@ -41,6 +44,8 @@ export interface HookRegistryEntry {
   matcher: string;
   /** Execution order within the same event+matcher group (0-based). */
   order: number;
+  /** Position of the matcher group in hooks.json for this event (0-based); absent means 0. */
+  groupIndex?: number;
   /** Installed script entrypoint basename, e.g. 'keyword-detector.mjs'. */
   entrypoint: string;
   /** Extra argv after the script (e.g. 'start'/'stop' for subagent-tracker). */

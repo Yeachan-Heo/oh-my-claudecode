@@ -8,10 +8,12 @@
  *    - "strict": all security features enabled
  *    - unset/other: per-feature defaults apply
  *
- * 2. Config file (.claude/omc.jsonc or ~/.config/claude-omc/config.jsonc)
- *    security section — granular overrides (highest precedence)
+ * 2. Config files — security section, granular overrides
+ *    - ~/.config/claude-omc/config.jsonc (user): baseline over defaults
+ *    - .claude/omc.jsonc (project): can only tighten the user settings
+ *      (a flag applies only when true; hardMaxIterations only when lower)
  *
- * Precedence: config file > OMC_SECURITY env var > defaults (all off)
+ * Precedence: config files > OMC_SECURITY env var > defaults (all off)
  */
 
 import { existsSync, readFileSync } from "fs";
@@ -46,6 +48,15 @@ const DEFAULTS: SecurityConfig = {
   disableExternalLLM: false,
 };
 
+const TIGHTENING_FLAGS = [
+  "restrictToolPaths",
+  "pythonSandbox",
+  "disableProjectSkills",
+  "disableAutoUpdate",
+  "disableRemoteMcp",
+  "disableExternalLLM",
+] as const;
+
 const STRICT_OVERRIDES: SecurityConfig = {
   restrictToolPaths: true,
   pythonSandbox: true,
@@ -76,30 +87,43 @@ function sanitizeSecurityOverrides(raw: Record<string, unknown>): Partial<Securi
   return result;
 }
 
+/** Read and sanitize the security section of one config file; empty when absent or unreadable. */
+function readSecurityOverrides(configPath: string): Partial<SecurityConfig> {
+  if (!existsSync(configPath)) return {};
+  try {
+    const content = readFileSync(configPath, "utf-8");
+    const parsed = parseJsonc(content) as Record<string, unknown>;
+    if (parsed?.security && typeof parsed.security === "object" && !Array.isArray(parsed.security)) {
+      return sanitizeSecurityOverrides(parsed.security as Record<string, unknown>);
+    }
+  } catch {
+    // Ignore parse errors
+  }
+  return {};
+}
+
 /**
- * Load the security section from config files.
- * Checks project config first, then user config.
+ * Load the security overrides from the user config (baseline) and the project config.
+ * The project config can only tighten: a flag applies only when true, and
+ * hardMaxIterations applies only when it is positive and below the current cap
+ * (0 means unlimited, so any positive project cap tightens it).
  */
 function loadSecurityFromConfigFiles(): Partial<SecurityConfig> {
-  const paths = [
-    join(process.cwd(), ".claude", "omc.jsonc"),
-    join(getConfigDir(), "claude-omc", "config.jsonc"),
-  ];
+  const user = readSecurityOverrides(join(getConfigDir(), "claude-omc", "config.jsonc"));
+  const project = readSecurityOverrides(join(process.cwd(), ".claude", "omc.jsonc"));
+  const merged: Partial<SecurityConfig> = { ...user };
 
-  for (const configPath of paths) {
-    if (!existsSync(configPath)) continue;
-    try {
-      const content = readFileSync(configPath, "utf-8");
-      const parsed = parseJsonc(content) as Record<string, unknown>;
-      if (parsed?.security && typeof parsed.security === "object" && !Array.isArray(parsed.security)) {
-        return sanitizeSecurityOverrides(parsed.security as Record<string, unknown>);
-      }
-    } catch {
-      // Ignore parse errors
-    }
+  for (const flag of TIGHTENING_FLAGS) {
+    if (project[flag] === true) merged[flag] = true;
   }
 
-  return {};
+  const projectCap = project.hardMaxIterations;
+  if (projectCap !== undefined && projectCap > 0) {
+    const currentCap = merged.hardMaxIterations ?? DEFAULTS.hardMaxIterations;
+    if (currentCap === 0 || projectCap < currentCap) merged.hardMaxIterations = projectCap;
+  }
+
+  return merged;
 }
 
 /**
