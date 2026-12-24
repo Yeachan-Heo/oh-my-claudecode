@@ -26,6 +26,7 @@ describe('session-start.mjs detached update-cache refresh', () => {
   let nonWorkspace: string;
   let hangingServer: TcpServer | null = null;
   let fakeRegistry: HttpServer | null = null;
+  let fakeRegistryRequests = 0;
 
   beforeEach(() => {
     tempDir = mkdtempSync(join(tmpdir(), 'omc-update-refresh-'));
@@ -83,7 +84,9 @@ describe('session-start.mjs detached update-cache refresh', () => {
 
   /** A local registry that answers the /latest requests both checks make. */
   async function startFakeRegistry(version: string): Promise<string> {
+    fakeRegistryRequests = 0;
     const server = createHttpServer((_req, res) => {
+      fakeRegistryRequests += 1;
       res.writeHead(200, { 'content-type': 'application/json' });
       res.end(JSON.stringify({ version }));
     });
@@ -160,6 +163,23 @@ describe('session-start.mjs detached update-cache refresh', () => {
     expect(readdirSync(nonWorkspace)).toEqual([]);
     expect(existsSync(join(configDir, '.omc', 'state'))).toBe(false);
     expect(existsSync(join(configDir, '.omc', 'sessions'))).toBe(false);
+  });
+
+  it('does not spawn a detached refresh child when OMC_HOOK_BACKGROUND_CHILD is already set', async () => {
+    const registryBase = await startFakeRegistry('9.9.9');
+    const result = spawnSync(NODE, [SCRIPT_PATH], {
+      input: JSON.stringify({ hook_event_name: 'SessionStart', session_id: 'refresh-child-guard', cwd: nonWorkspace }),
+      encoding: 'utf-8',
+      env: { ...baseEnv(registryBase), OMC_HOOK_BACKGROUND_CHILD: '1' },
+      timeout: 15000,
+    });
+
+    expect(result.status).toBe(0);
+    await new Promise(resolve => setTimeout(resolve, 1000));
+    expect(fakeRegistryRequests).toBe(0);
+
+    const cached = JSON.parse(readFileSync(cachePath, 'utf-8')) as Record<string, unknown>;
+    expect(cached.claudeCodeLatestVersion).toBeUndefined();
   });
 
   describe('--refresh-update-cache child mode', () => {

@@ -5,9 +5,10 @@ import { randomUUID } from 'node:crypto';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { provisionStandaloneStateLockBridge } from '../index.js';
-// @ts-expect-error Standalone hook runtime source is intentionally JavaScript-only.
 import { publishCacheOccupancy } from '../../../scripts/lib/cache-occupancy.mjs';
 import { copyHookLibDir } from '../../__tests__/helpers/hook-lib.js';
+import { getOmcRoot } from '../../lib/worktree-paths.js';
+import { makeRepo } from '../../operate/__tests__/helpers.js';
 
 const REPO_ROOT = resolve(join(__dirname, '..', '..', '..'));
 const TEMPLATE_ROOT = mkdtempSync(join(tmpdir(), 'omc-session-start-template-'));
@@ -22,6 +23,35 @@ const NODE = process.execPath;
 
 afterAll(() => {
   rmSync(TEMPLATE_ROOT, { recursive: true, force: true });
+});
+
+describe('standalone SessionEnd template', () => {
+  it('removes the SessionStart marker of the session that ends, and keeps the marker of another session', () => {
+    const repo = makeRepo('session-end-template');
+    try {
+      const omcRoot = getOmcRoot(repo);
+      const markerOf = (sessionId: string) => join(omcRoot, 'state', 'sessions', sessionId, 'session-started.json');
+      for (const sessionId of ['sess-ended', 'sess-other']) {
+        mkdirSync(join(omcRoot, 'state', 'sessions', sessionId), { recursive: true });
+        writeFileSync(markerOf(sessionId), JSON.stringify({ session_id: sessionId, started_at: new Date().toISOString() }));
+      }
+      // No factory chain ledger exists in this project: the marker is removed all the same.
+      const env: Record<string, string> = { ...(process.env as Record<string, string>), HOME: repo, USERPROFILE: repo };
+      delete env.OMC_STATE_DIR;
+      delete env.CLAUDE_PLUGIN_ROOT;
+      execFileSync(NODE, [join(TEMPLATE_HOOKS_ROOT, 'session-end.mjs')], {
+        cwd: repo,
+        input: JSON.stringify({ hook_event_name: 'SessionEnd', session_id: 'sess-ended', cwd: repo }),
+        env,
+        encoding: 'utf-8',
+        timeout: 30000,
+      });
+      expect(existsSync(markerOf('sess-ended'))).toBe(false);
+      expect(existsSync(markerOf('sess-other'))).toBe(true);
+    } finally {
+      rmSync(repo, { recursive: true, force: true });
+    }
+  });
 });
 
 function startPostToolFailureLockHolder(statePath: string) {

@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeEach, afterEach } from 'vitest';
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { mkdirSync, writeFileSync, rmSync } from 'fs';
 import { join } from 'path';
 import { tmpdir } from 'os';
@@ -87,5 +87,48 @@ Test content for ${name}.
 
     // High quality should be first
     expect(matches[0].metadata.id).toBe('high-quality');
+  });
+
+  describe('OMC_TRUST_PROJECT_SKILLS', () => {
+    afterEach(() => {
+      vi.unstubAllEnvs();
+    });
+
+    it('keeps project skills in matching when the switch is unset', () => {
+      createSkillFile('trusted-skill', { id: 'trusted-skill', triggers: ['zzz-trusted-trigger'] });
+
+      const matches = findMatchingSkills('zzz-trusted-trigger', projectRoot);
+
+      expect(matches.map(s => s.metadata.id)).toContain('trusted-skill');
+    });
+
+    it('does not match project skills when the switch is 0, but still loads them', () => {
+      vi.stubEnv('OMC_TRUST_PROJECT_SKILLS', '0');
+      createSkillFile('untrusted-skill', { id: 'untrusted-skill', triggers: ['zzz-untrusted-trigger'] });
+
+      const matches = findMatchingSkills('zzz-untrusted-trigger', projectRoot);
+      const loaded = loadAllSkills(projectRoot);
+
+      expect(matches.map(s => s.metadata.id)).not.toContain('untrusted-skill');
+      expect(loaded.map(s => s.metadata.id)).toContain('untrusted-skill');
+    });
+
+    it('does not match project skills when the switch is false', () => {
+      vi.stubEnv('OMC_TRUST_PROJECT_SKILLS', 'false');
+      createSkillFile('untrusted-false', { id: 'untrusted-false', triggers: ['zzz-false-trigger'] });
+
+      const matches = findMatchingSkills('zzz-false-trigger', projectRoot);
+
+      expect(matches.map(s => s.metadata.id)).not.toContain('untrusted-false');
+    });
+
+    it.each(['FALSE', ' 0 ', 'off', 'no'])('does not match project skills when the switch is %j', (value) => {
+      vi.stubEnv('OMC_TRUST_PROJECT_SKILLS', value);
+      createSkillFile('untrusted-spelling', { id: 'untrusted-spelling', triggers: ['zzz-spelling-trigger'] });
+
+      const matches = findMatchingSkills('zzz-spelling-trigger', projectRoot);
+
+      expect(matches.map(s => s.metadata.id)).not.toContain('untrusted-spelling');
+    });
   });
 });

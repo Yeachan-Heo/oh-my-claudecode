@@ -68,7 +68,7 @@
  * LONG_LINE.
  *
  * Binding prohibitions (OMC_JEV_COMPACT_BINDING=active; any mode). When the built-in summary runs, the blocks of the user's rows that carry a prohibition marker
- * (OMC_JEV_COMPACT_BINDING_MARKERS; default: do not, don't, never, must not) are written before it runs to <state dir>/compaction-binding/<session>--<agent or main>.json:
+ * (OMC_JEV_COMPACT_BINDING_MARKERS; default: do not, don't, never, must not) are written before it runs to <state dir>/compaction-binding/<session>.<agent or main>.json:
  * the newest 40, each cut to 300 characters, none that secret masking would change. scripts/lib/jev-compaction-state.mjs puts them into the context of the next
  * SessionStart and removes the file. The record gets `binding_saved` (the count of blocks written).
  *
@@ -122,9 +122,11 @@
  * and the one before the module's own request to compact fill them earlier. `shadow` asks, counts and writes the verdict files but changes nothing; `active`
  * acts only while the point itself is active. OMC_JEV_COMPACT_VERDICTS=off asks no question, OMC_JEV_COMPACT_BLOCK_QUESTIONS=shared states the wording of the
  * question once per request, OMC_JEV_COMPACT_WINDOW_CHARS sets the window of Jev in bytes (8000 or more), OMC_JEV_COMPACT_FULL_INPUT=active bounds the user's
- * words in a request by that window alone, OMC_JEV_COMPACT_BLOCK_RETRY_MS (10 min) and OMC_JEV_COMPACT_BLOCK_RETRY_MAX_MS (6 h) bound the wait before a block whose request really went out and got no verdict is asked about again (the first interval is the base, then four times the last one, at most the cap; a request held back, skipped or cancelled is no attempt), and OMC_JEV_COMPACT_JEV_STAGES=active lets the verdicts decide what the stages of pasted text, long replies and agent messages to files decide by
+ * words in a request by that window alone and, in the scoring requests too, cuts the inputs and results of a batch to what fits the window (fitBatchTexts; the fixed
+ * lengths stand when nothing fits), OMC_JEV_COMPACT_BLOCK_RETRY_MS (10 min) and OMC_JEV_COMPACT_BLOCK_RETRY_MAX_MS (6 h) bound the wait before a block whose request really went out and got no verdict is asked about again (the first interval is the base, then four times the last one, at most the cap; a request held back, skipped or cancelled is no attempt), and OMC_JEV_COMPACT_JEV_STAGES=active lets the verdicts decide what the stages of pasted text, long replies and agent messages to files decide by
  * fixed lengths while the verdicts run (the agent trim stays). The record gets `blocks` (counts and levels) and, with the switch set while the blocks switch is not off, `jev_stages`; the
  * background and preflight passes write a `verdicts_fill` record. See the section "verdicts of Jev on blocks of text" below for the rules.
+ * OMC_JEV_CHECKPOINT=active writes a PreCompact-shaped checkpoint with the current work before each main-loop compaction (writeJevCheckpoint).
  *
  * Second round (with the verdicts applied and the token cascade): when the prediction is still above the target after the second pass of the cascade, the results Jev rated and the
  * blocks Jev kept (level 2-3) stand in one queue in the order of Jev's ratings and come down from the lowest until the target is reached (a result to a trace and then removed, a block to
@@ -253,6 +255,12 @@
  * tokensBefore and tokensAfter, and a manual or automatic cut under HOST_MIN_CUT goes to the host's summary (cut_below_host_min). Question naming
  * (OMC_JEV_COMPACT_QUESTION_NAME=1; unset: off): the score question names its result's key in state.results in its text.
  *
+ * /cut (OMC_CUT_COMMAND=1; unset: off, and the command is not registered). `/cut list` numbers the message groups of the conversation
+ * (scripts/lib/message-groups.mjs), `/cut 2-3` selects them, `/cut confirm` removes the selection in a plugin compaction of the user's own: no request to
+ * Jev, no built-in summary, and it does not need OMC_JEV. Its record (event `cut`) is written only while the compaction point is on: with the point
+ * off, no SessionStart reads the spool, so no record is written there. The host's command event is read as /cut from `cut` or `/cut`, its args as a string
+ * or as a list of words; the host contract for command.run and command.register is not documented by the host and is assumed as the module's own tests pin it.
+ *
  * Quiet: no $.ui.log; a toast only with OMC_JEV_COMPACT_TOAST=1. One JSON file per event goes to the
  * spool directory (<state dir>/compaction-spool, $.fs cannot append); the classic SessionStart hook
  * (scripts/lib/jev-compaction-state.mjs) moves those records to compaction.jsonl next to shadow.jsonl.
@@ -265,12 +273,14 @@
  * src/__tests__/jev-compaction-module.test.mjs locks their parity.
  */
 
-import { maskPrivateKeys, maskSecrets } from '../scripts/lib/jev-mask.mjs';
+import { derivedFormSource, driveForms, maskPrivateKeys, maskSecrets } from '../scripts/lib/jev-mask.mjs';
 import { RESIDUAL_SECRET, archiveMaskedLong, cleanForJevLong, maskResidualLines } from '../scripts/lib/jev-series-mask.mjs';
 import { BREAKER_MAX_SECONDS, BREAKER_SECONDS, JEV_POINTS, POINT_DEFAULT_EXCERPT_CHARS, PRIORITY_SHARE } from '../scripts/lib/jev-points.mjs';
 import { holdsPartOfKey, withheldText } from '../scripts/lib/jev-key-check.mjs';
 import { noulProbability, scoreOf as answerScore } from '../scripts/lib/jev-answers.mjs';
+import { CHECKPOINT_SUMMARY_PROMPT, CHECKPOINT_SYSTEM, CHECKPOINT_TURN_PREFIX_PROMPT, CHECKPOINT_UPDATE_PROMPT } from '../scripts/lib/jev-checkpoint-prompts.mjs';
 import { BINDING_HEADER, renderBinding } from '../scripts/lib/jev-binding.mjs';
+import { groupsDigest, messageGroups } from '../scripts/lib/message-groups.mjs';
 
 const POINT = 'compaction';
 // The last messages stay whole: the work in flight.
@@ -286,15 +296,46 @@ const CWD_MS = 200;
 // Up to BATCH * MAX_REQUESTS = 240 results are scored per compaction. A 40-question request took
 // 1.4-2.9 s against the production endpoint; the deadlines leave room for a slow answer and keep the
 // whole decision under TOTAL_MS, after which the built-in summary runs instead.
-const BATCH = 40;
+export const BATCH = 40;
 const MAX_REQUESTS = 6;
 const REQUEST_MS = 6000;
 // The window of Jev for the questions about blocks: the size in BYTES of the request body (UTF-8). The API refused a body of about 66 KB and took 56 KB, so 40000 stays
 // under it with room; a request refused as too large is asked again in half of it. OMC_JEV_COMPACT_WINDOW_CHARS (8000 or more) overrides it.
 const JEV_WINDOW_BYTES = 40000;
 const windowBytesOf = (cfg) => cfg?.windowChars ?? JEV_WINDOW_BYTES;
-// OMC_JEV_COMPACT_FULL_INPUT=active: the user's words in the header of a question about a block get a quarter of the window, bounded by it alone.
+// OMC_JEV_COMPACT_FULL_INPUT=active: the user's words in the header of a request (a question about a block or a scoring request) get a quarter of the window, bounded by it alone.
 const ownerLimitsOf = (cfg) => (cfg?.fullInput ? { chars: Math.floor(windowBytesOf(cfg) / 4), messages: Infinity } : undefined);
+// OMC_JEV_COMPACT_FULL_INPUT=active: bytes of the request body that the fitted pieces do not account for (keys, commas, the model name).
+const FULL_INPUT_SLACK_BYTES = 600;
+// OMC_JEV_COMPACT_FULL_INPUT=active: the characters each piece may take so that the pieces fit `budget` together. A piece shorter than its share stays whole and
+// leaves the rest to the longer ones.
+function fitShares(lengths, budget) {
+  const order = lengths.map((n, i) => i).sort((a, b) => lengths[a] - lengths[b]);
+  const shares = new Array(lengths.length);
+  let left = Math.max(0, budget);
+  order.forEach((i, k) => { shares[i] = Math.min(lengths[i], Math.floor(left / (order.length - k))); left -= shares[i]; });
+  return shares;
+}
+// OMC_JEV_COMPACT_FULL_INPUT=active: the inputs and the results of a batch cut to what fits the window of Jev together with the owner's words and the questions
+// (the size of the body in bytes of its JSON, measured, not estimated). `results` holds the requests' result objects; `inputs` and `texts` are the pieces in the
+// order of `keys`. A piece is cut by head and tail; a piece shorter than its share stays whole. Returns [{input, result}] in the order of `keys`, or undefined when
+// no cut fits (the fixed lengths then stand).
+function fitBatchTexts(cfg, user, keys, results, questions, inputs, texts) {
+  const frame = { task: user.task, ...(user.instructions ? { compact_instructions: user.instructions } : {}), results: Object.fromEntries(keys.map((key) => [key, { ...results[key], input: '', result: '' }])) };
+  const fixed = utf8Bytes(wellFormedBody({ model: cfg.model, state: frame, questions })) + FULL_INPUT_SLACK_BYTES;
+  const room = windowBytesOf(cfg) - fixed;
+  const pieces = [...inputs, ...texts];
+  const bytesOf = (t) => utf8Bytes(wellFormedBody(t));
+  let budget = room;
+  for (let round = 0; round < 6 && budget > 0; round += 1) {
+    const shares = fitShares(pieces.map((t) => t.length), budget);
+    const cut = pieces.map((t, i) => (t.length <= shares[i] ? t : headTail(t, Math.ceil((shares[i] * 2) / 3), Math.floor(shares[i] / 3))));
+    const bytes = cut.reduce((n, t) => n + bytesOf(t), 0);
+    if (bytes <= room) return keys.map((_, i) => ({ input: cut[i], result: cut[inputs.length + i] }));
+    budget = Math.floor(((budget * room) / bytes) * 0.95);
+  }
+  return undefined;
+}
 const TOTAL_MS = 8000;
 // Default share of the characters kept (OMC_JEV_COMPACT_TARGET, 0.1-0.9).
 const DEFAULT_TARGET = 0.5;
@@ -381,8 +422,30 @@ const USER_CHARS = 4000;
 // Text is cut before masking so a huge result or message costs bounded time; the cut keeps this much more
 // than the part that is used, so a secret that starts inside the used part is still seen whole.
 const MASK_SLACK_CHARS = 20000;
+// The characters of a serialised call input the state keeps (its input field).
+const STATE_INPUT_JSON_CHARS = STATE_INPUT_CHARS * 4 + MASK_SLACK_CHARS;
 const USER_MESSAGES = 3;
 const MIN_TURNS_BETWEEN = 5;
+// The checkpoint stage (OMC_JEV_COMPACT_CHECKPOINT): the model that writes the summary and its timeout; the characters of the conversation it reads.
+const CHECKPOINT_MODEL = 'sonnet';
+const CHECKPOINT_MS = 120000;
+const CHECKPOINT_INPUT_CHARS = 400000;
+// Output limits of the requests (one for a summary, two for a turn that is split: the history and the prefix of the turn).
+const CHECKPOINT_MAX_TOKENS = 6000;
+const CHECKPOINT_HISTORY_TOKENS = 4000;
+const CHECKPOINT_PREFIX_TOKENS = 2000;
+// The prediction of the checkpoint text that replaces the rows it covers (about 24 000 characters at RATE_NOTE).
+const CHECKPOINT_BUDGET_TOKENS = 9000;
+// The estimated tokens of the conversation the request sends; the characters are cut down until it fits, in at most CHECKPOINT_TRIES requests.
+const CHECKPOINT_INPUT_TOKENS = 150000;
+const CHECKPOINT_TRIES = 12;
+// The rows kept after the cut may take this share of the window at most (the limit the post-compaction prompt has to stay under).
+const CHECKPOINT_TAIL_SHARE = 0.3;
+const CHECKPOINT_PREVIOUS_CHARS = 24000;
+// The triggers the stage runs for. Chosen from the probe of the host: the automatic and the manual (`/compact`) compaction answer the target request.
+// A subagent and the plugin's own compaction stay out until their probe runs.
+const CHECKPOINT_TRIGGERS = ['manual', 'auto'];
+const CHECKPOINT_HEADER = "[compaction checkpoint, written by a model; the user's messages below are word for word]";
 const WINDOW_REFRESH_TURNS = 20;
 const CONFIG_TTL_MS = 30000;
 // A request batch counts when at least this share of its questions got a score.
@@ -534,7 +597,7 @@ const BINDING_INLINE = false;
 // The traces the module's own stages leave in a user row (an agent's message moved to a file, a removed item) are not the user's words either, but
 // only while one of those stages is on (OMC_JEV_COMPACT_AGENT_TRIM, _NOTIFICATIONS, _LONG_REPLIES, _PASTES): without them a row that opens with
 // one of these is the user's text, as before. The stages themselves always count them; readConfig adds them to the list userTask reads.
-const STAGE_NOT_USER_PREFIXES = ['[agent message moved at compaction', '[compacted] ', ...(BINDING_INLINE ? [BINDING_HEADER] : [])];
+const STAGE_NOT_USER_PREFIXES = ['[agent message moved at compaction', '[compacted] ', '[compaction checkpoint, written by a model', ...(BINDING_INLINE ? [BINDING_HEADER] : [])];
 const STAGE_NOT_USER = [...NOT_USER_PREFIXES, ...STAGE_NOT_USER_PREFIXES];
 // While the blocks act (readConfig: `blockTraces`) a row that opens with a moved block or the header of the trace files is no user's text either.
 const STAGE_NOT_USER_BLOCKS = [...STAGE_NOT_USER, '[block moved at compaction', '[compaction trace files: '];
@@ -608,21 +671,32 @@ const PRELUDES_MAX = 4;
 // .env name ends before such a delimiter, a glob or backup mark (* ~ #) or a dot that ends a sentence
 // (`/repo/.env:2:` of grep, "edit .env, then", "in `.env`."), not before a slash (a `.env/` directory). Every prefix
 // and suffix is bounded, so the check stays linear.
+// The match starts at the anchor; the bounded prefix before it is checked with a lookbehind, so an input with
+// millions of boundary characters and no secret path does not scan 80 characters from each of them.
 const SECRET_START = String.raw`(?:^|[\s"'\x60\\/=;|&<>()[\]{},:@*])`;
+const SECRET_BOUNDARY = String.raw`[\s"'\x60\\/=;|&<>()[\]{},:@*]`;
 const SECRET_NAME = String.raw`[^\s"'\x60\\/=;|&<>()[\]{},:@*]`;
 const SECRET_FILE = String.raw`[^\s"'\x60\\/;|&<>()[\]{},:]`;
 const SECRET_ENV = String.raw`\.env(?:rc)?(?:[._-](?!example(?![a-z0-9]))[a-z0-9]+){0,4}(?=$|[\s"'\x60;|&<>()[\]{},:!?*~#]|\.(?![a-z0-9_-]))`;
+const boundedBefore = (anchor, prefix, next = '') =>
+  `${anchor}${next ? `(?=${next})` : ''}(?:(?<=${SECRET_BOUNDARY}${prefix}${anchor})|(?<=^${prefix}${anchor}))`;
+const PATH_PREFIX = String.raw`[^\s"'\\/]{0,80}`;
+const SSH_ANCHOR = String.raw`\.ssh`;
+const AWS_ANCHOR = String.raw`\.aws`;
+const ID_ANCHOR = String.raw`id_(?:rsa|dsa|ecdsa|ed25519)`;
+const ENV_NAME_ANCHOR = String.raw`(?:prod|production|dev|development|staging|stage|test|local|secrets?|private|credentials?|app|docker|db|database|api|backup|bak|copy|old|orig|save|[-_0-9])`;
+const ENV_NAME_PREFIX = String.raw`[^\s"'\x60\\/=;|&<>()[\]{},:@*.]{0,80}`;
 const SECRET_PATH = new RegExp([
-  String.raw`[\\/][^\s"'\\/]{0,80}\.ssh(?:(?:[^a-z\s"'\\/]|bak|backup|old|orig|save|copy|prev|new|tmp|temp|keys?|archive)[^\s"'\\/]{0,80})?[\\/]+(?!known_hosts|authorized_keys|(?:config|environment|rc)(?!${SECRET_FILE})|config\.d[\\/])(?!${SECRET_FILE}{0,255}\.pub(?!${SECRET_FILE}))${SECRET_FILE}+`,
-  `${SECRET_START}${SECRET_NAME}{0,80}id_(?:rsa|dsa|ecdsa|ed25519)(?![a-z])(?!${SECRET_NAME}{0,80}\\.pub(?!${SECRET_NAME}))`,
+  `${boundedBefore(SSH_ANCHOR, PATH_PREFIX)}${String.raw`(?:(?:[^a-z\s"'\\/]|bak|backup|old|orig|save|copy|prev|new|tmp|temp|keys?|archive)[^\s"'\\/]{0,80})?[\\/]+(?!known_hosts|authorized_keys|(?:config|environment|rc)(?!${SECRET_FILE})|config\.d[\\/])(?!${SECRET_FILE}{0,255}\.pub(?!${SECRET_FILE}))${SECRET_FILE}+`}`,
+  `${boundedBefore(ID_ANCHOR, `${SECRET_NAME}{0,80}`)}${String.raw`(?![a-z])(?!${SECRET_NAME}{0,80}\.pub(?!${SECRET_NAME}))`}`,
   String.raw`\.git-credentials\b`,
-  String.raw`[\\/]\.config[\\/]+gh[\\/]+hosts\.ya?ml\b`,
+  String.raw`${SECRET_START}\.config[\\/]+gh[\\/]+hosts\.ya?ml\b`,
   String.raw`\.credentials\.json\b`,
-  String.raw`[\\/][^\s"'\\/]{0,80}\.aws[^\s"'\\/]{0,80}[\\/]+credentials\b`,
-  `${SECRET_START}${SECRET_NAME}{0,80}[._]netrc\\b`,
+  `${boundedBefore(AWS_ANCHOR, PATH_PREFIX)}${PATH_PREFIX}${String.raw`[\\/]+credentials\b`}`,
+  `${boundedBefore('netrc', `${SECRET_NAME}{0,80}[._]`)}${String.raw`\b`}`,
   `${SECRET_START}${SECRET_ENV}`,
   // a named env file (prod.env, backup.env, my-app.env, x_1.env); its prefix has no dot, so code such as ctx.app.env is not one
-  `${SECRET_START}[^\\s"'\\x60\\\\/=;|&<>()[\\]{},:@*.]{0,80}(?:prod|production|dev|development|staging|stage|test|local|secrets?|private|credentials?|app|docker|db|database|api|backup|bak|copy|old|orig|save|[-_0-9])${SECRET_ENV}`,
+  `${boundedBefore(ENV_NAME_ANCHOR, ENV_NAME_PREFIX, String.raw`\.env`)}${SECRET_ENV}`,
 ].join('|'), 'i');
 // Fields that name a path or run a command, in any tool (built-in or MCP).
 const PATH_FIELDS = ['file_path', 'notebook_path', 'path', 'command'];
@@ -677,10 +751,13 @@ export function isLoopbackJevEndpoint(endpoint) {
   return (url.protocol === 'http:' || url.protocol === 'https:') && (url.hostname === '127.0.0.1' || url.hostname === '[::1]');
 }
 
-/** Mirror of parseJevEnv(POINT) in scripts/jev-resolve.mjs for a named-only point: a key or a loopback endpoint enables it. */
-export function pointMode(raw, key, endpoint) {
+/**
+ * Mirror of parseJevEnv(POINT) in scripts/jev-resolve.mjs for a named-only point: a key or a loopback endpoint enables it.
+ * strict is OMC_JEV_SESSION_STRICT=1, the same two readings as parseJevEnv: released (default) and strict.
+ */
+export function pointMode(raw, key, endpoint, strict = false) {
   const value = String(raw ?? '').trim();
-  if ((!key && !isLoopbackJevEndpoint(endpoint)) || value === 'off') return 'off';
+  if ((!key && !isLoopbackJevEndpoint(endpoint)) || (strict ? value.toLowerCase() : value) === 'off') return 'off';
   let listed = false;
   let active = false;
   let off = false;
@@ -690,16 +767,23 @@ export function pointMode(raw, key, endpoint) {
     if (!token) continue;
     const colon = token.lastIndexOf(':');
     const name = colon === -1 ? token : token.slice(0, colon);
+    const suffix = colon === -1 ? '' : token.slice(colon + 1);
+    const offSuffix = suffix.trim().toLowerCase(); // `point: off` is off, with the spaces trimmed as parseJevEnv does
+    const modifier = strict ? offSuffix : suffix.toLowerCase();
+    // Strict: only active, shadow and off are modifiers; an entry with any other suffix is ignored (as parseJevEnv).
+    if (strict && colon !== -1 && !['active', 'shadow', 'off'].includes(modifier)) continue;
     if (name !== POINT) continue;
-    explicitShadow = colon !== -1 && token.slice(colon + 1) === 'shadow';
-    if (colon !== -1 && token.slice(colon + 1).trim().toLowerCase() === 'off') {
+    explicitShadow = modifier === 'shadow';
+    if (offSuffix === 'off') {
       off = true;
       active = false;
       continue;
     }
     off = false;
     listed = true;
-    if (colon !== -1 && token.slice(colon + 1) === 'active') active = true;
+    // Strict: the last entry of the name decides, so a bare entry after point:active clears the activation.
+    if (modifier === 'active') active = true;
+    else if (strict) active = false;
   }
   if (off || !listed) return 'off';
   if (explicitShadow) active = false;
@@ -814,11 +898,14 @@ function freshState() {
     // Requests of the module waiting for an answer right now, for OMC_JEV_COMPACT_MAX_PARALLEL: one slot per request, taken before the call and returned when the response promise settles or its caller's deadline passes, whichever comes first, with or without the limit (so a limit set later counts the open ones); a request over the limit waits for a slot within the deadline its caller passes (the request's own timeout capped by the deadline of the pass).
     parallelOpen: 0, parallelWake: [],
     turnCount: 0, lastAttempt: -Infinity, hostCannot: false, compactWindow: undefined, windowTurn: -Infinity,
+    checkpointTurn: undefined, checkpointInFlight: 0,
     cachedConfig: undefined, cachedAt: -Infinity, growthArmed: false, growthBase: undefined, skipBase: undefined, ownCompactInFlight: false,
     batchRefusedUntil: new Map(), pendingAfter: undefined, moduleRev: undefined, agentChecked: undefined,
     regret: undefined, regretPins: [], // the regret watch of the last compaction, and the keys it pinned for the next one (regretWatch)
     blockVerdicts: new Map(), blockHeld: new Map(), blockBackground: { busy: false, at: -Infinity, run: undefined, stop: false },
     blockAsk: new Map(), // per session and per block: the failed attempts of the question and when the block may be asked about again (the host process keeps the module for the whole session, so no file is needed)
+    // /cut: the list of the conversation (its digest and groups), the selected group ids, and the plan that the next plugin compaction takes once.
+    cut: undefined, cutSelection: undefined, cutPlan: undefined,
   };
 }
 let session = freshState();
@@ -833,22 +920,208 @@ export const blockedReasonOf = ($, cfg) => blockedReason($, cfg, Date.now(), und
 export const admissionForTests = { admit: admitRequest, giveBack: releaseAdmission, settled: () => session.sharedQueue };
 
 // The variables that decide the mode of the point: readConfig fills them from the settings first, and the gap check below leaves them out.
-const MODE_ENV_KEYS = new Set(['OMC_JEV', 'TYPESAFE_API_KEY', 'OMC_JEV_ENDPOINT']);
+const MODE_ENV_KEYS = new Set(['OMC_JEV', 'OMC_JEV_SESSION_STRICT', 'TYPESAFE_API_KEY', 'OMC_JEV_ENDPOINT']);
 // A variable takes the settings value when the process leaves it unset, or sets a Jev variable (OMC_JEV*) to an empty string. The key is not such a
 // variable: TYPESAFE_API_KEY does not start with OMC_JEV, so a blank key stays blank whatever the endpoint is (the same rule as jevEnvironment in
 // src/hooks/jev/live-state.ts, which takes the settings value for every other blank Jev variable).
 const takesSettingsValue = (name, value) => value === undefined || (value === '' && name.startsWith('OMC_JEV'));
+// The endpoint profile names, its key slots, its registry file and the shared breaker: hookJevProfile reads them before the mode, so a gap takes the
+// settings' env value first, by the rule of takesSettingsValue.
+const PROFILE_ENV_KEYS = ['OMC_JEV_ENDPOINT_PROFILE', 'OMC_JEV_FALLBACK_PROFILE', 'OMC_ENDPOINT_PROFILES_FILE', 'OMC_ENDPOINT_KEY_1', 'OMC_ENDPOINT_KEY_2', 'OMC_ENDPOINT_KEY_3', 'OMC_ENDPOINT_KEY_4', 'OMC_ENDPOINT_KEY_5', 'OMC_ENDPOINT_KEY_6', 'OMC_ENDPOINT_KEY_7', 'OMC_ENDPOINT_KEY_8', 'OMC_JEV_BREAKER', 'OMC_JEV_BREAKER_DIR'];
 
 // Configuration from the process environment, with the settings' env as a fallback for a host that did
 // not put it into its environment. $.env.get takes literal names only. Without a state directory
 // nothing is written.
+// The endpoint profile of OMC_JEV_ENDPOINT_PROFILE, and the fallback of OMC_JEV_FALLBACK_PROFILE while the shared breaker
+// of the primary endpoint is open. Mirror of scripts/lib/jev-profile.mjs: this module imports no other file, so the selection is
+// copied here, and src/__tests__/jev-endpoint-profile.test.mjs pins both to the same answers.
+const JEV_PROFILE_PRESETS = { openrouter: 'https://openrouter.ai/api/v1', gemini: 'https://generativelanguage.googleapis.com/v1beta/openai', ollama: 'http://127.0.0.1:11434/v1', lmstudio: 'http://127.0.0.1:1234/v1', vllm: 'http://127.0.0.1:8000/v1' };
+const nonBlank = (value) => String(value ?? '').trim() !== '';
+
+// Strips the comments of a JSONC text (the rule of stripJsoncComments in scripts/provider/lib/profile.cjs).
+function stripJsoncText(content) {
+  let out = '';
+  let i = content.charCodeAt(0) === 0xfeff ? 1 : 0;
+  while (i < content.length) {
+    if (content[i] === '/' && content[i + 1] === '/') {
+      while (i < content.length && content[i] !== '\n') i++;
+    } else if (content[i] === '/' && content[i + 1] === '*') {
+      const end = content.indexOf('*/', i + 2);
+      if (end < 0) throw new SyntaxError('Unterminated JSONC block comment');
+      i = end + 2;
+      out += ' ';
+    } else if (content[i] === '"') {
+      let j = i + 1;
+      while (j < content.length && content[j] !== '"') j += content[j] === '\\' ? 2 : 1;
+      out += content.slice(i, j + 1);
+      i = j + 1;
+    } else {
+      out += content[i++];
+    }
+  }
+  return out;
+}
+
+// The keys a profile may send, by the rule of keysFor in scripts/lib/endpoint-profiles.mjs.
+function jevKeysFor(profile, env, role) {
+  const valueAt = (slot) => {
+    const value = String(env[`OMC_ENDPOINT_KEY_${slot}`] ?? '').trim();
+    return value ? { slot, value } : null;
+  };
+  if (profile.keySlots === null) {
+    // The loopback address comes first, as in keysFor: an ambiguous pool is not an error for it.
+    if (role === 'fallback' || isLoopbackJevEndpoint(profile.baseUrl)) return [];
+    const all = [];
+    for (let slot = 1; slot <= 8; slot += 1) {
+      const key = valueAt(slot);
+      if (key) all.push(key);
+    }
+    if (all.length >= 2) throw Object.assign(new Error('ambiguous keys'), { code: 'key_pool_ambiguous' });
+    return all;
+  }
+  if (isLoopbackJevEndpoint(profile.baseUrl)) return [];
+  return profile.keySlots.map(valueAt).filter(Boolean);
+}
+
+const JEV_PROFILE_KINDS = ['openai-chat', 'jev'];
+const JEV_PROFILE_KEY_SLOTS = 8;
+const JEV_PROFILE_LOOPBACK_NAMES = new Set(['127.0.0.1', 'localhost', '[::1]']);
+// The field rules of resolveProfile in scripts/lib/endpoint-profiles.mjs: extraBody carries no key or request field, batchSize is 1 to 32.
+const JEV_PROFILE_MAX_BATCH = 32;
+const JEV_PROFILE_CREDENTIAL_KEY = /key|token|secret|authorization/i;
+const JEV_PROFILE_REQUEST_FIELDS = new Set(['model', 'models', 'messages', 'stream', 'max_tokens', 'max_completion_tokens']);
+
+// The address rule of checkBaseUrl in scripts/lib/endpoint-profiles.mjs: https, or http on a loopback name; no user info.
+function jevBaseUrl(text) {
+  const url = new URL(text);
+  if (url.username || url.password) throw new Error('baseUrl carries user info');
+  if (url.protocol !== 'https:' && !(url.protocol === 'http:' && JEV_PROFILE_LOOPBACK_NAMES.has(url.hostname))) {
+    throw new Error('baseUrl must be https, or http on a loopback name');
+  }
+  return text.replace(/\/+$/, '');
+}
+
+// One named profile of a registry text, reduced to the fields the selection reads. The rules of parseEndpointRegistry in
+// scripts/lib/endpoint-profiles.mjs are applied in the same order to the fields that decide the selection, so a profile the
+// scripts refuse is refused here too (registry_invalid). Null when the name is not defined.
+function jevRegistryProfile(text, name) {
+  const doc = JSON.parse(stripJsoncText(text));
+  if (!doc || typeof doc !== 'object' || !doc.profiles || typeof doc.profiles !== 'object' || !Object.hasOwn(doc.profiles, name)) return null;
+  const raw = doc.profiles[name];
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) throw new Error('profile must be an object');
+  const kind = raw.kind ?? 'openai-chat';
+  if (!JEV_PROFILE_KINDS.includes(kind)) throw new Error('profile kind is unknown');
+  if (raw.preset !== undefined && !Object.hasOwn(JEV_PROFILE_PRESETS, raw.preset)) throw new Error('profile preset is unknown');
+  const address = raw.baseUrl ?? (raw.preset !== undefined ? JEV_PROFILE_PRESETS[raw.preset] : undefined);
+  if (typeof address !== 'string') throw new Error('profile needs baseUrl');
+  const baseUrl = jevBaseUrl(address);
+  const models = Array.isArray(raw.model) ? raw.model : [raw.model];
+  if (models.length === 0 || models.length > 8 || !models.every((m) => typeof m === 'string' && m.trim() !== '')) throw new Error('profile needs model');
+  let keySlots = null;
+  if (raw.keySlots !== undefined) {
+    const ok = Array.isArray(raw.keySlots) && raw.keySlots.length > 0 && raw.keySlots.every((n) => Number.isInteger(n) && n >= 1 && n <= JEV_PROFILE_KEY_SLOTS);
+    if (!ok || new Set(raw.keySlots).size !== raw.keySlots.length) throw new Error('profile keySlots are not unique slots');
+    keySlots = [...raw.keySlots];
+  }
+  const extraBody = raw.extraBody ?? {};
+  if (extraBody === null || typeof extraBody !== 'object' || Array.isArray(extraBody)) throw new Error('profile extraBody must be an object');
+  for (const field of Object.keys(extraBody)) {
+    if (JEV_PROFILE_CREDENTIAL_KEY.test(field) || JEV_PROFILE_REQUEST_FIELDS.has(field)) throw new Error('profile extraBody field is not allowed');
+  }
+  if (raw.reasoningEffort !== undefined && !(typeof raw.reasoningEffort === 'string' && /^[a-z]{1,16}$/.test(raw.reasoningEffort))) throw new Error('profile reasoningEffort is not a word');
+  const batchSize = raw.batchSize ?? 1;
+  if (!Number.isInteger(batchSize) || batchSize < 1 || batchSize > JEV_PROFILE_MAX_BATCH) throw new Error('profile batchSize is out of range');
+  if (raw.remoteOk !== undefined && typeof raw.remoteOk !== 'boolean') throw new Error('profile remoteOk is not a boolean');
+  return { kind, baseUrl, model: models[0], keySlots };
+}
+
+function pickJevProfile(env, registryText, name, role) {
+  if (registryText === undefined) return { reason: 'no_registry' };
+  if (registryText === null) return { reason: 'registry_invalid' };
+  let profile;
+  try {
+    profile = jevRegistryProfile(registryText, name);
+  } catch {
+    return { reason: 'registry_invalid' };
+  }
+  if (!profile) return { reason: 'profile_missing' };
+  if (profile.kind !== 'jev') return { reason: 'profile_kind' };
+  let keys;
+  try {
+    keys = jevKeysFor(profile, env, role);
+  } catch (error) {
+    return { reason: error.code ?? 'key_pool_ambiguous' };
+  }
+  return { endpoint: profile.baseUrl, model: profile.model, key: keys[0]?.value, profile: name };
+}
+
+/** The endpoint, model and key of the Jev requests. Mirror of resolveJevProfile in scripts/lib/jev-profile.mjs. */
+export function resolveJevProfile(env, registryText, breakerOpen) {
+  const base = { endpoint: env.OMC_JEV_ENDPOINT || DEFAULT_ENDPOINT, model: String(env.OMC_JEV_MODEL ?? '').trim() || JEV_MODEL, key: env.TYPESAFE_API_KEY || undefined };
+  const primary = nonBlank(env.OMC_JEV_ENDPOINT_PROFILE) ? String(env.OMC_JEV_ENDPOINT_PROFILE).trim() : undefined;
+  const fallback = nonBlank(env.OMC_JEV_FALLBACK_PROFILE) ? String(env.OMC_JEV_FALLBACK_PROFILE).trim() : undefined;
+  if (!primary && !fallback) return base;
+  let fallbackReason;
+  if (breakerOpen && fallback) {
+    const chosen = pickJevProfile(env, registryText, fallback, 'fallback');
+    if (chosen.profile) return chosen;
+    fallbackReason = chosen.reason;
+  }
+  // With no primary, a fallback that cannot be used is the only named profile: its failure is reported, the default address gets nothing.
+  if (!primary) return fallbackReason ? { ...base, key: undefined, reason: fallbackReason } : base;
+  const chosen = pickJevProfile(env, registryText, primary, 'primary');
+  // A named profile that cannot be used sends no key: the default endpoint must not get the Jev key for a text meant for the profile.
+  return chosen.profile ? chosen : { ...base, key: undefined, reason: chosen.reason };
+}
+
+// The overlay of the chosen profile on the mode's variables (undefined when no profile is chosen). The shared breaker of the
+// primary is read at the scope of the primary endpoint and key, as the resolver script does.
+async function hookJevProfile($, env) {
+  const primaryName = env.OMC_JEV_ENDPOINT_PROFILE;
+  const fallbackName = env.OMC_JEV_FALLBACK_PROFILE;
+  if (!nonBlank(primaryName) && !nonBlank(fallbackName)) return undefined;
+  // The variables the selection reads (the profile names, the key slots, the registry file, the shared breaker) come from readConfig, which fills them
+  // from the process or the settings' env block. XDG_CONFIG_HOME is read from the process only, as the scripts side reads it.
+  const profileEnv = { ...env, XDG_CONFIG_HOME: await $.env.get('XDG_CONFIG_HOME') };
+  // The registry path as scripts/lib/endpoint-profiles.mjs builds it: HOME, else the home directory of the OS (USERPROFILE on Windows).
+  // Without either there is no default file to read, and the selection reports no_registry instead of a path under "undefined".
+  const explicit = String(profileEnv.OMC_ENDPOINT_PROFILES_FILE ?? '').trim();
+  const home = String(profileEnv.HOME ?? '').trim() || (profileEnv.OS === 'Windows_NT' ? String(profileEnv.USERPROFILE ?? '').trim() : '');
+  const configHome = String(profileEnv.XDG_CONFIG_HOME ?? '').trim() || (home ? `${slash(home)}/.config` : '');
+  const path = explicit || (configHome ? `${slash(configHome)}/claude-omc/endpoints.jsonc` : '');
+  // undefined when the file does not exist; null when it exists and cannot be read (a directory, no read permission), which is registry_invalid as in the scripts.
+  let text;
+  try {
+    text = path && (await $.fs.exists(path)) ? String(await $.fs.read(path)) : undefined;
+  } catch {
+    text = path ? null : undefined;
+  }
+  let chosen = resolveJevProfile(profileEnv, text, false);
+  if (nonBlank(fallbackName)) {
+    const home = profileEnv.OS === 'Windows_NT' ? profileEnv.USERPROFILE || profileEnv.HOME : profileEnv.HOME;
+    const primaryEnv = { ...profileEnv, OMC_JEV_ENDPOINT: chosen.endpoint, TYPESAFE_API_KEY: chosen.key ?? '' };
+    const shared = await sharedSettings(primaryEnv, chosen.endpoint, home);
+    if (await readSharedBreaker($, shared, Date.now())) {
+      const fallbackChosen = resolveJevProfile(profileEnv, text, true);
+      // A fallback with no key is not taken (as selectJevProfile): the primary stays, and its open breaker holds the requests back.
+      if (fallbackChosen.reason || fallbackChosen.key || isLoopbackJevEndpoint(fallbackChosen.endpoint)) chosen = fallbackChosen;
+    }
+  }
+  // A profile that cannot be used turns Jev off (the same as jevEnvWithProfile in scripts/lib/jev-profile.mjs).
+  if (chosen.reason) return { OMC_JEV: 'off', TYPESAFE_API_KEY: '' };
+  if (!chosen.profile) return undefined;
+  return { OMC_JEV_ENDPOINT: chosen.endpoint, OMC_JEV_MODEL: chosen.model, TYPESAFE_API_KEY: chosen.key ?? '' };
+}
+
 export async function readConfig($) {
   const env = {
     OMC_JEV: await $.env.get('OMC_JEV'),
+    OMC_JEV_SESSION_STRICT: await $.env.get('OMC_JEV_SESSION_STRICT'),
     TYPESAFE_API_KEY: await $.env.get('TYPESAFE_API_KEY'),
     OMC_JEV_ENDPOINT: await $.env.get('OMC_JEV_ENDPOINT'),
     OMC_JEV_MODEL: await $.env.get('OMC_JEV_MODEL'),
     OMC_JEV_LOG_DIR: await $.env.get('OMC_JEV_LOG_DIR'),
+    OMC_OFF_RECORD: await $.env.get('OMC_OFF_RECORD'),
     OMC_JEV_MAX_REQUESTS: await $.env.get('OMC_JEV_MAX_REQUESTS'),
     OMC_JEV_EXCERPT_CHARS_COMPACTION: await $.env.get('OMC_JEV_EXCERPT_CHARS_COMPACTION'),
     OMC_JEV_COMPACT_AT_PERCENT: await $.env.get('OMC_JEV_COMPACT_AT_PERCENT'),
@@ -866,6 +1139,7 @@ export async function readConfig($) {
     OMC_JEV_COMPACT_NOTIFICATIONS: await $.env.get('OMC_JEV_COMPACT_NOTIFICATIONS'),
     OMC_JEV_COMPACT_HOOK_ROWS: await $.env.get('OMC_JEV_COMPACT_HOOK_ROWS'),
     OMC_JEV_COMPACT_SHORT_TAIL: await $.env.get('OMC_JEV_COMPACT_SHORT_TAIL'),
+    OMC_JEV_COMPACT_THINKING_SUMMARY: await $.env.get('OMC_JEV_COMPACT_THINKING_SUMMARY'),
     CLAUDE_CODE_AUTO_COMPACT_WINDOW: await $.env.get('CLAUDE_CODE_AUTO_COMPACT_WINDOW'),
     CLAUDE_CONFIG_DIR: await $.env.get('CLAUDE_CONFIG_DIR'),
     OMC_JEV_COMPACT_PRIVATE_PATHS: await $.env.get('OMC_JEV_COMPACT_PRIVATE_PATHS'),
@@ -898,14 +1172,32 @@ export async function readConfig($) {
     OMC_JEV_COMPACT_OWNER_TAIL_AGENTS: await $.env.get('OMC_JEV_COMPACT_OWNER_TAIL_AGENTS'),
     OMC_JEV_COMPACT_OWNER_TAIL_OVERFLOW: await $.env.get('OMC_JEV_COMPACT_OWNER_TAIL_OVERFLOW'),
     OMC_JEV_COMPACT_JEV_STAGES: await $.env.get('OMC_JEV_COMPACT_JEV_STAGES'),
+    OMC_JEV_COMPACT_CHECKPOINT: await $.env.get('OMC_JEV_COMPACT_CHECKPOINT'),
+    OMC_JEV_COMPACT_CHECKPOINT_MODEL: await $.env.get('OMC_JEV_COMPACT_CHECKPOINT_MODEL'),
+    OMC_JEV_COMPACT_CHECKPOINT_MS: await $.env.get('OMC_JEV_COMPACT_CHECKPOINT_MS'),
+    OMC_JEV_COMPACT_CHECKPOINT_INPUT_CHARS: await $.env.get('OMC_JEV_COMPACT_CHECKPOINT_INPUT_CHARS'),
     OMC_JEV_COMPACT_REGRET: await $.env.get('OMC_JEV_COMPACT_REGRET'),
+    OMC_JEV_CHECKPOINT: await $.env.get('OMC_JEV_CHECKPOINT'),
     OMC_JEV_BREAKER: await $.env.get('OMC_JEV_BREAKER'),
     OMC_JEV_MAX_RPM: await $.env.get('OMC_JEV_MAX_RPM'),
     OMC_JEV_BREAKER_DIR: await $.env.get('OMC_JEV_BREAKER_DIR'),
+    OMC_JEV_ENDPOINT_PROFILE: await $.env.get('OMC_JEV_ENDPOINT_PROFILE'),
+    OMC_JEV_FALLBACK_PROFILE: await $.env.get('OMC_JEV_FALLBACK_PROFILE'),
+    OMC_ENDPOINT_PROFILES_FILE: await $.env.get('OMC_ENDPOINT_PROFILES_FILE'),
+    OMC_ENDPOINT_KEY_1: await $.env.get('OMC_ENDPOINT_KEY_1'),
+    OMC_ENDPOINT_KEY_2: await $.env.get('OMC_ENDPOINT_KEY_2'),
+    OMC_ENDPOINT_KEY_3: await $.env.get('OMC_ENDPOINT_KEY_3'),
+    OMC_ENDPOINT_KEY_4: await $.env.get('OMC_ENDPOINT_KEY_4'),
+    OMC_ENDPOINT_KEY_5: await $.env.get('OMC_ENDPOINT_KEY_5'),
+    OMC_ENDPOINT_KEY_6: await $.env.get('OMC_ENDPOINT_KEY_6'),
+    OMC_ENDPOINT_KEY_7: await $.env.get('OMC_ENDPOINT_KEY_7'),
+    OMC_ENDPOINT_KEY_8: await $.env.get('OMC_ENDPOINT_KEY_8'),
     OS: await $.env.get('OS'),
     USERPROFILE: await $.env.get('USERPROFILE'),
     HOME: await $.env.get('HOME'),
   };
+  // Whether the process names the registry file itself (see the key slots below).
+  const registryFromProcess = env.OMC_ENDPOINT_PROFILES_FILE !== undefined;
   // The env block of the settings is read at most once per readConfig: both rounds below take their values from the same read, which
   // starts with the deadline of the round that needs it first. A read that fails or runs out of time gives no values, and it is not repeated.
   let settingsRead;
@@ -930,8 +1222,30 @@ export async function readConfig($) {
       for (const name of Object.keys(env)) if (takesSettingsValue(name, env[name]) && typeof fromSettings[name] === 'string') env[name] = fromSettings[name];
     }
   }
+  // The profile's variables are gaps the settings' env fills before the profile is chosen (the same read as the round above, with its 1 s deadline when
+  // it is the first). With Jev off the profile is not read at all.
+  const profileGaps = PROFILE_ENV_KEYS.filter((name) => takesSettingsValue(name, env[name]));
+  if (activation !== 'off' && profileGaps.length) {
+    const fromSettings = await settingsEnv(1000);
+    if (fromSettings) {
+      for (const name of profileGaps) if (typeof fromSettings[name] === 'string') env[name] = fromSettings[name];
+    }
+  }
+  // A registry file from the settings takes the settings' key slots, never the process's: a process key would go to an address the user did
+  // not set. Without a settings value a slot stays unset.
+  if (!registryFromProcess && env.OMC_ENDPOINT_PROFILES_FILE !== undefined) {
+    const fromSettings = await settingsEnv(1000);
+    for (const name of PROFILE_ENV_KEYS) {
+      if (name.startsWith('OMC_ENDPOINT_KEY_')) env[name] = typeof fromSettings?.[name] === 'string' ? fromSettings[name] : undefined;
+    }
+  }
+  // The endpoint profile (OMC_JEV_ENDPOINT_PROFILE, OMC_JEV_FALLBACK_PROFILE) replaces the address, model and key before the mode is read.
+  // With Jev off it is not read at all: no registry file and no shared breaker. The mode is read after the settings' fill, so an off from the
+  // settings counts too; an unset or blank OMC_JEV is off (pointMode), so it is not read either.
+  const filledMode = String(env.OMC_JEV ?? '').trim();
+  if (filledMode && filledMode !== 'off') Object.assign(env, await hookJevProfile($, env));
   // Short-circuit: if mode is 'off' after filling from settings, don't read the other settings.
-  const mode = pointMode(env.OMC_JEV, env.TYPESAFE_API_KEY, env.OMC_JEV_ENDPOINT || DEFAULT_ENDPOINT);
+  const mode = pointMode(env.OMC_JEV, env.TYPESAFE_API_KEY, env.OMC_JEV_ENDPOINT || DEFAULT_ENDPOINT, String(env.OMC_JEV_SESSION_STRICT ?? '').trim() === '1');
   // Every other variable that is a gap (the options of the stages, the breaker and the shared request limit) is read from the settings too, also when
   // the mode stands in the process environment: the first read may have been skipped for them. The mode's variables are not refilled here.
   const gaps = Object.keys(env).filter((name) => takesSettingsValue(name, env[name]) && !MODE_ENV_KEYS.has(name));
@@ -970,6 +1284,9 @@ export async function readConfig($) {
   // The lines of moved blocks and the header of the trace files are read as traces of the module (the long replies, the direct replies, the estimate of tokens, the user's words) only while
   // the blocks act (`active`, with the point active); `shadow` only counts and every other value leaves them as plain text, as in the module without the blocks.
   const blockTraces = blocks === 'active' && mode === 'active';
+  // The checkpoint stage (OMC_JEV_COMPACT_CHECKPOINT) runs at most as shadow while the point itself is not active.
+  const checkpointRead = pasteMode(env.OMC_JEV_COMPACT_CHECKPOINT);
+  const checkpoint = checkpointRead === 'active' && mode !== 'active' ? 'shadow' : checkpointRead;
   const binding = String(env.OMC_JEV_COMPACT_BINDING ?? '').trim() === 'active';
   return {
     mode,
@@ -979,6 +1296,8 @@ export async function readConfig($) {
     shared: mode === 'off' ? undefined : await sharedSettings(env, endpoint, homeForState),
     spoolDir: stateDir ? `${stateDir}/compaction-spool` : undefined,
     bindingDir: stateDir ? `${stateDir}/compaction-binding` : undefined,
+    // The off-record markers (scripts/lib/off-record-gate.mjs writes them): read only with OMC_OFF_RECORD=1.
+    offRecordDir: String(env.OMC_OFF_RECORD ?? '').trim() === '1' && stateDir ? `${stateDir}/off-record` : undefined,
     maxRequests: positiveInt(env.OMC_JEV_MAX_REQUESTS, 0),
     // OMC_JEV_COMPACT_MAX_PARALLEL: at most this many requests of the module waiting for an answer at once in this process (a positive number; 0, an empty or a wrong value, and no variable all mean no limit, as before it existed).
     maxParallel: positiveInt(env.OMC_JEV_COMPACT_MAX_PARALLEL, 0),
@@ -1010,7 +1329,7 @@ export async function readConfig($) {
     // OMC_JEV_COMPACT_SHORT_TAIL=1: a short copy of a Bash or PowerShell result, or of an error, keeps its tail (see shortText), and a copy is never cut again.
     shortTail,
     // The user's-words check reads the stages' trace prefixes only while one of the four stages is on (STAGE_NOT_USER_PREFIXES).
-    notUserPrefixes: blockTraces ? STAGE_NOT_USER_BLOCKS : agentTrim || notifications || hookRows || pastes !== 'off' || replies !== 'off' || (binding && BINDING_INLINE) ? STAGE_NOT_USER : NOT_USER_PREFIXES,
+    notUserPrefixes: blockTraces ? STAGE_NOT_USER_BLOCKS : agentTrim || notifications || hookRows || pastes !== 'off' || replies !== 'off' || checkpoint !== 'off' || (binding && BINDING_INLINE) ? STAGE_NOT_USER : NOT_USER_PREFIXES,
     autoCompactWindow: env.CLAUDE_CODE_AUTO_COMPACT_WINDOW,
     configDir: env.CLAUDE_CONFIG_DIR ? slash(env.CLAUDE_CONFIG_DIR) : undefined,
     home: homeForState ? slash(homeForState) : undefined,
@@ -1051,6 +1370,9 @@ export async function readConfig($) {
     // Archive of calls and results (off unless OMC_JEV_COMPACT_ARCHIVE says shadow or active): the files of the cut results go to <state dir>/compaction-archive.
     archive: archiveModeOf(env.OMC_JEV_COMPACT_ARCHIVE),
     archiveDir: stateDir ? `${stateDir}/compaction-archive` : undefined,
+    // The state directory of the module (the checkpoint goes there) and the checkpoint switch (OMC_JEV_CHECKPOINT=active only; default off).
+    stateDir,
+    jevCheckpoint: String(env.OMC_JEV_CHECKPOINT ?? '').trim() === 'active',
     // The error digest of a cut error result (OMC_JEV_COMPACT_ERROR_DIGEST=1 only; see errorDigestOf).
     errorDigest: String(env.OMC_JEV_COMPACT_ERROR_DIGEST ?? '').trim() === '1',
     // Usage and model of every request of Jev in the records (off unless 1 or active).
@@ -1061,11 +1383,19 @@ export async function readConfig($) {
     taskState: String(env.OMC_JEV_COMPACT_TASK_STATE ?? '').trim() === '1',
     // Host attachments (off unless 1 or true): the user rows of text lose their handle, so the host's old attachments in their groups do not come back.
     hostAttachments: ['1', 'true'].includes(String(env.OMC_JEV_COMPACT_HOST_ATTACHMENTS ?? '').trim().toLowerCase()),
+    // Thinking summary (off unless 1 or active): any kept thinking runs the built-in summary, as before the kept-thinking rule (a rollback without a source edit).
+    thinkingSummary: ['1', 'active'].includes(String(env.OMC_JEV_COMPACT_THINKING_SUMMARY ?? '').trim().toLowerCase()),
     // Owner tail (off unless active): the newest message of the user and the text of the answers after it stay word for word. The three options act only with it.
     ownerTail: String(env.OMC_JEV_COMPACT_OWNER_TAIL ?? '').trim() === 'active',
     ownerTailCrossSession: crossSessionMode(env.OMC_JEV_COMPACT_OWNER_TAIL_CROSS_SESSION),
     ownerTailAgents: String(env.OMC_JEV_COMPACT_OWNER_TAIL_AGENTS ?? '').trim() === 'active',
     ownerTailOverflow: String(env.OMC_JEV_COMPACT_OWNER_TAIL_OVERFLOW ?? '').trim() === 'keep' ? 'keep' : 'revert',
+    // Checkpoint stage (off unless shadow or active; see the section of the checkpoint below): the model that writes the summary of the rows it replaces,
+    // its timeout and the characters of the conversation it reads.
+    checkpoint,
+    checkpointModel: String(env.OMC_JEV_COMPACT_CHECKPOINT_MODEL ?? '').trim() || CHECKPOINT_MODEL,
+    checkpointMs: positiveInt(env.OMC_JEV_COMPACT_CHECKPOINT_MS, CHECKPOINT_MS),
+    checkpointInputChars: positiveInt(env.OMC_JEV_COMPACT_CHECKPOINT_INPUT_CHARS, CHECKPOINT_INPUT_CHARS),
   };
 }
 
@@ -1149,7 +1479,10 @@ async function readTextSafe($, path) {
 async function appendLine($, path, line) {
   let text = '';
   for (let attempt = 0; attempt < APPEND_TRIES; attempt++) {
-    const current = (await readText($, path)) ?? '';
+    const read = await readTextSafe($, path);
+    // An unreadable file is left as it is: writing it whole would drop the lines other processes wrote, so nothing is written (fail-open).
+    if (read.unreadable) return text;
+    const current = read.text ?? '';
     // Idempotent: if the line is already present, don't write again.
     if (current.split('\n').includes(line)) return current;
     await $.fs.write(path, `${current === '' || current.endsWith('\n') ? current : `${current}\n`}${line}\n`);
@@ -1375,13 +1708,14 @@ export function sharedFailureClass(failure, now = Date.now()) {
 // before they append).
 async function noteNoResponse($, shared, now) {
   try {
-    await appendLine($, `${shared.dir}/noresp-${minuteKey(now)}`, String(now));
+    // One line per request: the token keeps a request apart from another one in the same millisecond, which appendLine would take for a line already there.
+    await appendLine($, `${shared.dir}/noresp-${minuteKey(now)}`, `${now} ${randomId()}`);
     const times = [];
     for (const key of [minuteKey(now - 60_000), minuteKey(now), minuteKey(now + 60_000)]) {
       const text = await readText($, `${shared.dir}/noresp-${key}`);
       if (text === undefined) continue;
       for (const line of text.split('\n')) {
-        const time = Number(line);
+        const time = Number(line.split(' ')[0]);
         if (line && Number.isFinite(time) && time <= now + NO_RESPONSE_SKEW_MS) times.push(time);
       }
     }
@@ -1443,31 +1777,36 @@ function foldMinute(text, token) {
   return { granted, ok: undefined };
 }
 
-// Reserves one request in the current UTC minute: refused without writing anything when the minute
+// Reserves one request in the UTC minute it goes out in: refused without writing anything when the minute
 // already reached the threshold; otherwise the line is added and the file folded again. The token of the
 // line is stored in `admission` before the line is written, so a give-back that comes meanwhile takes the
 // slot back, even when the caller stopped waiting for this step. ok is true without a limit and whenever
 // the files cannot be used. A read that outlives the decision deadline, or a read after the admission was
 // given back, returns {expired: true} without writing: the caller already gave up, so no request will use
 // the slot.
-async function reserveRequest($, shared, now, deadline, admission) {
+async function reserveRequest($, shared, deadline, admission) {
   const limit = shared.maxRpm;
   if (limit === undefined) return { ok: true };
   const threshold = mediumThreshold(limit);
   try {
-    if (Date.now() >= deadline) return { expired: true };
-    const path = `${shared.dir}/rpm-${minuteKey(now)}`;
-    const readResult = await readTextSafe($, path);
-    if (Date.now() >= deadline || admission.released) return { expired: true };
-    // Fail-open on unreadable: an error reading the RPM file is not grounds to block a request.
-    if (readResult.unreadable) return { ok: true };
-    const before = foldMinute(readResult.text ?? '');
-    if (before.granted >= threshold) return { ok: false, count: before.granted, threshold, limit };
-    const token = randomId();
-    admission.token = token;
-    const { granted, ok } = foldMinute(await appendLine($, path, `${token} ${threshold}`), token);
-    if (ok === undefined) return { ok: true };
-    return { ok, count: granted, threshold, limit };
+    for (;;) {
+      if (Date.now() >= deadline) return { expired: true };
+      // The minute is the one of this step: the breaker was read before it, and a minute that rolls over while the file is read is counted in the next one.
+      const minute = minuteKey(Date.now());
+      const path = `${shared.dir}/rpm-${minute}`;
+      const readResult = await readTextSafe($, path);
+      if (Date.now() >= deadline || admission.released) return { expired: true };
+      if (minuteKey(Date.now()) !== minute) continue;
+      // Fail-open on unreadable: an error reading the RPM file is not grounds to block a request.
+      if (readResult.unreadable) return { ok: true };
+      const before = foldMinute(readResult.text ?? '');
+      if (before.granted >= threshold) return { ok: false, count: before.granted, threshold, limit };
+      const token = randomId();
+      admission.token = token;
+      const { granted, ok } = foldMinute(await appendLine($, path, `${token} ${threshold}`), token);
+      if (ok === undefined) return { ok: true };
+      return { ok, count: granted, threshold, limit };
+    }
   } catch {
     return { ok: true };
   }
@@ -1496,7 +1835,15 @@ async function admitRequest($, cfg, deadline) {
   if (cfg.maxRequests && session.requests >= cfg.maxRequests) return { skip: { mode: 'process-cap' } };
   session.requests++;
   const admission = {};
-  const outcome = cfg.shared ? await sharedStep($, () => admitNow($, cfg.shared, deadline, admission), {}, Math.min(SHARED_OP_MS, deadline - Date.now())) : {};
+  let outcome = {};
+  if (cfg.shared) {
+    const remaining = deadline - Date.now();
+    const expired = { expired: true };
+    const step = await sharedStep($, () => admitNow($, cfg.shared, deadline, admission), expired, Math.min(SHARED_OP_MS, remaining));
+    // A step bounded by the decision deadline that expires reached that deadline even when its timer fires a millisecond
+    // early: no request may go out without its admission. A step that used its full SHARED_OP_MS budget still fails open.
+    outcome = step === expired ? (remaining <= SHARED_OP_MS ? { skip: { mode: 'deadline' } } : {}) : step;
+  }
   // The deadline comes first: a refusal of the shared step that is answered after the deadline has passed is a deadline, so decide falls back to the timeout.
   const skip = Date.now() >= deadline ? { mode: 'deadline' } : outcome.skip;
   if (skip) {
@@ -1511,7 +1858,7 @@ async function admitNow($, shared, deadline, admission) {
   // Recheck deadline after I/O to avoid writing reservations after the compaction deadline has passed. The deadline comes before a refusal, as in admitRequest.
   if (Date.now() >= deadline) return { skip: { mode: 'deadline' } };
   if (holdsBack(open)) return { skip: { mode: 'circuit-open', breaker: open } };
-  const slot = await reserveRequest($, shared, now, deadline, admission);
+  const slot = await reserveRequest($, shared, deadline, admission);
   if (slot.expired || Date.now() >= deadline) return { skip: { mode: 'deadline' } };
   if (!slot.ok) return { skip: { mode: 'cap', count: slot.count, threshold: slot.threshold, limit: slot.limit } };
   return {};
@@ -1551,6 +1898,15 @@ const refusedKey = (sessionId, agentId) => `${sessionId ?? ''}|${agentId ?? 'mai
 async function sessionIdOf($) {
   const read = await withDeadline($, Promise.resolve().then(() => $.session.id()), HOST_MS);
   return typeof read.value === 'string' ? read.value : undefined;
+}
+
+// Whether the session is off-record (OMC_OFF_RECORD=1 and its marker exists): then nothing of it is sent. Fails closed: a session
+// that cannot be named, or a check that throws, counts as off-record. The marker is read through the host's exists().
+async function offRecordSession($, cfg) {
+  if (!cfg.offRecordDir) return false;
+  const sessionId = await sessionIdOf($);
+  if (!sessionId) return true;
+  try { return await $.fs.exists(`${cfg.offRecordDir}/${safeName(sessionId)}`); } catch { return true; }
 }
 
 // No request goes out: paused after a failure, breaker open, OMC_JEV_MAX_REQUESTS used up, the
@@ -1596,12 +1952,32 @@ const PATH_ESCAPE = /(?<!\\)\\+u([0-9a-fA-F]{4})|%(?:[0-7][0-9a-fA-F]|(?:[cC][2-
 const PATH_DECODE_MAX = 4194304;
 const pathEscape = (all, code) => (code !== undefined ? String.fromCharCode(parseInt(code, 16)) : decodeURIComponent(all));
 
+// The forms of a list: each entry and the drive forms driveForms derives from it. The directory readers (privateEntry, relativeTails,
+// prefixes, edge) compare these; a form is a start of a directory or a part of a path, so they need no boundary of their own.
+const pathForms = (privatePaths) => privatePaths.flatMap((p) => driveForms(p));
+// A listed path as the user wrote it is compared as it always was: a plain match. The forms derived from its drive letter are
+// found with the one boundary and right end of jev-mask.mjs (derivedFormSource), the same the path mask reads. The text is read
+// with every run of slashes and backslashes as one slash.
+const derivedMatchers = new Map();
+function derivedNamed(v, q) {
+  let re = derivedMatchers.get(q);
+  if (re === undefined) {
+    re = new RegExp(derivedFormSource(q), 'u');
+    derivedMatchers.set(q, re);
+  }
+  return re.test(v);
+}
+function namesForm(v, p) {
+  if (v.includes(p)) return true;
+  return driveForms(p).slice(1).some((q) => derivedNamed(v, q));
+}
+
 function namesPrivatePath(value, privatePaths) {
   if (!privatePaths.length) return false;
   // Every run of slashes and backslashes as one slash: a Windows path, its JSON form (C:\\Users\\x), an escaped
   // slash (\/home\/u) and a doubled slash all compare equal to the private path (linear, unlike slash()).
   const text = String(value);
-  const names = (s) => { const v = s.replace(/[\\/]+/g, '/').toLowerCase(); return privatePaths.some((p) => v.includes(p)); };
+  const names = (s) => { const v = s.replace(/[\\/]+/g, '/').toLowerCase(); return privatePaths.some((p) => namesForm(v, p)); };
   if (names(text)) return true;
   // The text as written first, then with its escapes read: a path may hold what looks like an escape (`C:\data\ubeef`).
   if (!text.includes('%') && !text.includes('\\u')) return false;
@@ -1618,10 +1994,13 @@ export function omitSecretLines(text, privatePaths) {
   return s.split('\n').map((line) => (namesSecretPath(line, privatePaths) ? SECRET_LINE : line)).join('\n');
 }
 
-// The input of a call as sent: every string and every key through omitSecretLines.
-function sentInputJson(input, privatePaths) {
+// The input of a call as sent: every string through omitSecretLines and maskSecrets before it is serialised (as archMaskedInput does), so a quoted
+// value (`curl -u "alice:x"`) is read as written and not in its escaped form; every key through omitSecretLines. A string is cut to `keep` plus
+// MASK_SLACK_CHARS characters before maskSecrets, `keep` being the most of the serialised input the caller keeps (a serialised string is never shorter
+// than its text), so a long input costs bounded time. Exported for the tests of the sent input.
+export function sentInputJson(input, privatePaths, keep) {
   const clean = (v) => {
-    if (typeof v === 'string') return omitSecretLines(v, privatePaths);
+    if (typeof v === 'string') return maskSecrets(omitSecretLines(v, privatePaths).slice(0, keep + MASK_SLACK_CHARS));
     if (v && typeof v === 'object' && !Array.isArray(v)) return Object.fromEntries(Object.entries(v).map(([k, x]) => [omitSecretLines(k, privatePaths), x]));
     return v;
   };
@@ -1634,7 +2013,7 @@ function sentInputJson(input, privatePaths) {
 function anySecretPath(input, privatePaths) {
   let seen = 0;
   const parts = [];
-  const edge = JOIN_EDGE_CHARS + Math.max(0, ...privatePaths.map((p) => p.length));
+  const edge = JOIN_EDGE_CHARS + Math.max(0, ...pathForms(privatePaths).map((p) => p.length));
   // A key is a first part only (a directory as a key); as a second part a field name would make `.ssh/<field>`.
   const named = (text, key) => {
     if (namesSecretPath(text, privatePaths)) return true;
@@ -1654,7 +2033,7 @@ function anySecretPath(input, privatePaths) {
   };
   if (walk(input, 0)) return true;
   // A private path cut at one of its slashes: the end of a string that is its first part.
-  const prefixes = privatePaths.flatMap((p) => [...p.matchAll(/(?<=.)\//g)].map((m) => p.slice(0, m.index)));
+  const prefixes = pathForms(privatePaths).flatMap((p) => [...p.matchAll(/(?<=.)\//g)].map((m) => p.slice(0, m.index)));
   const wantsChild = (end) => prefixes.length > 0 && prefixes.some((x) => end.toLowerCase().endsWith(x));
   const endOf = (a) => (a.last.startsWith('/') ? a.last : `/${a.last}`).replace(/\/$/, '');
   let joins = 0;
@@ -1805,7 +2184,7 @@ function noteHeads(text) {
   }
   return heads;
 }
-function sourceByTask(text, outputs, wideFrame = false) {
+function sourceByTask(text, outputs) {
   let worst = 'known';
   let at = 0;
   let blocks = 0;
@@ -1815,7 +2194,7 @@ function sourceByTask(text, outputs, wideFrame = false) {
     const outside = text.slice(at, open ? open.index : text.length);
     // Once per stretch between blocks: a second marker there leaves the first without a block (its own line is no host line), so only one marker is looked at.
     const m = worst === 'unknown' ? -1 : outside.indexOf(NOTE_MARKER);
-    if (m >= 0 && (!open || outside.indexOf(NOTE_MARKER, m + NOTE_MARKER.length) >= 0 || !withoutTags(outside.slice(m + NOTE_MARKER.length)).split('\n').every((l) => !l.trim() || hostLineOf(wideFrame).test(l.trim())))) worst = 'unknown';
+    if (m >= 0 && (!open || outside.indexOf(NOTE_MARKER, m + NOTE_MARKER.length) >= 0 || !withoutTags(outside.slice(m + NOTE_MARKER.length)).split('\n').every((l) => !l.trim() || NOTE_HOST_LINE_WIDE.test(l.trim())))) worst = 'unknown';
     if (!open) break;
     const close = text.indexOf('</task-notification>', open.index);
     const end = close < 0 ? text.length : close + '</task-notification>'.length;
@@ -1932,7 +2311,7 @@ const undriven = (path) => path.replace(/^(?:[a-z]:|(?:\/mnt)?\/[a-z](?=\/))/, '
 const privateEntry = (dir, privatePaths) => {
   const v = dir.replace(/[\\/]+/g, '/').toLowerCase();
   const starts = [v, undriven(v)];
-  return privatePaths.find((p) => !p || (isAbsolutePath(p) ? starts.some((x) => x === p || x.startsWith(`${p}/`)) : `/${v}/`.includes(`/${p}/`)));
+  return pathForms(privatePaths).find((p) => !p || (isAbsolutePath(p) ? starts.some((x) => x === p || x.startsWith(`${p}/`)) : `/${v}/`.includes(`/${p}/`)));
 };
 // A path as the entries are kept (one slash for a run of slashes and backslashes, lower case), a leading ~, $HOME or $env:USERPROFILE as the home directory.
 // A UNC share (\\server\share) keeps its two leading slashes, so that resolvePath can keep its root; privateEntry reads it with one. The provider that
@@ -1973,7 +2352,7 @@ function relativeTails(dir, privatePaths) {
   // The start of an entry from a root is the whole of `dir` (the slash that opens such an entry stands for the root alone); that of another entry ends it,
   // by whole segments.
   const bare = undriven(dir);
-  for (const p of privatePaths) for (let k = p.indexOf('/'); k >= 0; k = p.indexOf('/', k + 1)) {
+  for (const p of pathForms(privatePaths)) for (let k = p.indexOf('/'); k >= 0; k = p.indexOf('/', k + 1)) {
     const head = p.slice(0, k);
     if (dir === head || bare === head || (!isAbsolutePath(p) && dir.endsWith(`/${head}`))) tails.push([p.slice(k + 1), p]);
   }
@@ -2036,9 +2415,11 @@ function privateByDirectory(messages, privatePaths, { cwd, home, earlier, moved,
   const held = new Map(earlier?.held);
   const dir = typeof cwd === 'string' ? resolvePath(undefined, cwd, home) : undefined;
   const began = typeof start === 'string' ? resolvePath(undefined, start, home) : undefined;
-  moved = moved || messages.some((m) => SHELL_TRACE.test(m.text || '') || (m.role === 'user' && (m.text || '').includes(TYPED_OPEN))
-    || (m.role === 'assistant' && (m.toolUses || []).some((u) => SHELL_TOOLS.has(u.tool) || WORKTREE_TOOLS.has(u.tool))));
-  const unknown = moved ? DIRECTORY_HOLD : dir === undefined || began !== dir ? START_HOLD : undefined;
+  // `moved` (also the value returned for the next compaction) tells whether the transcript holds a shell, worktree or typed-open row. The directory of a call is
+  // unknown only from the first such row on, in transcript order: a relative call before it is judged by the start alone.
+  const startHold = dir === undefined || began !== dir ? START_HOLD : undefined;
+  let unknown = moved ? DIRECTORY_HOLD : startHold;
+  const setMoved = () => { moved = true; unknown = DIRECTORY_HOLD; };
   const here = dir === undefined ? undefined : privateEntry(dir, privatePaths); // the private path the session stands in now
   const opened = (path) => {
     const full = resolvePath(dir, path, home);
@@ -2048,8 +2429,10 @@ function privateByDirectory(messages, privatePaths, { cwd, home, earlier, moved,
   const relative = (path) => unknown !== undefined && !(typeof path === 'string' && isAbsolutePath(shellPath(path, home)));
   const hold = (id, why) => { if (!held.has(id)) held.set(id, why); };
   for (const m of messages) {
+    if (!moved && (SHELL_TRACE.test(m.text || '') || (m.role === 'user' && (m.text || '').includes(TYPED_OPEN)))) setMoved();
     if (m.role !== 'assistant') continue;
     for (const { tool, input, tool_use_id: id } of m.toolUses || []) {
+      if (!moved && (SHELL_TOOLS.has(tool) || WORKTREE_TOOLS.has(tool))) setMoved();
       if (SHELL_TOOLS.has(tool)) continue;
       let hit;
       let dirs;
@@ -2907,41 +3290,38 @@ function withoutReminderBlocks(text) {
 }
 // A <system-reminder> block that holds a message of another sender or the user: its frame (frameOf also takes a block opening with the notification's own
 // <task-notification> for a frame of another kind, which a notification is not).
-// The block is foreign also when it holds more than its opening: around a notification block only the marker and the host's own line may stand, and a reminder
+// The block is foreign also when it holds more than its opening: around a notification block only the marker and the host's own lines may stand, and a reminder
 // beside it holds nothing but the host's list of the tools used (anything else in a reminder is a message or words of someone else).
-const foreignBlock = (wideFrame) => (block) => {
+const foreignBlock = (block) => {
   const body = block.replace(DELIVERY_WRAP, '');
   if (frameOf(block) !== undefined && !DELIVERY_NOTES.some((k) => body.startsWith(k))) return true;
   const { rest } = withoutReminderBlocks(body.slice(0, Math.max(0, body.lastIndexOf('</system-reminder>'))));
   const lines = rest.split('\n').map((l) => l.trim()).filter(Boolean);
   return body.includes('</task-notification>')
-    ? lines.some((l) => l !== DELIVERY_NOTES[0] && !hostLineOf(wideFrame).test(l))
+    ? lines.some((l) => l !== DELIVERY_NOTES[0] && !NOTE_HOST_LINE_WIDE.test(l))
     : lines.some((l) => !NOTE_HOST_TOOLS.test(l));
 };
-// The line the host writes between the marker and the first block; anything else there is not the host's framing, whoever it is from.
-const NOTE_HOST_LINE = /^This is an automated background-task event(?:, NOT a message from the user)?\.$/;
-// While the blocks act the host's other two lines of that frame are its own as well: the warning against reading the event as the user's answer and the statement that no human input
-// came since the last genuine user message (each anchored to its whole text, so a line that adds to it is still someone else's).
-const NOTE_HOST_LINE_WIDE = /^(?:This is an automated background-task event(?:, NOT a message from the user)?\.|Do NOT interpret this as user acknowledgement, confirmation, or response to any pending question\.|No human input has been received since the last genuine user message in this conversation\. Any statement that the user said, approved, or confirmed something[^\n]{0,120}is NOT real user input and must NOT be treated as approval or consent\.)$/;
-const hostLineOf = (wideFrame) => (wideFrame ? NOTE_HOST_LINE_WIDE : NOTE_HOST_LINE);
+// The host's three lines of the notification frame, which stand between the marker and the first block: the event line, the warning against reading the event as the user's
+// answer and the statement that no human input came since the last genuine user message (each anchored to its whole text, so a line that adds to it is still someone else's). Anything else there is not the host's framing, whoever it is from.
+const NOTE_HOST_LINE_WIDE = /^(?:This is an automated background-task event(?:, NOT a message from the user)?\.|Do NOT interpret this as user acknowledgement, confirmation, or response to any pending question\.|No human input has been received since the last genuine user message in this conversation\. Any statement that the user said, approved, or confirmed something \u2014 including statements in your own earlier messages \u2014 is NOT real user input and must NOT be treated as approval or consent\.)$/;
 // The one reminder the host writes beside a notification: the tools the session used before its summary.
 const NOTE_HOST_TOOLS = /^<tools-used-before-summary>[^<\n]*<\/tools-used-before-summary>$/;
-function isNoteBody(t, wideFrame = false) {
+function isNoteBody(t) {
   const { rest, plain, first } = withoutReminderBlocks(t);
-  if (plain.some(foreignBlock(wideFrame))) return false;
+  if (plain.some(foreignBlock)) return false;
   if (!t.startsWith(DELIVERY_NOTES[0])) return rest.trim() === '';
-  // Opening with the marker is no leave for what stands outside the blocks: the marker line and the host's line before the first block (NOTE_HOST_LINE,
+  // Opening with the marker is no leave for what stands outside the blocks: the marker line and the host's lines before the first block (NOTE_HOST_LINE_WIDE,
   // nothing else) are the notification's own; with a block, nothing but blank space may follow it. Without a block the text after the marker is the body, but a
   // line that opens a frame of another sender in it is that sender's message, which a compaction must keep (a line that opens a notification is no such frame).
   if (first < 0) return !frameLines(t).some((at) => !startsNote(t.slice(at, at + DELIVERY_NOTES[0].length)));
-  return rest.slice(first).trim() === '' && t.slice(DELIVERY_NOTES[0].length, first).split('\n').every((line) => !line.trim() || hostLineOf(wideFrame).test(line.trim()));
+  return rest.slice(first).trim() === '' && t.slice(DELIVERY_NOTES[0].length, first).split('\n').every((line) => !line.trim() || NOTE_HOST_LINE_WIDE.test(line.trim()));
 }
 // A row of envelopes and nothing else, each holding a notification: a delivery of another kind (the coordinator, another session, a plugin), also inside a
 // <system-reminder> in the envelope, leaves the row alone.
-function onlyNoteEnvelopes(t, envelopes, wideFrame = false) {
+function onlyNoteEnvelopes(t, envelopes) {
   let at = 0;
   for (const e of envelopes) {
-    if (t.slice(at, e.from).trim() || !isNoteBody(e.text.slice(e.text.indexOf('">') + 2, e.text.lastIndexOf(ENVELOPE_CLOSE)).trim(), wideFrame)) return false;
+    if (t.slice(at, e.from).trim() || !isNoteBody(e.text.slice(e.text.indexOf('">') + 2, e.text.lastIndexOf(ENVELOPE_CLOSE)).trim())) return false;
     at = e.to;
   }
   return !t.slice(at).trim();
@@ -2952,7 +3332,7 @@ export function isNotification(m, blockTraces = false) {
   if (!DELIVERY_NOTES.some((k) => m.text.includes(k)) || userWords(m, notUserOf(blockTraces)).length) return false;
   const t = m.text.trim();
   const envelopes = envelopesOf(t);
-  return envelopes.length ? onlyNoteEnvelopes(t, envelopes, blockTraces) : isNoteBody(t, blockTraces);
+  return envelopes.length ? onlyNoteEnvelopes(t, envelopes) : isNoteBody(t);
 }
 // What the notification says in a line: its <summary>, else the first line of its body after the marker.
 // `l` without its <...> tags (each replaced by a space): the result of l.replace(/<[^>]*>/g, ' ') in one pass; a '<' with no '>' after it ends the search.
@@ -3040,7 +3420,7 @@ function findCandidates(messages, privatePaths, notifications = false, { blockTr
     }
     if (notifications && isNotification(m, blockTraces)) {
       // A notification that names the output file of a call on a secret path takes on the secrecy of that call (a trace, never sent to Jev).
-      const bySource = sourceByTask(m.text, outputs, blockTraces);
+      const bySource = sourceByTask(m.text, outputs);
       const c = {
         id: `${NOTE_TOOL}-${i}`, note: true, resIdx: i, useIdx: -1, use: { tool: NOTE_TOOL, input: {} }, res: { text: m.text, isError: false },
         summary: noteSummary(m.text), inputChars: 0, resultChars: m.text.length,
@@ -3204,7 +3584,8 @@ export function manualPlan(candidates, tokensBefore, rates = DEFAULT_RATES, shap
   return { pass: 'manual', predicted: Math.max(0, Math.round(tokensBefore - removed - (overhead?.removed() ?? 0))) };
 }
 
-const removableChars = (candidates) => candidates.reduce((s, c) => s + Math.max(0, c.fullCost - c.traceCost - (c.envelope || 0)), 0);
+// A task call stays whole (allocate), so it is no saving.
+const removableChars = (candidates) => candidates.reduce((s, c) => s + (c.task ? 0 : Math.max(0, c.fullCost - c.traceCost - (c.envelope || 0))), 0);
 
 // Rank and fill the budget: highest score first while the upgrade from a trace fits; a result that
 // does not fit whole and scores at least "may be useful" is cut to SHORT_CHARS when that fits; the rest
@@ -3219,6 +3600,9 @@ function allocate(candidates, before, target, added = 0) {
   // with its trace: they are given back before the ranking, so that no result is cut for them whatever the place of the notification in it.
   const keptWhole = candidates.filter((c) => c.note && !isForced(c) && c.fullCost - traced(c) < 0);
   let avail = Math.floor(before * target) - fixed - keptWhole.reduce((s, c) => s + c.fullCost - traced(c), 0);
+  // A task call is kept whole whatever the budget says: what its whole text adds to its trace comes off the budget before the ranking, so the results
+  // ranked after it are not given that room.
+  for (const c of candidates) if (c.task && !isForced(c)) avail -= Math.max(0, c.fullCost - traced(c));
   const ranked = [...candidates].sort((a, b) => b.score - a.score || b.resIdx - a.resIdx);
   for (const c of ranked) {
     const upFull = c.fullCost - traced(c);
@@ -4360,12 +4744,14 @@ async function drainJevUsage(record, pending, scoring = true, withCosts = false)
   for (const s of still) pending.slots.delete(s);
 }
 
-// Score 0-1 from an answer on the four levels (0-3), else undefined.
+// Score 0-1 from an answer on the four levels (0-3), else undefined. An answer the local server marked truncated has no score.
 function scoreOf(answer) {
   const max = COMPACTION_HOOK.main.criteria.length - 1;
   const s = answerScore(answer, 0, max);
   return s === undefined ? undefined : s / max;
 }
+// The score of one answer, for the tests of the truncated mark.
+export const scoreOfAnswer = (answer) => scoreOf(answer);
 
 // Every record names the module this process loaded: module_rev is the sha256 of the module file (the digest sha256sum prints), read
 // once per process through $.fs from the module's own URL, else from CLAUDE_PLUGIN_ROOT/hooks; null when neither can be read. A running
@@ -4436,15 +4822,134 @@ async function* firstRequest($, e, next) {
   const result = yield* next(e);
   try {
     // Bounded: a session id or a write that never settles must not hold the model request (the pending entry is already taken).
-    if (e.agentId === undefined && session.pendingAfter) await withDeadline($, measureAfter($, result?.usage), HOST_MS);
+    // The checkpoint's own model request is not the first request after the compaction it writes (its usage is not measured).
+    if (e.agentId === undefined && session.pendingAfter && !session.checkpointInFlight) await withDeadline($, measureAfter($, result?.usage), HOST_MS);
   } catch { /* the measurement never breaks a request */ }
   return result;
 }
 
-// session.start: keeps the directory the session starts in; the first one is kept.
-function sessionStart($, e, next) {
+// session.start: keeps the directory the session starts in; the first one is kept. With OMC_CUT_COMMAND=1 it also registers /cut with the host.
+async function sessionStart($, e, next) {
   session.startCwd ??= e?.cwd;
+  try {
+    if ((await $.env.get('OMC_CUT_COMMAND')) === '1') $.command.register({ name: 'cut', description: 'Remove message groups from context', argumentHint: 'list | <n>[-<m>][,<n>...] | confirm | clear' });
+  } catch { /* no command API: /cut stays out */ }
   return next(e);
+}
+
+// Any compaction of the main loop that actually replaced the messages, this module's or the built-in summary, arms the own threshold's growth gate
+// again (ownThreshold). A skip leaves the context as it was, so the gate stays as it was too. The same holds for the measurement still waiting for the
+// request after an earlier compaction of this module: it ends only when the messages were really replaced.
+function armGrowthGate(e, out) {
+  if (e.agentId === undefined && !out?.skip) { session.growthArmed = true; session.growthBase = undefined; session.skipBase = undefined; session.pendingAfter = undefined; session.regret = undefined; }
+  return out;
+}
+
+// /cut (OMC_CUT_COMMAND=1). The selection is numbered from the list of the conversation's message groups, and the list keeps its digest: a selection
+// made on a changed conversation is stale. The `confirm` runs the plugin's compaction (cutCompaction) with the selected groups as the plan.
+const CUT_USAGE = 'usage: /cut list | <n>[-<m>][,<n>...] | confirm | clear';
+const CUT_STALE = 'stale: run /cut list';
+
+// The numbers of a selection such as `2-3,5`, each within the list of `count` groups; { error } when the text is not a selection.
+function parseCutSelection(text, count) {
+  const ids = new Set();
+  for (const part of text.split(',')) {
+    const match = /^\s*(\d+)(?:\s*-\s*(\d+))?\s*$/.exec(part);
+    if (!match) return { error: CUT_USAGE };
+    const from = Number(match[1]);
+    const to = match[2] === undefined ? from : Number(match[2]);
+    if (to < from) return { error: CUT_USAGE };
+    for (let n = from; n <= to; n++) {
+      if (n < 1 || n > count) return { error: `no group ${n}` };
+      ids.add(n);
+    }
+  }
+  return { ids: [...ids].sort((a, b) => a - b) };
+}
+
+// The host's command.run event for `cut`. The filter of `on` is a hint only: the handler checks the command name and the switch itself and passes
+// everything else on to the next handler (with the switch unset, /cut is not ours at all). The host's shapes of the event (the command name with or
+// without a leading slash, the args as one string or as an array of words) are read as the same command; the contract itself is not documented by the host.
+async function cutCommand($, e, next) {
+  let on = false;
+  try { on = (await $.env.get('OMC_CUT_COMMAND')) === '1'; } catch { on = false; }
+  if (!on || String(e?.command ?? '').replace(/^\/+/, '') !== 'cut') return next(e);
+  const reply = (text) => ({ text, isTextDisplayOnly: true });
+  let messages;
+  try { messages = await $.session.messages(); } catch { messages = undefined; }
+  if (!Array.isArray(messages)) return reply('cut: the conversation could not be read');
+  const groups = messageGroups(messages);
+  const digest = await groupsDigest(groups);
+  const args = (Array.isArray(e?.args) ? e.args.map(String).join(',') : String(e?.args ?? '')).trim();
+  const current = session.cut !== undefined && session.cut.digest === digest;
+  if (args === 'list') {
+    session.cut = { digest, groups };
+    session.cutSelection = undefined;
+    return reply(groups.length ? groups.map((g) => `${g.id}. ${g.chars} chars${g.kind === 'locked' ? ' (locked)' : ''}: ${g.preview}`).join('\n') : 'no message groups');
+  }
+  if (args === 'clear') {
+    session.cutSelection = undefined;
+    return reply('selection cleared');
+  }
+  if (args === 'confirm') {
+    const selected = session.cutSelection ?? [];
+    session.cutSelection = undefined;
+    if (selected.length === 0) return reply('nothing selected');
+    const chosen = groups.filter((g) => selected.includes(g.id));
+    if (!current || chosen.length !== selected.length || chosen.some((g) => g.kind !== 'free')) return reply(CUT_STALE);
+    const ids = chosen.map((g) => g.id);
+    session.cutPlan = { groups: chosen.map((g) => ({ id: g.id, from: g.from, to: g.to, preview: g.preview, chars: g.chars })) };
+    let done;
+    try {
+      done = await $.session.compact();
+    } catch {
+      return reply('cut failed');
+    } finally {
+      session.cutPlan = undefined;
+    }
+    return reply(typeof done?.skip === 'string' ? `cut refused: ${done.skip}` : `cut requested: groups ${ids.join(', ')}`);
+  }
+  if (!/^[\d\s,-]+$/.test(args)) return reply(CUT_USAGE);
+  if (!session.cut) return reply(CUT_STALE);
+  const parsed = parseCutSelection(args, session.cut.groups.length);
+  if (parsed.error) return reply(parsed.error);
+  if (!current) {
+    session.cutSelection = undefined;
+    return reply(CUT_STALE);
+  }
+  const locked = parsed.ids.find((id) => session.cut.groups[id - 1].kind !== 'free');
+  if (locked !== undefined) return reply(`group ${locked} is locked and cannot be cut`);
+  session.cutSelection = parsed.ids;
+  return reply(`selected: ${parsed.ids.join(', ')} (run confirm to remove them)`);
+}
+
+// The compaction a confirmed /cut asks for (trigger plugin, main loop): the selected groups are removed from the messages it was given and the rest is
+// returned. Nothing else runs: no request to Jev, no built-in summary, no owner check, because the removal is the user's own decision. Groups that no
+// longer match the plan cut nothing.
+async function cutCompaction($, e, plan) {
+  const messages = Array.isArray(e.messages) ? e.messages : [];
+  const groups = messageGroups(messages);
+  const matches = plan.groups.every((want) => {
+    const now = groups.find((g) => g.id === want.id);
+    return now !== undefined && now.kind === 'free' && now.from === want.from && now.to === want.to && now.preview === want.preview;
+  });
+  const drop = new Set();
+  if (matches) for (const want of plan.groups) for (let i = want.from; i <= want.to; i++) drop.add(i);
+  const out = matches ? { messages: messages.filter((_, i) => !drop.has(i)) } : { skip: 'cut: the selection no longer matches' };
+  armGrowthGate(e, out);
+  let sessionId;
+  try { sessionId = await $.session.id(); } catch { sessionId = undefined; }
+  let cfg;
+  try { cfg = await readConfig($); } catch { cfg = undefined; }
+  // With the compaction point off no SessionStart reads the spool (afterSessionStart returns at once), so the record would stay there for good: none is written.
+  if (cfg && cfg.mode !== 'off') {
+    await writeRecord($, cfg, {
+      ts: isoNow(), point: POINT, event: 'cut', session_id: sessionId ?? null, agent_id: null, trigger: e.trigger,
+      result: matches ? 'cut' : 'skipped', cut_groups: plan.groups.map((g) => g.id), messages_before: messages.length,
+      messages_after: matches ? out.messages.length : messages.length, chars_removed: matches ? plan.groups.reduce((sum, g) => sum + g.chars, 0) : 0,
+    });
+  }
+  return out;
 }
 
 // OMC_JEV_COMPACT_REGRET: `shadow` or `active` (case and surrounding spaces do not matter); any other value is off.
@@ -4718,7 +5223,7 @@ async function keepBinding($, cfg, record, messages) {
       return text;
     }
     if (!cfg.bindingDir || !record.session_id) return '';
-    const path = `${cfg.bindingDir}/${safeName(record.session_id)}--${record.agent_id ? safeName(record.agent_id) : 'main'}.json`;
+    const path = `${cfg.bindingDir}/${safeName(record.session_id)}.${record.agent_id ? safeName(record.agent_id) : 'main'}.json`; // the reader's bindingPath in scripts/lib/jev-compaction-state.mjs
     const settled = await withDeadline($, $.fs.write(path, JSON.stringify({ ts: record.ts, blocks })), HOST_MS);
     if ('value' in settled) record.binding_saved = blocks.length;
   } catch { /* the summary runs without the file */ }
@@ -5765,7 +6270,7 @@ const jsonBytes = (text) => (text ? utf8Bytes(JSON.stringify(text)) : 0);
 // `shared` the wording and the levels stand once in the state of a request (`block_assessment`) and the question of a block names the block and the short names of the levels.
 const BLOCK_LEVEL_NAMES = COMPACTION_HOOK.blocks.levels.map((what) => what.split(':')[0]);
 const sharedWording = (text) => text.replace(/\bthe block\b/, 'the block named in the question');
-function blockQuestion(name, mode = 'full') {
+export function blockQuestion(name, mode = 'full') {
   if (mode === 'shared') return { type: 'score', instructions: COMPACTION_HOOK.blocks.sharedInstructionsTemplate.replaceAll('<NAME>', () => name), criteria: BLOCK_LEVEL_NAMES };
   return {
     type: 'score',
@@ -6012,8 +6517,8 @@ function inputStrings(input) {
 // copy derived is held as well. Results are not compared: unrelated output shares runs with a withheld result too often (repeated lines, dates), and a copy of private text starts
 // in the input that writes it. Every call of the transcript is compared, the tail too (a call the tail keeps now is a candidate later, when the result it copied may be gone).
 // Each pass indexes only the texts the pass before it added and compares only the calls not held yet, so a chain of copies costs time linear in its texts and calls times its
-// length, never a new index of everything. Beyond QUOTE_MAX_CHARS of withheld text inputs are not compared (the index would take every input for a copy, and no call could be
-// scored). Returns {texts, copyHeld (the ids of the calls held), marks (`marks` with those calls among the held ones, for the candidates of the caller)}, or undefined when
+// length, never a new index of everything. A pass that indexes more than QUOTE_MAX_CHARS of new withheld text counts every input as a copy (quoteIndex fails closed): each
+// call is held, none is scored, and no copy goes out for want of an index. Returns {texts, copyHeld (the ids of the calls held), marks (`marks` with those calls among the held ones, for the candidates of the caller)}, or undefined when
 // `deadline` passed before the copies were all found.
 export function withheldWithCopies(messages, cfg, marks, deadline) {
   const search = { blockTraces: cfg.blockTraces, tailFrom: messages.length, hookRows: cfg.hookRows, shortTail: cfg.shortTail, errorDigest: cfg.errorDigest };
@@ -6030,7 +6535,6 @@ export function withheldWithCopies(messages, cfg, marks, deadline) {
     const all = findCandidates(messages, cfg.privatePaths, cfg.notifications, { ...search, marks: withCopies });
     const texts = withheldTexts(all, () => findCandidates(messages, [], cfg.notifications, search));
     const before = copyHeld.size;
-    let total = texts.reduce((n, x) => n + x.length, 0);
     let fresh = texts;
     // The calls still awaiting their result are compared too (findCandidates yields none of them): held now, their hold goes on to the
     // compaction that finds their result, when the text they copied may be gone.
@@ -6042,7 +6546,7 @@ export function withheldWithCopies(messages, cfg, marks, deadline) {
     // A call held for another reason (a secret path it names) is compared too: what it derives from a copy must join the withheld texts, so a later call that copies
     // that is held in turn.
     let left = [...all.filter((c) => !c.note && !copyHeld.has(c.id)).map((c) => ({ c, strings: inputStrings(c.use.input) })), ...pending];
-    while (fresh.length && left.length && total <= QUOTE_MAX_CHARS) {
+    while (fresh.length && left.length) {
       const copies = quoteIndex(fresh);
       if (!copies) break;
       const added = [];
@@ -6054,7 +6558,7 @@ export function withheldWithCopies(messages, cfg, marks, deadline) {
       fresh = [];
       for (const { c } of added) {
         copyHeld.add(c.id);
-        if (c.res?.text) { fresh.push(c.res.text); texts.push(c.res.text); total += c.res.text.length; }
+        if (c.res?.text) { fresh.push(c.res.text); texts.push(c.res.text); }
       }
       left = rest;
     }
@@ -6297,6 +6801,7 @@ async function fillBeforeCompaction($, cfg, messages) {
 async function backgroundBlockVerdicts($, cfg) {
   const state = session.blockBackground;
   if (state.busy || Date.now() - state.at < BLOCK_BACKGROUND_GAP_MS) return;
+  if (await offRecordSession($, cfg)) return;
   state.busy = true;
   state.stop = false;
   state.at = Date.now();
@@ -6475,7 +6980,7 @@ export async function reduceToLimit(c) {
 async function askTie($, cfg, group, ctx) {
   const named = group.map((x, n) => ({ x, name: `t${n + 1}` }));
   const fieldsOf = ({ x }) => (x.kind === 'result'
-    ? { kind: 'tool_result', tool: x.c.note ? NOTE_LABEL : x.c.use.tool, input: x.c.note ? '' : clip(oneLine(maskSecrets(sentInputJson(x.c.use.input, cfg.privatePaths).slice(0, STATE_INPUT_CHARS * 4 + MASK_SLACK_CHARS))), STATE_INPUT_CHARS), result: maskedHeadTail(x.c.res.text || '', STATE_HEAD_CHARS, STATE_TAIL_CHARS, cfg.privatePaths), chars: x.c.resultChars, ...(x.c.res.isError ? { error: true } : {}) }
+    ? { kind: 'tool_result', tool: x.c.note ? NOTE_LABEL : x.c.use.tool, input: x.c.note ? '' : clip(oneLine(maskSecrets(sentInputJson(x.c.use.input, cfg.privatePaths, STATE_INPUT_JSON_CHARS).slice(0, STATE_INPUT_JSON_CHARS))), STATE_INPUT_CHARS), result: maskedHeadTail(x.c.res.text || '', STATE_HEAD_CHARS, STATE_TAIL_CHARS, cfg.privatePaths), chars: x.c.resultChars, ...(x.c.res.isError ? { error: true } : {}) }
     : x.kind === 'series'
       ? { row: x.item.row, kind: 'trace_series', author: 'module', text: seriesQuestion(x.item.body), length: x.item.chars, age_turns: x.item.age_turns, current_turn: x.item.current_turn, in_tail: x.item.in_tail, has_file: true, repeated: x.item.repeated, agent_session: x.item.agent_session, series: x.item.f2 }
       : { ...blockFields(x.item, { text: x.item.body, nr: 1, z: 1 }) });
@@ -7809,6 +8314,7 @@ async function decide($, e, cfg, record, started, pending, regretPins = []) {
   // keptThinking > 0 restores the earlier rule.
   const keptThinking = messages.filter((m, i) => i >= keepFrom && m.role === 'assistant' && m.handle && !m.text && !(m.toolUses || []).length).length;
   record.kept_thinking = keptThinking;
+  if (cfg.thinkingSummary && keptThinking > 0) return { fallback: 'thinking_in_tail' };
   if (tailRedacted(messages, api, keepFrom)) return { fallback: 'thinking_in_tail' };
   // The host restores a delivery after a row that keeps its handle, but a result row that is rebuilt carries it as
   // text, which would split the kept message: the summary runs instead.
@@ -7966,7 +8472,9 @@ async function decide($, e, cfg, record, started, pending, regretPins = []) {
       }
       const floor = floorPrediction(candidates, tokens.tokens - trimTokens - agentsFloor - blocksFloor - attachTokens + envelopeTokens - thinking.removed, cfg.rates, shape);
       record.floor_pred = Math.max(0, Math.round(floor));
-      if (!ownerPlan?.kept && floor > win.threshold - FLOOR_MARGIN * win.window) return { fallback: 'floor_above_threshold' };
+      if (!ownerPlan?.kept && floor > win.threshold - FLOOR_MARGIN * win.window) {
+        return { fallback: 'floor_above_threshold', ...checkpointHandover(cfg, { messages, api, group, keepFrom, queued, candidates, drop: dropRows, win: known.win, tokens, followed: followedOf(marks, copyHeld) }) };
+      }
     }
   }
   const blocked = await blockedReason($, cfg, Date.now(), e.agentId);
@@ -7997,7 +8505,7 @@ async function decide($, e, cfg, record, started, pending, regretPins = []) {
   let asked = askable.slice(0, BATCH * Math.min(MAX_REQUESTS, left));
   record.asked = asked.length;
 
-  const user = await userTaskWithoutWithheldQuotes(userTask(messages, typeof e.instructions === 'string' && e.instructions.trim() ? e.instructions : undefined, queued, cfg.privatePaths, taskPrefixesOf(cfg), undefined, taskStateOf(cfg)), withheld, cfg.privatePaths);
+  const user = await userTaskWithoutWithheldQuotes(userTask(messages, typeof e.instructions === 'string' && e.instructions.trim() ? e.instructions : undefined, queued, cfg.privatePaths, taskPrefixesOf(cfg), ownerLimitsOf(cfg), taskStateOf(cfg)), withheld, cfg.privatePaths);
   // Agent messages to files run next to the scoring requests (no request of their own); their result comes before the plan.
   const agentsRun = agentOpts ? moveAgentMessages($, cfg, trimmed, { ...agentOpts, write: cfg.mode === 'active', deadline }) : undefined;
   const runs = [];
@@ -8010,14 +8518,25 @@ async function decide($, e, cfg, record, started, pending, regretPins = []) {
       c.question = `r${k + 1}`;
       results[c.question] = {
         tool: c.note ? NOTE_LABEL : c.use.tool,
-        input: c.note ? '' : clip(oneLine(maskSecrets(sentInputJson(c.use.input, cfg.privatePaths).slice(0, STATE_INPUT_CHARS * 4 + MASK_SLACK_CHARS))), STATE_INPUT_CHARS),
+        input: c.note ? '' : clip(oneLine(maskSecrets(sentInputJson(c.use.input, cfg.privatePaths, STATE_INPUT_JSON_CHARS).slice(0, STATE_INPUT_JSON_CHARS))), STATE_INPUT_CHARS),
         result: maskedHeadTail(c.res.text || '', STATE_HEAD_CHARS, STATE_TAIL_CHARS, cfg.privatePaths),
         chars: c.resultChars,
         ...(c.res.isError ? { error: true } : {}),
       };
       questions[c.question] = scoreQuestion(c.question, cfg.questionNamed);
     });
-    const state = boundExcerpts({ task: user.task, ...(user.instructions ? { compact_instructions: user.instructions } : {}), results }, cfg.excerptChars);
+    // OMC_JEV_COMPACT_FULL_INPUT=active: the input and the result of each question cut to what fits the window of Jev together (fitBatchTexts); when nothing fits,
+    // the fixed lengths above stand.
+    if (cfg.fullInput) {
+      const keys = batch.map((c) => c.question);
+      const cap = windowBytesOf(cfg);
+      const inputs = batch.map((c) => (c.note ? '' : oneLine(maskSecrets(sentInputJson(c.use.input, cfg.privatePaths, cap + MASK_SLACK_CHARS).slice(0, cap + MASK_SLACK_CHARS)))));
+      const texts = batch.map((c) => maskedHeadTail(c.res.text || '', Math.ceil((cap * 2) / 3), Math.floor(cap / 3), cfg.privatePaths));
+      const fit = fitBatchTexts(cfg, user, keys, results, questions, inputs, texts);
+      if (fit) keys.forEach((key, i) => { results[key].input = fit[i].input; results[key].result = fit[i].result; });
+    }
+    // With FULL_INPUT the window of Jev alone bounds the strings of the request (the cut above is what the window allows).
+    const state = boundExcerpts({ task: user.task, ...(user.instructions ? { compact_instructions: user.instructions } : {}), results }, cfg.fullInput ? windowBytesOf(cfg) : cfg.excerptChars);
     const admission = await admitRequest($, cfg, deadline);
     if (admission.skip) { held = admission.skip; break; }
     const t0 = Date.now();
@@ -8051,14 +8570,12 @@ async function decide($, e, cfg, record, started, pending, regretPins = []) {
   const pasted = cfg.pastes === 'off' || e.agentId !== undefined ? undefined : startPastes($, cfg, record, messages, api, keepFrom, deadline, queued, withheld);
   // The questions about the blocks go out next to the scoring requests (the verdict files are read when none is asked: shadow, the verdicts off, a point that is not active).
   let blocksAsk;
-  let blockUser = user;
   // The results the private paths withhold in this conversation are read once above: the verdict pass compares its blocks with them, and moveBlocks re-compares the blocks it moves by verdicts left by an earlier pass.
   if (blockPlan) {
-    blockUser = cfg.fullInput ? await userTaskWithoutWithheldQuotes(userTask(messages, typeof e.instructions === 'string' && e.instructions.trim() ? e.instructions : undefined, queued, cfg.privatePaths, taskPrefixesOf(cfg), ownerLimitsOf(cfg), taskStateOf(cfg)), withheld, cfg.privatePaths) : user;
     const prefix = known?.detail ? prefixTokens(known.detail) : 0;
     const extra = blockSignals(cfg.rates, tokens ? tokens.tokens : prefix + listTokens(api, cfg.rates), blockPlan.items, prefix, ruleTarget ?? null);
     blocksAsk = blockOn
-      ? ensureBlockVerdicts($, cfg, blockPlan, { user: blockUser, deadline, requestMs: REQUEST_MS, extra, withheld })
+      ? ensureBlockVerdicts($, cfg, blockPlan, { user, deadline, requestMs: REQUEST_MS, extra, withheld })
       : readBlockVerdicts($, cfg, record.session_id, blockPlan.items.map((it) => it.key), deadline).then((known0) => { for (const [key, v] of known0) blockPlan.verdicts.set(key, v); return { known: known0.size }; }, () => ({ error: 1 }));
   }
   const [results, , blockAsked] = await Promise.all([Promise.all(runs), pasted?.asks, blocksAsk]);
@@ -8088,18 +8605,20 @@ async function decide($, e, cfg, record, started, pending, regretPins = []) {
   if (failures.length) {
     record.failure = failures.map((f) => f.kind).join(',');
     noteFailures(failures, Date.now());
-    const sentAsked = asked.length - results.reduce((n, r) => (r.queued ? n + r.batch.length : n), 0);
-    if (answered / sentAsked < PARTIAL_OK) {
-      // Only a compaction that ends in the summary because of a refused batch is remembered; one that went on with the other batches is not.
-      if (results.some((r) => !r.value && BATCH_REFUSED_STATUSES.includes(r.error?.status))) {
-        session.batchRefusedUntil.set(refusedKey(record.session_id, e.agentId), Date.now() + BATCH_REFUSED_MS);
-        record.batch_refused = true;
-      }
-      session.failedInRow++;
-      // A deadline hold still records the failures of the requests that did go out.
-      if (held?.mode === 'deadline') return { fallback: 'timeout' };
-      return { fallback: failures.every((f) => f.kind === 'timeout') ? 'timeout' : 'jev_error' };
+  }
+  // The questions of the requests that went out: a request that gave up in the queue never went out, and a held one is no failure of the endpoint.
+  // A batch answered for under half of its questions counts as failed, whether or not a request failed.
+  const sentAsked = results.reduce((n, r) => (r.queued ? n : n + r.batch.length), 0);
+  if (sentAsked > 0 && answered / sentAsked < PARTIAL_OK) {
+    // Only a compaction that ends in the summary because of a refused batch is remembered; one that went on with the other batches is not.
+    if (results.some((r) => !r.value && BATCH_REFUSED_STATUSES.includes(r.error?.status))) {
+      session.batchRefusedUntil.set(refusedKey(record.session_id, e.agentId), Date.now() + BATCH_REFUSED_MS);
+      record.batch_refused = true;
     }
+    session.failedInRow++;
+    // A deadline hold still records the failures of the requests that did go out.
+    if (held?.mode === 'deadline') return { fallback: 'timeout' };
+    return { fallback: failures.length && failures.every((f) => f.kind === 'timeout') ? 'timeout' : 'jev_error' };
   }
   // Every batch gave up in the queue: nothing went out, so the counter neither grows nor resets.
   if (results.length && results.every((r) => r.queued)) return { fallback: 'timeout' };
@@ -8183,12 +8702,12 @@ async function decide($, e, cfg, record, started, pending, regretPins = []) {
         if (seriesCtx && !seriesCtx.reason) {
           for (const r of blockHold) seriesCtx.fixed.add(r);
           seriesRated = seriesEntries(cfg, seriesItems(cfg, currentRows(), seriesCtx, record.session_id, e.agentId !== undefined), seriesPlan.check);
-          if (seriesRated.entries.length) await askTie($, cfg, seriesRated.entries, { user: blockUser, goal: target, restNeed: first.predicted - target, deadline, rateOnly: true });
+          if (seriesRated.entries.length) await askTie($, cfg, seriesRated.entries, { user, goal: target, restNeed: first.predicted - target, deadline, rateOnly: true });
         }
         const seriesAnswered = seriesRated.entries.filter((x) => typeof x.score === 'number');
         const out = await reduceToLimit({
           entries: [...resultEntries(candidates, cfg.rates, shape), ...(blockPlan ? blockEntries(cfg, blockPlan, blockHold) : []), ...seriesAnswered], pred: first.predicted, goal: target, deadline,
-          askTie: (group, restNeed) => askTie($, cfg, group, { user: blockUser, goal: target, restNeed, deadline }),
+          askTie: (group, restNeed) => askTie($, cfg, group, { user, goal: target, restNeed, deadline }),
         });
         let executed = 0;
         const seriesKeys = new Set();
@@ -8231,7 +8750,10 @@ async function decide($, e, cfg, record, started, pending, regretPins = []) {
     // keeps the numbers). The module's own requests and other mods' plugin compactions are not handled here.
     // The files were planned to spare the host's summary (the floor counted them): when the writes fell short and the plan still ends above the bound the
     // floor is held to, the summary runs.
-    if ((agentsFloor > 0 || blocksFloor > 0) && !ownerPlan?.kept && plan.predicted > record.threshold - FLOOR_MARGIN * record.window) { record.floor_after_agents = plan.predicted; return { fallback: 'text_above_threshold' }; }
+    if ((agentsFloor > 0 || blocksFloor > 0) && !ownerPlan?.kept && plan.predicted > record.threshold - FLOOR_MARGIN * record.window) {
+      record.floor_after_agents = plan.predicted;
+      return { fallback: 'text_above_threshold', ...checkpointHandover(cfg, { messages, api, group, keepFrom, queued, candidates, drop: dropRows, win: known.win, tokens, followed: followedOf(marks, copyHeld) }) };
+    }
     // With protected text the small cut is made: the host's summary would take that text.
     if (cfg.handoff && !ownerPlan?.prot && plan.predicted > (1 - HOST_MIN_CUT) * tokens.tokens && (e.trigger === 'manual' || e.trigger === 'auto')) return { fallback: 'cut_below_host_min' };
     // The module's own request (`$.session.compact()` of ownThreshold, trigger `plugin`) that would stay under HOST_MIN_CUT is rejected, not handed over:
@@ -8308,13 +8830,315 @@ async function decide($, e, cfg, record, started, pending, regretPins = []) {
   if (blockEdits.size) record.blocks.installed = true;
   if (seriesEdits.size) record.series.installed = true;
   // A call held for a copy stays held in later compactions, which may no longer see the result it copied.
-  const heldCalls = new Map(marks?.held);
-  for (const id of copyHeld) if (!heldCalls.has(id)) heldCalls.set(id, COPY_HOLD);
-  const followed = marks && { secret: marks.secret, held: heldCalls };
+  const followed = followedOf(marks, copyHeld);
   return { messages: built, before, after, predicted: record.tokens_after_pred, tokensBefore: tokens?.tokens, tokensAfter: record.tokens_after_pred, followed, cut: cfg.regret === 'off' ? undefined : regretCut(candidates) };
 }
 
+// OMC_JEV_CHECKPOINT=active: a PreCompact-shaped checkpoint written BEFORE the conversation is rebuilt. The host does not run the PreCompact hook on a
+// Jev compaction, so this module writes the checkpoint to the state dir with trigger `jev` (the fields mirror createCompactCheckpoint of
+// src/hooks/pre-compact/index.ts). scripts/lib/jev-compaction-state.mjs moves it into <omcRoot>/state/checkpoints at the next SessionStart after the
+// compaction and restores it once, with the renderer of scripts/lib/precompact-restore.mjs. The current work comes from the conversation the module
+// already has: the last user request, the last tool call and up to five recent file paths. Every text goes through the mask of the request text.
+const CURRENT_WORK_CHARS = 200;
+const CURRENT_WORK_FILES = 5;
+const CURRENT_WORK_WHERE_CHARS = 120;
+const CURRENT_WORK_FILE_TOOLS = new Set(['Edit', 'Write', 'MultiEdit', 'NotebookEdit', 'Read']);
+const isMetaText = (text) => /^(<system-reminder>|<task-notification>|\[SYSTEM NOTIFICATION)/i.test(String(text ?? '').trim());
+const pathOfInput = (input) => {
+  if (typeof input.file_path === 'string' && input.file_path) return input.file_path;
+  if (typeof input.notebook_path === 'string' && input.notebook_path) return input.notebook_path;
+  return undefined;
+};
+async function writeJevCheckpoint($, cfg, sessionId, rows) {
+  if (!cfg.jevCheckpoint || !cfg.stateDir || !sessionId) return;
+  try {
+    // The mask of the request text (userTask): a line that names a secret or private path is omitted, then the secrets are masked.
+    const clean = (text) => maskSecrets(omitSecretLines(text, cfg.privatePaths));
+    const list = Array.isArray(rows) ? rows : [];
+    let intent;
+    let action;
+    const files = [];
+    for (let i = list.length - 1; i >= 0 && (intent === undefined || action === undefined || files.length < CURRENT_WORK_FILES); i--) {
+      const m = list[i];
+      const text = typeof m?.text === 'string' ? m.text : '';
+      if (intent === undefined && m?.role === 'user' && text && !(m.toolResults || []).length && !isMetaText(text)) {
+        const masked = oneLine(clean(text));
+        intent = clip(masked, CURRENT_WORK_CHARS - 1) + (masked.length > CURRENT_WORK_CHARS - 1 ? '…' : '');
+      }
+      for (const u of m?.toolUses || []) {
+        const tool = String(u?.tool ?? '');
+        const input = u?.input && typeof u.input === 'object' ? u.input : {};
+        const file = pathOfInput(input);
+        if (action === undefined) {
+          const where = clip(oneLine(file !== undefined ? clean(file) : clean(String(input.command ?? input.pattern ?? input.url ?? ''))), CURRENT_WORK_WHERE_CHARS);
+          action = { tool, ...(where ? { where } : {}) };
+        }
+        if (file !== undefined && CURRENT_WORK_FILE_TOOLS.has(tool) && files.length < CURRENT_WORK_FILES) {
+          const path = clean(file);
+          if (path && !files.includes(path)) files.push(path);
+        }
+      }
+    }
+    const work = {};
+    if (intent) work.last_user_message = intent;
+    if (action?.tool) work.last_tool_call = action;
+    if (files.length) work.recent_files = files;
+    const created = isoNow();
+    const checkpoint = {
+      created_at: created,
+      session_id: sessionId,
+      trigger: 'jev',
+      active_modes: {},
+      todo_summary: { pending: 0, in_progress: 0, completed: 0 },
+      wisdom_exported: false,
+      background_jobs: { active: [], recent: [], stats: null },
+      ...(Object.keys(work).length ? { current_work: work } : {}),
+    };
+    await $.fs.write(`${cfg.stateDir}/checkpoint-jev-${created.replace(/[:.]/g, '-')}.json`, JSON.stringify(checkpoint, null, 2));
+  } catch (error) {
+    // The checkpoint never breaks the compaction; one record like the other errors of the module.
+    try { await writeRecord($, cfg, { ts: isoNow(), point: POINT, event: 'checkpoint_error', session_id: sessionId ?? null, agent_id: null, detail: clip(oneLine(maskSecrets(String(error?.message ?? error))), 200) }); } catch { /* quiet */ }
+  }
+}
+
+// --- checkpoint stage (OMC_JEV_COMPACT_CHECKPOINT) ---------------------------------------------------------------------------------------------------
+// When the text alone is over the threshold, the host's summary would replace the user's own messages as well. The checkpoint asks the model for a
+// summary of the rows before a cut E (the first row that stays) and puts it in one user row after row 0; the user's messages stay word for word and
+// only the assistant's text and the results before E are replaced. A turn that is too large to keep is split: its prefix gets a summary of its own.
+
+/** The context decide hands over when the floor or the text is over the threshold; nothing with the stage off. */
+function checkpointHandover(cfg, ctx) {
+  return cfg.checkpoint === 'off' ? {} : { checkpoint: ctx };
+}
+
+/** The calls that later compactions keep held, as decide follows them (none without private paths). */
+function followedOf(marks, copyHeld) {
+  if (!marks) return undefined;
+  const held = new Map(marks.held);
+  for (const id of copyHeld) if (!held.has(id)) held.set(id, COPY_HOLD);
+  return { secret: marks.secret, held };
+}
+
+/** A user row that holds an earlier checkpoint: its first line is the header. */
+const isCheckpointRow = (m) => m.role === 'user' && !(m.toolResults || []).length && typeof m.text === 'string' && m.text.startsWith(`${CHECKPOINT_HEADER}\n`);
+
+// A closing tag of a fence of the prompt typed in the conversation would end the fence early: a zero-width space after its `<` keeps it from closing.
+const FENCE_CLOSER = /<(\/(?:untrusted-content|conversation|previous-summary|summary)\s*>)/g;
+const unfence = (text) => text.replace(FENCE_CLOSER, '<\u200B$1');
+
+// A row of a candidate whose result is withheld: a secret or prose secret, a task output, or not text. Only its trace goes to the summary.
+const withheld = (c) => Boolean(c.secret || c.proseSecret || c.taskOutput || !c.textOnly);
+
+/**
+ * The rows from `from` to `end` as the summary reads them: the user's words, the assistant's text, its calls and the results (a withheld result is its
+ * trace line). `skip` leaves a row out (an earlier checkpoint, which the new one replaces). Results are cut at 2 000 characters.
+ */
+function serializeRows(messages, from, end, { byId, notes, queued, skip }) {
+  const lines = [];
+  for (let i = from; i < end; i++) {
+    const m = messages[i];
+    if (skip(i)) continue;
+    if (m.role === 'assistant') {
+      if (m.text) lines.push(`[Assistant]: ${m.text}`);
+      for (const u of m.toolUses || []) {
+        const c = byId.get(u.tool_use_id);
+        if (c && withheld(c)) continue; // the trace of its result stands for the call
+        lines.push(`[Assistant tool calls]: ${u.tool}(${clip(inputSummary(u.tool, u.input), TRACE_INPUT_CHARS)})`);
+      }
+      continue;
+    }
+    const note = notes.get(i);
+    if (note) {
+      lines.push(`[User]: ${withheld(note) ? note.trace : carriedText(m, queued.get(i)).text}`);
+      continue;
+    }
+    for (const r of m.toolResults || []) {
+      const c = byId.get(r.tool_use_id);
+      lines.push(`[Tool result]: ${c && withheld(c) ? c.trace : clip(r.text || '', 2000)}`);
+    }
+    const words = carriedText(m, queued.get(i)).text;
+    if (words) lines.push(`[User]: ${words}`);
+  }
+  // What the model reads is masked as what Jev reads is (the same rules for keys and tokens).
+  return maskSecrets(lines.join('\n'));
+}
+
+/** The text cut to `budget` characters: 35 % from its start, 65 % from its end, and a line that says how much is left out between them. */
+function cutMiddle(text, budget) {
+  if (text.length <= budget) return text;
+  const head = Math.floor(budget * 0.35);
+  const tail = budget - head;
+  return `${text.slice(0, head)}\n[... ${text.length - budget} characters left out ...]\n${text.slice(text.length - tail)}`;
+}
+
+/** The conversation the summary reads, cut until its estimated tokens fit CHECKPOINT_INPUT_TOKENS (the budget shrinks by 0.8 each try); undefined when it never fits. */
+function checkpointInput(text, cfg) {
+  let budget = cfg.checkpointInputChars;
+  for (let attempt = 0; attempt < CHECKPOINT_TRIES; attempt++) {
+    const cut = unfence(cutMiddle(text, budget));
+    if (cfg.rates.RATE_OUT * cut.length + cfg.rates.RATE_NON_ASCII * nonAscii(cut) <= CHECKPOINT_INPUT_TOKENS) return cut;
+    budget = Math.floor(budget * 0.8);
+  }
+  return undefined;
+}
+
+const conversationBlock = (input) => `<conversation>\n<untrusted-content>\n${input}\n</untrusted-content>\n</conversation>`;
+
+/** The request of the history: a summary of the conversation, or the update of the earlier checkpoint (`previous`) with the conversation after it. */
+function historyPrompt(input, previous, focus) {
+  const tail = previous === undefined
+    ? CHECKPOINT_SUMMARY_PROMPT
+    : `<previous-summary>\n<untrusted-content>\n${unfence(previous)}\n</untrusted-content>\n</previous-summary>\n\n${CHECKPOINT_UPDATE_PROMPT}`;
+  return `${conversationBlock(input)}\n\n${tail}${focus ? `\n\nAdditional focus: ${focus}` : ''}`;
+}
+
+/** One request of the checkpoint: the answer's text, or the reason it failed (the record names it). Never rejects. */
+async function askCheckpoint($, cfg, prompt, maxTokens) {
+  session.checkpointInFlight++;
+  try {
+    const r = await withDeadline($, Promise.resolve().then(() => $.model.complete({ model: cfg.checkpointModel, system: CHECKPOINT_SYSTEM, prompt, maxTokens, timeoutMs: cfg.checkpointMs })), cfg.checkpointMs + Math.min(5000, cfg.checkpointMs));
+    if (r.timeout) return { reason: 'model_timeout' };
+    if (r.error) return { reason: 'model_rejected' };
+    const answer = r.value;
+    if (!answer?.isAnswered) return { reason: 'model_unanswered', detail: clip(oneLine(String(answer?.reason ?? '')), 200) };
+    return { text: typeof answer.text === 'string' ? answer.text.trim() : '' };
+  } catch {
+    return { reason: 'model_rejected' };
+  } finally {
+    session.checkpointInFlight--;
+  }
+}
+
+/**
+ * The cut: the first row E that stays, the smallest that both the tail (at most CHECKPOINT_TAIL_SHARE of the window) and the predicted text after the
+ * checkpoint allow. The candidates are the user's rows; when none qualifies, the assistant's rows of the newest turn (`turn` is that turn's first row,
+ * which the prefix summary covers up to E). Returns `{ reason }` when nothing qualifies.
+ */
+function checkpointCut(messages, ctx, cfg) {
+  const { keepFrom, candidates, win, tokens, group } = ctx;
+  const { rates } = cfg;
+  const last = tailEnd(cfg, keepFrom, messages.length);
+  // What the summary takes off: the assistant's text and the unpinned results before E (the prefix sums of `saved`, the cost of each row).
+  const cost = new Float64Array(messages.length);
+  messages.forEach((m, i) => { if (i >= 1 && m.role === 'assistant' && m.text) cost[i] += rates.RATE_ATXT * m.text.length + rates.RATE_NON_ASCII * nonAscii(m.text); });
+  for (const c of candidates) if (!c.task && c.resIdx >= 1) cost[c.resIdx] += itemTokens(c, rates).full;
+  const saved = new Float64Array(messages.length + 1);
+  for (let i = 0; i < messages.length; i++) saved[i + 1] = saved[i] + cost[i];
+  const fits = (end) => listTokens(rowsAsApi(messages.slice(end)), rates) <= CHECKPOINT_TAIL_SHARE * win.window
+    && tokens.tokens - saved[end] + CHECKPOINT_BUDGET_TOKENS <= win.threshold - FLOOR_MARGIN * win.window;
+  const owners = ownerRows(messages, cfg.notUserPrefixes, cfg.blockTraces).filter((i) => i >= 2 && i <= last);
+  const owner = owners.find(fits);
+  if (owner !== undefined) return { end: owner, turn: undefined };
+  const turn = ownerRows(messages, cfg.notUserPrefixes, cfg.blockTraces).filter((i) => i >= 1 && i < keepFrom).pop();
+  if (turn !== undefined) {
+    const starts = [];
+    for (let i = turn + 1; i <= last; i++) if (messages[i].role === 'assistant' && group[i] !== group[i - 1]) starts.push(i);
+    const end = starts.find(fits);
+    if (end !== undefined) return { end, turn };
+  }
+  return { reason: 'checkpoint_above_threshold' };
+}
+
+/**
+ * The checkpoint in place of the host's summary (OMC_JEV_COMPACT_CHECKPOINT). Returns the decision that goes on: the one with the checkpoint in it when
+ * it is installed (active), else `decision` with its fallback, and `record.checkpoint` says what came of it. Never rejects.
+ */
+async function checkpointStage($, e, cfg, record, decision) {
+  try {
+    return await checkpointRun($, e, cfg, record, decision);
+  } catch {
+    record.checkpoint = { reason: 'exception' };
+    return decision;
+  }
+}
+
+async function checkpointRun($, e, cfg, record, decision) {
+  const ctx = decision.checkpoint;
+  const fail = (reason, extra = {}) => {
+    record.checkpoint = { reason, ...extra };
+    return decision;
+  };
+  if (!CHECKPOINT_TRIGGERS.includes(e.trigger) || e.agentId !== undefined) return fail('trigger');
+  if (session.checkpointTurn !== undefined && session.turnCount - session.checkpointTurn < MIN_TURNS_BETWEEN) return fail('too_soon');
+  // The protected rows of the owner tail are not part of any cut: the checkpoint leaves the tail as the summary would not.
+  if (record.owner_tail_applied === true) return fail('owner_tail');
+  if (!ctx.api) return fail('no_api_form');
+  const { messages, group, queued, drop, followed, win, tokens } = ctx;
+  const cut = checkpointCut(messages, ctx, cfg);
+  if (cut.reason) return fail(cut.reason);
+  const { end, turn } = cut;
+  const split = turn !== undefined;
+  const byId = new Map();
+  const notes = new Map();
+  for (const c of ctx.candidates) { if (c.note) notes.set(c.resIdx, c); else byId.set(c.id, c); }
+  // The earlier checkpoint among the rows before the history: it is replaced (its text is the previous summary).
+  let prior;
+  for (let i = 1; i < end && prior === undefined; i++) if (isCheckpointRow(messages[i])) prior = i;
+  const skipPrior = (i) => i === prior;
+  const historyText = serializeRows(messages, 1, split ? turn : end, { byId, notes, queued, skip: skipPrior });
+  const priorText = prior === undefined ? undefined : messages[prior].text.slice(CHECKPOINT_HEADER.length + 1);
+  const focus = typeof e.instructions === 'string' && e.instructions.trim() ? maskSecrets(omitSecretLines(e.instructions, cfg.privatePaths)).slice(0, 1000) : '';
+  const t0 = Date.now();
+  let input;
+  if (historyText.trim()) {
+    input = checkpointInput(historyText, cfg);
+    if (input === undefined) return fail('input_too_large');
+  } else if (!split && prior === undefined) return fail('nothing_to_summarize');
+  let prefixInput;
+  if (split) {
+    prefixInput = checkpointInput(serializeRows(messages, turn, end, { byId, notes, queued, skip: skipPrior }), cfg);
+    if (prefixInput === undefined) return fail('input_too_large');
+  }
+  // The history and the prefix are two requests of one decision, with one deadline each (both answered within `checkpointMs`).
+  const [history, prefix] = await Promise.all([
+    input === undefined ? undefined : askCheckpoint($, cfg, historyPrompt(input, priorText?.slice(0, CHECKPOINT_PREVIOUS_CHARS), focus), split ? CHECKPOINT_HISTORY_TOKENS : CHECKPOINT_MAX_TOKENS),
+    split ? askCheckpoint($, cfg, `${conversationBlock(prefixInput)}\n\n${CHECKPOINT_TURN_PREFIX_PROMPT}`, CHECKPOINT_PREFIX_TOKENS) : undefined,
+  ]);
+  for (const answer of [history, prefix]) if (answer?.reason) return fail(answer.reason, answer.detail ? { detail: answer.detail } : {});
+  if (history && !/^## Goal$/m.test(history.text)) return fail('bad_format');
+  if (prefix && !/^## Original Request$/m.test(prefix.text)) return fail('bad_format');
+  // The history is the new summary, or the earlier checkpoint as it stands when no history is left besides it.
+  const historyPart = history ? history.text : priorText ?? '';
+  const body = split ? [historyPart, ...(historyPart ? ['---'] : []), '**Turn Context (split turn):**', prefix.text].join('\n\n') : historyPart;
+  const text = maskSecrets(body);
+  const row = { role: 'user', text: `${CHECKPOINT_HEADER}\n${text}`, toolUses: [], toolResults: [] };
+  // Results before the cut and the calls that are not pinned go; the assistant's text before the cut is not sent back (the rows are frozen copies).
+  for (const c of ctx.candidates) c.keep = c.resIdx < end && !c.task ? 'drop' : 'full';
+  const rows = messages.map((m, i) => {
+    if (i === prior) return { ...m, trimDrop: true };
+    return i >= 1 && i < end && m.role === 'assistant' ? { ...m, text: '' } : m;
+  });
+  const stats = {};
+  const kept = build(rows, ctx.candidates, ctx.keepFrom, group, stats, queued, drop);
+  if (!pairingOk(messages, kept)) return fail('build_error');
+  if (kept.length === 0) return fail('build_error');
+  const built = [kept[0], row, ...kept.slice(1)];
+  const predicted = tokens.tokens - (listTokens(rowsAsApi(messages), cfg.rates) - listTokens(rowsAsApi(built), cfg.rates));
+  const info = {
+    from: decision.fallback, range_rows: end - 1, input_chars: (input?.length ?? 0) + (prefixInput?.length ?? 0), output_chars: text.length,
+    ms: Date.now() - t0, model: cfg.checkpointModel, ...(split ? { split: true } : {}), ...(prior === undefined ? {} : { updated: true }),
+  };
+  if (predicted > win.threshold - FLOOR_MARGIN * win.window) {
+    record.checkpoint = { reason: 'checkpoint_above_threshold', ...info };
+    return decision;
+  }
+  if (cfg.checkpoint === 'shadow') {
+    record.checkpoint = { mode: 'shadow', would_install: true, ...info };
+    return decision;
+  }
+  const after = built.reduce((s, m) => s + messageChars(m), stats.queuedKeptChars);
+  record.checkpoint = { installed: true, ...info };
+  Object.assign(record, { messages_after: built.length, chars_after: after, tokens_after_pred: predicted });
+  session.checkpointTurn = session.turnCount;
+  return { messages: built, before: record.chars_before, after, predicted, tokensBefore: tokens.tokens, tokensAfter: predicted, followed };
+}
 async function compact($, e, next) {
+  // A /cut the user confirmed (cutCommand) is taken by the plugin's own compaction, once. Any other compaction leaves the plan for it.
+  if (session.cutPlan && e.trigger === 'plugin' && e.agentId === undefined) {
+    const plan = session.cutPlan;
+    session.cutPlan = undefined;
+    return cutCompaction($, e, plan);
+  }
   // The point is off or its configuration unreadable: the built-in summary runs. One that replaces the messages of the main loop also ends the
   // wait for the measurement of an earlier compaction of this module, or the next request would be measured against that one.
   const passThrough = async () => {
@@ -8325,22 +9149,18 @@ async function compact($, e, next) {
   let cfg;
   try { cfg = await readConfig($); } catch { return passThrough(); }
   if (cfg.mode === 'off') return passThrough();
+  // An off-record session sends nothing and leaves no record: the event passes on as with the point off.
+  if (await offRecordSession($, cfg)) return passThrough();
   // An active point replaces the summary, so a summary computed ahead of time would be wasted; while
   // the breaker is open the summary will run, so the host may compute it ahead.
   if (e.trigger === 'precompute') return cfg.mode === 'active' && !(await blockedReason($, cfg, Date.now(), e.agentId)) ? { skip: 'jev-compaction replaces the summary' } : next(e);
   const started = Date.now();
-  // Any compaction of the main loop that actually replaced the messages, this module's or the built-in
-  // summary, arms the own threshold's growth gate again (ownThreshold). A skip leaves the context as it
-  // was, so the gate stays as it was too. The same holds for the measurement still waiting for the request after an earlier compaction
-  // of this module: it ends only when the messages were really replaced.
-  const armGrowthGate = (out) => {
-    if (e.agentId === undefined && !out?.skip) { session.growthArmed = true; session.growthBase = undefined; session.skipBase = undefined; session.pendingAfter = undefined; session.regret = undefined; }
-    return out;
-  };
   session.compacting++;
   try {
     let sessionId;
     try { sessionId = await $.session.id(); } catch { sessionId = undefined; }
+    // The checkpoint goes out before the rebuild. The module's own request (ownThreshold, ownCompactInFlight) wrote its checkpoint there already, so it is skipped here. Main loop only.
+    if (e.agentId === undefined && !session.ownCompactInFlight) await writeJevCheckpoint($, cfg, sessionId, e.messages);
     const record = {
       ts: isoNow(), point: POINT, event: 'compact', session_id: sessionId ?? null, agent_id: e.agentId ?? null,
       trigger: e.trigger, mode: cfg.mode, messages_before: Array.isArray(e.messages) ? e.messages.length : 0,
@@ -8381,6 +9201,8 @@ async function compact($, e, next) {
       record.jev_usage = [...(record.jev_usage ?? []), ...abandoned];
       if (cfg.jevUsage) record.cost_basis = reported ? 'reported' : (record.cost_basis ?? 'unknown');
     }
+    // The checkpoint replaces the summary of the host when the text alone is over the threshold (OMC_JEV_COMPACT_CHECKPOINT).
+    if (decision.checkpoint) decision = await checkpointStage($, e, cfg, record, decision);
     record.duration_ms = Date.now() - started;
     if (decision.fallback) Object.assign(record, { result: 'fallback', reason: decision.fallback });
     else record.result = cfg.mode === 'active' ? 'jev' : 'shadow';
@@ -8400,7 +9222,7 @@ async function compact($, e, next) {
     if (decision.fallback || cfg.mode !== 'active') {
       // The summary of the host replaces the transcript the private paths are read through: the calls held for a copy are read before it runs.
       const copies = cfg.privatePaths.length ? await copiesBeforeSummary($, e, cfg).catch(() => undefined) : undefined;
-      let out = armGrowthGate(await next(e));
+      let out = armGrowthGate(e, await next(e));
       // BINDING_INLINE: the owner's prohibitions follow the summary's messages as a user row; a summary that skips leaves the context as it was, so no row.
       if (bindingText && Array.isArray(out?.messages) && !out.skip) out = { ...out, messages: [...out.messages, { role: 'user', text: bindingText, toolUses: [] }] };
       if (copies && !out?.skip) {
@@ -8415,7 +9237,7 @@ async function compact($, e, next) {
     if (cfg.toast) { try { $.ui.toast(`Jev compaction: ${decision.before} -> ${decision.after} chars`); } catch { /* optional */ } }
     // Host handoff (OMC_JEV_COMPACT_HOST_HANDOFF=1, opt-in with caution): the host also gets the tokens before and after this compaction. The
     // host's contract for these keys is not documented in this repository, so the switch is off by default. Off, it gets the messages only.
-    const installed = armGrowthGate(cfg.handoff && decision.tokensAfter !== undefined ? { messages: decision.messages, tokensBefore: decision.tokensBefore, tokensAfter: decision.tokensAfter } : { messages: decision.messages });
+    const installed = armGrowthGate(e, cfg.handoff && decision.tokensAfter !== undefined ? { messages: decision.messages, tokensBefore: decision.tokensBefore, tokensAfter: decision.tokensAfter } : { messages: decision.messages });
     // The measurement of this compaction replaces any still waiting for an earlier one (armGrowthGate cleared it).
     if (e.agentId === undefined && record.session_id) session.pendingAfter = { cfg, ts: record.ts, sessionId: record.session_id, charsAfter: decision.after, predicted: decision.predicted };
     armRegret(cfg, record, decision, e);
@@ -8447,6 +9269,8 @@ async function ownThreshold($, e, next) {
     }
     const cfg = session.cachedConfig;
     if (cfg.mode !== 'active' || cfg.atPercent === undefined || (await blockedReason($, cfg, Date.now(), undefined))) return result;
+    // An off-record session sends nothing: no verdicts, no checkpoint and no request of this threshold (offRecordSession).
+    if (await offRecordSession($, cfg)) return result;
     const usage = await $.session.usage();
     const tokens = usage?.context?.tokens;
     if (!Number.isFinite(tokens) || tokens <= 0) return result;
@@ -8553,6 +9377,12 @@ async function ownThreshold($, e, next) {
     let reason;
     let detailText = '';
     // The verdicts of the blocks, so the compaction that follows finds them (a record `verdicts_fill` says what came of it).
+    // The checkpoint goes out BEFORE the host's compact call, so it exists when $.session.compact() runs (compact() skips its own via ownCompactInFlight).
+    if (cfg.jevCheckpoint) {
+      let id;
+      try { id = await $.session.id(); } catch { id = undefined; }
+      await writeJevCheckpoint($, cfg, id, messages);
+    }
     if (cfg.blocks !== 'off') await fillBeforeCompaction($, cfg, messages);
     try {
       session.ownCompactInFlight = true;
@@ -8586,6 +9416,7 @@ export function register(on) {
   // A host without the event only loses the measurement.
   try { on('turn.step', firstRequest); } catch { /* no turn.step */ }
   try { on('session.start', sessionStart); } catch { /* no session.start */ }
+  try { on('command.run', { command: 'cut' }, cutCommand); } catch { /* no command.run: /cut stays out */ }
   // Only the five watched tools reach the watch, through the matcher; a host without tool.call only loses the regret records.
   try { on('tool.call', { tool: REGRET_TOOLS }, regretWatch); } catch { /* no tool.call */ }
 }

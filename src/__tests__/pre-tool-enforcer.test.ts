@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { dirname, join } from 'path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -7,8 +7,7 @@ vi.unmock('child_process');
 vi.unmock('node:child_process');
 
 import { execFileSync } from 'child_process';
-// @ts-expect-error Local hook helper is a JS module loaded directly by the tests.
-import { evaluateAgentHeavyPreflight } from '../../scripts/lib/pre-tool-enforcer-preflight.mjs';
+import * as L from '../../scripts/lib/jev-task-list.mjs';
 import { clearWorktreeCache, getOmcRoot } from '../lib/worktree-paths.js';
 
 const SCRIPT_PATH = join(process.cwd(), 'scripts', 'pre-tool-enforcer.mjs');
@@ -51,11 +50,11 @@ function runPreToolEnforcerWithEnv(
       OMC_QUIET: '',
       // Reset Bedrock/routing env vars so tests are isolated from the host environment.
       // Tests that exercise Bedrock model-routing behaviour set these explicitly via `env`.
-      OMC_AGENT_PREFLIGHT_CONTEXT_THRESHOLD: '',
       // Read budget (issue #4054): reset so a host-exported off switch or
       // threshold cannot mask the gate these tests assert on.
       OMC_READ_BUDGET: '',
       OMC_READ_BUDGET_MAX_LINES: '',
+      CLAUDE_CODE_MANAGED_SETTINGS_PATH: '',
       OMC_ROUTING_FORCE_INHERIT: '',
       OMC_SUBAGENT_MODEL: '',
       CLAUDE_MODEL: '',
@@ -1217,56 +1216,52 @@ describe('pre-tool-enforcer fallback gating (issue #970)', () => {
     }
   });
 
-  it('blocks agent-heavy Task preflight when transcript context budget is exhausted', () => {
+  it('does not block a Task spawn when the transcript reports a high context window', () => {
     const transcriptPath = join(tempDir, 'transcript.jsonl');
-    writeTranscriptWithContext(transcriptPath, 1000, 800); // 80%
+    writeTranscriptWithContext(transcriptPath, 1000, 900); // 90%
 
-    const output = evaluateAgentHeavyPreflight({
-      toolName: 'Task',
-      transcriptPath,
-    });
-
-    expect(output?.decision).toBe('block');
-    expect(String(output?.reason)).toContain('Preflight context guard');
-    expect(String(output?.reason)).toContain('Safe recovery');
-  });
-
-  it('falls back to the default preflight threshold when the env value is invalid', () => {
-    const transcriptPath = join(tempDir, 'transcript.jsonl');
-    writeTranscriptWithContext(transcriptPath, 1000, 800); // 80%
-
-    for (const threshold of ['abc', '95abc', '0', '101']) {
-      const output = evaluateAgentHeavyPreflight({
-        toolName: 'Task',
-        transcriptPath,
-        env: {
-          ...process.env,
-          OMC_AGENT_PREFLIGHT_CONTEXT_THRESHOLD: threshold,
-        },
-      });
-
-      expect(output?.decision).toBe('block');
-      expect(String(output?.reason)).toContain('threshold: 72%');
-    }
-  });
-
-  it('preserves a valid preflight threshold env value', () => {
-    const transcriptPath = join(tempDir, 'transcript.jsonl');
-    writeTranscriptWithContext(transcriptPath, 1000, 800); // 80%
-
-    const output = evaluateAgentHeavyPreflight({
-      toolName: 'Task',
-      transcriptPath,
-      env: {
-        ...process.env,
-        OMC_AGENT_PREFLIGHT_CONTEXT_THRESHOLD: '85',
+    const output = runPreToolEnforcer({
+      tool_name: 'Task',
+      toolInput: {
+        subagent_type: 'oh-my-claudecode:executor',
+        description: 'Implement feature',
+        prompt: 'Add a small helper.',
       },
+      cwd: tempDir,
+      transcript_path: transcriptPath,
+      session_id: 'session-a2-task-context',
     });
 
-    expect(output).toBeNull();
+    expect(output.decision).toBeUndefined();
+    expect(output.continue).toBe(true);
+    expect((output.hookSpecificOutput as Record<string, unknown> | undefined)?.permissionDecision).toBeUndefined();
   });
 
-  it('allows non-agent-heavy tools even when transcript context is high', () => {
+  it('ignores OMC_AGENT_PREFLIGHT_CONTEXT_THRESHOLD after the preflight gate removal', () => {
+    const transcriptPath = join(tempDir, 'transcript.jsonl');
+    writeTranscriptWithContext(transcriptPath, 1000, 900); // 90%
+
+    const output = runPreToolEnforcerWithEnv(
+      {
+        tool_name: 'Task',
+        toolInput: {
+          subagent_type: 'oh-my-claudecode:executor',
+          description: 'Implement feature',
+          prompt: 'Add a small helper.',
+        },
+        cwd: tempDir,
+        transcript_path: transcriptPath,
+        session_id: 'session-retired-preflight-env',
+      },
+      { OMC_AGENT_PREFLIGHT_CONTEXT_THRESHOLD: '10' },
+    );
+
+    expect(output.decision).toBeUndefined();
+    expect(output.continue).toBe(true);
+    expect((output.hookSpecificOutput as Record<string, unknown> | undefined)?.permissionDecision).toBeUndefined();
+  });
+
+  it('allows a Read when transcript context is high', () => {
     const transcriptPath = join(tempDir, 'transcript.jsonl');
     writeTranscriptWithContext(transcriptPath, 1000, 900); // 90%
 
@@ -2562,6 +2557,46 @@ describe('pre-tool-enforcer agents.<name>.model injection (issue #3242)', () => 
     expect(updatedModel(output)).toBe('opus');
   });
 
+  it('injects the model of the profile selected by OMC_MODEL_PROFILE', () => {
+    writeUserConfig('{ "modelProfiles": { "eco": { "agents": { "executor": { "model": "haiku" } } } } }');
+    const output = run(
+      {
+        tool_name: 'Agent',
+        toolInput: { subagent_type: 'executor', prompt: 'x', description: 'd' },
+        session_id: 'session-profile-env',
+      },
+      { OMC_MODEL_PROFILE: 'eco' },
+    );
+    expect(updatedModel(output)).toBe('haiku');
+  });
+
+  it('falls back to the agents override when OMC_MODEL_PROFILE names no profile', () => {
+    writeUserConfig('{ "agents": { "executor": { "model": "opus" } }, "modelProfiles": { "eco": { "agents": { "executor": { "model": "haiku" } } } } }');
+    const output = run(
+      {
+        tool_name: 'Agent',
+        toolInput: { subagent_type: 'executor', prompt: 'x', description: 'd' },
+        session_id: 'session-profile-unknown',
+      },
+      { OMC_MODEL_PROFILE: 'missing' },
+    );
+    expect(updatedModel(output)).toBe('opus');
+  });
+
+  it('keeps the profile model over the agents override of the project file', () => {
+    writeUserConfig('{ "modelProfiles": { "eco": { "agents": { "executor": { "model": "haiku" } } } } }');
+    writeProjectConfig('{ "agents": { "executor": { "model": "opus" } } }');
+    const output = run(
+      {
+        tool_name: 'Agent',
+        toolInput: { subagent_type: 'executor', prompt: 'x', description: 'd' },
+        session_id: 'session-profile-precedence',
+      },
+      { OMC_MODEL_PROFILE: 'eco' },
+    );
+    expect(updatedModel(output)).toBe('haiku');
+  });
+
   it('does not inject under forceInherit even when an override is configured', () => {
     writeUserConfig('{ "agents": { "explore": { "model": "sonnet" } } }');
     const output = run(
@@ -3362,6 +3397,137 @@ describe('pre-tool-enforcer read budget enforcement (issue #4054)', () => {
     expect(hook.permissionDecision).toBeUndefined();
   });
 
+  it('redirects a full read of a large source file to its skeleton behind OMC_READ_SKELETON', () => {
+    writeReadBudgetConfig({ maxLines: 50, mode: 'deny' });
+    const filePath = join(tempDir, 'big.ts');
+    const lines: string[] = [];
+    for (let f = 1; f <= 40; f++) {
+      lines.push(`export function fn${f}(a: number): number {`);
+      for (let i = 0; i < 72; i++) lines.push(`  const v${i} = a + ${i};`);
+      lines.push('  return a;', '}', '');
+    }
+    const source = `${lines.join('\n')}\n`;
+    writeFileSync(filePath, source);
+
+    const first = hookOutputOf(readFullFile(filePath, 'session-rb-skel', { OMC_READ_SKELETON: '1' }));
+    expect(first.permissionDecision).toBeUndefined();
+    const skeletonPath = String((first.updatedInput as Record<string, unknown>).file_path);
+    expect(skeletonPath).toMatch(/[\\/]skeleton[\\/][0-9a-f]{12}\.ts$/);
+    const skeleton = readFileSync(skeletonPath, 'utf-8');
+    expect(Buffer.byteLength(skeleton, 'utf8')).toBeLessThanOrEqual(Buffer.byteLength(source, 'utf8') / 4);
+    for (let f = 1; f <= 40; f++) {
+      expect(skeleton).toContain(`export function fn${f}(a: number): number {`);
+    }
+
+    const second = hookOutputOf(readFullFile(filePath, 'session-rb-skel', { OMC_READ_SKELETON: '1' }));
+    expect(second.permissionDecision).toBeUndefined();
+    expect(second.updatedInput).toBeDefined();
+  });
+
+  describe('OMC_READ_SKELETON with a file that must not be shown in skeleton form', () => {
+    const skeletonSource = (): string => {
+      const lines: string[] = [];
+      for (let f = 1; f <= 10; f++) {
+        lines.push(`export function fn${f}(a: number): number {`);
+        for (let i = 0; i < 72; i++) lines.push(`  const v${i} = a + ${i};`);
+        lines.push('  return a;', '}', '');
+      }
+      return `${lines.join('\n')}\n`;
+    };
+
+    it('gives no skeleton for a file that a Read deny rule covers, and gates it instead', () => {
+      writeReadBudgetConfig({ maxLines: 50, mode: 'deny' });
+      mkdirSync(join(tempDir, '.claude'), { recursive: true });
+      writeFileSync(join(tempDir, '.claude', 'settings.json'), JSON.stringify({ permissions: { deny: ['Read(big.ts)'] } }));
+      const filePath = join(tempDir, 'big.ts');
+      writeFileSync(filePath, skeletonSource());
+
+      const out = hookOutputOf(readFullFile(filePath, 'session-rb-skel-deny', { OMC_READ_SKELETON: '1' }));
+      expect(out.updatedInput).toBeUndefined();
+      expect(out.permissionDecision).toBe('deny');
+    });
+
+    it('gives no skeleton for a file outside the working directory', () => {
+      writeReadBudgetConfig({ maxLines: 50, mode: 'deny' });
+      const outside = mkdtempSync(join(tmpdir(), 'pre-tool-enforcer-outside-'));
+      try {
+        const filePath = join(outside, 'big.ts');
+        writeFileSync(filePath, skeletonSource());
+
+        const out = hookOutputOf(readFullFile(filePath, 'session-rb-skel-outside', { OMC_READ_SKELETON: '1' }));
+        expect(out.updatedInput).toBeUndefined();
+        expect(out.permissionDecision).toBe('deny');
+      } finally {
+        rmSync(outside, { recursive: true, force: true });
+      }
+    });
+
+    it('gives no skeleton for a file a root settings rule covers when the session works in a subdirectory', () => {
+      const sub = join(tempDir, 'src');
+      mkdirSync(sub, { recursive: true });
+      writeJson(join(sub, '.omc', 'config.json'), { context: { readBudget: { maxLines: 50, mode: 'deny' } } });
+      mkdirSync(join(tempDir, '.claude'), { recursive: true });
+      writeFileSync(join(tempDir, '.claude', 'settings.json'), JSON.stringify({ permissions: { deny: ['Read(src/big.ts)'] } }));
+      const filePath = join(sub, 'big.ts');
+      writeFileSync(filePath, skeletonSource());
+
+      const out = hookOutputOf(
+        runPreToolEnforcerWithEnv(
+          { tool_name: 'Read', toolInput: { file_path: filePath }, cwd: sub, session_id: 'session-rb-skel-sub' },
+          { OMC_READ_SKELETON: '1' },
+        ),
+      );
+      expect(out.updatedInput).toBeUndefined();
+      expect(out.permissionDecision).toBe('deny');
+    });
+
+    it('gives no skeleton while an organization policy source exists, and gates it instead', () => {
+      writeReadBudgetConfig({ maxLines: 50, mode: 'deny' });
+      const configDir = join(tempDir, '.test-home', '.claude');
+      mkdirSync(configDir, { recursive: true });
+      writeFileSync(join(configDir, 'remote-settings.json'), '{}');
+      const filePath = join(tempDir, 'big.ts');
+      writeFileSync(filePath, skeletonSource());
+
+      const out = hookOutputOf(readFullFile(filePath, 'session-rb-skel-org', { OMC_READ_SKELETON: '1' }));
+      expect(out.updatedInput).toBeUndefined();
+      expect(out.permissionDecision).toBe('deny');
+    });
+
+    it('gives no skeleton in auto mode, and gates it instead', () => {
+      writeReadBudgetConfig({ maxLines: 50, mode: 'deny' });
+      const filePath = join(tempDir, 'big.ts');
+      writeFileSync(filePath, skeletonSource());
+
+      const out = hookOutputOf(
+        runPreToolEnforcerWithEnv(
+          { tool_name: 'Read', toolInput: { file_path: filePath }, cwd: tempDir, session_id: 'session-rb-skel-auto', permission_mode: 'auto' },
+          { OMC_READ_SKELETON: '1' },
+        ),
+      );
+      expect(out.updatedInput).toBeUndefined();
+      expect(out.permissionDecision).toBe('deny');
+    });
+
+    it('gives no skeleton in auto mode while an organization policy source exists', () => {
+      writeReadBudgetConfig({ maxLines: 50, mode: 'deny' });
+      const configDir = join(tempDir, '.test-home', '.claude');
+      mkdirSync(configDir, { recursive: true });
+      writeFileSync(join(configDir, 'remote-settings.json'), '{}');
+      const filePath = join(tempDir, 'big.ts');
+      writeFileSync(filePath, skeletonSource());
+
+      const out = hookOutputOf(
+        runPreToolEnforcerWithEnv(
+          { tool_name: 'Read', toolInput: { file_path: filePath }, cwd: tempDir, session_id: 'session-rb-skel-auto-org', permission_mode: 'auto' },
+          { OMC_READ_SKELETON: '1' },
+        ),
+      );
+      expect(out.updatedInput).toBeUndefined();
+      expect(out.permissionDecision).toBe('deny');
+    });
+  });
+
   it('gates a bare cat but allows piped, redirected, and ranged shell reads', () => {
     writeReadBudgetConfig({ maxLines: 50, mode: 'deny' });
     const filePath = writeFileWithLines('big.ts', 400);
@@ -3416,4 +3582,120 @@ describe('pre-tool-enforcer read budget enforcement (issue #4054)', () => {
       'budget 1500',
     );
   });
+});
+
+describe('pre-tool-enforcer task list status prefix', () => {
+  const LIST_TOOL = 'mcp__plugin_oh-my-claudecode_t__task_list';
+  let tempDir: string;
+  let logDir: string;
+
+  beforeEach(() => {
+    tempDir = makeGitTemp('pte-task-list-');
+    logDir = join(tempDir, 'task-list-logs');
+  });
+
+  afterEach(() => {
+    rmSync(tempDir, { recursive: true, force: true });
+  });
+
+  const switchOn = () => ({ OMC_TASK_LIST: '1', OMC_TASK_LIST_LOG_DIR: logDir });
+  const saveList = (sid: string, items: Array<{ content: string; status: string }>, agentId?: string) =>
+    L.recordListCall(
+      { session_id: sid, tool_name: LIST_TOOL, tool_input: { items }, ...(agentId ? { agent_id: agentId } : {}) },
+      switchOn(),
+    );
+  const bashInput = (sid: string, extra: Record<string, unknown> = {}) => ({
+    session_id: sid,
+    cwd: tempDir,
+    hook_event_name: 'PreToolUse',
+    tool_name: 'Bash',
+    tool_input: { command: 'ls' },
+    ...extra,
+  });
+  const advisoryOf = (output: Record<string, unknown>) =>
+    String((output.hookSpecificOutput as Record<string, unknown> | undefined)?.additionalContext ?? '');
+
+  it('starts the advisory with the counts of the main list when the switch is on', () => {
+    const sid = 'pte-task-list-main';
+    saveList(sid, [
+      { content: 'Alpha', status: 'completed' },
+      { content: 'Beta', status: 'in_progress' },
+      { content: 'Gamma', status: 'pending' },
+    ]);
+
+    const output = runPreToolEnforcerWithEnv(bashInput(sid), switchOn());
+
+    expect(advisoryOf(output).startsWith('[1 active, 1 pending] ')).toBe(true);
+  });
+
+  it('counts the list of the subagent that made the call, not the main list', () => {
+    const sid = 'pte-task-list-agent';
+    saveList(sid, [
+      { content: 'Alpha', status: 'in_progress' },
+      { content: 'Beta', status: 'pending' },
+    ]);
+    saveList(sid, [{ content: 'Sub', status: 'pending' }], 'a1');
+
+    const output = runPreToolEnforcerWithEnv(bashInput(sid, { agent_id: 'a1' }), switchOn());
+
+    // The subagent list call auto-starts its first pending task, so it has one active task.
+    expect(advisoryOf(output).startsWith('[1 active, 0 pending] ')).toBe(true);
+  });
+
+  it('adds no counts without the switch, even when a list exists', () => {
+    const sid = 'pte-task-list-off';
+    saveList(sid, [{ content: 'Alpha', status: 'in_progress' }]);
+
+    const output = runPreToolEnforcerWithEnv(bashInput(sid), { OMC_TASK_LIST: '' });
+
+    expect(advisoryOf(output)).toContain('Use parallel execution for independent tasks');
+    expect(advisoryOf(output)).not.toMatch(/\[\d+ active, \d+ pending\] /);
+  });
+
+  it('stays silent for Bash under OMC_QUIET=1, as before', () => {
+    const sid = 'pte-task-list-quiet';
+    saveList(sid, [{ content: 'Alpha', status: 'pending' }]);
+
+    const output = runPreToolEnforcerWithEnv(bashInput(sid), { ...switchOn(), OMC_QUIET: '1' });
+
+    expect(advisoryOf(output)).toBe('');
+  });
+});
+
+// A Skill call writes skill-active-state.json only for a skill with protection, and the Stop hook blocks only on that file.
+// The retired-name stubs keep no state, so their calls must write nothing.
+describe('pre-tool-enforcer Skill activation for the retired-name stubs', () => {
+  function stateFilesUnder(dir: string): string[] {
+    return readdirSync(dir, { recursive: true, encoding: 'utf-8' }).filter((entry) => entry.endsWith('skill-active-state.json'));
+  }
+
+  // Each activation makes a git repository in the temporary directory; afterEach removes them.
+  const stubProjects: string[] = [];
+  afterEach(() => {
+    for (const dir of stubProjects.splice(0)) rmSync(dir, { recursive: true, force: true });
+  });
+
+  function activateSkill(skill: string): string {
+    const project = makeGitTemp('pte-skill-stub-');
+    stubProjects.push(project);
+    runPreToolEnforcer({
+      hook_event_name: 'PreToolUse',
+      tool_name: 'Skill',
+      tool_input: { skill },
+      session_id: 'pte-skill-stub',
+      cwd: project,
+    });
+    return project;
+  }
+
+  it('control: a skill with medium protection writes the active state the Stop hook reads', () => {
+    expect(stateFilesUnder(activateSkill('oh-my-claudecode:plan'))).not.toEqual([]);
+  });
+
+  it.each(['ultrawork', 'ultraqa', 'sciomc', 'writer-memory', 'ccg', 'deep-dive', 'learner', 'mcp-setup', 'merge-readiness', 'omc-reference', 'omc-teams'])(
+    'the %s stub writes no active state',
+    (name) => {
+      expect(stateFilesUnder(activateSkill(`oh-my-claudecode:${name}`))).toEqual([]);
+    },
+  );
 });

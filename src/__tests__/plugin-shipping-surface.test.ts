@@ -1,9 +1,9 @@
 import { afterEach, describe, expect, it } from 'vitest';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { mkdirSync, mkdtempSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
+import { copyFileSync, cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { dirname, extname, join, relative, sep } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -123,6 +123,86 @@ afterEach(() => {
   }
 });
 
+type ShippingSurfaceModule = {
+  inspectPluginShippingSurface(root: string): { requiredPaths: string[] };
+};
+
+// bridge/ and dist/ hold build output, which a clean checkout lacks. The fixture writes a stand-in only at a path the
+// shipping closure reports as missing there; any other missing path still fails the test.
+const STAND_IN_ROOTS = ['bridge', 'dist'];
+const STAND_IN_SOURCE = 'module.exports = true;\n';
+
+function isStandInPath(repoPath: string): boolean {
+  return STAND_IN_ROOTS.some(root => repoPath === root || repoPath.startsWith(`${root}/`));
+}
+
+function standInPathFor(root: string, message: string): string | null {
+  const missing = /^required generated runtime file is missing: (.+)$/.exec(message);
+  if (missing) return isStandInPath(missing[1]) ? missing[1] : null;
+  const unresolved = /^reachable generated runtime module is missing: (.+) -> (.+)$/.exec(message);
+  if (!unresolved) return null;
+  const target = relative(root, join(root, dirname(unresolved[1]), unresolved[2])).split(sep).join('/');
+  const repoPath = extname(target) ? target : `${target}.js`;
+  return isStandInPath(repoPath) ? repoPath : null;
+}
+
+function inspectWithStandIns(module: ShippingSurfaceModule, root: string) {
+  for (let attempt = 0; attempt < 500; attempt += 1) {
+    try {
+      return module.inspectPluginShippingSurface(root);
+    } catch (error) {
+      const repoPath = standInPathFor(root, error instanceof Error ? error.message : String(error));
+      if (!repoPath) throw error;
+      mkdirSync(dirname(join(root, repoPath)), { recursive: true });
+      writeFileSync(join(root, repoPath), STAND_IN_SOURCE);
+    }
+  }
+  throw new Error('shipping closure did not settle after 500 stand-ins');
+}
+
+// Copies this repository's manifests and scripts, and only the SessionStart group of hooks/hooks.json. Every other hook
+// group would add scripts to parse on each inspection pass, and the requirement must come from SessionStart alone. The
+// package payload has no directory entry for bridge/ or dist/: such an entry would require every built file there. So
+// bridge/repo-map-refresh.cjs is required only because a copied script that SessionStart reaches names it.
+function createShippedRuntimeFixture(): string {
+  const root = mkdtempSync(join(tmpdir(), 'omc-shipped-runtime-'));
+  tempRoots.push(root);
+  mkdirSync(join(root, 'hooks'), { recursive: true });
+  mkdirSync(join(root, 'docs'), { recursive: true });
+  cpSync(join(REPO_ROOT, '.claude-plugin'), join(root, '.claude-plugin'), { recursive: true });
+  cpSync(join(REPO_ROOT, 'scripts'), join(root, 'scripts'), { recursive: true });
+  copyFileSync(join(REPO_ROOT, '.mcp.json'), join(root, '.mcp.json'));
+  const shippedHooks = JSON.parse(readFileSync(join(REPO_ROOT, 'hooks', 'hooks.json'), 'utf8'));
+  writeJson(join(root, 'hooks', 'hooks.json'), { hooks: { SessionStart: shippedHooks.hooks.SessionStart } });
+  copyFileSync(join(REPO_ROOT, 'docs', 'CLAUDE.md'), join(root, 'docs', 'CLAUDE.md'));
+
+  const shippedPackage = JSON.parse(readFileSync(join(REPO_ROOT, 'package.json'), 'utf8'));
+  writeJson(join(root, 'package.json'), {
+    name: shippedPackage.name,
+    version: shippedPackage.version,
+    type: 'module',
+    main: './dist/index.js',
+    files: shippedPackage.files.filter((entry: string) => entry !== 'bridge' && entry !== 'dist'),
+  });
+
+  const sourceSha256 = createHash('sha256').update(readFileSync(join(root, 'docs', 'CLAUDE.md'))).digest('hex');
+  mkdirSync(join(root, 'bridge'), { recursive: true });
+  writeFileSync(
+    join(root, 'bridge', 'claude-md-coordinator.cjs'),
+    `#!/usr/bin/env node\nif (process.argv.includes('--handshake')) process.stdout.write(JSON.stringify({ schemaVersion: 1, engineVersion: '${shippedPackage.version}', sourceSha256: '${sourceSha256}' }));\n`,
+  );
+  git(root, ['init', '--quiet']);
+  return root;
+}
+
+describe('plugin shipping surface of this repository', () => {
+  it('requires bridge/repo-map-refresh.cjs, the refresh child that SessionStart starts', async () => {
+    const module: ShippingSurfaceModule = await shippingSurface;
+    const surface = inspectWithStandIns(module, createShippedRuntimeFixture());
+    expect(surface.requiredPaths).toContain('bridge/repo-map-refresh.cjs');
+  }, 30_000);
+});
+
 describe('plugin shipping surface transaction', () => {
   it('resolves runtime dependencies beneath a symlinked trusted package root', async () => {
     const fixture = createFixture({ trackCli: false });
@@ -146,6 +226,74 @@ describe('plugin shipping surface transaction', () => {
     );
   });
 
+  it('fails closed when a declared session coordinator bundle is absent from a clean plugin checkout', () => {
+    const fixture = createFixture();
+    writeJson(join(fixture.root, 'package.json'), {
+      name: 'fixture-plugin',
+      version: '1.0.0',
+      type: 'module',
+      main: './dist/index.js',
+      bin: { fixture: './bridge/cli.cjs' },
+      files: ['dist/index.js', 'bridge/claude-md-coordinator.cjs', 'bridge/session-coordinator-mcp.cjs'],
+    });
+    git(fixture.root, ['add', 'package.json']);
+    git(fixture.root, ['commit', '--quiet', '-m', 'declare session coordinator bundle']);
+
+    const result = run(fixture.root, 'verify');
+
+    expect(result.status).not.toBe(0);
+    expect(result.stderr).toContain(
+      'required generated runtime file is missing: bridge/session-coordinator-mcp.cjs',
+    );
+  });
+
+  it('ships the session coordinator bundle through the bridge directory and the build script, not an explicit files entry', () => {
+    const packageJson = JSON.parse(readFileSync(join(REPO_ROOT, 'package.json'), 'utf8')) as {
+      files: string[];
+      scripts: Record<string, string>;
+    };
+
+    expect(packageJson.files).toContain('bridge');
+    expect(packageJson.files).not.toContain('bridge/session-coordinator-mcp.cjs');
+    expect(packageJson.scripts.build).toContain('npm run build:session-coordinator');
+  });
+
+  it('passes verify without the session coordinator bundle and inventories it when the bundle is present', async () => {
+    const absent = createFixture();
+    const absentResult = run(absent.root, 'verify');
+    expect(absentResult.status).toBe(0);
+
+    const module = await shippingSurface;
+    expect(module.inspectPluginShippingSurface(absent.root).requiredPaths).not.toContain(
+      'bridge/session-coordinator-mcp.cjs',
+    );
+
+    const present = createFixture();
+    writeFileSync(join(present.root, 'bridge', 'session-coordinator-mcp.cjs'), 'module.exports = true;\n');
+    const presentResult = run(present.root, 'verify');
+    expect(presentResult.status).toBe(0);
+    expect(module.inspectPluginShippingSurface(present.root).requiredPaths).toContain(
+      'bridge/session-coordinator-mcp.cjs',
+    );
+  });
+
+  it('passes verify without an optional built dist runtime module and inventories it when present', async () => {
+    const reference = "const { join } = require('node:path');\njoin(__dirname, 'dist', 'lib', 'presence.js');\nmodule.exports = require('./mcp-server.cjs');\n";
+    const absent = createFixture();
+    writeFileSync(join(absent.root, 'bridge', 'cli.cjs'), reference);
+    expect(run(absent.root, 'verify').status).toBe(0);
+
+    const module = await shippingSurface;
+    expect(module.inspectPluginShippingSurface(absent.root).requiredPaths).not.toContain('dist/lib/presence.js');
+
+    const present = createFixture();
+    writeFileSync(join(present.root, 'bridge', 'cli.cjs'), reference);
+    mkdirSync(join(present.root, 'dist', 'lib'), { recursive: true });
+    writeFileSync(join(present.root, 'dist', 'lib', 'presence.js'), 'module.exports = true;\n');
+    expect(run(present.root, 'verify').status).toBe(0);
+    expect(module.inspectPluginShippingSurface(present.root).requiredPaths).toContain('dist/lib/presence.js');
+  });
+
   it('fails closed when a reachable generated module is missing', () => {
     const fixture = createFixture({ includeMcpHelper: false });
 
@@ -155,6 +303,25 @@ describe('plugin shipping surface transaction', () => {
     expect(result.stderr).toContain(
       'reachable generated runtime module is missing: bridge/mcp-server.cjs -> ./mcp-helper.cjs',
     );
+  });
+
+  it('fails closed when a reachable module names the repo map refresh bundle and it is absent', async () => {
+    const fixture = createFixture();
+    writeFileSync(
+      join(fixture.root, 'bridge', 'mcp-server.cjs'),
+      "require('./mcp-helper.cjs');\nconst { join } = require('node:path');\njoin(__dirname, 'bridge', 'repo-map-refresh.cjs');\n",
+    );
+    const module = await shippingSurface;
+
+    const result = run(fixture.root, 'verify');
+
+    expect(result.status).not.toBe(0);
+    expect(result.stderr).toContain(
+      'required generated runtime file is missing: bridge/repo-map-refresh.cjs',
+    );
+
+    writeFileSync(join(fixture.root, 'bridge', 'repo-map-refresh.cjs'), 'module.exports = true;\n');
+    expect(module.inspectPluginShippingSurface(fixture.root).requiredPaths).toContain('bridge/repo-map-refresh.cjs');
   });
 
   it('discovers an ignored and untracked generated entrypoint after a build', async () => {
