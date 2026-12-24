@@ -11,8 +11,12 @@
 // Every function is fail-open at the call site: the hook catches anything thrown.
 //
 // Also refused with a path under /dev: mkfs*, mke2fs, wipefs (erasing forms), fdisk, sfdisk, gdisk and parted (not their listing forms),
+// mkswap, blkdiscard, losetup (not its listing forms and the status of one device), cryptsetup (its actions that only read pass; any other
+// action refuses a path under /dev among its operands, except /dev/urandom, /dev/random and /dev/stdin in the key position: the operand
+// after the device, and only for luksFormat, luksAddKey, luksRemoveKey and luksChangeKey, which a key is read from),
 // tar and bsdtar extracting with -C or --directory, unzip -d, awk and gawk with -i inplace, ed, ex and red, and the commands the scanner
-// reads. One exception: the atomic repair recipe for /dev/null passes when it is the whole command and /dev/null is not the character device 1:3.
+// reads, also behind flock and runuser. One exception: the atomic repair recipe for /dev/null passes when it is the whole command and
+// /dev/null is not the character device 1:3.
 
 import { lstatSync, realpathSync, statSync } from 'node:fs';
 import { posix } from 'node:path';
