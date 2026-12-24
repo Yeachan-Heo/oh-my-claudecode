@@ -14,6 +14,8 @@
  */
 
 import { z } from 'zod';
+import { loadSecretLiterals, maskStoredSecretsIn } from '../../scripts/lib/secret-literals.mjs';
+import { redactSecrets } from '../hooks/memory-recall/gate.js';
 import { loadProviderConfig } from '../lib/memory-provider/config.js';
 import {
   createMemoryProvider, EXTERNAL_NOTICE, externalEnvelope, type MemoryProvider,
@@ -63,7 +65,11 @@ function searchTool(provider: MemoryProvider): ExternalMemoryTool {
     handler: async (input: unknown) => {
       const parsed = args.safeParse(input);
       if (!parsed.success) return text('Invalid arguments: query is required and at most 512 characters.', true);
-      const result = await provider.search(parsed.data.query, SEARCH_LIMIT, ON_DEMAND_TIMEOUT_MS);
+      // The query leaves the process: stored secret values and credential patterns are masked, as in automatic recall.
+      const secrets = loadSecretLiterals();
+      if (secrets.notice || secrets.withheld) return text('External memory search not sent: the secret store cannot be read to mask the query.', true);
+      const query = redactSecrets(maskStoredSecretsIn(parsed.data.query, secrets.literals));
+      const result = await provider.search(query, SEARCH_LIMIT, ON_DEMAND_TIMEOUT_MS);
       if (!result.ok) return text('External memory search failed.', true);
       const envelope = externalEnvelope(EXTERNAL_NOTICE, result.value.map(memory => ({ id: memory.id, content: memory.content })));
       return text(envelope ?? 'No external memory matched.');
