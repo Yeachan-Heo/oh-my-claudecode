@@ -22,7 +22,7 @@ fail() { echo "FAIL: $1"; echo "      $2"; (( FAIL++ )) || true; }
 
 assert_contains() {
     local desc="$1" needle="$2" haystack="$3"
-    if printf '%s' "$haystack" | grep -qF -- "$needle"; then
+    if [[ "$haystack" == *"$needle"* ]]; then
         pass "$desc"
     else
         fail "$desc" "expected to contain: '$needle' | actual: '$haystack'"
@@ -31,7 +31,7 @@ assert_contains() {
 
 assert_not_contains() {
     local desc="$1" needle="$2" haystack="$3"
-    if ! printf '%s' "$haystack" | grep -qF -- "$needle"; then
+    if [[ "$haystack" != *"$needle"* ]]; then
         pass "$desc"
     else
         fail "$desc" "expected NOT to contain: '$needle' | actual: '$haystack'"

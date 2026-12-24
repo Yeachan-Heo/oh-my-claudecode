@@ -7,15 +7,26 @@ import { dirname, join } from 'node:path';
 import { deflateSync, inflateSync } from 'node:zlib';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 
-import { crc32, decodePng, downscaledReadInput, encodePng, imageMaxPx, pngSize, resizeRgba } from '../../scripts/lib/png-resize.mjs';
+import { crc32, decodePng, downscaledReadInput, encodePng, imageMaxPx, isDownscaleCandidate, pngSize, resizeRgba } from '../../scripts/lib/png-resize.mjs';
 
 const HOOK_PATH = join(process.cwd(), 'scripts', 'pre-tool-enforcer.mjs');
-// The hook makes no copy where orgPolicyPresent sees an organization policy source: every Windows host, a WSL host, a system managed settings
-// file, or CLAUDE_CODE_MANAGED_SETTINGS_PATH. The tests that expect a copy do not run there (copyOff); the Windows test below covers Windows.
+// The hook makes no copy where orgPolicyPresent sees an organization policy source: a WSL host, a system managed settings file, a Windows managed settings
+// file or registry value (HKLM or HKCU), or CLAUDE_CODE_MANAGED_SETTINGS_PATH. The tests that expect a copy are skipped there (copyOff); on the Windows CI runner
+// the check below requires that no such source exists, so these tests run there and are never skipped silently.
 const onWin32 = process.platform === 'win32';
+// On Windows os.tmpdir() may give an 8.3 short name (RUNNER~1): realpathSync keeps it, realpathSync.native spells the long name, so the two differ.
+const shortTmpName = onWin32 && realpathSync(tmpdir()) !== realpathSync.native(tmpdir());
 const { orgPolicyPresent } = createRequire(import.meta.url)('../../scripts/provider/lib/settings.cjs');
 // Judged with the environment the hook child gets: runRead clears CLAUDE_CODE_MANAGED_SETTINGS_PATH and points the override at a file in a temporary home.
-const copyOff = onWin32 || orgPolicyPresent(join(tmpdir(), 'omc-png-resize-no-config'), { ...process.env, CLAUDE_CODE_MANAGED_SETTINGS_PATH: '', OMC_PROVIDER_MANAGED_SETTINGS_FILE: '' });
+const copyOff = orgPolicyPresent(join(tmpdir(), 'omc-png-resize-no-config'), { ...process.env, CLAUDE_CODE_MANAGED_SETTINGS_PATH: '', OMC_PROVIDER_MANAGED_SETTINGS_FILE: '' });
+// A skip of the copy tests on the Windows CI runner would hide a broken registry check, so the runner must hold no policy source.
+it.runIf(onWin32 && process.env.CI)('the Windows CI runner holds no organization policy source, so the copy tests run', () => {
+  expect(copyOff).toBe(false);
+});
+// The short-name tests are skipped where os.tmpdir() has no short name; on the Windows CI runner they must run, so the runner must give one.
+it.runIf(onWin32 && process.env.CI)('the Windows CI runner gives os.tmpdir() a short name, so the short-name tests run', () => {
+  expect(shortTmpName).toBe(true);
+});
 
 function solid(width: number, height: number, rgba: [number, number, number, number]): { width: number; height: number; data: Uint8Array } {
   const data = new Uint8Array(width * height * 4);
@@ -113,9 +124,18 @@ describe('PreToolUse downscale of a full Read of a PNG (OMC_IMAGE_DOWNSCALE=1)',
     return path;
   }
 
-  it.runIf(onWin32)('gives the Read unchanged on Windows with the switch on and no policy source present', () => {
+  it.runIf(onWin32)('copies on Windows exactly when no policy source is present (the registry is asked for real)', () => {
     const source = writePng('win-wide.png', 2400, 1600);
-    expect(updatedInputOf(runRead({ file_path: source }, { OMC_IMAGE_DOWNSCALE: '1' }))).toBeUndefined();
+    const updated = updatedInputOf(runRead({ file_path: source }, { OMC_IMAGE_DOWNSCALE: '1' }));
+    expect(updated === undefined).toBe(copyOff);
+  });
+
+  it.skipIf(!shortTmpName || copyOff)('copies a source given by the short name of its directory, when that short name exists', () => {
+    const source = writePng('short-name.png', 2400, 1600);
+    expect(realpathSync.native(source)).not.toBe(source);
+    const updated = updatedInputOf(runRead({ file_path: source }, { OMC_IMAGE_DOWNSCALE: '1' }));
+    expect(String(updated?.file_path)).toMatch(/[\\/]state[\\/]images[\\/][0-9a-f]{12}\.png$/);
+    expect(decodePng(readFileSync(String(updated?.file_path)))?.width).toBe(768);
   });
 
   it.skipIf(copyOff)('points a full Read of a PNG wider than the bound at a copy whose longer side is the bound', () => {
@@ -320,6 +340,30 @@ describe('PreToolUse downscale of a full Read of a PNG (OMC_IMAGE_DOWNSCALE=1)',
     symlinkSync(source, join(dir, 'alias.png'));
     const env = { OMC_IMAGE_DOWNSCALE: '1', OMC_JEV_COMPACT_PRIVATE_PATHS: realpathSync(join(dir, 'private')) };
     expect(updatedInputOf(runRead({ file_path: join(dir, 'alias.png') }, env))).toBeUndefined();
+  });
+
+  it.skipIf(onWin32 || copyOff)('leaves a file alone when its private entry is a link to the directory the file is read from', () => {
+    mkdirSync(join(dir, 'private'), { recursive: true });
+    const source = writePng('private/wide.png', 2400, 1600);
+    symlinkSync(join(dir, 'private'), join(dir, 'link'));
+    expect(updatedInputOf(runRead({ file_path: source }, { OMC_IMAGE_DOWNSCALE: '1' }))).toBeDefined();
+    expect(updatedInputOf(runRead({ file_path: source }, { OMC_IMAGE_DOWNSCALE: '1', OMC_JEV_COMPACT_PRIVATE_PATHS: join(dir, 'link') }))).toBeUndefined();
+  });
+
+  it.skipIf(copyOff)('leaves a file alone when its private entry is the 150th of the list, past the first 100 entries', () => {
+    mkdirSync(join(dir, 'private'), { recursive: true });
+    const source = writePng('private/wide.png', 2400, 1600);
+    const unused = Array.from({ length: 149 }, (_, index) => join(dir, 'unused', String(index)));
+    expect(updatedInputOf(runRead({ file_path: source }, { OMC_IMAGE_DOWNSCALE: '1', OMC_JEV_COMPACT_PRIVATE_PATHS: unused.join(',') }))).toBeDefined();
+    const listed = [...unused, join(dir, 'private')].join(',');
+    expect(updatedInputOf(runRead({ file_path: source }, { OMC_IMAGE_DOWNSCALE: '1', OMC_JEV_COMPACT_PRIVATE_PATHS: listed }))).toBeUndefined();
+  });
+
+  it.skipIf(!shortTmpName || copyOff)('leaves a file alone when its private entry has the short name of its directory and the file is read by the long name', () => {
+    mkdirSync(join(dir, 'private'), { recursive: true });
+    const source = realpathSync.native(writePng('private/wide.png', 2400, 1600));
+    expect(updatedInputOf(runRead({ file_path: source }, { OMC_IMAGE_DOWNSCALE: '1' }))).toBeDefined();
+    expect(updatedInputOf(runRead({ file_path: source }, { OMC_IMAGE_DOWNSCALE: '1', OMC_JEV_COMPACT_PRIVATE_PATHS: join(dir, 'private') }))).toBeUndefined();
   });
 
   it.skipIf(copyOff)('leaves the read alone in auto permission mode, as the Bash rewrite does', () => {
@@ -615,5 +659,40 @@ describe('downscaledReadInput on files that are not read', () => {
     const source = join(dir, 'wide-trns.png');
     writeFileSync(source, pngFrom(800, 2, 2, Buffer.alloc(2 * (800 * 3 + 1)), [chunk('tRNS', Buffer.from([0, 1, 0, 2, 0, 3]))]));
     expect(downscale(source)).toBeNull();
+  });
+});
+
+describe('isDownscaleCandidate (the header test that runs before the organization policy check)', () => {
+  let dir: string;
+  beforeEach(() => {
+    dir = mkdtempSync(join(tmpdir(), 'omc-png-candidate-'));
+  });
+  afterEach(() => {
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  const candidate = (file_path: string, extra: Record<string, unknown> = {}, env: Record<string, string | undefined> = { OMC_IMAGE_DOWNSCALE: '1' }) =>
+    isDownscaleCandidate({ toolName: 'Read', toolInput: { file_path, ...extra }, cwd: dir, env });
+
+  it('is true for a PNG whose longer side is above the bound', () => {
+    const wide = join(dir, 'wide.png');
+    writeFileSync(wide, encodePng(solid(2400, 1600, [30, 60, 90, 255])));
+    expect(candidate(wide)).toBe(true);
+  });
+
+  it('is false for a JPEG, for a PNG at or within the bound, for a targeted read, and with the switch off', () => {
+    const jpeg = join(dir, 'photo.jpg');
+    writeFileSync(jpeg, Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46, 0x00, 0xff, 0xd9]));
+    expect(candidate(jpeg)).toBe(false);
+    const small = join(dir, 'small.png');
+    writeFileSync(small, encodePng(solid(600, 400, [30, 60, 90, 255])));
+    expect(candidate(small)).toBe(false);
+    const atBound = join(dir, 'at-bound.png');
+    writeFileSync(atBound, encodePng(solid(768, 100, [30, 60, 90, 255])));
+    expect(candidate(atBound)).toBe(false);
+    const wide = join(dir, 'wide-offset.png');
+    writeFileSync(wide, encodePng(solid(2400, 1600, [30, 60, 90, 255])));
+    expect(candidate(wide, { offset: 1 })).toBe(false);
+    expect(candidate(wide, {}, {})).toBe(false);
   });
 });
