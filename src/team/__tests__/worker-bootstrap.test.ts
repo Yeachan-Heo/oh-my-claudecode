@@ -1,5 +1,7 @@
 import { afterEach, beforeEach, describe, it, expect } from 'vitest';
+import type { CustomProviderName } from '../providers.js';
 import {
+  generateLeaderMailboxTriggerMessage,
   generateMailboxTriggerMessage,
   generatePromptModeStartupPrompt,
   generateTriggerMessage,
@@ -46,6 +48,47 @@ describe('worker-bootstrap', () => {
     } else {
       process.env.PATH = originalPath;
     }
+  });
+
+  describe('generateLeaderMailboxTriggerMessage', () => {
+    const longRoot = `/${'r'.repeat(120)}/.omc/state/team`;
+    const bridgePrefix = 'node "$CLAUDE_PLUGIN_ROOT"/bridge/cli.cjs';
+
+    it('names the read command with the plugin-bridge prefix within the 200-char injection limit for the longest team name', () => {
+      process.env.CLAUDE_PLUGIN_ROOT = '/plugin-root';
+      process.env.PATH = '';
+      const teamName = 'a'.repeat(30);
+
+      const trigger = generateLeaderMailboxTriggerMessage(teamName, `${longRoot}/${teamName}`);
+
+      expect(trigger).toBe(`1 new msg(s): run ${bridgePrefix} team api mailbox-list --input '{"team_name":"${teamName}","worker":"leader-fixed"}' --json.`);
+      expect(`[OMC_TMUX_INJECT] ${trigger}`.length).toBeLessThanOrEqual(200);
+    });
+
+    it('keeps the closing sentence only while the bridge-prefixed trigger fits the injection limit', () => {
+      process.env.CLAUDE_PLUGIN_ROOT = '/plugin-root';
+      process.env.PATH = '';
+      const closing = ', act and report progress.';
+      const fitting = 'a'.repeat(17);
+      const overflowing = 'a'.repeat(18);
+
+      const withClosing = generateLeaderMailboxTriggerMessage(fitting, `${longRoot}/${fitting}`);
+      const withoutClosing = generateLeaderMailboxTriggerMessage(overflowing, `${longRoot}/${overflowing}`);
+
+      expect(withClosing.endsWith(closing)).toBe(true);
+      expect(`[OMC_TMUX_INJECT] ${withClosing}`.length).toBeLessThanOrEqual(200);
+      expect(withoutClosing.endsWith('--json.')).toBe(true);
+      expect(`[OMC_TMUX_INJECT] ${withoutClosing}`.length).toBeLessThanOrEqual(200);
+    });
+
+    it('names the relative mailbox path for a repository-root leader and the plain omc read command when the absolute path overflows', () => {
+      delete process.env.CLAUDE_PLUGIN_ROOT;
+      const teamName = 'demo';
+      expect(generateLeaderMailboxTriggerMessage(teamName))
+        .toBe('1 new msg(s). Read .omc/state/team/demo/mailbox/leader-fixed.json, act now, report concrete progress.');
+      expect(generateLeaderMailboxTriggerMessage(teamName, `${longRoot}/demo`))
+        .toBe(`1 new msg(s): run omc team api mailbox-list --input '{"team_name":"demo","worker":"leader-fixed"}' --json, act and report progress.`);
+    });
   });
 
   describe('generateWorkerOverlay', () => {
@@ -293,6 +336,11 @@ describe('worker-bootstrap', () => {
       const geminiOverlay = generateWorkerOverlay({ ...baseParams, agentType: 'gemini' });
       expect(geminiOverlay).toContain('Agent-Type Guidance (gemini)');
       expect(geminiOverlay).toContain('milestone');
+    });
+    it('names a custom provider in its own guidance header, not the claude one', () => {
+      const overlay = generateWorkerOverlay({ ...baseParams, agentType: 'acme-llm' as CustomProviderName });
+      expect(overlay).toContain('### Agent-Type Guidance (acme-llm)');
+      expect(overlay).not.toContain('Agent-Type Guidance (claude)');
     });
     it('keeps a cursor executor in session after the task transition', () => {
       const overlay = generateWorkerOverlay({ ...baseParams, agentType: 'cursor' });

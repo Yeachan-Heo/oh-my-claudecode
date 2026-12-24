@@ -18,8 +18,7 @@ import {
   writeStateFileLockedIf,
 } from "../../lib/mode-state-io.js";
 import {
-  resolveStatePath,
-  resolveSessionStatePath,
+  resolveSessionStatePaths,
   getOmcRoot,
 } from "../../lib/worktree-paths.js";
 import type {
@@ -66,8 +65,8 @@ export function readAutopilotState(
   sessionId?: string,
 ): AutopilotState | null {
   const stateFile = sessionId
-    ? resolveSessionStatePath("autopilot", sessionId, directory)
-    : resolveStatePath("autopilot", directory);
+    ? resolveSessionStatePaths("autopilot", sessionId, directory).sessionScoped
+    : resolveSessionStatePaths("autopilot", undefined, directory).legacy;
   if (!recoverEmergencyStateFile(stateFile)) {
     return null;
   }
@@ -145,8 +144,8 @@ export function clearAutopilotState(
     if (!valid) return false;
     if (!namedWorkflowRuntimeSupported()) {
       const stateFile = sessionId
-        ? resolveSessionStatePath("autopilot", sessionId, directory)
-        : resolveStatePath("autopilot", directory);
+        ? resolveSessionStatePaths("autopilot", sessionId, directory).sessionScoped
+        : resolveSessionStatePaths("autopilot", undefined, directory).legacy;
       const expectedSnapshot = canonicalStateJson(Object.fromEntries(Object.entries(expectedState as unknown as Record<string, unknown>).filter(([key]) => key !== "_meta")));
       return emergencyMutateStateFileIf(
         stateFile,
@@ -174,8 +173,8 @@ export function updateAutopilotStateIfCurrent(
   sessionId?: string,
 ): AutopilotState | null {
   const stateFile = sessionId
-    ? resolveSessionStatePath("autopilot", sessionId, directory)
-    : resolveStatePath("autopilot", directory);
+    ? resolveSessionStatePaths("autopilot", sessionId, directory).sessionScoped
+    : resolveSessionStatePaths("autopilot", undefined, directory).legacy;
   if (hasNamedWorkflowMarkers(observed)) {
     const valid = namedWorkflowRuntimeSupported()
       ? validateNamedWorkflowState(observed, sessionId)
@@ -207,7 +206,7 @@ function canonicalStateJson(value: unknown): string {
   if (Array.isArray(value)) return `[${value.map(canonicalStateJson).join(",")}]`;
   if (value && typeof value === "object") {
     const record = value as Record<string, unknown>;
-    return `{${Object.keys(record).sort().map((key) => `${JSON.stringify(key)}:${canonicalStateJson(record[key])}`).join(",")}}`;
+    return `{${Object.keys(record).filter((key) => record[key] !== undefined).sort().map((key) => `${JSON.stringify(key)}:${canonicalStateJson(record[key])}`).join(",")}}`;
   }
   return JSON.stringify(value);
 }
@@ -232,8 +231,8 @@ export function updateAutopilotStateIfExact(
   validateCurrent: (current: AutopilotState) => boolean,
 ): AutopilotState | null {
   const stateFile = sessionId
-    ? resolveSessionStatePath("autopilot", sessionId, directory)
-    : resolveStatePath("autopilot", directory);
+    ? resolveSessionStatePaths("autopilot", sessionId, directory).sessionScoped
+    : resolveSessionStatePaths("autopilot", undefined, directory).legacy;
   const observedSnapshot = canonicalStateJson(Object.fromEntries(Object.entries(observed as unknown as Record<string, unknown>).filter(([key]) => key !== "_meta")));
   if (!namedWorkflowRuntimeSupported()) {
     return emergencyMutateStateFileIf(
@@ -267,8 +266,8 @@ export function getAutopilotStateAge(
   sessionId?: string,
 ): number | null {
   const stateFile = sessionId
-    ? resolveSessionStatePath("autopilot", sessionId, directory)
-    : resolveStatePath("autopilot", directory);
+    ? resolveSessionStatePaths("autopilot", sessionId, directory).sessionScoped
+    : resolveSessionStatePaths("autopilot", undefined, directory).legacy;
   if (!recoverEmergencyStateFile(stateFile)) return null;
   try {
     const stats = statSync(stateFile);
@@ -386,6 +385,8 @@ export function transitionPhase(
 
   const now = new Date().toISOString();
   const oldPhase = state.phase;
+  // Minimal or hand-edited states may come without phase_durations.
+  state.phase_durations ??= {};
 
   // Record duration for old phase (if we have a start time recorded)
   const phaseStartKey = `${oldPhase}_start_ms`;
@@ -541,7 +542,7 @@ export function transitionRalphToUltraQA(
 ): TransitionResult {
   const autopilotState = readAutopilotState(directory, sessionId);
 
-  if (!autopilotState || autopilotState.phase !== "execution") {
+  if (!autopilotState || !autopilotState.active || autopilotState.phase !== "execution") {
     return {
       success: false,
       error: "Not in execution phase - cannot transition to QA",
@@ -555,7 +556,7 @@ export function transitionRalphToUltraQA(
     directory,
     {
       ralph_iterations:
-        ralphState?.iteration ?? autopilotState.execution.ralph_iterations,
+        ralphState?.iteration ?? autopilotState.execution?.ralph_iterations,
       ralph_completed_at: new Date().toISOString(),
     },
     sessionId,
@@ -603,7 +604,7 @@ export function transitionUltraQAToValidation(
 ): TransitionResult {
   const autopilotState = readAutopilotState(directory, sessionId);
 
-  if (!autopilotState || autopilotState.phase !== "qa") {
+  if (!autopilotState || !autopilotState.active || autopilotState.phase !== "qa") {
     return {
       success: false,
       error: "Not in QA phase - cannot transition to validation",
@@ -734,7 +735,7 @@ Task(subagent_type="oh-my-claudecode:code-reviewer", model="opus",
 \`\`\`
 
 Aggregate verdicts:
-- All APPROVED → Signal: AUTOPILOT_COMPLETE
+- All APPROVED → Signal: VALIDATION_COMPLETE
 - Any REJECTED → Fix issues and re-validate (max 3 rounds)
 `;
   }

@@ -9,7 +9,7 @@ import {
   writeSync,
 } from "fs";
 import { isAbsolute, join, normalize, win32 } from "path";
-import { directoryOperations, type DirectoryOperations, containedFdPath, containedFsPlatformSupported } from "./contained-fd.js";
+import { directoryOperations, type ContainedStats, type DirectoryOperations, containedFdPath, containedFsPlatformSupported } from "./contained-fd.js";
 import { openOrCreateDirectoryAt, openExistingDirectoryAt } from "./run-dir.js";
 import type { RunDirHandle } from "./run-dir.js";
 
@@ -225,10 +225,68 @@ export function withContainedOperations<T>(runDir: RunDirHandle, operation: (ope
   } finally { active = false; closeSync(fd); }
 }
 
+const ROLLBACK_UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+
+/**
+ * Removes the orphaned rollback link `atomicWriteFileSync` leaves beside `fileName` when a publication is killed
+ * between making that link (`<fileName>.rollback.<uuid>`) and its rename. Such a link gives the file's inode
+ * nlink 2, which `assertPrivateRegularFile` refuses. Only a link named by that pattern in this directory whose
+ * inode is the file's own is removed; a foreign hard link under any other name is kept and still refused.
+ */
+export function removeOrphanedRollbackLinks(operations: DirectoryOperations, fileName: string): void {
+  const prefix = `${fileName}.rollback.`;
+  const names = operations
+    .readDir()
+    .filter((name) => name.startsWith(prefix) && ROLLBACK_UUID_PATTERN.test(name.slice(prefix.length)));
+  if (names.length === 0) return;
+  let file: ContainedStats;
+  try {
+    file = operations.lstat(fileName);
+  } catch (error) {
+    // No file yet: nothing can be orphaned.
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return;
+    throw error;
+  }
+  if (!file.isFile()) return;
+  for (const name of names) {
+    try {
+      const link = operations.lstat(name);
+      if (link.dev === file.dev && link.ino === file.ino) operations.unlink(name);
+    } catch (error) {
+      // The owner removed this link after the listing: nothing is left to remove under this name.
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+    }
+  }
+}
+
 export function readOperationFileNoFollow(operations: DirectoryOperations, name: string): string {
+  return readOperationBytesNoFollow(operations, name).toString("utf8");
+}
+
+/** Binary-safe read of a regular file through a directory handle (no symlink at the final name). */
+export function readOperationBytesNoFollow(operations: DirectoryOperations, name: string): Buffer {
   const fd = operations.open(name, fsConstants.O_RDONLY | (fsConstants.O_NONBLOCK ?? 0));
-  try { assertPrivateRegularFile(fd, name); return readFileSync(fd, "utf8"); }
+  try { assertPrivateRegularFile(fd, name); return readFileSync(fd); }
   finally { closeSync(fd); }
+}
+
+/**
+ * Writes every byte through the descriptor. A short write (a full disk, an interrupted call) is continued, and a file
+ * that does not end up with the whole payload throws, so a truncated artifact is never published.
+ */
+function writeAllSync(fd: number, bytes: Buffer): void {
+  let offset = 0;
+  while (offset < bytes.length) {
+    const written = writeSync(fd, bytes, offset, bytes.length - offset);
+    if (written <= 0) throw new Error("contained write stored no bytes");
+    offset += written;
+  }
+  if (fstatSync(fd).size !== bytes.length) throw new Error("contained write stored fewer bytes than the payload");
+}
+
+/** True for the temp name `writeOperationFileAtomically` gives a file while it is being written. */
+export function isTemporaryFileName(name: string): boolean {
+  return /\.tmp\.[0-9a-f]{12}$/.test(name);
 }
 
 /**
@@ -241,7 +299,7 @@ export function readOperationFileNoFollow(operations: DirectoryOperations, name:
 export function writeOperationFileAtomically(
   operations: DirectoryOperations,
   name: string,
-  contents: string,
+  contents: string | Buffer,
 ): void {
   assertSafeContainedFileName(name);
   const temporary = `${name}.tmp.${randomBytes(6).toString("hex")}`;
@@ -255,7 +313,7 @@ export function writeOperationFileAtomically(
   );
   try {
     assertPrivateRegularFile(fd, temporary);
-    writeSync(fd, contents);
+    writeAllSync(fd, typeof contents === "string" ? Buffer.from(contents, "utf8") : contents);
     fsyncSync(fd);
   } catch (error) {
     closeSync(fd);
@@ -268,6 +326,45 @@ export function writeOperationFileAtomically(
   } catch (error) {
     try { operations.unlink(temporary); } catch { /* best-effort temp cleanup */ }
     throw error;
+  }
+  operations.sync();
+}
+
+/**
+ * Create one contained artifact so that it appears complete or not at all: the contents are written and
+ * fsynced under a temp name, then hard-linked to `name`. The link fails with EEXIST when `name` exists, so of
+ * two racing writers exactly one lands, and a reader never sees a partial file under `name`. Nothing is ever
+ * unlinked at `name`: an existing file of any content is kept.
+ */
+export function linkOperationFileExclusively(
+  operations: DirectoryOperations,
+  name: string,
+  contents: string | Buffer,
+): void {
+  assertSafeContainedFileName(name);
+  const temporary = `${name}.tmp.${randomBytes(6).toString("hex")}`;
+  const fd = operations.open(
+    temporary,
+    fsConstants.O_WRONLY |
+      fsConstants.O_CREAT |
+      fsConstants.O_EXCL |
+      (fsConstants.O_NONBLOCK ?? 0),
+    0o600,
+  );
+  try {
+    assertPrivateRegularFile(fd, temporary);
+    writeAllSync(fd, typeof contents === "string" ? Buffer.from(contents, "utf8") : contents);
+    fsyncSync(fd);
+  } catch (error) {
+    closeSync(fd);
+    try { operations.unlink(temporary); } catch { /* best-effort temp cleanup */ }
+    throw error;
+  }
+  closeSync(fd);
+  try {
+    operations.link(temporary, name);
+  } finally {
+    try { operations.unlink(temporary); } catch { /* best-effort temp cleanup */ }
   }
   operations.sync();
 }

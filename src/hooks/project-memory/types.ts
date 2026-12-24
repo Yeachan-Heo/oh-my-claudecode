@@ -69,6 +69,10 @@ export interface CustomNote {
   source: "manual" | "learned";
   category: string;
   content: string;
+  /** Set by the memory write guard when a write conflicts with this note */
+  conflicted?: boolean;
+  /** Ids of the memory items this note conflicts with */
+  conflict_with?: string[];
 }
 
 export interface ConfigPattern {
@@ -102,18 +106,49 @@ export interface HotPath {
 }
 
 /**
+ * A correction of a directive proposed by the preference tuner. It waits for `omc tune confirm` or `omc tune reject`.
+ */
+export interface DirectiveProvisional {
+  id: string;
+  text: string;
+  /** The later user words that the proposal rests on. */
+  evidence: string;
+  /** Absolute epoch milliseconds of the proposal. */
+  proposedAt: number;
+}
+
+/**
  * User directive that must survive compaction
  */
 export interface UserDirective {
+  id?: string;
   timestamp: number;
   directive: string;
   context: string;
   source: "explicit" | "inferred";
   priority: "high" | "normal";
+  /** Absolute epoch milliseconds after which the directive no longer applies. */
+  expiresAt?: number;
+  /** Correction waiting for review. Used in the start context only while the offline tuner is on. */
+  provisional?: DirectiveProvisional;
+  /** Absolute epoch ms when the user confirmed a correction. A merge compares it with `timestamp`, so a confirmed text beats an older copy. */
+  confirmedAt?: number;
+  /** Epoch ms of the newest user message the offline tuner has sent to the model; only later user messages are checked again. */
+  checkedAt?: number;
+  /** Answers in a row that the offline tuner could not read for this directive. From 3 on the directive is checked after the others. */
+  unreadableRuns?: number;
+  /** Corrections the user rejected. The offline tuner does not propose them again. */
+  rejected?: string[];
+  /** Set by the memory write guard when a write conflicts with this directive */
+  conflicted?: boolean;
+  /** Ids of the memory items this directive conflicts with */
+  conflict_with?: string[];
 }
 
 export interface ProjectMemoryContext {
   workingDirectory?: string;
   scopeKey?: string;
   now?: number;
+  /** The offline tuner is on: provisional corrections replace the directive text in the summary. */
+  tunerOn?: boolean;
 }

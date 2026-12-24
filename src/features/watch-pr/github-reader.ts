@@ -15,7 +15,8 @@
  * Mechanism credit: the review-thread pagination and check resolution shapes
  * derive from pstack's watch-pr `GhGitHubReader` (see docs/CREDITS.md).
  */
-import { spawn } from 'node:child_process';
+import { spawn, type ChildProcess } from 'node:child_process';
+import { tmpdir } from 'node:os';
 import { WatchQueryError } from './runner.js';
 import {
   parseWatchObservation,
@@ -80,6 +81,46 @@ function prefixBytes(text: string, limit: number): string {
   return kept;
 }
 
+function terminateTree(child: ChildProcess, signal: NodeJS.Signals): Promise<void> {
+  if (process.platform === 'win32') {
+    if (child.pid === undefined) return Promise.resolve();
+    return new Promise((resolve) => {
+      let finished = false;
+      const finish = (): void => {
+        if (finished) return;
+        finished = true;
+        resolve();
+      };
+      try {
+        // taskkill /T walks the live tree; killing the root first would orphan descendants.
+        // Wait for taskkill to exit so settlement never races a still-running killer or child.
+        const killer = spawn('taskkill', ['/pid', String(child.pid), '/T', '/F'], {
+          stdio: 'ignore', windowsHide: true, cwd: tmpdir(),
+        });
+        killer.once('error', () => {
+          try { child.kill(signal); } catch { /* already exited */ }
+          finish();
+        });
+        killer.once('close', finish);
+      } catch {
+        try { child.kill(signal); } catch { /* already exited */ }
+        finish();
+      }
+    });
+  }
+  if (child.pid !== undefined) {
+    try {
+      // POSIX children are spawned detached, so a negative PID reaches descendants.
+      process.kill(-child.pid, signal);
+      return Promise.resolve();
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ESRCH') return Promise.resolve();
+    }
+  }
+  try { child.kill(signal); } catch { /* already exited */ }
+  return Promise.resolve();
+}
+
 /** The real transport: `gh` as a child process, no shell, bounded time and output. */
 export function createGhProcessExecutor(limits: GhProcessLimits = {}): GhExecutor {
   const ghBinary = limits.ghBinary ?? 'gh';
@@ -91,10 +132,10 @@ export function createGhProcessExecutor(limits: GhProcessLimits = {}): GhExecuto
   return (argv, callSignal) => new Promise((resolve, reject) => {
     const signal = callSignal ?? external;
     if (signal?.aborted) return resolve({ code: EXIT_STOP.cancelled, stdout: '', stderr: '', stop: 'cancelled' });
-    // On POSIX a detached child leads its own process group, so a wrapper that
-    // spawns helpers inheriting stdout/stderr can be terminated as one tree.
-    const detached = process.platform !== 'win32';
-    const child = spawn(ghBinary, [...argv], { stdio: ['ignore', 'pipe', 'pipe'], shell: false, windowsHide: true, detached });
+    const child = spawn(ghBinary, [...argv], {
+      stdio: ['ignore', 'pipe', 'pipe'], shell: false, windowsHide: true,
+      detached: process.platform !== 'win32',
+    });
     let stdout = '';
     let stderr = '';
     // Shared across both streams so maxOutputBytes bounds their sum and the
@@ -102,43 +143,34 @@ export function createGhProcessExecutor(limits: GhProcessLimits = {}): GhExecuto
     let retained = 0;
     let stop: GhCommandResult['stop'];
     let settled = false;
-    let forceKill: ReturnType<typeof setTimeout> | undefined;
-    function signalChild(sig: NodeJS.Signals): void {
-      if (detached && child.pid !== undefined) {
-        try {
-          process.kill(-child.pid, sig);
-          return;
-        } catch {
-          // Process group already gone; still try the direct child below.
-        }
-      }
-      if (process.platform === 'win32' && sig === 'SIGKILL' && child.pid !== undefined) {
-        // Windows has no process-group signal; terminate the whole tree.
-        const killer = spawn('taskkill', ['/pid', String(child.pid), '/T', '/F'], { stdio: 'ignore', windowsHide: true });
-        killer.on('error', () => undefined);
-      }
-      try {
-        child.kill(sig);
-      } catch {
-        // Child already exited.
-      }
+    let terminating = Promise.resolve();
+    function settle(code: number, error?: unknown): void {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      child.stdout.destroy();
+      child.stderr.destroy();
+      child.unref();
+      if (error !== undefined) reject(error);
+      else resolve({ code, stdout, stderr, ...(stop ? { stop } : {}) });
     }
     // One stop path for timeout, cancellation, and output overflow. It requests
-    // termination, then force-kills after a grace period; if inherited pipes
-    // still hold the close handler open, destroy them and settle at the bound.
+    // tree-aware termination, then force-kills and settles after a grace period
+    // even when descendants keep the inherited pipes open or the leader closes
+    // first while remaining descendants ignore SIGTERM.
     function finish(reason: NonNullable<GhCommandResult['stop']>): void {
       if (stop !== undefined || settled) return;
       stop = reason;
-      signalChild('SIGTERM');
-      forceKill = setTimeout(() => {
-        signalChild('SIGKILL');
-        if (settled) return;
-        settled = true;
-        cleanup();
-        child.stdout.destroy();
-        child.stderr.destroy();
-        resolve({ code: EXIT_STOP[reason], stdout, stderr, stop: reason });
-      }, killGraceMs);
+      const sigterm = terminateTree(child, 'SIGTERM');
+      // The forced tree kill runs after the grace period even when the leader has already closed,
+      // and settlement waits for it, so descendants that ignore SIGTERM never outlive the call.
+      terminating = new Promise<void>((resolve) => {
+        setTimeout(() => {
+          const forced = terminateTree(child, 'SIGKILL');
+          void Promise.all([sigterm, forced]).then(() => resolve());
+        }, killGraceMs);
+      });
+      void terminating.then(() => settle(EXIT_STOP[reason]));
     }
     function append(chunk: string, stream: 'stdout' | 'stderr'): void {
       if (stop !== undefined) return;
@@ -154,24 +186,17 @@ export function createGhProcessExecutor(limits: GhProcessLimits = {}): GhExecuto
     signal?.addEventListener('abort', onAbort, { once: true });
     const cleanup = () => {
       clearTimeout(timer);
-      if (forceKill) clearTimeout(forceKill);
       signal?.removeEventListener('abort', onAbort);
     };
     child.stdout.setEncoding('utf8');
     child.stderr.setEncoding('utf8');
     child.stdout.on('data', (chunk: string) => append(chunk, 'stdout'));
     child.stderr.on('data', (chunk: string) => append(chunk, 'stderr'));
-    child.on('error', (error) => {
-      if (settled) return;
-      settled = true;
-      cleanup();
-      reject(error);
-    });
+    child.on('error', (error) => settle(-1, error));
     child.on('close', (code) => {
-      if (settled) return;
-      settled = true;
-      cleanup();
-      resolve({ code: stop ? EXIT_STOP[stop] : code ?? -1, stdout, stderr, ...(stop ? { stop } : {}) });
+      const reason = stop;
+      if (reason === undefined) settle(code ?? -1);
+      else void terminating.then(() => settle(EXIT_STOP[reason]));
     });
   });
 }
@@ -469,12 +494,10 @@ function parseFacts(value: unknown, target: GhTarget): Facts {
     }
   })();
   const parts = parsedUrl?.pathname.split('/').filter(Boolean) ?? [];
-  // GitHub owner and repository names are case-insensitive identifiers, and
-  // `gh pr view` returns the canonical spelling. Branches and numbers are not.
   if (parsedUrl === null || parsedUrl.protocol !== 'https:' || parsedUrl.hostname !== 'github.com' || parsedUrl.port ||
     parsedUrl.username || parsedUrl.password || parsedUrl.search || parsedUrl.hash ||
-    parts.length !== 4 || parts[0]?.toLowerCase() !== target.owner.toLowerCase() ||
-    parts[1]?.toLowerCase() !== target.repo.toLowerCase() || parts[2] !== 'pull' || Number(parts[3]) !== target.number)
+    parts.length !== 4 || parts[0].toLowerCase() !== target.owner.toLowerCase() ||
+    parts[1].toLowerCase() !== target.repo.toLowerCase() || parts[2] !== 'pull' || Number(parts[3]) !== target.number)
     drift('pull request.url', url);
   if (typeof object.isDraft !== 'boolean') missing('pull request.isDraft', object.isDraft);
   const headSha = text(object.headRefOid, 'pull request.headRefOid');

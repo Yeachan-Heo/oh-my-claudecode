@@ -1,8 +1,11 @@
-import { appendFileSync, readFileSync } from 'node:fs';
+import { appendFileSync, existsSync, readFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { withFileLock, lockPathFor } from '../../lib/file-lock.js';
-import { getGitTopLevel, getOmcRoot, getProjectIdentifier } from '../../lib/worktree-paths.js';
+import { findWorkspaceRoot, getGitTopLevel, getOmcRoot, getProjectIdentifier, isSensitiveStateLocation } from '../../lib/worktree-paths.js';
 import { renderLedgerCell } from '../verification-ledger/ledger.js';
+import { hardenWindowsExeSearch } from '../../utils/windows-search.js';
+
+hardenWindowsExeSearch();
 
 export const DECISION_TRAIL_HEADER = 'ts\ttask\tdecision\trejected\tevidence';
 
@@ -43,6 +46,16 @@ function validateTaskSlug(taskSlug: string): void {
   }
 }
 
+/** Pre-scope trail location; still reopened when the scoped file does not exist yet. */
+export function legacyDecisionTrailPath(
+  taskSlug: string,
+  worktreeRoot?: string,
+  env: NodeJS.ProcessEnv = process.env,
+): string {
+  validateTaskSlug(taskSlug);
+  return join(getOmcRoot(worktreeRoot, env), 'state', `decision-trail-${taskSlug}.tsv`);
+}
+
 /** Follow the native ledger's state-root/project/state layout, including redirected roots. */
 export function defaultDecisionTrailPath(
   taskSlug: string,
@@ -53,7 +66,24 @@ export function defaultDecisionTrailPath(
   const root = worktreeRoot ? resolve(worktreeRoot) : getGitTopLevel() ?? process.cwd();
   // Workspace markers select the shared state root, not the individual repo's identity.
   const projectId = getProjectIdentifier(root, { ...env, OMC_DISABLE_MULTIREPO: '1' });
-  return join(getOmcRoot(worktreeRoot, env), projectId, 'state', `decision-trail-${taskSlug}.tsv`);
+  const stateRoot = getOmcRoot(worktreeRoot, env);
+  const scoped = join(stateRoot, projectId, 'state', `decision-trail-${taskSlug}.tsv`);
+  // A workspace state root is shared by sibling projects, and legacy rows do
+  // not record project identity, so reopening that file would mix projects.
+  const workspaceAnchor = findWorkspaceRoot(root, env);
+  const expectedPrivateStateRoot = env.OMC_STATE_DIR
+    ? join(env.OMC_STATE_DIR, getProjectIdentifier(root, env))
+    : join(root, '.omc');
+  // A workspace, non-Git fallback, or superproject-anchored (submodule) root is
+  // shared by sibling projects, and legacy rows carry no project identity.
+  const sharedStateRoot = (workspaceAnchor !== null && !isSensitiveStateLocation(workspaceAnchor))
+    || getGitTopLevel(root) === null
+    || resolve(stateRoot) !== resolve(expectedPrivateStateRoot);
+  if (!sharedStateRoot && !existsSync(scoped)) {
+    const legacy = join(stateRoot, 'state', `decision-trail-${taskSlug}.tsv`);
+    if (existsSync(legacy)) return legacy;
+  }
+  return scoped;
 }
 
 function parseIdentity(value: unknown): DecisionTrailIdentity {

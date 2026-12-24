@@ -37,7 +37,7 @@ node --import tsx src/features/watch-pr/capture-cli.ts --repo OWNER/REPO --pr N 
 node --import tsx src/features/watch-pr/cli.ts --status-only --input observation.json
 ```
 
-Repeated `--pr` flags define the stack order and every PR must be listed. Omit `--input` or use `--input -` for status stdin. Status input is limited to 1 MiB. There is no shared `omc watch-pr` registration.
+Repeated `--pr` flags define the stack order and every PR must be listed. Omit `--input` or use `--input -` for status stdin. Capture output and status input share a 16 MiB limit; an oversized capture is rejected with a typed ERROR instead of emitting an unreadable observation. There is no shared `omc watch-pr` registration.
 
 Capture uses the existing `gh` login, which belongs to the user. Never index, read, copy, or forward credentials or tokens. If `gh` is unauthenticated or the repository is inaccessible, the command fails with a typed error and a nonzero exit. Report it and stop. Do not retry with another identity, log in, or fall back to unauthenticated discovery.
 
@@ -85,6 +85,8 @@ Verify the exact repository, PR, base, head branch, and SHA before any mutation.
 - Conflict. Use `fix-merge-conflicts` in its no-rebase mode on an owned checkout. Resolve through a merge commit only. Report to the owner if the branch is not yours.
 - Waiting. Report the missing gate and return control for the next authorized external observation. Do not self-approve or start a watcher.
 - Clear. Report merge-readiness and stop. The user retains the merge decision.
+
+When a host driver records rounds of this skill with the opt-in fleet (`OMC_FLEET=1`), record a round only after a fix lane actually ran, never for a bare observation: `omc fleet record --repo HOST/OWNER/REPO --pr N --round K --verdict progress|blocked|failed`. `progress` means a lane pushed, `blocked` means a lane ran and nothing was pushed, `failed` means a lane errored; `blocked` and `failed` both count as failed rounds. `omc:needs-human` and a comment appear after three failed rounds in a row or `OMC_FLEET_MAX_ROUNDS` records (default 8) — stop and report the escalation. A person clears it with `omc fleet rearm`; `omc fleet list` shows the takeovers and `omc fleet sweep` releases takeovers stopped longer than `OMC_FLEET_AUTO_RELEASE_DAYS` (default 3). Without the switch, skip the record. None of this starts a poller: the host still owns observation timing.
 
 Never merge, rebase, force-push, or approve a review through this skill.
 

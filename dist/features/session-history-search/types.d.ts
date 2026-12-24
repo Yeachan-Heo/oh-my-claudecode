@@ -4,6 +4,8 @@ export interface SessionHistorySearchOptions {
     since?: string;
     sessionId?: string;
     project?: string;
+    /** Confine discovery to the active Git worktree, without parent or legacy fallback. */
+    workspaceOnly?: boolean;
     caseSensitive?: boolean;
     contextChars?: number;
     workingDirectory?: string;
@@ -23,7 +25,7 @@ export interface SessionHistoryMatch {
 export interface SessionHistorySearchReport {
     query: string;
     scope: {
-        mode: 'current' | 'project' | 'all';
+        mode: 'current' | 'project' | 'all' | 'workspace';
         project?: string;
         workingDirectory?: string;
         since?: string;

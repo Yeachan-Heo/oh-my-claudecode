@@ -1,4 +1,4 @@
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
@@ -139,6 +139,15 @@ describe('live GitHub watch reader', () => {
     expect(calls.some((argv) => argv.includes('list') || argv.includes('merge') || argv.includes('auth'))).toBe(false);
   });
 
+  it('accepts canonical GitHub casing without changing the requested identity', async () => {
+    const { executor } = transport({
+      view: () => view(7, { url: 'https://github.com/Example/Project/pull/7' }),
+      checks: passingChecks, threads: emptyThreads, rollup: () => rollupPage([]),
+    });
+    const result = await captureGithubObservation({ targets: [explicit()], mode: 'single', now: () => NOW, executor });
+    expect(result.snapshots[0].identity).toMatchObject(target());
+  });
+
   it('accepts a changed head but rejects repository, PR, base, or head-branch drift', async () => {
     let current: Record<string, unknown> = view(7, { headRefOid: SHA_B });
     const { executor } = transport({
@@ -149,25 +158,16 @@ describe('live GitHub watch reader', () => {
     expect(snapshots[0].identity.headSha).toBe(SHA_B);
     for (const drift of [
       { baseRefName: 'release' },
+      { baseRefName: 'Main' },
+      { headRefName: 'Feature-7' },
       { headRefName: 'other' },
+      { url: 'https://github.com/example/other/pull/7' },
       { url: 'https://github.com/other/project/pull/7' },
       { number: 9 },
     ]) {
       current = view(7, { headRefOid: SHA_B, ...drift });
       await expect(reader([target()])).rejects.toMatchObject({ failure: { kind: 'invalid-context', retryable: false } });
     }
-  });
-
-  it('compares PR URL owner and repository case-insensitively while keeping the PR number strict', async () => {
-    let current: Record<string, unknown> = view(7, { url: 'https://github.com/Example/Project/pull/7' });
-    const { executor } = transport({
-      view: () => current, checks: passingChecks, threads: emptyThreads, rollup: () => rollupPage([]),
-    });
-    const reader = createGhWatchReader({ executor, reviewRequired: false });
-    const snapshots = await reader([target()]);
-    expect(snapshots[0].identity).toMatchObject({ owner: 'example', repo: 'project', number: 7 });
-    current = view(7, { url: 'https://github.com/Example/Project/pull/8' });
-    await expect(reader([target()])).rejects.toMatchObject({ failure: { kind: 'invalid-context', retryable: false } });
   });
 
   it('preserves exact merged and closed timestamps and rejects an impossible merge state', async () => {
@@ -466,46 +466,56 @@ describe('live GitHub watch reader', () => {
     }
   });
 
-  it('bounds shutdown after the grace period when a helper inherits stdout and stderr', async () => {
+  it('bounds timeout settlement when descendants retain inherited pipes', async () => {
     const { createGhProcessExecutor } = await import('../github-reader.js');
-    const dir = mkdtempSync(join(tmpdir(), 'omc-gh-stop-'));
-    let helperPid: number | undefined;
-    const alive = (pid: number): boolean => {
-      try {
-        process.kill(pid, 0);
-        return true;
-      } catch {
-        return false;
-      }
-    };
+    const dir = mkdtempSync(join(tmpdir(), 'omc-gh-desc-'));
     try {
-      const helper = join(dir, 'helper.mjs');
-      const pidFile = join(dir, 'helper.pid');
       const wrapper = join(dir, 'wrapper.mjs');
-      writeFileSync(helper, `import { writeFileSync } from 'node:fs';\nwriteFileSync(${JSON.stringify(pidFile)}, String(process.pid));\nsetTimeout(() => {}, 4000);\n`);
-      writeFileSync(wrapper, `import { spawn } from 'node:child_process';\nspawn(process.execPath, [${JSON.stringify(helper)}], { stdio: ['ignore', 'inherit', 'inherit'] });\nsetTimeout(() => {}, 4000);\n`);
+      writeFileSync(wrapper, [
+        'import { spawn } from "node:child_process";',
+        'spawn(process.execPath, ["-e", "setTimeout(() => {}, 2000)"], { stdio: "inherit" });',
+        'setInterval(() => {}, 1000);',
+      ].join('\n'));
       const started = Date.now();
-      const result = await createGhProcessExecutor({ ghBinary: process.execPath, timeoutMs: 500, killGraceMs: 100 })([wrapper]);
+      const result = await createGhProcessExecutor({ ghBinary: process.execPath, timeoutMs: 100, killGraceMs: 50 })([wrapper]);
       expect(result).toMatchObject({ code: 124, stop: 'timeout' });
-      expect(Date.now() - started).toBeLessThan(2000);
-      const deadline = Date.now() + 1500;
-      while (Date.now() < deadline) {
-        if (existsSync(pidFile)) {
-          helperPid = Number(readFileSync(pidFile, 'utf8'));
-          if (Number.isInteger(helperPid) && !alive(helperPid)) break;
-        }
-        await new Promise((resolve) => setTimeout(resolve, 25));
-      }
-      expect(helperPid).toBeTypeOf('number');
-      expect(alive(helperPid as number)).toBe(false);
+      expect(Date.now() - started).toBeLessThan(1000);
     } finally {
-      if (helperPid !== undefined && alive(helperPid)) {
-        try {
-          process.kill(helperPid, 'SIGKILL');
-        } catch {
-          // Already gone.
-        }
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('escalates to SIGKILL for descendants that ignore SIGTERM after the wrapper closes', async () => {
+    const { createGhProcessExecutor } = await import('../github-reader.js');
+    const dir = mkdtempSync(join(tmpdir(), 'omc-gh-desc-kill-'));
+    let descendantPid = 0;
+    try {
+      const wrapper = join(dir, 'wrapper.mjs');
+      const pidFile = join(dir, 'descendant.pid');
+      writeFileSync(wrapper, [
+        'import { spawn } from "node:child_process";',
+        'import { writeFileSync } from "node:fs";',
+        String.raw`const child = spawn(process.execPath, ['-e', "process.on('SIGTERM', () => {}); setInterval(() => {}, 1000)"], { stdio: 'ignore' });`,
+        'writeFileSync(process.argv[2], String(child.pid));',
+        'setInterval(() => {}, 1000);',
+      ].join('\n'));
+      const started = Date.now();
+      const result = await createGhProcessExecutor({ ghBinary: process.execPath, timeoutMs: 100, killGraceMs: 500 })([wrapper, pidFile]);
+      const elapsed = Date.now() - started;
+      expect(result).toMatchObject({ code: 124, stop: 'timeout' });
+      // The leader closes on SIGTERM; settlement must still wait out the grace
+      // period for the forced tree kill instead of resolving on that early close.
+      expect(elapsed).toBeGreaterThanOrEqual(400);
+      descendantPid = Number(readFileSync(pidFile, 'utf8'));
+      expect(descendantPid).toBeGreaterThan(0);
+      await new Promise((resolve) => setTimeout(resolve, 100));
+      let alive = true;
+      try { process.kill(descendantPid, 0); } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === 'ESRCH') alive = false;
       }
+      expect(alive).toBe(false);
+    } finally {
+      if (descendantPid > 0) try { process.kill(descendantPid, 'SIGKILL'); } catch { /* already gone */ }
       rmSync(dir, { recursive: true, force: true });
     }
   });

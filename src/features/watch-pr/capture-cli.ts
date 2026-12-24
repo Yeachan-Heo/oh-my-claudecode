@@ -7,8 +7,11 @@
  */
 import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { hardenWindowsExeSearch } from '../../utils/windows-search.js';
 import { captureGithubObservation, createGhProcessExecutor, type GhTarget } from './github-reader.js';
-import type { WatchObservation } from './snapshots.js';
+import { MAX_OBSERVATION_BYTES, type WatchObservation } from './snapshots.js';
+
+hardenWindowsExeSearch();
 
 const USAGE =
   'usage: watch-pr-capture --repo <owner/repo> --pr <number> [--pr <number> ...] ' +
@@ -74,6 +77,7 @@ export async function runCaptureCli(
   args: readonly string[],
   env: NodeJS.ProcessEnv = process.env,
   now: () => number = Date.now,
+  signal?: AbortSignal,
 ): Promise<number> {
   let options: CaptureCliOptions;
   try {
@@ -90,12 +94,22 @@ export async function runCaptureCli(
   try {
     const ghBinary = env.GH_BINARY?.trim() || 'gh';
     const executor = createGhProcessExecutor({
-      ghBinary, timeoutMs: (options.timeoutSeconds ?? 60) * 1000,
+      ghBinary, timeoutMs: (options.timeoutSeconds ?? 60) * 1000, ...(signal ? { signal } : {}),
     });
     const observation = await captureGithubObservation({
-      targets: options.targets, mode: options.mode, now, executor,
+      targets: options.targets, mode: options.mode, now, executor, ...(signal ? { signal } : {}),
     });
-    emit(observation);
+    if (signal?.aborted) throw Object.assign(new Error('capture cancelled'), { failure: { kind: 'command-exit', retryable: true, code: 130, detail: 'capture cancelled by signal' } });
+    const output = `${JSON.stringify(observation)}\n`;
+    if (Buffer.byteLength(output, 'utf8') > MAX_OBSERVATION_BYTES) {
+      emit({
+        schemaVersion: 1, kind: 'ERROR', reason: 'output-too-large', terminal: true, exitCode: 1,
+        mergeAuthorized: false, queueComplete: false,
+        detail: `capture output exceeds ${MAX_OBSERVATION_BYTES} bytes`,
+      });
+      return 1;
+    }
+    process.stdout.write(output);
     return 0;
   } catch (error) {
     const failure = (error as { failure?: unknown }).failure;
@@ -109,5 +123,15 @@ export async function runCaptureCli(
   }
 }
 
-if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url))
-  process.exitCode = await runCaptureCli(process.argv.slice(2));
+if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  const controller = new AbortController();
+  const abort = (): void => controller.abort();
+  process.on('SIGINT', abort);
+  process.on('SIGTERM', abort);
+  try {
+    process.exitCode = await runCaptureCli(process.argv.slice(2), process.env, Date.now, controller.signal);
+  } finally {
+    process.off('SIGINT', abort);
+    process.off('SIGTERM', abort);
+  }
+}

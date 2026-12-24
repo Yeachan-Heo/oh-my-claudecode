@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'fs';
 import { join } from 'path';
 import { tmpdir } from 'os';
+import { EventEmitter } from 'events';
 import { getUsageProfileHash } from '../../features/rate-limit-wait/daemon-state.js';
 import type { DaemonConfig } from '../../features/rate-limit-wait/types.js';
 
@@ -73,7 +74,7 @@ describe('daemon bootstrap', () => {
     { args: ['daemon', 'start', '-i', '1', '-v'], pollIntervalMs: 1000, cadence: /every 1 second\b/, verbose: true },
   ])('persists and reports the poll interval for wait $args', async ({ args, pollIntervalMs, cadence, verbose }) => {
     const { buildProgram } = await import('../../cli/index.js');
-    mockSpawn.mockReturnValue({ pid: 4242, unref: vi.fn() });
+    mockSpawn.mockReturnValue({ pid: 4242, unref: vi.fn(), on: vi.fn() });
     const log = vi.spyOn(console, 'log').mockImplementation(() => {});
 
     await buildProgram().parseAsync(['node', 'omc', 'wait', ...args]);
@@ -102,7 +103,7 @@ describe('daemon bootstrap', () => {
 
   it('uses resolved daemon module path and sanitized child env when starting', () => {
     const unref = vi.fn();
-    mockSpawn.mockReturnValue({ pid: 4242, unref } as any);
+    mockSpawn.mockReturnValue({ pid: 4242, unref, on: vi.fn() } as any);
 
     process.env.PATH = '/usr/bin:/bin';
     process.env.TMUX = '/tmp/tmux-1000/default,100,0';
@@ -135,7 +136,7 @@ describe('daemon bootstrap', () => {
 
     expect(mockSpawn).toHaveBeenCalledTimes(1);
     const [command, args, spawnOptions] = mockSpawn.mock.calls[0]!;
-    expect(command).toBe('node');
+    expect(command).toBe(process.execPath);
     expect(args[0]).toBe('-e');
     expect(args[1]).toContain("import(\"file:///repo/dist/features/rate-limit-wait/daemon.js\")");
     expect(spawnOptions?.detached).toBe(true);
@@ -164,7 +165,7 @@ describe('daemon bootstrap', () => {
 
   it('uses a file URL in daemon import script so Windows backslashes are not parsed as JS escapes', () => {
     const unref = vi.fn();
-    mockSpawn.mockReturnValue({ pid: 4243, unref } as any);
+    mockSpawn.mockReturnValue({ pid: 4243, unref, on: vi.fn() } as any);
     mockResolveDaemonModulePath.mockReturnValue('C:\\Users\\soung\\AppData\\Roaming\\npm\\node_modules\\oh-my-claude-sisyphus\\dist\\features\\rate-limit-wait\\daemon.js');
 
     const config: DaemonConfig = {
@@ -186,7 +187,7 @@ describe('daemon bootstrap', () => {
 
   it('preserves quota recovery only for the profile that recorded it', () => {
     const unref = vi.fn();
-    mockSpawn.mockReturnValue({ pid: 4244, unref } as any);
+    mockSpawn.mockReturnValue({ pid: 4244, unref, on: vi.fn() } as any);
 
     const config: DaemonConfig = {
       stateFilePath: join(testDir, 'state.json'),
@@ -266,7 +267,7 @@ describe('daemon bootstrap', () => {
         oauthAccount: { uuid: 'profile-b' },
       },
     }));
-    mockSpawn.mockReturnValue({ pid: 4245, unref: vi.fn() } as any);
+    mockSpawn.mockReturnValue({ pid: 4245, unref: vi.fn(), on: vi.fn() } as any);
 
     const switchedProfile = startDaemon(config);
 
@@ -295,5 +296,23 @@ describe('daemon bootstrap', () => {
     expect(result.success).toBe(false);
     expect(result.message).toBe('Daemon is already running');
     expect(mockSpawn).not.toHaveBeenCalled();
+  });
+
+  it('survives a failed spawn without an unhandled error and removes the config file', () => {
+    const child = Object.assign(new EventEmitter(), { pid: undefined, unref: vi.fn() });
+    mockSpawn.mockReturnValue(child as any);
+
+    const result = startDaemon({
+      stateFilePath: join(testDir, 'state.json'),
+      pidFilePath: join(testDir, 'daemon.pid'),
+      logFilePath: join(testDir, 'daemon.log'),
+    });
+
+    expect(result.success).toBe(false);
+    expect(result.message).toBe('Failed to start daemon process');
+    const configPath = mockSpawn.mock.calls[0]![2].env.OMC_DAEMON_CONFIG_FILE;
+    expect(existsSync(configPath)).toBe(false);
+    // A missing binary is reported as an 'error' event; without a listener it throws in the caller.
+    expect(() => child.emit('error', new Error('spawn node ENOENT'))).not.toThrow();
   });
 });

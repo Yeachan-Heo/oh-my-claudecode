@@ -1,0 +1,81 @@
+   Compiling omc-core v0.4.0 (/work/omc-core)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 9.41s
+     Running unittests src/lib.rs (target/debug/deps/omc_core-7f3a2b1c.d)
+running 60 tests
+test config::tests::loads_defaults ... ok
+test config::tests::loads_file ... ok
+test config::tests::merges_env ... ok
+test config::tests::rejects_unknown_key ... ok
+test config::tests::trims_values ... ok
+test parse::tests::empty_input ... ok
+test parse::tests::nested_block ... ok
+test parse::tests::quoted_string ... ok
+test parse::tests::unicode_escape ... ok
+test parse::tests::unterminated_string ... ok
+test pool::tests::acquire_release ... ok
+test pool::tests::cap_is_respected ... ok
+test pool::tests::drops_idle ... ok
+test pool::tests::wakes_waiters ... ok
+test pool::tests::timeout_error ... ok
+test store::tests::append_read ... ok
+test store::tests::compacts_on_threshold ... ok
+test store::tests::empty_store ... ok
+test store::tests::reopen_keeps_rows ... ok
+test store::tests::truncated_tail_is_dropped ... ok
+test store::tests::write_is_atomic ... ok
+test tokens::tests::counts_ascii ... ok
+test tokens::tests::counts_cjk ... ok
+test tokens::tests::counts_empty ... ok
+test tokens::tests::counts_emoji ... ok
+test tokens::tests::rounds_up ... ok
+test wire::tests::decode_frame ... ok
+test wire::tests::encode_frame ... ok
+test wire::tests::max_frame ... ok
+test wire::tests::short_read ... ok
+test wire::tests::version_mismatch ... ok
+test sink::tests::flushes_on_drop ... ok
+test sink::tests::retries_once ... ok
+test sink::tests::backpressure ... ok
+test sink::tests::closed_sink ... ok
+test sink::tests::batch_size ... ok
+test sink::tests::order_kept ... ok
+test log::tests::level_filter ... ok
+test log::tests::format_fields ... ok
+test log::tests::redacts_keys ... ok
+test log::tests::rotates_at_limit ... ok
+test log::tests::writes_newline ... ok
+test log::tests::json_escape ... ok
+test hash::tests::sha_stable ... ok
+test hash::tests::short_prefix ... ok
+test hash::tests::empty_input ... ok
+test path::tests::safe_segment ... ok
+test path::tests::joins_root ... ok
+test path::tests::rejects_parent ... ok
+test path::tests::normalises_slash ... ok
+test path::tests::long_name ... ok
+test time::tests::iso_format ... ok
+test time::tests::epoch ... ok
+test time::tests::leap_day ... ok
+test time::tests::parse_offset ... ok
+test time::tests::ages_days ... ok
+test codec::tests::round_trip ... ok
+test codec::tests::bad_input ... FAILED
+test codec::tests::bad_tail ... FAILED
+
+failures:
+
+---- codec::tests::bad_input stdout ----
+thread 'codec::tests::bad_input' panicked at crates/omc-core/src/codec.rs:88:9:
+assertion `left == right` failed
+  left: 3
+ right: 4
+
+---- codec::tests::bad_tail stdout ----
+thread 'codec::tests::bad_tail' panicked at crates/omc-core/src/codec.rs:104:9:
+called `Result::unwrap()` on an `Err` value: Truncated
+
+failures:
+    codec::tests::bad_input
+    codec::tests::bad_tail
+
+test result: FAILED. 58 passed; 2 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.31s

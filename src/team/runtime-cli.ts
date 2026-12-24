@@ -11,7 +11,6 @@ import { createHash } from 'node:crypto';
 import { lstatSync, readdirSync, readFileSync, statSync } from 'fs';
 import { rename, unlink, writeFile } from 'fs/promises';
 import { basename, join } from 'path';
-import type { TeamConfig as RuntimeCliConfig, TeamRuntime } from './runtime.js';
 import type { TeamConfig as PersistedTeamConfig } from './types.js';
 import { appendTeamEvent } from './events.js';
 import { deriveTeamLeaderGuidance } from './leader-nudge-guidance.js';
@@ -73,12 +72,22 @@ async function assertRuntimeInstance(
   }
 }
 
+/** Runtime handle for the v2 CLI path; holds only the fields this file reads or writes. */
+interface RuntimeCliHandle {
+  teamName: string;
+  sessionName: string;
+  leaderPaneId: string;
+  ownsWindow?: boolean;
+  workerPaneIds: string[];
+  cwd: string;
+}
+
 /**
  * Retain startup panes for explicit cleanup, but include committed recovery
  * replacements from the revisioned config before publishing cleanup evidence.
  */
 export async function refreshRuntimeWorkerPaneIds(
-  runtime: Pick<TeamRuntime, 'workerPaneIds'>,
+  runtime: { workerPaneIds: string[] },
   teamName: string,
   cwd: string,
   instanceId: string,
@@ -552,7 +561,9 @@ export async function runPersistentRecoveryOwnerLoop(
       const binding = runtimeInstanceBinding(input.teamName, input.cwd, expectedInstanceId);
       await withTeamInstanceLifecycleLock(binding.cwd, binding.team_name, async () => {
         await assertTeamInstanceUnderLock(binding);
-        await reconcileServices(current.config, input.cwd);
+        // Re-read under the lock: execute() above may have committed a new config.
+        const latest = await readRevisionedTeamConfig(input.teamName, input.cwd);
+        await reconcileServices(latest?.config ?? current.config, input.cwd);
       });
     } catch (error) {
       process.stderr.write(`[runtime-cli/v2] recovery owner service maintenance failed: ${error}\n`);
@@ -613,7 +624,7 @@ export async function runPersistentRecoveryOwnerLoop(
       process.stderr.write(`[runtime-cli/v2] recovery owner monitor maintenance failed: ${error}\n`);
     }
     if (snapshot) {
-      const outstanding = snapshot.tasks.pending + snapshot.tasks.in_progress > 0;
+      const outstanding = snapshot.tasks.pending + snapshot.tasks.blocked + snapshot.tasks.in_progress > 0;
       const evidence = classifyAllDeadRecoveryEvidence(refresh, snapshot.workers, outstanding);
       try {
         const grace = await updateAllDeadRecoveryGrace(input.teamName, input.cwd, evidence, Date.now(), expectedInstanceId);
@@ -960,7 +971,7 @@ export function createRuntimeStartupShutdownBarrier(): RuntimeStartupShutdownBar
   };
 }
 
-async function main(): Promise<void> {
+export async function main(): Promise<void> {
   const startTime = Date.now();
   const logLeaderNudgeEventFailure = createSwallowedErrorLogger(
     'team.runtime-cli main appendTeamEvent failed',
@@ -1016,16 +1027,6 @@ async function main(): Promise<void> {
   const workerCount = input.workerCount ?? agentTypes.length;
   const stateRoot = teamStateRoot(cwd, teamName);
 
-  const config: RuntimeCliConfig = {
-    teamName,
-    instance_id: instanceId,
-    workerCount,
-    agentTypes: agentTypes as RuntimeCliConfig['agentTypes'],
-    tasks,
-    cwd,
-    newWindow,
-  };
-
   if (!isRuntimeV2Enabled()) {
     process.stderr.write(
       '[runtime-cli] team_start_unsafe_runtime_v1: instance-bound provider cleanup requires runtime v2; set OMC_RUNTIME_V2=1\n',
@@ -1033,7 +1034,7 @@ async function main(): Promise<void> {
     process.exit(1);
     return;
   }
-  let runtime: TeamRuntime | null = null;
+  let runtime: RuntimeCliHandle | null = null;
   let finalStatus: 'completed' | 'failed' = 'failed';
   let pollActive = true;
   const startupShutdown = createRuntimeStartupShutdownBarrier();
@@ -1134,12 +1135,8 @@ async function main(): Promise<void> {
       sessionName: v2Runtime.sessionName,
       leaderPaneId: v2Runtime.config.leader_pane_id || '',
       ownsWindow: v2Runtime.ownsWindow,
-      config,
-      workerNames: v2Runtime.config.workers.map(w => w.name),
       workerPaneIds: v2PaneIds,
-      activeWorkers: new Map(),
       cwd,
-      instanceId,
     };
     setRuntimeOwnerDispatch(handleRecoverDeadWorkerV2Owner);
   } catch (err) {
@@ -1251,7 +1248,7 @@ async function main(): Promise<void> {
       }
 
       // Terminal check via task counts
-      const v2Observed = snap.tasks.pending + snap.tasks.in_progress + snap.tasks.completed + snap.tasks.failed;
+      const v2Observed = snap.tasks.pending + snap.tasks.blocked + snap.tasks.in_progress + snap.tasks.completed + snap.tasks.failed;
       if (v2Observed !== expectedTaskCount) {
         mismatchStreak += 1;
         process.stderr.write(
@@ -1265,11 +1262,6 @@ async function main(): Promise<void> {
         continue;
       }
       mismatchStreak = 0;
-
-      if (snap.phase === 'completed') {
-        await exitWithoutShutdown('complete');
-        return;
-      }
 
       if (snap.phase === 'failed') {
         await exitWithoutShutdown('failed');
@@ -1304,7 +1296,7 @@ async function main(): Promise<void> {
 
       // An all-dead team can be resumed by a replacement owner. Keep the durable
       // state intact for the full recovery grace interval before terminal cleanup.
-      const hasOutstanding = (snap.tasks.pending + snap.tasks.in_progress) > 0;
+      const hasOutstanding = (snap.tasks.pending + snap.tasks.blocked + snap.tasks.in_progress) > 0;
       const evidence = classifyAllDeadRecoveryEvidence(paneRefresh, snap.workers, hasOutstanding);
       const grace = await updateAllDeadRecoveryGrace(teamName, cwd, evidence, Date.now(), instanceId);
       if (evidence === 'all_dead' && grace.expired && grace.deadlineAt !== null
@@ -1325,7 +1317,9 @@ async function runRecoveryGateFromEnvironment(): Promise<void> {
   if (!raw) throw new Error('OMC_RECOVERY_GATE_SPEC is required');
   const gate = JSON.parse(raw) as RecoveryActivationGate;
   const result = await runWorkerActivationGate(gate);
-  if (result.outcome !== 'ran') throw new Error(`recovery_gate_${result.outcome}`);
+  if (result.outcome !== 'ran') throw new Error(
+    result.outcome === 'binary_attestation_failed' ? result.error : `recovery_gate_${result.outcome}`
+  );
   if (result.signal) process.kill(process.pid, result.signal);
   process.exit(result.exitCode ?? 0);
 }
@@ -1344,6 +1338,7 @@ export async function runWorkerLaunchFromEnvironment(): Promise<void> {
   }
   const spec = await readAndConsumeWorkerLaunchDescriptor(descriptorPath);
   const result = await runWorkerLaunchBootstrap(spec);
+  if (result.outcome === 'binary_attestation_failed') throw new Error(result.error);
   if (result.outcome !== 'ran') throw new Error(`worker_launch_${result.outcome}`);
   if (result.signal) process.kill(process.pid, result.signal);
   process.exit(result.exitCode ?? 0);

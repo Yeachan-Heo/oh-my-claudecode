@@ -150,6 +150,21 @@ test('contractions do not expose quoted selectors or bypass option termination',
   assert.throws(() => selectSkillInvocationMode('ai-slop-cleaner', "don't --comments --agent-docs"), /Conflicting modes/);
 });
 
+test('single-quoted scope adjacent to an unquoted prefix keeps playbook selectors literal', () => {
+  for (const selector of ['--playbook feature', '--playbook=feature']) {
+    const args = `path' ${selector} file.ts'`;
+    assert.equal(parsePlaybookInvocation(args), undefined, args);
+    assert.equal(parsePlaybookInvocation(`${args} --playbook bug-fix`), 'bug-fix', args);
+  }
+});
+
+test('a closing single quote followed by an unquoted suffix ends the scope', () => {
+  const args = "'src/file.ts'backup --comments --playbook feature";
+  assert.equal(selectSkillInvocationMode('ai-slop-cleaner', args), 'comments', args);
+  assert.equal(parsePlaybookInvocation(args), 'feature', args);
+  assert.throws(() => selectSkillInvocationMode('ai-slop-cleaner', "'src/file.ts'backup --comments --agent-docs"), /Conflicting modes/);
+});
+
 test('quoted, escaped, embedded, and post-terminator flags remain task text', () => {
   const cases = [
     "'--playbook feature'",

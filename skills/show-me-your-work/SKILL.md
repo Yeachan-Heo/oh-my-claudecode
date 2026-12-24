@@ -25,18 +25,63 @@ not a recap or a hand-written TSV append.
 
 ## Persist a row
 
-Use `src/features/decision-trail/index.ts`. The module exports
+The decision-trail writer exports
 `defaultDecisionTrailPath(taskSlug, worktreeRoot?, env?)`,
 `appendDecisionTrail(trailPath, entry)`, and `readDecisionTrail(trailPath)`.
 Both file operations are async. Await each operation and report failures.
 
-Run this source invocation from the OMC source checkout with its installed
-`tsx` dependency. Replace the project directory, task slug, run ID, and note.
-Use an absolute project directory. For this checkout, omit that argument.
+Use the installed package's compiled module. This invocation resolves the
+installed package or plugin root from `OMC_PLUGIN_ROOT`,
+`CLAUDE_PLUGIN_ROOT`, or the package export, then imports
+`dist/features/decision-trail/index.js`. Replace the project directory, task
+slug, run ID, and note. Use an absolute project directory. For this checkout,
+omit that argument. If resolution fails, set `OMC_PLUGIN_ROOT` to the
+installed OMC package or plugin directory.
+
+```bash
+node --input-type=module <<'JS'
+import { readFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+let root = process.env.OMC_PLUGIN_ROOT || process.env.CLAUDE_PLUGIN_ROOT;
+if (!root) {
+  for (const name of ['oh-my-claude-sisyphus', 'oh-my-claudecode']) {
+    try {
+      const candidate = dirname(dirname(fileURLToPath(import.meta.resolve(name))));
+      const metadata = JSON.parse(readFileSync(join(candidate, 'package.json'), 'utf8'));
+      if (metadata.name === name) { root = candidate; break; }
+    } catch {}
+  }
+}
+if (!root) throw new Error('cannot resolve installed OMC root; set OMC_PLUGIN_ROOT');
+const { appendDecisionTrail, defaultDecisionTrailPath } = await import(
+  pathToFileURL(join(root, 'dist/features/decision-trail/index.js')).href
+);
+const { hardenWindowsExeSearch } = await import(
+  pathToFileURL(join(root, 'dist/utils/windows-search.js')).href
+);
+hardenWindowsExeSearch();
+const trail = defaultDecisionTrailPath('audit-task', '/absolute/project/directory');
+const row = await appendDecisionTrail(trail, {
+  taskSlug: 'audit-task',
+  runId: 'session-unique-id',
+  event: 'run-start',
+  decision: 'Begin the audit. Reason: the user requested it. Result: open.',
+  rejected: 'None considered',
+  evidence: 'Current conversation and the requested scope',
+});
+console.log(JSON.stringify({ trail, row }));
+JS
+```
+
+For development from an OMC source checkout that has `tsx` installed, you can
+instead import the source module directly:
 
 ```bash
 node --import tsx --input-type=module <<'JS'
 	import { appendDecisionTrail, defaultDecisionTrailPath } from './src/features/decision-trail/index.ts';
+	import { hardenWindowsExeSearch } from './src/utils/windows-search.ts';
+	hardenWindowsExeSearch();
 	const trail = defaultDecisionTrailPath('audit-task', '/absolute/project/directory');
 	const row = await appendDecisionTrail(trail, {
 		taskSlug: 'audit-task',
@@ -50,13 +95,18 @@ node --import tsx --input-type=module <<'JS'
 JS
 ```
 
-This is a source-module entry point, not an installed `omc` subcommand.
+This is a module entry point, not an installed `omc` subcommand.
 The writer adds a UTC ISO `ts` when you omit it. You can supply a UTC ISO
 timestamp for recorded events.
 
 The canonical path is `<OMC root>/<project scope>/state/decision-trail-{task-slug}.tsv`.
 The root follows native `OMC_STATE_DIR` and parent `.omc-workspace` resolution.
 The project scope separates sibling repositories under a shared root.
+In a project-owned state root, when a pre-scope trail already exists at
+`<OMC root>/state/decision-trail-{task-slug}.tsv` and the scoped file does not,
+`defaultDecisionTrailPath` reopens the legacy trail instead of starting a second file.
+A shared workspace or non-Git centralized root never reuses a legacy trail because
+its rows carry no project identity.
 Sessions for the same project and task share one file. The task slug accepts
 only lowercase letters, digits, and single separating hyphens, up to 128 characters.
 

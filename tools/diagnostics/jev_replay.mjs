@@ -232,9 +232,10 @@ function replyAnswers(body) {
   return body.answers;
 }
 
-/** The answer to the first question, read as the resolver reads it: by name, else the first answer in the reply. */
+/** The answer to the first question and the name of the question it answers, read as the resolver reads it: by name, else the first answer in the reply. */
 function firstAnswer(answers, name) {
-  return Object.hasOwn(answers, name) ? answers[name] : Object.values(answers)[0];
+  const question = Object.hasOwn(answers, name) ? name : Object.keys(answers)[0];
+  return { question, answer: answers[question] };
 }
 
 /** The model a reply names, when it is an identifier that fits the output; else empty. */
@@ -271,7 +272,7 @@ async function ask({ url, key, model, state, questions, firstName, timeoutMs }) 
     timedOut = true;
     controller.abort();
   }, timeoutMs);
-  const failed = (failure) => ({ ms: Date.now() - started, answer: null, model: '', failure });
+  const failed = (failure) => ({ ms: Date.now() - started, question: null, answer: null, model: '', failure });
   try {
     const response = await fetch(url, {
       method: 'POST',
@@ -288,7 +289,7 @@ async function ask({ url, key, model, state, questions, firstName, timeoutMs }) 
     const body = await response.json();
     const answers = replyAnswers(body);
     if (answers === null) return failed('invalid');
-    return { ms: Date.now() - started, answer: firstAnswer(answers, firstName), model: modelText(body.model), failure: undefined };
+    return { ms: Date.now() - started, ...firstAnswer(answers, firstName), model: modelText(body.model), failure: undefined };
   } catch (error) {
     if (timedOut) return failed('timeout');
     return failed(error instanceof SyntaxError ? 'invalid' : networkKind(error));
@@ -312,12 +313,16 @@ export async function mapLimit(items, limit, fn) {
   return results;
 }
 
-/** The output cells of one row from the replies of A and B: result, confidence of B, and the model B names. */
-export function outcomeOf(replyA, replyB, scoreMax) {
-  const decisionA = decisionOf(replyA.answer, scoreMax);
-  const decisionB = decisionOf(replyB.answer, scoreMax);
+/**
+ * The output cells of one row from the replies of A and B: result, confidence of B, and the model B names. scoreMaxes maps a question
+ * name to the scale of its score question. Two answers to different questions (a reply that omits the first answer is read as its
+ * first answer) are not compared: the row is left undetermined.
+ */
+export function outcomeOf(replyA, replyB, scoreMaxes) {
+  const decisionA = decisionOf(replyA.answer, scoreMaxes.get(replyA.question));
+  const decisionB = decisionOf(replyB.answer, scoreMaxes.get(replyB.question));
   let result = '';
-  if (decisionA !== null && decisionB !== null) result = decisionA === decisionB ? '1' : '0';
+  if (decisionA !== null && decisionB !== null && replyA.question === replyB.question) result = decisionA === decisionB ? '1' : '0';
   return { result, confidence: confidenceText(replyB.answer?.confidence), model: replyB.model };
 }
 
@@ -471,7 +476,7 @@ async function main() {
 
   const firstName = Object.keys(questions)[0];
   // The scale of a score question runs from 0 to its last criterion, so it is the number of its criteria minus one.
-  const scoreMax = Object.keys(Object.values(questions)[0].criteria).length - 1;
+  const scoreMaxes = new Map(Object.entries(questions).map(([name, question]) => [name, Object.keys(question.criteria).length - 1]));
   const wire = wireQuestions(questions);
   const jobs = rows.flatMap((row) => [
     { row, side: 'a' },
@@ -489,7 +494,7 @@ async function main() {
 
   const lines = [HEADER];
   rows.forEach((row, index) => {
-    const cells = outcomeOf(repliesA[index], repliesB[index], scoreMax);
+    const cells = outcomeOf(repliesA[index], repliesB[index], scoreMaxes);
     lines.push([cells.result, cells.confidence, row.point, cells.model].join('\t'));
   });
   const text = `${lines.join('\n')}\n`;

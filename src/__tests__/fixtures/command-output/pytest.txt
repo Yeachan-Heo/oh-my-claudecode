@@ -1,0 +1,30 @@
+============================= test session starts ==============================
+platform linux -- Python 3.12.3, pytest-8.3.4, pluggy-1.5.0
+cachedir: .pytest_cache
+rootdir: /work/omc-py
+configfile: pyproject.toml
+plugins: cov-6.0.0, xdist-3.6.1
+collected 60 items
+
+tests/test_config.py ......                                              [ 10%]
+tests/test_parse.py ........                                             [ 23%]
+tests/test_store.py ......                                               [ 33%]
+tests/test_wire.py ........                                              [ 46%]
+tests/test_pool.py ........F.                                            [ 63%]
+tests/test_log.py ........                                               [ 76%]
+tests/test_hash.py .......                                               [ 88%]
+tests/test_sink.py .......                                               [100%]
+
+=================================== FAILURES ===================================
+_____________________________________ test_pool_timeout ________________________________
+
+    def test_pool_timeout():
+        pool = Pool(cap=1)
+>       assert pool.wait(0.5) == 'ready'
+E       AssertionError: assert None == 'ready'
+E        +  where None = <bound method Pool.wait of <Pool cap=1>>(0.5)
+
+tests/test_pool.py:58: AssertionError
+=========================== short test summary info ============================
+FAILED tests/test_pool.py::test_pool_timeout - AssertionError: assert None == 'ready'
+====================== 1 failed, 59 passed in 2.41s =======================

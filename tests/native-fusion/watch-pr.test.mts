@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { readFileSync, mkdtempSync, writeFileSync, rmSync } from 'node:fs';
+import { readFileSync, mkdtempSync, writeFileSync, rmSync, symlinkSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -238,6 +238,29 @@ test('real status-only CLI confirms nonempty all-skipped checks and resets on a 
   assert.equal(newHead.envelope.verdict.kind, 'waiting');
 });
 
+test('real CLI rejects FIFO and symlink-to-FIFO input without blocking', (t) => {
+  if (process.platform === 'win32') return t.skip('FIFO inputs are POSIX-only');
+  const directory = mkdtempSync(path.join(tmpdir(), 'omc-watch-pr-fifo-'));
+  try {
+    const fifo = path.join(directory, 'observation.fifo');
+    const made = spawnSync('mkfifo', [fifo], { encoding: 'utf8' });
+    if (made.status !== 0) return t.skip('mkfifo unavailable');
+    const link = path.join(directory, 'observation-link.json');
+    symlinkSync(fifo, link);
+    const started = Date.now();
+    for (const target of [fifo, link]) {
+      const invalid = run(['--status-only', '--input', target]);
+      assert.equal(invalid.result.status, 1);
+      assert.equal(invalid.envelope.kind, 'ERROR');
+      assert.equal(invalid.envelope.exitCode, 1);
+      assert.equal(invalid.envelope.mergeAuthorized, false);
+    }
+    assert.ok(Date.now() - started < 10_000);
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
 test('CLI validates file input and fails closed on malformed data, paths, flags, and oversized input', () => {
   const directory = mkdtempSync(path.join(tmpdir(), 'omc-watch-pr-'));
   try {
@@ -245,6 +268,22 @@ test('CLI validates file input and fails closed on malformed data, paths, flags,
     const value = input([open()], 'single');
     writeFileSync(file, JSON.stringify(value));
     assert.equal(run(['--status-only', '--input', file]).result.status, 0);
+    const large = {
+      ...open(),
+      checks: {
+        kind: 'available', source: 'gh-pr-checks',
+        checks: Array.from({ length: 10_000 }, (_, index) => ({ name: `ci-${index}-${'x'.repeat(20)}`, state: 'pass' as const })),
+      },
+      threads: {
+        kind: 'available',
+        threads: Array.from({ length: 10_000 }, (_, index) => ({ id: `thread-${index}-${'y'.repeat(20)}`, resolved: false, inScope: true })),
+      },
+    };
+    const largeText = JSON.stringify(input([large], 'single'));
+    assert.ok(Buffer.byteLength(largeText) > 1024 * 1024);
+    const largeResult = run(['--status-only'], largeText);
+    assert.equal(largeResult.result.status, 3);
+    assert.notEqual(largeResult.envelope.kind, 'ERROR');
     const changed = json(value);
     changed.snapshots[0].identity.headSha = 'b'.repeat(40);
     for (const [args, body] of [
