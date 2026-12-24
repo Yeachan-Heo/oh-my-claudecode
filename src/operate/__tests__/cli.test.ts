@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { execFileSync, spawn, type ChildProcess } from 'node:child_process';
 import { EventEmitter } from 'node:events';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { operateObserve, operateResume, operateStart, operateStatus, operateStop } from '../../cli/commands/operate.js';
@@ -9,6 +9,7 @@ import { tmuxExec } from '../../cli/tmux-utils.js';
 import { capturePaneContent, isPaneAlive, paneLiveness, providerRunningInPane, sendResumeSequence, sendToPaneOutcome } from '../../features/rate-limit-wait/tmux-detector.js';
 import { getOmcRoot } from '../../lib/worktree-paths.js';
 import { createOperateState, listOperateStates, readOperateState, saveOperateState, type OperateState } from '../state.js';
+import { paneLockPath } from '../loop.js';
 import { ASSISTANT_TEXT_LINE, TEST_TMUX_SOCKET, makeRepo, writeMarker, writeTranscript } from './helpers.js';
 import { callerTmuxSocket } from '../session-link.js';
 
@@ -297,6 +298,48 @@ describe('omc operate start and status', () => {
     const saved = listOperateStates(omcRoot).find((state) => state.goal === 'Ship the parser fix');
     expect(saved).toMatchObject({ status: 'blocked', paneId: '%8', sessionId: '', panePid: '' });
     expect(saved?.reason).toContain('no session start marker names pane %8');
+    expect(vi.mocked(sendToPaneOutcome)).not.toHaveBeenCalled();
+  });
+
+  it('a start whose pane is locked by a live loop saves the new run as blocked, not running with no loop pid', async () => {
+    writeMarker(omcRoot, 'sess-locked', { tmux_pane: '%7', tmux_socket: TEST_TMUX_SOCKET });
+    const lockOwner = createOperateState(
+      {
+        goal: 'Another goal on the same pane',
+        paneId: '%7',
+        panePid: '4242',
+        tmuxSocket: TEST_TMUX_SOCKET,
+        sessionId: 'sess-locked',
+        transcriptPath: null,
+        maxIterations: 10,
+        maxRepairsPerClass: 3,
+        maxRepairs: 8,
+        noFinalize: true,
+        restart: false,
+      },
+      'd4e5f6a7',
+    );
+    mkdirSync(join(omcRoot, 'state', 'operate'), { recursive: true });
+    writeFileSync(paneLockPath(omcRoot, lockOwner), `${process.pid} \n`);
+
+    const lines: string[] = [];
+    const code = await operateStart({
+      cwd: repo,
+      goal: 'Ship the locked pane fix',
+      pane: '%7',
+      maxIterations: 10,
+      noFinalize: true,
+      restart: false,
+      detach: false,
+      out: (line) => lines.push(line),
+    });
+
+    expect(code).toBe(1);
+    expect(lines.join('\n')).toContain('blocked');
+    expect(lines.join('\n')).toContain('another loop already drives pane %7');
+    const saved = listOperateStates(omcRoot).find((state) => state.goal === 'Ship the locked pane fix');
+    expect(saved).toMatchObject({ status: 'blocked', loopPid: null, loopBootId: null, iteration: 0 });
+    expect(saved?.reason).toContain('another loop already drives pane %7');
     expect(vi.mocked(sendToPaneOutcome)).not.toHaveBeenCalled();
   });
 
