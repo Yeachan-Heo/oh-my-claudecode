@@ -64,7 +64,8 @@ import { skillCuratorLockDeny } from './lib/skill-curator-lock.mjs';
 import { rewriteBashCommand as rtkRewriteBashCommand } from './lib/rtk-rewrite.mjs';
 import { editFileTargets, isEditFileTool } from './lib/edit-file-targets.mjs';
 import { isBroadDirectory } from './lib/broad-directory.mjs';
-import { bashWriteRels, isGuardedSource, isGuardedWrite, isTddSkill, isTddWriteCall, isTestCommand, readTddRules, readTddState, recordTddFields, tddProjectRoot, tddStateTarget, tddWriteTargets, TDD_STATE_FILE, TDD_STATE_NAME, tddGuardMode, tddModelOn, tddStateOn, tddWriteRefusal, REMOVAL_TARGET } from './lib/tdd-guard.mjs';
+import { claimFile, fileLocksOn, unclaimFile } from './lib/file-edit-claims.mjs';
+import { absoluteClaimTargets, bashWriteRels, isGuardedSource, isGuardedWrite, isTddSkill, isTddWriteCall, isTestCommand, readTddRules, readTddState, recordTddFields, tddProjectRoot, tddStateTarget, tddWriteTargets, TDD_STATE_FILE, TDD_STATE_NAME, tddGuardMode, tddModelOn, tddStateOn, tddWriteRefusal, REMOVAL_TARGET } from './lib/tdd-guard.mjs';
 
 // Inlined from src/config/models.ts — avoids a dist/ import so the hook works
 // before a build and stays consistent with the TypeScript source.
@@ -3588,6 +3589,57 @@ function bashCommandTargets(data, directory) {
     .map((target) => target.path);
 }
 
+// Opt-in edit claims (OMC_FILE_LOCKS=1): one owner per file. A write claims its target for the agent, or for the main
+// thread; a claim held by another live owner is denied with the owner, the time it was claimed and the way out. A claim
+// that is taken is also recorded in the subagent tracker (file_ownership) so the HUD and the interventions see it.
+// Fail-open: an error gives no denial.
+async function recordAgentFileOwnership(directory, agentId, target, sessionId) {
+  const pluginRoot = process.env.CLAUDE_PLUGIN_ROOT;
+  if (!pluginRoot) return;
+  try {
+    const distPath = join(pluginRoot, 'dist', 'hooks', 'subagent-tracker', 'index.js');
+    if (!existsSync(distPath)) return;
+    const tracker = await import(pathToFileURL(distPath).href);
+    tracker.recordFileOwnership(directory, agentId, target, sessionId);
+    tracker.flushPendingWrites(); // the tracker writes are debounced, and this hook process exits before a timer would fire
+  } catch { /* the claim record is the gate; the tracker entry is best-effort */ }
+}
+
+// The files a call writes: the targets of a write tool, or the write targets that the Bash scanner reads in a command. Pseudo devices
+// (a redirect to /dev/null, for example) are not claimed: no agent edits them, and the /dev guard covers them. The set is DEV_SINK of
+// dev-guard.mjs, repeated here so the hook does not load the guard. Other paths under /dev, such as /dev/shm scratch files, are claimed.
+const PSEUDO_DEVICE = /^\/dev\/(?:null|zero|full|random|urandom|stdout|stderr|tty|fd\/\d+|tcp\/.+|udp\/.+)$/;
+
+function fileEditTargets(toolName, data, directory) {
+  const targets = toolName === 'Bash' ? absoluteClaimTargets(data, directory).map((found) => found.path) : writeTargetPaths(toolName, data, directory);
+  return targets.filter((target) => typeof target === 'string' && target !== '/dev' && !PSEUDO_DEVICE.test(target));
+}
+
+async function evaluateFileEditClaim(toolName, data, directory, stateDir) {
+  if (!fileLocksOn(process.env)) return null;
+  const targets = fileEditTargets(toolName, data, directory);
+  if (targets.length === 0) return null;
+  try {
+    const rawAgent = data.agent_id ?? data.agentId;
+    const agentId = typeof rawAgent === 'string' && rawAgent !== '' ? rawAgent : 'main';
+    const sessionId = String(data.session_id || data.sessionId || '');
+    const taken = []; // the new claims and takeovers of this call; a renewal was taken by an earlier call
+    for (const target of targets) {
+      const claim = claimFile({ stateDir, filePath: target, agentId, sessionId, tool: toolName, env: process.env });
+      if (claim.status === 'held_by_other') {
+        for (const earlier of taken) unclaimFile({ stateDir, filePath: earlier, agentId, sessionId });
+        const holder = claim.record;
+        const who = holder.owner.agent_id === 'main' ? 'the main thread' : `agent ${holder.owner.agent_id}`;
+        return `[FILE LOCK] "${target.slice(0, 300)}" is claimed by ${who} since ${new Date(holder.claimed_at).toISOString()}. Wait for it to finish, or release the claim with "omc locks release <path>" (a live owner needs --force).`;
+      }
+      if (claim.status === 'claimed' || claim.status === 'taken_over') taken.push(target);
+    }
+    // The tracker entry is written once for each new claim of the call, when the call is not denied.
+    if (agentId !== 'main') for (const target of taken) await recordAgentFileOwnership(directory, agentId, target, sessionId);
+    return null;
+  } catch { return null; }
+}
+
 // Opt-in generated-file guard (OMC_GENERATED_FILE_GUARD=1): a write to a generated file is denied, so that the change goes
 // into the generator's source. Every target of a write tool call is checked, and so is every path a Bash or Monitor command
 // writes or moves (a removal is not listed, see bashCommandTargets). Fail-open: an error gives no denial.
@@ -4946,6 +4998,20 @@ async function main() {
         return;
       }
     }
+    // Opt-in edit claims (OMC_FILE_LOCKS=1): a write to a file that another live owner claimed is denied.
+    const fileClaimReason = await evaluateFileEditClaim(toolName, data, directory, stateDir);
+    if (fileClaimReason) {
+      emitPreToolUseOutput({
+        continue: true,
+        hookSpecificOutput: {
+          hookEventName: 'PreToolUse',
+          permissionDecision: 'deny',
+          permissionDecisionReason: denialReasonWithCounter('file-lock', fileClaimReason, data, stateDir),
+        },
+      }, data);
+      return;
+    }
+
     // Image downscale (OMC_IMAGE_DOWNSCALE=1): the Read gets a copy of a large PNG, and the note rides on the output that carries the new input.
     const downscale = imageDownscaleOf(toolName, data.toolInput || data.tool_input || {}, directory, stateDir, data.permission_mode);
     if (downscale) {

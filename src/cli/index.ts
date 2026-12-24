@@ -79,6 +79,7 @@ import { secretCommand } from './commands/secret.js';
 import { prPrecheckCommand } from './commands/pr-precheck.js';
 import { capabilitiesCheckCommand, capabilitiesLockCommand } from './commands/capabilities.js';
 import { tddGuardInitCommand } from './commands/tdd-guard.js';
+import { locksCommand } from './commands/file-claims.js';
 import { publicCheckCommand } from './commands/public-check.js';
 import { sessionSearchCommand } from './commands/session-search.js';
 import { registerMeetCommand } from './commands/meet.js';
@@ -3173,6 +3174,7 @@ program
  * Graph command - Execute sealed graph descriptors (graph runtime v2)
  */
 program.addCommand(graphCommand());
+program.addCommand(locksCommand());
 program.addCommand(semanticIndexCommand());
 program.addCommand(checkpointCommand());
 program.addCommand(undoCommand());

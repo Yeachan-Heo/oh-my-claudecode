@@ -168,6 +168,17 @@ describe('CLI command visibility', () => {
     const escalate = program.commands.find((command) => command.name() === 'escalate');
     expect(escalate?.commands.map((command) => command.name())).toEqual(expect.arrayContaining(['ack', 'list', 'stale', 'close']));
   });
+
+  it('registers the locks command on the top-level program, with its list and release subcommands', async () => {
+    vi.stubEnv('OMC_CLI_SKIP_PARSE', '1');
+    vi.resetModules();
+    const { buildProgram } = await import('../index.js');
+    const program = buildProgram();
+    vi.unstubAllEnvs();
+
+    const locks = program.commands.find((command) => command.name() === 'locks');
+    expect(locks?.commands.map((command) => command.name())).toEqual(expect.arrayContaining(['list', 'release']));
+  });
 });
 
 describe('CLI launch flags', () => {
