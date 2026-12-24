@@ -4,17 +4,16 @@
  * profile. Errors go to stderr with exit code 1.
  */
 
-import { join } from 'path';
 import type { Command } from 'commander';
 import { openProfilePage } from '../../meetings/browser.js';
 import { joinAsGuest } from '../../meetings/guest-join.js';
 import { joinSlackHuddle } from '../../meetings/slack-huddle.js';
 import {
   appendUtterance,
+  ensureMeetingsSubdir,
   isEnded,
   listMeetings,
   markEnded,
-  meetingsDir,
   notesPath,
   readUtterances,
   runTranscriptLoop,
@@ -119,7 +118,7 @@ export function registerMeetCommand(program: Command): void {
         if (provider !== 'teams' && provider !== 'zoom') throw new Error(`provider must be teams or zoom, got "${provider}"`);
         if (!/^https:\/\//.test(url)) throw new Error('meeting url must start with https://');
         if (options.mic !== 'on' && options.mic !== 'off') throw new Error(`--mic must be on or off, got "${options.mic}"`);
-        const page = await openProfilePage(join(meetingsDir(), 'browser-profile', provider));
+        const page = await openProfilePage(ensureMeetingsSubdir('browser-profile', provider));
         try {
           const result = await joinAsGuest(page, provider, { url, name: options.name, mic: options.mic });
           console.log(JSON.stringify(result));
@@ -137,7 +136,7 @@ export function registerMeetCommand(program: Command): void {
       runAction(async () => {
         requireEnabled();
         if (!/^https:\/\//.test(url)) throw new Error('huddle url must start with https://');
-        const page = await openProfilePage(join(meetingsDir(), 'browser-profile', 'slack'));
+        const page = await openProfilePage(ensureMeetingsSubdir('browser-profile', 'slack'));
         try {
           console.log(JSON.stringify(await joinSlackHuddle(page, url)));
         } catch (error) {

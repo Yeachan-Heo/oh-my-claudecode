@@ -4,7 +4,7 @@
  * Meeting ids are plain names, so an id never names a path outside the meetings directory.
  */
 
-import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, statSync } from 'fs';
+import { appendFileSync, chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, statSync } from 'fs';
 import { join } from 'path';
 import { atomicWriteFileSync } from '../lib/atomic-write.js';
 import { runIsolatedClaude } from '../lib/isolated-claude.js';
@@ -46,6 +46,25 @@ export function meetingsDir(): string {
   return join(getClaudeConfigDir(), '.omc', 'meetings');
 }
 
+/** Creates the meetings directory owner-only and repairs the mode of one created earlier with a wider mode. */
+export function ensureMeetingsDir(): string {
+  const dir = meetingsDir();
+  mkdirSync(dir, { recursive: true, mode: PRIVATE_DIR_MODE });
+  chmodSync(dir, PRIVATE_DIR_MODE);
+  return dir;
+}
+
+/** A directory under the meetings directory, created owner-only and repaired if it already exists. */
+export function ensureMeetingsSubdir(...parts: string[]): string {
+  let dir = ensureMeetingsDir();
+  for (const part of parts) {
+    dir = join(dir, part);
+    mkdirSync(dir, { recursive: true, mode: PRIVATE_DIR_MODE });
+    chmodSync(dir, PRIVATE_DIR_MODE);
+  }
+  return dir;
+}
+
 function meetingFile(id: string, suffix: string): string {
   if (!MEETING_ID_PATTERN.test(id)) {
     throw new Error(`meeting id must be 1-64 letters, digits, "-" or "_": ${JSON.stringify(id)}`);
@@ -80,14 +99,20 @@ export function appendUtterance(id: string, speaker: string, text: string, now: 
   };
   if (utterance.speaker === '') throw new Error('speaker is empty');
   if (utterance.text === '') throw new Error('text is empty');
-  mkdirSync(meetingsDir(), { recursive: true, mode: PRIVATE_DIR_MODE });
+  ensureMeetingsDir();
   appendFileSync(path, `${JSON.stringify(utterance)}\n`, { mode: PRIVATE_FILE_MODE });
   return utterance;
 }
 
+function isUtterance(value: unknown): value is Utterance {
+  if (typeof value !== 'object' || value === null) return false;
+  const record = value as Record<string, unknown>;
+  return typeof record.ts === 'string' && typeof record.speaker === 'string' && typeof record.text === 'string';
+}
+
 /**
- * The lines of a meeting in order. A meeting with no lines yet reads as empty. A line that does not parse (a torn
- * append after a crash) is skipped, so the lines around it still reach the notes.
+ * The lines of a meeting in order. A meeting with no lines yet reads as empty. A line that does not parse or is not
+ * an utterance object (a torn append after a crash) is skipped, so the lines around it still reach the notes.
  */
 export function readUtterances(id: string): Utterance[] {
   const path = transcriptPath(id);
@@ -96,7 +121,8 @@ export function readUtterances(id: string): Utterance[] {
   for (const line of readFileSync(path, 'utf8').split('\n')) {
     if (line.trim() === '') continue;
     try {
-      utterances.push(JSON.parse(line) as Utterance);
+      const parsed: unknown = JSON.parse(line);
+      if (isUtterance(parsed)) utterances.push(parsed);
     } catch {
       // Skipped: see the comment above.
     }
@@ -122,7 +148,7 @@ export function listMeetings(): Array<{ id: string; ended: boolean }> {
 /** Writes the end marker of a meeting. Stopping a stopped meeting changes nothing. */
 export function markEnded(id: string, now: Date = new Date()): void {
   if (isEnded(id)) return;
-  mkdirSync(meetingsDir(), { recursive: true, mode: PRIVATE_DIR_MODE });
+  ensureMeetingsDir();
   atomicWriteFileSync(endedPath(id), `${now.toISOString()}\n`);
 }
 
@@ -172,7 +198,7 @@ export async function writeNotes(id: string, runner: NotesRunner = defaultNotesR
     fitted.omitted > 0
       ? `_Notes cover the newest utterances only; ${fitted.omitted} earlier utterances are in the transcript file and not in these notes._\n\n`
       : '';
-  mkdirSync(meetingsDir(), { recursive: true, mode: PRIVATE_DIR_MODE });
+  ensureMeetingsDir();
   atomicWriteFileSync(notesPath(id), `${coverage}${notes}\n`);
   return true;
 }
