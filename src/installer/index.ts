@@ -2376,13 +2376,30 @@ function isOmcManagedSkillDir(skillDir: string): boolean {
 // Skill scripts import shared helpers with `../../../scripts/lib/<file>.mjs`. In the plugin layout that resolves inside
 // the package, but a standalone install copies a skill into `<config>/skills/<skill>/`, where the same relative path is
 // `<config>/scripts/lib/`. Provision those helpers beside the standalone skills so the copied scripts remain runnable.
+// The import closure of every skill script that reaches scripts/lib (checked by standalone-drift-guard.test.ts).
 const STANDALONE_SKILL_SCRIPT_LIB_FILES = [
+  'atomic-write.mjs',
+  'bash-write-targets.mjs',
+  'bounded-git-timeout.mjs',
+  'citations.mjs',
   'config-dir.mjs',
+  'edit-apply.mjs',
+  'edit-file-targets.mjs',
   'glob.mjs',
   'jev-mask.mjs',
+  'patch-targets.mjs',
+  'pr-protected-paths.mjs',
+  'project-registers.mjs',
+  'public-boundary.mjs',
+  'public-safe-text.mjs',
   'regular-file.mjs',
+  'secret-mask.mjs',
+  'shell-options.mjs',
+  'shell-parse.mjs',
+  'shell-wrappers.mjs',
   'state-lock.mjs',
   'state-root.mjs',
+  'tdd-guard.mjs',
   'transcript-reader.mjs',
   'windows-search.mjs',
 ] as const;

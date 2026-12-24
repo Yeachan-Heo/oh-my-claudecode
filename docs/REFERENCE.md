@@ -2807,6 +2807,23 @@ Limit of the update telemetry: it is sent only by the detached refresh child. A 
 
 ---
 
+## Interrogate inline publication (opt-in)
+
+`/oh-my-claudecode:interrogate` can publish its verified findings as inline comments on the open pull request of the current branch. Nothing is published by default.
+
+```bash
+node skills/interrogate/scripts/pr-inline-review.mjs <findings.json> --pr 123 [--repo owner/repo]          # trial: prints the payload
+OMC_PR_INLINE_PUBLISH=1 node skills/interrogate/scripts/pr-inline-review.mjs <findings.json> --pr 123 --post --approved <payloadSha256>
+```
+
+- **Switch**: `--post` writes one review only with `OMC_PR_INLINE_PUBLISH=1`. Without it the script exits with code 2 (`publication disabled`) and calls no `gh`. The variable is read by the script, not by `src/`, so it is not in the environment inventory.
+- **Trial**: without `--post` the script prints the review payload and its `payloadSha256`, and writes nothing. `--post` writes only the payload whose hash matches `--approved`; a new PR head, edited findings, or a change in the findings already on the PR stops the run with exit code 1.
+- **Head check**: `reviewedSha` of the findings file (the commit the review ran at) must equal the PR head, the local HEAD must equal the PR head, and no reviewed file may have an uncommitted change; otherwise the run exits with code 1 and sends nothing, trial included.
+- **Outbound gate**: every text that would be sent is scanned with the rules of `omc public-check` (the `publicBoundary` section of `.omc-config.json` in the Claude config directory). A hit, or a scan that fails, exits with code 1 and sends nothing; the message names the finding and the field, never the text.
+- **Skip**: a `## Skip` section in the `REVIEW.md` of the pull request's base branch lists globs, read through the API and not from the checkout; findings on those files are left out.
+- **Re-runs**: a finding whose `omc-interrogate` marker is already on the pull request is counted as persistent and not posted again.
+- **Failed write**: when the write fails the script reports that the write state is unknown and does not retry; check the pull request comments before running it again.
+
 ## Changelog
 
 See [CHANGELOG.md](../CHANGELOG.md) for version history and release notes.
