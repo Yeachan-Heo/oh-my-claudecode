@@ -121,6 +121,7 @@ import { annotateRenderCommand } from './commands/annotate.js';
 import { registerMemoryCorpusCommand } from './commands/memory-corpus.js';
 import { registerMemoryBundleCommands } from './commands/memory-bundle.js';
 import { registerMemoryBackupCommands } from './commands/memory-backup.js';
+import { registerMemoryModeCommand } from './commands/memory-mode.js';
 import { resolveSessionStateAnchor } from '../lib/worktree-paths.js';
 import {
   memoryDiagnoseCommand,
@@ -2118,6 +2119,7 @@ memorySkillsCmd
 registerMemoryCorpusCommand(memoryCmd);
 registerMemoryBundleCommands(memoryCmd);
 registerMemoryBackupCommands(memoryCmd);
+registerMemoryModeCommand(memoryCmd);
 
 memorySkillsCmd
   .command('promote <name>')
