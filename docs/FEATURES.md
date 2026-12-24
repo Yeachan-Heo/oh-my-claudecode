@@ -785,15 +785,3 @@ Off unless `OMC_OBSERVER=1`. It reads chat messages and writes what they decided
 - The project of a chat is kept in `<omcRoot>/observer/chats.json` from its first window, so renaming the group does not move its notes.
 
 ---
-
-## Voice Messages in Telegram
-
-Transcribe voice replies sent in Telegram and answer them with a voice note. Both switches are off by default.
-
-| Variable | Default | Description |
-|----------|---------|-------------|
-| `OMC_VOICE_LANG` | `en` | Language for the speech text (`en` or `pl`). |
-| `OMC_VOICE_TTS_WAV_CMD` | off; unset, the platform file form (`say -o` on macOS, `espeak-ng -w` on Linux) | Argv template that writes a WAV file, for Telegram voice notes only, with `{text_path}`, `{audio_path}` (the file to write) and `{voice}` (`voice.voiceId` in `.omc-config.json`); run without a shell. It must contain `{audio_path}`. |
-| `OMC_VOICE_STT_URL` | none | OpenAI-compatible `/v1/audio/transcriptions` endpoint. |
-| `OMC_VOICE_TELEGRAM` | off | `1` transcribes Telegram voice messages that reply to a registered session message and injects the text as `[voice] <text>`. Needs reply listening (`OMC_REPLY_ENABLED`), `ffmpeg` and a speech recognizer (`OMC_VOICE_STT_CMD` or `OMC_VOICE_STT_URL`). Messages over 120 seconds or 20 MB are dropped; a recognizer that takes over 60 seconds is abandoned. |
-| `OMC_VOICE_TELEGRAM_REPLY` | off | `1` sends a `session-idle` reply as a Telegram voice note (OGG/Opus, replying to the text message) when the last voice message was delivered to this session within the previous 10 minutes. The voice note goes to the chat and bot of the `session-idle` Telegram config, only when that config is enabled. Needs `ffmpeg` and a file engine (`OMC_VOICE_TTS_WAV_CMD` or the platform default); without `ffmpeg` nothing is sent by voice, and the reason is written to `reply-listener.log` in the state directory. The voice note reads the same reply text as the text message, so it also needs `OMC_NOTIFY_LAST_REPLY=1`. |
