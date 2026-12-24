@@ -7,6 +7,7 @@ export interface CrashEntry {
   exitCode?: number | null;
   message?: string;
   stack?: string;
+  sessionId?: string;
 }
 
 export interface CrashRow {
