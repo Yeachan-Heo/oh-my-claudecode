@@ -692,12 +692,14 @@ describe('limit, resume, restart and lock regressions', () => {
     expect(sentTexts()).toEqual([]);
   });
 
-  it('a second loop on a pane that a live loop drives is refused, and the stored run is left as it is', async () => {
+  it('a second loop on a pane that a live loop drives is refused, and the refusal is stored for its run', async () => {
     const state = newState({ maxIterations: 1 });
     writeFileSync(paneLockPath(ctx.omcRoot, state), `${process.pid} \n`);
     const done = await run(state);
     expect(done.status).toBe('blocked');
     expect(done.reason).toContain('another loop already drives pane %7');
+    expect(readOperateState(ctx.omcRoot, state.id)).toMatchObject({ status: 'blocked', loopPid: null });
+    expect(readOperateState(ctx.omcRoot, state.id)?.reason).toContain('another loop already drives pane %7');
     expect(vi.mocked(sendResumeSequence)).not.toHaveBeenCalled();
     expect(vi.mocked(sendToPaneOutcome)).not.toHaveBeenCalled();
   });
