@@ -125,11 +125,3 @@ export async function runInChildProcess(task: string, payload: unknown, timeoutM
     });
   });
 }
-
-/**
- * Runs inline module source in a worker with the same message protocol and time limit as runInWorker. The source
- * answers `workerData` with `{ ok: true, value }` or `{ ok: false, error }` on its parent port.
- */
-export async function runInEvalWorker(source: string, workerData: unknown, label: string, timeoutMs: number): Promise<unknown> {
-  return waitForWorker(new Worker(source, { eval: true, workerData }), label, timeoutMs);
-}

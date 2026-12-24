@@ -55,6 +55,8 @@ const DISABLE_TOOLS_GROUP_MAP = {
   'secrets': 'secrets',
   'testreport': 'testreport',
   'web': 'web',
+  'info': 'info',
+  'ext': 'ext',
   'tts': 'tts',
 };
 
@@ -88,6 +90,7 @@ const OPT_IN_GROUPS = [
   'secrets',
   'testreport',
   'web',
+  'info',
   'tts',
 ];
 
