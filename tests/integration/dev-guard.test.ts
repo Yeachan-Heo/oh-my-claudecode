@@ -143,7 +143,7 @@ const BLOCKED: string[] = [
   'find /dev -execdir rm {} \\;', 'find /dev -ok rm {} \\;', 'find /dev -okdir rm {} \\;', 'find . -fprint /dev/sda', "find /dev -exec sh -c 'rm {}' \\;",
   'find /dev -exec sed -i s/a/b/ {} +', "rm $'/dev/null'", 'rm /dev/null/', 'sed -l 5 -i s/a/b/ /dev/null', 'sed -sni p /dev/null', "perl -pie 's/a/b/' /dev/null",
   'rm -rf /dev*', 'rm /dev*', 'rm /dev$X', 'rm /dev/$X', "su -c 'rm /dev/null' root", "runuser -c 'rm /dev/null' x", "flock /tmp/lock -c 'rm /dev/null'",
-  'ssh user@host -p 22 "rm /dev/null"', "ssh host <<'EOF'\nrm /dev/null\nEOF", 'rsync x /dev/null', 'rsync -a --delete x/ /dev/foo/', 'link x /dev/null',
+  'ssh user@host -p 22 "rm /dev/null"', "ssh host <<'EOF'\nrm /dev/null\nEOF", 'rsync x /dev/null', 'rsync -a --delete x/ /dev/foo/', 'rsync -a a b --write-batch /dev/sda', 'link x /dev/null',
   'chattr +i /dev/null', 'setfacl -m u:x:rw /dev/null', 'setfattr -n user.x -v y /dev/null', 'sponge /dev/sda', 'echo x | sponge /dev/sda',
   'rm /dev/shm', 'mv /dev/shm /tmp/x', 'chmod 000 /dev/shm', 'cp x /dev/shmx', 'ln -s a /dev/shm/../null',
   // nesting: five levels are followed, beyond the limit a visible /dev path is refused
