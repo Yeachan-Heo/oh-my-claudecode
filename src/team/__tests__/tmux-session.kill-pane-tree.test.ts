@@ -1,5 +1,8 @@
 import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { execFile, spawn, type ChildProcess } from "node:child_process";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { delimiter, join } from "node:path";
 import { promisify } from "node:util";
 
 const tmuxUtilsMocks = vi.hoisted(() => ({
@@ -789,6 +792,59 @@ describe("pane process tree captured first and terminated later (injected depend
     expect((await taggedSleeps("240")).length).toBe(0);
     expect((await taggedSleeps("241")).length).toBe(0);
   }, 30_000);
+});
+
+describe("pane process tree on native Windows (platform win32; powershell is a fake on PATH, no readProcessRecords injected)", () => {
+  const REAL_PLATFORM = Object.getOwnPropertyDescriptor(process, "platform");
+  const realPath = process.env.PATH ?? "";
+  let fakeDir = "";
+
+  /** A powershell on PATH that prints `table`, the rows of the Win32_Process read: `<pid>|<parent pid>|<start ticks>|<name>|<command line>`. */
+  function fakePowershell(table: string): void {
+    writeFileSync(join(fakeDir, "powershell"), `#!/bin/sh\ncat <<'OMC_TABLE'\n${table}OMC_TABLE\n`, { mode: 0o755 });
+  }
+
+  // Identities are the PIDs: the test has no real Windows processes, and each PID keeps one identity in both reads.
+  const processIdentity = (pid: number): string => `win32:${pid}`;
+
+  beforeEach(() => {
+    fakeDir = mkdtempSync(join(tmpdir(), "omc-fake-powershell-"));
+    process.env.PATH = `${fakeDir}${delimiter}${realPath}`;
+    Object.defineProperty(process, "platform", { value: "win32", configurable: true });
+    process.env.OMC_TEAM_KILL_PANE_TREE = "1";
+  });
+
+  afterEach(() => {
+    if (REAL_PLATFORM) Object.defineProperty(process, "platform", REAL_PLATFORM);
+    process.env.PATH = realPath;
+    rmSync(fakeDir, { recursive: true, force: true });
+  });
+
+  it("reads the descendants of the pane root from the Win32_Process table read through powershell", async () => {
+    // 0 is the System Idle Process row; 5000 is unrelated, its parent is not listed.
+    fakePowershell("0|0|||\n4242|100|1000|pwsh.exe|pwsh\n4243|4242|2000|node.exe|node\n4244|4243|3000|node.exe|node\n5000|1|9|explorer.exe|explorer\n");
+    mockPanePid(4242);
+
+    const tree = await capturePaneProcessTree(IDENTITY, "%7", { processIdentity });
+
+    expect(tree?.panePid).toBe(4242);
+    expect(tree?.pids).toEqual([4243, 4244]);
+  });
+
+  it("an orphan that started before the pane root, and everything below it, is never signalled", async () => {
+    // 5000 still names PID 4242 as parent, but it started before the root 4242 did: the number was reused. 5001 started after
+    // 5000, so its own link holds, yet the tree never reaches 5000.
+    fakePowershell("0|0|||\n4242|100|1000|pwsh.exe|pwsh\n4243|4242|2000|node.exe|node\n5000|4242|500|node.exe|node\n5001|5000|600|node.exe|node\n");
+    mockPanePid(4242);
+    const killProcess = vi.fn();
+    const sleep = vi.fn(async () => {});
+
+    const tree = await capturePaneProcessTree(IDENTITY, "%7", { processIdentity });
+    await terminatePaneProcessTree(tree, { processIdentity, killProcess, sleep });
+
+    expect(tree?.pids).toEqual([4243]);
+    expect(new Set(killProcess.mock.calls.map(([pid]) => pid))).toEqual(new Set([4243]));
+  });
 });
 
 describe.skipIf(currentStrictProcessStartIdentity(process.pid) === null)("killOwnedWorkerPane (tmux) and the pane process tree", () => {

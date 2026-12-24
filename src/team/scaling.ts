@@ -106,6 +106,7 @@ import {
   restoreWorktreeRootAgents,
   type TeamWorktreeMode,
 } from "./git-worktree.js";
+import { externalWorkerPushGuardEnv } from "./external-push-guard.js";
 import {
   currentProcessStartIdentity,
   isProcessIdentityDead,
@@ -1449,6 +1450,23 @@ export async function scaleUpOwned(
                 }
               : {}),
           };
+          let guardEnv: Record<string, string>;
+          try {
+            guardEnv = externalWorkerPushGuardEnv({
+              agentType: workerAgentType,
+              cwd: leaderCwd,
+              teamName: sanitized,
+              workerName,
+              worktree: workerCwd,
+              prFlow: extraEnv.OMC_TEAM_PR_FLOW === "1",
+              inherited: extraEnv,
+            });
+          } catch (error) {
+            return await rollbackScaleUp(
+              error instanceof Error ? error.message : String(error),
+            );
+          }
+          Object.assign(extraEnv, guardEnv);
 
           if (worktree) {
             try {
