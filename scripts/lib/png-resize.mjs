@@ -270,6 +270,25 @@ function writeCopy(dir, target, png) {
 }
 
 /**
+ * Whether downscaledReadInput would copy this Read: the same tests up to the decode, with nothing written and no pixels decoded. The hook asks it before the
+ * organization policy check, so that check runs only for a PNG above the bound by its header. A PNG that the decode then refuses (interlaced, 16-bit, tRNS)
+ * still gets the check and no copy. False for everything else, and on any error.
+ */
+export function isDownscaleCandidate({ toolName, toolInput, cwd, env = process.env }) {
+  if (env.OMC_IMAGE_DOWNSCALE !== '1' || toolName !== 'Read') return false;
+  const input = toolInput && typeof toolInput === 'object' ? toolInput : {};
+  if (typeof input.file_path !== 'string' || input.file_path === '' || input.offset !== undefined || input.limit !== undefined) return false;
+  const original = isAbsolute(input.file_path) ? input.file_path : resolve(cwd || process.cwd(), input.file_path);
+  try {
+    const stats = statSync(original);
+    if (!stats.isFile() || stats.size > MAX_SOURCE_BYTES) return false;
+    const size = pngSize(readPngHeader(original));
+    return Boolean(size) && Math.max(size.width, size.height) > imageMaxPx(env.OMC_IMAGE_MAX_PX);
+  } catch {
+    return false;
+  }
+}
+/**
  * The input of a full Read of a PNG whose longer side is above OMC_IMAGE_MAX_PX: the copy with that bound is written under
  * `<stateDir>/images/<sha12>.png` (sha12 of the bound and the bytes; a regular file already there is reused). Returns
  * { toolInput, original, from, to }: toolInput is the Read input with `file_path` pointing at the copy, original the resolved source path, from and to
