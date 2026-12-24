@@ -10,7 +10,7 @@ import { decodedWordValue, tokenizeBash, walkBashParts } from './shell-parse.mjs
 import { EFFECT_ACCEPT_RULES_FILE, findProtectedRule, isEffectRulesWrite, isGuardedToolName, loadEffectAcceptRules } from './effect-accept.mjs';
 
 const WRITE_TOOLS = new Set(['Write', 'Edit', 'MultiEdit', 'NotebookEdit']);
-const SHELL_TOOLS = new Set(['Bash', 'PowerShell']);
+const SHELL_TOOLS = new Set(['Bash', 'PowerShell', 'Monitor']);
 /** A tool name that can rewrite a path, including ast_grep_replace and an MCP write tool. */
 const MUTATING_TOOL = /(write|edit|replace|patch|delete|remove|move|rename|apply|append|create)/i;
 /**
