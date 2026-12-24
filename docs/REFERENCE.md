@@ -1470,7 +1470,7 @@ Chat commands (only from a sender in `allowFrom`):
 - `/session close [name]` stops routing to the task. Its pane keeps running; close it in tmux.
 - `/approve [name]` and `/deny [name]` answer the pending approval of the selected or the named task.
 
-A task remembers the tmux server (pid and start time) and the pane it runs in. When that pane is gone (its window was closed, or tmux was restarted), the sender gets a reply, the task is closed, and the text is not sent. Command replies are sent on Telegram, Discord, Slack and ntfy (its publish topic only); the other chat adapters run the command and only log that no reply was sent. A text sent before a command reaches the task that was selected when the text was sent. Tasks are stored in `chat-tasks.json` in the global OMC state root.
+A task remembers the tmux server (pid and start time) and the pane it runs in. When that pane is gone (its window was closed, or tmux was restarted), the sender gets a reply, the task is closed, and the text is not sent. Command replies are sent on Telegram, Discord, Slack, Feishu/Lark (as a reply to the command message) and ntfy (its publish topic only); the other chat adapters run the command and only log that no reply was sent. A text sent before a command reaches the task that was selected when the text was sent. Tasks are stored in `chat-tasks.json` in the global OMC state root.
 
 ### `omc gui install`
 
