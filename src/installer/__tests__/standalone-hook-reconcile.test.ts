@@ -44,7 +44,7 @@ function writeCompletePluginPayload(root: string): void {
 
 function shippedStandaloneHookPayload(filename: string, location: 'hooks' | 'hooks/lib'): string {
   if (location === 'hooks') {
-    if (filename === 'find-node.sh') {
+    if (filename === 'find-node.sh' || filename === 'workflow-drift-guard.mjs') {
       return readFileSync(join(process.cwd(), 'scripts', filename), 'utf-8');
     }
     return readFileSync(join(process.cwd(), 'templates', 'hooks', filename), 'utf-8');
@@ -73,10 +73,10 @@ const STANDALONE_HOOK_LIB_FILES = [
   'effect-guard.mjs',
   'model-routing-override-message.mjs',
   'patch-targets.mjs',
-  'plan-turn-guard.mjs',
   'precompact-publisher.mjs',
   'precompact-restore.mjs',
   'regular-file.mjs',
+  'research-gate.mjs',
   'session-guard.mjs',
   'shell-options.mjs',
   'shell-parse.mjs',
@@ -87,6 +87,9 @@ const STANDALONE_HOOK_LIB_FILES = [
   'stdin.mjs',
   'utf8-bom.mjs',
   'windows-search.mjs',
+  'whats-new-manifest.mjs',
+  'whats-new-notice.mjs',
+  'work-context.mjs',
   'workflow-profile-runtime.mjs',
   'workflow-stage-prompts.mjs',
 ];
@@ -179,6 +182,11 @@ describe('install() standalone hook reconciliation', () => {
     }
   });
 
+  it('lists the same helper files as the installer constant, so a later edit of either one fails here', async () => {
+    const installer = await loadInstaller();
+    expect([...STANDALONE_HOOK_LIB_FILES].sort()).toEqual([...installer.STANDALONE_HOOK_LIB_FILES].sort());
+  });
+
   it('wires the opt-in beads hint into the standalone SessionStart hook with and without a workspace marker', async () => {
     const { install } = await loadInstaller();
     const result = install({ force: true, skipClaudeCheck: true, skipHud: true });
@@ -257,7 +265,7 @@ describe('install() standalone hook reconciliation', () => {
     }
 
     expect(importedHelpers.size).toBeGreaterThan(0);
-    // A helper imports other helpers (plan-turn-guard.mjs imports regular-file.mjs): the closure is what the hook needs at run time.
+    // A helper imports other helpers (work-context.mjs imports regular-file.mjs): the closure is what the hook needs at run time.
     const pending = [...importedHelpers];
     const closure = new Set<string>();
     while (pending.length > 0) {
@@ -777,6 +785,20 @@ describe('install() plugin-provided hook deduplication (#2252)', () => {
     expect(readFileSync(join(hooksDir, 'notify-mac.sh'), 'utf-8')).toBe('user hook');
     expect(readFileSync(join(hooksLibDir, 'user-helper.mjs'), 'utf-8')).toBe('user helper');
     expect(readFileSync(join(hooksDir, 'attention', 'notify.mjs'), 'utf-8')).toBe('user nested hook');
+  });
+
+  it('keeps a workflow-drift-guard.mjs copy that differs from the shipped file', async () => {
+    setupPluginWithHooks();
+
+    const hooksDir = join(testClaudeDir, 'hooks');
+    mkdirSync(hooksDir, { recursive: true });
+    writeFileSync(join(hooksDir, 'workflow-drift-guard.mjs'), 'user guard');
+
+    const { install } = await loadInstaller();
+    const result = install({ force: true, skipClaudeCheck: true });
+
+    expect(result.success).toBe(true);
+    expect(readFileSync(join(hooksDir, 'workflow-drift-guard.mjs'), 'utf-8')).toBe('user guard');
   });
 
   it('preserves helpers when a default-format standalone OMC hook remains active in plugin mode', async () => {

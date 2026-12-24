@@ -1,12 +1,11 @@
 import { execFileSync } from 'child_process';
-import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
 import { describe, expect, it } from 'vitest';
 
 const ROOT = process.cwd();
 const SCRIPT = join(ROOT, 'scripts', 'workflow-drift-guard.mjs');
-const TEMPLATE = join(ROOT, 'templates', 'hooks', 'workflow-drift-guard.mjs');
 const QUESTION_REASON_MARKERS = ['AskUserQuestion', 'allowOther'];
 const AMBIENT_PARENT_LANE_SENTINEL = 'OMC_WORKFLOW_DRIFT_GUARD_AMBIENT_LANE';
 const QUESTION_EXEMPT_ON = { OMC_DRIFT_GUARD_QUESTION_EXEMPT: '1' };
@@ -64,7 +63,7 @@ function restoreEnvironment(name: 'DISABLE_OMC' | 'OMC_SKIP_HOOKS', value: strin
 }
 
 describe('workflow-drift-guard Stop hook', () => {
-  it('has one exact Stop registration and byte-identical source/template scripts', () => {
+  it('has one exact Stop registration, and no standalone template copy', () => {
     const manifest = JSON.parse(readFileSync(join(ROOT, 'hooks', 'hooks.json'), 'utf8')) as {
       hooks: Record<string, Array<{ hooks?: Array<{ type?: string; command?: string; args?: string[]; timeout?: number }> }>>;
     };
@@ -90,7 +89,7 @@ describe('workflow-drift-guard Stop hook', () => {
         '${CLAUDE_PLUGIN_ROOT}/scripts/workflow-drift-guard.mjs',
       ],
     }]);
-    expect(readFileSync(SCRIPT).equals(readFileSync(TEMPLATE))).toBe(true);
+    expect(existsSync(join(ROOT, 'templates', 'hooks', 'workflow-drift-guard.mjs'))).toBe(false);
   });
 
   it('uses canonical current-message evidence and preserves aliases', () => {
@@ -850,11 +849,11 @@ describe('workflow-drift-guard Stop hook', () => {
   });
 
   it('does not load the plan turn guard module unless OMC_PLAN_TURN_GUARD=1, and fails open when it cannot load', () => {
-    // A standalone hooks/lib copy whose plan-turn-guard.mjs throws at load, as the state-lock bridge does on a version mismatch.
+    // A hooks directory whose plan-turn-guard.mjs throws at load, as the state-lock bridge does on a version mismatch.
     const hooksDir = mkdtempSync(join(tmpdir(), 'omc-workflow-drift-broken-lib-'));
     mkdirSync(join(hooksDir, 'lib'), { recursive: true });
-    writeFileSync(join(hooksDir, 'workflow-drift-guard.mjs'), readFileSync(TEMPLATE));
-    for (const name of ['stdin.mjs', 'windows-search.mjs', 'completion-claim.mjs']) {
+    writeFileSync(join(hooksDir, 'workflow-drift-guard.mjs'), readFileSync(SCRIPT));
+    for (const name of ['stdin.mjs', 'windows-search.mjs', 'completion-claim.mjs', 'stop-primary.mjs']) {
       writeFileSync(join(hooksDir, 'lib', name), readFileSync(join(ROOT, 'scripts', 'lib', name)));
     }
     writeFileSync(join(hooksDir, 'lib', 'plan-turn-guard.mjs'), "throw new Error('bridge identity mismatch');\n");

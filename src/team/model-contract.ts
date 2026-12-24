@@ -1,6 +1,8 @@
 import { spawnSync } from 'child_process';
 import { realpathSync } from 'fs';
-import { isAbsolute, normalize, sep, win32 as win32Path } from 'path';
+import { existsSync } from 'fs';
+import { homedir } from 'os';
+import { isAbsolute, join, normalize, resolve, sep, win32 as win32Path } from 'path';
 import { validateTeamName } from './team-name.js';
 import { normalizeToCcAlias } from '../features/delegation-enforcer.js';
 import { isBedrock, isVertexAI, isProviderSpecificModelId } from '../config/models.js';
@@ -9,8 +11,12 @@ import { isWorkerBinaryAttestation } from './binary-attestation.js';
 import { isDefaultClaudeConfigDirPath } from '../installer/mcp-registry.js';
 import type { WorkerLaunchDescriptor } from './types.js';
 import type { ExternalModelsDefaults } from '../shared/types.js';
+import { isBuiltinAgentType, type BuiltinAgentType, type CustomProviderName } from './providers.js';
+import { extractOpenhandsAnswer } from '../../scripts/lib/provider-args.mjs';
+import { customProviderFingerprint, getCustomProviderContract } from './custom-providers.js';
+import { parseCodexJsonlOutput } from './cli-output-parsers.js';
 
-export type CliAgentType = 'claude' | 'codex' | 'gemini' | 'cursor' | 'grok' | 'antigravity';
+export type CliAgentType = BuiltinAgentType | CustomProviderName;
 
 export interface CliAgentContract {
   agentType: CliAgentType;
@@ -237,7 +243,7 @@ export function shouldUseClaudeBareMode(env: NodeJS.ProcessEnv = process.env): b
   return typeof env.ANTHROPIC_API_KEY === 'string' && env.ANTHROPIC_API_KEY.trim().length > 0;
 }
 
-const CONTRACTS: Record<CliAgentType, CliAgentContract> = {
+const CONTRACTS: Record<BuiltinAgentType, CliAgentContract> = {
   claude: {
     agentType: 'claude',
     binary: 'claude',
@@ -280,24 +286,8 @@ const CONTRACTS: Record<CliAgentType, CliAgentContract> = {
       }
       return [...args, ...extraFlags];
     },
-    parseOutput(rawOutput: string): string {
-      // Codex outputs JSONL — extract the last assistant message
-      const lines = rawOutput.trim().split('\n').filter(Boolean);
-      for (let i = lines.length - 1; i >= 0; i--) {
-        try {
-          const parsed = JSON.parse(lines[i]);
-          if (parsed.type === 'message' && parsed.role === 'assistant') {
-            return parsed.content ?? rawOutput;
-          }
-          if (parsed.type === 'result' || parsed.output) {
-            return parsed.output ?? parsed.result ?? rawOutput;
-          }
-        } catch {
-          // not JSON, skip
-        }
-      }
-      return rawOutput.trim();
-    },
+    // Codex outputs JSONL — extract the last assistant message
+    parseOutput: parseCodexJsonlOutput,
   },
   gemini: {
     agentType: 'gemini',
@@ -381,10 +371,57 @@ const CONTRACTS: Record<CliAgentType, CliAgentContract> = {
       return rawOutput.trim();
     },
   },
+  // Hermes docs (MIT) describe opencode as a TUI with its own model config; the TUI stays up, so it is a persistent pane.
+  opencode: {
+    agentType: 'opencode',
+    binary: 'opencode',
+    installInstructions: 'Install the opencode CLI, configure its model, and set its permission rules in its own config (the launch passes no permission flag); then verify with `opencode --version`.',
+    supportsPromptMode: false,
+    buildLaunchArgs(model?: string, _reasoningEffort?: string, extraFlags: string[] = []): string[] {
+      return [...(model ? ['--model', model] : []), ...extraFlags];
+    },
+    parseOutput(rawOutput: string): string {
+      return rawOutput.trim();
+    },
+  },
+  // blackbox is interactive; --yolo approves its actions, as it does for the other providers.
+  blackbox: {
+    agentType: 'blackbox',
+    binary: 'blackbox',
+    installInstructions: 'Install the Blackbox CLI with `npm install -g @blackbox_ai/blackbox-cli`, run `blackbox configure`, then verify with `blackbox --version`.',
+    supportsPromptMode: false,
+    buildLaunchArgs(model?: string, _reasoningEffort?: string, extraFlags: string[] = []): string[] {
+      refuseModelOption('blackbox', model);
+      return ['--yolo', ...extraFlags];
+    },
+    parseOutput(rawOutput: string): string {
+      return rawOutput.trim();
+    },
+  },
+  // openhands runs one task per `-t` call; its JSON stream ends with a FinishAction whose message is the answer.
+  openhands: {
+    agentType: 'openhands',
+    binary: 'openhands',
+    installInstructions: 'Install OpenHands with `uv tool install openhands --python 3.12`, configure it with `openhands` (it writes agent_settings.json under ~/.openhands, or under OPENHANDS_PERSISTENCE_DIR when set), then verify with `openhands --version`.',
+    supportsPromptMode: true,
+    promptModeFlag: '-t',
+    buildLaunchArgs(model?: string, _reasoningEffort?: string, extraFlags: string[] = []): string[] {
+      refuseModelOption('openhands', model);
+      return ['--headless', '--json', '--exit-without-confirmation', ...extraFlags];
+    },
+    parseOutput(rawOutput: string): string {
+      return extractOpenhandsAnswer(rawOutput) ?? rawOutput.trim();
+    },
+  },
 };
 
+/** Contract of a built-in provider or of a registered custom provider; undefined for any other name. */
+function contractFor(agentType: CliAgentType): CliAgentContract | undefined {
+  return isBuiltinAgentType(agentType) ? CONTRACTS[agentType] : getCustomProviderContract(agentType);
+}
+
 export function getContract(agentType: CliAgentType): CliAgentContract {
-  const contract = CONTRACTS[agentType];
+  const contract = contractFor(agentType);
   if (!contract) {
     throw new Error(`Unknown agent type: ${agentType}. Supported: ${Object.keys(CONTRACTS).join(', ')}`);
   }
@@ -399,7 +436,11 @@ export function getContract(agentType: CliAgentType): CliAgentContract {
 
 /** Return the provider's executable name without applying runtime policy gates. */
 export function getCliBinaryName(agentType: CliAgentType): string {
-  return CONTRACTS[agentType].binary;
+  const contract = contractFor(agentType);
+  if (!contract) {
+    throw new Error(`Unknown agent type: ${agentType}`);
+  }
+  return contract.binary;
 }
 
 function validateBinaryRef(binary: string): void {
@@ -473,10 +514,50 @@ export function validateCliAvailable(agentType: CliAgentType): void {
       `CLI agent '${agentType}' not found. ${contract.installInstructions}`
     );
   }
+  if (agentType === 'openhands') assertOpenhandsSettings();
+}
+
+/**
+ * OPENHANDS_PERSISTENCE_DIR resolved against the leader's cwd. The preflight and the worker both take this path: the worker may
+ * start elsewhere, and its launch environment carries no other copy of a relative value.
+ */
+function openhandsPersistenceDir(env: NodeJS.ProcessEnv): string | undefined {
+  const value = env.OPENHANDS_PERSISTENCE_DIR?.trim();
+  return value ? resolve(value) : undefined;
+}
+
+/** The settings file OpenHands CLI reads its model and key from: the persistence directory when set, else ~/.openhands. */
+function openhandsSettingsPath(): string {
+  return join(openhandsPersistenceDir(process.env) ?? join(homedir(), '.openhands'), 'agent_settings.json');
+}
+
+/**
+ * Workers receive no LLM_* variables (the launch allow-list does not carry them), so openhands must find its
+ * model in its own settings file. Without the file it waits for input.
+ */
+function assertOpenhandsSettings(): void {
+  const settings = openhandsSettingsPath();
+  if (!existsSync(settings)) {
+    throw new Error(
+      `CLI agent 'openhands' needs ${settings} (its model and key); workers do not receive LLM_MODEL. ` +
+      `Create the file with openhands, then start the team again.`,
+    );
+  }
+}
+
+/** blackbox and openhands take no model option from OMC; a configured model is refused, never dropped. */
+function refuseModelOption(agentType: 'blackbox' | 'openhands', model: string | undefined): void {
+  if (!model) return;
+  throw new Error(
+    `CLI agent '${agentType}' takes no model option from OMC; its CLI picks the model from its own configuration. Remove the model.`,
+  );
 }
 
 export function resolveValidatedBinaryPath(agentType: CliAgentType): string {
   const contract = getContract(agentType);
+  // Scale-up and the fresh-launch preflight reach openhands here, not through validateCliAvailable.
+  // The settings check runs first: it needs no PATH probe, and a binary in a temp dir is refused by the trust check below.
+  if (agentType === 'openhands') assertOpenhandsSettings();
   return resolveCliBinaryPath(contract.binary);
 }
 
@@ -487,6 +568,8 @@ export function buildLaunchArgs(agentType: CliAgentType, config: WorkerLaunchCon
 export function buildWorkerArgv(agentType: CliAgentType, config: WorkerLaunchConfig): string[] {
   validateTeamName(config.teamName);
   const contract = getContract(agentType);
+  // A custom provider's binary is trusted only through the same PATH check as the
+  // launch preflight: a binary that resolves into the untrusted-location list is refused.
   const binary = config.resolvedBinaryPath
     ? (() => {
         validateBinaryRef(config.resolvedBinaryPath);
@@ -495,7 +578,9 @@ export function buildWorkerArgv(agentType: CliAgentType, config: WorkerLaunchCon
         }
         return config.resolvedBinaryPath;
       })()
-    : resolveBinaryPath(contract.binary);
+    : isBuiltinAgentType(agentType)
+      ? resolveBinaryPath(contract.binary)
+      : resolveCliBinaryPath(contract.binary);
   const args = buildLaunchArgs(agentType, config);
   return [binary, ...args];
 }
@@ -515,7 +600,22 @@ export function validateWorkerLaunchDescriptor(value: unknown): WorkerLaunchDesc
   if (isWorkerDescriptorTrustCheckEnabled() && isUntrustedBinaryLocation(descriptor.binary)) {
     throw new Error(`Worker launch descriptor binary '${descriptor.binary}' is in an untrusted location`);
   }
-  getContract(descriptor.provider as CliAgentType);
+  const provider = descriptor.provider as CliAgentType;
+  getContract(provider);
+  // A custom provider's launch is bound to the entry it was built from: resuming after the
+  // entry changed would launch a different command than the one the team recorded.
+  let providerConfigSha256: string | undefined;
+  if (!isBuiltinAgentType(provider)) {
+    if (descriptor.provider_config_sha256 !== customProviderFingerprint(provider)) {
+      throw new Error(
+        `provider_config_changed: team.customProviders.${provider} changed since this worker launched`,
+      );
+    }
+    providerConfigSha256 = descriptor.provider_config_sha256;
+  }
+  if (isWorkerDescriptorTrustCheckEnabled() && isUntrustedBinaryLocation(descriptor.binary)) {
+    throw new Error(`Worker launch descriptor binary '${descriptor.binary}' is in an untrusted location`);
+  }
   const args = descriptor.provider === 'cursor'
     ? [
         '--force',
@@ -525,10 +625,11 @@ export function validateWorkerLaunchDescriptor(value: unknown): WorkerLaunchDesc
     : [...descriptor.args];
   return {
     schema_version: 1,
-    provider: descriptor.provider as CliAgentType,
+    provider,
     model: descriptor.model,
     binary: descriptor.binary,
     args,
+    ...(providerConfigSha256 !== undefined ? { provider_config_sha256: providerConfigSha256 } : {}),
     ...(descriptor.binary_attestation ? { binary_attestation: descriptor.binary_attestation } : {}),
   };
 }
@@ -545,6 +646,7 @@ export function buildValidatedWorkerLaunchDescriptor(
     model: config.model ?? null,
     binary,
     args: [...args, ...appendedArgs],
+    ...(isBuiltinAgentType(agentType) ? {} : { provider_config_sha256: customProviderFingerprint(agentType) }),
   });
 }
 
@@ -581,12 +683,17 @@ const WORKER_MODEL_ENV_ALLOWLIST = [
   'HERDR_BIN_PATH',
 ] as const;
 
-// The account session of the lead (the seven keys that provider-accounts-launch adds to its settings file, ANTHROPIC_BASE_URL is
-// in the shared list): a Claude worker of the account pool joins the same gateway session. The client token is a gateway token, not an account key.
 const CLAUDE_WORKER_ENV_ALLOWLIST = [
   'CLAUDE_CONFIG_DIR',
   'CLAUDE_SECURESTORAGE_CONFIG_DIR',
   'CLAUDE_CODE_EFFORT_LEVEL',
+] as const;
+
+// The account session of the lead (the keys that provider-accounts-launch adds to its settings file; ANTHROPIC_BASE_URL is in the shared list):
+// a Claude worker of the account pool joins the same gateway session. Only when the lead is that session (the pool marker): otherwise these
+// variables are the lead's own (a corporate proxy header, a state directory of its own) and stay with it. The client token is a gateway token,
+// not an account key.
+const ACCOUNT_SESSION_ENV_ALLOWLIST = [
   'ANTHROPIC_CUSTOM_HEADERS',
   'OMC_ACCOUNT_POOL',
   'OMC_ALLOW_LOOPBACK_PROXY_PORT',
@@ -636,6 +743,15 @@ export function getWorkerEnv(
         workerEnv[key] = value;
       }
     }
+    // The account session list is iterated on its own, as a literal list: the env inventory scanner reads literal lists only.
+    if (env.OMC_ACCOUNT_POOL === 'anthropic') {
+      for (const key of ACCOUNT_SESSION_ENV_ALLOWLIST) {
+        const value = env[key];
+        if (typeof value === 'string' && value.length > 0) {
+          workerEnv[key] = value;
+        }
+      }
+    }
     // A lead started by the provider launcher has its config directory in OMC_CLAUDE_CONFIG_DIR: CLAUDE_CONFIG_DIR is scrubbed from its
     // subprocesses. The worker takes it from there, as src/utils/config-dir.ts does, but only when it is not the default ~/.claude: with the
     // variable set to the default, the worker would read <dir>/.claude.json instead of ~/.claude.json (see mcp-registry.ts).
@@ -643,6 +759,11 @@ export function getWorkerEnv(
     if (workerEnv.CLAUDE_CONFIG_DIR === undefined && typeof leadConfigDir === 'string' && leadConfigDir.length > 0 && !isDefaultClaudeConfigDirPath(leadConfigDir)) {
       workerEnv.CLAUDE_CONFIG_DIR = leadConfigDir;
     }
+  }
+
+  if (agentType === 'openhands') {
+    const persistenceDir = openhandsPersistenceDir(env);
+    if (persistenceDir) workerEnv.OPENHANDS_PERSISTENCE_DIR = persistenceDir;
   }
 
   return workerEnv;
@@ -726,12 +847,17 @@ export function resolveDefaultWorkerModel(
   defaults?: ExternalModelsDefaults,
 ): string | undefined {
   if (agentType === 'claude') return resolveClaudeWorkerModel(env);
-  const providerConfigKeys: Record<Exclude<CliAgentType, 'claude'>, keyof ExternalModelsDefaults> = {
+  // A custom provider has no configured default model; its model comes from the role routing.
+  if (!isBuiltinAgentType(agentType)) return undefined;
+  // blackbox and openhands take no model option from OMC, so they have no default model key.
+  if (agentType === 'blackbox' || agentType === 'openhands') return undefined;
+  const providerConfigKeys: Record<Exclude<BuiltinAgentType, 'claude' | 'blackbox' | 'openhands'>, keyof ExternalModelsDefaults> = {
     codex: 'codexModel',
     gemini: 'geminiModel',
     antigravity: 'antigravityModel',
     grok: 'grokModel',
     cursor: 'cursorModel',
+    opencode: 'opencodeModel',
   };
   const configuredValue = defaults?.[providerConfigKeys[agentType]];
   const configured = typeof configuredValue === 'string' ? configuredValue.trim() : undefined;
@@ -753,7 +879,7 @@ export function resolveDefaultWorkerModel(
 export function normalizeExternalModelsDefaults(defaults?: ExternalModelsDefaults): ExternalModelsDefaults | undefined {
   if (!defaults || typeof defaults !== 'object') return undefined;
   const normalized: ExternalModelsDefaults = {};
-  for (const key of ['codexModel', 'geminiModel', 'grokModel', 'antigravityModel', 'cursorModel'] as const) {
+  for (const key of ['codexModel', 'geminiModel', 'grokModel', 'antigravityModel', 'cursorModel', 'opencodeModel'] as const) {
     const value = defaults[key];
     if (typeof value === 'string' && value.trim()) normalized[key] = value.trim();
   }
@@ -772,6 +898,7 @@ export function resolveExternalModelsDefaults(
   for (const [provider, key] of [
     ['CODEX', 'codexModel'], ['GEMINI', 'geminiModel'], ['GROK', 'grokModel'],
     ['CURSOR', 'cursorModel'], ['ANTIGRAVITY', 'antigravityModel'],
+    ['OPENCODE', 'opencodeModel'],
   ] as const) {
     if (normalized[key]) continue;
     const value = [env[`OMC_EXTERNAL_MODELS_DEFAULT_${provider}_MODEL`], env[`OMC_${provider}_DEFAULT_MODEL`]]

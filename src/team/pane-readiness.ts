@@ -1,4 +1,5 @@
 import type { CliAgentType } from './model-contract.js';
+import { isBuiltinAgentType, type BuiltinAgentType } from './providers.js';
 
 export type PaneTrustPromptKind =
   | 'directory'
@@ -81,7 +82,7 @@ const SHARED_PATTERNS = {
   startupActivity: null,
 } as const satisfies ProviderPanePatterns;
 
-export const PANE_PATTERNS: Readonly<Record<CliAgentType, ProviderPanePatterns>> = {
+export const PANE_PATTERNS: Readonly<Record<BuiltinAgentType, ProviderPanePatterns>> = {
   claude: {
     ...SHARED_PATTERNS,
     trustKinds: ['claude_directory', ...SHARED_PATTERNS.trustKinds],
@@ -104,6 +105,9 @@ export const PANE_PATTERNS: Readonly<Record<CliAgentType, ProviderPanePatterns>>
   // `grok -p` 2.0.13 at xhigh drew a blank pane for its whole ~20s run.
   grok: { ...SHARED_PATTERNS, startupActivity: 'live_process' },
   antigravity: SHARED_PATTERNS,
+  opencode: SHARED_PATTERNS,
+  blackbox: SHARED_PATTERNS,
+  openhands: SHARED_PATTERNS,
 };
 
 // A caller that does not know the provider accepts every provider's trust dialog.
@@ -118,12 +122,12 @@ const UNKNOWN_PROVIDER_PATTERNS: ProviderPanePatterns = {
   ],
 };
 
-// A provider name outside the table, such as one cast from stored team state,
-// gets the shared patterns, which is how the checks read it before the table:
-// only the shared trust dialogs, busy markers and prompt.
+// A provider name outside the table, such as a registered custom provider or one
+// cast from stored team state, gets the shared patterns: only the shared trust
+// dialogs, busy markers and prompt.
 function patternsFor(provider: CliAgentType | undefined): ProviderPanePatterns {
   if (provider === undefined) return UNKNOWN_PROVIDER_PATTERNS;
-  return Object.hasOwn(PANE_PATTERNS, provider) ? PANE_PATTERNS[provider] : SHARED_PATTERNS;
+  return isBuiltinAgentType(provider) ? PANE_PATTERNS[provider] : SHARED_PATTERNS;
 }
 
 function paneLines(captured: string): string[] {
