@@ -9,8 +9,8 @@ import {
   realpathSync,
   renameSync,
   rmSync,
+  statSync,
   symlinkSync,
-  truncateSync,
   utimesSync,
   writeFileSync,
 } from 'node:fs';
@@ -20,8 +20,8 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import type { TempEntry } from '../../scripts/lib/temp-tracker.mjs';
 import {
   classifyTempFile,
-  deleteDeepCandidates,
   forgetTempPath,
+  markTempRewrite,
   readTempTracked,
   recordTempFile,
   sweepTempCleanup,
@@ -35,33 +35,12 @@ import { runForegroundSessionEndCleanup } from '../hooks/session-end/index.js';
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 
-let root: string;
-let stateDir: string;
-
-function makeFile(name: string, dir = join(root, 'work')): string {
-  mkdirSync(dir, { recursive: true });
-  const file = join(dir, name);
-  writeFileSync(file, 'x');
-  return file;
-}
-
-// A git project, so the state root resolves to <project>/.omc the same way in the hooks and in the TypeScript code.
-function initProject(dir: string): void {
-  mkdirSync(dir, { recursive: true });
-  execFileSync('git', ['init', '-q'], { cwd: dir });
-}
-
-function sessionFile(sessionId: string): string {
-  return join(stateDir, 'sessions', sessionId, 'temp-tracked.json');
-}
-
-function entriesOf(sessionId: string): TempEntry[] {
-  return existsSync(sessionFile(sessionId)) ? readTempTracked(sessionFile(sessionId)).entries : [];
-}
-
 const ATOMIC_WRITE = fileURLToPath(new URL('../../scripts/lib/atomic-write.mjs', import.meta.url));
 
-/** Holds the state lock of `file` in a child process until the returned function is called. */
+/**
+ * Starts a second process that holds the mutation lock of `file` (the session file) until the returned function is called.
+ * The lock is re-entrant inside one process, so a lock held by the test itself would not block the code under test.
+ */
 async function holdLockInOtherProcess(file: string): Promise<() => void> {
   const dir = mkdtempSync(join(root, 'holder-'));
   const script = join(dir, 'hold-lock.mjs');
@@ -90,6 +69,101 @@ async function holdLockInOtherProcess(file: string): Promise<() => void> {
     writeFileSync(release, '');
     child.kill();
   };
+}
+
+describe('tracking state is written under the session lock', () => {
+  it('forgetTempPath keeps the row while another process holds the lock of the session file', async () => {
+    const file = makeFile('test_locked_forget.py');
+    expect(trackTempFile({ stateDir, sessionId: 'lockF', filePath: file })).toBe(true);
+    const release = await holdLockInOtherProcess(sessionFile('lockF'));
+    try {
+      expect(forgetTempPath({ stateDir, filePath: file })).toBe(0);
+      expect(entriesOf('lockF').map((entry) => entry.path)).toEqual([realpathSync(file)]);
+    } finally {
+      release();
+    }
+  }, 30000);
+
+  it('sweepTempCleanup deletes no due file while another process holds the lock of its session file', async () => {
+    const file = makeFile('test_locked_sweep.py');
+    const now = new Date().toISOString();
+    writeTempTrackedRows('lockS', [{ path: realpathSync(file), inode: statSync(file).ino, size: 1, category: 'test', trackedAt: now, sessionId: 'lockS' }], now);
+    const release = await holdLockInOtherProcess(sessionFile('lockS'));
+    try {
+      const result = sweepTempCleanup({ stateDir, endingSessionId: 'another-session' });
+      expect(result.deleted).toEqual([]);
+      expect(existsSync(file)).toBe(true);
+    } finally {
+      release();
+    }
+  }, 30000);
+
+  it('trackTempFile writes no row while another process holds the lock of its session file', async () => {
+    const file = makeFile('test_locked_track.py');
+    mkdirSync(join(stateDir, 'sessions', 'lockT'), { recursive: true });
+    const release = await holdLockInOtherProcess(sessionFile('lockT'));
+    try {
+      expect(trackTempFile({ stateDir, sessionId: 'lockT', filePath: file })).toBe(false);
+      expect(entriesOf('lockT')).toEqual([]);
+    } finally {
+      release();
+    }
+  }, 30000);
+
+  it('markTempRewrite puts no mark on the row while another process holds the lock of its session file', async () => {
+    const file = makeFile('test_locked_mark.py');
+    expect(trackTempFile({ stateDir, sessionId: 'lockM', filePath: file })).toBe(true);
+    const release = await holdLockInOtherProcess(sessionFile('lockM'));
+    try {
+      markTempRewrite({ stateDir, sessionId: 'lockM', toolName: 'Edit', toolInput: { file_path: file }, toolUseId: 'u1' });
+      expect(entriesOf('lockM').map((entry) => entry.rewriteTag)).toEqual([undefined]);
+    } finally {
+      release();
+    }
+  }, 30000);
+});
+
+describe('markTempRewrite on a file that left the tracked scope', () => {
+  it('clears the mark of the row instead of throwing once the folder of the file holds a git repository', () => {
+    const file = makeFile('test_left_scope.py');
+    expect(trackTempFile({ stateDir, sessionId: 'scope', filePath: file })).toBe(true);
+    markTempRewrite({ stateDir, sessionId: 'scope', toolName: 'Edit', toolInput: { file_path: file }, toolUseId: 'u1' });
+    expect(entriesOf('scope').map((entry) => entry.rewriteTag)).toEqual(['u1']);
+    initProject(join(root, 'work'));
+
+    markTempRewrite({ stateDir, sessionId: 'scope', toolName: 'Edit', toolInput: { file_path: file }, toolUseId: 'u2' });
+
+    expect(entriesOf('scope').map((entry) => entry.rewriteTag)).toEqual([undefined]);
+  });
+});
+
+/** Writes the session file of `sessionId` with the given rows and an ended mark, as a previous session end would. */
+function writeTempTrackedRows(sessionId: string, entries: TempEntry[], endedAt: string): void {
+  writeTempTracked(sessionFile(sessionId), { endedAt, entries });
+}
+
+let root: string;
+let stateDir: string;
+
+function makeFile(name: string, dir = join(root, 'work')): string {
+  mkdirSync(dir, { recursive: true });
+  const file = join(dir, name);
+  writeFileSync(file, 'x');
+  return file;
+}
+
+// A git project, so the state root resolves to <project>/.omc the same way in the hooks and in the TypeScript code.
+function initProject(dir: string): void {
+  mkdirSync(dir, { recursive: true });
+  execFileSync('git', ['init', '-q'], { cwd: dir });
+}
+
+function sessionFile(sessionId: string): string {
+  return join(stateDir, 'sessions', sessionId, 'temp-tracked.json');
+}
+
+function entriesOf(sessionId: string): TempEntry[] {
+  return existsSync(sessionFile(sessionId)) ? readTempTracked(sessionFile(sessionId)).entries : [];
 }
 
 beforeEach(() => {
@@ -675,6 +749,27 @@ describe('sweepTempCleanup', () => {
   });
 });
 
+describe('markTempRewrite', () => {
+  it('does not throw, marks no row and keeps the file when a tracked file no longer classifies as a temp file', () => {
+    // A .git entry appears in the file's folder, so classifyTempFile refuses the file and dropReason takes its out-of-scope branch.
+    // That branch needs the temp root the call passes; without it, realpathOr(undefined) throws a TypeError.
+    const file = makeFile('tmp_rewrite.txt');
+    trackTempFile({ stateDir, sessionId: 'sRewrite', filePath: file });
+    expect(entriesOf('sRewrite')).toHaveLength(1);
+    const before = lstatSync(file);
+    mkdirSync(join(root, 'work', '.git'));
+
+    expect(() =>
+      markTempRewrite({ stateDir, sessionId: 'sRewrite', toolName: 'Edit', toolInput: { file_path: file }, toolUseId: 'uStale', tmpRoot: root }),
+    ).not.toThrow();
+
+    expect(entriesOf('sRewrite')).toHaveLength(1);
+    expect(entriesOf('sRewrite')[0].rewriteTag).toBeUndefined();
+    expect(readFileSync(file, 'utf8')).toBe('x');
+    expect(lstatSync(file).ino).toBe(before.ino);
+  });
+});
+
 describe('forgetTempPath', () => {
   it('removes the row and keeps the file', () => {
     const file = makeFile('test_a.py');
@@ -702,6 +797,9 @@ describe('session end', () => {
     OMC_TEMP_CLEANUP: process.env.OMC_TEMP_CLEANUP,
     HOME: process.env.HOME,
     USERPROFILE: process.env.USERPROFILE,
+    TMPDIR: process.env.TMPDIR,
+    TMP: process.env.TMP,
+    TEMP: process.env.TEMP,
   };
 
   beforeEach(() => {
@@ -731,22 +829,28 @@ describe('session end', () => {
     expect(outcome).toHaveProperty('tempCleanup');
   });
 
-  it('deleteDeepCandidates keeps a large file and its row while another process holds the lock of its session file', async () => {
-    const stateDirOfFile = stateDir;
-    const file = makeFile('test_locked_deep.py');
-    truncateSync(file, 500 * 1024 * 1024 + 1);
-    expect(trackTempFile({ stateDir: stateDirOfFile, sessionId: 'lockD', filePath: file })).toBe(true);
-    const path = realpathSync(file);
-    const release = await holdLockInOtherProcess(sessionFile('lockD'));
-    try {
-      expect(deleteDeepCandidates({ stateDir: stateDirOfFile, dirs: [], files: [path] })).toEqual([]);
-      expect(existsSync(file)).toBe(true);
-      expect(entriesOf('lockD').map((entry) => entry.path)).toEqual([path]);
-      expect(readFileSync(join(stateDirOfFile, TEMP_CLEANUP_LOG), 'utf8')).toContain('lock: held');
-    } finally {
-      release();
-    }
-  }, 30000);
+  it('neither tracks nor deletes a test file outside the temp directory', async () => {
+    const project = join(root, 'project-outside');
+    initProject(project);
+    // os.tmpdir() reads TMPDIR (POSIX) or TEMP and TMP (Windows) on each call: the session's temp root is `tmp`, and the file lies beside it, not under it.
+    const tmp = join(root, 'tmp');
+    mkdirSync(tmp);
+    process.env.TMPDIR = tmp;
+    process.env.TMP = tmp;
+    process.env.TEMP = tmp;
+    const inside = makeFile('test_in.py', join(tmp, 'work'));
+    const outside = makeFile('test_out.py', join(root, 'home-user'));
+    const projectState = join(project, '.omc', 'state');
+    // Control: the same kind of file under the temp directory is tracked, so the refusal below comes from the root check.
+    expect(trackTempFile({ stateDir: projectState, sessionId: 'sOut', filePath: inside })).toBe(true);
+    expect(trackTempFile({ stateDir: projectState, sessionId: 'sOut', filePath: outside })).toBe(false);
+
+    process.env.OMC_TEMP_CLEANUP = 'clean';
+    await runForegroundSessionEndCleanup(project, 'sOut', false);
+
+    expect(existsSync(inside)).toBe(false);
+    expect(existsSync(outside)).toBe(true);
+  });
 
   it('keeps tracked files with the track switch, which records only, and adds no tempCleanup key', async () => {
     const project = join(root, 'project-track');

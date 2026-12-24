@@ -39,6 +39,12 @@ function postTool(session: string, payload: Record<string, unknown>, mode?: stri
     TMPDIR: tmpRoot,
     CLAUDE_CONFIG_DIR: join(home, '.claude'),
     OMC_QUIET: '1',
+    // The state root and the hook switches of the developer's shell must not move the state the assertions read.
+    OMC_STATE_DIR: '',
+    OMC_HOME: join(root, 'omc-home'),
+    CLAUDE_PLUGIN_ROOT: '',
+    DISABLE_OMC: '',
+    OMC_SKIP_HOOKS: '',
   };
   delete env.OMC_TEMP_CLEANUP;
   if (mode !== undefined) env.OMC_TEMP_CLEANUP = mode;
@@ -110,7 +116,7 @@ describe('PostToolUse temp tracking (OMC_TEMP_CLEANUP=track)', () => {
     expect(trackedEntries('hook-overwrite')).toEqual([]);
   });
 
-  it('ignores a test file outside the temp dir, a test file in a project tree, a notes file, a symlink and a file under a claude-* tree', () => {
+  it('ignores a test file outside the temp dir, a test file in a project tree, a notes file, a symlink and a file under the scratchpad', () => {
     // Each rejected case is a created file that only its own rule refuses. The control at the end has the same payload and is tracked.
     const repo = join(work, 'app');
     mkdirSync(repo, { recursive: true });
