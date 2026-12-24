@@ -134,6 +134,7 @@ import { getCurrentTmuxSession } from "./tmux.js";
 import { getHookConfig, resolveEventTemplate } from "./hook-config.js";
 import { interpolateTemplate } from "./template-engine.js";
 import { redactReplyTokens, redactTokens } from "./redact.js";
+import { appendRecord, compactLedger, isLedgerRecorded, prepareLedgerRecord } from "./ledger.js";
 import { basename, join } from "path";
 import { getOmcRoot } from "../lib/worktree-paths.js";
 import { getGlobalOmcStateRoot } from "../utils/paths.js";
@@ -292,6 +293,25 @@ export async function notify(
     // not its session, so the Claude Code session this process runs in is checked as well.
     if (isOffRecordEgress({ sessionId: data.sessionId }) || isOffRecordEgress({ sessionId: process.env.CLAUDE_CODE_SESSION_ID })) {
       return null;
+    }
+
+    // Event ledger (OMC_EVENT_LEDGER=1). Invalid input throws before anything is sent. An event whose
+    // record is already in the day segment was delivered earlier and is not sent again. The record is
+    // written after the dispatcher accepts the notification, so a failed attempt is retried. The check
+    // and the append are not one atomic step: suppression covers sequential retries only, and two
+    // concurrent calls with the same key can both send. Dedupe keys come from the caller's eventId or
+    // timestamp; an event without either gets a fresh key per call and is never suppressed.
+    const ledgerRecord = process.env.OMC_EVENT_LEDGER === '1' ? prepareLedgerRecord(event, data) : null;
+    if (ledgerRecord !== null) {
+      try {
+        compactLedger(); // at most once an hour; best-effort
+      } catch {
+        // compaction failure must not block the notification
+      }
+      if (isLedgerRecorded(ledgerRecord)) {
+        // Delivered earlier: report success without sending again, so a retry is not taken for a failure.
+        return { event, results: [], anySuccess: true };
+      }
     }
 
     // Presence is read at most once per call, and only when a switch needs it; a reading the caller passed is used as it is.
@@ -477,6 +497,11 @@ export async function notify(
     const result = await dispatchNotifications(
       config, event, payload, platformMessages, activePlatforms,
     );
+
+    if (ledgerRecord !== null && result.anySuccess) {
+      // The notification is delivered; a record that cannot be written does not undo that.
+      await appendRecord(ledgerRecord).catch(() => undefined);
+    }
 
     // NEW: Register message IDs for reply correlation. A cron output takes no reply, so it never registers
     // a pane: a chat reply to it would otherwise be typed into that shell.

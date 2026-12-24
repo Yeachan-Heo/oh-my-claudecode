@@ -995,6 +995,7 @@ module.exports = {
   sweepCopies,
   sweepStateCopies,
   shimDir,
+  shimBody,
   installShims,
   resolveClaudeBinary,
   workerArgs,
