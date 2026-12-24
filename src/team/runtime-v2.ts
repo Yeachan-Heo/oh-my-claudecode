@@ -98,6 +98,7 @@ import {
 import type { TeamPhase } from "./phase-controller.js";
 import { validateTeamName } from "./team-name.js";
 import { TASK_ID_SAFE_PATTERN, WORKER_NAME_SAFE_PATTERN } from "./contracts.js";
+import { externalWorkerPushGuardEnv, removeTeamStateTree } from "./external-push-guard.js";
 import type { CliAgentType } from "./model-contract.js";
 import { isBuiltinAgentType, type BuiltinAgentType } from "./providers.js";
 import { registerCustomProviders } from "./custom-providers.js";
@@ -2351,7 +2352,7 @@ async function spawnV2Worker(
     );
   }
 
-  const envVars = {
+  const envVars: Record<string, string> = {
     ...getModelWorkerEnv(
       opts.teamName,
       opts.workerName,
@@ -2366,6 +2367,18 @@ async function spawnV2Worker(
     ...(opts.workerCwd ? { OMC_TEAM_WORKER_CWD: opts.workerCwd } : {}),
     ...containerForwardedEnv(process.env),
   };
+  Object.assign(
+    envVars,
+    externalWorkerPushGuardEnv({
+      agentType: opts.agentType,
+      cwd: opts.cwd,
+      teamName: opts.teamName,
+      workerName: opts.workerName,
+      worktree: opts.workerCwd ?? opts.cwd,
+      prFlow: envVars.OMC_TEAM_PR_FLOW === "1",
+      inherited: envVars,
+    }),
+  );
   const launchDescriptor = opts.launchDescriptor;
 
   if (opts.autoMerge && opts.worktreePath) {
@@ -3584,7 +3597,7 @@ export async function buildRecoveryPaneContext(
   const agentType = descriptor.provider;
   const workerCwd = worker.working_dir ?? input.cwd;
   const promptMode = isPromptModeAgent(agentType);
-  const providerEnv = {
+  const providerEnv: Record<string, string> = {
     ...getModelWorkerEnv(
       input.teamName,
       sagaInput.workerName,
@@ -3599,6 +3612,18 @@ export async function buildRecoveryPaneContext(
       : {}),
     ...containerForwardedEnv(process.env),
   };
+  Object.assign(
+    providerEnv,
+    externalWorkerPushGuardEnv({
+      agentType,
+      cwd: input.cwd,
+      teamName: input.teamName,
+      workerName: sagaInput.workerName,
+      worktree: workerCwd,
+      prFlow: providerEnv.OMC_TEAM_PR_FLOW === "1",
+      inherited: providerEnv,
+    }),
+  );
   const gate: RecoveryActivationGate = {
     recoveryId: sagaInput.recoveryId,
     workerName: sagaInput.workerName,
@@ -7683,7 +7708,7 @@ async function rollbackUnpersistedNativeWorktreeStartup(
         return true;
       }
     }
-    await rm(teamRoot, { recursive: true, force: true });
+    await removeTeamStateTree(teamRoot);
     if (existsSync(teamRoot)) {
       await writeFailureMarker({
         rollback_error: "startup_state_removal_unverified",

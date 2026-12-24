@@ -21,6 +21,7 @@ import { WORKER_NAME_SAFE_PATTERN } from './contracts.js';
 
 import { TeamPaths, absPath, canonicalTeamStatePath, teamIdentityCwd } from './state-paths.js';
 import { withProcessIdentityFileLock } from './process-identity-lock.js';
+import { PROCESS_START_PROBE_TIMEOUT_MS } from './team-owner-epoch.js';
 import type {
   TeamConfig,
   TeamInstanceBinding,
@@ -571,9 +572,14 @@ export async function readRevisionedTeamConfig(teamName: string, cwd: string): P
   return null;
 }
 
-/** Reject a stale recovery writer before projecting config/manifest. */
-export function withTeamConfigMutationLock<T>(teamName: string, cwd: string, fn: () => Promise<T> | T): Promise<T> {
-  return withProcessIdentityFileLock(absPath(cwd, TeamPaths.configMutationLock(teamName)), fn);
+/** Reject a stale recovery writer before projecting config/manifest. `bound` is documented on SaveTeamConfigAtRevisionOptions. */
+export function withTeamConfigMutationLock<T>(
+  teamName: string,
+  cwd: string,
+  fn: () => Promise<T> | T,
+  bound?: LockBound,
+): Promise<T> {
+  return withProcessIdentityFileLock(absPath(cwd, TeamPaths.configMutationLock(teamName)), fn, bound?.waitMs, bound?.probeTimeoutMs);
 }
 
 /** Establish revision authority from a locked re-read of a legacy config. */
@@ -636,6 +642,16 @@ export interface SaveTeamConfigAtRevisionOptions {
    * Authorizes the one leader_session_id change a /clear or /resume makes: from the ending session to its successor.
    */
   leaderSessionRebind?: { from: string };
+  /**
+   * Bounds the config lock for a caller that must finish inside a hook budget: the wait for the lock and every process-start
+   * read it makes. A read that does not answer in time is unknown; the lock is neither taken nor released, and the call throws.
+   */
+  lockBound?: LockBound;
+}
+
+export interface LockBound {
+  waitMs: number;
+  probeTimeoutMs: number;
 }
 
 const SCALE_UP_PHASES = ['reserved', 'effects', 'committed', 'failed'] as const;
@@ -810,12 +826,16 @@ export async function saveTeamConfigAtRevision(
     Object.assign(config, locked);
     await afterCommit?.();
     return true;
-  });
+  }, options.lockBound);
 }
 
 /**
  * Moves a team's leader_session_id from the session that ended with /clear or /resume to its successor.
  * The write goes through saveTeamConfigAtRevision: the team config lock and the revision CAS both apply.
+ * Returns false when the team already has another leader (nothing to move). Throws when the leader cannot be moved:
+ * the config is missing or not revisioned, or every attempt lost a revision race.
+ * The config lock is bounded by PROCESS_START_PROBE_TIMEOUT_MS for its wait and its process-start reads, so the SessionStart
+ * hook finishes in its budget; a lock that cannot be checked in time throws and the caller keeps its marker.
  */
 const REBIND_LEADER_ATTEMPTS = 3;
 
@@ -823,12 +843,15 @@ export async function rebindTeamLeaderSession(teamName: string, cwd: string, fro
   for (let attempt = 1; attempt <= REBIND_LEADER_ATTEMPTS; attempt++) {
     // Each attempt reads the config again: another writer may have moved the revision between the read and the write.
     const current = await readRevisionedTeamConfig(teamName, cwd);
-    if (!current || current.config.leader_session_id !== fromSessionId) return false;
+    if (!current) throw new Error('team config is missing or not revisioned; the leader was not moved');
+    if (current.config.leader_session_id !== fromSessionId) return false;
     const proposed: TeamConfig = { ...current.config, leader_session_id: toSessionId, state_revision: current.stateRevision + 1 };
-    if (await saveTeamConfigAtRevision(proposed, current.stateRevision, cwd, undefined, { leaderSessionRebind: { from: fromSessionId } })) return true;
+    if (await saveTeamConfigAtRevision(proposed, current.stateRevision, cwd, undefined, {
+      leaderSessionRebind: { from: fromSessionId },
+      lockBound: { waitMs: PROCESS_START_PROBE_TIMEOUT_MS, probeTimeoutMs: PROCESS_START_PROBE_TIMEOUT_MS },
+    })) return true;
   }
-  process.stderr.write(`[omc] team ${teamName}: leader hand-over to session ${toSessionId} lost ${REBIND_LEADER_ATTEMPTS} revision races; the team keeps its previous leader.\n`);
-  return false;
+  throw new Error(`lost ${REBIND_LEADER_ATTEMPTS} revision races; the leader was not moved`);
 }
 
 export async function readTeamManifest(teamName: string, cwd: string): Promise<TeamManifestV2 | null> {

@@ -344,6 +344,8 @@ function hookEnv(fixture, extraEnv) {
     CLAUDE_CONFIG_DIR: join(fixture.home, '.claude'),
     OMC_STATE_DIR: fixture.stateDir,
     OMC_JEV_LOG_DIR: join(fixture.stateDir, 'jev-log'),
+    // Keeps session-start from detaching a background child that writes into the fixture after the hook exits.
+    OMC_HOOK_BACKGROUND_CHILD: '1',
   }, extraEnv);
   return env;
 }
