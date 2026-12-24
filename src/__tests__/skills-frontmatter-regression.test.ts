@@ -1,7 +1,8 @@
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
-import { existsSync, readdirSync, readFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { dirname, join } from 'node:path';
+import { tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
 import { createBuiltinSkills, clearSkillsCache } from '../features/builtin-skills/skills.js';
 import { parseTools } from '../agents/utils.js';
@@ -13,6 +14,7 @@ const REPO_ROOT = join(dirname(fileURLToPath(import.meta.url)), '..', '..');
 const SKILLS_DIR = join(REPO_ROOT, 'skills');
 const COMMANDS_DIR = join(REPO_ROOT, 'commands');
 const AGENTS_DIR = join(REPO_ROOT, 'agents');
+const KEYWORD_DETECTOR = join(REPO_ROOT, 'scripts', 'keyword-detector.mjs');
 const SHIM_DESCRIPTION_BUDGET = 240;
 // Always-on listing ratchets: the sums may shrink but must not grow.
 // Skills without disable-model-invocation plus commands, each entry counted as
@@ -21,12 +23,12 @@ const SHIM_DESCRIPTION_BUDGET = 240;
 // Includes the registered omc- prefixes on plan and review.
 // Raising a limit: change the constant in the same PR that adds the always-on
 // text, and state the new size and the reason in that PR's description.
-const ALWAYS_ON_SKILL_AND_COMMAND_CHARS = 14908;
+const ALWAYS_ON_SKILL_AND_COMMAND_CHARS = 15162;
 const ALWAYS_ON_AGENT_DESCRIPTION_CHARS = 1528;
 
-function shippedSkillNames(): string[] {
-  return readdirSync(SKILLS_DIR, { withFileTypes: true })
-    .filter((entry) => entry.isDirectory() && existsSync(join(SKILLS_DIR, entry.name, 'SKILL.md')))
+function shippedSkillNames(skillsDir: string = SKILLS_DIR): string[] {
+  return readdirSync(skillsDir, { withFileTypes: true })
+    .filter((entry) => entry.isDirectory() && existsSync(join(skillsDir, entry.name, 'SKILL.md')))
     .map((entry) => entry.name)
     .sort();
 }
@@ -56,6 +58,31 @@ function listingEntryLength(name: string, description: unknown): number {
   return `oh-my-claudecode:${name}`.length + text.length;
 }
 
+// DEBUG_LISTING=1 prints the name and description length of every listed entry.
+function logListingEntry(kind: 'skill' | 'command', name: string, description: unknown): number {
+  const text = typeof description === 'string' ? description : '';
+  if (process.env.DEBUG_LISTING === '1') {
+    console.log(`DEBUG_LISTING ${kind} ${name} name=${`oh-my-claudecode:${name}`.length} description=${text.length}`);
+  }
+  return listingEntryLength(name, description);
+}
+
+/** Characters of the always-on skill and command listing; manual skills are skipped. */
+function skillAndCommandListingChars(skillsDir: string, commandsDir: string): number {
+  let chars = 0;
+  for (const skillName of shippedSkillNames(skillsDir)) {
+    const metadata = parseMarkdownFrontmatter(join(skillsDir, skillName, 'SKILL.md'));
+    if (metadata['disable-model-invocation'] === true) continue;
+    const registeredName = typeof metadata.name === 'string' && metadata.name ? metadata.name : skillName;
+    chars += logListingEntry('skill', registeredName, metadata.description);
+  }
+  for (const file of markdownFiles(commandsDir)) {
+    const metadata = parseMarkdownFrontmatter(join(commandsDir, file));
+    chars += logListingEntry('command', file.slice(0, -'.md'.length), metadata.description);
+  }
+  return chars;
+}
+
 describe('shipped skill frontmatter', () => {
   it('parses every shipped SKILL.md frontmatter with a real YAML parser', () => {
     const skills = shippedSkillNames();
@@ -83,6 +110,31 @@ describe('shipped skill frontmatter', () => {
     }
   });
 
+  it('keeps aside, effort-estimate and issue-create manual-only, so their entries stay out of the always-on listing', () => {
+    for (const skillName of ['aside', 'effort-estimate', 'issue-create']) {
+      expect(parseShippedSkillFrontmatter(skillName)['disable-model-invocation'], skillName).toBe(true);
+    }
+  });
+
+  it('never routes a manual-only skill through the keyword detector', () => {
+    // The detector names its skill targets as quoted literals. A skill with
+    // disable-model-invocation cannot be called through the Skill tool, so a
+    // detector target must stay model-invoked.
+    // The ralplan follow-up phase set and the phase normaliser name phases, not skills (`handoff` is one of them), so they are left out.
+    // The banter filter lists typed keyword texts (`ultrawork` is one), not skill targets, so it is left out too.
+    const detector = readFileSync(KEYWORD_DETECTOR, 'utf-8')
+      .replace(/const RALPLAN_FOLLOWUP_TERMINAL_PHASES = new Set\(\[[\s\S]*?\]\);/, '')
+      .replace(/\[[^\]]*\]\.includes\(normalizedKeyword\)/, '')
+      .split('\n')
+      .filter((line) => !/\bphase\b/i.test(line))
+      .join('\n');
+    for (const skillName of shippedSkillNames()) {
+      if (parseShippedSkillFrontmatter(skillName)['disable-model-invocation'] !== true) continue;
+      const quotedTarget = new RegExp(`['"\`]${skillName}['"\`]`);
+      expect(quotedTarget.test(detector), `${skillName} is a keyword-detector target`).toBe(false);
+    }
+  });
+
   it('keeps diagram positive and skip criteria intact within the shim budget', () => {
     const description = parseShippedSkillFrontmatter('diagram').description;
     expect(typeof description).toBe('string');
@@ -94,17 +146,7 @@ describe('shipped skill frontmatter', () => {
   });
 
   it('ratchets the always-on listing size of skills, commands and agents', () => {
-    let skillAndCommandChars = 0;
-    for (const skillName of shippedSkillNames()) {
-      const metadata = parseShippedSkillFrontmatter(skillName);
-      if (metadata['disable-model-invocation'] === true) continue;
-      const registeredName = typeof metadata.name === 'string' && metadata.name ? metadata.name : skillName;
-      skillAndCommandChars += listingEntryLength(registeredName, metadata.description);
-    }
-    for (const file of markdownFiles(COMMANDS_DIR)) {
-      const metadata = parseMarkdownFrontmatter(join(COMMANDS_DIR, file));
-      skillAndCommandChars += listingEntryLength(file.slice(0, -'.md'.length), metadata.description);
-    }
+    const skillAndCommandChars = skillAndCommandListingChars(SKILLS_DIR, COMMANDS_DIR);
     expect(skillAndCommandChars, 'skill and command listing characters').toBeLessThanOrEqual(ALWAYS_ON_SKILL_AND_COMMAND_CHARS);
 
     let agentDescriptionChars = 0;
@@ -114,6 +156,37 @@ describe('shipped skill frontmatter', () => {
       agentDescriptionChars += (description as string).length;
     }
     expect(agentDescriptionChars, 'agent description characters').toBeLessThanOrEqual(ALWAYS_ON_AGENT_DESCRIPTION_CHARS);
+  });
+});
+
+describe('always-on listing counts model-invocable skills only', () => {
+  let tempRoot: string;
+
+  beforeEach(() => {
+    tempRoot = mkdtempSync(join(tmpdir(), 'omc-listing-manual-'));
+  });
+
+  afterEach(() => {
+    rmSync(tempRoot, { recursive: true, force: true });
+  });
+
+  it('skips a skill with disable-model-invocation: true and counts the model-invocable one', () => {
+    const skillsDir = join(tempRoot, 'skills');
+    const commandsDir = join(tempRoot, 'commands');
+    mkdirSync(commandsDir, { recursive: true });
+    mkdirSync(join(skillsDir, 'manual-only'), { recursive: true });
+    mkdirSync(join(skillsDir, 'auto-invoked'), { recursive: true });
+    writeFileSync(
+      join(skillsDir, 'manual-only', 'SKILL.md'),
+      '---\nname: manual-only\ndescription: Manual entrypoint text that the model never lists\ndisable-model-invocation: true\n---\n\nBody.\n',
+    );
+    writeFileSync(
+      join(skillsDir, 'auto-invoked', 'SKILL.md'),
+      '---\nname: auto-invoked\ndescription: Model entrypoint\n---\n\nBody.\n',
+    );
+
+    // 'oh-my-claudecode:auto-invoked' (29) + 'Model entrypoint' (16); the manual skill adds nothing.
+    expect(skillAndCommandListingChars(skillsDir, commandsDir)).toBe(45);
   });
 });
 

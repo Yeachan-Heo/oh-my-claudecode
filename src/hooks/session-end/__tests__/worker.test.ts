@@ -25,14 +25,16 @@ const processIdentity = vi.hoisted(() => ({
   getProcessStartIdentity: vi.fn(async () => 'test-process-start'),
   isProcessIdentityLive: vi.fn(async () => 'dead' as const),
 }));
+const actionRunnerDefault = vi.hoisted(() => async (_context: unknown, execute: () => Promise<void>) => {
+  await execute();
+  return { code: 'completed', completed: true };
+});
 const actionRunner = vi.hoisted(() => ({
-  runSessionEndAction: vi.fn(async (_context: unknown, execute: () => Promise<void>) => {
-    await execute();
-    return { code: 'completed', completed: true };
-  }),
+  runSessionEndAction: vi.fn(actionRunnerDefault),
 }));
 
 const releaseFaults = vi.hoisted(() => ({ remaining: 0, stallMs: 0, calls: 0 }));
+const reapHooks = vi.hoisted(() => ({ afterReap: null as null | (() => void) }));
 
 vi.mock('../index.js', () => actions);
 vi.mock('../cleanup-manifest.js', async (importOriginal) => {
@@ -44,10 +46,28 @@ vi.mock('../cleanup-manifest.js', async (importOriginal) => {
       if (releaseFaults.remaining > 0) { releaseFaults.remaining--; if (releaseFaults.stallMs) vi.setSystemTime(Date.now() + releaseFaults.stallMs); return null; }
       return actual.releaseSessionEndJob(...args);
     },
+    reapStaleSessionEndOwner: (...args: Parameters<typeof actual.reapStaleSessionEndOwner>) => {
+      const job = actual.reapStaleSessionEndOwner(...args);
+      const afterReap = reapHooks.afterReap;
+      reapHooks.afterReap = null;
+      afterReap?.();
+      return job;
+    },
   };
 });
 vi.mock('../../../platform/process-utils.js', () => processIdentity);
-vi.mock('../action-runner.js', () => actionRunner);
+vi.mock('../action-runner.js', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../action-runner.js')>()),
+  ...actionRunner,
+}));
+vi.mock('../../../lib/presence.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../../lib/presence.js')>();
+  return { ...actual, readSessionEndPresence: vi.fn(async () => ({ state: 'active' as const, source: 'cmd' as const, idleSeconds: 3 })) };
+});
+vi.mock('../../../notifications/config.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../../notifications/config.js')>();
+  return { ...actual, getNotificationConfig: vi.fn(actual.getNotificationConfig) };
+});
 // executeSpawnNext must never reach the real spawn in tests; the self-heal test
 // asserts the backstop hands the enqueued chain to it.
 vi.mock('../spawn-next.js', async (importOriginal) => {
@@ -57,8 +77,12 @@ vi.mock('../spawn-next.js', async (importOriginal) => {
 
 import { claimSessionEndAction, claimSessionEndJob, isManifestTerminal, sessionEndJobPath, sessionEndJobsDirectory, markSessionEndActionRunner, mutateSessionEndJob, releaseSessionEndJob, prepareCoreManifest, readSessionEndJob, sealCoreManifest, sealWikiManifest, takeSessionEndDiscoveryPage } from '../cleanup-manifest.js';
 import { processSessionEndWorker, reconcileSessionEndJobs, workerEnvironment } from '../worker.js';
+import { runnerEnvironment } from '../action-runner.js';
 import { AFK_INCLUDE_USER_SETTINGS_ENV, executeSpawnNext } from '../spawn-next.js';
 import { getGlobalOmcStateRoot } from '../../../utils/paths.js';
+import { readSessionEndPresence } from '../../../lib/presence.js';
+import { getNotificationConfig } from '../../../notifications/config.js';
+import { setOffRecord } from '../../../../scripts/lib/off-record-gate.mjs';
 
 const directories: string[] = [];
 let previousHome: string | undefined;
@@ -79,6 +103,8 @@ afterEach(() => {
   releaseFaults.remaining = 0;
   releaseFaults.stallMs = 0;
   releaseFaults.calls = 0;
+  reapHooks.afterReap = null;
+  actionRunner.runSessionEndAction.mockImplementation(actionRunnerDefault);
   processIdentity.getProcessStartIdentity.mockResolvedValue('test-process-start');
   for (const directory of directories.splice(0)) rmSync(directory, { recursive: true, force: true });
   vi.useRealTimers();
@@ -351,12 +377,6 @@ describe('SessionEnd durable worker', () => {
   it('producer-absent self-heal: enqueued chain advances via executeSpawnNext after grace', async () => {
     vi.useFakeTimers();
     vi.stubEnv(AFK_INCLUDE_USER_SETTINGS_ENV, '0');
-    // mockResolvedValue in earlier tests replaces the executing hoisted mock;
-    // restore the behavior that runs executeSessionEndAction's callback.
-    actionRunner.runSessionEndAction.mockImplementation(async (_context: unknown, execute: () => Promise<void>) => {
-      await execute();
-      return { code: 'completed', completed: true };
-    });
     const directory = project();
     const sessionId = 'selfheal-chain-advance';
     const chain = { outcome: 'success', reason: 'prompt_input_exit', routeTable: { 'success:*': { stage: 'launch', skill: 'launch' } }, sessionId, intentId: 'i-selfheal', includeUserSettings: true };
@@ -385,13 +405,12 @@ describe('SessionEnd durable worker', () => {
     expect(vi.mocked(executeSpawnNext)).toHaveBeenCalledTimes(1);
     expect(vi.mocked(executeSpawnNext)).toHaveBeenCalledWith(chain, directory);
     expect(readSessionEndJob(directory, sessionId)!.actions['spawn-next']).toMatchObject({ status: 'completed', attempts: 1 });
-    // Restore the mock shape later tests in this file inherit (mock
-    // implementations survive clearAllMocks).
-    actionRunner.runSessionEndAction.mockResolvedValue({ code: 'completed', completed: true });
   });
 
   it('fails closed after grace when a wiki-first manifest never receives core, without a 250ms recovery loop', async () => {
     vi.useFakeTimers();
+    // The expected wiki-capture outcome is the runner's completed result; the real action body is not run here.
+    actionRunner.runSessionEndAction.mockResolvedValue({ code: 'completed', completed: true });
     const directory = project();
     const sessionId = 'wiki-first-core-missing';
     expect(sealWikiManifest(directory, sessionId, { capture: 'sealed-wiki-payload' })).not.toBeNull();
@@ -425,6 +444,15 @@ describe('SessionEnd durable worker', () => {
     expect(manifest.actions['wiki-capture']).toMatchObject({ status: 'completed', attempts: 1 });
     expect(isManifestTerminal(manifest)).toBe(true);
     expect(takeSessionEndDiscoveryPage(directory, 1)).toEqual([]);
+  });
+
+  it('forwards the chat adapter switches and their settings to the worker, not other variables', () => {
+    vi.stubEnv('OMC_NTFY', '1');
+    vi.stubEnv('OMC_NTFY_TOPIC', 'alerts');
+    vi.stubEnv('OMC_NTFY_TOKEN', 'ntfy-secret');
+    vi.stubEnv('OMC_UNRELATED_SETTING', 'not-forwarded');
+    expect(workerEnvironment()).toMatchObject({ OMC_NTFY: '1', OMC_NTFY_TOPIC: 'alerts', OMC_NTFY_TOKEN: 'ntfy-secret' });
+    expect(workerEnvironment()).not.toHaveProperty('OMC_UNRELATED_SETTING');
   });
 
   it('persists only bounded original OpenClaw routing and clears it from worker ambient environments', () => {
@@ -482,6 +510,13 @@ describe('SessionEnd durable worker', () => {
     expect(workerEnvironment()).not.toHaveProperty('TMUX');
     expect(workerEnvironment()).not.toHaveProperty('TMUX_PANE');
     expect(workerEnvironment()).not.toHaveProperty('UNRELATED_SESSION_END_SECRET');
+  });
+
+  it('forwards OMC_TEMP_CLEANUP into the worker environment; the runner passes it on to the foreground cleanup only', () => {
+    vi.stubEnv('OMC_TEMP_CLEANUP', 'clean');
+    expect(workerEnvironment()).toHaveProperty('OMC_TEMP_CLEANUP', 'clean');
+    vi.stubEnv('OMC_TEMP_CLEANUP', 'track');
+    expect(workerEnvironment()).toHaveProperty('OMC_TEMP_CLEANUP', 'track');
   });
 
   it('terminalizes a core-only manifest after three failed foreground cleanups without timer churn', async () => {
@@ -552,7 +587,158 @@ describe('SessionEnd durable worker', () => {
     });
   });
 
+  it('retries once a bounded runner deadline passes when a dead owner it left behind is not yet reaped', async () => {
+    vi.useFakeTimers();
+    actionRunner.runSessionEndAction.mockResolvedValue({ code: 'completed', completed: true });
+    const directory = project();
+    const sessionId = 'dead-owner-bounded-retry';
+    expect(prepareCoreManifest(directory, sessionId, { initialTeamNames: [] })).not.toBeNull();
+    expect(sealCoreManifest(directory, sessionId)).not.toBeNull();
+    expect(sealWikiManifest(directory, sessionId)).not.toBeNull();
+    // A worker died while its bounded runner was started: its 750 ms lease lapses, but the 5 s runner deadline has not.
+    expect(claimSessionEndJob(directory, sessionId, 'dead-owner', 'dead-identity', Date.now() + 5_000)).not.toBeNull();
+    const claimed = claimSessionEndAction(directory, sessionId, 'dead-owner', 'team-cleanup', Date.now() + 5_000)!;
+    expect(markSessionEndActionRunner(directory, sessionId, 'dead-owner', 'team-cleanup', claimed.actions['team-cleanup'].runner!.runnerNonce, 'started')).not.toBeNull();
+
+    await vi.advanceTimersByTimeAsync(1_000);
+    await processSessionEndWorker({ directory, sessionId });
+    expect(readSessionEndJob(directory, sessionId)).toMatchObject({ owner: { nonce: 'dead-owner' }, actions: { 'team-cleanup': { status: 'claimed' } } });
+
+    await vi.advanceTimersByTimeAsync(4_001);
+    await vi.runAllTimersAsync();
+
+    expect(readSessionEndJob(directory, sessionId)).toMatchObject({
+      phase: 'complete',
+      owner: null,
+      actions: { 'team-cleanup': { status: 'completed', attempts: 2 }, callback: { status: 'completed' } },
+    });
+  });
+
+  it('arms no retry when another worker takes a live lease between a dead owner reap and the claim', async () => {
+    vi.useFakeTimers();
+    const directory = project();
+    const sessionId = 'reaped-then-taken-by-live-owner';
+    expect(prepareCoreManifest(directory, sessionId, { initialTeamNames: [] })).not.toBeNull();
+    expect(sealCoreManifest(directory, sessionId)).not.toBeNull();
+    expect(sealWikiManifest(directory, sessionId)).not.toBeNull();
+    // The dead owner's 750 ms lease lapses with no runner in flight, so the reap succeeds.
+    expect(claimSessionEndJob(directory, sessionId, 'dead-owner', 'dead-identity', Date.now() + 5_000)).not.toBeNull();
+    await vi.advanceTimersByTimeAsync(1_000);
+    // After this worker's reap and before its claim, worker C takes the job and starts a bounded runner.
+    reapHooks.afterReap = () => {
+      expect(claimSessionEndJob(directory, sessionId, 'worker-c', 'c-identity', Date.now() + 5_000)).not.toBeNull();
+      const claimed = claimSessionEndAction(directory, sessionId, 'worker-c', 'team-cleanup', Date.now() + 5_000)!;
+      expect(markSessionEndActionRunner(directory, sessionId, 'worker-c', 'team-cleanup', claimed.actions['team-cleanup'].runner!.runnerNonce, 'started')).not.toBeNull();
+    };
+
+    await processSessionEndWorker({ directory, sessionId });
+
+    expect(readSessionEndJob(directory, sessionId)).toMatchObject({ owner: { nonce: 'worker-c' } });
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('records the worker presence reading in the manifest and gives the notification profile choice to index.ts', async () => {
+    vi.stubEnv('OMC_PRESENCE_GATE', '1');
+    vi.stubEnv('OMC_PRESENCE_SKIP_EVENTS', 'session-end');
+    vi.stubEnv('OMC_PRESENCE_PROFILE_ACTIVE', 'at-desk');
+    vi.stubEnv('OMC_PRESENCE_PROFILE_AWAY', 'away-profile');
+    vi.stubEnv('OMC_NOTIFY_PROFILE', '');
+    const real = await vi.importActual<typeof import('../index.js')>('../index.js');
+    const directory = project();
+    const sessionId = 'presence-reading-path';
+    expect(prepareCoreManifest(directory, sessionId, { initialTeamNames: [] })).not.toBeNull();
+    expect(sealCoreManifest(directory, sessionId)).not.toBeNull();
+    expect(sealWikiManifest(directory, sessionId)).not.toBeNull();
+
+    actions.runSessionEndNotifications.mockImplementationOnce(async () => {
+      await real.runSessionEndNotifications(directory, sessionId, true);
+      return undefined;
+    });
+
+    await processSessionEndWorker({ directory, sessionId });
+
+    expect(readSessionEndPresence).toHaveBeenCalledTimes(1);
+    expect(readSessionEndJob(directory, sessionId)?.presence).toMatchObject({ state: 'active', source: 'cmd' });
+    expect(getNotificationConfig).toHaveBeenCalledWith('at-desk');
+  });
+
+  it('reads no presence for an off-record session, so the notification actions have no reading to take', async () => {
+    vi.stubEnv('OMC_PRESENCE_GATE', '1');
+    vi.stubEnv('OMC_PRESENCE_SKIP_EVENTS', 'session-end');
+    vi.stubEnv('OMC_PRESENCE_PROFILE_ACTIVE', 'at-desk');
+    vi.stubEnv('OMC_PRESENCE_PROFILE_AWAY', 'away-profile');
+    vi.stubEnv('OMC_NOTIFY_PROFILE', '');
+    vi.stubEnv('OMC_OFF_RECORD', '1');
+    const directory = project();
+    vi.stubEnv('OMC_JEV_LOG_DIR', join(directory, 'jev-logs'));
+    const sessionId = 'presence-off-record';
+    expect(prepareCoreManifest(directory, sessionId, { initialTeamNames: [] })).not.toBeNull();
+    expect(sealCoreManifest(directory, sessionId)).not.toBeNull();
+    expect(sealWikiManifest(directory, sessionId)).not.toBeNull();
+    expect(setOffRecord({ sessionId, offRecord: true })).toBe(true);
+
+    await processSessionEndWorker({ directory, sessionId });
+
+    expect(readSessionEndPresence).not.toHaveBeenCalled();
+    expect(readSessionEndJob(directory, sessionId)?.presence).toBeUndefined();
+  });
+
+  it('reads no presence and chooses no profile while the presence switches are off', async () => {
+    vi.stubEnv('OMC_PRESENCE_GATE', '');
+    vi.stubEnv('OMC_PRESENCE_PROFILE_ACTIVE', '');
+    vi.stubEnv('OMC_PRESENCE_PROFILE_AWAY', '');
+    vi.stubEnv('OMC_NOTIFY_PROFILE', '');
+    const directory = project();
+    const sessionId = 'presence-switches-off';
+    const real = await vi.importActual<typeof import('../index.js')>('../index.js');
+    expect(prepareCoreManifest(directory, sessionId, { initialTeamNames: [] })).not.toBeNull();
+    expect(sealCoreManifest(directory, sessionId)).not.toBeNull();
+    expect(sealWikiManifest(directory, sessionId)).not.toBeNull();
+
+    actions.runSessionEndNotifications.mockImplementationOnce(async () => {
+      await real.runSessionEndNotifications(directory, sessionId, true);
+      return undefined;
+    });
+
+    await processSessionEndWorker({ directory, sessionId });
+
+    expect(readSessionEndPresence).not.toHaveBeenCalled();
+    expect(readSessionEndJob(directory, sessionId)?.presence).toBeUndefined();
+    // OMC_NOTIFY_PROFILE is set to '' here, so index.ts:980-981 returns that explicit value and no presence profile is chosen.
+    expect(getNotificationConfig).toHaveBeenCalledWith('');
+  });
+
   describe('workerEnvironment()', () => {
+    it('forwards the presence inputs to the worker and on to the notification runner', () => {
+      const saved = process.env;
+      const presence = { OMC_PRESENCE_GATE: '1', OMC_PRESENCE_CMD: 'ssh laptop idle', SSH_AUTH_SOCK: '/tmp/ssh-agent.sock', TMUX: '/tmp/tmux-1000/default,1,0', DISPLAY: ':0', XAUTHORITY: '/run/user/1000/gdm/Xauthority' };
+      process.env = { ...saved, ...presence };
+      try {
+        const worker = workerEnvironment();
+        expect(worker).toMatchObject(presence);
+        // The action runner reads its environment from the worker's process.env, so the chain is run from the worker's environment.
+        process.env = worker;
+        expect(runnerEnvironment({ actionName: 'notification' } as Parameters<typeof runnerEnvironment>[0])).toMatchObject(presence);
+      } finally {
+        process.env = saved;
+      }
+    });
+
+    it('passes through the notifier target variables the action runner reads', () => {
+      vi.stubEnv('OMC_DISCORD_WEBHOOK_URL', 'https://discord.com/api/webhooks/1/tok');
+      vi.stubEnv('OMC_DISCORD_NOTIFIER_CHANNEL', '123456');
+      vi.stubEnv('OMC_TELEGRAM_NOTIFIER_CHAT_ID', '987654');
+      vi.stubEnv('PATH', '/usr/bin');
+
+      const env = workerEnvironment();
+
+      expect(env).toMatchObject({
+        OMC_DISCORD_WEBHOOK_URL: 'https://discord.com/api/webhooks/1/tok',
+        OMC_DISCORD_NOTIFIER_CHANNEL: '123456',
+        OMC_TELEGRAM_NOTIFIER_CHAT_ID: '987654',
+      });
+    });
+
     it('passes through OMC_HOME, XDG_STATE_HOME, and XDG_CONFIG_HOME', () => {
       const omcHome = '/custom/omc/home';
       const xdgStateHome = '/custom/state';
@@ -583,6 +769,11 @@ describe('SessionEnd durable worker', () => {
       expect(childRoot).toBe(parentRoot);
     });
 
+    it('passes the secrets helper switch so a detached worker sees it', () => {
+      vi.stubEnv('OMC_SECRETS_HELPER', '1');
+      expect(workerEnvironment()).toHaveProperty('OMC_SECRETS_HELPER', '1');
+    });
+
     it('drops unrelated env vars that are not in the allow-list', () => {
       vi.stubEnv('UNRELATED_VAR', 'should-not-pass');
       vi.stubEnv('PATH', '/usr/bin');
@@ -590,6 +781,12 @@ describe('SessionEnd durable worker', () => {
       const env = workerEnvironment();
 
       expect(env.UNRELATED_VAR).toBeUndefined();
+    });
+
+    it('passes OMC_ATTENTION to the detached worker, which runs the foreground cleanup', () => {
+      vi.stubEnv('OMC_ATTENTION', '1');
+
+      expect(workerEnvironment().OMC_ATTENTION).toBe('1');
     });
   });
 

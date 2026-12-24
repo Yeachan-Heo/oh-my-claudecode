@@ -16,7 +16,11 @@ import {
 
 import { resolveRunDirHandle } from "./run-dir.js";
 import type { RunDirHandle } from "./run-dir.js";
-import { readContainedFileNoFollow, withContainedOperations } from "./safe-fs.js";
+import {
+  readContainedFileNoFollow,
+  removeOrphanedRollbackLinks,
+  withContainedOperations,
+} from "./safe-fs.js";
 import type {
   ProjectionSnapshotEnvelope,
   ProjectionStore,
@@ -99,6 +103,15 @@ export function parseStoredEnvelope(raw: unknown): ProjectionSnapshotEnvelope {
     );
   }
   if (
+    candidate.suspended_before_first_commit !== undefined &&
+    (candidate.suspended_before_first_commit !== true || candidate.saved_at_seq !== -1)
+  ) {
+    throw new ProjectionStoreError(
+      "corrupt",
+      "projection suspension mark is only valid on the initial snapshot",
+    );
+  }
+  if (
     typeof candidate.projection !== "object" ||
     candidate.projection === null ||
     Array.isArray(candidate.projection)
@@ -123,6 +136,17 @@ export function sameSnapshotBinding(left: SnapshotBinding, right: SnapshotBindin
     left.run_id === right.run_id &&
     left.revision_id === right.revision_id
   );
+}
+
+/** Clears the orphaned rollback link of `projection.json`; a run directory that does not exist has none. */
+function clearOrphanedSnapshotLink(runDir: RunDirHandle): void {
+  try {
+    withContainedOperations(runDir, (operations) =>
+      removeOrphanedRollbackLinks(operations, PROJECTION_FILE_NAME),
+    );
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+  }
 }
 
 /** Load/save surface over one run's `<run_id>/projection.json`. */
@@ -205,6 +229,7 @@ export class FileProjectionStore implements ProjectionStore {
   async load(): Promise<ProjectionSnapshotEnvelope | null> {
     const runDir = this.runDir();
     const filePath = join(runDir.path, PROJECTION_FILE_NAME);
+    clearOrphanedSnapshotLink(runDir);
     let content: string;
     try {
       content = readContainedFileNoFollow(runDir, PROJECTION_FILE_NAME);

@@ -14,20 +14,24 @@ export declare const taskListTool: {
     schema: {
         items: z.ZodOptional<z.ZodArray<z.ZodObject<{
             content: z.ZodString;
-            status: z.ZodEnum<["pending", "in_progress", "completed"]>;
+            status: z.ZodEnum<["pending", "in_progress", "completed", "abandoned"]>;
             note: z.ZodOptional<z.ZodString>;
+            phase: z.ZodOptional<z.ZodString>;
         }, "strip", z.ZodTypeAny, {
-            status: "completed" | "pending" | "in_progress";
+            status: "completed" | "pending" | "in_progress" | "abandoned";
             content: string;
+            phase?: string | undefined;
             note?: string | undefined;
         }, {
-            status: "completed" | "pending" | "in_progress";
+            status: "completed" | "pending" | "in_progress" | "abandoned";
             content: string;
+            phase?: string | undefined;
             note?: string | undefined;
         }>, "many">>;
         advance: z.ZodOptional<z.ZodBoolean>;
-        done: z.ZodOptional<z.ZodArray<z.ZodNumber, "many">>;
-        start: z.ZodOptional<z.ZodNumber>;
+        done: z.ZodOptional<z.ZodArray<z.ZodUnion<[z.ZodNumber, z.ZodString]>, "many">>;
+        drop: z.ZodOptional<z.ZodArray<z.ZodUnion<[z.ZodNumber, z.ZodString]>, "many">>;
+        start: z.ZodOptional<z.ZodUnion<[z.ZodNumber, z.ZodString]>>;
     };
     handler: (args: unknown) => Promise<{
         content: {

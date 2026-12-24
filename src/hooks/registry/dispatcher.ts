@@ -59,7 +59,12 @@ function matcherInputFor(event: HookEvent, input: unknown): string | undefined {
   if (event === 'Setup') {
     return typeof rec.trigger === 'string' ? rec.trigger : undefined;
   }
-  if (event === 'PermissionRequest' || event === 'PreToolUse' || event === 'PostToolUse') {
+  if (
+    event === 'PermissionRequest' ||
+    event === 'PreToolUse' ||
+    event === 'PostToolUse' ||
+    event === 'PostToolUseFailure'
+  ) {
     const tool = rec.tool_name ?? rec.toolName;
     return typeof tool === 'string' ? tool : undefined;
   }

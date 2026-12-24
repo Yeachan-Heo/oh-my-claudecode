@@ -109,7 +109,6 @@ export function sanitizeMessage(
           part.synthetic = true;
           injected = true;
           debugLog(`replaced empty text in existing part`);
-          break;
         }
       }
     }
@@ -145,7 +144,7 @@ export function sanitizeMessage(
   let sanitized = false;
   for (const part of parts) {
     if (part.type === 'text') {
-      if (part.text !== undefined && part.text.trim() === '') {
+      if (!part.text || part.text.trim() === '') {
         part.text = placeholderText;
         part.synthetic = true;
         sanitized = true;

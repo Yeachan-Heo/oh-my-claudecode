@@ -34,8 +34,11 @@ function makeTempDir(): string {
 function writeSubagentTrackingState(
   tempDir: string,
   agents: Array<Record<string, unknown>>,
+  sessionId?: string,
 ): void {
-  const stateDir = join(tempDir, '.omc', 'state');
+  const stateDir = sessionId
+    ? join(tempDir, '.omc', 'state', 'sessions', sessionId)
+    : join(tempDir, '.omc', 'state');
   mkdirSync(stateDir, { recursive: true });
   writeFileSync(
     join(stateDir, 'subagent-tracking-state.json'),
@@ -462,7 +465,7 @@ describe('skill-state', () => {
           parent_mode: 'none',
           status: 'running',
         },
-      ]);
+      ], 'session-1');
 
       const result = checkSkillActiveState(tempDir, 'session-1');
       expect(result.shouldBlock).toBe(false);
@@ -1155,5 +1158,164 @@ describe('skill-state', () => {
       const cleared = clearWorkflowSkillSlot(state, 'ralph');
       expect(cleared.active_skills['autopilot']).toBeDefined();
     });
+  });
+
+  // -----------------------------------------------------------------------
+  // Defects found by the outside review of issue #112
+  // -----------------------------------------------------------------------
+  describe('review findings (issue #112)', () => {
+    const runningAgent = (agentId: string) => ({
+      agent_id: agentId,
+      agent_type: 'executor',
+      started_at: new Date().toISOString(),
+      parent_mode: 'none',
+      status: 'running',
+    });
+
+    it('does not let a legacy running subagent keep a session stop blocked', () => {
+      // Legacy file has a running agent; session-1 has none, so the stop must block.
+      writeSubagentTrackingState(tempDir, [runningAgent('agent-legacy')]);
+      writeSkillActiveState(tempDir, 'plan', 'session-1');
+
+      expect(checkSkillActiveState(tempDir, 'session-1').shouldBlock).toBe(true);
+    });
+
+    it('does not let another session running subagent keep a session stop blocked', () => {
+      const sessionB = join(tempDir, '.omc', 'state', 'sessions', 'session-2');
+      mkdirSync(sessionB, { recursive: true });
+      writeFileSync(
+        join(sessionB, 'subagent-tracking-state.json'),
+        JSON.stringify({
+          agents: [runningAgent('agent-session-2')],
+          total_spawned: 1,
+          total_completed: 0,
+          total_failed: 0,
+          last_updated: new Date().toISOString(),
+        }),
+      );
+      writeSkillActiveState(tempDir, 'plan', 'session-1');
+
+      expect(checkSkillActiveState(tempDir, 'session-1').shouldBlock).toBe(true);
+    });
+
+    it('does not throw on prototype-property skill names such as constructor', () => {
+      expect(getSkillProtection('constructor')).toBe('none');
+      expect(getSkillProtection('toString')).toBe('none');
+      expect(() => writeSkillActiveState(tempDir, 'constructor', 'session-1')).not.toThrow();
+      expect(readSkillActiveState(tempDir, 'session-1')).toBeNull();
+    });
+
+    it('treats an unparsable timestamp as absent, so an old state is stale', () => {
+      const state: SkillActiveState = {
+        active: true,
+        skill_name: 'plan',
+        started_at: '2020-01-01T00:00:00.000Z',
+        last_checked_at: 'invalid-date',
+        reinforcement_count: 0,
+        max_reinforcements: 5,
+        stale_ttl_ms: 300000,
+      };
+      expect(isSkillStateStale(state)).toBe(true);
+      expect(isSkillStateStale({ ...state, started_at: 'not-a-timestamp', last_checked_at: '' })).toBe(true);
+    });
+
+    it('resolves a nested workflow whose parent_skill carries the plugin prefix', () => {
+      let state = upsertWorkflowSkillSlot(emptySkillActiveStateV2(), 'autopilot', {
+        session_id: 's1',
+        started_at: '2026-01-01T00:00:00.000Z',
+      });
+      state = upsertWorkflowSkillSlot(state, 'ralph', {
+        session_id: 's1',
+        started_at: '2026-01-01T00:01:00.000Z',
+        parent_skill: 'oh-my-claudecode:autopilot',
+      });
+
+      expect(state.active_skills['ralph']?.parent_skill).toBe('autopilot');
+      expect(resolveAuthoritativeWorkflowSkill(state)?.skill_name).toBe('autopilot');
+    });
+
+    it('resolves a parent_skill that was persisted without normalization', () => {
+      // A ledger written before the write-side fix, or by another writer, can hold a raw parent_skill.
+      const slot = (name: string, startedAt: string, parent: string | null): ActiveSkillSlot => ({
+        skill_name: name,
+        started_at: startedAt,
+        parent_skill: parent,
+        session_id: 's1',
+        mode_state_path: `${name}-state.json`,
+        initialized_mode: name,
+        initialized_state_path: '',
+        initialized_session_state_path: '',
+      });
+      const withParent = (parent: string): SkillActiveStateV2 => ({
+        version: 2,
+        active_skills: {
+          autopilot: slot('autopilot', '2026-01-01T00:00:00.000Z', null),
+          ralph: slot('ralph', '2026-01-01T00:01:00.000Z', parent),
+        },
+      });
+
+      expect(resolveAuthoritativeWorkflowSkill(withParent('oh-my-claudecode:autopilot'))?.skill_name).toBe('autopilot');
+      expect(resolveAuthoritativeWorkflowSkill(withParent('Autopilot'))?.skill_name).toBe('autopilot');
+      // Object.prototype names are not live ancestors, so the newer ralph stays the root.
+      expect(resolveAuthoritativeWorkflowSkill(withParent('constructor'))?.skill_name).toBe('ralph');
+    });
+
+    it('heals an unparsable root copy instead of failing the write', () => {
+      const rootFile = join(tempDir, '.omc', 'state', 'skill-active-state.json');
+      mkdirSync(join(tempDir, '.omc', 'state'), { recursive: true });
+      writeFileSync(rootFile, '{');
+
+      expect(writeSkillActiveState(tempDir, 'plan', 'session-1')).not.toBeNull();
+      expect(readSkillActiveState(tempDir, 'session-1')?.skill_name).toBe('plan');
+      expect(() => JSON.parse(readFileSync(rootFile, 'utf8'))).not.toThrow();
+    });
+  });
+});
+
+// The eleven retired-name stubs ship as pointer SKILL.md files. They keep no state, so the Stop hook must not block on them.
+const RETIRED_STUB_NAMES = [
+  'ccg', 'deep-dive', 'learner', 'mcp-setup', 'merge-readiness', 'omc-reference', 'omc-teams',
+  'sciomc', 'ultraqa', 'ultrawork', 'writer-memory',
+];
+
+describe('retired-name stubs and the Stop hook', () => {
+  let stubDir: string;
+
+  beforeEach(() => {
+    stubDir = makeTempDir();
+  });
+
+  afterEach(() => {
+    rmSync(stubDir, { recursive: true, force: true });
+  });
+
+  it.each(RETIRED_STUB_NAMES)('%s gets no skill protection', (name) => {
+    expect(getSkillProtection(name)).toBe('none');
+    expect(getSkillProtection(`oh-my-claudecode:${name}`)).toBe('none');
+  });
+
+  it.each(RETIRED_STUB_NAMES)('a leftover %s record does not make the Stop hook block', (name) => {
+    // Written directly: writeSkillActiveState() is a no-op for 'none' protection, so a record of this kind can only be a leftover.
+    const now = new Date().toISOString();
+    writeSkillActiveStateCopies(
+      stubDir,
+      {
+        ...emptySkillActiveStateV2(),
+        support_skill: {
+          active: true,
+          skill_name: name,
+          session_id: 'session-stub',
+          started_at: now,
+          last_checked_at: now,
+          reinforcement_count: 0,
+          max_reinforcements: 5,
+          stale_ttl_ms: 15 * 60 * 1000,
+        },
+      },
+      'session-stub',
+    );
+    expect(readSkillActiveState(stubDir, 'session-stub')?.skill_name).toBe(name);
+    const result = checkSkillActiveState(stubDir, 'session-stub');
+    expect(result.shouldBlock).toBe(false);
   });
 });
