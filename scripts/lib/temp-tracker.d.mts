@@ -76,19 +76,6 @@ export declare function trackTempFile(options: {
   now?: Date;
 }): boolean;
 
-export declare function listDeepCandidates(options: {
-  stateDir: string;
-  tmpRoot?: string;
-  now?: Date;
-}): { dirs: string[]; files: string[] };
-
-export declare function deleteDeepCandidates(options: {
-  stateDir: string;
-  dirs: string[];
-  files: string[];
-  now?: Date;
-}): string[];
-
 export declare function listTempTracked(stateDir: string): Array<TempEntry>;
 
 export declare function sweepTempCleanup(options: {

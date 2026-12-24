@@ -336,9 +336,9 @@ export function recordTempFile({ stateDir, sessionId, filePath, tmpRoot, scratch
       if (current && tracked.category === hit.category) return { ok: true, added: false, refreshed: false, path: hit.path };
       // The path was created again or named with another category, so the row takes the identity and category of the file now on disk.
       Object.assign(tracked, hit, { trackedAt: now.toISOString(), tmpRoot: root });
-    writeTempTracked(file, { endedAt: null, entries: data.entries });
+      writeTempTracked(file, { endedAt: null, entries: data.entries });
       return { ok: true, added: false, refreshed: true, path: hit.path };
-  }
+    }
     data.entries.push({ ...hit, trackedAt: now.toISOString(), sessionId, tmpRoot: root });
     // A session that tracks a file is live: an ended mark left by an earlier sweep no longer applies to it.
     writeTempTracked(file, { endedAt: null, entries: data.entries });

@@ -2603,126 +2603,6 @@ interface TelegramVoiceMedia {
 
 /**
  * Transcribes one Telegram voice message and injects it as "[voice] <text>". The offset is persisted before the
- * download (AT-MOST-ONCE). Each refusal or failure is logged and leaves nothing in the pane. The transcription
- * runs inside the poll loop, so its 60 s limit bounds how long the loop waits.
- */
-async function handleTelegramVoice(
-  config: ReplyListenerDaemonConfig,
-  state: ReplyListenerState,
-  rateLimiter: RateLimiter,
-  mapping: SessionMapping,
-  updateId: number,
-  messageId: number,
-  media: TelegramVoiceMedia,
-): Promise<void> {
-  if (!rateLimiter.canProceed()) {
-    log(`WARN: Rate limit exceeded, dropping Telegram voice message ${messageId}`);
-    state.telegramLastUpdateId = updateId;
-    writeDaemonState(state);
-    state.errors++;
-    return;
-  }
-
-  // AT-MOST-ONCE: persist offset BEFORE the download
-  state.telegramLastUpdateId = updateId;
-  writeDaemonState(state);
-
-  const label = `Voice message ${messageId}`;
-  if ((media.duration ?? 0) > VOICE_MAX_SECONDS) {
-    log(`${label} dropped: longer than ${VOICE_MAX_SECONDS} seconds`);
-    return;
-  }
-  if ((media.file_size ?? 0) > VOICE_MAX_BYTES) {
-    log(`${label} dropped: larger than 20 MB`);
-    return;
-  }
-
-  const workDir = mkdtempSync(join(tmpdir(), "omc-voice-telegram-"));
-  try {
-    const oggPath = join(workDir, "voice.oga");
-    const wavPath = join(workDir, "voice.wav");
-    await downloadTelegramFile(config.telegramBotToken ?? "", media.file_id, oggPath);
-    await runFfmpeg(["-i", oggPath, "-ar", "16000", "-ac", "1", wavPath]);
-    const transcript = await transcribe(wavPath);
-    if (transcript.text === "") {
-      log(`${label} produced no text; nothing injected`);
-      return;
-    }
-    const success = await injectReply(
-      mapping.tmuxPaneId,
-      composeInboundText(`[voice] ${transcript.text}`, []),
-      "telegram",
-      config,
-      mapping,
-    );
-    if (success) {
-      state.messagesInjected++;
-      state.voiceOrigin = { at: new Date().toISOString(), sessionId: mapping.sessionId };
-      writeDaemonState(state);
-    } else {
-      state.errors++;
-    }
-  } catch (error) {
-    log(`${label} dropped: ${error instanceof Error ? error.message : String(error)}`);
-  } finally {
-    rmSync(workDir, { recursive: true, force: true });
-  }
-}
-
-/** Telegram voice note or audio file as the Bot API describes it. */
-interface TelegramVoiceMedia {
-  file_id: string;
-  duration?: number;
-  file_size?: number;
-}
-
-/**
- * Sends the "Injected into Claude Code session." confirmation to the Telegram chat as a reply to the injected message.
- * Non-critical: a failure is logged and does not change the injection result.
- */
-async function sendTelegramInjectedConfirmation(config: ReplyListenerDaemonConfig, replyTo: number): Promise<void> {
-  try {
-    const replyBody = JSON.stringify({
-      chat_id: config.telegramChatId,
-      text: "Injected into Claude Code session.",
-      reply_to_message_id: replyTo,
-    });
-
-    await new Promise<void>((resolve) => {
-      const replyReq = httpsRequest(
-        {
-          hostname: "api.telegram.org",
-          path: `/bot${config.telegramBotToken}/sendMessage`,
-          method: "POST",
-          family: 4,
-          headers: {
-            "Content-Type": "application/json",
-            "Content-Length": Buffer.byteLength(replyBody),
-          },
-          timeout: 5000,
-        },
-        (res) => {
-          res.resume(); // Drain response
-          resolve();
-        },
-      );
-
-      replyReq.on("error", () => resolve());
-      replyReq.on("timeout", () => {
-        replyReq.destroy();
-        resolve();
-      });
-
-      replyReq.write(replyBody);
-      replyReq.end();
-    });
-  } catch (e) {
-    log(`WARN: Failed to send confirmation reply: ${e}`);
-  }
-}
-
-/**
- * Transcribes one Telegram voice message and injects it as "[voice] <text>". The offset is persisted before the
  * download (AT-MOST-ONCE). Each refusal or failure is logged and leaves nothing in the pane. Each network and
  * process step has a 60 s limit, and the steps run in sequence inside the poll loop, so one voice message can hold the
  * loop for several minutes.
@@ -2772,7 +2652,7 @@ async function handleTelegramVoice(
     }
     const success = await injectReply(
       mapping.tmuxPaneId,
-      `[voice] ${transcript.text}`,
+      composeInboundText(`[voice] ${transcript.text}`, []),
       "telegram",
       config,
       mapping,
@@ -2781,7 +2661,7 @@ async function handleTelegramVoice(
       state.messagesInjected++;
       state.voiceOrigin = { at: new Date().toISOString(), sessionId: mapping.sessionId };
       writeDaemonState(state);
-      await sendTelegramInjectedConfirmation(config, messageId);
+      await acknowledgeTelegramInjection(config, messageId, `[voice] ${transcript.text}`);
     } else {
       state.errors++;
     }
