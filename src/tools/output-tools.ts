@@ -5,6 +5,7 @@
  * in-process server (omc-tools-server.ts) and in the public aggregate `allCustomTools` (index.ts).
  */
 
+import { resolve } from 'node:path';
 import { z } from 'zod';
 import {
   closeStore,
@@ -17,7 +18,7 @@ import {
   type SearchHit,
 } from '../../scripts/lib/fts-store.mjs';
 import { OUTPUT_INDEX_NAME, OUTPUT_RETENTION_DAYS } from '../../scripts/lib/tool-output-compress.mjs';
-import { getOmcRoot, validateWorkingDirectoryOrLinkedWorktree } from '../lib/worktree-paths.js';
+import { getOmcRoot, resolveSessionStateAnchor, toolProjectRoot, validateWorkingDirectoryOrLinkedWorktree } from '../lib/worktree-paths.js';
 import { frameUntrusted } from './tool-output.js';
 
 /** The longest reply of either tool, in bytes. */
@@ -80,14 +81,30 @@ const invalidArguments = (tool: string, error: z.ZodError) =>
   reply(`${tool}: ${error.issues.map((issue) => `${issue.path.join('.') || 'arguments'}: ${issue.message}`).join('; ')}`, true);
 
 /**
- * Runs `action` on the output index of the project of `workingDirectory`, the root the hook writes to. The index is opened for
- * the call and closed after it; an index that is off, or a failure, answers with the reason as an error reply.
+ * The state root of the output index. Without `requested` it is the one of the session's directory (a submodule's superproject,
+ * where the hooks write their state), or of the host's project when no session is bound. A `requested` directory inside the
+ * session's project reads the same index; any other one must be the host's project or a linked worktree of its repository.
  */
-export function withOutputIndex(action: (store: FtsStore) => Reply, workingDirectory?: string): Reply {
+function indexStateRoot(sessionDirectory?: string, requested?: string): string {
+  if (sessionDirectory !== undefined) {
+    const project = toolProjectRoot(sessionDirectory);
+    if (requested === undefined || toolProjectRoot(resolve(project, requested)) === project) {
+      return getOmcRoot(resolveSessionStateAnchor(project));
+    }
+  }
+  return getOmcRoot(validateWorkingDirectoryOrLinkedWorktree(requested));
+}
+
+/**
+ * Runs `action` on the output index of the project of `requested`, else of `sessionDirectory`, the root the hook writes to.
+ * The index is opened for the call and closed after it; an index that is off, or a failure, answers with the reason as an
+ * error reply.
+ */
+export function withOutputIndex(action: (store: FtsStore) => Reply, sessionDirectory?: string, requested?: string): Reply {
   let store: FtsStore | null = null;
   try {
     store = openStore(OUTPUT_INDEX_NAME, {
-      stateRoot: getOmcRoot(validateWorkingDirectoryOrLinkedWorktree(workingDirectory)),
+      stateRoot: indexStateRoot(sessionDirectory, requested),
       retentionDays: OUTPUT_RETENTION_DAYS,
     });
     if (!store) return reply(ftsStoreUnavailableReason() ?? 'the output index is unavailable', true);
@@ -165,7 +182,7 @@ function formatFetch(result: FetchResult): string {
   return `${meta}\n${result.text}`;
 }
 
-const outputSearchTool = {
+const outputSearchTool = (sessionDirectory?: string) => ({
   name: 'output_search',
   description: 'Search the outputs kept from compressed tool results (the output index). Returns the best hits with their sha: read one with output_fetch {sha}.',
   schema: outputSearchSchema,
@@ -177,11 +194,11 @@ const outputSearchTool = {
     return withOutputIndex((store) => {
       const hits = search(store, query, { limit, source, sort });
       return framedReply('output_search', hits.length === 0 ? `output_search: no hit for "${query}"` : formatHits(query, hits));
-    }, workingDirectory);
+    }, sessionDirectory, workingDirectory);
   },
-};
+});
 
-const outputFetchTool = {
+const outputFetchTool = (sessionDirectory?: string) => ({
   name: 'output_fetch',
   description: 'Read one output of the output index by its sha: a slice of characters (offset, limit) or the lines that match a pattern with context. The reply names next_offset (where the rest starts, null at the end) and total_lines.',
   schema: outputFetchSchema,
@@ -201,9 +218,14 @@ const outputFetchTool = {
       }
       if (!result) return reply(`output_fetch: sha ${sha} not found; the spill may have expired (7 days), or it is in a linked worktree: pass that worktree as workingDirectory`, true);
       return framedReply('output_fetch', formatFetch(result));
-    }, workingDirectory);
+    }, sessionDirectory, workingDirectory);
   },
-};
+});
+
+/** The output tools bound to a project: the session's directory, or the host's project when none is given. */
+export function createOutputTools(sessionDirectory?: string) {
+  return [outputSearchTool(sessionDirectory), outputFetchTool(sessionDirectory)];
+}
 
 /** The output tools, registered only with OMC_OUTPUT_INDEX=1. */
-export const outputTools = [outputSearchTool, outputFetchTool];
+export const outputTools = createOutputTools();

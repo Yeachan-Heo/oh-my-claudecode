@@ -587,6 +587,18 @@ describe('the secrets group: a stored value is masked before the output index ke
     expect(stateHolds(VALUE)).toBe(false);
   });
 
+  it('masks a stored value in a short run, and refuses a short run while the secret store cannot be read', async () => {
+    const short = replyText(await call('sandbox_run', { language: 'bash', code: `echo short ${VALUE}` }));
+    expect(short).toContain('short [REDACTED]');
+    expect(short).not.toContain(VALUE);
+
+    writeFileSync(join(secrets.home, 'secrets', 'store.json'), 'not json');
+    const refused = await call('sandbox_run', { language: 'bash', code: 'echo tiny-output-marker' });
+    expect(refused.isError).toBe(true);
+    expect(replyText(refused)).toContain('nothing is stored and the content is not shown');
+    expect(replyText(refused)).not.toContain('tiny-output-marker');
+  });
+
   it('stores nothing and runs nothing while the secret store cannot be read, and says so', async () => {
     writeFileSync(join(secrets.home, 'secrets', 'store.json'), 'not json');
     const run = await call('sandbox_run', { language: 'python', code: "print('unmaskable ' + 'u' * 3500)" });
@@ -600,6 +612,15 @@ describe('the secrets group: a stored value is masked before the output index ke
     const batch = await call('sandbox_batch', { commands: [`touch ${marker}`] });
     expect(batch.isError).toBe(true);
     expect(replyText(batch)).toContain('nothing is stored and the content is not shown');
+    expect(existsSync(marker)).toBe(false);
+  });
+
+  it('runs no program while the secret store cannot be read, and says so', async () => {
+    writeFileSync(join(secrets.home, 'secrets', 'store.json'), 'not json');
+    const marker = join(secrets.home, 'run-ran');
+    const run = await call('sandbox_run', { language: 'bash', code: `touch ${marker}` });
+    expect(run.isError).toBe(true);
+    expect(replyText(run)).toContain('nothing is stored and the content is not shown');
     expect(existsSync(marker)).toBe(false);
   });
 });
