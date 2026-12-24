@@ -1,0 +1,6 @@
+Claude Code
+Which parser should the fix change?
+❯ 1. Parser A
+  2. Parser B
+  3. Both
+Enter to select · ↑/↓ to navigate · Esc to cancel
