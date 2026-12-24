@@ -1865,6 +1865,13 @@ memoryCmd
     process.exit(runAutoMemoryCommand(['clear']));
   });
 
+memoryCmd
+  .command('gaps')
+  .description('List the earlier sessions of this project that have no autonomous memory extract yet')
+  .action(() => {
+    process.exit(runAutoMemoryCommand(['gaps']));
+  });
+
 const memorySkillsCmd = memoryCmd
   .command('skills')
   .description('List and promote the skill drafts of the autonomous memory');
