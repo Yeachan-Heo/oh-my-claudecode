@@ -52,13 +52,13 @@ function okResponse(json) {
   return { ok: true, status: 200, headers: {}, text: JSON.stringify(json) };
 }
 
-function fakeDollar({ env = ACTIVE_ENV, settingsEnv, respond = (body) => okResponse(scoreByMarker(body)), clockAfter, clockEarlyMs = 0, usage, messages = [], compactResult, writeThrows = false, diskPrefix, flakyBreakerRead = false, stallBreakerRead = false, stallRpmRead = false, rpmReadGate, rpmReadGates = {}, fsDelayMs = 0, brokenBreakerRead = false, breakerWriteDelayMs = 0, lockReadDelayMs = 0, sessionId = 'sess-1', stallModuleRead = false, stallSettings = false, onBreakerRead, rpmReadFails = [] } = {}) {
+function fakeDollar({ env = ACTIVE_ENV, settingsEnv, respond = (body) => okResponse(scoreByMarker(body)), clockAfter, clockEarlyMs = 0, usage, messages = [], compactResult, writeThrows = false, diskPrefix, flakyBreakerRead = false, stallBreakerRead = false, stallRpmRead = false, rpmReadGate, rpmReadGates = {}, fsDelayMs = 0, brokenBreakerRead = false, breakerWriteDelayMs = 0, lockReadDelayMs = 0, sessionId = 'sess-1', stallModuleRead = false, stallSettings = false, onBreakerRead, rpmReadFails = [], model } = {}) {
   const files = new Map();
   const mtimes = new Map();
   let flaked = false;
   let gated = false;
   let rpmReads = 0;
-  const calls = { fetch: [], write: 0, toast: [], log: 0, compact: 0, usage: 0, messages: 0, settings: 0, commandRegister: [] };
+  const calls = { fetch: [], write: 0, toast: [], log: 0, compact: 0, usage: 0, messages: 0, settings: 0, commandRegister: [], model: [] };
   const $ = {
     env: { get: async (name) => env[name] },
     settings: { read: async ({ key }) => { calls.settings++; if (stallSettings) return new Promise(() => {}); return key === 'env' ? settingsEnv : undefined; } },
@@ -114,6 +114,8 @@ function fakeDollar({ env = ACTIVE_ENV, settingsEnv, respond = (body) => okRespo
     },
     ui: { log: () => { calls.log++; }, toast: (text) => { calls.toast.push(text); } },
     command: { register: (spec) => { calls.commandRegister.push(spec); } },
+    // The model API of the host: `model(opts, n)` answers the n-th request; without it `$.model` is absent.
+    model: model ? { complete: async (opts) => { calls.model.push(opts); return model(opts, calls.model.length); } } : undefined,
   };
   const records = () => [...files.entries()].filter(([p]) => p.startsWith(`${SPOOL}/`)).map(([, t]) => JSON.parse(t));
   return { $, calls, files, records };
@@ -3090,13 +3092,13 @@ describe('jev-compaction module: mirrors and mods API', () => {
     expect(hooks.modules).toEqual(['./jev-compaction.mjs']);
     const source = readFileSync(join(root, 'hooks', 'jev-compaction.mjs'), 'utf8');
     const registrations = [...source.matchAll(/\bon\(\s*'([^']+)'\s*,\s*(?:\{[^}]*\}\s*,\s*)?([A-Za-z_$][\w$]*)\s*\)/g)];
-    expect(registrations.map((m) => m[1])).toEqual(['session.compact', 'turn.complete', 'turn.step', 'session.start', 'command.run', 'tool.call']);
+    expect(registrations.map((m) => m[1])).toEqual(['session.compact', 'turn.complete', 'turn.step', 'session.start', 'command.run', 'ui.render', 'tool.call', 'http.fetch']);
     for (const [, , name] of registrations) expect(source).toMatch(new RegExp(`^(?:async )?function\\*? ?${name}\\(`, 'm'));
     const envReads = [...source.matchAll(/\$\.env\.get\(([^)]*)\)/g)].map((m) => m[1].trim());
     expect(envReads.length).toBeGreaterThan(5);
     for (const arg of envReads) expect(arg).toMatch(/^'[A-Z0-9_]+'$/);
-    expect([...source.matchAll(/^\s*import\s.*from\s+'([^']+)'/gm)].map((m) => m[1])).toEqual(['../scripts/lib/jev-mask.mjs', '../scripts/lib/jev-series-mask.mjs', '../scripts/lib/jev-points.mjs', '../scripts/lib/jev-key-check.mjs', '../scripts/lib/jev-answers.mjs', '../scripts/lib/jev-checkpoint-prompts.mjs', '../scripts/lib/jev-binding.mjs', '../scripts/lib/message-groups.mjs', '../scripts/lib/omc-compaction-extras.mjs']);
-    for (const lib of ['jev-mask.mjs', 'jev-series-mask.mjs', 'jev-points.mjs', 'jev-key-check.mjs', 'jev-answers.mjs', 'jev-checkpoint-prompts.mjs', 'jev-binding.mjs', 'message-groups.mjs', 'omc-compaction-extras.mjs']) expect(readFileSync(join(root, 'scripts', 'lib', lib), 'utf8')).not.toMatch(/^\s*import\s/m);
+    expect([...source.matchAll(/^\s*import\s.*from\s+'([^']+)'/gm)].map((m) => m[1])).toEqual(['../scripts/lib/jev-mask.mjs', '../scripts/lib/jev-series-mask.mjs', '../scripts/lib/jev-points.mjs', '../scripts/lib/jev-key-check.mjs', '../scripts/lib/jev-answers.mjs', '../scripts/lib/jev-checkpoint-prompts.mjs', '../scripts/lib/jev-binding.mjs', '../scripts/lib/omc-compaction-extras.mjs', '../scripts/lib/message-groups.mjs', '../scripts/lib/jev-step-summary.mjs', '../scripts/lib/tool-output-cut.mjs', '../scripts/lib/tool-output-compress-json.mjs', '../scripts/lib/compress-rules-compile.mjs']);
+    for (const lib of ['jev-mask.mjs', 'jev-series-mask.mjs', 'jev-points.mjs', 'jev-key-check.mjs', 'jev-answers.mjs', 'jev-checkpoint-prompts.mjs', 'jev-binding.mjs', 'omc-compaction-extras.mjs', 'message-groups.mjs', 'jev-step-summary.mjs', 'tool-output-cut.mjs', 'tool-output-compress-json.mjs']) expect(readFileSync(join(root, 'scripts', 'lib', lib), 'utf8')).not.toMatch(/^\s*import\s/m);
     expect(source).not.toMatch(/\bimport\s*\(|\brequire\s*\(|\bprocess\.(?:env|argv|cwd|exit|platform)\b/);
     expect(source).not.toMatch(/\$\.ui\.log\s*\(|\$\.clock\.sleep\s*\(/);
   });
@@ -3125,6 +3127,12 @@ describe('jev-compaction module: settings fallback for the options of the stages
     ['CLAUDE_CONFIG_DIR', '/cfg/claude', (c) => c.configDir, '/cfg/claude', undefined],
     ['OMC_JEV_COMPACT_PASTES', 'active', (c) => c.pastes, 'active', 'off'],
     ['OMC_MEMORY_FLUSH', 'active', (c) => c.memoryFlush, 'active', 'off'],
+    ['OMC_STEP_LABELS', '1', (c) => c.stepLabels, true, false],
+    ['OMC_CACHE_WARM', '1', (c) => c.cacheWarm, true, false],
+    ['OMC_CACHE_WARM_TTL_S', '600', (c) => c.cacheWarmTtl, 600, 300],
+    ['OMC_CACHE_WARM_MAX', '3', (c) => c.cacheWarmMax, 3, 1],
+    ['OMC_REQUEST_COMPRESS', '1', (c) => c.requestCompress, true, false],
+    ['OMC_COMPRESS_TOOLS', 'mcp__x__y', (c) => c.compressTools.has('mcp__x__y'), true, false],
     ['OMC_JEV_COMPACT_PASTE_MIN_CHARS', '1234', (c) => c.pasteMinChars, 1234, 2000],
     ['OMC_JEV_COMPACT_PASTE_MAX_CHARS', '99999', (c) => c.pasteMaxChars, 99999, 30000],
     ['OMC_JEV_COMPACT_PASTE_YES', '0.5', (c) => c.pasteYes, 0.5, 0.8],
@@ -3145,6 +3153,8 @@ describe('jev-compaction module: settings fallback for the options of the stages
     ['OMC_JEV_COMPACT_CHECKPOINT', 'active', (c) => c.checkpoint, 'active', 'off'],
     ['OMC_JEV_COMPACT_CHECKPOINT_MODEL', 'haiku', (c) => c.checkpointModel, 'haiku', 'sonnet'],
     ['OMC_JEV_COMPACT_CHECKPOINT_MS', '5000', (c) => c.checkpointMs, 5000, 120000],
+    ['OMC_JEV_COMPACT_STEP_SUMMARY', 'active', (c) => c.stepSummary, 'active', 'off'],
+    ['OMC_JEV_COMPACT_STEP_SUMMARY_MODEL', 'sonnet', (c) => c.stepSummaryModel, 'sonnet', 'haiku'],
     ['OMC_JEV_COMPACT_CHECKPOINT_INPUT_CHARS', '9000', (c) => c.checkpointInputChars, 9000, 400000],
     ['OMC_JEV_COMPACT_OWNER_LAST', 'active', (c) => c.ownerLast, true, false],
     ['OMC_JEV_COMPACT_REGRET', 'shadow', (c) => c.regret, 'shadow', 'off'],
@@ -3161,7 +3171,7 @@ describe('jev-compaction module: settings fallback for the options of the stages
     ['OMC_JEV_CHECKPOINT', 'active', (c) => c.jevCheckpoint, true, false],
   ];
   // The keys readConfig read before those options (the other keys of its environment table).
-  const READ_BEFORE = ['OMC_JEV', 'OMC_JEV_SESSION_STRICT', 'TYPESAFE_API_KEY', 'OMC_JEV_ENDPOINT', 'OMC_JEV_MODEL', 'OMC_JEV_LOG_DIR', 'OMC_OFF_RECORD', 'OMC_JEV_MAX_REQUESTS', 'OMC_JEV_EXCERPT_CHARS_COMPACTION', 'OMC_JEV_COMPACT_AT_PERCENT', 'OMC_JEV_COMPACT_TARGET', 'OMC_JEV_COMPACT_TOAST', 'OMC_JEV_COMPACT_PRIVATE_PATHS', 'OMC_JEV_BREAKER', 'OMC_JEV_MAX_RPM', 'OMC_JEV_BREAKER_DIR', 'OS', 'USERPROFILE', 'HOME', 'OMC_JEV_ENDPOINT_PROFILE', 'OMC_JEV_FALLBACK_PROFILE', 'OMC_ENDPOINT_PROFILES_FILE', 'OMC_ENDPOINT_KEY_1', 'OMC_ENDPOINT_KEY_2', 'OMC_ENDPOINT_KEY_3', 'OMC_ENDPOINT_KEY_4', 'OMC_ENDPOINT_KEY_5', 'OMC_ENDPOINT_KEY_6', 'OMC_ENDPOINT_KEY_7', 'OMC_ENDPOINT_KEY_8'];
+  const READ_BEFORE = ['OMC_JEV', 'OMC_JEV_SESSION_STRICT', 'OMC_HEADROOM', 'TYPESAFE_API_KEY', 'OMC_JEV_ENDPOINT', 'OMC_JEV_MODEL', 'OMC_JEV_LOG_DIR', 'OMC_OFF_RECORD', 'OMC_JEV_MAX_REQUESTS', 'OMC_JEV_EXCERPT_CHARS_COMPACTION', 'OMC_JEV_COMPACT_AT_PERCENT', 'OMC_JEV_COMPACT_TARGET', 'OMC_JEV_COMPACT_TOAST', 'OMC_JEV_COMPACT_PRIVATE_PATHS', 'OMC_STATE_DIR', 'OMC_JEV_BREAKER', 'OMC_JEV_MAX_RPM', 'OMC_JEV_BREAKER_DIR', 'OS', 'USERPROFILE', 'HOME', 'OMC_JEV_ENDPOINT_PROFILE', 'OMC_JEV_FALLBACK_PROFILE', 'OMC_ENDPOINT_PROFILES_FILE', 'OMC_ENDPOINT_KEY_1', 'OMC_ENDPOINT_KEY_2', 'OMC_ENDPOINT_KEY_3', 'OMC_ENDPOINT_KEY_4', 'OMC_ENDPOINT_KEY_5', 'OMC_ENDPOINT_KEY_6', 'OMC_ENDPOINT_KEY_7', 'OMC_ENDPOINT_KEY_8'];
   const configFor = (env, settingsEnv) => { const fake = fakeDollar({ env, settingsEnv }); return readConfig(fake.$).then((cfg) => ({ cfg, calls: fake.calls })); };
 
   it('the shared breaker of a literal loopback endpoint with no key is the directory breakerSettings gives for that endpoint, and differs from the keyed one', async () => {
@@ -3937,7 +3947,7 @@ describe('jev-compaction module: refused batches, unrated results, well-formed b
   it('a host that rejects the turn.step registration still gets the other handlers', () => {
     const seen = [];
     register((event) => { if (event === 'turn.step') throw new Error('unknown event'); seen.push(event); });
-    expect(seen).toEqual(['session.compact', 'turn.complete', 'session.start', 'command.run', 'tool.call']);
+    expect(seen).toEqual(['session.compact', 'turn.complete', 'session.start', 'command.run', 'ui.render', 'tool.call', 'http.fetch']);
   });
 
   it('without String.prototype.toWellFormed the regular expression gives the same result as the native method', () => {
@@ -6157,5 +6167,106 @@ describe('jev-compaction module: /cut removes chosen message groups from the con
     expect(s.fake.records().filter((r) => r.event === 'cut')).toEqual([expect.objectContaining({
       event: 'cut', result: 'skipped', agent_id: null, cut_groups: [2], messages_before: 10, messages_after: 10, chars_removed: 0,
     })]);
+  });
+});
+
+describe('jev-compaction module: the one-line summary of a removed step (OMC_JEV_COMPACT_STEP_SUMMARY)', () => {
+  // The target keeps a tenth of the characters, so that the compaction removes all three results (the default keeps half and stops after the Grep).
+  const TARGET = { OMC_JEV_COMPACT_TARGET: '0.1' };
+  const ON = { ...ACTIVE_ENV, ...TARGET, OMC_JEV_COMPACT_STEP_SUMMARY: 'active' };
+  // Three results that Jev scores 0 (no marker): a Grep of 20 KB, a Read of 8 KB and a Bash of 5 KB.
+  const STEPS = [
+    { tool: 'Grep', input: { pattern: 'TODO', path: '/work/src' }, chars: 20000 },
+    { tool: 'Read', input: { file_path: '/work/notes.txt' }, chars: 8000 },
+    { tool: 'Bash', input: { command: 'npm run build' }, chars: 5000 },
+  ];
+  const THREE = { isAnswered: true, text: 'Grep finds 3 TODO lines\nRead shows the build flags\nBash build exits 0' };
+  // The rows of the steps, then six rows that the tail keeps.
+  const stepMessages = (steps) => {
+    const rows = [{ role: 'user', text: 'Task: check the build and the notes.', toolUses: [] }];
+    steps.forEach((step, k) => {
+      rows.push({ role: 'assistant', text: `Step ${k}.`, toolUses: [{ tool_use_id: `s${k}`, tool: step.tool, input: step.input }] });
+      rows.push({ role: 'user', text: '', toolUses: [], toolResults: [{ tool_use_id: `s${k}`, text: `${step.result ?? 'Output'} ${'x'.repeat(step.chars)}`, isError: false }] });
+    });
+    for (let k = 0; k < 6; k++) rows.push({ role: k % 2 ? 'user' : 'assistant', text: `Later ${k}.`, toolUses: [] });
+    return rows;
+  };
+  // The turn that made the results (where the lines are asked for), then the compaction that removes them.
+  async function runSteps(env, steps, model) {
+    const handlers = load();
+    const messages = stepMessages(steps);
+    const fake = fakeDollar({ env, messages, model });
+    await handlers['turn.complete'](fake.$, Object.freeze({}), async () => ({}));
+    expect(await until(() => fake.records().some((r) => r.event === 'step_summary')), 'the turn writes its record').toBe(true);
+    const out = await handlers['session.compact'](fake.$, Object.freeze({ trigger: 'manual', messages }), summaryNext());
+    return { fake, texts: (out.messages ?? []).map((m) => m.text ?? '').join('\n') };
+  }
+
+  it('is off by default: a turn asks no model', async () => {
+    const handlers = load();
+    const fake = fakeDollar({ env: ACTIVE_ENV, messages: stepMessages(STEPS), model: () => THREE });
+    await handlers['turn.complete'](fake.$, Object.freeze({}), async () => ({}));
+    expect(fake.calls.model).toHaveLength(0);
+    expect(fake.records().some((r) => r.event === 'step_summary')).toBe(false);
+  });
+
+  it('the switch and its model: off unless active or shadow, active only at the active point, the model defaults to haiku', async () => {
+    const cfg = async (env) => readConfig(fakeDollar({ env }).$);
+    expect((await cfg(ACTIVE_ENV)).stepSummary).toBe('off');
+    expect((await cfg({ ...ACTIVE_ENV, OMC_JEV_COMPACT_STEP_SUMMARY: 'active' })).stepSummary).toBe('active');
+    expect((await cfg({ ...ACTIVE_ENV, OMC_JEV: 'compaction', OMC_JEV_COMPACT_STEP_SUMMARY: 'active' })).stepSummary).toBe('shadow');
+    expect((await cfg({ ...ACTIVE_ENV, OMC_JEV_COMPACT_STEP_SUMMARY: 'yes' })).stepSummary).toBe('off');
+    expect((await cfg(ACTIVE_ENV)).stepSummaryModel).toBe('haiku');
+    expect((await cfg({ ...ACTIVE_ENV, OMC_JEV_COMPACT_STEP_SUMMARY_MODEL: 'sonnet' })).stepSummaryModel).toBe('sonnet');
+  });
+
+  it('three removed results cost one model request, and each trace ends with its line; the compaction asks no model', async () => {
+    const { fake, texts } = await runSteps(ON, STEPS, () => THREE);
+    expect(fake.calls.model, 'one request for the three results').toHaveLength(1);
+    expect(texts).toMatch(/\[compacted\] Grep\(.*\) - result of \d+ chars removed: Grep finds 3 TODO lines$/m);
+    expect(texts).toMatch(/\[compacted\] Read\(.*\) - result of \d+ chars removed: Read shows the build flags$/m);
+    expect(texts).toMatch(/\[compacted\] Bash\(.*\) - result of \d+ chars removed: Bash build exits 0$/m);
+  });
+
+  it('a line with a semicolon, brackets or a dash keeps its words and loses the marks', async () => {
+    const { texts } = await runSteps(ON, STEPS, () => ({ isAnswered: true, text: 'Found the flag; kept (it) - ok\nRead shows the build flags\nBash build exits 0' }));
+    expect(texts).toMatch(/\[compacted\] Grep\(.*\) - result of \d+ chars removed: Found the flag kept it ok$/m);
+  });
+
+  it('a line over 90 characters is dropped: its step keeps the plain trace', async () => {
+    const long = 'Read '.repeat(40).trim();
+    const { texts } = await runSteps(ON, STEPS, () => ({ isAnswered: true, text: `${long}\nRead shows the build flags\nBash build exits 0` }));
+    expect(texts).not.toContain(long);
+    expect(texts).toMatch(/\[compacted\] Grep\(.*\) - result of \d+ chars removed$/m);
+    expect(texts).toMatch(/\[compacted\] Read\(.*\) - result of \d+ chars removed: Read shows the build flags$/m);
+  });
+
+  it('a step whose result holds a secret is not sent: the request names the other steps only', async () => {
+    const steps = [STEPS[0], STEPS[1], { tool: 'Bash', input: { command: 'echo ok' }, chars: 5000, result: `export TOKEN=${['sk', 'live', '0123456789abcdefghijklmnop'].join('_')}` }];
+    const { fake } = await runSteps(ON, steps, () => ({ isAnswered: true, text: 'Grep finds 3 TODO lines\nRead shows the build flags' }));
+    expect(fake.calls.model).toHaveLength(1);
+    const prompt = fake.calls.model[0].prompt;
+    expect(prompt).toContain('Step 2: Read');
+    expect(prompt).not.toContain('sk_live');
+    expect(prompt).not.toContain('echo ok');
+  });
+
+  it('shadow asks and writes a record; the traces stay as they are', async () => {
+    const { fake, texts } = await runSteps({ ...ACTIVE_ENV, ...TARGET, OMC_JEV_COMPACT_STEP_SUMMARY: 'shadow' }, STEPS, () => THREE);
+    expect(fake.calls.model).toHaveLength(1);
+    expect(texts).not.toContain('Grep finds 3 TODO lines');
+    expect(fake.records().find((r) => r.event === 'step_summary')).toMatchObject({ mode: 'shadow', sent: 3, answered: 3 });
+  });
+
+  it('a reply with another number of lines writes no line; the record names the reason', async () => {
+    const { fake, texts } = await runSteps(ON, STEPS, () => ({ isAnswered: true, text: 'Grep finds 3 TODO lines' }));
+    expect(texts).not.toContain('Grep finds 3 TODO lines');
+    expect(fake.records().find((r) => r.event === 'step_summary')).toMatchObject({ reason: 'line_count', answered: 0 });
+  });
+
+  it('no model API: nothing is asked, the traces stay as they are and the record names the reason', async () => {
+    const { fake, texts } = await runSteps(ON, STEPS, undefined);
+    expect(texts).toMatch(/\[compacted\] Grep\(.*\) - result of \d+ chars removed$/m);
+    expect(fake.records().find((r) => r.event === 'step_summary')).toMatchObject({ reason: 'no_model_api', answered: 0 });
   });
 });

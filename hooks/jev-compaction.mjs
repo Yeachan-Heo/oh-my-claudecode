@@ -55,6 +55,9 @@
  * compaction adds it as one block (scripts/lib/memory-flush-restore.mjs). `shadow` writes only a record. A failed request writes no file, and so
  * does an answer that lands after a compaction started.
  *
+ * Step labels (OMC_STEP_LABELS=1). The first request of a step after the tool calls of the step before names those calls in one line (haiku,
+ * in the background), and the host draws it as a row (stepLabelRow). The model never sees the row; a wrong or failed answer draws none.
+ *
  * turn.step. After a compaction of the main loop that this module installed, the first model request
  * that carries usage writes an `after` record: the input tokens the API counted for it
  * (tokens_after_real) next to chars_after of the compaction record (compact_ts). Every record carries
@@ -286,8 +289,12 @@ import { holdsPartOfKey, withheldText } from '../scripts/lib/jev-key-check.mjs';
 import { noulProbability, scoreOf as answerScore } from '../scripts/lib/jev-answers.mjs';
 import { CHECKPOINT_SUMMARY_PROMPT, CHECKPOINT_SYSTEM, CHECKPOINT_TURN_PREFIX_PROMPT, CHECKPOINT_UPDATE_PROMPT } from '../scripts/lib/jev-checkpoint-prompts.mjs';
 import { BINDING_HEADER, renderBinding } from '../scripts/lib/jev-binding.mjs';
+import { CACHE_WARM_MAX, CACHE_WARM_MS, CACHE_WARM_PROMPT, CACHE_WARM_TICK_MS, CACHE_WARM_TTL_S, STEP_LABEL_MAX_PER_SESSION, STEP_LABEL_MAX_WAITING, STEP_LABEL_MIN_GAP_MS, STEP_LABEL_MODEL, STEP_LABEL_ROW_PREFIX, cacheWarmArms, cacheWarmAskDue, cacheWarmDue, cacheWarmMiss, memoryFlushDue, memoryFlushFileName, memoryFlushModeOf, memoryFlushPrompt, memoryFlushText, requestBodyOf, requestCompressFile, requestCompressToolsOf, stepBatchOf, stepLabelOf, stepLabelPrompt, toolResultsOf } from '../scripts/lib/omc-compaction-extras.mjs';
 import { groupsDigest, messageGroups } from '../scripts/lib/message-groups.mjs';
-import { memoryFlushDue, memoryFlushFileName, memoryFlushModeOf, memoryFlushPrompt, memoryFlushText } from '../scripts/lib/omc-compaction-extras.mjs';
+import { STEP_SUMMARY_FIELD_CHARS, STEP_SUMMARY_MODEL, summarizeCells } from '../scripts/lib/jev-step-summary.mjs';
+import { compressedMarker, cutToolOutput, inCutBounds } from '../scripts/lib/tool-output-cut.mjs';
+import { compressJson, parseJsonDocument } from '../scripts/lib/tool-output-compress-json.mjs';
+import { findCompressRule, parseRulesText } from '../scripts/lib/compress-rules-compile.mjs';
 
 const POINT = 'compaction';
 // The last messages stay whole: the work in flight.
@@ -300,6 +307,8 @@ const tailEnd = (cfg, keepFrom, length) => (cfg.tailByLoop ? keepFrom : Math.min
 const HOST_MS = 2000;
 // The facts before a compaction (memoryFlush): a model request in the background, so the bound is the length of a model answer.
 const MEMORY_FLUSH_MS = 60000;
+// The label of a tool step (OMC_STEP_LABELS): a model request in the background, bounded like the facts before a compaction.
+const STEP_LABEL_MS = 30000;
 // Cap on the host call for the session's directory, read only with a private path: it comes out of the time the compaction has for Jev.
 const CWD_MS = 200;
 // Up to BATCH * MAX_REQUESTS = 240 results are scored per compaction. A 40-question request took
@@ -910,10 +919,18 @@ function freshState() {
     checkpointTurn: undefined, checkpointInFlight: 0,
     // The facts before a compaction (memoryFlush): saved once per compaction cycle (a compaction of the main loop and a session start end the cycle), and the run in progress.
     memoryFlushed: false, memoryFlushRun: undefined,
+    // The one-line summaries of the removed steps by tool_use_id (OMC_JEV_COMPACT_STEP_SUMMARY), the results already asked about, and the batch in progress.
+    stepSummaries: new Map(), stepSummaryTried: new Set(), stepSummaryRun: undefined,
+    // The labels of the tool steps (OMC_STEP_LABELS): the requests running, the time of the last one, the labels asked for, and the text of each row.
+    stepLabelRuns: new Set(), stepLabelAt: -Infinity, stepLabelCount: 0, stepLabelText: new Map(),
+    // The keep-warm of the prompt cache (cacheWarm): the usage and the start of the last request of the main loop, and the pause in progress ({ count, turnEnd, lastAsk, timer }).
+    lastMainUsage: undefined, lastMainStart: undefined, warm: undefined,
     cachedConfig: undefined, cachedAt: -Infinity, growthArmed: false, growthBase: undefined, skipBase: undefined, ownCompactInFlight: false,
     batchRefusedUntil: new Map(), pendingAfter: undefined, moduleRev: undefined, agentChecked: undefined,
     regret: undefined, regretPins: [], // the regret watch of the last compaction, and the keys it pinned for the next one (regretWatch)
     blockVerdicts: new Map(), blockHeld: new Map(), blockBackground: { busy: false, at: -Infinity, run: undefined, stop: false },
+    requestRules: undefined, // the rules of the request path (requestRulesNow), read again once CONFIG_TTL_MS has passed
+    requestCompressed: new Map(), // per tool use id: the text that the engine's requests carry in its place (null when it is not cut), so every later request carries the same bytes
     blockAsk: new Map(), // per session and per block: the failed attempts of the question and when the block may be asked about again (the host process keeps the module for the whole session, so no file is needed)
     // /cut: the list of the conversation (its digest and groups), the selected group ids, and the plan that the next plugin compaction takes once.
     cut: undefined, cutSelection: undefined, cutPlan: undefined,
@@ -1128,12 +1145,20 @@ export async function readConfig($) {
   const env = {
     OMC_JEV: await $.env.get('OMC_JEV'),
     OMC_JEV_SESSION_STRICT: await $.env.get('OMC_JEV_SESSION_STRICT'),
+    OMC_COMPRESS_TOOLS: await $.env.get('OMC_COMPRESS_TOOLS'),
     TYPESAFE_API_KEY: await $.env.get('TYPESAFE_API_KEY'),
     OMC_JEV_ENDPOINT: await $.env.get('OMC_JEV_ENDPOINT'),
     OMC_JEV_MODEL: await $.env.get('OMC_JEV_MODEL'),
     OMC_JEV_LOG_DIR: await $.env.get('OMC_JEV_LOG_DIR'),
     OMC_OFF_RECORD: await $.env.get('OMC_OFF_RECORD'),
     OMC_MEMORY_FLUSH: await $.env.get('OMC_MEMORY_FLUSH'),
+    OMC_STEP_LABELS: await $.env.get('OMC_STEP_LABELS'),
+    OMC_CACHE_WARM: await $.env.get('OMC_CACHE_WARM'),
+    OMC_CACHE_WARM_TTL_S: await $.env.get('OMC_CACHE_WARM_TTL_S'),
+    OMC_CACHE_WARM_MAX: await $.env.get('OMC_CACHE_WARM_MAX'),
+    OMC_REQUEST_COMPRESS: await $.env.get('OMC_REQUEST_COMPRESS'),
+    OMC_STATE_DIR: await $.env.get('OMC_STATE_DIR'),
+    OMC_HEADROOM: await $.env.get('OMC_HEADROOM'),
     OMC_JEV_MAX_REQUESTS: await $.env.get('OMC_JEV_MAX_REQUESTS'),
     OMC_JEV_EXCERPT_CHARS_COMPACTION: await $.env.get('OMC_JEV_EXCERPT_CHARS_COMPACTION'),
     OMC_JEV_COMPACT_AT_PERCENT: await $.env.get('OMC_JEV_COMPACT_AT_PERCENT'),
@@ -1188,6 +1213,8 @@ export async function readConfig($) {
     OMC_JEV_COMPACT_CHECKPOINT_MODEL: await $.env.get('OMC_JEV_COMPACT_CHECKPOINT_MODEL'),
     OMC_JEV_COMPACT_CHECKPOINT_MS: await $.env.get('OMC_JEV_COMPACT_CHECKPOINT_MS'),
     OMC_JEV_COMPACT_CHECKPOINT_INPUT_CHARS: await $.env.get('OMC_JEV_COMPACT_CHECKPOINT_INPUT_CHARS'),
+    OMC_JEV_COMPACT_STEP_SUMMARY: await $.env.get('OMC_JEV_COMPACT_STEP_SUMMARY'),
+    OMC_JEV_COMPACT_STEP_SUMMARY_MODEL: await $.env.get('OMC_JEV_COMPACT_STEP_SUMMARY_MODEL'),
     OMC_JEV_COMPACT_REGRET: await $.env.get('OMC_JEV_COMPACT_REGRET'),
     OMC_JEV_CHECKPOINT: await $.env.get('OMC_JEV_CHECKPOINT'),
     OMC_JEV_BREAKER: await $.env.get('OMC_JEV_BREAKER'),
@@ -1299,6 +1326,9 @@ export async function readConfig($) {
   // The checkpoint stage (OMC_JEV_COMPACT_CHECKPOINT) runs at most as shadow while the point itself is not active.
   const checkpointRead = pasteMode(env.OMC_JEV_COMPACT_CHECKPOINT);
   const checkpoint = checkpointRead === 'active' && mode !== 'active' ? 'shadow' : checkpointRead;
+  // The step summaries (OMC_JEV_COMPACT_STEP_SUMMARY) follow the same rule: at most shadow while the point itself is not active.
+  const stepSummaryRead = pasteMode(env.OMC_JEV_COMPACT_STEP_SUMMARY);
+  const stepSummary = stepSummaryRead === 'active' && mode !== 'active' ? 'shadow' : stepSummaryRead;
   const binding = String(env.OMC_JEV_COMPACT_BINDING ?? '').trim() === 'active';
   return {
     mode,
@@ -1313,6 +1343,17 @@ export async function readConfig($) {
     // OMC_MEMORY_FLUSH=active or shadow (off otherwise, and off while the point is off): the facts saved before a compaction (memoryFlush).
     memoryFlush: mode === 'off' ? 'off' : memoryFlushModeOf(env.OMC_MEMORY_FLUSH),
     memoryDir: stateDir ? `${stateDir}/memory-flush` : undefined,
+    // OMC_STEP_LABELS=1: a one-line label above the tool calls of each step, drawn as a row (stepLabelStart). Off otherwise, whatever the point.
+    stepLabels: String(env.OMC_STEP_LABELS ?? '').trim() === '1',
+    // OMC_CACHE_WARM=1: the keep-warm of the prompt cache between turns (cacheWarm), with the TTL it assumes in seconds and the cap of its asks in one pause.
+    cacheWarm: env.OMC_CACHE_WARM === '1',
+    cacheWarmTtl: positiveInt(env.OMC_CACHE_WARM_TTL_S, CACHE_WARM_TTL_S),
+    cacheWarmMax: positiveInt(env.OMC_CACHE_WARM_MAX, CACHE_WARM_MAX),
+    // OMC_REQUEST_COMPRESS=1 (off otherwise, and off while the point is off, while OMC_HEADROOM=1 (which compresses the requests itself) or while OMC_STATE_DIR is set: the project rules then sit under a state root this hook cannot resolve, and a cut could take a result that a passthrough rule keeps): the tool results of the engine's requests are cut (requestCompress), the originals go to compressDir.
+    requestCompress: mode !== 'off' && Boolean(homeForState) && ['1'].includes(String(env.OMC_REQUEST_COMPRESS ?? '').trim()) && String(env.OMC_HEADROOM ?? '').trim() !== '1' && !env.OMC_STATE_DIR,
+    compressDir: homeForState ? `${slash(homeForState)}/.omc/state/compress` : undefined,
+    // The tools whose results the request path cuts: the same set as PostToolUse (Bash, and the names of OMC_COMPRESS_TOOLS).
+    compressTools: requestCompressToolsOf(env.OMC_COMPRESS_TOOLS),
     maxRequests: positiveInt(env.OMC_JEV_MAX_REQUESTS, 0),
     // OMC_JEV_COMPACT_MAX_PARALLEL: at most this many requests of the module waiting for an answer at once in this process (a positive number; 0, an empty or a wrong value, and no variable all mean no limit, as before it existed).
     maxParallel: positiveInt(env.OMC_JEV_COMPACT_MAX_PARALLEL, 0),
@@ -1411,6 +1452,8 @@ export async function readConfig($) {
     checkpointModel: String(env.OMC_JEV_COMPACT_CHECKPOINT_MODEL ?? '').trim() || CHECKPOINT_MODEL,
     checkpointMs: positiveInt(env.OMC_JEV_COMPACT_CHECKPOINT_MS, CHECKPOINT_MS),
     checkpointInputChars: positiveInt(env.OMC_JEV_COMPACT_CHECKPOINT_INPUT_CHARS, CHECKPOINT_INPUT_CHARS),
+    stepSummary,
+    stepSummaryModel: String(env.OMC_JEV_COMPACT_STEP_SUMMARY_MODEL ?? '').trim() || STEP_SUMMARY_MODEL,
   };
 }
 
@@ -1923,6 +1966,35 @@ async function offRecordSession($, cfg) {
   if (!sessionId) return true;
   try { return await $.fs.exists(`${cfg.offRecordDir}/${safeName(sessionId)}`); } catch { return true; }
 }
+
+// Whether the security configuration sets disableExternalLLM (isExternalLLMDisabled in src/lib/security-config.ts): OMC_SECURITY=strict,
+// or the user or a project config file. A commented-out setting counts too, and so does a file that exists and cannot be read.
+async function externalLlmDisabled($, cfg) {
+  try {
+    if ((await $.env.get('OMC_SECURITY')) === 'strict') return true;
+    const files = [];
+    if (cfg.home) {
+      const windows = (await $.env.get('OS')) === 'Windows_NT';
+      const configDir = windows ? (await $.env.get('APPDATA')) || `${cfg.home}/AppData/Roaming` : (await $.env.get('XDG_CONFIG_HOME')) || `${cfg.home}/.config`;
+      files.push(`${slash(configDir)}/claude-omc/config.jsonc`);
+    }
+    const cwd = await hostValue($, () => $.session.cwd(), Date.now() + CWD_MS);
+    const projectDir = await $.env.get('CLAUDE_PROJECT_DIR');
+    const dirs = [projectDir, cwd].filter((dir) => typeof dir === 'string' && dir !== '').map(slash);
+    if (dirs.length) dirs.push(await projectRootOf($, dirs[dirs.length - 1]));
+    for (const dir of new Set(dirs)) files.push(`${dir}/.claude/omc.jsonc`);
+    for (const file of files) {
+      const read = await readTextSafe($, file);
+      if (read.unreadable || /"disableExternalLLM"\s*:\s*true/.test(read.text ?? '')) return true;
+    }
+    return false;
+  } catch {
+    return true;
+  }
+}
+
+// Whether a step summary or a step label may not be sent to a model: an off-record session, or disableExternalLLM.
+const stepTextBlocked = async ($, cfg) => (await offRecordSession($, cfg)) || (await externalLlmDisabled($, cfg));
 
 // No request goes out: paused after a failure, breaker open, OMC_JEV_MAX_REQUESTS used up, the
 // shared breaker open, or RPM capacity exhausted.
@@ -3203,6 +3275,13 @@ function traceLine(c) {
   return `[compacted] ${c.use.tool}(${clip(c.summary, TRACE_INPUT_CHARS)}) - ${what}${c.why || c.digest || ''}${archiveSuffix(c.archivePath)}`;
 }
 
+// The line of a removed step (OMC_JEV_COMPACT_STEP_SUMMARY) for its digest slot: the trace ends with it, after its size, when the result was summarized
+// and may be sent (a result that is withheld, a secret or a task output gets none; an error keeps its own digest).
+function stepDigest(c, stepSummaries) {
+  const line = stepSummaries?.get(c.id);
+  return line && !c.res.isError && c.textOnly && !c.secret && !c.proseSecret && !c.taskOutput && !c.why ? `: ${line}` : '';
+}
+
 // A notification's cut keeps its summary and the first SHORT_CHARS of its <result> body (the part before it is the same fixed text in every
 // notification); without a <result>, the first SHORT_CHARS of the text. The kept text stays inside the notification's own tag, as in the host's row: the tag
 // makes it one quote to every reading of the row (a delivery the result quotes is no delivery), and the row is the notification it was at the next compaction.
@@ -3407,7 +3486,7 @@ function hookRowSummary(text, privatePaths) {
 
 // Candidates: tool results outside the first message and before `tailFrom` (unset: before the last KEEP_LAST messages) whose call is
 // in an earlier assistant message. The options stand in one object, so that a parameter added after it cannot take their place.
-function findCandidates(messages, privatePaths, notifications = false, { blockTraces = false, tailFrom, marks, hookRows, shortTail = false, errorDigest = false } = {}) {
+function findCandidates(messages, privatePaths, notifications = false, { blockTraces = false, tailFrom, marks, hookRows, shortTail = false, errorDigest = false, stepSummaries } = {}) {
   const outputs = backgroundOutputFiles(messages, privatePaths, marks);
   const uses = new Map();
   messages.forEach((m, i) => { if (m.role === 'assistant') for (const u of m.toolUses || []) uses.set(u.tool_use_id, { i, u }); });
@@ -3487,7 +3566,7 @@ function findCandidates(messages, privatePaths, notifications = false, { blockTr
       c.headTail = shortTail && (SHORT_TAIL_TOOLS.has(found.u.tool) || Boolean(r.isError));
       c.shortDone = shortTail && /^\[result shortened at compaction: /m.test(r.text || '');
       // The digest of an error that may be sent as it is and is withheld for no reason of its own: a task output is never sent to Jev, so it gets none.
-      c.digest = errorDigest && c.res.isError && c.textOnly && !c.secret && !c.proseSecret && !c.taskOutput && !c.why ? errorDigestOf(c.res.text, privatePaths) : '';
+      c.digest = errorDigest && c.res.isError && c.textOnly && !c.secret && !c.proseSecret && !c.taskOutput && !c.why ? errorDigestOf(c.res.text, privatePaths) : stepDigest(c, stepSummaries);
       c.trace = traceLine(c);
       c.fullCost = c.inputChars + c.resultChars;
       c.traceCost = c.trace.length + 1; // the newline that joins it to the assistant text
@@ -4834,8 +4913,13 @@ async function measureAfter($, usage) {
 // turn.step: every model request passes through here; the first one of the main loop after a compaction of this module that brings usage
 // writes the `after` record. The measurement never breaks a request.
 async function* firstRequest($, e, next) {
+  // The tool calls of the step before are read before this request adds its own rows; the model answers in the background.
+  if (e.agentId === undefined && e.index > 0) await stepLabelStart($);
+  // A request of the main loop begins a turn: the keep-warm pause in progress ends with it, and the turn's end arms the next one.
+  if (e.agentId === undefined) { session.lastMainStart = Date.now(); stopCacheWarm(); }
   const result = yield* next(e);
   try {
+    if (e.agentId === undefined) session.lastMainUsage = result?.usage;
     // Bounded: a session id or a write that never settles must not hold the model request (the pending entry is already taken).
     // The checkpoint's own model request is not the first request after the compaction it writes (its usage is not measured).
     if (e.agentId === undefined && session.pendingAfter && !session.checkpointInFlight) await withDeadline($, measureAfter($, result?.usage), HOST_MS);
@@ -4843,9 +4927,58 @@ async function* firstRequest($, e, next) {
   return result;
 }
 
+// OMC_STEP_LABELS=1 (stepLabels): the calls of the step before are named by haiku in the background, one request at a time per 3 seconds, at
+// most 5 waiting and 200 per session. Resolves once the request is started or refused; never rejects (a label is advisory).
+async function stepLabelStart($) {
+  try {
+    const cfg = session.cachedConfig ?? (await readConfig($));
+    if (!cfg.stepLabels) return;
+    const now = Date.now();
+    if (session.stepLabelRuns.size >= STEP_LABEL_MAX_WAITING || now - session.stepLabelAt < STEP_LABEL_MIN_GAP_MS || session.stepLabelCount >= STEP_LABEL_MAX_PER_SESSION) return;
+    const read = await withDeadline($, Promise.resolve().then(() => $.session.messages()), HOST_MS);
+    // The rows of one response (one row per block, results between them) share a group (groupsOf); the API form joins them when the host gives it.
+    let apiRead;
+    try { apiRead = 'value' in read ? await withDeadline($, Promise.resolve().then(() => $.session.messages({ as: 'api' })), HOST_MS) : undefined; } catch { apiRead = undefined; }
+    const batch = 'value' in read ? stepBatchOf(read.value, groupsOf(read.value, apiFormOf(apiRead?.value))) : [];
+    if (!batch.length) return;
+    session.stepLabelAt = now;
+    const seq = ++session.stepLabelCount;
+    const run = labelStep($, seq, batch, cfg).finally(() => session.stepLabelRuns.delete(run));
+    session.stepLabelRuns.add(run);
+  } catch { /* a label never breaks a request */ }
+}
+
+// The label of one step: the answer of haiku, one line, drawn as the row `omc-step-<seq>` (stepLabelRow). A failed or wrong answer draws no row.
+async function labelStep($, seq, batch, cfg) {
+  try {
+    if (await stepTextBlocked($, cfg)) return;
+    const got = await withDeadline($, Promise.resolve().then(() => $.model.complete({ model: STEP_LABEL_MODEL, prompt: maskSecrets(stepLabelPrompt(batch)) })), STEP_LABEL_MS);
+    const label = got.value?.isAnswered === true ? stepLabelOf(got.value.text) : undefined;
+    if (label === undefined) return;
+    const id = `${STEP_LABEL_ROW_PREFIX}${seq}`;
+    session.stepLabelText.set(id, label);
+    await $.ui.place({ id });
+  } catch { /* the labels are advisory: a step without a label draws no row */ }
+}
+
+// ui.render of a placed row (Placed): the label of an omc-step row, and any other row goes on down the chain. A render that fails leaves the row to the chain.
+function stepLabelRow($, e, next) {
+  const label = session.stepLabelText.get(e?.props?.id);
+  if (label === undefined) return next(e);
+  try {
+    const { Text } = $.ui.resolve(e);
+    return Text({ children: label });
+  } catch { return next(e); }
+}
+
+// The settled state of the step labels, for the tests of the switch (the requests run in the background, so a turn does not wait for them).
+export const stepLabelsForTests = { settled: () => Promise.allSettled([...session.stepLabelRuns]) };
+
 // session.start: keeps the directory the session starts in; the first one is kept. With OMC_CUT_COMMAND=1 it also registers /cut with the host.
 async function sessionStart($, e, next) {
   session.startCwd ??= e?.cwd;
+  // A new session starts a new cycle of the facts before a compaction.
+  session.memoryFlushed = false;
   try {
     if ((await $.env.get('OMC_CUT_COMMAND')) === '1') $.command.register({ name: 'cut', description: 'Remove message groups from context', argumentHint: 'list | <n>[-<m>][,<n>...] | confirm | clear' });
   } catch { /* no command API: /cut stays out */ }
@@ -8362,7 +8495,7 @@ async function decide($, e, cfg, record, started, pending, regretPins = []) {
   // The candidates with the copies among the held calls: a call held for a copy is held like a prose call that names a secret path, never archived (archiveSkip remembers
   // its first answer), and its trace names no input, since a trace is text that a series of traces may send and write; what it started is held with it.
   // With the tail by the open loop every row is looked at; the filter below leaves the loop out.
-  const candidates = findCandidates(messages, cfg.privatePaths, cfg.notifications, { blockTraces: cfg.blockTraces, tailFrom: cfg.tailByLoop ? messages.length : undefined, marks: heldMarks, hookRows: cfg.hookRows, shortTail: cfg.shortTail, errorDigest: cfg.errorDigest }).filter((c) => (c.note ? c.resIdx : c.useIdx) < keepFrom);
+  const candidates = findCandidates(messages, cfg.privatePaths, cfg.notifications, { blockTraces: cfg.blockTraces, tailFrom: cfg.tailByLoop ? messages.length : undefined, marks: heldMarks, hookRows: cfg.hookRows, shortTail: cfg.shortTail, errorDigest: cfg.errorDigest, stepSummaries: session.stepSummaries }).filter((c) => (c.note ? c.resIdx : c.useIdx) < keepFrom);
   record.candidates = candidates.length;
   // Archive: the planned path goes into every trace and cut before the floor and the cascade count their lengths (active only).
   const archMode = archiveModeIn(cfg, record);
@@ -9150,6 +9283,7 @@ async function checkpointRun($, e, cfg, record, decision) {
   return { messages: built, before: record.chars_before, after, predicted, tokensBefore: tokens.tokens, tokensAfter: predicted, followed };
 }
 async function compact($, e, next) {
+  if (e.agentId === undefined) stopCacheWarm();
   // A /cut the user confirmed (cutCommand) is taken by the plugin's own compaction, once. Any other compaction leaves the plan for it.
   if (session.cutPlan && e.trigger === 'plugin' && e.agentId === undefined) {
     const plan = session.cutPlan;
@@ -9316,6 +9450,105 @@ async function memoryFlush($, cfg) {
 // The settled state of the facts before a compaction, for the tests of the switch (the run is in the background, so a turn does not wait for it).
 export const memoryFlushForTests = { settled: () => session.memoryFlushRun ?? Promise.resolve() };
 
+// --- step summaries (OMC_JEV_COMPACT_STEP_SUMMARY) ---------------------------------------------------------------------------------------------------
+// The removable results get one line each. Every turn, in the background (ownThreshold, never awaited), at most STEP_SUMMARY_BATCH results that are longer
+// than SHORT_CHARS and were not asked about yet, oldest first, go to the model in one request. The line of each is kept by tool_use_id in the session, and
+// the compaction that removes the result reads it into the trace (stepDigest): it asks no model. `shadow` asks and writes the record only.
+const STEP_SUMMARY_BATCH = 20;
+const STEP_SUMMARY_MS = 20000;
+
+// The cell of a result as the model reads it: the tool name, each input and the start and the end of the result, at most STEP_SUMMARY_FIELD_CHARS each.
+// Undefined when a field holds a secret or a private path: that step is not sent (the check errorDigestOf makes for its text).
+function stepCell(c, privatePaths) {
+  const text = c.res.text;
+  const input = c.use.input && typeof c.use.input === 'object' ? c.use.input : {};
+  const field = (value) => (typeof value === 'string' ? value : (JSON.stringify(value) ?? '')).slice(0, STEP_SUMMARY_FIELD_CHARS);
+  const cell = {
+    tool: c.use.tool,
+    inputs: Object.entries(input).map(([name, value]) => [name, field(value)]),
+    head: text.slice(0, STEP_SUMMARY_FIELD_CHARS),
+    tail: text.length > STEP_SUMMARY_FIELD_CHARS ? text.slice(-STEP_SUMMARY_FIELD_CHARS) : '',
+  };
+  const fields = [cell.tool, ...cell.inputs.flat(), cell.head, cell.tail];
+  return fields.some((part) => maskSecrets(omitSecretLines(part, privatePaths)) !== part) ? undefined : cell;
+}
+
+/** One turn's batch of step summaries; the record `step_summary` says what came of it. Never rejects. */
+async function stepSummaryPass($, cfg) {
+  try {
+    if (await stepTextBlocked($, cfg)) return;
+    const messages = await $.session.messages();
+    const candidates = findCandidates(messages, cfg.privatePaths, cfg.notifications, { blockTraces: cfg.blockTraces, hookRows: cfg.hookRows, tailFrom: cfg.tailByLoop ? openLoopStart(messages, groupsOf(messages, undefined)) : undefined, shortTail: cfg.shortTail, errorDigest: cfg.errorDigest });
+    const cells = [];
+    let withheld = 0;
+    for (const c of candidates) {
+      if (cells.length === STEP_SUMMARY_BATCH) break;
+      if (c.note || c.hook || c.res.isError || !c.textOnly || c.taskOutput || c.secret || c.proseSecret || c.why || c.resultChars <= SHORT_CHARS || session.stepSummaryTried.has(c.id)) continue;
+      session.stepSummaryTried.add(c.id);
+      const cell = stepCell(c, cfg.privatePaths);
+      if (cell) cells.push({ id: c.id, cell });
+      else withheld++;
+    }
+    if (cells.length === 0) return;
+    if (await offRecordSession($, cfg)) return;
+    const started = Date.now();
+    const { reason, texts } = await summarizeCells($, cells.map((x) => x.cell), { model: cfg.stepSummaryModel, deadline: started + STEP_SUMMARY_MS });
+    if (cfg.stepSummary === 'active') cells.forEach((x, k) => { if (texts[k] !== undefined) session.stepSummaries.set(x.id, texts[k]); });
+    await writeRecord($, cfg, {
+      ts: isoNow(), point: POINT, event: 'step_summary', mode: cfg.stepSummary, model: cfg.stepSummaryModel,
+      sent: cells.length, withheld, answered: texts.filter((t) => t !== undefined).length, reason: reason ?? null, ms: Date.now() - started,
+    });
+  } catch { /* the summary never breaks a turn */ }
+}
+
+// The keep-warm of the prompt cache (OMC_CACHE_WARM=1; the helpers are in scripts/lib/omc-compaction-extras.mjs). After a turn of the main loop whose last
+// request wrote or read the prompt cache, a clock ticks every 10 s and asks a fork of the session for one short answer 90 % of the TTL after the start of the
+// last request of the main loop or after the last ask, at most OMC_CACHE_WARM_MAX times (one by default), so the next turn reads the cache
+// instead of writing it again. A pause ends at its cap, 30 minutes after the turn, at a miss, and at the next request of the main loop or a compaction;
+// the next turn arms a new one. The answers are not part of the history. Nothing here throws into a turn (ownThreshold catches it).
+function stopCacheWarm() {
+  const warm = session.warm;
+  session.warm = undefined;
+  try { warm?.timer?.cancel(); } catch { /* the clock is gone */ }
+}
+
+function armCacheWarm($, cfg) {
+  // The usage of the last request of the main loop arms once: a turn end that follows no such request (the answer of a keep-warm fork) neither arms
+  // a new pause nor ends the running one.
+  const usage = session.lastMainUsage;
+  session.lastMainUsage = undefined;
+  if (!usage) return;
+  stopCacheWarm();
+  if (!cfg.cacheWarm) return;
+  if (!cacheWarmArms(usage)) return;
+  const warm = { count: 0, turnEnd: Date.now(), lastAsk: undefined, timer: undefined };
+  session.warm = warm;
+  warm.timer = $.clock.every(CACHE_WARM_TICK_MS, () => { void cacheWarmAsk($, cfg, warm); });
+}
+
+// One ask of a pause: the window and the cap are checked first, and a miss ends the pause. Never rejects.
+async function cacheWarmAsk($, cfg, warm) {
+  try {
+    if (session.warm !== warm) return;
+    const now = Date.now();
+    if (!cacheWarmDue(warm, now, cfg.cacheWarmMax)) { stopCacheWarm(); return; }
+    // Nothing is asked before 90 % of the TTL after the start of the last request of the main loop, or after the last ask.
+    if (!cacheWarmAskDue({ mainStart: session.lastMainStart, lastAsk: warm.lastAsk }, now, cfg.cacheWarmTtl)) return;
+    // An off-record session sends nothing (offRecordSession): the pause ends without an ask.
+    if (cfg.offRecordDir && (await offRecordSession($, cfg))) { if (session.warm === warm) stopCacheWarm(); return; }
+    warm.count++;
+    warm.lastAsk = now;
+    // At the cap the clock ends with this ask: the pause asks no more, and the answer is not waited for.
+    if (warm.count >= cfg.cacheWarmMax) stopCacheWarm();
+    const got = await withDeadline($, Promise.resolve().then(() => $.model.fork({ prompt: CACHE_WARM_PROMPT })), CACHE_WARM_MS);
+    // A request of the main loop or a compaction ended the pause meanwhile: its answer is not read.
+    if (session.warm !== warm) return;
+    if (cacheWarmMiss(got.value?.usage)) stopCacheWarm();
+  } catch {
+    if (session.warm === warm) stopCacheWarm();
+  }
+}
+
 async function ownThreshold($, e, next) {
   const result = await next(e);
   try {
@@ -9324,8 +9557,12 @@ async function ownThreshold($, e, next) {
     // The verdicts of the blocks of text that lived a turn, in the background and never awaited (the pass never rejects); the configuration is the one an earlier turn read.
     if (session.cachedConfig && session.cachedConfig.blocks !== 'off') void backgroundBlockVerdicts($, session.cachedConfig);
     if (!session.cachedConfig || Date.now() - session.cachedAt > CONFIG_TTL_MS) { session.cachedConfig = await readConfig($); session.cachedAt = Date.now(); }
+    // The keep-warm of this turn: a turn that wrote or read the prompt cache arms it (cacheWarmArms), and it ends the pause of the turn before.
+    armCacheWarm($, session.cachedConfig);
     // The facts before a compaction are checked every turn until they are saved, not only every MIN_TURNS_BETWEEN turns.
     if (session.cachedConfig.memoryFlush !== 'off' && !session.memoryFlushed && !session.memoryFlushRun) session.memoryFlushRun = memoryFlush($, session.cachedConfig).finally(() => { session.memoryFlushRun = undefined; });
+    // The lines of the removable steps (OMC_JEV_COMPACT_STEP_SUMMARY) come every turn, in the background, so that a compaction reads them without a request.
+    if (session.cachedConfig.stepSummary !== 'off' && !session.stepSummaryRun) session.stepSummaryRun = stepSummaryPass($, session.cachedConfig).finally(() => { session.stepSummaryRun = undefined; });
     // While the growth gate is armed every turn reads the usage, not only every MIN_TURNS_BETWEEN turns.
     if (!session.growthArmed && session.turnCount - session.lastAttempt < MIN_TURNS_BETWEEN) return result;
     // The base of the growth gate is the lowest usage since the compaction: the first reading may still
@@ -9377,7 +9614,7 @@ async function ownThreshold($, e, next) {
     session.lastAttempt = session.turnCount;
     const messages = await $.session.messages();
     let before = messages.reduce((s, m) => s + messageChars(m), 0);
-    const candidates = findCandidates(messages, cfg.privatePaths, cfg.notifications, { blockTraces: cfg.blockTraces, hookRows: cfg.hookRows, tailFrom: cfg.tailByLoop ? openLoopStart(messages, groupsOf(messages, undefined)) : undefined, shortTail: cfg.shortTail, errorDigest: cfg.errorDigest });
+    const candidates = findCandidates(messages, cfg.privatePaths, cfg.notifications, { blockTraces: cfg.blockTraces, hookRows: cfg.hookRows, tailFrom: cfg.tailByLoop ? openLoopStart(messages, groupsOf(messages, undefined)) : undefined, shortTail: cfg.shortTail, errorDigest: cfg.errorDigest, stepSummaries: session.stepSummaries });
     // The blocks and messages that the cuts take off the list count with the costs of the candidates, as in decide (shapeOf), from the API form once it is read.
     const shapeIn = (apiForm, rows) => {
       const group = groupsOf(messages, apiForm);
@@ -9482,6 +9719,132 @@ async function ownThreshold($, e, next) {
   return result;
 }
 
+// Tool results of the engine's requests (OMC_REQUEST_COMPRESS=1): a result that the cut (tool-output-cut.mjs) shortens is replaced in the body by
+// its cut, and its original goes to compressDir/<session>/<tool use id>.txt. A block gets its replacement once per session (session.requestCompressed),
+// so every later request carries the same bytes for it and the prefix of the body holds. Fail-open: a body that is not JSON, a store that fails
+// and any error send the request as it was. Only requests of the engine to the messages endpoint are read.
+const REQUEST_MESSAGES_PATH = '/v1/messages';
+
+async function requestCompress($, e, next) {
+  let body = null;
+  try {
+    if (next?.origin?.plugin === 'engine' && String(e?.url ?? '').includes(REQUEST_MESSAGES_PATH) && typeof e?.init?.body === 'string') body = await compressedRequestBody($, e.init.body);
+  } catch {
+    body = null;
+  }
+  return body === null ? next(e) : next({ ...e, init: { ...e.init, body } });
+}
+
+// The body with its tool results replaced, or null when none is replaced (the request then goes on as it was).
+async function compressedRequestBody($, text) {
+  if (!session.cachedConfig || Date.now() - session.cachedAt > CONFIG_TTL_MS) { session.cachedConfig = await readConfig($); session.cachedAt = Date.now(); }
+  const cfg = session.cachedConfig;
+  if (!cfg.requestCompress) return null;
+  const body = requestBodyOf(text);
+  if (!body) return null;
+  let sessionId;
+  try { sessionId = await $.session.id(); } catch { sessionId = undefined; }
+  if (typeof sessionId !== 'string' || sessionId === '') return null;
+  const rules = await requestRulesNow($, cfg);
+  let changed = false;
+  for (const result of toolResultsOf(body)) {
+    if (!result.name) continue; // the tool of the result is not named in the body: it is left as it is
+    const replaced = await requestReplacement($, cfg, sessionId, result, rules);
+    if (replaced === null) continue;
+    result.block.content = replaced;
+    changed = true;
+  }
+  return changed ? JSON.stringify(body) : null;
+}
+
+async function requestReplacement($, cfg, sessionId, result, rules) {
+  if (!session.requestCompressed.has(result.id)) {
+    let replaced = null;
+    try { replaced = await compressRequestResult($, cfg, sessionId, result, rules); } catch { replaced = null; }
+    session.requestCompressed.set(result.id, replaced);
+  }
+  return session.requestCompressed.get(result.id);
+}
+
+// The text that replaces one tool result: its cut with the marker, or null when it is not cut or its original cannot be stored.
+async function compressRequestResult($, cfg, sessionId, result, rules) {
+  // The tool and the size are checked before the secrets are masked: a result the cut does not take is never masked (masking a long run is quadratic).
+  if (!cfg.compressTools.has(result.name) || !inCutBounds(result.text)) return null;
+  // A passthrough rule of the rules files (readRequestRules) keeps the result as it is: no cut and no original.
+  if (findCompressRule(rules, { tool: result.name, command: result.command })?.passthrough) return null;
+  const masked = maskSecrets(result.text);
+  const path = `${cfg.compressDir}/${requestCompressFile(sessionId, result.id)}`;
+  let stored = false;
+  const cut = cutToolOutput({ toolName: result.name, text: masked, original: { pathOf: () => path, write: () => { stored = true; } }, json: { compressJson, parseJsonDocument } });
+  if (!cut) return null;
+  // A JSON document that is only minified needs no original: a table and a cut that drops items name one in their own marker.
+  if (cut.kind === 'json' && !stored) return cut.text;
+  await $.fs.write(path, masked);
+  if (cut.kind === 'json') return cut.text;
+  return `${cut.text}\n${compressedMarker({ originalBytes: utf8Bytes(masked), compressedBytes: utf8Bytes(cut.text), kind: cut.kind, path })}`;
+}
+
+// The rules of the request path, read again once CONFIG_TTL_MS has passed, as the config is.
+async function requestRulesNow($, cfg) {
+  if (!session.requestRules || Date.now() - session.requestRules.at > CONFIG_TTL_MS) session.requestRules = { at: Date.now(), rules: await readRequestRules($, cfg) };
+  return session.requestRules.rules;
+}
+
+// The rules of the request path: the user file, then the project file when the trust file holds its sha256. The same files and checks as
+// scripts/lib/compress-rules.mjs, read through $.fs: a missing file gives no rule, and a file that does not check is skipped.
+async function readRequestRules($, cfg) {
+  if (!cfg.home) return [];
+  const windows = (await $.env.get('OS')) === 'Windows_NT';
+  const configDir = windows ? (await $.env.get('APPDATA')) || `${cfg.home}/AppData/Roaming` : (await $.env.get('XDG_CONFIG_HOME')) || `${cfg.home}/.config`;
+  const rules = [];
+  const load = (text, source, file) => {
+    try { rules.push(...parseRulesText(text, { source, file })); } catch { /* a file that does not check is not applied */ }
+  };
+  const user = `${slash(configDir)}/claude-omc/compress-rules.json`;
+  const userText = await readText($, user);
+  if (userText !== undefined) load(userText, 'user', user);
+  const cwd = await hostValue($, () => $.session.cwd(), Date.now() + CWD_MS);
+  if (typeof cwd === 'string' && cwd !== '') {
+    const project = `${await projectRootOf($, slash(cwd))}/.omc/compress-rules.json`;
+    const projectText = await readText($, project);
+    const trust = await readText($, `${slash(configDir)}/claude-omc/compress-trust.json`);
+    if (projectText !== undefined && trustedHashesOf(trust).has(await sha256Hex(projectText))) load(projectText, 'project', project);
+  }
+  return rules;
+}
+
+// The sha256 values of a trust file's text. A missing or corrupt file trusts nothing, as in scripts/lib/compress-rules.mjs.
+function trustedHashesOf(text) {
+  try {
+    const document = JSON.parse(text);
+    if (!document || typeof document !== 'object' || Array.isArray(document) || !Array.isArray(document.trusted)) return new Set();
+    return new Set(document.trusted.map((entry) => entry?.sha256));
+  } catch {
+    return new Set();
+  }
+}
+
+// The nearest directory upward from `start` with an `.omc` or `.git` entry, or `start` when none has one (as in scripts/lib/compress-rules.mjs).
+// A submodule checkout is passed over: its state root is the superproject's, as getOmcRoot gives it to PostToolUse.
+async function projectRootOf($, start) {
+  for (let dir = start; ;) {
+    if (!(await isSubmoduleCheckout($, dir)) && ((await ruleFileExists($, `${dir}/.omc`)) || (await ruleFileExists($, `${dir}/.git`)))) return dir;
+    const parent = dir.replace(/\/[^/]*$/, '') || '/';
+    if (parent === dir) return start;
+    dir = parent;
+  }
+}
+
+// A submodule checkout: its `.git` is a file that names the `.git/modules/` directory of its superproject, or `.git/worktrees/<name>/modules/` when the superproject is a linked worktree.
+const isSubmoduleCheckout = async ($, dir) => {
+  const text = await readText($, `${dir}/.git`);
+  return typeof text === 'string' && /^gitdir:.*[\\/]\.git[\\/](?:worktrees[\\/][^\\/]+[\\/])?modules[\\/]/m.test(text);
+};
+
+const ruleFileExists = async ($, path) => {
+  try { return await $.fs.exists(path); } catch { return false; }
+};
+
 /** Registers the handlers; the session state starts fresh. */
 export function register(on) {
   session = freshState();
@@ -9491,6 +9854,10 @@ export function register(on) {
   try { on('turn.step', firstRequest); } catch { /* no turn.step */ }
   try { on('session.start', sessionStart); } catch { /* no session.start */ }
   try { on('command.run', { command: 'cut' }, cutCommand); } catch { /* no command.run: /cut stays out */ }
+  // The row of a step label (OMC_STEP_LABELS): the host raises this for every placed row, and the hook answers only the labels it placed.
+  try { on('ui.render', { component: 'Placed' }, stepLabelRow); } catch { /* no ui.render */ }
   // Only the five watched tools reach the watch, through the matcher; a host without tool.call only loses the regret records.
   try { on('tool.call', { tool: REGRET_TOOLS }, regretWatch); } catch { /* no tool.call */ }
+  // The requests of the engine reach the request compression; without the switch it passes them on, and a host without http.fetch only loses it.
+  try { on('http.fetch', requestCompress); } catch { /* no http.fetch */ }
 }

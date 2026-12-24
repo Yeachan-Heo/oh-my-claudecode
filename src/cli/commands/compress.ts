@@ -28,12 +28,12 @@ import {
   type RuleTest,
 } from '../../../scripts/lib/compress-rules.mjs';
 import { readRegularFile } from '../../../scripts/lib/regular-file.mjs';
+import { compressToolOutput } from '../../../scripts/lib/tool-output-compress.mjs';
 import {
   COMPRESS_MIN_INPUT_BYTES,
   COMPRESS_MIN_SAVED_BYTES,
   COMPRESS_MIN_SAVED_RATIO,
-  compressToolOutput,
-} from '../../../scripts/lib/tool-output-compress.mjs';
+} from '../../../scripts/lib/tool-output-cut.mjs';
 import { rtkRules } from '../../../scripts/lib/command-filters/rtk-rules.mjs';
 import { filterFor } from '../../../scripts/lib/command-filters/index.mjs';
 import { claudeProjectDir, groupUncutCalls, listBashCalls, transcriptFilesOf } from '../../../scripts/lib/bash-history.mjs';
