@@ -399,11 +399,6 @@ function log(message: string): void {
   }
 }
 
-/** Appends a line to the reply listener log (the same redaction and rotation as the daemon). */
-export function logReplyListener(message: string): void {
-  log(message);
-}
-
 /**
  * Read daemon state from disk
  */
