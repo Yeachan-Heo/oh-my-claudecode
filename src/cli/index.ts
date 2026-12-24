@@ -56,7 +56,9 @@ import { doctorTeamRoutingCommand } from './commands/doctor-team-routing.js';
 import { doctorJevCommand } from './commands/doctor-jev.js';
 import { crashListCommand, crashReportCommand, crashShowCommand, printCrashReport } from './commands/crash.js';
 import { doctorBinaryCommand } from './commands/doctor-binary.js';
+import { doctorGrepContextCommand } from './commands/doctor-grep-context.js';
 import { jevStatusCommand } from './commands/jev-status.js';
+import { runTmpCommand, type TmpAction, type TmpResult } from './commands/tmp.js';
 import { kmCommand } from './commands/km.js';
 import { docsExportCommand } from './commands/docs-export.js';
 import { whatsNewList, whatsNewRecord } from './commands/whats-new.js';
@@ -68,17 +70,55 @@ import {
   jevOnnxServeCommand,
   jevOnnxVerifyCommand,
 } from './commands/jev-onnx.js';
-import { runTmpCommand, type TmpAction } from './commands/tmp.js';
+import {
+  compressRulesExplainCommand,
+  compressRulesValidateCommand,
+  compressSimulateCommand,
+  compressStatsCommand,
+  compressTrustCommand,
+} from './commands/compress.js';
 import { secretCommand } from './commands/secret.js';
 import { prPrecheckCommand } from './commands/pr-precheck.js';
-import { capabilitiesCheckCommand, capabilitiesLockCommand } from './commands/capabilities.js';
-import { sessionSearchCommand } from './commands/session-search.js';
+import { registerVoiceCommand } from './commands/voice.js';
 import { registerMediaMemoryCommand } from './commands/media-memory.js';
 import { sessionFrictionReportCommand } from './commands/session-friction-report.js';
 import { SPARKSHELL_USAGE, sparkshellCommand } from './commands/sparkshell.js';
 import { memoryDirectivesListCommand, memoryDirectivesRemoveCommand } from './commands/memory-directives.js';
 import { captureTerminalCommand } from './commands/capture-terminal.js';
 import { sessionImportCommand } from './commands/session-import.js';
+import { memoryInboxAcceptCommand, memoryInboxListCommand, memoryInboxRejectCommand, type InboxKind } from './commands/memory-inbox.js';
+import { sessionTimelineCommand } from './commands/session-timeline.js';
+import { sessionTurnsCommand } from './commands/session-turns.js';
+import { sessionUsageCommand } from './commands/session-usage.js';
+import { sessionCompareCommand } from './commands/session-compare.js';
+import { sessionExportCommand } from './commands/session-export.js';
+import { runAutoMemoryCommand } from './commands/memory-auto.js';
+import { sessionDiscoverCommand } from './commands/session-discover.js';
+import { registerMemoryCorpusCommand } from './commands/memory-corpus.js';
+import { registerMemoryModeCommand } from './commands/memory-mode.js';
+import { registerMemoryBundleCommands } from './commands/memory-bundle.js';
+import { registerMemoryBackupCommands } from './commands/memory-backup.js';
+import { memoryRecallLogCommand } from './commands/memory-recall.js';
+import { memoryUtilityCommand } from './commands/memory-utility.js';
+import { memoryPalaceCommand } from './commands/memory-palace.js';
+import { sessionStuckCommand } from './commands/session-stuck.js';
+import { teamReportCommand } from './commands/team-report.js';
+import { factoryCommand } from './commands/factory.js';
+import { sshCommand } from './commands/ssh.js';
+import { mcpCommand } from './commands/mcp-registry.js';
+import { mobileCommand } from './commands/mobile.js';
+import { registerTermCommand } from './commands/term.js';
+import { repoRecapCommand } from './commands/repo-recap.js';
+import { webchatCommand } from './commands/webchat.js';
+import { watchCommand } from './commands/watch.js';
+import { remoteCommand } from './commands/remote.js';
+import { guiCommand } from './commands/gui.js';
+import { toolsCommand } from './commands/tools-serve.js';
+import { profileCommand } from './commands/profile.js';
+import { capabilitiesCheckCommand, capabilitiesLockCommand } from './commands/capabilities.js';
+import { tddGuardInitCommand } from './commands/tdd-guard.js';
+import { hookIntegrityStoreCommand, hookIntegrityVerifyCommand } from './commands/hook-integrity.js';
+import { sessionSearchCommand } from './commands/session-search.js';
 import {
   backupCompareCommand,
   backupExportCommand,
@@ -91,15 +131,16 @@ import { resolveSessionStateAnchor } from '../lib/worktree-paths.js';
 import {
   memoryDiagnoseCommand,
   memoryHistoryCommand,
+  memoryReportCommand,
   memoryForgetCommand,
   memoryIndexCommand,
   memoryResetCommand,
   memorySearchCommand,
   memoryStatusCommand,
 } from './commands/memory.js';
-import { sessionStuckCommand } from './commands/session-stuck.js';
 import { qualityGatesListCommand } from './commands/quality-gates.js';
 import { finalizeCheck, finalizeInit, finalizeRecordReview, finalizeRequire, finalizeRun } from './commands/finalize.js';
+import { ciEvidenceChallenge, ciEvidenceCollect, ciEvidenceSign, ciEvidenceVerify } from '../lib/ci-evidence/commands.js';
 import { teamCommand } from './commands/team.js';
 import { stackCommand } from './commands/stack.js';
 import { ralphthonCommand } from './commands/ralphthon.js';
@@ -137,17 +178,6 @@ import { rtkCheckCommand } from './commands/rtk-check.js';
 import { fleetCommand } from './commands/fleet.js';
 import { goalCommand } from './commands/goal.js';
 import { cronCommand } from './commands/cron.js';
-import { repoRecapCommand } from './commands/repo-recap.js';
-import { factoryCommand } from './commands/factory.js';
-import { webchatCommand } from './commands/webchat.js';
-import { watchCommand } from './commands/watch.js';
-import { sshCommand } from './commands/ssh.js';
-import { mcpCommand } from './commands/mcp-registry.js';
-import { remoteCommand } from './commands/remote.js';
-import { guiCommand } from './commands/gui.js';
-import { registerTermCommand } from './commands/term.js';
-import { toolsCommand } from './commands/tools-serve.js';
-import { profileCommand } from './commands/profile.js';
 import { warnIfWin32 } from './win32-warning.js';
 import { autoresearchCommand } from './autoresearch.js';
 import { parseHudWatchInterval, runHudWatchLoop } from './hud-watch.js';
@@ -290,6 +320,7 @@ Requirements:
     await interopCommand();
   });
 
+registerVoiceCommand(program);
 registerMediaMemoryCommand(program);
 
 /**
@@ -1371,6 +1402,7 @@ Examples:
   $ omc session search provider-routing --project all --json
   $ omc session friction report --since 24h
   $ omc session friction report --json
+  $ omc session discover --since 7d --json
   $ omc session stuck 4242
   $ omc session stuck "no output for 10 minutes"`);
 
@@ -1438,6 +1470,114 @@ sessionCmd
       json: options.json,
       workingDirectory: process.cwd(),
     });
+  });
+
+sessionCmd
+  .command('timeline <id>')
+  .description('List a session\'s prompts, tool calls, compactions and subagent calls in time order')
+  .option('--project <scope>', 'Project scope: current (default) or all')
+  .option('--no-subagents', 'Leave out subagent transcripts')
+  .option('--json', 'Output events as JSON')
+  .action(async (id: string, options) => {
+    const code = await sessionTimelineCommand(id, {
+      project: options.project,
+      subagents: options.subagents,
+      json: options.json,
+      workingDirectory: process.cwd(),
+    });
+    if (code !== 0) process.exit(code);
+  });
+
+sessionCmd
+  .command('turns <id>')
+  .description('Summarize one line per user turn: tool calls and response characters')
+  .option('--project <scope>', 'Project scope: current (default) or all')
+  .option('--no-subagents', 'Leave out subagent transcripts')
+  .option('--json', 'Output turns as JSON')
+  .action(async (id: string, options) => {
+    const code = await sessionTurnsCommand(id, {
+      project: options.project,
+      subagents: options.subagents,
+      json: options.json,
+      workingDirectory: process.cwd(),
+    });
+    if (code !== 0) process.exit(code);
+  });
+
+sessionCmd
+  .command('usage')
+  .description('Sum token usage per session and model from local transcripts')
+  .option('-s, --session <id>', 'Restrict to one session id')
+  .option('--since <duration|date>', 'Only include rows since a duration (e.g. 7d, 24h) or absolute date')
+  .option('--project <scope>', 'Project scope: current (default) or all')
+  .option('--no-subagents', 'Leave out subagent transcripts')
+  .option('--json', 'Output usage as JSON')
+  .action(async (options) => {
+    const code = await sessionUsageCommand({
+      session: options.session,
+      since: options.since,
+      project: options.project,
+      subagents: options.subagents,
+      json: options.json,
+      workingDirectory: process.cwd(),
+    });
+    if (code !== 0) process.exit(code);
+  });
+
+sessionCmd
+  .command('compare <idA> <idB>')
+  .description('Compare two sessions: turns, tool calls per tool, tokens and duration')
+  .option('--project <scope>', 'Project scope: current (default) or all')
+  .option('--no-subagents', 'Leave out subagent transcripts')
+  .option('--json', 'Output the comparison as JSON')
+  .action(async (idA: string, idB: string, options) => {
+    const code = await sessionCompareCommand(idA, idB, {
+      project: options.project,
+      subagents: options.subagents,
+      json: options.json,
+      workingDirectory: process.cwd(),
+    });
+    if (code !== 0) process.exit(code);
+  });
+
+sessionCmd
+  .command('discover')
+  .description('Count the Bash command families of local sessions and the commands rtk would rewrite (no command text is printed)')
+  .option('-s, --session <id>', 'Restrict to one session id')
+  .option('--since <duration|date>', 'Only include calls since a duration (e.g. 7d, 24h) or absolute date')
+  .option('--project <scope>', 'Project scope: current (default) or all')
+  .option('--no-rtk', 'Do not ask rtk which commands it would rewrite')
+  .option('--json', 'Output the report as JSON')
+  .action(async (options) => {
+    const code = await sessionDiscoverCommand({
+      session: options.session,
+      since: options.since,
+      project: options.project,
+      rtk: options.rtk,
+      json: options.json,
+      workingDirectory: process.cwd(),
+    });
+    if (code !== 0) process.exit(code);
+  });
+
+sessionCmd
+  .command('export <id>')
+  .description('Export one session as markdown or JSON, without thinking blocks')
+  .option('--format <format>', 'Output format: md (default) or json', 'md')
+  .option('--out <file>', 'Write the export to a file instead of stdout')
+  .option('--force', 'Overwrite the --out file when it exists')
+  .option('--full', 'Keep tool results whole instead of cutting them at 2000 characters')
+  .option('--project <scope>', 'Project scope: current (default) or all')
+  .action(async (id: string, options) => {
+    const code = await sessionExportCommand(id, {
+      format: options.format,
+      out: options.out,
+      force: options.force,
+      full: options.full,
+      project: options.project,
+      workingDirectory: process.cwd(),
+    });
+    if (code !== 0) process.exit(code);
   });
 
 sessionCmd
@@ -1545,12 +1685,125 @@ memoryCmd
     if (exitCode !== 0) process.exit(exitCode);
   });
 
+memoryCmd
+  .command('report')
+  .description('Write the wiki lint report, with the claim checks, to .omc/wiki/reports/lint.md (needs OMC_WIKI_CLAIMS=1)')
+  .action(async () => {
+    const exitCode = await memoryReportCommand(resolveProjectMemoryRoot(process.cwd()));
+    if (exitCode !== 0) process.exit(exitCode);
+  });
+
+memoryCmd
+  .command('recall-log')
+  .description('Show the last shadow rows of the recall hook: what OMC_MEMORY_RECALL=on would have injected')
+  .option('--tail [count]', 'Rows to show, the last 20 by default')
+  .action((options: { tail?: string | boolean }) => {
+    process.exit(memoryRecallLogCommand(resolveProjectMemoryRoot(process.cwd()), options));
+  });
+
+memoryCmd
+  .command('utility')
+  .description('List the memory utility conclusions: what the owner feedback and the recall outcomes count as helpful or harmful (needs OMC_MEMORY_UTILITY=1)')
+  .option('--json', 'Print the projection as JSON')
+  .action((options: { json?: boolean }) => {
+    process.exit(memoryUtilityCommand(resolveProjectMemoryRoot(process.cwd()), options));
+  });
+
+memoryCmd
+  .command('palace')
+  .description('Write the memory as one local HTML page: pages, claims, conflicts, history (needs OMC_MEMORY_PALACE=1)')
+  .option('--out <file>', 'Where to write the page; by default under .omc/memory/palace/')
+  .option('--people', 'Add the people view: git author names and files changed together')
+  .action(async (options: { out?: string; people?: boolean }) => {
+    const exitCode = await memoryPalaceCommand(resolveProjectMemoryRoot(process.cwd()), options);
+    if (exitCode !== 0) process.exit(exitCode);
+  });
+
 memoryDirectivesCmd
   .command('remove <id>')
   .description('Remove a directive by the id shown in `omc memory directives list`')
   .action(async (id: string) => {
     const exitCode = await memoryDirectivesRemoveCommand(id, { workingDirectory: process.cwd() });
     if (exitCode !== 0) process.exit(exitCode);
+  });
+
+const memoryInboxCmd = memoryCmd
+  .command('inbox')
+  .description('Review the memory candidates captured from your messages (needs OMC_MEMORY_CAPTURE=1)');
+
+memoryInboxCmd
+  .command('list')
+  .description('List the pending candidates with their ids')
+  .option('--json', 'Output as JSON')
+  .action(async (options) => {
+    await memoryInboxListCommand({ json: options.json, workingDirectory: process.cwd() });
+  });
+
+memoryInboxCmd
+  .command('accept <id>')
+  .description('Move a candidate into project memory as a note or directive, or into the wiki')
+  .addOption(new Option('--as <kind>', 'Where the candidate goes').choices(['note', 'directive', 'wiki']).default('note'))
+  .action(async (id: string, options: { as: InboxKind }) => {
+    const exitCode = await memoryInboxAcceptCommand(id, { as: options.as, workingDirectory: process.cwd() });
+    if (exitCode !== 0) process.exit(exitCode);
+  });
+
+memoryInboxCmd
+  .command('reject <id>')
+  .description('Remove a candidate from the inbox without writing it anywhere')
+  .action(async (id: string) => {
+    const exitCode = await memoryInboxRejectCommand(id, { workingDirectory: process.cwd() });
+    if (exitCode !== 0) process.exit(exitCode);
+  });
+
+memoryCmd
+  .command('rebuild')
+  .description('Read the earlier sessions of this project into the autonomous memory now (needs OMC_AUTO_MEMORY=1)')
+  .option('--limit <n>', 'Sessions to read in this run, 1 to 8')
+  .action((options: { limit?: string }) => {
+    const args = ['--rebuild'];
+    if (options.limit) args.push('--limit', options.limit);
+    process.exit(runAutoMemoryCommand(args));
+  });
+
+memoryCmd
+  .command('view')
+  .description('Print the autonomous memory summary of this project')
+  .action(() => {
+    process.exit(runAutoMemoryCommand(['view']));
+  });
+
+memoryCmd
+  .command('clear')
+  .description('Delete the autonomous memory of this project only')
+  .action(() => {
+    process.exit(runAutoMemoryCommand(['clear']));
+  });
+
+const memorySkillsCmd = memoryCmd
+  .command('skills')
+  .description('List and promote the skill drafts of the autonomous memory');
+
+memorySkillsCmd
+  .command('list')
+  .description('List the skill drafts of this project')
+  .action(() => {
+    process.exit(runAutoMemoryCommand(['skills', 'list']));
+  });
+
+registerMemoryCorpusCommand(memoryCmd);
+registerMemoryModeCommand(memoryCmd);
+registerMemoryBundleCommands(memoryCmd);
+registerMemoryBackupCommands(memoryCmd);
+
+memorySkillsCmd
+  .command('promote <name>')
+  .description('Move a skill draft into .omc/skills of this project')
+  .option('--force', 'Replace an existing skill of the same name')
+  .action((name: string, options: { force?: boolean }) => {
+    const args = ['skills', 'promote', name];
+    if (options.force) args.push('--force');
+    process.exit(runAutoMemoryCommand(args));
   });
 
 /**
@@ -1659,8 +1912,21 @@ finalizeCmd
 finalizeCmd
   .command('run')
   .description('Run every configured finalize command and write its receipt')
-  .action(async () => {
-    process.exitCode = await finalizeRun({ cwd: process.cwd() });
+  .option('--ci-evidence <path>', 'signed CI evidence record for HEAD; needs OMC_CI_EVIDENCE=1, --ci-bundle and --ci-public-key')
+  .option('--ci-bundle <path>', 'evidence bundle that the record signs (with --ci-evidence)')
+  .option('--ci-public-key <path>', 'Ed25519 public key that verifies the record (with --ci-evidence)')
+  .action(async (options) => {
+    if (options.ciEvidence === undefined && (options.ciBundle !== undefined || options.ciPublicKey !== undefined)) {
+      console.log('omc finalize run: --ci-bundle and --ci-public-key need --ci-evidence');
+      process.exitCode = 1;
+      return;
+    }
+    process.exitCode = await finalizeRun({
+      cwd: process.cwd(),
+      ciEvidence: options.ciEvidence === undefined
+        ? undefined
+        : { signedPath: options.ciEvidence, bundlePath: options.ciBundle, publicKeyPath: options.ciPublicKey },
+    });
   });
 
 /**
@@ -1702,13 +1968,18 @@ const tmpCmd = program
   .command('tmp')
   .description('Inspect and clean temp files tracked under OMC_TEMP_CLEANUP');
 
+function printTmpResult(result: TmpResult): void {
+  console.log(result.output);
+  process.exitCode = result.exitCode;
+}
+
 const tmpActions: TmpAction[] = ['status', 'dry-run', 'clean'];
 for (const action of tmpActions) {
   tmpCmd
     .command(action)
     .description(`${action} tracked temp files`)
     .action(() => {
-      console.log(runTmpCommand(action, { cwd: process.cwd() }));
+      printTmpResult(runTmpCommand(action, { cwd: process.cwd() }));
     });
 }
 
@@ -1716,7 +1987,135 @@ tmpCmd
   .command('forget <path>')
   .description('Stop tracking a file without deleting it')
   .action((filePath: string) => {
-    console.log(runTmpCommand('forget', { cwd: process.cwd(), filePath }));
+    printTmpResult(runTmpCommand('forget', { cwd: process.cwd(), filePath }));
+  });
+
+tmpCmd
+  .command('track <path> <category>')
+  .description('Track a file under the OS temp dir as test or temp (refused outside it, exit 1); clean never collects a test row, only forget or deep does')
+  .action((filePath: string, category: string) => {
+    printTmpResult(runTmpCommand('track', { cwd: process.cwd(), filePath, category }));
+  });
+
+tmpCmd
+  .command('deep')
+  .description('Delete stale OMC temp dirs and tracked files over 500 MB; lists them only (exit 1) without --yes')
+  .option('--yes', 'delete the listed items')
+  .action((options: { yes?: boolean }) => {
+    printTmpResult(runTmpCommand('deep', { cwd: process.cwd(), yes: options.yes }));
+  });
+
+/**
+ * TDD guard command: writes the defaults of its rules and instructions files under the state root of the project (tdd-guard/)
+ */
+const tddGuardCmd = program
+  .command('tdd-guard')
+  .description('Manage the TDD guard rules of the project');
+
+tddGuardCmd
+  .command('init')
+  .description('Write the default rules.json and instructions.md under the state root tdd-guard/ (existing files are kept)')
+  .addHelpText('after', `
+Examples:
+  $ omc tdd-guard init
+`)
+  .action(async () => {
+    const exitCode = await tddGuardInitCommand();
+    process.exit(exitCode);
+  });
+
+/**
+ * Hook integrity command: verify or store the SHA-256 baseline of the plugin hook scripts
+ */
+const hookIntegrityCmd = program
+  .command('hook-integrity')
+  .description('Verify or store the baseline of the hook scripts (OMC_HOOK_INTEGRITY)');
+
+hookIntegrityCmd
+  .command('verify')
+  .description('Compare every hook script with its baseline (exit 1 when one is tampered)')
+  .option('--json', 'Output as JSON')
+  .option('--root <path>', 'Hook directory to check, e.g. ~/.claude/hooks for a standalone install (default: the plugin root)')
+  .addHelpText('after', `
+Examples:
+  $ omc hook-integrity verify
+  $ omc hook-integrity verify --json
+  $ omc hook-integrity verify --root ~/.claude/hooks`)
+  .action(async (options) => {
+    const exitCode = await hookIntegrityVerifyCommand({ json: options.json === true, root: options.root });
+    process.exit(exitCode);
+  });
+
+hookIntegrityCmd
+  .command('store')
+  .description('Write the baseline of the hook scripts, replacing an existing one')
+  .action(async () => {
+    const exitCode = await hookIntegrityStoreCommand();
+    process.exit(exitCode);
+  });
+
+/**
+ * CI evidence command - signed evidence of a passing push run (see omc ci-evidence --help)
+ */
+const ciEvidenceCmd = program
+  .command('ci-evidence')
+  .description('Collect, challenge, sign and verify the evidence of a passing CI run');
+
+ciEvidenceCmd
+  .command('collect')
+  .description('Read one push run from GitHub with gh and write its evidence bundle')
+  .requiredOption('--policy <path>', 'CI evidence policy file (ci-policy.json)')
+  .requiredOption('--run <id>', 'workflow run id')
+  .requiredOption('--attempt <n>', 'run attempt number')
+  .requiredOption('--out <path>', 'bundle file to write (mode 0600)')
+  .action((options) => {
+    process.exitCode = ciEvidenceCollect({
+      policyPath: options.policy,
+      run: options.run,
+      attempt: options.attempt,
+      outPath: options.out,
+    });
+  });
+
+ciEvidenceCmd
+  .command('challenge')
+  .description('Issue the challenge for an evidence bundle and journal its nonce')
+  .requiredOption('--bundle <path>', 'evidence bundle from ci-evidence collect')
+  .requiredOption('--out <path>', 'challenge file to write (mode 0600)')
+  .action((options) => {
+    process.exitCode = ciEvidenceChallenge({ bundlePath: options.bundle, outPath: options.out });
+  });
+
+ciEvidenceCmd
+  .command('sign')
+  .description('Sign a challenged bundle with an Ed25519 key after collecting the run again')
+  .requiredOption('--bundle <path>', 'evidence bundle')
+  .requiredOption('--challenge <path>', 'challenge from ci-evidence challenge')
+  .requiredOption('--key <path>', 'Ed25519 private key, PEM, mode 0600')
+  .requiredOption('--policy <path>', 'CI evidence policy the bundle was collected with')
+  .requiredOption('--out <path>', 'signed evidence file to write (mode 0600)')
+  .action((options) => {
+    process.exitCode = ciEvidenceSign({
+      bundlePath: options.bundle,
+      challengePath: options.challenge,
+      keyPath: options.key,
+      policyPath: options.policy,
+      outPath: options.out,
+    });
+  });
+
+ciEvidenceCmd
+  .command('verify')
+  .description('Verify a signed evidence record against its bundle and the public key; exit 0 only when it matches')
+  .requiredOption('--bundle <path>', 'evidence bundle')
+  .requiredOption('--signature <path>', 'signed evidence record from ci-evidence sign')
+  .requiredOption('--public-key <path>', 'Ed25519 public key, PEM')
+  .action((options) => {
+    process.exitCode = ciEvidenceVerify({
+      bundlePath: options.bundle,
+      signedPath: options.signature,
+      publicKeyPath: options.publicKey,
+    });
   });
 
 /**
@@ -1800,6 +2199,19 @@ Examples:
   $ omc doctor jev --json                       Output the checks as JSON`)
   .action(async (_options, command) => {
     const exitCode = await doctorJevCommand({ json: command.optsWithGlobals().json ?? false });
+    process.exit(exitCode);
+  });
+
+doctorCmd
+  .command('grep-context')
+  .description('Show the state of the grep context hook: switches, ast-grep, CodeGraph binary and index, last search status')
+  .option('--json', 'Output as JSON')
+  .addHelpText('after', `
+Examples:
+  $ omc doctor grep-context                     Show the state of the grep context hook
+  $ omc doctor grep-context --json              Output the state as JSON`)
+  .action(async (_options, command) => {
+    const exitCode = await doctorGrepContextCommand({ json: command.optsWithGlobals().json ?? false });
     process.exit(exitCode);
   });
 
@@ -1976,6 +2388,75 @@ Examples:
   $ omc pr-precheck 7 --json                   Output the assessment as JSON`)
   .action(async (pr: string, options: { repo?: string; json?: boolean }) => {
     process.exit(await prPrecheckCommand({ pr, repo: options.repo, json: options.json }));
+  });
+
+// Tool-result compression: the savings log of OMC_COMPRESS_OUTPUT, a dry run of the cut on a file, and the rules file with its trust gate.
+const compressCmd = program
+  .command('compress')
+  .description('Tool-result compression: savings log, dry run of the cut and the rules file');
+
+compressCmd
+  .command('stats')
+  .description('Show the bytes saved by the tool-result compression (reads the savings log only)')
+  .option('--since <window>', 'today, or a number of days from 1d to 30d (default 7d)')
+  .option('--by <field>', 'group the totals by tool, kind, rule or agent')
+  .option('--json', 'Output as JSON')
+  .addHelpText('after', `
+Examples:
+  $ omc compress stats                          Savings of the last 7 days
+  $ omc compress stats --since today --by tool  Today's savings per tool
+  $ omc compress stats --since 30d --json       Savings of the last 30 days as JSON`)
+  .action((options) => {
+    process.exit(compressStatsCommand(options));
+  });
+
+compressCmd
+  .command('simulate <file>')
+  .description('Show what the generic cut would save on a file (writes nothing; command filters are not simulated)')
+  .option('--tool <name>', 'tool whose result the file is (default Bash)')
+  .option('--json', 'Output as JSON')
+  .addHelpText('after', `
+Examples:
+  $ omc compress simulate build.log             Kind and sizes of the generic cut of a Bash result
+  $ omc compress simulate page.html --tool WebFetch --json
+
+Command filters (git, cargo, ...) run before the generic cut in the hook; simulate does not run them.`)
+  .action((file, options) => {
+    process.exit(compressSimulateCommand(file, options));
+  });
+
+const compressRulesCmd = compressCmd
+  .command('rules')
+  .description('Check the compression rules files or explain the rule of a command');
+
+compressRulesCmd
+  .command('validate')
+  .description('Check the user and project rules files (exit 1 when one does not check)')
+  .addHelpText('after', `
+Examples:
+  $ omc compress rules validate                 Check the rules files of this project and of the user`)
+  .action(() => {
+    process.exit(compressRulesValidateCommand());
+  });
+
+compressRulesCmd
+  .command('explain <command>')
+  .description('Show the rule that a Bash command matches, as the hook applies it')
+  .addHelpText('after', `
+Examples:
+  $ omc compress rules explain "make test"       Show the rule for make test`)
+  .action((command: string) => {
+    process.exit(compressRulesExplainCommand(command));
+  });
+
+compressCmd
+  .command('trust')
+  .description('Trust the project compression rules file as it is now (by its sha256)')
+  .addHelpText('after', `
+Examples:
+  $ omc compress trust                          Trust the rules file of this project`)
+  .action(() => {
+    process.exit(compressTrustCommand());
   });
 
 // Knowledge Work context mode: dev, knowledge or auto (the keyword hook's note needs OMC_KNOWLEDGE_MODE=1).
@@ -2496,16 +2977,18 @@ program.addCommand(rtkCheckCommand());
 program.addCommand(fleetCommand());
 program.addCommand(goalCommand());
 if (process.env.OMC_CRON === '1') program.addCommand(cronCommand());
-program.addCommand(toolsCommand());
-program.addCommand(repoRecapCommand());
+if (process.env.OMC_TEAM_REPORT === '1') program.addCommand(teamReportCommand());
 program.addCommand(factoryCommand());
-program.addCommand(webchatCommand());
-program.addCommand(watchCommand());
 program.addCommand(sshCommand());
 program.addCommand(mcpCommand());
-program.addCommand(guiCommand());
 program.addCommand(acpCommand());
 if (plansCommandEnabled()) program.addCommand(plansCommand());
+if (process.env.OMC_MOBILE === '1') program.addCommand(mobileCommand());
+program.addCommand(toolsCommand());
+program.addCommand(repoRecapCommand());
+program.addCommand(webchatCommand());
+program.addCommand(watchCommand());
+program.addCommand(guiCommand());
 program.addCommand(remoteCommand());
 program.addCommand(secretCommand());
 program.addCommand(profileCommand());

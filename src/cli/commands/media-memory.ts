@@ -14,25 +14,26 @@ export function registerMediaMemoryCommand(program: Command): void {
   media
     .command("add <path>")
     .description("Record a media file in the session media memory and print its handle")
-    .option("--session <id>", "session id; default CLAUDE_CODE_SESSION_ID, then OMC_SESSION_ID")
+    .option("--session <id>", "session id; default OMC_SESSION_ID")
     .action(async (path: string, options: { session?: string }) => {
       if (process.env.OMC_MEDIA_MEMORY !== "1") {
         process.stderr.write("media-memory: set OMC_MEDIA_MEMORY=1 to record media\n");
         process.exitCode = 1;
         return;
       }
-      const sessionId = options.session?.trim() || process.env.CLAUDE_CODE_SESSION_ID?.trim() || process.env.OMC_SESSION_ID?.trim();
+      const sessionId = options.session?.trim() || process.env.OMC_SESSION_ID?.trim();
       if (!sessionId) {
-        process.stderr.write("media-memory: pass --session <id> or run where CLAUDE_CODE_SESSION_ID is set\n");
+        process.stderr.write("media-memory: pass --session <id> or set OMC_SESSION_ID\n");
         process.exitCode = 1;
         return;
       }
       const side = process.env.OMC_MEDIA_RECALL === "side";
+      const deps = await loadMediaDeps(process.env);
       const result = await addMediaFile({
         omcRoot: getOmcRoot(validateWorkingDirectory()),
         sessionId,
         filePath: resolve(path),
-        loadDeps: () => loadMediaDeps(process.env),
+        deps,
         side,
       });
       if (!result.recognized) {

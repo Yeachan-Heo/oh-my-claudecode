@@ -118,6 +118,10 @@
       "class": "public"
     },
     {
+      "name": "OMC_AUTO_MEMORY",
+      "class": "public"
+    },
+    {
       "name": "OMC_BG_JOBS_GATE",
       "class": "public"
     },
@@ -127,6 +131,10 @@
     },
     {
       "name": "OMC_CHANNEL",
+      "class": "public"
+    },
+    {
+      "name": "OMC_CI_EVIDENCE",
       "class": "public"
     },
     {
@@ -406,6 +414,14 @@
       "class": "public"
     },
     {
+      "name": "OMC_GREP_CONTEXT",
+      "class": "public"
+    },
+    {
+      "name": "OMC_GREP_GRAPH",
+      "class": "public"
+    },
+    {
       "name": "OMC_GROK_DEFAULT_MODEL",
       "class": "public"
     },
@@ -658,7 +674,59 @@
       "class": "public"
     },
     {
+      "name": "OMC_MEMORY_BACKUP",
+      "class": "public"
+    },
+    {
+      "name": "OMC_MEMORY_BACKUP_INTERVAL_HOURS",
+      "class": "public"
+    },
+    {
+      "name": "OMC_MEMORY_BACKUP_RETAIN",
+      "class": "public"
+    },
+    {
+      "name": "OMC_MEMORY_CAPTURE",
+      "class": "public"
+    },
+    {
+      "name": "OMC_MEMORY_CAPTURE_EVERY_N",
+      "class": "public"
+    },
+    {
+      "name": "OMC_MEMORY_CONFLICT_POLICY",
+      "class": "public"
+    },
+    {
+      "name": "OMC_MEMORY_EXTERNAL_CONFIG",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_MEMORY_GUARD",
+      "class": "public"
+    },
+    {
       "name": "OMC_MEMORY_INDEX",
+      "class": "public"
+    },
+    {
+      "name": "OMC_MEMORY_JUDGE_API",
+      "class": "public"
+    },
+    {
+      "name": "OMC_MEMORY_JUDGE_KEY_ENV",
+      "class": "public"
+    },
+    {
+      "name": "OMC_MEMORY_JUDGE_MODE",
+      "class": "public"
+    },
+    {
+      "name": "OMC_MEMORY_JUDGE_MODEL",
+      "class": "public"
+    },
+    {
+      "name": "OMC_MEMORY_JUDGE_URL",
       "class": "public"
     },
     {
@@ -666,7 +734,59 @@
       "class": "public"
     },
     {
+      "name": "OMC_MEMORY_MODE",
+      "class": "public"
+    },
+    {
+      "name": "OMC_MEMORY_PALACE",
+      "class": "public"
+    },
+    {
+      "name": "OMC_MEMORY_RECALL",
+      "class": "public"
+    },
+    {
+      "name": "OMC_MEMORY_RECALL_DELIVERY",
+      "class": "public"
+    },
+    {
+      "name": "OMC_MEMORY_RECALL_GATE",
+      "class": "public"
+    },
+    {
+      "name": "OMC_MEMORY_REMOTE_INGEST",
+      "class": "public"
+    },
+    {
+      "name": "OMC_MEMORY_REMOTE_KEY_ENV",
+      "class": "public"
+    },
+    {
+      "name": "OMC_MEMORY_REMOTE_URL",
+      "class": "public"
+    },
+    {
+      "name": "OMC_MEMORY_RERANK_THRESHOLD",
+      "class": "public"
+    },
+    {
+      "name": "OMC_MEMORY_RERANK_URL",
+      "class": "public"
+    },
+    {
       "name": "OMC_MEMORY_SCOPE",
+      "class": "public"
+    },
+    {
+      "name": "OMC_MEMORY_SELECTOR",
+      "class": "public"
+    },
+    {
+      "name": "OMC_MEMORY_UTILITY",
+      "class": "public"
+    },
+    {
+      "name": "OMC_MEMORY_WATCH_ROOTS",
       "class": "public"
     },
     {
@@ -695,6 +815,10 @@
     },
     {
       "name": "OMC_MISSION_BOARD_SERVE",
+      "class": "public"
+    },
+    {
+      "name": "OMC_MOBILE",
       "class": "public"
     },
     {
@@ -754,6 +878,18 @@
       "class": "internal"
     },
     {
+      "name": "OMC_OBSERVATIONS",
+      "class": "public"
+    },
+    {
+      "name": "OMC_OBSERVER_MAX_CALLS",
+      "class": "public"
+    },
+    {
+      "name": "OMC_OFF_RECORD",
+      "class": "public"
+    },
+    {
       "name": "OMC_OPENCLAW",
       "class": "public"
     },
@@ -763,6 +899,10 @@
     },
     {
       "name": "OMC_OPENCLAW_DEBUG",
+      "class": "public"
+    },
+    {
+      "name": "OMC_OUTPUT_INDEX",
       "class": "public"
     },
     {
@@ -846,6 +986,10 @@
       "class": "public"
     },
     {
+      "name": "OMC_PRIVATE_TAGS",
+      "class": "public"
+    },
+    {
       "name": "OMC_PROFILES_DIR",
       "class": "public"
     },
@@ -892,6 +1036,18 @@
     {
       "name": "OMC_RALPLAN_INTENT",
       "class": "public"
+    },
+    {
+      "name": "OMC_RECALL_SEARCH",
+      "class": "public"
+    },
+    {
+      "name": "OMC_RECALL_WAIT_MS",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_RECALL_WORKER",
+      "class": "internal"
     },
     {
       "name": "OMC_RECOVERY_GATE_SPEC",
@@ -1070,6 +1226,10 @@
       "class": "internal"
     },
     {
+      "name": "OMC_SESSION_RESOURCES",
+      "class": "public"
+    },
+    {
       "name": "OMC_SESSION_START_CONTEXT_BUDGET",
       "class": "public"
     },
@@ -1119,6 +1279,10 @@
     },
     {
       "name": "OMC_SPARKSHELL",
+      "class": "public"
+    },
+    {
+      "name": "OMC_SSH_BIN",
       "class": "public"
     },
     {
@@ -1235,6 +1399,10 @@
     },
     {
       "name": "OMC_TEAM_READY_TIMEOUT_MS",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_TEAM_REPORT",
       "class": "internal"
     },
     {
@@ -1518,6 +1686,58 @@
       "class": "internal"
     },
     {
+      "name": "OMC_VOICE",
+      "class": "public"
+    },
+    {
+      "name": "OMC_VOICE_LANG",
+      "class": "public"
+    },
+    {
+      "name": "OMC_VOICE_LIST_CMD",
+      "class": "public"
+    },
+    {
+      "name": "OMC_VOICE_REC_CMD",
+      "class": "public"
+    },
+    {
+      "name": "OMC_VOICE_REWRITE",
+      "class": "public"
+    },
+    {
+      "name": "OMC_VOICE_STT_CMD",
+      "class": "public"
+    },
+    {
+      "name": "OMC_VOICE_STT_KEY",
+      "class": "public"
+    },
+    {
+      "name": "OMC_VOICE_STT_URL",
+      "class": "public"
+    },
+    {
+      "name": "OMC_VOICE_TELEGRAM",
+      "class": "public"
+    },
+    {
+      "name": "OMC_VOICE_TELEGRAM_REPLY",
+      "class": "public"
+    },
+    {
+      "name": "OMC_VOICE_TTS_CMD",
+      "class": "public"
+    },
+    {
+      "name": "OMC_VOICE_TTS_WAV_CMD",
+      "class": "public"
+    },
+    {
+      "name": "OMC_VOICE_WAKE_CMD",
+      "class": "public"
+    },
+    {
       "name": "OMC_WATCH",
       "class": "public"
     },
@@ -1543,6 +1763,10 @@
     },
     {
       "name": "OMC_WHATS_NEW_NOTICE",
+      "class": "public"
+    },
+    {
+      "name": "OMC_WIKI_CLAIMS",
       "class": "public"
     },
     {

@@ -4,6 +4,7 @@ import {
   getSchemaInputs,
   getSmitheryServer,
   hasUrlPassword,
+  resolveSmitheryServerConfig,
   searchSmitheryRegistry,
   SmitheryRegistryError,
   toConfigName,
@@ -370,6 +371,12 @@ describe('smithery server configuration', () => {
     vi.unstubAllGlobals();
   });
 
+  const httpConnection = (deploymentUrl: string) => ({
+    type: 'http' as const,
+    deploymentUrl,
+    configSchema: {},
+  });
+
   it('refuses a server whose registry name holds a control character', async () => {
     stubRegistryEntries([], () => new Response(JSON.stringify({
       qualifiedName: '@acme/demo\u001b[2J',
@@ -411,6 +418,16 @@ describe('smithery server configuration', () => {
     const [input] = getSchemaInputs({ properties: { timeoutSec: { type: 'number' } } });
 
     expect(input?.sensitive).toBe(false);
+  });
+
+  it('falls back to stdio, not plain http, when the deployment address is http', async () => {
+    const config = await resolveSmitheryServerConfig(
+      '@acme/demo',
+      httpConnection('http://mcp.example.com/mcp'),
+      { resolver: async () => ['93.184.216.34'] },
+    );
+
+    expect(config).toMatchObject({ command: 'npx' });
   });
 
   it('recognizes a URL value whose userinfo holds a password', () => {
@@ -516,6 +533,20 @@ describe('smithery server configuration', () => {
     expect(result?.requiredInputs).toEqual([expect.objectContaining({ key: 'apiKey', required: true, sensitive: true })]);
     expect(result?.warnings).toHaveLength(2);
     expect(result?.display.tools).toEqual([{ name: 'search', description: 'Find things', params: ['query'] }]);
+  });
+
+  it('uses a direct http connection that needs no config inputs, as a remote server', async () => {
+    vi.stubGlobal('fetch', vi.fn(async () => new Response(JSON.stringify({
+      qualifiedName: '@acme/demo',
+      connections: [{ type: 'http', deploymentUrl: 'https://mcp.example.com/mcp', configSchema: {} }],
+    }), { status: 200 })));
+
+    const result = await getSmitheryServer('@acme/demo', { resolver: async () => ['93.184.216.34'] });
+
+    expect(result?.config).toEqual({ type: 'http', url: 'https://mcp.example.com/mcp' });
+    expect(result?.sourceType).toBe('remote');
+    expect(result?.display.transport).toBe('http');
+    expect(result?.warnings).toEqual([]);
   });
 
   it('builds the registry name by lowercasing, dropping the scope marker and joining with dashes', () => {

@@ -110,7 +110,7 @@ describe('PostToolUse temp tracking (OMC_TEMP_CLEANUP=track)', () => {
     expect(trackedEntries('hook-overwrite')).toEqual([]);
   });
 
-  it('ignores a test file in a project tree, a notes file, a symlink and a file under the scratchpad', () => {
+  it('ignores a test file outside the temp dir, a test file in a project tree, a notes file, a symlink and a file under a claude-* tree', () => {
     // Each rejected case is a created file that only its own rule refuses. The control at the end has the same payload and is tracked.
     const repo = join(work, 'app');
     mkdirSync(repo, { recursive: true });
@@ -120,18 +120,22 @@ describe('PostToolUse temp tracking (OMC_TEMP_CLEANUP=track)', () => {
     const linkTarget = file(work, 'test_target.py');
     const link = join(work, 'test_link.py');
     symlinkSync(linkTarget, link);
-    const scratch = join(work, 'scratch-dir');
-    const inScratch = file(scratch, 'test_s.py');
+    // The session scratchpad is a claude-* tree under the temp dir.
+    const inScratchpad = file(join(work, 'claude-1000', 'session', 'scratchpad'), 'test_s.py');
+    // Outside the hook's TMPDIR, in a directory that is not a project: only the temp root rule refuses it.
+    const outside = file(join(root, 'outside'), 'test_out.py');
 
     created('hook-in-repo', inRepo, { cwd: repo }); // git tree and project directory rules
     created('hook-notes', notes); // name rule
     created('hook-link', link); // not a regular file
-    created('hook-scratch', inScratch, { scratchpad_dir: scratch }); // scratchpad rule
+    created('hook-scratchpad', inScratchpad); // claude-* segment rule
+    created('hook-outside', outside, { cwd: project }); // temp root rule
 
     expect(entriesIn(repo, 'hook-in-repo')).toEqual([]);
     expect(trackedEntries('hook-notes')).toEqual([]);
     expect(trackedEntries('hook-link')).toEqual([]);
-    expect(trackedEntries('hook-scratch')).toEqual([]);
+    expect(trackedEntries('hook-scratchpad')).toEqual([]);
+    expect(trackedEntries('hook-outside')).toEqual([]);
 
     // A test file outside the temp root (not under TMPDIR, not in the project): only the temp-root rule refuses it.
     const outsideRoot = file(join(root, 'elsewhere'), 'test_outside.py');

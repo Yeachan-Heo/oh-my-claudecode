@@ -13,11 +13,11 @@
 
 import { execFile } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
-import { closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, realpathSync, rmSync, statSync } from 'node:fs';
+import { closeSync, existsSync, mkdirSync, openSync, readFileSync, readSync, realpathSync, rmSync, statSync } from 'node:fs';
 import { basename, dirname, join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { atomicWriteFileSync, ensureDirSync } from './atomic-write.mjs';
-import { packageRootOf, providerLib } from './provider-lib.mjs';
+import { providerLib } from './provider-lib.mjs';
 import { withStateFileLockAtPathSync } from './state-lock.mjs';
 
 const SESSION_ID = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$/;
@@ -32,14 +32,12 @@ const UNAVAILABLE = Symbol('unavailable');
 
 const sha256Text = (text) => createHash('sha256').update(text).digest('hex');
 
-const mediaRootOf = (omcRoot) => join(omcRoot, 'state', 'media-memory');
-
 /** The store directory of one session under the omc root. The session id is a path part, so it is checked. */
 export function mediaStoreDir(omcRoot, sessionId) {
   if (typeof sessionId !== 'string' || !SESSION_ID.test(sessionId)) {
     throw new Error('media memory needs a session id of letters, digits, dot, dash or underscore');
   }
-  return join(mediaRootOf(omcRoot), sessionId);
+  return join(omcRoot, 'state', 'media-memory', sessionId);
 }
 
 /** All entries of a session, in the order they were published. A missing store is empty. */
@@ -219,11 +217,7 @@ export function recordFileRecognized(dir, rec) {
   const entryId = entryIdOf(fileVersionId, 'metadata');
   return updateEntries(dir, (entries) => {
     const existing = entries.find((entry) => entry.entryId === entryId);
-    if (existing) {
-      // The version is read again, so it is the current one again: its metadata entry takes the next sequence number.
-      existing.seq = nextSeq(entries);
-      return { value: { entry: existing, created: false }, changed: true };
-    }
+    if (existing) return { value: { entry: existing, created: false }, changed: false };
     const entry = {
       entryId,
       seq: nextSeq(entries),
@@ -276,12 +270,7 @@ export async function runPolicy({ dir, invocationId, file, outputs }) {
     updateEntries(dir, (entries) => {
       let changed = false;
       for (const entry of staged) {
-        const index = entries.findIndex((existing) => existing.entryId === entry.entryId);
-        // A recorded output stays, except an unavailable one: a tool installed later replaces it, with the next sequence number.
-        if (index !== -1) {
-          if (entries[index].coverage !== 'unavailable' || entry.coverage !== 'complete') continue;
-          entries.splice(index, 1);
-        }
+        if (entries.some((existing) => existing.entryId === entry.entryId)) continue;
         entries.push({ ...entry, seq: nextSeq(entries) });
         changed = true;
       }
@@ -307,21 +296,13 @@ function runTool(command, args, timeoutMs) {
   });
 }
 
-// The time limit of one tool run: its own, or what is left of the hook's budget when that is less (undefined when neither).
-function toolLimitMs(timeoutMs, deadline) {
-  if (deadline === undefined) return timeoutMs;
-  return Math.min(timeoutMs ?? Infinity, deadline - SIDE_RESERVE_MS - Date.now());
-}
-
 /** OCR of an image with tesseract (text on stdout). */
-export function ocrOutput({ timeoutMs = TOOL_TIMEOUT_MS, deadline } = {}) {
+export function ocrOutput({ timeoutMs = TOOL_TIMEOUT_MS } = {}) {
   return {
     kind: 'ocr',
     producer: 'tesseract',
     async produce(file) {
-      const limit = toolLimitMs(timeoutMs, deadline);
-      if (limit <= 0) return { text: '', coverage: 'unavailable' };
-      const out = await runTool('tesseract', [file.path, 'stdout'], limit);
+      const out = await runTool('tesseract', [file.path, 'stdout'], timeoutMs);
       return out === UNAVAILABLE ? { text: '', coverage: 'unavailable' } : { text: out.trim(), coverage: 'complete' };
     },
   };
@@ -338,22 +319,20 @@ function summarizeProbe(json) {
 }
 
 /** Duration and streams of an audio or video file with ffprobe. */
-export function probeOutput({ timeoutMs = TOOL_TIMEOUT_MS, deadline } = {}) {
+export function probeOutput({ timeoutMs = TOOL_TIMEOUT_MS } = {}) {
   return {
     kind: 'probe',
     producer: 'ffprobe',
     async produce(file) {
-      const limit = toolLimitMs(timeoutMs, deadline);
-      if (limit <= 0) return { text: '', coverage: 'unavailable' };
       const args = ['-v', 'error', '-print_format', 'json', '-show_format', '-show_streams', file.path];
-      const out = await runTool('ffprobe', args, limit);
+      const out = await runTool('ffprobe', args, timeoutMs);
       return out === UNAVAILABLE ? { text: '', coverage: 'unavailable' } : { text: summarizeProbe(JSON.parse(out)), coverage: 'complete' };
     },
   };
 }
 
 // The transcript of an audio file, cached by its SHA-256 under the media cache so the same bytes are recognised once.
-export function transcriptOutput({ transcribe, cacheDir, timeoutMs, deadline }) {
+export function transcriptOutput({ transcribe, cacheDir, timeoutMs }) {
   return {
     kind: 'transcript',
     producer: 'stt',
@@ -363,17 +342,7 @@ export function transcriptOutput({ transcribe, cacheDir, timeoutMs, deadline }) 
       if (cachePath && existsSync(cachePath)) {
         return { text: String(JSON.parse(readFileSync(cachePath, 'utf8')).text ?? ''), coverage: 'complete' };
       }
-      const limit = toolLimitMs(timeoutMs, deadline);
-      if (limit <= 0) return { text: '', coverage: 'unavailable' };
-      let result;
-      try {
-        result = await transcribe(file.path, { timeoutMs: limit });
-      } catch (error) {
-        // Cut off by the hook's budget: the answer goes out without a transcript, and the next Read tries again.
-        if (deadline !== undefined && Date.now() >= deadline - SIDE_RESERVE_MS) return { text: '', coverage: 'unavailable' };
-        throw error;
-      }
-      const { text } = result;
+      const { text } = await transcribe(file.path, { timeoutMs });
       if (cachePath) {
         ensureDirSync(cacheDir);
         atomicWriteFileSync(cachePath, JSON.stringify({ text }));
@@ -383,15 +352,12 @@ export function transcriptOutput({ transcribe, cacheDir, timeoutMs, deadline }) 
   };
 }
 
-function policyOutputsFor(kind, { omcRoot, deps, deadline }) {
-  if (kind === 'image') return [ocrOutput({ deadline })];
+function policyOutputsFor(kind, { omcRoot, deps }) {
+  if (kind === 'image') return [ocrOutput()];
   if (kind === 'audio') {
-    return [
-      probeOutput({ deadline }),
-      transcriptOutput({ transcribe: deps.transcribe ?? null, cacheDir: join(omcRoot, 'state', 'media-cache'), deadline }),
-    ];
+    return [probeOutput(), transcriptOutput({ transcribe: deps.transcribe ?? null, cacheDir: join(omcRoot, 'state', 'media-cache') })];
   }
-  return [probeOutput({ deadline })];
+  return [probeOutput()];
 }
 
 /**
@@ -399,13 +365,12 @@ function policyOutputsFor(kind, { omcRoot, deps, deadline }) {
  * of this session, those that concern the file just read. Only stored entries can come back: the selector rejects the whole
  * answer when it names any other identifier. Without a selector the answer says so.
  */
-export async function selectRelated({ dir, file, select, timeoutMs = SELECTOR_TIMEOUT_MS }) {
+export async function selectRelated({ dir, file, select }) {
   if (!select) return { ok: false, reason: 'selector-unavailable' };
-  if (timeoutMs < SELECTOR_MIN_MS) return { ok: false, reason: 'no-time-left' };
   const pool = readMediaEntries(dir)
     .filter((entry) => entry.fileId !== file.fileId && entry.coverage === 'complete' && entry.text !== '')
     .map((entry) => ({ id: entry.entryId, title: `${entry.name} ${entry.kind}`, text: entry.text, sha256: entry.sha256 }));
-  return select(`Which of the notes below describe the same content as the file ${file.name}?`, pool, { timeoutMs });
+  return select(`Which of the notes below describe the same content as the file ${file.name}?`, pool);
 }
 
 /**
@@ -413,26 +378,22 @@ export async function selectRelated({ dir, file, select, timeoutMs = SELECTOR_TI
  * text is not run again for the same bytes. `deps.transcribe` is the speech function for audio, `deps.select` the selector
  * of the side read; each one is null when it is not available. The side read runs only for a new file version.
  */
-export async function addMediaFile({ omcRoot, sessionId, filePath, loadDeps = async () => ({}), side = false, deadline }) {
+export async function addMediaFile({ omcRoot, sessionId, filePath, deps = {}, side = false }) {
   const rec = recognizeMediaFile(filePath);
   if (!rec) return { recognized: false };
   const dir = mediaStoreDir(omcRoot, sessionId);
   const { entry, created } = recordFileRecognized(dir, rec);
   const file = { path: rec.canonicalPath, fileId: entry.fileId, fileVersionId: entry.fileVersionId, sha256: rec.sha256, name: rec.name };
-  // Speech and the selector are loaded only when this file needs them: audio, or the side read of a new version.
-  const deps = side || rec.kind === 'audio' ? await loadDeps() : {};
   const done = new Set(readMediaEntries(dir)
     .filter((e) => e.fileVersionId === file.fileVersionId && e.coverage === 'complete')
     .map((e) => e.kind));
-  const outputs = policyOutputsFor(rec.kind, { omcRoot, deps, deadline }).filter((output) => !done.has(output.kind));
+  const outputs = policyOutputsFor(rec.kind, { omcRoot, deps }).filter((output) => !done.has(output.kind));
   const policy = outputs.length > 0
     ? await runPolicy({ dir, invocationId: randomUUID(), file, outputs })
     : { ok: true, published: 0 };
   let related = null;
   if (side && created) {
-    // The side read gets what is left of the hook's budget, less a reserve for its answer; the selector's own limit caps it.
-    const timeoutMs = deadline === undefined ? SELECTOR_TIMEOUT_MS : Math.min(SELECTOR_TIMEOUT_MS, deadline - Date.now() - SIDE_RESERVE_MS);
-    const picked = await selectRelated({ dir, file, select: deps.select ?? null, timeoutMs });
+    const picked = await selectRelated({ dir, file, select: deps.select ?? null });
     related = picked.ok ? { ok: true, handles: handlesOf(readMediaEntries(dir), picked.ids) } : picked;
   }
   return { recognized: true, rec, created, entry, policy, related };
@@ -449,8 +410,6 @@ function handlesOf(entries, ids) {
 
 const SELECTOR_MODEL = 'haiku';
 const SELECTOR_TIMEOUT_MS = 30_000;
-const SELECTOR_MIN_MS = 1_000;
-const SIDE_RESERVE_MS = 2_000;
 const SELECTOR_ROLE = 'You select stored notes that answer a question. Reply only with the JSON object that the schema asks for.';
 const SELECTOR_SCHEMA = {
   type: 'object',
@@ -473,36 +432,26 @@ function answerText(result) {
   return typeof parsed.result === 'string' && parsed.result.trim() !== '' ? parsed.result : null;
 }
 
-async function runSelectorModel(prompt, timeoutMs = SELECTOR_TIMEOUT_MS) {
+async function runSelectorModel(prompt) {
   const { runClaudeChild } = providerLib('claude-child.cjs');
   const result = await runClaudeChild({
     env: process.env,
     role: SELECTOR_ROLE,
     model: SELECTOR_MODEL,
     prompt,
-    timeoutMs,
+    timeoutMs: SELECTOR_TIMEOUT_MS,
     maxTurns: 1,
     jsonSchema: SELECTOR_SCHEMA,
   });
   return answerText(result);
 }
 
-/** The dist/ folder of the package that holds startDir: scripts/lib in the source tree, bridge/ in the bundled CLI. */
-export function mediaDistRootOf(startDir) {
-  return join(packageRootOf(startDir), 'dist');
-}
-
 /**
  * The speech function and the selector of the built product (dist/). Speech is available only when the speech recognizer is
  * configured (OMC_VOICE_STT_CMD or OMC_VOICE_STT_URL); each one is null when it cannot be loaded.
  */
-export async function loadMediaDeps(env = process.env, moduleDir = dirname(fileURLToPath(import.meta.url))) {
-  let distRoot;
-  try {
-    distRoot = mediaDistRootOf(moduleDir);
-  } catch {
-    return { transcribe: null, select: null };
-  }
+export async function loadMediaDeps(env = process.env) {
+  const distRoot = join(dirname(fileURLToPath(import.meta.url)), '..', '..', 'dist');
   let transcribe = null;
   let select = null;
   if (env.OMC_VOICE_STT_CMD?.trim() || env.OMC_VOICE_STT_URL?.trim()) {
@@ -515,7 +464,7 @@ export async function loadMediaDeps(env = process.env, moduleDir = dirname(fileU
   }
   try {
     const selector = await import(pathToFileURL(join(distRoot, 'hooks', 'memory-recall', 'selector.js')).href);
-    select = (question, pool, { timeoutMs }) => selector.selectWithModel(question, pool, (prompt) => runSelectorModel(prompt, timeoutMs));
+    select = (question, pool) => selector.selectWithModel(question, pool, runSelectorModel);
   } catch {
     select = null;
   }
@@ -526,7 +475,7 @@ const HANDLE = /^media:([0-9a-f]{8})$/;
 
 /**
  * The recall of one handle (media:<8 hex>) that this session issued: the file it names, its current version, or every
- * version with includeHistory. Copies of one content are all answered; a handle that matches files of different content is refused.
+ * version with includeHistory. A handle that matches no file, or more than one, is refused.
  */
 export function recallMedia({ dir, handle, includeHistory = false }) {
   const match = HANDLE.exec(handle);
@@ -535,61 +484,16 @@ export function recallMedia({ dir, handle, includeHistory = false }) {
   const named = entries.filter((entry) => entry.kind === 'metadata' && entry.sha256.startsWith(match[1]));
   const fileIds = [...new Set(named.map((entry) => entry.fileId))];
   if (fileIds.length === 0) return { ok: false, error: 'no media with this handle in this session' };
+  if (fileIds.length > 1) return { ok: false, error: 'handle matches more than one file in this session' };
 
-  // The current version of a file is the one its latest metadata entry names: a version read again is recognised again.
-  const files = fileIds.map((fileId) => {
-    const fileEntries = entries.filter((entry) => entry.fileId === fileId).sort((a, b) => a.seq - b.seq);
-    const latest = fileEntries.filter((entry) => entry.kind === 'metadata').at(-1);
-    return { fileEntries, current: latest.fileVersionId, currentSha: latest.sha256 };
-  });
-  // A file whose current version still has the handle's hash answers it; a file changed since is left out. Copies of one
-  // content share the handle and are all answered, each under its name. Two different full hashes are refused.
-  const matching = files.filter((file) => file.currentSha.startsWith(match[1]));
-  const answered = matching.length > 0 ? matching : files;
-  if (new Set(answered.map((file) => file.currentSha)).size > 1) {
-    return { ok: false, error: 'handle matches more than one file in this session' };
-  }
+  const fileEntries = entries.filter((entry) => entry.fileId === fileIds[0]).sort((a, b) => a.seq - b.seq);
+  const current = fileEntries.at(-1).fileVersionId;
+  const selected = includeHistory ? fileEntries : fileEntries.filter((entry) => entry.fileVersionId === current);
   const lines = [];
-  for (const { fileEntries, current } of answered) {
-    const selected = includeHistory ? fileEntries : fileEntries.filter((entry) => entry.fileVersionId === current);
-    for (const versionId of [...new Set(selected.map((entry) => entry.fileVersionId))]) {
-      // The metadata line leads each version, whatever order its policy outputs were published in.
-      const version = selected
-        .filter((entry) => entry.fileVersionId === versionId)
-        .sort((a, b) => Number(a.kind !== 'metadata') - Number(b.kind !== 'metadata') || a.seq - b.seq);
-      lines.push(`## ${version[0].name} media:${version[0].sha256.slice(0, 8)} ${versionId === current ? 'current' : 'earlier'}`);
-      for (const entry of version) lines.push(`${entry.kind} [${entry.coverage}] ${entry.text}`);
-    }
+  for (const versionId of [...new Set(selected.map((entry) => entry.fileVersionId))]) {
+    const version = selected.filter((entry) => entry.fileVersionId === versionId);
+    lines.push(`## ${version[0].name} media:${version[0].sha256.slice(0, 8)} ${versionId === current ? 'current' : 'earlier'}`);
+    for (const entry of version) lines.push(`${entry.kind} [${entry.coverage}] ${entry.text}`);
   }
   return { ok: true, text: lines.join('\n') };
-}
-
-/**
- * The store a recall of one handle goes to: the session the caller names; else the caller's own session when it holds the
- * handle; else the one other session of the project that holds it. Several holders are refused.
- */
-export function locateMediaSession({ omcRoot, handle, session, ownSession }) {
-  if (session !== undefined) return { dir: mediaStoreDir(omcRoot, session) };
-  const prefix = handle.slice('media:'.length);
-  const holds = (name) => readMediaEntries(mediaStoreDir(omcRoot, name))
-    .some((entry) => entry.kind === 'metadata' && entry.sha256.startsWith(prefix));
-  if (ownSession !== undefined && SESSION_ID.test(ownSession) && holds(ownSession)) {
-    return { dir: mediaStoreDir(omcRoot, ownSession) };
-  }
-  let folders = [];
-  try {
-    folders = readdirSync(mediaRootOf(omcRoot), { withFileTypes: true });
-  } catch {
-    folders = [];
-  }
-  const holders = folders
-    .filter((item) => item.isDirectory() && SESSION_ID.test(item.name) && item.name !== ownSession)
-    .map((item) => item.name)
-    .sort()
-    .filter((name) => holds(name));
-  if (holders.length === 0) return { error: 'no media with this handle in any session of this project' };
-  if (holders.length > 1) {
-    return { error: `${handle} is held by ${holders.length} sessions (${holders.join(', ')}). Pass session to choose one.` };
-  }
-  return { dir: mediaStoreDir(omcRoot, holders[0]) };
 }

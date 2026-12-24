@@ -26,6 +26,7 @@ import { pathToFileURL } from 'node:url';
 import { hardenWindowsExeSearch } from './lib/windows-search.mjs';
 import { readTranscript } from './lib/transcript-reader.mjs';
 import { resolveOmcStateRoot } from './lib/state-root.mjs';
+import { stripPrivate } from './lib/private-tags.mjs';
 import { maskHighConfidenceSecrets, maskSecrets } from './lib/jev-mask.mjs';
 import { AUDIT_MODEL, AUDIT_ROLE, childPrompt } from './lib/session-audit-prompt.mjs';
 import { judgeAnswer } from './session-audit-verdict.mjs';
@@ -151,7 +152,8 @@ function pathOut(text) {
 
 // Masked text cut to max characters; the number of cut characters is reported.
 function capped(text, max, masker = secretsOut) {
-  const masked = masker(text ?? '');
+  const shown = process.env.OMC_PRIVATE_TAGS === '1' ? stripPrivate(text ?? '') : (text ?? '');
+  const masked = masker(shown);
   if (masked.length <= max) return { text: masked, truncatedChars: 0 };
   return { text: masked.slice(0, max), truncatedChars: masked.length - max };
 }
@@ -582,8 +584,10 @@ function traceOf(candidates, budget) {
     const c = candidates[i];
     const gitCall = c.tool === 'Bash' && GIT_COMMAND.test(c.target ?? '');
     const targetMasker = PATH_TARGET_KEYS.has(c.targetKey) ? pathOut : (text) => secretsOut(text, { gitCall });
-    const target = c.target ? capped(c.target, LIMITS.targetChars, targetMasker).text : null;
-    const masked = c.result === null ? null : secretsOut(c.result, { gitCall });
+    const targetShown = c.target ? (process.env.OMC_PRIVATE_TAGS === '1' ? stripPrivate(c.target) : c.target) : null;
+    const target = targetShown ? capped(targetShown, LIMITS.targetChars, targetMasker).text : null;
+    const resultShown = c.result === null ? null : (process.env.OMC_PRIVATE_TAGS === '1' ? stripPrivate(c.result) : c.result);
+    const masked = resultShown === null ? null : secretsOut(resultShown, { gitCall });
     const excerpt = masked ? excerptOf(masked) : '';
     const cost = (target ?? '').length + excerpt.length;
     if (used + cost > budget) break;

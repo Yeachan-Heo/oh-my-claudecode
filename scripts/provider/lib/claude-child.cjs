@@ -20,9 +20,10 @@ const { stripOverrides, stripProviderEnv } = require('./env.cjs');
 // Limit of one call, in milliseconds (the audit reads a bundle of up to 120 000 characters in one call).
 const CHILD_TIMEOUT_MS = 240000;
 
-// Arguments of the safe call; the role goes in with --system-prompt and the model with --model when they are given, the prompt on stdin.
-function safeCallArgs({ model, role }) {
-  return ['-p', ...(model ? ['--model', model] : []), '--tools', '', '--setting-sources', '', '--no-session-persistence', '--disable-slash-commands', '--output-format', 'json', '--permission-mode', 'plan', '--strict-mcp-config', '--mcp-config', '{"mcpServers":{}}', ...(role ? ['--system-prompt', role] : [])];
+// Arguments of the safe call; the role goes in with --system-prompt and the model with --model when they are given, the prompt on stdin. maxTurns (optional) adds --max-turns,
+// jsonSchema (optional) adds --json-schema, the shape the answer must have.
+function safeCallArgs({ model, role, maxTurns, jsonSchema }) {
+  return ['-p', ...(model ? ['--model', model] : []), '--tools', '', '--setting-sources', '', '--no-session-persistence', '--disable-slash-commands', '--output-format', 'json', '--permission-mode', 'plan', '--strict-mcp-config', '--mcp-config', '{"mcpServers":{}}', ...(role ? ['--system-prompt', role] : []), ...(maxTurns ? ['--max-turns', String(maxTurns)] : []), ...(jsonSchema ? ['--json-schema', JSON.stringify(jsonSchema)] : [])];
 }
 
 // A generated provider shim is never the real claude binary, wherever its directory is on PATH. Read only the header, so
@@ -103,7 +104,7 @@ function startChild({ binary, args, env, cwd, prompt }) {
 
 // One complete call in an empty temporary directory. Resolves { code, signal, stdout, stderr, timedOut, error } and never
 // rejects: a start error is in `error`, the caller decides what it means. `binary` replaces the claude executable of childBinary.
-function runClaudeChild({ env, role, model, prompt, timeoutMs = CHILD_TIMEOUT_MS, binary = childBinary(env) }) {
+function runClaudeChild({ env, role, model, prompt, timeoutMs = CHILD_TIMEOUT_MS, binary = childBinary(env), maxTurns, jsonSchema }) {
   return new Promise((resolve) => {
     let workDir;
     let cleanEnv;
@@ -128,7 +129,7 @@ function runClaudeChild({ env, role, model, prompt, timeoutMs = CHILD_TIMEOUT_MS
       resolve({ stdout, stderr, timedOut, ...result });
     };
     try {
-      child = startChild({ binary: binary === 'claude' ? childBinary(env) : binary, args: safeCallArgs({ model, role }), env: cleanEnv, cwd: workDir, prompt });
+      child = startChild({ binary: binary === 'claude' ? childBinary(env) : binary, args: safeCallArgs({ model, role, maxTurns, jsonSchema }), env: cleanEnv, cwd: workDir, prompt });
     } catch (error) {
       done({ code: null, signal: null, error: error.code || error.message });
       return;

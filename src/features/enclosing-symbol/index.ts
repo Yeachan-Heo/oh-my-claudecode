@@ -1,0 +1,198 @@
+/**
+ * Names the function, method or class that holds each line of a source file, read with ast-grep
+ * (@ast-grep/napi, already a dependency). The grep context hook uses it to say where a hit sits.
+ * Each line gets its innermost symbol only. Files above MAX_FILE_BYTES and languages without a rule
+ * are skipped with a reason; ast-grep that does not load is reported as unavailable.
+ */
+
+import { readFileSync, statSync } from 'node:fs';
+import { createRequire } from 'node:module';
+import { extname } from 'node:path';
+import type { SgNode } from '@ast-grep/napi';
+
+export const MAX_FILE_BYTES = 512 * 1024;
+
+export type EnclosingKind = 'function' | 'class';
+
+export interface EnclosingSymbol {
+  name: string;
+  kind: EnclosingKind;
+  /** 1-based, inclusive. */
+  startLine: number;
+  /** 1-based, inclusive. */
+  endLine: number;
+}
+
+export type EnclosingResult =
+  | { status: 'ok'; symbols: Map<number, EnclosingSymbol | null> }
+  | { status: 'skipped'; reason: 'unsupported' | 'size' }
+  | { status: 'unavailable'; reason: string }
+  | { status: 'error'; reason: string };
+
+export type AstGrepStatus = { available: true } | { available: false; reason: string };
+
+type AstGrepModule = typeof import('@ast-grep/napi');
+type LanguageName = 'JavaScript' | 'Tsx' | 'TypeScript' | 'Python' | 'Go' | 'Rust' | 'Java';
+
+interface LanguageRule {
+  lang: LanguageName;
+  functions: readonly string[];
+  classes: readonly string[];
+  /** Function expressions named by the variable they are bound to: `const f = () => {}`. */
+  boundFunctions: readonly string[];
+}
+
+const JS_RULE = {
+  functions: ['function_declaration', 'generator_function_declaration', 'method_definition'],
+  classes: ['class_declaration'],
+  boundFunctions: ['arrow_function', 'function_expression'],
+};
+
+const LANGUAGE_BY_EXTENSION: Record<string, LanguageRule> = {
+  '.js': { lang: 'JavaScript', ...JS_RULE },
+  '.mjs': { lang: 'JavaScript', ...JS_RULE },
+  '.cjs': { lang: 'JavaScript', ...JS_RULE },
+  '.jsx': { lang: 'JavaScript', ...JS_RULE },
+  '.ts': { lang: 'TypeScript', ...JS_RULE },
+  '.mts': { lang: 'TypeScript', ...JS_RULE },
+  '.cts': { lang: 'TypeScript', ...JS_RULE },
+  '.tsx': { lang: 'Tsx', ...JS_RULE },
+  '.py': {
+    lang: 'Python',
+    functions: ['function_definition'],
+    classes: ['class_definition'],
+    boundFunctions: [],
+  },
+  '.go': {
+    lang: 'Go',
+    functions: ['function_declaration', 'method_declaration'],
+    classes: [],
+    boundFunctions: [],
+  },
+  '.rs': { lang: 'Rust', functions: ['function_item'], classes: [], boundFunctions: [] },
+  '.java': {
+    lang: 'Java',
+    functions: ['method_declaration', 'constructor_declaration'],
+    classes: ['class_declaration'],
+    boundFunctions: [],
+  },
+};
+
+let astGrep: AstGrepModule | null = null;
+let astGrepError: string | null = null;
+
+function loadAstGrep(): AstGrepModule | null {
+  if (astGrep) return astGrep;
+  if (astGrepError !== null) return null;
+  try {
+    // CommonJS resolution, as src/tools/ast-tools.ts does: it honours NODE_PATH in the bundled context.
+    const require = createRequire(import.meta.url);
+    astGrep = require('@ast-grep/napi') as AstGrepModule;
+    return astGrep;
+  } catch (error) {
+    astGrepError = error instanceof Error ? error.message : String(error);
+    return null;
+  }
+}
+
+/** Whether ast-grep loads in this process, and the load error when it does not. */
+export function astGrepStatus(): AstGrepStatus {
+  return loadAstGrep() ? { available: true } : { available: false, reason: astGrepError ?? 'unknown load error' };
+}
+
+interface Candidate extends EnclosingSymbol {
+  startIndex: number;
+  endIndex: number;
+}
+
+// Wrappers that leave a function the value of its variable: `(() => {})`, `fn as T`, `fn satisfies T`, `fn!`.
+const VALUE_WRAPPERS = new Set(['as_expression', 'satisfies_expression', 'parenthesized_expression', 'non_null_expression']);
+
+function nameOf(node: SgNode, boundFunction: boolean): string | null {
+  const named = node.field('name');
+  if (named) return named.text();
+  if (!boundFunction) return null;
+  let declarator = node.parent();
+  while (declarator && VALUE_WRAPPERS.has(declarator.kind())) declarator = declarator.parent();
+  if (declarator?.kind() !== 'variable_declarator') return null;
+  return declarator.field('name')?.text() ?? null;
+}
+
+function candidatesOf(root: SgNode, rule: LanguageRule): Candidate[] {
+  const declared = [
+    ...rule.functions.map((kind) => ({ kind, symbolKind: 'function' as const, boundFunction: false })),
+    ...rule.classes.map((kind) => ({ kind, symbolKind: 'class' as const, boundFunction: false })),
+    ...rule.boundFunctions.map((kind) => ({ kind, symbolKind: 'function' as const, boundFunction: true })),
+  ];
+  const candidates: Candidate[] = [];
+  for (const { kind, symbolKind, boundFunction } of declared) {
+    for (const node of root.findAll({ rule: { kind } })) {
+      const name = nameOf(node, boundFunction);
+      if (name === null) continue;
+      const range = node.range();
+      candidates.push({
+        name,
+        kind: symbolKind,
+        startLine: range.start.line + 1,
+        endLine: range.end.line + 1,
+        startIndex: range.start.index,
+        endIndex: range.end.index,
+      });
+    }
+  }
+  return candidates;
+}
+
+/** The innermost candidate that holds the line: the one that starts last, and among equal starts the shortest. */
+function innermost(candidates: readonly Candidate[], line: number): Candidate | null {
+  let best: Candidate | null = null;
+  for (const candidate of candidates) {
+    if (candidate.startLine > line || candidate.endLine < line) continue;
+    if (
+      best === null ||
+      candidate.startIndex > best.startIndex ||
+      (candidate.startIndex === best.startIndex && candidate.endIndex < best.endIndex)
+    ) {
+      best = candidate;
+    }
+  }
+  return best;
+}
+
+function toSymbol(candidate: Candidate): EnclosingSymbol {
+  return { name: candidate.name, kind: candidate.kind, startLine: candidate.startLine, endLine: candidate.endLine };
+}
+
+/**
+ * The innermost symbol of each requested line (1-based) of `file`, read as one parse. Synchronous, so a
+ * caller with a time budget counts the parse of a file of up to MAX_FILE_BYTES in full.
+ */
+export function enclosingSymbols(file: string, lines: readonly number[]): EnclosingResult {
+  const rule = LANGUAGE_BY_EXTENSION[extname(file).toLowerCase()];
+  if (!rule) return { status: 'skipped', reason: 'unsupported' };
+
+  let size: number;
+  try {
+    size = statSync(file).size;
+  } catch (error) {
+    return { status: 'error', reason: error instanceof Error ? error.message : String(error) };
+  }
+  if (size > MAX_FILE_BYTES) return { status: 'skipped', reason: 'size' };
+
+  const mod = loadAstGrep();
+  if (!mod) return { status: 'unavailable', reason: astGrepError ?? 'unknown load error' };
+
+  try {
+    const source = readFileSync(file, 'utf8');
+    const root = mod.parse(mod.Lang[rule.lang], source).root();
+    const candidates = candidatesOf(root, rule);
+    const symbols = new Map<number, EnclosingSymbol | null>();
+    for (const line of lines) {
+      const hit = innermost(candidates, line);
+      symbols.set(line, hit ? toSymbol(hit) : null);
+    }
+    return { status: 'ok', symbols };
+  } catch (error) {
+    return { status: 'error', reason: error instanceof Error ? error.message : String(error) };
+  }
+}

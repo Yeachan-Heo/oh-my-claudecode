@@ -16,6 +16,7 @@
 import { existsSync, mkdirSync, readFileSync, renameSync, unlinkSync } from 'fs';
 import { join } from 'path';
 import { atomicWriteFileSync } from '../../lib/atomic-write.js';
+import { assertNotBlacklisted } from '../../lib/memory-guard/blacklist.js';
 import {
   appendSnapshotUnsafe,
   historyEnabled,
@@ -43,11 +44,13 @@ import {
 } from './storage.js';
 import { WIKI_SCHEMA_VERSION, type WikiCategory, type WikiPage } from './types.js';
 
-const RECEIPTS_DIR = '.receipts';
+/** Directory of request receipts under the wiki directory; claim writes share it. */
+export const RECEIPTS_DIR = '.receipts';
 const ARCHIVE_DIR = 'archive';
 /** Most pages one supersede operation may replace. */
 export const MAX_SUPERSEDED_PAGES = 25;
-const REQUEST_ID_PATTERN = /^[A-Za-z0-9._-]{1,128}$/;
+/** The shape of a request id; a receipt is stored under it. */
+export const REQUEST_ID_PATTERN = /^[A-Za-z0-9._-]{1,128}$/;
 
 export type WikiLifecycleInput =
   | {
@@ -99,7 +102,8 @@ function unique(items: string[]): string[] {
   return [...new Set(items)];
 }
 
-function canonical(value: unknown): string {
+/** JSON with the keys of every object sorted: equal requests have equal text. */
+export function canonical(value: unknown): string {
   return JSON.stringify(value, (_key, item: unknown) => {
     if (item && typeof item === 'object' && !Array.isArray(item)) {
       return Object.fromEntries(Object.entries(item).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)));
@@ -470,6 +474,7 @@ function merge(
   requireRevision(survivor, expectedRevision);
   const other = loadPage(root, otherName);
   requireActive(other);
+  assertNotBlacklisted(root, [survivor.content, other.content]);
 
   // Check everything that can refuse before the first write.
   const wikiDir = ensureWikiDir(root);
@@ -532,6 +537,16 @@ function undo(root: string, targetId: string, undoRequestId: string): void {
   // Check every effect before the first change, so a refusal on a later effect leaves the wiki as it was.
   // An I/O error while the steps run is not rolled back.
   const wikiDir = getWikiDir(root);
+  // Preflight: a blacklisted text among the restored bytes refuses the undo before any effect is applied.
+  for (const effect of target.effects) {
+    if (effect.kind === 'archive') {
+      const archived = join(wikiDir, ARCHIVE_DIR, effect.filename);
+      if (existsSync(archived)) assertNotBlacklisted(root, [readFileSync(archived, 'utf-8')]);
+    } else if (effect.kind !== 'create') {
+      const bytes = readSnapshotBytes(wikiDir, effect.filename, effect.revisionBefore);
+      if (bytes) assertNotBlacklisted(root, [bytes.toString('utf-8')]);
+    }
+  }
   const steps: Array<() => void> = [];
   for (const effect of [...target.effects].reverse()) {
     if (effect.kind === 'archive') {

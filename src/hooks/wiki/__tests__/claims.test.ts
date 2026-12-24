@@ -1,0 +1,358 @@
+/**
+ * Tests for wiki claims (OMC_WIKI_CLAIMS=1): the record format, writes with receipts,
+ * the ontology check and the relation check against SCHEMA.md.
+ */
+
+import { describe, it, expect, beforeEach, afterEach } from 'vitest';
+import fsp from 'fs/promises';
+import fs from 'fs';
+import path from 'path';
+import os from 'os';
+import {
+  claimsEnabled,
+  listClaims,
+  parseClaim,
+  readClaim,
+  runClaimWrite,
+  serializeClaim,
+  type ClaimWriteInput,
+  type ClaimWriteOutcome,
+} from '../claims.js';
+import { attachEvidence } from '../evidence.js';
+import { ontologyFingerprint } from '../ontology.js';
+import { listPages, writePage } from '../storage.js';
+import { WIKI_SCHEMA_VERSION } from '../types.js';
+
+const T0 = '2026-01-10T09:00:00.000Z';
+
+function claimIds(outcome: ClaimWriteOutcome): string[] {
+  return outcome.status === 'reused' ? [outcome.id] : outcome.receipt.claimIds;
+}
+
+describe('wiki claims (OMC_WIKI_CLAIMS=1)', () => {
+  let tempDir: string;
+  let previousHome: string | undefined;
+  let previousUserProfile: string | undefined;
+  let previousClaims: string | undefined;
+  let requestSeq = 0;
+
+  const rid = (): string => `req-${++requestSeq}`;
+
+  beforeEach(async () => {
+    tempDir = await fsp.mkdtemp(path.join(os.homedir(), 'wiki-claims-'));
+    previousHome = process.env.HOME;
+    previousUserProfile = process.env.USERPROFILE;
+    previousClaims = process.env.OMC_WIKI_CLAIMS;
+    process.env.HOME = tempDir;
+    process.env.USERPROFILE = tempDir;
+    process.env.OMC_WIKI_CLAIMS = '1';
+    seedPage('auth.md', 'Auth');
+    seedPage('other.md', 'Other');
+    fs.mkdirSync(path.join(tempDir, 'docs'));
+    fs.writeFileSync(path.join(tempDir, 'docs', 'a.md'), ['one', 'two', 'three', 'four', 'five'].join('\n') + '\n');
+  });
+
+  afterEach(async () => {
+    await fsp.rm(tempDir, { recursive: true, force: true });
+    if (previousHome === undefined) delete process.env.HOME;
+    else process.env.HOME = previousHome;
+    if (previousUserProfile === undefined) delete process.env.USERPROFILE;
+    else process.env.USERPROFILE = previousUserProfile;
+    if (previousClaims === undefined) delete process.env.OMC_WIKI_CLAIMS;
+    else process.env.OMC_WIKI_CLAIMS = previousClaims;
+  });
+
+  function seedPage(filename: string, title: string): void {
+    writePage(tempDir, {
+      filename,
+      frontmatter: {
+        title,
+        tags: ['memory'],
+        created: T0,
+        updated: T0,
+        sources: [],
+        links: [],
+        category: 'reference',
+        confidence: 'medium',
+        schemaVersion: WIKI_SCHEMA_VERSION,
+      },
+      content: `\n# ${title}\n\nbody\n`,
+    });
+  }
+
+  function evidenceId(): string {
+    return attachEvidence(tempDir, {
+      kind: 'file',
+      path: 'docs/a.md',
+      lines: { from: 3, to: 5 },
+      quote: 'three',
+      privacyTier: 'internal',
+    }).id;
+  }
+
+  function addInput(overrides: Partial<ClaimWriteInput> = {}): ClaimWriteInput {
+    return {
+      action: 'add',
+      requestId: rid(),
+      subject: 'auth.md',
+      text: 'The login limit is 100 requests per minute.',
+      claimKind: 'fact',
+      assertionOrigin: 'source',
+      evidence: [evidenceId()],
+      ...overrides,
+    };
+  }
+
+  it('reads back the record it writes, field by field', () => {
+    const text = 'Sessions expire after 30 minutes.';
+    const raw = serializeClaim({
+      frontmatter: {
+        format: 1,
+        id: 'claim-1',
+        revision: 2,
+        lifecycle: 'active',
+        subject: 'auth.md',
+        claim_kind: 'constraint',
+        assertion_origin: 'source',
+        attribution: 'docs/a.md',
+        confidence: 'high',
+        occurred_at: '2026-12-01T10:00:00.000Z',
+        expires_at: '2027-01-01T00:00:00.000Z',
+        evidence: ['ev-1', 'ev-2'],
+        supersedes: ['claim-0'],
+        recall_summary: 'Session length',
+        recall_triggers: ['session', 'expire'],
+        recall_importance: 3,
+        recall_projects: ['omc'],
+        recorded_at: T0,
+        updated_at: T0,
+      },
+      text,
+    });
+    const parsed = parseClaim(raw);
+    expect(parsed).not.toBeNull();
+    expect(parsed?.text).toBe(text);
+    expect(parsed?.frontmatter).toMatchObject({
+      id: 'claim-1',
+      revision: 2,
+      claim_kind: 'constraint',
+      evidence: ['ev-1', 'ev-2'],
+      supersedes: ['claim-0'],
+      recall_triggers: ['session', 'expire'],
+      recall_importance: 3,
+    });
+  });
+
+  it('refuses a record with an unknown lifecycle value', () => {
+    const raw = '---\nformat: 1\nid: "claim-x"\nrevision: 1\nlifecycle: archived\nsubject: "auth.md"\nclaim_kind: "fact"\nassertion_origin: "source"\nevidence: ["ev-1"]\nrecorded_at: "2026-01-10T09:00:00.000Z"\nupdated_at: "2026-01-10T09:00:00.000Z"\n---\nText\n';
+    expect(parseClaim(raw)).toBeNull();
+  });
+
+  it('is off unless OMC_WIKI_CLAIMS=1', () => {
+    expect(claimsEnabled()).toBe(true);
+    delete process.env.OMC_WIKI_CLAIMS;
+    expect(claimsEnabled()).toBe(false);
+  });
+
+  it('writes the claim under claims/ and keeps it out of the page list', () => {
+    const outcome = runClaimWrite(tempDir, addInput());
+    expect(outcome.status).toBe('written');
+    const [id] = claimIds(outcome);
+    expect(fs.existsSync(path.join(tempDir, '.omc', 'wiki', 'claims', `${id}.md`))).toBe(true);
+    expect(listPages(tempDir)).toEqual(['auth.md', 'other.md']);
+    expect(readClaim(tempDir, id)?.frontmatter).toMatchObject({ lifecycle: 'active', revision: 1, subject: 'auth.md' });
+    expect(listClaims(tempDir).map(claim => claim.frontmatter.id)).toEqual([id]);
+  });
+
+  it('refuses an add without evidence', () => {
+    expect(() => runClaimWrite(tempDir, addInput({ evidence: [] }))).toThrow(/evidence_required/);
+    expect(listClaims(tempDir)).toEqual([]);
+  });
+
+  it('refuses evidence ids that were never attached', () => {
+    expect(() => runClaimWrite(tempDir, addInput({ evidence: ['ev-missing'] }))).toThrow(/evidence_not_found/);
+  });
+
+  it('refuses a subject that is not a wiki page', () => {
+    expect(() => runClaimWrite(tempDir, addInput({ subject: 'nowhere.md' }))).toThrow(/subject_not_found/);
+  });
+
+  it('returns the existing claim instead of a duplicate with the same text', () => {
+    const first = runClaimWrite(tempDir, addInput());
+    const [id] = claimIds(first);
+    const second = runClaimWrite(tempDir, addInput({ text: 'The  login limit is 100 requests per minute!' }));
+    expect(second).toEqual({ status: 'reused', id });
+    expect(listClaims(tempDir)).toHaveLength(1);
+  });
+
+  it('replays a repeated request id with the same receipt and refuses another request under that id', () => {
+    const input = addInput({ requestId: 'req-replay' });
+    const first = runClaimWrite(tempDir, input);
+    const again = runClaimWrite(tempDir, input);
+    expect(again.status).toBe('replayed');
+    expect(claimIds(again)).toEqual(claimIds(first));
+    expect(listClaims(tempDir)).toHaveLength(1);
+    expect(() => runClaimWrite(tempDir, addInput({ requestId: 'req-replay', text: 'A different claim.' })))
+      .toThrow(/already used for a different request/);
+  });
+
+  it('refuses a claim_kind that the ontology does not list, and checks the fingerprint', () => {
+    fs.writeFileSync(
+      path.join(tempDir, '.omc', 'wiki', 'ontology.json'),
+      JSON.stringify({ claim_kinds: ['incident'] }),
+    );
+    const fingerprint = ontologyFingerprint(tempDir);
+    expect(fingerprint).toMatch(/^[0-9a-f]{64}$/);
+    expect(() => runClaimWrite(tempDir, addInput({
+      claimKind: 'incident',
+      expectedOntologyFingerprint: 'stale-fingerprint',
+    }))).toThrow(/ontology_fingerprint_mismatch/);
+    expect(() => runClaimWrite(tempDir, addInput({ claimKind: 'incident' })))
+      .toThrow(/ontology_fingerprint_required/);
+    // 'rumour' is in neither the built-in dictionary nor ontology.json: the kind check refuses it.
+    expect(() => runClaimWrite(tempDir, addInput({
+      claimKind: 'rumour',
+      expectedOntologyFingerprint: fingerprint ?? '',
+    }))).toThrow(/claim_kind_unknown/);
+    const outcome = runClaimWrite(tempDir, addInput({
+      claimKind: 'incident',
+      expectedOntologyFingerprint: fingerprint ?? '',
+    }));
+    expect(outcome.status).toBe('written');
+  });
+
+  it('refuses a relation whose type is not in the SCHEMA.md table', () => {
+    fs.writeFileSync(
+      path.join(tempDir, '.omc', 'wiki', 'SCHEMA.md'),
+      '# Schema\n\n## Relations\n\n| Relation | From | To | Notes |\n| --- | --- | --- | --- |\n| CONTRIBUTED_TO | person | project | |\n',
+    );
+    const owns = addInput({
+      claimKind: 'relation',
+      text: 'Auth owns Other.',
+      to: 'other.md',
+      relationType: 'OWNS',
+    });
+    expect(() => runClaimWrite(tempDir, owns)).toThrow(/relation_type_not_in_schema/);
+    const contributed = runClaimWrite(tempDir, { ...owns, requestId: rid(), relationType: 'CONTRIBUTED_TO' });
+    expect(contributed.status).toBe('written');
+    expect(readClaim(tempDir, claimIds(contributed)[0])?.frontmatter).toMatchObject({
+      claim_kind: 'relation',
+      from: 'auth.md',
+      to: 'other.md',
+      relation_type: 'CONTRIBUTED_TO',
+    });
+  });
+
+  it('correct makes the old claim superseded and the new one active', () => {
+    const [oldId] = claimIds(runClaimWrite(tempDir, addInput()));
+    const outcome = runClaimWrite(tempDir, {
+      action: 'correct',
+      requestId: rid(),
+      id: oldId,
+      text: 'The login limit is 500 requests per minute.',
+      expectedRevision: 1,
+      reason: 'wrong number',
+    });
+    const [newId] = claimIds(outcome);
+    expect(readClaim(tempDir, oldId)?.frontmatter).toMatchObject({
+      lifecycle: 'superseded',
+      revision: 2,
+      superseded_by: [newId],
+    });
+    expect(readClaim(tempDir, newId)?.frontmatter).toMatchObject({ lifecycle: 'active', supersedes: [oldId] });
+  });
+
+  it('refuses a change made against a stale revision', () => {
+    const [id] = claimIds(runClaimWrite(tempDir, addInput()));
+    expect(() => runClaimWrite(tempDir, {
+      action: 'withdraw',
+      requestId: rid(),
+      id,
+      expectedRevision: 7,
+      reason: 'stale view',
+    })).toThrow(/revision_mismatch/);
+  });
+
+  it('withdraw stops the claim from being active', () => {
+    const [id] = claimIds(runClaimWrite(tempDir, addInput()));
+    runClaimWrite(tempDir, { action: 'withdraw', requestId: rid(), id, expectedRevision: 1, reason: 'no longer true' });
+    expect(readClaim(tempDir, id)?.frontmatter).toMatchObject({ lifecycle: 'withdrawn', revision: 2 });
+  });
+
+  it('contradicts keeps both claims active; updates replaces the old one', () => {
+    const [id] = claimIds(runClaimWrite(tempDir, addInput()));
+    const contra = runClaimWrite(tempDir, {
+      action: 'annotate',
+      requestId: rid(),
+      id,
+      relation: 'contradicts',
+      text: 'The login limit is 500 requests per minute.',
+      evidence: [evidenceId()],
+    });
+    const [contraId] = claimIds(contra);
+    expect(readClaim(tempDir, id)?.frontmatter.lifecycle).toBe('active');
+    expect(readClaim(tempDir, contraId)?.frontmatter).toMatchObject({ lifecycle: 'active', annotates: id, relation: 'contradicts' });
+
+    const updated = runClaimWrite(tempDir, {
+      action: 'annotate',
+      requestId: rid(),
+      id,
+      relation: 'updates',
+      text: 'The login limit is 60 requests per minute.',
+      evidence: [evidenceId()],
+    });
+    const [updatedId] = claimIds(updated);
+    expect(readClaim(tempDir, id)?.frontmatter).toMatchObject({ lifecycle: 'superseded', superseded_by: [updatedId] });
+  });
+
+  it('refuses a correct, a withdraw or an annotate of a claim that is no longer active', () => {
+    const [oldId] = claimIds(runClaimWrite(tempDir, addInput()));
+    runClaimWrite(tempDir, {
+      action: 'correct',
+      requestId: rid(),
+      id: oldId,
+      text: 'The login limit is 500 requests per minute.',
+      expectedRevision: 1,
+      reason: 'wrong number',
+    });
+    expect(() => runClaimWrite(tempDir, {
+      action: 'correct', requestId: rid(), id: oldId, text: 'Again.', expectedRevision: 2, reason: 'second correct',
+    })).toThrow();
+    expect(() => runClaimWrite(tempDir, {
+      action: 'withdraw', requestId: rid(), id: oldId, expectedRevision: 2, reason: 'withdraw superseded',
+    })).toThrow();
+
+    const [id] = claimIds(runClaimWrite(tempDir, addInput({ text: 'The export format is CSV.' })));
+    runClaimWrite(tempDir, { action: 'withdraw', requestId: rid(), id, expectedRevision: 1, reason: 'gone' });
+    expect(() => runClaimWrite(tempDir, {
+      action: 'annotate', requestId: rid(), id, relation: 'contradicts', text: 'JSON.', evidence: [evidenceId()],
+    })).toThrow();
+  });
+
+  it('a reaffirms annotation adds an active claim that annotates the original', () => {
+    const [id] = claimIds(runClaimWrite(tempDir, addInput()));
+    const [reaffirmId] = claimIds(runClaimWrite(tempDir, {
+      action: 'annotate', requestId: rid(), id, relation: 'reaffirms', evidence: [evidenceId()],
+    }));
+    expect(readClaim(tempDir, id)?.frontmatter.lifecycle).toBe('active');
+    expect(readClaim(tempDir, reaffirmId)?.frontmatter).toMatchObject({ lifecycle: 'active', annotates: id, relation: 'reaffirms' });
+  });
+
+  it('refuses a claim whose text is blacklisted while the guard is on, and writes nothing', () => {
+    const blacklist = path.join(tempDir, '.omc', 'memory', 'blacklist.json');
+    fs.mkdirSync(path.dirname(blacklist), { recursive: true });
+    fs.writeFileSync(blacklist, JSON.stringify([{
+      id: 'bl-claim001', pattern: 'api_key=', kind: 'substring', reason: 'secret', createdAt: new Date().toISOString(),
+    }]));
+    const previous = process.env.OMC_MEMORY_GUARD;
+    process.env.OMC_MEMORY_GUARD = '1';
+    try {
+      expect(() => runClaimWrite(tempDir, addInput({ text: 'The deploy uses api_key=abc.' })))
+        .toThrow(/BLACKLISTED:bl-claim001/);
+      expect(listClaims(tempDir)).toEqual([]);
+    } finally {
+      if (previous === undefined) delete process.env.OMC_MEMORY_GUARD;
+      else process.env.OMC_MEMORY_GUARD = previous;
+    }
+  });
+});

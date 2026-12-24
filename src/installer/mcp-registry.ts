@@ -1483,6 +1483,55 @@ export function addUnifiedMcpRegistryEntry(
   return syncUnifiedMcpRegistryTargets({}).result;
 }
 
+/**
+ * Removes one entry from the unified MCP registry and syncs the Claude and Codex
+ * targets, so the server leaves both. The caller checks that the entry exists.
+ */
+export function removeUnifiedMcpRegistryEntry(name: string): UnifiedMcpRegistrySyncResult {
+  const registry = loadRegistryForWrite();
+  delete registry[name];
+  return writeRegistryAndSync(registry);
+}
+
+/**
+ * Whether the registry holds this name, read the way the add and remove functions read it and without writing: the
+ * registry file as written (a corrupt file throws), or the Claude config the registry would be bootstrapped from.
+ */
+export function hasUnifiedMcpRegistryEntry(name: string): boolean {
+  const existingPath = getUnifiedMcpRegistryPathCandidates().find((candidate) => existsSync(candidate));
+  const registry = existingPath
+    ? readRawRegistryFileStrict(existingPath)
+    : extractClaudeMcpRegistry(readJsonObject(getClaudeMcpConfigPath()));
+  return Object.hasOwn(registry, name);
+}
+
+/** Whether the Claude MCP config still holds a server with this name. A server that the registry does not manage stays there. */
+export function claudeMcpConfigHasServer(name: string): boolean {
+  const servers = readJsonObject(getClaudeMcpConfigPath()).mcpServers;
+  return servers !== null && typeof servers === 'object' && !Array.isArray(servers) && Object.hasOwn(servers, name);
+}
+
+/**
+ * The registry an add or remove starts from. An existing registry is written back as parsed, never normalized:
+ * normalizing would drop entries the sync cannot use and this write would then erase them. A file that is not a
+ * JSON object is an error, not an empty registry.
+ */
+function loadRegistryForWrite(): Record<string, unknown> {
+  const currentClaudeConfig = readJsonObject(getClaudeMcpConfigPath());
+  const hasClaudeServers = Object.keys(extractClaudeMcpRegistry(currentClaudeConfig)).length > 0;
+  const existingPath = getUnifiedMcpRegistryPathCandidates().find((candidate) => existsSync(candidate));
+  return existingPath
+    ? readRawRegistryFileStrict(existingPath)
+    : loadOrBootstrapRegistry(hasClaudeServers ? currentClaudeConfig : {}).registry;
+}
+
+function writeRegistryAndSync(registry: Record<string, unknown>): UnifiedMcpRegistrySyncResult {
+  const registryPath = getUnifiedMcpRegistryPath();
+  ensureParentDir(registryPath);
+  writeMcpFileSync(registryPath, JSON.stringify(registry, null, 2), true);
+  return syncUnifiedMcpRegistryTargets({}).result;
+}
+
 export interface UnifiedMcpEntryLocation {
   target: 'registry' | 'claude' | 'codex';
   path: string;

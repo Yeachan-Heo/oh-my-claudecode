@@ -1,0 +1,101 @@
+/**
+ * `omc memory backup run|list|status` and `omc memory restore <snapshot>` - snapshots of the memory set (features/memory-bundle/backup).
+ */
+import { resolve } from 'node:path';
+import type { Command } from 'commander';
+import {
+  backupSwitchOn,
+  listMemoryBackups,
+  memoryBackupStatus,
+  restoreMemoryBackup,
+  runMemoryBackup,
+} from '../../features/memory-bundle/backup.js';
+
+function errorMessage(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
+export interface MemoryBackupScope {
+  project?: string;
+  env?: NodeJS.ProcessEnv;
+  now?: Date;
+}
+
+function projectOf(scope: MemoryBackupScope): string {
+  return resolve(scope.project ?? process.cwd());
+}
+
+/** `omc memory backup run`: writes a snapshot now and applies the retention. */
+export async function memoryBackupRunCommand(scope: MemoryBackupScope = {}): Promise<number> {
+  try {
+    const result = runMemoryBackup({ projectRoot: projectOf(scope), env: scope.env, now: scope.now });
+    console.log(`backup ${result.name}: ${result.files} files, ${result.records} records`);
+    return 0;
+  } catch (error) {
+    console.error(`memory backup failed: ${errorMessage(error)}`);
+    return 1;
+  }
+}
+
+/** `omc memory backup list`: one line per snapshot, `BAD` when its verification fails. */
+export async function memoryBackupListCommand(scope: MemoryBackupScope = {}): Promise<number> {
+  try {
+    for (const snapshot of listMemoryBackups(projectOf(scope))) {
+      console.log(`${snapshot.name} ${snapshot.bad ? 'BAD' : 'ok'}${snapshot.reason ? ` (${snapshot.reason})` : ''}`);
+    }
+    return 0;
+  } catch (error) {
+    console.error(`memory backup list failed: ${errorMessage(error)}`);
+    return 1;
+  }
+}
+
+/** `omc memory backup status`: exit 1 when there is no snapshot or the newest is older than two intervals. */
+export async function memoryBackupStatusCommand(scope: MemoryBackupScope = {}): Promise<number> {
+  try {
+    const status = memoryBackupStatus(projectOf(scope), scope.env ?? process.env, scope.now ?? new Date());
+    console.log(`automatic snapshots: ${backupSwitchOn(scope.env ?? process.env) ? 'on' : 'off'}`);
+    console.log(`newest: ${status.newest ?? 'none'}`);
+    if (status.ageHours !== null) console.log(`age: ${status.ageHours.toFixed(1)} h, interval ${status.intervalHours} h`);
+    console.log(status.stale ? 'status: stale' : 'status: ok');
+    return status.stale ? 1 : 0;
+  } catch (error) {
+    console.error(`memory backup status failed: ${errorMessage(error)}`);
+    return 1;
+  }
+}
+
+/** `omc memory restore <snapshot>`: a pre-restore snapshot first, then the snapshot's memory set replaces the current one. */
+export async function memoryRestoreCommand(name: string, scope: MemoryBackupScope = {}): Promise<number> {
+  try {
+    const result = await restoreMemoryBackup({ projectRoot: projectOf(scope), name, env: scope.env, now: scope.now });
+    console.log(`restored ${result.restored} files from ${name}, removed ${result.removed}`);
+    console.log(`pre-restore snapshot: ${result.preRestore}`);
+    return 0;
+  } catch (error) {
+    console.error(`memory restore failed: ${errorMessage(error)}`);
+    return 1;
+  }
+}
+
+/** Registers `omc memory backup run|list|status` and `omc memory restore <snapshot>`. */
+export function registerMemoryBackupCommands(memoryCmd: Command): void {
+  const backup = memoryCmd.command('backup').description('Snapshots of the memory set (OMC_MEMORY_BACKUP=1 takes one at session start)');
+  const withProject = (command: Command) => command.option('--project <dir>', 'Project directory (default: the current one)');
+  withProject(backup.command('run').description('Write a snapshot now'))
+    .action(async (options: { project?: string }) => {
+      process.exitCode = await memoryBackupRunCommand({ project: options.project });
+    });
+  withProject(backup.command('list').description('List the snapshots, newest first; BAD marks a failed verification'))
+    .action(async (options: { project?: string }) => {
+      process.exitCode = await memoryBackupListCommand({ project: options.project });
+    });
+  withProject(backup.command('status').description('Exit 1 when the newest snapshot is older than two intervals'))
+    .action(async (options: { project?: string }) => {
+      process.exitCode = await memoryBackupStatusCommand({ project: options.project });
+    });
+  withProject(memoryCmd.command('restore <snapshot>').description('Restore the memory set from a snapshot (a pre-restore snapshot is taken first)'))
+    .action(async (snapshot: string, options: { project?: string }) => {
+      process.exitCode = await memoryRestoreCommand(snapshot, { project: options.project });
+    });
+}

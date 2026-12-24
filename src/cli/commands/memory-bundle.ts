@@ -1,0 +1,362 @@
+/**
+ * `omc memory export|lint|import` - the portable memory bundle (features/memory-bundle). Each command returns its exit code.
+ */
+import { randomUUID } from 'node:crypto';
+import { readFileSync, statSync, writeFileSync } from 'node:fs';
+import { resolve } from 'node:path';
+import type { Command } from 'commander';
+import {
+  buildMemoryBundle,
+  bundleFromJson,
+  bundleToJson,
+  importClaudeAutoMemory,
+  importCodexMemory,
+  importMemoryBundle,
+  importProviderMemories,
+  importWatchRoots,
+  previewCodexMemory,
+  isConceptPath,
+  lintBundle,
+  readBundleDir,
+  syncMemory,
+  watchRootsFromEnv,
+  writeBundleDir,
+} from '../../features/memory-bundle/index.js';
+
+function errorMessage(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
+function projectRootOf(project: string | undefined): string {
+  return resolve(project ?? process.cwd());
+}
+
+/** Reads a bundle given as a directory or as the one-file JSON form. Throws when there is nothing there. */
+function readBundleTarget(target: string): Map<string, string> {
+  const path = resolve(target);
+  const stat = statSync(path);
+  return stat.isFile() ? bundleFromJson(readFileSync(path, 'utf8')) : readBundleDir(path);
+}
+
+export interface MemoryExportOptions {
+  project?: string;
+  out?: string;
+  jsonFile?: string;
+}
+
+/** `omc memory export --out <dir>` or `--json-file <file>`: writes the memory set as a bundle with a new bundle id. */
+export async function memoryExportCommand(options: MemoryExportOptions): Promise<number> {
+  try {
+    if (options.out === undefined && options.jsonFile === undefined) throw new Error('give --out <dir> or --json-file <file>');
+    const bundleId = randomUUID();
+    const files = await buildMemoryBundle({ projectRoot: projectRootOf(options.project), bundleId });
+    if (options.jsonFile !== undefined) {
+      writeFileSync(resolve(options.jsonFile), bundleToJson(files), { mode: 0o600 });
+    } else {
+      writeBundleDir(resolve(options.out as string), files);
+    }
+    const concepts = [...files.keys()].filter(isConceptPath).length;
+    console.log(`exported ${concepts} concepts (bundle ${bundleId})`);
+    return 0;
+  } catch (error) {
+    console.error(`memory export failed: ${errorMessage(error)}`);
+    return 1;
+  }
+}
+
+export interface MemoryLintOptions {
+  strict?: boolean;
+  json?: boolean;
+}
+
+/** `omc memory lint <dir|file>`: exit 0 clean, 1 warnings, 2 critical issues (or any issue with --strict). */
+export async function memoryLintCommand(target: string, options: MemoryLintOptions = {}): Promise<number> {
+  try {
+    const result = lintBundle(readBundleTarget(target), { strict: options.strict === true });
+    if (options.json === true) {
+      console.log(JSON.stringify(result, null, 2));
+    } else {
+      for (const issue of result.issues) console.log(`${issue.severity} ${issue.code} ${issue.path}: ${issue.message}`);
+      console.log(result.code === 0 ? 'lint clean' : `lint exit ${result.code}: ${result.issues.length} issue(s)`);
+    }
+    return result.code;
+  } catch (error) {
+    console.error(`memory lint failed: ${errorMessage(error)}`);
+    return 2;
+  }
+}
+
+export interface MemoryImportOptions {
+  project?: string;
+  dryRun?: boolean;
+  prune?: boolean;
+}
+
+export interface MemoryImportFromOptions {
+  project?: string;
+  env?: NodeJS.ProcessEnv;
+  dryRun?: boolean;
+  /** claude-auto: a source directory under the projects directory or the autoMemoryDirectory. */
+  source?: string;
+  /** claude-auto: every project's auto memory. */
+  all?: boolean;
+  /** mem0, supermemory: the label of the account the records come from. */
+  sourceAccount?: string;
+  /** mem0: the user id. */
+  user?: string;
+  /** supermemory: the namespace. */
+  namespace?: string;
+  /** supermemory: import documents instead of memories. */
+  documents?: boolean;
+  /** mem0, supermemory: stop after this many records. */
+  maxRecords?: number;
+  /** mem0, supermemory: the deadline of one request in milliseconds. */
+  timeoutMs?: number;
+  /** mem0, supermemory: the provider origin; tests point it at a local server. */
+  baseUrl?: string;
+  /** codex: the folder with MEMORY.md, memory_summary.md and rollout_summaries/. */
+  dir?: string;
+  /** codex: print the sections and the token estimate; write nothing. */
+  preview?: boolean;
+  /** codex: the section numbers to import, as "1,3". */
+  sections?: string;
+  /** codex: condense the sections with a model call per pack of 8. */
+  condense?: boolean;
+  /** codex: the call limit of a condensing job (default 32). */
+  maxCalls?: number;
+  /** codex: resume the condensing job; the packs already done are not called again. */
+  retry?: boolean;
+  /** codex: cancel the condensing job; a later run needs --retry. */
+  cancel?: boolean;
+}
+
+function parseSectionList(value: string | undefined): number[] | undefined {
+  if (value === undefined) return undefined;
+  const numbers = value.split(',').map((item) => Number(item.trim()));
+  if (numbers.some((number) => !Number.isSafeInteger(number) || number < 1)) throw new Error('--sections takes numbers of 1 or more, e.g. 1,3');
+  return numbers;
+}
+
+/**
+ * `omc memory import --from claude-auto|watch`: imports host memory files as wiki pages. Sources are read only; a repeat import stores
+ * nothing new.
+ */
+export async function memoryImportFromCommand(from: string, options: MemoryImportFromOptions = {}): Promise<number> {
+  try {
+    const projectRoot = projectRootOf(options.project);
+    const dryRun = options.dryRun === true;
+    if (from === 'claude-auto') {
+      const counts = importClaudeAutoMemory({ projectRoot, source: options.source, all: options.all === true, dryRun });
+      const ignored = counts.ignoredIndex ? ', MEMORY.md ignored' : '';
+      if (dryRun) {
+        console.log(`${counts.seen} files seen, ${counts.wouldWrite} would be stored, ${counts.skipped} skipped (empty)${ignored}`);
+      } else {
+        console.log(`${counts.seen} files seen, ${counts.written} new, ${counts.unchanged} already imported, ${counts.skipped} skipped (empty)${ignored}`);
+      }
+      return 0;
+    }
+    if (from === 'watch') {
+      const roots = watchRootsFromEnv(options.env ?? process.env);
+      if (roots.length === 0) throw new Error('OMC_MEMORY_WATCH_ROOTS names no absolute directory');
+      const counts = importWatchRoots({ projectRoot, roots, dryRun });
+      if (dryRun) {
+        console.log(`${counts.seen} files seen, ${counts.wouldWrite} would be stored, ${counts.skippedRules} skipped (hidden, links, oversized)`);
+      } else {
+        console.log(`${counts.seen} files seen, ${counts.written} new, ${counts.unchanged} already imported, ${counts.skippedRules} skipped (hidden, links, oversized)`);
+      }
+      return 0;
+    }
+    if (from === 'mem0' || from === 'supermemory') {
+      const env = options.env ?? process.env;
+      const report = await importProviderMemories({
+        projectRoot,
+        provider: from,
+        sourceAccount: options.sourceAccount ?? '',
+        scope: from === 'mem0' ? (options.user ?? '') : (options.namespace ?? ''),
+        documents: options.documents === true,
+        apiKey: (from === 'mem0' ? env.MEM0_API_KEY : env.SUPERMEMORY_API_KEY) ?? '',
+        maxRecords: options.maxRecords,
+        timeoutMs: options.timeoutMs,
+        baseUrl: options.baseUrl,
+        dryRun,
+      });
+      if (dryRun) {
+        console.log(`fetched ${report.fetched}, skipped ${report.skipped}, would write ${report.wouldWrite}, unchanged ${report.unchanged}`);
+      } else {
+        console.log(`fetched ${report.fetched}, skipped ${report.skipped}, written ${report.written}, unchanged ${report.unchanged}`);
+      }
+      return 0;
+    }
+    if (from === 'codex') {
+      if (options.dir === undefined) throw new Error('--dir is required for codex');
+      if (options.preview === true) {
+        const preview = previewCodexMemory(options.dir);
+        for (const section of preview.sections) {
+          console.log(`${section.number}\t${section.source}\t${section.title}\t${section.text.length} chars\t~${section.tokens} tokens`);
+        }
+        console.log(`${preview.sections.length} sections, ~${preview.tokens} tokens; nothing written`);
+        return 0;
+      }
+      const report = await importCodexMemory({
+        projectRoot,
+        dir: options.dir,
+        sections: parseSectionList(options.sections),
+        condense: options.condense === true,
+        maxCalls: options.maxCalls,
+        retry: options.retry === true,
+        cancel: options.cancel === true,
+        env: options.env ?? process.env,
+      });
+      if (report.mode === 'cancelled') {
+        console.log(`job ${report.jobId} cancelled`);
+        return 0;
+      }
+      if (report.mode === 'verbatim') {
+        console.log(`${report.written} written, ${report.unchanged} unchanged`);
+        return 0;
+      }
+      console.log(`condensed: ${report.written} written, ${report.unchanged} packs done before, ${report.calls} calls`);
+      if (report.stopped !== undefined) {
+        console.log(`stopped: ${report.stopped}`);
+        return 1;
+      }
+      return 0;
+    }
+    throw new Error(`unknown source: ${from}`);
+  } catch (error) {
+    console.error(`memory import failed: ${errorMessage(error)}`);
+    return 1;
+  }
+}
+
+/** `omc memory import <dir|file>`: lints first, then writes the elements that differ; --dry-run only plans, --prune removes stale ones. */
+export async function memoryImportCommand(target: string, options: MemoryImportOptions = {}): Promise<number> {
+  try {
+    const report = await importMemoryBundle({
+      projectRoot: projectRootOf(options.project),
+      files: readBundleTarget(target),
+      dryRun: options.dryRun === true,
+      prune: options.prune === true,
+    });
+    if (report.refused !== undefined) {
+      console.error(`memory import refused: ${report.refused}`);
+      return report.code;
+    }
+    for (const issue of report.lint.issues) console.log(`warning ${issue.code} ${issue.path}: ${issue.message}`);
+    if (options.dryRun === true) {
+      console.log(`would write ${report.wouldWrite}, unchanged ${report.unchanged}`);
+    } else {
+      console.log(`written ${report.written}, unchanged ${report.unchanged}`);
+    }
+    if (report.removed !== null) console.log(`removed ${report.removed}`);
+    if (report.pruneRefused !== undefined) console.error(`prune refused: ${report.pruneRefused}`);
+    return report.code;
+  } catch (error) {
+    console.error(`memory import failed: ${errorMessage(error)}`);
+    return 1;
+  }
+}
+
+export interface MemorySyncOptions {
+  project?: string;
+  dir: string;
+  push?: boolean;
+  pull?: boolean;
+}
+
+/** `omc memory sync --dir <folder> [--push|--pull]`: both directions when neither is given. Exit 2 when a bundle was rejected. */
+export async function memorySyncCommand(options: MemorySyncOptions): Promise<number> {
+  try {
+    const both = options.push !== true && options.pull !== true;
+    const report = await syncMemory({
+      projectRoot: projectRootOf(options.project),
+      dir: options.dir,
+      push: both || options.push === true,
+      pull: both || options.pull === true,
+    });
+    for (const pulled of report.pulled) {
+      console.log(`pulled ${pulled.device}: ${pulled.written} written, ${pulled.unchanged} unchanged, ${pulled.conflicts} conflicts`);
+    }
+    for (const rejected of report.rejected) console.error(`rejected ${rejected.device}: ${rejected.reason}`);
+    if (report.pushed > 0) console.log(`pushed ${report.pushed} files`);
+    console.log(`changed ${report.changed}`);
+    return report.code;
+  } catch (error) {
+    console.error(`memory sync failed: ${errorMessage(error)}`);
+    return 1;
+  }
+}
+
+/** Registers `omc memory export|lint|import` under the memory command. */
+export function registerMemoryBundleCommands(memoryCmd: Command): void {
+  memoryCmd
+    .command('export')
+    .description('Write the memory set as a portable bundle (a directory, or one JSON file with --json-file)')
+    .option('--out <dir>', 'Bundle directory to write')
+    .option('--json-file <file>', 'Write the bundle as one JSON file instead')
+    .option('--project <dir>', 'Project directory (default: the current one)')
+    .action(async (options: MemoryExportOptions) => {
+      process.exitCode = await memoryExportCommand(options);
+    });
+
+  memoryCmd
+    .command('sync')
+    .description('Exchange memory bundles with the other devices through a shared folder you sync yourself')
+    .requiredOption('--dir <folder>', 'The shared folder')
+    .option('--push', 'Only write this device bundle')
+    .option('--pull', 'Only import the other devices bundles')
+    .option('--project <dir>', 'Project directory (default: the current one)')
+    .action(async (options: MemorySyncOptions) => {
+      process.exitCode = await memorySyncCommand(options);
+    });
+
+  memoryCmd
+    .command('lint <target>')
+    .description('Check a bundle offline: 0 clean, 1 warnings, 2 critical issues')
+    .option('--strict', 'Count warnings as critical')
+    .option('--json', 'Print the result as JSON')
+    .action(async (target: string, options: MemoryLintOptions) => {
+      process.exitCode = await memoryLintCommand(target, options);
+    });
+
+  memoryCmd
+    .command('import [target]')
+    .description('Import a bundle (a directory or a JSON file), or with --from the host memory (claude-auto, watch)')
+    .option('--from <source>', 'claude-auto, watch, mem0 or supermemory: import host or provider memories as wiki pages')
+    .option('--source <dir>', 'claude-auto: the auto memory directory to import (under the projects directory or autoMemoryDirectory)')
+    .option('--all', 'claude-auto: import the auto memory of every project')
+    .option('--source-account <label>', 'mem0, supermemory: the label of the account (records of two accounts stay apart)')
+    .option('--user <id>', 'mem0: the user id whose memories are imported')
+    .option('--namespace <name>', 'supermemory: the namespace whose memories are imported')
+    .option('--documents', 'supermemory: import documents instead of memories')
+    .option('--max-records <n>', 'mem0, supermemory: stop after this many records')
+    .option('--timeout-ms <n>', 'mem0, supermemory: the deadline of one request in milliseconds')
+    .option('--dir <dir>', 'codex: the Codex memory folder (MEMORY.md, memory_summary.md, rollout_summaries/)')
+    .option('--preview', 'codex: list the sections and token estimates; write nothing')
+    .option('--sections <list>', 'codex: section numbers to import, e.g. 1,3')
+    .option('--condense', 'codex: condense the sections with a model call per pack of 8')
+    .option('--max-calls <n>', 'codex: call limit of a condensing job (default 32)')
+    .option('--retry', 'codex: resume a condensing job without calling the packs already done')
+    .option('--cancel', 'codex: cancel a condensing job')
+    .option('--dry-run', 'Only report what would be written')
+    .option('--prune', 'Remove elements an earlier import of this bundle wrote and the bundle no longer has')
+    .option('--project <dir>', 'Project directory (default: the current one)')
+    .action(async (target: string | undefined, raw: Record<string, unknown>) => {
+      const options = {
+        ...raw,
+        maxRecords: raw.maxRecords === undefined ? undefined : Number(raw.maxRecords),
+        timeoutMs: raw.timeoutMs === undefined ? undefined : Number(raw.timeoutMs),
+        maxCalls: raw.maxCalls === undefined ? undefined : Number(raw.maxCalls),
+      } as MemoryImportOptions & MemoryImportFromOptions & { from?: string };
+      if (options.from !== undefined) {
+        process.exitCode = await memoryImportFromCommand(options.from, options);
+        return;
+      }
+      if (target === undefined) {
+        console.error('memory import: give a bundle path or --from <source>');
+        process.exitCode = 1;
+        return;
+      }
+      process.exitCode = await memoryImportCommand(target, options);
+    });
+}

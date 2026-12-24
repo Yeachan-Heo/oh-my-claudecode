@@ -1,5 +1,7 @@
 #!/usr/bin/env node
 import { readSessionEndFrame } from './lib/stdin.mjs';
+import { offRecordMarkedSync } from './lib/off-record-gate.mjs';
+import { startObserverInBackground } from './lib/observer-launch.mjs';
 import { isMainThread } from 'node:worker_threads';
 import { fileURLToPath } from 'node:url';
 import { resolve } from 'node:path';
@@ -12,6 +14,8 @@ export async function runSessionEndHook() {
     console.log(JSON.stringify(fallback));
     return;
   }
+  // The observer of the project turns the queued tool calls of this session into observations, in the background.
+  startObserverInBackground({ directory: frame.value.cwd });
   // The team hand-over marker is the first action: the SessionStart of the successor session may run while the rest of this hook is still going.
   // One load of the foreground bootstrap serves both the marker and the publish below. A failed load leaves it undefined.
   let foreground;
@@ -39,7 +43,8 @@ export async function runSessionEndHook() {
     ]);
     const cwd = resolveToWorktreeRoot(frame.value.cwd);
     const sessionId = frame.value.session_id;
-    const intent = buildWikiSessionEndCaptureIntent({ cwd, session_id: sessionId });
+    // An off-record session (OMC_OFF_RECORD=1) gets no wiki capture intent.
+    const intent = offRecordMarkedSync(sessionId) ? null : buildWikiSessionEndCaptureIntent({ cwd, session_id: sessionId });
     sealWikiManifest(cwd, sessionId, intent ?? undefined);
   } catch (error) {
     console.error('[session-end] Wiki capture intent not sealed:', error?.message ?? error);

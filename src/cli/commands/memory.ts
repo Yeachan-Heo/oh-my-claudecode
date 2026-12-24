@@ -3,6 +3,9 @@
  * project root and a logger, so tests can call it without a process.
  */
 
+import { claimsEnabled } from '../../hooks/wiki/claims.js';
+import { lintWiki } from '../../hooks/wiki/lint.js';
+import { writeLintReport } from '../../hooks/wiki/lint-report.js';
 import { existsSync, readdirSync, rmSync } from 'fs';
 import { basename, dirname, join } from 'path';
 import {
@@ -268,6 +271,19 @@ export async function memoryHistoryCommand(
   logger.log(`**Verdict:** ${read.verdict}${read.revision === null ? '' : ` | **Revision:** ${read.revision}`}`);
   logger.log(read.coverage.summary);
   if (read.page) logger.log(read.page.content.trimEnd());
+  return 0;
+}
+
+/**
+ * `omc memory report`: the wiki lint, with the claim checks, written to .omc/wiki/reports/lint.md; prints the path.
+ * Needs OMC_WIKI_CLAIMS=1.
+ */
+export async function memoryReportCommand(root: string, logger: LoggerLike = console): Promise<number> {
+  if (!claimsEnabled()) {
+    logger.error('omc memory report needs OMC_WIKI_CLAIMS=1');
+    return 1;
+  }
+  logger.log(writeLintReport(root, lintWiki(root)));
   return 0;
 }
 

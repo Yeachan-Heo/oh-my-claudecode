@@ -1,0 +1,299 @@
+/**
+ * Memory snapshots: the memory set of a project (project memory, notepad, wiki pages, project skills and the events database) written
+ * as a backup archive (features/backup) under `<omcRoot>/backups/memory/`. Snapshots are kept per count, listed with their
+ * verification, restored with a pre-restore snapshot first, and their age decides when a session start takes a new one.
+ */
+import { randomUUID } from 'node:crypto';
+import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { dirname, join } from 'node:path';
+import { type AtomicBatchWrite, atomicWriteBatchSync } from '../../lib/atomic-write.js';
+import { type BackupFile, encodeBackup, parseBackup } from '../backup/index.js';
+import { getMemoryPath, withProjectMemoryLock } from '../../hooks/project-memory/storage.js';
+import { getWikiDir } from '../../hooks/wiki/storage.js';
+import { getRuntimePackageVersion } from '../../lib/version.js';
+import { getOmcRoot, getProjectIdentifier, getWorktreeNotepadPath } from '../../lib/worktree-paths.js';
+import { eventsDbPath, vacuumEventsInto } from '../../../scripts/lib/observation-store.mjs';
+
+const DEFAULT_RETAIN = 7;
+const DEFAULT_INTERVAL_HOURS = 24;
+const SNAPSHOT_NAME = /^(pre-restore-)?(\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}-\d{3}Z)$/;
+const CHUNK_BYTES = 512 * 1024;
+const CHUNK_WRITES = 60;
+
+export interface MemoryBackupSettings {
+  /** Snapshots kept of each kind (regular and pre-restore). */
+  retain: number;
+  /** Hours between two snapshots taken at session start. */
+  intervalHours: number;
+}
+
+function positiveNumber(raw: string | undefined, fallback: number, name: string): number {
+  if (raw === undefined || raw.trim() === '') return fallback;
+  const value = Number(raw);
+  if (!Number.isFinite(value) || value <= 0) throw new RangeError(`${name} must be a positive number`);
+  return value;
+}
+
+/** OMC_MEMORY_BACKUP_RETAIN (default 7) and OMC_MEMORY_BACKUP_INTERVAL_HOURS (default 24). */
+export function memoryBackupSettings(env: NodeJS.ProcessEnv = process.env): MemoryBackupSettings {
+  return {
+    retain: Math.floor(positiveNumber(env.OMC_MEMORY_BACKUP_RETAIN, DEFAULT_RETAIN, 'OMC_MEMORY_BACKUP_RETAIN')),
+    intervalHours: positiveNumber(env.OMC_MEMORY_BACKUP_INTERVAL_HOURS, DEFAULT_INTERVAL_HOURS, 'OMC_MEMORY_BACKUP_INTERVAL_HOURS'),
+  };
+}
+
+/** Whether automatic snapshots at session start are on (OMC_MEMORY_BACKUP=1). */
+export function backupSwitchOn(env: NodeJS.ProcessEnv = process.env): boolean {
+  return env.OMC_MEMORY_BACKUP === '1';
+}
+
+/** The snapshot name of an instant: its ISO time with `:` and `.` replaced, so it is a file name. Sorts in time order. */
+export function snapshotName(at: Date): string {
+  return at.toISOString().replace(/[:.]/g, '-');
+}
+
+/** The time of a snapshot name (with or without the pre-restore prefix), in epoch milliseconds, or null for another name. */
+export function snapshotTime(name: string): number | null {
+  const match = SNAPSHOT_NAME.exec(name);
+  if (!match) return null;
+  const [, , stamp] = match;
+  return new Date(`${stamp.slice(0, 10)}T${stamp.slice(11, 13)}:${stamp.slice(14, 16)}:${stamp.slice(17, 19)}.${stamp.slice(20, 23)}Z`).getTime();
+}
+
+export function snapshotDir(omcRoot: string): string {
+  return join(omcRoot, 'backups', 'memory');
+}
+
+export interface SnapshotFile {
+  /** The snapshot name, as `backup list` prints it. */
+  name: string;
+  path: string;
+  time: number;
+  preRestore: boolean;
+}
+
+/** The snapshots of a project, newest first. */
+export function listSnapshotFiles(omcRoot: string): SnapshotFile[] {
+  const dir = snapshotDir(omcRoot);
+  if (!existsSync(dir)) return [];
+  const found: SnapshotFile[] = [];
+  for (const file of readdirSync(dir)) {
+    if (!file.endsWith('.ndjson')) continue;
+    const name = file.slice(0, -'.ndjson'.length);
+    const time = snapshotTime(name);
+    if (time === null) continue;
+    found.push({ name, path: join(dir, file), time, preRestore: name.startsWith('pre-restore-') });
+  }
+  return found.sort((a, b) => (a.name < b.name ? 1 : a.name > b.name ? -1 : 0));
+}
+
+/** The files of the memory set as they are now, by their archive path. Reads the events database through VACUUM INTO. */
+export function collectMemorySet(projectRoot: string): BackupFile[] {
+  const omcRoot = getOmcRoot(projectRoot);
+  const files: BackupFile[] = [];
+  const add = (path: string, file: string) => {
+    if (!existsSync(file)) return;
+    files.push({ path, mode: statSync(file).mode & 0o777, data: readFileSync(file) });
+  };
+  add('project-memory.json', getMemoryPath(projectRoot));
+  add('notepad.md', getWorktreeNotepadPath(projectRoot));
+  for (const name of markdownNames(getWikiDir(projectRoot))) add(`wiki/${name}`, join(getWikiDir(projectRoot), name));
+  for (const name of markdownNames(join(projectRoot, '.omc', 'skills'))) add(`skills/${name}`, join(projectRoot, '.omc', 'skills', name));
+
+  const db = eventsDbPath(omcRoot);
+  if (existsSync(db)) {
+    const copy = join(tmpdir(), `omc-memory-${randomUUID()}.db`);
+    try {
+      vacuumEventsInto(db, copy);
+      files.push({ path: 'observations/events.db', mode: 0o600, data: readFileSync(copy) });
+    } finally {
+      rmSync(copy, { force: true });
+    }
+  }
+  return files;
+}
+
+function markdownNames(dir: string): string[] {
+  if (!existsSync(dir)) return [];
+  return readdirSync(dir).filter((name) => name.endsWith('.md') && statSync(join(dir, name)).isFile()).sort();
+}
+
+/** Keeps the newest `retain` snapshots of each kind; removes the rest. */
+function pruneSnapshots(omcRoot: string, retain: number): void {
+  const snapshots = listSnapshotFiles(omcRoot);
+  for (const preRestore of [false, true]) {
+    snapshots.filter((snapshot) => snapshot.preRestore === preRestore).slice(retain).forEach((snapshot) => unlinkSync(snapshot.path));
+  }
+}
+
+export interface RunBackupOptions {
+  projectRoot: string;
+  env?: NodeJS.ProcessEnv;
+  now?: Date;
+  prefix?: 'pre-restore-' | '';
+}
+
+export interface RunBackupResult {
+  name: string;
+  path: string;
+  records: number;
+  files: number;
+}
+
+/** Writes a snapshot of the memory set and applies the retention. The snapshot name is the time, so it must be new. */
+export function runMemoryBackup(options: RunBackupOptions): RunBackupResult {
+  const env = options.env ?? process.env;
+  const now = options.now ?? new Date();
+  const omcRoot = getOmcRoot(options.projectRoot);
+  const dir = snapshotDir(omcRoot);
+  mkdirSync(dir, { recursive: true });
+  const name = `${options.prefix ?? ''}${snapshotName(now)}`;
+  const path = join(dir, `${name}.ndjson`);
+  const files = collectMemorySet(options.projectRoot);
+  const encoded = encodeBackup({
+    createdAt: now.toISOString(),
+    omcVersion: getRuntimePackageVersion(),
+    projectId: getProjectIdentifier(options.projectRoot, env),
+  }, files);
+  writeFileSync(path, encoded.text, { flag: 'wx', mode: 0o600 });
+  pruneSnapshots(omcRoot, memoryBackupSettings(env).retain);
+  return { name, path, records: encoded.records, files: files.length };
+}
+
+export interface SnapshotStatus {
+  name: string;
+  bad: boolean;
+  reason?: string;
+}
+
+/** Every snapshot of the project, newest first, with whether its verification passes. */
+export function listMemoryBackups(projectRoot: string): SnapshotStatus[] {
+  return listSnapshotFiles(getOmcRoot(projectRoot)).map((snapshot) => {
+    try {
+      parseBackup(readFileSync(snapshot.path, 'utf8'));
+      return { name: snapshot.name, bad: false };
+    } catch (error) {
+      return { name: snapshot.name, bad: true, reason: error instanceof Error ? error.message : String(error) };
+    }
+  });
+}
+
+export interface BackupStatusReport {
+  switchOn: boolean;
+  newest: string | null;
+  ageHours: number | null;
+  intervalHours: number;
+  /** True when there is no regular snapshot or the newest is older than two intervals. */
+  stale: boolean;
+}
+
+export function memoryBackupStatus(projectRoot: string, env: NodeJS.ProcessEnv = process.env, now: Date = new Date()): BackupStatusReport {
+  const { intervalHours } = memoryBackupSettings(env);
+  const newest = listSnapshotFiles(getOmcRoot(projectRoot)).find((snapshot) => !snapshot.preRestore) ?? null;
+  const ageHours = newest ? (now.getTime() - newest.time) / 3_600_000 : null;
+  return {
+    switchOn: backupSwitchOn(env),
+    newest: newest?.name ?? null,
+    ageHours,
+    intervalHours,
+    stale: ageHours === null || ageHours > 2 * intervalHours,
+  };
+}
+
+/** Where an archive path lands in the project, or null for a path outside the memory set. */
+function targetOf(projectRoot: string, omcRoot: string, path: string): string | null {
+  if (path === 'project-memory.json') return getMemoryPath(projectRoot);
+  if (path === 'notepad.md') return getWorktreeNotepadPath(projectRoot);
+  if (path === 'observations/events.db') return eventsDbPath(omcRoot);
+  const wiki = /^wiki\/([^/]+\.md)$/.exec(path);
+  if (wiki) return join(getWikiDir(projectRoot), wiki[1]);
+  const skill = /^skills\/([^/]+\.md)$/.exec(path);
+  if (skill) return join(projectRoot, '.omc', 'skills', skill[1]);
+  return null;
+}
+
+/** The files of the memory set on disk now, as restore targets. */
+function currentTargets(projectRoot: string, omcRoot: string): string[] {
+  const names = [
+    getMemoryPath(projectRoot),
+    getWorktreeNotepadPath(projectRoot),
+    eventsDbPath(omcRoot),
+    ...markdownNames(getWikiDir(projectRoot)).map((name) => join(getWikiDir(projectRoot), name)),
+    ...markdownNames(join(projectRoot, '.omc', 'skills')).map((name) => join(projectRoot, '.omc', 'skills', name)),
+  ];
+  return names.filter((file) => existsSync(file));
+}
+
+function batches(writes: AtomicBatchWrite[]): AtomicBatchWrite[][] {
+  const out: AtomicBatchWrite[][] = [];
+  let current: AtomicBatchWrite[] = [];
+  let bytes = 0;
+  for (const write of writes) {
+    const size = Buffer.byteLength(write.content);
+    if (current.length > 0 && (current.length >= CHUNK_WRITES || bytes + size > CHUNK_BYTES)) {
+      out.push(current);
+      current = [];
+      bytes = 0;
+    }
+    current.push(write);
+    bytes += size;
+  }
+  if (current.length > 0) out.push(current);
+  return out;
+}
+
+export interface RestoreResult {
+  restored: number;
+  removed: number;
+  preRestore: string;
+}
+
+/**
+ * Restores the memory set from a snapshot: first a pre-restore snapshot of the current state, then the files the snapshot holds are
+ * written and the memory files it does not hold are removed. The snapshot is verified before anything is written.
+ */
+export async function restoreMemoryBackup(options: { projectRoot: string; name: string; env?: NodeJS.ProcessEnv; now?: Date }): Promise<RestoreResult> {
+  const { projectRoot } = options;
+  const omcRoot = getOmcRoot(projectRoot);
+  const match = SNAPSHOT_NAME.exec(options.name);
+  if (!match) throw new Error(`not a snapshot name: ${options.name}`);
+  const path = join(snapshotDir(omcRoot), `${options.name}.ndjson`);
+  if (!existsSync(path)) throw new Error(`no snapshot ${options.name}`);
+  const parsed = parseBackup(readFileSync(path, 'utf8'));
+
+  const targets = new Map<string, string>();
+  for (const file of parsed.files) {
+    const target = targetOf(projectRoot, omcRoot, file.path);
+    if (target === null) throw new Error(`the snapshot holds a path outside the memory set: ${file.path}`);
+    targets.set(file.path, target);
+  }
+
+  return withProjectMemoryLock(projectRoot, async () => {
+    const preRestore = runMemoryBackup({ projectRoot, env: options.env, now: options.now, prefix: 'pre-restore-' });
+    const keep = new Set(targets.values());
+    let removed = 0;
+    for (const current of currentTargets(projectRoot, omcRoot)) {
+      if (keep.has(current)) continue;
+      unlinkSync(current);
+      for (const sidecar of ['-wal', '-shm']) rmSync(`${current}${sidecar}`, { force: true });
+      removed++;
+    }
+
+    const writes: AtomicBatchWrite[] = [];
+    for (const file of parsed.files) {
+      const target = targets.get(file.path) as string;
+      mkdirSync(dirname(target), { recursive: true });
+      if (file.path === 'observations/events.db') {
+        for (const sidecar of ['-wal', '-shm']) rmSync(`${target}${sidecar}`, { force: true });
+        const staging = `${target}.restore-${randomUUID()}`;
+        writeFileSync(staging, file.data, { mode: 0o600 });
+        renameSync(staging, target);
+        continue;
+      }
+      writes.push({ path: target, content: file.data.toString('utf8'), mode: file.mode });
+    }
+    for (const chunk of batches(writes)) atomicWriteBatchSync(chunk);
+    return { restored: parsed.files.length, removed, preRestore: preRestore.name };
+  });
+}

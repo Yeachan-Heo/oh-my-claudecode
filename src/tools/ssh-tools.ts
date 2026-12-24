@@ -3,11 +3,7 @@
  * registry name, ssh starts without a local shell, and host keys are checked strictly.
  */
 
-import { execFile, type ChildProcess } from 'child_process';
-import { existsSync } from 'fs';
-import { win32 as windowsPath } from 'path';
 import { z } from 'zod';
-import { childEnv } from '../utils/windows-search.js';
 import { loadSshHosts, notifySshHostsChanged, sshTargetArgs, type SshHostEntry } from '../lib/ssh-hosts.js';
 import {
   classifyHostInfo,
@@ -18,18 +14,18 @@ import {
   writeSshHostInfo,
   type SshHostInfo,
 } from '../lib/ssh-host-info.js';
+import { MAX_BUFFER_BYTES, quotePosix, runSsh, SSH_CONNECT_FAILED } from './ssh/transport.js';
 import { capToolText, frameUntrusted } from './tool-output.js';
 import type { ToolDefinition } from './types.js';
 
+export { resolveSshExecutable, terminateActiveSshProcesses } from './ssh/transport.js';
+
 const OUTPUT_CAP_BYTES = 32 * 1024;
 const STDERR_CAP_BYTES = 2048;
-const MAX_BUFFER_BYTES = 8 * 1024 * 1024;
 const PROBE_TIMEOUT_MS = 10_000;
 const HOST_LIST_LIMIT = 20;
 const DESCRIPTION_LIMIT_CHARS = 4096;
 const HOST_LIST_HEADER = 'Hosts in the registry (name (host) | system/shell):';
-/** Exit status of ssh itself for a connection or authentication failure; a remote command can also exit 255. */
-const SSH_CONNECT_FAILED = 255;
 const HOST_KEY_FAILED = 'Host key verification failed';
 /**
  * OpenSSH client diagnostics on stderr when ssh itself fails. A remote command can also exit 255, and ssh passes
@@ -38,6 +34,7 @@ const HOST_KEY_FAILED = 'Host key verification failed';
 const SSH_FAILURE_PATTERN = new RegExp(
   [
     '^ssh: ',
+    '^Unable to negotiate with ',
     '^ssh_exchange_identification:',
     '^kex_exchange_identification:',
     '^ssh_dispatch_run_fatal:',
@@ -49,12 +46,9 @@ const SSH_FAILURE_PATTERN = new RegExp(
     '^Connection closed by .* port \\d+',
     '^Connection to .* closed by remote host\\.',
     '^Connection reset by peer$',
-    '^Connection reset by .* port \\d+',
     '^Connection timed out during banner exchange',
     '^Timeout, server ',
     '^Received disconnect from ',
-    '^Disconnected from ',
-    '^Unable to negotiate with ',
     '^Too many authentication failures',
     '^no matching (?:host key type|key exchange method|cipher|MAC) found',
     '^Server refused our key',
@@ -92,11 +86,6 @@ function toolError(text: string): ToolResult {
 
 // Quoting and the remote cd prefix follow packages/coding-agent/src/tools/ssh.ts of gajae-code (MIT licence).
 
-/** Single-quoted POSIX word: an embedded single quote becomes '\''. */
-function quotePosix(value: string): string {
-  return `'${value.replace(/'/g, "'\\''")}'`;
-}
-
 /** Double-quoted cmd word: an embedded double quote is doubled. */
 function quoteCmd(value: string): string {
   return `"${value.replace(/"/g, '""')}"`;
@@ -124,101 +113,8 @@ function remoteCommand(info: SshHostInfo | undefined, command: string, cwd: stri
   return `cd -- ${quotePosix(cwd)} || exit; ${command}`;
 }
 
-interface SshRun {
-  exitCode?: number;
-  stdout: string;
-  stderr: string;
-  timedOut: boolean;
-  /** The output passed MAX_BUFFER_BYTES and ssh was stopped; stdout and stderr hold the part read so far. */
-  outputCut: boolean;
-  failure?: string;
-}
-
-/**
- * The ssh executable to run. Off Windows ssh comes from PATH. On Windows a bare name is looked up in the current
- * directory before PATH (Node 20's libuv also ignores NoDefaultCurrentDirectoryInExePath), and the current directory can
- * be an untrusted project, so ssh is resolved to an absolute path in a trusted directory.
- */
-export function resolveSshExecutable(options: {
-  platform?: NodeJS.Platform;
-  env?: NodeJS.ProcessEnv;
-  exists?: (path: string) => boolean;
-} = {}): string {
-  const platform = options.platform ?? process.platform;
-  if (platform !== 'win32') return 'ssh';
-  const env = options.env ?? process.env;
-  const exists = options.exists ?? existsSync;
-  const systemRoot = env.SystemRoot || env.SYSTEMROOT || env.WINDIR || 'C:\\Windows';
-  const systemSsh = windowsPath.join(systemRoot, 'System32', 'OpenSSH', 'ssh.exe');
-  for (const candidate of [systemSsh, windowsPath.join(systemRoot, 'Sysnative', 'OpenSSH', 'ssh.exe')]) {
-    if (exists(candidate)) return candidate;
-  }
-  const pathValue = env.PATH ?? env.Path ?? '';
-  for (const rawEntry of pathValue.split(';')) {
-    const entry = rawEntry.trim().replace(/^"(.*)"$/, '$1');
-    if (entry === '' || !windowsPath.isAbsolute(entry)) continue;
-    const candidate = windowsPath.join(entry, 'ssh.exe');
-    if (exists(candidate)) return candidate;
-  }
-  return systemSsh;
-}
-
 function isSshConnectionFailure(stderr: string): boolean {
   return SSH_FAILURE_PATTERN.test(stderr);
-}
-
-const activeSshChildren = new Set<ChildProcess>();
-
-/** Stops every running ssh child. The standalone server calls this during shutdown. */
-export function terminateActiveSshProcesses(): void {
-  for (const child of activeSshChildren) {
-    if (child.exitCode === null && !child.killed) child.kill();
-  }
-}
-
-function runSsh(args: string[], timeoutMs: number): Promise<SshRun> {
-  return new Promise((resolve) => {
-    let timedOut = false;
-    const child = execFile(
-      resolveSshExecutable(),
-      args,
-      { maxBuffer: MAX_BUFFER_BYTES, encoding: 'utf8', windowsHide: true, env: childEnv(process.env) },
-      (error, stdout, stderr) => {
-        if (timedOut) {
-          resolve({ stdout, stderr, timedOut: true, outputCut: false });
-          return;
-        }
-        if (error === null) {
-          resolve({ exitCode: 0, stdout, stderr, timedOut: false, outputCut: false });
-          return;
-        }
-        const code = (error as NodeJS.ErrnoException).code;
-        if (code === 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER') {
-          resolve({ stdout, stderr, timedOut: false, outputCut: true });
-        } else if (typeof code === 'number') {
-          resolve({ exitCode: code, stdout, stderr, timedOut: false, outputCut: false });
-        } else if (typeof code !== 'string' && error.killed) {
-          resolve({ stdout, stderr, timedOut: true, outputCut: false });
-        } else {
-          resolve({ stdout, stderr, timedOut: false, outputCut: false, failure: error.message });
-        }
-      },
-    );
-    activeSshChildren.add(child);
-    const timer = setTimeout(() => {
-      if (child.exitCode !== null || child.signalCode !== null) return;
-      timedOut = true;
-      child.kill();
-    }, timeoutMs);
-    const cleanup = () => {
-      clearTimeout(timer);
-      activeSshChildren.delete(child);
-    };
-    child.once('close', cleanup);
-    child.once('error', cleanup);
-    // The remote command gets end of file on stdin. An open pipe would make a command that reads stdin wait until the timeout.
-    child.stdin?.end();
-  });
 }
 
 function connectFailureMessage(name: string, stderr: string): string {

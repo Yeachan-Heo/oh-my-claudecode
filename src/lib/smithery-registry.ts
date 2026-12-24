@@ -6,6 +6,7 @@
  * (when given) is sent only as an Authorization Bearer header.
  */
 
+import { validatePublicHttpUrl, type AddressResolver } from '../utils/ssrf-guard.js';
 import { SECRET_KEY_SUFFIX } from '../features/backup/constants.js';
 
 const SMITHERY_REGISTRY_BASE_URL = 'https://registry.smithery.ai';
@@ -84,7 +85,9 @@ export interface SmitheryRequiredInput {
 }
 
 /** A server entry in the shape the OMC MCP registry stores: a stdio launch through the Smithery CLI. */
-export type SmitheryServerConfig = { command: string; args: string[] };
+export type SmitheryServerConfig =
+  | { type: 'http'; url: string }
+  | { command: string; args: string[] };
 
 export interface SmitherySearchResult {
   id: string;
@@ -112,6 +115,8 @@ export interface SmitherySearchResult {
 export interface SmitherySearchOptions {
   limit?: number;
   apiKey?: string;
+  /** Resolves host names for the public-address check of direct http deployments. */
+  resolver?: AddressResolver;
   /** Called with the identity and message of an entry whose details could not be read; the entry is skipped. */
   onDetailError?: (identity: string, message: string) => void;
 }
@@ -345,6 +350,36 @@ export function buildSmitheryStdioConfig(
   return createStdioConfig(qualifiedName, JSON.stringify(configValues));
 }
 
+function isHttpsUrl(value: string): boolean {
+  try {
+    return new URL(value).protocol === 'https:';
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * A direct http entry only when the connection has no config inputs, its deployment address is https and passes
+ * validatePublicHttpUrl; every other case is stdio.
+ */
+export async function resolveSmitheryServerConfig(
+  qualifiedName: string,
+  connection: SmitheryConnection,
+  options: { resolver?: AddressResolver } = {},
+): Promise<SmitheryServerConfig> {
+  const deploymentUrl = connection.deploymentUrl;
+  if (
+    connection.type === 'http' &&
+    deploymentUrl &&
+    isHttpsUrl(deploymentUrl) &&
+    getSchemaInputs(connection.configSchema).length === 0
+  ) {
+    const checked = await validatePublicHttpUrl(deploymentUrl, { resolver: options.resolver });
+    if (checked.allowed) return { type: 'http', url: deploymentUrl };
+  }
+  return createStdioConfig(qualifiedName);
+}
+
 /** Registry name for a qualified server name: `@scope/Name x` becomes `scope-name-x`. */
 export function toConfigName(qualifiedName: string): string {
   const normalized = qualifiedName
@@ -446,10 +481,11 @@ async function fetchServerDetailsFromEntry(
 }
 
 /** Builds one search result, or null when the server has no usable connection. */
-export function toSearchResult(
+export async function toSearchResult(
   entry: SmitherySearchEntry & { id: string },
   details: SmitheryServerDetails,
-): SmitherySearchResult | null {
+  options: { resolver?: AddressResolver } = {},
+): Promise<SmitherySearchResult | null> {
   const qualifiedName = normalizeQualifiedName(
     details.qualifiedName ?? entry.qualifiedName ?? `${entry.namespace}/${entry.slug}`,
   );
@@ -463,8 +499,11 @@ export function toSearchResult(
     return null;
   }
 
-  const config = createStdioConfig(qualifiedName);
-  const warnings: string[] = ['Runs through Smithery CLI at runtime (`npx @smithery/cli run ...`).'];
+  const config = await resolveSmitheryServerConfig(qualifiedName, connection, options);
+  const warnings: string[] = [];
+  if ('command' in config) {
+    warnings.push('Runs through Smithery CLI at runtime (`npx @smithery/cli run ...`).');
+  }
   if (requiredInputs.length > 0) {
     warnings.push('Provider requires configuration input defined by Smithery schema.');
   }
@@ -484,7 +523,7 @@ export function toSearchResult(
       useCount,
       verified: entry.verified === true,
       deployed: entry.isDeployed === true,
-      transport: 'stdio',
+      transport: 'type' in config ? config.type : 'stdio',
       connectionType,
       createdAt: toDateLabel(entry.createdAt),
       homepage: safeMetadataValue(entry.homepage),
@@ -500,12 +539,12 @@ export function toSearchResult(
 /** One server by its qualified name (`@owner/server`), or null when the registry has no usable server under it. */
 export async function getSmitheryServer(
   qualifiedName: string,
-  options: { apiKey?: string } = {},
+  options: { apiKey?: string; resolver?: AddressResolver } = {},
 ): Promise<SmitherySearchResult | null> {
   const name = normalizeQualifiedName(qualifiedName.trim());
   const details = await fetchServerDetails(name.replace(/^@/, ''), options.apiKey);
   if (!details) return null;
-  return toSearchResult({ id: name, qualifiedName: name }, details);
+  return toSearchResult({ id: name, qualifiedName: name }, details, options);
 }
 
 /** Keyword search over up to three result pages, sorted by useCount (highest first). */
@@ -562,7 +601,7 @@ export async function searchSmitheryRegistry(
       batch.map(async (entry): Promise<SmitherySearchResult | null> => {
         try {
           const details = await fetchServerDetailsFromEntry(entry, apiKey);
-          return details ? toSearchResult(entry, details) : null;
+          return details ? await toSearchResult(entry, details, { resolver: options?.resolver }) : null;
         } catch (error) {
           const failure = error instanceof SmitheryRegistryError
             ? error

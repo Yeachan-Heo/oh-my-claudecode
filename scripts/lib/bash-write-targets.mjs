@@ -1,0 +1,919 @@
+// Write targets of a Bash command: the paths that the command writes, deletes, moves, re-owns, extracts into or recreates. The
+// scanner reads the tokens of tokenizeBash and walks every simple command of a list (; && || | |& & newline), ( ) { } $( ) ` ` <( ),
+// bash -c and sh -c (any shell, -lc too), eval with literal arguments, a script given to a shell as here-document or here-string,
+// ssh with a remote command, and the wrappers of shell-wrappers.mjs. Covered: redirects, tee, dd of=, cp, install, ln, rsync, mv,
+// rm and the other operand commands, sed -i, perl -i, find -delete and find -exec, tar and unzip extraction, mkfs and partition
+// tools, awk -i inplace, ed, ex and red.
+//
+// What counts as a target is the judge's decision, not the scanner's. The /dev guard (dev-guard.mjs) passes a judge that keeps only
+// the paths under /dev, followed through symbolic links; anyPathJudge keeps every path the command names, read from the working
+// directory (the TDD guard uses it). The walk is the same for both: a finding is the next path the judge keeps, in command order.
+//
+// Known limits of anyPathJudge (the TDD guard, which keeps every path and then reads its extension): a copy, move, install, link or rsync into a
+// directory reports the directory, find -exec and find -delete report the start directory, a tar or unzip member reports the directory it
+// extracts into, and xargs reads only the first argument of the feeder before it. The guard refuses none of these writes to a source file.
+// A relative path needs a working directory of the hook: the scanner reads one only when it is an absolute POSIX path (a Windows cwd gives none).
+//
+// Not resolved (known limits, for both judges): variables and command substitutions inside the path, CDPATH, a cd later in the body
+// of a condition or loop than its first command or on the line after elif, a cd run by env, nice, timeout or command time,
+// scripts read from a file, interpreters (python -c ...), unknown wrappers, a script piped into a shell, wildcards, braces, ANSI-C
+// escapes and tildes in the path, a here-document for sudo -i, sudo -s and su, coproc NAME { ...; }, flock FILE COMMAND, runuser -u USER --
+// COMMAND, a filter between a feeder and xargs, xargs -rI {}, abbreviated long options of the wrappers with a value in the next word,
+// tar --transform, --xform, bsdtar -s, --one-top-level, tar --exclude with a wildcard or naming a directory and any bsdtar --exclude,
+// the commands of tar --rsh-command and --rmt-command (remote archives), wildcard or listed (-T) archive members, commands that are not
+// listed (mkswap, blkdiscard, losetup, cryptsetup, mdadm, ...).
+
+import { posix } from 'node:path';
+import { tokenizeBash } from './shell-parse.mjs';
+import { envSplitText } from './shell-options.mjs';
+import { DEV_WRAPPERS, wrapperTakesValue } from './shell-wrappers.mjs';
+
+const MAX_WRITE_DEPTH = 6; // nested bash -c, eval, ssh, here-documents and find -exec
+const WRITE_SHELLS = new Set(['bash', 'sh', 'dash', 'zsh', 'ksh', 'ash']);
+const WRITE_FEEDERS = new Set(['echo', 'printf', 'ls', 'find', 'readlink', 'realpath']); // commands whose arguments become the input of the next command in a pipe (xargs)
+const FIND_REFERENCE = /^-(?:newer|anewer|cnewer|samefile|newer[acmBt][acmBt])$/; // find tests whose argument is a file to compare with, not a file found
+
+// The directory in force for the relative paths of the command being scanned (set per walk by bashWriteTargets and changedPath, followed through cd, pushd and
+// popd): undefined when the hook gave none (relative paths are then not read), a path, or null after a cd that the scanner cannot follow.
+let scanCwd;
+const NO_DIR = Symbol('no directory yet');
+
+// The judge of the walk in progress (the judge of the call) and the state of the walk: scanCwd, the directory in force for the relative
+// paths (undefined when the hook gave none, null after a cd that the scanner cannot follow), emitted, the findings the walk has produced,
+// and skipped, the findings of earlier walks that it passes over (bashWriteTargets runs one walk per finding).
+let activeJudge = null;
+let emitted = 0;
+let skipped = 0;
+
+// A finding as the walk returns it: null when the walk passes over it (it is one of the earlier findings), else the finding itself.
+function take(finding) {
+  if (finding === null || finding === undefined) return null;
+  return emitted++ < skipped ? null : finding;
+}
+
+// The path that the judge keeps for a write named by value, or null. The kinds: 'changed' (the path), 'metadata' (the path of a mode, owner, ACL or
+// time change, see WRITE_METADATA), 'changedIn' (the path or the directory
+// that a copy enters), 'lexical' (the text of an absolute path, no link resolved), 'written' (a redirect, tee or dd). The judge's `unknown`
+// answers a relative path after a cd that cannot be followed; it is a finding only under strict.
+function judged(kind, value, follow, resolve, strict) {
+  const p = activeJudge.locate(value, follow, resolve, scanCwd);
+  if (p === null) return resolve ? activeJudge.unknown(value, strict, scanCwd) : null;
+  return activeJudge.keep(kind, p) ? p : null;
+}
+const changed = (value, follow = true, strict = false) => judged('changed', value, follow, true, strict);
+const changedIn = (value, follow = true, strict = false) => judged('changedIn', value, follow, true, strict);
+const lexicalIn = (value) => judged('lexical', value, true, false, false);
+const written = (value) => judged('written', value, true, true, false);
+const protectedDir = (cwd) => activeJudge.protectedDir(cwd);
+
+// The directory that env -C TARGET starts its command in: TARGET (relative to base, or to the directory in force), null when it cannot be told.
+function wrapperDir(target, base) {
+  if (target === undefined || target.includes('\u0000') || target.startsWith('~')) return null;
+  if (target.startsWith('/')) return posix.normalize(target).replace(/\/+$/, '') || '/';
+  const from = base === undefined ? scanCwd : base;
+  return typeof from === 'string' ? posix.normalize(`${from}/${target}`).replace(/\/+$/, '') || '/' : from;
+}
+
+// cd, pushd and popd: the directory in force for the relative paths that follow, until the end of the command (a group or a subshell is read as if it did not end).
+function changeDir(name, args) {
+  if (name === 'popd') { scanCwd = null; return; }
+  let i = 0;
+  while (i < args.length && args[i].startsWith('-') && args[i] !== '-') if (args[i++] === '--') break;
+  const target = args[i];
+  if (target === undefined || target === '-' || target.includes('\u0000') || /^[~+-]/.test(target)) scanCwd = null; // HOME, OLDPWD, a variable, a substitution, the stack of pushd
+  else if (target === '') return;
+  else if (target.startsWith('/')) scanCwd = posix.normalize(target).replace(/\/+$/, '') || '/';
+  else if (typeof scanCwd === 'string') scanCwd = posix.normalize(`${scanCwd}/${target}`).replace(/\/+$/, '') || '/';
+}
+
+// Text of a word after quote removal; every expansion becomes a NUL, so "$HOME/dev/x" is not read as /dev/x and "/dev/$x" stays under /dev.
+function partText(part) {
+  if (part.kind === 'lit') return part.text.replace(/\\(.)/gs, '$1');
+  if (part.kind === 'single' || part.kind === 'ansi') return part.text;
+  if (part.kind === 'double') return part.parts.map((q) => (q.kind === 'lit' ? q.text.replace(/\\(?:\n|([$`"\\]))/g, '$1') : '\u0000')).join('');
+  return '\u0000';
+}
+export const wordText = (word) => word.parts.map((p) => partText(p)).join('');
+// Splits arguments into options and operands. valueOpts take a value (separate, attached to a short option, or after = in a long one).
+function splitArgs(args, valueOpts = []) {
+  const opts = [];
+  const operands = [];
+  const values = {};
+  let literal = false;
+  for (let i = 0; i < args.length; i++) {
+    const a = args[i];
+    if (literal || a === '-' || !a.startsWith('-')) { operands.push(a); continue; }
+    if (a === '--') { literal = true; continue; }
+    if (a.startsWith('--')) {
+      const eq = a.indexOf('=');
+      const name = eq > 0 ? a.slice(0, eq) : a;
+      opts.push(name);
+      if (eq > 0) values[name] = a.slice(eq + 1);
+      else if (valueOpts.includes(name) && i + 1 < args.length) values[name] = args[++i];
+      continue;
+    }
+    const short = valueOpts.find((o) => o.length === 2 && a.startsWith(o));
+    if (short && a.length > 2) { opts.push(short); values[short] = a.slice(2); continue; }
+    opts.push(a);
+    if (valueOpts.includes(a) && i + 1 < args.length) values[a] = args[++i];
+  }
+  return { opts, operands, values };
+}
+
+// Every operand of these commands is a path they change (chmod, chown and chgrp also have a mode or owner operand, which is never /dev).
+const WRITE_ACTS_ON_LINK = new Set(['rm', 'unlink', 'rmdir']); // they remove a symbolic link and leave what it points to
+const WRITE_EVERY_OPERAND = {
+  rm: [], unlink: [], rmdir: [], chattr: [], chmod: ['--reference'], chown: ['--reference', '--from'], chgrp: ['--reference'],
+  setfacl: ['-m', '-x', '-M', '-X'], setfattr: ['-n', '-v', '-x'], shred: ['-n', '-s', '--iterations', '--size'],
+  truncate: ['-s', '-r', '--size', '--reference'], touch: ['-d', '-t', '-r', '--date', '--time', '--reference'], mknod: ['-m', '--mode'], mkfifo: ['-m', '--mode'],
+};
+
+// touch, chown and chgrp change a symbolic link itself, not what it points to, with -h or --no-dereference; --dereference (chown and chgrp) turns that off
+// again, and the last of them counts (measured with coreutils 9.4: --no-d and --d are the shortest prefixes, -h may sit in a cluster before a letter with a value).
+const WRITE_NO_DEREF = new Set(['touch', 'chown', 'chgrp', 'chmod']); // chmod -h leaves both the link and its target alone
+// The commands that change a file's mode, owner, ACL, attributes or times and never its content: their operands are the kind 'metadata', which a
+// judge may leave out (anyPathJudge does: the TDD guard refuses content writes only).
+const WRITE_METADATA = new Set(['chattr', 'chmod', 'chown', 'chgrp', 'setfacl', 'setfattr', 'touch']);
+function changesLinkItself(opts, name) {
+  let itself = false;
+  for (const o of opts) {
+    if (o.startsWith('--')) {
+      if (longIs(o, '--no-dereference', 6)) itself = true;
+      else if (name !== 'touch' && longIs(o, '--dereference', 3)) itself = false;
+      continue;
+    }
+    for (const c of o.slice(1)) {
+      if (name === 'touch' && 'dtr'.includes(c)) break; // the rest of the word is the value of that option
+      if (c === 'h') itself = true;
+    }
+  }
+  return itself;
+}
+
+const WRITE_GROUP_OPEN = new Set(['{', 'if', 'while', 'until', 'for', 'case']);
+const WRITE_GROUP_CLOSE = new Set(['}', 'fi', 'done', 'esac']);
+const WRITE_OPENERS = new Set(['{', 'if', 'while', 'until']); // the words that may follow a pipe and open a command list
+const WRITE_LEADING = new Set(['then', 'do', 'else', 'elif', '{', '!', 'if', 'while', 'until']);
+const baseName = (value) => String(value).replace(/\/+$/, '').split('/').pop();
+const isAssignment = (value) => /^[A-Za-z_][A-Za-z0-9_]*=/.test(value);
+
+// [name, ...args] without leading keywords, assignments and wrappers: { name, args, xargs, replace }, or null when nothing is left.
+// xargs: the command is fed by a pipe; replace: the replace string of xargs -I, -i or --replace. env -S TEXT is a command line of its own: it
+// comes back as eval with TEXT followed by the remaining arguments, but when TEXT starts with an option or with time (a program to env) its words go through env's options again.
+export function unwrapCommand(values, keywords = new Set()) { // keywords: indexes of the words that are a plain unquoted time at the start of a pipeline
+  let at = 0;
+  let keyword = true; // still at the start of the command, where time is the keyword of the shell (only -p and -- follow it)
+  let xargs = false;
+  let replace;
+  let dir; // the directory env -C or --chdir puts the wrapped command in (a path, null when unknown); undefined: the directory in force
+  for (;;) {
+    while (at < values.length && (isAssignment(values[at]) || WRITE_LEADING.has(values[at]) || values[at] === 'function')) { if (isAssignment(values[at])) keyword = false; at += values[at] === 'function' ? 2 : 1; } // function NAME { ...
+    if (at >= values.length) return null;
+    const name = baseName(values[at]);
+    const spec = Object.hasOwn(DEV_WRAPPERS, name) ? DEV_WRAPPERS[name] : null;
+    if (!spec) return { name, args: values.slice(at + 1), xargs, replace, dir };
+    const timeKeyword = keyword && name === 'time' && keywords.has(at);
+    if (!timeKeyword) keyword = false;
+    let i = at + 1;
+    let split;
+    let chdir; // the last -C or --chdir of this env: it counts alone and relative to the directory env started in
+    for (; i < values.length; i++) {
+      const a = values[i];
+      if (a === '--') { i++; break; }
+      if (timeKeyword && a !== '-p') break;
+      if (spec.assign && isAssignment(a)) continue;
+      if (!a.startsWith('-') || (a === '-' && name !== 'env')) break; // for env a lone dash is -i
+      const envS = name === 'env' && !a.startsWith('--') ? /^-[^uCaS-]*S/.exec(a) : null; // -S inside a cluster, before any letter that takes a value
+      if (envS || (name === 'env' && longIs(a.split('=')[0], '--split-string', 3))) { // the text to split follows, attached or as the next argument
+        const eq = a.indexOf('=');
+        split = envS ? (a.length > envS[0].length ? a.slice(envS[0].length) : values[++i]) : (eq > 0 ? a.slice(eq + 1) : values[++i]);
+        continue;
+      }
+      if (name === 'env') { // -C DIR, -CDIR, --chdir=DIR and every prefix of --chdir (the value of a prefix in the next word is skipped here)
+        const longC = a.startsWith('--') && longIs(a.split('=')[0], '--chdir', 3);
+        const shortC = !a.startsWith('--') ? /^-[^uCaS]*C/.exec(a) : null;
+        if (longC) chdir = a.includes('=') ? a.slice(a.indexOf('=') + 1) : values[i + 1];
+        else if (shortC) chdir = a.length > shortC[0].length ? a.slice(shortC[0].length) : values[i + 1];
+      }
+      if (name === 'xargs') {
+        if (a === '-I') replace = values[i + 1];
+        const m = /^(?:-I(.+)|-i(.*)|--replace(?:=(.*))?)$/.exec(a);
+        if (m) replace = m[1] ?? (m[2] || m[3] || '{}');
+      }
+      if (wrapperTakesValue(spec.val, a)) i++;
+      else if (!a.startsWith('--')) { // a cluster of short options: the first letter with a value takes the rest of the word, or the next word when it ends the cluster
+        let k = 1;
+        while (k < a.length && !spec.val.includes(`-${a[k]}`) && !spec.opt?.includes(a[k])) k++;
+        if (k === a.length - 1 && !spec.opt?.includes(a[k])) i++;
+      }
+    }
+    if (chdir !== undefined) dir = wrapperDir(chdir, dir);
+    if (split !== undefined) {
+      const text = envSplitText(split);
+      const parsed = tokenizeBash(text);
+      // a text the tokenizer cannot read to its end is not split here: it has no words, so it goes on as eval, whose text the scanner reads
+      const words = unreadLabel(parsed) ? [] : parsed.tokens.filter((t) => t.type === 'word').map(wordText);
+      if (words[0]?.startsWith('-') || words[0] === 'time') { values = ['env', ...words, ...values.slice(i)]; at = 0; continue; } // env reads the words again as its own options, then assignments, then the command; time is a program to it, not the keyword of the shell
+      return { name: 'eval', args: [text, ...values.slice(i)], xargs, replace, dir };
+    }
+    if (name === 'command' && values.slice(at + 1, i).some((o) => /^-[a-z]*[vV]/.test(o))) return null; // command -v only looks the name up
+    if (name === 'xargs') xargs = true;
+    at = i + (spec.skip ?? 0);
+  }
+}
+
+export function sedInPlaceFiles(args) {
+  let inPlace = false;
+  let scripted = false;
+  let literal = false;
+  const operands = [];
+  for (let i = 0; i < args.length; i++) {
+    const a = args[i];
+    if (literal || a === '-' || !a.startsWith('-')) { operands.push(a); continue; }
+    if (a === '--') { literal = true; continue; }
+    if (a.startsWith('--')) {
+      const name = a.split('=')[0];
+      if (longIs(name, '--in-place', 3)) inPlace = true; // sed takes any unambiguous prefix: --i, --e, --li and --fi are the shortest (measured with sed 4.9)
+      else if (longIs(name, '--expression', 3) || longIs(name, '--file', 4)) { scripted = true; if (!a.includes('=')) i++; }
+      else if (longIs(name, '--line-length', 3) && !a.includes('=')) i++;
+      continue;
+    }
+    for (let k = 1; k < a.length; k++) { // a cluster of short options: -n, -ni, -i.bak, -ie ...
+      const c = a[k];
+      if (c === 'i') { inPlace = true; break; } // the rest of the cluster is the backup suffix
+      if (c === 'e' || c === 'f') { scripted = true; if (k === a.length - 1) i++; break; }
+      if (c === 'l') { if (k === a.length - 1) i++; break; }
+    }
+  }
+  return inPlace ? (scripted ? operands : operands.slice(1)) : [];
+}
+
+export function perlInPlaceFiles(args) {
+  let inPlace = false;
+  let scripted = false;
+  let literal = false;
+  const operands = [];
+  for (let i = 0; i < args.length; i++) {
+    const a = args[i];
+    if (literal || a === '-' || !a.startsWith('-')) { operands.push(a); continue; }
+    if (a === '--') { literal = true; continue; }
+    if (a.startsWith('--')) continue;
+    for (let k = 1; k < a.length; k++) { // -pi, -i.bak, -0777pi, -pe ... (-pie: the suffix is "e", the script is the first operand)
+      const c = a[k];
+      if (c === 'i') { inPlace = true; break; }
+      if (c === 'e' || c === 'E') { scripted = true; if (k === a.length - 1) i++; break; }
+      if (c === 'I' || c === 'M' || c === 'm') { if (k === a.length - 1 && c === 'I') i++; break; }
+    }
+  }
+  return inPlace ? (scripted ? operands : operands.slice(1)) : [];
+}
+
+// Getopt-style arguments: short options (also clustered), long options, operands, and [option, value] pairs of the options that take a value
+// (each pair is [option, value, index of the word that holds the option]; shortValue: letters; longValue: names or a predicate; shortAttached: letters with an optional argument, which is only ever attached, so
+// the rest of the cluster after them is their value and not further options). Under- or over-consuming a value only matters when it hides or
+// shows a /dev path.
+export function parseGetopt(args, shortValue = '', longValue = [], shortAttached = '') {
+  const shorts = [];
+  const longs = [];
+  const operands = [];
+  const operandAt = []; // the index of each operand among the arguments
+  const values = [];
+  const takesLong = typeof longValue === 'function' ? longValue : (name) => longValue.includes(name);
+  let literal = false;
+  for (let i = 0; i < args.length; i++) {
+    const a = args[i];
+    if (literal || a === '-' || !a.startsWith('-')) { operands.push(a); operandAt.push(i); continue; }
+    if (a === '--') { literal = true; continue; }
+    if (a.startsWith('--')) {
+      const eq = a.indexOf('=');
+      const name = eq > 0 ? a.slice(0, eq) : a;
+      longs.push(name);
+      if (eq > 0) values.push([name, a.slice(eq + 1), i]);
+      else if (takesLong(name) && i + 1 < args.length) values.push([name, args[i + 1], i++]);
+      continue;
+    }
+    for (let k = 1; k < a.length; k++) {
+      shorts.push(a[k]);
+      if (shortAttached.includes(a[k])) { if (k + 1 < a.length) values.push([a[k], a.slice(k + 1), i]); break; }
+      if (!shortValue.includes(a[k])) continue;
+      if (k + 1 < a.length) values.push([a[k], a.slice(k + 1), i]);
+      else if (i + 1 < args.length) values.push([a[k], args[i + 1], i++]);
+      break;
+    }
+  }
+  return { shorts, longs, operands, operandAt, values };
+}
+// A long option written in full or abbreviated (GNU getopt takes any unambiguous prefix; min is the shortest unambiguous one).
+const longIs = (name, full, min) => name.length >= min && full.startsWith(name);
+// -t DIR and --target-directory=DIR (also abbreviated: --target DIR) of mv, cp, install and ln; -t may end a cluster of short options (-sft DIR).
+const isTargetDirOption = (key) => key === 't' || longIs(key, '--target-directory', 3);
+// -T and --no-target-directory of mv, cp, install and ln: the target is a plain name even when it is a link to a directory (any prefix from --no on; one that two options share makes the tool stop with an error).
+const noTargetDir = (shorts, longs) => shorts.includes('T') || longs.some((o) => longIs(o, '--no-target-directory', 4));
+
+// Partitioners: the options with which the command only lists, dumps or verifies; without one it edits (fdisk and gdisk are interactive).
+const WRITE_DISK_LISTING = {
+  fdisk: { shorts: 'lxVh', longs: ['--list', '--list-details', '--version', '--help'], value: 'bCHStwWo', attached: 'Lcu' },
+  sfdisk: { shorts: 'ldsFgTVvh', longs: ['--list', '--dump', '--show-size', '--list-free', '--show-geometry', '--verify', '--version', '--help', '--list-types'], value: 'NOIwWXuo', attached: 'L' },
+  gdisk: { shorts: 'l?', longs: [], value: '', attached: '' },
+};
+
+// parted runs the commands given as operands after the device; only these read: print [free|devices|list|all|N], unit U, align-check T N, help, select D, version, quit.
+function partedReadsOnly(commands) {
+  if (!commands.length) return false; // no command: interactive
+  for (let i = 0; i < commands.length; i++) {
+    const c = commands[i];
+    if (c === 'print' || c === 'p') { while (/^(?:free|devices|list|all|\d+)$/.test(commands[i + 1] ?? '')) i++; }
+    else if (c === 'unit' || c === 'select') i += 1;
+    else if (c === 'align-check') i += 2;
+    else if (c === 'help') { if (/^[a-z_-]+$/.test(commands[i + 1] ?? '')) i++; }
+    else if (c !== 'version' && c !== 'quit' && c !== 'q') return false;
+  }
+  return true;
+}
+
+// The first path a judge keeps (the /dev judge: under /dev) that one of the named archive members reaches from one of the absolute extraction directories.
+// Only two kinds of directory can lead a member into /dev: those that ".." climbs out of to the root, and those under /dev/shm (one step
+// up from /dev/shm itself is /dev); so the check keeps the smallest depth and the depths below /dev/shm instead of trying every pair.
+function archiveMemberInDev(dirs, members) {
+  let shallowest = Infinity;
+  const shmDepths = new Set();
+  for (const d of dirs) {
+    const depth = d.split('/').filter(Boolean).length;
+    shallowest = Math.min(shallowest, depth);
+    if (d === '/dev/shm' || d.startsWith('/dev/shm/')) shmDepths.add(depth);
+  }
+  for (const member of members) {
+    const name = posix.normalize(member);
+    const ups = /^(?:\.\.\/)*/.exec(name + '/')[0].length / 3;
+    const rest = name.slice(ups * 3);
+    const found = (ups >= shallowest ? changedIn(posix.join('/', rest)) : null) ?? (shmDepths.has(ups + 1) ? changedIn(posix.join('/dev', rest)) : null);
+    if (found) return found;
+  }
+  return null;
+}
+
+// The long options of tar and of bsdtar with a mandatory value, which may be the next word and is not a member (an archive, a list, a pattern, a date, a
+// text...), by their full names (tarLongTakesValue reads the prefixes), and one set per tool, because a name that a tool does not know ends the command
+// with an error and would swallow a real member if it were listed for the other. Options with an optional value (--backup, --checkpoint, --occurrence,
+// --one-top-level, --totals) take it only after an equals sign.
+const TAR_LONG_VALUE = {
+  gnu: new Set([
+  '--add-file', '--after-date', '--blocking-factor', '--checkpoint-action', '--directory', '--exclude', '--exclude-from', '--exclude-ignore',
+  '--exclude-ignore-recursive', '--exclude-tag', '--exclude-tag-all', '--exclude-tag-under', '--file', '--files-from', '--format', '--group',
+  '--group-map', '--hole-detection', '--index-file', '--info-script', '--label', '--level', '--listed-incremental', '--mode', '--mtime',
+  '--newer', '--newer-mtime', '--new-volume-script', '--no-quote-chars', '--owner', '--owner-map', '--pax-option', '--quote-chars',
+  '--quoting-style', '--record-size', '--rmt-command', '--rsh-command', '--sort', '--sparse-version', '--starting-file', '--strip-components',
+  '--suffix', '--tape-length', '--to-command', '--transform', '--use-compress-program', '--volno-file', '--warning', '--xattrs-exclude',
+  '--xattrs-include', '--xform',
+  ]),
+  bsd: new Set([
+  '--blocking-factor', '--cd', '--directory', '--exclude', '--exclude-from', '--file', '--files-from', '--format', '--gid', '--gname',
+  '--group', '--include', '--newer', '--newer-ctime', '--newer-ctime-than', '--newer-mtime', '--newer-mtime-than', '--newer-than', '--older',
+  '--older-ctime', '--older-ctime-than', '--older-mtime', '--older-mtime-than', '--options', '--owner', '--passphrase', '--strip-components',
+  '--uid', '--uname', '--use-compress-program',
+  ]),
+};
+
+// Whether the long option `opt`, written in full or as a prefix, takes the next word as its value. Both tools take any prefix of an option name that is not
+// ambiguous, and stop with an error on one that two options share, so such a prefix is read as a value option when it starts the name of one; only the exact
+// name of an option without a mandatory value that starts a longer name (--sparse and --sparse-version) stays one without (measured with GNU tar 1.35).
+const TAR_FLAG_PREFIX = new Set(['--checkpoint', '--list', '--sparse', '--xattrs']);
+const tarLongTakesValue = (opt, tool) => TAR_LONG_VALUE[tool].has(opt) || (opt.length > 2 && !TAR_FLAG_PREFIX.has(opt) && [...TAR_LONG_VALUE[tool]].some((n) => n.startsWith(opt)));
+
+// tar and bsdtar: the options of a command, with an old style first word read as options too. writes: the command extracts to files (not to the standard output).
+function tarMode(args, name) {
+  const valueLetters = 'bCfFgHIKLNTVX';
+  let extract = false;
+  let toStdout = false;
+  let absolute = false; // -P and --absolute-names: a leading slash stays
+  const dirs = [];
+  const old = []; // [letter, value] of the letters of the old style first word that take a value
+  let rest = args;
+  if (args[0] && !args[0].startsWith('-')) { // old style: tar xCf dir archive
+    let next = 1;
+    for (const c of args[0]) {
+      if (c === 'x') extract = true;
+      if (c === 'O') toStdout = true;
+      if (c === 'P') absolute = true;
+      if (c === 'C' && args[next] !== undefined) dirs.push(args[next]);
+      if (valueLetters.includes(c)) { if (args[next] !== undefined) old.push([c, args[next]]); next++; }
+    }
+    rest = args.slice(next);
+  }
+  const takesValue = (opt) => tarLongTakesValue(opt, name === 'bsdtar' ? 'bsd' : 'gnu'); // bsdtar: --cd is --directory
+  let parsed = parseGetopt(rest, valueLetters, takesValue);
+  if (name === 'bsdtar' && parsed.operands.length) { // bsdtar reads every word after its first member as a member, an option too (measured with bsdtar 3.7.4)
+    const first = parsed.operandAt[0];
+    parsed = parseGetopt(rest.slice(0, first), valueLetters, takesValue);
+    for (let k = first; k < rest.length; k++) { parsed.operands.push(rest[k]); parsed.operandAt.push(k); }
+  }
+  if (parsed.shorts.includes('x') || parsed.longs.some((l) => longIs(l, '--extract', 5) || longIs(l, '--get', 4))) extract = true;
+  if (parsed.shorts.includes('P') || parsed.longs.some((l) => longIs(l, '--absolute-names', 4) || longIs(l, '--absolute-paths', 4))) absolute = true; // the second name is the one of bsdtar
+  if (parsed.shorts.includes('O') || parsed.longs.some((l) => longIs(l, '--to-stdout', 6))) toStdout = true; // -O and --to-stdout write the members to the standard output, not to files
+  return { parsed, dirs, old, absolute, writes: extract && !toStdout };
+}
+
+// The command texts that tar and bsdtar run: GNU tar takes -I (the compress program) and -F (the volume script) as short options too, while the -I of bsdtar
+// names a file. The compress program, the exec action of a checkpoint and the volume scripts run in every mode (measured); --to-command only when the members
+// are extracted to files.
+function tarCommandTexts(args, name) {
+  const gnu = name !== 'bsdtar';
+  const { parsed, old, writes } = tarMode(args, name);
+  const texts = old.filter(([c]) => gnu && (c === 'I' || c === 'F')).map(([, value]) => value);
+  for (const [key, value] of parsed.values) {
+    if (longIs(key, '--use-compress-program', 4)) texts.push(value);
+    else if (!gnu) continue;
+    else if (longIs(key, '--checkpoint-action', 13)) { if (value.startsWith('exec=')) texts.push(value.slice(5)); } // the other actions run no command
+    else if (key === 'I' || key === 'F' || longIs(key, '--info-script', 6) || longIs(key, '--new-volume-script', 7)) texts.push(value);
+    else if (longIs(key, '--to-command', 6) && writes) texts.push(value);
+  }
+  return texts;
+}
+
+// tar and bsdtar: the directories of -C / --directory (each relative one resolves against the previous), when the command extracts.
+function tarExtractDir(args, name) {
+  const { parsed, dirs, absolute, writes } = tarMode(args, name);
+  if (!writes) return null;
+  // each -C applies from its place on: a member is joined with the directory that the last -C before it names (each relative one resolves against the
+  // previous), one before every -C stays in the current directory, which is no path under /dev; the directories of the old style first word come first
+  const steps = dirs.map((d) => [-1, d]);
+  for (const [key, value, at] of parsed.values) if (key === 'C' || key === '--cd' || longIs(key, '--directory', 5)) steps.push([at, value]);
+  // a named member that a literal --exclude pattern matches is not extracted: the whole name or a tail that starts after a slash (only the whole name
+  // with --anchored); a wildcard pattern is not applied, and bsdtar reads an option after the members as one more member, so it excludes none there
+  const anchored = parsed.longs.some((l) => longIs(l, '--anchored', 4));
+  const excluded = new Set(name === 'bsdtar' ? [] : parsed.values.filter(([key, p]) => key === '--exclude' && p !== '' && !/[*?[\\]/.test(p)).map(([, p]) => p));
+  const isExcluded = (m) => {
+    if (excluded.has(m)) return true;
+    if (!anchored) for (let k = m.indexOf('/'); k >= 0; k = m.indexOf('/', k + 1)) if (excluded.has(m.slice(k + 1))) return true;
+    return false;
+  };
+  const strip = Math.max(0, ...parsed.values.filter(([key]) => longIs(key, '--strip-components', 5)).slice(-1).map(([, n]) => Number(n) || 0)); // the last one counts; a bad number strips nothing
+  // the strip counts the components of the name without its leading slash; bsdtar counts that slash as the first one for a name with a leading slash
+  const stripped = (m) => (strip === 0 ? m : m.split('/').filter(Boolean).slice(m.startsWith('/') && name === 'bsdtar' ? strip - 1 : strip).join('/'));
+  // with the leading slash kept (and no strip option, which makes the name relative again) a member lands under its own name whatever -C says, and without a
+  // named member every member of the archive does, which the guard cannot see
+  const own = absolute && strip === 0;
+  if (own && parsed.operands.length === 0) return '/dev';
+  let ownHit = null;
+  parsed.operands.forEach((m, k) => {
+    if (isExcluded(m)) return;
+    if (own && m.startsWith('/')) ownHit ??= changed(m);
+    else steps.push([parsed.operandAt[k], null, stripped(m)]);
+  });
+  steps.sort((x, y) => x[0] - y[0]);
+  let current = typeof scanCwd === 'string' ? scanCwd : null; // without -C the members go to the directory of the session
+  let found = current !== null && !steps.some(([, dir]) => dir !== null) ? changedIn(current) : null;
+  let inArchive = null;
+  for (const [, dir, member] of steps) {
+    if (dir !== null) {
+      current = dir.startsWith('/') ? posix.normalize(dir) : current === null ? dir : posix.join(current, dir);
+      found ??= changedIn(current);
+    } else if (member && current?.startsWith('/')) inArchive ??= archiveMemberInDev([current], [member]); // a member with no component left is skipped
+  }
+  return found ?? ownHit ?? inArchive;
+}
+
+// Commands the scanner reads by one argument pattern each (disk tools, archives, in-place awk, line editors): undefined when `name` is none of them, else a finding or null.
+function extraCommand(name, args) {
+  const hit = (path) => { // a path is a finding; a finding already taken passes
+    if (typeof path === 'string') return path === '' ? null : take({ what: name, path });
+    return path ?? null;
+  };
+  const firstChanged = (list, follow = true) => {
+    for (const p of list) {
+      const d = changed(p, follow, true);
+      const f = d ? take({ what: name, path: d }) : null;
+      if (f) return f;
+    }
+    return null;
+  };
+  if (/^mkfs(?:\..+)?$/.test(name) || name === 'mke2fs') return hit(firstChanged(parseGetopt(args).operands));
+  if (name === 'wipefs') { // only the erasing forms: -a, --all, -o, --offset
+    const { shorts, longs, operands } = parseGetopt(args, 'otO', ['--offset', '--types', '--output']);
+    const erases = shorts.some((c) => c === 'a' || c === 'o') || longs.some((l) => longIs(l, '--all', 3) || longIs(l, '--offset', 4));
+    return erases ? hit(firstChanged(operands)) : null;
+  }
+  if (Object.hasOwn(WRITE_DISK_LISTING, name)) {
+    const { shorts, longs, operands } = parseGetopt(args, WRITE_DISK_LISTING[name].value, [], WRITE_DISK_LISTING[name].attached);
+    if (shorts.some((c) => WRITE_DISK_LISTING[name].shorts.includes(c)) || longs.some((l) => WRITE_DISK_LISTING[name].longs.includes(l))) return null;
+    return firstChanged(operands);
+  }
+  if (name === 'parted') {
+    const { shorts, longs, operands } = parseGetopt(args, 'a', ['--align']);
+    if (shorts.some((c) => 'lhvV'.includes(c)) || longs.some((l) => l === '--list' || l === '--help' || l === '--version')) return null;
+    return partedReadsOnly(operands.slice(operands[0]?.startsWith('/') ? 1 : 0)) ? null : firstChanged(operands);
+  }
+  if (name === 'tar' || name === 'gtar' || name === 'bsdtar') return hit(tarExtractDir(args, name));
+  if (name === 'unzip') {
+    // the options come before the archive (the first word that is no option); after it every word is a pattern for a member, even one that looks like an option,
+    // except -x with the patterns to leave out up to the next word with a dash, and -d with its directory
+    const at = parseGetopt(args, 'dPOI').operandAt[0];
+    if (at === undefined) return null;
+    const { shorts, values } = parseGetopt(args.slice(0, at), 'dPOI');
+    if (shorts.some((c) => 'lvtpczZ'.includes(c))) return null; // listing, testing, writing to stdout: no files are created
+    const dirs = values.filter(([key]) => key === 'd').map(([, value]) => value);
+    const members = [];
+    let skipping = false;
+    for (let j = at + 1; j < args.length; j++) {
+      const a = args[j];
+      if (a === '-x') skipping = true;
+      else if (a === '-d' && j + 1 < args.length) { dirs.push(args[++j]); skipping = false; }
+      else if (a.startsWith('-d') && a.length > 2) { dirs.push(a.slice(2)); skipping = false; }
+      else if (skipping && !a.startsWith('-')) continue;
+      else { skipping = false; members.push(a); }
+    }
+    if (!dirs.length && typeof scanCwd === 'string') dirs.push(scanCwd); // without -d the members go to the directory of the session
+    for (const value of dirs) { const f = hit(changedIn(value)); if (f) return f; }
+    return takeEach(name, archiveTargets(dirs.map((d) => (d.startsWith('/') || typeof scanCwd !== 'string' ? d : posix.join(scanCwd, d))).filter((d) => d.startsWith('/')).map((d) => posix.normalize(d)), shorts.includes('j') ? [] : members)); // -j drops the directories of the members
+  }
+  if (name === 'awk' || name === 'gawk') { // -i inplace, --include=inplace: the gawk extension that rewrites the files
+    const { operands, values } = parseGetopt(args, 'fvFeEilW', (n) => ['--file', '--assign', '--field-separator', '--source', '--exec', '--load'].includes(n) || longIs(n, '--include', 5));
+    if (!values.some(([key, value]) => (key === 'i' || longIs(key, '--include', 5)) && /(?:^|\/)inplace(?:\.awk)?$/.test(value))) return null;
+    const programGiven = values.some(([key]) => key === 'f' || key === 'e' || key === 'E' || key === '--file' || key === '--source' || key === '--exec');
+    return hit(firstChanged((programGiven ? operands : operands.slice(1)).filter((o) => !/^[A-Za-z_][A-Za-z0-9_]*=/.test(o))));
+  }
+  if (name === 'ed' || name === 'red' || name === 'ex') return hit(firstChanged(parseGetopt(args, 'pcSt').operands));
+  return undefined;
+}
+
+// The text of a shell (bash -c, eval, ssh, a here-document fed to a shell). A text the tokenizer cannot read to its end is refused whole.
+const shellOf = (text, depth) => {
+  const t = tokenizeBash(text);
+  const label = unreadLabel(t);
+  if (label) return take({ what: label, unread: true });
+  return scanTokens(t.tokens, t.heredocs, depth + 1) ?? scanHeredocs(t.heredocs, depth + 1);
+};
+
+// A finding { what, path } when the command `name args` changes a path under /dev; fed: scripts fed to it on stdin.
+function writeCommand(name, args, fed, depth) {
+  const hit = (path) => { // a path is a finding; a finding already taken passes
+    if (typeof path === 'string') return path === '' ? null : take({ what: name, path });
+    return path ?? null;
+  };
+  const firstChanged = (list, follow = true) => {
+    for (const p of list) {
+      const d = changed(p, follow, true);
+      const f = d ? take({ what: name, path: d }) : null;
+      if (f) return f;
+    }
+    return null;
+  };
+  if (Object.hasOwn(WRITE_EVERY_OPERAND, name)) {
+    const { opts, operands } = splitArgs(args, WRITE_EVERY_OPERAND[name]);
+    const follow = !WRITE_ACTS_ON_LINK.has(name) && !(WRITE_NO_DEREF.has(name) && changesLinkItself(opts, name));
+    const kind = WRITE_METADATA.has(name) ? 'metadata' : 'changed';
+    for (const p of operands) {
+      const d = judged(kind, p, follow, true, true);
+      const f = d ? take({ what: name, path: d }) : null;
+      if (f) return f;
+    }
+    return null;
+  }
+  if (name === 'tar' || name === 'gtar' || name === 'bsdtar') for (const text of tarCommandTexts(args, name)) { const inner = shellOf(text, depth); if (inner) return inner; }
+  const extra = extraCommand(name, args);
+  if (extra !== undefined) return extra;
+  if (name === 'mv') {
+    const { shorts, longs, operands, values } = parseGetopt(args, 'tS', (n) => isTargetDirOption(n) || longIs(n, '--suffix', 4));
+    const dirs = values.filter(([key]) => isTargetDirOption(key)).map(([, value]) => value);
+    const sources = dirs.length ? operands : operands.slice(0, -1);
+    const targets = dirs.length ? dirs : operands.slice(-1);
+    const entered = noTargetDir(shorts, longs) ? false : 'dir'; // with -T the target is replaced even when it is a link to a directory
+    return hit(firstChanged(sources, false) ?? targets.map((t) => changedIn(t, entered, true)).find(Boolean)); // a source link is moved itself, a target link to a directory is entered
+  }
+  if (name === 'cp' || name === 'install' || name === 'ln' || name === 'link' || name === 'rsync') {
+    // rsync has no target directory option (-t is --times there), so no option of it takes a value here.
+    const valueLetters = name === 'rsync' ? '' : `tS${name === 'install' ? 'mog' : ''}`;
+    const { shorts, longs, operands, values } = parseGetopt(args, valueLetters, (n) => name !== 'rsync' && (isTargetDirOption(n) || longIs(n, '--suffix', 4)));
+    const dirs = values.filter(([key]) => isTargetDirOption(key)).map(([, value]) => value);
+    const directories = name === 'install' && (shorts.includes('d') || longs.some((l) => longIs(l, '--directory', 5)));
+    const targets = dirs.length ? dirs : directories ? operands : operands.length >= 2 ? [operands[operands.length - 1]] : [];
+    // A plain cp onto /dev/null and the other pseudo devices only writes data into them, like a redirect. Options that attach attributes or replace the target (-a, -p, --preserve, -l, -s, -b, --remove-destination) stay refused.
+    const plainCopy = name === 'cp' && !shorts.some((c) => 'aplsb'.includes(c)) && !longs.some((o) => /^--(?:archive|preserve|attributes-only|remove-destination|link|symbolic-link|backup)/.test(o));
+    const replaces = noTargetDir(shorts, longs) || (name === 'ln' && (shorts.includes('n') || longs.some((o) => longIs(o, '--no-dereference', 6)))); // -T and ln -n: a link to a directory is replaced, not entered
+    const follow = name === 'cp' && !longs.some((o) => longIs(o, '--remove-destination', 8)) ? true : replaces && name !== 'rsync' ? false : 'dir'; // cp writes through a link to a file, the others replace it
+    for (const p of targets) { const d = changedIn(p, follow, !plainCopy); if (d && !(plainCopy && activeJudge.sinkDevice(d))) { const f = hit(d); if (f) return f; } }
+    return null;
+  }
+  if (name === 'dd') {
+    for (const a of args) if (a.startsWith('of=')) { const f = hit(written(a.slice(3))); if (f) return f; }
+    return null;
+  }
+  if (name === 'tee' || name === 'sponge') {
+    for (const p of splitArgs(args).operands) { const f = hit(written(p)); if (f) return f; }
+    return null;
+  }
+  if (name === 'sed') return hit(firstChanged(sedInPlaceFiles(args), args.some((a) => longIs(a, '--follow-symlinks', 4)))); // without that option (or an abbreviation of it: --fo is the shortest) sed replaces a link by a file
+  if (name === 'perl') return hit(firstChanged(perlInPlaceFiles(args), false));
+  if (name === 'find') {
+    const starts = [];
+    let i = 0;
+    for (; i < args.length; i++) {
+      const a = args[i];
+      if (a === '-D' || a === '-O') { i++; continue; }
+      if (a === '!' || a === '(' || (a.startsWith('-') && !/^-[HLP]$|^-O\d$/.test(a))) break;
+      if (!a.startsWith('-')) starts.push(a);
+    }
+    const start = starts.map((d) => changedIn(d, args.some((a) => a === '-L' || a === '-H'))).find(Boolean) ?? null;
+    for (let k = i; k < args.length; k++) {
+      const a = args[k];
+      if (a === '-delete' && start) { const f = take({ what: 'find -delete', path: start }); if (f) return f; }
+      if (/^-f(?:print0?|printf|ls)$/.test(a) && args[k + 1] !== undefined) { const d = written(args[k + 1]); const f = d ? take({ what: `find ${a}`, path: d }) : null; if (f) return f; }
+      if (/^-(?:exec|execdir|ok|okdir)$/.test(a)) {
+        let end = k + 1;
+        while (end < args.length && args[end] !== ';' && args[end] !== '+') end++;
+        const inner = unwrapCommand(args.slice(k + 1, end).map((x) => (start ? x.split('{}').join(start) : x)));
+        const found = inner && writeCommand(inner.name, inner.args, [], depth);
+        if (found) return found.unread ? found : { what: `find -exec ${inner.name}`, path: found.path };
+        k = end;
+      }
+    }
+    return null;
+  }
+  const nests = name === 'eval' || name === 'ssh' || name === 'su' || name === 'runuser' || name === 'flock' || WRITE_SHELLS.has(name);
+  if (!nests) return null;
+  if (depth >= MAX_WRITE_DEPTH) { // beyond the depth limit a visible /dev path is refused, and so is a text the tokenizer cannot read to its end; anything else passes
+    const t = tokenizeBash(args.join(' '));
+    const label = unreadLabel(t);
+    if (label) return take({ what: label, unread: true });
+    return take(activeJudge.nested(`${name} (nested too deep to inspect)`, t.tokens, scanCwd));
+  }
+  if (name === 'eval') { const text = (args[0] === '--' ? args.slice(1) : args).join(' '); return text ? shellOf(text, depth) : null; } // -- ends the options of the builtin
+  if (name === 'su' || name === 'runuser' || name === 'flock') {
+    const { values } = splitArgs(args, ['-c', '--command']);
+    return values['-c'] !== undefined || values['--command'] !== undefined ? shellOf(values['-c'] ?? values['--command'], depth) : null;
+  }
+  if (name === 'ssh') { // the remote command runs on another machine, which has its own /dev and no guard of ours
+    const withValue = ['-p', '-i', '-l', '-o', '-F', '-J', '-L', '-R', '-D', '-b', '-c', '-e', '-m', '-O', '-Q', '-S', '-W', '-w', '-B', '-E', '-I'];
+    let i = 0;
+    const skipOptions = () => { while (i < args.length && args[i].startsWith('-')) i += withValue.includes(args[i]) ? 2 : 1; };
+    skipOptions();
+    i++; // the host
+    skipOptions();
+    if (i < args.length) return shellOf(args.slice(i).join(' '), depth);
+  }
+  for (const text of fed) { const found = shellOf(text, depth); if (found && WRITE_SHELLS.has(name)) return found; if (found && name === 'ssh') return found; }
+  if (WRITE_SHELLS.has(name)) {
+    const { opts, operands } = splitArgs(args, ['-o', '-O', '--rcfile', '--init-file']);
+    if (opts.some((o) => /^-[A-Za-z]*c[A-Za-z]*$/.test(o))) return operands.length ? shellOf(operands[0], depth) : null;
+  }
+  return null;
+}
+
+// The here-document of the redirection that starts at `start`: an index per list of here-documents, built once (a search per redirection is quadratic).
+const heredocIndexes = new WeakMap();
+function heredocAt(heredocs, start) {
+  let index = heredocIndexes.get(heredocs);
+  if (!index) {
+    index = new Map();
+    for (const h of heredocs) if (!index.has(h.redirStart)) index.set(h.redirStart, h);
+    heredocIndexes.set(heredocs, index);
+  }
+  return index.get(start);
+}
+
+// Findings in a command list. The heredocs of the whole text are looked up by the offset of their redirection.
+function scanTokens(tokens, heredocs, depth) {
+  if (depth > MAX_WRITE_DEPTH) return take(activeJudge.nested('a nested command', tokens, scanCwd));
+  const ticks = backtickTexts.get(tokens);
+  if (ticks !== undefined) { // read again as a text of its own, so that its here-documents are found at the right offsets; a cd in it runs in a subshell
+    const outer = scanCwd;
+    const found = shellOf(ticks, depth - 1);
+    scanCwd = outer;
+    return found;
+  }
+  let words = [];
+  let fed = [];
+  let pipeDev = null; // a /dev path among the words of the command before the last pipe
+  let wordDev = null; // a /dev path among the words of the current command
+  let isFind = false; // the current command has find among its words
+  let timeWords = new Set(); // indexes of the words that are a plain unquoted time
+  let afterPipe = false; // the current command follows a pipe, where time is no keyword
+  let redirected = false; // the current command has a redirection before the word: time is no keyword after it
+  let afterOr = false; // the current command follows ||: it runs only when the one before failed
+  let afterAnd = false; // the current command follows &&: it runs only when the one before succeeded
+  let afterCase = false; // the current command follows the pattern of a branch of a case
+  let chainBase = NO_DIR; // the directory before the first cd of a chain of && (NO_DIR: none yet)
+  let afterPipeOp = false; // the current command follows a pipe operator (unlike afterPipe, a group or a condition does not clear it)
+  const dirStack = []; // the directory in force at each open parenthesis: a subshell leaves it behind
+  const groupDirs = []; // the same at each open group or compound command ({, if, while, until, for, case): one that is piped or put in the background runs in a subshell, one after && or || may not run
+  let bodyLine = false; // such a newline is part of the current command: a cd of it that ends in a protected /dev directory still counts as run
+  const flush = (op) => {
+    // in a protected /dev directory a newline after then, else or do ends no command either, so that a cd away that may not run is read as such
+    const bodyOpens = ['then', 'else', 'do'].includes(words[words.length - 1]) && words.every((w) => WRITE_LEADING.has(w)) && Boolean(protectedDir(scanCwd));
+    if (op === '\n' && !redirected && (!words.length || bodyOpens)) { bodyLine ||= bodyOpens; return null; } // after an operator or a case pattern a newline ends no command
+    const mayNotRun = afterOr || afterCase || ['then', 'else', 'elif', 'do'].includes(words[0]);
+    let opened = false; // the command opens a group or a compound command, whose first command is no member of a pipeline itself
+    for (const w of words) {
+      if (WRITE_GROUP_OPEN.has(w)) {
+        groupDirs.push({ dir: scanCwd, piped: !opened && afterPipeOp, maybe: !opened && (afterAnd || mayNotRun), bodyLine });
+        opened = true;
+      } else if (!WRITE_LEADING.has(w)) break;
+    }
+    if (WRITE_GROUP_CLOSE.has(words[0]) && groupDirs.length) {
+      const group = groupDirs.pop();
+      const { dir, piped, maybe } = group;
+      if (piped || op === '|' || op === '|&' || op === '&') scanCwd = dir; // a subshell leaves the directory as it was
+      else if (maybe && scanCwd !== dir && !(group.bodyLine && protectedDir(scanCwd))) scanCwd = null; // the group may not have run
+    }
+    const unwrapped = words.length ? unwrapCommand(words, timeWords) : null;
+    let found = null;
+    if (unwrapped) {
+      const inForce = scanCwd;
+      if (unwrapped.dir !== undefined) scanCwd = unwrapped.dir; // env -C: the directory of the wrapped command only
+      found = writeCommand(unwrapped.name, unwrapped.args, fed, depth);
+      // the path from the pipe lands at the end of the arguments, or in the place of the replace string of xargs -I
+      if (!found && unwrapped.xargs && pipeDev) {
+        // A judge that reads paths lexically gets the piped path itself: the placeholder below has a NUL byte, which it cannot read.
+        const place = activeJudge.lexicalMembers ? pipeDev : '/dev/\u0000';
+        const piped = unwrapped.replace ? unwrapped.args.map((a) => a.split(unwrapped.replace).join(place)) : [...unwrapped.args, place];
+        if (writeCommand(unwrapped.name, piped, [], depth)) found = { what: `xargs ${unwrapped.name}`, path: pipeDev };
+      }
+      scanCwd = inForce;
+    }
+    // A cd in a pipeline or in the background runs in a subshell, so the directory stays (the last command of a pipeline too: lastpipe is off in a script).
+    // One that may not run (after ||, after && when the chain ends, in the body of then, else, elif or do, in a branch of a case) leaves the directory unknown.
+    if (unwrapped && (unwrapped.name === 'cd' || unwrapped.name === 'pushd' || unwrapped.name === 'popd') && (opened || !afterPipeOp) && op !== '|' && op !== '|&' && op !== '&') {
+      const before = scanCwd;
+      if (afterAnd && chainBase === NO_DIR) chainBase = scanCwd;
+      changeDir(unwrapped.name, unwrapped.args);
+      if (mayNotRun && scanCwd !== before && !(bodyLine && protectedDir(scanCwd))) scanCwd = null; // it may not run: unknown unless it keeps the directory
+    }
+    if (op !== '&&' && chainBase !== NO_DIR) { if (scanCwd !== chainBase) scanCwd = null; chainBase = NO_DIR; } // the chain of && ended: the directory is the one before it, or unknown
+    pipeDev = (op === '|' || op === '|&') && unwrapped && WRITE_FEEDERS.has(unwrapped.name) ? wordDev : null;
+    words = [];
+    fed = [];
+    wordDev = null;
+    isFind = false;
+    timeWords = new Set();
+    redirected = false;
+    bodyLine = false;
+    afterPipe = op === '|' || op === '|&';
+    afterOr = op === '||';
+    afterAnd = op === '&&';
+    afterCase = false;
+    afterPipeOp = op === '|' || op === '|&';
+    return found;
+  };
+  const subs = (word) => { // a cd inside $( ) and <( ) runs in a subshell and leaves the directory of the command as it was
+    const outer = scanCwd;
+    for (const list of subLists(word.parts)) { const found = scanTokens(list, heredocs, depth + 1); scanCwd = outer; if (found) return found; }
+    return null;
+  };
+  for (let i = 0; i < tokens.length; i++) {
+    const t = tokens[i];
+    if (t.type === 'op') {
+      const found = flush(t.value);
+      if (found) return found;
+      if (t.value === '(') dirStack.push(scanCwd);
+      else if (t.value === ')') { if (dirStack.length) scanCwd = dirStack.pop(); else afterCase = true; } // an unmatched parenthesis ends the pattern of a branch of a case
+      continue;
+    }
+    if (t.type === 'word') {
+      const found = subs(t);
+      if (found) return found;
+      const text = wordText(t);
+      if (!afterPipe && !redirected && text === 'time' && t.parts.length === 1 && t.parts[0].kind === 'lit' && t.parts[0].text === 'time') timeWords.add(words.length);
+      words.push(text);
+      if (t.parts.length === 1 && t.parts[0].kind === 'lit' && WRITE_OPENERS.has(text)) afterPipe = false; // a group or a condition after a pipe starts a list of its own, where time is the keyword again
+      if (baseName(text) === 'find') isFind = true;
+      if (!(isFind && FIND_REFERENCE.test(words[words.length - 2] ?? ''))) wordDev ??= words.length > 1 && WRITE_FEEDERS.has(baseName(words[0])) ? changedIn(text) : lexicalIn(text); // the file after find -newer is only compared with; the arguments of a feeder are read from the directory in force
+      continue;
+    }
+    if (t.type !== 'redir') continue;
+    redirected = true;
+    if (t.value === '<<' || t.value === '<<-') {
+      const doc = heredocAt(heredocs, t.start);
+      if (doc) fed.push(doc.body);
+      continue;
+    }
+    const target = tokens[i + 1]?.type === 'word' ? tokens[++i] : null;
+    if (!target) continue;
+    const found = subs(target);
+    if (found) return found;
+    const text = wordText(target);
+    if (t.value === '<<<') { fed.push(text); continue; }
+    const writes = ['>', '>>', '>|', '&>', '&>>', '<>'].includes(t.value) || (t.value === '>&' && !/^(?:\d+|-)$/.test(text));
+    const path = writes ? written(text) : null;
+    const f = path ? take({ what: `redirect \`${t.value}\``, path }) : null;
+    if (f) return f;
+  }
+  return flush(null);
+}
+
+// Command lists nested in the parts of a word: $( ), ` `, <( ) and >( ), also inside "..." and ${...}.
+const backtickTexts = new WeakMap(); // token list of a `...` part -> its text after unescaping: the offsets of those tokens are relative to that text, not to the whole command
+export function subLists(parts, out = []) {
+  for (const p of parts) {
+    if (p.kind === 'backtick') backtickTexts.set(p.tokens, p.text.replace(/\\([`\\$])/g, '$1'));
+    if (p.tokens) out.push(p.tokens);
+    else if (p.parts) subLists(p.parts, out);
+  }
+  return out;
+}
+
+// $( ) in the body of an unquoted here-document runs, whatever command the document is fed to.
+function scanHeredocs(heredocs, depth) {
+  for (const h of heredocs) {
+    if (!h.parts) continue;
+    for (const list of subLists(h.parts)) { const found = scanTokens(list, heredocs, depth + 1); if (found) return found; }
+  }
+  return null;
+}
+
+// The label of a text the tokenizer cannot read to its end, the labels of the git guard: a nest past MAX_NESTING, or an arithmetic end that bash
+// may read two ways or cannot end, or a here-document delimiter whose ANSI-C escapes do not decode (what: '<<'), or a nested here-document
+// body the tokenizer did not read. Such a text is refused whole: the part the tokenizer did not read may hold a write under /dev. A redirection
+// operator that a backslash-newline splits is refused with the delimiter label.
+function unreadLabel(parsed) {
+  const e = parsed.errors.find((x) => x.kind === 'too-deep' || x.kind === 'ambiguous');
+  if (e) {
+    if (e.kind === 'too-deep') return 'nest too deep to inspect';
+    return e.what === '<<' ? 'ambiguous here-document delimiter to inspect' : 'ambiguous arithmetic end to inspect';
+  }
+  if (parsed.heredocs.some((h) => h.unread)) return 'unread nested here-document body to inspect';
+  return null;
+}
+
+// The paths of the archive members of one command, each joined with the extraction directories. The /dev judge keeps the members that
+// reach /dev (archiveMemberInDev); the lexical judge names every member path.
+function archiveTargets(dirs, members) {
+  if (!activeJudge.lexicalMembers) return [archiveMemberInDev(dirs, members)];
+  const absolute = dirs.filter((d) => d.startsWith('/'));
+  return members.flatMap((m) => (m.startsWith('/') ? [changedIn(m)] : absolute.map((d) => changedIn(posix.join(d, m)))));
+}
+
+// The first path of a list that the walk keeps as a finding of this command (take on each, in order), or null.
+function takeEach(what, paths) {
+  for (const path of paths) {
+    const f = path ? take({ what, path }) : null;
+    if (f) return f;
+  }
+  return null;
+}
+
+// The first path of the values (the paths of a write tool, relative to cwd) that the judge keeps for a changing write, or null.
+export function changedPath(values, { cwd, judge }) {
+  activeJudge = judge;
+  judge.begin();
+  scanCwd = normalizeCwd(cwd);
+  for (const value of values) {
+    const path = changed(value);
+    if (path) return path;
+  }
+  return null;
+}
+
+// The working directory of a scan: an absolute path, else none (undefined).
+function normalizeCwd(cwd) {
+  return typeof cwd === 'string' && cwd.startsWith('/') && !cwd.includes('\u0000') ? posix.normalize(cwd).replace(/\/+$/, '') || '/' : undefined;
+}
+
+// The judge that keeps every path the command names, as a lexical absolute path, read from the working directory of the call. It keeps
+// no judgement of its own: the TDD guard reads which of the paths are source files. A text it cannot read is unread.
+export const anyPathJudge = {
+  lexicalMembers: true,
+  begin() {},
+  locate(raw, _follow, resolve, cwd) {
+    if (raw === '' || raw.includes('\u0000') || raw.startsWith('~')) return null;
+    if (raw.startsWith('/')) return posix.normalize(raw).replace(/\/+$/, '') || '/';
+    if (!resolve || typeof cwd !== 'string') return null;
+    return posix.normalize(`${cwd}/${raw}`).replace(/\/+$/, '') || '/';
+  },
+  keep: (kind) => kind !== 'metadata', // a mode, owner, ACL or time change of a file is no write of its content
+  unknown: () => null,
+  protectedDir: () => false,
+  sinkDevice: () => false,
+  nested: (what) => ({ what, unread: true }),
+};
+
+// More findings than this in one command are not read one by one: the rest is unread.
+const MAX_WRITE_FINDINGS = 256;
+
+/**
+ * The write targets of a Bash command, in command order. Each finding is `{what, path}` for a path the judge keeps, or
+ * `{what, unread: true}` for a text the scanner cannot read to its end. `first: true` returns the first finding only.
+ * The walk runs once per finding (each run passes over the findings of the runs before it), so the findings never depend on a
+ * shared state between runs. Errors propagate to the caller.
+ */
+export function bashWriteTargets(tokenized, { cwd, judge = anyPathJudge, first = false } = {}) {
+  const label = unreadLabel(tokenized);
+  if (label) return [{ what: label, unread: true }];
+  const found = [];
+  for (;;) {
+    const next = walkCommand(tokenized, cwd, judge, found.length);
+    if (next === null) return found;
+    found.push(next);
+    if (first) return found;
+    if (found.length >= MAX_WRITE_FINDINGS) return [...found, { what: 'too many writes to inspect', unread: true }];
+  }
+}
+
+// One walk of the command: the finding after the `skip` findings of the earlier walks, or null when there is none.
+function walkCommand(tokenized, cwd, judge, skip) {
+  activeJudge = judge;
+  judge.begin();
+  scanCwd = normalizeCwd(cwd);
+  emitted = 0;
+  skipped = skip;
+  return scanTokens(tokenized.tokens, tokenized.heredocs, 0) ?? scanHeredocs(tokenized.heredocs, 0);
+}
