@@ -45,6 +45,7 @@ const PROFILE_DEFAULTS = Object.freeze({
     mcp: 'none',
     disableJev: true,
     ruleFile: null,
+    baseUrl: null,
   }),
   launch: Object.freeze({ disableJevInPrintMode: false, jevWithoutCompaction: false }),
   envPassthrough: Object.freeze({ names: Object.freeze([]), prefixes: Object.freeze([]) }),
@@ -103,6 +104,7 @@ const PROFILE_DEFAULTS = Object.freeze({
   accountPool: Object.freeze({
     enabled: false,
     transport: 'gateway',
+    ranking: 'balanced',
     quotaRetryAfterSeconds: 60,
     quotaBodyPatterns: Object.freeze([]),
     throttleBenchAfter: 3,
@@ -113,6 +115,12 @@ const PROFILE_DEFAULTS = Object.freeze({
     fallbackProfile: null,
   }),
   batch: Object.freeze({ baseUrl: null, wireApi: null, apiKeyEnv: null }),
+  router: Object.freeze({
+    enabled: false,
+    module: null,
+    virtualModels: Object.freeze([]),
+    timeoutMs: 2000,
+  }),
   moa: Object.freeze({ presets: Object.freeze({}) }),
 });
 
@@ -279,6 +287,7 @@ const SCHEMA = {
     mcp: rule.oneOf('none', 'inherit'),
     disableJev: rule.bool,
     ruleFile: rule.nullableStr,
+    baseUrl: (v, p) => (v === null ? null : rule.url(v, p)),
   },
   launch: {
     disableJevInPrintMode: rule.bool,
@@ -375,7 +384,8 @@ const SCHEMA = {
   },
   accountPool: {
     enabled: rule.bool,
-    transport: rule.oneOf('gateway'),
+    transport: rule.oneOf('gateway', 'process'),
+    ranking: rule.oneOf('balanced', 'earliest-reset'),
     quotaRetryAfterSeconds: rule.int(0),
     quotaBodyPatterns: rule.regexes,
     throttleBenchAfter: rule.int(1),
@@ -390,6 +400,12 @@ const SCHEMA = {
     baseUrl: (v, p) => (v === null ? null : rule.url(v, p)),
     wireApi: rule.nullableStr,
     apiKeyEnv: rule.nullableStr,
+  },
+  router: {
+    enabled: rule.bool,
+    module: rule.nullableStr,
+    virtualModels: rule.strs,
+    timeoutMs: rule.int(1, 2 ** 31),
   },
   moa: (v, p) => normalizeMoa(v, p, fail),
 };
@@ -502,6 +518,10 @@ const ENV_OVERRIDES = [
   ['OMC_PROVIDER_STATE_DIR', 'stateDir', rule.str],
   ['OMC_PROVIDER_POOL_DIR', 'quota.pool.dir', rule.str],
   ['OMC_PROVIDER_STOP_PATTERN', 'quota.stopPattern', (v, p) => rule.regexes([v], p)[0]],
+  // Batch engine (provider-batch): the wire, the endpoint and the name of the key variable, for one run without editing the profile.
+  ['OMC_BATCH_PROVIDER', 'batch.wireApi', rule.str],
+  ['OMC_BATCH_BASE_URL', 'batch.baseUrl', rule.url],
+  ['OMC_BATCH_API_KEY_ENV', 'batch.apiKeyEnv', rule.str],
 ];
 
 function requireFields(profile, name) {
@@ -548,6 +568,18 @@ function checkMoaTranslation(profile, name, profiles) {
 
 // The fallback profile serves the requests that the pool of this profile cannot serve. It needs the pool switched on, must be
 // another defined profile, and must have no fallback of its own (no chains). The chain is off while the field is null.
+// The router needs an absolute module path and at least one virtual model id, and a virtual id is not a model id of the profile.
+function checkRouter(profile, name) {
+  const router = profile.router;
+  if (!router.enabled) return;
+  const field = `profiles.${name}.router`;
+  if (router.module === null || !isAbsolute(router.module)) throw new ProfileError('bad_field', `provider profile field ${field}.module: expected an absolute path when router is enabled`);
+  if (router.virtualModels.length === 0) throw new ProfileError('bad_field', `provider profile field ${field}.virtualModels: expected at least one id when router is enabled`);
+  // A tier without its own model (haiku is optional) takes the sonnet model, as the router does.
+  const ids = ['opus', 'sonnet', 'haiku'].map((tier) => (profile.models[tier] ?? profile.models.sonnet).id);
+  if (router.virtualModels.some((id) => ids.includes(id))) throw new ProfileError('bad_field', `provider profile field ${field}.virtualModels: expected ids that are not model ids of the profile`);
+}
+
 function checkFallback(profile, name, profiles) {
   const fallback = profile.accountPool.fallbackProfile;
   if (fallback === null) return;
@@ -602,6 +634,10 @@ function loadProfile(env = process.env, { name, file, onWarning } = {}) {
     profile.accounts = [singleAccount(profile.apiKey)];
     delete profile.apiKey;
   }
+  // The process transport puts the account token into the child as CLAUDE_CODE_OAUTH_TOKEN: an api-key account there would be sent as a login token.
+  if (profile.accountPool.transport === 'process' && accountsOf(profile).some((entry) => entry.type !== 'oauth-token')) {
+    throw new ProfileError('bad_field', `provider profile "${chosen}": accountPool.transport "process" takes only oauth-token accounts; an api-key account cannot be its login token`);
+  }
   for (const field of warnings) warn(`provider profile: unknown field ${field} ignored`);
 
   for (const [variable, dotted, check] of ENV_OVERRIDES) {
@@ -612,10 +648,12 @@ function loadProfile(env = process.env, { name, file, onWarning } = {}) {
   const testUrl = testBaseUrl(env);
   if (keyFile) profile.accounts = [singleAccount({ file: keyFile })];
   if (testUrl) profile.baseUrl = testUrl;
+  if (nonEmpty(env.OMC_PROVIDER_ROUTER) === '1') profile.router.enabled = true;
 
   requireFields(profile, chosen);
   profile.localService = profile.localService ? localServiceOf(profile.localService, profile.baseUrl, chosen) : null;
   checkFallback(profile, chosen, doc.profiles);
+  checkRouter(profile, chosen);
   profile.name = chosen;
   profile.file = path;
   profile.stateDir = profile.stateDir ? resolve(expandHome(profile.stateDir)) : null;

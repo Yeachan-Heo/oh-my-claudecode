@@ -9,9 +9,11 @@
  * Every function here reads and writes files only; the hook and the CLI decide when to call them.
  */
 
-import { mkdirSync, readFileSync, readlinkSync, renameSync, rmSync, writeFileSync, existsSync, unlinkSync } from 'fs';
-import { dirname, join } from 'path';
+import { mkdirSync, readFileSync, readlinkSync, realpathSync, renameSync, rmSync, statSync, writeFileSync, existsSync, unlinkSync } from 'fs';
+import { createHash } from 'crypto';
+import { dirname, join, resolve } from 'path';
 import { getClaudeConfigDir } from './config-dir.mjs';
+import { anchoredOmcRootSync, projectOwnOmcStatePath } from './state-root.mjs';
 
 export const TOOLPRUNE_MCP_PREFIX = 'mcp__plugin_oh-my-claudecode_t__';
 
@@ -46,6 +48,10 @@ export const TOOLPRUNE_CANDIDATES = [
   ...MCP_CANDIDATES.map((name) => `${TOOLPRUNE_MCP_PREFIX}${name}`),
 ];
 
+// The names that restore may print: the candidates, and lsp_rename, a candidate of older versions. Restore names them and never
+// removes a rule for being one of them.
+const KNOWN_TOOLPRUNE_NAMES = [...TOOLPRUNE_CANDIDATES, `${TOOLPRUNE_MCP_PREFIX}lsp_rename`];
+
 export const TOOLPRUNE_NEVER_PRUNED = [
   'Read', 'Edit', 'Write', 'Bash', 'Grep', 'Glob', 'Agent', 'Task', 'AskUserQuestion', 'TodoWrite',
   'TaskCreate', 'TaskUpdate', 'TaskGet', 'TaskList', 'TaskOutput', 'TaskStop', 'WebSearch', 'WebFetch',
@@ -59,7 +65,22 @@ function canonicalToolName(name) {
 }
 
 const SETTINGS_RELATIVE = join('.claude', 'settings.local.json');
-const STATE_RELATIVE = join('.omc', 'state', 'toolprune.json');
+
+/**
+ * The file that records the deny rules this module added for one project. It sits under the state root: the anchored .omc root
+ * inside git or a workspace, which several projects of that repository or workspace share, otherwise the project's own .omc. The
+ * file name is the hash of the project's real path, so each project has its own record under that root.
+ */
+export function toolPruneRecordPath(projectDir) {
+  let real;
+  try {
+    real = realpathSync.native(projectDir);
+  } catch {
+    real = resolve(projectDir);
+  }
+  const key = createHash('sha256').update(real).digest('hex');
+  return join(anchoredOmcRootSync(projectDir) ?? join(projectDir, '.omc'), 'state', 'toolprune', `${key}.json`);
+}
 
 function isRecord(value) {
   return value !== null && typeof value === 'object' && !Array.isArray(value);
@@ -190,19 +211,49 @@ function readSettings(projectDir) {
   return { ok: true, settings, deny };
 }
 
-// The deny rules this module added in the project. A broken file is refused, because it would not know which rules are its own.
+// The deny rules this module added in the project, as the record under the state root lists them. A broken record is refused,
+// because it would not know which rules are its own.
 function readOwned(projectDir) {
-  const path = join(projectDir, STATE_RELATIVE);
-  if (!existsSync(path)) return { ok: true, tools: [] };
+  const tools = readRecordFile(toolPruneRecordPath(projectDir));
+  if (tools === null) return { ok: false, message: 'the tool pruning record is not readable; nothing was changed' };
+  return { ok: true, tools };
+}
+
+// The tools that one record file lists: [] when there is no file, null when the file is not a record.
+function readRecordFile(path) {
+  if (!existsSync(path)) return [];
   try {
     const state = JSON.parse(readFileSync(path, 'utf8'));
-    if (isRecord(state) && Array.isArray(state.tools) && state.tools.every((rule) => typeof rule === 'string')) {
-      return { ok: true, tools: state.tools };
-    }
+    if (isRecord(state) && Array.isArray(state.tools) && state.tools.every((rule) => typeof rule === 'string')) return state.tools;
   } catch {
-    // Handled below with the same message.
+    // Not valid JSON: the caller refuses.
   }
-  return { ok: false, message: `${STATE_RELATIVE} is not readable; nothing was changed` };
+  return null;
+}
+
+const isKnownName = (rule) => KNOWN_TOOLPRUNE_NAMES.includes(rule);
+
+// The known names that a file an older version wrote at <project>/.omc/state/toolprune.json lists. The file is only read: its content is
+// untrusted, so the result holds this module's own names that the file matches, never text from the file. A file that is not a regular
+// file, is larger than 1 MiB or is not a record names nothing.
+const OLDER_RECORD_MAX_BYTES = 1024 * 1024;
+
+function olderRecordNames(projectDir) {
+  const path = projectOwnOmcStatePath(projectDir, 'toolprune.json');
+  try {
+    const info = statSync(path);
+    if (!info.isFile() || info.size > OLDER_RECORD_MAX_BYTES) return [];
+    const state = JSON.parse(readFileSync(path, 'utf8'));
+    if (!isRecord(state) || !Array.isArray(state.tools)) return [];
+    return KNOWN_TOOLPRUNE_NAMES.filter((name) => state.tools.includes(name));
+  } catch {
+    return [];
+  }
+}
+
+// Forgets the record under the state root, once its rules are restored.
+function forgetRecord(projectDir) {
+  rmSync(toolPruneRecordPath(projectDir), { force: true });
 }
 
 // Puts the ownership file back as it was before the failed call (removed when it did not exist), so a rule the user writes
@@ -230,7 +281,7 @@ export function applyTools(projectDir, tools) {
     const added = [...new Set(tools)].filter((tool) => !existing.has(tool));
     if (added.length === 0) return { ok: true, added };
     // The ownership file goes first: if the settings write then fails, restore still finds the rules it owns.
-    const ownPath = join(projectDir, STATE_RELATIVE);
+    const ownPath = toolPruneRecordPath(projectDir);
     const previousOwn = existsSync(ownPath) ? readFileSync(ownPath, 'utf8') : null;
     const ownTools = [...new Set([...owned.tools, ...added])];
     writeFileAtomic(ownPath, `${JSON.stringify({ schemaVersion: 1, tools: ownTools }, null, 2)}\n`);
@@ -247,25 +298,34 @@ export function applyTools(projectDir, tools) {
   }
 }
 
-/** Removes only the deny rules this module added, then forgets them. Rules the user wrote stay. */
+/**
+ * Removes only the deny rules this module added, then forgets them. Rules the user wrote stay. The older project file is only read:
+ * `legacy` names the known rules it lists that the settings still deny, and restore removes none of them. With no record at all,
+ * `unrecorded` names the known rules the settings deny (apart from `legacy`): restore cannot tell them from the user's own.
+ */
 export function restoreTools(projectDir) {
   try {
     const owned = readOwned(projectDir);
     if (!owned.ok) return owned;
+    const older = olderRecordNames(projectDir);
     if (owned.tools.length === 0) {
-      rmSync(join(projectDir, STATE_RELATIVE), { force: true });
-      return { ok: true, removed: [] };
+      const settings = readSettings(projectDir);
+      forgetRecord(projectDir);
+      const deny = settings.ok ? settings.deny : [];
+      const legacy = older.filter((rule) => deny.includes(rule));
+      return { ok: true, removed: [], unrecorded: deny.filter((rule) => isKnownName(rule) && !legacy.includes(rule)), legacy };
     }
     const current = readSettings(projectDir);
     if (!current.ok) return current;
     const removed = current.deny.filter((rule) => owned.tools.includes(rule));
+    let deny = current.deny;
     if (removed.length > 0) {
-      const deny = current.deny.filter((rule) => !owned.tools.includes(rule));
+      deny = current.deny.filter((rule) => !owned.tools.includes(rule));
       const settings = { ...current.settings, permissions: { ...current.settings.permissions, deny } };
       writeFileAtomic(join(projectDir, SETTINGS_RELATIVE), `${JSON.stringify(settings, null, 2)}\n`);
     }
-    rmSync(join(projectDir, STATE_RELATIVE), { force: true });
-    return { ok: true, removed };
+    forgetRecord(projectDir);
+    return { ok: true, removed, unrecorded: [], legacy: older.filter((rule) => deny.includes(rule)) };
   } catch (error) {
     return { ok: false, message: `tool pruning could not write the project settings: ${error.code ?? 'error'}` };
   }
