@@ -1,0 +1,11 @@
+NAME                         READY   STATUS             RESTARTS        AGE
+omc-api-6f9d7c8b5-2kqzp      1/1     Running            0               3d4h
+omc-api-6f9d7c8b5-9xwlm      1/1     Running            0               3d4h
+omc-api-6f9d7c8b5-hd7rt      1/1     Running            1 (2d ago)      3d4h
+omc-worker-7c5b9d4f8-4mzvq   1/1     Running            0               3d4h
+omc-worker-7c5b9d4f8-t8bqw   0/1     CrashLoopBackOff   14 (4m ago)     3d4h
+omc-cron-28913140-q2vdn      0/1     Completed          0               41m
+omc-cron-28913200-7bnxr      0/1     Completed          0               11m
+omc-web-5d8c6b7f9-lp2ks      1/1     Running            0               9d
+omc-web-5d8c6b7f9-zr4wm      1/1     Running            0               9d
+omc-db-0                     1/1     Running            0               19d

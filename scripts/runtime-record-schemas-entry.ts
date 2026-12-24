@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { CUSTOM_PROVIDER_NAME_PATTERN } from '../src/team/providers.js';
 
 const recoveryPaneSplitSchema = z.object({
   pane_id: z.string().min(1).nullable(),
@@ -33,7 +34,7 @@ const workerLaunchIdentityShape = {
   team_name: exactText,
   worker_name: exactText,
   pane_id: exactText,
-  provider: z.enum(['claude', 'codex', 'gemini', 'cursor', 'grok', 'antigravity']),
+  provider: z.string().regex(CUSTOM_PROVIDER_NAME_PATTERN),
   created_at: finiteTimestamp,
 };
 const workerLaunchBinaryAttestationFailureSchema = z.object({
@@ -85,7 +86,7 @@ export function parseWorkerLaunchBinaryAttestationFailure(value: unknown): {
   team_name: string;
   worker_name: string;
   pane_id: string;
-  provider: 'claude' | 'codex' | 'gemini' | 'cursor' | 'grok' | 'antigravity';
+  provider: string;
   created_at: string;
   kind: 'worker_launch_binary_attestation_failed';
   error: string;
