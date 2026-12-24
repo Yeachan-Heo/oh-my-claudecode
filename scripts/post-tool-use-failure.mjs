@@ -493,6 +493,13 @@ async function main() {
       } catch { /* best-effort */ }
     }
 
+    // Session journal (OMC_COMPACT_STATE=1): the error goes to the journal too, without Jev (see session-journal.mjs).
+    if (process.env.OMC_COMPACT_STATE === '1' && !data?.is_interrupt) {
+      try {
+        (await import('./lib/session-journal.mjs')).recordToolEvent('failure', maskedData, await resolveOmcStateRoot(data.cwd || data.directory || process.cwd()));
+      } catch { /* never breaks the hook */ }
+    }
+
     // Official SDK fields (snake_case)
     const toolName = data.tool_name || '';
     const toolInput = data.tool_input;

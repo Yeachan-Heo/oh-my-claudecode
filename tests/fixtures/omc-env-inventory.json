@@ -262,6 +262,10 @@
       "class": "public"
     },
     {
+      "name": "OMC_COMPACT_STATE",
+      "class": "public"
+    },
+    {
       "name": "OMC_COMPUTER",
       "class": "public"
     },

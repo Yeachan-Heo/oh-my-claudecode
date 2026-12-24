@@ -61,6 +61,7 @@ import { atomicWriteFileSync } from './atomic-write.mjs';
 import { renderBinding } from './jev-binding.mjs';
 import { maskSecrets } from './jev-mask.mjs';
 import { cleanForJevLong } from './jev-series-mask.mjs';
+import { unwrapSecretProxy } from './secret-substitute.mjs';
 import { CHECKPOINT_MAX_AGE_MS, claimPreCompactCheckpointRestore, preparePreCompactCheckpointRestore } from './precompact-restore.mjs';
 import { transcriptAgent } from './jev-task-list.mjs';
 
@@ -83,9 +84,9 @@ const ARCHIVE_DOOMED = '.removing';
 // The file of a session directory that every compaction with the archive touches (the module's ARCHIVE_MARKER).
 const ARCHIVE_MARKER = '.compaction';
 const FILE_TOOLS = new Set(['Write', 'Edit', 'MultiEdit', 'NotebookEdit']);
-const SHELL_TOOLS = new Set(['Bash', 'PowerShell']);
+export const SHELL_TOOLS = new Set(['Bash', 'PowerShell']);
 // git subcommands that change the repository or its remote (status, log and diff are not worth a line).
-const GIT_CHANGE = /\bgit(?:\.exe)?(?:\s+(?:-C\s+(?:"[^"]*"|'[^']*'|\S+)|-c\s+\S+|--[a-z-]+(?:=\S+)?))*\s+(commit|push|pull|fetch|merge|rebase|reset|checkout|switch|restore|add|rm|mv|stash|tag|cherry-pick|revert|apply|am|worktree|clone|init|branch\s+(?:-[dDmMcC]\b|--delete|--move|[^-\s]))/;
+export const GIT_CHANGE = /\bgit(?:\.exe)?(?:\s+(?:-C\s+(?:"[^"]*"|'[^']*'|\S+)|-c\s+\S+|--[a-z-]+(?:=\S+)?))*\s+(commit|push|pull|fetch|merge|rebase|reset|checkout|switch|restore|add|rm|mv|stash|tag|cherry-pick|revert|apply|am|worktree|clone|init|branch\s+(?:-[dDmMcC]\b|--delete|--move|[^-\s]))/;
 const MODULE_FILE = join(dirname(dirname(dirname(fileURLToPath(import.meta.url)))), 'hooks', 'jev-compaction.mjs');
 
 // The context window, in tokens, at which the registry limits above apply as they are.
@@ -197,10 +198,15 @@ export function errorKey(tool, input) {
   const i = input && typeof input === 'object' ? input : {};
   if (typeof i.file_path === 'string') return i.file_path;
   if (typeof i.notebook_path === 'string') return i.notebook_path;
-  if (typeof i.command === 'string') return i.command.replace(/^\s*(?:[A-Za-z_][A-Za-z0-9_]*=\S*\s+)*/, '').trim().split(/\s+/).slice(0, 2).join(' ');
+  if (typeof i.command === 'string') return unwrapSecretProxy(i.command).replace(/^\s*(?:[A-Za-z_][A-Za-z0-9_]*=\S*\s+)*/, '').trim().split(/\s+/).slice(0, 2).join(' ');
   if (typeof i.url === 'string') return i.url;
   if (typeof i.pattern === 'string') return `${i.pattern} ${i.path ?? ''}`.trim();
   return `${tool} ${responseText(i).slice(0, 100)}`;
+}
+
+/** The stored form of errorKey: a digest, because the key can hold a URL credential or a command's secret and it stays in a file of the state directory. */
+export function errorDigest(tool, input) {
+  return createHash('sha256').update(errorKey(tool, input)).digest('hex');
 }
 
 /**
@@ -214,41 +220,56 @@ export function recordCompactionState(kind, data, env = process.env, listRecord 
     const tool = String(data.tool_name || data.toolName || '');
     const rawInput = data.tool_input ?? data.toolInput;
     const input = rawInput && typeof rawInput === 'object' ? rawInput : {};
+    const key = errorDigest(tool, input);
     const path = registryPath(sessionId, data.agent_id || data.agentId, env);
     const marker = path.replace(/\.jsonl$/, '.open-error.json');
-    const events = [];
-    // The key is kept as a digest: it can hold a URL credential or a command's secret, and the file stays in the state directory.
-    const key = createHash('sha256').update(errorKey(tool, input)).digest('hex');
-    if (kind === 'failure') {
-      const what = input.command ?? input.file_path ?? input.url ?? input.pattern ?? responseText(input);
-      events.push({ t: 'error', tool, key, input: oneLine(maskSecrets(what), 160), text: oneLine(maskSecrets(data.error ?? responseText(data.tool_response)), 300) });
-      writeAtomic(marker, JSON.stringify({ tool, key }));
-    } else {
-      if (existsSync(marker)) {
-        const open = readJson(marker, null);
-        if (open && open.tool === tool && open.key === key) { events.push({ t: 'ok' }); try { rmSync(marker, { force: true }); } catch { /* resolved next time */ } }
-      }
-      if (FILE_TOOLS.has(tool)) {
-        const file = input.file_path || input.notebook_path;
-        if (typeof file === 'string' && file) events.push({ t: 'file', v: file });
-      } else if (SHELL_TOOLS.has(tool) && typeof input.command === 'string' && GIT_CHANGE.test(input.command)) {
-        events.push({ t: 'git', v: oneLine(maskSecrets(input.command, { keepGitHashes: true }), 200) });
-      } else if (tool === 'TodoWrite' && Array.isArray(input.todos)) {
-        events.push({ t: 'tasks', v: input.todos.filter((x) => x && x.status !== 'completed').slice(0, taskRecordCap(env)).map((x) => ({ text: taskText(x.content ?? x.activeForm), status: String(x.status ?? '') })) });
-      } else if (/(^|__)update_plan$/.test(tool) && Array.isArray(input.items)) {
-        events.push({ t: 'tasks', v: input.items.filter((x) => x && x.status !== 'completed').slice(0, taskRecordCap(env)).map((x) => ({ text: taskText(x.content), status: String(x.status ?? '') })) });
-      } else if (/(^|__)task_list$/.test(tool) && Array.isArray(listRecord?.items)) {
-        events.push({ t: 'tasks', v: listRecord.items.filter((x) => x && x.status !== 'completed').slice(0, taskRecordCap(env)).map((x) => ({ text: taskText(x.content), status: String(x.status ?? '') })) });
-      } else if (tool === 'TaskCreate' && (input.subject || input.description)) {
-        events.push({ t: 'task+', id: taskIdOf(data.tool_response) ?? null, text: taskText(input.subject || input.description) });
-      } else if (tool === 'TaskUpdate' && input.taskId !== undefined) {
-        events.push({ t: 'task~', id: String(input.taskId), status: String(input.status ?? ''), ...(input.subject ? { text: taskText(input.subject) } : {}) });
-      }
-    }
+    const open = existsSync(marker) ? readJson(marker, null) : null;
+    const events = deriveCompactionEvents(kind, data, env, listRecord, open);
+    if (kind === 'failure') writeAtomic(marker, JSON.stringify({ tool, key }));
+    else if (open && open.tool === tool && open.key === key) { try { rmSync(marker, { force: true }); } catch { /* resolved next time */ } }
     if (!events.length) return;
     mkdirSync(dirname(path), { recursive: true });
     appendRegularFile(path, events.map((ev) => JSON.stringify(ev)).join('\n') + '\n');
   } catch { /* the registry never breaks a hook */ }
+}
+
+/**
+ * The registry events of one PostToolUse ("post") or PostToolUseFailure ("failure") input, as a pure function: no file is read or
+ * written. `openError` is the open error of this input's tool and key as `{tool, key}` (key: errorDigest) or null: a post that resolves it gives an `ok`
+ * event. `listRecord` is the task list of the agent after a list call (see recordListCall in jev-task-list.mjs), or null: the open
+ * tasks of that list are the tasks event of the call. The session journal (session-journal.mjs) uses the same events, so files,
+ * git and tasks count the same in both.
+ */
+export function deriveCompactionEvents(kind, data, env = process.env, listRecord = null, openError = null) {
+  if (!data) return [];
+  const tool = String(data.tool_name || data.toolName || '');
+  const rawInput = data.tool_input ?? data.toolInput;
+  const input = rawInput && typeof rawInput === 'object' ? rawInput : {};
+  const key = errorDigest(tool, input);
+  const events = [];
+  if (kind === 'failure') {
+    const what = input.command ?? input.file_path ?? input.url ?? input.pattern ?? responseText(input);
+    events.push({ t: 'error', tool, key, input: oneLine(maskSecrets(what), 160), text: oneLine(maskSecrets(data.error ?? responseText(data.tool_response)), 300) });
+    return events;
+  }
+  if (openError && openError.tool === tool && openError.key === key) events.push({ t: 'ok' });
+  if (FILE_TOOLS.has(tool)) {
+    const file = input.file_path || input.notebook_path;
+    if (typeof file === 'string' && file) events.push({ t: 'file', v: file });
+  } else if (SHELL_TOOLS.has(tool) && typeof input.command === 'string' && GIT_CHANGE.test(input.command)) {
+    events.push({ t: 'git', v: oneLine(maskSecrets(input.command, { keepGitHashes: true }), 200) });
+  } else if (tool === 'TodoWrite' && Array.isArray(input.todos)) {
+    events.push({ t: 'tasks', v: input.todos.filter((x) => x && x.status !== 'completed').slice(0, taskRecordCap(env)).map((x) => ({ text: taskText(x.content ?? x.activeForm), status: String(x.status ?? '') })) });
+  } else if (/(^|__)update_plan$/.test(tool) && Array.isArray(input.items)) {
+    events.push({ t: 'tasks', v: input.items.filter((x) => x && x.status !== 'completed').slice(0, taskRecordCap(env)).map((x) => ({ text: taskText(x.content), status: String(x.status ?? '') })) });
+  } else if (/(^|__)task_list$/.test(tool) && Array.isArray(listRecord?.items)) {
+    events.push({ t: 'tasks', v: listRecord.items.filter((x) => x && x.status !== 'completed').slice(0, taskRecordCap(env)).map((x) => ({ text: taskText(x.content), status: String(x.status ?? '') })) });
+  } else if (tool === 'TaskCreate' && (input.subject || input.description)) {
+    events.push({ t: 'task+', id: taskIdOf(data.tool_response) ?? null, text: taskText(input.subject || input.description) });
+  } else if (tool === 'TaskUpdate' && input.taskId !== undefined) {
+    events.push({ t: 'task~', id: String(input.taskId), status: String(input.status ?? ''), ...(input.subject ? { text: taskText(input.subject) } : {}) });
+  }
+  return events;
 }
 
 /** The registry folded from its event file: {files, git, tasks, error}, its lists within `budgets`, or undefined without a file. */
@@ -588,6 +609,18 @@ function claim(entries, data, now) {
   return fresh.find((x) => x.record.agent_id === null || x.record.agent_id === undefined) || fresh[0];
 }
 
+/**
+ * The agent of the compaction record SessionStart claims (see claim), null for the main thread or when none is claimed. The session journal
+ * names its agent by this when the SessionStart names none. Reads the spool only: afterSessionStart claims the record again.
+ */
+export function claimedCompactionAgent(data, env = process.env) {
+  const sessionId = data?.session_id || data?.sessionId;
+  // The same switches as the registry path of session-start (jevCompactionAfterSessionStart): without them no record is claimed.
+  if (!sessionId || data.source !== 'compact' || !(env.OMC_JEV || '').includes('compaction') || !compactionEnabled(env)) return null;
+  const claimed = claim(readSpool(join(stateDirOf(env), 'compaction-spool'), sessionId), data, Date.now());
+  return claimed?.record.agent_id ?? null;
+}
+
 // The owner's prohibitions a SessionStart after a compaction puts back into the context (the module writes them, see hooks/jev-compaction.mjs keepBinding).
 const bindingOn = (env) => String(env.OMC_JEV_COMPACT_BINDING ?? '').trim() === 'active';
 // The binding file of the claimed record: read and removed here, whatever it holds; its blocks count only when its ts is the record's.
@@ -606,9 +639,11 @@ const removedAfterJev = (record) => record.cascade_dropped > 0 || Boolean(record
  * {context?, systemMessage?} for the hook output. `logDir` is the Jev log directory of the session's
  * state root (where shadow.jsonl goes). `writers` (optional) is the text cleaning module of the hook: with it
  * the changed files in the registry text are written exactly (see renderRegistry). `omcRoot` (optional) is the state root of the
- * session, where a Jev checkpoint is restored with OMC_JEV_CHECKPOINT=active.
+ * session, where a Jev checkpoint is restored with OMC_JEV_CHECKPOINT=active. `journal` is true when the session journal's
+ * block (session-journal.mjs) goes into the same context: the registry text then stays out, since the block carries the same events.
+ * `registryDue` (in the result, after a compaction) says whether the registry rule wants the work state in the context at all.
  */
-export function afterSessionStart(data, { logDir, writers, omcRoot } = {}, env = process.env) {
+export function afterSessionStart(data, { logDir, writers, omcRoot, journal = false } = {}, env = process.env) {
   try {
     if (!compactionEnabled(env)) return {};
     const sessionId = data?.session_id || data?.sessionId;
@@ -634,9 +669,11 @@ export function afterSessionStart(data, { logDir, writers, omcRoot } = {}, env =
         rows.push({ ts: new Date(now).toISOString(), point: POINT, event: 'module_missing', session_id: sessionId, agent_id: data.agent_id ?? null, agent_type: data.agent_type ?? null });
         if (noteMissing(stateDir, now)) out.systemMessage = MISSING_MESSAGE;
       }
-      if (!claimed || claimed.record.result !== 'jev' || removedAfterJev(claimed.record)) {
+      const due = !claimed || claimed.record.result !== 'jev' || removedAfterJev(claimed.record);
+      if (journal) out.registryDue = due;
+      if (due) {
         const budgets = registryByWindowOn(env) && claimed ? registryBudgets(claimed.record.window) : undefined;
-        const text = renderRegistry(sessionId, agent, env, writers, budgets, { afterJev: claimed?.record.result === 'jev' });
+        const text = journal ? '' : renderRegistry(sessionId, agent, env, writers, budgets, { afterJev: claimed?.record.result === 'jev' });
         // The owner's prohibitions go after the registry text, in the same context, after an empty line.
         const binding = claimed && bindingOn(env) ? takeBinding(sessionId, claimed.record, env) : '';
         const context = [text, binding].filter(Boolean).join('\n\n');
@@ -646,6 +683,9 @@ export function afterSessionStart(data, { logDir, writers, omcRoot } = {}, env =
         const restored = restoreJevCheckpoint(sessionId, env, omcRoot, writers);
         if (restored) out.context = restored;
       }
+    } else if (journal && claimed?.record.event === 'cut') {
+      // A /cut keeps the registry out of the context, so the session journal's block stays out too (the same rule).
+      out.registryDue = false;
     }
     if (appendRows(target, rows, env)) {
       for (const x of merged) { try { rmSync(join(spoolDir, x.name), { force: true }); } catch { /* moved twice at worst */ } }

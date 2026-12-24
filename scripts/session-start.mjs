@@ -1215,6 +1215,7 @@ function selectSessionStartSections(messages, isStable = null) {
     /\[MODEL ROUTING OVERRIDE/,
     /\[AUTOPILOT MODE RESTORED\]/,
     /\[RALPH LOOP RESTORED\]/,
+    /\[OMC: work state from before the compaction, session journal\]/,
     /\[PROJECT MEMORY\]/,
     /\[AUTO MEMORY\]/,
     /\[SESSION AUDIT\]/,
@@ -1897,11 +1898,11 @@ async function checkHudInstallation(retryCount = 0) {
  * mentions the opt-in point `compaction`; any failure leaves session start unchanged.
  * Returns {context?, systemMessage?}.
  */
-async function jevCompactionAfterSessionStart(data, logDirOf, omcRoot) {
+async function jevCompactionAfterSessionStart(data, logDirOf, omcRoot, journal = false) {
   if (!(process.env.OMC_JEV || '').includes('compaction')) return {};
   try {
     const { afterSessionStart } = await import(pathToFileURL(join(__dirname, 'lib', 'jev-compaction-state.mjs')).href);
-    return afterSessionStart(data, { logDir: process.env.OMC_JEV_LOG_DIR || logDirOf(), writers: contextText ?? undefined, omcRoot }) || {};
+    return afterSessionStart(data, { logDir: process.env.OMC_JEV_LOG_DIR || logDirOf(), writers: contextText ?? undefined, omcRoot, journal }) || {};
   } catch {
     return {};
   }
@@ -1915,6 +1916,34 @@ async function jevCompactionAfterSessionStart(data, logDirOf, omcRoot) {
 function retiredAgentPreflightNotice(env = process.env) {
   if (String(env.OMC_AGENT_PREFLIGHT_CONTEXT_THRESHOLD ?? '').trim() === '') return null;
   return '[omc] OMC_AGENT_PREFLIGHT_CONTEXT_THRESHOLD is retired and has no effect: the agent-spawn preflight context gate was removed. Use OMC_CONTEXT_GUARD_THRESHOLD for context-guard-stop instead (see docs/HOOKS.md).';
+}
+
+/**
+ * The session journal's block after a compaction (scripts/lib/session-journal.mjs, OMC_COMPACT_STATE=1), of the agent this SessionStart is for
+ * (journalAgentOf: the transcript's or the SessionStart's agent, else the agent of the compaction record it claims). '' when the session has
+ * no rows; any failure leaves session start unchanged.
+ */
+async function journalStateBlock(omcRoot, sessionId, data) {
+  try {
+    const { journalAgentOf, journalBlock } = await import(pathToFileURL(join(__dirname, 'lib', 'session-journal.mjs')).href);
+    const { claimedCompactionAgent } = await import(pathToFileURL(join(__dirname, 'lib', 'jev-compaction-state.mjs')).href);
+    return journalBlock(omcRoot, sessionId, journalAgentOf(data, claimedCompactionAgent(data)));
+  } catch {
+    return '';
+  }
+}
+
+/**
+ * Retention of the session journal (scripts/lib/session-journal.mjs): the files of sessions idle for 30 days; loaded only when a journal exists.
+ */
+async function pruneSessionJournalsAtStart(omcRoot) {
+  if (!existsSync(join(omcRoot, 'state', 'session-journal'))) return;
+  try {
+    const { pruneSessionJournals } = await import(pathToFileURL(join(__dirname, 'lib', 'session-journal.mjs')).href);
+    pruneSessionJournals(omcRoot);
+  } catch {
+    // Retention is advisory: session start goes on.
+  }
 }
 
 /**
@@ -2350,8 +2379,15 @@ async function main() {
       if (readDedupEnabled() && noWorkspaceSessionId && ['compact', 'clear', 'resume', 'fork'].includes(data.source)) {
         await clearReadDedupSession(rawDirectory, noWorkspaceSessionId);
       }
+      // The session journal of a session outside a repository lives under the state root its hooks resolved for that directory. With the
+      // switch off nothing here is read or pruned, as before.
+      const looseOmcRoot = process.env.OMC_COMPACT_STATE === '1' ? await resolveOmcStateRoot(rawDirectory) : null;
+      if (looseOmcRoot) await pruneSessionJournalsAtStart(looseOmcRoot);
+      const journalText = looseOmcRoot && data.source === 'compact' && noWorkspaceSessionId
+        ? await journalStateBlock(looseOmcRoot, noWorkspaceSessionId, data)
+        : '';
       // Jev compaction needs no workspace: a session outside a repository compacts too.
-      const compaction = await jevCompactionAfterSessionStart(data, () => join(unscopedOmcRoot, 'state', 'jev'), unscopedOmcRoot);
+      const compaction = await jevCompactionAfterSessionStart(data, () => join(unscopedOmcRoot, 'state', 'jev'), unscopedOmcRoot, journalText !== '');
       const guardMessage = await jevDeliveryGuardAtSessionStart(data);
       const noWorkspaceMessage = boundMessages(cleanBlock([compaction.systemMessage, guardMessage].filter(Boolean).join('\n')));
       // validateCwd stops before HOME, which can itself be a checkout. Resolve
@@ -2359,7 +2395,12 @@ async function main() {
       const advisories = await absorbedAdvisoryMessages({ directory: rawDirectory }, data.session_id || data.sessionId || '');
       // Finished media jobs live under the state root the media tool writes to, the one the workspace path resolves.
       const mediaBlock = isTopLevelSession(data) && mediaGroupEnabled() ? await mediaStartBlock(await resolveOmcStateRoot(rawDirectory)) : null;
-      const beforeMedia = [outsidePendingBlock, compaction.context ? cleanBlock(compaction.context) : '', ...advisories].filter(Boolean);
+      const beforeMedia = [
+        outsidePendingBlock,
+        compaction.context ? cleanBlock(compaction.context) : '',
+        journalText && compaction.registryDue !== false ? cleanBlock(journalText) : '',
+        ...advisories,
+      ].filter(Boolean);
       // The project references do not need a workspace: their clones are started here too (OMC_REFERENCES=1).
       const afterMedia = [await whatsNewNoticeMessage(), referencesMessage(rawDirectory)].filter(Boolean);
       // The media notice is delivered only when it fits the final context, as in the workspace path.
@@ -2406,6 +2447,8 @@ async function main() {
         // Retention is advisory: session start goes on.
       }
     }
+    // Retention of the session journal (scripts/lib/session-journal.mjs): the files of sessions idle for 30 days; loaded only when a journal exists.
+    await pruneSessionJournalsAtStart(omcRoot);
     // Hook integrity (OMC_HOOK_INTEGRITY): store the baseline of this plugin version when none exists or the version changed. The baseline
     // lives in integrityStateDir() (OMC_STATE_DIR, else ~/.omc), so it does not depend on the project.
     if (hookIntegrityMode(process.env)) {
@@ -2476,8 +2519,14 @@ async function main() {
 
     // Jev compaction (opt-in point `compaction`): move the hooks module's records to
     // compaction.jsonl; after a compaction that used the built-in summary, add the work-state registry.
-    const compaction = await jevCompactionAfterSessionStart(data, () => join(omcRoot, 'state', 'jev'), omcRoot);
+    // Session journal (OMC_COMPACT_STATE=1, see scripts/lib/session-journal.mjs): after a compaction its block replaces the registry text.
+    // The block goes in only where the registry rule would have put the work state in (compaction.registryDue).
+    const journalText = data.source === 'compact' && sessionId && process.env.OMC_COMPACT_STATE === '1'
+      ? await journalStateBlock(omcRoot, sessionId, data)
+      : '';
+    const compaction = await jevCompactionAfterSessionStart(data, () => join(omcRoot, 'state', 'jev'), omcRoot, journalText !== '');
     if (compaction.context) messages.push(`<session-restore>\n\n${cleanBlock(compaction.context)}\n\n</session-restore>\n\n---\n`);
+    if (journalText && compaction.registryDue !== false) messages.push(`<session-restore>\n\n${cleanBlock(journalText)}\n\n</session-restore>\n\n---\n`);
     // After /clear: the verdict of the last premise audit, shown once (session-audit-verdict.mjs writes the pointer).
     // The pointer is committed only after the complete block survives the final context budget (see below).
     let auditBlock = null;
@@ -2509,7 +2558,9 @@ async function main() {
     const factsDelivered = factsClaim ? fitStartBlocks(messages, [factsClaim], resolveSessionStartContextBudget()) : [];
     if (factsDelivered.length > 0) messages = [...messages, ...factsDelivered];
     // Opt-in task list (OMC_TASK_LIST=1): after a compaction or a resume the open tasks of this agent go back into the context, once.
-    let listLineAdded = (compaction.context || '').includes('Open tasks: ');
+    // The session journal's block, when it went in, carries the open tasks too.
+    let listLineAdded = (compaction.context || '').includes('Open tasks: ')
+      || (compaction.registryDue !== false && /^Open tasks:$/m.test(journalText));
     if (process.env.OMC_TASK_LIST === '1' && (data.source === 'compact' || data.source === 'resume') && sessionId && !listLineAdded) {
       try {
         const lib = await import(pathToFileURL(join(__dirname, 'lib', 'jev-task-list.mjs')).href);
