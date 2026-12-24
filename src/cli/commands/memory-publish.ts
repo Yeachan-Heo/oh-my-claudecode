@@ -6,7 +6,8 @@ import { resolve } from 'node:path';
 import type { Command } from 'commander';
 import { listPages, readPage } from '../../hooks/wiki/storage.js';
 import { claimDrain, releaseDrain } from '../../features/memory-publish/drainer.js';
-import { OBSIDIAN_MAX_PAGES, publishObsidianPages, type ObsidianPage } from '../../features/memory-publish/obsidian.js';
+import { OBSIDIAN_MAX_PAGES, publishObsidianPages, type ObsidianPage, type ObsidianPublishResult } from '../../features/memory-publish/obsidian.js';
+import { projectSegment } from '../../features/memory-publish/queue.js';
 import { runMemoryPublishDrain } from '../../features/memory-publish/run.js';
 
 function errorMessage(error: unknown): string {
@@ -31,27 +32,42 @@ export async function memoryPublishObsidianCommand(options: MemoryPublishObsidia
     if (options.vault === undefined) throw new Error('--vault <absolute path> is required');
     if (options.source === undefined) throw new Error('--source <label> is required');
     const project = projectRootOf(options.project);
-    const names = options.pages === undefined
-      ? listPages(project)
-      : options.pages.split(',').map(name => name.trim()).filter(Boolean);
-    if (names.length < 1 || names.length > OBSIDIAN_MAX_PAGES) {
-      throw new Error(`publish 1 to ${OBSIDIAN_MAX_PAGES} pages per call (got ${names.length})`);
-    }
+    const vault = options.vault;
+    const source = options.source;
     const projectName = project.split(/[\\/]/).filter(Boolean).pop() ?? project;
-    const pages: ObsidianPage[] = names.map(name => {
+    const projectFolder = projectSegment(project);
+    const pagesOf = (names: string[]): ObsidianPage[] => names.map(name => {
       const page = readPage(project, name);
       if (page === null) throw new Error(`no readable wiki page ${name}`);
       return {
         key: page.filename,
         title: page.frontmatter.title,
         project: projectName,
+        projectFolder,
         body: page.content,
         tags: page.frontmatter.tags,
         sources: page.frontmatter.sources,
         created: page.frontmatter.created,
       };
     });
-    const result = publishObsidianPages(options.vault, options.source, pages);
+    const result: ObsidianPublishResult = { created: [], skipped: [] };
+    const publish = (names: string[]): void => {
+      const part = publishObsidianPages(vault, source, pagesOf(names));
+      result.created.push(...part.created);
+      result.skipped.push(...part.skipped);
+    };
+    if (options.pages === undefined) {
+      // Without --pages every page of the project is published, in batches of the most one call takes.
+      const names = listPages(project);
+      if (names.length === 0) throw new Error('the project has no wiki pages to publish');
+      for (let start = 0; start < names.length; start += OBSIDIAN_MAX_PAGES) publish(names.slice(start, start + OBSIDIAN_MAX_PAGES));
+    } else {
+      const names = options.pages.split(',').map(name => name.trim()).filter(Boolean);
+      if (names.length < 1 || names.length > OBSIDIAN_MAX_PAGES) {
+        throw new Error(`publish 1 to ${OBSIDIAN_MAX_PAGES} pages per call (got ${names.length})`);
+      }
+      publish(names);
+    }
     console.log(JSON.stringify(result));
     return 0;
   } catch (error) {
@@ -95,7 +111,7 @@ export function registerMemoryPublishCommands(memoryCmd: Command): void {
     .description('Write the project wiki pages as notes into an Obsidian vault; existing notes are skipped')
     .requiredOption('--vault <path>', 'The vault folder (absolute; it must hold a .obsidian directory)')
     .requiredOption('--source <label>', 'A label for this computer: lowercase letters, digits, underscores, hyphens')
-    .option('--pages <names>', `Wiki filenames to publish, comma-separated (1 to ${OBSIDIAN_MAX_PAGES}); default: all pages`)
+    .option('--pages <names>', `Wiki filenames to publish, comma-separated (1 to ${OBSIDIAN_MAX_PAGES}); default: all pages, in batches`)
     .option('--project <dir>', 'Project directory (default: the current one)')
     .action(async (options: MemoryPublishObsidianOptions) => {
       process.exitCode = await memoryPublishObsidianCommand(options);

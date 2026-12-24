@@ -8,7 +8,7 @@ import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { basename } from 'node:path';
 import type { PublishResult, PublishSink } from './drain.js';
-import type { PublishEntry } from './queue.js';
+import { projectSegment, type PublishEntry } from './queue.js';
 
 /** One `gbrain put` may run this long before it is killed and retried. */
 export const GBRAIN_REQUEST_TIMEOUT_MS = 30_000;
@@ -23,6 +23,8 @@ const SLUG_SEGMENT = /^[\p{L}\p{N}_][\p{L}\p{N}._-]*$/u;
 const ALREADY_PRESENT = new Set(['revision_required', 'idempotency_conflict']);
 /** Start errors that will not change by waiting: the sink stops. */
 const NOT_STARTED = new Set(['ENOENT', 'ENOTDIR', 'EACCES']);
+/** Refusals of the page content itself: the entry is skipped and the sink goes on. Any other failure stops the sink. */
+const CONTENT_REFUSAL = /slug|content|frontmatter|validation|too_large/i;
 
 export interface GbrainCommandResult {
   exitCode: number | null;
@@ -106,7 +108,7 @@ function projectPage(project: string, prefix: string): GbrainPage {
 function observationPage(entry: PublishEntry, prefix: string, sourceId: string): GbrainPage {
   const link = `[[${projectPage(entry.project, prefix).slug}]]`;
   const title = oneLine(entry.title) || entry.key;
-  const slug = `${prefix}/obs/${slugSegment(sourceId, 'source')}/${slugSegment(entry.key.replace(/\.md$/, ''), 'page')}`;
+  const slug = `${prefix}/obs/${slugSegment(sourceId, 'source')}/${projectSegment(entry.project)}/${slugSegment(entry.key.replace(/\.md$/, ''), 'page')}`;
   const body = entry.body.trimEnd();
   const text = [
     '---',
@@ -173,11 +175,13 @@ function classifyPut(result: GbrainCommandResult, sentExtendedFlags: boolean): P
       || /locked|busy|timeout|ECONNRESET|EAGAIN/i.test(`${message}\n${result.stderr}`)) {
     return { kind: 'retry', reason, retryAfterMs: retryAfter };
   }
-  return { kind: 'skip', reason };
+  // A failure that is not about the page stops the sink, so the entries stay queued; the page itself is skipped.
+  if (CONTENT_REFUSAL.test(`${code ?? ''} ${message}`)) return { kind: 'skip', reason };
+  return { kind: 'stop', reason };
 }
 
-/** Runs one command without a shell. The page goes on stdin; output is kept up to a fixed size. */
-export function runGbrainCommand(bin: string, args: string[], stdin: string): Promise<GbrainCommandResult> {
+/** Runs one command without a shell. The page goes on stdin; output is kept up to a fixed size. The command is killed after timeoutMs. */
+export function runGbrainCommand(bin: string, args: string[], stdin: string, timeoutMs = GBRAIN_REQUEST_TIMEOUT_MS): Promise<GbrainCommandResult> {
   return new Promise(resolve => {
     let child: ReturnType<typeof spawn>;
     try {
@@ -211,7 +215,7 @@ export function runGbrainCommand(bin: string, args: string[], stdin: string): Pr
     timer = setTimeout(() => {
       child.kill('SIGKILL');
       finish({ exitCode: null, ...text(), timedOut: true });
-    }, GBRAIN_REQUEST_TIMEOUT_MS);
+    }, timeoutMs);
     child.stdout?.on('data', (chunk: Buffer) => { stdoutBytes = keep(stdout, stdoutBytes, chunk); });
     child.stderr?.on('data', (chunk: Buffer) => { stderrBytes = keep(stderr, stderrBytes, chunk); });
     child.on('error', (error: NodeJS.ErrnoException) => {

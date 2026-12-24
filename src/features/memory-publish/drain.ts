@@ -28,9 +28,16 @@ export type PublishResult =
   | { kind: 'retry'; reason: string; retryAfterMs?: number }
   | { kind: 'stop'; reason: string };
 
+/**
+ * Records a sink's progress on an entry in its queue file at once, so a pass that dies in the middle leaves the progress for the next pass.
+ * Only the fields of the patch change; a patch value of undefined removes the field.
+ */
+export type PublishProgress = (patch: { notionPage?: string }) => void;
+
 export interface PublishSink {
   readonly name: PublishSinkName;
-  publish(entry: PublishEntry): Promise<PublishResult>;
+  /** `progress` is given by the drain; a call without it keeps nothing between attempts. */
+  publish(entry: PublishEntry, progress?: PublishProgress): Promise<PublishResult>;
 }
 
 export interface DrainOptions {
@@ -74,7 +81,11 @@ export async function drainPublishQueue(project: string, sinks: PublishSink[], o
     outcomes.set(sink.name, finished);
     for (const [name, entry] of entries) {
       if (!entry.sinks.includes(sink.name)) continue;
-      const outcome = await publishWithRetry(sink, entry, maxRetries, sleep, log);
+      const progress: PublishProgress = patch => {
+        Object.assign(entry, patch);
+        atomicWriteFileSync(join(dir, name), `${JSON.stringify(entry)}\n`);
+      };
+      const outcome = await publishWithRetry(sink, entry, maxRetries, sleep, log, progress);
       if (outcome.kind === 'stop') {
         report.stopped[sink.name] = outcome.reason;
         log(`[memory-publish] ${sink.name} stopped: ${outcome.reason}; the remaining entries stay queued`);
@@ -106,18 +117,19 @@ async function publishWithRetry(
   maxRetries: number,
   sleep: (ms: number) => Promise<void>,
   log: (line: string) => void,
+  progress: PublishProgress,
 ): Promise<{ kind: 'done' } | { kind: 'skip' } | { kind: 'stop'; reason: string }> {
   for (let attempt = 0; ; attempt++) {
-    const result = await sink.publish(entry);
+    const result = await sink.publish(entry, progress);
     if (result.kind === 'done') return { kind: 'done' };
     if (result.kind === 'stop') return { kind: 'stop', reason: result.reason };
     if (result.kind === 'skip') {
       log(`[memory-publish] ${sink.name} skipped ${entry.key}: ${result.reason}`);
       return { kind: 'skip' };
     }
+    // The entry stays queued: the sink stops, and the next drain tries the entry again.
     if (attempt >= maxRetries) {
-      log(`[memory-publish] ${sink.name} gave up on ${entry.key} after ${maxRetries} retries: ${result.reason}`);
-      return { kind: 'skip' };
+      return { kind: 'stop', reason: `gave up on ${entry.key} after ${maxRetries} retries: ${result.reason}` };
     }
     const backoff = Math.min(PUBLISH_BASE_BACKOFF_MS * 2 ** attempt, PUBLISH_MAX_BACKOFF_MS);
     await sleep(result.retryAfterMs !== undefined ? Math.min(result.retryAfterMs, PUBLISH_MAX_RETRY_AFTER_MS) : backoff);

@@ -114,6 +114,20 @@ describe('enqueuePublish', () => {
     expect(queued.sinks).toEqual(['obsidian', 'gbrain']);
   });
 
+  it('does not queue a page imported from gbrain for gbrain, and still queues it for the other sinks', () => {
+    vi.stubEnv('OMC_MEMORY_PUBLISH_GBRAIN', '1');
+    enqueuePublish(project, [entry('imported.md', { sources: ['import:gbrain:0123456789ab'] }), entry('own.md')]);
+    const queued = listPublishQueue(project).map(name => JSON.parse(readFileSync(join(publishQueueDir(project), name), 'utf8')) as PublishEntry);
+    expect(Object.fromEntries(queued.map(item => [item.key, item.sinks]))).toEqual({ 'imported.md': ['obsidian'], 'own.md': ['obsidian', 'gbrain'] });
+  });
+
+  it('queues nothing for a gbrain page when gbrain is its only sink', () => {
+    vi.stubEnv('OMC_MEMORY_PUBLISH_OBSIDIAN_VAULT', '');
+    vi.stubEnv('OMC_MEMORY_PUBLISH_GBRAIN', '1');
+    enqueuePublish(project, [entry('imported.md', { sources: ['import:gbrain:0123456789ab'] })]);
+    expect(listPublishQueue(project)).toEqual([]);
+  });
+
   it('keeps 50 entries written in parallel batches, one file per entry', () => {
     for (let batch = 0; batch < 5; batch++) {
       enqueuePublish(project, Array.from({ length: 10 }, (_, index) => entry(`page-${batch}-${index}.md`)));
@@ -135,6 +149,20 @@ describe('enqueuePublish', () => {
 });
 
 describe('drainPublishQueue', () => {
+  it('writes a sink progress into the queue file during the pass, so the next pass finds it', async () => {
+    enqueuePublish(project, [entry('a.md')]);
+    const sink: PublishSink = {
+      name: 'obsidian',
+      async publish(_item, progress) {
+        progress?.({ notionPage: 'page-9' });
+        return { kind: 'stop', reason: 'paused for the test' };
+      },
+    };
+    await drainPublishQueue(project, [sink], { sleep: noSleep, log: () => {} });
+    const [name] = listPublishQueue(project);
+    expect(JSON.parse(readFileSync(join(publishQueueDir(project), name), 'utf8')).notionPage).toBe('page-9');
+  });
+
   it('publishes every entry once and empties the queue', async () => {
     enqueuePublish(project, [entry('a.md'), entry('b.md')]);
     const sink = fakeSink('obsidian');
@@ -153,15 +181,16 @@ describe('drainPublishQueue', () => {
     expect(listPublishQueue(project)).toEqual([]);
   });
 
-  it('honours Retry-After and gives up after the retry limit', async () => {
+  it('honours Retry-After, then stops the sink and keeps the entry queued once the retries are spent', async () => {
     enqueuePublish(project, [entry('a.md')]);
     const hint: PublishResult = { kind: 'retry', reason: 'slow', retryAfterMs: 0 };
     const sink = fakeSink('obsidian', Array.from({ length: 10 }, () => hint));
     const waits: number[] = [];
-    await drainPublishQueue(project, [sink], { sleep: async ms => { waits.push(ms); } });
+    const report = await drainPublishQueue(project, [sink], { sleep: async ms => { waits.push(ms); } });
     expect(sink.calls).toHaveLength(6);
     expect(waits).toEqual([0, 0, 0, 0, 0]);
-    expect(listPublishQueue(project)).toEqual([]);
+    expect(report.stopped.obsidian).toContain('gave up on a.md after 5 retries');
+    expect(listPublishQueue(project)).toHaveLength(1);
   });
 
   it('stops a sink on a stop result and keeps its entries queued', async () => {

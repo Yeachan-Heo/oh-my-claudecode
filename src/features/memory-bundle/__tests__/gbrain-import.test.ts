@@ -1,6 +1,7 @@
 /**
  * Import of gbrain pages into the project wiki: the preview, the limit, the resume from the state file, a changed page, the loop guard,
- * and a state file that cannot be read. The gbrain command is a fake that answers `list` and `get` from files.
+ * a state file that cannot be read, paging past an incomplete row, a title held by another page, and a run of failing reads. The gbrain
+ * command is a fake that answers `list` and `get` from files; `list` answers the page that follows a `--updated-after` cursor from its own file.
  */
 import { execFileSync } from 'node:child_process';
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
@@ -8,12 +9,20 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { importGbrainPages } from '../gbrain-import.js';
-import { listPages } from '../../../hooks/wiki/storage.js';
+import { ingestKnowledge } from '../../../hooks/wiki/ingest.js';
+import { listPages, readPage, resolvePageFilename } from '../../../hooks/wiki/storage.js';
 
 const FAKE_GBRAIN = `#!/bin/sh
 printf '%s\\n' "$*" >> "$GBRAIN_LOG"
 case "$1" in
-  list) cat "$GBRAIN_DIR/list.json" ;;
+  list)
+    after=""
+    while [ $# -gt 0 ]; do
+      if [ "$1" = "--updated-after" ]; then after="$2"; fi
+      shift
+    done
+    if [ -z "$after" ]; then cat "$GBRAIN_DIR/list.json"; else cat "$GBRAIN_DIR/after-$after.json"; fi
+    ;;
   get) cat "$GBRAIN_DIR/$2.json" ;;
   *) exit 2 ;;
 esac
@@ -25,11 +34,11 @@ let fakeDir: string;
 let bin: string;
 let log: string;
 
-function listing(rows: Array<{ slug: string; updated: string; type?: string }>): void {
+function listing(rows: Array<{ slug: string; updated: string; type?: string; title?: string }>): void {
   writeFileSync(join(fakeDir, 'list.json'), JSON.stringify(rows.map(row => ({
     slug: row.slug,
     type: row.type ?? 'person',
-    title: row.slug,
+    title: row.title ?? row.slug,
     updated_at_iso: row.updated,
   }))));
 }
@@ -54,7 +63,14 @@ function wikiTitles(): string[] {
   return listPages(project);
 }
 
+/** The text of every wiki page of the project, in one string. */
+function wikiText(): string {
+  return listPages(project).map(name => readPage(project, name)?.content ?? '').join('\n');
+}
+
 const stateFile = (): string => join(project, '.omc', 'state', 'memory-import', 'gbrain.json');
+
+const at = (minute: number): string => new Date(Date.UTC(2026, 11, 1) + minute * 60_000).toISOString();
 
 beforeEach(() => {
   root = mkdtempSync(join(tmpdir(), 'omc-gbrain-import-'));
@@ -106,8 +122,9 @@ describe('importGbrainPages', () => {
     expect(third.fresh).toBe(0);
   });
 
-  it('imports a page again when its update time in gbrain changes', async () => {
+  it('replaces its own page when gbrain changes it, and does not append a copy', async () => {
     await importGbrainPages({ ...base(), apply: true });
+    pageFile('people-ana', 'Ana now leads the team.');
     listing([
       { slug: 'people-ana', updated: '2026-12-09T10:00:00.000Z' },
       { slug: 'deals-acme', updated: '2026-12-02T10:00:00.000Z' },
@@ -116,6 +133,57 @@ describe('importGbrainPages', () => {
     const again = await importGbrainPages({ ...base(), apply: true });
     expect(again.wikiPagesWritten).toBe(1);
     expect(again.fresh).toBe(1);
+    expect(wikiTitles()).toHaveLength(2);
+    const ana = readPage(project, resolvePageFilename(project, 'people-ana'));
+    expect(ana?.content).toContain('Ana now leads the team.');
+    expect(ana?.content).not.toContain('Ana runs the platform team.');
+    expect(ana?.content).not.toContain('## Update');
+  });
+
+  it('keeps the sections added after the import when gbrain changes the page, and replaces only the gbrain part', async () => {
+    await importGbrainPages({ ...base(), apply: true });
+    ingestKnowledge(project, { title: 'people-ana', content: 'Ana led the Q4 review.', tags: ['review'], category: 'reference', sources: ['session-2'] });
+    pageFile('people-ana', 'Ana now leads the team.');
+    listing([
+      { slug: 'people-ana', updated: '2026-12-09T10:00:00.000Z' },
+      { slug: 'deals-acme', updated: '2026-12-02T10:00:00.000Z' },
+      { slug: 'omc/obs/source/1', updated: '2026-12-03T10:00:00.000Z' },
+    ]);
+    const again = await importGbrainPages({ ...base(), apply: true });
+    expect(again.wikiPagesWritten).toBe(1);
+    const ana = readPage(project, resolvePageFilename(project, 'people-ana'));
+    expect(ana?.content).toContain('Ana now leads the team.');
+    expect(ana?.content).not.toContain('Ana runs the platform team.');
+    expect(ana?.content).toContain('## Update');
+    expect(ana?.content.split('Ana led the Q4 review.')).toHaveLength(2);
+  });
+
+  it('writes a gbrain page beside a page of the same title that someone else wrote', async () => {
+    ingestKnowledge(project, { title: 'Ana', content: 'Written by hand.', tags: ['manual'], category: 'reference', sources: ['manual'] });
+    pageFile('people-ana', 'Ana runs the platform team.', '', 'Ana');
+    listing([{ slug: 'people-ana', updated: '2026-12-01T10:00:00.000Z', title: 'Ana' }]);
+    const report = await importGbrainPages({ ...base(), apply: true });
+    expect(report.wikiPagesWritten).toBe(1);
+    expect(wikiTitles()).toHaveLength(2);
+    const manual = readPage(project, resolvePageFilename(project, 'Ana'));
+    expect(manual?.content).toContain('Written by hand.');
+    expect(manual?.content).not.toContain('Ana runs the platform team.');
+    expect(manual?.frontmatter.tags).toEqual(['manual']);
+    expect(wikiText()).toContain('Ana runs the platform team.');
+  });
+
+  it('keeps two gbrain pages with one title apart', async () => {
+    pageFile('ana-one', 'First Ana page.', '', 'Ana');
+    pageFile('ana-two', 'Second Ana page.', '', 'Ana');
+    listing([
+      { slug: 'ana-one', updated: '2026-12-01T10:00:00.000Z', title: 'Ana' },
+      { slug: 'ana-two', updated: '2026-12-01T11:00:00.000Z', title: 'Ana' },
+    ]);
+    const report = await importGbrainPages({ ...base(), apply: true });
+    expect(report.wikiPagesWritten).toBe(2);
+    expect(wikiTitles()).toHaveLength(2);
+    expect(wikiText()).toContain('First Ana page.');
+    expect(wikiText()).toContain('Second Ana page.');
   });
 
   it('never reads a page under the export prefix, in any letter case', async () => {
@@ -123,6 +191,33 @@ describe('importGbrainPages', () => {
     const report = await importGbrainPages({ ...base(), apply: true });
     expect(report.own).toBe(1);
     expect(calls().some(line => line.startsWith('get '))).toBe(false);
+  });
+
+  it('keeps listing past a full page that holds an incomplete row', async () => {
+    const rows: Array<Record<string, unknown>> = [{ slug: 'page-000', type: 'person', title: 'Incomplete' }];
+    for (let i = 1; i < 100; i += 1) {
+      const slug = `page-${String(i).padStart(3, '0')}`;
+      rows.push({ slug, type: 'person', title: slug, updated_at_iso: at(i) });
+      pageFile(slug, `Text ${i}.`);
+    }
+    writeFileSync(join(fakeDir, 'list.json'), JSON.stringify(rows));
+    writeFileSync(join(fakeDir, `after-${at(99)}.json`), JSON.stringify([
+      { slug: 'page-100', type: 'person', title: 'page-100', updated_at_iso: at(100) },
+    ]));
+    pageFile('page-100', 'Text 100.');
+    const report = await importGbrainPages({ ...base(), apply: true });
+    expect(report.listed).toBe(100);
+    expect(report.wikiPagesWritten).toBe(100);
+    expect(calls().filter(line => line.includes('--updated-after'))).toHaveLength(1);
+  });
+
+  it('stops after five gbrain get failures in a row, and records none of them', async () => {
+    const rows = ['a', 'b', 'c', 'd', 'e', 'f'].map((letter, index) => ({ slug: `missing-${letter}`, updated: at(index + 1) }));
+    listing(rows);
+    await expect(importGbrainPages({ ...base(), apply: true })).rejects.toThrow('gbrain get failed 5 times in a row');
+    expect(calls().filter(line => line.startsWith('get '))).toHaveLength(5);
+    expect(existsSync(stateFile())).toBe(false);
+    expect(wikiTitles()).toEqual([]);
   });
 
   it('moves an unreadable state file aside and starts from nothing', async () => {

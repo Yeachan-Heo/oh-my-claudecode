@@ -17,6 +17,9 @@ export type PublishSinkName = (typeof PUBLISH_SINK_NAMES)[number];
 /** Entries kept on disk per project. Past this the oldest entry is dropped and the drop is logged. */
 export const PUBLISH_QUEUE_MAX = 1000;
 
+/** The sources prefix of a wiki page imported from gbrain: `import:gbrain:<digest>` (src/features/memory-bundle/gbrain-import.ts). */
+export const GBRAIN_IMPORT_SOURCE_PREFIX = 'import:gbrain:';
+
 const QUEUE_FILE = /^\d{13}-[0-9a-f]{12}\.json$/;
 
 export interface PublishEntry {
@@ -34,6 +37,8 @@ export interface PublishEntry {
   created: string;
   /** Sinks that still have to receive the entry. */
   sinks: PublishSinkName[];
+  /** The Notion page this entry is writing: set once its first block batch is due, cleared when every block is in (see notion.ts). */
+  notionPage?: string;
 }
 
 /** Whether publishing is on for a project: `OMC_MEMORY_PUBLISH=1` and the project is not in `OMC_MEMORY_PUBLISH_EXCLUDE` (a path or a name). */
@@ -50,6 +55,12 @@ export function enabledSinks(env: NodeJS.ProcessEnv = process.env): PublishSinkN
   if (env.OMC_MEMORY_PUBLISH_GBRAIN === '1') sinks.push('gbrain');
   if (env.OMC_MEMORY_PUBLISH_NOTION === '1') sinks.push('notion');
   return sinks;
+}
+
+/** The project part of a sink key, folder or slug: the project name plus 8 hex digits of its full path, so two projects with one name stay apart. */
+export function projectSegment(project: string): string {
+  const name = basename(project).toLowerCase().replace(/[^a-z0-9_-]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 40) || 'project';
+  return `${name}-${createHash('sha256').update(project).digest('hex').slice(0, 8)}`;
 }
 
 export function publishQueueDir(project: string): string {
@@ -95,6 +106,15 @@ function trimQueue(dir: string): void {
 }
 
 /**
+ * The sinks an entry goes to. A page imported from gbrain is not sent back to gbrain, the brain it came from; the other sinks still
+ * receive it.
+ */
+export function sinksFor(entry: Pick<PublishEntry, 'sources'>, sinks: PublishSinkName[]): PublishSinkName[] {
+  const fromGbrain = entry.sources.some(source => source.startsWith(GBRAIN_IMPORT_SOURCE_PREFIX));
+  return fromGbrain ? sinks.filter(sink => sink !== 'gbrain') : sinks;
+}
+
+/**
  * Queues entries for the sinks that are switched on. Nothing is written when publishing is off, the project is excluded or no sink
  * is on. A failed queue write is logged and never reaches the caller: the page or note is already stored.
  */
@@ -104,10 +124,15 @@ export function enqueuePublish(project: string, entries: Omit<PublishEntry, 'sin
   try {
     const dir = publishQueueDir(project);
     mkdirSync(dir, { recursive: true });
+    let queued = 0;
     for (const entry of entries) {
+      const targets = sinksFor(entry, sinks);
+      if (targets.length === 0) continue;
       const name = `${nextStamp()}-${randomBytes(6).toString('hex')}.json`;
-      atomicWriteFileSync(join(dir, name), `${JSON.stringify({ ...entry, sinks })}\n`);
+      atomicWriteFileSync(join(dir, name), `${JSON.stringify({ ...entry, sinks: targets })}\n`);
+      queued += 1;
     }
+    if (queued === 0) return;
     trimQueue(dir);
     startPublishDrain(project, env);
   } catch (error) {

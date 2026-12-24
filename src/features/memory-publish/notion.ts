@@ -5,8 +5,8 @@
  * Apache-2.0): 2022-06-28 API version, 100 children per request, at least 334 ms between requests, 200,000 characters per property,
  * and a 500 KB request cap that shortens the longest text and never the key.
  */
-import type { PublishResult, PublishSink } from './drain.js';
-import type { PublishEntry } from './queue.js';
+import type { PublishProgress, PublishResult, PublishSink } from './drain.js';
+import { projectSegment, type PublishEntry } from './queue.js';
 
 export const NOTION_API_BASE = 'https://api.notion.com/v1';
 export const NOTION_API_VERSION = '2022-06-28';
@@ -22,6 +22,13 @@ const RICH_TEXT_CHARS = 2_000;
 /** A request payload is at most 500 KB. */
 export const NOTION_MAX_REQUEST_BYTES = 500_000;
 const NOTION_MAX_RETRY_AFTER_MS = 5 * 60_000;
+/** Attempts after the first for one block batch, before the page is archived and the entry retried. */
+const NOTION_BLOCK_RETRIES = 3;
+/**
+ * The `notionPage` of an entry whose create call with more than one batch of blocks is in flight, or whose answer was lost. Notion may
+ * already hold that page, so the next attempt archives whatever it finds under the key.
+ */
+const PENDING_PAGE = 'pending';
 
 const EXPORT_KEY = 'Export Key';
 const PROPERTIES = {
@@ -78,7 +85,9 @@ function optionName(value: string): string {
 
 /** The 32-character id of a database, from the id itself, dashed or not, or from a database URL. Null when there is none. */
 export function normalizeNotionDatabaseId(value: string): string | null {
-  const match = value.replace(/-/g, '').match(/[0-9a-fA-F]{32}/);
+  // The id ends the last path segment: a title may come before it and a query string after it, so only the end is matched.
+  const last = value.trim().split(/[?#]/)[0].replace(/\/+$/, '').split('/').pop() ?? '';
+  const match = last.replace(/-/g, '').match(/[0-9a-fA-F]{32}$/);
   return match ? match[0].toLowerCase() : null;
 }
 
@@ -220,57 +229,107 @@ export function createNotionSink(options: NotionSinkOptions): PublishSink {
     }));
   }
 
-  async function findPage(exportKey: string): Promise<boolean> {
+  /** The id of the page that holds the export key, or null. */
+  async function findPage(exportKey: string): Promise<string | null> {
     const result = await request('POST', `/databases/${options.databaseId}/query`, {
       filter: { property: EXPORT_KEY, rich_text: { equals: exportKey } },
       page_size: 1,
-    }) as { results?: unknown[] };
-    return (result.results?.length ?? 0) > 0;
+    }) as { results?: Array<{ id?: unknown }> };
+    const id = result.results?.[0]?.id;
+    return typeof id === 'string' ? id : null;
   }
 
-  async function createPage(entry: PublishEntry, exportKey: string, current: Schema): Promise<void> {
+  /** One block batch, retried in place on 429 and 5xx with the Retry-After hint or a doubling wait. */
+  async function sendBlockBatch(pageId: string, children: Json[]): Promise<void> {
+    for (let attempt = 0; ; attempt++) {
+      try {
+        await request('PATCH', `/blocks/${pageId}/children`, { children });
+        return;
+      } catch (error) {
+        const transient = error instanceof NotionHttpError && (error.status === 429 || error.status >= 500);
+        if (!transient || attempt >= NOTION_BLOCK_RETRIES) throw error;
+        const wait = error instanceof NotionHttpError && error.retryAfterMs !== undefined ? error.retryAfterMs : 1_000 * 2 ** attempt;
+        await sleep(wait);
+      }
+    }
+  }
+
+  async function createPage(entry: PublishEntry, exportKey: string, current: Schema, progress?: PublishProgress): Promise<void> {
     const blocks = blocksOf(entry.body);
+    // Recorded before the create call: if its answer is lost (a timeout, a 502 or 504) after Notion made the page, the next attempt finds
+    // the page by its key and archives it, instead of taking a page cut to its first batch as done.
+    if (blocks.length > NOTION_BLOCK_BATCH) progress?.({ notionPage: PENDING_PAGE });
     const created = await request('POST', '/pages', {
       parent: { database_id: options.databaseId },
       properties: pageProperties(entry, exportKey, current),
       children: blocks.slice(0, NOTION_BLOCK_BATCH),
     }, exportKey) as { id?: string };
-    if (!created.id) return;
+    const pageId = created.id;
+    if (!pageId || blocks.length <= NOTION_BLOCK_BATCH) return;
+    // Recorded before the next batch: an attempt that dies from here on leaves the page to the next attempt, which archives it.
+    progress?.({ notionPage: pageId });
     for (let sent = NOTION_BLOCK_BATCH; sent < blocks.length; sent += NOTION_BLOCK_BATCH) {
-      // A failed batch keeps the page with the blocks that did arrive; the page stays keyed, so it is not created twice.
       try {
-        await request('PATCH', `/blocks/${created.id}/children`, { children: blocks.slice(sent, sent + NOTION_BLOCK_BATCH) });
+        await sendBlockBatch(pageId, blocks.slice(sent, sent + NOTION_BLOCK_BATCH));
       } catch (error) {
-        if (error instanceof NotionHttpError && [401, 403, 404].includes(error.status)) throw error;
-        log(`[memory-publish] notion page ${exportKey}: a block batch was not written (${error instanceof Error ? error.message : 'unknown error'})`);
-        return;
+        // The page holds only some of its blocks. Archive it, so the retry creates the page whole: a database query skips archived pages.
+        const archived = await request('PATCH', `/pages/${pageId}`, { archived: true }).then(() => true, () => false);
+        if (archived) progress?.({ notionPage: undefined });
+        log(`[memory-publish] notion page ${exportKey}: a block batch was not written; ${archived ? 'the page is archived and the entry retried' : 'the page could not be archived, so the next attempt archives it'}`);
+        throw error;
       }
     }
+    progress?.({ notionPage: undefined });
   }
 
   return {
     name: 'notion',
-    async publish(entry: PublishEntry): Promise<PublishResult> {
-      const exportKey = `${options.sourceId}:${entry.key}`;
+    async publish(entry: PublishEntry, progress?: PublishProgress): Promise<PublishResult> {
+      const exportKey = `${options.sourceId}:${projectSegment(entry.project)}:${entry.key}`;
+      let current: Schema;
+      let existing: string | null;
       try {
-        const current = await loadSchema();
-        if (await findPage(exportKey)) return { kind: 'done' };
-        await createPage(entry, exportKey, current);
-        return { kind: 'done' };
-      } catch (error) {
-        if (error instanceof NotionHttpError) {
-          if ([401, 403, 404].includes(error.status)) {
-            return { kind: 'stop', reason: `Notion refused the token or the database (${error.status})` };
-          }
-          if (error.status === 409 || error.status === 429 || error.status >= 500) {
-            return { kind: 'retry', reason: error.message, retryAfterMs: error.retryAfterMs };
-          }
-          return { kind: 'skip', reason: error.message };
+        current = await loadSchema();
+        if (!current.writable.has(EXPORT_KEY)) {
+          return { kind: 'stop', reason: 'the Notion database has no writable Export Key property' };
         }
-        return { kind: 'retry', reason: error instanceof Error ? error.message : 'network failure' };
+        existing = await findPage(exportKey);
+      } catch (error) {
+        return notionFailure(error, true);
+      }
+      try {
+        if (existing === null) {
+          await createPage(entry, exportKey, current, progress);
+          return { kind: 'done' };
+        }
+        // Only the page this entry was writing is archived: the page its queue file names, or the page under the key when its create call was
+        // pending, which this entry began. Any other row is left as it is, whatever its blocks.
+        if (existing !== entry.notionPage && entry.notionPage !== PENDING_PAGE) return { kind: 'done' };
+        await request('PATCH', `/pages/${existing}`, { archived: true });
+        progress?.({ notionPage: undefined });
+        return { kind: 'retry', reason: `Notion page ${exportKey} was left by an earlier attempt that did not finish; it is archived for a retry` };
+      } catch (error) {
+        return notionFailure(error, false);
       }
     },
   };
+}
+
+/**
+ * The result of a failed Notion call. Refusals of the token or the database stop the sink. A 400 on the schema or the lookup is a
+ * configuration fault and stops it too; a 400 on one page skips that entry. Rate limits and server errors retry.
+ */
+function notionFailure(error: unknown, configuration: boolean): PublishResult {
+  if (error instanceof NotionHttpError) {
+    if ([401, 403, 404].includes(error.status) || (configuration && error.status === 400)) {
+      return { kind: 'stop', reason: `Notion refused the request (${error.status}${error.code ? `, ${error.code}` : ''})` };
+    }
+    if (error.status === 409 || error.status === 429 || error.status >= 500) {
+      return { kind: 'retry', reason: error.message, retryAfterMs: error.retryAfterMs };
+    }
+    return { kind: 'skip', reason: error.message };
+  }
+  return { kind: 'retry', reason: error instanceof Error ? error.message : 'network failure' };
 }
 
 /** The Notion sink from the environment. `OMC_NOTION_TOKEN`, `OMC_NOTION_DATABASE_ID`, `OMC_NOTION_AUTO_CREATE_PROPERTIES` (default true). */
