@@ -17,6 +17,7 @@ import type {
   TaskAccess,
   TaskStore,
 } from '@modelcontextprotocol/server/ext/tasks';
+import { loadSecretLiterals, maskStoredSecretsIn } from '../../../scripts/lib/secret-literals.mjs';
 
 /** The JSON-RPC code for an internal error, used when the work of a task throws or the server restarts under it. */
 const INTERNAL_ERROR = -32603;
@@ -112,6 +113,21 @@ function ownerAlive(record: StoredTask): boolean {
   return started === undefined || started === record.pidStart;
 }
 
+const WITHHELD_TEXT = '[REDACT] the task output is withheld: the stored secrets cannot be read to mask it';
+
+/** A task file keeps the result on disk, so stored secret literals are masked before the write, or the output is withheld. */
+function storable(result: CallToolResult): CallToolResult {
+  const secrets = loadSecretLiterals();
+  if (secrets.notice !== '' || secrets.withheld !== '') return { content: [{ type: 'text', text: WITHHELD_TEXT }], isError: true };
+  return maskStoredSecretsIn(result, secrets.literals) as CallToolResult;
+}
+
+function storableText(text: string): string {
+  const secrets = loadSecretLiterals();
+  if (secrets.notice !== '' || secrets.withheld !== '') return WITHHELD_TEXT;
+  return maskStoredSecretsIn(text, secrets.literals) as string;
+}
+
 /** A finished task past its ttl. A working task is not expired: its late result is still wanted. */
 function expired(record: StoredTask, now: number): boolean {
   return record.status !== 'working' && record.ttlMs !== null && now - record.createdAt > record.ttlMs;
@@ -182,10 +198,10 @@ export class FileTaskStore implements TaskStore {
     work(controller.signal).then(
       (result) => this.#settle(taskId, (record) => {
         record.status = 'completed';
-        record.result = result;
+        record.result = storable(result);
       }),
       (error: unknown) => {
-        const message = error instanceof Error ? error.message : String(error);
+        const message = storableText(error instanceof Error ? error.message : String(error));
         this.#settle(taskId, (record) => {
           record.status = 'failed';
           record.error = { code: INTERNAL_ERROR, message };

@@ -45,6 +45,7 @@ Not checked: this change has not been run in a live Claude Code session with `OM
 - A `python_repl` `execute` with a `researchSessionID`, from a client that declares the
   `io.modelcontextprotocol/tasks` extension in its 2026-07-28 envelope, returns a task at once. Its state is in
   `<OMC state>/mcp-tasks/<taskId>.json`, written atomically. `tasks/get` returns the result when the work completes.
+  Stored secret literals are masked before the result is written; when they cannot be read, the output is withheld.
 - `tasks/cancel` aborts the task's work. A python `execute` that is still queued for its session's lock, or whose bridge
   is still starting, runs no code. A running `execute` is stopped by stopping its session's bridge: the bridge serves one
   request at a time and cannot be interrupted while it runs code. The session's variables are lost and its next call starts
