@@ -5315,7 +5315,7 @@ async function main() {
     // Recovery (OMC_RECOVER=1): the open question stays on disk until it is answered, interrupted, or shown on a resume.
     if (toolName === 'AskUserQuestion') {
       try {
-        const { savePendingAsk } = await import(new URL('./lib/session-recover.mjs', import.meta.url).href);
+        const { savePendingAsk } = await import(new URL('./lib/session-recover.mjs', import.meta.url));
         savePendingAsk(omcRoot, sessionId, {
           toolUseId: data.tool_use_id || data.toolUseID,
           transcriptPath: data.transcript_path || data.transcriptPath || '',
