@@ -65,6 +65,8 @@ export interface GatewayShard {
   connect(): Promise<void>;
   send(shardId: number, payload: { op: number; d: unknown }): unknown;
   onDispatch(listener: (event: GatewayEvent) => void): void;
+  /** Receives gateway errors, so an unhandled error event never escapes the shard. */
+  onError(listener: (message: string) => void): void;
   destroy(): unknown;
 }
 
@@ -251,6 +253,7 @@ export async function startDiscordVoice(
   if (!discordVoiceEnabled()) return null;
   const libs = await deps.loadLibs();
   const shard = libs.createShard(config.token);
+  shard.onError((message) => deps.log(message));
   const rest = libs.createRest(config.token);
   const followed = new Set(config.followUsers);
   const allowed = new Set(config.allowedChannels);
@@ -592,7 +595,16 @@ export async function startDiscordVoice(
     }
   });
 
-  await shard.connect();
+  try {
+    await shard.connect();
+  } catch (error) {
+    try {
+      await shard.destroy();
+    } catch (destroyError) {
+      deps.log(`discord voice gateway stop failed: ${destroyError instanceof Error ? destroyError.message : String(destroyError)}`);
+    }
+    throw error;
+  }
   return {
     joinChannel,
     leaveChannel,
@@ -607,7 +619,9 @@ export async function startDiscordVoice(
         // Logged here, before the process exits: a recognition still running then never writes its line.
         if (unsaved > 0) deps.log(`discord voice stopped with ${unsaved} utterance(s) not yet written; they are dropped`);
       } finally {
-        shard.destroy();
+        void Promise.resolve(shard.destroy()).catch((error: unknown) => {
+          deps.log(`discord voice gateway stop failed: ${error instanceof Error ? error.message : String(error)}`);
+        });
       }
     },
   };
@@ -655,16 +669,30 @@ export async function loadDiscordLibs(makeRequest?: RestTransport): Promise<Disc
   const [ws, rest, voice, opus] = await importDiscordPackages();
   return {
     createShard: (token) => {
+      // One shard serves the documented single-shard scope, and every voice payload goes to shard 0.
       const manager = new ws.WebSocketManager({
         token,
         intents: GUILDS_INTENT | GUILD_VOICE_STATES_INTENT,
         rest: new rest.REST(restOptions).setToken(token),
+        shardCount: 1,
+        shardIds: [0],
       });
+      const errorListeners: Array<(message: string) => void> = [];
+      const reportError = (kind: string, error: unknown, shardId: number): void => {
+        const message = `discord voice gateway ${kind} (shard ${shardId}): ${error instanceof Error ? error.message : String(error)}`;
+        for (const listener of errorListeners) listener(message);
+      };
+      // AsyncEventEmitter rethrows an unhandled error event, so both gateway error events need a listener before connect.
+      manager.on(ws.WebSocketShardEvents.Error, (error: Error, shardId: number) => reportError('error', error, shardId));
+      manager.on(ws.WebSocketShardEvents.SocketError, (error: Error, shardId: number) => reportError('socket error', error, shardId));
       return {
         connect: () => manager.connect(),
         send: (shardId, payload) => manager.send(shardId, payload as Parameters<typeof manager.send>[1]),
         onDispatch: (listener) => {
           manager.on(ws.WebSocketShardEvents.Dispatch, (payload) => listener({ t: payload.t, d: payload.d }));
+        },
+        onError: (listener) => {
+          errorListeners.push(listener);
         },
         destroy: () => manager.destroy(),
       };

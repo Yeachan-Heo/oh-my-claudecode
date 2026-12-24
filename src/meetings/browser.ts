@@ -3,6 +3,11 @@
  * the login of the account it belongs to. `playwright` is not part of the default install and loads only when a browser opens.
  */
 
+import { chmodSync, mkdirSync } from 'fs';
+
+/** The browser profile holds logins, so its directory is owner only. */
+const PROFILE_DIR_MODE = 0o700;
+
 /** What a join flow needs from a page. The Playwright driver and the test fakes both implement it. */
 export interface PageDriver {
   goto(url: string): Promise<void>;
@@ -104,6 +109,8 @@ export async function openProfilePage(profileDir: string): Promise<PageDriver> {
       `playwright is not installed (not part of the default install): ${error instanceof Error ? error.message : String(error)}`,
     );
   }
+  mkdirSync(profileDir, { recursive: true, mode: PROFILE_DIR_MODE });
+  chmodSync(profileDir, PROFILE_DIR_MODE);
   const context = await playwright.chromium.launchPersistentContext(profileDir, { headless: false });
   const page = context.pages()[0] ?? (await context.newPage());
   return {

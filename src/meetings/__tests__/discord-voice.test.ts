@@ -54,6 +54,42 @@ const voiceLib = vi.hoisted(() => async () => {
 });
 vi.mock('@discordjs/voice', async () => voiceLib());
 
+/** The production @discordjs/ws manager: records its options and lets a test emit its events. */
+const wsManager = vi.hoisted(() => ({
+  options: undefined as undefined | Record<string, unknown>,
+  listeners: new Map<string, Array<(...args: unknown[]) => void>>(),
+  reset(): void {
+    this.options = undefined;
+    this.listeners.clear();
+  },
+  emit(event: string, ...args: unknown[]): void {
+    for (const listener of this.listeners.get(event) ?? []) listener(...args);
+  },
+}));
+vi.mock('@discordjs/ws', () => ({
+  WebSocketShardEvents: { Dispatch: 'dispatch', Error: 'error', SocketError: 'socketError' },
+  WebSocketManager: class {
+    constructor(options: Record<string, unknown>) {
+      wsManager.options = options;
+    }
+    on(event: string, listener: (...args: unknown[]) => void): this {
+      const listeners = wsManager.listeners.get(event) ?? [];
+      listeners.push(listener);
+      wsManager.listeners.set(event, listeners);
+      return this;
+    }
+    connect(): Promise<void> {
+      return Promise.resolve();
+    }
+    send(): Promise<void> {
+      return Promise.resolve();
+    }
+    destroy(): Promise<void> {
+      return Promise.resolve();
+    }
+  },
+}));
+
 /** Opus decoders the production adapter has freed. */
 const opusFreed = vi.hoisted(() => ({ count: 0 }));
 vi.mock('opusscript', () => {
@@ -90,10 +126,13 @@ const CONFIG: DiscordVoiceConfig = {
 class FakeShard implements GatewayShard {
   sent: Array<{ shardId: number; payload: { op: number; d: unknown } }> = [];
   destroyed = false;
+  connectError: Error | null = null;
+  destroyError: Error | null = null;
   private listeners: Array<(event: GatewayEvent) => void> = [];
+  private errorListeners: Array<(message: string) => void> = [];
 
   connect(): Promise<void> {
-    return Promise.resolve();
+    return this.connectError ? Promise.reject(this.connectError) : Promise.resolve();
   }
 
   /** Set to make every send reject, as the gateway does while it reconnects. */
@@ -108,12 +147,21 @@ class FakeShard implements GatewayShard {
     this.listeners.push(listener);
   }
 
-  destroy(): void {
+  onError(listener: (message: string) => void): void {
+    this.errorListeners.push(listener);
+  }
+
+  destroy(): unknown {
     this.destroyed = true;
+    return this.destroyError ? Promise.reject(this.destroyError) : undefined;
   }
 
   emit(t: string, d: unknown): void {
     for (const listener of this.listeners) listener({ t, d });
+  }
+
+  emitError(message: string): void {
+    for (const listener of this.errorListeners) listener(message);
   }
 }
 
@@ -959,6 +1007,29 @@ describe('Discord voice channel gateway', () => {
     await session?.joinChannel(GUILD, CHANNEL);
     await vi.waitFor(() => expect(h.logs).toContain("discord voice gateway send failed: WebSocketShard wasn't connected"));
   });
+
+  it('logs gateway errors through the session logger', async () => {
+    const h = harness();
+    const session = await startWith(CONFIG, h);
+    h.shard.emitError('discord voice gateway error (shard 0): zlib failed');
+    expect(h.logs).toContain('discord voice gateway error (shard 0): zlib failed');
+    session?.stop();
+  });
+
+  it('destroys the shard when connecting fails', async () => {
+    const h = harness();
+    h.shard.connectError = new Error('gateway connect failed');
+    await expect(startWith(CONFIG, h)).rejects.toThrow('gateway connect failed');
+    expect(h.shard.destroyed).toBe(true);
+  });
+
+  it('logs a failed gateway destroy instead of leaving it unhandled', async () => {
+    const h = harness();
+    const session = await startWith(CONFIG, h);
+    h.shard.destroyError = new Error('destroy failed');
+    session?.stop();
+    await vi.waitFor(() => expect(h.logs).toContain('discord voice gateway stop failed: destroy failed'));
+  });
 });
 
 describe('Discord voice channel REST client', () => {
@@ -1007,6 +1078,20 @@ describe('Discord voice channel REST client', () => {
 });
 
 describe('Discord voice channel production adapters', () => {
+  it('reports gateway error and socket error events and pins the manager to one shard', async () => {
+    wsManager.reset();
+    const shard = (await loadDiscordLibs()).createShard('test-token');
+    const messages: string[] = [];
+    shard.onError((message) => messages.push(message));
+    wsManager.emit('error', new Error('zlib inflate failed'), 0);
+    wsManager.emit('socketError', new Error('read ECONNRESET'), 0);
+    expect(messages).toEqual([
+      'discord voice gateway error (shard 0): zlib inflate failed',
+      'discord voice gateway socket error (shard 0): read ECONNRESET',
+    ]);
+    expect(wsManager.options).toMatchObject({ shardCount: 1, shardIds: [0] });
+  });
+
   it('frees the Opus decoder through the library when the utterance ends', async () => {
     opusFreed.count = 0;
     const decoder = (await loadDiscordLibs()).createDecoder();

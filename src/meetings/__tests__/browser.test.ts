@@ -1,8 +1,22 @@
-import { describe, expect, it, vi } from 'vitest';
+import { chmodSync, mkdtempSync, rmSync, statSync } from 'fs';
+import { tmpdir } from 'os';
+import { join } from 'path';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { openProfilePage, setToggle } from '../browser.js';
 import { FakePage, runFlow, useFakeClock } from './fake-page.js';
 
 useFakeClock();
+
+let root: string;
+const profileDir = (): string => join(root, 'profiles', 'bot');
+
+beforeEach(() => {
+  root = mkdtempSync(join(tmpdir(), 'omc-browser-'));
+});
+
+afterEach(() => {
+  rmSync(root, { recursive: true, force: true });
+});
 
 /** What the mocked Playwright module shows: element attributes by selector, and what the profile was opened with. */
 const dom = vi.hoisted(() => ({
@@ -49,15 +63,24 @@ vi.mock('playwright', () => {
 
 describe('openProfilePage', () => {
   it('opens the profile in a visible persistent context', async () => {
-    const driver = await openProfilePage('/profiles/bot');
-    expect(dom.launched).toEqual({ dir: '/profiles/bot', options: { headless: false } });
+    const driver = await openProfilePage(profileDir());
+    expect(dom.launched).toEqual({ dir: profileDir(), options: { headless: false } });
     await driver.close();
     expect(dom.closed).toBe(true);
   });
 
+  it('creates the profile directory owner-only and repairs one with a wider mode', async () => {
+    const dir = profileDir();
+    await openProfilePage(dir);
+    expect(statSync(dir).mode & 0o777).toBe(0o700);
+    chmodSync(dir, 0o755);
+    await openProfilePage(dir);
+    expect(statSync(dir).mode & 0o777).toBe(0o700);
+  });
+
   it('reports whether an element is on the page', async () => {
     dom.elements = { '#present': {} };
-    const driver = await openProfilePage('/profiles/bot');
+    const driver = await openProfilePage(profileDir());
     expect(await driver.exists('#present')).toBe(true);
     expect(await driver.exists('#absent')).toBe(false);
   });
@@ -68,7 +91,7 @@ describe('openProfilePage', () => {
       '#off': { ariaPressed: 'false' },
       '#plain': {},
     };
-    const driver = await openProfilePage('/profiles/bot');
+    const driver = await openProfilePage(profileDir());
     expect(await driver.pressed('#on')).toBe(true);
     expect(await driver.pressed('#off')).toBe(false);
     expect(await driver.pressed('#plain')).toBeNull();
@@ -76,7 +99,7 @@ describe('openProfilePage', () => {
 
   it('tells a shown element from a hidden one', async () => {
     dom.elements = { '#shown': { visible: true }, '#hidden': { visible: false } };
-    const driver = await openProfilePage('/profiles/bot');
+    const driver = await openProfilePage(profileDir());
     expect(await driver.visible('#shown')).toBe(true);
     expect(await driver.visible('#hidden')).toBe(false);
   });
