@@ -511,12 +511,13 @@ describe('repository references: read permission inside a clone', () => {
     expect(behavior('Grep', { path: cache, pattern: 'hi', glob: '*.md' })).toBe('allow');
   });
 
-  it('routes PermissionRequest for Bash, Read, Grep and Glob to the hook, and nothing else', () => {
+  it('routes PermissionRequest for the read tools and the tools with standing consents to the hook, and nothing else', () => {
     const hooks = JSON.parse(readFileSync(hooksJson, 'utf8')) as { hooks: { PermissionRequest: Array<{ matcher: string }> } };
     const matcher = new RegExp(`^(?:${hooks.hooks.PermissionRequest[0].matcher})$`);
-    for (const tool of ['Bash', 'Read', 'Grep', 'Glob']) expect(matcher.test(tool), tool).toBe(true);
-    expect(matcher.test('Edit')).toBe(false);
-    expect(matcher.test('Write')).toBe(false);
+    for (const tool of ['Bash', 'Read', 'Grep', 'Glob', 'Edit', 'Write', 'MultiEdit', 'NotebookEdit', 'WebFetch']) {
+      expect(matcher.test(tool), tool).toBe(true);
+    }
+    for (const tool of ['WebSearch', 'Agent', 'TodoWrite']) expect(matcher.test(tool), tool).toBe(false);
   });
 });
 

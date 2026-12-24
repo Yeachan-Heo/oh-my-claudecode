@@ -89,13 +89,13 @@ type HookEntry = { if?: string; onFailure?: string; timeout?: number; args: stri
 const HOOKS = JSON.parse(readFileSync(join(root, 'hooks', 'hooks.json'), 'utf8')) as {
   hooks: Record<string, Array<{ matcher?: string; hooks: HookEntry[] }>>;
 };
-// The delivery entries under one matcher of PreToolUse.
-const deliveryEntries = (matcher: string): HookEntry[] =>
+// The delivery entries of PreToolUse whose matcher names the tool.
+const deliveryEntries = (tool: string): HookEntry[] =>
   (HOOKS.hooks.PreToolUse ?? [])
-    .filter((entry) => entry.matcher === matcher)
+    .filter((entry) => entry.matcher?.split('|').includes(tool))
     .flatMap((entry) => entry.hooks)
     .filter((hook) => hook.args.some((arg) => arg.endsWith('delivery-check-hook.mjs')));
-const DELIVERY_ENTRIES = [...deliveryEntries('Bash|Monitor'), ...deliveryEntries('PowerShell')];
+const DELIVERY_ENTRIES = [...deliveryEntries('Bash'), ...deliveryEntries('PowerShell')];
 
 // Whether the PowerShell entries start the check for a command: the PowerShell entry has no `if` rule, so every call starts it.
 const startsForPowerShell = (command: string): boolean =>
@@ -127,7 +127,9 @@ describe('hooks.json delivery entries', () => {
   });
 
   it('pins the two Bash `if` rules, and one PowerShell entry with no `if` rule', () => {
-    expect(deliveryEntries('Bash|Monitor').map((hook) => hook.if).sort()).toEqual(['Bash(*gh *)', 'Bash(*git *)']);
+    for (const tool of ['Bash', 'Monitor']) {
+      expect(deliveryEntries(tool).map((hook) => hook.if).sort(), tool).toEqual(['Bash(*gh *)', 'Bash(*git *)']);
+    }
     expect(deliveryEntries('PowerShell').map((hook) => hook.if)).toEqual([undefined]);
   });
 

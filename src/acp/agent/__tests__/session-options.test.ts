@@ -2,7 +2,7 @@ import { existsSync, mkdirSync, mkdtempSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { query } from '@anthropic-ai/claude-agent-sdk';
+import { query, tool as sdkTool } from '@anthropic-ai/claude-agent-sdk';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { editorReadTool } from '../editor.js';
 import { omcPluginRoot } from '../plugin-root.js';
@@ -160,10 +160,10 @@ describe('plugin, commands, model, thinking and editor (E26b-07 steps 3-6)', () 
   });
 
   it('editor_read returns the text the editor reads, and a failed read is an error result', async () => {
-    const tool = editorReadTool(async (path) => `text of ${path}`);
+    const tool = editorReadTool({ tool: sdkTool }, async (path) => `text of ${path}`);
     expect(await tool.handler({ path: 'a.ts' }, {})).toEqual({ content: [{ type: 'text', text: 'text of a.ts' }] });
 
-    const failing = editorReadTool(async () => {
+    const failing = editorReadTool({ tool: sdkTool }, async () => {
       throw new Error('no open buffer');
     });
     expect(await failing.handler({ path: 'b.ts' }, {})).toEqual({
