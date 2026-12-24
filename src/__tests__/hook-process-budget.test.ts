@@ -52,13 +52,13 @@ const EXPECTED_LINUX: Record<string, number> = {
   SessionStart: 6,
   PreToolUse: 5,
   PermissionRequest: 1,
-  PostToolUse: 5, // the three Worker hooks plus media-wake.mjs, which runs as a spawned child (2 on Linux)
+  PostToolUse: 6, // the three Worker hooks plus the grep context hook, which exits in run.cjs by default, plus media-wake.mjs, which runs as a spawned child (2 on Linux)
   PostToolUseFailure: 2,
   SubagentStart: 2,
   SubagentStop: 2,
   PreCompact: 1,
   InstructionsLoaded: 2,
-  Stop: 12, // workflow-drift-guard.mjs and code-simplifier.mjs run as children so they can be killed on timeout; stop-dispatch.mjs (2 processes) starts on every Stop, with OMC_STOP_PRIMARY on or off
+  Stop: 13, // text-toolcall-guard.mjs and context-guard-stop.mjs run as Workers; workflow-drift-guard.mjs and code-simplifier.mjs run as children so they can be killed on timeout; stop-dispatch.mjs (2 processes) starts on every Stop, with OMC_STOP_PRIMARY on or off
   StopFailure: 1,
   SessionEnd: 1,
 };
@@ -68,13 +68,13 @@ const EXPECTED_WINDOWS: Record<string, number> = {
   SessionStart: 9,
   PreToolUse: 6,
   PermissionRequest: 1,
-  PostToolUse: 6, // the three Worker hooks plus media-wake.mjs behind the supervisor (3 on Windows)
+  PostToolUse: 7, // the three Worker hooks plus the grep context hook, which exits in run.cjs by default, plus media-wake.mjs behind the supervisor (3 on Windows)
   PostToolUseFailure: 3,
   SubagentStart: 3,
   SubagentStop: 3,
   PreCompact: 1,
   InstructionsLoaded: 3,
-  Stop: 17, // workflow-drift-guard.mjs and code-simplifier.mjs run as children so they can be killed on timeout; stop-dispatch.mjs (3 processes)
+  Stop: 18, // text-toolcall-guard.mjs and context-guard-stop.mjs run as Workers; workflow-drift-guard.mjs and code-simplifier.mjs run as children so they can be killed on timeout; stop-dispatch.mjs (3 processes)
   StopFailure: 1,
   SessionEnd: 1,
 };
@@ -89,6 +89,8 @@ function nodeProcessesForHook(hook: HookCommand, platform: NodeJS.Platform): num
   if (!existsSync(targetPath)) throw new Error(`hook target is missing: ${targetPath}`);
   // Outside an account session (no OMC_ACCOUNTS_STATE_DIR) the account notice exits in run.cjs, before its own process starts.
   if (runner.accountsNoticePreCheck(targetPath, {}) === 0) return 1;
+  // Without OMC_GREP_CONTEXT=1 the grep context hook exits in run.cjs, before its own process starts.
+  if (runner.grepContextPreCheck(targetPath, {}) === 0) return 1;
 
   const resolution: Resolution = { targetPath, trustedPluginRoot: REPO_ROOT };
   if (runner.resolveWorkerTarget(resolution, extraArgs)) return 1;
