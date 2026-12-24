@@ -1369,18 +1369,6 @@ Set `OMC_REDACT_TOOL_OUTPUT` to `1` to have the PostToolUse hook mask credential
 | `OMC_REDACT_TOOL_OUTPUT` | (unset, off) | `1` masks credential patterns in tool results and in the hook message, as described above. Any other value leaves the results unchanged. |
 | `OMC_PROBE_TOOL_RESPONSE` | (unset, off) | Set to a file path to have the PostToolUse hook append one JSON line per call to that file: the tool name, the keys of the tool input and the shape of the result (keys and types, and for a string its length and a masked sample of at most 200 characters). At most 20 lines are written per tool. A write error never changes the hook's answer. Used to record which tool results the host accepts as a replacement. |
 
-## Grep context hook (`post-tool-grep-context.mjs`)
-
-A PostToolUse hook on Bash and Grep results. For each search hit it adds the function, method or class that holds the line as extra context. The tool output itself is not changed. A grep line without a line number adds nothing.
-
-- Switch: `OMC_GREP_CONTEXT=1` turns the hook on. Default off: without it the annotation script is not started, but the hook dispatcher (`run.cjs`) still starts a `node` process on every Bash and Grep call.
-- `OMC_GREP_GRAPH=1` adds the callers and callees of those symbols from the CodeGraph index, under the context switch. Default off. The graph is dropped for a file newer than the `.codegraph` index, and when the index or the `codegraph` CLI is missing.
-- Repeat rule: the same search within 10 minutes of an annotated one adds nothing, so a model that repeats it gets the raw result.
-- Requirements: the built `dist/` (`npm run build`) and `@ast-grep/napi`. Without them the hook adds nothing.
-- Budget: the annotation has 2500 ms of the hook's 5 s limit.
-- State: `last.json` and one file per session, in `omc-grep-context-<uid>` under the OS temp directory. The directory is private to the user (mode 0700); files older than a day are removed.
-- `omc doctor grep-context` reports the two switches, whether CodeGraph runs, the index age and the status of the last search.
-
 ### Computer use over qwen-cua-driver (`OMC_COMPUTER=1`)
 
 Set `OMC_COMPUTER` to `1` to add three checks for the MCP tools whose server name contains `cua` (for example `mcp__qwen-cua-driver__type_text`; a tool such as `mcp__ops__evacuate_nodes` is not matched). Without it, each hook answers as before. The switch is off by default. The matcher is `^mcp__(?:(?!__).)*cua`, the same rule the scripts apply.
