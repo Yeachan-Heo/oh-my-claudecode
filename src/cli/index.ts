@@ -88,8 +88,10 @@ import {
   backupVerifyCommand,
 } from './commands/backup.js';
 import { resolveProjectMemoryRoot } from '../hooks/project-memory/root.js';
+import { resolveSessionStateAnchor } from '../lib/worktree-paths.js';
 import {
   memoryDiagnoseCommand,
+  memoryHistoryCommand,
   memoryForgetCommand,
   memoryIndexCommand,
   memoryResetCommand,
@@ -1478,7 +1480,7 @@ memoryCmd
   .command('status')
   .description('Show the memory index switch, the index file and the vector state')
   .action(async () => {
-    await memoryStatusCommand(resolveProjectMemoryRoot(process.cwd()));
+    await memoryStatusCommand(resolveProjectMemoryRoot(resolveSessionStateAnchor(process.cwd())));
   });
 
 memoryCmd
@@ -1486,7 +1488,7 @@ memoryCmd
   .description('Build or refresh the memory index')
   .option('--force', 'Rebuild from nothing, which also re-embeds after a model change')
   .action(async (options) => {
-    const exitCode = await memoryIndexCommand(resolveProjectMemoryRoot(process.cwd()), { force: options.force });
+    const exitCode = await memoryIndexCommand(resolveProjectMemoryRoot(resolveSessionStateAnchor(process.cwd())), { force: options.force });
     if (exitCode !== 0) process.exit(exitCode);
   });
 
@@ -1494,7 +1496,7 @@ memoryCmd
   .command('reset')
   .description('Delete the memory index; wiki pages and notes are kept')
   .action(async () => {
-    await memoryResetCommand(resolveProjectMemoryRoot(process.cwd()));
+    await memoryResetCommand(resolveProjectMemoryRoot(resolveSessionStateAnchor(process.cwd())));
   });
 
 memoryCmd
@@ -1506,7 +1508,7 @@ memoryCmd
   .action(async (query: string, options) => {
     const kinds = typeof options.kind === 'string' ? options.kind.split(',') : undefined;
     const exitCode = await memorySearchCommand(
-      resolveProjectMemoryRoot(process.cwd()),
+      resolveProjectMemoryRoot(resolveSessionStateAnchor(process.cwd())),
       query,
       { kinds, limit: options.limit, json: options.json },
     );
@@ -1520,7 +1522,7 @@ memoryCmd
   .option('--dry-run', 'List the pages without deleting them')
   .action(async (options) => {
     const exitCode = await memoryForgetCommand(
-      resolveProjectMemoryRoot(process.cwd()),
+      resolveProjectMemoryRoot(resolveSessionStateAnchor(process.cwd())),
       { session: options.session, dryRun: options.dryRun },
     );
     if (exitCode !== 0) process.exit(exitCode);
@@ -1530,7 +1532,21 @@ memoryCmd
   .command('diagnose')
   .description('Check whether the memory index can run (better-sqlite3, FTS5, vectors)')
   .action(async () => {
-    const exitCode = await memoryDiagnoseCommand(resolveProjectMemoryRoot(process.cwd()));
+    const exitCode = await memoryDiagnoseCommand(resolveProjectMemoryRoot(resolveSessionStateAnchor(process.cwd())));
+    if (exitCode !== 0) process.exit(exitCode);
+  });
+
+memoryCmd
+  .command('history <slug>')
+  .description('Show the stored versions of a wiki page, or the version that answers a time (needs OMC_WIKI_HISTORY=1)')
+  .option('--as-of <time>', 'World time (ISO): whether the version selected by --known-as-of (or the current one) holds then, by its valid_from and valid_until')
+  .option('--known-as-of <time>', 'Record time (ISO): the version recorded at or before this instant selects the version to read')
+  .action(async (slug: string, options) => {
+    const exitCode = await memoryHistoryCommand(
+      resolveProjectMemoryRoot(resolveSessionStateAnchor(process.cwd())),
+      slug,
+      { asOf: options.asOf, knownAsOf: options.knownAsOf },
+    );
     if (exitCode !== 0) process.exit(exitCode);
   });
 
