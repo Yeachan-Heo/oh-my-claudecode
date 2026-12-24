@@ -10,7 +10,7 @@ import os from 'os';
 import { liveRelations } from '../graph.js';
 import { runWikiLifecycle } from '../lifecycle.js';
 import { listClaims, readClaim, runClaimWrite, writeClaimUnsafe } from '../claims.js';
-import { attachEvidence } from '../evidence.js';
+import { attachEvidence } from '../wiki-evidence.js';
 import { searchClaims } from '../claims-query.js';
 import { queryWiki } from '../query.js';
 import { deletePageUnsafe, listPages, parseFrontmatter, readIndex, readPage, resolvePageReference, writePage, writePageUnsafe } from '../storage.js';

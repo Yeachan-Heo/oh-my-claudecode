@@ -10,7 +10,7 @@ import path from 'path';
 import os from 'os';
 import { readClaim, runClaimWrite, type ClaimWriteInput, type ClaimWriteOutcome } from '../claims.js';
 import { claimTimeline, searchClaims } from '../claims-query.js';
-import { attachEvidence } from '../evidence.js';
+import { attachEvidence } from '../wiki-evidence.js';
 import { runWikiGraph } from '../graph.js';
 import { runWikiLifecycle } from '../lifecycle.js';
 import { writePage } from '../storage.js';

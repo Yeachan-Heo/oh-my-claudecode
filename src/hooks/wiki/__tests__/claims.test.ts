@@ -19,7 +19,7 @@ import {
   type ClaimWriteInput,
   type ClaimWriteOutcome,
 } from '../claims.js';
-import { attachEvidence } from '../evidence.js';
+import { attachEvidence } from '../wiki-evidence.js';
 import { searchClaims } from '../claims-query.js';
 import { ontologyFingerprint } from '../ontology.js';
 import { listPages, writePage } from '../storage.js';

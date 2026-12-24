@@ -9,7 +9,7 @@ import fs from 'fs';
 import path from 'path';
 import os from 'os';
 import { runClaimWrite, type ClaimWriteInput, type ClaimWriteOutcome } from '../claims.js';
-import { attachEvidence, reconcileEvidence } from '../evidence.js';
+import { attachEvidence, reconcileEvidence } from '../wiki-evidence.js';
 import { lintWiki } from '../lint.js';
 import { writeLintReport } from '../lint-report.js';
 import { writePage } from '../storage.js';
