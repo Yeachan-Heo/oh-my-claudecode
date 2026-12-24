@@ -1744,6 +1744,12 @@ async function main() {
       } catch { /* never breaks the hook */ }
     }
 
+    // Research gate (OMC_RESEARCH_GATE=1): the research_* tools refresh the marker that the Stop hook reads.
+    if (process.env.OMC_RESEARCH_GATE === '1') {
+      const { syncResearchGateMarker } = await import(pathToFileURL(join(__dirname, 'lib', 'research-gate.mjs')).href);
+      await syncResearchGateMarker(directory, data.session_id || data.sessionId, toolName, toolInput);
+    }
+
     // Update session statistics. The project is kept only for the tool pruning proposal (OMC_TOOLPRUNE=propose|apply), as the
     // root SessionStart also uses, so a session run from a subdirectory counts for its repository.
     const toolCount = updateStats(toolName, sessionId, toolPruneMode() === 'off' ? undefined : toolPruneProjectKey(directory));
@@ -1791,7 +1797,8 @@ async function main() {
     }
 
     // Opt-in TDD guard (OMC_TDD_GUARD): a successful write of a test file, and a test run (red or green), are recorded for the
-    // PreToolUse guard. A failure marker in the output of a test run makes it red; without one it is green.
+    // PreToolUse guard. A Bash command records a test file it writes as a Write does, then its test run (a failure marker in the output
+    // of a test run makes it red; without one it is green). The rules are read from the state root of the project.
     if (tddStateOn()) {
       try {
         const isBashTool = /^bash$/i.test(toolName);
@@ -1804,7 +1811,7 @@ async function main() {
         let backgroundResult = null;
         let backgroundRead = null;
         if (isBashTool) {
-          // A protected secret's command runs under `omc secret proxy ... -- bash -c '<command>'`: the test is the inner command.
+          // A protected secret's command runs under `omc secret proxy ... -- bash -c '<command>'`: the writes and the test are the inner command's.
           const command = unwrapSecretProxy(typeof toolInput.command === 'string' ? toolInput.command : '');
           edit = tddFieldsOfBashWrite(command, directory, await rules());
           if (isBackgroundToolInvocation(toolInput) || typeof rawResponse?.backgroundTaskId === 'string') {
