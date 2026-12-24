@@ -330,12 +330,14 @@ describe('research_exec', () => {
     ]);
   });
 
-  it('caps the stdout kept in a cell at 1 MiB', async () => {
+  it('caps the stdout kept in a cell at 262144 characters and counts the characters cut', async () => {
     await start('run-1');
+    // 2 MiB of 'x' and the newline of print: 2097153 characters, of which 262144 are kept.
     await exec("print('x' * (2 * 1024 * 1024))");
     const text = String(readNotebook().cells[0].outputs[0].text);
-    expect(text.length).toBeLessThan(1024 * 1024 + 200);
-    expect(text).toContain('[truncated');
+    const marker = '\n[truncated 1835009 characters]\n';
+    expect(text.length).toBe(256 * 1024 + marker.length);
+    expect(text).toContain(marker);
   });
 
   it('stops the interpreter when one reply passes 16 MiB, records an error cell and starts a new interpreter next', async () => {
@@ -354,12 +356,14 @@ describe('research_exec', () => {
     expect(pidOf(next)).not.toBe(pid);
   });
 
-  it('caps the error message of a failed cell at 1 MiB', async () => {
+  it('caps the error message of a failed cell at 262144 characters and counts the characters cut', async () => {
     await start('run-1');
+    // 2 MiB of 'm' in the message: 2097152 characters, of which 262144 are kept.
     await exec("raise ValueError('m' * (2 * 1024 * 1024))");
     const output = readNotebook().cells[0].outputs.at(-1) as { evalue: string };
-    expect(output.evalue.length).toBeLessThan(1024 * 1024 + 200);
-    expect(output.evalue).toContain('[truncated');
+    const marker = '\n[truncated 1835008 characters]\n';
+    expect(output.evalue.length).toBe(256 * 1024 + marker.length);
+    expect(output.evalue).toContain(marker);
   });
 
   it('records an interpreter that exits as an error cell, and starts a new one on the next call', async () => {
