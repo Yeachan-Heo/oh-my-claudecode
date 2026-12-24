@@ -81,6 +81,12 @@ describe.skipIf(process.platform === 'win32')('mask (secret redaction)', () => {
     expect(mask(kept)).toBe(kept);
   });
 
+  it('masks Stripe-style sk_live_, sk_test_, rk_live_ and rk_test_ keys', () => {
+    expect(
+      mask('keys sk_live_abcdEFGH1234ijkl, sk_test_abcdEFGH1234ijkl, rk_live_abcdEFGH1234ijkl and rk_test_abcdEFGH1234ijkl'),
+    ).toBe('keys sk_live_[REDACTED], sk_test_[REDACTED], rk_live_[REDACTED] and rk_test_[REDACTED]');
+  });
+
   it('is idempotent on its own output', () => {
     const once = mask('sk-abc123def456ghi789 and token=fixture-1234');
     expect(mask(once)).toBe(once);
