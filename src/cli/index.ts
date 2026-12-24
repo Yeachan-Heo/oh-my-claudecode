@@ -79,7 +79,9 @@ import {
 } from './commands/jev-onnx.js';
 import { presenceCommand } from './commands/presence.js';
 import {
+  compressDiscoverCommand,
   compressRulesExplainCommand,
+  compressRulesTestCommand,
   compressRulesValidateCommand,
   compressSimulateCommand,
   compressStatsCommand,
@@ -3090,15 +3092,21 @@ compressCmd
   .command('stats')
   .description('Show the bytes saved by the tool-result compression (reads the savings log only)')
   .option('--since <window>', 'today, or a number of days from 1d to 30d (default 7d)')
-  .option('--by <field>', 'group the totals by tool, kind, rule or agent')
+  .option('--by <field>', 'group the totals by tool, kind, rule, agent, or by day, week or month')
+  .option('--csv', 'Output the totals as CSV (the group field, before, after, saved, pct)')
+  .option('--discover', 'List the Bash commands of this project\'s session transcripts that no rule or filter cuts (takes only --json)')
   .option('--json', 'Output as JSON')
   .addHelpText('after', `
 Examples:
   $ omc compress stats                          Savings of the last 7 days
   $ omc compress stats --since today --by tool  Today's savings per tool
-  $ omc compress stats --since 30d --json       Savings of the last 30 days as JSON`)
-  .action((options) => {
-    process.exit(compressStatsCommand(options));
+  $ omc compress stats --since 30d --json       Savings of the last 30 days as JSON
+  $ omc compress stats --by day --csv          Daily savings as CSV
+  $ omc compress stats --discover --json       Bash commands worth a rule, as JSON`)
+  .action(async (options) => {
+    process.exit(options.discover
+      ? await compressDiscoverCommand({ json: options.json, since: options.since, by: options.by, csv: options.csv })
+      : compressStatsCommand(options));
   });
 
 compressCmd
@@ -3138,6 +3146,18 @@ Examples:
   $ omc compress rules explain "make test"       Show the rule for make test`)
   .action((command: string) => {
     process.exit(compressRulesExplainCommand(command));
+  });
+
+compressRulesCmd
+  .command('test')
+  .description('Run the tests of the built-in, user and trusted project rules (exit 1 when one fails)')
+  .option('--rule <id>', 'run the tests of this rule only')
+  .addHelpText('after', `
+Examples:
+  $ omc compress rules test                     Run every rule test
+  $ omc compress rules test --rule uv-sync      Run the tests of uv-sync`)
+  .action((options) => {
+    process.exit(compressRulesTestCommand(options));
   });
 
 compressCmd
