@@ -1026,6 +1026,10 @@
       "class": "public"
     },
     {
+      "name": "OMC_RESEARCH_GATE",
+      "class": "public"
+    },
+    {
       "name": "OMC_RESEARCH_MIN_RUNS",
       "class": "public"
     },
@@ -1515,6 +1519,22 @@
     },
     {
       "name": "OMC_TRUST_PROJECT_TOOLS",
+      "class": "public"
+    },
+    {
+      "name": "OMC_TTS_API_KEY",
+      "class": "public"
+    },
+    {
+      "name": "OMC_TTS_BASE_URL",
+      "class": "public"
+    },
+    {
+      "name": "OMC_TTS_CHAIN",
+      "class": "public"
+    },
+    {
+      "name": "OMC_TTS_MODEL",
       "class": "public"
     },
     {
