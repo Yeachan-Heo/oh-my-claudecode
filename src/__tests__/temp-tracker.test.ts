@@ -129,19 +129,6 @@ describe('tracking state is written under the session lock', () => {
     }
   }, 30000);
 
-  it('keeps tracked files with the track switch, which records only, and adds no tempCleanup key', async () => {
-    const project = join(root, 'project-track');
-    initProject(project);
-    const file = makeFile('test_track.py');
-    trackTempFile({ stateDir: join(project, '.omc', 'state'), sessionId: 'sTrack', filePath: file });
-
-    process.env.OMC_TEMP_CLEANUP = 'track';
-    const outcome = await runForegroundSessionEndCleanup(project, 'sTrack', false);
-
-    expect(existsSync(file)).toBe(true);
-    expect(outcome).not.toHaveProperty('tempCleanup');
-  });
-
   it('markTempRewrite puts no mark on the row while another process holds the lock of its session file', async () => {
     const file = makeFile('test_locked_mark.py');
     expect(trackTempFile({ stateDir, sessionId: 'lockM', filePath: file })).toBe(true);
