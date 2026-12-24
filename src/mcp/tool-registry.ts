@@ -42,6 +42,8 @@ import { OPT_IN_GROUPS } from '../../scripts/lib/tool-groups.mjs';
 import { getCustomTools } from '../tools/custom/state.js';
 import { buildCustomTools, buildOptInTools, type OptInEnv } from '../tools/opt-in-tools.js';
 import { musicGenerateTool, videoGenerateTool } from '../tools/media/tool.js';
+import { extManagerTools, getExtTools } from './ext-manager.js';
+import { isExtManagerEnabled } from '../installer/mcp-registry.js';
 import { z } from 'zod';
 import { zodToJsonSchema } from '../tools/zod-json-schema.js';
 import { desktopTools, desktopToolsEnabled } from '../tools/desktop/index.js';
@@ -63,6 +65,8 @@ export interface ToolDef {
     openWorldHint?: boolean;
   };
   schema: z.ZodRawShape | z.ZodObject<z.ZodRawShape>;
+  /** A raw JSON Schema for a tool proxied from another server. ListTools sends it instead of schema. */
+  inputSchema?: Record<string, unknown>;
   handler: (
     args: unknown,
   ) => Promise<{ content: Array<{ type: 'text'; text: string }>; isError?: boolean }>;
@@ -120,6 +124,10 @@ export function buildAllTools(env: OptInEnv = process.env): ToolDef[] {
     // Opt-in: the report_metric tool is registered only when OMC_REPORT_METRIC=1 is set when the server starts.
     ...(env.OMC_REPORT_METRIC === '1'
       ? [{ ...(reportMetricTool as unknown as ToolDef), category: TOOL_CATEGORIES.REPORT_METRIC }]
+      : []),
+    // Opt-in: the extension manager and the tools it has enabled are registered only when OMC_EXT_MANAGER=1 is set when the server starts.
+    ...(isExtManagerEnabled(env)
+      ? tagCategory([...extManagerTools, ...getExtTools()], TOOL_CATEGORIES.EXT)
       : []),
     // Opt-in groups (OMC_ENABLE_TOOLS): off unless named.
     ...buildOptInTools(env),
@@ -188,7 +196,7 @@ export function buildListToolsResponse(envValue?: string, tools: ToolDef[] = all
     tools: getEnabledTools(envValue, tools).map((tool) => ({
       name: tool.name,
       description: tool.describe?.() ?? tool.description,
-      inputSchema: zodToJsonSchema(tool.schema),
+      inputSchema: (tool.inputSchema ?? zodToJsonSchema(tool.schema)) as ListToolsEntry['inputSchema'],
       ...(tool.annotations ? { annotations: tool.annotations } : {}),
     })),
   };
