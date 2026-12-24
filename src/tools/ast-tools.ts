@@ -164,12 +164,23 @@ export function toLangEnum(
   return lang;
 }
 
+/** Wall-clock budget for listing and searching the files of one ast tool call, in milliseconds. */
+export const AST_GREP_TIME_BUDGET_MS = 20_000;
+
+export interface AstToolRunOptions {
+  /** Wall-clock budget in milliseconds; defaults to AST_GREP_TIME_BUDGET_MS. */
+  timeBudgetMs?: number;
+  /** Clock in milliseconds since the epoch; defaults to Date.now. */
+  now?: () => number;
+}
+
 export interface AstToolDefinition<T extends z.ZodRawShape> {
   name: string;
   description: string;
   schema: T;
   handler: (
     args: z.infer<z.ZodObject<T>>,
+    options?: AstToolRunOptions,
   ) => Promise<{ content: Array<{ type: "text"; text: string }> }>;
 }
 
@@ -235,11 +246,9 @@ export const EXT_TO_LANG: Record<string, string> = {
 };
 
 export interface FilesForLanguageResult {
-  /** The files to search, at most `maxFiles` of them. */
+  /** The files found for the language, in walk order. */
   files: string[];
-  /** Every file of the language under the path, including files over the cap. */
-  totalFiles: number;
-  /** True when `totalFiles` is larger than `files.length`. */
+  /** True when the walk stopped at its limit before visiting every directory entry. */
   truncated: boolean;
 }
 
@@ -248,62 +257,55 @@ export interface WalkLimit {
   deadline: number;
   maxEntries: number;
   seen: number;
+  /** Clock in milliseconds since the epoch; defaults to Date.now. */
+  now?: () => number;
   /** Set when the walk stopped at the limit, so the listing is incomplete. */
   stopped?: boolean;
 }
 
 /**
- * Get files matching the language in a directory. The walk still counts every
- * matching file after the cap, so callers can tell that `maxFiles` cut the
- * list short instead of presenting a partial list as complete.
+ * Get files matching the language in a directory, bounded by `limit` (a deadline or entry count).
  */
 export function getFilesForLanguage(
   dirPath: string,
   language: string,
-  maxFiles = 1000,
   limit?: WalkLimit,
 ): FilesForLanguageResult {
-  const { files, totals } = listFilesForLanguages(dirPath, [language], maxFiles, limit);
-  const listed = files.get(language) ?? [];
-  const totalFiles = totals.get(language) ?? 0;
-  return { files: listed, totalFiles, truncated: totalFiles > listed.length };
+  const listing = listFilesForLanguages(dirPath, [language], limit);
+  return { files: listing.files.get(language) ?? [], truncated: listing.stopped };
 }
 
 /**
- * Get the files matching each language in a directory, in one walk. `maxFiles` caps each language. `limit` counts every entry
+ * Get the files matching each language in a directory, in one walk. `limit` counts every entry
  * once, so the languages share it; when it stops the walk, `limit.stopped` is set and the listing is incomplete.
  */
 export function getFilesForLanguages(
   dirPath: string,
   languages: readonly string[],
-  maxFiles = 1000,
   limit?: WalkLimit,
 ): Map<string, string[]> {
-  return listFilesForLanguages(dirPath, languages, maxFiles, limit).files;
+  return listFilesForLanguages(dirPath, languages, limit).files;
 }
 
 interface LanguagesListing {
   files: Map<string, string[]>;
-  totals: Map<string, number>;
+  stopped: boolean;
 }
 
 function listFilesForLanguages(
   dirPath: string,
   languages: readonly string[],
-  maxFiles = 1000,
   limit?: WalkLimit,
 ): LanguagesListing {
   const files = new Map<string, string[]>(languages.map((lang) => [lang, []]));
-  const totals = new Map<string, number>(languages.map((lang) => [lang, 0]));
   const langOf = new Map<string, string>();
   for (const [ext, lang] of Object.entries(EXT_TO_LANG)) {
     if (files.has(lang)) langOf.set(ext, lang);
   }
 
-  // The walk stops at the limit: checked before each directory is read and before each entry. A matching file after
-  // maxFiles is still counted, so callers can tell that the listing was capped.
+  // The walk stops at the limit: checked before each directory is read and before each entry.
   const limitReached = (): boolean => {
-    if (limit && (limit.seen > limit.maxEntries || Date.now() > limit.deadline)) {
+    if (limit && (limit.seen > limit.maxEntries || (limit.now?.() ?? Date.now()) > limit.deadline)) {
       limit.stopped = true;
       return true;
     }
@@ -338,11 +340,7 @@ function listFilesForLanguages(
           }
         } else if (entry.isFile()) {
           const lang = langOf.get(extname(entry.name).toLowerCase());
-          if (lang !== undefined) {
-            totals.set(lang, (totals.get(lang) ?? 0) + 1);
-            const listed = files.get(lang);
-            if (listed && listed.length < maxFiles) listed.push(fullPath);
-          }
+          if (lang !== undefined) files.get(lang)?.push(fullPath);
         }
       }
     } catch {
@@ -361,33 +359,34 @@ function listFilesForLanguages(
   }
 
   if (stat.isFile()) {
-    for (const lang of languages) {
-      files.set(lang, [resolvedPath]);
-      totals.set(lang, 1);
-    }
-    return { files, totals };
+    for (const lang of languages) files.set(lang, [resolvedPath]);
+    return { files, stopped: false };
   }
 
   walk(resolvedPath);
-  return { files, totals };
+  return { files, stopped: limit?.stopped === true };
 }
 
 /**
- * Describe the files a tool searched. When the file cap cut the walk short,
- * say how many files were skipped, so a "No matches found" result is not read
- * as complete.
+ * Describe the files a tool searched. When the time budget cut the walk or the
+ * scan short, say so, so a "No matches found" result is not read as complete.
  */
 function searchedFilesLine(
   scope: FilesForLanguageResult,
+  searchedFiles: number,
+  timeLimited: boolean,
   language: string,
   path: string,
 ): string {
-  if (!scope.truncated) {
-    return `Searched ${scope.files.length} ${language} file(s) in ${path}`;
+  if (!timeLimited) {
+    return `Searched ${searchedFiles} ${language} file(s) in ${path}`;
   }
+  const count = scope.truncated
+    ? `${searchedFiles}`
+    : `${searchedFiles} of ${scope.files.length}`;
   return (
-    `Searched ${scope.files.length} of ${scope.totalFiles} ${language} file(s) in ${path} ` +
-    `(file limit reached; results may be incomplete)\nNarrow "path" to search the rest.`
+    `Searched ${count} ${language} file(s) in ${path} ` +
+    `(time limit reached; results may be incomplete)\nNarrow "path" to search the rest.`
   );
 }
 
@@ -464,7 +463,7 @@ Note: Patterns must be valid AST nodes for the language.`,
       .optional()
       .describe("Maximum results to return (default: 20)"),
   },
-  handler: async (args) => {
+  handler: async (args, options = {}) => {
     const {
       pattern,
       language,
@@ -487,15 +486,21 @@ Note: Patterns must be valid AST nodes for the language.`,
           ],
         };
       }
-      const scope = getFilesForLanguage(validatedPath, language);
+      const now = options.now ?? Date.now;
+      const deadline = now() + (options.timeBudgetMs ?? AST_GREP_TIME_BUDGET_MS);
+      const limit: WalkLimit = { deadline, maxEntries: Number.POSITIVE_INFINITY, seen: 0, now };
+      const scope = getFilesForLanguage(validatedPath, language, limit);
       const { files } = scope;
 
       if (files.length === 0) {
+        const text = scope.truncated
+          ? `No ${language} files found in ${path}\n\n${searchedFilesLine(scope, 0, true, language, path)}`
+          : `No ${language} files found in ${path}`;
         return {
           content: [
             {
               type: "text" as const,
-              text: `No ${language} files found in ${path}`,
+              text,
             },
           ],
         };
@@ -503,9 +508,16 @@ Note: Patterns must be valid AST nodes for the language.`,
       const lang = toLangEnum(sg, language);
 
       const hits: { file: string; startLine: number; body: string }[] = [];
+      let searchedFiles = 0;
+      let timeLimited = false;
 
       for (const filePath of files) {
         if (hits.length >= maxResults) break;
+        if (now() > deadline) {
+          timeLimited = true;
+          break;
+        }
+        searchedFiles += 1;
 
         try {
           const content = readFileSync(filePath, "utf-8");
@@ -529,26 +541,27 @@ Note: Patterns must be valid AST nodes for the language.`,
           // Skip files that fail to parse
         }
       }
+      const timeLimitReached = scope.truncated || timeLimited;
 
       if (hits.length === 0) {
         return {
           content: [
             {
               type: "text" as const,
-              text: `No matches found for pattern: ${pattern}\n\n${searchedFilesLine(scope, language, path)}\n\nTip: Ensure the pattern is a valid AST node. For example:\n- Use "function $NAME" not just "$NAME"\n- Use "console.log($X)" not "console.log"`,
+              text: `No matches found for pattern: ${pattern}\n\n${searchedFilesLine(scope, searchedFiles, timeLimitReached, language, path)}\n\nTip: Ensure the pattern is a valid AST node. For example:\n- Use "function $NAME" not just "$NAME"\n- Use "console.log($X)" not "console.log"`,
             },
           ],
         };
       }
 
-      const header = `Found ${hits.length} match(es) in ${files.length} file(s)\nPattern: ${pattern}\n\n`;
+      const header = `Found ${hits.length} match(es) in ${searchedFiles} file(s)\nPattern: ${pattern}\n\n`;
       const body = isGroupedOutputEnabled()
         ? formatGroupedFiles(hits, { root: groupedOutputRoot() })
         : hits
             .map((hit) => `${hit.file}:${hit.startLine}\n${hit.body}`)
             .join("\n\n---\n\n");
       const notices = [
-        ...(scope.truncated ? [searchedFilesLine(scope, language, path)] : []),
+        ...(timeLimitReached ? [searchedFilesLine(scope, searchedFiles, true, language, path)] : []),
         ...(hits.length >= maxResults
           ? [
               `Showing the first ${hits.length} match(es) (result limit reached; more matches may exist — raise maxResults or narrow "path")`,
@@ -614,7 +627,7 @@ IMPORTANT: dryRun=true (default) only previews changes. Set dryRun=false to appl
       .optional()
       .describe("Preview only, don't apply changes (default: true)"),
   },
-  handler: async (args) => {
+  handler: async (args, options = {}) => {
     const { pattern, replacement, language, path = ".", dryRun = true } = args;
 
     try {
@@ -631,15 +644,21 @@ IMPORTANT: dryRun=true (default) only previews changes. Set dryRun=false to appl
           ],
         };
       }
-      const scope = getFilesForLanguage(validatedPath, language);
+      const now = options.now ?? Date.now;
+      const deadline = now() + (options.timeBudgetMs ?? AST_GREP_TIME_BUDGET_MS);
+      const limit: WalkLimit = { deadline, maxEntries: Number.POSITIVE_INFINITY, seen: 0, now };
+      const scope = getFilesForLanguage(validatedPath, language, limit);
       const { files } = scope;
 
       if (files.length === 0) {
+        const text = scope.truncated
+          ? `No ${language} files found in ${path}\n\n${searchedFilesLine(scope, 0, true, language, path)}`
+          : `No ${language} files found in ${path}`;
         return {
           content: [
             {
               type: "text" as const,
-              text: `No ${language} files found in ${path}`,
+              text,
             },
           ],
         };
@@ -662,10 +681,17 @@ IMPORTANT: dryRun=true (default) only previews changes. Set dryRun=false to appl
         line: number;
       }[] = [];
       let totalReplacements = 0;
+      let searchedFiles = 0;
+      let timeLimited = false;
       const failed: { file: string; message: string }[] = [];
       const fallbackFiles: string[] = [];
 
       for (const filePath of files) {
+        if (now() > deadline) {
+          timeLimited = true;
+          break;
+        }
+        searchedFiles += 1;
         try {
           // Read through a descriptor: the identity and mtime taken here are what the
           // write checks the file against.
@@ -798,19 +824,20 @@ IMPORTANT: dryRun=true (default) only previews changes. Set dryRun=false to appl
         }
       }
 
+      const timeLimitReached = scope.truncated || timeLimited;
       if (changes.length === 0 && failed.length === 0) {
         return {
           content: [
             {
               type: "text" as const,
-              text: `No matches found for pattern: ${pattern}\n\n${searchedFilesLine(scope, language, path)}`,
+              text: `No matches found for pattern: ${pattern}\n\n${searchedFilesLine(scope, searchedFiles, timeLimitReached, language, path)}`,
             },
           ],
         };
       }
 
       const mode = dryRun ? "DRY RUN (no changes applied)" : "CHANGES APPLIED";
-      const header = `${mode}\n\nFound ${totalReplacements} replacement(s) in ${files.length} file(s)\nPattern: ${pattern}\nReplacement: ${replacement}\n\n`;
+      const header = `${mode}\n\nFound ${totalReplacements} replacement(s) in ${searchedFiles} file(s)\nPattern: ${pattern}\nReplacement: ${replacement}\n\n`;
 
       const shownChanges = changes.slice(0, 50);
       const changeList = isGroupedOutputEnabled()
@@ -831,7 +858,7 @@ IMPORTANT: dryRun=true (default) only previews changes. Set dryRun=false to appl
           : "";
 
       const notices = [
-        ...(scope.truncated ? [searchedFilesLine(scope, language, path)] : []),
+        ...(timeLimitReached ? [searchedFilesLine(scope, searchedFiles, true, language, path)] : []),
         ...fallbackFiles.map((file) => `Written in place (rename refused): ${file}`),
         ...failed.map((f) => `Failed to write ${f.file}: ${f.message}`),
       ].join("\n");

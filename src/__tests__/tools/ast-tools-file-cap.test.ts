@@ -6,6 +6,8 @@ import {
   astGrepReplaceTool,
   astGrepSearchTool,
   getFilesForLanguage,
+  type AstToolRunOptions,
+  type WalkLimit,
 } from '../../tools/ast-tools.js';
 
 let project: string;
@@ -29,75 +31,87 @@ function writeMany(count: number, source: string): void {
 async function search(
   pattern: string,
   options: { maxResults?: number } = {},
+  runOptions: AstToolRunOptions = {},
 ): Promise<string> {
-  const result = await astGrepSearchTool.handler({
-    pattern,
-    language: 'typescript',
-    path: project,
-    context: 0,
-    ...options,
-  });
+  const result = await astGrepSearchTool.handler(
+    {
+      pattern,
+      language: 'typescript',
+      path: project,
+      context: 0,
+      ...options,
+    },
+    runOptions,
+  );
   return result.content[0]?.text ?? '';
 }
 
-async function replace(pattern: string, replacement: string): Promise<string> {
-  const result = await astGrepReplaceTool.handler({
-    pattern,
-    replacement,
-    language: 'typescript',
-    path: project,
-    dryRun: true,
-  });
+async function replace(
+  pattern: string,
+  replacement: string,
+  runOptions: AstToolRunOptions = {},
+): Promise<string> {
+  const result = await astGrepReplaceTool.handler(
+    {
+      pattern,
+      replacement,
+      language: 'typescript',
+      path: project,
+      dryRun: true,
+    },
+    runOptions,
+  );
   return result.content[0]?.text ?? '';
 }
 
-describe('getFilesForLanguage file cap accounting', () => {
-  it('reports how many files exist beyond the cap', () => {
-    writeMany(3, 'export const value = 1;\n');
-
-    const capped = getFilesForLanguage(project, 'typescript', 2);
-
-    expect(capped.files).toHaveLength(2);
-    expect(capped.totalFiles).toBe(3);
-    expect(capped.truncated).toBe(true);
-  });
-
-  it('does not mark a complete walk as truncated', () => {
-    writeMany(3, 'export const value = 1;\n');
+describe('getFilesForLanguage listing limits', () => {
+  it('returns every matching file rather than stopping at 1,000', () => {
+    writeMany(1001, 'export const value = 1;\n');
 
     const complete = getFilesForLanguage(project, 'typescript');
-    const unlimited = getFilesForLanguage(project, 'typescript', Number.POSITIVE_INFINITY);
 
-    expect(complete.files).toHaveLength(3);
-    expect(complete.totalFiles).toBe(3);
+    expect(complete.files).toHaveLength(1001);
     expect(complete.truncated).toBe(false);
-    expect(unlimited.files).toHaveLength(3);
-    expect(unlimited.truncated).toBe(false);
+  });
+
+  it('marks the listing truncated when the walk deadline has passed', () => {
+    writeMany(3, 'export const value = 1;\n');
+    const limit: WalkLimit = {
+      deadline: Date.now() - 1,
+      maxEntries: Number.POSITIVE_INFINITY,
+      seen: 0,
+    };
+
+    const capped = getFilesForLanguage(project, 'typescript', limit);
+
+    expect(capped.files).toHaveLength(0);
+    expect(capped.truncated).toBe(true);
+    expect(limit.stopped).toBe(true);
   });
 });
 
-describe('ast_grep_search file cap reporting', () => {
-  it('says the search is incomplete instead of a plain "No matches found"', async () => {
+describe('ast_grep_search time budget reporting', () => {
+  it('searches more than 1,000 files without a file cap notice', async () => {
     writeMany(1001, 'export const value = 1;\n');
 
     const text = await search('eval($X)');
 
     expect(text).toContain('No matches found for pattern: eval($X)');
-    expect(text).toContain('Searched 1000 of 1001 typescript file(s)');
-    expect(text).toContain('file limit reached; results may be incomplete');
-    expect(text).toContain('Narrow "path" to search the rest.');
+    expect(text).toContain(`Searched 1001 typescript file(s) in ${project}`);
+    expect(text).not.toContain('file limit reached');
+    expect(text).not.toContain('time limit reached');
   });
 
-  it('keeps the complete-result message for a search under the cap', async () => {
+  it('keeps the complete-result message for a search that fits the budget', async () => {
     writeMany(2, 'export const one = foo(1);\n');
 
     const text = await search('foo($X)');
 
     expect(text).toContain('Found 2 match(es) in 2 file(s)');
-    expect(text).not.toContain('file limit reached');
+    expect(text).not.toContain('time limit reached');
   });
 
-  it('marks a result cut by maxResults as incomplete', async () => {
+  it('marks a result cut by maxResults as incomplete without claiming a time limit', async () => {
     writeMany(25, 'export const one = foo(1);\n');
 
     const text = await search('foo($X)', { maxResults: 20 });
@@ -105,39 +119,81 @@ describe('ast_grep_search file cap reporting', () => {
     expect(text).toContain('Found 20 match(es)');
     expect(text).toContain('Showing the first 20 match(es) (result limit reached; more matches may exist');
     expect(text).toContain('raise maxResults or narrow "path"');
+    expect(text).not.toContain('time limit reached');
   });
 
-  it('mentions the file cap when matches were found only in the searched files', async () => {
-    writeMany(1001, 'export const one = foo(1);\n');
+  it('reports partial results when the time budget stops the file scan', async () => {
+    writeMany(3, 'export const one = foo(1);\n');
 
-    const text = await search('foo($X)', { maxResults: 5 });
+    // Calibrate how many clock reads one complete search of these files makes,
+    // then let the clock pass the deadline at the last file check.
+    let calls = 0;
+    await search('foo($X)', {}, { now: () => { calls += 1; return 0; } });
 
-    expect(text).toContain('Found 5 match(es)');
-    expect(text).toContain('Searched 1000 of 1001 typescript file(s)');
-    expect(text).toContain('file limit reached; results may be incomplete');
+    let ticks = 0;
+    const text = await search('foo($X)', {}, {
+      timeBudgetMs: 1000,
+      now: () => (ticks += 1) < calls ? 0 : 1001,
+    });
+
+    expect(text).toContain('Found 2 match(es) in 2 file(s)');
+    expect(text).toContain(`Searched 2 of 3 typescript file(s) in ${project} (time limit reached; results may be incomplete)`);
+    expect(text).toContain('Narrow "path" to search the rest.');
+  });
+
+  it('reports the time limit when the walk stops before listing any files', async () => {
+    writeMany(2, 'export const value = 1;\n');
+    let ticks = 0;
+
+    const text = await search('eval($X)', {}, {
+      timeBudgetMs: 1000,
+      now: () => (ticks += 1) === 1 ? 0 : 1001,
+    });
+
+    expect(text).toContain(`No typescript files found in ${project}`);
+    expect(text).toContain(`Searched 0 typescript file(s) in ${project} (time limit reached; results may be incomplete)`);
+    expect(text).toContain('Narrow "path" to search the rest.');
   });
 });
 
-describe('ast_grep_replace file cap reporting', () => {
-  it('says a no-match replace is incomplete instead of a plain "No matches found"', async () => {
+describe('ast_grep_replace time budget reporting', () => {
+  it('replaces across more than 1,000 files without a file cap notice', async () => {
+    writeMany(1001, 'export const one = foo(1);\n');
+
+    const text = await replace('foo($A)', 'bar($A)');
+
+    expect(text).toContain('Found 1001 replacement(s) in 1001 file(s)');
+    expect(text).not.toContain('file limit reached');
+    expect(text).not.toContain('time limit reached');
+    expect(text).toContain('To apply changes, run with dryRun: false');
+  });
+
+  it('reports a no-match replace over more than 1,000 files as complete', async () => {
     writeMany(1001, 'export const value = 1;\n');
 
     const text = await replace('foo($A)', 'bar($A)');
 
     expect(text).toContain('No matches found for pattern: foo($A)');
-    expect(text).toContain('Searched 1000 of 1001 typescript file(s)');
-    expect(text).toContain('file limit reached; results may be incomplete');
-    expect(text).toContain('Narrow "path" to search the rest.');
+    expect(text).toContain(`Searched 1001 typescript file(s) in ${project}`);
+    expect(text).not.toContain('file limit reached');
+    expect(text).not.toContain('time limit reached');
   });
 
-  it('mentions the file cap when replacements were made in the searched files', async () => {
-    writeMany(1001, 'export const one = foo(1);\n');
+  it('mentions the time limit when replacements stop partway through the files', async () => {
+    writeMany(3, 'export const one = foo(1);\n');
 
-    const text = await replace('foo($A)', 'bar($A)');
+    let calls = 0;
+    await replace('foo($A)', 'bar($A)', { now: () => { calls += 1; return 0; } });
 
-    expect(text).toContain('Found 1000 replacement(s)');
-    expect(text).toContain('Searched 1000 of 1001 typescript file(s)');
-    expect(text).toContain('file limit reached; results may be incomplete');
+    let ticks = 0;
+    const text = await replace('foo($A)', 'bar($A)', {
+      timeBudgetMs: 1000,
+      now: () => (ticks += 1) < calls ? 0 : 1001,
+    });
+
+    expect(text).toContain('Found 2 replacement(s) in 2 file(s)');
+    expect(text).toContain(`Searched 2 of 3 typescript file(s) in ${project} (time limit reached; results may be incomplete)`);
+    expect(text).toContain('Narrow "path" to search the rest.');
     expect(text).toContain('To apply changes, run with dryRun: false');
   });
 });
