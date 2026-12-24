@@ -29,6 +29,7 @@ import {
 import {
   acquireBrowser,
   clearStaleLock,
+  ownsPid,
   releaseBrowser,
   resolveAttachEndpoint,
   startTimeOf,
@@ -909,6 +910,45 @@ describe.runIf(NODE_22_OR_NEWER)('launcher run, enable, disable, doctor', () => 
       bystander.kill();
     }
   }, 60_000);
+
+  it.skipIf(process.platform === 'win32')('a recorded Chrome without a start identity is kept and not signalled', async () => {
+    const sb = makeSandbox({ chrome: true });
+    const bystander = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 60000)'], { stdio: 'ignore' });
+    try {
+      // A state file without a start identity (an older launcher wrote it, or its identity could not be read): the live pid
+      // cannot be told from a reused one. Its port does not answer, so the launcher stops with an error that names the pid,
+      // keeps the record and signals nothing.
+      mkdirSync(browserStateDir(sb), { recursive: true });
+      writeFileSync(
+        join(browserStateDir(sb), 'omc.json'),
+        JSON.stringify({
+          chromePid: bystander.pid,
+          chromeStart: null,
+          port: 18899,
+          webSocketDebuggerUrl: 'ws://127.0.0.1:1/devtools/browser/old',
+          startedAt: new Date().toISOString(),
+        }),
+      );
+
+      const result = launcher(sb, ['run'], { FAKE_NPX_ID: 'nostart' });
+      expect(result.status).not.toBe(0);
+      expect(`${result.stdout}${result.stderr}`).toContain(`pid ${bystander.pid}`);
+      expect(`${result.stdout}${result.stderr}`).toContain(`delete ${join(browserStateDir(sb), 'omc.json')}`);
+      expect(`${result.stdout}${result.stderr}`).toContain('do not stop the process');
+      expect(isAlive(bystander.pid as number)).toBe(true);
+      expect(existsSync(join(browserStateDir(sb), 'omc.json'))).toBe(true);
+    } finally {
+      bystander.kill();
+    }
+  }, 60_000);
+});
+
+describe('managed Chrome ownership', () => {
+  it('takes a live pid for the recorded Chrome only when the recorded start identity reads back equal, on every platform', () => {
+    expect(ownsPid(process.pid, undefined)).toBe(false);
+    expect(ownsPid(process.pid, null)).toBe(false);
+    expect(ownsPid(process.pid, 'start-identity-of-no-process')).toBe(false);
+  });
 });
 
 describe('npx invocation', () => {

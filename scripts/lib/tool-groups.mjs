@@ -57,6 +57,8 @@ const DISABLE_TOOLS_GROUP_MAP = {
   'document': 'document',
   'mem': 'mem',
   'secrets': 'secrets',
+  'info': 'info',
+  'ext': 'ext',
   'tts': 'tts',
 };
 
@@ -90,6 +92,7 @@ const OPT_IN_GROUPS = [
   'mem',
   'review',
   'secrets',
+  'info',
   'tts',
 ];
 
