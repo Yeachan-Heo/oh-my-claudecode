@@ -1147,7 +1147,7 @@ function startHookTiming(targetPath, args) {
 // compares that import closure with the baseline first. A symbolic link, a non-regular file or a changed file gives its plugin-relative path
 // (Tampered); a missing baseline entry gives no verdict (NoBaseline). The source of each module is read, never run.
 const CHECKER_REL = 'scripts/lib/hook-integrity.mjs';
-// A relative module specifier: `from './x.mjs'`, `import './x.mjs'` or `import('./x.mjs')`.
+// A relative module specifier in a static import, a re-export or a dynamic import.
 const RELATIVE_SPECIFIER_RE = /\b(?:from|import)\s*\(?\s*['"](\.\.?\/[^'"\n]+)['"]/g;
 
 // The version of the plugin manifest, '' when it is missing or unreadable (the checker reads it the same way).
