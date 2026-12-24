@@ -302,6 +302,10 @@
       "class": "internal"
     },
     {
+      "name": "OMC_EXT_MANAGER",
+      "class": "public"
+    },
+    {
       "name": "OMC_FACTORY_HMAC_SECRET",
       "class": "internal"
     },
@@ -699,6 +703,10 @@
     },
     {
       "name": "OMC_MISSION_BOARD_SERVE",
+      "class": "public"
+    },
+    {
+      "name": "OMC_MOBILE",
       "class": "public"
     },
     {
@@ -1126,6 +1134,10 @@
       "class": "public"
     },
     {
+      "name": "OMC_SSH_BIN",
+      "class": "public"
+    },
+    {
       "name": "OMC_STATE_DIR",
       "class": "public"
     },
@@ -1240,6 +1252,10 @@
     {
       "name": "OMC_TEAM_READY_TIMEOUT_MS",
       "class": "internal"
+    },
+    {
+      "name": "OMC_TEAM_REPORT",
+      "class": "public"
     },
     {
       "name": "OMC_TEAM_RESUME_BRANCH",

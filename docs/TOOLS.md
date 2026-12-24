@@ -23,6 +23,7 @@ Unlike skills that users invoke directly, tools are used internally by agents du
 - [CodeGraph](#codegraph) — Code graph questions through the CodeGraph CLI (opt-in with `OMC_ENABLE_TOOLS=codegraph`)
 - [Desktop](#desktop) — Read a desktop window and act on its elements (opt-in with `OMC_DESKTOP=1`, Linux X11)
 - [Research Ledger](#research-ledger) — Claim and evidence ledger for research runs (opt-in with `OMC_ENABLE_TOOLS=research`)
+- [SSH](#ssh) — Runs commands and works on files on hosts from the ssh host registry (opt-in with `OMC_ENABLE_TOOLS=ssh` or `ssh-files`)
 - [Research Notebook](#research-notebook) — Research runs with a notebook and Python execution (opt-in with `OMC_ENABLE_TOOLS=research`)
 - [Semantic Index](#semantic-index) — Find code by meaning from a local or remote embedding model (opt-in with `OMC_SEMANTIC_INDEX=1`)
 - [Skills](#skills) — Internal skill management tools
@@ -33,12 +34,12 @@ Unlike skills that users invoke directly, tools are used internally by agents du
 - [Hindsight](#hindsight) — Memory server tools (opt-in, `OMC_ENABLE_TOOLS=hindsight`)
 - [Archive](#archive) — Lists and reads zip, tar and tar.gz archives (opt-in with `OMC_ENABLE_TOOLS=archive`)
 - [Mermaid](#mermaid) — Renders Mermaid diagrams to text (opt-in with `OMC_ENABLE_TOOLS=mermaid`)
-- [SSH](#ssh) — Runs commands on hosts from the ssh host registry (opt-in with `OMC_ENABLE_TOOLS=ssh`)
 - [Telegram](#telegram) — Sends a project file to the Telegram chat (opt-in with `OMC_ENABLE_TOOLS=telegram`)
 - [GitHub](#github) — Reads GitHub issues and pull requests through the gh CLI (opt-in with `OMC_ENABLE_TOOLS=github`)
 - [Image](#image) — Generates and edits images with a provider (opt-in with `OMC_ENABLE_TOOLS=image`)
 - [Document](#document) — Reads the text of docx, xlsx and pptx files (opt-in with `OMC_ENABLE_TOOLS=document`)
 - [Remote Tasks](#remote-tasks) — Runs a task on another OMC host through ssh (opt-in with `OMC_ENABLE_TOOLS=remote`)
+- [Info](#info) — Harness state report `omc_info` (opt-in with `OMC_ENABLE_TOOLS=info`)
 - [Custom Tools](#custom-tools) — Tools from user files in the custom tool directories (opt-in with `OMC_ENABLE_TOOLS=custom`, standalone server only)
 - [Secrets](#secrets-opt-in-group-secrets) — Stored secrets kept out of the conversation (opt-in with `OMC_ENABLE_TOOLS=secrets`)
 - [Disabling Tool Groups](#disabling-tool-groups) — Hide tool groups with `OMC_DISABLE_TOOLS`
@@ -1196,6 +1197,42 @@ Hosts come from two files: `ssh-hosts.json` in the OMC config root (user) and `s
 
 While the group is enabled, the server tells the client when a registry file changes, so the next tool list shows the new hosts without a restart.
 
+### File tools
+
+The file tools work under the root that a host has in the registry, on the host itself. They need python3 and a POSIX shell there and install nothing. They are registered only when `OMC_ENABLE_TOOLS` names `ssh-files`. A host without a root is refused with the advice to add one.
+
+#### `ssh_read`
+
+Reads a text file under the host root. Lines are numbered from 1. A read returns at most 50 KB; `more: use start=N` in the output gives the next window. Files over 16 MiB are refused.
+
+```
+ssh_read(host="prod", path="app/main.ts", start=1, lines=200)
+```
+
+Paths are relative to the root. A `..` or a link that leaves the root is refused with `outside_root`. The output is untrusted data.
+
+#### `ssh_write`
+
+Writes a whole file under the host root and creates missing directories. The new file keeps the content as sent. An existing file keeps its owner, group and mode, which needs the account to own the file or to be root: otherwise the write is refused with `permission` and nothing changes. A path with a `.git` segment (in any letter case), a path that resolves into a `.git` directory, and a path inside the metadata directory that a `.git` link or gitdir file in the root points to are refused with `git_metadata`.
+
+```
+ssh_write(host="prod", path="notes/todo.txt", content="...", expected_sha256="...")
+```
+
+With `expected_sha256` (the sha256 from the last read) the write is refused with `stale` when the file changed. The request is sent once: a failed connection is reported as `connection_failed` and is not retried.
+
+#### `ssh_edit`
+
+Replaces exact text in a file. `old_text` must occur once unless `replace_all` is true. The file keeps its UTF-8 byte order mark, its line ending style (CRLF or LF) and its owner, group and mode; `old_text` and `new_text` may use either. `expected_sha256` works as in `ssh_write`, and the owner rule (`permission`) and the `.git` refusal (`git_metadata`) are the same as in `ssh_write`.
+
+#### `ssh_search`
+
+Searches the text files under the host root with a regular expression, one line at a time. Output lines are `path:line: text`, up to about 40 KB. Git decides the file list only when the nearest `.git` at or above the root is a real directory owned by the account that runs the search: then the files that `.gitignore` lists are skipped, and nothing above that `.git` is looked at. A root the repository ignores as a whole, because it lies in an ignored directory or a rule names it, is searched as plain files: every file under it is searched. A root whose contents a rule ignores lists the names git keeps: a rule such as `*` with `!*/` and `!*.ts` keeps the `.ts` files and leaves an ignored `.env` out. When git keeps nothing in such a root but dot files, as with `/log/*` and `!/log/.keep`, the root is searched as plain files too. When git fails (a `check-ignore` or `ls-files` error, or no git on the host), the tree is walked the same way. A `.git` that is a file or a link (a submodule or a worktree) ends the search with no repository: every file under the root is searched and `.gitignore` is not applied. So is a `.git` owned by another account, and a root with no `.git` above it, where no git command runs and a bare-repository layout written into the root is read as plain files. `incomplete: true` means an entry was skipped that the search could not look at: a directory without search permission, a file that cannot be read, a loop of links, a link whose target cannot be read, a directory that git warns it cannot open, or a directory the walk cannot open; also a path that leaves the root, or a nested repository or submodule (its files are not listed by the parent repository); a link to a directory, a tracked file that is no longer on the disk, and a dangling link inside the root are not counted. Files over 16 MiB and binary files are not searched.
+
+```
+ssh_search(host="prod", pattern="TODO", glob="*.ts")
+```
+
 ### Registry commands
 
 `omc ssh` writes both registry files. `omc ssh list` reads them.
@@ -1203,12 +1240,13 @@ While the group is enabled, the server tells the client when a registry file cha
 ```bash
 omc ssh add prod example.com --user deploy --port 2222 --key ~/.ssh/id_deploy
 omc ssh add prod example.com --trust-host       # fetch the host key, show its fingerprint, ask first
+omc ssh add app example.com --root /srv/app     # the file tools work under /srv/app
 omc ssh add staging staging.example.com --scope project
 omc ssh list
 omc ssh remove prod
 ```
 
-`add` refuses a name that is already in the same registry. `--trust-host` adds the key to `~/.ssh/known_hosts` only after a yes; a no leaves the registry and known_hosts unchanged. `--scope` is `user` by default; `list` shows both registries.
+`add` refuses a name that is already in the same registry. `--root` must be an absolute path; the command resolves it on the host with `cd` and `pwd -P` and stores the canonical path. `--trust-host` adds the key to `~/.ssh/known_hosts` only after a yes; a no leaves the registry and known_hosts unchanged. `--scope` is `user` by default; `list` shows both registries.
 
 ### Tool
 
@@ -1524,6 +1562,16 @@ Each provider takes only some of the size options, and a call that sets one it d
 
 The default base URL of `alibaba` is the DashScope international host, `https://dashscope-intl.aliyuncs.com`, which takes a pay-as-you-go key. Pair it with `DASHSCOPE_API_KEY` and leave `OMC_IMAGE_BASE_URL` unset. A Token Plan key is not interchangeable with a pay-as-you-go key: keep it in `DASHSCOPE_API_KEY` (or `OMC_IMAGE_API_KEY`) and set `OMC_IMAGE_BASE_URL` to the API host of that Token Plan.
 
+With `gif` (`frame_count` 2 to 16, default 9; `frame_duration_ms` 20 to 655350, default 200; `{}` takes both defaults) the provider draws the frames as one PNG sprite sheet of equal cells in a regular grid, and one animated GIF is saved in place of the images. `gif` needs `output_format` unset and `count` 1 or unset, and the provider must return a PNG sheet, which is cut into the grid of the frame count (9 frames: 3 by 3). `gif` also refuses `background transparent`, because the GIF is flattened over white, and refuses a sheet size whose cells would be over 1024 pixels on a side before any request is sent. A sheet that is not a PNG, or that cannot be cut into the GIF, is saved under `.omc/artifacts/images/` and its path is named in the error.
+
+#### `make_gif`
+
+Writes an animated GIF from PNG frames or from one PNG spritesheet. `frames` lists 2 to 16 PNG files inside the project, all of one size, each at most 1024 pixels on a side. `spritesheet` is one PNG of equal cells in a regular grid: `cols` by `rows` cells (both default to 1), read left to right and then top to bottom; the cells are 2 to 16 and each is at most 1024 pixels on a side. Give exactly one of the two. `frame_duration_ms` is the delay of every frame (20 to 655350 ms, default 200), rounded to hundredths of a second. `loop` is the loop count, 0 to repeat forever (default), up to 65535. The GIF goes to `out`, a path inside the project; an existing file there is replaced. The result gives the frame count and the size. Only PNG input is read (8-bit, not interlaced).
+
+#### `gif_frames`
+
+Splits a GIF inside the project into PNG frames, `frame-1.png`, `frame-2.png` and so on, and one `sheet.png` of all the frames. The files go to `out_dir`, a folder inside the project that is created when it is missing; existing files with these names are replaced. The sheet has one cell per frame in a regular grid, as the grid that `generate_image` with `gif` asks for. A GIF must have 2 to 16 frames, each at most 1024 pixels on a side. Each frame is the whole screen, drawn over the frame before it: disposal method 2 clears the area of the frame, 3 restores the canvas from before the frame, and 0 and 1 keep the canvas.
+
 ---
 ## TTS
 
@@ -1587,6 +1635,25 @@ A run is `claude -p --output-format stream-json --verbose --permission-mode <mod
 ### Grants on the host
 
 `omc remote` manages the grants and live runs on the host that runs the tasks. `omc remote grant NAME --pubkey FILE` prints the authorized_keys line for a public key. `omc remote list` shows the live runs. `omc remote revoke NAME` stops the live runs of a grant; removing its line from `authorized_keys` stops new runs.
+
+---
+
+## Info
+
+`omc_info` reports the harness state in one text: the OMC version and host, the state paths, the `OMC_*`, `ANTHROPIC_*` and `CLAUDE_*` variables that are set (a variable whose name contains `KEY`, `TOKEN`, `SECRET`, `PASSWORD`, `WEBHOOK` or `DSN` is shown as `<set>`, and a URL value has its query string masked; a URL value with an @ in it shows only its scheme), the tool groups (`on`, `off` or `disabled`), the built-in tool surface, the custom tools, the permission mode of the session, the active modes, the hook conflicts and the LSP servers.
+
+It is registered only while `OMC_ENABLE_TOOLS` names the `info` group. The permission mode is read from the session named by `CLAUDE_CODE_SESSION_ID`, the variable the host gives the MCP server, as `agent_result` reads it. The PreToolUse hook records it for that session, and only while the hook's environment also names `info`. Without the variable the report says `unknown (no session id)`. After `/clear` the server keeps the session it started with, so the mode shown can belong to an earlier session.
+
+Pass `section` to show one part: `version`, `paths`, `env`, `tools`, `permission`, `modes`, `hooks` or `lsp`. The report is capped at 6000 bytes and framed as untrusted output.
+
+#### `omc_info`
+
+Reports the harness state.
+
+```
+omc_info()
+omc_info(section="tools")
+```
 
 ---
 
@@ -1667,7 +1734,8 @@ While a group is enabled, the server sends one instructions line for it.
 | `hindsight` | `hindsight_recall`, `hindsight_retain`, `hindsight_reflect` |
 | `research` | `research_start`, `research_ledger`, `research_exec`, `research_complete` |
 | `ssh` | `ssh_exec` |
-| `image` | `generate_image` |
+| `ssh-files` | `ssh_read`, `ssh_write`, `ssh_edit`, `ssh_search` |
+| `image` | `generate_image`, `make_gif`, `gif_frames` |
 | `path` | `oc_path` |
 | `geoip` | `ip_lookup` |
 | `sandbox` | `sandbox_snapshot`, `sandbox_fork`, `sandbox_destroy`, `sandbox_release`, `sandbox_list` |
@@ -1677,6 +1745,7 @@ While a group is enabled, the server sends one instructions line for it.
 | `patch` | `apply_patch`, `apply_patch_undo` |
 | `encoding` | `text_read`, `text_edit` |
 | `acp` | `acp_run` (also needs `OMC_ACP=1`) |
+| `info` | `omc_info` |
 | `binary` | `binary_open`, `binary_list`, `binary_get`, `binary_edit`, `binary_script` |
 | `artifact` | `artifact_publish`, `artifact_list`, `artifact_delete` |
 | `custom` | the tools of the [custom tool directories](#custom-tools) (standalone server only) |
@@ -1781,10 +1850,18 @@ export OMC_DISABLE_TOOLS="lsp,python-repl,project-memory"
 | `tts` | `tts` (opt-in group) |
 | `review` | `report_findings` |
 | `secrets` | all `secret_*` tools |
+| `ext` | the extension manager's tools and the tools of the servers it has enabled (registered with `OMC_EXT_MANAGER=1`) |
+| `info` | `omc_info` |
 
 The opt-in groups of [Enabling Tool Groups](#enabling-tool-groups) accept the same names here, and this setting wins over `OMC_ENABLE_TOOLS`.
 
 The exported `allCustomTools` aggregate is not filtered by `OMC_DISABLE_TOOLS`.
+
+## Extension Manager
+
+`ext_search` shows only the name of a registry entry, the file name of its command and, for a URL, its host. A URL with an `@` shows only its scheme and `<masked>`, and only when `://` follows the scheme (otherwise nothing), because its host can hold a secret. It never shows the arguments or the rest of a URL, and it matches the same text, so a search cannot find a secret in them. A command with a space in it shows no file name, so only its registry name finds it, and its start error gives only the error code, never the server's message. The switch must also be set where `omc setup` runs, because the setup writes the servers that are not dormant to the host configs, and a host starts them from there.
+
+With `OMC_EXT_MANAGER=1` the standalone MCP server offers three tools, `ext_search`, `ext_enable` and `ext_disable`. A server in the MCP registry with `"dormant": true` is not written to the Claude or Codex config. `ext_search` finds such servers by name, command file name or URL host. `ext_enable` starts one over stdio and offers its tools as `ext__<server>__<tool>`; every call goes through the OMC server, and its result is capped at 64 KB and marked as untrusted. `ext_disable` stops the server and removes its tools. The host sends `notifications/tools/list_changed` after each change. The in-process server (`omcToolsServer`) does not run the extension manager.
 
 ## Custom Tools
 

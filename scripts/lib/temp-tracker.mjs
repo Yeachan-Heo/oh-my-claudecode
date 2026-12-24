@@ -206,7 +206,7 @@ function rewriteTagOf(toolUseId, sessionId) {
  * the same call takes the new identity (settleTempRewrite). A file that no longer matches its row, because it was replaced before the call, gets
  * no mark and is left alone. A mark is used once: the next mark or settle on the path replaces it.
  */
-export function markTempRewrite({ stateDir, sessionId, toolName, toolInput, toolUseId }) {
+export function markTempRewrite({ stateDir, sessionId, toolName, toolInput, toolUseId, tmpRoot = tmpdir() }) {
   const path = rewrittenTempPath(toolName, toolInput);
   const tag = rewriteTagOf(toolUseId, sessionId);
   if (path === null || !tag) return;
@@ -215,7 +215,7 @@ export function markTempRewrite({ stateDir, sessionId, toolName, toolInput, tool
     let changed = false;
     for (const entry of data.entries) {
       if (entry.path !== path) continue;
-      if (dropReason(entry) === null) entry.rewriteTag = tag;
+      if (dropReason(entry, tmpRoot) === null) entry.rewriteTag = tag;
       else delete entry.rewriteTag;
       changed = true;
     }
