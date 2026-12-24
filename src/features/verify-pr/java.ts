@@ -126,6 +126,11 @@ function mustRun(runtime: ContainerRuntime, args: readonly string[], label: stri
   if (result.status !== 0) throw new Error(`${label} failed: ${result.stderr.trim()}`);
 }
 
+/** Podman copies its proxy variables into a container unless told not to: the host's proxy address must not reach PR code. */
+function proxyArgs(runtime: ContainerRuntime): string[] {
+  return runtime === 'podman' ? ['--http-proxy=false'] : [];
+}
+
 function requireWaived(context: PrepareContext): void {
   if (context.executionApproval.mode !== 'waived') {
     throw new JavaRefusal(1, 'java rounds need prepare --execution waived: the PR code runs only in containers');
@@ -280,7 +285,7 @@ export function seedArm(options: SeedOptions): SeedMarker {
   const m2 = m2RepoDir(roundDir, arm);
   rmSync(m2, { recursive: true, force: true });
   const name = containerName('seed', arm, context, roundDir);
-  mustRun(runtime, ['create', '--name', name, '--cap-drop', 'ALL', '--security-opt', 'no-new-privileges', image, 'sleep', 'infinity'], 'create seed container');
+  mustRun(runtime, ['create', '--name', name, ...proxyArgs(runtime), '--cap-drop', 'ALL', '--security-opt', 'no-new-privileges', image, 'sleep', 'infinity'], 'create seed container');
   try {
     mustRun(runtime, ['start', name], 'start seed container');
     mustRun(runtime, ['cp', `${source}/.`, `${name}:/work`], 'copy sanitized source in');
@@ -386,7 +391,7 @@ export function runBattery(options: BatteryOptions): BatteryResult {
   const name = containerName('battery', arm, context, roundDir);
   // The settings are the seed's own mirror settings: Maven tracks the repository an artifact came from by its id.
   const argv = ['mvn', '-o', '-B', '-ntp', '-s', SETTINGS_FILE, '-Dmaven.repo.local=/m2', ...mavenArgs];
-  mustRun(runtime, ['create', '--name', name, ...userArgs, '--network', 'none', '--cap-drop', 'ALL', '--security-opt', 'no-new-privileges', '-v', `${mount}:/m2:${mode}`, image, 'sleep', 'infinity'], 'create battery container');
+  mustRun(runtime, ['create', '--name', name, ...userArgs, ...proxyArgs(runtime), '--network', 'none', '--cap-drop', 'ALL', '--security-opt', 'no-new-privileges', '-v', `${mount}:/m2:${mode}`, image, 'sleep', 'infinity'], 'create battery container');
   const { exitCode, output } = runBatteryContainer(runtime, name, source, mirrorSettings(marker.mirror), argv, timeoutSec, rootless);
 
   const logsDir = join(roundDir, 'logs');

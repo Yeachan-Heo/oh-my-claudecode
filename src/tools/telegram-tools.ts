@@ -11,13 +11,9 @@ import { basename, isAbsolute, join } from 'path';
 import { z } from 'zod';
 import type { ToolDef } from '../mcp/tool-registry.js';
 import { getNotificationConfig } from '../notifications/config.js';
-<<<<<<< HEAD
 import { loadSecretsHelper } from '../notifications/secrets-helper.js';
-import { sendTelegramDocument } from '../notifications/dispatcher.js';
-=======
 import { sendTelegramFile, type TelegramUploadKind } from '../notifications/dispatcher.js';
 import { readMediaKind } from '../notifications/media-classify.js';
->>>>>>> 6d7d1cf81f21c57a28be62b422bbf38e7b905676
 import { redactTokens } from '../notifications/redact.js';
 import { validateWorkingDirectory } from '../lib/worktree-paths.js';
 import { isOffRecordEgress } from '../../scripts/lib/off-record-gate.mjs';
@@ -34,10 +30,6 @@ const kindSchema = z.enum(['file', 'auto', 'image', 'video', 'voice']);
 type KindChoice = z.infer<typeof kindSchema>;
 
 const telegramSendFileSchema = {
-<<<<<<< HEAD
-  path: z.string().min(1).describe('Project file: relative to the project root, or absolute inside it.'),
-  caption: z.string().max(1024).optional().describe('Caption, up to 1024 chars.'),
-=======
   path: z.string().min(1).describe('Project file, relative or absolute.'),
   caption: z.string().max(1024).optional().describe('Caption, max 1024 chars.'),
   kind: kindSchema
@@ -45,7 +37,6 @@ const telegramSendFileSchema = {
     .describe(
       'file (default), auto (photo for PNG/JPEG, else document), image, video (MP4), voice (Ogg). Bytes must match.',
     ),
->>>>>>> 6d7d1cf81f21c57a28be62b422bbf38e7b905676
 };
 const argsSchema = z.object(telegramSendFileSchema);
 
