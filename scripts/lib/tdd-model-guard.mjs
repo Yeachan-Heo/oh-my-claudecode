@@ -6,6 +6,7 @@
 // stub), otherwise claude from PATH outside generated provider shim directories. The idea of a model check comes from
 // tdd-guard (MIT); the text here is written for this guard.
 import { createRequire } from 'node:module';
+import { DEFAULT_TDD_INSTRUCTIONS, readTddInstructions } from './tdd-guard.mjs';
 
 const require = createRequire(import.meta.url);
 const { runClaudeChild } = require('../provider/lib/claude-child.cjs');
@@ -14,13 +15,17 @@ export const MODEL_TIMEOUT_MS = 20000;
 const MAX_CHANGE_CHARS = 6000;
 const MAX_REASON_CHARS = 300;
 
-const SYSTEM_PROMPT = [
+const SYSTEM_HEAD = [
   'You guard a test-first workflow for one edit of a source file.',
   'You see the file path, the tool, the change and the test state. You do not see the test files or their output.',
-  'Answer DENY when the test state says no red test run came after the last test edit: the failing test for this change has not been seen to fail.',
-  'Otherwise answer ALLOW.',
-  'Answer with one line: ALLOW, or DENY: <one short sentence with the reason>.',
-].join('\n');
+  'Answer DENY when the edit does not meet one of these requirements:',
+];
+const SYSTEM_TAIL = ['Otherwise answer ALLOW.', 'Answer with one line: ALLOW, or DENY: <one short sentence with the reason>.'];
+
+/** The system prompt: the rules of instructions.md (<rules root>/tdd-guard) when the file exists, else the default rule. */
+export function systemPromptOf(instructions) {
+  return [...SYSTEM_HEAD, instructions ?? DEFAULT_TDD_INSTRUCTIONS.trim(), ...SYSTEM_TAIL].join('\n');
+}
 
 const isStamp = (value) => typeof value === 'number' && Number.isFinite(value);
 
@@ -40,10 +45,11 @@ export function parseModelAnswer(stdout) {
 }
 
 /**
- * The refusal of the model for one write, or null when the write may go on. `rels` are the source paths of the write, relative to
- * the project; `data` the PreToolUse payload, `state` the parsed tdd-guard.json. The model sees the change and the test state.
+ * The refusal of the model for one tool call, or null when the call may go on. `rels` are the guarded source paths of the call, relative to
+ * the project (the model is asked once for all of them); `data` the PreToolUse payload, `state` the parsed tdd-guard.json, `rulesRoot` the
+ * rules root of the project (resolveTddRulesRoot). The model sees the change and the test state.
  */
-export async function modelTddRefusal({ rels, data, state, env = process.env }) {
+export async function modelTddRefusal({ rels, data, state, env = process.env, rulesRoot }) {
   if (!isStamp(state.skillAt)) return null;
   try {
     const redAfterEdit = isStamp(state.lastRedAt)
@@ -62,7 +68,7 @@ export async function modelTddRefusal({ rels, data, state, env = process.env }) 
     ].join('\n');
     const run = await runClaudeChild({
       ...(env.OMC_TDD_GUARD_CLAUDE_BIN ? { binary: env.OMC_TDD_GUARD_CLAUDE_BIN } : {}),
-      role: SYSTEM_PROMPT,
+      role: systemPromptOf(readTddInstructions(rulesRoot)),
       prompt,
       timeoutMs: MODEL_TIMEOUT_MS,
       env,
