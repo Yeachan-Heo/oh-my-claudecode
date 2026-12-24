@@ -54,10 +54,10 @@ const DISABLE_TOOLS_GROUP_MAP = {
   'artifact': 'artifact',
   'custom': 'custom',
   'document': 'document',
+  'secrets': 'secrets',
   'info': 'info',
   'ext': 'ext',
   'skill-mcp': 'skill-mcp',
-  'secrets': 'secrets',
   'tts': 'tts',
 };
 
@@ -89,9 +89,9 @@ const OPT_IN_GROUPS = [
   'artifact',
   'custom',
   'document',
-  'info',
   'review',
   'secrets',
+  'info',
   'tts',
 ];
 

@@ -52,11 +52,11 @@ export const TOOL_CATEGORIES = {
   ARTIFACT: 'artifact',
   CUSTOM: 'custom',
   DOCUMENT: 'document',
-  INFO: 'info',
-  EXT: 'ext',
   SKILL_MCP: 'skill-mcp',
   REVIEW: 'review',
   SECRETS: 'secrets',
+  INFO: 'info',
+  EXT: 'ext',
   TTS: 'tts',
 } as const;
 export type ToolCategory = typeof TOOL_CATEGORIES[keyof typeof TOOL_CATEGORIES];

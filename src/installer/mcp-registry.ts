@@ -3,7 +3,6 @@ import { homedir } from 'os';
 import { dirname, join, normalize, resolve } from 'path';
 import { isDeepStrictEqual } from 'util';
 
-import { isExtManagerEnabled } from '../mcp/ext-manager.js';
 import { getClaudeConfigDir } from '../utils/config-dir.js';
 import {
   getGlobalOmcConfigPath,
@@ -405,6 +404,14 @@ function bootstrapRegistryFromClaude(settings: Record<string, unknown>, registry
   ensureParentDir(registryPath);
   writeMcpFileSync(registryPath, JSON.stringify(registry, null, 2), true);
   return registry;
+}
+
+/**
+ * Whether the extension manager is on (OMC_EXT_MANAGER=1). Defined here, not in mcp/ext-manager.ts: that module loads the
+ * MCP SDK, and this one is loaded by the plugin HUD, which must run without node_modules.
+ */
+export function isExtManagerEnabled(env: Record<string, string | undefined> = process.env): boolean {
+  return env.OMC_EXT_MANAGER === '1';
 }
 
 /**
