@@ -33,7 +33,8 @@ import { loadContextText } from './lib/context-text-loader.mjs';
 import { offRecordMarkedSync } from './lib/off-record-gate.mjs';
 import { maskHighConfidenceSecrets } from './lib/jev-mask.mjs';
 import { NO_REPLACE, REDACT_BUDGET_MS, appendRedactRows, redactToolResponse, maskedValueOf, withheldToolResponse } from './lib/tool-output-redact.mjs';
-import { compressToolOutput, compressedMarker, originalPath, storeOriginal } from './lib/tool-output-compress.mjs';
+import { compressToolOutput, compressedMarker, isCompressedOutput, originalPath, storeOriginal } from './lib/tool-output-compress.mjs';
+import { runCommandFilter } from './lib/command-filters/index.mjs';
 import { appendSavingsRows, savingsLogPath } from './lib/compress-savings-log.mjs';
 import { maskSecretLiterals } from './lib/secret-mask.mjs';
 import { loadSecretLiterals, maskedCallData, maskStoredSecretsIn } from './lib/secret-literals.mjs';
@@ -1500,6 +1501,14 @@ function resultText(toolName, value) {
   return null;
 }
 
+// The command of a Bash call, or null. The input is either the object of the call or its command text. A secret proxy wrapper is
+// unwrapped to the command it runs, so the filter of that command applies.
+function bashCommand(data) {
+  const input = data.tool_input || data.toolInput || {};
+  const command = typeof input === 'string' ? input : typeof input.command === 'string' ? input.command : null;
+  return command === null ? null : unwrapSecretProxy(command);
+}
+
 // The text blocks of an MCP result: the array itself, or the `content` array of an object. Null for any other shape.
 function contentBlocks(value) {
   if (Array.isArray(value)) return value;
@@ -1507,31 +1516,42 @@ function contentBlocks(value) {
 }
 
 /**
- * Cuts one text. Returns `{ text, saving }`, the cut text with its marker and the savings row, or null. In `on` mode the masked
- * original is stored; in `shadow` mode its path is named and nothing is written. Throws on a failure.
+ * Cuts one text. A Bash result goes first through the filter of its command (scripts/lib/command-filters/, rule id in the
+ * saving), then through the generic compressor. Returns `{ text, saving }`, the cut text with its marker and the savings row, or
+ * null; a text that already carries the marker is not cut again. In `on` mode the masked original is stored; in `shadow` mode its
+ * path is named and nothing is written. Throws on a failure.
  */
 function cutText(toolName, text, data, mode, stateRoot) {
+  if (isCompressedOutput(text)) return null;
   const session = data.session_id || data.sessionId || 'unknown';
   const shadow = mode === 'shadow';
   if (!shadow && !stateRoot) throw new Error('tool-result compression needs a state root');
   const before = Buffer.byteLength(text, 'utf8');
-  const result = compressToolOutput({ toolName, text, store: { stateRoot: stateRoot ?? '', session, dryRun: shadow } });
-  if (!result) return null;
-  let out = result.text;
-  // A JSON result carries its own marker and original; the other kinds get the original stored here and the marker added.
+  const filter = toolName === 'Bash' ? runCommandFilter(bashCommand(data), text) : null;
+  // The generic compressor takes a filtered text as its input; its original is stored below, so it gets no store here.
+  const result = compressToolOutput({
+    toolName,
+    text: filter ? filter.text : text,
+    store: filter ? null : { stateRoot: stateRoot ?? '', session, dryRun: shadow },
+  });
+  if (!filter && !result) return null;
+  const kind = result ? result.kind : 'filter';
+  let out = result ? result.text : filter.text;
+  // A JSON result from the generic compressor carries its own marker and original. A filtered result gets neither from it (its
+  // store is null), so the original is stored here and the marker added whatever the kind.
   // Shadow mode names the path the original would have, so its saving has the size of the `on` mode row.
-  if (result.kind !== 'json') {
+  if (filter || kind !== 'json') {
     const path = shadow ? originalPath(stateRoot ?? '', session, text) : storeOriginal(stateRoot, session, text).path;
     const compressedBytes = Buffer.byteLength(out, 'utf8');
-    out = `${out}\n${compressedMarker({ originalBytes: before, compressedBytes, kind: result.kind, path })}`;
+    out = `${out}\n${compressedMarker({ originalBytes: before, compressedBytes, kind, path })}`;
   }
   const saving = {
     ts: new Date().toISOString(),
     session,
     agent: data.agent_id || data.agentId || null,
     tool: toolName,
-    kind: result.kind,
-    rule: null,
+    kind,
+    rule: filter ? filter.id : null,
     before,
     after: Buffer.byteLength(out, 'utf8'),
     shadow,

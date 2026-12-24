@@ -1,0 +1,25 @@
+./src/tools/grouped-file-output.ts
+./src/tools/lsp/utils.ts
+./src/tools/lsp/index.ts
+./src/tools/lsp/__tests__/grouped-output.test.ts
+./src/tools/diagnostics/index.ts
+./src/tools/diagnostics/__tests__/lsp-result-grouped.test.ts
+./src/tools/ast-tools.ts
+./src/tools/lsp-tools.ts
+./src/__tests__/tools/grouped-file-output.test.ts
+./src/__tests__/tools/ast-tools-grouped-output.test.ts
+./scripts/lib/tool-output-compress.mjs
+./scripts/lib/tool-output-compress-json.mjs
+./scripts/lib/tool-output-compress.d.mts
+./scripts/lib/compress-savings-log.mjs
+./scripts/lib/command-filters/index.mjs
+./scripts/lib/command-filters/git.mjs
+./scripts/lib/command-filters/cargo.mjs
+./scripts/lib/command-filters/js-test.mjs
+./scripts/lib/command-filters/grouped.mjs
+./scripts/lib/command-filters/docker.mjs
+./scripts/post-tool-verifier.mjs
+./NOTICE
+./docs/HOOKS.md
+./docs/REFERENCE.md
+find: './tmp/locked': Permission denied
