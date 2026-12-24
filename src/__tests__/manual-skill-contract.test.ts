@@ -35,6 +35,7 @@ export const MANUAL_SKILLS: Array<{ name: string; maxBytes: number }> = [
   { name: 'design-extract', maxBytes: 3500 },
   { name: 'doc-sync', maxBytes: 8192 },
   { name: 'docs-audit', maxBytes: 8192 },
+  { name: 'dream', maxBytes: 3200 },
   { name: 'eval-integrity', maxBytes: 5000 },
   { name: 'figma', maxBytes: 3584 },
   { name: 'find-simplifications', maxBytes: 6000 },

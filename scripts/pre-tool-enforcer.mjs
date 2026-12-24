@@ -42,7 +42,8 @@ import { bundledSkillKey, resolveSkillStatesFailOpen, skillStateDenialReason, sk
 import { matchesOmcCliSubcommand } from './lib/omc-cli-match.mjs';
 import { isJevAppliedLogEnabled, isJevShadowOptedIn, jevModeFor, jevNoulOf, recordJevApplied, recordJevShadow, setJevHookContext, setJevSessionId } from './lib/jev-shadow.mjs';
 import { pointerSecretPath } from './lib/jev-pointer-secret-path.mjs';
-import { agentLimit, poolDir, poolEnabled, readPoolState, refusalText, reserveAgent, writePoolRow } from './lib/jev-pool.mjs';
+import { agentLimit, agentPoolActive, poolDir, poolEnabled, readPoolState, refusalText, reserveAgent, writePoolRow } from './lib/jev-pool.mjs';
+import { formatSpendReason, invalidCeilingsOf, measureSpend, spendMode, spendPolicy, spendReason } from './lib/spend-admission.mjs';
 import { isTruthyProviderFlag } from './lib/provider-env-helpers.mjs';
 import { isJevLogContextEnabled, isJevRowTelemetryEnabled, JEV_ROW_NO_ANSWER, jevLogContextOf, resolveExcerptChars, resolveJevLogMaxBytes, rotateJevLog } from './jev-resolve.mjs';
 import { denialMarker, denialStateFileName, isDenialSwitchOn, registerDenial } from './lib/jev-denial-counter.mjs';
@@ -3088,11 +3089,26 @@ function withHandoffContext(output) {
 // no denial path needs to give one back. The SubagentStart, SubagentStop and PostToolUseFailure hooks commit or
 // release the reservation. A read error of the pool state never refuses (fail-open).
 let poolPending = null; // set by evaluateAgentPool when the occupancy check passed: what settlePoolReservation reserves
-function evaluateAgentPool(toolName, data, stateDir) {
+// The spend ceiling (scripts/lib/spend-admission.mjs, OMC_SPEND_CEILING_TOKENS or OMC_SPEND_CEILING_USD) is measured here, once the
+// call passed the occupancy check, and admitted under the pool lock in settlePoolReservation. With the ceiling on, the reservations
+// are kept even with the pool off, and the occupancy limit counts only with the pool on.
+// A ceiling variable set to a value that is not a positive number: a refusal in hard mode, a warning in soft mode.
+function invalidCeilingNote(invalid, stateDir) {
+  if (invalid.length === 0) return {};
+  const reason = spendReason('spend_ceiling_invalid', { name: invalid[0] });
+  return spendMode(process.env) === 'hard' ? { refuse: reason, stateDir } : { warn: reason, stateDir };
+}
+
+function evaluateAgentPool(toolName, data, stateDir, omcRoot) {
   poolPending = null;
-  if (!poolEnabled()) return null;
+  const invalid = invalidCeilingsOf(process.env);
+  if (!agentPoolActive()) {
+    if (invalid.length > 0) poolPending = { ...invalidCeilingNote(invalid, stateDir), reserve: false };
+    return null;
+  }
+  const policy = spendPolicy(process.env);
   const dir = poolDir(process.env, stateDir);
-  const limit = agentLimit();
+  const limit = poolEnabled() ? agentLimit() : 0;
   const toolInput = data && typeof data === 'object' ? (data.tool_input ?? data.toolInput) : undefined;
   const sessionId = typeof data?.session_id === 'string' ? data.session_id : '';
   const toolUseId = typeof data?.tool_use_id === 'string' ? data.tool_use_id : '';
@@ -3114,8 +3130,33 @@ function evaluateAgentPool(toolName, data, stateDir) {
   if (decision === 'deny') {
     return { continue: true, hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason: `[AGENT POOL] ${refusalText(occupied, limit)}` } };
   }
-  if (decision === 'allow') poolPending = { dir, sessionId, toolUseId, subagentType, label, toolName, stateDir };
+  // An unreadable pool still goes to settlePoolReservation under a ceiling: there the spend admission fails closed.
+  if (decision === 'allow' || (decision === 'unreadable' && policy !== null)) {
+    const spend = policy === null ? null : measureLaunchSpend(policy, omcRoot, data);
+    poolPending = { dir, sessionId, toolUseId, subagentType, label, toolName, stateDir, spend, reserve: true, ...invalidCeilingNote(invalid, stateDir) };
+  }
   return null;
+}
+
+// The spend of the window for one launch: the session transcript is read into the ledger first. A transcript that is missing or unreadable is not zero spend.
+function measureLaunchSpend(policy, omcRoot, data) {
+  const transcriptPath = typeof data?.transcript_path === 'string' && data.transcript_path ? data.transcript_path : null;
+  let measured;
+  try {
+    measured = transcriptPath === null
+      ? { error: 'spend_measurement_unreadable' }
+      : measureSpend({ stateRoot: omcRoot, policy, sessionId: typeof data?.session_id === 'string' ? data.session_id : null, transcriptPath, env: process.env });
+  } catch {
+    measured = { error: 'spend_measurement_unreadable' };
+  }
+  return { ...policy, observed: measured.error ? { error: measured.error, model: measured.model ?? null, name: measured.name ?? null } : measured.observed };
+}
+
+// Adds a text to the additionalContext of an allow output (a soft launch without a bound is admitted with a warning).
+function withAdditionalContext(output, text) {
+  const hookSpecificOutput = output?.hookSpecificOutput ?? { hookEventName: 'PreToolUse' };
+  const prior = typeof hookSpecificOutput.additionalContext === 'string' && hookSpecificOutput.additionalContext ? `${hookSpecificOutput.additionalContext}\n` : '';
+  return { ...output, hookSpecificOutput: { ...hookSpecificOutput, additionalContext: `${prior}${text}` } };
 }
 
 // True when the hook output refuses the call: a deny decision, or the shapes that end in one (continue false, a block decision).
@@ -3130,15 +3171,30 @@ function settlePoolReservation(output, input) {
   const pending = poolPending;
   poolPending = null;
   if (!pending || outputDeniesCall(output)) return output;
+  if (pending.refuse) return spendDenial(pending.refuse, input, pending.stateDir);
+  if (pending.warn) output = withAdditionalContext(output, pending.warn);
+  if (!pending.reserve) return output;
   try {
-    const result = reserveAgent({ dir: pending.dir, sessionId: pending.sessionId, toolUseId: pending.toolUseId, subagentType: pending.subagentType, label: pending.label });
+    const result = reserveAgent({ dir: pending.dir, sessionId: pending.sessionId, toolUseId: pending.toolUseId, subagentType: pending.subagentType, label: pending.label, spend: pending.spend });
+    if (result.ok === false && result.spend) {
+      writePoolRow(pending.dir, { tool_name: pending.toolName, session_id: pending.sessionId || null, tool_use_id: pending.toolUseId || null, subagent_type: pending.subagentType, alive: result.alive, pending: result.occupied - result.alive, occupied: result.occupied, limit: result.limit, decision: 'deny', spend_code: result.spend.code });
+      return spendDenial(formatSpendReason(result.spend, pending.spend.unit), input, pending.stateDir);
+    }
     if (result.ok === false) {
       writePoolRow(pending.dir, { tool_name: pending.toolName, session_id: pending.sessionId || null, tool_use_id: pending.toolUseId || null, subagent_type: pending.subagentType, alive: result.alive, pending: result.occupied - result.alive, occupied: result.occupied, limit: result.limit, decision: 'deny' });
       const reason = denialReasonWithCounter('agent-pool', `[AGENT POOL] ${refusalText(result.occupied, result.limit)}`, input, pending.stateDir);
       return { continue: true, hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason: reason } };
     }
-  } catch { /* an I/O failure: allow without a reservation (fail-open) */ }
+    if (result.warning) return withAdditionalContext(output, spendReason(result.warning, {}, pending.spend.unit));
+  } catch {
+    // An I/O failure allows the call without a reservation (fail-open), but a launch under a spend ceiling is refused: its spend is unknown.
+    if (pending.spend !== null) return spendDenial(spendReason('spend_measurement_unreadable'), input, pending.stateDir);
+  }
   return output;
+}
+
+function spendDenial(reason, input, stateDir) {
+  return { continue: true, hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason: denialReasonWithCounter('agent-pool', reason, input, stateDir) } };
 }
 
 // The named-only Jev point `delegation` (OMC_JEV=delegation, delegation:shadow or delegation:active; `all` never enables it,
@@ -4577,7 +4633,7 @@ async function main() {
 
     // Opt-in agent pool (OMC_JEV_POOL=1): refuses Agent/Task calls over the ceiling before any Jev query.
     if (toolName === 'Task' || toolName === 'Agent') {
-      const poolDeny = evaluateAgentPool(toolName, data, stateDir);
+      const poolDeny = evaluateAgentPool(toolName, data, stateDir, omcRoot);
       if (poolDeny) {
         poolDeny.hookSpecificOutput.permissionDecisionReason = denialReasonWithCounter('agent-pool', poolDeny.hookSpecificOutput.permissionDecisionReason, data, stateDir);
         emitPreToolUseOutput(poolDeny, data);

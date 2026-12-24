@@ -49,6 +49,7 @@ import { createPrdScaffold } from './lib/ralph-startup.mjs';
 import { recordPromptShape } from './lib/plan-turn-guard.mjs';
 import { bundledSkillKey, resolveSkillStatesFailOpen, skillStateOf, skillStatesEnabled } from './lib/skill-states.mjs';
 import { presenceHintCheck } from './lib/presence-hint.mjs';
+import { replanHintsContext, replanThresholdsFrom } from './lib/replan-hints.mjs';
 
 // Opt-in skill states (OMC_SKILL_STATES=1): a keyword that names a bundled skill which is off for this user or project starts nothing.
 function keywordSkillOff(name, directory) {
@@ -222,6 +223,21 @@ function extractPrompt(input) {
 
 function isExplicitRalplanSlashInvocation(prompt) {
   return /^\s*\/(?:oh-my-claudecode:)?ralplan(?:\s|$)/i.test(prompt);
+}
+
+// The [REPLAN HINTS] block for a ralplan start, followed by a blank line; empty unless OMC_REPLAN_HINTS=1 and a hint is active.
+function replanHintsBlockFor(omcRoot) {
+  if (process.env.OMC_REPLAN_HINTS !== '1') return '';
+  try {
+    const thresholds = replanThresholdsFrom(process.env.OMC_REPLAN_PREFER_MIN, process.env.OMC_REPLAN_AVOID_MAX);
+    // The hook has no plan id: replanDecisionsPath reads the only plan under plans/, else the legacy decisions file.
+    const block = replanHintsContext(omcRoot, thresholds);
+    return block ? `${block}\n\n` : '';
+  } catch (error) {
+    // The block is advisory: an unreadable hint store adds nothing and never stops the start.
+    process.stderr.write(`[OMC] replan hints skipped: ${error.message}\n`);
+    return '';
+  }
 }
 
 function isExplicitRalphSlashInvocation(prompt) {
@@ -2764,6 +2780,7 @@ async function main() {
         `[RALPLAN INIT]\n` +
         `Explicit /ralplan invoke detected during UserPromptSubmit.\n` +
         `ralplan state has been initialized immediately and marked awaiting confirmation so the stop hook will not block this startup path.\n\n` +
+        replanHintsBlockFor(omcRoot) +
         createSkillInvocation('ralplan', prompt, '', directory)
       )));
       return;
@@ -3276,6 +3293,10 @@ async function main() {
     // The quota horizon goes first; it is recorded as sent only after the answer that carries it is printed.
     const quota = quotaHorizonNote({ omcRoot, sessionId });
     const additionalContextParts = [quota ? `${quota.text}\n\n` : '', listNotes.text, ...taskSizeNotes, referenceNotes].filter(Boolean);
+    if (resolved.some(m => m.name === 'ralplan')) {
+      const replanBlock = replanHintsBlockFor(omcRoot);
+      if (replanBlock) additionalContextParts.push(replanBlock);
+    }
     for (const [keywordName, message] of MODE_MESSAGE_KEYWORDS) {
       const index = resolved.findIndex(m => m.name === keywordName);
       if (index !== -1) {

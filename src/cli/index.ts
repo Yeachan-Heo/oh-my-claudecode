@@ -181,6 +181,7 @@ import {
   changeWindowUninstall,
   changeWindowVerify,
 } from './commands/change-window.js';
+import { hintCommand, HINT_HELP } from './hint.js';
 import { aliasRetirementCommand, ALIAS_RETIREMENT_HELP } from './commands/alias-retirement.js';
 import { skillCuratorCommand } from './commands/skill-curator.js';
 import { moaCommand, MOA_HELP } from './commands/moa.js';
@@ -3388,6 +3389,73 @@ wish
     process.exitCode = result.code;
   });
 
+const dream = program
+  .command('dream')
+  .description('Advisory exploration of git history and .omc state (opt-in: OMC_DREAM=1)');
+
+dream
+  .command('dry-run')
+  .description('Print dreaming proposals; writes nothing')
+  .option('--limit <n>', 'Number of recent commits to read (1-200)', integerOption(1, 200), 20)
+  .option('--json', 'Print the preview as JSON')
+  .action(async (options) => {
+    const { dreamDryRunCommand } = await import('./dream.js');
+    const result = dreamDryRunCommand({ json: options.json ?? false, limit: options.limit });
+    console.log(result.stdout);
+    process.exitCode = result.code;
+  });
+
+dream
+  .command('submit <id>')
+  .description('Keep a dry-run proposal as an idea wish (needs OMC_WISHLIST=1); it runs nothing')
+  .option('--limit <n>', 'Commit window the proposal was read from (1-200)', integerOption(1, 200), 20)
+  .action(async (id: string, options) => {
+    const { dreamDecisionCommand } = await import('./dream.js');
+    const result = dreamDecisionCommand('submit', id, { limit: options.limit });
+    console.log(result.stdout);
+    process.exitCode = result.code;
+  });
+
+dream
+  .command('promote <id>')
+  .description('Mark a submitted proposal promoted and print it for you to act on; runs nothing')
+  .action(async (id: string) => {
+    const { dreamDecisionCommand } = await import('./dream.js');
+    const result = dreamDecisionCommand('promote', id);
+    console.log(result.stdout);
+    process.exitCode = result.code;
+  });
+
+dream
+  .command('reject <id>')
+  .description('Drop a submitted proposal')
+  .action(async (id: string) => {
+    const { dreamDecisionCommand } = await import('./dream.js');
+    const result = dreamDecisionCommand('reject', id);
+    console.log(result.stdout);
+    process.exitCode = result.code;
+  });
+
+dream
+  .command('defer <id>')
+  .description('Keep a submitted proposal open for later')
+  .action(async (id: string) => {
+    const { dreamDecisionCommand } = await import('./dream.js');
+    const result = dreamDecisionCommand('defer', id);
+    console.log(result.stdout);
+    process.exitCode = result.code;
+  });
+
+dream
+  .command('loop-template')
+  .description('Print the body of .claude/loop.md: the dry run, run only when the task list is empty')
+  .action(async () => {
+    const { dreamLoopTemplateCommand } = await import('./dream.js');
+    const result = dreamLoopTemplateCommand();
+    console.log(result.stdout);
+    process.exitCode = result.code;
+  });
+
 attention
   .command('reply <sessionId> <text...>')
   .description('Send a reply into the panel of a session that waits for you')
@@ -3854,6 +3922,26 @@ program
   .addHelpText('after', `\n${SKILLS_HELP}`)
   .action(async (args: string[]) => {
     await skillStatesCommand(args);
+  });
+
+/**
+ * Replanning hints from explicit feedback: `omc hint add|list|retire|edit`. A hint reorders candidates; it never gates them.
+ */
+program
+  .command('hint')
+  .description('Replanning hints from explicit feedback (see omc hint help)')
+  .helpOption(false)
+  .allowUnknownOption(true)
+  .allowExcessArguments(true)
+  .argument('[args...]', 'hint subcommand arguments')
+  .addHelpText('after', `\n${HINT_HELP}`)
+  .action(async (args: string[]) => {
+    try {
+      await hintCommand(args);
+    } catch (error) {
+      console.error(`[hint] ${error instanceof Error ? error.message : String(error)}`);
+      process.exitCode = 1;
+    }
   });
 
 /**

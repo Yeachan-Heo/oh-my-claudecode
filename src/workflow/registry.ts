@@ -356,6 +356,7 @@ const SKILL_ENTRIES: readonly WorkflowEntry[] = [
   entry({ name: 'native-first', kind: 'skill', decision: 'keep', riskClass: 'advisory', owner: REGISTRY_OWNER, notes: 'Routes init, code review and security review to Claude Code native commands first; OMC only when the user wants other models or adversarial review.' }),
   entry({ name: 'mcp-call', kind: 'skill', decision: 'keep', riskClass: 'advisory', owner: REGISTRY_OWNER, notes: 'Manual MCP call skill: calls server tools through omc mcp from the shell; never registers a server; mcporter only for OAuth, a daemon or code generation.' }),
   entry({ name: 'streamdeck-cmux', kind: 'skill', decision: 'keep', riskClass: 'advisory', owner: REGISTRY_OWNER, notes: 'Manual Stream Deck operator skill for interactive cmux sessions; answers through omc deck only.' }),
+  entry({ name: 'dream', kind: 'skill', decision: 'keep', riskClass: 'advisory', owner: REGISTRY_OWNER, notes: 'Manual only (disable-model-invocation): read-only dreaming pass over recent work that returns advisory proposals; off unless OMC_DREAM=1; never a default gate.' }),
   entry({ name: 'plan-attest', kind: 'skill', decision: 'keep', riskClass: 'advisory', owner: REGISTRY_OWNER, notes: 'Records a local hash of an approved plan; the hash is not a human approval.' }),
   entry({ name: 'test-failures', kind: 'skill', decision: 'keep', riskClass: 'advisory', owner: REGISTRY_OWNER, notes: 'Manual-only guide to the testreport tools (OMC_ENABLE_TOOLS=testreport); reads reports, never runs tests.' }),
 ];
