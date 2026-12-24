@@ -135,6 +135,8 @@ import type { SessionEndInput } from "./session-end/index.js";
 import type { StopContext } from "./todo-continuation/index.js";
 // Security: wrap untrusted file content to prevent prompt injection
 import { wrapUntrustedFileContent } from "../agents/prompt-helpers.js";
+import { isOffRecordEgress } from "../../scripts/lib/off-record-gate.mjs";
+import { setJudgmentSessionId } from "./jev/resolver.js";
 import {
   isHookShadowEnabled,
   runShadowObservation,
@@ -1320,6 +1322,11 @@ function bashSubstitutionBodies(command: string): string[] {
 }
 
 const WORKER_BASH_MAX_DEPTH = 8;
+
+/** The calls whose command text the team-worker guard reads: Bash, and Monitor when it carries a command string. */
+function isShellCommandCall(toolName: string | undefined, toolInput: unknown): boolean {
+  return toolName === "Bash" || (toolName === "Monitor" && typeof (toolInput as { command?: unknown } | undefined)?.command === "string");
+}
 
 /**
  * Returns why the team worker may not run `command`, or null. `depth` counts the texts this command is nested in. `quotedWord`
@@ -2681,6 +2688,8 @@ export const _openclaw = {
     context: import("../openclaw/types.js").OpenClawContext,
   ) => {
     if (process.env.OMC_OPENCLAW !== "1") return;
+    // An off-record session sends nothing to the gateway, whatever the event (OMC_OFF_RECORD=1 and the session is switched off).
+    if (isOffRecordEgress({ sessionId: context.sessionId })) return;
     const logOpenClawWakeFailure = createSwallowedErrorLogger(
       `hooks.bridge openclaw wake failed for ${event}`,
     );
@@ -2717,7 +2726,7 @@ function processPreToolUse(input: HookInput): HookOutput {
       };
     }
 
-    if (input.toolName === "Bash") {
+    if (isShellCommandCall(input.toolName, input.toolInput)) {
       const command =
         (input.toolInput as { command?: string } | undefined)?.command ?? "";
       const reason = workerBashBlockReason(command);
@@ -3492,6 +3501,7 @@ async function processHookImpl(
 
   // Normalize snake_case fields from Claude Code to camelCase
   const input = normalizeHookInput(rawInput, hookType) as HookInput;
+  setJudgmentSessionId(input.sessionId);
 
   try {
     switch (hookType) {

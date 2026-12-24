@@ -15,6 +15,7 @@ import { execFileSync } from 'child_process';
 import { fileURLToPath, pathToFileURL } from 'url';
 import { createRequire } from 'module';
 import { getClaudeConfigDir } from './lib/config-dir.mjs';
+import { offRecordMarkedSync, offRecordSwitchOn } from './lib/off-record-gate.mjs';
 import { privatePathEntries, privatePathMask } from './lib/jev-private-paths.mjs';
 import { downscaledReadInput, isDownscaleCandidate } from './lib/png-resize.mjs';
 import { walkKernelPath, WRITE_PATH_FIELDS as PLAN_WRITE_PATH_FIELDS, WRITE_TOOLS as PLAN_WRITE_TOOLS } from './lib/kernel-path.mjs';
@@ -28,7 +29,7 @@ import { encodeProjectPath } from './lib/encode-project-path.mjs';
 import { evaluateForceAgentDelegation } from './lib/force-agent-delegation-preflight.mjs';
 import { evaluateReadBudget } from './lib/read-budget-preflight.mjs';
 import { readDedupDenial } from './lib/read-dedup.mjs';
-import { resolveOmcStateRoot, resolveSessionStatePathsForHook } from './lib/state-root.mjs';
+import { resolveOmcStateRoot, resolveSessionStatePathsForHook, resolveTddRulesRoot } from './lib/state-root.mjs';
 import { readStdin } from './lib/stdin.mjs';
 import { appendRegularFile } from './lib/regular-file.mjs';
 import { checkApprovedSpec } from './lib/spec-approval.mjs';
@@ -51,11 +52,12 @@ import { bashInterceptRules, denyBashCommand, interceptCoveredCommands, rewriteB
 import { openContentRules, preToolContentDecision } from './lib/content-rules.mjs';
 import { generatedFileMarker } from './lib/generated-file-guard.mjs';
 import { isAskContractOn, readDeepInterviewState, validateAsk } from './lib/ask-contract.mjs';
-import { isGuardedWrite, isTddSkill, isTddWriteCall, readTddState, recordTddFields, tddProjectRoot, tddWriteTargets, TDD_STATE_FILE, TDD_STATE_NAME, tddGuardMode, tddModelOn, tddStateOn, tddWriteRefusal } from './lib/tdd-guard.mjs';
 import { hasPlanId, ultragoalPlanDir, ultragoalPlanTerminal } from './lib/ultragoal-plan.mjs';
 import { evaluateEffectGuard } from './lib/effect-guard.mjs';
 import { skillCuratorLockDeny } from './lib/skill-curator-lock.mjs';
 import { isBroadDirectory } from './lib/broad-directory.mjs';
+import { claimFile, fileLocksOn, unclaimFile } from './lib/file-edit-claims.mjs';
+import { absoluteClaimTargets, bashWriteRels, isGuardedSource, isGuardedWrite, isTddSkill, isTddWriteCall, readTddRules, readTddState, recordTddFields, tddProjectRoot, tddStateTarget, tddWriteTargets, TDD_STATE_FILE, TDD_STATE_NAME, tddGuardMode, tddModelOn, tddStateOn, tddWriteRefusal } from './lib/tdd-guard.mjs';
 
 // Inlined from src/config/models.ts — avoids a dist/ import so the hook works
 // before a build and stays consistent with the TypeScript source.
@@ -2023,6 +2025,27 @@ async function getTodoStatus(directory, data) {
   return '';
 }
 
+// omc_info (opt-in group info) reads the permission mode of the session from this file. The switch is read from the hook's
+// own environment; a group named in OMC_DISABLE_TOOLS stays off, as in the server.
+const PERMISSION_MODE_FILE = 'permission-mode.json';
+
+function isInfoGroupOn() {
+  const names = (value) => (value || '').split(',').map((name) => name.trim().toLowerCase());
+  return names(process.env.OMC_ENABLE_TOOLS).includes('info') && !names(process.env.OMC_DISABLE_TOOLS).includes('info');
+}
+
+// The record is advisory: a failed write keeps the previous value and never blocks the tool call.
+async function recordPermissionMode(directory, sessionId, permissionMode) {
+  try {
+    const { writePath } = await resolveSessionStatePathsForHook(directory, 'permission', sessionId, { fileName: PERMISSION_MODE_FILE });
+    let recorded = null;
+    try { recorded = JSON.parse(readFileSync(writePath, 'utf8')).permission_mode; } catch { /* no record yet */ }
+    if (recorded === permissionMode) return;
+    const { atomicWriteFileSync } = await import('./lib/atomic-write.mjs');
+    atomicWriteFileSync(writePath, `${JSON.stringify({ permission_mode: permissionMode })}\n`);
+  } catch { /* advisory only */ }
+}
+
 function isValidSessionId(sessionId) {
   return typeof sessionId === 'string' && SESSION_ID_PATTERN.test(sessionId);
 }
@@ -2831,6 +2854,11 @@ function isDevFileCall(toolName) {
   return ['Write', 'Edit', 'MultiEdit', 'NotebookEdit'].includes(toolName);
 }
 
+// The calls whose command text the shell guards read: Bash, and Monitor when it carries a command string (a Monitor without one has no text to read).
+function isShellCommandCall(toolName, toolInput) {
+  return toolName === 'Bash' || (toolName === 'Monitor' && typeof toolInput?.command === 'string');
+}
+
 // Warnings of the opt-in shell checks (OMC_SHELL_CHECKS=1) ride on whatever output the hook emits, unless it denies.
 let shellCheckContext = '';
 function withShellCheckContext(output) {
@@ -3347,9 +3375,13 @@ const wholeTexts = [];
 // plan-write-guard.jsonl in OMC_JEV_LOG_DIR or <state dir>/jev, with decision allow or deny; a call without agent_type or
 // with another agent_type adds one row with decision allow and a reason.
 
-/** Every write tool the guards below check: the built-in writers, and the patch and text tools of the opt-in groups. */
+// The resolve tool of the opt-in conflict group (src/tools/conflict-tools.ts) writes the file named in its `path` argument, which
+// it resolves from the working directory. It is not in PATCH_WRITE_TOOL: that pattern takes the paths from the git root.
+const CONFLICT_WRITE_TOOL = /(^|__)conflict_resolve$/;
+
+/** Every write tool the guards below check: the built-in writers, the patch and text tools, and conflict_resolve of the opt-in groups. */
 function isWriteTool(toolName) {
-  return PLAN_WRITE_TOOLS.has(toolName) || PATCH_WRITE_TOOL.test(toolName);
+  return PLAN_WRITE_TOOLS.has(toolName) || PATCH_WRITE_TOOL.test(toolName) || CONFLICT_WRITE_TOOL.test(toolName);
 }
 const PLAN_WRITE_DIR = join('.omc', 'plans');
 const PLAN_WRITE_EXT = '.md';
@@ -3467,6 +3499,57 @@ function writeTargetPaths(toolName, data, directory) {
   return writeToolTargets(data).map((target) => resolve(cwd, target));
 }
 
+// Opt-in edit claims (OMC_FILE_LOCKS=1): one owner per file. A write claims its target for the agent, or for the main
+// thread; a claim held by another live owner is denied with the owner, the time it was claimed and the way out. A claim
+// that is taken is also recorded in the subagent tracker (file_ownership) so the HUD and the interventions see it.
+// Fail-open: an error gives no denial.
+async function recordAgentFileOwnership(directory, agentId, target, sessionId) {
+  const pluginRoot = process.env.CLAUDE_PLUGIN_ROOT;
+  if (!pluginRoot) return;
+  try {
+    const distPath = join(pluginRoot, 'dist', 'hooks', 'subagent-tracker', 'index.js');
+    if (!existsSync(distPath)) return;
+    const tracker = await import(pathToFileURL(distPath).href);
+    tracker.recordFileOwnership(directory, agentId, target, sessionId);
+    tracker.flushPendingWrites(); // the tracker writes are debounced, and this hook process exits before a timer would fire
+  } catch { /* the claim record is the gate; the tracker entry is best-effort */ }
+}
+
+// The files a call writes: the targets of a write tool, or the write targets that the Bash scanner reads in a command. Pseudo devices
+// (a redirect to /dev/null, for example) are not claimed: no agent edits them, and the /dev guard covers them. The set is DEV_SINK of
+// dev-guard.mjs, repeated here so the hook does not load the guard. Other paths under /dev, such as /dev/shm scratch files, are claimed.
+const PSEUDO_DEVICE = /^\/dev\/(?:null|zero|full|random|urandom|stdout|stderr|tty|fd\/\d+|tcp\/.+|udp\/.+)$/;
+
+function fileEditTargets(toolName, data, directory) {
+  const targets = toolName === 'Bash' ? absoluteClaimTargets(data, directory).map((found) => found.path) : writeTargetPaths(toolName, data, directory);
+  return targets.filter((target) => typeof target === 'string' && target !== '/dev' && !PSEUDO_DEVICE.test(target));
+}
+
+async function evaluateFileEditClaim(toolName, data, directory, stateDir) {
+  if (!fileLocksOn(process.env)) return null;
+  const targets = fileEditTargets(toolName, data, directory);
+  if (targets.length === 0) return null;
+  try {
+    const rawAgent = data.agent_id ?? data.agentId;
+    const agentId = typeof rawAgent === 'string' && rawAgent !== '' ? rawAgent : 'main';
+    const sessionId = String(data.session_id || data.sessionId || '');
+    const taken = []; // the new claims and takeovers of this call; a renewal was taken by an earlier call
+    for (const target of targets) {
+      const claim = claimFile({ stateDir, filePath: target, agentId, sessionId, tool: toolName, env: process.env });
+      if (claim.status === 'held_by_other') {
+        for (const earlier of taken) unclaimFile({ stateDir, filePath: earlier, agentId, sessionId });
+        const holder = claim.record;
+        const who = holder.owner.agent_id === 'main' ? 'the main thread' : `agent ${holder.owner.agent_id}`;
+        return `[FILE LOCK] "${target.slice(0, 300)}" is claimed by ${who} since ${new Date(holder.claimed_at).toISOString()}. Wait for it to finish, or release the claim with "omc locks release <path>" (a live owner needs --force).`;
+      }
+      if (claim.status === 'claimed' || claim.status === 'taken_over') taken.push(target);
+    }
+    // The tracker entry is written once for each new claim of the call, when the call is not denied.
+    if (agentId !== 'main') for (const target of taken) await recordAgentFileOwnership(directory, agentId, target, sessionId);
+    return null;
+  } catch { return null; }
+}
+
 // Opt-in generated-file guard (OMC_GENERATED_FILE_GUARD=1): a write to a generated file is denied, so that the change goes
 // into the generator's source. Every target of a write tool call is checked, and Bash writes are not. Fail-open: an error
 // gives no denial.
@@ -3513,14 +3596,40 @@ function writeToolTargets(data) {
   return [...planWriteTargets(data), ...patchWriteTargets(data)];
 }
 
+// TDD state hardening (OMC_TDD_GUARD_HARDEN=1, with the TDD guard on): the state and the rules change only by the hooks and by omc
+// tdd-guard. Reading them stays allowed. It runs before the effect guard, so a call that both guards cover gets this text.
+// `stateRoot` is the state root of the hook (resolveOmcStateRoot). Fail-open: an error gives no refusal.
+async function evaluateTddHardening(toolName, data, directory, stateRoot) {
+  if (!tddStateOn(process.env) || process.env.OMC_TDD_GUARD_HARDEN !== '1') return null;
+  if (toolName !== 'Bash' && !isTddWriteCall(toolName, data.tool_input ?? data.toolInput)) return null;
+  try {
+    const rulesRoot = await resolveTddRulesRoot(directory);
+    const guardCwd = typeof data.cwd === 'string' && data.cwd !== '' ? data.cwd : directory;
+    const target = tddStateTarget(toolName, data, guardCwd, { rulesDir: join(rulesRoot, 'tdd-guard'), stateRoot });
+    if (target === null) return null;
+    return {
+      continue: true,
+      hookSpecificOutput: {
+        hookEventName: 'PreToolUse',
+        permissionDecision: 'deny',
+        permissionDecisionReason: `[TDD GUARD] tdd-guard state and rules are changed by hooks and by omc tdd-guard only: "${target.path.slice(0, 300)}" is refused. Reading it stays allowed.`,
+      },
+    };
+  } catch { return null; }
+}
+
 // Opt-in TDD guard (OMC_TDD_GUARD, lib/tdd-guard.mjs). The tdd skill arms it for the session; then a write to a guarded source
 // file is refused until the test step the mode needs is recorded by the PostToolUse hooks. Only the state is read here.
 // Fail-open: an error gives no refusal.
-async function evaluateTddGuard(toolName, data, directory) {
+// `stateRoot` is the state root of the hook (resolveOmcStateRoot), which holds the session state. The rules and the instructions live under
+// the rules root (resolveTddRulesRoot): the project's state root inside git or a workspace, else the .omc of the directory.
+async function evaluateTddGuard(toolName, data, directory, stateRoot) {
   if (!tddStateOn(process.env)) return null;
   const mode = tddGuardMode(process.env);
   const model = tddModelOn(process.env);
+  const stateDir = join(stateRoot, 'state');
   try {
+    const rulesRoot = await resolveTddRulesRoot(directory);
     const sessionId = typeof data.session_id === 'string' && data.session_id !== '' ? data.session_id : undefined;
     const { readPath, writePath } = await resolveSessionStatePathsForHook(directory, TDD_STATE_NAME, sessionId, { fileName: TDD_STATE_FILE });
     if (toolName === 'Skill') {
@@ -3528,16 +3637,23 @@ async function evaluateTddGuard(toolName, data, directory) {
       if (isTddSkill(toolInput.skill || toolInput.skill_name || toolInput.skillName || toolInput.command)) recordTddFields(writePath, ['skillAt']);
       return null;
     }
-    if (!isTddWriteCall(toolName, data.tool_input ?? data.toolInput)) return null;
+    const toolInput = data.tool_input ?? data.toolInput;
+    if (toolName !== 'Bash' && !isTddWriteCall(toolName, toolInput)) return null;
     const cwd = typeof data.cwd === 'string' && data.cwd !== '' ? data.cwd : directory;
-    const sources = tddWriteTargets(toolName, data, cwd).filter((rel) => isGuardedWrite(toolName, rel, tddProjectRoot(cwd)));
+    const { rules, error: rulesError } = readTddRules(rulesRoot);
+    if (rulesError !== null) appendGuardLogRow(data, toolName, stateDir, 'tdd-guard', { decision: 'rules-default', reason: rulesError });
+    // A Bash command names every path its write targets name (the unread ones pass); a write call names its files (tddWriteTargets).
+    const sources = toolName === 'Bash'
+      ? bashWriteRels((data.toolInput || data.tool_input || {}).command, cwd).filter((rel) => isGuardedSource(rel, rules))
+      : tddWriteTargets(toolName, data, cwd).filter((rel) => isGuardedWrite(toolName, rel, tddProjectRoot(cwd), rules));
     if (sources.length === 0) return null;
+    // The state decides for the call, whatever its targets. The model check (OMC_TDD_GUARD_MODEL=1, loaded only while it is on) is asked
+    // once for the call, with every guarded path in its prompt: one claude call per target would outlast the hook's time limit.
     const state = readTddState(readPath);
     let refusal = mode === null ? null : tddWriteRefusal(mode, state);
     if (refusal === null && model) {
-      // The model check (OMC_TDD_GUARD_MODEL=1) is loaded only while it is on. It judges every source file of the call.
       const { modelTddRefusal } = await import('./lib/tdd-model-guard.mjs');
-      refusal = await modelTddRefusal({ rels: sources, data, state });
+      refusal = await modelTddRefusal({ rels: sources, data, state, rulesRoot });
     }
     if (refusal === null) return null;
     return {
@@ -3794,6 +3910,30 @@ function evaluateAcpRunGuard(toolName, data, stateDir) {
   };
 }
 
+// The egress tools an off-record session refuses (docs/JEV.md, "Off-record sessions"). An MCP tool name is mcp__<server>__<tool>:
+// the tool is the part after the last "__". Hindsight has three tools, all with the hindsight_ prefix.
+const OFF_RECORD_EGRESS_TOOLS = new Set(['telegram_send_file', 'artifact_publish', 'semantic_search', 'acp_run', 'effect_commit', 'generate_image']);
+function offRecordEgressToolName(toolName) {
+  const name = String(toolName || '');
+  return name.startsWith('mcp__') ? name.slice(name.lastIndexOf('__') + 2) : name;
+}
+// The refusal of an egress tool call in an off-record session. The session is the one of the hook input (data.session_id), never
+// CLAUDE_CODE_SESSION_ID: an MCP server keeps the id it had at its start. Undefined when the call may go on.
+function offRecordEgressRefusal(data) {
+  const tool = offRecordEgressToolName(data?.tool_name ?? data?.toolName);
+  if (!OFF_RECORD_EGRESS_TOOLS.has(tool) && !tool.startsWith('hindsight_')) return undefined;
+  const sessionId = typeof data?.session_id === 'string' ? data.session_id : typeof data?.sessionId === 'string' ? data.sessionId : '';
+  // A marker that cannot be read counts as present, as in every other gate: the call is refused.
+  if (!offRecordMarkedSync(sessionId)) return undefined;
+  return `[OFF-RECORD] this session is off-record: ${tool} sends nothing out, so the call is refused.`;
+}
+// The PreToolUse output that refuses an egress call, or undefined when the call may go on.
+function offRecordDenyOutput(data) {
+  const reason = offRecordEgressRefusal(data);
+  if (!reason) return undefined;
+  return { continue: true, hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason: reason } };
+}
+
 // Opt-in secrets group (OMC_ENABLE_TOOLS=secrets): secret_request is for the main session only. A subagent that asks for a secret
 // is refused here: the secret is then a matter for the person, not for the agent chain. The tool name carries the server name of the
 // standalone server (`mcp__t__`) or the plugin (`mcp__plugin_oh-my-claudecode_t__`), and a call from a subagent carries agent_id.
@@ -3815,10 +3955,22 @@ async function evaluateSecretSubagentCall(toolName, data) {
 }
 
 async function main() {
-  // Skip guard: check OMC_SKIP_HOOKS env var (see issue #838)
-  const _skipHooks = (process.env.OMC_SKIP_HOOKS || '').split(',').map(s => s.trim());
-  if (process.env.DISABLE_OMC === '1' || _skipHooks.includes('pre-tool-use')) {
+  // DISABLE_OMC=1 switches the whole hook off, the off-record refusal included.
+  if (process.env.DISABLE_OMC === '1') {
     emitPreToolUseOutput({ continue: true }, null);
+    return;
+  }
+
+  // Skip guard: check OMC_SKIP_HOOKS env var (see issue #838). A skipped hook still refuses the egress tools of an
+  // off-record session, which needs OMC_OFF_RECORD=1; the payload is read only then.
+  const _skipHooks = (process.env.OMC_SKIP_HOOKS || '').split(',').map(s => s.trim());
+  if (_skipHooks.includes('pre-tool-use')) {
+    let data = null;
+    if (offRecordSwitchOn()) {
+      try { data = JSON.parse(await readStdin()); } catch { data = null; }
+    }
+    const deny = data ? offRecordDenyOutput(data) : undefined;
+    emitPreToolUseOutput(deny ?? { continue: true }, deny ? data : null);
     return;
   }
 
@@ -3831,6 +3983,14 @@ async function main() {
   let input = '';
   try {
     input = await readStdin();
+    // An off-record session refuses the egress tools before the context and the state root are read.
+    data = {};
+    try { data = JSON.parse(input); } catch {}
+    const offRecordDeny = offRecordDenyOutput(data);
+    if (offRecordDeny) {
+      emitPreToolUseOutput(offRecordDeny, data);
+      return;
+    }
     contextText = await loadContextText();
     secretCommandRules = await loadSecretCommandRules();
 
@@ -3843,9 +4003,6 @@ async function main() {
     const omcRoot = await resolveOmcStateRoot(directory);
     const stateDir = join(omcRoot, 'state');
 
-    // Record Skill invocations to flow trace
-    data = {};
-    try { data = JSON.parse(input); } catch {}
     // Opt-in plan turn guard (OMC_PLAN_TURN_GUARD=1): the last main-thread tool of a plan-mode turn.
     await recordTurnTool(data);
     await setJevHookContext(data);
@@ -3856,6 +4013,14 @@ async function main() {
         const notice = touchLease(data.session_id, 900);
         if (notice) deliverSystemMessage(notice);
       } catch { /* keep-awake never breaks the hook */ }
+    }
+
+    // TDD state hardening (OMC_TDD_GUARD_HARDEN=1) runs before the effect guard below: a call both guards cover gets the TDD text.
+    const tddHardeningDeny = await evaluateTddHardening(toolName, data, directory, omcRoot);
+    if (tddHardeningDeny) {
+      tddHardeningDeny.hookSpecificOutput.permissionDecisionReason = denialReasonWithCounter('tdd-guard', tddHardeningDeny.hookSpecificOutput.permissionDecisionReason, data, stateDir);
+      emitPreToolUseOutput(tddHardeningDeny, data);
+      return;
     }
 
     // Effect acceptance guard (.omc/effect-accept.json): a protected Bash or MCP call is denied before it runs, so the
@@ -3901,7 +4066,7 @@ async function main() {
     }
 
     // Opt-in session guard (OMC_SESSION_GUARD=1, lib/session-guard.mjs): a session with a state set by session-guard-cli.mjs.
-    // A frozen directory refuses the write tools outside it here. The careful mode asks before a destructive Bash command, further
+    // A frozen directory refuses the write tools outside it here. The careful mode asks before a destructive Bash or Monitor command, further
     // down, after the guards that may refuse the call, so their deny always wins over the ask. Without a state nothing here applies.
     const sessionGuard = process.env.OMC_SESSION_GUARD === '1' && sessionId ? await readGuardState(guardOmcRoot(), sessionId) : null;
     if (sessionGuard) {
@@ -4021,15 +4186,15 @@ async function main() {
     }
 
     // Opt-in TDD guard (OMC_TDD_GUARD=1|strict|always|always-strict): a source write before its test step is refused.
-    const tddDeny = await evaluateTddGuard(toolName, data, directory);
+    const tddDeny = await evaluateTddGuard(toolName, data, directory, omcRoot);
     if (tddDeny) {
       tddDeny.hookSpecificOutput.permissionDecisionReason = denialReasonWithCounter('tdd-guard', tddDeny.hookSpecificOutput.permissionDecisionReason, data, stateDir);
       emitPreToolUseOutput(tddDeny, data);
       return;
     }
     // Opt-in root search guard (OMC_ROOT_SEARCH_GUARD=1): refuses recursive searches of the filesystem root and of the home directory
-    // in Grep, Glob and Bash calls. Fail-open: any error here leaves the hook behaving as without the guard.
-    if (process.env.OMC_ROOT_SEARCH_GUARD === '1' && (toolName === 'Grep' || toolName === 'Glob' || toolName === 'Bash')) {
+    // in Grep, Glob and Bash calls, and in Monitor calls that carry a command. Fail-open: any error here leaves the hook behaving as without the guard.
+    if (process.env.OMC_ROOT_SEARCH_GUARD === '1' && (toolName === 'Grep' || toolName === 'Glob' || isShellCommandCall(toolName, data.tool_input ?? data.toolInput))) {
       try {
         const { rootSearchTarget } = await import('./lib/root-search.mjs');
         const rootHit = rootSearchTarget(toolName, data.tool_input ?? data.toolInput, {
@@ -4049,9 +4214,9 @@ async function main() {
       } catch { /* fail-open */ }
     }
 
-    // Opt-in shell checks (OMC_SHELL_CHECKS=1) for Bash and PowerShell commands, and for the file writers whose path field
+    // Opt-in shell checks (OMC_SHELL_CHECKS=1) for Bash, Monitor (with a command) and PowerShell commands, and for the file writers whose path field
     // shows /dev. Fail-open: any error here leaves the hook behaving as without the checks.
-    if (process.env.OMC_SHELL_CHECKS === '1' && (toolName === 'Bash' || toolName === 'PowerShell' || isDevFileCall(toolName))) {
+    if (process.env.OMC_SHELL_CHECKS === '1' && (isShellCommandCall(toolName, data.tool_input ?? data.toolInput) || toolName === 'PowerShell' || isDevFileCall(toolName))) {
       try {
         const { runShellChecks } = await import('./lib/shell-checks.mjs');
         const verdict = runShellChecks(toolName, data, { logDir: join(stateDir, 'shell-checks') });
@@ -4123,6 +4288,10 @@ async function main() {
 
     setJevSessionId(sessionId, data.agent_id || data.agentId);
     await recordOwnedBackgroundJob(data, toolName, omcRoot, sessionId);
+    // The permission mode of the main session, for omc_info. Recorded only while OMC_ENABLE_TOOLS names info.
+    if (sessionId && !(data.agent_id || data.agentId) && typeof data.permission_mode === 'string' && isInfoGroupOn()) {
+      await recordPermissionMode(directory, sessionId, data.permission_mode);
+    }
 
     // Opt-in session handoff at a large transcript (OMC_JEV_HANDOFF=1, lib/jev-handoff.mjs). A main session: after the takeover
     // line in the handoff file every tool is refused (through the denial counter under the guard name `handoff`); from the
@@ -4445,13 +4614,16 @@ async function main() {
     if (toolName === 'AskUserQuestion') {
       try {
         const pluginRoot = process.env.CLAUDE_PLUGIN_ROOT;
-        if (pluginRoot) {
+        const notifySessionId = data.session_id || data.sessionId || '';
+        // An off-record session sends nothing out. The built notification module is the file this hook loads, so the
+        // check is made here, before the question text is handed to it.
+        if (pluginRoot && !offRecordMarkedSync(notifySessionId)) {
           const { notify } = await import(pathToFileURL(join(pluginRoot, 'dist', 'notifications', 'index.js')).href);
 
           const toolInput = data.toolInput || data.tool_input || {};
           const questions = toolInput.questions || [];
           const questionText = questions.map(q => q.question || '').filter(Boolean).join('; ') || 'User input requested';
-          const sessionId = data.session_id || data.sessionId || '';
+          const sessionId = notifySessionId;
 
           // Fire and forget - don't block tool execution
           notify('ask-user-question', {
@@ -4546,6 +4718,20 @@ async function main() {
       return;
     }
 
+    // Opt-in edit claims (OMC_FILE_LOCKS=1): a write to a file that another live owner claimed is denied.
+    const fileClaimReason = await evaluateFileEditClaim(toolName, data, directory, stateDir);
+    if (fileClaimReason) {
+      emitPreToolUseOutput({
+        continue: true,
+        hookSpecificOutput: {
+          hookEventName: 'PreToolUse',
+          permissionDecision: 'deny',
+          permissionDecisionReason: denialReasonWithCounter('file-lock', fileClaimReason, data, stateDir),
+        },
+      }, data);
+      return;
+    }
+
     // Image downscale (OMC_IMAGE_DOWNSCALE=1): the Read gets a copy of a large PNG, and the note rides on the output that carries the new input.
     const downscale = imageDownscaleOf(toolName, data.toolInput || data.tool_input || {}, directory, stateDir, data.permission_mode);
     if (downscale) {
@@ -4588,9 +4774,9 @@ async function main() {
     }
     message = combineHookMessages(delegationHint, slopWarning, message);
 
-    // Opt-in session guard, careful mode: asks before a destructive Bash command. It comes after every guard above that can refuse the
+    // Opt-in session guard, careful mode: asks before a destructive Bash or Monitor command. It comes after every guard above that can refuse the
     // call, so their deny wins, and before the Bash rewrites, which see the command as the user wrote it.
-    if (sessionGuard?.careful && toolName === 'Bash') {
+    if (sessionGuard?.careful && isShellCommandCall(toolName, bashInput)) {
       const label = carefulLabel(bashCommand);
       if (label) {
         emitPreToolUseOutput({

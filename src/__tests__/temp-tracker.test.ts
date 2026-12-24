@@ -19,7 +19,9 @@ import type { TempEntry } from '../../scripts/lib/temp-tracker.mjs';
 import {
   classifyTempFile,
   forgetTempPath,
+  markTempRewrite,
   readTempTracked,
+  recordTempFile,
   sweepTempCleanup,
   TEMP_CLEANUP_LOG,
   TEMP_CLEANUP_MAX_PER_RUN,
@@ -393,6 +395,17 @@ describe('trackTempFile', () => {
 });
 
 describe('sweepTempCleanup', () => {
+  it('deletes a file tracked with a named category that its name does not give', () => {
+    const file = makeFile('notes.md');
+    const real = realpathSync(file);
+    recordTempFile({ stateDir, sessionId: 'manual', filePath: file, category: 'temp', now: new Date(Date.now() - 8 * DAY_MS) });
+
+    const result = sweepTempCleanup({ stateDir });
+
+    expect(result.deleted).toEqual([real]);
+    expect(existsSync(file)).toBe(false);
+  });
+
   it('keeps the row of a file in another temp folder, and deletes nothing', () => {
     const file = makeFile('test_other_root.py');
     const real = realpathSync(file);
@@ -627,6 +640,27 @@ describe('sweepTempCleanup', () => {
   });
 });
 
+describe('markTempRewrite', () => {
+  it('does not throw, marks no row and keeps the file when a tracked file no longer classifies as a temp file', () => {
+    // A .git entry appears in the file's folder, so classifyTempFile refuses the file and dropReason takes its out-of-scope branch.
+    // That branch needs the temp root the call passes; without it, realpathOr(undefined) throws a TypeError.
+    const file = makeFile('tmp_rewrite.txt');
+    trackTempFile({ stateDir, sessionId: 'sRewrite', filePath: file });
+    expect(entriesOf('sRewrite')).toHaveLength(1);
+    const before = lstatSync(file);
+    mkdirSync(join(root, 'work', '.git'));
+
+    expect(() =>
+      markTempRewrite({ stateDir, sessionId: 'sRewrite', toolName: 'Edit', toolInput: { file_path: file }, toolUseId: 'uStale', tmpRoot: root }),
+    ).not.toThrow();
+
+    expect(entriesOf('sRewrite')).toHaveLength(1);
+    expect(entriesOf('sRewrite')[0].rewriteTag).toBeUndefined();
+    expect(readFileSync(file, 'utf8')).toBe('x');
+    expect(lstatSync(file).ino).toBe(before.ino);
+  });
+});
+
 describe('forgetTempPath', () => {
   it('removes the row and keeps the file', () => {
     const file = makeFile('test_a.py');
@@ -681,6 +715,19 @@ describe('session end', () => {
 
     expect(existsSync(file)).toBe(false);
     expect(outcome).toHaveProperty('tempCleanup');
+  });
+
+  it('keeps tracked files with the track switch, which records only, and adds no tempCleanup key', async () => {
+    const project = join(root, 'project-track');
+    initProject(project);
+    const file = makeFile('test_track.py');
+    trackTempFile({ stateDir: join(project, '.omc', 'state'), sessionId: 'sTrack', filePath: file });
+
+    process.env.OMC_TEMP_CLEANUP = 'track';
+    const outcome = await runForegroundSessionEndCleanup(project, 'sTrack', false);
+
+    expect(existsSync(file)).toBe(true);
+    expect(outcome).not.toHaveProperty('tempCleanup');
   });
 
   it('leaves tracked files alone with the switch off', async () => {

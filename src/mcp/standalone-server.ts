@@ -24,11 +24,15 @@ import { allTools, buildAllTools, buildListToolsResponse, builtinToolNames, getE
 import { closeLspOnShutdown } from '../tools/lsp/shutdown.js';
 import { optInInstructions } from '../tools/opt-in-tools.js';
 import { killActiveCodegraphChildren } from '../tools/codegraph-tools.js';
+import { closeAllExtServers, configureExtManager } from './ext-manager.js';
+import { isExtManagerEnabled } from '../installer/mcp-registry.js';
 import { isToolGroupEnabled, parseEnabledGroups } from '../../scripts/lib/tool-groups.mjs';
 import { installCrashHandlers } from '../../scripts/lib/crash-log.cjs';
 import { TOOL_CATEGORIES } from '../constants/index.js';
 import { onSshHostsChanged, watchSshHostFiles } from '../lib/ssh-hosts.js';
 import { terminateActiveSshProcesses } from '../tools/ssh-tools.js';
+import { resolveToWorktreeRoot } from '../lib/worktree-paths.js';
+import { registerSessionResources, serverCapabilities, sessionResourcesEnabled } from './session-resources.js';
 import { recordClientCapabilities } from '../secrets/probe.js';
 import { configureCustomTools, notifyCustomToolsChanged, reloadCustomTools } from '../tools/custom/state.js';
 import { killActiveCustomCommands } from '../tools/custom/command-tool.js';
@@ -54,14 +58,17 @@ const sshGroupEnabled = isToolGroupEnabled(
   process.env.OMC_DISABLE_TOOLS,
 );
 
-// The custom group can change the tool list while the server runs, so it announces list changes.
+// The custom group and the extension manager change the tool list while the server runs, so they announce list changes.
 const customToolsEnabled = isToolGroupEnabled(
   TOOL_CATEGORIES.CUSTOM,
   process.env.OMC_ENABLE_TOOLS,
   process.env.OMC_DISABLE_TOOLS,
 );
+const extManagerEnabled = isExtManagerEnabled(process.env);
+const announcesListChanges = customToolsEnabled || extManagerEnabled;
 
 // Create the MCP server
+const sessionResources = sessionResourcesEnabled();
 const server = new Server(
   {
     name: 't',
@@ -69,12 +76,17 @@ const server = new Server(
   },
   {
     capabilities: {
-      tools: sshGroupEnabled || customToolsEnabled ? { listChanged: true } : {},
+      ...serverCapabilities(sessionResources),
+      tools: sshGroupEnabled || announcesListChanges ? { listChanged: true } : {},
     },
     ...(instructions ? { instructions } : {}),
   }
 );
 
+// Session transcripts of the current project as resources (OMC_SESSION_RESOURCES=1).
+if (sessionResources) {
+  registerSessionResources(server, resolveToWorktreeRoot(process.env.CLAUDE_PROJECT_DIR), process.env.CLAUDE_PROJECT_DIR);
+}
 // The built-in tools, and the custom tools once main() has loaded them.
 let serverTools: ToolDef[] = allTools;
 // The start-up load of the custom tools, started once the host has initialized the session.
@@ -83,6 +95,14 @@ let customToolsStartup: Promise<void> | undefined;
 // List available tools — delegates to tool-registry so tests exercise the same path.
 server.setRequestHandler(ListToolsRequestSchema, async () => buildListToolsResponse(undefined, serverTools));
 const getStandaloneTools = () => getEnabledTools(undefined, serverTools);
+
+// Sends the host the new tool list after a change to the custom tools or to the enabled extension servers.
+const notifyToolListChanged = (): void => {
+  serverTools = buildAllTools();
+  server.sendToolListChanged().catch((error: unknown) => {
+    console.error(`OMC tool list change not sent: ${error instanceof Error ? error.message : String(error)}`);
+  });
+};
 
 // Handle tool calls
 const setStandaloneCallToolRequestHandler =
@@ -160,6 +180,11 @@ async function gracefulShutdown(signal: string): Promise<void> {
     // Best-effort — do not block exit
   }
   try {
+    await closeAllExtServers();
+  } catch {
+    // Best-effort — do not block exit
+  }
+  try {
     await closeLspOnShutdown();
   } catch {
     // Best-effort — do not block exit
@@ -201,12 +226,7 @@ async function main() {
       cwd: process.cwd(),
       reserved: builtinToolNames(),
       log: (line) => console.error(`OMC custom tools: ${line}`),
-      onChange: () => {
-        serverTools = buildAllTools();
-        server.sendToolListChanged().catch((error: unknown) => {
-          console.error(`OMC custom tools: list change not sent: ${error instanceof Error ? error.message : String(error)}`);
-        });
-      },
+      onChange: notifyToolListChanged,
     });
   }
   // Owner probe (OMC_SECRETS_PROBE=1): the capabilities that the client declares are recorded (scripts/secret-probe.mjs).
@@ -218,6 +238,12 @@ async function main() {
       if (customToolsEnabled) customToolsStartup = loadCustomToolsAtStart();
       if (secretsProbe) recordClientCapabilities(server.getClientCapabilities());
     };
+  }
+  if (extManagerEnabled) {
+    configureExtManager({
+      onChange: notifyToolListChanged,
+      log: (line) => console.error(`OMC extension manager: ${line}`),
+    });
   }
   const transport = new StdioServerTransport();
   await server.connect(transport);

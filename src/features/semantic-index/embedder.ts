@@ -5,6 +5,7 @@
  */
 
 import type { SemanticConfig, SemanticProvider } from './config.js';
+import { isOffRecordEgress } from '../../../scripts/lib/off-record-gate.mjs';
 // A static import, so the bundles of scripts/build-*.mjs carry the module. A path resolved at run time would point
 // outside the package from bridge/.
 import { mask } from '../../../scripts/provider/lib/redact.cjs';
@@ -214,6 +215,9 @@ export function maskText(text: string): string {
 
 /** One vector per input, in input order. Inputs are masked before they are sent. */
 export async function embedTexts(config: SemanticConfig, inputs: string[], options: EmbedOptions = {}): Promise<number[][]> {
+  if (isOffRecordEgress({ sessionId: process.env.CLAUDE_CODE_SESSION_ID })) {
+    throw new Error('this session is off-record: nothing is sent to the embedding provider');
+  }
   const vectors: number[][] = [];
   for (let start = 0; start < inputs.length; start += EMBED_BATCH_SIZE) {
     const batch = inputs.slice(start, start + EMBED_BATCH_SIZE).map((text) => mask(text));
