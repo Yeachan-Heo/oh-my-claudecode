@@ -603,11 +603,11 @@ Opt-in chat adapter. Set `OMC_NTFY=1` and `OMC_NTFY_TOPIC` (required); no `notif
 
 #### Pairing (`omc notify pair approve <platform> <code>`)
 
-The first message from a chat sender that is not allowed yet makes an adapter that allows pairing send a six-character pairing code to the owner, through the adapter's `send`. The owner approves it with `omc notify pair approve <platform> <code>`, which adds the sender to the platform allow file (mode 0600). A code is valid for one hour, and at most 100 codes are pending per platform. The built-in ntfy adapter does not allow pairing, because every subscriber of a topic reads it; `omc notify pair approve ntfy <code>` says so and changes nothing. Senders are otherwise listed in `OMC_<ID>_ALLOWED_USERS`.
+The first message from a chat sender that is not allowed yet makes an adapter that allows pairing send a six-character pairing code to the owner, through the adapter's `send`. The owner approves it with `omc notify pair approve <platform> <code>`, which adds the sender to the platform allow file (mode 0600). A code is valid for one hour, and at most 10 codes are pending per platform, and a sender gets at most one pairing message per hour. The built-in ntfy adapter does not allow pairing, because every subscriber of a topic reads it; `omc notify pair approve ntfy <code>` says so and changes nothing. Senders are otherwise listed in `OMC_<ID>_ALLOWED_USERS`.
 
 #### Handoff gate (`OMC_<ID>_HANDOFF_IDLE_SECONDS`, `OMC_<ID>_HANDOFF_PRESENCE_CMD`)
 
-Opt-in per chat adapter, for example `OMC_NTFY_HANDOFF_IDLE_SECONDS=60`. With whole seconds set, a send goes out only when the screen has been locked for longer than that, or when `OMC_NTFY_HANDOFF_PRESENCE_CMD` (run through the shell) exits 0. A value that is not whole digits, or a presence command without a seconds value, leaves the gate off. The lock is read on Linux with `loginctl` (it needs `XDG_SESSION_ID`) and on macOS with `ioreg`; on other platforms set the presence command, or the gate holds every send. The lock start is the first send that sees the lock.
+Opt-in per chat adapter, for example `OMC_NTFY_HANDOFF_IDLE_SECONDS=60`. A whole number switches the gate on; the number itself is not read, because the system gives no lock start to count from. With the gate on, a send is held only while the screen is unlocked. It goes out while the screen is locked or its state is unknown, and when `OMC_NTFY_HANDOFF_PRESENCE_CMD` (run through the shell) exits 0. A held notification is not sent again. Without the setting every notification is forwarded.
 
 #### Key-shape redaction (`src/notifications/redact.ts`)
 
