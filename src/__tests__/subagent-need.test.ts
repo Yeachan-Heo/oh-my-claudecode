@@ -27,6 +27,7 @@ import {
   takeSubagentNeeds,
 } from "../../scripts/lib/subagent-need.mjs";
 import { HOOK_OUTPUT_MAX_CHARS } from "../../scripts/lib/context-text-sanitize.mjs";
+import * as store from "../../scripts/lib/secret-store.mjs";
 
 const SESSION = "sess-subagent-need";
 const POST_TOOL_VERIFIER = fileURLToPath(new URL("../../scripts/post-tool-verifier.mjs", import.meta.url));
@@ -50,6 +51,12 @@ describe("parseNeed", () => {
   it("returns null for a value that is not a string", () => {
     expect(parseNeed(undefined)).toBeNull();
     expect(parseNeed(42)).toBeNull();
+  });
+
+  it("masks a stored secret before the split, so a secret with a | is one literal and not a question and options", () => {
+    const literals = ["pa|ss-SECRET-77"];
+    expect(parseNeed("NEED: Which? | pa|ss-SECRET-77 | other", literals)).toEqual({ question: "Which?", options: ["[REDACTED]", "other"] });
+    expect(parseNeed("NEED: Use pa|ss-SECRET-77 now?", literals)).toEqual({ question: "Use [REDACTED] now?", options: [] });
   });
 });
 
@@ -267,6 +274,22 @@ describe("subagent questions in the hooks (OMC_SUBAGENT_QUESTIONS=1)", () => {
     expect(Buffer.byteLength(context, "utf8")).toBeLessThanOrEqual(NEED_REMINDER_MAX_BYTES);
   });
 
+  it("masks a stored secret in a foreground NEED line before the reminder", () => {
+    const omcHome = join(testDir, "omc");
+    store.setSecret(store.secretsDir({ OMC_HOME: omcHome }), { name: "DEPLOY_KEY", kind: "env", value: "pa|ss-SECRET-77" });
+    const context = postToolUse(
+      {
+        tool_name: "Agent",
+        tool_input: { subagent_type: "executor", prompt: "x" },
+        tool_response: { status: "completed", agentId: "a1", content: [{ type: "text", text: "NEED: Which? | pa|ss-SECRET-77 | other" }] },
+      },
+      "1",
+      { OMC_ENABLE_TOOLS: "secrets", OMC_HOME: omcHome },
+    );
+    expect(context).toContain("[REDACTED]");
+    expect(context).not.toContain("SECRET-77");
+  });
+
   it("stays silent about a NEED line of a foreground result when the switch is off", () => {
     const context = postToolUse(
       {
@@ -353,6 +376,25 @@ describe("subagent questions in the hooks (OMC_SUBAGENT_QUESTIONS=1)", () => {
     stop("a1", { last_assistant_message: "NEED: Deploy now? | yes | no" });
     stop("a1", { last_assistant_message: "NEED: Deploy now? | yes | no" });
     expect(takeSubagentNeeds(join(testDir, ".omc", "state", "sessions", SESSION))).toEqual([{ agentId: "a1", question: "Deploy now?", options: ["yes", "no"] }]);
+  });
+
+  it("masks a stored secret in the report before the question is recorded (SubagentStop)", () => {
+    const saved = { OMC_HOME: process.env.OMC_HOME, OMC_ENABLE_TOOLS: process.env.OMC_ENABLE_TOOLS };
+    process.env.OMC_HOME = join(testDir, "omc");
+    process.env.OMC_ENABLE_TOOLS = "secrets";
+    try {
+      store.setSecret(store.secretsDir(), { name: "DEPLOY_KEY", kind: "env", value: "pa|ss-SECRET-77" });
+      startAgent("a1");
+      stop("a1", { last_assistant_message: "NEED: Which? | pa|ss-SECRET-77 | other" });
+      expect(takeSubagentNeeds(join(testDir, ".omc", "state", "sessions", SESSION))).toEqual([
+        { agentId: "a1", question: "Which?", options: ["[REDACTED]", "other"] },
+      ]);
+    } finally {
+      if (saved.OMC_HOME === undefined) delete process.env.OMC_HOME;
+      else process.env.OMC_HOME = saved.OMC_HOME;
+      if (saved.OMC_ENABLE_TOOLS === undefined) delete process.env.OMC_ENABLE_TOOLS;
+      else process.env.OMC_ENABLE_TOOLS = saved.OMC_ENABLE_TOOLS;
+    }
   });
 
   it("keeps and hands over a question for a 129-character session id accepted by validateSessionId", () => {

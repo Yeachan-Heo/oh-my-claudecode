@@ -27,6 +27,8 @@ import { dirname, join } from "path";
 import { getOmcRoot, resolveSessionStateAnchor, resolveSessionStatePaths } from '../../lib/worktree-paths.js';
 import { resolveSessionId } from '../../lib/session-id.js';
 import { withFileLockSync, lockPathFor } from '../../lib/file-lock.js';
+// @ts-expect-error Hook runtime source is intentionally JavaScript-only.
+import { releaseOwnerClaims } from '../../../scripts/lib/file-edit-claims.mjs';
 import { recordAgentStart, recordAgentStop, recordIntervention, type AgentStopReplayMetadata } from './session-replay.js';
 import { recordMissionAgentStart, recordMissionAgentStop } from '../../hud/mission-board.js';
 import { isModelOverlayEnabled, subagentOverlay } from '../../../scripts/lib/model-overlay.mjs';
@@ -43,6 +45,7 @@ import { confirmedOwnedJobs, type HostBackgroundTask, type OwnedTask } from './o
 import { currentTreeBinding, TREE_BINDING_BUDGET_MS, type TreeBinding } from '../../lib/tree-binding.js';
 import { appendReviewRecord } from '../../ultragoal/review-records.js';
 import { NEED_START_HINT, parseNeed, recordSubagentNeed } from '../../../scripts/lib/subagent-need.mjs';
+import { loadSecretLiterals } from '../../../scripts/lib/secret-literals.mjs';
 
 // scripts/subagent-tracker.mjs loads the report source through this module: the inventory graph reads only the tracked dist files,
 // and dist/hooks/subagent-tracker/index.js is one of them, while report-source.js is not.
@@ -1072,6 +1075,15 @@ export function processSubagentStop(
   // smaller of its own limit and what is left of this budget.
   const preLockDeadline = now() + SUBAGENT_STOP_PRE_LOCK_BUDGET_MS;
   const sessionId = resolveSessionId({ context: 'hook', hookPayload: input });
+  // The file edit claims of a stopped agent end with it (OMC_FILE_LOCKS=1). Best-effort: a claim left behind
+  // is taken over by the next writer once its lease ends.
+  if (input.agent_id) {
+    try {
+      // The state root of the hook (no fallback to the process directory, which may be another repository).
+      const claimRoot = resolveSessionStateAnchor(input.cwd);
+      releaseOwnerClaims({ stateDir: join(getOmcRoot(claimRoot), 'state'), agentId: input.agent_id, sessionId: sessionId ?? '' });
+    } catch { /* the lease ends the claim */ }
+  }
   const writePath = resolveWritePath(input.cwd, sessionId);
   ensureParentDir(writePath);
   const lockPath = lockPathFor(writePath);
@@ -1118,7 +1130,7 @@ export function processSubagentStop(
   // for the parent, so the completion gate does not send it back; and its record is a file write that must not hold the
   // lock, where a stop that misses the lock would drop the question with its tracking update.
   const need = sessionId && input.agent_id && process.env.OMC_SUBAGENT_QUESTIONS === "1"
-    ? parseNeed(resolveSubagentReport(getOmcRoot(resolveSessionStateAnchor(input.cwd)), sessionId, input.agent_id, input).text)
+    ? parseNeed(resolveSubagentReport(getOmcRoot(resolveSessionStateAnchor(input.cwd)), sessionId, input.agent_id, input).text, loadSecretLiterals().literals)
     : null;
   // A question that could not be recorded (an invalid session id, an unsafe agent id, a failed write) is not a question: the stop then goes through the gate.
   let needRecorded = false;

@@ -4,7 +4,7 @@
 // argument, so nothing touches the real power state. The process tests run on Linux only.
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { spawn, spawnSync } from 'node:child_process';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, realpathSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, realpathSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { delimiter, join, relative } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -14,13 +14,15 @@ import {
   graceLease,
   hasLiveLease,
   inhibitorCommand,
+  keepAwakePlatform,
   releaseLease,
   touchLease,
 } from '../../scripts/lib/keep-awake.mjs';
 
 const ROOT = fileURLToPath(new URL('../..', import.meta.url));
 
-const LINUX = process.platform === 'linux';
+// Not on WSL: the holder there runs the real powershell.exe (keep-awake-wsl.test.ts covers WSL with a fake).
+const LINUX = process.platform === 'linux' && keepAwakePlatform() === 'linux';
 const ORIGINAL_PATH = process.env.PATH ?? '';
 const ORIGINAL_ENV = { ...process.env };
 
@@ -35,6 +37,12 @@ function leaseDir(): string {
 function writeLease(sessionId: string, until: number): void {
   mkdirSync(leaseDir(), { recursive: true });
   writeFileSync(join(leaseDir(), `${sessionId}.json`), JSON.stringify({ until }));
+}
+
+/** Removes the state files of the leases and of the holder, keeping the directory for a holder that is still running. */
+function removeLeaseFiles(): void {
+  if (!existsSync(leaseDir())) return;
+  for (const name of readdirSync(leaseDir())) rmSync(join(leaseDir(), name), { recursive: true, force: true });
 }
 
 function readUntil(sessionId: string): number {
@@ -147,9 +155,13 @@ beforeEach(() => {
 
 afterEach(async () => {
   const pid = holderPid();
-  // Removing the leases lets the holder end on its next poll; a holder that does not end is killed.
-  rmSync(leaseDir(), { recursive: true, force: true });
-  if (!(await until(() => !alive(pid), 5000)) && alive(pid)) process.kill(pid, 'SIGKILL');
+  // Removing the leases lets the holder end on its next poll; a holder that does not end is killed. The directory is removed only
+  // after the holder has ended: a holder that still runs writes its lock files into it, and rmSync would fail with ENOTEMPTY.
+  removeLeaseFiles();
+  if (!(await until(() => !alive(pid), 5000)) && alive(pid)) {
+    process.kill(pid, 'SIGKILL');
+    await until(() => !alive(pid), 2000);
+  }
   for (const key of Object.keys(process.env)) {
     if (!(key in ORIGINAL_ENV)) delete process.env[key];
   }
@@ -255,9 +267,12 @@ describe.skipIf(!LINUX)('keep-awake holder (Linux, fake systemd-inhibit)', () =>
   it('releaseLease removes the lease of its session', async () => {
     fakeInhibitor();
     expect(touchLease('s1', 900)).toBeNull();
+    // The holder removes its record before it exits, so the pid is read while the record exists.
+    const pid = holderPid();
+    expect(pid).toBeGreaterThan(0);
     releaseLease('s1');
     expect(existsSync(join(leaseDir(), 's1.json'))).toBe(false);
-    expect(await until(() => !alive(holderPid()), 5000)).toBe(true);
+    expect(await until(() => !alive(pid), 5000)).toBe(true);
   });
 
   it('graceLease sets the lease to the grace period and shortens a longer one', async () => {
@@ -408,8 +423,12 @@ describe.skipIf(!LINUX)('keep-awake holder (Linux, fake systemd-inhibit)', () =>
     mkdirSync(leaseDir(), { recursive: true });
     writeFileSync(join(leaseDir(), 'failed.json'), JSON.stringify({ command: 'systemd-inhibit', at: Date.now() - 11 * 60_000, notified: true }));
     expect(touchLease('s1', 900)).toBeNull();
+    // The holder removes its record before it exits, so the pid is read while the record exists.
+    const pid = holderPid();
+    expect(pid).toBeGreaterThan(0);
     expect(await until(() => inhibitorSpawns(fake.spawns).length === 1, 5000)).toBe(true);
     expect(await until(() => existsSync(join(leaseDir(), 'failed.json')) && JSON.parse(readFileSync(join(leaseDir(), 'failed.json'), 'utf8')).at > Date.now() - 60_000, 5000)).toBe(true);
+    expect(await until(() => !alive(pid), 5000)).toBe(true);
   });
 
   it('a signalled holder removes its record and ends with its inhibitor', async () => {

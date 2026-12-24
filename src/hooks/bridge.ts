@@ -1321,6 +1321,11 @@ function bashSubstitutionBodies(command: string): string[] {
 
 const WORKER_BASH_MAX_DEPTH = 8;
 
+/** The calls whose command text the team-worker guard reads: Bash, and Monitor when it carries a command string. */
+function isShellCommandCall(toolName: string | undefined, toolInput: unknown): boolean {
+  return toolName === "Bash" || (toolName === "Monitor" && typeof (toolInput as { command?: unknown } | undefined)?.command === "string");
+}
+
 /**
  * Returns why the team worker may not run `command`, or null. `depth` counts the texts this command is nested in. `quotedWord`
  * marks text read from a quoted word (`watch 'CMD'`, `git commit -m "TEXT"`): it may be data, so a command with an unknown
@@ -2203,6 +2208,9 @@ async function processPersistentMode(input: HookInput): Promise<HookOutput> {
     transcriptPath: (input as Record<string, unknown>).transcriptPath as
       | string
       | undefined,
+    stop_hook_active: (input as Record<string, unknown>).stop_hook_active as
+      | boolean
+      | undefined,
   };
 
   const result = await checkPersistentModes(sessionId, directory, stopContext);
@@ -2714,7 +2722,7 @@ function processPreToolUse(input: HookInput): HookOutput {
       };
     }
 
-    if (input.toolName === "Bash") {
+    if (isShellCommandCall(input.toolName, input.toolInput)) {
       const command =
         (input.toolInput as { command?: string } | undefined)?.command ?? "";
       const reason = workerBashBlockReason(command);

@@ -60,10 +60,10 @@ import { mkdir, appendFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 
 import { atomicWriteJson, ensureDirWithMode, validateResolvedPath } from './fs-utils.js';
-import { getOmcRoot } from '../lib/worktree-paths.js';
 import { safeRealpath } from '../lib/safe-realpath.js';
 import { isRuntimeV2Enabled } from './runtime-flags.js';
 import { sanitizeName } from './tmux-session.js';
+import { teamOmcRoot } from './state-paths.js';
 import { listTeamWorktrees, getWorktreePath, getBranchName } from './git-worktree.js';
 import { checkMergeConflicts, mergeWorkerBranch, validateBranchName, configureHarnessMergeAttributes } from './merge-coordinator.js';
 import { appendToInbox } from './worker-bootstrap.js';
@@ -157,12 +157,12 @@ const DEFAULT_DRAIN_TIMEOUT_MS = 10000;
 // ---------------------------------------------------------------------------
 
 function mergerWorktreePathFor(repoRoot: string, teamName: string): string {
-  return join(getOmcRoot(repoRoot), 'team', sanitizeName(teamName), 'merger');
+  return join(teamOmcRoot(repoRoot), 'team', sanitizeName(teamName), 'merger');
 }
 
 function persistedStatePath(repoRoot: string, teamName: string): string {
   return join(
-    getOmcRoot(repoRoot),
+    teamOmcRoot(repoRoot),
     'state',
     'team',
     sanitizeName(teamName),
@@ -172,7 +172,7 @@ function persistedStatePath(repoRoot: string, teamName: string): string {
 
 function teardownAuditPath(repoRoot: string, teamName: string): string {
   return join(
-    getOmcRoot(repoRoot),
+    teamOmcRoot(repoRoot),
     'state',
     'team',
     sanitizeName(teamName),
@@ -182,7 +182,7 @@ function teardownAuditPath(repoRoot: string, teamName: string): string {
 
 function orchestratorEventLogPath(repoRoot: string, teamName: string): string {
   return join(
-    getOmcRoot(repoRoot),
+    teamOmcRoot(repoRoot),
     'state',
     'team',
     sanitizeName(teamName),
@@ -388,9 +388,9 @@ export async function startMergeOrchestrator(
   const leaderRef = `refs/heads/${leaderBranchName}`;
 
   // Validate paths stay under the shared OMC team root (defence-in-depth).
-  // mergerPath lives under getOmcRoot(...)/team, which in a .omc-workspace
+  // mergerPath lives under teamOmcRoot(...)/team, which in a .omc-workspace
   // layout is ABOVE repoRoot — validating against repoRoot would false-positive.
-  validateResolvedPath(mergerPath, join(getOmcRoot(config.repoRoot), 'team'));
+  validateResolvedPath(mergerPath, join(teamOmcRoot(config.repoRoot), 'team'));
 
   // Bootstrap merger worktree + leader inbox.
   ensureMergerWorktree(config.repoRoot, mergerPath, leaderBranchName);

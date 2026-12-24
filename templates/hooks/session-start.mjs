@@ -1071,6 +1071,14 @@ function normalizePath(p) {
   return normalized;
 }
 
+// Set when the hand-over passes HANDOVER_TIMEOUT_MS. The hand-over keeps running and holds the event loop, so the hook exits itself
+// once its output is written.
+let handoverAbandoned = false;
+
+function exitIfHandoverAbandoned() {
+  if (handoverAbandoned) process.stdout.write('', () => process.exit(0));
+}
+
 async function main() {
   const sessionStartDeadline = Date.now() + SESSION_START_HOOK_TIMEOUT_MS;
   try {
@@ -1080,6 +1088,34 @@ async function main() {
 
     const rawDirectory = data.cwd || data.directory || process.cwd();
     const directory = validateCwd(rawDirectory);
+    // A /clear or /resume hands the teams of this host to the new session. It also runs outside git and outside a workspace: the
+    // SessionEnd marker belongs to the host. Needs the plugin dist (CLAUDE_PLUGIN_ROOT); without it the team keeps its previous leader.
+    // The hand-over has its own limit: past HANDOVER_TIMEOUT_MS the marker stays for the next SessionStart of this host.
+    const transitionSessionId = data.sessionId || data.session_id || data.sessionid || '';
+    if ((data.source === 'clear' || data.source === 'resume') && transitionSessionId && process.env.CLAUDE_PLUGIN_ROOT) {
+      const HANDOVER_TIMEOUT_MS = 2_000;
+      let handoverTimer;
+      try {
+        await Promise.race([
+          (async () => {
+            const { rebindSessionOwnedTeamsOnTransition } = await import(
+              pathToFileURL(join(process.env.CLAUDE_PLUGIN_ROOT, 'dist', 'hooks', 'session-end', 'index.js')).href
+            );
+            await rebindSessionOwnedTeamsOnTransition(directory ?? rawDirectory, transitionSessionId, data.source);
+          })(),
+          new Promise((_, reject) => {
+            handoverTimer = setTimeout(() => {
+              handoverAbandoned = true;
+              reject(new Error(`not finished in ${HANDOVER_TIMEOUT_MS} ms; the marker stays for the next SessionStart`));
+            }, HANDOVER_TIMEOUT_MS);
+          }),
+        ]);
+      } catch (error) {
+        process.stderr.write(`[OMC] session-start: team leader hand-over not run: ${error?.message ?? error}\n`);
+      } finally {
+        clearTimeout(handoverTimer);
+      }
+    }
     if (directory === null) {
       // No workspace here, but the registry update checks do not need one, so
       // the HUD update cache still refreshes for users who launch Claude Code
@@ -1125,19 +1161,6 @@ async function main() {
     const userMessages = [];
     let pendingRestore = null;
     let pendingRestoreMessage = null;
-
-    // A /clear or /resume hands the teams of this host to the new session: SessionEnd left a marker for the host.
-    // Needs the plugin dist (CLAUDE_PLUGIN_ROOT); without it the team keeps its previous leader.
-    if ((data.source === 'clear' || data.source === 'resume') && sessionId && process.env.CLAUDE_PLUGIN_ROOT) {
-      try {
-        const { rebindSessionOwnedTeamsOnTransition } = await import(
-          pathToFileURL(join(process.env.CLAUDE_PLUGIN_ROOT, 'dist', 'hooks', 'session-end', 'index.js')).href
-        );
-        await rebindSessionOwnedTeamsOnTransition(directory, sessionId, data.source);
-      } catch {
-        // dist/ is missing or the hand-over failed: the team keeps its previous owner.
-      }
-    }
 
     // Restore the newest PreCompact checkpoint after compaction (issue #3730).
     // Only fires when Claude Code signals the session resumed from compaction
@@ -1401,5 +1424,5 @@ if (process.argv.includes(REFRESH_UPDATE_CACHE_FLAG)) {
     .catch(() => {})
     .finally(() => process.exit(0));
 } else {
-  main();
+  main().finally(exitIfHandoverAbandoned);
 }

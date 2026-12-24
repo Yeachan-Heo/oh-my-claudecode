@@ -41,9 +41,11 @@ import {
   absPath,
   canonicalTeamStatePath,
   teamStateRoot,
+  canonicalTeamCwd,
+  teamOmcRoot,
   teamWorkspaceHash,
 } from "./state-paths.js";
-import { getOmcRoot, validateSessionId } from "../lib/worktree-paths.js";
+import { validateSessionId } from "../lib/worktree-paths.js";
 import { resolveHostBashSessionId } from "../lib/session-id.js";
 import { allocateTasksToWorkers } from "./allocation-policy.js";
 import type {
@@ -96,6 +98,7 @@ import {
 import type { TeamPhase } from "./phase-controller.js";
 import { validateTeamName } from "./team-name.js";
 import { TASK_ID_SAFE_PATTERN, WORKER_NAME_SAFE_PATTERN } from "./contracts.js";
+import { externalWorkerPushGuardEnv, removeTeamStateTree } from "./external-push-guard.js";
 import type { CliAgentType } from "./model-contract.js";
 import {
   buildValidatedWorkerLaunchDescriptor,
@@ -190,6 +193,7 @@ import { formatOmcCliInvocation } from "../utils/omc-cli-rendering.js";
 import { createSwallowedErrorLogger } from "../lib/swallowed-error.js";
 import type {
   CanonicalTeamRole,
+  CliHome,
   PluginConfig,
   RoleAssignment,
   TeamRoleAssignmentSpec,
@@ -199,6 +203,7 @@ import { loadConfig } from "../config/loader.js";
 import {
   buildResolvedRoutingSnapshot,
   getRoleRoutingSpec,
+  cliHomeEnv,
 } from "./stage-router.js";
 import { routeTaskToRole } from "./role-router.js";
 import { normalizeDelegationRole } from "../features/delegation-routing/types.js";
@@ -1063,6 +1068,7 @@ export function resolveTaskAssignment(
   model: string;
   reasoningEffort?: string;
   role: CanonicalTeamRole | null;
+  cliHome?: CliHome;
 } {
   const canonicalRoles = new Set<string>(
     CANONICAL_TEAM_ROLES as readonly string[],
@@ -1139,6 +1145,7 @@ export function resolveTaskAssignment(
     model: chosen.model,
     reasoningEffort: chosen.reasoningEffort,
     role: canonical,
+    ...(chosen.cliHome ? { cliHome: chosen.cliHome } : {}),
   };
 }
 
@@ -1599,6 +1606,8 @@ interface SpawnV2WorkerOptions {
    */
   role?: CanonicalTeamRole;
   verdictAssignmentId?: string;
+  /** CLI home of the account the role names; set only for that role's worker. */
+  cliHome?: CliHome;
 }
 
 interface SpawnV2WorkerResult {
@@ -2318,7 +2327,7 @@ async function spawnV2Worker(
     );
   }
 
-  const envVars = {
+  const envVars: Record<string, string> = {
     ...getModelWorkerEnv(
       opts.teamName,
       opts.workerName,
@@ -2326,11 +2335,24 @@ async function spawnV2Worker(
       process.env,
       opts.role,
     ),
+    ...cliHomeEnv(opts.cliHome),
     OMC_TEAM_STATE_ROOT: teamStateRoot(opts.cwd, opts.teamName),
     OMC_TEAM_LEADER_CWD: opts.cwd,
     ...(opts.worktreePath ? { OMC_TEAM_WORKTREE_PATH: opts.worktreePath } : {}),
     ...(opts.workerCwd ? { OMC_TEAM_WORKER_CWD: opts.workerCwd } : {}),
   };
+  Object.assign(
+    envVars,
+    externalWorkerPushGuardEnv({
+      agentType: opts.agentType,
+      cwd: opts.cwd,
+      teamName: opts.teamName,
+      workerName: opts.workerName,
+      worktree: opts.workerCwd ?? opts.cwd,
+      prFlow: envVars.OMC_TEAM_PR_FLOW === "1",
+      inherited: envVars,
+    }),
+  );
   const launchDescriptor = opts.launchDescriptor;
 
   if (opts.autoMerge && opts.worktreePath) {
@@ -3536,19 +3558,32 @@ export async function buildRecoveryPaneContext(
   const workerCwd = worker.working_dir ?? input.cwd;
   const promptMode = isPromptModeAgent(agentType);
   const recoveryConfig = await readTeamConfig(input.teamName, input.cwd);
-  const providerEnv = {
+  const providerEnv: Record<string, string> = {
     ...getModelWorkerEnv(
       input.teamName,
       sagaInput.workerName,
       agentType,
       withPrFlowEnv(process.env, recoveryConfig?.pr_flow_base_branch),
     ),
+    ...cliHomeEnv(worker.cli_home),
     OMC_TEAM_STATE_ROOT: teamStateRoot(input.cwd, input.teamName),
     OMC_TEAM_LEADER_CWD: input.cwd,
     ...(worker.worktree_path
       ? { OMC_TEAM_WORKTREE_PATH: worker.worktree_path }
       : {}),
   };
+  Object.assign(
+    providerEnv,
+    externalWorkerPushGuardEnv({
+      agentType,
+      cwd: input.cwd,
+      teamName: input.teamName,
+      workerName: sagaInput.workerName,
+      worktree: workerCwd,
+      prFlow: providerEnv.OMC_TEAM_PR_FLOW === "1",
+      inherited: providerEnv,
+    }),
+  );
   const gate: RecoveryActivationGate = {
     recoveryId: sagaInput.recoveryId,
     workerName: sagaInput.workerName,
@@ -7607,7 +7642,7 @@ async function rollbackUnpersistedNativeWorktreeStartup(
         return true;
       }
     }
-    await rm(teamRoot, { recursive: true, force: true });
+    await removeTeamStateTree(teamRoot);
     if (existsSync(teamRoot)) {
       await writeFailureMarker({
         rollback_error: "startup_state_removal_unverified",
@@ -8012,7 +8047,11 @@ export async function startTeamV2(
       ? { instanceId: config.instanceId }
       : {}),
   });
-  const leaderCwd = instance.cwd;
+  // leaderCwd is the working directory of the team: the leader panel, worker
+  // panels and worktrees, and git. It is the directory the team was started
+  // from. Team identity and state (locks, reservations, state root) stay at
+  // instance.cwd, the repository root, and state paths anchor on it themselves.
+  const leaderCwd = canonicalTeamCwd(resolve(config.cwd));
 
   // Resolve routing snapshot ONCE at team creation. The snapshot is immutable
   // for the team's lifetime (stickiness per plan AC-10): spawn/scaleUp/restart
@@ -8161,6 +8200,7 @@ export async function startTeamV2(
     model?: string;
     reasoningEffort?: string;
     role?: CanonicalTeamRole;
+    cliHome?: CliHome;
   };
   const startupAssignments = new Map<string, StartupAssignment>();
   const effectiveAgentTypes = new Set<CliAgentType>();
@@ -8177,6 +8217,7 @@ export async function startTeamV2(
             model: "",
             reasoningEffort: undefined,
             role: undefined,
+            cliHome: undefined,
           }
         : resolveTaskAssignment(
             config.tasks[taskIndex]!,
@@ -8193,6 +8234,7 @@ export async function startTeamV2(
         resolveDefaultModel(resolvedAssignment.agentType),
       reasoningEffort: resolvedAssignment.reasoningEffort,
       ...(resolvedAssignment.role ? { role: resolvedAssignment.role } : {}),
+      ...(resolvedAssignment.cliHome ? { cliHome: resolvedAssignment.cliHome } : {}),
     };
     startupAssignments.set(workerName, assignment);
     effectiveAgentTypes.add(assignment.agentType);
@@ -8223,12 +8265,12 @@ export async function startTeamV2(
   // Clean up any stale reservations from dead processes BEFORE acquiring the lifecycle lock.
   // This prevents nested lock acquisition and ensures old dead-owner reservations don't block startup.
   try {
-    await cleanupStaleReservations(sanitized, leaderCwd);
+    await cleanupStaleReservations(sanitized, instance.cwd);
   } catch {
     // Best-effort; proceed even if cleanup fails
   }
 
-  return withTeamInstanceLifecycleLock(leaderCwd, sanitized, async () => {
+  return withTeamInstanceLifecycleLock(instance.cwd, sanitized, async () => {
     // A binary swapped after preflight is refused before any state exists.
     for (const [agentType, attestation] of Object.entries(resolvedBinaryAttestations)) {
       assertWorkerBinaryAttested(agentType, attestation);
@@ -8266,7 +8308,7 @@ export async function startTeamV2(
       await rollbackStartedNativeWorktreeStartup({ ...args, instance });
     };
     try {
-      const pendingConfig = buildTeamInstancePendingConfig(instance);
+      const pendingConfig = buildTeamInstancePendingConfig(instance, leaderCwd);
       const pendingConfigPath = absPath(leaderCwd, TeamPaths.config(sanitized));
       await mkdir(join(pendingConfigPath, ".."), { recursive: true });
       await writeFile(
@@ -8289,6 +8331,7 @@ export async function startTeamV2(
       {
         agentType: CliAgentType;
         role?: CanonicalTeamRole;
+        cliHome?: CliHome;
         descriptor: WorkerLaunchDescriptor;
         verdictAssignmentId?: string;
       }
@@ -8302,7 +8345,7 @@ export async function startTeamV2(
         recursive: true,
       });
       await mkdir(
-        join(getOmcRoot(leaderCwd), "state", "team", sanitized, "mailbox"),
+        join(teamOmcRoot(leaderCwd), "state", "team", sanitized, "mailbox"),
         { recursive: true },
       );
 
@@ -8435,6 +8478,7 @@ export async function startTeamV2(
         preparedLaunches.set(workerName, {
           agentType: assignment.agentType,
           ...(assignment.role ? { role: assignment.role } : {}),
+          ...(assignment.cliHome ? { cliHome: assignment.cliHome } : {}),
           descriptor,
           ...(verdictAssignmentId ? { verdictAssignmentId } : {}),
         });
@@ -8527,6 +8571,7 @@ export async function startTeamV2(
             "claude") as string),
         worker_cli: preparedLaunches.get(wName)!.descriptor.provider,
         launch_descriptor: preparedLaunches.get(wName)!.descriptor,
+        ...(preparedLaunches.get(wName)?.cliHome ? { cli_home: preparedLaunches.get(wName)!.cliHome } : {}),
         assigned_tasks: [] as string[],
         working_dir: worktree?.path ?? leaderCwd,
         team_state_root: teamStateRoot(leaderCwd, sanitized),
@@ -8725,6 +8770,7 @@ export async function startTeamV2(
           autoMerge: Boolean(config.autoMerge),
           ...(prFlowBaseBranch !== undefined ? { prFlowBaseBranch } : {}),
           ...(prepared.role ? { role: prepared.role } : {}),
+          ...(prepared.cliHome ? { cliHome: prepared.cliHome } : {}),
           ...(prepared.verdictAssignmentId
             ? { verdictAssignmentId: prepared.verdictAssignmentId }
             : {}),
@@ -11642,7 +11688,7 @@ export async function shutdownTeamV2(
       let worktreeCleanupFailure: string | null = null;
       let preservedWorktrees = 0;
       try {
-        const worktreeCleanup = cleanupTeamWorktrees(sanitized, cwd);
+        const worktreeCleanup = cleanupTeamWorktrees(sanitized, cwd, config?.leader_cwd);
         preservedWorktrees = worktreeCleanup.preserved.length;
       } catch (err) {
         preservedWorktrees = 1;
@@ -11689,7 +11735,7 @@ export async function shutdownTeamV2(
 // ---------------------------------------------------------------------------
 
 export async function findActiveTeamsV2(cwd: string): Promise<string[]> {
-  const root = join(getOmcRoot(cwd), "state", "team");
+  const root = join(teamOmcRoot(cwd), "state", "team");
   if (!existsSync(root)) return [];
   const entries = await readdir(root, { withFileTypes: true });
   const active: string[] = [];

@@ -1,10 +1,11 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createHash } from 'node:crypto';
-import { chmodSync, existsSync, mkdtempSync as createTempDir, readFileSync, readdirSync, rmSync, writeFileSync, mkdirSync } from 'node:fs';
+import { chmodSync, existsSync, mkdtempSync as createTempDir, readFileSync, readdirSync, writeFileSync, mkdirSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { isProcessAlive } from '../../platform/process-utils.js';
 import { currentStrictProcessStartIdentity } from '../team-owner-epoch.js';
+import { removeWithPushGuards } from './push-guard-cleanup.js';
 
 const paneMocks = vi.hoisted(() => {
   const state: {
@@ -261,7 +262,7 @@ afterEach(() => {
   vi.clearAllMocks();
   paneMocks.clearPaneLiveness();
   paneMocks.blockPane(undefined);
-  if (cwd) rmSync(cwd, { recursive: true, force: true });
+  if (cwd) removeWithPushGuards(cwd);
   if (previousHome === undefined) delete process.env.HOME;
   else process.env.HOME = previousHome;
   if (previousUserProfile === undefined) delete process.env.USERPROFILE;
@@ -1436,6 +1437,43 @@ describe('recovery pane rollback evidence', () => {
     expect(paneMocks.spawnOwnedWorkerInPane).not.toHaveBeenCalled();
 
     await expectTimeoutPastDeadline(teamName, requestId, recoveryId, execute);
+  });
+
+  it('puts the persisted CLI home of a replacement worker into its recovery gate env', async () => {
+    cwd = mkdtempSync(join(tmpdir(), 'recovery-cli-home-'));
+    const teamName = 'cli-home-recovery-team';
+    const requestId = 'cli-home-recovery-request';
+    const recoveryId = 'cli-home-recovery';
+    const configPath = absPath(cwd, TeamPaths.config(teamName));
+    await reservePersistedTeamInstance(teamName, cwd);
+    mkdirSync(join(configPath, '..'), { recursive: true });
+    writeFileSync(configPath, JSON.stringify({
+      name: teamName,
+      worker_count: 1,
+      workers: [{
+        name: 'worker-1', index: 1, role: 'code-reviewer', assigned_tasks: [], worker_cli: 'codex',
+        launch_descriptor: { schema_version: 1, provider: 'codex', model: null, binary: '/bin/echo', args: [] },
+        cli_home: { account: 'codex-2', variable: 'CODEX_HOME', dir: '/home/tester/.codex-2' },
+        pane_id: '%1', replacement_generation: 1, working_dir: cwd,
+      }],
+      agent_type: 'codex', created_at: new Date().toISOString(), tmux_session: `${teamName}:0`,
+      lifecycle_state: 'active', state_revision: 1, leader_pane_id: '%9',
+    }));
+    await activatePersistedTeamInstance(teamName, cwd);
+    await attachPersistedPriorLaunch(teamName, configPath);
+    reserveRecoveryRequest(cwd, requestId, { operation: 'recover-worker',
+      workspaceHash: createHash('sha256').update(cwd).digest('hex'), teamName, workerName: 'worker-1', instanceId: TEAM_INSTANCE_ID }, recoveryId);
+    paneMocks.setPaneLiveness('%1', 'dead');
+    // The gate spec carries the provider env. Capture it at the spawn, then stop the launch.
+    let gateEnv: Record<string, string> | undefined;
+    paneMocks.spawnOwnedWorkerInPane.mockImplementationOnce(async (_sessionName: string, _ownership: unknown, config: { envVars: Record<string, string> }) => {
+      gateEnv = (JSON.parse(config.envVars.OMC_RECOVERY_GATE_SPEC) as { env: Record<string, string> }).env;
+      throw new Error('launch stopped after the gate env was captured');
+    });
+
+    await expect(executeRecoverDeadWorkerV2Owner({ teamName, cwd, workerName: 'worker-1', requestId, instanceId: TEAM_INSTANCE_ID }))
+      .resolves.toMatchObject({ outcome: 'failed', recoveryId });
+    expect(gateEnv).toMatchObject({ CODEX_HOME: '/home/tester/.codex-2' });
   });
 
   it('rejects a persisted provider descriptor whose validated path has changed', async () => {

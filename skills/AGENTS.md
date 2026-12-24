@@ -71,6 +71,7 @@ Skills are reusable workflow templates that can be invoked via `/oh-my-claudecod
 | `healthcheck/SKILL.md` | healthcheck | Read-only host risk audit with staged hardening that needs approval |
 | `loft/SKILL.md` | loft | Shipyard shape-before-steel discipline: throwaway artifacts answer design questions prose cannot settle |
 | `refit/SKILL.md` | refit | Cross-session environment retrospective: OMC instruments (trace, friction, logs, notepads) in, user-approved fixes out onto checks/steering/tooling/information surfaces |
+| `semantic-grep-install/SKILL.md` | semantic-grep-install | Manual-only zvec-grep installer: states the effects, installs and connects only after an explicit `Install zg` answer |
 | `session-flow/SKILL.md` | session-flow | Reorient in the current session with an evidence-backed flow map |
 | `minimal-code-discipline/SKILL.md` | minimal-code-discipline | YAGNI-ladder writing-time discipline: existence-first, reuse before writing, shortest correct diff |
 | `minimal-prose-discipline/SKILL.md` | minimal-prose-discipline | Writing-time discipline for the agent's own prose: protected core, no filler, close on the action |
@@ -90,6 +91,7 @@ Skills are reusable workflow templates that can be invoked via `/oh-my-claudecod
 | `configure-notifications/SKILL.md` | configure-notifications | Configure notification integrations (Telegram, Discord, Slack) via natural language |
 | `debug/SKILL.md` | debug | Diagnose the current OMC session or repo state using logs, traces, state, and focused reproduction |
 | `goal-draft/SKILL.md` | goal-draft | Explicit-only: drafts a `/goal` condition the evaluator can judge, checked by `omc goal check`; the user applies it |
+| `stuck/SKILL.md` | stuck | Read-only diagnosis of stuck Claude Code sessions: evidence, classes, text-only proposals; never signals a process |
 | `graph/SKILL.md` | graph | Deterministic orchestration graph runtime — declarative DAG pipelines with journal-based crash recovery |
 | `remember/SKILL.md` | remember | Review reusable project knowledge and decide what belongs in project memory, notepad, or durable docs |
 | `self-improve/SKILL.md` | self-improve | Autonomous evolutionary code improvement engine with tournament selection |
@@ -212,7 +214,7 @@ None - pure markdown files.
 | Planning | omc-plan, ralplan, deep-interview | "plan this", "interview me", "ouroboros" |
 | Exploration | deepinit, external-context, research | "deepinit", "research" |
 | Utility | skillify, cancel, hud, omc-doctor, omc-setup | "stop", "cancel" |
-| Domain | psm, release, doc-sync | psm context |
+| Domain | psm, release, doc-sync, docs-audit | psm context |
 
 ## Auto-Activation
 

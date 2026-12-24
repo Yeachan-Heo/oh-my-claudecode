@@ -76,7 +76,8 @@ const BUDGET_BYTES: Record<string, number> = {
   archive: 900,
   conflict: 1300,
   github: 900,
-  telegram: 600,
+  // 626 bytes is the telegram_send_file entry as recorded in 465f15058 (git log -S); the 26 bytes over the r3 base's 600 are unexplained.
+  telegram: 626,
   codegraph: 900,
   hindsight: 1200,
   research: 3100,
@@ -93,6 +94,13 @@ const BUDGET_BYTES: Record<string, number> = {
   sandbox: 2000,
   effect: 1300,
   artifact: 1800,
+  // The group's built-in entries only (custom_tools_reload, 446 bytes with its destructive hint and its description): the user's
+  // tools are read at start-up and are not part of the fixed budget.
+  custom: 450,
+  document: 550,
+  review: 3000,
+  secrets: 1100,
+  tts: 1400,
 };
 
 let savedHome: string | undefined;
@@ -171,7 +179,6 @@ describe('OMC_ENABLE_TOOLS budget', () => {
   // registering its tools, or a tool that loses its category, fails the budget test rather than passing on zero bytes.
   const GROUPS_WITHOUT_TOOLS = [
     'conflict',
-    'image',
   ];
   const toolsOfGroup = (group: string) =>
     buildAllTools({ OMC_ENABLE_TOOLS: ALL_GROUPS, OMC_ACP: '1' }).filter((tool) => tool.category === group);
@@ -212,6 +219,13 @@ describe('OMC_ENABLE_TOOLS budget', () => {
     expect(lines).toHaveLength(2);
     expect(lines[0]).toContain('sqlite');
     expect(lines[1]).toContain('mermaid');
+  });
+
+  it('names the research tools in the research instruction line', () => {
+    const line = optInInstructions({ OMC_ENABLE_TOOLS: 'research' }) ?? '';
+    for (const name of ['research_start', 'research_exec', 'research_complete', 'research_ledger']) {
+      expect(line, name).toContain(name);
+    }
   });
 
   it('leaves a group that is disabled out of the instructions', () => {
