@@ -478,10 +478,10 @@ export async function notify(
       const telegram = getEffectivePlatformConfig<TelegramNotificationConfig>("telegram", config, event);
       const telegramText = result.results.find((r) => r.platform === "telegram");
       if (telegram?.enabled && telegramText && telegramText.error !== "Not configured") {
-        if (telegramText.error === "Dispatch timeout") {
+        if (telegramText.error === "Dispatch timeout" || telegramText.error === "Request timeout") {
           // The text may still be on its way and its message id is unknown, so no voice note can reply to it.
           if (await voiceReplyDue(payload.sessionId)) {
-            await reportVoiceFailure("Dispatch timeout: no Telegram message id, so no voice note was sent");
+            await reportVoiceFailure(`${telegramText.error}: no Telegram message id, so no voice note was sent`);
           }
         } else {
           const voice = await replyByVoice(telegram, payload.lastAssistantMessage, payload.sessionId, telegramText.messageId);

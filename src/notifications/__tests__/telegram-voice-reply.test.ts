@@ -210,18 +210,18 @@ describe("session-idle voice note after a dispatch timeout", () => {
     results: [{ platform: "discord", success: false, error: "Dispatch timeout" }],
   };
 
-  it("logs why no voice note was sent, because the timed-out Telegram result carries no message id to reply to", async () => {
+  it.each(["Dispatch timeout", "Request timeout"])("sends no voice note and logs why when the text ends in %s, with no message id to reply to", async (error) => {
     writeVoiceOrigin(new Date().toISOString());
-    vi.mocked(dispatchNotifications).mockResolvedValueOnce(timedOut);
+    vi.mocked(dispatchNotifications).mockResolvedValueOnce({ ...timedOut, results: [{ platform: "telegram", success: false, error }] });
 
     await notify("session-idle", { sessionId: "s", lastAssistantMessage: "Done." });
 
     expect(bodyOf("/sendVoice")).toHaveLength(0);
     expect(consoleError.mock.calls.map((call: unknown[]) => String(call[0] ?? "")).join("\n")).toContain(
-      "Dispatch timeout: no Telegram message id, so no voice note was sent",
+      `${error}: no Telegram message id, so no voice note was sent`,
     );
     expect(readFileSync(join(home, "state", "reply-listener.log"), "utf-8")).toContain(
-      "voice reply not sent: Dispatch timeout: no Telegram message id",
+      `voice reply not sent: ${error}: no Telegram message id`,
     );
   });
 
