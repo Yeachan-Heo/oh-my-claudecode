@@ -82,4 +82,5 @@ export declare function markTempRewrite(options: {
   toolName: string;
   toolInput: unknown;
   toolUseId?: string;
+  tmpRoot?: string;
 }): void;

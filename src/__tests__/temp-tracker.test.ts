@@ -19,6 +19,7 @@ import type { TempEntry } from '../../scripts/lib/temp-tracker.mjs';
 import {
   classifyTempFile,
   forgetTempPath,
+  markTempRewrite,
   readTempTracked,
   sweepTempCleanup,
   TEMP_CLEANUP_LOG,
@@ -87,9 +88,13 @@ describe('classifyTempFile', () => {
     const inScratch = makeFile('test_s.py', scratch);
     expect(classifyTempFile(inScratch, { scratchpadDir: scratch })).toBeNull();
 
-    // The alternative root exists, so the refusal comes from the containment check and not from a missing root.
-    mkdirSync(join(root, 'elsewhere'), { recursive: true });
-    expect(classifyTempFile(makeFile('test_d.py'), { tmpRoot: join(root, 'elsewhere') })).toBeNull();
+    // The alternative root exists and the file is real and outside it, so only the isInside rule refuses it.
+    const elsewhere = join(root, 'elsewhere');
+    mkdirSync(elsewhere);
+    const outside = makeFile('test_d.py');
+    expect(classifyTempFile(outside, { tmpRoot: elsewhere })).toBeNull();
+    // Control: the same file is tracked when its real parent is the temp root.
+    expect(classifyTempFile(outside, { tmpRoot: join(root, 'work') })?.category).toBe('test');
   });
 
   it('refuses a test file that lies outside the temp root, and tracks the same file when the root is its parent', () => {
@@ -620,6 +625,27 @@ describe('sweepTempCleanup', () => {
     expect(result.candidates).toHaveLength(1);
     expect(existsSync(file)).toBe(true);
     expect(entriesOf('sA')).toHaveLength(1);
+  });
+});
+
+describe('markTempRewrite', () => {
+  it('does not throw, marks no row and keeps the file when a tracked file no longer classifies as a temp file', () => {
+    // A .git entry appears in the file's folder, so classifyTempFile refuses the file and dropReason takes its out-of-scope branch.
+    // That branch needs the temp root the call passes; without it, realpathOr(undefined) throws a TypeError.
+    const file = makeFile('tmp_rewrite.txt');
+    trackTempFile({ stateDir, sessionId: 'sRewrite', filePath: file });
+    expect(entriesOf('sRewrite')).toHaveLength(1);
+    const before = lstatSync(file);
+    mkdirSync(join(root, 'work', '.git'));
+
+    expect(() =>
+      markTempRewrite({ stateDir, sessionId: 'sRewrite', toolName: 'Edit', toolInput: { file_path: file }, toolUseId: 'uStale', tmpRoot: root }),
+    ).not.toThrow();
+
+    expect(entriesOf('sRewrite')).toHaveLength(1);
+    expect(entriesOf('sRewrite')[0].rewriteTag).toBeUndefined();
+    expect(readFileSync(file, 'utf8')).toBe('x');
+    expect(lstatSync(file).ino).toBe(before.ino);
   });
 });
 
