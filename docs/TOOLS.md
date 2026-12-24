@@ -22,6 +22,7 @@ Unlike skills that users invoke directly, tools are used internally by agents du
 - [Agent Result](#agent-result) — Saved final report of a subagent (opt-in with `OMC_AGENT_RESULT=1`)
 - [CodeGraph](#codegraph) — Code graph questions through the CodeGraph CLI (opt-in with `OMC_ENABLE_TOOLS=codegraph`)
 - [Semantic Index](#semantic-index) — Find code by meaning from a local or remote embedding model (opt-in with `OMC_SEMANTIC_INDEX=1`)
+- [Media Memory](#media-memory) — Recalls the OCR, probe and transcript text of media files a session read (registered with `OMC_MEDIA_MEMORY=1`)
 - [Desktop](#desktop) — Read a desktop window and act on its elements (opt-in with `OMC_DESKTOP=1`, Linux X11)
 - [Research Ledger](#research-ledger) — Claim and evidence ledger for research runs (opt-in with `OMC_ENABLE_TOOLS=research`)
 - [SSH](#ssh) — Runs commands and works on files on hosts from the ssh host registry (opt-in with `OMC_ENABLE_TOOLS=ssh` or `ssh-files`)
@@ -1030,6 +1031,14 @@ ctx_stats(scope="all")
 ```
 
 ---
+
+## Media Memory
+
+Registered only when `OMC_MEDIA_MEMORY=1` is set when the MCP server starts. What is recorded, and when the policies run, is in [REFERENCE](./REFERENCE.md#media-memory-opt-in).
+
+### `media_memory_recall`
+
+Recalls what the session media memory holds for one media handle (`media:<8 hex>`) that a Read of the file issued: the type, size, OCR, probe and transcript text. The arguments are `handle`, an optional `session` that holds the handle, and `includeHistory` (default `false`, the current version only). Without `session` the tool looks in `CLAUDE_CODE_SESSION_ID` first, then in the other sessions of the project, and refuses when more than one of them holds the handle. Copies of one content are answered together, each under its name. An argument it does not know is refused. The answer is framed as untrusted data and bounded to 16 KB.
 
 ## CodeGraph
 
@@ -2650,7 +2659,7 @@ export OMC_DISABLE_TOOLS="lsp,python-repl,project-memory"
 | `meetings` | `meetings` |
 | `mem` | all `mem_*` tools |
 | `tts` | `tts` (opt-in group) |
-| `media` | `media_frame` (registered only with `OMC_MEDIA_UNDERSTANDING=1`) |
+| `media` | `media_frame` (registered only with `OMC_MEDIA_UNDERSTANDING=1`), `media_memory_recall` (registered with `OMC_MEDIA_MEMORY=1`) |
 | `music` | `generate_music` (opt-in group) |
 | `review` | `report_findings` |
 | `secrets` | all `secret_*` tools |

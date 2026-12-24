@@ -93,6 +93,11 @@ describe('group names', () => {
     }
   });
 
+  it('names every tool category in the disable map, so OMC_DISABLE_TOOLS can hide each one', () => {
+    const names = Object.values(SHARED_GROUP_MAP);
+    for (const category of Object.values(TOOL_CATEGORIES)) expect(names, category).toContain(category);
+  });
+
   it('lets OMC_DISABLE_TOOLS hide every opt-in group', () => {
     for (const group of OPT_IN_GROUPS) {
       expect([...parseDisabledGroups(group)], group).toEqual([group]);
