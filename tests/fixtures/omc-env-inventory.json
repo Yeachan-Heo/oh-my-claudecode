@@ -2422,6 +2422,10 @@
       "class": "internal"
     },
     {
+      "name": "OMC_TRACKER",
+      "class": "public"
+    },
+    {
       "name": "OMC_TRUSTED_CLI_DIRS",
       "class": "public"
     },
