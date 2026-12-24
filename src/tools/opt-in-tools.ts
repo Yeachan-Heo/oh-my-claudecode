@@ -72,9 +72,9 @@ const GROUP_INSTRUCTIONS: Record<string, string> = {
   [TOOL_CATEGORIES.MEMORY_DIRECTIVES]: 'memory-directives: project_memory_remove_directive.',
   [TOOL_CATEGORIES.PATCH]: 'patch: apply_patch, _undo.',
   [TOOL_CATEGORIES.ENCODING]: 'encoding: text_read/text_edit.',
-  [TOOL_CATEGORIES.TTS]: 'tts: tts writes speech.',
   [TOOL_CATEGORIES.TEST_REPORT]: 'testreport: test_report_import, _query.',
   [TOOL_CATEGORIES.WEB]: 'web: web_search returns untrusted text.',
+  [TOOL_CATEGORIES.TTS]: 'tts: tts writes speech.',
 };
 
 /**
@@ -147,6 +147,7 @@ export function buildOptInTools(env: OptInEnv = process.env): ToolDef[] {
       : []),
     ...(isToolGroupEnabled(TOOL_CATEGORIES.CONFLICT, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS)
       ? tagCategory(conflictTools as unknown as ToolDef[], TOOL_CATEGORIES.CONFLICT)
+      : []),
     ...(isToolGroupEnabled(TOOL_CATEGORIES.DOCUMENT, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS)
       ? tagCategory(documentTools as unknown as ToolDef[], TOOL_CATEGORIES.DOCUMENT)
       : []),
