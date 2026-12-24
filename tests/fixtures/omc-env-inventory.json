@@ -270,11 +270,11 @@
       "class": "public"
     },
     {
-      "name": "OMC_COMPUTER",
+      "name": "OMC_COMPRESS_STATS",
       "class": "public"
     },
     {
-      "name": "OMC_COMPRESS_STATS",
+      "name": "OMC_COMPUTER",
       "class": "public"
     },
     {
