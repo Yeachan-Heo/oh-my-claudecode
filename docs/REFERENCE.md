@@ -1060,19 +1060,6 @@ omc session discover --no-rtk
 - `adoption` is the share of calls whose command already starts with `rtk`
 - Subagent transcripts are reported apart as `podagenci` and do not change the main totals
 
-### `omc session stuck`
-
-```bash
-omc session stuck 4242
-omc session stuck "no output for 10 minutes"
-```
-
-- Read-only: reads `/proc` and `claude agents --json`, and never sends a signal to a process
-- A target made only of digits is a PID; any other text is a symptom description, printed and never passed to a command
-- Each process is sampled three times, 1.5 s apart, and classified as `uninterruptible`, `stopped`, `zombie`, `cpu-loop`, `network-wait-suspect` (with an open socket), or `high-rss`; child processes are listed with their age; the proposals are text only
-- Command lines and debug-log lines are masked for secrets before printing, and control characters (except tab) print as spaces. The debug log is read from `$CLAUDE_CONFIG_DIR/debug/<session-id>.txt` (`~/.claude/debug/<session-id>.txt` when the variable is unset); the last 200 of its lines are kept after masking the last 256 KB as one text
-- Exit codes: 0 done, 1 the PID does not exist or the session list cannot be read, 2 unsupported platform (Linux only)
-
 ### `omc checkpoint`
 
 Workspace snapshot/rollback for autonomous runs, built on git "shadow commits": the full working tree (tracked, modified, and untracked non-ignored files) is captured into `refs/omc/checkpoints/` without touching HEAD, the index, or the worktree.
@@ -1251,28 +1238,6 @@ OMC_SANDBOX=1 omc sandbox release <snapshot-id>
 - `release` drops the parent's hold on a snapshot. The snapshot and its `refs/omc/sandboxes/<registry key>/` ref are removed once no branch holds it. A snapshot the parent does not hold prints that nothing was released and exits 0. Until it is released, a snapshot stays under `refs/omc/sandboxes/<registry key>/`, which `omc checkpoint list` and rollback do not show
 - Filesystem only: no process state, no network fence. The state is in `.omc/state/sandbox/`, one registry file per repository: sub-repositories that share a workspace `.omc/` each see only their own snapshots and branches
 - `fork` of an unknown snapshot id fails with `snapshot_not_found` and exit code 1
-
-### `omc finalize`
-
-Completion gate with receipts. The commands work without any switch; the Stop-hook gate and the ultragoal final-checkpoint check run only with `OMC_FINALIZE=1` (default off). The project lists its checks in the `finalize` section of `.claude/omc.jsonc` (`commands` with `name`, `run`, optional `lane` and `timeoutSec`; `requirePr` and `requireReview`, both default false). Only the project file is read, at the repository top-level (also when the command runs in a subdirectory), and the commands run there; a `finalize` section in the user config is ignored. A command `name` is the receipt file name, so it must be a plain identifier (letters, digits, `.`, `_`, `-`) and unique; `run` must be a non-empty string. A malformed config is reported as `cannot be read` by `check`, `run` and the ultragoal checkpoint (the Stop hook blocks with that message, up to its block limit).
-
-```bash
-omc finalize init            # propose commands from package.json
-omc finalize init --yes      # save the proposal (after you confirm it)
-omc finalize run             # run every command and write its receipt
-omc finalize check [--lanes unit,types-lint] [--json]
-omc finalize record-review --verdict APPROVE --evidence "what was reviewed"   # a review set by hand
-omc finalize require --session <id>
-```
-
-- A receipt is valid only for the commit it was produced on, and only while the working tree is clean outside the OMC state directory. A new commit makes every receipt stale. `omc finalize run` refuses a repository without a commit or with uncommitted changes, so commit the work (and the finalize section) first. Receipts and reviews are kept per repository, so repositories that share one state root do not overwrite each other.
-- A command without a `lane` is always required. A laned command is required when its lane is selected: by `--lanes`, or, in the ultragoal checkpoint, by the lanes of the changed paths (every command counts when no path changed or the base counts no commit). The lanes are `unit`, `types-lint`, `qa`, `code-review` and `architect-review`; `--lanes` with an empty or unknown list is BLOCKED (exit 1, and with `--json` a verdict). The ultragoal checkpoint refuses lanes that no command covers: add a command without a `lane` or with one of those lanes.
-- `check` exits 0 only for `COMPLETE`. `NOT_CONFIGURED` (no section) and `OWNER_CONFIRMATION_REQUIRED` exit non-zero.
-- With `OMC_FINALIZE=1` the Stop hook blocks a completion claim while receipts for HEAD are missing, and only in a session armed with `omc finalize require --session <id>` (an ultragoal stop is always checked; without the marker this applies only to the plugin hook, the standalone template checks an ultragoal stop only in an armed session). It names the missing commands. It blocks at most 3 times per session and commit; a block that an ultragoal Stop already carries does not count. A stop_hook_active re-entry never blocks: it releases the stop with a message. A question sentence is not a claim when it opens with an auxiliary, or with a wh-word (what, which, how, why, when, where, who), unless a statement with a subject comes before a comma and a separate question with an auxiliary or "want" follows it; a wh-question whose second word is an auxiliary ("How should we ...") is always a question, or with want; a leading and, so, but, ok, okay, also or now is skipped first. A claim before the question still counts, and `Done, want me to push?` and `When all tests passed I marked it done, shall I push?` are claims. It blocks at most 3 times per session and commit, and an unreadable config blocks the same way with its parse error. The soft releases (an acknowledged BLOCKED exit, a human_blocked blocker, a background wait) do not block: they only inform, and the finalize text goes into their system message.
-- The provider advisor's final GO records an approval for HEAD only with `OMC_FINALIZE=1`, a task diff (`OMC_TEAM_WORKTREE_PATH` or `OMC_PROVIDER_FILE_ROOT`), a clean working tree, and at least one commit between `OMC_PROVIDER_ADVISOR_DIFF_BASE` and HEAD. The default base is HEAD, which never gives an approval, so set `OMC_PROVIDER_ADVISOR_DIFF_BASE` to the base commit. With `OMC_FINALIZE=1` the advisor prints on stderr why the GO is not recorded.
-- `omc finalize init` rewrites `.claude/omc.jsonc` as plain JSON, so comments in that file are not kept. Its section is written to the repository top-level config.
-- A pull request receipt (`requirePr`) is kept only while `check` sees the PR open at HEAD; any other answer, including a failed `gh`, clears it. `timeoutSec` is limited to 2147483 seconds (the largest timer delay). A receipt also records the sha256 of the command's `run`, so changing `run` makes its receipt stale.
-- `omc finalize run --ci-evidence signed.json --ci-bundle bundle.json --ci-public-key pub.pem` verifies the record for HEAD. It needs `OMC_CI_EVIDENCE=1` (default off), and the flags exit 1 without it. The public key is the one the caller names: the check shows that the bundle was signed by that key, not who holds it, so name a key you control; OMC does not pin it. A finalize command whose name is a job of that CI run gets its receipt from the run and is not run again. The other commands run as usual.
 
 ### `omc ci-evidence`
 

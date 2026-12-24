@@ -26,7 +26,6 @@ Unlike skills that users invoke directly, tools are used internally by agents du
 - [Research Ledger](#research-ledger) — Claim and evidence ledger for research runs (opt-in with `OMC_ENABLE_TOOLS=research`)
 - [SSH](#ssh) — Runs commands and works on files on hosts from the ssh host registry (opt-in with `OMC_ENABLE_TOOLS=ssh` or `ssh-files`)
 - [Research Notebook](#research-notebook) — Research runs with a notebook and Python execution (opt-in with `OMC_ENABLE_TOOLS=research`)
-- [Semantic Index](#semantic-index) — Find code by meaning from a local or remote embedding model (opt-in with `OMC_SEMANTIC_INDEX=1`)
 - [Wish List](#wish-list) — Notes for a person, recorded with `OMC_WISHLIST=1`
 - [Skills](#skills) — Internal skill management tools
 - [Deepinit Manifest](#deepinit-manifest) — Incremental AGENTS.md regeneration manifest
@@ -47,19 +46,11 @@ Unlike skills that users invoke directly, tools are used internally by agents du
 - [Secrets](#secrets-opt-in-group-secrets) — Stored secrets kept out of the conversation (opt-in with `OMC_ENABLE_TOOLS=secrets`)
 - [Test Report](#test-report) — Vitest JSON report snapshots and bounded queries (opt-in with `OMC_ENABLE_TOOLS=testreport`)
 - [Web Search](#web-search) — Web search through a configured provider (opt-in with `OMC_ENABLE_TOOLS=web`)
-- [Secrets](#secrets-opt-in-group-secrets) — Stored secrets kept out of the conversation (opt-in with `OMC_ENABLE_TOOLS=secrets`)
 - [Disabling Tool Groups](#disabling-tool-groups) — Hide tool groups with `OMC_DISABLE_TOOLS`
 - [X](#x) — Reads an X page through the hosted x_search tool of xAI (opt-in with `OMC_ENABLE_TOOLS=x`)
 - [GitLab](#gitlab) — Reads and changes GitLab through the `glab` CLI (opt-in with `OMC_ENABLE_TOOLS=gitlab`)
 - [Code Index](#code-index) — Search and structure of the project code, with prompt pointers (opt-in with `OMC_ENABLE_TOOLS=code`)
 - [Media Frames](#media-frames) — `media_frame` tool, with media understanding before a turn (`OMC_MEDIA_UNDERSTANDING=1`)
-- [Document](#document) — Reads the text of docx, xlsx and pptx files (opt-in with `OMC_ENABLE_TOOLS=document`)
-- [Info](#info) — Harness state report `omc_info` (opt-in with `OMC_ENABLE_TOOLS=info`)
-- [Custom Tools](#custom-tools) — Tools from user files in the custom tool directories (opt-in with `OMC_ENABLE_TOOLS=custom`, standalone server only)
-- [Image](#image) — Generates and edits images with a provider (opt-in with `OMC_ENABLE_TOOLS=image`)
-- [Remote Tasks](#remote-tasks) — Runs a task on another OMC host through ssh (opt-in with `OMC_ENABLE_TOOLS=remote`)
-- [Secrets](#secrets-opt-in-group-secrets) — Stored secrets kept out of the conversation (opt-in with `OMC_ENABLE_TOOLS=secrets`)
-- [Disabling Tool Groups](#disabling-tool-groups) — Hide tool groups with `OMC_DISABLE_TOOLS`
 
 ---
 
@@ -1898,42 +1889,6 @@ With `OMC_CODE_POINTERS_AGENTS=1`, the `PreToolUse` hook (`pre-tool-enforcer.mjs
 
 ---
 
-## Image
-
-Image generation through an image provider. It is registered only when the `image` group is named in `OMC_ENABLE_TOOLS` (see [Enabling Tool Groups](#enabling-tool-groups)). It needs `OMC_IMAGE_PROVIDER` and `OMC_IMAGE_MODEL`: without them, each call returns an error that names the variable. Calls are refused when `disableExternalLLM` is set in the security configuration.
-
-### Environment Variables
-
-| Variable | Default | Description |
-|----------|---------|-------------|
-| `OMC_IMAGE_PROVIDER` | none (required) | Provider name: `openai`, `gemini`, `openrouter` or `alibaba`. |
-| `OMC_IMAGE_MODEL` | none (required) | Model id of the provider. For `openai` use `gpt-image-2.6-sunburst` or `gpt-image-2.6-flare`. An id without a slash is a Google model on `openrouter`. |
-| `OMC_IMAGE_API_KEY` | none | Key for the provider. When it is not set, the provider's own variable is used: `OPENAI_API_KEY`, `GEMINI_API_KEY`, `OPENROUTER_API_KEY` or `DASHSCOPE_API_KEY` (`alibaba`). Masked in error text. |
-| `OMC_IMAGE_BASE_URL` | the provider's API root | Base URL of the API. `https://` for any host; `http://` only for `localhost`, `127.0.0.1` or `::1`. |
-
-### Tools
-
-#### `generate_image`
-
-Generates an image from a prompt (subject, scene, style and the other fields of the schema). With `input_images` it edits: each source is a file inside the project (a relative path is taken from the project root) or an `https://` URL, up to 35 MiB each, and 64 MiB together: a call whose sources pass 64 MiB is refused, and the source that passes it is not sent. A file outside the project and an `http://` URL are refused. The image is saved under `.omc/artifacts/images/` with mode `0600`, named by its content hash, and the path is returned. The image itself does not go into the model context. Each call has a 3 minute limit; a provider reply over 64 MB is refused. Provider text in errors is redacted, and the key is masked. The prose a provider writes with its images is returned inside an untrusted frame, cut to 4096 characters.
-
-The options `output_format`, `quality`, `background`, `complexity`, `count`, `output_compression`, `frame_count` and `frame_duration_ms` are only for the `openai` provider: another provider refuses a call that sets one of them. `input_images` takes at most 16 images per call. The `openai` provider uses the Images API only.
-
-Each provider takes only some of the size options, and a call that sets one it does not take is refused before any request: `aspect_ratio` is refused by `alibaba`, and `image_size` by `gemini` and `openrouter`. `image_size` is `1024x1024`, `1536x1024` or `1024x1536` for `openai`; `alibaba` takes `1024x1024` only, because its 2K size class does not keep the orientation of the other two. `openrouter` sends `aspect_ratio` as `image_config.aspect_ratio`, and asks for image output with `modalities: ["image", "text"]`, so the model must return images together with text: Gemini image models do. An image-only model is not supported by this provider.
-
-The default base URL of `alibaba` is the DashScope international host, `https://dashscope-intl.aliyuncs.com`, which takes a pay-as-you-go key. Pair it with `DASHSCOPE_API_KEY` and leave `OMC_IMAGE_BASE_URL` unset. A Token Plan key is not interchangeable with a pay-as-you-go key: keep it in `DASHSCOPE_API_KEY` (or `OMC_IMAGE_API_KEY`) and set `OMC_IMAGE_BASE_URL` to the API host of that Token Plan.
-
-With `gif` (`frame_count` 2 to 16, default 9; `frame_duration_ms` 20 to 655350, default 200; `{}` takes both defaults) the provider draws the frames as one PNG sprite sheet of equal cells in a regular grid, and one animated GIF is saved in place of the images. `gif` needs `output_format` unset and `count` 1 or unset, and the provider must return a PNG sheet, which is cut into the grid of the frame count (9 frames: 3 by 3). `gif` also refuses `background transparent`, because the GIF is flattened over white, and refuses a sheet size whose cells would be over 1024 pixels on a side before any request is sent. A sheet that is not a PNG, or that cannot be cut into the GIF, is saved under `.omc/artifacts/images/` and its path is named in the error.
-
-#### `make_gif`
-
-Writes an animated GIF from PNG frames or from one PNG spritesheet. `frames` lists 2 to 16 PNG files inside the project, all of one size, each at most 1024 pixels on a side. `spritesheet` is one PNG of equal cells in a regular grid: `cols` by `rows` cells (both default to 1), read left to right and then top to bottom; the cells are 2 to 16 and each is at most 1024 pixels on a side. Give exactly one of the two. `frame_duration_ms` is the delay of every frame (20 to 655350 ms, default 200), rounded to hundredths of a second. `loop` is the loop count, 0 to repeat forever (default), up to 65535. The GIF goes to `out`, a path inside the project; an existing file there is replaced. The result gives the frame count and the size. Only PNG input is read (8-bit, not interlaced).
-
-#### `gif_frames`
-
-Splits a GIF inside the project into PNG frames, `frame-1.png`, `frame-2.png` and so on, and one `sheet.png` of all the frames. The files go to `out_dir`, a folder inside the project that is created when it is missing; existing files with these names are replaced. The sheet has one cell per frame in a regular grid, as the grid that `generate_image` with `gif` asks for. A GIF must have 2 to 16 frames, each at most 1024 pixels on a side. Each frame is the whole screen, drawn over the frame before it: disposal method 2 clears the area of the frame, 3 restores the canvas from before the frame, and 0 and 1 keep the canvas.
-
----
 ## TTS
 
 Speech audio for a text, written to a file in the project. It is registered only when the `tts` group is named in `OMC_ENABLE_TOOLS` (see [Enabling Tool Groups](#enabling-tool-groups)). The providers are tried in the order of `OMC_TTS_CHAIN`. Calls are refused for the cloud providers when `disableExternalLLM` is set in the security configuration.
@@ -2287,7 +2242,6 @@ The standalone server sends one instructions line, `Opt-in tool groups on: sqlit
 | `media` | `video_generate`, `music_generate` (only with a configured provider) |
 | `review` | `report_findings` |
 | `secrets` | `secret_request`, `secret_list`, `secret_delete` |
-| `media` | `video_generate`, `music_generate` (only with a configured provider) |
 | `meetings` | `meetings` (also needs `OMC_MEETINGS=1`) |
 | `testreport` | `test_report_import`, `test_report_query` |
 | `web` | `web_search` |

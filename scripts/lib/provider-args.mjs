@@ -148,11 +148,6 @@ export function shouldPipePromptViaStdin(provider, prompt) {
 
   // grok and muse (prompt file), cursor-agent (interactive stdin), and any other
   // provider never pipe the prompt.
-  // copilot on Windows: the prompt goes on stdin, as the Copilot CLI documents (`echo "..." | copilot`). Through cmd.exe the prompt
-  // text would be split at spaces, and its & | < > " characters and newlines would be interpreted.
-  if (provider === 'copilot') {
-    return SHOULD_USE_WINDOWS_SHELL;
-  }
 
   return false;
 }

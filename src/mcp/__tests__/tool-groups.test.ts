@@ -74,8 +74,6 @@ describe('group names', () => {
     expect(OPT_IN_GROUPS).toContain('testreport');
     expect(OPT_IN_GROUPS).toContain('web');
     expect(OPT_IN_GROUPS).toContain('jq');
-    expect(OPT_IN_GROUPS).toContain('info');
-    expect(OPT_IN_GROUPS).toContain('jq');
     expect(OPT_IN_GROUPS).toContain('acp');
     expect(OPT_IN_GROUPS).toContain('binary');
     expect(OPT_IN_GROUPS).toContain('edit');

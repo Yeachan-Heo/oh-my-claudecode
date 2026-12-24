@@ -50,7 +50,6 @@ import { researchCompleteTool, researchExecTool, researchStartTool } from './res
 import { imageTools } from './image/tool.js';
 import { ttsTools } from './tts/tool.js';
 import { omcInfoTool } from './info-tools.js';
-import { ttsTools } from './tts/tool.js';
 import { mediaToolsFor } from './media/tool.js';
 import { meetingsTools } from './meetings-tool.js';
 
