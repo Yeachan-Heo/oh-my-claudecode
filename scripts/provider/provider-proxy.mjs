@@ -813,9 +813,12 @@ function wireRoute(models, method, pathOnly, body, ids) {
   if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
   const wireApi = wire.wireApiFor(models, parsed.model);
   if (wireApi === 'anthropic') return null;
-  const prepared = wire.prepareRequest(wireApi, parsed, ids);
+  const toolShim = wire.toolShimFor(models, parsed.model);
+  const prepared = wire.prepareRequest(wireApi, parsed, ids, { toolShim });
   return {
     wireApi, path: prepared.path, body: Buffer.from(JSON.stringify(prepared.body)), model: parsed.model, stream: prepared.body.stream === true, ids,
+    // The answer is read for calls only when the request offers tools (tool_choice none offers none).
+    toolShim: toolShim && wire.offersCalls(parsed),
   };
 }
 
@@ -978,7 +981,7 @@ async function answerTranslated(res, upstreamRes, route, opts, secrets) {
       return;
     }
     const redact = (text) => redactText(text, secrets);
-    await streamTranslated(res, upstreamRes, wire.createStreamTranslator(route.wireApi, { model: route.model, ids: route.ids, redact }), opts.responseHeaderTimeoutMs);
+    await streamTranslated(res, upstreamRes, wire.createStreamTranslator(route.wireApi, { model: route.model, ids: route.ids, redact, toolShim: route.toolShim }), opts.responseHeaderTimeoutMs);
     return;
   }
   const buffer = await collectBody(upstreamRes, opts.maxBufferedBodyBytes, opts.responseHeaderTimeoutMs);
@@ -986,7 +989,7 @@ async function answerTranslated(res, upstreamRes, route, opts, secrets) {
     if (buffer === null) throw new wire.WireError('upstream answer is too large or broke off', 502);
     const text = decodeBody(buffer, upstreamRes.headers['content-encoding']);
     if (text === null) throw new wire.WireError('upstream answer could not be decoded', 502);
-    sendJson(res, 200, wire.toAnthropicResponse(route.wireApi, JSON.parse(text), route.model, route.ids, (value) => redactText(value, secrets)));
+    sendJson(res, 200, wire.toAnthropicResponse(route.wireApi, JSON.parse(text), route.model, route.ids, { redact: (value) => redactText(value, secrets), toolShim: route.toolShim }));
   } catch (error) {
     const status = error instanceof wire.WireError ? error.status : 502;
     const message = error instanceof wire.WireError ? error.message : 'upstream answer could not be translated';
@@ -2403,12 +2406,16 @@ const normalizeTarget = (text) => String(text ?? '').trim().replace(/\/+$/, '');
 // Concurrency limit of the server: per account with the pool, otherwise the global limit.
 const limitOf = (opts) => (opts.pool ? opts.profile.accountPool.maxConcurrencyPerAccount : opts.maxConcurrency);
 
-// What the server serves: the model id and wireApi of each tier of the profile and of the fallback profile, the router settings, and a
+// What the server serves: the model id, wireApi and tool shim switch of each tier of the profile and of the fallback profile, the router settings, and a
 // digest of the extra values of each of the two profiles (see valuesDigestOf). A running server keeps what it started with; `start`
-// compares it (see alreadyRunning) and replaces it for another target, another wire API, another model id of a translated tier or
-// other extra values. The health document carries it as `settings`.
+// compares it (see alreadyRunning) and replaces it for another target, another wire API, another tool shim switch, another model id of a
+// translated tier or other extra values. The health document carries it as `settings`.
 const TIER_ORDER = ['opus', 'sonnet', 'haiku'];
-const tiersOf = (models) => TIER_ORDER.map((tier) => [models?.[tier]?.id ?? null, models?.[tier]?.wireApi ?? 'anthropic']);
+// A tier with the tool shim on adds a field, so switching the shim on or off changes the value and `start` replaces the server.
+const tiersOf = (models) => TIER_ORDER.map((tier) => {
+  const entry = [models?.[tier]?.id ?? null, models?.[tier]?.wireApi ?? 'anthropic'];
+  return models?.[tier]?.toolShim === true ? [...entry, 'toolShim'] : entry;
+});
 // A digest of the values the server applies to each request of a profile: the extra headers and body, the affinity header and the keyless
 // mode. Empty without a profile and while the profile keeps their defaults. Only the digest reaches the health document.
 const valuesDigestOf = (profile) => {
@@ -2454,6 +2461,10 @@ const valuesDiffer = (running, wanted) => running.values !== wanted.values
 const translatedIdsOf = (tiers) => JSON.stringify(tiers?.filter((tier) => tier[1] !== 'anthropic').map((tier) => tier[0]) ?? null);
 const translatedIdsDiffer = (running, wanted) => translatedIdsOf(running.models) !== translatedIdsOf(wanted.models)
   || Boolean(running.fallback && wanted.fallback && translatedIdsOf(running.fallback) !== translatedIdsOf(wanted.fallback));
+// The tool shim switch of each tier of a settings part: a tier with the shim on carries the 'toolShim' field (see tiersOf).
+const toolShimsOf = (tiers) => JSON.stringify(tiers?.map((tier) => tier[2] === 'toolShim') ?? null);
+const toolShimsDiffer = (running, wanted) => toolShimsOf(running.models) !== toolShimsOf(wanted.models)
+  || Boolean(running.fallback && wanted.fallback && toolShimsOf(running.fallback) !== toolShimsOf(wanted.fallback));
 // True when the profile or the fallback profile translates a tier.
 const translatesOf = (opts) => wire.usesTranslation(opts.profile?.models) || wire.usesTranslation(opts.fallbackProfile?.models);
 
@@ -2482,8 +2493,8 @@ export async function commandStart(opts, env) {
   mkdirSync(dir, { recursive: true, mode: 0o700 });
 
   // Returns the exit code when start is finished (a live server is reused, or it could not be stopped), null to start.
-  // A running server on another target, with other wire APIs, with other ids of a translated tier or with other extra values (extra
-  // headers and body, affinity header, keyless mode) is replaced. The wire APIs, translated ids and extra values of the fallback profile
+  // A running server on another target, with other wire APIs, another tool shim switch, other ids of a translated tier or other extra values (extra
+  // headers and body, affinity header, keyless mode) is replaced. The wire APIs, tool shim switches, translated ids and extra values of the fallback profile
   // count only when the running server and this start both have one. A server that reports no settings is replaced when this start
   // translates or sets extra values. Any other difference (router, ids of an anthropic tier, or a fallback profile that appears,
   // disappears or breaks) keeps the server with a warning: stopping it would cut the sessions that use it.
@@ -2498,7 +2509,9 @@ export async function commandStart(opts, env) {
     if (health && health.settings !== settingsOf(opts)) {
       const running = parsedSettingsOf(health);
       const wanted = settingsObjectOf(opts);
-      if (running && wireApisDiffer(running, wanted)) return replaceServer(state, 'other wire APIs');
+      if (running && (wireApisDiffer(running, wanted) || toolShimsDiffer(running, wanted))) {
+        return replaceServer(state, 'other wire APIs or another tool shim switch');
+      }
       if (running && valuesDiffer(running, wanted)) return replaceServer(state, 'other values');
       if (running ? translatedIdsDiffer(running, wanted) : translatesOf(opts) || wanted.values !== '' || wanted.fallbackValues !== '') {
         return replaceServer(state, running ? 'other model ids of a translated tier' : 'settings it does not report while the profile translates or sets extra values');
