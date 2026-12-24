@@ -15,21 +15,23 @@ const CLI_END_ESCAPED = '--- END UNTRUSTED CLI RESPONSE ~~~';
 const cutNote = (cut) => `\n[${cut} bytes cut]`;
 /**
  * Cut `text` to at most `maxBytes` UTF-8 bytes (the note included). A cut text ends with one line that says how many
- * bytes were cut. A cut never splits a UTF-8 sequence.
+ * bytes were cut. `dropped` counts the bytes a collector cut before `text` reached here: they count as cut too, so a text
+ * that fits is still noted when `dropped` is not 0. A cut never splits a UTF-8 sequence.
  */
-export function capToolText(text, maxBytes) {
+export function capToolText(text, maxBytes, dropped = 0) {
     if (!Number.isInteger(maxBytes) || maxBytes < 64) {
         throw new RangeError(`maxBytes must be an integer of at least 64, got ${maxBytes}`);
     }
     const bytes = Buffer.from(text, 'utf8');
-    if (bytes.length <= maxBytes)
+    if (dropped === 0 && bytes.length <= maxBytes)
         return text;
-    // The note is sized for the largest cut (the whole text), so the result never exceeds maxBytes.
-    let keep = maxBytes - Buffer.byteLength(cutNote(bytes.length));
+    const total = bytes.length + dropped;
+    // The note is sized for the largest cut (the whole output), so the result never exceeds maxBytes.
+    let keep = Math.min(bytes.length, maxBytes - Buffer.byteLength(cutNote(total)));
     // A continuation byte (10xxxxxx) at the cut means a sequence would be split: keep the sequence out.
     while (keep > 0 && (bytes[keep] & 0xc0) === 0x80)
         keep--;
-    return bytes.subarray(0, keep).toString('utf8') + cutNote(bytes.length - keep);
+    return bytes.subarray(0, keep).toString('utf8') + cutNote(total - keep);
 }
 /**
  * The real path of a file that a tool reads or writes. With `insideProject` the file must lie under the real path of

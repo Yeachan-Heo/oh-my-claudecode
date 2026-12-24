@@ -144,7 +144,8 @@ function parseConditionValue(rawValue, lines, currentIndex) {
                 items.push(pattern);
             consumed++;
         }
-        else if (lines[j].trim() === '') {
+        else if (lines[j].trim() === '' || lines[j].trim().startsWith('#')) {
+            // Skip empty and comment lines within the list
             consumed++;
         }
         else {
@@ -239,8 +240,8 @@ function parseArrayOrStringValue(rawValue, lines, currentIndex) {
                 }
                 consumed++;
             }
-            else if (nextLine.trim() === '') {
-                // Skip empty lines within array
+            else if (nextLine.trim() === '' || nextLine.trim().startsWith('#')) {
+                // Skip empty and comment lines within array
                 consumed++;
             }
             else {
@@ -252,7 +253,15 @@ function parseArrayOrStringValue(rawValue, lines, currentIndex) {
             return { value: arrayItems, consumed };
         }
     }
-    // Case 3: Comma-separated patterns in single string
+    // Case 3: Comma-separated patterns in single string. A quote closed and followed by a comma starts a list of quoted
+    // items ("a", "b" or "a", b): it is split first, so the outer quotes are not stripped from the whole value. A single
+    // quoted string such as 'docs/what's-new.md, src/*.ts' has no quote followed by a comma and keeps the old handling.
+    if (/^(["'])[\s\S]*?\1\s*,/.test(rawValue)) {
+        const items = splitOutsideBraces(rawValue, true)
+            .map((s) => parseStringValue(s.trim()))
+            .filter((s) => s.length > 0);
+        return { value: items, consumed: 1 };
+    }
     const stringValue = parseStringValue(rawValue);
     if (stringValue.includes(',')) {
         const items = splitOutsideBraces(stringValue)

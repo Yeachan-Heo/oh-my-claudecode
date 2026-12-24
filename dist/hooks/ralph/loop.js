@@ -81,14 +81,14 @@ export function incrementRalphIteration(directory, sessionId) {
  * Detect if prompt contains --no-prd flag (case-insensitive)
  */
 export function detectNoPrdFlag(prompt) {
-    return /--no-prd/i.test(prompt);
+    return /(^|\s)--no-prd(?=\s|$)/i.test(prompt);
 }
 /**
  * Strip --no-prd flag from prompt text and trim whitespace
  */
 export function stripNoPrdFlag(prompt) {
     return prompt
-        .replace(/--no-prd/gi, "")
+        .replace(/(^|\s)--no-prd(?=\s|$)/gi, " ")
         .replace(/\s+/g, " ")
         .trim();
 }
@@ -104,19 +104,30 @@ export function normalizeRalphCriticMode(value) {
         ? normalized
         : null;
 }
+// Group 1: value of the --critic=<value> form (any value, validated by the caller).
+// Group 2: mode of the space form, accepted only when it is a known critic mode.
+const CRITIC_MODE_FLAG_PATTERN = /(?:^|\s)--critic(?:=(\S+)|\s+(architect|critic|codex)(?=\s|$))/gi;
+// Strip removes the flag word and, when present, its value. A space-form word that is
+// not a mode stays in the task text ("--critic fix login bug" -> "fix login bug").
+const CRITIC_FLAG_STRIP_PATTERN = /(?:^|\s)--critic(?:=\S+|\s+(?:architect|critic|codex))?(?=\s|$)/gi;
 /**
  * Detect --critic=<mode> flag (case-insensitive).
  */
 export function detectCriticModeFlag(prompt) {
-    const match = prompt.match(/--critic(?:=|\s+)([^\s]+)/i);
-    return normalizeRalphCriticMode(match?.[1]);
+    for (const match of prompt.matchAll(CRITIC_MODE_FLAG_PATTERN)) {
+        const mode = normalizeRalphCriticMode(match[1] ?? match[2]);
+        if (mode) {
+            return mode;
+        }
+    }
+    return null;
 }
 /**
  * Strip --critic=<mode> flag from prompt text and trim whitespace.
  */
 export function stripCriticModeFlag(prompt) {
     return prompt
-        .replace(/--critic(?:=|\s+)([^\s]+)/gi, "")
+        .replace(CRITIC_FLAG_STRIP_PATTERN, " ")
         .replace(/\s+/g, " ")
         .trim();
 }

@@ -9,8 +9,10 @@ import { isValidTeamInstanceId } from './types.js';
 import { absPath, TeamPaths } from './state-paths.js';
 import { atomicWriteJson } from '../lib/atomic-write.js';
 import { lockPathFor, withFileLock } from '../lib/file-lock.js';
+import { parseWorkerLaunchBinaryAttestationFailure } from './runtime-record-schemas.generated.js';
 import { checkHostLoadGate } from '../lib/host-load-gate.js';
 import { isHerdrPaneId } from './pane-id.js';
+import { assertWorkerBinaryAttested, isWorkerBinaryAttestation, isWorkerBinaryAttestEnabled } from './binary-attestation.js';
 import { gzipSync } from 'node:zlib';
 const WORKER_LAUNCH_SCHEMA_VERSION = 1;
 const DEFAULT_ACK_TIMEOUT_MS = 8_000;
@@ -169,10 +171,14 @@ function encodePowerShell(source) {
 }
 const WINDOWS_RESERVED_ENV_KEYS = new Set([...WORKER_LAUNCH_INTERNAL_ENV_KEYS, 'SystemRoot'].map(key => key.toUpperCase()));
 const SAFE_BASELINE_ENV_KEYS = ['PATH', 'TEMP', 'TMP', 'TERM', 'COLORTERM'];
-function canonicalAuthorityDigest(input) {
+// The single source of the authority preimage: the digest and the Windows supervisor's
+// canonical_json are both built here, so the two cannot disagree on any field.
+function canonicalAuthorityJson(input) {
     const env = Object.fromEntries(Object.entries(input.providerEnv).sort(([a], [b]) => a.localeCompare(b)));
-    const payload = JSON.stringify({ protocol: WORKER_LAUNCH_AUTHORITY_PROTOCOL, nonce: input.containmentNonce ?? '', supervisor_source_sha256: input.supervisorSourceSha256 ?? '', identity: identityOf(input.identity), provider_argv: [...input.providerArgv], provider_env: env, cwd: resolve(input.cwd) });
-    return createHash('sha256').update(payload, 'utf8').digest('hex');
+    return JSON.stringify({ protocol: WORKER_LAUNCH_AUTHORITY_PROTOCOL, nonce: input.containmentNonce ?? '', supervisor_source_sha256: input.supervisorSourceSha256 ?? '', identity: identityOf(input.identity), provider_argv: [...input.providerArgv], provider_env: env, cwd: resolve(input.cwd), ...(input.binaryAttestation ? { binary_attestation: input.binaryAttestation } : {}), ...(input.attestationRequired ? { attestation_required: true } : {}) });
+}
+function canonicalAuthorityDigest(input) {
+    return createHash('sha256').update(canonicalAuthorityJson(input), 'utf8').digest('hex');
 }
 function sleep(ms) {
     return new Promise(resolve => setTimeout(resolve, ms));
@@ -182,6 +188,12 @@ function isExactText(value) {
 }
 function isValidEnvironmentKey(key) {
     return /^[A-Za-z_][A-Za-z0-9_]*$/.test(key);
+}
+function deleteCaseInsensitiveKeys(target, key) {
+    for (const candidate of Object.keys(target)) {
+        if (candidate.toUpperCase() === key.toUpperCase())
+            delete target[candidate];
+    }
 }
 function normalizeProviderEnvironment(value, platform = process.platform) {
     const normalized = {};
@@ -198,7 +210,7 @@ function normalizeProviderEnvironment(value, platform = process.platform) {
             continue;
         if (!isValidEnvironmentKey(key))
             throw new Error('worker_launch_provider_env_key_invalid');
-        if (typeof entry !== 'string')
+        if (typeof entry !== 'string' || entry.includes('\0'))
             throw new Error('worker_launch_provider_env_value_invalid');
         normalized[key] = entry;
     }
@@ -247,15 +259,21 @@ export function buildProviderEnvironment(providerEnv, sourceEnv = process.env, p
         if (platform === 'win32' && WINDOWS_RESERVED_ENV_KEYS.has(key.toUpperCase()))
             throw new Error('worker_launch_env_passthrough_key_reserved');
         const value = sourceEnv[key];
-        if (typeof value === 'string')
-            baseline[key] = value;
+        if (typeof value !== 'string')
+            continue;
+        if (value.includes('\0'))
+            throw new Error('worker_launch_env_passthrough_value_invalid');
+        if (platform === 'win32')
+            deleteCaseInsensitiveKeys(baseline, key);
+        baseline[key] = value;
+    }
+    for (const value of Object.values(baseline)) {
+        if (value.includes('\0'))
+            throw new Error('worker_launch_env_baseline_value_invalid');
     }
     if (platform === 'win32') {
-        for (const key of Object.keys(normalized)) {
-            const baselineKey = Object.keys(baseline).find(candidate => candidate.toUpperCase() === key.toUpperCase());
-            if (baselineKey)
-                delete baseline[baselineKey];
-        }
+        for (const key of Object.keys(normalized))
+            deleteCaseInsensitiveKeys(baseline, key);
         // cmd.exe and a bare-name spawn search the cwd (the worktree) before
         // PATH unless this is set; no provider value may clear it.
         const env = { ...baseline, ...normalized };
@@ -659,6 +677,10 @@ export async function loadCurrentWorkerLaunchAttempt(input) {
 export function buildWorkerLaunchBootstrapSpec(attempt, providerArgv, cwd, options = {}) {
     if (!isValidIdentity(attempt))
         throw new Error('worker_launch_attempt_identity_invalid');
+    if (options.binaryAttestation !== undefined && !isWorkerBinaryAttestation(options.binaryAttestation)) {
+        throw new Error('worker_launch_binary_attestation_invalid');
+    }
+    const attestationRequired = isWorkerBinaryAttestEnabled();
     // The Windows supervisor runs a batch provider through cmd.exe; refuse an
     // argv that cmd could not carry intact before anything is launched.
     if ((options.platform ?? process.platform) === 'win32' && providerArgv[0] && isWindowsBatchProvider(providerArgv[0])) {
@@ -681,11 +703,13 @@ export function buildWorkerLaunchBootstrapSpec(attempt, providerArgv, cwd, optio
         transport_cleanup_complete_path: attempt.transportCleanupCompletePath,
         provider_argv: [...providerArgv],
         provider_env: providerEnv,
+        ...(options.binaryAttestation ? { binary_attestation: options.binaryAttestation } : {}),
+        ...(attestationRequired ? { binary_attestation_required: true } : {}),
         cwd: absoluteCwd,
         decision_timeout_ms: resolvePositiveInteger(process.env.OMC_TEAM_START_ACK_DECISION_TIMEOUT_MS, DEFAULT_DECISION_TIMEOUT_MS),
         release_after_spawn: options.releaseAfterSpawn === true,
         containment_nonce: containmentNonce,
-        authority_digest: canonicalAuthorityDigest({ identity: attempt, providerArgv, providerEnv, cwd: absoluteCwd, containmentNonce, supervisorSourceSha256 }),
+        authority_digest: canonicalAuthorityDigest({ identity: attempt, providerArgv, providerEnv, cwd: absoluteCwd, containmentNonce, supervisorSourceSha256, binaryAttestation: options.binaryAttestation, attestationRequired }),
         supervisor_source_sha256: supervisorSourceSha256,
     };
 }
@@ -762,6 +786,7 @@ export async function materializeWorkerLaunchTransport(input) {
         providerEnv: input.providerEnv,
         releaseAfterSpawn: input.releaseAfterSpawn,
         platform: input.platform,
+        binaryAttestation: input.binaryAttestation,
     });
     const windowsDelivery = input.windowsDelivery !== false;
     const owner = {
@@ -1153,6 +1178,17 @@ export async function retireAndCleanupCurrentWorkerLaunchAttempt(attempt, reason
         return false;
     }
 }
+export async function isWorkerLaunchRetirementPending(attempt) {
+    if (!isValidIdentity(attempt))
+        return false;
+    try {
+        return await readWorkerLaunchRetirementState(attempt) === 'valid'
+            && await readWorkerLaunchRetirementCleanupState(attempt) !== 'invalid';
+    }
+    catch {
+        return false;
+    }
+}
 async function readWorkerLaunchRetirementState(attempt) {
     const retired = await readJson(`${attempt.decisionPath}.retired`);
     if (retired.kind === 'absent')
@@ -1464,6 +1500,13 @@ deadlineAt) {
                 return 'unknown';
             return 'dead';
         }
+        const failure = await readWorkerLaunchBinaryAttestationFailureRecord(attempt);
+        if (failure && binaryAttestationFailureProvesCleanup(failure)) {
+            if (decision.kind !== 'value'
+                || decision.value.decision !== 'accepted')
+                return 'unknown';
+            return (await readJson(attempt.startedPath)).kind === 'absent' ? 'dead' : 'unknown';
+        }
         if (retirement === 'valid')
             return 'unknown';
         if (current.kind !== 'value' || decision.kind !== 'value'
@@ -1565,8 +1608,12 @@ deadlineAt) {
 export async function terminateWorkerLaunchProvider(attempt, timeoutMs = 2_000) {
     const started = await readJson(attempt.startedPath);
     const terminalCleanupVerified = await readWorkerLaunchCleanupProof(attempt, started.kind === 'value' ? started.value : undefined);
-    if (started.kind === 'absent')
-        return terminalCleanupVerified;
+    if (started.kind === 'absent') {
+        if (terminalCleanupVerified)
+            return true;
+        const failure = await readWorkerLaunchBinaryAttestationFailureRecord(attempt);
+        return failure !== null && binaryAttestationFailureProvesCleanup(failure);
+    }
     if (started.kind !== 'value')
         return false;
     const record = started.value;
@@ -1761,6 +1808,8 @@ export async function awaitWorkerLaunchProviderStarted(attempt, options = {}) {
     const pollIntervalMs = options.pollIntervalMs ?? DEFAULT_POLL_INTERVAL_MS;
     const deadline = Date.now() + timeoutMs;
     while (Date.now() < deadline) {
+        if (await readWorkerLaunchBinaryAttestationFailure(attempt))
+            return false;
         const published = await readValidProviderStarted(attempt);
         if (published)
             try {
@@ -1788,6 +1837,19 @@ export async function awaitWorkerLaunchProviderStarted(attempt, options = {}) {
 export async function isWorkerLaunchProviderStarted(attempt) {
     return (await readValidProviderStarted(attempt)) !== null;
 }
+async function readWorkerLaunchBinaryAttestationFailureRecord(attempt) {
+    const failure = await readJson(`${attempt.startedPath}.binary-attestation-failed`);
+    if (failure.kind !== 'value')
+        return null;
+    const parsed = parseWorkerLaunchBinaryAttestationFailure(failure.value);
+    return parsed && identityMatches(parsed, attempt) ? parsed : null;
+}
+function binaryAttestationFailureProvesCleanup(record) {
+    return record.provider_spawned !== true || record.cleanup_verified === true;
+}
+export async function readWorkerLaunchBinaryAttestationFailure(attempt) {
+    return (await readWorkerLaunchBinaryAttestationFailureRecord(attempt))?.error ?? null;
+}
 function isDeterministicTransportPath(expectedPath, candidate, fileName) {
     return isExactText(candidate)
         && resolve(candidate) === resolve(join(dirname(expectedPath), fileName));
@@ -1810,6 +1872,8 @@ function isValidBootstrapSpec(value, platform = process.platform) {
         && isExactText(spec.provider_argv[0])
         && spec.provider_argv.slice(1).every(argument => typeof argument === 'string')
         && isValidProviderEnvironment(spec.provider_env, platform)
+        && (spec.binary_attestation === undefined || isWorkerBinaryAttestation(spec.binary_attestation))
+        && (spec.binary_attestation_required === undefined || spec.binary_attestation_required === true)
         && typeof spec.cwd === 'string'
         && spec.cwd.length > 0
         && Number.isSafeInteger(spec.decision_timeout_ms)
@@ -1822,7 +1886,7 @@ function isValidBootstrapSpec(value, platform = process.platform) {
         && spec.supervisor_source_sha256 === createHash('sha256').update(buildWindowsSupervisorSource(), 'utf8').digest('hex')
         && typeof spec.authority_digest === 'string'
         && /^[0-9a-f]{64}$/.test(spec.authority_digest)
-        && spec.authority_digest === canonicalAuthorityDigest({ identity: spec, providerArgv: spec.provider_argv, providerEnv: spec.provider_env, cwd: spec.cwd, containmentNonce: spec.containment_nonce, supervisorSourceSha256: spec.supervisor_source_sha256 });
+        && spec.authority_digest === canonicalAuthorityDigest({ identity: spec, providerArgv: spec.provider_argv, providerEnv: spec.provider_env, cwd: spec.cwd, containmentNonce: spec.containment_nonce, supervisorSourceSha256: spec.supervisor_source_sha256, binaryAttestation: spec.binary_attestation, attestationRequired: spec.binary_attestation_required === true });
 }
 async function publishAcknowledgement(spec) {
     const acknowledgement = {
@@ -1870,16 +1934,16 @@ function buildBootstrapProviderEnvironment(spec, sourceEnv, platform) {
     };
 }
 export function buildWindowsSupervisorInvocation(spec, sourceEnv = process.env) {
-    const authorityEnv = Object.fromEntries(Object.entries(spec.provider_env).sort(([a], [b]) => a.localeCompare(b)));
     const env = Object.fromEntries(Object.entries(buildBootstrapProviderEnvironment(spec, sourceEnv, 'win32')).sort(([a], [b]) => a.localeCompare(b)));
-    const canonical_json = JSON.stringify({
-        protocol: WORKER_LAUNCH_AUTHORITY_PROTOCOL,
-        nonce: spec.containment_nonce,
-        supervisor_source_sha256: spec.supervisor_source_sha256,
-        identity: identityOf(spec),
-        provider_argv: [...spec.provider_argv],
-        provider_env: authorityEnv,
-        cwd: resolve(spec.cwd),
+    const canonical_json = canonicalAuthorityJson({
+        identity: spec,
+        providerArgv: spec.provider_argv,
+        providerEnv: spec.provider_env,
+        cwd: spec.cwd,
+        containmentNonce: spec.containment_nonce,
+        supervisorSourceSha256: spec.supervisor_source_sha256,
+        binaryAttestation: spec.binary_attestation,
+        attestationRequired: spec.binary_attestation_required === true,
     });
     const payload = Buffer.from(JSON.stringify({
         canonical_json,
@@ -2158,6 +2222,28 @@ export async function runWorkerLaunchBootstrap(value) {
     // is injected after authority validation and is stripped by the gate before
     // the actual provider receives its environment.
     const providerEnv = buildBootstrapProviderEnvironment(spec, process.env, process.platform);
+    const publishBinaryAttestationFailure = async (message, options = {}) => {
+        const record = {
+            ...identityOf(spec),
+            kind: 'worker_launch_binary_attestation_failed',
+            error: message,
+            authority_digest: spec.authority_digest,
+            ...(options.providerSpawned ? { provider_spawned: true } : {}),
+            ...(options.cleanupVerified ? { cleanup_verified: true } : {}),
+            written_at: new Date().toISOString(),
+        };
+        // The bootstrap must not exit without proof that no provider was created;
+        // a transient write failure here would otherwise wedge launch retirement.
+        for (;;) {
+            try {
+                await atomicWriteJson(`${spec.started_path}.binary-attestation-failed`, record);
+                return;
+            }
+            catch {
+                await sleep(25);
+            }
+        }
+    };
     try {
         const launched = await withFileLock(lockPathFor(spec.current_path), async () => {
             if (!await isCurrentLaunchIdentity(spec.current_path, spec)
@@ -2173,6 +2259,18 @@ export async function runWorkerLaunchBootstrap(value) {
                     // this bootstrap has captured and revalidated its native ownership.
                     gateProviderExecution: true,
                 });
+            // Revalidate before spawning the supervisor; the owner's check ran before the asynchronous acknowledgement handshake.
+            if (spec.binary_attestation || spec.binary_attestation_required === true) {
+                try {
+                    assertWorkerBinaryAttested(spec.provider, spec.binary_attestation, true);
+                }
+                catch (error) {
+                    const message = error instanceof Error ? error.message : String(error);
+                    await invocation.cleanup().catch(() => undefined);
+                    await publishBinaryAttestationFailure(message);
+                    return { outcome: 'binary_attestation_failed', error: message };
+                }
+            }
             if (process.platform !== 'win32') {
                 if (!invocation.completionPath || !invocation.completionBinding) {
                     await invocation.cleanup().catch(() => undefined);
@@ -2673,6 +2771,24 @@ export async function runWorkerLaunchBootstrap(value) {
                 }
                 if (!reboundIdentity || reboundIdentity !== providerStartIdentity || !isProcessAlive(child.pid)) {
                     return cleanupProvider('provider_spawn_failed');
+                }
+                // Revalidate again after ownership proof, immediately before the provider gate hands execution to the CLI.
+                if (spec.binary_attestation || spec.binary_attestation_required === true) {
+                    try {
+                        assertWorkerBinaryAttested(spec.provider, spec.binary_attestation, true);
+                    }
+                    catch (error) {
+                        const message = error instanceof Error ? error.message : String(error);
+                        await publishBinaryAttestationFailure(message, { providerSpawned: true });
+                        const cleaned = await cleanupProvider('provider_spawn_failed');
+                        if (cleaned.outcome !== 'provider_spawn_failed')
+                            return cleaned;
+                        await publishBinaryAttestationFailure(message, {
+                            providerSpawned: true,
+                            cleanupVerified: true,
+                        });
+                        return { outcome: 'binary_attestation_failed', error: message };
+                    }
                 }
                 if (!await releaseProviderGate() || providerGateError !== null) {
                     return cleanupProvider('provider_spawn_failed');

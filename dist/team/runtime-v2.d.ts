@@ -15,16 +15,24 @@
  * Architecture mirrors runtime.ts: startTeam, monitorTeam, shutdownTeam,
  * assignTask, resumeTeam as discrete operations driven by the caller.
  */
-import type { TeamConfig, TeamManifestV2, TeamInstanceId, TeamTask, TeamTaskDelegationPlan, WorkerInfo, WorkerStatus, WorkerHeartbeat } from "./types.js";
+import { type TeamRoutingState } from "./routing-state.js";
+import { type TrustLevel } from "./track-record.js";
+import type { TeamConfig, TeamManifestV2, TeamInstanceBinding, TeamInstanceId, TeamTask, TeamTaskDelegationPlan, WorkerInfo, WorkerLaunchDescriptor, TaskRecoveryRequeueSidecar, WorkerStatus, WorkerHeartbeat } from "./types.js";
 import type { TeamPhase } from "./phase-controller.js";
 import type { CliAgentType } from "./model-contract.js";
-import { type StartupPaneActivity, type StartupInboxResubmitOutcome, type WorkerPaneLiveness } from "./tmux-session.js";
-import type { CanonicalTeamRole, PluginConfig, RoleAssignment, TeamRoleAssignmentSpec } from "../shared/types.js";
+import { resolveExternalModelsDefaults } from "./model-contract.js";
+import { type StartupPaneContext, type StartupPaneActivity, type StartupInboxResubmitOutcome, type WorkerPaneLiveness, type WorkerPaneOwnership } from "./tmux-session.js";
+import { type TeamWorktreeMode } from "./git-worktree.js";
+export { resolveLeaderBranch } from "./git-worktree.js";
+import type { CanonicalTeamRole, CliHome, PluginConfig, RoleAssignment, TeamRoleAssignmentSpec } from "../shared/types.js";
+import { buildResolvedRoutingSnapshot } from "./stage-router.js";
 import { type CliWorkerOutputPayload } from "./cli-worker-contract.js";
 import { type RecoveryDurableOutcome } from "./recovery-request-store.js";
 import { type RecoverDeadWorkerOwnerInput } from "./runtime-owner-client.js";
+import { type RecoverySagaInput } from "./recovery-saga.js";
 export declare function buildStartupInboxTrigger(cwd: string, teamName: string, workerName: string, attemptId: string, platform?: NodeJS.Platform): string;
 import type { RecoverDeadWorkerV2Result } from "./types.js";
+import { type RecoveryActivationGate } from "./worker-activation-gate.js";
 export interface RecoverDeadWorkerV2Options {
     workerName: string;
     requestId?: string;
@@ -156,6 +164,7 @@ export declare function resolveTaskAssignment(task: {
     model: string;
     reasoningEffort?: string;
     role: CanonicalTeamRole | null;
+    cliHome?: CliHome;
 };
 export interface StartTeamV2Config {
     teamName: string;
@@ -171,6 +180,8 @@ export interface StartTeamV2Config {
         depends_on?: string[];
         role?: string;
         delegation?: TeamTaskDelegationPlan;
+        /** Startup routing reads `metadata.risk`; other keys are not persisted. */
+        metadata?: Record<string, unknown>;
     }>;
     cwd: string;
     newWindow?: boolean;
@@ -195,6 +206,19 @@ export interface StartTeamV2Config {
      */
     autoMerge?: boolean;
 }
+/**
+ * Build the initial task instruction for v2 workers.
+ * Workers use `omc team api` CLI commands for all lifecycle transitions.
+ */
+export declare function buildV2TaskInstruction(teamName: string, workerName: string, task: {
+    subject: string;
+    description: string;
+}, taskId: string, agentType: CliAgentType, cliOutputContract?: string, prFlowBaseBranch?: string): string;
+interface WorkerStartupBaseline {
+    taskFingerprint: string | null;
+    statusFingerprint: string;
+}
+export declare function hasCurrentWorkerStartupEvidence(teamName: string, workerName: string, taskId: string, cwd: string, baseline: WorkerStartupBaseline, launchAttemptId: string): Promise<boolean>;
 export interface WorkerStartupEvidencePolicy {
     initialBudgetMs: number;
     finalRecheckBudgetMs: number;
@@ -225,13 +249,24 @@ export declare function settleStartupEvidence(policy: WorkerStartupEvidencePolic
 /** Last owned-pane line that reports a claim-task failure. Pane text is not startup evidence. */
 export declare function claimErrorLineFromPane(captured: string): string | undefined;
 export declare function promptModeRecoveryRequiresProgressEvidence(promptMode: boolean, continuationCount: number): boolean;
+interface PendingRecoveryPane {
+    ownership: WorkerPaneOwnership;
+    paneAttemptId: string;
+    instanceId: TeamInstanceId;
+    worker: WorkerInfo;
+    agentType: CliAgentType;
+    gate: RecoveryActivationGate;
+    promptMode: boolean;
+    startupContext?: StartupPaneContext;
+}
 /**
- * Written before a recovery splits a pane, removed once that pane is dead or
- * carried by the worker row. Until then the pane may be alive and tracked
- * nowhere else, so the owner deadline keeps the recovery active.
+ * Written before a recovery splits a pane, and again with the pane id once the split proved it. Removed once that pane is
+ * dead or carried by the worker row. Until then the pane may be alive and tracked nowhere else, so the owner deadline
+ * keeps the recovery active.
  */
-export declare function recordRecoveryPaneSplit(input: RecoverDeadWorkerOwnerInput, recoveryId: string, paneAttemptId: string): Promise<void>;
-export declare function clearRecoveryPaneSplit(input: RecoverDeadWorkerOwnerInput, recoveryId: string, paneAttemptId: string): Promise<void>;
+export declare function recordRecoveryPaneSplit(input: RecoverDeadWorkerOwnerInput, recoveryId: string, paneAttemptId: string, paneId?: string): Promise<void>;
+export declare function clearRecoveryPaneSplit(input: RecoverDeadWorkerOwnerInput, recoveryId: string, paneAttemptId: string): Promise<boolean>;
+export declare function buildRecoveryPaneContext(input: RecoverDeadWorkerOwnerInput, sagaInput: RecoverySagaInput, worker: WorkerInfo, descriptor: WorkerLaunchDescriptor, ownership: WorkerPaneOwnership, paneAttemptId: string, instanceId: TeamInstanceId): Promise<PendingRecoveryPane>;
 interface RecoveryOwnerFinalizationDeps {
     readRevisionedConfig: (teamName: string, cwd: string) => Promise<{
         config: TeamConfig;
@@ -261,6 +296,7 @@ interface BootstrapRecoveryEvidenceWaitOptions {
     now?: () => number;
     sleep?: (delayMs: number, signal?: AbortSignal) => Promise<void>;
 }
+export declare function isExactRecoverySidecar(value: unknown, task: TeamTask, input: RecoverDeadWorkerOwnerInput, active: NonNullable<TeamConfig["active_recovery"]>, replacementGeneration: number, adoptionToken: string): value is TaskRecoveryRequeueSidecar;
 /** Establish the exact successor/config binding before a detached owner may execute or maintain. */
 export declare function prepareRecoveryOwnerBootstrap(input: RecoverDeadWorkerOwnerInput, waitOptions?: BootstrapRecoveryEvidenceWaitOptions): Promise<void>;
 /**
@@ -269,6 +305,60 @@ export declare function prepareRecoveryOwnerBootstrap(input: RecoverDeadWorkerOw
  * judges state another attempt is still writing.
  */
 export declare function executeRecoverDeadWorkerV2Owner(input: RecoverDeadWorkerOwnerInput): Promise<RecoverDeadWorkerV2Result>;
+/** Inputs `resolveTeamStartupPlan` reads; the caller supplies them, so the plan touches no ambient state. */
+export interface TeamStartupPlanDeps {
+    pluginConfig: PluginConfig;
+    env: NodeJS.ProcessEnv;
+    resolveBinaryPath: (agentType: CliAgentType) => string;
+    resolveLeaderBranch: (cwd: string) => string;
+    /** Routing inputs read from disk; `undefined` when OMC_TEAM_TRACK_RECORD is off. */
+    routing?: TeamRoutingState;
+}
+/** One task-to-worker startup allocation; `taskIndex` is the zero-based index into `config.tasks`. */
+export interface StartupAllocation {
+    workerName: string;
+    taskIndex: number;
+    reason: string;
+}
+interface StartupAssignment {
+    agentType: CliAgentType;
+    model?: string;
+    reasoningEffort?: string;
+    role?: CanonicalTeamRole;
+    cliHome?: CliHome;
+}
+export interface TeamStartupPlan {
+    sanitizedTeamName: string;
+    instance: TeamInstanceBinding;
+    leaderCwd: string;
+    resolvedRouting: ReturnType<typeof buildResolvedRoutingSnapshot>;
+    externalModelsDefaults: ReturnType<typeof resolveExternalModelsDefaults>;
+    worktreeMode: TeamWorktreeMode;
+    autoMergeLeaderBranch: string | undefined;
+    /** Base branch of the worker PRs; set only with OMC_TEAM_PR_FLOW=1. */
+    prFlowBaseBranch: string | undefined;
+    workspaceMode: "single" | "worktree";
+    workerNames: string[];
+    dependencyByIndex: Map<number, string[]>;
+    /** Trust level per worker; empty when routing state is not loaded. */
+    workerTrust: ReadonlyMap<string, TrustLevel>;
+    startupAllocations: StartupAllocation[];
+    startupByWorker: Map<string, number>;
+    startupAssignments: Map<string, StartupAssignment>;
+    resolvedBinaryPaths: Partial<Record<CliAgentType, string>>;
+    missingBinaryReasons: Array<{
+        agentType: CliAgentType;
+        reason: string;
+    }>;
+}
+/**
+ * Resolve every startup decision that precedes the first team side effect:
+ * input validation, instance binding, routing snapshot, worktree mode, startup
+ * allocation, and provider binary paths. Reads only `config` and `deps` and
+ * writes nothing. Missing binaries are reported in `missingBinaryReasons`; the
+ * caller decides whether that is fatal.
+ */
+export declare function resolveTeamStartupPlan(config: StartTeamV2Config, deps: TeamStartupPlanDeps): TeamStartupPlan;
 /**
  * Start a team with the v2 event-driven runtime.
  * Creates state directories, writes config + task files, spawns workers via
@@ -316,8 +406,10 @@ export declare function monitorTeamV2(teamName: string, cwd: string, expectedIns
 /**
  * Best-effort cleanup of stale (pending) team reservations owned by dead
  * processes. Acquires the lifecycle lock to ensure race-safe removal.
- * This allows new teams to be created even if a previous team's reservation
- * file was left behind due to process death during startup.
+ * A dead owner's reservation is released only when its state root is missing
+ * or empty. A non-empty root keeps its reservation by design: the reservation
+ * is then the only instance authority for that team's state. Recover such a
+ * team by shutting it down with its original instance id.
  */
 export declare function cleanupStaleReservations(teamName: string, cwd: string): Promise<void>;
 /**

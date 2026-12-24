@@ -62,9 +62,13 @@ export function hasHookProtocolDeny(output) {
     const decision = specific.decision ?? root.decision;
     return isDecisionDeny(decision);
 }
+/** Env value, or undefined when unset, empty or whitespace-only. */
+function envValue(name) {
+    const v = process.env[name];
+    return v !== undefined && v.trim() !== '' ? v : undefined;
+}
 function cutoverFlagRaw() {
-    const v = process.env.OMC_HOOK_DISPATCHER ?? process.env.OMC_HOOK_CUTOVER;
-    return v;
+    return envValue('OMC_HOOK_DISPATCHER') ?? envValue('OMC_HOOK_CUTOVER');
 }
 /** Global dispatcher cutover enabled. Aggressively on by default; `off` rolls back to legacy. */
 export function isDispatcherEnabled() {
@@ -75,7 +79,7 @@ export function isDispatcherEnabled() {
     return !(v === '0' || v === 'false' || v === 'off' || v === 'disabled');
 }
 function rollbackSet() {
-    const raw = process.env.OMC_HOOK_ROLLBACK ?? process.env.OMC_HOOK_DISPATCHER_ROLLBACK ?? '';
+    const raw = envValue('OMC_HOOK_ROLLBACK') ?? envValue('OMC_HOOK_DISPATCHER_ROLLBACK') ?? '';
     const out = new Set();
     for (const tok of raw.split(',')) {
         const n = tok.trim().toLowerCase();

@@ -4,6 +4,7 @@
  */
 import path from "path";
 import { getTopHotPaths } from "./hot-path-tracker.js";
+import { activeDirectives } from "./directive-lifecycle.js";
 const SUMMARY_CHAR_BUDGET = 650;
 const MAX_HOT_PATH_ITEMS = 3;
 const MAX_DIRECTIVE_ITEMS = 3;
@@ -22,7 +23,7 @@ export function formatContextSummary(memory, context = {}, writers) {
     const pushTier = createBoundedTierWriter(lines);
     pushTier(formatEnvironmentTier(memory, writers));
     pushTier(formatHotPathsTier(memory, context, writers));
-    pushTier(formatDirectivesTier(memory));
+    pushTier(formatDirectivesTier(memory, context));
     pushTier(formatLearningsTier(memory, context));
     const summary = lines.join("\n");
     return writers
@@ -187,8 +188,9 @@ function formatHotPathsTier(memory, context, writers) {
     }
     return lines;
 }
-function formatDirectivesTier(memory) {
-    const directives = [...memory.userDirectives]
+function formatDirectivesTier(memory, context) {
+    const now = context.now ?? Date.now();
+    const directives = activeDirectives(memory.userDirectives, now)
         .sort((a, b) => scoreDirective(b) - scoreDirective(a))
         .slice(0, MAX_DIRECTIVE_ITEMS);
     if (directives.length === 0) {

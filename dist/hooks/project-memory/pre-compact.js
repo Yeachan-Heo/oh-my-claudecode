@@ -4,6 +4,7 @@
  */
 import { findProjectRoot } from '../rules-injector/finder.js';
 import { loadProjectMemory } from './storage.js';
+import { activeDirectives } from './directive-lifecycle.js';
 import { formatContextSummary, formatContextSummaryWithFrame, projectMemoryFrameEnabled, } from './formatter.js';
 /**
  * Process PreCompact hook - inject project memory into system message
@@ -20,7 +21,7 @@ export async function processPreCompact(input) {
             return { continue: true };
         }
         // Check if there's critical info to preserve
-        const hasCriticalInfo = memory.userDirectives.length > 0 ||
+        const hasCriticalInfo = activeDirectives(memory.userDirectives, Date.now()).length > 0 ||
             memory.hotPaths.length > 0 ||
             memory.techStack.languages.length > 0 ||
             memory.customNotes.length > 0;

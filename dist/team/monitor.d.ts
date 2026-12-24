@@ -41,6 +41,12 @@ export interface SaveTeamConfigAtRevisionOptions {
      * Authorizes clearing a fence. Release is never implied by numeric revision CAS alone.
      */
     release?: FenceReclaimAuthorization;
+    /**
+     * Authorizes the one leader_session_id change a /clear or /resume makes: from the ending session to its successor.
+     */
+    leaderSessionRebind?: {
+        from: string;
+    };
 }
 /**
  * Trust boundary: a proposed config may only retain/replace active fences when
@@ -50,6 +56,7 @@ export interface SaveTeamConfigAtRevisionOptions {
  */
 export declare function assertActiveFenceOwnershipTransition(current: TeamConfig, proposed: TeamConfig, options?: SaveTeamConfigAtRevisionOptions): void;
 export declare function saveTeamConfigAtRevision(config: TeamConfig, expectedRevision: number, cwd: string, afterCommit?: () => Promise<void> | void, options?: SaveTeamConfigAtRevisionOptions): Promise<boolean>;
+export declare function rebindTeamLeaderSession(teamName: string, cwd: string, fromSessionId: string, toSessionId: string): Promise<boolean>;
 export declare function readTeamManifest(teamName: string, cwd: string): Promise<TeamManifestV2 | null>;
 export declare function readWorkerStatus(teamName: string, workerName: string, cwd: string): Promise<WorkerStatus>;
 export declare function readWorkerHeartbeat(teamName: string, workerName: string, cwd: string): Promise<WorkerHeartbeat | null>;
@@ -70,5 +77,11 @@ export declare function writeWorkerInbox(teamName: string, workerName: string, c
  * lifecycle lock recursively.
  */
 export declare function commitInitialTeamConfigUnderLock(config: TeamConfig, cwd: string, instance: TeamInstanceBinding): Promise<void>;
+/**
+ * Plain config writer for saves that keep active fences as they are or advance a
+ * same-owner fence. It runs the fence ownership check with default options, so it
+ * cannot clear, reclaim or replace a fence owned by another operation. Fence release
+ * and reclaim go through saveTeamConfigAtRevision with explicit options.
+ */
 export declare function saveTeamConfig(config: TeamConfig, cwd: string, expectedRevision?: number): Promise<void>;
 export declare function withScalingLock<T>(teamName: string, cwd: string, fn: () => Promise<T>, timeoutMs?: number): Promise<T>;

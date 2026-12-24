@@ -92,11 +92,14 @@ export interface HotPath {
  * User directive that must survive compaction
  */
 export interface UserDirective {
+    id?: string;
     timestamp: number;
     directive: string;
     context: string;
     source: "explicit" | "inferred";
     priority: "high" | "normal";
+    /** Absolute epoch milliseconds after which the directive no longer applies. */
+    expiresAt?: number;
 }
 export interface ProjectMemoryContext {
     workingDirectory?: string;

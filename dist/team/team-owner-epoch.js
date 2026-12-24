@@ -7,10 +7,11 @@ import { absPath, TeamPaths } from './state-paths.js';
 function canonicalize(value) {
     if (value === null || typeof value !== 'object')
         return JSON.stringify(value);
+    // Same rules as JSON.stringify: an undefined array element becomes null and an undefined property is omitted.
     if (Array.isArray(value))
-        return `[${value.map(canonicalize).join(',')}]`;
+        return `[${value.map((item) => canonicalize(item ?? null)).join(',')}]`;
     const record = value;
-    return `{${Object.keys(record).sort().map((key) => `${JSON.stringify(key)}:${canonicalize(record[key])}`).join(',')}}`;
+    return `{${Object.keys(record).filter((key) => record[key] !== undefined).sort().map((key) => `${JSON.stringify(key)}:${canonicalize(record[key])}`).join(',')}}`;
 }
 function digest(value) {
     return createHash('sha256').update(canonicalize(value)).digest('hex');
@@ -24,7 +25,8 @@ function parseRecord(path, expectedEpoch) {
         const parsed = JSON.parse(readFileSync(path, 'utf8'));
         if (parsed.schema_version !== 1 || !Number.isSafeInteger(parsed.epoch) || parsed.epoch < 1
             || (expectedEpoch !== undefined && parsed.epoch !== expectedEpoch)
-            || typeof parsed.nonce !== 'string' || typeof parsed.pid !== 'number'
+            || typeof parsed.nonce !== 'string' || parsed.nonce.length === 0
+            || !Number.isSafeInteger(parsed.pid) || parsed.pid < 1
             || !isValidProcessStartIdentity(parsed.process_started_at) || typeof parsed.payload_hash !== 'string')
             return null;
         const { payload_hash, ...unsigned } = parsed;
@@ -45,8 +47,12 @@ function darwinProcessStartFromKinfo(raw, nowSeconds = Math.floor(Date.now() / 1
         return null;
     return `${seconds}:${micros}`;
 }
-export function processStartIdentityForPlatform(pid, platform = process.platform, exec = execFileSync) {
-    return probeProcessStartIdentityForPlatform(pid, platform, exec, readFileSync, false).identity;
+/**
+ * `timeoutMs` bounds the Windows PowerShell probe only when a caller passes it;
+ * without it the probe runs unbounded.
+ */
+export function processStartIdentityForPlatform(pid, platform = process.platform, exec = execFileSync, timeoutMs) {
+    return probeProcessStartIdentityForPlatform(pid, platform, exec, readFileSync, false, timeoutMs).identity;
 }
 function darwinProcessStartIdentityFromNative(pid) {
     try {
@@ -74,7 +80,7 @@ function darwinProcessStartIdentityFromNative(pid) {
  * destructive resource matching calls this same probe in strict mode, where
  * that fallback is reported as unavailable instead.
  */
-function probeProcessStartIdentityForPlatform(pid, platform, exec, read, strict) {
+function probeProcessStartIdentityForPlatform(pid, platform, exec, read, strict, timeoutMs) {
     if (!Number.isSafeInteger(pid) || pid < 1)
         return { identity: null, precise: false };
     try {
@@ -100,7 +106,8 @@ function probeProcessStartIdentityForPlatform(pid, platform, exec, read, strict)
             // uptime-relative value, so pairing it with the PID remains unique
             // across reboots without a separate boot identifier.
             const command = `(Get-Process -Id ${pid} -ErrorAction Stop).StartTime.ToUniversalTime().Ticks`;
-            const ticks = exec('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', command], { encoding: 'utf8', windowsHide: true }).trim();
+            // A bounded probe that does not answer in time is an unknown identity, not a hang of the hook.
+            const ticks = exec('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', command], { encoding: 'utf8', windowsHide: true, ...(timeoutMs === undefined ? {} : { timeout: timeoutMs }) }).trim();
             return /^[1-9]\d*$/.test(ticks)
                 ? { identity: `win32:${ticks}`, precise: true }
                 : { identity: null, precise: false };
@@ -183,8 +190,10 @@ export function isValidStrictProcessStartIdentity(value, platform = process.plat
         return /^win32:[1-9]\d*$/.test(value);
     return false;
 }
-export function currentProcessStartIdentity(pid = process.pid) {
-    return processStartIdentityForPlatform(pid);
+/** Hook callers pass `PROCESS_START_PROBE_TIMEOUT_MS`; other callers leave the probe unbounded. */
+export const PROCESS_START_PROBE_TIMEOUT_MS = 1000;
+export function currentProcessStartIdentity(pid = process.pid, timeoutMs) {
+    return processStartIdentityForPlatform(pid, process.platform, execFileSync, timeoutMs);
 }
 export function currentStrictProcessStartIdentity(pid = process.pid) {
     return strictProcessStartIdentityForPlatform(pid);
@@ -252,16 +261,20 @@ export function readLatestOwnerEpoch(cwd, teamName) {
 export function publishOwnerEpoch(cwd, teamName, epoch, input = {}) {
     if (!Number.isSafeInteger(epoch) || epoch < 1)
         throw new Error('invalid_owner_epoch');
+    const pid = input.pid ?? process.pid;
+    const nonce = input.nonce ?? randomUUID();
+    if (!Number.isSafeInteger(pid) || pid < 1 || nonce.length === 0)
+        throw new Error('invalid_owner_epoch');
     const target = absPath(cwd, TeamPaths.ownerEpoch(teamName, epoch));
     mkdirSync(dirname(target), { recursive: true, mode: 0o700 });
-    const start = input.processStartedAt ?? currentProcessStartIdentity(input.pid ?? process.pid);
+    const start = input.processStartedAt ?? currentProcessStartIdentity(pid);
     if (!isValidProcessStartIdentity(start))
         throw new Error('process_start_identity_unavailable');
     const unsigned = {
         schema_version: 1,
         epoch,
-        nonce: input.nonce ?? randomUUID(),
-        pid: input.pid ?? process.pid,
+        nonce,
+        pid,
         process_started_at: start,
         created_at: new Date().toISOString(),
         ...(input.heartbeat ? { heartbeat: input.heartbeat } : {}),

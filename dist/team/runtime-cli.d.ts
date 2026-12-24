@@ -113,6 +113,7 @@ export interface RuntimeStartupShutdownBarrier {
     isShutdownRequested(): boolean;
 }
 export declare function createRuntimeStartupShutdownBarrier(): RuntimeStartupShutdownBarrier;
+export declare function main(): Promise<void>;
 export declare function runWorkerLaunchFromEnvironment(): Promise<void>;
 /** Detached durable recovery-owner entry point. It remains the persistent v2 owner until its fence or team lifecycle is lost. */
 export declare function runRecoveryOwnerFromEnvironment(): Promise<void>;

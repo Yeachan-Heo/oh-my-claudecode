@@ -1,4 +1,4 @@
-import { existsSync, readdirSync, lstatSync, readFileSync, readlinkSync, unlinkSync } from 'fs';
+import { existsSync, readdirSync, lstatSync, readFileSync, readlinkSync, renameSync, unlinkSync, writeFileSync, openSync, closeSync, writeSync } from 'fs';
 import { type as osType } from 'os';
 import { mkdir, writeFile, rename, rm } from 'fs/promises';
 import { createHash, randomUUID } from 'crypto';
@@ -127,6 +127,89 @@ function placeId() {
     catch { /* not Linux, or not readable */ }
     return `${machine}|${namespace}`;
 }
+// A foreign record can never be judged by a local probe, so the reader removes it once its updatedAt is this old. SessionStart publishes
+// the record and the session's hooks renew it while the owner runs, so a live session stays inside this bound.
+const FOREIGN_RECORD_MAX_AGE_MS = 30 * 24 * 60 * 60 * 1000;
+// A hook refreshes its session's record at most once a day: enough to keep a live foreign session well inside the bound without probing the
+// machine id (a subprocess on Windows and macOS) on every hook invocation.
+const RENEW_INTERVAL_MS = 24 * 60 * 60 * 1000;
+// Renewal and expiry both change a record path; a short exclusive lock file keeps expiry from unlinking a record renewed after the scan.
+const RECORD_LOCK_MAX_AGE_MS = 30_000;
+// A lock path that holds no regular file (a FIFO would block the read, a dangling link makes it fail and be retried) is never opened.
+function lockSnapshot(path) {
+    const stats = lstatSync(path);
+    return { stats, content: stats.isFile() ? readFileSync(path, 'utf8') : null };
+}
+function sameLock(a, b) {
+    return a.stats.dev === b.stats.dev && a.stats.ino === b.stats.ino && a.stats.mtimeMs === b.stats.mtimeMs && a.content === b.content;
+}
+function withRecordLock(path, action) {
+    const lock = `${path}.lock`;
+    const token = `${process.pid}:${randomUUID()}`;
+    const deadline = Date.now() + 250;
+    for (;;) {
+        let fd;
+        try {
+            fd = openSync(lock, 'wx', 0o600);
+        }
+        catch (error) {
+            if (error.code !== 'EEXIST')
+                return undefined;
+            let observed = null;
+            try {
+                observed = lockSnapshot(lock);
+            }
+            catch (staleError) {
+                if (staleError.code === 'ENOENT')
+                    continue;
+            }
+            if (observed && !observed.stats.isFile())
+                return undefined;
+            if (observed && Date.now() - observed.stats.mtimeMs > RECORD_LOCK_MAX_AGE_MS) {
+                try {
+                    if (sameLock(observed, lockSnapshot(lock))) {
+                        unlinkSync(lock);
+                        continue;
+                    }
+                }
+                catch (staleError) {
+                    if (staleError.code === 'ENOENT')
+                        continue;
+                }
+            }
+            if (Date.now() >= deadline)
+                return undefined;
+            Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 5);
+            continue;
+        }
+        try {
+            writeSync(fd, token);
+            closeSync(fd);
+            break;
+        }
+        catch {
+            try {
+                closeSync(fd);
+            }
+            catch { /* best effort */ }
+            try {
+                unlinkSync(lock);
+            }
+            catch { /* best effort */ }
+            return undefined;
+        }
+    }
+    try {
+        return action();
+    }
+    finally {
+        try {
+            if (readFileSync(lock, 'utf8') === token)
+                unlinkSync(lock);
+        }
+        catch { /* best effort */ }
+    }
+}
 function isForeignOwner(record) {
     return typeof record.host !== 'string' || record.host === '' || machineId() === '' || record.host !== placeId();
 }
@@ -139,6 +222,86 @@ function recordName(pluginRoot, pid, identity, host) {
 }
 function recordPath(pluginRoot, pid, identity, host, configDir) {
     return join(getCacheOccupancyDir(configDir), recordName(pluginRoot, pid, identity, host));
+}
+// Renew the record of the session that runs this hook. Only an existing record of this owner (same place, pid and root) is refreshed; a
+// session's SessionStart is the sole publisher. Returns true when such a record exists, false when there is none.
+export function renewCacheOccupancy(pluginRoot, configDir = getClaudeConfigDir(), pid = process.pid) {
+    const root = pathIdentity(pluginRoot || '');
+    if (!root || !Number.isSafeInteger(pid) || pid <= 0)
+        return false;
+    const directory = getCacheOccupancyDir(configDir);
+    let names;
+    try {
+        names = readdirSync(directory).filter(name => RECORD_PATTERN.test(name));
+    }
+    catch {
+        return false;
+    }
+    const now = Date.now();
+    const candidates = [];
+    for (const name of names) {
+        const path = join(directory, name);
+        let record;
+        try {
+            if (!lstatSync(path).isFile())
+                continue;
+            record = JSON.parse(readFileSync(path, 'utf8'));
+        }
+        catch {
+            continue;
+        }
+        if (!record || typeof record !== 'object')
+            continue;
+        const candidate = record;
+        if (candidate.version !== REGISTRY_VERSION || candidate.pid !== pid || typeof candidate.processStartIdentity !== 'string' || !candidate.processStartIdentity || typeof candidate.pluginRoot !== 'string' || pathIdentity(candidate.pluginRoot) !== root)
+            continue;
+        candidates.push({ path, record: candidate });
+    }
+    if (!candidates.length)
+        return false;
+    let host;
+    let matched = false;
+    for (const { path, record } of candidates) {
+        const updated = Date.parse(record.updatedAt);
+        const fresh = Number.isFinite(updated) && now - updated >= -300000 && now - updated < RENEW_INTERVAL_MS;
+        if (fresh) {
+            matched = true;
+            continue;
+        }
+        host ??= placeId();
+        if (record.host !== host)
+            continue;
+        matched = true;
+        withRecordLock(path, () => {
+            let current;
+            try {
+                current = JSON.parse(readFileSync(path, 'utf8'));
+            }
+            catch {
+                return;
+            }
+            if (!validRecord(current))
+                return;
+            if (current.pid !== pid || pathIdentity(current.pluginRoot) !== root)
+                return;
+            const currentUpdated = Date.parse(current.updatedAt);
+            const currentFresh = Number.isFinite(currentUpdated) && now - currentUpdated >= -300000 && now - currentUpdated < RENEW_INTERVAL_MS;
+            if (currentFresh || current.host !== host)
+                return;
+            const temporary = `${path}.${process.pid}.${randomUUID()}.tmp`;
+            try {
+                writeFileSync(temporary, JSON.stringify({ ...current, updatedAt: new Date(now).toISOString() }), { mode: 0o600 });
+                renameSync(temporary, path);
+            }
+            catch {
+                try {
+                    unlinkSync(temporary);
+                }
+                catch { /* best effort */ }
+            }
+        });
+    }
+    return matched;
 }
 export async function publishCacheOccupancy(pluginRoot, configDir, precomputedIdentity) {
     const normalizedRoot = pathIdentity(pluginRoot);
@@ -294,13 +457,52 @@ export function readOccupiedPluginRoots(configDir = getClaudeConfigDir(), option
         ? options.identities
         : processStartIdentities([...records.filter(({ record }) => !isForeignOwner(record)).map(({ record }) => record.pid), ...(options.includePids ?? [])]);
     for (const { path, record } of records) {
+        let activeRecord = record;
+        // Checked here, after the machine is named: judging a foreign record reads the machine id, which must not spawn the naming program early.
+        if (isForeignOwner(activeRecord) && Date.now() - Date.parse(activeRecord.updatedAt) > FOREIGN_RECORD_MAX_AGE_MS) {
+            const outcome = withRecordLock(path, () => {
+                let current;
+                try {
+                    current = JSON.parse(readFileSync(path, 'utf8'));
+                }
+                catch (error) {
+                    if (error.code === 'ENOENT')
+                        return { removed: true, record: null };
+                    unavailable = true;
+                    return { removed: false, record: record };
+                }
+                if (!validRecord(current)) {
+                    unavailable = true;
+                    return { removed: false, record: record };
+                }
+                if (isForeignOwner(current) && Date.now() - Date.parse(current.updatedAt) > FOREIGN_RECORD_MAX_AGE_MS) {
+                    try {
+                        unlinkSync(path);
+                        return { removed: true, record: null };
+                    }
+                    catch {
+                        return { removed: false, record: null };
+                    }
+                }
+                return { removed: false, record: current };
+            });
+            if (outcome === undefined) {
+                // The lock is held by a writer: keep the record conservatively rather than delete from the stale snapshot.
+            }
+            else if (outcome.removed || !outcome.record) {
+                continue;
+            }
+            else {
+                activeRecord = outcome.record;
+            }
+        }
         // A record of another host or PID namespace is not probed: no local probe can judge its owner (the readers of the helper ask only for the others).
-        const currentIdentity = isForeignOwner(record)
+        const currentIdentity = isForeignOwner(activeRecord)
             ? null
             : process.platform === 'win32'
-                ? currentIdentities.get(record.pid)
-                : processStartIdentity(record.pid);
-        if (currentIdentity && currentIdentity !== record.processStartIdentity && !isForeignOwner(record)) {
+                ? currentIdentities.get(activeRecord.pid)
+                : processStartIdentity(activeRecord.pid);
+        if (currentIdentity && currentIdentity !== activeRecord.processStartIdentity && !isForeignOwner(activeRecord)) {
             try {
                 unlinkSync(path);
             }
@@ -309,9 +511,9 @@ export function readOccupiedPluginRoots(configDir = getClaudeConfigDir(), option
         }
         // A live process whose identity cannot be read (including EPERM) is retained
         // conservatively; only a proven-dead PID or proven mismatch self-invalidates.
-        if (isUnmappableForeignRoot(record, configDir))
+        if (isUnmappableForeignRoot(activeRecord, configDir))
             unavailable = true;
-        roots.add(pathIdentity(record.pluginRoot));
+        roots.add(pathIdentity(activeRecord.pluginRoot));
     }
     return { roots, unavailable, identities: currentIdentities };
 }

@@ -7,13 +7,21 @@ import type { ToolDef } from '../mcp/tool-registry.js';
 export type OptInEnv = Record<string, string | undefined>;
 /**
  * Tools of the enabled opt-in groups, each tagged with its category. With the default environment the list is empty.
- * Each group step adds one row, for example:
+ * Each group adds one row, for example:
  *   ...(isToolGroupEnabled(TOOL_CATEGORIES.SQLITE, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS)
  *     ? tagCategory(sqliteTools, TOOL_CATEGORIES.SQLITE) : []),
  */
-export declare function buildOptInTools(env?: OptInEnv): ToolDef[];
+export declare function buildOptInTools(env?: NodeJS.ProcessEnv): ToolDef[];
 /**
- * Server instructions for the enabled opt-in groups: one line per enabled group, in OPT_IN_GROUPS order.
- * undefined when no opt-in group is enabled, so the default server sends no instructions.
+ * Tools of the custom group: custom_tools_reload and the custom tools loaded by the standalone server. The group is served by
+ * the standalone registry only (tool-registry.ts buildAllTools). Only the standalone server configures the custom tool source
+ * (standalone-server.ts main), so the in-process server (omc-tools-server.ts) and the SDK aggregate (tools/index.ts) leave it out.
  */
-export declare function optInInstructions(env?: OptInEnv): string | undefined;
+export declare function buildCustomTools(env?: OptInEnv): ToolDef[];
+/**
+ * Server instructions for the opt-in groups: one index line that names each group with a registered tool, in
+ * OPT_IN_GROUPS order. `tools` is the list the server exposes (after OMC_DISABLE_TOOLS): every registration gate has
+ * already decided what is in it, so a group is listed only when the list holds one of its tools. undefined when no
+ * group is listed, so the default server sends no instructions.
+ */
+export declare function optInInstructions(tools: ToolDef[]): string | undefined;

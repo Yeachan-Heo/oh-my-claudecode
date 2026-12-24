@@ -98,6 +98,11 @@ export declare function shouldIncludeTmuxTail(verbosity: VerbosityLevel): boolea
  */
 export declare function getNotificationConfig(profileName?: string): NotificationConfig | null;
 /**
+ * The raw `escalation` section of .omc-config.json (same file as `notifications`), or undefined when absent.
+ * Validation and defaults live in escalation.ts (getEscalationSettings).
+ */
+export declare function getEscalationSection(): unknown;
+/**
  * Check if a specific event has any enabled platform.
  */
 export declare function isEventEnabled(config: NotificationConfig, event: NotificationEvent): boolean;

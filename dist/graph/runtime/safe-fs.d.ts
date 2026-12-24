@@ -43,6 +43,13 @@ export declare function readContainedFileNoFollow(runDir: RunDirHandle, fileName
  * callback return, before the OS can reuse the closed descriptor number.
  */
 export declare function withContainedOperations<T>(runDir: RunDirHandle, operation: (operations: DirectoryOperations) => T): T;
+/**
+ * Removes the orphaned rollback link `atomicWriteFileSync` leaves beside `fileName` when a publication is killed
+ * between making that link (`<fileName>.rollback.<uuid>`) and its rename. Such a link gives the file's inode
+ * nlink 2, which `assertPrivateRegularFile` refuses. Only a link named by that pattern in this directory whose
+ * inode is the file's own is removed; a foreign hard link under any other name is kept and still refused.
+ */
+export declare function removeOrphanedRollbackLinks(operations: DirectoryOperations, fileName: string): void;
 export declare function readOperationFileNoFollow(operations: DirectoryOperations, name: string): string;
 /** Binary-safe read of a regular file through a directory handle (no symlink at the final name). */
 export declare function readOperationBytesNoFollow(operations: DirectoryOperations, name: string): Buffer;

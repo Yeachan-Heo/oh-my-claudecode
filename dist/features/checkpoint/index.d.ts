@@ -8,42 +8,137 @@
  * the worktree + index from that tree.
  *
  * Design constraints:
- * - Git-only by design: OMC already requires git for its core workflows,
- *   and shadow commits are the only snapshot mechanism that is cheap
- *   (no file copying), complete (includes untracked files), and safe
- *   (nothing outside refs/omc/ changes at snapshot time).
+ * - Git-first: OMC already requires git for its core workflows, and shadow
+ *   commits are the only snapshot mechanism that is cheap (no file copying),
+ *   complete (includes untracked files), and safe (nothing outside
+ *   refs/omc/ changes at snapshot time). Outside a repository, automatic
+ *   checkpoints fall back to a shadow git directory under the OMC state root.
  * - Rollback removes files created after the snapshot (git clean -fd,
  *   which keeps ignored paths like node_modules) and requires --force
  *   when the working tree is dirty, because it discards uncommitted work.
+ *   Every rollback first records a `pre-rollback` point, so it can be undone.
+ * - The `.omc/` state directory is never part of an automatic checkpoint and never removed
+ *   by a rollback: OMC writes its own state there while the run is active. A sandbox snapshot keeps it (`includeOmcState`).
  */
 export declare class CheckpointError extends Error {
     readonly exitCode: number;
     constructor(message: string, exitCode?: number);
 }
 /**
+ * What a snapshot does with a nested repository. `skip` leaves it out (automatic checkpoints, rollback and diffs). `record`
+ * stores it as a gitlink, so the caller can check what the snapshot captured and refuse what it cannot restore.
+ */
+export type NestedRepositoryMode = "skip" | "record";
+export interface CheckpointOptions {
+    /** Snapshot outside a git repository into a shadow repository under the OMC state root (automatic checkpoints only). */
+    readonly shadowFallback?: boolean;
+    /** Soft limit for the whole snapshot, in milliseconds. */
+    readonly timeoutMs?: number;
+    /** Paths relative to the repository toplevel that the checkpoint leaves out, whatever the ignore rules say. */
+    readonly exclude?: readonly string[];
+    /**
+     * Namespace the shadow commit is published under: it is stored at `<refPrefix><commit>`. Defaults to
+     * `refs/omc/checkpoints/`, where `list` and rollback look. A caller that keeps its own holders names its own
+     * namespace, so dropping its last holder never deletes a ref another caller relies on.
+     */
+    readonly refPrefix?: string;
+    /** Bound on each git call; defaults to 60 s. */
+    readonly gitTimeoutMs?: number;
+    /** Whether a nested repository is left out of the snapshot (`skip`, the default) or recorded as a gitlink (`record`). */
+    readonly nested?: NestedRepositoryMode;
+    /**
+     * Keeps the OMC state directory (`.omc/`) in the snapshot: its tracked files with their uncommitted changes, and its untracked
+     * files that the ignore rules do not cover. Automatic checkpoints leave it out. A sandbox fork restores the whole tree, so a
+     * state file missing from it would look deleted, or never have been written.
+     */
+    readonly includeOmcState?: boolean;
+}
+/** A nested repository without a commit, which the snapshot cannot record. `path` is its directory, relative to the worktree. */
+export declare class UnbornNestedRepositoryError extends CheckpointError {
+    readonly path: string;
+    constructor(path: string);
+}
+/**
  * Snapshot the whole working tree (including untracked non-ignored files)
  * as a shadow commit and store it under refs/omc/checkpoints/.
  *
- * Returns the 12-char checkpoint id (abbreviated commit sha).
+ * Returns the 12-char checkpoint id (abbreviated commit sha). Nested repositories are skipped unless `options.nested` is `record`.
  */
-export declare function createCheckpoint(cwd: string, label: string): string;
+export declare function createCheckpoint(cwd: string, label: string, options?: CheckpointOptions): string;
+/**
+ * Record the first write of a turn of a session. A tree equal to the newest checkpoint of the same session writes no new
+ * point: the turn's alias names that point, which holds the state the turn started from. Otherwise the point is written
+ * under the label. The alias is set by the first call of the turn only. Returns the checkpoint id the turn points to.
+ */
+export declare function recordTurnPoint(cwd: string, session: string, turn: number, label: string, options?: {
+    shadowFallback?: boolean;
+    timeoutMs?: number;
+}): string;
 export interface CheckpointEntry {
     readonly id: string;
     readonly label: string;
     readonly createdAt: string;
 }
-/** List checkpoints (oldest first) for the enclosing repository. */
-export declare function listCheckpoints(cwd: string): CheckpointEntry[];
+/** List checkpoints (oldest first) for the enclosing repository, or the shadow repository of the directory. */
+export declare function listCheckpoints(cwd: string, options?: {
+    shadowFallback?: boolean;
+}): CheckpointEntry[];
+/**
+ * Id of the first automatic checkpoint of a turn. Turn numbers count within one session, so the turn is looked up in one
+ * session: the given one, or the only session that has that turn. When several sessions have it, the call refuses and
+ * lists them.
+ */
+export declare function checkpointIdForTurn(cwd: string, turn: number, options?: {
+    shadowFallback?: boolean;
+    session?: string;
+}): string;
 /**
  * True when the working tree differs from HEAD (tracked modifications or
  * untracked non-ignored files). Used to gate rollback behind --force.
  */
-export declare function isWorktreeDirty(cwd: string): boolean;
+export declare function isWorktreeDirty(cwd: string, options?: {
+    shadowFallback?: boolean;
+}): boolean;
+export interface CheckpointChange {
+    /** git status letter: A (added in the worktree), M (modified), D (deleted). */
+    readonly status: string;
+    readonly path: string;
+}
+/** Paths that differ between a checkpoint and the current worktree, untracked non-ignored files included. */
+export declare function diffCheckpoint(cwd: string, checkpointId: string, options?: {
+    shadowFallback?: boolean;
+}): CheckpointChange[];
+export interface RollbackOptions {
+    /** Restore only these paths from the checkpoint; the rest of the worktree stays as it is. */
+    readonly paths?: readonly string[];
+    readonly shadowFallback?: boolean;
+}
 /**
  * Restore the worktree and index from a checkpoint.
  *
- * Files created after the snapshot are removed (git clean -fd keeps
- * ignored paths such as node_modules). Refuses when the worktree is dirty
- * unless force is set, because rollback discards uncommitted work.
+ * A `pre-rollback <id>` checkpoint of the current state is written first, so the rollback itself can be undone.
+ * A full rollback removes files created after the snapshot (git clean -fd keeps ignored paths such as node_modules)
+ * and refuses when the worktree is dirty unless force is set. A full rollback also refuses, before anything is written, when a
+ * checkpoint path lies in or over a nested repository, which the pre-rollback point does not hold. A path rollback restores
+ * only the listed paths.
  */
-export declare function rollbackToCheckpoint(cwd: string, checkpointId: string, force?: boolean): void;
+export declare function rollbackToCheckpoint(cwd: string, checkpointId: string, force?: boolean, options?: RollbackOptions): void;
+export interface PruneOptions {
+    /** Only checkpoints whose label starts with this prefix are pruned, e.g. "auto ". */
+    readonly prefix: string;
+    /** Keep this many of the newest matching checkpoints. */
+    readonly keep: number;
+    /** Remove matching checkpoints created at or before this many milliseconds ago. */
+    readonly maxAgeMs: number;
+    readonly shadowFallback?: boolean;
+}
+/** Remove checkpoints that match the prefix and are beyond the newest `keep`, or older than `maxAgeMs`. Returns the count. */
+export declare function pruneCheckpoints(cwd: string, options: PruneOptions): number;
+/**
+ * Automatic checkpoint limits from the environment: the newest auto checkpoints kept (OMC_AUTO_CHECKPOINT_KEEP, default 50)
+ * and the age in days after which they are removed (OMC_AUTO_CHECKPOINT_DAYS, default 7).
+ */
+export declare function autoCheckpointLimits(env?: NodeJS.ProcessEnv): {
+    keep: number;
+    maxAgeMs: number;
+};

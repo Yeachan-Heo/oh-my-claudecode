@@ -53,11 +53,15 @@ export async function withProcessIdentityFileLock(lockPath, fn, timeoutMs = 10_0
                 if (existing && isProcessIdentityDead(existing)) {
                     try {
                         linkSync(tempPath, reclaimPath);
-                        const current = readLock(lockPath);
-                        if (current?.nonce === existing.nonce && isProcessIdentityDead(current))
-                            unlinkSync(lockPath);
-                        if (readLock(reclaimPath)?.nonce === owner.nonce)
-                            unlinkSync(reclaimPath);
+                        try {
+                            const current = readLock(lockPath);
+                            if (current?.nonce === existing.nonce && isProcessIdentityDead(current))
+                                unlinkSync(lockPath);
+                        }
+                        finally {
+                            if (readLock(reclaimPath)?.nonce === owner.nonce)
+                                unlinkSync(reclaimPath);
+                        }
                         continue;
                     }
                     catch (reclaimError) {
@@ -116,7 +120,13 @@ export function withProcessIdentityFileLockSync(lockPath, fn) {
                 const existing = readLock(lockPath);
                 if (!existing || !isProcessIdentityDead(existing))
                     throw new Error('process_identity_lock_busy');
+                const reclaimer = readLock(reclaimPath);
+                if (reclaimer && !isProcessIdentityDead(reclaimer))
+                    throw new Error('process_identity_lock_busy');
                 try {
+                    // Re-read before unlinking: another contender may have replaced the dead record since our read.
+                    if (reclaimer && readLock(reclaimPath)?.nonce === reclaimer.nonce)
+                        unlinkSync(reclaimPath);
                     linkSync(tempPath, reclaimPath);
                     const current = readLock(lockPath);
                     if (current?.nonce === existing.nonce && isProcessIdentityDead(current))

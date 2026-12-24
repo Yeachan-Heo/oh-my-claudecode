@@ -4,9 +4,10 @@
  * All types used across the team bridge module for MCP worker orchestration.
  */
 import type { TeamTaskStatus } from './contracts.js';
+import type { WorkerBinaryAttestation } from './binary-attestation.js';
 import type { TeamPhase } from './phase-controller.js';
 import type { TeamLeaderNextAction } from './leader-nudge-guidance.js';
-import type { CanonicalTeamRole, ExternalModelsDefaults, RoleAssignment } from '../shared/types.js';
+import type { CanonicalTeamRole, CliHome, ExternalModelsDefaults, RoleAssignment } from '../shared/types.js';
 /**
  * Immutable identity of the tmux server incarnation selected for a team.
  *
@@ -78,8 +79,12 @@ export interface TeamTask {
     metadata?: Record<string, unknown>;
     blocked_by?: string[];
     depends_on?: string[];
+    /** Named worktree mode only: a task in depends_on whose completion commit (metadata.worktree_completion_commit) this task's worktree starts from. */
+    base_task_id?: string;
     version?: number;
     claim?: TeamTaskClaim;
+    /** Launch attempt of the claim that reached a terminal status; `claim` is cleared on that transition. */
+    last_claim_launch_attempt_id?: string;
     created_at: string;
     completed_at?: string;
     delegation?: TeamTaskDelegationPlan;
@@ -175,6 +180,13 @@ export type TaskRecoveryRequeueResult = {
     ok: false;
     error: 'task_not_found' | 'task_requeue_failed' | 'checkpoint_missing' | 'checkpoint_malformed' | 'checkpoint_stale' | 'checkpoint_ambiguous' | 'claim_conflict';
 };
+export type TaskRecoveryReleaseResult = {
+    ok: true;
+    task: TeamTaskV2;
+} | {
+    ok: false;
+    error: 'task_not_found' | 'claim_conflict';
+};
 export type TaskRecoveryAdoptionResult = {
     ok: true;
     task: TeamTaskV2;
@@ -186,7 +198,7 @@ export type TaskRecoveryAdoptionResult = {
     error: 'task_not_found' | 'claim_conflict' | 'checkpoint_missing' | 'checkpoint_malformed' | 'checkpoint_stale' | 'checkpoint_ambiguous';
 };
 export type RecoverDeadWorkerV2Warning = 'projection_repair_required' | 'identity_repair_required' | 'services_pending' | 'event_repair_required' | 'result_repair_required';
-export type RecoverDeadWorkerV2Error = 'invalid_input' | 'team_not_found' | 'worker_not_found' | 'runtime_v2_required' | 'invalid_persisted_state' | 'runtime_owner_unavailable' | 'runtime_owner_fence_lost' | 'recovery_request_timeout' | 'recovery_attempt_conflict' | 'team_mutation_busy' | 'team_mutation_resume_required' | 'team_shutting_down' | 'team_session_dead' | 'worker_liveness_unknown' | 'recovery_checkpoint_missing' | 'recovery_checkpoint_malformed' | 'recovery_checkpoint_ambiguous' | 'recovery_checkpoint_stale' | 'task_requeue_failed' | 'launch_metadata_incomplete' | 'launch_descriptor_unresolvable' | 'spawn_failed' | 'startup_ack_timeout' | 'worker_activation_failed' | 'worker_startup_not_ready' | 'worker_cleanup_incomplete' | 'auto_merge_unavailable' | 'stale_state_revision' | 'config_commit_failed';
+export type RecoverDeadWorkerV2Error = 'invalid_input' | 'team_not_found' | 'worker_not_found' | 'runtime_v2_required' | 'invalid_persisted_state' | 'runtime_owner_unavailable' | 'runtime_owner_fence_lost' | 'recovery_request_timeout' | 'recovery_attempt_conflict' | 'team_mutation_busy' | 'team_mutation_resume_required' | 'team_shutting_down' | 'team_session_dead' | 'worker_liveness_unknown' | 'recovery_checkpoint_missing' | 'recovery_checkpoint_malformed' | 'recovery_checkpoint_ambiguous' | 'recovery_checkpoint_stale' | 'task_requeue_failed' | 'launch_metadata_incomplete' | 'launch_descriptor_unresolvable' | 'spawn_failed' | 'startup_ack_timeout' | 'worker_activation_failed' | 'worker_startup_not_ready' | 'worker_cleanup_incomplete' | 'auto_merge_unavailable' | 'stale_state_revision' | 'config_commit_failed' | 'worker_binary_attestation_failed';
 export interface RecoverDeadWorkerV2OutcomeBase {
     requestId: string;
     recoveryId: string;
@@ -257,6 +269,8 @@ export interface WorkerLaunchDescriptor {
     model: string | null;
     binary: string;
     args: string[];
+    /** Identity of `binary` captured at preflight; present when OMC_WORKER_BINARY_ATTEST=1. */
+    binary_attestation?: WorkerBinaryAttestation;
 }
 export type TeamCadencePolicy = 'disabled' | 'worker-auto-commit-v1';
 export interface TeamServiceDescriptor {
@@ -321,6 +335,12 @@ export interface TeamManifestV2 {
     team_state_root?: string;
     workspace_mode?: 'single' | 'worktree';
     worktree_mode?: 'disabled' | 'detached' | 'named';
+    /** Base branch of the pull requests of the team PR flow (OMC_TEAM_PR_FLOW=1 at start). Absent when the flow is off. */
+    pr_flow_base_branch?: string;
+    /** Track record switch decided at team start from OMC_TEAM_TRACK_RECORD=1. Absent in older teams: off. */
+    track_record_enabled?: boolean;
+    /** Stacked task bases (OMC_TEAM_STACK_BASE=1 at team start). Absent when the switch was off. Read by the process that completes a task. */
+    stack_base?: true;
     lifecycle_profile?: 'default' | 'linked_ralph';
     leader_pane_id: string | null;
     hud_pane_id: string | null;
@@ -361,8 +381,11 @@ export interface WorkerInfo {
     replacement_generation?: number;
     pane_attempt_id?: string;
     launch_attempt_id?: string;
+    proven_unspawned_pane?: boolean;
     operational_state?: 'starting' | 'active' | 'dead' | 'stopped';
     launch_descriptor?: WorkerLaunchDescriptor;
+    /** CLI home of the account this worker's role names. Kept on the worker so a recovered worker gets the same home. */
+    cli_home?: CliHome;
 }
 export interface TeamScaleDownAttempt {
     /** Missing on older records, which cannot authorize instance-bound effects. */
@@ -422,6 +445,12 @@ export interface TeamConfig {
     team_state_root?: string;
     workspace_mode?: 'single' | 'worktree';
     worktree_mode?: 'disabled' | 'detached' | 'named';
+    /** Base branch of the pull requests of the team PR flow (OMC_TEAM_PR_FLOW=1 at start). Absent when the flow is off. */
+    pr_flow_base_branch?: string;
+    /** Track record switch decided at team start from OMC_TEAM_TRACK_RECORD=1. Absent in older teams: off. */
+    track_record_enabled?: boolean;
+    /** Stacked task bases (OMC_TEAM_STACK_BASE=1 at team start). Absent when the switch was off. Read by the process that completes a task. */
+    stack_base?: true;
     lifecycle_profile?: 'default' | 'linked_ralph';
     leader_pane_id: string | null;
     hud_pane_id: string | null;
@@ -637,8 +666,9 @@ export type ClaimTaskResult = {
     claimToken: string;
 } | {
     ok: false;
-    error: 'claim_conflict' | 'blocked_dependency' | 'task_not_found' | 'already_terminal' | 'worker_not_found';
+    error: 'claim_conflict' | 'blocked_dependency' | 'task_not_found' | 'already_terminal' | 'worker_not_found' | 'stack_base_unavailable';
     dependencies?: string[];
+    reason?: string;
 };
 /** Result of transitioning a task status */
 export type TransitionTaskResult = {

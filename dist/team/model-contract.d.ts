@@ -42,8 +42,15 @@ declare function getTrustedPrefixes(): string[];
 declare function isTrustedPrefix(resolvedPath: string): boolean;
 /** @deprecated Backward-compat shim; non-interactive shells should generally skip RC files. */
 export declare function shouldLoadShellRc(): boolean;
+/** Options of resolveCliBinaryPath; the defaults are the checks every other caller relies on. */
+export interface CliBinaryOptions {
+    /** The characters a name may have. The name goes to `where` or `which` as one argument, never to a shell. */
+    namePattern?: RegExp;
+    /** Warn when the resolved path is outside the trusted locations. Defaults to true. */
+    warnNonStandard?: boolean;
+}
 /** Resolve a CLI binary on PATH, reject untrusted locations, and cache the result. */
-export declare function resolveCliBinaryPath(binary: string): string;
+export declare function resolveCliBinaryPath(binary: string, options?: CliBinaryOptions): string;
 /** Clear the resolved CLI path cache so the next resolution re-probes PATH. */
 export declare function clearResolvedPathCache(): void;
 /** @deprecated Backward-compat shim retained for API compatibility. */
@@ -72,6 +79,7 @@ export declare function buildWorkerArgv(agentType: CliAgentType, config: WorkerL
 export declare function validateWorkerLaunchDescriptor(value: unknown): WorkerLaunchDescriptor;
 export declare function buildValidatedWorkerLaunchDescriptor(agentType: CliAgentType, config: WorkerLaunchConfig, appendedArgs?: readonly string[]): WorkerLaunchDescriptor;
 export declare function buildWorkerCommand(agentType: CliAgentType, config: WorkerLaunchConfig): string;
+export declare function withPrFlowEnv(env: NodeJS.ProcessEnv, prFlowBaseBranch: string | undefined): NodeJS.ProcessEnv;
 export declare function getWorkerEnv(teamName: string, workerName: string, agentType: CliAgentType, env?: NodeJS.ProcessEnv, role?: string): Record<string, string>;
 export declare function parseCliOutput(agentType: CliAgentType, rawOutput: string): string;
 /**

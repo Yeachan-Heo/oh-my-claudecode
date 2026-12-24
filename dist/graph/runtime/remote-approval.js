@@ -19,7 +19,7 @@
  *     in its own journal, so a forged decision file can only flip a
  *     human-approval node, exactly like typing y at the stdin prompt
  */
-import { existsSync, readdirSync, realpathSync } from "fs";
+import { closeSync, constants as fsConstants, existsSync, readdirSync, realpathSync, writeSync } from "fs";
 import { join } from "path";
 import { HumanAnswerInvalidError, checkHumanAnswer, storedFileValue, } from "../human-answer.js";
 import { assertSafeContainedFileName, linkOperationFileExclusively, readOperationFileNoFollow, withContainedSubdirectoryOperations, writeOperationFileAtomically, } from "./safe-fs.js";
@@ -33,6 +33,29 @@ const DEFAULT_TIMEOUT_POLICY = "denied";
 const DECISION_VALUES = new Set(["approved", "denied"]);
 const PENDING_COMPONENTS = [APPROVALS_DIR, PENDING_DIR];
 const DECISIONS_COMPONENTS = [APPROVALS_DIR, DECISIONS_DIR];
+/** One line per answer event of a run: recorded, refused, accepted or rejected. Lives in the approvals directory. */
+const ANSWER_LOG = "answers.log";
+/**
+ * Appends one answer event to the run's answer log. The log is an audit record: a failure to write it is not
+ * reported as a failed answer, because the decision itself was already decided by the first write.
+ */
+function logAnswerEvent(runDir, event) {
+    const line = `${JSON.stringify({ at: new Date().toISOString(), ...event })}\n`;
+    try {
+        withApprovalOperations(runDir, [APPROVALS_DIR], true, (operations) => {
+            const fd = operations.open(ANSWER_LOG, fsConstants.O_APPEND | fsConstants.O_CREAT | fsConstants.O_WRONLY, 0o600);
+            try {
+                writeSync(fd, line);
+            }
+            finally {
+                closeSync(fd);
+            }
+        });
+    }
+    catch {
+        // Best effort: see above.
+    }
+}
 /**
  * Approval artifacts live two components below the run directory, so the
  * nested traversal is the containment boundary: both `approvals` and its
@@ -164,7 +187,8 @@ export function createRemoteApprovalGate(options) {
             for (;;) {
                 const decision = readDecisionFile(runDir, request.activation_id);
                 if (decision !== null && !isAnswerDecision(decision)) {
-                    // Resolution observed: retire the pending artifact (best-effort).
+                    // Resolution observed: log the decision, approved or denied alike, then retire the pending artifact (best-effort).
+                    logAnswerEvent(runDir, { event: "accepted", run_id: request.run_id, activation_id: request.activation_id, decision: decision.decision });
                     retirePendingArtifact(runDir, request.activation_id);
                     return decision.decision;
                 }
@@ -265,10 +289,53 @@ export function writeApprovalDecision(runsRoot, runId, activationId, decision, d
         decided_at: new Date().toISOString(),
         ...(decidedBy !== undefined ? { decided_by: decidedBy } : {}),
     };
+    const ids = { run_id: runId, activation_id: activationId };
+    // The first decision stands, approved or denied: a whole-file exclusive link, so a second decision is refused and logged.
+    let existed = false;
     withApprovalOperations(runDir, DECISIONS_COMPONENTS, true, (operations) => {
-        writeOperationFileAtomically(operations, artifactFileName(activationId), `${JSON.stringify(record, null, 2)}\n`);
+        try {
+            linkOperationFileExclusively(operations, artifactFileName(activationId), `${JSON.stringify(record, null, 2)}\n`);
+        }
+        catch (error) {
+            if (error.code !== "EEXIST")
+                throw error;
+            existed = true;
+        }
     });
+    if (existed) {
+        logAnswerEvent(runDir, { event: "refused", ...ids, decision, reason: "already decided" });
+        throw new Error(`question "${activationId}" in run "${runId}" is already decided`);
+    }
+    logAnswerEvent(runDir, { event: "recorded", ...ids, decision });
     return record;
+}
+/**
+ * The approval decision already recorded for a gate, or null when there is none or it cannot be read.
+ * A human-ask answer is not an approval decision.
+ */
+export function readRecordedApprovalDecision(runsRoot, runId, activationId) {
+    try {
+        assertSafeContainedFileName(runId);
+        assertSafeContainedFileName(activationId);
+        if (!existsSync(join(runsRoot, runId)))
+            return null;
+        const decision = readDecisionFile(resolveRunDirHandle(runsRoot, runId), activationId);
+        return decision !== null && !isAnswerDecision(decision) ? decision.decision : null;
+    }
+    catch {
+        return null;
+    }
+}
+/** realpath of a path that exists, or null when it does not. Any other error still throws. */
+function realpathIfPresent(path) {
+    try {
+        return realpathSync(path);
+    }
+    catch (error) {
+        if (error.code === "ENOENT")
+            return null;
+        throw error;
+    }
 }
 function readPendingRecord(runDir, activationId) {
     try {
@@ -286,6 +353,15 @@ function readPendingRecord(runDir, activationId) {
  */
 export function createHumanAskPrompter(options) {
     const runDirFor = () => resolveRunDirHandle(options.runsRoot, options.runId);
+    // An accepted or rejected decision is logged once per prompter, not on every poll tick.
+    const logged = new Set();
+    const logOnce = (runDir, event, decidedAt) => {
+        const key = `${event.event}\n${event.activation_id}\n${decidedAt}`;
+        if (logged.has(key))
+            return;
+        logged.add(key);
+        logAnswerEvent(runDir, event);
+    };
     return {
         open(request, nowMs) {
             assertSafeContainedFileName(request.activation_id);
@@ -322,14 +398,24 @@ export function createHumanAskPrompter(options) {
             const decision = readDecisionFile(runDir, request.activation_id);
             if (decision === null || !isAnswerDecision(decision))
                 return null;
-            const roots = [realpathSync(options.projectRoot), realpathSync(runDir.path)];
+            // The roots writeHumanAnswer checked the answer against: the project root recorded when the question was opened.
+            // A resumed run may run from another directory, so the cwd of this process is not the same root.
+            const pending = readPendingRecord(runDir, request.activation_id);
+            // A recorded project root that no longer exists (a removed worktree) is not a root; the run directory still is.
+            const projectRoot = realpathIfPresent(pending?.project_root ?? options.projectRoot);
+            const roots = [...(projectRoot === null ? [] : [projectRoot]), realpathSync(runDir.path)];
+            const ids = { run_id: request.run_id, activation_id: request.activation_id };
             try {
-                return checkHumanAnswer(request.fields, decision.answer, storedFileValue(roots));
+                const answer = checkHumanAnswer(request.fields, decision.answer, storedFileValue(roots));
+                logOnce(runDir, { event: "accepted", ...ids }, decision.decided_at);
+                return answer;
             }
             catch (error) {
-                // A decision that fails validation is ignored, exactly like a malformed file.
-                if (error instanceof HumanAnswerInvalidError)
+                // A decision that fails validation is ignored, exactly like a malformed file, and the refusal is logged.
+                if (error instanceof HumanAnswerInvalidError) {
+                    logOnce(runDir, { event: "rejected", ...ids, reason: error.message }, decision.decided_at);
                     return null;
+                }
                 throw error;
             }
         },
@@ -366,8 +452,13 @@ export function writeHumanAnswer(options) {
     const alreadyAnswered = () => new Error(`question "${options.activationId}" in run "${options.runId}" is already answered`);
     // The first answer stands. Refused before anything is copied, so a second
     // answer never replaces the files the first answer points at.
+    const ids = { run_id: options.runId, activation_id: options.activationId };
+    const refused = () => {
+        logAnswerEvent(runDir, { event: "refused", ...ids, reason: "already answered" });
+        return alreadyAnswered();
+    };
     if (hasDecisionFile(runDir, options.activationId))
-        throw alreadyAnswered();
+        throw refused();
     const answer = publishAnswerFiles(runDir, options.activationId, checked, pending.publish ?? []);
     const record = {
         kind: "answer",
@@ -385,7 +476,7 @@ export function writeHumanAnswer(options) {
             }
             catch (error) {
                 if (error.code === "EEXIST")
-                    throw alreadyAnswered();
+                    throw refused();
                 throw error;
             }
         });
@@ -394,6 +485,7 @@ export function writeHumanAnswer(options) {
         removePublishedFiles(runDir, answer, pending.publish ?? []);
         throw error;
     }
+    logAnswerEvent(runDir, { event: "recorded", ...ids });
     return record;
 }
 /** True when the question already has a decision file of any content: the first one written stands. */

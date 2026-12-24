@@ -9,9 +9,9 @@
  * Modeled after oh-my-codex/src/team/team-ops.ts.
  */
 import type { TeamTaskStatus } from './contracts.js';
-import type { TeamTask, TeamTaskV2, TeamTaskClaim, TeamConfig, TeamManifestV2, WorkerInfo, WorkerStatus, WorkerHeartbeat, TeamEvent, TeamMailboxMessage, TeamMailbox, TaskApprovalRecord, ClaimTaskResult, TransitionTaskResult, ReleaseTaskClaimResult, RenewTaskClaimResult, TaskReadiness, TeamSummary, ShutdownAck, TeamMonitorSnapshotState, TaskRecoveryAdoptionProof, TaskRecoveryAdoptionResult, TaskRecoveryCheckpoint, TaskRecoveryRequeueResult, TaskRecoveryRequeueSidecar, TaskRecoveryCheckpointValidation, TeamTaskRecoveryReservation, RecoverDeadWorkerV2Error, RecoverDeadWorkerV2Result, RecoverDeadWorkerV2Warning } from './types.js';
+import type { TeamTask, TeamTaskV2, TeamTaskClaim, TeamConfig, TeamManifestV2, WorkerInfo, WorkerStatus, WorkerHeartbeat, TeamEvent, TeamMailboxMessage, TeamMailbox, TaskApprovalRecord, ClaimTaskResult, TransitionTaskResult, ReleaseTaskClaimResult, RenewTaskClaimResult, TaskReadiness, TeamSummary, ShutdownAck, TeamMonitorSnapshotState, TaskRecoveryAdoptionProof, TaskRecoveryAdoptionResult, TaskRecoveryCheckpoint, TaskRecoveryReleaseResult, TaskRecoveryRequeueResult, TaskRecoveryRequeueSidecar, TaskRecoveryCheckpointValidation, TeamTaskRecoveryReservation, RecoverDeadWorkerV2Error, RecoverDeadWorkerV2Result, RecoverDeadWorkerV2Warning } from './types.js';
 import { type PublishTaskRecoveryCheckpointInput } from './task-recovery-checkpoint.js';
-export type { TeamConfig, WorkerInfo, WorkerHeartbeat, WorkerStatus, TeamTask, TeamTaskV2, TeamTaskClaim, TeamManifestV2, TeamEvent, TeamMailboxMessage, TeamMailbox, TaskApprovalRecord, ClaimTaskResult, TransitionTaskResult, ReleaseTaskClaimResult, RenewTaskClaimResult, TaskReadiness, TeamSummary, ShutdownAck, TeamMonitorSnapshotState, TaskRecoveryAdoptionProof, TaskRecoveryAdoptionResult, TaskRecoveryCheckpoint, TaskRecoveryRequeueResult, TaskRecoveryRequeueSidecar, TaskRecoveryCheckpointValidation, TeamTaskRecoveryReservation, RecoverDeadWorkerV2Error, RecoverDeadWorkerV2Result, RecoverDeadWorkerV2Warning, };
+export type { TeamConfig, WorkerInfo, WorkerHeartbeat, WorkerStatus, TeamTask, TeamTaskV2, TeamTaskClaim, TeamManifestV2, TeamEvent, TeamMailboxMessage, TeamMailbox, TaskApprovalRecord, ClaimTaskResult, TransitionTaskResult, ReleaseTaskClaimResult, RenewTaskClaimResult, TaskReadiness, TeamSummary, ShutdownAck, TeamMonitorSnapshotState, TaskRecoveryAdoptionProof, TaskRecoveryAdoptionResult, TaskRecoveryCheckpoint, TaskRecoveryReleaseResult, TaskRecoveryRequeueResult, TaskRecoveryRequeueSidecar, TaskRecoveryCheckpointValidation, TeamTaskRecoveryReservation, RecoverDeadWorkerV2Error, RecoverDeadWorkerV2Result, RecoverDeadWorkerV2Warning, };
 export type { PublishTaskRecoveryCheckpointInput } from './task-recovery-checkpoint.js';
 /**
  * Result of an exact lookup in the canonical mailbox JSON file. This is a
@@ -71,6 +71,19 @@ export declare function teamReadTask(teamName: string, taskId: string, cwd: stri
 export declare function teamListTasks(teamName: string, cwd: string): Promise<TeamTask[]>;
 export declare function teamUpdateTask(teamName: string, taskId: string, updates: Record<string, unknown>, cwd: string): Promise<TeamTask | null>;
 export declare function teamClaimTask(teamName: string, taskId: string, workerName: string, expectedVersion: number | null, cwd: string): Promise<ClaimTaskResult>;
+/**
+ * Metadata a completed task records for the stacked tasks that start from its worker: the worker's HEAD as the completion
+ * commit. With auto-merge enabled the pending work is committed first. Work outside the overlay is never recorded as a base:
+ * only its reason is, and a dependent claim is refused with it. Completion itself still goes through. Shared by the transition
+ * and the CLI verdict write, so both record the same commit. Without the switch stored at team start nothing is checked, committed or recorded,
+ * as on dev.
+ */
+export declare function completionMetadataFor(teamName: string, cwd: string, ownerName: string): Promise<Record<string, unknown> | undefined>;
+/**
+ * Track record write for a finished task. The switch is decided at team start and stored in the config:
+ * worker processes never get OMC_TEAM_TRACK_RECORD. Shared by the status transition and the CLI verdict publish.
+ */
+export declare function recordTeamTrackRecordOutcome(teamName: string, cwd: string, owner: string, outcome: 'completed' | 'failed', durationMs: number): Promise<void>;
 export declare function teamTransitionTaskStatus(teamName: string, taskId: string, from: TeamTaskStatus, to: TeamTaskStatus, claimToken: string, cwd: string, terminalData?: {
     result?: string;
     error?: string;
@@ -87,6 +100,8 @@ export declare function teamRequeueRecoveredTask(teamName: string, cwd: string, 
     replacementGeneration: number;
     adoptionTokenHash: string;
 }): Promise<TaskRecoveryRequeueResult>;
+/** Runtime-owner-only: returns a task this recovery reserved to the queue when the recovery ends refused. */
+export declare function teamReleaseRecoveryReservation(teamName: string, cwd: string, taskId: string, recoveryId: string, workerName?: string): Promise<TaskRecoveryReleaseResult>;
 /** Runtime-owner-only continuation adoption; call before provider launch. */
 export declare function teamAdoptRecoveryReservations(teamName: string, cwd: string, taskIds: string[], workerName: string, proof: TaskRecoveryAdoptionProof, launchAttemptId?: string): Promise<TaskRecoveryAdoptionResult[]>;
 /**

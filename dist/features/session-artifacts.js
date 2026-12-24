@@ -97,7 +97,7 @@ export function sessionIdentity(target, entry) {
     else if (typeof message?.sessionId === 'string')
         sessionId = message.sessionId;
     const projectPath = typeof entry.cwd === 'string' ? entry.cwd : undefined;
-    if (target.sourceType === 'project-transcript' || target.sourceType === 'legacy-transcript') {
+    if (target.sourceType === 'project-transcript' || target.sourceType === 'legacy-transcript' || target.sourceType === 'session-archive') {
         return sessionId ? { sessionId, projectPath } : null;
     }
     // Never replace malformed or conflicting ownership fields with inferred ones.

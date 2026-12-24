@@ -1,10 +1,12 @@
 /**
- * `omc acp` - ACP client for external coding agents. Off unless OMC_ACP=1.
+ * `omc acp` - ACP client for external coding agents (off unless OMC_ACP=1), and `omc acp agent`,
+ * which serves OMC to an editor (off unless OMC_ACP_AGENT=1).
  *
  * Thin CLI adapter: the protocol lives in src/acp/.
  */
 import { resolve } from 'node:path';
 import { Command } from 'commander';
+import { getRuntimePackageVersion } from '../../lib/version.js';
 import { assertAcpEnabled, loadAcpConfig, resolveAgentSpec } from '../../acp/config.js';
 import { permissionContext } from '../../acp/permissions.js';
 import { sendControl } from '../../acp/control.js';
@@ -65,7 +67,7 @@ async function spawnTurn(alias, options) {
 }
 export function acpCommand() {
     const command = new Command('acp');
-    command.description('ACP client for external coding agents (requires OMC_ACP=1)');
+    command.description('ACP client for external coding agents (OMC_ACP=1); `agent` serves OMC to an editor (OMC_ACP_AGENT=1)');
     command
         .command('run <alias>')
         .description('Run one prompt on a configured ACP agent and print the reply')
@@ -92,6 +94,18 @@ export function acpCommand() {
         .action((target, options) => {
         assertAcpEnabled();
         console.log(JSON.stringify(resolveSessionTarget(options.cwd, target), null, 2));
+    });
+    command
+        .command('agent')
+        .description('Serve OMC to an editor over ACP on stdio (requires OMC_ACP_AGENT=1)')
+        .option('--status', 'Print the ACP status envelope and exit')
+        .option('--check', 'Check the SDK, the claude binary on PATH and the login, then exit')
+        .option('--json', 'Print --status or --check as JSON')
+        .version(getRuntimePackageVersion(), '-V, --version', 'Print the OMC version and exit')
+        .action(async (options) => {
+        // Loaded here, not at the top: the SDK and the session factory must not load for every omc command.
+        const { runAcpAgentCommand } = await import('../../acp/agent/command.js');
+        await runAcpAgentCommand(options);
     });
     command
         .command('sessions')

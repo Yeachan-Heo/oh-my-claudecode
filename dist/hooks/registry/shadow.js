@@ -17,13 +17,24 @@
 import { createHash } from 'crypto';
 import * as fs from 'fs';
 import * as path from 'path';
-import { validateWorkingDirectory, } from '../../lib/worktree-paths.js';
+import { fileURLToPath } from 'url';
 import { createHookDispatcher } from './dispatcher.js';
 import { buildHookRegistry } from './registry.js';
 /** Bounded in-process ring buffer: keep the most recent records only. */
 export const SHADOW_LOG_MAX_RECORDS = 500;
 /** Hard cap on time spent observing; the legacy path is never delayed beyond this. */
 const SHADOW_OBSERVATION_BUDGET_MS = 200;
+/**
+ * Bridge hook types whose installed entrypoint is not named `<hookType>.mjs`.
+ * `arg` picks one event out of a script registered for several (subagent-tracker).
+ */
+const ENTRYPOINT_BY_HOOK_TYPE = new Map([
+    ['pre-tool-use', { entrypoint: 'pre-tool-enforcer.mjs' }],
+    ['permission-request', { entrypoint: 'permission-handler.mjs' }],
+    ['post-tool-use', { entrypoint: 'post-tool-verifier.mjs' }],
+    ['subagent-start', { entrypoint: 'subagent-tracker.mjs', arg: 'start' }],
+    ['subagent-stop', { entrypoint: 'subagent-tracker.mjs', arg: 'stop' }],
+]);
 let cachedRegistry = null;
 const shadowBuffer = [];
 /** Feature flag: shadow comparison is opt-in and defaults off. */
@@ -46,9 +57,29 @@ export function decisionDigest(output) {
     };
     return createHash('sha256').update(JSON.stringify(shape)).digest('hex');
 }
+/**
+ * Nearest `hooks/hooks.json` at or above `moduleDir`. The depth to the plugin
+ * root differs per bundle (src/ and dist/ sit three levels below it, bridge/
+ * one level), so the search goes up instead of counting levels.
+ */
+export function findPluginHooksJson(moduleDir) {
+    let dir = path.resolve(moduleDir);
+    for (;;) {
+        const candidate = path.join(dir, 'hooks', 'hooks.json');
+        if (fs.existsSync(candidate))
+            return candidate;
+        const parent = path.dirname(dir);
+        if (parent === dir)
+            return null;
+        dir = parent;
+    }
+}
 function loadHooksJson() {
     try {
-        const raw = fs.readFileSync(path.join(validateWorkingDirectory(), 'hooks', 'hooks.json'), 'utf-8');
+        const file = findPluginHooksJson(path.dirname(fileURLToPath(import.meta.url)));
+        if (file === null)
+            return null;
+        const raw = fs.readFileSync(file, 'utf-8');
         const parsed = JSON.parse(raw);
         return parsed.hooks ?? null;
     }
@@ -70,7 +101,22 @@ export function resetShadowRegistryCache() {
 }
 /** Registry entries whose entrypoint maps to the given bridge hook type. */
 function entriesForHookType(registry, hookType) {
+    const mapped = ENTRYPOINT_BY_HOOK_TYPE.get(hookType);
+    if (mapped) {
+        return registry.filter((e) => e.entrypoint === mapped.entrypoint &&
+            (mapped.arg === undefined || e.args.includes(mapped.arg)));
+    }
     return registry.filter((e) => e.entrypoint === `${hookType}.mjs` || e.args.includes(hookType));
+}
+/**
+ * Dispatch input that selects the given entry: the dispatcher reads only the
+ * field its event uses, so the matcher token is carried in each field.
+ */
+function shadowInputFor(entry) {
+    if (entry.matcher === '*')
+        return {};
+    const token = entry.matcher.split('|')[0];
+    return { source: token, matcher: token, tool_name: token };
 }
 /**
  * Compare one legacy bridge execution against the registry dispatch for the
@@ -150,7 +196,7 @@ export async function runShadowObservation(hookType, legacyOutput, legacyDuratio
         if (event !== null) {
             const dispatcher = createHookDispatcher(registry, {});
             const dispatchResult = await Promise.race([
-                dispatcher.dispatch(event, {}),
+                dispatcher.dispatch(event, shadowInputFor(entries[0])),
                 new Promise((resolve) => setTimeout(() => resolve(null), SHADOW_OBSERVATION_BUDGET_MS)),
             ]);
             shadowDurationMs = performance.now() - started;

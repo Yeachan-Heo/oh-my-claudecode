@@ -6,7 +6,7 @@ import fs from 'fs/promises';
 import path from 'path';
 import { CACHE_EXPIRY_MS } from './constants.js';
 import { atomicWriteJson } from '../../lib/atomic-write.js';
-import { realpathSync } from 'fs';
+import { existsSync, realpathSync } from 'fs';
 import { findWorkspaceRoot, getGitTopLevel, getOmcRoot, getWorktreeProjectMemoryPath } from '../../lib/worktree-paths.js';
 import { lockPathFor, withFileLock } from '../../lib/file-lock.js';
 /**
@@ -29,19 +29,35 @@ export function normalizeProjectMemory(memory) {
     };
 }
 /**
+ * The file loadProjectMemory reads for a project: the per-directory file, or, outside git and without a
+ * workspace marker while that file is missing, the legacy shared file under the state root.
+ * Directories outside git used to share one <anchor>/.omc/project-memory.json; the shared file stays on disk.
+ */
+export function readableMemoryPath(projectRoot) {
+    const own = getMemoryPath(projectRoot);
+    if (existsSync(own) || getGitTopLevel(projectRoot) || findWorkspaceRoot(projectRoot))
+        return own;
+    const legacy = path.join(getOmcRoot(projectRoot), 'project-memory.json');
+    return existsSync(legacy) ? legacy : own;
+}
+/**
  * Load project memory from disk
  * Returns null if file doesn't exist or is invalid
  */
 export async function loadProjectMemory(projectRoot) {
-    const memoryPath = getMemoryPath(projectRoot);
+    const memoryPath = readableMemoryPath(projectRoot);
     let content;
     try {
         content = await fs.readFile(memoryPath, 'utf-8');
     }
     catch (_error) {
-        return loadLegacySharedMemory(projectRoot);
+        return null;
     }
-    return parseProjectMemory(content);
+    const memory = parseProjectMemory(content);
+    // The shared file may name another project; adopt it only for the project it names.
+    if (!memory || memoryPath === getMemoryPath(projectRoot))
+        return memory;
+    return canonicalPath(String(memory.projectRoot)) === canonicalPath(projectRoot) ? memory : null;
 }
 /** Parse and validate persisted project memory. Returns null when invalid. */
 function parseProjectMemory(content) {
@@ -67,30 +83,12 @@ function canonicalPath(p) {
     }
 }
 /**
- * Directories outside git used to share one <anchor>/.omc/project-memory.json.
- * Adopt that file only for the project it names, and only while the
- * per-directory file is missing. The shared file stays on disk.
- */
-async function loadLegacySharedMemory(projectRoot) {
-    if (getGitTopLevel(projectRoot) || findWorkspaceRoot(projectRoot))
-        return null;
-    let memory;
-    try {
-        const legacyPath = path.join(getOmcRoot(projectRoot), 'project-memory.json');
-        memory = parseProjectMemory(await fs.readFile(legacyPath, 'utf-8'));
-    }
-    catch {
-        return null;
-    }
-    if (!memory)
-        return null;
-    return canonicalPath(String(memory.projectRoot)) === canonicalPath(projectRoot) ? memory : null;
-}
-/**
  * Save project memory to disk
- * Creates .omc directory if it doesn't exist
+ * Creates .omc directory if it doesn't exist.
+ * With options.throwOnError, a failed write rejects instead of being swallowed, so callers that report a mutation can
+ * report the failure.
  */
-export async function saveProjectMemory(projectRoot, memory) {
+export async function saveProjectMemory(projectRoot, memory, options = {}) {
     const memoryPath = getMemoryPath(projectRoot);
     const omcDir = path.dirname(memoryPath);
     try {
@@ -100,6 +98,8 @@ export async function saveProjectMemory(projectRoot, memory) {
         await atomicWriteJson(memoryPath, memory);
     }
     catch (error) {
+        if (options.throwOnError)
+            throw error;
         // Silently fail - we don't want to break the session
         console.error('Failed to save project memory:', error);
     }

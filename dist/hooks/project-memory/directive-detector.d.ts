@@ -15,9 +15,11 @@ export declare function detectDirectivesFromMessage(message: string): UserDirect
 export declare function inferDirectiveFromPattern(commandHistory: string[], threshold?: number): UserDirective | null;
 /**
  * Add directive if not duplicate
+ *
+ * Expired directives are dropped first, so they neither block a duplicate nor count toward the limit.
  */
-export declare function addDirective(directives: UserDirective[] | null | undefined, newDirective: UserDirective): UserDirective[];
+export declare function addDirective(directives: UserDirective[] | null | undefined, newDirective: UserDirective, now?: number): UserDirective[];
 /**
  * Format directives for context injection
  */
-export declare function formatDirectivesForContext(directives: UserDirective[]): string;
+export declare function formatDirectivesForContext(directives: UserDirective[], now?: number): string;

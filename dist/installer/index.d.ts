@@ -122,6 +122,7 @@ export type HookGroup = {
     hooks: HookEntry[];
 };
 export declare function provisionStandaloneStateLockBridge(packageDir: string, targetPath: string): void;
+export declare function provisionStandaloneEscalationStartBridge(packageDir: string, targetPath: string): void;
 export declare function mergeHookGroups(eventType: string, existingGroups: HookGroup[], newOmcGroups: HookGroup[], options: {
     force?: boolean;
     forceHooks?: boolean;

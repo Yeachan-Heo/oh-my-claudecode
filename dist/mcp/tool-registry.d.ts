@@ -19,6 +19,11 @@ import { z } from 'zod';
 export interface ToolDef {
     name: string;
     description: string;
+    /**
+     * The description that changes while the server runs. ListTools calls it on each request and falls back to
+     * `description`. The field stays a plain string so the tool can be copied by spread (tagCategory).
+     */
+    describe?: () => string;
     category?: ToolCategory;
     annotations?: {
         readOnlyHint?: boolean;
@@ -42,6 +47,15 @@ export interface ToolDef {
 export declare function buildAllTools(env?: OptInEnv): ToolDef[];
 /** All tools of the standalone server, read from process.env when the module loads. */
 export declare const allTools: ToolDef[];
+/**
+ * Names of the built-in tools: every opt-in group, the switch-gated tools included, the loaded custom tools left out.
+ * A custom tool may not take one of these names.
+ *
+ * The switches are not listed by hand. The registry is built with every OMC_ key it reads set to 1: a pass that reads a
+ * key not set yet sets it and builds again, until a pass reads no new key. So a switch the registry reads is reserved as
+ * soon as it exists.
+ */
+export declare function builtinToolNames(): Set<string>;
 /** Tools currently enabled for standalone ListTools after OMC_DISABLE_TOOLS filtering. */
 export declare function getEnabledTools(envValue?: string, tools?: ToolDef[]): ToolDef[];
 /** The exact payload returned by the ListTools MCP handler. */

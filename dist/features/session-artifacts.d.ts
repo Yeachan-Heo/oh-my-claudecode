@@ -1,6 +1,6 @@
 export interface SessionTarget {
     filePath: string;
-    sourceType: 'project-transcript' | 'legacy-transcript' | 'omc-session-summary' | 'omc-session-replay';
+    sourceType: 'project-transcript' | 'legacy-transcript' | 'session-archive' | 'omc-session-summary' | 'omc-session-replay';
     fileSessionId?: string;
     artifactProject?: string;
 }

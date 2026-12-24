@@ -15,6 +15,11 @@ export declare function getGlobalSkillsDirCandidates(): string[];
 export declare const GLOBAL_SKILLS_DIR: string;
 /** Project-level skills subdirectory */
 export declare const PROJECT_SKILLS_SUBDIR: ".omc/skills";
+/**
+ * Whether skills stored in the project are used for matching.
+ * OMC_TRUST_PROJECT_SKILLS=0, false, off or no (any case, surrounding spaces ignored) turns them off; any other value keeps them on.
+ */
+export declare function trustProjectSkills(): boolean;
 /** Project-level compatibility skills subdirectory (read-only compatibility source) */
 export declare const PROJECT_AGENT_SKILLS_SUBDIR: string;
 /** Maximum recursion depth for skill file discovery */

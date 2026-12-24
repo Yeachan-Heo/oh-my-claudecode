@@ -10,6 +10,7 @@ import { randomBytes } from 'crypto';
 import { existsSync, lstatSync, readdirSync, readFileSync, statSync, unlinkSync } from 'fs';
 import { join, posix, resolve } from 'path';
 import { z } from 'zod';
+import { isOffRecordEgress } from '../../../scripts/lib/off-record-gate.mjs';
 import { atomicWriteJsonSync, ensureDirSync } from '../../lib/atomic-write.js';
 import { getOmcRoot } from '../../lib/worktree-paths.js';
 import { redactTokens } from '../../notifications/redact.js';
@@ -51,6 +52,13 @@ const manifestSchema = z
     crons: z.array(cronSchema).optional(),
 })
     .strict();
+/**
+ * The pathname a cron path names, as a request to it carries it: the query and the fragment are not part of the path a
+ * cron guard compares. The path is read after a fixed origin, so `//tasks` stays a path and `/a/../tasks` resolves.
+ */
+export function cronPathname(path) {
+    return new URL(`http://cron${path}`).pathname;
+}
 /** Parses artifact.json. Unknown keys are refused, so a misspelled field never drops silently. */
 export function parseArtifactManifest(json) {
     const parsed = manifestSchema.safeParse(json);
@@ -107,7 +115,7 @@ export function contentTypeFor(path) {
 const MAX_FILE_BYTES = 25 * 1024 * 1024;
 const MAX_TOTAL_BYTES = 100 * 1024 * 1024;
 /** Names of files that hold secrets by convention. They are refused wherever they sit in the folder. */
-const SECRET_NAME = /^(\.env(\..+)?|\.npmrc|id_(rsa|ed25519|ecdsa).*|.*\.pem)$/;
+const SECRET_NAME = /^(\.env(\..+)?|\.npmrc|id_(rsa|ed25519|ecdsa).*|.*\.pem)$/i;
 /** Folders of version history, tool state and keys. They are refused wherever they sit in the folder. */
 const REFUSED_FOLDER = new Set(['.git', '.omc', '.ssh']);
 /** Refuses a text file in which the key-shape redaction would change anything. The message never shows the token. */
@@ -136,7 +144,7 @@ export function collectArtifactFiles(root) {
             if (entry.isSymbolicLink())
                 throw new Error(`${path} is a symbolic link; symbolic links are not published.`);
             if (entry.isDirectory()) {
-                if (REFUSED_FOLDER.has(entry.name))
+                if (REFUSED_FOLDER.has(entry.name.toLowerCase()))
                     throw new Error(`${path} is a ${entry.name} folder and is not published.`);
                 walk(full, path);
                 continue;
@@ -268,6 +276,9 @@ function splitFiles(all, manifest) {
 }
 /** Publishes one folder through `args.provider`. Every refusal happens before the provider is called. */
 export async function publishArtifact(args, deps) {
+    if (isOffRecordEgress({ sessionId: process.env.CLAUDE_CODE_SESSION_ID })) {
+        throw new Error('This session is off-record: nothing is published.');
+    }
     if (args.confirm_public !== true) {
         throw new Error('artifact_publish makes the files public: anyone with the link can open them. Set confirm_public to true to confirm.');
     }

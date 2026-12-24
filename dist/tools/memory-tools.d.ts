@@ -23,10 +23,17 @@ export declare const projectMemoryAddDirectiveTool: ToolDefinition<{
     directive: z.ZodString;
     context: z.ZodOptional<z.ZodString>;
     priority: z.ZodOptional<z.ZodEnum<['high', 'normal']>>;
+    ttl: z.ZodOptional<z.ZodString>;
+    expiresAt: z.ZodOptional<z.ZodNumber>;
+    workingDirectory: z.ZodOptional<z.ZodString>;
+}>;
+export declare const projectMemoryRemoveDirectiveTool: ToolDefinition<{
+    id: z.ZodString;
     workingDirectory: z.ZodOptional<z.ZodString>;
 }>;
 /**
- * All memory tools for registration
+ * Memory tools of the default registry. projectMemoryRemoveDirectiveTool is not here: it is registered only by the
+ * opt-in memory-directives group (see opt-in-tools.ts).
  */
 export declare const memoryTools: (ToolDefinition<{
     section: z.ZodOptional<z.ZodEnum<["all", "techStack", "build", "conventions", "structure", "notes", "directives"]>>;
@@ -43,5 +50,7 @@ export declare const memoryTools: (ToolDefinition<{
     directive: z.ZodString;
     context: z.ZodOptional<z.ZodString>;
     priority: z.ZodOptional<z.ZodEnum<["high", "normal"]>>;
+    ttl: z.ZodOptional<z.ZodString>;
+    expiresAt: z.ZodOptional<z.ZodNumber>;
     workingDirectory: z.ZodOptional<z.ZodString>;
 }>)[];

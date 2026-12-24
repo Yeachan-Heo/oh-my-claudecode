@@ -24,6 +24,11 @@ interface MatchOptions {
  */
 export declare function matchSkills(prompt: string, skills: SkillInput[], options?: MatchOptions): MatchResult[];
 /**
+ * Opt-in strict fragment rules for fuzzy trigger matching (OMC_SKILL_STRICT_FUZZY=1).
+ * Off by default: the containment check keeps the previous rule.
+ */
+export declare function isStrictFuzzyEnabled(): boolean;
+/**
  * Fuzzy string matching using Levenshtein distance
  * Returns confidence score 0-100
  */

@@ -45,3 +45,9 @@ export const KNOWN_AGENT_NAMES = [
     'critic',
     'documentSpecialist',
 ];
+/** Environment variable that points a CLI provider at its home directory, per provider. Only these providers accept a role `account`. */
+export const CLI_HOME_VARIABLE_BY_PROVIDER = {
+    codex: 'CODEX_HOME',
+};
+/** Id of a `team.accounts` entry: 1 to 64 letters, digits, `_` or `-`, starting with a letter or digit. */
+export const TEAM_CLI_ACCOUNT_ID = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/;

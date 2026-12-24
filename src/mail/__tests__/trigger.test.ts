@@ -90,7 +90,7 @@ function holdLease(trigger: MailTrigger): void {
 async function mailboxPoll(root: string, trigger: MailTrigger, entries: Array<{ id: number }>): Promise<void> {
   writeFileSync(join(root, 'envelopes.json'), listing(entries));
   holdLease(trigger);
-  const envelopes = parseEnvelopeList(await runHimalaya(['envelope', 'list', '--page-size', '100', '--has-attachment', '--json']));
+  const envelopes = parseEnvelopeList(await runHimalaya(['envelope', 'list', '--page-size', '100', '--has-attachment', '--json'])).envelopes;
   await runTriggerPoll(trigger, envelopes, runHimalaya);
 }
 
@@ -239,7 +239,7 @@ describe('mail trigger', () => {
     writeMessage(2, [`From: szef@firma.pl`, 'Subject: Zrób kopię', fresh()], 'Zrób kopię proszę.');
     verified();
     holdLease(trigger);
-    const envelopes = parseEnvelopeList(await runHimalaya(['envelope', 'list', '--page-size', '100', '--has-attachment', '--json']));
+    const envelopes = parseEnvelopeList(await runHimalaya(['envelope', 'list', '--page-size', '100', '--has-attachment', '--json'])).envelopes;
     await runTriggerPoll(trigger, envelopes, runHimalaya);
     await waitFor(() => callsOf(root).includes('message read 2 --raw'));
     expect(callsOf(root).some((call) => call.startsWith('message read 1 '))).toBe(false);

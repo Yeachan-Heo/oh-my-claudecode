@@ -204,6 +204,8 @@ export interface PluginConfig {
     externalModels?: ExternalModelsConfig;
     delegationRouting?: DelegationRoutingConfig;
     team?: TeamConfigBlock;
+    modelProfiles?: Record<string, ModelProfileConfig>;
+    activeModelProfile?: string;
     autopilot?: AutopilotConfigBlock;
     planOutput?: {
         /** Relative directory for generated plan artifacts. Default: .omc/plans */
@@ -238,6 +240,8 @@ export interface PluginConfig {
         maxFiles?: number;
         /** Maximum directory depth to scan. Default: 4 */
         maxDepth?: number;
+        /** Leave symbolic links out of the map instead of following them. Default: false */
+        skipSymlinks?: boolean;
     };
     guards?: {
         factcheck?: {
@@ -454,6 +458,8 @@ export interface TeamRoleAssignmentSpec {
     /** Tier name ('HIGH' | 'MEDIUM' | 'LOW') or explicit model ID. */
     model?: TeamRoleTier | string;
     agent?: KnownAgentName;
+    /** Id of a `team.accounts` entry (type `cli`) whose directory is the CLI home of this role's worker. Providers in CLI_HOME_VARIABLE_BY_PROVIDER only. */
+    account?: string;
     /** Reasoning effort level per provider. Codex: low|medium|high|xhigh|max|ultra; Claude: low|medium|high|xhigh|max; Antigravity: low|medium|high|max; Grok: none|minimal|low|medium|high|xhigh|max. Not allowed on orchestrator. */
     reasoningEffort?: string;
 }
@@ -476,12 +482,46 @@ export interface TeamOpsConfig {
      */
     multiplexer?: 'tmux' | 'herdr';
 }
+/** Environment variable that points a CLI provider at its home directory, per provider. Only these providers accept a role `account`. */
+export declare const CLI_HOME_VARIABLE_BY_PROVIDER: Partial<Record<TeamRoleProvider, string>>;
+/** Id of a `team.accounts` entry: 1 to 64 letters, digits, `_` or `-`, starting with a letter or digit. */
+export declare const TEAM_CLI_ACCOUNT_ID: RegExp;
+/** A CLI account: its id and the home directory of that CLI. */
+export interface TeamCliAccount {
+    id: string;
+    type: 'cli';
+    key: {
+        dir: string;
+    };
+}
 /** `team` config block in PluginConfig. */
 export interface TeamConfigBlock {
     ops?: TeamOpsConfig;
+    accounts?: TeamCliAccount[];
     roleRouting?: Partial<Record<CanonicalTeamRole, TeamRoleAssignmentSpec>> & {
         orchestrator?: OrchestratorSpec;
     };
+}
+/**
+ * Named model profile (`modelProfiles.<name>`). Its agent, tier and team
+ * routing values are layered over the base config when the profile is active.
+ */
+export interface ModelProfileConfig {
+    /** Main-loop model. Read only by `omc launch --model-profile`. */
+    main?: string;
+    routing?: {
+        tierModels?: NonNullable<PluginConfig['routing']>['tierModels'];
+    };
+    agents?: PluginConfig['agents'];
+    team?: {
+        roleRouting?: TeamConfigBlock['roleRouting'];
+    };
+}
+/** CLI home of a role's worker: the variable and the directory of the account that the role uses. */
+export interface CliHome {
+    account: string;
+    variable: string;
+    dir: string;
 }
 /** Concrete resolved per-role assignment stored in `TeamConfig.resolved_routing`. */
 export interface RoleAssignment {
@@ -490,4 +530,6 @@ export interface RoleAssignment {
     model: string;
     agent: KnownAgentName;
     reasoningEffort?: string;
+    /** Set only for a primary assignment whose role names an account. The Claude fallback never has one. */
+    cliHome?: CliHome;
 }

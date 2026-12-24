@@ -116,9 +116,10 @@ export function normalizeHookInput(raw, hookType) {
     if (isAlreadyCamelCase(rawObj)) {
         const passthrough = filterPassthrough(rawObj, hookType);
         // Resolve worktree-mismatched transcript paths (issue #1094)
-        if (passthrough.transcript_path) {
+        if (typeof passthrough.transcript_path === 'string' && passthrough.transcript_path) {
             passthrough.transcript_path = resolveTranscriptPath(passthrough.transcript_path, rawObj.directory);
         }
+        const hookEventName = rawObj.hookEventName;
         return {
             sessionId: rawObj.sessionId,
             toolName: rawObj.toolName,
@@ -128,6 +129,7 @@ export function normalizeHookInput(raw, hookType) {
             prompt: rawObj.prompt,
             message: rawObj.message,
             parts: rawObj.parts,
+            ...(hookEventName !== undefined ? { hookEventName } : {}),
             ...passthrough,
         };
     }
@@ -140,9 +142,11 @@ export function normalizeHookInput(raw, hookType) {
     const input = (parsed.success ? parsed.data : raw);
     const extraFields = filterPassthrough(input, hookType);
     // Resolve worktree-mismatched transcript paths (issue #1094)
-    if (extraFields.transcript_path) {
-        extraFields.transcript_path = resolveTranscriptPath(extraFields.transcript_path, (input.cwd ?? input.directory));
+    if (typeof extraFields.transcript_path === 'string' && extraFields.transcript_path) {
+        const cwd = input.cwd ?? input.directory;
+        extraFields.transcript_path = resolveTranscriptPath(extraFields.transcript_path, typeof cwd === 'string' ? cwd : undefined);
     }
+    const hookEventName = input.hook_event_name ?? input.hookEventName;
     return {
         sessionId: input.session_id ?? input.sessionId,
         toolName: input.tool_name ?? input.toolName,
@@ -153,6 +157,7 @@ export function normalizeHookInput(raw, hookType) {
         prompt: input.prompt,
         message: input.message,
         parts: input.parts,
+        ...(hookEventName !== undefined ? { hookEventName } : {}),
         // Pass through extra fields with sensitivity filtering
         ...extraFields,
     };

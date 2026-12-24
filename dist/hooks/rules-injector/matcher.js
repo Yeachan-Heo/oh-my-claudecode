@@ -6,7 +6,7 @@
  * Ported from oh-my-opencode's rules-injector hook.
  */
 import { createHash } from 'crypto';
-import { relative } from 'path';
+import { isAbsolute, relative } from 'path';
 import vm from 'vm';
 /**
  * Simple glob pattern matcher.
@@ -147,7 +147,7 @@ function matchExpandedGlob(pattern, filePath) {
 /**
  * The first glob of `globs` that matches the file, as `glob: <pattern>`, or undefined when none does.
  */
-function matchingGlob(globs, currentFilePath, projectRoot) {
+function matchingGlob(globs, currentFilePath, projectRoot, excludeOutsideRoot) {
     const patterns = Array.isArray(globs) ? globs : [globs];
     if (patterns.length === 0)
         return undefined;
@@ -156,6 +156,10 @@ function matchingGlob(globs, currentFilePath, projectRoot) {
         : currentFilePath;
     // Normalize path separators to forward slashes for matching
     const normalizedPath = relativePath.replace(/\\/g, '/');
+    // A project rule's globs do not match a file outside its project root (its relative path starts with `..` or is absolute).
+    // A user-level rule keeps the relative path it always had.
+    if (excludeOutsideRoot && projectRoot && (normalizedPath === '..' || normalizedPath.startsWith('../') || isAbsolute(relativePath)))
+        return undefined;
     for (const pattern of patterns) {
         if (matchGlob(pattern, normalizedPath)) {
             return `glob: ${pattern}`;
@@ -179,7 +183,7 @@ export function shouldApplyRule(metadata, currentFilePath, projectRoot) {
     if (!globs) {
         return { applies: false };
     }
-    const reason = matchingGlob(globs, currentFilePath, projectRoot);
+    const reason = matchingGlob(globs, currentFilePath, projectRoot, true);
     return reason ? { applies: true, reason } : { applies: false };
 }
 /** Characters of the text a content condition reads; a longer text is cut before matching. */
@@ -249,7 +253,7 @@ export function matchContentRules(rules, input) {
             continue;
         // Globs filter only a call that names a file: a call without one (Bash, final-text) is not filtered by them.
         const { globs } = metadata;
-        if (globs !== undefined && hasGlobPatterns(globs) && input.filePath && !matchingGlob(globs, input.filePath, rule.projectRoot))
+        if (globs !== undefined && hasGlobPatterns(globs) && input.filePath && !matchingGlob(globs, input.filePath, rule.projectRoot, !rule.userLevel))
             continue;
         const budgetMs = Math.min(CONTENT_RULE_TIMEOUT_MS, CONTENT_CALL_TIMEOUT_MS - spentMs);
         if (budgetMs < 1) {

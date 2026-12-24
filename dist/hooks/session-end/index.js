@@ -7,13 +7,20 @@ import { buildConfigFromEnv, getEnabledPlatforms, getNotificationConfig } from '
 import { cleanupBridgeSessions } from '../../tools/python-repl/bridge-manager.js';
 import { resolveToWorktreeRoot, getOmcRoot, validateSessionId, isValidTranscriptPath, resolveSessionStatePaths, withProjectIdentifierScope } from '../../lib/worktree-paths.js';
 import { SESSION_END_MODE_STATE_FILES, SESSION_METRICS_MODE_FILES } from '../../lib/mode-names.js';
+import { presenceProfileForState, presenceProfilesConfigured } from '../../lib/presence.js';
 import { canClearStateForSession, clearModeStateFile, clearStateFileLockedIf, readModeStateWithMeta } from '../../lib/mode-state-io.js';
-import { completeForegroundCleanup, completeForegroundCleanupAndSealCore, prepareCoreManifest, readSessionEndJob } from './cleanup-manifest.js';
+import { completeForegroundCleanup, completeForegroundCleanupAndSealCore, prepareSessionEndManifest, readSessionEndJob } from './cleanup-manifest.js';
 import { planChainEnqueue } from './chain-enqueuer.js';
 import { spawnSessionEndWorker } from './worker.js';
+import { currentProcessStartIdentity, PROCESS_START_PROBE_TIMEOUT_MS } from '../../team/team-owner-epoch.js';
+import { teamTransitionHostPid, teamTransitionMarkerPath, teamTransitionRoot } from './team-leader-transition.js';
+import { replayFileName } from '../subagent-tracker/session-replay.js';
 import { AGENT_YIELD_DIRS, agentResultRetentionDays, removeEndingSessionAgentState, sweepAgentResults, } from './agent-result-retention.js';
 import { getSessionEndStalePrdWarning } from '../ralph/stale-prd.js';
+import { pruneReportMetricFiles, removeSessionReportMetrics } from '../../../scripts/lib/report-metric.mjs';
+import { isOffRecordEgress } from '../../../scripts/lib/off-record-gate.mjs';
 import { isValidTeamInstanceId, isValidLeaderSessionId } from '../../team/types.js';
+import { recordSkillCuratorSessionEnd } from '../learner/curator.js';
 import { sweepTempCleanup } from '../../../scripts/lib/temp-tracker.mjs';
 const SESSION_STARTED_MARKER_FILE = 'session-started.json';
 const DEFAULT_SESSION_END_CLEANUP_BUDGET_MS = 2_000;
@@ -306,6 +313,9 @@ export function cleanupTransientState(directory, endingSessionId) {
         try {
             const stateFiles = fs.readdirSync(stateDir);
             for (const file of stateFiles) {
+                // With an ending session id, only that session's replay log is transient; other sessions' logs stay.
+                if (endingSessionId && file.startsWith('agent-replay-') && file !== replayFileName(endingSessionId))
+                    continue;
                 if (transientPatterns.some(p => p.test(file))) {
                     try {
                         fs.unlinkSync(path.join(stateDir, file));
@@ -354,7 +364,13 @@ export function cleanupTransientState(directory, endingSessionId) {
                 /^hud-call-counts\.json$/,
                 /^\.hud-call-counts\.json\.tmp\./,
                 /^hud-call-counts\.json\.rollback\./,
+                // Finalize gate markers: the armed session marker and its per-HEAD block counter.
+                /^finalize-required\.json$/,
+                /^finalize-gate\.json$/,
             ];
+            // Directories of the ending session only: the pending subagent questions (scripts/lib/subagent-need.mjs), one file per
+            // agent. These are removed with their contents; the file patterns above remove files only.
+            const endingSessionDirPatterns = [/^subagent-need$/];
             const isEndingSession = (sid) => typeof endingSessionId === 'string'
                 && endingSessionId.length > 0
                 && sid === endingSessionId;
@@ -366,12 +382,25 @@ export function cleanupTransientState(directory, endingSessionId) {
                         const stat = fs.statSync(sessionDir);
                         if (!stat.isDirectory())
                             continue;
+                        // report_metric charts (see scripts/lib/report-metric.mjs): the ending session's go with it, and files not written
+                        // for 14 days go in every session.
+                        if (isEndingSession(sid))
+                            removeSessionReportMetrics(sessionDir);
+                        pruneReportMetricFiles(sessionDir, Date.now());
                         const activePatterns = isEndingSession(sid)
                             ? [...crossSessionSafePatterns, ...endingSessionOnlyPatterns]
                             : crossSessionSafePatterns;
+                        const activeDirPatterns = isEndingSession(sid) ? endingSessionDirPatterns : [];
                         const sessionFiles = fs.readdirSync(sessionDir);
                         for (const file of sessionFiles) {
-                            if (activePatterns.some(p => p.test(file))) {
+                            if (activeDirPatterns.some(p => p.test(file))) {
+                                try {
+                                    fs.rmSync(path.join(sessionDir, file), { recursive: true, force: true });
+                                    filesRemoved++;
+                                }
+                                catch (_error) { /* ignore */ }
+                            }
+                            else if (activePatterns.some(p => p.test(file))) {
                                 try {
                                     fs.unlinkSync(path.join(sessionDir, file));
                                     filesRemoved++;
@@ -540,8 +569,8 @@ export function cleanupModeStates(directory, sessionId) {
  * Without this, the HUD keeps showing stale mode/mission info after session end.
  *
  * When sessionId is provided, only removes missions whose source is 'session'
- * and whose id contains the sessionId. When sessionId is omitted, removes all
- * session-sourced missions.
+ * and whose id is `session:<sessionId>` or starts with `session:<sessionId>:`.
+ * When sessionId is omitted, removes all session-sourced missions.
  */
 export function cleanupMissionState(directory, sessionId) {
     const missionStatePath = path.join(getOmcRoot(directory), 'state', 'mission-state.json');
@@ -562,7 +591,7 @@ export function cleanupMissionState(directory, sessionId) {
             // If sessionId provided, only remove missions for this session
             if (sessionId) {
                 const missionId = typeof mission.id === 'string' ? mission.id : '';
-                return !(missionId === `session:${sessionId}` || missionId.startsWith(`session:${sessionId}:`) || missionId.endsWith(`-${sessionId}`));
+                return !(missionId === `session:${sessionId}` || missionId.startsWith(`session:${sessionId}:`));
             }
             // No sessionId: remove all session-sourced missions
             return false;
@@ -661,10 +690,99 @@ export async function findSessionOwnedTeams(directory, sessionId) {
     }
     return [...teamNames];
 }
-export async function cleanupSessionOwnedTeams(directory, sessionId, initialTeamNames = []) {
+// /clear and /resume end the leader session, and a new session continues the same workflow in the same pane: a team of this leader keeps running.
+const TEAM_KEEPING_SESSION_END_REASONS = new Set(['clear', 'resume']);
+// The marker is written by the SessionEnd hook of a /clear or /resume (team-leader-transition.ts). The SessionStart of the successor
+// session hands the team over. A marker older than this does not act.
+const TEAM_TRANSITION_MAX_AGE_MS = 30 * 60_000;
+// A SessionStart that finds teams of another leader but no marker waits this long in total for the SessionEnd of its host.
+const TEAM_TRANSITION_MARKER_WAIT_MS = 500;
+const TEAM_TRANSITION_MARKER_POLL_MS = 50;
+/**
+ * SessionStart side, source clear or resume: moves the teams of the ending session to this session when the marker names
+ * this host, its start identity and its age are current. A consumed marker acts at most once; a marker that cannot be checked
+ * because the host start probe failed stays for a later SessionStart.
+ */
+async function hasTeamLedByOtherSession(directory, sessionId) {
+    const teamRoot = path.join(getOmcRoot(directory), 'state', 'team');
+    if (!fs.existsSync(teamRoot))
+        return false;
+    const { teamReadConfig } = await import('../../team/team-ops.js');
+    for (const entry of fs.readdirSync(teamRoot, { withFileTypes: true })) {
+        if (!entry.isDirectory())
+            continue;
+        try {
+            const owner = extractConfigOwnerSessionId(await teamReadConfig(entry.name, directory));
+            if (typeof owner === 'string' && owner !== sessionId)
+                return true;
+        }
+        catch {
+            // An unreadable team is not a hand-over candidate.
+        }
+    }
+    return false;
+}
+async function waitForTransitionMarker(markerPath) {
+    const deadline = Date.now() + TEAM_TRANSITION_MARKER_WAIT_MS;
+    for (let remaining = deadline - Date.now(); remaining > 0 && !fs.existsSync(markerPath); remaining = deadline - Date.now()) {
+        await new Promise((resolve) => setTimeout(resolve, Math.min(TEAM_TRANSITION_MARKER_POLL_MS, remaining)));
+    }
+}
+export async function rebindSessionOwnedTeamsOnTransition(directory, sessionId, source) {
+    if (source !== 'clear' && source !== 'resume')
+        return [];
+    const root = teamTransitionRoot(directory);
+    const hostPid = teamTransitionHostPid();
+    const markerPath = teamTransitionMarkerPath(root, hostPid);
+    if (!fs.existsSync(markerPath)) {
+        // Nothing to hand over unless a team of another leader exists; only then can the SessionEnd of the host still be writing.
+        if (!(await hasTeamLedByOtherSession(root, sessionId)))
+            return [];
+        await waitForTransitionMarker(markerPath);
+        if (!fs.existsSync(markerPath))
+            return [];
+    }
+    // The probe comes before the marker is read and removed: a probe that fails keeps the marker for a later SessionStart of this host.
+    const hostStartedAt = currentProcessStartIdentity(hostPid, PROCESS_START_PROBE_TIMEOUT_MS);
+    if (!hostStartedAt)
+        return [];
+    let parsed = null;
+    try {
+        parsed = JSON.parse(fs.readFileSync(markerPath, 'utf8'));
+    }
+    catch {
+        parsed = null;
+    }
+    fs.rmSync(markerPath, { force: true });
+    const marker = parsed;
+    if (!marker || marker.schema_version !== 1 || marker.reason !== source
+        || typeof marker.session_id !== 'string' || marker.session_id === sessionId
+        || marker.host_pid !== hostPid || marker.host_started_at !== hostStartedAt
+        || typeof marker.created_at !== 'string')
+        return [];
+    const ageMs = Date.now() - Date.parse(marker.created_at);
+    if (!Number.isFinite(ageMs) || ageMs < 0 || ageMs > TEAM_TRANSITION_MAX_AGE_MS)
+        return [];
+    const predecessorSessionId = marker.session_id;
+    const { rebindTeamLeaderSession } = await import('../../team/monitor.js');
+    const moved = [];
+    for (const teamName of await findSessionOwnedTeams(root, predecessorSessionId)) {
+        try {
+            if (await rebindTeamLeaderSession(teamName, root, predecessorSessionId, sessionId))
+                moved.push(teamName);
+        }
+        catch {
+            // The team keeps its previous owner; that owner's cleanup preserves it on a keeping reason.
+        }
+    }
+    return moved;
+}
+export async function cleanupSessionOwnedTeams(directory, sessionId, initialTeamNames = [], reason) {
     const attempted = [];
     const cleaned = [];
     const failed = [];
+    if (reason !== undefined && TEAM_KEEPING_SESSION_END_REASONS.has(reason))
+        return { attempted, cleaned, failed };
     const discoveredTeamNames = await findSessionOwnedTeams(directory, sessionId);
     const teamNames = [
         ...new Set([...initialTeamNames, ...discoveredTeamNames]
@@ -777,10 +895,11 @@ export function exportSessionSummary(directory, metrics) {
         // Ignore write errors
     }
 }
-export async function cleanupSessionPython(directory, sessionId) {
-    const manifest = prepareCoreManifest(directory, sessionId, {});
-    const transcriptPath = typeof manifest?.actions['python-cleanup'].payload.transcriptPath === 'string'
-        ? manifest.actions['python-cleanup'].payload.transcriptPath : '';
+export async function cleanupSessionPython(directory, sessionId, fallbackTranscriptPath = '') {
+    // Read the existing job only: preparing a core manifest here with an empty payload would overwrite the transcript path the session wrote.
+    const job = readSessionEndJob(directory, sessionId);
+    const jobTranscriptPath = job?.actions['python-cleanup']?.payload.transcriptPath;
+    const transcriptPath = typeof jobTranscriptPath === 'string' && jobTranscriptPath !== '' ? jobTranscriptPath : fallbackTranscriptPath;
     const sessionIds = await extractPythonReplSessionIdsFromTranscript(transcriptPath);
     if (sessionIds.length > 0) {
         await cleanupBridgeSessions(sessionIds, { gracePeriodMs: 500, sigtermGraceMs: 500, finalWaitMs: 250, parallel: true });
@@ -788,7 +907,7 @@ export async function cleanupSessionPython(directory, sessionId) {
 }
 /** Compatibility export; durable ownership is handled by the manifest worker. */
 export async function processSessionEndCleanupWorker(payload) {
-    await cleanupSessionPython(payload.directory, payload.sessionId);
+    await cleanupSessionPython(payload.directory, payload.sessionId, payload.transcriptPath);
 }
 export async function cleanupSessionReplies(sessionId) {
     const { removeSession, loadAllMappings } = await import('../../notifications/session-registry.js');
@@ -813,9 +932,30 @@ function deferredSessionEndSnapshot(directory, sessionId) {
         input: { session_id: sessionId, cwd: directory },
     };
 }
+/**
+ * An off-record session sends nothing at its end (OMC_OFF_RECORD=1 and the session is switched off). The worker and the
+ * action runner start with an allowlisted environment that has neither OMC_OFF_RECORD nor OMC_JEV_LOG_DIR, so the state
+ * the foreground hook saw in the durable payload counts as well as the environment of this process.
+ */
+function endsOffRecord(directory, sessionId) {
+    return isOffRecordEgress({ sessionId }) || readSessionEndJob(directory, sessionId)?.actions.callback.payload?.offRecord === true;
+}
+/** The presence reading the worker recorded for this job; undefined when no switch needed one. */
+function sessionEndPresence(directory, sessionId) {
+    return readSessionEndJob(directory, sessionId)?.presence;
+}
+/** Notification profile of a session-end action: OMC_NOTIFY_PROFILE, else the presence choice that notify() makes. */
+function sessionEndProfileName(presence) {
+    const explicit = process.env.OMC_NOTIFY_PROFILE;
+    if (explicit || !presenceProfilesConfigured() || !presence)
+        return explicit;
+    return presenceProfileForState(presence.state);
+}
 export async function runSessionEndCallbacks(directory, sessionId, idempotencyKey, strict = false) {
+    if (endsOffRecord(directory, sessionId))
+        return;
     const { metrics, input } = deferredSessionEndSnapshot(directory, sessionId);
-    const profileName = process.env.OMC_NOTIFY_PROFILE;
+    const profileName = sessionEndProfileName(sessionEndPresence(directory, sessionId));
     const config = getNotificationConfig(profileName);
     const platforms = config && hasExplicitNotificationConfig(profileName) ? getEnabledPlatforms(config, 'session-end') : [];
     const outcome = await runSessionEndDeferredAction({ name: 'legacy-callback', class: 'best-effort', idempotencyKey, payload: { skipPlatforms: platforms.length > 0 ? getLegacyPlatformsCoveredByNotifications(platforms) : [], idempotencyKey }, budgetMs: 2_000 }, { directory, sessionId, transcriptPath: input.transcript_path ?? '', metrics, input, deadlineAt: new Date(Date.now() + 2_000).toISOString(), action: { name: 'legacy-callback', class: 'best-effort', idempotencyKey, payload: { idempotencyKey }, budgetMs: 2_000 } });
@@ -823,16 +963,21 @@ export async function runSessionEndCallbacks(directory, sessionId, idempotencyKe
         throw new Error(`legacy-callback-${outcome.status}`);
 }
 export async function runSessionEndNotifications(directory, sessionId, strict = false) {
-    const profileName = process.env.OMC_NOTIFY_PROFILE;
+    if (endsOffRecord(directory, sessionId))
+        return;
+    const presence = sessionEndPresence(directory, sessionId);
+    const profileName = sessionEndProfileName(presence);
     const config = getNotificationConfig(profileName);
     if (!config || !hasExplicitNotificationConfig(profileName))
         return;
     const { metrics, input } = deferredSessionEndSnapshot(directory, sessionId);
-    const outcome = await runSessionEndDeferredAction({ name: 'notification', class: 'best-effort', payload: { profileName }, budgetMs: 2_000 }, { directory, sessionId, transcriptPath: input.transcript_path ?? '', metrics, input, deadlineAt: new Date(Date.now() + 2_000).toISOString(), action: { name: 'notification', class: 'best-effort', payload: { profileName }, budgetMs: 2_000 } });
+    const outcome = await runSessionEndDeferredAction({ name: 'notification', class: 'best-effort', payload: { profileName, presence }, budgetMs: 2_000 }, { directory, sessionId, transcriptPath: input.transcript_path ?? '', metrics, input, deadlineAt: new Date(Date.now() + 2_000).toISOString(), action: { name: 'notification', class: 'best-effort', payload: { profileName, presence }, budgetMs: 2_000 } });
     if (strict && outcome.status !== 'completed' && outcome.status !== 'skipped')
         throw new Error(`notification-${outcome.status}`);
 }
 export async function runSessionEndOpenClaw(directory, sessionId, strict = false) {
+    if (endsOffRecord(directory, sessionId))
+        return;
     const { metrics, input } = deferredSessionEndSnapshot(directory, sessionId);
     const outcome = await runSessionEndDeferredAction({ name: 'openclaw-wake', class: 'best-effort', payload: { enabled: process.env.OMC_OPENCLAW === '1', reason: metrics.reason, sessionId }, budgetMs: 2_000 }, { directory, sessionId, transcriptPath: input.transcript_path ?? '', metrics, input, deadlineAt: new Date(Date.now() + 2_000).toISOString(), action: { name: 'openclaw-wake', class: 'best-effort', payload: {}, budgetMs: 2_000 } });
     if (strict && outcome.status !== 'completed' && outcome.status !== 'skipped')
@@ -893,6 +1038,7 @@ function buildDurableSessionEndPayload(directory, input, metrics) {
 }
 export async function processSessionEnd(input) {
     return withProjectIdentifierScope(async () => {
+        recordSkillCuratorSessionEnd(input.session_id, Date.now());
         const directory = resolveToWorktreeRoot(input.cwd);
         // Stale-unfinished-PRD warning (#3669): surface the divergence at session end
         // BEFORE mode-state cleanup removes the ralph state (the abnormal-exit
@@ -904,7 +1050,7 @@ export async function processSessionEnd(input) {
         const metrics = recordSessionMetrics(directory, input);
         const payload = buildDurableSessionEndPayload(directory, input, metrics);
         const chain = planChainEnqueue(directory, input.session_id, input.reason);
-        const manifest = prepareCoreManifest(directory, input.session_id, chain ? { ...payload, chain } : payload);
+        const manifest = prepareSessionEndManifest(directory, input.session_id, chain ? { ...payload, chain } : payload);
         if (!manifest)
             return { continue: true };
         exportSessionSummary(directory, metrics);

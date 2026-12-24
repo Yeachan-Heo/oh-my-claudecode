@@ -156,6 +156,45 @@ export function withContainedOperations(runDir, operation) {
         closeSync(fd);
     }
 }
+const ROLLBACK_UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+/**
+ * Removes the orphaned rollback link `atomicWriteFileSync` leaves beside `fileName` when a publication is killed
+ * between making that link (`<fileName>.rollback.<uuid>`) and its rename. Such a link gives the file's inode
+ * nlink 2, which `assertPrivateRegularFile` refuses. Only a link named by that pattern in this directory whose
+ * inode is the file's own is removed; a foreign hard link under any other name is kept and still refused.
+ */
+export function removeOrphanedRollbackLinks(operations, fileName) {
+    const prefix = `${fileName}.rollback.`;
+    const names = operations
+        .readDir()
+        .filter((name) => name.startsWith(prefix) && ROLLBACK_UUID_PATTERN.test(name.slice(prefix.length)));
+    if (names.length === 0)
+        return;
+    let file;
+    try {
+        file = operations.lstat(fileName);
+    }
+    catch (error) {
+        // No file yet: nothing can be orphaned.
+        if (error.code === "ENOENT")
+            return;
+        throw error;
+    }
+    if (!file.isFile())
+        return;
+    for (const name of names) {
+        try {
+            const link = operations.lstat(name);
+            if (link.dev === file.dev && link.ino === file.ino)
+                operations.unlink(name);
+        }
+        catch (error) {
+            // The owner removed this link after the listing: nothing is left to remove under this name.
+            if (error.code !== "ENOENT")
+                throw error;
+        }
+    }
+}
 export function readOperationFileNoFollow(operations, name) {
     return readOperationBytesNoFollow(operations, name).toString("utf8");
 }
@@ -169,6 +208,21 @@ export function readOperationBytesNoFollow(operations, name) {
     finally {
         closeSync(fd);
     }
+}
+/**
+ * Writes every byte through the descriptor. A short write (a full disk, an interrupted call) is continued, and a file
+ * that does not end up with the whole payload throws, so a truncated artifact is never published.
+ */
+function writeAllSync(fd, bytes) {
+    let offset = 0;
+    while (offset < bytes.length) {
+        const written = writeSync(fd, bytes, offset, bytes.length - offset);
+        if (written <= 0)
+            throw new Error("contained write stored no bytes");
+        offset += written;
+    }
+    if (fstatSync(fd).size !== bytes.length)
+        throw new Error("contained write stored fewer bytes than the payload");
 }
 /** True for the temp name `writeOperationFileAtomically` gives a file while it is being written. */
 export function isTemporaryFileName(name) {
@@ -190,7 +244,7 @@ export function writeOperationFileAtomically(operations, name, contents) {
         (fsConstants.O_NONBLOCK ?? 0), 0o600);
     try {
         assertPrivateRegularFile(fd, temporary);
-        writeSync(fd, typeof contents === "string" ? Buffer.from(contents, "utf8") : contents);
+        writeAllSync(fd, typeof contents === "string" ? Buffer.from(contents, "utf8") : contents);
         fsyncSync(fd);
     }
     catch (error) {
@@ -229,7 +283,7 @@ export function linkOperationFileExclusively(operations, name, contents) {
         (fsConstants.O_NONBLOCK ?? 0), 0o600);
     try {
         assertPrivateRegularFile(fd, temporary);
-        writeSync(fd, typeof contents === "string" ? Buffer.from(contents, "utf8") : contents);
+        writeAllSync(fd, typeof contents === "string" ? Buffer.from(contents, "utf8") : contents);
         fsyncSync(fd);
     }
     catch (error) {

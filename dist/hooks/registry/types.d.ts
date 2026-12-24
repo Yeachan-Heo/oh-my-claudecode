@@ -12,11 +12,11 @@
  */
 import type { FailMode, RiskClass } from '../../workflow/registry.js';
 /** Lifecycle events present in hooks/hooks.json (the installed registration). */
-export declare const HOOK_EVENTS: readonly ["UserPromptSubmit", "SessionStart", "PreToolUse", "PermissionRequest", "PostToolUse", "PostToolUseFailure", "SubagentStart", "SubagentStop", "PreCompact", "Stop", "SessionEnd", "InstructionsLoaded"];
+export declare const HOOK_EVENTS: readonly ["UserPromptSubmit", "SessionStart", "PreToolUse", "PermissionRequest", "Notification", "PostToolUse", "PostToolUseFailure", "SubagentStart", "SubagentStop", "PreCompact", "Stop", "StopFailure", "SessionEnd", "InstructionsLoaded"];
 export type HookEvent = (typeof HOOK_EVENTS)[number];
 /**
- * One declarative hook registration. `order` is the execution order within
- * its (event, matcher) group, mirroring hooks.json array position.
+ * One declarative hook registration. `order` is the execution order for its
+ * (event, matcher) pair, mirroring hooks.json declaration order.
  */
 export interface HookRegistryEntry {
     /** Stable identifier: `<event>:<matcher>:<entrypoint>[:<args>]`. */
@@ -24,8 +24,10 @@ export interface HookRegistryEntry {
     event: HookEvent;
     /** hooks.json matcher ('*', 'init', 'maintenance', 'Bash', ...). */
     matcher: string;
-    /** Execution order within the same event+matcher group (0-based). */
+    /** Execution order for the same event+matcher, across groups (0-based). */
     order: number;
+    /** Position of the matcher group in hooks.json for this event (0-based); absent means 0. */
+    groupIndex?: number;
     /** Installed script entrypoint basename, e.g. 'keyword-detector.mjs'. */
     entrypoint: string;
     /** Extra argv after the script (e.g. 'start'/'stop' for subagent-tracker). */

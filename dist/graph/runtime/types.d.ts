@@ -201,6 +201,8 @@ export type RuntimeProgressEvent = {
     readonly type: "activation_started";
     readonly node_id: string;
     readonly attempt_no: number;
+    readonly when?: "unavailable";
+    readonly skipped?: true;
 } | {
     readonly type: "node_result";
     readonly node_id: string;

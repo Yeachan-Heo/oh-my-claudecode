@@ -5,6 +5,7 @@
  */
 import { DEFAULT_HUD_CONFIG, DEFAULT_ELEMENT_ORDER, DEFAULT_HUD_LABELS } from "./types.js";
 import { bold, dim } from "./colors.js";
+import { renderMetrics } from "./elements/metrics.js";
 import { isRuntimePackageLocal } from "../lib/version.js";
 import { stringWidth, getCharWidth } from "../utils/string-width.js";
 import { renderRalph } from "./elements/ralph.js";
@@ -25,6 +26,7 @@ import { renderAutopilot } from "./elements/autopilot.js";
 import { renderCwd } from "./elements/cwd.js";
 import { renderHostname } from "./elements/hostname.js";
 import { renderAccount } from "./elements/account.js";
+import { renderAccountPool } from "./accounts-pool.js";
 import { renderGitRepo, renderGitBranch, renderGitStatus } from "./elements/git.js";
 import { renderMultiRepo } from "./elements/multi-repo.js";
 import { renderModel } from "./elements/model.js";
@@ -257,7 +259,8 @@ export async function render(context, config) {
         if (keySource)
             rendered.set("apiKeySource", keySource);
     }
-    if (enabledElements.account) {
+    // The login account of this config directory is not the pool account of an account session: its label is left out there, whether or not the pool line is shown.
+    if (enabledElements.account && !context.accountSession) {
         const accountElement = renderAccount();
         if (accountElement)
             rendered.set("account", accountElement);
@@ -436,12 +439,21 @@ export async function render(context, config) {
         if (jev)
             rendered.set("jev", jev);
     }
+    if (enabledElements.accountPool && context.accountPool) {
+        rendered.set("accountPool", renderAccountPool(context.accountPool));
+    }
     // -- detail-group elements --
     if (context.missionBoard &&
         (config.missionBoard?.enabled ?? config.elements.missionBoard ?? false)) {
         const mbLines = renderMissionBoard(context.missionBoard, config.missionBoard);
         if (mbLines.length > 0)
             renderedDetail.set("missionBoard", mbLines);
+    }
+    if (enabledElements.metrics && context.metricCharts?.length) {
+        // The full form (a title and a line per row) is for the watch loop and the full preset; the other presets keep one line per chart.
+        const metricLines = renderMetrics(context.metricCharts.flatMap((agent) => agent.charts), config.maxWidth, enabledElements.maxOutputLines, context.metricsDetailed === true || config.preset === "full");
+        if (metricLines.length > 0)
+            renderedDetail.set("metrics", metricLines);
     }
     const ctxWarning = renderContextLimitWarning(context.contextPercent, config.contextLimitWarning.threshold, config.contextLimitWarning.autoCompact);
     if (ctxWarning)

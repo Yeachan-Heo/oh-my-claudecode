@@ -23,8 +23,10 @@ export declare function getFalseGates(claims: Record<string, unknown>): string[]
 export declare function sourceFileCount(claims: Record<string, unknown>): number;
 /**
  * Check file paths for forbidden prefixes/substrings and existence.
+ * Relative paths are resolved against runtimeCwd (default: process.cwd()).
+ * Deleted paths get the forbidden checks but no existence check.
  */
-export declare function checkPaths(claims: Record<string, unknown>, policy: FactcheckPolicy): Mismatch[];
+export declare function checkPaths(claims: Record<string, unknown>, policy: FactcheckPolicy, runtimeCwd?: string): Mismatch[];
 /**
  * Check executed commands for forbidden mutating operations.
  */

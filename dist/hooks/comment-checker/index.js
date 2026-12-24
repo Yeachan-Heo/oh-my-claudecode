@@ -31,6 +31,35 @@ function getLanguageFromPath(filePath) {
     return EXTENSION_TO_LANGUAGE[ext];
 }
 /**
+ * String and template literal alternatives, chosen per language. Comment
+ * delimiters inside them (URLs, hex colors, SQL strings) are not comments.
+ * Backticks span lines only where they open template or raw strings. In Rust,
+ * Kotlin and Swift an apostrophe is a lifetime or a char literal, so only a
+ * one-character char literal is taken there. A JS or TS template literal is
+ * one span, so comments inside its ${...} expressions are not reported.
+ */
+const DOUBLE_QUOTED_SOURCE = /"(?:\\[\s\S]|[^"\\\n])*"/.source;
+const SINGLE_QUOTED_SOURCE = /'(?:\\[\s\S]|[^'\\\n])*'/.source;
+const CHAR_LITERAL_SOURCE = /'(?:\\.|[^'\\\n])'/.source;
+const BACKTICK_QUOTED_SOURCE = /`(?:\\[\s\S]|[^`\\])*`/.source;
+// Go raw strings have no escape sequences, so a backslash before the closing backtick is data.
+const GO_RAW_STRING_SOURCE = /`[^`]*`/.source;
+const CHAR_LITERAL_LANGUAGES = new Set(['rust', 'kotlin', 'swift']);
+const BACKTICK_LANGUAGES = new Set(['js', 'ts', 'jsx', 'tsx', 'vue', 'svelte']);
+function backtickLiteralSource(language) {
+    if (language === 'go')
+        return `|${GO_RAW_STRING_SOURCE}`;
+    if (BACKTICK_LANGUAGES.has(language))
+        return `|${BACKTICK_QUOTED_SOURCE}`;
+    return '';
+}
+function stringLiteralSource(language) {
+    const apostrophe = CHAR_LITERAL_LANGUAGES.has(language)
+        ? CHAR_LITERAL_SOURCE
+        : SINGLE_QUOTED_SOURCE;
+    return `${DOUBLE_QUOTED_SOURCE}|${apostrophe}${backtickLiteralSource(language)}`;
+}
+/**
  * Detect comments in content using regex patterns
  */
 function detectComments(content, filePath) {
@@ -45,10 +74,14 @@ function detectComments(content, filePath) {
         return [];
     }
     const comments = [];
-    // Reset regex state
-    pattern.lastIndex = 0;
+    // Comment alternatives come first and the scan is left to right, so a literal
+    // is consumed whole and its delimiters are skipped; group 1 marks comments.
+    const scanner = new RegExp(`(${pattern.source})|(?:${stringLiteralSource(language)})`, pattern.flags);
     let match;
-    while ((match = pattern.exec(content)) !== null) {
+    while ((match = scanner.exec(content)) !== null) {
+        if (match[1] === undefined) {
+            continue; // string literal
+        }
         const matchStart = match.index;
         const matchText = match[0];
         // Calculate line number
@@ -175,6 +208,9 @@ export function createCommentCheckerHook(config) {
          * PreToolUse - Track pending write/edit calls
          */
         preToolUse: (input) => {
+            if (config?.enabled === false) {
+                return null;
+            }
             const toolLower = input.tool_name.toLowerCase();
             if (toolLower !== 'write' &&
                 toolLower !== 'edit' &&
@@ -200,6 +236,13 @@ export function createCommentCheckerHook(config) {
                 filePath,
                 tool: toolLower,
             });
+            // A newer call for the same session and file replaces older ones. An older call whose
+            // postToolUse never ran (failed or denied) must not be checked in place of the current edit.
+            for (const [staleCallId, staleCall] of pendingCalls) {
+                if (staleCall.sessionId === input.session_id && staleCall.filePath === filePath) {
+                    pendingCalls.delete(staleCallId);
+                }
+            }
             pendingCalls.set(callId, {
                 filePath,
                 content,
@@ -216,17 +259,25 @@ export function createCommentCheckerHook(config) {
          * PostToolUse - Check for comments after successful write/edit
          */
         postToolUse: (input) => {
+            if (config?.enabled === false) {
+                return null;
+            }
             const toolLower = input.tool_name.toLowerCase();
             if (toolLower !== 'write' &&
                 toolLower !== 'edit' &&
                 toolLower !== 'multiedit') {
                 return null;
             }
-            // Find the pending call for this session
+            const postedFilePath = (input.tool_input.file_path ??
+                input.tool_input.filePath ??
+                input.tool_input.path);
+            // Find the pending call for this session and file
             let pendingCall;
             let callIdToDelete;
             for (const [callId, call] of pendingCalls) {
-                if (call.sessionId === input.session_id && call.tool === toolLower) {
+                if (call.sessionId === input.session_id &&
+                    call.tool === toolLower &&
+                    call.filePath === postedFilePath) {
                     pendingCall = call;
                     callIdToDelete = callId;
                     break;

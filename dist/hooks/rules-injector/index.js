@@ -229,7 +229,8 @@ export function createRulesInjectorHook(workingDirectory) {
  * user-level rule uses the nearest project marker of `cwd`. Single-file rules are not content rules.
  * The search starts at `cwd` (findRuleFiles searches from the directory of the file it is given).
  */
-export function collectContentRuleFiles(cwd) {
+export function collectContentRuleFiles(startDir) {
+    const cwd = resolve(startDir);
     const projectRoot = findProjectRoot(cwd);
     const searchRoot = findGitRoot(cwd) ?? projectRoot;
     const hostRuleDir = join(getClaudeConfigDir(), 'rules');
@@ -252,6 +253,7 @@ export function collectContentRuleFiles(cwd) {
             realPath: candidate.realPath,
             relativePath: rel && !rel.startsWith('..') && !isAbsolute(rel) ? rel : candidate.path,
             projectRoot: candidate.isGlobal ? projectRoot : ownerDirOf(candidate.distance),
+            userLevel: candidate.isGlobal,
             // The host loads these directories itself and keeps every file in its context: a condition cannot hold back a file there.
             hostLoaded: /[\\/]\.claude[\\/]rules[\\/]/.test(candidate.path) || candidate.path.startsWith(hostRuleDir + sep),
         };
@@ -314,6 +316,7 @@ export function loadContentRule(file, options = {}) {
             contentHash: createContentHash(JSON.stringify(stateKey)),
             metadata,
             projectRoot: file.projectRoot,
+            userLevel: file.userLevel,
         },
     };
 }
