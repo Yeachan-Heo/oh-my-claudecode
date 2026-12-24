@@ -46,13 +46,14 @@ describe('isToolGroupEnabled', () => {
 });
 
 describe('group names', () => {
-  it('has twenty-nine opt-in groups, each a category of the registry', () => {
+  it('has thirty opt-in groups, each a category of the registry', () => {
     // The eleven earlier opt-in groups, plus ssh-files, path, geoip, acp, binary, memory-directives, artifact, mem, sandbox, sandbox-run,
-    // effect, custom, document, remote, patch, encoding, review and secrets.
-    expect(OPT_IN_GROUPS).toHaveLength(29);
+    // effect, custom, document, remote, patch, encoding, review, secrets and tts.
+    expect(OPT_IN_GROUPS).toHaveLength(30);
     expect(OPT_IN_GROUPS).toContain('ssh-files');
     expect(OPT_IN_GROUPS).toContain('path');
     expect(OPT_IN_GROUPS).toContain('geoip');
+    expect(OPT_IN_GROUPS).toContain('tts');
     expect(OPT_IN_GROUPS).toContain('sandbox');
     expect(OPT_IN_GROUPS).toContain('effect');
     expect(OPT_IN_GROUPS).toContain('custom');
