@@ -1718,10 +1718,6 @@
       "class": "internal"
     },
     {
-      "name": "OMC_VOICE_TTS_CMD",
-      "class": "internal"
-    },
-    {
       "name": "OMC_WATCH",
       "class": "public"
     },

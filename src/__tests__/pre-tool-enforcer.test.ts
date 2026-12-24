@@ -7,6 +7,9 @@ vi.unmock('child_process');
 vi.unmock('node:child_process');
 
 import { execFileSync } from 'child_process';
+import { randomBytes } from 'crypto';
+import { createRequire } from 'module';
+import { encodePng } from '../../scripts/lib/png-resize.mjs';
 import { closeEvents, eventsDbPath, insertObservation, memRowId, openEvents } from '../../scripts/lib/observation-store.mjs';
 import * as L from '../../scripts/lib/jev-task-list.mjs';
 import { clearWorktreeCache, getOmcRoot } from '../lib/worktree-paths.js';
@@ -3705,6 +3708,9 @@ describe('pre-tool-enforcer observation timeline in the read gate (OMC_READ_GATE
   let tempDir: string;
   const HISTORY_ON = { OMC_OBSERVATIONS: '1', OMC_READ_GATE_HISTORY: '1' };
   const HISTORY_OFF = { OMC_OBSERVATIONS: '', OMC_READ_GATE_HISTORY: '' };
+  // The hook makes no image copy on a host with an organization policy source (see png-resize.test.ts).
+  const { orgPolicyPresent } = createRequire(import.meta.url)('../../scripts/provider/lib/settings.cjs');
+  const copyOff = orgPolicyPresent(join(tmpdir(), 'omc-pte-no-config'), { ...process.env, CLAUDE_CODE_MANAGED_SETTINGS_PATH: '', OMC_PROVIDER_MANAGED_SETTINGS_FILE: '' });
 
   beforeEach(() => {
     tempDir = makeGitTemp('pre-tool-enforcer-read-history-');
@@ -3853,6 +3859,27 @@ describe('pre-tool-enforcer observation timeline in the read gate (OMC_READ_GATE
       ),
     );
     expect(String(subagent.additionalContext ?? '')).not.toContain('Cached the index');
+  });
+
+  it.skipIf(copyOff)('gives a large PNG its downscaled copy and the timeline in one output (OMC_IMAGE_DOWNSCALE)', () => {
+    // Random pixels keep the file above the size that gets a timeline and below the read budget; the longer side is above the downscale bound.
+    const filePath = join(tempDir, 'wide.png');
+    writeFileSync(filePath, encodePng({ width: 900, height: 8, data: new Uint8Array(randomBytes(900 * 8 * 4)) }));
+    seed([{ title: 'Captured the chart', file: realpathSync(filePath), ts: Date.now() + 1000 }]);
+
+    const hook = hookOutputOf(readWith(filePath, 'session-hist-image', {
+      ...HISTORY_ON,
+      OMC_IMAGE_DOWNSCALE: '1',
+      OMC_IMAGE_MAX_PX: '',
+      OMC_JEV_COMPACT_PRIVATE_PATHS: '',
+      CLAUDE_PROJECT_DIR: '',
+      CLAUDE_CODE_MANAGED_SETTINGS_PATH: '',
+      OMC_PROVIDER_MANAGED_SETTINGS_FILE: join(tempDir, 'managed-settings.json'),
+    }));
+
+    expect(String((hook.updatedInput as { file_path?: string } | undefined)?.file_path)).toMatch(/[\\/]state[\\/]images[\\/][0-9a-f]{12}\.png$/);
+    expect(String(hook.additionalContext)).toContain('[OMC IMAGE DOWNSCALE]');
+    expect(String(hook.additionalContext)).toContain('Captured the chart');
   });
 
   it('adds nothing for a file under 8 KB', () => {
