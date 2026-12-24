@@ -2435,17 +2435,15 @@ const normalizeTarget = (text) => String(text ?? '').trim().replace(/\/+$/, '');
 const limitOf = (opts) => (opts.pool ? opts.profile.accountPool.maxConcurrencyPerAccount : opts.maxConcurrency);
 
 // What the server serves: the model id and wireApi of each tier of the profile and of the fallback profile, the router
-// settings, and a digest of the request values (extra headers and body, affinity header, keyless mode). A running server
-// keeps what it started with; `start` compares it (see alreadyRunning) and replaces it for another target, another wire API,
-// another model id of a translated tier or other request values. The health document carries it as `settings`.
+// settings, and a digest of the request values (extra headers and body, affinity header, keyless mode) of each of the two
+// profiles. A running server keeps what it started with; `start` compares it (see alreadyRunning) and replaces it for another
+// target, another wire API, another model id of a translated tier or other request values. The health document carries it as `settings`.
 const TIER_ORDER = ['opus', 'sonnet', 'haiku'];
 const tiersOf = (models) => TIER_ORDER.map((tier) => [models?.[tier]?.id ?? null, models?.[tier]?.wireApi ?? 'anthropic']);
 
-// The values the server applies to each request: the extra headers and body, the affinity header and the keyless mode, of the profile and of
-// its fallback profile. Empty while both profiles keep their defaults. Only the digest reaches the health document.
-const valuesOf = (opts) => {
-  if (!opts.profile) return '';
-  const profiles = [opts.profile, opts.fallbackProfile ?? null];
+// Digest of the values the server applies to each request of the given profiles: the extra headers and body, the affinity header and the
+// keyless mode. Empty while they all keep their defaults, so a server that predates this digest matches them.
+const valuesOf = (...profiles) => {
   const plain = (profile) => Object.keys(profile.extraHeaders).length === 0 && Object.keys(profile.extraBody).length === 0
     && profile.sessionAffinityHeader === null && !isKeyless(profile);
   if (profiles.every((profile) => profile === null || plain(profile))) return '';
@@ -2455,7 +2453,7 @@ const valuesOf = (opts) => {
   return createHash('sha256').update(JSON.stringify(profiles.map(shape))).digest('hex');
 };
 
-const SETTINGS_PARTS = ['models', 'fallback', 'router', 'values'];
+const SETTINGS_PARTS = ['models', 'fallback', 'router', 'values', 'fallbackValues'];
 const settingsObjectOf = (opts) => {
   const router = opts.profile ? opts.profile.router : null;
   return {
@@ -2464,7 +2462,8 @@ const settingsObjectOf = (opts) => {
     router: {
       enabled: router?.enabled ?? false, module: router?.module ?? null, virtualModels: router?.virtualModels ?? [], timeoutMs: router?.timeoutMs ?? null,
     },
-    values: valuesOf(opts),
+    values: valuesOf(opts.profile ?? null),
+    fallbackValues: valuesOf(opts.fallbackProfile ?? null),
   };
 };
 const settingsOf = (opts) => JSON.stringify(settingsObjectOf(opts));
@@ -2487,6 +2486,10 @@ const wireApisDiffer = (running, wanted) => tierWireApisOf(running.models) !== t
 const translatedIdsOf = (tiers) => JSON.stringify(tiers?.filter((tier) => tier[1] !== 'anthropic').map((tier) => tier[0]) ?? null);
 const translatedIdsDiffer = (running, wanted) => translatedIdsOf(running.models) !== translatedIdsOf(wanted.models)
   || Boolean(running.fallback && wanted.fallback && translatedIdsOf(running.fallback) !== translatedIdsOf(wanted.fallback));
+// The request values of the profile, and those of the fallback profile when both sides have one. A server that does not report a digest
+// counts as one with default values.
+const valuesDiffer = (running, wanted) => (running.values ?? '') !== wanted.values
+  || Boolean(running.fallback && wanted.fallback && (running.fallbackValues ?? '') !== wanted.fallbackValues);
 // True when the profile or the fallback profile translates a tier.
 const translatesOf = (opts) => wire.usesTranslation(opts.profile ? opts.profile.models : null) || wire.usesTranslation(opts.fallbackModels);
 
@@ -2515,11 +2518,10 @@ export async function commandStart(opts, env) {
   mkdirSync(dir, { recursive: true, mode: 0o700 });
 
   // Returns the exit code when start is finished (a live server is reused, or it could not be stopped), null to start.
-  // A running server on another target, with other wire APIs, with other ids of a translated tier or with other request values is
-  // replaced. The wire APIs and the translated ids of the fallback profile count only when the running server and this start both
-  // have one. A server that reports no settings is replaced when this start translates. Any other difference (router, ids of an
-  // anthropic tier, or a fallback profile that appears, disappears or breaks) keeps the server with a warning: stopping it would cut
-  // the sessions that use it.
+  // A running server on another target, with other wire APIs, other ids of a translated tier or other request values is replaced. The wire
+  // APIs, translated ids and request values of the fallback profile count only when the running server and this start both have one. A
+  // server that reports no settings is replaced when this start translates. Any other difference (router, ids of an anthropic tier, or a fallback profile that
+  // appears, disappears or breaks) keeps the server with a warning: stopping it would cut the sessions that use it.
   const replaceServer = async (state, what) => {
     if (await stopServer(dir, state)) return null;
     process.stderr.write(`provider-proxy: pid=${state.pid} runs ${what} and could not be stopped; its state files are kept\n`);
@@ -2535,10 +2537,11 @@ export async function commandStart(opts, env) {
       if (running ? translatedIdsDiffer(running, wanted) : translatesOf(opts)) {
         return replaceServer(state, running ? 'other model ids of a translated tier' : 'settings it does not report while the profile translates');
       }
-      const differing = running ? SETTINGS_PARTS.filter((part) => JSON.stringify(running[part]) !== JSON.stringify(wanted[part])) : null;
-      if (differing && differing.includes('values')) return replaceServer(state, 'other request values');
+      if (running && valuesDiffer(running, wanted)) return replaceServer(state, 'other request values');
+      // A part an older server does not report counts as empty, so it is no difference while this start has nothing to put there.
+      const differing = running ? SETTINGS_PARTS.filter((part) => JSON.stringify(running[part] ?? '') !== JSON.stringify(wanted[part] ?? '')) : null;
       const what = differing ? `other ${differing.join(', ')}` : 'settings that it does not report (an older server)';
-      process.stderr.write(`provider-proxy: pid=${state.pid} runs ${what}; it is kept, because stopping it would cut the sessions that use it. Run stop and then start to apply the profile\n`);
+      if (differing?.length !== 0) process.stderr.write(`provider-proxy: pid=${state.pid} runs ${what}; it is kept, because stopping it would cut the sessions that use it. Run stop and then start to apply the profile\n`);
     }
     const limit = health ? health.limit : '?';
     const note = health && limit !== limitOf(opts) ? '; changing the limit requires stop and start' : '';
