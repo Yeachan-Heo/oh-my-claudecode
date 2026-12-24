@@ -97,9 +97,20 @@ export function toolpruneCommand(args: string[], options: ToolPruneCommandOption
         if (result.removed.length > 0) console.error(`Removed before the refusal: ${result.removed.join(', ')}`);
         return 1;
       }
-      console.log(result.removed.length > 0
-        ? `Removed ${result.removed.length} deny rule(s) added by apply: ${result.removed.join(', ')}`
-        : `Nothing to restore in ${dirs.join(', ')}.`);
+      const unrecorded = result.unrecorded ?? [];
+      const legacy = result.legacy ?? [];
+      if (result.removed.length > 0) {
+        console.log(`Removed ${result.removed.length} deny rule(s) added by apply: ${result.removed.join(', ')}`);
+      }
+      if (unrecorded.length > 0) {
+        console.log(`No record of the deny rules apply added, but .claude/settings.local.json denies candidate tool(s): ${unrecorded.join(', ')}. Restore does not remove rules it cannot tie to apply; remove them from permissions.deny by hand if apply added them.`);
+      }
+      if (legacy.length > 0) {
+        console.log(`An older version recorded these rules in .omc/state/toolprune.json, and .claude/settings.local.json still denies them: ${legacy.join(', ')}. Restore does not remove them and does not change that file; remove them from permissions.deny by hand if apply added them.`);
+      }
+      if (result.removed.length === 0 && unrecorded.length === 0 && legacy.length === 0) {
+        console.log('Nothing to restore.');
+      }
       if (result.removed.length > 0 && mode === 'apply') {
         console.log('OMC_TOOLPRUNE=apply is still set: the next quiet SessionStart writes these rules again. Unset OMC_TOOLPRUNE to keep them off.');
       }

@@ -1742,6 +1742,12 @@ async function main() {
       } catch { /* never breaks the hook */ }
     }
 
+    // Research gate (OMC_RESEARCH_GATE=1): the research_* tools refresh the marker that the Stop hook reads.
+    if (process.env.OMC_RESEARCH_GATE === '1') {
+      const { syncResearchGateMarker } = await import(pathToFileURL(join(__dirname, 'lib', 'research-gate.mjs')).href);
+      await syncResearchGateMarker(directory, data.session_id || data.sessionId, toolName, toolInput);
+    }
+
     // Update session statistics. The project is kept only for the tool pruning proposal (OMC_TOOLPRUNE=propose|apply), as the
     // root SessionStart also uses, so a session run from a subdirectory counts for its repository.
     const toolCount = updateStats(toolName, sessionId, toolPruneMode() === 'off' ? undefined : toolPruneProjectKey(directory));

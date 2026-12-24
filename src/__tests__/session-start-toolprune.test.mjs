@@ -56,7 +56,7 @@ function makeFixture({ sessionCount = 6, otherCount = 0, sessionUpdatedAgo = 720
   return { sandbox, projectDir, claudeDir };
 }
 
-// Runs the hook once in the fixture project and reads back its context line and the project's settings.
+// Runs the hook once in the fixture project and reads back its context line, settings and session record.
 function runSessionStart(fixture, env) {
   const { sandbox, projectDir, claudeDir } = fixture;
   const childEnv = Object.fromEntries(Object.entries(process.env).filter(([key]) => !/^(OMC_|TYPESAFE_|CLAUDE|ANTHROPIC_|CODEX|DISABLE_OMC)/i.test(key)));
@@ -66,6 +66,9 @@ function runSessionStart(fixture, env) {
     CLAUDE_CONFIG_DIR: claudeDir,
     OMC_STATE_DIR: join(sandbox, 'state'),
     OMC_NOTIFY: '0',
+    // No registry fetch and no detached children: this case tests the hook itself.
+    OMC_UPDATE_REGISTRY_BASE: 'http://127.0.0.1:9',
+    OMC_HOOK_BACKGROUND_CHILD: '1',
     ...env,
   });
   const result = spawnSync(process.execPath, [SCRIPT_PATH], {
@@ -89,7 +92,7 @@ function withFixture(fixture, fn) {
   try {
     return fn(fixture);
   } finally {
-    rmSync(fixture.sandbox, { recursive: true, force: true });
+    rmSync(fixture.sandbox, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   }
 }
 
