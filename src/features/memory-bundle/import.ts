@@ -11,6 +11,7 @@ import { atomicWriteFileSync } from '../../lib/atomic-write.js';
 import { SCHEMA_VERSION } from '../../hooks/project-memory/constants.js';
 import { getMemoryPath, loadProjectMemory, saveProjectMemory, withProjectMemoryLock } from '../../hooks/project-memory/storage.js';
 import type { CustomNote, ProjectMemory, UserDirective } from '../../hooks/project-memory/types.js';
+import { STATE_KEYS } from '../../hooks/wiki/lifecycle.js';
 import { deletePage, readPage, serializePage, updateIndexUnsafe, withWikiLock, writePageUnsafe } from '../../hooks/wiki/storage.js';
 import type { WikiPage, WikiPageFrontmatter } from '../../hooks/wiki/types.js';
 import { getOmcRoot, getWorktreeNotepadPath } from '../../lib/worktree-paths.js';
@@ -215,22 +216,16 @@ async function importMemoryElements(
   });
 }
 
-/** The frontmatter fields that hold the lifecycle state of a page. */
-const STATE_KEYS = ['lifecycle', 'superseded_by', 'supersedes', 'valid_from', 'valid_until', 'lifecycle_at', 'lifecycle_reason'] as const;
-
 /**
  * The frontmatter a bundle page takes over a live page. A supersede or a withdraw changes only the frontmatter, so a bundle made
- * before it has the same text and `updated`: the live state stays unless the bundle's `lifecycle_at` is newer. While the live page
- * has no `lifecycle_at`, it takes the state fields it lacks from the bundle (the survivor of a supersede gets `supersedes` only).
+ * before it has the same text and `updated`. Every lifecycle operation gives the pages whose state it changes a later `lifecycle_at`:
+ * the bundle's state, also the fields it no longer has, is taken only with a later one.
  */
 function withLiveState(live: WikiPageFrontmatter, incoming: WikiPageFrontmatter): WikiPageFrontmatter {
   const changedAt = (frontmatter: WikiPageFrontmatter): number =>
     frontmatter.lifecycle_at === undefined ? -Infinity : Date.parse(frontmatter.lifecycle_at);
   if (changedAt(incoming) > changedAt(live)) return incoming;
-  const state = STATE_KEYS
-    .filter((key) => live.lifecycle_at !== undefined || live[key] !== undefined)
-    .map((key) => [key, live[key]]);
-  return { ...incoming, ...Object.fromEntries(state) } as WikiPageFrontmatter;
+  return { ...incoming, ...Object.fromEntries(STATE_KEYS.map((key) => [key, live[key]])) } as WikiPageFrontmatter;
 }
 
 /** A frontmatter as the import compares it: `revision` counts the writes of one device (OMC_WIKI_HISTORY=1) and is not compared. */
