@@ -1321,7 +1321,7 @@ Code navigation and diagnostics for the same code are the LSP tools, which are n
 
 ### Adapters
 
-Built-in adapters: `gdb`, `lldb-dap`, `codelldb`, `debugpy`, `dlv`. Each needs its program on `PATH`; a missing one is an error with the install hint.
+Built-in adapters: `gdb`, `lldb-dap`, `codelldb`, `debugpy`, `dlv`, `rdbg`. Each needs its program on `PATH`; a missing one is an error with the install hint.
 
 JavaScript and TypeScript have no built-in adapter. A `.js` or `.ts` program matches none, and a `js-debug` adapter defined in the user `dap.json` is not verified: the client does not answer the `startDebugging` request that such an adapter sends to open the debugged program's session, so breakpoints do not bind. Debugging Node code is not part of this tool yet.
 

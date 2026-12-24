@@ -80,6 +80,7 @@ export interface ToolDef {
   inputSchema?: Record<string, unknown>;
   handler: (
     args: unknown,
+    options?: { signal?: AbortSignal },
   ) => Promise<{ content: Array<{ type: 'text'; text: string }>; isError?: boolean }>;
 }
 

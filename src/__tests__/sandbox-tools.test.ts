@@ -5,7 +5,7 @@
  */
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import { EventEmitter } from 'node:events';
-import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Readable } from 'node:stream';
@@ -13,8 +13,9 @@ import { gzipSync } from 'node:zlib';
 
 import { buildAllTools, getEnabledTools, type ToolDef } from '../mcp/tool-registry.js';
 import { add, closeStore, openStore, search } from '../../scripts/lib/fts-store.mjs';
-import { setSecret } from '../../scripts/lib/secret-store.mjs';
 import { getOmcRoot, validateWorkingDirectory } from '../lib/worktree-paths.js';
+import { secretsDir, setSecret } from '../../scripts/lib/secret-store.mjs';
+import { UNMASKABLE_REFUSAL } from '../tools/output-tools.js';
 
 // store_add's network: names resolve through `lookup`, and each connection goes through `request`, which takes the address the
 // connection is made to from the lookup hook of its options.
@@ -517,6 +518,19 @@ describe('store_add: files, directories and URLs as doc: sources', () => {
     expect((await call('store_add', { path: '/etc/hosts', label: 'hosts' })).isError).toBe(true);
   });
 
+  it('keeps a stored secret in the query of a URL out of the reply and the output index', async () => {
+    await withStoredSecret(async () => {
+      dns(PUBLIC);
+      serve({ status: 200, headers: { 'content-type': 'text/plain' }, body: `the page holds ${PLAIN_VALUE} here` });
+      const reply = await call('store_add', { url: `https://docs.example/page?token=${PLAIN_VALUE}`, label: 'secret-web' });
+      expect(reply.isError).toBeUndefined();
+      expect(replyText(reply)).toContain('1 document(s) under doc:secret-web');
+      expect(replyText(reply)).toContain('[REDACTED]');
+      expect(replyText(reply)).not.toContain(PLAIN_VALUE);
+      expectNoStoredValueInIndex();
+    });
+  });
+
   it('keeps a document with a stored value masked, and keeps none while the secret store cannot be read', async () => {
     const secrets = secretsOn();
     try {
@@ -539,6 +553,90 @@ describe('store_add: files, directories and URLs as doc: sources', () => {
     } finally {
       secrets.off();
     }
+  });
+});
+
+// A value outside every secret pattern: only the stored literal masks it.
+const PLAIN_VALUE = 'zaq-plain-4411';
+
+// Runs `action` with a secret store that holds PLAIN_VALUE and the secrets group on: the masking reads both.
+async function withStoredSecret<T>(action: () => Promise<T>): Promise<T> {
+  const home = mkdtempSync(join(tmpdir(), 'omc-sandbox-secrets-'));
+  const saved = { OMC_HOME: process.env.OMC_HOME, OMC_ENABLE_TOOLS: process.env.OMC_ENABLE_TOOLS };
+  process.env.OMC_HOME = join(home, 'omc');
+  process.env.OMC_ENABLE_TOOLS = 'sandbox-run,secrets';
+  try {
+    setSecret(secretsDir(), { name: 'PLAIN_TOKEN', kind: 'env', value: PLAIN_VALUE });
+    return await action();
+  } finally {
+    for (const [name, value] of Object.entries(saved)) {
+      if (value === undefined) delete process.env[name];
+      else process.env[name] = value;
+    }
+    rmSync(home, { recursive: true, force: true });
+  }
+}
+
+// The output index holds something, and no file of it holds the stored value.
+function expectNoStoredValueInIndex(): void {
+  const files = filesUnder(getOmcRoot(validateWorkingDirectory()));
+  expect(files.length).toBeGreaterThan(0);
+  for (const file of files) expect(readFileSync(file).includes(PLAIN_VALUE), file).toBe(false);
+}
+
+describe('sandbox tools with a stored secret', () => {
+  it('keeps the stored value out of a short and a large sandbox_run reply and out of the output index', async () => {
+    await withStoredSecret(async () => {
+      const short = await call('sandbox_run', { language: 'bash', code: `echo ${PLAIN_VALUE}` });
+      expect(replyText(short)).toBe('[REDACTED]');
+
+      const large = await call('sandbox_run', {
+        language: 'bash',
+        code: `echo ${PLAIN_VALUE}; for i in $(seq 1 300); do echo "line $i padding padding padding padding padding"; done; echo ${PLAIN_VALUE}`,
+      });
+      expect(replyText(large)).toMatch(/sha=[0-9a-f]{12}/);
+      expect(replyText(large)).toContain('[REDACTED]');
+      expect(replyText(large)).not.toContain(PLAIN_VALUE);
+      expectNoStoredValueInIndex();
+    });
+  });
+
+  it('keeps the stored value out of a sandbox_batch reply and out of the output index', async () => {
+    await withStoredSecret(async () => {
+      const reply = await call('sandbox_batch', {
+        commands: [`echo ${PLAIN_VALUE}`, `for i in $(seq 1 300); do echo "row $i padding padding padding padding padding"; done; echo ${PLAIN_VALUE}`],
+      });
+      expect(reply.isError).toBeUndefined();
+      expect(replyText(reply)).toContain('[REDACTED]');
+      expect(replyText(reply)).not.toContain(PLAIN_VALUE);
+      expectNoStoredValueInIndex();
+    });
+  });
+
+  it('runs no program while the secret store cannot be read, and answers the refusal', async () => {
+    await withStoredSecret(async () => {
+      writeFileSync(join(secretsDir(), 'store.json'), '{ not json');
+      const marker = join(secretsDir(), 'ran');
+      const answer = await call('sandbox_run', { language: 'bash', code: `touch "${marker}"` });
+      expect(replyText(answer)).toContain(UNMASKABLE_REFUSAL);
+      expect(existsSync(marker)).toBe(false);
+    });
+  });
+
+  it('refuses to run or to store while the secret store cannot be read', async () => {
+    await withStoredSecret(async () => {
+      writeFileSync(join(secretsDir(), 'store.json'), '{ not json');
+      const requests: Array<[string, Record<string, unknown>]> = [
+        ['sandbox_run', { language: 'bash', code: 'echo hi' }],
+        ['sandbox_batch', { commands: ['echo hi'] }],
+        ['store_add', { path: 'package.json', label: 'pkg' }],
+      ];
+      for (const [name, args] of requests) {
+        const reply = await call(name, args);
+        expect(reply.isError, name).toBe(true);
+        expect(replyText(reply), name).toContain(UNMASKABLE_REFUSAL);
+      }
+    });
   });
 });
 

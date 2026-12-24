@@ -79,6 +79,18 @@ describe('docs/TOOLS.md', () => {
     expect(withTaskList.filter((name) => !byDefault.includes(name))).toEqual(['task_list']);
   });
 
+  it('lists every opt-in group in the enabling table', () => {
+    const start = doc.indexOf('## Enabling Tool Groups');
+    const end = doc.indexOf('\n## ', start + 1);
+    expect(start).toBeGreaterThan(-1);
+    expect(end).toBeGreaterThan(start);
+    const rows = doc.slice(start, end).split('\n').filter((line) => /^\| `[a-z-]+` \|/.test(line));
+    for (const group of OPT_IN_GROUPS) {
+      const listed = rows.some((row) => row.split('|')[1].trim() === `\`${group}\``);
+      expect(listed, `group ${group}`).toBe(true);
+    }
+  });
+
   it('gives every row of the memory index table the same cells as its header', () => {
     const start = doc.indexOf('### Memory index');
     const end = doc.indexOf('## Task List', start);

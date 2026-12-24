@@ -182,7 +182,8 @@ async function storeAdd(label: string, path: string | undefined, url: string | u
       const stored = replaceSource(store, { sourceKey, kind: `doc:${label}`, tool: 'store_add', text });
       if (!stored) return errorReply('store_add: the output index did not keep a document');
       if (!stored.added) already += 1;
-      lines.push(`sha=${stored.sha} ${doc.rel} bytes=${Buffer.byteLength(doc.text, 'utf8')}`);
+      // The address is a line of the reply: a stored secret in its query is masked there as in the document.
+      lines.push(`sha=${stored.sha} ${maskStoredSecretsIn(doc.rel, secrets.literals)} bytes=${Buffer.byteLength(doc.text, 'utf8')}`);
     }
     const summary = `store_add: ${gathered.docs.length} document(s) under doc:${label}; ${already} already indexed, ${gathered.skipped} skipped (binary or over 1 MB), ${gathered.notRead} not read (beyond ${FILES_MAX} files)`;
     return { content: [{ type: 'text', text: capToolText([summary, ...lines].join('\n'), REPLY_MAX_BYTES) }] };

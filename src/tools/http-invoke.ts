@@ -4,7 +4,7 @@
  *
  * Policy: a tool runs when it is read-only (annotations.readOnlyHint, outside the opt-in and desktop groups), when it is named in
  * the fixed read-only list, or when OMC_TOOLS_HTTP_ALLOW names it. The external memory read tools need the allow entry.
- * python_repl, external_memory_forget and the secrets group never run here.
+ * python_repl, external_memory_forget and the secrets group never run here, and tools that send data out do not run in an off-record session.
  * A tool whose group is off in OMC_DISABLE_TOOLS answers 404, the same as a tool that is not registered.
  */
 
@@ -13,6 +13,7 @@ import { createServer, type IncomingMessage, type OutgoingHttpHeaders, type Serv
 import { TOOL_CATEGORIES } from '../constants/index.js';
 import { OPT_IN_GROUPS } from '../../scripts/lib/tool-groups.mjs';
 import { getEnabledTools, type ToolDef } from '../mcp/tool-registry.js';
+import { isOffRecordEgress } from '../../scripts/lib/off-record-gate.mjs';
 
 /** Read-only tools reachable by default; their handlers set no readOnlyHint. */
 export const READ_ONLY_TOOL_NAMES: readonly string[] = ['notepad_read'];
@@ -23,6 +24,15 @@ const HARD_DENY_TOOL_NAMES: ReadonlySet<string> = new Set(['python_repl', 'exter
 /** External memory tools are opt-in by configuration and read a remote service: each needs an explicit allow entry. */
 const ALLOW_ONLY_TOOL_NAMES: ReadonlySet<string> = new Set(['external_memory_search', 'external_memory_get']);
 const HARD_DENY_CATEGORIES: ReadonlySet<string> = new Set(['secrets']);
+/**
+ * Refused in an off-record session whatever the allow list says: the PreToolUse hook refuses the same calls in that session
+ * (OFF_RECORD_EGRESS_TOOLS in scripts/pre-tool-enforcer.mjs, and every hindsight_ tool).
+ */
+const OFF_RECORD_REFUSED_TOOL_NAMES: ReadonlySet<string> = new Set([
+  'telegram_send_file', 'message_channel', 'room_send', 'artifact_publish', 'semantic_search',
+  'external_memory_search', 'external_memory_get', 'external_memory_forget', 'acp_run', 'effect_commit', 'ha_call_service',
+  'generate_image', 'x_read', 'video_generate', 'music_generate', 'remote_task', 'github_publish',
+]);
 /**
  * Opt-in groups and the desktop group need an explicit OMC_TOOLS_HTTP_ALLOW entry, even for read-only tools. The desktop tools read
  * other applications' windows, and their own switch (OMC_DESKTOP) is set for the session, not for HTTP clients.
@@ -183,6 +193,9 @@ export async function invokeTool(body: unknown, policy: InvokePolicy): Promise<I
   if (!tool) return { status: 404, body: { ok: false, error: `tool not found: ${request.tool}` } };
   if (HARD_DENY_TOOL_NAMES.has(tool.name) || (tool.category !== undefined && HARD_DENY_CATEGORIES.has(tool.category))) {
     return { status: 403, body: { ok: false, error: `tool is not reachable over HTTP: ${tool.name}` } };
+  }
+  if ((OFF_RECORD_REFUSED_TOOL_NAMES.has(tool.name) || tool.name.startsWith('hindsight_')) && isOffRecordEgress({ sessionId: process.env.CLAUDE_CODE_SESSION_ID })) {
+    return { status: 403, body: { ok: false, error: `tool is refused in an off-record session: ${tool.name}` } };
   }
   const enabled = getEnabledTools(policy.disableEnv, [tool]).length > 0;
   if (!enabled || !isAllowed(tool, policy.allow)) {
