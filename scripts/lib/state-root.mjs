@@ -337,7 +337,18 @@ export async function resolveSessionStatePathsForHook(directory, stateName, sess
  * @returns {string} The skills directory of the project
  */
 export function projectSkillsDir(project) {
-  return join(resolve(project), '.omc', 'skills');
+  return join(projectOmcDir(project), 'skills');
+}
+
+/**
+ * The project-scoped `.omc` folder of a project directory: the folder of the project files a user commits or chooses (the skills,
+ * memory-mode.json). It ignores OMC_STATE_DIR, like projectSkillsDir.
+ *
+ * @param {string} project - Project directory
+ * @returns {string} The `.omc` folder of the project
+ */
+export function projectOmcDir(project) {
+  return join(resolve(project), '.omc');
 }
 
 const SESSION_ID_PATTERN = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,255}$/;

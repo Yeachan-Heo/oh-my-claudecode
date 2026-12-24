@@ -69,7 +69,7 @@ describe('loadOnboardingBlock', () => {
 });
 
 // Runs the SessionStart hook in a fresh Claude config dir under `root`; returns the additional context it injects.
-function runSessionStart(root: string, source: string, extraEnv: Record<string, string> = {}, notepad?: string): string {
+function runSessionStart(root: string, source: string, extraEnv: Record<string, string> = {}, notepad?: string, plan?: string): string {
   const home = join(root, 'home');
   const claudeDir = join(home, '.claude');
   const project = join(root, 'project');
@@ -83,6 +83,10 @@ function runSessionStart(root: string, source: string, extraEnv: Record<string, 
   if (notepad !== undefined) {
     mkdirSync(join(project, '.omc'), { recursive: true });
     writeFileSync(join(project, '.omc', 'notepad.md'), notepad);
+  }
+  if (plan !== undefined) {
+    mkdirSync(join(project, '.omc', 'plans'), { recursive: true });
+    writeFileSync(join(project, '.omc', 'plans', 'plan-a.md'), plan);
   }
   const result = spawnSync(process.execPath, [SESSION_START], {
     input: JSON.stringify({ hook_event_name: 'SessionStart', session_id: `onboarding-${source}`, source, cwd: project }),
@@ -100,6 +104,7 @@ function runSessionStart(root: string, source: string, extraEnv: Record<string, 
     timeout: 15000,
   });
   expect(result.status).toBe(0);
+  // Every run prints one JSON line, even when it has nothing to add: an empty stdout fails the parse here.
   const output = JSON.parse(result.stdout) as { hookSpecificOutput?: { additionalContext?: string } };
   return output.hookSpecificOutput?.additionalContext ?? '';
 }
@@ -126,6 +131,24 @@ describe('SessionStart onboarding block', () => {
       OMC_SESSION_START_CONTEXT_BUDGET: String(notepadBlock.length + 50),
     }, notepad);
     expect(context).toContain('[NOTEPAD - Priority Context]');
+    expect(context).not.toContain('[OMC ONBOARDING]');
+  });
+
+  it('is not added to a team worker or a headless run', () => {
+    expect(runSessionStart(join(dir, 'worker'), 'startup', { OMC_TEAM_WORKER: 'team-1' })).not.toContain('[OMC ONBOARDING]');
+    expect(runSessionStart(join(dir, 'headless'), 'startup', { CLAUDE_CODE_ENTRYPOINT: 'sdk-cli' })).not.toContain('[OMC ONBOARDING]');
+  });
+
+  it('does not displace a plan reminder that fits without it', () => {
+    const plan = '# Plan A\n\n- [ ] first step\n';
+    const alone = runSessionStart(join(dir, 'plan-alone'), 'startup', { OMC_ONBOARDING: '0', OMC_PLAN_REMINDER: '1' }, undefined, plan);
+    expect(alone).toContain('first step');
+    // The budget is the plan context alone plus 10 characters: the onboarding block (about 900 characters) cannot fit beside it.
+    const context = runSessionStart(join(dir, 'plan-budget'), 'startup', {
+      OMC_PLAN_REMINDER: '1',
+      OMC_SESSION_START_CONTEXT_BUDGET: String(alone.length + 10),
+    }, undefined, plan);
+    expect(context).toContain('first step');
     expect(context).not.toContain('[OMC ONBOARDING]');
   });
 });

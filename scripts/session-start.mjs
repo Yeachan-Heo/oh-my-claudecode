@@ -2536,16 +2536,6 @@ ${contextText ? cleanBlock(cleanContent.replace(/\r\n/g, '\n')) : cleanContent}
       }
     }
 
-    // Onboarding checklist (opt-in OMC_ONBOARDING=1), startup only. It takes no priorityOrder pattern, so it is the last block of
-    // the context and the first one the budget drops. A failure to write its files leaves session start unchanged.
-    if (data.source === 'startup') {
-      try {
-        const onboarding = loadOnboardingBlock(getOmcConfigDir());
-        if (onboarding) messages.push(onboarding);
-      } catch {
-        // Silently ignore onboarding file errors
-      }
-    }
 
     // Cleanup old plugin cache versions (keep latest 2, symlink the rest)
     // Instead of deleting old versions, replace them with symlinks to the latest.
@@ -2867,6 +2857,22 @@ ${contextText ? cleanBlock(cleanContent.replace(/\r\n/g, '\n')) : cleanContent}
     if (treeDelivered.length > 0) {
       messages = [...messages, ...treeDelivered];
       additionalContext = buildSessionStartAdditionalContext(messages);
+    }
+
+    // Onboarding checklist (opt-in OMC_ONBOARDING=1): startup of a top-level session only, fitted last so it never displaces a block
+    // above it. It has no short form, so the whole checklist is shown or none of it. A failure to write its files leaves session start unchanged.
+    if (data.source === 'startup' && isTopLevelSession(data)) {
+      let onboarding = null;
+      try {
+        onboarding = loadOnboardingBlock(getOmcConfigDir());
+      } catch {
+        // Silently ignore onboarding file errors
+      }
+      const onboardingDelivered = onboarding ? fitStartBlocks(messages, [{ id: 'onboarding', full: onboarding, short: null }], sessionStartBudgetFor(messages)) : [];
+      if (onboardingDelivered.length > 0) {
+        messages = [...messages, ...onboardingDelivered];
+        additionalContext = buildSessionStartAdditionalContext(messages);
+      }
     }
 
     // Claim only what the final context carries (after the context is built, as the restore claim is).
