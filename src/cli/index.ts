@@ -98,6 +98,7 @@ import { locksCommand } from './commands/file-claims.js';
 import { acceptPublicBoundaryRulesCommand, publicCheckCommand } from './commands/public-check.js';
 import { secretsAuditCommand, secretsCheckCommand } from './commands/secrets.js';
 import { buildPolicyCommand } from './commands/policy.js';
+import { buildDelegateCommand } from './commands/delegate.js';
 import { hookIntegrityStoreCommand, hookIntegrityVerifyCommand } from './commands/hook-integrity.js';
 import { sessionSearchCommand } from './commands/session-search.js';
 import { registerMeetCommand } from './commands/meet.js';
@@ -4240,6 +4241,7 @@ program.addCommand(verifyTreeCommand());
 program.addCommand(serveCommand());
 program.addCommand(observeCommand());
 program.addCommand(msgraphCommand());
+program.addCommand(buildDelegateCommand());
 
 /**
  * Returns the fully-configured commander program.
