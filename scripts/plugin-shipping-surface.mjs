@@ -28,6 +28,7 @@ const OPTIONAL_BRIDGE_PAYLOADS = Object.freeze([
 // file until `npm run build`; when present, the closure inventories them.
 const OPTIONAL_GENERATED_PAYLOADS = new Set([
   'dist/features/enclosing-symbol/index.js',
+  'dist/features/session-archive/hook.js',
   'dist/features/tuner/schedule.js',
   'dist/features/tuner/state.js',
   'dist/hooks/beads-context/core.js',
