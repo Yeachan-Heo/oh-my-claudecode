@@ -6,7 +6,7 @@
 import { describe, expect, it, beforeAll, afterAll, afterEach } from 'vitest';
 import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { mkdirSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
 import http from 'node:http';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -29,6 +29,12 @@ const MODELS = {
 const PLAIN = { opus: { id: 'plain-model' }, sonnet: { id: 'plain-model' }, haiku: { id: 'plain-model' } };
 
 const sha256 = (text) => createHash('sha256').update(text).digest('hex');
+
+// The proxy's server.out and proxy.log of a case: the message of a failed assertion names what the server printed. An uncaught error
+// in the proxy is logged to proxy.log (provider-proxy.mjs, uncaughtException), not to server.out.
+const serverOut = (c) => ['server.out', 'proxy.log']
+  .map((name) => `--- ${name}\n${existsSync(join(c.stateDir, name)) ? readFileSync(join(c.stateDir, name), 'utf8') : '<none>'}`)
+  .join('\n');
 
 // Account of a request that reached the fake provider, by the key it carried.
 const accountOf = (record) => Object.keys(POOL_KEYS).find((id) => record.headers.authorization === `Bearer ${POOL_KEYS[id]}`) ?? 'unknown';
@@ -200,6 +206,8 @@ describe.skipIf(process.platform === 'win32')('wire translation (OpenAI-compatib
       const body = JSON.parse(upstream.body);
       expect(body.messages[0]).toEqual({ role: 'system', content: 'S' });
       expect(body.tools[0].function.name).toBe('Read');
+      // Effort reaches the provider only through Responses: a chat-completions request carries no effort field.
+      expect(body).not.toHaveProperty('reasoning_effort');
       for (const field of ['thinking', 'cache_control', 'output_config', 'metadata', 'wireApi']) expect(upstream.body).not.toContain(`"${field}"`);
       const answer = reply.json();
       expect(answer.type).toBe('message');
@@ -270,21 +278,6 @@ describe.skipIf(process.platform === 'win32')('wire translation (OpenAI-compatib
   it('responses stream broken by the provider: the client gets an error event and no message_stop', async () => {
     await brokenStream('resp-model', { type: 'response.output_text.delta', delta: 'a' });
   }, 15000);
-
-  it('a document block in a user turn is refused with 400 that names the block type; no provider request is made', async () => {
-    const fake = await fakeProvider((rec, res) => json(res, 200, chatOk('ok')));
-    const c = newCase('document');
-    const port = await startProxy(c, fake.url);
-    try {
-      const document = { type: 'document', source: { type: 'base64', media_type: 'application/pdf', data: 'JVBERi0=' } };
-      const reply = await post(port, '/v1/messages', { model: 'chat-model', max_tokens: 50, messages: [{ role: 'user', content: [document] }] });
-      expect(reply.status).toBe(400);
-      expect(reply.json()).toEqual({ type: 'error', error: { type: 'invalid_request_error', message: 'request content block "document" is not supported by this wireApi' } });
-      expect(fake.requests).toHaveLength(0);
-    } finally {
-      await c.stop();
-    }
-  });
 
   it('a responses answer with status failed is an error in the Anthropic envelope, not an empty message', async () => {
     let answer = { status: 'failed', error: { message: 'boom' }, output: [] };
@@ -402,6 +395,7 @@ describe.skipIf(process.platform === 'win32')('wire translation (OpenAI-compatib
       expect(body.max_output_tokens).toBe(64);
       expect(body.reasoning).toEqual({ effort: 'high' });
       expect(body.instructions).toBe('S');
+      expect(body.store).toBe(false);
       expect(reply.json().content).toEqual([{ type: 'text', text: 'hello' }]);
       expect(reply.json().usage.input_tokens).toBe(7);
     } finally {
@@ -517,6 +511,226 @@ describe.skipIf(process.platform === 'win32')('wire translation (OpenAI-compatib
     }
   });
 
+  it('a server tool (a type other than custom) is refused with 400 and the tool name; no provider request is made', async () => {
+    const fake = await fakeProvider((rec, res) => json(res, 200, chatOk('ok')));
+    const c = newCase('server-tool');
+    const port = await startProxy(c, fake.url);
+    try {
+      const tools = [{ type: 'web_search_20250305', name: 'web_search', max_uses: 8 }];
+      for (const model of ['chat-model', 'resp-model']) {
+        const reply = await post(port, '/v1/messages', { model, max_tokens: 50, tools, messages: [{ role: 'user', content: 'search' }] });
+        expect(reply.status).toBe(400);
+        expect(reply.text).toContain('web_search');
+      }
+      expect(fake.requests).toHaveLength(0);
+    } finally {
+      await c.stop();
+    }
+  });
+
+  it('a content block the translation cannot carry becomes a text notice in its place, also inside a tool_result; tool_reference names its tool; thinking blocks are dropped', async () => {
+    const fake = await fakeProvider((rec, res) => json(res, 200, chatOk('ok')));
+    const c = newCase('blocks');
+    const port = await startProxy(c, fake.url);
+    try {
+      const pdf = { type: 'document', source: { type: 'base64', media_type: 'application/pdf', data: 'AAAA' } };
+      const top = await post(port, '/v1/messages', { model: 'chat-model', max_tokens: 50, messages: [{ role: 'user', content: [pdf, { type: 'text', text: 'summarize' }] }] });
+      expect(top.status).toBe(200);
+      expect(fake.requests[0].body).toContain('[content block of type document was not passed on because the model cannot read it]');
+      const nested = await post(port, '/v1/messages', { model: 'resp-model', max_tokens: 50, messages: [{ role: 'user', content: [{ type: 'tool_result', tool_use_id: 'toolu_x', content: [{ type: 'tool_reference', tool_name: 'Read' }, pdf] }] }] });
+      expect(nested.status).toBe(200);
+      expect(fake.requests[1].body).toContain('[content block of type document was not passed on because the model cannot read it]');
+      expect(fake.requests[1].body).toContain('[tool reference: Read]');
+
+      const kept = await post(port, '/v1/messages', { model: 'chat-model', max_tokens: 50, messages: [
+        { role: 'user', content: 'hi' },
+        { role: 'assistant', content: [{ type: 'thinking', thinking: 'hm', signature: 'sig' }, { type: 'redacted_thinking', data: 'enc' }, { type: 'text', text: 'hello' }] },
+        { role: 'user', content: 'again' },
+      ] });
+      expect(kept.status).toBe(200);
+      expect(JSON.parse(fake.requests[2].body).messages).toEqual([
+        { role: 'user', content: 'hi' }, { role: 'assistant', content: 'hello' }, { role: 'user', content: 'again' },
+      ]);
+    } finally {
+      await c.stop();
+    }
+  });
+
+  it('a content block that became a notice stays a notice in the next turn of the same history, in both formats', async () => {
+    const fake = await fakeProvider((rec, res) => (rec.url === '/responses'
+      ? json(res, 200, { id: 'resp_t', status: 'completed', output: [{ type: 'message', content: [{ type: 'output_text', text: 'ok' }] }], usage: { input_tokens: 1, output_tokens: 1 } })
+      : json(res, 200, chatOk('ok'))));
+    const c = newCase('two-turns');
+    const port = await startProxy(c, fake.url);
+    try {
+      const pdf = { type: 'document', source: { type: 'base64', media_type: 'application/pdf', data: 'AAAA' } };
+      const history = [
+        { role: 'user', content: [pdf, { type: 'text', text: 'summarize' }] },
+        { role: 'assistant', content: [{ type: 'text', text: 'Reading.' }, { type: 'tool_use', id: 'toolu_x', name: 'Read', input: { path: 'a' } }] },
+        { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'toolu_x', content: [{ type: 'tool_reference', tool_name: 'Read' }, pdf] }] },
+      ];
+      for (const model of ['chat-model', 'resp-model']) {
+        const first = await post(port, '/v1/messages', { model, max_tokens: 50, messages: history });
+        expect(first.status, `${model} turn 1`).toBe(200);
+        const next = [...history, { role: 'assistant', content: [{ type: 'text', text: 'Summary.' }] }, { role: 'user', content: 'again' }];
+        const second = await post(port, '/v1/messages', { model, max_tokens: 50, messages: next });
+        expect(second.status, `${model} turn 2`).toBe(200);
+        for (const request of fake.requests.slice(-2)) {
+          expect(request.body).toContain('[content block of type document was not passed on because the model cannot read it]');
+          expect(request.body).toContain('[tool reference: Read]');
+        }
+      }
+    } finally {
+      await c.stop();
+    }
+  });
+
+  it('an answer cut at the output limit without a stream leaves out a call whose arguments are not complete, in both formats', async () => {
+    const fake = await fakeProvider((rec, res) => (rec.url === '/responses'
+      ? json(res, 200, { id: 'resp_cut', status: 'incomplete', incomplete_details: { reason: 'max_output_tokens' }, output: [
+        { type: 'message', content: [{ type: 'output_text', text: 'part' }] },
+        { type: 'function_call', call_id: 'call_ok', name: 'Read', arguments: '{"path":"a"}' },
+        { type: 'function_call', call_id: 'call_cut', name: 'Read', arguments: '{"pa' },
+        { type: 'function_call', call_id: 'call_empty', name: 'Read', arguments: '' },
+      ], usage: { input_tokens: 3, output_tokens: 9 } })
+      : json(res, 200, { id: 'c_cut', choices: [{ message: { role: 'assistant', content: 'part', tool_calls: [
+        { id: 'call_ok', type: 'function', function: { name: 'Read', arguments: '{"path":"a"}' } },
+        { id: 'call_cut', type: 'function', function: { name: 'Read', arguments: '{"pa' } },
+        { id: 'call_empty', type: 'function', function: { name: 'Read', arguments: '' } },
+      ] }, finish_reason: 'length' }], usage: { prompt_tokens: 3, completion_tokens: 9 } })));
+    const c = newCase('cut');
+    const port = await startProxy(c, fake.url);
+    try {
+      for (const model of ['chat-model', 'resp-model']) {
+        const reply = await post(port, '/v1/messages', { model, max_tokens: 50, messages: [{ role: 'user', content: 'read a' }] });
+        expect(reply.status, model).toBe(200);
+        expect(reply.json().stop_reason, model).toBe('max_tokens');
+        expect(reply.json().content, model).toEqual([{ type: 'text', text: 'part' }, { type: 'tool_use', id: expect.any(String), name: 'Read', input: { path: 'a' } }]);
+      }
+    } finally {
+      await c.stop();
+    }
+  });
+
+  it('an answer that is not cut and holds a call with incomplete arguments is refused with 502, in both formats', async () => {
+    const fake = await fakeProvider((rec, res) => (rec.url === '/responses'
+      ? json(res, 200, { id: 'resp_bad', status: 'completed', output: [{ type: 'function_call', call_id: 'call_bad', name: 'Read', arguments: '{"pa' }], usage: { input_tokens: 1, output_tokens: 1 } })
+      : json(res, 200, { id: 'c_bad', choices: [{ message: { role: 'assistant', content: null, tool_calls: [{ id: 'call_bad', type: 'function', function: { name: 'Read', arguments: '{"pa' } }] }, finish_reason: 'tool_calls' }], usage: { prompt_tokens: 1, completion_tokens: 1 } })));
+    const c = newCase('bad-args');
+    const port = await startProxy(c, fake.url);
+    try {
+      for (const model of ['chat-model', 'resp-model']) {
+        const reply = await post(port, '/v1/messages', { model, max_tokens: 50, messages: [{ role: 'user', content: 'read a' }] });
+        expect(reply.status, model).toBe(502);
+      }
+    } finally {
+      await c.stop();
+    }
+  });
+
+  it('a context overflow inside a stream carries the capability token of an HTTP overflow, with its type and message', async () => {
+    const error = { code: 'context_length_exceeded', message: 'Your input exceeds the context window of this model.' };
+    const fake = await fakeProvider((rec, res) => {
+      sseHead(res);
+      if (rec.url === '/responses') chunk(res, { type: 'response.failed', response: { status: 'failed', error } });
+      else chunk(res, { id: 'c1', error });
+      res.end();
+    });
+    const c = newCase('stream-overflow');
+    const port = await startProxy(c, fake.url);
+    try {
+      for (const model of ['resp-model', 'chat-model']) {
+        const reply = await post(port, '/v1/messages', { model, max_tokens: 50, stream: true, messages: [{ role: 'user', content: 'hi' }] });
+        expect(reply.status).toBe(200);
+        const failure = sseEvents(reply.text).find((e) => e.event === 'error');
+        expect(failure.data.error).toEqual({ type: 'invalid_request_error', message: `capability_rejected: prompt_too_long. ${error.message}` });
+      }
+    } finally {
+      await c.stop();
+    }
+  });
+
+  it('chat-completions stream: tool calls without index are told apart by their ids', async () => {
+    const fake = await fakeProvider((rec, res) => {
+      sseHead(res);
+      chunk(res, { id: 'c4', choices: [{ delta: { tool_calls: [{ id: 'call_a', type: 'function', function: { name: 'Read', arguments: '{"a":1}' } }] }, finish_reason: null }] });
+      chunk(res, { id: 'c4', choices: [{ delta: { tool_calls: [{ id: 'call_b', type: 'function', function: { name: 'Read', arguments: '{"b":2}' } }] }, finish_reason: null }] });
+      chunk(res, { id: 'c4', choices: [{ delta: {}, finish_reason: 'tool_calls' }] });
+      res.write('data: [DONE]\n\n');
+      res.end();
+    });
+    const c = newCase('tools-no-index');
+    const port = await startProxy(c, fake.url);
+    try {
+      const reply = await post(port, '/v1/messages', { ...chatUser, stream: true, tools: [{ name: 'Read', input_schema: { type: 'object' } }] });
+      const events = sseEvents(reply.text);
+      expect(events.filter((e) => e.event === 'content_block_start').map((e) => e.data.content_block.name)).toEqual(['Read', 'Read']);
+      const inputOf = (index) => JSON.parse(events.filter((e) => e.event === 'content_block_delta' && e.data.index === index).map((e) => e.data.delta.partial_json).join(''));
+      expect(inputOf(0)).toEqual({ a: 1 });
+      expect(inputOf(1)).toEqual({ b: 2 });
+      expect(events.find((e) => e.event === 'message_delta').data.delta.stop_reason).toBe('tool_use');
+    } finally {
+      await c.stop();
+    }
+  });
+
+  it('responses stream: an answer cut at max_output_tokens ends with max_tokens, also when a function call was open', async () => {
+    const fake = await fakeProvider((rec, res) => {
+      sseHead(res);
+      chunk(res, { type: 'response.output_item.added', output_index: 0, item: { type: 'function_call', call_id: 'call_m', name: 'Read', arguments: '' } });
+      chunk(res, { type: 'response.function_call_arguments.delta', output_index: 0, delta: '{"pa' });
+      chunk(res, { type: 'response.incomplete', response: { status: 'incomplete', incomplete_details: { reason: 'max_output_tokens' }, usage: { input_tokens: 2, output_tokens: 50 } } });
+      res.end();
+    });
+    const c = newCase('responses-cut');
+    const port = await startProxy(c, fake.url);
+    try {
+      const reply = await post(port, '/v1/messages', { model: 'resp-model', max_tokens: 50, stream: true, tools: [{ name: 'Read', input_schema: { type: 'object' } }], messages: [{ role: 'user', content: 'read' }] });
+      expect(sseEvents(reply.text).find((e) => e.event === 'message_delta').data.delta.stop_reason).toBe('max_tokens');
+    } finally {
+      await c.stop();
+    }
+  });
+
+  it('tool ids of two answers that both number their call call_0 differ; a later tool_result maps back to the provider id', async () => {
+    const fake = await fakeProvider((rec, res, n) => json(res, 200, { id: `c${n}`, choices: [{ message: { role: 'assistant', content: null, tool_calls: [{ id: 'call_0', type: 'function', function: { name: 'Read', arguments: '{"path":"a"}' } }] }, finish_reason: 'tool_calls' }], usage: { prompt_tokens: 1, completion_tokens: 1 } }));
+    const c = newCase('tool-ids');
+    const port = await startProxy(c, fake.url);
+    try {
+      const tools = [{ name: 'Read', input_schema: { type: 'object' } }];
+      const first = (await post(port, '/v1/messages', { ...chatUser, tools })).json();
+      const second = (await post(port, '/v1/messages', { ...chatUser, tools })).json();
+      const idSecond = second.content[0].id;
+      expect(first.content[0].id).not.toBe(idSecond);
+      const reply = await post(port, '/v1/messages', { model: 'chat-model', max_tokens: 50, messages: [
+        { role: 'user', content: 'read' },
+        { role: 'assistant', content: [{ type: 'tool_use', id: idSecond, name: 'Read', input: { path: 'a' } }] },
+        { role: 'user', content: [{ type: 'tool_result', tool_use_id: idSecond, content: 'B' }] },
+      ] });
+      expect(reply.status).toBe(200);
+      expect(JSON.parse(fake.requests[2].body).messages[2]).toEqual({ role: 'tool', tool_call_id: 'call_0', content: 'B' });
+    } finally {
+      await c.stop();
+    }
+  });
+
+  it('the window probe runs without CLAUDE_CONFIG_DIR: its launcher sees it unset and never the owner config directory', async () => {
+    const dir = join(tmp.dir, 'probe');
+    mkdirSync(dir, { recursive: true });
+    const launcher = join(dir, 'launcher.sh');
+    writeFileSync(launcher, 'printf "config=%s\\n" "${CLAUDE_CONFIG_DIR-unset}"\n');
+    const probe = fileURLToPath(new URL('../../../scripts/provider/probe-model-window.sh', import.meta.url));
+    const owner = join(dir, 'owner-config');
+    const result = await new Promise((done) => {
+      const child = spawn('bash', [probe], { env: { PATH: process.env.PATH, CLAUDE_CONFIG_DIR: owner, PROVIDER_LAUNCH: `bash ${launcher}` }, stdio: ['ignore', 'pipe', 'pipe'] });
+      let out = '';
+      child.stdout.on('data', (d) => { out += d; });
+      child.on('close', (code) => done({ code, out }));
+    });
+    expect(result.code).toBe(0);
+    expect(result.out.match(/config=\S*/g)).toEqual(['config=unset', 'config=unset']);
+  }, 15000);
+
   it('a profile given by --profiles-file (no pool) is read by the server, with no profiles variable in its environment', async () => {
     const fake = await fakeProvider((rec, res) => json(res, 200, chatOk('ok')));
     const c = newCase('profiles-file');
@@ -560,6 +774,170 @@ describe.skipIf(process.platform === 'win32')('wire translation (OpenAI-compatib
       expect(back.out).not.toContain('already running');
       expect(pid()).not.toBe(translatedPid);
     } finally {
+      await run(['stop', '--state-dir', c.stateDir], c.env);
+    }
+  }, 60000);
+
+  it('chat-completions stream: usage, a 40-character commit id in text and in tool arguments reach the client unchanged', async () => {
+    const sha = sha256('commit').slice(0, 40);
+    const fake = await fakeProvider((rec, res) => {
+      sseHead(res);
+      chunk(res, { id: 'c1', choices: [{ delta: { content: `commit ${sha}` }, finish_reason: null }] });
+      chunk(res, { id: 'c1', choices: [{ delta: { tool_calls: [{ index: 0, id: 'call_1', function: { name: 'Read', arguments: '{"ref":"' } }] }, finish_reason: null }] });
+      chunk(res, { id: 'c1', choices: [{ delta: { tool_calls: [{ index: 0, function: { arguments: `${sha}"}` } }] }, finish_reason: null }] });
+      chunk(res, { id: 'c1', choices: [{ delta: {}, finish_reason: 'tool_calls' }] });
+      chunk(res, { id: 'c1', choices: [], usage: { prompt_tokens: 4, completion_tokens: 3 } });
+      res.write('data: [DONE]\n\n');
+      res.end();
+    });
+    const c = newCase('stream-frames');
+    const port = await startProxy(c, fake.url);
+    try {
+      const reply = await post(port, '/v1/messages', { ...chatUser, stream: true });
+      expect(reply.status).toBe(200);
+      const events = sseEvents(reply.text);
+      expect(events.find((e) => e.event === 'message_delta').data.usage).toEqual({ input_tokens: 4, output_tokens: 3 });
+      expect(events.filter((e) => e.event === 'content_block_delta' && e.data.delta.type === 'text_delta').map((e) => e.data.delta.text).join('')).toBe(`commit ${sha}`);
+      const input = events.filter((e) => e.event === 'content_block_delta' && e.data.delta.type === 'input_json_delta').map((e) => e.data.delta.partial_json).join('');
+      expect(JSON.parse(input)).toEqual({ ref: sha });
+    } finally {
+      await c.stop();
+    }
+  }, 15000);
+
+  it('a provider that goes silent after its headers ends the stream with an error event naming the silence', async () => {
+    const fake = await fakeProvider((rec, res) => {
+      sseHead(res);
+      // Node sends the headers only with the first body write. Flush them so the proxy sees the answer and the silence bound applies,
+      // not the response header timeout.
+      res.flushHeaders();
+    });
+    const c = newCase('silent');
+    const args = ['start', '--profile', 'acme', '--upstream', fake.url, '--state-dir', c.stateDir, '--port', '0', '--client-token', 'none',
+      '--idle-timeout', '120', '--response-header-timeout-ms', '1500'];
+    const started = await run(args, c.env);
+    expect(started.code, started.err).toBe(0);
+    c.stop = () => run(['stop', '--state-dir', c.stateDir], c.env);
+    const port = Number(readFileSync(join(c.stateDir, 'proxy.port'), 'utf8'));
+    try {
+      // A silent stream should end within about 2 s (silence bound 1.5 s, checked each second). A reply that does not end is named with the
+      // proxy's output instead of waiting for the test timeout.
+      let timer = null;
+      const reply = await Promise.race([
+        post(port, '/v1/messages', { ...chatUser, stream: true }),
+        new Promise((_, rejectAfter) => { timer = setTimeout(() => rejectAfter(new Error(`no end of the stream 10 s after the request; ${serverOut(c)}`)), 10000); }),
+      ]).finally(() => clearTimeout(timer));
+      expect(reply.status, serverOut(c)).toBe(200);
+      const errors = sseEvents(reply.text).filter((e) => e.event === 'error');
+      expect(errors, serverOut(c)).toHaveLength(1);
+      expect(errors[0].data.error.message, serverOut(c)).toBe('upstream stream is silent');
+    } finally {
+      await c.stop();
+    }
+  }, 20000);
+
+  it('a start with other model ids on the same target and wire API keeps the running server, warns on stderr and exits 0', async () => {
+    const fake = await fakeProvider((rec, res) => json(res, 200, chatOk('ok')));
+    const c = newCase('keep', { models: PLAIN });
+    const args = ['start', '--profile', 'acme', '--upstream', fake.url, '--state-dir', c.stateDir, '--port', '0',
+      '--client-token', 'none', '--idle-timeout', '120', '--retry-base-delay-ms', '5', '--retry-max-delay-ms', '20'];
+    const setModels = (models) => writeFileSync(c.file, `${JSON.stringify({ defaultProfile: 'acme', profiles: { acme: { baseUrl: 'https://llm.acme.example/v1', apiKey: { file: c.keyFile }, models } } }, null, 2)}\n`, { mode: 0o600 });
+    const pid = () => readFileSync(join(c.stateDir, 'proxy.pid'), 'utf8').trim();
+    try {
+      const first = await run(args, c.env);
+      expect(first.code, first.err).toBe(0);
+      const running = pid();
+      setModels({ opus: { id: 'other-model' }, sonnet: { id: 'other-model' }, haiku: { id: 'other-model' } });
+      const changed = await run(args, c.env);
+      expect(changed.code, changed.err).toBe(0);
+      expect(changed.out).toContain('already running');
+      expect(changed.err).toContain('other models');
+      expect(changed.err).toContain('stop');
+      expect(pid()).toBe(running);
+    } finally {
+      await run(['stop', '--state-dir', c.stateDir], c.env);
+    }
+  }, 60000);
+
+  it('a start that changes the model id of a translated tier replaces the running server', async () => {
+    const fake = await fakeProvider((rec, res) => json(res, 200, chatOk('ok')));
+    const c = newCase('translated-id');
+    const args = ['start', '--profile', 'acme', '--upstream', fake.url, '--state-dir', c.stateDir, '--port', '0',
+      '--client-token', 'none', '--idle-timeout', '120', '--retry-base-delay-ms', '5', '--retry-max-delay-ms', '20'];
+    const pid = () => readFileSync(join(c.stateDir, 'proxy.pid'), 'utf8').trim();
+    try {
+      const first = await run(args, c.env);
+      expect(first.code, first.err).toBe(0);
+      const running = pid();
+      const doc = JSON.parse(readFileSync(c.file, 'utf8'));
+      doc.profiles.acme.models.opus.id = 'chat-model-2';
+      writeFileSync(c.file, `${JSON.stringify(doc, null, 2)}\n`, { mode: 0o600 });
+      const changed = await run(args, c.env);
+      expect(changed.code, changed.err).toBe(0);
+      expect(changed.out).not.toContain('already running');
+      expect(pid()).not.toBe(running);
+    } finally {
+      await run(['stop', '--state-dir', c.stateDir], c.env);
+    }
+  }, 60000);
+
+  it('a start that changes the model ids of a fallback profile replaces the server for a translated tier and keeps it for an anthropic one', async () => {
+    const fake = await fakeProvider((rec, res) => json(res, 200, chatOk('ok')));
+    // Every tier of the backup carries the same id and wireApi; undefined wireApi is the anthropic route.
+    const backup = (id, wireApi) => ({ opus: { id, wireApi }, sonnet: { id, wireApi }, haiku: { id, wireApi } });
+    const c = newCase('fallback-ids', { pool: true, models: PLAIN, fallback: { baseUrl: fake.url, models: backup('backup-a') } });
+    const args = ['start', '--profile', 'acme', '--upstream', fake.url, '--state-dir', c.stateDir, '--port', '0',
+      '--client-token', 'none', '--idle-timeout', '120', '--retry-base-delay-ms', '5', '--retry-max-delay-ms', '20'];
+    const pid = () => readFileSync(join(c.stateDir, 'proxy.pid'), 'utf8').trim();
+    const setBackup = (models) => {
+      const doc = JSON.parse(readFileSync(c.file, 'utf8'));
+      doc.profiles.backup.models = models;
+      writeFileSync(c.file, `${JSON.stringify(doc, null, 2)}\n`, { mode: 0o600 });
+    };
+    try {
+      const first = await run(args, c.env);
+      expect(first.code, first.err).toBe(0);
+      const running = pid();
+      setBackup(backup('backup-b'));
+      const anthropicId = await run(args, c.env);
+      expect(anthropicId.code, anthropicId.err).toBe(0);
+      expect(anthropicId.out).toContain('already running');
+      expect(anthropicId.err).toContain('other fallback');
+      expect(pid()).toBe(running);
+      setBackup(backup('backup-c', 'chat-completions'));
+      const translated = await run(args, c.env);
+      expect(translated.code, translated.err).toBe(0);
+      expect(translated.out).not.toContain('already running');
+      expect(pid()).not.toBe(running);
+      const translatedPid = pid();
+      setBackup(backup('backup-d', 'chat-completions'));
+      const translatedId = await run(args, c.env);
+      expect(translatedId.code, translatedId.err).toBe(0);
+      expect(translatedId.out).not.toContain('already running');
+      expect(pid()).not.toBe(translatedPid);
+    } finally {
+      await run(['stop', '--state-dir', c.stateDir], c.env);
+    }
+  }, 120000);
+
+  it('a start that translates replaces a running server that reports no settings', async () => {
+    const fake = await fakeProvider((rec, res) => json(res, 200, { limit: 16 }));
+    const c = newCase('no-settings');
+    const args = ['start', '--profile', 'acme', '--upstream', fake.url, '--state-dir', c.stateDir, '--port', '0',
+      '--client-token', 'none', '--idle-timeout', '120', '--retry-base-delay-ms', '5', '--retry-max-delay-ms', '20'];
+    // An older server: a process with the proxy's command-line markers (PROXY_MARKER in proxy-state.cjs) that answers /health without settings.
+    const old = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)', 'provider-proxy', '_serve'], { stdio: 'ignore' });
+    mkdirSync(c.stateDir, { recursive: true });
+    writeFileSync(join(c.stateDir, 'proxy.pid'), `${old.pid}\n`);
+    writeFileSync(join(c.stateDir, 'proxy.port'), `${new URL(fake.url).port}\n`);
+    writeFileSync(join(c.stateDir, 'proxy.target'), `${fake.url}\n`);
+    try {
+      const started = await run(args, c.env);
+      expect(started.code, started.err).toBe(0);
+      expect(started.out).not.toContain('already running');
+      expect(old.exitCode !== null || old.signalCode !== null).toBe(true);
+    } finally {
+      old.kill('SIGKILL');
       await run(['stop', '--state-dir', c.stateDir], c.env);
     }
   }, 60000);
@@ -665,6 +1043,26 @@ describe.skipIf(process.platform === 'win32')('wire translation (OpenAI-compatib
       await c.stop();
     }
   });
+
+  it('a provider error event in a stream: one error frame, the key never reaches the client, the message carries [REDACTED]', async () => {
+    const fake = await fakeProvider((rec, res) => {
+      sseHead(res);
+      res.write(`data: ${JSON.stringify({ error: { message: `bad key ${KEY}` } })}\n\n`);
+      res.end();
+    });
+    const c = newCase('stream-error-key');
+    const port = await startProxy(c, fake.url);
+    try {
+      const reply = await post(port, '/v1/messages', { ...chatUser, stream: true });
+      expect(reply.status).toBe(200);
+      expect(reply.text).not.toContain(KEY);
+      const errors = sseEvents(reply.text).filter((e) => e.event === 'error');
+      expect(errors).toHaveLength(1);
+      expect(errors[0].data.error.message).toBe('bad key [REDACTED]');
+    } finally {
+      await c.stop();
+    }
+  }, 15000);
 
   // Gzip-encoded answer of the provider, whatever the request asked for.
   const gzipped = (res, status, text) => {
