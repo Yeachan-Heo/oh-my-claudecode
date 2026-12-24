@@ -47,31 +47,37 @@ const count = (value) => (Number.isFinite(value) ? value : 0);
 const isOverflow = (code, message) => OVERFLOW.test(code) || OVERFLOW.test(message);
 const bareModelId = (id) => id.trim().replace(CONTEXT_SUFFIX, '');
 
-// True when at least one tier of the profile needs translation.
-function usesTranslation(models) {
-  return isObject(models) && TIERS.some((tier) => isObject(models[tier]) && (models[tier].wireApi ?? 'anthropic') !== 'anthropic');
+// The model entries a request can name: the tiers (opus, sonnet, haiku order), then the extra models in models.extra
+// (keyed by name; the gateway builds it from profile.extraModels).
+function entriesOf(models) {
+  const extra = isObject(models.extra) ? Object.values(models.extra) : [];
+  return [...TIERS.map((tier) => models[tier]), ...extra].filter(isObject);
 }
 
-// The profile model entry that serves the requested model: the tier whose id it is (opus, sonnet, haiku order), with the
-// context-window suffix ignored on both sides. A model that no tier names is served by the sonnet tier when the profile
-// translates (a profile translates all of its tiers or none), else by no tier (null).
+// True when at least one model entry of the profile needs translation.
+function usesTranslation(models) {
+  return isObject(models) && entriesOf(models).some((entry) => (entry.wireApi ?? 'anthropic') !== 'anthropic');
+}
+
+// The profile model entry that serves the requested model: the entry whose id it is (tiers first, then extra models), with the
+// context-window suffix ignored on both sides. A model that no entry names is served by the sonnet tier when the profile
+// translates (a profile translates all of its tiers or none), else by no entry (null).
 function tierEntry(models, modelId) {
   if (!isObject(models) || typeof modelId !== 'string') return null;
   const wanted = bareModelId(modelId);
-  for (const tier of TIERS) {
-    const entry = models[tier];
-    if (isObject(entry) && typeof entry.id === 'string' && bareModelId(entry.id) === wanted) return entry;
+  for (const entry of entriesOf(models)) {
+    if (typeof entry.id === 'string' && bareModelId(entry.id) === wanted) return entry;
   }
   if (!usesTranslation(models)) return null;
   return isObject(models.sonnet) ? models.sonnet : TIERS.map((tier) => models[tier]).find(isObject);
 }
 
-// wireApi of the tier that serves the requested model; anthropic when none does.
+// wireApi of the entry that serves the requested model; anthropic when none does.
 function wireApiFor(models, modelId) {
   return tierEntry(models, modelId)?.wireApi ?? 'anthropic';
 }
 
-// True when the tier that serves the requested model runs the tool shim (models.<tier>.toolShim, see shimRequest).
+// True when the entry that serves the requested model runs the tool shim (models.<tier>.toolShim, see shimRequest).
 function toolShimFor(models, modelId) {
   return tierEntry(models, modelId)?.toolShim === true;
 }
@@ -465,7 +471,7 @@ function shimMessage(message, ids) {
 
 // The Anthropic message for a complete provider answer of the given wire format.
 // options.toolShim: the answer text may hold calls of the tool shim (see tool-shim.cjs).
-function toAnthropicResponse(wireApi, json, model, ids, redact, { toolShim = false } = {}) {
+function toAnthropicResponse(wireApi, json, model, ids, redact = (text) => text, { toolShim = false } = {}) {
   if (!isObject(json)) throw new WireError('upstream answer is not a JSON object', 502);
   const failure = answerFailure(json, redact);
   if (failure) throw failure;

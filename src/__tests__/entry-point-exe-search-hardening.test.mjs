@@ -13,6 +13,7 @@ const ENTRY_POINTS = [
   { file: join('lib', 'council', 'worker.mjs'), importPath: '../windows-search.mjs', start: 'start();' },
   { file: 'media-worker.mjs', importPath: './lib/windows-search.mjs', start: 'run().catch(' },
   { file: 'media-wake.mjs', importPath: './lib/windows-search.mjs', start: 'main().then(' },
+  { file: 'vision-bridge.mjs', importPath: './lib/windows-search.mjs', start: 'main();' },
 ];
 
 describe('entry point windows executable search hardening', () => {

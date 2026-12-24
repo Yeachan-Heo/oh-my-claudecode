@@ -1,5 +1,5 @@
 import { describe, it, expect, beforeAll, beforeEach, afterEach, vi } from "vitest";
-import { mkdirSync, readFileSync } from "fs";
+import { mkdirSync, readFileSync, rmSync } from "fs";
 import { join } from "path";
 import { hostname } from "os";
 import { request as httpsRequest } from "https";
@@ -7,6 +7,7 @@ import type { EventEmitter } from "events";
 import { parseReplyRoutes, type InboundMessage, type RouteMatch } from "../inbound-router.js";
 import { registerMessage } from "../session-registry.js";
 import type { ReplyRoute } from "../types.js";
+import { ingressQueuePath } from "../channel-state.js";
 import {
   createMinimalDaemonEnv,
   deliverRoutedMessages,
@@ -15,6 +16,7 @@ import {
   resetBotIdentitiesForTests,
   pollTelegram,
   routeDisposition,
+  RateLimiter,
   routeInbound,
   type ReplyListenerDaemonConfig,
   type ReplyListenerState,
@@ -132,7 +134,18 @@ const ROUTES = parseReplyRoutes([
   { platform: "telegram", chat: "123", target: { pane: "%7" }, allowFrom: ["42"], activation: "always" },
 ]);
 
-const rateLimiter = { canProceed: () => true } as unknown as Parameters<typeof pollTelegram>[2];
+const rateLimiter = { canProceed: () => true, hasCapacity: () => true, record: () => {} } as unknown as Parameters<typeof pollTelegram>[2];
+
+describe("RateLimiter", () => {
+  it("takes no slot on hasCapacity, so a check whose message fails to queue keeps the slot", () => {
+    const limiter = new RateLimiter(2);
+    for (let i = 0; i < 10; i++) expect(limiter.hasCapacity()).toBe(true);
+    limiter.record();
+    limiter.record();
+    expect(limiter.hasCapacity()).toBe(false);
+    expect(limiter.canProceed()).toBe(false);
+  });
+});
 
 function daemonConfig(): ReplyListenerDaemonConfig {
   return {
@@ -815,5 +828,48 @@ describe("chat routes on Slack", () => {
     await deliverRoutedMessages(config, state, rateLimiter);
 
     expect(sendToPane).not.toHaveBeenCalled();
+  });
+});
+
+describe("the Telegram offset with the ingress queue on", () => {
+  beforeEach(() => {
+    process.env.OMC_CHANNELS_OPS = "1";
+  });
+
+  afterEach(() => {
+    delete process.env.OMC_CHANNELS_OPS;
+  });
+
+  it("does not advance the offset when the reply cannot be queued", async () => {
+    registerMessage({
+      platform: "telegram",
+      messageId: "500",
+      sessionId: "s1",
+      tmuxPaneId: "%7",
+      tmuxSessionName: "main",
+      event: "session-idle",
+      createdAt: new Date().toISOString(),
+    });
+    // A directory where the queue file belongs makes the queue fail to open, so the enqueue throws
+    mkdirSync(ingressQueuePath(), { recursive: true });
+    telegram.updates.push({
+      update_id: 9,
+      message: {
+        message_id: 501,
+        chat: { id: -1 },
+        from: { id: 42, username: "user42" },
+        text: "yes",
+        reply_to_message: { message_id: 500 },
+      },
+    });
+    const state = daemonState();
+
+    try {
+      await pollTelegram(daemonConfig(), state, rateLimiter);
+      expect(state.telegramLastUpdateId).toBeNull();
+      expect(state.errors).toBe(1);
+    } finally {
+      rmSync(ingressQueuePath(), { recursive: true, force: true });
+    }
   });
 });

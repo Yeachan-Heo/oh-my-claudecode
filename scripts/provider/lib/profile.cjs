@@ -47,6 +47,8 @@ const PROFILE_DEFAULTS = Object.freeze({
   claudeBinary: null,
   stateDir: null,
   models: Object.freeze({ default: 'sonnet' }),
+  extraModels: Object.freeze({}),
+  vision: Object.freeze({ timeoutMs: 30000 }),
   modelIdPrefixes: Object.freeze([]),
   contextWindow: 200000,
   requestTimeoutMs: 3000000,
@@ -139,7 +141,9 @@ const PROFILE_DEFAULTS = Object.freeze({
     module: null,
     virtualModels: Object.freeze([]),
     timeoutMs: 2000,
+    visionModel: false,
   }),
+  offload: Object.freeze({ tasks: Object.freeze({}) }),
   moa: Object.freeze({ presets: Object.freeze({}) }),
 });
 
@@ -297,11 +301,58 @@ const rule = {
       return checked;
     });
   },
+  // Extra models, keyed by a local name that is not a tier name: the model id the provider knows, its wire format, and whether
+  // the model reads images (vision) and may take a whole image turn as its agent (agent). Used by lib/vision.cjs.
+  extraModels: (v, p) => {
+    if (!isPlain(v)) fail(p, 'an object of extra models keyed by name');
+    const out = {};
+    for (const [name, entry] of Object.entries(v)) {
+      const here = `${p}.${name}`;
+      if (!EXTRA_NAME.test(name) || TIERS.includes(name)) fail(here, 'a name of 1 to 32 letters, digits, _ or - that is not a tier name');
+      if (!isPlain(entry)) fail(here, `an object with the fields ${EXTRA_FIELDS.join(', ')}`);
+      for (const key of Object.keys(entry)) {
+        if (!EXTRA_FIELDS.includes(key)) fail(`${here}.${key}`, `a known extra model field (${EXTRA_FIELDS.join(', ')})`);
+      }
+      if (typeof entry.id !== 'string' || entry.id === '') fail(`${here}.id`, 'a non-empty model id');
+      const checked = { id: entry.id, wireApi: 'anthropic', vision: false, agent: false };
+      if (entry.wireApi !== undefined) checked.wireApi = rule.oneOf('anthropic', 'chat-completions', 'responses')(entry.wireApi, `${here}.wireApi`);
+      if (entry.vision !== undefined) checked.vision = rule.bool(entry.vision, `${here}.vision`);
+      if (entry.agent !== undefined) checked.agent = rule.bool(entry.agent, `${here}.agent`);
+      if (checked.agent && !checked.vision) fail(`${here}.agent`, 'true only together with vision true');
+      out[name] = checked;
+    }
+    return out;
+  },
 };
 
 const ACCOUNT_FIELDS = ['id', 'label', 'type', 'key', 'priority', 'maxUsedPercent', 'roles'];
 const ACCOUNT_TYPES = ['api-key', 'oauth-token'];
 const ACCOUNT_ID = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/;
+const EXTRA_NAME = /^[A-Za-z][A-Za-z0-9_-]{0,31}$/;
+const EXTRA_FIELDS = ['id', 'wireApi', 'vision', 'agent'];
+
+// Named tasks of the offload worker (provider-offload.cjs): the kind, the tier, and the limits of the file and of the answer.
+const OFFLOAD_KINDS = ['summarize', 'digest', 'generate'];
+const OFFLOAD_FIELDS = ['kind', 'model', 'temperature', 'instructions', 'maxFileBytes', 'maxResultChars'];
+const offloadTask = (v, p) => {
+  if (!isPlain(v)) fail(p, 'an object with kind and model');
+  const unknown = Object.keys(v).find((k) => !OFFLOAD_FIELDS.includes(k));
+  if (unknown !== undefined) fail(`${p}.${unknown}`, `one of ${OFFLOAD_FIELDS.join(', ')}`);
+  return {
+    kind: rule.oneOf(...OFFLOAD_KINDS)(v.kind, `${p}.kind`),
+    model: rule.oneOf('opus', 'sonnet', 'haiku')(v.model, `${p}.model`),
+    temperature: v.temperature === undefined ? null : rule.num(0, 2)(v.temperature, `${p}.temperature`),
+    instructions: v.instructions === undefined ? '' : (typeof v.instructions === 'string' ? v.instructions : fail(`${p}.instructions`, 'a string')),
+    maxFileBytes: v.maxFileBytes === undefined ? 65536 : rule.int(64, 1048576)(v.maxFileBytes, `${p}.maxFileBytes`),
+    maxResultChars: v.maxResultChars === undefined ? 4000 : rule.int(1, 16384)(v.maxResultChars, `${p}.maxResultChars`),
+  };
+};
+const offloadTasks = (v, p) => {
+  if (!isPlain(v)) fail(p, 'an object of named tasks');
+  const out = {};
+  for (const [name, task] of Object.entries(v)) out[name] = offloadTask(task, `${p}.${name}`);
+  return out;
+};
 
 const TIER = {
   id: rule.str,
@@ -310,6 +361,7 @@ const TIER = {
   contextWindow: rule.int(1),
   wireApi: rule.oneOf('anthropic', 'chat-completions', 'responses', 'kiro'),
   toolShim: rule.bool,
+  vision: rule.bool,
 };
 const TIERS = Object.freeze(['opus', 'sonnet', 'haiku']);
 
@@ -329,6 +381,10 @@ const SCHEMA = {
     sonnet: TIER,
     haiku: TIER,
     default: rule.oneOf('opus', 'sonnet', 'haiku'),
+  },
+  extraModels: rule.extraModels,
+  vision: {
+    timeoutMs: rule.int(1, 2 ** 31),
   },
   modelIdPrefixes: rule.strs,
   contextWindow: rule.int(1),
@@ -359,7 +415,7 @@ const SCHEMA = {
     slotWaitMs: rule.int(0),
   },
   quota: {
-    adapter: rule.oneOf('monitor-limits', 'none'),
+    adapter: rule.oneOf('monitor-limits', 'clawrouter-usage', 'none'),
     url: rule.nullableStr,
     authScheme: rule.oneOf('bearer', 'raw'),
     thresholds: {
@@ -463,6 +519,10 @@ const SCHEMA = {
     module: rule.nullableStr,
     virtualModels: rule.strs,
     timeoutMs: rule.int(1, 2 ** 31),
+    visionModel: rule.bool,
+  },
+  offload: {
+    tasks: offloadTasks,
   },
   moa: (v, p) => normalizeMoa(v, p, fail),
 };
@@ -778,6 +838,7 @@ function loadProfile(env = process.env, { name, file, onWarning } = {}) {
   if (keyFile) profile.accounts = [singleAccount({ file: keyFile })];
   if (testUrl) profile.baseUrl = testUrl;
   if (nonEmpty(env.OMC_PROVIDER_ROUTER) === '1') profile.router.enabled = true;
+  if (nonEmpty(env.OMC_PROVIDER_VISION) === '1') profile.router.visionModel = true;
 
   requireFields(profile, chosen);
   profile.localService = profile.localService ? localServiceOf(profile.localService, profile.baseUrl, chosen) : null;
@@ -785,6 +846,7 @@ function loadProfile(env = process.env, { name, file, onWarning } = {}) {
   checkEndpoint(profile, chosen);
   checkKeylessPool(profile, chosen);
   // The process transport hands the account token to the child as CLAUDE_CODE_OAUTH_TOKEN: only a subscription (oauth-token) account has one.
+  // Checked after the key-file override, so it covers the account the child would get.
   if (profile.accountPool.transport === 'process') {
     const other = accountsOf(profile).find((entry) => entry.type !== 'oauth-token');
     if (other) throw new ProfileError('bad_field', `provider profile field profiles.${chosen}.accountPool.transport: the process transport takes only oauth-token accounts; account ${other.id} is ${other.type}`);
@@ -811,6 +873,7 @@ function loadProfile(env = process.env, { name, file, onWarning } = {}) {
   }
   return { name: chosen, file: path, profile, fromFile: true };
 }
+
 
 // The pool of 1 account that a single key source stands for (the old apiKey, or the test-only key file).
 function singleAccount(key) {

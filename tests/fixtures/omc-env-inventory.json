@@ -198,6 +198,10 @@
       "class": "public"
     },
     {
+      "name": "OMC_CHANNELS_OPS",
+      "class": "public"
+    },
+    {
       "name": "OMC_CHANNEL_ALLOWED_SENDERS",
       "class": "public"
     },
@@ -1088,6 +1092,10 @@
     {
       "name": "OMC_MODEL_ALIAS_SONNET",
       "class": "internal"
+    },
+    {
+      "name": "OMC_MODEL_COST",
+      "class": "public"
     },
     {
       "name": "OMC_MODEL_HIGH",
@@ -2212,6 +2220,10 @@
     {
       "name": "OMC_UPDATE_RECONCILE",
       "class": "internal"
+    },
+    {
+      "name": "OMC_VISION_MODEL",
+      "class": "public"
     },
     {
       "name": "OMC_VOICE_LANG",

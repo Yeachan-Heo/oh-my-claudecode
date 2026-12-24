@@ -272,6 +272,19 @@ describe('media worker: retries, cancellation and limits', { timeout: 30_000 }, 
     expect(existsSync(join(root, 'command-ran'))).toBe(false);
   });
 
+  it('a paid result whose download fails transiently is downloaded again by the same provider, and the next provider does not start', async () => {
+    const fal = await falServer({ downloadStatuses: [502] });
+    const command = writeCommandProvider("writeFileSync(join(process.env.OUT_DIR, 'command-ran'), 'x');");
+    const job = await runJob(['fal', 'command'], {
+      media: { falBaseUrl: fal.base, models: { video: { fal: 'fal-ai/t', command } } },
+    });
+
+    expect(job).toMatchObject({ status: 'succeeded', provider: 'fal' });
+    expect(fal.hits.starts).toBe(1);
+    expect(fal.hits.downloads).toBe(2);
+    expect(existsSync(join(root, 'command-ran'))).toBe(false);
+  });
+
   it('an output without content-length that passes the limit while it streams is refused, and no file is left', async () => {
     const fal = await falServer({ fileBytes: Buffer.alloc(17 * MIB, 3), streamed: true });
     const job = await runJob(['fal'], { media: { falBaseUrl: fal.base, models: { video: { fal: 'fal-ai/t' } } } });

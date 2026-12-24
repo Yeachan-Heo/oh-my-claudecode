@@ -582,6 +582,7 @@ describe('one record per project under a shared anchored root', () => {
     }));
   });
 });
+
 import { chmodSync } from 'node:fs';
 
 describe('two SessionStart writes and restore over the directories', () => {
