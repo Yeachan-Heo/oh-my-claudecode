@@ -1476,6 +1476,26 @@ async function subagentNeedMessage(toolName, toolInput, rawResponse, data, direc
   }
 }
 
+// The repeat and cycle warnings of tool-loop-warning.mjs, on with OMC_JEV_LOOP_WARNING=1 or OMC_LOOP_GUARD=warn|stop. Fail-open.
+async function loopWarningText(data) {
+  let hook = null;
+  let config = null;
+  try {
+    // The module is loaded only when one of its switches is set, so the default path pays nothing.
+    const env = process.env;
+    if (!env.OMC_JEV_LOOP_WARNING && !['warn', 'stop'].includes(String(env.OMC_LOOP_GUARD ?? '').trim())) return '';
+    hook = await import('./tool-loop-warning.mjs');
+    config = hook.loopWarningConfig();
+    if (!config.enabled) return '';
+    const { warnings } = hook.processCall(data, config, await hook.resolveStatePath(config, data));
+    return warnings.join('\n\n');
+  } catch {
+    // fail-open: no warning for this call; an error row in the journal when the module loaded and its config is known
+    if (hook && config) hook.recordError(config, 'other', data);
+    return '';
+  }
+}
+
 const REDACT_FAILED_NOTICE = '[REDACT] masking failed';
 const CUT_FAILED_NOTICE = '[OBSERVE] the element tree was not trimmed';
 
@@ -1910,7 +1930,8 @@ async function main() {
         recordHandoffWrite(await resolveOmcStateRoot(directory), {
           sessionId: data.session_id || data.sessionId || '',
           directory,
-          filePath: toolInput.file_path || toolInput.path || '',
+          // The path is written to the handoff marker: a stored secret in it is masked first, as the rest of the written data is.
+          filePath: maskStoredSecretsIn(toolInput.file_path || toolInput.path || '', secretLiterals),
         });
       } catch { /* best-effort: never breaks the hook */ }
     }
@@ -1935,7 +1956,8 @@ async function main() {
         const temp = await import(pathToFileURL(join(dirname(fileURLToPath(import.meta.url)), 'lib', 'temp-tracker.mjs')).href);
         if (temp.tempCleanupMode() !== 'off') {
           const stateDir = join(await resolveOmcStateRoot(directory), 'state');
-          temp.trackToolCallTempFiles({ stateDir, sessionId, toolName, toolInput, toolResponse: data.tool_response, toolUseId: data.tool_use_id, scratchpadDir: data.scratchpad_dir, projectDir: directory });
+          // The paths the call touched are written to the state: the call text and the result are masked with the stored secrets first.
+          temp.trackToolCallTempFiles({ stateDir, sessionId, toolName, toolInput: maskStoredSecretsIn(toolInput, secretLiterals), toolResponse: maskStoredSecretsIn(rawResponse, secretLiterals), toolUseId: data.tool_use_id, scratchpadDir: data.scratchpad_dir, projectDir: directory });
         }
       } catch { /* never breaks the hook */ }
     }
@@ -1979,6 +2001,7 @@ async function main() {
         }
       } catch { /* the advisor never breaks the hook */ }
     }
+    const loopWarning = await loopWarningText(data);
 
     // Append Bash commands to ~/.bash_history for terminal recall
     if ((toolName === 'Bash' || toolName === 'bash') && getBashHistoryConfig()) {
@@ -2009,7 +2032,8 @@ async function main() {
           typeof data.prompt === 'string' && data.prompt.trim().length > 0
             ? data.prompt
             : 'Ralph loop activated via Skill tool';
-        await initializeRalphStateForSkill(directory, omcRoot, sessionId, rawPrompt);
+        // The prompt is written to the ralph state: masked with the stored secrets first.
+        await initializeRalphStateForSkill(directory, omcRoot, sessionId, maskStoredSecretsIn(rawPrompt, secretLiterals));
       }
 
       const currentState = readSkillActiveState(directory, sessionId);
@@ -2139,6 +2163,7 @@ async function main() {
         toolInput,
       }),
       await maybeBuildPreemptiveCompactionMessage(toolName, maskedData, directory, data, secretLiterals),
+      loopWarning,
     );
     // Build response - use hookSpecificOutput.additionalContext for PostToolUse
     const yieldMessage = await agentYieldMessage(toolName, data, rawResponse, directory, secretLiterals);

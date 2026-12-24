@@ -415,7 +415,8 @@ export async function resolveSessionStatePathsForHook(directory, stateName, sess
 }
 
 /**
- * The project-scoped OMC directory `<project>/.omc`, the committable exception to the state root (docs/CLAUDE.md).
+ * The project-scoped OMC directory `<project>/.omc`, the committable exception to the state root (docs/CLAUDE.md). It is the
+ * .mjs mirror of getProjectOmcDir (src/lib/worktree-paths.ts).
  * It ignores OMC_STATE_DIR and keeps a project without git in its own directory, unlike resolveOmcStateRoot.
  *
  * @param {string} project - Project root
@@ -443,6 +444,17 @@ export function projectSkillsDir(project) {
  */
 export function projectReferencesFile(project) {
   return join(projectOmcDir(project), 'references.json');
+}
+
+/**
+ * The `.omc` directory in the user's home directory, `<home>/.omc`. It holds per-user files that stay there (the tool-policy trust
+ * file, the packs and the user policies), so it is not workspace state and does not follow the state root.
+ *
+ * @param {string} [home] - Home directory
+ * @returns {string} The user's `.omc` directory
+ */
+export function userOmcDir(home = homedir()) {
+  return join(home, '.omc');
 }
 
 const SESSION_ID_PATTERN = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,255}$/;

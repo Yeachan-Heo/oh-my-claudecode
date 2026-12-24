@@ -58,7 +58,7 @@ Write `report.md` and summarise it in the reply:
 
 - a table per round: criterion scores, aggregate, failing criteria, and every guard with its result;
 - the best copy (rule in step 3) with its round, aggregate, verdict and path; say so when no copy is free of a failed guard;
-- every `unverified` criterion and every `unverified` or `fail` guard by name, and what is needed to check it;
+- every `unverified` criterion and every `unverified` or `fail` guard by name, and what would check it;
 - the stop rule that ended the loop.
 
 Applying the best copy over the original is the user's decision. Do not apply it here.

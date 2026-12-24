@@ -8420,6 +8420,13 @@ export function resolveTeamStartupPlan(
     agentType: CliAgentType;
     reason: string;
   }> = [];
+  type StartupAssignment = {
+    agentType: CliAgentType;
+    model?: string;
+    reasoningEffort?: string;
+    role?: CanonicalTeamRole;
+    cliHome?: CliHome;
+  };
   const startupAssignments = new Map<string, StartupAssignment>();
   const effectiveAgentTypes = new Set<CliAgentType>();
   for (let i = 0; i < workerNames.length; i++) {

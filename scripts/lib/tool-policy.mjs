@@ -5,12 +5,17 @@ import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } fr
 import { homedir } from 'os';
 import { dirname, join } from 'path';
 import { POLICIES, bashLogText, bashPipelines, maskArgv, projectRootOf } from './tool-policy-catalog.mjs';
+import { evaluateCustomPolicies, evaluatePackPolicies, policyTimeoutMs } from './tool-policy-custom.mjs';
 
 export const CONFIRM_HINT = 'Run it yourself after confirming, or disable the policy.';
 export const LOG_FILE = 'tool-policy-log.jsonl';
 
 // The switch files in precedence order: the project file, the local file (meant for git ignore), the user file.
 export const SCOPES = ['project', 'local', 'user'];
+
+// A policy of an installed pack is named pack/policy in the switch files.
+export const isPackPolicyName = (name) => /^[a-z0-9][a-z0-9-]*\/[a-z0-9][a-z0-9-]*$/.test(name);
+const isKnownName = (name) => POLICIES.some((policy) => policy.name === name) || isPackPolicyName(name);
 
 const BYPASS_MODES = new Set(['bypassPermissions', 'dontAsk']);
 
@@ -48,6 +53,11 @@ function readScope(path) {
   }
 }
 
+// The verdict of one catalog policy for one call, before decisionFor. The hook and omc tool-policy backtest both use it.
+export function decideCatalogPolicy(policy, call) {
+  return call.bash?.unreadable === true && policy.category !== 'advice' ? UNREADABLE : policy.decide(call);
+}
+
 // The switch: the policies that the switch files enable (the sum over the files, so a repository can add policies). The switch files of
 // a repository (project and local, in the project root) can only add policies and make the mode stricter: they cannot switch
 // enforcement off, set observe, change a policy's allow list or put text into the denial. The parameters and the hint come from the
@@ -64,7 +74,7 @@ export function loadToolPolicyConfig(cwd, home = homedir()) {
   for (const data of [...repoFiles, ...userFiles]) {
     if (!Array.isArray(data.enabledPolicies)) continue;
     for (const name of data.enabledPolicies) {
-      if (typeof name === 'string' && POLICIES.some((policy) => policy.name === name)) enabled.add(name);
+      if (typeof name === 'string' && isKnownName(name)) enabled.add(name);
     }
   }
   const userMode = userFiles.map((data) => data.mode).find((value) => value === 'observe' || value === 'enforce') ?? 'enforce';
@@ -83,7 +93,7 @@ export function loadToolPolicyConfig(cwd, home = homedir()) {
 // Adds a policy to the enabled list of one switch file, or removes it from the list. The file is created when it is missing. A file
 // that exists but does not read as a JSON object is refused, so no other setting is overwritten.
 export function setPolicyEnabled({ cwd, home = homedir(), scope, name, enabled }) {
-  if (!POLICIES.some((policy) => policy.name === name)) throw new Error(`unknown policy: ${name}`);
+  if (!isKnownName(name)) throw new Error(`unknown policy: ${name}`);
   if (!SCOPES.includes(scope)) throw new Error(`unknown scope: ${scope}`);
   const path = scopePath(scope, cwd, home);
   let data = {};
@@ -115,50 +125,68 @@ function appendLog(stateDir, rows) {
   }
 }
 
-// The decision for one tool call under the switch: null when no enabled policy hits or the switch is off, otherwise
-// { decision, policy, reason } with decision deny, ask or instruct. Observe mode logs each hit as would-<decision> and lets the call
-// through. Every hit is logged in both modes; the strongest hit is enforced (the first one in catalog order among equals), and the
-// reason names the other hits too.
-export function evaluateToolPolicies({
+// The decision for one tool call under the switch: null when nothing hits or the switch is off, otherwise { decision, policy, reason }
+// with decision deny, ask or instruct. The hits are the enabled catalog policies, then the custom policy files and their outcomes;
+// the strongest hit is the one enforced (deny over ask over instruct), a tie goes to the earlier hit, and the reason names the
+// other hits too. Observe mode logs each hit as would-<decision> and lets the call through. Every hit, and every untrusted, failed
+// or timed-out custom policy, adds a row to the log. dryRun (omc tool-policy test) enforces in every mode and logs nothing.
+export async function evaluateToolPolicies({
   toolName,
   toolInput,
+  payload = {},
+  sessionId = '',
   cwd,
   home = homedir(),
   permissionMode = '',
   careful = false,
   stateDir,
   env = process.env,
+  dryRun = false,
 }) {
   if (env.OMC_TOOL_POLICIES === '0') return null;
   const config = loadToolPolicyConfig(cwd, home);
-  if (config.enabled.size === 0) return null;
-  const candidates = POLICIES.filter((policy) => config.enabled.has(policy.name) && policy.tools.includes(toolName));
-  if (candidates.length === 0) return null;
   const input = isObject(toolInput) ? toolInput : {};
-  const bash = toolName === 'Bash' && typeof input.command === 'string' ? bashPipelines(input.command) : null;
   const hits = [];
-  for (const policy of candidates) {
-    const refuse = bash?.unreadable === true && policy.category !== 'advice';
-    const result = refuse ? UNREADABLE : policy.decide({ toolName, toolInput: input, cwd, params: config.paramsOf(policy.name), bash });
-    if (result.decision !== 'allow') hits.push({ policy, reason: result.reason, decision: decisionFor(policy, result.decision, { permissionMode, careful }) });
+  const bash = toolName === 'Bash' && typeof input.command === 'string' ? bashPipelines(input.command) : null;
+  for (const policy of POLICIES) {
+    if (!config.enabled.has(policy.name) || !policy.tools.includes(toolName)) continue;
+    const result = decideCatalogPolicy(policy, { toolName, toolInput: input, cwd, params: config.paramsOf(policy.name), bash });
+    if (result.decision === 'allow') continue;
+    const decision = decisionFor(policy, result.decision, { permissionMode, careful });
+    hits.push({ policy: policy.name, category: policy.category, decision, reason: result.reason });
   }
-  if (hits.length === 0) return null;
-  const observe = config.mode === 'observe';
+  const call = { eventType: 'PreToolUse', toolName, toolInput: input, payload, sessionId };
+  const timeoutMs = policyTimeoutMs(env);
+  const packNames = [...config.enabled].filter(isPackPolicyName);
+  const outcomes = [
+    ...(await evaluateCustomPolicies({ call, cwd, home, timeoutMs })),
+    ...(await evaluatePackPolicies({ names: packNames, call, home, timeoutMs })),
+  ];
+  for (const outcome of outcomes) {
+    if (outcome.status === 'ok' && outcome.decision !== 'allow') {
+      hits.push({ policy: outcome.policy, category: undefined, decision: outcome.decision, reason: outcome.reason });
+    } else if (outcome.status === 'unavailable') {
+      hits.push({ policy: outcome.policy, category: undefined, decision: outcome.decision, reason: outcome.reason });
+    }
+  }
+  const observe = config.mode === 'observe' && !dryRun;
   const at = new Date().toISOString();
   const argv = bash ? bashLogText(bash, input.command) : maskArgv(describeCall(input)).slice(0, 300);
-  appendLog(
-    stateDir,
-    hits.map((hit) => ({ at, policy: hit.policy.name, decision: observe ? `would-${hit.decision}` : hit.decision, tool: toolName, argv })),
-  );
-  if (observe) return null;
+  const rows = [
+    ...hits.map((hit) => ({ policy: hit.policy, decision: observe ? `would-${hit.decision}` : hit.decision })),
+    ...outcomes
+      .filter((outcome) => outcome.status !== 'ok' && outcome.status !== 'unavailable')
+      .map((outcome) => ({ policy: outcome.policy, decision: outcome.status })),
+  ];
+  if (!dryRun) appendLog(stateDir, rows.map((row) => ({ at, ...row, tool: toolName, argv })));
+  if (observe || hits.length === 0) return null;
   const strongest = hits.reduce((best, hit) => (STRENGTH[hit.decision] > STRENGTH[best.decision] ? hit : best));
-  const { policy, reason, decision } = strongest;
-  let text = `[tool-policy ${policy.name}] ${reason}.`;
-  const others = hits.filter((hit) => hit !== strongest).map((hit) => hit.policy.name);
+  let text = `[tool-policy ${strongest.policy}] ${strongest.reason}.`;
+  const others = hits.filter((hit) => hit !== strongest).map((hit) => hit.policy);
   if (others.length > 0) text += ` Also matched: ${others.join(', ')}.`;
-  if (decision === 'deny' && policy.category === 'destructive') text += ` ${CONFIRM_HINT}`;
+  if (strongest.decision === 'deny' && strongest.category === 'destructive') text += ` ${CONFIRM_HINT}`;
   if (config.hint) text += ` ${config.hint}`;
-  return { decision, policy: policy.name, reason: text };
+  return { decision: strongest.decision, policy: strongest.policy, reason: text };
 }
 
 // The hit log summarised: the rows, and the count of each decision per policy (what `omc tool-policy review` prints).

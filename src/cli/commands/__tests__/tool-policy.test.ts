@@ -44,6 +44,14 @@ describe("omc tool-policy", () => {
     expect(existsSync(projectFile())).toBe(false);
   });
 
+  it("a refused disable leaves the target switch file as it was", () => {
+    toolPolicySetEnabled("block-sudo", "project", true, ctx());
+    toolPolicySetEnabled("block-sudo", "user", true, ctx());
+    expect(toolPolicySetEnabled("block-sudo", "project", false, ctx())).toBe(1);
+    expect(enabledIn(projectFile())).toEqual(["block-sudo"]);
+    expect(enabledIn(join(home, ".omc", "tool-policies.json"))).toEqual(["block-sudo"]);
+  });
+
   it("disable writes nothing when the policy has no switch file in that scope", () => {
     expect(toolPolicySetEnabled("block-sudo", "project", false, ctx())).toBe(0);
     expect(existsSync(projectFile())).toBe(false);
