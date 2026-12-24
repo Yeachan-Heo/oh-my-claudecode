@@ -96,6 +96,48 @@ describe.each(SQLITE_ENGINES)('sqlite task edge cases on %s', (engine) => {
     });
   });
 
+  run('finds a text key in an INT primary key column of a non-STRICT table', () => {
+    const path = fixture(`int-pk-${engine}.db`, (db) => {
+      db.exec("CREATE TABLE t (id INT PRIMARY KEY, v TEXT); INSERT INTO t VALUES ('abc', 'text key'), (2, 'two');");
+    });
+    expect(runSqliteOperation({ op: 'row', path, table: 't', key: 'abc' }, engines)).toEqual({
+      kind: 'row',
+      columns: ['id', 'v'],
+      row: ['abc', 'text key'],
+    });
+    expect(runSqliteOperation({ op: 'row', path, table: 't', key: '2' }, engines)).toEqual({
+      kind: 'row',
+      columns: ['id', 'v'],
+      row: ['2', 'two'],
+    });
+  });
+
+  run('finds a digit-only text key outside the 64-bit range in a column with no declared type', () => {
+    const big = '123456789012345678901234567890';
+    const path = fixture(`bigkey-${engine}.db`, (db) => {
+      db.exec('CREATE TABLE t (id PRIMARY KEY, v TEXT);');
+      db.prepare('INSERT INTO t VALUES (?, ?)').run(big, 'big');
+    });
+    expect(runSqliteOperation({ op: 'row', path, table: 't', key: big }, engines)).toEqual({
+      kind: 'row',
+      columns: ['id', 'v'],
+      row: [big, 'big'],
+    });
+  });
+
+  run('reads a table without a primary key by its ROWID even when a column is named rowid', () => {
+    const path = fixture(`rowid-shadow-${engine}.db`, (db) => {
+      db.exec(
+        "CREATE TABLE t (rowid INTEGER, value TEXT); INSERT INTO t (rowid, value) VALUES (2, 'first'), (1, 'second');",
+      );
+    });
+    expect(runSqliteOperation({ op: 'row', path, table: 't', key: '2' }, engines)).toEqual({
+      kind: 'row',
+      columns: ['rowid', 'value'],
+      row: ['1', 'second'],
+    });
+  });
+
   run('lists a table whose row count fails as a null count, and keeps the other tables', () => {
     // A virtual table whose module is missing stays in sqlite_master, and SELECT COUNT(*) on it fails.
     const path = fixture(`ghost-${engine}.db`, (db) => {
@@ -315,6 +357,34 @@ describe.each(SQLITE_ENGINES)('sqlite task on %s', (engine) => {
   run('runs a raw SELECT and reports that the rows were cut at the cap', () => {
     const result = runSqliteOperation({ op: 'query', path: usersDb, sql: 'SELECT id FROM users', maxRows: 2 }, engines);
     expect(result).toEqual({ kind: 'query', columns: ['id'], rows: [['1'], ['2']], truncated: true });
+  });
+
+  run('stops a raw SELECT at its result-byte budget instead of retaining every large value', () => {
+    const path = fixture(`bytes-${engine}.db`, (db) => {
+      db.exec('CREATE TABLE big (id INTEGER PRIMARY KEY, data BLOB);');
+      const insert = db.prepare('INSERT INTO big (data) VALUES (?)');
+      const blob = Buffer.alloc(512 * 1024, 7);
+      for (let index = 0; index < 6; index += 1) insert.run(blob);
+    });
+    const result = runSqliteOperation({ op: 'query', path, sql: 'SELECT data FROM big', maxRows: 100 }, engines);
+    expect(result).toMatchObject({ kind: 'query', columns: ['data'], truncated: true });
+    if (result.kind !== 'query') return;
+    expect(result.rows.length).toBeLessThan(6);
+    expect(result.rows[0]).toEqual(['<BLOB 524288 bytes>']);
+  });
+
+  run('stops a table read at its result-byte budget instead of retaining every large value', () => {
+    const path = fixture(`table-bytes-${engine}.db`, (db) => {
+      db.exec('CREATE TABLE big (id INTEGER PRIMARY KEY, data BLOB);');
+      const insert = db.prepare('INSERT INTO big (data) VALUES (?)');
+      const blob = Buffer.alloc(512 * 1024, 7);
+      for (let index = 0; index < 6; index += 1) insert.run(blob);
+    });
+    const result = runSqliteOperation({ op: 'table', path, table: 'big', limit: 100, offset: 0 }, engines);
+    expect(result).toMatchObject({ kind: 'table', columns: ['id', 'data'], totalCount: 6 });
+    if (result.kind !== 'table') return;
+    expect(result.rows.length).toBeLessThan(6);
+    expect(result.rows[0][1]).toBe('<BLOB 524288 bytes>');
   });
 
   run('reads integers above 2^53 exactly in table, row and query mode', () => {

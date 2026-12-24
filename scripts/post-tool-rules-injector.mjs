@@ -3,10 +3,12 @@
 /**
  * PostToolUse Hook: Rules and directory context (issue #2577 bug 2, issue #4006 finding 1)
  *
- * The one PostToolUse handler for Read, Write, Edit and MultiEdit. It injects two kinds of context:
+ * The one PostToolUse handler for Read, Write, Edit and MultiEdit. It injects three kinds of context:
  * - rule files (.claude/rules, .github/instructions, .cursor/rules, ~/.claude/rules) that apply to the accessed file;
  * - the nearest README.md / AGENTS.md files between the accessed file and the working directory root
- *   (post-tool-directory-context-injector.mjs, loaded as a module).
+ *   (post-tool-directory-context-injector.mjs, loaded as a module);
+ * - the note of the opt-in formatter after an edit (post-tool-formatter.mjs, loaded as a module, OMC_FORMATTER=1).
+ * With OMC_CONFLICT_HINT=1, a Read of a file with git conflict markers also gets a conflict hint, placed first.
  *
  * Uses content-hash + realpath dedup (via rules-injector storage) so the same
  * rule is never injected more than once per session regardless of how many
@@ -16,15 +18,20 @@
  * path via findProjectRoot, not from data.cwd. A .git FILE at the worktree
  * root stops the upward walk, preventing parent-repo rules from leaking in.
  *
- * Both parts together fit CONTEXT_LIMIT_CHARS. Whole entries are packed into the budget; an entry that does not fit is left
+ * The parts together fit CONTEXT_LIMIT_CHARS. Whole entries are packed into the budget; an entry that does not fit is left
  * out and not marked as injected, and a notice names its path.
  */
 
 import { isAbsolute, join, dirname } from 'path';
 import { fileURLToPath, pathToFileURL } from 'url';
+import { readFileSync, statSync } from 'fs';
 import { readStdin } from './lib/stdin.mjs';
-import { loadContextText } from './lib/context-text-loader.mjs';
+import { loadContextText, loadEnvelope } from './lib/context-text-loader.mjs';
+import { scanConflictLines } from './lib/conflict-scan.mjs';
+import { isToolGroupEnabled } from './lib/tool-groups.mjs';
 import { directoryContextFor } from './post-tool-directory-context-injector.mjs';
+import { formatterContextFor } from './post-tool-formatter.mjs';
+import { readDedupEnabled, recordReadDedup } from './lib/read-dedup.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = dirname(__filename);
@@ -50,6 +57,40 @@ try {
 const CONTEXT_LIMIT_CHARS = 9000;
 const PART_SEPARATOR = '\n\n';
 
+// Conflict hint (opt-in, OMC_CONFLICT_HINT=1): a Read of a file with git conflict markers gets one line with its block count
+// and line ranges. The parts are bounded (the path to 300 characters, ten ranges), so the hint is well within 1200 characters.
+const CONFLICT_SCAN_MAX_BYTES = 2 * 1024 * 1024;
+const CONFLICT_HINT_RANGES = 10;
+const CONFLICT_HINT_PATH_MAX = 300;
+
+function conflictHintFor({ toolName, filePath }, offset, displayPath) {
+  if (process.env.OMC_CONFLICT_HINT !== '1' || toolName !== 'Read') return '';
+  if (offset !== undefined && offset !== null && offset !== '' && Number(offset) !== 1) return '';
+  let content;
+  try {
+    // Only a regular file is read: a named pipe or a device can report size 0 and would block the read.
+    const stat = statSync(filePath);
+    if (!stat.isFile() || stat.size > CONFLICT_SCAN_MAX_BYTES) return '';
+    content = readFileSync(filePath, 'utf8');
+  } catch {
+    return '';
+  }
+  if (!content.includes('<<<<<<< ')) return '';
+  const lines = content.split('\n').map((line) => (line.endsWith('\r') ? line.slice(0, -1) : line));
+  const blocks = scanConflictLines(lines, 1);
+  if (blocks.length === 0) return '';
+  const shown = displayPath.length > CONFLICT_HINT_PATH_MAX
+    ? `...${displayPath.slice(-(CONFLICT_HINT_PATH_MAX - 3))}`
+    : displayPath;
+  const ranges = blocks.slice(0, CONFLICT_HINT_RANGES).map((block) => `L${block.startLine}-${block.endLine}`).join(', ');
+  const more = blocks.length > CONFLICT_HINT_RANGES ? ` and ${blocks.length - CONFLICT_HINT_RANGES} more` : '';
+  const word = blocks.length === 1 ? 'conflict' : 'conflicts';
+  const next = isToolGroupEnabled('conflict', process.env.OMC_ENABLE_TOOLS, process.env.OMC_DISABLE_TOOLS)
+    ? 'Use conflict_list to see the blocks and conflict_resolve to replace one.'
+    : 'See the fix-merge-conflicts skill for the procedure.';
+  return `Merge conflict markers: ${blocks.length} ${word} in ${shown}, at ${ranges}${more}. ${next}`;
+}
+
 // Opt-in text cleaning (OMC_CONTEXT_TEXT_SANITIZE=1 or true): the rules file text read from disk is cleaned before it is
 // injected. The header of each rule names its file and says which glob made it apply, so the paths of the rule files and
 // the matching globs are identifiers: they are written exactly, and the text around them is cleaned (see
@@ -64,6 +105,9 @@ async function rulesContextFor({ toolName, filePath, sessionId, cwd }, maxChars)
   // even when cwd points to a parent repository.
   const hook = createRulesInjectorHook(cwd);
   const sanitize = await loadContextText();
+  // Opt-in untrusted-data envelope (OMC_UNTRUSTED_ENVELOPE=1 or true): the whole rules text is framed after it is cleaned.
+  // The frame is part of what measure returns, so the packing budget counts it.
+  const envelope = await loadEnvelope();
   function ruleNames() {
     if (typeof hook.getRulesForFile !== 'function') return [];
     try {
@@ -84,13 +128,15 @@ async function rulesContextFor({ toolName, filePath, sessionId, cwd }, maxChars)
   const identifiers = () => escapedNames ??= [...new Set(ruleNames())]
     .filter(name => sanitize.escapeIdentifier(name) !== name);
   const render = text => {
-    if (!sanitize || !text) return text;
-    return sanitize.cleanTextBlockKeeping(text, identifiers());
+    if (!text || (!sanitize && !envelope)) return text;
+    const cleaned = sanitize ? sanitize.cleanTextBlockKeeping(text, identifiers()) : text;
+    return envelope ? envelope.untrustedEnvelopeAround(cleaned, 'file-content') : cleaned;
   };
   const measure = text => {
-    if (!sanitize || !text) return text.length;
-    // Plain ASCII cleaning preserves length except for structure markers.
-    if (!identifiers().length && !/[<\u0080-\uFFFF]/.test(text)) return text.length;
+    if (!sanitize && !envelope) return text.length;
+    if (!text) return text.length;
+    // Plain ASCII cleaning preserves length except for structure markers. The frame adds length, so it is measured as well.
+    if (!envelope && !identifiers().length && !/[<\u0080-\uFFFF]/.test(text)) return text.length;
     return render(text).length;
   };
   let commit;
@@ -138,13 +184,33 @@ async function main() {
     const filePath = isAbsolute(rawPath) ? rawPath : join(cwd, rawPath);
     const args = { toolName, filePath, sessionId, cwd };
 
-    // Each part fails on its own: an error in one leaves the other part in place. Rules come first; the directory
-    // context gets the budget that the rules left.
-    const rules = await rulesContextFor(args, CONTEXT_LIMIT_CHARS).catch(() => null);
+    // Unchanged-file read placeholder (OMC_READ_DEDUP=1, lib/read-dedup.mjs): remember what this agent read, forget what it wrote.
+    if (readDedupEnabled()) {
+      try {
+        await recordReadDedup({
+          directory: cwd,
+          sessionId: typeof data.session_id === 'string' ? data.session_id : '',
+          agentId: typeof data.agent_id === 'string' ? data.agent_id : '',
+          toolName,
+          toolInput,
+          filePath,
+        });
+      } catch {
+        // Fail open: the record is best effort.
+      }
+    }
+
+    // Each part fails on its own: an error in one leaves the other part in place. The conflict hint and the formatter note
+    // take their room from the budget first; the rules come next, and the directory context gets what the others left.
+    const hintText = conflictHintFor(args, toolInput.offset, rawPath);
+    const hintBudget = CONTEXT_LIMIT_CHARS - (hintText ? hintText.length + PART_SEPARATOR.length : 0);
+    const formatterText = (await formatterContextFor(args).catch(() => null)) ?? '';
+    const formatterBudget = formatterText ? formatterText.length + PART_SEPARATOR.length : 0;
+    const rules = await rulesContextFor(args, hintBudget - formatterBudget).catch(() => null);
     const rulesText = rules?.text ?? '';
-    const directoryBudget = CONTEXT_LIMIT_CHARS - (rulesText ? rulesText.length + PART_SEPARATOR.length : 0);
+    const directoryBudget = hintBudget - formatterBudget - (rulesText ? rulesText.length + PART_SEPARATOR.length : 0);
     const directoryText = (await directoryContextFor(args, directoryBudget).catch(() => null)) ?? '';
-    const texts = [rulesText, directoryText].filter(Boolean);
+    const texts = [hintText, rulesText, directoryText, formatterText].filter(Boolean);
 
     if (texts.length > 0) {
       console.log(JSON.stringify({

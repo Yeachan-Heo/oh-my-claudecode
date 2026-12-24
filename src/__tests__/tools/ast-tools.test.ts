@@ -2,7 +2,40 @@ import { afterEach, describe, it, expect } from 'vitest';
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { astGrepReplaceTool } from '../../tools/ast-tools.js';
+import { astGrepReplaceTool, getFilesForLanguages, type WalkLimit } from '../../tools/ast-tools.js';
+
+describe('getFilesForLanguages', () => {
+  // Four source files in one folder: two TypeScript and two Python.
+  function folderWithFour(): string {
+    const dir = mkdtempSync(join(tmpdir(), 'omc-langs-'));
+    for (const name of ['a.ts', 'b.py', 'c.ts', 'd.py']) writeFileSync(join(dir, name), 'x\n');
+    return dir;
+  }
+
+  it('counts each entry once across languages, so a limit of four entries lists both languages in full', () => {
+    const dir = folderWithFour();
+    try {
+      const limit: WalkLimit = { deadline: Date.now() + 60_000, maxEntries: 4, seen: 0 };
+      const listed = getFilesForLanguages(dir, ['typescript', 'python'], Number.POSITIVE_INFINITY, limit);
+
+      expect({ ts: listed.get('typescript')?.length, py: listed.get('python')?.length, stopped: limit.stopped }).toEqual({ ts: 2, py: 2, stopped: undefined });
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('stops at the shared limit, lists no more files than the limit allows, and marks the listing as cut', () => {
+    const dir = folderWithFour();
+    try {
+      const limit: WalkLimit = { deadline: Date.now() + 60_000, maxEntries: 2, seen: 0 };
+      const listed = getFilesForLanguages(dir, ['typescript', 'python'], Number.POSITIVE_INFINITY, limit);
+
+      expect({ total: [...listed.values()].flat().length, stopped: limit.stopped }).toEqual({ total: 2, stopped: true });
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
 
 describe('ast-tools', () => {
   describe('astGrepReplaceTool', () => {

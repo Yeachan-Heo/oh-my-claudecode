@@ -29,9 +29,10 @@ export type OwnerFenceCheck = { ok: true; record: OwnerEpochRecord } | { ok: fal
 
 function canonicalize(value: unknown): string {
   if (value === null || typeof value !== 'object') return JSON.stringify(value);
-  if (Array.isArray(value)) return `[${value.map(canonicalize).join(',')}]`;
+  // Same rules as JSON.stringify: an undefined array element becomes null and an undefined property is omitted.
+  if (Array.isArray(value)) return `[${value.map((item) => canonicalize(item ?? null)).join(',')}]`;
   const record = value as Record<string, unknown>;
-  return `{${Object.keys(record).sort().map((key) => `${JSON.stringify(key)}:${canonicalize(record[key])}`).join(',')}}`;
+  return `{${Object.keys(record).filter((key) => record[key] !== undefined).sort().map((key) => `${JSON.stringify(key)}:${canonicalize(record[key])}`).join(',')}}`;
 }
 
 function digest(value: unknown): string {
@@ -48,7 +49,8 @@ function parseRecord(path: string, expectedEpoch?: number): OwnerEpochRecord | n
     const parsed = JSON.parse(readFileSync(path, 'utf8')) as OwnerEpochRecord;
     if (parsed.schema_version !== 1 || !Number.isSafeInteger(parsed.epoch) || parsed.epoch < 1
       || (expectedEpoch !== undefined && parsed.epoch !== expectedEpoch)
-      || typeof parsed.nonce !== 'string' || typeof parsed.pid !== 'number'
+      || typeof parsed.nonce !== 'string' || parsed.nonce.length === 0
+      || !Number.isSafeInteger(parsed.pid) || parsed.pid < 1
       || !isValidProcessStartIdentity(parsed.process_started_at) || typeof parsed.payload_hash !== 'string') return null;
     const { payload_hash, ...unsigned } = parsed;
     return digest(unsigned) === payload_hash ? parsed : null;
@@ -67,12 +69,17 @@ function darwinProcessStartFromKinfo(raw: Buffer, nowSeconds = Math.floor(Date.n
   return `${seconds}:${micros}`;
 }
 
+/**
+ * `timeoutMs` bounds every exec-based probe (PowerShell, sysctl, ps) when a caller passes it; without it each probe runs
+ * unbounded. The Linux /proc read is a synchronous file read and is not bounded.
+ */
 export function processStartIdentityForPlatform(
   pid: number,
   platform: NodeJS.Platform = process.platform,
   exec: typeof execFileSync = execFileSync,
+  timeoutMs?: number,
 ): string | null {
-  return probeProcessStartIdentityForPlatform(pid, platform, exec, readFileSync, false).identity;
+  return probeProcessStartIdentityForPlatform(pid, platform, exec, readFileSync, false, timeoutMs).identity;
 }
 
 interface ProcessStartIdentityProbe {
@@ -110,8 +117,10 @@ function probeProcessStartIdentityForPlatform(
   exec: typeof execFileSync,
   read: typeof readFileSync,
   strict: boolean,
+  timeoutMs?: number,
 ): ProcessStartIdentityProbe {
   if (!Number.isSafeInteger(pid) || pid < 1) return { identity: null, precise: false };
+  const bound = timeoutMs === undefined ? {} : { timeout: timeoutMs };
   try {
     if (platform === 'linux') {
       const stat = read(`/proc/${pid}/stat`, 'utf8');
@@ -132,8 +141,9 @@ function probeProcessStartIdentityForPlatform(
       // uptime-relative value, so pairing it with the PID remains unique
       // across reboots without a separate boot identifier.
       const command = `(Get-Process -Id ${pid} -ErrorAction Stop).StartTime.ToUniversalTime().Ticks`;
+      // A bounded probe that does not answer in time is an unknown identity, not a hang of the hook.
       const ticks = exec('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', command],
-        { encoding: 'utf8', windowsHide: true }).trim();
+        { encoding: 'utf8', windowsHide: true, ...bound }).trim();
       return /^[1-9]\d*$/.test(ticks)
         ? { identity: `win32:${ticks}`, precise: true }
         : { identity: null, precise: false };
@@ -145,15 +155,18 @@ function probeProcessStartIdentityForPlatform(
       }
       try {
         const raw = exec('/usr/sbin/sysctl', ['-b', `kern.proc.pid.${pid}`], {
-          encoding: null, maxBuffer: 1024 * 1024, stdio: ['ignore', 'pipe', 'ignore'],
+          encoding: null, maxBuffer: 1024 * 1024, stdio: ['ignore', 'pipe', 'ignore'], ...bound,
         });
         const birth = darwinProcessStartFromKinfo(Buffer.isBuffer(raw) ? raw : Buffer.from(raw));
         if (birth) return { identity: `darwin:${birth}`, precise: true };
-      } catch {
-        // Fall through to the historical portable process listing.
+      } catch (error: unknown) {
+        // A sysctl cut short by the caller's bound is unknown. The portable listing would answer with a coarser token
+        // that the marker and hand-over comparisons do not match, so it is not consulted.
+        if ((error as NodeJS.ErrnoException).code === 'ETIMEDOUT') return { identity: null, precise: false };
+        // Any other sysctl failure falls through to the historical portable process listing.
       }
       const started = exec('ps', ['-o', 'lstart=', '-p', String(pid)], {
-        encoding: 'utf8', env: { ...process.env, LC_ALL: 'C', LANG: 'C' },
+        encoding: 'utf8', env: { ...process.env, LC_ALL: 'C', LANG: 'C' }, ...bound,
       }).trim();
       const startedAtMs = Date.parse(started);
       return started && Number.isFinite(startedAtMs)
@@ -161,7 +174,7 @@ function probeProcessStartIdentityForPlatform(
         : { identity: null, precise: false };
     }
     if (strict) return { identity: null, precise: false };
-    const started = exec('ps', ['-o', 'lstart=', '-p', String(pid)], { encoding: 'utf8' }).trim();
+    const started = exec('ps', ['-o', 'lstart=', '-p', String(pid)], { encoding: 'utf8', ...bound }).trim();
     return started
       ? { identity: `${platform}:${started}`, precise: false }
       : { identity: null, precise: false };
@@ -218,8 +231,11 @@ export function isValidStrictProcessStartIdentity(
   return false;
 }
 
-export function currentProcessStartIdentity(pid: number = process.pid): string | null {
-  return processStartIdentityForPlatform(pid);
+/** Hook callers and the hand-over lock pass `PROCESS_START_PROBE_TIMEOUT_MS`; other callers leave the probe unbounded. */
+export const PROCESS_START_PROBE_TIMEOUT_MS = 1000;
+
+export function currentProcessStartIdentity(pid: number = process.pid, timeoutMs?: number): string | null {
+  return processStartIdentityForPlatform(pid, process.platform, execFileSync, timeoutMs);
 }
 
 export function currentStrictProcessStartIdentity(pid: number = process.pid): string | null {
@@ -258,14 +274,14 @@ function processStartIdentitiesMayMatch(recorded: string, observed: string): boo
 }
 
 
-export function isProcessIdentityDead(record: Pick<OwnerEpochRecord, 'pid' | 'process_started_at'>): boolean {
+export function isProcessIdentityDead(record: Pick<OwnerEpochRecord, 'pid' | 'process_started_at'>, timeoutMs?: number): boolean {
   if (!Number.isSafeInteger(record.pid) || record.pid < 1 || !isValidProcessStartIdentity(record.process_started_at)) return false;
   try {
     process.kill(record.pid, 0);
   } catch (error: unknown) {
     return (error as NodeJS.ErrnoException).code === 'ESRCH';
   }
-  const observed = currentProcessStartIdentity(record.pid);
+  const observed = currentProcessStartIdentity(record.pid, timeoutMs);
   // Unknown or malformed identity is never positive proof of death.
   return isValidProcessStartIdentity(observed) && !processStartIdentitiesMayMatch(record.process_started_at, observed);
 }
@@ -288,15 +304,18 @@ export function readLatestOwnerEpoch(cwd: string, teamName: string): OwnerEpochR
 /** Publish a complete, canonical epoch through a hard link. Epoch files are never reclaimed. */
 export function publishOwnerEpoch(cwd: string, teamName: string, epoch: number, input: OwnerEpochInput = {}): OwnerEpochRecord {
   if (!Number.isSafeInteger(epoch) || epoch < 1) throw new Error('invalid_owner_epoch');
+  const pid = input.pid ?? process.pid;
+  const nonce = input.nonce ?? randomUUID();
+  if (!Number.isSafeInteger(pid) || pid < 1 || nonce.length === 0) throw new Error('invalid_owner_epoch');
   const target = absPath(cwd, TeamPaths.ownerEpoch(teamName, epoch));
   mkdirSync(dirname(target), { recursive: true, mode: 0o700 });
-  const start = input.processStartedAt ?? currentProcessStartIdentity(input.pid ?? process.pid);
+  const start = input.processStartedAt ?? currentProcessStartIdentity(pid);
   if (!isValidProcessStartIdentity(start)) throw new Error('process_start_identity_unavailable');
   const unsigned = {
     schema_version: 1 as const,
     epoch,
-    nonce: input.nonce ?? randomUUID(),
-    pid: input.pid ?? process.pid,
+    nonce,
+    pid,
     process_started_at: start,
     created_at: new Date().toISOString(),
     ...(input.heartbeat ? { heartbeat: input.heartbeat } : {}),

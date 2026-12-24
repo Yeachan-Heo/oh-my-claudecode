@@ -18,6 +18,7 @@ const mockIsEventAllowedByVerbosity = vi.fn();
 vi.mock("../config.js", () => ({
   getNotificationConfig: (profileName?: string) => mockGetNotificationConfig(profileName),
   isEventEnabled: (config: unknown, event: unknown) => mockIsEventEnabled(config, event),
+  getEnabledPlatforms: () => ["webhook"],
   getVerbosity: () => "session",
   getTmuxTailLines: () => 15,
   isEventAllowedByVerbosity: (verbosity: unknown, event: unknown) =>
@@ -115,6 +116,7 @@ describe("explicit event notification verbosity", () => {
         question: "Which option?",
       }),
       undefined,
+      new Set(["webhook"]),
     );
   });
 });

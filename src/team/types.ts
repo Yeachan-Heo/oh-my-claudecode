@@ -10,7 +10,7 @@ import type { TeamTaskStatus } from './contracts.js';
 import type { WorkerBinaryAttestation } from './binary-attestation.js';
 import type { TeamPhase } from './phase-controller.js';
 import type { TeamLeaderNextAction } from './leader-nudge-guidance.js';
-import type { CanonicalTeamRole, ExternalModelsDefaults, RoleAssignment } from '../shared/types.js';
+import type { CanonicalTeamRole, CliHome, ExternalModelsDefaults, RoleAssignment } from '../shared/types.js';
 
 /**
  * Immutable identity of the tmux server incarnation selected for a team.
@@ -128,8 +128,12 @@ export interface TeamTask {
   metadata?: Record<string, unknown>;
   blocked_by?: string[];
   depends_on?: string[];
+  /** Named worktree mode only: a task in depends_on whose completion commit (metadata.worktree_completion_commit) this task's worktree starts from. */
+  base_task_id?: string;
   version?: number;
   claim?: TeamTaskClaim;
+  /** Launch attempt of the claim that reached a terminal status; `claim` is cleared on that transition. */
+  last_claim_launch_attempt_id?: string;
   created_at: string;
   completed_at?: string;
   delegation?: TeamTaskDelegationPlan;
@@ -400,6 +404,10 @@ export interface TeamManifestV2 {
   team_state_root?: string;
   workspace_mode?: 'single' | 'worktree';
   worktree_mode?: 'disabled' | 'detached' | 'named';
+  /** Base branch of the pull requests of the team PR flow (OMC_TEAM_PR_FLOW=1 at start). Absent when the flow is off. */
+  pr_flow_base_branch?: string;
+  /** Stacked task bases (OMC_TEAM_STACK_BASE=1 at team start). Absent when the switch was off. Read by the process that completes a task. */
+  stack_base?: true;
   lifecycle_profile?: 'default' | 'linked_ralph';
   leader_pane_id: string | null;
   hud_pane_id: string | null;
@@ -441,6 +449,8 @@ export interface WorkerInfo {
   proven_unspawned_pane?: boolean;
   operational_state?: 'starting' | 'active' | 'dead' | 'stopped';
   launch_descriptor?: WorkerLaunchDescriptor;
+  /** CLI home of the account this worker's role names. Kept on the worker so a recovered worker gets the same home. */
+  cli_home?: CliHome;
 }
 
 export interface TeamScaleDownAttempt {
@@ -503,6 +513,10 @@ export interface TeamConfig {
   team_state_root?: string;
   workspace_mode?: 'single' | 'worktree';
   worktree_mode?: 'disabled' | 'detached' | 'named';
+  /** Base branch of the pull requests of the team PR flow (OMC_TEAM_PR_FLOW=1 at start). Absent when the flow is off. */
+  pr_flow_base_branch?: string;
+  /** Stacked task bases (OMC_TEAM_STACK_BASE=1 at team start). Absent when the switch was off. Read by the process that completes a task. */
+  stack_base?: true;
   lifecycle_profile?: 'default' | 'linked_ralph';
   leader_pane_id: string | null;
   hud_pane_id: string | null;
@@ -741,7 +755,7 @@ export type TaskReadiness =
 /** Result of claiming a task */
 export type ClaimTaskResult =
   | { ok: true; task: TeamTaskV2; claimToken: string }
-  | { ok: false; error: 'claim_conflict' | 'blocked_dependency' | 'task_not_found' | 'already_terminal' | 'worker_not_found'; dependencies?: string[] };
+  | { ok: false; error: 'claim_conflict' | 'blocked_dependency' | 'task_not_found' | 'already_terminal' | 'worker_not_found' | 'stack_base_unavailable'; dependencies?: string[]; reason?: string };
 
 /** Result of transitioning a task status */
 export type TransitionTaskResult =

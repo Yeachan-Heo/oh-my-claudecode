@@ -53,6 +53,38 @@ describe('collectCurrentWork', () => {
     });
   });
 
+  it('takes the last tool call and the newest files from one assistant row with several tool calls', () => {
+    const transcript = join(project, 'transcript.jsonl');
+    const edits = Array.from({ length: 6 }, (_, i) => ({
+      type: 'tool_use',
+      name: 'Edit',
+      input: { file_path: `/work/f${i + 1}.ts` },
+    }));
+    writeTranscript(transcript, [
+      userText('check the build'),
+      { message: { role: 'assistant', content: [
+        { type: 'tool_use', name: 'Read', input: { file_path: '/work/first.ts' } },
+        { type: 'tool_use', name: 'Edit', input: { file_path: '/work/second.ts' } },
+        { type: 'tool_use', name: 'Bash', input: { command: 'npm test' } },
+      ] } },
+    ]);
+
+    expect(collectCurrentWork(transcript)).toEqual({
+      last_user_message: 'check the build',
+      last_tool_call: { tool: 'Bash', where: 'npm test' },
+      recent_files: ['/work/second.ts', '/work/first.ts'],
+    });
+
+    writeTranscript(transcript, [{ message: { role: 'assistant', content: edits } }]);
+    expect(collectCurrentWork(transcript)?.recent_files).toEqual([
+      '/work/f6.ts',
+      '/work/f5.ts',
+      '/work/f4.ts',
+      '/work/f3.ts',
+      '/work/f2.ts',
+    ]);
+  });
+
   it('skips meta rows and system reminders when looking for the last user request', () => {
     const transcript = join(project, 'transcript.jsonl');
     writeTranscript(transcript, [

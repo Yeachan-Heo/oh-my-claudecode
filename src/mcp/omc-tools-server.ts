@@ -11,6 +11,7 @@ import { createSdkMcpServer, tool } from "@anthropic-ai/claude-agent-sdk";
 import { getInteropTools } from "../interop/mcp-bridge.js";
 import { TOOL_CATEGORIES, type ToolCategory } from "../constants/index.js";
 import { bindCodegraphTool, codegraphTool } from "../tools/codegraph-tools.js";
+import { createSshTools } from "../tools/ssh-tools.js";
 import { allTools as registryTools } from "./tool-registry.js";
 import { filterDisabledTools, tagCategory } from "./disable-tools.js";
 export { DISABLE_TOOLS_GROUP_MAP, parseDisabledGroups } from "./disable-tools.js";
@@ -23,6 +24,7 @@ export interface OmcToolContext {
 interface ToolDef {
   name: string;
   description: string;
+  describe?: () => string;
   category?: ToolCategory;
   schema: Record<string, unknown>;
   handler: (args: unknown, context?: OmcToolContext) => Promise<{ content: Array<{ type: 'text'; text: string }>; isError?: boolean }>;
@@ -36,37 +38,56 @@ const interopTools: ToolDef[] = interopToolsEnabled
   : [];
 
 // The standalone registry's tools, with their categories and the OMC_TASK_LIST opt-in, come first.
-const allTools: ToolDef[] = [
-  ...(registryTools as unknown as ToolDef[]),
+// Custom tools are loaded by the standalone server only, so custom_tools_reload would answer with an error here.
+export const allTools: ToolDef[] = [
+  // The extension manager runs in the standalone server only, which announces the list changes it makes.
+  ...(registryTools as unknown as ToolDef[]).filter(
+    (tool) => tool.category !== TOOL_CATEGORIES.CUSTOM && tool.category !== TOOL_CATEGORIES.EXT,
+  ),
   ...interopTools,
 ];
 
 // Read OMC_DISABLE_TOOLS once at startup and filter tools accordingly
 const enabledTools: ToolDef[] = filterDisabledTools(allTools);
 
-// Convert to SDK tool format; the optional context carries session-scoped values such as the working directory.
-// CodeGraph resolves its project from the session directory, so bind that directory into the tool itself.
-const buildSdkTools = (context?: OmcToolContext) =>
-  enabledTools.map(t => {
-    const def: ToolDef =
-      context?.workingDirectory !== undefined && t.name === codegraphTool.name
-        ? (bindCodegraphTool(context.workingDirectory) as ToolDef)
-        : t;
-    return tool(
+// A session-scoped tool reads its project from the session directory, so bind that directory into the tool itself:
+// CodeGraph resolves its project from it, and ssh_exec reads that project's ssh host registry.
+function bindToSession(t: ToolDef, context?: OmcToolContext): ToolDef {
+  const workingDirectory = context?.workingDirectory;
+  if (workingDirectory === undefined) return t;
+  if (t.name === codegraphTool.name) return bindCodegraphTool(workingDirectory) as ToolDef;
+  if (t.name === 'ssh_exec') return { ...t, ...(createSshTools(workingDirectory)[0] as unknown as ToolDef) };
+  return t;
+}
+
+/** Build an in-process MCP server whose tool handlers receive the given session context. */
+export function createOmcToolsServer(context?: OmcToolContext) {
+  const server = createSdkMcpServer({
+    name: "t",
+    version: "1.0.0",
+    tools: []
+  });
+
+  // ListTools reads a registered tool's description on every request. A tool with describe() changes while the server
+  // runs (ssh_exec lists the hosts of the registry), so keep description a getter instead of a string from startup.
+  for (const t of enabledTools) {
+    const def = bindToSession(t, context);
+    const registered = server.instance.tool(
       def.name,
       def.description,
       def.schema as Parameters<typeof tool>[2],
       async (args: unknown) => await def.handler(args, context)
     );
-  });
-
-/** Build an in-process MCP server whose tool handlers receive the given session context. */
-export function createOmcToolsServer(context?: OmcToolContext) {
-  return createSdkMcpServer({
-    name: "t",
-    version: "1.0.0",
-    tools: buildSdkTools(context)
-  });
+    const describe = def.describe;
+    if (describe) {
+      Object.defineProperty(registered, 'description', {
+        get: () => describe(),
+        enumerable: true,
+        configurable: true,
+      });
+    }
+  }
+  return server;
 }
 
 /**
@@ -134,6 +155,7 @@ interface ToolNameFilterOptions {
   includeWiki?: boolean;
   includeTaskList?: boolean;
   includeAgentResult?: boolean;
+  includeReportMetric?: boolean;
   includeDesktop?: boolean;
 }
 
@@ -153,6 +175,7 @@ function getExcludedCategories(options?: ToolNameFilterOptions): Set<ToolCategor
     includeWiki = true,
     includeTaskList = true,
     includeAgentResult = true,
+    includeReportMetric = true,
     includeDesktop = true,
   } = options || {};
 
@@ -171,6 +194,7 @@ function getExcludedCategories(options?: ToolNameFilterOptions): Set<ToolCategor
   if (!includeWiki) excludedCategories.add(TOOL_CATEGORIES.WIKI);
   if (!includeTaskList) excludedCategories.add(TOOL_CATEGORIES.TASK_LIST);
   if (!includeAgentResult) excludedCategories.add(TOOL_CATEGORIES.AGENT_RESULT);
+  if (!includeReportMetric) excludedCategories.add(TOOL_CATEGORIES.REPORT_METRIC);
   if (!includeDesktop) excludedCategories.add(TOOL_CATEGORIES.DESKTOP);
   return excludedCategories;
 }

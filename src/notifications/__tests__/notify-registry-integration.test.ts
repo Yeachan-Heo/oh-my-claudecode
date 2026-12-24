@@ -38,7 +38,11 @@ const mockGetTmuxTailLines = vi.fn<(config: unknown) => number>();
 vi.mock("../config.js", () => ({
   getNotificationConfig: (profileName?: string) => mockGetNotificationConfig(profileName),
   isEventEnabled: (config: unknown, event: unknown) => mockIsEventEnabled(config, event),
-  getEnabledPlatforms: () => ["discord-bot"],
+  // The OMC_* switches are not set in these tests, so every platform present in the config counts as activated.
+  getEnabledPlatforms: (config: Record<string, unknown>) =>
+    ["discord-bot", "telegram", "discord", "slack", "feishu", "webhook"].filter(
+      (platform) => (config[platform] as { enabled?: boolean } | undefined)?.enabled,
+    ),
   getVerbosity: () => "session",
   getTmuxTailLines: (config: unknown) => mockGetTmuxTailLines(config),
   isEventAllowedByVerbosity: () => true,
@@ -48,6 +52,7 @@ vi.mock("../config.js", () => ({
     users: undefined,
     roles: undefined,
   }),
+  validateMention: (raw: string | undefined) => raw,
 }));
 
 // Mock https for Telegram
@@ -224,6 +229,47 @@ describe("notify() -> session-registry integration", () => {
         sessionId: "sess-002",
         tmuxPaneId: "%42",
         event: "session-idle",
+      }),
+    );
+  });
+
+  it("registers feishu messageId in session registry after a chat POST", async () => {
+    const fetchMock = vi.fn(async (input: string | URL, _init?: RequestInit) => {
+      const url = String(input);
+      const data = url.includes("/open-apis/auth/v3/tenant_access_token/internal")
+        ? { code: 0, msg: "ok", tenant_access_token: "t-1", expire: 7200 }
+        : { code: 0, msg: "ok", data: { message_id: "om_sent_1" } };
+      return new Response(JSON.stringify(data), { status: 200, headers: { "Content-Type": "application/json" } });
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    mockGetNotificationConfig.mockReturnValue({
+      enabled: true,
+      feishu: {
+        enabled: true,
+        appId: "cli_test",
+        appSecret: "secret_test",
+        chatId: "oc_chat1",
+      },
+    });
+
+    const result = await notify("session-start", {
+      sessionId: "sess-feishu",
+      projectPath: "/test/project",
+    });
+
+    expect(result).not.toBeNull();
+    expect(result!.results).toContainEqual(expect.objectContaining({ platform: "feishu", success: true, messageId: "om_sent_1" }));
+    expect(fetchMock.mock.calls.some(([url, init]) => String(url).includes("/open-apis/im/v1/messages?receive_id_type=chat_id") && init?.method === "POST")).toBe(true);
+
+    expect(mockRegisterMessage).toHaveBeenCalledTimes(1);
+    expect(mockRegisterMessage).toHaveBeenCalledWith(
+      expect.objectContaining({
+        platform: "feishu",
+        messageId: "om_sent_1",
+        sessionId: "sess-feishu",
+        tmuxPaneId: "%42",
+        event: "session-start",
       }),
     );
   });
