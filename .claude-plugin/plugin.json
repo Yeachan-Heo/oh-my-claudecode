@@ -118,6 +118,7 @@
     "./skills/map/",
     "./skills/mcp-call/",
     "./skills/mcp-setup/",
+    "./skills/media-gen/",
     "./skills/mem-search/",
     "./skills/memory-review/",
     "./skills/merge-gate/",

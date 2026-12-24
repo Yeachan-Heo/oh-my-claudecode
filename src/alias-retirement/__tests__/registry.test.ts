@@ -64,7 +64,7 @@ describe('alias-retirement registry', () => {
     }
   });
 
-  it('built-in loader exposes 196 entries (194 canonical + 2 aliases) after the 5.0.0 retirement', () => {
+  it('built-in loader exposes 197 entries (195 canonical + 2 aliases) after the 5.0.0 retirement', () => {
     // This is the baseline that retirement must not silently change without an eligibility receipt.
     // Raised 37 -> 40 canonical when execute/review/research shipped as real
     // skill directories; this is an addition, not an alias retirement.
@@ -168,7 +168,7 @@ describe('alias-retirement registry', () => {
     // skill directory; an addition, not an alias retirement.
     // Raised 162 -> 164 canonical when eval-integrity and moonshot shipped as real
     // Raised 190 -> 191 canonical when tool-policy-draft shipped as a real skill.
-    // Raised 191 -> 194 canonical when merge-gate shipped as a real skill.
+    // Raised 191 -> 195 canonical when merge-gate shipped as a real skill.
     // skill directories; additions, not alias retirements.
     // Raised 162 -> 163 canonical when native-first shipped as a real skill
     // directory; an addition, not an alias retirement.
@@ -212,13 +212,13 @@ describe('alias-retirement registry', () => {
     // directory; an addition, not an alias retirement.
     // Raised 189 -> 190 canonical when brainstorm shipped as a real skill
     // directory; an addition, not an alias retirement.
-    // Raised 192 -> 194 canonical when memory-review shipped as a real skill
+    // Raised 192 -> 195 canonical when memory-review shipped as a real skill
     // directory; an addition, not an alias retirement.
     const all = createBuiltinSkills();
-    expect(all).toHaveLength(196);
+    expect(all).toHaveLength(197);
     const canonical = all.filter((s) => !s.aliasOf);
     const aliases = all.filter((s) => !!s.aliasOf);
-    expect(canonical).toHaveLength(194);
+    expect(canonical).toHaveLength(195);
     expect(aliases).toHaveLength(2);
     expect(aliases.map((s) => s.name).sort()).toEqual(['cancel-ralph', 'psm'].sort());
   });

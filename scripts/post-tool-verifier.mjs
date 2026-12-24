@@ -1788,8 +1788,8 @@ export function composeToolOutput(data, message = '', { budgetMs = REDACT_BUDGET
     }
   }
 
-  // Not while the secret store cannot be read either: this cut stores the original too.
-  if (pressureOn && masked && !NO_REPLACE.has(toolName) && !storeUnreadable) {
+  // Not for a text with withheld characters, nor while the secret store cannot be read: this cut stores the original too.
+  if (pressureOn && masked && masked.unscanned === 0 && !NO_REPLACE.has(toolName) && !storeUnreadable) {
     try {
       pressureStage(composed, data, pressure, stateRoot, masked.value);
     } catch {

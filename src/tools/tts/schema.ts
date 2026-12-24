@@ -32,6 +32,10 @@ export const ttsShape = {
     .min(1)
     .optional()
     .describe('Persona from voice.personas in .omc-config.json; without it voice.persona applies'),
+  with_timestamps: z
+    .boolean()
+    .optional()
+    .describe('Letta only: also write the word timings to a .json file beside the audio'),
 };
 
 export const ttsInput = z.object(ttsShape);
