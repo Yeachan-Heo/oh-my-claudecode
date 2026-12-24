@@ -1003,13 +1003,52 @@ function applyModelProfile(config: PluginConfig, envName: string | undefined): P
 }
 
 /**
- * `team.accounts` names credential directories that become a worker's CODEX_HOME. The project file is part of the
- * repository, so only the user config may define accounts.
+ * `team.accounts` names credential directories that become a worker's CODEX_HOME, and `team.workerAllow` widens a
+ * worker's tools. The project file is part of the repository, so only the user config may define either.
  */
 function rejectProjectTeamAccounts(projectConfig: PluginConfig): void {
   const team = (projectConfig as Record<string, unknown>).team;
-  if (team && typeof team === "object" && (team as Record<string, unknown>).accounts !== undefined) {
+  if (!team || typeof team !== "object") return;
+  const teamRecord = team as Record<string, unknown>;
+  if (teamRecord.accounts !== undefined) {
     throw new Error("[OMC] project team.accounts: not allowed in .claude/omc.jsonc; define CLI accounts in the user config");
+  }
+  if (teamRecord.workerAllow !== undefined) {
+    throw new Error("[OMC] project team.workerAllow: not allowed in .claude/omc.jsonc; define worker tool rules in the user config");
+  }
+}
+
+/**
+ * Under a guarded or probe worker permission switch the project file cannot choose a worker's provider. A provider
+ * without a profile keeps the bypass, so `team.roleRouting`, `team.ops.defaultAgentType` and the `roleRouting` of a
+ * project model profile are read from the user config only: the project copies are dropped with a warning.
+ */
+function ignoreProjectWorkerProviders(projectConfig: PluginConfig): void {
+  const permissions = process.env.OMC_TEAM_WORKER_PERMISSIONS?.trim().toLowerCase();
+  if (permissions !== "guarded" && permissions !== "probe") return;
+  const record = projectConfig as Record<string, unknown>;
+  const team = record.team;
+  if (team && typeof team === "object") {
+    const teamRecord = team as Record<string, unknown>;
+    if (teamRecord.roleRouting !== undefined) {
+      console.warn(`[OMC] project team.roleRouting ignored: OMC_TEAM_WORKER_PERMISSIONS=${permissions}; define it in the user config`);
+      delete teamRecord.roleRouting;
+    }
+    const ops = teamRecord.ops as Record<string, unknown> | undefined;
+    if (ops && typeof ops === "object" && ops.defaultAgentType !== undefined) {
+      console.warn(`[OMC] project team.ops.defaultAgentType ignored: OMC_TEAM_WORKER_PERMISSIONS=${permissions}; define it in the user config`);
+      delete ops.defaultAgentType;
+    }
+  }
+  const profiles = record.modelProfiles as Record<string, Record<string, unknown> | undefined> | undefined;
+  if (profiles && typeof profiles === "object") {
+    for (const profile of Object.values(profiles)) {
+      const profileTeam = profile?.team as Record<string, unknown> | undefined;
+      if (profileTeam && typeof profileTeam === "object" && profileTeam.roleRouting !== undefined) {
+        console.warn(`[OMC] project modelProfiles team.roleRouting ignored: OMC_TEAM_WORKER_PERMISSIONS=${permissions}; define it in the user config`);
+        delete profileTeam.roleRouting;
+      }
+    }
   }
 }
 
@@ -1048,6 +1087,8 @@ export function loadConfig(workingDirectory?: string): PluginConfig {
   // project replacement can never mask a malformed user profile.
   const userConfig = loadJsoncFile(paths.user);
   const projectConfig = loadJsoncFile(paths.project);
+  // Before the user layer is merged: a project provider that is ignored must not drop the account of a user role.
+  if (projectConfig) ignoreProjectWorkerProviders(projectConfig);
   if (userConfig) {
     validateAutopilotWorkflows(userConfig, "user");
     config = deepMerge(config, dropAccountsOfChangedProviders(userConfig, projectConfig));

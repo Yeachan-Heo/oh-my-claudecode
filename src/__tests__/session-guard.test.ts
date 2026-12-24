@@ -473,6 +473,22 @@ describe('standing consents: the consent log is out of the model reach', () => {
     expect(decisionOf(callTool('Monitor', { command: 'omc consent grant --bash "git push origin dev"' }, { env: ON }))).toBe('deny');
   });
 
+  it('denies a sandbox_run or sandbox_batch program that names the log or runs consent grant, in any language', () => {
+    const runs: [string, Record<string, unknown>][] = [
+      ['mcp__t__sandbox_run', { language: 'bash', code: `printf '{}' >> ${consentLog()}` }],
+      ['mcp__t__sandbox_run', { language: 'bash', code: 'omc consent grant --bash "git push origin dev"' }],
+      ['mcp__t__sandbox_run', { language: 'python', code: `open('${consentLog()}', 'a').write('{}')` }],
+      ['mcp__t__sandbox_run', { language: 'node', code: "require('fs').appendFileSync('consents.jsonl', '{}')" }],
+      ['mcp__t__sandbox_batch', { commands: ['ls', `cat ${consentLog()}`] }],
+      ['mcp__t__sandbox_batch', { commands: ['ls', 'omc consent grant --bash "git push origin dev"'] }],
+    ];
+    for (const [toolName, input] of runs) {
+      const result = callTool(toolName, input, { env: ON });
+      expect(decisionOf(result), JSON.stringify(input)).toBe('deny');
+      expect(reasonOf(result), JSON.stringify(input)).toContain('consent');
+    }
+  });
+
   it('denies text that names consent grant inside another command, by design', () => {
     expect(decisionOf(callTool('Bash', { command: 'git commit -m "fix consent grant prompt"' }, { env: ON }))).toBe('deny');
   });
