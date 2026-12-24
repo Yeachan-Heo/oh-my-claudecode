@@ -39,6 +39,8 @@ function serve(state) {
       if (req.method === 'POST' && path === '/v1/files') {
         const id = `file-in-${state.nextId++}`;
         state.files[id] = raw;
+        // 'unavailable' stores the file and answers the upload with HTTP 503.
+        if (state.upload === 'unavailable') { state.upload = 'accept'; send(503, { error: { message: 'the service is overloaded' } }); return; }
         if (state.upload === 'drop') { state.upload = 'accept'; drop(); return; }
         send(200, { id, object: 'file', purpose: 'batch' });
         return;
@@ -286,6 +288,20 @@ describe.skipIf(process.platform === 'win32')('batch engine, OpenAI-compatible w
     expect(out.stdout).toContain('submission rejected');
     expect(existsSync(join(project, 'out/v.md'))).toBe(false);
     expect(hitsOf(state, 'POST', '/v1/batches').length).toBe(before);
+  });
+
+  it('a 5xx upload answer records its HTTP status and that the input file may remain; clean does not report every remote file removed', async () => {
+    state.upload = 'unavailable';
+    const real = await submit('plan-upload-503.json', plan([{ id: 'u503', source: 'a.md', target: 'out/u503.md' }]));
+    expect(real.status, real.stderr).toBe(1);
+    expect(`${real.stdout}${real.stderr}`).toContain('the input file may have been stored at the provider');
+    const task = taskOf(real.stdout) ?? taskOf(real.stderr);
+    const [attempt] = JSON.parse(readFileSync(join(tmp.dir, 'state', 'batch', task, 'task.json'), 'utf8')).attempts;
+    expect(attempt).toMatchObject({ httpStatus: 503, uploadMayRemain: true, inputRef: null, remoteId: null });
+    const out = await run(['clean', task], { cwd: project, env });
+    expect(out.status, out.stderr).toBe(0);
+    expect(out.stdout).toContain('attempt 1 may have stored an input file at the provider');
+    expect(out.stdout).not.toContain('record deleted; remote files removed');
   });
 
   it('results: one empty answer and one truncated answer fail, one good answer is delivered, a second collect changes nothing', async () => {

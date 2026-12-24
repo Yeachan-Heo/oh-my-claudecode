@@ -56,7 +56,7 @@ import http from 'node:http';
 import https from 'node:https';
 import { createRequire } from 'node:module';
 import { join, resolve } from 'node:path';
-import { pipeline } from 'node:stream';
+import { pipeline, Transform } from 'node:stream';
 import { StringDecoder } from 'node:string_decoder';
 import { fileURLToPath } from 'node:url';
 import zlib from 'node:zlib';
@@ -1153,17 +1153,68 @@ function forward(res, upstreamRes, heldChunks, complete) {
   });
 }
 
+// Media type of a Content-Type header: lower case, without parameters.
+function mediaTypeOf(contentType) {
+  return String(contentType ?? '').split(';')[0].trim().toLowerCase();
+}
+
+// A zlib header (CMF 0x78, FLG 0x9c: default window and level). A deflate body without one is raw deflate.
+const ZLIB_HEADER = Buffer.from([0x78, 0x9c]);
+
+// Puts ZLIB_HEADER in front of a raw deflate body, so createInflate reads it. Providers send Content-Encoding: deflate with
+// or without the zlib wrapper, as decodeBody accepts both; the first two bytes tell them apart. A zlib stream starts with a
+// CMF whose low nibble is 8, and its first two bytes are a multiple of 31 as a pair.
+function zlibHeaderIfMissing() {
+  let head = Buffer.alloc(0);
+  let decided = false;
+  return new Transform({
+    transform(chunk, _encoding, callback) {
+      if (decided) {
+        callback(null, chunk);
+        return;
+      }
+      head = Buffer.concat([head, chunk]);
+      if (head.length < 2) {
+        callback();
+        return;
+      }
+      decided = true;
+      const zlibWrapped = (head[0] & 0x0f) === 8 && ((head[0] << 8) | head[1]) % 31 === 0;
+      const out = zlibWrapped ? head : Buffer.concat([ZLIB_HEADER, head]);
+      head = null;
+      callback(null, out);
+    },
+  });
+}
+
+// The decoding streams of a Content-Encoding (gzip, x-gzip, deflate, br), in the order the bytes pass them; null for any other encoding.
+function streamDecoders(contentEncoding) {
+  const decoders = [];
+  for (const encoding of connectionTokens(contentEncoding).filter((e) => e !== 'identity').reverse()) {
+    if (encoding === 'gzip' || encoding === 'x-gzip') decoders.push(zlib.createGunzip());
+    // A raw deflate body ends without the zlib check value: Z_SYNC_FLUSH ends it cleanly once its output is out, as in decodeBody.
+    else if (encoding === 'deflate') decoders.push(zlibHeaderIfMissing(), zlib.createInflate({ finishFlush: zlib.constants.Z_SYNC_FLUSH }));
+    else if (encoding === 'br') decoders.push(zlib.createBrotliDecompress());
+    else return null;
+  }
+  return decoders;
+}
+
 // Answers a success of a routed request. The model the provider named is replaced by the virtual id the client asked for
-// (see lib/router.cjs). An uncompressed event stream is rewritten as it passes; other answers are read whole, decoded and sent
+// (see lib/router.cjs). An event stream is decoded and rewritten as it passes; other answers are read whole, decoded and sent
 // again, and an answer whose text cannot be rewritten is sent as it came.
 function forwardRouted(res, upstreamRes, virtualModel, maxBytes, idleMs) {
   const statusCode = upstreamRes.statusCode;
-  if (String(upstreamRes.headers['content-type'] ?? '').startsWith('text/event-stream') && !upstreamRes.headers['content-encoding']) {
+  const decoders = mediaTypeOf(upstreamRes.headers['content-type']) === 'text/event-stream'
+    ? streamDecoders(upstreamRes.headers['content-encoding'])
+    : null;
+  if (decoders !== null) {
     return new Promise((done) => {
-      // The rewrite changes the byte count, so the provider's Content-Length is not forwarded.
+      // The rewrite changes the byte count and the decoded stream has no encoding, so the provider's Content-Length and
+      // Content-Encoding are not forwarded. Once the headers are out, a decoder error closes the response (no 502 is possible).
       res.writeHead(statusCode, upstreamRes.statusMessage, keptHeaders(upstreamRes.rawHeaders));
       res.flushHeaders();
-      pipeline(upstreamRes, new routerLib.FirstEventRewriter(virtualModel), res, () => done());
+      pipeline(upstreamRes, ...decoders, new routerLib.FirstEventRewriter(virtualModel), res, () => done());
     });
   }
   return collectBody(upstreamRes, maxBytes, idleMs).then((buffer) => {
@@ -1172,10 +1223,7 @@ function forwardRouted(res, upstreamRes, virtualModel, maxBytes, idleMs) {
       return;
     }
     const decoded = decodeBody(buffer, upstreamRes.headers['content-encoding']);
-    const isStream = String(upstreamRes.headers['content-type'] ?? '').startsWith('text/event-stream');
-    const rewritten = decoded === null ? null : (isStream
-      ? routerLib.rewriteFirstEvent(decoded, virtualModel)
-      : routerLib.rewriteJsonModel(decoded, virtualModel));
+    const rewritten = decoded === null ? null : routerLib.rewriteJsonModel(decoded, virtualModel);
     if (rewritten === null) {
       res.writeHead(statusCode, upstreamRes.statusMessage, filterResponseHeaders(upstreamRes.rawHeaders));
       res.end(buffer);

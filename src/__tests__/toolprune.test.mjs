@@ -157,11 +157,15 @@ describe('proposeTools', () => {
   it('proposes no tool that the skills, agents, commands or AGENTS.md name, because the guidance tells the model to call it', () => {
     const repo = join(dirname(fileURLToPath(import.meta.url)), '..', '..');
     const sources = [join(repo, 'AGENTS.md'), ...filesUnder(join(repo, 'skills')), ...filesUnder(join(repo, 'agents')), ...filesUnder(join(repo, 'commands'))];
-    const guidance = sources.map((file) => readFileSync(file, 'utf8')).join('\n');
-    const named = TOOLPRUNE_CANDIDATES
-      .map((name) => name.replace(TOOLPRUNE_MCP_PREFIX, ''))
-      .filter((bare) => new RegExp(`(?<![A-Za-z0-9])${bare}(?![A-Za-z0-9_])`).test(guidance));
-    expect(named).toEqual([]);
+    const guidance = sources.map((file) => withoutDisallowedToolsLine(readFileSync(file, 'utf8'))).join('\n');
+    expect(namedCandidates(guidance)).toEqual([]);
+  });
+
+  it('still detects a candidate named in a skill description or body, and skips only the frontmatter disallowed-tools line', () => {
+    const named = (text) => namedCandidates(withoutDisallowedToolsLine(text));
+    expect(named('---\ndescription: uses NotebookEdit\ndisallowed-tools: NotebookEdit\n---\n\nBody.\n')).toEqual(['NotebookEdit']);
+    expect(named('---\ndescription: x\ndisallowed-tools: NotebookEdit\n---\n\nRun NotebookEdit.\n')).toEqual(['NotebookEdit']);
+    expect(named('---\ndescription: x\ndisallowed-tools: NotebookEdit\n---\n\nBody.\n')).toEqual([]);
   });
 
   it('counts a call made under the mcp__t__ name as a use of the plugin name', () => {
@@ -186,6 +190,17 @@ it('never proposes lsp_rename, which the refactor skill previews with', () => {
   expect(TOOLPRUNE_CANDIDATES).not.toContain(rename);
   expect(TOOLPRUNE_NEVER_PRUNED).toContain(rename);
 });
+
+// The frontmatter `disallowed-tools:` line forbids a tool; it does not ask the model to call it.
+function withoutDisallowedToolsLine(text) {
+  return text.replace(/^(---\n[\s\S]*?\n---\n)/, (block) => block.replace(/^disallowed-tools:.*\n/m, ''));
+}
+
+function namedCandidates(guidance) {
+  return TOOLPRUNE_CANDIDATES
+    .map((name) => name.replace(TOOLPRUNE_MCP_PREFIX, ''))
+    .filter((bare) => new RegExp(`(?<![A-Za-z0-9])${bare}(?![A-Za-z0-9_])`).test(guidance));
+}
 
 function filesUnder(dir) {
   return readdirSync(dir, { withFileTypes: true }).flatMap((entry) =>

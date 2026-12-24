@@ -112,7 +112,7 @@ async function submitAttempt(ctx, task, dir, apiKey, assembled, attemptNo, maxOu
     if (!fresh) continue;
     Object.assign(item, { attempt: attemptNo, status: 'pending', reason: null, holdReason: null, sourceSha256: fresh.sourceSha256 });
   }
-  const attempt = { n: attemptNo, state: 'intent', intentAt: now(), maxOutputTokens, worstUsd, requestCount: requests.length, remoteId: null, inputRef: null, error: null, httpStatus: null };
+  const attempt = { n: attemptNo, state: 'intent', intentAt: now(), maxOutputTokens, worstUsd, requestCount: requests.length, remoteId: null, inputRef: null, uploadMayRemain: false, error: null, httpStatus: null };
   task.attempts.push(attempt);
   ledger.writeRecord(dir, task);
 
@@ -122,6 +122,7 @@ async function submitAttempt(ctx, task, dir, apiKey, assembled, attemptNo, maxOu
   } catch (error) {
     attempt.error = error.message;
     attempt.httpStatus = error.status ?? null;
+    attempt.uploadMayRemain = error.uploadMayRemain === true;
     attempt.inputRef = error.inputRef ?? null;
     if (error.definite === true) {
       attempt.state = 'rejected';
@@ -635,11 +636,17 @@ async function clean(ctx, taskId, { force }) {
         remoteFailure = mask(error.message);
       }
     }
+    // An upload whose answer was lost or was a 5xx may have stored an input file that no attempt holds an id for. removeRemote cannot
+    // reach that file, so the report says so instead of claiming that every remote file was removed.
+    const unknownFiles = task.attempts.filter((a) => a.uploadMayRemain === true && a.inputRef === null).map((a) => a.n);
+    const may = unknownFiles.length === 0
+      ? ''
+      : `; attempt ${unknownFiles.join(', ')} may have stored an input file at the provider that the record holds no id for; check the provider console`;
     ledger.rmTask(dir);
-    if (remoteFailure !== null) return [`${remoteFailure}; record deleted with --force; check the provider console for the remote files`];
-    if (removes) return [`task ${task.id}: record deleted; remote files removed; no batch was cancelled`];
-    if (settled) return [`task ${task.id}: record deleted; no batch was cancelled`];
-    return [`task ${task.id}: record deleted; no batch was cancelled; remote files of the open attempt were kept`];
+    if (remoteFailure !== null) return [`${remoteFailure}; record deleted with --force; check the provider console for the remote files${may}`];
+    if (removes) return [`task ${task.id}: record deleted; ${unknownFiles.length === 0 ? 'remote files removed' : 'known remote files removed'}; no batch was cancelled${may}`];
+    if (settled) return [`task ${task.id}: record deleted; no batch was cancelled${may}`];
+    return [`task ${task.id}: record deleted; no batch was cancelled; remote files of the open attempt were kept${may}`];
   });
 }
 
