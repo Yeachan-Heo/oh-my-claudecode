@@ -1304,6 +1304,29 @@ describe('TDD guard, redirections, test layouts and MCP writes (order and strict
     expect(PRE_EDIT('src/a.ts').denied, 'the green run with 2>&1 refuses the source write').toBe(true);
   });
 
+  it('rm of a test file after a red run is not a test edit: the source write stays allowed in strict mode', () => {
+    editTest();
+    FAIL_BASH('npx vitest run', STRICT);
+    expect(preSource().denied, 'the red run lets the source write through').toBe(false);
+    POST_BASH('rm -f src/a.test.ts', '', STRICT);
+    expect(preSource().denied, 'the removal does not make the red run stale').toBe(false);
+  });
+
+  it('a write to a test file after a red run is still a test edit in strict mode', () => {
+    editTest();
+    FAIL_BASH('npx vitest run', STRICT);
+    POST_BASH('echo x > src/a.test.ts', '', STRICT);
+    expect(preSource().denied, 'the redirect rewrites the test, so the red run is stale').toBe(true);
+  });
+
+  it('rm of a test file after a green run is not a test edit: the source write stays refused in order and always modes', () => {
+    POST_EDIT_OK('src/a.test.ts', TDD_ALWAYS);
+    POST_BASH('npx vitest run', PASS, TDD_ALWAYS);
+    expect(PRE_EDIT('src/a.ts').denied, 'the green run refuses the source write').toBe(true);
+    POST_BASH('rm -f src/a.test.ts', '', TDD_ALWAYS);
+    expect(PRE_EDIT('src/a.ts').denied, 'the removal does not reopen the source write').toBe(true);
+  });
+
   it.each<[string, string]>([
     ['a redirect to a file', 'npx vitest run > out.log'],
     ['an append to a file', 'npx vitest run >> out.log'],
