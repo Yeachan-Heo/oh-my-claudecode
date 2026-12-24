@@ -116,6 +116,29 @@ describe('freezeVerdict', () => {
     expect(freezeVerdict('Write', { file_path: join(base, 'src', 'out', 'x') }, base, guard())).not.toBeNull();
   });
 
+  it('denies conflict_resolve outside the frozen directory, a relative path resolved against cwd', () => {
+    const block = { block: 1, hash: 'h', take: 'ours' };
+    expect(freezeVerdict('mcp__t__conflict_resolve', { ...block, path: join(base, 'README.md') }, base, guard())).toEqual({
+      path: join(base, 'README.md'),
+      frozen: join(base, 'src'),
+    });
+    expect(freezeVerdict('conflict_resolve', { ...block, path: 'README.md' }, base, guard())).toEqual({
+      path: 'README.md',
+      frozen: join(base, 'src'),
+    });
+    expect(freezeVerdict('mcp__t__conflict_resolve', { ...block, path: 'src/../README.md' }, base, guard())).not.toBeNull();
+  });
+
+  it('passes conflict_resolve inside the frozen directory, relative paths included', () => {
+    const block = { block: 1, hash: 'h', take: 'ours' };
+    expect(freezeVerdict('mcp__t__conflict_resolve', { ...block, path: join(base, 'src', 'a.ts') }, base, guard())).toBeNull();
+    expect(freezeVerdict('mcp__t__conflict_resolve', { ...block, path: 'src/a.ts' }, base, guard())).toBeNull();
+  });
+
+  it('does not judge conflict_list, which only reads', () => {
+    expect(freezeVerdict('mcp__t__conflict_list', { path: join(base, 'README.md') }, base, guard())).toBeNull();
+  });
+
   it('judges only the write tools, calls without a path, and guards without a freeze', () => {
     expect(freezeVerdict('Bash', { command: 'rm -rf x' }, base, guard())).toBeNull();
     expect(freezeVerdict('Write', { content: 'x' }, base, guard())).toBeNull();

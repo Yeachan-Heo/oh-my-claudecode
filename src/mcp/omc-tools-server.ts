@@ -152,8 +152,8 @@ interface ToolNameFilterOptions {
   includeWiki?: boolean;
   includeTaskList?: boolean;
   includeAgentResult?: boolean;
-  includeReportMetric?: boolean;
   includeDesktop?: boolean;
+  includeReportMetric?: boolean;
 }
 
 function getExcludedCategories(options?: ToolNameFilterOptions): Set<ToolCategory> {
@@ -172,8 +172,8 @@ function getExcludedCategories(options?: ToolNameFilterOptions): Set<ToolCategor
     includeWiki = true,
     includeTaskList = true,
     includeAgentResult = true,
-    includeReportMetric = true,
     includeDesktop = true,
+    includeReportMetric = true,
   } = options || {};
 
   const excludedCategories = new Set<ToolCategory>();

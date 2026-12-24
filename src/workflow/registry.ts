@@ -204,6 +204,7 @@ const SKILL_ENTRIES: readonly WorkflowEntry[] = [
   entry({ name: 'import-session', kind: 'skill', decision: 'keep', riskClass: 'secrets-privacy', owner: REGISTRY_OWNER, notes: 'User-invoked import of a Codex or Claude transcript; secrets are masked before the document is written, and the document is read in ranges.' }),
   entry({ name: 'bot-webhook-ui', kind: 'skill', decision: 'keep', riskClass: 'secrets-privacy', owner: REGISTRY_OWNER, notes: 'Manual page sending one confirmed action to a server-held webhook; the sender key never leaves server secrets.' }),
   entry({ name: 'project-session-manager', kind: 'skill', decision: 'keep', riskClass: 'advisory', owner: REGISTRY_OWNER, notes: 'Utility only; workflow-gate behavior removed per plan.' }),
+  entry({ name: 'migrate-config', kind: 'skill', decision: 'keep', riskClass: 'secrets-privacy', owner: REGISTRY_OWNER, notes: 'Imports MCP server config that may hold secrets; manual invocation only.' }),
   entry({ name: 'pr', kind: 'skill', decision: 'keep', riskClass: 'advisory', owner: REGISTRY_OWNER, notes: 'Advisory PR-body assembly from existing verify evidence; never recollects evidence or gates delivery.' }),
   entry({ name: 'refit', kind: 'skill', decision: 'keep', riskClass: 'advisory', owner: REGISTRY_OWNER, notes: 'User-invoked retrospective; only lands findings approved by the user.' }),
   entry({ name: 'session-audit', kind: 'skill', decision: 'keep', riskClass: 'advisory', owner: REGISTRY_OWNER, notes: 'User-invoked premise audit by a critic in a fresh context; writes only its own verdict files under the OMC state root.' }),
@@ -261,6 +262,7 @@ const SKILL_ENTRIES: readonly WorkflowEntry[] = [
   entry({ name: 'ketchup', kind: 'skill', decision: 'keep', riskClass: 'advisory', owner: REGISTRY_OWNER, notes: 'Opt-in session catch-up summary (idea credit: pstack).' }),
   entry({ name: 'ketchup-video', kind: 'skill', decision: 'keep', riskClass: 'advisory', owner: REGISTRY_OWNER, notes: 'Opt-in session catch-up as a short subtitled slide video on ketchup content (idea credit: pstack); read-only outside its scratch render.' }),
   entry({ name: 'webchat', kind: 'skill', decision: 'keep', riskClass: 'advisory', owner: REGISTRY_OWNER, notes: 'Opt-in clipboard bridge to web chats (OMC_WEBCHAT=1); writes files only after an explicit paste and an Enter.' }),
+  entry({ name: 'agent-mailbox', kind: 'skill', decision: 'keep', riskClass: 'advisory', owner: REGISTRY_OWNER, notes: 'Opt-in manual setup of the agent mailbox (himalaya, email channel source behind OMC_EMAIL=1, sender checks).' }),
   entry({ name: 'km', kind: 'skill', decision: 'keep', riskClass: 'advisory', owner: REGISTRY_OWNER, notes: 'Manual Knowledge Work context mode (dev, knowledge, auto) that runs omc km; writes only the mode file.' }),
   entry({ name: 'what-did-i-get-done', kind: 'skill', decision: 'keep', riskClass: 'advisory', owner: REGISTRY_OWNER, notes: 'Opt-in authored-commit summary grouped by theme (idea credit: pstack).' }),
   entry({ name: 'whats-new', kind: 'skill', decision: 'keep', riskClass: 'advisory', owner: REGISTRY_OWNER, notes: 'Opt-in consent for switches that wait for a decision; writes only the switch the user accepts.' }),
@@ -268,6 +270,7 @@ const SKILL_ENTRIES: readonly WorkflowEntry[] = [
   entry({ name: 'fix-ci', kind: 'skill', decision: 'keep', riskClass: 'advisory', owner: REGISTRY_OWNER, notes: 'Opt-in CI failure triage: real/flaky/environmental before any fix (idea credit: pstack).' }),
   entry({ name: 'fix-merge-conflicts', kind: 'skill', decision: 'keep', riskClass: 'advisory', owner: REGISTRY_OWNER, notes: 'Opt-in both-intent-preserving conflict resolution (idea credit: pstack); no force-push to shared branches.' }),
   entry({ name: 'get-pr-comments', kind: 'skill', decision: 'keep', riskClass: 'advisory', owner: REGISTRY_OWNER, notes: 'Opt-in review-thread dedupe and fix/dismiss/ask triage (idea credit: pstack); reports, never edits.' }),
+  entry({ name: 'annotate', kind: 'skill', decision: 'keep', riskClass: 'advisory', owner: REGISTRY_OWNER, notes: 'Opt-in feedback from numbered notes on a file or the last reply; renders text, never edits unless asked.' }),
   entry({ name: 'api-design', kind: 'skill', decision: 'keep', riskClass: 'advisory', owner: REGISTRY_OWNER, notes: 'Opt-in API review lens (ported from cline, Apache-2.0); lists violations by section, never edits.' }),
   entry({ name: 'string-review', kind: 'skill', decision: 'keep', riskClass: 'advisory', owner: REGISTRY_OWNER, notes: 'Opt-in user-facing string review (ported from gemini-cli, Apache-2.0); suggests changes, never edits without approval.' }),
   entry({ name: 'debate', kind: 'skill', decision: 'keep', riskClass: 'advisory', owner: REGISTRY_OWNER, notes: 'Opt-in multi-model debate with read-only seats, verdict tally and panel-independence checks (idea credit: claude-octopus); reports, never applies a verdict.' }),
@@ -327,6 +330,7 @@ const SKILL_ENTRIES: readonly WorkflowEntry[] = [
   entry({ name: 'computer-use', kind: 'skill', decision: 'keep', riskClass: 'advisory', owner: REGISTRY_OWNER, notes: 'Desktop control skill over the opt-in qwen-cua-driver MCP server (OMC_COMPUTER=1); the PreToolUse guard in scripts/computer-guard.mjs is a best-effort advisory check, not a boundary.' }),
   entry({ name: 'co-change', kind: 'skill', decision: 'keep', riskClass: 'advisory', owner: REGISTRY_OWNER, notes: 'User-invoked companion-file check for a diff; reports missing files, never edits.' }),
   entry({ name: 'pr-program', kind: 'skill', decision: 'keep', riskClass: 'advisory', owner: REGISTRY_OWNER, notes: 'Opt-in PR program inventory across repositories with a stored baseline; read-only on GitHub, reports material changes, never merges (ported from loopx, Apache-2.0).' }),
+  entry({ name: 'streamdeck-cmux', kind: 'skill', decision: 'keep', riskClass: 'advisory', owner: REGISTRY_OWNER, notes: 'Manual Stream Deck operator skill for interactive cmux sessions; answers through omc deck only.' }),
   entry({ name: 'plan-attest', kind: 'skill', decision: 'keep', riskClass: 'advisory', owner: REGISTRY_OWNER, notes: 'Records a local hash of an approved plan; the hash is not a human approval.' }),
 ];
 

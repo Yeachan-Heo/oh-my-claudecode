@@ -13,15 +13,15 @@
  * ```
  */
 
-import { fileURLToPath, pathToFileURL } from "url";
+import { pathToFileURL } from "url";
 import {
   existsSync,
   readFileSync,
   readdirSync,
-  realpathSync,
   rmdirSync,
 } from "fs";
 import { dirname, join } from "path";
+import { isSameEntryRealpath } from "../utils/entry-realpath.js";
 import {
   resolveToWorktreeRoot,
   getOmcRoot,
@@ -135,6 +135,8 @@ import type { SessionEndInput } from "./session-end/index.js";
 import type { StopContext } from "./todo-continuation/index.js";
 // Security: wrap untrusted file content to prevent prompt injection
 import { wrapUntrustedFileContent } from "../agents/prompt-helpers.js";
+import { isOffRecordEgress } from "../../scripts/lib/off-record-gate.mjs";
+import { setJudgmentSessionId } from "./jev/resolver.js";
 import {
   isHookShadowEnabled,
   runShadowObservation,
@@ -2681,6 +2683,8 @@ export const _openclaw = {
     context: import("../openclaw/types.js").OpenClawContext,
   ) => {
     if (process.env.OMC_OPENCLAW !== "1") return;
+    // An off-record session sends nothing to the gateway, whatever the event (OMC_OFF_RECORD=1 and the session is switched off).
+    if (isOffRecordEgress({ sessionId: context.sessionId })) return;
     const logOpenClawWakeFailure = createSwallowedErrorLogger(
       `hooks.bridge openclaw wake failed for ${event}`,
     );
@@ -3492,6 +3496,7 @@ async function processHookImpl(
 
   // Normalize snake_case fields from Claude Code to camelCase
   const input = normalizeHookInput(rawInput, hookType) as HookInput;
+  setJudgmentSessionId(input.sessionId);
 
   try {
     switch (hookType) {
@@ -3838,29 +3843,6 @@ export async function main(): Promise<void> {
 // Run if called directly (works in both ESM and bundled CJS)
 // In CJS bundle, check if this is the main module by comparing with process.argv[1]
 // In ESM, we can use import.meta.url comparison
-/**
- * Symlink-robust entry comparison: two URLs are the same entry when they are
- * identical or when their realpaths match. A symlinked entry (e.g.
- * ~/.local/bin/omc -> bridge/cli.cjs) yields a different URL than the module's
- * own, but points at the same real file — the bridge must still dispatch
- * instead of exiting silently. Exported for tests.
- */
-export function isSameEntryRealpath(
-  entryUrl: string | undefined,
-  moduleUrl: string,
-): boolean {
-  if (!entryUrl) return true;
-  if (entryUrl === moduleUrl) return true;
-  try {
-    return (
-      realpathSync(fileURLToPath(entryUrl)) ===
-      realpathSync(fileURLToPath(moduleUrl))
-    );
-  } catch {
-    return false;
-  }
-}
-
 function isMainModule(): boolean {
   // src/cli/index.ts already dispatches --hook and calls main(); no second run.
   if ((globalThis as unknown as Record<symbol, unknown>)[Symbol.for("omc.hookViaCli")]) {

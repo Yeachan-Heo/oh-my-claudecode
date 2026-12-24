@@ -48,6 +48,7 @@ export const TOOL_CATEGORIES = {
   SANDBOX: 'sandbox',
   EFFECT: 'effect',
   ARTIFACT: 'artifact',
+  HOMEASSISTANT: 'homeassistant',
   CUSTOM: 'custom',
   DOCUMENT: 'document',
   REVIEW: 'review',

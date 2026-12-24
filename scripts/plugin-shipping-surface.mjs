@@ -20,6 +20,7 @@ const DECLARATION_EXTENSION = '.d.ts';
 const RESOLVABLE_EXTENSIONS = ['.js', '.cjs', '.mjs', '.json', '.d.ts'];
 const OPTIONAL_BRIDGE_PAYLOADS = Object.freeze([
   'bridge/channel-mcp.cjs',
+  'bridge/session-coordinator-mcp.cjs',
   'bridge/gyoshu_bridge.py',
   'bridge/run-mcp-server.sh',
 ]);
@@ -336,6 +337,8 @@ function generatedJoinPath(node, bindings) {
   }
   const rootIndex = parts.findIndex(part => part === 'dist' || part === 'bridge');
   if (rootIndex < 0) return null;
+  // The dist folder of an installed package is not a generated file of this repository.
+  if (parts.slice(0, rootIndex).includes('node_modules')) return null;
   if (parts.slice(rootIndex).some(part => part === null)) return null;
   const generatedPath = parts.slice(rootIndex).join('/');
   if (!extname(generatedPath)) return null;

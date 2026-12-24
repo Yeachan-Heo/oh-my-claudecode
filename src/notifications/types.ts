@@ -20,17 +20,11 @@ export type NotificationEvent =
   | "escalation"
   | "compact-start"
   | "human-ask"
-  | "cron-output";
+  | "cron-output"
+  | "script-message";
 
-/** Supported notification platforms */
-export type NotificationPlatform =
-  | "discord"
-  | "discord-bot"
-  | "telegram"
-  | "slack"
-  | "slack-bot"
-  | "feishu"
-  | "webhook";
+/** Notification platform id: a built-in platform or an adapter registered under platforms/ */
+export type NotificationPlatform = string;
 
 /** Discord webhook configuration */
 export interface DiscordNotificationConfig {
@@ -194,6 +188,7 @@ export interface NotificationConfig {
     "compact-start"?: EventNotificationConfig;
     "human-ask"?: EventNotificationConfig;
     "cron-output"?: EventNotificationConfig;
+    "script-message"?: EventNotificationConfig;
   };
 }
 
@@ -304,4 +299,59 @@ export interface ReplyConfig {
   authorizedDiscordUserIds: string[];
   /** Authorized Slack user IDs (empty = all channel users allowed) */
   authorizedSlackUserIds: string[];
+  /** Chat routes for messages that are not replies (read only when OMC_REPLY_ROUTES=1) */
+  routes?: ReplyRoute[];
+  /** X mention adapter; undefined unless notifications.reply.x.enabled is true */
+  x?: XReplyConfig;
+}
+
+/** Renewal of the X access token with its refresh token (OAuth 2.0 user tokens live about 2 hours). */
+export interface XRefresh {
+  /** Refresh token from the authorization that granted offline.access; X replaces it at each renewal */
+  refreshToken: string;
+  /** OAuth2 client id of the X app, sent with each renewal */
+  clientId: string;
+  /** Client secret of a confidential app, sent as HTTP Basic with each renewal */
+  clientSecret?: string;
+}
+
+/** X (Twitter) mention adapter: answers mentions of the bot account from its allowFrom authors. */
+export interface XReplyConfig {
+  enabled: true;
+  /** Numeric id of the bot account whose mentions are read */
+  botUserId: string;
+  /** OAuth2 user access token (tweet.read, tweet.write, users.read, offline.access) */
+  accessToken: string;
+  /** Renews the access token after a 401; undefined when notifications.reply.x.refreshToken is not set */
+  refresh?: XRefresh;
+  /** Numeric author ids answered with the agent in the owner working directory */
+  allowFrom: string[];
+  /** Maximum reads of the mentions endpoint per day */
+  dailyReadLimit: number;
+  /** Guest mode: a read-only agent answers other authors, a few times a day per author */
+  guests: { enabled: boolean; perAuthorPerDay: number };
+  /** Time between two polls of the mentions */
+  pollIntervalMs: number;
+}
+
+/** A chat route: messages in a listed chat that are not replies go to its pane or session. */
+export interface ReplyRoute {
+  platform: string;
+  /** Telegram chat id, Discord channel id or Slack channel id */
+  chat: string;
+  /** Telegram forum topic, Discord thread or Slack thread id */
+  thread?: string;
+  /** Exactly one of: a pane id, or a session id resolved to the pane of its latest registry entry */
+  target: { pane?: string; session?: string };
+  /** chat: one conversation per chat; thread: one per thread; sender: one per thread and sender */
+  scope: "chat" | "thread" | "sender";
+  /** Sender ids allowed to write into the route. The first id is the owner who may change activation. */
+  allowFrom: string[];
+  activation: "mention" | "always";
+  /** Regular expressions (source strings) that count as a mention in a conversation */
+  mentionPatterns: string[];
+  /** Messages kept for context while waiting for a mention */
+  historyLimit: number;
+  /** Maximum length of one injected text */
+  maxInjectChars: number;
 }
