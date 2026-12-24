@@ -143,6 +143,8 @@ For configurable skill reviews in deep-interview, ralplan, and omc-review, see [
 | -------------------------- | -------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `OMC_STATE_DIR`            | _(unset)_            | Centralized state directory. When set, OMC stores state at `$OMC_STATE_DIR/{project-id}/` instead of `{worktree}/.omc/`. This preserves state across worktree deletions. The project identifier is derived from the git remote URL (or worktree path for local-only repos). |
 | `OMC_AFK_INCLUDE_USER_SETTINGS` | `0` | Set to `1` to load user-level settings and hooks in factory chain links and `omc ralph afk`; see the AFK settings note below. |
+| `OMC_RALPH_WORKER_MODEL` | _(unset)_ | Model for the worker sessions of `omc ralph loop` when `--worker-model` is not given. The loop is registered only with `OMC_RALPH_LOOP=1`. |
+| `OMC_RALPH_LOOP` | `0` | Set to `1` to register `omc ralph loop`: up to 20 iterations, each a fresh worker session and then a read-only reviewer session. A SHIP ends the loop only when `omc ralph verify` passes for that iteration: every PRD `feedbackCommand` must exit 0 (no baseline and no closeout record apply). Unset, the subcommand does not exist. |
 | `OMC_PROFILES_DIR`         | `$XDG_CONFIG_HOME/claude-omc/profiles` | Root directory of the `omc profile` config directories (see [Profiles](#profiles-omc-profile)) |
 | `OMC_BRIDGE_SCRIPT`        | _(auto-detected)_    | Path to the Python bridge script                                                                                                                                                                                                                                            |
 | `OMC_PARALLEL_EXECUTION`   | `true`               | Enable/disable parallel agent execution                                                                                                                                                                                                                                     |
@@ -1140,6 +1142,7 @@ OMC_SANDBOX=1 omc sandbox release <snapshot-id>
 - `release` drops the parent's hold on a snapshot. The snapshot and its `refs/omc/sandboxes/<registry key>/` ref are removed once no branch holds it. A snapshot the parent does not hold prints that nothing was released and exits 0. Until it is released, a snapshot stays under `refs/omc/sandboxes/<registry key>/`, which `omc checkpoint list` and rollback do not show
 - Filesystem only: no process state, no network fence. The state is in `.omc/state/sandbox/`, one registry file per repository: sub-repositories that share a workspace `.omc/` each see only their own snapshots and branches
 - `fork` of an unknown snapshot id fails with `snapshot_not_found` and exit code 1
+
 
 ### `omc lookout`
 
