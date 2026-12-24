@@ -1145,7 +1145,7 @@ describe.skipIf(process.platform === 'win32')('provider proxy', () => {
     expect((await run(['stop', '--profile', 'acme'], { env })).code).toBe(0);
   });
 
-  it('a running server is replaced when a model of the fallback profile changes its id or its wire; the same models leave it alone', async () => {
+  it('a running server is replaced when a model of the fallback profile changes its wire or a translated tier changes its id; the same models leave it alone', async () => {
     const dir = join(tmp.dir, 'fallback-models-restart');
     mkdirSync(dir, { recursive: true });
     const fake = await makeFake();
@@ -1179,11 +1179,13 @@ describe.skipIf(process.platform === 'win32')('provider proxy', () => {
     expect((await boot()).out).toContain('already running');
     expect(await pidNow()).toBe(first);
 
-    // A renamed model: requests that move to the fallback use the id the running server started with.
+    // A renamed anthropic model of the fallback profile is reported only: the id is sent unchanged.
     write({ ...plain, opus: { id: 'beta-xl' } });
-    expect((await boot()).out).not.toContain('already running');
-    const second = await pidNow();
-    expect(second).not.toBe(first);
+    const renamed = await boot();
+    expect(renamed.code, renamed.err).toBe(0);
+    expect(renamed.out).toContain('already running');
+    expect(renamed.err).toContain('other fallback');
+    expect(await pidNow()).toBe(first);
 
     // The fallback moves to the chat-completions wire: a profile translates all of its tiers or none, so every tier names it.
     const translated = (tiers) => ({ ...tiers, ...Object.fromEntries(['opus', 'sonnet', 'haiku'].map((tier) => [tier, { ...tiers[tier], wireApi: 'chat-completions' }])) });
@@ -1191,7 +1193,7 @@ describe.skipIf(process.platform === 'win32')('provider proxy', () => {
     const replaced = await boot();
     expect(replaced.code, replaced.err).toBe(0);
     expect(replaced.out).not.toContain('already running');
-    expect(await pidNow()).not.toBe(second);
+    expect(await pidNow()).not.toBe(first);
     expect((await run(['stop', '--profile', 'acme'], { env })).code).toBe(0);
   });
 

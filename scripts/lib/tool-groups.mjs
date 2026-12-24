@@ -56,6 +56,8 @@ const DISABLE_TOOLS_GROUP_MAP = {
   'media': 'media',
   'vision': 'vision',
   'secrets': 'secrets',
+  'info': 'info',
+  'ext': 'ext',
   'tts': 'tts',
 };
 
@@ -90,6 +92,7 @@ const OPT_IN_GROUPS = [
   'vision',
   'review',
   'secrets',
+  'info',
   'tts',
 ];
 
