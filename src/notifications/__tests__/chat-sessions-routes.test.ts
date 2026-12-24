@@ -1,10 +1,12 @@
 import { describe, it, expect, beforeAll, beforeEach, afterEach, vi } from "vitest";
 import { mkdirSync, rmSync } from "fs";
 import { join } from "path";
-import { parseReplyRoutes } from "../inbound-router.js";
+import { parseReplyRoutes, type InboundMessage } from "../inbound-router.js";
 import {
   deliverRoutedMessages,
   pollTelegram,
+  runChatCommand,
+  sendChatCommandReply,
   type ReplyListenerDaemonConfig,
   type ReplyListenerState,
 } from "../reply-listener.js";
@@ -157,6 +159,65 @@ afterEach(() => {
   else process.env.OMC_REPLY_ROUTES = originalRoutes;
   if (originalSessions === undefined) delete process.env.OMC_CHAT_SESSIONS;
   else process.env.OMC_CHAT_SESSIONS = originalSessions;
+});
+
+describe("chat command replies go to the platform they came from", () => {
+  let fetchMock: ReturnType<typeof vi.fn>;
+
+  beforeEach(() => {
+    process.env.OMC_NTFY = "1";
+    process.env.OMC_NTFY_TOPIC = "omc-alerts";
+    process.env.OMC_NTFY_TOKEN = "tk_test";
+    delete process.env.OMC_NTFY_PUBLISH_TOPIC;
+    delete process.env.OMC_NTFY_SERVER_URL;
+    fetchMock = vi.fn(async () => new Response("", { status: 200 }));
+    vi.stubGlobal("fetch", fetchMock);
+  });
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    for (const key of ["OMC_NTFY", "OMC_NTFY_TOPIC", "OMC_NTFY_TOKEN", "OMC_NTFY_PUBLISH_TOPIC", "OMC_NTFY_SERVER_URL"]) {
+      delete process.env[key];
+    }
+  });
+
+  // A config with a Slack token: a reply that wrongly went to Slack would reach slack.com.
+  const slackConfig = (): ReplyListenerDaemonConfig => ({ ...daemonConfig(), slackBotToken: "xoxb-test-token" });
+  const ntfyCommand = (chat: string): InboundMessage => ({
+    platform: "ntfy",
+    chat,
+    senderId: chat,
+    sender: chat,
+    messageId: "1",
+    text: "/sessions",
+  });
+  const requestUrls = (): string[] => fetchMock.mock.calls.map(([url]) => String(url));
+
+  it("answers /sessions on ntfy with one publication and no request to slack.com", async () => {
+    await runChatCommand(slackConfig(), ntfyCommand("omc-alerts"), { kind: "sessions" }, "%7");
+
+    expect(requestUrls()).toEqual(["https://ntfy.sh/omc-alerts"]);
+  });
+
+  it("answers the refusal for a dead task on ntfy the same way", async () => {
+    await sendChatCommandReply(slackConfig(), ntfyCommand("omc-alerts"), "The task has ended.");
+
+    expect(requestUrls()).toEqual(["https://ntfy.sh/omc-alerts"]);
+  });
+
+  it("sends nothing when the command came from a chat other than the publish topic", async () => {
+    process.env.OMC_NTFY_PUBLISH_TOPIC = "omc-publish";
+
+    await sendChatCommandReply(slackConfig(), ntfyCommand("omc-alerts"), "reply");
+
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it("sends nothing for a platform with no registered adapter", async () => {
+    await sendChatCommandReply(slackConfig(), { ...ntfyCommand("omc-alerts"), platform: "nosuch" }, "reply");
+
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
 });
 
 describe("named chat tasks in a routed chat", () => {
