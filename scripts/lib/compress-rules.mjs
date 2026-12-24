@@ -213,6 +213,9 @@ export function readRulesFile(file, source) {
   return parseRulesText(readRegularFile(file), { source, file });
 }
 
+// The `.omc` directory of hand-written configuration and of the home folder; it is not the state root that OMC_STATE_DIR moves.
+const OMC_CONFIG_DIR = '.omc';
+
 // The project directory of a call: the nearest directory upward from `start` that has an `.omc` or `.git` entry, or `start`
 // itself when none has one. The hook and `omc compress` both call it, so a call from a subdirectory finds the root's file.
 function projectRootOf(start) {
@@ -230,8 +233,8 @@ export function ruleFilePaths({ projectDir = process.cwd(), home = homedir() } =
     : process.env.XDG_CONFIG_HOME || join(home, '.config');
   return {
     user: join(configDir, 'claude-omc', 'compress-rules.json'),
-    project: join(projectRootOf(projectDir), '.omc', 'compress-rules.json'),
-    trust: join(home, '.omc', 'state', 'compress-trust.json'),
+    project: join(projectRootOf(projectDir), OMC_CONFIG_DIR, 'compress-rules.json'),
+    trust: join(home, OMC_CONFIG_DIR, 'state', 'compress-trust.json'),
   };
 }
 

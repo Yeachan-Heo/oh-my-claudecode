@@ -10,7 +10,7 @@ import { loadProjectMemory } from '../../hooks/project-memory/storage.js';
 import type { CustomNote, UserDirective } from '../../hooks/project-memory/types.js';
 import { readAllPages } from '../../hooks/wiki/storage.js';
 import type { WikiPage } from '../../hooks/wiki/types.js';
-import { getOmcRoot, getWorktreeNotepadPath } from '../../lib/worktree-paths.js';
+import { getOmcRoot, getWorktreeNotepadPath, OmcPaths } from '../../lib/worktree-paths.js';
 import {
   closeEvents,
   observationRows,
@@ -76,7 +76,7 @@ function fileTime(path: string): string {
 }
 
 function skillElements(projectRoot: string): BundleElement[] {
-  const dir = join(projectRoot, '.omc', 'skills');
+  const dir = join(projectRoot, OmcPaths.SKILLS);
   if (!existsSync(dir)) return [];
   return readdirSync(dir)
     .filter((name) => name.endsWith('.md'))

@@ -105,12 +105,15 @@ function projectDirs(cwd) {
   }
 }
 
+// The `.omc` directory of hand-written configuration and of the home folder; it is not the state root that OMC_STATE_DIR moves.
+const OMC_CONFIG_DIR = '.omc';
+
 // The mode named by the nearest `.omc/memory-mode.json`. The home folder is skipped. A broken file counts as no choice.
 function projectModeId(cwd, log) {
   const home = resolve(homedir());
   for (const dir of projectDirs(cwd)) {
     if (resolve(dir) === home) continue;
-    const file = join(dir, '.omc', 'memory-mode.json');
+    const file = join(dir, OMC_CONFIG_DIR, 'memory-mode.json');
     if (!existsSync(file)) continue;
     let parsed;
     try {
