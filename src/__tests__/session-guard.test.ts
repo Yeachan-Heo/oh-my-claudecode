@@ -188,6 +188,26 @@ describe('session guard: freeze for the write tools', () => {
   });
 });
 
+describe('session guard: careful mode for Monitor', () => {
+  it('asks before a destructive Monitor command', () => {
+    setState(SESSION, { careful: true, freeze: null });
+    const result = callTool('Monitor', { command: 'rm -rf build' });
+    expect(decisionOf(result)).toBe('ask');
+    expect(reasonOf(result)).toMatch(/^\[GUARD\] /);
+  });
+
+  it('gives no decision for a harmless Monitor command or for a Monitor without a command', () => {
+    setState(SESSION, { careful: true, freeze: null });
+    expect(decisionOf(callTool('Monitor', { command: 'tail -f build.log' }))).toBe('allow');
+    expect(decisionOf(callTool('Monitor', { description: 'watch the build' }))).toBe('allow');
+  });
+
+  it('gives no decision for a destructive Monitor command without careful mode', () => {
+    setState(SESSION, { careful: false, freeze: null });
+    expect(decisionOf(callTool('Monitor', { command: 'rm -rf build' }))).toBe('allow');
+  });
+});
+
 describe('session guard: careful mode for Bash', () => {
   it.each([
     'rm -rf build',
