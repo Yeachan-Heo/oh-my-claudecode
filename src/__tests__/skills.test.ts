@@ -236,6 +236,7 @@ describe('Builtin Skills', () => {
         'minimal-code-discipline',
         'minimal-prose-discipline',
         'mobile-qa',
+        'media-gen',
         'mem-search',
         'models',
         'moonshot',
