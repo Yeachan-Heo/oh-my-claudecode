@@ -1130,8 +1130,13 @@ describe.skipIf(process.platform === 'win32')('provider proxy', () => {
     expect(await pidNow()).toBe(first);
 
     write({ min_p: 0.2 });
-    expect((await boot()).out).not.toContain('already running');
-    expect(await pidNow()).not.toBe(first);
+    const restarted = await boot();
+    expect(restarted.code).toBe(0);
+    expect(restarted.out).not.toContain('already running');
+    const info = JSON.parse((await run(['status', '--json', '--profile', 'acme'], { env })).out);
+    expect(info.running).toBe(true);
+    expect(typeof info.pid).toBe('number');
+    expect(info.pid).not.toBe(first);
     expect((await run(['stop', '--profile', 'acme'], { env })).code).toBe(0);
   });
 
@@ -1189,6 +1194,52 @@ describe.skipIf(process.platform === 'win32')('provider proxy', () => {
     write(translated({ ...plain, opus: { id: 'beta-xl' } }));
     expect((await boot()).out).not.toContain('already running');
     expect(await pidNow()).not.toBe(second);
+    expect((await run(['stop', '--profile', 'acme'], { env })).code).toBe(0);
+  });
+
+  it('a changed extraHeaders of the fallback profile replaces the running server; a fallback profile that breaks keeps it, though both profiles have extraHeaders', async () => {
+    const dir = join(tmp.dir, 'fallback-breaks-values');
+    mkdirSync(dir, { recursive: true });
+    const fake = await makeFake();
+    const file = join(dir, 'providers.jsonc');
+    const models = (id) => ({ opus: { id }, sonnet: { id }, haiku: { id }, default: 'sonnet' });
+    const write = (backupTeam, backupModels = models('beta-large')) => writeFileSync(file, `${JSON.stringify({
+      defaultProfile: 'acme',
+      profiles: {
+        acme: {
+          baseUrl: fake.url, shimNames: [], stateDir: join(dir, 'state'), models: models('acme-large'), proxy: { clientToken: 'none' },
+          accounts: [{ id: 'alpha', label: 'alpha label', type: 'api-key', key: { file: fakeKeyFile(join(dir, 'alpha'), 'FAKE-KEY-ALPHA-0001') } }],
+          accountPool: { enabled: true, fallbackProfile: 'backup' }, extraHeaders: { 'x-team': 'alpha' },
+        },
+        backup: {
+          baseUrl: fake.url, shimNames: [], stateDir: join(dir, 'state-backup'), models: backupModels,
+          accounts: [{ id: 'gamma', label: 'gamma label', type: 'api-key', key: { file: fakeKeyFile(join(dir, 'gamma'), 'FAKE-KEY-GAMMA-0003') } }],
+          accountPool: { enabled: true }, extraHeaders: { 'x-team': backupTeam },
+        },
+      },
+    })}\n`, { mode: 0o600 });
+    const env = { OMC_PROVIDER_PROFILES_FILE: file };
+    const boot = () => run(['start', '--profile', 'acme', '--port', '0'], { env });
+    const pidNow = async () => JSON.parse((await run(['status', '--json', '--profile', 'acme'], { env })).out).pid;
+
+    write('gamma');
+    expect((await boot()).code).toBe(0);
+    const first = await pidNow();
+
+    write('delta');
+    const replaced = await boot();
+    expect(replaced.code, replaced.err).toBe(0);
+    expect(replaced.out).not.toContain('already running');
+    const second = await pidNow();
+    expect(second).not.toBe(first);
+
+    write('delta', { ...models('beta-large'), sonnet: { id: 'beta-large', wireApi: 'bogus' } });
+    const broken = await boot();
+    expect(broken.code, broken.err).toBe(0);
+    expect(broken.out).toContain('already running');
+    expect(broken.err).toContain('the fallback profile backup is not used');
+    expect(broken.err).toContain('other fallback');
+    expect(await pidNow()).toBe(second);
     expect((await run(['stop', '--profile', 'acme'], { env })).code).toBe(0);
   });
 
@@ -1333,6 +1384,21 @@ describe.skipIf(process.platform === 'win32')('provider proxy', () => {
     expect(answer.text).toContain('"stop_reason":"end_turn"');
     expect(answer.text).toContain('message_stop');
     expect(answer.text).not.toContain('is silent');
+  });
+
+  it('(S6) a translated stream that sends its stop reason, [DONE] and closes ends once: one message_stop, no error event', async () => {
+    const c = await startSilence('s6', (res) => {
+      res.flushHeaders();
+      res.write(chatFrame({ content: 'hello' }));
+      res.write(chatFrame({}, 'stop'));
+      res.end('data: [DONE]\n\n');
+    }, 2000);
+    const answer = await streamAnswer(c);
+    expect(answer.status).toBe(200);
+    expect(answer.text).toContain('hello');
+    expect(answer.text.match(/message_stop/g)).toHaveLength(1);
+    expect(answer.text).not.toContain('upstream stream');
+    expect(answer.text).not.toContain('translation failed');
   });
 
   it('(S4) chunks shorter than the silence limit, together longer than it, do not end the answer early', async () => {

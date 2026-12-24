@@ -67,8 +67,9 @@ const require = createRequire(import.meta.url);
 const { mask } = require('./lib/redact.cjs');
 const { ProfileError, accountsOf, isKeyless, isPrivateNetworkHost, loadProfile, stateDirOf, expandHome, LOOPBACK_HOSTS } = require('./lib/profile.cjs');
 const proxyState = require('./lib/proxy-state.cjs');
+const kiroWire = require('./lib/kiro-wire.cjs');
 const accountsLib = require('./lib/accounts.cjs');
-const { obtainKey, keySourcesOf } = require('./lib/key-source.cjs');
+const { obtainKey, keySourcesOf, readAccountKeys } = require('./lib/key-source.cjs');
 const { responseClass } = require('./lib/failure-class.cjs');
 const { FAILURE_CLASSES, ACCOUNT_REASONS } = require('./lib/vocab.cjs');
 const wire = require('./lib/wire.cjs');
@@ -535,8 +536,8 @@ function resolveOptions(parsed, env) {
   opts.recordHeadersFile = recordHeaders ? resolve(expandHome(recordHeaders)) : null;
   opts.moaEnabled = env.OMC_MOA === '1';
   opts.moaTargets = resolveMoaTargets(profile, env);
-  opts.fallbackProfile = null;
   opts.fallbackWarning = null;
+  opts.fallbackProfile = null;
   if (opts.pool && profile.accountPool.fallbackProfile) {
     const fallback = fallbackProfileOf(profile, env);
     if (fallback.profile) {
@@ -547,18 +548,6 @@ function resolveOptions(parsed, env) {
     }
   }
   return opts;
-}
-
-// Keys of the accounts, read once from each account's source: { keys: Map(id -> key), failed: [{ id }] }.
-function readAccountKeys(accounts, env) {
-  const keys = new Map();
-  const failed = [];
-  for (const account of accounts) {
-    const result = obtainKey(keySourcesOf(account.key), env);
-    if (result.key) keys.set(account.id, result.key);
-    else failed.push({ id: account.id });
-  }
-  return { keys, failed };
 }
 
 function fileStamp(file) {
@@ -813,10 +802,10 @@ function wireRoute(models, method, pathOnly, body, ids) {
   if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
   const wireApi = wire.wireApiFor(models, parsed.model);
   if (wireApi === 'anthropic') return null;
-  const toolShim = wire.toolShimFor(models, parsed.model);
-  const prepared = wire.prepareRequest(wireApi, parsed, ids, { toolShim });
+  const toolShim = wireApi !== 'kiro' && wire.toolShimFor(models, parsed.model);
+  const prepared = wireApi === 'kiro' ? kiroWire.prepareRuntimeRequest(parsed, ids) : wire.prepareRequest(wireApi, parsed, ids, { toolShim });
   return {
-    wireApi, path: prepared.path, body: Buffer.from(JSON.stringify(prepared.body)), model: parsed.model, stream: prepared.body.stream === true, ids,
+    wireApi, path: prepared.path, body: Buffer.from(JSON.stringify(prepared.body)), model: parsed.model, stream: parsed.stream === true, ids,
     // The answer is read for calls only when the request offers tools (tool_choice none offers none).
     toolShim: toolShim && wire.offersCalls(parsed),
   };
@@ -934,7 +923,8 @@ function streamTranslated(res, upstreamRes, translator, idleMs) {
       armIdle();
       let frame;
       try {
-        frame = translator.push(decoder.write(chunk));
+        // A binary translator (Kiro) takes the raw bytes; a text translator takes decoded text.
+        frame = translator.push(translator.binary ? chunk : decoder.write(chunk));
       } catch {
         fail('translation failed');
         return;
@@ -946,11 +936,13 @@ function streamTranslated(res, upstreamRes, translator, idleMs) {
       }
     });
     upstreamRes.once('end', () => {
+      if (closed) return;
       let frame;
       try {
-        frame = translator.end(decoder.end());
+        frame = translator.end(translator.binary ? '' : decoder.end());
       } catch {
-        frame = translator.fail('translation failed');
+        fail('translation failed');
+        return;
       }
       write(frame);
       close();
@@ -964,6 +956,39 @@ function streamTranslated(res, upstreamRes, translator, idleMs) {
       close();
     });
   });
+}
+
+// The stream translator of a translated route. redact(text) removes the known secrets from every error text.
+function translatorFor(route, redact) {
+  if (route.wireApi === 'kiro') return new kiroWire.KiroStream(route.model, route.ids, redact);
+  return wire.createStreamTranslator(route.wireApi, { model: route.model, ids: route.ids, redact, toolShim: route.toolShim });
+}
+
+// A Kiro 200 answer read to its first frame: its failure (null when the answer is fine) and the response to answer with.
+async function kiroAnswer(real, timeoutMs) {
+  const peeked = await kiroWire.peekException(real, timeoutMs);
+  if (peeked.error) return { failure: peeked.error, upstreamRes: kiroFailureResponse(real, peeked.error) };
+  return { failure: null, upstreamRes: peeked.relay };
+}
+
+// Stands in for a Kiro answer that failed inside its 200 stream: the failure's status, no headers, and the real response's destroy.
+function kiroFailureResponse(real, failure) {
+  return { statusCode: failure.status, headers: {}, rawHeaders: [], destroy: () => real.destroy() };
+}
+
+// Statuses the proxy retries: throttling and server errors.
+const retryableStatus = (code) => code === 429 || (code >= 500 && code <= 599);
+
+// The first use of a Kiro model prints one notice: its requests carry the Kiro CLI identity. The marker keeps it to one time.
+function noteKiroFirstUse(stateDir) {
+  const marker = join(stateDir, 'kiro-notice');
+  if (existsSync(marker)) return;
+  process.stderr.write('provider-proxy: Kiro requests carry the Kiro CLI identity (origin KIRO_CLI and the Kiro CLI client headers); the switch is OMC_KIRO=1\n');
+  try {
+    writeAtomic(marker, '\n');
+  } catch {
+    // The notice is repeated next time when the state directory cannot be written.
+  }
 }
 
 // Answers a provider response to a translated request that is not retried.
@@ -980,13 +1005,16 @@ async function answerTranslated(res, upstreamRes, route, opts, secrets) {
       sendJson(res, 502, wireErrorBody(502, 'upstream stream is encoded'));
       return;
     }
-    const redact = (text) => redactText(text, secrets);
-    await streamTranslated(res, upstreamRes, wire.createStreamTranslator(route.wireApi, { model: route.model, ids: route.ids, redact, toolShim: route.toolShim }), opts.responseHeaderTimeoutMs);
+    await streamTranslated(res, upstreamRes, translatorFor(route, (text) => redactText(text, secrets)), opts.responseHeaderTimeoutMs);
     return;
   }
   const buffer = await collectBody(upstreamRes, opts.maxBufferedBodyBytes, opts.responseHeaderTimeoutMs);
   try {
     if (buffer === null) throw new wire.WireError('upstream answer is too large or broke off', 502);
+    if (route.wireApi === 'kiro') {
+      sendJson(res, 200, kiroWire.aggregate(buffer, route.model, route.ids, (text) => redactText(text, secrets)));
+      return;
+    }
     const text = decodeBody(buffer, upstreamRes.headers['content-encoding']);
     if (text === null) throw new wire.WireError('upstream answer could not be decoded', 502);
     sendJson(res, 200, wire.toAnthropicResponse(route.wireApi, JSON.parse(text), route.model, route.ids, (value) => redactText(value, secrets), { toolShim: route.toolShim }));
@@ -1222,6 +1250,9 @@ function forwardRouted(res, upstreamRes, virtualModel, maxBytes, idleMs) {
 function startServer(opts, auth, clientToken, onReady) {
   const { stateDir } = opts;
   const { key = null, pool = null, env = {}, fallback = null } = auth;
+  // A Kiro model of the profile or of its fallback profile (the pool's fallback route) carries the Kiro CLI identity.
+  const kiroModels = (profile) => !!profile && Object.values(profile.models).some((entry) => entry && entry.wireApi === 'kiro');
+  if (kiroModels(opts.profile) || kiroModels(opts.fallbackProfile ?? null)) noteKiroFirstUse(stateDir);
   const perAccount = pool ? opts.profile.accountPool.maxConcurrencyPerAccount : null;
   const limit = perAccount ?? opts.maxConcurrency;
   // Every text the log may print is redacted against the keys of the pools in use and the client token.
@@ -1728,14 +1759,28 @@ function startServer(opts, auth, clientToken, onReady) {
       let wasRetried = false;
       for (;;) {
         attempts++;
-        const result = await attemptOnce(ctx, headers, payload, abort.signal);
+        // A Kiro attempt carries its own service headers, numbered like the Kiro CLI numbers its retries.
+        const attemptHeaders = route && route.wireApi === 'kiro'
+          ? { ...headers, ...kiroWire.serviceHeaders('GenerateAssistantResponse', key, { attempt: attempts, maxAttempts: Math.max(attempts, opts.retryMaxAttempts + 1) }) }
+          : headers;
+        const result = await attemptOnce(ctx, attemptHeaders, payload, abort.signal);
         if (result.aborted) return;
 
         let held = null;
         let heldStatus = 0;
         let timedOut = false;
         if (result.res) {
-          const upstreamRes = result.res;
+          const real = result.res;
+          // A Kiro answer can carry its failure in its first frame, behind a 200: that failure is answered with its own status.
+          const kiroCheck = route && route.wireApi === 'kiro' && real.statusCode < 300 ? await kiroAnswer(real, opts.responseHeaderTimeoutMs) : null;
+          const failure = kiroCheck ? kiroCheck.failure : null;
+          // A permanent failure (an unknown Kiro exception type) is answered once: the retry loop has no bound by default.
+          if (failure && (failure.permanent === true || !retryableStatus(failure.status))) {
+            status = failure.status;
+            sendTranslatedError(res, kiroFailureResponse(real, failure), kiroWire.exceptionBody(failure), secretsOf());
+            return;
+          }
+          const upstreamRes = kiroCheck ? kiroCheck.upstreamRes : real;
           const code = upstreamRes.statusCode;
           if (opts.recordHeadersFile && req.method === 'POST' && requestPath === '/v1/messages') {
             recordAnswer(opts.recordHeadersFile, secretsOf(), logger, req.headers, code, upstreamRes.headers);
@@ -1749,7 +1794,9 @@ function startServer(opts, auth, clientToken, onReady) {
             return;
           }
           heldStatus = code;
-          const read = await readHeld(upstreamRes, route ? opts.maxBufferedBodyBytes : opts.heldBodyCapBytes, opts.responseHeaderTimeoutMs);
+          const read = failure
+            ? { chunks: [kiroWire.exceptionBody(failure)], complete: true }
+            : await readHeld(upstreamRes, route ? opts.maxBufferedBodyBytes : opts.heldBodyCapBytes, opts.responseHeaderTimeoutMs);
           if (abort.signal.aborted) {
             upstreamRes.destroy();
             return;
@@ -1823,7 +1870,8 @@ function startServer(opts, auth, clientToken, onReady) {
   // is held. Every other answer is read up to heldBodyCapBytes and classified (responseClass); the caller decides.
   async function oneAttempt({ req, res, body, xlate, ctx, abort, key, account, session, pool, env, virtualModel = null }) {
     const { opts: options } = ctx;
-    const headers = { ...buildUpstreamHeaders(req.headers, ctx.upstream.url.host, key, body.length, req.method), ...ctx.extraHeaders };
+    const kiroHeaders = xlate && xlate.wireApi === 'kiro' ? kiroWire.serviceHeaders('GenerateAssistantResponse', key, { attempt: 1, maxAttempts: 1 }) : {};
+    const headers = { ...buildUpstreamHeaders(req.headers, ctx.upstream.url.host, key, body.length, req.method), ...ctx.extraHeaders, ...kiroHeaders };
     // A translated or routed answer is read and rewritten here, so the provider is asked for an uncompressed answer.
     if (xlate || virtualModel !== null) headers['accept-encoding'] = 'identity';
     const result = await attemptOnce(ctx, headers, body, abort.signal);
@@ -1833,7 +1881,10 @@ function startServer(opts, auth, clientToken, onReady) {
       logger.line(`held status=${timedOut ? 504 : 502} account=${account} transport failure`);
       return { kind: 'infra', status: timedOut ? 504 : 502, held: null, timedOut, invalid: result.failure === 'invalid' };
     }
-    const upstreamRes = result.res;
+    const real = result.res;
+    const kiroCheck = xlate && xlate.wireApi === 'kiro' && real.statusCode < 300 ? await kiroAnswer(real, options.responseHeaderTimeoutMs) : null;
+    const failure = kiroCheck ? kiroCheck.failure : null;
+    const upstreamRes = kiroCheck ? kiroCheck.upstreamRes : real;
     const code = upstreamRes.statusCode;
     // The pool path records its answers too, so the probe probe-agent-id.cjs can read them from a pool gateway.
     if (options.recordHeadersFile && req.method === 'POST' && ctx.target.split('?')[0] === '/v1/messages') {
@@ -1848,7 +1899,9 @@ function startServer(opts, auth, clientToken, onReady) {
       return { kind: 'success', status: code };
     }
     if (code === 429) counters.rate_limit_429 += 1;
-    const read = await readHeld(upstreamRes, xlate ? options.maxBufferedBodyBytes : options.heldBodyCapBytes, options.responseHeaderTimeoutMs);
+    const read = failure
+      ? { chunks: [kiroWire.exceptionBody(failure)], complete: true }
+      : await readHeld(upstreamRes, xlate ? options.maxBufferedBodyBytes : options.heldBodyCapBytes, options.responseHeaderTimeoutMs);
     if (abort.signal.aborted) {
       upstreamRes.destroy();
       return { kind: 'aborted' };
@@ -2453,9 +2506,6 @@ const parsedSettingsOf = (health) => {
 const tierWireApisOf = (tiers) => JSON.stringify(tiers?.map((tier) => tier[1]) ?? null);
 const wireApisDiffer = (running, wanted) => tierWireApisOf(running.models) !== tierWireApisOf(wanted.models)
   || Boolean(running.fallback && wanted.fallback && tierWireApisOf(running.fallback) !== tierWireApisOf(wanted.fallback));
-// The extra values of the fallback profile count only when both sides have a fallback profile, as its wire APIs do.
-const valuesDiffer = (running, wanted) => running.values !== wanted.values
-  || Boolean(running.fallback && wanted.fallback && running.fallbackValues !== wanted.fallbackValues);
 // The model id of each translated tier of a settings part. A translated request goes to the id the server started with, so a changed id
 // needs a new server. The id of an anthropic tier is sent unchanged and is only reported.
 const translatedIdsOf = (tiers) => JSON.stringify(tiers?.filter((tier) => tier[1] !== 'anthropic').map((tier) => tier[0]) ?? null);
@@ -2465,6 +2515,10 @@ const translatedIdsDiffer = (running, wanted) => translatedIdsOf(running.models)
 const toolShimsOf = (tiers) => JSON.stringify(tiers?.map((tier) => tier[2] === 'toolShim') ?? null);
 const toolShimsDiffer = (running, wanted) => toolShimsOf(running.models) !== toolShimsOf(wanted.models)
   || Boolean(running.fallback && wanted.fallback && toolShimsOf(running.fallback) !== toolShimsOf(wanted.fallback));
+// The request values of the profile, and those of the fallback profile when both sides have one. A server that does not report a digest
+// counts as one with default values.
+const valuesDiffer = (running, wanted) => (running.values ?? '') !== wanted.values
+  || Boolean(running.fallback && wanted.fallback && (running.fallbackValues ?? '') !== wanted.fallbackValues);
 // True when the profile or the fallback profile translates a tier.
 const translatesOf = (opts) => wire.usesTranslation(opts.profile?.models) || wire.usesTranslation(opts.fallbackProfile?.models);
 
@@ -2511,13 +2565,14 @@ export async function commandStart(opts, env) {
       const running = parsedSettingsOf(health);
       const wanted = settingsObjectOf(opts);
       if (running && (wireApisDiffer(running, wanted) || toolShimsDiffer(running, wanted))) return replaceServer(state, 'other wire APIs or another tool shim switch');
-      if (running && valuesDiffer(running, wanted)) return replaceServer(state, 'other values');
+      if (running && valuesDiffer(running, wanted)) return replaceServer(state, 'other request values');
       if (running ? translatedIdsDiffer(running, wanted) : translatesOf(opts) || wanted.values !== '' || wanted.fallbackValues !== '') {
         return replaceServer(state, running ? 'other model ids of a translated tier' : 'settings it does not report while the profile translates or sets extra values');
       }
-      const differing = running ? SETTINGS_PARTS.filter((part) => JSON.stringify(running[part]) !== JSON.stringify(wanted[part])) : null;
+      // A part an older server does not report counts as empty, so it is no difference while this start has nothing to put there.
+      const differing = running ? SETTINGS_PARTS.filter((part) => JSON.stringify(running[part] ?? '') !== JSON.stringify(wanted[part] ?? '')) : null;
       const what = differing ? `other ${differing.join(', ')}` : 'settings that it does not report (an older server)';
-      process.stderr.write(`provider-proxy: pid=${state.pid} runs ${what}; it is kept, because stopping it would cut the sessions that use it. Run stop and then start to apply the profile\n`);
+      if (differing?.length !== 0) process.stderr.write(`provider-proxy: pid=${state.pid} runs ${what}; it is kept, because stopping it would cut the sessions that use it. Run stop and then start to apply the profile\n`);
     }
     const limit = health ? health.limit : '?';
     const note = health && limit !== limitOf(opts) ? '; changing the limit requires stop and start' : '';
