@@ -16,7 +16,7 @@ The plugin ships agents, skills, command files, and one configured MCP server. A
 - [Legacy MCP Team Runtime Tools (Deprecated)](#legacy-mcp-team-runtime-tools-deprecated-opt-in-only)
 - [Agents (19 Total)](#agents-19-total)
 - [Goal Workflow UX: `/goal`, Ralph, Team, Ultragoal](#goal-workflow-ux-goal-ralph-team-ultragoal)
-- [Skills (162 Total)](#skills-162-total)
+- [Skills (163 Total)](#skills-163-total)
 - [Slash Commands](#slash-commands)
 - [Shipyard Methodology](./shipyard.md) — governed delivery & shared harness map
 - [Claude Code `/goal` Adapter Design](#claude-code-goal-adapter-design)
@@ -848,6 +848,49 @@ omc backup compare ~/omc-backup.ndjson ~/omc-restored
 - Each record carries the SHA-256 of the line before it, and the seal carries the chain hash (`archive_sha256`). `verify` checks the chain and every file hash and exits 1 on the first failure; `--expected-sha256` also pins the value.
 - `restore` is a dry run unless `--execute` is given. It writes only into an absent or empty directory, never into the active state root, and never into the live configuration. It reads every file back before writing `verified-restore.json`. `receipt` prints `verified`, `incomplete`, or `absent` and exits 0 only for `verified`.
 - `compare` prints `added`, `removed`, and `changed` paths as JSON, comparing SHA-256 digests of two archives or restored directories.
+### `omc session timeline | turns | usage | compare | export`
+
+```bash
+omc session timeline <id>
+omc session turns <id> --json
+omc session usage --session <id> --since 7d
+omc session compare <idA> <idB>
+omc session export <id> --format md --out session.md
+```
+
+- Read one session transcript from the current project; `timeline`, `turns`, `usage` and `compare` also read its `subagents/` transcripts; `--project all` reads every local project
+- `timeline` lists prompts, tool calls, compactions, and subagent calls in time order
+- `turns` prints one line per user turn with tool calls and response characters
+- `usage` sums input, output, and cache tokens per model; a repeated message id counts once
+- `compare` prints the difference of turns, tool calls per tool, tokens, and duration (second minus first)
+- `export` writes markdown or JSON without thinking blocks; tool results are cut at 2000 characters unless `--full`; `--out` refuses to overwrite without `--force`
+- `timeline`, `turns`, `compare`, and `export` exit with code 1 and print `session not found: <id>` for an unknown id; `--no-subagents` leaves subagent transcripts out of `timeline`, `turns`, `usage` and `compare`; `export` reads the main transcript only
+
+### `omc memory inbox` and `omc memory recall-log`
+
+Candidates that the capture hook takes from your messages (see Memory capture in `docs/HOOKS.md`) wait in the inbox until you decide:
+
+```bash
+omc memory inbox list [--json]
+omc memory inbox accept <id> [--as note|directive|wiki]
+omc memory inbox reject <id>
+omc memory recall-log [--tail [count]]
+```
+
+- `accept` defaults to `--as note`. It exits 1 and keeps the candidate when nothing was written: the directive list is full (20 directives) or the write failed. With `OMC_MEMORY_GUARD=1` the write guard judges the write.
+- `reject` removes the candidate without writing it anywhere.
+- `recall-log` prints the last shadow rows of the recall hook (`OMC_MEMORY_RECALL=shadow`): the last 20 by default, or `--tail <count>`.
+
+### `omc memory rebuild | view | clear | skills list | skills promote` (autonomous memory, opt-in)
+
+With `OMC_AUTO_MEMORY=1`, a rebuild reads the earlier sessions of this project that have been idle for 12 hours to 30 days. It asks a fresh `claude` (model `haiku`, one turn) for an extract of each session, then asks once for the summary of all extracts. One rebuild makes at most 8 extract calls and 1 summary call. SessionStart starts a rebuild in the background and injects the summary as the `[AUTO MEMORY]` block.
+
+- `rebuild [--limit N]` runs one rebuild of this project now. `--limit` is from 1 to 8 (default 8). Without `OMC_AUTO_MEMORY=1` it exits with code 2 before it starts anything.
+- `view` prints the summary; `clear` deletes the store of this project only.
+- `skills list` lists the skill drafts; `skills promote <name> [--force]` moves one draft into `.omc/skills` and writes it with triggers, so the learner loads it. A rebuild never writes drafts into the project.
+- The store is `<omc state root>/auto-memory/<name>-<hash>/`, one directory per project directory (the hash is of its real path). Each store keeps the extracts (`raw/`), the registry of the sessions read (`jobs.json`), the summary (`memory_summary.md`) and the index (`MEMORY.md`).
+- The summary and the drafts are heuristic. Check them against the repository before relying on them.
+- A model call that cannot start, times out or exits with an error stops the rebuild without recording the session, so the next rebuild reads it again. Without a login the claude child has no credentials (it runs with the Claude login only, not with `ANTHROPIC_API_KEY`), so a rebuild writes nothing for that user.
 
 ### `omc session stuck`
 
@@ -1367,7 +1410,7 @@ Autopilot continues to own cancel, resume, cleanup, state inspection, HUD, and S
 
 V1 deliberately defers `stageModels` and all model/provider/role routing, inline/no-spawn execution, dynamic commands/modes/state files, arbitrary stages/prompts/plugins and control-flow extensions, and the separate custom-skill inline-array frontmatter parser mismatch. See [ADR 03487](./adr/03487-named-autopilot-stage-profiles.md) for the decision record.
 
-## Skills (162 Total)
+## Skills (163 Total)
 
 Includes bundled workflow, utility, domain, and compatibility skills. Runtime truth comes from the builtin skill loader scanning `skills/*/SKILL.md` and expanding aliases declared in frontmatter.
 
@@ -1464,6 +1507,7 @@ Marketplace/plugin installs compact the native plugin `skills/*/SKILL.md` files 
 | `loft`                    | Shipyard shape-before-steel discipline: throwaway artifacts answer design questions | `/oh-my-claudecode:loft`              |
 | `map`                     | The yard's skill map: which skill owns which job, in delivery-loop order; routes, never executes | `/oh-my-claudecode:map`                  |
 | `mcp-setup`               | Retired in 5.0.0; stub points to Claude Code MCP configuration                 | `/oh-my-claudecode:mcp-setup`               |
+| `memory-review`           | Review the memory candidates captured from your messages: list, accept as note, directive or wiki page, or reject. Manual only | `/oh-my-claudecode:memory-review`           |
 | `merge-readiness`         | Retired in 5.0.0; stub points to `omc-review`                                      | `/oh-my-claudecode:merge-readiness`         |
 | `minimal-code-discipline` | YAGNI-ladder writing-time discipline: reuse first, shortest correct diff        | `/oh-my-claudecode:minimal-code-discipline` |
 | `minimal-prose-discipline` | Writing-time discipline for the agent's own prose: protected core, no filler, close on the action | `/oh-my-claudecode:minimal-prose-discipline` |

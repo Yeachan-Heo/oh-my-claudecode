@@ -137,6 +137,11 @@ export interface MemoryWikiOptions {
   /** Scopes to search; read from OMC_MEMORY_SCOPE when omitted. */
   scopes?: MemoryScope[];
   limit: number;
+  /**
+   * Masks the page text before the preview window and the citation are cut out of it, so a secret that the cut would
+   * split is masked whole. Without it the stored text is used as it is.
+   */
+  mask?: (text: string) => string;
 }
 
 export interface MemoryWikiSearch {
@@ -978,7 +983,7 @@ function pairSimilarity(a: RankCandidate, b: RankCandidate): number {
  */
 export function rankMatches(
   candidates: RankCandidate[],
-  options: { limit: number; now: number; mmr: boolean; tokens: readonly string[] },
+  options: { limit: number; now: number; mmr: boolean; tokens: readonly string[]; mask?: (text: string) => string },
 ): MemoryWikiMatch[] {
   const maxRelevance = candidates.reduce((max, c) => Math.max(max, c.relevance), 0);
   const scored = candidates.map(c => ({
@@ -1007,12 +1012,13 @@ export function rankMatches(
     picked.push(rest.splice(best, 1)[0]);
   }
   return picked.map((c) => {
-    const hit = hitOffset(c.doc.content, options.tokens);
+    const text = options.mask ? options.mask(c.doc.content) : c.doc.content;
+    const hit = hitOffset(text, options.tokens);
     return {
       doc: c.doc,
       score: Math.round(c.score * 1000) / 1000,
-      preview: previewOf(c.doc.content, hit),
-      citation: citationOf(c.doc, hit),
+      preview: previewOf(text, hit, c.doc.content.length),
+      citation: citationOf(c.doc, text, hit),
     };
   });
 }
@@ -1023,24 +1029,27 @@ function hitOffset(content: string, tokens: readonly string[]): number {
   return tokenSpans(content).find(span => wanted.has(span.token))?.start ?? 0;
 }
 
-/** A window of at most PREVIEW_CHARS around the hit, with `…` where the content goes on. */
-function previewOf(content: string, hit: number): MemoryPreview {
-  const length = content.length;
+/**
+ * A window of at most PREVIEW_CHARS around the hit, with `…` where the text goes on. `text` is the page text the hit was
+ * found in (the stored content or its masked form); `fullLength` is the stored length.
+ */
+function previewOf(text: string, hit: number, fullLength: number): MemoryPreview {
+  const length = text.length;
   let start = Math.max(0, hit - PREVIEW_BEFORE);
   const end = Math.min(length, start + PREVIEW_CHARS);
   start = Math.max(0, end - PREVIEW_CHARS);
-  const body = content.slice(start, end).replace(/\s+/g, ' ').trim();
+  const body = text.slice(start, end).replace(/\s+/g, ' ').trim();
   return {
     text: `${start > 0 ? '…' : ''}${body}${end < length ? '…' : ''}`,
     truncated: start > 0 || end < length,
-    fullLength: length,
+    fullLength,
   };
 }
 
-/** Path, lines, snippet and sha256 of the file that hold the hit. */
-function citationOf(doc: MemoryDoc, hit: number): MemoryCitation {
-  const end = Math.min(doc.content.length, hit + SNIPPET_CHARS);
-  const newlinesBefore = (index: number) => doc.content.slice(0, index).split('\n').length - 1;
+/** Path, lines, snippet and sha256 of the file that hold the hit; `text` is the page text the hit was found in. */
+function citationOf(doc: MemoryDoc, text: string, hit: number): MemoryCitation {
+  const end = Math.min(text.length, hit + SNIPPET_CHARS);
+  const newlinesBefore = (index: number) => text.slice(0, index).split('\n').length - 1;
   // A note or directive is one entry of the memory file, so its lines are the entry's, not the newlines of its content.
   const lines = doc.lineEnd === null
     ? { start: doc.lineStart + newlinesBefore(hit), end: doc.lineStart + newlinesBefore(end) }
@@ -1050,7 +1059,7 @@ function citationOf(doc: MemoryDoc, hit: number): MemoryCitation {
     line_start: lines.start,
     line_end: lines.end,
     offset: hit,
-    snippet: doc.content.slice(hit, end),
+    snippet: text.slice(hit, end),
     sha256: doc.sha256,
   };
 }
@@ -1233,6 +1242,7 @@ export async function searchMemoryWiki(
       now,
       mmr: process.env.OMC_MEMORY_MMR !== '0',
       tokens: queryTokens,
+      mask: options.mask,
     });
     return { matches, vectorPaused: query.paused, searched: searched.n };
   } finally {

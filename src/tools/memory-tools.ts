@@ -8,18 +8,25 @@ import { z } from 'zod';
 import {
   getWorktreeProjectMemoryPath,
   ensureOmcDir,
-  validateWorkingDirectory,
 } from '../lib/worktree-paths.js';
 import {
   loadProjectMemory,
   saveProjectMemory,
   withProjectMemoryLock,
-  addCustomNote,
   addDirective,
+  type CustomNote,
   type ProjectMemory,
   type UserDirective,
 } from '../hooks/project-memory/index.js';
-import { resolveProjectMemoryRoot } from '../hooks/project-memory/root.js';
+import {
+  guardLine,
+  judgeMemoryWrite,
+  settleChangedMemoryItems,
+  settleMemoryWrite,
+  type GuardDecision,
+} from '../lib/memory-guard/guard.js';
+import { findMemoryItem, inputOf } from '../lib/memory-guard/items.js';
+import { memoryRootOf } from '../hooks/project-memory/root.js';
 import {
   activeDirectives,
   directiveId,
@@ -49,7 +56,7 @@ export const projectMemoryReadTool: ToolDefinition<{
     const { section = 'all', workingDirectory } = args;
 
     try {
-      const root = resolveProjectMemoryRoot(validateWorkingDirectory(workingDirectory));
+      const root = memoryRootOf(workingDirectory);
       const memory = await loadProjectMemory(root);
 
       if (!memory) {
@@ -122,13 +129,15 @@ export const projectMemoryWriteTool: ToolDefinition<{
     const { memory, merge = false, workingDirectory } = args;
 
     try {
-      const root = resolveProjectMemoryRoot(validateWorkingDirectory(workingDirectory));
+      const root = memoryRootOf(workingDirectory);
 
       // Ensure .omc directory exists
       ensureOmcDir('', root);
 
+      let decisions: GuardDecision[] = [];
       await withProjectMemoryLock(root, async () => {
         let finalMemory: ProjectMemory;
+        const previous = await loadProjectMemory(root);
 
         if (merge) {
           const existing = await loadProjectMemory(root);
@@ -141,18 +150,19 @@ export const projectMemoryWriteTool: ToolDefinition<{
           finalMemory = memory as unknown as ProjectMemory;
         }
 
+        // The guard judges what the caller wrote, so the required fields the tool fills in are set after the settlement.
+        decisions = await settleChangedMemoryItems(root, root, previous, finalMemory);
         // Ensure required fields
         if (!finalMemory.version) finalMemory.version = '1.0.0';
         if (!finalMemory.lastScanned) finalMemory.lastScanned = Date.now();
         if (!finalMemory.projectRoot) finalMemory.projectRoot = root;
-
         await saveProjectMemory(root, finalMemory);
       });
 
       return {
         content: [{
           type: 'text' as const,
-          text: `Successfully ${merge ? 'merged' : 'wrote'} project memory.\nPath: ${getWorktreeProjectMemoryPath(root)}`
+          text: `Successfully ${merge ? 'merged' : 'wrote'} project memory.\nPath: ${getWorktreeProjectMemoryPath(root)}${decisions.map(guardLine).join('')}`
         }]
       };
     } catch (error) {
@@ -186,27 +196,40 @@ export const projectMemoryAddNoteTool: ToolDefinition<{
     const { category, content, workingDirectory } = args;
 
     try {
-      const root = resolveProjectMemoryRoot(validateWorkingDirectory(workingDirectory));
+      const root = memoryRootOf(workingDirectory);
 
-      // Ensure memory exists
-      const memory = await loadProjectMemory(root);
-      if (!memory) {
+      return await withProjectMemoryLock(root, async () => {
+        // Ensure memory exists
+        const memory = await loadProjectMemory(root);
+        if (!memory) {
+          return {
+            content: [{
+              type: 'text' as const,
+              text: 'Project memory does not exist. Run a session first to auto-detect project environment.'
+            }]
+          };
+        }
+
+        const note: CustomNote = { timestamp: Date.now(), source: 'manual', category, content };
+        memory.customNotes = Array.isArray(memory.customNotes) ? memory.customNotes : [];
+        memory.customNotes.push(note);
+        // Limit to 20 entries, as addCustomNote does
+        if (memory.customNotes.length > 20) {
+          memory.customNotes = memory.customNotes.slice(-20);
+        }
+
+        const id = `note:${note.timestamp}`;
+        const decision = await judgeMemoryWrite(root, root, inputOf(note), memory, id);
+        settleMemoryWrite(root, memory, id, decision);
+        await saveProjectMemory(root, memory);
+
         return {
           content: [{
             type: 'text' as const,
-            text: 'Project memory does not exist. Run a session first to auto-detect project environment.'
+            text: `Successfully added note to project memory.\n\n- **Category:** ${category}\n- **Content:** ${content}${guardLine(decision)}`
           }]
         };
-      }
-
-      await addCustomNote(root, category, content);
-
-      return {
-        content: [{
-          type: 'text' as const,
-          text: `Successfully added note to project memory.\n\n- **Category:** ${category}\n- **Content:** ${content}`
-        }]
-      };
+      });
     } catch (error) {
       return {
         content: [{
@@ -249,7 +272,7 @@ export const projectMemoryAddDirectiveTool: ToolDefinition<{
     const { directive, context = '', priority = 'normal', ttl, expiresAt, workingDirectory } = args;
 
     try {
-      const root = resolveProjectMemoryRoot(validateWorkingDirectory(workingDirectory));
+      const root = memoryRootOf(workingDirectory);
 
       const expiry = resolveExpiry(expiresAt, ttl);
 
@@ -289,12 +312,17 @@ export const projectMemoryAddDirectiveTool: ToolDefinition<{
         const id = directiveId(newDirective);
 
         memory.userDirectives = addDirective(memory.userDirectives, newDirective);
+        // The memory guard keys a directive by its timestamp.
+        const guardId = `directive:${newDirective.timestamp}`;
+        const stored = findMemoryItem(memory, guardId);
+        const decision = stored ? await judgeMemoryWrite(root, root, inputOf(stored), memory, guardId) : null;
+        settleMemoryWrite(root, memory, guardId, decision);
         await saveProjectMemory(root, memory, { throwOnError: true });
 
         return {
           content: [{
             type: 'text' as const,
-            text: `Successfully added directive to project memory.\n\n- **Directive:** ${directive}\n- **Id:** ${id}\n- **Expires:** ${formatExpiry(expiry)}\n- **Priority:** ${priority}\n- **Context:** ${context || '(none)'}`
+            text: `Successfully added directive to project memory.\n\n- **Directive:** ${directive}\n- **Id:** ${id}\n- **Expires:** ${formatExpiry(expiry)}\n- **Priority:** ${priority}\n- **Context:** ${context || '(none)'}${guardLine(decision)}`
           }]
         };
       });
@@ -328,7 +356,7 @@ export const projectMemoryRemoveDirectiveTool: ToolDefinition<{
     const { id, workingDirectory } = args;
 
     try {
-      const root = resolveProjectMemoryRoot(validateWorkingDirectory(workingDirectory));
+      const root = memoryRootOf(workingDirectory);
 
       return await withProjectMemoryLock(root, async () => {
         const memory = await loadProjectMemory(root);

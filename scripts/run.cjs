@@ -253,6 +253,13 @@ function resolveTrustedSessionEndTarget(resolution, extraArgs) {
 }
 
 
+// The session id in the head of a hook payload (Claude Code's JSON on stdin). A regex, not a parse: the head may be cut short.
+const PAYLOAD_TAP_BYTES = 64 * 1024;
+function sessionIdOf(text) {
+  const match = /"session_id"\s*:\s*"([^"\\]{1,256})"/.exec(text);
+  return match ? match[1] : undefined;
+}
+
 // Crash journal (opt-in, OMC_CRASH_LOG=1). The module is loaded only when the switch is on; a failure to record never changes
 // the hook outcome. A run.cjs exit with code 2 is the legal block of the hook protocol and is not a crash.
 function recordHookCrash(entry) {
@@ -263,7 +270,7 @@ function recordHookCrash(entry) {
 }
 
 // A hook killed by a signal has no exit code: exitCode is null and the message names the signal.
-function recordExitNonzero(targetPath, exitCode, error, stderrTail, signal) {
+function recordExitNonzero(targetPath, exitCode, error, stderrTail, signal, sessionId) {
   if (process.env.OMC_CRASH_LOG !== '1') return;
   if (exitCode === 0 || exitCode === 2) return;
   const stack = (error && error.stack) || stderrTail || '';
@@ -273,11 +280,12 @@ function recordExitNonzero(targetPath, exitCode, error, stderrTail, signal) {
     exitCode,
     message: error ? error.message : signal ? `killed by ${signal}` : '',
     stack: String(stack),
+    sessionId,
   });
 }
 
-function writeTimeoutDiagnostic(targetPath, manifestHook, timeoutMs, sink) {
-  recordHookCrash({ hook: basename(targetPath), kind: 'timeout', exitCode: 0, message: `timed out after ${timeoutMs}ms` });
+function writeTimeoutDiagnostic(targetPath, manifestHook, timeoutMs, sink, sessionId) {
+  recordHookCrash({ hook: basename(targetPath), kind: 'timeout', exitCode: 0, message: `timed out after ${timeoutMs}ms`, sessionId });
   const message = `[run.cjs] Hook ${basename(targetPath)} timed out after ${timeoutMs}ms; exiting fail-open.\n`;
   if (manifestHook?.event !== 'UserPromptSubmit' || isDebugHooksEnabled()) {
     if (sink) return sink.write(process.stderr, Buffer.from(message));
@@ -1007,6 +1015,25 @@ function disableOmcPreCheck(targetPath, env = process.env) {
   return 0;
 }
 
+// post-tool-grep-context.mjs is off unless OMC_GREP_CONTEXT=1. Returns 0 to exit without starting it, or null to run it.
+// The hook is registered for every Bash and Grep call, so with the switch off no child process is started for it.
+function grepContextPreCheck(targetPath, env = process.env) {
+  if (basename(targetPath) !== 'post-tool-grep-context.mjs') return null;
+  return String(env.OMC_GREP_CONTEXT ?? '').trim() === '1' ? null : 0;
+}
+
+// The memory hooks are registered on every prompt, compaction and stop. With their switch off they exit here, before
+// node starts the script: memory-recall.mjs runs for OMC_MEMORY_RECALL=on or shadow, memory-capture.mjs for OMC_MEMORY_CAPTURE=1.
+function memoryHookPreCheck(targetPath, env = process.env) {
+  const name = basename(targetPath);
+  if (name === 'memory-recall.mjs') {
+    const value = String(env.OMC_MEMORY_RECALL ?? '').trim().toLowerCase();
+    return value === 'on' || value === 'shadow' ? null : 0;
+  }
+  if (name === 'memory-capture.mjs') return env.OMC_MEMORY_CAPTURE === '1' ? null : 0;
+  return null;
+}
+
 async function runWorker(targetPath, manifestHook, timeoutMs) {
   let worker;
   let terminal = false;
@@ -1015,11 +1042,21 @@ async function runWorker(targetPath, manifestHook, timeoutMs) {
   const stdout = [];
   const stderr = [];
   const sink = createProtocolSink();
+  // The head of the payload piped to the worker is kept only when the crash journal is on, to name the session of a crash row.
+  const payloadHead = [];
+  let payloadBytes = 0;
+  const tapPayload = chunk => {
+    if (payloadBytes >= PAYLOAD_TAP_BYTES) return;
+    payloadHead.push(chunk);
+    payloadBytes += chunk.length;
+  };
+  const payloadSession = () => sessionIdOf(Buffer.concat(payloadHead).toString('utf8'));
   sink.install();
 
   const cleanupInput = () => {
     if (!worker) return;
     process.stdin.unpipe(worker.stdin);
+    process.stdin.off('data', tapPayload);
     worker.stdin.destroy();
   };
   const waitForOutputEnd = stream => stream.readableEnded
@@ -1043,7 +1080,7 @@ async function runWorker(targetPath, manifestHook, timeoutMs) {
       const finish = async (status, workerError) => {
         if (terminal) return;
         terminal = true;
-        if (process.env.OMC_CRASH_LOG === '1') recordExitNonzero(targetPath, status, workerError, Buffer.concat(stderr).subarray(-4096).toString('utf8'));
+        if (process.env.OMC_CRASH_LOG === '1') recordExitNonzero(targetPath, status, workerError, Buffer.concat(stderr).subarray(-4096).toString('utf8'), undefined, payloadSession());
         clearTimeout(timer);
         cleanupInput();
         if (worker) await waitForWorkerOutput();
@@ -1063,7 +1100,7 @@ async function runWorker(targetPath, manifestHook, timeoutMs) {
         } catch {
           // Termination is best-effort; the hook must still fail open.
         }
-        await writeTimeoutDiagnostic(targetPath, manifestHook, timeoutMs, sink);
+        await writeTimeoutDiagnostic(targetPath, manifestHook, timeoutMs, sink, payloadSession());
         sink.uninstall();
         resolve(0);
       }, Math.max(0, deadlineAt - Date.now()));
@@ -1078,7 +1115,10 @@ async function runWorker(targetPath, manifestHook, timeoutMs) {
           workerData: { omcWorkerTarget: pathToFileURL(targetPath).href },
         });
         if (process.stdin.readableEnded) worker.stdin.end();
-        else process.stdin.pipe(worker.stdin);
+        else {
+          if (process.env.OMC_CRASH_LOG === '1') process.stdin.on('data', tapPayload);
+          process.stdin.pipe(worker.stdin);
+        }
         worker.stdout.on('data', chunk => { if (!discardOutput) stdout.push(chunk); });
         worker.stderr.on('data', chunk => { if (!discardOutput) stderr.push(chunk); });
         worker.once('error', error => {
@@ -1144,7 +1184,7 @@ if (require.main === module) {
     else process.exitCode = 0;
   } else if (!target) {
     process.exit(0);
-  } else if (disableOmcPreCheck(target) === 0 || accountsNoticePreCheck(target) === 0) {
+  } else if (disableOmcPreCheck(target) === 0 || grepContextPreCheck(target) === 0 || accountsNoticePreCheck(target) === 0 || memoryHookPreCheck(target) === 0) {
     process.exitCode = 0;
   } else {
     const resolution = resolveTarget(target);
@@ -1212,7 +1252,9 @@ module.exports = {
   resolveGenericChildCommand,
   resolveGenericChildStdio,
   disableOmcPreCheck,
+  grepContextPreCheck,
   accountsNoticePreCheck,
+  memoryHookPreCheck,
   releaseGenericChild,
   isClosedDestinationError,
   DEFAULT_GENERIC_TIMEOUT_MS,

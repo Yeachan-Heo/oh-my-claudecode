@@ -136,6 +136,7 @@ import { interpolateTemplate } from "./template-engine.js";
 import { redactReplyTokens, redactTokens } from "./redact.js";
 import { basename, join } from "path";
 import { getOmcRoot } from "../lib/worktree-paths.js";
+import { isOffRecordEgress } from "../../scripts/lib/off-record-gate.mjs";
 
 /** Records a message this notification sent, so a reply to that message reaches the session that sent it. */
 async function registerReplyMessage(
@@ -241,6 +242,12 @@ export async function notify(
   }
 
   try {
+    // An off-record session sends nothing (OMC_OFF_RECORD=1 and the session is switched off). A graph run names its run,
+    // not its session, so the Claude Code session this process runs in is checked as well.
+    if (isOffRecordEgress({ sessionId: data.sessionId }) || isOffRecordEgress({ sessionId: process.env.CLAUDE_CODE_SESSION_ID })) {
+      return null;
+    }
+
     const config = getNotificationConfig(data.profileName);
     if (!config || !isEventEnabled(config, event)) {
       return null;

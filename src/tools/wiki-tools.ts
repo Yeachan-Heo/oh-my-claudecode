@@ -7,12 +7,6 @@
 
 import { z } from 'zod';
 import {
-  resolveWorkingDirectoryOrLinkedWorktree,
-  ForeignWorkingDirectoryError,
-  getCanonicalWorkingDirectoryRoots,
-  type WorkingDirectoryResolution,
-} from '../lib/worktree-paths.js';
-import {
   readPage,
   listPages,
   readAllPages,
@@ -24,6 +18,10 @@ import {
   resolveStoredLinks,
 } from '../hooks/wiki/index.js';
 import { ingestKnowledge } from '../hooks/wiki/ingest.js';
+import { guardLine, judgeMemoryWrite, settleWikiWrite } from '../lib/memory-guard/guard.js';
+import { memoryGuardEnabled } from '../lib/memory-guard/config.js';
+import { memoryRootOf } from '../hooks/project-memory/root.js';
+import { wikiIdOf } from '../lib/memory-guard/items.js';
 import { queryWiki } from '../hooks/wiki/query.js';
 import {
   findMemoryDoc,
@@ -52,36 +50,13 @@ import {
 import type { WikiCategory, WikiIngestResult, WikiPage, WikiRelationInput } from '../hooks/wiki/types.js';
 import { basename } from 'node:path';
 import { ToolDefinition } from './types.js';
+import { resolveWikiRoot } from './wiki-root.js';
+import { wikiClaimTools, wikiLintReportTool } from './wiki-claims-tools.js';
 
 const WIKI_CATEGORIES: [string, ...string[]] = [
   'architecture', 'decision', 'pattern', 'debugging',
   'environment', 'session-log', 'reference', 'convention',
 ];
-
-/**
- * Resolve the wiki root for a tool call, rejecting foreign-repository
- * workingDirectory values visibly (#3858). The rejection reaches the MCP
- * caller as isError. Canonical provided/trusted roots stay internal; the
- * error message uses the caller-supplied label and a basename-only trusted
- * root so host paths the caller did not supply are not disclosed.
- */
-export function resolveWikiRoot(
-  workingDirectory: string | undefined,
-): { ok: true; root: string } | { ok: false; error: ForeignWorkingDirectoryError } {
-  const resolution: WorkingDirectoryResolution = resolveWorkingDirectoryOrLinkedWorktree(workingDirectory);
-  if (resolution.status === 'foreign_repository') {
-    const roots = getCanonicalWorkingDirectoryRoots(resolution);
-    return {
-      ok: false,
-      error: new ForeignWorkingDirectoryError(
-        roots.providedRoot,
-        roots.trustedRoot,
-        resolution.callerLabel,
-      ),
-    };
-  }
-  return { ok: true, root: resolution.root };
-}
 
 /** One result row, the same shape for the keyword search and the memory index. */
 interface QueryRow {
@@ -138,6 +113,23 @@ function indexedSuffix(searched: number): string {
 // wiki_ingest
 // ============================================================================
 
+/**
+ * Settle the guard decision of a page that is already stored. A failure is reported in the reply, and the page stays written.
+ */
+async function settleAfterWrite(
+  root: string,
+  memoryRoot: string,
+  filename: string,
+  decision: Awaited<ReturnType<typeof judgeMemoryWrite>>,
+): Promise<string> {
+  try {
+    await settleWikiWrite(root, memoryRoot, filename, decision);
+    return '';
+  } catch (error) {
+    return `\nMemory guard: could not settle, ${error instanceof Error ? error.message : String(error)}`;
+  }
+}
+
 export const wikiIngestTool: ToolDefinition<{
   title: z.ZodString;
   content: z.ZodString;
@@ -172,6 +164,18 @@ export const wikiIngestTool: ToolDefinition<{
       }
       const root = resolved.root;
 
+      // Counted once per call, and only while the guard is on: memoryRootOf logs a warning for a linked worktree.
+      const memoryRoot = memoryGuardEnabled() ? memoryRootOf(args.workingDirectory) : null;
+      // The page this ingest updates is not compared with the text that is written into it.
+      const decision = memoryRoot === null ? null : await judgeMemoryWrite(root, memoryRoot, {
+        kind: 'wiki',
+        title: args.title,
+        text: args.content,
+        tags: args.tags,
+        category: args.category,
+        aliases: args.aliases,
+        sources: args.sources,
+      }, undefined, wikiIdOf(resolvePageFilename(root, args.title)));
       const result = ingestKnowledge(root, {
         title: args.title,
         content: args.content,
@@ -182,11 +186,12 @@ export const wikiIngestTool: ToolDefinition<{
         relations: args.relations,
         aliases: args.aliases,
       });
+      const settleNote = memoryRoot === null ? '' : await settleAfterWrite(root, memoryRoot, result.created[0] ?? result.updated[0], decision);
 
       return {
         content: [{
           type: 'text' as const,
-          text: `Wiki ingest complete.\n- Created: ${result.created.join(', ') || 'none'}\n- Updated: ${result.updated.join(', ') || 'none'}\n- Total affected: ${result.totalAffected}${formatRelationOutcome(result)}`,
+          text: `Wiki ingest complete.\n- Created: ${result.created.join(', ') || 'none'}\n- Updated: ${result.updated.join(', ') || 'none'}\n- Total affected: ${result.totalAffected}${formatRelationOutcome(result)}${guardLine(decision)}${settleNote}`,
         }],
       };
     } catch (error) {
@@ -531,6 +536,15 @@ export const wikiAddTool: ToolDefinition<{
         };
       }
 
+      const memoryRoot = memoryGuardEnabled() ? memoryRootOf(args.workingDirectory) : null;
+      const decision = memoryRoot === null ? null : await judgeMemoryWrite(root, memoryRoot, {
+        kind: 'wiki',
+        title: args.title,
+        text: args.content,
+        tags: args.tags || [],
+        category: args.category || 'reference',
+        aliases: args.aliases,
+      });
       // Delegate to ingest for consistent page creation
       const result = ingestKnowledge(root, {
         title: args.title,
@@ -539,11 +553,12 @@ export const wikiAddTool: ToolDefinition<{
         category: (args.category || 'reference') as WikiCategory,
         aliases: args.aliases,
       });
+      const settleNote = memoryRoot === null ? '' : await settleAfterWrite(root, memoryRoot, result.created[0], decision);
 
       return {
         content: [{
           type: 'text' as const,
-          text: `Wiki page created: ${result.created[0]}\nPath: .omc/wiki/${result.created[0]}`,
+          text: `Wiki page created: ${result.created[0]}\nPath: .omc/wiki/${result.created[0]}${guardLine(decision)}${settleNote}`,
         }],
       };
     } catch (error) {
@@ -1186,7 +1201,7 @@ export const wikiTools = [
  * With the memory index (OMC_MEMORY_INDEX=1) wiki_query takes a match mode, wiki_add and wiki_ingest take
  * aliases, and wiki_lookup is added.
  */
-export function wikiToolsFor(graphMode: boolean, memoryIndex = false, vectors = false, history = false) {
+export function wikiToolsFor(graphMode: boolean, memoryIndex = false, vectors = false, history = false, claims = false) {
   const base = graphMode
     ? [wikiIngestGraphTool, ...wikiTools.filter(tool => tool !== wikiIngestTool)]
     : wikiTools;
@@ -1203,8 +1218,7 @@ export function wikiToolsFor(graphMode: boolean, memoryIndex = false, vectors = 
       wikiLookupTool,
     ]
     : base;
-  if (!history) return surface;
-  return [
+  const tools = !history ? surface : [
     ...surface.map(tool => {
       if (tool.name === 'wiki_read') {
         return {
@@ -1231,4 +1245,7 @@ export function wikiToolsFor(graphMode: boolean, memoryIndex = false, vectors = 
     wikiHistoryTool,
     wikiLifecycleTool,
   ];
+  return claims
+    ? [...tools.map(tool => (tool.name === 'wiki_lint' ? wikiLintReportTool : tool)), ...wikiClaimTools]
+    : tools;
 }

@@ -28,10 +28,12 @@ import { isToolGroupEnabled, parseEnabledGroups } from '../../scripts/lib/tool-g
 import { installCrashHandlers } from '../../scripts/lib/crash-log.cjs';
 import { TOOL_CATEGORIES } from '../constants/index.js';
 import { onSshHostsChanged, watchSshHostFiles } from '../lib/ssh-hosts.js';
-import { terminateActiveSshProcesses } from '../tools/ssh-tools.js';
+import { resolveToWorktreeRoot } from '../lib/worktree-paths.js';
+import { registerSessionResources, serverCapabilities, sessionResourcesEnabled } from './session-resources.js';
 import { recordClientCapabilities } from '../secrets/probe.js';
 import { configureCustomTools, notifyCustomToolsChanged, reloadCustomTools } from '../tools/custom/state.js';
 import { killActiveCustomCommands } from '../tools/custom/command-tool.js';
+import { terminateActiveSshProcesses } from '../tools/ssh-tools.js';
 
 hardenWindowsExeSearch();
 installCrashHandlers('mcp');
@@ -62,6 +64,7 @@ const customToolsEnabled = isToolGroupEnabled(
 );
 
 // Create the MCP server
+const sessionResources = sessionResourcesEnabled();
 const server = new Server(
   {
     name: 't',
@@ -69,12 +72,17 @@ const server = new Server(
   },
   {
     capabilities: {
+      ...serverCapabilities(sessionResources),
       tools: sshGroupEnabled || customToolsEnabled ? { listChanged: true } : {},
     },
     ...(instructions ? { instructions } : {}),
   }
 );
 
+// Session transcripts of the current project as resources (OMC_SESSION_RESOURCES=1).
+if (sessionResources) {
+  registerSessionResources(server, resolveToWorktreeRoot(process.env.CLAUDE_PROJECT_DIR), process.env.CLAUDE_PROJECT_DIR);
+}
 // The built-in tools, and the custom tools once main() has loaded them.
 let serverTools: ToolDef[] = allTools;
 // The start-up load of the custom tools, started once the host has initialized the session.
