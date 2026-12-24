@@ -1858,7 +1858,7 @@ describe('git-guardrails hook', () => {
     expect(result.stderr).toContain('blocked "git commit --no-verify"');
   });
 
-  it('registers the guard script as the Bash and Monitor PreToolUse hook with a twenty-second timeout', () => {
+  it('registers the guard script as the PreToolUse hook of Bash, Monitor and the sandbox tools, with a twenty-second timeout', () => {
     const manifest = JSON.parse(
       readFileSync(join(root, 'hooks', 'hooks.json'), 'utf8'),
     ) as {
@@ -1869,12 +1869,19 @@ describe('git-guardrails hook', () => {
         }>;
       };
     };
-    const bashHook = manifest.hooks.PreToolUse.find(
-      ({ matcher }) => matcher === 'Bash|Monitor',
+    const guardHook = manifest.hooks.PreToolUse.find(({ hooks }) =>
+      hooks.some(({ args }) => args?.includes('${CLAUDE_PLUGIN_ROOT}/scripts/git-guardrails.mjs')),
     );
 
-    expect(bashHook).toBeDefined();
-    expect(bashHook?.hooks).toEqual(
+    expect(guardHook?.matcher.split('|')).toEqual([
+      'Bash',
+      'Monitor',
+      'mcp__plugin_oh-my-claudecode_t__sandbox_run',
+      'mcp__plugin_oh-my-claudecode_t__sandbox_batch',
+      'mcp__t__sandbox_run',
+      'mcp__t__sandbox_batch',
+    ]);
+    expect(guardHook?.hooks).toEqual(
       expect.arrayContaining([
         expect.objectContaining({
           type: 'command',
@@ -2381,6 +2388,67 @@ describe('git-guardrails snapshots of a dirty worktree (OMC_PRESERVE_DIRTY)', ()
     const required = await runHook('git -C "$DIR" reset --hard', { OMC_PRESERVE_DIRTY: 'require' }, repo);
     expect(required.code).toBe(2);
     expect(required.stderr).toContain('target-unknown');
+  });
+
+  it.each([
+    'git --work-tree=/other/tree reset --hard',
+    'git --work-tree /other/tree reset --hard',
+    'git --work-tree=/other/tree clean -fd',
+    'git --work-tree=/other/tree checkout .',
+    'git --work-tree=/other/tree restore .',
+    'git -c core.worktree=/other/tree reset --hard',
+    'git -c CORE.WORKTREE=/other/tree reset --hard',
+    'git --config-env=core.worktree=GIT_OTHER_TREE reset --hard',
+  ])(
+    'marks the work tree named by --work-tree or core.worktree as uncertain, and refuses it under require: %s',
+    async (command) => {
+      const repo = dirtyRepo();
+      const required = await runHook(command, { OMC_PRESERVE_DIRTY: 'require' }, repo);
+      expect(required.code).toBe(2);
+      expect(required.stderr).toContain('target-unknown');
+    },
+  );
+
+  it('records a --work-tree target as uncertain in the manifest of a snapshot taken without require', async () => {
+    const repo = dirtyRepo();
+    const result = await runHook('git --work-tree=/other/tree reset --hard', preserve, repo);
+
+    expect(result.code).toBe(0);
+    expect(manifestOf(repo)).toMatchObject({ targetUncertain: true, snapshotComplete: false });
+  });
+
+  it('keeps the target of a push certain under --work-tree, so require does not refuse it', async () => {
+    const repo = dirtyRepo();
+    const result = await runHook(
+      'git --work-tree=/other/tree push origin main',
+      { OMC_GIT_GUARDRAILS: '0', OMC_PRESERVE_DIRTY: 'require' },
+      repo,
+    );
+
+    expect(result.code).toBe(0);
+    expect(result.stderr).not.toContain('target-unknown');
+  });
+
+  it('keeps the target of a branch deletion certain under --work-tree, and saves the tips of the repository named by -C', async () => {
+    const repo = dirtyRepo();
+    const other = freshGitDir();
+    writeFileSync(join(other, 'tracked.txt'), 'one\n');
+    git(other, ['add', 'tracked.txt']);
+    git(other, ['commit', '-q', '-m', 'init']);
+    git(other, ['branch', 'feature']);
+    const tip = git(other, ['rev-parse', 'feature']).trim();
+
+    const result = await runHook(
+      `git -C "${other}" --work-tree=/other/tree branch -D feature`,
+      { OMC_PRESERVE_DIRTY: 'require' },
+      repo,
+    );
+
+    expect(result.code).toBe(0);
+    const [name] = snapshots(other);
+    expect(JSON.parse(readFileSync(join(other, '.git', 'omc-preserve', name, 'branch-tips.json'), 'utf8'))).toEqual({
+      feature: tip,
+    });
   });
 
   it('refuses under require when an untracked file is over the byte limit', async () => {

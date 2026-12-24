@@ -14,8 +14,14 @@ export function isNoRecallPrompt(prompt: unknown): boolean;
 /** "off" or "on" when the first line of the prompt is the switch command, else undefined. */
 export function offRecordCommand(prompt: unknown): "off" | "on" | undefined;
 
+/** True when the first line starts like the off-record command but is not it (`omc: off-record.`, `omc: off-record please`). */
+export function offRecordNearMiss(prompt: unknown): boolean;
+
 /** The marker file of a session, or undefined when no session id or no home directory is known. */
 export function offRecordMarkerPath(sessionId: string | undefined, env?: Record<string, string | undefined>): string | undefined;
+
+/** Whether the session's marker file exists, whatever the switch says. */
+export function offRecordMarkerExists(sessionId: string | undefined, env?: Record<string, string | undefined>): boolean;
 
 /** Synchronous egress check: the switch is on and the session's marker exists. */
 export function offRecordMarkedSync(sessionId: string | undefined, env?: Record<string, string | undefined>): boolean;

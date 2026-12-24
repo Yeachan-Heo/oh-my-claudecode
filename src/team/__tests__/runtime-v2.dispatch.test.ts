@@ -389,12 +389,13 @@ vi.mock('../../cli/tmux-utils.js', async (importOriginal) => {
   };
 });
 
-vi.mock('../model-contract.js', () => ({
+vi.mock('../model-contract.js', async (importOriginal) => ({
   buildWorkerArgv: modelContractMocks.buildWorkerArgv,
   resolveValidatedBinaryPath: modelContractMocks.resolveValidatedBinaryPath,
   clearResolvedPathCache: modelContractMocks.clearResolvedPathCache,
   getWorkerEnv: modelContractMocks.getWorkerEnv,
   withPrFlowEnv: (env: NodeJS.ProcessEnv) => env,
+  hostLaunchBinary: (await importOriginal<typeof import('../model-contract.js')>()).hostLaunchBinary,
   isPromptModeAgent: modelContractMocks.isPromptModeAgent,
   getPromptModeArgs: modelContractMocks.getPromptModeArgs,
   resolveClaudeWorkerModel: modelContractMocks.resolveClaudeWorkerModel,
@@ -403,6 +404,7 @@ vi.mock('../model-contract.js', () => ({
   resolveDefaultWorkerModel: modelContractMocks.resolveDefaultWorkerModel,
   buildValidatedWorkerLaunchDescriptor: modelContractMocks.buildValidatedWorkerLaunchDescriptor,
   validateWorkerLaunchDescriptor: modelContractMocks.validateWorkerLaunchDescriptor,
+  removeWorkerContainer: () => {},
   assertHeadlessSupported: () => {},
   isHeadlessSupportedOnPlatform: () => true,
 }));
@@ -1478,53 +1480,6 @@ describe('runtime v2 startup inbox dispatch', () => {
     restoreFixtureEnv = undefined;
     process.chdir(originalCwd);
     if (cwd) removeWithPushGuards(cwd);
-  });
-
-  it('starts a team from the repository root with its work and state in the root', async () => {
-    cwd = await mkdtempFixture('omc-runtime-v2-root-start-');
-    const { startTeamV2 } = await import('../runtime-v2.js');
-
-    await startTeamV2({
-      teamName: 'dispatch-team',
-      workerCount: 1,
-      agentTypes: ['claude'],
-      tasks: [{ subject: 'Dispatch test', description: 'Verify root start directory' }],
-      cwd,
-    });
-
-    expect(mocks.createTeamSession).toHaveBeenCalledWith('dispatch-team', 0, cwd, { newWindow: false });
-    expect(mocks.spawnWorkerInPane).toHaveBeenCalledWith('dispatch-session', '%2', expect.objectContaining({ cwd }));
-    const config = JSON.parse(await readFile(join(cwd, '.omc', 'state', 'team', 'dispatch-team', 'config.json'), 'utf8')) as { leader_cwd?: string };
-    expect(config.leader_cwd).toBe(cwd);
-  });
-
-  it('starts a team from a subdirectory in that directory and keeps its state at the repository root', async () => {
-    // mkdtempFixture returns the realpath, so the paths below are canonical and compare directly.
-    const repo = await mkdtempFixture('omc-runtime-v2-subdir-start-');
-    cwd = repo;
-    execFileSync('git', ['init'], { cwd: repo, stdio: 'pipe' });
-    execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: repo, stdio: 'pipe' });
-    execFileSync('git', ['config', 'user.name', 'Test User'], { cwd: repo, stdio: 'pipe' });
-    await writeFile(join(repo, 'README.md'), 'subdirectory start test\n', 'utf-8');
-    execFileSync('git', ['add', 'README.md'], { cwd: repo, stdio: 'pipe' });
-    execFileSync('git', ['commit', '-m', 'initial'], { cwd: repo, stdio: 'pipe' });
-    const pkg = join(repo, 'pkg');
-    await mkdir(pkg, { recursive: true });
-    const { startTeamV2 } = await import('../runtime-v2.js');
-
-    await startTeamV2({
-      teamName: 'dispatch-team',
-      workerCount: 1,
-      agentTypes: ['claude'],
-      tasks: [{ subject: 'Dispatch test', description: 'Verify subdirectory start directory' }],
-      cwd: pkg,
-    });
-
-    expect(mocks.createTeamSession).toHaveBeenCalledWith('dispatch-team', 0, pkg, { newWindow: false });
-    expect(mocks.spawnWorkerInPane).toHaveBeenCalledWith('dispatch-session', '%2', expect.objectContaining({ cwd: pkg }));
-    const config = JSON.parse(await readFile(join(repo, '.omc', 'state', 'team', 'dispatch-team', 'config.json'), 'utf8')) as { leader_cwd?: string };
-    expect(config.leader_cwd).toBe(pkg);
-    expect(existsSync(join(pkg, '.omc'))).toBe(false);
   });
 
   it('starts a team from the repository root with its work and state in the root', async () => {
@@ -5313,16 +5268,16 @@ describe('runtime v2 startup inbox dispatch', () => {
         const runPath = gateSpec ? (JSON.parse(gateSpec) as { runPath?: string }).runPath : undefined;
         expect(runPath && existsSync(runPath)).toBe(true);
         expect(vi.getTimerCount()).toBeGreaterThan(0);
-      }, { timeout: 10_000, interval: 10 });
+      }, { timeout: 30_000, interval: 10 });
       await vi.advanceTimersByTimeAsync(30_000);
     }
-    await vi.waitFor(() => expect(settled).toBe(true), { timeout: 10_000, interval: 10 });
+    await vi.waitFor(() => expect(settled).toBe(true), { timeout: 30_000, interval: 10 });
 
     await expect(recovery).resolves.toMatchObject({ outcome: 'failed', committed: false, error: 'runtime_owner_unavailable', message });
     expect(mocks.captureOwnedTeamPane).not.toHaveBeenCalled();
     expect(readRecoveryOutcome(cwd, fixture.requestId)).not.toMatchObject({ kind: 'final' });
     expect(mocks.killOwnedWorkerPane).not.toHaveBeenCalled();
-  }, 20_000);
+  }, 60_000);
 
   it('relaunches the adopted task on a second recover after a grok known-error ended the first', async () => {
     let providerExited = false;

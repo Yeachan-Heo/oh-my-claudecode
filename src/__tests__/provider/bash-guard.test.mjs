@@ -824,6 +824,17 @@ describe.skipIf(process.platform === 'win32')('provider bash guard', () => {
     expect(no.filter((c) => denied(respond(c, 'Bash', env)))).toEqual([]);
   });
 
+  // The local model service supervisor stops the server of every worker of the profile: a worker must not run it, by name, by the .cjs form,
+  // through node or a shell. The default blocked list (GUARD_BLOCKED) carries it; the fixture above has its own list.
+  it('the local service supervisor is a blocked command of a worker by name, by launcher file, through node and in a shell', () => {
+    const env = { OMC_PROVIDER: 'acme' };
+    const yes = ['provider-local-service stop', 'provider-local-service run', 'provider-local-service.cjs stop', 'node provider-local-service.cjs stop',
+      '/opt/omc/scripts/provider/provider-local-service.cjs run', 'bash -c "node provider-local-service.cjs stop"'];
+    expect(yes.filter((c) => !denied(respond(c, 'Bash', env)))).toEqual([]);
+    const no = ['cat scripts/provider/provider-local-service.cjs', 'grep -n provider-local-service docs/PROVIDER-WORKERS.md', 'git add scripts/provider/provider-local-service.cjs'];
+    expect(no.filter((c) => denied(respond(c, 'Bash', env)))).toEqual([]);
+  });
+
   it('the extra protected paths of the configuration are protected from writes (Bash and file tools), reading passes', () => {
     const dir = join(tmp.dir, 'extra-protected');
     const env = { ...ENV, OMC_PROVIDER_GUARD: js({ extraProtectedPaths: [dir] }), HOME: tmp.home };

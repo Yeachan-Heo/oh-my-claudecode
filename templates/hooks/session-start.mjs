@@ -1208,6 +1208,11 @@ async function main() {
     }
     let messages = [];
     const userMessages = [];
+    // Autonomous memory (OMC_AUTO_MEMORY=1) runs only with the plugin: scripts/auto-memory.mjs and its helpers are not in a
+    // standalone install. Say so instead of letting the switch do nothing.
+    if (process.env.OMC_AUTO_MEMORY === '1') {
+      userMessages.push('OMC_AUTO_MEMORY=1 has no effect in a standalone install: the autonomous project memory runs only with the plugin (scripts/auto-memory.mjs is not installed here).');
+    }
     let pendingRestore = null;
     let pendingRestoreMessage = null;
 
@@ -1325,6 +1330,19 @@ ${notepadContext}
         if (escalation) messages.push(escalation);
       } catch {
         // A failure of the escalation store never breaks session start.
+      }
+    }
+
+    // Opt-in (OMC_WISHLIST=1): open wishes, a short summary; `omc wish list` shows them all.
+    if (process.env.OMC_WISHLIST === '1') {
+      try {
+        const { wishSummary } = await import(pathToFileURL(join(__dirname, 'lib', 'wishlist.mjs')).href);
+        const wishes = wishSummary(omcRoot);
+        if (wishes) messages.push(`<wishes-context>
+${wishes}
+</wishes-context>`);
+      } catch {
+        // An unreadable wish file adds nothing to the context.
       }
     }
 

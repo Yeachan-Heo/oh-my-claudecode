@@ -45,7 +45,8 @@ import { findPrdPath, getPrdGoverningCriteriaRevision, getPrdStatus, readPrd, re
 import { closeoutPath, isCloseoutSatisfied, isDeslopStatus, readCloseout, writeCloseout } from '../../hooks/ralph/closeout.js';
 import { executePlanActions, loadMapRecords, parseMapRef, planFromMap, renderActionOutcomes, renderMapPlan } from '../../factory/map-ingest.js';
 import { composeMapPrd, criteriaItems, finalizeMapRun, launchGate, mapRunTaskPrompt, readMapRunSidecar } from '../../factory/map-run.js';
-import { defaultSpawnFn, factoryLinkArgv } from '../../hooks/session-end/spawn-next.js';
+import { AFK_INCLUDE_USER_SETTINGS_ENV, defaultSpawnFn, factoryLinkArgv } from '../../hooks/session-end/spawn-next.js';
+import { ralphLoopCommand, type LoopGate } from './ralph-loop.js';
 import { MAX_VERIFY_COMMANDS, MAX_VERIFY_COMMAND_LENGTH, VERIFY_COMMAND_PATTERN } from '../../hooks/session-end/routing.js';
 
 /** Read-only git commands ralph's stale-PRD detection and gitGrep checks need. */
@@ -119,12 +120,19 @@ export function materializeRalphSkill(directory: string): SkillMaterialization |
   return { status: 'created', path: target };
 }
 
-function prepareRalphSkill(directory: string): SkillMaterialization | null {
+export function prepareRalphSkill(directory: string): SkillMaterialization | null {
   const materialized = materializeRalphSkill(directory);
   if (materialized?.status === 'diverged') {
     console.warn(`warning: ${materialized.path} differs from the bundled ralph skill — delete it to refresh, or keep it if the divergence is intentional`);
   }
   return materialized;
+}
+
+// The hard budget gate is a PreToolUse hook. A headless session loads hooks from user-level settings only
+// when they are opted in, so a hard budget without that opt-in would not run: refuse to start instead.
+function hardBudgetRefusal(): string | null {
+  if (process.env.OMC_BUDGET_ENFORCE !== 'hard' || process.env[AFK_INCLUDE_USER_SETTINGS_ENV] === '1') return null;
+  return `OMC_BUDGET_ENFORCE=hard needs the budget hooks in the headless session, which load only with ${AFK_INCLUDE_USER_SETTINGS_ENV}=1 (user-level settings are then loaded).`;
 }
 
 export function ralphCommand(program: Command): Command {
@@ -146,6 +154,12 @@ Examples:
   (.claude/skills/ralph) first — add it to .gitignore if the repo does not
   already ignore .claude/.`)
     .action((task: string, options: { verify: string[] }) => {
+      const refusal = hardBudgetRefusal();
+      if (refusal !== null) {
+        console.error(`ralph afk refused: ${refusal}`);
+        process.exitCode = 1;
+        return;
+      }
       if ((options.verify ?? []).length > MAX_VERIFY_COMMANDS) {
         console.error(`ralph afk refused: at most ${MAX_VERIFY_COMMANDS} --verify commands are allowed (got ${options.verify.length})`);
         process.exitCode = 1;
@@ -182,6 +196,18 @@ Examples:
       console.log(`cwd ${process.cwd()}; verify: ${(options.verify ?? []).length > 0 ? options.verify.join(', ') : '(none declared)'}`);
       if (materialized?.status === 'created') console.log(`ralph skill materialized: ${materialized.path} (consider gitignoring .claude/)`);
     });
+
+  // Iterated ralph (worker, then read-only reviewer, SHIP gated by verify). Off unless opted in.
+  if (process.env.OMC_RALPH_LOOP === '1') {
+    ralphLoopCommand(cmd, {
+      workerArgv: (task, sessionId) => ralphAfkArgv(task, [], sessionId),
+      prepareSkill: prepareRalphSkill,
+      gateCommands: loopGateCommands,
+      // loopGateCommands rejects an invalid timeout before the first session, so the fallback is never taken.
+      verify: (sessionId, directory, commands) => ralphVerify({ session: sessionId, trustedCommands: commands, timeoutMs: resolveFeedbackTimeoutMs() ?? undefined }, directory),
+      feedbackEnv: RALPH_AFK_FEEDBACK_ENV,
+    });
+  }
 
   cmd
     .command('verify')
@@ -239,6 +265,15 @@ Examples:
         console.error('omc ralph from-map: --map <repo#number> is required');
         process.exitCode = 1;
         return;
+      }
+      // A launch headless session needs the same budget opt-in as afk; refuse before the map is read or any ticket is claimed.
+      if (options.execute && options.launch) {
+        const refusal = hardBudgetRefusal();
+        if (refusal !== null) {
+          console.error(`omc ralph from-map --launch refused: ${refusal}`);
+          process.exitCode = 1;
+          return;
+        }
       }
       const ref = parseMapRef(options.map, options.repo);
       if (!ref) {
@@ -455,6 +490,32 @@ export function resolveFeedbackTimeoutMs(raw?: string): number | null {
   return timeoutMs >= 1 ? timeoutMs : null;
 }
 
+/**
+ * Gate commands for `omc ralph loop`: the PRD's feedbackCommands as they stand
+ * before the first worker session (the project PRD or the omc-state PRD), through
+ * the AFK boundary check. The loop pins the command strings, not what they run:
+ * a command such as `npm test` still runs the package.json script, which a worker
+ * can rewrite. Package scripts are not read as a gate source.
+ */
+export function loopGateCommands(directory: string): LoopGate {
+  if (resolveFeedbackTimeoutMs() === null) {
+    return { commands: [], prd: null, error: 'OMC_RALPH_VERIFY_TIMEOUT_SECONDS must be a positive number of seconds' };
+  }
+  const prdPath = findPrdPath(directory);
+  if (!prdPath) return { commands: [], prd: null };
+  const { prd, error } = readPrdFromPath(prdPath);
+  if (error) return { commands: [], prd: null, error };
+  const declared = prd?.feedbackCommands ?? [];
+  const commands = afkFeedbackCommands(declared);
+  if (commands.length !== declared.length) {
+    // A command the gate would not run is an error, not a silent drop: the loop never passes with fewer checks than the PRD declares.
+    const rejected = declared.filter((command) => afkFeedbackCommands([command]).length === 0);
+    const reason = rejected.length > 0 ? rejected.join('; ') : `more than ${MAX_VERIFY_COMMANDS} commands`;
+    return { commands: [], prd: prd ?? null, error: `the PRD's feedbackCommands are not all accepted by the loop gate (${reason})` };
+  }
+  return { commands, prd: prd ?? null };
+}
+
 /** Run one feedback command on the current tree and fingerprint its failures. */
 export function runFeedbackCommand(
   command: string,
@@ -489,7 +550,7 @@ export function runFeedbackCommand(
     // the work starts: once the check passes, printing "all checks passed"
     // must not read as a NEW failure.
     if (result.status === 0 && !result.error) {
-      return { signatures: [] };
+      return { signatures: [], exitCode: 0 };
     }
     const outputWithExecutionError = errorCode && errorCode !== 'ENOENT'
       ? `${output}\nCommand execution failed: ${errorCode}`
@@ -624,7 +685,7 @@ export function ralphCloseout(
 }
 
 /** The verify action, extracted so tests can drive it directly. Exit code is the contract. */
-export function ralphVerify(options: { json?: boolean; session?: string; writeBaseline?: boolean; timeoutMs?: number; fresh?: boolean }, directory: string = process.cwd(), now: Date = new Date()): number {
+export function ralphVerify(options: { json?: boolean; session?: string; writeBaseline?: boolean; timeoutMs?: number; fresh?: boolean; trustedCommands?: string[] }, directory: string = process.cwd(), now: Date = new Date()): number {
   const stateRoot = getOmcRoot(directory);
   let sessionId = options.session ?? process.env.OMC_SESSION_ID ?? '';
   if (sessionId) {
@@ -655,7 +716,10 @@ export function ralphVerify(options: { json?: boolean; session?: string; writeBa
   const path = sessionId ? baselinePath(stateRoot, sessionId) : '';
   const readCurrentBaseline = () => (path ? readBaseline(path) : null);
   const baseline = readCurrentBaseline();
-  const resolution = resolveFeedbackCommands(directory, sessionId || undefined);
+  // The loop's SHIP gate passes its commands in: it must not read the session PRD, which the worker can rewrite.
+  const resolution: { commands: string[]; prdError?: string } = options.trustedCommands
+    ? { commands: options.trustedCommands }
+    : resolveFeedbackCommands(directory, sessionId || undefined);
   if (resolution.prdError) {
     console.error(`omc ralph verify: ${resolution.prdError}`);
     if (options.json) {
@@ -665,12 +729,17 @@ export function ralphVerify(options: { json?: boolean; session?: string; writeBa
   }
   const commands = resolution.commands;
 
+  // The loop's SHIP gate (trustedCommands) judges exit codes only. A worker can rewrite the baseline and the closeout record, and the
+  // loop's reviewer closes the iteration, so neither applies; a gate run is never reused from memory.
+  const strictGate = options.trustedCommands !== undefined;
   const runGate = (): number => {
     // Re-read under the lock: a concurrent run may have re-recorded it.
-    const gateBaseline = readCurrentBaseline();
-    const closeout = evaluateCloseoutGate(directory, stateRoot, sessionId || '');
+    const gateBaseline = strictGate ? null : readCurrentBaseline();
+    const closeout: ReturnType<typeof evaluateCloseoutGate> = strictGate
+      ? { required: false, satisfied: true, criteriaRevision: null, deslop: null }
+      : evaluateCloseoutGate(directory, stateRoot, sessionId || '');
     // A full run is owed for --fresh, for the baseline write, and while the closeout gate applies.
-    const reuse = process.env.OMC_RALPH_VERIFY_REUSE === '1' && Boolean(path) && !options.writeBaseline && !options.fresh && !closeout.required;
+    const reuse = !strictGate && process.env.OMC_RALPH_VERIFY_REUSE === '1' && Boolean(path) && !options.writeBaseline && !options.fresh && !closeout.required;
     const cachePath = path ? verifyCachePath(path) : '';
     const remembered: VerifyCache = reuse ? readVerifyCache(cachePath) : {};
     const reusedCommands: string[] = [];
@@ -696,6 +765,26 @@ export function ralphVerify(options: { json?: boolean; session?: string; writeBa
     if (reuse) writeVerifyCache(cachePath, remembered);
     const unrunnableCommands = Object.entries(current).filter(([, entry]) => entry.unrunnable).map(([command]) => command);
     const timedOutCommands = Object.entries(current).filter(([, entry]) => entry.timedOut).map(([command]) => command);
+    if (strictGate) {
+      if (commands.length === 0) {
+        console.log('ralph verify: no gate commands were given; nothing ran');
+        return 1;
+      }
+      // Every gate command must exit 0 with no execution error. A command that could not run or timed out has no exit code, so it fails too.
+      const failing = commands.filter((command) => current[command].exitCode !== 0 || current[command].signatures.length > 0);
+      if (failing.length === 0) {
+        console.log(`ralph verify: all ${commands.length} gate command(s) exited 0`);
+        return 0;
+      }
+      console.log(`ralph verify: ${failing.length} gate command(s) did not exit 0`);
+      for (const command of failing) {
+        const entry = current[command];
+        const state = entry.timedOut ? 'timed out' : entry.unrunnable ? 'could not run' : entry.exitCode !== undefined ? `exit ${entry.exitCode}` : 'no exit code';
+        console.log(`  failed (${state}): ${command}`);
+        for (const signature of entry.signatures) console.log(`    ${signature}`);
+      }
+      return 1;
+    }
     if (options.writeBaseline) {
       const result = path ? recordBaseline(path, current, now) : { written: false, added: 0, removed: 0 };
       const { written, previousPath } = result;
