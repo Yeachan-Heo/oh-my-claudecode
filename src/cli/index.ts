@@ -57,6 +57,7 @@ import { doctorJevCommand } from './commands/doctor-jev.js';
 import { crashListCommand, crashReportCommand, crashShowCommand, printCrashReport } from './commands/crash.js';
 import { doctorBinaryCommand } from './commands/doctor-binary.js';
 import { jevStatusCommand } from './commands/jev-status.js';
+import { runTmpCommand, type TmpAction, type TmpResult } from './commands/tmp.js';
 import { kmCommand } from './commands/km.js';
 import { docsExportCommand } from './commands/docs-export.js';
 import { whatsNewList, whatsNewRecord } from './commands/whats-new.js';
@@ -68,10 +69,11 @@ import {
   jevOnnxServeCommand,
   jevOnnxVerifyCommand,
 } from './commands/jev-onnx.js';
-import { runTmpCommand, type TmpAction } from './commands/tmp.js';
 import { secretCommand } from './commands/secret.js';
 import { prPrecheckCommand } from './commands/pr-precheck.js';
 import { capabilitiesCheckCommand, capabilitiesLockCommand } from './commands/capabilities.js';
+import { tddGuardInitCommand } from './commands/tdd-guard.js';
+import { locksCommand } from './commands/file-claims.js';
 import { sessionSearchCommand } from './commands/session-search.js';
 import { sessionFrictionReportCommand } from './commands/session-friction-report.js';
 import { SPARKSHELL_USAGE, sparkshellCommand } from './commands/sparkshell.js';
@@ -1938,13 +1940,18 @@ const tmpCmd = program
   .command('tmp')
   .description('Inspect and clean temp files tracked under OMC_TEMP_CLEANUP');
 
+function printTmpResult(result: TmpResult): void {
+  console.log(result.output);
+  process.exitCode = result.exitCode;
+}
+
 const tmpActions: TmpAction[] = ['status', 'dry-run', 'clean'];
 for (const action of tmpActions) {
   tmpCmd
     .command(action)
     .description(`${action} tracked temp files`)
     .action(() => {
-      console.log(runTmpCommand(action, { cwd: process.cwd() }));
+      printTmpResult(runTmpCommand(action, { cwd: process.cwd() }));
     });
 }
 
@@ -1952,7 +1959,41 @@ tmpCmd
   .command('forget <path>')
   .description('Stop tracking a file without deleting it')
   .action((filePath: string) => {
-    console.log(runTmpCommand('forget', { cwd: process.cwd(), filePath }));
+    printTmpResult(runTmpCommand('forget', { cwd: process.cwd(), filePath }));
+  });
+
+tmpCmd
+  .command('track <path> <category>')
+  .description('Track a file under the OS temp dir as test or temp (refused outside it, exit 1); clean never collects a test row, only forget or deep does')
+  .action((filePath: string, category: string) => {
+    printTmpResult(runTmpCommand('track', { cwd: process.cwd(), filePath, category }));
+  });
+
+tmpCmd
+  .command('deep')
+  .description('Delete stale OMC temp dirs and tracked files over 500 MB; lists them only (exit 1) without --yes')
+  .option('--yes', 'delete the listed items')
+  .action((options: { yes?: boolean }) => {
+    printTmpResult(runTmpCommand('deep', { cwd: process.cwd(), yes: options.yes }));
+  });
+
+/**
+ * TDD guard command: writes the defaults of its rules and instructions files under the state root of the project (tdd-guard/)
+ */
+const tddGuardCmd = program
+  .command('tdd-guard')
+  .description('Manage the TDD guard rules of the project');
+
+tddGuardCmd
+  .command('init')
+  .description('Write the default rules.json and instructions.md under the state root tdd-guard/ (existing files are kept)')
+  .addHelpText('after', `
+Examples:
+  $ omc tdd-guard init
+`)
+  .action(async () => {
+    const exitCode = await tddGuardInitCommand();
+    process.exit(exitCode);
   });
 
 /**
@@ -2809,6 +2850,7 @@ program
  * Graph command - Execute sealed graph descriptors (graph runtime v2)
  */
 program.addCommand(graphCommand());
+program.addCommand(locksCommand());
 program.addCommand(semanticIndexCommand());
 program.addCommand(checkpointCommand());
 program.addCommand(sandboxCommand());
