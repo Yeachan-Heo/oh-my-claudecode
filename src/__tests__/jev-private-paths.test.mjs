@@ -10,6 +10,7 @@ import { createServer } from 'node:http';
 import { homedir, tmpdir } from 'node:os';
 import { join, parse } from 'node:path';
 import process from 'node:process';
+import * as store from '../../scripts/lib/secret-store.mjs';
 import { fileURLToPath, URL } from 'node:url';
 import { afterAll, describe, expect, it } from 'vitest';
 
@@ -192,7 +193,7 @@ describe('a drive letter in the spellings of a listed path', () => {
 describe('post-tool-verifier: the excerpt context-pruning sends, read from the request of the real hook', () => {
   const LIST = 'C:\\Users\\u\\Ledger';
   // The input and the list may be functions of the paths of the run (root, home, cwd, priv).
-  async function sentExcerpts(input, list) {
+  async function sentExcerpts(input, list, secret) {
     const root = mkdtempSync(join(tmpdir(), 'pruning-excerpt-'));
     const home = join(root, 'home');
     const cwd = join(root, 'project');
@@ -203,6 +204,7 @@ describe('post-tool-verifier: the excerpt context-pruning sends, read from the r
     const scene = { root, home, cwd, priv };
     const body = typeof input === 'function' ? input(scene) : input;
     const listed = typeof list === 'function' ? list(scene) : list;
+    if (secret !== undefined) store.setSecret(join(home, 'omc', 'secrets'), { name: 'PRUNE_SECRET', kind: 'env', value: secret, allowedHosts: [] });
     const bodies = [];
     const server = createServer((req, res) => {
       let body = '';
@@ -232,6 +234,7 @@ describe('post-tool-verifier: the excerpt context-pruning sends, read from the r
         OMC_JEV_TIMEOUT_MS: '10000',
       });
       if (listed !== undefined) env.OMC_JEV_COMPACT_PRIVATE_PATHS = listed;
+      if (secret !== undefined) Object.assign(env, { OMC_HOME: join(home, 'omc'), OMC_ENABLE_TOOLS: 'secrets' });
       await new Promise((resolve, reject) => {
         const child = execFile(process.execPath, [join(ROOT, 'scripts', 'post-tool-verifier.mjs')], { cwd, encoding: 'utf8', timeout: 30_000, env }, (error) => (error ? reject(error) : resolve()));
         child.stdin.end(JSON.stringify({ cwd, session_id: 'session-1', context_window: { used_percentage: 80 }, ...body }));
@@ -254,6 +257,23 @@ describe('post-tool-verifier: the excerpt context-pruning sends, read from the r
   }, 60_000);
   it('a Read of another file: its first line is sent with the private path hidden', async () => {
     expect(await sentExcerpts({ tool_name: 'Read', tool_input: { file_path: '/work/readme.md' }, tool_response: 'see C:\\Users\\u\\Ledger\\q3.csv for totals' }, LIST)).toEqual([`see ${M} for totals`]);
+  }, 60_000);
+  it('a secret in the path of a private file: nothing of the file is sent, the stored value does not hide the path from the decision', async () => {
+    const privateDir = ({ priv: dir }) => join(dir, 'acme-corp', 'contracts');
+    expect(await sentExcerpts(
+      (scene) => ({ tool_name: 'Read', tool_input: { file_path: join(privateDir(scene), 'offer.md') }, tool_response: 'Offer for acme-corp: 42000 EUR' }),
+      privateDir,
+      'acme-corp',
+    )).toEqual(['']);
+  }, 60_000);
+  it('a secret in the text of a file outside the list: the excerpt sent holds it masked', async () => {
+    const excerpts = await sentExcerpts(
+      (scene) => ({ tool_name: 'Read', tool_input: { file_path: join(scene.cwd, 'notes.md') }, tool_response: 'Client: acme-corp, see notes' }),
+      ({ priv: dir }) => join(dir, 'acme-corp', 'contracts'),
+      'acme-corp',
+    );
+    expect(excerpts.join('\n')).toContain('[REDACTED]');
+    expect(excerpts.join('\n')).not.toContain('acme-corp');
   }, 60_000);
   it('without a configured entry the output of a Bash command is sent as it is', async () => {
     expect(await sentExcerpts({ tool_name: 'Bash', tool_input: { command: 'cat /mnt/c/users/U/ledger/q3.csv' }, tool_response: 'Q3 total: 4711 EUR' }, undefined)).toEqual(['Q3 total: 4711 EUR']);

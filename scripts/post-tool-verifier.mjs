@@ -32,7 +32,7 @@ import { JEV_POINTS } from './lib/jev-points.mjs';
 import { loadContextText } from './lib/context-text-loader.mjs';
 import { maskHighConfidenceSecrets } from './lib/jev-mask.mjs';
 import { NO_REPLACE, REDACT_BUDGET_MS, appendRedactRows, redactToolResponse, replacementValue, withheldToolResponse } from './lib/tool-output-redact.mjs';
-import { maskSecretLiterals } from './lib/secret-mask.mjs';
+import { firstLineOutsideLiterals, maskSecretLiterals } from './lib/secret-mask.mjs';
 import { loadSecretLiterals, maskedCallData, maskStoredSecretsIn } from './lib/secret-literals.mjs';
 import { computerUseEnabled } from './lib/computer-use.mjs';
 import { observeComputerResult } from './computer-observe.mjs';
@@ -782,7 +782,7 @@ function buildPreemptiveContextMessage(percentUsed, severity) {
   return `[OMC WARNING] Context at ${percentUsed}% (warning threshold: ${getPreemptiveWarningThreshold()}%). Plan a /compact soon to preserve room for the next large tool output.`;
 }
 
-async function maybeBuildPreemptiveCompactionMessage(toolName, data, directory) {
+async function maybeBuildPreemptiveCompactionMessage(toolName, data, directory, rawData, literals) {
   if (!PREEMPTIVE_LARGE_OUTPUT_TOOLS.has(String(toolName || '').toLowerCase())) {
     return '';
   }
@@ -806,8 +806,12 @@ async function maybeBuildPreemptiveCompactionMessage(toolName, data, directory) 
   let action = percentUsed >= criticalThreshold ? 'compact' : 'warn';
   const rawResponse = data.tool_response || data.toolOutput || '';
   const toolResponse = typeof rawResponse === 'string' ? rawResponse : JSON.stringify(rawResponse);
-  const firstLine = toolResponse.split(/\r?\n/, 1)[0] || '';
-  const toolInput = data.tool_input || data.toolInput || {};
+  // The excerpt is decided on the call as it ran (its raw input and cwd) and its text is the raw first line of the result. The stored
+  // literals are masked on what pruningExcerpt returns, so a listed path is hidden in the raw text before a secret in it is masked.
+  const rawCallResponse = rawData.tool_response || rawData.toolOutput || '';
+  const rawText = typeof rawCallResponse === 'string' ? rawCallResponse : JSON.stringify(rawCallResponse);
+  const firstLine = firstLineOutsideLiterals(rawText, literals);
+  const rawInput = rawData.tool_input || rawData.toolInput || {};
   
   const jevResult = recordJevShadow({
     point: 'context-pruning',
@@ -818,7 +822,7 @@ async function maybeBuildPreemptiveCompactionMessage(toolName, data, directory) 
       candidates: [{
         tool: String(toolName || '').toLowerCase(),
         tokens: Math.ceil(toolResponse.length / 4),
-        excerpt: pruningExcerpt(firstLine, { tool: toolName, input: toolInput, cwd: data.cwd ?? directory }, process.env),
+        excerpt: maskStoredSecretsIn(pruningExcerpt(firstLine, { tool: toolName, input: rawInput, cwd: rawData.cwd ?? directory }, process.env), literals),
       }],
     },
     questions: CONTEXT_PRUNING_QUESTIONS,
@@ -1880,7 +1884,7 @@ async function main() {
         structuredWriteFailure,
         toolInput,
       }),
-      await maybeBuildPreemptiveCompactionMessage(toolName, maskedData, directory),
+      await maybeBuildPreemptiveCompactionMessage(toolName, maskedData, directory, data, secretLiterals),
     );
     // Build response - use hookSpecificOutput.additionalContext for PostToolUse
     const yieldMessage = await agentYieldMessage(toolName, data, rawResponse, directory, secretLiterals);
