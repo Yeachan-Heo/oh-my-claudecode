@@ -138,6 +138,7 @@
     "zod": "^3.23.8"
   },
   "optionalDependencies": {
+    "mailauth": "^8.2.1",
     "maxmind": "^5.1.1",
     "pdf-lib": "1.17.1"
   },

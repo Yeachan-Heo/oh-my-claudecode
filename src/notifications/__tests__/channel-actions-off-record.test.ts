@@ -3,6 +3,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { setOffRecord } from '../../../scripts/lib/off-record-gate.mjs';
+import { notifyOwner } from '../../mail/trigger.js';
 import { messageChannelTool } from '../../mcp/channel-message-tool.js';
 import { runChannelAction } from '../channel-actions.js';
 import type { HttpClient, HttpResponse } from '../channel-transports.js';
@@ -39,6 +40,11 @@ describe('chat sends in off-record sessions', () => {
   afterEach(() => {
     vi.unstubAllEnvs();
     rmSync(logDir, { recursive: true, force: true });
+  });
+
+  it('refuses the reply of a mail run in an off-record session', async () => {
+    goOffRecord('channel-session');
+    await expect(notifyOwner('reply', 'telegram')).rejects.toThrow(/off-record/);
   });
 
   it('refuses send, react and upload-file in an off-record session and calls no endpoint', async () => {
