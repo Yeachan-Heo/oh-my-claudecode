@@ -8,6 +8,7 @@ import { captureMemoryCandidates } from '../capture.js';
 import { appendInboxRows, inboxPathOf, readInbox, writeInbox } from '../inbox.js';
 import { readTranscriptLines } from '../transcript.js';
 import { setOffRecord } from '../../../../scripts/lib/off-record-gate.mjs';
+import { secretsDir, setSecret } from '../../../../scripts/lib/secret-store.mjs';
 
 function userLine(content: string | Array<{ type: string; text?: string }>, extra: Record<string, unknown> = {}): string {
   return `${JSON.stringify({ type: 'user', message: { role: 'user', content }, ...extra })}\n`;
@@ -29,11 +30,15 @@ describe('memory capture from user messages (OMC_MEMORY_CAPTURE=1)', () => {
   let previousHome: string | undefined;
   let previousEvery: string | undefined;
   let previousCapture: string | undefined;
+  let previousOmcHome: string | undefined;
+  let previousEnableTools: string | undefined;
 
   beforeEach(() => {
     previousCapture = process.env.OMC_MEMORY_CAPTURE;
     previousEvery = process.env.OMC_MEMORY_CAPTURE_EVERY_N;
     previousHome = process.env.HOME;
+    previousOmcHome = process.env.OMC_HOME;
+    previousEnableTools = process.env.OMC_ENABLE_TOOLS;
     delete process.env.OMC_STATE_DIR;
     delete process.env.OMC_MEMORY_CAPTURE_EVERY_N;
     process.env.OMC_MEMORY_CAPTURE = '1';
@@ -52,6 +57,10 @@ describe('memory capture from user messages (OMC_MEMORY_CAPTURE=1)', () => {
     else process.env.OMC_MEMORY_CAPTURE = previousCapture;
     if (previousEvery === undefined) delete process.env.OMC_MEMORY_CAPTURE_EVERY_N;
     else process.env.OMC_MEMORY_CAPTURE_EVERY_N = previousEvery;
+    if (previousOmcHome === undefined) delete process.env.OMC_HOME;
+    else process.env.OMC_HOME = previousOmcHome;
+    if (previousEnableTools === undefined) delete process.env.OMC_ENABLE_TOOLS;
+    else process.env.OMC_ENABLE_TOOLS = previousEnableTools;
     if (previousHome === undefined) delete process.env.HOME;
     else process.env.HOME = previousHome;
     clearWorktreeCache();
@@ -326,6 +335,40 @@ describe('memory capture from user messages (OMC_MEMORY_CAPTURE=1)', () => {
     writeTranscript(transcript, [userLine('Remember: deploy only on Thursday')]);
     expect((await capture()).added).toBe(1);
     expect(readInbox(project)[0]).toMatchObject({ trigger: 'Remember' });
+  });
+
+  const SECRET_VALUE = 'SekretKlucz9137';
+
+  // A stored secret in an OMC_HOME of this test, with the secrets group on. A store file that is not JSON is written when `broken` is set.
+  function storeSecret(broken: boolean): string {
+    process.env.OMC_HOME = join(tempDir, 'omc-home');
+    process.env.OMC_ENABLE_TOOLS = 'secrets';
+    const dir = secretsDir(process.env);
+    mkdirSync(dir, { recursive: true });
+    if (broken) writeFileSync(join(dir, 'store.json'), '{not json');
+    else setSecret(dir, { name: 'DEPLOY_KEY', value: SECRET_VALUE });
+    return dir;
+  }
+
+  it('keeps no candidate whose text holds a stored secret value', async () => {
+    storeSecret(false);
+    writeTranscript(transcript, [
+      userLine(`zapamiętaj: klucz ${SECRET_VALUE} do deploy`),
+      userLine('zapamiętaj: deploy tylko w czwartek'),
+    ]);
+    expect((await capture()).added).toBe(1);
+    expect(readInbox(project).map(row => row.text)).toEqual(['zapamiętaj: deploy tylko w czwartek']);
+  });
+
+  it('writes nothing and moves no offset while the secret store cannot be read', async () => {
+    const dir = storeSecret(true);
+    writeTranscript(transcript, [userLine('zapamiętaj: deploy tylko w czwartek')]);
+    expect((await capture()).added).toBe(0);
+    expect(existsSync(inboxPathOf(project))).toBe(false);
+    // The store reads again: the same line is taken, so the failed run left the offset where it was.
+    rmSync(join(dir, 'store.json'));
+    expect((await capture()).added).toBe(1);
+    expect(readInbox(project).map(row => row.text)).toEqual(['zapamiętaj: deploy tylko w czwartek']);
   });
 
   it('the Stop hook script writes the candidate of its transcript to the inbox', () => {

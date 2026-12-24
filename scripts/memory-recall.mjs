@@ -15,6 +15,7 @@ import { readStdin } from './lib/stdin.mjs';
 import { isOffRecordEgress } from './lib/off-record-gate.mjs';
 import { loadEnvelope } from './lib/context-text-loader.mjs';
 import { redactToolResponse } from './lib/tool-output-redact.mjs';
+import { loadSecretLiterals } from './lib/secret-literals.mjs';
 
 const skipHooks = (process.env.OMC_SKIP_HOOKS || '').split(',').map(token => token.trim());
 const isDisabled = process.env.DISABLE_OMC === '1' ||
@@ -39,6 +40,16 @@ function loadBridge() {
   }
 }
 
+// The utility bundle records owner corrections of the items injected in this session (OMC_MEMORY_UTILITY=1).
+function loadUtilityBridge() {
+  try {
+    const require = createRequire(import.meta.url);
+    return require('../dist/hooks/memory-utility-bridge.cjs');
+  } catch {
+    return null;
+  }
+}
+
 async function readPayload() {
   const input = await readStdin();
   try {
@@ -56,12 +67,23 @@ function targetOf(data) {
 }
 
 async function promptTurn(bridge, data) {
-  // The repository's masking runs before the prompt reaches the bridge: a query may leave the process (judge, reranker).
-  const prompt = typeof data.prompt === 'string' ? redactToolResponse('memory-recall', data.prompt).value : '';
   const { cwd, sessionId } = targetOf(data);
+  // A stored secret store that cannot be read: the prompt goes nowhere (judge, reranker, external source) and nothing is recorded.
+  const secrets = loadSecretLiterals();
+  if (secrets.notice) {
+    console.error(secrets.notice);
+    return console.log(SILENT);
+  }
+  // The prompt is masked before it reaches the bridge: a query may leave the process (judge, reranker, external source). The stored
+  // secret values are masked as well as the credential patterns.
+  const prompt = typeof data.prompt === 'string' ? redactToolResponse('memory-recall', data.prompt, { literals: secrets.literals }).value : '';
   if (!prompt.trim()) return console.log(SILENT);
   // Off-record: nothing of this turn leaves the process, the search and the judge included.
   if (await isOffRecordEgress({ directory: cwd, sessionId, prompt })) return console.log(SILENT);
+  // The skip token of the utility hook (memory-utility-posttool) turns off the owner-correction record as well.
+  if (process.env.OMC_MEMORY_UTILITY === '1' && !skipHooks.includes('memory-utility-posttool')) {
+    loadUtilityBridge()?.recordOwnerCorrectionEvent({ cwd, sessionId, prompt });
+  }
 
   const text = await bridge.recallForPrompt({ prompt, cwd, sessionId });
   if (!text) return console.log(SILENT);

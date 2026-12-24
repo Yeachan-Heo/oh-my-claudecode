@@ -8,6 +8,8 @@
 
 import { basename } from 'path';
 import { searchMemoryWiki, memoryIndexEnabled } from '../wiki/memory-index.js';
+import { utilityEnabled } from '../../lib/memory-utility/observations.js';
+import { utilityEffects } from '../../lib/memory-utility/projection.js';
 import { hasActiveLifecycle, readPageFile } from '../wiki/storage.js';
 import { changesBlock, keepChangesFit, cpSlice, hintBlock, pointerBlock, precompactBlock, recalledBlock, recalledItemsFit, type ChangeItem, type MemoryItem, type PointerItem } from './format.js';
 import { isNoRecallTurn, isPastQuestion, isUserPrompt, recallGate, recallMode, redactSecrets, sanitizeQuery, type RecallMode } from './gate.js';
@@ -18,10 +20,13 @@ import {
   type JudgeConfig, type JudgeFailure,
 } from './judge.js';
 import { DEDUPE_TURNS, expireDedupe, readState, writeState, type RecallState } from './state.js';
+import { externalRecallText } from './external.js';
 
 export interface RecallInput {
   /** Project root: the directory whose .omc/ holds the wiki and the session state. */
   root: string;
+  /** Memory utility root (resolveMemoryUtilityRoot): where the utility observations and their effects are. */
+  utilityRoot: string;
   sessionId: string;
   prompt: string;
   env?: NodeJS.ProcessEnv;
@@ -203,8 +208,13 @@ export async function runRecall(input: RecallInput): Promise<RecallResult> {
   const now = input.now ?? Date.now();
   const stored = readState(input.root, input.sessionId);
   const state: RecallState = { ...stored, turn: stored.turn + 1 };
-  const candidates = await loadApprovedCandidates(input.root, now);
-  const byId = new Map(candidates.map(candidate => [candidate.id, candidate]));
+  // Memory utility (OMC_MEMORY_UTILITY=1): an attenuated item is left out of automatic recall, never deleted.
+  const attenuated = new Set(
+    utilityEnabled(env) ? [...utilityEffects(input.utilityRoot)].filter(([, effect]) => effect.attenuated).map(([id]) => id) : [],
+  );
+  const allCandidates = await loadApprovedCandidates(input.root, now);
+  const candidates = allCandidates.filter(candidate => !attenuated.has(candidate.id));
+  const byId = new Map(allCandidates.map(candidate => [candidate.id, candidate]));
 
   const reminding = reminders(state, byId);
   const pastOK = recallGate(env) === 'always' || isPastQuestion(input.prompt);
@@ -229,10 +239,15 @@ export async function runRecall(input: RecallInput): Promise<RecallResult> {
   let summarized: FreeHit[] = [];
   let verdicts: Array<{ id: string; verdict: string }> = [];
   let pointers: PointerItem[] = [];
+  // The external service is searched once per eligible prompt, and only where it injects (the on mode). It starts
+  // beside the wiki step, so the judge and the search share the hook's time instead of adding to each other.
+  const externalSearch = mode === 'on' && pastOK && judgeBudget(input.deadline) > 0
+    ? externalRecallText(input.root, query, env).catch(() => null)
+    : null;
   if (pastOK && !strong) {
     // A wiki page that is already approved is injected from its approved text only, once.
     const freeFound = (await freeHits(input.root, query, now))
-      .filter(hit => !byId.has(hit.id) && !dedupedFreeRecently(state, hit.id));
+      .filter(hit => !attenuated.has(hit.id) && !byId.has(hit.id) && !dedupedFreeRecently(state, hit.id));
     // The judge budget is what is left after the search.
     const timeoutMs = judgeBudget(input.deadline);
     if (freeFound.length > 0 && timeoutMs > 0) {
@@ -258,6 +273,7 @@ export async function runRecall(input: RecallInput): Promise<RecallResult> {
   }
 
   const items = [...approvedItems, ...freeItems].slice(0, MAX_ITEMS);
+  const external = externalSearch === null ? null : await externalSearch;
   // Only the items and reminders that fit the blocks are shown, so only they are recorded.
   const shown = recalledItemsFit(items);
   const shownReminders = keepChangesFit(reminding, reminder => reminder.change);
@@ -322,7 +338,7 @@ export async function runRecall(input: RecallInput): Promise<RecallResult> {
     }
   }
 
-  const parts = [changesText, itemsBlock, hint ?? ''].filter(part => part !== '');
+  const parts = [changesText, itemsBlock, external ?? '', hint ?? ''].filter(part => part !== '');
   const context = parts.length === 0 ? null : parts.join('\n\n');
   return { mode, context };
 }

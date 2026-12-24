@@ -14,6 +14,7 @@ import { dirname, join } from 'node:path';
 import { atomicWriteFileSync } from '../../lib/atomic-write.js';
 import { getOmcRoot, resolveOmcPath } from '../../lib/worktree-paths.js';
 import { offRecordCommand, offRecordMarkedSync, offRecordSwitchOn } from '../../../scripts/lib/off-record-gate.mjs';
+import { loadSecretLiterals, maskStoredSecretsIn } from '../../../scripts/lib/secret-literals.mjs';
 import { getClaudeConfigDir } from '../../utils/config-dir.js';
 import { resolveProjectMemoryRoot } from '../project-memory/root.js';
 import { appendInboxRows, candidateIdOf, normalizedText, readInbox, withInboxLock, type InboxRow } from './inbox.js';
@@ -117,6 +118,9 @@ export async function captureMemoryCandidates(input: CaptureInput): Promise<Capt
   if (!memoryCaptureEnabled() || !SESSION_ID.test(input.sessionId) || !input.transcriptPath) return { added: 0 };
   const transcript = resolveTranscriptFile(input.transcriptPath);
   if (!transcript) return { added: 0 };
+  // A stored secret store that cannot be read: nothing is captured or written, so the lines are taken again once it reads.
+  const secrets = loadSecretLiterals();
+  if (secrets.notice) return { added: 0 };
 
   const root = resolveProjectMemoryRoot(input.cwd);
   const everyTurns = captureEveryTurns();
@@ -171,8 +175,8 @@ export async function captureMemoryCandidates(input: CaptureInput): Promise<Capt
         }
         const item = items[at];
         const key = normalizedText(item.text);
-        // A line that holds a secret is not kept: the inbox is a plain file in the project.
-        if (known.has(key) || redactSecrets(item.text) !== item.text) continue;
+        // A line that holds a secret is not kept: the inbox is a plain file in the project. A stored secret value counts as a secret.
+        if (known.has(key) || redactSecrets(item.text) !== item.text || maskStoredSecretsIn(item.text, secrets.literals) !== item.text) continue;
         known.add(key);
         rows.push({
           id: candidateIdOf(item.text),
