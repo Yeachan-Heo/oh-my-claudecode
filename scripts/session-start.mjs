@@ -1157,6 +1157,7 @@ function buildSessionStartAdditionalContext(messages) {
   // model routing override, autopilot restore, ralph loop restore, project memory, auto memory (OMC_AUTO_MEMORY=1),
   // session audit pointer, notepad priority context, pending tasks. The post-compaction restore is added before the queue.
   const priorityOrder = [
+    /<pending-question>/,
     /\[MODEL ROUTING OVERRIDE/,
     /\[AUTOPILOT MODE RESTORED\]/,
     /\[RALPH LOOP RESTORED\]/,
@@ -2172,7 +2173,8 @@ function exitIfHandoverAbandoned() {
 }
 
 async function main() {
-  const sessionStartDeadline = Date.now() + SESSION_START_HOOK_TIMEOUT_MS;
+  // The runner kills the hook at its inner budget (SESSION_START_INNER_MS), not at the hooks.json limit, so the deadline follows it.
+  const sessionStartDeadline = Date.now() + Math.max(0, SESSION_START_INNER_MS - performance.now());
   try {
     contextText = await loadContextText();
     envelopeText = await loadEnvelope();
@@ -2219,6 +2221,16 @@ async function main() {
       const unscopedOmcRoot = process.env.OMC_STATE_DIR
         ? resolve(process.env.OMC_STATE_DIR, 'non-git')
         : join(homedir(), '.omc');
+      // Session recovery record (OMC_RECOVER=1) outside a workspace: only the home-scoped root above is touched here. Written before
+      // the occupancy probe below, which can run out of its deadline and stop the hook.
+      const noWorkspaceSessionId = data.session_id || data.sessionId || '';
+      let recover = null;
+      try {
+        recover = await import(pathToFileURL(join(__dirname, 'lib', 'session-recover.mjs')).href);
+        recover.recordSessionForRecovery({ omcRoot: unscopedOmcRoot, directory: rawDirectory, data, sessionId: noWorkspaceSessionId });
+      } catch {
+        // Recovery records are advisory: never break session start on a write error.
+      }
       try {
         resolveSessionPluginOccupancy(sessionStartDeadline);
         await purgeLegacyToolFailureState(unscopedOmcRoot);
@@ -2226,11 +2238,21 @@ async function main() {
       } catch {
         // Legacy-state cleanup is best-effort on the no-workspace fast path.
       }
+      // The pending question (OMC_RECOVER=1) is read after the probe: pendingQuestionBlock removes the saved copy,
+      // and the probe can stop the hook.
+      let outsidePendingBlock = '';
+      try {
+        const pending = data.source === 'resume' && noWorkspaceSessionId
+          ? recover.pendingQuestionBlock(unscopedOmcRoot, noWorkspaceSessionId)
+          : null;
+        if (pending) outsidePendingBlock = `<session-restore>\n\n${pending}\n\n</session-restore>\n\n---\n`;
+      } catch {
+        // The pending question is advisory: a read error never breaks session start.
+      }
       refreshUpdateCacheInBackground();
       runSkillCuratorInBackground(data.source, data.session_id || data.sessionId || '');
       // Unchanged-file read placeholder (OMC_READ_DEDUP=1): the records of this session sit under the root the hooks resolve for its cwd,
       // which is not the workspace root of the branch below. Clear that root, for the same sources as the workspace path.
-      const noWorkspaceSessionId = data.session_id || data.sessionId || '';
       if (readDedupEnabled() && noWorkspaceSessionId && ['compact', 'clear', 'resume', 'fork'].includes(data.source)) {
         await clearReadDedupSession(rawDirectory, noWorkspaceSessionId);
       }
@@ -2243,7 +2265,7 @@ async function main() {
       const advisories = await absorbedAdvisoryMessages({ directory: rawDirectory }, data.session_id || data.sessionId || '');
       // Finished media jobs live under the state root the media tool writes to, the one the workspace path resolves.
       const mediaBlock = isTopLevelSession(data) && mediaGroupEnabled() ? await mediaStartBlock(await resolveOmcStateRoot(rawDirectory)) : null;
-      const beforeMedia = [compaction.context ? cleanBlock(compaction.context) : '', ...advisories].filter(Boolean);
+      const beforeMedia = [outsidePendingBlock, compaction.context ? cleanBlock(compaction.context) : '', ...advisories].filter(Boolean);
       const afterMedia = [await whatsNewNoticeMessage()].filter(Boolean);
       // The media notice is delivered only when it fits the final context, as in the workspace path.
       const mediaDelivered = mediaBlock ? fitStartBlocks([...beforeMedia, ...afterMedia], [mediaBlock], resolveSessionStartContextBudget()) : [];
@@ -2271,6 +2293,13 @@ async function main() {
     // results, so no file counts as still in the conversation.
     if (readDedupEnabled() && sessionId && ['compact', 'clear', 'resume', 'fork'].includes(data.source)) {
       await clearReadDedupSession(directory, sessionId);
+    }
+    // Session recovery record (OMC_RECOVER=1): where the session runs, so `omc recover` can resume it after a restart.
+    try {
+      const recover = await import(pathToFileURL(join(__dirname, 'lib', 'session-recover.mjs')).href);
+      recover.recordSessionForRecovery({ omcRoot, directory, data, sessionId });
+    } catch {
+      // Recovery records are advisory: never break session start on a write error.
     }
     startAutoMemoryInBackground(directory, sessionId);
     // Changed files of the semantic index, in a detached child. Starts nothing unless OMC_SEMANTIC_INDEX=1. An
@@ -2315,6 +2344,9 @@ async function main() {
         // Restore is advisory: never break session start on a checkpoint error.
       }
     }
+
+    // The pending question's place among the messages. Its text is read after the occupancy probe below (see there).
+    const pendingQuestionSlot = messages.length;
 
     // Jev compaction (opt-in point `compaction`): move the hooks module's records to
     // compaction.jsonl; after a compaction that used the built-in summary, add the work-state registry.
@@ -2424,6 +2456,17 @@ async function main() {
         claimSession(sessionId, hostPid, startIdentity);
       }
     } catch { /* ownership is advisory: session start goes on */ }
+    // Pending AskUserQuestion (OMC_RECOVER=1): a resumed session gets back the question it had open, once. Read after the probe:
+    // pendingQuestionBlock removes the saved copy, and the probe can stop the hook before the text reaches the context.
+    if (data.source === 'resume' && sessionId) {
+      try {
+        const { pendingQuestionBlock } = await import(pathToFileURL(join(__dirname, 'lib', 'session-recover.mjs')).href);
+        const pendingBlock = pendingQuestionBlock(omcRoot, sessionId);
+        if (pendingBlock) messages.splice(pendingQuestionSlot, 0, `<session-restore>\n\n${pendingBlock}\n\n</session-restore>\n\n---\n`);
+      } catch {
+        // The pending question is advisory: a read error never breaks session start.
+      }
+    }
     reconcileAbandonedSessionStarts(omcRoot, sessionId);
     reconcileSessionEndJobsInBackground(getRuntimeBaseDir(), directory);
     // Opt-in tool pruning (OMC_TOOLPRUNE=apply): after the project has been quiet, its unused tools go to permissions.deny.

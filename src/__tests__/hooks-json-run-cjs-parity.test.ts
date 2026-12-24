@@ -190,6 +190,7 @@ const SCENARIOS: Scenario[] = [
   { id: 'il-session-start', script: 'instructions-loaded-journal.mjs', payload: { hook_event_name: 'InstructionsLoaded', file_path: '$PROJ/src/a.ts', load_reason: 'session_start' } },
   { id: 'grep-context-bash', script: 'post-tool-grep-context.mjs', env: { OMC_GREP_CONTEXT: '1' }, payload: post('Bash', { command: 'grep -rn export src' }, { stdout: 'src/a.ts:1:export const a = 1;', stderr: '', interrupted: false, isImage: false }) },
   { id: 'ptf-bash', script: 'post-tool-use-failure.mjs', payload: { hook_event_name: 'PostToolUseFailure', tool_name: 'Bash', tool_input: { command: 'npm test' }, tool_use_id: 'toolu_x1', error: 'Command failed with exit code 1', is_interrupt: false } },
+  { id: 'pending-ask-interrupt', script: 'pending-ask.mjs', payload: { hook_event_name: 'Interrupt', session_id: 's1', source: 'user', reason: 'stop' } },
   { id: 'sa-start', script: 'subagent-tracker.mjs', args: ['start'], payload: { hook_event_name: 'SubagentStart', agent_id: 'agent-abc123', agent_type: 'oh-my-claudecode:executor' } },
   { id: 'sa-stop', script: 'subagent-tracker.mjs', args: ['stop'], payload: { hook_event_name: 'SubagentStop', agent_id: 'agent-abc123', agent_type: 'oh-my-claudecode:executor', last_assistant_message: 'Done.', stop_hook_active: false } },
   { id: 'pc-auto', script: 'pre-compact.mjs', payload: { hook_event_name: 'PreCompact', trigger: 'auto', custom_instructions: '' } },

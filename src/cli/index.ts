@@ -95,6 +95,7 @@ import {
   backupRestoreCommand,
   backupVerifyCommand,
 } from './commands/backup.js';
+import { recoverAutoCommand, recoverListCommand, recoverResumeCommand } from './commands/recover.js';
 import { resolveProjectMemoryRoot } from '../hooks/project-memory/root.js';
 import { resolveSessionStateAnchor } from '../lib/worktree-paths.js';
 import {
@@ -1725,6 +1726,44 @@ sessionCmd
   .action(async (target: string | undefined) => {
     const exitCode = await sessionStuckCommand(target);
     if (exitCode !== 0) process.exit(exitCode);
+  });
+
+/**
+ * Recover command - list and resume sessions a restart interrupted (OMC_RECOVER=1 writes the records).
+ */
+const recoverCmd = program
+  .command('recover')
+  .description('List and resume sessions with an active mode that a restart or a crash interrupted');
+
+recoverCmd
+  .command('list')
+  .description('List sessions with an active mode that a restart or a crash interrupted')
+  .option('--json', 'Output as JSON')
+  .action(async (options) => {
+    process.exitCode = await recoverListCommand({ json: options.json });
+  });
+
+recoverCmd
+  .command('resume <sessionIds...>')
+  .description('Resume sessions in detached tmux sessions (claude --resume)')
+  .option('--max <number>', 'Maximum sessions to resume in one call', integerOption(1), 10)
+  .option('--prompt <text>', 'Prompt sent with the resume')
+  .option('--allow-bypass', 'Pass --dangerously-skip-permissions when the session ran in bypassPermissions mode')
+  .option('--dry-run', 'Print the commands without starting them')
+  .action(async (sessionIds: string[], options) => {
+    process.exitCode = await recoverResumeCommand(sessionIds, {
+      max: options.max,
+      prompt: options.prompt,
+      allowBypass: options.allowBypass,
+      dryRun: options.dryRun,
+    });
+  });
+
+recoverCmd
+  .command('auto')
+  .description('Resume every session a boot change interrupted (needs OMC_RECOVER=1)')
+  .action(async () => {
+    process.exitCode = await recoverAutoCommand({});
   });
 
 /**

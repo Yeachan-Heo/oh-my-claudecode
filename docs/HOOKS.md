@@ -581,6 +581,16 @@ Opt-in line of local time for every user turn. Set `OMC_TIME_ENVELOPE=1` and the
 
 ---
 
+### Interrupt
+
+Fires when the user interrupts a turn.
+
+| Script | Role | Timeout |
+|--------|------|---------|
+| `pending-ask.mjs` | Removes the saved pending `AskUserQuestion` of the session | 3s |
+
+Only with `OMC_RECOVER=1`: the question the session had open is kept on disk for a later resume (see `docs/RECOVER.md`). The hook writes no context.
+
 ## Core Hooks
 
 ### Core Hook Details
