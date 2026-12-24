@@ -70,7 +70,8 @@ interface Runner {
 }
 
 const STDERR_TAIL_CHARS = 2000;
-// A reply above this size stops the interpreter. A cell keeps 1 MiB of each stream, so the rest is discarded anyway.
+// A reply above this size stops the interpreter. The runner keeps TEXT_MAX_CHARS (262144) characters of each text of a reply,
+// so a reply of four texts stays far below it.
 const REPLY_MAX_BYTES = 16 * 1024 * 1024;
 const runners = new Map<string, Runner>();
 let exitHookInstalled = false;
