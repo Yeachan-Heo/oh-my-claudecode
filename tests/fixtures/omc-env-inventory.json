@@ -242,6 +242,10 @@
       "class": "public"
     },
     {
+      "name": "OMC_EGRESS_TUNNEL",
+      "class": "public"
+    },
+    {
       "name": "OMC_EMBED_KEY_ENV",
       "class": "public"
     },
@@ -256,6 +260,10 @@
     {
       "name": "OMC_ENABLE_TOOLS",
       "class": "public"
+    },
+    {
+      "name": "OMC_ENABLE_VERIFY_PR",
+      "class": "internal"
     },
     {
       "name": "OMC_ESCALATION_ENABLED",
@@ -398,6 +406,10 @@
       "class": "public"
     },
     {
+      "name": "OMC_GRAPH_TARGETS",
+      "class": "public"
+    },
+    {
       "name": "OMC_GRAPH_WAITS",
       "class": "public"
     },
@@ -491,6 +503,14 @@
     },
     {
       "name": "OMC_IMAGE_PROVIDER",
+      "class": "public"
+    },
+    {
+      "name": "OMC_INSTRUCTIONS",
+      "class": "public"
+    },
+    {
+      "name": "OMC_INSTRUCTIONS_BOT",
       "class": "public"
     },
     {
@@ -639,6 +659,10 @@
     },
     {
       "name": "OMC_MAX_SIBLING_SESSIONS",
+      "class": "public"
+    },
+    {
+      "name": "OMC_MCP_CALL",
       "class": "public"
     },
     {
@@ -1178,12 +1202,44 @@
       "class": "internal"
     },
     {
+      "name": "OMC_TEAM_CONTAINER_ENV",
+      "class": "public"
+    },
+    {
+      "name": "OMC_TEAM_CONTAINER_IMAGE",
+      "class": "public"
+    },
+    {
+      "name": "OMC_TEAM_CONTAINER_MASK_GIT",
+      "class": "public"
+    },
+    {
+      "name": "OMC_TEAM_CONTAINER_MOUNTS",
+      "class": "public"
+    },
+    {
+      "name": "OMC_TEAM_CONTAINER_NETWORK",
+      "class": "public"
+    },
+    {
+      "name": "OMC_TEAM_CUSTOM_PROVIDERS",
+      "class": "public"
+    },
+    {
       "name": "OMC_TEAM_DISPATCH_LOCK_TIMEOUT_MS",
       "class": "internal"
     },
     {
       "name": "OMC_TEAM_ENGAGED_PANE_RECHECK_MS",
       "class": "public"
+    },
+    {
+      "name": "OMC_TEAM_EXECUTION_BACKEND",
+      "class": "public"
+    },
+    {
+      "name": "OMC_TEAM_IN_CONTAINER",
+      "class": "internal"
     },
     {
       "name": "OMC_TEAM_KILL_PANE_TREE",
@@ -1507,6 +1563,14 @@
     },
     {
       "name": "OMC_UPDATE_RECONCILE",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_VERIFY_ASSETS_BRANCH",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_VERIFY_ASSETS_REPO",
       "class": "internal"
     },
     {

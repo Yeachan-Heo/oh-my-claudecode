@@ -71,6 +71,7 @@ import {
 } from './commands/jev-onnx.js';
 import { secretCommand } from './commands/secret.js';
 import { prPrecheckCommand } from './commands/pr-precheck.js';
+import { verifyPrCommand } from './commands/verify-pr.js';
 import { capabilitiesCheckCommand, capabilitiesLockCommand } from './commands/capabilities.js';
 import { tddGuardInitCommand } from './commands/tdd-guard.js';
 import { locksCommand } from './commands/file-claims.js';
@@ -87,6 +88,7 @@ import {
   backupRestoreCommand,
   backupVerifyCommand,
 } from './commands/backup.js';
+import { instructionsCommand } from './commands/instructions.js';
 import { resolveProjectMemoryRoot } from '../hooks/project-memory/root.js';
 import { resolveSessionStateAnchor } from '../lib/worktree-paths.js';
 import {
@@ -145,7 +147,9 @@ import { factoryCommand } from './commands/factory.js';
 import { webchatCommand } from './commands/webchat.js';
 import { watchCommand } from './commands/watch.js';
 import { sshCommand } from './commands/ssh.js';
+import { egressTunnelCommand } from './commands/egress-tunnel.js';
 import { mcpCommand } from './commands/mcp-registry.js';
+import { addMcpCallCommands } from './commands/mcp-call.js';
 import { remoteCommand } from './commands/remote.js';
 import { guiCommand } from './commands/gui.js';
 import { registerTermCommand } from './commands/term.js';
@@ -2019,6 +2023,9 @@ Examples:
     process.exit(await prPrecheckCommand({ pr, repo: options.repo, json: options.json }));
   });
 
+// Deep PR verification in a container (switch: OMC_ENABLE_VERIFY_PR=1).
+verifyPrCommand(program);
+
 // Knowledge Work context mode: dev, knowledge or auto (the keyword hook's note needs OMC_KNOWLEDGE_MODE=1).
 const kmCmd = program
   .command('km')
@@ -2603,8 +2610,12 @@ program.addCommand(factoryCommand());
 program.addCommand(webchatCommand());
 program.addCommand(watchCommand());
 program.addCommand(sshCommand());
-program.addCommand(mcpCommand());
+program.addCommand(egressTunnelCommand());
+const mcp = mcpCommand().description('Find, add, list and call MCP servers');
+addMcpCallCommands(mcp);
+program.addCommand(mcp);
 program.addCommand(guiCommand());
+program.addCommand(instructionsCommand());
 program.addCommand(acpCommand());
 if (plansCommandEnabled()) program.addCommand(plansCommand());
 program.addCommand(remoteCommand());
