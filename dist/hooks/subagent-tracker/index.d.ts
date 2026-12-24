@@ -13,6 +13,7 @@
  */
 import { type WorktreeDirtyEvidence } from './worktree-evidence.js';
 import { resolveSubagentReport } from './report-source.js';
+import { type HostBackgroundTask, type OwnedTask } from './owned-jobs.js';
 import { type TreeBinding } from '../../lib/tree-binding.js';
 export { resolveSubagentReport };
 export interface SubagentInfo {
@@ -114,10 +115,16 @@ export interface SubagentStopInput {
     last_assistant_message?: string;
     /** Transcript of the stopped subagent; its assistant rows carry the token usage. */
     agent_transcript_path?: string;
+    /** Background jobs the host lists as running (OMC_BG_JOBS_GATE=1 reads them). */
+    background_tasks?: HostBackgroundTask[];
 }
 export interface SubagentStopOptions {
     /** Clock in ms (test seam). Defaults to Date.now. */
     now?: () => number;
+    /** Jobs the stopping agent started, as the PreToolUse hook recorded them (OMC_BG_JOBS_GATE=1); the host confirms them. */
+    ownedTasks?: readonly OwnedTask[];
+    /** The agent declared a structured result (OMC_AGENT_YIELD=1) that agent_yield has not submitted; read by the completion gate. */
+    yieldPending?: boolean;
 }
 export interface HookOutput {
     continue: boolean;
@@ -328,7 +335,7 @@ export declare function handleSubagentStart(input: SubagentStartInput): Promise<
 /**
  * Handle SubagentStop hook
  */
-export declare function handleSubagentStop(input: SubagentStopInput): Promise<HookOutput>;
+export declare function handleSubagentStop(input: SubagentStopInput, options?: SubagentStopOptions): Promise<HookOutput>;
 /**
  * Clear all tracking state (for testing or cleanup)
  */

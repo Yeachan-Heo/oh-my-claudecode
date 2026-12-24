@@ -33,11 +33,13 @@ export type {
   TemplateVariable,
 } from "./hook-config-types.js";
 
+export type { TelegramDocumentInput } from "./dispatcher.js";
 export {
   dispatchNotifications,
   sendDiscord,
   sendDiscordBot,
   sendTelegram,
+  sendTelegramDocument,
   sendSlack,
   sendSlackBot,
   sendWebhook,
@@ -92,28 +94,127 @@ export type {
   SlackSocketEnvelope,
 } from "./slack-socket.js";
 export { redactTokens } from "./redact.js";
+export { reescalateStale } from "./escalation.js";
+
+import { getClaudeConfigDir } from "../utils/config-dir.js";
+
+/**
+ * Session-start notice for switches that wait for a decision. The dependency-free helper under scripts/lib is loaded
+ * only when OMC_WHATS_NEW_NOTICE=1, so importing notifications never touches zod or the whats-new feature graph and
+ * enabling the switch works in plugin installs without node_modules.
+ */
+export async function whatsNewNotice(): Promise<string> {
+  if (process.env.OMC_WHATS_NEW_NOTICE !== "1") return "";
+  const { whatsNewNotice: readNotice } = await import("../../scripts/lib/whats-new-notice.mjs");
+  return readNotice(getClaudeConfigDir(), process.env);
+}
 
 import type {
   NotificationEvent,
   NotificationPlatform,
   NotificationPayload,
+  NotificationResult,
   DispatchResult,
+  TelegramNotificationConfig,
 } from "./types.js";
+import type { SessionMapping } from "./session-registry.js";
 import {
   getNotificationConfig,
   isEventEnabled,
+  getEnabledPlatforms,
   getVerbosity,
   getTmuxTailLines,
   isEventAllowedByVerbosity,
+  isCompactionEventSwitchedOn,
   shouldIncludeTmuxTail,
 } from "./config.js";
 import { formatNotification } from "./formatter.js";
-import { dispatchNotifications } from "./dispatcher.js";
+import { dispatchNotifications, getEffectivePlatformConfig } from "./dispatcher.js";
 import { getCurrentTmuxSession } from "./tmux.js";
 import { getHookConfig, resolveEventTemplate } from "./hook-config.js";
 import { interpolateTemplate } from "./template-engine.js";
+import { redactReplyTokens, redactTokens } from "./redact.js";
 import { basename, join } from "path";
 import { getOmcRoot } from "../lib/worktree-paths.js";
+
+/** Records a message this notification sent, so a reply to that message reaches the session that sent it. */
+async function registerReplyMessage(
+  payload: NotificationPayload,
+  platform: SessionMapping["platform"],
+  messageId: string,
+): Promise<void> {
+  const { registerMessage } = await import("./session-registry.js");
+  registerMessage({
+    platform,
+    messageId,
+    sessionId: payload.sessionId,
+    tmuxPaneId: payload.tmuxPaneId ?? "",
+    tmuxSessionName: payload.tmuxSession || "",
+    event: payload.event,
+    createdAt: new Date().toISOString(),
+    projectPath: payload.projectPath,
+    ...(payload.approval ? { approvalRef: payload.approval } : {}),
+    ...(payload.event === "ask-user-question" && payload.askUserQuestionPrompts?.[0]
+      ? {
+          askUserQuestionOptionCount: payload.askUserQuestionPrompts[0].options.length,
+          askUserQuestionAllowOther: payload.askUserQuestionPrompts[0].allowOther !== false,
+        }
+      : {}),
+  });
+}
+
+/** Whether a voice note is due: the last incoming voice message reached this session within the reply window. */
+async function voiceReplyDue(sessionId: string): Promise<boolean> {
+  const { getVoiceOrigin } = await import("./reply-listener.js");
+  const { voiceReplyWindowOpen } = await import("./telegram-voice.js");
+  return voiceReplyWindowOpen(getVoiceOrigin(), sessionId);
+}
+
+/**
+ * Sends the reply as a Telegram voice note to the chat of the event's Telegram config, when the last incoming voice
+ * message reached this session within the reply window. Nothing is sent otherwise. Failures (ffmpeg missing included)
+ * are logged to the reply-listener log, never thrown. Returns the send result, or null when nothing was sent.
+ */
+async function replyByVoice(
+  telegram: TelegramNotificationConfig,
+  text: string,
+  sessionId: string,
+  replyTo: string | undefined,
+): Promise<NotificationResult | null> {
+  try {
+    if (!(await voiceReplyDue(sessionId))) return null;
+    const { sendVoiceReply } = await import("./telegram-voice.js");
+    const result = await sendVoiceReply(telegram, text, replyTo);
+    if (!result.success) await reportVoiceFailure(result.error ?? "unknown error");
+    return result;
+  } catch (error) {
+    await reportVoiceFailure(error instanceof Error ? error.message : String(error));
+    return null;
+  }
+}
+
+/**
+ * Prints a voice reply failure and writes it to the reply-listener log. The Stop-hook child runs detached with its
+ * stdio ignored, so the console line alone is lost there.
+ */
+async function reportVoiceFailure(error: string): Promise<void> {
+  const line = `[notifications] voice reply not sent: ${redactTokens(error)}`;
+  console.error(line);
+  try {
+    const { logReplyListener } = await import("./reply-listener.js");
+    logReplyListener(line);
+  } catch {
+    // The console line above is the fallback.
+  }
+}
+
+// Cuts text to at most length UTF-16 units. A cut between the two halves of a surrogate pair would leave a lone
+// surrogate, so the cut moves one unit back in that case.
+function cutReply(text: string, length: number): string {
+  if (text.length <= length) return text;
+  const last = text.charCodeAt(length - 1);
+  return last >= 0xd800 && last <= 0xdbff ? text.slice(0, length - 1) : text.slice(0, length);
+}
 
 /**
  * High-level notification function.
@@ -127,7 +228,12 @@ import { getOmcRoot } from "../lib/worktree-paths.js";
  */
 export async function notify(
   event: NotificationEvent,
-  data: Partial<NotificationPayload> & { sessionId: string; profileName?: string },
+  data: Partial<NotificationPayload> & {
+    sessionId: string;
+    profileName?: string;
+    /** Send only to these platforms (an empty list sends nothing); omitted sends to every configured platform. */
+    platforms?: NotificationPlatform[];
+  },
 ): Promise<DispatchResult | null> {
   // OMC_NOTIFY=0 suppresses all CCNotifier events (set by `omc --notify false`)
   if (process.env.OMC_NOTIFY === '0') {
@@ -147,8 +253,12 @@ export async function notify(
     const isExplicitAskUserQuestionEvent =
       event === "ask-user-question" &&
       config.events?.["ask-user-question"]?.enabled === true;
+    // Compaction notices are off by default; their switch (OMC_NOTIFY_COMPACTION=1 or an explicit event
+    // enable) is user intent, like ask-user-question, and no verbosity level turns them on.
+    const isSwitchedCompactEvent = isCompactionEventSwitchedOn(config, event);
     if (
       !isExplicitAskUserQuestionEvent &&
+      !isSwitchedCompactEvent &&
       !isEventAllowedByVerbosity(verbosity, event)
     ) {
       return null;
@@ -156,6 +266,15 @@ export async function notify(
 
     // Get tmux pane ID
     const { getCurrentTmuxPaneId } = await import("./tmux.js");
+
+    // Opt-in (OMC_NOTIFY_LAST_REPLY=1): the last reply is sent only at a verbosity that shows the pane tail; it then
+    // replaces the tail. Off, the payload and the message are the same as without the switch.
+    // Redact before cutting: redactedPrefix masks key shapes only with OMC_REDACT_KEY_SHAPES=1, but the token
+    // rules must always apply to text that leaves the machine.
+    const lastAssistantMessage =
+      process.env.OMC_NOTIFY_LAST_REPLY === "1" && shouldIncludeTmuxTail(verbosity) && data.lastAssistantMessage
+        ? cutReply(redactReplyTokens(data.lastAssistantMessage.trim()), 1500) || undefined
+        : undefined;
 
     // Build the full payload
     const payload: NotificationPayload = {
@@ -171,6 +290,7 @@ export async function notify(
         (data.projectPath ? basename(data.projectPath) : undefined),
       modesUsed: data.modesUsed,
       contextSummary: data.contextSummary,
+      lastAssistantMessage,
       durationMs: data.durationMs,
       agentsSpawned: data.agentsSpawned,
       agentsCompleted: data.agentsCompleted,
@@ -187,12 +307,15 @@ export async function notify(
       replyTarget: data.replyTarget ?? process.env.OPENCLAW_REPLY_TARGET ?? undefined,
       replyThread: data.replyThread ?? process.env.OPENCLAW_REPLY_THREAD ?? undefined,
       approval: data.approval,
+      compactTrigger: data.compactTrigger,
+      cronOutput: data.cronOutput,
     };
 
     // Capture tmux tail for events that benefit from it
     if (
       shouldIncludeTmuxTail(verbosity) &&
       payload.tmuxPaneId &&
+      !payload.lastAssistantMessage &&
       (event === "session-idle" || event === "session-end")
     ) {
       try {
@@ -262,47 +385,64 @@ export async function notify(
       }
     }
 
-    // Dispatch to all enabled platforms
+    // Dispatch to the enabled platforms whose OMC_* switch is set for this session,
+    // narrowed to data.platforms when the caller names them (an empty list sends nothing)
+    const enabledPlatforms = getEnabledPlatforms(config, event);
+    const activePlatforms = new Set(
+      data.platforms === undefined
+        ? enabledPlatforms
+        : enabledPlatforms.filter((platform) => data.platforms!.includes(platform)),
+    );
     const result = await dispatchNotifications(
-      config, event, payload, platformMessages,
+      config, event, payload, platformMessages, activePlatforms,
     );
 
-    // NEW: Register message IDs for reply correlation
+    // NEW: Register message IDs for reply correlation. A cron output takes no reply, so it never registers
+    // a pane: a chat reply to it would otherwise be typed into that shell.
     if (
       result.anySuccess &&
+      payload.event !== "cron-output" &&
       (payload.tmuxPaneId || payload.event === "approval-request")
     ) {
       try {
-        const { registerMessage } = await import("./session-registry.js");
         for (const r of result.results) {
           if (
             r.success &&
             r.messageId &&
             (r.platform === "discord-bot" || r.platform === "telegram" || r.platform === "slack-bot" || r.platform === "feishu")
           ) {
-            registerMessage({
-              platform: r.platform,
-              messageId: r.messageId,
-              sessionId: payload.sessionId,
-              tmuxPaneId: payload.tmuxPaneId ?? "",
-              tmuxSessionName: payload.tmuxSession || "",
-              event: payload.event,
-              createdAt: new Date().toISOString(),
-              projectPath: payload.projectPath,
-              ...(payload.approval
-                ? { approvalRef: payload.approval }
-                : {}),
-              ...(payload.event === "ask-user-question" && payload.askUserQuestionPrompts?.[0]
-                ? {
-                    askUserQuestionOptionCount: payload.askUserQuestionPrompts[0].options.length,
-                    askUserQuestionAllowOther: payload.askUserQuestionPrompts[0].allowOther !== false,
-                  }
-                : {}),
-            });
+            await registerReplyMessage(payload, r.platform, r.messageId);
           }
         }
       } catch {
         // Non-fatal: reply correlation is best-effort
+      }
+    }
+
+    // Voice note after the text message: only for a session-idle reply with the switch on. It goes to the chat and bot of
+    // this event's Telegram config, and only when that config is enabled and its text send was attempted.
+    if (event === "session-idle" && process.env.OMC_VOICE_TELEGRAM_REPLY === "1" && payload.lastAssistantMessage) {
+      const telegram = getEffectivePlatformConfig<TelegramNotificationConfig>("telegram", config, event);
+      const telegramText = result.results.find((r) => r.platform === "telegram");
+      if (
+        telegram?.enabled &&
+        activePlatforms.has("telegram") &&
+        !telegramText &&
+        result.results.some((r) => r.error === "Dispatch timeout") &&
+        (await voiceReplyDue(payload.sessionId))
+      ) {
+        // The timed-out result has no Telegram entry, so the text's message id is unknown and no voice note can reply to it.
+        await reportVoiceFailure("Dispatch timeout: no Telegram text result, so no voice note was sent");
+      }
+      if (telegram?.enabled && telegramText && telegramText.error !== "Not configured") {
+        const voice = await replyByVoice(telegram, payload.lastAssistantMessage, payload.sessionId, telegramText.messageId);
+        if (voice?.success && voice.messageId && payload.tmuxPaneId) {
+          try {
+            await registerReplyMessage(payload, "telegram", voice.messageId);
+          } catch {
+            // Non-fatal: reply correlation is best-effort
+          }
+        }
       }
     }
 

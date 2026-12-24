@@ -17,11 +17,15 @@
 import { createHash } from "node:crypto";
 
 import { isValidStableId, parseGraphDescriptorShape } from "./schema.js";
+import { parseWhenExpression, productNodeIds } from "./when.js";
 import type {
+  GraphAgentNode,
+  GraphCommandNode,
   GraphDescriptor,
   GraphDescriptorInput,
   GraphEdge,
   GraphFanOutEdge,
+  GraphHumanAskNode,
   GraphNode,
   SealedGraphDescriptor,
 } from "./types.js";
@@ -194,6 +198,27 @@ function isReachable(
   return false;
 }
 
+/** Reachability that cannot pass through `blocked`, so a path without a referenced product is detectable. */
+function isReachableWithout(
+  starts: readonly string[],
+  target: string,
+  adjacency: ReadonlyMap<string, readonly string[]>,
+  blocked: string,
+): boolean {
+  const pending = starts.filter((start) => start !== blocked);
+  const visited = new Set<string>();
+  while (pending.length > 0) {
+    const current = pending.pop()!;
+    if (current === target) return true;
+    if (visited.has(current)) continue;
+    visited.add(current);
+    for (const next of adjacency.get(current) ?? []) {
+      if (next !== blocked) pending.push(next);
+    }
+  }
+  return false;
+}
+
 function reachableSet(
   starts: readonly string[],
   adjacency: ReadonlyMap<string, readonly string[]>,
@@ -292,6 +317,31 @@ function validateOutgoingContracts(
       }
       continue;
     }
+    if (node.kind === "human-ask") {
+      const fixedEdges = edges.filter((edge) => edge.kind === "fixed");
+      const timeoutEdges = edges.filter(
+        (edge) => edge.kind === "conditional" && edge.route === "timeout",
+      );
+      if (
+        fixedEdges.length !== 1 ||
+        timeoutEdges.length > 1 ||
+        fixedEdges.length + timeoutEdges.length !== edges.length
+      ) {
+        issues.push(
+          `human-ask node ${node.id} must have exactly one fixed outgoing edge and at most one conditional edge with route timeout`,
+        );
+      }
+      // Only the scheduler's node-result path arrives a branch token at a join;
+      // an answer or an expiry would create the join activation without a cohort.
+      for (const edge of edges) {
+        if (nodes.get(edge.to)?.kind === "join") {
+          issues.push(
+            `human-ask node ${node.id} must not point at join ${edge.to}: an answer or expiry would skip the join's branch accounting`,
+          );
+        }
+      }
+      continue;
+    }
     if (node.kind === "join") {
       if (edges.length !== 1 || edges[0].kind !== "fixed") {
         issues.push(
@@ -359,6 +409,148 @@ function validateOutgoingContracts(
     }
     if (!nodes.has(edge.to)) {
       issues.push(`edge ${edge.id} references missing target node ${edge.to}`);
+    }
+  }
+}
+
+function isWhenExecutable(
+  node: GraphNode,
+): node is GraphAgentNode | GraphCommandNode {
+  return node.kind === "agent" || node.kind === "command";
+}
+
+/**
+ * `when`, `on_unavailable` and `skip_route` are product-presence conditions.
+ * Only new input needs OMC_GRAPH_WHEN=1: `sealGraphDescriptor` and
+ * `parseGraphDescriptor` call this before validating. Persisted descriptors are
+ * read without the switch, so status, gc and the runtime replay keep working after it is unset.
+ */
+function assertWhenSwitchForNewInput(descriptor: GraphDescriptor): void {
+  const withWhenFields = descriptor.nodes
+    .filter(isWhenExecutable)
+    .filter(
+      (node) =>
+        node.when !== undefined ||
+        node.on_unavailable !== undefined ||
+        node.skip_route !== undefined,
+    );
+  if (withWhenFields.length === 0) return;
+  if (process.env.OMC_GRAPH_WHEN !== "1") {
+    throw new GraphDescriptorValidationError([
+      `when, on_unavailable and skip_route need OMC_GRAPH_WHEN=1 (nodes: ${withWhenFields.map((node) => node.id).join(", ")})`,
+    ]);
+  }
+}
+
+/**
+ * Structural checks of `when` fields: the expression parses and names known
+ * strict ancestors that are settled on every activation path of the node
+ * (reached by forward edges, never the node itself, and never a join node,
+ * which has no product), the terminal node has none, and a node with conditional
+ * edges names a declared route as its skip_route. A referenced ancestor that a
+ * concurrent entry can bypass does not settle before every activation of the
+ * node, so it is rejected.
+ */
+function validateWhenConditions(
+  descriptor: GraphDescriptor,
+  nodes: ReadonlyMap<string, GraphNode>,
+  outgoing: ReadonlyMap<string, readonly GraphEdge[]>,
+  forwardAdjacency: ReadonlyMap<string, readonly string[]>,
+  issues: string[],
+): void {
+  for (const node of descriptor.nodes.filter(isWhenExecutable)) {
+    if (node.when === undefined) {
+      if (node.on_unavailable !== undefined || node.skip_route !== undefined) {
+        issues.push(
+          `node ${node.id} sets on_unavailable or skip_route without when`,
+        );
+      }
+      continue;
+    }
+    if (node.id === descriptor.terminal_verification_node_id) {
+      issues.push(`terminal verification node ${node.id} must not have when`);
+    }
+    let references: string[] = [];
+    try {
+      references = productNodeIds(parseWhenExpression(node.when));
+    } catch (error) {
+      issues.push(
+        `node ${node.id} has ${error instanceof Error ? error.message : String(error)}`,
+      );
+    }
+    for (const referenced of references) {
+      if (!nodes.has(referenced)) {
+        issues.push(
+          `node ${node.id} when references unknown node ${referenced}`,
+        );
+      } else if (nodes.get(referenced)?.kind === "join") {
+        // A join resolves without evidence, summary or route, so its product is 0 on every fact.
+        issues.push(
+          `node ${node.id} when references join node ${referenced}, which has no product`,
+        );
+      } else if (
+        referenced === node.id ||
+        !isReachable(referenced, node.id, forwardAdjacency)
+      ) {
+        issues.push(
+          `node ${node.id} when references node ${referenced}, which is not a strict ancestor of ${node.id}`,
+        );
+      } else if (
+        isReachableWithout(
+          descriptor.entry_node_ids,
+          node.id,
+          forwardAdjacency,
+          referenced,
+        )
+      ) {
+        issues.push(
+          `node ${node.id} when references node ${referenced}, which is not settled before every activation of ${node.id}; every path to ${node.id} must pass through ${referenced}`,
+        );
+      }
+    }
+    const routes = (outgoing.get(node.id) ?? []).flatMap((edge) =>
+      edge.kind === "conditional" || edge.kind === "back_edge"
+        ? [edge.route]
+        : [],
+    );
+    if (routes.length > 0) {
+      if (node.skip_route === undefined) {
+        issues.push(
+          `node ${node.id} has conditional edges and a when condition, so it needs skip_route`,
+        );
+      } else if (!routes.includes(node.skip_route)) {
+        issues.push(
+          `node ${node.id} skip_route ${node.skip_route} is not a declared route`,
+        );
+      }
+    } else if (node.skip_route !== undefined) {
+      issues.push(
+        `node ${node.id} sets skip_route but declares no conditional edges`,
+      );
+    }
+  }
+}
+
+/** Field names unique; enum fields list values; publish names filepath fields only. */
+function validateHumanAskNode(node: GraphHumanAskNode, issues: string[]): void {
+  const names = duplicates(node.fields.map((field) => field.name));
+  if (names.length > 0) {
+    issues.push(`human-ask node ${node.id} repeats field name(s): ${names.join(", ")}`);
+  }
+  for (const field of node.fields) {
+    if (field.type === "enum" && field.values === undefined) {
+      issues.push(`human-ask node ${node.id} enum field ${field.name} needs values`);
+    }
+    if (field.type !== "enum" && field.values !== undefined) {
+      issues.push(`human-ask node ${node.id} field ${field.name} may list values only when it is an enum`);
+    }
+  }
+  const filepathFields = new Set(
+    node.fields.filter((field) => field.type === "filepath").map((field) => field.name),
+  );
+  for (const name of node.publish ?? []) {
+    if (!filepathFields.has(name)) {
+      issues.push(`human-ask node ${node.id} publishes ${name}, which is not a filepath field`);
     }
   }
 }
@@ -587,6 +779,10 @@ export function validateGraphDescriptor(
 ): GraphDescriptor {
   const issues: string[] = [];
 
+  for (const node of descriptor.nodes) {
+    if (node.kind === "human-ask") validateHumanAskNode(node, issues);
+  }
+
   const repeatedNodeIds = duplicates(descriptor.nodes.map((node) => node.id));
   if (repeatedNodeIds.length > 0) {
     issues.push(`duplicate node ID(s): ${repeatedNodeIds.join(", ")}`);
@@ -640,7 +836,9 @@ export function validateGraphDescriptor(
     descriptor.nodes.map((node) => [node.id, node] as const),
   );
   const outgoing = groupByFrom(descriptor.edges);
+  const forwardAdjacency = adjacencyFor(descriptor.edges, false);
   validateOutgoingContracts(descriptor, nodes, outgoing, issues);
+  validateWhenConditions(descriptor, nodes, outgoing, forwardAdjacency, issues);
 
   for (const entry of descriptor.entry_node_ids) {
     if (!nodes.has(entry)) issues.push(`entry node ${entry} does not exist`);
@@ -657,7 +855,6 @@ export function validateGraphDescriptor(
   }
 
   const allAdjacency = adjacencyFor(descriptor.edges, true);
-  const forwardAdjacency = adjacencyFor(descriptor.edges, false);
   const reachable = reachableSet(descriptor.entry_node_ids, allAdjacency);
   const unreachable = descriptor.nodes
     .map((node) => node.id)
@@ -724,8 +921,27 @@ export function parseGraphDescriptor(input: unknown): GraphDescriptor {
       "sealed input must use `parseSealedGraphDescriptor`",
     ]);
   }
-  const descriptor = validateGraphDescriptor(parseGraphDescriptorShape(input));
+  const shaped = parseGraphDescriptorShape(input);
+  assertWhenSwitchForNewInput(shaped);
+  const descriptor = validateGraphDescriptor(shaped);
+  requireWaitsSwitch(descriptor);
   return deepFreeze(structuredClone(descriptor));
+}
+
+/**
+ * The switch gates creating a graph with a human-ask node (draft parse and seal). Reading a
+ * stored run does not need it: `omc graph status` and `gc` must classify a suspended run
+ * whatever the shell exports.
+ */
+function requireWaitsSwitch(descriptor: GraphDescriptor): void {
+  if (
+    descriptor.nodes.some((node) => node.kind === "human-ask") &&
+    process.env.OMC_GRAPH_WAITS !== "1"
+  ) {
+    throw new GraphDescriptorValidationError([
+      "human-ask nodes require OMC_GRAPH_WAITS=1",
+    ]);
+  }
 }
 
 /**
@@ -733,13 +949,22 @@ export function parseGraphDescriptor(input: unknown): GraphDescriptor {
  * defensive `structuredClone` + `deepFreeze` with `descriptor_hash`. Input
  * carrying a `descriptor_hash` is rejected with a directed error.
  */
-export function sealGraphDescriptor(input: unknown): SealedGraphDescriptor {
+export function sealGraphDescriptor(
+  input: unknown,
+  options: { readonly checkWhenSwitch?: boolean } = {},
+): SealedGraphDescriptor {
   if (isRecordWithHash(input)) {
     throw new GraphDescriptorValidationError([
       "use `parseSealedGraphDescriptor` for persisted sealed input",
     ]);
   }
-  const descriptor = validateGraphDescriptor(parseGraphDescriptorShape(input));
+  const shaped = parseGraphDescriptorShape(input);
+  // The switch gates new input only. A resume matches the file against the stored sealed descriptor instead.
+  if (options.checkWhenSwitch !== false) {
+    assertWhenSwitchForNewInput(shaped);
+  }
+  const descriptor = validateGraphDescriptor(shaped);
+  requireWaitsSwitch(descriptor);
   const sealed: SealedGraphDescriptor = {
     ...structuredClone(descriptor),
     descriptor_hash: computeDescriptorHash(descriptor),

@@ -7,8 +7,8 @@ import fs from 'fs';
 import fsp from 'fs/promises';
 import path from 'path';
 import os from 'os';
-import { ensureWikiDir } from '../storage.js';
-import { onSessionEnd, onSessionStart } from '../session-hooks.js';
+import { ensureWikiDir, getWikiDir, readIndex } from '../storage.js';
+import { commitWikiSessionEndCaptureIntent, onSessionEnd, onSessionStart } from '../session-hooks.js';
 import { readPage } from '../storage.js';
 import { getWorktreeProjectMemoryPath } from '../../../lib/worktree-paths.js';
 
@@ -58,6 +58,53 @@ describe('Wiki Session Hooks', () => {
     const wikiEntries = fs.readdirSync(wikiDir);
     expect(wikiEntries.filter(entry => entry.startsWith('session-log-'))).toHaveLength(0);
     expect(fs.existsSync(path.join(wikiDir, 'log.md'))).toBe(false);
+  });
+
+  it('appends a second same-day capture to the session log page instead of overwriting it', () => {
+    const filename = 'session-log-2026-12-20-00000001.md';
+    const intent = { kind: 'wiki-session-end-capture' as const, root: tempDir, sessionId: 'session-12345678', filename };
+
+    expect(commitWikiSessionEndCaptureIntent({ ...intent, capturedAt: '2026-12-20T10:00:00.000Z' })).toBe(true);
+    expect(commitWikiSessionEndCaptureIntent({ ...intent, capturedAt: '2026-12-20T12:00:00.000Z' })).toBe(true);
+
+    const page = readPage(tempDir, filename);
+    expect(page?.content.match(/omc-wiki-capture:/g)).toHaveLength(2);
+    expect(page?.frontmatter.created).toBe('2026-12-20T10:00:00.000Z');
+  });
+
+  it('refreshes a stale index.md when a session-end capture adds a page', () => {
+    const filename = 'session-log-2026-12-20-00000002.md';
+    ensureWikiDir(tempDir);
+    fs.writeFileSync(path.join(getWikiDir(tempDir), 'index.md'), '# Wiki Index\n\nstale\n');
+
+    expect(commitWikiSessionEndCaptureIntent({
+      kind: 'wiki-session-end-capture',
+      root: tempDir,
+      sessionId: 'session-87654321',
+      filename,
+      capturedAt: '2026-12-20T10:00:00.000Z',
+    })).toBe(true);
+
+    expect(readIndex(tempDir)).toContain(filename);
+  });
+
+  it('refreshes a stale index.md when a replay finds the page written but the log missing', () => {
+    const intent = {
+      kind: 'wiki-session-end-capture' as const,
+      root: tempDir,
+      sessionId: 'session-11223344',
+      filename: 'session-log-2026-12-20-00000003.md',
+      capturedAt: '2026-12-20T10:00:00.000Z',
+    };
+    expect(commitWikiSessionEndCaptureIntent(intent)).toBe(true);
+
+    // SessionEnd cut short after the page write: the page carries the capture key,
+    // index.md is stale and log.md has no entry for this capture yet.
+    fs.writeFileSync(path.join(getWikiDir(tempDir), 'index.md'), '# Wiki Index\n\nstale\n');
+    fs.rmSync(path.join(getWikiDir(tempDir), 'log.md'));
+
+    expect(commitWikiSessionEndCaptureIntent(intent)).toBe(true);
+    expect(readIndex(tempDir)).toContain(intent.filename);
   });
 });
 

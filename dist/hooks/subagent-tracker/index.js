@@ -16,13 +16,14 @@ import { dirname, join } from "path";
 import { getOmcRoot, resolveSessionStatePaths } from '../../lib/worktree-paths.js';
 import { resolveSessionId } from '../../lib/session-id.js';
 import { withFileLockSync, lockPathFor } from '../../lib/file-lock.js';
-import { recordAgentStart, recordAgentStop } from './session-replay.js';
+import { recordAgentStart, recordAgentStop, recordIntervention } from './session-replay.js';
 import { recordMissionAgentStart, recordMissionAgentStop } from '../../hud/mission-board.js';
 import { isModelOverlayEnabled, subagentOverlay } from '../../../scripts/lib/model-overlay.mjs';
 import { collectWorktreeDirtyEvidence, EVIDENCE_DEADLINE_MS, isAbnormalTermination, } from './worktree-evidence.js';
 import { subagentListBlock } from './task-list-stop.js';
 import { resolveSubagentReport } from './report-source.js';
 import { evaluateStopGate, reviewVerdictOf, verdictRoleOf } from './stop-gate.js';
+import { confirmedOwnedJobs } from './owned-jobs.js';
 import { currentTreeBinding, TREE_BINDING_BUDGET_MS } from '../../lib/tree-binding.js';
 import { appendReviewRecord } from '../../ultragoal/review-records.js';
 // scripts/subagent-tracker.mjs loads the report source through this module: the inventory graph reads only the tracked dist files,
@@ -843,17 +844,26 @@ export function processSubagentStop(input, options = {}) {
             if (agentIndex !== -1 && process.env.OMC_SUBAGENT_STOP_GATE === "1") {
                 const gated = state.agents[agentIndex];
                 const report = resolveSubagentReport(getOmcRoot(input.cwd), sessionId, input.agent_id, input);
+                const ownedJobs = process.env.OMC_BG_JOBS_GATE === "1" ? confirmedOwnedJobs(options.ownedTasks ?? [], input.background_tasks) : [];
+                const attempts = gated.stop_gate_attempts ?? 0;
                 const verdict = evaluateStopGate({
                     report: report.text,
                     agentType: gated.agent_type || input.agent_type,
-                    attempts: gated.stop_gate_attempts ?? 0,
+                    attempts,
                     abnormal: isAbnormalTermination({ success: input.success, output: input.output ?? input.last_assistant_message }),
                     openTasks: [],
+                    ownedJobs,
+                    yieldPending: options.yieldPending === true,
                 });
                 if (verdict.decision === "remind") {
-                    gated.stop_gate_attempts = (gated.stop_gate_attempts ?? 0) + 1;
+                    gated.stop_gate_attempts = attempts + 1;
                     writeTrackingStateLocked(input.cwd, state, sessionId);
                     return { continue: true, decision: "block", reason: verdict.reason };
+                }
+                // The stop completes with jobs still running (the reminder limit, or a role the gate does not hold):
+                // the replay log keeps that as an intervention, so the outcome is visible after the session.
+                if (ownedJobs.length > 0) {
+                    recordIntervention(input.cwd, input.session_id, input.agent_id ?? gated.agent_id, `stop completed with ${ownedJobs.length} background job(s) still running: ${ownedJobs.map((job) => job.id).join(", ")}`);
                 }
             }
             if (agentIndex !== -1) {
@@ -1529,10 +1539,10 @@ export async function handleSubagentStart(input) {
 /**
  * Handle SubagentStop hook
  */
-export async function handleSubagentStop(input) {
+export async function handleSubagentStop(input, options = {}) {
     // The list decision comes before processSubagentStop, so a blocked agent is not recorded as completed.
     const blocked = await subagentListBlock(input);
-    return blocked ?? processSubagentStop(input);
+    return blocked ?? processSubagentStop(input, options);
 }
 /**
  * Clear all tracking state (for testing or cleanup)

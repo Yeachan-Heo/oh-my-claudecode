@@ -25,13 +25,21 @@ export * from './constants.js';
 export * from './storage.js';
 
 /**
- * Resolve symlinks safely with fallback to original path.
+ * Resolve symlinks in the deepest existing ancestor of `path`. A missing tail is kept as written, so a path that
+ * does not exist yet still resolves through its parents. Falls back to `path` when nothing above it resolves.
  */
 function safeRealpath(path: string): string {
-  try {
-    return realpathSync(path);
-  } catch {
-    return path;
+  const missing: string[] = [];
+  let current = path;
+  while (true) {
+    try {
+      return join(realpathSync(current), ...missing);
+    } catch {
+      const parent = dirname(current);
+      if (parent === current) return path;
+      missing.unshift(basename(current));
+      current = parent;
+    }
   }
 }
 
@@ -93,14 +101,19 @@ export function createDirectoryReadmeInjectorHook(workingDirectory: string) {
     return resolve(workingDirectory, filePath);
   }
 
+  function isUnder(base: string, dir: string): boolean {
+    const rel = relative(base, dir);
+    return rel !== '..' && !rel.startsWith(`..${sep}`) && !isAbsolute(rel);
+  }
+
   /**
-   * True when `dir` is the working directory or lies under it. A plain
-   * string-prefix test would also accept a sibling such as `app-legacy`
-   * for a working directory of `app`.
+   * True when `dir` is the working directory or lies under it, compared by real path on both sides. A symlink under
+   * the working directory that points elsewhere is therefore not inside it, and a symlinked working directory still
+   * matches a file path that the Read tool reported in resolved form. A plain string-prefix test would also accept a
+   * sibling such as `app-legacy` for a working directory of `app`; `isUnder` rejects that.
    */
   function isWithinWorkingDirectory(dir: string): boolean {
-    const rel = relative(workingDirectory, dir);
-    return rel !== '..' && !rel.startsWith(`..${sep}`) && !isAbsolute(rel);
+    return isUnder(safeRealpath(workingDirectory), safeRealpath(dir));
   }
 
   /**
@@ -132,6 +145,9 @@ export function createDirectoryReadmeInjectorHook(workingDirectory: string) {
    * Returns paths in order from root to leaf.
    */
   function findContextFilesUp(startDir: string): string[] {
+    // A directory outside the working directory is never project context
+    if (!isWithinWorkingDirectory(startDir)) return [];
+
     const found: string[] = [];
     let current = startDir;
 

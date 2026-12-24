@@ -22,6 +22,7 @@ export declare const agentResultTool: {
         id: z.ZodOptional<z.ZodString>;
         session: z.ZodOptional<z.ZodString>;
         query: z.ZodOptional<z.ZodString>;
+        structured: z.ZodOptional<z.ZodBoolean>;
         offset: z.ZodOptional<z.ZodNumber>;
         limit: z.ZodOptional<z.ZodNumber>;
     };

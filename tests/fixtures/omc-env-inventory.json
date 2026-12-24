@@ -2,6 +2,34 @@
   "about": "OMC_* environment variables read by production code under src/ (literal process.env reads including through local aliases, defaulted bindings, typed environment parameters, local readers, constants and iterated literal lists). class: public when README.md or docs/ mention the name, internal otherwise. Review the class per name; the test tests/lint/omc-env-inventory.test.ts fails on any read missing from this list and on any listed name that is no longer read.",
   "variables": [
     {
+      "name": "OMC_ACCOUNTS_GUARD",
+      "class": "public"
+    },
+    {
+      "name": "OMC_ACCOUNTS_PROFILE",
+      "class": "public"
+    },
+    {
+      "name": "OMC_ACCOUNTS_STATE_DIR",
+      "class": "public"
+    },
+    {
+      "name": "OMC_ACCOUNT_POOL",
+      "class": "public"
+    },
+    {
+      "name": "OMC_ACP",
+      "class": "public"
+    },
+    {
+      "name": "OMC_ACP_MAX_MESSAGE_BYTES",
+      "class": "public"
+    },
+    {
+      "name": "OMC_ADAPT",
+      "class": "public"
+    },
+    {
       "name": "OMC_AFK_INCLUDE_USER_SETTINGS",
       "class": "public"
     },
@@ -15,6 +43,10 @@
     },
     {
       "name": "OMC_AGENT_RESULT_RETENTION_DAYS",
+      "class": "public"
+    },
+    {
+      "name": "OMC_AGENT_YIELD",
       "class": "public"
     },
     {
@@ -82,7 +114,23 @@
       "class": "public"
     },
     {
+      "name": "OMC_AUTOPILOT_NEEDS_FIX_FAILS",
+      "class": "public"
+    },
+    {
+      "name": "OMC_BG_JOBS_GATE",
+      "class": "public"
+    },
+    {
       "name": "OMC_BRIDGE_SCRIPT",
+      "class": "public"
+    },
+    {
+      "name": "OMC_CHANNEL",
+      "class": "public"
+    },
+    {
+      "name": "OMC_CLAUDE_CONFIG_DIR",
       "class": "public"
     },
     {
@@ -90,7 +138,15 @@
       "class": "internal"
     },
     {
+      "name": "OMC_CODEGRAPH_BIN",
+      "class": "public"
+    },
+    {
       "name": "OMC_CODEX_DEFAULT_MODEL",
+      "class": "public"
+    },
+    {
+      "name": "OMC_COMPUTER",
       "class": "public"
     },
     {
@@ -98,8 +154,28 @@
       "class": "internal"
     },
     {
+      "name": "OMC_CONNECTORS",
+      "class": "public"
+    },
+    {
+      "name": "OMC_CONTENT_RULES",
+      "class": "public"
+    },
+    {
+      "name": "OMC_CRASH_REPO",
+      "class": "public"
+    },
+    {
+      "name": "OMC_CRON",
+      "class": "public"
+    },
+    {
       "name": "OMC_CURSOR_DEFAULT_MODEL",
       "class": "internal"
+    },
+    {
+      "name": "OMC_CUSTOM_TOOLS_PATHS",
+      "class": "public"
     },
     {
       "name": "OMC_DAEMON_CONFIG_FILE",
@@ -120,6 +196,10 @@
     {
       "name": "OMC_DELEGATION_ROUTING_ENABLED",
       "class": "internal"
+    },
+    {
+      "name": "OMC_DESKTOP",
+      "class": "public"
     },
     {
       "name": "OMC_DISABLE_ALIAS_RESOLVER",
@@ -152,6 +232,26 @@
     {
       "name": "OMC_DISCORD_WEBHOOK_URL",
       "class": "internal"
+    },
+    {
+      "name": "OMC_EFFECT_ACCEPT",
+      "class": "public"
+    },
+    {
+      "name": "OMC_EFFECT_PROVIDER_CMD",
+      "class": "public"
+    },
+    {
+      "name": "OMC_EMBED_KEY_ENV",
+      "class": "public"
+    },
+    {
+      "name": "OMC_EMBED_MODEL",
+      "class": "public"
+    },
+    {
+      "name": "OMC_EMBED_URL",
+      "class": "public"
     },
     {
       "name": "OMC_ENABLE_TOOLS",
@@ -190,6 +290,10 @@
       "class": "internal"
     },
     {
+      "name": "OMC_EXT_MANAGER",
+      "class": "public"
+    },
+    {
       "name": "OMC_FACTORY_HMAC_SECRET",
       "class": "internal"
     },
@@ -218,11 +322,59 @@
       "class": "internal"
     },
     {
+      "name": "OMC_FINALIZE",
+      "class": "public"
+    },
+    {
+      "name": "OMC_FLEET",
+      "class": "public"
+    },
+    {
+      "name": "OMC_FLEET_AUTO_RELEASE_DAYS",
+      "class": "public"
+    },
+    {
+      "name": "OMC_FLEET_GH_PID_FILE",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_FLEET_MAX_ROUNDS",
+      "class": "public"
+    },
+    {
       "name": "OMC_FREE_MEMORY_THRESHOLD",
       "class": "public"
     },
     {
       "name": "OMC_GEMINI_DEFAULT_MODEL",
+      "class": "public"
+    },
+    {
+      "name": "OMC_GEOIP_ATTRIBUTION_TEXT",
+      "class": "public"
+    },
+    {
+      "name": "OMC_GEOIP_ATTRIBUTION_URL",
+      "class": "public"
+    },
+    {
+      "name": "OMC_GEOIP_DB",
+      "class": "public"
+    },
+    {
+      "name": "OMC_GEOIP_DB_URL",
+      "class": "public"
+    },
+    {
+      "name": "OMC_GEOIP_DOWNLOAD",
+      "class": "public"
+    },
+    {
+      "name": "OMC_GITHUB_CACHE_HARD_TTL_SEC",
+      "class": "public"
+    },
+    {
+      "name": "OMC_GITHUB_CACHE_SOFT_TTL_SEC",
       "class": "public"
     },
     {
@@ -250,11 +402,39 @@
       "class": "public"
     },
     {
+      "name": "OMC_GRAPH_WAITS",
+      "class": "public"
+    },
+    {
+      "name": "OMC_GRAPH_WHEN",
+      "class": "public"
+    },
+    {
       "name": "OMC_GROK_DEFAULT_MODEL",
       "class": "public"
     },
     {
       "name": "OMC_GROUPED_OUTPUT",
+      "class": "public"
+    },
+    {
+      "name": "OMC_HERDR_BRIDGE",
+      "class": "public"
+    },
+    {
+      "name": "OMC_HINDSIGHT_API_KEY",
+      "class": "public"
+    },
+    {
+      "name": "OMC_HINDSIGHT_BANK",
+      "class": "public"
+    },
+    {
+      "name": "OMC_HINDSIGHT_TIMEOUT_MS",
+      "class": "public"
+    },
+    {
+      "name": "OMC_HINDSIGHT_URL",
       "class": "public"
     },
     {
@@ -302,6 +482,26 @@
       "class": "internal"
     },
     {
+      "name": "OMC_IMAGE_API_KEY",
+      "class": "public"
+    },
+    {
+      "name": "OMC_IMAGE_BASE_URL",
+      "class": "public"
+    },
+    {
+      "name": "OMC_IMAGE_MODEL",
+      "class": "public"
+    },
+    {
+      "name": "OMC_IMAGE_PROVIDER",
+      "class": "public"
+    },
+    {
+      "name": "OMC_INTEGRATION_BRANCH",
+      "class": "public"
+    },
+    {
       "name": "OMC_INTEROP_TOOLS_ENABLED",
       "class": "internal"
     },
@@ -338,6 +538,10 @@
       "class": "public"
     },
     {
+      "name": "OMC_JEV_LOOP_RELEASE_TEXT",
+      "class": "internal"
+    },
+    {
       "name": "OMC_JEV_MAX_REQUESTS",
       "class": "public"
     },
@@ -350,11 +554,31 @@
       "class": "public"
     },
     {
+      "name": "OMC_JEV_ONNX",
+      "class": "public"
+    },
+    {
+      "name": "OMC_JEV_ONNX_MAX_CHARS",
+      "class": "public"
+    },
+    {
+      "name": "OMC_JEV_ONNX_MAX_LOADED",
+      "class": "public"
+    },
+    {
+      "name": "OMC_JEV_ONNX_THREADS",
+      "class": "public"
+    },
+    {
       "name": "OMC_JEV_PROFILE",
       "class": "public"
     },
     {
       "name": "OMC_JEV_QUIET",
+      "class": "public"
+    },
+    {
+      "name": "OMC_JEV_SESSION_STRICT",
       "class": "public"
     },
     {
@@ -374,12 +598,28 @@
       "class": "internal"
     },
     {
+      "name": "OMC_KEYWORD_QUESTION_GATE",
+      "class": "public"
+    },
+    {
+      "name": "OMC_KNOWLEDGE_MODE",
+      "class": "public"
+    },
+    {
       "name": "OMC_LOCK_DEBUG",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_LSP_APPLY",
       "class": "internal"
     },
     {
       "name": "OMC_LSP_CONTAINER_ID",
       "class": "internal"
+    },
+    {
+      "name": "OMC_LSP_DAEMON",
+      "class": "public"
     },
     {
       "name": "OMC_LSP_IDLE_CHECK_INTERVAL_MS",
@@ -406,11 +646,51 @@
       "class": "public"
     },
     {
+      "name": "OMC_MCP_PAYLOAD_FILTER",
+      "class": "public"
+    },
+    {
       "name": "OMC_MCP_REGISTRY_PATH",
       "class": "internal"
     },
     {
+      "name": "OMC_MEMORY_INDEX",
+      "class": "public"
+    },
+    {
+      "name": "OMC_MEMORY_MMR",
+      "class": "public"
+    },
+    {
+      "name": "OMC_MEMORY_SCOPE",
+      "class": "public"
+    },
+    {
+      "name": "OMC_MEMORY_WEIGHT_IMPORTED",
+      "class": "public"
+    },
+    {
+      "name": "OMC_MEMORY_WEIGHT_INFERRED",
+      "class": "public"
+    },
+    {
+      "name": "OMC_MEMORY_WEIGHT_STATED",
+      "class": "public"
+    },
+    {
+      "name": "OMC_MEMORY_WEIGHT_TOOL",
+      "class": "public"
+    },
+    {
+      "name": "OMC_MEMORY_WEIGHT_UNKNOWN",
+      "class": "public"
+    },
+    {
       "name": "OMC_MIGRATE_LEGACY_STATE",
+      "class": "public"
+    },
+    {
+      "name": "OMC_MISSION_BOARD_SERVE",
       "class": "public"
     },
     {
@@ -448,6 +728,14 @@
     {
       "name": "OMC_NOTIFY",
       "class": "internal"
+    },
+    {
+      "name": "OMC_NOTIFY_COMPACTION",
+      "class": "public"
+    },
+    {
+      "name": "OMC_NOTIFY_LAST_REPLY",
+      "class": "public"
     },
     {
       "name": "OMC_NOTIFY_PROFILE",
@@ -530,7 +818,15 @@
       "class": "public"
     },
     {
+      "name": "OMC_PLANS",
+      "class": "public"
+    },
+    {
       "name": "OMC_PLUGIN_ROOT",
+      "class": "public"
+    },
+    {
+      "name": "OMC_PRECOMPACT_MODES",
       "class": "public"
     },
     {
@@ -546,11 +842,27 @@
       "class": "public"
     },
     {
+      "name": "OMC_PROFILES_DIR",
+      "class": "public"
+    },
+    {
       "name": "OMC_PROJECT_MEMORY_FRAME",
       "class": "public"
     },
     {
+      "name": "OMC_PROMPT_PREREQUISITES_SKIP_FENCES",
+      "class": "public"
+    },
+    {
+      "name": "OMC_PROMPT_PREREQUISITES_SLASH_COMMANDS",
+      "class": "public"
+    },
+    {
       "name": "OMC_PROVIDER_MODEL_PREFIXES",
+      "class": "public"
+    },
+    {
+      "name": "OMC_PROVIDER_PROXY_DIR",
       "class": "public"
     },
     {
@@ -572,6 +884,10 @@
     {
       "name": "OMC_RALPH_VERIFY_TIMEOUT_SECONDS",
       "class": "internal"
+    },
+    {
+      "name": "OMC_RALPLAN_INTENT",
+      "class": "public"
     },
     {
       "name": "OMC_RECOVERY_GATE_SPEC",
@@ -618,6 +934,14 @@
       "class": "public"
     },
     {
+      "name": "OMC_REPLAY_CYCLE_RECENT_200",
+      "class": "public"
+    },
+    {
+      "name": "OMC_REPLY_CARRY_CURSORS",
+      "class": "internal"
+    },
+    {
       "name": "OMC_REPLY_DISCORD_USER_IDS",
       "class": "internal"
     },
@@ -642,6 +966,22 @@
       "class": "internal"
     },
     {
+      "name": "OMC_REPORT_METRIC",
+      "class": "public"
+    },
+    {
+      "name": "OMC_REPO_MAP",
+      "class": "public"
+    },
+    {
+      "name": "OMC_RESEARCH_GATE",
+      "class": "public"
+    },
+    {
+      "name": "OMC_RESEARCH_MIN_RUNS",
+      "class": "public"
+    },
+    {
       "name": "OMC_ROUTING_DEFAULT_TIER",
       "class": "internal"
     },
@@ -651,6 +991,14 @@
     },
     {
       "name": "OMC_ROUTING_FORCE_INHERIT",
+      "class": "public"
+    },
+    {
+      "name": "OMC_RTK_CHECK",
+      "class": "public"
+    },
+    {
+      "name": "OMC_RULES_FOLLOW_SYMLINKS",
       "class": "public"
     },
     {
@@ -666,12 +1014,40 @@
       "class": "public"
     },
     {
+      "name": "OMC_SANDBOX",
+      "class": "public"
+    },
+    {
       "name": "OMC_SANDBOX_MODE",
       "class": "internal"
     },
     {
+      "name": "OMC_SECRETS_PROBE",
+      "class": "public"
+    },
+    {
       "name": "OMC_SECURITY",
       "class": "internal"
+    },
+    {
+      "name": "OMC_SEMANTIC_API_KEY",
+      "class": "public"
+    },
+    {
+      "name": "OMC_SEMANTIC_BASE_URL",
+      "class": "public"
+    },
+    {
+      "name": "OMC_SEMANTIC_INDEX",
+      "class": "public"
+    },
+    {
+      "name": "OMC_SEMANTIC_MODEL",
+      "class": "public"
+    },
+    {
+      "name": "OMC_SEMANTIC_PROVIDER",
+      "class": "public"
     },
     {
       "name": "OMC_SESSIONEND_CLEANUP_BUDGET_MS",
@@ -686,7 +1062,19 @@
       "class": "internal"
     },
     {
+      "name": "OMC_SESSION_OWNER_PID",
+      "class": "internal"
+    },
+    {
       "name": "OMC_SESSION_START_CONTEXT_BUDGET",
+      "class": "public"
+    },
+    {
+      "name": "OMC_SKILL_CURATOR",
+      "class": "public"
+    },
+    {
+      "name": "OMC_SKILL_STRICT_FUZZY",
       "class": "public"
     },
     {
@@ -718,7 +1106,43 @@
       "class": "internal"
     },
     {
+      "name": "OMC_SLASH_SEED_AFTER_FILTERS",
+      "class": "public"
+    },
+    {
+      "name": "OMC_SMITHERY_API_KEY",
+      "class": "public"
+    },
+    {
+      "name": "OMC_SPARKSHELL",
+      "class": "public"
+    },
+    {
       "name": "OMC_STATE_DIR",
+      "class": "public"
+    },
+    {
+      "name": "OMC_STATE_MIGRATE_REFUSE_SYMLINK_ANCESTORS",
+      "class": "public"
+    },
+    {
+      "name": "OMC_STATE_TMP_ROOTS_SENSITIVE",
+      "class": "public"
+    },
+    {
+      "name": "OMC_STOP_GATE_INACTIVE_FALLTHROUGH",
+      "class": "public"
+    },
+    {
+      "name": "OMC_STOP_GATE_STRICT_CRITIC_MATCH",
+      "class": "public"
+    },
+    {
+      "name": "OMC_SUBAGENT_QUESTIONS",
+      "class": "public"
+    },
+    {
+      "name": "OMC_SUBAGENT_REPORT_STRICT",
       "class": "public"
     },
     {
@@ -727,6 +1151,14 @@
     },
     {
       "name": "OMC_SUBAGENT_TOKEN_LIMIT",
+      "class": "public"
+    },
+    {
+      "name": "OMC_TASK_EVENTS_HEARTBEAT_MS",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_TASK_JOURNAL",
       "class": "public"
     },
     {
@@ -774,6 +1206,10 @@
       "class": "internal"
     },
     {
+      "name": "OMC_TEAM_LEADER_NUDGE_DEAD_WORKERS",
+      "class": "internal"
+    },
+    {
       "name": "OMC_TEAM_LEADER_STALE_MS",
       "class": "internal"
     },
@@ -786,8 +1222,20 @@
       "class": "internal"
     },
     {
+      "name": "OMC_TEAM_PHASE_STRICT_FAILURES",
+      "class": "public"
+    },
+    {
+      "name": "OMC_TEAM_PR_FLOW",
+      "class": "public"
+    },
+    {
       "name": "OMC_TEAM_READY_TIMEOUT_MS",
       "class": "internal"
+    },
+    {
+      "name": "OMC_TEAM_RESUME_BRANCH",
+      "class": "public"
     },
     {
       "name": "OMC_TEAM_ROLE_OVERRIDES",
@@ -810,6 +1258,10 @@
       "class": "internal"
     },
     {
+      "name": "OMC_TEAM_STACK_BASE",
+      "class": "internal"
+    },
+    {
       "name": "OMC_TEAM_START_ACK_DECISION_TIMEOUT_MS",
       "class": "internal"
     },
@@ -823,6 +1275,10 @@
     },
     {
       "name": "OMC_TEAM_STATE_ROOT",
+      "class": "public"
+    },
+    {
+      "name": "OMC_TEAM_STRICT_MANIFEST_READ",
       "class": "public"
     },
     {
@@ -864,6 +1320,18 @@
     {
       "name": "OMC_TELEGRAM_NOTIFIER_UID",
       "class": "internal"
+    },
+    {
+      "name": "OMC_TEMP_CLEANUP",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_TERM_CONTEXT_WINDOW",
+      "class": "public"
+    },
+    {
+      "name": "OMC_TERM_SESSION",
+      "class": "public"
     },
     {
       "name": "OMC_TEST_BETTER_SQLITE3_LOAD_FAILURE",
@@ -942,7 +1410,19 @@
       "class": "internal"
     },
     {
+      "name": "OMC_TEST_NODE_SQLITE_LOAD_FAILURE",
+      "class": "internal"
+    },
+    {
       "name": "OMC_TEST_REGISTRY_DIR",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_TEST_SQLITE_NO_FTS5",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_TEST_SQLITE_OPEN_BUSY",
       "class": "internal"
     },
     {
@@ -950,8 +1430,52 @@
       "class": "internal"
     },
     {
+      "name": "OMC_THINKING_VALIDATOR_CURRENT_FAMILIES",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_TODO_STOP_REASON_FIELDS",
+      "class": "public"
+    },
+    {
+      "name": "OMC_TOOLS_HTTP_ALLOW",
+      "class": "public"
+    },
+    {
+      "name": "OMC_TOOLS_HTTP_TOKEN",
+      "class": "public"
+    },
+    {
       "name": "OMC_TRUSTED_CLI_DIRS",
       "class": "public"
+    },
+    {
+      "name": "OMC_TRUST_PROJECT_SKILLS",
+      "class": "public"
+    },
+    {
+      "name": "OMC_TRUST_PROJECT_TOOLS",
+      "class": "public"
+    },
+    {
+      "name": "OMC_TTS_API_KEY",
+      "class": "public"
+    },
+    {
+      "name": "OMC_TTS_BASE_URL",
+      "class": "public"
+    },
+    {
+      "name": "OMC_TTS_CHAIN",
+      "class": "public"
+    },
+    {
+      "name": "OMC_TTS_MODEL",
+      "class": "public"
+    },
+    {
+      "name": "OMC_ULTRAGOAL_BOUNDARY_REVIEW",
+      "class": "internal"
     },
     {
       "name": "OMC_ULTRAGOAL_GOAL_MAX_TURNS",
@@ -962,7 +1486,23 @@
       "class": "internal"
     },
     {
+      "name": "OMC_ULTRAGOAL_MAX_REVIEW_BLOCKERS",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_ULTRAGOAL_MAX_STEER_GOALS",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_ULTRAGOAL_REFUSE_APPEND_AFTER_AGGREGATE",
+      "class": "internal"
+    },
+    {
       "name": "OMC_ULTRAGOAL_STRICT_GATE",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_ULTRAGOAL_STRICT_REVIEWERS",
       "class": "internal"
     },
     {
@@ -974,8 +1514,80 @@
       "class": "internal"
     },
     {
+      "name": "OMC_VOICE_LANG",
+      "class": "public"
+    },
+    {
+      "name": "OMC_VOICE_REWRITE",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_VOICE_STT_CMD",
+      "class": "public"
+    },
+    {
+      "name": "OMC_VOICE_STT_KEY",
+      "class": "public"
+    },
+    {
+      "name": "OMC_VOICE_STT_URL",
+      "class": "public"
+    },
+    {
+      "name": "OMC_VOICE_TELEGRAM",
+      "class": "public"
+    },
+    {
+      "name": "OMC_VOICE_TELEGRAM_REPLY",
+      "class": "public"
+    },
+    {
+      "name": "OMC_VOICE_TTS_WAV_CMD",
+      "class": "public"
+    },
+    {
+      "name": "OMC_WATCH",
+      "class": "public"
+    },
+    {
+      "name": "OMC_WEBCHAT",
+      "class": "public"
+    },
+    {
+      "name": "OMC_WEBCHAT_COPY_CMD",
+      "class": "public"
+    },
+    {
+      "name": "OMC_WEBCHAT_MAP_BYTES",
+      "class": "public"
+    },
+    {
+      "name": "OMC_WEBCHAT_PASTE_CMD",
+      "class": "public"
+    },
+    {
       "name": "OMC_WEBHOOK",
       "class": "internal"
+    },
+    {
+      "name": "OMC_WHATS_NEW_NOTICE",
+      "class": "public"
+    },
+    {
+      "name": "OMC_WIKI_GRAPH",
+      "class": "public"
+    },
+    {
+      "name": "OMC_WIKI_HISTORY",
+      "class": "public"
+    },
+    {
+      "name": "OMC_WORKER_BINARY_ATTEST",
+      "class": "public"
+    },
+    {
+      "name": "OMC_WORKER_DESCRIPTOR_TRUST_CHECK",
+      "class": "public"
     },
     {
       "name": "OMC_WORKER_LAUNCH_ATTEMPT_ID",

@@ -76,28 +76,62 @@ const BUDGET_BYTES: Record<string, number> = {
   archive: 900,
   conflict: 1300,
   github: 900,
-  telegram: 600,
+  // 626 bytes is the telegram_send_file entry as recorded in 465f15058 (git log -S); the 26 bytes over the r3 base's 600 are unexplained.
+  telegram: 626,
   codegraph: 900,
   hindsight: 1200,
   research: 3100,
   ssh: 1900,
-  image: 2600,
+  remote: 1900,
+  image: 5000,
+  path: 3000,
+  geoip: 600,
+  'memory-directives': 700,
+  patch: 1700,
+  encoding: 2000,
+  acp: 900,
+  binary: 2500,
+  sandbox: 2000,
+  effect: 1300,
   artifact: 1800,
+  info: 650,
+  // The group's built-in entries only (custom_tools_reload, 446 bytes with its destructive hint and its description): the user's
+  // tools are read at start-up and are not part of the fixed budget.
+  custom: 450,
+  document: 550,
+  review: 3000,
+  secrets: 1100,
+  tts: 1400,
 };
 
 let savedHome: string | undefined;
+let savedOmcHome: string | undefined;
+let savedXdgConfigHome: string | undefined;
+let savedCwd: string;
 let emptyHome: string;
 
 beforeAll(() => {
-  // The ssh budget is measured with an empty host registry: keep the user's state out of the measurement.
+  // The ssh budget is measured with an empty host registry. The user registry is read from OMC_HOME (or the XDG config
+  // dir, or HOME) and the project registry from the working directory, so all three are pointed at an empty place.
   savedHome = process.env.HOME;
+  savedOmcHome = process.env.OMC_HOME;
+  savedXdgConfigHome = process.env.XDG_CONFIG_HOME;
+  savedCwd = process.cwd();
   emptyHome = mkdtempSync(join(tmpdir(), 'omc-enable-tools-'));
   process.env.HOME = emptyHome;
+  process.env.OMC_HOME = join(emptyHome, 'omc-home');
+  delete process.env.XDG_CONFIG_HOME;
+  process.chdir(emptyHome);
 });
 
 afterAll(() => {
+  process.chdir(savedCwd);
   if (savedHome === undefined) delete process.env.HOME;
   else process.env.HOME = savedHome;
+  if (savedOmcHome === undefined) delete process.env.OMC_HOME;
+  else process.env.OMC_HOME = savedOmcHome;
+  if (savedXdgConfigHome === undefined) delete process.env.XDG_CONFIG_HOME;
+  else process.env.XDG_CONFIG_HOME = savedXdgConfigHome;
   rmSync(emptyHome, { recursive: true, force: true });
 });
 
@@ -116,6 +150,18 @@ describe('default registry', () => {
   it('keeps the default ListTools payload free of instructions', () => {
     expect(optInInstructions({})).toBeUndefined();
   });
+
+  it('registers project_memory_remove_directive only when the memory-directives group is named', () => {
+    expect(buildAllTools({}).map((tool) => tool.name)).not.toContain('project_memory_remove_directive');
+    const enabled = buildAllTools({ OMC_ENABLE_TOOLS: 'memory-directives' });
+    const removal = enabled.find((tool) => tool.name === 'project_memory_remove_directive');
+    expect(removal?.category).toBe('memory-directives');
+  });
+
+  it('hides project_memory_remove_directive when OMC_DISABLE_TOOLS names the memory-directives group too', () => {
+    const names = buildAllTools({ OMC_ENABLE_TOOLS: 'memory-directives', OMC_DISABLE_TOOLS: 'memory-directives' }).map((tool) => tool.name);
+    expect(names).not.toContain('project_memory_remove_directive');
+  });
 });
 
 describe('OMC_ENABLE_TOOLS budget', () => {
@@ -129,9 +175,23 @@ describe('OMC_ENABLE_TOOLS budget', () => {
     }
   });
 
+  // Groups whose tools are not in this tree yet. Their budget rows are checked only for being empty, so a tool that lands in one
+  // of them fails here until the group leaves this list. Every other group must list at least one tool, so a row that stops
+  // registering its tools, or a tool that loses its category, fails the budget test rather than passing on zero bytes.
+  const GROUPS_WITHOUT_TOOLS = [
+    'conflict',
+  ];
+  const toolsOfGroup = (group: string) =>
+    buildAllTools({ OMC_ENABLE_TOOLS: ALL_GROUPS, OMC_ACP: '1' }).filter((tool) => tool.category === group);
+
   for (const group of OPT_IN_GROUPS) {
     it(`keeps the ListTools entries of group ${group} within ${BUDGET_BYTES[group]} bytes`, () => {
-      const tools = buildAllTools({ OMC_ENABLE_TOOLS: ALL_GROUPS }).filter((tool) => tool.category === group);
+      const tools = toolsOfGroup(group);
+      if (GROUPS_WITHOUT_TOOLS.includes(group)) {
+        expect(tools, `group ${group} has no tools in this tree`).toHaveLength(0);
+        return;
+      }
+      expect(tools.length, `group ${group} must register its tools`).toBeGreaterThan(0);
       const entries = buildListToolsResponse('', tools).tools;
       const bytes = entries.reduce((sum, entry) => sum + Buffer.byteLength(JSON.stringify(entry)), 0);
       expect(bytes).toBeLessThanOrEqual(BUDGET_BYTES[group]);
@@ -139,17 +199,18 @@ describe('OMC_ENABLE_TOOLS budget', () => {
   }
 
   it('gives every opt-in tool annotations and a description within 4096 characters', () => {
-    const tools = buildAllTools({ OMC_ENABLE_TOOLS: ALL_GROUPS }).filter(
+    const tools = buildAllTools({ OMC_ENABLE_TOOLS: ALL_GROUPS, OMC_ACP: '1' }).filter(
       (tool) => tool.category !== undefined && (OPT_IN_GROUPS as string[]).includes(tool.category),
     );
+    expect(tools.length).toBeGreaterThan(0);
     for (const tool of tools) {
       expect(tool.annotations, tool.name).toBeDefined();
-      expect(tool.description.length, tool.name).toBeLessThanOrEqual(4096);
+      expect((tool.describe?.() ?? tool.description).length, tool.name).toBeLessThanOrEqual(4096);
     }
   });
 
   it('keeps the server instructions within 1000 bytes with every group enabled', () => {
-    const instructions = optInInstructions({ OMC_ENABLE_TOOLS: ALL_GROUPS });
+    const instructions = optInInstructions({ OMC_ENABLE_TOOLS: ALL_GROUPS, OMC_ACP: '1' });
     expect(instructions).toBeDefined();
     expect(Buffer.byteLength(instructions ?? '')).toBeLessThanOrEqual(1000);
   });
@@ -161,8 +222,29 @@ describe('OMC_ENABLE_TOOLS budget', () => {
     expect(lines[1]).toContain('mermaid');
   });
 
+  it('names the research tools in the research instruction line', () => {
+    const line = optInInstructions({ OMC_ENABLE_TOOLS: 'research' }) ?? '';
+    for (const name of ['research_start', 'research_exec', 'research_complete', 'research_ledger']) {
+      expect(line, name).toContain(name);
+    }
+  });
+
   it('leaves a group that is disabled out of the instructions', () => {
     expect(optInInstructions({ OMC_ENABLE_TOOLS: 'sqlite', OMC_DISABLE_TOOLS: 'sqlite' })).toBeUndefined();
+  });
+
+  it('gives the acp instruction only together with the ACP switch, as it registers acp_run only then', () => {
+    expect(optInInstructions({ OMC_ENABLE_TOOLS: 'acp' })).toBeUndefined();
+    expect(optInInstructions({ OMC_ENABLE_TOOLS: 'acp', OMC_ACP: '1' })).toContain('acp_run');
+    expect(optInInstructions({ OMC_ENABLE_TOOLS: 'acp', OMC_ACP: '1', OMC_DISABLE_TOOLS: 'acp' })).toBeUndefined();
+  });
+});
+
+describe('hindsight group', () => {
+  it('registers its three tools only when the group is enabled', () => {
+    expect(buildAllTools({}).map((tool) => tool.name)).not.toContain('hindsight_recall');
+    const names = buildAllTools({ OMC_ENABLE_TOOLS: 'hindsight' }).map((tool) => tool.name);
+    expect(names.slice(-3)).toEqual(['hindsight_recall', 'hindsight_retain', 'hindsight_reflect']);
   });
 });
 

@@ -26,15 +26,19 @@ import { join, dirname, isAbsolute } from 'path';
 import { homedir } from 'os';
 import { fileURLToPath } from 'url';
 import { getClaudeConfigDir } from './lib/config-dir.mjs';
+import { renewCacheOccupancy } from './lib/cache-occupancy.mjs';
 import process from 'node:process';
 import { atomicWriteFileSync, getStateFileLockFailureMessage, recoverEmergencyStateFile, withStateFileLockSync } from './lib/atomic-write.mjs';
 import { readStdin } from './lib/stdin.mjs';
 import { resolveOmcStateRoot, resolveSessionStatePathsForHook } from './lib/state-root.mjs';
 import { parseWorkflowInvocation, selectWorkflowProfile, createWorkflowState, isValidWorkflowTrackingState, isWorkflowRuntimeSupported, resolveWorkflowStagePrompt, takeWorkflowTranscriptFailure } from './lib/workflow-profile-runtime.mjs';
 import { JEV_POINTS } from './lib/jev-points.mjs';
+import { detectWorkContext, projectScanDirectory, readWorkContextMode, scanProjectFiles, workContextNoteFor } from './lib/work-context.mjs';
 import { isJevShadowOptedIn, recordJevApplied, recordJevShadow, setJevHookContext, setJevSessionId } from './lib/jev-shadow.mjs';
 import { choiceOf } from './lib/jev-answers.mjs';
+import { formatTimeEnvelope, readPromptMs, timeEnvelopeFile, writePromptMs } from './lib/time-envelope.mjs';
 import { createPrdScaffold } from './lib/ralph-startup.mjs';
+import { recordPromptShape } from './lib/plan-turn-guard.mjs';
 
 // Resolve OMC package root: CLAUDE_PLUGIN_ROOT (plugin system) or derive from this script's location
 const _omcRoot = process.env.CLAUDE_PLUGIN_ROOT ||
@@ -169,6 +173,17 @@ const MODE_MESSAGE_KEYWORDS = new Map([
   ['security-review', SECURITY_REVIEW_MESSAGE],
 ]);
 
+// Completion criteria per workflow on knowledge work (OMC_KNOWLEDGE_GATES=1). The idea follows claude-octopus (MIT),
+// .claude/skills/skill-context-detection/SKILL.md: quality gates depend on the work context. The lines are written here.
+// Only the workflows this detector emits have a line. Review keywords are spliced out before the gate runs (MODE_MESSAGE_KEYWORDS),
+// so they get none.
+const KNOWLEDGE_QUALITY_GATES = new Map([
+  ['ralplan', 'Quality gate: the plan names the deliverable, audience, sources and acceptance criteria.'],
+  ['autopilot', 'Quality gate: completion evidence is a review of the deliverable against the stated criteria, not a test run.'],
+  ['ralph', 'Quality gate: completion evidence is a review of the deliverable against the stated criteria, not a test run.'],
+  ['ultragoal', 'Quality gate: completion evidence is a review of the deliverable against the stated criteria, not a test run.'],
+]);
+
 // Extract prompt from various JSON structures
 function extractPrompt(input) {
   try {
@@ -203,7 +218,8 @@ const RALPH_GATE_BYPASS_PREFIXES = ['force:', '!'];
 const RALPH_GATE_WELL_SPECIFIED_SIGNALS = [
   /\b[\w/.-]+\.(?:ts|js|py|go|rs|java|tsx|jsx|vue|svelte|rb|c|cpp|h|css|scss|html|json|yaml|yml|toml)\b/,
   /(?:src|lib|test|spec|app|pages|components|hooks|utils|services|api|dist|build|scripts)\/\w+/,
-  /\b(?:function|class|method|interface|type|const|let|var|def|fn|struct|enum)\s+\w{2,}/i,
+  // A declaration word counts with a following name, unless the next word is prose ("let me", "type the summary").
+  /\b(?:function|class|method|interface|type|const|let|var|def|fn|struct|enum)\s+(?!(?:me|the|a|an|to|it|this|of|for|us|that|these|those|your|my|our|in|on|with|at|by|from|is|are|and|or|you|we|about)\b)\w{2,}/i,
   /\b[a-z]+(?:[A-Z][a-z]+)+\b/,
   /\b[A-Z][a-z]+(?:[A-Z][a-z0-9]*)+\b/,
   /\b[a-z]+(?:_[a-z]+)+\b/,
@@ -282,7 +298,8 @@ function isAntiSlopCleanupRequest(text) {
 
 // Skills that edit code; never auto-routed when the prompt forbids implementation.
 const CODE_EDITING_SKILLS = new Set(['ai-slop-cleaner', 'autopilot', 'ralph', 'ultragoal', 'tdd']);
-const NO_IMPLEMENT_PATTERN = /\b(?:do\s+not|don'?t|never|without)\s+(?:begin\s+|start\s+)?implement(?:ing|ation)?\b|\bno\s+(?:code\s+)?(?:changes|edits)\b|\bread[\s-]only\s+(?:review|audit|investigation)\b/i;
+// The apostrophe in "don't" may be typographic (U+2019, U+02BC) and the hyphen in "read-only" a Unicode dash (U+2010, U+2011).
+const NO_IMPLEMENT_PATTERN = /\b(?:do\s+not|don['\u2019\u02BC]?t|never|without)\s+(?:begin\s+|start\s+)?implement(?:ing|ation)?\b|\bno\s+(?:code\s+)?(?:changes|edits)\b|\bread[\s\-\u2010\u2011]only\s+(?:review|audit|investigation)\b/i;
 
 /** Review-outcome labels that appear together in seeded review instruction text. */
 const REVIEW_SEED_OUTCOME_RES = [
@@ -350,6 +367,9 @@ const ROLE_BOUNDARY_PATTERN =
 const SKILL_TRANSCRIPT_LINE_PATTERN =
   /^\s*Skill:\s+oh-my-(?:claudecode|codex):/i;
 const USER_REQUEST_LINE_PATTERN = /^\s*User request(?:\s*\([^)]*\))?:\s*$/i;
+// The template footer after a pasted request, and a typed emergency stop that ends a pasted block.
+const MAGIC_KEYWORD_FOOTER_PATTERN = /^IMPORTANT: (?:Start the \S.* workflow immediately\.|Complete ALL skills listed above in order\.)/;
+const MAGIC_BLOCK_STOP_LINE_PATTERN = /^(?:cancelomc|stopomc)[.!]?$/i;
 const SHELL_TRANSCRIPT_LINE_PATTERN = /^\s*[$%❯]\s+/;
 const GIT_DIFF_START_PATTERNS = [
   /^diff\s+--git\s+a\//,
@@ -375,10 +395,30 @@ function stripPastedCommandPayloads(text) {
   let insideMagicKeywordBlock = false;
   let magicBlockSawUserRequest = false;
   let magicBlockSawRequestPayload = false;
+  let magicBlockPayloadEnded = false;
+  let sawPastedMagicHeader = false;
   let previousLineWasUserRequest = false;
 
-  for (const line of lines) {
+  const lastFooterIndex = lines.findLastIndex((line) => MAGIC_KEYWORD_FOOTER_PATTERN.test(line.trim()));
+
+  for (const [index, line] of lines.entries()) {
     const trimmed = line.trim();
+
+    // A typed emergency stop, or the first text line after the payload's blank line, ends the pasted block.
+    // A stop that is the first payload line stays payload, as on dev: the echo of a cancel is that line.
+    // The template footer closes it silently; any other line is the user's own and stays visible.
+    // A stop that a template footer still follows is the echo of a cancel too, so it stays payload.
+    const stopLineEndsBlock = MAGIC_BLOCK_STOP_LINE_PATTERN.test(trimmed) && !(magicBlockSawUserRequest && !magicBlockSawRequestPayload) && lastFooterIndex < index;
+    if (insideMagicKeywordBlock && trimmed && (magicBlockPayloadEnded || stopLineEndsBlock)) {
+      const isTemplateFooter = magicBlockPayloadEnded && MAGIC_KEYWORD_FOOTER_PATTERN.test(trimmed);
+      insideMagicKeywordBlock = false;
+      magicBlockSawUserRequest = false;
+      magicBlockSawRequestPayload = false;
+      magicBlockPayloadEnded = false;
+      if (isTemplateFooter) {
+        continue;
+      }
+    }
 
     if (insideMagicKeywordBlock) {
       if (ROLE_BOUNDARY_PATTERN.test(trimmed)) {
@@ -402,9 +442,7 @@ function stripPastedCommandPayloads(text) {
         }
 
         if (magicBlockSawRequestPayload) {
-          insideMagicKeywordBlock = false;
-          magicBlockSawUserRequest = false;
-          magicBlockSawRequestPayload = false;
+          magicBlockPayloadEnded = true;
           sanitized.push(line);
           continue;
         }
@@ -413,10 +451,17 @@ function stripPastedCommandPayloads(text) {
       continue;
     }
 
+    // Once a pasted header is in this prompt, its template footer is pasted text wherever it sits after the block.
+    if (sawPastedMagicHeader && MAGIC_KEYWORD_FOOTER_PATTERN.test(trimmed)) {
+      continue;
+    }
+
     if (PASTED_MAGIC_KEYWORD_HEADER_PATTERN.test(line)) {
       insideMagicKeywordBlock = true;
+      sawPastedMagicHeader = true;
       magicBlockSawUserRequest = false;
       magicBlockSawRequestPayload = false;
+      magicBlockPayloadEnded = false;
       continue;
     }
 
@@ -1011,6 +1056,45 @@ function isInformationalKeywordContext(text, position, keywordLength, keywordTex
   return hasInformationalIntent;
 }
 
+// A keyword in a question asks about the mode; it does not start it. The question is the keyword's clause ending in "?"
+// or a sentence that opens with "should I", "how do I" or "do I". "can/could/would/will you ..." is a request, as in the
+// autopilot grammar, and an explicit slash or "force:" prefix still counts.
+const KEYWORD_QUESTION_START = /^\s*["'(*_`]*(?:should\s+i|how\s+do\s+i|do\s+i)\b/i;
+// The text before the keyword in its sentence is only an imperative opener: a list marker, quotes, and "use", "run" or "start".
+const IMPERATIVE_KEYWORD_HEAD = /^\s*(?:[-*+>#]+\s+)?["'(*_`]*(?:(?:use|run|start)\s+)?$/i;
+// "can you run ..." before the keyword in the same sentence, e.g. "but can you run ralph now ...".
+const KEYWORD_REQUEST_BEFORE = /\b(?:can|could|would|will)\s+you\s+(?:\S+\s+){0,3}$/i;
+// A question sentence opens with a question word or an auxiliary: "what is ...", "is ...", "does ...", "can ...".
+const KEYWORD_QUESTION_FORM = /^\s*(?:[-*+>#]+\s+)?["'(*_`]*(?:what|how|why|when|where|which|who|is|are|was|were|do|does|did|can|could|would|will|should|shall|may|might|must|has|have|had)\b/i;
+// An emergency stop that opens its line is never disabled by a question about it. Mid-sentence it is an ordinary keyword:
+// "what does cancelomc do?" asks about it.
+const EMERGENCY_STOP_KEYWORD_PATTERN = /^(?:cancelomc|stopomc)$/i;
+function isLeadingEmergencyStop(text, position, keywordLength) {
+  const { start } = getLineBounds(text, position);
+  return EMERGENCY_STOP_KEYWORD_PATTERN.test(text.slice(position, position + keywordLength)) &&
+    /^\s*(?:[-*+>#]+\s+)?["'(*_`]*$/.test(text.slice(start, position));
+}
+// Opt-in: only OMC_KEYWORD_QUESTION_GATE=1 turns the question gate on. Otherwise a keyword in a question starts its mode as on dev.
+function isQuestionAboutKeyword(text, position, keywordLength) {
+  if (process.env.OMC_KEYWORD_QUESTION_GATE !== '1') return false;
+  if (isLeadingEmergencyStop(text, position, keywordLength)) return false;
+  const { start, end } = getLineBounds(text, position);
+  const head = text.slice(start, position);
+  if (/(?:^|[\s"'(])[\/$!](?:oh-my-claudecode:|omc:)?$/i.test(head) || /\bforce:\s*$/i.test(head)) return false;
+  const sentenceHead = head.replace(/^.*[.!?]\s*/, '');
+  if (KEYWORD_REQUEST_BEFORE.test(sentenceHead)) return false;
+  // A '?' later on the line asks about the keyword. A comma or semicolon before it keeps the keyword a request, unless the
+  // sentence before the keyword is a question: "does ralph fix the bug, or is that too big?" is a question, while
+  // "ralph fix the bug, ok?" is a request. A command verb right after an imperative keyword is a request without a comma:
+  // "ralph fix the bug ok?"; "does ralph handle merge conflicts?" is a question.
+  const rest = text.slice(position + keywordLength, end);
+  const commandVerbRequest = hasLeadingCommandVerb(text, position, keywordLength) && IMPERATIVE_KEYWORD_HEAD.test(sentenceHead);
+  const questionBeforeComma = /^[^.!?,;]*\?/.test(rest);
+  const questionWithComma = KEYWORD_QUESTION_FORM.test(sentenceHead) && /^[^.!?]*\?/.test(rest);
+  const endsWithQuestion = (questionBeforeComma || questionWithComma) && !commandVerbRequest;
+  return endsWithQuestion || KEYWORD_QUESTION_START.test(sentenceHead);
+}
+
 function hasActionableKeyword(text, pattern) {
   // Strip system-generated echo blocks (persistent-mode/keyword-detector
   // outputs, Stop-hook wrappers) BEFORE searching for keywords. Otherwise
@@ -1030,7 +1114,13 @@ function hasActionableKeyword(text, pattern) {
       continue;
     }
 
-    if (isInformationalKeywordContext(searchText, match.index, match[0].length, match[0])) {
+    // With the question gate on, a line-opening emergency stop is not dropped as informational context ("stopomc it keeps looping, why is it still running?").
+    if (!(process.env.OMC_KEYWORD_QUESTION_GATE === '1' && isLeadingEmergencyStop(searchText, match.index, match[0].length)) &&
+        isInformationalKeywordContext(searchText, match.index, match[0].length, match[0])) {
+      continue;
+    }
+
+    if (isQuestionAboutKeyword(searchText, match.index, match[0].length)) {
       continue;
     }
 
@@ -1069,6 +1159,10 @@ function hasExplicitActionableKeyword(text, pattern) {
       continue;
     }
 
+    if (isQuestionAboutKeyword(searchText, match.index, match[0].length)) {
+      continue;
+    }
+
     if (!hasExplicitWorkflowInvocationContext(searchText, match.index, match[0].length, match[0])) {
       continue;
     }
@@ -1093,6 +1187,10 @@ function hasActionableRalphKeyword(text, pattern) {
     }
 
     if (isInformationalKeywordContext(searchText, match.index, match[0].length, match[0])) {
+      continue;
+    }
+
+    if (isQuestionAboutKeyword(searchText, match.index, match[0].length)) {
       continue;
     }
 
@@ -1343,6 +1441,10 @@ function hasActionableRalplanKeyword(text, pattern) {
     // match.index is relative to searchText — use searchText for all
     // downstream context lookups to keep indices aligned.
     if (isInformationalKeywordContext(searchText, match.index, match[0].length, match[0])) {
+      continue;
+    }
+
+    if (isQuestionAboutKeyword(searchText, match.index, match[0].length)) {
       continue;
     }
 
@@ -2196,6 +2298,50 @@ async function attachJevDeliveryGuardMessage(data, omcRoot) {
 }
 
 /**
+ * Time envelope (opt-in: OMC_TIME_ENVELOPE=1; the zone comes from OMC_USER_TIMEZONE). The line goes to
+ * hookSpecificOutput.additionalContext, the text the model sees. It wraps console.log as the Jev delivery
+ * guard does, so both messages land in the one JSON this hook prints. Any failure leaves the hook unchanged.
+ */
+function attachTimeEnvelope(data, omcRoot) {
+  if (process.env.OMC_TIME_ENVELOPE !== '1') return;
+  let line;
+  try {
+    const now = Date.now();
+    const stateFile = timeEnvelopeFile(omcRoot, data.session_id || data.sessionId || '');
+    const previousMs = stateFile ? readPromptMs(stateFile) : null;
+    line = formatTimeEnvelope({ now, timeZone: process.env.OMC_USER_TIMEZONE, previousMs });
+    if (stateFile) writePromptMs(stateFile, now);
+  } catch { return; }
+  const print = console.log.bind(console);
+  let added = false;
+  console.log = (...args) => {
+    if (!added && typeof args[0] === 'string') {
+      try {
+        const output = JSON.parse(args[0]);
+        if (output && typeof output === 'object' && !Array.isArray(output)) {
+          addTimeLine(output, line);
+          args[0] = JSON.stringify(output);
+          added = true;
+        }
+      } catch { /* not JSON: printed as it is */ }
+    }
+    print(...args);
+  };
+}
+
+function addTimeLine(output, line) {
+  const specific = output.hookSpecificOutput;
+  if (specific && typeof specific === 'object' && !Array.isArray(specific)) {
+    specific.additionalContext = typeof specific.additionalContext === 'string' && specific.additionalContext
+      ? `${specific.additionalContext}\n${line}`
+      : line;
+  } else {
+    output.hookSpecificOutput = { hookEventName: 'UserPromptSubmit', additionalContext: line };
+  }
+  delete output.suppressOutput;
+}
+
+/**
  * Plan attestation notice (scripts/lib/plan-attestation-guard.mjs). Off unless OMC_PLAN_ATTEST_GUARD is 1: the check returns before
  * it loads anything. The notice joins the single JSON this hook prints, as additionalContext, and is printed on its own when the
  * hook prints nothing else. It counts as told only once printed. Any failure gives no notice.
@@ -2254,6 +2400,11 @@ async function main() {
     return;
   }
 
+  // Renew this session's cache-occupancy record while its owner runs, so a foreign reader does not expire an occupied root after 30 days.
+  try {
+    if (process.env.CLAUDE_PLUGIN_ROOT) renewCacheOccupancy(process.env.CLAUDE_PLUGIN_ROOT, getClaudeConfigDir());
+  } catch { /* occupancy renewal is best-effort */ }
+
   // Team worker guard: prevent keyword detection inside team workers to avoid
   // infinite spawning loops (worker detects "team" -> invokes team skill -> spawns more workers)
   if (process.env.OMC_TEAM_WORKER) {
@@ -2270,18 +2421,64 @@ async function main() {
 
     let data = {};
     try { data = JSON.parse(input); } catch {}
+    if (process.env.OMC_HERDR_BRIDGE === '1') await import('./lib/herdr-bridge.mjs').then((m) => m.reportHerdrHook('UserPromptSubmit', data), () => {});
     await setJevHookContext(data);
     const directory = data.cwd || data.directory || process.cwd();
     const sessionId = data.session_id || data.sessionId || '';
     setJevSessionId(sessionId, data.agent_id || data.agentId);
+    if (process.env.OMC_KEEP_AWAKE === '1') {
+      try {
+        const { touchLease, deliverSystemMessage } = await import('./lib/keep-awake.mjs');
+        const notice = touchLease(sessionId, 900);
+        if (notice) deliverSystemMessage(notice);
+      } catch { /* keep-awake never breaks the hook */ }
+    }
     const omcRoot = await resolveOmcStateRoot(directory);
     await attachJevDeliveryGuardMessage(data, omcRoot);
+    attachTimeEnvelope(data, omcRoot);
+    // Opt-in plan turn guard (OMC_PLAN_TURN_GUARD=1): records the prompt before the early exits below.
+    await recordPromptShape(data);
     finishPlanAttestationNotice = await attachPlanAttestationNotice(data, omcRoot);
 
     const prompt = extractPrompt(input);
     if (!prompt) {
       console.log(JSON.stringify({ continue: true, suppressOutput: true }));
       return;
+    }
+
+    // Strip pasted system-echo blocks BEFORE any mode-keyword dispatch runs.
+    // This covers both the hasActionableKeyword() call sites AND alternative
+    // matchers (e.g. isAntiSlopCleanupRequest) that bypass it. The helper
+    // inside hasActionableKeyword also strips defensively, which stays as
+    // belt-and-suspenders.
+    const cleanPrompt = stripSystemEchoes(
+      sanitizeForKeywordDetection(prompt).toLowerCase(),
+    );
+
+    // Knowledge Work context (OMC_KNOWLEDGE_MODE=1): a note for document work, given once per session and context change.
+    // It is computed before the early-return paths (named workflows, explicit ralplan, team and ralph follow-ups), which
+    // include it in their output; its seen record is committed only when that output is emitted. A retired or /ask prompt
+    // gets no output from this hook and is not counted, so it writes no record.
+    let workContextNoteText = '';
+    let commitWorkContextNote = () => {};
+    if (process.env.OMC_KNOWLEDGE_MODE === '1' && !isRetiredSlashInvocation(prompt) && !isExplicitAskSlashInvocation(prompt)) {
+      const workContext = detectWorkContext({
+        prompt: cleanPrompt,
+        files: () => scanProjectFiles(projectScanDirectory(directory)),
+        state: readWorkContextMode(omcRoot),
+      });
+      const safeSessionId = sessionId && /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,255}$/.test(sessionId) ? sessionId : '';
+      let seenPaths = null;
+      if (safeSessionId) {
+        try {
+          seenPaths = await resolveSessionStatePathsForHook(directory, 'work-context', safeSessionId, { fileName: 'work-context-seen.json' });
+        } catch {
+          // The hook fails open: without paths the note may repeat, which is bounded by the block size.
+        }
+      }
+      const workContextNote = workContextNoteFor(seenPaths, workContext);
+      workContextNoteText = workContextNote.text;
+      commitWorkContextNote = workContextNote.commit;
     }
 
     // Named profiles are an explicit command surface. Handle them before generic
@@ -2299,7 +2496,8 @@ async function main() {
         const resumedPrompt = resumeWorkflowProfile(directory, sessionId, workflowInvocation.workflowName, omcRoot);
         if (resumedPrompt === false) throw new Error('workflow_descriptor_integrity_failed');
         if (resumedPrompt) {
-          console.log(JSON.stringify(createHookOutput(resumedPrompt)));
+          commitWorkContextNote();
+          console.log(JSON.stringify(createHookOutput(workContextNoteText + resumedPrompt)));
           return;
         }
         const workflow = selectWorkflowProfile(directory, workflowInvocation.workflowName);
@@ -2307,7 +2505,8 @@ async function main() {
         if (!stagePrompt) {
           throw new Error('Could not persist workflow state.');
         }
-        console.log(JSON.stringify(createHookOutput(stagePrompt)));
+        commitWorkContextNote();
+        console.log(JSON.stringify(createHookOutput(workContextNoteText + stagePrompt)));
       } catch (error) {
         const message = error instanceof Error ? error.message : 'Workflow activation failed.';
         console.log(JSON.stringify(createHookOutput(
@@ -2333,12 +2532,15 @@ async function main() {
     if (isExplicitRalplanSlashInvocation(prompt)) {
       const activationError = activateRalplanStartupState(directory, prompt, sessionId, omcRoot);
       if (activationError) {
+        commitWorkContextNote();
         console.log(JSON.stringify(createHookOutput(
-          `[OMC STATE ERROR] ${activationError} No ralplan state was activated.`,
+          workContextNoteText + `[OMC STATE ERROR] ${activationError} No ralplan state was activated.`,
         )));
         return;
       }
+      commitWorkContextNote();
       console.log(JSON.stringify(createHookOutput(
+        workContextNoteText +
         `[RALPLAN INIT]\n` +
         `Explicit /ralplan invoke detected during UserPromptSubmit.\n` +
         `ralplan state has been initialized immediately and marked awaiting confirmation so the stop hook will not block this startup path.\n\n` +
@@ -2346,15 +2548,6 @@ async function main() {
       )));
       return;
     }
-
-    // Strip pasted system-echo blocks BEFORE any mode-keyword dispatch runs.
-    // This covers both the hasActionableKeyword() call sites AND alternative
-    // matchers (e.g. isAntiSlopCleanupRequest) that bypass it. The helper
-    // inside hasActionableKeyword also strips defensively, which stays as
-    // belt-and-suspenders.
-    const cleanPrompt = stripSystemEchoes(
-      sanitizeForKeywordDetection(prompt).toLowerCase(),
-    );
 
     // Collect all matching keywords
     const matches = [];
@@ -2503,6 +2696,15 @@ async function main() {
     const taskSizeDetectionConfig = loadTaskSizeDetectionConfig(directory);
     const taskSizeNotice = isTaskSizeNoticeEnabled();
     const taskSizeNotes = [];
+    const taskSizeNoteCommits = [];
+    const commitTaskSizeNotes = () => {
+      for (const commit of taskSizeNoteCommits) commit();
+    };
+
+    if (workContextNoteText) {
+      taskSizeNotes.push(workContextNoteText);
+      taskSizeNoteCommits.push(commitWorkContextNote);
+    }
 
     // RALPLAN gate (issue #997), applied before task-size suppression as in the TypeScript
     // bridge: an underspecified ralph prompt is redirected to ralplan, and the heavy-mode
@@ -2732,11 +2934,13 @@ async function main() {
         });
 
         if (isTeamFollowup) {
-          console.log(JSON.stringify(createHookOutput(createSkillInvocation('team', prompt, '', directory))));
+          commitWorkContextNote();
+          console.log(JSON.stringify(createHookOutput(workContextNoteText + createSkillInvocation('team', prompt, '', directory))));
           return;
         }
         if (isRalphFollowup) {
-          console.log(JSON.stringify(createHookOutput(createSkillInvocation('ralph', prompt, '', directory))));
+          commitWorkContextNote();
+          console.log(JSON.stringify(createHookOutput(workContextNoteText + createSkillInvocation('ralph', prompt, '', directory))));
           return;
         }
 
@@ -2767,6 +2971,7 @@ async function main() {
       console.log(JSON.stringify(notes.length > 0
         ? createHookOutput(notes.join(''))
         : { continue: true, suppressOutput: true }));
+      commitTaskSizeNotes();
       return;
     }
 
@@ -2809,6 +3014,7 @@ async function main() {
         console.log(JSON.stringify(createHookOutput(
           taskSizeNotes.join('') + `[OMC STATE ERROR] ${activationError} No ${mode.name} state was activated.`,
         )));
+        commitTaskSizeNotes();
         return;
       }
     }
@@ -2832,7 +3038,26 @@ async function main() {
     if (resolved.length === 0 && additionalContextParts.length > 0) {
       if (listNotes.text) listNotes.commit();
       console.log(JSON.stringify(createHookOutput(additionalContextParts.join(''))));
+      commitTaskSizeNotes();
       return;
+    }
+
+    // Quality gate for knowledge work (OMC_KNOWLEDGE_GATES=1): a workflow started on document work names its completion
+    // criteria. The detection is the work-context function itself; when it fails, no line is added.
+    if (process.env.OMC_KNOWLEDGE_GATES === '1' && resolved.length > 0) {
+      try {
+        const workContext = detectWorkContext({
+          prompt: cleanPrompt,
+          files: () => scanProjectFiles(projectScanDirectory(directory)),
+          state: readWorkContextMode(omcRoot),
+        });
+        const gate = workContext.context === 'knowledge' && workContext.confidence !== 'low'
+          ? resolved.map((match) => KNOWLEDGE_QUALITY_GATES.get(match.name)).find(Boolean)
+          : undefined;
+        if (gate) additionalContextParts.push(`[OMC CONTEXT: knowledge]\n${gate}\n\n`);
+      } catch {
+        // Fail open: the workflow runs without the gate line.
+      }
     }
 
     if (resolved.length > 0) {
@@ -2842,6 +3067,7 @@ async function main() {
     if (additionalContextParts.length > 0) {
       if (listNotes.text) listNotes.commit();
       console.log(JSON.stringify(createHookOutput(additionalContextParts.join(''))));
+      commitTaskSizeNotes();
       return;
     }
   } catch (error) {

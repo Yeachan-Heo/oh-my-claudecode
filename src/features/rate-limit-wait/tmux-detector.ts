@@ -33,15 +33,6 @@ function isValidPaneId(paneId: string): boolean {
   return /^%\d+$/.test(paneId);
 }
 
-/**
- * Sanitize text for use in tmux send-keys command
- * Escapes single quotes to prevent command injection
- */
-function sanitizeForTmux(text: string): string {
-  // Escape single quotes by ending the quote, adding escaped quote, and reopening
-  return text.replace(/'/g, "'\\''");
-}
-
 /** Rate limit message patterns to detect in pane content */
 const RATE_LIMIT_PATTERNS = [
   /rate limit/i,
@@ -82,9 +73,13 @@ const OMC_HUD_MODE_LINE_PATTERN = /^\s*⏵⏵\s+.*\(shift\+tab to cycle\)/i;
 const SAVED_TRANSCRIPT_COMMAND_PATTERN =
   /^\s*(?:[$#%]|❯)\s*(?:cat|bat|less|more|tail|head|sed|awk)\b.*(?:hud|transcript|terminal|output|copied|\.txt)\b/i;
 
-/** Plain-language labels commonly pasted above copied terminal/HUD output. */
+/**
+ * Header line pasted above copied terminal/HUD output, such as "copied from saved terminal output:".
+ * It must be the whole line (start of line, trailing colon, words only after the phrase), so a live pane
+ * that merely mentions "Copied from src/a.ts" is not read as a saved transcript.
+ */
 const SAVED_TRANSCRIPT_LABEL_PATTERN =
-  /\b(?:copied\s+from|saved\s+terminal\s+output|terminal\s+transcript|copied\s+hud)\b/i;
+  /^\s*(?:copied\s+from(?:\s+[a-z]+)*|saved\s+terminal\s+output|terminal\s+transcript|copied\s+hud)\s*:\s*$/i;
 
 /** Rate-limit text shown by the live Claude/OMC limit screen, not arbitrary API/log output. */
 const OMC_HUD_RATE_LIMIT_SCREEN_PATTERNS = [
@@ -187,6 +182,7 @@ const LIVE_RESUME_OPTION_PATTERN =
 const LIVE_CONFIRMATION_PROMPT_PATTERN =
   /^\s*(?:enter to confirm(?:\s*·\s*esc to cancel)?|enter choice:)\s*$/i;
 const LIVE_MENU_OPTION_PATTERN = /^\s*(?:❯\s*)?(?:\[\d+\]|\d+[.)]?)\s+/;
+const LIVE_MENU_CURSOR_PATTERN = /^\s*❯/;
 const LIVE_MENU_QUESTION_PATTERN = /^\s*what (?:would you like|do you want) to do\?\s*$/i;
 const LIVE_MENU_DIVIDER_PATTERN = /^\s*[-─━═]+\s*$/;
 const LIVE_MENU_LABEL_PATTERN = /^\s*options:\s*$/i;
@@ -195,11 +191,12 @@ function isLiveMenuContextSeparator(line: string): boolean {
   return LIVE_MENU_DIVIDER_PATTERN.test(line) || LIVE_MENU_LABEL_PATTERN.test(line);
 }
 
-function hasLiveResumeMenuPrompt(lines: string[]): boolean {
+export function hasLiveResumeMenuPrompt(lines: string[]): boolean {
   const lastLine = lines.at(-1) ?? '';
   const hasConfirmation = LIVE_CONFIRMATION_PROMPT_PATTERN.test(lastLine);
   if (!hasConfirmation && !LIVE_RESUME_OPTION_PATTERN.test(lastLine)) return false;
-  let firstOptionIndex = lines.length - (hasConfirmation ? 2 : 1);
+  const lastOptionIndex = lines.length - (hasConfirmation ? 2 : 1);
+  let firstOptionIndex = lastOptionIndex;
   if (firstOptionIndex < 0 || !LIVE_MENU_OPTION_PATTERN.test(lines[firstOptionIndex] ?? '')) {
     return false;
   }
@@ -208,6 +205,10 @@ function hasLiveResumeMenuPrompt(lines: string[]): boolean {
     firstOptionIndex--;
   }
   if (!LIVE_RESUME_OPTION_PATTERN.test(lines[firstOptionIndex] ?? '')) return false;
+  // Enter confirms the highlighted option, so a cursor on any later option means option 1 is not the one chosen.
+  if (lines.slice(firstOptionIndex + 1, lastOptionIndex + 1).some((line) => LIVE_MENU_CURSOR_PATTERN.test(line))) {
+    return false;
+  }
 
   let contextIndex = firstOptionIndex - 1;
   while (contextIndex >= 0 && isLiveMenuContextSeparator(lines[contextIndex] ?? '')) {
@@ -232,7 +233,7 @@ function hasLiveResumeMenuPrompt(lines: string[]): boolean {
   return false;
 }
 
-function hasLiveWaitAndContinuePrompt(lines: string[]): boolean {
+export function hasLiveWaitAndContinuePrompt(lines: string[]): boolean {
   const promptIndex = lines.length - 1;
   if ((lines[promptIndex] ?? '').trim() !== '>') return false;
 
@@ -489,7 +490,7 @@ export function listTmuxPanes(): TmuxPane[] {
  * Returns false for dead panes, invalid pane IDs, and when tmux is unavailable.
  * Intentionally synchronous so it can be used in fire-and-forget hook paths.
  */
-export function isPaneAlive(paneId: string): boolean {
+export function isPaneAlive(paneId: string, socket?: string): boolean {
   if (!isTmuxAvailable()) {
     return false;
   }
@@ -498,7 +499,7 @@ export function isPaneAlive(paneId: string): boolean {
   }
   try {
     const result = tmuxExec(
-      ['display-message', '-t', paneId, '-p', '#{pane_dead}'],
+      onSocket(socket, ['display-message', '-t', paneId, '-p', '#{pane_dead}']),
       { stripTmux: true, stdio: 'pipe', timeout: 3000 },
     );
     return result.trim() === '0';
@@ -550,8 +551,8 @@ function capturePaneContentStrict(paneId: string, lines: number, socket?: string
   }
 }
 
-export function capturePaneContent(paneId: string, lines = 15): string {
-  return capturePaneContentStrict(paneId, lines) ?? '';
+export function capturePaneContent(paneId: string, lines = 15, socket?: string): string {
+  return capturePaneContentStrict(paneId, lines, socket) ?? '';
 }
 
 /**
@@ -574,7 +575,10 @@ export function analyzePaneContent(content: string): PaneAnalysisResult {
   // Check for Claude Code indicators. OMC HUD footer evidence only counts as a
   // Claude pane when paired with live limit-screen wording; copied HUD footers
   // next to unrelated API/log rate-limit text must not impersonate a blocked pane.
-  const hasClaudeText = CLAUDE_CODE_PATTERNS.some((pattern) => pattern.test(cleanedContent));
+  // A saved transcript (copied terminal output) names Claude Code without being a live pane.
+  const hasClaudeText =
+    !hasSavedTranscriptContext(cleanedContent) &&
+    CLAUDE_CODE_PATTERNS.some((pattern) => pattern.test(cleanedContent));
   const hasLiveOmcHud = hasLiveOmcHudEvidence(cleanedContent);
   const hasClaudeCode =
     hasClaudeText || (hasLiveOmcHud && hasOmcRateLimitScreenText(cleanedContent));
@@ -625,8 +629,9 @@ export function analyzePaneContent(content: string): PaneAnalysisResult {
  * @param lines    - Number of lines to capture from each pane
  * @param stateDir - When provided, use cursor-tracked capture (getNewPaneTail) so
  *                   repeated daemon polls only surface lines written since the last
- *                   scan. Panes with no new output are skipped, preventing stale
- *                   rate-limit messages from re-alerting after blockers are resolved.
+ *                   scan. Panes whose scrollback did not grow are skipped (viewport-only
+ *                   changes are not checked by default), preventing stale rate-limit
+ *                   messages from re-alerting after blockers are resolved.
  *                   When omitted, falls back to a plain capturePaneContent call.
  */
 export function scanForBlockedPanes(lines = 15, stateDir?: string): BlockedPane[] {
@@ -724,7 +729,7 @@ export function revalidateBlockedPanes(
  * @param paneId - The tmux pane ID
  * @returns Whether the command was sent successfully
  */
-export function sendResumeSequence(paneId: string): boolean {
+export function sendResumeSequence(paneId: string, socket?: string): boolean {
   if (!isTmuxAvailable()) {
     return false;
   }
@@ -742,7 +747,7 @@ export function sendResumeSequence(paneId: string): boolean {
 
   try {
     // Send "1" to select the first option (typically "Continue" or similar)
-    tmuxExec(['send-keys', '-t', paneId, '1', 'Enter'], {
+    tmuxExec(onSocket(socket, ['send-keys', '-t', paneId, '1', 'Enter']), {
       stripTmux: true,
       timeout: 2000,
     });
@@ -792,16 +797,10 @@ export function sendToPaneOutcome(paneId: string, text: string, pressEnter = tru
     return 'not_attempted';
   }
 
-  let sanitizedText: string;
   try {
-    sanitizedText = sanitizeForTmux(text);
-  } catch (error) {
-    console.error(`[TmuxDetector] Error sending to pane ${paneId}:`, error);
-    return 'not_attempted';
-  }
-  try {
-    // Send text with -l flag (literal) to avoid key interpretation issues in TUI apps
-    const call = tmuxCall(socket, server, ['send-keys', '-t', paneId, '-l', sanitizedText]);
+    // Send text with -l flag (literal) to avoid key interpretation issues in TUI apps.
+    // `--` ends tmux's option parsing, so text that starts with a hyphen is typed, not read as a flag.
+    const call = tmuxCall(socket, server, ['send-keys', '-t', paneId, '-l', '--', text]);
     if (call === null) return 'not_attempted';
     const printed = tmuxExec(call.args, {
       stripTmux: true,
@@ -1070,11 +1069,39 @@ function paneProviderRunning(paneId: string, socket?: string, server?: string): 
 }
 
 /**
+ * Whether the provider still runs in a pane of the server on `socket` (see paneProviderRunning): true, false for a pane
+ * that shows its shell with nothing else in the foreground or a dead pane, null when that cannot be told.
+ */
+export function providerRunningInPane(paneId: string, socket?: string): boolean | null {
+  return paneProviderRunning(paneId, socket);
+}
+
+/**
+ * Whether tmux says the pane's process has exited (`#{pane_dead}`, set by remain-on-exit). Only an explicit answer counts:
+ * a tmux error, a timeout or an unknown pane is 'unknown', never a death.
+ */
+export function paneLiveness(paneId: string, socket?: string): 'alive' | 'dead' | 'unknown' {
+  if (!isTmuxAvailable() || !isValidPaneId(paneId)) {
+    return 'unknown';
+  }
+  try {
+    const call = tmuxCall(socket, undefined, ['display-message', '-t', paneId, '-p', '#{pane_dead}']);
+    if (call === null) return 'unknown';
+    const flag = tmuxExec(call.args, { stripTmux: true, stdio: 'pipe', timeout: 3000 }).trim();
+    if (call.marker !== null && flag.includes(call.marker)) return 'unknown';
+    if (flag === '1') return 'dead';
+    return flag === '0' ? 'alive' : 'unknown';
+  } catch {
+    return 'unknown';
+  }
+}
+
+/**
  * What identifies the program that holds the pane's terminal: its process group (the foreground group of the pane's
  * terminal) and the start time of that group's leader. Two reads give the same value only while the same program runs
  * in the foreground; null when it cannot be told (dead pane, no terminal, ps unavailable).
  */
-function paneProviderIdentity(paneId: string, socket?: string, server?: string): string | null {
+export function paneProviderIdentity(paneId: string, socket?: string, server?: string): string | null {
   if (!isTmuxAvailable() || !isValidPaneId(paneId)) {
     return null;
   }

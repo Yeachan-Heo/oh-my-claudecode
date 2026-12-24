@@ -12,7 +12,7 @@ import { createHash } from 'node:crypto';
 import { lstatSync, readdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { z } from 'zod';
-import { getOmcRoot } from '../lib/worktree-paths.js';
+import { getOmcRoot, resolveSessionStateAnchor } from '../lib/worktree-paths.js';
 
 const AGENT_ID_PATTERN = /^[A-Za-z0-9_-]{1,128}$/;
 const SESSION_ID_PATTERN = /^(?!\.)[A-Za-z0-9._-]{1,200}$/;
@@ -26,6 +26,7 @@ const agentResultSchema = {
   id: z.string().optional().describe('agent_id of the subagent; omit to list the saved results'),
   session: z.string().optional().describe('Session that holds the result; needed when the id is saved in more than one session other than your own'),
   query: z.string().min(1).optional().describe('Dotted path into the first JSON of the report, e.g. items.0.n; the JSON is the whole text or a ```json block'),
+  structured: z.boolean().optional().describe('true: the value the agent yielded through agent_yield (its structured result) instead of the report text; query then reads into that value'),
   offset: z.number().int().min(0).optional().describe('Character to start from (default 0)'),
   limit: z.number().int().min(1).max(MAX_LIMIT).optional().describe('Characters to return (default 4000, at most 20000)'),
 };
@@ -41,6 +42,7 @@ interface StoredResult {
   text: string;
   bytes: number;
   sha256: string;
+  structured?: unknown;
   truncated?: unknown;
   transcript_path?: unknown;
 }
@@ -53,7 +55,7 @@ const isSessionId = (name: string): boolean => SESSION_ID_PATTERN.test(name);
 const sha256 = (text: string): string => createHash('sha256').update(text, 'utf8').digest('hex');
 
 function sessionsRoot(): string {
-  return join(getOmcRoot(process.cwd()), 'state', 'sessions');
+  return join(getOmcRoot(resolveSessionStateAnchor(process.cwd())), 'state', 'sessions');
 }
 
 function resultsDir(root: string, session: string): string {
@@ -221,7 +223,7 @@ async function agentResultHandler(args: unknown): Promise<AgentResultReply> {
   if (!parsed.success) {
     return fail(parsed.error.issues.map((issue) => `${issue.path.join('.') || 'arguments'}: ${issue.message}`).join('; '));
   }
-  const { id, session, query, offset = 0, limit = DEFAULT_LIMIT } = parsed.data;
+  const { id, session, query, structured = false, offset = 0, limit = DEFAULT_LIMIT } = parsed.data;
   const root = sessionsRoot();
   if (id === undefined) {
     if (query !== undefined) return fail('query needs id.');
@@ -235,6 +237,10 @@ async function agentResultHandler(args: unknown): Promise<AgentResultReply> {
   if ('error' in read) return fail(read.error);
 
   let text = read.record.text;
+  if (structured) {
+    if (read.record.structured === undefined) return fail(`${id} yielded no structured result.`);
+    text = JSON.stringify(read.record.structured, null, 2);
+  }
   if (query !== undefined) {
     const json = firstJson(text);
     if (!json) return fail('No JSON in the report: the text is not JSON and has no ```json block.');
@@ -251,7 +257,7 @@ async function agentResultHandler(args: unknown): Promise<AgentResultReply> {
 
 export const agentResultTool = {
   name: 'agent_result',
-  description: 'Saved final report of a subagent, by its agent_id (saved only with OMC_AGENT_RESULT=1). Returns 4000 characters from offset; the footer gives the next offset. Without id, lists the saved results. query reads one field of the JSON in the report. A report that came back through SubagentHandback holds only its closing text.',
+  description: 'Saved final report of a subagent, by its agent_id (saved only with OMC_AGENT_RESULT=1). Returns 4000 characters from offset; the footer gives the next offset. Without id, lists the saved results. query reads one field of the JSON in the report; structured: true returns the value the agent yielded through agent_yield instead of the report. A report that came back through SubagentHandback holds only its closing text.',
   schema: agentResultSchema,
   handler: async (args: unknown) => agentResultHandler(args),
 };

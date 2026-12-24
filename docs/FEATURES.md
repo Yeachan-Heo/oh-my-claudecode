@@ -10,6 +10,9 @@
 5. [Task List](#task-list)
 6. [Team Task Escalation Marker](#team-task-escalation-marker)
 7. [Provider Session Slots and the Pool Hold](#provider-session-slots-and-the-pool-hold)
+8. [PR Fleet](#pr-fleet)
+9. [Sandbox Snapshots and Forks](#sandbox-snapshots-and-forks)
+10. [Effect Journal](#effect-journal)
 
 ---
 
@@ -420,6 +423,31 @@ const entries = await readLedger(path);
 - Cells starting with a formula character are `'`-prefixed; tabs/newlines flatten; append-only, history is never rewritten
 - Vocabulary credit: pstack orch ledger (see docs/CREDITS.md)
 
+## Telegram Voice Messages
+
+A Telegram voice message that replies to a registered session message is transcribed and passed to the session as text. An idle session's reply can be sent back as a voice note. Both switches are off by default. The reply text is turned into speech text before it is read. The voice note is spoken in `voice.voiceId` from `.omc-config.json`, or in the engine default.
+
+### Variables
+
+| Variable | Default | Behavior |
+|----------|---------|----------|
+| `OMC_VOICE_LANG` | `en` | Language of the voice note text (`en` or `pl`), and the `language` sent to `OMC_VOICE_STT_URL` when no language is passed. |
+| `OMC_VOICE_TELEGRAM` | off | `1` transcribes Telegram voice messages and audio files that reply to a registered session message and injects the text as `[voice] <text>`. Needs reply listening (`OMC_REPLY_ENABLED`), `ffmpeg` and a speech recognizer (`OMC_VOICE_STT_CMD` or `OMC_VOICE_STT_URL`). Messages over 120 seconds or 20 MB are dropped; a recognizer that takes over 60 seconds is abandoned. |
+| `OMC_VOICE_TELEGRAM_REPLY` | off | `1` sends a `session-idle` reply as a Telegram voice note (OGG/Opus, replying to the text message) when the last voice message was delivered to this session within the previous 10 minutes. The voice note goes to the chat and bot of the `session-idle` Telegram config, only when that config is enabled. Needs `ffmpeg` and a file engine (`OMC_VOICE_TTS_WAV_CMD` or the platform default); without `ffmpeg` nothing is sent by voice, and the reason is written to `reply-listener.log` in the state directory. The voice note reads the same reply text as the text message, so it also needs `OMC_NOTIFY_LAST_REPLY=1`. `OMC_VOICE_REWRITE` applies to that reply text too. |
+| `OMC_VOICE_STT_CMD` | none | Argv template with `{audio_path}`; prints the text on stdout. |
+| `OMC_VOICE_STT_URL` | none | OpenAI-compatible `/v1/audio/transcriptions` endpoint. Must be `https://`, or `http://` only for `localhost`, `127.0.0.1` or `::1`; any other URL is refused before a request is sent. The response is read up to 256 KiB. |
+| `OMC_VOICE_STT_KEY` | none | Bearer token for `OMC_VOICE_STT_URL`. Never printed. |
+| `OMC_VOICE_TTS_WAV_CMD` | off; unset, the platform file form (`say -o` on macOS, `espeak-ng -w` on Linux) | Argv template that writes a WAV file, for Telegram voice notes only, with `{text_path}`, `{audio_path}` (the file to write) and `{voice}`; run without a shell. It must contain `{audio_path}`. |
+| `OMC_VOICE_REWRITE` | deterministic | `model` rewrites the reply with `claude -p --model haiku`; any failure or 8 seconds falls back to the deterministic text. |
+
+The file engine runs without `OMC_*` variables and without credential variables: any name with `KEY`, `TOKEN`, `SECRET`, `PASSWORD` or `CREDENTIALS` as an underscore-delimited segment (`*_API_KEY`, `*_TOKEN`, `AWS_SECRET_ACCESS_KEY`, `AWS_ACCESS_KEY_ID`).
+
+### Implementation
+
+- Modules: `src/notifications/telegram-voice.ts`, `src/notifications/reply-listener.ts`, `src/voice/` (`speech-text.ts`, `stt.ts`, `tts.ts`, `config.ts`).
+- The `model` variant of `OMC_VOICE_REWRITE` runs `claude` with no tools, no settings, no MCP servers, in an empty directory (on Windows through `cmd.exe`, so a `claude.cmd` shim can start), and kills its whole process group on timeout or on an over-long reply.
+- Needs `ffmpeg` and a built `dist/`.
+
 ## Jev Task-Size Configuration
 
 Optional environment variables to customize heavy-mode suppression in active task-size mode (`OMC_JEV=task-size:active`). By default, `keyword-detector.mjs` drops heavy modes (`ralph`, `autopilot`, `ralplan`) when Jev answers `small` with confidence ≥ 0.9 AND the classifier agrees or a size prefix is found. Slash commands at prompt start are never suppressed.
@@ -454,6 +482,33 @@ Optional switch for the active `model-routing` point (`OMC_JEV=model-routing:act
 - See [Model routing: what Jev sees and which calls are asked](JEV.md#model-routing-what-jev-sees-and-which-calls-are-asked) for the full behavior and the provider check
 
 ---
+
+## Knowledge Work Context
+
+`omc km on|off|auto|status` stores the work context of a project (`<omc root>/state/work-context.json`): dev, knowledge or auto. The keyword hook adds a short note for document work (research, writing, analysis) only when the switch is on. The switch is off by default and is set in the `env` block of `settings.json`:
+
+```json
+{ "env": { "OMC_KNOWLEDGE_MODE": "1" } }
+```
+
+| Variable | Default | Behavior |
+|----------|---------|----------|
+| `OMC_KNOWLEDGE_MODE` | unset | Set to `1`; only this value turns the switch on, `true` does not. While it is unset, the hook reads neither the stored mode nor the project files and adds no note. While it is set, the hook reads the stored mode and, when the prompt terms do not decide, lists the project's files (at most 500, two directory levels, dot directories and `node_modules` skipped) to choose between code and document work. |
+
+The note is a fixed block of at most 520 bytes. It names the agent roles to use for document work and asks for sources. It is given once per session, and again after a confident dev reading in that session. `omc km status` prints the stored mode and whether the switch is on.
+
+## Whats-New Decision Ledger
+
+`omc whats-new` lists switches that wait for a decision and records the answer for each one. The public API lives in `src/features/whats-new/index.ts` (types in `types.ts`, the manifest constant in `constants.ts`). The session-start notice is opt-in through `OMC_WHATS_NEW_NOTICE=1` and goes through the shipped notifications module (`src/notifications/index.ts` exports an async `whatsNewNotice` wrapper that checks the switch before lazily loading this feature, so notifications stay importable without node_modules).
+
+### API
+
+- `WHATS_NEW_MANIFEST` (`src/features/whats-new/constants.ts`): required switches, each with `id`, the `env` name and `value` written to settings, `since`, `summary`, `decision` and optional `requires`.
+- `ledgerPath()`, `readLedger(path)`, `writeLedger(path, ledger)` (`ledger.ts`): the ledger at `<global OMC state root>/features-ledger.json` holds `seenVersion` and `answered` per switch id (`on`, `off`, `later`). A missing ledger reads as version `0.0.0` with no answers; a malformed ledger throws instead of reading as empty. The persisted shape is checked with a Zod schema.
+- `buildWhatsNewReport({ manifest, ledger, currentVersion, requirementMet })` (`report.ts`): returns `offer` (required switches not answered `on`/`off`, with `new` when `since` is newer than `seenVersion`) and `blocked` (a `requires` check is missing). `defaultRequirementMet(requirement)` resolves `telegram-token` from the effective reply credentials (`getReplyListenerPlatformConfig`, top-level or event-level Telegram config).
+- `writeSwitchToUserSettings(entry, { force })` (`record.ts`): writes `env[entry.env] = entry.value` to the user's `settings.json` through `scripts/settings-merge.mjs`, keeping the first pre-change copy as `settings.json.bak`. A different existing value throws `SwitchConflictError` unless `force` is true.
+- `whatsNewNotice()` (`notice.ts`): returns `''` while `OMC_WHATS_NEW_NOTICE` is not `1` (reading no ledger), otherwise returns a one-line count of offered switches or `''` when none wait; a malformed ledger throws to the caller.
+- `whatsNewList({ json })` and `whatsNewRecord({ id, decision, force })` (`src/cli/commands/whats-new.ts`): CLI handlers for `omc whats-new [--json]` and `omc whats-new record <id> on|off|later [--force]`. Recording takes the ledger file lock across the ledger read, settings write and ledger write so concurrent sessions cannot lose an answer.
 
 ## Task List
 
@@ -535,3 +590,165 @@ starts), `provider-task.cjs` (read-only start check); operator documentation in
 - Markers of dead holders, of holders past the age limit that name no identity, and of holders whose start names another life of their pid are cleaned up by the next taker: every marker is validated on its own freshly read content at cleanup time, so the pool unlocks itself after a holder that died without its release, and the live set a taker reads back is scanned after that cleanup, so a marker published while the taker read the directory refuses it instead of being missed.
 - A marker or a slot file may name the start identity of its process (field 22 of `/proc/<pid>/stat` on Linux, the start time `ps` reports on macOS, the .NET start time ticks on Windows; null where no identity is readable): it stands until an identity read at the named pid names another start, so a recycled pid neither keeps a dead pause in force nor inherits the exemption of its previous life, and a slot of a recycled pid frees the capacity again. An identity the reader cannot read back (a probe that fails or times out, a procfs that hides the pid) proves nothing: the record is then judged by the pid alone, so a failed probe never deletes the marker of a live holder or frees the slot of a live session. A scan reads the identities of all records it judges with one probe of the platform (`startIdentities`), so the critical section under the slot lock stays within a few probe timeouts however many slots stand. Records without the field, from an older writer or a host where no identity is readable, are judged by the pid alone, and only they by the slot age limit: a record that names the start of its owner stands as long as the owner lives in that life, however old it is, so a pause held for weeks (the weekly pause the guard extends at successive resets) does not age out under a holder that keeps running.
 - The holder command (`provider-slot-hold`) is in the default blocked commands of the worker Bash guard (`guard.blockedCommands`), so a worker cannot run the holder and keep the pool blocked with a live stdin.
+
+---
+
+## Sandbox Snapshots and Forks
+
+Provider-neutral snapshots and branches for a sandbox, and the `local_worktree` provider that is the only one so far
+(`src/features/sandbox/`). The module entry point is `src/features/sandbox/index.ts`; `spi.ts` holds the record shapes
+and fidelity tiers, `local-worktree.ts` the provider, and `registry.ts` the registry file. Record shapes and tiers
+follow the loopx RFC provider-neutral-sandbox-snapshot-fork-spi-v0 (Apache-2.0).
+
+A snapshot is a checkpoint (`createCheckpoint` in `src/features/checkpoint/`): a git shadow commit published under
+`refs/omc/sandboxes/<registry key>/` that holds the tracked, modified and untracked-but-not-ignored files. A fork is a
+detached git worktree under `.omc/sandboxes/<branchIsolationId>`. Fidelity is `filesystem_only`: no process state is
+captured.
+
+### API
+
+- `createLocalWorktreeProvider(cwd)`: the provider of the repository that contains `cwd`; throws `git_failed` outside one.
+- `LOCAL_WORKTREE_HANDLE`: the repository's own worktree, the only parent a `local_worktree` snapshot is taken from.
+- `registryKeyFor(root)`, `registryPathFor(root)`: the key of a repository's registry and the path of the file, `.omc/state/sandbox/registry-<key>.json` (`key` is a digest of the toplevel, so sub-repositories that share a workspace `.omc/` never see each other's snapshots).
+- `snapshot(handle, request)`: takes a snapshot at `request.target_tier` and returns its `SandboxSnapshotDescriptor` (`snapshot_id`, `parent_sandbox_id`, `fidelity_tier`, `rootfs_digest` — the git tree id — and `byte_size`, the summed blob sizes).
+- `fork(snapshotId)`: adds a detached worktree of the snapshot and returns its `SandboxBranchHandle` (`branch_isolation_id`, `snapshot_id`, `location`, `egress_policy_id` — null, the provider enforces none — and `achieved_fidelity`).
+- `destroy(branchIsolationId)`: removes the branch's worktree and its registry entry; `false` when there was no such branch.
+- `release(snapshotId)`: drops the parent's holder; `false` when the snapshot is unknown or the parent does not hold it.
+- `list()`: the provider's `SandboxListing` — `{ snapshots, branches }` as the registry records them.
+- `FIDELITY_TIERS`, `isTierAchievable(requested, peak)`, `assertSnapshotRequest(handle, target, peak)`: the tier order `filesystem_only < filesystem_and_env < process_tree_quiesced < microvm_memory_exact` and the check that refuses a tier above the provider peak.
+- `SandboxError` with code `snapshot_not_found`, `snapshot_ambiguous`, `fidelity_unavailable`, `git_failed`, `registry_invalid`, `unsafe_branch_location`, `submodule_dirty` or `embedded_repository`.
+
+### Rules
+
+- Snapshots are held by holder tokens: `parent` once the parent takes the snapshot, `branch:<branchIsolationId>` for as long as a branch lives. A snapshot goes when its last holder is dropped, and only then is the retention ref in this worktree's namespace deleted, so one branch leaving never removes a snapshot another holder still forks from. Re-snapshotting an unchanged tree yields the same shadow commit and keeps the holders it already has.
+- Each worktree keeps its snapshots under its own ref namespace (`refs/omc/sandboxes/<registry key>/`) and never deletes the `refs/omc/checkpoints/` ref, so calling `createCheckpoint` for a sandbox does not add an entry to `omc checkpoint list`. Linked worktrees share one object database: an unchanged tree snapshotted at the same timestamp is the same shadow commit in both, and a shared ref name would let one worktree's `release` delete the commit the other still holds. The per-registry lock cannot reach across registries, so the namespace, not the lock, is what isolates them.
+- A fork whose `git worktree add` fails still cleans up: a failing `post-checkout` hook leaves the worktree registered and populated while the command exits nonzero, so the branch's checkout is removed before the error is reported and no branch record is written.
+
+The `snapshot`, `fork`, `destroy`, `release` and `list` contract and its rules are in this section; `createCheckpoint` takes an optional `refPrefix` for a caller that names its own retention namespace.
+- The checkpoint and the registry entry that holds it are made under the registry lock (`.lock` next to the registry file, `src/lib/file-lock.ts`), as is every other read-modify-write, so a concurrent `release` or `destroy` cannot delete a ref that a `snapshot` is about to register. Commands wait up to 30 seconds for the lock.
+- A snapshot id is a prefix of at least four hex characters of the short id or of the native ref. A prefix that matches more than one snapshot is `snapshot_ambiguous` rather than a guess; no match is `snapshot_not_found`.
+- The registry is validated when it is read, with a Zod schema for both record kinds: the file, both maps, every field of every snapshot descriptor and branch record, a known fidelity tier, the `local_worktree` provider id, a snapshot `native_ref` that is its key, and queued removals (commit ids for snapshot refs, and module-store relative paths plus commit ids for module pins). A record that is not fully shaped, or that names another provider, is `registry_invalid` — a clear failure instead of a crash or a record that silently drops out of `list()`. Writes go through a temporary file and a rename, so a registry file is never half written.
+- `destroy` reads the location from the registry, so it refuses (`unsafe_branch_location`) a path outside `.omc/sandboxes/`, a location that is not exactly that branch's own entry, a symlinked location, a location that resolves outside that directory after every symlink on the way is followed, and an existing checkout that belongs to another repository (a shared `.omc/`, from a workspace marker or `OMC_STATE_DIR`, holds several) — `git worktree remove --force` follows a symlink and would delete its target. Only the recorded worktree's registration is removed, also when its directory was deleted by hand: `git worktree prune` is never run, because it would also drop an unrelated checkout whose directory is temporarily unavailable. A registration is matched by resolved path, so a symlinked sandboxes directory still matches the path git registered.
+- A snapshot whose registry write fails removes the retention ref it just published, because no record holds it; a snapshot whose record already existed keeps the ref and its holders. A ref deletion that git refuses (a stale `<ref>.lock`, say) is queued in the registry (`pending_ref_removals`, native commit ids only, so an edited file cannot name another ref) and retried by the next `release` or `destroy`, so a snapshot's record and its ref never diverge permanently. Module-pin deletions that git refuses are queued the same way (`pending_module_pin_removals`) and retried; each module store is resolved and canonicalized against this repository's own `modules/` directory before any ref is written or deleted, so an edited registry cannot point a release at another repository's store. A snapshot taken again with the same tree cancels a queued deletion of its ref, and a queued entry whose commit a live record holds again is never deleted.
+- A fork materializes initialized submodules (`git submodule update --init --checkout --reference <parent module> -- <path>`, so a `submodule.<name>.update` strategy such as `none` cannot leave one empty and a module at a locally committed, unpushed revision comes from the parent's object store; the borrowed objects are then repacked into the module's own store and the alternates file is dropped, so a parent reset or prune cannot break the branch; the loop follows the captured gitlinks, so a module deleted from the checkout is not materialized, and it recurses into nested modules with their own parent store, which may be the store `git submodule deinit` leaves behind, even when the outer module had no parent copy to borrow from) before it reports success, so the branch holds the whole filesystem it claims; a submodule that cannot be fetched fails the fork and removes the checkout. A snapshot pins every captured module commit in that module's own object store (`refs/omc/sandbox/<registry key>/<commit>`, namespaced so providers of a superproject and a submodule sharing a module store never delete each other's pin) before it registers, because the superproject's shadow commit keeps only the gitlink and a parent reset or prune must not drop a module commit the snapshot still holds; the pins are kept in the snapshot record (module store relative to the repository's git directory, and commit), so the last holder drops them even for a module deinitialized meanwhile; a snapshot whose registration fails drops the pins it took. A snapshot refuses (`submodule_dirty`) while a gitlink in the captured tree has uncommitted changes, checked in every captured module recursively against a temporary index seeded from the captured tree (no assume-unchanged flags, so an edited file marked `--assume-unchanged` cannot pass as clean; skip-worktree flags are preserved for sparse checkouts) and with `--ignore-submodules=none` so a module's own `submodule.<name>.ignore` policy cannot hide a change in a nested module that the snapshot would miss, because it captures only the committed gitlink and a fork would restore content the snapshot never held — the tree is what decides, so a module added but not staged is checked too; nested declarations and gitlinks are read through each module's git directory, so a deinitialized module's retained store still snapshots; a submodule that is not initialized has no working tree to capture and is skipped. A checkpoint stages with `--sparse` in a sparse checkout, applies its exclusions while staging (so an excluded path is never visited; a symlinked state directory is excluded at the symlink, because git refuses a pathspec below one), keeps the entries the checkout leaves out of the working tree by restoring them from the real index (a materialized file, or a directory replaced by a file, is left as the worktree has it), and drops any remaining excluded entry from its temporary index by name, so a snapshot holds every tracked file with `.omc/` outside the sparse cone. A fork checks that tree out without the parent's sparse patterns (`-c core.sparseCheckout=false`), so a file the parent had materialized outside its cone is in the branch as well.
+- A nested git repository that is no declared submodule is `embedded_repository`: git stores it as a gitlink only, and a fork has no submodule declaration to materialize it, so the branch would hold an empty directory. The declarations are read from the snapshot tree (`git config --blob <tree>:.gitmodules`), so a sparse checkout that leaves `.gitmodules` out of the working tree still recognizes its modules.
+- The sandbox directory and the registry directory are left out of every snapshot, so a fork never restores another sandbox's files into its branch.
+---
+---
+
+## PR Fleet
+
+Registry of the PRs that babysit keeps moving, and escalation to a human when babysit stops on one (`src/features/pr-fleet/index.ts`). All GitHub access goes through the injected `gh` runner (`FleetContext.gh`), so the policy is testable without a network.
+
+### Configuration
+
+| Variable | Default | Behavior |
+|----------|---------|----------|
+| `OMC_FLEET` | off | The feature is on only when set to exactly `1` (`fleetEnabled(env)`). Recording and rearm refuse to run while `FleetContext.enabled` is false, before any `gh` call. |
+| `OMC_FLEET_MAX_ROUNDS` | `8` | Positive integer ceiling on recorded rounds before escalation (`readFleetSettings(env)`). Unset or empty takes the default; a malformed value throws `FleetError` instead of being guessed. |
+| `OMC_FLEET_AUTO_RELEASE_DAYS` | `3` | Positive number of days (fractions allowed) a stopped PR waits before `sweepFleetPrs` releases its `omc:takeover`; `omc:needs-human` stays. Unset or empty takes the default; a malformed value throws `FleetError` instead of being guessed. |
+
+### State
+
+The registry lives at `pr-fleet.json` in the OMC state directory passed as `FleetContext.stateDir` (normally `.omc/state/pr-fleet.json`) as `{ version: 1, prs: Record<string, FleetEntry> }`, keyed by `HOST/OWNER/REPO#pr` (`prKey`, with `github.com` as the default or `GH_HOST`-resolved host). The loader validates the registry and every entry with Zod and requires each registry key to equal `HOST/OWNER/REPO#pr` of its entry; a corrupt, non-object, array-shaped, incomplete or identity-mismatched registry throws `FleetError` rather than resetting or rewriting the round counts. Reads, changes and writes are serialized under a file lock and written atomically, so a concurrent `omc fleet` process does not lose entries.
+
+### API
+
+```typescript
+import {
+  FLEET_NEEDS_HUMAN_LABEL, // 'omc:needs-human'
+  FLEET_TAKEOVER_LABEL,    // 'omc:takeover'
+  NEEDS_HUMAN_MARKER,      // '<!-- omc-fleet needs-human -->'
+  FleetError,
+  fleetEnabled,
+  prKey,
+  readFleetSettings,
+  readFleetState,
+  recordFleetRound,
+  rearmFleetPr,
+} from './features/pr-fleet/index.js';
+
+const ctx: FleetContext = { stateDir, gh, settings: readFleetSettings(env), enabled: fleetEnabled(env), now: Date.now() };
+const entry = recordFleetRound(ctx, { repo: 'owner/repo', pr: 12, round: 1, verdict: 'progress' });
+const rearmed = rearmFleetPr(ctx, 'owner/repo', 12);
+```
+
+- `FleetVerdict` is one of `progress`, `waiting`, `ready`, `blocked`, `failed`; `blocked` and `failed` count toward the failure streak.
+- `FleetEntry` records `rounds`, `lastRound`, `lastVerdict`, `consecutiveFailures`, `takeover`, `generation` (a new id for each arm), `armedAt`, `needsHumanAt` (set before the escalation's `gh` calls), `escalationApplied` (true once the label and comment are done), `labelApplied` (the label reached GitHub, so its later removal is a rearm), `labelBaselineAt` (GitHub's time of the last needs-human label event before the stop's first add, or `null` when there was none; absent on entries written before it existed), `notifiedAt` (the comment that notified the stop; GitHub's time for an imported stop), `rearmPending` and `rearmIntentAt` (a rearm's intent, written before its label edits), `restoreTakeover` (a release's restore intent) and `releasedAt`.
+- `recordFleetRound(ctx, input)` validates the `RoundInput` with Zod before any `gh` call or state write (invalid values such as negative/non-integer rounds throw `FleetError`), finishes any persisted rearm intent first, takes the PR over on the first record (creates `omc:takeover` and `omc:needs-human` labels as needed, then adds `omc:takeover`), persists the round, and escalates once thresholds are met.
+- `rearmFleetPr(ctx, repo, pr)` clears an escalation after a person has looked at the PR: persists `rearmPending` and `rearmIntentAt` before editing labels, restores `omc:takeover` first and then removes `omc:needs-human` (a 404 is tolerated), resets `rounds` and `consecutiveFailures` to 0, clears `needsHumanAt`, `escalationApplied`, `labelApplied`, `notifiedAt`, `restoreTakeover` and `rearmPending`, and sets a new `generation` and `armedAt`. If a label edit fails or the process exits mid-rearm, a later `rearmFleetPr` or `recordFleetRound` finishes the pending rearm.
+
+### Escalation rules
+
+- Thresholds: after `OMC_FLEET_MAX_ROUNDS` records (default 8), or 3 consecutive `blocked`/`failed` rounds in a row; a non-failure verdict resets the streak.
+- Escalation adds `omc:needs-human` and posts one comment carrying `<!-- omc-fleet needs-human -->` and `<!-- omc-fleet escalation:<generation> -->`. A comment carrying the current generation's escalation marker counts for the stop whatever its date. A retry also accepts a needs-human comment with no current-generation marker only when GitHub dates it at or after that stop's label, within a small clock tolerance, so an earlier stop's comment never notifies a later one.
+- The round and the stop (`needsHumanAt`, with `escalationApplied` false) are persisted under the registry lock before the `gh` calls and stay set independently of later verdicts, so a failed or interrupted escalation retries on the next record even if the failure streak resets. `escalationApplied` is set only once the label and comment effects complete.
+- Before a stop's first label add, its `labelBaselineAt` is stored: GitHub's time of the last needs-human label event before that add. A retry keeps the stored value. A stop is dated only by a label event later than its baseline, so a label that an earlier stop left on the timeline never makes a new stop look rearmed. An entry without `labelBaselineAt` (written before the field existed) is never dated from the timeline: its stop is kept and its escalation is retried.
+- A per-PR effects lock serializes escalation and rearm GitHub calls across processes; concurrent records leave pending work to the lock holder, and a lock holding a complete payload from a dead owner is reaped immediately only once its tracked `gh` child process (published by `defaultGhRunner` to the lock's `.child` file with its PID and process-start identity) is also gone, is not a zombie, and does not have a confirmed mismatched start identity (an unavailable identity falls back to PID liveness), so a surviving child finishes before another process resumes and a reused PID cannot hold the lock. Incomplete payloads and in-flight child markers keep a 30 s grace period so a paused publisher is not preempted. `rearmFleetPr` waits for the same lock so an in-flight escalation cannot re-apply `omc:needs-human` after a rearm.
+- After a rearm, the new `generation` makes an earlier stop's marker comments stop counting, so the next escalation posts a fresh comment.
+- `listFleetPrs(ctx, repo)` lists the open PRs under `omc:takeover` with their `FleetPrState` (working, conflicting, ci-red, idle or needs-human). `sweepFleetPrs(ctx, repo)` releases at most `AUTO_RELEASE_LIMIT` (3) takeovers per run, of PRs whose stop is older than `OMC_FLEET_AUTO_RELEASE_DAYS`: it removes `omc:takeover`, keeps `omc:needs-human` and posts the `<!-- omc-fleet auto-release -->` comment. A pending rearm of a PR is finished before that PR's release is considered.
+
+---
+
+## Effect Journal
+
+One record per protected effect key under `<stateDir>/effects/<scope>/<sha256(key)>.json`, written under a cross-process
+file lock before the provider is called. A record stores the scope, the key, its binding hash, the state and the
+provider's receipt only; argument payloads are never written, and a terminal record is never changed again.
+
+### API
+
+```ts
+import { beginEffect, transitionEffect, readEffectRecord, findEffectRecordsByKey, effectRecordPath } from './features/effect-journal/index.js';
+
+beginEffect({ stateDir, scope, key, bindingSha256 }): BeginResult;
+transitionEffect({ stateDir, scope, key, bindingSha256?, to, receipt? }): TransitionResult;
+readEffectRecord(stateDir, scope, key): EffectRecord | undefined;
+findEffectRecordsByKey(stateDir, key): EffectRecord[];
+effectRecordPath(stateDir, scope, key): string;
+```
+
+- `BeginResult.status` is `created`, `existing` or `binding_conflict`; `TransitionResult.status` is `updated`,
+  `unchanged` or `binding_conflict`.
+- `beginEffect` writes the `intent` record or returns the record that already holds the key. The same key with another
+  binding is reported as `binding_conflict` and nothing is written.
+- The owner command (which has no binding) omits `bindingSha256` on `transitionEffect`. A record with another binding is
+  left alone and reported as `binding_conflict`.
+
+### States and transitions
+
+`intent → dispatched → accepted | rejected | no_change | outcome_unknown`, and `outcome_unknown → accepted | rejected |
+no_change`. `intent` is written only by `beginEffect`. A terminal transition needs a receipt whose `decision` is that
+state, and a non-terminal state takes no receipt; `accepted`, `rejected` and `no_change` never change again, so a replay
+returns the stored decision and receipt.
+
+While one caller holds the accept fence of a record (`<record>.accept.lock`, beside the record file), another caller of the same key does not query the provider and does not move the record: it returns the stored outcome. While the accept runs on a dispatched record it returns `outcome_unknown`; while the record is still in intent it returns `outcome_unknown` with a message to retry. The fence is never taken from a live holder. A fence whose holder is gone (its PID is dead, or another process has taken the PID, judged by the start identity the fence records) is reclaimed after two provider rounds (the timeout plus the kill grace each). A taken PID cannot be told on Windows, where no start identity is recorded, nor on Linux across PID namespaces or with an unreadable namespace: there the live PID keeps the fence. That age is a heuristic, not a guarantee: only the parent ends the provider tree, so a detached provider child can still run after the fence is reclaimed.
+
+A scope is canonical lower case, matches `[a-z0-9][a-z0-9_-]*` (no dots, which Windows would strip) and is not a Win32
+device name (`con`, `nul`, `com1` and so on), so two scopes cannot share a directory on a case-insensitive filesystem.
+A key is a string without unpaired UTF-16 surrogates: a lone surrogate would encode as U+FFFD and alias another key's
+record, so it is refused.
+
+### Usage example
+
+```ts
+const begun = beginEffect({ stateDir, scope: 'release', key: 'tag-v1', bindingSha256 });
+if (begun.status === 'binding_conflict') throw new Error('the key is bound to another effect');
+
+// A retry may find the record left at any earlier step of this same effect.
+const state = begun.record.state;
+if (state === 'intent') {
+  transitionEffect({ stateDir, scope: 'release', key: 'tag-v1', bindingSha256, to: 'dispatched' });
+}
+if (state === 'intent' || state === 'dispatched' || state === 'outcome_unknown') {
+  transitionEffect({
+    stateDir,
+    scope: 'release',
+    key: 'tag-v1',
+    bindingSha256,
+    to: 'accepted',
+    receipt: { decision: 'accepted', receipt_id, projection, source: 'provider' },
+  });
+}
+// accepted, rejected and no_change are terminal: read the stored receipt instead of moving the record again.
+```
