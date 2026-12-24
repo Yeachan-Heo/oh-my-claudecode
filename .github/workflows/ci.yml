@@ -76,6 +76,37 @@ jobs:
       - name: Run subagent-lock performance test
         run: npm exec vitest -- run tests/perf/subagent-lock.bench.ts --fileParallelism=false --maxWorkers=1
 
+  browser-launcher:
+    # The browser launcher needs Node.js 22 or newer (scripts/lib/browser-session.mjs). The `test` job runs on Node 20,
+    # where the suites that spawn the launcher are skipped, so this job runs that file on Node 22.
+    name: Browser launcher (Node 22)
+    if: github.event_name != 'push' || github.ref_type != 'tag'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+
+      - name: Install dependencies
+        run: npm ci
+
+      # The live test (CHROME_PATH) is skipped when no Chrome is named. This step names the runner's Chrome and fails the job
+      # when it is missing, so the live test cannot be skipped in silence.
+      - name: Name Chrome for the live browser test
+        run: |
+          test -x /usr/bin/google-chrome
+          echo "CHROME_PATH=/usr/bin/google-chrome" >> "$GITHUB_ENV"
+
+      - name: Run browser launcher suites
+        run: npx vitest run tests/scripts/browser-mcp.test.ts
+
   test-windows:
     name: Test (Windows path suite)
     if: github.event_name != 'push' || github.ref_type != 'tag'
@@ -129,6 +160,8 @@ jobs:
           src/hooks/rules-injector/finder-github-instructions.test.ts
           src/__tests__/windows-prompt-hook-runner.test.ts
           src/__tests__/provider/advisor.test.mjs
+          src/__tests__/provider/settings.test.mjs
+          src/__tests__/png-resize.test.ts
           src/__tests__/run-cjs-generic-timeout.test.ts
           src/__tests__/run-cjs-windows-stdio-contract.test.ts
           src/__tests__/release-boundary.test.ts
@@ -141,12 +174,21 @@ jobs:
           src/utils/__tests__/windows-search.test.ts
           tests/statechart/native-suite.test.ts
           tests/statechart/windows-smoke.test.ts
+          src/__tests__/global-node-modules.test.ts
+          src/cli/commands/__tests__/doctor-grep-context.test.ts
+          src/cli/commands/__tests__/doctor-grep-context-napi.test.ts
 
       - name: Run Windows legacy state-lock tests
         run: >-
           npx vitest run --fileParallelism=false
           src/lib/__tests__/atomic-write.test.ts
           -t "legacy.*lock"
+
+      # The nested-snapshot case has a file of its own: the rest of local-worktree.test.ts uses mkfifo and symlinks.
+      - name: Run Windows sandbox nested-snapshot test
+        run: >-
+          npx vitest run --fileParallelism=false
+          src/features/sandbox/__tests__/local-worktree-nested-snapshot.test.ts
 
   native-fusion:
     name: Native fusion (Node ${{ matrix.node }}, ${{ matrix.os }})
@@ -253,7 +295,11 @@ jobs:
       - name: Setup Node.js
         uses: actions/setup-node@v4
         with:
-          node-version: '20'
+          # better-sqlite3 12.10+ ships no Node 20 prebuild, so `npm ci` compiles it with node-gyp. On Windows that
+          # source build spent 12.5 of this job's 15 minutes and the run was cancelled mid-install; the restore suites
+          # only need the binding present, not built from source. Node 20 source-build coverage stays in Test
+          # (Windows path suite) and Native fusion (Node 20, windows-2022).
+          node-version: '24'
           cache: 'npm'
 
       - name: Install dependencies
@@ -294,6 +340,10 @@ jobs:
 
       - name: Install dependencies
         run: npm ci
+
+      # The shipping gate requires bridge/repo-map-refresh.cjs; it is gitignored, so a clean checkout builds it here.
+      - name: Generate repo map refresh bundle
+        run: node scripts/build-repo-map-refresh.mjs
 
       - name: Verify committed plugin shipping surface
         run: npm run plugin:shipping:verify
@@ -605,6 +655,9 @@ jobs:
           git cat-file -e HEAD:.github/release-body.md
           test -s .github/release-body.md
           cp .github/release-body.md "$RUNNER_TEMP/release-notes.md"
+
+      - name: Generate repo map refresh bundle
+        run: node scripts/build-repo-map-refresh.mjs
 
       - name: Verify plugin shipping surface
         run: npm run plugin:shipping:verify

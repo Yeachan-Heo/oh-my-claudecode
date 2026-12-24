@@ -52,11 +52,15 @@ export interface IngressQueue {
   due(now: number, limit?: number): IngressRow[];
   markDone(id: number): void;
   markFailed(id: number, error: string, now: number): IngressRow;
+  markDead(id: number, error: string): void;
   resubmit(id: number, now: number): boolean;
   listDead(): IngressRow[];
   countByState(): Record<IngressState, number>;
   close(): void;
 }
+
+/** `delivered`: the reply reached the pane. `retry`: nothing reached it, a later attempt may deliver. `dead`: it may have reached the pane, so it is never retried. */
+export type DeliveryOutcome = "delivered" | "retry" | "dead";
 
 export interface DrainResult {
   delivered: number;
@@ -129,6 +133,7 @@ export function openIngressQueue(file: string): IngressQueue {
   const updateFailure = db.prepare(
     "UPDATE ingress SET attempts = ?, last_error = ?, state = ?, next_at = ? WHERE id = ?",
   );
+  const markDeadStmt = db.prepare("UPDATE ingress SET state = 'dead', attempts = attempts + 1, last_error = ? WHERE id = ?");
   const resubmit = db.prepare(
     "UPDATE ingress SET state = 'pending', attempts = 0, last_error = NULL, next_at = ? WHERE id = ? AND state = 'dead'",
   );
@@ -166,6 +171,9 @@ export function openIngressQueue(file: string): IngressQueue {
     markFailed(id, error, now) {
       return recordFailure(id, error, now);
     },
+    markDead(id, error) {
+      markDeadStmt.run(error, id);
+    },
     resubmit(id, now) {
       return resubmit.run(now, id).changes > 0;
     },
@@ -184,26 +192,29 @@ export function openIngressQueue(file: string): IngressQueue {
 }
 
 /**
- * Delivers every due row once. `deliver` returns true when the reply reached the pane;
- * a false result or a throw counts as a failed attempt for that row.
+ * Delivers every due row once. `deliver` returns the outcome for the row; `retry`, and a throw, count as a failed
+ * attempt, and `dead` moves the row to dead without another attempt.
  */
 export async function drainIngress(
   queue: IngressQueue,
-  deliver: (row: IngressRow) => Promise<boolean>,
+  deliver: (row: IngressRow) => Promise<DeliveryOutcome>,
   now: () => number = Date.now,
 ): Promise<DrainResult> {
   const result: DrainResult = { delivered: 0, failed: 0 };
   for (const row of queue.due(now())) {
-    let delivered = false;
+    let outcome: DeliveryOutcome = "retry";
     let error = "delivery returned false";
     try {
-      delivered = await deliver(row);
+      outcome = await deliver(row);
     } catch (caught) {
       error = redactTokens(caught instanceof Error ? caught.message : String(caught));
     }
-    if (delivered) {
+    if (outcome === "delivered") {
       queue.markDone(row.id);
       result.delivered++;
+    } else if (outcome === "dead") {
+      queue.markDead(row.id, "not injected, not retried");
+      result.failed++;
     } else {
       queue.markFailed(row.id, error, now());
       result.failed++;

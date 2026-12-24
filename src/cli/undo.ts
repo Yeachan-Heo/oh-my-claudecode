@@ -23,6 +23,18 @@ function refuse(message: string): UndoResult {
   return { code: 1, message };
 }
 
+/**
+ * Whether an ancestor directory of `path` is untracked: a file (ignored or not) at that name, or a nested repository, which git
+ * lists as `name/`. A reset writing `path` would replace that entry.
+ */
+function hasUntrackedAncestor(path: string, untracked: ReadonlySet<string>): boolean {
+  for (let slash = path.indexOf('/'); slash > 0; slash = path.indexOf('/', slash + 1)) {
+    const ancestor = path.slice(0, slash);
+    if (untracked.has(ancestor) || untracked.has(`${ancestor}/`)) return true;
+  }
+  return false;
+}
+
 /** Undo the HEAD commit when it is an automatic turn commit; with yes false, only report what would be undone. */
 export function undoLastAutoCommit(cwd: string, options: { yes: boolean }): UndoResult {
   let root: string;
@@ -57,14 +69,28 @@ export function undoLastAutoCommit(cwd: string, options: { yes: boolean }): Undo
   }
 
   // The reset writes the files of HEAD~1 over the working tree: an untracked file at one of those paths would be lost.
-  const untracked = new Set(git(root, ['ls-files', '--others', '--exclude-standard', '-z']).split('\0').filter(Boolean));
+  // Ignored files count too: the reset writes over them as well.
+  // On a case-insensitive repository (core.ignorecase=true) names that differ only in case are one file: they are compared folded.
+  let ignoreCase = false;
+  try {
+    ignoreCase = git(root, ['config', '--bool', '--get', 'core.ignorecase']) === 'true';
+  } catch {
+    // Unset: names are compared as they are.
+  }
+  const fold = (path: string) => (ignoreCase ? path.toLowerCase() : path);
+  const untracked = new Set(git(root, ['ls-files', '--others', '-z']).split('\0').filter(Boolean).map(fold));
+  // Directories above untracked files: a file of HEAD~1 at such a path would replace the directory.
+  const untrackedDirs = new Set<string>();
+  for (const path of untracked) {
+    for (let slash = path.indexOf('/'); slash > 0; slash = path.indexOf('/', slash + 1)) untrackedDirs.add(path.slice(0, slash));
+  }
   let previous: string[];
   try {
     previous = git(root, ['ls-tree', '-r', '-z', '--name-only', 'HEAD~1']).split('\0').filter(Boolean);
   } catch {
     return refuse('HEAD has no parent commit to return to; undo refused');
   }
-  const overwritten = previous.filter((path) => untracked.has(path));
+  const overwritten = previous.filter((path) => untracked.has(fold(path)) || untrackedDirs.has(fold(path)) || hasUntrackedAncestor(fold(path), untracked));
   if (overwritten.length > 0) {
     return refuse(`untracked file(s) would be overwritten by undo: ${overwritten.join(', ')}`);
   }
@@ -75,7 +101,7 @@ export function undoLastAutoCommit(cwd: string, options: { yes: boolean }): Undo
   }
 
   const checkpoint = createCheckpoint(root, 'pre-undo');
-  git(root, ['reset', '--hard', 'HEAD~1']);
+  git(root, ['reset', '--hard', '--no-recurse-submodules', 'HEAD~1']);
   return { code: 0, message: `Undid ${short} "${subject}". Pre-undo checkpoint: ${checkpoint}.` };
 }
 

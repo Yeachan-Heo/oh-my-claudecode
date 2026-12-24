@@ -56,8 +56,9 @@ export async function runImessageSetup(input: SetupInput): Promise<SetupResult> 
   const missing: string[] = [];
   try {
     await input.loadSdk();
-  } catch {
-    missing.push('the Photon iMessage SDK (npm package @photon-ai/advanced-imessage)');
+  } catch (error) {
+    const reason = error instanceof Error ? error.message : String(error);
+    missing.push(`the Photon iMessage SDK (npm package @photon-ai/advanced-imessage): ${reason}`);
   }
   if (!project && !line) {
     missing.push('PHOTON_PROJECT_ID and PHOTON_PROJECT_SECRET, or PHOTON_IMESSAGE_ADDRESS and PHOTON_IMESSAGE_TOKEN');

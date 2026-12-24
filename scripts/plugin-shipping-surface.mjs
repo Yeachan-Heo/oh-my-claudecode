@@ -19,6 +19,8 @@ const MODULE_EXTENSIONS = new Set(['.js', '.cjs', '.mjs']);
 const DECLARATION_EXTENSION = '.d.ts';
 const RESOLVABLE_EXTENSIONS = ['.js', '.cjs', '.mjs', '.json', '.d.ts'];
 const OPTIONAL_BRIDGE_PAYLOADS = Object.freeze([
+  'bridge/channel-mcp.cjs',
+  'bridge/session-coordinator-mcp.cjs',
   'bridge/gyoshu_bridge.py',
   'bridge/run-mcp-server.sh',
 ]);
@@ -241,6 +243,7 @@ function collectManifestEntrypoints(root) {
 
   if (existsSync(join(root, 'scripts', 'setup-claude-md.sh'))) paths.add('scripts/setup-claude-md.sh');
   if (existsSync(join(root, 'scripts', 'lib', 'config-dir.sh'))) paths.add('scripts/lib/config-dir.sh');
+  if (existsSync(join(root, 'scripts', 'research_runner.py'))) paths.add('scripts/research_runner.py');
   for (const path of OPTIONAL_BRIDGE_PAYLOADS) if (existsSync(join(root, path))) paths.add(path);
   return { paths, pluginJson };
 }

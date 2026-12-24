@@ -144,7 +144,7 @@ describe("decideAdapterMessage", () => {
     expect(decision.action).toBe("route");
     if (decision.action === "route") {
       expect(decision.match.paneId).toBe("%7");
-      expect(decision.match.key).toBe("fake-chat:c1");
+      expect(decision.match.key).toBe("route:0:fake-chat:c1:thread=:pane=%7|fake-chat:c1");
     }
   });
 

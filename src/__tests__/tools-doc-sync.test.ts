@@ -16,6 +16,7 @@ const doc = readFileSync(join(PROJECT_ROOT, 'docs/TOOLS.md'), 'utf-8');
 const SAVED = process.env.OMC_TASK_LIST;
 const SAVED_ENABLE = process.env.OMC_ENABLE_TOOLS;
 const SAVED_WIKI_GRAPH = process.env.OMC_WIKI_GRAPH;
+const SAVED_SEMANTIC = process.env.OMC_SEMANTIC_INDEX;
 
 async function loadRegistry(taskList: string | undefined, enableTools?: string, wikiGraph?: string) {
   if (taskList === undefined) delete process.env.OMC_TASK_LIST;
@@ -35,11 +36,14 @@ afterEach(() => {
   else process.env.OMC_ENABLE_TOOLS = SAVED_ENABLE;
   if (SAVED_WIKI_GRAPH === undefined) delete process.env.OMC_WIKI_GRAPH;
   else process.env.OMC_WIKI_GRAPH = SAVED_WIKI_GRAPH;
+  if (SAVED_SEMANTIC === undefined) delete process.env.OMC_SEMANTIC_INDEX;
+  else process.env.OMC_SEMANTIC_INDEX = SAVED_SEMANTIC;
   vi.resetModules();
 });
 
 describe('docs/TOOLS.md', () => {
-  it('has a tool heading for every registered tool and no other, with OMC_TASK_LIST=1, every opt-in group and graph mode enabled', async () => {
+  it('has a tool heading for every registered tool and no other, with OMC_TASK_LIST=1, OMC_SEMANTIC_INDEX=1, every opt-in group and graph mode enabled', async () => {
+    process.env.OMC_SEMANTIC_INDEX = '1';
     const registry = await loadRegistry('1', OPT_IN_GROUPS.join(','), '1');
     const documented = [...doc.matchAll(/^#### `([a-z_0-9]+)`$/gm)].map((m) => m[1]).sort();
     const registered = registry.allTools.map((t) => t.name).sort();
@@ -51,6 +55,15 @@ describe('docs/TOOLS.md', () => {
     const withTaskList = (await loadRegistry('1')).allTools.map((t) => t.name);
     expect(doc).toContain('exposes its tools by default, with one more when `OMC_TASK_LIST=1` is set');
     expect(withTaskList.filter((name) => !byDefault.includes(name))).toEqual(['task_list']);
+  });
+
+  it('gives every row of the memory index table the same cells as its header', () => {
+    const start = doc.indexOf('### Memory index');
+    const end = doc.indexOf('## Task List', start);
+    expect(start).toBeGreaterThan(-1);
+    const rows = doc.slice(start, end).split('\n').filter((line) => line.startsWith('|'));
+    expect(rows.length).toBeGreaterThan(2);
+    for (const row of rows) expect(row.split('|'), row).toHaveLength(4);
   });
 
   it('lists every OMC_DISABLE_TOOLS group in the disabling table', () => {

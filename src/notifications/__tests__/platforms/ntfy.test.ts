@@ -161,6 +161,28 @@ describe("ntfy inbound", () => {
     expect(log).toHaveBeenCalledWith(expect.stringContaining("OMC_NTFY_TOKEN"));
   });
 
+  it("reconnects before the first message with the start time as since, so a gap before it loses nothing", async () => {
+    const controller = new AbortController();
+    const urls: string[] = [];
+    const fetchImpl = vi.fn(async (url: string) => {
+      urls.push(url);
+      if (urls.length === 1) return streamResponse([]);
+      controller.abort();
+      return streamResponse([]);
+    });
+    await runNtfyInbound({
+      settings,
+      signal: controller.signal,
+      log: () => {},
+      fetchImpl: fetchImpl as unknown as typeof fetch,
+      sleep: async () => {},
+      onMessage: () => {},
+    });
+    expect(urls).toHaveLength(2);
+    expect(urls[0]).toMatch(/\/omc-topic\/json\?since=\d+$/);
+    expect(urls[1]).toBe(urls[0]);
+  });
+
   it("reconnects from the last message it saw, so a message published during a gap is not lost", async () => {
     const controller = new AbortController();
     const received: string[] = [];

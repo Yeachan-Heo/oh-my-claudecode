@@ -261,8 +261,9 @@ function publishJson(path, value, stillCurrent, env = process.env) {
 // Narrow masking for the task texts: the full secret masking of the shell checks also hides long words and plain "name: value"
 // pairs, which destroys task names ("Passed: 26 tests"). Here: private key blocks (PEM, PGP, SSH2), known key prefixes, a Bearer token,
 // and the value after "=" or ":" only when a segment of the name (split by _ . -) is KEY, TOKEN, SECRET, PASS (PASSWD, PASSWORD) or PWD.
+// The private key blocks, masked before the split rule reads a value after a name (see maskListText).
+const LIST_PRIVATE_KEY = /(-{4,5} ?BEGIN (?:[A-Z0-9]+[ -])*PRIVATE KEY(?: BLOCK)? ?-{4,5})[\s\S]*?(-{4,5} ?END (?:[A-Z0-9]+[ -])*PRIVATE KEY(?: BLOCK)? ?-{4,5}|$)/g;
 const LIST_SECRET_RULES = [
-  [/(-{4,5} ?BEGIN (?:[A-Z0-9]+[ -])*PRIVATE KEY(?: BLOCK)? ?-{4,5})[\s\S]*?(-{4,5} ?END (?:[A-Z0-9]+[ -])*PRIVATE KEY(?: BLOCK)? ?-{4,5}|$)/g, '$1***'],
   // The prefixes below are read behind an underscore too (`env_<key>`): a word boundary sees no start there, a character that is no letter or digit does.
   [/(?<![A-Za-z0-9])(sk-(?:ant-)?)[A-Za-z0-9_-]{8,}/g, '$1***'],
   [/(?<![A-Za-z0-9])(gh[pousr]_)[A-Za-z0-9_]{8,}/g, '$1***'],
@@ -311,8 +312,9 @@ function maskAssignments(text) {
 // names, so a word that only contains one (`Keys:`, `Passed:`, `monkey:`) names no secret, as in maskAssignments. The line has no value after its separator.
 const SEGMENT_NAME = new RegExp(String.raw`(?<![A-Za-z0-9_.-])(?:[A-Za-z0-9_.-]*[_.-])?(?:key|token|secret|pass|passwd|password|pwd)(?![A-Za-z0-9])[A-Za-z0-9_.-]*["'\]]*[^\S\n]*[:=](?![^\S\n]*(?:[^\s"'&;|)]|\\*["'][^\S\n]*\S))`, 'i');
 export function maskListText(text) {
-  // A value on the line after a whole secret name is read before the other rules (the split rule of scripts/lib/jev-mask.mjs).
-  let s = maskSplitValues(String(text ?? ''), SEGMENT_NAME);
+  // The key blocks first, then a value on the line after a whole secret name (the split rule of scripts/lib/jev-mask.mjs), where a key
+  // header is no value (the rule skips it).
+  let s = maskSplitValues(String(text ?? '').replace(LIST_PRIVATE_KEY, '$1***$2'), SEGMENT_NAME);
   for (const [re, to] of LIST_SECRET_RULES) s = s.replace(re, to);
   return maskAssignments(s);
 }
@@ -1132,10 +1134,11 @@ export const JOURNAL_PRUNE_EVERY = 1000;
 const JOURNAL_RECORD = /^\d{12}\.json$/;
 const DAY_MS = 24 * 3600 * 1000;
 
+// The floor of a retention variable: the default when unset, null when it is not a whole number of 0 or more (pruneJournal then removes nothing).
 function retainFloor(value, fallback) {
   if (value === undefined || value === '') return fallback;
   const n = Number(value);
-  return Number.isInteger(n) && n >= 0 ? n : fallback;
+  return Number.isInteger(n) && n >= 0 ? n : null;
 }
 
 // The time a record was written (its ts); NaN when the file cannot be read, which leaves it to the rows floor and the age floor alike.
@@ -1146,6 +1149,11 @@ const recordTime = (path) => {
 export function pruneJournal(env = process.env, now = Date.now()) {
   const days = retainFloor(env.OMC_TASK_JOURNAL_RETAIN_DAYS, 7);
   const rows = retainFloor(env.OMC_TASK_JOURNAL_RETAIN_ROWS, 100000);
+  if (days === null || rows === null) {
+    const reason = `OMC_TASK_JOURNAL_RETAIN_DAYS=${env.OMC_TASK_JOURNAL_RETAIN_DAYS ?? ''} OMC_TASK_JOURNAL_RETAIN_ROWS=${env.OMC_TASK_JOURNAL_RETAIN_ROWS ?? ''} is not a whole number of 0 or more`;
+    storeEvent('journal_prune_failed', journalDir(env), env, { reason });
+    return 0;
+  }
   if (days === 0 && rows === 0) return 0;
   const dir = journalDir(env);
   try {
@@ -1177,12 +1185,34 @@ export const journalHead = (env = process.env) => readJournalSeq(join(journalDir
 // The records after the checkpoint `since` (oldest first, at most `limit`), for the readers of the journal. A checkpoint below the oldest
 // retained record is refused (truncated: true, with the window): a pruned journal is never handed over as if it were whole. The record
 // since+1 must be on disk whenever a number above since has been assigned, so a journal with no record left at all is truncated too.
-// `floor` is the oldest number still on disk (0 when none), `head` the highest number ever assigned.
+// `head` is the highest number assigned (journal/seq), or the highest number on disk when a listing shows a higher one. `floor` is the oldest number still on disk, known when the directory was listed
+// (null when the records were read in order without a listing). `hole` names a listed record that cannot be read, or a number missing at or below the head (journal/seq): the batch ends before it.
 export function readJournal(since, limit, env = process.env) {
   const dir = journalDir(env);
-  // The seq is read before the listing: a record is linked before the seq that names it is written, so every number up to the head is
-  // listed when the head was read first. A head read after the listing could name a record the listing missed.
+  // The seq is read before any record: a record is linked before the seq that names it is written, so every number up to the head is on disk
+  // when the head was read first. A number above the head may still be in flight.
   const head = readJournalSeq(join(dir, 'seq'));
+  // The catch-up reads one record per number, in order. The directory is listed only when a number is missing or cannot be read.
+  const records = [];
+  let next = since + 1;
+  let stop = 'limit';
+  while (records.length < limit) {
+    const { record, broken } = readRecord(join(dir, `${String(next).padStart(12, '0')}.json`));
+    if (!record) {
+      stop = broken ? 'broken' : 'missing';
+      break;
+    }
+    records.push(record);
+    next += 1;
+  }
+  // A number missing above the head is a write in flight: the batch ends before it, and the next read returns it.
+  // The head is never below the last record returned: a record above a seq that lags behind it is served under the number it has.
+  if (stop === 'limit' || (stop === 'missing' && records.length > 0 && next > head)) return { truncated: false, since, floor: null, head: Math.max(head, next - 1), records };
+  return readListed(dir, since, limit, head);
+}
+
+// The listing of the journal: the checkpoint against the window, and the first number that is not there. Used when a number is missing or unreadable.
+function readListed(dir, since, limit, head) {
   let names = [];
   try { names = readdirSync(dir).filter((n) => JOURNAL_RECORD.test(n)).sort(); } catch { /* no journal yet */ }
   const numberOf = (name) => Number(name.slice(0, 12));
@@ -1192,9 +1222,18 @@ export function readJournal(since, limit, env = process.env) {
   // A checkpoint above the head is a journal that was wiped or restored: the numbering restarted, so the reader resyncs.
   if (since > top || (since < top && (floor === 0 || since + 1 < floor))) return { truncated: true, since, floor, head: top, records: [] };
   const records = [];
+  let next = since + 1;
   for (const name of names) {
     if (numberOf(name) <= since) continue;
     if (records.length >= limit) break;
+    // A number the listing does not show is a write in flight when it is above the head read before the listing: the batch stops before it, and
+    // the next read returns it. At or below the head it is gone for good (removed, or a partly restored journal): a hole, as an unreadable record is.
+    if (numberOf(name) !== next) {
+      if (next > head) break;
+      if (records.length === 0) return { truncated: true, since, floor: numberOf(name), head: top, records: [] };
+      return { truncated: false, since, floor, head: top, records, hole: next };
+    }
+    next += 1;
     const { record } = readRecord(join(dir, name));
     if (!record) {
       // A listed record that cannot be read (pruned after the listing, or corrupt) is a hole: the batch never runs past it. With no record
@@ -1204,6 +1243,12 @@ export function readJournal(since, limit, env = process.env) {
       return { truncated: false, since, floor, head: top, records, hole: numberOf(name) };
     }
     records.push(record);
+  }
+  // The records end before the head: the number after the last one read is gone for good, and no listing shows it (only the head does). With no
+  // record before it, the checkpoint is refused as truncated, with head + 1 as the floor: a reader resumes from the head.
+  if (records.length < limit && next <= head) {
+    if (records.length === 0) return { truncated: true, since, floor: head + 1, head: top, records: [] };
+    return { truncated: false, since, floor, head: top, records, hole: next };
   }
   return { truncated: false, since, floor, head: top, records };
 }
@@ -1326,12 +1371,14 @@ export function renderList(record) {
 export const transcriptAgent = (path) => { const m = /[\\/]subagents[\\/]agent-([^\\/]+)\.jsonl$/.exec(String(path ?? '')); return m ? m[1] : undefined; };
 
 // The open tasks of a list as one line for the model after SessionStart: at most OPEN_TASKS_SHOWN tasks of OPEN_TASK_CHARS characters each,
-// the rest counted as "+N more". Completed tasks are left out; '' when no task is open.
+// the rest counted as "+N more". Completed and abandoned tasks are left out (the same filter as renderList), in-progress tasks come first;
+// '' when no task is open.
 const OPEN_TASKS_SHOWN = 10;
 const OPEN_TASK_CHARS = 120;
 const OPEN_STATUS_LABEL = { in_progress: 'in progress', pending: 'pending' };
 export function openTasksLine(record) {
-  const open = (Array.isArray(record?.items) ? record.items : []).filter((x) => x.status !== 'completed');
+  const live = (Array.isArray(record?.items) ? record.items : []).filter((x) => x.status !== 'completed' && x.status !== 'abandoned');
+  const open = [...live.filter((x) => x.status === 'in_progress'), ...live.filter((x) => x.status !== 'in_progress')];
   if (!open.length) return '';
   const parts = open.slice(0, OPEN_TASKS_SHOWN).map((x) => `[${OPEN_STATUS_LABEL[x.status] || x.status}] ${cut(String(x.content).replace(/\s+/g, ' '), OPEN_TASK_CHARS)}`);
   if (open.length > OPEN_TASKS_SHOWN) parts.push(`+${open.length - OPEN_TASKS_SHOWN} more`);

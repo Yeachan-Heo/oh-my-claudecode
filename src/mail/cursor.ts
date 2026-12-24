@@ -1,7 +1,13 @@
 /**
- * The per-account cursor of the mail trigger. It holds the UIDVALIDITY of the mailbox, the highest UID handled and the
- * keys of the latest handled mail. A change of UIDVALIDITY means the UIDs were renumbered: the cursor then moves to the
- * current end without delivering anything, so an old mailbox is never replayed. The file is per account, mode 0600.
+ * The per-account state of the mail trigger, under the state directory:
+ * - `<account>.json` is the cursor of the account, shared by the normal path of the mailbox source and the trigger: the highest UID handled. himalaya does not print UIDVALIDITY, so a renumbered mailbox
+ *   shows as a list whose newest UID is below the cursor. The cursor then moves to the current end without delivering
+ *   anything, so an old mailbox is never replayed. An empty list changes nothing.
+ * - `handled/<account>.json` holds the keys of the mail already handled, shared by the poll and the push route: the
+ *   Message-ID (`mid:<id>`), or the push key for a push without one. Newest last, at most SEEN_LIMIT keys.
+ * - `<account>.lease` is the poll lease of the account (channel-lease.ts). Only its holder lists the mailbox and moves
+ *   the cursor, so two sessions on one account never hand over the same mail.
+ * The files are written through a staged file, mode 0600.
  */
 import { mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
@@ -10,54 +16,57 @@ import type { EmailEnvelope } from '../mcp/sources/email-message.js';
 export const SEEN_LIMIT = 200;
 
 export interface MailCursor {
-  uidValidity: number;
-  /** Highest UID handled in this UIDVALIDITY. */
+  /** Highest UID handled. */
   lastUid: number;
-  /** Keys of the latest handled mail, newest last. Keeps a repeated mail from running twice. */
-  seen: string[];
-}
-
-export interface FreshMail {
-  uid: number;
-  key: string;
-  envelope: EmailEnvelope;
 }
 
 export interface PollPlan {
   /** The cursor before the fresh mail is handled. Differs from the stored one after a first poll or a reset. */
   base: MailCursor;
-  /** Mail above the cursor that is not yet handled, oldest first. */
-  fresh: FreshMail[];
+  /** UIDs above the cursor, oldest first. */
+  fresh: number[];
+  /** True when the newest UID fell below the stored cursor and the cursor was moved down without delivering. */
+  renumbered: boolean;
 }
 
-/** The dedupe key of one mail: `mail:<account>:<uidvalidity>:<uid>`. */
-export function mailKey(account: string, uidValidity: number, uid: number): string {
-  return `mail:${account}:${uidValidity}:${uid}`;
-}
+/** The first poll of an account without a cursor and without the project's state file looks back this far, in minutes. */
+export const FIRST_POLL_WINDOW_MINUTES = 60;
 
-export function planPoll(envelopes: readonly EmailEnvelope[], stored: MailCursor | undefined, account: string): PollPlan {
-  const uidValidity = envelopes.reduce((value, envelope) => Math.max(value, envelope.uidValidity ?? 0), 0);
+/**
+ * Without a stored cursor, `notBeforeMs` is the lower bound of the first poll: mail sent before it is not delivered, and mail
+ * with no readable date counts as old. The cursor then stands just below the oldest mail that is delivered, or on the newest
+ * UID when none is. Without `notBeforeMs` a first poll delivers nothing.
+ */
+export function planPoll(envelopes: readonly EmailEnvelope[], stored: MailCursor | undefined, notBeforeMs?: number): PollPlan {
   const newest = envelopes.reduce((value, envelope) => Math.max(value, envelope.id), 0);
-  if (stored === undefined || stored.uidValidity !== uidValidity) {
-    return { base: { uidValidity, lastUid: newest, seen: [] }, fresh: [] };
+  if (stored === undefined) {
+    const young = envelopes
+      .filter((envelope) => notBeforeMs !== undefined && envelope.sentMs !== undefined && envelope.sentMs >= notBeforeMs)
+      .map((envelope) => envelope.id)
+      .sort((a, b) => a - b);
+    const fresh = [...new Set(young)];
+    if (fresh.length === 0) return { base: { lastUid: newest }, fresh: [], renumbered: false };
+    return { base: { lastUid: fresh[0] - 1 }, fresh, renumbered: false };
   }
-  const { lastUid, seen } = stored;
+  if (envelopes.length === 0) return { base: stored, fresh: [], renumbered: false };
+  if (newest < stored.lastUid) return { base: { lastUid: newest }, fresh: [], renumbered: true };
   const fresh = envelopes
-    .filter((envelope) => envelope.id > lastUid)
-    .map((envelope) => ({ uid: envelope.id, key: mailKey(account, uidValidity, envelope.id), envelope }))
-    .filter((item) => !seen.includes(item.key))
-    .sort((a, b) => a.uid - b.uid);
-  return { base: stored, fresh };
-}
-
-/** The cursor after one mail is handled. A key without a UID (a push delivery) moves the seen list only. */
-export function markHandled(cursor: MailCursor, item: { key: string; uid?: number }): MailCursor {
-  const seen = [...cursor.seen, item.key].slice(-SEEN_LIMIT);
-  return { ...cursor, lastUid: Math.max(cursor.lastUid, item.uid ?? 0), seen };
+    .map((envelope) => envelope.id)
+    .filter((uid) => uid > stored.lastUid)
+    .sort((a, b) => a - b);
+  return { base: stored, fresh: [...new Set(fresh)], renumbered: false };
 }
 
 export function cursorFile(stateDir: string, account: string): string {
   return join(stateDir, `${account}.json`);
+}
+
+export function handledFile(stateDir: string, account: string): string {
+  return join(stateDir, 'handled', `${account}.json`);
+}
+
+export function leaseFile(stateDir: string, account: string): string {
+  return join(stateDir, `${account}.lease`);
 }
 
 export function readCursor(file: string): MailCursor | undefined {
@@ -69,21 +78,58 @@ export function readCursor(file: string): MailCursor | undefined {
     throw error;
   }
   const parsed = JSON.parse(text) as Partial<MailCursor>;
-  if (!Number.isSafeInteger(parsed.uidValidity) || !Number.isSafeInteger(parsed.lastUid) || (parsed.lastUid ?? -1) < 0) {
+  if (!Number.isSafeInteger(parsed.lastUid) || (parsed.lastUid ?? -1) < 0) {
     throw new Error(`${file} has no valid lastUid`);
   }
-  const seen = Array.isArray(parsed.seen) ? parsed.seen.filter((key): key is string => typeof key === 'string') : [];
-  return { uidValidity: parsed.uidValidity as number, lastUid: parsed.lastUid as number, seen };
+  return { lastUid: parsed.lastUid as number };
 }
 
 export function writeCursor(file: string, cursor: MailCursor): void {
   writeJsonFile(file, cursor);
 }
 
+/** Moves the cursor up to `lastUid`, never down: a write inside one numbering cannot move it back. */
+export function raiseCursor(file: string, lastUid: number): void {
+  if ((readCursor(file)?.lastUid ?? -1) < lastUid) writeCursor(file, { lastUid });
+}
+
+/**
+ * The cursor a poll starts from: the account's own cursor, or while that file does not exist yet, the lastId that the
+ * project's old state file kept. The legacy value is read only in that case.
+ */
+export function startCursor(own: MailCursor | undefined, legacy: () => number | undefined): MailCursor | undefined {
+  if (own !== undefined) return own;
+  const lastUid = legacy();
+  return lastUid === undefined ? undefined : { lastUid };
+}
+
+/** Records a handled key as the newest one, within SEEN_LIMIT. */
+export function recordHandled(file: string, key: string): void {
+  writeJsonFile(file, { seen: markSeen(readHandled(file), key) });
+}
+
+export function readHandled(file: string): string[] {
+  let text: string;
+  try {
+    text = readFileSync(file, 'utf8');
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return [];
+    throw error;
+  }
+  const parsed = JSON.parse(text) as { seen?: unknown };
+  return Array.isArray(parsed.seen) ? parsed.seen.filter((key): key is string => typeof key === 'string') : [];
+}
+
+/** The handled keys with `key` moved to the newest end and the list cut to SEEN_LIMIT. */
+export function markSeen(seen: readonly string[], key: string): string[] {
+  return [...seen.filter((existing) => existing !== key), key].slice(-SEEN_LIMIT);
+}
+
 /** Writes a JSON file with mode 0600 through a staged file, so a crash never leaves half a file. */
 export function writeJsonFile(file: string, value: unknown): void {
   mkdirSync(dirname(file), { recursive: true, mode: 0o700 });
-  const staged = `${file}.tmp`;
+  // The staged name carries the pid: sessions on one account write the same file, and a shared name would collide.
+  const staged = `${file}.${process.pid}.tmp`;
   writeFileSync(staged, `${JSON.stringify(value)}\n`, { mode: 0o600 });
   renameSync(staged, file);
 }
