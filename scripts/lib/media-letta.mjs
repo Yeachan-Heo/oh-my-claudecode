@@ -133,7 +133,7 @@ export const lettaVideoAdapter = {
       reply = await lettaRequest(settings, 'GET', videoRoute(handle.id), undefined, signal);
     } catch (error) {
       // A 429, a 5xx or a lost reply is transient: the render goes on, and the attempt's deadline ends the wait.
-      if (error.noReply || error.status === 429 || error.status >= 500) return { state: 'running' };
+      if (error.noReply || error.transient || error.status === 429 || error.status >= 500) return { state: 'running' };
       throw error;
     }
     if (reply.status === 'completed') return { state: 'done' };

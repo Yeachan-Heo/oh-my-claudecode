@@ -451,10 +451,10 @@ describe('letta video provider of video_generate', () => {
     expect(result).toEqual({ state: 'failed', error: 'x' });
   });
 
-  it('keeps a poll whose body is cut off retryable, so a paid video is not failed', async () => {
+  it('keeps polling after a reply whose body is cut off, so a paid video is not failed', async () => {
     fetchMock.mockResolvedValueOnce(cutOffReply());
 
-    await expect(lettaVideoAdapter.poll({ base: BASE, id: 'vid1' }, { env: env() })).rejects.toMatchObject({ transient: true, paid: true });
+    await expect(lettaVideoAdapter.poll({ base: BASE, id: 'vid1' }, { env: env() })).resolves.toEqual({ state: 'running' });
   });
 
   it('ends a start whose body is cut off as paid and not retryable, so no other provider runs', async () => {
