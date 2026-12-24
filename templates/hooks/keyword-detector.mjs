@@ -48,6 +48,7 @@ const { readStdin } = await import(pathToFileURL(join(__dirname, 'lib', 'stdin.m
 const { atomicWriteFileSync, getStateFileLockFailureMessage, recoverEmergencyStateFile, withStateFileLockSync } = await import(pathToFileURL(join(__dirname, 'lib', 'atomic-write.mjs')).href);
 const { getClaudeConfigDir } = await import(pathToFileURL(join(__dirname, 'lib', 'config-dir.mjs')).href);
 const { resolveOmcStateRoot, resolveSessionStatePathsForHook } = await import(pathToFileURL(join(__dirname, 'lib', 'state-root.mjs')).href);
+const { stripPrivate } = await import(pathToFileURL(join(__dirname, 'lib', 'private-tags.mjs')).href);
 const { renewCacheOccupancy } = await import(pathToFileURL(join(__dirname, 'lib', 'cache-occupancy.mjs')).href);
 const { parseWorkflowInvocation, selectWorkflowProfile, createWorkflowState, isValidWorkflowTrackingState, isWorkflowRuntimeSupported, resolveWorkflowStagePrompt, takeWorkflowTranscriptFailure } = await import(pathToFileURL(join(__dirname, 'lib', 'workflow-profile-runtime.mjs')).href);
 
@@ -143,7 +144,7 @@ function extractPrompt(input) {
 }
 
 function isExplicitAskSlashInvocation(prompt) {
-  return /^\s*\/(?:oh-my-claudecode:)?ask\s+(?:claude|codex|gemini|antigravity|agy|grok|cursor|muse)\b/i.test(prompt);
+  return /^\s*\/(?:oh-my-claudecode:)?ask\s+(?:claude|codex|gemini|antigravity|agy|grok|cursor|muse|copilot)\b/i.test(prompt);
 }
 
 function isRetiredSlashInvocation(prompt) {
@@ -1849,12 +1850,31 @@ function loadDisabledKeywords(directory) {
   return new Set();
 }
 
+// The off-record switch (`omc: off-record`, `omc: on-record`) exists only in the plugin. A standalone install has no gate behind it,
+// so the command is answered with a systemMessage that the switch did not start, never passed silently.
+const OFF_RECORD_NOT_IN_STANDALONE = {
+  off: 'omc: off-record did not start: this standalone install has no off-record switch, so this session still sends as usual. The switch works only with the OMC plugin.',
+  on: 'omc: on-record did not start: this standalone install has no off-record switch. The switch works only with the OMC plugin.',
+};
+
+function offRecordNotInStandalone(prompt) {
+  if (typeof prompt !== 'string') return undefined;
+  const firstLine = prompt.split(/\r?\n/, 1)[0].trim();
+  if (firstLine === 'omc: off-record') return OFF_RECORD_NOT_IN_STANDALONE.off;
+  if (firstLine === 'omc: on-record') return OFF_RECORD_NOT_IN_STANDALONE.on;
+  return undefined;
+}
+
 // Main
 async function main() {
   // Skip guard: check OMC_SKIP_HOOKS env var (see issue #838)
   const _skipHooks = (process.env.OMC_SKIP_HOOKS || '').split(',').map(s => s.trim());
   if (process.env.DISABLE_OMC === '1' || _skipHooks.includes('keyword-detector')) {
-    console.log(JSON.stringify({ continue: true }));
+    // A skipped hook still answers the off-record command, so the session is not taken for private.
+    let skippedPrompt;
+    try { skippedPrompt = extractPrompt(await readStdin()); } catch { skippedPrompt = undefined; }
+    const skippedNotice = offRecordNotInStandalone(skippedPrompt);
+    console.log(JSON.stringify(skippedNotice ? { continue: true, systemMessage: skippedNotice } : { continue: true }));
     return;
   }
 
@@ -1881,9 +1901,26 @@ async function main() {
     try { data = JSON.parse(input); } catch {}
     const directory = data.cwd || data.directory || process.cwd();
 
-    const prompt = extractPrompt(input);
+    // One wish turn per user prompt (OMC_WISHLIST=1). Counted before the prompt checks below, as in scripts/keyword-detector.mjs.
+    if (process.env.OMC_WISHLIST === '1') {
+      try {
+        const { advanceWishTurn } = await import(pathToFileURL(join(__dirname, 'lib', 'wishlist.mjs')).href);
+        advanceWishTurn(await resolveOmcStateRoot(directory));
+      } catch {
+        // The counter never breaks the hook.
+      }
+    }
+
+    // With OMC_PRIVATE_TAGS=1 the private text is removed once, here, so the state files never keep it (same as scripts/keyword-detector.mjs).
+    const prompt = process.env.OMC_PRIVATE_TAGS === '1' ? stripPrivate(extractPrompt(input)) : extractPrompt(input);
     if (!prompt) {
       console.log(JSON.stringify({ continue: true, suppressOutput: true }));
+      return;
+    }
+
+    const offRecordNotice = offRecordNotInStandalone(prompt);
+    if (offRecordNotice) {
+      console.log(JSON.stringify({ continue: true, systemMessage: offRecordNotice }));
       return;
     }
 

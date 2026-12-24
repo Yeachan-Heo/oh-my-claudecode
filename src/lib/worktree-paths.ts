@@ -328,6 +328,37 @@ export function isSensitiveStateLocation(dir: string): boolean {
   });
 }
 
+/**
+ * The OMC root of a team container worker: the leader's, which is the directory three levels above the mounted
+ * team state root `<omc root>/state/team/<team>`. It is returned only for the leader's own directory
+ * (OMC_TEAM_LEADER_CWD), where `omc team api` resolves the leader root. A worker's worktree keeps the root the host
+ * would resolve, so its sessions, logs and notepad stay under the worktree. The container may mask `.git` and has
+ * no host HOME, so this makes no git or home lookup. Null unless the container launch set OMC_TEAM_IN_CONTAINER=1.
+ */
+function containerTeamOmcRoot(worktreeRoot: string | undefined, env: NodeJS.ProcessEnv): string | null {
+  if (env.OMC_TEAM_IN_CONTAINER !== '1') return null;
+  const leaderCwd = env.OMC_TEAM_LEADER_CWD?.trim();
+  if (!worktreeRoot || !leaderCwd || !isAbsolute(leaderCwd)) return null;
+  if (comparablePath(worktreeRoot) !== comparablePath(leaderCwd)) return null;
+  const stateRoot = env.OMC_TEAM_STATE_ROOT?.trim();
+  if (!stateRoot || !isAbsolute(stateRoot)) return null;
+  const teamRoot = resolve(stateRoot);
+  const stateDir = dirname(dirname(teamRoot));
+  if (basename(dirname(teamRoot)) !== 'team' || basename(stateDir) !== 'state') return null;
+  return dirname(stateDir);
+}
+
+function comparablePath(path: string): string {
+  const resolved = resolve(path);
+  let canonical = resolved;
+  try {
+    canonical = realpathSync(resolved);
+  } catch {
+    // A missing path is compared lexically.
+  }
+  return process.platform === 'win32' ? canonical.toLowerCase() : canonical;
+}
+
 function resolveNonGitFallbackRoot(): string {
   const home = resolve(homedir());
   if (isFilesystemRoot(home)) {
@@ -1295,6 +1326,8 @@ export function getOmcRoot(
   env: NodeJS.ProcessEnv = process.env,
   warn: (message: string) => void = console.warn,
 ): string {
+  const containerRoot = containerTeamOmcRoot(worktreeRoot, env);
+  if (containerRoot) return containerRoot;
   const customDir = env.OMC_STATE_DIR;
   if (customDir) {
     // Centralized state lives at $OMC_STATE_DIR/{projectId} — outside the
@@ -1384,12 +1417,26 @@ export function getOmcRoot(
 }
 
 /**
+ * The .omc root of a project for the files a tool writes: getOmcRoot inside a git repository or a workspace root, and
+ * <project>/.omc outside them. getOmcRoot outside git is ~/.omc, which every such project would share, so it is not used there.
+ */
+export function projectOmcRoot(project: string, env: NodeJS.ProcessEnv = process.env): string {
+  const marker = findWorkspaceRoot(project, env);
+  // A marker in a sensitive place (the temp directory, home) anchors nothing, as in getOmcRoot.
+  const workspaceRoot = marker !== null && !isSensitiveStateLocation(marker) ? marker : null;
+  const gitRoot = getGitTopLevel(project);
+  if (workspaceRoot === null && gitRoot === null) return join(project, '.omc');
+  // getOmcRoot is called with the top level, so a subdirectory of a repository uses the repository's .omc.
+  return getOmcRoot(workspaceRoot ?? gitRoot ?? project, env);
+}
+
+/**
  * Project-local `.omc` directory of `dir`, exactly `<dir>/.omc`.
  *
  * For data that belongs to the project directory itself, such as cron scripts
- * the user writes into the project. Unlike getOmcRoot(), it never follows
- * OMC_STATE_DIR, never climbs to a git toplevel or workspace marker, and never
- * falls back to the home directory for a non-git project.
+ * and the debug adapter file the user writes into the project. Unlike getOmcRoot(), it never
+ * follows OMC_STATE_DIR, never climbs to a git toplevel or workspace marker, and never falls back
+ * to the home directory for a non-git project.
  */
 export function getProjectOmcDir(dir: string): string {
   return join(dir, OmcPaths.ROOT);

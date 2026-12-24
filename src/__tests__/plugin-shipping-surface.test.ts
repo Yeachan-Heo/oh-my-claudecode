@@ -226,6 +226,74 @@ describe('plugin shipping surface transaction', () => {
     );
   });
 
+  it('fails closed when a declared session coordinator bundle is absent from a clean plugin checkout', () => {
+    const fixture = createFixture();
+    writeJson(join(fixture.root, 'package.json'), {
+      name: 'fixture-plugin',
+      version: '1.0.0',
+      type: 'module',
+      main: './dist/index.js',
+      bin: { fixture: './bridge/cli.cjs' },
+      files: ['dist/index.js', 'bridge/claude-md-coordinator.cjs', 'bridge/session-coordinator-mcp.cjs'],
+    });
+    git(fixture.root, ['add', 'package.json']);
+    git(fixture.root, ['commit', '--quiet', '-m', 'declare session coordinator bundle']);
+
+    const result = run(fixture.root, 'verify');
+
+    expect(result.status).not.toBe(0);
+    expect(result.stderr).toContain(
+      'required generated runtime file is missing: bridge/session-coordinator-mcp.cjs',
+    );
+  });
+
+  it('ships the session coordinator bundle through the bridge directory and the build script, not an explicit files entry', () => {
+    const packageJson = JSON.parse(readFileSync(join(REPO_ROOT, 'package.json'), 'utf8')) as {
+      files: string[];
+      scripts: Record<string, string>;
+    };
+
+    expect(packageJson.files).toContain('bridge');
+    expect(packageJson.files).not.toContain('bridge/session-coordinator-mcp.cjs');
+    expect(packageJson.scripts.build).toContain('npm run build:session-coordinator');
+  });
+
+  it('passes verify without the session coordinator bundle and inventories it when the bundle is present', async () => {
+    const absent = createFixture();
+    const absentResult = run(absent.root, 'verify');
+    expect(absentResult.status).toBe(0);
+
+    const module = await shippingSurface;
+    expect(module.inspectPluginShippingSurface(absent.root).requiredPaths).not.toContain(
+      'bridge/session-coordinator-mcp.cjs',
+    );
+
+    const present = createFixture();
+    writeFileSync(join(present.root, 'bridge', 'session-coordinator-mcp.cjs'), 'module.exports = true;\n');
+    const presentResult = run(present.root, 'verify');
+    expect(presentResult.status).toBe(0);
+    expect(module.inspectPluginShippingSurface(present.root).requiredPaths).toContain(
+      'bridge/session-coordinator-mcp.cjs',
+    );
+  });
+
+  it('passes verify without an optional built dist runtime module and inventories it when present', async () => {
+    const reference = "const { join } = require('node:path');\njoin(__dirname, 'dist', 'lib', 'presence.js');\nmodule.exports = require('./mcp-server.cjs');\n";
+    const absent = createFixture();
+    writeFileSync(join(absent.root, 'bridge', 'cli.cjs'), reference);
+    expect(run(absent.root, 'verify').status).toBe(0);
+
+    const module = await shippingSurface;
+    expect(module.inspectPluginShippingSurface(absent.root).requiredPaths).not.toContain('dist/lib/presence.js');
+
+    const present = createFixture();
+    writeFileSync(join(present.root, 'bridge', 'cli.cjs'), reference);
+    mkdirSync(join(present.root, 'dist', 'lib'), { recursive: true });
+    writeFileSync(join(present.root, 'dist', 'lib', 'presence.js'), 'module.exports = true;\n');
+    expect(run(present.root, 'verify').status).toBe(0);
+    expect(module.inspectPluginShippingSurface(present.root).requiredPaths).toContain('dist/lib/presence.js');
+  });
+
   it('fails closed when a reachable generated module is missing', () => {
     const fixture = createFixture({ includeMcpHelper: false });
 

@@ -16,6 +16,7 @@ reference (see docs/CREDITS.md).
 ## Always do these
 
 - Verify the head SHA matches the last green run before merging.
+- In the review stage, run `omc delivery check --stage review` when `OMC_DELIVERY_CHECK_COMMAND` is set, and stop unless the verdict is `accepted`.
 - Cancel pending auto-merges before any chain rebase or force-push.
 - Land bottom-up in a stack: PR 1 first, then rebase the rest.
 - Confirm the merge in the destination branch's history before advancing
