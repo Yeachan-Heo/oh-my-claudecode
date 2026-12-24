@@ -15,7 +15,7 @@ import { patchTools } from './patch-tools.js';
 import { encodingTools } from './encoding-tools.js';
 import { hindsightTools } from './hindsight-tools.js';
 import { codegraphTool } from './codegraph-tools.js';
-import { sandboxTools } from './sandbox-tools.js';
+import { sandboxTools as worktreeSandboxTools } from './sandbox-tools.js';
 import { effectTools } from './effect-tools.js';
 import { createRenderMermaidTool } from './mermaid-tools.js';
 import { isAcpEnabled } from '../acp/config.js';
@@ -32,6 +32,8 @@ import { getCustomTools } from './custom/state.js';
 import { customToolsReloadTool } from './custom/reload-tool.js';
 import { artifactTools } from './artifact-tools.js';
 import { artifactProviders } from './artifact/providers.js';
+import { memTools } from './mem-tools.js';
+import { sandboxTools } from './sandbox/sandbox-tools.js';
 import { reportFindingsTool } from './review-findings-tools.js';
 import { secretTools } from './secret-tools.js';
 import { researchCompleteTool, researchExecTool, researchStartTool } from './research-notebook-tools.js';
@@ -44,23 +46,25 @@ export type OptInEnv = Record<string, string | undefined>;
 /** One short line per opt-in group, shown in the server instructions while the group is enabled. */
 const GROUP_INSTRUCTIONS: Record<string, string> = {
   [TOOL_CATEGORIES.SQLITE]: 'sqlite: sqlite_read, read-only.',
-  [TOOL_CATEGORIES.MERMAID]: 'mermaid: render_mermaid diagrams.',
+  [TOOL_CATEGORIES.MERMAID]: 'mermaid: render_mermaid.',
   [TOOL_CATEGORIES.ARCHIVE]: 'archive: archive_read reads zips.',
   [TOOL_CATEGORIES.CONFLICT]: 'conflict: conflict_list/_resolve.',
-  [TOOL_CATEGORIES.GITHUB]: 'github: github_view: issues, PRs, diffs.',
+  [TOOL_CATEGORIES.GITHUB]: 'github: github_view: issues, PRs.',
   [TOOL_CATEGORIES.TELEGRAM]: 'telegram: telegram_send_file.',
-  [TOOL_CATEGORIES.CODEGRAPH]: 'codegraph: codegraph queries code.',
+  [TOOL_CATEGORIES.CODEGRAPH]: 'codegraph: code queries.',
   [TOOL_CATEGORIES.HINDSIGHT]: 'hindsight: hindsight_recall/_retain/_reflect.',
   [TOOL_CATEGORIES.RESEARCH]: 'research: research_start, research_exec, research_complete, research_ledger.',
-  [TOOL_CATEGORIES.SSH]: 'ssh: ssh_exec on registered hosts.',
-  [TOOL_CATEGORIES.REMOTE]: 'remote: remote_task on another host.',
+  [TOOL_CATEGORIES.SSH]: 'ssh: ssh_exec on hosts.',
+  [TOOL_CATEGORIES.REMOTE]: 'remote: remote_task.',
   [TOOL_CATEGORIES.IMAGE]: 'image: generate_image makes/edits.',
   [TOOL_CATEGORIES.PATH]: 'path: oc_path edits JSON/YAML/MD.',
   [TOOL_CATEGORIES.GEOIP]: 'geoip: ip_lookup, local DB.',
   [TOOL_CATEGORIES.ACP]: 'acp: acp_run runs an agent.',
   [TOOL_CATEGORIES.BINARY]: 'binary: binary_open runs Ghidra.',
   [TOOL_CATEGORIES.ARTIFACT]: 'artifact: artifact_publish/_list/_delete.',
-  [TOOL_CATEGORIES.SANDBOX]: 'sandbox: snapshot/fork/destroy worktrees.',
+  [TOOL_CATEGORIES.MEM]: 'mem: mem_search, _timeline, _get.',
+  [TOOL_CATEGORIES.SANDBOX]: 'sandbox: snapshot/fork worktrees.',
+  [TOOL_CATEGORIES.SANDBOX_RUN]: 'sandbox-run: sandbox_run/_batch (pass intent), store_add, output_*.',
   [TOOL_CATEGORIES.EFFECT]: 'effect: effect_commit.',
   [TOOL_CATEGORIES.CUSTOM]: 'custom: user tools.',
   [TOOL_CATEGORIES.DOCUMENT]: 'document: document_read: docx/xlsx/pptx.',
@@ -125,7 +129,7 @@ export function buildOptInTools(env: OptInEnv = process.env): ToolDef[] {
     ...(isToolGroupEnabled(TOOL_CATEGORIES.BINARY, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS)
       ? tagCategory(binaryTools as unknown as ToolDef[], TOOL_CATEGORIES.BINARY) : []),
     ...(isToolGroupEnabled(TOOL_CATEGORIES.SANDBOX, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS)
-      ? tagCategory(sandboxTools as unknown as ToolDef[], TOOL_CATEGORIES.SANDBOX) : []),
+      ? tagCategory(worktreeSandboxTools as unknown as ToolDef[], TOOL_CATEGORIES.SANDBOX) : []),
     ...(isToolGroupEnabled(TOOL_CATEGORIES.EFFECT, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS)
       ? (tagCategory(effectTools, TOOL_CATEGORIES.EFFECT) as ToolDef[]) : []),
     ...(isToolGroupEnabled(TOOL_CATEGORIES.GITHUB, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS)
@@ -134,6 +138,10 @@ export function buildOptInTools(env: OptInEnv = process.env): ToolDef[] {
     ...(isToolGroupEnabled(TOOL_CATEGORIES.ARTIFACT, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS)
       ? tagCategory(artifactTools({ providers: artifactProviders(env) }), TOOL_CATEGORIES.ARTIFACT)
       : []),
+    ...(isToolGroupEnabled(TOOL_CATEGORIES.MEM, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS)
+      ? tagCategory(memTools as unknown as ToolDef[], TOOL_CATEGORIES.MEM) : []),
+    ...(isToolGroupEnabled(TOOL_CATEGORIES.SANDBOX_RUN, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS)
+      ? tagCategory(sandboxTools as unknown as ToolDef[], TOOL_CATEGORIES.SANDBOX_RUN) : []),
     ...(isToolGroupEnabled(TOOL_CATEGORIES.IMAGE, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS)
       ? tagCategory(imageTools, TOOL_CATEGORIES.IMAGE)
       : []),
@@ -152,6 +160,14 @@ export function buildOptInTools(env: OptInEnv = process.env): ToolDef[] {
     ...(isToolGroupEnabled(TOOL_CATEGORIES.SECRETS, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS)
       ? tagCategory(secretTools as unknown as ToolDef[], TOOL_CATEGORIES.SECRETS) : []),
   ];
+}
+
+/**
+ * The output tools (output_search, output_fetch) are on with OMC_OUTPUT_INDEX=1, and with the sandbox-run group, whose replies name
+ * them. OMC_DISABLE_TOOLS=output still hides them, by their category. Each registry adds them once, from this function.
+ */
+export function outputToolsEnabled(env: OptInEnv = process.env): boolean {
+  return env.OMC_OUTPUT_INDEX === '1' || isToolGroupEnabled(TOOL_CATEGORIES.SANDBOX_RUN, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS);
 }
 
 /**

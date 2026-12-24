@@ -31,9 +31,12 @@ import { JEV_POINTS } from './lib/jev-points.mjs';
 import { loadContextText } from './lib/context-text-loader.mjs';
 import { maskHighConfidenceSecrets } from './lib/jev-mask.mjs';
 import { NO_REPLACE, REDACT_BUDGET_MS, appendRedactRows, redactToolResponse, replacementValue, withheldToolResponse } from './lib/tool-output-redact.mjs';
+import { compressToolOutput, compressedMarker, indexOriginal, isCompressedOutput, originalPath, storeOriginal } from './lib/tool-output-compress.mjs';
+import { runCommandFilter } from './lib/command-filters/index.mjs';
+import { appendSavingsRows, savingsLogPath } from './lib/compress-savings-log.mjs';
 import { maskSecretLiterals } from './lib/secret-mask.mjs';
 import { loadSecretLiterals, maskedCallData, maskStoredSecretsIn } from './lib/secret-literals.mjs';
-import { computerUseEnabled } from './lib/computer-use.mjs';
+import { computerUseEnabled, isComputerTool } from './lib/computer-use.mjs';
 import { observeComputerResult } from './computer-observe.mjs';
 import { appendToolResponseProbe } from './lib/tool-response-probe.mjs';
 import { blockedOutputHint } from './lib/page-recovery-hint.mjs';
@@ -1467,29 +1470,159 @@ async function subagentNeedMessage(toolName, toolInput, rawResponse, data, direc
 const REDACT_FAILED_NOTICE = '[REDACT] masking failed';
 const CUT_FAILED_NOTICE = '[OBSERVE] the element tree was not trimmed';
 
+// Tools whose result OMC_COMPRESS_OUTPUT cuts by default. Only Bash: the shape of the other tools' results is not verified.
+// OMC_COMPRESS_TOOLS adds names (an mcp__ tool only by that list).
+const COMPRESS_DEFAULT_TOOLS = ['Bash'];
+
+// The compression mode: `on` for OMC_COMPRESS_OUTPUT=1, `shadow` for `shadow`, null otherwise.
+function compressMode() {
+  const value = process.env.OMC_COMPRESS_OUTPUT;
+  return value === '1' ? 'on' : value === 'shadow' ? 'shadow' : null;
+}
+
+function compressTools() {
+  const extra = (process.env.OMC_COMPRESS_TOOLS || '').split(',').map((name) => name.trim()).filter(Boolean);
+  return new Set([...COMPRESS_DEFAULT_TOOLS, ...extra]);
+}
+
+const isPlainObject = (value) => value !== null && typeof value === 'object' && !Array.isArray(value);
+
+// The text of a result and the key it sits under (null for a string result). Any other shape is unknown and is not cut.
+function resultText(toolName, value) {
+  if (typeof value === 'string') return { text: value, key: null };
+  if (toolName === 'Bash' && isPlainObject(value) && typeof value.stdout === 'string') return { text: value.stdout, key: 'stdout' };
+  return null;
+}
+
+// The command of a Bash call, or null. The input is either the object of the call or its command text. A secret proxy wrapper is
+// unwrapped to the command it runs, so the filter of that command applies.
+function bashCommand(data) {
+  const input = data.tool_input || data.toolInput || {};
+  const command = typeof input === 'string' ? input : typeof input.command === 'string' ? input.command : null;
+  return command === null ? null : unwrapSecretProxy(command);
+}
+
+// The text blocks of an MCP result: the array itself, or the `content` array of an object. Null for any other shape.
+function contentBlocks(value) {
+  if (Array.isArray(value)) return value;
+  return isPlainObject(value) && Array.isArray(value.content) ? value.content : null;
+}
+
 /**
- * Composes what the hook returns beside its analysis, in a fixed order. (1) With OMC_REDACT_TOOL_OUTPUT=1 the tool result is masked
- * first, so a credential is masked before the element tree of a computer-use result is cut. (2) With OMC_COMPUTER=1 the element tree
- * of that result is cut (computer-observe.mjs). (3) The text of the content rules (OMC_CONTENT_RULES) is added to the message; the
- * rules read the original result, which the caller passes in `contentRules` already matched. (4) With OMC_REDACT_TOOL_OUTPUT=1 the
- * message, now with that text, is masked with the profile of the result. (5) The replacement of the tool result is present only
- * when the cut or the masking changed something. A failure of the cut skips it, with a notice and a log row, and the result stays
- * masked when OMC_REDACT_TOOL_OUTPUT=1. A failure of the content rules is caught by the caller before this call, which skips them
- * without a notice. A failure of the masking of the result replaces the result with the notice, and a failure of the masking of
- * the message replaces the message with it: no text is returned unmasked. Returns `{ message, updatedToolOutput, rows }`; `rows` are the redaction log rows the caller writes.
- * A tool in NO_REPLACE keeps its result and gets a notice instead. `contentRules` is `{ text, commit }` or null; commit runs once
- * the text is part of the message.
+ * Cuts one text. A Bash result goes first through the filter of its command (scripts/lib/command-filters/, rule id in the
+ * saving), then through the generic compressor. Returns `{ text, saving }`, the cut text with its marker and the savings row, or
+ * null; a text that already carries the marker is not cut again. In `on` mode the masked original is stored; in `shadow` mode its
+ * path is named and nothing is written. Throws on a failure.
  */
-export function composeToolOutput(data, message = '', { budgetMs = REDACT_BUDGET_MS, contentRules = null, literals = [] } = {}) {
-  const composed = { message, updatedToolOutput: undefined, rows: [] };
+function cutText(toolName, text, data, mode, stateRoot) {
+  if (isCompressedOutput(text)) return null;
+  const session = data.session_id || data.sessionId || 'unknown';
+  const shadow = mode === 'shadow';
+  if (!shadow && !stateRoot) throw new Error('tool-result compression needs a state root');
+  const before = Buffer.byteLength(text, 'utf8');
+  const filter = toolName === 'Bash' ? runCommandFilter(bashCommand(data), text) : null;
+  // The generic compressor takes a filtered text as its input; its original is stored below, so it gets no store here.
+  const result = compressToolOutput({
+    toolName,
+    text: filter ? filter.text : text,
+    store: filter ? null : { stateRoot: stateRoot ?? '', session, dryRun: shadow },
+  });
+  if (!filter && !result) return null;
+  const kind = result ? result.kind : 'filter';
+  let out = result ? result.text : filter.text;
+  // With OMC_OUTPUT_INDEX=1 the original is also indexed, so output_fetch can read it by the sha12 that the marker names.
+  const indexOn = process.env.OMC_OUTPUT_INDEX === '1';
+  const indexed = indexOn && !shadow
+    ? indexOriginal(stateRoot, { session, agent: data.agent_id || data.agentId || null, toolName, text })
+    : null;
+  // A JSON result from the generic compressor carries its own marker and original. A filtered result gets neither from it (its
+  // store is null), so the original is stored here and the marker added whatever the kind.
+  // Shadow mode names the path (and, with the index on, the sha12) the original would have, so its saving has the size of the
+  // `on` mode row.
+  if (filter || kind !== 'json') {
+    const path = shadow ? originalPath(stateRoot ?? '', session, text) : storeOriginal(stateRoot, session, text).path;
+    const sha12 = shadow && indexOn ? basename(path, '.txt') : indexed;
+    const compressedBytes = Buffer.byteLength(out, 'utf8');
+    out = `${out}\n${compressedMarker({ originalBytes: before, compressedBytes, kind, path, sha12 })}`;
+  }
+  const saving = {
+    ts: new Date().toISOString(),
+    session,
+    agent: data.agent_id || data.agentId || null,
+    tool: toolName,
+    kind,
+    rule: filter ? filter.id : null,
+    before,
+    after: Buffer.byteLength(out, 'utf8'),
+    shadow,
+  };
+  return { text: out, saving };
+}
+
+/**
+ * Cuts the text of a masked result. A string result or Bash stdout is cut as one text. An MCP result (`mcp__` name) is cut block by
+ * block: each `{type:'text'}` block is cut on its own and the other blocks stay as they are. The replacement is then the block list,
+ * the form the masking replacement already takes for an MCP `content` result (docs/HOOKS.md). The savings rows go to
+ * `composed.savings`, and the replacement is set in `on` mode only. Throws on a failure; composeToolOutput keeps the result then.
+ */
+function compressResult(composed, toolName, value, data, mode, stateRoot) {
+  const shape = resultText(toolName, value);
+  if (shape) {
+    const cut = cutText(toolName, shape.text, data, mode, stateRoot);
+    if (!cut) return;
+    if (mode !== 'shadow') composed.updatedToolOutput = shape.key === null ? cut.text : { ...value, [shape.key]: cut.text };
+    composed.savings.push(cut.saving);
+    return;
+  }
+  const blocks = toolName.startsWith('mcp__') ? contentBlocks(value) : null;
+  if (!blocks) return;
+  const savings = [];
+  const cutBlocks = blocks.map((block) => {
+    if (!isPlainObject(block) || block.type !== 'text' || typeof block.text !== 'string') return block;
+    const cut = cutText(toolName, block.text, data, mode, stateRoot);
+    if (!cut) return block;
+    savings.push(cut.saving);
+    return { ...block, text: cut.text };
+  });
+  if (savings.length === 0) return;
+  if (mode !== 'shadow') composed.updatedToolOutput = cutBlocks;
+  composed.savings.push(...savings);
+}
+
+/**
+ * Composes what the hook returns beside its analysis, in a fixed order. (1) With OMC_REDACT_TOOL_OUTPUT=1, or OMC_COMPRESS_OUTPUT set, the tool result is masked
+ * first, so a credential is masked before the element tree of a computer-use result is cut and before any compression. (2) With OMC_COMPUTER=1 the element tree
+ * of that result is cut (computer-observe.mjs). (3) With OMC_COMPRESS_OUTPUT the masked result is cut (see compressResult); a computer-use
+ * result is not cut again while OMC_COMPUTER=1, because a second cut could drop the focused rows. (4) The text of the
+ * content rules (OMC_CONTENT_RULES) is added to the message; the rules read the original result, which the caller passes in
+ * `contentRules` already matched. (5) With OMC_REDACT_TOOL_OUTPUT=1 the message, now with that text, is masked with the profile of
+ * the result. (6) The replacement of the tool result is present only when a cut or the masking changed something. A failure of the
+ * element tree cut skips it, with a notice and a log row, and the result stays masked when OMC_REDACT_TOOL_OUTPUT=1. A failed
+ * compression keeps the result as it was, and a failed masking of the result skips the compression and sets no replacement. A failure of the content rules is
+ * caught by the caller before this call, which skips them without a notice. A failure of the masking of the result replaces the
+ * result with the notice, and a failure of the masking of the message replaces the message with it: no text is returned unmasked.
+ * Returns `{ message, updatedToolOutput, rows, savings }`; `rows` are the redaction log rows and `savings` the savings log rows,
+ * both written by the caller. A tool in NO_REPLACE keeps its result and gets a notice instead. `contentRules` is `{ text, commit }`
+ * or null; commit runs once the text is part of the message. `stateRoot` is the OMC state root, needed by `on` mode.
+ * `literals` are the stored secret values (secret-mask.mjs): they are masked in the result and in the message whenever there are any,
+ * with either switch off too, and a failed masking then withholds the text the same way as with OMC_REDACT_TOOL_OUTPUT=1. `storeUnreadable` (the secret store cannot be read, so the stored literals are not known) skips the compression in both modes: nothing is cut, stored or indexed, and the result keeps the credential-pattern masking.
+ */
+export function composeToolOutput(data, message = '', { budgetMs = REDACT_BUDGET_MS, contentRules = null, stateRoot = null, literals = [], storeUnreadable = false } = {}) {
   const text = contentRules?.text ? combineMessages(message, contentRules.text) : message;
   if (contentRules?.text) contentRules.commit();
+  const composed = { message: text, updatedToolOutput: undefined, rows: [], savings: [] };
+  const redactOn = process.env.OMC_REDACT_TOOL_OUTPUT === '1';
+  const mode = compressMode();
   const toolName = data.tool_name || data.toolName || '';
   const rawResponse = data.tool_response || data.toolOutput || '';
   const notices = [];
+  // Set for a computer-use result while OMC_COMPUTER=1, whatever the tree cut did: the compression leaves such a result alone,
+  // because a second cut could drop the focused rows of its element tree.
+  let treeHandled = false;
   // The cut of the element tree. A failure keeps the value as it is and adds a notice and a log row.
   const cut = (value) => {
-    if (!computerUseEnabled()) return { changed: false, value };
+    if (!computerUseEnabled() || !isComputerTool(toolName)) return { changed: false, value };
+    treeHandled = true;
     try {
       return observeComputerResult(toolName, value);
     } catch {
@@ -1499,40 +1632,62 @@ export function composeToolOutput(data, message = '', { budgetMs = REDACT_BUDGET
     }
   };
 
-  // The credential patterns run with OMC_REDACT_TOOL_OUTPUT=1. The stored secret literals (secret-mask.mjs) run whenever the
-  // secrets group is on, with the patterns off unless the switch is on.
-  const patterns = process.env.OMC_REDACT_TOOL_OUTPUT === '1';
-  if (!patterns && literals.length === 0) {
+  // Both switches off and no stored secret literal: the element tree is cut on the result as the host sent it.
+  let masked = null;
+  if (!redactOn && !mode && literals.length === 0) {
     const observed = cut(rawResponse);
     if (observed.changed && !NO_REPLACE.has(toolName)) composed.updatedToolOutput = replacementValue(toolName, observed.value);
-    composed.message = combineMessages(text, ...notices);
-    return composed;
   }
 
-  // The masking runs on the result as the host sent it, so the cut below only sees masked text.
-  try {
-    const result = redactToolResponse(toolName, rawResponse, { budgetMs, literals, patterns });
-    if (NO_REPLACE.has(toolName)) {
-      if (result.changed) {
-        notices.push(`[REDACT] ${toolName} output contains a credential pattern and could not be masked`);
-        composed.rows.push({ tool_name: toolName, size: result.chars, reason: 'no-replace' });
+  // With either switch or a stored secret literal the result is masked, and the cut and the replacement below use the masked value
+  // only. With the compression alone a failed masking sets no replacement, so the result stays as the host sent it.
+  if (redactOn || mode || literals.length > 0) {
+    // The stored secret literals are always masked in the replacement; the credential patterns only where their masking is wanted:
+    // with OMC_REDACT_TOOL_OUTPUT=1, with the compression switch, or when the element tree cut of a computer-use tool reads the masked text (not when the literals alone replace the result of another tool).
+    const compressing = mode === 'on' && compressTools().has(toolName);
+    const patterns = redactOn || (mode !== null && (literals.length === 0 || compressing || (computerUseEnabled() && isComputerTool(toolName))));
+    const maskRequired = redactOn || literals.length > 0;
+    try {
+      masked = redactToolResponse(toolName, rawResponse, { budgetMs, literals, patterns });
+      if (maskRequired && NO_REPLACE.has(toolName)) {
+        if (masked.changed) {
+          notices.push(`[REDACT] ${toolName} output contains a credential pattern and could not be masked`);
+          composed.rows.push({ tool_name: toolName, size: masked.chars, reason: 'no-replace' });
+        }
+      } else if (!NO_REPLACE.has(toolName)) {
+        const observed = cut(masked.value);
+        // The masked value replaces the result when masking changed it and the replacement is masked (OMC_REDACT_TOOL_OUTPUT=1, a stored
+        // secret literal, or the compression of this tool with OMC_COMPRESS_OUTPUT=1), or when the element tree cut changed it.
+        const maskReplaces = maskRequired || compressing;
+        const replaces = observed.changed || (masked.changed && maskReplaces);
+        if (replaces) composed.updatedToolOutput = observed.value;
+        // A withheld part is logged with OMC_REDACT_TOOL_OUTPUT=1, and also when it is in the replacement with the compression alone.
+        if (masked.unscanned > 0 && (redactOn || replaces)) composed.rows.push({ tool_name: toolName, size: masked.unscanned, reason: 'budget' });
       }
-    } else {
-      if (result.unscanned > 0) composed.rows.push({ tool_name: toolName, size: result.unscanned, reason: 'budget' });
-      const observed = cut(result.value);
-      if (result.changed || observed.changed) composed.updatedToolOutput = observed.value;
+    } catch {
+      masked = null;
+      if (maskRequired) {
+        notices.push(REDACT_FAILED_NOTICE);
+        composed.rows.push({ tool_name: toolName, reason: 'error' });
+        // A tool in NO_REPLACE keeps its result (the host rejects a replacement of it); every other result is replaced by the notice.
+        if (!NO_REPLACE.has(toolName)) composed.updatedToolOutput = withheldToolResponse(toolName, rawResponse, REDACT_FAILED_NOTICE);
+      }
     }
-  } catch {
-    notices.push(REDACT_FAILED_NOTICE);
-    composed.rows.push({ tool_name: toolName, reason: 'error' });
-    // A tool in NO_REPLACE keeps its result (the host rejects a replacement of it); every other result is replaced by the notice.
-    if (!NO_REPLACE.has(toolName)) composed.updatedToolOutput = withheldToolResponse(toolName, rawResponse, REDACT_FAILED_NOTICE);
+  }
+
+  // Not while the secret store cannot be read: the original would keep the stored values unmasked, so nothing is cut, stored or indexed.
+  if (mode && masked && !treeHandled && !NO_REPLACE.has(toolName) && compressTools().has(toolName) && !storeUnreadable) {
+    try {
+      compressResult(composed, toolName, masked.value, data, mode, stateRoot);
+    } catch {
+      // fail-open: the result stays as it was, with the masking replacement if masking changed it
+    }
   }
 
   let maskedMessage = '';
   try {
-    const masked = maskSecretLiterals(text, literals);
-    maskedMessage = patterns ? maskHighConfidenceSecrets(masked) : masked;
+    const literalMasked = maskSecretLiterals(text, literals);
+    maskedMessage = redactOn ? maskHighConfidenceSecrets(literalMasked) : literalMasked;
   } catch {
     // The message is the notice alone: its text is not returned unmasked.
     if (!notices.includes(REDACT_FAILED_NOTICE)) notices.push(REDACT_FAILED_NOTICE);
@@ -1874,7 +2029,8 @@ async function main() {
       } catch { /* the content rules are skipped for this call */ }
     }
 
-    // Generate contextual message, then compose it with the tool result (masking, see composeToolOutput)
+    // Generate contextual message, then compose it with the tool result (masking and cutting, see composeToolOutput)
+    const stateRootForCompose = compressMode() ? await resolveOmcStateRoot(directory).catch(() => null) : null;
     const pageRecoveryHint = process.env.OMC_PAGE_RECOVERY === '1' ? blockedOutputHint(toolName, toolInput, rawResponse) : null;
     const baseMessage = combineMessages(
       generateMessage(toolName, clippedToolOutput, sessionId, toolCount, directory, {
@@ -1912,7 +2068,7 @@ async function main() {
           ? await subagentNeedMessage(toolName, toolInput, rawResponse, data, directory, needMessageBudget, secretLiterals)
           : '',
       ),
-      { contentRules, literals: secretLiterals },
+      { contentRules, stateRoot: stateRootForCompose, literals: secretLiterals, storeUnreadable: secretNotice !== '' },
     );
 
     const response = { continue: true };
@@ -1934,6 +2090,13 @@ async function main() {
       try {
         const stateRoot = await resolveOmcStateRoot(directory);
         appendRedactRows(join(stateRoot, 'state', 'tool-output-redact', 'redact.jsonl'), composed.rows);
+      } catch { /* best-effort */ }
+    }
+
+    // The savings log holds sizes and names, never the text. Its write never breaks the hook.
+    if (stateRootForCompose && composed.savings.length > 0) {
+      try {
+        appendSavingsRows(savingsLogPath(stateRootForCompose), composed.savings);
       } catch { /* best-effort */ }
     }
 
