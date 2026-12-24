@@ -160,7 +160,6 @@ function logPresenceSkip(message: string): void {
     // The log is diagnostics only: a failed write must not change the notification outcome.
   }
 }
-import { isOffRecordEgress } from "../../scripts/lib/off-record-gate.mjs";
 
 /** Records a message this notification sent, so a reply to that message reaches the session that sent it. */
 async function registerReplyMessage(
