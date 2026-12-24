@@ -23,6 +23,7 @@ import type {
   SlackBotNotificationConfig,
   VerbosityLevel,
 } from "./types.js";
+import { parseChatRef, type FollowThroughPolicy } from "../features/commitments/store.js";
 import {
   getHookConfig,
   mergeHookConfigIntoNotificationConfig,
@@ -1048,6 +1049,27 @@ export function getReplyPlatforms(): ("discord-bot" | "telegram" | "slack-bot")[
 export function isFeishuReplyEnabled(): boolean {
   const notifConfig = getNotificationConfig();
   return !!notifConfig?.enabled && isPlatformActivated("feishu") && !!getEnabledReplyPlatformConfig<FeishuNotificationConfig>(notifConfig, "feishu");
+}
+
+/**
+ * `notifications.followThrough` of .omc-config.json: the owner's platform id and the chats whose messages may be read.
+ * Throws on a malformed source so a typo never widens what is read.
+ */
+export function getFollowThroughConfig(): FollowThroughPolicy {
+  const raw = readRawConfig();
+  const followThrough = (raw?.notifications as any)?.followThrough;
+  const rawOwnerId = followThrough?.ownerId;
+  // Telegram ids are numbers in JSON as often as strings; a whole number is the same id as its digits.
+  const ownerId = typeof rawOwnerId === "number" && Number.isSafeInteger(rawOwnerId) ? String(rawOwnerId) : rawOwnerId;
+  if (ownerId !== undefined && (typeof ownerId !== "string" || ownerId.trim() === "")) {
+    throw new Error("notifications.followThrough.ownerId must be a non-empty platform id");
+  }
+  const sources: unknown = followThrough?.sources ?? [];
+  if (!Array.isArray(sources)) throw new Error("notifications.followThrough.sources must be an array");
+  return {
+    ownerId: typeof ownerId === "string" ? ownerId.trim() : undefined,
+    sources: sources.map((source) => parseChatRef(String(source))),
+  };
 }
 
 /**

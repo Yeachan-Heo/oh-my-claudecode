@@ -94,6 +94,8 @@ import {
   type DeliveryOutcome,
   type IngressQueue,
 } from "./ingress-queue.js";
+import { noteFollowThroughMessage, noteFollowThroughText } from "../features/commitments/inbox.js";
+import { followThroughEnabled, type FollowThroughPolicy } from "../features/commitments/store.js";
 import {
   recordStartupFailure,
   startupVerdict,
@@ -461,6 +463,38 @@ export function getVoiceOrigin(): VoiceOrigin | null {
 /** Writes one line to the reply-listener log. The voice-reply path uses it because its Stop-hook child discards stderr. */
 export function logReplyListener(message: string): void {
   log(message);
+}
+
+/**
+ * Sources of followThrough the listener does not read. The listener reads one chat per platform, the reply chat, and
+ * only while that platform's reply listener is configured; a source outside that chat is never captured.
+ */
+export function unreadFollowThroughSources(
+  policy: FollowThroughPolicy,
+  config: ReplyListenerDaemonConfig,
+): string[] {
+  const readable = new Set<string>();
+  if (config.telegramBotToken && config.telegramChatId) readable.add(`tg:${config.telegramChatId}`);
+  // Discord and Slack messages are captured only from the authorized senders; Slack Socket Mode also needs WebSocket.
+  if (config.discordBotToken && config.discordChannelId && config.authorizedDiscordUserIds.length > 0)
+    readable.add(`dc:${config.discordChannelId}`);
+  if (
+    config.slackAppToken &&
+    config.slackBotToken &&
+    config.slackChannelId &&
+    config.authorizedSlackUserIds.length !== 0 &&
+    typeof WebSocket !== "undefined"
+  )
+    readable.add(`sl:${config.slackChannelId}`);
+  if (
+    config.feishuAppId &&
+    config.feishuAppSecret &&
+    config.feishuChatId &&
+    (config.authorizedFeishuOpenIds ?? []).length > 0
+  ) {
+    readable.add(`lk:${config.feishuChatId}`);
+  }
+  return policy.sources.filter((source) => !readable.has(source));
 }
 
 /**
@@ -2206,6 +2240,21 @@ export async function pollDiscord(
     if (state.discordLastMessageId === null && state.discordCutoffAt === undefined) state.discordCutoffAt = state.startedAt;
     const cutoff = routeCutoff(state.discordCutoffAt);
     for (const msg of sorted) {
+      const inbound: InboundMessage = {
+        platform: "discord-bot",
+        chat: config.discordChannelId ?? "",
+        senderId: msg.author.id,
+        sender: msg.author.username ?? msg.author.id,
+        messageId: msg.id,
+        text: msg.content,
+        // Only a reply to a message of this bot account counts as a mention; replies to other bots do not.
+        replyToBot: msg.referenced_message?.author.id === botId,
+        // A mention is a user entry of the message whose id is this bot account (Discord's `mentions` array).
+        mentionsBot: botId !== null && (msg.mentions ?? []).some((user) => user.id === botId),
+        sentAt: discordSentAt(msg.id),
+      };
+      // Captured only from an authorized author, as the other platforms capture only their authorized senders or chat
+      if (config.authorizedDiscordUserIds.includes(msg.author.id)) noteFollowThroughMessage(inbound, log);
       // Chat routes: a message that is not a reply to a registered notification goes to the route that covers it
       const repliedTo = msg.message_reference?.message_id
         ? lookupByMessageId("discord-bot", msg.message_reference.message_id)
@@ -2214,19 +2263,7 @@ export async function pollDiscord(
         !repliedTo &&
         botId !== null &&
         routeInbound(
-          {
-            platform: "discord-bot",
-            chat: config.discordChannelId ?? "",
-            senderId: msg.author.id,
-            sender: msg.author.username ?? msg.author.id,
-            messageId: msg.id,
-            text: msg.content,
-            // Only a reply to a message of this bot account counts as a mention; replies to other bots do not.
-            replyToBot: msg.referenced_message?.author.id === botId,
-            // A mention is a user entry of the message whose id is this bot account (Discord's `mentions` array).
-            mentionsBot: botId !== null && (msg.mentions ?? []).some((user) => user.id === botId),
-            sentAt: discordSentAt(msg.id),
-          },
+          inbound,
           config,
           cutoff,
         )
@@ -2400,6 +2437,10 @@ export async function pollTelegram(
         continue;
       }
 
+      // Captured only from the configured chat, the only chat the listener is authorized for on Telegram
+      if (String(msg.chat.id) === config.telegramChatId) {
+        noteFollowThroughText("tg", String(msg.chat.id), String(msg.message_id), String(msg.from?.id ?? ""), msg.text ?? "", log);
+      }
       // Chat routes: a message that is not a reply to a registered notification goes to the route that covers it
       const repliedTo = msg.reply_to_message?.message_id
         ? lookupByMessageId("telegram", String(msg.reply_to_message.message_id))
@@ -3312,6 +3353,15 @@ async function handleFeishuMessage(
     return;
   }
 
+  noteFollowThroughText(
+    "lk",
+    msg.chat_id,
+    msg.message_id,
+    senderId,
+    msg.msg_type === "text" ? (parseFeishuText(msg.body?.content) ?? "") : "",
+    log,
+  );
+
   // Only messages that mention the bot are taken (see pollFeishu); a mention of another person does not count
   if (!mentionsOpenId(msg.mentions, await botOpenIdOf(target))) {
     return;
@@ -3483,6 +3533,20 @@ async function pollLoop(): Promise<void> {
     process.exit(1);
   }
 
+  if (followThroughEnabled()) {
+    // An invalid followThrough config disables only the capture; the reply listener keeps running.
+    try {
+      const { getFollowThroughConfig } = await import("./config.js");
+      for (const source of unreadFollowThroughSources(getFollowThroughConfig(), config)) {
+        log(`WARN: follow-through source ${source} is not read by the reply listener; its messages are not captured`);
+      }
+    } catch (error) {
+      log(
+        `WARN: follow-through config is invalid, no message is captured: ${error instanceof Error ? error.message : String(error)}`,
+      );
+    }
+  }
+
   if (config.x) startXPolling(config.x, agentCredentials);
 
   const state = resumeDaemonState(readDaemonState());
@@ -3549,22 +3613,20 @@ async function pollLoop(): Promise<void> {
             // Chat routes: a message that is not a reply to a registered notification goes to the route that covers it
             const threadRoot =
               event.thread_ts && event.thread_ts !== event.ts ? event.thread_ts : undefined;
+            const inbound: InboundMessage = {
+              platform: "slack-bot",
+              chat: slackChannelId,
+              thread: threadRoot,
+              senderId: event.user,
+              sender: event.user,
+              messageId: event.ts,
+              text: event.text,
+            };
+            noteFollowThroughMessage(inbound, log);
             const repliedTo = threadRoot ? lookupByMessageId("slack-bot", threadRoot) : null;
             if (
               !repliedTo &&
-              routeInbound(
-                {
-                  platform: "slack-bot",
-                  chat: slackChannelId,
-                  thread: threadRoot,
-                  senderId: event.user,
-                  sender: event.user,
-                  messageId: event.ts,
-                  text: event.text,
-                },
-                config,
-                null,
-              )
+              routeInbound(inbound, config, null)
             ) {
               return;
             }

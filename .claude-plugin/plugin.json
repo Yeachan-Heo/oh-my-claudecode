@@ -87,6 +87,7 @@
     "./skills/find-simplifications/",
     "./skills/fix-ci/",
     "./skills/fix-merge-conflicts/",
+    "./skills/follow-through/",
     "./skills/get-pr-comments/",
     "./skills/goal-draft/",
     "./skills/graph/",
