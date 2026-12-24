@@ -12,7 +12,7 @@ export const EFFECT_KIND_PATTERN = /^[a-z][a-z0-9_-]{0,63}$/;
 const RULE_FIELDS = new Set(['tool', 'match', 'effect_kind', 'require', 'owner_authorization_ref']);
 const REQUIRE_VALUES = new Set(['strict', 'explicit_no_blind_retry']);
 const WRITE_TOOLS = new Set(['Write', 'Edit', 'MultiEdit', 'NotebookEdit']);
-const SHELL_TOOLS = new Set(['Bash', 'PowerShell']);
+const SHELL_TOOLS = new Set(['Bash', 'PowerShell', 'Monitor']);
 
 function ruleProblem(rule) {
   if (rule === null || typeof rule !== 'object' || Array.isArray(rule)) return 'not an object';
@@ -83,7 +83,8 @@ function inputText(value) {
 
 /**
  * The first rule that covers a call: the same tool, and the rule's match occurs in the call's string values. A match of
- * `*` covers every input of the tool.
+ * `*` covers every input of the tool. A Monitor call whose input has a string `command` runs it as a Bash call does, so a
+ * Bash rule covers it too; a Monitor call without a command string is not covered by a Bash rule.
  * @param {object[]} rules
  * @param {string} toolName
  * @param {unknown} toolInput
@@ -91,7 +92,9 @@ function inputText(value) {
  */
 export function findProtectedRule(rules, toolName, toolInput) {
   const text = inputText(toolInput);
-  return rules.find((rule) => rule.tool === toolName && (rule.match === '*' || text.includes(rule.match)));
+  const monitorRunsCommand = toolName === 'Monitor' && typeof toolInput?.command === 'string';
+  const sameTool = (rule) => rule.tool === toolName || (monitorRunsCommand && rule.tool === 'Bash');
+  return rules.find((rule) => sameTool(rule) && (rule.match === '*' || text.includes(rule.match)));
 }
 
 /**
