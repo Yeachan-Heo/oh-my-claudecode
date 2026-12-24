@@ -173,7 +173,7 @@ export function refuseDeadTask(
 export async function runSessionCommand(
   command: SessionCommand,
   sender: ChatTaskKey,
-  routePaneId: string,
+  routePaneId: string | null,
   deps: SessionCommandDeps,
 ): Promise<string> {
   const path = deps.storePath;
@@ -199,6 +199,8 @@ export async function runSessionCommand(
           return `Task name ${command.name} is only digits, which teleport reads as a PR or issue number. Use a name with a letter.`;
         }
         assertCanAddChatTask(recordNow(), command.name);
+        // The new task starts in the project of the pane the route names; without that pane there is no project to start in.
+        if (routePaneId === null) return "This chat has no running session, so there is no project to start a task in.";
         const cwd = deps.projectDir(routePaneId);
         const started = await deps.launch({ name: command.name, worktree: command.worktree, cwd });
         try {

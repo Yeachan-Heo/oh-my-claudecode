@@ -123,7 +123,7 @@ const BUDGET_BYTES: Record<string, number> = {
   compress: 1200,
   review: 3000,
   secrets: 1100,
-  media: 2400, // video_generate and music_generate with FAL_KEY and the fal models written in beforeAll; estimated by hand, not measured yet
+  media: 2850, // video_generate and music_generate with FAL_KEY and the fal models written in beforeAll; measured 2798
   meetings: 1600,
   testreport: 1900,
   web: 900,

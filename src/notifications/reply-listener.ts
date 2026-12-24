@@ -1242,7 +1242,7 @@ export async function runChatCommand(
   config: ReplyListenerDaemonConfig,
   message: InboundMessage,
   command: SessionCommand,
-  routePaneId: string,
+  routePaneId: string | null,
 ): Promise<void> {
   const reply = await runSessionCommand(command, taskKey(message), routePaneId, sessionCommandDeps());
   log(`Chat command ${command.kind} handled for ${message.platform} sender ${message.senderId}`);
