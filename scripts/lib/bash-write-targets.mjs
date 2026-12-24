@@ -17,11 +17,11 @@
 // Not resolved (known limits, for both judges): variables and command substitutions inside the path, CDPATH, a cd later in the body
 // of a condition or loop than its first command or on the line after elif, a cd run by env, nice, timeout or command time,
 // scripts read from a file, interpreters (python -c ...), unknown wrappers, a script piped into a shell, wildcards, braces, ANSI-C
-// escapes and tildes in the path, a here-document for sudo -i, sudo -s and su, coproc NAME { ...; }, flock FILE COMMAND, runuser -u USER --
-// COMMAND, a filter between a feeder and xargs, xargs -rI {}, abbreviated long options of the wrappers with a value in the next word,
+// escapes and tildes in the path, a here-document for sudo -i, sudo -s and su, coproc NAME { ...; }, a filter between a feeder and
+// xargs, abbreviated long options of the wrappers with a value in the next word,
 // tar --transform, --xform, bsdtar -s, --one-top-level, tar --exclude with a wildcard or naming a directory and any bsdtar --exclude,
 // the commands of tar --rsh-command and --rmt-command (remote archives), wildcard or listed (-T) archive members, commands that are not
-// listed (mkswap, blkdiscard, losetup, cryptsetup, mdadm, ...).
+// listed (mdadm, ...).
 
 import { lstatSync } from 'node:fs';
 import { posix } from 'node:path';
@@ -33,6 +33,22 @@ const MAX_WRITE_DEPTH = 6; // nested bash -c, eval, ssh, here-documents and find
 const WRITE_SHELLS = new Set(['bash', 'sh', 'dash', 'zsh', 'ksh', 'ash']);
 const WRITE_FEEDERS = new Set(['echo', 'printf', 'ls', 'find', 'readlink', 'realpath']); // commands whose arguments become the input of the next command in a pipe (xargs)
 const FIND_REFERENCE = /^-(?:newer|anewer|cnewer|samefile|newer[acmBt][acmBt])$/; // find tests whose argument is a file to compare with, not a file found
+const CRYPTSETUP_READ = new Set(['isLuks', 'luksDump', 'luksHeaderBackup', 'status', 'benchmark', 'tcryptDump', 'bitlkDump', 'fvault2Dump']); // the actions that only read a device (luksHeaderBackup writes only its --header-backup-file, which is checked; luksUUID reads too, without --uuid)
+// A key source (random bytes and stdin) is exempt only at the key position of cryptsetup: the operand after the device, only in CRYPTSETUP_KEY_FILE_ACTIONS; the device itself is never exempt.
+const CRYPTSETUP_KEY_SOURCE = new Set(['/dev/urandom', '/dev/random', '/dev/stdin']);
+// The actions whose operand after the device is a key file; no other action has a key position.
+const CRYPTSETUP_KEY_FILE_ACTIONS = new Set(['luksFormat', 'luksAddKey', 'luksRemoveKey', 'luksChangeKey']);
+
+// The wrappers the scanner reads: DEV_WRAPPERS, and flock and runuser, whose -c TEXT is a shell text read as eval. They are not in DEV_WRAPPERS, which the
+// role and verify guards unwrap too (unwrapCommand without a table), so the verdicts of those guards do not change with them.
+const WRITE_WRAPPERS = {
+  ...DEV_WRAPPERS,
+  flock: { val: ['-E', '--conflict-exit-code', '-w', '--timeout', '--wait'], skip: 1, text: ['-c', '--command'] }, // flock [OPTION] FILE COMMAND, or FILE -c TEXT
+  runuser: { val: ['-u', '--user', '-g', '--group', '-G', '--supp-group', '-s', '--shell', '-w', '--whitelist-environment'], skip: 1, text: ['-c', '--command', '--session-command'], anywhere: true, user: ['-u', '--user'] }, // the user is the first operand, unless -u names it; the last -c TEXT before -- is the command, wherever it stands
+};
+
+// su's options: the shell texts (-c, --command, --session-command; the last one counts) and the options with a value (su has no -u: the user is an operand).
+const SU_SHELL_TEXT = { val: ['-w', '--whitelist-environment', '-g', '--group', '-G', '--supp-group', '-s', '--shell'], text: ['-c', '--command', '--session-command'] };
 
 // The directory in force for the relative paths of the command being scanned (set per walk by bashWriteTargets and changedPath, followed through cd, pushd and
 // popd): undefined when the hook gave none (relative paths are then not read), a path, or null after a cd that the scanner cannot follow.
@@ -158,10 +174,58 @@ const WRITE_LEADING = new Set(['then', 'do', 'else', 'elif', '{', '!', 'if', 'wh
 const baseName = (value) => String(value).replace(/\/+$/, '').split('/').pop();
 const isAssignment = (value) => /^[A-Za-z_][A-Za-z0-9_]*=/.test(value);
 
+// The shell text of a text option (-c TEXT, -cTEXT, a c in a cluster, --command TEXT, --command=TEXT): { text, takesNext }, else undefined. A value letter
+// before the c ends the cluster, and its value is the rest of the word.
+const shellTextOption = (a, next, spec) => {
+  if (a.startsWith('--')) {
+    const eq = a.indexOf('=');
+    const name = eq > 0 ? a.slice(0, eq) : a;
+    if (!spec.text.some((o) => longIs(name, o, 3))) return undefined;
+    return eq > 0 ? { text: a.slice(eq + 1), takesNext: false } : { text: next ?? '', takesNext: true };
+  }
+  for (let k = 1; k < a.length; k++) {
+    if (spec.text.includes(`-${a[k]}`)) return k + 1 < a.length ? { text: a.slice(k + 1), takesNext: false } : { text: next ?? '', takesNext: true };
+    if (spec.val.includes(`-${a[k]}`)) return undefined;
+  }
+  return undefined;
+};
+
+// The last shell text among the words from `from` up to the first --, the words of value options skipped (getopt keeps the last -c). Only words with a dash are read.
+const lastShellText = (values, from, spec) => {
+  let text;
+  for (let k = from; k < values.length && values[k] !== '--';) {
+    const sh = values[k].startsWith('-') ? shellTextOption(values[k], values[k + 1], spec) : undefined;
+    if (sh !== undefined) { text = sh.text; k += sh.takesNext ? 2 : 1; } else k += wrapperTakesValue(spec.val, values[k]) ? 2 : 1;
+  }
+  return text;
+};
+
+// runuser -u USER, --user=USER, and a u in a cluster before any value letter: the option names the user, so the first operand is no user.
+const userOptionIn = (a, spec) => {
+  if (a.startsWith('--')) return spec.user.some((o) => longIs(a.split('=')[0], o, 3));
+  for (let k = 1; k < a.length; k++) {
+    if (spec.user.includes(`-${a[k]}`)) return true;
+    if (spec.val.includes(`-${a[k]}`)) return false;
+  }
+  return false;
+};
+
+// The replace string of xargs -I STR, -iSTR, -i and --replace[=STR], also as a letter of a cluster (-rI {}, -rI{}, -ri): the rest of the word, or the next
+// word for -I. undefined when the word names none.
+const xargsReplaceOf = (a, next, spec) => {
+  if (a.startsWith('--')) { const m = /^--replace(?:=(.*))?$/.exec(a); return m ? (m[1] || '{}') : undefined; }
+  for (let k = 1; k < a.length; k++) {
+    if (a[k] === 'I') return k + 1 < a.length ? a.slice(k + 1) : next;
+    if (a[k] === 'i') return a.slice(k + 1) || '{}';
+    if (spec.val.includes(`-${a[k]}`) || spec.opt?.includes(a[k])) return undefined;
+  }
+  return undefined;
+};
+
 // [name, ...args] without leading keywords, assignments and wrappers: { name, args, xargs, replace, delim }, or null when nothing is left.
 // xargs: the command is fed by xargs; replace: the replace string of xargs -I, -i or --replace; delim: the value of xargs -d. env -S TEXT is a command line of its own: it
 // comes back as eval with TEXT followed by the remaining arguments, but when TEXT starts with an option or with time (a program to env) its words go through env's options again.
-export function unwrapCommand(values, keywords = new Set()) { // keywords: indexes of the words that are a plain unquoted time at the start of a pipeline
+export function unwrapCommand(values, keywords = new Set(), wrappers = DEV_WRAPPERS, also = []) { // keywords: indexes of the words that are a plain unquoted time at the start of a pipeline; wrappers: the table read (the scanner passes WRITE_WRAPPERS); also: receives the shell texts of flock and runuser besides the command they run
   let at = 0;
   let keyword = true; // still at the start of the command, where time is the keyword of the shell (only -p and -- follow it)
   let xargs = false;
@@ -172,19 +236,31 @@ export function unwrapCommand(values, keywords = new Set()) { // keywords: index
     while (at < values.length && (isAssignment(values[at]) || WRITE_LEADING.has(values[at]) || values[at] === 'function')) { if (isAssignment(values[at])) keyword = false; at += values[at] === 'function' ? 2 : 1; } // function NAME { ...
     if (at >= values.length) return null;
     const name = baseName(values[at]);
-    const spec = Object.hasOwn(DEV_WRAPPERS, name) ? DEV_WRAPPERS[name] : null;
+    const spec = Object.hasOwn(wrappers, name) ? wrappers[name] : null;
     if (!spec) return { name, args: values.slice(at + 1), xargs, replace, dir, delim };
+    if (name === 'flock' || name === 'runuser') { // the -c texts of every word after the wrapper (splitArgs: the last value of each): checked besides the command unwrapped below
+      const { values: texts } = splitArgs(values.slice(at + 1), ['-c', '--command', '--session-command']);
+      for (const k of ['-c', '--command', '--session-command']) if (texts[k] !== undefined) also.push(texts[k]);
+    }
     const timeKeyword = keyword && name === 'time' && keywords.has(at);
     if (!timeKeyword) keyword = false;
     let i = at + 1;
     let split;
     let chdir; // the last -C or --chdir of this env: it counts alone and relative to the directory env started in
+    let user = false; // runuser -u named the user
+    if (spec.anywhere) { // runuser: the -c TEXT is read from every word before --, the last one counting, so an option after the user counts too
+      const text = lastShellText(values, at + 1, spec);
+      if (text !== undefined) return { name: 'eval', args: [text], xargs, replace, dir };
+    }
     for (; i < values.length; i++) {
       const a = values[i];
       if (a === '--') { i++; break; }
       if (timeKeyword && a !== '-p') break;
       if (spec.assign && isAssignment(a)) continue;
-      if (!a.startsWith('-') || (a === '-' && name !== 'env')) break; // for env a lone dash is -i
+      if (!a.startsWith('-') || (a === '-' && name !== 'env' && name !== 'runuser')) break; // for env and runuser a lone dash is an option (-i, -l)
+      const sh = spec.text ? shellTextOption(a, values[i + 1], spec) : undefined; // flock -c TEXT, runuser -c TEXT: a shell text, and the words after it are its arguments
+      if (sh !== undefined) return { name: 'eval', args: [sh.text], xargs, replace, dir }; // the words after the text are no part of it: runuser's user, or the arguments of the shell
+      if (spec.user && userOptionIn(a, spec)) user = true; // runuser -u USER: the first operand is the command
       const envS = name === 'env' && !a.startsWith('--') ? /^-[^uCaS-]*S/.exec(a) : null; // -S inside a cluster, before any letter that takes a value
       if (envS || (name === 'env' && longIs(a.split('=')[0], '--split-string', 3))) { // the text to split follows, attached or as the next argument
         const eq = a.indexOf('=');
@@ -198,9 +274,8 @@ export function unwrapCommand(values, keywords = new Set()) { // keywords: index
         else if (shortC) chdir = a.length > shortC[0].length ? a.slice(shortC[0].length) : values[i + 1];
       }
       if (name === 'xargs') {
-        if (a === '-I') replace = values[i + 1];
-        const m = /^(?:-I(.+)|-i(.*)|--replace(?:=(.*))?)$/.exec(a);
-        if (m) replace = m[1] ?? (m[2] || m[3] || '{}');
+        const r = xargsReplaceOf(a, values[i + 1], spec);
+        if (r !== undefined) replace = r;
         const d = xargsDelimiterOf(a, values[i + 1], spec);
         if (d !== undefined) delim = d;
       }
@@ -222,7 +297,15 @@ export function unwrapCommand(values, keywords = new Set()) { // keywords: index
     }
     if (name === 'command' && values.slice(at + 1, i).some((o) => /^-[a-z]*[vV]/.test(o))) return null; // command -v only looks the name up
     if (name === 'xargs') xargs = true;
-    at = i + (spec.skip ?? 0);
+    // the operands before the command (flock FILE; runuser USER unless -u names the user), then the text option that may follow them (flock FILE -c TEXT)
+    let j = i + (spec.user && user ? 0 : (spec.skip ?? 0));
+    while (spec.text && j < values.length && values[j].startsWith('-') && values[j] !== '-' && values[j] !== '--') {
+      const after = shellTextOption(values[j], values[j + 1], spec);
+      if (after !== undefined) return { name: 'eval', args: [after.text], xargs, replace, dir };
+      j += wrapperTakesValue(spec.val, values[j]) ? 2 : 1;
+    }
+    if (spec.text && values[j] === '--') j++;
+    at = j;
   }
 }
 
@@ -508,6 +591,37 @@ function extraCommand(name, args) {
     return partedReadsOnly(operands.slice(operands[0]?.startsWith('/') ? 1 : 0)) ? null : firstChanged(operands);
   }
   if (name === 'tar' || name === 'gtar' || name === 'bsdtar') return activeJudge.namesEntries ? null : hit(tarExtractDir(args, name)); // the claim judge claims no directory of an extraction
+  if (name === 'mkswap' || name === 'blkdiscard') { // both write to every device they are given (the signature, or the discard of all its data); -h and -V only print
+    const { shorts, longs, operands } = parseGetopt(args, 'LUplo', ['--label', '--uuid', '--pagesize', '--offset', '--length', '--step']);
+    if (shorts.some((c) => c === 'h' || c === 'V') || longs.some((l) => longIs(l, '--help', 3) || longIs(l, '--version', 3))) return null;
+    return hit(firstChanged(operands));
+  }
+  if (name === 'losetup') { // -a, -l, -j and a status of one device (losetup /dev/loop0) only read; detaching, and attaching a file to a device, change it
+    const { shorts, longs, operands, values } = parseGetopt(args, 'bcdjoO', ['--offset', '--sector-size', '--associated', '--output', '--sizelimit', '--loop-ref', '--detach', '--set-capacity']);
+    const loopdevs = values.filter(([key]) => key === 'c' || key === 'd' || longIs(key, '--detach', 3) || longIs(key, '--set-capacity', 3)).map(([, value]) => value); // -d and -c take the loop device: attached, after = or as the next word
+    const detaching = shorts.some((c) => c === 'c' || c === 'd' || c === 'D') || longs.some((l) => longIs(l, '--detach', 3) || longIs(l, '--detach-all', 3) || longIs(l, '--set-capacity', 3));
+    const attaching = operands.length >= 2 || (operands.length >= 1 && (shorts.includes('f') || longs.some((l) => longIs(l, '--find', 3))));
+    return detaching || attaching ? hit(firstChanged([...loopdevs, ...operands])) : null;
+  }
+  if (name === 'cryptsetup') { // the first operand is the action: the actions that only read pass, but the header backup file they write is checked; any other action changes the devices it is given
+    const { shorts, longs, operands, values } = parseGetopt(args, 'cshdiStMoblTpI', ['--cipher', '--key-size', '--hash', '--iter-time', '--key-slot', '--key-file', '--type', '--timeout', '--header-backup-file', '--header', '--offset', '--size', '--keyfile-size', '--tries', '--keyfile-offset', '--token-id', '--volume-key-file', '--skip', '--pbkdf', '--align-payload', '--integrity', '--sector-size', '--label', '--subsystem', '--uuid', '--pbkdf-memory', '--pbkdf-parallel', '--pbkdf-force-iterations', '--master-key-file', '--keyslot-cipher', '--keyslot-key-size', '--new-keyfile', '--new-keyfile-size', '--new-keyfile-offset', '--new-key-slot', '--new-key-size', '--new-key-description', '--new-token-id', '--new-volume-key-file', '--new-volume-key-keyring', '--priority', '--key-description', '--integrity-key-size', '--luks2-metadata-size', '--luks2-keyslots-size', '--device-size', '--active-name', '--resilience', '--resilience-hash', '--reduce-device-size', '--hotzone-size', '--block-size', '--progress-frequency', '--json-file', '--token-type', '--veracrypt-pim', '--volume-key-keyring', '--link-vk-to-keyring', '--external-tokens-path']);
+    if (shorts.some((c) => c === 'V') || longs.some((l) => longIs(l, '--help', 3) || longIs(l, '--version', 3))) return null; // -h is the hash here, a value letter
+    const read = CRYPTSETUP_READ.has(operands[0]) || (operands[0] === 'luksUUID' && !longs.some((l) => longIs(l, '--uuid', 3)));
+    // every operand after the action is a target, a key file too (luksFormat disk.img /dev/sdb1 would hand the device over as the key); a key source is no target only as the key file (the operand after the device, for the actions in CRYPTSETUP_KEY_FILE_ACTIONS), never as the device.
+    // The action is no path: a relative word there is not read (a cd the guard cannot follow would refuse the action name), an absolute one is. The mapping name
+    // of close and open is no path either (close: the name; open: the device, then the name), so it is no target.
+    const nameAt = operands[0] === 'close' || operands[0] === 'luksClose' ? 1 : (operands[0] === 'open' || operands[0] === 'luksOpen' ? 2 : -1);
+    const keyAction = CRYPTSETUP_KEY_FILE_ACTIONS.has(operands[0]);
+    const targets = read ? [] : operands.flatMap((o, i) => (i > 0 || o.startsWith('/')) && i !== nameAt ? [[o, keyAction && i === 2]] : []); // [operand, key position]
+    const headers = values.filter(([key]) => key === '--header').map(([, value]) => value); // a detached header the action writes
+    const backups = values.filter(([key]) => key === '--header-backup-file').map(([, value]) => value);
+    for (const [o, keyAt] of targets) {
+      const d = changed(o, true, true);
+      const f = d && !(keyAt && CRYPTSETUP_KEY_SOURCE.has(d)) ? take({ what: name, path: d }) : null;
+      if (f) return f;
+    }
+    return hit(firstChanged([...(read ? [] : headers), ...backups]));
+  }
   if (name === 'unzip') {
     // the options come before the archive (the first word that is no option); after it every word is a pattern for a member, even one that looks like an option,
     // except -x with the patterns to leave out up to the next word with a dash, and -d with its directory
@@ -541,6 +655,8 @@ function extraCommand(name, args) {
   return undefined;
 }
 
+// The shell texts that unwrapCommand collects for flock and runuser (also): the first finding, else null.
+const writeAlso = (texts, depth) => { for (const t of texts) { const f = shellOf(t, depth); if (f) return f; } return null; };
 // The text of a shell (bash -c, eval, ssh, a here-document fed to a shell). A text the tokenizer cannot read to its end is refused whole.
 const shellOf = (text, depth) => {
   const t = tokenizeBash(text);
@@ -699,15 +815,16 @@ function writeCommand(name, args, fed, depth) {
         while (end < args.length && args[end] !== ';' && args[end] !== '+') end++;
         // The claim judge leaves out the words that hold {} (each entry the walk finds, which it cannot name) and keeps the others; the other judges put the start directory in place of {}.
         const words = args.slice(k + 1, end);
-        const inner = unwrapCommand(activeJudge.namesEntries ? words.filter((x) => !x.includes('{}')) : words.map((x) => (start ? x.split('{}').join(start) : x)));
-        const found = inner && writeCommand(inner.name, inner.args, [], depth);
+        const also = [];
+        const inner = unwrapCommand(activeJudge.namesEntries ? words.filter((x) => !x.includes('{}')) : words.map((x) => (start ? x.split('{}').join(start) : x)), new Set(), WRITE_WRAPPERS, also);
+        const found = inner && (writeCommand(inner.name, inner.args, [], depth) ?? writeAlso(also, depth));
         if (found) return found.unread ? found : { what: `find -exec ${inner.name}`, path: found.path };
         k = end;
       }
     }
     return null;
   }
-  const nests = name === 'eval' || name === 'ssh' || name === 'su' || name === 'runuser' || name === 'flock' || WRITE_SHELLS.has(name);
+  const nests = name === 'eval' || name === 'ssh' || name === 'su' || WRITE_SHELLS.has(name);
   if (!nests) return null;
   if (depth >= MAX_WRITE_DEPTH) { // beyond the depth limit a visible /dev path is refused, and so is a text the tokenizer cannot read to its end; anything else passes
     const t = tokenizeBash(args.join(' '));
@@ -716,9 +833,9 @@ function writeCommand(name, args, fed, depth) {
     return take(activeJudge.nested(`${name} (nested too deep to inspect)`, t.tokens, scanCwd));
   }
   if (name === 'eval') { const text = (args[0] === '--' ? args.slice(1) : args).join(' '); return text ? shellOf(text, depth) : null; } // -- ends the options of the builtin
-  if (name === 'su' || name === 'runuser' || name === 'flock') {
-    const { values } = splitArgs(args, ['-c', '--command']);
-    return values['-c'] !== undefined || values['--command'] !== undefined ? shellOf(values['-c'] ?? values['--command'], depth) : null;
+  if (name === 'su') { // the last shell text counts, as getopt keeps it: -c, --command, --session-command, in a cluster (-lc TEXT) or after =
+    const text = lastShellText(args, 0, SU_SHELL_TEXT);
+    return text !== undefined ? shellOf(text, depth) : null;
   }
   if (name === 'ssh') { // the remote command runs on another machine, which has its own /dev and no guard of ours
     const withValue = ['-p', '-i', '-l', '-o', '-F', '-J', '-L', '-R', '-D', '-b', '-c', '-e', '-m', '-O', '-Q', '-S', '-W', '-w', '-B', '-E', '-I'];
@@ -844,12 +961,13 @@ function scanTokens(tokens, heredocs, depth) {
       if (piped || op === '|' || op === '|&' || op === '&') scanCwd = dir; // a subshell leaves the directory as it was
       else if (maybe && scanCwd !== dir && !(group.bodyLine && protectedDir(scanCwd))) scanCwd = null; // the group may not have run
     }
-    const unwrapped = words.length ? unwrapCommand(words, timeWords) : null;
+    const also = []; // the -c texts of flock and runuser, checked besides the command they run
+    const unwrapped = words.length ? unwrapCommand(words, timeWords, WRITE_WRAPPERS, also) : null;
     let found = null;
     if (unwrapped) {
       const inForce = scanCwd;
       if (unwrapped.dir !== undefined) scanCwd = unwrapped.dir; // env -C: the directory of the wrapped command only
-      found = writeCommand(unwrapped.name, unwrapped.args, fed, depth);
+      found = writeCommand(unwrapped.name, unwrapped.args, fed, depth) ?? writeAlso(also, depth);
       // the path from the pipe lands at the end of the arguments, or in the place of the replace string of xargs -I
       const feedDev = pipeDev ?? (unwrapped.xargs && !found ? fedPathIn(fed, unwrapped.delim) : null); // the path xargs reads from a pipe, or from a here-string or here-document
       if (!found && unwrapped.xargs && feedDev) {
