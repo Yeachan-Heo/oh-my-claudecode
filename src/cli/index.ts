@@ -118,10 +118,7 @@ import { remoteCommand } from './commands/remote.js';
 import { guiCommand } from './commands/gui.js';
 import { toolsCommand } from './commands/tools-serve.js';
 import { profileCommand } from './commands/profile.js';
-import { capabilitiesCheckCommand, capabilitiesLockCommand } from './commands/capabilities.js';
-import { tddGuardInitCommand } from './commands/tdd-guard.js';
 import { hookIntegrityStoreCommand, hookIntegrityVerifyCommand } from './commands/hook-integrity.js';
-import { sessionSearchCommand } from './commands/session-search.js';
 import {
   backupCompareCommand,
   backupExportCommand,
@@ -183,17 +180,6 @@ import { rtkCheckCommand } from './commands/rtk-check.js';
 import { fleetCommand } from './commands/fleet.js';
 import { goalCommand } from './commands/goal.js';
 import { cronCommand } from './commands/cron.js';
-import { repoRecapCommand } from './commands/repo-recap.js';
-import { factoryCommand } from './commands/factory.js';
-import { webchatCommand } from './commands/webchat.js';
-import { watchCommand } from './commands/watch.js';
-import { sshCommand } from './commands/ssh.js';
-import { mcpCommand } from './commands/mcp-registry.js';
-import { remoteCommand } from './commands/remote.js';
-import { guiCommand } from './commands/gui.js';
-import { registerTermCommand } from './commands/term.js';
-import { toolsCommand } from './commands/tools-serve.js';
-import { profileCommand } from './commands/profile.js';
 import { verifyTreeCommand } from '../verify-tree/command.js';
 import { warnIfWin32 } from './win32-warning.js';
 import { autoresearchCommand } from './autoresearch.js';
