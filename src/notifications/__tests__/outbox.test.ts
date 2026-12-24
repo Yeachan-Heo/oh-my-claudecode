@@ -7,7 +7,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createServer, type IncomingMessage, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, renameSync, rmSync, utimesSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, utimesSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -22,6 +22,8 @@ import {
 } from "../outbox.js";
 import { sendWebhook } from "../dispatcher.js";
 import { notify } from "../index.js";
+import { relayFlushCommand } from "../../cli/commands/relay.js";
+import { setOffRecord } from "../../../scripts/lib/off-record-gate.mjs";
 import type { NotificationPayload } from "../types.js";
 
 const DAY_MS = 24 * 60 * 60 * 1000;
@@ -41,6 +43,17 @@ vi.mock("../tmux.js", () => ({
   getCurrentTmuxSession: () => null,
   getCurrentTmuxPaneId: () => null,
 }));
+
+// The stored secret literals are set per test; without a set, the real reader runs.
+const secretStore = vi.hoisted(() => ({ current: null as null | { literals: string[]; notice: string; withheld: string } }));
+vi.mock("../../../scripts/lib/secret-literals.mjs", async (importOriginal) => {
+  const actual = await importOriginal<Record<string, unknown>>();
+  return {
+    ...actual,
+    loadSecretLiterals: (...args: unknown[]) =>
+      secretStore.current ?? (actual.loadSecretLiterals as (...rest: unknown[]) => unknown)(...args),
+  };
+});
 
 // The flush child is recorded, not started: the tests run the drain in this process.
 const spawned = vi.hoisted(() => ({ args: [] as string[][] }));
@@ -82,6 +95,7 @@ function queuedInput(url: string): OutboxInput {
     url,
     method: "POST",
     secretEnv: null,
+    sessionId: null,
     createdAt: new Date().toISOString(),
     body: { event: "session-idle" },
   };
@@ -153,6 +167,7 @@ describe("notification outbox", () => {
     previousWebhook = process.env.OMC_WEBHOOK;
     process.env.OMC_HOME = home;
     process.env.OMC_NOTIFY_OUTBOX = "1";
+    process.env.OMC_JEV_LOG_DIR = join(home, "jev");
     // The webhook platform sends only while its OMC_* switch is set (getEnabledPlatforms).
     process.env.OMC_WEBHOOK = "1";
     receiver = await startReceiver();
@@ -161,6 +176,10 @@ describe("notification outbox", () => {
 
   afterEach(async () => {
     vi.unstubAllGlobals();
+    secretStore.current = null;
+    delete process.env.OMC_OFF_RECORD;
+    delete process.env.OMC_JEV_LOG_DIR;
+    delete process.env.CLAUDE_CODE_SESSION_ID;
     await stopServer(receiver.server);
     if (previousHome === undefined) delete process.env.OMC_HOME;
     else process.env.OMC_HOME = previousHome;
@@ -411,6 +430,76 @@ describe("notification outbox", () => {
     expect(spawned.args).toHaveLength(1);
     drainAfterSuccess(at + 61_000);
     expect(spawned.args).toHaveLength(2);
+  });
+
+  it("does not send a queued delivery whose session became off-record before the drain", async () => {
+    process.env.OMC_OFF_RECORD = "1";
+    await notify("session-idle", { sessionId: "s-off" });
+    expect(queuedFiles()).toHaveLength(1);
+
+    setOffRecord({ sessionId: "s-off", offRecord: true });
+    receiver.status = 200;
+    expect(await drainOutbox()).toMatchObject({ sent: 0, offRecord: 1 });
+    expect(receiver.received).toHaveLength(0);
+    expect(queuedFiles()).toHaveLength(0);
+  });
+
+  it("removes a queued delivery of an off-record session without calling fetch", async () => {
+    process.env.OMC_OFF_RECORD = "1";
+    setOffRecord({ sessionId: "s-off", offRecord: true });
+    enqueueDelivery("off-1", { ...queuedInput(receiver.url), sessionId: "s-off" });
+    const fetchImpl = vi.fn(async (_input: RequestInfo | URL, _init?: RequestInit) => new Response(null, { status: 200 }));
+
+    expect(await drainOutbox({ fetchImpl })).toMatchObject({ sent: 0, offRecord: 1 });
+    expect(fetchImpl).not.toHaveBeenCalled();
+    expect(queuedFiles()).toHaveLength(0);
+  });
+
+  it("sends a queued delivery of another session while one session is off-record", async () => {
+    process.env.OMC_OFF_RECORD = "1";
+    setOffRecord({ sessionId: "s-off", offRecord: true });
+    enqueueDelivery("off-2", { ...queuedInput(receiver.url), sessionId: "s-off" });
+    enqueueDelivery("on-2", { ...queuedInput(receiver.url), sessionId: "s-on" });
+    receiver.status = 200;
+
+    expect(await drainOutbox()).toMatchObject({ sent: 1, offRecord: 1 });
+    expect(receiver.received.map((item) => item.requestId)).toEqual(["on-2"]);
+  });
+
+  it("masks a stored secret in the queued copy of a failed delivery", async () => {
+    secretStore.current = { literals: ["sk-stored-secret-7f3a9c"], notice: "", withheld: "" };
+    await sendWebhook({ enabled: true, url: receiver.url }, { ...payload(), message: "key sk-stored-secret-7f3a9c" });
+
+    const [file] = queuedFiles();
+    expect(file).toBeDefined();
+    const queued = readFileSync(join(outboxRoot(), file), "utf8");
+    expect(queued).toContain("\"event\":\"session-idle\"");
+    expect(queued).not.toContain("sk-stored-secret-7f3a9c");
+  });
+
+  it("writes no queue file when the secret store cannot be read", async () => {
+    secretStore.current = { literals: [], notice: "the secret store cannot be read", withheld: "" };
+    await sendWebhook({ enabled: true, url: receiver.url }, payload());
+    expect(queuedFiles()).toHaveLength(0);
+  });
+
+  it("refuses relay flush from an off-record session and sends nothing", async () => {
+    process.env.OMC_OFF_RECORD = "1";
+    process.env.CLAUDE_CODE_SESSION_ID = "s-off";
+    setOffRecord({ sessionId: "s-off", offRecord: true });
+    enqueueDelivery("flush-off", { ...queuedInput(receiver.url), sessionId: "s-off" });
+    const fetchStub = vi.fn(async (_input: RequestInfo | URL, _init?: RequestInit) => new Response(null, { status: 200 }));
+    vi.stubGlobal("fetch", fetchStub);
+    const errors = vi.spyOn(console, "error").mockImplementation(() => undefined);
+
+    try {
+      expect(await relayFlushCommand()).toBe(2);
+      expect(errors).toHaveBeenCalledWith(expect.stringContaining("off-record"));
+    } finally {
+      errors.mockRestore();
+    }
+    expect(fetchStub).not.toHaveBeenCalled();
+    expect(queuedFiles()).toHaveLength(1);
   });
 
   it("runs the CLI relay flush from the bundle and imports the dist module elsewhere", () => {
