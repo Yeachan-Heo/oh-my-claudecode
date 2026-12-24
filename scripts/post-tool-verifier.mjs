@@ -1679,7 +1679,7 @@ function pressureStage(composed, data, pressure, stateRoot, maskedValue) {
  * result is not cut again while OMC_COMPUTER=1, because a second cut could drop the focused rows. With OMC_PRESSURE_OUTPUT a Bash result is then cut
  * to the free share of the context window (see pressureStage). (4) The text of the
  * content rules (OMC_CONTENT_RULES) is added to the message; the rules read the original result, which the caller passes in
- * `contentRules` already matched. (5) With OMC_REDACT_TOOL_OUTPUT=1 or a stored literal the message, now with that text, is masked with the profile of
+ * `contentRules` already matched. (5) With OMC_REDACT_TOOL_OUTPUT=1 the message, now with that text, is masked with the profile of
  * the result. (6) The replacement of the tool result is present only when a cut or the masking changed something. A failure of the
  * element tree cut skips it, with a notice and a log row, and the result stays masked when OMC_REDACT_TOOL_OUTPUT=1. A failed
  * compression keeps the result as it was, and a failed masking of the result skips the compression and sets no replacement. A failure of the content rules is
@@ -1689,6 +1689,8 @@ function pressureStage(composed, data, pressure, stateRoot, maskedValue) {
  * both written by the caller. A tool in NO_REPLACE keeps its result and gets a notice instead. `contentRules` is `{ text, commit }`
  * or null; commit runs once the text is part of the message. `stateRoot` is the OMC state root, needed by `on` mode. `pressure` is
  * the window anchor of OMC_PRESSURE_OUTPUT (see pressureStage); without it the result is not cut by pressure.
+ * `literals` are the stored secret values (secret-mask.mjs): they are masked in the result and in the message whenever there are any,
+ * with either switch off too, and a failed masking then withholds the text the same way as with OMC_REDACT_TOOL_OUTPUT=1.
  */
 export function composeToolOutput(data, message = '', { budgetMs = REDACT_BUDGET_MS, contentRules = null, stateRoot = null, pressure = null, literals = [] } = {}) {
   const text = contentRules?.text ? combineMessages(message, contentRules.text) : message;
