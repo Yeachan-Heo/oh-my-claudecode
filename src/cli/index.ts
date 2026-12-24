@@ -118,6 +118,7 @@ import { memoryInboxAcceptCommand, memoryInboxListCommand, memoryInboxRejectComm
 import { resolveMemoryUtilityRoot, resolveProjectMemoryRoot, resolveReportRoot } from '../hooks/project-memory/root.js';
 import { annotateRenderCommand } from './commands/annotate.js';
 import { registerMemoryCorpusCommand } from './commands/memory-corpus.js';
+import { registerMemoryModeCommand } from './commands/memory-mode.js';
 import { resolveSessionStateAnchor } from '../lib/worktree-paths.js';
 import {
   memoryDiagnoseCommand,
@@ -2101,6 +2102,7 @@ memorySkillsCmd
   });
 
 registerMemoryCorpusCommand(memoryCmd);
+registerMemoryModeCommand(memoryCmd);
 
 memorySkillsCmd
   .command('promote <name>')

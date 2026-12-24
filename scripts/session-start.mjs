@@ -13,10 +13,14 @@ import { join, dirname, basename, resolve, relative, isAbsolute } from 'path';
 import { homedir } from 'os';
 import { createRequire } from 'node:module';
 import { fileURLToPath, pathToFileURL } from 'url';
-import { getClaudeConfigDir, getUpdateCheckCachePath } from './lib/config-dir.mjs';
+import { getClaudeConfigDir, getOmcConfigDir, getUpdateCheckCachePath } from './lib/config-dir.mjs';
 import { emitUpdateTelemetry, flushUpdateTelemetry } from './lib/update-telemetry.mjs';
 import { resolveOmcStateRoot } from './lib/state-root.mjs';
 import { commitDeliveredStartBlocks, fitStartBlocks } from './lib/start-blocks.mjs';
+// onboarding: checklist for the first startup (opt-in OMC_ONBOARDING=1)
+import { loadOnboardingBlock } from './lib/onboarding.mjs';
+// memory mode: the chosen mode is named in the observation index (opt-in OMC_MEMORY_MODE or the project file)
+import { explicitMode, resolveMode } from './lib/memory-modes.mjs';
 import { markMediaJobsDelivered } from './lib/media-jobs.mjs';
 import { isToolGroupEnabled } from './lib/tool-groups.mjs';
 // model-overlay: block for the session model (opt-in OMC_MODEL_OVERLAY=1)
@@ -2132,7 +2136,7 @@ async function workspaceAdvisoryMessages({ directory, omcRoot, data, sessionId, 
     autoMemoryMessage(directory),
     treeEnabled ? settledStep(workspaceTreeBlock(directory, projectMemoryModules)) : null,
     repoMapEnabled ? settledStep(runAbsorbedStep('repo-map', { directory, budgetTokens: repoMapStartTokens() })) : null,
-    observationIndexMessage(omcRoot),
+    observationIndexMessage(omcRoot, directory),
   ]);
   const wikiMessage = wiki && envelopeText ? envelopeText.untrustedEnvelopeAround(wiki, 'file-content') : wiki;
   if (wikiMessage && envelopeText) indivisibleMessages.add(wikiMessage);
@@ -2203,7 +2207,7 @@ async function workspaceTreeBlock(directory, projectMemoryModules) {
 }
 
 // The observation index (OMC_OBSERVATIONS=1): the newest observations of the project. Null without the switch, the store or rows.
-async function observationIndexMessage(omcRoot) {
+async function observationIndexMessage(omcRoot, directory) {
   if (!observationsOn(process.env)) return null;
   // The store opens inside the guard: a damaged or foreign events database leaves out the index, never the start context.
   let db = null;
@@ -2212,7 +2216,8 @@ async function observationIndexMessage(omcRoot) {
     if (!db) return null;
     const rows = observationRows(db, INDEX_ROWS);
     if (rows.length === 0) return null;
-    return observationIndexLines(rows, { maxBytes: 2000, reference: eventsDbPath(omcRoot) });
+    const mode = explicitMode(await resolveMode({ cwd: directory, env: process.env }));
+    return observationIndexLines(rows, { maxBytes: 2000, reference: eventsDbPath(omcRoot), mode: mode?.id ?? null });
   } catch {
     return null;
   } finally {
@@ -3314,6 +3319,22 @@ ${framed}
     const treeDelivered = tree ? fitStartBlocks(messages, [tree], sessionStartBudgetFor(messages)) : [];
     if (treeDelivered.length > 0) {
       messages = [...messages, ...treeDelivered];
+    }
+
+    // Onboarding checklist (opt-in OMC_ONBOARDING=1): startup of a top-level session only, fitted last so it never displaces a block
+    // above it. It takes no priorityOrder pattern. It has no short form, so the whole checklist is shown or none of it. A failure to
+    // write its files leaves session start unchanged.
+    if (data.source === 'startup' && isTopLevelSession(data)) {
+      let onboarding = null;
+      try {
+        onboarding = loadOnboardingBlock(getOmcConfigDir());
+      } catch {
+        // Silently ignore onboarding file errors
+      }
+      const onboardingDelivered = onboarding
+        ? fitStartBlocks(messages, [{ id: 'onboarding', full: onboarding, short: null }], sessionStartBudgetFor(messages))
+        : [];
+      messages = [...messages, ...onboardingDelivered];
     }
 
     // The printed context and the fingerprint come from one selection, so the fingerprint records the order that was printed.
