@@ -17,7 +17,7 @@ The plugin ships agents, skills, command files, and one configured MCP server. A
 - [Legacy MCP Team Runtime Tools (Deprecated)](#legacy-mcp-team-runtime-tools-deprecated-opt-in-only)
 - [Agents (19 Total)](#agents-19-total)
 - [Goal Workflow UX: `/goal`, Ralph, Team, Ultragoal](#goal-workflow-ux-goal-ralph-team-ultragoal)
-- [Skills (203 Total)](#skills-203-total)
+- [Skills (204 Total)](#skills-204-total)
 - [Slash Commands](#slash-commands)
 - [Shipyard Methodology](./shipyard.md) — governed delivery & shared harness map
 - [Claude Code `/goal` Adapter Design](#claude-code-goal-adapter-design)
@@ -1487,6 +1487,22 @@ OMC_MCP_CALL=1 omc mcp call scratch echo text=hi --stdio 'node ./server.mjs'
 - `call` takes `key=value` pairs; a value that parses as JSON keeps its type (`3`, `true`, `{...}`), any other value is text. An integer beyond 2^53 stays text, so its digits are not rounded; `--args` is parsed by `JSON.parse`, which does round such numbers. `--args` takes a JSON object; a key given in both is an error
 - `servers` prints names, sources (`user`, `local`, `project` or `plugin`) and transports only, never env or header values
 - Exit codes: `0` success, `1` the server failed, the tool is unknown, the tool reported an error, or the server answered `401` (OMC keeps no OAuth tokens and does not use Claude Code's login: put a token in the server's `headers`, or make the call from a Claude Code session; for `--url` the message names no login command), `2` usage error or the switch is off
+
+### `omc tracker`
+
+Triage of a draft issue and of a regression window, read with `gh` and `git`. Off unless `OMC_TRACKER=1` is set; the commands never post to GitHub.
+
+```bash
+OMC_TRACKER=1 omc tracker dupcheck --title "Upload fails" --body-file draft.md --frames frames.txt --json
+OMC_TRACKER=1 omc tracker calibrate            # writes .omc/tracker/fit.json from duplicate-labelled issues
+OMC_TRACKER=1 omc tracker bisect --good v1.2.0 --bad HEAD --frames frames.txt
+```
+
+- `dupcheck` prints `verdict` (`duplicate_of`, `fix_in_flight`, `related`, `none`, `unknown`), `epistemic` (`uncalibrated`, `calibrated`, `degraded`, `unavailable`) and the items; without a calibration the verdict is `related` at most, unless the title overlap is at least 0.8 and a frame or error code is shared
+- `bisect` ranks first-parent commits by the files they change; the output is a ranking of candidates, not a reproduction
+- Exit codes: `0` answered; `1` gh or git failed; `2` switch off or unreadable input; `3` gh is not installed
+- The `tracker-triage` skill describes the workflow; `skills/issue-create` runs `dupcheck` before a new issue when the switch is on
+
 ### `omc docs export`
 
 Converts a Markdown file with a local `pandoc`. The `doc-delivery` skill runs it after the user confirms the text. Before it, the skill runs `skills/doc-delivery/scripts/document-renderer.mjs` to choose a renderer from the skills advertised in the session, a saved choice in `.omc/document-renderers.json` or `--config`, or this command; it never runs or installs a renderer.
@@ -1892,7 +1908,7 @@ Autopilot continues to own cancel, resume, cleanup, state inspection, HUD, and S
 
 V1 deliberately defers `stageModels` and all model/provider/role routing, inline/no-spawn execution, dynamic commands/modes/state files, arbitrary stages/prompts/plugins and control-flow extensions, and the separate custom-skill inline-array frontmatter parser mismatch. See [ADR 03487](./adr/03487-named-autopilot-stage-profiles.md) for the decision record.
 
-## Skills (203 Total)
+## Skills (204 Total)
 
 Includes bundled workflow, utility, domain, and compatibility skills. Runtime truth comes from the builtin skill loader scanning `skills/*/SKILL.md` and expanding aliases declared in frontmatter.
 
@@ -2087,6 +2103,7 @@ Marketplace/plugin installs compact the native plugin `skills/*/SKILL.md` files 
 | `tdd`                     | Test-first discipline at pre-agreed seams                                     | `/oh-my-claudecode:tdd`                     |
 | `test-audit`              | Prune one test lane: rate each test R, F, C, or D in a ledger; confirm kept contracts by mutation | `/oh-my-claudecode:test-audit`              |
 | `trace`                   | Evidence-driven tracing lane with parallel tracer hypotheses                   | `/oh-my-claudecode:trace`                  |
+| `tracker-triage`          | Duplicate check and commit ranking with `omc tracker`; manual only, needs `OMC_TRACKER=1` | `/oh-my-claudecode:tracker-triage`          |
 | `typescript-best-practices` | TS syntax grounding for type-system discipline                               | `/oh-my-claudecode:typescript-best-practices` |
 | `ui-design-qa`            | Design contract for UI work: design branch, DESIGN.md, and visual QA evidence  | `/oh-my-claudecode:ui-design-qa`           |
 | `ultragoal`               | Durable multi-goal workflow with checkpointed artifacts                        | `/oh-my-claudecode:ultragoal`              |
