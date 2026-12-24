@@ -17,6 +17,7 @@ const ERROR_TYPES = Object.freeze({
   413: 'request_too_large', 429: 'rate_limit_error',
 });
 const OVERFLOW = /context_length_exceeded|maximum context length|input is too long/i;
+const PROMPT_TOO_LONG = 'capability_rejected: prompt_too_long.';
 // Content blocks the translation leaves out on purpose, without a text notice (see knownBlocks).
 const DROPPED_BLOCKS = new Set(['thinking', 'redacted_thinking']);
 const TOOL_ID_LIMIT = 10000;
