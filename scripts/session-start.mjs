@@ -38,6 +38,8 @@ import { SESSION_OWNER_PROBE_MS, claimSession, ownershipMode, resolveHostPid } f
 import { loadContextText, loadEnvelope } from './lib/context-text-loader.mjs';
 import { presenceHintCheck } from './lib/presence-hint.mjs';
 import { changeWindowAdvisory } from './lib/change-window.mjs';
+import { beadsDetectMessage } from './lib/beads-detect.mjs';
+import { referenceContextBlock, startReferenceSyncInBackground } from './lib/references.mjs';
 import { isTruthyProviderFlag } from './lib/provider-env-helpers.mjs';
 import { resolveInnerTimeoutMs } from './lib/hook-timeout.cjs';
 import {
@@ -2035,6 +2037,8 @@ const indivisibleMessages = new Set();
 // horizon (OMC_QUOTA_HORIZON=1) is read from the quota state at this point and is empty unless the quota is tight.
 // The workspace layout block (opt-in, see workspaceTreeBlock) and the repo map block (opt-in, see repoMapStartEnabled) are
 // returned apart: the main path fits them after the advisories.
+// The beads hint is opt-in (OMC_BEADS_DETECT=1) and follows them; the project references section (OMC_REFERENCES=1) comes
+// after it, so under a tight budget the references are cut first and the beads hint next.
 async function workspaceAdvisoryMessages({ directory, omcRoot, data, sessionId, projectMemoryModules }) {
   const runs = absorbedAdvisoryMessages({ stateRoot: omcRoot }, sessionId);
   // Opt-in (OMC_ESCALATION=1): the open escalations of the project, read in-process (one small file).
@@ -2059,18 +2063,19 @@ async function workspaceAdvisoryMessages({ directory, omcRoot, data, sessionId, 
       refreshOffNotice = resolved === null ? null : repoMapRefreshOffNotice(runtimeBase, resolved);
     } catch { /* best-effort: the refresh never breaks SessionStart */ }
   }
-  const [wiki, summary, autoMemory, tree, repoMap] = await Promise.all([
+  const [wiki, summary, autoMemory, tree, repoMap, beads] = await Promise.all([
     settledStep(runAbsorbedStep('wiki', { data })),
     projectMemoryModules ? projectMemorySummaryMessage(directory, projectMemoryModules) : null,
     autoMemoryMessage(directory),
     treeEnabled ? settledStep(workspaceTreeBlock(directory, projectMemoryModules)) : null,
     repoMapEnabled ? settledStep(runAbsorbedStep('repo-map', { directory, budgetTokens: repoMapStartTokens() })) : null,
+    settledStep(beadsDetectMessage({ cwd: directory, env: process.env })),
   ]);
   const wikiMessage = wiki && envelopeText ? envelopeText.untrustedEnvelopeAround(wiki, 'file-content') : wiki;
   if (wikiMessage && envelopeText) indivisibleMessages.add(wikiMessage);
   if (autoMemory && envelopeText) indivisibleMessages.add(autoMemory);
   const quota = quotaHorizonNote({ omcRoot, sessionId });
-  return { advisories: [wikiMessage, summary, autoMemory, quota?.text, escalation, ...(await runs), changeWindowAdvisory(directory)].filter(Boolean), tree, autoMemory, quota, repoMap, refreshOffNotice };
+  return { advisories: [wikiMessage, summary, autoMemory, quota?.text, escalation, ...(await runs), changeWindowAdvisory(directory), beads, referencesMessage(directory)].filter(Boolean), tree, autoMemory, quota, repoMap, refreshOffNotice };
 }
 
 // npm root -g runs synchronously in the hook process: it gets at most the time left of the hook's own budget.
@@ -2162,6 +2167,18 @@ ${body}
 `;
   } catch {
     // Auto memory is additive only; never break session start.
+    return null;
+  }
+}
+
+// The project references section (OMC_REFERENCES=1). It has no priorityOrder pattern, so it is cut first under the budget;
+// the clones it points at are fetched detached and never awaited here.
+function referencesMessage(directory) {
+  try {
+    startReferenceSyncInBackground(directory);
+    return referenceContextBlock(directory) || null;
+  } catch {
+    // References are additive only; never break session start.
     return null;
   }
 }
@@ -2304,7 +2321,10 @@ async function main() {
       // Finished media jobs live under the state root the media tool writes to, the one the workspace path resolves.
       const mediaBlock = isTopLevelSession(data) && mediaGroupEnabled() ? await mediaStartBlock(await resolveOmcStateRoot(rawDirectory)) : null;
       const beforeMedia = [outsidePendingBlock, compaction.context ? cleanBlock(compaction.context) : '', ...advisories].filter(Boolean);
-      const afterMedia = [await whatsNewNoticeMessage()].filter(Boolean);
+      // The beads hint only reads the directory and its git root, so it runs here too, without a workspace marker.
+      const beads = await settledStep(beadsDetectMessage({ cwd: rawDirectory, env: process.env }));
+      // The project references do not need a workspace: their clones are started here too (OMC_REFERENCES=1).
+      const afterMedia = [await whatsNewNoticeMessage(), beads, referencesMessage(rawDirectory)].filter(Boolean);
       // The media notice is delivered only when it fits the final context, as in the workspace path.
       const mediaDelivered = mediaBlock ? fitStartBlocks([...beforeMedia, ...afterMedia], [mediaBlock], resolveSessionStartContextBudget()) : [];
       const noWorkspaceSections = [...beforeMedia, ...mediaDelivered, ...afterMedia];

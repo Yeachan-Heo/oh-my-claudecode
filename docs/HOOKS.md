@@ -1266,7 +1266,7 @@ The log is `consents.jsonl` in the Claude config directory (`CLAUDE_CONFIG_DIR`)
 |----------|---------|-------------|
 | `OMC_STANDING_CONSENTS` | (unset) | Only `1` enables consent use and the log protection. Any other value leaves them off. |
 
-The `PermissionRequest` matcher in `hooks/hooks.json` covers `Bash|Edit|Write|MultiEdit|NotebookEdit|WebFetch`.
+The `PermissionRequest` matcher in `hooks/hooks.json` covers `Bash|Read|Grep|Glob|Edit|Write|MultiEdit|NotebookEdit|WebFetch`.
 
 Plugin only: the standalone hook template (`templates/hooks/pre-tool-use.mjs`) has no consent check and no `PermissionRequest` hook, so without the plugin `OMC_STANDING_CONSENTS=1` does nothing.
 

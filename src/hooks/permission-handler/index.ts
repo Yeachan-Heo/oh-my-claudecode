@@ -4,6 +4,7 @@ import { getGitTopLevel, getOmcRoot, probeGitTopLevel } from '../../lib/worktree
 import { getClaudeConfigDir } from '../../utils/config-dir.js';
 import { consumeConsent, projectRootOf, type ConsentKind } from '../../lib/standing-consents.js';
 import { tokenizeBash, wordValue } from '../../../scripts/lib/shell-parse.mjs';
+import { isInsideReferenceClone } from '../../../scripts/lib/references.mjs';
 
 export interface PermissionRequestInput {
   session_id: string;
@@ -604,10 +605,42 @@ export function isActiveModeRunning(directory: string): boolean {
 /**
  * Process permission request and decide whether to auto-allow
  */
+const REFERENCE_READ_TOOLS = new Set(['Read', 'Grep', 'Glob']);
+
+// A Glob pattern (and a Grep glob filter) is joined to the folder, so an absolute pattern or a `..` segment can reach
+// outside the clone.
+function isContainedPattern(pattern: unknown): boolean {
+  if (pattern === undefined) return true;
+  if (typeof pattern !== 'string') return false;
+  return !path.posix.isAbsolute(pattern) && !path.win32.isAbsolute(pattern) && !pattern.split(/[\\/]+/).includes('..');
+}
+
+// Read, Grep and Glob inside a repository reference clone (OMC_REFERENCES=1) are allowed here. hooks/hooks.json routes
+// those permission requests to this hook (its matcher includes Read|Grep|Glob); the hook starts only when a permission prompt is
+// shown. Deny rules still win; writes are never granted here.
+function referenceReadDecision(toolName: string, input: PermissionRequestInput): HookOutput {
+  const target = toolName === 'Read' ? input.tool_input.file_path : input.tool_input.path;
+  const pattern = toolName === 'Glob' ? input.tool_input.pattern : input.tool_input.glob;
+  const patternContained = toolName === 'Glob' ? typeof pattern === 'string' && isContainedPattern(pattern) : isContainedPattern(pattern);
+  if (typeof target === 'string' && patternContained && isInsideReferenceClone(target, input.cwd)) {
+    return {
+      continue: true,
+      hookSpecificOutput: {
+        hookEventName: 'PermissionRequest',
+        decision: { behavior: 'allow' },
+      },
+    };
+  }
+  return { continue: true };
+}
+
 export function processPermissionRequest(input: PermissionRequestInput): HookOutput {
   // Bash commands get safe auto-approval and standing consents; edits and WebFetch get standing consents only
   // Normalize tool name - handle both proxy_ prefixed and unprefixed versions
   const toolName = input.tool_name.replace(/^proxy_/, '');
+  if (REFERENCE_READ_TOOLS.has(toolName)) {
+    return referenceReadDecision(toolName, input);
+  }
   if (toolName !== 'Bash') {
     return processStandingConsentForTool(toolName, input);
   }
