@@ -2,6 +2,7 @@ import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { existsSync, writeFileSync } from 'fs';
 import { chmod, lstat, mkdtemp, mkdir, readdir, readFile, realpath, rename, rm, writeFile } from 'fs/promises';
 import { join, resolve } from 'path';
+import { removeWithPushGuards } from './push-guard-cleanup.js';
 
 import { execFileSync } from 'child_process';
 import { tmpdir } from 'os';
@@ -196,6 +197,16 @@ const mocks = vi.hoisted(() => {
     input: WorkerPaneMembershipInput,
   ): Promise<boolean> => input.provider !== 'tmux' || Boolean(input.tmuxServerIdentity));
   const captureTeamPane = vi.fn(async (_paneId: string) => '');
+  // spawnSync as the fake environment answers it. `git rev-parse --git-common-dir` prints the common git directory
+  // on stdout, as git does (the push guard reads it there); every other call succeeds without output.
+  const spawnSyncReply = (
+    ...args: Parameters<typeof import('node:child_process').spawnSync>
+  ): Partial<Pick<ReturnType<typeof import('node:child_process').spawnSync>, 'status' | 'stdout' | 'stderr'>> => {
+    const [command, argv] = args;
+    return command === 'git' && Array.isArray(argv) && argv.includes('--git-common-dir')
+      ? { status: 0, stdout: '/fake-team-repo/.git\n', stderr: '' }
+      : { status: 0 };
+  };
   return {
     tmuxServerIdentity,
     createTeamSession: vi.fn(),
@@ -231,7 +242,8 @@ const mocks = vi.hoisted(() => {
     observeTmuxServerIdentity: vi.fn(async () => 'matching' as const),
     observeTeamSessionTargetPresence: vi.fn(async () => ({ kind: 'owned' as const })),
     execFile: vi.fn(),
-    spawnSync: vi.fn((..._args: Parameters<typeof import('node:child_process').spawnSync>): Pick<ReturnType<typeof import('node:child_process').spawnSync>, 'status'> => ({ status: 0 })),
+    spawnSync: vi.fn(spawnSyncReply),
+    spawnSyncReply,
     tmuxExecAsync: vi.fn(),
     autoStartupEvidence: true,
     // How the fake recovery gate publishes its provider: launched (live), exited before its first
@@ -1411,7 +1423,7 @@ describe('runtime v2 startup inbox dispatch', () => {
     mocks.sendToWorker.mockResolvedValue(true);
     mocks.applyMainVerticalLayout.mockResolvedValue(undefined);
     mocks.spawnSync.mockImplementation((...args: Parameters<typeof processActual.spawnSync>) => (
-      args[0] === 'ps' ? processActual.spawnSync(...args) : { status: 0 }
+      args[0] === 'ps' ? processActual.spawnSync(...args) : mocks.spawnSyncReply(...args)
     ));
     modelContractMocks.buildWorkerArgv.mockImplementation((agentType?: string) => [`/usr/bin/${agentType ?? 'claude'}`]);
     modelContractMocks.resolveValidatedBinaryPath.mockImplementation((agentType?: string) => `/usr/bin/${agentType ?? 'claude'}`);
@@ -1465,7 +1477,54 @@ describe('runtime v2 startup inbox dispatch', () => {
     restoreFixtureEnv?.();
     restoreFixtureEnv = undefined;
     process.chdir(originalCwd);
-    if (cwd) await rm(cwd, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+    if (cwd) removeWithPushGuards(cwd);
+  });
+
+  it('starts a team from the repository root with its work and state in the root', async () => {
+    cwd = await mkdtempFixture('omc-runtime-v2-root-start-');
+    const { startTeamV2 } = await import('../runtime-v2.js');
+
+    await startTeamV2({
+      teamName: 'dispatch-team',
+      workerCount: 1,
+      agentTypes: ['claude'],
+      tasks: [{ subject: 'Dispatch test', description: 'Verify root start directory' }],
+      cwd,
+    });
+
+    expect(mocks.createTeamSession).toHaveBeenCalledWith('dispatch-team', 0, cwd, { newWindow: false });
+    expect(mocks.spawnWorkerInPane).toHaveBeenCalledWith('dispatch-session', '%2', expect.objectContaining({ cwd }));
+    const config = JSON.parse(await readFile(join(cwd, '.omc', 'state', 'team', 'dispatch-team', 'config.json'), 'utf8')) as { leader_cwd?: string };
+    expect(config.leader_cwd).toBe(cwd);
+  });
+
+  it('starts a team from a subdirectory in that directory and keeps its state at the repository root', async () => {
+    // mkdtempFixture returns the realpath, so the paths below are canonical and compare directly.
+    const repo = await mkdtempFixture('omc-runtime-v2-subdir-start-');
+    cwd = repo;
+    execFileSync('git', ['init'], { cwd: repo, stdio: 'pipe' });
+    execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: repo, stdio: 'pipe' });
+    execFileSync('git', ['config', 'user.name', 'Test User'], { cwd: repo, stdio: 'pipe' });
+    await writeFile(join(repo, 'README.md'), 'subdirectory start test\n', 'utf-8');
+    execFileSync('git', ['add', 'README.md'], { cwd: repo, stdio: 'pipe' });
+    execFileSync('git', ['commit', '-m', 'initial'], { cwd: repo, stdio: 'pipe' });
+    const pkg = join(repo, 'pkg');
+    await mkdir(pkg, { recursive: true });
+    const { startTeamV2 } = await import('../runtime-v2.js');
+
+    await startTeamV2({
+      teamName: 'dispatch-team',
+      workerCount: 1,
+      agentTypes: ['claude'],
+      tasks: [{ subject: 'Dispatch test', description: 'Verify subdirectory start directory' }],
+      cwd: pkg,
+    });
+
+    expect(mocks.createTeamSession).toHaveBeenCalledWith('dispatch-team', 0, pkg, { newWindow: false });
+    expect(mocks.spawnWorkerInPane).toHaveBeenCalledWith('dispatch-session', '%2', expect.objectContaining({ cwd: pkg }));
+    const config = JSON.parse(await readFile(join(repo, '.omc', 'state', 'team', 'dispatch-team', 'config.json'), 'utf8')) as { leader_cwd?: string };
+    expect(config.leader_cwd).toBe(pkg);
+    expect(existsSync(join(pkg, '.omc'))).toBe(false);
   });
 
   it('starts a team from the repository root with its work and state in the root', async () => {
