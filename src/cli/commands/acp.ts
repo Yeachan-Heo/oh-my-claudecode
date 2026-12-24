@@ -83,7 +83,7 @@ export function acpCommand(): Command {
     .description('Run one prompt on a configured ACP agent and print the reply')
     .requiredOption('--cwd <dir>', 'Working directory for the agent session')
     .requiredOption('--task <text>', 'Prompt text')
-    .option('--model <id>', 'Model to select on the agent (session/set_model)')
+    .option('--model <id>', 'Model to select on the agent')
     .option('--timeout <seconds>', 'Cancel the turn after this many seconds')
     .action((alias: string, options: SpawnOptions) => spawnTurn(alias, { ...options, mode: 'run' }));
 
@@ -95,7 +95,7 @@ export function acpCommand(): Command {
     .option('--mode <mode>', 'run (one-shot) or session (persistent)', 'run')
     .option('--label <label>', 'Name of a new session, usable as a target')
     .option('--resume <target>', 'Continue this session: its id, its label, or the last session of the project')
-    .option('--model <id>', 'Model to select on the agent (session/set_model)')
+    .option('--model <id>', 'Model to select on the agent')
     .option('--timeout <seconds>', 'Cancel the turn after this many seconds')
     .action((alias: string | undefined, options: SpawnOptions) => spawnTurn(alias, options));
 

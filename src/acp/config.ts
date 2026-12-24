@@ -3,7 +3,9 @@
  *
  * Aliases and policy come from the `acp` key of the project's `.omc/config.json`; entries there
  * replace the defaults with the same alias. The default adapter commands follow the openhands
- * docs/ACP_AGENTS.md list (MIT). The session and permission rules follow openclaw (MIT).
+ * docs/ACP_AGENTS.md list (MIT), except opencode: it runs the installed command because OpenCode 1
+ * and 2 share it while the npm package opencode-ai is version 1 only and cannot open a version 2
+ * database. The session and permission rules follow openclaw (MIT).
  */
 import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
@@ -30,7 +32,7 @@ const DEFAULT_AGENTS: Record<string, AcpAgentSpec> = {
   claude: { command: 'npx', args: ['-y', '@agentclientprotocol/claude-agent-acp'], envAllow: [] },
   codex: { command: 'npx', args: ['-y', '@agentclientprotocol/codex-acp'], envAllow: [] },
   gemini: { command: 'npx', args: ['-y', '@google/gemini-cli', '--acp'], envAllow: [] },
-  opencode: { command: 'npx', args: ['-y', 'opencode-ai', 'acp'], envAllow: [] },
+  opencode: { command: 'opencode', args: ['acp'], envAllow: [] },
 };
 
 const POLICIES: readonly PermissionPolicyName[] = ['approve-reads', 'deny', 'approve-all', 'ask'];

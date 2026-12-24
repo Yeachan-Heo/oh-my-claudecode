@@ -2054,6 +2054,10 @@ Enable a supported preset for agent and context visibility in your status line:
 
 Off unless `OMC_ACP=1`. `omc acp run <alias> --cwd <dir> --task <text> [--model <id>] [--timeout <seconds>]` starts the ACP adapter configured under `acp.agents` in `.omc/config.json` (defaults: `claude`, `codex`, `gemini`, `opencode`), runs one prompt, prints the reply, and stops the adapter's process group when the turn ends. Each run writes its `session/update` events to `.omc/state/acp/<id>.jsonl`.
 
+The `opencode` default runs `opencode acp` with the installed OpenCode (version 1 or 2), so `opencode` must be on `PATH`; the other defaults start their adapter with `npx`.
+
+`--model <id>` is sent as `session/set_model`. An agent without that method, such as OpenCode 2, gets it as its `model` session config option (`session/set_config_option`).
+
 An incoming protocol message larger than `OMC_ACP_MAX_MESSAGE_BYTES` (default 67108864, 64 MiB) fails the run with `ACP_MESSAGE_TOO_LARGE`; `0` removes the limit.
 
 Permission requests (`session/request_permission`) follow `acp.permissions` in `.omc/config.json`:

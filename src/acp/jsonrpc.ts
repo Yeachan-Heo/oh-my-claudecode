@@ -15,6 +15,8 @@ export class AcpError extends Error {
   constructor(
     readonly code: string,
     message: string,
+    /** The agent's JSON-RPC error code, for ACP_RPC_ERROR. */
+    readonly rpcCode?: number,
   ) {
     super(message);
     this.name = 'AcpError';
@@ -162,7 +164,8 @@ export class JsonRpcPeer {
       this.pending.delete(id);
       const error = message.error as { code?: number; message?: string } | undefined;
       if (error) {
-        entry.reject(new AcpError('ACP_RPC_ERROR', `${entry.method} failed: ${error.message ?? `code ${error.code}`}`));
+        const rpcCode = typeof error.code === 'number' ? error.code : undefined;
+        entry.reject(new AcpError('ACP_RPC_ERROR', `${entry.method} failed: ${error.message ?? `code ${error.code}`}`, rpcCode));
       } else {
         entry.resolve(message.result);
       }

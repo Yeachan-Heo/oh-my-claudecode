@@ -13,6 +13,7 @@ import { AcpError, JsonRpcPeer, maxMessageBytes } from './jsonrpc.js';
 const PROTOCOL_VERSION = 1;
 const STDERR_TAIL_CHARS = 2000;
 const KILL_ESCALATION_MS = 2000;
+const METHOD_NOT_FOUND = -32601;
 
 /** Base environment names passed to an adapter; LC_* and XDG_* prefixes pass too. The Windows names are needed to start a command there. */
 const BASE_ENV_NAMES = [
@@ -130,7 +131,16 @@ interface InitializeResult {
   agentCapabilities?: { loadSession?: boolean };
 }
 
+/** The parts of a session/new, session/load or session/resume result that the client reads. */
+interface SessionResult {
+  sessionId?: string;
+  configOptions?: unknown;
+}
+
 export class AcpConnection {
+  /** The config options of the latest session result, read only when the agent has no session/set_model. */
+  private configOptions: unknown;
+
   private constructor(
     private readonly child: ChildProcess,
     private readonly peer: JsonRpcPeer,
@@ -225,10 +235,11 @@ export class AcpConnection {
   }
 
   async newSession(cwd: string): Promise<string> {
-    const result = (await this.peer.request('session/new', { cwd, mcpServers: [] })) as { sessionId?: string };
+    const result = (await this.peer.request('session/new', { cwd, mcpServers: [] })) as SessionResult;
     if (typeof result?.sessionId !== 'string') {
       throw new AcpError('ACP_PROTOCOL', 'session/new returned no sessionId');
     }
+    this.configOptions = result.configOptions;
     return result.sessionId;
   }
 
@@ -238,14 +249,16 @@ export class AcpConnection {
    */
   async resumeSession(sessionId: string, cwd: string): Promise<string> {
     const params = { sessionId, cwd, mcpServers: [] };
-    if (this.protocolVersion >= 2) await this.peer.request('session/resume', params);
-    else if (this.loadSession) await this.peer.request('session/load', params);
+    let result: unknown;
+    if (this.protocolVersion >= 2) result = await this.peer.request('session/resume', params);
+    else if (this.loadSession) result = await this.peer.request('session/load', params);
     else {
       throw new AcpError(
         'ACP_RESUME_UNSUPPORTED',
         `ACP_RESUME_UNSUPPORTED: the agent (protocol ${this.protocolVersion}) cannot resume session ${sessionId}: it does not advertise loadSession`,
       );
     }
+    this.configOptions = (result as SessionResult | null)?.configOptions;
     return sessionId;
   }
 
@@ -258,13 +271,31 @@ export class AcpConnection {
     return result?.stopReason ?? 'end_turn';
   }
 
+  /** session/set_model, or for an agent without that method (OpenCode 2) its model config option. */
   async setModel(sessionId: string, modelId: string): Promise<void> {
     try {
-      await this.peer.request('session/set_model', { sessionId, modelId });
+      try {
+        await this.peer.request('session/set_model', { sessionId, modelId });
+        return;
+      } catch (error) {
+        if (!(error instanceof AcpError) || error.rpcCode !== METHOD_NOT_FOUND) throw error;
+        const configId = this.modelConfigId();
+        if (configId === undefined) throw error;
+        await this.peer.request('session/set_config_option', { sessionId, configId, value: modelId });
+      }
     } catch (error) {
       const reason = error instanceof Error ? error.message : String(error);
       throw new AcpError('ACP_MODEL_UNSUPPORTED', `Model option "${modelId}" is not supported by this agent: ${reason}`);
     }
+  }
+
+  /** The id of the session's model config option, when the agent offers one. */
+  private modelConfigId(): string | undefined {
+    if (!Array.isArray(this.configOptions)) return undefined;
+    const option = (this.configOptions as Array<{ id?: unknown; category?: unknown }>).find(
+      (entry) => entry?.category === 'model' || entry?.id === 'model',
+    );
+    return typeof option?.id === 'string' && option.id !== '' ? option.id : undefined;
   }
 
   /** Notification: the adapter answers the turn with stopReason "cancelled". Held permission requests are cancelled too. */
