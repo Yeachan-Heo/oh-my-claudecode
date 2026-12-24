@@ -56,7 +56,7 @@ export type OptInEnv = Record<string, string | undefined>;
  * Each group step adds one row, for example:
  *   ...(groupOn(TOOL_CATEGORIES.SQLITE, env) ? tagCategory(sqliteTools, TOOL_CATEGORIES.SQLITE) : []),
  */
-export function buildOptInTools(env: OptInEnv = process.env): ToolDef[] {
+export function buildOptInTools(env: NodeJS.ProcessEnv = process.env): ToolDef[] {
   return [
     ...(isToolGroupEnabled(TOOL_CATEGORIES.PATH, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS)
       ? tagCategory([ocPathTool] as unknown as ToolDef[], TOOL_CATEGORIES.PATH)
