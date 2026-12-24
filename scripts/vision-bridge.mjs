@@ -82,14 +82,14 @@ function hasDisabledExternalLlm(path) {
 
 // Mirrors isExternalLLMDisabled() in src/lib/security-config.ts, the setting vision_describe refuses on: OMC_SECURITY=strict, or
 // disableExternalLLM true in the user config (claude-omc/config.jsonc) or the project config (.claude/omc.jsonc).
-function externalLlmDisabled(env) {
+function externalLlmDisabled(env, data) {
   if (env.OMC_SECURITY === 'strict') return true;
   const configDir = process.platform === 'win32'
     ? env.APPDATA || join(homedir(), 'AppData', 'Roaming')
     : env.XDG_CONFIG_HOME || join(homedir(), '.config');
-  // The project config is read from CLAUDE_PROJECT_DIR and from the working directory of the hook: a `cd` moves the second one,
-  // and either file that disables external use is enough.
-  const projectDirs = [env.CLAUDE_PROJECT_DIR, process.cwd()].filter(Boolean);
+  // The project config is read from CLAUDE_PROJECT_DIR, the payload cwd (the authoritative session directory), and the hook's
+  // working directory: either file that disables external use is enough.
+  const projectDirs = [env.CLAUDE_PROJECT_DIR, typeof data?.cwd === 'string' ? data.cwd : undefined, process.cwd()].filter(Boolean);
   const files = [join(configDir, 'claude-omc', 'config.jsonc'), ...projectDirs.map((dir) => join(dir, '.claude', 'omc.jsonc'))];
   return files.some(hasDisabledExternalLlm);
 }
@@ -122,7 +122,7 @@ export async function visionReplacement(data, env = process.env) {
   const parts = image === null && pdf === null && isPdfPartsReadResult(data.tool_response);
   if (image === null && pdf === null && !parts) return null;
   // With external LLM use disabled the file never leaves the machine: the result is kept, as vision_describe refuses.
-  if (externalLlmDisabled(env)) return null;
+  if (externalLlmDisabled(env, data)) return null;
   // The provider modules load only past the switch and the shape checks, so a Read that is kept costs no module load.
   const { loadProfile } = await import('./provider/lib/profile.cjs');
   let profile;

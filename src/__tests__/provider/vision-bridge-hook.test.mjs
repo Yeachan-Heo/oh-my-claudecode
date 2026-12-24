@@ -248,6 +248,17 @@ describe('vision bridge hook (Read of an image)', () => {
     expect(requests).toHaveLength(0);
   });
 
+  it('keeps the image and sends nothing when only the payload cwd holds a project config that sets disableExternalLLM', async () => {
+    const project = join(tmp.dir, `project-${Math.random().toString(36).slice(2, 8)}`);
+    mkdirSync(join(project, '.claude'), { recursive: true });
+    writeFileSync(join(project, '.claude', 'omc.jsonc'), '{"security":{"disableExternalLLM":true}}');
+    const empty = join(tmp.dir, `empty-${Math.random().toString(36).slice(2, 8)}`);
+    mkdirSync(empty, { recursive: true });
+    const out = await runHook(sessionEnv({ CLAUDE_PROJECT_DIR: empty }), { ...READ_INPUT, cwd: project }, empty);
+    expect(out).toEqual({ continue: true });
+    expect(requests).toHaveLength(0);
+  });
+
   it('changes nothing without a provider profile', async () => {
     const env = { PATH: process.env.PATH, HOME: join(tmp.dir, 'empty-home'), OMC_VISION_BRIDGE: '1' };
     const out = await runHook(env, READ_INPUT);
