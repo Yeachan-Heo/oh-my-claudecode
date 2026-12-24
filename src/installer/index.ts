@@ -328,6 +328,7 @@ const STANDALONE_HOOK_LIB_FILES = [
   'precompact-publisher.mjs',
   'precompact-restore.mjs',
   'regular-file.mjs',
+  'research-gate.mjs',
   'session-guard.mjs',
   'skill-curator-lock.mjs',
   'shell-options.mjs',
