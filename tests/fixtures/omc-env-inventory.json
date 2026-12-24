@@ -310,6 +310,18 @@
       "class": "public"
     },
     {
+      "name": "OMC_EMBED_KEY_ENV",
+      "class": "public"
+    },
+    {
+      "name": "OMC_EMBED_MODEL",
+      "class": "public"
+    },
+    {
+      "name": "OMC_EMBED_URL",
+      "class": "public"
+    },
+    {
       "name": "OMC_ENABLE_TOOLS",
       "class": "public"
     },
@@ -730,6 +742,38 @@
       "class": "internal"
     },
     {
+      "name": "OMC_MEMORY_INDEX",
+      "class": "public"
+    },
+    {
+      "name": "OMC_MEMORY_MMR",
+      "class": "public"
+    },
+    {
+      "name": "OMC_MEMORY_SCOPE",
+      "class": "public"
+    },
+    {
+      "name": "OMC_MEMORY_WEIGHT_IMPORTED",
+      "class": "public"
+    },
+    {
+      "name": "OMC_MEMORY_WEIGHT_INFERRED",
+      "class": "public"
+    },
+    {
+      "name": "OMC_MEMORY_WEIGHT_STATED",
+      "class": "public"
+    },
+    {
+      "name": "OMC_MEMORY_WEIGHT_TOOL",
+      "class": "public"
+    },
+    {
+      "name": "OMC_MEMORY_WEIGHT_UNKNOWN",
+      "class": "public"
+    },
+    {
       "name": "OMC_MIGRATE_LEGACY_STATE",
       "class": "public"
     },
@@ -1107,6 +1151,10 @@
     },
     {
       "name": "OMC_REPO_MAP",
+      "class": "public"
+    },
+    {
+      "name": "OMC_RESEARCH_GATE",
       "class": "public"
     },
     {
@@ -1570,6 +1618,10 @@
       "class": "internal"
     },
     {
+      "name": "OMC_TEST_SQLITE_NO_FTS5",
+      "class": "internal"
+    },
+    {
       "name": "OMC_TEST_SQLITE_OPEN_BUSY",
       "class": "internal"
     },
@@ -1603,6 +1655,22 @@
     },
     {
       "name": "OMC_TRUST_PROJECT_TOOLS",
+      "class": "public"
+    },
+    {
+      "name": "OMC_TTS_API_KEY",
+      "class": "public"
+    },
+    {
+      "name": "OMC_TTS_BASE_URL",
+      "class": "public"
+    },
+    {
+      "name": "OMC_TTS_CHAIN",
+      "class": "public"
+    },
+    {
+      "name": "OMC_TTS_MODEL",
       "class": "public"
     },
     {
@@ -1707,6 +1775,10 @@
     },
     {
       "name": "OMC_WIKI_GRAPH",
+      "class": "public"
+    },
+    {
+      "name": "OMC_WIKI_HISTORY",
       "class": "public"
     },
     {
