@@ -4811,15 +4811,31 @@ async function main() {
     }
 
     // Opt-in public boundary (OMC_PUBLIC_BOUNDARY=1): private text must not leave the machine through gh, git push or a
-    // GitHub MCP write. A push whose commits cannot be read is refused: the check is not skipped.
+    // GitHub MCP write. A push whose commits cannot be read is refused: the check is not skipped. With
+    // OMC_PUBLIC_BOUNDARY_LOCK=1 the rules are locked for the session (lib/public-boundary.mjs) and any error in that
+    // check refuses the call.
     if (process.env.OMC_PUBLIC_BOUNDARY === '1') {
-      const { publicBoundaryDenial } = await import('./lib/public-boundary.mjs');
-      const boundaryReason = publicBoundaryDenial({
-        toolName,
-        toolInput: data.tool_input ?? data.toolInput ?? {},
-        cwd: directory,
-        configPath: join(getClaudeConfigDir(), '.omc-config.json'),
-      });
+      const { lockOn, publicBoundaryDenial, publicBoundaryLockDenial, publicBoundarySnapshotPath } = await import('./lib/public-boundary.mjs');
+      const configPath = join(getClaudeConfigDir(), '.omc-config.json');
+      const toolInput = data.tool_input ?? data.toolInput ?? {};
+      let boundaryReason = null;
+      try {
+        if (lockOn(process.env)) {
+          const sessionId = typeof data.session_id === 'string' && data.session_id !== '' ? data.session_id : undefined;
+          boundaryReason = publicBoundaryLockDenial({
+            toolName,
+            toolInput,
+            data,
+            cwd: typeof data.cwd === 'string' && data.cwd !== '' ? data.cwd : directory,
+            configPath,
+            snapshotPath: await publicBoundarySnapshotPath(directory, sessionId),
+          });
+        }
+        boundaryReason ??= publicBoundaryDenial({ toolName, toolInput, cwd: directory, configPath });
+      } catch (error) {
+        if (!lockOn(process.env)) throw error;
+        boundaryReason = '[PUBLIC BOUNDARY] the rules lock could not be checked, so the call is refused.';
+      }
       if (boundaryReason) {
         emitPreToolUseOutput({
           continue: true,

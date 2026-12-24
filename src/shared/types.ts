@@ -586,6 +586,10 @@ export interface TeamConfigBlock {
   ops?: TeamOpsConfig;
   accounts?: TeamCliAccount[];
   customProviders?: Record<string, TeamCustomProviderConfig>;
+  /** Billing of each provider's CLI: `included` (covered by a plan) or `paid` (per use). Without an entry the cost is unknown. */
+  providerBilling?: Partial<Record<TeamRoleProvider, 'included' | 'paid'>>;
+  /** Minimum CLI version per provider (x.y.z). `omc doctor providers` reports a CLI below its floor. Empty by default. */
+  providerMinVersions?: Partial<Record<TeamRoleProvider, string>>;
   roleRouting?: Partial<Record<CanonicalTeamRole, TeamRoleAssignmentSpec>> & {
     orchestrator?: OrchestratorSpec;
   };

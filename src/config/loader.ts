@@ -574,6 +574,28 @@ function validateTeamAccounts(accounts: unknown): Set<string> {
   return ids;
 }
 
+// A `team` map keyed by provider (providerBilling, providerMinVersions): every key is a known provider and every value passes `check`.
+function validateTeamProviderMap(
+  team: Record<string, unknown>,
+  key: string,
+  check: (value: unknown) => boolean,
+  expected: string,
+): void {
+  const map = team[key];
+  if (map === undefined) return;
+  if (!map || typeof map !== "object" || Array.isArray(map)) {
+    throw new Error(`[OMC] team.${key}: must be an object keyed by provider`);
+  }
+  for (const [provider, value] of Object.entries(map as Record<string, unknown>)) {
+    if (!isKnownProvider(provider)) {
+      throw new Error(`[OMC] team.${key}: unknown provider "${provider}". Allowed: ${listKnownProviders().join(", ")}`);
+    }
+    if (!check(value)) {
+      throw new Error(`[OMC] team.${key}.${provider}: must be ${expected}, got ${JSON.stringify(value)}`);
+    }
+  }
+}
+
 export function validateTeamConfig(config: PluginConfig): void {
   const team = (config as Record<string, unknown>).team as
     | Record<string, unknown>
@@ -613,6 +635,14 @@ export function validateTeamConfig(config: PluginConfig): void {
       }
     }
   }
+
+  validateTeamProviderMap(team, "providerBilling", (value) => value === "included" || value === "paid", "included or paid");
+  validateTeamProviderMap(
+    team,
+    "providerMinVersions",
+    (value) => typeof value === "string" && /^\d+\.\d+\.\d+$/.test(value),
+    "an x.y.z version string",
+  );
 
   const roleRouting = team.roleRouting as Record<string, unknown> | undefined;
   if (!roleRouting || typeof roleRouting !== "object") return;

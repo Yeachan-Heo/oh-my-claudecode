@@ -65,6 +65,7 @@ import { childEnv } from './lib/windows-search.mjs';
 import { shouldRegisterSkillCuratorSession, shouldSpawnSkillCuratorChild } from './lib/skill-curator-spawn.mjs';
 import { autoMemoryDir, projectMemoryRootOf, readSummary } from './lib/auto-memory-store.mjs';
 import { SEMANTIC_INDEX_BUILD_FLAG, startSemanticIndexBuild } from './lib/semantic-index-start.mjs';
+import { spendAlertMessage } from './lib/spend-alert.mjs';
 import { batchDeliver } from './lib/batch-deliver.mjs';
 
 // Detached update-cache refresh: argv flag and the child's overall deadline.
@@ -2513,6 +2514,11 @@ async function main() {
 
     const retiredPreflight = retiredAgentPreflightNotice();
     if (retiredPreflight) userMessages.push(retiredPreflight);
+    // Token spend over an alert limit (OMC_SPEND_ALERT_TOKENS_*). Advisory: a failed read drops only this message.
+    try {
+      const spendAlert = spendAlertMessage(omcRoot, Date.now());
+      if (spendAlert !== null) userMessages.push(spendAlert);
+    } catch { /* the spend alert is advisory */ }
 
     // On-request handoff (opt-in OMC_HANDOFF=1): a clear in the same host process injects the handoff file the session recorded.
     // The block is fitted after the other messages, and claimed only once the final context carries it (see below).
@@ -2546,6 +2552,16 @@ async function main() {
     // the plugin-root branch below, consumed by the stale-cache GC scan below.
     let occupancyResolution = null;
     writeSessionStartedMarker(omcRoot, directory, sessionId, data.transcript_path);
+    // Public boundary rules snapshot (OMC_PUBLIC_BOUNDARY_LOCK=1): the rules this session starts with. A missing snapshot
+    // makes the PreToolUse guard refuse sends, so a failure here never blocks the session start.
+    if (process.env.OMC_PUBLIC_BOUNDARY_LOCK === '1') {
+      try {
+        const { snapshotPublicBoundaryRules } = await import(pathToFileURL(join(__dirname, 'lib', 'public-boundary.mjs')).href);
+        // A compact or resume start of the same session keeps the snapshot it already has: a rules change does not get in that way.
+        const keepExisting = data.source === 'compact' || data.source === 'resume';
+        await snapshotPublicBoundaryRules({ directory, sessionId, configPath: join(getClaudeConfigDir(), '.omc-config.json'), keepExisting });
+      } catch { /* non-fatal: the guard refuses sends until a snapshot exists */ }
+    }
     if (process.env.CLAUDE_PLUGIN_ROOT) {
       // Issue #3995: resolve plugin-cache occupancy ONCE per session start.
       // The win32 batched identity host (the only PowerShell spawn on this

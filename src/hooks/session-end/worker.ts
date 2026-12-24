@@ -8,6 +8,7 @@ import { chatAdapterEnvironment } from '../../notifications/platforms/registry.j
 import { presenceEnvironmentKeys, readSessionEndPresence, sessionEndPresenceNeeded } from '../../lib/presence.js';
 import { armSessionEndActionWatchdog } from './action-watchdog.js';
 import { getProcessStartIdentity, isProcessIdentityLive } from '../../platform/process-utils.js';
+import { isOffRecordEgress } from '../../../scripts/lib/off-record-gate.mjs';
 
 const WORKER_ARG = '--omc-session-end-worker';
 const MAX_WORKER_MS = 10_000;
@@ -190,7 +191,10 @@ export async function processSessionEndWorker(payload: SessionEndWorkerPayload):
       if (!producerReady && (name !== 'foreground-cleanup' || !graceExpired || before.producers.core.state !== 'prepared')) continue;
       if (name === 'wiki-capture' && before.producers.wiki.state === 'absent') continue;
       // One presence reading per job, taken before the action budget starts; both notification actions read it from the manifest.
-      if ((name === 'callback' || name === 'notification') && before.presence === undefined && sessionEndPresenceNeeded(name)) {
+      // An off-record session reads none: both notification actions return at once (endsOffRecord in index.ts). The job flag is
+      // checked too, since the worker environment may not carry OMC_OFF_RECORD.
+      const offRecord = isOffRecordEgress({ sessionId: payload.sessionId }) || before.actions.callback.payload?.offRecord === true;
+      if (!offRecord && (name === 'callback' || name === 'notification') && before.presence === undefined && sessionEndPresenceNeeded(name)) {
         if (!recordSessionEndPresence(payload.directory, payload.sessionId, nonce, await readSessionEndPresence(deadlineAt))) { exitReason = 'presence-record-failed'; break; }
       }
       const owned = claimSessionEndAction(payload.directory, payload.sessionId, nonce, name, deadlineAt);

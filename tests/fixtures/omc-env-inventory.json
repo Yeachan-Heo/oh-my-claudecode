@@ -170,6 +170,10 @@
       "class": "public"
     },
     {
+      "name": "OMC_BUDGET_ENFORCE",
+      "class": "public"
+    },
+    {
       "name": "OMC_BUZZ_CHANNELS",
       "class": "internal"
     },
@@ -551,6 +555,10 @@
     },
     {
       "name": "OMC_FREE_MEMORY_THRESHOLD",
+      "class": "public"
+    },
+    {
+      "name": "OMC_FRICTION_HYGIENE",
       "class": "public"
     },
     {
@@ -1294,6 +1302,10 @@
       "class": "public"
     },
     {
+      "name": "OMC_PRICING_FILE",
+      "class": "public"
+    },
+    {
       "name": "OMC_PRIVATE_TAGS",
       "class": "public"
     },
@@ -1318,7 +1330,15 @@
       "class": "public"
     },
     {
+      "name": "OMC_PROVIDER_PROFILES_FILE",
+      "class": "public"
+    },
+    {
       "name": "OMC_PROVIDER_PROXY_DIR",
+      "class": "public"
+    },
+    {
+      "name": "OMC_PROVIDER_STATE_DIR",
       "class": "public"
     },
     {
@@ -2220,6 +2240,10 @@
     {
       "name": "OMC_VOICE_TELEGRAM_REPLY",
       "class": "public"
+    },
+    {
+      "name": "OMC_VOICE_TTS_CMD",
+      "class": "internal"
     },
     {
       "name": "OMC_VOICE_TTS_WAV_CMD",

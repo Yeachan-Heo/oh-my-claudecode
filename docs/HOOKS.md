@@ -176,6 +176,7 @@ Fires immediately before Claude uses a tool.
 | Script | Role | Timeout |
 |--------|------|---------|
 | `pre-tool-enforcer.mjs` | Validates rules before tool use | 60s |
+| `budget-gate.mjs` | Run budget, subagent step limit and repeated-call action (see [budget-gate](#budget-gate-budget-gatemjs)) | 5s |
 
 Runs on all tool calls (`matcher: "*"`). Enforces agent permission restrictions (e.g., blocking Write/Edit for read-only agents).
 Denies Task/Agent calls whose `subagent_type` names a bundled skill (issue #3667): instead of Claude Code's generic native "Agent type not found", the hook returns a precise error naming the Skill tool and the correct identifier, and forbids closest-match agent substitution.
@@ -683,9 +684,24 @@ Enforces `OMC_RUN_BUDGET_TOKENS` for unattended sessions: when an active unatten
 On a Stop re-entry (`stop_hook_active` or `stopHookActive`), it records a pass and never blocks again, avoiding a self-reinforcing loop.
 
 - **Event**: Stop
-- **Token accounting**: sums the latest usage snapshot for each assistant message in a bounded tail (2 MB) of the session transcript, including cache tokens. Repeated records are deduplicated by `message.id`, falling back to `requestId`; records without either ID are counted individually. The bounded tail can undercount a long session. A missing or unreadable transcript degrades to a logged pass; the hook never blocks on absent evidence.
-- **Rollout (tri-state, mirrors the jev off/shadow/active protocol)**: `OMC_BUDGET_ENFORCE=off` does nothing; `shadow` (default) logs judgments to `.omc/state/enforcement/shadow.jsonl` and never blocks or warns; `active` warns at 90% (system message) and blocks at 100% (exit 2, budget-report contract in the refusal).
+- **Token accounting**: reads the session's usage ledger `.omc/usage/<session>.jsonl` after an incremental scan of the transcript (a cursor of byte offset, inode, size and mtime, so no window bounds the count; a transcript whose cursor still matches is not read). Each assistant message counts once, with its latest usage snapshot, including cache tokens. The ledger is kept for every session, whether or not a budget is set. A missing or unreadable transcript degrades to a logged pass; the hook never blocks on absent evidence.
+- **Rollout (tri-state, mirrors the jev off/shadow/active protocol)**: `OMC_BUDGET_ENFORCE=off` does nothing; `shadow` (default) logs judgments to `.omc/state/enforcement/shadow.jsonl` and never blocks or warns; `active` warns at 90% (system message) and blocks at 100% (exit 2, budget-report contract in the refusal); `hard` blocks like `active` here and adds the tool gate below.
 - **Evidence**: every judgment is appended to the shadow log (`{ts, rule, mode, outcome, detail, latencyMs}`) — the promotion evidence for moving the default from shadow to active. A rule promotes only after enough samples with zero false blocks.
+
+#### budget-gate (`budget-gate.mjs`)
+
+A PreToolUse hook, so the limit applies while the model works, not only at Stop. Every switch is off by default.
+
+It is registered in the `*` PreToolUse group of `hooks/hooks.json`, after `pre-tool-enforcer.mjs`, with a 5 s timeout. Its risk class is advisory and fail-open: an error in the hook lets the call run.
+
+- **Hard run budget**: `OMC_BUDGET_ENFORCE=hard` with `OMC_RUN_BUDGET_TOKENS` and/or `OMC_RUN_BUDGET_USD` (USD needs `OMC_PRICING_FILE`: JSON mapping a model to `input`, `output`, `cacheWrite`, `cacheRead` per million tokens). In an active unattended mode, at 90% the model gets one `additionalContext` per session; at 100% every tool is denied except Read, Glob, Grep and a Write of `.omc/state/budget-report.md`. `shadow` only logs the would-deny judgments.
+- **Budget plan**: with a plan from `omc budget plan`, `hard` also denies while the running goal's share is spent, the plan is paused, or the goal is blocked.
+- **Subagent step limit**: `OMC_AGENT_MAX_STEPS=N` denies the (N+1)th tool call of one subagent (`agent_id`); the main session is not limited.
+- **Repeated call**: `OMC_LOOP_ACTION=ask|deny` answers a call that repeats the last one when the repeat counter of the PostToolUse warning hook reached its threshold. The PostToolUse warning hook must be registered for it to have state.
+
+#### Spend alert (`scripts/lib/spend-alert.mjs`, run by `session-start.mjs`)
+
+`OMC_SPEND_ALERT_TOKENS_24H`, `_7D` and `_30D` set token limits over rolling windows of the project's usage ledger; at session start one `systemMessage` lists the windows over their limit.
 
 #### Ultragoal Stop progress release (`scripts/lib/jev-progress.mjs`)
 
@@ -1072,7 +1088,7 @@ Opt-in gates for development work (`scripts/lib/discipline.mjs`). Off by default
 
 #### TDD Guard (`pre-tool-enforcer.mjs`, `post-tool-verifier.mjs`, `post-tool-use-failure.mjs`)
 
-Opt-in guard for test-first work (`scripts/lib/tdd-guard.mjs`). A write to a source file is refused until the session shows the test step that comes first. Source files are the common source extensions (`.ts`, `.js`, `.py`, `.go`, `.rs`, and so on); test files (a `.test.` or `.spec.` name, `_test.go`, `test_*.py`, `_test.py`, `conftest.py`, a `vitest.setup.*`, `jest.setup.*`, `test.setup.*`, `playwright.setup.*`, `mocha.setup.*` or `global.setup.*` file, or a `setupTests.*` file, a `FooTest` or `FooTests` file name with a capital T after a lower-case letter or digit for `.java`, `.kt`, `.php`, `.cs` and `.swift`, or a `test`, `tests`, `Tests`, `__tests__`, `spec`, `e2e`, `__mocks__`, `fixtures` or `androidTest` directory, or a `*.Tests` or `*.UnitTests` .NET project directory), configuration files (`*.config.*`), declaration files (`*.d.ts`), Markdown and files under `.omc/` are never refused. A file outside the project directory is not refused. An MCP write to a directory or a pattern (`.`, `src`, `src/**`, `src/*.Core`, or a call that names no path) is refused like a source (a path with an extension, such as `src/MyApp.Core`, only when it is a directory on disk, checked with stat) write, unless it lies under a test directory. The MCP writes are `ast_grep_replace` with `dryRun` false (its default is true) and `lsp_rename` with `apply` true and `OMC_LSP_APPLY=1` (its target is the `file` field), and `lsp_replace_symbol` whenever `OMC_LSP_APPLY=1` (it has no apply flag and writes nothing without the variable). `apply_patch` and `text_edit` name files, so of their targets only source files are refused. The project's rules file replaces these lists field by field (see Rules below).
+Opt-in guard for test-first work (`scripts/lib/tdd-guard.mjs`). A write to a source file is refused until the session shows the test step that comes first. Source files are the common source extensions (`.ts`, `.js`, `.py`, `.go`, `.rs`, and so on); test files (a `.test.` or `.spec.` name, `_test.go`, `test_*.py`, `_test.py`, `conftest.py`, a `vitest.setup.*`, `jest.setup.*`, `test.setup.*`, `playwright.setup.*`, `mocha.setup.*` or `global.setup.*` file, or a `setupTests.*` file, a `FooTest` or `FooTests` file name with a capital T after a lower-case letter or digit for `.java`, `.kt`, `.php`, `.cs` and `.swift`, or a `test`, `tests`, `Tests`, `__tests__`, `spec`, `e2e`, `__mocks__`, `fixtures` or `androidTest` directory, or a `*.Tests` or `*.UnitTests` .NET project directory), configuration files (`*.config.*`), declaration files (`*.d.ts`), Markdown and files under `.omc/` are never refused. A file outside the project directory is not refused. An MCP write to a directory or a pattern (`.`, `src`, `src/**`, `src/*.Core`, or a call that names no path) is refused like a source (a path with an extension, such as `src/MyApp.Core`, only when it is a directory on disk, checked with stat) write, unless it lies under a test directory or is a directory that an `ignore` or `testPaths` glob names (`gen` with `gen/**`). The MCP writes are `ast_grep_replace` with `dryRun` false (its default is true) and `lsp_rename` with `apply` true and `OMC_LSP_APPLY=1` (its target is the `file` field), and `lsp_replace_symbol` whenever `OMC_LSP_APPLY=1` (it has no apply flag and writes nothing without the variable). `apply_patch` and `text_edit` name files, so of their targets only source files are refused. The project's rules file replaces these lists field by field (see Rules below).
 
 | Variable | Default | Description |
 |----------|---------|-------------|
@@ -1285,6 +1301,18 @@ An invalid section (a key that is not a list of strings, or an expression that d
 Exit codes: `0` clean, `1` findings, `2` error (not a repository, unreadable file, invalid configuration, more than one source).
 
 Limits, all by design. The guard covers the commands above only; a private text sent by `curl`, another CLI or a plain `Bash` command is not checked. A bare `git push` with no upstream is checked against the remote that its push configuration names, else the only remote the repository has, else origin (see the `git push` rule above). A file the guard reads is at most 256 KiB, and a longer one refuses the write. The owner is pattern-based: a secret in a shape it does not know is not recognized. The guard does not depend on the other pre-tool switches.
+
+#### Public Boundary Lock (`OMC_PUBLIC_BOUNDARY_LOCK`)
+
+An opt-in lock of the public boundary rules for one session. It is off unless `OMC_PUBLIC_BOUNDARY_LOCK=1`, and it works only with `OMC_PUBLIC_BOUNDARY=1`.
+
+- `OMC_PUBLIC_BOUNDARY_CONFIG=<absolute path>` names an external rules file: a JSON object with the lists `orgMarkers` and `privatePaths` (regular expressions). Its organization markers add to `publicBoundary.orgMarkers`; its private paths are reported as `local_path`. The file must lie outside the project directory. A missing, unreadable or invalid file (an unknown key or an expression that does not compile included) denies every checked send, and `omc public-check` exits with code 2.
+- SessionStart stores in the session state (`public-boundary-rules.json`, under the state root of the primary checkout, so a session that runs in a linked worktree of the repository finds it) a sha256 of the external file, of the `publicBoundary` section of the configuration file and of `scripts/lib/public-safe-text.mjs`. A checked send whose rules differ from that snapshot is denied with `rules-changed`; a session without a snapshot is denied too.
+- A Write, Edit, MultiEdit or NotebookEdit call, and a Bash command whose write target is the external file, the configuration file or `scripts/lib/public-safe-text.mjs`, is denied; so is a write to a file named `public-boundary-rules.json`. A Bash or PowerShell command that names the external file, the configuration file (by its path or name), `scripts/lib/public-safe-text.mjs` or a snapshot, or that contains `accept-rules`, is denied whether it reads or writes; read the rules with the Read tool. The lock is best effort, not a sandbox: a name built by a glob, a concatenation or a variable is not matched, a session directory copied whole is not caught, and the snapshot is not tamper-evident.
+- A `gh` body file that cannot be read (`--body-file` or `-F`, `-F -` included) denies the write.
+- A deliberate change reaches the running sessions with `omc public-check --accept-rules` run from a terminal with the same `OMC_PUBLIC_BOUNDARY_LOCK` and `OMC_PUBLIC_BOUNDARY_CONFIG` as the sessions; a new session takes the rules as they are. The command exits with code 2 and writes nothing when a session's snapshot names an external rules file that the environment does not name. The command needs stdin and stdout to be a terminal, with the lock or without it, so a pipe or a script is refused with exit code 2. The terminal test does not identify the caller; under the lock the Bash hook is what keeps a session from running the command.
+
+`omc public-check --root <dir>` scans every file under a directory, and `--file <path>` scans one file, with the same rules and without a git repository.
 
 #### Standing Consents (`permission-handler`, `pre-tool-enforcer.mjs`, `omc consent`)
 
