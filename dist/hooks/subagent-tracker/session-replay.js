@@ -222,6 +222,7 @@ export function getReplaySummary(directory, sessionId) {
     summary.timeline_range.end = events[events.length - 1].t;
     summary.duration_seconds = summary.timeline_range.end - summary.timeline_range.start;
     const filesSet = new Set();
+    const toolErrors = { total: 0, by_class: {}, by_tool: {} };
     const agentToolTimings = new Map();
     // Track agent types for breakdown and cycle detection
     const agentTypeStats = new Map();
@@ -302,6 +303,13 @@ export function getReplaySummary(directory, sessionId) {
                 if (event.file)
                     filesSet.add(event.file);
                 break;
+            case 'tool_error':
+                toolErrors.total++;
+                if (event.error_class)
+                    toolErrors.by_class[event.error_class] = (toolErrors.by_class[event.error_class] ?? 0) + 1;
+                if (event.tool)
+                    toolErrors.by_tool[event.tool] = (toolErrors.by_tool[event.tool] ?? 0) + 1;
+                break;
             case 'hook_fire':
                 if (!summary.hooks_fired)
                     summary.hooks_fired = 0;
@@ -338,6 +346,8 @@ export function getReplaySummary(directory, sessionId) {
         }
     }
     summary.files_touched = Array.from(filesSet);
+    if (toolErrors.total > 0)
+        summary.tool_errors = toolErrors;
     // Build agent breakdown
     if (agentTypeStats.size > 0) {
         summary.agent_breakdown = [];

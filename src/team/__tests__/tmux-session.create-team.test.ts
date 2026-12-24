@@ -21,6 +21,7 @@ const mockedCalls = vi.hoisted(() => ({
   nativeWindowInventory: [] as string[],
   nativeWindowInventoryReads: [] as string[][],
   nativeWindowKillCount: 0,
+  nativeWindowIdOverride: null as string | null,
 }));
 
 vi.mock('../team-owner-epoch.js', async importOriginal => {
@@ -93,15 +94,18 @@ vi.mock('child_process', async (importOriginal) => {
           throw failure;
         }
         const windowOutput = mockedCalls.newWindowStdouts.shift()
-          ?? `omx:5\t%99\t${socket ?? mockedCalls.identitySocketPath}\t${process.pid}\n`;
+          ?? `omx:5\t%99\t${socket ?? mockedCalls.identitySocketPath}\t${process.pid}\t@5\n`;
         const normalizedWindowOutput = windowOutput.trim();
-        if (/^\S+\t%\d+\t\S+\t\d+$/.test(normalizedWindowOutput)) {
-          const resource = normalizedWindowOutput.split('\t')[0] ?? '';
+        if (/^\S+\t%\d+\t\S+\t\d+\t@\d+$/.test(normalizedWindowOutput)) {
+          const [resource = '', , , , windowId = ''] = normalizedWindowOutput.split('\t');
           const separator = resource.lastIndexOf(':');
           if (separator > 0 && /^\d+$/.test(resource.slice(separator + 1))) {
             const sessionName = resource.slice(0, separator);
             const windowIndex = resource.slice(separator + 1);
-            mockedCalls.nativeWindowInventory = [`@${windowIndex}\t$1\t${sessionName}\t${windowIndex}`];
+            // The live window at this index may carry a different id than the
+            // one recorded at creation when the original window vanished.
+            const liveWindowId = mockedCalls.nativeWindowIdOverride ?? windowId;
+            mockedCalls.nativeWindowInventory = [`${liveWindowId}\t$1\t${sessionName}\t${windowIndex}`];
           }
         }
         return {
@@ -310,6 +314,7 @@ describe('createTeamSession context resolution', () => {
     mockedCalls.nativeWindowInventory = [];
     mockedCalls.nativeWindowInventoryReads = [];
     mockedCalls.nativeWindowKillCount = 0;
+    mockedCalls.nativeWindowIdOverride = null;
   });
 
   afterEach(() => {
@@ -711,6 +716,32 @@ describe('createTeamSession context resolution', () => {
     expect(destructiveProviderCalls().some((args) => args.join(' ').includes('kill-session'))).toBe(false);
   });
 
+  it.skipIf(!supportsStrictTmuxFixture)('leaves a window at the recorded index alone when its window id differs', async () => {
+    vi.stubEnv('TMUX', '/tmp/tmux-1000/default,1,1');
+    vi.stubEnv('TMUX_PANE', '%732');
+    vi.stubEnv('CMUX_SURFACE_ID', '');
+    mockedCalls.tmuxSplitStdouts = ['malformed-worker-pane\n'];
+    mockedCalls.nativeWindowIdOverride = '@9';
+
+    let caught: unknown;
+    try {
+      await createTeamSession('race-team', 1, '/tmp', { newWindow: true });
+    } catch (error) {
+      caught = error;
+    }
+
+    expect(caught).toBeInstanceOf(TeamSessionCreationError);
+    const creationError = caught as TeamSessionCreationError;
+    expect(creationError.cleanupStatus).not.toBe('verified');
+    expect(mockedCalls.nativeWindowInventoryReads).toEqual([
+      ['@9\t$1\tomx\t5'],
+    ]);
+    expect(mockedCalls.nativeWindowInventory).toEqual(['@9\t$1\tomx\t5']);
+    expect(mockedCalls.nativeWindowKillCount).toBe(0);
+    expect(destructiveProviderCalls().some((args) => args.join(' ').includes('kill-window'))).toBe(false);
+    expect(destructiveProviderCalls().some((args) => args.join(' ').includes('kill-session'))).toBe(false);
+  });
+
   it('keeps an unparseable cmux split as typed unknown evidence without closing an unowned surface', async () => {
     vi.stubEnv('TMUX', '');
     vi.stubEnv('TMUX_PANE', '');
@@ -827,6 +858,7 @@ describe('splitTeamWorkerPaneWithEvidence multiplexer routing (#3267)', () => {
     mockedCalls.nativeWindowInventory = [];
     mockedCalls.nativeWindowInventoryReads = [];
     mockedCalls.nativeWindowKillCount = 0;
+    mockedCalls.nativeWindowIdOverride = null;
   });
 
   afterEach(() => {

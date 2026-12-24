@@ -1,0 +1,50 @@
+{
+  "schemaVersion": 1,
+  "upstream": "https://github.com/cursor/plugins/tree/c6a1d764ee9eb0308ee099e17c04e566c76128b9/pstack",
+  "pin": "c6a1d764ee9eb0308ee099e17c04e566c76128b9",
+  "copyright": "Copyright (c) 2026 Lauren Tan",
+  "license": "MIT",
+  "licenseFile": "LICENSE",
+  "extraction": "Exact getText() declarations joined with blank lines. Data-only excerpts, parsed and transpiled by the test; never imported or typechecked as modules. All network/process/polling/queue runners excluded.",
+  "sources": {
+    "types.ts": {
+      "path": "skills/poteto-mode/scripts/watch-pr/types.ts",
+      "upstreamSha256": "daa66c56220bae084c18cc6d3b0a2c66c0e72206d298e40973b44ee085ce16d2",
+      "excerpt": "types.ts.txt",
+      "excerptSha256": "206685e38126405c63fd033ea0f30d0efbf22ab1d0a7582315203dc90731c7a5",
+      "declarations": [
+        "nonEmpty"
+      ]
+    },
+    "github.ts": {
+      "path": "skills/poteto-mode/scripts/watch-pr/github.ts",
+      "upstreamSha256": "7ba193190d488c8ce0982c85234ebea026e9a595703e99a3c3df0fcd640ddd18",
+      "excerpt": "github.ts.txt",
+      "excerptSha256": "3f9b13d6cf534571b2b7f8e255d689316f794e70b47a74e1c45e1019ed17e9be",
+      "declarations": [
+        "WatcherQueryError",
+        "ChecksUnavailable",
+        "firstLine",
+        "resolveChecks"
+      ]
+    },
+    "policy.ts": {
+      "path": "skills/poteto-mode/scripts/watch-pr/policy.ts",
+      "upstreamSha256": "2d4823aeea788acab258ec60eb52e7b9e3a23a6649850af128d6ada5c33d7778",
+      "excerpt": "policy.ts.txt",
+      "excerptSha256": "8b6cd818f8c6f73a2f0c79303733b6e86e17a73ff90cd6e7519f74202df8e502",
+      "declarations": [
+        "assessGitHubMerge",
+        "conflictBlocker",
+        "threadBlocker",
+        "ciBlocker",
+        "gateReason",
+        "gateBlocker",
+        "readyContribution",
+        "classifyPr",
+        "selectTierMajorStackDecision",
+        "queryBackoffSeconds"
+      ]
+    }
+  }
+}

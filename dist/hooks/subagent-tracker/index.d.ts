@@ -13,6 +13,8 @@
  */
 import { type WorktreeDirtyEvidence } from './worktree-evidence.js';
 import { resolveSubagentReport } from './report-source.js';
+import { type HostBackgroundTask, type OwnedTask } from './owned-jobs.js';
+import { type TreeBinding } from '../../lib/tree-binding.js';
 export { resolveSubagentReport };
 export interface SubagentInfo {
     agent_id: string;
@@ -41,6 +43,8 @@ export interface SubagentInfo {
     worktree_evidence?: WorktreeDirtyEvidence;
     /** Completion-gate reminders already sent for this agent (OMC_SUBAGENT_STOP_GATE=1). */
     stop_gate_attempts?: number;
+    /** Tree binding at the start of a reviewer agent (code-reviewer, architect, critic); the stop compares it. */
+    startBinding?: TreeBinding;
 }
 export interface ToolUsageEntry {
     tool_name: string;
@@ -106,17 +110,27 @@ export interface SubagentStopInput {
     output?: string;
     /** @deprecated The SDK does not provide a success field. Use inferred status instead. */
     success?: boolean;
+    /** True when this Stop follows a block of a Stop hook of the same agent. */
+    stop_hook_active?: boolean;
+    last_assistant_message?: string;
     /** Transcript of the stopped subagent; its assistant rows carry the token usage. */
     agent_transcript_path?: string;
-    last_assistant_message?: string;
-    stop_hook_active?: boolean;
+    /** Background jobs the host lists as running (OMC_BG_JOBS_GATE=1 reads them). */
+    background_tasks?: HostBackgroundTask[];
 }
 export interface SubagentStopOptions {
     /** Clock in ms (test seam). Defaults to Date.now. */
     now?: () => number;
+    /** Jobs the stopping agent started, as the PreToolUse hook recorded them (OMC_BG_JOBS_GATE=1); the host confirms them. */
+    ownedTasks?: readonly OwnedTask[];
+    /** The agent declared a structured result (OMC_AGENT_YIELD=1) that agent_yield has not submitted; read by the completion gate. */
+    yieldPending?: boolean;
 }
 export interface HookOutput {
     continue: boolean;
+    /** 'block' sends `reason` back to the agent, which then keeps working (SubagentStop). */
+    decision?: "block";
+    reason?: string;
     hookSpecificOutput?: {
         hookEventName: string;
         additionalContext?: string;
@@ -124,8 +138,6 @@ export interface HookOutput {
         stale_agents?: string[];
     };
     suppressOutput?: boolean;
-    decision?: "block";
-    reason?: string;
     systemMessage?: string;
 }
 export interface AgentIntervention {
@@ -323,7 +335,7 @@ export declare function handleSubagentStart(input: SubagentStartInput): Promise<
 /**
  * Handle SubagentStop hook
  */
-export declare function handleSubagentStop(input: SubagentStopInput): Promise<HookOutput>;
+export declare function handleSubagentStop(input: SubagentStopInput, options?: SubagentStopOptions): Promise<HookOutput>;
 /**
  * Clear all tracking state (for testing or cleanup)
  */

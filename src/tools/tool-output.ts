@@ -11,27 +11,29 @@ import { validateWorkingDirectory } from '../lib/worktree-paths.js';
 
 // The closing marker of the untrusted frame (wrapUntrustedCliResponse), and the form that replaces it inside the text.
 // They have the same length, so escaping never makes the frame longer than the cap allowed.
-const CLI_END = '--- END UNTRUSTED CLI RESPONSE ---';
-const CLI_END_ESCAPED = '--- END UNTRUSTED CLI RESPONSE ~~~';
+export const CLI_END = '--- END UNTRUSTED CLI RESPONSE ---';
+export const CLI_END_ESCAPED = '--- END UNTRUSTED CLI RESPONSE ~~~';
 
 /** The line that says how many bytes were cut. */
 const cutNote = (cut: number): string => `\n[${cut} bytes cut]`;
 
 /**
  * Cut `text` to at most `maxBytes` UTF-8 bytes (the note included). A cut text ends with one line that says how many
- * bytes were cut. A cut never splits a UTF-8 sequence.
+ * bytes were cut. `dropped` counts the bytes a collector cut before `text` reached here: they count as cut too, so a text
+ * that fits is still noted when `dropped` is not 0. A cut never splits a UTF-8 sequence.
  */
-export function capToolText(text: string, maxBytes: number): string {
+export function capToolText(text: string, maxBytes: number, dropped = 0): string {
   if (!Number.isInteger(maxBytes) || maxBytes < 64) {
     throw new RangeError(`maxBytes must be an integer of at least 64, got ${maxBytes}`);
   }
   const bytes = Buffer.from(text, 'utf8');
-  if (bytes.length <= maxBytes) return text;
-  // The note is sized for the largest cut (the whole text), so the result never exceeds maxBytes.
-  let keep = maxBytes - Buffer.byteLength(cutNote(bytes.length));
+  if (dropped === 0 && bytes.length <= maxBytes) return text;
+  const total = bytes.length + dropped;
+  // The note is sized for the largest cut (the whole output), so the result never exceeds maxBytes.
+  let keep = Math.min(bytes.length, maxBytes - Buffer.byteLength(cutNote(total)));
   // A continuation byte (10xxxxxx) at the cut means a sequence would be split: keep the sequence out.
   while (keep > 0 && (bytes[keep] & 0xc0) === 0x80) keep--;
-  return bytes.subarray(0, keep).toString('utf8') + cutNote(bytes.length - keep);
+  return bytes.subarray(0, keep).toString('utf8') + cutNote(total - keep);
 }
 
 /**

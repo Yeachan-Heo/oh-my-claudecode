@@ -18,6 +18,7 @@ import {
   denialStateFileName,
   denialWindowMs,
   keyHash,
+  lastAssistantMessageId,
   registerDenial,
   writeDenialRow,
 } from '../../scripts/lib/jev-denial-counter.mjs';
@@ -140,6 +141,71 @@ describe('denial counter: escalation and windows', () => {
     const ctx = setup();
     expect(existsSync(stateFile(ctx.stateDir))).toBe(false);
     expect(deny(ctx, T0)).toMatchObject({ n: 1, state: 'ok', degree: 0 });
+  });
+});
+
+describe('denial counter: last assistant id in a long transcript', () => {
+  it('reads the id of a last assistant record longer than the 256 KiB tail window', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'jev-denial-tail-'));
+    try {
+      const path = join(dir, 'transcript.jsonl');
+      const record = { type: 'assistant', message: { id: 'msg-long-unique', content: [{ type: 'text', text: 'x'.repeat(300_000) }] } };
+      writeFileSync(path, JSON.stringify(record) + '\n');
+      expect(lastAssistantMessageId(path)).toBe('msg-long-unique');
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('reads a record of about 1 MiB (two doublings of the window) after a shorter assistant record', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'jev-denial-doubling-'));
+    try {
+      const path = join(dir, 'transcript.jsonl');
+      const older = { type: 'assistant', message: { id: 'msg-older', content: [{ type: 'text', text: 'short' }] } };
+      const newer = { type: 'assistant', message: { id: 'msg-newer', content: [{ type: 'text', text: 'x'.repeat(1_000_000) }] } };
+      writeFileSync(path, JSON.stringify(older) + '\n' + JSON.stringify(newer) + '\n');
+      expect(lastAssistantMessageId(path)).toBe('msg-newer');
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('gives null for a record longer than the 8 MiB scan cap', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'jev-denial-cap-'));
+    try {
+      const path = join(dir, 'transcript.jsonl');
+      const record = { type: 'assistant', message: { id: 'msg-beyond-cap', content: [{ type: 'text', text: 'x'.repeat(9 * 1024 * 1024) }] } };
+      writeFileSync(path, JSON.stringify(record) + '\n');
+      expect(lastAssistantMessageId(path)).toBeNull();
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('reads the id of a short assistant record followed by a 300 KB user line, not null', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'jev-denial-between-'));
+    try {
+      const path = join(dir, 'transcript.jsonl');
+      const assistant = { type: 'assistant', message: { id: 'msg-before-user', content: [{ type: 'text', text: 'short' }] } };
+      const user = { type: 'user', message: { id: 'msg-user', content: [{ type: 'text', text: 'y'.repeat(300_000) }] } };
+      writeFileSync(path, JSON.stringify(assistant) + '\n' + JSON.stringify(user) + '\n');
+      expect(lastAssistantMessageId(path)).toBe('msg-before-user');
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('gives null, not the id of an older record, when the newest assistant record is longer than 4,000,000 characters', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'jev-denial-skipped-'));
+    try {
+      const path = join(dir, 'transcript.jsonl');
+      const older = { type: 'assistant', message: { id: 'msg-older', content: [{ type: 'text', text: 'short' }] } };
+      const newer = { type: 'assistant', message: { id: 'msg-newer-long', content: [{ type: 'text', text: 'x'.repeat(4_500_000) }] } };
+      writeFileSync(path, JSON.stringify(older) + '\n' + JSON.stringify(newer) + '\n');
+      expect(lastAssistantMessageId(path)).toBeNull();
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });
 

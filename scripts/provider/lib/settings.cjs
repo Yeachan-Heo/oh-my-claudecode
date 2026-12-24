@@ -7,14 +7,16 @@
 // no import then).
 
 const { spawnSync } = require('node:child_process');
-const { accessSync, chmodSync, closeSync, constants, existsSync, fstatSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, realpathSync, renameSync, statSync, unlinkSync, writeFileSync } = require('node:fs');
+const { accessSync, chmodSync, closeSync, constants, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, realpathSync, renameSync, statSync, unlinkSync, writeFileSync } = require('node:fs');
+const { homedir, userInfo } = require('node:os');
 const { basename, dirname, isAbsolute, join, resolve, win32: win32Path } = require('node:path');
 const { ProfileError, accountsOf, stateDirOf, WORKER_TOOLS, expandHome } = require('./profile.cjs');
-const { providerEnv } = require('./env.cjs');
+const { executorEnv, providerEnv } = require('./env.cjs');
 const { canonicalPath, canonicalPattern, escapeGlob, parentOf, pathWithin, physicalPath } = require('./pathform.cjs');
 
 const DEFAULT_HELPER = join(__dirname, '..', 'provider-key-helper.cjs');
-const GUARD_MATCHER = 'Bash|Edit|Write|MultiEdit|NotebookEdit|Read|Grep|Glob';
+// Monitor runs its `command` the way Bash does, so the guard judges it by the same command rules (provider-bash-guard.cjs COMMAND_TOOLS).
+const GUARD_MATCHER = 'Bash|Monitor|Edit|Write|MultiEdit|NotebookEdit|Read|Grep|Glob';
 const EXECUTOR_TOOLS = WORKER_TOOLS.join(',');
 const SHIM_NAME_RE = /^[A-Za-z0-9._-]+$/;
 
@@ -24,6 +26,9 @@ const COMMAND_NAMES = Object.freeze([
   'provider-team',
   'provider-task',
   'provider-slot-hold',
+  'provider-local-service',
+  'provider-accounts-launch',
+  'provider-local-service',
   'provider-quota',
   'provider-quota-guard',
   'provider-proxy',
@@ -68,8 +73,9 @@ function readKey(profile, env = process.env, helperPath = DEFAULT_HELPER) {
   return { key: run.stdout };
 }
 
-// PreToolUse guard command. If the guard is missing or fails, the tool call is denied (fail-closed).
-function guardCommand(guardPath) {
+// PreToolUse guard command. If the guard is missing or fails, the tool call is denied (fail-closed). `assignments` are environment assignments
+// in front of the guard process only (the account marker of an account worker).
+function guardCommand(guardPath, assignments = '') {
   const deny = JSON.stringify({
     hookSpecificOutput: {
       hookEventName: 'PreToolUse',
@@ -77,7 +83,7 @@ function guardCommand(guardPath) {
       permissionDecisionReason: 'Provider Bash guard is unavailable or exited with an error; the command is blocked (fail-closed).',
     },
   });
-  const inner = `P=${shellQuote(guardPath)}; if [ -f "$P" ]; then ${shellQuote(process.execPath)} "$P" || printf '%s\\n' ${shellQuote(deny)}; else printf '%s\\n' ${shellQuote(deny)}; fi`;
+  const inner = `P=${shellQuote(guardPath)}; if [ -f "$P" ]; then ${assignments}${shellQuote(process.execPath)} "$P" || printf '%s\\n' ${shellQuote(deny)}; else printf '%s\\n' ${shellQuote(deny)}; fi`;
   return `/bin/sh -c ${shellQuote(inner)}`;
 }
 
@@ -122,6 +128,10 @@ function installShims(profile, env = process.env, { target, extra = {}, kind = '
   return dir;
 }
 
+// Whether the subagent roles of the account pool are in use: the pool is on and some account lists roles. Only then the start hook
+// writes the role files (OMC_PROVIDER_AGENT_ROLES, see scripts/subagent-tracker.mjs); the switch is read when the session starts.
+const agentRolesOn = (profile) => profile.accountPool.enabled === true && accountsOf(profile).some((account) => Array.isArray(account.roles) && account.roles.length > 0);
+
 // Adds everything the provider does to a session settings object: env block (provider env, markers,
 // PATH with shims, optional token and prefixes), apiKeyHelper or the token itself, the executor
 // permission allow-list, and the guard hook.
@@ -142,8 +152,14 @@ function addProvider(settings, opts) {
   } = opts;
   const shims = installShims(profile, env, { target, extra: extraShims });
   const next = settings && typeof settings === 'object' && !Array.isArray(settings) ? settings : {};
+  const existingEnv = next.env && typeof next.env === 'object' && !Array.isArray(next.env) ? next.env : {};
+  const childEnv = executorEnv(env, { profile, session: !executor }); // the child gets the filtered env, then the settings env block
+  const effectiveEnv = { ...childEnv, ...existingEnv };
+  const taskRoot = [effectiveEnv.OMC_PROVIDER_FILE_ROOT, effectiveEnv.OMC_TEAM_WORKTREE_PATH].find((p) => typeof p === 'string' && p);
+  let pinnedTaskRoot = null;
+  if (taskRoot) { try { pinnedTaskRoot = realpathSync(taskRoot); } catch { /* not resolvable: the guard keeps the configured root as written */ } }
   next.env = {
-    ...(next.env && typeof next.env === 'object' && !Array.isArray(next.env) ? next.env : {}),
+    ...existingEnv,
     ...providerEnv(profile, baseUrl),
     OMC_PROVIDER: profile.name,
     OMC_PROVIDER_SETTINGS_FILE: file,
@@ -151,9 +167,12 @@ function addProvider(settings, opts) {
     ...(key ? { ANTHROPIC_AUTH_TOKEN: key } : {}),
     OMC_PROVIDER_GUARD: guardEnv(profile),
     OMC_PROVIDER_STATE_DIR: stateDirOf(profile, env),
+    ...(agentRolesOn(profile) ? { OMC_PROVIDER_AGENT_ROLES: '1' } : {}),
     ...(profile.modelIdPrefixes.length ? { OMC_PROVIDER_MODEL_PREFIXES: profile.modelIdPrefixes.join(',') } : {}),
     ...(proxyPort ? { OMC_ALLOW_LOOPBACK_PROXY_PORT: String(proxyPort) } : {}),
   };
+  if (pinnedTaskRoot) next.env.OMC_PROVIDER_FILE_ROOT_REAL = pinnedTaskRoot;
+  else delete next.env.OMC_PROVIDER_FILE_ROOT_REAL;
   // A token in the env (file or process) makes apiKeyHelper redundant; Claude Code warns when both are set.
   if (key || keyInProcessEnv) delete next.apiKeyHelper;
   else next.apiKeyHelper = keyHelperCommand(profile, env, helperPath);
@@ -165,6 +184,111 @@ function addProvider(settings, opts) {
   const existing = Array.isArray(hooks.PreToolUse) ? hooks.PreToolUse : [];
   hooks.PreToolUse = [...existing, { matcher: GUARD_MATCHER, hooks: [{ type: 'command', command: guardCommand(guardPath), timeout: 10 }] }];
   next.hooks = hooks;
+  return next;
+}
+
+// The env keys of an account session: the launcher writes them, the disable of a settings copy removes them. ANTHROPIC_CUSTOM_HEADERS is handled
+// by its own rule (the token header is one newline-separated line of the header block, the user's lines stay). OMC_ACCOUNTS_USER_BASE_URL is the user's
+// ANTHROPIC_BASE_URL that the gateway address replaced: disable writes it back (see removeAccountsSession).
+const ACCOUNT_ENV_KEYS = ['ANTHROPIC_BASE_URL', 'ANTHROPIC_CUSTOM_HEADERS', 'OMC_ACCOUNT_POOL', 'OMC_ALLOW_LOOPBACK_PROXY_PORT', 'OMC_ACCOUNTS_STATE_DIR', 'OMC_ACCOUNTS_PROFILE', 'OMC_ACCOUNTS_GUARD', 'OMC_ACCOUNTS_USER_BASE_URL'];
+const TOKEN_HEADER = 'x-omc-accounts-token:';
+// The header lines of an env value without the account token line.
+const userHeaderLines = (value) => (typeof value === 'string' ? value.split('\n').filter((line) => line.trim() !== '' && !line.trim().startsWith(TOKEN_HEADER)) : []);
+// The guard script of this package. A copy written from another install path names the same script, so the entries are matched by its name.
+const GUARD_SCRIPT = 'provider-bash-guard.cjs';
+// True when a PreToolUse entry runs the guard of this package.
+const isGuardEntry = (entry) => Array.isArray(entry?.hooks) && entry.hooks.some((h) => h && typeof h.command === 'string' && h.command.includes(GUARD_SCRIPT));
+// The name of a session copy: the launcher writes `session-<pid>.json` for a start without --settings and removes it when that process ends.
+// A background start (--bg) without --settings writes `background-<pid>.json` instead: a named copy that is kept, so it is not a session copy here.
+const SESSION_COPY_NAME = /^session-(\d+)\.json$/;
+
+// The env block of a settings object, or an empty object when it has none.
+const envOf = (settings) => (settings?.env && typeof settings.env === 'object' && !Array.isArray(settings.env) ? settings.env : {});
+
+// True when the settings hold a user ANTHROPIC_BASE_URL that an account session replaces. The address of an account copy (its pool marker is set) is not
+// a user value, and an address equal to the gateway address is not one either.
+function replacesUserBaseUrl(settings, baseUrl) {
+  const env = envOf(settings);
+  return typeof env.ANTHROPIC_BASE_URL === 'string' && env.ANTHROPIC_BASE_URL !== '' && env.ANTHROPIC_BASE_URL !== baseUrl && env.OMC_ACCOUNT_POOL !== 'anthropic';
+}
+
+// The settings copy of a Claude worker of the account pool: the caller's own settings (its last --settings, when given; claude keeps only the
+// last one) with the guard hook added, and nothing else of the pool. No address and no token. The hook command carries the account marker and
+// the accounts directory and OMC_ACCOUNTS_GUARD (the guard configuration of an account session, as the lead's session carries it): the guard reads them
+// from its own process, because the child environment of a process transport loses the marker.
+function accountWorkerSettings(settings, { guardPath, profile, accountsDir, proxyDir }) {
+  const next = settings && typeof settings === 'object' && !Array.isArray(settings) ? settings : {};
+  const hooks = next.hooks && typeof next.hooks === 'object' ? next.hooks : {};
+  const existing = Array.isArray(hooks.PreToolUse) ? hooks.PreToolUse : [];
+  const guard = guardEnv(profile, accountGuardPatterns(accountsDir, proxyDir), [proxyDir], { accountSession: true });
+  const assignments = `OMC_ACCOUNT_POOL=anthropic OMC_ACCOUNTS_STATE_DIR=${shellQuote(accountsDir)} OMC_ACCOUNTS_GUARD=${shellQuote(guard)} `;
+  hooks.PreToolUse = [...existing.filter((entry) => !isGuardEntry(entry)), { matcher: GUARD_MATCHER, hooks: [{ type: 'command', command: guardCommand(guardPath, assignments), timeout: 10 }] }];
+  next.hooks = hooks;
+  return next;
+}
+
+// Adds an account session to a settings object: the env block gets the seven keys (the gateway address, the client token as a header, the pool
+// marker and its port, the accounts directory, the profile name that the notice hook restarts the gateway with, the guard configuration) and the guard hook,
+// plus OMC_ACCOUNTS_USER_BASE_URL when the user had a different ANTHROPIC_BASE_URL (the value is kept for disable). No model mapping, provider marker, shim
+// PATH or apiKeyHelper is set; the env keys that the file already holds stay. The account key never reaches this function. The guard hook is added once:
+// an earlier guard entry of the same command is replaced, so a copy that is written again keeps one.
+function addAccountsSession(settings, opts) {
+  const { profile, baseUrl, port, token, accountsDir, proxyDir, guardPath } = opts;
+  const next = settings && typeof settings === 'object' && !Array.isArray(settings) ? settings : {};
+  const before = envOf(next);
+  // The user's address: the one this start replaces, or else the one an earlier account session of this copy kept (its own gateway address is not a user value).
+  const userBaseUrl = replacesUserBaseUrl(next, baseUrl) ? before.ANTHROPIC_BASE_URL : (before.OMC_ACCOUNT_POOL === 'anthropic' ? before.OMC_ACCOUNTS_USER_BASE_URL : undefined);
+  next.env = {
+    ...before,
+    // The gateway address replaces the user's ANTHROPIC_BASE_URL (the session must reach the gateway); the user's header lines stay in front of the token line.
+    ANTHROPIC_BASE_URL: baseUrl,
+    ANTHROPIC_CUSTOM_HEADERS: [...userHeaderLines(before.ANTHROPIC_CUSTOM_HEADERS), `${TOKEN_HEADER} ${token}`].join('\n'),
+    OMC_ACCOUNT_POOL: 'anthropic',
+    OMC_ALLOW_LOOPBACK_PROXY_PORT: String(port),
+    OMC_ACCOUNTS_STATE_DIR: accountsDir,
+    OMC_ACCOUNTS_PROFILE: profile.name,
+    OMC_ACCOUNTS_GUARD: guardEnv(profile, accountGuardPatterns(accountsDir, proxyDir), [proxyDir], { accountSession: true }),
+  };
+  if (typeof userBaseUrl === 'string' && userBaseUrl !== '') next.env.OMC_ACCOUNTS_USER_BASE_URL = userBaseUrl;
+  else delete next.env.OMC_ACCOUNTS_USER_BASE_URL;
+  const hooks = next.hooks && typeof next.hooks === 'object' ? next.hooks : {};
+  const command = guardCommand(guardPath);
+  const existing = Array.isArray(hooks.PreToolUse) ? hooks.PreToolUse : [];
+  hooks.PreToolUse = [...existing.filter((entry) => !isGuardEntry(entry)), { matcher: GUARD_MATCHER, hooks: [{ type: 'command', command, timeout: 10 }] }];
+  next.hooks = hooks;
+  return next;
+}
+
+// Writes a settings copy (0600) through a temporary file in the same directory and a rename: a session that reads the copy while it is written never sees half of
+// it. The launcher and the account command (enable, disable) both write copies this way, under the accounts lock.
+function writeSettingsCopy(file, data) {
+  const tmp = `${file}.${process.pid}.tmp`;
+  writeFileSync(tmp, `${JSON.stringify(data, null, 2)}\n`, { mode: 0o600 });
+  try {
+    renameSync(tmp, file);
+  } catch (error) {
+    try { unlinkSync(tmp); } catch { /* already gone */ }
+    throw error;
+  }
+}
+
+// The inverse of addAccountsSession: the account keys and the guard hook are removed; the rest of the object stays. The user's ANTHROPIC_BASE_URL goes back
+// when the copy kept one, and no ANTHROPIC_BASE_URL is left when the user had none. A hook list left empty is dropped.
+function removeAccountsSession(settings) {
+  const next = settings && typeof settings === 'object' && !Array.isArray(settings) ? settings : {};
+  if (next.env && typeof next.env === 'object' && !Array.isArray(next.env)) {
+    const kept = userHeaderLines(next.env.ANTHROPIC_CUSTOM_HEADERS);
+    const userBaseUrl = next.env.OMC_ACCOUNTS_USER_BASE_URL;
+    for (const key of ACCOUNT_ENV_KEYS) delete next.env[key];
+    if (typeof userBaseUrl === 'string' && userBaseUrl !== '') next.env.ANTHROPIC_BASE_URL = userBaseUrl;
+    if (kept.length > 0) next.env.ANTHROPIC_CUSTOM_HEADERS = kept.join('\n');
+  }
+  const hooks = next.hooks && typeof next.hooks === 'object' ? next.hooks : null;
+  if (hooks && Array.isArray(hooks.PreToolUse)) {
+    hooks.PreToolUse = hooks.PreToolUse.filter((entry) => !isGuardEntry(entry));
+    if (hooks.PreToolUse.length === 0) delete hooks.PreToolUse;
+    if (Object.keys(hooks).length === 0) delete next.hooks;
+  }
   return next;
 }
 
@@ -190,6 +314,26 @@ function resolveClaudeBinary(profile, env = process.env, selfPath = null) {
     if (existsSync(candidate) && usable(candidate) && !isShim(candidate)) return candidate;
   }
   return null;
+}
+
+// Copies of the provider launcher in its state directory: <profile>-<pid>.json, or the staging name of one. A copy older than `days` days goes
+// unless its launcher is still alive (EPERM counts as alive). Other names are left alone.
+const STATE_COPY_NAME = /^[A-Za-z0-9._-]+-(\d+)\.json(?:\.\d+\.tmp)?$/;
+function launcherAlive(pid) {
+  try { process.kill(pid, 0); return true; } catch (e) { return Boolean(e && e.code === 'EPERM'); }
+}
+function sweepStateCopies(dir, days = 2) {
+  const limit = Date.now() - days * 86400_000;
+  let names;
+  try { names = readdirSync(dir); } catch { return; }
+  for (const name of names) {
+    const match = STATE_COPY_NAME.exec(name);
+    if (!match || launcherAlive(Number(match[1]))) continue;
+    const file = join(dir, name);
+    try {
+      if (statSync(file).mtimeMs < limit) unlinkSync(file);
+    } catch { /* raced with another start */ }
+  }
 }
 
 // Removes stale copies (older than `days` days). Only names that match COPY_PATTERN are removed.
@@ -283,6 +427,73 @@ function projectSettingSources(dir) {
   const sources = PROJECT_SETTING_FILES.map((name) => ({ file: join(dir, '.claude', name), dirs: [dir] }));
   const main = mainCheckoutDir(dir);
   if (main && main !== dir) sources.splice(1, 0, { file: join(main, '.claude', 'settings.local.json'), dirs: [main, dir] });
+  return sources;
+}
+
+// The directory of the work tree `start` belongs to: the directory itself or the nearest one above it with a .git entry (a
+// directory in a main checkout, a file in a linked work tree). Null outside any work tree.
+function workTreeRootOf(start) {
+  for (let dir = start; ; dir = dirname(dir)) {
+    if (existsSync(join(dir, '.git'))) return dir;
+    if (dirname(dir) === dir) return null;
+  }
+}
+
+// The output of `git rev-parse <flag>` in `root`, trimmed; '' when git fails or prints nothing.
+function gitRevParse(root, flag) {
+  const r = spawnSync('git', ['rev-parse', flag], { cwd: root, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] });
+  return r.status === 0 ? String(r.stdout).trim() : '';
+}
+
+// The main checkout of the work tree `root` with a .git file, from git's shared directory: a linked work tree's shared
+// directory is the .git of its main checkout. A submodule checkout is a main checkout of its own (its git directory is the
+// shared one, under the .git/modules of its superproject), so it has no main checkout to read and gives null. A linked work
+// tree of a submodule names no main checkout this way and throws, as does any other layout git cannot name. Unlike
+// mainCheckoutDir, a failure is an error and not null: the caller must not decide on settings it could not see.
+function mainCheckoutOf(root) {
+  const common = gitRevParse(root, '--git-common-dir');
+  const gitDir = gitRevParse(root, '--git-dir');
+  if (!common || !gitDir) throw new Error(`work tree ${root} cannot be read by git (git rev-parse failed); make git able to read the work tree`);
+  const shared = resolve(root, common);
+  if (resolve(root, gitDir) === shared) {
+    if (gitRevParse(root, '--show-superproject-working-tree')) return null;
+    throw new Error(`work tree ${root} keeps its git directory in ${shared} and has no superproject; its main checkout cannot be named`);
+  }
+  if (basename(shared) !== '.git') throw new Error(`linked work tree ${root} does not name its main checkout: its shared git directory ${shared} does not end in .git (a linked work tree of a submodule is refused)`);
+  return dirname(shared);
+}
+
+// The project settings files the Read gate of read-budget-preflight.mjs judges, for a session whose directories are `dirs`
+// (the working directory and CLAUDE_PROJECT_DIR). Each directory counts its own files and those of the directories above it,
+// up to the root of its work tree; outside a work tree only the directory itself counts. A linked work tree also brings the
+// local file of its main checkout, whose relative rules count from the checkout and from the work tree. A file is listed once,
+// under the directory it belongs to (the same file reached through two directories is one source). A directory counts by its
+// real path (physicalPath), so a symbolic link into a work tree counts from the work tree it lies in. A submodule checkout adds
+// no main checkout file. Unlike projectSettingSources, which the provider worker uses unchanged, a linked work tree whose main
+// checkout cannot be named throws, and so does a linked work tree of a submodule.
+function readGateSettingSources(dirs) {
+  const sources = [];
+  const seen = new Set();
+  const add = (file, anchors) => {
+    let key = resolve(file);
+    try { key = realpathSync(file); } catch { /* a file that does not exist keeps its resolved path */ }
+    if (seen.has(key)) return;
+    seen.add(key);
+    sources.push({ file, dirs: anchors });
+  };
+  for (const start of dirs.map((dir) => physicalPath(dir))) {
+    const root = workTreeRootOf(start);
+    const chain = [start];
+    for (let dir = start; root && dir !== root;) {
+      dir = dirname(dir);
+      chain.push(dir);
+    }
+    for (const dir of chain) for (const name of PROJECT_SETTING_FILES) add(join(dir, '.claude', name), [dir]);
+    if (root && statSync(join(root, '.git')).isFile()) {
+      const main = mainCheckoutOf(root);
+      if (main) add(join(main, '.claude', 'settings.local.json'), [main, root]);
+    }
+  }
   return sources;
 }
 
@@ -482,15 +693,158 @@ function settingsReadRules(file, label) {
   const permissions = permissionsOf(data, label, file);
   return ['deny', 'ask'].flatMap((list) => readRulesOf(ruleList(permissions, list, label, file).filter((rule) => rule.trim()), file));
 }
-// The managed settings file of the host: the path the host documents per system (the file applies
-// above every other level). A test or an installation passes its own path through
-// OMC_PROVIDER_MANAGED_SETTINGS_FILE, so the documented system path is never touched by a test.
+// The documented managed settings file of a platform: the path the host names per system (the file applies above every other level).
+function systemManagedSettingsFile(env = process.env, platform = process.platform) {
+  if (platform === 'darwin') return '/Library/Application Support/ClaudeCode/managed-settings.json';
+  if (platform === 'win32') return join(env.ProgramW6432 || env.ProgramFiles || 'C:\\Program Files', 'ClaudeCode', 'managed-settings.json');
+  return '/etc/claude-code/managed-settings.json';
+}
+// The managed settings file whose Read rules are read. A test or an installation passes its own path through OMC_PROVIDER_MANAGED_SETTINGS_FILE,
+// which replaces the documented file here, so the Read rules of the documented path are never read by a test. The presence check (orgPolicyPaths)
+// still lists the documented file and its drop-ins beside the override: it only looks for them, never at their contents, so an override never hides a system policy.
 function managedSettingsFile(env = process.env) {
   const override = env.OMC_PROVIDER_MANAGED_SETTINGS_FILE;
   if (typeof override === 'string' && override.trim()) return resolve(override);
-  if (process.platform === 'darwin') return '/Library/Application Support/ClaudeCode/managed-settings.json';
-  if (process.platform === 'win32') return join(env.ProgramFiles || 'C:\\Program Files', 'ClaudeCode', 'managed-settings.json');
-  return '/etc/claude-code/managed-settings.json';
+  return systemManagedSettingsFile(env);
+}
+// The managed settings files of the host: the file of managedSettingsFile, then every *.json file of the sibling managed-settings.d directory in name order,
+// which the host merges above the base file. Hidden files (a name that starts with a dot) and names not ending in .json are ignored, as the host ignores
+// them. A missing directory holds none; any other error reading it throws, so a start that cannot see every managed file is refused like one that cannot
+// read the base file.
+function managedSettingsFiles(env = process.env) {
+  return managedFilesOf(managedSettingsFile(env));
+}
+// A managed settings file and the managed-settings.d drop-ins beside it (see managedSettingsFiles).
+function managedFilesOf(base) {
+  const dropIns = join(dirname(base), 'managed-settings.d');
+  let names;
+  try { names = readdirSync(dropIns); } catch (e) {
+    if (e && e.code === 'ENOENT') return [base];
+    throw new Error(`managed settings directory ${dropIns} cannot be read (${(e && e.code) || 'error'}); make it readable or remove it`);
+  }
+  return [base, ...names.filter((name) => name.endsWith('.json') && !name.startsWith('.')).sort().map((name) => join(dropIns, name))];
+}
+// Every path whose presence makes an organization policy source of the host exist: the documented managed settings file of the platform and the file
+// of OMC_PROVIDER_MANAGED_SETTINGS_FILE when it is set (a source beside the documented one), each with its managed-settings.d drop-ins; the server-managed
+// cache and the hybrid settings state of the config directory; on macOS the managed preferences plists of the domain com.anthropic.claudecode, the device
+// plist then the plist of the user in a directory named after the user. Null when the macOS user name cannot form that path (empty, `.`, `..`, or with a
+// slash or a NUL): the caller then cannot tell which plist applies.
+function orgPolicyPaths(configDir, env = process.env, platform = process.platform, username) {
+  let plists = [];
+  if (platform === 'darwin') {
+    if (typeof username !== 'string' || username === '' || username === '.' || username === '..' || /[/\\\0]/.test(username)) return null;
+    const name = 'com.anthropic.claudecode.plist';
+    plists = [`/Library/Managed Preferences/${name}`, `/Library/Managed Preferences/${username}/${name}`];
+  }
+  const bases = [systemManagedSettingsFile(env, platform)];
+  const override = env.OMC_PROVIDER_MANAGED_SETTINGS_FILE;
+  if (typeof override === 'string' && override.trim()) bases.push(resolve(override));
+  return [...new Set(bases)].flatMap((base) => managedFilesOf(base)).concat(join(configDir, 'remote-settings.json'), ...hybridSettingsFiles(configDir), ...plists);
+}
+// Whether an organization policy source of the host exists (the paths of orgPolicyPaths, and on Windows the registry values of registryPolicyPresent). This
+// module reads none of them, so the presence of one, whatever it holds, makes the caller give up its judgment of the Read rules. A check that fails counts
+// as present (no permission, an unreadable directory, a name the system refuses).
+const absentEntry = (e) => Boolean(e) && (e.code === 'ENOENT' || e.code === 'ENOTDIR');
+function entryPresent(file) {
+  try { lstatSync(file); return true; } catch (e) { return !absentEntry(e); }
+}
+function hybridSettingsFiles(configDir) {
+  const state = join(configDir, 'state');
+  let names;
+  try { names = readdirSync(state); } catch (e) { if (absentEntry(e)) return []; throw e; }
+  return names.filter((name) => name.startsWith('hybrid-settings') && name.endsWith('.json')).map((name) => join(state, name));
+}
+// The WSL rule of src/platform (isWSL): WSLENV is set, or the kernel release in /proc/version names Microsoft.
+function wslHost(env, procVersion) {
+  return env.WSLENV !== undefined || procVersion.toLowerCase().includes('microsoft');
+}
+function readProcVersion() {
+  try { return readFileSync('/proc/version', 'utf8'); } catch { return ''; }
+}
+// The Windows policy is the JSON text of the `Settings` value under HKLM\SOFTWARE\Policies\ClaudeCode, then under the same key in HKCU (managed-settings:
+// "Windows HKLM registry" and "Windows HKCU registry"). A reg.exe read gives an exit code and a listing. Microsoft documents only 0 (success) and 1 (failure,
+// access denied included), so the exit code alone proves nothing: a subkey or a value counts as absent only when a read with exit code 0 lists its parent
+// without it. Every other result is 'unknown', and unknown counts as present. Names of keys and values and the REG_ type names are not translated, so the
+// listing is read by name, never by its messages. Each read has the time limit REG_TIMEOUT_MS; a check makes at most five reads (HKLM 2, HKCU 3).
+const REG_TIMEOUT_MS = 1000;
+// reg.exe names a key by its full hive name in its listing (`HKEY_LOCAL_MACHINE\SOFTWARE\Policies\Google`), so the full name is built from the key asked for.
+const REG_FULL_HIVE = { HKLM: 'HKEY_LOCAL_MACHINE', HKCU: 'HKEY_CURRENT_USER' };
+// One reg.exe `query` of a key without /v, which lists its values and subkeys: { path, lines }, where path is the full name of the key in lower case and lines
+// the listing, or null when the read did not succeed (a spawn error, the time limit, a signal, an exit code other than 0, a hive other than HKLM or HKCU, or a
+// non-empty listing that names neither the key nor one of its subkeys). reg.exe prints the key's own line only when the key holds values: a key without values
+// lists a blank line and its subkeys, and a key without values or subkeys lists nothing, which with exit code 0 is an empty key. `runner` takes the arguments of
+// spawnSync; the default is spawnSync, the tests pass their own.
+function regListing(key, env, runner) {
+  const cut = key.indexOf('\\');
+  const full = cut < 0 ? undefined : REG_FULL_HIVE[key.slice(0, cut)];
+  if (!full) return null;
+  // The full path under the system root: a bare name would also be searched for in the working directory on Windows. No shell, no window.
+  const exe = win32Path.join(env.SystemRoot || 'C:\\Windows', 'System32', 'reg.exe');
+  let result;
+  try {
+    result = runner(exe, ['query', key], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: REG_TIMEOUT_MS, windowsHide: true });
+  } catch {
+    return null;
+  }
+  if (!result || result.error || result.signal || result.status !== 0 || typeof result.stdout !== 'string') return null;
+  const lines = result.stdout.split(/\r?\n/).map((line) => line.trimEnd()).filter((line) => line !== '');
+  const keyPath = (full + key.slice(cut)).toLowerCase();
+  // A non-empty listing must name the key itself (its own line, before its values) or one of its subkeys (`<key path>\<name>`); anything else is another shape.
+  if (lines.length && !lines.some((line) => { const low = line.toLowerCase(); return low === keyPath || low.startsWith(`${keyPath}\\`); })) return null;
+  return { path: keyPath, lines };
+}
+// Whether `key` lists a subkey `name`: 'present' or 'absent' when the key reads, else 'unknown'. Subkeys are listed unindented, with their full path.
+function registrySubkeyState(key, name, env = process.env, runner = spawnSync) {
+  const listing = regListing(key, env, runner);
+  if (!listing) return 'unknown';
+  const child = `${listing.path}\\${name.toLowerCase()}`;
+  return listing.lines.some((line) => line.toLowerCase() === child) ? 'present' : 'absent';
+}
+// Whether `key` holds a value `valueName`: 'present' or 'absent' when the key reads, else 'unknown'. Values are listed indented: `    name    REG_TYPE    data`.
+function registryValueState(key, valueName, env = process.env, runner = spawnSync) {
+  const listing = regListing(key, env, runner);
+  if (!listing) return 'unknown';
+  const wanted = valueName.toLowerCase();
+  const found = listing.lines.some((line) => {
+    const match = /^\s+(.+?)\s+REG_[A-Z0-9_]+(\s|$)/.exec(line);
+    return match !== null && match[1].toLowerCase() === wanted;
+  });
+  return found ? 'present' : 'absent';
+}
+// The state of the policy under one hive. HKLM\SOFTWARE\Policies must read and list no ClaudeCode key. HKCU\SOFTWARE\Policies may not exist, so its name
+// is read from HKCU\SOFTWARE one level up, which must read too. A listed ClaudeCode key is read for its Settings value.
+function hivePolicyState(hive, env, runner) {
+  if (hive === 'HKCU') {
+    const policies = registrySubkeyState(`${hive}\\SOFTWARE`, 'Policies', env, runner);
+    if (policies !== 'present') return policies;
+  }
+  const parent = `${hive}\\SOFTWARE\\Policies`;
+  const claude = registrySubkeyState(parent, 'ClaudeCode', env, runner);
+  if (claude !== 'present') return claude;
+  return registryValueState(`${parent}\\ClaudeCode`, 'Settings', env, runner);
+}
+// Whether the Windows registry holds a policy: HKLM, then HKCU; only 'absent' from both says no. Any other state counts as present and stops the reads.
+function registryPolicyPresent(env, runner) {
+  return ['HKLM', 'HKCU'].some((hive) => hivePolicyState(hive, env, runner) !== 'absent');
+}
+// A WSL host counts as present whatever its files hold: the Windows policy chain applies there when wslInheritsWindowsSettings is set, and the docs do not
+// say how WSL reaches the Windows side, so that side is not checked from here. A host that names its policy folder through CLAUDE_CODE_MANAGED_SETTINGS_PATH
+// counts too (the folder is not read here). A Windows host is checked in its registry and then in its files like every other host. Nothing is kept between
+// calls: a policy added during a session is seen by the next call.
+function orgPolicyPresent(configDir, env = process.env, platform = process.platform, procVersion = readProcVersion(), runner = spawnSync) {
+  // A Windows host is judged by its registry, not by WSLENV: Windows Terminal sets WSLENV in native Windows processes too.
+  if (platform !== 'win32' && wslHost(env, procVersion)) return true;
+  const policyFolder = env.CLAUDE_CODE_MANAGED_SETTINGS_PATH;
+  if (typeof policyFolder === 'string' && policyFolder.trim()) return true;
+  if (platform === 'win32' && registryPolicyPresent(env, runner)) return true;
+  try {
+    let username;
+    if (platform === 'darwin') { try { username = userInfo().username; } catch { username = undefined; } }
+    const paths = orgPolicyPaths(configDir, env, platform, username);
+    return paths === null || paths.some(entryPresent);
+  } catch {
+    return true;
+  }
 }
 
 // Adds the restrictions to the settings copy of the worker: the rules after the ones already there,
@@ -540,10 +894,11 @@ function unignoredInWorkTree(files, cwd, { platform = process.platform, runGit }
 
 // Turns the compaction point of the OMC_JEV judgment points off for print-mode sessions, where
 // compaction cannot run: every compaction entry becomes compaction:off, and one is appended when
-// missing. Empty and "off" values are returned unchanged.
-function jevWithoutCompaction(value) {
+// missing. Empty and "off" values are returned unchanged. With OMC_JEV_SESSION_STRICT=1 (strict) "OFF" in any case is the master switch and is returned unchanged too.
+function jevWithoutCompaction(value, strict = false) {
   const text = String(value ?? '');
-  if (!text.trim() || text.trim() === 'off') return text;
+  const master = strict ? text.trim().toLowerCase() : text.trim();
+  if (!text.trim() || master === 'off') return text;
   const points = text.split(',').map((p) => p.trim()).filter(Boolean);
   if (points.some((p) => p.split(':')[0] === 'compaction')) {
     return points.map((p) => (p.split(':')[0] === 'compaction' ? 'compaction:off' : p)).join(',');
@@ -554,20 +909,67 @@ function jevWithoutCompaction(value) {
 // Regular expression source that matches `text` literally.
 const escapeRegExp = (text) => String(text).replace(/[.*+?^${}()|[\]\\/]/g, '\\$&');
 
-// JSON for OMC_PROVIDER_GUARD: the guard reads its lists from here. The patterns that protect the files of the profile are built here:
-// the key file, the profiles file and the settings copies directory (matched by name, so `~/...`, `$HOME/...` and a relative name after `cd` are
-// covered too; a key file with a very generic name also blocks commands that merely contain that name), followed by the configured patterns.
-function guardEnv(profile) {
-  const derived = [];
-  for (const file of [...accountsOf(profile).map((entry) => entry.key.file), profile.file]) {
-    if (typeof file === 'string' && file) derived.push(`(^|[^A-Za-z0-9_])${escapeRegExp(basename(file))}`);
+// The patterns of a directory as the guard reads it: the absolute path, and the `~`, `$HOME` and `${HOME}` forms when it lies under the home directory.
+function dirPatterns(dir) {
+  const forms = [escapeRegExp(dir)];
+  const home = (process.env.HOME || homedir()).replace(/\/+$/, '');
+  if (home && dir.startsWith(`${home}/`)) {
+    const rest = dir.slice(home.length);
+    forms.push(escapeRegExp(`~${rest}`), escapeRegExp(`$HOME${rest}`), escapeRegExp(`\${HOME}${rest}`));
   }
-  derived.push('worker-settings', 'git-baseline'); // the copies of the session settings and the git baselines of the workers (the integrity check reads them)
+  return forms;
+}
+
+// The extra patterns of an account session's guard. The gateway client token and the settings copies (which carry the same token) are named by their
+// directories, in the absolute and home forms (the copies are under the accounts directory, which the guard also covers by path). A relative name is
+// matched only after a `cd` to the state directory or to the accounts directory, so a project file such as src/app/accounts/settings/page.tsx or a word
+// like x-client-token is ordinary work.
+function accountGuardPatterns(accountsDir, proxyDir) {
+  const cdTo = (dir) => `cd\\s+(?:${dirPatterns(dir).join('|')})\\s*(?:&&|;)\\s*[^;&|\\n]*?`;
+  const name = '(?<![A-Za-z0-9_./-])';
+  return [
+    ...dirPatterns(proxyDir),
+    `${cdTo(dirname(accountsDir))}${name}(?:accounts/settings/|proxy/client-token)`,
+    `${cdTo(accountsDir)}${name}settings/`,
+  ];
+}
+
+// The patterns of a key file in an account session: its key directory (absolute and home forms, and the relative name keys/<profile>/<id>, so a command
+// that cd's there or names it is refused). The name is not matched by a basename: a key file called `token` must not refuse `grep token src`. A key file
+// directly under a keys directory names no directory below it, so its relative name would be the bare word `keys`: it gets its absolute forms only.
+const keyFilePatterns = (file) => {
+  const at = file.lastIndexOf('/keys/');
+  if (at < 0) return dirPatterns(file);
+  const below = file.slice(at + '/keys/'.length, file.lastIndexOf('/'));
+  if (below === '') return dirPatterns(file);
+  const dir = file.slice(0, file.lastIndexOf('/'));
+  return [...dirPatterns(dir), `(^|[^A-Za-z0-9_./-])${escapeRegExp(file.slice(at + 1, file.lastIndexOf('/')))}(?![A-Za-z0-9_-])`];
+};
+
+// JSON for OMC_PROVIDER_GUARD or OMC_ACCOUNTS_GUARD: the guard reads its lists from here. The patterns that protect the files of the profile are built here:
+// the key file and the profiles file. A worker's guard (the executor) matches them by basename, so `~/...`, `$HOME/...` and a relative name after `cd` are
+// covered too (a key file with a very generic name also blocks commands that merely contain that name). An account session is the user's own session: it
+// matches the absolute and home forms of the files and the relative name of the key directory, and the file tools reach the files through protectedFiles.
+// The settings copies directory is matched by name in both. Then `extra` (the account session's proxy patterns), then the configured patterns.
+function guardEnv(profile, extra = [], dirs = [], { accountSession = false } = {}) {
+  const derived = [];
+  const files = [];
+  const keyFiles = accountsOf(profile).map((entry) => entry.key.file);
+  for (const file of [...keyFiles, profile.file]) {
+    if (typeof file === 'string' && file) {
+      if (accountSession) derived.push(...(keyFiles.includes(file) ? keyFilePatterns(file) : dirPatterns(file)));
+      else derived.push(`(^|[^A-Za-z0-9_])${escapeRegExp(basename(file))}`);
+      files.push(file);
+    }
+  }
+  if (!accountSession) derived.push('worker-settings', 'git-baseline'); // the copies of the session settings and the git baselines of the workers (the integrity check reads them)
   return JSON.stringify({
     blockedCommands: profile.guard.blockedCommands,
     allowedCommands: profile.guard.allowedCommands,
-    extraProtectedPatterns: [...derived, ...profile.guard.extraProtectedPatterns],
+    extraProtectedPatterns: [...derived, ...extra, ...profile.guard.extraProtectedPatterns],
     extraProtectedPaths: profile.guard.extraProtectedPaths,
+    protectedFiles: files, // an account session: the file tools must not reach these through a parent directory
+    protectedDirs: dirs, // and not through a parent or a child of these directories
   });
 }
 
@@ -583,7 +985,15 @@ module.exports = {
   readKey,
   guardCommand,
   addProvider,
+  addAccountsSession,
+  accountWorkerSettings,
+  replacesUserBaseUrl,
+  writeSettingsCopy,
+  SESSION_COPY_NAME,
+  removeAccountsSession,
+  ACCOUNT_ENV_KEYS,
   sweepCopies,
+  sweepStateCopies,
   shimDir,
   installShims,
   resolveClaudeBinary,
@@ -592,9 +1002,15 @@ module.exports = {
   guardEnv,
   mainCheckoutDir,
   projectSettingSources,
+  readGateSettingSources,
   projectRestrictions,
   settingsReadRules,
   managedSettingsFile,
+  managedSettingsFiles,
+  orgPolicyPaths,
+  orgPolicyPresent,
+  registrySubkeyState,
+  registryValueState,
   addProjectRestrictions,
   anchorProjectRules,
   anchorProjectRulesFor,

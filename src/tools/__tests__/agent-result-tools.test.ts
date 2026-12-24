@@ -3,7 +3,8 @@
  * registration (OMC_AGENT_RESULT=1) with OMC_DISABLE_TOOLS.
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { storeAgentResult } from '../../../scripts/lib/agent-result-store.mjs';
@@ -72,6 +73,30 @@ describe('agent_result reads', () => {
     const reply = await call({ id: 'ag-1', offset: 8000, limit: 5000 });
     expect(reply.content[0].text.startsWith('b'.repeat(1000))).toBe(true);
     expect(reply.content[0].text).toContain('[9000 of 9000 chars]');
+  });
+
+  it('structured: true returns the value the agent yielded, and query reads into it', async () => {
+    storeAgentResult(
+      omcRoot,
+      { session_id: 'sess-a', cwd: base, agent_id: 'ag-2', agent_type: 'oh-my-claudecode:verifier', last_assistant_message: 'the report' },
+      {},
+      {
+        resolveReport: resolveSubagentReport,
+        structured: { terminal: { files: ['a.ts'] }, sections: {}, items: {}, schema_overridden: false },
+      },
+    );
+    const structured = await call({ id: 'ag-2', structured: true, query: 'terminal.files.0' });
+    expect(structured.isError).toBeUndefined();
+    expect(structured.content[0].text.startsWith('a.ts')).toBe(true);
+    const report = await call({ id: 'ag-2' });
+    expect(report.content[0].text.startsWith('the report')).toBe(true);
+  });
+
+  it('structured: true fails when the agent yielded no structured result', async () => {
+    save('sess-a', 'ag-1', 'short report');
+    const reply = await call({ id: 'ag-1', structured: true });
+    expect(reply.isError).toBe(true);
+    expect(reply.content[0].text).toContain('yielded no structured result');
   });
 
   it('refuses a limit above 20000', async () => {
@@ -155,6 +180,62 @@ describe('agent_result reads', () => {
   });
 });
 
+describe('agent_result from a git subdirectory', () => {
+  let repo: string;
+  let subdir: string;
+
+  beforeEach(() => {
+    repo = realpathSync(mkdtempSync(join(tmpdir(), 'agent-result-repo-')));
+    subdir = join(repo, 'packages', 'inner');
+    mkdirSync(subdir, { recursive: true });
+    execFileSync('git', ['init', '--quiet'], { cwd: repo, stdio: 'ignore' });
+    vi.spyOn(process, 'cwd').mockReturnValue(subdir);
+    delete process.env.CLAUDE_CODE_SESSION_ID;
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+    rmSync(repo, { recursive: true, force: true });
+  });
+
+  it('reads a result saved at the git root when the cwd is a subdirectory of it', async () => {
+    storeAgentResult(
+      join(repo, '.omc'),
+      {
+        session_id: 'sess-a',
+        cwd: repo,
+        agent_id: 'ag-1',
+        agent_type: 'oh-my-claudecode:verifier',
+        last_assistant_message: 'root report that is long enough to store',
+      },
+      {},
+      { resolveReport: resolveSubagentReport },
+    );
+    const reply = await call({ id: 'ag-1' });
+    expect(reply.isError).toBeUndefined();
+    expect(reply.content[0].text).toContain('root report that is long enough to store');
+  });
+
+  it('reads a hook-saved result whose session cwd is a subdirectory, and creates no .omc in that subdirectory', async () => {
+    storeAgentResult(
+      join(repo, '.omc'),
+      {
+        session_id: 'sess-sub',
+        cwd: subdir,
+        agent_id: 'ag-sub',
+        agent_type: 'oh-my-claudecode:verifier',
+        last_assistant_message: 'subdirectory report that is long enough to store',
+      },
+      {},
+      { resolveReport: resolveSubagentReport },
+    );
+    const reply = await call({ id: 'ag-sub' });
+    expect(reply.isError).toBeUndefined();
+    expect(reply.content[0].text).toContain('subdirectory report that is long enough to store');
+    expect(existsSync(join(subdir, '.omc'))).toBe(false);
+  });
+});
+
 describe('agent_result registration (OMC_AGENT_RESULT=1)', () => {
   afterEach(() => {
     if (SAVED_SWITCH === undefined) delete process.env.OMC_AGENT_RESULT;
@@ -183,7 +264,7 @@ describe('agent_result registration (OMC_AGENT_RESULT=1)', () => {
     const listed = registry.buildListToolsResponse().tools.find((t) => t.name === 'agent_result');
     expect(listed).toBeDefined();
     const props = listed!.inputSchema.properties as Record<string, { type?: string }>;
-    expect(Object.keys(props).sort()).toEqual(['id', 'limit', 'offset', 'query', 'session']);
+    expect(Object.keys(props).sort()).toEqual(['id', 'limit', 'offset', 'query', 'session', 'structured']);
     expect(listed!.inputSchema.required).toEqual([]);
   });
 

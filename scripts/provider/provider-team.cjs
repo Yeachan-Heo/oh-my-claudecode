@@ -30,6 +30,9 @@ try { loaded = loadProfile(process.env); } catch (e) {
   throw e;
 }
 const { profile } = loaded;
+if (process.env.OMC_TEAM_PR_FLOW === '1') {
+  fail(2, 'refused: OMC_TEAM_PR_FLOW=1 is not supported with provider-team: provider workers use a bash guard that blocks git push, so PR-flow tasks could not publish their branches; unset OMC_TEAM_PR_FLOW or start the team without provider-team');
+}
 
 (async () => {
   const shims = settingsLib.installShims(profile, process.env, { target: join(__dirname, 'provider-worker.cjs') });
@@ -47,6 +50,8 @@ const { profile } = loaded;
   for (const name of Object.keys(env)) {
     if (name.startsWith('OMC_PROVIDER_') && name !== 'OMC_PROVIDER_SETTINGS_FILE' && !passthrough.includes(name)) passthrough.push(name);
   }
+  // The Kiro switch is read when a pane loads its profile, so it is forwarded like the OMC_PROVIDER_ variables.
+  if (env.OMC_KIRO && !passthrough.includes('OMC_KIRO')) passthrough.push('OMC_KIRO');
   // Forward the environment key source of every account (e.g., ACME_API_KEY when a key is read from that variable) so the worker can read it
   for (const entry of accountsOf(loaded.profile)) {
     const variable = entry.key.env;

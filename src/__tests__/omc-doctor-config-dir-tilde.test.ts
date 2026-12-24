@@ -77,17 +77,19 @@ describe('omc-doctor: every command computes the config directory with one expre
   });
 
   test('every shell block that reads the variable starts with the same expansion line and reads it nowhere else', () => {
-    expect(blocks).toHaveLength(5);
+    expect(blocks).toHaveLength(6);
     const standard = blocks.filter((block) => block.split('\n').includes(configDirLine));
-    expect(standard).toHaveLength(4);
+    expect(standard).toHaveLength(5);
     for (const block of standard) {
       expect(block.split('\n')[0]).toBe(configDirLine);
-      expect(block.split('\n').filter((l) => !l.startsWith('#')).join('\n')).not.toContain('CLAUDE_CONFIG_DIR');
+      const code = block.split('\n').filter((l) => !l.startsWith('#')).join('\n');
+      expect(code.replaceAll('CLAUDE_CONFIG_DIR="$C"', '')).not.toContain('CLAUDE_CONFIG_DIR');
     }
     const runtime = blocks.find((block) => !standard.includes(block));
     expect(runtime?.split('\n')[0]).toBe('node --version || echo "Node for Ralph: MISSING"');
     expect(runtime).toContain(configDirCode.trimEnd());
-    expect(configDirScript.split('\n').filter((l) => !l.startsWith('#')).join('\n').split('CLAUDE_CONFIG_DIR')).toHaveLength(2);
+    // CLAUDE_CONFIG_DIR is read once; OMC_CLAUDE_CONFIG_DIR, the fallback of the same expression, contains the name and is not a second read.
+    expect(configDirScript.split('\n').filter((l) => !l.startsWith('#')).join('\n').split(/(?<!OMC_)CLAUDE_CONFIG_DIR/)).toHaveLength(2);
   });
 });
 
@@ -164,11 +166,12 @@ describe('omc-doctor: a config directory given as a home path reaches the real d
       profile(w.alt);
       mkdirSync(path.join(w.alt, 'agents'), { recursive: true });
       for (const configured of ['~/.claude-alt', '~\\.claude-alt', '  ~/.claude-alt  ']) {
-        const [step3, step4, step5, step7, fix] = blocks;
+        const [step3, step4, step5, step7, claudeFix, fix] = blocks;
         expect(runShell(w, step3, configured)).toContain('keyword-detector.sh');
         expect(runShell(w, step4, configured)).toContain('Has OMC config');
         expect(runShell(w, step5, configured)).toContain('Config dir writable');
         expect(runShell(w, step7, configured)).toContain('total');
+        expect(runShell(w, `${claudeFix.split('\n')[0]}\nprintf %s "$C"`, configured)).toBe(w.alt);
         expect(runShell(w, `${fix}\nprintf %s "$C"`, configured)).toBe(w.alt);
       }
       expect(runShell(w, `${PRELUDE}\nprintf %s "$C"`, '~')).toBe(w.home);

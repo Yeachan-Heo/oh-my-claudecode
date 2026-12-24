@@ -14,13 +14,17 @@ import { execFileSync, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import process from 'node:process';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 
 const ROOT = join(fileURLToPath(import.meta.url), '..', '..', '..');
 const HOOK = join(ROOT, 'scripts', 'tool-loop-warning.mjs');
+// The loop warning runs only inside post-tool-verifier.mjs, the PostToolUse hook that calls it: the tests run that hook.
+const VERIFIER = join(ROOT, 'scripts', 'post-tool-verifier.mjs');
+// Some tests run the verifier many times; each run loads its modules.
+vi.setConfig({ testTimeout: 180_000 });
 const MANIFEST = JSON.parse(readFileSync(join(ROOT, 'hooks', 'hooks.json'), 'utf8'));
 const MARKER_INPUT = 'MARKER-INPUT-LOOP';
 const MARKER_RESULT = 'MARKER-RESULT-LOOP';
@@ -34,27 +38,39 @@ const laneOf = (name) => {
   return dir;
 };
 
-/** Run the hook the way Claude Code runs it: stdin JSON, temp state dir. */
-const run = (data, stateDir, extraEnv = {}) => spawnSync(process.execPath, [HOOK], {
-  input: typeof data === 'string' ? data : JSON.stringify({
-    session_id: 's-loop',
-    transcript_path: '/never/opened/transcript.jsonl',
-    cwd: '/tmp/project',
-    hook_event_name: 'PostToolUse',
-    tool_name: 'Read',
-    tool_input: { file_path: '/tmp/x.md' },
-    tool_response: 'shared-ok-result',
-    tool_use_id: 'tool-1',
-    ...data,
-  }),
-  encoding: 'utf8',
-  env: { ...process.env, OMC_JEV_LOOP_WARNING: '1', OMC_JEV_LOOP_WARNING_STATE_DIR: stateDir, ...extraEnv },
-});
-
-const context = (r) => {
-  if (!r.stdout.trim()) return null;
-  return JSON.parse(r.stdout).hookSpecificOutput.additionalContext;
+/** The environment of a hook run: the OMC_* switches of the test shell are dropped, then the overrides apply; HOME is the lane's. */
+const hookEnv = (home, extra) => {
+  const env = { ...process.env };
+  for (const name of Object.keys(env)) if (name.startsWith('OMC_') || name === 'CLAUDE_PLUGIN_ROOT') delete env[name];
+  return { ...env, HOME: home, USERPROFILE: home, OMC_JEV_QUIET: '1', ...extra };
 };
+
+/** Run the PostToolUse hook the way Claude Code runs it: stdin JSON, the loop warning on, state dir in the lane. */
+const run = (data, stateDir, extraEnv = {}) => {
+  const laneDir = dirname(stateDir);
+  const home = join(laneDir, 'home');
+  mkdirSync(home, { recursive: true });
+  return spawnSync(process.execPath, [VERIFIER], {
+    input: typeof data === 'string' ? data : JSON.stringify({
+      session_id: 's-loop',
+      transcript_path: '/never/opened/transcript.jsonl',
+      cwd: laneDir,
+      hook_event_name: 'PostToolUse',
+      tool_name: 'Read',
+      tool_input: { file_path: '/tmp/x.md' },
+      tool_response: 'shared-ok-result',
+      tool_use_id: 'tool-1',
+      ...data,
+    }),
+    encoding: 'utf8',
+    env: hookEnv(home, { OMC_JEV_LOOP_WARNING: '1', OMC_JEV_LOOP_WARNING_STATE_DIR: stateDir, ...extraEnv }),
+  });
+};
+
+/** The additionalContext of the hook output ('' when there is none). */
+const context = (r) => JSON.parse(r.stdout).hookSpecificOutput?.additionalContext ?? '';
+/** Whether the output carries a loop warning. */
+const warned = (r) => /\[loop warning\]/.test(context(r));
 
 const journal = (laneDir) => {
   const path = join(laneDir, 'tool-loop-warnings.jsonl');
@@ -73,12 +89,12 @@ describe('tool-loop warning hook', () => {
     for (const n of [1, 2]) {
       const r = call(n);
       expect(r.status).toBe(0);
-      expect(r.stdout.trim()).toBe('');
+      expect(warned(r)).toBe(false);
     }
     const text = context(call(3));
     expect(text).toMatch(/repeated 3 times in a row/);
     expect(text).toMatch(/Change approach/);
-    for (const n of [4, 5]) expect(call(n).stdout.trim()).toBe('');
+    for (const n of [4, 5]) expect(warned(call(n))).toBe(false);
     expect(JSON.parse(call(6).stdout).hookSpecificOutput.hookEventName).toBe('PostToolUse');
   });
 
@@ -104,7 +120,7 @@ describe('tool-loop warning hook', () => {
     for (let i = 1; i <= 3; i += 1) {
       const r = run({ session_id: 's-varied', tool_response: `version-${i}` }, state);
       expect(r.status).toBe(0);
-      expect(r.stdout.trim()).toBe('');
+      expect(warned(r)).toBe(false);
     }
     expect(journal(laneDir)).toHaveLength(0);
   });
@@ -122,7 +138,7 @@ describe('tool-loop warning hook', () => {
     seq.forEach((extra) => {
       const r = run({ session_id: 's-sequence', ...extra }, state);
       expect(r.status).toBe(0);
-      expect(r.stdout.trim()).toBe('');
+      expect(warned(r)).toBe(false);
     });
     expect(journal(laneDir)).toHaveLength(0);
   });
@@ -141,7 +157,7 @@ describe('tool-loop warning hook', () => {
         expect(text).toMatch(/\[loop warning\] Calls repeat in a 2-step cycle \(Read, Grep\) 3 times\./);
         expect(text).toMatch(/Break the cycle and change approach\./);
       } else {
-        expect(text).toBeNull();
+        expect(text).not.toMatch(/\[loop warning\]/);
       }
       return r;
     };
@@ -173,7 +189,7 @@ describe('tool-loop warning hook', () => {
       const r = run({ session_id: 's-cycle3', ...tools[i % 3] }, state);
       expect(r.status).toBe(0);
       if (i === 8) expect(context(r)).toMatch(/in a 3-step cycle \(Read, Grep, Bash\) 3 times\./);
-      else expect(context(r)).toBeNull();
+      else expect(warned(r)).toBe(false);
     }
     expect(journal(laneDir)).toHaveLength(1);
   });
@@ -198,7 +214,7 @@ describe('tool-loop warning hook', () => {
       for (let k = 0; k < 3; k += 1) {
         const r = run({ session_id: 's-exempt', tool_use_id: `w${i}-${k}`, ...cases[i] }, state);
         expect(r.status).toBe(0);
-        expect(r.stdout.trim()).toBe('');
+        expect(warned(r)).toBe(false);
       }
     }
     expect(journal(laneDir)).toHaveLength(0);
@@ -210,7 +226,7 @@ describe('tool-loop warning hook', () => {
     for (let k = 1; k <= 3; k += 1) {
       const r = run({ session_id: 's-sleepy', tool_name: 'Bash', tool_input: { command: 'sleepy 5' } }, state);
       expect(r.status).toBe(0);
-      if (k < 3) expect(r.stdout.trim()).toBe('');
+      if (k < 3) expect(warned(r)).toBe(false);
       else expect(context(r)).toMatch(/The same Bash call/);
     }
   });
@@ -229,20 +245,20 @@ describe('tool-loop warning hook', () => {
     const custom = { OMC_JEV_LOOP_WARNING_MCP_SUFFIXES: '__task_list,__state_read' };
     const r2 = run({ session_id: 's-mcp-def', tool_name: taskListTool }, state, custom);
     expect(r2.status).toBe(0);
-    expect(r2.stdout.trim()).toBe('');
+    expect(warned(r2)).toBe(false);
   });
 
   it('Agent resets the repeat counter (the warning moves after the exemption)', () => {
     const laneDir = laneOf('agent-resets');
     const state = join(laneDir, 'state');
     const d = { session_id: 's-agent', tool_use_id: 'a' };
-    expect(context(run(d, state))).toBeNull();
-    expect(context(run(d, state))).toBeNull();
+    expect(warned(run(d, state))).toBe(false);
+    expect(warned(run(d, state))).toBe(false);
     const rAgent = run({ ...d, tool_name: 'Agent', tool_input: { subagent_type: 'executor', prompt: MARKER_INPUT } }, state);
     expect(rAgent.status).toBe(0);
-    expect(rAgent.stdout.trim()).toBe('');
-    expect(context(run(d, state))).toBeNull();
-    expect(context(run(d, state))).toBeNull();
+    expect(warned(rAgent)).toBe(false);
+    expect(warned(run(d, state))).toBe(false);
+    expect(warned(run(d, state))).toBe(false);
     expect(context(run(d, state))).toMatch(/repeated 3 times in a row/);
     expect(journal(laneDir)).toHaveLength(1);
   });
@@ -251,11 +267,11 @@ describe('tool-loop warning hook', () => {
     const laneDir = laneOf('contexts');
     const state = join(laneDir, 'state');
     const d = { session_id: 's-ctx', tool_use_id: 'k' };
-    expect(context(run(d, state))).toBeNull();
-    expect(context(run(d, state))).toBeNull();
+    expect(warned(run(d, state))).toBe(false);
+    expect(warned(run(d, state))).toBe(false);
     const dAgent = { ...d, agent_id: 'a1', agent_type: 'executor' };
-    expect(context(run(dAgent, state))).toBeNull();
-    expect(context(run(dAgent, state))).toBeNull();
+    expect(warned(run(dAgent, state))).toBe(false);
+    expect(warned(run(dAgent, state))).toBe(false);
     const r3 = run(d, state);
     expect(context(r3)).toMatch(/repeated 3 times in a row/);
     const rows = journal(laneDir);
@@ -265,33 +281,26 @@ describe('tool-loop warning hook', () => {
     expect(readdirSync(join(state)).filter((n) => n.endsWith('.json'))).toHaveLength(2);
   });
 
-  it('bad JSON and missing fields: exit 0, no output, error rows in the journal', () => {
+  it('bad JSON: the verifier never reaches the loop module, so no warning and no row; a missing session id gives a fields row', () => {
     const laneDir = laneOf('bad-json');
     const state = join(laneDir, 'state');
     const rBad = run('{bad-json-loop', state);
     expect(rBad.status).toBe(0);
-    expect(rBad.stdout).toBe('');
-    expect(rBad.stderr).toBe('');
+    expect(warned(rBad)).toBe(false);
+    expect(journal(laneDir)).toHaveLength(0);
     const rFields = run({ session_id: '', tool_name: 'Read' }, state);
     expect(rFields.status).toBe(0);
-    expect(rFields.stdout).toBe('');
-    expect(rFields.stderr).toBe('');
-    const rEvent = run({ hook_event_name: 'PreToolUse' }, state);
-    expect(rEvent.status).toBe(0);
-    expect(rEvent.stdout.trim()).toBe('');
-    const rows = journal(laneDir);
-    expect(rows.some((row) => row.kind === 'error' && row.category === 'json')).toBe(true);
-    expect(rows.some((row) => row.kind === 'error' && row.category === 'fields')).toBe(true);
+    expect(warned(rFields)).toBe(false);
+    expect(journal(laneDir).map((row) => row.category)).toEqual(['fields']);
   });
 
-  it('state write error: exit 0 without output, an error row, no stderr trace', () => {
+  it('state write error on the verifier path: no warning, and an error row in the journal', () => {
     const laneDir = laneOf('state-error');
     const fileAsDir = join(laneDir, 'file-as-state');
     writeFileSync(fileAsDir, 'x');
     const r = run({ session_id: 's-error', tool_use_id: 'x' }, fileAsDir);
     expect(r.status).toBe(0);
-    expect(r.stdout).toBe('');
-    expect(r.stderr).toBe('');
+    expect(warned(r)).toBe(false);
     const rows = journal(laneDir);
     expect(rows.some((row) => row.kind === 'error' && row.category === 'other')).toBe(true);
   });
@@ -327,13 +336,42 @@ describe('tool-loop warning hook', () => {
     utimesSync(own, now - 5, now - 5);
     const foreign = join(state, 'stale-inactive.json');
     writeFileSync(foreign, JSON.stringify({}));
-    utimesSync(foreign, now - 5, now - 5);
-    const r = run({ session_id: 's-cleanup', tool_use_id: 'z' }, state, { OMC_JEV_LOOP_WARNING_STATE_DAYS: '0' });
+    utimesSync(foreign, now - 3 * 86_400, now - 3 * 86_400);
+    const r = run({ session_id: 's-cleanup', tool_use_id: 'z' }, state);
     expect(r.status).toBe(0);
-    expect(r.stdout.trim()).toBe('');
+    expect(warned(r)).toBe(false);
     expect(existsSync(foreign)).toBe(false);
     expect(existsSync(own)).toBe(true);
     expect(JSON.parse(readFileSync(own, 'utf8')).calls).toBe(100);
+  });
+
+  it.each(['0', '-1'])('a non-positive state days (%s) turns the sweep off: a live sibling state file stays at the 100th call', (days) => {
+    const laneDir = laneOf(`sweep-off-${days}`);
+    const state = join(laneDir, 'state');
+    mkdirSync(state, { recursive: true });
+    const own = stateFileOf(laneDir, 's-cleanup', '');
+    writeFileSync(own, JSON.stringify({ calls: 99 }));
+    const sibling = join(state, 'live-sibling.json');
+    writeFileSync(sibling, JSON.stringify({}));
+    const r = run({ session_id: 's-cleanup', tool_use_id: 'z' }, state, { OMC_JEV_LOOP_WARNING_STATE_DAYS: days });
+    expect(r.status).toBe(0);
+    expect(existsSync(sibling)).toBe(true);
+    expect(JSON.parse(readFileSync(own, 'utf8')).calls).toBe(100);
+  });
+
+  it.each(['0', '-5'])('a non-positive window (%s) turns cycle detection off and keeps no sequence', (window) => {
+    const laneDir = laneOf(`window-off-${window}`);
+    const state = join(laneDir, 'state');
+    const A = { tool_name: 'Read', tool_input: { file_path: '/tmp/w.md' }, tool_response: 'window-a' };
+    const B = { tool_name: 'Grep', tool_input: { pattern: 'window-p', path: '/tmp/w' }, tool_response: 'window-b' };
+    for (const n of [1, 2, 3, 4, 5, 6, 7, 8]) {
+      const r = run({ session_id: 's-window', tool_use_id: `w${n}`, ...(n % 2 === 1 ? A : B) }, state, { OMC_JEV_LOOP_WARNING_WINDOW: window });
+      expect(r.status).toBe(0);
+      // The verifier always answers {continue: true}; a call that warns nothing adds no context.
+      expect(context(r)).toBe('');
+    }
+    expect(journal(laneDir)).toHaveLength(0);
+    expect(JSON.parse(readFileSync(stateFileOf(laneDir, 's-window', ''), 'utf8')).sequence).toEqual([]);
   });
 
   it('with the switch off the behavior is unchanged: no output, no state, no journal', () => {
@@ -342,18 +380,37 @@ describe('tool-loop warning hook', () => {
     for (let k = 1; k <= 3; k += 1) {
       const r = run({ session_id: 's-off', tool_use_id: `o${k}` }, state, { OMC_JEV_LOOP_WARNING: '' });
       expect(r.status).toBe(0);
-      expect(r.stdout).toBe('');
-      expect(r.stderr).toBe('');
+      expect(warned(r)).toBe(false);
     }
     expect(existsSync(state)).toBe(false);
     expect(existsSync(join(laneDir, 'tool-loop-warnings.jsonl'))).toBe(false);
+  });
+
+  it('has no entry point: run as a PostToolUse command it counts nothing, so a registration adds no second count', () => {
+    const laneDir = laneOf('no-entry');
+    const state = join(laneDir, 'state');
+    const input = JSON.stringify({
+      session_id: 's-entry', transcript_path: '/never/opened/transcript.jsonl', cwd: '/tmp/project', hook_event_name: 'PostToolUse',
+      tool_name: 'Read', tool_input: { file_path: '/tmp/x.md' }, tool_response: 'shared-ok-result', tool_use_id: 'e',
+    });
+    for (let n = 1; n <= 3; n += 1) {
+      const r = spawnSync(process.execPath, [HOOK], {
+        input,
+        encoding: 'utf8',
+        env: { ...process.env, OMC_JEV_LOOP_WARNING: '1', OMC_JEV_LOOP_WARNING_STATE_DIR: state },
+      });
+      expect(r.status).toBe(0);
+      expect(r.stdout.trim()).toBe('');
+    }
+    expect(existsSync(stateFileOf(laneDir, 's-entry'))).toBe(false);
+    expect(journal(laneDir)).toHaveLength(0);
   });
 
   it('threshold from the environment: OMC_JEV_LOOP_WARNING_THRESHOLD=2 warns at the 2nd call', () => {
     const laneDir = laneOf('threshold-env');
     const state = join(laneDir, 'state');
     const env = { OMC_JEV_LOOP_WARNING_THRESHOLD: '2' };
-    expect(context(run({ session_id: 's-th', tool_use_id: 'x1' }, state, env))).toBeNull();
+    expect(warned(run({ session_id: 's-th', tool_use_id: 'x1' }, state, env))).toBe(false);
     expect(context(run({ session_id: 's-th', tool_use_id: 'x2' }, state, env))).toMatch(/repeated 2 times in a row/);
   });
 
@@ -370,9 +427,9 @@ describe('tool-loop warning hook', () => {
     expect(entries).toHaveLength(0);
   });
 
-  // The bound is generous on purpose: the run time is dominated by the node process start, which
-  // varies a lot on a loaded machine; the hook is documented with a 3 s limit.
-  it('speed: the median of 20 runs stays below 1000 ms', () => {
+  // A smoke check, not a cost measurement: the timed call is the whole post-tool-verifier.mjs run, which loads more modules than the loop
+  // module. The bound is generous because the node start varies on a loaded machine; it catches a hang or a large regression of the hook.
+  it('speed smoke: the median of 20 runs of the hook stays below 3000 ms', () => {
     const laneDir = laneOf('speed');
     const state = join(laneDir, 'state');
     const times = [];
@@ -381,11 +438,11 @@ describe('tool-loop warning hook', () => {
       const r = run({ session_id: `s-fast-${i}` }, state);
       times.push(Number(process.hrtime.bigint() - start) / 1e6);
       expect(r.status).toBe(0);
-      expect(r.stdout.trim()).toBe('');
+      expect(warned(r)).toBe(false);
     }
     times.sort((a, b) => a - b);
     const median = (times[9] + times[10]) / 2;
-    expect(median).toBeLessThan(1000);
+    expect(median).toBeLessThan(3000);
   });
 });
 
@@ -419,7 +476,7 @@ describe('session state path (OMC_JEV_LOOP_WARNING_STATE_DIR unset)', () => {
   const runDefault = (data, { home, extraEnv = {} }) => {
     const env = { ...process.env, OMC_JEV_LOOP_WARNING: '1', HOME: home, USERPROFILE: home, ...extraEnv };
     for (const key of ['OMC_JEV_LOOP_WARNING_STATE_DIR', 'OMC_STATE_DIR', 'CLAUDE_PLUGIN_ROOT', 'OMC_DISABLE_MULTIREPO']) if (!(key in extraEnv)) delete env[key];
-    return spawnSync(process.execPath, [HOOK], {
+    return spawnSync(process.execPath, [VERIFIER], {
       input: JSON.stringify({
         session_id: 's-loop', transcript_path: '/never/opened/transcript.jsonl', cwd: home, hook_event_name: 'PostToolUse',
         tool_name: 'Read', tool_input: { file_path: '/tmp/x.md' }, tool_response: 'shared-ok-result', tool_use_id: 'tool-1', ...data,
@@ -438,7 +495,7 @@ describe('session state path (OMC_JEV_LOOP_WARNING_STATE_DIR unset)', () => {
     const { linked, home } = reposOf('linked-default');
     const results = three({ cwd: linked }, { home, extraEnv });
     expect(results.map((r) => r.status)).toEqual([0, 0, 0]);
-    expect(results[0].stdout.trim()).toBe('');
+    expect(warned(results[0])).toBe(false);
     expect(context(results[2])).toMatch(/repeated 3 times in a row/);
     const file = join(linked, '.omc', 'state', 'sessions', 's-loop', 'tool-loop-main.json');
     expect(existsSync(file)).toBe(true);
@@ -468,9 +525,10 @@ describe('session state path (OMC_JEV_LOOP_WARNING_STATE_DIR unset)', () => {
     const { linked, home } = reposOf('agent');
     three({ cwd: linked, agent_id: 'agent/with:odd chars' }, { home });
     const sessionDir = join(linked, '.omc', 'state', 'sessions', 's-loop');
-    expect(readdirSync(sessionDir)).toEqual(['tool-loop-agent_with_odd_chars.json']);
-    expect(runDefault({ cwd: linked }, { home }).stdout.trim()).toBe(''); // the main session starts its own counter
-    expect(readdirSync(sessionDir).sort()).toEqual(['tool-loop-agent_with_odd_chars.json', 'tool-loop-main.json']);
+    const loopFiles = () => readdirSync(sessionDir).filter((name) => name.startsWith('tool-loop-')).sort();
+    expect(loopFiles()).toEqual(['tool-loop-agent_with_odd_chars.json']);
+    expect(warned(runDefault({ cwd: linked }, { home }))).toBe(false); // the main session starts its own counter
+    expect(loopFiles()).toEqual(['tool-loop-agent_with_odd_chars.json', 'tool-loop-main.json']);
   });
 
   it('a session id the helper does not accept has no state: no output, no file, an error row in the journal', () => {
@@ -478,7 +536,7 @@ describe('session state path (OMC_JEV_LOOP_WARNING_STATE_DIR unset)', () => {
     for (const sid of ['../escape', '.hidden', 'a'.repeat(257)]) {
       const results = three({ cwd: linked, session_id: sid }, { home });
       expect(results.map((r) => r.status)).toEqual([0, 0, 0]);
-      expect(results.map((r) => r.stdout.trim())).toEqual(['', '', '']);
+      expect(results.map(warned)).toEqual([false, false, false]);
     }
     expect(existsSync(join(linked, '.omc'))).toBe(false);
     const rows = readFileSync(join(home, '.omc', 'state', 'tool-loop-warnings.jsonl'), 'utf8').trimEnd().split('\n').map((row) => JSON.parse(row));

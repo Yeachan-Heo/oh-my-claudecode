@@ -57,6 +57,11 @@ describe('panelQuotaTmux adapter', () => {
     const ownSocket = { isSocket: () => true, uid: process.getuid?.() } as never;
     const noServer = (): Error => Object.assign(new Error('no server running on /tmp/tmux-0/default'), { status: 1 });
     const onPrivate = { ...PANE, socket: SOCKET } as TmuxPane;
+    // A private endpoint is found through lstat().isSocket() and process.getuid(), and detectors on native Windows list none
+    // (privateTmuxSockets in tmux-detector.ts returns [] there): the discovery tests below have no Windows subject. The
+    // detached endpoint keeps its own tests (the pane's socket and keys), and the Windows path is in
+    // panel-quota-windows-identity.test.ts.
+    const WINDOWS_HAS_NO_PRIVATE_SOCKETS = process.platform === 'win32';
 
     beforeEach(() => {
       vi.mocked(tmuxExec).mockReset();
@@ -66,7 +71,7 @@ describe('panelQuotaTmux adapter', () => {
       vi.mocked(lstatSync).mockReturnValue(ownSocket);
     });
 
-    it('listPanes lists a private endpoint when there is no default server, and the pane carries its socket', () => {
+    it.skipIf(WINDOWS_HAS_NO_PRIVATE_SOCKETS)('listPanes lists a private endpoint when there is no default server, and the pane carries its socket', () => {
       vi.mocked(tmuxExec)
         .mockImplementationOnce(() => { throw noServer(); })
         .mockReturnValueOnce('4100:1795000000 omc-team-a:0.1 %7 1 team title\n');
@@ -76,14 +81,14 @@ describe('panelQuotaTmux adapter', () => {
       expect(vi.mocked(tmuxExec).mock.calls, 'only the endpoint with the team name pattern is asked').toHaveLength(2);
     });
 
-    it('a socket that is not the own user\'s or not a socket is not asked', () => {
+    it.skipIf(WINDOWS_HAS_NO_PRIVATE_SOCKETS)('a socket that is not the own user\'s or not a socket is not asked', () => {
       vi.mocked(lstatSync).mockReturnValue({ isSocket: () => true, uid: (process.getuid?.() ?? 0) + 1 } as never);
       vi.mocked(tmuxExec).mockImplementationOnce(() => { throw noServer(); });
       expect(panelQuotaTmux.listPanes()).toBeNull();
       expect(vi.mocked(tmuxExec).mock.calls).toHaveLength(1);
     });
 
-    it('a socket file left behind by an exited server adds nothing and does not make the inventory unreadable', () => {
+    it.skipIf(WINDOWS_HAS_NO_PRIVATE_SOCKETS)('a socket file left behind by an exited server adds nothing and does not make the inventory unreadable', () => {
       vi.mocked(tmuxExec)
         .mockReturnValueOnce('4100:1795000000 omc-team-a:0.1 %7 1 team title\n')
         .mockImplementationOnce(() => { throw Object.assign(new Error('error connecting to /tmp/o-1k-lz9x2b-1a2b3c4d.sock (Connection refused)'), { status: 1 }); });
@@ -92,7 +97,7 @@ describe('panelQuotaTmux adapter', () => {
       expect(panes?.[0].socket).toBeUndefined();
     });
 
-    describe('the socket directory is read entry by entry', () => {
+    describe.skipIf(WINDOWS_HAS_NO_PRIVATE_SOCKETS)('the socket directory is read entry by entry', () => {
       const OTHER = '/tmp/o-2m-lzaaaa-5e6f7a8b.sock';
       const failure = (code: string): Error => Object.assign(new Error(code), { code });
       const LIST_A = '4100:1795000000 omc-team-a:0.1 %7 1 team title\n';
@@ -178,14 +183,14 @@ describe('panelQuotaTmux adapter', () => {
       });
     });
 
-    it('a connection failure that does not say there is no server is not an absent server: the inventory is unreadable', () => {
+    it.skipIf(WINDOWS_HAS_NO_PRIVATE_SOCKETS)('a connection failure that does not say there is no server is not an absent server: the inventory is unreadable', () => {
       vi.mocked(tmuxExec)
         .mockReturnValueOnce('4100:1795000000 omc-team-a:0.1 %7 1 team title\n')
         .mockImplementationOnce(() => { throw Object.assign(new Error('error connecting to /tmp/o-1k-lz9x2b-1a2b3c4d.sock (Permission denied)'), { status: 1 }); });
       expect(panelQuotaTmux.listPanes()).toBeNull();
     });
 
-    it('an endpoint that cannot be read makes the inventory unreadable', () => {
+    it.skipIf(WINDOWS_HAS_NO_PRIVATE_SOCKETS)('an endpoint that cannot be read makes the inventory unreadable', () => {
       vi.mocked(tmuxExec)
         .mockReturnValueOnce('4100:1795000000 omc-team-a:0.1 %7 1 team title\n')
         .mockImplementationOnce(() => { throw Object.assign(new Error('spawnSync tmux ETIMEDOUT'), { code: 'ETIMEDOUT' }); });
@@ -226,7 +231,7 @@ describe('panelQuotaTmux adapter', () => {
       expect(calls.map((args) => args[3])).toEqual([
         'capture-pane -t %7 -p -S -15',
         'display-message -t %7 -p "#{pane_dead} #{pane_pid} #{pane_current_command}"',
-        'send-keys -t %7 -l continue',
+        'send-keys -t %7 -l -- continue',
         'send-keys -t %7 Enter',
       ]);
     });
@@ -255,6 +260,15 @@ describe('panelQuotaTmux adapter', () => {
   });
 
   describe('providerIdentity', () => {
+    // The process group identity is the Linux and macOS path: the platform is pinned, so a Windows runner takes the same branch.
+    const REAL_PLATFORM = Object.getOwnPropertyDescriptor(process, 'platform');
+    beforeEach(() => {
+      Object.defineProperty(process, 'platform', { value: 'linux', configurable: true });
+    });
+    afterEach(() => {
+      if (REAL_PLATFORM) Object.defineProperty(process, 'platform', REAL_PLATFORM);
+    });
+
     it('is the foreground process group of the pane terminal and the start time of its leader', () => {
       vi.mocked(tmuxExec).mockReset();
       vi.mocked(execFileSync).mockReset();
@@ -335,7 +349,9 @@ describe('panelQuotaTmux adapter', () => {
     expect(vi.mocked(tmuxExec).mock.calls[0][0]).toEqual(['display-message', '-t', '%7', '-p', '#{pane_dead} #{pane_pid} #{pane_current_command}']);
   });
 
-  it('providerRunning with a shell as the pane command: the shell at its own prompt means the provider exited, a wrapper script in the foreground means it runs', () => {
+  // The ps foreground-group check is Unix only. Native Windows has no process groups: a shell there is checked through the
+  // process table, see panel-quota-windows-identity.test.ts.
+  it.skipIf(process.platform === 'win32')('providerRunning with a shell as the pane command: the shell at its own prompt means the provider exited, a wrapper script in the foreground means it runs', () => {
     const ask = (command: string, ps: string | Error): boolean | null => {
       vi.mocked(tmuxExec).mockReset();
       vi.mocked(execFileSync).mockReset();
@@ -366,7 +382,7 @@ describe('panelQuotaTmux adapter', () => {
     vi.mocked(tmuxExec).mockReturnValue('');
     expect(panelQuotaTmux.sendContinue(PANE)).toBe('delivered');
     const calls = vi.mocked(tmuxExec).mock.calls.map((call) => call[0]);
-    expect(calls).toContainEqual(['send-keys', '-t', '%7', '-l', 'continue']);
+    expect(calls).toContainEqual(['send-keys', '-t', '%7', '-l', '--', 'continue']);
     expect(calls).toContainEqual(['send-keys', '-t', '%7', 'Enter']);
   });
 
@@ -382,7 +398,7 @@ describe('panelQuotaTmux adapter', () => {
     it('the text went in and the Enter failed: unconfirmed, because the text sits in the pane', () => {
       vi.mocked(tmuxExec).mockReturnValueOnce('').mockImplementationOnce(() => { throw exited(1); });
       expect(panelQuotaTmux.sendContinue(PANE)).toBe('unconfirmed');
-      expect(sendKeysCalls()).toEqual([['send-keys', '-t', '%7', '-l', 'continue'], ['send-keys', '-t', '%7', 'Enter']]);
+      expect(sendKeysCalls()).toEqual([['send-keys', '-t', '%7', '-l', '--', 'continue'], ['send-keys', '-t', '%7', 'Enter']]);
     });
 
     it('the text went in and the Enter timed out: unconfirmed', () => {
@@ -425,7 +441,7 @@ describe('panelQuotaTmux adapter', () => {
     it('the text without Enter is delivered when the text call succeeds', () => {
       vi.mocked(tmuxExec).mockReturnValue('');
       expect(sendToPaneOutcome('%7', 'continue', false)).toBe('delivered');
-      expect(sendKeysCalls()).toEqual([['send-keys', '-t', '%7', '-l', 'continue']]);
+      expect(sendKeysCalls()).toEqual([['send-keys', '-t', '%7', '-l', '--', 'continue']]);
     });
 
     it('sendToPane keeps its boolean: true only when the text and the Enter both went in', () => {

@@ -1,4 +1,5 @@
 import chalk from 'chalk';
+import { terminalText } from '../../lib/terminal-text.js';
 import {
   searchSessionHistory,
   type SessionHistorySearchReport,
@@ -10,6 +11,7 @@ export interface SessionSearchCommandOptions {
   since?: string;
   project?: string;
   workspaceOnly?: boolean;
+  includeArchived?: boolean;
   json?: boolean;
   caseSensitive?: boolean;
   context?: number;
@@ -18,11 +20,6 @@ export interface SessionSearchCommandOptions {
 
 interface LoggerLike {
   log: (message?: unknown) => void;
-}
-
-function terminalText(value: string): string {
-  return value.replace(/[\x00-\x1f\x7f-\x9f]/g,
-    character => `\\x${character.charCodeAt(0).toString(16).padStart(2, '0')}`);
 }
 
 function formatTimestamp(timestamp?: string): string {
@@ -71,6 +68,7 @@ export async function sessionSearchCommand(
     since: options.since,
     project: options.project,
     workspaceOnly: options.workspaceOnly,
+    includeArchived: options.includeArchived,
     caseSensitive: options.caseSensitive,
     contextChars: options.context,
     workingDirectory: options.workingDirectory,
