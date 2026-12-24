@@ -982,6 +982,19 @@ describe('HUD model display', () => {
     expect(output).not.toContain('model:[Sonnet 4.5]');
   });
 
+  it('renders the model without square brackets when modelBrackets is false', async () => {
+    const output = await render(createModelContext('Claude Sonnet 4.5'), {
+      ...modelConfig,
+      elements: {
+        ...modelConfig.elements,
+        modelBrackets: false,
+      },
+    });
+
+    expect(output).toContain('model: Sonnet 4.5');
+    expect(output).not.toContain('model:[Sonnet 4.5]');
+  });
+
   it('omits the model segment when model metadata is unavailable', async () => {
     const output = await render(createModelContext(null), modelConfig);
 

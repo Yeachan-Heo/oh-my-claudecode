@@ -18,6 +18,7 @@ describe('HUD Default Configuration', () => {
     it('should enable model display by default when Claude Code provides reliable metadata', () => {
       expect(DEFAULT_HUD_CONFIG.elements.model).toBe(true);
       expect(DEFAULT_HUD_CONFIG.elements.modelFormat).toBe('versioned');
+      expect(DEFAULT_HUD_CONFIG.elements.modelBrackets).toBe(true);
     });
 
     it('should use text format for thinking indicator by default', () => {
