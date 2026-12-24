@@ -62,6 +62,7 @@ import {
   stableSectionPredicate,
 } from './lib/start-fingerprint.mjs';
 import { observationIndexLines, INDEX_ROWS } from './lib/observation-index.mjs';
+import { clearBridgeContext } from './lib/memory-bridge.mjs';
 import { closeEvents, eventsDbPath, observationRows, observationsOn, openEvents } from './lib/observation-store.mjs';
 import { shouldRegisterSkillCuratorSession, shouldSpawnSkillCuratorChild } from './lib/skill-curator-spawn.mjs';
 import { autoMemoryDir, projectMemoryRootOf, readSummary } from './lib/auto-memory-store.mjs';
@@ -2217,6 +2218,12 @@ async function main() {
       if (readDedupEnabled() && noWorkspaceSessionId && ['compact', 'clear', 'resume', 'fork'].includes(data.source)) {
         await clearReadDedupSession(rawDirectory, noWorkspaceSessionId);
       }
+      // The bridge of a session outside a workspace keeps its records under the root the hooks resolve for its cwd too.
+      if (data.source === 'compact' && noWorkspaceSessionId && observationsOn(process.env)) {
+        try {
+          clearBridgeContext({ omcRoot: await resolveOmcStateRoot(rawDirectory), sessionId: noWorkspaceSessionId });
+        } catch { /* best-effort: session start goes on */ }
+      }
       // Jev compaction needs no workspace: a session outside a repository compacts too.
       const compaction = await jevCompactionAfterSessionStart(data, () => join(unscopedOmcRoot, 'state', 'jev'), unscopedOmcRoot);
       const guardMessage = await jevDeliveryGuardAtSessionStart(data);
@@ -2278,6 +2285,8 @@ async function main() {
     if (readDedupEnabled() && sessionId && ['compact', 'clear', 'resume', 'fork'].includes(data.source)) {
       await clearReadDedupSession(directory, sessionId);
     }
+    // After a compaction the host drops the index block that the memory bridge added, so the bridge adds it again.
+    if (data.source === 'compact' && sessionId && observationsOn(process.env)) clearBridgeContext({ omcRoot, sessionId });
     startAutoMemoryInBackground(directory, sessionId);
     // The observer takes the queue of the sessions before this one; the current session is still running.
     startObserverInBackground({ directory, exclude: sessionId ?? '' });

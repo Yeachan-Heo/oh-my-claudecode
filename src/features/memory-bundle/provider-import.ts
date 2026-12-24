@@ -4,7 +4,7 @@
  * 200, Supermemory `POST /ns/{namespace}/list/{memories|documents}` with `limit` 100. Records are stored as wiki pages through the
  * shared import store. The account and the key are the caller's; nothing here is sent to any other host.
  */
-import { normalizedDigest, storeImported, importedKeys, type ImportItem } from './imported.js';
+import { importText, importedVersions, isImported, normalizedDigest, storeImported, type ImportItem } from './imported.js';
 
 export type ImportProvider = 'mem0' | 'supermemory';
 
@@ -167,27 +167,28 @@ export async function importProviderMemories(options: ProviderImportOptions): Pr
   const now = Date.now();
   const rows = await fetchRows(options, options.maxRecords);
   const documents = options.documents === true;
-  const known = importedKeys(options.projectRoot, options.provider);
+  const known = importedVersions(options.projectRoot, options.provider);
   const items: ImportItem[] = [];
   let skipped = 0;
   let wouldWrite = 0;
   for (const row of rows) {
     const id = typeof row.id === 'string' ? row.id : null;
-    const text = keptText(options.provider, row, documents, now);
+    const kept = keptText(options.provider, row, documents, now);
+    const text = kept === null ? null : importText(kept);
     if (id === null || text === null || text.trim() === '') {
       skipped++;
       continue;
     }
-    const key = normalizedDigest(`${options.provider}\n${options.sourceAccount}\n${documents ? 'document' : 'memory'}\n${id}\n${text}`);
-    if (known.has(key)) continue;
-    wouldWrite++;
-    items.push({
-      key,
+    const item: ImportItem = {
+      key: normalizedDigest(`${options.provider}\n${options.sourceAccount}\n${documents ? 'document' : 'memory'}\n${id}\n${text}`),
       title: `${options.provider} ${options.sourceAccount} ${id}`,
       tags: ['imported', options.provider],
       content: text,
       source: `import:${options.provider}:${normalizedDigest(`${options.sourceAccount}\n${id}`).slice(0, 12)}`,
-    });
+    };
+    if (isImported(known, item)) continue;
+    wouldWrite++;
+    items.push(item);
   }
   if (options.dryRun === true) {
     return { fetched: rows.length, skipped, written: 0, unchanged: rows.length - skipped - wouldWrite, wouldWrite };
