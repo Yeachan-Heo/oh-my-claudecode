@@ -249,7 +249,7 @@ describe('omc tdd-guard init', () => {
         await buildProgram().parseAsync(['tdd-guard', 'init'], { from: 'user' });
         expect(exit).toHaveBeenCalledWith(0);
         expect(readFileSync(join(ws, '.omc', 'tdd-guard', 'rules.json'), 'utf8')).toContain('"testPaths"');
-        expect(readFileSync(join(ws, '.omc', 'tdd-guard', 'instructions.md'), 'utf8')).toContain('1. An edit needs a red test run after the last test edit');
+        expect(readFileSync(join(ws, '.omc', 'tdd-guard', 'instructions.md'), 'utf8')).toBe((await import('../../scripts/lib/tdd-guard.mjs')).DEFAULT_TDD_INSTRUCTIONS);
       } finally {
         cwd.mockRestore();
         exit.mockRestore();
