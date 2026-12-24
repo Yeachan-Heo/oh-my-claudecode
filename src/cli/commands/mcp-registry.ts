@@ -1,6 +1,5 @@
 /**
- * `omc mcp` - find MCP servers in the Smithery registry, add them, and list
- *   and call the servers configured for Claude Code (mcp-call.ts).
+ * `omc mcp` - find MCP servers in the Smithery registry and add them.
  *
  * Thin CLI adapter: the registry client lives in src/lib/smithery-registry.ts,
  * the OMC registry write in src/installer/mcp-registry.ts.
@@ -39,7 +38,6 @@ import {
   type UnifiedMcpRegistrySyncResult,
 } from '../../installer/mcp-registry.js';
 import { integerOption } from '../utils/integer-option.js';
-import { addMcpCallCommands } from './mcp-call.js';
 
 const execFileAsync = promisify(execFile);
 
@@ -554,7 +552,7 @@ export async function runMcpAdd(qualifiedName: string, options: McpAddOptions, i
 }
 
 export function mcpCommand(): Command {
-  const mcp = new Command('mcp').description('Find, add, list and call MCP servers');
+  const mcp = new Command('mcp').description('Find and add MCP servers from the Smithery registry');
 
   mcp
     .command('search <keyword>')
@@ -581,8 +579,6 @@ Environment:
     .action(async (qualifiedName: string, options: McpAddOptions) => {
       process.exitCode = await runMcpAdd(qualifiedName, options);
     });
-
-  addMcpCallCommands(mcp);
 
   return mcp;
 }

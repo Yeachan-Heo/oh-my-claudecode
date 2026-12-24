@@ -3,7 +3,7 @@
  * server (startToolsHttpServer) and `omc tools call` both go through it, so they answer alike.
  *
  * Policy: a tool runs when it is read-only (annotations.readOnlyHint, outside the opt-in and desktop groups), when it is named in
- * the fixed read-only list, or when OMC_TOOLS_HTTP_ALLOW names it. python_repl and the secrets group never run here, and generate_image, acp_run and effect_commit do not run in an off-record session.
+ * the fixed read-only list, or when OMC_TOOLS_HTTP_ALLOW names it. python_repl and the secrets group never run here, and tools that send data out do not run in an off-record session.
  * A tool whose group is off in OMC_DISABLE_TOOLS answers 404, the same as a tool that is not registered.
  */
 
@@ -20,8 +20,14 @@ export const READ_ONLY_TOOL_NAMES: readonly string[] = ['notepad_read'];
 /** Never reachable over HTTP, even when named in OMC_TOOLS_HTTP_ALLOW. */
 const HARD_DENY_TOOL_NAMES: ReadonlySet<string> = new Set(['python_repl']);
 const HARD_DENY_CATEGORIES: ReadonlySet<string> = new Set(['secrets']);
-/** Refused in an off-record session whatever the allow list says: the PreToolUse hook refuses the same calls in that session. */
-const OFF_RECORD_REFUSED_TOOL_NAMES: ReadonlySet<string> = new Set(['generate_image', 'acp_run', 'effect_commit']);
+/**
+ * Refused in an off-record session whatever the allow list says: the PreToolUse hook refuses the same calls in that session
+ * (OFF_RECORD_EGRESS_TOOLS in scripts/pre-tool-enforcer.mjs, and every hindsight_ tool).
+ */
+const OFF_RECORD_REFUSED_TOOL_NAMES: ReadonlySet<string> = new Set([
+  'telegram_send_file', 'message_channel', 'room_send', 'artifact_publish', 'semantic_search', 'acp_run', 'effect_commit',
+  'generate_image', 'x_read', 'video_generate', 'music_generate', 'remote_task', 'github_publish',
+]);
 /**
  * Opt-in groups and the desktop group need an explicit OMC_TOOLS_HTTP_ALLOW entry, even for read-only tools. The desktop tools read
  * other applications' windows, and their own switch (OMC_DESKTOP) is set for the session, not for HTTP clients.
@@ -183,7 +189,7 @@ export async function invokeTool(body: unknown, policy: InvokePolicy): Promise<I
   if (HARD_DENY_TOOL_NAMES.has(tool.name) || (tool.category !== undefined && HARD_DENY_CATEGORIES.has(tool.category))) {
     return { status: 403, body: { ok: false, error: `tool is not reachable over HTTP: ${tool.name}` } };
   }
-  if (OFF_RECORD_REFUSED_TOOL_NAMES.has(tool.name) && isOffRecordEgress({ sessionId: process.env.CLAUDE_CODE_SESSION_ID })) {
+  if ((OFF_RECORD_REFUSED_TOOL_NAMES.has(tool.name) || tool.name.startsWith('hindsight_')) && isOffRecordEgress({ sessionId: process.env.CLAUDE_CODE_SESSION_ID })) {
     return { status: 403, body: { ok: false, error: `tool is refused in an off-record session: ${tool.name}` } };
   }
   const enabled = getEnabledTools(policy.disableEnv, [tool]).length > 0;
