@@ -1830,6 +1830,7 @@ Marketplace/plugin installs compact the native plugin `skills/*/SKILL.md` files 
 | `maintain-verification-skill` | Re-sync the project verify skill when its commands drift | `/oh-my-claudecode:maintain-verification-skill` |
 | `curate-skills`           | Manual-only review of learned skills: proposes merges and patches, applies only after the user agrees, backs up and archives instead of deleting | `/oh-my-claudecode:curate-skills`           |
 | `data-analysis`           | Analyze CSV, Parquet, or JSON with DuckDB SQL and Polars through Bash; compute before loading, report query, rows, and time | `/oh-my-claudecode:data-analysis`           |
+| `debate`                  | Multi-model debate: read-only seats, verdict tally; reports, never applies     | `/oh-my-claudecode:debate`                  |
 | `migrate-config` | Preview, then apply with `--apply`, the MCP servers, skills, commands and instructions of Codex or Cursor | `/oh-my-claudecode:migrate-config` |
 | `debug`                   | Diagnose the current OMC session or repository state                           | `/oh-my-claudecode:debug`                   |
 | `deep-dive`               | Retired in 5.0.0; stub points to `research`                                    | `/oh-my-claudecode:deep-dive`               |
@@ -1856,7 +1857,6 @@ Marketplace/plugin installs compact the native plugin `skills/*/SKILL.md` files 
 | `fix-ci`                  | Classify CI failures (real/flaky/environmental) and fix the real ones          | `/oh-my-claudecode:fix-ci`                  |
 | `fix-merge-conflicts`     | Resolve conflicts preserving both sides' intent, non-interactively             | `/oh-my-claudecode:fix-merge-conflicts`     |
 | `get-pr-comments`         | Fetch and triage review threads: fix / dismiss / ask                           | `/oh-my-claudecode:get-pr-comments`         |
-| `debate`                  | Multi-model debate: read-only seats, verdict tally; reports, never applies     | `/oh-my-claudecode:debate`                  |
 | `goal-draft`              | Turn a fuzzy intention into a /goal condition the Goal evaluator can judge; writes it for the user to apply | `/oh-my-claudecode:goal-draft`              |
 | `graph-design`            | Design an OMC graph descriptor by guided interview: shows the diagram and every node text for acceptance, then saves and validates it; running the graph is a separate request; manual only | `/oh-my-claudecode:graph-design`            |
 | `guard`                   | Session guard: careful Bash and Monitor commands ask; freeze blocks writes outside a directory     | `/oh-my-claudecode:guard`                   |
@@ -2061,7 +2061,7 @@ Most installed skills are exposed as `/oh-my-claudecode:<registered-name>`. The 
 | `/oh-my-claudecode:effort-estimate [issue text]` | Estimate an issue as SMALL, MEDIUM or LARGE with OMC categories; intermittent bugs are never SMALL |
 | `/oh-my-claudecode:api-design`                           | Review an API against seven rules; lists violations, never edits                               |
 | `/oh-my-claudecode:string-review`                        | Review user-facing strings; suggests changes, never edits without approval                    |
-| `/oh-my-claudecode:debate <decision> [--rounds N] [--seats a,b,c]` | Multi-model debate: read-only seats, verdict tally, reports and never applies a verdict |
+| `/oh-my-claudecode:debate <decision> [--rounds N] [--style S] [--mode M] [--words N] [--synthesize]` | Multi-model debate: read-only seats, verdict tally, reports and never applies a verdict |
 | `/oh-my-claudecode:harbor [sweep\|look at #N\|what's ready?]` | Sweep external issues and PRs, verify claims, hand a signature docket                    |
 | `/oh-my-claudecode:hillclimb <target>`                   | Sustained single-metric climbing loop                                                          |
 | `/oh-my-claudecode:hook-author`                          | Write and debug hooks; probe a hook on a sample event                                          |
