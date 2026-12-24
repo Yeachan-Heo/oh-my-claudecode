@@ -1745,7 +1745,8 @@ async function main() {
       await syncResearchGateMarker(directory, data.session_id || data.sessionId, toolName, toolInput);
     }
 
-    // Update session statistics. The project is kept only for the tool pruning proposal (OMC_TOOLPRUNE=propose|apply).
+    // Update session statistics. The project is kept only for the tool pruning proposal (OMC_TOOLPRUNE=propose|apply), as the
+    // root SessionStart also uses, so a session run from a subdirectory counts for its repository.
     const toolCount = updateStats(toolName, sessionId, toolPruneMode() === 'off' ? undefined : toolPruneProjectKey(directory));
 
     // Append Bash commands to ~/.bash_history for terminal recall
