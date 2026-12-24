@@ -53,8 +53,9 @@ function usesTranslation(models) {
   return isObject(models) && TIERS.some((tier) => isObject(models[tier]) && (models[tier].wireApi ?? 'anthropic') !== 'anthropic');
 }
 
-// The profile model entry whose id is the requested model (opus, sonnet, haiku order); null when no tier matches. The
-// context-window suffix is ignored on both sides.
+// The profile model entry that serves the requested model: the tier whose id it is (opus, sonnet, haiku order), with the
+// context-window suffix ignored on both sides. A model that no tier names is served by the sonnet tier when the profile
+// translates (a profile translates all of its tiers or none), else by no tier (null).
 function tierEntry(models, modelId) {
   if (!isObject(models) || typeof modelId !== 'string') return null;
   const wanted = bareModelId(modelId);
@@ -62,21 +63,16 @@ function tierEntry(models, modelId) {
     const entry = models[tier];
     if (isObject(entry) && typeof entry.id === 'string' && bareModelId(entry.id) === wanted) return entry;
   }
-  return null;
+  if (!usesTranslation(models)) return null;
+  return isObject(models.sonnet) ? models.sonnet : TIERS.map((tier) => models[tier]).find(isObject);
 }
 
-// wireApi of the tier whose id is the requested model. A model that no tier names gets the wireApi of the sonnet tier when
-// the profile translates (a profile translates all of its tiers or none), else anthropic.
+// wireApi of the tier that serves the requested model; anthropic when none does.
 function wireApiFor(models, modelId) {
-  if (!isObject(models) || typeof modelId !== 'string') return 'anthropic';
-  const entry = tierEntry(models, modelId);
-  if (entry !== null) return entry.wireApi ?? 'anthropic';
-  if (!usesTranslation(models)) return 'anthropic';
-  const fallback = isObject(models.sonnet) ? models.sonnet : TIERS.map((tier) => models[tier]).find(isObject);
-  return fallback.wireApi ?? 'anthropic';
+  return tierEntry(models, modelId)?.wireApi ?? 'anthropic';
 }
 
-// True when the tier of the requested model runs the tool shim (models.<tier>.toolShim, see shimRequest).
+// True when the tier that serves the requested model runs the tool shim (models.<tier>.toolShim, see shimRequest).
 function toolShimFor(models, modelId) {
   return tierEntry(models, modelId)?.toolShim === true;
 }
@@ -347,10 +343,10 @@ function shimMessages(messages) {
   });
 }
 
-// The tools the model may call: none without a tools list, and none when tool_choice is none.
+// The tools the model may call: the function tools (see functionToolsOf for server tools), none when tool_choice is none.
 function callableTools(body) {
-  if (!Array.isArray(body.tools) || (isObject(body.tool_choice) && body.tool_choice.type === 'none')) return [];
-  return body.tools.filter(isObject);
+  const tools = functionToolsOf(body);
+  return isObject(body.tool_choice) && body.tool_choice.type === 'none' ? [] : tools;
 }
 
 // True when the request lets the model call a tool; only then is the answer read for calls.
@@ -358,8 +354,7 @@ const offersCalls = (body) => callableTools(body).length > 0;
 
 // The request body for a model that runs the tool shim: no tools, and the tool prompt in the system text.
 function shimRequest(body) {
-  // Server tools are handled as without the shim (functionToolsOf).
-  const tools = callableTools({ ...body, tools: functionToolsOf(body) });
+  const tools = callableTools(body);
   const parts = [systemText(body.system), tools.length > 0 ? textShim.toolShimPrompt(tools, body.tool_choice) : ''].filter((part) => part !== '');
   return { ...body, system: parts.join('\n\n'), messages: shimMessages(body.messages ?? []), tools: undefined, tool_choice: undefined };
 }

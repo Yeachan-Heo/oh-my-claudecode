@@ -2493,11 +2493,12 @@ export async function commandStart(opts, env) {
   mkdirSync(dir, { recursive: true, mode: 0o700 });
 
   // Returns the exit code when start is finished (a live server is reused, or it could not be stopped), null to start.
-  // A running server on another target, with other wire APIs, with other ids of a translated tier, with another tool shim switch or
-  // with other extra values (extra headers and body, affinity header, keyless mode) is replaced. The wire APIs, translated ids and
-  // extra values of the fallback profile count only when the running server and this start both have one. A server that reports no
-  // settings is replaced when this start translates or sets extra values. Any other difference (router, ids of an anthropic tier, or a
-  // fallback profile that appears, disappears or breaks) keeps the server with a warning: stopping it would cut the sessions that use it.
+  // A running server on another target, with other wire APIs, with other ids of a translated tier, another tool shim switch or with
+  // other extra values (extra headers and body, affinity header, keyless mode) is replaced. The wire APIs, translated ids, tool shim
+  // switches and extra values of the fallback profile count only when the running server and this start both have one. A server that
+  // reports no settings is replaced when this start translates or sets extra values. Any other difference (router, ids of an anthropic
+  // tier, or a fallback profile that appears, disappears or breaks) keeps the server with a warning: stopping it would cut the sessions
+  // that use it.
   const replaceServer = async (state, what) => {
     if (await stopServer(dir, state)) return null;
     process.stderr.write(`provider-proxy: pid=${state.pid} runs ${what} and could not be stopped; its state files are kept\n`);
