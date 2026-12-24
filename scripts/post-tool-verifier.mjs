@@ -2033,6 +2033,15 @@ async function main() {
       } catch { /* never breaks the hook */ }
     }
 
+    // Session journal (OMC_COMPACT_STATE=1): the same events per session, kept without Jev, and the shell commands (see session-journal.mjs).
+    // A write that reported a failure is not recorded, as in the work-state registry.
+    if (process.env.OMC_COMPACT_STATE === '1' && !structuredWriteFailure) {
+      try {
+        const journal = await import(pathToFileURL(join(__dirname, 'lib', 'session-journal.mjs')).href);
+        journal.recordToolEvent('post', maskedData, await resolveOmcStateRoot(directory), { listRecord });
+      } catch { /* never breaks the hook */ }
+    }
+
     // Research gate (OMC_RESEARCH_GATE=1): the research_* tools refresh the marker that the Stop hook reads.
     if (process.env.OMC_RESEARCH_GATE === '1') {
       const { syncResearchGateMarker } = await import(pathToFileURL(join(__dirname, 'lib', 'research-gate.mjs')).href);

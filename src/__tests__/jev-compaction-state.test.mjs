@@ -17,7 +17,7 @@ import { archiveSegment } from '../../hooks/jev-compaction.mjs';
 import { maskSecrets } from '../../scripts/lib/jev-mask.mjs';
 import {
   afterSessionStart, archiveDays, bindingPath, foldRegistry, MISSING_MESSAGE, openTasksLine, pastesDays, recordCompactionState, REGISTRY_CHARS, registryBudgets, registryByWindowOn, registryPath, renderRegistry, sweepArchive,
-  sweepPastes,
+  errorKey, sweepPastes,
 } from '../../scripts/lib/jev-compaction-state.mjs';
 import * as writers from '../../scripts/lib/context-text-sanitize.mjs';
 import { maskedCallData } from '../../scripts/lib/secret-literals.mjs';
@@ -88,6 +88,13 @@ describe('jev-compaction-state: a stored secret never reaches the registry throu
     const text = readFileSync(registryPath(sid, undefined, env), 'utf8');
     expect(text).toContain('auth failed');
     expect(text).not.toContain(STORED_SECRET);
+  });
+});
+
+describe('errorKey: a protected command is keyed by the command it runs', () => {
+  it('keys the secret proxy wrapper by the command inside it', () => {
+    expect(errorKey('Bash', { command: "omc secret proxy --names TOKEN -- bash -c 'npm test -- ${TOKEN}'" })).toBe('npm test');
+    expect(errorKey('Bash', { command: 'npm test -- ${TOKEN}' })).toBe('npm test');
   });
 });
 
