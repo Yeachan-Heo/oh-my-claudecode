@@ -63,4 +63,3 @@ export declare const interopReadOmxTasksTool: ToolDefinition<{
  * Get all interop MCP tools for registration
  */
 export declare function getInteropTools(): ToolDefinition<any>[];
-//# sourceMappingURL=mcp-bridge.d.ts.map

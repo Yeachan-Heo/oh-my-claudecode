@@ -48,4 +48,3 @@ ${result.map}
 `;
     return { message, hasCodebaseMap: true };
 }
-//# sourceMappingURL=agents-overlay.js.map

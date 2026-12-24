@@ -21,8 +21,39 @@ import { NAMED_ONLY_POINTS as TS_NAMED_ONLY_POINTS } from '../hooks/jev/config.t
 
 const ROOT = fileURLToPath(new URL('../..', import.meta.url));
 const CLEANUPS = [];
-afterAll(() => {
-  for (const path of CLEANUPS.splice(0)) rmSync(path, { recursive: true, force: true });
+const SERVER_CLOSERS = [];
+const ACTIVE_CHILDREN = new Set();
+const RETRYABLE_REMOVE_CODES = new Set(['ENOTEMPTY', 'EBUSY', 'EPERM', 'EACCES']);
+const pause = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+async function removePath(path) {
+  let lastError;
+  for (let attempt = 0; attempt < 20; attempt++) {
+    try {
+      rmSync(path, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+      return;
+    } catch (error) {
+      lastError = error;
+      if (!RETRYABLE_REMOVE_CODES.has(error?.code)) throw error;
+      await pause(100);
+    }
+  }
+  throw lastError;
+}
+
+async function stopChildren() {
+  await Promise.all([...ACTIVE_CHILDREN].map((child) => new Promise((resolve) => {
+    if (child.exitCode !== null || child.signalCode !== null) { resolve(); return; }
+    const timer = setTimeout(resolve, 2_000);
+    child.once('close', () => { clearTimeout(timer); resolve(); });
+    try { child.kill(); } catch { clearTimeout(timer); resolve(); }
+  })));
+}
+
+afterAll(async () => {
+  await stopChildren();
+  for (const close of SERVER_CLOSERS.splice(0).reverse()) await close();
+  for (const path of CLEANUPS.splice(0)) await removePath(path);
 });
 function tempDir() {
   const dir = mkdtempSync(join(tmpdir(), 'jev-delegation-'));
@@ -119,6 +150,7 @@ describe('delegation point: Agent hook', { timeout: 180_000 }, () => {
   let received;
   let handler;
   let counter = 0;
+  const sockets = new Set();
 
   beforeAll(async () => {
     server = createServer((request, response) => {
@@ -133,7 +165,15 @@ describe('delegation point: Agent hook', { timeout: 180_000 }, () => {
         response.end(JSON.stringify(result.body ?? {}));
       });
     });
+    server.on('connection', (socket) => {
+      sockets.add(socket);
+      socket.on('close', () => sockets.delete(socket));
+    });
     await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+    SERVER_CLOSERS.push(() => new Promise((resolve) => {
+      server.close(resolve);
+      server.closeAllConnections?.();
+    }));
     port = server.address().port;
     const root = tempDir();
     world = { home: join(root, 'home'), project: join(root, 'proj'), logs: join(root, 'logs') };
@@ -143,9 +183,6 @@ describe('delegation point: Agent hook', { timeout: 180_000 }, () => {
     git('init', '-q');
     git('add', 'a.ts');
     git('commit', '-q', '-m', 'start');
-  });
-  afterAll(async () => {
-    await new Promise((resolve) => server.close(resolve));
   });
 
   function hookEnv({ logs, omcJev, role, extra = {} }) {
@@ -160,17 +197,27 @@ describe('delegation point: Agent hook', { timeout: 180_000 }, () => {
   function runHook(input, env) {
     return new Promise((resolve, reject) => {
       const child = spawn(process.execPath, [join(ROOT, 'scripts', 'pre-tool-enforcer.mjs')], { cwd: world.project, env });
+      ACTIVE_CHILDREN.add(child);
       let stdout = '';
       let stderr = '';
-      const timer = setTimeout(() => { child.kill(); reject(new Error('hook: timeout')); }, 90_000);
+      let timedOut = false;
+      let settled = false;
+      const finish = (fn, value) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        ACTIVE_CHILDREN.delete(child);
+        fn(value);
+      };
+      const timer = setTimeout(() => { timedOut = true; child.kill(); }, 90_000);
       child.stdout.on('data', (chunk) => { stdout += chunk; });
       child.stderr.on('data', (chunk) => { stderr += chunk; });
-      child.on('error', reject);
+      child.on('error', (error) => finish(reject, error));
       child.on('close', (code) => {
-        clearTimeout(timer);
+        if (timedOut) { finish(reject, new Error('hook: timeout')); return; }
         let json = null;
         try { json = JSON.parse(stdout.trim()); } catch { json = null; }
-        resolve({ code, stdout, stderr, json });
+        finish(resolve, { code, stdout, stderr, json });
       });
       child.stdin.end(JSON.stringify(input));
     });
@@ -245,7 +292,7 @@ describe('delegation point: Agent hook', { timeout: 180_000 }, () => {
   it('shadow mode (the entry `delegation`): the question goes to Jev and is in shadow.jsonl, but no hint and no applied row', async () => {
     const run = await call({ role: 'coordinator', omcJev: 'all:active,delegation', answer: { choice: 'session' } });
     // up to 20 s: a separate resolver process can be slow under load
-    for (let i = 0; i < 200 && !(rowsOf(run.logs, 'shadow.jsonl').some((entry) => entry.point === 'delegation') && received.some((entry) => entry.body?.questions?.delegation)); i++) await wait(100);
+    for (let i = 0; i < 200 && !(rowsOf(run.logs, 'shadow.jsonl').some((entry) => entry.point === 'delegation') && received.some((entry) => entry.body?.questions?.delegation) && sockets.size === 0); i++) await wait(100);
     const row = rowsOf(run.logs, 'shadow.jsonl').find((entry) => entry.point === 'delegation');
     const sent = received.filter((entry) => entry.body?.questions?.delegation).length; // in shadow the request is sent by a separate process after the hook ends
     assert.ok(sent === 1 && row?.mode === 'shadow' && row?.answers?.delegation?.choice === 'session', `sent ${sent}, shadow: ${JSON.stringify(row)?.slice(0, 300)}`);

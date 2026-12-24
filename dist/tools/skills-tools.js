@@ -149,4 +149,3 @@ export const listSkillsTool = {
 };
 /** All skills tools for registration in omc-tools-server */
 export const skillsTools = [loadLocalTool, loadGlobalTool, listSkillsTool];
-//# sourceMappingURL=skills-tools.js.map

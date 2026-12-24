@@ -76,4 +76,3 @@ export declare function cliWorkerOutputFilePath(teamStateRootAbs: string, worker
     launchAttemptId?: string;
 }): string;
 export declare function isCliWorkerOutputFilePath(teamStateRootAbs: string, workerName: string, outputFile: string): boolean;
-//# sourceMappingURL=cli-worker-contract.d.ts.map

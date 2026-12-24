@@ -7,6 +7,8 @@
  * - Support for 25+ programming languages
  */
 import { z } from "zod";
+export declare const AST_GREP_RECOVERY_GUIDANCE: string;
+export declare function getSgModule(): Promise<typeof import("@ast-grep/napi") | null>;
 /**
  * Validate that a tool path is within the project root boundary.
  * Only enforced when OMC_RESTRICT_TOOL_PATHS=true.
@@ -16,6 +18,11 @@ import { z } from "zod";
  * @throws Error if path is outside project root when restriction is enabled
  */
 export declare function validateToolPath(inputPath: string): string;
+/**
+ * Convert lowercase language string to ast-grep Lang enum value
+ * This provides type-safe language conversion without using 'as any'
+ */
+export declare function toLangEnum(sg: typeof import("@ast-grep/napi"), language: string): import("@ast-grep/napi").Lang;
 export interface AstToolDefinition<T extends z.ZodRawShape> {
     name: string;
     description: string;
@@ -33,6 +40,14 @@ export interface AstToolDefinition<T extends z.ZodRawShape> {
  */
 export declare const SUPPORTED_LANGUAGES: [string, ...string[]];
 export type SupportedLanguage = (typeof SUPPORTED_LANGUAGES)[number];
+/**
+ * Map file extensions to ast-grep language identifiers
+ */
+export declare const EXT_TO_LANG: Record<string, string>;
+/**
+ * Get files matching the language in a directory
+ */
+export declare function getFilesForLanguage(dirPath: string, language: string, maxFiles?: number): string[];
 /**
  * AST Grep Search Tool - Find code patterns using AST matching
  */
@@ -69,4 +84,3 @@ export declare const astTools: (AstToolDefinition<{
     path: z.ZodOptional<z.ZodString>;
     dryRun: z.ZodOptional<z.ZodBoolean>;
 }>)[];
-//# sourceMappingURL=ast-tools.d.ts.map

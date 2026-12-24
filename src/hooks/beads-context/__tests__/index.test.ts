@@ -17,6 +17,7 @@ import {
   getBeadsContextConfig,
   registerBeadsContext,
   clearBeadsContext,
+  buildBeadsContext,
   BEADS_INSTRUCTIONS,
   BEADS_RUST_INSTRUCTIONS,
 } from '../index.js';
@@ -85,6 +86,12 @@ describe('beads-context', () => {
         useMcp: true,
       });
     });
+
+    it('should read a parsed config passed in', () => {
+      const config = getBeadsContextConfig({ taskTool: 'beads', taskToolConfig: { injectInstructions: false } });
+      expect(config).toEqual({ taskTool: 'beads', injectInstructions: false, useMcp: false });
+      expect(mockGetOMCConfig).not.toHaveBeenCalled();
+    });
   });
 
   describe('registerBeadsContext', () => {
@@ -151,6 +158,47 @@ describe('beads-context', () => {
     it('should remove beads entry from collector', () => {
       clearBeadsContext('session-1');
       expect(mockRemoveEntry).toHaveBeenCalledWith('session-1', 'beads', 'beads-instructions');
+    });
+  });
+
+  describe('buildBeadsContext', () => {
+    const ok = (context: string) => () => ({ ok: true as const, context });
+    const failed = () => ({ ok: false as const, reason: 'bd is not on PATH' });
+    const config = (taskTool: 'builtin' | 'beads' | 'beads-rust' | 'invalid', injectInstructions = true) =>
+      ({ taskTool, injectInstructions, useMcp: false }) as any;
+
+    it('should return null and not run bd prime when taskTool is builtin', () => {
+      const runPrime = vi.fn(ok('PRIME'));
+      expect(buildBeadsContext(config('builtin'), runPrime)).toBeNull();
+      expect(runPrime).not.toHaveBeenCalled();
+    });
+
+    it('should return null when injectInstructions is false', () => {
+      const runPrime = vi.fn(ok('PRIME'));
+      expect(buildBeadsContext(config('beads', false), runPrime)).toBeNull();
+      expect(runPrime).not.toHaveBeenCalled();
+    });
+
+    it('should return the bd prime output for beads tool', () => {
+      const runPrime = vi.fn(ok('PRIME'));
+      expect(buildBeadsContext(config('beads'), runPrime)).toBe('PRIME');
+      expect(runPrime).toHaveBeenCalledTimes(1);
+    });
+
+    it('should return the static instructions and the reason when bd prime fails', () => {
+      expect(buildBeadsContext(config('beads'), failed)).toBe(`${BEADS_INSTRUCTIONS}\n\nbd unavailable: bd is not on PATH`);
+    });
+
+    it('should return beads-rust instructions without running bd prime', () => {
+      const runPrime = vi.fn(ok('PRIME'));
+      expect(buildBeadsContext(config('beads-rust'), runPrime)).toBe(BEADS_RUST_INSTRUCTIONS);
+      expect(runPrime).not.toHaveBeenCalled();
+    });
+
+    it('should return null for an invalid taskTool value', () => {
+      const runPrime = vi.fn(ok('PRIME'));
+      expect(buildBeadsContext(config('invalid'), runPrime)).toBeNull();
+      expect(runPrime).not.toHaveBeenCalled();
     });
   });
 

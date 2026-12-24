@@ -28,6 +28,7 @@ import {
   jevLogContextOf,
   jevMayAsk,
   jevProfilePoints,
+  jevSessionStrict,
   parseJevEnv,
   resolveJevEndpoint,
   resolveJevLogDir,
@@ -37,6 +38,7 @@ import {
 } from "../jev-resolve.mjs";
 import { privatePathMask } from "./jev-private-paths.mjs";
 import { noulProbability } from "./jev-answers.mjs";
+import { offRecordMarkedSync } from "./off-record-gate.mjs";
 
 const SWEEP_THROTTLE_MS = 60 * 60 * 1000; // 1 hour
 const ACTIVE_RESOLVER_TIMEOUT_BUFFER_MS = 500;
@@ -383,6 +385,23 @@ export function isJevShadowOptedIn(point, env = process.env, permissionMode) {
 }
 
 /**
+ * The intent point is retired (#5039). OMC_JEV entries naming it and OMC_JEV_INTENT_APPLY are
+ * ignored. Returns the notice to show, or null. Called once per session from SessionStart only:
+ * per-prompt hooks and the HUD do not print it. The variables are removed two minor releases
+ * after the one that carries this notice.
+ */
+export function retiredIntentNotice(env = process.env) {
+  const names = String(env.OMC_JEV || "").split(",").map((entry) => {
+    const token = entry.trim();
+    const colon = token.lastIndexOf(":");
+    return colon === -1 ? token : token.slice(0, colon);
+  });
+  const applySet = String(env.OMC_JEV_INTENT_APPLY ?? "").trim() !== "";
+  if (!names.includes("intent") && !applySet) return null;
+  return "[jev] The intent point is retired: OMC_JEV=intent and OMC_JEV_INTENT_APPLY have no effect and will be removed two minor releases after this one.";
+}
+
+/**
  * Sweep and remove stale /tmp/omc-jev-* directories older than the given threshold.
  * Used for cleaning up leaked temp dirs from previous sessions.
  * Returns the count of successfully removed directories.
@@ -473,6 +492,8 @@ export function jevNoulOf(result, questionName) {
 export function recordJevShadow({ point, state, questions, heuristic, permissionMode, toolUseId, pointer, waitForAnswer = true }) {
   const mode = jevModeFor(point, process.env, permissionMode);
   if (mode === "off") return undefined;
+  // An off-record session sends nothing: as with the point off, no process starts and no record is written.
+  if (offRecordMarkedSync(jevSessionId)) return undefined;
   // Opt-in shared breaker: the resolver holds the call back itself and logs
   // it. While the breaker is open an active hook does not wait for that: the
   // resolver runs in the background as in shadow mode and the twin decides.
@@ -677,9 +698,10 @@ export function jevStateIds(ids) {
 }
 
 /** True when this configuration can send a Jev request at all (a key or a loopback endpoint, and OMC_JEV entries or a known OMC_JEV_PROFILE). */
-function mayRequestJev(env) {
+export function mayRequestJev(env) {
   const raw = (env.OMC_JEV || "").trim();
-  return jevMayAsk(env) && raw !== "off" && (raw !== "" || jevProfilePoints(env).length > 0);
+  const off = jevSessionStrict(env) ? raw.toLowerCase() === "off" : raw === "off";
+  return jevMayAsk(env) && !off && (raw !== "" || jevProfilePoints(env).length > 0);
 }
 
 /**

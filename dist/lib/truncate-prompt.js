@@ -32,4 +32,3 @@ export function truncatePromptForEcho(prompt, maxChars = DEFAULT_PROMPT_ECHO_MAX
     }
     return trimmed.slice(0, maxChars) + '…';
 }
-//# sourceMappingURL=truncate-prompt.js.map

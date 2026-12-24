@@ -44,6 +44,7 @@ export function runTscDiagnostics(directory) {
             cwd: directory,
             encoding: 'utf-8',
             stdio: 'pipe',
+            windowsHide: true,
             ...(viaCmd ? { windowsVerbatimArguments: true } : {}),
         });
         return {
@@ -114,4 +115,3 @@ function parseTscOutput(output) {
         warningCount
     };
 }
-//# sourceMappingURL=tsc-runner.js.map

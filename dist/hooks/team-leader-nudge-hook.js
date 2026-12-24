@@ -89,6 +89,7 @@ function resolveMaxNudgeCount() {
         return parsed;
     return DEFAULT_MAX_NUDGE_COUNT;
 }
+/** @deprecated No replacement; removal in the next major. */
 export async function checkLeaderStaleness(params) {
     const { stateDir, teamName, nowMs = Date.now() } = params;
     const teamDir = join(stateDir, 'team', teamName);
@@ -242,6 +243,7 @@ export async function checkLeaderStaleness(params) {
         totalWorkerCount,
     };
 }
+/** @deprecated No replacement; removal in the next major. */
 export async function maybeNudgeLeader(params) {
     const { stateDir, teamName, tmux = defaultTmux } = params;
     const nowMs = Date.now();
@@ -320,4 +322,3 @@ export async function maybeNudgeLeader(params) {
         return { nudged: false, reason: 'tmux_send_failed' };
     }
 }
-//# sourceMappingURL=team-leader-nudge-hook.js.map

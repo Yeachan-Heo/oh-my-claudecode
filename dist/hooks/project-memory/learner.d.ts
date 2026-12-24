@@ -20,4 +20,3 @@ export declare function learnFromToolOutput(toolName: string, toolInput: any, to
  * @param content - Note content
  */
 export declare function addCustomNote(projectRoot: string, category: string, content: string): Promise<void>;
-//# sourceMappingURL=learner.d.ts.map

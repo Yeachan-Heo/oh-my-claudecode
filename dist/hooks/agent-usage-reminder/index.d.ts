@@ -29,8 +29,8 @@ interface EventInput {
         properties?: unknown;
     };
 }
+/** @deprecated no replacement; removal in the next major */
 export declare function createAgentUsageReminderHook(): {
     'tool.execute.after': (input: ToolExecuteInput, output: ToolExecuteOutput) => Promise<void>;
     event: ({ event }: EventInput) => Promise<void>;
 };
-//# sourceMappingURL=index.d.ts.map

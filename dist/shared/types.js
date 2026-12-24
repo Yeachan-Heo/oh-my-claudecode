@@ -45,4 +45,3 @@ export const KNOWN_AGENT_NAMES = [
     'critic',
     'documentSpecialist',
 ];
-//# sourceMappingURL=types.js.map

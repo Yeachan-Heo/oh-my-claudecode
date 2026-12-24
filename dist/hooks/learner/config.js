@@ -100,4 +100,3 @@ export function setConfigValue(key, value) {
     config[key] = value;
     return saveConfig(config);
 }
-//# sourceMappingURL=config.js.map

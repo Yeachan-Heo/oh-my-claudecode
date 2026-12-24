@@ -141,21 +141,22 @@ export function parseSimpleCron(expr) {
     }
     return { kind: 'unsupported' };
 }
+const INTAKE_SCHEDULE_IDENTITY = { taskName: TASK_NAME, marker: CRONTAB_MARKER };
 /** Build the host-native registration plan from the parsed cron expression. */
-export function buildSchedulePlan(platform, expr, runCommand) {
+export function buildSchedulePlan(platform, expr, runCommand, identity = INTAKE_SCHEDULE_IDENTITY) {
     if (platform !== 'win32') {
-        return { platform: 'cron', crontabLine: `${expr} ${runCommand} ${CRONTAB_MARKER}` };
+        return { platform: 'cron', crontabLine: `${expr} ${runCommand} ${identity.marker}` };
     }
     const parsed = parseSimpleCron(expr);
     if (parsed.kind === 'unsupported') {
         return { refused: `unsupported cron expression for Windows Task Scheduler: "${expr}". Supported forms: "*/N * * * *" (every N minutes, N divides 60) and "M H * * *" (daily at H:M). For anything richer, run the schedule on a unix host or register the schtasks entry yourself.` };
     }
     if (parsed.kind === 'minutes') {
-        return { platform: 'schtasks', schtaskArgs: ['/Create', '/TN', TASK_NAME, '/SC', 'MINUTE', '/MO', String(parsed.every), '/TR', runCommand, '/F'] };
+        return { platform: 'schtasks', schtaskArgs: ['/Create', '/TN', identity.taskName, '/SC', 'MINUTE', '/MO', String(parsed.every), '/TR', runCommand, '/F'] };
     }
     const hh = String(parsed.hour).padStart(2, '0');
     const mm = String(parsed.minute).padStart(2, '0');
-    return { platform: 'schtasks', schtaskArgs: ['/Create', '/TN', TASK_NAME, '/SC', 'DAILY', '/ST', `${hh}:${mm}`, '/TR', runCommand, '/F'] };
+    return { platform: 'schtasks', schtaskArgs: ['/Create', '/TN', identity.taskName, '/SC', 'DAILY', '/ST', `${hh}:${mm}`, '/TR', runCommand, '/F'] };
 }
 /** Keep (remove=false) or drop (remove=true) the marked crontab lines. When
  * installing (remove=false), `installLine` is appended after the cleanup. */
@@ -265,4 +266,3 @@ export function intakeCommand() {
     });
     return cmd;
 }
-//# sourceMappingURL=intake.js.map

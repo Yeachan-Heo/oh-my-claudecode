@@ -189,8 +189,8 @@ const STATUSES = ['experimental', 'opt-in-evidenced', 'retired'];
 const SKILL_TRIGGER_NOT_ASKED = ['gemini', 'cursor', 'antigravity'];
 
 describe('registry shape', () => {
-  it('declares the 13 judgment points with a status of the three allowed values', () => {
-    expect(JEV_POINT_NAMES).toHaveLength(13);
+  it('declares the 14 judgment points with a status of the three allowed values', () => {
+    expect(JEV_POINT_NAMES).toHaveLength(14);
     for (const name of JEV_POINT_NAMES) {
       expect(STATUSES, name).toContain(JEV_POINTS[name].status);
       expect(JEV_POINTS[name].calibrationModel.length, name).toBeGreaterThan(0);
@@ -283,8 +283,8 @@ describe('TypeScript runtime parity', () => {
 });
 
 describe('script-side parity (the scripts bind these constants to the registry)', () => {
+  // The intent point has no script sender any more (retired, #5039): its registry question set is not compared.
   const keywordDetector = extractDeclarations('scripts/keyword-detector.mjs', [
-    'INTENT_QUESTIONS',
     'SKILL_TRIGGER_QUESTIONS',
     'TASK_SIZE_QUESTIONS',
   ]);
@@ -297,7 +297,6 @@ describe('script-side parity (the scripts bind these constants to the registry)'
   const jevDelegation = extractDeclarations('scripts/lib/jev-delegation.mjs', ['DELEGATION_QUESTIONS']);
 
   it('matches the question constants of every script sender', () => {
-    expect(scriptVariant('intent').questionSets[0]).toEqual(keywordDetector.INTENT_QUESTIONS);
     expect(scriptVariant('skill-trigger').questionSets[0]).toEqual(keywordDetector.SKILL_TRIGGER_QUESTIONS);
     expect(scriptVariant('task-size').questionSets[0]).toEqual(keywordDetector.TASK_SIZE_QUESTIONS);
     expect(scriptVariant('loop-continuation').questionSets).toHaveLength(1);

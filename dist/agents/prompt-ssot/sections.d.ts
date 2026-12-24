@@ -2,7 +2,7 @@
  * Canonical prompt sections for epic #3698 / issue #3704.
  *
  * Every normative clause below is authored EXACTLY ONCE here. Legacy
- * projections (CLAUDE.md, docs/CLAUDE.md, .github/CLAUDE.md, agents/*.md)
+ * projections (CLAUDE.md, docs/CLAUDE.md, agents/*.md)
  * previously repeated these clauses as copied prose; they are superseded by
  * deterministic projections of this source (see manifest.ts / compose.ts).
  *
@@ -15,4 +15,3 @@
 import type { PromptSection } from './types.js';
 export declare const PROMPT_SECTIONS: readonly PromptSection[];
 export declare function getSection(id: string): PromptSection | undefined;
-//# sourceMappingURL=sections.d.ts.map

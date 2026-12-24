@@ -251,4 +251,3 @@ I noticed this conversation contains ${typeDescriptions[detection.patternType]} 
 Would you like me to extract this as a learned skill? Type \`/oh-my-claudecode:skillify\` to save it (\`/oh-my-claudecode:learner\` remains as a deprecated compatibility alias), or continue with your current task.
 `.trim();
 }
-//# sourceMappingURL=detector.js.map

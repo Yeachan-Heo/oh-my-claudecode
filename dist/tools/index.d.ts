@@ -50,4 +50,3 @@ export interface SdkToolFormat {
  * Convert our tool definitions to SDK format
  */
 export declare function toSdkToolFormat(tool: GenericToolDefinition): SdkToolFormat;
-//# sourceMappingURL=index.d.ts.map

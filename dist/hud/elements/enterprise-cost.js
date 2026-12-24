@@ -62,4 +62,3 @@ export function renderEnterpriseCost(limits, stale) {
     const color = getColor(rounded);
     return `${DIM}spent:${RESET}${prefix}${spentStr}/${prefix}${limitStr} ${color}(${rounded}%)${RESET}${staleMarker}`;
 }
-//# sourceMappingURL=enterprise-cost.js.map

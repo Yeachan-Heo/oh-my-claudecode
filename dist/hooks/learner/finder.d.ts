@@ -20,4 +20,3 @@ export declare function getSkillsDir(scope: 'user' | 'project', projectRoot?: st
  * Ensure skills directory exists.
  */
 export declare function ensureSkillsDir(scope: 'user' | 'project', projectRoot?: string): boolean;
-//# sourceMappingURL=finder.d.ts.map

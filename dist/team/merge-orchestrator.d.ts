@@ -12,13 +12,12 @@ export interface OrchestratorConfig {
     serviceAttemptId?: string;
 }
 export interface OrchestratorHandle {
-    /** Seed lastSha from the current branch HEAD (no fan-out on first observation). */
-    registerWorker(workerName: string): Promise<void>;
+    /** Reconcile live tips, with an optional base from a worktree created by this startup. */
+    registerWorker(workerName: string, freshWorktreeBaseSha?: string): Promise<void>;
     /** Stop tracking a worker. Idempotent. */
     unregisterWorker(workerName: string): Promise<void>;
     /**
-     * Run a final merge sweep for every worker whose lastSha is newer than what
-     * has been merged, then stop polling. Bounded by drainTimeoutMs.
+     * Stop polling and reconcile every worker's live branch. Bounded by drainTimeoutMs.
      */
     drainAndStop(): Promise<{
         unmerged: Array<{
@@ -41,4 +40,3 @@ export declare function recoverFromRestart(config: OrchestratorConfig): Promise<
     orphanedRebases: string[];
     persistedShasLoaded: number;
 }>;
-//# sourceMappingURL=merge-orchestrator.d.ts.map

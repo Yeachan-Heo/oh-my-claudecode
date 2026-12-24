@@ -13,7 +13,9 @@ import { tmpdir } from 'os';
 import { dirname, join, win32 } from 'path';
 import { fileURLToPath } from 'url';
 import { isPathInsideOrEqual } from '../features/builtin-skills/skills.js';
+import { loadPlaybookCatalog } from '../features/builtin-skills/playbooks.js';
 import { compactPluginSkillPayload, copyPluginSyncPayload } from '../installer/index.js';
+import { parseFrontmatter } from '../utils/frontmatter.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = dirname(__filename);
@@ -21,6 +23,7 @@ const REPO_ROOT = join(__dirname, '..', '..');
 const PLUGIN_JSON = join(REPO_ROOT, '.claude-plugin', 'plugin.json');
 const SKILLS_DIR = join(REPO_ROOT, 'skills');
 const COMMANDS_DIR = join(REPO_ROOT, 'commands');
+const PLAYBOOK_CATALOG = loadPlaybookCatalog(SKILLS_DIR);
 const COMPACT_PLUGIN_SKILL_BUDGET_BYTES = 64 * 1024;
 const COMPACT_PLUGIN_SKILL_PER_FILE_BUDGET_BYTES = 2 * 1024;
 
@@ -49,6 +52,14 @@ function skillPayloadBytes(root: string): number {
     .reduce((total, entry) => total + readFileSync(join(root, 'skills', entry.name, 'SKILL.md')).length, 0);
 }
 
+/** Model-invocable shims only: manual skills (`disable-model-invocation: true`) are not listed to the model. */
+function contextPayloadBytes(root: string): number {
+  return readdirSync(join(root, 'skills'), { withFileTypes: true })
+    .filter((entry) => entry.isDirectory() && existsSync(join(root, 'skills', entry.name, 'SKILL.md')))
+    .filter((entry) => parseFrontmatter(readFileSync(join(root, 'skills', entry.name, 'SKILL.md'), 'utf-8')).metadata['disable-model-invocation'] !== 'true')
+    .reduce((total, entry) => total + readFileSync(join(root, 'skills', entry.name, 'SKILL.md')).length, 0);
+}
+
 describe('plugin skill context budget gate (issues #2943, #2986)', () => {
   it('registers every bundled skill through plugin.json with concise native skill shims', () => {
     const defaultSkillDirs = pluginSkillDirs();
@@ -67,6 +78,7 @@ describe('plugin skill context budget gate (issues #2943, #2986)', () => {
 
       const result = compactPluginSkillPayload(tempRoot);
       const compactBytes = skillPayloadBytes(tempRoot);
+      const contextBytes = contextPayloadBytes(tempRoot);
       const allSkillDirs = bundledSkillDirs();
 
       expect(result.errors).toEqual([]);
@@ -75,8 +87,9 @@ describe('plugin skill context budget gate (issues #2943, #2986)', () => {
       // compaction is doing real work. Lowered from 400KB after the 5.0.0
       // retirement removed 15 skills from the bundled surface.
       expect(originalBytes).toBeGreaterThan(300 * 1024);
-      expect(compactBytes).toBeLessThan(COMPACT_PLUGIN_SKILL_BUDGET_BYTES);
+      expect(contextBytes).toBeLessThan(COMPACT_PLUGIN_SKILL_BUDGET_BYTES);
       expect(result.totalBytes).toBe(compactBytes);
+      expect(result.contextBytes).toBe(contextBytes);
 
       for (const skillDir of allSkillDirs) {
         const shimPath = join(tempRoot, 'skills', skillDir, 'SKILL.md');
@@ -86,17 +99,23 @@ describe('plugin skill context budget gate (issues #2943, #2986)', () => {
         const source = readFileSync(join(SKILLS_DIR, skillDir, 'SKILL.md'), 'utf-8');
 
         expect(Buffer.byteLength(shim), `${skillDir} compact shim size`).toBeLessThan(COMPACT_PLUGIN_SKILL_PER_FILE_BUDGET_BYTES);
+        const ownsRecipes = skillDir === 'map' || Object.values(PLAYBOOK_CATALOG.recipes).some((recipe) => recipe.owner === skillDir);
+        // The shim keeps both selector forms and the relative pointers only
+        // when it owns a catalog; the exact contract lives in
+        // tests/native-fusion/native-guidance.test.mts.
+        expect(shim.includes('--playbook ID or --playbook=ID'),
+          `${skillDir} shim keeps the selector only when it owns a catalog`).toBe(ownsRecipes);
         expect(shim, `${skillDir} shim should point to archived body`).toContain(`../../skill-bodies/${skillDir}/SKILL.md`);
         expect(shim, `${skillDir} shim should instruct native loaders`).toContain('Read and follow the full skill body at');
         expect(shim, `${skillDir} shim should expose runtime body override`).toContain('omc-full-body:');
         expect(shim, `${skillDir} shim should prefer plugin root env vars`).toContain(
           `\${CLAUDE_PLUGIN_ROOT:-\${OMC_PLUGIN_ROOT}}/skill-bodies/${skillDir}/SKILL.md`,
         );
-        expect(shim, `${skillDir} shim should define plugin root by containing directories`).toContain(
-          'The plugin root is the directory containing both `skills/` and `skill-bodies/`.',
+        expect(shim, `${skillDir} shim should define the plugin root as the parent of skills and skill-bodies`).toContain(
+          'Plugin root: parent of `skills/` and `skill-bodies/`',
         );
         expect(shim, `${skillDir} shim should reject file-relative skill-bodies lookup`).toContain(
-          `Do not resolve \`skill-bodies/${skillDir}/SKILL.md\` under this shim's \`skills/${skillDir}/\` directory`,
+          `not \`skills/${skillDir}/\``,
         );
         expect(shim, `${skillDir} shim should not instruct ambiguous SKILL.md-relative resolution`).not.toContain(
           'Resolve that path relative to this SKILL.md file',
@@ -136,6 +155,37 @@ describe('plugin skill context budget gate (issues #2943, #2986)', () => {
       expect(shim).toContain('aliases: [plan]');
       expect(shim).toContain('argument-hint: <goal>');
       expect(shim).toContain('pipeline: [ralplan, execute]');
+    } finally {
+      rmSync(tempRoot, { recursive: true, force: true });
+    }
+  });
+
+  it('counts only model-invocable skills toward the context total and checks every shim per file', () => {
+    const tempRoot = mkdtempSync(join(tmpdir(), 'omc-plugin-skill-manual-budget-'));
+    const manualDir = join(tempRoot, 'skills', 'manual-only');
+    const autoDir = join(tempRoot, 'skills', 'auto-invoked');
+    const manualSource = `---\nname: manual-only\ndescription: Manual entrypoint\ndisable-model-invocation: true\n---\n\n${'Manual body line.\n'.repeat(6000)}`;
+    const autoSource = '---\nname: auto-invoked\ndescription: Model entrypoint\n---\n\nAuto body.\n';
+    mkdirSync(manualDir, { recursive: true });
+    mkdirSync(autoDir, { recursive: true });
+    writeFileSync(join(manualDir, 'SKILL.md'), manualSource);
+    writeFileSync(join(autoDir, 'SKILL.md'), autoSource);
+
+    try {
+      // Precondition: the manual source alone exceeds the whole context budget.
+      expect(Buffer.byteLength(manualSource)).toBeGreaterThan(COMPACT_PLUGIN_SKILL_BUDGET_BYTES);
+
+      const result = compactPluginSkillPayload(tempRoot);
+      const manualShim = readFileSync(join(manualDir, 'SKILL.md'), 'utf-8');
+      const autoShim = readFileSync(join(autoDir, 'SKILL.md'), 'utf-8');
+
+      expect(result.errors).toEqual([]);
+      expect(result.compacted).toBe(2);
+      expect(manualShim).toContain('disable-model-invocation: true');
+      expect(Buffer.byteLength(manualShim), 'manual shim size').toBeLessThan(COMPACT_PLUGIN_SKILL_PER_FILE_BUDGET_BYTES);
+      expect(Buffer.byteLength(autoShim), 'model-invocable shim size').toBeLessThan(COMPACT_PLUGIN_SKILL_PER_FILE_BUDGET_BYTES);
+      expect(result.totalBytes).toBe(Buffer.byteLength(manualShim) + Buffer.byteLength(autoShim));
+      expect(result.contextBytes).toBe(Buffer.byteLength(autoShim));
     } finally {
       rmSync(tempRoot, { recursive: true, force: true });
     }

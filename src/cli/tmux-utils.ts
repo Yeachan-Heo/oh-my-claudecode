@@ -345,22 +345,24 @@ export function buildTmuxShellCommandWithEnv(
   command: string,
   args: string[],
   envVars: Record<string, string>,
+  unsetVars: string[] = [],
 ): string {
   const envEntries = Object.entries(envVars);
-  if (envEntries.length === 0) {
+  if (envEntries.length === 0 && unsetVars.length === 0) {
     return buildTmuxShellCommand(command, args);
   }
 
   if (isNativeWindowsShell()) {
-    const envPrefix = envEntries
-      .map(([key, value]) => `set "${key}=${escapeForCmdSet(value)}"`)
-      .join(' && ');
+    const envPrefix = [
+      ...unsetVars.map((key) => `set "${key}="`),
+      ...envEntries.map(([key, value]) => `set "${key}=${escapeForCmdSet(value)}"`),
+    ].join(' && ');
     return `${envPrefix} && ${buildTmuxShellCommand(command, args)}`;
   }
 
   return buildTmuxShellCommand(
     'env',
-    [...envEntries.map(([key, value]) => `${key}=${value}`), command, ...args],
+    [...unsetVars.flatMap((key) => ['-u', key]), ...envEntries.map(([key, value]) => `${key}=${value}`), command, ...args],
   );
 }
 

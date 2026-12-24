@@ -15,4 +15,3 @@ export function formatTokenCount(tokens) {
         return `${(tokens / 1000).toFixed(1)}k`;
     return `${(tokens / 1000000).toFixed(2)}M`;
 }
-//# sourceMappingURL=formatting.js.map

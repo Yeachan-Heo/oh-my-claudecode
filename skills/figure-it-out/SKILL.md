@@ -32,17 +32,30 @@ artifact.
 
 ## Design workflow
 
-1. **Objective**: one sentence, executable by a stranger with no chat
-   access. Name the deliverable and the done-check.
-2. **Steps**: decompose until each step ends in a check a command can
-   verify. A step whose exit cannot be checked is two steps, or a guess.
-3. **Verification**: for each step, the exact command and the expected
-   observable. For the whole playbook, the final evidence that says done.
-4. **Failure handling**: for each step, what to do when its check fails —
-   retry, rollback, or stop-and-report. Improvisation under failure is where
-   playbooks die; write the branch.
-5. **Dry-run** the playbook once end to end on the real task, fixing the
-   playbook where reality disagreed, not the other way around.
+1. **Frame.** State a falsifiable done predicate, quantified scope and effort,
+   known blockers, and a scope ceiling. Choose rigor by risk: irreversible
+   decisions and wide impact need stronger checks than reversible local edits.
+   Present the framing before a long run and state its checkpoint.
+2. **Capture a baseline.** Build or reuse the rerunnable check before changing
+   the product. Record the pre-change value and observation method. Separate
+   pre-existing failures from failures introduced by this work.
+3. **Sequence risk first.** Put the riskiest unknown first, then decompose into
+   independently verifiable units. For each, name the hypothesis, exact command,
+   expected observable, and failure branch: retry within a bound, revert owned
+   edits, or stop and report. Use existing workflows where they fit. Parallelize
+   only independent units with exclusive writes and account for handoff costs.
+4. **Run the experiment loop.** State the hypothesis, make the smallest change,
+   measure against the predicate on the real artifact, then keep or revert.
+   Check each unit before the next. If a gate passes suspiciously easily,
+   inspect the observation method. Correct a wrong gate in its own change,
+   not by routing around it. Delegated output needs a separate judge; an
+   author's self-report is not approval.
+5. **Dry-run and verify.** Run the playbook end to end on the real task. Fix
+   the procedure where reality disagrees. Check the whole against the original
+   done predicate, not just the presence of a script or a passing syntax check.
+   Record `VERIFIED`, `NOT VERIFIED`, or `INCONCLUSIVE` with commands and actual
+   results. Inconclusive is not a pass. State untested scope and remaining
+   blockers. This workflow grants no permission for billed model/API evals.
 
 ## Storage and validation
 

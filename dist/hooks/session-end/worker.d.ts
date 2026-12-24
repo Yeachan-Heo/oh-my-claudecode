@@ -10,4 +10,3 @@ export declare function executeSessionEndAction(name: SessionEndActionName, payl
 export declare function processSessionEndWorker(payload: SessionEndWorkerPayload): Promise<void>;
 /** Bounded fair SessionStart recovery based on durable tickets, not a directory page. */
 export declare function reconcileSessionEndJobs(directory: string, sessionIds?: readonly string[]): void;
-//# sourceMappingURL=worker.d.ts.map

@@ -7,4 +7,3 @@
  * Ported from oh-my-opencode's boulder-state.
  */
 export {};
-//# sourceMappingURL=types.js.map

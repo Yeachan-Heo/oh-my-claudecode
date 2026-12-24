@@ -18,4 +18,3 @@ export declare function renderProgressEvent(event: RuntimeProgressEvent): string
  */
 export declare function createAsciiProgressReporter(out?: WriteSink): ProgressReporter;
 export {};
-//# sourceMappingURL=progress.d.ts.map

@@ -6,7 +6,7 @@
  * oversized pages, and structural contradictions.
  */
 import { DEFAULT_WIKI_CONFIG, } from './types.js';
-import { readAllPages, appendLog, } from './storage.js';
+import { readAllPages, appendLog, resolveStoredLinks, } from './storage.js';
 /**
  * Run health checks on the wiki.
  *
@@ -25,11 +25,12 @@ import { readAllPages, appendLog, } from './storage.js';
 export function lintWiki(root, config = DEFAULT_WIKI_CONFIG) {
     const pages = readAllPages(root);
     const issues = [];
-    const pageFilenames = new Set(pages.map(p => p.filename));
+    const pagesByFilename = new Map(pages.map(p => [p.filename, p]));
+    const linksByFilename = new Map(pages.map(p => [p.filename, resolveStoredLinks(p, filename => pagesByFilename.get(filename))]));
     // Build incoming link map
     const incomingLinks = new Map();
     for (const page of pages) {
-        for (const link of page.frontmatter.links) {
+        for (const link of linksByFilename.get(page.filename)) {
             if (!incomingLinks.has(link))
                 incomingLinks.set(link, new Set());
             incomingLinks.get(link).add(page.filename);
@@ -59,8 +60,8 @@ export function lintWiki(root, config = DEFAULT_WIKI_CONFIG) {
             });
         }
         // 3. Broken cross-references — links to non-existent pages
-        for (const link of page.frontmatter.links) {
-            if (!pageFilenames.has(link)) {
+        for (const link of linksByFilename.get(page.filename)) {
+            if (!pagesByFilename.has(link)) {
                 issues.push({
                     page: page.filename,
                     severity: 'error',
@@ -163,4 +164,3 @@ function detectStructuralContradictions(pages, issues) {
         }
     }
 }
-//# sourceMappingURL=lint.js.map

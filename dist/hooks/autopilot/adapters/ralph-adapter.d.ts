@@ -12,4 +12,3 @@
 import type { PipelineStageAdapter } from '../pipeline-types.js';
 export declare const RALPH_COMPLETION_SIGNAL = "PIPELINE_RALPH_COMPLETE";
 export declare const ralphAdapter: PipelineStageAdapter;
-//# sourceMappingURL=ralph-adapter.d.ts.map

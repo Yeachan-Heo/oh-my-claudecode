@@ -8,13 +8,19 @@
  *
  * This ensures no critical information is lost during context window compaction.
  */
-import { existsSync, readFileSync, writeFileSync, mkdirSync, readdirSync, statSync, } from "fs";
-import { promises as fsPromises } from "fs";
+import { closeSync, existsSync, openSync, readFileSync, readSync, writeFileSync, mkdirSync, readdirSync, statSync, } from "fs";
+import { createHash } from "crypto";
 import { join } from "path";
 import { getOmcRoot } from '../../lib/worktree-paths.js';
-import { initJobDb, getActiveJobs, getRecentJobs, getJobStats } from '../../lib/job-state-db.js';
+import { readModeState } from '../../lib/mode-state-io.js';
 import { findPrdPath, getPrdStatus, readPrdFromPath } from '../ralph/prd.js';
 import { readBoulderState, getPlanProgress } from '../../features/boulder-state/index.js';
+import { loadContextText } from '../../../scripts/lib/context-text-loader.mjs';
+import { maskJevState } from '../../../scripts/lib/jev-state-mask.mjs';
+import { readAgentList } from '../../lib/task-list-read.js';
+import { isTaskIncomplete, readTaskFiles } from '../todo-continuation/index.js';
+import { dispatchNotificationInBackground } from '../background-notifications.js';
+import { getNotificationConfig, isCompactionEventSwitchedOn } from '../../notifications/config.js';
 // ============================================================================
 // Constants
 // ============================================================================
@@ -24,8 +30,8 @@ const CHECKPOINT_DIR = "checkpoints";
 // ============================================================================
 /**
  * Per-directory in-flight compaction promises.
- * When a compaction is already running for a directory, new callers
- * await the existing promise instead of running concurrently.
+ * Callers in the same session share the result. Other sessions wait for
+ * it to settle before producing their own checkpoint.
  * This prevents race conditions when multiple subagent results
  * arrive simultaneously (ultrawork/team).
  */
@@ -95,56 +101,58 @@ export async function exportWisdomToNotepad(directory) {
 /**
  * Save summary of active modes
  */
-export async function saveModeSummary(directory) {
-    const stateDir = join(getOmcRoot(directory), "state");
+export async function saveModeSummary(directory, sessionId) {
     const modes = {};
-    const stateFiles = [
-        {
-            file: "autopilot-state.json",
-            key: "autopilot",
-            extract: (s) => s.active
-                ? { phase: s.phase || "unknown", originalIdea: s.originalIdea || "" }
-                : null,
-        },
-        {
-            file: "ralph-state.json",
-            key: "ralph",
-            extract: (s) => s.active
-                ? {
-                    iteration: s.iteration || 0,
-                    prompt: s.originalPrompt || s.prompt || "",
-                }
-                : null,
-        },
-    ];
-    const reads = stateFiles.map(async (config) => {
-        const path = join(stateDir, config.file);
-        try {
-            const content = await fsPromises.readFile(path, "utf-8");
-            const state = JSON.parse(content);
-            const extracted = config.extract(state);
-            return extracted ? { key: config.key, value: extracted } : null;
-        }
-        catch (error) {
-            if (error.code === "ENOENT") {
-                return null;
-            }
-            console.error(`[PreCompact] Error reading ${config.file}:`, error);
-            return null;
-        }
+    const autopilot = readModeState("autopilot", directory, sessionId, (error) => {
+        console.error("[PreCompact] Error reading autopilot-state.json:", error);
     });
-    const results = await Promise.all(reads);
-    for (const result of results) {
-        if (result) {
-            modes[result.key] = result.value;
-        }
+    if (autopilot?.active) {
+        modes.autopilot = {
+            phase: autopilot.phase || autopilot.current_phase || "unknown",
+            originalIdea: autopilot.originalIdea || "",
+        };
+    }
+    const ralph = readModeState("ralph", directory, sessionId, (error) => console.error("[PreCompact] Error reading ralph-state.json:", error));
+    if (ralph?.active) {
+        modes.ralph = {
+            iteration: ralph.iteration || 0,
+            prompt: ralph.originalPrompt || ralph.prompt || "",
+        };
     }
     return modes;
 }
 /**
- * Read TODO counts from todos.json
+ * Read TODO counts. The main list of the task list (items without a task id, OMC_TASK_LIST=1) and the native task store of the
+ * session count first: a native task is completed, or pending or in progress while it is incomplete. Without any task, the
+ * todos.json files count.
  */
-function readTodoSummary(directory) {
+async function readTodoSummary(directory, sessionId) {
+    const summary = { pending: 0, in_progress: 0, completed: 0 };
+    if (sessionId) {
+        const record = await readAgentList(directory, sessionId);
+        for (const item of record?.items ?? []) {
+            if (item.id !== undefined)
+                continue; // a mirror of a native task: counted from the store below
+            if (item.status === 'pending')
+                summary.pending++;
+            else if (item.status === 'in_progress')
+                summary.in_progress++;
+            else if (item.status === 'completed')
+                summary.completed++;
+        }
+        for (const task of readTaskFiles(sessionId)) {
+            if (task.status === 'completed')
+                summary.completed++;
+            else if (isTaskIncomplete(task)) {
+                if (task.status === 'pending')
+                    summary.pending++;
+                else
+                    summary.in_progress++;
+            }
+        }
+        if (summary.pending + summary.in_progress + summary.completed > 0)
+            return summary;
+    }
     const todoPaths = [
         join(directory, ".claude", "todos.json"),
         join(getOmcRoot(directory), "state", "todos.json"),
@@ -170,44 +178,6 @@ function readTodoSummary(directory) {
         }
     }
     return { pending: 0, in_progress: 0, completed: 0 };
-}
-/**
- * Get summary of active and recent background jobs from SQLite DB
- * Queries .omc/state/jobs.db for Codex/Gemini job statuses
- */
-async function getActiveJobsSummary(directory) {
-    try {
-        const dbReady = await initJobDb(directory);
-        if (!dbReady) {
-            return { activeJobs: [], recentJobs: [], stats: null };
-        }
-        const active = getActiveJobs(undefined, directory);
-        const recent = getRecentJobs(undefined, 5 * 60 * 1000, directory); // Last 5 minutes
-        // Filter recent to only completed/failed (not active ones which are already listed)
-        const recentCompleted = recent.filter(j => j.status === 'completed' || j.status === 'failed');
-        const stats = getJobStats(directory);
-        return {
-            activeJobs: active.map(j => ({
-                jobId: j.jobId,
-                provider: j.provider,
-                model: j.model,
-                agentRole: j.agentRole,
-                spawnedAt: j.spawnedAt,
-            })),
-            recentJobs: recentCompleted.slice(0, 10).map(j => ({
-                jobId: j.jobId,
-                provider: j.provider,
-                status: j.status,
-                agentRole: j.agentRole,
-                completedAt: j.completedAt,
-            })),
-            stats,
-        };
-    }
-    catch (error) {
-        console.error('[PreCompact] Error reading job state DB:', error);
-        return { activeJobs: [], recentJobs: [], stats: null };
-    }
 }
 /**
  * Collect durable plan anchors (issue #3730).
@@ -264,33 +234,145 @@ export function collectPlanRefs(directory, sessionId) {
     }
     return Object.keys(refs).length > 0 ? refs : undefined;
 }
+// OMC_JEV_CHECKPOINT=active: the current work of the checkpoint, read from the tail of the transcript: the last user request, the last tool
+// call and up to five recent file paths. Every text goes through maskJevState, the mask of the Jev points; a text it cannot mask completely is
+// dropped (fail closed).
+const CURRENT_WORK_CHARS = 200;
+const CURRENT_WORK_WHERE_CHARS = 120;
+const CURRENT_WORK_FILES = 5;
+const CURRENT_WORK_TAIL_BYTES = 64 * 1024;
+const CURRENT_WORK_FILE_TOOLS = new Set(["Edit", "Write", "MultiEdit", "NotebookEdit", "Read"]);
+const currentWorkMeta = (text) => /^(<system-reminder>|<task-notification>|\[SYSTEM NOTIFICATION)/i.test(text.trim());
+const currentWorkClip = (text, max) => {
+    const one = text.replace(/\s+/g, " ").trim();
+    return one.length > max ? one.slice(0, max - 1) + "…" : one;
+};
+// The Jev state mask of one text; "" when it cannot mask the text completely (it throws), so the text is left out.
+function currentWorkMask(text) {
+    try {
+        const masked = maskJevState(text);
+        return typeof masked === "string" ? masked : "";
+    }
+    catch {
+        return "";
+    }
+}
+function currentWorkPathOf(input) {
+    if (typeof input.file_path === "string" && input.file_path)
+        return input.file_path;
+    if (typeof input.notebook_path === "string" && input.notebook_path)
+        return input.notebook_path;
+    return undefined;
+}
+/**
+ * Read the current work from the last 64 KiB of the transcript (OMC_JEV_CHECKPOINT=active).
+ */
+export function collectCurrentWork(transcriptPath) {
+    try {
+        if (!transcriptPath || !existsSync(transcriptPath))
+            return undefined;
+        const stat = statSync(transcriptPath);
+        if (!stat.isFile() || stat.size <= 0)
+            return undefined;
+        const fd = openSync(transcriptPath, "r");
+        let tail;
+        try {
+            const size = Math.min(stat.size, CURRENT_WORK_TAIL_BYTES);
+            const buf = Buffer.alloc(size);
+            const read = readSync(fd, buf, 0, size, stat.size - size);
+            tail = buf.toString("utf8", 0, read);
+        }
+        finally {
+            closeSync(fd);
+        }
+        const rows = tail.split("\n").filter((row) => row.length > 0).reverse();
+        let lastUserMessage;
+        let lastToolCall;
+        const recentFiles = [];
+        for (const row of rows) {
+            if (lastUserMessage !== undefined && lastToolCall !== undefined && recentFiles.length >= CURRENT_WORK_FILES)
+                break;
+            let entry;
+            try {
+                entry = JSON.parse(row);
+            }
+            catch {
+                continue;
+            }
+            const message = entry?.message;
+            const content = message?.content;
+            const blocks = typeof content === "string" ? [{ type: "text", text: content }] : Array.isArray(content) ? content : [];
+            if (lastUserMessage === undefined && entry?.isMeta !== true && message?.role === "user") {
+                const text = blocks
+                    .flatMap((b) => (b?.type === "text" && typeof b.text === "string" && b.text.length > 0 && !currentWorkMeta(b.text) ? [b.text] : []))
+                    .join(" ")
+                    .trim();
+                if (text)
+                    lastUserMessage = currentWorkClip(currentWorkMask(text), CURRENT_WORK_CHARS);
+            }
+            if (Array.isArray(content)) {
+                for (const block of blocks) {
+                    if (block?.type !== "tool_use" || !block.name)
+                        continue;
+                    const name = String(block.name);
+                    const input = (block.input && typeof block.input === "object" ? block.input : {});
+                    const file = currentWorkPathOf(input);
+                    if (lastToolCall === undefined) {
+                        const raw = file ?? String(input.command ?? input.pattern ?? input.url ?? "");
+                        const where = currentWorkClip(currentWorkMask(raw), CURRENT_WORK_WHERE_CHARS);
+                        lastToolCall = { tool: name, ...(where ? { where } : {}) };
+                    }
+                    if (file !== undefined && CURRENT_WORK_FILE_TOOLS.has(name) && recentFiles.length < CURRENT_WORK_FILES) {
+                        const path = currentWorkMask(file);
+                        if (path && !recentFiles.includes(path))
+                            recentFiles.push(path);
+                    }
+                }
+            }
+        }
+        const work = {};
+        if (lastUserMessage)
+            work.last_user_message = lastUserMessage;
+        if (lastToolCall !== undefined)
+            work.last_tool_call = lastToolCall;
+        if (recentFiles.length > 0)
+            work.recent_files = recentFiles;
+        return Object.keys(work).length > 0 ? work : undefined;
+    }
+    catch (error) {
+        console.error("[PreCompact] Error collecting current work:", error);
+        return undefined;
+    }
+}
 /**
  * Create a compact checkpoint
+ * `extra.currentWorkActive` adds the current_work block read from `extra.transcriptPath` (OMC_JEV_CHECKPOINT=active).
  */
-export async function createCompactCheckpoint(directory, trigger, sessionId) {
-    const activeModes = await saveModeSummary(directory);
-    const todoSummary = readTodoSummary(directory);
-    const jobsSummary = await getActiveJobsSummary(directory);
+export async function createCompactCheckpoint(directory, trigger, sessionId, extra) {
+    const activeModes = await saveModeSummary(directory, sessionId);
+    const todoSummary = await readTodoSummary(directory, sessionId);
     const planRefs = collectPlanRefs(directory, sessionId);
-    return {
+    const checkpoint = {
         created_at: new Date().toISOString(),
         session_id: sessionId,
         trigger,
         active_modes: activeModes,
         todo_summary: todoSummary,
         wisdom_exported: false,
-        background_jobs: {
-            active: jobsSummary.activeJobs,
-            recent: jobsSummary.recentJobs,
-            stats: jobsSummary.stats,
-        },
         plan_refs: planRefs,
     };
+    if (extra?.currentWorkActive)
+        checkpoint.current_work = collectCurrentWork(extra.transcriptPath);
+    return checkpoint;
 }
+// With the cleaning writer a quoted mode prompt is one cleaned line of at most this many characters.
+const MAX_MODE_PROMPT_CHARS = 500;
 /**
  * Format checkpoint summary for context injection
+ * Without `cleaner` the summary quotes the mode prompts as they are.
  */
-export function formatCompactSummary(checkpoint) {
+export function formatCompactSummary(checkpoint, cleaner) {
+    const quote = (text) => cleaner ? cleaner.cleanHostText(text, MAX_MODE_PROMPT_CHARS) : text;
     const lines = [
         "# PreCompact Checkpoint",
         "",
@@ -306,12 +388,12 @@ export function formatCompactSummary(checkpoint) {
         if (checkpoint.active_modes.autopilot) {
             const ap = checkpoint.active_modes.autopilot;
             lines.push(`- **Autopilot** (Phase: ${ap.phase})`);
-            lines.push(`  Original Idea: ${ap.originalIdea}`);
+            lines.push(`  Original Idea: ${quote(ap.originalIdea)}`);
         }
         if (checkpoint.active_modes.ralph) {
             const ralph = checkpoint.active_modes.ralph;
             lines.push(`- **Ralph** (Iteration: ${ralph.iteration})`);
-            lines.push(`  Prompt: ${ralph.prompt}`);
+            lines.push(`  Prompt: ${quote(ralph.prompt)}`);
         }
         lines.push("");
     }
@@ -389,14 +471,21 @@ export function formatCompactSummary(checkpoint) {
 async function doProcessPreCompact(input) {
     const directory = input.cwd;
     // Create checkpoint
-    const checkpoint = await createCompactCheckpoint(directory, input.trigger, input.session_id);
+    const checkpoint = await createCompactCheckpoint(directory, input.trigger, input.session_id, {
+        transcriptPath: input.transcript_path,
+        currentWorkActive: process.env.OMC_JEV_CHECKPOINT === "active",
+    });
     // Export wisdom
     const { wisdom, exported } = await exportWisdomToNotepad(directory);
     checkpoint.wisdom_exported = exported;
     // Save checkpoint
     const checkpointPath = getCheckpointPath(directory);
     const timestamp = new Date().toISOString().replace(/[:.]/g, "-");
-    const checkpointFile = join(checkpointPath, `checkpoint-${timestamp}.json`);
+    // Keep different sessions' snapshots distinct even when saved in the same millisecond.
+    const stamp = input.session_id
+        ? `${timestamp}-${createHash("sha256").update(input.session_id).digest("hex").slice(0, 16)}`
+        : timestamp;
+    const checkpointFile = join(checkpointPath, `checkpoint-${stamp}.json`);
     try {
         writeFileSync(checkpointFile, JSON.stringify(checkpoint, null, 2), "utf-8");
     }
@@ -405,7 +494,7 @@ async function doProcessPreCompact(input) {
     }
     // Save wisdom separately if exported
     if (exported && wisdom) {
-        const wisdomFile = join(checkpointPath, `wisdom-${timestamp}.md`);
+        const wisdomFile = join(checkpointPath, `wisdom-${stamp}.md`);
         try {
             writeFileSync(wisdomFile, wisdom, "utf-8");
         }
@@ -413,8 +502,19 @@ async function doProcessPreCompact(input) {
             console.error("[PreCompact] Error saving wisdom:", error);
         }
     }
-    // Format summary for context injection
-    const summary = formatCompactSummary(checkpoint);
+    // Notify the start of the compaction. Off by default: the switch is checked here, so with it off no
+    // child is spawned. The child keeps this hook's output empty.
+    if (process.env.OMC_NOTIFY !== "0" &&
+        isCompactionEventSwitchedOn(getNotificationConfig(), "compact-start")) {
+        dispatchNotificationInBackground("compact-start", {
+            sessionId: input.session_id,
+            projectPath: directory,
+            profileName: process.env.OMC_NOTIFY_PROFILE,
+            compactTrigger: input.trigger,
+        });
+    }
+    // Format summary for context injection. The cleaning module is loaded only with OMC_CONTEXT_TEXT_SANITIZE on.
+    const summary = formatCompactSummary(checkpoint, await loadContextText());
     // Note: hookSpecificOutput only supports PreToolUse, UserPromptSubmit, PostToolUse
     // Use systemMessage for custom hook events like PreCompact
     return {
@@ -426,20 +526,21 @@ async function doProcessPreCompact(input) {
  * Main handler for PreCompact hook.
  *
  * Uses a per-directory mutex to prevent concurrent compaction.
- * When multiple subagent results arrive simultaneously (ultrawork/team),
- * only the first call runs the compaction; subsequent calls await
- * the in-flight result. This fixes issue #453.
+ * Overlapping calls in a single session share the first result (issue #453).
+ * Each other session waits its turn to write and receive its own snapshot.
  */
 export async function processPreCompact(input) {
     const directory = input.cwd;
-    // If compaction is already in progress for this directory, coalesce
     const inflight = inflightCompactions.get(directory);
     if (inflight) {
         const depth = (compactionQueueDepth.get(directory) ?? 0) + 1;
         compactionQueueDepth.set(directory, depth);
         try {
-            // Await the existing compaction result
-            return await inflight;
+            if (inflight.sessionId === input.session_id) {
+                return await inflight.promise;
+            }
+            // A different session's failed compaction does not block this one.
+            await inflight.promise.catch(() => { });
         }
         finally {
             const current = compactionQueueDepth.get(directory) ?? 1;
@@ -450,10 +551,11 @@ export async function processPreCompact(input) {
                 compactionQueueDepth.set(directory, current - 1);
             }
         }
+        return processPreCompact(input);
     }
     // No in-flight compaction — run it and register the promise
     const compactionPromise = doProcessPreCompact(input);
-    inflightCompactions.set(directory, compactionPromise);
+    inflightCompactions.set(directory, { sessionId: input.session_id, promise: compactionPromise });
     try {
         return await compactionPromise;
     }
@@ -479,4 +581,3 @@ export function getCompactionQueueDepth(directory) {
 // Exports
 // ============================================================================
 export default processPreCompact;
-//# sourceMappingURL=index.js.map

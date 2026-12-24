@@ -63,4 +63,3 @@ export declare const NO_CHECKS_FIRST_SIGHTING_REASON = "no checks configured \u2
  * ready with the head SHA as proof.
  */
 export declare function decideWatchVerdict(rawFacts: WatchPrFacts, options: WatchOptions): WatchVerdict;
-//# sourceMappingURL=policy.d.ts.map

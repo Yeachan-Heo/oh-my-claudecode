@@ -17,4 +17,3 @@ export interface InjectedPathsData {
     /** Timestamp of last update */
     updatedAt: number;
 }
-//# sourceMappingURL=types.d.ts.map

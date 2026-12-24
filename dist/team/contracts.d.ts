@@ -11,4 +11,3 @@ export declare const TEAM_EVENT_TYPES: readonly ["task_completed", "task_failed"
 export type TeamEventType = (typeof TEAM_EVENT_TYPES)[number];
 export declare const TEAM_TASK_APPROVAL_STATUSES: readonly ["pending", "approved", "rejected"];
 export type TeamTaskApprovalStatus = (typeof TEAM_TASK_APPROVAL_STATUSES)[number];
-//# sourceMappingURL=contracts.d.ts.map

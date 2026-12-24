@@ -94,4 +94,3 @@ export declare function listMissionBoardSessionIds(directory: string): string[];
  */
 export declare function mergeMissionBoardStates(states: MissionBoardState[], rawConfig?: MissionBoardConfig): MissionBoardState;
 export declare function renderMissionBoard(state: MissionBoardState | null, rawConfig?: MissionBoardConfig): string[];
-//# sourceMappingURL=mission-board.d.ts.map

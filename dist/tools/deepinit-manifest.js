@@ -372,4 +372,3 @@ export const deepinitManifestTool = {
         }
     },
 };
-//# sourceMappingURL=deepinit-manifest.js.map

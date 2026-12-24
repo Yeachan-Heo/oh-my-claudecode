@@ -38,4 +38,3 @@ Use this instead of Bash heredocs when you need:
 // Re-export types for convenience
 export * from './types.js';
 export { pythonReplSchema, pythonReplHandler } from './tool.js';
-//# sourceMappingURL=index.js.map

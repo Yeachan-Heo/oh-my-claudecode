@@ -126,4 +126,3 @@ export declare function createHudWatchPane(cwd: string, hudCmd: string): string 
  * Kill tmux pane by ID
  */
 export declare function killTmuxPane(paneId: string): void;
-//# sourceMappingURL=tmux-utils.d.ts.map

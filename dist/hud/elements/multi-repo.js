@@ -214,4 +214,3 @@ export function renderMultiRepo(cwd) {
         ` ${dim('repos:')}${cyan(String(info.subrepoCount))}` +
         sessionsPart);
 }
-//# sourceMappingURL=multi-repo.js.map

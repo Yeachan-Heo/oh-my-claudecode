@@ -4,6 +4,7 @@ export interface SessionSearchCommandOptions {
     session?: string;
     since?: string;
     project?: string;
+    workspaceOnly?: boolean;
     json?: boolean;
     caseSensitive?: boolean;
     context?: number;
@@ -15,4 +16,3 @@ interface LoggerLike {
 export declare function formatSessionSearchReport(report: SessionHistorySearchReport): string;
 export declare function sessionSearchCommand(query: string, options: SessionSearchCommandOptions, logger?: LoggerLike): Promise<SessionHistorySearchReport>;
 export {};
-//# sourceMappingURL=session-search.d.ts.map

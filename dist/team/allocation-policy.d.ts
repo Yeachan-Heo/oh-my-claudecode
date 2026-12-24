@@ -31,4 +31,3 @@ export interface AllocationResult {
  * When the pool is mixed, tasks are scored by role match + load penalty.
  */
 export declare function allocateTasksToWorkers(tasks: TaskAllocationInput[], workers: WorkerAllocationInput[]): AllocationResult[];
-//# sourceMappingURL=allocation-policy.d.ts.map

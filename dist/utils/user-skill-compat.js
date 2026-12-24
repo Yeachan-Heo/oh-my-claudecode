@@ -102,4 +102,3 @@ export function syncOmcLearnedUserSkillsForClaudeCode() {
     }
     return synced;
 }
-//# sourceMappingURL=user-skill-compat.js.map

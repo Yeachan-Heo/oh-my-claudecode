@@ -14,4 +14,3 @@ export function integerOption(min, max = Number.MAX_SAFE_INTEGER) {
         return parsed;
     };
 }
-//# sourceMappingURL=integer-option.js.map

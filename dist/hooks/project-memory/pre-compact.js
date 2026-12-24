@@ -58,4 +58,3 @@ export async function processPreCompact(input) {
         return { continue: true };
     }
 }
-//# sourceMappingURL=pre-compact.js.map

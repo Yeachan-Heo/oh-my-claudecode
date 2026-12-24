@@ -60,4 +60,3 @@ export interface RunStatusOutcome {
 }
 /** Derives the status of one run. Read-only: nothing on disk is created or changed. */
 export declare function readRunStatus(options: RunStatusOptions): RunStatusOutcome;
-//# sourceMappingURL=run-status.d.ts.map

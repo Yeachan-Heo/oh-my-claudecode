@@ -40,4 +40,3 @@ export declare function shouldRescan(memory: ProjectMemory): boolean;
  * Delete the project memory file (force rescan)
  */
 export declare function deleteProjectMemory(projectRoot: string): Promise<void>;
-//# sourceMappingURL=storage.d.ts.map

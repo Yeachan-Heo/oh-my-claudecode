@@ -19,15 +19,31 @@
  *     in its own journal, so a forged decision file can only flip a
  *     human-approval node, exactly like typing y at the stdin prompt
  */
-import type { ApprovalRequest, HumanApprovalPrompter } from "./types.js";
+import type { GraphHumanAskField } from "../types.js";
+import type { ApprovalRequest, HumanApprovalPrompter, HumanAskPrompter, HumanAskRequest } from "./types.js";
 type Decision = "approved" | "denied";
 /** Persisted pending-request artifact (one per activation). */
 export interface PendingApprovalRecord {
+    readonly kind: "approval" | "answer";
     readonly run_id: string;
     readonly node_id: string;
     readonly activation_id: string;
     readonly prompt_text: string;
     readonly created_at: string;
+    /** Human-ask only: when the question expires (ISO 8601). */
+    readonly deadline_at?: string;
+    /** Human-ask only: the answer fields and the names of published filepath fields. */
+    readonly fields?: readonly GraphHumanAskField[];
+    readonly publish?: readonly string[];
+    /** Human-ask only: the runner's project root, whose real path bounds the files an answer may name. */
+    readonly project_root?: string;
+}
+/** Decision artifact carrying a human-ask answer (`kind: "answer"`). */
+export interface AnswerDecisionRecord {
+    readonly kind: "answer";
+    readonly answer: unknown;
+    readonly decided_at: string;
+    readonly decided_by?: string;
 }
 /** Persisted decision artifact (one per activation). */
 export interface ApprovalDecisionRecord {
@@ -37,6 +53,7 @@ export interface ApprovalDecisionRecord {
 }
 /** One row surfaced by listPendingApprovals / `omc graph approvals list`. */
 export interface PendingApprovalEntry {
+    readonly kind: "approval" | "answer";
     readonly run_id: string;
     readonly activation_id: string;
     readonly node_id: string;
@@ -64,7 +81,7 @@ export interface RemoteApprovalGateOptions {
  * Parse one decision artifact. Returns null for anything that is not a
  * well-formed decision — malformed files are ignored, never trusted.
  */
-export declare function parseDecisionArtifact(raw: string): ApprovalDecisionRecord | null;
+export declare function parseDecisionArtifact(raw: string): ApprovalDecisionRecord | AnswerDecisionRecord | null;
 /**
  * Create a remote approval gate. Each prompt persists a pending artifact,
  * fires the best-effort notifier once, then polls for a decision artifact
@@ -84,6 +101,36 @@ export declare function listPendingApprovals(runsRoot: string): PendingApprovalE
  * written into a directory nobody polls.
  */
 export declare function writeApprovalDecision(runsRoot: string, runId: string, activationId: string, decision: Decision, decidedBy?: string): ApprovalDecisionRecord;
+export interface HumanAskPrompterOptions {
+    readonly runsRoot: string;
+    readonly runId: string;
+    /** Source paths of filepath answers are resolved against this project root. */
+    readonly projectRoot: string;
+    /** Best-effort delivery hook for a new question; errors are swallowed. */
+    readonly notifier?: (request: HumanAskRequest, record: PendingApprovalRecord) => void | Promise<void>;
+}
+/**
+ * File-backed human-ask gate. `open` writes the pending question once (a resumed
+ * run keeps the original `created_at` and deadline); `poll` returns only a
+ * decision that re-validates against the question's fields; `close` retires the
+ * pending file after the runner has committed the outcome.
+ */
+export declare function createHumanAskPrompter(options: HumanAskPrompterOptions): HumanAskPrompter;
+/**
+ * Record a person's answer to a pending question (`omc graph approvals answer`).
+ * The answer is checked against the question's fields before anything is
+ * written: a refused answer leaves no decision file and keeps the question open.
+ * Published files are copied into the run directory before the decision lands;
+ * when the decision then loses a race, those copies are removed again.
+ */
+export declare function writeHumanAnswer(options: {
+    readonly runsRoot: string;
+    readonly runId: string;
+    readonly activationId: string;
+    readonly input: unknown;
+    readonly projectRoot: string;
+    readonly decidedBy?: string;
+}): AnswerDecisionRecord;
 /**
  * Remove a run's pending artifacts (best-effort housekeeping).
  *
@@ -94,4 +141,3 @@ export declare function writeApprovalDecision(runsRoot: string, runId: string, a
  */
 export declare function prunePendingApprovals(runsRoot: string, runId: string): void;
 export {};
-//# sourceMappingURL=remote-approval.d.ts.map

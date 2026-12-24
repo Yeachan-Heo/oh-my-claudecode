@@ -9,7 +9,7 @@ import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import process from 'node:process';
-import { setTimeout } from 'node:timers';
+import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath, URL } from 'node:url';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 
@@ -111,7 +111,7 @@ async function waitForPointLines(context, point) {
   const deadline = Date.now() + 15_000;
   let lines = pointLines(context, point);
   while (lines.length === 0 && Date.now() < deadline) {
-    await new Promise((resolve) => setTimeout(resolve, 50));
+    await delay(50);
     lines = pointLines(context, point);
   }
   return lines;
@@ -133,11 +133,9 @@ function initGitWithChange(context) {
 const CASES = [
   {
     hook: 'keyword-detector.mjs',
-    point: 'intent',
-    input: (cwd) => ({ cwd, session_id: 'session-kd', prompt: '/oh-my-claudecode:intent Describe the problem.' }),
+    point: 'skill-trigger',
+    input: (cwd) => ({ cwd, session_id: 'session-kd', prompt: '/oh-my-claudecode:ralph fix the regression.' }),
     ids: { session_id: 'session-kd' },
-    // The answer is unused without the intent apply opt-in, so the judgment runs detached: its line records the shadow spawn mode.
-    mode: 'shadow',
   },
   {
     hook: 'pre-tool-enforcer.mjs',
@@ -169,6 +167,7 @@ const CASES = [
   {
     hook: 'persistent-mode.mjs',
     point: 'learner-extraction',
+    env: { OMC_JEV_LEARNER_HINT: '1' },
     input: (cwd) => ({ cwd, session_id: 'session-pm', last_assistant_message: 'The issue was a race condition. I fixed it with a lock.' }),
     ids: { session_id: 'session-pm' },
     mode: 'shadow',
@@ -176,6 +175,7 @@ const CASES = [
   {
     hook: 'code-simplifier.mjs',
     point: 'simplifier-trigger',
+    env: { OMC_JEV_SIMPLIFIER_APPLY: '1' },
     setup: initGitWithChange,
     input: (cwd) => ({ cwd, session_id: 'session-cs' }),
     ids: { session_id: 'session-cs' },
@@ -193,13 +193,13 @@ describe('hook scripts with OMC_JEV_LOG_CONTEXT=1', () => {
     expect(lines[0]).toMatchObject({ ...ids, cwd: context.cwd, request_id: expect.stringMatching(UUID), mode });
   }, 60_000);
 
-  it.each(CASES)('$hook prints the same output with every log option set as with none', async ({ hook, point, input, setup }) => {
+  it.each(CASES)('$hook prints the same output with every log option set as with none', async ({ hook, point, input, setup, env }) => {
     const ALL_OPTIONS = { OMC_JEV_LOG_CONTEXT: '1', OMC_JEV_APPLIED_LOG: '1', OMC_JEV_STATE_OMIT_IDS: '1', OMC_JEV_LOG_MAX_MB: '50' };
     const outputs = [];
     for (const options of [{}, ALL_OPTIONS]) {
       const context = makeContext();
       setup?.(context);
-      const stdout = await runHook(context, hook, input(context.cwd), point, options);
+      const stdout = await runHook(context, hook, input(context.cwd), point, { ...env, ...options });
       outputs.push(stdout.split(context.root).join('<root>').split(JSON.stringify(context.root).slice(1, -1)).join('<root>'));
     }
     expect(outputs[1]).toBe(outputs[0]);

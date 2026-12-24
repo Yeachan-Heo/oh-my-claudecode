@@ -58,4 +58,3 @@ export declare function runFactoryInit(options?: {
     cwd?: string;
     force?: boolean;
 }): FactoryInitResult;
-//# sourceMappingURL=factory.d.ts.map

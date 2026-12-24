@@ -99,4 +99,3 @@ export declare function formatLearningsForContext(directory: string): string;
  * Get full context injection for ralph
  */
 export declare function getProgressContext(directory: string): string;
-//# sourceMappingURL=progress.d.ts.map

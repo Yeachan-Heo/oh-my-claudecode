@@ -26,4 +26,3 @@ export declare function promoteLearning(candidate: PromotionCandidate, skillName
  * List learnings that could be promoted.
  */
 export declare function listPromotableLearnings(directory: string): string;
-//# sourceMappingURL=promotion.d.ts.map

@@ -7,4 +7,3 @@ export { buildHookRegistry, validateRegistryAgainstHooksJson, selectApplicableEn
 export { createHookDispatcher, type HookDispatcher, type DispatcherOptions, } from './dispatcher.js';
 export { isHookShadowEnabled, getShadowRegistry, resetShadowRegistryCache, decisionDigest, compareShadowExecution, runShadowObservation, appendShadowRecord, readShadowLog, summarizeShadowLog, clearShadowLog, SHADOW_LOG_MAX_RECORDS, } from './shadow.js';
 export { isDispatcherEnabled, isFamilyCutoverEnabled, shouldLoosenOrdinaryEnforcement, hookEventForType, recordDispatchTelemetry, readDispatchTelemetryTail, clearDispatchTelemetryForTests, telemetryPath, DISPATCH_TELEMETRY_MAX_RECORDS, DISPATCH_TELEMETRY_MAX_BYTES, type DispatchTelemetryRecord, } from './cutover.js';
-//# sourceMappingURL=index.d.ts.map

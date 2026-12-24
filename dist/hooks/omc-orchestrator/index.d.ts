@@ -122,4 +122,3 @@ export declare function createOmcOrchestratorHook(directory: string): {
      */
     getSingleTaskDirective: () => string;
 };
-//# sourceMappingURL=index.d.ts.map

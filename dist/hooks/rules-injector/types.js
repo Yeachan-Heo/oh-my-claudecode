@@ -7,4 +7,3 @@
  * Ported from oh-my-opencode's rules-injector hook.
  */
 export {};
-//# sourceMappingURL=types.js.map

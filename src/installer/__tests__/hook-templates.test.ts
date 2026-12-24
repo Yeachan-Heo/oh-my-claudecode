@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { beforeAll, describe, expect, it } from 'vitest';
 import { execFileSync } from 'child_process';
 import { copyFileSync, cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync, existsSync } from 'fs';
 import { readdirSync } from 'fs';
@@ -11,6 +11,14 @@ import { copyHookLibDir } from '../../__tests__/helpers/hook-lib.js';
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = dirname(__filename);
 const packageRoot = join(__dirname, '..', '..', '..');
+
+// Hooks with no project in their payload write state relative to cwd.
+let hookProject: string;
+beforeAll(() => {
+  hookProject = mkdtempSync(join(tmpdir(), 'omc-hook-project-'));
+  return () => rmSync(hookProject, { recursive: true, force: true });
+});
+
 const provisionedTemplatePaths = new Map<string, string>();
 function provisionedTemplatePath(scriptPath: string): string {
   if (!scriptPath.includes('/templates/hooks/')) return scriptPath;
@@ -37,7 +45,7 @@ const STALE_PIPELINE_SNIPPETS = [
 function runKeywordHook(scriptPath: string, prompt: string) {
   return JSON.parse(
     execFileSync('node', [provisionedTemplatePath(scriptPath)], {
-      cwd: packageRoot,
+      cwd: hookProject,
       input: JSON.stringify({ prompt }),
       encoding: 'utf-8',
     }),
@@ -46,7 +54,7 @@ function runKeywordHook(scriptPath: string, prompt: string) {
 
 function runPersistentModeHook(scriptPath: string, payload: Record<string, unknown>) {
   const output = execFileSync('node', [provisionedTemplatePath(scriptPath)], {
-    cwd: packageRoot,
+    cwd: hookProject,
     input: JSON.stringify(payload),
     encoding: 'utf-8',
   }).trim();
@@ -68,7 +76,7 @@ function runPreToolPayload(
 ) {
   return JSON.parse(
     execFileSync('node', [provisionedTemplatePath(scriptPath)], {
-      cwd: packageRoot,
+      cwd: hookProject,
       input: JSON.stringify(payload),
       encoding: 'utf-8',
       env: { ...process.env, ...env },
@@ -82,12 +90,37 @@ function runPreToolPayloadRaw(
   env: Record<string, string | undefined> = {},
 ): string {
   return execFileSync('node', [provisionedTemplatePath(scriptPath)], {
-    cwd: packageRoot,
+    cwd: hookProject,
     input: JSON.stringify(payload),
     encoding: 'utf-8',
     env: { ...process.env, ...env },
   }).trim();
 }
+
+describe('standalone keyword-detector answers the off-record command', () => {
+  const templatePath = join(packageRoot, 'templates', 'hooks', 'keyword-detector.mjs');
+
+  it('says with a systemMessage that the switch did not start, for off-record and on-record', () => {
+    expect(runKeywordHook(templatePath, 'omc: off-record').systemMessage).toContain('omc: off-record did not start');
+    expect(runKeywordHook(templatePath, 'omc: on-record').systemMessage).toContain('omc: on-record did not start');
+  });
+
+  it('control: an ordinary prompt gets no systemMessage', () => {
+    expect(runKeywordHook(templatePath, 'plain prompt').systemMessage).toBeUndefined();
+  });
+
+  it('gives the same notice when the hook is skipped with DISABLE_OMC=1', () => {
+    const out = JSON.parse(
+      execFileSync('node', [provisionedTemplatePath(templatePath)], {
+        cwd: hookProject,
+        input: JSON.stringify({ prompt: 'omc: off-record' }),
+        encoding: 'utf-8',
+        env: { ...process.env, DISABLE_OMC: '1' },
+      }),
+    ) as Record<string, unknown>;
+    expect(out.systemMessage).toContain('omc: off-record did not start');
+  });
+});
 
 describe('keyword-detector packaged artifacts', () => {
   it('does not ship stale pipeline keyword handling in installer templates', () => {
@@ -1129,12 +1162,6 @@ describe('pre-tool-use packaged artifacts', () => {
 
   it('resolves bundled skills and installed agents from the standalone config layout', () => {
     const sourceHookPath = join(packageRoot, 'templates', 'hooks', 'pre-tool-use.mjs');
-    const sourceConfigHelperPath = join(packageRoot, 'scripts', 'lib', 'config-dir.mjs');
-    const sourceStdinHelperPath = join(packageRoot, 'scripts', 'lib', 'stdin.mjs');
-    const sourceStateRootHelperPath = join(packageRoot, 'scripts', 'lib', 'state-root.mjs');
-    const sourceSkillEntitlementsPath = join(packageRoot, 'scripts', 'lib', 'skill-entitlements.mjs');
-    const sourceUtf8BomHelperPath = join(packageRoot, 'scripts', 'lib', 'utf8-bom.mjs');
-    const sourceWindowsSearchHelperPath = join(packageRoot, 'scripts', 'lib', 'windows-search.mjs');
     const configDir = mkdtempSync(join(tmpdir(), 'pre-tool-installed-layout-'));
     const fakeHome = mkdtempSync(join(tmpdir(), 'pre-tool-installed-home-'));
     const installedHookDir = join(configDir, 'hooks');
@@ -1145,12 +1172,7 @@ describe('pre-tool-use packaged artifacts', () => {
     mkdirSync(installedHookDir, { recursive: true });
     copyFileSync(sourceHookPath, installedHookPath);
     mkdirSync(join(installedHookDir, 'lib'), { recursive: true });
-    copyFileSync(sourceConfigHelperPath, join(installedHookDir, 'lib', 'config-dir.mjs'));
-    copyFileSync(sourceStdinHelperPath, join(installedHookDir, 'lib', 'stdin.mjs'));
-    copyFileSync(sourceStateRootHelperPath, join(installedHookDir, 'lib', 'state-root.mjs'));
-    copyFileSync(sourceSkillEntitlementsPath, join(installedHookDir, 'lib', 'skill-entitlements.mjs'));
-    copyFileSync(sourceUtf8BomHelperPath, join(installedHookDir, 'lib', 'utf8-bom.mjs'));
-    copyFileSync(sourceWindowsSearchHelperPath, join(installedHookDir, 'lib', 'windows-search.mjs'));
+    copyHookLibDir(join(installedHookDir, 'lib'));
     mkdirSync(installedSkillsDir, { recursive: true });
     writeFileSync(join(installedSkillsDir, 'SKILL.md'), '---\nname: ai-slop-cleaner\n---\nBundled skill.\n');
     mkdirSync(installedAgentsDir, { recursive: true });

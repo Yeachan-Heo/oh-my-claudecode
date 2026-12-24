@@ -9,4 +9,3 @@ export declare function hostPathToContainerPath(filePath: string, context: DevCo
 export declare function containerPathToHostPath(filePath: string, context: DevContainerContext | null | undefined): string;
 export declare function hostUriToContainerUri(uri: string, context: DevContainerContext | null | undefined): string;
 export declare function containerUriToHostUri(uri: string, context: DevContainerContext | null | undefined): string;
-//# sourceMappingURL=devcontainer.d.ts.map

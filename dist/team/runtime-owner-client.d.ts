@@ -71,4 +71,3 @@ export declare function setRuntimeOwnerDispatch(dispatch: RecoveryOwnerDispatch 
  */
 export declare function requestRuntimeOwnerRecovery(input: RecoverDeadWorkerOwnerInput): Promise<RecoverDeadWorkerV2Result>;
 export {};
-//# sourceMappingURL=runtime-owner-client.d.ts.map

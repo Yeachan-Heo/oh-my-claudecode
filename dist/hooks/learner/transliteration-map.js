@@ -48,4 +48,3 @@ export function expandTriggers(triggersLower) {
     }
     return Array.from(expanded);
 }
-//# sourceMappingURL=transliteration-map.js.map

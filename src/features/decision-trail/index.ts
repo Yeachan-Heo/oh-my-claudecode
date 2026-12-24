@@ -1,8 +1,11 @@
-import { appendFileSync, readFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { appendFileSync, existsSync, readFileSync } from 'node:fs';
+import { join, resolve } from 'node:path';
 import { withFileLock, lockPathFor } from '../../lib/file-lock.js';
-import { getOmcRoot } from '../../lib/worktree-paths.js';
+import { findWorkspaceRoot, getGitTopLevel, getOmcRoot, getProjectIdentifier, isSensitiveStateLocation } from '../../lib/worktree-paths.js';
 import { renderLedgerCell } from '../verification-ledger/ledger.js';
+import { hardenWindowsExeSearch } from '../../utils/windows-search.js';
+
+hardenWindowsExeSearch();
 
 export const DECISION_TRAIL_HEADER = 'ts\ttask\tdecision\trejected\tevidence';
 
@@ -43,14 +46,44 @@ function validateTaskSlug(taskSlug: string): void {
   }
 }
 
-/** Share the task log and lock with show-me-your-work and recall. */
-export function defaultDecisionTrailPath(
+/** Pre-scope trail location; still reopened when the scoped file does not exist yet. */
+export function legacyDecisionTrailPath(
   taskSlug: string,
   worktreeRoot?: string,
   env: NodeJS.ProcessEnv = process.env,
 ): string {
   validateTaskSlug(taskSlug);
   return join(getOmcRoot(worktreeRoot, env), 'state', `decision-trail-${taskSlug}.tsv`);
+}
+
+/** Follow the native ledger's state-root/project/state layout, including redirected roots. */
+export function defaultDecisionTrailPath(
+  taskSlug: string,
+  worktreeRoot?: string,
+  env: NodeJS.ProcessEnv = process.env,
+): string {
+  validateTaskSlug(taskSlug);
+  const root = worktreeRoot ? resolve(worktreeRoot) : getGitTopLevel() ?? process.cwd();
+  // Workspace markers select the shared state root, not the individual repo's identity.
+  const projectId = getProjectIdentifier(root, { ...env, OMC_DISABLE_MULTIREPO: '1' });
+  const stateRoot = getOmcRoot(worktreeRoot, env);
+  const scoped = join(stateRoot, projectId, 'state', `decision-trail-${taskSlug}.tsv`);
+  // A workspace state root is shared by sibling projects, and legacy rows do
+  // not record project identity, so reopening that file would mix projects.
+  const workspaceAnchor = findWorkspaceRoot(root, env);
+  const expectedPrivateStateRoot = env.OMC_STATE_DIR
+    ? join(env.OMC_STATE_DIR, getProjectIdentifier(root, env))
+    : join(root, '.omc');
+  // A workspace, non-Git fallback, or superproject-anchored (submodule) root is
+  // shared by sibling projects, and legacy rows carry no project identity.
+  const sharedStateRoot = (workspaceAnchor !== null && !isSensitiveStateLocation(workspaceAnchor))
+    || getGitTopLevel(root) === null
+    || resolve(stateRoot) !== resolve(expectedPrivateStateRoot);
+  if (!sharedStateRoot && !existsSync(scoped)) {
+    const legacy = join(stateRoot, 'state', `decision-trail-${taskSlug}.tsv`);
+    if (existsSync(legacy)) return legacy;
+  }
+  return scoped;
 }
 
 function parseIdentity(value: unknown): DecisionTrailIdentity {
@@ -98,21 +131,6 @@ function checkCorrection(identity: DecisionTrailIdentity, rows: readonly Decisio
   }
 }
 
-/** Native rows carry `{taskSlug, runId, event}`; any other task cell is a legacy label. */
-function identityOf(task: string): DecisionTrailIdentity | undefined {
-  if (!task.startsWith('{')) return undefined;
-  let value: unknown;
-  try {
-    value = JSON.parse(task);
-  } catch {
-    return undefined;
-  }
-  const tag = value !== null && typeof value === 'object' ? value as Record<string, unknown> : {};
-  if (typeof tag.taskSlug !== 'string' || !/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(tag.taskSlug)
-    || typeof tag.runId !== 'string' || typeof tag.event !== 'string') return undefined;
-  return parseIdentity(value);
-}
-
 function parseTrail(text: string): DecisionTrailRow[] {
   if (!text) return [];
   if (!text.endsWith('\n')) {
@@ -129,7 +147,7 @@ function parseTrail(text: string): DecisionTrailRow[] {
       throw new Error(`decision trail has a malformed row at line ${i + 1}`);
     }
     const [ts, task, decision, rejected, evidence] = cells;
-    const identity = identityOf(task);
+    const identity = task.startsWith('{') ? parseIdentity(JSON.parse(task)) : undefined;
     if (identity) checkCorrection(identity, rows);
     rows.push({ line: i + 1, ts, task, decision, rejected, evidence, ...(identity ? { identity } : {}) });
   }

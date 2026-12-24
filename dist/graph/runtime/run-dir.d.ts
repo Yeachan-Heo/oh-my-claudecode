@@ -38,4 +38,3 @@ export interface RunDirHandle {
 export declare function resolveRunDir(runsRoot: string, runId: string): string;
 /** Resolve a run directory and capture the directory identity for safe I/O. */
 export declare function resolveRunDirHandle(runsRoot: string, runId: string): RunDirHandle;
-//# sourceMappingURL=run-dir.d.ts.map

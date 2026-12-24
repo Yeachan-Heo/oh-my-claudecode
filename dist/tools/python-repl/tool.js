@@ -568,4 +568,3 @@ export function resetExecutionCounter(sessionId) {
 export function getExecutionCount(sessionId) {
     return executionCounters.get(sessionId) || 0;
 }
-//# sourceMappingURL=tool.js.map

@@ -107,11 +107,11 @@ function checkOf(checks: JevCheck[], id: JevCheck['id']): JevCheck {
   return check;
 }
 
-const enabled = { OMC_JEV: 'intent:active', OMC_JEV_ENDPOINT: ENDPOINT };
+const enabled = { OMC_JEV: 'task-size:active', OMC_JEV_ENDPOINT: ENDPOINT };
 
-/** A registry in which the one enabled point, intent, records the given calibration version. */
+/** A registry in which the one enabled point, task-size, records the given calibration version. */
 const calibrated = (calibrationModel: string): JevRegistry =>
-  ({ intent: { status: 'experimental', calibrationModel } }) as unknown as JevRegistry;
+  ({ 'task-size': { status: 'experimental', calibrationModel } }) as unknown as JevRegistry;
 
 afterEach(() => {
   vi.restoreAllMocks();
@@ -205,7 +205,7 @@ describe('diagnoseJev', () => {
     expect(checkOf(checks, 'probe').status).toBe('ok');
     expect(checkOf(checks, 'model')).toMatchObject({
       status: 'warn',
-      message: 'served jev-2026-11-01 differs from the calibration version jev-2026-12-01 of intent',
+      message: 'served jev-2026-11-01 differs from the calibration version jev-2026-12-01 of task-size',
     });
   });
 
@@ -214,7 +214,7 @@ describe('diagnoseJev', () => {
     const checks = await diagnoseJev(envFor({ ...enabled, TYPESAFE_API_KEY: KEY }), fetchFn, calibrated('not recorded'));
     expect(checkOf(checks, 'model')).toMatchObject({
       status: 'info',
-      message: 'calibration version unknown (not recorded in the registry) for intent; served jev-2026-12-01',
+      message: 'calibration version unknown (not recorded in the registry) for task-size; served jev-2026-12-01',
     });
   });
 
@@ -257,9 +257,10 @@ describe('diagnoseJev', () => {
     expect(JSON.stringify(checks)).not.toContain('zz-body-marker');
   });
 
-  it('does not compare a retired point of the real registry: no warning, and the message says so', async () => {
+  it('does not compare a point marked retired in the registry: no warning, and the message says so', async () => {
     const { fetchFn } = fakeFetch(() => new Response(JSON.stringify({ model: 'jev-2026-12-01' }), { status: 200 }));
-    const checks = await diagnoseJev(envFor({ ...enabled, TYPESAFE_API_KEY: KEY }), fetchFn);
+    const registry = { 'task-size': { status: 'retired', calibrationModel: 'jev-2026-11-01' } } as unknown as JevRegistry;
+    const checks = await diagnoseJev(envFor({ ...enabled, TYPESAFE_API_KEY: KEY }), fetchFn, registry);
     expect(checkOf(checks, 'model')).toMatchObject({
       status: 'ok',
       message: 'jev-2026-12-01 served; no enabled point is compared (retired points are skipped)',
@@ -269,13 +270,13 @@ describe('diagnoseJev', () => {
   it('reports a differing calibration version as a warning alone, without the unknown-version note', async () => {
     const { fetchFn } = fakeFetch(() => new Response(JSON.stringify({ model: 'jev-2026-11-01' }), { status: 200 }));
     const registry = {
-      intent: { status: 'experimental', calibrationModel: 'jev-2026-12-01' },
+      'task-size': { status: 'experimental', calibrationModel: 'jev-2026-12-01' },
       'model-routing': { status: 'experimental', calibrationModel: 'not recorded' },
     } as unknown as JevRegistry;
-    const checks = await diagnoseJev(envFor({ OMC_JEV: 'intent,model-routing', OMC_JEV_ENDPOINT: ENDPOINT, TYPESAFE_API_KEY: KEY }), fetchFn, registry);
+    const checks = await diagnoseJev(envFor({ OMC_JEV: 'task-size,model-routing', OMC_JEV_ENDPOINT: ENDPOINT, TYPESAFE_API_KEY: KEY }), fetchFn, registry);
     expect(checkOf(checks, 'model')).toMatchObject({
       status: 'warn',
-      message: 'served jev-2026-11-01 differs from the calibration version jev-2026-12-01 of intent',
+      message: 'served jev-2026-11-01 differs from the calibration version jev-2026-12-01 of task-size',
     });
   });
 
@@ -334,7 +335,7 @@ describe('diagnoseJev', () => {
 
   it('withholds an endpoint whose address holds part of the key, and still probes the endpoint as configured', async () => {
     const { fetchFn, calls } = fakeFetch(status(200));
-    const checks = await diagnoseJev(envFor({ OMC_JEV: 'intent:active', OMC_JEV_ENDPOINT: `https://jev.example.test/${KEY}/v1`, TYPESAFE_API_KEY: KEY }), fetchFn);
+    const checks = await diagnoseJev(envFor({ OMC_JEV: 'task-size:active', OMC_JEV_ENDPOINT: `https://jev.example.test/${KEY}/v1`, TYPESAFE_API_KEY: KEY }), fetchFn);
     expect(calls).toHaveLength(1);
     expect(calls[0].url).toBe(`https://jev.example.test/${KEY}/v1`);
     expect(checkOf(checks, 'endpoint')).toMatchObject({ status: 'ok', message: WITHHELD });
@@ -399,7 +400,7 @@ describe('diagnoseJev', () => {
 
   it('a literal loopback endpoint needs no key: the probe goes out with no Authorization header and the key check does not warn', async () => {
     const { fetchFn, calls } = fakeFetch(status(200));
-    const checks = await diagnoseJev(envFor({ OMC_JEV: 'intent:active', OMC_JEV_ENDPOINT: 'http://127.0.0.1:9/v1/systemone' }), fetchFn);
+    const checks = await diagnoseJev(envFor({ OMC_JEV: 'task-size:active', OMC_JEV_ENDPOINT: 'http://127.0.0.1:9/v1/systemone' }), fetchFn);
     expect(calls).toHaveLength(1);
     expect(calls[0].init.headers).toEqual({ 'Content-Type': 'application/json' });
     expect(checkOf(checks, 'key')).toMatchObject({ status: 'ok' });
@@ -409,14 +410,14 @@ describe('diagnoseJev', () => {
 
   it('a loopback endpoint with a key still gets no key in the probe', async () => {
     const { fetchFn, calls } = fakeFetch(status(200));
-    await diagnoseJev(envFor({ OMC_JEV: 'intent:active', OMC_JEV_ENDPOINT: 'http://[::1]:9/v1/systemone', TYPESAFE_API_KEY: KEY }), fetchFn);
+    await diagnoseJev(envFor({ OMC_JEV: 'task-size:active', OMC_JEV_ENDPOINT: 'http://[::1]:9/v1/systemone', TYPESAFE_API_KEY: KEY }), fetchFn);
     expect(calls).toHaveLength(1);
     expect(calls[0].init.headers).toEqual({ 'Content-Type': 'application/json' });
   });
 
   it('localhost without a key is not probed: only the literal loopback addresses need no key', async () => {
     const { fetchFn, calls } = fakeFetch(status(200));
-    const checks = await diagnoseJev(envFor({ OMC_JEV: 'intent:active', OMC_JEV_ENDPOINT: 'http://localhost:9/v1/systemone' }), fetchFn);
+    const checks = await diagnoseJev(envFor({ OMC_JEV: 'task-size:active', OMC_JEV_ENDPOINT: 'http://localhost:9/v1/systemone' }), fetchFn);
     expect(calls).toHaveLength(0);
     expect(checkOf(checks, 'probe')).toMatchObject({ status: 'skip', message: 'not sent: no key' });
   });
@@ -496,7 +497,7 @@ describe('the key check of what the doctor prints', () => {
   it('withholds a fragment in the endpoint address and in the model, in the whole text and in the JSON', async () => {
     const endpoint = `https://jev.example.test/${FRAGMENT}/v1`;
     const { fetchFn, calls } = fakeFetch(() => new Response('{}', { status: 200 }));
-    const env = envFor({ OMC_JEV: 'intent:active', OMC_JEV_ENDPOINT: endpoint, TYPESAFE_API_KEY: KEY, OMC_JEV_MODEL: `jev-${FRAGMENT}` });
+    const env = envFor({ OMC_JEV: 'task-size:active', OMC_JEV_ENDPOINT: endpoint, TYPESAFE_API_KEY: KEY, OMC_JEV_MODEL: `jev-${FRAGMENT}` });
     const logSpy = vi.spyOn(console, 'log').mockImplementation(() => {});
 
     expect(await doctorJevCommand({}, env, fetchFn)).toBe(0);
@@ -742,7 +743,7 @@ describe('the settings file that cannot be read, in the doctor', () => {
   });
 
   it('exits 1 with the same read error when the variables are also in the process, and sends no probe', async () => {
-    const run = await runAsCli((path) => writeFileSync(path, '{broken'), { TYPESAFE_API_KEY: KEY, OMC_JEV: 'intent:active', OMC_JEV_ENDPOINT: ENDPOINT });
+    const run = await runAsCli((path) => writeFileSync(path, '{broken'), { TYPESAFE_API_KEY: KEY, OMC_JEV: 'task-size:active', OMC_JEV_ENDPOINT: ENDPOINT });
 
     expect(run.exitCode).toBe(1);
     expect(run.stderr).toEqual([
@@ -753,7 +754,7 @@ describe('the settings file that cannot be read, in the doctor', () => {
   });
 
   it('exits 1 with the same read error for a literal loopback endpoint with no key, and sends no probe', async () => {
-    const run = await runAsCli((path) => writeFileSync(path, '{broken'), { OMC_JEV: 'intent:active', OMC_JEV_ENDPOINT: 'http://127.0.0.1:9/v1/systemone' });
+    const run = await runAsCli((path) => writeFileSync(path, '{broken'), { OMC_JEV: 'task-size:active', OMC_JEV_ENDPOINT: 'http://127.0.0.1:9/v1/systemone' });
 
     expect(run.exitCode).toBe(1);
     expect(run.stderr).toEqual([

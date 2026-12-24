@@ -26,14 +26,36 @@ import { join, dirname, isAbsolute } from 'path';
 import { homedir } from 'os';
 import { fileURLToPath } from 'url';
 import { getClaudeConfigDir } from './lib/config-dir.mjs';
+import { renewCacheOccupancy } from './lib/cache-occupancy.mjs';
+import process from 'node:process';
 import { atomicWriteFileSync, getStateFileLockFailureMessage, recoverEmergencyStateFile, withStateFileLockSync } from './lib/atomic-write.mjs';
 import { readStdin } from './lib/stdin.mjs';
+import { checkOwner, ownershipMode, resolveHostPid } from './lib/session-owner.mjs';
+import { clearDeckEntry } from './lib/deck-events.mjs';
+import { undeliveredParts } from './lib/hook-context-dedup.mjs';
+import { referenceMentionNotes } from './lib/references.mjs';
+import { stripPrivate } from './lib/private-tags.mjs';
 import { resolveOmcStateRoot, resolveSessionStatePathsForHook } from './lib/state-root.mjs';
+import { advanceWishTurn } from './lib/wishlist.mjs';
 import { parseWorkflowInvocation, selectWorkflowProfile, createWorkflowState, isValidWorkflowTrackingState, isWorkflowRuntimeSupported, resolveWorkflowStagePrompt, takeWorkflowTranscriptFailure } from './lib/workflow-profile-runtime.mjs';
 import { JEV_POINTS } from './lib/jev-points.mjs';
-import { isJevShadowOptedIn, jevNoulOf, recordJevApplied, recordJevShadow, setJevHookContext, setJevSessionId } from './lib/jev-shadow.mjs';
-import { choiceOf, isYesProbability } from './lib/jev-answers.mjs';
+import { detectWorkContext, projectScanDirectory, readWorkContextMode, scanProjectFiles, stageHintNoteFor, suggestStageSkill, workContextNoteFor } from './lib/work-context.mjs';
+import { isJevShadowOptedIn, recordJevApplied, recordJevShadow, setJevHookContext, setJevSessionId } from './lib/jev-shadow.mjs';
+import { choiceOf } from './lib/jev-answers.mjs';
+import { quotaHorizonNote } from './lib/quota-horizon.mjs';
+import { offRecordCommand, offRecordMarkedSync, offRecordNearMiss, offRecordSwitchOn, parseRecordSwitch, setOffRecord } from './lib/off-record-gate.mjs';
+import { formatTimeEnvelope, readPromptMs, timeEnvelopeFile, writePromptMs } from './lib/time-envelope.mjs';
 import { createPrdScaffold } from './lib/ralph-startup.mjs';
+import { recordPromptShape } from './lib/plan-turn-guard.mjs';
+import { bundledSkillKey, resolveSkillStatesFailOpen, skillStateOf, skillStatesEnabled } from './lib/skill-states.mjs';
+import { presenceHintCheck } from './lib/presence-hint.mjs';
+
+// Opt-in skill states (OMC_SKILL_STATES=1): a keyword that names a bundled skill which is off for this user or project starts nothing.
+function keywordSkillOff(name, directory) {
+  if (!skillStatesEnabled()) return false;
+  const key = bundledSkillKey(`oh-my-claudecode:${name}`, { cwd: directory });
+  return key !== null && skillStateOf(key, resolveSkillStatesFailOpen({ cwd: directory })).state === 'off';
+}
 
 // Resolve OMC package root: CLAUDE_PLUGIN_ROOT (plugin system) or derive from this script's location
 const _omcRoot = process.env.CLAUDE_PLUGIN_ROOT ||
@@ -168,6 +190,17 @@ const MODE_MESSAGE_KEYWORDS = new Map([
   ['security-review', SECURITY_REVIEW_MESSAGE],
 ]);
 
+// Completion criteria per workflow on knowledge work (OMC_KNOWLEDGE_GATES=1). The idea follows claude-octopus (MIT),
+// .claude/skills/skill-context-detection/SKILL.md: quality gates depend on the work context. The lines are written here.
+// Only the workflows this detector emits have a line. Review keywords are spliced out before the gate runs (MODE_MESSAGE_KEYWORDS),
+// so they get none.
+const KNOWLEDGE_QUALITY_GATES = new Map([
+  ['ralplan', 'Quality gate: the plan names the deliverable, audience, sources and acceptance criteria.'],
+  ['autopilot', 'Quality gate: completion evidence is a review of the deliverable against the stated criteria, not a test run.'],
+  ['ralph', 'Quality gate: completion evidence is a review of the deliverable against the stated criteria, not a test run.'],
+  ['ultragoal', 'Quality gate: completion evidence is a review of the deliverable against the stated criteria, not a test run.'],
+]);
+
 // Extract prompt from various JSON structures
 function extractPrompt(input) {
   try {
@@ -202,7 +235,8 @@ const RALPH_GATE_BYPASS_PREFIXES = ['force:', '!'];
 const RALPH_GATE_WELL_SPECIFIED_SIGNALS = [
   /\b[\w/.-]+\.(?:ts|js|py|go|rs|java|tsx|jsx|vue|svelte|rb|c|cpp|h|css|scss|html|json|yaml|yml|toml)\b/,
   /(?:src|lib|test|spec|app|pages|components|hooks|utils|services|api|dist|build|scripts)\/\w+/,
-  /\b(?:function|class|method|interface|type|const|let|var|def|fn|struct|enum)\s+\w{2,}/i,
+  // A declaration word counts with a following name, unless the next word is prose ("let me", "type the summary").
+  /\b(?:function|class|method|interface|type|const|let|var|def|fn|struct|enum)\s+(?!(?:me|the|a|an|to|it|this|of|for|us|that|these|those|your|my|our|in|on|with|at|by|from|is|are|and|or|you|we|about)\b)\w{2,}/i,
   /\b[a-z]+(?:[A-Z][a-z]+)+\b/,
   /\b[A-Z][a-z]+(?:[A-Z][a-z0-9]*)+\b/,
   /\b[a-z]+(?:_[a-z]+)+\b/,
@@ -215,7 +249,7 @@ const RALPH_GATE_WELL_SPECIFIED_SIGNALS = [
   /\bin\s+[\w/.-]+\.(?:ts|js|py|go|rs|java|tsx|jsx)\b/,
   /\b(?:npm\s+test|npx\s+(?:vitest|jest)|pytest|cargo\s+test|go\s+test|make\s+test)\b/i,
 ];
-const EXECUTION_GATE_KEYWORDS = new Set(['ralph', 'autopilot', 'team']);
+const EXECUTION_GATE_KEYWORDS = new Set(['ralph', 'autopilot', 'team', 'ultragoal']);
 const ralphGateNote = gated =>
   `[RALPLAN GATE] Redirecting ${gated.join(', ')} \u2192 ralplan for scoping.\n` +
   `Tip: add a concrete anchor to run directly next time:\n` +
@@ -224,13 +258,13 @@ const ralphGateNote = gated =>
   `  \u2022 "ralph fix processKeyword"           (symbol name)\n` +
   `Or prefix with \`force:\` / \`!\` to bypass.`;
 
-// Same text as TypeScript removeCodeBlocks: the gate reads file paths and
-// symbols, so the sanitizer that strips them must not run first.
-function removeCodeBlocksForRalphGate(text) {
+// Same text as TypeScript sanitizeForRalplanGate. Fences are dropped, but the
+// inner text of single-backtick spans stays: the gate reads file paths and symbols.
+function sanitizeForRalplanGate(text) {
   return text
     .replace(/```[\s\S]*?```/g, '')
     .replace(/~~~[\s\S]*?~~~/g, '')
-    .replace(/`[^`]+`/g, '');
+    .replace(/`([^`]+)`/g, '$1');
 }
 
 function isUnderspecifiedForRalphGate(text) {
@@ -244,12 +278,13 @@ function isUnderspecifiedForRalphGate(text) {
 }
 
 // Only ralph triggers this gate, but no execution mode may survive the redirect.
-function applyRalphRalplanGate(matches, text, disabledKeywords) {
+// ralplanOff: ralplan is disabled by a disabled keyword or by the skill states; the gate then starts nothing.
+function applyRalphRalplanGate(matches, text, ralplanOff) {
   if (!matches.some(m => m.name === 'ralph')) return null;
   if (matches.some(m => m.name === 'cancel' || m.name === 'ralplan')) return null;
   if (!isUnderspecifiedForRalphGate(text)) return null;
   // Without planning, defer editing workflows too rather than executing them directly.
-  if (disabledKeywords.has('ralplan')) {
+  if (ralplanOff) {
     return { matches: [], note: '[RALPLAN GATE] Planning is disabled. Add a concrete file, issue, or symbol to scope the task.' };
   }
   const gated = matches.filter(m => EXECUTION_GATE_KEYWORDS.has(m.name)).map(m => m.name);
@@ -258,7 +293,7 @@ function applyRalphRalplanGate(matches, text, disabledKeywords) {
 }
 
 function isExplicitAskSlashInvocation(prompt) {
-  return /^\s*\/(?:oh-my-claudecode:)?ask\s+(?:claude|codex|gemini|antigravity|agy|grok|cursor|muse)\b/i.test(prompt);
+  return /^\s*\/(?:oh-my-claudecode:)?ask\s+(?:claude|codex|gemini|antigravity|agy|grok|cursor|muse|copilot)\b/i.test(prompt);
 }
 
 function isRetiredSlashInvocation(prompt) {
@@ -281,7 +316,8 @@ function isAntiSlopCleanupRequest(text) {
 
 // Skills that edit code; never auto-routed when the prompt forbids implementation.
 const CODE_EDITING_SKILLS = new Set(['ai-slop-cleaner', 'autopilot', 'ralph', 'ultragoal', 'tdd']);
-const NO_IMPLEMENT_PATTERN = /\b(?:do\s+not|don'?t|never|without)\s+(?:begin\s+|start\s+)?implement(?:ing|ation)?\b|\bno\s+(?:code\s+)?(?:changes|edits)\b|\bread[\s-]only\s+(?:review|audit|investigation)\b/i;
+// The apostrophe in "don't" may be typographic (U+2019, U+02BC) and the hyphen in "read-only" a Unicode dash (U+2010, U+2011).
+const NO_IMPLEMENT_PATTERN = /\b(?:do\s+not|don['\u2019\u02BC]?t|never|without)\s+(?:begin\s+|start\s+)?implement(?:ing|ation)?\b|\bno\s+(?:code\s+)?(?:changes|edits)\b|\bread[\s\-\u2010\u2011]only\s+(?:review|audit|investigation)\b/i;
 
 /** Review-outcome labels that appear together in seeded review instruction text. */
 const REVIEW_SEED_OUTCOME_RES = [
@@ -349,6 +385,9 @@ const ROLE_BOUNDARY_PATTERN =
 const SKILL_TRANSCRIPT_LINE_PATTERN =
   /^\s*Skill:\s+oh-my-(?:claudecode|codex):/i;
 const USER_REQUEST_LINE_PATTERN = /^\s*User request(?:\s*\([^)]*\))?:\s*$/i;
+// The template footer after a pasted request, and a typed emergency stop that ends a pasted block.
+const MAGIC_KEYWORD_FOOTER_PATTERN = /^IMPORTANT: (?:Start the \S.* workflow immediately\.|Complete ALL skills listed above in order\.)/;
+const MAGIC_BLOCK_STOP_LINE_PATTERN = /^(?:cancelomc|stopomc)[.!]?$/i;
 const SHELL_TRANSCRIPT_LINE_PATTERN = /^\s*[$%❯]\s+/;
 const GIT_DIFF_START_PATTERNS = [
   /^diff\s+--git\s+a\//,
@@ -374,10 +413,30 @@ function stripPastedCommandPayloads(text) {
   let insideMagicKeywordBlock = false;
   let magicBlockSawUserRequest = false;
   let magicBlockSawRequestPayload = false;
+  let magicBlockPayloadEnded = false;
+  let sawPastedMagicHeader = false;
   let previousLineWasUserRequest = false;
 
-  for (const line of lines) {
+  const lastFooterIndex = lines.findLastIndex((line) => MAGIC_KEYWORD_FOOTER_PATTERN.test(line.trim()));
+
+  for (const [index, line] of lines.entries()) {
     const trimmed = line.trim();
+
+    // A typed emergency stop, or the first text line after the payload's blank line, ends the pasted block.
+    // A stop that is the first payload line stays payload, as on dev: the echo of a cancel is that line.
+    // The template footer closes it silently; any other line is the user's own and stays visible.
+    // A stop that a template footer still follows is the echo of a cancel too, so it stays payload.
+    const stopLineEndsBlock = MAGIC_BLOCK_STOP_LINE_PATTERN.test(trimmed) && !(magicBlockSawUserRequest && !magicBlockSawRequestPayload) && lastFooterIndex < index;
+    if (insideMagicKeywordBlock && trimmed && (magicBlockPayloadEnded || stopLineEndsBlock)) {
+      const isTemplateFooter = magicBlockPayloadEnded && MAGIC_KEYWORD_FOOTER_PATTERN.test(trimmed);
+      insideMagicKeywordBlock = false;
+      magicBlockSawUserRequest = false;
+      magicBlockSawRequestPayload = false;
+      magicBlockPayloadEnded = false;
+      if (isTemplateFooter) {
+        continue;
+      }
+    }
 
     if (insideMagicKeywordBlock) {
       if (ROLE_BOUNDARY_PATTERN.test(trimmed)) {
@@ -401,9 +460,7 @@ function stripPastedCommandPayloads(text) {
         }
 
         if (magicBlockSawRequestPayload) {
-          insideMagicKeywordBlock = false;
-          magicBlockSawUserRequest = false;
-          magicBlockSawRequestPayload = false;
+          magicBlockPayloadEnded = true;
           sanitized.push(line);
           continue;
         }
@@ -412,10 +469,17 @@ function stripPastedCommandPayloads(text) {
       continue;
     }
 
+    // Once a pasted header is in this prompt, its template footer is pasted text wherever it sits after the block.
+    if (sawPastedMagicHeader && MAGIC_KEYWORD_FOOTER_PATTERN.test(trimmed)) {
+      continue;
+    }
+
     if (PASTED_MAGIC_KEYWORD_HEADER_PATTERN.test(line)) {
       insideMagicKeywordBlock = true;
+      sawPastedMagicHeader = true;
       magicBlockSawUserRequest = false;
       magicBlockSawRequestPayload = false;
+      magicBlockPayloadEnded = false;
       continue;
     }
 
@@ -600,10 +664,13 @@ function looksLikeSystemEcho(text) {
  * 2. Otherwise, if the raw prompt looks like a pure echo, substitute the
  *    placeholder sentinel.
  * 3. Finally, hard-truncate to MAX_STATE_PROMPT_LEN chars.
+ *
+ * With OMC_PRIVATE_TAGS=1 the text inside <private> tags is removed first.
  */
 function sanitizePromptForState(prompt) {
   if (typeof prompt !== 'string') return '';
-  const trimmed = prompt.trim();
+  const kept = process.env.OMC_PRIVATE_TAGS === '1' ? stripPrivate(prompt) : prompt;
+  const trimmed = kept.trim();
   if (!trimmed) return '';
 
   const stripped = stripSystemEchoes(trimmed).trim();
@@ -1010,6 +1077,45 @@ function isInformationalKeywordContext(text, position, keywordLength, keywordTex
   return hasInformationalIntent;
 }
 
+// A keyword in a question asks about the mode; it does not start it. The question is the keyword's clause ending in "?"
+// or a sentence that opens with "should I", "how do I" or "do I". "can/could/would/will you ..." is a request, as in the
+// autopilot grammar, and an explicit slash or "force:" prefix still counts.
+const KEYWORD_QUESTION_START = /^\s*["'(*_`]*(?:should\s+i|how\s+do\s+i|do\s+i)\b/i;
+// The text before the keyword in its sentence is only an imperative opener: a list marker, quotes, and "use", "run" or "start".
+const IMPERATIVE_KEYWORD_HEAD = /^\s*(?:[-*+>#]+\s+)?["'(*_`]*(?:(?:use|run|start)\s+)?$/i;
+// "can you run ..." before the keyword in the same sentence, e.g. "but can you run ralph now ...".
+const KEYWORD_REQUEST_BEFORE = /\b(?:can|could|would|will)\s+you\s+(?:\S+\s+){0,3}$/i;
+// A question sentence opens with a question word or an auxiliary: "what is ...", "is ...", "does ...", "can ...".
+const KEYWORD_QUESTION_FORM = /^\s*(?:[-*+>#]+\s+)?["'(*_`]*(?:what|how|why|when|where|which|who|is|are|was|were|do|does|did|can|could|would|will|should|shall|may|might|must|has|have|had)\b/i;
+// An emergency stop that opens its line is never disabled by a question about it. Mid-sentence it is an ordinary keyword:
+// "what does cancelomc do?" asks about it.
+const EMERGENCY_STOP_KEYWORD_PATTERN = /^(?:cancelomc|stopomc)$/i;
+function isLeadingEmergencyStop(text, position, keywordLength) {
+  const { start } = getLineBounds(text, position);
+  return EMERGENCY_STOP_KEYWORD_PATTERN.test(text.slice(position, position + keywordLength)) &&
+    /^\s*(?:[-*+>#]+\s+)?["'(*_`]*$/.test(text.slice(start, position));
+}
+// Opt-in: only OMC_KEYWORD_QUESTION_GATE=1 turns the question gate on. Otherwise a keyword in a question starts its mode as on dev.
+function isQuestionAboutKeyword(text, position, keywordLength) {
+  if (process.env.OMC_KEYWORD_QUESTION_GATE !== '1') return false;
+  if (isLeadingEmergencyStop(text, position, keywordLength)) return false;
+  const { start, end } = getLineBounds(text, position);
+  const head = text.slice(start, position);
+  if (/(?:^|[\s"'(])[\/$!](?:oh-my-claudecode:|omc:)?$/i.test(head) || /\bforce:\s*$/i.test(head)) return false;
+  const sentenceHead = head.replace(/^.*[.!?]\s*/, '');
+  if (KEYWORD_REQUEST_BEFORE.test(sentenceHead)) return false;
+  // A '?' later on the line asks about the keyword. A comma or semicolon before it keeps the keyword a request, unless the
+  // sentence before the keyword is a question: "does ralph fix the bug, or is that too big?" is a question, while
+  // "ralph fix the bug, ok?" is a request. A command verb right after an imperative keyword is a request without a comma:
+  // "ralph fix the bug ok?"; "does ralph handle merge conflicts?" is a question.
+  const rest = text.slice(position + keywordLength, end);
+  const commandVerbRequest = hasLeadingCommandVerb(text, position, keywordLength) && IMPERATIVE_KEYWORD_HEAD.test(sentenceHead);
+  const questionBeforeComma = /^[^.!?,;]*\?/.test(rest);
+  const questionWithComma = KEYWORD_QUESTION_FORM.test(sentenceHead) && /^[^.!?]*\?/.test(rest);
+  const endsWithQuestion = (questionBeforeComma || questionWithComma) && !commandVerbRequest;
+  return endsWithQuestion || KEYWORD_QUESTION_START.test(sentenceHead);
+}
+
 function hasActionableKeyword(text, pattern) {
   // Strip system-generated echo blocks (persistent-mode/keyword-detector
   // outputs, Stop-hook wrappers) BEFORE searching for keywords. Otherwise
@@ -1029,7 +1135,13 @@ function hasActionableKeyword(text, pattern) {
       continue;
     }
 
-    if (isInformationalKeywordContext(searchText, match.index, match[0].length, match[0])) {
+    // With the question gate on, a line-opening emergency stop is not dropped as informational context ("stopomc it keeps looping, why is it still running?").
+    if (!(process.env.OMC_KEYWORD_QUESTION_GATE === '1' && isLeadingEmergencyStop(searchText, match.index, match[0].length)) &&
+        isInformationalKeywordContext(searchText, match.index, match[0].length, match[0])) {
+      continue;
+    }
+
+    if (isQuestionAboutKeyword(searchText, match.index, match[0].length)) {
       continue;
     }
 
@@ -1068,6 +1180,10 @@ function hasExplicitActionableKeyword(text, pattern) {
       continue;
     }
 
+    if (isQuestionAboutKeyword(searchText, match.index, match[0].length)) {
+      continue;
+    }
+
     if (!hasExplicitWorkflowInvocationContext(searchText, match.index, match[0].length, match[0])) {
       continue;
     }
@@ -1092,6 +1208,10 @@ function hasActionableRalphKeyword(text, pattern) {
     }
 
     if (isInformationalKeywordContext(searchText, match.index, match[0].length, match[0])) {
+      continue;
+    }
+
+    if (isQuestionAboutKeyword(searchText, match.index, match[0].length)) {
       continue;
     }
 
@@ -1342,6 +1462,10 @@ function hasActionableRalplanKeyword(text, pattern) {
     // match.index is relative to searchText — use searchText for all
     // downstream context lookups to keep indices aligned.
     if (isInformationalKeywordContext(searchText, match.index, match[0].length, match[0])) {
+      continue;
+    }
+
+    if (isQuestionAboutKeyword(searchText, match.index, match[0].length)) {
       continue;
     }
 
@@ -2024,13 +2148,6 @@ function isTaskSizeSlashAnywhereEnabled(env = process.env) {
   return ['1', 'true'].includes(String(env.OMC_JEV_TASK_SIZE_SLASH_ANYWHERE ?? '').trim().toLowerCase());
 }
 
-// OMC_JEV_INTENT_APPLY=1 lets the active `intent` answer decide whether the
-// intent skill is invoked. Off by default: the heuristic (slash pattern) decides
-// and the answer is only logged.
-function isIntentApplyEnabled(env = process.env) {
-  return ['1', 'true'].includes(String(env.OMC_JEV_INTENT_APPLY ?? '').trim().toLowerCase());
-}
-
 // A slash command starts the prompt or follows whitespace, an opening parenthesis or
 // a quote, and ends at whitespace, the end, a closing parenthesis or square bracket, a quote, or
 // punctuation; a dot only when no word character or letter follows (/ralph.md and /ralph.é are files).
@@ -2135,27 +2252,122 @@ function resolveConflicts(matches) {
   return resolved;
 }
 
+// Start notice of the task list for a prompt with no mode keyword (scripts/lib/task-list-notes.mjs). Off unless OMC_TASK_LIST=1 or
+// OMC_TASK_LIST_EAGER=native; the library checks the rest. A failure gives no notice.
+async function taskListPromptNotes(data, prompt, options) {
+  const none = { text: '', commit() {} };
+  if (process.env.OMC_TASK_LIST !== '1' && process.env.OMC_TASK_LIST_EAGER !== 'native') return none;
+  try {
+    const notes = await import('./lib/task-list-notes.mjs');
+    return await notes.promptNotes(data, prompt, options, process.env);
+  } catch {
+    return none;
+  }
+}
+
 /**
  * Create proper hook output with additionalContext (Claude Code hooks API)
  * The 'message' field is NOT a valid hook output - use hookSpecificOutput.additionalContext
  */
+// Presence hint for this prompt, '' when none is due (set in main before any output).
+let presenceHintForPrompt = '';
+// Records the presence reading; runs only when an output is written (see presenceHintCheck).
+let commitPresenceHintForPrompt = () => {};
+
 function createHookOutput(additionalContext) {
+  commitPresenceHintForPrompt();
+  const context = presenceHintForPrompt
+    ? [additionalContext, presenceHintForPrompt].filter(Boolean).join('\n')
+    : additionalContext;
   return {
     continue: true,
     hookSpecificOutput: {
       hookEventName: 'UserPromptSubmit',
-      additionalContext
+      additionalContext: context
     }
   };
 }
 
 const SKILL_TRIGGER_QUESTIONS = JEV_POINTS['skill-trigger'].variants.script.questionSets[0];
 
-const INTENT_QUESTIONS = JEV_POINTS.intent.variants.script.questionSets[0];
-
 const TASK_SIZE_QUESTIONS = JEV_POINTS['task-size'].variants.script.questionSets[0];
 
-const INTENT_SLASH_PATTERN = /^\s*\/(?:oh-my-claudecode:|omc:)?intent(?=\s|$|[?!.,;:])/i;
+const NO_RECALL_NOTE = 'OMC: no-recall: no learned skills for this prompt.';
+
+/** The reason of the `omc: help` block: the forms of the record commands and the session's state. */
+function recordHelpReason(offRecord) {
+  return [
+    'OMC record commands (OMC_OFF_RECORD=1). Write one on the first line of a prompt:',
+    '- omc: off-record: this session sends nothing out and writes no <remember> entry or wiki capture',
+    '- omc: on-record: this session sends again',
+    '- omc: no-recall <prompt>: no learned skills for this prompt',
+    '- omc: help: this list',
+    `off-record: ${offRecord ? 'yes' : 'no'}`,
+    'This prompt was not sent to the model. It stays in the host transcript.',
+  ].join('\n');
+}
+
+/**
+ * The no-recall note joins the single JSON this hook prints, as hookSpecificOutput.additionalContext. Output that is
+ * not a JSON object is printed unchanged.
+ */
+function attachNoRecallNote() {
+  const print = console.log.bind(console);
+  console.log = (...args) => {
+    let output;
+    try { output = JSON.parse(args[0]); } catch { output = undefined; }
+    if (args.length !== 1 || !output || typeof output !== 'object' || Array.isArray(output)) return print(...args);
+    const specific = output.hookSpecificOutput ?? { hookEventName: 'UserPromptSubmit' };
+    const existing = specific.additionalContext;
+    specific.additionalContext = existing ? `${NO_RECALL_NOTE}\n\n${existing}` : NO_RECALL_NOTE;
+    output.hookSpecificOutput = specific;
+    return print(JSON.stringify(output));
+  };
+}
+
+/**
+ * Session ownership (OMC_SESSION_OWNERSHIP, scripts/lib/session-owner.mjs). Returns what this hook must say:
+ * { block: true, text } for a live other host under enforce; { block: false, text } for a message that goes with the
+ * prompt (a live other host under observe, or an owner that could not be probed); null when nothing is said.
+ */
+function sessionOwnershipNotice(sessionId) {
+  const mode = ownershipMode(process.env);
+  if (mode === 'off' || !sessionId) return null;
+  let verdict;
+  try {
+    verdict = checkOwner(sessionId, resolveHostPid(process.env));
+  } catch {
+    verdict = 'unknown';
+  }
+  if (verdict === 'own' || verdict === 'invalid') return null;
+  if (verdict === 'unknown') {
+    return { block: false, text: `Session ${sessionId} could not be checked for another running host; this prompt goes on.` };
+  }
+  return {
+    block: mode === 'enforce',
+    text: `Session ${sessionId} is in use by another running Claude Code host. Continue it in a new session with: claude --resume ${sessionId} --fork-session`,
+  };
+}
+
+/** Adds `text` as systemMessage to the single JSON this hook prints (once), as attachJevDeliveryGuardMessage does. */
+function attachSystemMessage(text) {
+  const print = console.log.bind(console);
+  let pending = text;
+  console.log = (...args) => {
+    if (pending && typeof args[0] === 'string') {
+      try {
+        const output = JSON.parse(args[0]);
+        if (output && typeof output === 'object' && !Array.isArray(output)) {
+          output.systemMessage = [output.systemMessage, pending].filter(Boolean).join('\n');
+          delete output.suppressOutput;
+          args[0] = JSON.stringify(output);
+          pending = null;
+        }
+      } catch { /* not JSON: printed as it is */ }
+    }
+    print(...args);
+  };
+}
 
 /**
  * Jev delivery guard (scripts/lib/jev-delivery-guard.mjs). Loaded only when OMC_JEV_GUARD is 1 or
@@ -2192,6 +2404,139 @@ async function attachJevDeliveryGuardMessage(data, omcRoot) {
   } catch { /* the guard never breaks the hook */ }
 }
 
+/**
+ * Time envelope (opt-in: OMC_TIME_ENVELOPE=1; the zone comes from OMC_USER_TIMEZONE). The line goes to
+ * hookSpecificOutput.additionalContext, the text the model sees. It wraps console.log as the Jev delivery
+ * guard does, so both messages land in the one JSON this hook prints. Any failure leaves the hook unchanged.
+ */
+function attachTimeEnvelope(data, omcRoot) {
+  if (process.env.OMC_TIME_ENVELOPE !== '1') return;
+  let line;
+  try {
+    const now = Date.now();
+    const stateFile = timeEnvelopeFile(omcRoot, data.session_id || data.sessionId || '');
+    const previousMs = stateFile ? readPromptMs(stateFile) : null;
+    line = formatTimeEnvelope({ now, timeZone: process.env.OMC_USER_TIMEZONE, previousMs });
+    if (stateFile) writePromptMs(stateFile, now);
+  } catch { return; }
+  const print = console.log.bind(console);
+  let added = false;
+  console.log = (...args) => {
+    if (!added && typeof args[0] === 'string') {
+      try {
+        const output = JSON.parse(args[0]);
+        if (output && typeof output === 'object' && !Array.isArray(output)) {
+          addTimeLine(output, line);
+          args[0] = JSON.stringify(output);
+          added = true;
+        }
+      } catch { /* not JSON: printed as it is */ }
+    }
+    print(...args);
+  };
+}
+
+function addTimeLine(output, line) {
+  const specific = output.hookSpecificOutput;
+  if (specific && typeof specific === 'object' && !Array.isArray(specific)) {
+    specific.additionalContext = typeof specific.additionalContext === 'string' && specific.additionalContext
+      ? `${specific.additionalContext}\n${line}`
+      : line;
+  } else {
+    output.hookSpecificOutput = { hookEventName: 'UserPromptSubmit', additionalContext: line };
+  }
+  delete output.suppressOutput;
+}
+
+/**
+ * Plan attestation notice (scripts/lib/plan-attestation-guard.mjs). Off unless OMC_PLAN_ATTEST_GUARD is 1: the check returns before
+ * it loads anything. The notice joins the single JSON this hook prints, as additionalContext, and is printed on its own when the
+ * hook prints nothing else. It counts as told only once printed. Any failure gives no notice.
+ */
+let finishPlanAttestationNotice = null;
+
+/**
+ * `omc: off-record` that recorded nothing (OMC_OFF_RECORD unset, or no session id). The notice joins the single JSON this
+ * hook prints, as systemMessage (suppressOutput is dropped so it shows), and is printed on its own when the hook prints
+ * nothing else. It is shown once. Returns the function that prints it when nothing else was printed.
+ */
+const OFF_RECORD_NOT_STARTED = 'omc: off-record did not start: this session still sends as usual. Off-record needs OMC_OFF_RECORD=1 and a session id.';
+// A near miss of the command in a session that is already off-record: nothing changes, and the session stays off-record.
+const OFF_RECORD_NEAR_MISS_STAYS = 'omc: off-record was not read as the command (the first line must be exactly `omc: off-record`). This session is already off-record and stays so.';
+let finishOffRecordNotice = null;
+
+function attachOffRecordNotice(text = OFF_RECORD_NOT_STARTED) {
+  const print = console.log.bind(console);
+  let pending = text;
+  console.log = (...args) => {
+    if (pending && typeof args[0] === 'string') {
+      let output = null;
+      try { output = JSON.parse(args[0]); } catch { output = null; }
+      if (output && typeof output === 'object' && !Array.isArray(output)) {
+        output.systemMessage = [output.systemMessage, pending].filter(Boolean).join('\n');
+        delete output.suppressOutput;
+        pending = null;
+        args[0] = JSON.stringify(output);
+      }
+    }
+    print(...args);
+  };
+  return () => {
+    if (!pending) return;
+    const text = pending;
+    pending = null;
+    print(JSON.stringify({ continue: true, systemMessage: text }));
+  };
+}
+
+async function attachPlanAttestationNotice(data, omcRoot) {
+  if (process.env.OMC_PLAN_ATTEST_GUARD !== '1') return null;
+  try {
+    const { planAttestationNotice } = await import('./lib/plan-attestation-guard.mjs');
+    let pending = planAttestationNotice(data, omcRoot);
+    if (!pending) return null;
+    const print = console.log.bind(console);
+    console.log = (...args) => {
+      let output = null;
+      if (pending && typeof args[0] === 'string') {
+        try { output = JSON.parse(args[0]); } catch { output = null; }
+      }
+      if (pending && output && typeof output === 'object' && !Array.isArray(output)) {
+        const shown = pending;
+        pending = null;
+        output.hookSpecificOutput = {
+          ...output.hookSpecificOutput,
+          hookEventName: 'UserPromptSubmit',
+          additionalContext: [output.hookSpecificOutput?.additionalContext, shown.text].filter(Boolean).join('\n'),
+        };
+        delete output.suppressOutput; // the notice is meant to be seen
+        print(JSON.stringify(output));
+        shown.confirm();
+        return;
+      }
+      print(...args);
+    };
+    return () => {
+      if (!pending) return;
+      const shown = pending;
+      pending = null;
+      print(JSON.stringify(createHookOutput(shown.text)));
+      shown.confirm();
+    };
+  } catch {
+    return null; // the notice never breaks the hook
+  }
+}
+
+// The skipped paths below never record the off-record switch, so an off-record command must say that it did not start.
+const OFF_RECORD_SKIPPED = 'omc: off-record did not start: keyword detection is skipped in this process, so this session still sends as usual.';
+
+async function answerSkipped(fallback) {
+  let prompt;
+  try { prompt = extractPrompt(await readStdin()); } catch { prompt = undefined; }
+  console.log(JSON.stringify(offRecordCommand(prompt) === 'off' || offRecordNearMiss(prompt) ? { continue: true, systemMessage: OFF_RECORD_SKIPPED } : fallback));
+}
+
 // Main
 async function main() {
   // Skip guard: check OMC_SKIP_HOOKS env var (see issue #838)
@@ -2201,14 +2546,19 @@ async function main() {
     process.env.DISABLE_OMC === 'true' ||
     _skipHooks.includes('keyword-detector')
   ) {
-    console.log(JSON.stringify({ continue: true }));
+    await answerSkipped({ continue: true });
     return;
   }
+
+  // Renew this session's cache-occupancy record while its owner runs, so a foreign reader does not expire an occupied root after 30 days.
+  try {
+    if (process.env.CLAUDE_PLUGIN_ROOT) renewCacheOccupancy(process.env.CLAUDE_PLUGIN_ROOT, getClaudeConfigDir());
+  } catch { /* occupancy renewal is best-effort */ }
 
   // Team worker guard: prevent keyword detection inside team workers to avoid
   // infinite spawning loops (worker detects "team" -> invokes team skill -> spawns more workers)
   if (process.env.OMC_TEAM_WORKER) {
-    console.log(JSON.stringify({ continue: true, suppressOutput: true }));
+    await answerSkipped({ continue: true, suppressOutput: true });
     return;
   }
 
@@ -2221,17 +2571,126 @@ async function main() {
 
     let data = {};
     try { data = JSON.parse(input); } catch {}
+    if (process.env.OMC_HERDR_BRIDGE === '1') await import('./lib/herdr-bridge.mjs').then((m) => m.reportHerdrHook('UserPromptSubmit', data), () => {});
     await setJevHookContext(data);
     const directory = data.cwd || data.directory || process.cwd();
     const sessionId = data.session_id || data.sessionId || '';
     setJevSessionId(sessionId, data.agent_id || data.agentId);
+    if (process.env.OMC_KEEP_AWAKE === '1') {
+      try {
+        const { touchLease, deliverSystemMessage } = await import('./lib/keep-awake.mjs');
+        const notice = touchLease(sessionId, 900);
+        if (notice) deliverSystemMessage(notice);
+      } catch { /* keep-awake never breaks the hook */ }
+    }
     const omcRoot = await resolveOmcStateRoot(directory);
+    // One wish turn per user prompt (OMC_WISHLIST=1). Counted before any early return below.
+    if (process.env.OMC_WISHLIST === '1') {
+      try { advanceWishTurn(omcRoot); } catch { /* the counter never breaks the hook */ }
+    }
+    const ownership = sessionOwnershipNotice(sessionId);
+    if (ownership?.block) {
+      console.log(JSON.stringify({ decision: 'block', reason: ownership.text }));
+      return;
+    }
+    clearDeckEntry(sessionId); // a prompt answers the pending permission, question or idle prompt (Stream Deck entry)
+    if (ownership) attachSystemMessage(ownership.text);
+    const presence = await presenceHintCheck(join(omcRoot, 'state'), sessionId);
+    presenceHintForPrompt = presence.line;
+    commitPresenceHintForPrompt = presence.commit;
     await attachJevDeliveryGuardMessage(data, omcRoot);
+    attachTimeEnvelope(data, omcRoot);
+    // Opt-in plan turn guard (OMC_PLAN_TURN_GUARD=1): records the prompt before the early exits below.
+    await recordPromptShape(data);
+    finishPlanAttestationNotice = await attachPlanAttestationNotice(data, omcRoot);
 
-    const prompt = extractPrompt(input);
+    // With OMC_PRIVATE_TAGS=1 the private text is removed once, here, so the workflow state and the JEV shadow never keep it.
+    let prompt = process.env.OMC_PRIVATE_TAGS === '1' ? stripPrivate(extractPrompt(input)) : extractPrompt(input);
     if (!prompt) {
       console.log(JSON.stringify({ continue: true, suppressOutput: true }));
       return;
+    }
+    // The off-record switch is written before the Jev calls below, so they see it. A failed write never breaks the hook.
+    const recordCommand = offRecordCommand(prompt);
+    // A near miss of the command (`omc: off-record.`) records nothing, so it is said out loud like an off command that recorded nothing.
+    if (offRecordNearMiss(prompt)) finishOffRecordNotice = attachOffRecordNotice(offRecordMarkedSync(sessionId) ? OFF_RECORD_NEAR_MISS_STAYS : OFF_RECORD_NOT_STARTED);
+    if (recordCommand) {
+      let recorded = false;
+      try {
+        recorded = setOffRecord({ sessionId, offRecord: recordCommand === 'off' });
+      } catch {
+        // The switch stays as it was.
+      }
+      // An off-record command that recorded nothing is said out loud: the session would otherwise be taken for private.
+      if (recordCommand === 'off' && !recorded) finishOffRecordNotice = attachOffRecordNotice();
+    }
+
+    // Record commands act only with OMC_OFF_RECORD=1. `omc: help` blocks the prompt with the list of forms; the host
+    // keeps the prompt in its transcript. `omc: no-recall` adds a note to this hook's output and the prompt goes on.
+    const recordSwitch = offRecordSwitchOn() ? parseRecordSwitch(prompt) : { command: null, rest: '' };
+    if (recordSwitch.command === 'help') {
+      const offRecord = offRecordMarkedSync(sessionId);
+      console.log(JSON.stringify({
+        decision: 'block',
+        reason: recordHelpReason(offRecord),
+        hookSpecificOutput: { hookEventName: 'UserPromptSubmit', suppressOriginalPrompt: true },
+      }));
+      return;
+    }
+    if (recordSwitch.command === 'no-recall') {
+      attachNoRecallNote();
+      // The rest of the prompt is what the detectors read, so its own prefixes (quick:, force:, !, /ralplan) count from its start.
+      prompt = recordSwitch.rest;
+    }
+
+    // Opt-in automatic checkpoints and turn commits (OMC_AUTO_CHECKPOINT=1, OMC_AUTO_COMMIT=1): start the turn. Fail-open.
+    if (process.env.OMC_AUTO_CHECKPOINT === '1' || process.env.OMC_AUTO_COMMIT === '1') {
+      try {
+        const { onTurn } = await import('./lib/auto-checkpoint.mjs');
+        await onTurn({ sessionId, prompt, cwd: directory, stateDir: join(omcRoot, 'state') });
+      } catch { /* fail-open */ }
+    }
+
+    // Strip pasted system-echo blocks BEFORE any mode-keyword dispatch runs.
+    // This covers both the hasActionableKeyword() call sites AND alternative
+    // matchers (e.g. isAntiSlopCleanupRequest) that bypass it. The helper
+    // inside hasActionableKeyword also strips defensively, which stays as
+    // belt-and-suspenders.
+    const cleanPrompt = stripSystemEchoes(
+      sanitizeForKeywordDetection(prompt).toLowerCase(),
+    );
+
+    // Knowledge Work context (OMC_KNOWLEDGE_MODE=1): a note for document work, given once per session and context change.
+    // It is computed before the early-return paths (named workflows, explicit ralplan, team and ralph follow-ups), which
+    // include it in their output; its seen record is committed only when that output is emitted. A retired or /ask prompt
+    // gets no output from this hook and is not counted, so it writes no record.
+    let workContextNoteText = '';
+    let commitWorkContextNote = () => {};
+    if (process.env.OMC_KNOWLEDGE_MODE === '1' && !isRetiredSlashInvocation(prompt) && !isExplicitAskSlashInvocation(prompt)) {
+      const workContext = detectWorkContext({
+        prompt: cleanPrompt,
+        files: () => scanProjectFiles(projectScanDirectory(directory)),
+        state: readWorkContextMode(omcRoot),
+      });
+      const safeSessionId = sessionId && /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,255}$/.test(sessionId) ? sessionId : '';
+      let seenPaths = null;
+      if (safeSessionId) {
+        try {
+          seenPaths = await resolveSessionStatePathsForHook(directory, 'work-context', safeSessionId, { fileName: 'work-context-seen.json' });
+        } catch {
+          // The hook fails open: without paths the note may repeat, which is bounded by the block size.
+        }
+      }
+      const workContextNote = workContextNoteFor(seenPaths, workContext);
+      workContextNoteText = workContextNote.text;
+      commitWorkContextNote = workContextNote.commit;
+    }
+
+    // Channel stream (OMC_CHANNEL_STREAM): the turn starts; the reply daemon draws its progress draft from these rows.
+    if (process.env.OMC_CHANNEL_STREAM) {
+      try {
+        (await import('./lib/progress-draft.mjs')).recordChannelStreamRow('UserPromptSubmit', data, directory);
+      } catch { /* never breaks the hook */ }
     }
 
     // Named profiles are an explicit command surface. Handle them before generic
@@ -2243,13 +2702,18 @@ async function main() {
       )));
       return;
     }
+    if (workflowInvocation.kind === 'valid' && keywordSkillOff('autopilot', directory)) {
+      console.log(JSON.stringify({ continue: true, suppressOutput: true }));
+      return;
+    }
     if (workflowInvocation.kind === 'valid') {
       try {
         if (!isWorkflowRuntimeSupported()) throw new Error('named autopilot workflow profiles require Linux with flock');
         const resumedPrompt = resumeWorkflowProfile(directory, sessionId, workflowInvocation.workflowName, omcRoot);
         if (resumedPrompt === false) throw new Error('workflow_descriptor_integrity_failed');
         if (resumedPrompt) {
-          console.log(JSON.stringify(createHookOutput(resumedPrompt)));
+          commitWorkContextNote();
+          console.log(JSON.stringify(createHookOutput(workContextNoteText + resumedPrompt)));
           return;
         }
         const workflow = selectWorkflowProfile(directory, workflowInvocation.workflowName);
@@ -2257,7 +2721,8 @@ async function main() {
         if (!stagePrompt) {
           throw new Error('Could not persist workflow state.');
         }
-        console.log(JSON.stringify(createHookOutput(stagePrompt)));
+        commitWorkContextNote();
+        console.log(JSON.stringify(createHookOutput(workContextNoteText + stagePrompt)));
       } catch (error) {
         const message = error instanceof Error ? error.message : 'Workflow activation failed.';
         console.log(JSON.stringify(createHookOutput(
@@ -2280,15 +2745,22 @@ async function main() {
       return;
     }
 
+    if (isExplicitRalplanSlashInvocation(prompt) && keywordSkillOff('ralplan', directory)) {
+      console.log(JSON.stringify({ continue: true, suppressOutput: true }));
+      return;
+    }
     if (isExplicitRalplanSlashInvocation(prompt)) {
       const activationError = activateRalplanStartupState(directory, prompt, sessionId, omcRoot);
       if (activationError) {
+        commitWorkContextNote();
         console.log(JSON.stringify(createHookOutput(
-          `[OMC STATE ERROR] ${activationError} No ralplan state was activated.`,
+          workContextNoteText + `[OMC STATE ERROR] ${activationError} No ralplan state was activated.`,
         )));
         return;
       }
+      commitWorkContextNote();
       console.log(JSON.stringify(createHookOutput(
+        workContextNoteText +
         `[RALPLAN INIT]\n` +
         `Explicit /ralplan invoke detected during UserPromptSubmit.\n` +
         `ralplan state has been initialized immediately and marked awaiting confirmation so the stop hook will not block this startup path.\n\n` +
@@ -2296,15 +2768,6 @@ async function main() {
       )));
       return;
     }
-
-    // Strip pasted system-echo blocks BEFORE any mode-keyword dispatch runs.
-    // This covers both the hasActionableKeyword() call sites AND alternative
-    // matchers (e.g. isAntiSlopCleanupRequest) that bypass it. The helper
-    // inside hasActionableKeyword also strips defensively, which stays as
-    // belt-and-suspenders.
-    const cleanPrompt = stripSystemEchoes(
-      sanitizeForKeywordDetection(prompt).toLowerCase(),
-    );
 
     // Collect all matching keywords
     const matches = [];
@@ -2414,6 +2877,7 @@ async function main() {
     if (NO_IMPLEMENT_PATTERN.test(cleanPrompt) && !/^\s*\//.test(prompt)) {
       resolved = resolved.filter((m) => !CODE_EDITING_SKILLS.has(m.name));
     }
+    resolved = resolved.filter((m) => !keywordSkillOff(m.name, directory));
 
     const permissionMode = data.permission_mode;
     if (isJevShadowOptedIn('skill-trigger', process.env, permissionMode)) {
@@ -2432,7 +2896,8 @@ async function main() {
         const keywordsBefore = resolved.map((match) => match.name);
         if (jevChoice && jevChoice !== 'none') {
           // Override with Jev's chosen skill
-          const matchedKeyword = uniqueMatches.find((m) => m.name === jevChoice);
+          // Only a skill the skill states leave on: resolved has the off ones filtered out, and Jev must not bring them back.
+          const matchedKeyword = uniqueMatches.find((m) => m.name === jevChoice && !keywordSkillOff(m.name, directory));
           resolved = matchedKeyword ? [matchedKeyword] : resolved;
         } else if (jevChoice === 'none') {
           // Jev says no trigger
@@ -2445,28 +2910,7 @@ async function main() {
         }
       }
     }
-    if (isJevShadowOptedIn('intent', process.env, permissionMode)) {
-      // The answer is read only when it can add the intent skill; otherwise the hook does not wait for it.
-      const intentAnswerUsed =
-        isIntentApplyEnabled() &&
-        !disabledKeywords.has('intent') &&
-        !resolved.some((match) => match.name === 'intent');
-      const jevResult = recordJevShadow({
-        point: 'intent',
-        state: { prompt: cleanPrompt, mode_name: 'intent' },
-        questions: INTENT_QUESTIONS,
-        heuristic: INTENT_SLASH_PATTERN.test(cleanPrompt),
-        permissionMode,
-        waitForAnswer: intentAnswerUsed,
-      });
-      // In active mode with opt-in, intent Jev answer decides whether to invoke the skill
-      // The keywordDetector.disabled opt-out still wins, and intent is added at most once.
-      if (intentAnswerUsed) {
-        if (isYesProbability(jevNoulOf(jevResult, 'intent'))) {
-          resolved.push({ name: 'intent', args: '' });
-        }
-      }
-    }
+    // The intent point is retired (#5039): no Jev call and no intent skill from Jev.
 
     // Apply task-size filtering: suppress heavy keywords for small tasks (issue #4805)
     // Heavy keywords are: ralph, autopilot, team, ralplan
@@ -2474,11 +2918,20 @@ async function main() {
     const taskSizeDetectionConfig = loadTaskSizeDetectionConfig(directory);
     const taskSizeNotice = isTaskSizeNoticeEnabled();
     const taskSizeNotes = [];
+    const taskSizeNoteCommits = [];
+    const commitTaskSizeNotes = () => {
+      for (const commit of taskSizeNoteCommits) commit();
+    };
+
+    if (workContextNoteText) {
+      taskSizeNotes.push(workContextNoteText);
+      taskSizeNoteCommits.push(commitWorkContextNote);
+    }
 
     // RALPLAN gate (issue #997), applied before task-size suppression as in the TypeScript
     // bridge: an underspecified ralph prompt is redirected to ralplan, and the heavy-mode
     // suppression below is skipped because the task is planned, not executed.
-    const ralphGated = applyRalphRalplanGate(resolved, removeCodeBlocksForRalphGate(prompt), disabledKeywords);
+    const ralphGated = applyRalphRalplanGate(resolved, sanitizeForRalplanGate(prompt), disabledKeywords.has('ralplan') || keywordSkillOff('ralplan', directory));
     if (ralphGated) {
       resolved = ralphGated.matches;
       taskSizeNotes.push(`${ralphGated.note}\n\n`);
@@ -2702,12 +3155,14 @@ async function main() {
           approvedExecutionLaunchHint: Boolean(ralphHint),
         });
 
-        if (isTeamFollowup) {
-          console.log(JSON.stringify(createHookOutput(createSkillInvocation('team', prompt, '', directory))));
+        if (isTeamFollowup && !keywordSkillOff('team', directory)) {
+          commitWorkContextNote();
+          console.log(JSON.stringify(createHookOutput(workContextNoteText + createSkillInvocation('team', prompt, '', directory))));
           return;
         }
-        if (isRalphFollowup) {
-          console.log(JSON.stringify(createHookOutput(createSkillInvocation('ralph', prompt, '', directory))));
+        if (isRalphFollowup && !keywordSkillOff('ralph', directory)) {
+          commitWorkContextNote();
+          console.log(JSON.stringify(createHookOutput(workContextNoteText + createSkillInvocation('ralph', prompt, '', directory))));
           return;
         }
 
@@ -2726,14 +3181,44 @@ async function main() {
     // The keywords reach the rest of the hook: now the skill-trigger application counts.
     if (pendingSkillTriggerApplied) recordJevApplied('skill-trigger', pendingSkillTriggerApplied);
 
+    const listNotes = await taskListPromptNotes(data, prompt, { keywords: resolved.length, omcRoot });
+
     // Nothing left to act on (no keywords, or all opted out) - pass through.
     // Keep this after approved follow-up handling so short post-ralplan
     // prompts like "team" can launch the approved execution path even
     // though generic team keyword auto-detection is disabled.
+    // @alias mentions of project references (OMC_REFERENCES=1). They are added on the keyword and pass-through paths below;
+    // the workflow-stage, ralplan and approved follow-up outputs above return earlier and do not carry them.
+    const referenceNotes = referenceMentionNotes(prompt, directory);
     if (resolved.length === 0) {
-      console.log(JSON.stringify(taskSizeNotes.length > 0
-        ? createHookOutput(taskSizeNotes.join(''))
+      // Stage hint (OMC_STAGE_HINTS=1): one line naming the skill that fits a plain prompt, once per session and skill.
+      // It needs a valid session id to record the shown skills. A failure gives no hint and leaves the output as it is.
+      const stageSessionId = sessionId && /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,255}$/.test(sessionId) ? sessionId : undefined;
+      // A prompt that no stage rule of either work context matches gets no hint, so the state path and the work context
+      // (which may scan the project tree) are not needed for it.
+      const stageRuleCouldMatch = ['dev', 'knowledge'].some((context) => suggestStageSkill({ prompt: cleanPrompt, context }) !== null);
+      if (process.env.OMC_STAGE_HINTS === '1' && stageSessionId && stageRuleCouldMatch) {
+        try {
+          const { writePath } = await resolveSessionStatePathsForHook(directory, 'stage-hints', stageSessionId);
+          const stageContext = detectWorkContext({
+            prompt: cleanPrompt,
+            files: () => scanProjectFiles(projectScanDirectory(directory)),
+            state: readWorkContextMode(omcRoot),
+          }).context;
+          const stageNote = stageHintNoteFor(writePath, { prompt: cleanPrompt, context: stageContext });
+          if (stageNote) taskSizeNotes.push(stageNote);
+        } catch {
+          // Fail open: the prompt gets no stage hint.
+        }
+      }
+      const idleQuota = quotaHorizonNote({ omcRoot, sessionId });
+      const notes = [idleQuota ? `${idleQuota.text}\n\n` : '', listNotes.text, ...taskSizeNotes, referenceNotes].filter(Boolean);
+      if (listNotes.text) listNotes.commit();
+      console.log(JSON.stringify(notes.length > 0 || presenceHintForPrompt
+        ? createHookOutput(notes.join(''))
         : { continue: true, suppressOutput: true }));
+      idleQuota?.commit();
+      commitTaskSizeNotes();
       return;
     }
 
@@ -2776,6 +3261,7 @@ async function main() {
         console.log(JSON.stringify(createHookOutput(
           taskSizeNotes.join('') + `[OMC STATE ERROR] ${activationError} No ${mode.name} state was activated.`,
         )));
+        commitTaskSizeNotes();
         return;
       }
     }
@@ -2787,7 +3273,9 @@ async function main() {
       }
     }
 
-    const additionalContextParts = [...taskSizeNotes];
+    // The quota horizon goes first; it is recorded as sent only after the answer that carries it is printed.
+    const quota = quotaHorizonNote({ omcRoot, sessionId });
+    const additionalContextParts = [quota ? `${quota.text}\n\n` : '', listNotes.text, ...taskSizeNotes, referenceNotes].filter(Boolean);
     for (const [keywordName, message] of MODE_MESSAGE_KEYWORDS) {
       const index = resolved.findIndex(m => m.name === keywordName);
       if (index !== -1) {
@@ -2796,9 +3284,34 @@ async function main() {
       }
     }
 
+    const transcriptPath = data.transcript_path || data.transcriptPath || '';
     if (resolved.length === 0 && additionalContextParts.length > 0) {
-      console.log(JSON.stringify(createHookOutput(additionalContextParts.join(''))));
+      if (listNotes.text) listNotes.commit();
+      const fresh = undeliveredParts(additionalContextParts, transcriptPath, 'UserPromptSubmit');
+      console.log(JSON.stringify(fresh.length > 0
+        ? createHookOutput(fresh.join(''))
+        : { continue: true, suppressOutput: true }));
+      quota?.commit();
+      commitTaskSizeNotes();
       return;
+    }
+
+    // Quality gate for knowledge work (OMC_KNOWLEDGE_GATES=1): a workflow started on document work names its completion
+    // criteria. The detection is the work-context function itself; when it fails, no line is added.
+    if (process.env.OMC_KNOWLEDGE_GATES === '1' && resolved.length > 0) {
+      try {
+        const workContext = detectWorkContext({
+          prompt: cleanPrompt,
+          files: () => scanProjectFiles(projectScanDirectory(directory)),
+          state: readWorkContextMode(omcRoot),
+        });
+        const gate = workContext.context === 'knowledge' && workContext.confidence !== 'low'
+          ? resolved.map((match) => KNOWLEDGE_QUALITY_GATES.get(match.name)).find(Boolean)
+          : undefined;
+        if (gate) additionalContextParts.push(`[OMC CONTEXT: knowledge]\n${gate}\n\n`);
+      } catch {
+        // Fail open: the workflow runs without the gate line.
+      }
     }
 
     if (resolved.length > 0) {
@@ -2806,7 +3319,13 @@ async function main() {
     }
 
     if (additionalContextParts.length > 0) {
-      console.log(JSON.stringify(createHookOutput(additionalContextParts.join(''))));
+      if (listNotes.text) listNotes.commit();
+      const fresh = undeliveredParts(additionalContextParts, transcriptPath, 'UserPromptSubmit');
+      console.log(JSON.stringify(fresh.length > 0
+        ? createHookOutput(fresh.join(''))
+        : { continue: true, suppressOutput: true }));
+      quota?.commit();
+      commitTaskSizeNotes();
       return;
     }
   } catch (error) {
@@ -2815,4 +3334,7 @@ async function main() {
   }
 }
 
-main();
+main().then(() => {
+  finishOffRecordNotice?.();
+  finishPlanAttestationNotice?.();
+});

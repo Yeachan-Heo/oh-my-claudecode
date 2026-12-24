@@ -1049,4 +1049,3 @@ function shellHasForegroundJob(shellPid) {
         return null;
     }
 }
-//# sourceMappingURL=tmux-detector.js.map

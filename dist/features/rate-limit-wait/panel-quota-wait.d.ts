@@ -134,4 +134,3 @@ export declare function runDaemonPanelQuotaPass({ stateDir, env, tmux, readQuota
     now?: () => number;
     monotonic?: () => number;
 }): Promise<PanelState | null>;
-//# sourceMappingURL=panel-quota-wait.d.ts.map

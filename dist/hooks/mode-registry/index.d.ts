@@ -160,4 +160,3 @@ export declare function readModeMarker(mode: ExecutionMode, cwd: string): Record
  * @param cwd - Working directory
  */
 export declare function forceRemoveMarker(mode: ExecutionMode, cwd: string): boolean;
-//# sourceMappingURL=index.d.ts.map

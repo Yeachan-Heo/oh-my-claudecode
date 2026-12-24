@@ -18,18 +18,26 @@
 import type { MessagePart, MessageWithParts, MessagesTransformHook, ValidationResult } from "./types.js";
 export * from "./types.js";
 export * from "./constants.js";
+/** @deprecated no replacement; removal in the next major */
 export declare function isExtendedThinkingModel(modelID: string): boolean;
+/** @deprecated no replacement; removal in the next major */
 export declare function hasContentParts(parts: MessagePart[]): boolean;
+/** @deprecated no replacement; removal in the next major */
 export declare function startsWithThinkingBlock(parts: MessagePart[]): boolean;
+/** @deprecated no replacement; removal in the next major */
 export declare function findPreviousThinkingContent(messages: MessageWithParts[], currentIndex: number): string;
+/** @deprecated no replacement; removal in the next major */
 export declare function prependThinkingBlock(message: MessageWithParts, thinkingContent: string): void;
+/** @deprecated no replacement; removal in the next major */
 export declare function validateMessage(message: MessageWithParts, messages: MessageWithParts[], index: number, modelID: string): ValidationResult;
+/** @deprecated no replacement; removal in the next major */
 export declare function createThinkingBlockValidatorHook(): MessagesTransformHook;
+/** @deprecated no replacement; removal in the next major */
 export declare function validateMessages(messages: MessageWithParts[], modelID: string): ValidationResult[];
+/** @deprecated no replacement; removal in the next major */
 export declare function getValidationStats(results: ValidationResult[]): {
     total: number;
     valid: number;
     fixed: number;
     issues: number;
 };
-//# sourceMappingURL=index.d.ts.map

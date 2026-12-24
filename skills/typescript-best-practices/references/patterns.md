@@ -1,84 +1,148 @@
-# TypeScript Patterns
+# TypeScript patterns
 
-Concrete code patterns for each rule. Adapted from pstack's patterns
-reference (see docs/CREDITS.md). The underlying principles are
-language-agnostic.
+Read these examples before applying [TypeScript best practices](../SKILL.md).
+Use the type system discipline in [principles](../../principles/SKILL.md#type-system-discipline).
+The examples use Zod because it is already installed in this repository.
+Reuse an existing schema before defining another one.
 
-## Branded types
+## Schema-first parsing
 
-Brand primitives so they can't be mixed up. Validate once at the boundary.
+One runtime schema owns the shape. Infer its TypeScript type instead of
+maintaining a parallel interface and property-by-property guard.
 
 ```ts
-type AgentId = string & { readonly __brand: "AgentId" };
+import { z } from 'zod';
 
-function isAgentId(input: string): input is AgentId {
-  return isUUID(input);
+const AgentConfigSchema = z.object({
+  retries: z.number().int().nonnegative(),
+  mode: z.enum(['serial', 'parallel']),
+});
+type AgentConfig = z.infer<typeof AgentConfigSchema>;
+
+function parseAgentConfig(input: unknown): AgentConfig {
+  return AgentConfigSchema.parse(input);
 }
-
-function parseAgentId(input: string): AgentId {
-  if (!isAgentId(input)) throw new Error(`Invalid agent id: ${input}`);
-  return input;
-}
-
-function focusAgent(id: AgentId): void { /* trusted */ }
 ```
 
-## Discriminated unions
+Use `safeParse` for expected parse failures. Keep `unknown` and loose
+`Record<string, unknown>` values at the boundary. Downstream functions take
+`AgentConfig`. Do not add a dependency for one guard.
 
-Model variants with a literal discriminant. Every variant shares the field
-name; each variant's value is unique.
+## Authoritative derived types
+
+When a generated protocol, OpenAPI, GraphQL, or database type owns a shape,
+import it and derive the portion you need with `Pick` or `Omit`. For a
+function's result, use `Awaited<ReturnType<typeof loadConfig>>`; for its
+arguments, use `Parameters<typeof loadConfig>`. Use `typeof` for a value's
+shape. A second handwritten interface can drift from the authority.
+
+## Validated brands
+
+A brand must come from validation, not an unchecked `as`. Use the repository's
+existing brand convention. This guard verifies the complete UUID format it
+promises before a caller can obtain an `AgentId`.
+
+```ts
+type AgentId = string & { readonly __brand: 'AgentId' };
+
+function isAgentId(input: unknown): input is AgentId {
+  return typeof input === 'string'
+    && /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(input);
+}
+
+function parseAgentId(input: unknown): AgentId {
+  if (!isAgentId(input)) throw new Error('Invalid agent id');
+  return input;
+}
+```
+
+Use the installed schema library's validated brand when it already owns the
+value. Brand only when two meanings sharing a primitive could be confused.
+A guard that checks only one field of a larger claimed object is not proof.
+
+## Discriminated unions and exhaustive `never`
+
+Optional fields plus booleans allow contradictory states. Give every valid
+variant one discriminant. The `never` assignment makes a new variant require
+an explicit branch.
 
 ```ts
 type Result<T> =
-  | { ok: true; value: T }
-  | { ok: false; error: string };
+  | { kind: 'ready'; value: T }
+  | { kind: 'error'; message: string };
 
-function handle(r: Result<number>): number {
-  if (r.ok) return r.value;   // r.error not accessible here
-  throw new Error(r.error);   // r.value not accessible here
+function render(result: Result<number>): string {
+  switch (result.kind) {
+    case 'ready':
+      return String(result.value);
+    case 'error':
+      return result.message;
+    default: {
+      const exhaustive: never = result;
+      return exhaustive;
+    }
+  }
 }
 ```
 
-## satisfies for config literals
+For a void switch, use `void exhaustive` after the `never` assignment.
 
-Check the shape without widening the type.
+## Constructive modeling and total types
 
-```ts
-const config = {
-  retries: 3,
-  timeout: 5000,
-} satisfies RetryConfig;  // retries: number (literal preserved)
-```
-
-## Parse, don't validate
-
-External data enters as `unknown` and exits as a trusted type.
+Use a structure whose values are all legal for the operation.
 
 ```ts
-function parseAgentConfig(raw: unknown): AgentConfig {
-  if (typeof raw !== "object" || raw === null) throw new Error("not an object");
-  const obj = raw as Record<string, unknown>;
-  if (typeof obj.retries !== "number") throw new Error("retries must be a number");
-  return { retries: obj.retries };
+type NonEmpty<T> = [T, ...T[]];
+type Pairs<T> = [T, T][];
+
+function first<T>(values: NonEmpty<T>): T {
+  return values[0];
+}
+
+function sum(values: number[]): number {
+  return values.reduce((total, value) => total + value, 0);
 }
 ```
 
-## No non-null assertions on external data
+`first` needs a non-empty input. `sum` is total for `[]`, so it keeps `number[]`.
+Returning `T | undefined` is another honest contract for a possibly empty
+collection. Strengthen the input only when it removes `!`, an unchecked cast,
+or a "should never happen" throw. A pairs collection makes odd element counts
+unconstructable without repeated length checks.
+
+For time ranges, store start plus a validated non-negative duration and derive
+the end. A plain `number` can be negative, so it does not establish that
+invariant. Parse or brand the duration before constructing the range.
+
+## `satisfies` and narrowing
 
 ```ts
-// BAD: crashes if the API changed
-const id = response.data.id!;
-
-// GOOD: narrow explicitly
-const id = typeof response.data?.id === "string" ? response.data.id : null;
-if (id === null) throw new Error("missing id in response");
+type RetryConfig = { mode: 'serial' | 'parallel'; retries: number };
+const config = { mode: 'serial', retries: 3 } satisfies RetryConfig;
+// config.mode remains 'serial'; config.retries is number, not the literal 3.
 ```
 
-## Readonly by default on shared shapes
+Prefer discriminant narrowing, then `in`, `typeof` or `instanceof`, then a
+verifying type guard. A cast only follows a proven invariant the compiler
+cannot express. Non-null assertions do not validate external data.
+
+## Object arguments and hot paths
 
 ```ts
-interface Config {
-  readonly retries: number;
-  readonly timeout: number;
+function rangeLength({ start, end }: { start: number; end: number }): number {
+  return end - start;
 }
+
+rangeLength({ start: 10, end: 20 });
 ```
+
+Named fields prevent swapped positional arguments. Keep positional arguments
+in render loops, tokenizers, parsers, and other hot paths when the extra object
+allocation matters. Do not impose an options object on a clear local helper
+without a concrete benefit.
+
+## Shared shapes
+
+Use `readonly` on shared configuration and data. Make mutation explicit at
+the owner. Expected failures that callers must handle belong in a result
+union; an exception remains appropriate for a genuinely exceptional failure.

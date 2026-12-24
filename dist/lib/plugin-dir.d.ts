@@ -5,4 +5,3 @@
  * and `src/cli/index.ts` (Commander option value passed as a string).
  */
 export declare function resolvePluginDirArg(rawPath: string): string;
-//# sourceMappingURL=plugin-dir.d.ts.map

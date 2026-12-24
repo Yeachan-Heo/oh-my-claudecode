@@ -117,4 +117,3 @@ export function checkProjectionDrift(installed, entries = WORKFLOW_ENTRIES) {
     }
     return { ok: unregistered.length === 0 && missing.length === 0, unregistered, missing };
 }
-//# sourceMappingURL=projections.js.map

@@ -35,4 +35,3 @@ export declare class FileProjectionStore implements ProjectionStore {
     load(): Promise<ProjectionSnapshotEnvelope | null>;
 }
 export {};
-//# sourceMappingURL=store.d.ts.map

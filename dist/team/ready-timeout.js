@@ -74,4 +74,3 @@ export function describeStartupReadyTimeout(env, effectiveMs) {
     return (`${setting} (effective ${effectiveMs}ms; ` +
         `startup wait is clamped to ${STARTUP_READY_TIMEOUT_MIN_MS}..${STARTUP_READY_TIMEOUT_MAX_MS}ms)`);
 }
-//# sourceMappingURL=ready-timeout.js.map

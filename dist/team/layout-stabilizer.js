@@ -1,4 +1,5 @@
 import { tmuxExecAsync, tmuxCmdAsync } from '../cli/tmux-utils.js';
+/** @deprecated No replacement; removal in the next major. */
 export class LayoutStabilizer {
     pending = null;
     running = false;
@@ -103,4 +104,3 @@ export class LayoutStabilizer {
         }
     }
 }
-//# sourceMappingURL=layout-stabilizer.js.map

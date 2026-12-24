@@ -62,12 +62,19 @@ export declare function getTmuxTailLines(config: NotificationConfig): number;
  * Check if an event is allowed by the given verbosity level.
  *
  * Level matrix:
- * - minimal: session-start, session-stop, session-end, session-idle
+ * - minimal: session-start, session-end, session-idle
  * - session: same as minimal (tmux tail handled separately)
  * - agent:   session events + agent-call
- * - verbose: all events
+ * - verbose: all events except compaction events
+ * - compaction events at every level: only when isCompactionEventSwitchedOn is true
  */
 export declare function isEventAllowedByVerbosity(verbosity: VerbosityLevel, event: NotificationEvent): boolean;
+/**
+ * Whether a compaction notice is switched on: OMC_NOTIFY_COMPACTION=1, or events.<event>.enabled in the
+ * notification config. Off by default. Hooks call this before they spawn the notification child, so with
+ * the switch off nothing is spawned.
+ */
+export declare function isCompactionEventSwitchedOn(config: NotificationConfig | null, event: NotificationEvent): boolean;
 /**
  * Check if tmux tail content should be included at the given verbosity level.
  *
@@ -111,6 +118,11 @@ export declare function getReplyListenerPlatformConfig(config: NotificationConfi
     slackAppToken?: string;
     slackBotToken?: string;
     slackChannelId?: string;
+    feishuAppId?: string;
+    feishuAppSecret?: string;
+    feishuChatId?: string;
+    feishuDomain?: "feishu" | "lark";
+    authorizedFeishuOpenIds?: string[];
 };
 /**
  * Get reply injection configuration.
@@ -131,25 +143,3 @@ export declare function getReplyListenerPlatformConfig(config: NotificationConfi
  * SECURITY: Logs warning when Discord bot is enabled but authorizedDiscordUserIds is empty.
  */
 export declare function getReplyConfig(): import("./types.js").ReplyConfig | null;
-import type { CustomIntegration, CustomIntegrationsConfig } from "./types.js";
-/**
- * Detect if legacy OpenClaw configuration exists.
- */
-export declare function detectLegacyOpenClawConfig(): boolean;
-/**
- * Read and migrate legacy OpenClaw config to new custom integration format.
- */
-export declare function migrateLegacyOpenClawConfig(): CustomIntegration | null;
-/**
- * Read custom integrations configuration from .omc-config.json.
- */
-export declare function getCustomIntegrationsConfig(): CustomIntegrationsConfig | null;
-/**
- * Get all custom integrations enabled for a specific event.
- */
-export declare function getCustomIntegrationsForEvent(event: string): CustomIntegration[];
-/**
- * Check if custom integrations are enabled (globally or for a specific event).
- */
-export declare function hasCustomIntegrationsEnabled(event?: string): boolean;
-//# sourceMappingURL=config.d.ts.map

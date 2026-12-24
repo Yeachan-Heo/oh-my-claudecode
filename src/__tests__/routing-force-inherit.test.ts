@@ -7,10 +7,6 @@
 
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import {
-  routeTask,
-  getModelForTask,
-} from '../features/model-routing/router.js';
-import {
   enforceModel,
   processPreToolUse,
   type AgentInput,
@@ -49,83 +45,6 @@ describe('routing.forceInherit (issue #1135)', () => {
     } else {
       process.env.OMC_ROUTING_FORCE_INHERIT = originalEnv;
     }
-  });
-
-  describe('routeTask with forceInherit', () => {
-    it('returns inherit model type when forceInherit is true', () => {
-      const result = routeTask(
-        { taskPrompt: 'Find all files', agentType: 'explore' },
-        { enabled: true, defaultTier: 'MEDIUM', forceInherit: true, escalationEnabled: false, maxEscalations: 0, tierModels: { LOW: 'haiku', MEDIUM: 'sonnet', HIGH: 'opus' } }
-      );
-
-      expect(result.model).toBe('inherit');
-      expect(result.modelType).toBe('inherit');
-      expect(result.reasons).toContain('forceInherit enabled: agents inherit parent model');
-      expect(result.confidence).toBe(1.0);
-    });
-
-    it('bypasses agent-specific overrides when forceInherit is true', () => {
-      const result = routeTask(
-        { taskPrompt: 'Design system architecture', agentType: 'architect' },
-        {
-          enabled: true,
-          defaultTier: 'MEDIUM',
-          forceInherit: true,
-          escalationEnabled: false,
-          maxEscalations: 0,
-          tierModels: { LOW: 'haiku', MEDIUM: 'sonnet', HIGH: 'opus' },
-          agentOverrides: {
-            architect: { tier: 'HIGH', reason: 'Advisory agent requires deep reasoning' },
-          },
-        }
-      );
-
-      expect(result.model).toBe('inherit');
-      expect(result.modelType).toBe('inherit');
-    });
-
-    it('bypasses complexity-based routing when forceInherit is true', () => {
-      const result = routeTask(
-        {
-          taskPrompt: 'Refactor the entire authentication architecture with security review and data migration',
-          agentType: 'executor',
-        },
-        { enabled: true, defaultTier: 'MEDIUM', forceInherit: true, escalationEnabled: false, maxEscalations: 0, tierModels: { LOW: 'haiku', MEDIUM: 'sonnet', HIGH: 'opus' } }
-      );
-
-      expect(result.model).toBe('inherit');
-      expect(result.modelType).toBe('inherit');
-    });
-
-    it('routes normally when forceInherit is false', () => {
-      const result = routeTask(
-        { taskPrompt: 'Find all files', agentType: 'explore' },
-        { enabled: true, defaultTier: 'MEDIUM', forceInherit: false, escalationEnabled: false, maxEscalations: 0, tierModels: { LOW: 'haiku', MEDIUM: 'sonnet', HIGH: 'opus' } }
-      );
-
-      expect(result.model).not.toBe('inherit');
-    });
-
-    it('routes normally when forceInherit is undefined', () => {
-      const result = routeTask(
-        { taskPrompt: 'Find all files', agentType: 'explore' },
-        { enabled: true, defaultTier: 'MEDIUM', escalationEnabled: false, maxEscalations: 0, tierModels: { LOW: 'haiku', MEDIUM: 'sonnet', HIGH: 'opus' } }
-      );
-
-      expect(result.model).not.toBe('inherit');
-    });
-  });
-
-  describe('getModelForTask with forceInherit', () => {
-    it('returns inherit for all agent types when forceInherit is true', () => {
-      const config = { enabled: true, defaultTier: 'MEDIUM' as const, forceInherit: true, escalationEnabled: false, maxEscalations: 0, tierModels: { LOW: 'haiku', MEDIUM: 'sonnet', HIGH: 'opus' } };
-
-      const agents = ['architect', 'executor', 'explore', 'writer', 'debugger', 'verifier'];
-      for (const agent of agents) {
-        const result = getModelForTask(agent, 'test task', config);
-        expect(result.model).toBe('inherit');
-      }
-    });
   });
 
   describe('enforceModel with forceInherit', () => {

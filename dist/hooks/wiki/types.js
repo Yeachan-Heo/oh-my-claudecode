@@ -16,4 +16,3 @@ export const DEFAULT_WIKI_CONFIG = {
     staleDays: 30,
     maxPageSize: 10_240, // 10KB
 };
-//# sourceMappingURL=types.js.map

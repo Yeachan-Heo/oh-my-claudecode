@@ -9,4 +9,3 @@ export declare function resolvePlanOutputPath(kind: string, config?: PluginConfi
 export declare function resolvePlanOutputAbsolutePath(directory: string, kind: string, config?: PluginConfig): string;
 export declare function resolveAutopilotPlanPath(config?: PluginConfig): string;
 export declare function resolveOpenQuestionsPlanPath(config?: PluginConfig): string;
-//# sourceMappingURL=plan-output.d.ts.map

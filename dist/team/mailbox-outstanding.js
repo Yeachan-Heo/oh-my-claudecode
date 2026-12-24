@@ -152,4 +152,3 @@ export async function countOutstandingForWorker(mailboxDir, workerName) {
     const scanned = await scanMailboxOutstanding(mailboxDir);
     return scanned[workerName] ?? ZERO_OUTSTANDING;
 }
-//# sourceMappingURL=mailbox-outstanding.js.map

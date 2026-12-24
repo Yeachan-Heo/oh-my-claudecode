@@ -22,4 +22,3 @@ import { type WikiLintReport, type WikiConfig } from './types.js';
  * @returns Lint report with issues and stats
  */
 export declare function lintWiki(root: string, config?: WikiConfig): WikiLintReport;
-//# sourceMappingURL=lint.d.ts.map

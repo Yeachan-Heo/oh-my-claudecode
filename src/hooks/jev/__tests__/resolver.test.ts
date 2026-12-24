@@ -46,8 +46,8 @@ beforeEach(async () => {
     delete process.env[key];
   }
   // Strict opt-in (owner review of #4058): a key alone enables nothing;
-  // tests that need a point opt in explicitly. Default here = all five.
-  process.env.OMC_JEV = 'intent,skill-trigger,loop-continuation,model-routing,context-pruning';
+  // tests that need a point opt in explicitly. Default here = the four enabled points.
+  process.env.OMC_JEV = 'skill-trigger,loop-continuation,model-routing,context-pruning';
   process.env.OMC_JEV_LOG_DIR = logDir;
 });
 
@@ -219,10 +219,13 @@ describe('resolveJudgment', () => {
 
   it('OMC_JEV=<points> opt-in enables only listed points', async () => {
     process.env.TYPESAFE_API_KEY = 'test-key';
-    process.env.OMC_JEV = 'intent';
+    process.env.OMC_JEV = 'skill-trigger';
     const { fetchFn, calls } = captureFetch(() => jevOk({ choice: 'x' }));
-    const enabled = await call({ point: 'intent', fetchFn });
+    const enabled = await call({ point: 'skill-trigger', fetchFn });
     expect(enabled.mode).toBe('shadow');
+    // Retired (#5039): an OMC_JEV entry naming intent does not enable it.
+    const retired = await call({ point: 'intent', fetchFn });
+    expect(retired.mode).toBe('off');
     const disabled = await call({ point: 'loop-continuation', fetchFn });
     expect(disabled.mode).toBe('off');
     expect(calls).toHaveLength(1);
@@ -366,7 +369,6 @@ describe('resolveJudgment', () => {
   it.each([
     ['task-size', 4000, 'OMC_JEV_EXCERPT_CHARS_TASK_SIZE'],
     ['skill-trigger', 1000, 'OMC_JEV_EXCERPT_CHARS_SKILL_TRIGGER'],
-    ['intent', 1000, 'OMC_JEV_EXCERPT_CHARS_INTENT'],
     ['learner-extraction', 2000, 'OMC_JEV_EXCERPT_CHARS_LEARNER_EXTRACTION'],
   ])('bounds %s state to %i characters by default, whatever OMC_JEV_EXCERPT_CHARS is, and %s changes it', async (point, limit, variable) => {
     process.env.TYPESAFE_API_KEY = 'test-key';
@@ -462,10 +464,10 @@ describe('resolveJudgment', () => {
 
   it('OMC_JEV=point:active activates that point only; other opted-in point stays shadow', async () => {
     process.env.TYPESAFE_API_KEY = 'test-key';
-    process.env.OMC_JEV = 'model-routing:active,intent';
+    process.env.OMC_JEV = 'model-routing:active,skill-trigger';
     const { fetchFn } = captureFetch(() => jevOk({ choice: 'opus' }));
     const active = await call({ point: 'model-routing', fetchFn, mapAnswer: (a) => ({ tier: a.choice ?? '' }) });
-    const shadow = await call({ point: 'intent', fetchFn });
+    const shadow = await call({ point: 'skill-trigger', fetchFn });
     expect(active).toEqual({ answer: { tier: 'opus' }, source: 'jev', mode: 'active' });
     expect(shadow.mode).toBe('shadow');
   });

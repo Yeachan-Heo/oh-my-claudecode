@@ -33,4 +33,3 @@ export function canonicalNotificationLockIdentity(lockPath) {
         }
     }
 }
-//# sourceMappingURL=mcp-dispatch-helpers.js.map

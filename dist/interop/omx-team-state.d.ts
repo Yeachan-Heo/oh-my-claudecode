@@ -130,4 +130,3 @@ export declare function listOmxTasks(teamName: string, cwd: string): Promise<Omx
  * @deprecated Interop active write path must go through broker -> OMX team_* MCP APIs.
  */
 export declare function appendOmxTeamEvent(teamName: string, event: Omit<OmxTeamEvent, 'event_id' | 'created_at' | 'team'>, cwd: string): Promise<OmxTeamEvent>;
-//# sourceMappingURL=omx-team-state.d.ts.map

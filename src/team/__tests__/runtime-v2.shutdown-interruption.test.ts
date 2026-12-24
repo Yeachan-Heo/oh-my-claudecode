@@ -1,8 +1,8 @@
-import { afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest';
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import { execFileSync, spawn, type ChildProcess } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { existsSync } from 'node:fs';
-import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises';
 import { dirname, join, resolve } from 'node:path';
 import { tmpdir } from 'node:os';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -48,7 +48,6 @@ const REPLACEMENT_INSTANCE_ID = '22222222-2222-4222-8222-222222222222';
 const INCARNATION_A_INSTANCE_ID = '33333333-3333-4333-8333-333333333333';
 const INCARNATION_B_INSTANCE_ID = '44444444-4444-4444-8444-444444444444';
 const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '../../..');
-const RUNTIME_CLI_PATH = join(REPO_ROOT, 'bridge', 'runtime-cli.cjs');
 const HAS_POSIX_TMUX = process.platform !== 'win32' && isTmuxAvailable();
 
 type StartedRecord = {
@@ -336,17 +335,28 @@ async function persistFixtureConfigAndManifest(
 }
 
 describe.skipIf(!HAS_POSIX_TMUX)('runtime v2 ordinary shutdown interruption', () => {
-  beforeAll(() => {
-    // kill-pane runs through the bundled identity guard. CI does not build
-    // bridge/ before tests, so materialize runtime-cli.cjs next to the
-    // package root where the native start-time addon can still be resolved.
+  let bundleRoot = '';
+  let bundlePath: string;
+
+  beforeAll(async () => {
+    // The builder writes relative to cwd. Keep the real identity guard and
+    // native addon available without overwriting the checkout's bridge/.
+    bundleRoot = await mkdtemp(join(tmpdir(), 'omc-shutdown-bundle-'));
+    for (const entry of ['src', 'scripts', 'node_modules', 'native', 'package.json', 'tsconfig.json']) {
+      await symlink(join(REPO_ROOT, entry), join(bundleRoot, entry));
+    }
+    bundlePath = join(bundleRoot, 'bridge', 'runtime-cli.cjs');
     execFileSync(process.execPath, [join(REPO_ROOT, 'scripts', 'build-runtime-cli.mjs')], {
-      cwd: REPO_ROOT,
+      cwd: bundleRoot,
       stdio: 'pipe',
     });
-    if (!existsSync(RUNTIME_CLI_PATH)) {
-      throw new Error(`runtime_cli_bundle_missing:${RUNTIME_CLI_PATH}`);
+    if (!existsSync(bundlePath)) {
+      throw new Error(`runtime_cli_bundle_missing:${bundlePath}`);
     }
+  });
+
+  afterAll(async () => {
+    if (bundleRoot) await rm(bundleRoot, { recursive: true, force: true });
   });
 
   let fixtureRoot = '';
@@ -389,7 +399,7 @@ describe.skipIf(!HAS_POSIX_TMUX)('runtime v2 ordinary shutdown interruption', ()
     process.env.XDG_DATA_HOME = join(home, 'data');
     process.env.CLAUDE_CONFIG_DIR = join(home, '.claude');
     process.env.OMC_STATE_DIR = stateDir;
-    process.env.OMC_RUNTIME_CLI_PATH = RUNTIME_CLI_PATH;
+    process.env.OMC_RUNTIME_CLI_PATH = bundlePath;
     process.env.TMUX_TMPDIR = tmuxTmpDir;
     const privateTmpDir = join(fixtureRoot, 'tmp');
     process.env.TMPDIR = privateTmpDir;

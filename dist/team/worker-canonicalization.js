@@ -102,4 +102,3 @@ export function canonicalizeTeamConfigWorkers(config) {
         worker_count: workers.length > 0 ? workers.length : (config.worker_count ?? 0),
     };
 }
-//# sourceMappingURL=worker-canonicalization.js.map

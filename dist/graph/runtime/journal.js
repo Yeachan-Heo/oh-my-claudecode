@@ -219,4 +219,3 @@ export class FileJournal {
         return parseJournalText(content, filePath);
     }
 }
-//# sourceMappingURL=journal.js.map
