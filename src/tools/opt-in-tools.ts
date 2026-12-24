@@ -42,6 +42,8 @@ import { artifactProviders } from './artifact/providers.js';
 import { sshFileTools } from './ssh-file-tools.js';
 import { conflictTools } from './conflict-tools.js';
 import { jqTools } from './jq-tools.js';
+import { memTools } from './mem-tools.js';
+import { sandboxTools } from './sandbox/sandbox-tools.js';
 import { reportFindingsTool } from './review-findings-tools.js';
 import { secretTools } from './secret-tools.js';
 import { testReportTools } from './test-report-tools.js';
@@ -162,6 +164,9 @@ export function buildOptInTools(env: OptInEnv = process.env): ToolDef[] {
       ? tagCategory(memTools as unknown as ToolDef[], TOOL_CATEGORIES.MEM) : []),
     ...(isToolGroupEnabled(TOOL_CATEGORIES.SANDBOX_RUN, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS)
       ? tagCategory(sandboxTools as unknown as ToolDef[], TOOL_CATEGORIES.SANDBOX_RUN) : []),
+    ...(isToolGroupEnabled(TOOL_CATEGORIES.INFO, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS)
+      ? tagCategory([omcInfoTool], TOOL_CATEGORIES.INFO)
+      : []),
     ...(isToolGroupEnabled(TOOL_CATEGORIES.REVIEW, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS)
       ? tagCategory([reportFindingsTool as unknown as ToolDef], TOOL_CATEGORIES.REVIEW)
       : []),

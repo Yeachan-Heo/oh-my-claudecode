@@ -40,6 +40,7 @@ import { loadContextText, loadEnvelope } from './lib/context-text-loader.mjs';
 import { presenceHintCheck } from './lib/presence-hint.mjs';
 import { changeWindowAdvisory } from './lib/change-window.mjs';
 import { referenceContextBlock, startReferenceSyncInBackground } from './lib/references.mjs';
+import { wishSummary } from './lib/wishlist.mjs';
 import { isTruthyProviderFlag } from './lib/provider-env-helpers.mjs';
 import { resolveInnerTimeoutMs } from './lib/hook-timeout.cjs';
 import {
