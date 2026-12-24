@@ -37,6 +37,7 @@ import { resolveConfiguredAgentModel } from './lib/agent-model-config.mjs';
 import { isModelOverlayEnabled, rememberAgentCallModel, sessionDirFor } from './lib/model-overlay.mjs';
 import { BOUNDED_GIT_TIMEOUT_MS } from './lib/bounded-git-timeout.mjs';
 import { isSkillVisibleToUser } from './lib/skill-entitlements.mjs';
+import { bundledSkillKey, resolveSkillStatesFailOpen, skillStateDenialReason, skillStateOf, skillStatesEnabled } from './lib/skill-states.mjs';
 import { matchesOmcCliSubcommand } from './lib/omc-cli-match.mjs';
 import { isJevAppliedLogEnabled, isJevShadowOptedIn, jevModeFor, jevNoulOf, recordJevApplied, recordJevShadow, setJevHookContext, setJevSessionId } from './lib/jev-shadow.mjs';
 import { pointerSecretPath } from './lib/jev-pointer-secret-path.mjs';
@@ -484,7 +485,7 @@ function toSafeSkillName(name) {
  * loadSkillsFromDirectory's entitlement filter. Hidden skills must never be
  * suggested as invocable, even when their directory exists on disk.
  */
-let cachedCanonicalSkillRegistry = null;
+const canonicalSkillRegistryByDirectory = new Map();
 
 /**
  * Build the canonical bundled-skill registry exactly like the runtime loader
@@ -496,10 +497,12 @@ let cachedCanonicalSkillRegistry = null;
  * - the first claim of a name wins (seenNames dedup), so a directory whose
  *   name is claimed as another skill's alias is not registered under its own
  *   name.
+ * Skill states are read for `directory`, the working directory of the hook call, and the registry is cached per directory.
  * Returns Map<lowercaseName, primaryName>.
  */
-function buildCanonicalSkillRegistry() {
-  if (cachedCanonicalSkillRegistry) return cachedCanonicalSkillRegistry;
+function buildCanonicalSkillRegistry(directory) {
+  const cached = canonicalSkillRegistryByDirectory.get(directory);
+  if (cached) return cached;
   const registry = new Map();
   for (const skillsDir of getPluginSkillsDirs()) {
     let entries = [];
@@ -526,6 +529,8 @@ function buildCanonicalSkillRegistry() {
         continue;
       }
       const primary = toSafeSkillName(parsed.primary || entry.name);
+      // Opt-in skill states: a skill that is off under its registered name is left out, aliases included.
+      if (isSkillOffByState(primary, directory)) continue;
       const allNames = [primary, ...parsed.aliases.map(toSafeSkillName)];
       for (const candidate of allNames) {
         const key = candidate.toLowerCase();
@@ -534,7 +539,7 @@ function buildCanonicalSkillRegistry() {
       }
     }
   }
-  cachedCanonicalSkillRegistry = registry;
+  canonicalSkillRegistryByDirectory.set(directory, registry);
   return registry;
 }
 
@@ -634,7 +639,7 @@ function resolveBundledSkill(subagentType, directory) {
   if (agentDefinitionExists(foldedName, directory, namespaced)) return null;
   // Canonical registry first: covers primaries and aliases (incl. collisions
   // like learner -> skillify, cancel-ralph -> cancel).
-  const canonicalPrimary = buildCanonicalSkillRegistry().get(foldedName);
+  const canonicalPrimary = buildCanonicalSkillRegistry(directory).get(foldedName);
   if (canonicalPrimary) return { primary: canonicalPrimary };
   // Bare identifiers stop here: the directory shortcut is reserved for the
   // pinned plugin namespace so native/session-defined agents (e.g. `Plan`)
@@ -655,7 +660,10 @@ function resolveBundledSkill(subagentType, directory) {
       } catch {
         // Keep the directory name when the file cannot be parsed.
       }
-      return { primary: toSafeSkillName(primary) };
+      const safePrimary = toSafeSkillName(primary);
+      // Opt-in skill states: an off skill is not suggested under its registered name.
+      if (isSkillOffByState(safePrimary, directory)) return null;
+      return { primary: safePrimary };
     }
   }
   return null;
@@ -2713,6 +2721,45 @@ function isForceInheritEnabled() {
   return config.routing?.forceInherit === true;
 }
 
+// Opt-in skill states (OMC_SKILL_STATES=1, scripts/lib/skill-states.mjs). A skill that is off for this user is left out of
+// the registry and denied at the Skill tool. A config file that cannot be read enforces nothing; the other file still applies.
+let cachedSkillStateLists = null;
+let cachedSkillStateCwd;
+function skillStateListsForHook(cwd) {
+  if (!cachedSkillStateLists || cachedSkillStateCwd !== cwd) {
+    cachedSkillStateLists = resolveSkillStatesFailOpen({ cwd });
+    cachedSkillStateCwd = cwd;
+  }
+  return cachedSkillStateLists;
+}
+
+function isSkillOffByState(name, directory) {
+  return skillStatesEnabled() && skillStateOf(name, skillStateListsForHook(directory)).state === 'off';
+}
+
+// The skill name a Skill tool call gives, as the call gives it; undefined when it gives none.
+function rawSkillNameOf(data) {
+  const toolInput = data.toolInput || data.tool_input || {};
+  const rawSkill = toolInput.skill || toolInput.skill_name || toolInput.skillName || toolInput.command || '';
+  return typeof rawSkill === 'string' && rawSkill.trim() ? rawSkill.trim() : undefined;
+}
+
+function evaluateSkillStateDeny(rawSkillName, directory) {
+  if (!skillStatesEnabled()) return null;
+  const key = bundledSkillKey(rawSkillName, { skillsDirs: getPluginSkillsDirs(), cwd: directory });
+  if (!key) return null;
+  const state = skillStateOf(key, skillStateListsForHook(directory));
+  if (state.state !== 'off') return null;
+  return {
+    continue: true,
+    hookSpecificOutput: {
+      hookEventName: 'PreToolUse',
+      permissionDecision: 'deny',
+      permissionDecisionReason: skillStateDenialReason(key, state.by, { cwd: directory }),
+    },
+  };
+}
+
 function extractSkillName(toolInput) {
   if (!toolInput || typeof toolInput !== 'object') return null;
   const rawSkill = toolInput.skill || toolInput.skill_name || toolInput.skillName || toolInput.command || null;
@@ -4185,6 +4232,16 @@ async function main() {
       return;
     }
 
+    // Opt-in skill states come first: a Skill call refused for a disabled skill is no skill call for the TDD guard or the flow trace.
+    if (toolName === 'Skill') {
+      const stateDeny = evaluateSkillStateDeny(rawSkillNameOf(data), directory);
+      if (stateDeny) {
+        stateDeny.hookSpecificOutput.permissionDecisionReason = denialReasonWithCounter('skill-state', stateDeny.hookSpecificOutput.permissionDecisionReason, data, stateDir);
+        emitPreToolUseOutput(stateDeny, data);
+        return;
+      }
+    }
+
     // Opt-in TDD guard (OMC_TDD_GUARD=1|strict|always|always-strict): a source write before its test step is refused.
     const tddDeny = await evaluateTddGuard(toolName, data, directory, omcRoot);
     if (tddDeny) {
@@ -4279,8 +4336,7 @@ async function main() {
           return;
         }
         // Pass rawSkillName to distinguish OMC skills from project custom skills (issue #1581)
-        const rawSkill = toolInput.skill || toolInput.skill_name || toolInput.skillName || toolInput.command || '';
-        const rawSkillName = typeof rawSkill === 'string' && rawSkill.trim() ? rawSkill.trim() : undefined;
+        const rawSkillName = rawSkillNameOf(data);
         writeSkillActiveState(stateDir, skillName, sid, rawSkillName);
         confirmSkillModeStates(stateDir, skillName, sid);
       }
