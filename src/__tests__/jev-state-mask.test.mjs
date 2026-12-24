@@ -650,6 +650,15 @@ describe('maskJevState: values that stand beside their names', () => {
     [['python', 'login.py', '-p', '5'], ['python', 'login.py', '-p', '5']],
     [['ssh', 'login.cluster.edu', '-p', '2222'], ['ssh', 'login.cluster.edu', '-p', '2222']],
     [['docker', 'run', '-p', '8080:80'], ['docker', 'run', '-p', '8080:80']],
+    [['docker', '--context', 'x', 'login', '-p', 'hunter2zzQ'], ['docker', '--context', 'x', 'login', '-p', '***']],
+    [['podman', '--remote', '--root', '/r', 'login', '-p', 'hunter2zzQ'], ['podman', '--remote', '--root', '/r', 'login', '-p', '***']],
+    [['nerdctl', '--namespace=k8s.io', 'login', '-p', 'hunter2zzQ'], ['nerdctl', '--namespace=k8s.io', 'login', '-p', '***']],
+    [['helm', '-n', 'ns', 'registry', 'login', '-p', 'hunter2zzQ'], ['helm', '-n', 'ns', 'registry', 'login', '-p', '***']],
+    [['helm', '--kube-context', 'prod-oc', 'registry', 'login', '-p', 'hunter2zzQ'], ['helm', '--kube-context', 'prod-oc', 'registry', 'login', '-p', '***']],
+    [['helm', '--kube-context', 'docker-desktop', 'registry', 'login', '-p', 'hunter2zzQ'], ['helm', '--kube-context', 'docker-desktop', 'registry', 'login', '-p', '***']],
+    [['docker', '--context', 'my-helm', 'login', '-p', 'hunter2zzQ'], ['docker', '--context', 'my-helm', 'login', '-p', '***']],
+    [['helm', '--debug', 'registry', 'login', '-p', 'hunter2zzQ'], ['helm', '--debug', 'registry', 'login', '-p', '***']],
+    [['docker', '--context', 'x', 'run', '--name', 'login', '-p', '80:80'], ['docker', '--context', 'x', 'run', '--name', 'login', '-p', '80:80']],
     [['ssh', '-p', '2222', 'host'], ['ssh', '-p', '2222', 'host']],
   ])('arguments %j', (input, expected) => {
     expect(maskJevState({ argv: input }).argv).toEqual(expected);
