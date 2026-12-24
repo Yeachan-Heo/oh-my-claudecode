@@ -7,6 +7,7 @@
 import { describe, expect, it } from 'vitest';
 import { mkdtempSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync, existsSync } from 'fs';
 import { dirname, join } from 'path';
+import { execFileSync } from 'child_process';
 import { tmpdir } from 'os';
 import { fileURLToPath } from 'url';
 import { spawn } from 'child_process';
@@ -22,12 +23,15 @@ import {
   applyToolPruneAtSessionStart,
   restoreTools,
   toolPruneMode,
+  toolPruneRecordPath,
   toolPruneProjectKey,
   toolPruneThresholds,
 } from '../../scripts/lib/toolprune.mjs';
+import { resolveOmcStateRoot } from '../../scripts/lib/state-root.mjs';
 import { buildAllTools } from '../mcp/tool-registry.js';
 
 const LSP_CODE_ACTIONS = `${TOOLPRUNE_MCP_PREFIX}lsp_code_actions`;
+const LSP_RENAME = `${TOOLPRUNE_MCP_PREFIX}lsp_rename`;
 const NOW = 1_800_000_000;
 
 function withTempDir(fn) {
@@ -153,11 +157,15 @@ describe('proposeTools', () => {
   it('proposes no tool that the skills, agents, commands or AGENTS.md name, because the guidance tells the model to call it', () => {
     const repo = join(dirname(fileURLToPath(import.meta.url)), '..', '..');
     const sources = [join(repo, 'AGENTS.md'), ...filesUnder(join(repo, 'skills')), ...filesUnder(join(repo, 'agents')), ...filesUnder(join(repo, 'commands'))];
-    const guidance = sources.map((file) => readFileSync(file, 'utf8')).join('\n');
-    const named = TOOLPRUNE_CANDIDATES
-      .map((name) => name.replace(TOOLPRUNE_MCP_PREFIX, ''))
-      .filter((bare) => new RegExp(`(?<![A-Za-z0-9])${bare}(?![A-Za-z0-9_])`).test(guidance));
-    expect(named).toEqual([]);
+    const guidance = sources.map((file) => withoutDisallowedToolsLine(readFileSync(file, 'utf8'))).join('\n');
+    expect(namedCandidates(guidance)).toEqual([]);
+  });
+
+  it('still detects a candidate named in a skill description or body, and skips only the frontmatter disallowed-tools line', () => {
+    const named = (text) => namedCandidates(withoutDisallowedToolsLine(text));
+    expect(named('---\ndescription: uses NotebookEdit\ndisallowed-tools: NotebookEdit\n---\n\nBody.\n')).toEqual(['NotebookEdit']);
+    expect(named('---\ndescription: x\ndisallowed-tools: NotebookEdit\n---\n\nRun NotebookEdit.\n')).toEqual(['NotebookEdit']);
+    expect(named('---\ndescription: x\ndisallowed-tools: NotebookEdit\n---\n\nBody.\n')).toEqual([]);
   });
 
   it('counts a call made under the mcp__t__ name as a use of the plugin name', () => {
@@ -182,6 +190,17 @@ it('never proposes lsp_rename, which the refactor skill previews with', () => {
   expect(TOOLPRUNE_CANDIDATES).not.toContain(rename);
   expect(TOOLPRUNE_NEVER_PRUNED).toContain(rename);
 });
+
+// The frontmatter `disallowed-tools:` line forbids a tool; it does not ask the model to call it.
+function withoutDisallowedToolsLine(text) {
+  return text.replace(/^(---\n[\s\S]*?\n---\n)/, (block) => block.replace(/^disallowed-tools:.*\n/m, ''));
+}
+
+function namedCandidates(guidance) {
+  return TOOLPRUNE_CANDIDATES
+    .map((name) => name.replace(TOOLPRUNE_MCP_PREFIX, ''))
+    .filter((bare) => new RegExp(`(?<![A-Za-z0-9])${bare}(?![A-Za-z0-9_])`).test(guidance));
+}
 
 function filesUnder(dir) {
   return readdirSync(dir, { withFileTypes: true }).flatMap((entry) =>
@@ -286,6 +305,122 @@ describe('toolPruneProjectKey', () => {
   });
 });
 
+// Runs fn with OMC_STATE_DIR set to stateDir (null: unset), then restores the variable.
+async function withStateDir(stateDir, fn) {
+  const previous = process.env.OMC_STATE_DIR;
+  if (stateDir === null) delete process.env.OMC_STATE_DIR;
+  else process.env.OMC_STATE_DIR = stateDir;
+  try {
+    return await fn();
+  } finally {
+    if (previous === undefined) delete process.env.OMC_STATE_DIR;
+    else process.env.OMC_STATE_DIR = previous;
+  }
+}
+
+async function withTempBase(fn) {
+  const base = mkdtempSync(join(tmpdir(), 'toolprune-location-'));
+  try {
+    return await fn(base);
+  } finally {
+    rmSync(base, { recursive: true, force: true });
+  }
+}
+
+describe('the ownership record location', () => {
+  it('two projects outside git keep separate records, also with OMC_STATE_DIR set', async () => {
+    await withTempBase((base) => withStateDir(join(base, 'state'), () => {
+      const one = join(base, 'one');
+      const two = join(base, 'two');
+      mkdirSync(one);
+      mkdirSync(two);
+      expect(applyTools(one, ['NotebookEdit']).ok).toBe(true);
+      expect(applyTools(two, [LSP_CODE_ACTIONS]).ok).toBe(true);
+      expect(dirname(toolPruneRecordPath(one))).toBe(join(one, '.omc', 'state', 'toolprune'));
+      expect(existsSync(toolPruneRecordPath(one))).toBe(true);
+      expect(existsSync(toolPruneRecordPath(two))).toBe(true);
+
+      expect(restoreTools(one)).toMatchObject({ ok: true, removed: ['NotebookEdit'] });
+      const twoSettings = JSON.parse(readFileSync(join(two, '.claude', 'settings.local.json'), 'utf8'));
+      expect(twoSettings.permissions.deny).toEqual([LSP_CODE_ACTIONS]);
+      expect(restoreTools(two)).toMatchObject({ ok: true, removed: [LSP_CODE_ACTIONS] });
+    }));
+  });
+
+  it('a project inside git keeps its record under the anchored state root, not in the project tree', async () => {
+    await withTempBase((base) => withStateDir(join(base, 'state'), async () => {
+      const project = join(base, 'app');
+      mkdirSync(project);
+      execFileSync('git', ['init', '-q'], { cwd: project, stdio: 'ignore' });
+      expect(applyTools(project, ['NotebookEdit']).ok).toBe(true);
+
+      const record = toolPruneRecordPath(project);
+      expect(dirname(record)).toBe(join(await resolveOmcStateRoot(project), 'state', 'toolprune'));
+      expect(existsSync(record)).toBe(true);
+      expect(existsSync(join(project, '.omc'))).toBe(false);
+      expect(restoreTools(project)).toMatchObject({ ok: true, removed: ['NotebookEdit'] });
+      expect(existsSync(record)).toBe(false);
+    }));
+  });
+});
+
+describe('one record per project under a shared anchored root', () => {
+  // Two projects under one anchored root. The second is restored: its own rule goes, the user's entry with the same name stays,
+  // and the first project still has its rule, so restoring it removes that rule.
+  async function assertRecordsStayApart(one, two) {
+    mkdirSync(join(two, '.claude'), { recursive: true });
+    writeFileSync(join(two, '.claude', 'settings.local.json'), JSON.stringify({ permissions: { deny: ['NotebookEdit'] } }));
+    expect(applyTools(one, ['NotebookEdit'])).toMatchObject({ ok: true, added: ['NotebookEdit'] });
+    expect(applyTools(two, [LSP_CODE_ACTIONS])).toMatchObject({ ok: true, added: [LSP_CODE_ACTIONS] });
+    // Both records sit under the anchored root, in two files: one per project.
+    expect(dirname(toolPruneRecordPath(one))).toBe(join(await resolveOmcStateRoot(one), 'state', 'toolprune'));
+    expect(toolPruneRecordPath(two)).not.toBe(toolPruneRecordPath(one));
+
+    expect(restoreTools(two)).toMatchObject({ ok: true, removed: [LSP_CODE_ACTIONS] });
+    expect(JSON.parse(readFileSync(join(two, '.claude', 'settings.local.json'), 'utf8')).permissions.deny).toEqual(['NotebookEdit']);
+    expect(restoreTools(one)).toMatchObject({ ok: true, removed: ['NotebookEdit'] });
+    expect(JSON.parse(readFileSync(join(one, '.claude', 'settings.local.json'), 'utf8')).permissions.deny).toEqual([]);
+  }
+
+  it('two projects in one git repository, without OMC_STATE_DIR', async () => {
+    await withTempBase((base) => withStateDir(null, async () => {
+      const repo = join(base, 'repo');
+      mkdirSync(repo);
+      execFileSync('git', ['init', '-q'], { cwd: repo, stdio: 'ignore' });
+      const one = join(repo, 'one');
+      const two = join(repo, 'two');
+      mkdirSync(one);
+      mkdirSync(two);
+      await assertRecordsStayApart(one, two);
+    }));
+  });
+
+  it('two projects in one git repository, with OMC_STATE_DIR set', async () => {
+    await withTempBase((base) => withStateDir(join(base, 'state'), async () => {
+      const repo = join(base, 'repo');
+      mkdirSync(repo);
+      execFileSync('git', ['init', '-q'], { cwd: repo, stdio: 'ignore' });
+      const one = join(repo, 'one');
+      const two = join(repo, 'two');
+      mkdirSync(one);
+      mkdirSync(two);
+      await assertRecordsStayApart(one, two);
+    }));
+  });
+
+  it('two projects in one .omc-workspace, with OMC_STATE_DIR set', async () => {
+    await withTempBase((base) => withStateDir(join(base, 'state'), async () => {
+      const workspace = join(base, 'workspace');
+      mkdirSync(workspace);
+      writeFileSync(join(workspace, '.omc-workspace'), '');
+      const one = join(workspace, 'one');
+      const two = join(workspace, 'two');
+      mkdirSync(one);
+      mkdirSync(two);
+      await assertRecordsStayApart(one, two);
+    }));
+  });
+});
 import { chmodSync } from 'node:fs';
 
 describe('applyTools and restoreTools', () => {
@@ -322,14 +457,14 @@ describe('applyTools and restoreTools', () => {
       const afterApply = JSON.parse(readFileSync(settingsPath, 'utf8'));
       expect(afterApply.model).toBe('opus');
       expect(afterApply.permissions.deny).toEqual(['Bash(rm -rf *)', 'WebFetch', 'NotebookEdit', LSP_CODE_ACTIONS]);
-      const state = JSON.parse(readFileSync(join(repo, '.omc', 'state', 'toolprune.json'), 'utf8'));
+      const state = JSON.parse(readFileSync(toolPruneRecordPath(repo), 'utf8'));
       expect(state.tools).toEqual(['NotebookEdit', LSP_CODE_ACTIONS]);
 
       expect(restoreTools(repo)).toMatchObject({ ok: true, removed: ['NotebookEdit', LSP_CODE_ACTIONS] });
       const afterRestore = JSON.parse(readFileSync(settingsPath, 'utf8'));
       expect(afterRestore.permissions.deny).toEqual(['Bash(rm -rf *)', 'WebFetch']);
       expect(afterRestore.model).toBe('opus');
-      expect(existsSync(join(repo, '.omc', 'state', 'toolprune.json'))).toBe(false);
+      expect(existsSync(toolPruneRecordPath(repo))).toBe(false);
     });
   });
 
@@ -351,7 +486,7 @@ describe('applyTools and restoreTools', () => {
       expect(result.ok).toBe(false);
       expect(result.message).toContain('settings.local.json');
       expect(readFileSync(settingsPath, 'utf8')).toBe(broken);
-      expect(existsSync(join(repo, '.omc', 'state', 'toolprune.json'))).toBe(false);
+      expect(existsSync(toolPruneRecordPath(repo))).toBe(false);
     });
   });
 
@@ -369,6 +504,110 @@ describe('applyTools and restoreTools', () => {
     withTempDir((repo) => {
       expect(applyTools(repo, [])).toMatchObject({ ok: true, added: [] });
       expect(existsSync(join(repo, '.claude', 'settings.local.json'))).toBe(false);
+    });
+  });
+
+  function writeSettings(repo, deny) {
+    mkdirSync(join(repo, '.claude'), { recursive: true });
+    writeFileSync(join(repo, '.claude', 'settings.local.json'), JSON.stringify({ permissions: { deny } }));
+  }
+
+  function readDeny(repo) {
+    return JSON.parse(readFileSync(join(repo, '.claude', 'settings.local.json'), 'utf8')).permissions.deny;
+  }
+
+  // A file that an older version wrote inside the project. Later versions never read it, so it changes nothing.
+  const olderRecordPath = (repo) => join(repo, '.omc', 'state', 'toolprune.json');
+
+  function plantOlderRecord(repo, tools) {
+    mkdirSync(dirname(olderRecordPath(repo)), { recursive: true });
+    writeFileSync(olderRecordPath(repo), JSON.stringify({ schemaVersion: 1, tools }));
+  }
+
+  it('restore keeps a user rule with a candidate name although an older project file lists it', () => {
+    withTempDir((repo) => {
+      writeSettings(repo, ['WebFetch', 'NotebookEdit']);
+      plantOlderRecord(repo, ['NotebookEdit']);
+
+      expect(restoreTools(repo)).toEqual({ ok: true, removed: [], unrecorded: [], legacy: ['NotebookEdit'] });
+      expect(readDeny(repo)).toEqual(['WebFetch', 'NotebookEdit']);
+      expect(existsSync(olderRecordPath(repo))).toBe(true);
+    });
+  });
+
+  it('apply keeps a user rule with a candidate name although an older project file lists it', () => {
+    withTempDir((repo) => {
+      writeSettings(repo, ['WebFetch', 'NotebookEdit']);
+      plantOlderRecord(repo, ['NotebookEdit']);
+
+      expect(applyTools(repo, [])).toEqual({ ok: true, added: [] });
+      expect(applyTools(repo, [LSP_CODE_ACTIONS])).toEqual({ ok: true, added: [LSP_CODE_ACTIONS] });
+      expect(readDeny(repo)).toEqual(['WebFetch', 'NotebookEdit', LSP_CODE_ACTIONS]);
+      expect(JSON.parse(readFileSync(toolPruneRecordPath(repo), 'utf8')).tools).toEqual([LSP_CODE_ACTIONS]);
+      expect(existsSync(olderRecordPath(repo))).toBe(true);
+
+      expect(restoreTools(repo)).toEqual({ ok: true, removed: [LSP_CODE_ACTIONS], unrecorded: [], legacy: ['NotebookEdit'] });
+      expect(readDeny(repo)).toEqual(['WebFetch', 'NotebookEdit']);
+      expect(existsSync(olderRecordPath(repo))).toBe(true);
+    });
+  });
+
+  it('a broken older project file does not block restore of a valid record', () => {
+    withTempDir((repo) => {
+      writeSettings(repo, ['WebFetch']);
+      expect(applyTools(repo, ['NotebookEdit'])).toEqual({ ok: true, added: ['NotebookEdit'] });
+      mkdirSync(dirname(olderRecordPath(repo)), { recursive: true });
+      writeFileSync(olderRecordPath(repo), '{ "schemaVersion": 1, "tools": [ ');
+
+      expect(restoreTools(repo)).toEqual({ ok: true, removed: ['NotebookEdit'], unrecorded: [], legacy: [] });
+      expect(readDeny(repo)).toEqual(['WebFetch']);
+      expect(readFileSync(olderRecordPath(repo), 'utf8')).toBe('{ "schemaVersion": 1, "tools": [ ');
+    });
+  });
+
+  it('restore without a record names the rules an older project file lists that settings still deny, and removes none', () => {
+    withTempDir((repo) => {
+      writeSettings(repo, ['WebFetch', 'NotebookEdit', LSP_RENAME]);
+      plantOlderRecord(repo, ['NotebookEdit', LSP_RENAME]);
+
+      expect(restoreTools(repo)).toEqual({ ok: true, removed: [], unrecorded: [], legacy: ['NotebookEdit', LSP_RENAME] });
+      expect(readDeny(repo)).toEqual(['WebFetch', 'NotebookEdit', LSP_RENAME]);
+      expect(existsSync(olderRecordPath(repo))).toBe(true);
+    });
+  });
+
+  it('restore with a record removes only the rules the record names, and names the older file rules it does not name', () => {
+    withTempDir((repo) => {
+      writeSettings(repo, ['WebFetch']);
+      expect(applyTools(repo, [LSP_CODE_ACTIONS])).toEqual({ ok: true, added: [LSP_CODE_ACTIONS] });
+      writeSettings(repo, ['WebFetch', LSP_CODE_ACTIONS, 'NotebookEdit']);
+      plantOlderRecord(repo, [LSP_CODE_ACTIONS, 'NotebookEdit']);
+
+      expect(restoreTools(repo)).toEqual({ ok: true, removed: [LSP_CODE_ACTIONS], unrecorded: [], legacy: ['NotebookEdit'] });
+      expect(readDeny(repo)).toEqual(['WebFetch', 'NotebookEdit']);
+      expect(existsSync(olderRecordPath(repo))).toBe(true);
+    });
+  });
+
+  it('restore neither names nor removes a rule of an older project file that is not a known tool', () => {
+    withTempDir((repo) => {
+      writeSettings(repo, ['WebFetch', 'mcp__other__tool']);
+      plantOlderRecord(repo, ['WebFetch', 'mcp__other__tool', 'Read\u001b[31m']);
+      expect(restoreTools(repo)).toEqual({ ok: true, removed: [], unrecorded: [], legacy: [] });
+      expect(readDeny(repo)).toEqual(['WebFetch', 'mcp__other__tool']);
+
+      expect(applyTools(repo, ['NotebookEdit'])).toEqual({ ok: true, added: ['NotebookEdit'] });
+      plantOlderRecord(repo, ['WebFetch']);
+      expect(restoreTools(repo)).toEqual({ ok: true, removed: ['NotebookEdit'], unrecorded: [], legacy: [] });
+      expect(readDeny(repo)).toEqual(['WebFetch', 'mcp__other__tool']);
+    });
+  });
+
+  it('restore without any record names lsp_rename, which an older version offered as a candidate', () => {
+    withTempDir((repo) => {
+      writeSettings(repo, ['WebFetch', LSP_RENAME]);
+      expect(restoreTools(repo)).toEqual({ ok: true, removed: [], unrecorded: [LSP_RENAME], legacy: [] });
+      expect(readDeny(repo)).toEqual(['WebFetch', LSP_RENAME]);
     });
   });
 });
