@@ -2546,6 +2546,16 @@ async function main() {
     // the plugin-root branch below, consumed by the stale-cache GC scan below.
     let occupancyResolution = null;
     writeSessionStartedMarker(omcRoot, directory, sessionId, data.transcript_path);
+    // Public boundary rules snapshot (OMC_PUBLIC_BOUNDARY_LOCK=1): the rules this session starts with. A missing snapshot
+    // makes the PreToolUse guard refuse sends, so a failure here never blocks the session start.
+    if (process.env.OMC_PUBLIC_BOUNDARY_LOCK === '1') {
+      try {
+        const { snapshotPublicBoundaryRules } = await import(pathToFileURL(join(__dirname, 'lib', 'public-boundary.mjs')).href);
+        // A compact or resume start of the same session keeps the snapshot it already has: a rules change does not get in that way.
+        const keepExisting = data.source === 'compact' || data.source === 'resume';
+        await snapshotPublicBoundaryRules({ directory, sessionId, configPath: join(getClaudeConfigDir(), '.omc-config.json'), keepExisting });
+      } catch { /* non-fatal: the guard refuses sends until a snapshot exists */ }
+    }
     if (process.env.CLAUDE_PLUGIN_ROOT) {
       // Issue #3995: resolve plugin-cache occupancy ONCE per session start.
       // The win32 batched identity host (the only PowerShell spawn on this

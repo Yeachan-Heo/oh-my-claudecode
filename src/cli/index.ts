@@ -89,7 +89,7 @@ import { prPrecheckCommand } from './commands/pr-precheck.js';
 import { capabilitiesCheckCommand, capabilitiesLockCommand } from './commands/capabilities.js';
 import { tddGuardInitCommand } from './commands/tdd-guard.js';
 import { locksCommand } from './commands/file-claims.js';
-import { publicCheckCommand } from './commands/public-check.js';
+import { acceptPublicBoundaryRulesCommand, publicCheckCommand } from './commands/public-check.js';
 import { secretsCheckCommand } from './commands/secrets.js';
 import { buildPolicyCommand } from './commands/policy.js';
 import { hookIntegrityStoreCommand, hookIntegrityVerifyCommand } from './commands/hook-integrity.js';
@@ -1639,6 +1639,7 @@ sessionCmd
   .option('--since <duration|date>', 'Only include artifacts since a duration (e.g. 7d, 24h) or absolute date')
   .option('--project <scope>', 'Project scope. Defaults to current project. Use "all" to inspect all local projects')
   .option('--json', 'Output report as JSON')
+  .option('--hygiene', 'Add per-session trajectory hygiene: hook-injected context, immaterial results and repeated actions')
   .action(async (options) => {
     await sessionFrictionReportCommand({
       limit: options.limit,
@@ -1646,6 +1647,7 @@ sessionCmd
       since: options.since,
       project: options.project,
       json: options.json,
+      hygiene: options.hygiene,
       workingDirectory: process.cwd(),
     });
   });
@@ -2383,13 +2385,20 @@ Exit codes: 0 clean, 1 findings, 2 error.
 Examples:
   $ omc public-check
   $ omc public-check --staged --json
-  $ omc public-check --range origin/main`)
+  $ omc public-check --range origin/main
+  $ omc public-check --root ./draft
+  $ omc public-check --file ./draft.md
+  $ omc public-check --accept-rules`)
   .option('--tracked', 'Scan tracked files (default)')
   .option('--staged', 'Scan the added lines of the staged diff')
   .option('--range <rev>', 'Scan the added lines of the diff against a revision')
+  .option('--root <dir>', 'Scan every file under a directory')
+  .option('--file <path>', 'Scan one file')
+  .option('--accept-rules', 'Take the current public boundary rules into every session snapshot (no scan)')
   .option('--json', 'Output as JSON')
-  .action((options) => {
-    process.exit(publicCheckCommand(options));
+  .action(async (options) => {
+    const exitCode = options.acceptRules === true ? await acceptPublicBoundaryRulesCommand() : publicCheckCommand(options);
+    process.exit(exitCode);
   });
 
 const secretsCmd = program

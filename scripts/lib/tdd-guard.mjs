@@ -352,7 +352,8 @@ function isDirectoryPath(path) {
 
 /** True when the rules refuse a write to `rel` (relative to `root`): a source file (isGuardedSource), or a write of an ast-grep or LSP
  * tool to a directory or a pattern (the built-in writers and the patch group name files). A pattern (`src/**`, `src/*.Core`) and a path without an extension are refused; a path with an extension is refused only when
- * it is a directory on disk (`src/MyApp.Core`), checked with statSync. Test files and test directories are not guarded. */
+ * it is a directory on disk (`src/MyApp.Core`), checked with statSync. Test files, test directories and the directories that an ignore or
+ * testPaths glob names are not guarded. */
 export function isGuardedWrite(toolName, rel, root, rules = DEFAULT_TDD_RULES) {
   if (isGuardedSource(rel, rules)) return true;
   if (TDD_WRITE_TOOLS.has(toolName) || TDD_PATCH_WRITE_TOOLS.has(bareToolName(toolName))) return false;
