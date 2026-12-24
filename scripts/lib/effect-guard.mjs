@@ -8,12 +8,42 @@ import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'nod
 import { EFFECT_ACCEPT_RULES_FILE, findProtectedRule, isEffectRulesWrite, isGuardedToolName, loadEffectAcceptRules } from './effect-accept.mjs';
 
 const WRITE_TOOLS = new Set(['Write', 'Edit', 'MultiEdit', 'NotebookEdit']);
-const SHELL_TOOLS = new Set(['Bash', 'PowerShell']);
+const SHELL_TOOLS = new Set(['Bash', 'PowerShell', 'Monitor']);
 /** A tool name that can rewrite a path, including ast_grep_replace and an MCP write tool. */
 const MUTATING_TOOL = /(write|edit|replace|patch|delete|remove|move|rename|apply|append|create)/i;
-/** A shell command that can replace, remove or redirect content. Used only together with a protected path. */
+/**
+ * A shell command that can replace, remove or redirect content. Used only together with a protected path. These names are
+ * not common words, so they count anywhere in the command. The PowerShell names move-item, rename-item and tee-object also
+ * match through their verb (move, rename, tee).
+ */
 const WRITE_OR_REMOVE =
-  /(\b(?:rm|rmdir|unlink|mv|move|ren|rename|del|erase|rd|truncate|set-content|out-file|new-item|clean|remove-item|tee|cp|touch|sed|perl|python|node|open|write)\b|>>?)/i;
+  /(\b(?:rm|rmdir|unlink|mv|move|ren|rename|del|erase|rd|truncate|set-content|out-file|new-item|clean|remove-item|tee|cp|touch|sed|perl|python|node|open|write|copy-item|add-content|clear-content|move-item|rename-item|tee-object)\b|>>?)/i;
+/**
+ * The start of a command: the beginning, after an operator, after a PowerShell `$name =`, then an optional quote and any
+ * sudo or env with its options and assignments. A word after this start is in command position.
+ */
+const COMMAND_START = /(?:^|[;|&(){}\r\n]|\$[\w:]+\s*=)\s*['"]?(?:(?:sudo|env)(?:\s+-\S+|\s+\w+=\S+)*\s+)*/.source;
+/**
+ * Write verbs that are also ordinary words (copy, install, ln, dd, rsync): they count only in command position, so
+ * `ls -ln .omc` or `grep install .omc/` is not a write.
+ */
+const COMMAND_WRITE_WORD = new RegExp(`${COMMAND_START}(?:copy|install|ln|dd|rsync)(?![\\w-])`, 'i');
+/**
+ * `find` with `-delete` removes what it matches, so it is a write when its command names the journal. Like the words above, it
+ * counts only in command position: `find .omc/state -name x` without `-delete` is a read.
+ */
+const FIND_DELETE = new RegExp(`${COMMAND_START}find\\b[^;|&\\r\\n]*\\s-delete(?![\\w-])`, 'i');
+/**
+ * The short PowerShell write aliases. They count only in command position, so a bare word `ac` or `sc` in a PowerShell
+ * argument or in a Bash command is not a write.
+ */
+const POWERSHELL_WRITE_ALIAS = new RegExp(`${COMMAND_START}(?:cpi|ac|sc|ni|mi|ri|clc|rni)\\b`, 'i');
+
+/** Whether a shell command has a write verb: the shared names anywhere, the others only in command position. */
+function hasWriteVerb(toolName, command) {
+  if (WRITE_OR_REMOVE.test(command) || COMMAND_WRITE_WORD.test(command) || FIND_DELETE.test(command)) return true;
+  return toolName === 'PowerShell' && POWERSHELL_WRITE_ALIAS.test(command);
+}
 
 /** The real path when it exists, following links; undefined for a missing path or a broken link. */
 function canonicalPath(path) {
@@ -45,13 +75,19 @@ function resolvedTarget(path, baseDir) {
   return isAbsolute(path) ? path : resolve(baseDir, path);
 }
 
-/** The path tokens of a shell command, with a trailing slash or glob removed. */
+/**
+ * The path tokens of a shell command. A PowerShell path separates with `\`, so `\` becomes `/` before a trailing glob is
+ * removed: `.omc\state\*` names the state directory.
+ */
 function shellTokens(command) {
   return command
     .split(/[\s'"`;&|()<>]+/)
     .filter(Boolean)
-    .map((token) => token.replace(/\/\*+$/, '').replace(/\/+$/, ''));
+    .map((token) => token.replace(/\\/g, '/').replace(/\/\*+$/, '').replace(/\/+$/, ''));
 }
+
+/** A prefix that names the operand of a command: `of=` (dd), `--option=` (GNU), `-Name:` (PowerShell). */
+const OPERAND_PREFIX = /^(?:of=|--[\w-]+=|-[A-Za-z][\w-]*:)/;
 
 /** `git clean` with force and directories or ignored files, aimed at the whole working tree rather than a named path. */
 function isDirectoryWideCleanup(command) {
@@ -79,7 +115,7 @@ function mentionsJournal(command, effectsDir, baseDir) {
   const stateDir = dirname(effects);
   const roots = new Set([resolve(dirname(stateDir)), stateDir, effects]);
   for (const token of shellTokens(command)) {
-    const target = resolve(baseDir, token);
+    const target = resolve(baseDir, token.replace(OPERAND_PREFIX, ''));
     if (roots.has(target) || isWithin(effects, target)) return true;
   }
   return false;
@@ -136,7 +172,7 @@ function journalWriteReason(toolName, toolInput, effectsDir, baseDir) {
     return undefined;
   }
   if (SHELL_TOOLS.has(toolName) && typeof input.command === 'string') {
-    if (mentionsJournal(input.command, effectsDir, baseDir) && WRITE_OR_REMOVE.test(input.command)) {
+    if (mentionsJournal(input.command, effectsDir, baseDir) && hasWriteVerb(toolName, input.command)) {
       return `[EFFECT GUARD] this ${toolName} call can replace or remove an effect journal record under ${effectsDir}. Only effect_commit writes the journal.`;
     }
   }
@@ -167,7 +203,7 @@ function policyTargetReason(toolName, toolInput, rulesPath, baseDir) {
     return undefined;
   }
   if (SHELL_TOOLS.has(toolName) && typeof input.command === 'string' && targetName !== EFFECT_ACCEPT_RULES_FILE) {
-    if (input.command.toLowerCase().includes(targetName) && WRITE_OR_REMOVE.test(input.command)) {
+    if (input.command.toLowerCase().includes(targetName) && hasWriteVerb(toolName, input.command)) {
       return `[EFFECT GUARD] this ${toolName} call can replace or remove the target of ${EFFECT_ACCEPT_RULES_FILE}. The effect rules file is owner-managed.`;
     }
   }

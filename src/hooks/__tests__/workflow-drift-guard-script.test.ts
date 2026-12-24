@@ -303,6 +303,9 @@ describe('workflow-drift-guard Stop hook', () => {
     }
   });
 
+  // This test runs the whole file again under a nested vitest, so it costs the file plus vitest startup: 32.8 s on a loaded
+  // CI runner, past the 30 s default testTimeout in vitest.config.ts. Only this test gets a longer limit (120 s). The child
+  // is killed at 100 s, below that limit, so a hung nested run fails with the execFileSync error instead of a bare timeout.
   it.skipIf(process.env[AMBIENT_PARENT_LANE_SENTINEL] === '1')('passes the complete suite with disabled ambient parent variables', () => {
     const cleanEnv = { ...process.env };
     delete cleanEnv.DISABLE_OMC;
@@ -316,8 +319,9 @@ describe('workflow-drift-guard Stop hook', () => {
         [AMBIENT_PARENT_LANE_SENTINEL]: '1',
       },
       stdio: 'pipe',
+      timeout: 100000,
     })).not.toThrow();
-  });
+  }, 120000);
 
   it('blocks completion claims when changed code adds skipped tests', () => {
     const cwd = makeRepo();
@@ -843,5 +847,32 @@ describe('workflow-drift-guard Stop hook', () => {
     });
 
     expect((JSON.parse(output) as GuardResult).decision).toBe('block');
+  });
+
+  it('does not load the plan turn guard module unless OMC_PLAN_TURN_GUARD=1, and fails open when it cannot load', () => {
+    // A standalone hooks/lib copy whose plan-turn-guard.mjs throws at load, as the state-lock bridge does on a version mismatch.
+    const hooksDir = mkdtempSync(join(tmpdir(), 'omc-workflow-drift-broken-lib-'));
+    mkdirSync(join(hooksDir, 'lib'), { recursive: true });
+    writeFileSync(join(hooksDir, 'workflow-drift-guard.mjs'), readFileSync(TEMPLATE));
+    for (const name of ['stdin.mjs', 'windows-search.mjs', 'completion-claim.mjs']) {
+      writeFileSync(join(hooksDir, 'lib', name), readFileSync(join(ROOT, 'scripts', 'lib', name)));
+    }
+    writeFileSync(join(hooksDir, 'lib', 'plan-turn-guard.mjs'), "throw new Error('bridge identity mismatch');\n");
+
+    for (const planTurnGuard of [undefined, '1']) {
+      const env = { ...process.env };
+      delete env.DISABLE_OMC;
+      delete env.OMC_SKIP_HOOKS;
+      delete env.OMC_PLAN_TURN_GUARD;
+      if (planTurnGuard !== undefined) env.OMC_PLAN_TURN_GUARD = planTurnGuard;
+
+      const output = execFileSync(process.execPath, [join(hooksDir, 'workflow-drift-guard.mjs')], {
+        input: JSON.stringify(guardInput('Should I proceed?')),
+        encoding: 'utf8',
+        env,
+      });
+
+      expectPass(JSON.parse(output) as GuardResult);
+    }
   });
 });

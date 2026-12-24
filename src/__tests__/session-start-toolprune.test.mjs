@@ -13,14 +13,14 @@ import process from 'node:process';
 import { TOOLPRUNE_CANDIDATES } from '../../scripts/lib/toolprune.mjs';
 
 const SCRIPT_PATH = join(dirname(fileURLToPath(import.meta.url)), '..', '..', 'scripts', 'session-start.mjs');
-const LSP_RENAME = 'mcp__plugin_oh-my-claudecode_t__lsp_rename';
-// Every candidate is used by the sessions except NotebookEdit and lsp_rename, so those two are the proposal.
+const LSP_CODE_ACTIONS = 'mcp__plugin_oh-my-claudecode_t__lsp_code_actions';
+// Every candidate is used by the sessions except NotebookEdit and lsp_code_actions, so those two are the proposal.
 const USAGE = Object.fromEntries([
   ['Read', 20],
-  ...TOOLPRUNE_CANDIDATES.filter((tool) => tool !== 'NotebookEdit' && tool !== LSP_RENAME).map((tool) => [tool, 1]),
+  ...TOOLPRUNE_CANDIDATES.filter((tool) => tool !== 'NotebookEdit' && tool !== LSP_CODE_ACTIONS).map((tool) => [tool, 1]),
 ]);
 
-// Runs the hook once in a fresh project with statistics of six sessions that used every candidate but NotebookEdit and lsp_rename.
+// Runs the hook once in a fresh project with statistics of six sessions that used every candidate but NotebookEdit and lsp_code_actions.
 function runSessionStart(env, { sessionUpdatedAgo = 7200 } = {}) {
   const sandbox = mkdtempSync(join(tmpdir(), 'session-start-toolprune-'));
   try {
@@ -51,6 +51,9 @@ function runSessionStart(env, { sessionUpdatedAgo = 7200 } = {}) {
       CLAUDE_CONFIG_DIR: claudeDir,
       OMC_STATE_DIR: join(sandbox, 'state'),
       OMC_NOTIFY: '0',
+      // No registry fetch and no detached children: this case tests the hook itself.
+      OMC_UPDATE_REGISTRY_BASE: 'http://127.0.0.1:9',
+      OMC_HOOK_BACKGROUND_CHILD: '1',
       ...env,
     });
     const result = spawnSync(process.execPath, [SCRIPT_PATH], {
@@ -67,7 +70,7 @@ function runSessionStart(env, { sessionUpdatedAgo = 7200 } = {}) {
       settings: existsSync(settingsPath) ? JSON.parse(readFileSync(settingsPath, 'utf8')) : null,
     };
   } finally {
-    rmSync(sandbox, { recursive: true, force: true });
+    rmSync(sandbox, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   }
 }
 
@@ -76,7 +79,7 @@ describe('session-start tool pruning (OMC_TOOLPRUNE)', () => {
     const { context, settings } = runSessionStart({ OMC_TOOLPRUNE: 'apply' });
     expect(context).toContain('Tool pruning removed 2 unused tool(s)');
     expect(context).toContain('omc toolprune restore');
-    expect(settings.permissions.deny).toEqual(['NotebookEdit', LSP_RENAME]);
+    expect(settings.permissions.deny).toEqual(['NotebookEdit', LSP_CODE_ACTIONS]);
   }, 120000);
 
   it('writes nothing and adds no line in mode propose or when the switch is unset', () => {

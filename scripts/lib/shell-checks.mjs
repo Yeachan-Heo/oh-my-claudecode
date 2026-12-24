@@ -416,18 +416,19 @@ function logContextOf(data) {
 // The rules of scripts/lib/jev-mask.mjs (copied, so that this module stays self-contained), in time linear in the text
 // length; the comments there say why the mysql, JWT and KEY= rules have their shape.
 export function maskSecrets(text) {
-  // The private key blocks run first (a pair value holding a key block is masked as a block). Every other rule then reads that same
-  // text and only reports what it would mask, so none can erase the field name, the separator, the quote or the marker that another
-  // one needs, whatever their order (src/__tests__/jev-mask.test.mjs pins it with keys that start with each kind of token). What each
-  // rule masks is joined with the rest, and a part masked twice is masked once. Then the long-string rule reads the result, and the
-  // whole is read once more, which only adds masking.
-  return maskRules(maskSplitValues(String(text ?? '')).replace(/(-{4,5} ?BEGIN [A-Z0-9 ]*(?:-(?!-)[A-Z0-9 ]*)*PRIVATE KEY(?: BLOCK)? ?-{4,5})[\s\S]*?(-{4,5} ?END [A-Z0-9 ]*(?:-(?!-)[A-Z0-9 ]*)*PRIVATE KEY(?: BLOCK)? ?-{4,5}|$)/g, '$1***'), [
+  // The private key blocks run first (a pair value holding a key block is masked as a block), then the split rule reads what they
+  // leave. Every other rule then reads that same text and only reports what it would mask, so none can erase the field name, the
+  // separator, the quote or the marker that another one needs, whatever their order (src/__tests__/jev-mask.test.mjs pins it with
+  // keys that start with each kind of token). What each rule masks is joined with the rest, and a part masked twice is masked once.
+  // Then the long-string rule reads the result, and the whole is read once more, which only adds masking.
+  return maskRules(maskSplitValues(String(text ?? '').replace(/(-{4,5} ?BEGIN [A-Z0-9 ]*(?:-(?!-)[A-Z0-9 ]*)*PRIVATE KEY(?: BLOCK)? ?-{4,5})[\s\S]*?(-{4,5} ?END [A-Z0-9 ]*(?:-(?!-)[A-Z0-9 ]*)*PRIVATE KEY(?: BLOCK)? ?-{4,5}|$)/g, '$1***$2')), [
     // [pattern, what of a match stays (a length, or a function of the match; by default its first group), what replaces the rest].
     // URL credentials (a function rule: urlPasswordParts reads the password in one scan), headers, flags and the word rules that need a marker:
     [urlPasswordParts],
-    [/((?:authorization|proxy-authorization)(?:["'][ \t]*:[ \t]*["']?|\s*:\s*)(?:(?:bearer|basic|token)\s*)?)[^\s"']+/gi],
-    // Any other scheme (Bot, Digest, ...) goes with its credential: the scheme word is not kept, so a raw value followed by words is masked whole.
-    [/((?:authorization|proxy-authorization)(?:["'][ \t]*:[ \t]*["']?|\s*:\s*))(?!(?:bearer|basic|token)[ \t])[A-Za-z][A-Za-z0-9._-]*[ \t]+[^\s"']+/gi],
+    [/((?:authorization|proxy-authorization)(?:["'][ \t]*:[ \t]*["']?|\s*:\s*(?:["']\s*(?=(?:bearer|basic|token)\s+))?)(?:(?:bearer|basic|token)\s*)?)[^\s"']+/gi],
+    // Any other scheme (Bot, Digest, ...) goes with its credential: the scheme word is not kept. A credential that starts with `name=`
+    // (Digest: `username="u", response="..."`) is masked to the end of the line, quotes included; any other is one raw value after the scheme.
+    [/((?:authorization|proxy-authorization)(?:["'][ \t]*:[ \t]*["']?|\s*:\s*(?:["']\s*(?=[A-Za-z][A-Za-z0-9._-]*[ \t]+))?))(?!(?:bearer|basic|token)[ \t])(?:[A-Za-z][A-Za-z0-9._-]*[ \t]+[A-Za-z][A-Za-z0-9_-]*=[^\r\n]*|[A-Za-z][A-Za-z0-9._-]*[ \t]+[^\s"']+)/gi],
     [/((?:set-)?cookie(?:["'][ \t]*:[ \t]*["']?|\s*:\s*))[^\r\n"']+/gi],
     [/\b(bearer\s+)[A-Za-z0-9._~+/=-]{8,}/gi],
     [/((?:^|\s)(?:-u|--user)(?:\s+|=)["']?[^\s:"']+:)[^\s"']+/g],
@@ -442,7 +443,9 @@ export function maskSecrets(text) {
     [/(?<![A-Za-z0-9])(gh[pousr]_|github_pat_|glpat-|xox[abprs]-)[A-Za-z0-9_-]{10,}/g],
     // `gsk_` also starts the functions of GTK's GSK library and `xai-` ordinary package names: a key has 20 letters and digits.
     [/(?<![A-Za-z0-9])(gsk_|xai-)[A-Za-z0-9]{20}[A-Za-z0-9_-]*/g],
-    [/(?<![A-Za-z0-9])(?:AKIA|ASIA)[0-9A-Z]{16}(?![A-Za-z0-9])/g, 4], // ASIA: temporary AWS keys
+    // A Google API key is `AIza` and 35 characters; a key of letters only is not a long mixed string.
+    [/(?<![A-Za-z0-9])(AIza)[0-9A-Za-z_-]{35}/g],
+    [/(?<![A-Za-z0-9])(?:AKIA|ASIA|ABIA|ACCA)[0-9A-Z]{16}(?![A-Za-z0-9])/g, 4], // AWS key ids: AKIA, temporary ASIA, and the ABIA and ACCA kinds
     // A JWT, or else the rest of the run kept unchanged; the run class has no dot, so a match with a dot is the JWT.
     [/\beyJ(?:[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}|[A-Za-z0-9_-]*)/g, (m) => m[0].includes('.') ? 3 : Infinity],
     // A whole word containing a keyword: the lookahead finds the keyword once, then the word is read to its end.
@@ -514,13 +517,20 @@ const NAMED_VALUE = new RegExp(String.raw`((?:api[_-]?key|access[_-]?key|client[
 // A value on the line after its name: a name line that holds a secret keyword and its separator, with no value after the separator on the
 // line (a closing quote alone is no value: `TOKEN:`, `X-Api-Key=`, `echo "API_TOKEN:"`), takes as its value the first run of the next line that holds a letter or a digit
 // (after blank lines), the last such run of that line (`echo <value>`), and any run of at least four characters with a letter and a digit.
-// A line that is no value is skipped: a markdown heading, a `---` delimiter (a PEM header), or a `Name: value` field of its own (a header
-// or a key). A serialized line break (`\n` in a JSON text) is a line break too. Where a value starts on the name line, the KEY= and name:
+// A line that is no value is skipped: a markdown heading, a `---` delimiter, or a `Name: value` field of its own (a header or a key).
+// A PEM private key header is no value either, but the rest of its line is one: the header is kept (after an optional quote or escaped
+// quote, as the key rule leaves it, `-----BEGIN PRIVATE KEY-----***-----END PRIVATE KEY-----`, or with its first word masked by a value
+// rule, `"*** PRIVATE KEY-----`), and the words after it on that line are masked, so a secret placed after a key's END is read.
+// A serialized line break (`\n` in a JSON text) is a line break too. Where a value starts on the name line, the KEY= and name:
 // value rules read it (their whitespace crosses the line break), so this rule reads only the rest. Linear: every line is read once.
 const SPLIT_BREAK = /(\r\n?|[\n\u0085\u2028\u2029]|(?<!\\)\\+(?:(?:r\\+)?[nr]|u(?:00(?:0[a-dA-D]|85)|202[89])))/;
 const SPLIT_KEYWORD = String.raw`(?=[A-Za-z0-9_]*(?:KEY|TOKEN|SECRET|PASSWORD|PASSWD|PASS|PWD|CREDENTIALS?))[A-Za-z0-9_]+`;
 const SPLIT_NAME = new RegExp(String.raw`(?:^|[^\p{L}\p{N}_])(?=${SPLIT_KEYWORD}\b["'\]]*[^\S\n]*[:=])${SPLIT_KEYWORD}\b["'\]]*[^\S\n]*[:=](?![^\S\n]*(?:(?!\\+$)[^\s"'&;|)]|\\*["'][^\S\n]*\S))`, 'iu');
 const SPLIT_NOT_VALUE = /^[^\S\n]*(?:#{1,6}(?:\s|$)|-{3,}|[A-Za-z][A-Za-z0-9_.-]*:(?:\s|$))/;
+// The PEM private key header of a value line: an indent, an optional quote or escaped quote, then `-----BEGIN ` (or the `*** ` of a value
+// rule that masked its first word), the type, `PRIVATE KEY`, and the END part the key rule leaves on the same line. The prefix is
+// mandatory, so a run of spaces before it is read once, not once per start.
+const SPLIT_KEY_HEAD = /^[^\S\n]*(?:\\*["'`])?(?:-{4,5} ?BEGIN |\*\*\* )[A-Z0-9 -]*PRIVATE KEY(?: BLOCK)? ?-{4,5}(?:\*\*\*(?:-{4,5} ?END [A-Z0-9 -]*PRIVATE KEY(?: BLOCK)? ?-{4,5})?)?/;
 const SPLIT_VALUE_RUN = /[^\s"'&;|()]+/g;
 const SPLIT_VALUE_WORD = /[\p{L}\p{N}]/u;
 function splitValueLineMasked(line) {
@@ -546,8 +556,10 @@ function maskSplitValues(text, name = SPLIT_NAME) {
     if (!name.test(lines[i])) continue;
     let at = i + 2;
     while (at < lines.length && /^[ \t]*$/.test(lines[at])) at += 2; // blank lines between the name and the value
-    if (at >= lines.length || SPLIT_NOT_VALUE.test(lines[at])) continue;
-    const masked = splitValueLineMasked(lines[at]);
+    if (at >= lines.length) continue;
+    const keyHead = SPLIT_KEY_HEAD.exec(lines[at])?.[0] ?? '';
+    if (!keyHead && SPLIT_NOT_VALUE.test(lines[at])) continue;
+    const masked = keyHead + splitValueLineMasked(lines[at].slice(keyHead.length));
     if (masked !== lines[at]) { lines[at] = masked; changed = true; }
   }
   return changed ? lines.join('') : text;
