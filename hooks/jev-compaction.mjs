@@ -9284,6 +9284,8 @@ async function memoryFlush($, cfg) {
     // so they are saved before whichever compacts first.
     const ownLimit = cfg.mode === 'active' && cfg.atPercent !== undefined ? (cfg.atPercent * win.window) / 100 : Infinity;
     if (!memoryFlushDue(tokens, Math.min(win.threshold, ownLimit))) return;
+    // An off-record session sends nothing and writes nothing (offRecordSession): no request, no cycle mark and no record.
+    if (await offRecordSession($, cfg)) return;
     session.memoryFlushed = true;
     let sessionId;
     try { sessionId = await $.session.id(); } catch { sessionId = undefined; }
@@ -9294,6 +9296,8 @@ async function memoryFlush($, cfg) {
     // A failed write does not stop the request.
     try { await $.fs.write(`${cfg.memoryDir}/${memoryFlushFileName(sessionId)}`, ''); } catch { /* the request goes on */ }
     const got = await withDeadline($, Promise.resolve().then(() => $.model.fork({ prompt: memoryFlushPrompt() })), MEMORY_FLUSH_MS);
+    // The session may have gone off-record while the request was out: the answer is dropped and no record is written.
+    if (await offRecordSession($, cfg)) return;
     const reply = got.value;
     if (reply?.isAnswered !== true) {
       const detailText = got.timeout ? 'timeout' : String(got.error?.message ?? got.error ?? reply?.reason ?? 'unanswered');
