@@ -54,6 +54,7 @@ import { imageTools } from './image/tool.js';
 import { ttsTools } from './tts/tool.js';
 import { omcInfoTool } from './info-tools.js';
 import { mediaToolsFor } from './media/tool.js';
+import { musicTools } from './media/music.js';
 import { meetingsTools } from './meetings-tool.js';
 import { visionTools } from './vision/index.js';
 
@@ -153,6 +154,9 @@ export function buildOptInTools(env: OptInEnv = process.env): ToolDef[] {
       ? tagCategory(visionTools, TOOL_CATEGORIES.VISION) : []),
     ...(isToolGroupEnabled(TOOL_CATEGORIES.TTS, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS)
       ? tagCategory(ttsTools, TOOL_CATEGORIES.TTS)
+      : []),
+    ...(isToolGroupEnabled(TOOL_CATEGORIES.MUSIC, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS)
+      ? tagCategory(musicTools, TOOL_CATEGORIES.MUSIC)
       : []),
     ...(isToolGroupEnabled(TOOL_CATEGORIES.MEDIA, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS)
       ? tagCategory(mediaToolsFor(env), TOOL_CATEGORIES.MEDIA)

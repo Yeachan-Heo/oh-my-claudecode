@@ -1983,6 +1983,9 @@ A run is `claude -p --output-format stream-json --verbose --permission-mode <mod
 ### Grants on the host
 
 `omc remote` manages the grants and live runs on the host that runs the tasks. `omc remote grant NAME --pubkey FILE` prints the authorized_keys line for a public key. `omc remote list` shows the live runs. `omc remote revoke NAME` stops the live runs of a grant; removing its line from `authorized_keys` stops new runs.
+
+---
+
 ## Image
 
 Image generation through an image provider. It is registered only when the `image` group is named in `OMC_ENABLE_TOOLS` (see [Enabling Tool Groups](#enabling-tool-groups)). It needs `OMC_IMAGE_PROVIDER` and `OMC_IMAGE_MODEL`: without them, each call returns an error that names the variable. Calls are refused when `disableExternalLLM` is set in the security configuration.
@@ -2087,6 +2090,50 @@ A provider key is read from the environment only. A key value never appears in a
 
 ---
 
+## TTS
+
+Speech audio for a text, written to a file in the project. It is registered only when the `tts` group is named in `OMC_ENABLE_TOOLS` (see [Enabling Tool Groups](#enabling-tool-groups)). The providers are tried in the order of `OMC_TTS_CHAIN`. Calls are refused for the cloud providers when `disableExternalLLM` is set in the security configuration.
+
+### Environment Variables
+
+| Variable | Default | Description |
+|----------|---------|-------------|
+| `OMC_TTS_CHAIN` | `openai,xai` | Providers in the order they are tried: `openai`, `xai`, `letta`. |
+| `LETTA_BASE_URL` | none | Base URL of Letta Cloud for `letta` (https, or a loopback http address). Not read unless `letta` is in the chain. |
+| `LETTA_API_KEY` | none | Letta Cloud key for `letta`. Masked in error text. Without it and `LETTA_BASE_URL` the candidate is skipped with a sign-in message. |
+| `OMC_TTS_API_KEY` | none | Key of the OpenAI-compatible speech endpoint (`openai`). Masked in error text. |
+| `OMC_TTS_MODEL` | none | Speech model id of the OpenAI-compatible endpoint. |
+| `OMC_TTS_BASE_URL` | `https://api.openai.com/v1` | Base URL of the OpenAI-compatible endpoint. `https://` for any host; `http://` only for `localhost`, `127.0.0.1` or `::1`. |
+| `XAI_API_KEY` | none | Key of xAI speech (`xai`, `https://api.x.ai/v1`). Masked in error text. |
+
+A candidate whose setting is missing is skipped without a request and the reason is named in the reply.
+
+### Tools
+
+#### `tts`
+
+Speaks `text` (1 to 15000 characters). `output_path` is resolved from the project root: a `.wav` suffix in any letter case requests WAV, any other suffix requests MP3. The output directory must exist inside the project, and a symbolic link at the file name is refused. An existing `.mp3` or `.wav` file at that path is replaced; any other existing file is refused before any request. The file is written with mode `0600`, and the reply names its path, its size and every candidate tried.
+
+- `openai`: `POST <base>/audio/speech` with the model, the text, the format and `voice_id` when it is given. It does not take `sample_rate` or `bit_rate`, so it is skipped when either is set. The default endpoint (`https://api.openai.com/v1`) sends the voice `alloy` when no voice is given, since its API requires one, and it takes at most 4096 characters, so it is skipped for a longer text.
+- `xai`: `POST https://api.x.ai/v1/tts` with the text, `voice_id` (default `eve`) and `language` (default `auto`). `output_format` is sent only for WAV or for a sample rate or MP3 bit rate that is not the default.
+- `letta`: `POST <LETTA_BASE_URL>/v1/audio/speech` with the voice, the model (`eleven_v4` unless the persona names one), `output_format` (`mp3_44100_128` or `wav_44100`) and `language` as `language_code`. Letta Cloud charges the organization's credits. `with_timestamps` calls `/v1/audio/speech/with-timestamps` and writes the word timings to a `.json` file beside the audio. A 402 reply names the credits and is not retried; a 500 reply is retried once. `voice_id` is required. The candidate needs a voice and `LETTA_API_KEY`; without them it is skipped with a sign-in message.
+
+Each request has a 60 second limit, and a reply over 32 MB is refused. An HTTP error text is masked and cut to 300 characters.
+
+A speech file can be sent to the Telegram chat with `telegram_send_file` when the `telegram` group is enabled too (see [Telegram](#telegram)). The file must lie inside the project, and the Telegram limit of 50 MiB applies.
+
+A persona names a voice and model per provider. It is read from `voice.personas` in `.omc-config.json` (the file of the voice settings): `{ "label": "...", "provider": "openai", "providers": { "openai": { "voice": "alloy", "model": "..." } } }`. The `persona` argument selects one, else `voice.persona` applies; an undefined name is an error. `provider` is tried first among the candidates of the call, `voice_id` overrides the persona's voice, and the persona's model replaces `OMC_TTS_MODEL` for `openai`.
+
+## Music
+
+Opt-in group `music` (`OMC_ENABLE_TOOLS=music`).
+
+#### `generate_music`
+
+`generate_music` writes a song to an MP3 file in the project with Letta Cloud (see [TTS](#tts) for the file rules). It takes `prompt` with `music_length_ms` (3000 to 600000), or `composition_plan` (up to 30 chunks of 3000 to 120000 ms, length is their sum), never both, and `output_path` ending in `.mp3`. The model is `music_v2_5`; the format `mp3_48000_192` is a query parameter. The call waits for the whole song (up to 15 minutes) and returns the path and size. A 402 reply names the credits and is not retried; a 500 reply is retried once. The song never enters the model context.
+
+---
+
 ## Media
 
 The `media` group (`OMC_ENABLE_TOOLS=media`) adds `video_generate` and `music_generate`. Each tool has three actions. `generate` takes a `prompt` and returns a `job_id` at once; a detached worker runs the request. `status` takes a `job_id` and returns the job: its state (`queued`, `running`, `succeeded`, `failed`), the provider that answered, the attempts, and `outputPath` and `artifact` (MIME type, size and SHA-256) when the file is ready. `list` shows the latest jobs of that kind. A `generate` call with the same prompt while a job for it is queued or running returns the same `job_id`; a finished `music_generate` job is returned again for 120 s. `generate` also takes an optional `idempotency_key` (1 to 200 characters): a call with the same key, prompt and provider chain returns the job of the first call at any age once that job has finished, but not a failed or cancelled one.
@@ -2106,11 +2153,12 @@ A tool is registered only when a provider exists for its kind. Providers are set
 }
 ```
 
-- `fal` uses the public queue of fal and needs `FAL_KEY` in the environment and the model id in `fal`.
+- `fal` uses the public queue of fal and needs `FAL_KEY` in the environment and the model id in `fal`. The `status_url`, `response_url` and `cancel_url` in its start reply must be on the origin of `falBaseUrl` (a proxy has to rewrite them): a start reply that names another origin is cancelled through `cancel_url` when that is on the same origin, and the job then ends with that failure, since the start was paid.
 - `command` runs the executable without a shell. It gets `{"kind", "prompt"}` as JSON on stdin and must print `{"path": "<absolute file>"}` on stdout.
-- `gateway` posts to a media gateway at `media.gatewayBaseUrl` (checked like `falBaseUrl`), with the model id of `media.models.<kind>.gateway`. The start request carries the job id as `idempotency_key`, so a repeated start of one job is one request to the gateway. `retries` (0 to 5, for each kind) repeats a start that the gateway answers with 429 or a 5xx. The job is polled until the gateway reports `completed`. A transient poll error (no reply, a timed-out or reset connection, 408, 429 or a 5xx) is polled again until the timeout; any other 4xx fails the poll. The request is cancelled with DELETE on an interrupt, on a timeout or when a poll ends with an error; it is not cancelled when the gateway reports the job failed, or when the download fails.
+- `letta` makes video with Letta Cloud and is used only when `OMC_VIDEO_PROVIDER=letta` is set; it needs `LETTA_BASE_URL` and `LETTA_API_KEY`. The model is `media.models.video.letta` (default `bytedance/seedance-2.5`); when the call sets `duration`, `resolution` or `aspect_ratio`, the model must be listed by `/v1/videos/models`, and the check runs before the job is created, so a wrong value is refused without a paid request. With any of them set, the chain is letta only; without letta in it, the call is refused before the job is created. `video_generate` takes `duration`, `resolution` and `aspect_ratio`, and letta sends only the values in that model's lists. The job's failure code is `provider_error`; the Letta error text is not stored in the job file. A `model` argument or `primary` naming letta does not switch the provider on: without `OMC_VIDEO_PROVIDER=letta` the job fails with `provider_error`. A start request refused with a 429 is sent again up to `retries` times, because nothing was created; after a 5xx or a lost reply it is never sent again, because a repeat could create a second paid video. `music_generate` does not use letta.
+- `gateway` posts to a media gateway at `media.gatewayBaseUrl` (checked like `falBaseUrl`), with the model id of `media.models.<kind>.gateway`. The start request carries the job id as `idempotency_key`, so a repeated start of one job is one request to the gateway. `retries` (0 to 5, for each kind) repeats a start that the gateway answers with 429. The job is polled until the gateway reports `completed`. A transient poll error (no reply, a timed-out or reset connection, 408, 429 or a 5xx) is polled again until the timeout; any other 4xx fails the poll. The request is cancelled with DELETE on an interrupt, on a timeout or when a poll ends with an error; it is not cancelled when the gateway reports the job failed, or when the download fails.
 
-The provider order is the `model` argument of the call, then `primary`, then `fallbacks`; without any of them, every provider that has its settings is tried in the order `fal`, `command`, `gateway`. A failed attempt passes the job to the next provider, except `too_large`: an output over `maxMb` (16 by default) fails the job at once and records its location (the output URL, or the file a `command` wrote) and the limit in the job's `oversized` field, so no other provider pays for it. The output is written to `.omc/media/<job_id>.<ext>`. A poll or a download that fails with a network error, a timed-out request, HTTP 408, 429 or 5xx is retried until the attempt's `timeoutMs`; a start is repeated only as `retries` allows (0 by default), because it sends paid work; it waits for the time left until the attempt's `timeoutMs`, never less than 30 s. Any other 4xx ends the attempt at once. Each fal or gateway API request (a poll, the JSON of a reply) has its own 30 s window and is not cut to the time left of its attempt; a cancel has its own 30 s too. The start gets the whole window of its attempt instead, because it is paid. The timeout is decided after each reply, so a reply that arrives late is still used. A finished result gets its file download until the later of the attempt's timeout and 60 s after it finished; that download is not cut to its own 30 s window. A fal request still running at the timeout is cancelled through its `cancel_url` before the next provider starts; a failed cancel is recorded in the attempt. Each attempt records its error message, cut to 300 characters and without `FAL_KEY`, and its cancel error. A `music` timeout below 120 s is raised to 120 s. A `status` or `list` call never starts a request. `disableExternalLLM` refuses `generate`.
+The provider order is the `model` argument of the call, then the provider that `OMC_VIDEO_PROVIDER` names (video only), then `primary`, then `fallbacks`; without any of them, every provider that has its settings is tried in the order `fal`, `command`, `gateway`. A failed attempt passes the job to the next provider, unless the provider may already have created the job: then the job ends with that failure. That is any failure after the start was accepted, a 3xx or 5xx reply to the start (a POST does not follow redirects), a 2xx reply with no usable id or a body that is not JSON, and a connection that breaks or times out after it was made. A 429 is sent again up to `retries` times after its `Retry-After` (in seconds; otherwise 1 s, 2 s, 4 s and so on); a 5xx is never sent again. A 429 that is still refused, any other 4xx, a refused connection, a host that is not found and a command that cannot start pass the job on at once. An output over `maxMb` (16 by default) fails the job at once and records its location (the output URL, or the file a `command` wrote) and the limit in the job's `oversized` field, so no other provider pays for it. The output is written to `.omc/media/<job_id>.<ext>`. A poll or a download that fails with a network error, a timed-out request, HTTP 408, 429 or 5xx is retried until the attempt's `timeoutMs`; a start is repeated only as `retries` allows (0 by default), because it sends paid work; it waits for the time left until the attempt's `timeoutMs`, never less than 30 s. Any other 4xx ends the attempt at once. Each fal or gateway API request (a poll, the JSON of a reply) has its own 30 s window and is not cut to the time left of its attempt; a cancel has its own 30 s too. The start gets the whole window of its attempt instead, because it is paid. The timeout is decided after each reply, so a reply that arrives late is still used. A finished result gets its file download until the later of the attempt's timeout and 60 s after it finished; that download is not cut to its own 30 s window. A fal request still running at the timeout is cancelled through its `cancel_url`; a failed cancel is recorded in the attempt. Each attempt records its error message, cut to 300 characters and without `FAL_KEY`, and its cancel error. A `music` timeout below 120 s is raised to 120 s. A `status` or `list` call never starts a request. `disableExternalLLM` refuses `generate`.
 
 ---
 
@@ -2280,6 +2328,7 @@ While a group is enabled, the server sends one instructions line for it.
 | `offload` | `offload_task` |
 | `vision` | `vision_describe` |
 | `tts` | `tts` |
+| `music` | `generate_music` (needs `LETTA_BASE_URL` and `LETTA_API_KEY`) |
 | `code` | `code_search`, `code_enclosing`, `code_callers`, `code_callees`, `code_impact`, `code_tests_for`, `code_test_gate`, `code_history`, `code_diagram` |
 | `media` | `video_generate`, `music_generate` (only with a configured provider) |
 | `review` | `report_findings` |
@@ -2423,6 +2472,7 @@ export OMC_DISABLE_TOOLS="lsp,python-repl,project-memory"
 | `mem` | all `mem_*` tools |
 | `tts` | `tts` (opt-in group) |
 | `media` | `media_frame` (registered only with `OMC_MEDIA_UNDERSTANDING=1`) |
+| `music` | `generate_music` (opt-in group) |
 | `review` | `report_findings` |
 | `secrets` | all `secret_*` tools |
 | `conflict` | `conflict_list`, `conflict_resolve` (opt-in group) |

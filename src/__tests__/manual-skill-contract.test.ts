@@ -46,6 +46,7 @@ export const MANUAL_SKILLS: Array<{ name: string; maxBytes: number }> = [
   { name: 'manager', maxBytes: 8192 },
   { name: 'mcp-call', maxBytes: 4096 },
   { name: 'mcp-setup', maxBytes: 700 },
+  { name: 'media-gen', maxBytes: 8192 },
   { name: 'merge-gate', maxBytes: 8192 },
   { name: 'merge-readiness', maxBytes: 700 },
   { name: 'mobile-qa', maxBytes: 3072 },

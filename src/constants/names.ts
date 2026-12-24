@@ -74,6 +74,7 @@ export const TOOL_CATEGORIES = {
   EXT: 'ext',
   MEETINGS: 'meetings',
   TTS: 'tts',
+  MUSIC: 'music',
 } as const;
 export type ToolCategory = typeof TOOL_CATEGORIES[keyof typeof TOOL_CATEGORIES];
 
