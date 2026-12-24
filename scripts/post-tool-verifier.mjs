@@ -24,6 +24,7 @@ import { unwrapSecretProxy } from './lib/secret-substitute.mjs';
 import { resolveContextPercent } from './lib/context-usage.mjs';
 import { BOUNDED_GIT_TIMEOUT_MS } from './lib/bounded-git-timeout.mjs';
 import { recordJevApplied, recordJevShadow, setJevHookContext, setJevSessionId } from './lib/jev-shadow.mjs';
+import { pruningExcerpt } from './lib/jev-private-paths.mjs';
 import { atomicWriteFileSync } from './lib/atomic-write.mjs';
 import { matchesOmcCliSubcommand } from './lib/omc-cli-match.mjs';
 import { initializeRalphStateForSkill } from './lib/ralph-startup.mjs';
@@ -781,7 +782,7 @@ function buildPreemptiveContextMessage(percentUsed, severity) {
   return `[OMC WARNING] Context at ${percentUsed}% (warning threshold: ${getPreemptiveWarningThreshold()}%). Plan a /compact soon to preserve room for the next large tool output.`;
 }
 
-async function maybeBuildPreemptiveCompactionMessage(toolName, data, directory) {
+async function maybeBuildPreemptiveCompactionMessage(toolName, data, directory, rawData, literals) {
   if (!PREEMPTIVE_LARGE_OUTPUT_TOOLS.has(String(toolName || '').toLowerCase())) {
     return '';
   }
@@ -805,7 +806,10 @@ async function maybeBuildPreemptiveCompactionMessage(toolName, data, directory) 
   let action = percentUsed >= criticalThreshold ? 'compact' : 'warn';
   const rawResponse = data.tool_response || data.toolOutput || '';
   const toolResponse = typeof rawResponse === 'string' ? rawResponse : JSON.stringify(rawResponse);
+  // The text is the masked result, as the rest of the output is: its first line is the excerpt's text. The call is decided on as it ran
+  // (rawData: its raw input and cwd), and the listed paths are hidden in the masked text with the list masked the same way (pruningExcerpt).
   const firstLine = toolResponse.split(/\r?\n/, 1)[0] || '';
+  const rawInput = rawData.tool_input || rawData.toolInput || {};
   
   const jevResult = recordJevShadow({
     point: 'context-pruning',
@@ -816,7 +820,7 @@ async function maybeBuildPreemptiveCompactionMessage(toolName, data, directory) 
       candidates: [{
         tool: String(toolName || '').toLowerCase(),
         tokens: Math.ceil(toolResponse.length / 4),
-        excerpt: firstLine,
+        excerpt: pruningExcerpt(firstLine, { tool: toolName, input: rawInput, cwd: rawData.cwd ?? directory }, process.env, literals),
       }],
     },
     questions: CONTEXT_PRUNING_QUESTIONS,
@@ -1884,7 +1888,7 @@ async function main() {
         structuredWriteFailure,
         toolInput,
       }),
-      await maybeBuildPreemptiveCompactionMessage(toolName, maskedData, directory),
+      await maybeBuildPreemptiveCompactionMessage(toolName, maskedData, directory, data, secretLiterals),
     );
     // Build response - use hookSpecificOutput.additionalContext for PostToolUse
     const yieldMessage = await agentYieldMessage(toolName, data, rawResponse, directory, secretLiterals);
