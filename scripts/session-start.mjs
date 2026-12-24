@@ -36,6 +36,7 @@ import { clearPendingImport, importPointer, readPendingImport } from './lib/sess
 import { shouldRegisterSkillCuratorSession, shouldSpawnSkillCuratorChild } from './lib/skill-curator-spawn.mjs';
 import { SEMANTIC_INDEX_BUILD_FLAG, startSemanticIndexBuild } from './lib/semantic-index-start.mjs';
 import { beadsDetectMessage } from './lib/beads-detect.mjs';
+import { batchDeliver } from './lib/batch-deliver.mjs';
 
 // Detached update-cache refresh: argv flag and the child's overall deadline.
 const REFRESH_UPDATE_CACHE_FLAG = '--refresh-update-cache';
@@ -178,6 +179,8 @@ const SESSION_START_OCCUPANCY_PROBE_MAX_MS = 2000;
 const SESSION_START_OUTPUT_RESERVE_MS = 750;
 const ABSORBED_STEP_BUDGET_MS = 1000;
 const WORKSPACE_TREE_BUDGET_MS = 400;
+// The batch collect talks to the provider, so it gets a longer budget than the local advisories.
+const BATCH_COLLECT_BUDGET_MS = 2000;
 const POST_TOOL_FAILURE_DEFERRED_WAIT_MS = 30_000;
 const POST_TOOL_FAILURE_LOCK_RETRY_MS = 50;
 const DEFERRED_TOOL_FAILURE_CLEANUP_FLAG = '--purge-legacy-tool-failure-state';
@@ -1768,9 +1771,9 @@ const SESSION_START_INNER_MS = resolveInnerTimeoutMs({
   timeoutMs: SESSION_START_HOOK_TIMEOUT_MS,
 });
 
-async function runAbsorbedStep(step, options) {
+async function runAbsorbedStep(step, options, budgetMs = ABSORBED_STEP_BUDGET_MS) {
   // Include Node startup and module loading in the runner's child budget.
-  if (SESSION_START_INNER_MS - performance.now() < SESSION_START_OUTPUT_RESERVE_MS + ABSORBED_STEP_BUDGET_MS) {
+  if (SESSION_START_INNER_MS - performance.now() < SESSION_START_OUTPUT_RESERVE_MS + budgetMs) {
     return null;
   }
   // A synchronous state read can block even worker-thread shutdown. Keep it
@@ -1781,19 +1784,27 @@ async function runAbsorbedStep(step, options) {
     execArgv: [],
   });
   let timer;
+  // The batch child keeps its notice until deliver() reports the line as printed or dropped (see batchDeliver).
+  let held = false;
   try {
-    return await new Promise((resolve) => {
-      timer = setTimeout(resolve, ABSORBED_STEP_BUDGET_MS, null);
+    const value = await new Promise((resolve) => {
+      timer = setTimeout(resolve, budgetMs, null);
       child.once('message', resolve);
       child.once('exit', () => resolve(null));
       child.on('error', () => resolve(null));
-      child.send({ step, options, deadline: Date.now() + ABSORBED_STEP_BUDGET_MS });
+      child.send({ step, options, deadline: Date.now() + budgetMs, budgetMs });
     });
+    if (step !== 'batch' || value === null) return value;
+    held = true;
+    return { line: value, deliver: (printed) => batchDeliver(child, budgetMs, printed) };
   } finally {
     clearTimeout(timer);
-    // Rescans and wiki updates may hold file locks. Stop waiting without
-    // interrupting an atomic save or the lock helper's finally block.
-    if (step === 'rescan' || step === 'wiki') {
+    // Rescans, wiki updates and the batch collect may hold file locks. Stop waiting without
+    // interrupting an atomic save or a collect write. The batch child is bounded by its own hard exit (session-advisory.mjs).
+    if (step === 'batch') {
+      // A held batch child is not disconnected here: deliver() acknowledges it, or drops it, after the output.
+      if (!held && child.connected) child.disconnect();
+    } else if (step === 'rescan' || step === 'wiki') {
       if (child.connected) child.disconnect();
     } else {
       child.kill('SIGKILL');
@@ -1810,6 +1821,12 @@ async function absorbedAdvisoryMessages(location, sessionId) {
     runAbsorbedStep('reconcile', location),
   ]);
   return results.flatMap((result) => (result.status === 'fulfilled' && result.value ? [result.value] : []));
+}
+
+// The batch collect of this project, only with the batch switch on (OMC_BATCH=1, OMC_BATCH_AUTOCOLLECT not 0). Its one line is for the user.
+function batchCollectMessage(directory) {
+  if (process.env.OMC_BATCH !== '1' || process.env.OMC_BATCH_AUTOCOLLECT === '0') return Promise.resolve(null);
+  return runAbsorbedStep('batch', { directory }, BATCH_COLLECT_BUDGET_MS);
 }
 
 // Workspace advisories absorbed from the standalone SessionStart hooks, in message order: the wiki index and the project memory
@@ -1949,6 +1966,14 @@ ${cleanBlock(summary)}
   }
 }
 
+// Set when the hand-over passes HANDOVER_TIMEOUT_MS. The hand-over keeps running and holds the event loop, so the hook exits itself
+// once its output is written.
+let handoverAbandoned = false;
+
+function exitIfHandoverAbandoned() {
+  if (handoverAbandoned) process.stdout.write('', () => process.exit(0));
+}
+
 async function main() {
   const sessionStartDeadline = Date.now() + SESSION_START_HOOK_TIMEOUT_MS;
   try {
@@ -1959,6 +1984,34 @@ async function main() {
 
     const rawDirectory = data.cwd || data.directory || process.cwd();
     const directory = validateCwd(rawDirectory);
+    // A /clear or /resume hands the teams of this host to the new session. It also runs outside git and outside a workspace: the
+    // SessionEnd marker belongs to the host, and SessionEnd does not depend on a workspace either. The hand-over has its own limit:
+    // past HANDOVER_TIMEOUT_MS the marker stays for the next SessionStart of this host.
+    const transitionSessionId = data.sessionId || data.session_id || data.sessionid || '';
+    if ((data.source === 'clear' || data.source === 'resume') && transitionSessionId) {
+      const HANDOVER_TIMEOUT_MS = 2_000;
+      let handoverTimer;
+      try {
+        await Promise.race([
+          (async () => {
+            const { rebindSessionOwnedTeamsOnTransition } = await import(
+              pathToFileURL(join(getRuntimeBaseDir(), 'dist', 'hooks', 'session-end', 'index.js')).href
+            );
+            await rebindSessionOwnedTeamsOnTransition(directory ?? rawDirectory, transitionSessionId, data.source);
+          })(),
+          new Promise((_, reject) => {
+            handoverTimer = setTimeout(() => {
+              handoverAbandoned = true;
+              reject(new Error(`not finished in ${HANDOVER_TIMEOUT_MS} ms; the marker stays for the next SessionStart`));
+            }, HANDOVER_TIMEOUT_MS);
+          }),
+        ]);
+      } catch (error) {
+        process.stderr.write(`[OMC] session-start: team leader hand-over not run: ${error?.message ?? error}\n`);
+      } finally {
+        clearTimeout(handoverTimer);
+      }
+    }
     if (directory === null) {
       // No workspace here, but the registry update checks do not need one, so
       // the HUD update cache still refreshes for users who launch Claude Code
@@ -2120,17 +2173,6 @@ async function main() {
 
     // On-request handoff (opt-in OMC_HANDOFF=1): a clear in the same host process injects the handoff file the session recorded.
     // The block is fitted after the other messages, and claimed only once the final context carries it (see below).
-    // A /clear or /resume hands the teams of this host to the new session: SessionEnd left a marker for the host.
-    if ((data.source === 'clear' || data.source === 'resume') && sessionId) {
-      try {
-        const { rebindSessionOwnedTeamsOnTransition } = await import(
-          pathToFileURL(join(getRuntimeBaseDir(), 'dist', 'hooks', 'session-end', 'index.js')).href
-        );
-        await rebindSessionOwnedTeamsOnTransition(directory, sessionId, data.source);
-      } catch {
-        // dist/ is missing or the hand-over failed: the team keeps its previous owner.
-      }
-    }
     let handoffClaim = null;
     if (data.source === 'clear' && sessionId && process.env.OMC_HANDOFF === '1') {
       try {
@@ -2617,9 +2659,13 @@ ${contextText ? cleanBlock(cleanContent.replace(/\r\n/g, '\n')) : cleanContent}
     // Advisories absorbed from the standalone SessionStart hooks (see workspaceAdvisoryMessages). They run after the
     // restore is claimed, so a slow advisory cannot delay the publisher work. Their text is kept only when the whole
     // context, restore included, still fits, so a slow or failing step drops only its own text.
+    // The batch collect runs beside the advisories and reports to the user (systemMessage), not to the model context.
+    const batchLine = batchCollectMessage(directory);
     const { advisories: workspaceAdvisories, tree, repoMap, refreshOffNotice } = await workspaceAdvisoryMessages({ directory, omcRoot, data, sessionId, projectMemoryModules });
     if (refreshOffNotice) userMessages.push(cleanBlock(refreshOffNotice));
     const advisories = [...workspaceAdvisories, await whatsNewNoticeMessage()].filter(Boolean);
+    const batchNotice = await batchLine;
+    if (batchNotice) userMessages.push(boundMessages(batchNotice.line));
     if (advisories.length > 0) {
       const withAdvisories = [...messages, ...advisories];
       const withAdvisoriesContext = buildSessionStartAdditionalContext(withAdvisories);
@@ -2706,6 +2752,8 @@ ${contextText ? cleanBlock(cleanContent.replace(/\r\n/g, '\n')) : cleanContent}
           writeFileSync(hudReminderMarker, hudCheck.reason);
         } catch { /* the reminder repeats next session */ }
       }
+      // Last: the ack confirms the batch notice only after every marker above is written.
+      if (batchNotice) await batchNotice.deliver(output.systemMessage?.includes(batchNotice.line) === true);
     } else {
       console.log(JSON.stringify({ continue: true, suppressOutput: true }));
     }
@@ -2760,5 +2808,5 @@ if (process.argv.includes(REFRESH_UPDATE_CACHE_FLAG)) {
 } else if (process.argv[2] === SKILL_CURATOR_FLAG) {
   runSkillCuratorAndExit();
 } else {
-  main();
+  main().finally(exitIfHandoverAbandoned);
 }

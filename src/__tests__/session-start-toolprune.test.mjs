@@ -51,6 +51,9 @@ function runSessionStart(env, { sessionUpdatedAgo = 7200 } = {}) {
       CLAUDE_CONFIG_DIR: claudeDir,
       OMC_STATE_DIR: join(sandbox, 'state'),
       OMC_NOTIFY: '0',
+      // No registry fetch and no detached children: this case tests the hook itself.
+      OMC_UPDATE_REGISTRY_BASE: 'http://127.0.0.1:9',
+      OMC_HOOK_BACKGROUND_CHILD: '1',
       ...env,
     });
     const result = spawnSync(process.execPath, [SCRIPT_PATH], {
@@ -67,7 +70,7 @@ function runSessionStart(env, { sessionUpdatedAgo = 7200 } = {}) {
       settings: existsSync(settingsPath) ? JSON.parse(readFileSync(settingsPath, 'utf8')) : null,
     };
   } finally {
-    rmSync(sandbox, { recursive: true, force: true });
+    rmSync(sandbox, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   }
 }
 

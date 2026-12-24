@@ -1,10 +1,11 @@
 import { existsSync, readFileSync } from 'node:fs';
 import { dirname, join, resolve as resolvePath } from 'node:path';
-import { getOmcRoot } from '../lib/worktree-paths.js';
 import {
-  canonicalTeamCwd,
   canonicalTeamStatePath,
   canonicalTeamStateRoot,
+  teamIdentityCwd,
+  TeamPaths,
+  teamOmcRoot,
   teamStateRoot,
 } from './state-paths.js';
 import {
@@ -65,7 +66,7 @@ import {
   type MailboxNotificationGuardResult,
 } from './mailbox-notification-guard.js';
 import { listDispatchRequests, markDispatchRequestDelivered, markDispatchRequestNotified } from './dispatch-queue.js';
-import { generateMailboxTriggerMessage } from './worker-bootstrap.js';
+import { generateLeaderMailboxTriggerMessage, generateMailboxTriggerMessage } from './worker-bootstrap.js';
 import { shutdownTeamV2, recoverDeadWorkerV2, readRecoverDeadWorkerV2Outcome } from './runtime-v2.js';
 import { isSafeRecoveryRequestId } from './recovery-request-store.js';
 import { inspectTeamWorktreeCleanupSafety, workerWorktreeChanged } from './git-worktree.js';
@@ -263,7 +264,7 @@ function parseTaskDelegationPlan(value: unknown): TeamTaskDelegationPlan {
 
 function teamStateExists(teamName: string, candidateCwd: string): boolean {
   if (!TEAM_NAME_SAFE_PATTERN.test(teamName)) return false;
-  const teamRoot = join(getOmcRoot(candidateCwd), 'state', 'team', teamName);
+  const teamRoot = join(teamOmcRoot(candidateCwd), 'state', 'team', teamName);
   return existsSync(join(teamRoot, 'config.json')) || existsSync(join(teamRoot, 'tasks')) || existsSync(teamRoot);
 }
 
@@ -451,7 +452,7 @@ function resolveTeamWorkingDirectoryFromMetadata(
   teamName: string,
   candidateCwd: string,
 ): string | null {
-  const teamRoot = join(getOmcRoot(candidateCwd), 'state', 'team', teamName);
+  const teamRoot = join(teamOmcRoot(candidateCwd), 'state', 'team', teamName);
   if (!existsSync(teamRoot)) return null;
 
   const resolveValidatedLeaderCwd = (path: string): string | null => {
@@ -459,7 +460,7 @@ function resolveTeamWorkingDirectoryFromMetadata(
     if (!metadata?.leaderCwd || !metadata.teamStateRoot) return null;
     try {
       if (!teamStateRootsMatch(teamName, metadata.leaderCwd, metadata.teamStateRoot, teamRoot, candidateCwd)) return null;
-      return canonicalTeamCwd(metadata.leaderCwd);
+      return teamIdentityCwd(metadata.leaderCwd);
     } catch {
       return null;
     }
@@ -494,11 +495,11 @@ function resolveTeamWorkingDirectory(teamName: string, preferredCwd: string): st
         normalizedTeamName,
         leaderCwd,
         envTeamStateRoot,
-        join(getOmcRoot(leaderCwd), 'state', 'team', normalizedTeamName),
+        join(teamOmcRoot(leaderCwd), 'state', 'team', normalizedTeamName),
         leaderCwd,
       )
     ) {
-      return canonicalTeamCwd(leaderCwd);
+      return teamIdentityCwd(leaderCwd);
     }
 
     const envWorkingDirectory = stateRootToWorkingDirectory(envTeamStateRoot.trim());
@@ -631,7 +632,12 @@ function findWorkerDispatchTarget(
 {
   return teamReadConfig(teamName, cwd).then((config) => {
     if (toWorker === 'leader-fixed') {
-      return { paneId: config?.leader_pane_id ?? undefined };
+      // The relative default resolves against the leader's own cwd (config.leader_cwd), so it is kept only when that cwd is the
+      // state root's repository root. Any other leader, or a config without leader_cwd, gets the absolute state root.
+      const stateRoot = teamStateRoot(cwd, teamName);
+      const leaderCwd = config?.leader_cwd;
+      const startedAtRoot = leaderCwd !== undefined && stateRoot === join(resolvePath(leaderCwd), TeamPaths.root(teamName));
+      return { paneId: config?.leader_pane_id ?? undefined, instructionStateRoot: startedAtRoot ? undefined : stateRoot };
     }
     const recipient = config?.workers.find((worker) => worker.name === toWorker);
     return {
@@ -841,6 +847,9 @@ export async function executeTeamApiOperation(
           return { ok: false, operation, error: { code: 'invalid_input', message: 'team_name, from_worker, to_worker, body are required' } };
         }
 
+        const config = await teamReadConfig(teamName, cwd);
+        if (!config) throw new Error(`Team ${teamName} not found`);
+
         let message: Awaited<ReturnType<typeof sendDirectMessage>> | null = null;
         const target = await findWorkerDispatchTarget(teamName, toWorker, cwd);
         const notificationOutcome = await queueDirectMailboxMessage({
@@ -850,7 +859,9 @@ export async function executeTeamApiOperation(
           toWorkerIndex: target.workerIndex,
           toPaneId: target.paneId,
           body,
-          triggerMessage: generateMailboxTriggerMessage(teamName, toWorker, 1, target.instructionStateRoot),
+          triggerMessage: toWorker === 'leader-fixed'
+            ? generateLeaderMailboxTriggerMessage(teamName, target.instructionStateRoot)
+            : generateMailboxTriggerMessage(teamName, toWorker, 1, target.instructionStateRoot),
           cwd,
           notify: (_target, resolvedTriggerMessage, context) => notifyMailboxTarget({
             teamName,
