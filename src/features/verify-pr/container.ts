@@ -104,22 +104,22 @@ function readGate(roundDir: string): ContainerGate {
 }
 
 /**
- * The consent of a host or vm round, or undefined for a container round. The consent is the record prepare wrote in the user's
+ * The consent of a host, vm or microvm round, or undefined for a container round. The consent is the record prepare wrote in the user's
  * OMC state directory, outside every repository, and the round's boundary.json must equal the approval in it. The PR code writes inside the round, so a
  * boundary.json that names host or vm without a record is refused, and so is a record for another round, or one whose mode or
  * head disagrees with its approval.
  */
-function consentOf(roundDir: string): RoundConsent | undefined {
+export function consentOf(roundDir: string): RoundConsent | undefined {
   const boundaryPath = join(roundDir, 'boundary.json');
   const boundary: unknown = existsSync(boundaryPath) ? JSON.parse(readFileSync(boundaryPath, 'utf8')) : undefined;
   const consent = readConsent(roundDir);
   if (consent === undefined) {
     const mode = (boundary as { mode?: unknown } | undefined)?.mode;
-    if (mode === 'host' || mode === 'vm') throw new Error(`${mode} round has no consent from prepare; its commands do not run`);
+    if (mode === 'host' || mode === 'vm' || mode === 'microvm') throw new Error(`${mode} round has no consent from prepare; its commands do not run`);
     return undefined;
   }
   if (consent.roundDir !== realpathSync(roundDir)) throw new Error(`consent record names another round: ${consent.roundDir}`);
-  if ((consent.mode !== 'host' && consent.mode !== 'vm') || consent.approval.mode !== consent.mode || consent.approval.head !== consent.headSha) {
+  if ((consent.mode !== 'host' && consent.mode !== 'vm' && consent.mode !== 'microvm') || consent.approval.mode !== consent.mode || consent.approval.head !== consent.headSha) {
     throw new Error('consent record does not agree on mode and head; its commands do not run');
   }
   if (JSON.stringify(boundary) !== JSON.stringify(consent.approval)) {
@@ -327,7 +327,9 @@ async function execOnHost(options: { roundDir: string; timeoutSec: number; argv:
  */
 export async function execInRound(options: { roundDir: string; timeoutSec: number; argv: readonly string[] }): Promise<ExecResult> {
   if (options.argv.length === 0) throw new Error('exec needs a command');
-  return consentOf(options.roundDir) ? execOnHost(options) : execInGate(options);
+  const consent = consentOf(options.roundDir);
+  if (consent?.mode === 'microvm') throw new Error('microvm round: its commands run in the VM, not here; exec them with --execution microvm');
+  return consent ? execOnHost(options) : execInGate(options);
 }
 
 /** Removes the round's container by name; a container that is already gone is not an error. A host or vm round has none. */

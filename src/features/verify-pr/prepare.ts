@@ -1,6 +1,6 @@
 /**
  * `prepare`: pins a PR round on the host. It reads the PR head through gh, checks the execution approval
- * (host and vm need one; container does not), clones the PR head into the round, snapshots the comment ids,
+ * (host, vm and microvm need one; container does not), clones the PR head into the round, snapshots the comment ids,
  * and writes context.json with the executionApproval object. The digest of context.json is returned so the
  * checker and the publisher can compare the host-held copy with the artifacts.
  */
@@ -12,7 +12,7 @@ import { assertRepo, ghApiJson, runGh } from './gh.js';
 import { getGlobalOmcStatePath } from '../../utils/paths.js';
 import { ensureWatchState, loadWatchState, registerRound, releaseWatch, type WatchState } from './watch.js';
 
-export const EXECUTION_MODES = ['container', 'vm', 'host'] as const;
+export const EXECUTION_MODES = ['container', 'vm', 'microvm', 'host'] as const;
 export type ExecutionMode = (typeof EXECUTION_MODES)[number];
 
 export interface PrepareOptions {
@@ -79,7 +79,7 @@ export function watchStateDir(omcRoot: string): string {
 }
 
 /**
- * Consent records of host and vm rounds. They live in the user's global OMC state directory, never in a repository, so no file
+ * Consent records of host, vm and microvm rounds. They live in the user's global OMC state directory, never in a repository, so no file
  * a PR can write (including its own `.omc`) can place one. Lookup does not depend on the working directory.
  */
 export function consentDir(): string {
@@ -91,14 +91,14 @@ export function consentPath(roundDir: string): string {
   return join(consentDir(), `${createHash('sha256').update(realpathSync(roundDir)).digest('hex')}.json`);
 }
 
-/** What prepare approved for a host or vm round: the round, its head, its mode and the approval it rests on. */
+/** What prepare approved for a host, vm or microvm round: the round, its head, its mode and the approval it rests on. */
 export interface RoundConsent {
   schema: 1;
   roundDir: string;
   pr: number;
   round: number;
   headSha: string;
-  mode: 'host' | 'vm';
+  mode: 'host' | 'vm' | 'microvm';
   approval: Approval;
 }
 
@@ -198,7 +198,7 @@ export function commentIds(repo: string, pr: number): number[] {
     .split('\n').filter(Boolean).map(Number);
 }
 
-/** Resolves the approval for host and vm; container rounds get the isolation approval from `start`. */
+/** Resolves the approval for host, vm and microvm; container rounds get the isolation approval from `start`. */
 function resolveApproval(options: PrepareOptions, head: string, round: number, state: WatchState | undefined, repo: string): Approval {
   const { execution, pr, trustPrHead, approval } = options;
   if (execution === 'container') {

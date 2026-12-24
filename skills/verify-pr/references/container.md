@@ -13,9 +13,9 @@ The output is wrapped in `logs/exec-<n>.log` with a time limit. The limit runs i
 so the command itself is stopped; a timed-out command exits 124. A runtime error (for example an output buffer overflow)
 exits 125 and the log says so.
 
-`vm` is the operator's declaration that this machine is a disposable virtual machine; OMC does not create or check it. The consent record of a `vm` or `host` round is written by `prepare` to the user's global OMC state directory, outside every repository, so `exec` and `stop` find it from any working directory and no file of the PR can place one. `exec` runs only a round whose record and `boundary.json` match its approval. That stops a round that was not prepared, or one changed inside the round; it does not stop code that already runs on this machine as the operator.
+`vm` is the operator's declaration that this machine is a disposable virtual machine; OMC does not create or check it. The consent record of a `microvm`, `vm` or `host` round is written by `prepare` to the user's global OMC state directory, outside every repository, so `exec` and `stop` find it from any working directory and no file of the PR can place one. `exec` runs only a round whose record and `boundary.json` match its approval. That stops a round that was not prepared, or one changed inside the round; it does not stop code that already runs on this machine as the operator.
 
-A `vm` or `host` round has no container. `start` refuses it and `stop` removes nothing. `exec` runs the command on this machine
+A `microvm`, `vm` or `host` round has no container. `start` refuses it and `stop` removes only the round's own `home/`. An ordinary `exec` refuses a `microvm` round, whose scenario runs only through `exec --execution microvm`. `exec` runs the command on this machine
 in the round's `clone/`, with only `PATH`, `LANG` and `CI=1` from the host environment and `HOME` set to the round's own `home/`. The time limit is enforced by the host on the whole process group
 (SIGKILL, exit 124), not by `timeout` inside a container. Its log is `logs/exec-<n>.log` without a `container-nonce` line; the mount,
 network and nonce rules above do not apply to it.

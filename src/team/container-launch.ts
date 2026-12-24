@@ -151,7 +151,7 @@ export interface ContainerRunOptions {
   /**
    * Set for a team worker only: the team state root, mounted read-write at the same path, so the trigger, the inbox
    * and `omc team api` reach it. The run then also keeps stdin open and hands the worker identity variables to the
-   * container. Left out for other runs, such as graph nodes.
+   * container. Left out for other runs, such as graph nodes and verify-pr rounds.
    */
   stateRoot?: string;
   /**
