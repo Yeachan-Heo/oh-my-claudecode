@@ -1,0 +1,309 @@
+/**
+ * `omc doctor providers`: one health table for the providers OMC can drive: the /team CLI providers,
+ * the profiles of providers.jsonc, the copilot CLI when OMC_COPILOT_CLI=1 and Jev when it is enabled.
+ *
+ * Only an explicit call runs it. It reads files, runs each provider CLI with `--version`, and runs
+ * `claude auth status` (3 s limit, its output is not printed). It sends no request to a provider.
+ * It never reads a key value: a profile shows only which key source it names. The table exits 0
+ * whatever it finds; a config that cannot be loaded exits 1, as `omc doctor team-routing` does.
+ */
+
+import { spawnSync } from 'node:child_process';
+import { existsSync, readFileSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { basename, join, resolve } from 'node:path';
+import { colors } from '../utils/formatting.js';
+import { loadConfig } from '../../config/loader.js';
+import { parseJevCore, isJevEnabled } from '../../hooks/jev/config.js';
+import { probeCli, probeTeamCli, type CliProbeResult } from '../../team/cli-detection.js';
+import { getCliBinaryName, getContract, resolveDefaultWorkerModel } from '../../team/model-contract.js';
+import { parseJsonc } from '../../utils/jsonc.js';
+import {
+  type PluginConfig,
+  type TeamRoleAssignmentSpec,
+  type TeamRoleProvider,
+} from '../../shared/types.js';
+import { listKnownProviders } from '../../team/providers.js';
+
+export type ProviderStatus = 'ok' | 'missing' | 'below_floor';
+
+export interface ProviderRow {
+  provider: string;
+  kind: 'cli' | 'profile' | 'copilot' | 'jev';
+  status: ProviderStatus;
+  auth: string;
+  model: string;
+  cost: 'included' | 'paid' | 'unknown';
+  version: string;
+  gateway?: 'running' | 'stopped';
+}
+
+/** A repair line. Lower rank is shown first: login, then version floor, then a missing optional CLI. */
+export interface Fix {
+  rank: number;
+  text: string;
+}
+
+const AUTH_TIMEOUT_MS = 3000;
+const VERSION_PATTERN = /(\d+)\.(\d+)(?:\.(\d+))?/;
+const MAX_FIXES = 3;
+
+// Commands that log a CLI in, per provider. A provider without an entry has no known login command.
+const LOGIN_COMMAND: Partial<Record<TeamRoleProvider, string>> = {
+  claude: 'claude auth login',
+  codex: 'codex login',
+  cursor: 'cursor-agent login',
+};
+
+const nonEmpty = (value: string | undefined): string | null => (value !== undefined && value.trim() !== '' ? value.trim() : null);
+
+/** True when `version` (any text holding x.y[.z]) is below `floor` (x.y.z). Unreadable text is never below. */
+export function versionBelow(version: string, floor: string): boolean {
+  const have = VERSION_PATTERN.exec(version);
+  const want = VERSION_PATTERN.exec(floor);
+  if (!have || !want) return false;
+  for (let i = 1; i <= 3; i += 1) {
+    const a = Number(have[i] ?? 0);
+    const b = Number(want[i] ?? 0);
+    if (a !== b) return a < b;
+  }
+  return false;
+}
+
+/** Login state of claude from `claude auth status`: exit 0 is logged in (JSON), anything else is not. */
+function claudeAuth(path: string): string {
+  const run = spawnSync(path, ['auth', 'status'], {
+    encoding: 'utf8',
+    timeout: AUTH_TIMEOUT_MS,
+    stdio: ['ignore', 'pipe', 'ignore'],
+  });
+  if (run.error || run.signal) return 'unknown';
+  if (run.status !== 0) return 'none';
+  try {
+    const doc = JSON.parse(String(run.stdout ?? '')) as { authMethod?: unknown; loginExpiresAt?: unknown };
+    const expires = typeof doc.loginExpiresAt === 'string' ? Date.parse(doc.loginExpiresAt) : NaN;
+    if (Number.isFinite(expires) && expires <= Date.now()) return 'expired';
+    return typeof doc.authMethod === 'string' && doc.authMethod !== '' ? doc.authMethod : 'unknown';
+  } catch {
+    return 'unknown';
+  }
+}
+
+function cliAuth(provider: TeamRoleProvider, probe: CliProbeResult): string {
+  switch (provider) {
+    case 'claude':
+      return probe.found && probe.path ? claudeAuth(probe.path) : 'n/a';
+    case 'codex':
+      if (existsSync(join(homedir(), '.codex', 'auth.json'))) return 'oauth';
+      return nonEmpty(process.env.OPENAI_API_KEY) ? 'env_key' : 'none';
+    case 'cursor':
+      return nonEmpty(process.env.CURSOR_API_KEY) ? 'env_key' : 'none';
+    default:
+      // The login state of gemini, grok and antigravity is not known from their documentation yet.
+      return 'unknown';
+  }
+}
+
+function modelOf(provider: TeamRoleProvider, cfg: PluginConfig): string {
+  const specs = Object.values(cfg.team?.roleRouting ?? {}) as Array<TeamRoleAssignmentSpec | undefined>;
+  const routed = specs.find((spec) => spec?.provider === provider && nonEmpty(spec.model) !== null);
+  return nonEmpty(routed?.model) ?? resolveDefaultWorkerModel(provider, process.env, cfg.externalModels?.defaults) ?? '-';
+}
+
+function cliRow(provider: TeamRoleProvider, cfg: PluginConfig): { row: ProviderRow; fixes: Fix[] } {
+  const probe = probeTeamCli(provider);
+  const auth = cliAuth(provider, probe);
+  const version = nonEmpty(probe.version) ?? '';
+  const floor = cfg.team?.providerMinVersions?.[provider];
+  const fixes: Fix[] = [];
+
+  let status: ProviderStatus = 'ok';
+  if (!probe.found) {
+    status = 'missing';
+    fixes.push({ rank: 2, text: getContract(provider).installInstructions });
+  } else {
+    if (floor && version && versionBelow(version, floor)) {
+      status = 'below_floor';
+      fixes.push({ rank: 1, text: `update ${getCliBinaryName(provider)} to ${floor} or newer (team.providerMinVersions.${provider})` });
+    }
+    const login = LOGIN_COMMAND[provider];
+    if (login && (auth === 'expired' || auth === 'none')) fixes.push({ rank: 0, text: login });
+  }
+
+  return {
+    row: {
+      provider,
+      kind: 'cli',
+      status,
+      auth,
+      model: modelOf(provider, cfg),
+      cost: cfg.team?.providerBilling?.[provider] ?? 'unknown',
+      version: version || '-',
+    },
+    fixes,
+  };
+}
+
+/** Whether the process of a gateway state directory is alive: pid and port files valid, signal 0 accepted. */
+function gatewayRunning(dir: string): boolean {
+  const pid = readInteger(join(dir, 'proxy.pid'));
+  const port = readInteger(join(dir, 'proxy.port'));
+  if (!Number.isInteger(pid) || pid < 2 || !Number.isInteger(port) || port < 1 || port > 65535) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === 'EPERM';
+  }
+}
+
+function readInteger(file: string): number {
+  try {
+    const text = readFileSync(file, 'utf8').trim();
+    return /^\d+$/.test(text) ? parseInt(text, 10) : NaN;
+  } catch {
+    return NaN;
+  }
+}
+
+function expandHome(value: string): string {
+  return value.startsWith('~/') ? join(homedir(), value.slice(2)) : value;
+}
+
+/** The file that providers.jsonc is read from, the same choice the provider launcher makes. */
+function profilesFile(): string {
+  const explicit = nonEmpty(process.env.OMC_PROVIDER_PROFILES_FILE);
+  if (explicit) return resolve(expandHome(explicit));
+  const configHome = nonEmpty(process.env.XDG_CONFIG_HOME) ?? join(nonEmpty(process.env.HOME) ?? homedir(), '.config');
+  return join(configHome, 'claude-omc', 'providers.jsonc');
+}
+
+/** The first key source a profile names, or the account count. The key itself is never read. */
+function keySourceOf(profile: Record<string, unknown>): string {
+  const apiKey = profile.apiKey;
+  if (apiKey && typeof apiKey === 'object' && !Array.isArray(apiKey)) {
+    return Object.keys(apiKey)[0] ?? 'missing';
+  }
+  if (Array.isArray(profile.accounts) && profile.accounts.length > 0) return `accounts:${profile.accounts.length}`;
+  return 'missing';
+}
+
+function modelIdOf(profile: Record<string, unknown>): string {
+  const models = profile.models as Record<string, unknown> | undefined;
+  if (!models || typeof models !== 'object') return '-';
+  const tier = typeof models.default === 'string' ? models.default : 'sonnet';
+  const entry = models[tier] as { id?: unknown } | undefined;
+  return entry && typeof entry.id === 'string' ? entry.id : '-';
+}
+
+/** One row per profile in providers.jsonc, or one row naming the file when it cannot be read. */
+function profileRows(): ProviderRow[] {
+  const file = profilesFile();
+  if (!existsSync(file)) return [];
+  let doc: unknown;
+  try {
+    doc = parseJsonc(readFileSync(file, 'utf8'));
+  } catch {
+    return [{ provider: basename(file), kind: 'profile', status: 'missing', auth: 'unreadable', model: '-', cost: 'unknown', version: '-' }];
+  }
+  const profiles = (doc as { profiles?: unknown } | null)?.profiles;
+  if (!profiles || typeof profiles !== 'object') return [];
+
+  return Object.entries(profiles as Record<string, Record<string, unknown>>).map(([name, profile]): ProviderRow => {
+    const auth = keySourceOf(profile);
+    const stateDir = nonEmpty(process.env.OMC_PROVIDER_STATE_DIR)
+      ?? (typeof profile.stateDir === 'string' && nonEmpty(profile.stateDir) ? expandHome(profile.stateDir) : join(homedir(), '.omc', 'state', 'provider', name));
+    const proxyDir = nonEmpty(process.env.OMC_PROVIDER_PROXY_DIR) ?? join(resolve(stateDir), 'proxy');
+    return {
+      provider: name,
+      kind: 'profile',
+      status: auth === 'missing' ? 'missing' : 'ok',
+      auth,
+      model: modelIdOf(profile),
+      cost: 'unknown',
+      version: '-',
+      gateway: gatewayRunning(proxyDir) ? 'running' : 'stopped',
+    };
+  });
+}
+
+function copilotRow(): { row: ProviderRow; fixes: Fix[] } | null {
+  if (process.env.OMC_COPILOT_CLI !== '1') return null;
+  const probe = probeCli('copilot');
+  const found = probe.found;
+  return {
+    row: {
+      provider: 'copilot',
+      kind: 'copilot',
+      status: found ? 'ok' : 'missing',
+      auth: 'unknown',
+      model: '-',
+      cost: 'unknown',
+      version: nonEmpty(probe.version) ?? '-',
+    },
+    fixes: found ? [] : [{ rank: 2, text: 'install the GitHub Copilot CLI (copilot) on PATH, or unset OMC_COPILOT_CLI' }],
+  };
+}
+
+function jevRow(): ProviderRow | null {
+  const core = parseJevCore(process.env);
+  if (!isJevEnabled(core)) return null;
+  return { provider: 'jev', kind: 'jev', status: 'ok', auth: core.apiKey !== null ? 'key' : 'loopback', model: '-', cost: 'unknown', version: '-' };
+}
+
+/** Repair lines in rank order, at most MAX_FIXES. */
+export function rankFixes(fixes: Fix[]): string[] {
+  return [...fixes].sort((a, b) => a.rank - b.rank).slice(0, MAX_FIXES).map((fix) => fix.text);
+}
+
+function printTable(rows: ProviderRow[]): void {
+  const cellsOf = (row: ProviderRow): string[] => [
+    row.provider,
+    row.status,
+    row.gateway ? `${row.auth} (gateway ${row.gateway})` : row.auth,
+    row.model,
+    row.cost,
+    row.version,
+  ];
+  const header = ['Provider', 'Status', 'Auth', 'Model', 'Cost', 'Version'];
+  const cells = rows.map(cellsOf);
+  const widths = header.map((title, i) => Math.max(title.length, ...cells.map((line) => line[i].length)));
+  const line = (values: string[]) => values.map((value, i) => value.padEnd(widths[i])).join('  ').trimEnd();
+  console.log(line(header));
+  for (const values of cells) console.log(line(values));
+}
+
+export async function doctorProvidersCommand(options: { json?: boolean }): Promise<number> {
+  let cfg: PluginConfig;
+  try {
+    cfg = loadConfig();
+  } catch (err) {
+    console.error(`[OMC] Failed to load config: ${err instanceof Error ? err.message : String(err)}`);
+    return 1;
+  }
+
+  const cli = listKnownProviders().map((provider) => cliRow(provider as TeamRoleProvider, cfg));
+  const copilot = copilotRow();
+  const jev = jevRow();
+  const rows = [
+    ...cli.map((entry) => entry.row),
+    ...profileRows(),
+    ...(copilot ? [copilot.row] : []),
+    ...(jev ? [jev] : []),
+  ];
+  const fixes = rankFixes([...cli.flatMap((entry) => entry.fixes), ...(copilot?.fixes ?? [])]);
+
+  if (options.json) {
+    console.log(JSON.stringify({ providers: rows, fixes }, null, 2));
+  } else {
+    console.log(colors.bold('Provider health: omc doctor providers'));
+    printTable(rows);
+    if (fixes.length === 0) {
+      console.log(colors.green('\nNo fix needed.'));
+    } else {
+      console.log('');
+      for (const text of fixes) console.log(`fix: ${text}`);
+    }
+  }
+  return 0;
+}

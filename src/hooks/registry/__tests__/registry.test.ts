@@ -83,6 +83,19 @@ describe('hook registry — derivation from installed hooks.json (#3707)', () =>
     );
   });
 
+  it('runs budget-gate in the shared PreToolUse "*" group after pre-tool-enforcer, with a 5 s limit', () => {
+    const preToolUse = registry.filter(
+      (e) => e.event === 'PreToolUse' && e.matcher === '*',
+    );
+    expect(preToolUse.map((e) => e.entrypoint)).toEqual([
+      'pre-tool-enforcer.mjs',
+      'budget-gate.mjs',
+    ]);
+    expect(preToolUse.map((e) => e.groupIndex)).toEqual([0, 0]);
+    expect(preToolUse[1].timeoutMs).toBe(5000);
+    expect(preToolUse[1].failMode).toBe('fail-open');
+  });
+
   it('mirrors installed timeouts (seconds → ms)', () => {
     for (const { event, matcher, order, hook } of installedHooks(hooksJson)) {
       const entry = registry.find(

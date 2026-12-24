@@ -170,6 +170,10 @@
       "class": "public"
     },
     {
+      "name": "OMC_BUDGET_ENFORCE",
+      "class": "public"
+    },
+    {
       "name": "OMC_BUZZ_CHANNELS",
       "class": "internal"
     },
@@ -1298,6 +1302,10 @@
       "class": "public"
     },
     {
+      "name": "OMC_PRICING_FILE",
+      "class": "public"
+    },
+    {
       "name": "OMC_PRIVATE_TAGS",
       "class": "public"
     },
@@ -1322,7 +1330,15 @@
       "class": "public"
     },
     {
+      "name": "OMC_PROVIDER_PROFILES_FILE",
+      "class": "public"
+    },
+    {
       "name": "OMC_PROVIDER_PROXY_DIR",
+      "class": "public"
+    },
+    {
+      "name": "OMC_PROVIDER_STATE_DIR",
       "class": "public"
     },
     {
