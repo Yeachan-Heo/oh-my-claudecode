@@ -46,12 +46,13 @@ describe('isToolGroupEnabled', () => {
 });
 
 describe('group names', () => {
-  it('has 27 opt-in groups, each a category of the registry', () => {
-    // The eleven earlier opt-in groups, plus github-write, path, geoip, acp, binary, artifact, sandbox, effect, custom, document, remote, memory-directives, patch, encoding, review and secrets.
-    expect(OPT_IN_GROUPS).toHaveLength(27);
+  it('has 28 opt-in groups, each a category of the registry', () => {
+    // The eleven earlier opt-in groups, plus github-write, path, geoip, acp, binary, artifact, sandbox, effect, custom, document, remote, memory-directives, patch, encoding, review, secrets and tts.
+    expect(OPT_IN_GROUPS).toHaveLength(28);
     expect(OPT_IN_GROUPS).toContain('github-write');
     expect(OPT_IN_GROUPS).toContain('path');
     expect(OPT_IN_GROUPS).toContain('geoip');
+    expect(OPT_IN_GROUPS).toContain('tts');
     expect(OPT_IN_GROUPS).toContain('sandbox');
     expect(OPT_IN_GROUPS).toContain('effect');
     expect(OPT_IN_GROUPS).toContain('custom');
