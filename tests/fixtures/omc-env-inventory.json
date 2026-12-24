@@ -838,6 +838,14 @@
       "class": "public"
     },
     {
+      "name": "OMC_MEMORY_CONFLICT_POLICY",
+      "class": "public"
+    },
+    {
+      "name": "OMC_MEMORY_GUARD",
+      "class": "public"
+    },
+    {
       "name": "OMC_MEMORY_INDEX",
       "class": "public"
     },
@@ -1851,6 +1859,10 @@
     },
     {
       "name": "OMC_WHATS_NEW_NOTICE",
+      "class": "public"
+    },
+    {
+      "name": "OMC_WIKI_CLAIMS",
       "class": "public"
     },
     {

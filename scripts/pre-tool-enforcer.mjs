@@ -67,6 +67,7 @@ import { editFileTargets, isEditFileTool } from './lib/edit-file-targets.mjs';
 import { isBroadDirectory } from './lib/broad-directory.mjs';
 import { claimFile, fileLocksOn, unclaimFile } from './lib/file-edit-claims.mjs';
 import { absoluteClaimTargets, bashWriteRels, isGuardedSource, isGuardedWrite, isTddSkill, isTddWriteCall, isTestCommand, readTddRules, readTddState, recordTddFields, tddProjectRoot, tddStateTarget, tddWriteTargets, TDD_STATE_FILE, TDD_STATE_NAME, tddGuardMode, tddModelOn, tddStateOn, tddWriteRefusal, REMOVAL_TARGET } from './lib/tdd-guard.mjs';
+import { nativeMemoryWriteDecision } from './memory-write-guard.mjs';
 
 // Inlined from src/config/models.ts — avoids a dist/ import so the hook works
 // before a build and stays consistent with the TypeScript source.
@@ -3319,6 +3320,26 @@ function withPendingToolAsk(output) {
   };
 }
 
+// The memory guard's ask, held until the call's output is known: it reaches the output unless a later guard denies the call.
+let pendingMemoryAsk = null;
+
+/**
+ * The output with the held memory ask. A deny of a later guard stays as it is; an allow takes the ask; an ask of another guard
+ * keeps its reason next to the memory reason.
+ */
+function withPendingMemoryAsk(output) {
+  if (!pendingMemoryAsk || output?.continue === false) return output;
+  const existing = output?.hookSpecificOutput;
+  if (existing?.permissionDecision === 'deny') return output;
+  const reason = existing?.permissionDecision === 'ask' && existing.permissionDecisionReason
+    ? `${pendingMemoryAsk.reason}\n${existing.permissionDecisionReason}`
+    : pendingMemoryAsk.reason;
+  return {
+    ...output,
+    hookSpecificOutput: { ...(existing ?? {}), hookEventName: 'PreToolUse', permissionDecision: 'ask', permissionDecisionReason: reason },
+  };
+}
+
 // Opt-in secrets group (OMC_ENABLE_TOOLS=secrets): the rules of secret-substitute.mjs, loaded in main while the group is on, else null.
 let secretCommandRules = null;
 async function loadSecretCommandRules() {
@@ -3391,6 +3412,8 @@ function emitPreToolUseOutput(output, input, space = 0) {
   output = withUpdatedInputNote(output);
   output = withContentRuleContext(output);
   output = withPendingToolAsk(output);
+  // After the tool ask, so that the memory reason is shown next to it.
+  output = withPendingMemoryAsk(output);
   // With the text cleaning switch on, every text of the output (a refusal, a model routing notice, the shell check warnings, the
   // reminders) is cleaned and bounded here, at the one place where the hook emits, so that no branch can skip it. updatedInput,
   // the decision and the flags are not touched; a text that the model has to give back in full (wholeTexts) is not cut. With
@@ -4280,6 +4303,23 @@ async function main() {
       emitPreToolUseOutput(generatedFileDeny, data);
       return;
     }
+
+    // Opt-in memory write guard (OMC_MEMORY_GUARD=1): a Write, Edit or MultiEdit of a Claude Code memory file is judged before it runs.
+    // The memory guard has its own try: a failure asks and skips no other guard. A deny returns now; an ask is held in
+    // pendingMemoryAsk and reaches the output only when no later guard denies the call.
+    let memoryWrite = null;
+    try {
+      memoryWrite = await nativeMemoryWriteDecision(toolName, data.tool_input || data.toolInput, directory);
+    } catch (error) {
+      memoryWrite = { decision: 'ask', reason: `Memory guard failed (${String(error?.message ?? error).slice(0, 300)}). The write needs confirmation.` };
+    }
+    if (memoryWrite?.decision === 'deny') {
+      emitPreToolUseOutput({
+        hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason: memoryWrite.reason },
+      }, data);
+      return;
+    }
+    if (memoryWrite) pendingMemoryAsk = memoryWrite;
 
     // Opt-in plan phase write guard (OMC_PLAN_PHASE_WRITE_GUARD=1): the main session may not write outside the plan and state
     // roots while ralplan or deep-interview planning is live. See evaluatePlanPhaseWriteGuard.

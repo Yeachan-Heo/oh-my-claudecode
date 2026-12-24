@@ -839,7 +839,7 @@ wiki_ingest(title="Alice", content="Alice wrote the billing retry logic.", tags=
 
 #### `wiki_graph`
 
-Queries the relations. `op` is `neighbors`, `backlinks` (relations and `[[links]]`), `traverse` (`hops` 1 or 2), `path` (up to 2 hops), `timeline` (relations by `since`), `communities` (connected components over relations), or `export` (`format` json, graphml or jsonld). The graph is built from the live pages on each call. A relation whose evidence is gone from its page is hidden unless `includeStale=true`. Results are cut at 4 KB, at a line break, except `export`: `export` writes the whole graph to `.omc/wiki/graph.<format>` (overwriting the previous one) and returns the path and the size.
+Queries the relations. `op` is `neighbors`, `backlinks` (relations and `[[links]]`), `traverse` (`hops` 1 or 2), `path` (up to 2 hops), `timeline` (relations by `since`), `communities` (connected components over relations), or `export` (`format` json, graphml or jsonld). The graph is built from the live pages on each call. A relation from or to a withdrawn or superseded page is left out. A relation whose evidence is gone from its page is hidden unless `includeStale=true`. Results are cut at 4 KB, at a line break, except `export`: `export` writes the whole graph to `.omc/wiki/graph.<format>` (overwriting the previous one) and returns the path and the size.
 
 ```
 wiki_graph(op="traverse", from="alice", hops=2)
@@ -874,6 +874,18 @@ Vectors are optional. Set `OMC_EMBED_URL` (an `https` URL, or `http` on `127.0.0
 
 If `better-sqlite3` or FTS5 is not available, the index is skipped with one warning and `wiki_query` uses the keyword scan. `omc memory index` exits with 1 and points to `omc memory diagnose`, which says which part is missing. A file that is not a readable database is rebuilt on the next search.
 
+### Write guard (`OMC_MEMORY_GUARD=1`)
+
+Set `OMC_MEMORY_GUARD=1` when the MCP server starts. Every memory write (`wiki_ingest`, `wiki_add`, `project_memory_write`, `project_memory_add_note`, `project_memory_add_directive`, and the three `notepad_write_*` tools that write a section) is judged against the stored items of the same tags or category: `duplicate`, `refines`, `merge` (same wiki title), `conflict`, or `clear`. The judge is lexical: it calls no model, so paraphrases with no shared words are not found. The result ends with a `Memory guard:` line for any verdict other than `clear`.
+
+`OMC_MEMORY_CONFLICT_POLICY` decides what a conflict does. `manual_review` (default) keeps both writes and sets `conflicted: true` and `conflict_with` on both sides. `newest_wins` keeps the new write and replaces the older side: a wiki page is superseded (it needs `OMC_WIKI_HISTORY=1`), a note or directive is removed. `append_only` and `auto_reinforce` keep both writes with no flags. Notepad sections cannot carry flags, so a notepad write only reports its verdict. An unknown value is an error.
+
+With the guard on, `memory_conflicts {action: list}` lists the open conflicts, and `memory_conflicts {action: resolve, id, other?, resolution}` settles one: `confirm` keeps `id` and replaces the other side, `contract` withdraws `id`, `revise` rewrites `id` with `content` (a wiki page also needs a `title`), and `allow` keeps both for these exact texts (`.omc/memory/conflict-allowlist.json` holds their sha256). `other` may be left out when `id` has one open conflict. The session start summary shows the open count. Resolving a wiki page needs `OMC_WIKI_HISTORY=1`.
+
+With the guard on, `memory_blacklist {action: add, pattern, kind: substring|regex, sweep?}` refuses every later memory write (notes, directives, wiki pages, the project memory as a whole, a `memory_conflicts` revise) and restore whose text contains the pattern; the `<remember>` tags that the output hooks store and the automatic project learning are not checked (case-insensitive for a substring; a regex is at most 256 characters and must pass safe-regex). The refusal names the entry as `BLACKLISTED:<id>`. `sweep: true` also deletes the stored pages, notes and directives that match. `list` shows the entries (`.omc/memory/blacklist.json`); `remove {id}` deletes one.
+
+The native memory check runs inside the PreToolUse hook `scripts/pre-tool-enforcer.mjs` on Write, Edit and MultiEdit (its logic is in `scripts/memory-write-guard.mjs`) and judges the same way the native memory files that Claude Code writes itself: only `<config dir>/projects/<project>/memory/<name>.md`, at exactly that depth (the config dir is `CLAUDE_CONFIG_DIR`, else `~/.claude`). A text that matches a blacklist entry is denied with `BLACKLISTED:<id>`; a text that conflicts with a stored wiki page asks for confirmation. `OMC_MEMORY_GUARD=1` must be set in the environment of the hook process; the `OMC_MEMORY_CONFLICT_POLICY` setting does not apply to this hook. The hook loads the built modules under `dist/`, so it needs a build; without them only the blacklist is checked, and a message goes to stderr. A blacklist or allowlist file that is not a JSON array makes the hook ask instead of allowing. The check runs for every Write, Edit and MultiEdit and returns at once while the switch is off; with the switch on it starts git once per write to find the project root.
+
 ### History (`OMC_WIKI_HISTORY=1`)
 
 Set `OMC_WIKI_HISTORY=1` when the MCP server starts. A write that replaces a page keeps the replaced bytes in `.omc/wiki/.history/<slug>/<revision>.md`, with a row in `index.jsonl`, and the page carries a `revision` number. At most 50 stored versions are kept per page; older ones fold into one range that reads report as `retention_window`. Without the switch, pages are written as before and no history is kept.
@@ -887,6 +899,23 @@ With the switch on:
 - `wiki_delete` removes a page together with its history, except the versions that a merge archived under the same name: those stay, up to and including the last archive row.
 - `omc memory history <slug> [--as-of <time>] [--known-as-of <time>]` prints the versions, or with a time the verdict, the coverage and the text of the version it selects. `--known-as-of` selects the version recorded at or before that instant; `--as-of` checks that version's `valid_from` and `valid_until`, or the current version's when `--known-as-of` is left out.
 - `lintWiki` reports `superseded-link` (a link to a superseded page, with its replacement) and `validity-expired` (an active page whose `valid_until` has passed).
+
+---
+
+### Claims (`OMC_WIKI_CLAIMS=1`)
+
+Set `OMC_WIKI_CLAIMS=1` when the MCP server starts. A claim is a statement about a wiki page that rests on evidence. Each claim is a file under `.omc/wiki/claims/`, and each evidence descriptor is a file under `.omc/wiki/evidence/`. Claims are not pages and are not listed as pages.
+
+With the switch on:
+
+- `wiki_evidence` attaches a file (its sha256 is stored, and the file is copied when it is 1 MiB or less) or a reference (`url`, `session`, `command`, `page`). `get` returns the record with its state: `ok`, `drift` (the file changed after attach), `missing` or `not-hashed`. `reconcile` lists the drifted and missing files; with `dryRun: false` it stores the current hashes.
+- `wiki_claim` runs `add`, `annotate` (`reaffirms`, `updates` or `contradicts`), `correct`, `withdraw` and `get`. Writes need a `requestId` and return a receipt; a repeated request id returns the same receipt. `add` needs at least one evidence id and returns `reuse:<id>` when the subject already has the same statement as an active claim. `annotate` takes its own `assertionOrigin`, author, confidence and dates and inherits none of them; `reaffirms` repeats the statement (omit `text`), `contradicts` needs `text`. `correct` and `annotate` apply the fields they are given.
+- `.omc/wiki/ontology.json` may add claim kinds (`claim_kinds`) and relation types (`relation_types`). While the file exists, `add`, `correct` and `annotate` must pass `expectedOntologyFingerprint`, which `wiki_status` returns. A relation claim's `relation_type` must be a row of the `## Relations` table of `SCHEMA.md` when that table exists.
+- `wiki_claims` searches the live claims (active, and a confirmation only while the claim it annotates is live; a contradiction stays visible after that claim is withdrawn; a confirmation is never a hit of its own) in the modes `auto`, `raw-claim`, `source-evidence`, `find-person` and `route-question`.
+- `wiki_timeline` lists the live claims, except confirmations, by `occurred_at`, `recorded_at`, `updated_at` or `due_at`, grouped by day or by source.
+- `wiki_status` returns the ontology fingerprint, the counts, and the evidence that drifted or went missing.
+- `wiki_lint` adds `claim-contradiction` (a `contradicts` annotation and the claim it annotates, both live), `claim-health` (no evidence, drift, missing file, missing subject or relation target page, or past `expires_at`) and `privacy-review` (a claim with recall fields that rests on private evidence). `wiki_lint {writeReports: true}` and `omc memory report` write `.omc/wiki/reports/lint.md`.
+- With `OMC_WIKI_GRAPH=1`, active relation claims are edges of `wiki_graph`, except claims whose `from` or `to` page is missing, withdrawn or superseded; a `reaffirms` or `contradicts` annotation is not an edge of its own.
 
 ## Task List
 
