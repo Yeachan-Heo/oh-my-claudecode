@@ -3,7 +3,7 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, st
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { clearSecurityConfigCache } from '../../../lib/security-config.js';
-import { buildWindowsCmdLine, jsonArgument, runMcpAdd, runMcpSearch } from '../mcp-registry.js';
+import { buildWindowsCmdLine, jsonArgument, removeMcpServer, runMcpAdd, runMcpSearch } from '../mcp-registry.js';
 
 function stubSearch(status = 200): ReturnType<typeof vi.fn> {
   const fetchMock = vi.fn(async (input: string | URL) => {
@@ -270,6 +270,22 @@ describe('omc mcp add', () => {
     const [call] = claudeCalls();
     expect(call.slice(0, 3)).toEqual(['/d', '/s', '/c']);
     expect(msvcrtArgv(cmdPass(call[3]))).toEqual(['claude', 'mcp', 'add-json', '--scope', 'project', 'acme-plain', JSON.stringify(plainConfig)]);
+  });
+
+  it('on Windows removes a project-scope server through COMSPEC with the same quoting as add', async () => {
+    const shell = join(root, 'fake-cmd');
+    writeFileSync(shell, `#!/bin/sh\nfor arg in "$@"; do printf '%s\\n' "$arg"; done >> '${callLog}'\necho '---' >> '${callLog}'\n`);
+    chmodSync(shell, 0o755);
+    vi.stubEnv('COMSPEC', shell);
+    const originalPlatform = process.platform;
+    Object.defineProperty(process, 'platform', { value: 'win32' });
+    const line = await removeMcpServer('project', 'acme-plain')
+      .finally(() => Object.defineProperty(process, 'platform', { value: originalPlatform }));
+
+    expect(line).toBe('Removed acme-plain from the Claude Code project scope.');
+    const [call] = claudeCalls();
+    expect(call.slice(0, 3)).toEqual(['/d', '/s', '/c']);
+    expect(msvcrtArgv(cmdPass(call[3]))).toEqual(['claude', 'mcp', 'remove', '--scope', 'project', 'acme-plain']);
   });
 
   it('on Windows hands claude the same arguments as elsewhere, when the JSON inside JSON holds quotes, backslashes, cmd.exe operators, % and !', async () => {

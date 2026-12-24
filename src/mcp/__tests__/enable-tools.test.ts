@@ -82,6 +82,7 @@ const BUDGET_BYTES: Record<string, number> = {
   hindsight: 1200,
   research: 3100,
   ssh: 1900,
+  'ssh-files': 3500,
   remote: 1900,
   image: 5000,
   path: 3000,
