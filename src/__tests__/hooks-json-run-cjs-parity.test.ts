@@ -195,6 +195,7 @@ const SCENARIOS: Scenario[] = [
   { id: 'pc-auto', script: 'pre-compact.mjs', payload: { hook_event_name: 'PreCompact', trigger: 'auto', custom_instructions: '' } },
   { id: 'ctx-stop-payload80', script: 'context-guard-stop.mjs', payload: stop('Done.', { context_window: { used_percentage: 80, context_window_size: 200000 } }) },
   { id: 'drift-stop', script: 'workflow-drift-guard.mjs', payload: stop('All done, everything is fixed and ready to merge.') },
+  { id: 'tcg-stop', script: 'text-toolcall-guard.mjs', env: { OMC_TEXT_TOOLCALL_GUARD: '1' }, payload: stop('<tool_call>{"name":"Read"}</tool_call>') },
   { id: 'persist-stop', script: 'persistent-mode.mjs', payload: stop('Partially done, more to do.') },
   { id: 'acommit-stop', script: 'auto-commit.mjs', payload: stop('Done.') },
   { id: 'budget-stop', script: 'budget-guard.mjs', payload: stop('Partially done, more to do.') },
