@@ -7,6 +7,7 @@ const CI_WORKFLOW_PATH = join(REPO_ROOT, '.github/workflows/ci.yml');
 const RECOVERY_WORKFLOW_PATH = join(REPO_ROOT, '.github/workflows/release.yml');
 const RELEASE_BOUNDARY_PATH = join(REPO_ROOT, 'scripts/release-boundary.mjs');
 const CI_JOB_IF = "if: github.event_name != 'push' || github.ref_type != 'tag'";
+const CI_AGGREGATE_JOB_IF = "if: always() && (github.event_name != 'push' || github.ref_type != 'tag')";
 const RELEASE_JOB_IF = "if: github.event_name == 'push' && github.ref_type == 'tag' && startsWith(github.ref, 'refs/tags/v')";
 
 function extractJob(workflow: string, jobName: string): string {
@@ -52,7 +53,8 @@ describe('npm trusted publishing contract', () => {
 
   it('excludes duplicate tag triggers so only the ci.yml release job publishes', () => {
     expect(extractJob(ci, 'lint-and-typecheck')).toContain(CI_JOB_IF);
-    expect(extractJob(ci, 'test')).toContain(CI_JOB_IF);
+    expect(extractJob(ci, 'test-shard')).toContain(CI_JOB_IF);
+    expect(extractJob(ci, 'test')).toContain(CI_AGGREGATE_JOB_IF);
     expect(extractJob(ci, 'test-windows')).toContain(CI_JOB_IF);
     expect(extractJob(ci, 'test-precompact-restore')).toContain(CI_JOB_IF);
     expect(extractJob(ci, 'build')).toContain(CI_JOB_IF);
