@@ -17,7 +17,7 @@ The plugin ships agents, skills, command files, and one configured MCP server. A
 - [Legacy MCP Team Runtime Tools (Deprecated)](#legacy-mcp-team-runtime-tools-deprecated-opt-in-only)
 - [Agents (19 Total)](#agents-19-total)
 - [Goal Workflow UX: `/goal`, Ralph, Team, Ultragoal](#goal-workflow-ux-goal-ralph-team-ultragoal)
-- [Skills (192 Total)](#skills-192-total)
+- [Skills (193 Total)](#skills-193-total)
 - [Slash Commands](#slash-commands)
 - [Shipyard Methodology](./shipyard.md) — governed delivery & shared harness map
 - [Claude Code `/goal` Adapter Design](#claude-code-goal-adapter-design)
@@ -1003,6 +1003,21 @@ omc session export <id> --format md --out session.md
 - `export` writes markdown or JSON without thinking blocks; tool results are cut at 2000 characters unless `--full`; `--out` refuses to overwrite without `--force`
 - `timeline`, `turns`, `compare`, and `export` exit with code 1 and print `session not found: <id>` for an unknown id; `--no-subagents` leaves subagent transcripts out of `timeline`, `turns`, `usage` and `compare`; `export` reads the main transcript only
 
+### `omc memory inbox` and `omc memory recall-log`
+
+Candidates that the capture hook takes from your messages (see Memory capture in `docs/HOOKS.md`) wait in the inbox until you decide:
+
+```bash
+omc memory inbox list [--json]
+omc memory inbox accept <id> [--as note|directive|wiki]
+omc memory inbox reject <id>
+omc memory recall-log [--tail [count]]
+```
+
+- `accept` defaults to `--as note`. It exits 1 and keeps the candidate when nothing was written: the directive list is full (20 directives) or the write failed. With `OMC_MEMORY_GUARD=1` the write guard judges the write.
+- `reject` removes the candidate without writing it anywhere.
+- `recall-log` prints the last shadow rows of the recall hook (`OMC_MEMORY_RECALL=shadow`): the last 20 by default, or `--tail <count>`.
+
 ### `omc memory rebuild | view | clear | skills list | skills promote` (autonomous memory, opt-in)
 
 With `OMC_AUTO_MEMORY=1`, a rebuild reads the earlier sessions of this project that have been idle for 12 hours to 30 days. It asks a fresh `claude` (model `haiku`, one turn) for an extract of each session, then asks once for the summary of all extracts. One rebuild makes at most 8 extract calls and 1 summary call. SessionStart starts a rebuild in the background and injects the summary as the `[AUTO MEMORY]` block.
@@ -1736,7 +1751,7 @@ Autopilot continues to own cancel, resume, cleanup, state inspection, HUD, and S
 
 V1 deliberately defers `stageModels` and all model/provider/role routing, inline/no-spawn execution, dynamic commands/modes/state files, arbitrary stages/prompts/plugins and control-flow extensions, and the separate custom-skill inline-array frontmatter parser mismatch. See [ADR 03487](./adr/03487-named-autopilot-stage-profiles.md) for the decision record.
 
-## Skills (192 Total)
+## Skills (193 Total)
 
 Includes bundled workflow, utility, domain, and compatibility skills. Runtime truth comes from the builtin skill loader scanning `skills/*/SKILL.md` and expanding aliases declared in frontmatter.
 
@@ -1851,6 +1866,7 @@ Marketplace/plugin installs compact the native plugin `skills/*/SKILL.md` files 
 | `mcp-call`                | Call MCP server tools from the shell with `omc mcp`; mcporter only for OAuth, a daemon or codegen | `/oh-my-claudecode:mcp-call`             |
 | `mcp-setup`               | Retired in 5.0.0; stub points to Claude Code MCP configuration                 | `/oh-my-claudecode:mcp-setup`               |
 | `mem-search`              | Manual three-step search of prior session transcripts (search, timeline, get) through the opt-in `mem` tool group | `/oh-my-claudecode:mem-search`              |
+| `memory-review`           | Review the memory candidates captured from your messages: list, accept as note, directive or wiki page, or reject. Manual only | `/oh-my-claudecode:memory-review`           |
 | `merge-gate`              | Manual merge decision on the reviewed head; merges only with `OMC_PR_MERGE=1` and `--execute` | `/oh-my-claudecode:merge-gate`              |
 | `merge-readiness`         | Retired in 5.0.0; stub points to `omc-review`                                      | `/oh-my-claudecode:merge-readiness`         |
 | `minimal-code-discipline` | YAGNI-ladder writing-time discipline: reuse first, shortest correct diff        | `/oh-my-claudecode:minimal-code-discipline` |

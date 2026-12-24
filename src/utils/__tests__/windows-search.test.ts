@@ -98,7 +98,8 @@ describe('every Node entry point hardens the Windows executable search', () => {
   const hardens = (rel: string) => /windows-search\.(js|mjs|cjs)['"]/.test(read(rel)) && /^\s*hardenWindowsExeSearch\(\);/m.test(read(rel));
   // Bundled libraries, not processes: skill-bridge.cjs is require()d by skill-injector.mjs, and
   // runtime-record-schemas-entry.ts is bundled into src/team/runtime-record-schemas.generated.ts.
-  const LIBRARY_BUNDLES = new Set(['src/hooks/learner/bridge.ts', 'scripts/runtime-record-schemas-entry.ts']);
+  // memory-recall-bridge.cjs is require()d by memory-recall.mjs.
+  const LIBRARY_BUNDLES = new Set(['src/hooks/learner/bridge.ts', 'scripts/runtime-record-schemas-entry.ts', 'src/hooks/memory-recall/bridge.ts']);
   // Provider scripts that do not call the hardening yet. Any other unhardened entry point fails the scan.
   const UNHARDENED: Record<string, string> = {
     'scripts/provider/probe-agent-id.cjs': 'no child_process import',
