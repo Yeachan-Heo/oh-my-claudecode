@@ -4,14 +4,16 @@
  * returns 1 for a refused round, the gate returns 3 when another process owns it.
  */
 import type { Command } from 'commander';
-import { readFileSync } from 'node:fs';
+import { readFileSync, realpathSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { getBuiltinSkill } from '../../features/builtin-skills/skills.js';
-import { checkRound, sha256Hex } from '../../features/verify-pr/check.js';
+import { canonical, checkRound, sha256Hex } from '../../features/verify-pr/check.js';
 import { prepareRound, watchStateDir, type ExecutionMode, EXECUTION_MODES, type PrepareContext } from '../../features/verify-pr/prepare.js';
-import { startContainer, execInRound, scanArtifacts, stopRound } from '../../features/verify-pr/container.js';
+import { consentOf, startContainer, execInRound, scanArtifacts, stopRound } from '../../features/verify-pr/container.js';
 import { publishRound, secretFindings } from '../../features/verify-pr/publish.js';
+import { MAX_TIMEOUT_SEC, parseVmConfig } from '../../features/verify-pr/vm/plan.js';
+import { assertOutsideWritableTrees, runVmRound } from '../../features/verify-pr/vm/runner.js';
 import { completeHead, releaseWatch, restartWatch, registerRound, runWatchGate } from '../../features/verify-pr/watch.js';
 import { defaultLedgerPath } from '../../features/verification-ledger/ledger.js';
 import { getRuntimePackageVersion } from '../../lib/version.js';
@@ -46,6 +48,49 @@ function skillDigest(): string {
   return sha256Hex(getBuiltinSkill('verify-pr')?.template ?? '');
 }
 
+interface ExecOptions {
+  timeout?: string;
+  execution?: string;
+  context?: string;
+  script?: string;
+  config?: string;
+}
+
+/** One scenario round in a VM. The boundary written by prepare must equal the host-held approval. */
+async function execVmRound(dir: string, command: string[], options: ExecOptions): Promise<number> {
+  if (command.length > 0) {
+    throw new Error('--execution microvm takes no command: the --script file is run in head and in base');
+  }
+  if (!options.context || !options.script || !options.config) {
+    throw new Error('--execution microvm needs --context, --script and --config');
+  }
+  const timeoutSec = options.timeout === undefined ? undefined : Number(options.timeout);
+  if (timeoutSec !== undefined && (!Number.isSafeInteger(timeoutSec) || timeoutSec < 1 || timeoutSec > MAX_TIMEOUT_SEC)) {
+    throw new Error(`--timeout must be an integer from 1 to ${MAX_TIMEOUT_SEC} seconds`);
+  }
+  // Only the consent prepare wrote is an approval: a boundary.json or context.json that a PR wrote grants none.
+  const consent = consentOf(dir);
+  if (consent?.mode !== 'microvm') throw new Error('--execution microvm needs a round prepared with --execution microvm');
+  const context = readContext(options.context);
+  if (realpathSync(context.roundDir) !== consent.roundDir || context.pr !== consent.pr || context.round !== consent.round
+    || context.headSha !== consent.headSha || canonical(context.executionApproval) !== canonical(consent.approval)) {
+    throw new Error('context.json does not match the consent prepare recorded for this round');
+  }
+  const configPath = realpathSync(options.config);
+  assertOutsideWritableTrees('config', configPath, dir);
+  const config = parseVmConfig(readFileSync(configPath, 'utf8'));
+  const result = await runVmRound({
+    roundDir: dir,
+    context,
+    config: timeoutSec === undefined ? config : { ...config, timeoutSec },
+    scriptPath: options.script,
+  });
+  console.log(`manifest sha256: ${result.manifestSha256}`);
+  console.log(`log: ${result.logs.head} exit ${result.headExit}`);
+  console.log(`log: ${result.logs.base} exit ${result.baseExit}`);
+  return 0;
+}
+
 export function verifyPrCommand(program: Command): Command {
   const group = program
     .command('verify-pr')
@@ -66,9 +111,9 @@ export function verifyPrCommand(program: Command): Command {
     .command('prepare <pr>')
     .description('Pin a PR head into a round and write context.json')
     .requiredOption('--repo <owner/repo>', 'repository of the PR (always explicit)')
-    .requiredOption('--execution <mode>', 'container, vm or host')
-    .option('--trust-pr-head', 'accept the PR head as trusted on this host (host and vm only)')
-    .option('--approval <permalink>', 'approval comment permalink (host and vm only)')
+    .requiredOption('--execution <mode>', 'container, vm, microvm or host')
+    .option('--trust-pr-head', 'accept the PR head as trusted on this host (host, vm and microvm only)')
+    .option('--approval <permalink>', 'approval comment permalink (host, vm and microvm only)')
     .requiredOption('--context-out <file>', 'where to write context.json')
     .option('--watch', 'register the round with the watch gate first')
     .action(guarded(async (pr: string, options: { repo: string; execution: string; trustPrHead?: boolean; approval?: string; contextOut: string; watch?: boolean }) => {
@@ -109,18 +154,28 @@ export function verifyPrCommand(program: Command): Command {
     }));
 
   group
-    .command('exec <dir> <command...>')
-    .description('Run one command of the PR in the round: in its container, or on this machine for a vm or host round; its output goes to a log in the round')
-    .option('--timeout <seconds>', 'time limit for the command', '600')
-    .action(guarded(async (dir: string, command: string[], options: { timeout: string }) => {
-      const result = await execInRound({ roundDir: dir, timeoutSec: Number(options.timeout), argv: command });
+    .command('exec <dir> [command...]')
+    .description('Run one command of the PR in the round: in its container, or on this machine for a vm or host round; its output goes to a log in the round. With --execution microvm, run the --script scenario in a microVM instead (exits 0 once both logs are written)')
+    .option('--timeout <seconds>', 'time limit: per command (default 600), per scenario run in a VM (default from vm.json)')
+    .option('--execution <mode>', 'microvm to run the scenario in a microVM; without it the command runs in the round')
+    .option('--context <file>', 'context.json of the microvm round (microvm only)')
+    .option('--script <file>', 'scenario script run in head and base (microvm only)')
+    .option('--config <file>', 'VM run config JSON (microvm only)')
+    .action(guarded(async (dir: string, command: string[] = [], options: ExecOptions) => {
+      if (options.execution === 'microvm') return execVmRound(dir, command, options);
+      if (options.execution !== undefined) throw new Error('--execution must be microvm; without it exec runs the command in the round');
+      if (options.context !== undefined || options.script !== undefined || options.config !== undefined) {
+        throw new Error('--context, --script and --config are for --execution microvm');
+      }
+      if (command.length === 0) throw new Error('exec needs a command to run in the round');
+      const result = await execInRound({ roundDir: dir, timeoutSec: Number(options.timeout ?? 600), argv: command });
       console.log(`log: logs/${result.logFile} exit ${result.exitCode}`);
       return result.exitCode;
     }));
 
   group
     .command('stop <dir>')
-    .description('Remove the round container; a vm or host round has none')
+    .description('Remove the round container; a vm, microvm or host round has none')
     .action(guarded((dir: string) => {
       stopRound(dir);
       return 0;

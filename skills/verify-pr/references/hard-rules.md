@@ -6,7 +6,7 @@ The checker enforces these; the rest are rules of the method.
 2. Findings and blocked require at least one failure attributed to `pr`.
 3. Any harness or environment failure makes the verdict inconclusive.
 4. The `failures` list has exactly `fail` entries, each with an id and an attribution.
-5. `boundary.json` must equal the host-held approval (host and vm) or the container declaration (container).
+5. `boundary.json` must equal the host-held approval (host, vm and microvm) or the container declaration (container).
 6. A container round needs at least one `container-nonce:` line as the first line of a log, and every such first line must hash to the gate's `nonceSha256`.
 7. Per-commit coverage must list the non-merge commits of `base..head`, no more and no fewer, and each listed commit needs at least one row in `rows[]`.
 8. The context digest must match. An edited context is refused.
@@ -19,9 +19,9 @@ tie each A/B result to an exec log.
 
 ## Approval marker (`--approval`)
 
-The approval comment of a `vm` or `host` round carries this line, with these four values:
+The approval comment of a `microvm`, `vm` or `host` round carries this line, with these four values:
 
-`<!-- omc-verify-approval mode=<vm|host> head=<40-hex> round=<n> nonce=<nonce> -->`
+`<!-- omc-verify-approval mode=<microvm|vm|host> head=<40-hex> round=<n> nonce=<nonce> -->`
 
 - `mode`: the round's `--execution` value.
 - `head`: the PR head SHA that `prepare` reads.
