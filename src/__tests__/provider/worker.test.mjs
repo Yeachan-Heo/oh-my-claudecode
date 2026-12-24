@@ -12,6 +12,13 @@ import { makeTmp, writeProfile, waitProcessGone, PLACEHOLDER_KEY, stubProxyProce
 
 const WORKER_SCRIPT = fileURLToPath(new URL('../../../scripts/provider/provider-worker.cjs', import.meta.url));
 const PROVIDER_DIR = fileURLToPath(new URL('../../../scripts/provider/', import.meta.url));
+const LIB_DIR = fileURLToPath(new URL('../../../scripts/lib/', import.meta.url));
+
+// Copy the worker scripts to a scratch directory together with the whole shared lib folder they load from ../lib, as in the tree.
+function copyProviderScripts(dir) {
+  cpSync(PROVIDER_DIR, dir, { recursive: true });
+  cpSync(LIB_DIR, join(dir, '..', 'lib'), { recursive: true });
+}
 const RULE_FILE = fileURLToPath(new URL('../../../templates/provider/worker-rule.md', import.meta.url));
 const vocab = createRequire(import.meta.url)(join(PROVIDER_DIR, 'lib', 'vocab.cjs'));
 const json = JSON.stringify;
@@ -51,6 +58,7 @@ describe.skipIf(process.platform === 'win32')('provider worker wrapper', () => {
       'const read = (n) => { try { return fs.readFileSync(home + "/" + n, "utf8"); } catch { return null; } };',
       'if (read("fake.reject") !== null && argv.includes("opus")) { fs.appendFileSync(home + "/fake.rejected", "x"); process.exit(2); }',
       'fs.writeFileSync(home + "/fake.argv", JSON.stringify(argv));',
+      "const i = argv.lastIndexOf('--settings'); if (i >= 0) { const v = argv[i + 1]; if (v.trimStart().startsWith('{')) fs.writeFileSync(home + '/fake.settings.json', v); else fs.copyFileSync(v, home + '/fake.settings.json'); }",
       'fs.writeFileSync(home + "/fake.env", JSON.stringify(Object.keys(process.env).sort()));',
       'if (process.env.ANTHROPIC_AUTH_TOKEN) fs.writeFileSync(home + "/fake.auth", process.env.ANTHROPIC_AUTH_TOKEN);',
       'fs.writeFileSync(home + "/fake.launch", process.env.OMC_WORKER_LAUNCH_ATTEMPT_ID ?? "");',
@@ -76,7 +84,7 @@ describe.skipIf(process.platform === 'win32')('provider worker wrapper', () => {
     const rows = () => (existsSync(join(state, 'workers.jsonl')) ? readFileSync(join(state, 'workers.jsonl'), 'utf8').trim().split('\n').map((l) => JSON.parse(l)) : []);
     const read = (name) => { try { return readFileSync(join(home, name), 'utf8'); } catch { return null; } };
     const run = (extraEnv = {}, args = ['--dangerously-skip-permissions', '--model', 'sonnet'], { script = WORKER_SCRIPT, binary = realClaude, fake = {}, cwd } = {}) => {
-      for (const name of ['fake.argv', 'fake.env', 'fake.auth', 'fake.rejected', 'fake.reject', 'fake.exit', 'fake.stdout', 'fake.transcript', 'fake.touch']) { try { unlinkSync(join(home, name)); } catch { /* absent */ } }
+      for (const name of ['fake.argv', 'fake.env', 'fake.auth', 'fake.rejected', 'fake.reject', 'fake.exit', 'fake.stdout', 'fake.transcript', 'fake.touch', 'fake.settings.json']) { try { unlinkSync(join(home, name)); } catch { /* absent */ } }
       for (const [name, value] of Object.entries(fake)) writeFileSync(join(home, `fake.${name}`), String(value));
       const env = { ...p.env, OMC_PROVIDER_CLAUDE_BIN: binary, ...extraEnv };
       for (const key of Object.keys(env)) if (env[key] === undefined) delete env[key];
@@ -84,10 +92,11 @@ describe.skipIf(process.platform === 'win32')('provider worker wrapper', () => {
       const argv = read('fake.argv') && JSON.parse(read('fake.argv'));
       return { ...r, called: argv !== null, argv, env: read('fake.env') && JSON.parse(read('fake.env')), auth: read('fake.auth'), rejected: read('fake.rejected') !== null };
     };
-    const settingsOf = (r) => JSON.parse(readFileSync(r.argv[r.argv.lastIndexOf('--settings') + 1], 'utf8'));
+    // The settings copy of the start is the fake claude's copy in the home (the wrapper removes its own copy when the start ends); the copy of an earlier start is removed before each start.
+    const settingsOf = (r) => (r.called ? JSON.parse(readFileSync(join(home, 'fake.settings.json'), 'utf8')) : null);
     // The same start as run(), but asynchronous: an in-process quota server can answer while the wrapper runs.
     const runAsync = (extraEnv = {}, args = ['--dangerously-skip-permissions', '--model', 'sonnet'], { fake = {} } = {}) => new Promise((done) => {
-      for (const name of ['fake.argv', 'fake.env', 'fake.auth', 'fake.exit', 'fake.stdout', 'fake.transcript']) { try { unlinkSync(join(home, name)); } catch { /* absent */ } }
+      for (const name of ['fake.argv', 'fake.env', 'fake.auth', 'fake.exit', 'fake.stdout', 'fake.transcript', 'fake.settings.json']) { try { unlinkSync(join(home, name)); } catch { /* absent */ } }
       for (const [name, value] of Object.entries(fake)) writeFileSync(join(home, `fake.${name}`), String(value));
       const env = { ...p.env, OMC_PROVIDER_CLAUDE_BIN: realClaude, ...extraEnv };
       for (const key of Object.keys(env)) if (env[key] === undefined) delete env[key];
@@ -100,6 +109,27 @@ describe.skipIf(process.platform === 'win32')('provider worker wrapper', () => {
     return { dir, home, state, ...p, rows, read, run, runAsync, settingsOf };
   };
 
+  it('(endpoint-split) a worker with worker.baseUrl sends to that address; a live worker gateway takes precedence over it, the interactive gateway does not', async () => {
+    const f = fixture({ worker: { baseUrl: 'https://b.example/anthropic' } });
+    const stub = stubProxyProcess(join(f.dir, 'stub-worker-split'));
+    try {
+      mkdirSync(join(f.state, 'proxy'), { recursive: true });
+      writeFileSync(join(f.state, 'proxy', 'proxy.pid'), `${stub.pid}\n`);
+      writeFileSync(join(f.state, 'proxy', 'proxy.port'), '41036\n');
+      const direct = f.run({ ...TEAM });
+      expect(direct.status, direct.stderr).toBe(0);
+      expect(f.settingsOf(direct).env.ANTHROPIC_BASE_URL).toBe('https://b.example/anthropic');
+      mkdirSync(join(f.state, 'proxy-worker'), { recursive: true });
+      writeFileSync(join(f.state, 'proxy-worker', 'proxy.pid'), `${stub.pid}\n`);
+      writeFileSync(join(f.state, 'proxy-worker', 'proxy.port'), '41037\n');
+      const gateway = f.run({ ...TEAM });
+      expect(gateway.status, gateway.stderr).toBe(0);
+      expect(f.settingsOf(gateway).env.ANTHROPIC_BASE_URL).toBe('http://127.0.0.1:41037');
+    } finally {
+      await stub.stop();
+    }
+  });
+
   it('(1) not a worker and not a provider process: arguments and env unchanged, claude called', () => {
     const f = fixture();
     const r = f.run({ ANTHROPIC_API_KEY: 'x' }, ['--version']);
@@ -107,6 +137,17 @@ describe.skipIf(process.platform === 'win32')('provider worker wrapper', () => {
     expect(r.called).toBe(true);
     expect(r.argv).toEqual(['--version']);
     expect(r.env).toContain('ANTHROPIC_API_KEY');
+  });
+
+  it('the scratch copy of the worker scripts has every ../lib file they require, at the same place as in the tree', () => {
+    const dir = join(tmp.dir, 'copy-check', 'provider');
+    copyProviderScripts(dir);
+    const required = new Set();
+    for (const name of readdirSync(PROVIDER_DIR).filter((n) => /\.[cm]?js$/.test(n))) {
+      for (const m of readFileSync(join(PROVIDER_DIR, name), 'utf8').matchAll(/['"]\.\.\/lib\/([\w.-]+)['"]/g)) required.add(m[1]);
+    }
+    expect(required.has('windows-search.cjs')).toBe(true);
+    expect([...required].filter((file) => !existsSync(join(dir, '..', 'lib', file)))).toEqual([]);
   });
 
   it('(1b) a profile with the account pool on, a subscription account and no gateway: exit 3, the key file is not read, claude not called, a row with the refusal', () => {
@@ -169,20 +210,90 @@ describe.skipIf(process.platform === 'win32')('provider worker wrapper', () => {
     }
   });
 
+  // The account pool falls back to a profile without baseUrl (its load fails); the main profile itself is sound.
+  const brokenFallback = (f) => {
+    const doc = { defaultProfile: 'acme', profiles: { acme: { ...f.profile, accountPool: { enabled: true, fallbackProfile: 'zapas' } }, zapas: { ...f.profile, baseUrl: undefined, accountPool: { enabled: true }, stateDir: join(f.dir, 'state-zapas') } } };
+    writeFileSync(f.file, `${json(doc, null, 2)}\n`, { mode: 0o600 });
+  };
+
+  it('(1h) a broken fallback profile without a running gateway: a warning names it with its role, the worker starts without it (exit 0, claude called)', () => {
+    const f = fixture();
+    brokenFallback(f);
+    const r = f.run({ ...TEAM });
+    expect(r.status, r.stderr).toBe(0);
+    expect(r.called).toBe(true);
+    expect(r.stderr).toContain('fallback profile "zapas" (fallback of "acme") is unusable');
+    expect(r.stderr).toContain('the worker starts without it');
+  });
+
+  it('(1i) a broken fallback profile through a running gateway: a warning names it and the fix, the worker starts through the gateway (exit 0, claude called, no aborted row)', async () => {
+    const f = fixture();
+    brokenFallback(f);
+    const stub = stubProxyProcess(join(f.dir, 'stub'));
+    try {
+      const proxy = join(f.state, 'proxy');
+      mkdirSync(proxy, { recursive: true, mode: 0o700 });
+      writeFileSync(join(proxy, 'proxy.pid'), `${stub.pid}\n`);
+      writeFileSync(join(proxy, 'proxy.port'), '41779\n');
+      writeFileSync(join(proxy, 'proxy.target'), 'https://api.anthropic.com\n');
+      writeFileSync(join(proxy, 'client-token'), 'client-token-0123456789\n', { mode: 0o600 });
+      const r = f.run({ ...TEAM });
+      expect(r.status, r.stderr).toBe(0);
+      expect(r.called).toBe(true);
+      expect(r.stderr).toContain('fallback profile "zapas" (fallback of "acme") is unusable');
+      expect(r.stderr).toContain('the running gateway may still use the copy of "zapas" it read at its start');
+      expect(r.stderr).toContain('then stop and start the gateway');
+      expect(r.stderr).not.toContain('starts without it');
+      expect(f.rows().some((row) => row.result === 'aborted-bad-config')).toBe(false);
+    } finally {
+      await stub.stop();
+    }
+  });
+
+  it('(1j) a translated fallback profile without a running gateway: a warning names it, the worker starts without it (exit 0, claude called)', () => {
+    const f = fixture();
+    const translated = { default: 'sonnet', opus: { id: 'acme-large', wireApi: 'chat-completions' }, sonnet: { id: 'acme-large', wireApi: 'chat-completions' }, haiku: { id: 'acme-small', wireApi: 'chat-completions' } };
+    const doc = { defaultProfile: 'acme', profiles: { acme: { ...f.profile, accountPool: { enabled: true, fallbackProfile: 'zapas' } }, zapas: { ...f.profile, models: translated, accountPool: { enabled: true }, stateDir: join(f.dir, 'state-zapas') } } };
+    writeFileSync(f.file, `${json(doc, null, 2)}\n`, { mode: 0o600 });
+    const r = f.run({ ...TEAM });
+    expect(r.status, r.stderr).toBe(0);
+    expect(r.called).toBe(true);
+    expect(r.stderr).toContain('fallback profile "zapas" (fallback of "acme") translates its models');
+  });
+
+  it('(1f) a translated profile (wireApi other than anthropic) with no gateway: exit 3, claude not called, a row with the refusal', () => {
+    const f = fixture({ models: { default: 'sonnet', opus: { id: 'acme-large', wireApi: 'chat-completions' }, sonnet: { id: 'acme-large', wireApi: 'chat-completions' }, haiku: { id: 'acme-large', wireApi: 'chat-completions' } } });
+    const r = f.run({ ...TEAM });
+    expect(r.status).toBe(3);
+    expect(r.stderr).toMatch(/translates its models/);
+    expect(r.called).toBe(false);
+    expect(f.rows().at(-1)?.result).toBe('aborted-bad-config');
+  });
+
+  it('(1g) an anthropic profile with no gateway starts as before: exit 0, claude called, no refusal row', () => {
+    const f = fixture({ models: { default: 'sonnet', opus: { id: 'acme-large', wireApi: 'anthropic' }, sonnet: { id: 'acme-large', wireApi: 'anthropic' }, haiku: { id: 'acme-large', wireApi: 'anthropic' } } });
+    const r = f.run({ ...TEAM });
+    expect(r.status, r.stderr).toBe(0);
+    expect(r.called).toBe(true);
+    expect(f.rows().some((row) => row.result === 'aborted-bad-config')).toBe(false);
+  });
+
   it('(2) executor worker: --settings with the provider env, marker, PATH with the shims, Bash guard, --session-id, an event row with the provider, the key only in the process env (not in the file, the log or the output)', () => {
     const f = fixture();
     const r = f.run({ ...TEAM, ANTHROPIC_API_KEY: 'a', ANTHROPIC_AUTH_TOKEN: 'b', CLAUDE_CODE_OAUTH_TOKEN: 'c' });
     expect(r.status, r.stderr).toBe(0);
     const at = r.argv.indexOf('--settings');
-    const file = r.argv[at + 1];
+    const file = r.argv[at + 1]; // the path the wrapper writes the settings file at
+    const copy = join(f.home, 'fake.settings.json'); // the fake claude's copy of that file: its content and mode are read here
     const sid = r.argv[r.argv.indexOf('--session-id') + 1];
     expect(at).toBeGreaterThan(0);
+    expect(file.startsWith(join(f.state, 'worker-settings') + '/')).toBe(true);
     expect(sid).toMatch(/^[0-9a-f-]{36}$/);
-    expect(statSync(file).mode & 0o777).toBe(0o600);
+    expect(statSync(copy).mode & 0o777).toBe(0o600);
     expect(r.argv).not.toContain('--dangerously-skip-permissions');
     expect(r.argv[r.argv.indexOf('--model') + 1]).toBe('haiku');
     expect(r.argv[r.argv.indexOf('--effort') + 1]).toBe('max');
-    const u = JSON.parse(readFileSync(file, 'utf8'));
+    const u = JSON.parse(readFileSync(copy, 'utf8'));
     expect(u.env.ANTHROPIC_BASE_URL).toBe('https://llm.acme.example/anthropic');
     expect(u.env.ANTHROPIC_DEFAULT_SONNET_MODEL).toBe('acme-large[1m]');
     expect(u.env.OMC_PROVIDER).toBe('acme');
@@ -191,7 +302,7 @@ describe.skipIf(process.platform === 'win32')('provider worker wrapper', () => {
     expect(u.env.PATH.startsWith(`${shims}:`)).toBe(true);
     expect(statSync(join(shims, 'claude')).mode & 0o100).toBeTruthy();
     expect('apiKeyHelper' in u).toBe(false);
-    expect(u.hooks.PreToolUse[0].matcher).toBe('Bash|Edit|Write|MultiEdit|NotebookEdit|Read|Grep|Glob');
+    expect(u.hooks.PreToolUse[0].matcher).toBe('Bash|Monitor|Edit|Write|MultiEdit|NotebookEdit|Read|Grep|Glob');
     expect(u.hooks.PreToolUse[0].hooks[0].command).toContain('provider-bash-guard');
     expect(u.permissions.allow).toEqual(['Bash', 'Read', 'Edit', 'Write', 'Grep', 'Glob']);
     expect(r.auth).toBe(PLACEHOLDER_KEY);
@@ -267,6 +378,7 @@ describe.skipIf(process.platform === 'win32')('provider worker wrapper', () => {
     expect(r.argv).toEqual(['-p', 'OK', '--settings', session]);
     expect(r.auth).toBe(PLACEHOLDER_KEY);
     const own = f.run({ OMC_PROVIDER_SETTINGS_FILE: session }, ['-p', '--settings', '{"model":"sonnet"}', '--', 'x'], { script: shim });
+    expect(own.status, own.stderr).toBe(0);
     expect(own.argv).toEqual(['-p', '--settings', '{"model":"sonnet"}', '--settings', session, '--', 'x']);
   });
 
@@ -474,6 +586,37 @@ describe.skipIf(process.platform === 'win32')('provider worker wrapper', () => {
       }
     });
 
+    it('(failure-class-6) an error record without the flag still sets the class: "error": "billing_error" gives quota, "error": "authentication_failed" gives auth', () => {
+      const f = classed();
+      const cases = [
+        ['{"type":"assistant","error":"billing_error","text":"Credit balance is too low"}', 'quota'],
+        ['{"type":"assistant","error":"authentication_failed","text":"key rejected"}', 'auth'],
+      ];
+      for (const [transcript, expected] of cases) {
+        const r = f.run({ ...TEAM, CLAUDE_CONFIG_DIR: join(f.home, '.claude'), OMC_PROVIDER_QUOTA_URL: 'http://127.0.0.1:1' }, ['--model', 'sonnet'], { fake: { exit: 1, transcript } });
+        expect(r.status, transcript).toBe(1);
+        expect(f.rows().at(-1), transcript).toMatchObject({ result: 'end', class: expected });
+      }
+    });
+
+    it('(failure-class-5) only an API error record of the transcript sets the class: an ordinary line that names an API error phrase after the newest error record does not', () => {
+      const f = classed();
+      const transcript = '{"isApiErrorMessage":true,"text":"API Error: 500"}\n{"type":"user","text":"see API Error: 429 in the client docs"}';
+      const r = f.run({ ...TEAM, CLAUDE_CONFIG_DIR: join(f.home, '.claude'), OMC_PROVIDER_QUOTA_URL: 'http://127.0.0.1:1' }, ['--model', 'sonnet'], { fake: { exit: 1, transcript } });
+      expect(r.status).toBe(1);
+      expect(f.rows().at(-1)).toMatchObject({ result: 'end', class: 'infra' });
+    });
+
+    it('(resume-equals) a caller resume given as --resume=ID or --session-id=ID starts no second session id', () => {
+      const f = classed();
+      const id = '11111111-1111-4111-8111-111111111111';
+      for (const flag of [`--resume=${id}`, `--session-id=${id}`]) {
+        const r = f.run({ ...TEAM }, ['--model', 'sonnet', flag, '-p', 'task'], { fake: { exit: 0 } });
+        expect(r.status, flag).toBe(0);
+        expect(r.argv.filter((a) => a === '--session-id' || a.startsWith('--session-id=')), flag).toEqual(flag.startsWith('--session-id=') ? [flag] : []);
+      }
+    });
+
     it('(failure-class-4) the output of the worker does not change the class: a fake that prints 429 and exits with 1 gives class other (not throttle); with exit code 0 there is no final row', () => {
       const f = classed();
       const a = f.run({ ...TEAM, OMC_PROVIDER_QUOTA_URL: 'http://127.0.0.1:1' }, ['--model', 'sonnet'], { fake: { exit: 1, stdout: '429' } });
@@ -663,7 +806,7 @@ describe.skipIf(process.platform === 'win32')('provider worker wrapper', () => {
       expect(text.indexOf('RESULT (format)')).toBeLessThan(text.indexOf('CONSULTING THE ADVISOR'));
       const f = fixture({ worker: { ruleFile: RULE_FILE } });
       const dir = join(tmp.dir, `scripts-copy-rule-${++counter}`);
-      cpSync(PROVIDER_DIR, dir, { recursive: true });
+      copyProviderScripts(dir);
       writeFileSync(join(dir, 'provider-advisor.cjs'), "'use strict';\nprocess.exit(0);\n");
       const e = f.run({ ...TEAM }, ['--model', 'sonnet'], { script: join(dir, 'provider-worker.cjs') });
       expect(readFileSync(e.argv[e.argv.indexOf('--append-system-prompt-file') + 1], 'utf8').endsWith(text.trim())).toBe(true);
@@ -898,10 +1041,10 @@ describe.skipIf(process.platform === 'win32')('provider worker wrapper', () => {
     let bareDir;
     beforeAll(() => {
       copyDir = join(tmp.dir, 'scripts-copy');
-      cpSync(PROVIDER_DIR, copyDir, { recursive: true });
+      copyProviderScripts(copyDir);
       writeFileSync(join(copyDir, 'provider-advisor.cjs'), "'use strict';\nprocess.exit(0);\n");
       bareDir = join(tmp.dir, 'scripts-bare', 'a', 'b');
-      cpSync(PROVIDER_DIR, bareDir, { recursive: true });
+      copyProviderScripts(bareDir);
       rmSync(join(bareDir, 'provider-advisor.cjs'), { force: true }); // the real tree has the advisor script now; the bare copy must not
     });
     const withRule = (overrides = {}) => fixture({ worker: { ruleFile: RULE_FILE }, ...overrides });
@@ -964,6 +1107,28 @@ describe.skipIf(process.platform === 'win32')('provider worker wrapper', () => {
       expect(bad.called).toBe(false);
       expect(f.rows().at(-1).result).toBe('aborted-bad-config');
       expect(readdirSync(slots).filter((n) => /^slot-/.test(n))).toEqual([]);
+    } finally { holder.kill('SIGKILL'); }
+  });
+
+  it('(21a) a provider worker of a profile with the account pool on takes no account: after a refused start (the slot limit reached, a bad limit value) no account is leased, so every account stays free', () => {
+    const keyFile = join(tmp.dir, 'provider-pool-free.key');
+    writeFileSync(keyFile, PLACEHOLDER_KEY, { mode: 0o600 });
+    const f = fixture({ apiKey: undefined, accountPool: { enabled: true }, accounts: [{ id: 'main', label: 'main', type: 'api-key', key: { file: keyFile } }], limits: { maxSessions: 1, slotWaitMs: 0 } });
+    const slots = join(f.state, 'slots');
+    const leases = () => (existsSync(join(f.state, 'accounts', 'state.json')) ? JSON.parse(readFileSync(join(f.state, 'accounts', 'state.json'), 'utf8')).leases : {});
+    mkdirSync(slots, { recursive: true, mode: 0o700 });
+    const holder = spawn('sleep', ['30'], { stdio: 'ignore' });
+    try {
+      writeFileSync(join(slots, 'slot-foreign.json'), json({ pid: holder.pid, ts: Date.now() }));
+      const full = f.run({ ...TEAM });
+      expect(full.status, full.stderr).toBe(3);
+      expect(f.rows().at(-1).result).toBe('aborted-no-slot');
+      expect(leases()).toEqual({});
+      unlinkSync(join(slots, 'slot-foreign.json'));
+      const bad = f.run({ ...TEAM, OMC_PROVIDER_MAX_SESSIONS: 'abc' });
+      expect(bad.status, bad.stderr).toBe(2);
+      expect(f.rows().at(-1).result).toBe('aborted-bad-config');
+      expect(leases()).toEqual({});
     } finally { holder.kill('SIGKILL'); }
   });
 
@@ -1308,7 +1473,7 @@ describe.skipIf(process.platform === 'win32')('provider worker wrapper', () => {
   // Registration of the hooks of a provider worker: the AskUserQuestion denial and the call counter.
   describe('worker hooks', () => {
     const needEntries = (u) => u.hooks.PreToolUse.filter((h) => h.hooks?.[0]?.command.includes('provider-hook-need'));
-    const copyScripts = () => { const dir = join(tmp.dir, `scripts-copy-hooks-${++counter}`); cpSync(PROVIDER_DIR, dir, { recursive: true }); writeFileSync(join(dir, 'provider-advisor.cjs'), "'use strict';\nprocess.exit(0);\n"); return dir; };
+    const copyScripts = () => { const dir = join(tmp.dir, `scripts-copy-hooks-${++counter}`); copyProviderScripts(dir); writeFileSync(join(dir, 'provider-advisor.cjs'), "'use strict';\nprocess.exit(0);\n"); return dir; };
 
     it('(worker-hooks-5) a provider worker: --disallowedTools AskUserQuestion once and before --, the tool list stays, the settings carry the need hook with the AskUserQuestion matcher (always) and the Bash guard, and --append-system-prompt contains the paragraph with NEED:', () => {
       const f = fixture({ worker: { ruleFile: RULE_FILE } });

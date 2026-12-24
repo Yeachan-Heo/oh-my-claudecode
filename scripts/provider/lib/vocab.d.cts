@@ -11,7 +11,7 @@ export declare function signalExitCode(signalNumber: number): number;
 export declare const WORKER_EVENT_RESULTS: Readonly<Record<string, string>>;
 export declare const ADVISOR_STATUSES: Readonly<Record<string, string>>;
 export declare const ADVISOR_EVENTS: Readonly<Record<string, string>>;
-export declare const ADVISOR_VERDICTS: Readonly<Record<'plan' | 'rescue' | 'final', readonly string[]>>;
+export declare const ADVISOR_VERDICTS: Readonly<Record<'plan' | 'rescue' | 'final' | 'audit', readonly string[]>>;
 export declare const ADVISOR_TOKENS: Readonly<Record<string, string>>;
 export declare const TASK_WARNINGS: Readonly<Record<string, string>>;
 export declare const RESCUE_EVENTS: Readonly<Record<string, string>>;

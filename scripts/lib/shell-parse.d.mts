@@ -171,6 +171,8 @@ export function wordValue(word: WordToken, src?: string): string;
 /** The value of a $'...' text (the text between the quotes) with its escapes decoded, or null when an escape does not give one printable ASCII character. */
 export function ansiValue(text: string): string | null;
 
+export function decodedWordValue(word: WordToken, src: string): string | null;
+
 /** Calls fn for every part of every word of the token list, and of the here-document targets, depth first. */
 export function walkBashParts(tokens: Token[], fn: (part: Part, ancestors: Part[]) => void, ancestors?: Part[]): void;
 
@@ -179,6 +181,9 @@ export function walkParts(parts: Part[], fn: (part: Part, ancestors: Part[]) => 
 
 /** The nesting limit of both tokenizers: deeper $( ${ " ` nesting stops the tokenizer with a too-deep error. */
 export const MAX_NESTING: number;
+
+/** The shell reserved words that may stand before a command without being it. */
+export const RESERVED_BEFORE_COMMAND: ReadonlySet<string>;
 
 /** A PowerShell segment: code, a quoted string or here-string, or a comment. */
 export interface PowerShellSegment extends Span {

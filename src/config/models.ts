@@ -61,7 +61,7 @@ const TIER_ENV_KEYS: Record<ModelTier, readonly string[]> = {
  * This matches SessionStart's behavior: CLAUDE_CODE_USE_BEDROCK=true
  * or CLAUDE_CODE_USE_BEDROCK=1 both enable Bedrock.
  */
-function isTruthyProviderFlag(value: string | undefined): boolean {
+export function isTruthyProviderFlag(value: string | undefined): boolean {
   const normalized = String(value ?? '').trim().toLowerCase();
   return normalized === '1' || normalized === 'true';
 }
@@ -126,14 +126,14 @@ export const BUILTIN_EXTERNAL_MODEL_DEFAULTS = {
  * User/project config overrides are applied later by the config loader
  * via deepMerge, so they take precedence over these defaults.
  */
-function readEnvValue(key: string): string | undefined {
-  const value = process.env[key]?.trim();
+function readEnvValue(key: string, env: NodeJS.ProcessEnv = process.env): string | undefined {
+  const value = env[key]?.trim();
   return value || undefined;
 }
 
-function resolveTierModelFromEnv(tier: ModelTier): string | undefined {
+function resolveTierModelFromEnv(tier: ModelTier, env: NodeJS.ProcessEnv = process.env): string | undefined {
   for (const key of TIER_ENV_KEYS[tier]) {
-    const value = readEnvValue(key);
+    const value = readEnvValue(key, env);
     if (value) {
       return value;
     }
@@ -142,9 +142,9 @@ function resolveTierModelFromEnv(tier: ModelTier): string | undefined {
   return undefined;
 }
 
-function getDirectModelEnvValue(): string | undefined {
+function getDirectModelEnvValue(env: NodeJS.ProcessEnv = process.env): string | undefined {
   for (const key of DIRECT_MODEL_ENV_KEYS) {
-    const value = readEnvValue(key);
+    const value = readEnvValue(key, env);
     if (value) {
       return value;
     }
@@ -153,15 +153,15 @@ function getDirectModelEnvValue(): string | undefined {
   return undefined;
 }
 
-function getProviderDetectionModelEnvValues(): string[] {
-  const directModel = getDirectModelEnvValue();
+function getProviderDetectionModelEnvValues(env: NodeJS.ProcessEnv = process.env): string[] {
+  const directModel = getDirectModelEnvValue(env);
   if (directModel) {
     return [directModel];
   }
 
   const values = new Set<string>();
   for (const tier of INHERIT_TIER_PRIORITY) {
-    const value = resolveTierModelFromEnv(tier);
+    const value = resolveTierModelFromEnv(tier, env);
     if (value) {
       values.add(value);
     }
@@ -286,9 +286,9 @@ function hasBedrockModelId(modelIds: readonly string[]): boolean {
  * agents causes 400 errors because the provider expects full Bedrock
  * model IDs with region/inference-profile prefixes.
  */
-export function isBedrock(): boolean {
+export function isBedrock(env: NodeJS.ProcessEnv = process.env): boolean {
   // Primary signal: Claude Code's own env var
-  if (isTruthyProviderFlag(process.env.CLAUDE_CODE_USE_BEDROCK)) {
+  if (isTruthyProviderFlag(env.CLAUDE_CODE_USE_BEDROCK)) {
     return true;
   }
 
@@ -296,7 +296,7 @@ export function isBedrock(): boolean {
   // Direct session model env vars win over lower-precedence tier defaults, so a
   // stale tier/default env must not mark a standard Claude session as Bedrock.
   // Covers region prefixes (us, eu, ap), cross-region (global), and bare (anthropic.)
-  return hasBedrockModelId(getProviderDetectionModelEnvValues());
+  return hasBedrockModelId(getProviderDetectionModelEnvValues(env));
 }
 
 /**
@@ -386,13 +386,13 @@ export function isAltProviderModelId(modelId: string): boolean {
  * On Vertex, passing bare tier names causes errors because the provider
  * expects full Vertex model paths.
  */
-export function isVertexAI(): boolean {
-  if (isTruthyProviderFlag(process.env.CLAUDE_CODE_USE_VERTEX)) {
+export function isVertexAI(env: NodeJS.ProcessEnv = process.env): boolean {
+  if (isTruthyProviderFlag(env.CLAUDE_CODE_USE_VERTEX)) {
     return true;
   }
 
   // Fallback: detect vertex_ai/ prefix in the active model env value.
-  return hasVertexModelId(getProviderDetectionModelEnvValues());
+  return hasVertexModelId(getProviderDetectionModelEnvValues(env));
 }
 
 function hasVertexModelId(modelIds: readonly string[]): boolean {

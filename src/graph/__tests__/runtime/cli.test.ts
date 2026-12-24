@@ -21,10 +21,12 @@ import { graphCommand } from '../../../cli/graph.js';
 const mocks = vi.hoisted(() => ({
   runGraph: vi.fn(),
   notify: vi.fn(async () => null),
+  rollbackToCheckpoint: vi.fn(),
 }));
 
 vi.mock('../../runtime/runner.js', () => ({ runGraph: mocks.runGraph }));
 vi.mock('../../../notifications/index.js', () => ({ notify: mocks.notify }));
+vi.mock('../../../features/checkpoint/index.js', () => ({ rollbackToCheckpoint: mocks.rollbackToCheckpoint }));
 
 function commandNode(id: string) {
   return {
@@ -70,6 +72,82 @@ async function printedBy(action: () => Promise<void>): Promise<string> {
     log.mockRestore();
   }
 }
+
+describe('graphCommand approvals decide --rollback', () => {
+  let tempRoot: string;
+  let runsRoot: string;
+  let previousExitCode: typeof process.exitCode;
+
+  beforeEach(() => {
+    tempRoot = mkdtempSync(join(realpathSync(tmpdir()), 'omc-cli-approvals-'));
+    runsRoot = join(tempRoot, '.omc', 'graph-runs');
+    mkdirSync(join(runsRoot, 'run-1'), { recursive: true });
+    previousExitCode = process.exitCode;
+    process.exitCode = undefined;
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    vi.spyOn(console, 'log').mockImplementation(() => {});
+    mocks.rollbackToCheckpoint.mockReset();
+  });
+
+  afterEach(() => {
+    vi.mocked(console.error).mockRestore();
+    vi.mocked(console.log).mockRestore();
+    process.exitCode = previousExitCode;
+    rmSync(tempRoot, { recursive: true, force: true });
+  });
+
+  async function decide(decision: string, ...extra: string[]): Promise<void> {
+    await graphCommand().parseAsync(
+      ['approvals', 'decide', 'run-1', 'act-1', decision, '--runs-root', runsRoot, ...extra],
+      { from: 'user' },
+    );
+  }
+  const recordedDecision = (): string =>
+    (JSON.parse(readFileSync(join(runsRoot, 'run-1', 'approvals', 'decisions', 'act-1.json'), 'utf8')) as { decision: string }).decision;
+
+  it('rolls back after the first recorded denial', async () => {
+    await decide('denied', '--rollback', 'ckpt-1');
+
+    expect(recordedDecision()).toBe('denied');
+    expect(mocks.rollbackToCheckpoint).toHaveBeenCalledTimes(1);
+    expect(mocks.rollbackToCheckpoint).toHaveBeenCalledWith(process.cwd(), 'ckpt-1', false);
+    expect(process.exitCode).toBeUndefined();
+  });
+
+  it('retries the rollback with --force after a failed rollback left the denial recorded', async () => {
+    mocks.rollbackToCheckpoint.mockImplementationOnce(() => {
+      throw new Error('working tree has uncommitted changes. Re-run with --force');
+    });
+    await decide('denied', '--rollback', 'ckpt-1');
+    expect(process.exitCode).toBe(1);
+
+    process.exitCode = undefined;
+    await decide('denied', '--rollback', 'ckpt-1', '--force');
+
+    expect(mocks.rollbackToCheckpoint).toHaveBeenLastCalledWith(process.cwd(), 'ckpt-1', true);
+    expect(process.exitCode).toBeUndefined();
+    expect(recordedDecision()).toBe('denied');
+  });
+
+  it('refuses a denial that differs from the recorded approval and runs no rollback', async () => {
+    await decide('approved');
+    await decide('denied', '--rollback', 'ckpt-1');
+
+    expect(mocks.rollbackToCheckpoint).not.toHaveBeenCalled();
+    expect(process.exitCode).toBe(1);
+    expect(console.error).toHaveBeenCalledWith(expect.stringContaining('already decided'));
+    expect(recordedDecision()).toBe('approved');
+  });
+
+  it('still refuses a repeated denial that asks for no rollback', async () => {
+    await decide('denied');
+    await decide('denied');
+
+    expect(mocks.rollbackToCheckpoint).not.toHaveBeenCalled();
+    expect(process.exitCode).toBe(1);
+    expect(console.error).toHaveBeenCalledWith(expect.stringContaining('already decided'));
+  });
+});
 
 describe('graphCommand run subcommand', () => {
   const createConsoleErrorSpy = () =>
@@ -146,6 +224,58 @@ describe('graphCommand run subcommand', () => {
     expect(process.exitCode).toBe(EXIT_CODES.OK);
     const [sealedArg] = mocks.runGraph.mock.calls[0] as [SealedGraphDescriptor];
     expect(sealedArg.descriptor_hash).toBe(sealed.descriptor_hash);
+  });
+
+  it('resumes a stored run whose descriptor uses when after OMC_GRAPH_WHEN is unset', async () => {
+    // Arrange: the run was started with the switch on
+    const input = {
+      ...descriptorInput('run-cli-when-resume', 'resume with when'),
+      nodes: [commandNode('start'), { ...commandNode('mid'), when: 'products.start.hasEvidence == 0' }, commandNode('term')],
+      edges: [
+        { id: 'e-start-mid', kind: 'fixed' as const, from: 'start', to: 'mid' },
+        { id: 'e-mid-term', kind: 'fixed' as const, from: 'mid', to: 'term' },
+      ],
+    };
+    process.env.OMC_GRAPH_WHEN = '1';
+    let sealed: SealedGraphDescriptor;
+    try {
+      sealed = sealGraphDescriptor(input);
+    } finally {
+      delete process.env.OMC_GRAPH_WHEN;
+    }
+    const runsRoot = join(workDir, '.omc', 'graph-runs');
+    mkdirSync(join(runsRoot, input.run_id), { recursive: true });
+    writeFileSync(join(runsRoot, input.run_id, 'descriptor.json'), JSON.stringify(sealed));
+    const fixturePath = join(workDir, 'descriptor.json');
+    writeFileSync(fixturePath, JSON.stringify(input));
+
+    // Act: a new shell, the switch is unset
+    await parseCli(['run', fixturePath, '--runs-root', runsRoot]);
+
+    // Assert
+    expect(process.exitCode).toBe(EXIT_CODES.OK);
+    expect(mocks.runGraph).toHaveBeenCalledTimes(1);
+  });
+
+  it('refuses a new run that uses when while OMC_GRAPH_WHEN is unset', async () => {
+    const input = {
+      ...descriptorInput('run-cli-when-new', 'new when run'),
+      nodes: [commandNode('start'), { ...commandNode('mid'), when: 'products.start.hasEvidence == 0' }, commandNode('term')],
+      edges: [
+        { id: 'e-start-mid', kind: 'fixed' as const, from: 'start', to: 'mid' },
+        { id: 'e-mid-term', kind: 'fixed' as const, from: 'mid', to: 'term' },
+      ],
+    };
+    const runsRoot = join(workDir, '.omc', 'graph-runs');
+    const fixturePath = join(workDir, 'descriptor.json');
+    writeFileSync(fixturePath, JSON.stringify(input));
+    delete process.env.OMC_GRAPH_WHEN;
+
+    await parseCli(['run', fixturePath, '--runs-root', runsRoot]);
+
+    expect(process.exitCode).toBe(1);
+    expect(errorSpy.mock.calls.map((args) => args.join(' ')).join('\n')).toMatch(/OMC_GRAPH_WHEN=1/);
+    expect(mocks.runGraph).not.toHaveBeenCalled();
   });
 
   it('fails with exit code 21 when stored revision differs from the user file', async () => {
@@ -279,7 +409,8 @@ describe('graphCommand run subcommand', () => {
     const message = payload.message as string;
     expect(message).toContain("```\nDeploy_now *soon* '''x''' [y]\n```");
     expect(message).toContain("```\n- env_x (enum, required: staging_a | prod*b)\n```");
-    expect(message).toContain('Answer: `omc graph approvals answer run-cli-fence ask-act0 --input answer.json`');
+    const answerCommand = `omc graph approvals answer run-cli-fence ask-act0 --runs-root ${runsRoot} --input answer.json`;
+    expect(message).toContain(`Answer: \`${answerCommand}\``);
   });
 
   it('keeps both fences closed when the prompt is longer than the message budget', async () => {
@@ -329,7 +460,7 @@ describe('graphCommand run subcommand', () => {
     createHumanAskPrompter({ runsRoot, runId: 'run-cli-list', projectRoot: workDir }).open(askRequest('run-cli-list'), Date.now());
     const printed = await printedBy(() => parseCli(['approvals', 'list', '--runs-root', runsRoot]));
     expect(printed).toContain(
-      '  answer: omc graph approvals answer run-cli-list ask-act0 --input answer.json',
+      `  answer: omc graph approvals answer run-cli-list ask-act0 --runs-root ${runsRoot} --input answer.json`,
     );
   });
 

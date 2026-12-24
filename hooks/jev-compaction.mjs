@@ -68,7 +68,7 @@
  * LONG_LINE.
  *
  * Binding prohibitions (OMC_JEV_COMPACT_BINDING=active; any mode). When the built-in summary runs, the blocks of the user's rows that carry a prohibition marker
- * (OMC_JEV_COMPACT_BINDING_MARKERS; default: do not, don't, never, must not) are written before it runs to <state dir>/compaction-binding/<session>--<agent or main>.json:
+ * (OMC_JEV_COMPACT_BINDING_MARKERS; default: do not, don't, never, must not) are written before it runs to <state dir>/compaction-binding/<session>.<agent or main>.json:
  * the newest 40, each cut to 300 characters, none that secret masking would change. scripts/lib/jev-compaction-state.mjs puts them into the context of the next
  * SessionStart and removes the file. The record gets `binding_saved` (the count of blocks written).
  *
@@ -255,6 +255,12 @@
  * tokensBefore and tokensAfter, and a manual or automatic cut under HOST_MIN_CUT goes to the host's summary (cut_below_host_min). Question naming
  * (OMC_JEV_COMPACT_QUESTION_NAME=1; unset: off): the score question names its result's key in state.results in its text.
  *
+ * /cut (OMC_CUT_COMMAND=1; unset: off, and the command is not registered). `/cut list` numbers the message groups of the conversation
+ * (scripts/lib/message-groups.mjs), `/cut 2-3` selects them, `/cut confirm` removes the selection in a plugin compaction of the user's own: no request to
+ * Jev, no built-in summary, and it does not need OMC_JEV. Its record (event `cut`) is written only while the compaction point is on: with the point
+ * off, no SessionStart reads the spool, so no record is written there. The host's command event is read as /cut from `cut` or `/cut`, its args as a string
+ * or as a list of words; the host contract for command.run and command.register is not documented by the host and is assumed as the module's own tests pin it.
+ *
  * Quiet: no $.ui.log; a toast only with OMC_JEV_COMPACT_TOAST=1. One JSON file per event goes to the
  * spool directory (<state dir>/compaction-spool, $.fs cannot append); the classic SessionStart hook
  * (scripts/lib/jev-compaction-state.mjs) moves those records to compaction.jsonl next to shadow.jsonl.
@@ -267,13 +273,14 @@
  * src/__tests__/jev-compaction-module.test.mjs locks their parity.
  */
 
-import { maskPrivateKeys, maskSecrets } from '../scripts/lib/jev-mask.mjs';
+import { derivedFormSource, driveForms, maskPrivateKeys, maskSecrets } from '../scripts/lib/jev-mask.mjs';
 import { RESIDUAL_SECRET, archiveMaskedLong, cleanForJevLong, maskResidualLines } from '../scripts/lib/jev-series-mask.mjs';
 import { BREAKER_MAX_SECONDS, BREAKER_SECONDS, JEV_POINTS, POINT_DEFAULT_EXCERPT_CHARS, PRIORITY_SHARE } from '../scripts/lib/jev-points.mjs';
 import { holdsPartOfKey, withheldText } from '../scripts/lib/jev-key-check.mjs';
 import { noulProbability, scoreOf as answerScore } from '../scripts/lib/jev-answers.mjs';
 import { CHECKPOINT_SUMMARY_PROMPT, CHECKPOINT_SYSTEM, CHECKPOINT_TURN_PREFIX_PROMPT, CHECKPOINT_UPDATE_PROMPT } from '../scripts/lib/jev-checkpoint-prompts.mjs';
 import { BINDING_HEADER, renderBinding } from '../scripts/lib/jev-binding.mjs';
+import { groupsDigest, messageGroups } from '../scripts/lib/message-groups.mjs';
 
 const POINT = 'compaction';
 // The last messages stay whole: the work in flight.
@@ -289,7 +296,7 @@ const CWD_MS = 200;
 // Up to BATCH * MAX_REQUESTS = 240 results are scored per compaction. A 40-question request took
 // 1.4-2.9 s against the production endpoint; the deadlines leave room for a slow answer and keep the
 // whole decision under TOTAL_MS, after which the built-in summary runs instead.
-const BATCH = 40;
+export const BATCH = 40;
 const MAX_REQUESTS = 6;
 const REQUEST_MS = 6000;
 // The window of Jev for the questions about blocks: the size in BYTES of the request body (UTF-8). The API refused a body of about 66 KB and took 56 KB, so 40000 stays
@@ -664,21 +671,32 @@ const PRELUDES_MAX = 4;
 // .env name ends before such a delimiter, a glob or backup mark (* ~ #) or a dot that ends a sentence
 // (`/repo/.env:2:` of grep, "edit .env, then", "in `.env`."), not before a slash (a `.env/` directory). Every prefix
 // and suffix is bounded, so the check stays linear.
+// The match starts at the anchor; the bounded prefix before it is checked with a lookbehind, so an input with
+// millions of boundary characters and no secret path does not scan 80 characters from each of them.
 const SECRET_START = String.raw`(?:^|[\s"'\x60\\/=;|&<>()[\]{},:@*])`;
+const SECRET_BOUNDARY = String.raw`[\s"'\x60\\/=;|&<>()[\]{},:@*]`;
 const SECRET_NAME = String.raw`[^\s"'\x60\\/=;|&<>()[\]{},:@*]`;
 const SECRET_FILE = String.raw`[^\s"'\x60\\/;|&<>()[\]{},:]`;
 const SECRET_ENV = String.raw`\.env(?:rc)?(?:[._-](?!example(?![a-z0-9]))[a-z0-9]+){0,4}(?=$|[\s"'\x60;|&<>()[\]{},:!?*~#]|\.(?![a-z0-9_-]))`;
+const boundedBefore = (anchor, prefix, next = '') =>
+  `${anchor}${next ? `(?=${next})` : ''}(?:(?<=${SECRET_BOUNDARY}${prefix}${anchor})|(?<=^${prefix}${anchor}))`;
+const PATH_PREFIX = String.raw`[^\s"'\\/]{0,80}`;
+const SSH_ANCHOR = String.raw`\.ssh`;
+const AWS_ANCHOR = String.raw`\.aws`;
+const ID_ANCHOR = String.raw`id_(?:rsa|dsa|ecdsa|ed25519)`;
+const ENV_NAME_ANCHOR = String.raw`(?:prod|production|dev|development|staging|stage|test|local|secrets?|private|credentials?|app|docker|db|database|api|backup|bak|copy|old|orig|save|[-_0-9])`;
+const ENV_NAME_PREFIX = String.raw`[^\s"'\x60\\/=;|&<>()[\]{},:@*.]{0,80}`;
 const SECRET_PATH = new RegExp([
-  String.raw`${SECRET_START}[^\s"'\\/]{0,80}\.ssh(?:(?:[^a-z\s"'\\/]|bak|backup|old|orig|save|copy|prev|new|tmp|temp|keys?|archive)[^\s"'\\/]{0,80})?[\\/]+(?!known_hosts|authorized_keys|(?:config|environment|rc)(?!${SECRET_FILE})|config\.d[\\/])(?!${SECRET_FILE}{0,255}\.pub(?!${SECRET_FILE}))${SECRET_FILE}+`,
-  `${SECRET_START}${SECRET_NAME}{0,80}id_(?:rsa|dsa|ecdsa|ed25519)(?![a-z])(?!${SECRET_NAME}{0,80}\\.pub(?!${SECRET_NAME}))`,
+  `${boundedBefore(SSH_ANCHOR, PATH_PREFIX)}${String.raw`(?:(?:[^a-z\s"'\\/]|bak|backup|old|orig|save|copy|prev|new|tmp|temp|keys?|archive)[^\s"'\\/]{0,80})?[\\/]+(?!known_hosts|authorized_keys|(?:config|environment|rc)(?!${SECRET_FILE})|config\.d[\\/])(?!${SECRET_FILE}{0,255}\.pub(?!${SECRET_FILE}))${SECRET_FILE}+`}`,
+  `${boundedBefore(ID_ANCHOR, `${SECRET_NAME}{0,80}`)}${String.raw`(?![a-z])(?!${SECRET_NAME}{0,80}\.pub(?!${SECRET_NAME}))`}`,
   String.raw`\.git-credentials\b`,
   String.raw`${SECRET_START}\.config[\\/]+gh[\\/]+hosts\.ya?ml\b`,
   String.raw`\.credentials\.json\b`,
-  String.raw`${SECRET_START}[^\s"'\\/]{0,80}\.aws[^\s"'\\/]{0,80}[\\/]+credentials\b`,
-  `${SECRET_START}${SECRET_NAME}{0,80}[._]netrc\\b`,
+  `${boundedBefore(AWS_ANCHOR, PATH_PREFIX)}${PATH_PREFIX}${String.raw`[\\/]+credentials\b`}`,
+  `${boundedBefore('netrc', `${SECRET_NAME}{0,80}[._]`)}${String.raw`\b`}`,
   `${SECRET_START}${SECRET_ENV}`,
   // a named env file (prod.env, backup.env, my-app.env, x_1.env); its prefix has no dot, so code such as ctx.app.env is not one
-  `${SECRET_START}[^\\s"'\\x60\\\\/=;|&<>()[\\]{},:@*.]{0,80}(?:prod|production|dev|development|staging|stage|test|local|secrets?|private|credentials?|app|docker|db|database|api|backup|bak|copy|old|orig|save|[-_0-9])${SECRET_ENV}`,
+  `${boundedBefore(ENV_NAME_ANCHOR, ENV_NAME_PREFIX, String.raw`\.env`)}${SECRET_ENV}`,
 ].join('|'), 'i');
 // Fields that name a path or run a command, in any tool (built-in or MCP).
 const PATH_FIELDS = ['file_path', 'notebook_path', 'path', 'command'];
@@ -733,10 +751,13 @@ export function isLoopbackJevEndpoint(endpoint) {
   return (url.protocol === 'http:' || url.protocol === 'https:') && (url.hostname === '127.0.0.1' || url.hostname === '[::1]');
 }
 
-/** Mirror of parseJevEnv(POINT) in scripts/jev-resolve.mjs for a named-only point: a key or a loopback endpoint enables it. */
-export function pointMode(raw, key, endpoint) {
+/**
+ * Mirror of parseJevEnv(POINT) in scripts/jev-resolve.mjs for a named-only point: a key or a loopback endpoint enables it.
+ * strict is OMC_JEV_SESSION_STRICT=1, the same two readings as parseJevEnv: released (default) and strict.
+ */
+export function pointMode(raw, key, endpoint, strict = false) {
   const value = String(raw ?? '').trim();
-  if ((!key && !isLoopbackJevEndpoint(endpoint)) || value === 'off') return 'off';
+  if ((!key && !isLoopbackJevEndpoint(endpoint)) || (strict ? value.toLowerCase() : value) === 'off') return 'off';
   let listed = false;
   let active = false;
   let off = false;
@@ -746,16 +767,23 @@ export function pointMode(raw, key, endpoint) {
     if (!token) continue;
     const colon = token.lastIndexOf(':');
     const name = colon === -1 ? token : token.slice(0, colon);
+    const suffix = colon === -1 ? '' : token.slice(colon + 1);
+    const offSuffix = suffix.trim().toLowerCase(); // `point: off` is off, with the spaces trimmed as parseJevEnv does
+    const modifier = strict ? offSuffix : suffix.toLowerCase();
+    // Strict: only active, shadow and off are modifiers; an entry with any other suffix is ignored (as parseJevEnv).
+    if (strict && colon !== -1 && !['active', 'shadow', 'off'].includes(modifier)) continue;
     if (name !== POINT) continue;
-    explicitShadow = colon !== -1 && token.slice(colon + 1) === 'shadow';
-    if (colon !== -1 && token.slice(colon + 1).trim().toLowerCase() === 'off') {
+    explicitShadow = modifier === 'shadow';
+    if (offSuffix === 'off') {
       off = true;
       active = false;
       continue;
     }
     off = false;
     listed = true;
-    if (colon !== -1 && token.slice(colon + 1) === 'active') active = true;
+    // Strict: the last entry of the name decides, so a bare entry after point:active clears the activation.
+    if (modifier === 'active') active = true;
+    else if (strict) active = false;
   }
   if (off || !listed) return 'off';
   if (explicitShadow) active = false;
@@ -876,6 +904,8 @@ function freshState() {
     regret: undefined, regretPins: [], // the regret watch of the last compaction, and the keys it pinned for the next one (regretWatch)
     blockVerdicts: new Map(), blockHeld: new Map(), blockBackground: { busy: false, at: -Infinity, run: undefined, stop: false },
     blockAsk: new Map(), // per session and per block: the failed attempts of the question and when the block may be asked about again (the host process keeps the module for the whole session, so no file is needed)
+    // /cut: the list of the conversation (its digest and groups), the selected group ids, and the plan that the next plugin compaction takes once.
+    cut: undefined, cutSelection: undefined, cutPlan: undefined,
   };
 }
 let session = freshState();
@@ -890,22 +920,208 @@ export const blockedReasonOf = ($, cfg) => blockedReason($, cfg, Date.now(), und
 export const admissionForTests = { admit: admitRequest, giveBack: releaseAdmission, settled: () => session.sharedQueue };
 
 // The variables that decide the mode of the point: readConfig fills them from the settings first, and the gap check below leaves them out.
-const MODE_ENV_KEYS = new Set(['OMC_JEV', 'TYPESAFE_API_KEY', 'OMC_JEV_ENDPOINT']);
+const MODE_ENV_KEYS = new Set(['OMC_JEV', 'OMC_JEV_SESSION_STRICT', 'TYPESAFE_API_KEY', 'OMC_JEV_ENDPOINT']);
 // A variable takes the settings value when the process leaves it unset, or sets a Jev variable (OMC_JEV*) to an empty string. The key is not such a
 // variable: TYPESAFE_API_KEY does not start with OMC_JEV, so a blank key stays blank whatever the endpoint is (the same rule as jevEnvironment in
 // src/hooks/jev/live-state.ts, which takes the settings value for every other blank Jev variable).
 const takesSettingsValue = (name, value) => value === undefined || (value === '' && name.startsWith('OMC_JEV'));
+// The endpoint profile names, its key slots, its registry file and the shared breaker: hookJevProfile reads them before the mode, so a gap takes the
+// settings' env value first, by the rule of takesSettingsValue.
+const PROFILE_ENV_KEYS = ['OMC_JEV_ENDPOINT_PROFILE', 'OMC_JEV_FALLBACK_PROFILE', 'OMC_ENDPOINT_PROFILES_FILE', 'OMC_ENDPOINT_KEY_1', 'OMC_ENDPOINT_KEY_2', 'OMC_ENDPOINT_KEY_3', 'OMC_ENDPOINT_KEY_4', 'OMC_ENDPOINT_KEY_5', 'OMC_ENDPOINT_KEY_6', 'OMC_ENDPOINT_KEY_7', 'OMC_ENDPOINT_KEY_8', 'OMC_JEV_BREAKER', 'OMC_JEV_BREAKER_DIR'];
 
 // Configuration from the process environment, with the settings' env as a fallback for a host that did
 // not put it into its environment. $.env.get takes literal names only. Without a state directory
 // nothing is written.
+// The endpoint profile of OMC_JEV_ENDPOINT_PROFILE, and the fallback of OMC_JEV_FALLBACK_PROFILE while the shared breaker
+// of the primary endpoint is open. Mirror of scripts/lib/jev-profile.mjs: this module imports no other file, so the selection is
+// copied here, and src/__tests__/jev-endpoint-profile.test.mjs pins both to the same answers.
+const JEV_PROFILE_PRESETS = { openrouter: 'https://openrouter.ai/api/v1', gemini: 'https://generativelanguage.googleapis.com/v1beta/openai', ollama: 'http://127.0.0.1:11434/v1', lmstudio: 'http://127.0.0.1:1234/v1', vllm: 'http://127.0.0.1:8000/v1' };
+const nonBlank = (value) => String(value ?? '').trim() !== '';
+
+// Strips the comments of a JSONC text (the rule of stripJsoncComments in scripts/provider/lib/profile.cjs).
+function stripJsoncText(content) {
+  let out = '';
+  let i = content.charCodeAt(0) === 0xfeff ? 1 : 0;
+  while (i < content.length) {
+    if (content[i] === '/' && content[i + 1] === '/') {
+      while (i < content.length && content[i] !== '\n') i++;
+    } else if (content[i] === '/' && content[i + 1] === '*') {
+      const end = content.indexOf('*/', i + 2);
+      if (end < 0) throw new SyntaxError('Unterminated JSONC block comment');
+      i = end + 2;
+      out += ' ';
+    } else if (content[i] === '"') {
+      let j = i + 1;
+      while (j < content.length && content[j] !== '"') j += content[j] === '\\' ? 2 : 1;
+      out += content.slice(i, j + 1);
+      i = j + 1;
+    } else {
+      out += content[i++];
+    }
+  }
+  return out;
+}
+
+// The keys a profile may send, by the rule of keysFor in scripts/lib/endpoint-profiles.mjs.
+function jevKeysFor(profile, env, role) {
+  const valueAt = (slot) => {
+    const value = String(env[`OMC_ENDPOINT_KEY_${slot}`] ?? '').trim();
+    return value ? { slot, value } : null;
+  };
+  if (profile.keySlots === null) {
+    // The loopback address comes first, as in keysFor: an ambiguous pool is not an error for it.
+    if (role === 'fallback' || isLoopbackJevEndpoint(profile.baseUrl)) return [];
+    const all = [];
+    for (let slot = 1; slot <= 8; slot += 1) {
+      const key = valueAt(slot);
+      if (key) all.push(key);
+    }
+    if (all.length >= 2) throw Object.assign(new Error('ambiguous keys'), { code: 'key_pool_ambiguous' });
+    return all;
+  }
+  if (isLoopbackJevEndpoint(profile.baseUrl)) return [];
+  return profile.keySlots.map(valueAt).filter(Boolean);
+}
+
+const JEV_PROFILE_KINDS = ['openai-chat', 'jev'];
+const JEV_PROFILE_KEY_SLOTS = 8;
+const JEV_PROFILE_LOOPBACK_NAMES = new Set(['127.0.0.1', 'localhost', '[::1]']);
+// The field rules of resolveProfile in scripts/lib/endpoint-profiles.mjs: extraBody carries no key or request field, batchSize is 1 to 32.
+const JEV_PROFILE_MAX_BATCH = 32;
+const JEV_PROFILE_CREDENTIAL_KEY = /key|token|secret|authorization/i;
+const JEV_PROFILE_REQUEST_FIELDS = new Set(['model', 'models', 'messages', 'stream', 'max_tokens', 'max_completion_tokens']);
+
+// The address rule of checkBaseUrl in scripts/lib/endpoint-profiles.mjs: https, or http on a loopback name; no user info.
+function jevBaseUrl(text) {
+  const url = new URL(text);
+  if (url.username || url.password) throw new Error('baseUrl carries user info');
+  if (url.protocol !== 'https:' && !(url.protocol === 'http:' && JEV_PROFILE_LOOPBACK_NAMES.has(url.hostname))) {
+    throw new Error('baseUrl must be https, or http on a loopback name');
+  }
+  return text.replace(/\/+$/, '');
+}
+
+// One named profile of a registry text, reduced to the fields the selection reads. The rules of parseEndpointRegistry in
+// scripts/lib/endpoint-profiles.mjs are applied in the same order to the fields that decide the selection, so a profile the
+// scripts refuse is refused here too (registry_invalid). Null when the name is not defined.
+function jevRegistryProfile(text, name) {
+  const doc = JSON.parse(stripJsoncText(text));
+  if (!doc || typeof doc !== 'object' || !doc.profiles || typeof doc.profiles !== 'object' || !Object.hasOwn(doc.profiles, name)) return null;
+  const raw = doc.profiles[name];
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) throw new Error('profile must be an object');
+  const kind = raw.kind ?? 'openai-chat';
+  if (!JEV_PROFILE_KINDS.includes(kind)) throw new Error('profile kind is unknown');
+  if (raw.preset !== undefined && !Object.hasOwn(JEV_PROFILE_PRESETS, raw.preset)) throw new Error('profile preset is unknown');
+  const address = raw.baseUrl ?? (raw.preset !== undefined ? JEV_PROFILE_PRESETS[raw.preset] : undefined);
+  if (typeof address !== 'string') throw new Error('profile needs baseUrl');
+  const baseUrl = jevBaseUrl(address);
+  const models = Array.isArray(raw.model) ? raw.model : [raw.model];
+  if (models.length === 0 || models.length > 8 || !models.every((m) => typeof m === 'string' && m.trim() !== '')) throw new Error('profile needs model');
+  let keySlots = null;
+  if (raw.keySlots !== undefined) {
+    const ok = Array.isArray(raw.keySlots) && raw.keySlots.length > 0 && raw.keySlots.every((n) => Number.isInteger(n) && n >= 1 && n <= JEV_PROFILE_KEY_SLOTS);
+    if (!ok || new Set(raw.keySlots).size !== raw.keySlots.length) throw new Error('profile keySlots are not unique slots');
+    keySlots = [...raw.keySlots];
+  }
+  const extraBody = raw.extraBody ?? {};
+  if (extraBody === null || typeof extraBody !== 'object' || Array.isArray(extraBody)) throw new Error('profile extraBody must be an object');
+  for (const field of Object.keys(extraBody)) {
+    if (JEV_PROFILE_CREDENTIAL_KEY.test(field) || JEV_PROFILE_REQUEST_FIELDS.has(field)) throw new Error('profile extraBody field is not allowed');
+  }
+  if (raw.reasoningEffort !== undefined && !(typeof raw.reasoningEffort === 'string' && /^[a-z]{1,16}$/.test(raw.reasoningEffort))) throw new Error('profile reasoningEffort is not a word');
+  const batchSize = raw.batchSize ?? 1;
+  if (!Number.isInteger(batchSize) || batchSize < 1 || batchSize > JEV_PROFILE_MAX_BATCH) throw new Error('profile batchSize is out of range');
+  if (raw.remoteOk !== undefined && typeof raw.remoteOk !== 'boolean') throw new Error('profile remoteOk is not a boolean');
+  return { kind, baseUrl, model: models[0], keySlots };
+}
+
+function pickJevProfile(env, registryText, name, role) {
+  if (registryText === undefined) return { reason: 'no_registry' };
+  if (registryText === null) return { reason: 'registry_invalid' };
+  let profile;
+  try {
+    profile = jevRegistryProfile(registryText, name);
+  } catch {
+    return { reason: 'registry_invalid' };
+  }
+  if (!profile) return { reason: 'profile_missing' };
+  if (profile.kind !== 'jev') return { reason: 'profile_kind' };
+  let keys;
+  try {
+    keys = jevKeysFor(profile, env, role);
+  } catch (error) {
+    return { reason: error.code ?? 'key_pool_ambiguous' };
+  }
+  return { endpoint: profile.baseUrl, model: profile.model, key: keys[0]?.value, profile: name };
+}
+
+/** The endpoint, model and key of the Jev requests. Mirror of resolveJevProfile in scripts/lib/jev-profile.mjs. */
+export function resolveJevProfile(env, registryText, breakerOpen) {
+  const base = { endpoint: env.OMC_JEV_ENDPOINT || DEFAULT_ENDPOINT, model: String(env.OMC_JEV_MODEL ?? '').trim() || JEV_MODEL, key: env.TYPESAFE_API_KEY || undefined };
+  const primary = nonBlank(env.OMC_JEV_ENDPOINT_PROFILE) ? String(env.OMC_JEV_ENDPOINT_PROFILE).trim() : undefined;
+  const fallback = nonBlank(env.OMC_JEV_FALLBACK_PROFILE) ? String(env.OMC_JEV_FALLBACK_PROFILE).trim() : undefined;
+  if (!primary && !fallback) return base;
+  let fallbackReason;
+  if (breakerOpen && fallback) {
+    const chosen = pickJevProfile(env, registryText, fallback, 'fallback');
+    if (chosen.profile) return chosen;
+    fallbackReason = chosen.reason;
+  }
+  // With no primary, a fallback that cannot be used is the only named profile: its failure is reported, the default address gets nothing.
+  if (!primary) return fallbackReason ? { ...base, key: undefined, reason: fallbackReason } : base;
+  const chosen = pickJevProfile(env, registryText, primary, 'primary');
+  // A named profile that cannot be used sends no key: the default endpoint must not get the Jev key for a text meant for the profile.
+  return chosen.profile ? chosen : { ...base, key: undefined, reason: chosen.reason };
+}
+
+// The overlay of the chosen profile on the mode's variables (undefined when no profile is chosen). The shared breaker of the
+// primary is read at the scope of the primary endpoint and key, as the resolver script does.
+async function hookJevProfile($, env) {
+  const primaryName = env.OMC_JEV_ENDPOINT_PROFILE;
+  const fallbackName = env.OMC_JEV_FALLBACK_PROFILE;
+  if (!nonBlank(primaryName) && !nonBlank(fallbackName)) return undefined;
+  // The variables the selection reads (the profile names, the key slots, the registry file, the shared breaker) come from readConfig, which fills them
+  // from the process or the settings' env block. XDG_CONFIG_HOME is read from the process only, as the scripts side reads it.
+  const profileEnv = { ...env, XDG_CONFIG_HOME: await $.env.get('XDG_CONFIG_HOME') };
+  // The registry path as scripts/lib/endpoint-profiles.mjs builds it: HOME, else the home directory of the OS (USERPROFILE on Windows).
+  // Without either there is no default file to read, and the selection reports no_registry instead of a path under "undefined".
+  const explicit = String(profileEnv.OMC_ENDPOINT_PROFILES_FILE ?? '').trim();
+  const home = String(profileEnv.HOME ?? '').trim() || (profileEnv.OS === 'Windows_NT' ? String(profileEnv.USERPROFILE ?? '').trim() : '');
+  const configHome = String(profileEnv.XDG_CONFIG_HOME ?? '').trim() || (home ? `${slash(home)}/.config` : '');
+  const path = explicit || (configHome ? `${slash(configHome)}/claude-omc/endpoints.jsonc` : '');
+  // undefined when the file does not exist; null when it exists and cannot be read (a directory, no read permission), which is registry_invalid as in the scripts.
+  let text;
+  try {
+    text = path && (await $.fs.exists(path)) ? String(await $.fs.read(path)) : undefined;
+  } catch {
+    text = path ? null : undefined;
+  }
+  let chosen = resolveJevProfile(profileEnv, text, false);
+  if (nonBlank(fallbackName)) {
+    const home = profileEnv.OS === 'Windows_NT' ? profileEnv.USERPROFILE || profileEnv.HOME : profileEnv.HOME;
+    const primaryEnv = { ...profileEnv, OMC_JEV_ENDPOINT: chosen.endpoint, TYPESAFE_API_KEY: chosen.key ?? '' };
+    const shared = await sharedSettings(primaryEnv, chosen.endpoint, home);
+    if (await readSharedBreaker($, shared, Date.now())) {
+      const fallbackChosen = resolveJevProfile(profileEnv, text, true);
+      // A fallback with no key is not taken (as selectJevProfile): the primary stays, and its open breaker holds the requests back.
+      if (fallbackChosen.reason || fallbackChosen.key || isLoopbackJevEndpoint(fallbackChosen.endpoint)) chosen = fallbackChosen;
+    }
+  }
+  // A profile that cannot be used turns Jev off (the same as jevEnvWithProfile in scripts/lib/jev-profile.mjs).
+  if (chosen.reason) return { OMC_JEV: 'off', TYPESAFE_API_KEY: '' };
+  if (!chosen.profile) return undefined;
+  return { OMC_JEV_ENDPOINT: chosen.endpoint, OMC_JEV_MODEL: chosen.model, TYPESAFE_API_KEY: chosen.key ?? '' };
+}
+
 export async function readConfig($) {
   const env = {
     OMC_JEV: await $.env.get('OMC_JEV'),
+    OMC_JEV_SESSION_STRICT: await $.env.get('OMC_JEV_SESSION_STRICT'),
     TYPESAFE_API_KEY: await $.env.get('TYPESAFE_API_KEY'),
     OMC_JEV_ENDPOINT: await $.env.get('OMC_JEV_ENDPOINT'),
     OMC_JEV_MODEL: await $.env.get('OMC_JEV_MODEL'),
     OMC_JEV_LOG_DIR: await $.env.get('OMC_JEV_LOG_DIR'),
+    OMC_OFF_RECORD: await $.env.get('OMC_OFF_RECORD'),
     OMC_JEV_MAX_REQUESTS: await $.env.get('OMC_JEV_MAX_REQUESTS'),
     OMC_JEV_EXCERPT_CHARS_COMPACTION: await $.env.get('OMC_JEV_EXCERPT_CHARS_COMPACTION'),
     OMC_JEV_COMPACT_AT_PERCENT: await $.env.get('OMC_JEV_COMPACT_AT_PERCENT'),
@@ -923,6 +1139,7 @@ export async function readConfig($) {
     OMC_JEV_COMPACT_NOTIFICATIONS: await $.env.get('OMC_JEV_COMPACT_NOTIFICATIONS'),
     OMC_JEV_COMPACT_HOOK_ROWS: await $.env.get('OMC_JEV_COMPACT_HOOK_ROWS'),
     OMC_JEV_COMPACT_SHORT_TAIL: await $.env.get('OMC_JEV_COMPACT_SHORT_TAIL'),
+    OMC_JEV_COMPACT_THINKING_SUMMARY: await $.env.get('OMC_JEV_COMPACT_THINKING_SUMMARY'),
     CLAUDE_CODE_AUTO_COMPACT_WINDOW: await $.env.get('CLAUDE_CODE_AUTO_COMPACT_WINDOW'),
     CLAUDE_CONFIG_DIR: await $.env.get('CLAUDE_CONFIG_DIR'),
     OMC_JEV_COMPACT_PRIVATE_PATHS: await $.env.get('OMC_JEV_COMPACT_PRIVATE_PATHS'),
@@ -964,10 +1181,23 @@ export async function readConfig($) {
     OMC_JEV_BREAKER: await $.env.get('OMC_JEV_BREAKER'),
     OMC_JEV_MAX_RPM: await $.env.get('OMC_JEV_MAX_RPM'),
     OMC_JEV_BREAKER_DIR: await $.env.get('OMC_JEV_BREAKER_DIR'),
+    OMC_JEV_ENDPOINT_PROFILE: await $.env.get('OMC_JEV_ENDPOINT_PROFILE'),
+    OMC_JEV_FALLBACK_PROFILE: await $.env.get('OMC_JEV_FALLBACK_PROFILE'),
+    OMC_ENDPOINT_PROFILES_FILE: await $.env.get('OMC_ENDPOINT_PROFILES_FILE'),
+    OMC_ENDPOINT_KEY_1: await $.env.get('OMC_ENDPOINT_KEY_1'),
+    OMC_ENDPOINT_KEY_2: await $.env.get('OMC_ENDPOINT_KEY_2'),
+    OMC_ENDPOINT_KEY_3: await $.env.get('OMC_ENDPOINT_KEY_3'),
+    OMC_ENDPOINT_KEY_4: await $.env.get('OMC_ENDPOINT_KEY_4'),
+    OMC_ENDPOINT_KEY_5: await $.env.get('OMC_ENDPOINT_KEY_5'),
+    OMC_ENDPOINT_KEY_6: await $.env.get('OMC_ENDPOINT_KEY_6'),
+    OMC_ENDPOINT_KEY_7: await $.env.get('OMC_ENDPOINT_KEY_7'),
+    OMC_ENDPOINT_KEY_8: await $.env.get('OMC_ENDPOINT_KEY_8'),
     OS: await $.env.get('OS'),
     USERPROFILE: await $.env.get('USERPROFILE'),
     HOME: await $.env.get('HOME'),
   };
+  // Whether the process names the registry file itself (see the key slots below).
+  const registryFromProcess = env.OMC_ENDPOINT_PROFILES_FILE !== undefined;
   // The env block of the settings is read at most once per readConfig: both rounds below take their values from the same read, which
   // starts with the deadline of the round that needs it first. A read that fails or runs out of time gives no values, and it is not repeated.
   let settingsRead;
@@ -992,8 +1222,30 @@ export async function readConfig($) {
       for (const name of Object.keys(env)) if (takesSettingsValue(name, env[name]) && typeof fromSettings[name] === 'string') env[name] = fromSettings[name];
     }
   }
+  // The profile's variables are gaps the settings' env fills before the profile is chosen (the same read as the round above, with its 1 s deadline when
+  // it is the first). With Jev off the profile is not read at all.
+  const profileGaps = PROFILE_ENV_KEYS.filter((name) => takesSettingsValue(name, env[name]));
+  if (activation !== 'off' && profileGaps.length) {
+    const fromSettings = await settingsEnv(1000);
+    if (fromSettings) {
+      for (const name of profileGaps) if (typeof fromSettings[name] === 'string') env[name] = fromSettings[name];
+    }
+  }
+  // A registry file from the settings takes the settings' key slots, never the process's: a process key would go to an address the user did
+  // not set. Without a settings value a slot stays unset.
+  if (!registryFromProcess && env.OMC_ENDPOINT_PROFILES_FILE !== undefined) {
+    const fromSettings = await settingsEnv(1000);
+    for (const name of PROFILE_ENV_KEYS) {
+      if (name.startsWith('OMC_ENDPOINT_KEY_')) env[name] = typeof fromSettings?.[name] === 'string' ? fromSettings[name] : undefined;
+    }
+  }
+  // The endpoint profile (OMC_JEV_ENDPOINT_PROFILE, OMC_JEV_FALLBACK_PROFILE) replaces the address, model and key before the mode is read.
+  // With Jev off it is not read at all: no registry file and no shared breaker. The mode is read after the settings' fill, so an off from the
+  // settings counts too; an unset or blank OMC_JEV is off (pointMode), so it is not read either.
+  const filledMode = String(env.OMC_JEV ?? '').trim();
+  if (filledMode && filledMode !== 'off') Object.assign(env, await hookJevProfile($, env));
   // Short-circuit: if mode is 'off' after filling from settings, don't read the other settings.
-  const mode = pointMode(env.OMC_JEV, env.TYPESAFE_API_KEY, env.OMC_JEV_ENDPOINT || DEFAULT_ENDPOINT);
+  const mode = pointMode(env.OMC_JEV, env.TYPESAFE_API_KEY, env.OMC_JEV_ENDPOINT || DEFAULT_ENDPOINT, String(env.OMC_JEV_SESSION_STRICT ?? '').trim() === '1');
   // Every other variable that is a gap (the options of the stages, the breaker and the shared request limit) is read from the settings too, also when
   // the mode stands in the process environment: the first read may have been skipped for them. The mode's variables are not refilled here.
   const gaps = Object.keys(env).filter((name) => takesSettingsValue(name, env[name]) && !MODE_ENV_KEYS.has(name));
@@ -1044,6 +1296,8 @@ export async function readConfig($) {
     shared: mode === 'off' ? undefined : await sharedSettings(env, endpoint, homeForState),
     spoolDir: stateDir ? `${stateDir}/compaction-spool` : undefined,
     bindingDir: stateDir ? `${stateDir}/compaction-binding` : undefined,
+    // The off-record markers (scripts/lib/off-record-gate.mjs writes them): read only with OMC_OFF_RECORD=1.
+    offRecordDir: String(env.OMC_OFF_RECORD ?? '').trim() === '1' && stateDir ? `${stateDir}/off-record` : undefined,
     maxRequests: positiveInt(env.OMC_JEV_MAX_REQUESTS, 0),
     // OMC_JEV_COMPACT_MAX_PARALLEL: at most this many requests of the module waiting for an answer at once in this process (a positive number; 0, an empty or a wrong value, and no variable all mean no limit, as before it existed).
     maxParallel: positiveInt(env.OMC_JEV_COMPACT_MAX_PARALLEL, 0),
@@ -1129,6 +1383,8 @@ export async function readConfig($) {
     taskState: String(env.OMC_JEV_COMPACT_TASK_STATE ?? '').trim() === '1',
     // Host attachments (off unless 1 or true): the user rows of text lose their handle, so the host's old attachments in their groups do not come back.
     hostAttachments: ['1', 'true'].includes(String(env.OMC_JEV_COMPACT_HOST_ATTACHMENTS ?? '').trim().toLowerCase()),
+    // Thinking summary (off unless 1 or active): any kept thinking runs the built-in summary, as before the kept-thinking rule (a rollback without a source edit).
+    thinkingSummary: ['1', 'active'].includes(String(env.OMC_JEV_COMPACT_THINKING_SUMMARY ?? '').trim().toLowerCase()),
     // Owner tail (off unless active): the newest message of the user and the text of the answers after it stay word for word. The three options act only with it.
     ownerTail: String(env.OMC_JEV_COMPACT_OWNER_TAIL ?? '').trim() === 'active',
     ownerTailCrossSession: crossSessionMode(env.OMC_JEV_COMPACT_OWNER_TAIL_CROSS_SESSION),
@@ -1579,7 +1835,15 @@ async function admitRequest($, cfg, deadline) {
   if (cfg.maxRequests && session.requests >= cfg.maxRequests) return { skip: { mode: 'process-cap' } };
   session.requests++;
   const admission = {};
-  const outcome = cfg.shared ? await sharedStep($, () => admitNow($, cfg.shared, deadline, admission), {}, Math.min(SHARED_OP_MS, deadline - Date.now())) : {};
+  let outcome = {};
+  if (cfg.shared) {
+    const remaining = deadline - Date.now();
+    const expired = { expired: true };
+    const step = await sharedStep($, () => admitNow($, cfg.shared, deadline, admission), expired, Math.min(SHARED_OP_MS, remaining));
+    // A step bounded by the decision deadline that expires reached that deadline even when its timer fires a millisecond
+    // early: no request may go out without its admission. A step that used its full SHARED_OP_MS budget still fails open.
+    outcome = step === expired ? (remaining <= SHARED_OP_MS ? { skip: { mode: 'deadline' } } : {}) : step;
+  }
   // The deadline comes first: a refusal of the shared step that is answered after the deadline has passed is a deadline, so decide falls back to the timeout.
   const skip = Date.now() >= deadline ? { mode: 'deadline' } : outcome.skip;
   if (skip) {
@@ -1636,6 +1900,15 @@ async function sessionIdOf($) {
   return typeof read.value === 'string' ? read.value : undefined;
 }
 
+// Whether the session is off-record (OMC_OFF_RECORD=1 and its marker exists): then nothing of it is sent. Fails closed: a session
+// that cannot be named, or a check that throws, counts as off-record. The marker is read through the host's exists().
+async function offRecordSession($, cfg) {
+  if (!cfg.offRecordDir) return false;
+  const sessionId = await sessionIdOf($);
+  if (!sessionId) return true;
+  try { return await $.fs.exists(`${cfg.offRecordDir}/${safeName(sessionId)}`); } catch { return true; }
+}
+
 // No request goes out: paused after a failure, breaker open, OMC_JEV_MAX_REQUESTS used up, the
 // shared breaker open, or RPM capacity exhausted.
 async function blockedReason($, cfg, now, agentId) {
@@ -1679,12 +1952,32 @@ const PATH_ESCAPE = /(?<!\\)\\+u([0-9a-fA-F]{4})|%(?:[0-7][0-9a-fA-F]|(?:[cC][2-
 const PATH_DECODE_MAX = 4194304;
 const pathEscape = (all, code) => (code !== undefined ? String.fromCharCode(parseInt(code, 16)) : decodeURIComponent(all));
 
+// The forms of a list: each entry and the drive forms driveForms derives from it. The directory readers (privateEntry, relativeTails,
+// prefixes, edge) compare these; a form is a start of a directory or a part of a path, so they need no boundary of their own.
+const pathForms = (privatePaths) => privatePaths.flatMap((p) => driveForms(p));
+// A listed path as the user wrote it is compared as it always was: a plain match. The forms derived from its drive letter are
+// found with the one boundary and right end of jev-mask.mjs (derivedFormSource), the same the path mask reads. The text is read
+// with every run of slashes and backslashes as one slash.
+const derivedMatchers = new Map();
+function derivedNamed(v, q) {
+  let re = derivedMatchers.get(q);
+  if (re === undefined) {
+    re = new RegExp(derivedFormSource(q), 'u');
+    derivedMatchers.set(q, re);
+  }
+  return re.test(v);
+}
+function namesForm(v, p) {
+  if (v.includes(p)) return true;
+  return driveForms(p).slice(1).some((q) => derivedNamed(v, q));
+}
+
 function namesPrivatePath(value, privatePaths) {
   if (!privatePaths.length) return false;
   // Every run of slashes and backslashes as one slash: a Windows path, its JSON form (C:\\Users\\x), an escaped
   // slash (\/home\/u) and a doubled slash all compare equal to the private path (linear, unlike slash()).
   const text = String(value);
-  const names = (s) => { const v = s.replace(/[\\/]+/g, '/').toLowerCase(); return privatePaths.some((p) => v.includes(p)); };
+  const names = (s) => { const v = s.replace(/[\\/]+/g, '/').toLowerCase(); return privatePaths.some((p) => namesForm(v, p)); };
   if (names(text)) return true;
   // The text as written first, then with its escapes read: a path may hold what looks like an escape (`C:\data\ubeef`).
   if (!text.includes('%') && !text.includes('\\u')) return false;
@@ -1720,7 +2013,7 @@ export function sentInputJson(input, privatePaths, keep) {
 function anySecretPath(input, privatePaths) {
   let seen = 0;
   const parts = [];
-  const edge = JOIN_EDGE_CHARS + Math.max(0, ...privatePaths.map((p) => p.length));
+  const edge = JOIN_EDGE_CHARS + Math.max(0, ...pathForms(privatePaths).map((p) => p.length));
   // A key is a first part only (a directory as a key); as a second part a field name would make `.ssh/<field>`.
   const named = (text, key) => {
     if (namesSecretPath(text, privatePaths)) return true;
@@ -1740,7 +2033,7 @@ function anySecretPath(input, privatePaths) {
   };
   if (walk(input, 0)) return true;
   // A private path cut at one of its slashes: the end of a string that is its first part.
-  const prefixes = privatePaths.flatMap((p) => [...p.matchAll(/(?<=.)\//g)].map((m) => p.slice(0, m.index)));
+  const prefixes = pathForms(privatePaths).flatMap((p) => [...p.matchAll(/(?<=.)\//g)].map((m) => p.slice(0, m.index)));
   const wantsChild = (end) => prefixes.length > 0 && prefixes.some((x) => end.toLowerCase().endsWith(x));
   const endOf = (a) => (a.last.startsWith('/') ? a.last : `/${a.last}`).replace(/\/$/, '');
   let joins = 0;
@@ -2018,7 +2311,7 @@ const undriven = (path) => path.replace(/^(?:[a-z]:|(?:\/mnt)?\/[a-z](?=\/))/, '
 const privateEntry = (dir, privatePaths) => {
   const v = dir.replace(/[\\/]+/g, '/').toLowerCase();
   const starts = [v, undriven(v)];
-  return privatePaths.find((p) => !p || (isAbsolutePath(p) ? starts.some((x) => x === p || x.startsWith(`${p}/`)) : `/${v}/`.includes(`/${p}/`)));
+  return pathForms(privatePaths).find((p) => !p || (isAbsolutePath(p) ? starts.some((x) => x === p || x.startsWith(`${p}/`)) : `/${v}/`.includes(`/${p}/`)));
 };
 // A path as the entries are kept (one slash for a run of slashes and backslashes, lower case), a leading ~, $HOME or $env:USERPROFILE as the home directory.
 // A UNC share (\\server\share) keeps its two leading slashes, so that resolvePath can keep its root; privateEntry reads it with one. The provider that
@@ -2059,7 +2352,7 @@ function relativeTails(dir, privatePaths) {
   // The start of an entry from a root is the whole of `dir` (the slash that opens such an entry stands for the root alone); that of another entry ends it,
   // by whole segments.
   const bare = undriven(dir);
-  for (const p of privatePaths) for (let k = p.indexOf('/'); k >= 0; k = p.indexOf('/', k + 1)) {
+  for (const p of pathForms(privatePaths)) for (let k = p.indexOf('/'); k >= 0; k = p.indexOf('/', k + 1)) {
     const head = p.slice(0, k);
     if (dir === head || bare === head || (!isAbsolutePath(p) && dir.endsWith(`/${head}`))) tails.push([p.slice(k + 1), p]);
   }
@@ -4451,12 +4744,14 @@ async function drainJevUsage(record, pending, scoring = true, withCosts = false)
   for (const s of still) pending.slots.delete(s);
 }
 
-// Score 0-1 from an answer on the four levels (0-3), else undefined.
+// Score 0-1 from an answer on the four levels (0-3), else undefined. An answer the local server marked truncated has no score.
 function scoreOf(answer) {
   const max = COMPACTION_HOOK.main.criteria.length - 1;
   const s = answerScore(answer, 0, max);
   return s === undefined ? undefined : s / max;
 }
+// The score of one answer, for the tests of the truncated mark.
+export const scoreOfAnswer = (answer) => scoreOf(answer);
 
 // Every record names the module this process loaded: module_rev is the sha256 of the module file (the digest sha256sum prints), read
 // once per process through $.fs from the module's own URL, else from CLAUDE_PLUGIN_ROOT/hooks; null when neither can be read. A running
@@ -4533,10 +4828,128 @@ async function* firstRequest($, e, next) {
   return result;
 }
 
-// session.start: keeps the directory the session starts in; the first one is kept.
-function sessionStart($, e, next) {
+// session.start: keeps the directory the session starts in; the first one is kept. With OMC_CUT_COMMAND=1 it also registers /cut with the host.
+async function sessionStart($, e, next) {
   session.startCwd ??= e?.cwd;
+  try {
+    if ((await $.env.get('OMC_CUT_COMMAND')) === '1') $.command.register({ name: 'cut', description: 'Remove message groups from context', argumentHint: 'list | <n>[-<m>][,<n>...] | confirm | clear' });
+  } catch { /* no command API: /cut stays out */ }
   return next(e);
+}
+
+// Any compaction of the main loop that actually replaced the messages, this module's or the built-in summary, arms the own threshold's growth gate
+// again (ownThreshold). A skip leaves the context as it was, so the gate stays as it was too. The same holds for the measurement still waiting for the
+// request after an earlier compaction of this module: it ends only when the messages were really replaced.
+function armGrowthGate(e, out) {
+  if (e.agentId === undefined && !out?.skip) { session.growthArmed = true; session.growthBase = undefined; session.skipBase = undefined; session.pendingAfter = undefined; session.regret = undefined; }
+  return out;
+}
+
+// /cut (OMC_CUT_COMMAND=1). The selection is numbered from the list of the conversation's message groups, and the list keeps its digest: a selection
+// made on a changed conversation is stale. The `confirm` runs the plugin's compaction (cutCompaction) with the selected groups as the plan.
+const CUT_USAGE = 'usage: /cut list | <n>[-<m>][,<n>...] | confirm | clear';
+const CUT_STALE = 'stale: run /cut list';
+
+// The numbers of a selection such as `2-3,5`, each within the list of `count` groups; { error } when the text is not a selection.
+function parseCutSelection(text, count) {
+  const ids = new Set();
+  for (const part of text.split(',')) {
+    const match = /^\s*(\d+)(?:\s*-\s*(\d+))?\s*$/.exec(part);
+    if (!match) return { error: CUT_USAGE };
+    const from = Number(match[1]);
+    const to = match[2] === undefined ? from : Number(match[2]);
+    if (to < from) return { error: CUT_USAGE };
+    for (let n = from; n <= to; n++) {
+      if (n < 1 || n > count) return { error: `no group ${n}` };
+      ids.add(n);
+    }
+  }
+  return { ids: [...ids].sort((a, b) => a - b) };
+}
+
+// The host's command.run event for `cut`. The filter of `on` is a hint only: the handler checks the command name and the switch itself and passes
+// everything else on to the next handler (with the switch unset, /cut is not ours at all). The host's shapes of the event (the command name with or
+// without a leading slash, the args as one string or as an array of words) are read as the same command; the contract itself is not documented by the host.
+async function cutCommand($, e, next) {
+  let on = false;
+  try { on = (await $.env.get('OMC_CUT_COMMAND')) === '1'; } catch { on = false; }
+  if (!on || String(e?.command ?? '').replace(/^\/+/, '') !== 'cut') return next(e);
+  const reply = (text) => ({ text, isTextDisplayOnly: true });
+  let messages;
+  try { messages = await $.session.messages(); } catch { messages = undefined; }
+  if (!Array.isArray(messages)) return reply('cut: the conversation could not be read');
+  const groups = messageGroups(messages);
+  const digest = await groupsDigest(groups);
+  const args = (Array.isArray(e?.args) ? e.args.map(String).join(',') : String(e?.args ?? '')).trim();
+  const current = session.cut !== undefined && session.cut.digest === digest;
+  if (args === 'list') {
+    session.cut = { digest, groups };
+    session.cutSelection = undefined;
+    return reply(groups.length ? groups.map((g) => `${g.id}. ${g.chars} chars${g.kind === 'locked' ? ' (locked)' : ''}: ${g.preview}`).join('\n') : 'no message groups');
+  }
+  if (args === 'clear') {
+    session.cutSelection = undefined;
+    return reply('selection cleared');
+  }
+  if (args === 'confirm') {
+    const selected = session.cutSelection ?? [];
+    session.cutSelection = undefined;
+    if (selected.length === 0) return reply('nothing selected');
+    const chosen = groups.filter((g) => selected.includes(g.id));
+    if (!current || chosen.length !== selected.length || chosen.some((g) => g.kind !== 'free')) return reply(CUT_STALE);
+    const ids = chosen.map((g) => g.id);
+    session.cutPlan = { groups: chosen.map((g) => ({ id: g.id, from: g.from, to: g.to, preview: g.preview, chars: g.chars })) };
+    let done;
+    try {
+      done = await $.session.compact();
+    } catch {
+      return reply('cut failed');
+    } finally {
+      session.cutPlan = undefined;
+    }
+    return reply(typeof done?.skip === 'string' ? `cut refused: ${done.skip}` : `cut requested: groups ${ids.join(', ')}`);
+  }
+  if (!/^[\d\s,-]+$/.test(args)) return reply(CUT_USAGE);
+  if (!session.cut) return reply(CUT_STALE);
+  const parsed = parseCutSelection(args, session.cut.groups.length);
+  if (parsed.error) return reply(parsed.error);
+  if (!current) {
+    session.cutSelection = undefined;
+    return reply(CUT_STALE);
+  }
+  const locked = parsed.ids.find((id) => session.cut.groups[id - 1].kind !== 'free');
+  if (locked !== undefined) return reply(`group ${locked} is locked and cannot be cut`);
+  session.cutSelection = parsed.ids;
+  return reply(`selected: ${parsed.ids.join(', ')} (run confirm to remove them)`);
+}
+
+// The compaction a confirmed /cut asks for (trigger plugin, main loop): the selected groups are removed from the messages it was given and the rest is
+// returned. Nothing else runs: no request to Jev, no built-in summary, no owner check, because the removal is the user's own decision. Groups that no
+// longer match the plan cut nothing.
+async function cutCompaction($, e, plan) {
+  const messages = Array.isArray(e.messages) ? e.messages : [];
+  const groups = messageGroups(messages);
+  const matches = plan.groups.every((want) => {
+    const now = groups.find((g) => g.id === want.id);
+    return now !== undefined && now.kind === 'free' && now.from === want.from && now.to === want.to && now.preview === want.preview;
+  });
+  const drop = new Set();
+  if (matches) for (const want of plan.groups) for (let i = want.from; i <= want.to; i++) drop.add(i);
+  const out = matches ? { messages: messages.filter((_, i) => !drop.has(i)) } : { skip: 'cut: the selection no longer matches' };
+  armGrowthGate(e, out);
+  let sessionId;
+  try { sessionId = await $.session.id(); } catch { sessionId = undefined; }
+  let cfg;
+  try { cfg = await readConfig($); } catch { cfg = undefined; }
+  // With the compaction point off no SessionStart reads the spool (afterSessionStart returns at once), so the record would stay there for good: none is written.
+  if (cfg && cfg.mode !== 'off') {
+    await writeRecord($, cfg, {
+      ts: isoNow(), point: POINT, event: 'cut', session_id: sessionId ?? null, agent_id: null, trigger: e.trigger,
+      result: matches ? 'cut' : 'skipped', cut_groups: plan.groups.map((g) => g.id), messages_before: messages.length,
+      messages_after: matches ? out.messages.length : messages.length, chars_removed: matches ? plan.groups.reduce((sum, g) => sum + g.chars, 0) : 0,
+    });
+  }
+  return out;
 }
 
 // OMC_JEV_COMPACT_REGRET: `shadow` or `active` (case and surrounding spaces do not matter); any other value is off.
@@ -4810,7 +5223,7 @@ async function keepBinding($, cfg, record, messages) {
       return text;
     }
     if (!cfg.bindingDir || !record.session_id) return '';
-    const path = `${cfg.bindingDir}/${safeName(record.session_id)}--${record.agent_id ? safeName(record.agent_id) : 'main'}.json`;
+    const path = `${cfg.bindingDir}/${safeName(record.session_id)}.${record.agent_id ? safeName(record.agent_id) : 'main'}.json`; // the reader's bindingPath in scripts/lib/jev-compaction-state.mjs
     const settled = await withDeadline($, $.fs.write(path, JSON.stringify({ ts: record.ts, blocks })), HOST_MS);
     if ('value' in settled) record.binding_saved = blocks.length;
   } catch { /* the summary runs without the file */ }
@@ -5857,7 +6270,7 @@ const jsonBytes = (text) => (text ? utf8Bytes(JSON.stringify(text)) : 0);
 // `shared` the wording and the levels stand once in the state of a request (`block_assessment`) and the question of a block names the block and the short names of the levels.
 const BLOCK_LEVEL_NAMES = COMPACTION_HOOK.blocks.levels.map((what) => what.split(':')[0]);
 const sharedWording = (text) => text.replace(/\bthe block\b/, 'the block named in the question');
-function blockQuestion(name, mode = 'full') {
+export function blockQuestion(name, mode = 'full') {
   if (mode === 'shared') return { type: 'score', instructions: COMPACTION_HOOK.blocks.sharedInstructionsTemplate.replaceAll('<NAME>', () => name), criteria: BLOCK_LEVEL_NAMES };
   return {
     type: 'score',
@@ -6388,6 +6801,7 @@ async function fillBeforeCompaction($, cfg, messages) {
 async function backgroundBlockVerdicts($, cfg) {
   const state = session.blockBackground;
   if (state.busy || Date.now() - state.at < BLOCK_BACKGROUND_GAP_MS) return;
+  if (await offRecordSession($, cfg)) return;
   state.busy = true;
   state.stop = false;
   state.at = Date.now();
@@ -7900,6 +8314,7 @@ async function decide($, e, cfg, record, started, pending, regretPins = []) {
   // keptThinking > 0 restores the earlier rule.
   const keptThinking = messages.filter((m, i) => i >= keepFrom && m.role === 'assistant' && m.handle && !m.text && !(m.toolUses || []).length).length;
   record.kept_thinking = keptThinking;
+  if (cfg.thinkingSummary && keptThinking > 0) return { fallback: 'thinking_in_tail' };
   if (tailRedacted(messages, api, keepFrom)) return { fallback: 'thinking_in_tail' };
   // The host restores a delivery after a row that keeps its handle, but a result row that is rebuilt carries it as
   // text, which would split the kept message: the summary runs instead.
@@ -8644,7 +9059,6 @@ async function checkpointRun($, e, cfg, record, decision) {
     return decision;
   };
   if (!CHECKPOINT_TRIGGERS.includes(e.trigger) || e.agentId !== undefined) return fail('trigger');
-  if (typeof $.model?.complete !== 'function') return fail('no_model_api');
   if (session.checkpointTurn !== undefined && session.turnCount - session.checkpointTurn < MIN_TURNS_BETWEEN) return fail('too_soon');
   // The protected rows of the owner tail are not part of any cut: the checkpoint leaves the tail as the summary would not.
   if (record.owner_tail_applied === true) return fail('owner_tail');
@@ -8719,6 +9133,12 @@ async function checkpointRun($, e, cfg, record, decision) {
   return { messages: built, before: record.chars_before, after, predicted, tokensBefore: tokens.tokens, tokensAfter: predicted, followed };
 }
 async function compact($, e, next) {
+  // A /cut the user confirmed (cutCommand) is taken by the plugin's own compaction, once. Any other compaction leaves the plan for it.
+  if (session.cutPlan && e.trigger === 'plugin' && e.agentId === undefined) {
+    const plan = session.cutPlan;
+    session.cutPlan = undefined;
+    return cutCompaction($, e, plan);
+  }
   // The point is off or its configuration unreadable: the built-in summary runs. One that replaces the messages of the main loop also ends the
   // wait for the measurement of an earlier compaction of this module, or the next request would be measured against that one.
   const passThrough = async () => {
@@ -8729,18 +9149,12 @@ async function compact($, e, next) {
   let cfg;
   try { cfg = await readConfig($); } catch { return passThrough(); }
   if (cfg.mode === 'off') return passThrough();
+  // An off-record session sends nothing and leaves no record: the event passes on as with the point off.
+  if (await offRecordSession($, cfg)) return passThrough();
   // An active point replaces the summary, so a summary computed ahead of time would be wasted; while
   // the breaker is open the summary will run, so the host may compute it ahead.
   if (e.trigger === 'precompute') return cfg.mode === 'active' && !(await blockedReason($, cfg, Date.now(), e.agentId)) ? { skip: 'jev-compaction replaces the summary' } : next(e);
   const started = Date.now();
-  // Any compaction of the main loop that actually replaced the messages, this module's or the built-in
-  // summary, arms the own threshold's growth gate again (ownThreshold). A skip leaves the context as it
-  // was, so the gate stays as it was too. The same holds for the measurement still waiting for the request after an earlier compaction
-  // of this module: it ends only when the messages were really replaced.
-  const armGrowthGate = (out) => {
-    if (e.agentId === undefined && !out?.skip) { session.growthArmed = true; session.growthBase = undefined; session.skipBase = undefined; session.pendingAfter = undefined; session.regret = undefined; }
-    return out;
-  };
   session.compacting++;
   try {
     let sessionId;
@@ -8808,7 +9222,7 @@ async function compact($, e, next) {
     if (decision.fallback || cfg.mode !== 'active') {
       // The summary of the host replaces the transcript the private paths are read through: the calls held for a copy are read before it runs.
       const copies = cfg.privatePaths.length ? await copiesBeforeSummary($, e, cfg).catch(() => undefined) : undefined;
-      let out = armGrowthGate(await next(e));
+      let out = armGrowthGate(e, await next(e));
       // BINDING_INLINE: the owner's prohibitions follow the summary's messages as a user row; a summary that skips leaves the context as it was, so no row.
       if (bindingText && Array.isArray(out?.messages) && !out.skip) out = { ...out, messages: [...out.messages, { role: 'user', text: bindingText, toolUses: [] }] };
       if (copies && !out?.skip) {
@@ -8823,7 +9237,7 @@ async function compact($, e, next) {
     if (cfg.toast) { try { $.ui.toast(`Jev compaction: ${decision.before} -> ${decision.after} chars`); } catch { /* optional */ } }
     // Host handoff (OMC_JEV_COMPACT_HOST_HANDOFF=1, opt-in with caution): the host also gets the tokens before and after this compaction. The
     // host's contract for these keys is not documented in this repository, so the switch is off by default. Off, it gets the messages only.
-    const installed = armGrowthGate(cfg.handoff && decision.tokensAfter !== undefined ? { messages: decision.messages, tokensBefore: decision.tokensBefore, tokensAfter: decision.tokensAfter } : { messages: decision.messages });
+    const installed = armGrowthGate(e, cfg.handoff && decision.tokensAfter !== undefined ? { messages: decision.messages, tokensBefore: decision.tokensBefore, tokensAfter: decision.tokensAfter } : { messages: decision.messages });
     // The measurement of this compaction replaces any still waiting for an earlier one (armGrowthGate cleared it).
     if (e.agentId === undefined && record.session_id) session.pendingAfter = { cfg, ts: record.ts, sessionId: record.session_id, charsAfter: decision.after, predicted: decision.predicted };
     armRegret(cfg, record, decision, e);
@@ -8855,6 +9269,8 @@ async function ownThreshold($, e, next) {
     }
     const cfg = session.cachedConfig;
     if (cfg.mode !== 'active' || cfg.atPercent === undefined || (await blockedReason($, cfg, Date.now(), undefined))) return result;
+    // An off-record session sends nothing: no verdicts, no checkpoint and no request of this threshold (offRecordSession).
+    if (await offRecordSession($, cfg)) return result;
     const usage = await $.session.usage();
     const tokens = usage?.context?.tokens;
     if (!Number.isFinite(tokens) || tokens <= 0) return result;
@@ -9000,6 +9416,7 @@ export function register(on) {
   // A host without the event only loses the measurement.
   try { on('turn.step', firstRequest); } catch { /* no turn.step */ }
   try { on('session.start', sessionStart); } catch { /* no session.start */ }
+  try { on('command.run', { command: 'cut' }, cutCommand); } catch { /* no command.run: /cut stays out */ }
   // Only the five watched tools reach the watch, through the matcher; a host without tool.call only loses the regret records.
   try { on('tool.call', { tool: REGRET_TOOLS }, regretWatch); } catch { /* no tool.call */ }
 }

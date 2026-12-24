@@ -4,12 +4,13 @@
 // away from processes that must use the default provider, and the allow-list that
 // builds a worker's environment from scratch.
 
-const { isAbsolute, join } = require('node:path');
+const { isAbsolute, join, normalize, parse } = require('node:path');
 const { ADVISOR_EVENTS } = require('./vocab.cjs');
 
 const CREDENTIAL_ENV = Object.freeze(['ANTHROPIC_API_KEY', 'ANTHROPIC_AUTH_TOKEN', 'CLAUDE_CODE_OAUTH_TOKEN']);
 const MARKER_ENV = Object.freeze(['OMC_PROVIDER', 'OMC_PROVIDER_SETTINGS_FILE']);
 const FABLE_ENV = 'ANTHROPIC_DEFAULT_FABLE_MODEL';
+const MIN_COMPACT_WINDOW = 100000;
 const PROVIDER_MARKER_RE = /^OMC_PROVIDER(_|$)/;
 
 const TIER_LABEL = { opus: 'Opus', sonnet: 'Sonnet', haiku: 'Haiku' };
@@ -28,10 +29,32 @@ function displayName(profile, tier) {
   return profile.models[tier]?.name ?? `${TIER_LABEL[tier]} (${profile.name || 'provider'})`;
 }
 
+// Context window of a tier: its own resolved window with the catalog switch on, else the profile contextWindow.
+function windowOf(profile, tier) {
+  return profile.windows?.[tier]?.contextWindow ?? profile.contextWindow;
+}
+
+// Compaction window of the session. Both variables apply to every model of the session, so with the catalog switch on they take the smallest
+// window of the tiers: a subagent or /model on a smaller tier then compacts before its own limit. The compaction window is at least 100000. The model
+// window is set too unless the default tier's window is only the profile default (no explicit value, no catalog entry): a hard model window would
+// then be a guess.
+function compactWindowEnv(profile) {
+  if (!profile.windows) return { CLAUDE_CODE_AUTO_COMPACT_WINDOW: String(profile.contextWindow) };
+  // One window for the session: the smallest window of the tiers it uses (fallback tiers count with the profile default), so no tier is sent
+  // more than its model accepts.
+  const window = Math.min(...Object.values(profile.windows).map((tier) => tier.contextWindow));
+  // With a hard window (the default tier's window is known) compaction must start before that window, so the compaction window is the hard window
+  // itself; the minimum of 100000 applies only without a hard window.
+  if (profile.windows[profile.models.default]?.fallback !== true) {
+    return { CLAUDE_CODE_AUTO_COMPACT_WINDOW: String(window), CLAUDE_CODE_MAX_CONTEXT_TOKENS: String(window) };
+  }
+  return { CLAUDE_CODE_AUTO_COMPACT_WINDOW: String(Math.max(MIN_COMPACT_WINDOW, window)) };
+}
+
 function displayDescription(profile, tier) {
   const id = tierEntry(profile, tier).id;
   return profile.models[tier]?.description
-    ?? `${TIER_LABEL[tier]} tier: model ${id} on provider ${profile.name || 'provider'}, context ${profile.contextWindow} tokens, for ${TIER_USE[tier]}.`;
+    ?? `${TIER_LABEL[tier]} tier: model ${id} on provider ${profile.name || 'provider'}, context ${windowOf(profile, tier)} tokens, for ${TIER_USE[tier]}.`;
 }
 
 // Session environment for the given base URL. Credentials, the subagent model and the
@@ -55,7 +78,7 @@ function providerEnv(profile, baseUrl = profile.baseUrl) {
     API_TIMEOUT_MS: String(profile.requestTimeoutMs),
     BASH_DEFAULT_TIMEOUT_MS: shellTimeout,
     BASH_MAX_TIMEOUT_MS: shellTimeout,
-    CLAUDE_CODE_AUTO_COMPACT_WINDOW: String(profile.contextWindow),
+    ...compactWindowEnv(profile),
     CLAUDE_CODE_AUTO_MODE_SERVER: '0',
     CLAUDE_CODE_AUTO_MODE_MODEL: entry('opus').id,
     CLAUDE_CODE_ALWAYS_ENABLE_EFFORT: '1',
@@ -71,6 +94,8 @@ const SAMPLE_PROFILE = Object.freeze({
   baseUrl: 'https://sample.invalid/anthropic',
   models: { default: 'sonnet', opus: { id: 'sample-opus' }, sonnet: { id: 'sample-sonnet' } },
   contextWindow: 1,
+  // Sample with the catalog switch on, so the key set holds the model window variable too.
+  windows: {},
   requestTimeoutMs: 1,
   shellTimeoutMs: 1,
 });
@@ -86,8 +111,10 @@ const HOOK_ENV = Object.freeze([
   'OMC_PROVIDER',
   'OMC_PROVIDER_SETTINGS_FILE',
   'OMC_PROVIDER_STATE_DIR',
+  'OMC_PROVIDER_AGENT_ROLES',
   'OMC_PROVIDER_PROFILES_FILE',
   'OMC_PROVIDER_GUARD',
+  'OMC_PROVIDER_FILE_ROOT_REAL',
   'OMC_PROVIDER_TASK_ID',
   'OMC_PROVIDER_MAX_TOOL_CALLS',
   'OMC_PROVIDER_RESCUE',
@@ -145,8 +172,8 @@ function advisorControls(env, skipped = () => {}) {
 }
 
 // Allow-list for executor environments (built from these names, not by removing known ones).
-const BASE_ENV = Object.freeze(['PATH', 'HOME', 'USER', 'LANG', 'TMPDIR', 'TZ', 'TERM', 'COLORTERM', 'TMUX', 'TMUX_PANE', 'SHELL', 'LOGNAME', 'DISABLE_AUTOUPDATER', 'DISABLE_ERROR_REPORTING']);
-const SESSION_ENV = Object.freeze(['SSH_AUTH_SOCK', 'CLAUDE_CONFIG_DIR', 'XDG_RUNTIME_DIR']);
+const BASE_ENV = Object.freeze(['PATH', 'HOME', 'USER', 'LANG', 'TMPDIR', 'TZ', 'TERM', 'COLORTERM', 'TMUX', 'TMUX_PANE', 'SHELL', 'LOGNAME', 'DISABLE_AUTOUPDATER', 'DISABLE_ERROR_REPORTING', 'OMC_KIRO']);
+const SESSION_ENV = Object.freeze(['SSH_AUTH_SOCK', 'CLAUDE_CONFIG_DIR', 'XDG_RUNTIME_DIR', 'OMC_STATE_DIR']);
 const WORKER_ENV = Object.freeze(['OMC_WORKER_LAUNCH_ATTEMPT_ID', 'OMC_STATE_DIR']);
 const BASE_PREFIXES = Object.freeze(['LC_', 'OMC_TEAM_']);
 const SESSION_PREFIXES = Object.freeze(['OMC_JEV']);
@@ -184,11 +211,16 @@ function executorEnv(env, { explicit = {}, session = false, profile } = {}) {
 }
 
 // The config directory the host loads user settings, transcripts and the user instruction file from, for a process that runs with
-// `env`: CLAUDE_CONFIG_DIR, otherwise .claude under home. This is the one rule for it: the wrapper judges the environment it builds
-// for the child with it (not its own), so the pre-read of the user rules and the child see the same directory, whichever way the
-// variable reached the child (the session allow-list, an envPassthrough name of the profile, or not at all: the default directory).
+// `env`: CLAUDE_CONFIG_DIR, otherwise OMC_CLAUDE_CONFIG_DIR, otherwise .claude under home (the same rule as scripts/lib/config-dir.mjs). This is the one rule
+// for it: the wrapper judges the environment it builds for the child with it (not its own), so the pre-read of the user rules and the child see
+// the same directory, whichever way the variable reached the child (the session allow-list, an envPassthrough name of the profile, or not at all).
+// A leading ~ is the home directory, as in scripts/lib/config-dir.mjs (the same expansion for the wrapper and the child).
 function configDirOf(env, home) {
-  return env.CLAUDE_CONFIG_DIR || join(home, '.claude');
+  const configured = (env.CLAUDE_CONFIG_DIR ?? '').trim() || (env.OMC_CLAUDE_CONFIG_DIR ?? '').trim();
+  if (!configured) return join(home, '.claude');
+  if (configured === '~') return home;
+  if (configured.startsWith('~/') || configured.startsWith('~\\')) return join(home, configured.slice(2));
+  return configured;
 }
 
 // The loopback gateway of the account pool: the session carries OMC_ACCOUNT_POOL=anthropic (set only by the account session starter), the port of
@@ -226,6 +258,49 @@ function isForeignProvider(env) {
   return !isAnthropicUrl(base);
 }
 
+// The keys of the account gateway in an environment: the gateway address, the client token header and the markers of the account session. A child that
+// carries a leased account token takes none of them: the token would go through the gateway or to another address (the default is Anthropic).
+const GATEWAY_ENV = Object.freeze(['ANTHROPIC_BASE_URL', 'ANTHROPIC_CUSTOM_HEADERS', 'OMC_ACCOUNT_POOL', 'OMC_ALLOW_LOOPBACK_PROXY_PORT']);
+
+// The keys of `object` that name one of `names`. On win32 a name matches a variable of any letter case: the environment of Windows is case-insensitive,
+// and a copy of it keeps the case the variable was set with (a settings env block is read the same way).
+function keysNaming(object, names) {
+  const same = process.platform === 'win32' ? (a, b) => a.toUpperCase() === b.toUpperCase() : (a, b) => a === b;
+  return Object.keys(object).filter((key) => names.some((name) => same(name, key)));
+}
+
+// `env` without the gateway keys; the same object when it holds none of them.
+function withoutGatewayEnv(env) {
+  return withoutVariables(env, GATEWAY_ENV);
+}
+
+// `env` without the named variables (the account key variables of a profile); the same object when it holds none of them. A name matches as keysNaming
+// matches it.
+function withoutVariables(env, names) {
+  const present = keysNaming(env, names);
+  if (present.length === 0) return env;
+  const copy = { ...env };
+  for (const key of present) delete copy[key];
+  return copy;
+}
+
+// The CLAUDE_CONFIG_DIR of a child the wrapper starts, as an object to spread into its environment ({} for none). It is set only when CLAUDE_CONFIG_DIR or
+// OMC_CLAUDE_CONFIG_DIR names a directory: Claude Code reads <dir>/.claude.json, while the default ~/.claude reads ~/.claude/.claude.json once the variable
+// is set, which loses the user's MCP servers and project trust. So the default that no variable names is left unset, and so is the default that only
+// OMC_CLAUDE_CONFIG_DIR names.
+// `dir` normalized, without a trailing separator, so one directory compares equal however it is written (a root stays as it is).
+function withoutTrailingSeparator(dir) {
+  const normal = normalize(dir);
+  const root = parse(normal).root;
+  return normal.length > root.length && /[\\/]$/.test(normal) ? normal.slice(0, -1) : normal;
+}
+
+function claudeConfigDirEnvOf(env, home) {
+  const configDir = configDirOf(env, home);
+  if ((env.CLAUDE_CONFIG_DIR ?? '').trim() === '' && withoutTrailingSeparator(configDir) === withoutTrailingSeparator(join(home, '.claude'))) return {};
+  return { CLAUDE_CONFIG_DIR: configDir };
+}
+
 module.exports = {
   providerEnv,
   PROVIDER_ENV_KEYS,
@@ -240,7 +315,11 @@ module.exports = {
   stripOverrides,
   executorEnv,
   configDirOf,
+  claudeConfigDirEnvOf,
   isAccountPoolGateway,
   isAnthropicUrl,
   isForeignProvider,
+  withoutGatewayEnv,
+  withoutVariables,
+  keysNaming,
 };

@@ -472,11 +472,11 @@ function holdsLock(lockPath, token) {
 }
 
 /**
- * Take the lock: its token, or undefined when it stays taken until `deadline`, cannot be created
- * (EACCES, EROFS and the like) or cannot be removed when free (LOCK_REFUSALS_TO_GIVE_UP refusals in a
- * row: at once rather than at the deadline).
+ * Take the lock: its token, or undefined when it stays taken until `deadline`, when its text is written after `killAt`
+ * (the hook kill deadline; then the lock is released), cannot be created (EACCES, EROFS and the like) or cannot be
+ * removed when free (LOCK_REFUSALS_TO_GIVE_UP refusals in a row: at once rather than at the deadline).
  */
-function takeLock(lockPath, deadline) {
+function takeLock(lockPath, deadline, killAt) {
   const token = process.pid.toString(36) + "-" + Math.random().toString(36).slice(2, 10);
   let refused = 0;
   // A removal or a vanished lock is followed by an immediate try, but not twice in a row.
@@ -503,6 +503,12 @@ function takeLock(lockPath, deadline) {
           // It goes stale.
         }
         throw error;
+      }
+      // A write that ended past the hook kill deadline is not used: the caller may be killed any moment now, so the lock is released here.
+      // The wait deadline alone is not a reason to discard a lock that was acquired and written.
+      if (Date.now() >= killAt) {
+        releaseLock(lockPath, token);
+        return undefined;
       }
       return token;
     } catch (error) {
@@ -577,7 +583,7 @@ function openBreaker(settings, seconds, reason, now, scope) {
         // After a write, let a writer without the lock land before the file is read back.
         sleepSync(settleMs);
       }
-      const token = takeLock(lockPath, deadline);
+      const token = takeLock(lockPath, deadline, killAt);
       if (!token) break;
       try {
         const onDisk = readBreakerState(settings);
