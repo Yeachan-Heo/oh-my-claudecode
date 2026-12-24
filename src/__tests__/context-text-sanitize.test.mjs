@@ -391,7 +391,7 @@ function withFixture(fn) {
     return fn(fixture);
   } finally {
     // A background socket writer can still be removing entries on loaded runners.
-    rmSync(fixture.root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+    rmSync(fixture.root, { recursive: true, force: true, maxRetries: 20, retryDelay: 250 });
   }
 }
 

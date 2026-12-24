@@ -36,12 +36,14 @@ import { semanticIndexEnabled } from '../features/semantic-index/config.js';
 import { repoMapTool } from '../tools/repo-map-tools.js';
 import { agentYieldTool } from '../tools/agent-yield-tools.js';
 import { wishCaptureTool } from '../tools/wish-tools.js';
+import { outputTools } from '../tools/output-tools.js';
+import { recallTools } from '../tools/recall-tools.js';
 import { isSharedMemoryEnabled } from '../lib/shared-memory.js';
 import { TOOL_CATEGORIES, type ToolCategory } from '../constants/index.js';
 import { filterDisabledTools, tagCategory } from './disable-tools.js';
 import { OPT_IN_GROUPS } from '../../scripts/lib/tool-groups.mjs';
 import { getCustomTools } from '../tools/custom/state.js';
-import { buildCustomTools, buildOptInTools, type OptInEnv } from '../tools/opt-in-tools.js';
+import { buildCustomTools, buildOptInTools, outputToolsEnabled, type OptInEnv } from '../tools/opt-in-tools.js';
 import { extManagerTools, getExtTools } from './ext-manager.js';
 import { isExtManagerEnabled } from '../installer/mcp-registry.js';
 import { musicGenerateTool, videoGenerateTool } from '../tools/media/tool.js';
@@ -137,6 +139,14 @@ export function buildAllTools(env: OptInEnv = process.env): ToolDef[] {
       : []),
     // Opt-in: the skill MCP tools are registered only when OMC_SKILL_MCP=1 is set when the server starts.
     ...(env.OMC_SKILL_MCP === '1' ? tagCategory(skillMcpTools, TOOL_CATEGORIES.SKILL_MCP) : []),
+    // Opt-in: the output tools are registered with OMC_OUTPUT_INDEX=1 or the sandbox-run group when the server starts.
+    ...(outputToolsEnabled(env)
+      ? tagCategory(outputTools as unknown as ToolDef[], TOOL_CATEGORIES.OUTPUT)
+      : []),
+    // Opt-in: the recall tool is registered only when OMC_RECALL_SEARCH=1 is set when the server starts.
+    ...(env.OMC_RECALL_SEARCH === '1'
+      ? tagCategory(recallTools as unknown as ToolDef[], TOOL_CATEGORIES.RECALL)
+      : []),
     // Opt-in groups (OMC_ENABLE_TOOLS): off unless named.
     ...buildOptInTools(env),
     ...buildCustomTools(env),

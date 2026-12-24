@@ -37,6 +37,8 @@ import { homedir } from 'node:os';
 import { fileURLToPath } from 'node:url';
 import { readStdin } from './lib/stdin.mjs';
 import { resolveSessionStatePathsForHook } from './lib/state-root.mjs';
+import { SANDBOX_TOOL_PATTERN, sandboxRuns } from './lib/sandbox-guard.mjs';
+import { isToolGroupEnabled } from './lib/tool-groups.mjs';
 import {
   preserveBranchTips,
   preserveDirtyWorktree,
@@ -177,11 +179,20 @@ function guardMessage(label, activeMode) {
   return lines.join('\n');
 }
 
-function commandFromPayload(payload) {
-  if (!payload || typeof payload !== 'object') return '';
+// The bash commands of a hook input: the command of a Bash call, or the bash runs of a sandbox call. A sandbox tool of this server is
+// judged only while the sandbox-run group is enabled; a sandbox tool of another server is not ours to judge.
+function commandsFromPayload(payload) {
+  if (!payload || typeof payload !== 'object') return [];
+  const toolName = typeof payload.tool_name === 'string' ? payload.tool_name : '';
+  if (SANDBOX_TOOL_PATTERN.test(toolName)) {
+    if (!isToolGroupEnabled('sandbox-run', process.env.OMC_ENABLE_TOOLS, process.env.OMC_DISABLE_TOOLS)) return [];
+    return sandboxRuns(toolName, payload.tool_input ?? payload.toolInput)
+      .filter((run) => run.language === 'bash' && run.code !== '')
+      .map((run) => run.code);
+  }
   const toolInput = payload.tool_input;
-  if (!toolInput || typeof toolInput !== 'object') return '';
-  return typeof toolInput.command === 'string' ? toolInput.command : '';
+  if (!toolInput || typeof toolInput !== 'object') return [];
+  return typeof toolInput.command === 'string' && toolInput.command !== '' ? [toolInput.command] : [];
 }
 
 async function activeUnattendedMode(directory, sessionId) {
@@ -2619,41 +2630,43 @@ function snapshotTarget(target, directory, cleanLabel) {
   });
 }
 
-async function main() {
+// The verdict on the bash commands of a hook input: { deny } with the text that refuses the first refused command, { note } with the
+// context line of the snapshot that the calls leave, or null. The hook below prints it. A Bash call has one command; a sandbox call
+// (sandbox_run, sandbox_batch of this server) has its bash runs, each judged by the rules of a Bash call, in order.
+export async function guardrailsVerdict(payload) {
   const guard = process.env.OMC_GIT_GUARDRAILS;
   const preserve = preserveModeFromEnv(process.env.OMC_PRESERVE_DIRTY);
   const prFlowRequested = process.env.OMC_TEAM_PR_FLOW === '1';
-  if (guard === '0' && preserve === 'off' && !prFlowRequested) process.exit(0);
+  if (guard === '0' && preserve === 'off' && !prFlowRequested) return null;
 
-  const raw = await readStdin(3000);
-  let payload = null;
-  try {
-    payload = JSON.parse(raw);
-  } catch {
-    process.exit(0);
+  const notes = [];
+  for (const command of commandsFromPayload(payload)) {
+    const verdict = await commandVerdict(command, payload, guard, preserve);
+    if (verdict?.deny) return verdict;
+    if (verdict?.note) notes.push(verdict.note);
   }
+  return notes.length > 0 ? { note: notes.join('\n') } : null;
+}
 
+// The verdict on one bash command of a hook input (see guardrailsVerdict).
+async function commandVerdict(command, payload, guard, preserve) {
   // Blocking requires both a destructive command and an active guard. The
   // command parse is pure and cheap; the mode lookup reads state and runs git,
   // so only pay for it when the command could actually be blocked (#4221).
-  const command = commandFromPayload(payload);
-  if (!command) process.exit(0);
   const data = payload && typeof payload === 'object' ? payload : {};
   const directory = typeof data.cwd === 'string' && data.cwd ? data.cwd : process.cwd();
 
   // The team PR flow is enforced for workers whatever OMC_GIT_GUARDRAILS says.
+  activePrFlow = null;
   const prFlow = prFlowContext(process.env, directory);
   if (prFlow) {
     const reason = prFlowViolation(command, prFlow);
-    if (reason) {
-      process.stderr.write(`${prFlowMessage(reason)}\n`);
-      process.exit(2);
-    }
+    if (reason) return { deny: `${prFlowMessage(reason)}\n` };
     activePrFlow = prFlow;
   }
 
   const target = destructiveCommandLabel(command, directory);
-  if (!target) process.exit(0);
+  if (!target) return null;
   const { label } = target;
 
   let activeMode = null;
@@ -2667,19 +2680,38 @@ async function main() {
     preserve === 'off' || label === LABELS.push || HOOK_LABELS.has(label) ? null : snapshotTarget(target, directory, label === LABELS.clean);
   const incomplete = snapshot !== null && !snapshot.snapshotComplete ? snapshot.incompleteReasons.join(', ') : null;
   if (preserve === 'require' && incomplete !== null) {
-    process.stderr.write(
-      `Git guardrail: blocked "${label}" because its snapshot of the dirty worktree is incomplete (${incomplete}). Free the space or the time, or run it without OMC_PRESERVE_DIRTY=require.\n`,
-    );
-    process.exit(2);
+    return {
+      deny: `Git guardrail: blocked "${label}" because its snapshot of the dirty worktree is incomplete (${incomplete}). Free the space or the time, or run it without OMC_PRESERVE_DIRTY=require.\n`,
+    };
   }
   if (activeMode !== null && guard !== '0') {
     const note = snapshot?.path ? `\n${preservedNote(snapshot)}` : '';
-    process.stderr.write(`${guardMessage(label, activeMode === 'explicit' ? null : activeMode)}${note}\n`);
+    return { deny: `${guardMessage(label, activeMode === 'explicit' ? null : activeMode)}${note}\n` };
+  }
+  return snapshot?.path ? { note: preservedNote(snapshot) } : null;
+}
+
+async function main() {
+  // With the guard off and no snapshot, the hook exits before it reads its input.
+  if (process.env.OMC_GIT_GUARDRAILS === '0' && preserveModeFromEnv(process.env.OMC_PRESERVE_DIRTY) === 'off' && process.env.OMC_TEAM_PR_FLOW !== '1') {
+    process.exit(0);
+  }
+
+  const raw = await readStdin(3000);
+  let payload = null;
+  try {
+    payload = JSON.parse(raw);
+  } catch {
+    process.exit(0);
+  }
+  const verdict = await guardrailsVerdict(payload);
+  if (verdict?.deny) {
+    process.stderr.write(verdict.deny);
     process.exit(2);
   }
-  if (snapshot?.path) {
+  if (verdict?.note) {
     process.stdout.write(
-      `${JSON.stringify({ hookSpecificOutput: { hookEventName: 'PreToolUse', additionalContext: preservedNote(snapshot) } })}\n`,
+      `${JSON.stringify({ hookSpecificOutput: { hookEventName: 'PreToolUse', additionalContext: verdict.note } })}\n`,
     );
   }
   process.exit(0);
