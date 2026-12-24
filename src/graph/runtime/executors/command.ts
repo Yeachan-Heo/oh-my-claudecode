@@ -81,34 +81,28 @@ export function installGraphSignalCleanup(): AbortSignal | undefined {
       process.exit(exitCode);
     }
     let open = children.length;
-    const removalWindow = children.some(([, removeRemnants]) => removeRemnants !== undefined) ? REMOVE_TIMEOUT_MS : 0;
+    // A target child is removed twice (after SIGTERM, and after close), each removal bounded by REMOVE_TIMEOUT_MS.
+    const removalWindow = children.some(([, removeRemnants]) => removeRemnants !== undefined)
+      ? REMOVE_TIMEOUT_MS * 2
+      : 0;
     const hardDeadline = setTimeout(() => process.exit(exitCode), KILL_ESCALATION_MS * 2 + removalWindow);
     for (const [child, removeRemnants] of children) {
       terminateProcessTree(child, "SIGTERM");
       const escalation = setTimeout(() => terminateProcessTree(child, "SIGKILL"), KILL_ESCALATION_MS);
-      // A stopped client leaves its container or pod behind. The removal starts now and is bounded by REMOVE_TIMEOUT_MS.
-      const remnantsRemoved = removeRemnants?.() ?? Promise.resolve<string | undefined>(undefined);
+      // Early removal: the client may not have created its container or pod yet, so the removal after close decides.
+      void removeRemnants?.();
       child.once("close", () => {
-        void remnantsRemoved.then(() => {
-          // The shell closing does not prove that its descendants stopped: one that ignores SIGTERM
-          // and has closed or ignored stdio outlives it. Count the child as done only when its whole
-          // process group is gone; the escalation timer sends SIGKILL to what is left.
-          const settleWhenGroupIsGone = (): boolean => {
-            if (!processGroupExists(child)) {
-              clearTimeout(escalation);
-              open -= 1;
-              if (open === 0) {
-                clearTimeout(hardDeadline);
-                process.exit(exitCode);
-              }
-              return true;
-            }
-            return false;
-          };
-          if (settleWhenGroupIsGone()) return;
-          const poll = setInterval(() => {
-            if (settleWhenGroupIsGone()) clearInterval(poll);
-          }, GROUP_POLL_MS);
+        // The shell closing does not prove that its descendants stopped: one that ignores SIGTERM and has
+        // closed or ignored stdio outlives it. The escalation timer sends SIGKILL to what is left.
+        const groupGone = new Promise<void>((done) => onProcessGroupGone(child, escalation, () => done()));
+        const removed = removeRemnants?.() ?? Promise.resolve<string | undefined>(undefined);
+        // A child counts as done only when its process group is gone and its removal has ended.
+        void Promise.all([groupGone, removed]).then(() => {
+          open -= 1;
+          if (open === 0) {
+            clearTimeout(hardDeadline);
+            process.exit(exitCode);
+          }
         });
       });
     }
@@ -212,6 +206,35 @@ function processGroupExists(child: ChildProcess): boolean {
   }
 }
 
+/**
+ * Calls `onGone` once the child's process group no longer exists, polling every GROUP_POLL_MS. The escalation
+ * timer is cleared at that moment, so it never signals a group that is gone and whose id may be reused.
+ */
+function onProcessGroupGone(
+  child: ChildProcess,
+  escalation: ReturnType<typeof setTimeout> | undefined,
+  onGone: () => void,
+): void {
+  const check = (): boolean => {
+    if (processGroupExists(child)) {
+      return false;
+    }
+    if (escalation !== undefined) {
+      clearTimeout(escalation);
+    }
+    onGone();
+    return true;
+  };
+  if (check()) {
+    return;
+  }
+  const poll = setInterval(() => {
+    if (check()) {
+      clearInterval(poll);
+    }
+  }, GROUP_POLL_MS);
+}
+
 /** How one command attempt starts: the client process, and what a timeout removes beyond that process. */
 interface CommandLaunch {
   /** Starts the client; throws when it cannot be spawned. */
@@ -263,8 +286,8 @@ function startTargetClient(launch: TargetCommandLaunch, env: NodeJS.ProcessEnv):
 }
 
 /**
- * Runs one client process and collects its outcome. A timed-out attempt settles only after the
- * target's own remnants (container or pod) are removed.
+ * Runs one client process and collects its outcome. A timed-out attempt settles only after its process
+ * group is gone and the target's container or pod is removed once the client has closed.
  */
 function runCommandProcess(
   launch: CommandLaunch,
@@ -290,7 +313,6 @@ function runCommandProcess(
     let exitCode: number | null = null;
     let infraError: string | undefined;
     let escalationTimer: ReturnType<typeof setTimeout> | undefined;
-    let remnantsRemoved: Promise<void> | undefined;
     let remnantError: string | undefined;
 
     const settle = (): void => {
@@ -320,7 +342,18 @@ function runCommandProcess(
 
     child.on("close", (code) => {
       exitCode = code;
-      void (remnantsRemoved ?? Promise.resolve()).then(settle);
+      if (!timedOut) {
+        settle();
+        return;
+      }
+      // Settling waits until the process group is gone (the escalation timer is cleared then, so it cannot signal
+      // a group that is gone) and until the removal after close has ended: its result decides remnant_error.
+      const groupGone = new Promise<void>((done) => onProcessGroupGone(child, escalationTimer, () => done()));
+      const removed =
+        launch.removeRemnants?.().then((detail) => {
+          remnantError = detail;
+        }) ?? Promise.resolve();
+      void Promise.all([groupGone, removed]).then(settle);
     });
 
     const timeoutTimer = setTimeout(() => {
@@ -333,9 +366,8 @@ function runCommandProcess(
         // Soft kill refused; escalation below applies the hard kill.
       }
       if (launch.removeRemnants !== undefined) {
-        remnantsRemoved = launch.removeRemnants().then((detail) => {
-          remnantError = detail;
-        });
+        // Early removal: the client may not have created its container or pod yet, so the removal after close decides.
+        void launch.removeRemnants();
       }
       escalationTimer = setTimeout(() => {
         if (!settled) {
@@ -522,7 +554,7 @@ export class CommandNodeExecutor implements NodeExecutor {
       summaryParts.push(`spawn infra error: ${result.infra_error}`);
     }
     summaryParts.push(baseStats);
-    if (this.target !== undefined) {
+    if (this.target !== undefined && this.target.target.kind === "kubernetes") {
       summaryParts.push(
         `${this.target.target.kind} target ${this.target.name}: files written by this node are not copied back`,
       );

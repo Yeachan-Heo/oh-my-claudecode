@@ -49,6 +49,8 @@ let HANG_FLAG = "";
 let KUBECONFIG_LOG = "";
 let ENV_LOG = "";
 let FAIL_FLAG = "";
+let SLOW_FLAG = "";
+let GONE_FLAG = "";
 let counter = 0;
 const savedPath = process.env.PATH;
 
@@ -69,6 +71,10 @@ case " $* " in
     ;;
   *" rm "*|*" delete "*)
     # FAIL_FLAG holds the stderr text of a removal that fails.
+    # SLOW_FLAG: the removal takes longer than the escalation delay.
+    if [ -f "${SLOW_FLAG}" ]; then sleep 7; fi
+    # GONE_FLAG: the first removal finds no container; the flag is removed so the next removal finds the created one.
+    if [ -f "${GONE_FLAG}" ]; then rm -f "${GONE_FLAG}"; echo "Error: no such container: created later" >&2; exit 1; fi
     if [ -s "${FAIL_FLAG}" ]; then cat "${FAIL_FLAG}" >&2; exit 1; fi
     ;;
 esac
@@ -197,6 +203,8 @@ describe.skipIf(!POSIX)("graph execution targets", () => {
     KUBECONFIG_LOG = join(ROOT, "kubeconfig.log");
     ENV_LOG = join(ROOT, "env.log");
     FAIL_FLAG = join(ROOT, "fail");
+    SLOW_FLAG = join(ROOT, "slow");
+    GONE_FLAG = join(ROOT, "gone");
     mkdirSync(BIN, { recursive: true });
     for (const binary of FAKE_BINARIES) {
       writeFileSync(join(BIN, binary), fakeScript());
@@ -220,6 +228,8 @@ describe.skipIf(!POSIX)("graph execution targets", () => {
     process.env.PATH = savedPath;
     rmSync(HANG_FLAG, { force: true });
     rmSync(FAIL_FLAG, { force: true });
+    rmSync(SLOW_FLAG, { force: true });
+    rmSync(GONE_FLAG, { force: true });
     delete process.env.GRAPH_TEST_SECRET;
     delete process.env.CONTAINER_HOST;
     delete process.env.CONTAINER_CONNECTION;
@@ -749,14 +759,85 @@ describe.skipIf(!POSIX)("graph execution targets", () => {
       expect(callsOf("kubectl").some((argv) => argv.includes("delete") && argv.includes(pod))).toBe(true);
     });
 
-    it("says in the result that files written by the node are not copied back", async () => {
+    it("leaves the not-copied-back note out for a docker node, whose workspace it writes into", async () => {
       const fx = fixture();
       addGraphTarget(fx.registry, "box", { kind: "docker", image: "img:1" });
       const resolved = prepareFor(fx, RUN, "box")!;
 
       const output = await executeCommand(resolved, commandDescriptor(RUN, "echo hi"));
 
-      expect(output.output_summary).toContain("not copied back");
+      expect(output.output_summary).not.toContain("not copied back");
+    });
+
+    it("says in the result that files written by a kubernetes node are not copied back", async () => {
+      const fx = fixture();
+      addGraphTarget(fx.registry, "pod", {
+        kind: "kubernetes",
+        image: "img:1",
+        namespace: "team",
+        context: "ctx-a",
+      });
+      const resolved = prepareFor(fx, RUN, "pod")!;
+
+      const output = await executeCommand(resolved, commandDescriptor(RUN, "echo hi"));
+
+      expect(output.output_summary).toContain("files written by this node are not copied back");
+    });
+
+    it("does not SIGKILL a process group that is already gone while a slow removal runs", async () => {
+      const fx = fixture();
+      addGraphTarget(fx.registry, "box", { kind: "docker", image: "img:1" });
+      const resolved = prepareFor(fx, RUN, "box")!;
+      writeFileSync(HANG_FLAG, "");
+      writeFileSync(SLOW_FLAG, "");
+      const realKill = process.kill.bind(process);
+      // The SIGKILL is recorded and swallowed, so a stray one cannot reach a real process group.
+      const kill = vi.spyOn(process, "kill").mockImplementation((pid, signal) =>
+        signal === "SIGKILL" ? true : realKill(pid, signal),
+      );
+      try {
+        const output = await executeCommand(resolved, commandDescriptor(RUN, "sleep 5", 100));
+
+        expect(output.output_summary).toContain("timeout after 100ms");
+        expect(kill.mock.calls.filter(([, signal]) => signal === "SIGKILL")).toEqual([]);
+      } finally {
+        kill.mockRestore();
+      }
+    });
+
+    it("removes the container again after the close, when the first removal found none yet", async () => {
+      const fx = fixture();
+      addGraphTarget(fx.registry, "box", { kind: "docker", image: "img:1" });
+      const resolved = prepareFor(fx, RUN, "box")!;
+      writeFileSync(HANG_FLAG, "");
+      writeFileSync(GONE_FLAG, "");
+
+      const output = await executeCommand(resolved, commandDescriptor(RUN, "sleep 5", 100));
+
+      const run = callsOf("docker").find((argv) => argv[0] === "run")!;
+      const name = run[run.indexOf("--name") + 1]!;
+      // One removal per attempt: the one after SIGTERM found no container, the one after the close removed it.
+      expect(callsOf("docker").filter((argv) => argv[0] === "rm")).toEqual([
+        ["rm", "-f", name],
+        ["rm", "-f", name],
+      ]);
+      expect(output.output_summary).not.toContain("may still be running");
+    });
+
+    it("reports the removal after the close as remnant_error when that removal fails", async () => {
+      const fx = fixture();
+      addGraphTarget(fx.registry, "box", { kind: "docker", image: "img:1" });
+      const resolved = prepareFor(fx, RUN, "box")!;
+      writeFileSync(HANG_FLAG, "");
+      writeFileSync(FAIL_FLAG, "Error response from daemon: removal refused\n");
+
+      const output = await executeCommand(resolved, commandDescriptor(RUN, "sleep 5", 100));
+
+      const run = callsOf("docker").find((argv) => argv[0] === "run")!;
+      const name = run[run.indexOf("--name") + 1]!;
+      expect(callsOf("docker").filter((argv) => argv[0] === "rm")).toHaveLength(2);
+      expect(output.output_summary).toContain(`removing ${name} failed, so it may still be running`);
+      expect(output.output_summary).toContain("removal refused");
     });
   });
 
