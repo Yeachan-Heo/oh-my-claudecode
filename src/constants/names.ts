@@ -65,6 +65,7 @@ export const TOOL_CATEGORIES = {
   DOCUMENT: 'document',
   SKILL_MCP: 'skill-mcp',
   MEM: 'mem',
+  COMPRESS: 'compress',
   STUCK_REPORT: 'stuck-report',
   REVIEW: 'review',
   SECRETS: 'secrets',
