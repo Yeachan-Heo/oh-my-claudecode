@@ -100,7 +100,7 @@ export interface WorkerLaunchConfig {
   role?: string;
   /** Team state root; a guarded worker may write its state there. */
   stateRoot?: string;
-  /** CLI account of the worker; a Codex probe reads the policy from its CLI home. */
+  /** CLI account of the worker; its CLI home holds the Codex policy a probe reads and the MCP servers a read role switches off. */
   cliHome?: CliHome;
   /**
    * Optional pre-validated absolute CLI binary path.
