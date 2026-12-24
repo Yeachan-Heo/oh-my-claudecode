@@ -165,20 +165,18 @@ describe("chat command replies go to the platform they came from", () => {
   let fetchMock: ReturnType<typeof vi.fn>;
 
   beforeEach(() => {
-    process.env.OMC_NTFY = "1";
-    process.env.OMC_NTFY_TOPIC = "omc-alerts";
-    process.env.OMC_NTFY_TOKEN = "tk_test";
-    delete process.env.OMC_NTFY_PUBLISH_TOPIC;
-    delete process.env.OMC_NTFY_SERVER_URL;
+    vi.stubEnv("OMC_NTFY", "1");
+    vi.stubEnv("OMC_NTFY_TOPIC", "omc-alerts");
+    vi.stubEnv("OMC_NTFY_TOKEN", "tk_test");
+    vi.stubEnv("OMC_NTFY_PUBLISH_TOPIC", "");
+    vi.stubEnv("OMC_NTFY_SERVER_URL", "");
     fetchMock = vi.fn(async () => new Response("", { status: 200 }));
     vi.stubGlobal("fetch", fetchMock);
   });
 
   afterEach(() => {
     vi.unstubAllGlobals();
-    for (const key of ["OMC_NTFY", "OMC_NTFY_TOPIC", "OMC_NTFY_TOKEN", "OMC_NTFY_PUBLISH_TOPIC", "OMC_NTFY_SERVER_URL"]) {
-      delete process.env[key];
-    }
+    vi.unstubAllEnvs();
   });
 
   // A config with a Slack token: a reply that wrongly went to Slack would reach slack.com.
@@ -206,7 +204,7 @@ describe("chat command replies go to the platform they came from", () => {
   });
 
   it("sends nothing when the command came from a chat other than the publish topic", async () => {
-    process.env.OMC_NTFY_PUBLISH_TOPIC = "omc-publish";
+    vi.stubEnv("OMC_NTFY_PUBLISH_TOPIC", "omc-publish");
 
     await sendChatCommandReply(slackConfig(), ntfyCommand("omc-alerts"), "reply");
 
