@@ -1646,9 +1646,9 @@ function compressResult(composed, toolName, value, data, mode, stateRoot, rules)
  * both written by the caller. A tool in NO_REPLACE keeps its result and gets a notice instead. `contentRules` is `{ text, commit }`
  * or null; commit runs once the text is part of the message. `stateRoot` is the OMC state root, needed by `on` mode.
  * `literals` are the stored secret values (secret-mask.mjs): they are masked in the result and in the message whenever there are any,
- * with either switch off too, and a failed masking then withholds the text the same way as with OMC_REDACT_TOOL_OUTPUT=1.
+ * with either switch off too, and a failed masking then withholds the text the same way as with OMC_REDACT_TOOL_OUTPUT=1. `storeUnreadable` (the secret store cannot be read, so the stored literals are not known) skips the compression in both modes: nothing is cut, stored or indexed, and the result keeps the credential-pattern masking.
  */
-export function composeToolOutput(data, message = '', { budgetMs = REDACT_BUDGET_MS, contentRules = null, stateRoot = null, literals = [] } = {}) {
+export function composeToolOutput(data, message = '', { budgetMs = REDACT_BUDGET_MS, contentRules = null, stateRoot = null, literals = [], storeUnreadable = false } = {}) {
   const text = contentRules?.text ? combineMessages(message, contentRules.text) : message;
   if (contentRules?.text) contentRules.commit();
   const composed = { message: text, updatedToolOutput: undefined, rows: [], savings: [] };
@@ -1720,7 +1720,8 @@ export function composeToolOutput(data, message = '', { budgetMs = REDACT_BUDGET
   }
 
   // A masked text with withheld characters (masking ran out of time) is not cut: the cut would store it as the original.
-  if (mode && masked && masked.unscanned === 0 && !treeHandled && !NO_REPLACE.has(toolName) && compressTools().has(toolName)) {
+  // Not while the secret store cannot be read: the original would keep the stored values unmasked, so nothing is cut, stored or indexed.
+  if (mode && masked && masked.unscanned === 0 && !treeHandled && !NO_REPLACE.has(toolName) && compressTools().has(toolName) && !storeUnreadable) {
     let rules = [];
     try {
       const loaded = loadCompressRules(ruleFilePaths({ stateRoot }));
@@ -2193,7 +2194,7 @@ async function main() {
           : '',
         advisorNotes,
       ),
-      { contentRules, stateRoot: stateRootForCompose, literals: secretLiterals },
+      { contentRules, stateRoot: stateRootForCompose, literals: secretLiterals, storeUnreadable: secretNotice !== '' },
     );
 
     const response = { continue: true };
