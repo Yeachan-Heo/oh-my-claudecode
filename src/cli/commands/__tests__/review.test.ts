@@ -8,6 +8,12 @@ import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { reviewCommand } from '../review.js';
 import { reportFindingsTool } from '../../../tools/review-findings-tools.js';
+import { submitReview, type SubmitResult } from '../../../features/review-plan/index.js';
+
+vi.mock('../../../features/review-plan/index.js', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../../../features/review-plan/index.js')>()),
+  submitReview: vi.fn(),
+}));
 
 type ToolReply = { content: Array<{ type: 'text'; text: string }>; isError?: boolean };
 
@@ -178,6 +184,54 @@ describe('omc review', () => {
     expect(process.exitCode).toBe(1);
     expect(out).not.toContain('\u001b');
     expect(out).toContain('[2J');
+  });
+
+  describe('submit exit code', () => {
+    const submitted = (staleReviewDismissalFailures: number): SubmitResult => ({
+      posted: true,
+      reused: false,
+      dryRun: false,
+      event: 'COMMENT',
+      coverage: 'proven',
+      reviewId: 9,
+      staleReviewsDismissed: 0,
+      staleReviewDismissalFailures,
+      plannedDismissals: [],
+    });
+    const submit = () => reviewCommand(['submit', '7', '--repo', 'o/r', '--artifact', 'sess-1', '--plan', 'plan.json'], cwd);
+
+    it('exits 2 and still prints the posted review when a superseded review is not dismissed', async () => {
+      vi.mocked(submitReview).mockReturnValue(submitted(1));
+
+      await submit();
+
+      expect(process.exitCode).toBe(2);
+      expect(logged.join('\n')).toContain('"reviewId": 9');
+    });
+
+    it('passes the round and the dry-run flag to submitReview', async () => {
+      vi.mocked(submitReview).mockReturnValue(submitted(0));
+
+      await reviewCommand(['submit', '7', '--repo', 'o/r', '--artifact', 'sess-1', '--plan', 'plan.json', '--round', '3', '--dry-run'], cwd);
+
+      expect(submitReview).toHaveBeenCalledWith(expect.objectContaining({ repo: 'o/r', pr: 7, round: 3, dryRun: true }));
+    });
+
+    it('leaves the round to submitReview when --round is not given', async () => {
+      vi.mocked(submitReview).mockReturnValue(submitted(0));
+
+      await submit();
+
+      expect(submitReview).toHaveBeenCalledWith(expect.objectContaining({ round: undefined }));
+    });
+
+    it('exits 0 when every superseded review is dismissed or none is due', async () => {
+      vi.mocked(submitReview).mockReturnValue(submitted(0));
+
+      await submit();
+
+      expect(process.exitCode).toBeUndefined();
+    });
   });
 
   it('prints the usage and exits non-zero for an unknown subcommand', async () => {

@@ -181,6 +181,7 @@
     "./skills/tech-debt-audit/",
     "./skills/test-audit/",
     "./skills/technical-writing/",
+    "./skills/test-failures/",
     "./skills/trace/",
     "./skills/tune/",
     "./skills/typescript-best-practices/",
