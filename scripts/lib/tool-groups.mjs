@@ -55,6 +55,7 @@ const DISABLE_TOOLS_GROUP_MAP = {
   'homeassistant': 'homeassistant',
   'voice': 'voice',
   'secrets': 'secrets',
+  'tts': 'tts',
 };
 
 // Groups that are off until OMC_ENABLE_TOOLS names them.
@@ -87,6 +88,7 @@ const OPT_IN_GROUPS = [
   'voice',
   'review',
   'secrets',
+  'tts',
 ];
 
 function parseGroupList(value) {

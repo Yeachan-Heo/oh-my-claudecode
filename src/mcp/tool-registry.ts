@@ -88,7 +88,7 @@ export function buildAllTools(env: OptInEnv = process.env): ToolDef[] {
     // Opt-in: the graph-mode wiki tools and the relations argument of wiki_ingest need OMC_WIKI_GRAPH=1 at server start.
     ...tagCategory(
       [
-        ...wikiToolsFor(env.OMC_WIKI_GRAPH === '1'),
+        ...wikiToolsFor(env.OMC_WIKI_GRAPH === '1', env.OMC_MEMORY_INDEX === '1', Boolean(env.OMC_EMBED_URL), env.OMC_WIKI_HISTORY === '1'),
         ...(env.OMC_WIKI_GRAPH === '1' ? wikiGraphTools : []),
       ] as unknown as ToolDef[],
       TOOL_CATEGORIES.WIKI,

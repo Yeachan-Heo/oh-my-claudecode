@@ -109,6 +109,7 @@ const BUDGET_BYTES: Record<string, number> = {
   voice: 2600,
   review: 3000,
   secrets: 1100,
+  tts: 1400,
 };
 
 let savedHome: string | undefined;
@@ -235,7 +236,7 @@ describe('OMC_ENABLE_TOOLS budget', () => {
 
   it('names every group that this tree registers behind a gate or by plain enablement, under every gate on', () => {
     expect(optInInstructions(buildAllTools(ALL_GATES))).toBe(
-      'Opt-in tool groups on: sqlite, mermaid, archive, conflict, github, telegram, codegraph, hindsight, research, ssh, remote, image, path, geoip, memory-directives, patch, encoding, acp, binary, sandbox, effect, artifact, custom, document, homeassistant, voice, review, secrets',
+      'Opt-in tool groups on: sqlite, mermaid, archive, conflict, github, telegram, codegraph, hindsight, research, ssh, remote, image, path, geoip, memory-directives, patch, encoding, acp, binary, sandbox, effect, artifact, custom, document, homeassistant, voice, review, secrets, tts',
     );
   });
 
