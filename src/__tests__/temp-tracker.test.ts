@@ -11,6 +11,7 @@ import {
   rmSync,
   statSync,
   symlinkSync,
+  truncateSync,
   utimesSync,
   writeFileSync,
 } from 'node:fs';
@@ -20,6 +21,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import type { TempEntry } from '../../scripts/lib/temp-tracker.mjs';
 import {
   classifyTempFile,
+  deleteDeepCandidates,
   forgetTempPath,
   markTempRewrite,
   readTempTracked,
@@ -104,7 +106,24 @@ describe('tracking state is written under the session lock', () => {
     const release = await holdLockInOtherProcess(sessionFile('lockT'));
     try {
       expect(trackTempFile({ stateDir, sessionId: 'lockT', filePath: file })).toBe(false);
+      expect(recordTempFile({ stateDir, sessionId: 'lockT', filePath: file })).toEqual({ ok: false, rule: 'locked' });
       expect(entriesOf('lockT')).toEqual([]);
+    } finally {
+      release();
+    }
+  }, 30000);
+
+  it('deleteDeepCandidates keeps a large file and its row while another process holds the lock of its session file', async () => {
+    const file = makeFile('test_locked_deep.py');
+    truncateSync(file, 500 * 1024 * 1024 + 1);
+    expect(trackTempFile({ stateDir, sessionId: 'lockD', filePath: file })).toBe(true);
+    const path = realpathSync(file);
+    const release = await holdLockInOtherProcess(sessionFile('lockD'));
+    try {
+      expect(deleteDeepCandidates({ stateDir, dirs: [], files: [path] })).toEqual([]);
+      expect(existsSync(file)).toBe(true);
+      expect(entriesOf('lockD').map((entry) => entry.path)).toEqual([path]);
+      expect(readFileSync(join(stateDir, TEMP_CLEANUP_LOG), 'utf8')).toContain('lock: held');
     } finally {
       release();
     }
