@@ -40,7 +40,6 @@ import { blockedOutputHint } from './lib/page-recovery-hint.mjs';
 import { toolPruneMode, toolPruneProjectKey } from './lib/toolprune.mjs';
 import { claimForegroundNeed, needReminder, parseNeed, takeSubagentNeeds } from './lib/subagent-need.mjs';
 import { contentRulesEnabled, openContentRules, postToolContentDecision, toolResponseTexts } from './lib/content-rules.mjs';
-import { clearDeckEntry } from './lib/deck-events.mjs';
 
 const SKIP_HOOKS = (process.env.OMC_SKIP_HOOKS || '').split(',').map(s => s.trim());
 
@@ -1648,8 +1647,6 @@ async function main() {
     const toolOutput = maskSecretLiterals(rawOutput, secretLiterals);
     const { clipped: clippedToolOutput, wasTruncated } = clipToolOutputForAnalysis(toolName, toolOutput);
     const sessionId = data.session_id || data.sessionId || 'unknown';
-    // The finished tool answers its own pending permission or question only; a parallel call leaves another entry in place.
-    clearDeckEntry(data.session_id || data.sessionId, { toolUseId: data.tool_use_id || data.toolUseId || null, toolName: data.tool_name || data.toolName || null, toolInput: data.tool_input || data.toolInput || null });
     setJevSessionId(data.session_id || data.sessionId, data.agent_id || data.agentId);
     const directory = data.cwd || data.directory || process.cwd();
     const toolInput = data.tool_input || data.toolInput || {};
@@ -1742,8 +1739,13 @@ async function main() {
       } catch { /* never breaks the hook */ }
     }
 
-    // Update session statistics. The project is kept only for the tool pruning proposal (OMC_TOOLPRUNE=propose|apply), as the
-    // root SessionStart also uses, so a session run from a subdirectory counts for its repository.
+    // Research gate (OMC_RESEARCH_GATE=1): the research_* tools refresh the marker that the Stop hook reads.
+    if (process.env.OMC_RESEARCH_GATE === '1') {
+      const { syncResearchGateMarker } = await import(pathToFileURL(join(__dirname, 'lib', 'research-gate.mjs')).href);
+      await syncResearchGateMarker(directory, data.session_id || data.sessionId, toolName, toolInput);
+    }
+
+    // Update session statistics. The project is kept only for the tool pruning proposal (OMC_TOOLPRUNE=propose|apply).
     const toolCount = updateStats(toolName, sessionId, toolPruneMode() === 'off' ? undefined : toolPruneProjectKey(directory));
 
     // Append Bash commands to ~/.bash_history for terminal recall
