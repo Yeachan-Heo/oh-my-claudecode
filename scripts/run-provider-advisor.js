@@ -23,6 +23,8 @@ const PROMPT_FILE_PROVIDERS = new Set(['muse', 'grok']);
 // are not wired for read-only and fail instead of running with write access.
 const READ_ONLY_FLAG = '--read-only';
 const READ_ONLY_PROVIDERS = ['claude', 'codex', 'gemini'];
+// The whole prompt arrives on stdin (`omc ask --prompt-stdin` passes it this way): a Windows command line holds 32 767 characters.
+const PROMPT_STDIN_FLAG = '--prompt-stdin';
 const SHOULD_USE_WINDOWS_SHELL = process.platform === 'win32';
 
 // Antigravity (`agy`) headless print mode has a known upstream non-TTY bug
@@ -119,6 +121,14 @@ function parseArgs(argv) {
   if (rest.length === 0) {
     usage();
     process.exit(1);
+  }
+
+  if (rest[0] === PROMPT_STDIN_FLAG) {
+    if (rest.length !== 1) {
+      usage();
+      process.exit(1);
+    }
+    return { provider, prompt: '', readOnly, promptFromStdin: true };
   }
 
   if (rest[0] === '-p' || rest[0] === '--print' || rest[0] === '--prompt') {
@@ -284,8 +294,22 @@ async function writeArtifact({ provider, originalTask, finalPrompt, rawOutput, e
   return artifactPath;
 }
 
+// The prompt of `--prompt-stdin`: all of stdin, trimmed. Empty stdin is a usage error.
+async function readPromptFromStdin() {
+  const chunks = [];
+  for await (const chunk of process.stdin) chunks.push(chunk);
+  const prompt = Buffer.concat(chunks).toString('utf8').trim();
+  if (!prompt) {
+    usage();
+    process.exit(1);
+  }
+  return prompt;
+}
+
 async function main() {
-  const { provider, prompt, readOnly } = parseArgs(process.argv.slice(2));
+  const parsed = parseArgs(process.argv.slice(2));
+  const { provider, readOnly } = parsed;
+  const prompt = parsed.promptFromStdin ? await readPromptFromStdin() : parsed.prompt;
   const binary = PROVIDER_BINARIES[provider];
 
   if (readOnly && !READ_ONLY_PROVIDERS.includes(provider)) {
