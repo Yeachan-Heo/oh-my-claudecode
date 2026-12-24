@@ -4,6 +4,8 @@
  * as PostToolUse does. A rule with `"passthrough": true` and no chain keeps its result unchanged.
  */
 
+/* global TextEncoder */
+
 import { assertNoNestedQuantifier } from './regex-guard.mjs';
 
 const ANSI = /\u001b\[[0-9;?]*[ -/]*[@-~]/g; // eslint-disable-line no-control-regex
