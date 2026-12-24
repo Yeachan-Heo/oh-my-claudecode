@@ -53,9 +53,15 @@ export const mediaShape = {
   prompt: z.string().min(1).max(4000).optional().describe('What to generate (generate)'),
   job_id: z.string().optional().describe('The job_id that generate returned (status)'),
   model: z
-    .enum(['fal', 'command'])
+    .enum(['fal', 'command', 'gateway'])
     .optional()
     .describe('Provider to try first (generate); without it the configured order is used'),
+  idempotency_key: z
+    .string()
+    .min(1)
+    .max(200)
+    .optional()
+    .describe('A stable key for one request (generate): a repeat with the same key returns the same job_id'),
 };
 
 const mediaInput = z.object(mediaShape);
@@ -68,6 +74,7 @@ function view(job: MediaJob) {
     status: job.status,
     provider: job.provider,
     outputPath: job.outputPath,
+    artifact: job.artifact,
     error: job.error,
     oversized: job.oversized ?? null,
     delivered: job.delivered,
@@ -125,6 +132,7 @@ export function startGeneration(
   prompt: string | undefined,
   model: string | undefined,
   options: MediaRequestOptions = {},
+  idempotencyKey?: string,
 ): GenerationOutcome {
   if (isExternalLLMDisabled()) {
     return {
@@ -162,10 +170,11 @@ export function startGeneration(
     candidates,
     liveMs: timeoutFor(kind, config) + STALE_JOB_MARGIN_MS,
     options,
+    idempotencyKey,
   });
   if (existing) return { job: existing };
 
-  const job = createJob(omcRoot, { kind, prompt, candidates, options });
+  const job = createJob(omcRoot, { kind, prompt, candidates, options, idempotencyKey });
   startWorker(omcRoot, job.id, worker);
   return { job };
 }
@@ -176,7 +185,7 @@ async function handleCall(kind: MediaKind, args: unknown): Promise<ToolResult> {
     const details = input.error.issues.map((issue) => `${issue.path.join('.') || 'input'}: ${issue.message}`).join('; ');
     return fail(`Invalid arguments: ${details}`);
   }
-  const { action, prompt, job_id: jobId, model } = input.data;
+  const { action, prompt, job_id: jobId, model, idempotency_key: idempotencyKey } = input.data;
   const omcRoot = getOmcRoot(validateWorkingDirectory());
 
   if (action === 'list') {
@@ -193,7 +202,7 @@ async function handleCall(kind: MediaKind, args: unknown): Promise<ToolResult> {
     return ok(view(current ?? job));
   }
 
-  const started = startGeneration(omcRoot, kind, prompt, model);
+  const started = startGeneration(omcRoot, kind, prompt, model, {}, idempotencyKey);
   if ('error' in started) return fail(started.error.message);
   return ok({ job_id: started.job.id, status: started.job.status });
 }

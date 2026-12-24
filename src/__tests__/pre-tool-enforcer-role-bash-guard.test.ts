@@ -132,6 +132,13 @@ describe('role Bash guard (pre-tool-enforcer.mjs)', () => {
     expect(rows[0]).toMatchObject({ point: 'role-bash-guard', agent_type: EXPLORE, profile: 'readonly', decision: 'would-deny' });
   });
 
+  it('deny: offload_task with a target is refused for a read-only role, and a call without a target passes', () => {
+    resetLog();
+    const tool = 'mcp__omc__offload_task';
+    expect(verdictOf(callTool(tool, { task: 'gen', text: 'spec', files: ['tpl.md'], target: 'out.md' }, EXPLORE))).toBe('deny');
+    expect(verdictOf(callTool(tool, { task: 'sum', text: 'q', files: ['package.json'] }, EXPLORE))).toBe('allow');
+  });
+
   it('shadow: a call without agent_type passes without a row', () => {
     resetLog();
     expect(verdictOf(callBash('rm -rf x', null, { OMC_ROLE_BASH_GUARD: 'shadow' }))).toBe('allow');

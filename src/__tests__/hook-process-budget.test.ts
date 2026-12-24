@@ -27,6 +27,7 @@ interface RunnerExports {
   grepContextPreCheck(targetPath: string, env: Record<string, string | undefined>): number | null;
   accountsNoticePreCheck(targetPath: string, env: Record<string, string | undefined>): number | null;
   deliveryCheckPreCheck(targetPath: string, env: Record<string, string | undefined>): number | null;
+  visionBridgePreCheck(targetPath: string, env: Record<string, string | undefined>): number | null;
   resolveHookTimeoutMs(targetPath: string, extraArgs: string[]): { event: string; timeoutMs: number } | null;
 }
 
@@ -53,7 +54,7 @@ const EXPECTED_LINUX: Record<string, number> = {
   PreToolUse: 6,
   PermissionRequest: 3,
   Notification: 2,
-  PostToolUse: 9, // project hooks as workers plus three children: the grep context hook, media-wake.mjs and auto-check.mjs
+  PostToolUse: 10, // project hooks as workers plus three children: the grep context hook, media-wake.mjs and auto-check.mjs; vision-bridge.mjs stops in run.cjs
   PostToolUseFailure: 2,
   SubagentStart: 2,
   SubagentStop: 2,
@@ -72,7 +73,7 @@ const EXPECTED_WINDOWS: Record<string, number> = {
   PreToolUse: 6,
   PermissionRequest: 4,
   Notification: 3,
-  PostToolUse: 12, // project hooks as workers plus three children: the grep context hook, media-wake.mjs and auto-check.mjs
+  PostToolUse: 13, // project hooks as workers plus three children: the grep context hook, media-wake.mjs and auto-check.mjs; vision-bridge.mjs stops in run.cjs
   PostToolUseFailure: 3,
   SubagentStart: 3,
   SubagentStop: 3,
@@ -96,6 +97,8 @@ function nodeProcessesForHook(hook: HookCommand, platform: NodeJS.Platform): num
   if (runner.accountsNoticePreCheck(targetPath, {}) === 0) return 1;
   // With OMC_DELIVERY_CHECK_COMMAND unset the delivery check exits in run.cjs too; the budget is pinned with the switch unset.
   if (runner.deliveryCheckPreCheck(targetPath, {}) === 0) return 1;
+  // The vision bridge stops in run.cjs unless OMC_VISION_BRIDGE is 1, as it does in every session that has not turned it on.
+  if (runner.visionBridgePreCheck(targetPath, {}) === 0) return 1;
 
   const resolution: Resolution = { targetPath, trustedPluginRoot: REPO_ROOT };
   if (runner.resolveWorkerTarget(resolution, extraArgs)) return 1;
@@ -171,6 +174,14 @@ describe('hook process budget (hooks/hooks.json through scripts/run.cjs)', () =>
     expect(runner.accountsNoticePreCheck(notice, { OMC_ACCOUNTS_STATE_DIR: '   ' })).toBe(0);
     expect(runner.accountsNoticePreCheck(notice, { OMC_ACCOUNTS_STATE_DIR: '/state/accounts' })).toBeNull();
     expect(runner.accountsNoticePreCheck(join(REPO_ROOT, 'scripts', 'session-start.mjs'), {})).toBeNull();
+  });
+
+  it('the vision bridge stops in run.cjs unless OMC_VISION_BRIDGE is 1', () => {
+    const bridge = join(REPO_ROOT, 'scripts', 'vision-bridge.mjs');
+    expect(runner.visionBridgePreCheck(bridge, {})).toBe(0);
+    expect(runner.visionBridgePreCheck(bridge, { OMC_VISION_BRIDGE: '0' })).toBe(0);
+    expect(runner.visionBridgePreCheck(bridge, { OMC_VISION_BRIDGE: '1' })).toBeNull();
+    expect(runner.visionBridgePreCheck(join(REPO_ROOT, 'scripts', 'session-start.mjs'), {})).toBeNull();
   });
 
   it('each registration of the account notice resolves its own timeout budget (Stop and StopFailure 5 s, UserPromptSubmit 30 s)', () => {

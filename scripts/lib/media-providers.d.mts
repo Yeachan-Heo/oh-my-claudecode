@@ -1,18 +1,21 @@
-import type { MediaKind, MediaRequestOptions } from './media-jobs.mjs';
+import type { MediaArtifact, MediaKind, MediaRequestOptions } from './media-jobs.mjs';
 
-export type MediaProviderName = 'fal' | 'command';
+export type MediaProviderName = 'fal' | 'command' | 'gateway';
 
 export interface MediaModelConfig {
   primary: MediaProviderName | undefined;
   fallbacks: MediaProviderName[];
   timeoutMs: number | undefined;
+  retries: number;
   fal: string | undefined;
+  gateway: string | undefined;
   command: string[] | undefined;
 }
 
 export interface MediaConfig {
   maxBytes: number;
   falBaseUrl: string;
+  gatewayBaseUrl: string | undefined;
   models: Record<MediaKind, MediaModelConfig>;
 }
 
@@ -23,6 +26,12 @@ export type MediaPollResult = { state: 'running' } | { state: 'done' } | { state
 export interface MediaDownload {
   url?: string;
   file?: string;
+  /** The adapter's own base URL: a URL on the same origin is fetched without the address check. */
+  trustedBase?: string;
+}
+
+export interface SavedMedia extends MediaArtifact {
+  path: string;
 }
 
 export interface MediaAdapter<H = unknown> {
@@ -32,12 +41,14 @@ export interface MediaAdapter<H = unknown> {
     kind: MediaKind;
     prompt: string;
     options?: MediaRequestOptions;
+    idempotencyKey?: string;
     config: MediaConfig;
     env: MediaEnv;
     deadline?: number;
+    signal?: AbortSignal;
   }): Promise<H>;
-  poll(handle: H, context: { env: MediaEnv }): Promise<MediaPollResult>;
-  download(handle: H, context: { env: MediaEnv; kind: MediaKind; config: MediaConfig }): Promise<MediaDownload>;
+  poll(handle: H, context: { env: MediaEnv; signal?: AbortSignal }): Promise<MediaPollResult>;
+  download(handle: H, context: { env: MediaEnv; kind: MediaKind; config: MediaConfig; signal?: AbortSignal }): Promise<MediaDownload>;
   cancel?(handle: H, context: { env: MediaEnv }): void | Promise<void>;
 }
 
@@ -58,4 +69,10 @@ export function providerChain(
   env: MediaEnv,
   requested: string | undefined,
 ): MediaProviderName[];
-export function saveDownload(download: MediaDownload, destBase: string, maxBytes: number, deadline?: number): Promise<string>;
+export function saveDownload(
+  download: MediaDownload,
+  destBase: string,
+  maxBytes: number,
+  deadline?: number,
+  signal?: AbortSignal,
+): Promise<SavedMedia>;

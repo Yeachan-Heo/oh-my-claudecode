@@ -1024,6 +1024,12 @@ function deliveryCheckPreCheck(targetPath, env = process.env) {
   return env.OMC_DELIVERY_CHECK_COMMAND ? null : 0;
 }
 
+// hooks/hooks.json registers vision-bridge.mjs for every Read. Without OMC_VISION_BRIDGE=1 the runner ends here, so no child starts.
+function visionBridgePreCheck(targetPath, env = process.env) {
+  if (basename(targetPath) !== 'vision-bridge.mjs') return null;
+  return env.OMC_VISION_BRIDGE === '1' ? null : 0;
+}
+
 function disableOmcPreCheck(targetPath, env = process.env) {
   if (env.DISABLE_OMC !== '1' && env.DISABLE_OMC !== 'true') return null;
   const name = basename(targetPath);
@@ -1307,7 +1313,7 @@ if (require.main === module) {
     else process.exitCode = 0;
   } else if (!target) {
     process.exit(0);
-  } else if (disableOmcPreCheck(target) === 0 || grepContextPreCheck(target) === 0 || channelStreamPreCheck(target) === 0 || accountsNoticePreCheck(target) === 0 || deliveryCheckPreCheck(target) === 0) {
+  } else if (disableOmcPreCheck(target) === 0 || grepContextPreCheck(target) === 0 || channelStreamPreCheck(target) === 0 || accountsNoticePreCheck(target) === 0 || deliveryCheckPreCheck(target) === 0 || visionBridgePreCheck(target) === 0) {
     process.exitCode = 0;
   } else {
     const resolution = resolveTarget(target);
@@ -1386,6 +1392,7 @@ module.exports = {
   channelStreamPreCheck,
   accountsNoticePreCheck,
   deliveryCheckPreCheck,
+  visionBridgePreCheck,
   releaseGenericChild,
   isClosedDestinationError,
   DEFAULT_GENERIC_TIMEOUT_MS,

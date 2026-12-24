@@ -340,6 +340,20 @@
             ]
           }
         ]
+      },
+      {
+        "matcher": "Read",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node",
+            "timeout": 90,
+            "args": [
+              "${CLAUDE_PLUGIN_ROOT}/scripts/run.cjs",
+              "${CLAUDE_PLUGIN_ROOT}/scripts/vision-bridge.mjs"
+            ]
+          }
+        ]
       }
     ],
     "PostToolUseFailure": [

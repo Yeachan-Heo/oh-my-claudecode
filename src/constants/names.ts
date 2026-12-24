@@ -68,6 +68,8 @@ export const TOOL_CATEGORIES = {
   SECRETS: 'secrets',
   TEST_REPORT: 'testreport',
   WEB: 'web',
+  OFFLOAD: 'offload',
+  VISION: 'vision',
   INFO: 'info',
   EXT: 'ext',
   MEETINGS: 'meetings',
