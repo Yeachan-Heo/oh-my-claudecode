@@ -75,6 +75,8 @@ import { presenceCommand } from './commands/presence.js';
 import { secretCommand } from './commands/secret.js';
 import { prPrecheckCommand } from './commands/pr-precheck.js';
 import { capabilitiesCheckCommand, capabilitiesLockCommand } from './commands/capabilities.js';
+import { tddGuardInitCommand } from './commands/tdd-guard.js';
+import { locksCommand } from './commands/file-claims.js';
 import { acceptPublicBoundaryRulesCommand, publicCheckCommand } from './commands/public-check.js';
 import { sessionSearchCommand } from './commands/session-search.js';
 import { sessionFrictionReportCommand } from './commands/session-friction-report.js';
@@ -89,7 +91,6 @@ import {
   backupRestoreCommand,
   backupVerifyCommand,
 } from './commands/backup.js';
-import { tddGuardInitCommand } from './commands/tdd-guard.js';
 import { sessionTimelineCommand } from './commands/session-timeline.js';
 import { sessionTurnsCommand } from './commands/session-turns.js';
 import { sessionUsageCommand } from './commands/session-usage.js';
@@ -2984,6 +2985,7 @@ program
  * Graph command - Execute sealed graph descriptors (graph runtime v2)
  */
 program.addCommand(graphCommand());
+program.addCommand(locksCommand());
 program.addCommand(semanticIndexCommand());
 program.addCommand(checkpointCommand());
 program.addCommand(sandboxCommand());
