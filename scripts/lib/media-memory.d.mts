@@ -64,7 +64,7 @@ export function addMediaFile(args: {
   side?: boolean;
   deadline?: number;
 }): Promise<
-  | { recognized: false }
+  | { recognized: false; refused?: true }
   | {
       recognized: true;
       rec: MediaRecognized;

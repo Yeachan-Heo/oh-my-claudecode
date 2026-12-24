@@ -36,7 +36,9 @@ export function registerMediaMemoryCommand(program: Command): void {
         side,
       });
       if (!result.recognized) {
-        process.stderr.write(`media-memory: ${path} is not a supported image, audio or video file\n`);
+        process.stderr.write(result.refused
+          ? `media-memory: ${path} was not recorded: the session is off-record or the secret store cannot be read\n`
+          : `media-memory: ${path} is not a supported image, audio or video file\n`);
         process.exitCode = 1;
         return;
       }

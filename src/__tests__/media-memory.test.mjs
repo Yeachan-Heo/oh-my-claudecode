@@ -20,6 +20,7 @@ import {
   runPolicy,
   selectRelated,
 } from '../../scripts/lib/media-memory.mjs';
+import { offRecordMarkerPath } from '../../scripts/lib/off-record-gate.mjs';
 import { selectWithModel } from '../hooks/memory-recall/selector.ts';
 import { buildAllTools } from '../mcp/tool-registry.js';
 import { registerMediaMemoryCommand } from '../cli/commands/media-memory.ts';
@@ -560,6 +561,28 @@ describe('hook', () => {
     const root = await resolveOmcStateRoot(work);
     const ocr = readMediaEntries(mediaStoreDir(root, SESSION)).find((e) => e.kind === 'ocr');
     expect(ocr).toMatchObject({ text: 'INVOICE 42', coverage: 'complete' });
+  });
+
+  it('records nothing in an off-record session', async () => {
+    const env = { OMC_MEDIA_MEMORY: '1', OMC_OFF_RECORD: '1', HOME: base };
+    const marker = offRecordMarkerPath(SESSION, env);
+    mkdirSync(dirname(marker), { recursive: true });
+    writeFileSync(marker, '');
+    const result = hookRun(readPayload(writeFile('private.png', PNG_1X1)), env);
+    expect(result.status).toBe(0);
+    expect(contextOf(result.stdout)).toBeNull();
+    const root = await resolveOmcStateRoot(work);
+    expect(existsSync(mediaStoreDir(root, SESSION))).toBe(false);
+  });
+
+  it('masks a credential in the OCR text before it is stored', async () => {
+    const secret = 'abcdefghijklmnopqrstuvwxyz0123456789';
+    const tools = binDir({ tesseract: `echo "token ghp_${secret}"` });
+    hookRun(readPayload(writeFile('secret.png', PNG_1X1)), { OMC_MEDIA_MEMORY: '1', PATH: tools });
+    const root = await resolveOmcStateRoot(work);
+    const ocr = readMediaEntries(mediaStoreDir(root, SESSION)).find((e) => e.kind === 'ocr');
+    expect(ocr).toMatchObject({ coverage: 'complete' });
+    expect(ocr.text).not.toContain(secret);
   });
 
   it('adds no entry when the same bytes are read again', async () => {

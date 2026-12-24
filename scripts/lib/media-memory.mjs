@@ -17,7 +17,10 @@ import { closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, 
 import { basename, dirname, join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { atomicWriteFileSync, ensureDirSync } from './atomic-write.mjs';
+import { offRecordMarkedSync } from './off-record-gate.mjs';
+import { sanitizeText } from './observation-store.mjs';
 import { packageRootOf, providerLib } from './provider-lib.mjs';
+import { loadSecretLiterals, maskStoredSecretsIn } from './secret-literals.mjs';
 import { withStateFileLockAtPathSync } from './state-lock.mjs';
 
 const SESSION_ID = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$/;
@@ -248,7 +251,7 @@ export function recordFileRecognized(dir, rec) {
  * `file` is { path, fileId, fileVersionId, sha256, name }; an output is { kind, producer, produce(file) }, where produce
  * returns { text, coverage } with coverage `complete` or `unavailable`.
  */
-export async function runPolicy({ dir, invocationId, file, outputs }) {
+export async function runPolicy({ dir, invocationId, file, outputs, mask = sanitizeText }) {
   if (!INVOCATION_ID.test(invocationId)) throw new Error('invalid policy invocation id');
   const staging = join(dir, 'staging', invocationId);
   mkdirSync(staging, { recursive: true });
@@ -265,7 +268,7 @@ export async function runPolicy({ dir, invocationId, file, outputs }) {
         fileVersionId: file.fileVersionId,
         sha256: file.sha256,
         kind: output.kind,
-        text: String(produced.text ?? ''),
+        text: mask(String(produced.text ?? '')),
         coverage: produced.coverage,
         producer: output.producer,
         name: file.name,
@@ -408,6 +411,15 @@ export async function selectRelated({ dir, file, select, timeoutMs = SELECTOR_TI
   return select(`Which of the notes below describe the same content as the file ${file.name}?`, pool, { timeoutMs });
 }
 
+// The mask of every text one recording stores, or null when nothing of the file may be stored or sent: the session is
+// off-record, the secret store cannot be read, or the call is withheld.
+function storedTextMask(sessionId, filePath) {
+  if (offRecordMarkedSync(sessionId)) return null;
+  const secrets = loadSecretLiterals({ file_path: filePath });
+  if (secrets.notice !== '' || secrets.withheld) return null;
+  return (text) => sanitizeText(maskStoredSecretsIn(text, secrets.literals));
+}
+
 /**
  * One media file end to end: FileRecognized, then the policies of its kind. A policy whose output is already recorded with
  * text is not run again for the same bytes. `deps.transcribe` is the speech function for audio, `deps.select` the selector
@@ -416,17 +428,25 @@ export async function selectRelated({ dir, file, select, timeoutMs = SELECTOR_TI
 export async function addMediaFile({ omcRoot, sessionId, filePath, loadDeps = async () => ({}), side = false, deadline }) {
   const rec = recognizeMediaFile(filePath);
   if (!rec) return { recognized: false };
+  const mask = storedTextMask(sessionId, filePath);
+  if (!mask) return { recognized: false, refused: true };
+  rec.name = mask(rec.name);
   const dir = mediaStoreDir(omcRoot, sessionId);
   const { entry, created } = recordFileRecognized(dir, rec);
   const file = { path: rec.canonicalPath, fileId: entry.fileId, fileVersionId: entry.fileVersionId, sha256: rec.sha256, name: rec.name };
   // Speech and the selector are loaded only when this file needs them: audio, or the side read of a new version.
-  const deps = side || rec.kind === 'audio' ? await loadDeps() : {};
+  const loaded = side || rec.kind === 'audio' ? await loadDeps() : {};
+  // Speech is masked before transcriptOutput writes it to the cache.
+  const { transcribe } = loaded;
+  const deps = transcribe
+    ? { ...loaded, transcribe: async (path, options) => ({ text: mask((await transcribe(path, options)).text) }) }
+    : loaded;
   const done = new Set(readMediaEntries(dir)
     .filter((e) => e.fileVersionId === file.fileVersionId && e.coverage === 'complete')
     .map((e) => e.kind));
   const outputs = policyOutputsFor(rec.kind, { omcRoot, deps, deadline }).filter((output) => !done.has(output.kind));
   const policy = outputs.length > 0
-    ? await runPolicy({ dir, invocationId: randomUUID(), file, outputs })
+    ? await runPolicy({ dir, invocationId: randomUUID(), file, outputs, mask })
     : { ok: true, published: 0 };
   let related = null;
   if (side && created) {
