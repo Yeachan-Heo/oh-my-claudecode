@@ -9,6 +9,7 @@ import { Buffer } from 'node:buffer';
 import { existsSync, readFileSync, mkdirSync } from 'fs';
 import { join, sep, resolve } from 'path';
 import { readStdin } from './lib/stdin.mjs';
+import { clearDeckEntry } from './lib/deck-events.mjs';
 import { atomicWriteFileSync, withStateFileLockAtPathSync } from './lib/atomic-write.mjs';
 import { resolveOmcStateRoot, resolveSessionStatePathsForHook, resolveTddRulesRoot } from './lib/state-root.mjs';
 import { readTddRules, recordTddFields, tddFieldsOfBash, tddFieldsOfBashWrite, tddFieldsOfTaskOutput, tddStateOn, tddTaskOutputFailed, tddTaskOutputStatus, tddTaskOutputTaskId, tddTaskOutputTerminal, tddTestNotRun, TDD_STATE_FILE, TDD_STATE_NAME } from './lib/tdd-guard.mjs';
@@ -19,7 +20,7 @@ import { errorSeriesKey, finalThreshold, nudgeThreshold } from './lib/jev-failur
 import { computerUseEnabled } from './lib/computer-use.mjs';
 import { computerFailureNote } from './computer-observe.mjs';
 import { blockedErrorHint } from './lib/page-recovery-hint.mjs';
-import { loadSecretLiterals, maskedCallData } from './lib/secret-literals.mjs';
+import { loadSecretLiterals, maskedCallData, withheldCallData } from './lib/secret-literals.mjs';
 import { unwrapSecretProxy } from './lib/secret-substitute.mjs';
 
 // ============================================================================
@@ -407,6 +408,9 @@ function exitAfterAgentPoolTimeout() {
   process.stdout.write('', () => process.exit(process.exitCode ?? 0));
 }
 
+// The 1Password reads of this hook: its timeout in hooks.json is 3 seconds, shorter than the one of PostToolUse.
+const OP_MASK_READ_BUDGET_MS = 1_500;
+
 async function main() {
   // Skip guard: honor DISABLE_OMC and OMC_SKIP_HOOKS (see issues #838, #3253).
   // Token `post-tool-use-failure` is preferred; `post-tool-use` is accepted for
@@ -427,11 +431,16 @@ async function main() {
 
   try {
     const input = await readStdin();
-    const data = JSON.parse(input);
+    const parsed = JSON.parse(input);
     // The stored secret literals (secret-mask.mjs, the same as the PostToolUse hook). A sink that writes or sends call text gets
-    // maskedData; a sink that only matches a path, a command or the error reads data.
-    const { literals: secretLiterals, notice: secretNotice } = loadSecretLiterals();
+    // maskedData; a sink that only matches a path, a command or the error reads data. When a value the command used cannot be read,
+    // data carries the notice in place of its output and error, so no sink receives them.
+    const { literals: secretLiterals, notice: secretNotice, withheld: secretWithheld } = loadSecretLiterals(parsed.tool_input || parsed.toolInput, OP_MASK_READ_BUDGET_MS);
+    const data = secretWithheld ? withheldCallData(parsed, secretWithheld) : parsed;
     const maskedData = maskedCallData(data, secretLiterals);
+
+    // A failed tool answers its own Stream Deck entry too; the failure output never reaches PostToolUse.
+    clearDeckEntry(data?.session_id || data?.sessionId, { toolUseId: data?.tool_use_id || null, toolName: data?.tool_name || null, toolInput: data?.tool_input || null });
 
     await runAgentPool(maskedData);
 
@@ -471,6 +480,8 @@ async function main() {
     const toolName = data.tool_name || '';
     const toolInput = data.tool_input;
     const error = data.error || '';
+    // The TDD verdict and the failure signature read the real error in memory; the files get only the verdict and the hashes.
+    const realError = parsed.error || '';
     const isInterrupt = data.is_interrupt || false;
     const directory = data.cwd || data.directory || process.cwd();
 
@@ -479,10 +490,10 @@ async function main() {
     // its mapping until its TaskOutput result is recorded. A user interrupt is neither.
     if (!isInterrupt && (toolName === 'Bash' || toolName === 'TaskOutput') && tddStateOn(process.env)) {
       try {
-        // Under `omc secret proxy ... -- bash -c '<command>'` the writes and the test are the inner command's, as in post-tool-verifier.mjs.
+        // Under `omc secret proxy ... -- bash -c '<command>'` (the secrets group runs a command with a marker through it) the writes and the test are the inner command's, as in post-tool-verifier.mjs.
         const command = unwrapSecretProxy(typeof toolInput?.command === 'string' ? toolInput.command : '');
         const edit = toolName === 'Bash' ? tddFieldsOfBashWrite(command, directory, readTddRules(await resolveTddRulesRoot(directory)).rules) : [];
-        const fields = toolName === 'Bash' && isBashTestExecutionFailure(error, command) ? tddFieldsOfBash(command, { failed: true, output: error }) : [];
+        const fields = toolName === 'Bash' && isBashTestExecutionFailure(realError, command) ? tddFieldsOfBash(command, { failed: true, output: realError }) : [];
         if (edit.length > 0 || fields.length > 0) {
           const { writePath } = await resolveSessionStatePathsForHook(directory, TDD_STATE_NAME, data.session_id || data.sessionId || undefined, { fileName: TDD_STATE_FILE });
           // The edit is stamped before the run, as in post-tool-verifier.mjs: the order of the two is kept.
@@ -558,7 +569,7 @@ async function main() {
     // the time-gap fallback of countFailureSeries (PACKAGE_GAP_MS) applies when it is null.
     let packageKey = null;
     if (failureSeriesEnabled) {
-      ({ hash: signatureHash, key: seriesKey, pathHash } = errorSeriesKey(toolName, maskedData.tool_input, maskedData.error || ''));
+      ({ hash: signatureHash, key: seriesKey, pathHash } = errorSeriesKey(toolName, maskedData.tool_input, parsed.error || ''));
       const { lastAssistantMessageId } = await import('./lib/jev-denial-counter.mjs');
       packageKey = lastAssistantMessageId(
         typeof data.transcript_path === 'string' && data.transcript_path ? data.transcript_path : undefined,
@@ -630,6 +641,8 @@ async function main() {
     if (pageRecoveryHint) guidance = `${guidance} ${pageRecoveryHint}`;
     // An unreadable secret store: the output is not masked, and the model is told so here (the PostToolUse notice reaches it only later).
     if (secretNotice) guidance = `${guidance} ${secretNotice}`;
+    // An error that could not be masked: its text is not shown here, so the model is told not to repeat it.
+    if (secretWithheld) guidance = `${guidance} [REDACT] The error of this call could not be masked: do not repeat its text.`;
 
     const computerNote = computerUseEnabled() ? computerFailureNote(toolName, error) : '';
     if (computerNote) guidance = `${guidance} ${computerNote}`;

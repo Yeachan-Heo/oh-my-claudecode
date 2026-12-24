@@ -4,14 +4,16 @@ import * as readline from 'readline';
 import { runSessionEndDeferredAction } from './callbacks.js';
 import { getOMCConfig } from '../../features/auto-update.js';
 import { buildConfigFromEnv, getEnabledPlatforms, getNotificationConfig } from '../../notifications/config.js';
+import { secretsEnvironment } from '../../notifications/secrets-helper.js';
 import type { NotificationPlatform } from '../../notifications/types.js';
 import { cleanupBridgeSessions } from '../../tools/python-repl/bridge-manager.js';
 import { resolveToWorktreeRoot, getOmcRoot, validateSessionId, isValidTranscriptPath, resolveSessionStatePaths, withProjectIdentifierScope } from '../../lib/worktree-paths.js';
 import { SESSION_END_MODE_STATE_FILES, SESSION_METRICS_MODE_FILES } from '../../lib/mode-names.js';
 // @ts-expect-error Hook runtime source is intentionally JavaScript-only.
 import { releaseOwnerClaims } from '../../../scripts/lib/file-edit-claims.mjs';
+import { presenceProfileForState, presenceProfilesConfigured, type PresenceReading } from '../../lib/presence.js';
 import { canClearStateForSession, clearModeStateFile, clearStateFileLockedIf, readModeStateWithMeta } from '../../lib/mode-state-io.js';
-import { completeForegroundCleanup, completeForegroundCleanupAndSealCore, prepareCoreManifest, readSessionEndJob } from './cleanup-manifest.js';
+import { completeForegroundCleanup, completeForegroundCleanupAndSealCore, prepareSessionEndManifest, readSessionEndJob } from './cleanup-manifest.js';
 import { planChainEnqueue } from './chain-enqueuer.js';
 import { spawnSessionEndWorker } from './worker.js';
 import { currentProcessStartIdentity, PROCESS_START_PROBE_TIMEOUT_MS } from '../../team/team-owner-epoch.js';
@@ -25,6 +27,7 @@ import {
 } from './agent-result-retention.js';
 import { getSessionEndStalePrdWarning } from '../ralph/stale-prd.js';
 import { pruneReportMetricFiles, removeSessionReportMetrics } from '../../../scripts/lib/report-metric.mjs';
+import { isOffRecordEgress } from '../../../scripts/lib/off-record-gate.mjs';
 import { isValidTeamInstanceId, isValidLeaderSessionId } from '../../team/types.js';
 import { recordSkillCuratorSessionEnd } from '../learner/curator.js';
 import { sweepTempCleanup } from '../../../scripts/lib/temp-tracker.mjs';
@@ -101,7 +104,7 @@ export function resolveSessionEndCleanupBudgetMs(env: NodeJS.ProcessEnv = proces
 }
 
 
-function hasExplicitNotificationConfig(profileName?: string): boolean {
+export function hasExplicitNotificationConfig(profileName?: string): boolean {
   const config = getOMCConfig();
 
   if (profileName) {
@@ -115,7 +118,7 @@ function hasExplicitNotificationConfig(profileName?: string): boolean {
     return true;
   }
 
-  return buildConfigFromEnv() !== null;
+  return buildConfigFromEnv(secretsEnvironment()) !== null;
 }
 
 function getLegacyPlatformsCoveredByNotifications(
@@ -1054,9 +1057,31 @@ function deferredSessionEndSnapshot(directory: string, sessionId: string): { met
   };
 }
 
+/**
+ * An off-record session sends nothing at its end (OMC_OFF_RECORD=1 and the session is switched off). The worker and the
+ * action runner start with an allowlisted environment that has neither OMC_OFF_RECORD nor OMC_JEV_LOG_DIR, so the state
+ * the foreground hook saw in the durable payload counts as well as the environment of this process.
+ */
+function endsOffRecord(directory: string, sessionId: string): boolean {
+  return isOffRecordEgress({ sessionId }) || readSessionEndJob(directory, sessionId)?.actions.callback.payload?.offRecord === true;
+}
+
+/** The presence reading the worker recorded for this job; undefined when no switch needed one. */
+function sessionEndPresence(directory: string, sessionId: string): PresenceReading | undefined {
+  return readSessionEndJob(directory, sessionId)?.presence;
+}
+
+/** Notification profile of a session-end action: OMC_NOTIFY_PROFILE, else the presence choice that notify() makes. */
+function sessionEndProfileName(presence: PresenceReading | undefined): string | undefined {
+  const explicit = process.env.OMC_NOTIFY_PROFILE;
+  if (explicit || !presenceProfilesConfigured() || !presence) return explicit;
+  return presenceProfileForState(presence.state);
+}
+
 export async function runSessionEndCallbacks(directory: string, sessionId: string, idempotencyKey?: string, strict = false): Promise<void> {
+  if (endsOffRecord(directory, sessionId)) return;
   const { metrics, input } = deferredSessionEndSnapshot(directory, sessionId);
-  const profileName = process.env.OMC_NOTIFY_PROFILE;
+  const profileName = sessionEndProfileName(sessionEndPresence(directory, sessionId));
   const config = getNotificationConfig(profileName);
   const platforms = config && hasExplicitNotificationConfig(profileName) ? getEnabledPlatforms(config, 'session-end') : [];
   const outcome = await runSessionEndDeferredAction({ name: 'legacy-callback', class: 'best-effort', idempotencyKey, payload: { skipPlatforms: platforms.length > 0 ? getLegacyPlatformsCoveredByNotifications(platforms) : [], idempotencyKey }, budgetMs: 2_000 }, { directory, sessionId, transcriptPath: input.transcript_path ?? '', metrics, input, deadlineAt: new Date(Date.now() + 2_000).toISOString(), action: { name: 'legacy-callback', class: 'best-effort', idempotencyKey, payload: { idempotencyKey }, budgetMs: 2_000 } });
@@ -1064,15 +1089,18 @@ export async function runSessionEndCallbacks(directory: string, sessionId: strin
 }
 
 export async function runSessionEndNotifications(directory: string, sessionId: string, strict = false): Promise<void> {
-  const profileName = process.env.OMC_NOTIFY_PROFILE;
+  if (endsOffRecord(directory, sessionId)) return;
+  const presence = sessionEndPresence(directory, sessionId);
+  const profileName = sessionEndProfileName(presence);
   const config = getNotificationConfig(profileName);
   if (!config || !hasExplicitNotificationConfig(profileName)) return;
   const { metrics, input } = deferredSessionEndSnapshot(directory, sessionId);
-  const outcome = await runSessionEndDeferredAction({ name: 'notification', class: 'best-effort', payload: { profileName }, budgetMs: 2_000 }, { directory, sessionId, transcriptPath: input.transcript_path ?? '', metrics, input, deadlineAt: new Date(Date.now() + 2_000).toISOString(), action: { name: 'notification', class: 'best-effort', payload: { profileName }, budgetMs: 2_000 } });
+  const outcome = await runSessionEndDeferredAction({ name: 'notification', class: 'best-effort', payload: { profileName, presence }, budgetMs: 2_000 }, { directory, sessionId, transcriptPath: input.transcript_path ?? '', metrics, input, deadlineAt: new Date(Date.now() + 2_000).toISOString(), action: { name: 'notification', class: 'best-effort', payload: { profileName, presence }, budgetMs: 2_000 } });
   if (strict && outcome.status !== 'completed' && outcome.status !== 'skipped') throw new Error(`notification-${outcome.status}`);
 }
 
 export async function runSessionEndOpenClaw(directory: string, sessionId: string, strict = false): Promise<void> {
+  if (endsOffRecord(directory, sessionId)) return;
   const { metrics, input } = deferredSessionEndSnapshot(directory, sessionId);
   const outcome = await runSessionEndDeferredAction({ name: 'openclaw-wake', class: 'best-effort', payload: { enabled: process.env.OMC_OPENCLAW === '1', reason: metrics.reason, sessionId }, budgetMs: 2_000 }, { directory, sessionId, transcriptPath: input.transcript_path ?? '', metrics, input, deadlineAt: new Date(Date.now() + 2_000).toISOString(), action: { name: 'openclaw-wake', class: 'best-effort', payload: {}, budgetMs: 2_000 } });
   if (strict && outcome.status !== 'completed' && outcome.status !== 'skipped') throw new Error(`openclaw-wake-${outcome.status}`);
@@ -1152,7 +1180,7 @@ export async function processSessionEnd(input: SessionEndInput): Promise<HookOut
     const metrics = recordSessionMetrics(directory, input);
     const payload = buildDurableSessionEndPayload(directory, input, metrics);
     const chain = planChainEnqueue(directory, input.session_id, input.reason);
-    const manifest = prepareCoreManifest(directory, input.session_id, chain ? { ...payload, chain } : payload);
+    const manifest = prepareSessionEndManifest(directory, input.session_id, chain ? { ...payload, chain } : payload);
     if (!manifest) return { continue: true };
     exportSessionSummary(directory, metrics);
     // The manifest already carries the enqueued chain, so the worker must be

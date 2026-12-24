@@ -4,12 +4,14 @@
 // `omc secret proxy` wrapper of a protected marker, itself: a shell command that tries is refused in Bash, PowerShell and
 // Monitor alike. A marker outside Bash is refused too, since only Bash commands are rewritten. The host check reads the text of
 // the command: it is a guard, not a sandbox. The hook asks the person before a rewritten command runs, and shows the command as
-// the model wrote it.
+// the model wrote it. A 1Password item is read the same way, but its policy is checked first and every decision is audited
+// (secret-audit.mjs).
 
-import { realpathSync } from 'node:fs';
+import { readlinkSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { resolve, sep } from 'node:path';
-import { issueNonce, loadEntries, secretsDir } from './secret-store.mjs';
+import { dirname, isAbsolute, join, parse, resolve, sep } from 'node:path';
+import { recordAudit } from './secret-audit.mjs';
+import { grantActive, issueNonce, loadEntries, secretsDir } from './secret-store.mjs';
 import { patchTargetsOf, patchWriterRoot } from './patch-targets.mjs';
 
 const MARKER = /\{\{omc-secret:([A-Z][A-Z0-9_]{1,63})\}\}/g;
@@ -19,19 +21,21 @@ const MARKER_STARTS = /\{\{omc-secret:/g;
 // backslash before the name, so a path needs no prefix of its own. Windows names are read without case; a shim may be a .ps1 file.
 const OMC_BINARY = String.raw`(?:omc-cli|oh-my-claudecode|omc)(?:\.(?:cmd|exe|js|cjs|ps1))?|cli\.cjs`;
 // The commands only the hook writes: the nonce read (`omc secret get`) and the wrapper of a protected marker (`omc secret proxy`
-// with its command). `omc secret proxy doctor` is the person's diagnostic and stays allowed.
-const MODEL_HOOK_ONLY = new RegExp(String.raw`(?<![\w.-])(?:${OMC_BINARY})\s+secret\s+(?:get\b|proxy\b(?!\s+doctor\b))`, 'i');
+// with its command). `omc secret proxy doctor` is the person's diagnostic and stays allowed. The commands the person runs on a
+// terminal (`set`, `op`, `approve`, `delete`) are refused as well: a model that writes `approve` could lift its own deny policy.
+// The check reads the text of the command: it is a guard for the plain cases, not a sandbox.
+const MODEL_HOOK_ONLY = new RegExp(String.raw`(?<![\w.-])(?:${OMC_BINARY})\s+secret\s+(?:get\b|proxy\b(?!\s+doctor\b)|(?:set|op|approve|delete)\b)`, 'i');
 // The host of an http(s) URL: without scheme, userinfo, port or path.
 const URL_HOST = /\bhttps?:\/\/(?:[^/\s"'`<>?#@]*@)?([^/\s"'`<>?#:]+)/gi;
 // A shell command that names the secrets directory, its store or its CA: `.omc/secrets`, `$OMC_HOME/secrets`, `secrets/store.json`.
 // It is read with one separator and without case (see separators): PowerShell and Windows paths use a backslash.
-const STORE_NAMED_IN_SHELL = /\.omc\/secrets\b|OMC_HOME\}?\/secrets\b|secrets\/(?:store\.json|ca\b|egress\.jsonl)/i;
+const STORE_NAMED_IN_SHELL = /\.omc\/secrets\b|OMC_HOME\}?\/secrets\b|secrets\/(?:store\.json|ca\b|egress\.jsonl|op-token)/i;
 const SHELL_TOOLS = new Set(['Bash', 'PowerShell', 'Monitor']);
 const STORE_TOOLS = new Set(['Read', 'Edit', 'Write', 'MultiEdit', 'NotebookEdit']);
 const SEARCH_TOOLS = new Set(['Grep', 'Glob']);
 // The MCP tools (any server prefix) that open the file at their `path`; the patch tool, whose files are named in the patch text; and the
 // tools that take a folder: artifact_publish publishes the folder at `dir`, repo_map reads the folder at `path`.
-const FILE_TOOLS = /(^|__)(text_read|text_edit|archive_read|sqlite_read|binary_open|telegram_send_file)$/;
+const FILE_TOOLS = /(^|__)(text_read|text_edit|archive_read|sqlite_read|binary_open|telegram_send_file|conflict_list|conflict_resolve)$/;
 const PATCH_TOOLS = /(^|__)apply_patch$/;
 const FOLDER_TOOLS = /(^|__)(artifact_publish|repo_map)$/;
 const STORE_DENIED = '[SECRETS] the secret store is not read or changed by the agent: it holds every stored value. Use secret_list for the names, or ask the person to set a value.';
@@ -52,7 +56,7 @@ export function hasSecretMarker(command) {
 /** The refusal for a command the model wrote with `omc secret get` or `omc secret proxy` (not `doctor`), or null. */
 export function denyModelSecretGet(command) {
   if (typeof command !== 'string' || !commandWordForms(command).some((form) => MODEL_HOOK_ONLY.test(form))) return null;
-  return '[SECRETS] omc secret get and omc secret proxy are run by the hook, never written by the model. Write {{omc-secret:NAME}} in the command instead. Text that only names these commands, such as a commit message, goes in a file: pass the file, for example git commit -F <file>.';
+  return '[SECRETS] omc secret get and omc secret proxy are run by the hook, never written by the model. Write {{omc-secret:NAME}} in the command instead. omc secret op and approve are run by the person on a terminal; omc secret set and delete are for the person too. Text that only names these commands, such as a commit message, goes in a file: pass the file, for example git commit -F <file>.';
 }
 
 /** The host names of the http(s) URLs in a command, lowercased. */
@@ -185,15 +189,66 @@ function shellContexts(command) {
   return contexts;
 }
 
+// The shell variable that holds the value of a 1Password item for one command.
+function opVariable(name) {
+  return `OMC_OP_${name}`;
+}
+
+// The shell variable that holds the value of an env secret for one command, read before the command like a 1Password item.
+function envVariable(name) {
+  return `OMC_SECRET_${name}`;
+}
+
+// The decision of a 1Password item's policy at `now`: allow, or deny / pending with the reason the audit log keeps.
+function opVerdict(entry, now) {
+  if (entry.policy === 'deny') return { decision: 'deny', reason: 'policy deny' };
+  if (entry.policy === 'approve' && !grantActive(entry, now)) return { decision: 'pending', reason: 'no grant' };
+  return { decision: 'allow', reason: entry.policy === 'approve' ? 'grant' : 'policy auto' };
+}
+
+function opDenial(name, decision) {
+  return decision === 'deny'
+    ? `[SECRETS] ${name} is set to deny: no command may use it`
+    : `[SECRETS] ${name} needs approval: the person runs omc secret approve ${name}`;
+}
+
+// The refusal of a stored value whose allowedHosts do not cover the hosts of the command, or null.
+function hostDenial(name, entry, hosts) {
+  if (entry.allowedHosts.length === 0) return null;
+  if (hosts.length === 0) {
+    return `[SECRETS] ${name} is limited to allowed hosts (${entry.allowedHosts.join(', ')}) and the command names none`;
+  }
+  const outside = hosts.filter((host) => !entry.allowedHosts.includes(host));
+  if (outside.length > 0) {
+    return `[SECRETS] ${name} may not be sent to ${outside.join(', ')}: allowed hosts are ${entry.allowedHosts.join(', ')}`;
+  }
+  return null;
+}
+
+// A refused 1Password item is audited. The refusal stands even when the row cannot be written: a refusal is the safe outcome.
+function refuseOp(dir, name, decision, reason, message, now) {
+  try {
+    recordAudit(dir, { name, decision, reason }, now);
+  } catch {
+    // No row: the refusal is the same.
+  }
+  return { deny: message };
+}
+
 /**
  * Replaces the markers of a command. Returns null when the command has no marker; `{ command }` with every marker replaced;
  * or `{ deny }` with the reason, when a marker is malformed, names no stored secret, sits where the shell does not replace it
- * (single quotes, a comment, a here-document, backticks), or names a secret the command may not use.
+ * (single quotes, a comment, a here-document, backticks), names a secret the command may not use, or a 1Password item whose
+ * policy refuses it.
  *
- * An env marker becomes a nonce read: `$(omc secret get NAME --nonce N)` inside double quotes, `"$(...)"` where it stands bare. A
- * protected marker becomes the variable `${NAME}`, and the whole command runs under
+ * An env marker becomes the variable `${OMC_SECRET_NAME}`, quoted where it stands bare. A protected marker becomes the variable
+ * `${NAME}`, and the whole command runs under
  * `omc secret proxy --names NAME -- bash -c '<command>'`, which starts the egress proxy for that command only. The host text check
- * applies to env secrets only: the proxy checks the host of every request for a protected secret.
+ * applies to env secrets and 1Password items only: the proxy checks the host of every request for a protected secret.
+ *
+ * The reads of env secrets and 1Password items run before the command, each into its variable:
+ * `OMC_SECRET_NAME="$(omc secret get NAME --nonce N)" && OMC_OP_NAME="$(omc secret get NAME --nonce N)" && { <command> }`.
+ * A read that fails stops the command; an empty substitution would run it with an empty value.
  */
 export function rewriteSecretCommand(command, { dir = secretsDir(), now = Date.now() } = {}) {
   if (!hasSecretMarker(command)) return null;
@@ -204,35 +259,53 @@ export function rewriteSecretCommand(command, { dir = secretsDir(), now = Date.n
   const entries = new Map(loadEntries(dir).map((entry) => [entry.name, entry]));
   const names = [...new Set(matches.map((match) => match[1]))];
   const hosts = hostsIn(command);
+  const allowed = [];
   for (const name of names) {
     const entry = entries.get(name);
     if (!entry) return { deny: `[SECRETS] no secret named ${name}: the person stores it with omc secret set ${name}` };
+    if (entry.source === 'op') {
+      const verdict = opVerdict(entry, now);
+      if (verdict.decision !== 'allow') {
+        return refuseOp(dir, name, verdict.decision, verdict.reason, opDenial(name, verdict.decision), now);
+      }
+      const denial = hostDenial(name, entry, hosts);
+      if (denial) return refuseOp(dir, name, 'deny', 'host not in allowedHosts', denial, now);
+      allowed.push({ name, reason: verdict.reason });
+      continue;
+    }
     if (entry.kind === 'protected') {
       if (entry.allowedHosts.length === 0) return { deny: `[SECRETS] ${name} has no allowed host, so no request could carry it` };
       continue;
     }
-    if (entry.allowedHosts.length === 0) continue;
-    if (hosts.length === 0) {
-      return { deny: `[SECRETS] ${name} is limited to allowed hosts (${entry.allowedHosts.join(', ')}) and the command names none` };
-    }
-    const outside = hosts.filter((host) => !entry.allowedHosts.includes(host));
-    if (outside.length > 0) {
-      return { deny: `[SECRETS] ${name} may not be sent to ${outside.join(', ')}: allowed hosts are ${entry.allowedHosts.join(', ')}` };
-    }
+    const denial = hostDenial(name, entry, hosts);
+    if (denial) return { deny: denial };
   }
   const contexts = shellContexts(command);
   for (const match of matches) {
     const reason = MARKER_IN_CONTEXT[contexts[match.index]];
     if (reason) return { deny: `[SECRETS] ${match[1]} ${reason}` };
   }
-  const protectedNames = names.filter((name) => entries.get(name).kind === 'protected');
+  // A use of a 1Password item is audited before the command is rewritten; without the row the use does not happen.
+  for (const { name, reason } of allowed) {
+    try {
+      recordAudit(dir, { name, decision: 'allow', reason }, now);
+    } catch {
+      return { deny: `[SECRETS] ${name} is not used: the audit log cannot be written` };
+    }
+  }
+  const isProtected = (name) => entries.get(name).source !== 'op' && entries.get(name).kind === 'protected';
+  const protectedNames = names.filter(isProtected);
+  const readNames = names.filter((name) => !isProtected(name));
+  const variableOf = (name) => (entries.get(name).source === 'op' ? opVariable(name) : envVariable(name));
   const replaced = command.replace(MARKER, (_, name, offset) => {
-    if (entries.get(name).kind === 'protected') return `\${${name}}`;
-    const read = `$(omc secret get ${name} --nonce ${issueNonce(dir, name, now)})`;
-    return contexts[offset] === 'double' ? read : `"${read}"`;
+    if (isProtected(name)) return `\${${name}}`;
+    const variable = `\${${variableOf(name)}}`;
+    return contexts[offset] === 'double' ? variable : `"${variable}"`;
   });
-  if (protectedNames.length === 0) return { command: replaced };
-  return { command: `omc secret proxy --names ${protectedNames.join(',')} -- bash -c ${shellQuote(replaced)}` };
+  const reads = readNames.map((name) => `${variableOf(name)}="$(omc secret get ${name} --nonce ${issueNonce(dir, name, now)})"`);
+  const body = reads.length === 0 ? replaced : `${reads.join(' && ')} && {\n${replaced}\n}`;
+  if (protectedNames.length === 0) return { command: body };
+  return { command: `omc secret proxy --names ${protectedNames.join(',')} -- bash -c ${shellQuote(body)}` };
 }
 
 // The command a protected marker's wrapper runs: `omc secret proxy --names NAMES -- bash -c '<command>'`, the command quoted as
@@ -258,19 +331,68 @@ function commandWordForms(command) {
   ];
 }
 
-// An absolute path of a tool argument: `~` expanded, relative paths taken from the session directory, symbolic links followed.
+// The links one walk may follow. A loop or a longer chain is not walked: past this many, walkPath returns null, and touchesStore refuses it.
+const MAX_SYMLINK_HOPS = 40;
+// The separators of a path: a backslash separates only on Windows.
+const PATH_SEPARATORS = sep === '\\' ? /[\\/]+/ : /\/+/;
+
+// The absolute readings of a tool argument: `~` expanded, a relative path taken from `base` (the session directory or the writer's root).
+// The first reading removes the `..` from the text before any link is followed, as the tools that normalize a path read it. The second
+// is the kernel's walk, where a `..` climbs from the real directory reached so far. With to-store a link to the store folder,
+// to-store/../secrets/store.json is the store in the second reading only. A path is refused when either reading lands in the store.
 function canonical(path, base) {
-  const expanded = path === '~' || path.startsWith('~/') ? resolve(homedir(), path.slice(2)) : path;
-  const absolute = resolve(base, expanded);
+  const expanded = path === '~' || path.startsWith('~/') ? `${homedir()}${path.slice(1)}` : path;
+  const whole = isAbsolute(expanded) ? expanded : `${base}${sep}${expanded}`;
+  return [walkPath(resolve(base, expanded)), walkPath(whole)];
+}
+
+// A path walked the way the kernel walks it, part by part: a `..` climbs from the directory reached so far, a symbolic link is followed
+// to its target and walked the same way, and a dangling link is followed too, so a write through it creates the target. A part that does
+// not exist yet is kept, so a write to it lands where it lands. Returns null when the walk meets more than MAX_SYMLINK_HOPS links.
+function walkPath(path) {
+  const { root } = parse(path);
+  const pending = path.slice(root.length).split(PATH_SEPARATORS);
+  let current = root;
+  let hops = 0;
+  while (pending.length > 0) {
+    const part = pending.shift();
+    if (part === '' || part === '.') continue;
+    if (part === '..') {
+      current = dirname(current);
+      continue;
+    }
+    const link = readLinkOrNull(join(current, part));
+    if (link === null) {
+      current = join(current, part);
+      continue;
+    }
+    if (hops >= MAX_SYMLINK_HOPS) return null;
+    hops += 1;
+    const linkRoot = parse(link).root;
+    // A target from the root without a drive letter (`\Users\u` on Windows) stays on the drive of the directory that holds the link.
+    if (linkRoot !== '') current = resolve(current, linkRoot);
+    pending.unshift(...link.slice(linkRoot.length).split(PATH_SEPARATORS));
+  }
+  return current;
+}
+
+function readLinkOrNull(path) {
   try {
-    return realpathSync(absolute);
+    return readlinkSync(path);
   } catch {
-    return absolute;
+    return null;
   }
 }
 
 function within(child, parent) {
   return child === parent || child.startsWith(parent.endsWith(sep) ? parent : `${parent}${sep}`);
+}
+
+// True when a reading of a tool path and a reading of the store overlap: the path is the store or lies in it or, with `holds`, the path
+// is a folder that holds the store. A null reading or root is a walk that ran out of links, its place unknown: it counts as a hit.
+function touchesStore(readings, roots, holds) {
+  if (readings.includes(null) || roots.includes(null)) return true;
+  return readings.some((reading) => roots.some((root) => within(reading, root) || (holds && within(root, reading))));
 }
 
 // A shell command with one separator: PowerShell and Windows paths write a backslash where POSIX shells write a slash.
@@ -289,32 +411,28 @@ export function secretStoreDenial(toolName, toolInput, { dir = secretsDir(), cwd
     const storeDir = separators(resolve(dir));
     return STORE_NAMED_IN_SHELL.test(command) || command.toLowerCase().includes(storeDir.toLowerCase()) ? STORE_DENIED : null;
   }
-  const root = canonical(dir, cwd);
+  const roots = canonical(dir, cwd);
   if (STORE_TOOLS.has(toolName)) {
     const file = input.file_path ?? input.notebook_path ?? input.path;
-    return typeof file === 'string' && within(canonical(file, cwd), root) ? STORE_DENIED : null;
+    return typeof file === 'string' && touchesStore(canonical(file, cwd), roots, false) ? STORE_DENIED : null;
   }
   if (SEARCH_TOOLS.has(toolName)) {
-    const scope = canonical(typeof input.path === 'string' ? input.path : cwd, cwd);
-    return within(root, scope) || within(scope, root) ? STORE_DENIED : null;
+    return touchesStore(canonical(typeof input.path === 'string' ? input.path : cwd, cwd), roots, true) ? STORE_DENIED : null;
   }
-  return mcpStoreDenial(toolName, input, root, cwd);
+  return mcpStoreDenial(toolName, input, roots, cwd);
 }
 
 // The store as the MCP tools reach it, from the paths each names. Relative paths resolve from the session directory and from the
 // writer's root (patchWriterRoot), the two places a tool may resolve them, so a path that lands in the store from either is refused.
-function mcpStoreDenial(toolName, input, root, cwd) {
+function mcpStoreDenial(toolName, input, roots, cwd) {
   if (!PATCH_TOOLS.test(toolName) && !FILE_TOOLS.test(toolName) && !FOLDER_TOOLS.test(toolName)) return null;
   const bases = [cwd, patchWriterRoot(cwd)];
   if (PATCH_TOOLS.test(toolName)) {
-    return patchTargetsOf(input).some((target) => bases.some((base) => within(canonical(target, base), root))) ? STORE_DENIED : null;
+    return patchTargetsOf(input).some((target) => bases.some((base) => touchesStore(canonical(target, base), roots, false))) ? STORE_DENIED : null;
   }
   if (FILE_TOOLS.test(toolName)) {
-    return typeof input.path === 'string' && bases.some((base) => within(canonical(input.path, base), root)) ? STORE_DENIED : null;
+    return typeof input.path === 'string' && bases.some((base) => touchesStore(canonical(input.path, base), roots, false)) ? STORE_DENIED : null;
   }
   const folder = input.dir ?? input.path;
-  return typeof folder === 'string' && bases.some((base) => {
-    const scope = canonical(folder, base);
-    return within(root, scope) || within(scope, root);
-  }) ? STORE_DENIED : null;
+  return typeof folder === 'string' && bases.some((base) => touchesStore(canonical(folder, base), roots, true)) ? STORE_DENIED : null;
 }

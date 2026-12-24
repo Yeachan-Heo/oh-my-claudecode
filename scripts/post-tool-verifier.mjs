@@ -29,10 +29,11 @@ import { matchesOmcCliSubcommand } from './lib/omc-cli-match.mjs';
 import { initializeRalphStateForSkill } from './lib/ralph-startup.mjs';
 import { JEV_POINTS } from './lib/jev-points.mjs';
 import { loadContextText } from './lib/context-text-loader.mjs';
+import { offRecordMarkedSync } from './lib/off-record-gate.mjs';
 import { maskHighConfidenceSecrets } from './lib/jev-mask.mjs';
 import { NO_REPLACE, REDACT_BUDGET_MS, appendRedactRows, redactToolResponse, replacementValue, withheldToolResponse } from './lib/tool-output-redact.mjs';
 import { maskSecretLiterals } from './lib/secret-mask.mjs';
-import { loadSecretLiterals, maskedCallData, maskStoredSecretsIn } from './lib/secret-literals.mjs';
+import { loadSecretLiterals, maskedCallData, maskStoredSecretsIn, withheldCallData, withheldResponse } from './lib/secret-literals.mjs';
 import { computerUseEnabled } from './lib/computer-use.mjs';
 import { observeComputerResult } from './computer-observe.mjs';
 import { appendToolResponseProbe } from './lib/tool-response-probe.mjs';
@@ -40,6 +41,7 @@ import { blockedOutputHint } from './lib/page-recovery-hint.mjs';
 import { toolPruneMode, toolPruneProjectKey } from './lib/toolprune.mjs';
 import { claimForegroundNeed, needReminder, parseNeed, takeSubagentNeeds } from './lib/subagent-need.mjs';
 import { contentRulesEnabled, openContentRules, postToolContentDecision, toolResponseTexts } from './lib/content-rules.mjs';
+import { clearDeckEntry } from './lib/deck-events.mjs';
 
 const SKIP_HOOKS = (process.env.OMC_SKIP_HOOKS || '').split(',').map(s => s.trim());
 
@@ -1468,19 +1470,20 @@ const REDACT_FAILED_NOTICE = '[REDACT] masking failed';
 const CUT_FAILED_NOTICE = '[OBSERVE] the element tree was not trimmed';
 
 /**
- * Composes what the hook returns beside its analysis, in a fixed order. (1) With OMC_REDACT_TOOL_OUTPUT=1 the tool result is masked
- * first, so a credential is masked before the element tree of a computer-use result is cut. (2) With OMC_COMPUTER=1 the element tree
- * of that result is cut (computer-observe.mjs). (3) The text of the content rules (OMC_CONTENT_RULES) is added to the message; the
- * rules read the original result, which the caller passes in `contentRules` already matched. (4) With OMC_REDACT_TOOL_OUTPUT=1 the
- * message, now with that text, is masked with the profile of the result. (5) The replacement of the tool result is present only
- * when the cut or the masking changed something. A failure of the cut skips it, with a notice and a log row, and the result stays
- * masked when OMC_REDACT_TOOL_OUTPUT=1. A failure of the content rules is caught by the caller before this call, which skips them
- * without a notice. A failure of the masking of the result replaces the result with the notice, and a failure of the masking of
- * the message replaces the message with it: no text is returned unmasked. Returns `{ message, updatedToolOutput, rows }`; `rows` are the redaction log rows the caller writes.
- * A tool in NO_REPLACE keeps its result and gets a notice instead. `contentRules` is `{ text, commit }` or null; commit runs once
- * the text is part of the message.
+ * Composes what the hook returns beside its analysis, in a fixed order. (1) The tool result is masked first, so a credential is
+ * masked before the element tree of a computer-use result is cut: the credential patterns run with OMC_REDACT_TOOL_OUTPUT=1, the
+ * stored secret literals (secret-mask.mjs) whenever the secrets group is on. A non-empty `withheld` notice replaces the whole
+ * result with it. (2) With OMC_COMPUTER=1 the element tree of that result is cut (computer-observe.mjs). (3) The text of the
+ * content rules (OMC_CONTENT_RULES) is added to the message; the rules read the original result, which the caller passes in
+ * `contentRules` already matched. (4) The message, now with that text, is masked with the profile of the result. (5) The
+ * replacement of the tool result is present only when the cut or the masking changed something. A failure of the cut skips it,
+ * with a notice and a log row, and the result stays masked. A failure of the content rules is caught by the caller before this
+ * call, which skips them without a notice. A failure of the masking of the result replaces the result with the notice, and a
+ * failure of the masking of the message replaces the message with it: no text is returned unmasked. Returns
+ * `{ message, updatedToolOutput, rows }`; `rows` are the redaction log rows the caller writes. A tool in NO_REPLACE keeps its
+ * result and gets a notice instead. `contentRules` is `{ text, commit }` or null; commit runs once the text is part of the message.
  */
-export function composeToolOutput(data, message = '', { budgetMs = REDACT_BUDGET_MS, contentRules = null, literals = [] } = {}) {
+export function composeToolOutput(data, message = '', { budgetMs = REDACT_BUDGET_MS, contentRules = null, literals = [], withheld = '' } = {}) {
   const composed = { message, updatedToolOutput: undefined, rows: [] };
   const text = contentRules?.text ? combineMessages(message, contentRules.text) : message;
   if (contentRules?.text) contentRules.commit();
@@ -1502,7 +1505,7 @@ export function composeToolOutput(data, message = '', { budgetMs = REDACT_BUDGET
   // The credential patterns run with OMC_REDACT_TOOL_OUTPUT=1. The stored secret literals (secret-mask.mjs) run whenever the
   // secrets group is on, with the patterns off unless the switch is on.
   const patterns = process.env.OMC_REDACT_TOOL_OUTPUT === '1';
-  if (!patterns && literals.length === 0) {
+  if (!patterns && literals.length === 0 && !withheld) {
     const observed = cut(rawResponse);
     if (observed.changed && !NO_REPLACE.has(toolName)) composed.updatedToolOutput = replacementValue(toolName, observed.value);
     composed.message = combineMessages(text, ...notices);
@@ -1510,23 +1513,28 @@ export function composeToolOutput(data, message = '', { budgetMs = REDACT_BUDGET
   }
 
   // The masking runs on the result as the host sent it, so the cut below only sees masked text.
-  try {
-    const result = redactToolResponse(toolName, rawResponse, { budgetMs, literals, patterns });
-    if (NO_REPLACE.has(toolName)) {
-      if (result.changed) {
-        notices.push(`[REDACT] ${toolName} output contains a credential pattern and could not be masked`);
-        composed.rows.push({ tool_name: toolName, size: result.chars, reason: 'no-replace' });
+  if (withheld) {
+    composed.updatedToolOutput = withheldResponse(rawResponse, withheld);
+    composed.rows.push({ tool_name: toolName, reason: 'withheld' });
+  } else {
+    try {
+      const result = redactToolResponse(toolName, rawResponse, { budgetMs, literals, patterns });
+      if (NO_REPLACE.has(toolName)) {
+        if (result.changed) {
+          notices.push(`[REDACT] ${toolName} output contains a credential pattern and could not be masked`);
+          composed.rows.push({ tool_name: toolName, size: result.chars, reason: 'no-replace' });
+        }
+      } else {
+        if (result.unscanned > 0) composed.rows.push({ tool_name: toolName, size: result.unscanned, reason: 'budget' });
+        const observed = cut(result.value);
+        if (result.changed || observed.changed) composed.updatedToolOutput = observed.value;
       }
-    } else {
-      if (result.unscanned > 0) composed.rows.push({ tool_name: toolName, size: result.unscanned, reason: 'budget' });
-      const observed = cut(result.value);
-      if (result.changed || observed.changed) composed.updatedToolOutput = observed.value;
+    } catch {
+      notices.push(REDACT_FAILED_NOTICE);
+      composed.rows.push({ tool_name: toolName, reason: 'error' });
+      // A tool in NO_REPLACE keeps its result (the host rejects a replacement of it); every other result is replaced by the notice.
+      if (!NO_REPLACE.has(toolName)) composed.updatedToolOutput = withheldToolResponse(toolName, rawResponse, REDACT_FAILED_NOTICE);
     }
-  } catch {
-    notices.push(REDACT_FAILED_NOTICE);
-    composed.rows.push({ tool_name: toolName, reason: 'error' });
-    // A tool in NO_REPLACE keeps its result (the host rejects a replacement of it); every other result is replaced by the notice.
-    if (!NO_REPLACE.has(toolName)) composed.updatedToolOutput = withheldToolResponse(toolName, rawResponse, REDACT_FAILED_NOTICE);
   }
 
   let maskedMessage = '';
@@ -1613,10 +1621,14 @@ async function main() {
 
   try {
     const input = await readStdin();
-    const data = JSON.parse(input);
+    const parsed = JSON.parse(input);
     // The stored secret literals (secret-mask.mjs). A sink that writes or sends call text gets maskedData, the call with the literals
-    // masked; a sink that only matches a path, a command or a hook field reads data.
-    const { literals: secretLiterals, notice: secretNotice } = loadSecretLiterals();
+    // masked; a sink that only matches a path, a command or a hook field reads data. When a value the command used cannot be read,
+    // its output cannot be masked: data carries the notice in place of the output, so no sink receives it.
+    const { literals: secretLiterals, notice: secretNotice, withheld: secretWithheld } = loadSecretLiterals(parsed.tool_input || parsed.toolInput);
+    const data = secretWithheld ? withheldCallData(parsed, secretWithheld) : parsed;
+    // The TDD verdict reads the real result in memory; the files and the messages get `data` or `maskedData` only.
+    const realResponse = parsed.tool_response || parsed.toolOutput || '';
     const maskedData = maskedCallData(data, secretLiterals);
     // Opt-in shape probe of the tool result (OMC_PROBE_TOOL_RESPONSE=<file>): records the shape and never changes the answer.
     if (process.env.OMC_PROBE_TOOL_RESPONSE) appendToolResponseProbe(process.env.OMC_PROBE_TOOL_RESPONSE, maskedData);
@@ -1647,6 +1659,8 @@ async function main() {
     const toolOutput = maskSecretLiterals(rawOutput, secretLiterals);
     const { clipped: clippedToolOutput, wasTruncated } = clipToolOutputForAnalysis(toolName, toolOutput);
     const sessionId = data.session_id || data.sessionId || 'unknown';
+    // The finished tool answers its own pending permission or question only; a parallel call leaves another entry in place.
+    clearDeckEntry(data.session_id || data.sessionId, { toolUseId: data.tool_use_id || data.toolUseId || null, toolName: data.tool_name || data.toolName || null, toolInput: data.tool_input || data.toolInput || null });
     setJevSessionId(data.session_id || data.sessionId, data.agent_id || data.agentId);
     const directory = data.cwd || data.directory || process.cwd();
     const toolInput = data.tool_input || data.toolInput || {};
@@ -1739,13 +1753,21 @@ async function main() {
       } catch { /* never breaks the hook */ }
     }
 
+    // Channel stream (OMC_CHANNEL_STREAM): one tool row for the reply daemon's progress draft.
+    if (process.env.OMC_CHANNEL_STREAM) {
+      try {
+        (await import('./lib/progress-draft.mjs')).recordChannelStreamRow('PostToolUse', maskedData, directory);
+      } catch { /* never breaks the hook */ }
+    }
+
     // Research gate (OMC_RESEARCH_GATE=1): the research_* tools refresh the marker that the Stop hook reads.
     if (process.env.OMC_RESEARCH_GATE === '1') {
       const { syncResearchGateMarker } = await import(pathToFileURL(join(__dirname, 'lib', 'research-gate.mjs')).href);
       await syncResearchGateMarker(directory, data.session_id || data.sessionId, toolName, toolInput);
     }
 
-    // Update session statistics. The project is kept only for the tool pruning proposal (OMC_TOOLPRUNE=propose|apply).
+    // Update session statistics. The project is kept only for the tool pruning proposal (OMC_TOOLPRUNE=propose|apply), as the
+    // root SessionStart also uses, so a session run from a subdirectory counts for its repository.
     const toolCount = updateStats(toolName, sessionId, toolPruneMode() === 'off' ? undefined : toolPruneProjectKey(directory));
 
     // Append Bash commands to ~/.bash_history for terminal recall
@@ -1760,7 +1782,8 @@ async function main() {
       toolName === 'TaskCreate' ||
       toolName === 'TaskUpdate'
     ) {
-      processRememberTags(clippedToolOutput, directory);
+      // An off-record session (OMC_OFF_RECORD=1) writes no <remember> entry.
+      if (!offRecordMarkedSync(sessionId)) processRememberTags(clippedToolOutput, directory);
     }
 
     if (toolName === 'Skill' || toolName === 'skill') {
@@ -1815,7 +1838,7 @@ async function main() {
               backgroundLaunch = { taskId, command, outputPath };
             }
           } else {
-            const outcome = tddBashOutcome(rawResponse, clippedToolOutput);
+            const outcome = tddBashOutcome(realResponse, clippedToolOutput);
             if (!outcome.interrupted) fields = tddFieldsOfBash(command, { failed: outcome.failed, output: outcome.text });
           }
         } else if (isTaskOutputTool) {
@@ -1907,12 +1930,13 @@ async function main() {
       combineMessages(
         baseMessage,
         secretNotice,
+        secretWithheld,
         pageRecoveryHint,
         process.env.OMC_SUBAGENT_QUESTIONS === '1'
           ? await subagentNeedMessage(toolName, toolInput, rawResponse, data, directory, needMessageBudget, secretLiterals)
           : '',
       ),
-      { contentRules, literals: secretLiterals },
+      { contentRules, literals: secretLiterals, withheld: secretWithheld },
     );
 
     const response = { continue: true };

@@ -29,6 +29,7 @@ import {
   renameSync,
 } from "fs";
 import { join } from "path";
+import { homedir, hostname } from "os";
 import { fileURLToPath, pathToFileURL } from "url";
 import { spawn } from "child_process";
 import { randomUUID } from "crypto";
@@ -39,27 +40,62 @@ import { getGlobalOmcStateRoot } from "../utils/paths.js";
 import {
   capturePaneContent,
   sendToPane,
+  sendToPaneOutcome,
   isTmuxAvailable,
+  listTmuxPanesStrict,
+  type PaneSendOutcome,
 } from "../features/rate-limit-wait/tmux-detector.js";
 import {
   captureHerdrWorkerPane,
   HerdrError,
+  herdrSendKey,
   herdrSendPrompt,
   isHerdrWorkerAlive,
 } from "../team/herdr-session.js";
-import { isHerdrPaneId, resolveTeamMultiplexer } from "../team/tmux-session.js";
+import { isHerdrPaneId, resolveTeamMultiplexer, tmuxFormatEscape } from "../team/tmux-session.js";
 import { getCurrentHerdrPaneId } from "./tmux.js";
+import { CHANNEL_TICK_MS, createDaemonChannelStream } from "./channel-stream.js";
 import {
+  loadAllMappings,
   lookupByMessageId,
+  lookupBySessionId,
   lockRegistryIfEmpty,
   removeMessagesByPane,
   pruneStale,
   type SessionMapping,
 } from "./session-registry.js";
+import {
+  ChatActivation,
+  debounceMsFromEnv,
+  InboundBatcher,
+  resolveRoute,
+  type InboundMessage,
+} from "./inbound-router.js";
+import { pollXMentions } from "./x-poll.js";
+import { channelOpsEnabled, ingressQueuePath } from "./channel-state.js";
+import {
+  drainIngress,
+  openIngressQueue,
+  type DeliveryOutcome,
+  type IngressQueue,
+} from "./ingress-queue.js";
+import {
+  recordStartupFailure,
+  startupVerdict,
+  type StartupFailure,
+  type StartupPlatform,
+} from "./startup-failures.js";
+import {
+  lookupSlackUserName,
+  observeContact,
+  scheduleLabelLookup,
+  type ContactSighting,
+} from "./observed-contacts.js";
 import { writeApprovalDecision } from "../graph/runtime/remote-approval.js";
 
-import type { ReplyConfig } from "./types.js";
-import { parseMentionAllowedMentions } from "./config.js";
+import type { ReplyConfig, XReplyConfig } from "./types.js";
+import { getReplyConfig, parseMentionAllowedMentions } from "./config.js";
+import { loadSecretsHelper } from "./secrets-helper.js";
 import { keyShapesEnabled, redactedPrefix, redactedPreview, redactTokens } from "./redact.js";
 import {
   getProcessStartIdentity,
@@ -78,9 +114,28 @@ import {
 } from "./feishu.js";
 import {
   validateSlackMessage,
+  replySlackThread,
   SlackConnectionStateTracker,
   type SlackValidationResult,
 } from "./slack-socket.js";
+import {
+  chatSessionsEnabled,
+  chatTasksPath,
+  findChatTaskRecord,
+  readChatTasks,
+  selectedChatTask,
+  type ChatTask,
+  type ChatTaskKey,
+  type TaskPaneState,
+} from "./chat-tasks.js";
+import {
+  launchChatTask,
+  parseSessionCommand,
+  refuseDeadTask,
+  runSessionCommand,
+  type SessionCommand,
+  type SessionCommandDeps,
+} from "./chat-session-commands.js";
 
 // ESM compatibility: __filename is not available in ES modules
 const __filename = fileURLToPath(import.meta.url);
@@ -115,6 +170,8 @@ const DAEMON_ENV_ALLOWLIST = [
   "TMUX_PANE",
   "HERDR_PANE_ID",
   "HERDR_BIN_PATH",
+  "OMC_CHANNEL_STREAM",
+  "OMC_CHANNEL_TYPING_INTERVAL_S",
   "TMPDIR",
   "TMP",
   "TEMP",
@@ -137,6 +194,34 @@ const DAEMON_ENV_ALLOWLIST = [
   "COMSPEC",
 ] as const;
 
+/**
+ * Provider credentials the X agent needs to run `claude`, with the base URL they are sent to: a token for a gateway must
+ * not go to the default address, so the URL travels with it. The daemon gets them only when reply.x is enabled, and they
+ * reach only the X agent's runs (see takeAgentCredentials), never the other children of the daemon. The guest runs of
+ * the X adapter drop the base URL (x-poll isolatedEnv).
+ */
+const AGENT_CREDENTIAL_KEYS = [
+  "ANTHROPIC_API_KEY",
+  "ANTHROPIC_AUTH_TOKEN",
+  "CLAUDE_CODE_OAUTH_TOKEN",
+  "ANTHROPIC_BASE_URL",
+] as const;
+
+/**
+ * Takes the provider credentials out of the daemon's environment and returns them. No child of the daemon inherits them
+ * from its environment; they are never logged or saved.
+ * @internal Exported for testing only.
+ */
+export function takeAgentCredentials(): Record<string, string> {
+  const credentials: Record<string, string> = {};
+  for (const key of AGENT_CREDENTIAL_KEYS) {
+    const value = process.env[key];
+    if (value !== undefined) credentials[key] = value;
+    delete process.env[key];
+  }
+  return credentials;
+}
+
 /** Default paths */
 const DEFAULT_STATE_DIR = getGlobalOmcStateRoot();
 const PID_FILE_PATH = join(DEFAULT_STATE_DIR, "reply-listener.pid");
@@ -151,6 +236,10 @@ export interface ReplyListenerState {
   lastPollAt: string | null;
   telegramLastUpdateId: number | null;
   discordLastMessageId: string | null;
+  /** Discord: messages sent before this time are not routed. Set by the first poll that finds the cursor empty. */
+  discordCutoffAt?: string | null;
+  /** Telegram: messages sent before this time are not routed. Set by the first poll that finds the cursor empty. */
+  telegramCutoffAt?: string | null;
   /** Feishu cursor: create_time (ms) of the newest message handled; null until the first run sets it */
   feishuLastCreateTimeMs?: number | null;
   /** Feishu message IDs handled at feishuLastCreateTimeMs (messages in the same millisecond) */
@@ -162,6 +251,8 @@ export interface ReplyListenerState {
   generation?: string;
   /** Platform-provided start identity that prevents PID-reuse signalling. */
   processStartIdentity?: string;
+  /** Platforms that refused their credentials at startup (OMC_CHANNELS_OPS=1). */
+  startupFailures?: StartupFailure[];
 }
 
 /** Daemon configuration (written to state file) */
@@ -209,11 +300,17 @@ export interface DaemonResponse {
  * Only includes allowlisted variables to prevent credential leakage.
  * @internal Exported for testing only.
  */
-export function createMinimalDaemonEnv(): NodeJS.ProcessEnv {
+export function createMinimalDaemonEnv(xEnabled = false): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = {};
   for (const key of DAEMON_ENV_ALLOWLIST) {
     if (process.env[key] !== undefined) {
       env[key] = process.env[key];
+    }
+  }
+  // The provider credentials reach the daemon only for its X agent, so only when reply.x is enabled.
+  if (xEnabled) {
+    for (const key of AGENT_CREDENTIAL_KEYS) {
+      if (process.env[key] !== undefined) env[key] = process.env[key];
     }
   }
   // Forward OMC_* env vars so the daemon can call getNotificationConfig()
@@ -282,6 +379,11 @@ function log(message: string): void {
   } catch {
     // Ignore log write errors
   }
+}
+
+/** Appends a line to the reply listener log (the same redaction and rotation as the daemon). */
+export function logReplyListener(message: string): void {
+  log(message);
 }
 
 /**
@@ -531,16 +633,22 @@ class RateLimiter {
 
   constructor(private readonly maxPerMinute: number) {}
 
-  canProceed(): boolean {
+  /** True when a slot is free. Takes no slot: call record() once the message is accepted. */
+  hasCapacity(): boolean {
     const now = Date.now();
     // Remove timestamps outside the window
     this.timestamps = this.timestamps.filter((t) => now - t < this.windowMs);
+    return this.timestamps.length < this.maxPerMinute;
+  }
 
-    if (this.timestamps.length >= this.maxPerMinute) {
-      return false;
-    }
+  /** Takes a slot. */
+  record(): void {
+    this.timestamps.push(Date.now());
+  }
 
-    this.timestamps.push(now);
+  canProceed(): boolean {
+    if (!this.hasCapacity()) return false;
+    this.record();
     return true;
   }
 
@@ -552,6 +660,423 @@ class RateLimiter {
 // ============================================================================
 // Injection
 // ============================================================================
+
+// ============================================================================
+// Chat Routes (OMC_REPLY_ROUTES=1)
+// ============================================================================
+
+/** Routed messages wait here for their debounce; the activation then decides which texts are injected. */
+let routing: { batcher: InboundBatcher; activation: ChatActivation } | null = null;
+
+function chatRouting(): { batcher: InboundBatcher; activation: ChatActivation } {
+  if (!routing) {
+    routing = {
+      batcher: new InboundBatcher({
+        debounceMs: debounceMsFromEnv(),
+        now: () => Date.now(),
+        slashKeepsOrder: () => chatSessionsEnabled(),
+      }),
+      activation: new ChatActivation(),
+    };
+  }
+  return routing;
+}
+
+/**
+ * Hand a message that is not a reply to a registered notification to the route that covers it. Returns false when
+ * the switch is off or no route covers the message: the reply path then handles the message as before. A covering route
+ * whose session has no pane drops the message with a warning (without its text) and returns true.
+ */
+export function routeInbound(
+  message: InboundMessage,
+  config: ReplyListenerDaemonConfig,
+  cutoff: number | null,
+): boolean {
+  // A message sent before the cut is consumed without a route, so the caller advances its cursor past it.
+  if (cutoff !== null && message.sentAt !== undefined && message.sentAt < cutoff) return true;
+  if (!routesEnabled(config)) return false;
+  if (message.text === "") return false;
+  const match = resolveRoute(message, config.routes ?? [], (sessionId) => lookupBySessionId(sessionId)?.tmuxPaneId);
+  if (!match) return false;
+  if (match.paneId === null) {
+    log(`WARN: ${match.route.platform} message dropped: the session of its route has no pane (${match.route.target.session ?? ""})`);
+    return true;
+  }
+  chatRouting().batcher.push(message, match);
+  return true;
+}
+
+/** True when chat routes can route a message: the switch is on and at least one route is configured. */
+function routesEnabled(config: ReplyListenerDaemonConfig): boolean {
+  return process.env.OMC_REPLY_ROUTES === "1" && (config.routes?.length ?? 0) > 0;
+}
+
+/** The wait before the first retry of a failed identity read; each further failure doubles it, up to the maximum. */
+const IDENTITY_RETRY_MIN_MS = 30_000;
+const IDENTITY_RETRY_MAX_MS = 600_000;
+
+/** Platforms whose bot identity read is failing: the current wait and the time of the next read. A successful read removes the platform. */
+const identityOutage = new Map<string, { waitMs: number; retryAt: number }>();
+
+/**
+ * Read the bot identity that chat routes and the mention check need. A failed read returns null, so the poll goes on
+ * without the routes and replies to sessions are not affected. After a failure the identity is not read again until the
+ * wait has passed; the wait doubles with each failure up to IDENTITY_RETRY_MAX_MS, so a hanging request costs one wait
+ * instead of a delay on every poll. The failure is logged once per outage.
+ */
+async function routeIdentity<T>(platform: string, read: () => Promise<T>): Promise<T | null> {
+  const outage = identityOutage.get(platform);
+  if (outage !== undefined && Date.now() < outage.retryAt) return null;
+  try {
+    const identity = await read();
+    identityOutage.delete(platform);
+    return identity;
+  } catch (error) {
+    const waitMs = outage === undefined ? IDENTITY_RETRY_MIN_MS : Math.min(outage.waitMs * 2, IDENTITY_RETRY_MAX_MS);
+    identityOutage.set(platform, { waitMs, retryAt: Date.now() + waitMs });
+    if (outage === undefined) {
+      log(
+        `WARN: ${platform} identity unavailable, chat routes skipped until it is read: ${redactTokens(error instanceof Error ? error.message : String(error))}`,
+      );
+    }
+    return null;
+  }
+}
+
+/** @internal Exported for testing only. Forgets the cached bot identities and the outage records. */
+export function resetBotIdentitiesForTests(): void {
+  telegramBotIdentity = null;
+  discordBotUserId = null;
+  identityOutage.clear();
+}
+
+const DISCORD_EPOCH_MS = 1420070400000;
+
+/** Time a Discord snowflake was created, in epoch milliseconds: its top bits count ms since the Discord epoch. */
+function discordSentAt(id: string): number {
+  return Math.floor(Number(id) / 2 ** 22) + DISCORD_EPOCH_MS;
+}
+
+/**
+ * The time before which messages are not routed, or null when they all may be. With an empty cursor the first poll
+ * after a start reads the backlog the platform still holds, and the dedup record lives in memory only: a restart would
+ * inject those messages again. A carried cursor already starts after the backlog, so it needs no cut.
+ */
+function routeCutoff(cutoffAt: string | null | undefined): number | null {
+  if (!cutoffAt) return null;
+  return Date.parse(cutoffAt);
+}
+
+const ROUTE_PLATFORM_LABEL: Record<InboundMessage["platform"], string> = {
+  telegram: "telegram",
+  "discord-bot": "discord",
+  "slack-bot": "slack",
+};
+
+/**
+ * Inject the routed texts that are due. The activation of each conversation decides which texts go into its pane;
+ * the rate limiter applies to every injection, as it does to replies.
+ */
+export async function deliverRoutedMessages(
+  config: ReplyListenerDaemonConfig,
+  state: ReplyListenerState,
+  rateLimiter: { canProceed(): boolean },
+): Promise<void> {
+  if (!routing) return;
+  for (const batch of routing.batcher.flush()) {
+    const { route } = batch.match;
+    const [first] = batch.messages;
+
+    const command = chatSessionsEnabled() ? parseSessionCommand(batch.text) : null;
+    if (command) {
+      if (!rateLimiter.canProceed()) {
+        log(`WARN: Rate limit exceeded, dropping chat command ${first.messageId}`);
+        state.errors++;
+        continue;
+      }
+      await runChatCommand(config, first, command, batch.match.paneId);
+      continue;
+    }
+
+    // With named tasks, a message without a reply goes to the selected task while that task's pane is still there.
+    // Without a selection it goes to the pane the route names. An unreadable task file stops the delivery rather than
+    // sending to the wrong pane.
+    let paneId: string | null;
+    try {
+      const task = selectedTaskOf(first);
+      const refusal = task ? refuseDeadTask(task, taskKey(first), sessionCommandDeps()) : null;
+      if (refusal !== null) {
+        await sendChatCommandReply(config, first, refusal);
+        continue;
+      }
+      paneId = task?.paneId ?? batch.match.paneId;
+    } catch (error) {
+      state.errors++;
+      log(`WARN: Chat tasks unreadable, routed message not delivered: ${errorText(error)}`);
+      continue;
+    }
+    // routeInbound batches only matches that have a pane; the check narrows the type.
+    if (paneId === null) continue;
+    const label = ROUTE_PLATFORM_LABEL[route.platform];
+    const injectionConfig = { ...config, maxMessageLength: route.maxInjectChars };
+    // consider() decides first, so a batch that injects nothing takes no token; each injection takes one token below.
+    const texts = routing.activation.consider(batch.match, batch.messages, (text) =>
+      sanitizeReplyText(text, label, injectionConfig),
+    );
+    for (const text of texts) {
+      if (!rateLimiter.canProceed()) {
+        log(`WARN: Rate limit exceeded, dropping routed message ${first.messageId}`);
+        state.errors++;
+        break;
+      }
+      const success = await injectReply(paneId, text, label, injectionConfig);
+      if (success) {
+        state.messagesInjected++;
+        if (paneId === batch.match.paneId) setImmediate(() => nameSessionPane(paneId, batch.text));
+      } else {
+        state.errors++;
+      }
+    }
+  }
+}
+
+function errorText(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
+function taskKey(message: InboundMessage): ChatTaskKey {
+  return { channel: message.platform, chatId: message.chat, senderId: message.senderId };
+}
+
+/** The selected task of the sender in this chat, when named chat tasks are on. */
+function selectedTaskOf(message: InboundMessage): ChatTask | undefined {
+  if (!chatSessionsEnabled()) return undefined;
+  return selectedChatTask(findChatTaskRecord(readChatTasks(), taskKey(message)));
+}
+
+/** The directory of a tmux pane: where a task started from that pane begins. */
+function projectDirOfPane(paneId: string): string {
+  const dir = tmuxExec(
+    ["display-message", "-p", "-t", paneId, "#{pane_current_path}"],
+    { stripTmux: true, timeout: 5000 },
+  ).trim();
+  if (dir === "") throw new Error(`pane ${paneId} has no directory`);
+  return dir;
+}
+
+/** Whether a task's pane is still listed under the tmux server it was started on: a pane id repeats after a restart. */
+function taskPaneState(task: ChatTask): TaskPaneState {
+  const panes = listTmuxPanesStrict(true);
+  if (panes === null) return "unknown";
+  return panes.some((pane) => pane.id === task.paneId && pane.server === task.server) ? "live" : "gone";
+}
+
+/** The deps that run a chat command against the registry, the tmux panes and the approval gates. */
+function sessionCommandDeps(): SessionCommandDeps {
+  return {
+    storePath: chatTasksPath(),
+    projectDir: projectDirOfPane,
+    launch: launchChatTask,
+    taskPane: taskPaneState,
+    interrupt: sendInterruptToPane,
+    pendingApproval: (paneId) =>
+      loadAllMappings().findLast((mapping) => mapping.tmuxPaneId === paneId && mapping.approvalRef !== undefined)
+        ?.approvalRef ?? null,
+    decide: (ref, decision, channel) => handleApprovalReply(ref, decision, channel),
+    discardPane: (paneId) => {
+      try {
+        tmuxExec(["kill-window", "-t", paneId], { stripTmux: true, timeout: 5000 });
+      } catch {
+        // the window may already be gone; the command reports the store error either way
+      }
+    },
+  };
+}
+
+/** Runs a /session, /sessions, /approve or /deny command and sends its reply to the chat it came from. */
+async function runChatCommand(
+  config: ReplyListenerDaemonConfig,
+  message: InboundMessage,
+  command: SessionCommand,
+  routePaneId: string,
+): Promise<void> {
+  const reply = await runSessionCommand(command, taskKey(message), routePaneId, sessionCommandDeps());
+  log(`Chat command ${command.kind} handled for ${message.platform} sender ${message.senderId}`);
+  await sendChatCommandReply(config, message, reply);
+}
+
+/** Sends a command reply as a reply to the command message, on the platform the command came from (non-critical). */
+async function sendChatCommandReply(
+  config: ReplyListenerDaemonConfig,
+  message: InboundMessage,
+  text: string,
+): Promise<void> {
+  if (message.platform === "telegram") {
+    if (!config.telegramBotToken) return;
+    await replyToTelegramMessage(config, {
+      chat_id: message.chat,
+      text,
+      reply_to_message_id: Number(message.messageId),
+    });
+  } else if (message.platform === "discord-bot") {
+    if (!config.discordBotToken) return;
+    await replyToDiscordMessage(config, message.chat, message.messageId, text);
+  } else if (config.slackBotToken) {
+    try {
+      await replySlackThread(config.slackBotToken, message.chat, message.thread ?? message.messageId, text);
+    } catch (e) {
+      log(`WARN: Failed to send Slack reply: ${e}`);
+    }
+  }
+}
+
+/**
+ * Poll the X mentions of the bot account on the configured interval. A poll still running is not started again, and
+ * a failed poll is logged without the token and retried at the next interval.
+ */
+function startXPolling(x: XReplyConfig, agentCredentials: Record<string, string>): void {
+  let polling = false;
+  const poll = async (): Promise<void> => {
+    if (polling) return;
+    polling = true;
+    try {
+      await pollXMentions({
+        apiBase: "https://api.x.com",
+        botUserId: x.botUserId,
+        accessToken: x.accessToken,
+        refresh: x.refresh,
+        allowFrom: x.allowFrom,
+        dailyReadLimit: x.dailyReadLimit,
+        guests: x.guests,
+        log,
+        stateFile: join(DEFAULT_STATE_DIR, "x-poll-state.json"),
+        ownerCwd: homedir(),
+        agentCredentials,
+        claudeCommand: "claude",
+        now: () => new Date(),
+      });
+    } catch (error) {
+      log(`WARN: X poll failed: ${redactTokens(error instanceof Error ? error.message : String(error))}`);
+    } finally {
+      polling = false;
+    }
+  };
+  void poll();
+  setInterval(() => void poll(), x.pollIntervalMs);
+}
+
+/** Panes whose title was set by a routed request: only the first request of a pane names it. */
+const namedPanes = new Set<string>();
+
+/**
+ * Name a routed pane after the first sentence of its first request, at most 40 characters. A pane whose title is
+ * set to anything but the host name keeps it, so a title set by hand is never overwritten.
+ */
+function nameSessionPane(paneId: string, requestText: string): void {
+  if (namedPanes.has(paneId)) return;
+  namedPanes.add(paneId);
+  try {
+    const current = tmuxExec(["display-message", "-p", "-t", paneId, "#{pane_title}"], {
+      stripTmux: true,
+      timeout: 2000,
+    }).trim();
+    if (current !== "" && current !== hostname()) return;
+    const sentence = requestText.split(/[.!?\n]/)[0].trim();
+    const title = Array.from(sentence).slice(0, 40).join("").trim();
+    if (title === "") return;
+    tmuxExec(["select-pane", "-t", paneId, "-T", tmuxFormatEscape(title)], { stripTmux: true, timeout: 2000 });
+  } catch {
+    // The title is cosmetic: a pane that cannot be renamed keeps its name.
+  }
+}
+
+/** The Telegram bot account behind the token: replies and mentions are matched against its id and username. */
+interface TelegramBot {
+  id: string;
+  username: string;
+}
+
+let telegramBotIdentity: TelegramBot | null = null;
+
+/** GET a Telegram Bot API method; resolves with the `result` of a 2xx response. */
+function telegramGet(path: string): Promise<any> {
+  return new Promise((resolve, reject) => {
+    const req = httpsRequest(
+      {
+        hostname: "api.telegram.org",
+        path,
+        method: "GET",
+        family: 4, // Force IPv4
+        timeout: 10000,
+      },
+      (res) => {
+        const chunks: Buffer[] = [];
+        res.on("data", (chunk: Buffer) => chunks.push(chunk));
+        res.on("end", () => {
+          try {
+            const body = JSON.parse(Buffer.concat(chunks).toString("utf-8"));
+            if (res.statusCode && res.statusCode >= 200 && res.statusCode < 300) {
+              resolve(body.result);
+            } else {
+              reject(new Error(`HTTP ${res.statusCode}`));
+            }
+          } catch (e) {
+            reject(e);
+          }
+        });
+      },
+    );
+
+    req.on("error", reject);
+    req.on("timeout", () => {
+      req.destroy();
+      reject(new Error("Request timeout"));
+    });
+
+    req.end();
+  });
+}
+
+/** The bot account behind the token, read once with getMe. A failed read throws; the poll retries at the next interval. */
+async function telegramBotAccount(token: string): Promise<TelegramBot> {
+  if (telegramBotIdentity !== null) return telegramBotIdentity;
+  const me = await telegramGet(`/bot${token}/getMe`);
+  if (typeof me?.id !== "number" || typeof me.username !== "string") {
+    throw new Error("Telegram getMe returned no bot identity");
+  }
+  const bot: TelegramBot = { id: String(me.id), username: me.username };
+  telegramBotIdentity = bot;
+  return bot;
+}
+
+/** A message names the bot when it has an @username mention of the bot or a text mention of its account. */
+function telegramMentionsBot(msg: any, bot: TelegramBot): boolean {
+  const text: string = msg.text ?? "";
+  const mention = `@${bot.username}`.toLowerCase();
+  return (msg.entities ?? []).some((entity: any) =>
+    entity.type === "mention"
+      ? text.slice(entity.offset, entity.offset + entity.length).toLowerCase() === mention
+      : entity.type === "text_mention" && String(entity.user?.id) === bot.id,
+  );
+}
+
+function telegramInbound(msg: any, bot: TelegramBot): InboundMessage {
+  const sender = msg.from ?? {};
+  const repliedToId = msg.reply_to_message?.from?.id;
+  return {
+    platform: "telegram",
+    chat: String(msg.chat.id),
+    thread: msg.message_thread_id === undefined ? undefined : String(msg.message_thread_id),
+    senderId: String(sender.id ?? ""),
+    sender: String(sender.username ?? sender.first_name ?? sender.id ?? ""),
+    messageId: String(msg.message_id),
+    text: msg.text ?? "",
+    // Only a reply to a message of this bot account counts as a mention; replies to other bots do not.
+    replyToBot: repliedToId !== undefined && String(repliedToId) === bot.id,
+    mentionsBot: telegramMentionsBot(msg, bot),
+    sentAt: msg.date === undefined ? undefined : msg.date * 1000,
+  };
+}
 
 /**
  * Inject reply text into a tmux pane after verification and sanitization.
@@ -855,17 +1380,81 @@ export async function injectReplyIntoHerdrPane(
   }
 }
 
-async function injectReply(
+/**
+ * Whether the /stop reply command is enabled. Off unless OMC_REPLY_STOP is "1".
+ */
+function replyStopEnabled(): boolean {
+  return process.env.OMC_REPLY_STOP === "1";
+}
+
+/**
+ * True when a reply is exactly the /stop command, ignoring surrounding whitespace and letter case.
+ * @internal Exported for testing only.
+ */
+export function isStopCommand(text: string): boolean {
+  return text.trim().toLowerCase() === "/stop";
+}
+
+/**
+ * The confirmation sent back to the chat once a reply was delivered. A /stop that
+ * interrupted the session is confirmed as such; every other reply keeps the injection text.
+ * @internal Exported for testing only.
+ */
+export function replyConfirmationText(text: string): string {
+  return replyStopEnabled() && isStopCommand(text)
+    ? "Interrupt sent to the session."
+    : "Injected into Claude Code session.";
+}
+
+/**
+ * Send Escape to the session in a pane, which interrupts the current response or tool call.
+ * Herdr panes go through the agent surface; tmux panes through send-keys.
+ */
+export async function sendInterruptToPane(paneId: string): Promise<boolean> {
+  if (isHerdrPaneId(paneId)) {
+    try {
+      await herdrSendKey(paneId, "esc");
+      log(`Sent interrupt to herdr pane ${paneId}`);
+      return true;
+    } catch (error) {
+      log(`ERROR: Failed to send interrupt to herdr pane ${paneId}: ${herdrErrorText(error)}`);
+      return false;
+    }
+  }
+
+  try {
+    tmuxExec(["send-keys", "-t", paneId, "Escape"], {
+      stripTmux: true,
+      timeout: 2000,
+    });
+    log(`Sent interrupt to pane ${paneId}`);
+    return true;
+  } catch (error) {
+    log(
+      `ERROR: Failed to send interrupt to pane ${paneId}: ${error instanceof Error ? error.message : String(error)}`,
+    );
+    return false;
+  }
+}
+
+/** Sends one reply; `sendText` types the text into a tmux pane and reports how far it got. */
+async function injectReplyOutcome(
   paneId: string,
   text: string,
   platform: string,
   config: ReplyListenerDaemonConfig,
-  mapping?: SessionMapping,
-): Promise<boolean> {
+  mapping: SessionMapping | undefined,
+  sendText: (paneId: string, text: string) => PaneSendOutcome,
+): Promise<PaneSendOutcome> {
+  const interrupt = replyStopEnabled() && isStopCommand(text);
+
   // Herdr pane ids (wN:pM) route to the Herdr agent surface; tmux panes
   // keep the send-keys path below.
   if (isHerdrPaneId(paneId)) {
-    return injectReplyIntoHerdrPane(paneId, text, platform, config, mapping);
+    if (interrupt) return (await sendInterruptToPane(paneId)) ? "delivered" : "not_attempted";
+    return (await injectReplyIntoHerdrPane(paneId, text, platform, config, mapping))
+      ? "delivered"
+      : "not_attempted";
   }
 
   // 1. Verify pane has content (non-empty pane = active session per registry)
@@ -876,18 +1465,23 @@ async function injectReply(
       `WARN: Pane ${paneId} appears empty. Skipping injection, removing stale mapping.`,
     );
     removeMessagesByPane(paneId);
-    return false;
+    return "not_attempted";
   }
+
+  if (interrupt) return (await sendInterruptToPane(paneId)) ? "delivered" : "not_attempted";
 
   const steps = buildReplyInjectionSteps(text, platform, config, mapping);
   const preview = steps.find((step) => step.kind === "literal")?.value ?? "";
 
-  const success =
-    mapping?.event === "ask-user-question"
-      ? sendReplyInjectionSteps(paneId, steps)
-      : sendToPane(paneId, preview, true);
+  let outcome: PaneSendOutcome;
+  if (mapping?.event === "ask-user-question") {
+    // Several tmux calls: a failure can come after some keys were typed.
+    outcome = sendReplyInjectionSteps(paneId, steps) ? "delivered" : "unconfirmed";
+  } else {
+    outcome = sendText(paneId, preview);
+  }
 
-  if (success) {
+  if (outcome === "delivered") {
     log(
       `Injected reply from ${platform} into pane ${paneId}: "${replyLogPreview(text, platform, config)}"`,
     );
@@ -895,12 +1489,334 @@ async function injectReply(
     log(`ERROR: Failed to inject reply into pane ${paneId}`);
   }
 
-  return success;
+  return outcome;
+}
+
+/**
+ * Deliver one reply to the pane of its session. True when the reply reached the pane.
+ * @internal Exported for testing only.
+ */
+export async function injectReply(
+  paneId: string,
+  text: string,
+  platform: string,
+  config: ReplyListenerDaemonConfig,
+  mapping?: SessionMapping,
+): Promise<boolean> {
+  const outcome = await injectReplyOutcome(paneId, text, platform, config, mapping, (pane, value) =>
+    sendToPane(pane, value, true) ? "delivered" : "not_attempted",
+  );
+  return outcome === "delivered";
+}
+
+// ============================================================================
+// Ingress Queue (OMC_CHANNELS_OPS=1)
+// ============================================================================
+
+/** A platform reply waiting for injection; `messageRef` is the platform message to acknowledge afterwards. */
+interface IngressPayload {
+  paneId: string;
+  text: string;
+  platform: "telegram" | "discord" | "slack";
+  mapping?: SessionMapping;
+  messageRef: string;
+}
+
+let ingressQueue: IngressQueue | null = null;
+
+function ingress(): IngressQueue {
+  if (!ingressQueue) {
+    ingressQueue = openIngressQueue(ingressQueuePath());
+  }
+  return ingressQueue;
+}
+
+/** Queues a reply; the caller saves the platform offset only after this returns. */
+function enqueueInjection(payload: IngressPayload): void {
+  ingress().enqueue(payload.platform, payload);
+  log(`Queued ${payload.platform} reply for pane ${payload.paneId}`);
+}
+
+/** Confirmation reaction and channel notice after a Discord reply was injected (non-critical). */
+async function acknowledgeDiscordInjection(
+  config: ReplyListenerDaemonConfig,
+  msg: { id: string; content: string },
+): Promise<void> {
+  // Send confirmation reaction (non-critical)
+  try {
+    await fetch(
+      `https://discord.com/api/v10/channels/${config.discordChannelId}/messages/${msg.id}/reactions/%E2%9C%85/@me`,
+      {
+        method: "PUT",
+        headers: { Authorization: `Bot ${config.discordBotToken}` },
+        signal: AbortSignal.timeout(5000),
+      },
+    );
+  } catch (e) {
+    log(`WARN: Failed to add confirmation reaction: ${e}`);
+  }
+
+  // Send injection notification to channel (non-critical)
+  try {
+    const mentionPrefix = config.discordMention ? `${config.discordMention} ` : "";
+    const feedbackAllowedMentions = config.discordMention
+      ? parseMentionAllowedMentions(config.discordMention)
+      : { parse: [] as string[] };
+    await fetch(
+      `https://discord.com/api/v10/channels/${config.discordChannelId}/messages`,
+      {
+        method: "POST",
+        headers: {
+          Authorization: `Bot ${config.discordBotToken}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          content: `${mentionPrefix}${replyConfirmationText(msg.content)}`,
+          message_reference: { message_id: msg.id },
+          allowed_mentions: feedbackAllowedMentions,
+        }),
+        signal: AbortSignal.timeout(5000),
+      },
+    );
+  } catch (e) {
+    log(`WARN: Failed to send injection channel notification: ${e}`);
+  }
+}
+
+/** Sends one plain reply to a Telegram message (non-critical). */
+async function replyToTelegramMessage(
+  config: ReplyListenerDaemonConfig,
+  reply: { chat_id: string | undefined; text: string; reply_to_message_id: number },
+): Promise<void> {
+  try {
+    const replyBody = JSON.stringify(reply);
+
+    await new Promise<void>((resolve) => {
+      const replyReq = httpsRequest(
+        {
+          hostname: "api.telegram.org",
+          path: `/bot${config.telegramBotToken}/sendMessage`,
+          method: "POST",
+          family: 4,
+          headers: {
+            "Content-Type": "application/json",
+            "Content-Length": Buffer.byteLength(replyBody),
+          },
+          timeout: 5000,
+        },
+        (res) => {
+          res.resume(); // Drain response
+          resolve();
+        },
+      );
+
+      replyReq.on("error", () => resolve());
+      replyReq.on("timeout", () => {
+        replyReq.destroy();
+        resolve();
+      });
+
+      replyReq.write(replyBody);
+      replyReq.end();
+    });
+  } catch (e) {
+    log(`WARN: Failed to send confirmation reply: ${e}`);
+  }
+}
+
+/** Confirmation reply to a Telegram message after its reply was injected (non-critical). */
+async function acknowledgeTelegramInjection(
+  config: ReplyListenerDaemonConfig,
+  messageId: number,
+  text: string,
+): Promise<void> {
+  await replyToTelegramMessage(config, {
+    chat_id: config.telegramChatId,
+    text: replyConfirmationText(text),
+    reply_to_message_id: messageId,
+  });
+}
+
+/** Plain reply to one Discord message in one channel (non-critical). */
+async function replyToDiscordMessage(
+  config: ReplyListenerDaemonConfig,
+  channelId: string,
+  messageId: string,
+  body: string,
+): Promise<void> {
+  try {
+    await fetch(`https://discord.com/api/v10/channels/${channelId}/messages`, {
+      method: "POST",
+      headers: {
+        Authorization: `Bot ${config.discordBotToken}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        content: body,
+        message_reference: { message_id: messageId },
+        allowed_mentions: { parse: [] as string[] },
+      }),
+      signal: AbortSignal.timeout(5000),
+    });
+  } catch (e) {
+    log(`WARN: Failed to send Discord reply: ${e}`);
+  }
+}
+
+/** Confirmation reaction on a Slack message after its reply was injected (non-critical). */
+async function acknowledgeSlackInjection(
+  botToken: string,
+  channelId: string,
+  ts: string,
+): Promise<void> {
+  try {
+    const { addSlackReaction } = await import("./slack-socket.js");
+    await addSlackReaction(botToken, channelId, ts);
+  } catch (e) {
+    log(`WARN: Failed to add Slack reaction: ${e}`);
+  }
+}
+
+async function acknowledgeIngress(
+  config: ReplyListenerDaemonConfig,
+  payload: IngressPayload,
+): Promise<void> {
+  if (payload.platform === "discord") {
+    await acknowledgeDiscordInjection(config, { id: payload.messageRef, content: payload.text });
+  } else if (payload.platform === "telegram") {
+    await acknowledgeTelegramInjection(config, Number(payload.messageRef), payload.text);
+  } else if (config.slackBotToken && config.slackChannelId) {
+    await acknowledgeSlackInjection(
+      config.slackBotToken,
+      config.slackChannelId,
+      payload.messageRef,
+    );
+  }
+}
+
+/**
+ * True when the session of a queued reply is still registered on the pane the reply was queued for. A tmux pane id
+ * is reused after the server restarts, so a reply must not be typed into whatever pane now carries that id.
+ */
+function sessionStillOnPane(payload: IngressPayload): boolean {
+  if (!payload.mapping) return false;
+  return lookupBySessionId(payload.mapping.sessionId)?.tmuxPaneId === payload.paneId;
+}
+
+/** Injects every queued reply that is due. Called once per poll cycle while OMC_CHANNELS_OPS=1. */
+async function drainIngressQueue(
+  config: ReplyListenerDaemonConfig,
+  state: ReplyListenerState,
+): Promise<void> {
+  const result = await drainIngress(ingress(), async (row): Promise<DeliveryOutcome> => {
+    const payload = row.payload as IngressPayload;
+    if (!sessionStillOnPane(payload)) {
+      log(`WARN: Queued reply for pane ${payload.paneId} no longer belongs to its session, not injected`);
+      return "dead";
+    }
+    const outcome = await injectReplyOutcome(
+      payload.paneId,
+      payload.text,
+      payload.platform,
+      config,
+      payload.mapping,
+      sendToPaneOutcome,
+    );
+    if (outcome === "unconfirmed") {
+      log(`WARN: Reply for pane ${payload.paneId} may have reached the pane, not retried`);
+      return "dead";
+    }
+    if (outcome !== "delivered") return "retry";
+    state.messagesInjected++;
+    await acknowledgeIngress(config, payload);
+    return "delivered";
+  });
+  state.errors += result.failed;
+}
+
+/** Failures are recorded only until the first poll cycle ends. */
+let startingUp = true;
+
+function noteStartupFailure(
+  state: ReplyListenerState,
+  platform: StartupPlatform,
+  reason: string,
+): void {
+  if (!channelOpsEnabled() || !startingUp) return;
+  state.startupFailures = recordStartupFailure(
+    state.startupFailures ?? [],
+    platform,
+    reason,
+  );
+}
+
+/**
+ * The platforms the poll cycle and the Slack listener act on, under the same conditions. Feishu and X are
+ * included so that the daemon exits 1 only when every poller failed, not when the platforms above did.
+ * @internal Exported for testing only.
+ */
+export function configuredPlatforms(
+  config: ReplyListenerDaemonConfig,
+): StartupPlatform[] {
+  const platforms: StartupPlatform[] = [];
+  if (config.telegramBotToken && config.telegramChatId) platforms.push("telegram");
+  if (
+    config.discordBotToken &&
+    config.discordChannelId &&
+    config.authorizedDiscordUserIds.length > 0
+  ) {
+    platforms.push("discord");
+  }
+  if (config.slackAppToken && config.slackBotToken && config.slackChannelId) {
+    platforms.push("slack");
+  }
+  if (
+    config.feishuAppId &&
+    config.feishuAppSecret &&
+    config.feishuChatId &&
+    (config.authorizedFeishuOpenIds ?? []).length > 0
+  ) {
+    platforms.push("feishu");
+  }
+  if (config.x) platforms.push("x");
+  return platforms;
+}
+
+/** Notes a chat or person the listener has seen (OMC_CHANNELS_OPS=1). Recording never stops a reply. */
+function noteObservedContact(
+  sighting: ContactSighting,
+  lookupName?: () => Promise<string | undefined>,
+): void {
+  if (!channelOpsEnabled()) return;
+  try {
+    const contact = observeContact(sighting);
+    if (lookupName && sighting.label === undefined) {
+      void scheduleLabelLookup(contact, lookupName);
+    }
+  } catch (e) {
+    log(`WARN: Failed to record observed contact: ${e instanceof Error ? e.message : String(e)}`);
+  }
 }
 
 // ============================================================================
 // Discord Polling
 // ============================================================================
+
+/** The Discord bot account behind the token, read once from /users/@me. Replies are matched against its id. */
+let discordBotUserId: string | null = null;
+
+async function discordBotAccountId(token: string): Promise<string> {
+  if (discordBotUserId !== null) return discordBotUserId;
+  const response = await fetch("https://discord.com/api/v10/users/@me", {
+    headers: { Authorization: `Bot ${token}` },
+    signal: AbortSignal.timeout(10000),
+  });
+  if (!response.ok) throw new Error(`Discord users/@me failed: HTTP ${response.status}`);
+  const me = (await response.json()) as { id?: unknown };
+  if (typeof me.id !== "string") throw new Error("Discord users/@me returned no bot id");
+  discordBotUserId = me.id;
+  return me.id;
+}
 
 /** Track when to back off Discord polling due to rate limits */
 let discordBackoffUntil = 0;
@@ -908,7 +1824,7 @@ let discordBackoffUntil = 0;
 /**
  * Poll Discord for new replies and inject them.
  */
-async function pollDiscord(
+export async function pollDiscord(
   config: ReplyListenerDaemonConfig,
   state: ReplyListenerState,
   rateLimiter: RateLimiter,
@@ -927,7 +1843,14 @@ async function pollDiscord(
     return;
   }
 
+  // Captured after the check above: a closure does not keep the narrowing of a property.
+  const botToken = config.discordBotToken;
+
   try {
+    // The bot identity is read only for the routes; without it the routes are skipped and the replies go on.
+    const botId = routesEnabled(config)
+      ? await routeIdentity("discord", () => discordBotAccountId(botToken))
+      : null;
     const after = state.discordLastMessageId
       ? `?after=${state.discordLastMessageId}&limit=10`
       : "?limit=10";
@@ -954,14 +1877,19 @@ async function pollDiscord(
 
     if (!response.ok) {
       log(`Discord API error: HTTP ${response.status}`);
+      if (response.status === 401 || response.status === 403) {
+        noteStartupFailure(state, "discord", `HTTP ${response.status}`);
+      }
       return;
     }
 
     const messages = (await response.json()) as Array<{
       id: string;
-      author: { id: string };
+      author: { id: string; username?: string };
       content: string;
       message_reference?: { message_id: string };
+      referenced_message?: { author: { id: string; bot?: boolean } } | null;
+      mentions?: Array<{ id: string }>;
     }>;
 
     if (!Array.isArray(messages) || messages.length === 0) return;
@@ -969,7 +1897,40 @@ async function pollDiscord(
     // Process messages in chronological order (oldest first; Discord returns newest first)
     const sorted = [...messages].reverse();
 
+    // The cutoff is set once, by the first poll that finds the cursor empty, and kept for every later page and poll.
+    if (state.discordLastMessageId === null && state.discordCutoffAt === undefined) state.discordCutoffAt = state.startedAt;
+    const cutoff = routeCutoff(state.discordCutoffAt);
     for (const msg of sorted) {
+      // Chat routes: a message that is not a reply to a registered notification goes to the route that covers it
+      const repliedTo = msg.message_reference?.message_id
+        ? lookupByMessageId("discord-bot", msg.message_reference.message_id)
+        : null;
+      if (
+        !repliedTo &&
+        botId !== null &&
+        routeInbound(
+          {
+            platform: "discord-bot",
+            chat: config.discordChannelId ?? "",
+            senderId: msg.author.id,
+            sender: msg.author.username ?? msg.author.id,
+            messageId: msg.id,
+            text: msg.content,
+            // Only a reply to a message of this bot account counts as a mention; replies to other bots do not.
+            replyToBot: msg.referenced_message?.author.id === botId,
+            // A mention is a user entry of the message whose id is this bot account (Discord's `mentions` array).
+            mentionsBot: botId !== null && (msg.mentions ?? []).some((user) => user.id === botId),
+            sentAt: discordSentAt(msg.id),
+          },
+          config,
+          cutoff,
+        )
+      ) {
+        state.discordLastMessageId = msg.id;
+        writeDaemonState(state);
+        continue;
+      }
+
       // Filter: message has message_reference (it's a reply)
       if (!msg.message_reference?.message_id) {
         // Still advance the offset
@@ -984,6 +1945,14 @@ async function pollDiscord(
         writeDaemonState(state);
         continue;
       }
+
+      noteObservedContact({
+        platform: "discord",
+        kind: "group",
+        chatId: config.discordChannelId ?? "",
+        userId: msg.author.id,
+        label: msg.author.username ?? msg.author.id,
+      });
 
       // Filter: referenced message exists in session registry
       const mapping = lookupByMessageId(
@@ -1030,7 +1999,7 @@ async function pollDiscord(
       }
 
       // Rate limiting
-      if (!rateLimiter.canProceed()) {
+      if (!rateLimiter.hasCapacity()) {
         log(`WARN: Rate limit exceeded, dropping Discord message ${msg.id}`);
         state.discordLastMessageId = msg.id;
         writeDaemonState(state);
@@ -1038,7 +2007,23 @@ async function pollDiscord(
         continue;
       }
 
+      if (channelOpsEnabled()) {
+        // Queued before the offset is saved: when the queue refuses the reply, the offset stays and the message is fetched again
+        enqueueInjection({
+          paneId: mapping.tmuxPaneId,
+          text: msg.content,
+          platform: "discord",
+          mapping,
+          messageRef: msg.id,
+        });
+        rateLimiter.record();
+        state.discordLastMessageId = msg.id;
+        writeDaemonState(state);
+        continue;
+      }
+
       // AT-MOST-ONCE: persist offset BEFORE injection
+      rateLimiter.record();
       state.discordLastMessageId = msg.id;
       writeDaemonState(state);
 
@@ -1052,48 +2037,7 @@ async function pollDiscord(
       );
       if (success) {
         state.messagesInjected++;
-
-        // Send confirmation reaction (non-critical)
-        try {
-          await fetch(
-            `https://discord.com/api/v10/channels/${config.discordChannelId}/messages/${msg.id}/reactions/%E2%9C%85/@me`,
-            {
-              method: "PUT",
-              headers: { Authorization: `Bot ${config.discordBotToken}` },
-              signal: AbortSignal.timeout(5000),
-            },
-          );
-        } catch (e) {
-          log(`WARN: Failed to add confirmation reaction: ${e}`);
-        }
-
-        // Send injection notification to channel (non-critical)
-        try {
-          const mentionPrefix = config.discordMention
-            ? `${config.discordMention} `
-            : "";
-          const feedbackAllowedMentions = config.discordMention
-            ? parseMentionAllowedMentions(config.discordMention)
-            : { parse: [] as string[] };
-          await fetch(
-            `https://discord.com/api/v10/channels/${config.discordChannelId}/messages`,
-            {
-              method: "POST",
-              headers: {
-                Authorization: `Bot ${config.discordBotToken}`,
-                "Content-Type": "application/json",
-              },
-              body: JSON.stringify({
-                content: `${mentionPrefix}Injected into Claude Code session.`,
-                message_reference: { message_id: msg.id },
-                allowed_mentions: feedbackAllowedMentions,
-              }),
-              signal: AbortSignal.timeout(5000),
-            },
-          );
-        } catch (e) {
-          log(`WARN: Failed to send injection channel notification: ${e}`);
-        }
+        await acknowledgeDiscordInjection(config, msg);
       } else {
         state.errors++;
       }
@@ -1115,7 +2059,7 @@ async function pollDiscord(
  * Poll Telegram for new replies and inject them.
  * Uses httpsRequest with family:4 to match sendTelegram() pattern.
  */
-async function pollTelegram(
+export async function pollTelegram(
   config: ReplyListenerDaemonConfig,
   state: ReplyListenerState,
   rateLimiter: RateLimiter,
@@ -1124,56 +2068,38 @@ async function pollTelegram(
     return;
   }
 
+  // Captured after the check above: a closure does not keep the narrowing of a property.
+  const botToken = config.telegramBotToken;
+
   try {
     const offset = state.telegramLastUpdateId
       ? state.telegramLastUpdateId + 1
       : 0;
     const path = `/bot${config.telegramBotToken}/getUpdates?offset=${offset}&timeout=0`;
 
-    const updates = await new Promise<any[]>((resolve, reject) => {
-      const req = httpsRequest(
-        {
-          hostname: "api.telegram.org",
-          path,
-          method: "GET",
-          family: 4, // Force IPv4
-          timeout: 10000,
-        },
-        (res) => {
-          const chunks: Buffer[] = [];
-          res.on("data", (chunk: Buffer) => chunks.push(chunk));
-          res.on("end", () => {
-            try {
-              const body = JSON.parse(Buffer.concat(chunks).toString("utf-8"));
-              if (
-                res.statusCode &&
-                res.statusCode >= 200 &&
-                res.statusCode < 300
-              ) {
-                resolve(body.result || []);
-              } else {
-                reject(new Error(`HTTP ${res.statusCode}`));
-              }
-            } catch (e) {
-              reject(e);
-            }
-          });
-        },
-      );
+    const updates: any[] = (await telegramGet(path)) || [];
+    // The bot identity is read only for the routes and the mention check; without it they are skipped and the replies go on.
+    const bot = routesEnabled(config)
+      ? await routeIdentity("telegram", () => telegramBotAccount(botToken))
+      : null;
 
-      req.on("error", reject);
-      req.on("timeout", () => {
-        req.destroy();
-        reject(new Error("Request timeout"));
-      });
-
-      req.end();
-    });
-
+    // The cutoff is set once, by the first poll that finds the cursor empty, and kept for every later page and poll.
+    if (state.telegramLastUpdateId === null && state.telegramCutoffAt === undefined) state.telegramCutoffAt = state.startedAt;
+    const cutoff = routeCutoff(state.telegramCutoffAt);
     for (const update of updates) {
       const msg = update.message;
       if (!msg) {
         // Always advance offset even for non-message updates
+        state.telegramLastUpdateId = update.update_id;
+        writeDaemonState(state);
+        continue;
+      }
+
+      // Chat routes: a message that is not a reply to a registered notification goes to the route that covers it
+      const repliedTo = msg.reply_to_message?.message_id
+        ? lookupByMessageId("telegram", String(msg.reply_to_message.message_id))
+        : null;
+      if (bot !== null && !repliedTo && routeInbound(telegramInbound(msg, bot), config, cutoff)) {
         state.telegramLastUpdateId = update.update_id;
         writeDaemonState(state);
         continue;
@@ -1192,6 +2118,14 @@ async function pollTelegram(
         writeDaemonState(state);
         continue;
       }
+
+      noteObservedContact({
+        platform: "telegram",
+        kind: Number(msg.chat.id) < 0 ? "group" : "peer",
+        chatId: String(msg.chat.id),
+        userId: msg.from?.id !== undefined ? String(msg.from.id) : undefined,
+        label: msg.from?.first_name ?? msg.from?.username,
+      });
 
       // Filter: referenced message exists in session registry
       const mapping = lookupByMessageId(
@@ -1267,7 +2201,7 @@ async function pollTelegram(
       }
 
       // Rate limiting
-      if (!rateLimiter.canProceed()) {
+      if (!rateLimiter.hasCapacity()) {
         log(
           `WARN: Rate limit exceeded, dropping Telegram message ${msg.message_id}`,
         );
@@ -1277,7 +2211,23 @@ async function pollTelegram(
         continue;
       }
 
+      if (channelOpsEnabled()) {
+        // Queued before the offset is saved: when the queue refuses the reply, the offset stays and the update is fetched again
+        enqueueInjection({
+          paneId: mapping.tmuxPaneId,
+          text,
+          platform: "telegram",
+          mapping,
+          messageRef: String(msg.message_id),
+        });
+        rateLimiter.record();
+        state.telegramLastUpdateId = update.update_id;
+        writeDaemonState(state);
+        continue;
+      }
+
       // AT-MOST-ONCE: persist offset BEFORE injection
+      rateLimiter.record();
       state.telegramLastUpdateId = update.update_id;
       writeDaemonState(state);
 
@@ -1291,46 +2241,7 @@ async function pollTelegram(
       );
       if (success) {
         state.messagesInjected++;
-
-        // Send confirmation reply (non-critical)
-        try {
-          const replyBody = JSON.stringify({
-            chat_id: config.telegramChatId,
-            text: "Injected into Claude Code session.",
-            reply_to_message_id: msg.message_id,
-          });
-
-          await new Promise<void>((resolve) => {
-            const replyReq = httpsRequest(
-              {
-                hostname: "api.telegram.org",
-                path: `/bot${config.telegramBotToken}/sendMessage`,
-                method: "POST",
-                family: 4,
-                headers: {
-                  "Content-Type": "application/json",
-                  "Content-Length": Buffer.byteLength(replyBody),
-                },
-                timeout: 5000,
-              },
-              (res) => {
-                res.resume(); // Drain response
-                resolve();
-              },
-            );
-
-            replyReq.on("error", () => resolve());
-            replyReq.on("timeout", () => {
-              replyReq.destroy();
-              resolve();
-            });
-
-            replyReq.write(replyBody);
-            replyReq.end();
-          });
-        } catch (e) {
-          log(`WARN: Failed to send confirmation reply: ${e}`);
-        }
+        await acknowledgeTelegramInjection(config, msg.message_id, text);
       } else {
         state.errors++;
       }
@@ -1341,6 +2252,10 @@ async function pollTelegram(
       error instanceof Error ? error.message : String(error),
     );
     log(`Telegram polling error: ${state.lastError}`);
+    const message = error instanceof Error ? error.message : String(error);
+    if (message === "HTTP 401" || message === "HTTP 403") {
+      noteStartupFailure(state, "telegram", message);
+    }
   }
 }
 
@@ -1574,6 +2489,28 @@ async function handleFeishuMessage(
 const PRUNE_INTERVAL_MS = 60 * 60 * 1000;
 
 /**
+ * The state a daemon starts from: the saved state, or a fresh one, with this process as the pid. Failures saved by
+ * an earlier run describe credentials that may since have been fixed, so they are cleared here.
+ * @internal Exported for testing only.
+ */
+export function resumeDaemonState(saved: ReplyListenerState | null): ReplyListenerState {
+  const state: ReplyListenerState = saved || {
+    isRunning: true,
+    pid: process.pid,
+    startedAt: new Date().toISOString(),
+    lastPollAt: null,
+    telegramLastUpdateId: null,
+    discordLastMessageId: null,
+    messagesInjected: 0,
+    errors: 0,
+  };
+  state.isRunning = true;
+  state.pid = process.pid;
+  state.startupFailures = [];
+  return state;
+}
+
+/**
  * Record this daemon's own start identity in its state and PID record. The parent
  * records it asynchronously and may exit first, and the poll loop rewrites the state
  * from its own copy on every tick, which would drop an identity written later.
@@ -1607,6 +2544,9 @@ export async function recordDaemonStartIdentity(
  */
 async function pollLoop(): Promise<void> {
   log("Reply listener daemon starting poll loop");
+  const agentCredentials = takeAgentCredentials();
+  // The daemon is long-lived: the helper gets its configured timeout, not the 1 s hook budget.
+  loadSecretsHelper(Number.POSITIVE_INFINITY);
 
   const config = await buildDaemonConfig();
   if (!config) {
@@ -1614,19 +2554,9 @@ async function pollLoop(): Promise<void> {
     process.exit(1);
   }
 
-  const state = readDaemonState() || {
-    isRunning: true,
-    pid: process.pid,
-    startedAt: new Date().toISOString(),
-    lastPollAt: null,
-    telegramLastUpdateId: null,
-    discordLastMessageId: null,
-    messagesInjected: 0,
-    errors: 0,
-  };
+  if (config.x) startXPolling(config.x, agentCredentials);
 
-  state.isRunning = true;
-  state.pid = process.pid;
+  const state = resumeDaemonState(readDaemonState());
   await recordDaemonStartIdentity(state);
 
   const rateLimiter = new RateLimiter(config.rateLimitPerMinute);
@@ -1667,6 +2597,39 @@ async function pollLoop(): Promise<void> {
               log(
                 `REJECTED Slack message from unauthorized user ${event.user}`,
               );
+              return;
+            }
+
+            noteObservedContact(
+              {
+                platform: "slack",
+                kind: "group",
+                chatId: slackChannelId,
+                userId: event.user,
+              },
+              () => lookupSlackUserName(slackBotToken, event.user),
+            );
+
+            // Chat routes: a message that is not a reply to a registered notification goes to the route that covers it
+            const threadRoot =
+              event.thread_ts && event.thread_ts !== event.ts ? event.thread_ts : undefined;
+            const repliedTo = threadRoot ? lookupByMessageId("slack-bot", threadRoot) : null;
+            if (
+              !repliedTo &&
+              routeInbound(
+                {
+                  platform: "slack-bot",
+                  chat: slackChannelId,
+                  thread: threadRoot,
+                  senderId: event.user,
+                  sender: event.user,
+                  messageId: event.ts,
+                  text: event.text,
+                },
+                config,
+                null,
+              )
+            ) {
               return;
             }
 
@@ -1724,6 +2687,17 @@ async function pollLoop(): Promise<void> {
               return;
             }
 
+            if (channelOpsEnabled()) {
+              enqueueInjection({
+                paneId: targetPaneId,
+                text: event.text,
+                platform: "slack",
+                mapping: targetMapping,
+                messageRef: event.ts,
+              });
+              return;
+            }
+
             // Inject reply
             const success = await injectReply(
               targetPaneId,
@@ -1735,13 +2709,7 @@ async function pollLoop(): Promise<void> {
             if (success) {
               state.messagesInjected++;
               writeDaemonState(state);
-
-              // Send confirmation reaction (non-critical)
-              try {
-                await addSlackReaction(slackBotToken, slackChannelId, event.ts);
-              } catch (e) {
-                log(`WARN: Failed to add Slack reaction: ${e}`);
-              }
+              await acknowledgeSlackInjection(slackBotToken, slackChannelId, event.ts);
             } else {
               state.errors++;
               writeDaemonState(state);
@@ -1750,12 +2718,12 @@ async function pollLoop(): Promise<void> {
           log,
         );
 
-        await slackSocket.start();
+        await slackSocket.start({ failOnRefusal: channelOpsEnabled() });
         log("Slack Socket Mode listener started");
       } catch (e) {
-        log(
-          `ERROR: Failed to start Slack Socket Mode: ${e instanceof Error ? e.message : String(e)}`,
-        );
+        const message = e instanceof Error ? e.message : String(e);
+        log(`ERROR: Failed to start Slack Socket Mode: ${message}`);
+        noteStartupFailure(state, "slack", message);
         slackSocket = null;
       }
     }
@@ -1769,6 +2737,7 @@ async function pollLoop(): Promise<void> {
       slackSocket.stop();
       slackSocket = null;
     }
+    if (channelStreamTimer) clearInterval(channelStreamTimer);
     writeDaemonState(state);
     removePidFile();
     process.exit(0);
@@ -1776,6 +2745,15 @@ async function pollLoop(): Promise<void> {
 
   process.on("SIGTERM", shutdown);
   process.on("SIGINT", shutdown);
+
+  // Channel stream (OMC_CHANNEL_STREAM): progress drafts for the turns the hooks record. Its own timer, so the
+  // draft timings do not wait for the reply poll.
+  const channelStream = createDaemonChannelStream(config, process.env, log);
+  const channelStreamTimer = channelStream
+    ? setInterval(() => {
+        void channelStream.tick(Date.now());
+      }, CHANNEL_TICK_MS)
+    : null;
 
   // Prune stale registry entries on startup
   try {
@@ -1793,6 +2771,35 @@ async function pollLoop(): Promise<void> {
       await pollDiscord(config, state, rateLimiter);
       await pollTelegram(config, state, rateLimiter);
       await pollFeishu(config, state, rateLimiter);
+      await deliverRoutedMessages(config, state, rateLimiter);
+
+      if (startingUp) {
+        startingUp = false;
+        const verdict = startupVerdict(
+          configuredPlatforms(config),
+          state.startupFailures ?? [],
+        );
+        if (channelOpsEnabled() && verdict === "all-failed") {
+          log("ERROR: Every configured platform refused its credentials, exiting");
+          state.isRunning = false;
+          writeDaemonState(state);
+          removePidFile();
+          process.exit(1);
+        }
+      }
+
+      if (channelOpsEnabled()) {
+        // A failing queue must not stop the poll cycle, the verdict or the prune below
+        try {
+          await drainIngressQueue(config, state);
+        } catch (drainError) {
+          state.errors++;
+          state.lastError = redactTokens(
+            drainError instanceof Error ? drainError.message : String(drainError),
+          );
+          log(`Ingress drain error: ${state.lastError}`);
+        }
+      }
 
       // Periodic prune (every hour)
       if (Date.now() - lastPruneAt > PRUNE_INTERVAL_MS) {
@@ -1886,7 +2893,7 @@ export function startReplyListener(
       detached: true,
       stdio: "ignore",
       cwd: process.cwd(),
-      env: childEnv(createMinimalDaemonEnv()),
+      env: childEnv(createMinimalDaemonEnv(getReplyConfig()?.x !== undefined)),
     });
 
     child.unref();

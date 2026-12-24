@@ -7,7 +7,7 @@
  * wins and the project entry is skipped.
  */
 
-import { closeSync, fstatSync, lstatSync, readSync, realpathSync, statSync, unwatchFile, watchFile, type Stats } from 'fs';
+import { closeSync, fstatSync, lstatSync, readSync, realpathSync, type Stats, statSync, unwatchFile, watchFile } from 'fs';
 import { isIPv6 } from 'net';
 import { basename, dirname, isAbsolute, join, resolve } from 'path';
 import { z } from 'zod';
@@ -25,6 +25,7 @@ import {
 
 // A registry file is small; reading stops after MAX_REGISTRY_BYTES + 1 bytes.
 export const MAX_REGISTRY_BYTES = 64 * 1024;
+const WATCH_INTERVAL_MS = 2000;
 
 const NAME_MESSAGE = 'name must be 1 to 64 characters: letters, digits, "_" or "-"';
 const ADDRESS_MESSAGE =
@@ -32,14 +33,12 @@ const ADDRESS_MESSAGE =
 const USER_MESSAGE = 'user has the same form as host';
 const PORT_MESSAGE = 'port must be an integer from 1 to 65535';
 const KEY_MESSAGE = 'key must be an absolute path to an existing file';
-const WATCH_INTERVAL_MS = 2000;
 
 export const sshHostScopeSchema = z.enum(['user', 'project']);
 export type SshHostScope = z.infer<typeof sshHostScopeSchema>;
 
 const NAME_PATTERN = /^[A-Za-z0-9_-]{1,64}$/;
 const ADDRESS_PATTERN = /^[A-Za-z0-9._:\[\]-]{1,253}$/;
-
 function addressSchema(message: string) {
   return z
     .string({ required_error: message, invalid_type_error: message })

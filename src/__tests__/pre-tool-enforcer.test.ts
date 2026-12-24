@@ -2556,6 +2556,46 @@ describe('pre-tool-enforcer agents.<name>.model injection (issue #3242)', () => 
     expect(updatedModel(output)).toBe('opus');
   });
 
+  it('injects the model of the profile selected by OMC_MODEL_PROFILE', () => {
+    writeUserConfig('{ "modelProfiles": { "eco": { "agents": { "executor": { "model": "haiku" } } } } }');
+    const output = run(
+      {
+        tool_name: 'Agent',
+        toolInput: { subagent_type: 'executor', prompt: 'x', description: 'd' },
+        session_id: 'session-profile-env',
+      },
+      { OMC_MODEL_PROFILE: 'eco' },
+    );
+    expect(updatedModel(output)).toBe('haiku');
+  });
+
+  it('falls back to the agents override when OMC_MODEL_PROFILE names no profile', () => {
+    writeUserConfig('{ "agents": { "executor": { "model": "opus" } }, "modelProfiles": { "eco": { "agents": { "executor": { "model": "haiku" } } } } }');
+    const output = run(
+      {
+        tool_name: 'Agent',
+        toolInput: { subagent_type: 'executor', prompt: 'x', description: 'd' },
+        session_id: 'session-profile-unknown',
+      },
+      { OMC_MODEL_PROFILE: 'missing' },
+    );
+    expect(updatedModel(output)).toBe('opus');
+  });
+
+  it('keeps the profile model over the agents override of the project file', () => {
+    writeUserConfig('{ "modelProfiles": { "eco": { "agents": { "executor": { "model": "haiku" } } } } }');
+    writeProjectConfig('{ "agents": { "executor": { "model": "opus" } } }');
+    const output = run(
+      {
+        tool_name: 'Agent',
+        toolInput: { subagent_type: 'executor', prompt: 'x', description: 'd' },
+        session_id: 'session-profile-precedence',
+      },
+      { OMC_MODEL_PROFILE: 'eco' },
+    );
+    expect(updatedModel(output)).toBe('haiku');
+  });
+
   it('does not inject under forceInherit even when an override is configured', () => {
     writeUserConfig('{ "agents": { "explore": { "model": "sonnet" } } }');
     const output = run(

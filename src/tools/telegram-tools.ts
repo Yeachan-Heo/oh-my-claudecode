@@ -10,9 +10,11 @@ import { basename, isAbsolute, join } from 'path';
 import { z } from 'zod';
 import type { ToolDef } from '../mcp/tool-registry.js';
 import { getNotificationConfig } from '../notifications/config.js';
+import { loadSecretsHelper } from '../notifications/secrets-helper.js';
 import { sendTelegramDocument } from '../notifications/dispatcher.js';
 import { redactTokens } from '../notifications/redact.js';
 import { validateWorkingDirectory } from '../lib/worktree-paths.js';
+import { isOffRecordEgress } from '../../scripts/lib/off-record-gate.mjs';
 import { verifyPath } from '../../scripts/provider/lib/advisor-input.cjs';
 import { capToolText, frameUntrusted, resolveToolFile } from './tool-output.js';
 
@@ -24,7 +26,7 @@ const FRAME_OVERHEAD = Buffer.byteLength(frameUntrusted('', FRAME_META), 'utf8')
 
 const telegramSendFileSchema = {
   path: z.string().min(1).describe('Project file: relative to the project root, or absolute inside it.'),
-  caption: z.string().max(1024).optional(),
+  caption: z.string().max(1024).optional().describe('Caption, up to 1024 chars.'),
 };
 const argsSchema = z.object(telegramSendFileSchema);
 
@@ -42,6 +44,13 @@ async function handler(args: unknown) {
     return reply('Invalid arguments: path is required; caption is at most 1024 characters.', true);
   }
 
+  if (isOffRecordEgress({ sessionId: process.env.CLAUDE_CODE_SESSION_ID })) {
+    return reply('Not sent: this session is off-record.', true);
+  }
+
+  // The helper runs on the first use of this tool, so a server without the telegram group never runs it. The server is
+  // long-lived: the helper gets its configured timeout, not the 1 s hook budget. The first call decides.
+  loadSecretsHelper(Number.POSITIVE_INFINITY);
   const telegram = getNotificationConfig()?.telegram;
   if (!telegram?.enabled) {
     return reply(
