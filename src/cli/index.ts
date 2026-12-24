@@ -4212,7 +4212,6 @@ if (plansCommandEnabled()) program.addCommand(plansCommand());
 if (process.env.OMC_MOBILE === '1') program.addCommand(mobileCommand());
 program.addCommand(a2aCommand());
 program.addCommand(referencesCommand());
-program.addCommand(buildPolicyCommand());
 program.addCommand(remoteCommand());
 program.addCommand(profileCommand());
 program.addCommand(notifyCommand());

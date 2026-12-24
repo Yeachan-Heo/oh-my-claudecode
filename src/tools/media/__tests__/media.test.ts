@@ -30,6 +30,7 @@ import {
   updateJob,
 } from '../../../../scripts/lib/media-jobs.mjs';
 import { resolveOmcStateRoot } from '../../../../scripts/lib/state-root.mjs';
+import { setOffRecord } from '../../../../scripts/lib/off-record-gate.mjs';
 import {
   ADAPTERS,
   isAllowedMediaUrl,
@@ -1845,5 +1846,46 @@ describe('media tools: actions (08.4)', { timeout: 20_000 }, () => {
     vi.mocked(isExternalLLMDisabled).mockReturnValue(false);
     const unknown = await videoGenerateTool.handler({ action: 'status', job_id: '00000000-0000-4000-8000-000000000000' });
     expect(unknown.isError).toBe(true);
+  });
+});
+
+describe('media tools: off-record sessions', () => {
+  const OFF = 'media-off-record-session';
+  const ON = 'media-on-record-session';
+
+  it.each([
+    ['video_generate', 'video'],
+    ['music_generate', 'music'],
+  ])('%s is refused in an off-record session and starts no job', async (name, kind) => {
+    const tool = kind === 'video' ? videoGenerateTool : musicGenerateTool;
+    const logDir = join(root, 'jev');
+    useConfig({ media: { models: { video: { fal: 'fal-ai/t' }, music: { fal: 'fal-ai/m' } } } });
+    setOffRecord({ sessionId: OFF, offRecord: true }, { OMC_OFF_RECORD: '1', OMC_JEV_LOG_DIR: logDir });
+    vi.stubEnv('OMC_OFF_RECORD', '1');
+    vi.stubEnv('OMC_JEV_LOG_DIR', logDir);
+    vi.stubEnv('CLAUDE_CODE_SESSION_ID', OFF);
+    try {
+      const result = await tool.handler({ action: 'generate', prompt: 'x' });
+      expect(result.isError).toBe(true);
+      expect(textOf(result)).toBe(`${name} is refused: this session is off-record.`);
+      expect(listJobs(getOmcRoot(projectRoot), 'video')).toEqual([]);
+      expect(listJobs(getOmcRoot(projectRoot), 'music')).toEqual([]);
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
+  it('control: an unmarked session passes the off-record check and reaches the provider chain', async () => {
+    const logDir = join(root, 'jev');
+    useConfig({}, undefined);
+    vi.stubEnv('OMC_OFF_RECORD', '1');
+    vi.stubEnv('OMC_JEV_LOG_DIR', logDir);
+    vi.stubEnv('CLAUDE_CODE_SESSION_ID', ON);
+    try {
+      const result = await videoGenerateTool.handler({ action: 'generate', prompt: 'x' });
+      expect(textOf(result)).toMatch(/No provider for video/);
+    } finally {
+      vi.unstubAllEnvs();
+    }
   });
 });
