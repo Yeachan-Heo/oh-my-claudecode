@@ -1,11 +1,12 @@
 import { describe, expect, it } from 'vitest';
 import { chmodSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'fs';
 import { mkdtempSync } from 'fs';
-import { join, dirname } from 'path';
+import { delimiter, join, dirname } from 'path';
 import { tmpdir } from 'os';
 import { spawnSync } from 'child_process';
 import { fileURLToPath } from 'url';
-import { parseAskArgs, resolveAskAdvisorScriptPath } from '../ask.js';
+import { ASK_READ_ONLY_ROLES, parseAskArgs, resolveAskAdvisorScriptPath } from '../ask.js';
+import { PROVIDER_BINARIES, buildProviderArgs } from '../../../scripts/lib/provider-args.mjs';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = join(__dirname, '..', '..', '..');
@@ -390,7 +391,7 @@ syncBuiltinESMExports();
 describe('parseAskArgs', () => {
   it('accepts Muse with a role prompt', () => {
     expect(parseAskArgs(['muse', '--agent-prompt', 'critic', '--prompt', 'review'])).toEqual({
-      provider: 'muse', agentPromptRole: 'critic', prompt: 'review',
+      provider: 'muse', agentPromptRole: 'critic', prompt: 'review', readOnly: true,
     });
   });
   it('supports positional and print/prompt flag forms', () => {
@@ -646,6 +647,45 @@ describe('run-provider-advisor script contract', () => {
 
       const artifact = readFileSync(artifactPath, 'utf8');
       expect(artifact).toContain('FAKE_PROVIDER_OK:artifact path contract');
+    } finally {
+      rmSync(wd, { recursive: true, force: true });
+    }
+  });
+
+  it('writes no .json sibling of the artifact without OMC_ASK_ARTIFACT_JSON=1', () => {
+    const wd = mkdtempSync(join(tmpdir(), 'omc-ask-sidecar-off-'));
+    try {
+      const binDir = writeFakeProviderBinary(wd, 'claude');
+      const result = runAdvisorScript(
+        ['claude', '--print', 'no sidecar'],
+        wd,
+        { PATH: `${binDir}:${process.env.PATH || ''}` },
+      );
+
+      expect(result.status).toBe(0);
+      const artifactPath = result.stdout.trim();
+      expect(existsSync(artifactPath)).toBe(true);
+      expect(existsSync(artifactPath.replace(/\.md$/, '.json'))).toBe(false);
+    } finally {
+      rmSync(wd, { recursive: true, force: true });
+    }
+  });
+
+  it('writes the provider run next to the artifact with OMC_ASK_ARTIFACT_JSON=1', () => {
+    const wd = mkdtempSync(join(tmpdir(), 'omc-ask-sidecar-on-'));
+    try {
+      const binDir = writeFakeProviderBinary(wd, 'claude');
+      const result = runAdvisorScript(
+        ['claude', '--print', 'sidecar contract'],
+        wd,
+        { PATH: `${binDir}:${process.env.PATH || ''}`, OMC_ASK_ARTIFACT_JSON: '1' },
+      );
+
+      expect(result.status).toBe(0);
+      const sidecar = JSON.parse(readFileSync(result.stdout.trim().replace(/\.md$/, '.json'), 'utf8')) as Record<string, unknown>;
+      expect(Object.keys(sidecar).sort()).toEqual(['exitCode', 'provider', 'stderr', 'stdout']);
+      expect(sidecar).toMatchObject({ provider: 'claude', exitCode: 0 });
+      expect(String(sidecar.stdout)).toContain('FAKE_PROVIDER_OK:sidecar contract');
     } finally {
       rmSync(wd, { recursive: true, force: true });
     }
@@ -1665,7 +1705,7 @@ describe('omc ask read-only mode (per call, --read-only)', () => {
       const calls = JSON.parse(readFileSync(capturePath, 'utf8')) as Array<{ command: string; args: string[] }>;
       expect(calls[1]).toMatchObject({
         command: 'claude',
-        args: ['-p', 'review this', '--permission-mode', 'plan', '--tools', 'Read,Grep,Glob'],
+        args: ['-p', 'review this', '--permission-mode', 'plan', '--no-session-persistence', '--tools', 'Read,Grep,Glob'],
       });
     } finally {
       rmSync(wd, { recursive: true, force: true });
@@ -1693,7 +1733,7 @@ describe('omc ask read-only mode (per call, --read-only)', () => {
       }>;
       expect(calls[1]).toMatchObject({
         command: 'claude',
-        args: ['-p', '--permission-mode', 'plan', '--tools', 'Read,Grep,Glob'],
+        args: ['-p', '--permission-mode', 'plan', '--no-session-persistence', '--tools', 'Read,Grep,Glob'],
         options: { input: multilinePrompt },
       });
     } finally {
@@ -1715,12 +1755,335 @@ describe('omc ask read-only mode (per call, --read-only)', () => {
       expect(result.status).toBe(1);
       expect(result.stderr).toContain('--read-only is not supported for grok');
       expect(result.stderr).toContain('supported providers: claude, codex, gemini');
+      expect(result.stderr).toContain('--allow-write');
 
       const calls = JSON.parse(readFileSync(capturePath, 'utf8')) as Array<{ args: string[] }>;
       expect(calls.some((call) => call.args.includes('--always-approve'))).toBe(false);
     } finally {
       rmSync(wd, { recursive: true, force: true });
     }
+  });
+});
+
+describe('omc ask agent-role read-only default (--allow-write)', () => {
+  const AGENTS_DIR = join(REPO_ROOT, 'agents');
+
+  it('lists the seven read-only roles of the readonly profile', () => {
+    expect([...ASK_READ_ONLY_ROLES].sort()).toEqual([
+      'analyst', 'architect', 'code-reviewer', 'critic', 'document-specialist', 'explore', 'security-reviewer',
+    ]);
+  });
+
+  it('gives every read-only role a disallowedTools entry for Write and Edit', () => {
+    for (const role of ASK_READ_ONLY_ROLES) {
+      const content = readFileSync(join(AGENTS_DIR, `${role}.md`), 'utf8');
+      const line = content.match(/^disallowedTools:(.*)$/m)?.[1] ?? '';
+      const denied = line.split(',').map((entry) => entry.trim());
+      expect(denied, role).toContain('Write');
+      expect(denied, role).toContain('Edit');
+    }
+  });
+
+  it('sets readOnly for a read-only role and leaves other roles on write access', () => {
+    for (const role of ASK_READ_ONLY_ROLES) {
+      expect(parseAskArgs(['codex', '--agent-prompt', role, 'x']).readOnly, role).toBe(true);
+    }
+    for (const role of ['executor', 'verifier', 'scientist']) {
+      expect(parseAskArgs(['codex', '--agent-prompt', role, 'x'])).not.toHaveProperty('readOnly');
+    }
+    expect(parseAskArgs(['codex', '--agent-prompt=CRITIC', 'x']).readOnly).toBe(true);
+  });
+
+  it('drops the role default with --allow-write and lets it override an explicit --read-only', () => {
+    expect(parseAskArgs(['codex', '--agent-prompt', 'critic', '--allow-write', 'x'])).toEqual({
+      provider: 'codex', agentPromptRole: 'critic', prompt: 'x',
+    });
+    expect(parseAskArgs(['codex', '--read-only', '--allow-write', 'x'])).toEqual({ provider: 'codex', prompt: 'x' });
+  });
+
+  it('forwards --read-only to the advisor only for read-only roles without --allow-write', () => {
+    const wd = mkdtempSync(join(tmpdir(), 'omc-ask-role-readonly-'));
+    try {
+      const stubPath = join(wd, 'argv-echo-stub.js');
+      writeFileSync(stubPath, 'process.stdout.write(JSON.stringify(process.argv.slice(2)));\n', 'utf8');
+      const env = { OMC_ASK_ADVISOR_SCRIPT: stubPath };
+      const argvOf = (args: string[]): string[] => {
+        const result = runCli(['ask', ...args], wd, env);
+        expect(result.status).toBe(0);
+        return JSON.parse(result.stdout) as string[];
+      };
+
+      expect(argvOf(['codex', '--agent-prompt', 'critic', 'review this'])[0]).toBe('--read-only');
+      expect(argvOf(['codex', '--agent-prompt', 'critic', '--allow-write', 'review this'])[0]).toBe('codex');
+      expect(argvOf(['codex', '--agent-prompt', 'executor', 'review this'])[0]).toBe('codex');
+      expect(argvOf(['codex', '--agent-prompt', 'verifier', 'review this'])[0]).toBe('codex');
+    } finally {
+      rmSync(wd, { recursive: true, force: true });
+    }
+  });
+
+  it('refuses a read-only role on grok before launching grok, and runs it with --allow-write', () => {
+    const wd = mkdtempSync(join(tmpdir(), 'omc-ask-grok-role-'));
+    try {
+      const binDir = join(wd, 'bin');
+      mkdirSync(binDir, { recursive: true });
+      const grokPath = join(binDir, 'grok');
+      const markerPath = join(wd, 'grok-args.txt');
+      writeFileSync(
+        grokPath,
+        `#!/bin/sh\nif [ "$1" = "--version" ]; then echo "fake"; exit 0; fi\necho "$@" > "${markerPath}"\nexit 0\n`,
+        'utf8',
+      );
+      chmodSync(grokPath, 0o755);
+      const env = {
+        OMC_ASK_ADVISOR_SCRIPT: ADVISOR_SCRIPT,
+        PATH: `${binDir}${delimiter}${process.env.PATH ?? ''}`,
+        OMC_STATE_DIR: join(wd, 'state'),
+        TMPDIR: wd,
+      };
+
+      const refused = runCli(['ask', 'grok', '--agent-prompt', 'critic', 'review this'], wd, env);
+      expect(refused.status).toBe(1);
+      expect(refused.stderr).toContain('--allow-write');
+      expect(existsSync(markerPath)).toBe(false);
+
+      const allowed = runCli(['ask', 'grok', '--agent-prompt', 'critic', '--allow-write', 'review this'], wd, env);
+      expect(allowed.status).toBe(0);
+      expect(readFileSync(markerPath, 'utf8')).toContain('--always-approve');
+    } finally {
+      rmSync(wd, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('omc ask copilot', () => {
+  function writeFakeCopilotBinary(dir: string, argvPath: string): string {
+    const binDir = join(dir, 'bin');
+    mkdirSync(binDir, { recursive: true });
+    const binPath = join(binDir, 'copilot');
+    writeFileSync(
+      binPath,
+      `#!/bin/sh\nif [ "$1" = "--version" ]; then echo "fake"; exit 0; fi\nprintf '%s\\n' "$@" > "${argvPath}"\necho "COPILOT_OK"\nexit 0\n`,
+      'utf8',
+    );
+    chmodSync(binPath, 0o755);
+    return binDir;
+  }
+
+  function copilotEnv(wd: string, binDir: string, overrides: Record<string, string> = {}): Record<string, string> {
+    return {
+      OMC_ASK_ADVISOR_SCRIPT: ADVISOR_SCRIPT,
+      PATH: `${binDir}${delimiter}${process.env.PATH ?? ''}`,
+      OMC_STATE_DIR: join(wd, 'state'),
+      TMPDIR: wd,
+      OMC_COPILOT_CLI: '1',
+      OMC_COPILOT_DEFAULT_MODEL: '',
+      OMC_EXTERNAL_MODELS_DEFAULT_COPILOT_MODEL: '',
+      ...overrides,
+    };
+  }
+
+  it('accepts copilot as an omc ask provider', () => {
+    expect(parseAskArgs(['copilot', 'ping'])).toEqual({ provider: 'copilot', prompt: 'ping' });
+  });
+
+  it('runs copilot in programmatic mode with --no-ask-user when OMC_COPILOT_CLI=1', () => {
+    const wd = mkdtempSync(join(tmpdir(), 'omc-ask-copilot-'));
+    try {
+      const argvPath = join(wd, 'copilot-argv.txt');
+      const binDir = writeFakeCopilotBinary(wd, argvPath);
+      const result = runCli(['ask', 'copilot', 'ping'], wd, copilotEnv(wd, binDir));
+
+      expect(result.error).toBeUndefined();
+      expect(result.status, result.stderr).toBe(0);
+      expect(readFileSync(argvPath, 'utf8').split('\n').filter(Boolean)).toEqual(['-p', 'ping', '--no-ask-user']);
+      const artifactPath = result.stdout.trim().split('\n').pop() ?? '';
+      expect(readFileSync(artifactPath, 'utf8')).toContain('COPILOT_OK');
+    } finally {
+      rmSync(wd, { recursive: true, force: true });
+    }
+  });
+
+  it.each<[Record<string, string>, string]>([
+    [{ OMC_COPILOT_DEFAULT_MODEL: 'gpt-x' }, 'gpt-x'],
+    [{ OMC_COPILOT_DEFAULT_MODEL: 'gpt-x', OMC_EXTERNAL_MODELS_DEFAULT_COPILOT_MODEL: 'm-ext' }, 'm-ext'],
+  ])('passes the configured copilot model %#', (overrides, model) => {
+    const wd = mkdtempSync(join(tmpdir(), 'omc-ask-copilot-model-'));
+    try {
+      const argvPath = join(wd, 'copilot-argv.txt');
+      const binDir = writeFakeCopilotBinary(wd, argvPath);
+      const result = runCli(['ask', 'copilot', 'ping'], wd, copilotEnv(wd, binDir, overrides));
+
+      expect(result.status, result.stderr).toBe(0);
+      expect(readFileSync(argvPath, 'utf8').split('\n').filter(Boolean)).toEqual([
+        '-p', 'ping', '--no-ask-user', '--model', model,
+      ]);
+    } finally {
+      rmSync(wd, { recursive: true, force: true });
+    }
+  });
+
+  it('refuses copilot without OMC_COPILOT_CLI and names the switch before launching it', () => {
+    const wd = mkdtempSync(join(tmpdir(), 'omc-ask-copilot-off-'));
+    try {
+      const argvPath = join(wd, 'copilot-argv.txt');
+      const binDir = writeFakeCopilotBinary(wd, argvPath);
+      const result = runCli(['ask', 'copilot', 'ping'], wd, copilotEnv(wd, binDir, { OMC_COPILOT_CLI: '' }));
+
+      expect(result.status).toBe(1);
+      expect(result.stderr).toContain('OMC_COPILOT_CLI=1');
+      expect(existsSync(argvPath)).toBe(false);
+    } finally {
+      rmSync(wd, { recursive: true, force: true });
+    }
+  });
+
+  it('fails with the binary name when copilot is not on PATH', () => {
+    const wd = mkdtempSync(join(tmpdir(), 'omc-ask-copilot-missing-'));
+    try {
+      const emptyDir = join(wd, 'empty');
+      mkdirSync(emptyDir, { recursive: true });
+      const result = runCli(['ask', 'copilot', 'ping'], wd, copilotEnv(wd, emptyDir, { PATH: emptyDir }));
+
+      expect(result.status).toBe(1);
+      expect(result.stderr).toContain('Missing required local CLI binary: copilot');
+    } finally {
+      rmSync(wd, { recursive: true, force: true });
+    }
+  });
+
+  it('the advisor script refuses copilot without OMC_COPILOT_CLI=1 before it starts the CLI', () => {
+    const result = spawnSync(process.execPath, [ADVISOR_SCRIPT, 'copilot', 'fix it'], {
+      encoding: 'utf8',
+      env: { ...process.env, OMC_COPILOT_CLI: '' },
+    });
+    expect(result.status).toBe(1);
+    expect(result.stderr).toContain('OMC_COPILOT_CLI=1');
+  });
+
+  it('refuses a read-only role on copilot because copilot has no read-only mode here', () => {
+    const wd = mkdtempSync(join(tmpdir(), 'omc-ask-copilot-role-'));
+    try {
+      const argvPath = join(wd, 'copilot-argv.txt');
+      const binDir = writeFakeCopilotBinary(wd, argvPath);
+      const result = runCli(
+        ['ask', 'copilot', '--agent-prompt', 'explore', 'review this'],
+        wd,
+        copilotEnv(wd, binDir),
+      );
+
+      expect(result.status).toBe(1);
+      expect(result.stderr).toContain('--read-only is not supported for copilot');
+      expect(existsSync(argvPath)).toBe(false);
+    } finally {
+      rmSync(wd, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('scripts/lib/provider-args.mjs', () => {
+  it('keeps the argument lists of the seven providers unchanged without readOnly', () => {
+    expect(buildProviderArgs('claude', 'p')).toEqual(['-p', 'p']);
+    expect(buildProviderArgs('codex', 'p')).toEqual(['exec', '--dangerously-bypass-approvals-and-sandbox', 'p']);
+    expect(buildProviderArgs('gemini', 'p')).toEqual(['-p', 'p', '--yolo']);
+    expect(buildProviderArgs('antigravity', 'p')).toEqual(['--dangerously-skip-permissions', '-p', 'p']);
+    expect(buildProviderArgs('grok', 'p', { promptFile: 'f' })).toEqual(['--prompt-file', 'f', '--always-approve']);
+    expect(buildProviderArgs('cursor', 'p')).toEqual(['--print', '--force', '--trust', '--sandbox', 'disabled', 'p']);
+    expect(buildProviderArgs('muse', 'p', { promptFile: 'f' })).toEqual([
+      'exec', '--prompt-file', 'f', '--approval-mode', 'never', '--user-input-auto-resolve',
+    ]);
+  });
+
+  it('builds the read-only arguments for codex, gemini and claude without the sandbox bypass', () => {
+    const codex = buildProviderArgs('codex', 'p', { readOnly: true });
+    expect(codex).toEqual(['exec', '--sandbox', 'read-only', 'p']);
+    expect(codex).not.toContain('--dangerously-bypass-approvals-and-sandbox');
+    expect(buildProviderArgs('gemini', 'p', { readOnly: true })).toEqual(['-p', 'p', '--approval-mode', 'plan']);
+    expect(buildProviderArgs('claude', 'p', { readOnly: true })).toEqual([
+      '-p', 'p', '--permission-mode', 'plan', '--no-session-persistence', '--tools', 'Read,Grep,Glob',
+    ]);
+  });
+
+  it('builds the copilot programmatic arguments and adds --model only when a model is set', () => {
+    expect(buildProviderArgs('copilot', 'p')).toEqual(['-p', 'p', '--no-ask-user']);
+    expect(buildProviderArgs('copilot', 'p', { model: 'gpt-x' })).toEqual([
+      '-p', 'p', '--no-ask-user', '--model', 'gpt-x',
+    ]);
+  });
+
+  it('keeps the copilot prompt off argv when it is piped on stdin, whatever cmd.exe would read in it', () => {
+    const prompt = 'review & run | cat < a > b "quoted"\n<tag>\n--agent-prompt';
+    expect(buildProviderArgs('copilot', prompt, { pipePromptViaStdin: true })).toEqual(['--no-ask-user']);
+    expect(buildProviderArgs('copilot', prompt, { pipePromptViaStdin: true, model: 'gpt-x' })).toEqual([
+      '--no-ask-user', '--model', 'gpt-x',
+    ]);
+    expect(buildProviderArgs('copilot', prompt)).toEqual(['-p', prompt, '--no-ask-user']);
+  });
+
+  it('on Windows pipes the copilot prompt over stdin, never argv', () => {
+    const wd = mkdtempSync(join(tmpdir(), 'omc-ask-copilot-win32-stdin-'));
+    const prompt = 'review & run | cat < a > b "quoted"\n<tag>\n--agent-prompt';
+    try {
+      const capturePath = join(wd, 'spawn-sync-calls.json');
+      const preludePath = writeSpawnSyncCapturePrelude(wd); // sets process.platform = win32
+      const result = runAdvisorScriptWithPrelude(preludePath, ['copilot', '--prompt', prompt], wd, {
+        SPAWN_CAPTURE_PATH: capturePath,
+        OMC_COPILOT_CLI: '1',
+        OMC_COPILOT_DEFAULT_MODEL: '',
+        OMC_EXTERNAL_MODELS_DEFAULT_COPILOT_MODEL: '',
+      });
+
+      expect(result.error).toBeUndefined();
+      expect(result.status).toBe(0);
+      const calls = JSON.parse(readFileSync(capturePath, 'utf8')) as Array<{
+        command: string;
+        args: string[];
+        options: { shell: boolean; input: string | null };
+      }>;
+      expect(calls).toHaveLength(2);
+      expect(calls[0]).toMatchObject({ command: 'copilot', args: ['--version'] });
+      expect(calls[1]).toMatchObject({
+        command: 'copilot',
+        args: ['--no-ask-user'],
+        options: { shell: true, input: prompt },
+      });
+    } finally {
+      rmSync(wd, { recursive: true, force: true });
+    }
+  });
+
+  it('on Windows refuses a copilot model with cmd.exe metacharacters before the launch', () => {
+    const wd = mkdtempSync(join(tmpdir(), 'omc-ask-copilot-win32-model-'));
+    try {
+      const capturePath = join(wd, 'spawn-sync-calls.json');
+      const preludePath = writeSpawnSyncCapturePrelude(wd); // sets process.platform = win32
+      const result = runAdvisorScriptWithPrelude(preludePath, ['copilot', '--prompt', 'ship it'], wd, {
+        SPAWN_CAPTURE_PATH: capturePath,
+        OMC_COPILOT_CLI: '1',
+        OMC_COPILOT_DEFAULT_MODEL: 'a&b',
+        OMC_EXTERNAL_MODELS_DEFAULT_COPILOT_MODEL: '',
+      });
+
+      expect(result.status).toBe(1);
+      expect(result.stderr).toContain('model "a&b" has characters cmd.exe would interpret');
+      const calls = JSON.parse(readFileSync(capturePath, 'utf8')) as Array<{ args: string[] }>;
+      expect(calls.map((call) => call.args)).toEqual([['--version']]);
+    } finally {
+      rmSync(wd, { recursive: true, force: true });
+    }
+  });
+
+  it('maps each provider to its CLI binary', () => {
+    expect(PROVIDER_BINARIES).toEqual({
+      claude: 'claude',
+      codex: 'codex',
+      gemini: 'gemini',
+      antigravity: 'agy',
+      grok: 'grok',
+      cursor: 'cursor-agent',
+      muse: 'muse',
+      copilot: 'copilot',
+    });
   });
 });
 

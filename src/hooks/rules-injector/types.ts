@@ -18,6 +18,76 @@ export interface RuleMetadata {
   globs?: string | string[];
   /** Whether this rule always applies regardless of file path */
   alwaysApply?: boolean;
+  /** Content condition (content rules only): a regular expression, or a list of them (any one matches) */
+  condition?: string | string[];
+  /** Flags of the content condition, letters i, m, s (default i) */
+  conditionFlags?: string;
+  /** Text a content condition reads: tool input, tool output or the final assistant text (default tool-input) */
+  on?: ContentRuleEvent;
+  /** Tool names the content condition applies to (default: every tool) */
+  tools?: string[];
+  /** What a match does on tool input: deny the call, or remind (default remind) */
+  action?: ContentRuleAction;
+  /** remind only: once per session and agent, or always (default once) */
+  repeat?: ContentRuleRepeat;
+  /** Call conditions (content rules, OMC_CONTENT_RULES_WHEN=1): the keys of a `when` flow map, checked by scripts/lib/content-rule-when.mjs */
+  when?: FlowMap;
+  /** Judges (content rules, OMC_CONTENT_RULES_WHEN=1): question name to its flow map (type, question, choices) */
+  classifier?: Record<string, FlowMap>;
+  /** Keys whose value is not valid for the field: the rule is skipped */
+  invalidFields?: string[];
+}
+
+/** A value of an inline flow map or list in frontmatter: a string, a list, or a nested map. */
+export type FlowValue = string | FlowValue[] | FlowMap;
+
+/** An inline flow map in frontmatter, for example `{ exit_code: "!=0", lines: ">3" }`. */
+export interface FlowMap {
+  [key: string]: FlowValue;
+}
+
+/** Text a content rule reads. */
+export type ContentRuleEvent = 'tool-input' | 'tool-output' | 'final-text';
+/** What a content rule match does on tool input. */
+export type ContentRuleAction = 'deny' | 'remind';
+/** Whether a remind rule fires once per session and agent, or on every match. */
+export type ContentRuleRepeat = 'once' | 'always';
+
+/**
+ * A rule file that carries a content condition, parsed and checked. Its condition is matched against the text of a
+ * tool call or of a response, not against the path of the file.
+ */
+export interface ContentRule {
+  /** Absolute path to the rule file */
+  path: string;
+  /** Path relative to the project root (or the working directory), or absolute when outside it */
+  relativePath: string;
+  /** Rule file content (without frontmatter) */
+  content: string;
+  /** Hash of the file path, the metadata that decides a match and the content: the key of the rule in the session state */
+  contentHash: string;
+  /** Parsed frontmatter metadata, with a condition */
+  metadata: RuleMetadata;
+  /** Directory the rule's globs are relative to (the one holding its rule folder), null when there is none */
+  projectRoot: string | null;
+  /** True for a user-level rule, whose projectRoot is the project of the working directory: its globs still match a file outside it */
+  userLevel: boolean;
+}
+
+/** A rule file found by the content-rule discovery, before it is read. */
+export interface ContentRuleFile {
+  /** Absolute path to the rule file */
+  path: string;
+  /** Real path after symlink resolution */
+  realPath: string;
+  /** Path relative to the project root (or the working directory), or absolute when outside it */
+  relativePath: string;
+  /** Project root of the file, null when there is none */
+  projectRoot: string | null;
+  /** True for a file in a user rule directory (see projectRoot) */
+  userLevel: boolean;
+  /** True when the host loads the directory itself (.claude/rules), so the host keeps the file in context */
+  hostLoaded: boolean;
 }
 
 /**

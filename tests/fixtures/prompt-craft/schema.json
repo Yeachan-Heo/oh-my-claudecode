@@ -1,0 +1,16 @@
+{
+  "type": "object",
+  "properties": {
+    "file": {
+      "type": "string",
+      "description": "Path to the file, relative to the repository root"
+    },
+    "limit": {
+      "type": "integer",
+      "minimum": 1,
+      "description": "Read only the first N lines"
+    }
+  },
+  "required": ["file"],
+  "additionalProperties": false
+}

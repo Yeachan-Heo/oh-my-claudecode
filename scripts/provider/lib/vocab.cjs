@@ -62,6 +62,19 @@ const GATE_REASONS = Object.freeze({
   QUOTA: 'quota',
 });
 
+// Reasons of the account gate's response class (responseClass); the class itself is a FAILURE_CLASSES value.
+const ACCOUNT_REASONS = Object.freeze({
+  RETRY_AFTER: 'retry_after',
+  BODY_PATTERN: 'body_pattern',
+  UNIFIED_REJECTED: 'unified_rejected',
+  BILLING: 'billing',
+  FORBIDDEN: 'forbidden',
+  THROTTLE_LIMIT: 'throttle_limit',
+  RATE_LIMIT: 'rate_limit',
+  AUTH_REJECTED: 'auth_rejected',
+  FALLBACK_PROFILE: 'fallback_profile',
+});
+
 // Quota levels: PAUSE stops new starts, STOP also aborts running workers, WORK means below both thresholds.
 const QUOTA_LEVELS = Object.freeze({
   PAUSE: 'PAUSE',
@@ -92,6 +105,11 @@ const WORKER_EVENT_RESULTS = Object.freeze({
   ABORTED_BAD_CONFIG: 'aborted-bad-config',
   ABORTED_NO_ROLE: 'aborted-no-role',
   ABORTED_NO_SLOT: 'aborted-no-slot',
+  ABORTED_LOCAL_SERVICE: 'aborted-local-service',
+  ABORTED_NO_ACCOUNT: 'aborted-no-account',
+  RESUMED_ON: 'resumed_on',
+  POOL_EXHAUSTED: 'pool_exhausted',
+  RESUME_LIMIT: 'resume_limit',
   END: 'end',
   INTEGRITY: 'integrity',
 });
@@ -139,6 +157,8 @@ const ADVISOR_VERDICTS = Object.freeze({
   plan: Object.freeze(['LGTM', 'CONCERNS']),
   rescue: Object.freeze(['proceed', 'proceed-with-changes', 'reconsider']),
   final: Object.freeze(['GO', 'STOP']),
+  // The premise audit of a session (session-audit-verdict.mjs): the critic's verdict word.
+  audit: Object.freeze(['OKAY', 'ITERATE', 'REJECT', 'INSUFFICIENT_EVIDENCE']),
 });
 
 // Token the advisor answer starts with, followed by the chosen action.
@@ -190,6 +210,7 @@ module.exports = {
   FAILURE_CLASSES,
   DONE_CLAIM_KEYS,
   GATE_REASONS,
+  ACCOUNT_REASONS,
   QUOTA_LEVELS,
   EXIT,
   signalExitCode,
