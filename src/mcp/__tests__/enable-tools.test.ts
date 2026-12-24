@@ -189,6 +189,18 @@ describe('default registry', () => {
     const names = buildAllTools({ OMC_ENABLE_TOOLS: 'memory-directives', OMC_DISABLE_TOOLS: 'memory-directives' }).map((tool) => tool.name);
     expect(names).not.toContain('project_memory_remove_directive');
   });
+
+  it('registers project_memory_remove_directive only when the memory-directives group is named', () => {
+    expect(buildAllTools({}).map((tool) => tool.name)).not.toContain('project_memory_remove_directive');
+    const enabled = buildAllTools({ OMC_ENABLE_TOOLS: 'memory-directives' });
+    const removal = enabled.find((tool) => tool.name === 'project_memory_remove_directive');
+    expect(removal?.category).toBe('memory-directives');
+  });
+
+  it('hides project_memory_remove_directive when OMC_DISABLE_TOOLS names the memory-directives group too', () => {
+    const names = buildAllTools({ OMC_ENABLE_TOOLS: 'memory-directives', OMC_DISABLE_TOOLS: 'memory-directives' }).map((tool) => tool.name);
+    expect(names).not.toContain('project_memory_remove_directive');
+  });
 });
 
 describe('OMC_ENABLE_TOOLS budget', () => {

@@ -116,7 +116,7 @@ describe('alias-retirement registry', () => {
     // learn-codebase, beads, doc-sync, release-watch, plan-clusters,
     // design-audit, pathfinder and screenpipe shipped as real skill
     // directories; additions, not alias retirements.
-    // Raised 111 -> 115 canonical when compress-file, design-lineage, issues and
+    // Raised 111 -> 120 canonical when compress-file, design-lineage, issues and
     // guard shipped as real skill directories; additions, not alias retirements.
     // Raised 115 -> 116 canonical when extragoal (external review gate) shipped
     // as a real skill directory; addition, not alias retirement.

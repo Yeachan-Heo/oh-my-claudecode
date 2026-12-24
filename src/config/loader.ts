@@ -36,6 +36,7 @@ import { normalizeDelegationRole } from "../features/delegation-routing/types.js
 import { isDeprecatedMcpProvider } from "../features/delegation-routing/index.js";
 import {
   listModelProfileNames,
+  modelProfileProblem,
   pickModelProfileOverlay,
   selectModelProfileName,
 } from "./model-profiles.js";
@@ -956,8 +957,7 @@ function applyModelProfile(config: PluginConfig, envName: string | undefined): P
   const name = selectModelProfileName(config, envName);
   if (!name) return config;
 
-  const profile = config.modelProfiles?.[name];
-  if (!profile) {
+  if (config.modelProfiles === undefined || !Object.hasOwn(config.modelProfiles, name)) {
     const known = listModelProfileNames(config).join(", ") || "none defined";
     if (envName?.trim()) {
       console.warn(`[OMC] OMC_MODEL_PROFILE: unknown profile "${name}" (defined: ${known}); continuing without a profile.`);
@@ -965,7 +965,10 @@ function applyModelProfile(config: PluginConfig, envName: string | undefined): P
     }
     throw new Error(`activeModelProfile "${name}" is not defined in modelProfiles (defined: ${known})`);
   }
-  const overlay = pickModelProfileOverlay(profile);
+  // Only the selected profile is checked here: an unselected entry never blocks a load.
+  const problem = modelProfileProblem(name, config.modelProfiles[name]);
+  if (problem !== undefined) throw new Error(problem);
+  const overlay = pickModelProfileOverlay(config.modelProfiles[name]);
   return deepMerge(dropAccountsOfChangedProviders(config, overlay), overlay);
 }
 
