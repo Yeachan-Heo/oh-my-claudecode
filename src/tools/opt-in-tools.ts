@@ -42,6 +42,7 @@ import { artifactTools } from './artifact-tools.js';
 import { artifactProviders } from './artifact/providers.js';
 import { sshFileTools } from './ssh-file-tools.js';
 import { conflictTools } from './conflict-tools.js';
+import { roomTools } from './room-tools.js';
 import { jqTools } from './jq-tools.js';
 import { createCompressTools } from './compress-tools.js';
 import { outputFetchTool } from './output-tools.js';
@@ -80,6 +81,7 @@ export function buildOptInTools(env: OptInEnv = process.env): ToolDef[] {
     ...(isToolGroupEnabled(TOOL_CATEGORIES.PATH, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS)
       ? tagCategory([ocPathTool] as unknown as ToolDef[], TOOL_CATEGORIES.PATH)
       : []),
+    ...(groupOn(TOOL_CATEGORIES.CHANNELS, env) ? tagCategory(roomTools, TOOL_CATEGORIES.CHANNELS) : []),
     ...(isToolGroupEnabled(TOOL_CATEGORIES.GEOIP, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS)
       ? tagCategory([ipLookupTool as unknown as ToolDef], TOOL_CATEGORIES.GEOIP)
       : []),

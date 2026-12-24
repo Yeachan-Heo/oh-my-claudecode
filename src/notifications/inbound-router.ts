@@ -141,6 +141,7 @@ function parseRoute(entry: unknown, index: number): ReplyRoute {
     mentionPatterns: mentionPatterns as string[],
     historyLimit: positiveInt(entry.historyLimit, defaultHistoryLimit, `${field}.historyLimit`),
     maxInjectChars: positiveInt(entry.maxInjectChars, DEFAULT_MAX_INJECT_CHARS, `${field}.maxInjectChars`),
+    visibleReplies: "auto",
   };
 }
 
@@ -257,11 +258,19 @@ export class InboundBatcher {
 
   /** Adds a routed message. Returns false when the message id was seen within the dedup window. */
   push(message: InboundMessage, match: RouteMatch): boolean {
-    const now = this.options.now();
-    if (!this.remember(`${message.platform}|${message.chat}|${message.thread ?? ""}|${message.messageId}`, now)) {
-      return false;
-    }
+    if (!this.accept(message)) return false;
+    this.enqueue(message, match);
+    return true;
+  }
 
+  /** Records the message id. Returns false when the id was seen within the dedup window; the message is then a repeat. */
+  accept(message: InboundMessage): boolean {
+    return this.remember(`${message.platform}|${message.chat}|${message.thread ?? ""}|${message.messageId}`, this.options.now());
+  }
+
+  /** Queues a message that was accepted: a command at once, a text after its debounce. */
+  enqueue(message: InboundMessage, match: RouteMatch): void {
+    const now = this.options.now();
     const key = `${match.key}|${message.senderId}`;
     if (message.text.startsWith("/")) {
       // A command runs after the texts this sender sent before it. Those texts are due now, so they reach the task
@@ -272,7 +281,7 @@ export class InboundBatcher {
         this.immediate.push(waiting);
       }
       this.immediate.push({ match, messages: [message], dueAt: now });
-      return true;
+      return;
     }
 
     const batch = this.pending.get(key);
@@ -283,7 +292,6 @@ export class InboundBatcher {
     } else {
       this.pending.set(key, { match, messages: [message], dueAt: now + this.options.debounceMs });
     }
-    return true;
   }
 
   /** The batches that are due now: commands at once, texts once their debounce has passed. */

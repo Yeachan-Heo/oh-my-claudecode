@@ -62,6 +62,7 @@ export const TOOL_CATEGORIES = {
   X: 'x',
   MEDIA: 'media',
   HOMEASSISTANT: 'homeassistant',
+  CHANNELS: 'channels',
   CUSTOM: 'custom',
   DOCUMENT: 'document',
   SKILL_MCP: 'skill-mcp',
