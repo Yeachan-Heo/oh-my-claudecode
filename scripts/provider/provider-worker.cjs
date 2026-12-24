@@ -273,7 +273,7 @@ if (!direct && !env.OMC_TEAM_WORKER) {
   }
   let endpoint; let token;
   if (onProvider) {
-    try { endpoint = resolveEndpoint(profile, env); } catch (e) { if (e instanceof ProfileError) fail(e.exit, `${e.message}; worker start aborted`); throw e; }
+    try { endpoint = resolveEndpoint(profile, env, 'worker'); } catch (e) { if (e instanceof ProfileError) fail(e.exit, `${e.message}; worker start aborted`); throw e; }
     // With the account pool on, a subscription account is never written into a settings copy: without its gateway the start ends before any key is read.
     if (!endpoint.viaProxy && subscriptionNeedsGateway(profile)) {
       const reason = 'the profile has a subscription account (oauth-token): it starts only through the account gateway; worker start aborted';
