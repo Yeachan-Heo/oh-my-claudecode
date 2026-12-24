@@ -102,7 +102,7 @@ describe('file-lock fd leak on writeSync failure', () => {
 
     mockedUnlinkSync.mockImplementation(realFs.unlinkSync);
 
-    // writeSync always throws; primary path hits EEXIST so openSync only runs once (retry)
+    // writeSync always throws; the retry path opens the lock payload for reading, then opens the retry lock for writing
     mockedWriteSync.mockImplementation(() => {
       throw new Error('simulated write failure on retry');
     });
@@ -116,8 +116,8 @@ describe('file-lock fd leak on writeSync failure', () => {
     const handle = acquireFileLockSync(lockPath, { staleLockMs: 1000 });
     expect(handle).toBeNull();
 
-    expect(capturedFds).toHaveLength(1);
-    expect(closedFds).toContain(capturedFds[0]);
+    expect(capturedFds).toHaveLength(2);
+    expect(closedFds).toEqual(expect.arrayContaining(capturedFds));
     expect(existsSync(lockPath)).toBe(false);
   });
 });

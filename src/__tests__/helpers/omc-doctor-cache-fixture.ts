@@ -40,10 +40,13 @@ export const CLAUDE_MD_OPTOUT = 'claude-md-optout';
 export const CLAUDE_MD_VERSION = 'claude-md-version';
 export const CACHE_VERSIONS = 'cache-versions';
 export const CONTAINED_FS = 'contained-fs';
+export const SECRET_SCAN_HINT = 'secret-scan-hint';
+// The first line of every block that runs the hint: the hint is opt-in, so the block ends before any call unless OMC_SECRET_HINT is 1.
+export const SECRET_GATE = '[ "${OMC_SECRET_HINT:-}" = 1 ] || exit 0';
 // The two cache commands: the outdated-plugin one and the stale-cache one.
 export const commands = ['cache-outdated', 'cache-stale'];
-// The eight commands, in the order the skill runs them.
-export const allCommands = [STEP1, NPM_LATEST, CLAUDE_MD_OPTOUT, CLAUDE_MD_VERSION, CACHE_VERSIONS, CONTAINED_FS, ...commands];
+// The nine commands, in the order the skill runs them.
+export const allCommands = [STEP1, NPM_LATEST, CLAUDE_MD_OPTOUT, CLAUDE_MD_VERSION, CACHE_VERSIONS, CONTAINED_FS, ...commands, SECRET_SCAN_HINT];
 
 // The code between the heading `// == <name> ==` of the script and the next heading, heading line included.
 export function scriptSection(name: string, text: string = scriptText): string {
@@ -61,7 +64,7 @@ export const flatCode = (code: string): string =>
   code.split('\n').filter((line) => !/^\s*\/\//.test(line)).map((line) => line.trim()).filter(Boolean).join(' ');
 
 // The shell blocks of the skill (the fenced bash blocks), as written.
-export const bashBlocks = (text: string = skillText): string[] => [...text.matchAll(/```bash\n([\s\S]*?)\n```/g)].map((match) => match[1]);
+export const bashBlocks = (text: string = skillAndGuide): string[] => [...text.matchAll(/```bash\n([\s\S]*?)\n```/g)].map((match) => match[1]);
 
 // The line every block that runs the script starts with: it sources locate.sh, which sets S.
 // The candidate roots a block tries for a helper, in order: the skill's own directory (the host substitutes it), the plugin root,
@@ -77,7 +80,7 @@ export const configDirLine = sourcing('config-dir.sh');
 export const configDirLineOf = (block: string): string =>
   block.split('\n').find((line) => line.startsWith(`for H in ${CANDIDATES};`) && line.includes('/config-dir.sh')) ?? '';
 // Every shell block that reads the configuration directory.
-export const configDirBlocks = (text: string = skillText): string[] => bashBlocks(text).filter((block) => configDirLineOf(block) !== '');
+export const configDirBlocks = (text: string = skillAndGuide): string[] => bashBlocks(text).filter((block) => configDirLineOf(block) !== '');
 
 // Runs a command of the doctor script in a synthetic environment. Preload scripts (--require) change the process the
 // command runs in, e.g. to report another platform. `script` runs a copy of the script instead of this checkout's.

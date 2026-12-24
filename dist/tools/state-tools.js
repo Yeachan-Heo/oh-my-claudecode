@@ -9,7 +9,7 @@ import { createHash } from 'crypto';
 import { closeSync, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, realpathSync, unlinkSync, writeFileSync, constants as fsConstants } from 'fs';
 import { homedir } from 'os';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'path';
-import { resolveStatePath, ensureOmcDir, resolveStateWorkingDirectory, isSensitiveStateLocation, probeGitTopLevel, resolveSessionStatePath, resolveSessionStatePaths, ensureSessionStateDir, listSessionIds, validateSessionId, getOmcRoot, findGitMetadataDir, withWorktreePathRenderScope, OmcPaths, } from '../lib/worktree-paths.js';
+import { ensureOmcDir, resolveStateWorkingDirectory, isSensitiveStateLocation, probeGitTopLevel, resolveSessionStatePaths, ensureSessionStateDir, listSessionIds, validateSessionId, getOmcRoot, findGitMetadataDir, withWorktreePathRenderScope, OmcPaths, } from '../lib/worktree-paths.js';
 import { resolveSessionId } from '../lib/session-id.js';
 import { validatePayload } from '../lib/payload-limits.js';
 import { canClearStateForSession, findCompletedSessionStateFiles, findCompletedSessionStateCandidates, findSessionOwnedStateCandidates, findSessionOwnedStateCandidatesForSessions, getStateSessionOwner, writeStateFileLocked, writeStateFileLockedIf, writeStateFileLockedCreateIf, withStateFileMutationLock, clearStateFileLockedIf, emergencyMutateStateFileIf, recoverEmergencyStateFile, getStateMutationLockDiagnostic, getStateMutationLockFailureMessage, observeStateFileActivation, } from '../lib/mode-state-io.js';
@@ -413,7 +413,7 @@ function formatStateClearCleanupNote(legacyCleared, completedCleared, sessionCle
  * Get the state file path for any mode (including swarm and ralplan).
  *
  * - For registry modes (8 modes): uses getStateFilePath from mode-registry
- * - For ralplan (not in registry): uses resolveStatePath from worktree-paths
+ * - For ralplan (not in registry): uses resolveSessionStatePaths from worktree-paths
  *
  * This handles swarm's SQLite (.db) file transparently.
  */
@@ -422,7 +422,7 @@ function getSessionStatePath(mode, root, sessionId) {
         ? resolveSessionStatePaths('team', sessionId, root).sessionScoped
         : MODE_CONFIGS[mode]
             ? getStateFilePath(root, mode, sessionId)
-            : resolveSessionStatePath(mode, sessionId, root);
+            : resolveSessionStatePaths(mode, sessionId, root).sessionScoped;
 }
 function clearModePrimaryWithTeamLock(mode, statePath, clear, captured = true) {
     if (mode !== 'team')
@@ -443,7 +443,7 @@ function getStatePath(mode, root) {
         return getStateFilePath(root, mode);
     }
     // Fallback for modes not in registry (e.g., ralplan)
-    return resolveStatePath(mode, root);
+    return resolveSessionStatePaths(mode, undefined, root).legacy;
 }
 function getLegacyStateFileCandidates(mode, root) {
     const normalizedName = mode.endsWith('-state') ? mode : `${mode}-state`;
@@ -641,7 +641,7 @@ function clearTeamRuntimeArtifacts(root, sessionIds, captured, includeLegacy = f
 function writeSessionCancelSignal(root, sessionId, mode, candidate) {
     ensureSessionStateDir(sessionId, root);
     const now = Date.now();
-    const cancelSignalPath = resolveSessionStatePath('cancel-signal', sessionId, root);
+    const cancelSignalPath = resolveSessionStatePaths('cancel-signal', sessionId, root).sessionScoped;
     const payload = {
         active: true,
         requested_at: new Date(now).toISOString(),
@@ -659,7 +659,7 @@ function isSessionModeActive(mode, root, sessionId) {
     if (MODE_CONFIGS[mode]) {
         return isModeActive(mode, root, sessionId);
     }
-    const statePath = resolveSessionStatePath(mode, sessionId, root);
+    const statePath = resolveSessionStatePaths(mode, sessionId, root).sessionScoped;
     if (!existsSync(statePath)) {
         return false;
     }
@@ -1163,7 +1163,7 @@ function recoverAutopilotEmergencyTransactions(root, sessionId) {
     }
     const directSessionPaths = new Set();
     if (sessionId) {
-        directSessionPaths.add(resolveSessionStatePath('autopilot', sessionId, root));
+        directSessionPaths.add(resolveSessionStatePaths('autopilot', sessionId, root).sessionScoped);
         if (shouldCheckWorkingDirectoryLocalState(root))
             directSessionPaths.add(getWorkingDirectoryLocalSessionStatePath('autopilot', root, sessionId));
         for (const omcRoot of getConvergedOmcRoots(root)) {
@@ -1671,7 +1671,7 @@ export const stateListActiveTool = {
                     .filter((activeMode) => !isRetiredWorkflowMode(activeMode));
                 for (const mode of EXTRA_STATE_ONLY_MODES) {
                     try {
-                        const statePath = resolveSessionStatePath(mode, sessionId, root);
+                        const statePath = resolveSessionStatePaths(mode, sessionId, root).sessionScoped;
                         if (existsSync(statePath)) {
                             const content = readFileSync(statePath, 'utf-8');
                             const state = JSON.parse(content);
@@ -1747,7 +1747,7 @@ export const stateListActiveTool = {
                     .filter((activeMode) => !isRetiredWorkflowMode(activeMode));
                 for (const mode of EXTRA_STATE_ONLY_MODES) {
                     try {
-                        const statePath = resolveSessionStatePath(mode, sid, root);
+                        const statePath = resolveSessionStatePaths(mode, sid, root).sessionScoped;
                         if (existsSync(statePath)) {
                             const content = readFileSync(statePath, 'utf-8');
                             const state = JSON.parse(content);
@@ -1886,7 +1886,7 @@ export const stateGetStatusTool = {
                     ? getActiveSessionsForMode(mode, root)
                     : listSessionIds(root).filter(sid => {
                         try {
-                            const sessionPath = resolveSessionStatePath(mode, sid, root);
+                            const sessionPath = resolveSessionStatePaths(mode, sid, root).sessionScoped;
                             if (existsSync(sessionPath)) {
                                 const content = readFileSync(sessionPath, 'utf-8');
                                 const state = JSON.parse(content);
@@ -1934,7 +1934,7 @@ export const stateGetStatusTool = {
             // Also check extra state-only modes (not in MODE_CONFIGS)
             for (const mode of EXTRA_STATE_ONLY_MODES) {
                 const statePath = sessionId
-                    ? resolveSessionStatePath(mode, sessionId, root)
+                    ? resolveSessionStatePaths(mode, sessionId, root).sessionScoped
                     : getStatePath(mode, root);
                 let active = false;
                 if (existsSync(statePath)) {

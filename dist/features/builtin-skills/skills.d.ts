@@ -10,6 +10,7 @@
  */
 import type { BuiltinSkill } from './types.js';
 export declare function isPathInsideOrEqual(parentPath: string, candidatePath: string): boolean;
+export declare function readBundledSkillBody(skillPath: string, metadata: Record<string, unknown>, fallbackBody: string): string;
 export declare function renderBundledSkillBody(skillName: string, body: string): string;
 /**
  * Get all builtin skills

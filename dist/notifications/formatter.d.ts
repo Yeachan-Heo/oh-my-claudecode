@@ -38,10 +38,28 @@ export declare function formatAgentCall(payload: NotificationPayload): string;
  */
 export declare function formatApprovalRequest(payload: NotificationPayload): string;
 /**
+ * Format compact-start notification message.
+ * Sent when the host starts a context compaction (PreCompact).
+ */
+export declare function formatCompactStart(payload: NotificationPayload): string;
+/**
  * Format ask-user-question notification message.
  * Notifies the user that Claude is waiting for input.
  */
 export declare function formatAskUserQuestion(payload: NotificationPayload): string;
+/**
+ * Wraps arbitrary text in a code block. Plain text such as script output or a
+ * human question is not Markdown: a single `_` or `*` makes Telegram's Markdown
+ * mode reject the whole message; a run of three backticks inside the text would
+ * close the block, so it is neutralised.
+ */
+export declare function fenceText(text: string): string;
+/**
+ * Format the output of a scheduled cron script.
+ * The job name is the session id without its `cron:` prefix. The output, which
+ * also carries a failure alert, is fenced as code.
+ */
+export declare function formatCronOutput(payload: NotificationPayload): string;
 /**
  * Format notification message based on event type.
  * Returns a markdown-formatted string suitable for Discord/Telegram.

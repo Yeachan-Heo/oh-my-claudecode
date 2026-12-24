@@ -20,6 +20,7 @@ import {
   closeSync,
 } from "fs";
 import { stripLeadingUtf8Bom } from './lib/utf8-bom.mjs';
+import { evaluateEndGates, settleEndGate, settledBlockOutput } from './lib/end-gates.mjs';
 import { createHash } from 'node:crypto';
 import { spawnSync } from "child_process";
 import { join, dirname, resolve, normalize, sep } from "path";
@@ -32,6 +33,9 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = dirname(__filename);
 
 const SAFE_CONTINUE = { continue: true, suppressOutput: true };
+// checkAutoresearch returns this for a terminal mission only under OMC_STOP_GATE_INACTIVE_FALLTHROUGH=1: the lower-priority
+// checks (team, OMC Teams) run first, and the release is the fallback. A distinct object, so it is never mistaken for SAFE_CONTINUE.
+const AUTORESEARCH_INACTIVE = { continue: true, suppressOutput: true };
 const DEFAULT_SAFETY_TIMEOUT_MS = 8500;
 const SAFE_EXIT_FLUSH_TIMEOUT_MS = 100;
 /** Keep bridge delegation inside the Stop hook's 10s budget. */
@@ -88,6 +92,13 @@ function forceSafeExit(message) {
     // Ignore stderr failures; the JSON decision is what matters.
   }
   writeSafeContinue(() => process.exit(0));
+}
+
+// Skip before the runtime imports and the Stop work (stdin wait) so DISABLE_OMC
+// and OMC_SKIP_HOOKS exit on the hook's own clock.
+if (shouldSkipPersistentModeHook()) {
+  writeSafeContinue(() => process.exit(0));
+  await new Promise(() => undefined);
 }
 
 const safetyTimeout = setTimeout(() => {
@@ -488,6 +499,8 @@ function readPendingWakeupStates(stateDir, sessionId) {
 function hasPendingScheduledWakeup(stateDir, sessionId) {
   const now = Date.now();
   return readPendingWakeupStates(stateDir, sessionId).some((state) => {
+    // A deactivated or non-pending wakeup is not owned async work, whatever its due time says.
+    if (state.active === false || state.pending === false) return false;
     const status = typeof state.status === "string" ? state.status.toLowerCase() : "";
     if (["completed", "complete", "cancelled", "canceled", "failed", "expired"].includes(status)) {
       return false;
@@ -889,8 +902,8 @@ async function checkAutoresearch(directory, sessionId, data) {
   // Match the cancellation, user-abort and rate-limit bypasses in
   // checkPersistentModes before continuing or expiring the mission.
   const prompt = typeof data.prompt === "string" ? data.prompt.trim() : "";
-  const reasons = [data.stop_reason ?? data.stopReason, data.end_turn_reason ?? data.endTurnReason]
-    .filter(reason => typeof reason === "string").map(reason => reason.toLowerCase());
+  const reasons = stopReasonValues(data, false);
+  const cancelReasons = stopReasonValues(data, true);
   const pausePatterns = [
     "user_cancel", "user_interrupt", "ctrl_c", "manual_stop",
     "rate_limit", "ratelimit", "too_many_requests", "429",
@@ -901,13 +914,17 @@ async function checkAutoresearch(directory, sessionId, data) {
   if (
     /^\/(?:oh-my-claudecode:)?cancel(?:\s+--force(?:\s+--all)?|\s+--all(?:\s+--force)?)?$/i.test(prompt) ||
     /^(?:cancelomc|stopomc)$/i.test(prompt) ||
-    reasons.some(reason => /^(?:abort|aborted|cancel|cancelled|canceled|cancel_force|force_cancel)$/.test(reason)) ||
+    cancelReasons.some(reason => /^(?:abort|aborted|cancel|cancelled|canceled|cancel_force|force_cancel)$/.test(reason)) ||
     reasons.some(reason => pausePatterns.some(pattern => reason.includes(pattern))) ||
     (/skill/i.test(data.tool_name ?? data.toolName) && typeof skill === "string" && /:cancel$/i.test(skill))
   ) return SAFE_CONTINUE;
 
   const phase = typeof state.current_phase === "string" ? state.current_phase.trim().toLowerCase() : "";
-  if (["completed", "failed", "stopped", "cancelled"].includes(phase)) return SAFE_CONTINUE;
+  // complete and canceled are terminal only with OMC_STOP_GATE_INACTIVE_FALLTHROUGH=1, as in src/hooks/persistent-mode.
+  const inactiveFallthrough = process.env.OMC_STOP_GATE_INACTIVE_FALLTHROUGH === "1";
+  if (["completed", "failed", "stopped", "cancelled"].includes(phase) || (inactiveFallthrough && ["complete", "canceled"].includes(phase))) {
+    return inactiveFallthrough ? AUTORESEARCH_INACTIVE : SAFE_CONTINUE;
+  }
 
   let deadline = parseTimestamp(state.deadline_at);
   const started = parseTimestamp(state.started_at);
@@ -934,7 +951,7 @@ async function checkAutoresearch(directory, sessionId, data) {
     });
     if (!locked.acquired) reportLockFailure("Autoresearch stop");
     else if (locked.value === false) console.error("[OMC] Failed to persist stopped Autoresearch state.");
-    return SAFE_CONTINUE;
+    return inactiveFallthrough ? AUTORESEARCH_INACTIVE : SAFE_CONTINUE;
   }
 
   const mission = typeof state.mission_slug === "string" && state.mission_slug ? state.mission_slug : "unknown-mission";
@@ -1006,8 +1023,6 @@ function getActiveSubagentCount(trackingPath) {
  * See: https://github.com/Yeachan-Heo/oh-my-claudecode/issues/213
  */
 function isContextLimitStop(data) {
-  const reason = (data.stop_reason || data.stopReason || "").toLowerCase();
-
   const contextPatterns = [
     "context_limit",
     "context_window",
@@ -1020,20 +1035,66 @@ function isContextLimitStop(data) {
     "input_too_long",
   ];
 
-  if (contextPatterns.some((p) => reason.includes(p))) {
-    return true;
-  }
+  const reasons = stopReasonFieldsStrict()
+    ? stopReasonValues(data, true)
+    : [
+      legacyStopReason(data.stop_reason, data.stopReason),
+      legacyStopReason(data.end_turn_reason, data.endTurnReason),
+    ].filter((value) => value !== "");
+  return reasons.some((reason) => contextPatterns.some((p) => reason.includes(p)));
+}
 
-  const endTurnReason = (
-    data.end_turn_reason ||
-    data.endTurnReason ||
-    ""
-  ).toLowerCase();
-  if (endTurnReason && contextPatterns.some((p) => endTurnReason.includes(p))) {
-    return true;
-  }
+/**
+ * OMC_TODO_STOP_REASON_FIELDS=1 switches the stop-reason matching to the normalised fields of src/hooks/todo-continuation:
+ * hyphens and spaces become underscores. Unset, the matching is the one of dev: lowercased, and the fields that dev reads for
+ * each check. Same helpers as scripts/lib/stop-reasons.mjs.
+ */
+function stopReasonFieldsStrict() {
+  return process.env.OMC_TODO_STOP_REASON_FIELDS === "1";
+}
 
-  return false;
+function normalizeStopReason(value) {
+  return value.toLowerCase().replace(/[\s-]+/g, "_");
+}
+
+/**
+ * The populated stop-reason fields as text: a non-empty string, or a number read as text. Any other value counts as unset, so an
+ * empty field does not hide a populated one and a numeric status does not throw.
+ */
+function populatedStopReasonFields(...values) {
+  return values
+    .map((value) => (typeof value === "number" ? String(value) : value))
+    .filter((value) => typeof value === "string" && value.trim().length > 0);
+}
+
+/**
+ * Default matching of one pair of fields: the first populated one, lowercased, or "" when neither is populated. For
+ * `{ stop_reason: 401, stopReason: "cancel" }` this is "401", so the stopReason behind a populated stop_reason is not read.
+ */
+function legacyStopReason(...values) {
+  const populated = populatedStopReasonFields(...values);
+  return populated.length > 0 ? populated[0].toLowerCase() : "";
+}
+
+/**
+ * The stop-reason values that the matching checks read. Unset: the first populated field of the stop_reason/stopReason pair and
+ * of the end_turn_reason/endTurnReason pair, lowercased. Strict: every field, normalised, and the generic reason field when
+ * includeGenericReason is set.
+ */
+function stopReasonValues(data, includeGenericReason = false) {
+  if (!stopReasonFieldsStrict()) {
+    return [
+      legacyStopReason(data.stop_reason, data.stopReason),
+      legacyStopReason(data.end_turn_reason, data.endTurnReason),
+    ].filter((value) => value !== "");
+  }
+  return populatedStopReasonFields(
+    data.stop_reason,
+    data.stopReason,
+    data.end_turn_reason,
+    data.endTurnReason,
+    ...(includeGenericReason ? [data.reason] : []),
+  ).map(normalizeStopReason);
 }
 
 /**
@@ -1042,7 +1103,6 @@ function isContextLimitStop(data) {
 function isUserAbort(data) {
   if (data.user_requested || data.userRequested) return true;
 
-  const reason = (data.stop_reason || data.stopReason || "").toLowerCase();
   // Exact-match patterns: short generic words that cause false positives with .includes()
   const exactPatterns = ["aborted", "abort", "cancel", "interrupt"];
   // Substring patterns: compound words safe for .includes() matching
@@ -1052,11 +1112,14 @@ function isUserAbort(data) {
     "ctrl_c",
     "manual_stop",
   ];
-
-  return (
+  const matchesAbort = (reason) =>
     exactPatterns.some((p) => reason === p) ||
-    substringPatterns.some((p) => reason.includes(p))
-  );
+    substringPatterns.some((p) => reason.includes(p));
+
+  if (stopReasonFieldsStrict()) {
+    return stopReasonValues(data, true).some(matchesAbort);
+  }
+  return matchesAbort(legacyStopReason(data.stop_reason, data.stopReason));
 }
 
 const AUTHENTICATION_ERROR_PATTERNS = [
@@ -1079,15 +1142,8 @@ const AUTHENTICATION_ERROR_PATTERNS = [
 ];
 
 function isAuthenticationError(data) {
-  const reason = (data.stop_reason || data.stopReason || "").toLowerCase();
-  const endTurnReason = (
-    data.end_turn_reason ||
-    data.endTurnReason ||
-    ""
-  ).toLowerCase();
-
-  return AUTHENTICATION_ERROR_PATTERNS.some(
-    (pattern) => reason.includes(pattern) || endTurnReason.includes(pattern),
+  return stopReasonValues(data, false).some((value) =>
+    AUTHENTICATION_ERROR_PATTERNS.some((pattern) => value.includes(pattern)),
   );
 }
 
@@ -1518,7 +1574,14 @@ async function main() {
 
       // Finalize a mission that expired during the forced continuation.
       await checkAutoresearch(directory, stateSessionId, data);
-      console.log(JSON.stringify({ continue: true, suppressOutput: true }));
+      // The finalize gate on re-entry releases with a message and never blocks. The discipline gate may block here; its block
+      // spends its counter when it goes out.
+      const reentryEndGate = settleEndGate(evaluateEndGates({ directory, omcRoot, sessionId: hasValidSessionId ? sessionId : "", data, reentry: true }));
+      if (reentryEndGate?.decision === "block") {
+        console.log(JSON.stringify(settledBlockOutput(reentryEndGate)));
+        return;
+      }
+      console.log(JSON.stringify(reentryEndGate ?? { continue: true, suppressOutput: true }));
       return;
     }
     const autopilot = readStateFileWithSession(
@@ -1757,7 +1820,7 @@ async function main() {
 
     // Priority 2.5: Autoresearch (stateful single-mission runtime)
     const autoresearch = await checkAutoresearch(directory, stateSessionId, data);
-    if (autoresearch) {
+    if (autoresearch && autoresearch !== AUTORESEARCH_INACTIVE) {
       console.log(JSON.stringify(autoresearch));
       return;
     }
@@ -1853,8 +1916,36 @@ async function main() {
       }
     }
 
-    // No blocking needed
-    console.log(JSON.stringify({ continue: true, suppressOutput: true }));
+    // Finalize gate: a completion claim needs valid finalize receipts for HEAD (no-op unless OMC_FINALIZE=1).
+    const endGate = settleEndGate(evaluateEndGates({ directory, omcRoot, sessionId: hasValidSessionId ? sessionId : "", data, reentry: false }));
+    if (endGate?.decision === "block") {
+      console.log(JSON.stringify(settledBlockOutput(endGate)));
+      return;
+    }
+    // Research gate (OMC_RESEARCH_GATE=1): the last check, after every mode, so an open research run keeps the session
+    // from ending. Not run on the re-entry of a continuation (stop_hook_active): one block per turn. The module is loaded
+    // only with the switch on; a failed load releases the Stop.
+    let researchGate = null;
+    if (process.env.OMC_RESEARCH_GATE === "1" && data.stop_hook_active !== true) {
+      try {
+        const { checkResearchGate } = await import(pathToFileURL(join(__dirname, "lib", "research-gate.mjs")).href);
+        researchGate = await checkResearchGate(directory, hasValidSessionId ? sessionId : undefined, process.env);
+      } catch (error) {
+        process.stderr.write(`[research-gate] Stop released: ${error?.message || error}\n`);
+      }
+    }
+    if (researchGate?.decision === "block") {
+      console.log(JSON.stringify({ decision: "block", reason: researchGate.reason }));
+      return;
+    }
+
+    // No blocking needed. A finalize release keeps its system message.
+    const release = endGate ?? { continue: true, suppressOutput: true };
+    const systemMessage = [
+      release.systemMessage,
+      researchGate?.decision === "release" ? researchGate.systemMessage : undefined,
+    ].filter(Boolean).join("\n");
+    console.log(JSON.stringify(systemMessage ? { ...release, systemMessage } : release));
   } catch (error) {
     // On any error, allow stop rather than blocking forever
     // CRITICAL: Use process.stdout.write instead of console.log to avoid

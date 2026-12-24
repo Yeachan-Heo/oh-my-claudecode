@@ -45,6 +45,11 @@ Promote durable, reusable knowledge into the right memory surface instead of lea
   user correction, record the `count` field as described in `correct`.
   The `metadata.*` fields and `count` are a convention for the note; the agent
   that reads the note follows it, and no OMC code reads these fields.
+- Do not store failures that are environment-dependent, such as a missing binary or absent credentials. They describe the machine at that moment, not the project.
+- Do not store a negative claim such as "tool X does not work". Store the fix that made it work, so the next reader gets a method instead of a dead end.
+- Do not store transient errors that went away on a retry.
+- Do not store attempts that never produced a working method.
+- A single fact is written to exactly one store, never copied into several.
 
 ## Output
 - What was stored

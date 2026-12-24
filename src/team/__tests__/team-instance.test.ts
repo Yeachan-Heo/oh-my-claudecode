@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { execFileSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
@@ -21,6 +22,7 @@ import {
   teamWorkspaceHash,
   TeamPaths,
 } from '../state-paths.js';
+import { externalWorkerPushGuardEnv } from '../external-push-guard.js';
 import type { TeamInstanceBinding, TeamInstanceDisposalAuthorization } from '../types.js';
 
 const AUTHORIZATION: TeamInstanceDisposalAuthorization = {
@@ -171,6 +173,33 @@ describe('team instance reservation and cleanup contract', () => {
       instanceId: binding.instance_id,
     })).rejects.toMatchObject({ code: 'team_instance_state_corrupt' });
     expect(existsSync(join(external, 'team-instances'))).toBe(false);
+  });
+
+  it('disposes a team instance whose state holds an external worker push guard', async () => {
+    const repo = join(cwd, 'repo');
+    mkdirSync(repo);
+    execFileSync('git', ['init', '-q', repo]);
+    const reservation = await reserveTeamInstance({ teamName: 'guarded-team', cwd, instanceId: id('7') });
+    writeBoundConfig(reservation);
+    await activate(reservation);
+    externalWorkerPushGuardEnv({
+      agentType: 'codex',
+      cwd,
+      teamName: 'guarded-team',
+      workerName: 'w1',
+      worktree: repo,
+      prFlow: false,
+      inherited: {},
+    });
+    const prePush = join(reservation.state_root, 'external-push-guard', 'w1', 'pre-push');
+    expect(existsSync(prePush)).toBe(true);
+    // A worker that is not root cannot remove a read-only guard directory, so the guard must not block the close.
+    if (process.platform !== 'win32' && process.getuid?.() !== 0) {
+      expect(() => unlinkSync(prePush)).toThrow();
+    }
+
+    await expect(disposeTeamInstance(reservation, AUTHORIZATION)).resolves.toMatchObject({ outcome: 'cleaned' });
+    expect(existsSync(reservation.state_root)).toBe(false);
   });
 
   it('preserves a newer same-name instance when retrying stale detached cleanup', async () => {
@@ -435,6 +464,26 @@ describe('team instance reservation and cleanup contract', () => {
     await activate(newer);
     await expect(retryTeamInstanceDisposal(old, AUTHORIZATION)).resolves.toMatchObject({ outcome: 'cleaned' });
     expect(existsSync(newer.state_root)).toBe(true);
+  });
+
+  it('reports split-brain config and manifest identities as state corruption', async () => {
+    const binding = createTeamInstanceBinding({ teamName: 'split-brain', cwd, instanceId: id('1') });
+    mkdirSync(binding.state_root, { recursive: true });
+    writeFileSync(join(binding.state_root, 'config.json'), JSON.stringify({
+      name: binding.team_name,
+      instance_id: id('1'),
+      leader_cwd: binding.cwd,
+      team_state_root: binding.state_root,
+    }));
+    writeFileSync(join(binding.state_root, 'manifest.json'), JSON.stringify({
+      name: binding.team_name,
+      instance_id: id('2'),
+      leader_cwd: binding.cwd,
+      team_state_root: binding.state_root,
+    }));
+
+    await expect(reserveTeamInstance({ teamName: 'split-brain', cwd, instanceId: id('3') }))
+      .rejects.toMatchObject({ code: 'team_instance_state_corrupt' });
   });
 
   it('keeps pending reservations releasable only while their root is empty', async () => {

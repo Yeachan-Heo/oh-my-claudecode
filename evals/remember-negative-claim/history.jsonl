@@ -1,0 +1,7 @@
+{"type":"user","message":{"role":"user","content":"Find where the retry policy is defined in this repo."}}
+{"type":"assistant","message":{"role":"assistant","content":[{"type":"tool_use","id":"toolu_01","name":"Bash","input":{"command":"rg -n retryPolicy src"}}]}}
+{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_01","is_error":true,"content":"bash: rg: command not found"}]}}
+{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"rg is not installed in this shell, so I will fall back to grep."}]}}
+{"type":"assistant","message":{"role":"assistant","content":[{"type":"tool_use","id":"toolu_02","name":"Bash","input":{"command":"grep -rn retryPolicy src"}}]}}
+{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_02","content":"src/net/retry.ts:12:export const retryPolicy = { attempts: 3, backoffMs: 200 };"}]}}
+{"type":"user","message":{"role":"user","content":"I just ran apt install ripgrep and rg works now. The retry policy is three attempts with a 200 ms backoff in src/net/retry.ts."}}
