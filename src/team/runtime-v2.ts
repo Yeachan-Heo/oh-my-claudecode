@@ -38,13 +38,15 @@ import {
 import {
   TeamPaths,
   absPath,
+  canonicalTeamOmcRoot,
   canonicalTeamStatePath,
   teamStateRoot,
   canonicalTeamCwd,
   teamOmcRoot,
   teamWorkspaceHash,
 } from "./state-paths.js";
-import { validateSessionId } from "../lib/worktree-paths.js";
+import { getOmcRoot, validateSessionId } from "../lib/worktree-paths.js";
+import { replanStateAnchor } from "../features/replan-hints/config.js";
 import { resolveHostBashSessionId } from "../lib/session-id.js";
 import { allocateTasksToWorkers } from "./allocation-policy.js";
 import {
@@ -10977,7 +10979,7 @@ export async function cleanupStaleReservations(
  * 4. Force kill remaining tmux panes
  * 5. Clean up state
  */
-export async function shutdownTeamV2(
+async function shutdownTeamState(
   teamName: string,
   cwd: string,
   options: ShutdownOptionsV2 = {},
@@ -12084,6 +12086,23 @@ export async function shutdownTeamV2(
       return { outcome: "cleaned" };
     },
   );
+}
+
+/**
+ * Shuts a team down. Every shutdown path ends here: the CLI, the session end, the API and the MCP server. A cleaned team
+ * releases its spend reservation (scripts/lib/spend-launch.mjs), which counts until the team is cleaned.
+ */
+export async function shutdownTeamV2(
+  teamName: string,
+  cwd: string,
+  options: ShutdownOptionsV2 = {},
+): Promise<ShutdownTeamV2Result> {
+  const result = await shutdownTeamState(teamName, cwd, options);
+  if (result.outcome === "cleaned") {
+    const { releaseTeamStartOf } = await import("../features/usage-ledger/index.js");
+    await releaseTeamStartOf(getOmcRoot(replanStateAnchor(cwd)), { teamStateRoot: canonicalTeamOmcRoot(cwd), teamName });
+  }
+  return result;
 }
 
 // ---------------------------------------------------------------------------

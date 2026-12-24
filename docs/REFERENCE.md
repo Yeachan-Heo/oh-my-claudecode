@@ -17,7 +17,7 @@ The plugin ships agents, skills, command files, and one configured MCP server. A
 - [Legacy MCP Team Runtime Tools (Deprecated)](#legacy-mcp-team-runtime-tools-deprecated-opt-in-only)
 - [Agents (19 Total)](#agents-19-total)
 - [Goal Workflow UX: `/goal`, Ralph, Team, Ultragoal](#goal-workflow-ux-goal-ralph-team-ultragoal)
-- [Skills (193 Total)](#skills-193-total)
+- [Skills (194 Total)](#skills-194-total)
 - [Slash Commands](#slash-commands)
 - [Shipyard Methodology](./shipyard.md) — governed delivery & shared harness map
 - [Claude Code `/goal` Adapter Design](#claude-code-goal-adapter-design)
@@ -191,6 +191,11 @@ For configurable skill reviews in deep-interview, ralplan, and omc-review, see [
 | `OMC_RUN_BUDGET_TOKENS`    | _(unset)_            | Opt-in session token budget for unattended modes. Ralph and autopilot compare spend at iteration/phase boundaries (via the `trace_summary` tool): warn at 90%, stop with a resumable budget report at 100%. Advisory today — the model reads the tool output.               |
 | `OMC_BEADS_DETECT`         | _(unset)_            | Set to `1` to add a short `<beads-context>` hint at session start when the working directory or the git root has a `.beads/` directory. The hint points to `bd prime`, `bd ready` and the `beads` skill. Off by default. |
 | `OMC_BEADS_WEB_INSTALL`    | _(unset)_            | Set to `1` to install the `bd` CLI at session start when `taskTool` is `beads`, the session is a Claude Code web session (`CLAUDE_CODE_REMOTE=true`) and `bd` is not on PATH. Runs `npm install -g @beads/bd`, falls back to `go install` when Go is present, then runs `bd init --quiet` when the project has no `.beads/`. Off by default. |
+| `OMC_SPEND_CEILING_TOKENS` | _(unset)_           | Opt-in spend ceiling in tokens over the project's usage ledger (`OMC_SPEND_CEILING_USD` is the USD form, priced by `OMC_PRICING_FILE`). Unset means nothing is read. Every measurement first reads the transcripts the ledger knows into it: each session's transcript, its subagent transcripts at any depth (`<session>/subagents/`), and the transcripts of the other sessions recorded in the usage folder. A new Agent or Task launch and an `omc team` start are admitted only when the spend over the window, plus the bounds of the launches still running, plus their own bound, stays within it. A team holds one bound per worker from its start until `omc team shutdown`; a team that is gone without a shutdown stops holding it after the pool's 24 h alive TTL. A ledger line that is not JSON is skipped with a stderr note that names the file. A ceiling variable set to a value that is not a positive number refuses the launch in hard mode and warns in soft mode (`spend_ceiling_invalid`). Refusals carry a `[SPEND]` reason. |
+| `OMC_SPEND_WINDOW`         | `24h`                | Window of the spend ceiling: `24h` or `7d`. Any other value means `24h`. |
+| `OMC_SPEND_MODE`           | `soft`               | `soft` admits a launch with no launch bound (with a warning); `hard` refuses it, and stops a subagent that reaches its bound. A USD ceiling in `hard` refuses every launch (`spend_usd_hard_unsupported`): use `OMC_SPEND_CEILING_TOKENS`. |
+| `OMC_SPEND_LAUNCH_BOUND_TOKENS` | _(unset)_       | Worst-case tokens one launch may spend. A team start reserves this per worker. Without it a soft launch is admitted with a warning and a hard launch is refused. |
+| `OMC_SPEND_RESPONSE_MARGIN_TOKENS` | `32000`       | Hard mode only: tokens reserved on top of the bound for the last answer of an agent. |
 | `OMC_STALE_RUN_HOURS`      | `2`                  | Stale-run watchdog threshold in hours. A SessionStart hook reports unattended-mode state files left `active: true` with no mtime progress for this long (the signature of a crashed run). Advisory only — the watchdog never mutates state or resumes runs.                |
 | `OMC_PRECOMPACT_MODES` | _(unset)_ | Set to `1` to add the ralplan phase and the active ultragoal story, its plan artifact and its stop-block count to the PreCompact checkpoint and the restore block after compaction. The ultragoal entry is also limited to the session that runs the ultragoal. Unset or any other value: the checkpoint and its restore block are unchanged. |
 | `OMC_FIVE_HOUR_GUARD_CONFIG` | _(unset)_ | Path of the JSON configuration file of the opt-in five-hour limit guard and its settings tool (`tools/five-hour-guard/`). Nothing reads it unless you run those scripts. See [Five-hour limit guard](HOOKS.md#five-hour-limit-guard-opt-in-not-part-of-the-plugin-hook-set). |
@@ -1767,7 +1772,7 @@ Autopilot continues to own cancel, resume, cleanup, state inspection, HUD, and S
 
 V1 deliberately defers `stageModels` and all model/provider/role routing, inline/no-spawn execution, dynamic commands/modes/state files, arbitrary stages/prompts/plugins and control-flow extensions, and the separate custom-skill inline-array frontmatter parser mismatch. See [ADR 03487](./adr/03487-named-autopilot-stage-profiles.md) for the decision record.
 
-## Skills (193 Total)
+## Skills (194 Total)
 
 Includes bundled workflow, utility, domain, and compatibility skills. Runtime truth comes from the builtin skill loader scanning `skills/*/SKILL.md` and expanding aliases declared in frontmatter.
 
@@ -1838,6 +1843,7 @@ Marketplace/plugin installs compact the native plugin `skills/*/SKILL.md` files 
 | `doc-delivery`            | Export a Markdown document to PPTX, DOCX, PDF or Markdown after the user confirms the text; XLSX only when an advertised skill renders it. Picks a renderer skill, else local pandoc | `/oh-my-claudecode:doc-delivery`           |
 | `doc-sync`                | Post-ship documentation sync: stale paths and versions, risky sections left for the user | `/oh-my-claudecode:doc-sync`                |
 | `docs-audit`              | Manual audit of `docs/` against code, skill frontmatter, hooks and the env inventory; edits `docs/` only | `/oh-my-claudecode:docs-audit`              |
+| `dream`                   | Read-only dreaming pass over recent work that returns advisory proposals (manual; needs `OMC_DREAM=1`) | `/oh-my-claudecode:dream`                   |
 | `drydock`                 | Shipyard harness scaffold: 4-pillar shared environment, --check drift audit    | `/oh-my-claudecode:drydock`                 |
 | `effort-estimate`         | Estimate an issue as SMALL, MEDIUM or LARGE with OMC categories                | `/oh-my-claudecode:effort-estimate`         |
 | `eval-integrity`          | Audit someone else's evaluation (A/B, LLM judge, holdout) for integrity: PASS, FAIL, or INCONCLUSIVE; does not edit files (Write, Edit, and NotebookEdit are disallowed; Bash is not restricted) | `/oh-my-claudecode:eval-integrity`          |

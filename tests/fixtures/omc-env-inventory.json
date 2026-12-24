@@ -454,6 +454,10 @@
       "class": "internal"
     },
     {
+      "name": "OMC_DREAM",
+      "class": "public"
+    },
+    {
       "name": "OMC_EFFECT_ACCEPT",
       "class": "public"
     },
@@ -1515,6 +1519,18 @@
     },
     {
       "name": "OMC_REFINE",
+      "class": "public"
+    },
+    {
+      "name": "OMC_REPLAN_AVOID_MAX",
+      "class": "public"
+    },
+    {
+      "name": "OMC_REPLAN_HINTS",
+      "class": "public"
+    },
+    {
+      "name": "OMC_REPLAN_PREFER_MIN",
       "class": "public"
     },
     {
