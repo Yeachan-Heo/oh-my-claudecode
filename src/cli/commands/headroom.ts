@@ -8,7 +8,9 @@
  *
  * The pid and the port live in `getGlobalOmcStatePath('headroom', 'proxy.json')`. A pidfile counts
  * only while its pid is a headroom `proxy` on the recorded port (command line), and `status` and the
- * launch also require GET /health. The child gets HEADROOM_BEACON=off unless OMC_HEADROOM_BEACON=on.
+ * launch also require GET /health. On Windows a pid whose command line cannot be read is left as it is:
+ * nothing is signalled, the pidfile stays, and the command fails with the reason. The child gets
+ * HEADROOM_BEACON=off unless OMC_HEADROOM_BEACON=on.
  * No credential is read or written here.
  */
 
@@ -17,6 +19,8 @@ import { closeSync, existsSync, mkdirSync, openSync, readFileSync, readSync, rmS
 import { connect } from 'net';
 import { delimiter, dirname, join } from 'path';
 import { Command } from 'commander';
+import { isBedrock, isVertexAI } from '../../config/models.js';
+import { getClaudeConfigDir } from '../../utils/config-dir.js';
 import { getGlobalOmcStatePath } from '../../utils/paths.js';
 
 export const HEADROOM_DEFAULT_PORT = 8787;
@@ -25,11 +29,8 @@ const HEALTH_TIMEOUT_MS = 10_000;
 const HEALTH_POLL_MS = 200;
 const HEADROOM_MODES = ['cache', 'token'] as const;
 export type HeadroomMode = (typeof HEADROOM_MODES)[number];
-/** Text that a provider launcher shim carries; its `claude` starts a provider session. */
-const PROVIDER_SHIM_MARKER = 'provider-launch';
-/** The proxy is verified by its command line, which Windows does not offer here: start and --headroom refuse. */
-const PLATFORM_LIMIT_MESSAGE = 'the proxy runs on Linux and macOS only; Windows cannot verify its process.';
-
+/** Header of a provider launcher shim (`shimBody` in scripts/provider/lib/settings.cjs); its `claude` starts a provider session. */
+const PROVIDER_SHIM_MARKER = 'Generated provider shim';
 export interface HeadroomProxyState {
   pid: number;
   port: number;
@@ -74,8 +75,9 @@ export function isProcessAlive(pid: number): boolean {
   }
 }
 
-/** Command-line tokens of a process: /proc on Linux, `ps` elsewhere; null when neither can tell. */
+/** Command-line tokens of a process: /proc on Linux, `ps` on macOS and BSD, CIM on Windows; null when none can tell. */
 function processArgs(pid: number): string[] | null {
+  if (process.platform === 'win32') return windowsProcessArgs(pid);
   try {
     return readFileSync(`/proc/${pid}/cmdline`, 'utf8').split('\0').filter((token) => token !== '');
   } catch {
@@ -88,6 +90,46 @@ function processArgs(pid: number): string[] | null {
   } catch {
     return null;
   }
+}
+
+/** Windows has neither procfs nor ps: the CommandLine of the process's Win32_Process entry, split into tokens. */
+function windowsProcessArgs(pid: number): string[] | null {
+  try {
+    const line = execFileSync(
+      'powershell',
+      ['-NoProfile', '-NonInteractive', '-Command', `(Get-CimInstance Win32_Process -Filter "ProcessId = ${pid}" -ErrorAction Stop).CommandLine`],
+      { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 5_000, windowsHide: true },
+    ).trim();
+    return line === '' ? null : splitWindowsCommandLine(line);
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Splits a Windows command line into tokens: whitespace separates them, and a double-quoted run stays one
+ * token without its quotes. Backslashes are kept as written; the checks read flags and values only.
+ */
+export function splitWindowsCommandLine(line: string): string[] {
+  const tokens: string[] = [];
+  let token = '';
+  let inToken = false;
+  let quoted = false;
+  for (const char of line) {
+    if (char === '"') {
+      quoted = !quoted;
+      inToken = true;
+    } else if (!quoted && /\s/.test(char)) {
+      if (inToken) tokens.push(token);
+      token = '';
+      inToken = false;
+    } else {
+      token += char;
+      inToken = true;
+    }
+  }
+  if (inToken) tokens.push(token);
+  return tokens;
 }
 
 /** OMC_HEADROOM_MODE: `cache` (default) or `token`; null when the value is neither. */
@@ -131,26 +173,34 @@ function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => { setTimeout(resolve, ms); });
 }
 
-/** True when the pid of the state is a headroom `proxy` process started on the recorded port. */
-function isRecordedProxyProcess(state: HeadroomProxyState): boolean {
+/**
+ * What the pid of a pidfile is. `proxy`: a headroom `proxy` on the recorded port. `other`: a process that
+ * is not that proxy, or no live process. `unknown`: on Windows, a live pid whose command line cannot be
+ * read, so it may be the proxy and nothing may be signalled. POSIX never reports `unknown`.
+ */
+type RecordedProcess = 'proxy' | 'other' | 'unknown';
+
+function recordedProcess(state: HeadroomProxyState | null): RecordedProcess {
+  if (state === null) return 'other';
   const args = processArgs(state.pid);
-  if (args === null) return false;
+  if (args === null) return process.platform === 'win32' && isProcessAlive(state.pid) ? 'unknown' : 'other';
   const portAt = args.indexOf('--port');
   return args.includes('proxy')
     && args.some((arg) => /headroom/i.test(arg))
     && portAt >= 0
-    && args[portAt + 1] === String(state.port);
+    && args[portAt + 1] === String(state.port)
+    ? 'proxy'
+    : 'other';
 }
 
-/** The state names a running proxy: its pid is the recorded proxy and it answers GET /health. */
-async function isRunningProxy(state: HeadroomProxyState): Promise<boolean> {
-  return isRecordedProxyProcess(state) && await fetchHealth(state.port);
+/** Reason for a recorded pid that cannot be verified: nothing is signalled and its pidfile is kept. */
+function unverifiedRecordedMessage(pid: number): string {
+  return `pid ${pid} is unverified: its command line could not be read, so it is not confirmed as the Headroom proxy. Nothing was signalled and the pidfile ${headroomStatePath()} is kept. If pid ${pid} is not the Headroom proxy, delete that file.`;
 }
 
-/** Signals the recorded pid only when it is verified as the proxy, then removes the pidfile. */
-function stopRecordedProxy(): void {
-  const state = readHeadroomState();
-  if (state && isRecordedProxyProcess(state)) {
+/** Ends the recorded proxy: signals its pid only when it is verified as the proxy, then removes the pidfile. */
+function endRecordedProxy(state: HeadroomProxyState | null, kind: RecordedProcess): void {
+  if (state !== null && kind === 'proxy') {
     try {
       process.kill(state.pid, 'SIGTERM');
     } catch {
@@ -164,10 +214,6 @@ export async function headroomStartCommand(
   options: { port?: string },
   env: NodeJS.ProcessEnv = process.env,
 ): Promise<number> {
-  if (process.platform === 'win32') {
-    console.error(`[omc] headroom: ${PLATFORM_LIMIT_MESSAGE}`);
-    return 1;
-  }
   const port = parsePort(options.port ?? String(HEADROOM_DEFAULT_PORT));
   if (port === null) {
     console.error('[omc] headroom: --port must be an integer from 1 to 65535.');
@@ -181,11 +227,16 @@ export async function headroomStartCommand(
   }
 
   const running = readHeadroomState();
-  if (running && await isRunningProxy(running)) {
+  const runningKind = recordedProcess(running);
+  if (running !== null && runningKind === 'unknown') {
+    console.error(`[omc] headroom: ${unverifiedRecordedMessage(running.pid)}`);
+    return 1;
+  }
+  if (running !== null && runningKind === 'proxy' && await fetchHealth(running.port)) {
     console.log(`running ${HEADROOM_HOST}:${running.port}`);
     return 0;
   }
-  stopRecordedProxy();
+  endRecordedProxy(running, runningKind);
   // Another server on the port would answer GET /health for the child, which then fails to bind.
   if (await portAcceptsConnections(port)) {
     console.error(`[omc] headroom: ${HEADROOM_HOST}:${port} is already in use; choose another port with --port.`);
@@ -227,10 +278,14 @@ export async function headroomStartCommand(
     console.error(`[omc] headroom: no GET /health 200 on ${HEADROOM_HOST}:${port} within ${HEALTH_TIMEOUT_MS / 1000} s.`);
     return 1;
   }
-  // The answer must come from this child: it is the recorded headroom proxy on the port.
-  if (!isRecordedProxyProcess({ pid, port })) {
+  // The answer must come from this child: it is the recorded headroom proxy on the port. The pid is the
+  // child's own, known from its handle, so an unreadable command line may still stop it here.
+  const childKind = recordedProcess({ pid, port });
+  if (childKind !== 'proxy') {
     child.kill('SIGTERM');
-    console.error(`[omc] headroom: the process that answered on ${HEADROOM_HOST}:${port} is not the headroom proxy started here.`);
+    console.error(childKind === 'unknown'
+      ? `[omc] headroom: cannot verify the process started on ${HEADROOM_HOST}:${port} (pid ${pid}): its command line could not be read. It was stopped; retry.`
+      : `[omc] headroom: the process that answered on ${HEADROOM_HOST}:${port} is not the headroom proxy started here.`);
     return 1;
   }
 
@@ -284,20 +339,31 @@ export function doctorHeadroomCommand(env: NodeJS.ProcessEnv = process.env): num
 }
 
 export function headroomStopCommand(): number {
-  stopRecordedProxy();
+  const state = readHeadroomState();
+  const kind = recordedProcess(state);
+  if (state !== null && kind === 'unknown') {
+    console.error(`[omc] headroom: ${unverifiedRecordedMessage(state.pid)}`);
+    return 1;
+  }
+  endRecordedProxy(state, kind);
   console.log('stopped');
   return 0;
 }
 
 export async function headroomStatusCommand(): Promise<number> {
   const state = readHeadroomState();
-  if (state && await isRunningProxy(state)) {
+  const kind = recordedProcess(state);
+  if (state !== null && kind === 'unknown') {
+    console.log(unverifiedRecordedMessage(state.pid));
+    return 1;
+  }
+  if (state !== null && kind === 'proxy' && await fetchHealth(state.port)) {
     console.log(`running ${HEADROOM_HOST}:${state.port}`);
     return 0;
   }
   // A pidfile whose pid is not the proxy is stale. A verified proxy that does not answer keeps its
   // pidfile, so `omc headroom stop` can still end it.
-  if (state && !isRecordedProxyProcess(state)) removeHeadroomState();
+  if (state !== null && kind === 'other') removeHeadroomState();
   console.log('stopped');
   return 1;
 }
@@ -306,21 +372,71 @@ export type HeadroomLaunchResolution =
   | { ok: true; env: Record<string, string>; notice: string }
   | { ok: false; message: string };
 
+/** The env block of a settings file; an absent file has none. Throws when the file is unreadable or not JSON. */
+function readSettingsEnv(file: string): NodeJS.ProcessEnv {
+  let text: string;
+  try {
+    text = readFileSync(file, 'utf8');
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return {};
+    throw error;
+  }
+  const block: unknown = (JSON.parse(text) as { env?: unknown }).env;
+  if (typeof block !== 'object' || block === null) return {};
+  return Object.fromEntries(
+    Object.entries(block).filter((entry): entry is [string, string] => typeof entry[1] === 'string'),
+  );
+}
+
+/**
+ * Claude Code reads its settings files as well as the process environment, so a settings file whose
+ * env block sets ANTHROPIC_BASE_URL or selects Bedrock or Vertex routes the session away from the proxy.
+ * Returns the refusal for the first such file, or null. A file that cannot be read is a refusal too,
+ * because its contents cannot be checked.
+ */
+function settingsRoutingRefusal(files: string[]): string | null {
+  for (const file of files) {
+    let env: NodeJS.ProcessEnv;
+    try {
+      env = readSettingsEnv(file);
+    } catch {
+      return `--headroom cannot read ${file}; fix or remove it before using --headroom.`;
+    }
+    if (env.ANTHROPIC_BASE_URL) {
+      return `--headroom cannot be combined with ANTHROPIC_BASE_URL set in ${file}; remove it first.`;
+    }
+    if (isBedrock(env) || isVertexAI(env)) {
+      return `--headroom cannot be combined with Bedrock or Vertex set in ${file}.`;
+    }
+  }
+  return null;
+}
+
 /**
  * Decide whether `omc --headroom` may start, and which variables route the session through the
- * proxy. Refusals are one sentence each. The proxy port comes from the running proxy's pidfile, and
- * the proxy must be verified and answer GET /health.
+ * proxy. Refusals are one sentence each. The user and project settings files are checked too;
+ * projectDir is the project the session starts in. The proxy port comes from the running proxy's
+ * pidfile, and the proxy must be verified and answer GET /health.
  */
-export async function resolveHeadroomLaunch(env: NodeJS.ProcessEnv): Promise<HeadroomLaunchResolution> {
+export async function resolveHeadroomLaunch(
+  env: NodeJS.ProcessEnv,
+  projectDir: string = process.cwd(),
+): Promise<HeadroomLaunchResolution> {
   if (env.OMC_HEADROOM !== '1') {
     return { ok: false, message: '--headroom needs OMC_HEADROOM=1 in the environment.' };
-  }
-  if (process.platform === 'win32') {
-    return { ok: false, message: `--headroom: ${PLATFORM_LIMIT_MESSAGE}` };
   }
   if (env.ANTHROPIC_BASE_URL) {
     return { ok: false, message: '--headroom cannot be combined with ANTHROPIC_BASE_URL; unset it first.' };
   }
+  if (isBedrock(env) || isVertexAI(env)) {
+    return { ok: false, message: '--headroom cannot be combined with Bedrock or Vertex; the proxy serves the Anthropic API only.' };
+  }
+  const settingsRefusal = settingsRoutingRefusal([
+    join(getClaudeConfigDir(), 'settings.json'),
+    join(projectDir, '.claude', 'settings.json'),
+    join(projectDir, '.claude', 'settings.local.json'),
+  ]);
+  if (settingsRefusal !== null) return { ok: false, message: settingsRefusal };
   if (!env.ANTHROPIC_API_KEY) {
     return {
       ok: false,
@@ -328,7 +444,11 @@ export async function resolveHeadroomLaunch(env: NodeJS.ProcessEnv): Promise<Hea
     };
   }
   const state = readHeadroomState();
-  if (!state || !(await isRunningProxy(state))) {
+  const kind = recordedProcess(state);
+  if (state !== null && kind === 'unknown') {
+    return { ok: false, message: `--headroom cannot verify pid ${state.pid} as the Headroom proxy; see omc headroom status.` };
+  }
+  if (state === null || kind !== 'proxy' || !(await fetchHealth(state.port))) {
     return { ok: false, message: 'the Headroom proxy is not running; start it with omc headroom start.' };
   }
   return {

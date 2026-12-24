@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { Buffer } from 'node:buffer';
 
 /**
  * PostToolUse Hook: Verification Reminder System (Node.js)
@@ -6,7 +7,6 @@
  * Cross-platform: Windows, macOS, Linux
  */
 
-import { Buffer } from 'node:buffer';
 import process from 'node:process';
 import { execFileSync } from 'child_process';
 import { createHash } from 'crypto';
@@ -18,8 +18,9 @@ import { getClaudeConfigDir } from './lib/config-dir.mjs';
 import { choiceOf, scoreOf } from './lib/jev-answers.mjs';
 import { encodeProjectPath } from './lib/encode-project-path.mjs';
 import { resolveOmcStateRoot, resolveSessionStatePathsForHook, resolveTddRulesRoot } from './lib/state-root.mjs';
-import { recordTddFields, tddFieldsOfBash, tddFieldsOfWrite, tddStateOn, TDD_STATE_FILE, TDD_STATE_NAME, TDD_WRITE_TOOLS, readTddRules, tddFieldsOfBashWrite } from './lib/tdd-guard.mjs';
+import { isTddWriteCall, isTestCommand, readTddRules, recordTddBackgroundTest, recordTddFields, tddBackgroundOutputPathOfLaunch, tddBackgroundTaskIdOfLaunch, tddFieldsOfBackgroundRead, tddFieldsOfBash, tddFieldsOfBashWrite, tddFieldsOfTaskOutput, tddFieldsOfWrite, tddStateOn, tddTaskOutputFailed, tddTaskOutputStatus, tddTaskOutputTaskId, tddTaskOutputTerminal, tddTestNotRun, TDD_STATE_FILE, TDD_STATE_NAME } from './lib/tdd-guard.mjs';
 import { readStdin } from './lib/stdin.mjs';
+import { unwrapSecretProxy } from './lib/secret-substitute.mjs';
 import { resolveContextPercent } from './lib/context-usage.mjs';
 import { BOUNDED_GIT_TIMEOUT_MS } from './lib/bounded-git-timeout.mjs';
 import { recordJevApplied, recordJevShadow, setJevHookContext, setJevSessionId } from './lib/jev-shadow.mjs';
@@ -30,11 +31,16 @@ import { JEV_POINTS } from './lib/jev-points.mjs';
 import { loadContextText } from './lib/context-text-loader.mjs';
 import { offRecordMarkedSync } from './lib/off-record-gate.mjs';
 import { maskHighConfidenceSecrets } from './lib/jev-mask.mjs';
-import { NO_REPLACE, REDACT_BUDGET_MS, appendRedactRows, redactToolResponse } from './lib/tool-output-redact.mjs';
+import { NO_REPLACE, REDACT_BUDGET_MS, appendRedactRows, redactToolResponse, replacementValue, withheldToolResponse } from './lib/tool-output-redact.mjs';
+import { maskSecretLiterals } from './lib/secret-mask.mjs';
+import { loadSecretLiterals, maskedCallData, maskStoredSecretsIn } from './lib/secret-literals.mjs';
+import { computerUseEnabled, isComputerTool } from './lib/computer-use.mjs';
+import { observeComputerResult } from './computer-observe.mjs';
 import { compressToolOutput, compressedMarker, indexOriginal, isCompressedOutput, originalPath, storeOriginal } from './lib/tool-output-compress.mjs';
 import { runCommandFilter } from './lib/command-filters/index.mjs';
 import { appendSavingsRows, savingsLogPath } from './lib/compress-savings-log.mjs';
 import { appendToolResponseProbe } from './lib/tool-response-probe.mjs';
+import { blockedOutputHint } from './lib/page-recovery-hint.mjs';
 import { toolPruneMode, toolPruneProjectKey } from './lib/toolprune.mjs';
 import { claimForegroundNeed, needReminder, parseNeed, takeSubagentNeeds } from './lib/subagent-need.mjs';
 import { contentRulesEnabled, openContentRules, postToolContentDecision, toolResponseTexts } from './lib/content-rules.mjs';
@@ -482,6 +488,181 @@ export function detectBashFailure(output) {
     .some(line => linePatterns.some(pattern => pattern.test(line)));
 }
 
+function tddResponseText(rawResponse, fallbackText) {
+  if (typeof rawResponse === 'string') return rawResponse;
+  if (!rawResponse || typeof rawResponse !== 'object' || Array.isArray(rawResponse)) return fallbackText;
+  const parts = [];
+  const visit = (value, depth = 0) => {
+    if (typeof value === 'string') {
+      if (value) parts.push(value);
+      return;
+    }
+    if (!value || typeof value !== 'object' || depth > 5) return;
+    if (Array.isArray(value)) {
+      for (const item of value) visit(item, depth + 1);
+      return;
+    }
+    for (const key of ['stderr', 'error', 'stdout', 'output', 'text', 'message', 'result', 'content', 'file', 'files']) {
+      if (!(key in value)) continue;
+      const field = value[key];
+      if (typeof field === 'string') {
+        if (field) parts.push(field);
+      } else if (field && typeof field === 'object') {
+        visit(field, depth + 1);
+      }
+    }
+  };
+  visit(rawResponse);
+  return parts.length > 0 ? parts.join('\n') : fallbackText;
+}
+
+// Result of a Bash (or background output-file Read) PostToolUse call for the TDD guard: structured Claude Code responses
+// carry stdout, stderr and `interrupted`; a failed exit code is inside stderr rather than in one JSON-stringified line.
+function tddBashOutcome(rawResponse, fallbackText) {
+  const object = rawResponse && typeof rawResponse === 'object' && !Array.isArray(rawResponse) ? rawResponse : null;
+  const text = tddResponseText(rawResponse, fallbackText);
+  // Read tool output may prefix every line with its line number and an arrow; strip it only for failure matching.
+  const failureText = text.replace(/^\s*\d+→/gm, '');
+  if (!object) {
+    return { interrupted: false, failed: isNonZeroExitWithOutput(failureText) || CLAUDE_FAILED_EXIT_LINE.test(failureText) || hasTestFailureSummary(failureText), text, authoritativeExit: false };
+  }
+  if (object.interrupted === true || object.is_interrupt === true) {
+    return { interrupted: true, failed: false, text, authoritativeExit: false };
+  }
+  const rawCode = object.exitCode ?? object.exit_code ?? object.exit_status;
+  const code = typeof rawCode === 'number' ? rawCode : typeof rawCode === 'string' && /^-?\d+$/.test(rawCode.trim()) ? Number(rawCode) : null;
+  const authoritativeExit = code !== null;
+  const failed = authoritativeExit
+    ? code !== 0
+    : object.is_error === true
+      || object.isError === true
+      || isNonZeroExitWithOutput(failureText)
+      || CLAUDE_FAILED_EXIT_LINE.test(failureText)
+      || hasTestFailureSummary(failureText)
+      || /^(?:Error: )?Exit code [1-9]\d*\s*$/m.test(failureText);
+  return { interrupted: false, failed, text, authoritativeExit };
+}
+
+// A failed test run, by its runner summary: Jest, Vitest, pytest, Go, TAP, Cargo, dotnet (`Failed!`) and Gradle or Maven (`BUILD FAILED`).
+// The foreground result (tddBashOutcome) and the output file of a background run (tddBackgroundReadOutcome) share this list.
+const TEST_FAILURE_SUMMARY_PATTERNS = [
+  /\b(?:Test Files|Tests?|Spec Files|Test Suites?|Suites?)\s*:?\s*[1-9]\d*\s+failed\b/i,
+  /\b[1-9]\d*\s+failed\b[^\n]*\bin\s+\d/i,
+  /\b[1-9]\d*\s+errors?\b[^\n]*\bin\s+\d/i,
+  /^\s*(?:FAIL|FAILED)\b/m,
+  /^\s*not ok\b/m,
+  /#\s+fail\s+[1-9]\d*\b/i,
+  /\btest result:\s*failed\b/i,
+  /\bFailed!(?=\s)/,
+  /\bBUILD FAILED\b/,
+  /^\s*test\s+.+\s+FAILED\s*$/m,
+  /^--- FAIL:/m,
+];
+
+function hasTestFailureSummary(text) {
+  return TEST_FAILURE_SUMMARY_PATTERNS.some((pattern) => pattern.test(text));
+}
+const TDD_BACKGROUND_READ_SUCCESS_PATTERNS = [
+  /\b(?:Test Files|Tests?|Spec Files|Test Suites?|Suites?)\s*:?\s*\d+\s+passed\b/i,
+  /\b\d+\s+(?:passed|passing)\s+in\b/i,
+  /\b\d+\s+passing\b/i,
+  /\bAll tests passed\b/i,
+  /\bBUILD SUCCESS(?:FUL)?\b/,
+  /\bPassed!(?=\s)/,
+  /^(?:Error: )?Exit code:?\s*0\s*$/m,
+];
+// A Go `ok <package> <duration>` line is only a per-package summary; multi-package invocations may print it
+// while other packages are still running, so tdd-guard decides from the tracked command whether it completes the run.
+const TDD_BACKGROUND_GO_PACKAGE_SUCCESS = /^\s*ok\s+\S+\s+(?:\(cached\)|\d+(?:\.\d+)?(?:ns|us|µs|μs|ms|s|m|h)(?:\d+(?:\.\d+)?(?:ns|us|µs|μs|ms|s|m|h))*)(?:\s+\[[^\]]*\])?\s*$/m;
+const TDD_BACKGROUND_GO_PACKAGE_SUMMARY = /^\s*(?:ok|\?)\s+\S+/gm;
+// Cargo prints one `test result: ok.` summary per test binary; integration/doc targets can still be running after the
+// first library summary, so tdd-guard requires invocation completion before accepting these summaries.
+const TDD_BACKGROUND_CARGO_SUCCESS = /^\s*test result:\s*ok\..*$/im;
+const TDD_BACKGROUND_CARGO_SUMMARY = /^\s*test result:\s*ok\./gim;
+
+// TAP streams individual `ok N - name` lines before the run ends; only a plan/tests footer plus a positive pass
+// summary is whole-run completion evidence.
+function hasTapSuccessSummary(text) {
+  if (!/^\s*#\s*pass\s+[1-9]\d*\b/im.test(text)) return false;
+  return /^\s*1\.\.\d+\s*$/m.test(text) || /^\s*#\s*tests?\s+\d+\b/im.test(text);
+}
+
+// `go test -json` converts the whole output to JSON events: a package-level Action pass/fail decides the outcome, and the
+// number of finished packages (pass, or skip for a package without test files) feeds the multi-package completion rule.
+function goJsonPackageEvents(text) {
+  const events = [];
+  for (const line of text.split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (!trimmed.startsWith('{')) continue;
+    let event;
+    try { event = JSON.parse(trimmed); } catch { continue; }
+    if (!event || typeof event !== 'object' || Array.isArray(event)) continue;
+    if (typeof event.Action !== 'string' || typeof event.Package !== 'string') continue;
+    if (typeof event.Test === 'string') continue;
+    events.push({ action: event.Action, pkg: event.Package });
+  }
+  return events;
+}
+
+function tddBackgroundReadOutcome(rawResponse, fallbackText) {
+  const outcome = tddBashOutcome(rawResponse, fallbackText);
+  if (outcome.interrupted) return { ...outcome, failed: false, terminal: false };
+  if (outcome.authoritativeExit) return { ...outcome, terminal: true };
+  const failureText = outcome.text.replace(/^\s*\d+→/gm, '');
+  // No test ran (missing script, no test files): the output file is final, but the run is neither red nor green.
+  if (tddTestNotRun(failureText)) return { ...outcome, failed: false, terminal: false, goPackageSuccess: false, goPackageCount: 0, cargoResultSuccess: false, cargoResultCount: 0 };
+  const jsonEvents = goJsonPackageEvents(failureText);
+  if (jsonEvents.length > 0) {
+    // `-json` is the only format present: decide from its events, never from text embedded in an Output field.
+    if (jsonEvents.some((event) => event.action === 'fail')) return { ...outcome, failed: true, terminal: true };
+    const finished = jsonEvents.filter((event) => event.action === 'pass' || event.action === 'skip').length;
+    if (finished > 0) {
+      return { ...outcome, failed: false, terminal: true, goPackageSuccess: true, goPackageCount: finished, cargoResultSuccess: false, cargoResultCount: 0 };
+    }
+    return { ...outcome, failed: false, terminal: false, goPackageSuccess: false, goPackageCount: 0, cargoResultSuccess: false, cargoResultCount: 0 };
+  }
+  if (outcome.failed || hasTestFailureSummary(failureText)) {
+    return { ...outcome, failed: true, terminal: true };
+  }
+  if (TDD_BACKGROUND_READ_SUCCESS_PATTERNS.some((pattern) => pattern.test(failureText)) || hasTapSuccessSummary(failureText)) {
+    return { ...outcome, failed: false, terminal: true, goPackageSuccess: false, goPackageCount: 0, cargoResultSuccess: false, cargoResultCount: 0 };
+  }
+  if (TDD_BACKGROUND_GO_PACKAGE_SUCCESS.test(failureText)) {
+    const goPackageCount = (failureText.match(TDD_BACKGROUND_GO_PACKAGE_SUMMARY) ?? []).length;
+    return { ...outcome, failed: false, terminal: true, goPackageSuccess: true, goPackageCount, cargoResultSuccess: false, cargoResultCount: 0 };
+  }
+  if (TDD_BACKGROUND_CARGO_SUCCESS.test(failureText)) {
+    const cargoResultCount = (failureText.match(TDD_BACKGROUND_CARGO_SUMMARY) ?? []).length;
+    return { ...outcome, failed: false, terminal: true, goPackageSuccess: false, goPackageCount: 0, cargoResultSuccess: true, cargoResultCount };
+  }
+  return { ...outcome, failed: false, terminal: false, goPackageSuccess: false, goPackageCount: 0, cargoResultSuccess: false, cargoResultCount: 0 };
+}
+
+// Completed background-task notifications are shipped inside the session transcript; parse their task ids when
+// deciding whether a multi-package Go package summary is the final invocation-level result.
+function completedBackgroundTaskIds(data, directory) {
+  const transcriptPath = resolveTranscriptPath(data.transcript_path || data.transcriptPath, directory);
+  if (!transcriptPath) return null;
+  let text;
+  try { text = readFileSync(transcriptPath, 'utf-8'); } catch { return null; }
+  const ids = new Set();
+  for (const match of text.matchAll(/<task-notification(?:\s[^>]*)?>[\s\S]*?<\/task-notification>/g)) {
+    const body = match[0];
+    const id = /<task[-_]id>\s*([^<\s]+)\s*<\/task[-_]id>/i.exec(body)?.[1];
+    const status = /<status>\s*([^<\s]+)\s*<\/status>/i.exec(body)?.[1]?.toLowerCase();
+    if (id && status === 'completed') ids.add(id);
+  }
+  return ids;
+}
+
+// A launch announcement may name only its output file; derive a stable mapping key from the output file name.
+function taskIdFromBackgroundOutputPath(outputPath) {
+  if (typeof outputPath !== 'string' || !outputPath.trim()) return null;
+  const name = basename(outputPath.trim());
+  if (!name) return null;
+  return name.replace(/\.(?:output|out)$/i, '') || name;
+}
+
 // Detect whether a tool call was actually backgrounded.
 //
 // The PostToolUse payload carries the tool's own `tool_input`, and Bash/Task
@@ -618,6 +799,9 @@ async function maybeBuildPreemptiveCompactionMessage(toolName, data, directory) 
 
   const warningThreshold = getPreemptiveWarningThreshold();
   const criticalThreshold = getPreemptiveCriticalThreshold();
+  // OMC_JEV_CRITICAL_THRESHOLD_ONLY=1: critical is reserved for the critical threshold, and the hook does not wait for Jev at or above it.
+  // Off by default, which keeps the action as the severity.
+  const criticalThresholdOnly = process.env.OMC_JEV_CRITICAL_THRESHOLD_ONLY === '1';
 
   if (percentUsed === null || percentUsed < warningThreshold) {
     return '';
@@ -643,12 +827,13 @@ async function maybeBuildPreemptiveCompactionMessage(toolName, data, directory) 
     questions: CONTEXT_PRUNING_QUESTIONS,
     heuristic: action,
     permissionMode: data.permission_mode,
+    // With OMC_JEV_CRITICAL_THRESHOLD_ONLY=1, at or above the critical threshold Jev cannot change the action, so the hook does not wait for it;
+    // the call still runs in shadow mode and logs the comparison.
+    waitForAnswer: !criticalThresholdOnly || percentUsed < criticalThreshold,
   });
   
   // In active mode, use Jev's action instead of heuristic, but only below the
   // critical threshold: at or above it the hook always asks for /compact.
-  // The Jev call above still runs there so the shadow log keeps the
-  // comparison; it is the rare case and is bounded by OMC_JEV_TIMEOUT_MS.
   // OMC_JEV_APPLIED_LOG: the action Jev changed, written with the message it led to.
   let appliedPruning;
   if (jevResult && jevResult.mode === 'active' && jevResult.answer && percentUsed < criticalThreshold) {
@@ -676,7 +861,9 @@ async function maybeBuildPreemptiveCompactionMessage(toolName, data, directory) 
 
   const now = Date.now();
   const sessionId = data.session_id || data.sessionId || 'unknown';
-  const severity = action === 'compact' ? 'critical' : 'warning';
+  // With OMC_JEV_CRITICAL_THRESHOLD_ONLY=1 a Jev "stale" answer below the critical threshold stays a warning.
+  const isCritical = criticalThresholdOnly ? percentUsed >= criticalThreshold : action === 'compact';
+  const severity = isCritical ? 'critical' : 'warning';
 
   if (shouldSuppressPreemptiveWarning(directory, sessionId, severity, now)) {
     if (appliedPruning) recordJevApplied('context-pruning', { ...appliedPruning, message: 'suppressed' });
@@ -1108,7 +1295,7 @@ function generateMessage(toolName, toolOutput, sessionId, toolCount, directory, 
   let message = '';
   const normalizedToolName = isAgentDelegationTool(toolName)
     ? `${toolName[0].toUpperCase()}${toolName.slice(1).toLowerCase()}`
-    : toolName;
+    : (/^bash$/i.test(toolName) ? 'Bash' : toolName); // a lowercase "bash" name gets the same failure checks as "Bash"
 
   switch (normalizedToolName) {
     case 'Bash':
@@ -1222,14 +1409,14 @@ function listReplyOutput(text) {
 
 // The question of a foreground agent: the Agent result whose first text block starts with `NEED: ...`. A background
 // launch has no report yet; its question comes with the SubagentStop of the agent.
-function foregroundNeed(toolName, toolInput, rawResponse) {
+function foregroundNeed(toolName, toolInput, rawResponse, literals) {
   if (!isAgentDelegationTool(toolName) || isBackgroundToolInvocation(toolInput)) return null;
   if (!isRecord(rawResponse) || rawResponse.status === 'async_launched') return null;
   if (typeof rawResponse.agentId !== 'string' || rawResponse.agentId === '') return null;
   const block = Array.isArray(rawResponse.content)
     ? rawResponse.content.find((item) => isRecord(item) && item.type === 'text' && typeof item.text === 'string')
     : undefined;
-  const need = parseNeed(block?.text);
+  const need = parseNeed(block?.text, literals);
   return need ? { agentId: rawResponse.agentId, ...need } : null;
 }
 
@@ -1237,7 +1424,7 @@ function foregroundNeed(toolName, toolInput, rawResponse) {
 // also recorded when the agent stops; this result reports it unless a hand-over of the main conversation already did. The questions of background
 // agents that ended since the last PostToolUse of the main conversation are handed over here; a PostToolUse inside an
 // agent leaves them for the parent.
-async function subagentNeedMessage(toolName, toolInput, rawResponse, data, directory, maxChars = Infinity) {
+async function subagentNeedMessage(toolName, toolInput, rawResponse, data, directory, maxChars = Infinity, literals = []) {
   // Best-effort, like the other opt-in steps: a failure here (for example an unresolvable state root) must not drop the
   // rest of the hook's output, the masked tool output above all.
   try {
@@ -1262,9 +1449,9 @@ async function subagentNeedMessage(toolName, toolInput, rawResponse, data, direc
       used += cost;
       return true;
     };
-    const foreground = foregroundNeed(toolName, toolInput, rawResponse);
+    const foreground = foregroundNeed(toolName, toolInput, rawResponse, literals);
     if (!inSubagent && foreground) {
-      const reminder = needReminder(foreground);
+      const reminder = needReminder(foreground, literals);
       // Claim only what fits: an overflow question stays pending for a later PostToolUse instead of being lost.
       if (reminder.length <= maxChars && (!sessionDir || claimForegroundNeed(sessionDir, foreground.agentId))) {
         pushReminder(reminder);
@@ -1274,7 +1461,7 @@ async function subagentNeedMessage(toolName, toolInput, rawResponse, data, direc
       const remaining = maxChars === Infinity
         ? Infinity
         : Math.max(0, maxChars - used - (reminders.length > 0 ? 3 : 0));
-      for (const need of takeSubagentNeeds(sessionDir, remaining)) reminders.push(needReminder(need));
+      for (const need of takeSubagentNeeds(sessionDir, remaining, literals)) reminders.push(needReminder(need, literals));
     }
     return reminders.join(' | ');
   } catch {
@@ -1283,6 +1470,7 @@ async function subagentNeedMessage(toolName, toolInput, rawResponse, data, direc
 }
 
 const REDACT_FAILED_NOTICE = '[REDACT] masking failed';
+const CUT_FAILED_NOTICE = '[OBSERVE] the element tree was not trimmed';
 
 // Tools whose result OMC_COMPRESS_OUTPUT cuts by default. Only Bash: the shape of the other tools' results is not verified.
 // OMC_COMPRESS_TOOLS adds names (an mcp__ tool only by that list).
@@ -1315,33 +1503,50 @@ function bashCommand(data) {
   return typeof input.command === 'string' ? input.command : null;
 }
 
+// The text blocks of an MCP result: the array itself, or the `content` array of an object. Null for any other shape.
+function contentBlocks(value) {
+  if (Array.isArray(value)) return value;
+  return isPlainObject(value) && Array.isArray(value.content) ? value.content : null;
+}
+
 /**
- * Cuts the text of a masked result. A Bash result goes first through the filter of its command (scripts/lib/command-filters/,
- * rule id in the saving), then through the generic compressor. In `on` mode the masked original goes to
- * `<stateRoot>/state/compress/<session>/`, the cut text (with its marker) replaces the text in `composed.updatedToolOutput`,
- * and the saving is added to `composed.savings`. In `shadow` mode the same cut and marker are computed and counted, and
- * nothing is written or replaced. Throws on a failure;
- * composeToolOutput keeps the result as it was then.
+ * Cuts one text. A Bash result goes first through the filter of its command (scripts/lib/command-filters/, rule id in the
+ * saving), then through the generic compressor. Returns `{ text, saving }`, the cut text with its marker and the savings row, or
+ * null; a text that already carries the marker is not cut again. In `on` mode the masked original is stored; in `shadow` mode its
+ * path is named and nothing is written. Throws on a failure.
  */
-function compressResult(composed, toolName, value, data, mode, stateRoot) {
-  const shape = resultText(toolName, value);
-  if (!shape || isCompressedOutput(shape.text)) return;
+function cutText(toolName, text, data, mode, stateRoot) {
+  if (isCompressedOutput(text)) return null;
   const session = data.session_id || data.sessionId || 'unknown';
   const shadow = mode === 'shadow';
   if (!shadow && !stateRoot) throw new Error('tool-result compression needs a state root');
-  const before = Buffer.byteLength(shape.text, 'utf8');
-  const filter = toolName === 'Bash' ? runCommandFilter(bashCommand(data), shape.text) : null;
+  const before = Buffer.byteLength(text, 'utf8');
+  const filter = toolName === 'Bash' ? runCommandFilter(bashCommand(data), text) : null;
   // The generic compressor takes a filtered text as its input; its original is stored below, so it gets no store here.
-  const cut = compressToolOutput({
+  const result = compressToolOutput({
     toolName,
-    text: filter ? filter.text : shape.text,
+    text: filter ? filter.text : text,
     store: filter ? null : { stateRoot: stateRoot ?? '', session, dryRun: shadow },
   });
-  if (!filter && !cut) return;
-
-  const kind = cut ? cut.kind : 'filter';
-  let text = cut ? cut.text : filter.text;
-  const saving = (after) => ({
+  if (!filter && !result) return null;
+  const kind = result ? result.kind : 'filter';
+  let out = result ? result.text : filter.text;
+  // With OMC_OUTPUT_INDEX=1 the original is also indexed, so output_fetch can read it by the sha12 that the marker names.
+  const indexOn = process.env.OMC_OUTPUT_INDEX === '1';
+  const indexed = indexOn && !shadow
+    ? indexOriginal(stateRoot, { session, agent: data.agent_id || data.agentId || null, toolName, text })
+    : null;
+  // A JSON result from the generic compressor carries its own marker and original. A filtered result gets neither from it (its
+  // store is null), so the original is stored here and the marker added whatever the kind.
+  // Shadow mode names the path (and, with the index on, the sha12) the original would have, so its saving has the size of the
+  // `on` mode row.
+  if (filter || kind !== 'json') {
+    const path = shadow ? originalPath(stateRoot ?? '', session, text) : storeOriginal(stateRoot, session, text).path;
+    const sha12 = shadow && indexOn ? basename(path, '.txt') : indexed;
+    const compressedBytes = Buffer.byteLength(out, 'utf8');
+    out = `${out}\n${compressedMarker({ originalBytes: before, compressedBytes, kind, path, sha12 })}`;
+  }
+  const saving = {
     ts: new Date().toISOString(),
     session,
     agent: data.agent_id || data.agentId || null,
@@ -1349,72 +1554,122 @@ function compressResult(composed, toolName, value, data, mode, stateRoot) {
     kind,
     rule: filter ? filter.id : null,
     before,
-    after,
+    after: Buffer.byteLength(out, 'utf8'),
     shadow,
-  });
-
-  // With OMC_OUTPUT_INDEX=1 the original is also indexed, so output_fetch can read it by the sha12 that the marker names.
-  const indexOn = process.env.OMC_OUTPUT_INDEX === '1';
-  const indexed = indexOn && !shadow
-    ? indexOriginal(stateRoot, { session, agent: data.agent_id || data.agentId || null, toolName, text: shape.text })
-    : null;
-  // A JSON result carries its own marker and original; the other kinds get the original stored here and the marker added.
-  // Shadow mode names the path (and, with the index on, the sha12) the original would have, so its saving has the size of the
-  // `on` mode row.
-  if (kind !== 'json') {
-    const path = shadow ? originalPath(stateRoot ?? '', session, shape.text) : storeOriginal(stateRoot, session, shape.text).path;
-    const sha12 = shadow && indexOn ? basename(path, '.txt') : indexed;
-    const compressedBytes = Buffer.byteLength(text, 'utf8');
-    text = `${text}\n${compressedMarker({ originalBytes: before, compressedBytes, kind, path, sha12 })}`;
-  }
-  if (!shadow) composed.updatedToolOutput = shape.key === null ? text : { ...value, [shape.key]: text };
-  composed.savings.push(saving(Buffer.byteLength(text, 'utf8')));
+  };
+  return { text: out, saving };
 }
 
 /**
- * Composes what the hook returns beside its analysis, in a fixed order. (1) The text of the content rules (OMC_CONTENT_RULES) is
- * added to the message; the rules read the original result, which the caller passes in `contentRules` already matched. (2) With
- * OMC_REDACT_TOOL_OUTPUT=1 the message, now with that text, is masked with the profile of the result. (3) The replacement of the
- * tool result is present only when masking changed something. (4) With OMC_COMPRESS_OUTPUT the masked result is cut (see
- * compressResult) after masking. Each part is skipped on its own failure, with a notice and a log row, and the other parts still
- * apply: a failed cut keeps the result as it was. Returns `{ message, updatedToolOutput, rows, savings }`; `rows` are the redaction
- * log rows and `savings` the savings log rows, both written by the caller. A tool in NO_REPLACE keeps its result and gets a notice
- * instead. `contentRules` is `{ text, commit }` or null; commit runs once the text is part of the message. `stateRoot` is the OMC
- * state root, needed by `on` mode.
+ * Cuts the text of a masked result. A string result or Bash stdout is cut as one text. An MCP result (`mcp__` name) is cut block by
+ * block: each `{type:'text'}` block is cut on its own and the other blocks stay as they are. The replacement is then the block list,
+ * the form the masking replacement already takes for an MCP `content` result (docs/HOOKS.md). The savings rows go to
+ * `composed.savings`, and the replacement is set in `on` mode only. Throws on a failure; composeToolOutput keeps the result then.
  */
-export function composeToolOutput(data, message = '', { budgetMs = REDACT_BUDGET_MS, contentRules = null, stateRoot = null } = {}) {
+function compressResult(composed, toolName, value, data, mode, stateRoot) {
+  const shape = resultText(toolName, value);
+  if (shape) {
+    const cut = cutText(toolName, shape.text, data, mode, stateRoot);
+    if (!cut) return;
+    if (mode !== 'shadow') composed.updatedToolOutput = shape.key === null ? cut.text : { ...value, [shape.key]: cut.text };
+    composed.savings.push(cut.saving);
+    return;
+  }
+  const blocks = toolName.startsWith('mcp__') ? contentBlocks(value) : null;
+  if (!blocks) return;
+  const savings = [];
+  const cutBlocks = blocks.map((block) => {
+    if (!isPlainObject(block) || block.type !== 'text' || typeof block.text !== 'string') return block;
+    const cut = cutText(toolName, block.text, data, mode, stateRoot);
+    if (!cut) return block;
+    savings.push(cut.saving);
+    return { ...block, text: cut.text };
+  });
+  if (savings.length === 0) return;
+  if (mode !== 'shadow') composed.updatedToolOutput = cutBlocks;
+  composed.savings.push(...savings);
+}
+
+/**
+ * Composes what the hook returns beside its analysis, in a fixed order. (1) With OMC_REDACT_TOOL_OUTPUT=1, or OMC_COMPRESS_OUTPUT set, the tool result is masked
+ * first, so a credential is masked before the element tree of a computer-use result is cut and before any compression. (2) With OMC_COMPUTER=1 the element tree
+ * of that result is cut (computer-observe.mjs). (3) With OMC_COMPRESS_OUTPUT the masked result is cut (see compressResult); a computer-use
+ * result is not cut again while OMC_COMPUTER=1, because a second cut could drop the focused rows. (4) The text of the
+ * content rules (OMC_CONTENT_RULES) is added to the message; the rules read the original result, which the caller passes in
+ * `contentRules` already matched. (5) With OMC_REDACT_TOOL_OUTPUT=1 the message, now with that text, is masked with the profile of
+ * the result. (6) The replacement of the tool result is present only when a cut or the masking changed something. A failure of the
+ * element tree cut skips it, with a notice and a log row, and the result stays masked when OMC_REDACT_TOOL_OUTPUT=1. A failed
+ * compression keeps the result as it was, and a failed masking of the result skips the compression and sets no replacement. A failure of the content rules is
+ * caught by the caller before this call, which skips them without a notice. A failure of the masking of the result replaces the
+ * result with the notice, and a failure of the masking of the message replaces the message with it: no text is returned unmasked.
+ * Returns `{ message, updatedToolOutput, rows, savings }`; `rows` are the redaction log rows and `savings` the savings log rows,
+ * both written by the caller. A tool in NO_REPLACE keeps its result and gets a notice instead. `contentRules` is `{ text, commit }`
+ * or null; commit runs once the text is part of the message. `stateRoot` is the OMC state root, needed by `on` mode.
+ */
+export function composeToolOutput(data, message = '', { budgetMs = REDACT_BUDGET_MS, contentRules = null, stateRoot = null, literals = [] } = {}) {
   const text = contentRules?.text ? combineMessages(message, contentRules.text) : message;
   if (contentRules?.text) contentRules.commit();
   const composed = { message: text, updatedToolOutput: undefined, rows: [], savings: [] };
   const redactOn = process.env.OMC_REDACT_TOOL_OUTPUT === '1';
   const mode = compressMode();
-  if (!redactOn && !mode) return composed;
-
   const toolName = data.tool_name || data.toolName || '';
   const rawResponse = data.tool_response || data.toolOutput || '';
   const notices = [];
-  // Masking serves the replacement and the cut: the cut text and its stored original hold only masked text.
+  // Set for a computer-use result while OMC_COMPUTER=1, whatever the tree cut did: the compression leaves such a result alone,
+  // because a second cut could drop the focused rows of its element tree.
+  let treeHandled = false;
+  // The cut of the element tree. A failure keeps the value as it is and adds a notice and a log row.
+  const cut = (value) => {
+    if (!computerUseEnabled() || !isComputerTool(toolName)) return { changed: false, value };
+    treeHandled = true;
+    try {
+      return observeComputerResult(toolName, value);
+    } catch {
+      notices.push(CUT_FAILED_NOTICE);
+      composed.rows.push({ tool_name: toolName, reason: 'cut-error' });
+      return { changed: false, value };
+    }
+  };
+
+  // With no masking switch and no compression switch, only the element tree is cut on the result as the host sent it.
   let masked = null;
+  if (!redactOn && literals.length === 0 && !mode) {
+    const observed = cut(rawResponse);
+    if (observed.changed && !NO_REPLACE.has(toolName)) composed.updatedToolOutput = replacementValue(toolName, observed.value);
+    composed.message = combineMessages(text, ...notices);
+    return composed;
+  }
+
+  // The credential patterns run with OMC_REDACT_TOOL_OUTPUT=1 or while compression is on; the stored secret literals run whenever
+  // the secrets group is on.
+  const patterns = redactOn || mode !== null;
   try {
-    masked = redactToolResponse(toolName, rawResponse, { budgetMs });
-    if (redactOn && NO_REPLACE.has(toolName)) {
+    masked = redactToolResponse(toolName, rawResponse, { budgetMs, literals, patterns });
+    if (NO_REPLACE.has(toolName)) {
       if (masked.changed) {
         notices.push(`[REDACT] ${toolName} output contains a credential pattern and could not be masked`);
         composed.rows.push({ tool_name: toolName, size: masked.chars, reason: 'no-replace' });
       }
-    } else if (redactOn) {
-      if (masked.unscanned > 0) composed.rows.push({ tool_name: toolName, size: masked.unscanned, reason: 'budget' });
-      if (masked.changed) composed.updatedToolOutput = masked.value;
+    } else {
+      const observed = cut(masked.value);
+      // The masked value replaces the result when the masking switch is on, stored secret literals changed it, or the
+      // compression of this tool is on with OMC_COMPRESS_OUTPUT=1; or when the element tree cut changed it.
+      const maskReplaces = redactOn || literals.length > 0 || (mode === 'on' && compressTools().has(toolName));
+      const replaces = observed.changed || (masked.changed && maskReplaces);
+      if (replaces) composed.updatedToolOutput = observed.value;
+      if (masked.unscanned > 0 && (redactOn || literals.length > 0 || replaces)) composed.rows.push({ tool_name: toolName, size: masked.unscanned, reason: 'budget' });
     }
   } catch {
     masked = null;
-    if (redactOn) {
+    if (redactOn || literals.length > 0) {
       notices.push(REDACT_FAILED_NOTICE);
       composed.rows.push({ tool_name: toolName, reason: 'error' });
+      // A tool in NO_REPLACE keeps its result (the host rejects a replacement of it); every other result is replaced by the notice.
+      if (!NO_REPLACE.has(toolName)) composed.updatedToolOutput = withheldToolResponse(toolName, rawResponse, REDACT_FAILED_NOTICE);
     }
   }
 
-  if (mode && masked && !NO_REPLACE.has(toolName) && compressTools().has(toolName)) {
+  if (mode && masked && !treeHandled && !NO_REPLACE.has(toolName) && compressTools().has(toolName)) {
     try {
       compressResult(composed, toolName, masked.value, data, mode, stateRoot);
     } catch {
@@ -1422,13 +1677,18 @@ export function composeToolOutput(data, message = '', { budgetMs = REDACT_BUDGET
     }
   }
 
-  if (redactOn) {
-    try {
-      composed.message = maskHighConfidenceSecrets(text);
-    } catch {
-      if (!notices.includes(REDACT_FAILED_NOTICE)) notices.push(REDACT_FAILED_NOTICE);
-    }
-    composed.message = combineMessages(composed.message, ...notices);
+  let maskedMessage = '';
+  try {
+    const maskedText = maskSecretLiterals(text, literals);
+    maskedMessage = redactOn ? maskHighConfidenceSecrets(maskedText) : maskedText;
+  } catch {
+    // The message is the notice alone: its text is not returned unmasked.
+    if (!notices.includes(REDACT_FAILED_NOTICE)) notices.push(REDACT_FAILED_NOTICE);
+  }
+  if (redactOn || literals.length > 0) {
+    composed.message = combineMessages(maskedMessage, ...notices);
+  } else {
+    composed.message = combineMessages(text, ...notices);
   }
   return composed;
 }
@@ -1438,7 +1698,37 @@ export function composeToolOutput(data, message = '', { budgetMs = REDACT_BUDGET
 // the one the PreToolUse hook wrote (scripts/lib/agent-yield.mjs). Undefined when the subagent yielded nothing or the switch is off.
 const AGENT_YIELD_CONTEXT_MAX_BYTES = 4096;
 
-async function agentYieldMessage(toolName, data, rawResponse, directory) {
+// The keys whose value may be the task list as a JSON string (a model sends an array argument of an MCP tool as a string).
+const LIST_JSON_FIELDS = new Set(['items', 'todos']);
+
+// Masks the text fields of a task list call. Its keys, status and taskId are the list's own vocabulary, so a stored value that is part of
+// one of them (such as "progress" in "in_progress") is left alone.
+function maskListText(value, literals) {
+  if (literals.length === 0) return value;
+  if (Array.isArray(value)) return value.map(item => (typeof item === 'string' ? maskStoredSecretsIn(item, literals) : maskListText(item, literals)));
+  if (value !== null && typeof value === 'object') {
+    const textFields = new Set(['content', 'subject', 'description', 'note', 'phase', 'append', 'done', 'drop', 'start']);
+    return Object.fromEntries(Object.entries(value).map(([key, item]) => [key, textFields.has(key) ? maskStoredSecretsIn(item, literals) : LIST_JSON_FIELDS.has(key) && typeof item === 'string' ? maskListJsonText(item, literals) : maskListText(item, literals)]));
+  }
+  return value;
+}
+
+// The items or todos of a call sent as a JSON string: the string is parsed, its text fields are masked and it is written back as JSON.
+// A string that holds a JSON string is unwrapped again, so a list encoded twice is masked the same way; each unwrap shortens the text, so this ends.
+// A string that parses to anything but an array is not a list: it is masked whole, as text.
+function maskListJsonText(text, literals) {
+  let parsed;
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    return maskStoredSecretsIn(text, literals);
+  }
+  if (typeof parsed === 'string') return JSON.stringify(maskListJsonText(parsed, literals));
+  if (!Array.isArray(parsed)) return maskStoredSecretsIn(text, literals);
+  return JSON.stringify(maskListText(parsed, literals));
+}
+
+async function agentYieldMessage(toolName, data, rawResponse, directory, secretLiterals) {
   if (process.env.OMC_AGENT_YIELD !== '1' || (toolName !== 'Agent' && toolName !== 'Task')) return undefined;
   const agentId = typeof rawResponse?.agentId === 'string' ? rawResponse.agentId : '';
   if (!agentId) return undefined;
@@ -1448,8 +1738,10 @@ async function agentYieldMessage(toolName, data, rawResponse, directory) {
     const file = yieldRecordFile(await resolveOmcStateRoot(directory), hookSessionId(data), agentId);
     const structured = file === undefined ? undefined : structuredOf(readYieldRecord(file));
     if (structured === undefined) return undefined;
-    // Masked as the rest of the context is with OMC_REDACT_TOOL_OUTPUT=1, before the cut: a token cut in half would not be masked.
-    const json = process.env.OMC_REDACT_TOOL_OUTPUT === '1' ? maskHighConfidenceSecrets(JSON.stringify(structured)) : JSON.stringify(structured);
+    // Masked before the cut, as the rest of the context is: the stored secrets first, then the credential patterns with
+    // OMC_REDACT_TOOL_OUTPUT=1. A token cut in half would not be masked.
+    const masked = maskStoredSecretsIn(structured, secretLiterals);
+    const json = process.env.OMC_REDACT_TOOL_OUTPUT === '1' ? maskHighConfidenceSecrets(JSON.stringify(masked)) : JSON.stringify(masked);
     const truncated = Buffer.byteLength(json, 'utf8') > AGENT_YIELD_CONTEXT_MAX_BYTES;
     // The cut is by bytes; a character split by the cut decodes as U+FFFD at the end, and that is dropped.
     const value = truncated
@@ -1474,10 +1766,15 @@ async function main() {
   try {
     const input = await readStdin();
     const data = JSON.parse(input);
+    // The stored secret literals (secret-mask.mjs). A sink that writes or sends call text gets maskedData, the call with the literals
+    // masked; a sink that only matches a path, a command or a hook field reads data.
+    const { literals: secretLiterals, notice: secretNotice } = loadSecretLiterals();
+    const maskedData = maskedCallData(data, secretLiterals);
     // Opt-in shape probe of the tool result (OMC_PROBE_TOOL_RESPONSE=<file>): records the shape and never changes the answer.
-    if (process.env.OMC_PROBE_TOOL_RESPONSE) appendToolResponseProbe(process.env.OMC_PROBE_TOOL_RESPONSE, data);
+    if (process.env.OMC_PROBE_TOOL_RESPONSE) appendToolResponseProbe(process.env.OMC_PROBE_TOOL_RESPONSE, maskedData);
+    if (process.env.OMC_HERDR_BRIDGE === '1') await import('./lib/herdr-bridge.mjs').then((m) => m.reportHerdrHook('PostToolUse', maskedData), () => {});
     contextText = await loadContextText();
-    await setJevHookContext(data);
+    await setJevHookContext(maskedData);
 
     // Opt-in shell checks (OMC_SHELL_CHECKS=1): record known Bash/PowerShell error classes. Never affects the hook.
     if (process.env.OMC_SHELL_CHECKS === '1' && (data?.tool_name === 'Bash' || data?.tool_name === 'PowerShell')) {
@@ -1485,7 +1782,7 @@ async function main() {
         const { hasShellToolError, recordShellToolErrors } = await import('./lib/shell-checks.mjs');
         if (hasShellToolError(data)) {
           const stateRoot = await resolveOmcStateRoot(data.cwd || data.directory || process.cwd());
-          recordShellToolErrors('post-tool-verifier', data, { logDir: join(stateRoot, 'state', 'shell-checks') });
+          recordShellToolErrors('post-tool-verifier', maskedData, { logDir: join(stateRoot, 'state', 'shell-checks') });
         }
       } catch { /* best-effort */ }
     }
@@ -1496,11 +1793,14 @@ async function main() {
       (toolName === 'Write' || toolName === 'Edit') && hasStructuredWriteSuccess(rawResponse, toolName);
     const structuredWriteFailure =
       (toolName === 'Write' || toolName === 'Edit') && hasStructuredWriteFailure(rawResponse);
-    const toolOutput = typeof rawResponse === 'string' ? rawResponse : JSON.stringify(rawResponse);
+    // The stored secrets (secret-mask.mjs) are masked before anything is cut from the output: a cut can split a value, and a split value
+    // is no longer a literal. The analysis and the messages read only this masked text.
+    const rawOutput = typeof rawResponse === 'string' ? rawResponse : JSON.stringify(rawResponse);
+    const toolOutput = maskSecretLiterals(rawOutput, secretLiterals);
     const { clipped: clippedToolOutput, wasTruncated } = clipToolOutputForAnalysis(toolName, toolOutput);
     const sessionId = data.session_id || data.sessionId || 'unknown';
     // The finished tool answers its own pending permission or question only; a parallel call leaves another entry in place.
-    clearDeckEntry(data.session_id || data.sessionId, { toolUseId: data.tool_use_id || data.toolUseId || null, toolName: data.tool_name || data.toolName || null });
+    clearDeckEntry(data.session_id || data.sessionId, { toolUseId: data.tool_use_id || data.toolUseId || null, toolName: data.tool_name || data.toolName || null, toolInput: data.tool_input || data.toolInput || null });
     setJevSessionId(data.session_id || data.sessionId, data.agent_id || data.agentId);
     const directory = data.cwd || data.directory || process.cwd();
     const toolInput = data.tool_input || data.toolInput || {};
@@ -1524,14 +1824,18 @@ async function main() {
       try {
         const lib = await import(pathToFileURL(join(__dirname, 'lib', 'jev-task-list.mjs')).href);
         if (lib.isListTool(toolName, lib.agentKey(data)) && !lib.skipped('post-tool-use')) {
-          listRecord = lib.recordListCall(data, await lib.hookEnv(data));
+          // The list keeps the call with the stored literals masked first: its own rules would turn a literal into a masked token (sk-***)
+          // before the reply could find it.
+          const listInput = maskListText(toolInput, secretLiterals);
+          listRecord = lib.recordListCall({ ...maskedData, tool_input: listInput }, await lib.hookEnv(data));
           if (lib.LIST_TOOL_RE.test(toolName)) {
             // A call the list does not take is named first. Without a saved list the call is judged on an empty one, and a call that carries items
             // and was not saved keeps the host's output.
-            const refusal = listRecord || toolInput.items === undefined ? lib.updateRejection(listRecord?.items ?? [], toolInput) : null;
+            const refusal = listRecord || toolInput.items === undefined ? lib.updateRejection(listRecord?.items ?? [], listInput) : null;
             const listText = listRecord ? lib.renderList(listRecord) : null;
             const text = refusal ? [`Not applied: ${refusal}`, listText].filter(Boolean).join('\n') : listText;
-            if (text) listOutput = listReplyOutput(text);
+            // The reply replaces the output the model reads, so it is masked with the stored secret literals as the rest of the output is.
+            if (text) listOutput = listReplyOutput(maskSecretLiterals(text, secretLiterals));
           }
         }
       } catch { /* never breaks the hook */ }
@@ -1540,7 +1844,7 @@ async function main() {
     // Opt-in report chart (OMC_REPORT_METRIC=1): saves the chart of a report_metric call for the HUD. Never affects the hook.
     if (process.env.OMC_REPORT_METRIC === '1') {
       try {
-        await (await import(pathToFileURL(join(__dirname, 'lib', 'report-metric.mjs')).href)).recordReportMetric(data);
+        await (await import(pathToFileURL(join(__dirname, 'lib', 'report-metric.mjs')).href)).recordReportMetric(maskedData);
       } catch { /* never breaks the hook */ }
     }
 
@@ -1548,7 +1852,7 @@ async function main() {
     // changed no file and resolves no error, so it is not recorded.
     if ((process.env.OMC_JEV || '').includes('compaction') && !structuredWriteFailure) {
       try {
-        (await import(pathToFileURL(join(__dirname, 'lib', 'jev-compaction-state.mjs')).href)).recordCompactionState('post', data, process.env, listRecord);
+        (await import(pathToFileURL(join(__dirname, 'lib', 'jev-compaction-state.mjs')).href)).recordCompactionState('post', maskedData, process.env, listRecord);
       } catch { /* never breaks the hook */ }
     }
 
@@ -1572,8 +1876,8 @@ async function main() {
           directory,
           sessionId: data.session_id || data.sessionId || '',
           toolName,
-          toolInput,
-          toolResponse: rawResponse,
+          toolInput: maskStoredSecretsIn(toolInput, secretLiterals),
+          toolResponse: maskStoredSecretsIn(rawResponse, secretLiterals),
         });
       } catch { /* best-effort: never breaks the hook */ }
     }
@@ -1584,11 +1888,15 @@ async function main() {
         const temp = await import(pathToFileURL(join(dirname(fileURLToPath(import.meta.url)), 'lib', 'temp-tracker.mjs')).href);
         if (temp.tempCleanupMode() !== 'off') {
           const stateDir = join(await resolveOmcStateRoot(directory), 'state');
-          for (const filePath of temp.tempPathsOfToolCall(toolName, toolInput, data.tool_response)) {
-            temp.trackTempFile({ stateDir, sessionId, filePath, projectDir: directory });
-          }
+          temp.trackToolCallTempFiles({ stateDir, sessionId, toolName, toolInput, toolResponse: data.tool_response, toolUseId: data.tool_use_id, scratchpadDir: data.scratchpad_dir, projectDir: directory });
         }
       } catch { /* never breaks the hook */ }
+    }
+
+    // Research gate (OMC_RESEARCH_GATE=1): the research_* tools refresh the marker that the Stop hook reads.
+    if (process.env.OMC_RESEARCH_GATE === '1') {
+      const { syncResearchGateMarker } = await import(pathToFileURL(join(__dirname, 'lib', 'research-gate.mjs')).href);
+      await syncResearchGateMarker(directory, data.session_id || data.sessionId, toolName, toolInput);
     }
 
     // Update session statistics. The project is kept only for the tool pruning proposal (OMC_TOOLPRUNE=propose|apply), as the
@@ -1598,7 +1906,7 @@ async function main() {
     // Append Bash commands to ~/.bash_history for terminal recall
     if ((toolName === 'Bash' || toolName === 'bash') && getBashHistoryConfig()) {
       const command = typeof toolInput === 'string' ? toolInput : (toolInput.command || '');
-      appendToBashHistory(command);
+      appendToBashHistory(maskStoredSecretsIn(command, secretLiterals));
     }
 
     // Process <remember> tags from Task agent output
@@ -1637,6 +1945,74 @@ async function main() {
       }
     }
 
+    // Opt-in TDD guard (OMC_TDD_GUARD): a successful write of a test file, and a test run (red or green), are recorded for the
+    // PreToolUse guard. A failure marker in the output of a test run makes it red; without one it is green.
+    if (tddStateOn()) {
+      try {
+        const isBashTool = /^bash$/i.test(toolName);
+        const isTaskOutputTool = /^taskoutput$/i.test(toolName);
+        const isReadTool = /^read$/i.test(toolName);
+        let edit = [];
+        const rules = async () => readTddRules(await resolveTddRulesRoot(directory)).rules;
+        let fields = [];
+        let backgroundLaunch = null;
+        let backgroundResult = null;
+        let backgroundRead = null;
+        if (isBashTool) {
+          // A protected secret's command runs under `omc secret proxy ... -- bash -c '<command>'`: the test is the inner command.
+          const command = unwrapSecretProxy(typeof toolInput.command === 'string' ? toolInput.command : '');
+          edit = tddFieldsOfBashWrite(command, directory, await rules());
+          if (isBackgroundToolInvocation(toolInput) || typeof rawResponse?.backgroundTaskId === 'string') {
+            const launchText = tddResponseText(rawResponse, clippedToolOutput);
+            const outputPath = tddBackgroundOutputPathOfLaunch(launchText);
+            const taskId = tddBackgroundTaskIdOfLaunch(rawResponse) || tddBackgroundTaskIdOfLaunch(launchText) || taskIdFromBackgroundOutputPath(outputPath);
+            if (taskId && isTestCommand(command)) {
+              backgroundLaunch = { taskId, command, outputPath };
+            }
+          } else {
+            const outcome = tddBashOutcome(rawResponse, clippedToolOutput);
+            if (!outcome.interrupted) fields = tddFieldsOfBash(command, { failed: outcome.failed, output: outcome.text });
+          }
+        } else if (isTaskOutputTool) {
+          const taskId = tddTaskOutputTaskId(toolInput, toolOutput);
+          const status = tddTaskOutputStatus(toolOutput);
+          if (taskId && tddTaskOutputTerminal(status) && !tddTestNotRun(toolOutput)) {
+            const failed = tddTaskOutputFailed(toolOutput, status) || isNonZeroExitWithOutput(toolOutput) || CLAUDE_FAILED_EXIT_LINE.test(toolOutput);
+            backgroundResult = { taskId, failed };
+          }
+        } else if (isReadTool) {
+          const filePath = [toolInput.file_path, toolInput.filePath, toolInput.path]
+            .find((value) => typeof value === 'string' && value.trim() !== '');
+          if (filePath) {
+            const outcome = tddBackgroundReadOutcome(rawResponse, clippedToolOutput);
+            if (outcome.terminal) {
+              backgroundRead = {
+                filePath,
+                failed: outcome.failed,
+                goPackageSuccess: outcome.goPackageSuccess === true,
+                goPackageCount: outcome.goPackageCount ?? 0,
+                cargoResultSuccess: outcome.cargoResultSuccess === true,
+                cargoResultCount: outcome.cargoResultCount ?? 0,
+                completedTasks: outcome.goPackageSuccess === true || outcome.cargoResultSuccess === true ? completedBackgroundTaskIds(data, directory) : null,
+              };
+            }
+          }
+        } else if (isTddWriteCall(toolName, toolInput) && !hasStructuredWriteFailure(rawResponse)) {
+          const callCwd = typeof data.cwd === 'string' && data.cwd !== '' ? data.cwd : directory;
+          fields = tddFieldsOfWrite(toolName, data, callCwd, await rules());
+        }
+        if (edit.length > 0 || fields.length > 0 || backgroundLaunch || backgroundResult || backgroundRead) {
+          const { writePath } = await resolveSessionStatePathsForHook(directory, TDD_STATE_NAME, data.session_id || data.sessionId || undefined, { fileName: TDD_STATE_FILE });
+          // Two writes, so the edit of a Bash command is stamped before its run: the stamps of one write are equal, the order of two is kept.
+          if (edit.length > 0) recordTddFields(writePath, edit);
+          if (backgroundLaunch) recordTddBackgroundTest(writePath, backgroundLaunch.taskId, backgroundLaunch.command, backgroundLaunch.outputPath, secretLiterals);
+          if (backgroundResult) tddFieldsOfTaskOutput(writePath, backgroundResult.taskId, { failed: backgroundResult.failed });
+          if (backgroundRead) tddFieldsOfBackgroundRead(writePath, backgroundRead.filePath, { failed: backgroundRead.failed, cwd: directory, goPackageSuccess: backgroundRead.goPackageSuccess, goPackageCount: backgroundRead.goPackageCount, cargoResultSuccess: backgroundRead.cargoResultSuccess, cargoResultCount: backgroundRead.cargoResultCount, completedTasks: backgroundRead.completedTasks });
+          if (fields.length > 0) recordTddFields(writePath, fields);
+        }
+      } catch { /* never breaks the hook */ }
+    }
+
     // Opt-in content rules (OMC_CONTENT_RULES=1, content-rules.mjs): matched on the original result here, and their text joins the
     // message inside composeToolOutput, before the masking.
     // A failure of the content rules never skips the rest of this hook (the message, the redaction).
@@ -1652,39 +2028,21 @@ async function main() {
         if (contentSession) contentRules = postToolContentDecision(contentSession, { toolName, toolInput, toolResponseTexts: toolResponseTexts(rawResponse) });
       } catch { /* the content rules are skipped for this call */ }
     }
-    // Opt-in TDD guard (OMC_TDD_GUARD): a successful write of a test file, and a test run (red or green), are recorded for the
-    // PreToolUse guard. A Bash command records a test file it writes as a Write does, then its test run (a failure marker in the output
-    // of a test run makes it red; without one it is green). The rules are read from the state root of the project.
-    if (tddStateOn()) {
-      try {
-        const rules = readTddRules(await resolveTddRulesRoot(directory)).rules;
-        const edit = toolName === 'Bash'
-          ? tddFieldsOfBashWrite(toolInput.command, directory, rules)
-          : TDD_WRITE_TOOLS.has(toolName) && !hasStructuredWriteFailure(rawResponse) ? tddFieldsOfWrite(data, directory, rules) : [];
-        const run = toolName === 'Bash'
-          ? tddFieldsOfBash(toolInput.command, { failed: isNonZeroExitWithOutput(clippedToolOutput) || CLAUDE_FAILED_EXIT_LINE.test(clippedToolOutput) })
-          : [];
-        const { writePath } = await resolveSessionStatePathsForHook(directory, TDD_STATE_NAME, data.session_id || data.sessionId || undefined, { fileName: TDD_STATE_FILE });
-        // Two writes, so the edit is stamped before the run: the stamps of one write are equal, the order of two is kept.
-        recordTddFields(writePath, edit);
-        recordTddFields(writePath, run);
-      } catch { /* never breaks the hook */ }
-    }
 
-    // Generate contextual message, then compose it with the tool result (masking and cutting, see composeToolOutput)
-    const stateRootForCompose = compressMode() ? await resolveOmcStateRoot(directory).catch(() => null) : null;
+    // Generate contextual message, then compose it with the tool result (masking, see composeToolOutput)
+    const pageRecoveryHint = process.env.OMC_PAGE_RECOVERY === '1' ? blockedOutputHint(toolName, toolInput, rawResponse) : null;
     const baseMessage = combineMessages(
       generateMessage(toolName, clippedToolOutput, sessionId, toolCount, directory, {
         wasTruncated,
-        rawLength: toolOutput.length,
+        rawLength: rawOutput.length,
         structuredWriteSuccess,
         structuredWriteFailure,
         toolInput,
       }),
-      await maybeBuildPreemptiveCompactionMessage(toolName, data, directory),
+      await maybeBuildPreemptiveCompactionMessage(toolName, maskedData, directory),
     );
     // Build response - use hookSpecificOutput.additionalContext for PostToolUse
-    const yieldMessage = await agentYieldMessage(toolName, data, rawResponse, directory);
+    const yieldMessage = await agentYieldMessage(toolName, data, rawResponse, directory, secretLiterals);
     // cleanHookOutput bounds additionalContext to HOOK_OUTPUT_MAX_CHARS. Pending questions are claimed only up to the
     // room left beside the rest of this answer, so a question that a bound would cut was never marked as handed over.
     const needMessageBudget = contextText
@@ -1699,15 +2057,18 @@ async function main() {
             - 1024,
         )
       : Infinity;
+    const stateRootForCompose = compressMode() ? await resolveOmcStateRoot(directory).catch(() => null) : null;
     const composed = composeToolOutput(
       data,
       combineMessages(
         baseMessage,
+        secretNotice,
+        pageRecoveryHint,
         process.env.OMC_SUBAGENT_QUESTIONS === '1'
-          ? await subagentNeedMessage(toolName, toolInput, rawResponse, data, directory, needMessageBudget)
+          ? await subagentNeedMessage(toolName, toolInput, rawResponse, data, directory, needMessageBudget, secretLiterals)
           : '',
       ),
-      { contentRules, stateRoot: stateRootForCompose },
+      { contentRules, stateRoot: stateRootForCompose, literals: secretLiterals },
     );
 
     const response = { continue: true };

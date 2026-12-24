@@ -161,6 +161,226 @@ describe('session import: Codex rollout', () => {
     expect(document).not.toContain('environment_context');
   });
 
+  it('keeps earlier response-item turns when later turns are event-message mirrors', () => {
+    const source = join(root, 'partly-mirrored.jsonl');
+    writeFileSync(
+      source,
+      rolloutLines([
+        SESSION_META,
+        responseMessage('user', 'Earlier requirement'),
+        responseMessage('assistant', 'Earlier answer'),
+        mirror('user_message', 'Later requirement'),
+        mirror('agent_message', 'Later answer'),
+      ]),
+    );
+
+    const result = importSessionFile(source, { importsDir });
+
+    expect(result).toMatchObject({ messages: 4, quarantined: 0, truncated: false });
+    const document = readFileSync(result.documentPath, 'utf8');
+    for (const text of ['Earlier requirement', 'Earlier answer', 'Later requirement', 'Later answer']) {
+      expect(document.split(text).length - 1, text).toBe(1);
+    }
+  });
+
+  it('keeps repeated mirrored turns in their original order', () => {
+    const source = join(root, 'repeated-turns.jsonl');
+    writeFileSync(
+      source,
+      rolloutLines([
+        SESSION_META,
+        responseMessage('user', 'continue'),
+        mirror('user_message', 'continue'),
+        responseMessage('assistant', 'answer 1'),
+        mirror('agent_message', 'answer 1'),
+        responseMessage('user', 'continue'),
+        mirror('user_message', 'continue'),
+        responseMessage('assistant', 'answer 2'),
+        mirror('agent_message', 'answer 2'),
+      ]),
+    );
+
+    const result = importSessionFile(source, { importsDir });
+
+    expect(result).toMatchObject({ messages: 4, quarantined: 0, truncated: false });
+    const document = readFileSync(result.documentPath, 'utf8');
+    const turns = [...document.matchAll(/^### (User|Assistant)\n\n(.+)$/gm)].map((match) => `${match[1]}:${match[2]}`);
+    expect(turns).toEqual(['User:continue', 'Assistant:answer 1', 'User:continue', 'Assistant:answer 2']);
+  });
+
+  it('redacts decoded JSON values of a quarantined record before reserializing it', () => {
+    const source = join(root, 'quarantine-ansi.jsonl');
+    writeFileSync(
+      source,
+      rolloutLines([
+        SESSION_META,
+        mirror('user_message', 'check the logs'),
+        {
+          type: 'event_msg',
+          payload: { type: 'error', message: 'Authorization: \x1b[31mBasic dXNlcjpwYXNz\x1b[0m' },
+        },
+        mirror('agent_message', 'done'),
+      ]),
+    );
+
+    const result = importSessionFile(source, { importsDir });
+
+    expect(result.quarantined).toBe(1);
+    expect(result.redactions).toBeGreaterThanOrEqual(1);
+    const quarantine = readFileSync(result.quarantinePath!, 'utf8');
+    expect(quarantine).not.toContain('dXNlcjpwYXNz');
+    expect(quarantine).not.toContain('\\u001b');
+  });
+
+  it('redacts decoded string values of an object-valued tool output before serializing it', () => {
+    const source = join(root, 'object-output-ansi.jsonl');
+    writeFileSync(
+      source,
+      rolloutLines([
+        SESSION_META,
+        mirror('user_message', 'check the output'),
+        {
+          type: 'response_item',
+          payload: {
+            type: 'function_call_output',
+            output: { text: 'Authorization: \x1b[31mBasic dXNlcjpwYXNz\x1b[0m' },
+          },
+        },
+        mirror('agent_message', 'done'),
+      ]),
+    );
+
+    const result = importSessionFile(source, { importsDir });
+
+    expect(result.redactions).toBeGreaterThanOrEqual(1);
+    const document = readFileSync(result.documentPath, 'utf8');
+    expect(document).not.toContain('dXNlcjpwYXNz');
+    expect(document).not.toContain('\\u001b');
+  });
+
+  it('preserves JSON field context when redacting decoded secrets', () => {
+    const quarantineSource = join(root, 'json-password-quarantine.jsonl');
+    writeFileSync(
+      quarantineSource,
+      rolloutLines([
+        SESSION_META,
+        mirror('user_message', 'check the config'),
+        { type: 'unknown-kind', password: 'violet-canary-quarantine' },
+        mirror('agent_message', 'done'),
+      ]),
+    );
+    const quarantined = importSessionFile(quarantineSource, { importsDir });
+    expect(quarantined.redactions).toBeGreaterThanOrEqual(1);
+    expect(readFileSync(quarantined.quarantinePath!, 'utf8')).not.toContain('violet-canary-quarantine');
+
+    const toolSource = join(root, 'json-password-tool.jsonl');
+    writeFileSync(
+      toolSource,
+      rolloutLines([
+        SESSION_META,
+        mirror('user_message', 'check the output'),
+        {
+          type: 'response_item',
+          payload: { type: 'function_call_output', output: { password: 'violet-canary-tool' } },
+        },
+        mirror('agent_message', 'done'),
+      ]),
+    );
+    const tool = importSessionFile(toolSource, { importsDir });
+    expect(tool.redactions).toBeGreaterThanOrEqual(1);
+    expect(readFileSync(tool.documentPath, 'utf8')).not.toContain('violet-canary-tool');
+  });
+
+  it('masks a quoted Authorization header value in imported text', () => {
+    const source = join(root, 'quoted-authorization.jsonl');
+    writeFileSync(
+      source,
+      rolloutLines([
+        SESSION_META,
+        mirror('user_message', 'Authorization: "Basic dXNlcjpwYXNz"'),
+        mirror('agent_message', 'done'),
+      ]),
+    );
+
+    const result = importSessionFile(source, { importsDir });
+
+    expect(result.redactions).toBeGreaterThanOrEqual(1);
+    expect(readFileSync(result.documentPath, 'utf8')).not.toContain('dXNlcjpwYXNz');
+  });
+
+  it('redacts decoded fallback tool arguments before serializing them', () => {
+    const source = join(root, 'args-fallback.jsonl');
+    writeFileSync(
+      source,
+      rolloutLines([
+        SESSION_META,
+        mirror('user_message', 'call the http tool'),
+        {
+          type: 'response_item',
+          payload: {
+            type: 'function_call',
+            name: 'http',
+            arguments: JSON.stringify({ headers: { Authorization: 'Basic \x1b[31mdXNlcjpwYXNz\x1b[0m' } }),
+          },
+        },
+        mirror('agent_message', 'done'),
+      ]),
+    );
+
+    const result = importSessionFile(source, { importsDir });
+
+    const document = readFileSync(result.documentPath, 'utf8');
+    expect(document).not.toContain('dXNlcjpwYXNz');
+    expect(document).not.toContain('\\u001b');
+  });
+
+  it('strips ANSI escapes before masking a coloured Authorization credential', () => {
+    const source = join(root, 'coloured-auth.jsonl');
+    writeFileSync(
+      source,
+      rolloutLines([
+        SESSION_META,
+        mirror('user_message', 'show the header'),
+        {
+          type: 'response_item',
+          payload: { type: 'function_call_output', output: 'Authorization: \x1b[31mBasic dXNlcjpwYXNz\x1b[0m' },
+        },
+        mirror('agent_message', 'done'),
+      ]),
+    );
+
+    const result = importSessionFile(source, { importsDir });
+
+    const document = readFileSync(result.documentPath, 'utf8');
+    expect(document).not.toContain('dXNlcjpwYXNz');
+    expect(document).not.toContain('\x1b');
+    expect(result.redactions).toBeGreaterThanOrEqual(1);
+  });
+
+  it('matches response items to event mirrors per message within the same role', () => {
+    const source = join(root, 'mixed-mirror.jsonl');
+    writeFileSync(
+      source,
+      rolloutLines([
+        SESSION_META,
+        responseMessage('user', 'First question'),
+        responseMessage('assistant', 'First answer'),
+        responseMessage('user', 'Second question'),
+        mirror('user_message', 'Second question'),
+        responseMessage('assistant', 'Second answer'),
+        mirror('agent_message', 'Second answer'),
+      ]),
+    );
+
+    const result = importSessionFile(source, { importsDir });
+
+    expect(result).toMatchObject({ messages: 4, quarantined: 0, truncated: false });
+    const document = readFileSync(result.documentPath, 'utf8');
+    for (const text of ['First question', 'First answer', 'Second question', 'Second answer']) {
+      expect(document.split(text).length - 1, text).toBe(1);
+    }
+  });
+
   it('reads the response items of a rollout with no event messages and skips its preambles', () => {
     const source = join(root, 'response-only.jsonl');
     writeFileSync(
@@ -370,6 +590,84 @@ describe('session import: Claude', () => {
     expect([...order].sort((a, b) => a - b)).toEqual(order);
   });
 
+  it('keeps the earlier history when a damaged line sits in the middle of the parent chain', () => {
+    const text = [
+      transcriptLine({ type: 'user', sessionId: 'cc-corrupt', uuid: 'h1', parentUuid: null, message: { role: 'user', content: 'first question' } }),
+      transcriptLine({ type: 'assistant', sessionId: 'cc-corrupt', uuid: 'h2', parentUuid: 'h1', message: { role: 'assistant', content: [{ type: 'text', text: 'first answer' }] } }),
+      '{"type":"user","sessionId":"cc-corrupt","uuid":"h3",',
+      transcriptLine({ type: 'user', sessionId: 'cc-corrupt', uuid: 'h4', parentUuid: 'h3', message: { role: 'user', content: 'second question' } }),
+      transcriptLine({ type: 'assistant', sessionId: 'cc-corrupt', uuid: 'h5', parentUuid: 'h4', message: { role: 'assistant', content: [{ type: 'text', text: 'second answer' }] } }),
+    ].join('\n') + '\n';
+
+    const parsed = parseClaudeCodeTranscript(text);
+
+    expect(parsed.quarantined).toBe(1);
+    expect(parsed.conversation.messages.map((message) => message.text)).toEqual([
+      'first question',
+      'first answer',
+      'second question',
+      'second answer',
+    ]);
+  });
+
+  it('follows each compaction boundary through logicalParentUuid to the turns before it', () => {
+    const compactBoundary = (uuid: string, logicalParentUuid: string) => ({
+      type: 'system',
+      subtype: 'compact_boundary',
+      sessionId: 'cc-compact',
+      uuid,
+      parentUuid: null,
+      logicalParentUuid,
+      content: 'Conversation compacted',
+    });
+    const text = [
+      transcriptLine({ type: 'user', sessionId: 'cc-compact', uuid: 'k1', parentUuid: null, message: { role: 'user', content: 'before first compaction' } }),
+      transcriptLine({ type: 'assistant', sessionId: 'cc-compact', uuid: 'k2', parentUuid: 'k1', message: { role: 'assistant', content: [{ type: 'text', text: 'answer before first' }] } }),
+      transcriptLine(compactBoundary('k3', 'k2')),
+      transcriptLine({ type: 'user', sessionId: 'cc-compact', uuid: 'k4', parentUuid: 'k3', message: { role: 'user', content: 'after first compaction' } }),
+      transcriptLine({ type: 'assistant', sessionId: 'cc-compact', uuid: 'k5', parentUuid: 'k4', message: { role: 'assistant', content: [{ type: 'text', text: 'answer after first' }] } }),
+      transcriptLine(compactBoundary('k6', 'k5')),
+      transcriptLine({ type: 'user', sessionId: 'cc-compact', uuid: 'k7', parentUuid: 'k6', message: { role: 'user', content: 'after second compaction' } }),
+      transcriptLine({ type: 'assistant', sessionId: 'cc-compact', uuid: 'k8', parentUuid: 'k7', message: { role: 'assistant', content: [{ type: 'text', text: 'answer after second' }] } }),
+    ].join('\n') + '\n';
+
+    const messages = parseClaudeCodeTranscript(text).conversation.messages.map((message) => message.text);
+
+    expect(messages).toEqual([
+      'before first compaction',
+      'answer before first',
+      'after first compaction',
+      'answer after first',
+      'after second compaction',
+      'answer after second',
+    ]);
+  });
+
+  it('imports only the active parent chain after a fork or rewind', () => {
+    const source = join(root, 'fork.jsonl');
+    writeFileSync(
+      source,
+      [
+        transcriptLine({ type: 'user', sessionId: 'cc-fork', cwd: '/work/app', uuid: 'u1', parentUuid: null, message: { role: 'user', content: 'root question' } }),
+        transcriptLine({ type: 'assistant', sessionId: 'cc-fork', uuid: 'a1', parentUuid: 'u1', message: { role: 'assistant', content: [{ type: 'text', text: 'root answer' }] } }),
+        transcriptLine({ type: 'user', sessionId: 'cc-fork', uuid: 'u2', parentUuid: 'a1', message: { role: 'user', content: 'discarded instructions' } }),
+        transcriptLine({ type: 'assistant', sessionId: 'cc-fork', uuid: 'a2', parentUuid: 'u2', message: { role: 'assistant', content: [{ type: 'text', text: 'discarded answer' }] } }),
+        transcriptLine({ type: 'user', sessionId: 'cc-fork', uuid: 'u3', parentUuid: 'a1', message: { role: 'user', content: 'current question' } }),
+        transcriptLine({ type: 'assistant', sessionId: 'cc-fork', uuid: 'a3', parentUuid: 'u3', message: { role: 'assistant', content: [{ type: 'text', text: 'current answer' }] } }),
+      ].join('\n') + '\n',
+    );
+
+    const result = importSessionFile(source, { importsDir });
+
+    expect(result).toMatchObject({ messages: 4, quarantined: 0, truncated: false });
+    const document = readFileSync(result.documentPath, 'utf8');
+    expect(document).not.toContain('discarded instructions');
+    expect(document).not.toContain('discarded answer');
+    for (const text of ['root question', 'root answer', 'current question', 'current answer']) {
+      expect(document).toContain(text);
+    }
+  });
+
   it('does not quarantine the bookkeeping records of a current Claude Code transcript', () => {
     const source = join(root, 'current-transcript.jsonl');
     const bookkeeping = [
@@ -424,6 +722,23 @@ describe('session import: Claude', () => {
     const result = importSessionFile(source, { importsDir });
 
     expect(result).toMatchObject({ messages: 2, quarantined: 0 });
+  });
+
+  it('skips a compaction summary when the history before it is in the file, and keeps it when it is not', () => {
+    const text = [
+      transcriptLine({ type: 'user', sessionId: 'cc-summary', uuid: 's1', parentUuid: null, message: { role: 'user', content: 'first question' } }),
+      transcriptLine({ type: 'assistant', sessionId: 'cc-summary', uuid: 's2', parentUuid: 's1', message: { role: 'assistant', content: [{ type: 'text', text: 'first answer' }] } }),
+      transcriptLine({ type: 'system', subtype: 'compact_boundary', sessionId: 'cc-summary', uuid: 's3', parentUuid: null, logicalParentUuid: 's2', content: 'Conversation compacted' }),
+      transcriptLine({ type: 'user', sessionId: 'cc-summary', uuid: 's4', parentUuid: 's3', isCompactSummary: true, message: { role: 'user', content: 'SUMMARY-MARKER restates the earlier turns' } }),
+      transcriptLine({ type: 'user', sessionId: 'cc-summary', uuid: 's5', parentUuid: 's4', message: { role: 'user', content: 'after compaction' } }),
+    ].join('\n') + '\n';
+
+    const messages = parseClaudeCodeTranscript(text).conversation.messages.map((message) => message.text);
+    expect(messages).toEqual(['first question', 'first answer', 'after compaction']);
+
+    const summaryOnly = transcriptLine({ type: 'user', sessionId: 'cc-summary-only', uuid: 'o1', parentUuid: null, isCompactSummary: true, message: { role: 'user', content: 'SUMMARY-MARKER only' } });
+    const kept = parseClaudeCodeTranscript(`${summaryOnly}\n`).conversation.messages.map((message) => message.text);
+    expect(kept).toEqual(['SUMMARY-MARKER only']);
   });
 
   it('skips meta and sidechain entries, takes the summary as the title, and counts every record it maps', () => {
@@ -754,7 +1069,7 @@ describe('session import: limits and errors', () => {
     const kept = document.split('z').length - 1;
     expect(kept).toBeLessThanOrEqual(16000);
     expect(kept).toBeGreaterThan(15000);
-    expect(document).toContain('message cut at 16000 characters');
+    expect(document).toContain('message cut: its middle is elided');
   });
 
   it('reports a message cut at 16000 characters as truncated, in the result and in provenance', () => {
@@ -773,6 +1088,144 @@ describe('session import: limits and errors', () => {
     writeFileSync(source, codexEvents(['z'.repeat(16000)]));
 
     expect(importSessionFile(source, { importsDir }).truncated).toBe(false);
+  });
+
+  it('imports a conversation longer than the document limit through importSessionFile, keeping its head and its tail', () => {
+    const source = join(root, 'long-document.jsonl');
+    const turns = Array.from({ length: 16 }, (_, index) =>
+      mirror(index % 2 === 0 ? 'user_message' : 'agent_message', `turn-${index} ${'lorem ipsum '.repeat(1000)}`),
+    );
+    writeFileSync(source, rolloutLines([SESSION_META, ...turns]));
+
+    const result = importSessionFile(source, { importsDir });
+
+    expect(result).toMatchObject({ messages: 16, truncated: true });
+    const document = readFileSync(result.documentPath, 'utf8');
+    expect(document).toContain('were elided to bound context');
+    expect(document).toContain('turn-0 ');
+    expect(document).toContain('turn-15 ');
+    expect(document).not.toContain('turn-3 ');
+  });
+
+  it('keeps the start and the end of an assistant message longer than 16000 characters', () => {
+    const source = join(root, 'long-turn.jsonl');
+    writeFileSync(
+      source,
+      rolloutLines([
+        SESSION_META,
+        mirror('user_message', 'question'),
+        mirror('agent_message', `START-marker ${'lorem ipsum '.repeat(1800)} END-marker`),
+      ]),
+    );
+
+    const result = importSessionFile(source, { importsDir });
+
+    expect(result.truncated).toBe(true);
+    const document = readFileSync(result.documentPath, 'utf8');
+    expect(document).toContain('START-marker');
+    expect(document).toContain('END-marker');
+    expect(document).toContain('message cut: its middle is elided');
+  });
+
+  it('keeps a secret out of the title and the working directory in all three formats', () => {
+    const codex = join(root, 'secret-codex.jsonl');
+    writeFileSync(
+      codex,
+      rolloutLines([
+        { type: 'session_meta', payload: { id: 'secret-codex', cwd: `/work/${KEY}`, title: `Debug ${KEY}` } },
+        mirror('user_message', 'hello'),
+      ]),
+    );
+    const claude = join(root, 'secret-claude.jsonl');
+    writeFileSync(
+      claude,
+      rolloutLines([
+        { type: 'summary', summary: `Fix ${KEY}` },
+        { type: 'user', sessionId: 'secret-claude', cwd: `/work/${KEY}`, message: { role: 'user', content: 'hello' } },
+      ]),
+    );
+    const exported = join(root, 'secret-export.json');
+    writeFileSync(
+      exported,
+      JSON.stringify({ uuid: 'secret-export', name: `Export ${KEY}`, chat_messages: [{ sender: 'human', text: 'hello' }] }),
+    );
+
+    // The title and the workspace are kept, with the secret masked: the assertions below check that they are imported at all.
+    const expectedVisible: Array<[string, string[]]> = [
+      [codex, ['titled "Debug ', 'Original workspace: /work/']],
+      [claude, ['titled "Fix ', 'Original workspace: /work/']],
+      [exported, []],
+    ];
+    for (const [source, visible] of expectedVisible) {
+      const result = importSessionFile(source, { importsDir });
+      const document = readFileSync(result.documentPath, 'utf8');
+      expect(document).not.toContain(KEY);
+      expect(readFileSync(result.provenancePath, 'utf8')).not.toContain(KEY);
+      for (const text of visible) expect(document).toContain(text);
+    }
+  });
+
+  it('refuses an import with no message and writes nothing', () => {
+    const source = join(root, 'no-messages.jsonl');
+    writeFileSync(source, rolloutLines([SESSION_META]));
+
+    let caught: unknown;
+    try {
+      importSessionFile(source, { importsDir });
+    } catch (error) {
+      caught = error;
+    }
+
+    expect(caught).toMatchObject({ code: 'no_messages' });
+    expect(existsSync(importsDir)).toBe(false);
+  });
+
+  it('names the quarantined record count when no message can be imported', () => {
+    const source = join(root, 'quarantined-only.jsonl');
+    writeFileSync(source, rolloutLines([SESSION_META, { type: 'unknown-kind', password: 'quarantine-only-canary' }]));
+
+    let caught: unknown;
+    try {
+      importSessionFile(source, { importsDir });
+    } catch (error) {
+      caught = error;
+    }
+
+    expect(caught).toMatchObject({ code: 'no_messages' });
+    expect((caught as Error).message).toContain('(1 record(s) quarantined)');
+    expect(existsSync(importsDir)).toBe(false);
+  });
+
+  it('keeps the newest tool evidence when a turn has more calls than the evidence limit', () => {
+    const source = join(root, 'many-calls.jsonl');
+    const calls = Array.from({ length: 150 }, (_, index) => ({
+      type: 'response_item',
+      payload: { type: 'function_call', name: `step-${index}`, arguments: JSON.stringify({ command: `echo ${index}` }) },
+    }));
+    writeFileSync(source, rolloutLines([SESSION_META, mirror('user_message', 'run the steps'), ...calls, mirror('agent_message', 'all done')]));
+
+    const result = importSessionFile(source, { importsDir });
+
+    const document = readFileSync(result.documentPath, 'utf8');
+    expect(document).toContain('$ step-149 ');
+    expect(document).not.toContain('$ step-0 ');
+  });
+
+  it('keeps the text of a tool result that Codex writes as a list of blocks', () => {
+    const source = join(root, 'block-output.jsonl');
+    writeFileSync(
+      source,
+      rolloutLines([
+        SESSION_META,
+        mirror('user_message', 'list the files'),
+        { type: 'response_item', payload: { type: 'function_call_output', call_id: 'c1', output: [{ type: 'output_text', text: 'block-output-canary listing' }] } },
+        mirror('agent_message', 'the listing is above'),
+      ]),
+    );
+
+    const result = importSessionFile(source, { importsDir });
+
+    expect(readFileSync(result.documentPath, 'utf8')).toContain('block-output-canary listing');
   });
 
   it('keeps a head of 20000 characters, a note, and a tail of 100000 characters of a body above 120000 characters', () => {

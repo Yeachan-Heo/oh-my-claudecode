@@ -1271,3 +1271,51 @@ describe('skill-state', () => {
     });
   });
 });
+
+// The eleven retired-name stubs ship as pointer SKILL.md files. They keep no state, so the Stop hook must not block on them.
+const RETIRED_STUB_NAMES = [
+  'ccg', 'deep-dive', 'learner', 'mcp-setup', 'merge-readiness', 'omc-reference', 'omc-teams',
+  'sciomc', 'ultraqa', 'ultrawork', 'writer-memory',
+];
+
+describe('retired-name stubs and the Stop hook', () => {
+  let stubDir: string;
+
+  beforeEach(() => {
+    stubDir = makeTempDir();
+  });
+
+  afterEach(() => {
+    rmSync(stubDir, { recursive: true, force: true });
+  });
+
+  it.each(RETIRED_STUB_NAMES)('%s gets no skill protection', (name) => {
+    expect(getSkillProtection(name)).toBe('none');
+    expect(getSkillProtection(`oh-my-claudecode:${name}`)).toBe('none');
+  });
+
+  it.each(RETIRED_STUB_NAMES)('a leftover %s record does not make the Stop hook block', (name) => {
+    // Written directly: writeSkillActiveState() is a no-op for 'none' protection, so a record of this kind can only be a leftover.
+    const now = new Date().toISOString();
+    writeSkillActiveStateCopies(
+      stubDir,
+      {
+        ...emptySkillActiveStateV2(),
+        support_skill: {
+          active: true,
+          skill_name: name,
+          session_id: 'session-stub',
+          started_at: now,
+          last_checked_at: now,
+          reinforcement_count: 0,
+          max_reinforcements: 5,
+          stale_ttl_ms: 15 * 60 * 1000,
+        },
+      },
+      'session-stub',
+    );
+    expect(readSkillActiveState(stubDir, 'session-stub')?.skill_name).toBe(name);
+    const result = checkSkillActiveState(stubDir, 'session-stub');
+    expect(result.shouldBlock).toBe(false);
+  });
+});

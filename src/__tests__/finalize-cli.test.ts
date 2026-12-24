@@ -3,10 +3,11 @@ import { execFileSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { finalizeCheck, finalizeInit, finalizeRun } from '../cli/commands/finalize.js';
+import { finalizeCheck, finalizeInit, finalizeRequire, finalizeRun } from '../cli/commands/finalize.js';
 import { loadConfig } from '../config/loader.js';
+import { getOmcRoot } from '../lib/worktree-paths.js';
 // @ts-expect-error the finalize core is a standalone hook-safe JavaScript module
-import { repoState } from '../../scripts/lib/finalize-receipts.mjs';
+import { isReceiptValid, readReceipt, repoState } from '../../scripts/lib/finalize-receipts.mjs';
 // @ts-expect-error the finalize core is a standalone hook-safe JavaScript module
 import { evaluateEndGates, requireFinalize } from '../../scripts/lib/end-gates.mjs';
 
@@ -75,6 +76,27 @@ describe('one reader of the finalize section', () => {
   });
 });
 
+describe('omc finalize check lanes and init with a package.json that does not parse', () => {
+  it('refuses an empty lane list and a lane that is not a validation lane', () => {
+    const dir = makeProject('check-lanes', {});
+    const lines: string[] = [];
+    expect(finalizeCheck({ cwd: dir, lanes: [], out: (line) => lines.push(line) })).toBe(1);
+    expect(finalizeCheck({ cwd: dir, lanes: ['units'], out: (line) => lines.push(line) })).toBe(1);
+    expect(lines).toEqual([
+      'omc finalize check: --lanes needs at least one lane name.',
+      'omc finalize check: unknown lane units; use unit, types-lint, qa, code-review, architect-review.',
+    ]);
+  });
+
+  it('fails init with the file name instead of a stack trace', () => {
+    const dir = makeProject('init-bad-package', {});
+    writeFileSync(join(dir, 'package.json'), '{ "scripts": ');
+    const lines: string[] = [];
+    expect(finalizeInit({ cwd: dir, out: (line) => lines.push(line) })).toBe(1);
+    expect(lines[0]).toContain('package.json cannot be read');
+  });
+});
+
 describe('omc finalize init', () => {
   it('prints the proposal and writes nothing without --yes', () => {
     const dir = makeProject('init-dry', { test: 'vitest', build: 'tsc' });
@@ -107,6 +129,45 @@ describe('omc finalize run', () => {
     const dir = makeProject('run-fail', {});
     writeProjectFinalize(dir, [{ name: 'unit', run: 'false' }]);
     expect(await finalizeRun({ cwd: dir, out: () => undefined })).toBe(1);
+  });
+
+  it('a command that leaves a file outside the state directory fails the run with its name, and the commands after it do not run', async () => {
+    const dir = makeProject('run-tree-changed', {});
+    writeProjectFinalize(dir, [
+      { name: 'build', run: 'echo output > generated.txt' },
+      { name: 'lint', run: 'true' },
+    ]);
+    const lines: string[] = [];
+    expect(await finalizeRun({ cwd: dir, out: (line) => lines.push(line) })).toBe(1);
+    expect(lines).toHaveLength(1);
+    expect(lines[0]).toContain('build: failed');
+    expect(lines[0]).toContain('working tree');
+    const state = repoState(dir, getOmcRoot(dir));
+    expect(isReceiptValid(readReceipt(state.dir, 'build'), repoState(dir, getOmcRoot(dir)), { run: 'echo output > generated.txt' })).toBe(false);
+    expect(readReceipt(state.dir, 'lint')).toBeNull();
+  });
+
+  it('a receipt that cannot be written fails the run with a readable message instead of throwing', async () => {
+    const dir = makeProject('run-receipt-blocked', {});
+    writeProjectFinalize(dir, [{ name: 'unit', run: 'true', lane: 'unit' }]);
+    const state = repoState(dir, getOmcRoot(dir)).dir;
+    mkdirSync(state, { recursive: true });
+    writeFileSync(join(state, 'receipts'), 'a file where the receipts directory belongs\n');
+    const lines: string[] = [];
+    expect(await finalizeRun({ cwd: dir, out: (line) => lines.push(line) })).toBe(1);
+    expect(lines.join('\n')).toContain('could not write the receipt of unit');
+  });
+
+  it('a command that commits fails the run with its name, and leaves no valid receipt', async () => {
+    const dir = makeProject('run-head-moved', {});
+    writeProjectFinalize(dir, [{ name: 'commit', run: 'git -c user.name=test -c user.email=test@example.invalid commit -q --allow-empty -m moved' }]);
+    const lines: string[] = [];
+    expect(await finalizeRun({ cwd: dir, out: (line) => lines.push(line) })).toBe(1);
+    expect(lines).toHaveLength(1);
+    expect(lines[0]).toContain('commit: failed');
+    expect(lines[0]).toContain('HEAD');
+    const state = repoState(dir, getOmcRoot(dir));
+    expect(isReceiptValid(readReceipt(state.dir, 'commit'), repoState(dir, getOmcRoot(dir)), { run: 'git -c user.name=test -c user.email=test@example.invalid commit -q --allow-empty -m moved' })).toBe(false);
   });
 
   it('refuses to run on a dirty working tree and writes no receipt', async () => {
@@ -158,6 +219,36 @@ describe('the finalize section of a repository is read at its top-level', () => 
   });
 });
 
+describe('a subdirectory of the repository reads and arms the state the Stop hook reads', () => {
+  it('finalize run and then finalize check in the subdirectory give COMPLETE', async () => {
+    const dir = makeProject('check-after-run-subdir', {});
+    writeProjectFinalize(dir, [{ name: 'unit', run: 'true', lane: 'unit' }]);
+    const sub = join(dir, 'packages', 'app');
+    mkdirSync(sub, { recursive: true });
+    expect(await finalizeRun({ cwd: sub, out: () => undefined })).toBe(0);
+    const lines: string[] = [];
+    expect(finalizeCheck({ cwd: sub, out: (line) => lines.push(line) })).toBe(0);
+    expect(lines[0]).toBe('verdict: COMPLETE');
+  });
+
+  it('finalize require in the subdirectory arms the gate that the Stop hook reads at the repository top-level', () => {
+    const dir = makeProject('require-subdir', {});
+    writeProjectFinalize(dir, [{ name: 'unit', run: 'true', lane: 'unit' }]);
+    const sub = join(dir, 'packages', 'app');
+    mkdirSync(sub, { recursive: true });
+    const savedFinalize = process.env.OMC_FINALIZE;
+    process.env.OMC_FINALIZE = '1';
+    try {
+      expect(finalizeRequire({ cwd: sub, session: 'require-subdir', out: () => undefined })).toBe(0);
+      const out = evaluateEndGates({ directory: dir, omcRoot: join(dir, '.omc'), sessionId: 'require-subdir', data: { last_assistant_message: 'all done' }, reentry: false });
+      expect(out?.decision).toBe('block');
+    } finally {
+      if (savedFinalize === undefined) delete process.env.OMC_FINALIZE;
+      else process.env.OMC_FINALIZE = savedFinalize;
+    }
+  });
+});
+
 describe('an unreadable project config is reported, not read as no section', () => {
   it('finalize check and finalize run say that the file cannot be read', async () => {
     const dir = makeProject('config-broken', {});
@@ -177,6 +268,8 @@ describe('finalize run refuses a command entry it cannot run, and runs the comma
     ['a name with a slash', { name: 'ci/unit', run: 'true' }, 'plain identifier'],
     ['a name that climbs out of receipts/', { name: '../review', run: 'true' }, 'plain identifier'],
     ['no run', { name: 'unit' }, 'non-empty run'],
+    ['a name longer than 64 characters', { name: 'a'.repeat(65), run: 'true' }, 'longer than 64 characters'],
+    ['a misspelt key', { name: 'unit', run: 'true', timeoutsec: 30 }, '"timeoutsec"'],
   ])('%s: exit 1 with a message that names the problem', async (label, command, message) => {
     const dir = makeProject(`refuse-${label.replace(/\W+/g, '-')}`, {});
     writeProjectFinalize(dir, [command as { name: string; run: string }]);

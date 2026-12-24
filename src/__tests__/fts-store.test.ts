@@ -8,6 +8,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import Database from 'better-sqlite3';
 import { spawn } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -174,6 +175,41 @@ describe('fts-store: output index', () => {
     expect(search(store!, 'different')).toEqual([]);
   });
 
+  it('a repeated sourceKey refreshes created, so sort recent puts it first, and its chunks are indexed once', () => {
+    const stateRoot = makeStateRoot();
+    const store = openStore('output', { stateRoot, retentionDays: 7 })!;
+    vi.useFakeTimers({ toFake: ['Date'] });
+    vi.setSystemTime(new Date('2026-12-01T00:00:00Z'));
+    add(store, { sourceKey: 'readme-a', kind: 'doc:readme', text: 'shared term version a' });
+    vi.setSystemTime(new Date('2026-12-02T00:00:00Z'));
+    add(store, { sourceKey: 'readme-b', kind: 'doc:readme', text: 'shared term version b' });
+    vi.setSystemTime(new Date('2026-12-03T00:00:00Z'));
+    const again = add(store, { sourceKey: 'readme-a', kind: 'doc:readme', text: 'shared term version a' });
+    vi.useRealTimers();
+    expect(again?.added).toBe(false);
+    const hits = search(store, 'shared', { sort: 'recent' });
+    expect(hits.map((hit) => hit.text)).toEqual(['shared term version a', 'shared term version b']);
+    expect(hits[0]?.created).toBe(Date.parse('2026-12-03T00:00:00Z'));
+  });
+
+  it('a repeated sourceKey never moves created back when the clock is earlier', () => {
+    const stateRoot = makeStateRoot();
+    const store = openStore('output', { stateRoot, retentionDays: 7 })!;
+    vi.useFakeTimers({ toFake: ['Date'] });
+    vi.setSystemTime(new Date('2026-12-01T00:00:00Z'));
+    add(store, { sourceKey: 'readme-a', kind: 'doc:readme', text: 'shared term version a' });
+    vi.setSystemTime(new Date('2026-12-03T00:00:00Z'));
+    add(store, { sourceKey: 'readme-a', kind: 'doc:readme', text: 'shared term version a' });
+    vi.setSystemTime(new Date('2026-12-02T00:00:00Z'));
+    add(store, { sourceKey: 'readme-b', kind: 'doc:readme', text: 'shared term version b' });
+    vi.setSystemTime(new Date('2026-11-30T00:00:00Z'));
+    add(store, { sourceKey: 'readme-a', kind: 'doc:readme', text: 'shared term version a' });
+    vi.useRealTimers();
+    const hits = search(store, 'shared', { sort: 'recent' });
+    expect(hits.map((hit) => hit.text)).toEqual(['shared term version a', 'shared term version b']);
+    expect(hits[0]?.created).toBe(Date.parse('2026-12-03T00:00:00Z'));
+  });
+
   it('rejects a kind without a tool:, run: or doc: prefix', () => {
     const { store } = setup();
     expect(() => add(store!, { sourceKey: 'bad', kind: 'other:x', text: 'x' })).toThrow(TypeError);
@@ -241,6 +277,34 @@ describe('fts-store: damaged index and concurrent writers', () => {
     db.close();
   }, 60_000);
 
+  it('a fresh index opened while another process holds its write lock waits for that lock', async () => {
+    const stateRoot = makeStateRoot();
+    mkdirSync(join(stateRoot, 'state', 'fts'), { recursive: true });
+    const sqliteUrl = pathToFileURL(createRequire(import.meta.url).resolve('better-sqlite3')).href;
+    const locker = `
+      const { default: Database } = await import(process.env.FTS_SQLITE);
+      const db = new Database(process.env.FTS_FILE);
+      db.exec('BEGIN IMMEDIATE');
+      process.stdout.write('locked');
+      setTimeout(() => { db.exec('COMMIT'); db.close(); }, 500);
+    `;
+    const child = spawn(process.execPath, ['--input-type=module', '-e', locker], {
+      env: { ...process.env, FTS_SQLITE: sqliteUrl, FTS_FILE: indexFile(stateRoot, 'output') },
+      stdio: ['ignore', 'pipe', 'inherit'],
+    });
+    const exited = new Promise<number | null>((resolve) => child.on('exit', resolve));
+    await new Promise<void>((resolve, reject) => {
+      child.stdout!.once('data', () => resolve());
+      child.once('exit', (code) => reject(new Error(`lock holder exited with ${code} before it locked the file`)));
+    });
+    const store = openStore('output', { stateRoot, retentionDays: 7 });
+    expect(store).not.toBeNull();
+    expect(await exited).toBe(0);
+    const db = new Database(indexFile(stateRoot, 'output'), { readonly: true });
+    expect(db.pragma('journal_mode', { simple: true })).toBe('wal');
+    db.close();
+  }, 60_000);
+
   it('opening a new index waits for a writer that holds the file before it is in WAL mode', async () => {
     const stateRoot = makeStateRoot();
     mkdirSync(join(stateRoot, 'state', 'fts'), { recursive: true });
@@ -289,6 +353,21 @@ describe('fts-store: retention', () => {
     expect(removed).toBe(1);
     expect(search(output, 'retained')).toEqual([]);
     expect(search(mem, 'retained')).toHaveLength(1);
+  });
+
+  it('a source added again survives the prune that its first add would have triggered', () => {
+    const stateRoot = makeStateRoot();
+    const output = openStore('output', { stateRoot, retentionDays: 7 })!;
+    const now = Date.now();
+    vi.useFakeTimers({ toFake: ['Date'] });
+    vi.setSystemTime(now - 8 * DAY_MS);
+    add(output, { sourceKey: 'readme-a', kind: 'doc:readme', text: 'retained word' });
+    vi.setSystemTime(now);
+    const again = add(output, { sourceKey: 'readme-a', kind: 'doc:readme', text: 'retained word' });
+    vi.useRealTimers();
+    expect(again?.added).toBe(false);
+    expect(pruneFtsStores(stateRoot, now)).toBe(0);
+    expect(search(output, 'retained')).toHaveLength(1);
   });
 });
 

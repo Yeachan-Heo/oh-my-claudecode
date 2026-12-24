@@ -83,18 +83,24 @@ describe('workflow registry — risk classes and gate policy', () => {
 });
 
 describe('workflow registry — aliases and classification', () => {
-  it('classifies all 126 installed skills and 22 installed commands exactly once', () => {
+  it('classifies all 168 installed skills and 22 installed commands exactly once', () => {
     const skills = WORKFLOW_ENTRIES.filter((e) => e.kind === 'skill' && !e.declaredOnly);
     const commands = WORKFLOW_ENTRIES.filter((e) => e.kind === 'command' && !e.declaredOnly);
-    // execute/review/research and graph ship as real skill directories; 126 = 88 + agent-topology, agent-quality, standup, video-pipeline, goal-draft, co-change, blue-green-deploy, pr-program, actions-audit, repo-health, data-analysis, bot-webhook-ui, learn-codebase, beads, doc-sync, release-watch, plan-clusters, design-audit, pathfinder, screenpipe, km, doc-delivery and whats-new + compress-file + design-lineage + issues + guard + aside + import-session + ui-design-qa, migrate-config, session-audit, mobile-qa, team-report, mem-search, knowledge-agent, streamdeck-cmux, webchat.
-    expect(skills).toHaveLength(126);
+    expect(skills).toHaveLength(168);
     expect(getEntry('tdd', 'skill')).toMatchObject({ decision: 'keep', riskClass: 'advisory' });
+    expect(getEntry('test-audit', 'skill')).toMatchObject({ decision: 'keep', riskClass: 'advisory' });
     for (const name of ['pr', 'refit']) {
       expect(getEntry(name, 'skill')).toMatchObject({ decision: 'keep', riskClass: 'advisory' });
     }
     expect(commands).toHaveLength(22);
     const keys = WORKFLOW_ENTRIES.map((e) => `${e.kind}:${e.name}`);
     expect(new Set(keys).size).toBe(keys.length);
+  });
+
+  it('describes moonshot speed mode as running the target itself', () => {
+    const moonshot = getEntry('moonshot', 'skill');
+    expect(moonshot?.notes).toContain('speed mode runs the target itself');
+    expect(moonshot?.notes).not.toContain('never runs measurements');
   });
 
   it('resolves every merge/alias entry to a keep target without broken chains', () => {
@@ -110,7 +116,7 @@ describe('workflow registry — aliases and classification', () => {
   it('drops legacy execution modes retired in 5.0.0', () => {
     // Retired outright under the major-version carve-out — no registry entry,
     // so they no longer resolve to a canonical target at all.
-    for (const name of ['pipeline', 'ultrawork', 'swarm', 'ultrapilot']) {
+    for (const name of ['pipeline', 'swarm', 'ultrapilot']) {
       expect(getEntry(name, 'skill')).toBeUndefined();
       expect(resolveCanonical(name, 'skill')).toBeUndefined();
     }
@@ -129,9 +135,10 @@ describe('workflow registry — aliases and classification', () => {
     expect(getEntry('ralplan', 'skill')?.tier).toBe(0);
     expect(resolveCanonical('deep-interview', 'skill')?.name).toBe('deep-interview');
     expect(resolveCanonical('ralplan', 'skill')?.name).toBe('ralplan');
-    // ultraqa and merge-readiness were retired in 5.0.0; verify/review are canonical.
-    expect(getEntry('ultraqa', 'skill')).toBeUndefined();
-    expect(getEntry('merge-readiness', 'skill')).toBeUndefined();
+    // ultraqa and merge-readiness were retired in 5.0.0 and ship as manual stubs
+    // that announce the removal and carry out the task with their successor; verify/review are canonical.
+    expect(getEntry('ultraqa', 'skill')?.notes).toContain('stub');
+    expect(getEntry('merge-readiness', 'skill')?.notes).toContain('stub');
     expect(resolveCanonical('verify', 'skill')?.name).toBe('verify');
     expect(resolveCanonical('review', 'skill')?.name).toBe('review');
   });
@@ -228,6 +235,14 @@ describe('workflow registry — feature flag and resolver adapter seam', () => {
     expect(registryAliasLookup('learner')).toBeUndefined();
     process.env.OMC_WORKFLOW_REGISTRY = '0';
     expect(registryAliasLookup('autopilot')).toBeUndefined();
+  });
+});
+
+describe('workflow registry — refine note', () => {
+  it('describes refine as a snapshot of the shipped profile, not a frozen rubric', () => {
+    const refine = getEntry('refine', 'skill');
+    expect(refine?.notes).toContain('snapshots the shipped rubric profile at the first scoring call');
+    expect(refine?.notes).not.toMatch(/freezes a rubric|frozen/);
   });
 });
 

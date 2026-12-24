@@ -243,6 +243,22 @@ describe('Project Memory Learner', () => {
       expect(updated?.customNotes[19].content).toContain('Node.js');
     });
 
+    it('should keep a manual note when learned notes overflow the limit', async () => {
+      const memory = createBasicMemory();
+      memory.customNotes.push({ timestamp: Date.now(), source: 'manual', category: 'deploy', content: 'Requires Docker' });
+      for (let i = 0; i < 19; i++) {
+        memory.customNotes.push({ timestamp: Date.now(), source: 'learned', category: 'test', content: `Note ${i}` });
+      }
+      await saveProjectMemory(tempDir, memory);
+
+      await learnFromToolOutput('Bash', { command: 'node --version' }, 'Node.js v20.10.0\n...', tempDir);
+
+      const updated = await loadProjectMemory(tempDir);
+      expect(updated?.customNotes).toHaveLength(20);
+      expect(updated?.customNotes[0]).toMatchObject({ source: 'manual', content: 'Requires Docker' });
+      expect(updated?.customNotes[19].content).toContain('Node.js');
+    });
+
     it('should ignore a Bash result object that has no stdout or stderr text without crashing', async () => {
       const memory = createBasicMemory();
       await saveProjectMemory(tempDir, memory);
@@ -285,6 +301,22 @@ describe('Project Memory Learner', () => {
   });
 
   describe('addCustomNote', () => {
+    it('should keep earlier manual notes when a new one overflows the limit', async () => {
+      const memory = createBasicMemory();
+      memory.customNotes.push({ timestamp: Date.now(), source: 'manual', category: 'deploy', content: 'Requires Docker' });
+      for (let i = 0; i < 19; i++) {
+        memory.customNotes.push({ timestamp: Date.now(), source: 'learned', category: 'test', content: `Note ${i}` });
+      }
+      await saveProjectMemory(tempDir, memory);
+
+      await addCustomNote(tempDir, 'deploy', 'Second manual');
+
+      const updated = await loadProjectMemory(tempDir);
+      expect(updated?.customNotes).toHaveLength(20);
+      expect(updated?.customNotes[0]).toMatchObject({ source: 'manual', content: 'Requires Docker' });
+      expect(updated?.customNotes[19]).toMatchObject({ source: 'manual', content: 'Second manual' });
+    });
+
     it('should add manual custom note', async () => {
       const memory = createBasicMemory();
       await saveProjectMemory(tempDir, memory);

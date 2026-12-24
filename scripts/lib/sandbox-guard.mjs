@@ -1,11 +1,15 @@
 // Guard of the sandbox tools (sandbox_run, sandbox_batch) in the PreToolUse hook (pre-tool-enforcer.mjs). A run is one program:
-// bash text, or python or node code. The bash text goes through the Bash rules (C1-08 intercept, and the role profiles of
-// role-bash-guard.mjs). A python or node program is refused when it imports a module on the deny list below. The deny list is
-// a best-effort check of the text, not a boundary: a program can still build a name at run time from parts.
+// bash text, or python or node code. The bash text goes through the Bash checks (the C1-08 intercept, the role profiles of
+// role-bash-guard.mjs, and the shell checks, root search guard and careful mode of the Bash tool; the git guardrails are judged by
+// git-guardrails.mjs, which the hooks.json matcher gives the sandbox tools too). A python or node
+// program is refused when it imports a module on the deny list below. The deny list is a best-effort check of the text, not a
+// boundary: a program can still build a name at run time from parts.
 //
 // Exports: SANDBOX_TOOL_PATTERN; sandboxRuns(toolName, toolInput) -> [{ language, code }]; sandboxImportDenial(language, code) -> reason | null.
 
-export const SANDBOX_TOOL_PATTERN = /(^|__)sandbox_(run|batch)$/;
+// The sandbox tools of this server: the plugin's server (mcp__plugin_oh-my-claudecode_t__) or the bare server name t of a standalone
+// server. A sandbox tool of another server is not ours to judge, in any guard that uses this pattern.
+export const SANDBOX_TOOL_PATTERN = /^mcp__(plugin_oh-my-claudecode_)?t__sandbox_(run|batch)$/;
 
 const PYTHON_DENIED = new Set(['subprocess', 'socket', 'ctypes', 'pty', 'multiprocessing', 'shutil', 'posix']);
 // The os functions that start a process or replace the running one; `import os` alone stays allowed.

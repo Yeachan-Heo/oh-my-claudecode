@@ -3,15 +3,16 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, st
 import { tmpdir } from 'node:os';
 import { delimiter, join } from 'node:path';
 import { execFileSync } from 'node:child_process';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { finalizeRun } from '../../../cli/commands/finalize.js';
 // @ts-expect-error the finalize core is a standalone hook-safe JavaScript module
-import { repoState } from '../../../../scripts/lib/finalize-receipts.mjs';
+import { isReceiptValid, repoState } from '../../../../scripts/lib/finalize-receipts.mjs';
 import { getOmcRoot } from '../../worktree-paths.js';
 import { readBundle, sealBundle, type CiBundleBody } from '../bundle.js';
 import { canonicalJson, CiEvidenceError, sha256Hex } from '../canonical.js';
 import { nonceState } from '../challenge.js';
 import { ciEvidenceChallenge, ciEvidenceCollect, ciEvidenceSign, ciEvidenceVerify } from '../commands.js';
+import { readOwnerOnlyFile } from '../files.js';
 import { parseCiPolicy, readCiPolicy } from '../policy.js';
 
 const COMMIT = 'a'.repeat(40);
@@ -85,8 +86,8 @@ describe('ci policy', () => {
 
   it('refuses a policy file over the document limit and a missing file', () => {
     const big = join(dir, 'big.json');
-    writeFileSync(big, ' '.repeat(256 * 1024 + 1));
-    expect(() => readCiPolicy(big)).toThrow(CiEvidenceError);
+    writeFileSync(big, JSON.stringify(policyDocument()) + ' '.repeat(256 * 1024));
+    expect(() => readCiPolicy(big)).toThrow(/larger than/);
     expect(() => readCiPolicy(join(dir, 'absent.json'))).toThrow(CiEvidenceError);
   });
 });
@@ -135,13 +136,13 @@ function successFixtures(sha: string = SHA): Fixtures {
       event: 'push',
       status: 'completed',
       conclusion: 'success',
-      completed_at: new Date(NOW - 60 * 60 * 1000).toISOString(),
     },
     [`${REPO}/actions/runs/123/attempts/1/jobs?per_page=100`]: {
       total_count: 1,
       jobs: [{
         name: 'test',
         conclusion: 'success',
+        completed_at: new Date(NOW - 60 * 60 * 1000).toISOString(),
         steps: [
           { name: 'Checkout', status: 'completed', conclusion: 'success', number: 1 },
           { name: 'npm test', status: 'completed', conclusion: 'success', number: 2 },
@@ -170,6 +171,80 @@ function policyFor(overrides: Record<string, unknown> = {}): Record<string, unkn
     ...overrides,
   });
 }
+
+describe('ci-evidence state directory', () => {
+  it('journals the nonce under the repository state directory when run from a subdirectory', () => {
+    const repo = mkdtempSync(join(tmpdir(), 'ci-evidence-cwd-'));
+    try {
+      execFileSync('git', ['init', '-q'], { cwd: repo });
+      const sub = join(repo, 'src');
+      mkdirSync(sub);
+      const bundlePath = join(repo, 'bundle.json');
+      writeFileSync(bundlePath, sealBundle(BUNDLE_BODY));
+      const cwd = vi.spyOn(process, 'cwd').mockReturnValue(sub);
+      try {
+        expect(ciEvidenceChallenge({ bundlePath, outPath: join(repo, 'challenge.json'), now: NOW, log: throwLog })).toBe(0);
+      } finally {
+        cwd.mockRestore();
+      }
+      expect(existsSync(join(repo, '.omc', 'ci-evidence', 'nonces.jsonl'))).toBe(true);
+      expect(existsSync(join(sub, '.omc'))).toBe(false);
+    } finally {
+      rmSync(repo, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('ci-evidence CLI wiring', () => {
+  it('refuses finalize run with --ci-bundle alone, with exit code 1', async () => {
+    process.env.OMC_CLI_SKIP_PARSE = '1';
+    const { buildProgram } = await import('../../../cli/index.js');
+    const lines: string[] = [];
+    const logSpy = vi.spyOn(console, 'log').mockImplementation((line: unknown) => {
+      lines.push(String(line));
+    });
+    const previousExitCode = process.exitCode;
+    try {
+      await buildProgram().parseAsync(['node', 'omc', 'finalize', 'run', '--ci-bundle', 'bundle.json'], { from: 'node' });
+      expect(process.exitCode).toBe(1);
+      expect(lines.join('\n')).toMatch(/--ci-bundle and --ci-public-key need --ci-evidence/);
+    } finally {
+      logSpy.mockRestore();
+      process.exitCode = previousExitCode;
+    }
+  });
+});
+
+describe('owner-only files', () => {
+  let dir: string;
+
+  beforeEach(() => {
+    dir = mkdtempSync(join(tmpdir(), 'ci-evidence-files-'));
+  });
+
+  afterEach(() => {
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  it('reads a secret whatever its mode on Windows, where Node reports no 0600 mode', () => {
+    const path = join(dir, 'key.pem');
+    writeFileSync(path, 'secret', { mode: 0o644 });
+    const platform = Object.getOwnPropertyDescriptor(process, 'platform');
+    Object.defineProperty(process, 'platform', { value: 'win32' });
+    try {
+      expect(readOwnerOnlyFile(path, 'ci key')).toBe('secret');
+    } finally {
+      Object.defineProperty(process, 'platform', platform!);
+    }
+  });
+
+  it.skipIf(process.platform === 'win32')('refuses a secret that is not mode 0600 outside Windows', () => {
+    const path = join(dir, 'key.pem');
+    writeFileSync(path, 'secret', { mode: 0o644 });
+    chmodSync(path, 0o644);
+    expect(() => readOwnerOnlyFile(path, 'ci key')).toThrow(/ci key: must have mode 0600/);
+  });
+});
 
 describe('ci collect', () => {
   let dir: string;
@@ -212,6 +287,17 @@ describe('ci collect', () => {
     const { artifact_sha256: digest, ...rest } = JSON.parse(text);
     expect(digest).toBe(sha256Hex(canonicalJson(rest)));
     expect(readBundle(text).jobs).toEqual([{ name: 'test', steps: [{ name: 'npm test', conclusion: 'success' }] }]);
+    expect(JSON.parse(text).completed_at).toBe(new Date(NOW - 60 * 60 * 1000).toISOString());
+  });
+
+  it('takes the completion time from the latest job, since the run itself has none', () => {
+    const fixtures = successFixtures();
+    const jobs = fixtures[`${REPO}/actions/runs/123/attempts/1/jobs?per_page=100`];
+    jobs.total_count = 2;
+    jobs.jobs.push({ name: 'lint', conclusion: 'success', completed_at: new Date(NOW - 30 * 60 * 1000).toISOString(), steps: [] });
+    const result = run(fixtures);
+    expect(result.code, result.logs.join('\n')).toBe(0);
+    expect(JSON.parse(readFileSync(result.out, 'utf8')).completed_at).toBe(new Date(NOW - 30 * 60 * 1000).toISOString());
   });
 
   it('refuses each unsafe run with exit code 2 and no file', () => {
@@ -224,7 +310,18 @@ describe('ci collect', () => {
       ['a blob with another digest', (fx) => { fx[`${REPO}/git/blobs/${BLOB}`].content = Buffer.from('other').toString('base64'); }],
       ['a symbolic link entry', (fx) => { fx[`${REPO}/git/trees/${TREE}?recursive=1`].tree[0].mode = '120000'; }],
       ['a failing gh call', (fx) => { delete fx[`${REPO}/actions/runs/123/attempts/1`]; }],
-      ['a completion older than 7 days', (fx) => { fx[`${REPO}/actions/runs/123/attempts/1`].completed_at = new Date(NOW - 8 * 24 * 60 * 60 * 1000).toISOString(); }],
+      ['a completion older than 7 days', (fx) => { fx[`${REPO}/actions/runs/123/attempts/1/jobs?per_page=100`].jobs[0].completed_at = new Date(NOW - 8 * 24 * 60 * 60 * 1000).toISOString(); }],
+      ['a job without a completion time', (fx) => { delete fx[`${REPO}/actions/runs/123/attempts/1/jobs?per_page=100`].jobs[0].completed_at; }],
+      ['a failed run', (fx) => { fx[`${REPO}/actions/runs/123/attempts/1`].conclusion = 'failure'; }],
+      ['a run still in progress', (fx) => { fx[`${REPO}/actions/runs/123/attempts/1`].status = 'in_progress'; }],
+      ['another repository id', (fx) => { fx[`${REPO}/actions/runs/123/attempts/1`].repository.id = 43; }],
+      ['another repository name', (fx) => { fx[`${REPO}/actions/runs/123/attempts/1`].repository.full_name = 'owner/other'; }],
+      ['another workflow id', (fx) => { fx[`${REPO}/actions/runs/123/attempts/1`].workflow_id = 8; }],
+      ['another workflow path', (fx) => { fx[`${REPO}/actions/runs/123/attempts/1`].path = '.github/workflows/other.yml'; }],
+      ['another branch', (fx) => { fx[`${REPO}/actions/runs/123/attempts/1`].head_branch = 'dev'; }],
+      ['another attempt number', (fx) => { fx[`${REPO}/actions/runs/123/attempts/1`].run_attempt = 2; }],
+      ['a job list that is incomplete', (fx) => { fx[`${REPO}/actions/runs/123/attempts/1/jobs?per_page=100`].total_count = 2; }],
+      ['a truncated tree', (fx) => { fx[`${REPO}/git/trees/${TREE}?recursive=1`].truncated = true; }],
       ['a policy with 33 pinned files', (fx) => { void fx; }, policyFor({ pins: Object.fromEntries(Array.from({ length: 33 }, (_, i) => [`f${i}`, sha256Hex(PACKAGE)])) })],
     ];
     for (const [name, mutate, policy] of cases) {
@@ -423,7 +520,9 @@ describe('ci sign', () => {
   it('refuses when a fresh collection no longer reproduces the bundle digest', () => {
     const { bundlePath, challengePath } = bundleAndChallenge();
     const fixtures = successFixtures();
-    fixtures[`${REPO}/actions/runs/123/attempts/1`].completed_at = new Date(NOW - 30 * 60 * 1000).toISOString();
+    for (const job of fixtures[`${REPO}/actions/runs/123/attempts/1/jobs?per_page=100`].jobs) {
+      job.completed_at = new Date(NOW - 30 * 60 * 1000).toISOString();
+    }
     writeFileSync(join(dir, 'fixtures.json'), JSON.stringify(fixtures));
     expect(signWith(bundlePath, challengePath)).toBe(2);
     expect(() => statSync(join(dir, 's.json'))).toThrow();
@@ -469,7 +568,9 @@ describe('ci sign', () => {
   it('releases the claim when the fresh collection fails, so the challenge can be signed afterwards', () => {
     const { bundlePath, challengePath } = bundleAndChallenge();
     const fixtures = successFixtures();
-    fixtures[`${REPO}/actions/runs/123/attempts/1`].completed_at = new Date(NOW - 30 * 60 * 1000).toISOString();
+    for (const job of fixtures[`${REPO}/actions/runs/123/attempts/1/jobs?per_page=100`].jobs) {
+      job.completed_at = new Date(NOW - 30 * 60 * 1000).toISOString();
+    }
     writeFileSync(join(dir, 'fixtures.json'), JSON.stringify(fixtures));
     expect(signWith(bundlePath, challengePath)).toBe(2);
     writeFileSync(join(dir, 'fixtures.json'), JSON.stringify(successFixtures()));
@@ -619,6 +720,8 @@ describe('finalize with CI evidence', () => {
     expect(receipt('test')).toMatchObject({ exitCode: 0, head, source: 'ci-evidence', runId: 123 });
     expect(receipt('lint')).toMatchObject({ exitCode: 0, head });
     expect(receipt('lint')?.source).toBeUndefined();
+    // The receipt is bound to the command's run text, so the finalize check accepts it.
+    expect(isReceiptValid(receipt('test'), repoState(dir, omcRoot), { run: 'exit 1' })).toBe(true);
     // The line names the CI job that matched the command name and the bundle that vouches for it.
     expect(lines).toContain(`test: passed in CI run 123, CI job test, vouched for by bundle ${bundlePath}`);
   });

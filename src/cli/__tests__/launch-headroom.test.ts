@@ -7,16 +7,17 @@
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { spawn, spawnSync, type ChildProcess } from 'node:child_process';
+import { createServer as createHttpServer } from 'node:http';
 import { createServer, type AddressInfo } from 'node:net';
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { buildEnvExportPrefix, extractHeadroomFlag, launchCommand } from '../launch.js';
+import { buildTmuxClaudeCommand, extractHeadroomFlag, launchCommand } from '../launch.js';
 import { headroomStatePath, resolveHeadroomLaunch } from '../commands/headroom.js';
 
 const FIXTURE = join(dirname(fileURLToPath(import.meta.url)), '..', '..', '__tests__', 'fixtures', 'fake-headroom.mjs');
-const SAVED_ENV_KEYS = ['OMC_HOME', 'OMC_HEADROOM', 'ANTHROPIC_BASE_URL', 'ANTHROPIC_API_KEY', 'OMC_PROXY_TRANSPARENT', 'OMC_ALLOW_LOOPBACK_PROXY_PORT'] as const;
+const SAVED_ENV_KEYS = ['OMC_HOME', 'OMC_HEADROOM', 'ANTHROPIC_BASE_URL', 'ANTHROPIC_API_KEY', 'OMC_PROXY_TRANSPARENT', 'OMC_ALLOW_LOOPBACK_PROXY_PORT', 'CLAUDE_CONFIG_DIR'] as const;
 
 // launchCommand reaches `claude` through execFileSync in runClaudeDirect (the launch policy is
 // forced to direct below). The mock records the argv and env of each call and does not run claude.
@@ -27,9 +28,11 @@ vi.mock('child_process', async () => {
   return {
     ...actual,
     execFileSync: vi.fn((file: string, args?: readonly string[], options?: { env?: NodeJS.ProcessEnv }) => {
-      if (file === 'claude') {
-        claudeCalls.push({ args: [...(args ?? [])], env: { ...(options?.env ?? process.env) } });
+      if (file !== 'claude') {
+        // Other programs run for real: the proxy check reads a process command line through ps where /proc is absent.
+        return (actual.execFileSync as (...params: unknown[]) => Buffer)(file, args, options);
       }
+      claudeCalls.push({ args: [...(args ?? [])], env: { ...(options?.env ?? process.env) } });
       return Buffer.alloc(0);
     }),
   };
@@ -121,6 +124,7 @@ describe('resolveHeadroomLaunch', () => {
     for (const key of SAVED_ENV_KEYS) {
       if (key !== 'OMC_HOME') delete process.env[key];
     }
+    process.env.CLAUDE_CONFIG_DIR = join(root, 'claude');
     proxies = [];
     foreign = [];
   });
@@ -168,12 +172,47 @@ describe('resolveHeadroomLaunch', () => {
     expect((await resolveHeadroomLaunch({ ...apiKeyEnv })).ok).toBe(false);
   });
 
-  it('refuses a stale pidfile whose pid is a live process that is not the proxy', async () => {
+  it('refuses a stale pidfile whose pid is a live process that is not the proxy, even when a healthy server answers on its port', async () => {
     const child = spawnForeignProcess();
     foreign.push(child);
-    writeState(child.pid as number, 18787);
-    const result = await resolveHeadroomLaunch({ ...apiKeyEnv });
-    expect(result.ok).toBe(false);
+    const port = await freePort();
+    const server = createHttpServer((_request, response) => {
+      response.statusCode = 200;
+      response.end('ok');
+    });
+    await new Promise<void>((resolve) => { server.listen(port, '127.0.0.1', resolve); });
+    try {
+      const health = await fetch(`http://127.0.0.1:${port}/health`);
+      await health.body?.cancel();
+      expect(health.status).toBe(200);
+      writeState(child.pid as number, port);
+      expect(await resolveHeadroomLaunch({ ...apiKeyEnv })).toEqual({ ok: false, message: expect.stringContaining('not running') });
+    } finally {
+      server.closeAllConnections();
+      await new Promise<void>((resolve) => { server.close(() => resolve()); });
+    }
+  });
+
+  it('refuses when Bedrock or Vertex is selected in the process environment, even when the proxy runs', async () => {
+    await runningProxy();
+    expect(await resolveHeadroomLaunch({ ...apiKeyEnv, CLAUDE_CODE_USE_BEDROCK: '1' })).toEqual({ ok: false, message: expect.stringContaining('Bedrock') });
+    expect(await resolveHeadroomLaunch({ ...apiKeyEnv, CLAUDE_CODE_USE_VERTEX: 'true' })).toEqual({ ok: false, message: expect.stringContaining('Vertex') });
+  });
+
+  it('refuses when the user or project settings env sets ANTHROPIC_BASE_URL or selects Bedrock, and when a settings file cannot be read', async () => {
+    await runningProxy();
+    const projectDir = join(root, 'project');
+    const userSettings = join(root, 'claude', 'settings.json');
+    const projectSettings = join(projectDir, '.claude', 'settings.local.json');
+    mkdirSync(dirname(userSettings), { recursive: true });
+    mkdirSync(dirname(projectSettings), { recursive: true });
+    writeFileSync(userSettings, JSON.stringify({ env: { ANTHROPIC_BASE_URL: 'https://x.example' } }));
+    expect(await resolveHeadroomLaunch({ ...apiKeyEnv }, projectDir)).toEqual({ ok: false, message: expect.stringContaining('ANTHROPIC_BASE_URL') });
+    rmSync(userSettings);
+    writeFileSync(projectSettings, JSON.stringify({ env: { CLAUDE_CODE_USE_BEDROCK: '1' } }));
+    expect(await resolveHeadroomLaunch({ ...apiKeyEnv }, projectDir)).toEqual({ ok: false, message: expect.stringContaining('Bedrock') });
+    writeFileSync(projectSettings, '{ not json');
+    expect(await resolveHeadroomLaunch({ ...apiKeyEnv }, projectDir)).toEqual({ ok: false, message: expect.stringContaining('cannot read') });
   });
 
   it('refuses a pidfile whose pid is a running headroom proxy on another port', async () => {
@@ -272,14 +311,17 @@ describe('launchCommand with --headroom', () => {
 });
 
 describe('--headroom variables reach the tmux shell', () => {
-  it('exports the loopback base URL and the transparent marker in the inline export prefix', () => {
-    const saved = Object.fromEntries(['ANTHROPIC_BASE_URL', 'OMC_PROXY_TRANSPARENT'].map((key) => [key, process.env[key]]));
+  it('exports the loopback base URL, the port allowance and the transparent marker in the tmux command', () => {
+    const keys = ['ANTHROPIC_BASE_URL', 'OMC_ALLOW_LOOPBACK_PROXY_PORT', 'OMC_PROXY_TRANSPARENT'];
+    const saved = Object.fromEntries(keys.map((key) => [key, process.env[key]]));
     process.env.ANTHROPIC_BASE_URL = 'http://127.0.0.1:18787';
+    process.env.OMC_ALLOW_LOOPBACK_PROXY_PORT = '18787';
     process.env.OMC_PROXY_TRANSPARENT = '1';
     try {
-      const prefix = buildEnvExportPrefix(['ANTHROPIC_BASE_URL', 'OMC_PROXY_TRANSPARENT']);
-      expect(prefix).toContain('export ANTHROPIC_BASE_URL=');
-      expect(prefix).toContain('export OMC_PROXY_TRANSPARENT=');
+      const command = buildTmuxClaudeCommand([]);
+      expect(command).toContain('export ANTHROPIC_BASE_URL=');
+      expect(command).toContain('export OMC_ALLOW_LOOPBACK_PROXY_PORT=');
+      expect(command).toContain('export OMC_PROXY_TRANSPARENT=');
     } finally {
       for (const [key, value] of Object.entries(saved)) {
         if (value === undefined) delete process.env[key];

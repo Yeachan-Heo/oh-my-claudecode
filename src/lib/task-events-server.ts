@@ -12,6 +12,8 @@ const LIMIT_DEFAULT = 1000;
 const LIMIT_MAX = 10000;
 const STREAMS_MAX = 48;
 const POLL_MS = 1000;
+// The records a stream reads from the journal per batch: a backlog is read batch by batch, never whole.
+const DRAIN_BATCH = 500;
 const HEARTBEAT_MS_DEFAULT = 20_000;
 const RETRY_MS = 3000;
 const NUMBER_TEXT = /^\d{1,15}$/;
@@ -39,9 +41,13 @@ function numberIn(text: string | null, min: number, max: number): number | null 
   return n >= min && n <= max ? n : null;
 }
 
-/** The heartbeat interval: OMC_TASK_EVENTS_HEARTBEAT_MS (the tests shorten it), 20 s by default. */
+/** The largest delay a timer takes: a longer one fires at once, and then every millisecond. */
+const TIMER_MS_MAX = 2_147_483_647;
+
+/** The heartbeat interval: OMC_TASK_EVENTS_HEARTBEAT_MS (the tests shorten it), 20 s by default, capped at the largest timer delay. */
 function heartbeatOf(env: NodeJS.ProcessEnv): number {
-  return numberIn(env.OMC_TASK_EVENTS_HEARTBEAT_MS ?? null, 1, Number.MAX_SAFE_INTEGER) ?? HEARTBEAT_MS_DEFAULT;
+  const ms = numberIn(env.OMC_TASK_EVENTS_HEARTBEAT_MS ?? null, 1, Number.MAX_SAFE_INTEGER);
+  return ms === null ? HEARTBEAT_MS_DEFAULT : Math.min(ms, TIMER_MS_MAX);
 }
 
 /**
@@ -90,6 +96,8 @@ export async function startTaskEventsServer(options: TaskEventsServerOptions): P
     streams += 1;
     let cursor = since;
     let closed = false;
+    // Set while the response is full: nothing is read or written until its drain, so a reader that takes nothing holds no more than one batch.
+    let paused = false;
     res.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache', Connection: 'keep-alive' });
     res.write(`retry: ${RETRY_MS}\n\n`);
     const finish = (): void => {
@@ -101,19 +109,31 @@ export async function startTaskEventsServer(options: TaskEventsServerOptions): P
       res.end();
     };
     const drain = (): void => {
-      if (closed) return;
-      const batch = readJournal(cursor, LIMIT_MAX, env);
+      if (closed || paused) return;
+      const batch = readJournal(cursor, DRAIN_BATCH, env);
       if (batch.truncated) {
         res.write(`event: truncated\ndata: ${JSON.stringify({ code: 'events_journal_truncated', since: cursor, floor: batch.floor, head: batch.head })}\n\n`);
         finish();
         return;
       }
+      let room = true;
       for (const record of batch.records) {
-        res.write(`id: ${record.seq}\ndata: ${JSON.stringify(record)}\n\n`);
+        room = res.write(`id: ${record.seq}\ndata: ${JSON.stringify(record)}\n\n`);
         cursor = record.seq;
       }
+      // The whole batch is written. A response that reports full stops the reads until its drain; a full batch has more behind it: read on the next turn.
+      if (!room) {
+        paused = true;
+        res.once('drain', resume);
+        return;
+      }
+      if (batch.records.length === DRAIN_BATCH) setImmediate(drain);
     };
-    const beat = setInterval(() => { if (!closed) res.write(': heartbeat\n\n'); }, heartbeatMs);
+    const resume = (): void => {
+      paused = false;
+      drain();
+    };
+    const beat = setInterval(() => { if (!closed && !paused) res.write(': heartbeat\n\n'); }, heartbeatMs);
     // Nothing is listed while the journal has no number above the cursor: the head (journal/seq) is one small read.
     const poll = setInterval(() => { if (journalHead(env) !== cursor) drain(); }, POLL_MS);
     res.on('close', finish);

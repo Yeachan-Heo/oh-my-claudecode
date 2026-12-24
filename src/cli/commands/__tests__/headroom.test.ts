@@ -6,6 +6,7 @@
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { spawn } from 'node:child_process';
+import { createRequire } from 'node:module';
 import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer, type AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
@@ -20,10 +21,14 @@ import {
   headroomStopCommand,
   isProcessAlive,
   readHeadroomState,
-  resolveHeadroomLaunch,
+  splitWindowsCommandLine,
 } from '../headroom.js';
 
 const FIXTURE = join(dirname(fileURLToPath(import.meta.url)), '..', '..', '..', '__tests__', 'fixtures', 'fake-headroom.mjs');
+// The real shim body that the provider launcher writes, so the doctor test sees what a provider session leaves on PATH.
+const { shimBody } = createRequire(import.meta.url)('../../../../scripts/provider/lib/settings.cjs') as {
+  shimBody: (name: string, target: string) => string;
+};
 const SAVED_ENV_KEYS = [
   'OMC_HOME', 'PATH', 'FAKE_HEADROOM_LOG', 'FAKE_CLAUDE_OUT', 'OMC_HEADROOM_MODE', 'OMC_HEADROOM_BEACON', 'OMC_JEV_COMPACT_BLOCKS',
 ] as const;
@@ -50,17 +55,6 @@ async function waitUntilDead(pid: number): Promise<boolean> {
     await new Promise((resolve) => { setTimeout(resolve, 50); });
   }
   return false;
-}
-
-/** Runs `run` with process.platform reported as `platform`; the real value is restored afterwards. */
-async function onPlatform<T>(platform: NodeJS.Platform, run: () => Promise<T>): Promise<T> {
-  const saved = Object.getOwnPropertyDescriptor(process, 'platform');
-  Object.defineProperty(process, 'platform', { value: platform });
-  try {
-    return await run();
-  } finally {
-    if (saved) Object.defineProperty(process, 'platform', saved);
-  }
 }
 
 /** A live process whose command line names neither `proxy` nor headroom. */
@@ -207,15 +201,12 @@ describe('omc headroom', () => {
     }
   });
 
-  it('start and the --headroom launch refuse on Windows before spawning anything', async () => {
-    const port = await freePort();
-    expect(await onPlatform('win32', () => headroomStartCommand({ port: String(port) }))).toBe(1);
-    expect(errors.join('\n')).toContain('Linux and macOS only');
-    expect(readHeadroomState()).toBeNull();
-    expect(readFakeHeadroomCalls(process.env.FAKE_HEADROOM_LOG as string)).toEqual([]);
-
-    const launch = await onPlatform('win32', () => resolveHeadroomLaunch({ OMC_HEADROOM: '1', ANTHROPIC_API_KEY: 'k' }));
-    expect(launch).toMatchObject({ ok: false, message: expect.stringContaining('Linux and macOS only') });
+  it('splits a Windows command line and keeps a quoted path whole', () => {
+    expect(splitWindowsCommandLine('"C:\\Program Files\\headroom\\headroom.exe" proxy --host 127.0.0.1 --port 8787')).toEqual([
+      'C:\\Program Files\\headroom\\headroom.exe', 'proxy', '--host', '127.0.0.1', '--port', '8787',
+    ]);
+    expect(splitWindowsCommandLine('node.exe -e "a b" -- x  ')).toEqual(['node.exe', '-e', 'a b', '--', 'x']);
+    expect(splitWindowsCommandLine('')).toEqual([]);
   });
 
   it('start without headroom on PATH exits 1 with the install hint and writes no pidfile', async () => {
@@ -377,14 +368,34 @@ describe('omc doctor headroom', () => {
     expect(logged.join('\n')).not.toMatch(/warn/);
   });
 
-  it('warns when a provider shell (a claude shim of provider-launch) is first on PATH', () => {
+  it('warns when a provider shell (the claude shim of a provider session) is first on PATH', () => {
     const dir = mkdtempSync(join(tmpdir(), 'omc-provider-shim-'));
     try {
-      writeFileSync(join(dir, 'claude'), '#!/usr/bin/env node\n// starts provider-launch.cjs\n');
+      writeFileSync(join(dir, 'claude'), shimBody('claude', '/opt/omc/scripts/provider/provider-worker.cjs'));
       expect(doctorHeadroomCommand({ PATH: dir })).toBe(0);
-      expect(logged.join('\n')).toMatch(/warn.*provider/);
+      expect(logged.join('\n')).toMatch(/warn.*provider shell/);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
+  });
+
+  it('prints no provider warning for a claude that is not a provider shim', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'omc-provider-shim-'));
+    try {
+      writeFileSync(join(dir, 'claude'), '#!/bin/sh\n# mentions provider-launch.cjs only in a comment\nexec /usr/bin/claude "$@"\n');
+      expect(doctorHeadroomCommand({ PATH: dir })).toBe(0);
+      expect(logged.join('\n')).not.toMatch(/provider shell/);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('hardens the Windows exe search in the probe before it spawns headroom or claude', () => {
+    const source = readFileSync(join(dirname(fileURLToPath(import.meta.url)), '..', '..', '..', '..', 'scripts', 'probe-headroom.mjs'), 'utf8');
+    const harden = source.indexOf('hardenWindowsExeSearch();');
+    expect(source).toContain("import { hardenWindowsExeSearch } from './lib/windows-search.mjs';");
+    expect(harden).toBeGreaterThan(-1);
+    expect(harden).toBeLessThan(source.indexOf("spawn('headroom'"));
+    expect(harden).toBeLessThan(source.indexOf("spawnSync('claude'"));
   });
 });

@@ -185,6 +185,23 @@ describe('allocation-policy', () => {
         );
         expect(results[0].workerName).toBe('w2');
       });
+
+      it('keeps sending two sql tasks to the worker that handles sql as load grows', () => {
+        const workers: WorkerAllocationInput[] = [
+          { name: 'w1', role: 'executor', currentLoad: 0, profile: { handles: ['sql'] } },
+          { name: 'w2', role: 'executor', currentLoad: 0 },
+        ];
+
+        // Scores with the current weights: w1 = 5 + 4 = 9, then 5 - 2 + 4 = 7; w2 = 5 both times.
+        const results = allocateTasksToWorkers(
+          [
+            { id: 't1', subject: 'fix sql migration', description: 'fix sql migration' },
+            { id: 't2', subject: 'fix sql migration', description: 'fix sql migration' },
+          ],
+          workers,
+        );
+        expect(results.map(r => r.workerName)).toEqual(['w1', 'w1']);
+      });
     });
 
     describe('trust routing', () => {
@@ -199,6 +216,18 @@ describe('allocation-policy', () => {
           workers,
         );
         expect(results[0].workerName).toBe('w1');
+      });
+
+      it('sends a critical task to the proven worker even when it stands second and carries load', () => {
+        // Scores with the current weights: w1 tentative = 5; w2 proven = 5 - 2 + 5 = 8.
+        const results = allocateTasksToWorkers(
+          [{ id: 't1', subject: 'Migrate schema', description: 'Migrate schema', risk: 'critical' }],
+          [
+            { name: 'w1', role: 'executor', currentLoad: 0, trust: 'tentative' },
+            { name: 'w2', role: 'executor', currentLoad: 1, trust: 'proven' },
+          ],
+        );
+        expect(results[0].workerName).toBe('w2');
       });
 
       it('sends a low-risk task to the tentative worker', () => {
