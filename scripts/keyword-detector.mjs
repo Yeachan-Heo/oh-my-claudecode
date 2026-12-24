@@ -30,6 +30,8 @@ import { renewCacheOccupancy } from './lib/cache-occupancy.mjs';
 import process from 'node:process';
 import { atomicWriteFileSync, getStateFileLockFailureMessage, recoverEmergencyStateFile, withStateFileLockSync } from './lib/atomic-write.mjs';
 import { readStdin } from './lib/stdin.mjs';
+import { checkOwner, ownershipMode, resolveHostPid } from './lib/session-owner.mjs';
+import { clearDeckEntry } from './lib/deck-events.mjs';
 import { resolveOmcStateRoot, resolveSessionStatePathsForHook } from './lib/state-root.mjs';
 import { parseWorkflowInvocation, selectWorkflowProfile, createWorkflowState, isValidWorkflowTrackingState, isWorkflowRuntimeSupported, resolveWorkflowStagePrompt, takeWorkflowTranscriptFailure } from './lib/workflow-profile-runtime.mjs';
 import { JEV_POINTS } from './lib/jev-points.mjs';
@@ -39,6 +41,7 @@ import { choiceOf } from './lib/jev-answers.mjs';
 import { formatTimeEnvelope, readPromptMs, timeEnvelopeFile, writePromptMs } from './lib/time-envelope.mjs';
 import { createPrdScaffold } from './lib/ralph-startup.mjs';
 import { recordPromptShape } from './lib/plan-turn-guard.mjs';
+import { presenceHintCheck } from './lib/presence-hint.mjs';
 
 // Resolve OMC package root: CLAUDE_PLUGIN_ROOT (plugin system) or derive from this script's location
 const _omcRoot = process.env.CLAUDE_PLUGIN_ROOT ||
@@ -2248,12 +2251,21 @@ async function taskListPromptNotes(data, prompt, options) {
  * Create proper hook output with additionalContext (Claude Code hooks API)
  * The 'message' field is NOT a valid hook output - use hookSpecificOutput.additionalContext
  */
+// Presence hint for this prompt, '' when none is due (set in main before any output).
+let presenceHintForPrompt = '';
+// Records the presence reading; runs only when an output is written (see presenceHintCheck).
+let commitPresenceHintForPrompt = () => {};
+
 function createHookOutput(additionalContext) {
+  commitPresenceHintForPrompt();
+  const context = presenceHintForPrompt
+    ? [additionalContext, presenceHintForPrompt].filter(Boolean).join('\n')
+    : additionalContext;
   return {
     continue: true,
     hookSpecificOutput: {
       hookEventName: 'UserPromptSubmit',
-      additionalContext
+      additionalContext: context
     }
   };
 }
@@ -2261,6 +2273,50 @@ function createHookOutput(additionalContext) {
 const SKILL_TRIGGER_QUESTIONS = JEV_POINTS['skill-trigger'].variants.script.questionSets[0];
 
 const TASK_SIZE_QUESTIONS = JEV_POINTS['task-size'].variants.script.questionSets[0];
+
+/**
+ * Session ownership (OMC_SESSION_OWNERSHIP, scripts/lib/session-owner.mjs). Returns what this hook must say:
+ * { block: true, text } for a live other host under enforce; { block: false, text } for a message that goes with the
+ * prompt (a live other host under observe, or an owner that could not be probed); null when nothing is said.
+ */
+function sessionOwnershipNotice(sessionId) {
+  const mode = ownershipMode(process.env);
+  if (mode === 'off' || !sessionId) return null;
+  let verdict;
+  try {
+    verdict = checkOwner(sessionId, resolveHostPid(process.env));
+  } catch {
+    verdict = 'unknown';
+  }
+  if (verdict === 'own' || verdict === 'invalid') return null;
+  if (verdict === 'unknown') {
+    return { block: false, text: `Session ${sessionId} could not be checked for another running host; this prompt goes on.` };
+  }
+  return {
+    block: mode === 'enforce',
+    text: `Session ${sessionId} is in use by another running Claude Code host. Continue it in a new session with: claude --resume ${sessionId} --fork-session`,
+  };
+}
+
+/** Adds `text` as systemMessage to the single JSON this hook prints (once), as attachJevDeliveryGuardMessage does. */
+function attachSystemMessage(text) {
+  const print = console.log.bind(console);
+  let pending = text;
+  console.log = (...args) => {
+    if (pending && typeof args[0] === 'string') {
+      try {
+        const output = JSON.parse(args[0]);
+        if (output && typeof output === 'object' && !Array.isArray(output)) {
+          output.systemMessage = [output.systemMessage, pending].filter(Boolean).join('\n');
+          delete output.suppressOutput;
+          args[0] = JSON.stringify(output);
+          pending = null;
+        }
+      } catch { /* not JSON: printed as it is */ }
+    }
+    print(...args);
+  };
+}
 
 /**
  * Jev delivery guard (scripts/lib/jev-delivery-guard.mjs). Loaded only when OMC_JEV_GUARD is 1 or
@@ -2434,6 +2490,16 @@ async function main() {
       } catch { /* keep-awake never breaks the hook */ }
     }
     const omcRoot = await resolveOmcStateRoot(directory);
+    const ownership = sessionOwnershipNotice(sessionId);
+    if (ownership?.block) {
+      console.log(JSON.stringify({ decision: 'block', reason: ownership.text }));
+      return;
+    }
+    clearDeckEntry(sessionId); // a prompt answers the pending permission, question or idle prompt (Stream Deck entry)
+    if (ownership) attachSystemMessage(ownership.text);
+    const presence = await presenceHintCheck(join(omcRoot, 'state'), sessionId);
+    presenceHintForPrompt = presence.line;
+    commitPresenceHintForPrompt = presence.commit;
     await attachJevDeliveryGuardMessage(data, omcRoot);
     attachTimeEnvelope(data, omcRoot);
     // Opt-in plan turn guard (OMC_PLAN_TURN_GUARD=1): records the prompt before the early exits below.
@@ -2968,7 +3034,7 @@ async function main() {
     if (resolved.length === 0) {
       const notes = [listNotes.text, ...taskSizeNotes].filter(Boolean);
       if (listNotes.text) listNotes.commit();
-      console.log(JSON.stringify(notes.length > 0
+      console.log(JSON.stringify(notes.length > 0 || presenceHintForPrompt
         ? createHookOutput(notes.join(''))
         : { continue: true, suppressOutput: true }));
       commitTaskSizeNotes();

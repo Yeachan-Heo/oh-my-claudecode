@@ -40,6 +40,8 @@ import { blockedOutputHint } from './lib/page-recovery-hint.mjs';
 import { toolPruneMode, toolPruneProjectKey } from './lib/toolprune.mjs';
 import { claimForegroundNeed, needReminder, parseNeed, takeSubagentNeeds } from './lib/subagent-need.mjs';
 import { contentRulesEnabled, openContentRules, postToolContentDecision, toolResponseTexts } from './lib/content-rules.mjs';
+import { clearDeckEntry } from './lib/deck-events.mjs';
+import { advisorEnabled, markAdvisorDelivered, onMainToolCall, peekAdvisorNotes } from './lib/advisor.mjs';
 
 const SKIP_HOOKS = (process.env.OMC_SKIP_HOOKS || '').split(',').map(s => s.trim());
 
@@ -1647,6 +1649,8 @@ async function main() {
     const toolOutput = maskSecretLiterals(rawOutput, secretLiterals);
     const { clipped: clippedToolOutput, wasTruncated } = clipToolOutputForAnalysis(toolName, toolOutput);
     const sessionId = data.session_id || data.sessionId || 'unknown';
+    // The finished tool answers its own pending permission or question only; a parallel call leaves another entry in place.
+    clearDeckEntry(data.session_id || data.sessionId, { toolUseId: data.tool_use_id || data.toolUseId || null, toolName: data.tool_name || data.toolName || null, toolInput: data.tool_input || data.toolInput || null });
     setJevSessionId(data.session_id || data.sessionId, data.agent_id || data.agentId);
     const directory = data.cwd || data.directory || process.cwd();
     const toolInput = data.tool_input || data.toolInput || {};
@@ -1745,8 +1749,32 @@ async function main() {
       await syncResearchGateMarker(directory, data.session_id || data.sessionId, toolName, toolInput);
     }
 
-    // Update session statistics. The project is kept only for the tool pruning proposal (OMC_TOOLPRUNE=propose|apply).
+    // Update session statistics. The project is kept only for the tool pruning proposal (OMC_TOOLPRUNE=propose|apply), as the
+    // root SessionStart also uses, so a session run from a subdirectory counts for its repository.
     const toolCount = updateStats(toolName, sessionId, toolPruneMode() === 'off' ? undefined : toolPruneProjectKey(directory));
+
+    // Opt-in advisor (OMC_ADVISOR=1): a main-session tool call counts toward a detached review of the transcript, and the
+    // session's unread review notes are shown with this call's output (scripts/lib/advisor.mjs).
+    const advisorStateDir = advisorEnabled() ? join(await resolveOmcStateRoot(directory), 'state') : null;
+    const advisorSessionId = data.session_id || data.sessionId || '';
+    const advisorMainCall = Boolean(advisorStateDir) && !data.agent_id && !data.agentId;
+    if (advisorMainCall) {
+      try {
+        onMainToolCall({ stateDir: advisorStateDir, directory, transcriptPath: data.transcript_path, sessionId: advisorSessionId });
+      } catch { /* the advisor never breaks the hook */ }
+    }
+    // The notes are recorded as shown only after the output is written (see the end of main).
+    let advisorNotes = null;
+    let advisorNoteKeys = [];
+    if (advisorMainCall) {
+      try {
+        const pending = peekAdvisorNotes(advisorStateDir, advisorSessionId);
+        if (pending) {
+          advisorNotes = pending.text;
+          advisorNoteKeys = pending.keys;
+        }
+      } catch { /* the advisor never breaks the hook */ }
+    }
 
     // Append Bash commands to ~/.bash_history for terminal recall
     if ((toolName === 'Bash' || toolName === 'bash') && getBashHistoryConfig()) {
@@ -1898,6 +1926,7 @@ async function main() {
             - (contentRules?.text?.length ?? 0)
             - (listOutput?.additionalContext?.length ?? 0)
             - (yieldMessage?.length ?? 0)
+            - (advisorNotes?.length ?? 0)
             - 11
             - 1024,
         )
@@ -1911,6 +1940,7 @@ async function main() {
         process.env.OMC_SUBAGENT_QUESTIONS === '1'
           ? await subagentNeedMessage(toolName, toolInput, rawResponse, data, directory, needMessageBudget, secretLiterals)
           : '',
+        advisorNotes,
       ),
       { contentRules, literals: secretLiterals },
     );
@@ -1939,6 +1969,11 @@ async function main() {
 
     // With the text cleaning switch on the message is cleaned and bounded where it is emitted, whatever branch composed it.
     console.log(JSON.stringify(contextText ? contextText.cleanHookOutput(response) : response, null, 2));
+    if (advisorNoteKeys.length > 0) {
+      try {
+        markAdvisorDelivered(advisorStateDir, advisorNoteKeys);
+      } catch { /* the advisor never breaks the hook */ }
+    }
   } catch (error) {
     // On error, always continue
     console.log(JSON.stringify({ continue: true }));
