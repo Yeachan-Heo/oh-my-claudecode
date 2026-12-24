@@ -50,7 +50,7 @@ let KUBECONFIG_LOG = "";
 let ENV_LOG = "";
 let FAIL_FLAG = "";
 let SLOW_FLAG = "";
-let GONE_FLAG = "";
+let CONTAINER_FLAG = "";
 let counter = 0;
 const savedPath = process.env.PATH;
 
@@ -61,11 +61,13 @@ const savedPath = process.env.PATH;
  */
 function fakeScript(): string {
   return `#!/bin/sh
-{ basename "$0"; printf '%s\\n' "$@"; echo '---'; } >> "${CALL_LOG}"
+printf '%s\\n' "$(basename "$0")" "$@" '---' >> "${CALL_LOG}"
 printf '%s\\n' "$KUBECONFIG" >> "${KUBECONFIG_LOG}"
 printf '%s=%s\n' GRAPH_TEST_SECRET "$GRAPH_TEST_SECRET" CONTAINER_HOST "$CONTAINER_HOST" CONTAINER_CONNECTION "$CONTAINER_CONNECTION" SSH_AUTH_SOCK "$SSH_AUTH_SOCK" HTTPS_PROXY "$HTTPS_PROXY" >> "${ENV_LOG}"
 case " $* " in
   *" run "*)
+    # A killed client creates its container a moment later, as a real one does: the removal after the close must find it.
+    trap 'sleep 0.3; touch "${CONTAINER_FLAG}"; exit 143' TERM
     cat > "${STDIN_FILE}"
     if [ -f "${HANG_FLAG}" ]; then sleep 30; fi
     ;;
@@ -73,9 +75,9 @@ case " $* " in
     # FAIL_FLAG holds the stderr text of a removal that fails.
     # SLOW_FLAG: the removal takes longer than the escalation delay.
     if [ -f "${SLOW_FLAG}" ]; then sleep 7; fi
-    # GONE_FLAG: the first removal finds no container; the flag is removed so the next removal finds the created one.
-    if [ -f "${GONE_FLAG}" ]; then rm -f "${GONE_FLAG}"; echo "Error: no such container: created later" >&2; exit 1; fi
     if [ -s "${FAIL_FLAG}" ]; then cat "${FAIL_FLAG}" >&2; exit 1; fi
+    # CONTAINER_FLAG: the container of the client; a removal finds none until the client has created it.
+    if [ -f "${CONTAINER_FLAG}" ]; then rm -f "${CONTAINER_FLAG}"; else echo "Error: no such container: not created yet" >&2; exit 1; fi
     ;;
 esac
 exit 0
@@ -204,7 +206,7 @@ describe.skipIf(!POSIX)("graph execution targets", () => {
     ENV_LOG = join(ROOT, "env.log");
     FAIL_FLAG = join(ROOT, "fail");
     SLOW_FLAG = join(ROOT, "slow");
-    GONE_FLAG = join(ROOT, "gone");
+    CONTAINER_FLAG = join(ROOT, "container");
     mkdirSync(BIN, { recursive: true });
     for (const binary of FAKE_BINARIES) {
       writeFileSync(join(BIN, binary), fakeScript());
@@ -229,7 +231,7 @@ describe.skipIf(!POSIX)("graph execution targets", () => {
     rmSync(HANG_FLAG, { force: true });
     rmSync(FAIL_FLAG, { force: true });
     rmSync(SLOW_FLAG, { force: true });
-    rmSync(GONE_FLAG, { force: true });
+    rmSync(CONTAINER_FLAG, { force: true });
     delete process.env.GRAPH_TEST_SECRET;
     delete process.env.CONTAINER_HOST;
     delete process.env.CONTAINER_CONNECTION;
@@ -805,22 +807,39 @@ describe.skipIf(!POSIX)("graph execution targets", () => {
       }
     });
 
-    it("removes the container again after the close, when the first removal found none yet", async () => {
+    it("returns the node result within the bound when its process group never disappears", async () => {
       const fx = fixture();
       addGraphTarget(fx.registry, "box", { kind: "docker", image: "img:1" });
       const resolved = prepareFor(fx, RUN, "box")!;
       writeFileSync(HANG_FLAG, "");
-      writeFileSync(GONE_FLAG, "");
+      const realKill = process.kill.bind(process);
+      // A group probe (signal 0 to a negative pid) always succeeds, as for a zombie nobody reaps. The SIGKILL is swallowed.
+      const kill = vi.spyOn(process, "kill").mockImplementation((pid, signal) => {
+        if (pid < 0 && signal === 0) return true;
+        return signal === "SIGKILL" ? true : realKill(pid, signal);
+      });
+      try {
+        const started = Date.now();
+        const output = await executeCommand(resolved, commandDescriptor(RUN, "sleep 5", 100));
+        expect(output.output_summary).toContain("timeout after 100ms");
+        // The wait ends 2 * KILL_ESCALATION_MS (10 s) after the close, so the node settles well inside the test limit.
+        expect(Date.now() - started).toBeLessThan(20_000);
+      } finally {
+        kill.mockRestore();
+      }
+    }, 30_000);
+
+    it("removes the container that the client creates after SIGTERM, once the client has closed", async () => {
+      const fx = fixture();
+      addGraphTarget(fx.registry, "box", { kind: "docker", image: "img:1" });
+      const resolved = prepareFor(fx, RUN, "box")!;
+      writeFileSync(HANG_FLAG, "");
 
       const output = await executeCommand(resolved, commandDescriptor(RUN, "sleep 5", 100));
 
-      const run = callsOf("docker").find((argv) => argv[0] === "run")!;
-      const name = run[run.indexOf("--name") + 1]!;
-      // One removal per attempt: the one after SIGTERM found no container, the one after the close removed it.
-      expect(callsOf("docker").filter((argv) => argv[0] === "rm")).toEqual([
-        ["rm", "-f", name],
-        ["rm", "-f", name],
-      ]);
+      // The early removal runs before the client has created the container, so only the removal after the close removes it.
+      expect(callsOf("docker").filter((argv) => argv[0] === "rm")).toHaveLength(2);
+      expect(existsSync(CONTAINER_FLAG)).toBe(false);
       expect(output.output_summary).not.toContain("may still be running");
     });
 
@@ -996,11 +1015,17 @@ describe.skipIf(!POSIX)("graph execution targets", () => {
 
   describe("signal cleanup", () => {
     // Keep this last in the file: an interrupt sets the module's interrupted flag for the rest of the process.
-    it("removes the container of a stopped docker node before the run exits", async () => {
+    it("removes the container of a stopped docker node before the run exits, without SIGKILL to a gone group", async () => {
       const fx = fixture();
       addGraphTarget(fx.registry, "box", { kind: "docker", image: "img:1" });
       const resolved = prepareFor(fx, RUN, "box")!;
       writeFileSync(HANG_FLAG, "");
+      // Slow removals: the run must wait for both (after SIGTERM, and after the close) and the escalation must not fire.
+      writeFileSync(SLOW_FLAG, "");
+      const realKill = process.kill.bind(process);
+      const kill = vi.spyOn(process, "kill").mockImplementation((pid, signal) =>
+        signal === "SIGKILL" ? true : realKill(pid, signal),
+      );
       process.env.OMC_GRAPH_SIGNAL_CLEANUP = "1";
       const exit = vi.spyOn(process, "exit").mockImplementation((() => undefined) as never);
       const listenersBefore = process.listeners("SIGINT");
@@ -1018,11 +1043,15 @@ describe.skipIf(!POSIX)("graph execution targets", () => {
 
         await waitFor(() => exit.mock.calls.length > 0);
         expect(callsOf("docker")).toContainEqual(["rm", "-f", run[run.indexOf("--name") + 1]!]);
+        // Both removals ran before the exit: the early one and the one after the close.
+        expect(callsOf("docker").filter((argv) => argv[0] === "rm")).toHaveLength(2);
+        expect(kill.mock.calls.filter(([pid, signal]) => pid < 0 && signal === "SIGKILL")).toEqual([]);
         expect(exit).toHaveBeenCalledWith(130);
       } finally {
         delete process.env.OMC_GRAPH_SIGNAL_CLEANUP;
+        kill.mockRestore();
         exit.mockRestore();
       }
-    });
+    }, 30_000);
   });
 });

@@ -41,17 +41,31 @@ const KILL_ESCALATION_MS = 5000;
 /** How often the signal cleanup checks whether a closed command's process group is gone. */
 const GROUP_POLL_MS = 50;
 
-/** Limit for the runtime call that removes a timed-out container or pod. */
+/** Limit for one runtime call that removes a timed-out container or pod. */
 const REMOVE_TIMEOUT_MS = 30_000;
+
+/** Pause before a removal that answered "already in progress" is tried once more. */
+const REMOVE_RETRY_MS = 1000;
+
+/** Longest time one removal takes: two calls of REMOVE_TIMEOUT_MS with the pause between them. */
+const REMOVE_CALL_MS = REMOVE_TIMEOUT_MS * 2 + REMOVE_RETRY_MS;
 
 /** Runtime answer for a container that is already gone (docker and podman). */
 const NO_SUCH_CONTAINER = /no such container/i;
 
+/** Runtime answer while another removal of the same container still runs (docker and podman). */
+const ALREADY_IN_PROGRESS = /already in progress/i;
+
 // Graph run signal cleanup. Active only when OMC_GRAPH_SIGNAL_CLEANUP is exactly "1";
 // any other value keeps the upstream behavior (no handlers, no AbortSignal, no child tracking).
 const graphSignalState = { interrupted: false };
-// Each target child carries the call that removes its container or pod, so an interrupt removes it too.
-const graphActiveChildren = new Map<ChildProcess, (() => Promise<string | undefined>) | undefined>();
+// Each target child carries the call that removes its container or pod, so an interrupt removes it too, and
+// the promise of its close, created at start: a close that came before the interrupt still counts.
+interface GraphActiveChild {
+  readonly removeRemnants?: () => Promise<string | undefined>;
+  readonly closed: Promise<void>;
+}
+const graphActiveChildren = new Map<ChildProcess, GraphActiveChild>();
 
 function graphSignalCleanupEnabled(): boolean {
   return process.env.OMC_GRAPH_SIGNAL_CLEANUP === "1";
@@ -81,21 +95,23 @@ export function installGraphSignalCleanup(): AbortSignal | undefined {
       process.exit(exitCode);
     }
     let open = children.length;
-    // A target child is removed twice (after SIGTERM, and after close), each removal bounded by REMOVE_TIMEOUT_MS.
-    const removalWindow = children.some(([, removeRemnants]) => removeRemnants !== undefined)
-      ? REMOVE_TIMEOUT_MS * 2
+    // A target child is removed twice, one call after the other (after SIGTERM, and after close): each removal takes
+    // at most REMOVE_CALL_MS.
+    const removalWindow = children.some(([, active]) => active.removeRemnants !== undefined)
+      ? REMOVE_CALL_MS * 2
       : 0;
     const hardDeadline = setTimeout(() => process.exit(exitCode), KILL_ESCALATION_MS * 2 + removalWindow);
-    for (const [child, removeRemnants] of children) {
+    for (const [child, { removeRemnants, closed }] of children) {
       terminateProcessTree(child, "SIGTERM");
-      const escalation = setTimeout(() => terminateProcessTree(child, "SIGKILL"), KILL_ESCALATION_MS);
+      const escalation = setTimeout(() => killSurvivors(child), KILL_ESCALATION_MS);
       // Early removal: the client may not have created its container or pod yet, so the removal after close decides.
-      void removeRemnants?.();
-      child.once("close", () => {
+      const early: Promise<unknown> = removeRemnants?.() ?? Promise.resolve();
+      void closed.then(() => {
         // The shell closing does not prove that its descendants stopped: one that ignores SIGTERM and has
         // closed or ignored stdio outlives it. The escalation timer sends SIGKILL to what is left.
         const groupGone = new Promise<void>((done) => onProcessGroupGone(child, escalation, () => done()));
-        const removed = removeRemnants?.() ?? Promise.resolve<string | undefined>(undefined);
+        // The removal after close starts only once the early one has ended, so the two never run at once.
+        const removed = early.then(() => removeRemnants?.());
         // A child counts as done only when its process group is gone and its removal has ended.
         void Promise.all([groupGone, removed]).then(() => {
           open -= 1;
@@ -207,32 +223,46 @@ function processGroupExists(child: ChildProcess): boolean {
 }
 
 /**
+ * Sends SIGKILL to the child's group only while the group still exists: a group that is gone is never signalled,
+ * since its id may be reused. Windows always gets it, because taskkill is idempotent.
+ */
+function killSurvivors(child: ChildProcess): void {
+  if (process.platform === "win32" || processGroupExists(child)) {
+    terminateProcessTree(child, "SIGKILL");
+  }
+}
+
+/**
  * Calls `onGone` once the child's process group no longer exists, polling every GROUP_POLL_MS. The escalation
- * timer is cleared at that moment, so it never signals a group that is gone and whose id may be reused.
+ * timer is cleared at that moment, so it never signals a group that is gone. A group that still exists
+ * 2 * KILL_ESCALATION_MS later (a zombie nobody reaps, or a process of another user: EPERM) counts as gone, so a
+ * node never waits on it forever.
  */
 function onProcessGroupGone(
   child: ChildProcess,
   escalation: ReturnType<typeof setTimeout> | undefined,
   onGone: () => void,
 ): void {
-  const check = (): boolean => {
-    if (processGroupExists(child)) {
-      return false;
-    }
+  let poll: ReturnType<typeof setInterval> | undefined;
+  let bound: ReturnType<typeof setTimeout> | undefined;
+  const finish = (): void => {
+    clearInterval(poll);
+    clearTimeout(bound);
     if (escalation !== undefined) {
       clearTimeout(escalation);
     }
     onGone();
-    return true;
   };
-  if (check()) {
+  if (!processGroupExists(child)) {
+    finish();
     return;
   }
-  const poll = setInterval(() => {
-    if (check()) {
-      clearInterval(poll);
+  poll = setInterval(() => {
+    if (!processGroupExists(child)) {
+      finish();
     }
   }, GROUP_POLL_MS);
+  bound = setTimeout(finish, KILL_ESCALATION_MS * 2);
 }
 
 /** How one command attempt starts: the client process, and what a timeout removes beyond that process. */
@@ -246,8 +276,14 @@ interface CommandLaunch {
 /**
  * Runtime call that removes a container or pod. Resolves with a sentence when the removal failed, so the node
  * result tells that the container or pod may still run. A container that is already gone is not an error.
+ * "Already in progress" means another removal of the same container runs: the call is tried once more after
+ * REMOVE_RETRY_MS, and only that second failure is reported.
  */
-function removeTargetRemnants(launch: TargetCommandLaunch, env: NodeJS.ProcessEnv): Promise<string | undefined> {
+function removeTargetRemnants(
+  launch: TargetCommandLaunch,
+  env: NodeJS.ProcessEnv,
+  retry = true,
+): Promise<string | undefined> {
   return new Promise<string | undefined>((done) => {
     execFile(
       launch.binary,
@@ -259,7 +295,15 @@ function removeTargetRemnants(launch: TargetCommandLaunch, env: NodeJS.ProcessEn
           return;
         }
         const detail = String(stderr).trim() || error.message;
-        done(NO_SUCH_CONTAINER.test(detail) ? undefined : `removing ${launch.name} failed, so it may still be running: ${detail}`);
+        if (NO_SUCH_CONTAINER.test(detail)) {
+          done(undefined);
+          return;
+        }
+        if (retry && ALREADY_IN_PROGRESS.test(detail)) {
+          setTimeout(() => done(removeTargetRemnants(launch, env, false)), REMOVE_RETRY_MS);
+          return;
+        }
+        done(`removing ${launch.name} failed, so it may still be running: ${detail}`);
       },
     );
   });
@@ -306,7 +350,11 @@ function runCommandProcess(
 
     // Tracked for the signal cleanup; a no-op while OMC_GRAPH_SIGNAL_CLEANUP is off.
     if (graphSignalCleanupEnabled()) {
-      graphActiveChildren.set(child, launch.removeRemnants);
+      const closed = new Promise<void>((done) => {
+        child.once("close", () => done());
+        child.once("error", () => done());
+      });
+      graphActiveChildren.set(child, { removeRemnants: launch.removeRemnants, closed });
     }
     let settled = false;
     let timedOut = false;
@@ -314,6 +362,8 @@ function runCommandProcess(
     let infraError: string | undefined;
     let escalationTimer: ReturnType<typeof setTimeout> | undefined;
     let remnantError: string | undefined;
+    // The early removal of a timed-out attempt; the removal after close waits for it.
+    let earlyRemoval: Promise<unknown> = Promise.resolve();
 
     const settle = (): void => {
       if (settled) {
@@ -347,12 +397,14 @@ function runCommandProcess(
         return;
       }
       // Settling waits until the process group is gone (the escalation timer is cleared then, so it cannot signal
-      // a group that is gone) and until the removal after close has ended: its result decides remnant_error.
+      // a group that is gone, or the bound ends the wait) and until the removal after close has ended: its result
+      // decides remnant_error. That removal starts only after the early one, so the two never run at once.
       const groupGone = new Promise<void>((done) => onProcessGroupGone(child, escalationTimer, () => done()));
-      const removed =
-        launch.removeRemnants?.().then((detail) => {
+      const removed = earlyRemoval
+        .then(() => launch.removeRemnants?.())
+        .then((detail) => {
           remnantError = detail;
-        }) ?? Promise.resolve();
+        });
       void Promise.all([groupGone, removed]).then(settle);
     });
 
@@ -367,11 +419,11 @@ function runCommandProcess(
       }
       if (launch.removeRemnants !== undefined) {
         // Early removal: the client may not have created its container or pod yet, so the removal after close decides.
-        void launch.removeRemnants();
+        earlyRemoval = launch.removeRemnants();
       }
       escalationTimer = setTimeout(() => {
         if (!settled) {
-          terminateProcessTree(child, "SIGKILL");
+          killSurvivors(child);
         }
       }, KILL_ESCALATION_MS);
     }, timeoutMs);
