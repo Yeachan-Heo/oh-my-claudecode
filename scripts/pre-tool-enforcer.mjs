@@ -5359,13 +5359,15 @@ async function main() {
     if (toolName === 'AskUserQuestion') {
       try {
         const questions = (data.toolInput || data.tool_input || {}).questions || [];
+        // The entry is a file: the stored secret literals (secret-mask.mjs) are masked in the question text.
+        const { loadSecretLiterals, maskStoredSecretsIn } = await import('./lib/secret-literals.mjs');
         writeDeckEntry({
           sessionId: data.session_id || data.sessionId || '',
           kind: 'question',
           toolName,
           toolUseId: data.tool_use_id || data.toolUseId || null,
           // One line per question: the operator's screen shows the first question first, and the reply matches its first line.
-          question: questions.map(q => q?.question || '').filter(Boolean).join('\n'),
+          question: maskStoredSecretsIn(questions.map(q => q?.question || '').filter(Boolean).join('\n'), loadSecretLiterals().literals),
           env: process.env,
         });
       } catch {
