@@ -19,8 +19,12 @@ export type ToolPruneQuiet = { ok: true } | { ok: false; message: string };
 
 export type ToolPruneResult = { ok: true; added: string[] } | { ok: false; message: string };
 
-/** A refusal names the directory that refused; removed holds the rules already taken out of the directories before it. */
-export type ToolPruneRestore = { ok: true; removed: string[] } | { ok: false; message: string; removed: string[] };
+/**
+ * `unrecorded`: known rules that the settings deny while no record exists; restore leaves them in place. `legacy`: known rules that an
+ * older project file lists and the settings still deny; restore leaves them in place too. A single directory returns both lists;
+ * an array restores each directory and returns the removed rules, naming the first directory that refuses.
+ */
+export type ToolPruneRestore = { ok: true; removed: string[]; unrecorded: string[]; legacy: string[] } | { ok: false; message: string; removed?: string[] };
 
 /** Every candidate tool: NotebookEdit, then the MCP candidates with their full names. */
 export const TOOLPRUNE_CANDIDATES: readonly string[];
@@ -60,7 +64,11 @@ export function quietCheck(
 
 export function applyTools(projectDir: string, tools: readonly string[]): ToolPruneResult;
 
-export function restoreTools(projectDirs: readonly string[]): ToolPruneRestore;
+export function restoreTools(projectDir: string): ToolPruneRestore;
+export function restoreTools(projectDirs: readonly string[]): { ok: true; removed: string[] } | { ok: false; message: string; removed: string[] };
+
+/** The file that records the deny rules applied for one project (under the state root, one file per project). */
+export function toolPruneRecordPath(projectDir: string): string;
 
 /** SessionStart: the one-line notice when mode apply wrote the proposal, otherwise null. */
 export function applyToolPruneAtSessionStart(
