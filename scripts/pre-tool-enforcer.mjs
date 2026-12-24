@@ -28,7 +28,7 @@ import { encodeProjectPath } from './lib/encode-project-path.mjs';
 import { evaluateForceAgentDelegation } from './lib/force-agent-delegation-preflight.mjs';
 import { evaluateReadBudget } from './lib/read-budget-preflight.mjs';
 import { readDedupDenial } from './lib/read-dedup.mjs';
-import { resolveOmcStateRoot, resolveSessionStatePathsForHook } from './lib/state-root.mjs';
+import { resolveOmcStateRoot, resolveSessionStatePathsForHook, resolveTddRulesRoot } from './lib/state-root.mjs';
 import { readStdin } from './lib/stdin.mjs';
 import { appendRegularFile } from './lib/regular-file.mjs';
 import { checkApprovedSpec } from './lib/spec-approval.mjs';
@@ -51,11 +51,12 @@ import { bashInterceptRules, denyBashCommand, interceptCoveredCommands, rewriteB
 import { openContentRules, preToolContentDecision } from './lib/content-rules.mjs';
 import { generatedFileMarker } from './lib/generated-file-guard.mjs';
 import { isAskContractOn, readDeepInterviewState, validateAsk } from './lib/ask-contract.mjs';
-import { isGuardedWrite, isTddSkill, isTddWriteCall, readTddState, recordTddFields, tddProjectRoot, tddWriteTargets, TDD_STATE_FILE, TDD_STATE_NAME, tddGuardMode, tddModelOn, tddStateOn, tddWriteRefusal } from './lib/tdd-guard.mjs';
 import { hasPlanId, ultragoalPlanDir, ultragoalPlanTerminal } from './lib/ultragoal-plan.mjs';
 import { evaluateEffectGuard } from './lib/effect-guard.mjs';
 import { skillCuratorLockDeny } from './lib/skill-curator-lock.mjs';
 import { isBroadDirectory } from './lib/broad-directory.mjs';
+import { claimFile, fileLocksOn, unclaimFile } from './lib/file-edit-claims.mjs';
+import { absoluteClaimTargets, bashWriteRels, isGuardedSource, isGuardedWrite, isTddSkill, isTddWriteCall, readTddRules, readTddState, recordTddFields, tddProjectRoot, tddStateTarget, tddWriteTargets, TDD_STATE_FILE, TDD_STATE_NAME, tddGuardMode, tddModelOn, tddStateOn, tddWriteRefusal } from './lib/tdd-guard.mjs';
 
 // Inlined from src/config/models.ts — avoids a dist/ import so the hook works
 // before a build and stays consistent with the TypeScript source.
@@ -3467,6 +3468,57 @@ function writeTargetPaths(toolName, data, directory) {
   return writeToolTargets(data).map((target) => resolve(cwd, target));
 }
 
+// Opt-in edit claims (OMC_FILE_LOCKS=1): one owner per file. A write claims its target for the agent, or for the main
+// thread; a claim held by another live owner is denied with the owner, the time it was claimed and the way out. A claim
+// that is taken is also recorded in the subagent tracker (file_ownership) so the HUD and the interventions see it.
+// Fail-open: an error gives no denial.
+async function recordAgentFileOwnership(directory, agentId, target, sessionId) {
+  const pluginRoot = process.env.CLAUDE_PLUGIN_ROOT;
+  if (!pluginRoot) return;
+  try {
+    const distPath = join(pluginRoot, 'dist', 'hooks', 'subagent-tracker', 'index.js');
+    if (!existsSync(distPath)) return;
+    const tracker = await import(pathToFileURL(distPath).href);
+    tracker.recordFileOwnership(directory, agentId, target, sessionId);
+    tracker.flushPendingWrites(); // the tracker writes are debounced, and this hook process exits before a timer would fire
+  } catch { /* the claim record is the gate; the tracker entry is best-effort */ }
+}
+
+// The files a call writes: the targets of a write tool, or the write targets that the Bash scanner reads in a command. Pseudo devices
+// (a redirect to /dev/null, for example) are not claimed: no agent edits them, and the /dev guard covers them. The set is DEV_SINK of
+// dev-guard.mjs, repeated here so the hook does not load the guard. Other paths under /dev, such as /dev/shm scratch files, are claimed.
+const PSEUDO_DEVICE = /^\/dev\/(?:null|zero|full|random|urandom|stdout|stderr|tty|fd\/\d+|tcp\/.+|udp\/.+)$/;
+
+function fileEditTargets(toolName, data, directory) {
+  const targets = toolName === 'Bash' ? absoluteClaimTargets(data, directory).map((found) => found.path) : writeTargetPaths(toolName, data, directory);
+  return targets.filter((target) => typeof target === 'string' && target !== '/dev' && !PSEUDO_DEVICE.test(target));
+}
+
+async function evaluateFileEditClaim(toolName, data, directory, stateDir) {
+  if (!fileLocksOn(process.env)) return null;
+  const targets = fileEditTargets(toolName, data, directory);
+  if (targets.length === 0) return null;
+  try {
+    const rawAgent = data.agent_id ?? data.agentId;
+    const agentId = typeof rawAgent === 'string' && rawAgent !== '' ? rawAgent : 'main';
+    const sessionId = String(data.session_id || data.sessionId || '');
+    const taken = []; // the new claims and takeovers of this call; a renewal was taken by an earlier call
+    for (const target of targets) {
+      const claim = claimFile({ stateDir, filePath: target, agentId, sessionId, tool: toolName, env: process.env });
+      if (claim.status === 'held_by_other') {
+        for (const earlier of taken) unclaimFile({ stateDir, filePath: earlier, agentId, sessionId });
+        const holder = claim.record;
+        const who = holder.owner.agent_id === 'main' ? 'the main thread' : `agent ${holder.owner.agent_id}`;
+        return `[FILE LOCK] "${target.slice(0, 300)}" is claimed by ${who} since ${new Date(holder.claimed_at).toISOString()}. Wait for it to finish, or release the claim with "omc locks release <path>" (a live owner needs --force).`;
+      }
+      if (claim.status === 'claimed' || claim.status === 'taken_over') taken.push(target);
+    }
+    // The tracker entry is written once for each new claim of the call, when the call is not denied.
+    if (agentId !== 'main') for (const target of taken) await recordAgentFileOwnership(directory, agentId, target, sessionId);
+    return null;
+  } catch { return null; }
+}
+
 // Opt-in generated-file guard (OMC_GENERATED_FILE_GUARD=1): a write to a generated file is denied, so that the change goes
 // into the generator's source. Every target of a write tool call is checked, and Bash writes are not. Fail-open: an error
 // gives no denial.
@@ -3513,14 +3565,40 @@ function writeToolTargets(data) {
   return [...planWriteTargets(data), ...patchWriteTargets(data)];
 }
 
+// TDD state hardening (OMC_TDD_GUARD_HARDEN=1, with the TDD guard on): the state and the rules change only by the hooks and by omc
+// tdd-guard. Reading them stays allowed. It runs before the effect guard, so a call that both guards cover gets this text.
+// `stateRoot` is the state root of the hook (resolveOmcStateRoot). Fail-open: an error gives no refusal.
+async function evaluateTddHardening(toolName, data, directory, stateRoot) {
+  if (!tddStateOn(process.env) || process.env.OMC_TDD_GUARD_HARDEN !== '1') return null;
+  if (toolName !== 'Bash' && !isTddWriteCall(toolName, data.tool_input ?? data.toolInput)) return null;
+  try {
+    const rulesRoot = await resolveTddRulesRoot(directory);
+    const guardCwd = typeof data.cwd === 'string' && data.cwd !== '' ? data.cwd : directory;
+    const target = tddStateTarget(toolName, data, guardCwd, { rulesDir: join(rulesRoot, 'tdd-guard'), stateRoot });
+    if (target === null) return null;
+    return {
+      continue: true,
+      hookSpecificOutput: {
+        hookEventName: 'PreToolUse',
+        permissionDecision: 'deny',
+        permissionDecisionReason: `[TDD GUARD] tdd-guard state and rules are changed by hooks and by omc tdd-guard only: "${target.path.slice(0, 300)}" is refused. Reading it stays allowed.`,
+      },
+    };
+  } catch { return null; }
+}
+
 // Opt-in TDD guard (OMC_TDD_GUARD, lib/tdd-guard.mjs). The tdd skill arms it for the session; then a write to a guarded source
 // file is refused until the test step the mode needs is recorded by the PostToolUse hooks. Only the state is read here.
 // Fail-open: an error gives no refusal.
-async function evaluateTddGuard(toolName, data, directory) {
+// `stateRoot` is the state root of the hook (resolveOmcStateRoot), which holds the session state. The rules and the instructions live under
+// the rules root (resolveTddRulesRoot): the project's state root inside git or a workspace, else the .omc of the directory.
+async function evaluateTddGuard(toolName, data, directory, stateRoot) {
   if (!tddStateOn(process.env)) return null;
   const mode = tddGuardMode(process.env);
   const model = tddModelOn(process.env);
+  const stateDir = join(stateRoot, 'state');
   try {
+    const rulesRoot = await resolveTddRulesRoot(directory);
     const sessionId = typeof data.session_id === 'string' && data.session_id !== '' ? data.session_id : undefined;
     const { readPath, writePath } = await resolveSessionStatePathsForHook(directory, TDD_STATE_NAME, sessionId, { fileName: TDD_STATE_FILE });
     if (toolName === 'Skill') {
@@ -3528,16 +3606,23 @@ async function evaluateTddGuard(toolName, data, directory) {
       if (isTddSkill(toolInput.skill || toolInput.skill_name || toolInput.skillName || toolInput.command)) recordTddFields(writePath, ['skillAt']);
       return null;
     }
-    if (!isTddWriteCall(toolName, data.tool_input ?? data.toolInput)) return null;
+    const toolInput = data.tool_input ?? data.toolInput;
+    if (toolName !== 'Bash' && !isTddWriteCall(toolName, toolInput)) return null;
     const cwd = typeof data.cwd === 'string' && data.cwd !== '' ? data.cwd : directory;
-    const sources = tddWriteTargets(toolName, data, cwd).filter((rel) => isGuardedWrite(toolName, rel, tddProjectRoot(cwd)));
+    const { rules, error: rulesError } = readTddRules(rulesRoot);
+    if (rulesError !== null) appendGuardLogRow(data, toolName, stateDir, 'tdd-guard', { decision: 'rules-default', reason: rulesError });
+    // A Bash command names every path its write targets name (the unread ones pass); a write call names its files (tddWriteTargets).
+    const sources = toolName === 'Bash'
+      ? bashWriteRels((data.toolInput || data.tool_input || {}).command, cwd).filter((rel) => isGuardedSource(rel, rules))
+      : tddWriteTargets(toolName, data, cwd).filter((rel) => isGuardedWrite(toolName, rel, tddProjectRoot(cwd), rules));
     if (sources.length === 0) return null;
+    // The state decides for the call, whatever its targets. The model check (OMC_TDD_GUARD_MODEL=1, loaded only while it is on) is asked
+    // once for the call, with every guarded path in its prompt: one claude call per target would outlast the hook's time limit.
     const state = readTddState(readPath);
     let refusal = mode === null ? null : tddWriteRefusal(mode, state);
     if (refusal === null && model) {
-      // The model check (OMC_TDD_GUARD_MODEL=1) is loaded only while it is on. It judges every source file of the call.
       const { modelTddRefusal } = await import('./lib/tdd-model-guard.mjs');
-      refusal = await modelTddRefusal({ rels: sources, data, state });
+      refusal = await modelTddRefusal({ rels: sources, data, state, rulesRoot });
     }
     if (refusal === null) return null;
     return {
@@ -3858,6 +3943,14 @@ async function main() {
       } catch { /* keep-awake never breaks the hook */ }
     }
 
+    // TDD state hardening (OMC_TDD_GUARD_HARDEN=1) runs before the effect guard below: a call both guards cover gets the TDD text.
+    const tddHardeningDeny = await evaluateTddHardening(toolName, data, directory, omcRoot);
+    if (tddHardeningDeny) {
+      tddHardeningDeny.hookSpecificOutput.permissionDecisionReason = denialReasonWithCounter('tdd-guard', tddHardeningDeny.hookSpecificOutput.permissionDecisionReason, data, stateDir);
+      emitPreToolUseOutput(tddHardeningDeny, data);
+      return;
+    }
+
     // Effect acceptance guard (.omc/effect-accept.json): a protected Bash or MCP call is denied before it runs, so the
     // effect reaches the provider through effect_commit instead. A model call that writes the rules file is denied too.
     const effectGuard = evaluateEffectGuard(toolName, data.toolInput ?? data.tool_input ?? {}, omcRoot, directory);
@@ -4021,7 +4114,7 @@ async function main() {
     }
 
     // Opt-in TDD guard (OMC_TDD_GUARD=1|strict|always|always-strict): a source write before its test step is refused.
-    const tddDeny = await evaluateTddGuard(toolName, data, directory);
+    const tddDeny = await evaluateTddGuard(toolName, data, directory, omcRoot);
     if (tddDeny) {
       tddDeny.hookSpecificOutput.permissionDecisionReason = denialReasonWithCounter('tdd-guard', tddDeny.hookSpecificOutput.permissionDecisionReason, data, stateDir);
       emitPreToolUseOutput(tddDeny, data);
@@ -4541,6 +4634,20 @@ async function main() {
         hookSpecificOutput: {
           hookEventName: 'PreToolUse',
           additionalContext: readBudget.reason,
+        },
+      }, data);
+      return;
+    }
+
+    // Opt-in edit claims (OMC_FILE_LOCKS=1): a write to a file that another live owner claimed is denied.
+    const fileClaimReason = await evaluateFileEditClaim(toolName, data, directory, stateDir);
+    if (fileClaimReason) {
+      emitPreToolUseOutput({
+        continue: true,
+        hookSpecificOutput: {
+          hookEventName: 'PreToolUse',
+          permissionDecision: 'deny',
+          permissionDecisionReason: denialReasonWithCounter('file-lock', fileClaimReason, data, stateDir),
         },
       }, data);
       return;
