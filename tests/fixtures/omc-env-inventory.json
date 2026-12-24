@@ -362,6 +362,10 @@
       "class": "internal"
     },
     {
+      "name": "OMC_EXT_MANAGER",
+      "class": "public"
+    },
+    {
       "name": "OMC_FACTORY_HMAC_SECRET",
       "class": "internal"
     },
