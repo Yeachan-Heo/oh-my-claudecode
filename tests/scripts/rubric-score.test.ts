@@ -7,7 +7,16 @@
 
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import { spawnSync } from 'node:child_process';
-import { mkdtempSync, readFileSync, rmSync, existsSync, symlinkSync, writeFileSync } from 'node:fs';
+import {
+  copyFileSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  existsSync,
+  symlinkSync,
+  writeFileSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -42,6 +51,31 @@ afterEach(() => {
 
 function cli(args: string[]) {
   return spawnSync(process.execPath, [SCRIPT, ...args], { encoding: 'utf8' });
+}
+
+// A copy of the script whose rubrics.json is the given text, so the real profile file is never touched.
+function scriptWithRubricFile(content: string): string {
+  const root = mkdtempSync(join(tmpdir(), 'rubric-score-config-'));
+  mkdirSync(join(root, 'scripts', 'lib'), { recursive: true });
+  copyFileSync(SCRIPT, join(root, 'scripts', 'rubric-score.mjs'));
+  copyFileSync(join(REPO, 'scripts', 'lib', 'windows-search.mjs'), join(root, 'scripts', 'lib', 'windows-search.mjs'));
+  mkdirSync(join(root, 'skills', 'refine', 'references'), { recursive: true });
+  writeFileSync(join(root, 'skills', 'refine', 'references', 'rubrics.json'), content);
+  return root;
+}
+
+// Runs a copy of the script whose rubrics.json is the given value, with the plan profile and one score.
+function runWithRubrics(rubrics: unknown) {
+  const root = scriptWithRubricFile(JSON.stringify(rubrics));
+  try {
+    return spawnSync(
+      process.execPath,
+      [join(root, 'scripts', 'rubric-score.mjs'), '--run-dir', runDir, '--profile', 'plan', '--scores', '[4]'],
+      { encoding: 'utf8' },
+    );
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
 }
 
 function cliScore(profile: string, scores: unknown, dir = runDir) {
@@ -140,6 +174,25 @@ describe('freezeRubric', () => {
     expect(freezeRubric(runDir, profileRubric('plan'))).toEqual({ sha256: first.sha256, created: false });
   });
 
+  it('writes no rubric.json unless the call wins the lock, even when a dangling link holds the lock path', () => {
+    symlinkSync(join(runDir, 'missing-target'), join(runDir, 'rubric.lock'));
+    expect(() => freezeRubric(runDir, profileRubric('plan'))).toThrow();
+    expect(existsSync(join(runDir, 'rubric.json'))).toBe(false);
+  });
+
+  it('throws RubricChangedError without writing rubric.json when the lock holds another rubric', () => {
+    writeFileSync(join(runDir, 'rubric.lock'), `${JSON.stringify({ sha256: '0'.repeat(64) })}\n`);
+    expect(() => freezeRubric(runDir, profileRubric('plan'))).toThrow(RubricChangedError);
+    expect(existsSync(join(runDir, 'rubric.json'))).toBe(false);
+  });
+
+  it('restores rubric.json when a matching lock has no rubric file left by an interrupted first call', () => {
+    const { sha256 } = freezeRubric(runDir, profileRubric('plan'));
+    rmSync(join(runDir, 'rubric.json'));
+    expect(freezeRubric(runDir, profileRubric('plan'))).toEqual({ sha256, created: false });
+    expect(existsSync(join(runDir, 'rubric.json'))).toBe(true);
+  });
+
   it('throws RubricChangedError when a criterion weight differs from the baseline', () => {
     freezeRubric(runDir, profileRubric('plan'));
     const changed = profileRubric('plan');
@@ -178,6 +231,50 @@ describe('scripts/rubric-score.mjs CLI', () => {
   it('accepts a repeated call with the same profile in the same run dir', () => {
     expect(cliScore('plan', [4, 4, 4, 4, 4]).status).toBe(0);
     expect(cliScore('plan', [3, 3, 3, 3, 3]).status).toBe(0);
+  });
+
+  it('exits 1, not 2, when rubrics.json is truncated or lacks its profile fields', () => {
+    for (const content of ['{"profiles": {', '{"profiles": {}}']) {
+      const root = scriptWithRubricFile(content);
+      try {
+        const result = spawnSync(
+          process.execPath,
+          [join(root, 'scripts', 'rubric-score.mjs'), '--run-dir', runDir, '--profile', 'plan', '--scores', '[4,4,4,4,4]'],
+          { encoding: 'utf8' },
+        );
+        expect(result.status).toBe(1);
+        expect(result.stderr).toContain('rubric config');
+      } finally {
+        rmSync(root, { recursive: true, force: true });
+      }
+    }
+  });
+
+  it('exits 0 for a minimal well-formed rubrics.json, so the malformed cases below fail on their own field', () => {
+    const result = runWithRubrics({
+      criterionMinimum: 3,
+      aggregateTarget: 95,
+      profiles: { plan: { criteria: [{ name: 'Outcome', weight: 100 }] } },
+    });
+    expect(result.status).toBe(0);
+    expect(JSON.parse(result.stdout).verdict).toBe('pass');
+  });
+
+  it.each<[string, unknown]>([
+    ['criteria missing', { plan: {} }],
+    ['criteria empty', { plan: { criteria: [] } }],
+    ['weight missing', { plan: { criteria: [{ name: 'Outcome' }] } }],
+    ['weight zero', { plan: { criteria: [{ name: 'Outcome', weight: 0 }] } }],
+    ['weight a string', { plan: { criteria: [{ name: 'Outcome', weight: '100' }] } }],
+    ['name missing', { plan: { criteria: [{ weight: 100 }] } }],
+    ['name blank', { plan: { criteria: [{ name: ' ', weight: 100 }] } }],
+    ['profiles an array', [{ criteria: [{ name: 'Outcome', weight: 100 }] }]],
+    ['profiles empty', {}],
+  ])('exits 1 when rubrics.json has %s', (_label, profiles) => {
+    const result = runWithRubrics({ criterionMinimum: 3, aggregateTarget: 95, profiles });
+    expect(result.status).toBe(1);
+    expect(result.stdout).toBe('');
+    expect(result.stderr).toContain('malformed rubric config');
   });
 
   it('exits 1 with no stdout when the run dir is an existing file', () => {
@@ -221,11 +318,23 @@ describe('scripts/rubric-score.mjs CLI', () => {
 
 describe('skills/refine/SKILL.md against scripts/rubric-score.mjs', () => {
   const skill = readFileSync(join(REPO, 'skills', 'refine', 'SKILL.md'), 'utf8');
+  const guards = readFileSync(join(REPO, 'skills', 'refine', 'references', 'guards.md'), 'utf8');
   const stepStart = (n: number) => skill.indexOf(`**${n}.`);
   const step0 = skill.slice(stepStart(0), stepStart(1));
   const step2 = skill.slice(stepStart(2), stepStart(3));
   const step3 = skill.slice(stepStart(3), stepStart(4));
   const step4 = skill.slice(stepStart(4), skill.indexOf('## Stop rules'));
+
+  it('keeps run state under getOmcRoot() in SKILL.md and references/guards.md', () => {
+    for (const text of [skill, guards]) {
+      expect(text).toContain('<getOmcRoot()>/artifacts/refine/');
+      expect(text).not.toContain('.omc/artifacts/refine/');
+    }
+  });
+
+  it('documents exit 1 for an unreadable or malformed rubrics.json', () => {
+    expect(step2).toMatch(/unreadable or malformed/);
+  });
 
   it('documents every non-zero exit code the CLI returns', () => {
     const source = readFileSync(SCRIPT, 'utf8');
@@ -265,6 +374,13 @@ describe('skills/refine/SKILL.md against scripts/rubric-score.mjs', () => {
 
   it('describes the prd profile as the four PRD categories only', () => {
     expect(skill).toMatch(/prd[^\n]*four PRD categories/);
+  });
+
+  it('marks the refine, api-design and string-review map rows as manual routes', () => {
+    const map = readFileSync(join(REPO, 'skills', 'map', 'SKILL.md'), 'utf8');
+    for (const name of ['refine', 'api-design', 'string-review']) {
+      expect(map).toContain(`run \`/oh-my-claudecode:${name}\` manually`);
+    }
   });
 
   it('describes the map route row without a frozen rubric', () => {
@@ -322,8 +438,8 @@ describe('skills/refine guards, stop rules and LICENSE', () => {
 
   it('rule 1: git apply accepts an empty diff, and steps 3 and 4 skip the run directory', () => {
     expect(refineGuards).toMatch(/`git apply --binary --allow-empty`/);
-    expect(refineGuards).toMatch(/except paths under `\.omc\/artifacts\/refine\/`/);
-    expect(refineGuards).toMatch(/ignoring `\.omc\/artifacts\/refine\/`/);
+    expect(refineGuards).toMatch(/except paths under `<getOmcRoot\(\)>\/artifacts\/refine\/`/);
+    expect(refineGuards).toMatch(/ignoring `<getOmcRoot\(\)>\/artifacts\/refine\/`/);
   });
 
   it('rule 1: the worktrees of a run are removed except the best copy, whose path and command the report names', () => {

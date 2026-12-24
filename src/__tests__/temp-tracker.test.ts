@@ -23,6 +23,7 @@ import {
   forgetTempPath,
   markTempRewrite,
   readTempTracked,
+  recordTempFile,
   sweepTempCleanup,
   TEMP_CLEANUP_LOG,
   TEMP_CLEANUP_MAX_PER_RUN,
@@ -503,6 +504,17 @@ describe('trackTempFile', () => {
 });
 
 describe('sweepTempCleanup', () => {
+  it('deletes a file tracked with a named category that its name does not give', () => {
+    const file = makeFile('notes.md');
+    const real = realpathSync(file);
+    recordTempFile({ stateDir, sessionId: 'manual', filePath: file, category: 'temp', now: new Date(Date.now() - 8 * DAY_MS) });
+
+    const result = sweepTempCleanup({ stateDir });
+
+    expect(result.deleted).toEqual([real]);
+    expect(existsSync(file)).toBe(false);
+  });
+
   it('keeps the row of a file in another temp folder, and deletes nothing', () => {
     const file = makeFile('test_other_root.py');
     const real = realpathSync(file);
