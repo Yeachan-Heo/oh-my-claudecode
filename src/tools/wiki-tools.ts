@@ -29,12 +29,27 @@ import {
   findMemoryDoc,
   memoryIndexEnabled,
   memoryScopes,
-  openMemoryIndex,
   searchMemoryWiki,
   type MemoryMatchMode,
 } from '../hooks/wiki/memory-index.js';
 import { lintWiki } from '../hooks/wiki/lint.js';
-import type { WikiCategory, WikiIngestResult, WikiRelationInput, WikiPage } from '../hooks/wiki/types.js';
+import { isActivePage, renderIndex } from '../hooks/wiki/storage.js';
+import {
+  runWikiLifecycle,
+  type WikiLifecycleInput,
+} from '../hooks/wiki/lifecycle.js';
+import { historyEnabled } from '../hooks/wiki/history.js';
+import {
+  formatPageHistory,
+  isTimeText,
+  listPageVersions,
+  pagesAt,
+  readPastPage,
+  type WikiPastRead,
+  notRetainedAt,
+  type WikiTimeOptions,
+} from '../hooks/wiki/past-time.js';
+import type { WikiCategory, WikiIngestResult, WikiPage, WikiRelationInput } from '../hooks/wiki/types.js';
 import { basename } from 'node:path';
 import { ToolDefinition } from './types.js';
 
@@ -85,18 +100,38 @@ function searchedSuffix(root: string, pages: number): string {
   return ` (searched ${pages} page${pages === 1 ? '' : 's'} in ${basename(root)}/.omc/wiki)`;
 }
 
-/** Searched-scope suffix for an index search with no hits: the number of indexed wiki pages in the scopes read. */
-async function indexedSuffix(root: string): Promise<string> {
-  const store = await openMemoryIndex(root);
-  try {
-    const scopes = memoryScopes();
-    const count = store.db
-      .prepare(`SELECT COUNT(*) AS n FROM documents WHERE kind = 'wiki' AND scope IN (${scopes.map(() => '?').join(', ')})`)
-      .get(...scopes) as { n: number };
-    return ` (searched ${count.n} indexed wiki page${count.n === 1 ? '' : 's'} in scopes ${scopes.join(', ')})`;
-  } finally {
-    store.close();
+/** Time arguments of the history tool surface (OMC_WIKI_HISTORY=1). */
+interface WikiTimeArgs extends WikiTimeOptions {
+  revision?: number;
+}
+
+/** The error text for time arguments, or null when there are none or they are usable. */
+function timeArgsError(args: WikiTimeArgs): string | null {
+  if (!hasTimeArgs(args)) return null;
+  if (!historyEnabled()) return 'Reads at another time need OMC_WIKI_HISTORY=1 when the MCP server starts.';
+  if (args.revision !== undefined && (args.knownAsOf !== undefined || args.asOf !== undefined)) {
+    return 'revision cannot be combined with knownAsOf or asOf.';
   }
+  for (const value of [args.knownAsOf, args.asOf]) {
+    if (value !== undefined && !isTimeText(value)) return `Not a date: ${value}`;
+  }
+  return null;
+}
+
+function hasTimeArgs(args: WikiTimeArgs): boolean {
+  return args.knownAsOf !== undefined || args.asOf !== undefined || args.revision !== undefined;
+}
+
+/** At a time, the pages whose text the history no longer keeps: a search or a list leaves them out, so it names them. */
+function notRetainedNote(root: string, args: WikiTimeArgs): string {
+  if (!hasTimeArgs(args)) return '';
+  const names = notRetainedAt(root, args);
+  return names.length === 0 ? '' : `\n\nNot retained at this time, so not searched or listed: ${names.join(', ')}.`;
+}
+
+/** Searched-scope suffix for an index search with no hits: the wiki pages that passed the search filter, and the scopes read. */
+function indexedSuffix(searched: number): string {
+  return ` (searched ${searched} indexed wiki page${searched === 1 ? '' : 's'} in scopes ${memoryScopes().join(', ')})`;
 }
 
 // ============================================================================
@@ -240,7 +275,8 @@ export const wikiIngestGraphIndexTool: ToolDefinition<typeof wikiIngestGraphInde
 // ============================================================================
 
 /** Arguments of wiki_query. `mode` is only in the tool surface when OMC_MEMORY_INDEX=1. */
-interface WikiQueryArgs {
+interface WikiQueryArgs extends WikiTimeOptions {
+  includeInactive?: boolean;
   query: string;
   tags?: string[];
   category?: string;
@@ -278,8 +314,16 @@ export const wikiQueryTool: ToolDefinition<{
         };
       }
       const root = resolved.root;
+      const timeError = timeArgsError(args);
+      if (timeError) {
+        return {
+          content: [{ type: 'text' as const, text: `Error querying wiki: ${timeError}` }],
+          isError: true,
+        };
+      }
       // With OMC_MEMORY_INDEX=1 the FTS index answers; null means it is unusable and the keyword search runs.
-      const search = memoryIndexEnabled()
+      // The index holds only the current pages, so a read at another time uses the keyword search.
+      const search = memoryIndexEnabled() && !hasTimeArgs(args) && !args.includeInactive
         ? await searchMemoryWiki(root, args.query, {
           tags: args.tags,
           category: args.category as WikiCategory | undefined,
@@ -307,6 +351,9 @@ export const wikiQueryTool: ToolDefinition<{
           tags: args.tags,
           category: args.category as WikiCategory | undefined,
           limit: args.limit,
+          knownAsOf: args.knownAsOf,
+          asOf: args.asOf,
+          includeInactive: args.includeInactive,
         }).map(m => ({
           filename: m.page.filename,
           title: m.page.frontmatter.title,
@@ -319,11 +366,11 @@ export const wikiQueryTool: ToolDefinition<{
 
       const pausedNote = search?.vectorPaused ? 'vector_paused: true\n\n' : '';
       if (matches.length === 0) {
-        const searched = search ? await indexedSuffix(root) : searchedSuffix(root, listPages(root).length);
+        const searched = search ? indexedSuffix(search.searched) : searchedSuffix(root, listPages(root).length);
         return {
           content: [{
             type: 'text' as const,
-            text: `${pausedNote}No wiki pages match "${args.query}".${searched}`,
+            text: `${pausedNote}No wiki pages match "${args.query}".${searched}${notRetainedNote(root, args)}`,
           }],
         };
       }
@@ -337,7 +384,7 @@ export const wikiQueryTool: ToolDefinition<{
       return {
         content: [{
           type: 'text' as const,
-          text: `## Wiki Query: "${args.query}"\n\n${pausedNote}${matches.length} results:\n\n${results.join('\n\n')}`,
+          text: `## Wiki Query: "${args.query}"\n\n${pausedNote}${matches.length} results:\n\n${results.join('\n\n')}${notRetainedNote(root, args)}`,
         }],
       };
     } catch (error) {
@@ -515,6 +562,12 @@ export const wikiAddTool: ToolDefinition<{
 // wiki_list
 // ============================================================================
 
+/** Arguments of wiki_list. The time arguments are in the tool surface only with OMC_WIKI_HISTORY=1. */
+interface WikiListArgs extends WikiTimeOptions {
+  workingDirectory?: string;
+  includeInactive?: boolean;
+}
+
 export const wikiListTool: ToolDefinition<{
   workingDirectory: z.ZodOptional<z.ZodString>;
 }> = {
@@ -523,7 +576,7 @@ export const wikiListTool: ToolDefinition<{
   schema: {
     workingDirectory: z.string().optional().describe('Working directory (defaults to cwd)'),
   },
-  handler: async (args) => {
+  handler: async (args: WikiListArgs) => {
     try {
       const resolved = resolveWikiRoot(args.workingDirectory);
       if (!resolved.ok) {
@@ -536,6 +589,25 @@ export const wikiListTool: ToolDefinition<{
         };
       }
       const root = resolved.root;
+      const timeError = timeArgsError(args);
+      if (timeError) {
+        return {
+          content: [{ type: 'text' as const, text: `Error listing wiki: ${timeError}` }],
+          isError: true,
+        };
+      }
+      if (hasTimeArgs(args) || args.includeInactive) {
+        // index.md lists the active pages now. A list at another time, or one with inactive pages, renders them here.
+        const asOf = args.knownAsOf ?? new Date().toISOString();
+        const pages = hasTimeArgs(args) ? pagesAt(root, args, Boolean(args.includeInactive)) : readAllPages(root);
+        const visible = args.includeInactive ? pages : pages.filter(isActivePage);
+        const recordText = args.knownAsOf !== undefined ? `as known at ${args.knownAsOf}` : 'as known now';
+        const worldText = args.asOf !== undefined ? `, valid at ${args.asOf}` : '';
+        const heading = hasTimeArgs(args) ? `Pages ${recordText}${worldText}:\n` : '';
+        return {
+          content: [{ type: 'text' as const, text: `${heading}${renderIndex(visible, asOf)}${notRetainedNote(root, args)}` }],
+        };
+      }
       const index = readIndex(root);
 
       if (!index) {
@@ -605,11 +677,17 @@ export const wikiAddIndexTool: ToolDefinition<typeof wikiAddIndexSchema> = {
 // ============================================================================
 
 /** A page as wiki_read shows it: a header with the metadata, then the content. */
+/** With the history switch on, a withdrawn page gives its state and no text, and a superseded page names its successor. */
 function formatPageText(root: string, page: WikiPage): string {
   const fm = page.frontmatter;
+  const lifecycle = historyEnabled() ? fm.lifecycle : undefined;
+  if (lifecycle === 'withdrawn') {
+    return `## ${fm.title}\n**Lifecycle:** withdrawn | **Updated:** ${fm.updated}\n\nThe page is withdrawn and not served. Read an earlier version with knownAsOf.`;
+  }
   const links = resolveStoredLinks(page, linked => readPage(root, linked));
   const header = [
     `## ${fm.title}`,
+    lifecycle === 'superseded' ? `**Lifecycle:** superseded${fm.superseded_by ? ` by ${fm.superseded_by}` : ''}` : '',
     `**Category:** ${fm.category} | **Confidence:** ${fm.confidence} | **Updated:** ${fm.updated}`,
     `**Tags:** ${fm.tags.join(', ')}`,
     links.length > 0 ? `**Links:** ${links.join(', ')}` : '',
@@ -617,6 +695,23 @@ function formatPageText(root: string, page: WikiPage): string {
     '',
   ].filter(Boolean).join('\n');
   return `${header}\n${page.content}`;
+}
+
+/** Arguments of wiki_read. The time arguments are in the tool surface only with OMC_WIKI_HISTORY=1. */
+interface WikiReadArgs extends WikiTimeArgs {
+  page: string;
+  workingDirectory?: string;
+}
+
+/** The verdict, coverage and, for a value verdict, the page as it stood at that time. */
+function formatPastRead(root: string, filename: string, read: WikiPastRead): string {
+  const gaps = read.coverage.gaps.map(gap => gap.reason);
+  const header = [
+    `**Verdict:** ${read.verdict}${read.revision === null ? '' : ` | **Revision:** ${read.revision}`}`,
+    `**Coverage:** ${read.coverage.complete ? 'complete' : `incomplete (${gaps.join(', ')})`}`,
+    read.coverage.summary,
+  ].join('\n');
+  return read.page ? `${header}\n\n${formatPageText(root, read.page)}` : `${header}\n\nPage: ${filename}`;
 }
 
 export const wikiReadTool: ToolDefinition<{
@@ -629,7 +724,7 @@ export const wikiReadTool: ToolDefinition<{
     page: z.string().describe('Page filename or slug (e.g., "auth-architecture" or "auth-architecture.md")'),
     workingDirectory: z.string().optional().describe('Working directory (defaults to cwd)'),
   },
-  handler: async (args) => {
+  handler: async (args: WikiReadArgs) => {
     try {
       const resolved = resolveWikiRoot(args.workingDirectory);
       if (!resolved.ok) {
@@ -642,7 +737,24 @@ export const wikiReadTool: ToolDefinition<{
         };
       }
       const root = resolved.root;
-      const filename = resolvePageReference(root, args.page);
+      const filename = resolvePageReference(root, args.page, hasTimeArgs(args));
+      const timeError = timeArgsError(args);
+      if (timeError) {
+        return {
+          content: [{ type: 'text' as const, text: `Error reading wiki page: ${timeError}` }],
+          isError: true,
+        };
+      }
+      if (hasTimeArgs(args)) {
+        const read = readPastPage(root, filename, args);
+        if (!read) {
+          return {
+            content: [{ type: 'text' as const, text: `Wiki page not found: ${reportedPageName(args.page)}` }],
+            isError: true,
+          };
+        }
+        return { content: [{ type: 'text' as const, text: formatPastRead(root, filename, read) }] };
+      }
       const page = readPage(root, filename);
 
       if (!page) {
@@ -689,7 +801,7 @@ export const wikiReadIndexTool: ToolDefinition<typeof wikiReadIndexSchema> = {
   ...wikiReadTool,
   description: 'Read a wiki page by filename or slug, or any memory item by id (wiki:<slug>, global:<slug>, note:<timestamp>, directive:<timestamp>, notepad:main).',
   schema: wikiReadIndexSchema,
-  handler: async (args: { page?: string; id?: string; workingDirectory?: string }) => {
+  handler: async (args: { page?: string; id?: string; workingDirectory?: string } & WikiTimeArgs) => {
     if (args.id === undefined) {
       if (args.page === undefined) {
         return {
@@ -697,10 +809,19 @@ export const wikiReadIndexTool: ToolDefinition<typeof wikiReadIndexSchema> = {
           isError: true,
         };
       }
-      return wikiReadTool.handler({ page: args.page, workingDirectory: args.workingDirectory });
+      return wikiReadTool.handler({ ...args, page: args.page });
     }
     if (args.id.startsWith('wiki:')) {
-      return wikiReadTool.handler({ page: args.id.slice('wiki:'.length), workingDirectory: args.workingDirectory });
+      return wikiReadTool.handler({ ...args, page: args.id.slice('wiki:'.length) });
+    }
+    if (hasTimeArgs(args)) {
+      return {
+        content: [{
+          type: 'text' as const,
+          text: 'Error reading memory item: time arguments (knownAsOf, asOf, revision) work only with a wiki: id.',
+        }],
+        isError: true,
+      };
     }
     try {
       const resolved = resolveWikiRoot(args.workingDirectory);
@@ -768,12 +889,15 @@ export const wikiLookupTool: ToolDefinition<{
       const root = resolved.root;
       const wanted = args.name.trim().toLowerCase();
       const wantedSlug = wanted.replace(/\.md$/, '');
-      const found = readAllPages(root).filter(page => {
+      const matches = readAllPages(root).filter(page => {
         const fm = page.frontmatter;
         return page.filename.replace(/\.md$/, '').toLowerCase() === wantedSlug
           || fm.title.toLowerCase() === wanted
           || (fm.aliases ?? []).some(alias => alias.toLowerCase() === wanted);
       });
+      // An active page answers the name; an inactive one answers only when no active page does.
+      const active = matches.filter(isActivePage);
+      const found = active.length > 0 ? active : matches;
 
       if (found.length === 0) {
         return {
@@ -878,6 +1002,175 @@ export const wikiDeleteTool: ToolDefinition<{
 // Export all wiki tools
 // ============================================================================
 
+/** Time arguments of wiki_read, wiki_query and wiki_list; in the tool surface only with OMC_WIKI_HISTORY=1. */
+const wikiTimeSchema = {
+  knownAsOf: z.string().max(40).optional().describe('Record time (ISO): read what was recorded at or before this instant'),
+  asOf: z.string().max(40).optional().describe('World time (ISO): whether the version selected by knownAsOf (or the current one) holds then, by its valid_from and valid_until'),
+};
+
+/** wiki_history: the stored versions of a page. Registered only with OMC_WIKI_HISTORY=1. */
+export const wikiHistoryTool: ToolDefinition<{
+  page: z.ZodString;
+  workingDirectory: z.ZodOptional<z.ZodString>;
+}> = {
+  name: 'wiki_history',
+  description: 'List the stored versions of a wiki page: revision, when it was recorded and when the next write replaced it, the operation and request id of that write, and the sha256.',
+  schema: {
+    page: z.string().describe('Page filename or slug (e.g., "auth-architecture" or "auth-architecture.md")'),
+    workingDirectory: z.string().optional().describe('Working directory (defaults to cwd)'),
+  },
+  handler: async (args) => {
+    try {
+      if (!historyEnabled()) {
+        return {
+          content: [{ type: 'text' as const, text: 'Error reading wiki history: needs OMC_WIKI_HISTORY=1 when the MCP server starts.' }],
+          isError: true,
+        };
+      }
+      const resolved = resolveWikiRoot(args.workingDirectory);
+      if (!resolved.ok) {
+        return {
+          content: [{ type: 'text' as const, text: `Error reading wiki history: ${resolved.error.message}` }],
+          isError: true,
+        };
+      }
+      const filename = resolvePageReference(resolved.root, args.page, true);
+      if (/[\\/]|\.\./.test(filename)) {
+        return { content: [{ type: 'text' as const, text: `Wiki page not found: ${args.page}` }], isError: true };
+      }
+      const versions = listPageVersions(resolved.root, filename);
+      if (versions.length === 0) {
+        return {
+          content: [{ type: 'text' as const, text: `Wiki page not found: ${filename}` }],
+          isError: true,
+        };
+      }
+      return { content: [{ type: 'text' as const, text: formatPageHistory(filename, versions) }] };
+    } catch (error) {
+      return {
+        content: [{
+          type: 'text' as const,
+          text: `Error reading wiki history: ${error instanceof Error ? error.message : String(error)}`,
+        }],
+        isError: true,
+      };
+    }
+  },
+};
+
+/** Arguments of wiki_lifecycle as the tool receives them. */
+interface WikiLifecycleArgs {
+  action: 'correct' | 'withdraw' | 'supersede' | 'merge' | 'undo';
+  page?: string;
+  title?: string;
+  content?: string;
+  tags?: string[];
+  category?: string;
+  replaces?: string[];
+  other?: string;
+  target?: string;
+  expectedRevision?: number;
+  requestId: string;
+  reason: string;
+  workingDirectory?: string;
+}
+
+/** The lifecycle request for the arguments of one action; a missing argument is an error. */
+function lifecycleInput(args: WikiLifecycleArgs): WikiLifecycleInput {
+  const need = (value: string | undefined, name: string): string => {
+    if (value === undefined || value === '') throw new Error(`${args.action} needs ${name}`);
+    return value;
+  };
+  const expected = (): number => {
+    if (args.expectedRevision === undefined) throw new Error(`${args.action} needs expectedRevision`);
+    return args.expectedRevision;
+  };
+  const base = { requestId: args.requestId, reason: args.reason };
+  switch (args.action) {
+    case 'correct':
+      return {
+        ...base,
+        action: 'correct',
+        page: need(args.page, 'page'),
+        title: need(args.title, 'title'),
+        content: need(args.content, 'content'),
+        tags: args.tags,
+        category: args.category as WikiCategory | undefined,
+        expectedRevision: expected(),
+      };
+    case 'withdraw':
+      return { ...base, action: 'withdraw', page: need(args.page, 'page'), expectedRevision: expected() };
+    case 'supersede':
+      return { ...base, action: 'supersede', page: need(args.page, 'page'), replaces: args.replaces ?? [], expectedRevision: expected() };
+    case 'merge':
+      return { ...base, action: 'merge', page: need(args.page, 'page'), other: need(args.other, 'other'), expectedRevision: expected() };
+    case 'undo':
+      return { ...base, action: 'undo', target: need(args.target, 'target') };
+  }
+}
+
+/** wiki_lifecycle: correct, withdraw, supersede, merge or undo a page. Registered only with OMC_WIKI_HISTORY=1. */
+export const wikiLifecycleTool: ToolDefinition<{
+  action: z.ZodEnum<['correct', 'withdraw', 'supersede', 'merge', 'undo']>;
+  page: z.ZodOptional<z.ZodString>;
+  title: z.ZodOptional<z.ZodString>;
+  content: z.ZodOptional<z.ZodString>;
+  tags: z.ZodOptional<z.ZodArray<z.ZodString>>;
+  category: z.ZodOptional<z.ZodEnum<typeof WIKI_CATEGORIES>>;
+  replaces: z.ZodOptional<z.ZodArray<z.ZodString>>;
+  other: z.ZodOptional<z.ZodString>;
+  target: z.ZodOptional<z.ZodString>;
+  expectedRevision: z.ZodOptional<z.ZodNumber>;
+  requestId: z.ZodString;
+  reason: z.ZodString;
+  workingDirectory: z.ZodOptional<z.ZodString>;
+}> = {
+  name: 'wiki_lifecycle',
+  description: 'Change a wiki page without losing its history. correct replaces a page with a new one (title, content) and marks the old one superseded. withdraw stops serving a page. supersede makes one page replace up to 25 others. merge archives the page named by other into page and points its links at page. undo reverts an operation given by target. expectedRevision must match the page revision, or nothing is written. Repeating a requestId returns the same receipt.',
+  schema: {
+    action: z.enum(['correct', 'withdraw', 'supersede', 'merge', 'undo']).describe('Operation to run'),
+    page: z.string().optional().describe('Page filename or slug the operation acts on'),
+    title: z.string().max(200).optional().describe('correct: title of the replacement page'),
+    content: z.string().max(50_000).optional().describe('correct: content of the replacement page'),
+    tags: z.array(z.string().max(50)).max(20).optional().describe('correct: tags of the replacement (default: the old page tags)'),
+    category: z.enum(WIKI_CATEGORIES).optional().describe('correct: category of the replacement (default: the old page category)'),
+    replaces: z.array(z.string().max(200)).max(25).optional().describe('supersede: the pages this page replaces (1 to 25)'),
+    other: z.string().max(200).optional().describe('merge: the page archived into page'),
+    target: z.string().max(128).optional().describe('undo: requestId of the operation to revert'),
+    expectedRevision: z.number().int().min(1).optional().describe('Revision the page must have now (correct, withdraw, supersede, merge)'),
+    requestId: z.string().max(128).describe('Unique id of this request; a repeat returns the same receipt'),
+    reason: z.string().max(500).describe('Why the change is made; kept in the receipt and the log'),
+    workingDirectory: z.string().optional().describe('Working directory (defaults to cwd)'),
+  },
+  handler: async (args: WikiLifecycleArgs) => {
+    try {
+      if (!historyEnabled()) {
+        return {
+          content: [{ type: 'text' as const, text: 'Error running wiki lifecycle: needs OMC_WIKI_HISTORY=1 when the MCP server starts.' }],
+          isError: true,
+        };
+      }
+      const resolved = resolveWikiRoot(args.workingDirectory);
+      if (!resolved.ok) {
+        return {
+          content: [{ type: 'text' as const, text: `Error running wiki lifecycle: ${resolved.error.message}` }],
+          isError: true,
+        };
+      }
+      const receipt = runWikiLifecycle(resolved.root, lifecycleInput(args));
+      return { content: [{ type: 'text' as const, text: JSON.stringify(receipt, null, 2) }] };
+    } catch (error) {
+      return {
+        content: [{
+          type: 'text' as const,
+          text: `Error running wiki lifecycle: ${error instanceof Error ? error.message : String(error)}`,
+        }],
+        isError: true,
+      };
+    }
+  },
+};
+
 export const wikiTools = [
   wikiIngestTool,
   wikiQueryTool,
@@ -893,20 +1186,49 @@ export const wikiTools = [
  * With the memory index (OMC_MEMORY_INDEX=1) wiki_query takes a match mode, wiki_add and wiki_ingest take
  * aliases, and wiki_lookup is added.
  */
-export function wikiToolsFor(graphMode: boolean, memoryIndex = false, vectors = false) {
+export function wikiToolsFor(graphMode: boolean, memoryIndex = false, vectors = false, history = false) {
   const base = graphMode
     ? [wikiIngestGraphTool, ...wikiTools.filter(tool => tool !== wikiIngestTool)]
     : wikiTools;
-  if (!memoryIndex) return base;
+  const surface = memoryIndex
+    ? [
+      ...base.map(tool => {
+        if (tool === wikiIngestTool) return wikiIngestIndexTool;
+        if (tool === wikiIngestGraphTool) return wikiIngestGraphIndexTool;
+        if (tool === wikiQueryTool) return wikiQueryIndexToolFor(vectors);
+        if (tool === wikiAddTool) return wikiAddIndexTool;
+        if (tool === wikiReadTool) return wikiReadIndexTool;
+        return tool;
+      }),
+      wikiLookupTool,
+    ]
+    : base;
+  if (!history) return surface;
   return [
-    ...base.map(tool => {
-      if (tool === wikiIngestTool) return wikiIngestIndexTool;
-      if (tool === wikiIngestGraphTool) return wikiIngestGraphIndexTool;
-      if (tool === wikiQueryTool) return wikiQueryIndexToolFor(vectors);
-      if (tool === wikiAddTool) return wikiAddIndexTool;
-      if (tool === wikiReadTool) return wikiReadIndexTool;
+    ...surface.map(tool => {
+      if (tool.name === 'wiki_read') {
+        return {
+          ...tool,
+          schema: {
+            ...tool.schema,
+            ...wikiTimeSchema,
+            revision: z.number().int().min(1).optional().describe('Revision number of the page; not combined with the two times'),
+          },
+        };
+      }
+      if (tool.name === 'wiki_query' || tool.name === 'wiki_list') {
+        return {
+          ...tool,
+          schema: {
+            ...tool.schema,
+            ...wikiTimeSchema,
+            includeInactive: z.boolean().optional().describe('Include superseded and withdrawn pages (default: active pages only)'),
+          },
+        };
+      }
       return tool;
     }),
-    wikiLookupTool,
+    wikiHistoryTool,
+    wikiLifecycleTool,
   ];
 }
