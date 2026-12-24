@@ -11,9 +11,12 @@ import {
   getWikiDir,
   listPages,
   readPage,
+  resolvePageReference,
   updateIndexUnsafe,
   withWikiLock,
 } from '../../hooks/wiki/storage.js';
+import { historyEnabled, unsafePageFilename } from '../../hooks/wiki/history.js';
+import { formatPageHistory, isTimeText, listPageVersions, readPastPage } from '../../hooks/wiki/past-time.js';
 import {
   collectMemoryDocs,
   memoryIndexEnabled,
@@ -216,6 +219,55 @@ export async function memoryForgetCommand(
     }
   });
   for (const line of lines) logger.log(line);
+  return 0;
+}
+
+/**
+ * `omc memory history <slug> [--as-of <time>] [--known-as-of <time>]`: the stored versions of a page;
+ * with a time, the verdict and coverage of the version that answers it. Needs OMC_WIKI_HISTORY=1.
+ */
+export async function memoryHistoryCommand(
+  root: string,
+  slug: string,
+  options: { asOf?: string; knownAsOf?: string },
+  logger: LoggerLike = console,
+): Promise<number> {
+  if (!historyEnabled()) {
+    logger.error('omc memory history needs OMC_WIKI_HISTORY=1');
+    return 1;
+  }
+  // A name with a path part is refused before it is resolved: resolution turns a title into a safe name, so
+  // "../../../x" would read x.md. No history is read for it.
+  if (unsafePageFilename(slug)) {
+    logger.error(`Wiki page not found: ${slug}`);
+    return 1;
+  }
+  // A bare name is the filename of a page or of its stored history first ("my_page" is my_page.md), and a title after that.
+  const named = `${slug}.md`;
+  const filename = resolvePageReference(root, named, true) === named ? named : resolvePageReference(root, slug, true);
+  if (options.asOf === undefined && options.knownAsOf === undefined) {
+    const versions = listPageVersions(root, filename);
+    if (versions.length === 0) {
+      logger.error(`Wiki page not found: ${filename}`);
+      return 1;
+    }
+    logger.log(formatPageHistory(filename, versions));
+    return 0;
+  }
+  for (const value of [options.asOf, options.knownAsOf]) {
+    if (value !== undefined && !isTimeText(value)) {
+      logger.error(`Not a date: ${value}`);
+      return 1;
+    }
+  }
+  const read = readPastPage(root, filename, options);
+  if (!read) {
+    logger.error(`Wiki page not found: ${filename}`);
+    return 1;
+  }
+  logger.log(`**Verdict:** ${read.verdict}${read.revision === null ? '' : ` | **Revision:** ${read.revision}`}`);
+  logger.log(read.coverage.summary);
+  if (read.page) logger.log(read.page.content.trimEnd());
   return 0;
 }
 
