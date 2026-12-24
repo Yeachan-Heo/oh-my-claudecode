@@ -92,7 +92,7 @@ import { capabilitiesCheckCommand, capabilitiesLockCommand } from './commands/ca
 import { tddGuardInitCommand } from './commands/tdd-guard.js';
 import { locksCommand } from './commands/file-claims.js';
 import { acceptPublicBoundaryRulesCommand, publicCheckCommand } from './commands/public-check.js';
-import { secretsCheckCommand } from './commands/secrets.js';
+import { secretsAuditCommand, secretsCheckCommand } from './commands/secrets.js';
 import { buildPolicyCommand } from './commands/policy.js';
 import { hookIntegrityStoreCommand, hookIntegrityVerifyCommand } from './commands/hook-integrity.js';
 import { sessionSearchCommand } from './commands/session-search.js';
@@ -168,9 +168,9 @@ import { teamCommand } from './commands/team.js';
 import { stackCommand } from './commands/stack.js';
 import { ralphthonCommand } from './commands/ralphthon.js';
 import { ultragoalCommand, ULTRAGOAL_HELP } from './commands/ultragoal.js';
-import { extragoalCommand, EXTRAGOAL_HELP } from './commands/extragoal.js';
 import { plansCommand, plansCommandEnabled } from './commands/plans.js';
 import { reviewCommand, reviewHelp } from './commands/review.js';
+import { extragoalCommand, EXTRAGOAL_HELP } from './commands/extragoal.js';
 import { planAttestCommand } from './commands/plan-attest.js';
 import { skillStatesCommand, SKILLS_HELP } from './commands/skill-states.js';
 import {
@@ -2537,21 +2537,29 @@ Examples:
 
 const secretsCmd = program
   .command('secrets')
-  .description('Notification secrets: check for plain-text tokens in the config file');
+  .description('Notification secrets: check for plain-text tokens in the config file, and audit 1Password item decisions');
 
 secretsCmd
   .command('check')
   .description('Report plain-text notification tokens in the config file (values are not printed)')
   .option('--json', 'Output as JSON')
-  .option('--helper', 'Also run the secrets helper once and fail unless it succeeds (needs OMC_SECRETS_HELPER=1)')
+  .option('--helper', 'Also run the secrets helper once and list each secrets.op name with its status (needs OMC_SECRETS_HELPER=1 or OMC_SECRETS_OP=1)')
   .addHelpText('after', `
-Exit codes: 0 clean, 1 plain text found, 2 error.
+Exit codes: 0 clean, 1 plain text found, 2 error or helper failure.
 
 Examples:
   $ omc secrets check
   $ omc secrets check --json --helper`)
   .action((options) => {
     process.exit(secretsCheckCommand(options));
+  });
+
+secretsCmd
+  .command('audit')
+  .description('List the decisions taken for 1Password items (values and references are never recorded)')
+  .option('--op', 'the 1Password item decisions (the only kind audited)')
+  .action((options) => {
+    process.exit(secretsAuditCommand(options));
   });
 
 /**
@@ -3977,6 +3985,8 @@ if (process.env.OMC_GRAPH_WAITS === '1') program.addCommand(gateCommand());
 program.addCommand(toolsCommand());
 program.addCommand(repoRecapCommand());
 program.addCommand(factoryCommand());
+program.addCommand(buildPolicyCommand());
+program.addCommand(secretCommand());
 program.addCommand(webchatCommand());
 program.addCommand(watchCommand());
 program.addCommand(channelCommand());
@@ -3995,7 +4005,6 @@ program.addCommand(a2aCommand());
 program.addCommand(referencesCommand());
 program.addCommand(buildPolicyCommand());
 program.addCommand(remoteCommand());
-program.addCommand(secretCommand());
 program.addCommand(profileCommand());
 program.addCommand(notifyCommand());
 program.addCommand(advisorCommand());

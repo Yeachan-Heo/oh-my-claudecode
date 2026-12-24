@@ -129,6 +129,7 @@ describe('alias-retirement registry', () => {
     // Raised 119 -> 122 canonical when aside, ui-design-qa and import-session
     // shipped as real skill directories; additions, not alias retirements.
     // Raised 123 -> 125 canonical when debate and hook-author shipped as real skill
+    // Raised 160 -> 163 canonical with annotate; additions, not alias retirements.
     // directories; additions, not alias retirements.
     // Raised 125 -> 126 canonical when healthcheck shipped as a real skill
     // directory; addition, not alias retirement.
