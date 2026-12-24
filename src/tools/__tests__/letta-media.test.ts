@@ -17,7 +17,7 @@ import { listJobs } from '../../../scripts/lib/media-jobs.mjs';
 import { LETTA_WAV_MAX_CHARS } from '../tts/providers/letta.js';
 import { getOmcRoot } from '../../lib/worktree-paths.js';
 import { lettaVideoAdapter } from '../../../scripts/lib/media-letta.mjs';
-import { providerChain, readMediaConfig, saveDownload } from '../../../scripts/lib/media-providers.mjs';
+import { providerChain, providerMessage, readMediaConfig, saveDownload } from '../../../scripts/lib/media-providers.mjs';
 
 let projectRoot = '';
 /** A config directory without .omc-config.json: the media settings are the defaults. Read at collection time, so made here. */
@@ -31,6 +31,17 @@ vi.mock('../../lib/worktree-paths.js', async (importOriginal) => {
 vi.mock('../../lib/security-config.js', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../../lib/security-config.js')>();
   return { ...actual, isExternalLLMDisabled: vi.fn(() => false) };
+});
+
+// The download guard looks up the name of a redirect target. cdn.example.com is answered with a public address here, so no DNS
+// query leaves the test.
+vi.mock('node:dns/promises', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('node:dns/promises')>();
+  return {
+    ...actual,
+    lookup: (hostname: string, options: never) =>
+      hostname === 'cdn.example.com' ? Promise.resolve([{ address: '93.184.216.34', family: 4 }]) : actual.lookup(hostname, options),
+  };
 });
 
 const ENV_KEYS = [
@@ -77,6 +88,17 @@ function audioReply(bytes: Buffer, status = 200): Response {
 
 function jsonReply(value: unknown, status = 200): Response {
   return new Response(JSON.stringify(value), { status, headers: { 'content-type': 'application/json' } });
+}
+
+/** A 200 reply whose body is cut off after its first bytes, as a reset connection leaves it. */
+function cutOffReply(): Response {
+  const body = new ReadableStream({
+    start(controller) {
+      controller.enqueue(new TextEncoder().encode('{"status":'));
+      controller.error(new Error('connection reset'));
+    },
+  });
+  return new Response(body, { status: 200, headers: { 'content-type': 'application/json' } });
 }
 
 function timedReply(): Response {
@@ -427,6 +449,25 @@ describe('letta video provider of video_generate', () => {
     const result = await lettaVideoAdapter.poll({ base: BASE, id: 'vid1' }, { env: env() });
 
     expect(result).toEqual({ state: 'failed', error: 'x' });
+  });
+
+  it('keeps a poll whose body is cut off retryable, so a paid video is not failed', async () => {
+    fetchMock.mockResolvedValueOnce(cutOffReply());
+
+    await expect(lettaVideoAdapter.poll({ base: BASE, id: 'vid1' }, { env: env() })).rejects.toMatchObject({ transient: true, paid: true });
+  });
+
+  it('ends a start whose body is cut off as paid and not retryable, so no other provider runs', async () => {
+    fetchMock.mockResolvedValueOnce(cutOffReply());
+
+    await expect(lettaVideoAdapter.start({ kind: 'video', prompt: 'a cat', options: {}, config, env: env() })).rejects.toMatchObject({
+      paid: true,
+      transient: false,
+    });
+  });
+
+  it('masks the Letta key in a provider message', () => {
+    expect(providerMessage(new Error(`bad key ${KEY}`), { LETTA_API_KEY: KEY })).toBe('bad key [redacted]');
   });
 
   it('is refused without LETTA_API_KEY and sends no request', async () => {
