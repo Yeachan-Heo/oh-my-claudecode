@@ -1830,6 +1830,10 @@
       "class": "public"
     },
     {
+      "name": "OMC_WIKI_HISTORY",
+      "class": "public"
+    },
+    {
       "name": "OMC_WORKER_BINARY_ATTEST",
       "class": "public"
     },
