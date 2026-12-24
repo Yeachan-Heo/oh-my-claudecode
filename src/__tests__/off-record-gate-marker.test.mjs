@@ -1,14 +1,20 @@
-// The off-record check of scripts/lib/off-record-gate.mjs with a fake statSync. Windows answers a path under a file with
+// The off-record check of scripts/lib/off-record-gate.mjs with a fake statSync and lstatSync. Windows answers a path under a file with
 // ENOENT, Linux with ENOTDIR, so the ancestor walk for ENOENT only runs on Windows; the fake makes it run everywhere.
-import { statSync } from 'node:fs';
+import { lstatSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
 import { offRecordEverSync, offRecordMarkedSync } from '../../scripts/lib/off-record-gate.mjs';
 
 vi.mock('node:fs', async (importOriginal) => {
   const actual = await importOriginal();
-  return { ...actual, statSync: vi.fn(actual.statSync) };
+  return { ...actual, lstatSync: vi.fn(actual.lstatSync), statSync: vi.fn(actual.statSync) };
 });
+
+// The marker itself is read with lstatSync, its ancestors with statSync: both answer the same.
+function fakeStat(implementation) {
+  lstatSync.mockImplementation(implementation);
+  statSync.mockImplementation(implementation);
+}
 
 const LOG = join('state', 'jev');
 const MARKER = join(LOG, 'off-record', 's1');
@@ -21,7 +27,7 @@ const directory = () => ({ isDirectory: () => true });
 // Stats the paths listed in `entries`; every other path is missing (ENOENT).
 function fakeFs(entries) {
   const known = new Map(entries);
-  statSync.mockImplementation((path) => {
+  fakeStat((path) => {
     const stat = known.get(path);
     if (stat) return stat;
     throw enoent(path);
@@ -59,7 +65,7 @@ describe('off-record: a missing trace or marker under a file (Windows ENOENT)', 
   });
 
   it('counts a marker that cannot be read as present', () => {
-    statSync.mockImplementation((path) => {
+    fakeStat((path) => {
       if (path === MARKER) throw Object.assign(new Error('EACCES: permission denied'), { code: 'EACCES' });
       throw enoent(path);
     });
@@ -71,7 +77,7 @@ describe('off-record: the egress check of a marker that cannot be read', () => {
   const on = { ...env, OMC_OFF_RECORD: '1' };
 
   it('counts a marker that cannot be read (EACCES) as present', () => {
-    statSync.mockImplementation((path) => {
+    fakeStat((path) => {
       if (path === MARKER) throw Object.assign(new Error('EACCES: permission denied'), { code: 'EACCES' });
       throw enoent(path);
     });

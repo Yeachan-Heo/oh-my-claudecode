@@ -42,6 +42,7 @@ Skills are reusable workflow templates that can be invoked via `/oh-my-claudecod
 | File | Skill | Purpose |
 |-----------|-------|---------|
 | `deepinit/SKILL.md` | deepinit | Generate hierarchical AGENTS.md |
+| `design-extract/SKILL.md` | design-extract | User-invoked extraction of design tokens, components and product records from existing code |
 | `research/SKILL.md` | research | Investigate an open question and return grounded, sourced findings |
 | `external-context/SKILL.md` | external-context | Invoke parallel document-specialist agents for external web searches and documentation lookup |
 | `extragoal/SKILL.md` | extragoal | External review gate for a finished branch: a read-only reviewer from another model family judges the diff (user-invoked only) |
@@ -94,6 +95,8 @@ Skills are reusable workflow templates that can be invoked via `/oh-my-claudecod
 | `goal-draft/SKILL.md` | goal-draft | Explicit-only: drafts a `/goal` condition the evaluator can judge, checked by `omc goal check`; the user applies it |
 | `stuck/SKILL.md` | stuck | Read-only diagnosis of stuck Claude Code sessions: evidence, classes, text-only proposals; never signals a process |
 | `graph/SKILL.md` | graph | Deterministic orchestration graph runtime — declarative DAG pipelines with journal-based crash recovery |
+| `graph-design/SKILL.md` | graph-design | Manual interview that designs a graph descriptor, accepted before saving; validates it with `omc graph validate`, never runs it |
+| `test-failures/SKILL.md` | test-failures | Explore a Vitest JSON report's failures through the testreport tools; manual invocation only |
 | `remember/SKILL.md` | remember | Review reusable project knowledge and decide what belongs in project memory, notepad, or durable docs |
 | `self-improve/SKILL.md` | self-improve | Autonomous evolutionary code improvement engine with tournament selection |
 | `wiki/SKILL.md` | wiki | LLM Wiki — persistent markdown knowledge base that compounds across sessions |

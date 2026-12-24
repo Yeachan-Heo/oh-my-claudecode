@@ -77,7 +77,7 @@ function redactValue(value, skip, ctx) {
  * The value that replaces a tool result: for an MCP tool (`mcp__` name) whose result is an object with a `content` array, that array;
  * otherwise the result itself.
  */
-export function replacementValue(toolName, toolResponse) {
+export function maskedValueOf(toolName, toolResponse) {
   const isMcpContent = typeof toolName === 'string' && toolName.startsWith('mcp__') && isObject(toolResponse) && Array.isArray(toolResponse.content);
   return isMcpContent ? toolResponse.content : toolResponse;
 }
@@ -89,7 +89,7 @@ export function replacementValue(toolName, toolResponse) {
  */
 export function redactToolResponse(toolName, toolResponse, { budgetMs = REDACT_BUDGET_MS, literals = [], patterns = true } = {}) {
   const ctx = { deadline: Date.now() + budgetMs, changed: false, unscanned: 0, chars: 0, literals, patterns };
-  const value = redactValue(replacementValue(toolName, toolResponse), false, ctx);
+  const value = redactValue(maskedValueOf(toolName, toolResponse), false, ctx);
   return { changed: ctx.changed, value, unscanned: ctx.unscanned, chars: ctx.chars };
 }
 
@@ -114,7 +114,7 @@ export function withheldToolResponse(toolName, toolResponse, notice) {
     return value;
   };
   try {
-    return hide(replacementValue(toolName, toolResponse), undefined);
+    return hide(maskedValueOf(toolName, toolResponse), undefined);
   } catch {
     return notice;
   }

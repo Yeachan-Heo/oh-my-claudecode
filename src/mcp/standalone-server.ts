@@ -22,19 +22,21 @@ import { terminateActiveGhProcesses } from '../lib/gh-process.js';
 import { stopAllResearchRunners } from '../lib/research-runner.js';
 import { allTools, buildAllTools, buildListToolsResponse, builtinToolNames, getEnabledTools, type ToolDef } from './tool-registry.js';
 import { closeLspOnShutdown } from '../tools/lsp/shutdown.js';
+import { shutdownDebugSessions } from '../tools/debug/session.js';
 import { optInInstructions } from '../tools/opt-in-tools.js';
+import { configureCustomTools, notifyCustomToolsChanged, reloadCustomTools } from '../tools/custom/state.js';
 import { killActiveCodegraphChildren } from '../tools/codegraph-tools.js';
 import { closeAllExtServers, configureExtManager } from './ext-manager.js';
 import { isExtManagerEnabled } from '../installer/mcp-registry.js';
+import { closeAllSkillMcp } from './skill-mcp.js';
 import { isToolGroupEnabled, parseEnabledGroups } from '../../scripts/lib/tool-groups.mjs';
-import { installCrashHandlers } from '../../scripts/lib/crash-log.cjs';
 import { TOOL_CATEGORIES } from '../constants/index.js';
 import { onSshHostsChanged, watchSshHostFiles } from '../lib/ssh-hosts.js';
+import { installCrashHandlers } from '../../scripts/lib/crash-log.cjs';
 import { terminateActiveSshProcesses } from '../tools/ssh-tools.js';
 import { resolveToWorktreeRoot } from '../lib/worktree-paths.js';
 import { registerSessionResources, serverCapabilities, sessionResourcesEnabled } from './session-resources.js';
 import { recordClientCapabilities } from '../secrets/probe.js';
-import { configureCustomTools, notifyCustomToolsChanged, reloadCustomTools } from '../tools/custom/state.js';
 import { killActiveCustomCommands } from '../tools/custom/command-tool.js';
 
 hardenWindowsExeSearch();
@@ -49,8 +51,8 @@ type StandaloneCallToolRequestRegistrar = (
   handler: StandaloneCallToolHandler,
 ) => void;
 
-// Opt-in groups add one instructions line each; the default server sends no instructions.
-const instructions = optInInstructions(process.env);
+// Opt-in groups with a registered tool add one index line naming them; the default server sends no instructions.
+const instructions = optInInstructions(getEnabledTools(process.env.OMC_DISABLE_TOOLS));
 // The ssh group changes its tool description while the server runs (the host list), so it declares listChanged.
 const sshGroupEnabled = isToolGroupEnabled(
   TOOL_CATEGORIES.SSH,
@@ -149,6 +151,7 @@ async function gracefulShutdown(signal: string): Promise<void> {
   const forceExitTimer = setTimeout(() => {
     killActiveCustomCommands();
     killActiveCodegraphChildren();
+    terminateActiveSshProcesses();
     terminateActiveGhProcesses();
     process.exit(1);
   }, 5_000);
@@ -157,7 +160,7 @@ async function gracefulShutdown(signal: string): Promise<void> {
   console.error(`OMC MCP Server: received ${signal}, disconnecting LSP servers...`);
 
   // Before the first await: the Python bridge cleanup can use the whole force-exit budget, and a CodeGraph query
-  // left behind then has lost its deadline with this process.
+  // left behind then has lost its deadline with this process. The ssh children are stopped here for the same reason.
   try {
     killActiveCustomCommands();
     killActiveCodegraphChildren();
@@ -169,6 +172,11 @@ async function gracefulShutdown(signal: string): Promise<void> {
   } catch {
     // Best-effort — do not block exit
   }
+  // A debug adapter started by the debug tool is a child process too; close it with the server. The close runs
+  // alongside the cleanup below, so its disconnect (up to 2 s) does not take the budget of that cleanup.
+  const debugClosed = shutdownDebugSessions().catch(() => {
+    // Best-effort — do not block exit
+  });
   try {
     await cleanupOwnedBridgeSessions();
   } catch {
@@ -190,10 +198,16 @@ async function gracefulShutdown(signal: string): Promise<void> {
     // Best-effort — do not block exit
   }
   try {
+    await closeAllSkillMcp({ final: true });
+  } catch {
+    // Best-effort — do not block exit
+  }
+  try {
     await server.close();
   } catch {
     // Best-effort — MCP transport cleanup
   }
+  await debugClosed;
   terminateActiveGhProcesses();
   process.exit(0);
 }

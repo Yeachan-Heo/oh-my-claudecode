@@ -428,6 +428,20 @@ describe('endpoint shapes and redaction', () => {
   it('rejects a profile with an unknown mode', async () => {
     await expect(loadBrowserProfiles(JSON.stringify({ browser: { profiles: { x: { mode: 'remote' } } } }))).rejects.toThrow(/mode/);
   });
+
+  it('refuses storageState in the project file, which a cloned repository controls, and reads it from the user config', async () => {
+    const text = JSON.stringify({ browser: { profiles: { omc: { storageState: '/tmp/session.json' } } } });
+    await expect(loadBrowserProfiles(text, 'project')).rejects.toThrow(/storageState.*user config/);
+    const user = await loadBrowserProfiles(text, 'user');
+    expect(user.get('omc')).toMatchObject({ storageState: '/tmp/session.json' });
+  });
+
+  it('refuses executablePath in the project file, which a cloned repository controls, and reads it from the user config', async () => {
+    const text = JSON.stringify({ browser: { profiles: { omc: { executablePath: '/tmp/bin/browser' } } } });
+    await expect(loadBrowserProfiles(text, 'project')).rejects.toThrow(/executablePath.*user config/);
+    const user = await loadBrowserProfiles(text, 'user');
+    expect(user.get('omc')).toMatchObject({ executablePath: '/tmp/bin/browser' });
+  });
 });
 
 // Spawns the launcher itself, which refuses below Node.js 22: these suites run where the feature runs.
@@ -559,6 +573,14 @@ describe.runIf(NODE_22_OR_NEWER)('launcher run, enable, disable, doctor', () => 
     const result = launcher(sb, ['doctor'], { CHROME_PATH: join(sb.root, 'absent-chrome') });
     expect(result.status).toBe(1);
     expect(`${result.stdout}${result.stderr}`).toContain('CHROME_PATH is not an executable file');
+  });
+
+  it('doctor fails on an executablePath that is not executable, even when CHROME_PATH points at a working Chrome', () => {
+    const sb = makeSandbox({ chrome: true });
+    writeUserConfig(sb, { browser: { profiles: { omc: { executablePath: join(sb.root, 'absent-chrome') } } } });
+    const result = launcher(sb, ['doctor'], { CHROME_PATH: join(sb.bin, 'chrome') });
+    expect(result.status).toBe(1);
+    expect(`${result.stdout}${result.stderr}`).toContain('fail chrome: executablePath is not an executable file');
   });
 
   it('doctor warns about a SingletonLock symlink whose target is gone', () => {
@@ -1523,6 +1545,34 @@ setInterval(() => {}, 1000);
     await waitFor(() => !isAlive(pid));
   }, 60_000);
 
+  it('starts the browser that the profile executablePath names, not the one on CHROME_PATH', async () => {
+    const sb = makeSandbox({ chrome: false });
+    const marked = (name: string) => `
+const fs = require('fs');
+const path = require('path');
+fs.writeFileSync(path.join(process.env.FAKE_ROOT, '${name}-started.txt'), String(process.pid));
+setInterval(() => {}, 1000);
+`;
+    writeExecutable(join(sb.bin, 'env-chrome'), marked('env'));
+    writeExecutable(join(sb.bin, 'profile-chrome'), marked('profile'));
+    const env = sandboxEnv(sb, { CHROME_PATH: join(sb.bin, 'env-chrome') });
+    const profile = { ...managedProfile('picked'), executablePath: join(sb.bin, 'profile-chrome') };
+    const savedHome = process.env.HOME;
+    process.env.HOME = sb.home;
+    try {
+      await expect(
+        acquireBrowser({ profile, ownerPid: process.pid, env, startTimeoutMs: 500 }),
+      ).rejects.toThrow(/DevTools endpoint/);
+    } finally {
+      process.env.HOME = savedHome;
+    }
+    const pidFile = join(sb.root, 'profile-started.txt');
+    await waitFor(() => existsSync(pidFile));
+    expect(existsSync(join(sb.root, 'env-started.txt'))).toBe(false);
+    const pid = Number(readFileSync(pidFile, 'utf8'));
+    await waitFor(() => !isAlive(pid));
+  }, 60_000);
+
   it('records a starting Chrome before its endpoint answers, so the next session stops it after a SIGKILL', async () => {
     const sb = makeSandbox({ chrome: true });
     writeExecutable(join(sb.bin, 'silent-chrome'), `
@@ -2048,6 +2098,14 @@ describe('browser launcher on Node.js below 22', () => {
     const code = await launcherMain(['disable'], { env: sandboxEnv(sb), cwd: sb.root, nodeVersion: '20.11.0' });
     expect(code).toBe(0);
     expect(readLines(join(sb.root, 'claude-calls.log'))).toEqual([JSON.stringify(['mcp', 'remove', '--scope', 'user', 'omc-browser'])]);
+  });
+});
+
+describe('ws is a development dependency only', () => {
+  it('package.json lists ws under devDependencies, because only the tests import it', () => {
+    const pkg = JSON.parse(readFileSync(join(REPO, 'package.json'), 'utf8'));
+    expect(pkg.dependencies?.ws).toBeUndefined();
+    expect(pkg.devDependencies.ws).toBeDefined();
   });
 });
 

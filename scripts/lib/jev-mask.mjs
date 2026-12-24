@@ -506,7 +506,7 @@ function pairParts(source) {
   }
   return parts;
 }
-export { maskSplitValues };
+export { maskSplitValues, SPLIT_BREAK };
 
 // The spellings of a path with a drive letter that name one place: "C:/x" as Windows writes it, "/c/x" as Git Bash
 // writes it and "/mnt/c/x" under WSL. The input is a path normalized as the path mask normalizes it (single slashes, none
