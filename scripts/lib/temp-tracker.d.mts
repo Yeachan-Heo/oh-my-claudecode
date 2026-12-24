@@ -15,6 +15,8 @@ export interface TempEntry {
   sessionId: string;
   // The temp folder the file was classified under when tracked; absent on rows written before it was recorded.
   tmpRoot?: string;
+  // Set when the caller named the category (`omc tmp track`), which then replaces the file-name rule.
+  namedCategory?: true;
   dev?: number;
   birthtimeMs?: number;
   mtimeMs?: number;
@@ -53,6 +55,17 @@ export declare function readTempTracked(file: string): TempTrackedFile;
 
 export declare function writeTempTracked(file: string, data: { endedAt?: string | null; entries: TempEntry[] }): void;
 
+export declare function recordTempFile(options: {
+  stateDir: string;
+  sessionId: string;
+  filePath: string;
+  tmpRoot?: string;
+  scratchpadDir?: string;
+  projectDir?: string;
+  category?: string;
+  now?: Date;
+}): { ok: true; added: boolean; refreshed: boolean; path: string } | { ok: false; rule: string };
+
 export declare function trackTempFile(options: {
   stateDir: string;
   sessionId: string;
@@ -76,6 +89,22 @@ export declare function sweepTempCleanup(options: {
 
 export declare function forgetTempPath(options: { stateDir: string; filePath: string }): number;
 
+export declare function listDeepCandidates(options: { stateDir: string; tmpRoot?: string; now?: Date }): {
+  dirs: string[];
+  files: string[];
+};
+
+export declare function previewDeepCandidates(options: { stateDir: string; tmpRoot?: string; now?: Date }): {
+  dirs: string[];
+  files: string[];
+};
+
+export declare function deleteDeepCandidates(options: {
+  stateDir: string;
+  dirs: string[];
+  files: string[];
+  now?: Date;
+}): string[];
 export declare function markTempRewrite(options: {
   stateDir: string;
   sessionId: string;
