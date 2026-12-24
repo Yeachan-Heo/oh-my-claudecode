@@ -1093,6 +1093,14 @@ store_add(path="docs", label="docs")
 store_add(url="https://example.com/notes.md", label="notes")
 ```
 
+#### `sandbox_run` with `source`
+
+With `OMC_STORED_SOURCE=1` set when the server starts, `sandbox_run` takes `source`, a saved result that the program reads from the file named by `OMC_SOURCE`: `sha:<sha>` (an output named by its `sha`, of a run or of a compressed tool result), `doc:<label>` (the documents that `store_add` indexed under the label: for each path its newest version, oldest first, each without its `[path]` line; several documents follow one another, one newline apart, so a label with one document gives that document as it is, e.g. JSON or CSV) or `agent:<id>` (the saved report of a subagent; needs `OMC_AGENT_RESULT=1`; a report that was cut when it was saved is refused). The file is read-only and is removed after the run; only the program's output comes back. A source is limited to 64 MiB in UTF-8 bytes; `OMC_STORED_SOURCE_MAX_BYTES` sets another limit. The sources are read from the project of the server only.
+
+```
+sandbox_run(language="bash", code='grep -c "^ERR" "$OMC_SOURCE"', source="sha:78cfb852edf4")
+```
+
 ---
 
 ## Desktop
