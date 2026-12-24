@@ -421,6 +421,12 @@ describe('public boundary lock: sandbox runs', () => {
     expect(reasonOf(runHook(SANDBOX_RUN, call, lockEnv(), true))).toContain('rules-changed');
   });
 
+  it('denies a github_publish write with rules-changed when the session has no snapshot', () => {
+    writeRules({ orgMarkers: [] });
+    const input = { action: 'create_comment', issueNumber: 1, body: 'see docs' };
+    expect(reasonOf(runHook('mcp__plugin_oh-my-claudecode_t__github_publish', input, lockEnv(), true))).toContain('rules-changed');
+  });
+
   it('allows a sandbox_batch of plain commands under the lock when the snapshot matches', () => {
     writeRules({ orgMarkers: [] });
     startSession();
