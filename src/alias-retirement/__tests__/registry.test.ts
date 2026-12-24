@@ -156,12 +156,12 @@ describe('alias-retirement registry', () => {
     // Raised 152 -> 154 canonical when agent-reproduce-align and
     // agent-reproduce-feature shipped as real skill directories; this is an addition,
     // not an alias retirement.
-    // Raised 154 -> 160 canonical when computer-use, repo-recap,
+    // Raised 154 -> 163 canonical when computer-use, repo-recap,
     // semantic-grep-install, stuck, mobile-qa and team-report shipped as real skill
     // directories; additions, not alias retirements.
-    // Raised 160 -> 161 canonical when docs-audit shipped as a real skill
+    // Raised 163 -> 164 canonical when docs-audit shipped as a real skill
     // directory; an addition, not an alias retirement.
-    // Raised 161 -> 162 canonical when figma shipped as a real skill
+    // Raised 164 -> 165 canonical when figma shipped as a real skill
     // directory; an addition, not an alias retirement.
     // Raised 160 -> 162 canonical when eval-integrity and moonshot shipped as real
     // skill directories; additions, not alias retirements.
