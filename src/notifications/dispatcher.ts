@@ -43,6 +43,7 @@ import {
   sendText as sendFeishuText,
 } from "./feishu.js";
 import {
+  drainAfterSuccess,
   isAcceptedWebhookUrl,
   outboxEnabled,
   postDelivery,
@@ -940,6 +941,7 @@ export async function sendWebhook(
     }
   }
   const requestId = randomUUID();
+  const createdAt = new Date().toISOString();
   const body = {
     event: payload.event,
     session_id: payload.sessionId,
@@ -968,6 +970,7 @@ export async function sendWebhook(
           method,
           headers: { ...config.headers },
           body,
+          createdAt,
           secret,
         })
       : await fetch(config.url, {
@@ -979,7 +982,7 @@ export async function sendWebhook(
 
     if (!response.ok) {
       if (outbox && shouldQueueWebhookStatus(response.status)) {
-        queueWebhook(requestId, config, body);
+        queueWebhook(requestId, config, body, createdAt);
       }
       return {
         platform: "webhook",
@@ -988,9 +991,10 @@ export async function sendWebhook(
       };
     }
 
+    if (outbox) drainAfterSuccess();
     return { platform: "webhook", success: true };
   } catch (error) {
-    if (outbox) queueWebhook(requestId, config, body);
+    if (outbox) queueWebhook(requestId, config, body, createdAt);
     return {
       platform: "webhook",
       success: false,
@@ -999,22 +1003,27 @@ export async function sendWebhook(
   }
 }
 
-/** Failures worth a later retry: 401, 403 and 5xx. Other 4xx answers would fail again. */
+/** Failures worth a later retry: 401, 403, 408, 429 and 5xx. Other 4xx answers would fail again. */
 function shouldQueueWebhookStatus(status: number): boolean {
-  return status === 401 || status === 403 || status >= 500;
+  return status === 401 || status === 403 || status === 408 || status === 429 || status >= 500;
 }
 
 function queueWebhook(
   requestId: string,
   config: WebhookNotificationConfig,
   body: Record<string, unknown>,
+  createdAt: string,
 ): void {
   if (config.retry === false) return;
+  // Custom headers may carry credentials, so the queue never stores them (see outbox.ts). A
+  // delivery queued without them would be refused on every try and expire silently.
+  if (config.headers !== undefined && Object.keys(config.headers).length > 0) return;
   queueDelivery(requestId, {
     kind: "notify",
     url: config.url,
     method: config.method === "PUT" ? "PUT" : "POST",
     secretEnv: config.secretEnv ?? null,
+    createdAt,
     body,
   });
 }

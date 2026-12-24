@@ -1,6 +1,6 @@
 import { describe, it, expect, beforeEach, afterEach } from "vitest";
 import { execFileSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -30,6 +30,19 @@ function git(cwd: string, ...args: string[]): string {
 }
 
 describe("reviewVerdictOf", () => {
+  const SWITCH = "OMC_SUBAGENT_REPORT_STRICT";
+  let previous: string | undefined;
+
+  beforeEach(() => {
+    previous = process.env[SWITCH];
+    delete process.env[SWITCH];
+  });
+
+  afterEach(() => {
+    if (previous === undefined) delete process.env[SWITCH];
+    else process.env[SWITCH] = previous;
+  });
+
   it("reads the last architectStatus line of the architect report", () => {
     expect(reviewVerdictOf("architect", "architectStatus: WATCH\nlater text\narchitectStatus: CLEAR")).toBe("CLEAR");
   });
@@ -40,6 +53,39 @@ describe("reviewVerdictOf", () => {
 
   it("reads the VERDICT marker of the critic report", () => {
     expect(reviewVerdictOf("critic", "**VERDICT: REJECT**\nthe plan has gaps")).toBe("REJECT");
+  });
+
+  it("keeps the dev reading when the switch is unset: the last VERDICT match anywhere in the report", () => {
+    expect(reviewVerdictOf("critic", "**VERDICT: REJECT**\nVERDICT: APPROVE")).toBe("APPROVE");
+    expect(reviewVerdictOf("critic", "Overall the VERDICT: APPROVE holds.")).toBe("APPROVE");
+  });
+
+  describe("with OMC_SUBAGENT_REPORT_STRICT=1", () => {
+    beforeEach(() => {
+      process.env[SWITCH] = "1";
+    });
+
+    it("reads the critic verdict only from a line that starts with the VERDICT marker", () => {
+      expect(reviewVerdictOf("critic", "**VERDICT: REJECT**\n\n**Critical Findings**:\n1. Cannot grant VERDICT: APPROVE until the auth bypass is fixed.")).toBe("REJECT");
+      expect(reviewVerdictOf("critic", "**VERDICT: REJECT**\nNote: not VERDICT: APPROVED")).toBe("REJECT");
+      expect(reviewVerdictOf("critic", "**VERDICT: REJECT**\nReference: VERDICT: APPROVE_BLOCKED")).toBe("REJECT");
+    });
+
+    it("does not read a longer word as the critic verdict, even on a line of its own", () => {
+      expect(reviewVerdictOf("critic", "VERDICT: APPROVED")).toBeNull();
+      expect(reviewVerdictOf("critic", "**VERDICT: APPROVE_BLOCKED**")).toBeNull();
+    });
+
+    it("reads the first critic verdict line, so a wrapped line later in the report cannot overwrite it", () => {
+      expect(reviewVerdictOf("critic", "**VERDICT: REJECT**\nThe reviewer wrote the sentence so that\nVERDICT: APPROVE cannot be granted.")).toBe("REJECT");
+      expect(reviewVerdictOf("critic", "**VERDICT: REJECT**\nVERDICT: APPROVE_BLOCKED\nVERDICT: APPROVED")).toBe("REJECT");
+    });
+
+    it("reads a critic verdict line with a list, quote or heading prefix", () => {
+      expect(reviewVerdictOf("critic", "- **VERDICT: REJECT**\nthe plan has gaps")).toBe("REJECT");
+      expect(reviewVerdictOf("critic", "> VERDICT: ITERATE\nthe plan has gaps")).toBe("ITERATE");
+      expect(reviewVerdictOf("critic", "## VERDICT: APPROVE\nthe plan is sound")).toBe("APPROVE");
+    });
   });
 
   it("reads the first line under the last Recommendation heading of the code-reviewer report", () => {
@@ -175,6 +221,36 @@ describe("review records written by SubagentStop", () => {
     expect(record).toMatchObject({ dirtyHash: null, valid: false, invalidReason: "no_binding" });
     const agent = readTrackingState(repo, SESSION).agents.find((a) => a.agent_id === "ag-arch");
     expect(agent?.status).toBe("completed");
+  });
+
+  it("keeps review records aligned when start, stop and the reader run from a git subdirectory", () => {
+    const subdir = join(repo, "docs");
+    mkdirSync(subdir);
+    processSubagentStart({
+      session_id: SESSION,
+      transcript_path: "",
+      cwd: subdir,
+      permission_mode: "default",
+      hook_event_name: "SubagentStart",
+      agent_id: "ag-sub",
+      agent_type: ARCHITECT,
+      prompt: "review the change",
+    });
+    processSubagentStop({
+      session_id: SESSION,
+      transcript_path: "",
+      cwd: subdir,
+      permission_mode: "default",
+      hook_event_name: "SubagentStop",
+      agent_id: "ag-sub",
+      agent_type: ARCHITECT,
+      last_assistant_message: ARCHITECT_BLOCK,
+    });
+
+    const [record] = readReviewRecords(subdir);
+    expect(record).toMatchObject({ agent_id: "ag-sub", verdict: "BLOCK" });
+    expect(existsSync(join(repo, ".omc", "ultragoal", "review-records.jsonl"))).toBe(true);
+    expect(existsSync(join(subdir, ".omc", "ultragoal", "review-records.jsonl"))).toBe(false);
   });
 
   it("takes the agent type from the tracked state when the stop carries none", () => {

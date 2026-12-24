@@ -1,8 +1,9 @@
 import { afterEach, describe, expect, it } from 'vitest';
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { finalizeRun } from '../../cli/commands/finalize.js';
 import { checkpointUltragoal, createUltragoalPlan, startNextUltragoal } from '../artifacts.js';
 // @ts-expect-error the finalize core is a standalone hook-safe JavaScript module
 import { repoState } from '../../../scripts/lib/finalize-receipts.mjs';
@@ -58,6 +59,25 @@ async function completeFinalGoal(cwd: string): Promise<void> {
     qualityGate: cleanQualityGate(),
   });
 }
+
+describe('ultragoal checkpoint from a subdirectory of the repository', () => {
+  it('reads the finalize receipts of the repository and records its review there', async () => {
+    const cwd = await repoWithFinalGoal();
+    mkdirSync(join(cwd, '.claude'), { recursive: true });
+    writeFileSync(join(cwd, '.claude', 'omc.jsonc'), JSON.stringify({ finalize: { commands: [{ name: 'unit', run: 'true', lane: 'unit' }] } }));
+    execFileSync('git', ['add', '.claude/omc.jsonc'], { cwd });
+    execFileSync('git', ['commit', '-q', '-m', 'finalize section'], { cwd, env: { ...process.env, ...GIT_ENV } });
+    expect(await finalizeRun({ cwd, out: () => undefined })).toBe(0);
+    const sub = join(cwd, 'packages', 'app');
+    mkdirSync(sub, { recursive: true });
+    process.env.OMC_FINALIZE = '1';
+    await completeFinalGoal(sub);
+    const review = JSON.parse(readFileSync(reviewFile(cwd), 'utf8'));
+    const head = execFileSync('git', ['rev-parse', 'HEAD'], { cwd, encoding: 'utf8' }).trim();
+    expect(review).toMatchObject({ head, verdict: 'APPROVE', source: 'ultragoal-checkpoint' });
+    expect(existsSync(join(sub, '.omc'))).toBe(false);
+  });
+});
 
 describe('ultragoal checkpoint review receipt', () => {
   it('a clean final checkpoint records an APPROVE review for HEAD when OMC_FINALIZE is on', async () => {

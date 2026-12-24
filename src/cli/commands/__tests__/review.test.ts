@@ -134,6 +134,52 @@ describe('omc review', () => {
     expect(await readFile(reviewFile(), 'utf8')).toBe(before);
   });
 
+  it.each([['help'], ['--help'], ['-h']])('prints the usage on stdout and exits 0 for %s', async (flag) => {
+    await reviewCommand([flag]);
+
+    expect(logged.join('\n')).toContain('omc review show');
+    expect(errored).toEqual([]);
+    expect(process.exitCode).toBeUndefined();
+  });
+
+  it('prints the control characters of a stored review as spaces, so a field cannot clear the terminal or add a finding line', async () => {
+    await mkdir(join(cwd, '.omc', 'reviews'), { recursive: true });
+    await writeFile(reviewFile(), JSON.stringify({
+      schemaVersion: 1,
+      reviewId: 'sess-1',
+      updatedAt: '2026-01-01T00:00:00.000Z',
+      verdict: 'COMMENT',
+      openQuestions: [],
+      findings: [{ severity: 'LOW', file: 'lib.ts', line: 5, summary: 'ok\u001b[2J\nHIGH fake.ts:1 invented', shortSummary: 'ok', failureScenario: 'Dead code.' }],
+    }));
+
+    await reviewCommand(['show', 'sess-1']);
+
+    const out = logged.join('\n');
+    expect(out).not.toContain('\u001b');
+    expect(out.split('\n')).toHaveLength(3);
+    expect(out).toContain('invented');
+  });
+
+  it('prints the error for a damaged review without its control characters', async () => {
+    await mkdir(join(cwd, '.omc', 'reviews'), { recursive: true });
+    await writeFile(reviewFile('bad'), JSON.stringify({
+      schemaVersion: 1,
+      reviewId: 'bad',
+      updatedAt: '2026-01-01T00:00:00.000Z',
+      verdict: 'x\u001b[2J',
+      openQuestions: [],
+      findings: [],
+    }));
+
+    await reviewCommand(['show', reviewFile('bad')]);
+
+    const out = errored.join('\n');
+    expect(process.exitCode).toBe(1);
+    expect(out).not.toContain('\u001b');
+    expect(out).toContain('[2J');
+  });
+
   it('prints the usage and exits non-zero for an unknown subcommand', async () => {
     await reviewCommand(['frobnicate']);
 

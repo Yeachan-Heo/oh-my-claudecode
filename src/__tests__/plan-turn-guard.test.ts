@@ -235,4 +235,13 @@ describe('plan-mode turn guard (OMC_PLAN_TURN_GUARD=1)', () => {
     }
     expect(readState()).toMatchObject({ blocks: 0 });
   });
+
+  it('does not block and leaves a stale state unchanged while the switch is off', () => {
+    resetState();
+    promptHook('turn-11', 'add caching to the API');
+    const before = readFileSync(planTurnFiles(stateDir)[0], 'utf8');
+    expect(stopHook('turn-11', {}, 'plan', false)).toEqual({ suppressOutput: true });
+    toolHook('turn-11', 'Read', {}, false);
+    expect(readFileSync(planTurnFiles(stateDir)[0], 'utf8')).toBe(before);
+  });
 });

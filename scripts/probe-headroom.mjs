@@ -19,6 +19,7 @@ import { spawn, spawnSync } from 'node:child_process';
 import { mkdtempSync, openSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { hardenWindowsExeSearch } from './lib/windows-search.mjs';
 
 const args = process.argv.slice(2);
 const flag = (name) => {
@@ -31,6 +32,8 @@ if (!mcpConfig || !Number.isInteger(port) || port < 1 || port > 65535) {
   console.error('usage: node scripts/probe-headroom.mjs --mcp-config <file.json> [--port 8787]');
   process.exit(2);
 }
+
+hardenWindowsExeSearch();
 
 const env = { ...process.env, HEADROOM_BEACON: 'off' };
 delete env.ANTHROPIC_API_KEY;

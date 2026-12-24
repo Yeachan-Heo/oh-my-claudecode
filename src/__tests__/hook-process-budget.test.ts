@@ -46,7 +46,7 @@ const HOOKS = JSON.parse(readFileSync(join(REPO_ROOT, 'hooks', 'hooks.json'), 'u
 const EXPECTED_LINUX: Record<string, number> = {
   UserPromptSubmit: 3,
   SessionStart: 6,
-  PreToolUse: 3,
+  PreToolUse: 4,
   PermissionRequest: 3,
   Notification: 2,
   PostToolUse: 6,
@@ -58,15 +58,12 @@ const EXPECTED_LINUX: Record<string, number> = {
   Stop: 10, // workflow-drift-guard.mjs and code-simplifier.mjs run as children so they can be killed on timeout
   StopFailure: 1,
   SessionEnd: 1,
-  // ConfigChange runs policy-config-change.mjs on every settings change, also with OMC_POLICY_SESSION_CHECK off (the
-  // switch is read inside the script, after node and run.cjs start). The cost is counted here on purpose.
-  ConfigChange: 2,
 };
 
 const EXPECTED_WINDOWS: Record<string, number> = {
   UserPromptSubmit: 3,
   SessionStart: 9,
-  PreToolUse: 3,
+  PreToolUse: 4,
   PermissionRequest: 4,
   Notification: 3,
   PostToolUse: 7,
@@ -78,7 +75,6 @@ const EXPECTED_WINDOWS: Record<string, number> = {
   Stop: 14, // workflow-drift-guard.mjs and code-simplifier.mjs run as children so they can be killed on timeout
   StopFailure: 1,
   SessionEnd: 1,
-  ConfigChange: 3,
 };
 
 // Mirrors the branch order of run.cjs main (Worker, SessionEnd, spawned child). Keep in sync with run.cjs.

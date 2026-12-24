@@ -1,12 +1,12 @@
 /**
  * Remote observation capture (OMC_OBS_REMOTE=1): a captured event is queued as a
- * kind "observation" delivery and, once the relay is up, stored by the relay
- * exactly once even when the same delivery is sent again.
+ * kind "observation" delivery. The relay refuses observations (nothing reads them
+ * yet) with 422, so the sender removes the refused delivery and does not retry it.
  */
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { createServer, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
-import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { drainOutbox, outboxRoot, queueObservation } from "../outbox.js";
@@ -63,7 +63,7 @@ describe("remote observation capture", () => {
     rmSync(home, { recursive: true, force: true });
   });
 
-  it("queues the event as kind observation while the relay is down, then stores it once", async () => {
+  it("queues the event as kind observation while the relay is down, then the relay refuses it and the sender removes it", async () => {
     const port = await reservePort();
     const env = {
       OMC_OBS_REMOTE: "1",
@@ -73,25 +73,21 @@ describe("remote observation capture", () => {
     };
 
     expect(queueObservation(event, env)).toBe(true);
-    const [file] = queuedFiles();
     expect(queuedFiles()).toHaveLength(1);
+    const [file] = queuedFiles();
     const queued = JSON.parse(readFileSync(join(outboxRoot(), file), "utf8"));
     expect(queued.kind).toBe("observation");
 
-    const stored: unknown[] = [];
-    relay = createRelayServer({ secret: SECRET, storeObservation: (stored_event) => stored.push(stored_event) });
+    relay = createRelayServer({ secret: SECRET });
     await new Promise<void>((resolve) => relay?.listen(port, "127.0.0.1", () => resolve()));
 
-    const saved = readFileSync(join(outboxRoot(), file), "utf8");
     const report = await drainOutbox();
-    expect(report).toMatchObject({ sent: 1, pending: 0 });
-    expect(stored).toEqual([event]);
-
-    // The same delivery sent again is acknowledged as a duplicate and not stored twice.
-    writeFileSync(join(outboxRoot(), file), saved);
-    await drainOutbox();
-    expect(stored).toHaveLength(1);
+    expect(report).toMatchObject({ sent: 0, corrupt: 0, refused: 1, pending: 0 });
     expect(queuedFiles()).toHaveLength(0);
+    expect(existsSync(join(outboxRoot(), "corrupt"))).toBe(false);
+
+    // A refused delivery is not retried: the next drain has nothing to send.
+    expect(await drainOutbox()).toMatchObject({ sent: 0, corrupt: 0, refused: 0, pending: 0 });
   });
 
   it("queues nothing when the switch is off or the URL is not loopback http or https", () => {

@@ -23,6 +23,7 @@ const { createHash } = require('node:crypto');
 const { lstatSync, readFileSync, realpathSync, statSync } = require('node:fs');
 const { spawnSync } = require('node:child_process');
 const nodePath = require('node:path');
+const { maskCredentialShapes } = require('./redact.cjs');
 const { basename, join, posix: posixPath, relative, win32: win32Path } = nodePath;
 const { guardConfig } = require('../provider-bash-guard.cjs');
 const { pathWithin } = require('./pathform.cjs');
@@ -232,7 +233,7 @@ function diffHeaderName(line) {
   return header ? gitPathName(header[2]).replace(/^b\//, '') : '';
 }
 
-// Parsing the output of `git diff <base>`: returns [{ file, deleted, binary, header, hunks: [{ header, newStart, lines: [{sign, text}] }] }].
+// Parsing the output of `git diff <base>`: returns [{ file, deleted, binary, header, hunks: [{ header, oldStart, newStart, lines: [{sign, text}] }] }].
 // `header` holds the rows before the first hunk (the `diff --git` row and the mode, new file and index rows): the whole content of a
 // file without hunks, such as a mode-only change or an empty file.
 // The `+++` headers are recognised only outside a hunk (a diff row `+++ ...` as the content of an added line does not
@@ -260,24 +261,43 @@ function parseDiff(text) {
     if (renamed) { current.file = gitPathName(renamed[1]); continue; }
     if (hunk === null && line.startsWith('+++ ')) { current.file = gitPathName(line.slice(4)).replace(/^b\//, ''); continue; }
     if (line.startsWith('Binary files ') && line.endsWith(' differ')) { current.binary = true; continue; }
-    const h = /^@@ -\d+(?:,\d+)? \+(\d+)(?:,\d+)? @@/.exec(line);
-    if (h) { hunk = { header: line, newStart: Number(h[1]), lines: [] }; current.hunks.push(hunk); continue; }
+    const h = /^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@/.exec(line);
+    if (h) { hunk = { header: line, oldStart: Number(h[1]), newStart: Number(h[2]), lines: [] }; current.hunks.push(hunk); continue; }
     if (hunk && /^[ +\-]/.test(line)) { hunk.lines.push({ sign: line[0], text: line.slice(1) }); continue; }
     if (hunk && line.startsWith('\\')) continue; // `\ No newline at end of file`: no number and no shown entry
   }
   return files;
 }
 
+// The suffixes the builder appends to the name of a section header, by kind of section.
+const SECTION_SUFFIX = {
+  file: / \((?:untracked, )?\d+ lines?\)$/,
+  'diff file': / \((?:deleted|trimmed to the input budget)\)$/,
+};
+// The file of a section header `=== <kind> <name> ===`. Without the names of the input the suffix is taken off, as it always was.
+// With them, a name the input has is kept whole, so a file named `notes (deleted)` is its own file; a header that fits two of the
+// input's files (`notes` deleted, `notes (deleted)` not) gives no key, so its lines are not shown to the citation check.
+function sectionFile(kind, raw, files) {
+  const bare = raw.replace(SECTION_SUFFIX[kind], '');
+  if (!files) return bare;
+  const whole = files.includes(raw);
+  const stripped = bare !== raw && files.includes(bare);
+  if (whole && stripped) return null;
+  if (whole) return raw;
+  if (stripped) return bare;
+  return null;
+}
+
 // Line numbers actually present in the finished prompt (after the hard trimming): parsing the section headers
 // `=== file <name> ===` and `=== diff file <name> ===` and the rows `number<TAB>`. The hard cap trims the middle of the
 // prompt, so a shown list counted before trimming would name lines the advisor did not see; meta.shown counted from the
-// finished prompt always matches what was embedded.
-function shownFromPrompt(prompt) {
+// finished prompt always matches what was embedded. `files` is the list of the input's files (see sectionFile).
+function shownFromPrompt(prompt, files) {
   const map = Object.create(null); // keyed by file names from the prompt: no prototype, so a file named constructor or __proto__ is an entry of its own
   let current = null;
   for (const line of String(prompt).split('\n')) {
-    const m = /^=== (?:file|diff file) (.+?)(?: \([^)]*\))? ===$/.exec(line);
-    if (m) { current = m[1]; continue; }
+    const m = /^=== (file|diff file) (.+) ===$/.exec(line);
+    if (m) { current = sectionFile(m[1], m[2], files); continue; }
     if (!current) continue;
     const n = /^(\d+)\t/.exec(line);
     if (n) map[current] = [...(map[current] ?? []), Number(n[1])];
@@ -303,8 +323,15 @@ function embedFile(content, capChars) {
   return { lines, shown, trimmed, lineCount: rows.length };
 }
 
+// A file without hunks (a mode-only change, an empty file, an empty deletion) has no content line in the diff. Its header rows are
+// embedded and followed by a numbered row, so the file has a line that a citation can name: line 1.
+function headerOnlyFile(wp) {
+  return { lines: [...wp.header, '1\t[no content lines in the diff]'], shownNumbers: [1], trimmed: false };
+}
+
 // Embedding the diff of one file: hunk headers, numbered lines of the new file (`number<TAB>+code`), old lines (`-code`)
-// without a number, markers for numbering gaps between hunks, trimming on whole lines to the character cap.
+// without a number, markers for numbering gaps between hunks, trimming on whole lines to the character cap. The lines of a
+// deleted file have only the old side: they carry their old numbers, so a citation can name them.
 function embedDiffFile(wp, capChars) {
   if (wp.binary) return { lines: ['[binary file; content not embedded]'], shownNumbers: [], trimmed: false };
   const cap = capChars - MARKER_RESERVE;
@@ -322,12 +349,12 @@ function embedDiffFile(wp, capChars) {
     if (used + h.header.length + 1 > cap) { trimmed = true; stop = true; break; }
     lines.push(h.header);
     used += h.header.length + 1;
-    let nr = h.newStart;
+    let nr = wp.deleted ? h.oldStart : h.newStart;
     for (const l of h.lines) {
-      const hasNumber = l.sign === ' ' || l.sign === '+';
+      const hasNumber = wp.deleted ? l.sign === '-' : l.sign === ' ' || l.sign === '+';
       const w = l.text.length + (hasNumber ? String(nr).length + 1 : 0) + 1;
       if (used + w > cap) { trimmed = true; stop = true; break; }
-      if (l.sign === '-') { lines.push(`-${l.text}`); used += w; continue; }
+      if (!hasNumber) { lines.push(`-${l.text}`); used += w; continue; }
       lines.push(`${nr}\t${l.sign}${l.text}`);
       shownNumbers.push(nr);
       previous = nr;
@@ -418,10 +445,12 @@ function buildInput({ env, question, planSection, context, token }) {
     for (const wp of parseDiff(diffText)) {
       if (wp.binary) { skippedDiff.push(`${wp.file} (binary)`); continue; }
       // A file without hunks (a mode-only change or an empty file) has no numbered lines; its header rows are embedded as they are,
-      // so the reviewer sees the change and the gate does not refuse it.
-      const embedded = wp.hunks.length === 0 ? { lines: wp.header, shownNumbers: [], trimmed: false } : embedDiffFile(wp, Infinity);
+      // so the reviewer sees the change and can cite it.
+      const embedded = wp.hunks.length === 0 ? headerOnlyFile(wp) : embedDiffFile(wp, Infinity);
       const block = embedded.lines.join('\n');
       if (wp.deleted) {
+        // The same secret scan as a modified file: the removed lines of a deleted file are text of the diff and carry its secrets.
+        if (secretsInText(block).length > 0) { skippedDiff.push(`${wp.file} (suspected secret in the diff)`); continue; }
         if (block.length + 48 > left) { skippedDiff.push(`${wp.file} (input budget exhausted)`); continue; }
         diffParts.push(`=== diff file ${wp.file} (deleted) ===\n${block}`);
         left -= block.length + 48;
@@ -537,7 +566,7 @@ function buildInput({ env, question, planSection, context, token }) {
   // shown is recomputed from the FINISHED prompt (after the hard trimming), not from the buffers before trimming: the
   // trimming removes lines, so a shown list from the embedded numbers would be too wide and the verdict validator
   // would treat a quote of a line the advisor did not see as valid.
-  for (const [file, nums] of Object.entries(shownFromPrompt(prompt))) shown[file] = rangesFromNumbers(nums.sort((x, y) => x - y));
+  for (const [file, nums] of Object.entries(shownFromPrompt(prompt, shownFiles))) shown[file] = rangesFromNumbers(nums.sort((x, y) => x - y));
   const meta = {
     input_hash: createHash('sha256').update(prompt).digest('hex'),
     size: Buffer.byteLength(prompt, 'utf8'),
@@ -576,6 +605,38 @@ function redactPatterns(text) {
   let s = String(text ?? '');
   for (const pattern of SECRET_PATTERNS) s = s.replace(new RegExp(pattern.source, pattern.flags), '[REDACTED]');
   return s;
+}
+// Inline credentials of the package text, read after the credential shapes of redact.cjs. A literal after password, passwd, secret or an API key
+// name is masked (`password = "..."`), and so is a token-like value with a digit after an API key name (`apiKey: abcd1234efgh5678`). A code line
+// such as `apiKey: string;` or `if (apiKey === undefined)` has neither and stays as it is. A JWT (`eyJ...`), an `SG.` key and a dotted value
+// with a segment of eight characters and two digits (`SG.abc123def456.ghi789jkl012`) are masked whole; a code reference such as
+// `process.env.S3_ACCESS_KEY` or `config.v2.key` has no such segment and stays. `_authToken=` and `npm_` are npm registry tokens.
+const PACKAGE_INLINE_PATTERNS = [
+  [/((?:password|passwd|secret|api[_-]?key|x-api-key)"?\s*[:=]\s*)(["'])(?:(?!\2)[^\r\n])+\2/gi, '$1$2[REDACTED]$2'],
+  [/((?:api[_-]?key|x-api-key|authorization)\s*[:=]\s*)([\w~+/.-][\w~+/=.-]{11,})/gi, (match, name, value) => {
+    if (!isCredentialValue(value)) return match;
+    const sentenceDots = value.match(/\.+$/);
+    return `${name}[REDACTED]${sentenceDots ? sentenceDots[0] : ''}`;
+  }],
+  [/(_authToken=)(?!=)[^\s"'&]+/gi, '$1[REDACTED]'],
+  [/\bnpm_[A-Za-z0-9]{10,}/g, 'npm_[REDACTED]'],
+];
+// The value after an API key or authorization name is a credential when it has no dot and a digit, when it is a JWT or an SG. key, or when a
+// dot-separated segment has eight characters and two digits. A code reference such as `user.session2.id` has one digit in each segment.
+// The dots that end a sentence after the value (`api_key: abcdefghijk1.`) are not part of it: they are cut before the test and kept after the mask.
+function isCredentialValue(value) {
+  const bare = value.replace(/\.+$/, '');
+  if (/^(?:eyJ|SG\.)/.test(bare)) return true;
+  if (!bare.includes('.')) return /\d/.test(bare);
+  return bare.split('.').some((segment) => segment.length >= 8 && (segment.match(/\d/g) || []).length >= 2);
+}
+
+// The masking of the webchat package and of its write check: the credential shapes of redact.cjs, the inline credentials above, then the
+// patterns of the secret scan.
+function maskSecrets(text) {
+  let s = maskCredentialShapes(String(text ?? ''));
+  for (const [pattern, replacement] of PACKAGE_INLINE_PATTERNS) s = s.replace(pattern, replacement);
+  return redactPatterns(s);
 }
 
 // The diff set of a task: `git diff <diffBase>` plus untracked files (content with headers). The shared carrier of the
@@ -616,4 +677,4 @@ function compareDiffHash({ base, diffBase = 'HEAD', startHash, startHead = null,
   return false;
 }
 
-module.exports = { enabled, caps, parseFields, trimMaterial, verifyPath, writeRefusal, embedFile, embedDiffFile, parseDiff, shownFromPrompt, buildInput, secretsInText, redactPatterns, collectTaskDiff, compareDiffHash, TEMPLATE, FIELD_NAMES, credentialPatterns };
+module.exports = { enabled, caps, parseFields, trimMaterial, verifyPath, writeRefusal, embedFile, embedDiffFile, parseDiff, shownFromPrompt, buildInput, secretsInText, redactPatterns, maskSecrets, collectTaskDiff, compareDiffHash, TEMPLATE, FIELD_NAMES, credentialPatterns };

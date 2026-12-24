@@ -192,7 +192,7 @@ export async function runObserver({
     closeEvents(db);
     return { status: 'busy' };
   }
-  const store = openStore('mem', { stateRoot: omcRoot, retentionDays: null });
+  const store = openStore('mem-v2', { stateRoot: omcRoot, retentionDays: null });
   const report = { status: 'done', sessions: 0, batches: 0, calls: 0, observations: 0, summaries: 0 };
   const maxCalls = observerMaxCalls(env);
   const reference = eventsDbPath(omcRoot);

@@ -31,7 +31,7 @@
  *   ISSUE_3702_HEAD=$(git merge-base HEAD origin/dev) node scripts/generate-inventory-graph.mjs --write
  */
 
-import { readdir, readFile, stat, mkdir, writeFile } from 'node:fs/promises';
+import { readdir, readFile, mkdir, writeFile } from 'node:fs/promises';
 import { existsSync, lstatSync, readFileSync, realpathSync } from 'node:fs';
 import { createHash } from 'node:crypto';
 import { join, relative, dirname, resolve } from 'node:path';
@@ -306,19 +306,11 @@ function resolveImportSpec(fromPath, spec) {
   return { kind: 'external', spec, candidates: [] };
 }
 
-async function existsAny(root, cands) {
-  for (const c of cands) {
-    const absolute = resolve(root, c);
-    const confined = relative(root, absolute);
-    if (confined.startsWith('..') || confined === '' || resolve(root, confined) !== absolute) continue;
-    try {
-      await stat(absolute);
-      return toPosix(confined);
-    } catch {
-      // continue
-    }
-  }
-  return null;
+// Resolve against the node set (tracked files), never the working tree: an untracked build
+// output that exists only where the build ran (dist/ is gitignored except release files) must
+// not become an edge endpoint without a node. Such an import stays unresolved on every host.
+function firstTrackedCandidate(nodeSet, cands) {
+  return cands.find((c) => nodeSet.has(c)) ?? null;
 }
 
 function listTrackedGenerated(root, prefix) {
@@ -476,7 +468,7 @@ export async function generateInventoryGraph(opts = {}) {
         pushEdge(from, to, kind);
       } else {
         // Try to resolve relative to an existing stable file
-        const hit = await existsAny(root, resolved.candidates);
+        const hit = firstTrackedCandidate(nodeSet, resolved.candidates);
         if (hit) {
           // Prefer canonical posix relative
           pushEdge(from, hit, kind);

@@ -245,6 +245,14 @@ describe('omc policy fix', () => {
     expect(logged.join('\n')).toContain('disabledMcpjsonServers');
   });
 
+  it('dry run of a violation that only has automatic repairs does not print "no findings"', () => {
+    writePolicy('{ "mcp": { "servers": { "deny": ["untrusted"] } } }');
+    writeRepoFile('.mcp.json', { mcpServers: { untrusted: { command: 'run-untrusted' } } });
+    expect(policyFixCommand({ cwd: root, apply: false, evidence: evidence() })).toBe(1);
+    expect(logged.join('\n')).toContain('disabledMcpjsonServers');
+    expect(logged.join('\n')).not.toContain('policy: no findings');
+  });
+
   it('apply writes settings.local.json, and a following check exits 0', () => {
     writePolicy('{ "mcp": { "servers": { "deny": ["untrusted"] } } }');
     writeRepoFile('.mcp.json', { mcpServers: { untrusted: { command: 'run-untrusted' } } });
