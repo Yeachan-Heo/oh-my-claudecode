@@ -147,8 +147,8 @@ export function buildCustomTools(env: OptInEnv = process.env): ToolDef[] {
 }
 
 /**
- * Named in OMC_ENABLE_TOOLS and not disabled; the acp group also needs the ACP switch OMC_ACP=1. The homeassistant
- * group is also switched on by OMC_HOMEASSISTANT=1.
+ * Named in OMC_ENABLE_TOOLS and not disabled; the acp group also needs the ACP switch OMC_ACP=1, and the voice group the
+ * voice switch OMC_VOICE_CALL=1. The homeassistant group is also switched on by OMC_HOMEASSISTANT=1.
  */
 function groupOn(group: string, env: NodeJS.ProcessEnv = process.env): boolean {
   const enableList =

@@ -68,6 +68,8 @@ describe("PreToolUse refusal of the egress tools follows the session of the hook
     "mcp__plugin_omc_t__room_send",
     "mcp__plugin_omc_t__ha_call_service",
     "mcp__plugin_omc_t__generate_image",
+    "mcp__plugin_omc_t__voice_call",
+    "mcp__plugin_omc_t__tts",
   ])("refuses %s when the hook input session is off-record, whatever CLAUDE_CODE_SESSION_ID says", (tool) => {
     expect(hookOutput(OFF, ON, tool)).toContain('"permissionDecision":"deny"');
   });

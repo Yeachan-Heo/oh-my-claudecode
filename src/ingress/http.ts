@@ -99,7 +99,19 @@ async function serve(
   maxBytes: number,
 ): Promise<void> {
   const target = request.url ?? '/';
-  const path = new URL(target, 'http://127.0.0.1').pathname;
+  let path: string;
+  try {
+    path = new URL(target, 'http://127.0.0.1').pathname;
+  } catch {
+    request.resume();
+    // A request without the receiver token learns nothing about its path.
+    if (expected !== undefined && !sameToken(request.headers.authorization ?? '', expected)) {
+      send(response, 401, { 'WWW-Authenticate': 'Bearer' });
+    } else {
+      send(response, 400);
+    }
+    return;
+  }
   const onPath = routes.filter((route) => route.path === path);
   const needsBearer =
     onPath.length === 0 ? expected !== undefined : onPath.some((route) => (route.auth ?? 'bearer') === 'bearer');
@@ -108,15 +120,6 @@ async function serve(
     send(response, 401, { 'WWW-Authenticate': 'Bearer' });
     return;
   }
-  let path: string;
-  try {
-    path = new URL(request.url ?? '/', 'http://127.0.0.1').pathname;
-  } catch {
-    request.resume();
-    send(response, 400);
-    return;
-  }
-  const onPath = routes.filter((route) => route.path === path);
   if (onPath.length === 0) {
     request.resume();
     send(response, 404);
