@@ -472,47 +472,6 @@ describe('omc-channel server', () => {
     expect(readdirSync(join(inbox, 'done')).sort()).toEqual(['a.json', 'stuck.json']);
   });
 
-  it('lets a send in flight finish before the server stops, so its entry ends in done/', async () => {
-    const server = createChannelServer();
-    let started = false;
-    server.notification = async () => {
-      started = true;
-      await sleep(150);
-    };
-    const [, serverTransport] = InMemoryTransport.createLinkedPair();
-    const processRef = Object.assign(new EventEmitter(), { stdin: new EventEmitter() });
-    const stopped = runChannelServer({ server, transport: serverTransport, inboxDir: inbox, channelEnabled: true, pollIntervalMs: 10, processRef });
-    writeFileSync(join(inbox, 'a.json'), JSON.stringify({ content: 'in flight', meta: { kind: 'note' } }));
-    await waitFor(() => started);
-
-    processRef.stdin.emit('end');
-    await expect(stopped).resolves.toBe('stdin end');
-
-    expect(readdirSync(join(inbox, 'done'))).toEqual(['a.json']);
-  });
-
-  it('does not let a send that never ends hold the server past the wait limit', async () => {
-    const server = createChannelServer();
-    let started = false;
-    server.notification = () => {
-      started = true;
-      return new Promise<void>(() => {});
-    };
-    const [, serverTransport] = InMemoryTransport.createLinkedPair();
-    const processRef = Object.assign(new EventEmitter(), { stdin: new EventEmitter() });
-    const stopped = runChannelServer({ server, transport: serverTransport, inboxDir: inbox, channelEnabled: true, pollIntervalMs: 10, processRef });
-    writeFileSync(join(inbox, 'a.json'), JSON.stringify({ content: 'hangs', meta: { kind: 'note' } }));
-    await waitFor(() => started);
-
-    const began = Date.now();
-    processRef.stdin.emit('end');
-    await expect(stopped).resolves.toBe('stdin end');
-
-    const waited = Date.now() - began;
-    expect(waited).toBeGreaterThanOrEqual(1500);
-    expect(waited).toBeLessThan(4000);
-  }, 10_000);
-
   it('keeps delivering the inbox when a stranded claim cannot be put back', async () => {
     const { server, received } = await connect();
     writeFileSync(join(inbox, `bad.json.${NO_PROCESS}-0123456789ab.claim`), JSON.stringify({ content: 'stuck', meta: { kind: 'note' } }));

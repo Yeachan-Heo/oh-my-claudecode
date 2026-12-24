@@ -234,7 +234,6 @@ describe('Builtin Skills', () => {
         'minimal-code-discipline',
         'minimal-prose-discipline',
         'mobile-qa',
-        'migrate-config',
         'mem-search',
         'models',
         'moonshot',
@@ -320,7 +319,6 @@ describe('Builtin Skills', () => {
         'why',
         'wiki',
         'writer-memory',
-    
       ];
 
       const actualSkillNames = skills.map((s) => s.name);

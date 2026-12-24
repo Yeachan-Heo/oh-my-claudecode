@@ -3613,7 +3613,6 @@ export async function buildRecoveryPaneContext(
   const agentType = descriptor.provider;
   const workerCwd = worker.working_dir ?? input.cwd;
   const promptMode = isPromptModeAgent(agentType);
-  const recoveryConfig = await readTeamConfig(input.teamName, input.cwd);
   const providerEnv: Record<string, string> = {
     ...getModelWorkerEnv(
       input.teamName,

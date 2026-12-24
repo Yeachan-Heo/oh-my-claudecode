@@ -44,7 +44,7 @@ This section applies only when `omc review rounds status --pr <n>` prints a line
 4. For `omc review submit`, pass `--round` from `omc review rounds status --pr <n> --json`. Submit publishes the more cautious of the recorded round's verdict and the verdict of the findings the round publishes (REQUEST CHANGES, then COMMENT, then APPROVE), so a round never turns a non-APPROVE review into APPROVE. Once a round is recorded for the review, the saved review's own verdict is not used: it counts deferred findings, so a deferred blocking finding is never posted as REQUEST CHANGES. The status JSON lists each round with `publish`, `deferred`, `verdict` and `profile`. A clean `docs-nav` review is COMMENT, never APPROVE.
 5. After fixes, push the new head and review it again: that review is a new round with its own verdict. Outcomes reported on the same head do not change the recorded verdict.
 
-Axes, set only on CRITICAL and HIGH findings and only when the evidence settles them:
+Axes, set only on critical and high findings and only when the evidence settles them:
 - `direction`: `certifies-falsely` means the code reports a success that is not true; `fails-closed` means the code refuses or stops where it should go on.
 - `baseline`: `regression` means behavior that worked before now breaks; `new-surface` means behavior that had no prior version is added.
 
