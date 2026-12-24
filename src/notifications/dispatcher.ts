@@ -224,9 +224,6 @@ function createTelegramProxyConnection(
 export function telegramApiRequestOptions(
   path: string,
   bodyLength: number,
-  botToken: string,
-  timeoutMs: number = SEND_TIMEOUT_MS,
-  method: "sendMessage" | "sendDocument" | "sendVoice" = "sendMessage",
   contentType = "application/json",
   timeoutMs: number = SEND_TIMEOUT_MS,
 ): RequestOptions {
