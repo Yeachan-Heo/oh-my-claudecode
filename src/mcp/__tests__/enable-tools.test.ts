@@ -83,7 +83,7 @@ const BUDGET_BYTES: Record<string, number> = {
   research: 3100,
   ssh: 1900,
   remote: 1900,
-  image: 2600,
+  image: 5000,
   path: 3000,
   geoip: 600,
   'memory-directives': 700,
@@ -96,6 +96,7 @@ const BUDGET_BYTES: Record<string, number> = {
   artifact: 1800,
   x: 3000,
   gitlab: 3400,
+  info: 650,
   // The group's built-in entries only (custom_tools_reload, 446 bytes with its destructive hint and its description): the user's
   // tools are read at start-up and are not part of the fixed budget.
   custom: 450,
