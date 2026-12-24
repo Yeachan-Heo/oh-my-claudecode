@@ -427,6 +427,12 @@ describe('public boundary lock: sandbox runs', () => {
     expect(reasonOf(runHook('mcp__plugin_oh-my-claudecode_t__github_publish', input, lockEnv(), true))).toContain('rules-changed');
   });
 
+  it('allows the read action inspect_pr of github_publish when the session has no snapshot', () => {
+    writeRules({ orgMarkers: [] });
+    const input = { action: 'inspect_pr', prNumber: 1 };
+    expect(reasonOf(runHook('mcp__plugin_oh-my-claudecode_t__github_publish', input, lockEnv(), true))).toBeNull();
+  });
+
   it('allows a sandbox_batch of plain commands under the lock when the snapshot matches', () => {
     writeRules({ orgMarkers: [] });
     startSession();

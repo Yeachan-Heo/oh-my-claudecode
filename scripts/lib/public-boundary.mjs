@@ -138,7 +138,7 @@ const PUSH_LONG_VALUE = new Set(['--push-option', '--repo', '--receive-pack', '-
 // GitHub MCP tools whose name starts with one of these verbs only read; every other GitHub MCP tool is checked.
 const MCP_GITHUB_TOOL = /^mcp__.*github.*__(.+)$/i;
 const MCP_GITHUB_READ = /^(?:get|list|search|read|view|fetch|download)(?:_|$)/i;
-// The OMC server's github_publish writes to GitHub as the githubIdentity profile, whatever its action; the name holds no `github` before its last `__`.
+// The OMC server's github_publish writes to GitHub as the githubIdentity profile, in every action but inspect_pr, which only reads; the name holds no `github` before its last `__`.
 const OMC_GITHUB_PUBLISH = /^mcp__(?:plugin_oh-my-claudecode_)?t__github_publish$/;
 
 function listOf(section, key, label = 'publicBoundary') {
@@ -1316,7 +1316,7 @@ const UNNAMED_ADDRESS_DENIAL =
 // writes and git pushes of a shell command. A read (git status) is no send, so no setting or rule refuses it.
 function boundaryCall(toolName, toolInput, cwd, commands) {
   const powershell = toolName === 'PowerShell';
-  const isMcpWrite = OMC_GITHUB_PUBLISH.test(toolName) || (MCP_GITHUB_TOOL.test(toolName) && !MCP_GITHUB_READ.test(MCP_GITHUB_TOOL.exec(toolName)[1]));
+  const isMcpWrite = (OMC_GITHUB_PUBLISH.test(toolName) && toolInput?.action !== 'inspect_pr') || (MCP_GITHUB_TOOL.test(toolName) && !MCP_GITHUB_READ.test(MCP_GITHUB_TOOL.exec(toolName)[1]));
   if (isMcpWrite) return { isMcpWrite, sends: [], powershell };
   if (toolName !== 'Bash' && !powershell) return null;
   const texts = commands ?? [typeof toolInput?.command === 'string' ? toolInput.command : ''];
