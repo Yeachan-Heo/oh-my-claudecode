@@ -1,7 +1,7 @@
 /**
  * The mem tool group (OMC_ENABLE_TOOLS=mem): search prior transcripts in three steps. mem_search returns row ids and titles,
- * mem_timeline the rows around one id, mem_get the whole rows that were chosen. The rows are indexed per project and the
- * index is updated before each call. Every output is framed as untrusted text, since transcripts hold outside content.
+ * mem_timeline the rows around one id, mem_get the whole rows that were chosen. The index of the project is updated before
+ * each call. Every output is framed as untrusted text, since transcripts hold outside content.
  */
 
 import { z } from 'zod';
@@ -9,6 +9,7 @@ import { closeStore, ftsStoreUnavailableReason, type FtsStore } from '../../scri
 import {
   getMem,
   indexMemSources,
+  memProjectRoot,
   openMemStore,
   searchMem,
   timelineMem,
@@ -39,14 +40,19 @@ const stamp = (time: number): string => new Date(time).toISOString();
 const listLine = (row: { id: string; created: number; kind: string }, title: string): string =>
   `${row.id} ${stamp(row.created)} ${row.kind} ${title}`;
 
-/** Runs `use` on the mem index of the project (the current one, or `project`), after indexing its transcripts. */
-function withIndex<T>(project: string | undefined, use: (store: FtsStore) => T): T {
-  const root = resolveToWorktreeRoot(validateWorkingDirectory(project));
+/**
+ * Runs `use` on the mem index of the project after indexing its transcripts. The project is the directory the tools are bound
+ * to (its git root, or the directory itself outside git), else the host's project.
+ */
+function withIndex<T>(workingDirectory: string | undefined, use: (store: FtsStore, projectRoot: string) => T): T {
+  const root = workingDirectory === undefined
+    ? resolveToWorktreeRoot(validateWorkingDirectory())
+    : memProjectRoot(workingDirectory);
   const store = openMemStore(root);
   if (!store) throw new Error(ftsStoreUnavailableReason() ?? 'the mem index is unavailable');
   try {
     indexMemSources(store, root);
-    return use(store);
+    return use(store, root);
   } finally {
     closeStore(store);
   }
@@ -54,63 +60,15 @@ function withIndex<T>(project: string | undefined, use: (store: FtsStore) => T):
 
 const memSearchSchema = {
   query: z.string().min(1).describe('Words to find in prior transcripts'),
-  kind: z.string().regex(/^[a-z][a-z0-9-]{0,31}$/).optional().describe('Row kind; default transcript'),
   since: z.string().optional().describe('Only rows since a duration (7d, 24h) or a date'),
-  project: z.string().optional().describe('Project directory; default the current project'),
   limit: z.number().int().min(1).max(20).optional().describe('Rows to return, 1 to 20 (default 10)'),
-};
-
-export const memSearchTool: ToolDefinition<typeof memSearchSchema> = {
-  name: 'mem_search',
-  description: 'Search prior transcripts. Step 1 of 3: returns row ids with time and title. Then mem_timeline for neighbours, mem_get for whole rows.',
-  annotations: { readOnlyHint: false, openWorldHint: false },
-  schema: memSearchSchema,
-  handler: async (args) => {
-    const parsed = z.object(memSearchSchema).safeParse(args);
-    if (!parsed.success) return fail(`mem_search: ${parsed.error.issues[0]?.message ?? 'invalid arguments'}`);
-    const input = parsed.data;
-    let since: number | undefined;
-    if (input.since !== undefined) {
-      since = parseSinceSpec(input.since);
-      if (since === undefined) return fail('mem_search: since must be a duration such as 7d or 24h, or a date');
-    }
-    try {
-      return withIndex(input.project, (store) => {
-        const hits = searchMem(store, { query: input.query, kind: input.kind, since, limit: input.limit });
-        if (hits.length === 0) return ok('mem_search', 'no rows match', LIST_BYTES);
-        return ok('mem_search', hits.map((hit) => listLine(hit, hit.title)).join('\n'), LIST_BYTES);
-      });
-    } catch (error) {
-      return fail(`mem_search: ${message(error)}`);
-    }
-  },
+  layer: z.enum(['observation', 'summary']).optional().describe('Search observer rows instead of transcripts'),
 };
 
 const memTimelineSchema = {
   id: idSchema.describe('Row id from mem_search'),
   before: z.number().int().min(0).max(10).optional().describe('Rows before the row, 0 to 10 (default 0)'),
   after: z.number().int().min(0).max(10).optional().describe('Rows after the row, 0 to 10 (default 0)'),
-};
-
-export const memTimelineTool: ToolDefinition<typeof memTimelineSchema> = {
-  name: 'mem_timeline',
-  description: 'Step 2 of 3: the rows around one mem_search id, in time order, as id, time, kind and title.',
-  annotations: { readOnlyHint: false, openWorldHint: false },
-  schema: memTimelineSchema,
-  handler: async (args) => {
-    const parsed = z.object(memTimelineSchema).safeParse(args);
-    if (!parsed.success) return fail(`mem_timeline: ${parsed.error.issues[0]?.message ?? 'invalid arguments'}`);
-    const input = parsed.data;
-    try {
-      return withIndex(undefined, (store) => {
-        const rows = timelineMem(store, input.id, { before: input.before ?? 0, after: input.after ?? 0 });
-        if (rows === null) return fail(`mem_timeline: row ${input.id} not found in the current project`);
-        return ok('mem_timeline', rows.map((row) => listLine(row, titleOf(row.text))).join('\n'), LIST_BYTES);
-      });
-    } catch (error) {
-      return fail(`mem_timeline: ${message(error)}`);
-    }
-  },
 };
 
 const memGetSchema = {
@@ -120,26 +78,79 @@ const memGetSchema = {
 const renderEntry = (entry: MemEntry): string =>
   `## ${entry.id} ${stamp(entry.created)} ${entry.kind}\n${capToolText(entry.text, ENTRY_BYTES)}`;
 
-export const memGetTool: ToolDefinition<typeof memGetSchema> = {
-  name: 'mem_get',
-  description: 'Step 3 of 3: whole rows by id, each cut at 8000 bytes. Read only the rows chosen in the earlier steps.',
-  annotations: { readOnlyHint: false, openWorldHint: false },
-  schema: memGetSchema,
-  handler: async (args) => {
-    const parsed = z.object(memGetSchema).safeParse(args);
-    if (!parsed.success) return fail(`mem_get: ${parsed.error.issues[0]?.message ?? 'invalid arguments'}`);
-    try {
-      return withIndex(undefined, (store) => {
-        const parts = parsed.data.ids.map((id) => {
-          const entry = getMem(store, id);
-          return entry ? renderEntry(entry) : `## ${id}\nnot found in the current project`;
+/** The three mem tools. Without a directory they index the host's project; with one, the project of that session. */
+export function createMemTools(workingDirectory?: string) {
+  const memSearchTool: ToolDefinition<typeof memSearchSchema> = {
+    name: 'mem_search',
+    description: 'Search prior transcripts. Step 1 of 3: returns row ids with time and title. Then mem_timeline for neighbours, mem_get for whole rows.',
+    annotations: { readOnlyHint: false, openWorldHint: false },
+    schema: memSearchSchema,
+    handler: async (args) => {
+      const parsed = z.object(memSearchSchema).safeParse(args);
+      if (!parsed.success) return fail(`mem_search: ${parsed.error.issues[0]?.message ?? 'invalid arguments'}`);
+      const input = parsed.data;
+      let since: number | undefined;
+      if (input.since !== undefined) {
+        since = parseSinceSpec(input.since);
+        if (since === undefined) return fail('mem_search: since must be a duration such as 7d or 24h, or a date');
+      }
+      try {
+        return withIndex(workingDirectory, (store, root) => {
+          const limit = input.limit ?? 10;
+          const hits = searchMem(store, root, { query: input.query, kind: input.layer, since, limit });
+          if (hits.length === 0) return ok('mem_search', 'no rows match', LIST_BYTES);
+          return ok('mem_search', hits.map((hit) => listLine(hit, hit.title)).join('\n'), LIST_BYTES);
         });
-        return ok('mem_get', parts.join('\n\n'), GET_BYTES);
-      });
-    } catch (error) {
-      return fail(`mem_get: ${message(error)}`);
-    }
-  },
-};
+      } catch (error) {
+        return fail(`mem_search: ${message(error)}`);
+      }
+    },
+  };
 
-export const memTools = [memSearchTool, memTimelineTool, memGetTool];
+  const memTimelineTool: ToolDefinition<typeof memTimelineSchema> = {
+    name: 'mem_timeline',
+    description: 'Step 2 of 3: the rows around one mem_search id, in time order, as id, time, kind and title.',
+    annotations: { readOnlyHint: false, openWorldHint: false },
+    schema: memTimelineSchema,
+    handler: async (args) => {
+      const parsed = z.object(memTimelineSchema).safeParse(args);
+      if (!parsed.success) return fail(`mem_timeline: ${parsed.error.issues[0]?.message ?? 'invalid arguments'}`);
+      const input = parsed.data;
+      try {
+        return withIndex(workingDirectory, (store, root) => {
+          const rows = timelineMem(store, root, input.id, { before: input.before ?? 0, after: input.after ?? 0 });
+          if (rows === null) return fail(`mem_timeline: row ${input.id} not found in the current project`);
+          return ok('mem_timeline', rows.map((row) => listLine(row, titleOf(row.text))).join('\n'), LIST_BYTES);
+        });
+      } catch (error) {
+        return fail(`mem_timeline: ${message(error)}`);
+      }
+    },
+  };
+
+  const memGetTool: ToolDefinition<typeof memGetSchema> = {
+    name: 'mem_get',
+    description: 'Step 3 of 3: whole rows by id, each cut at 8000 bytes. Read only the rows chosen in the earlier steps.',
+    annotations: { readOnlyHint: false, openWorldHint: false },
+    schema: memGetSchema,
+    handler: async (args) => {
+      const parsed = z.object(memGetSchema).safeParse(args);
+      if (!parsed.success) return fail(`mem_get: ${parsed.error.issues[0]?.message ?? 'invalid arguments'}`);
+      try {
+        return withIndex(workingDirectory, (store, root) => {
+          const parts = parsed.data.ids.map((id) => {
+            const entry = getMem(store, root, id);
+            return entry ? renderEntry(entry) : `## ${id}\nnot found in the current project`;
+          });
+          return ok('mem_get', parts.join('\n\n'), GET_BYTES);
+        });
+      } catch (error) {
+        return fail(`mem_get: ${message(error)}`);
+      }
+    },
+  };
+
+  return [memSearchTool, memTimelineTool, memGetTool];
+}
+
+export const memTools = createMemTools();

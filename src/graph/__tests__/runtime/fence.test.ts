@@ -10,13 +10,17 @@
  * (fallback to 2) — ownership safety comes from O_EXCL + atomic rename.
  */
 import { spawnSync } from "child_process";
+import { randomUUID } from "crypto";
 import {
   existsSync,
   mkdirSync,
+  linkSync,
   mkdtempSync, realpathSync,
+  readdirSync,
   readFileSync,
   renameSync,
   rmSync,
+  statSync,
   symlinkSync,
   unlinkSync,
   utimesSync,
@@ -278,6 +282,35 @@ describe("FileOwnershipFence", () => {
       epoch: 4,
     });
     expect(readFileSync(join(dir, EPOCH_FILE_NAME), "utf8").trim()).toBe("4");
+  });
+
+  it("removes its own orphaned owner.epoch rollback link before reading the sidecar", () => {
+    const dir = makeRunDir();
+    const first = makeFence(dir);
+    expect(first.acquireSync()).toEqual({ outcome: "acquired", epoch: 1 });
+    first.releaseSync(1);
+    // The state a SIGKILL leaves while owner.epoch is persisted: its rollback link exists, then the process dies.
+    const epochPath = join(dir, EPOCH_FILE_NAME);
+    linkSync(epochPath, join(dir, `${EPOCH_FILE_NAME}.rollback.${randomUUID()}`));
+    expect(statSync(epochPath).nlink).toBe(2);
+
+    expect(makeFence(dir).acquireSync()).toEqual({ outcome: "acquired", epoch: 2 });
+    expect(readdirSync(dir).filter((name) => name.includes(".rollback."))).toEqual([]);
+    expect(statSync(epochPath).nlink).toBe(1);
+  });
+
+  it("keeps a foreign hard link to owner.epoch and still refuses it", () => {
+    const dir = makeRunDir();
+    const first = makeFence(dir);
+    expect(first.acquireSync().outcome).toBe("acquired");
+    first.releaseSync(1);
+    const epochPath = join(dir, EPOCH_FILE_NAME);
+    const foreign = join(dir, `${EPOCH_FILE_NAME}.foreign`);
+    linkSync(epochPath, foreign);
+
+    expect(() => makeFence(dir).acquireSync()).toThrow("not a private regular file");
+    expect(existsSync(foreign)).toBe(true);
+    expect(statSync(epochPath).nlink).toBe(2);
   });
 
   it("releases atomically once and refuses a second release (AC-6)", async () => {

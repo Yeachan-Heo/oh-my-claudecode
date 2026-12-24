@@ -69,12 +69,17 @@ function darwinProcessStartFromKinfo(raw: Buffer, nowSeconds = Math.floor(Date.n
   return `${seconds}:${micros}`;
 }
 
+/**
+ * `timeoutMs` bounds the Windows PowerShell probe only when a caller passes it;
+ * without it the probe runs unbounded.
+ */
 export function processStartIdentityForPlatform(
   pid: number,
   platform: NodeJS.Platform = process.platform,
   exec: typeof execFileSync = execFileSync,
+  timeoutMs?: number,
 ): string | null {
-  return probeProcessStartIdentityForPlatform(pid, platform, exec, readFileSync, false).identity;
+  return probeProcessStartIdentityForPlatform(pid, platform, exec, readFileSync, false, timeoutMs).identity;
 }
 
 interface ProcessStartIdentityProbe {
@@ -112,6 +117,7 @@ function probeProcessStartIdentityForPlatform(
   exec: typeof execFileSync,
   read: typeof readFileSync,
   strict: boolean,
+  timeoutMs?: number,
 ): ProcessStartIdentityProbe {
   if (!Number.isSafeInteger(pid) || pid < 1) return { identity: null, precise: false };
   try {
@@ -134,8 +140,9 @@ function probeProcessStartIdentityForPlatform(
       // uptime-relative value, so pairing it with the PID remains unique
       // across reboots without a separate boot identifier.
       const command = `(Get-Process -Id ${pid} -ErrorAction Stop).StartTime.ToUniversalTime().Ticks`;
+      // A bounded probe that does not answer in time is an unknown identity, not a hang of the hook.
       const ticks = exec('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', command],
-        { encoding: 'utf8', windowsHide: true }).trim();
+        { encoding: 'utf8', windowsHide: true, ...(timeoutMs === undefined ? {} : { timeout: timeoutMs }) }).trim();
       return /^[1-9]\d*$/.test(ticks)
         ? { identity: `win32:${ticks}`, precise: true }
         : { identity: null, precise: false };
@@ -220,8 +227,11 @@ export function isValidStrictProcessStartIdentity(
   return false;
 }
 
-export function currentProcessStartIdentity(pid: number = process.pid): string | null {
-  return processStartIdentityForPlatform(pid);
+/** Hook callers pass `PROCESS_START_PROBE_TIMEOUT_MS`; other callers leave the probe unbounded. */
+export const PROCESS_START_PROBE_TIMEOUT_MS = 1000;
+
+export function currentProcessStartIdentity(pid: number = process.pid, timeoutMs?: number): string | null {
+  return processStartIdentityForPlatform(pid, process.platform, execFileSync, timeoutMs);
 }
 
 export function currentStrictProcessStartIdentity(pid: number = process.pid): string | null {

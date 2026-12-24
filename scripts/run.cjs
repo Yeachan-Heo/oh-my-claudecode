@@ -65,6 +65,7 @@ function resolveTarget(targetPath) {
     if (existsSync(targetPath)) {
       return {
         targetPath: path.resolve(realpathSync(targetPath)),
+        entryPath: path.resolve(targetPath),
         trustedPluginRoot: configuredRoot,
       };
     }
@@ -98,6 +99,7 @@ function resolveTarget(targetPath) {
       const trustedPluginRoot = canonicalPluginRoot(selectedRoot);
       return {
         targetPath: path.resolve(realpathSync(candidate)),
+        entryPath: path.resolve(candidate),
         trustedPluginRoot,
       };
 
@@ -150,6 +152,7 @@ const TRUSTED_WORKER_HOOKS = new Map([
   ['context-guard-stop.mjs', { event: 'Stop' }],
   ['pre-compact.mjs', { event: 'PreCompact' }],
   ['permission-handler.mjs', { event: 'PermissionRequest' }],
+  ['computer-guard.mjs', { event: 'PreToolUse' }],
 ]);
 
 function resolveTrustedWorkerTimeoutMs(targetPath, manifestHook) {
@@ -183,7 +186,7 @@ function resolveHookTimeoutMsFromRoot(pluginRoot, targetPath, extraArgs) {
         const timeout = Number(hook?.timeout);
         if (!scriptPattern.test(invocation)) continue;
         if (!Number.isFinite(timeout) || timeout <= 0) continue;
-        if (!argNeedles.every(arg => invocation.includes(` ${arg}`) || invocation.endsWith(` ${arg}`))) continue;
+        if (!argNeedles.every(arg => new RegExp(`\\s${escapeRegex(arg)}(?=\\s|$)`).test(invocation))) continue;
         return { event, timeoutMs: Math.floor(timeout * 1000) };
       }
     }
@@ -252,6 +255,13 @@ function resolveTrustedSessionEndTarget(resolution, extraArgs) {
 }
 
 
+// The session id in the head of a hook payload (Claude Code's JSON on stdin). A regex, not a parse: the head may be cut short.
+const PAYLOAD_TAP_BYTES = 64 * 1024;
+function sessionIdOf(text) {
+  const match = /"session_id"\s*:\s*"([^"\\]{1,256})"/.exec(text);
+  return match ? match[1] : undefined;
+}
+
 // Crash journal (opt-in, OMC_CRASH_LOG=1). The module is loaded only when the switch is on; a failure to record never changes
 // the hook outcome. A run.cjs exit with code 2 is the legal block of the hook protocol and is not a crash.
 function recordHookCrash(entry) {
@@ -262,7 +272,7 @@ function recordHookCrash(entry) {
 }
 
 // A hook killed by a signal has no exit code: exitCode is null and the message names the signal.
-function recordExitNonzero(targetPath, exitCode, error, stderrTail, signal) {
+function recordExitNonzero(targetPath, exitCode, error, stderrTail, signal, sessionId) {
   if (process.env.OMC_CRASH_LOG !== '1') return;
   if (exitCode === 0 || exitCode === 2) return;
   const stack = (error && error.stack) || stderrTail || '';
@@ -272,11 +282,12 @@ function recordExitNonzero(targetPath, exitCode, error, stderrTail, signal) {
     exitCode,
     message: error ? error.message : signal ? `killed by ${signal}` : '',
     stack: String(stack),
+    sessionId,
   });
 }
 
-function writeTimeoutDiagnostic(targetPath, manifestHook, timeoutMs, sink) {
-  recordHookCrash({ hook: basename(targetPath), kind: 'timeout', exitCode: 0, message: `timed out after ${timeoutMs}ms` });
+function writeTimeoutDiagnostic(targetPath, manifestHook, timeoutMs, sink, sessionId) {
+  recordHookCrash({ hook: basename(targetPath), kind: 'timeout', exitCode: 0, message: `timed out after ${timeoutMs}ms`, sessionId });
   const message = `[run.cjs] Hook ${basename(targetPath)} timed out after ${timeoutMs}ms; exiting fail-open.\n`;
   if (manifestHook?.event !== 'UserPromptSubmit' || isDebugHooksEnabled()) {
     if (sink) return sink.write(process.stderr, Buffer.from(message));
@@ -1029,11 +1040,21 @@ async function runWorker(targetPath, manifestHook, timeoutMs) {
   const stdout = [];
   const stderr = [];
   const sink = createProtocolSink();
+  // The head of the payload piped to the worker is kept only when the crash journal is on, to name the session of a crash row.
+  const payloadHead = [];
+  let payloadBytes = 0;
+  const tapPayload = chunk => {
+    if (payloadBytes >= PAYLOAD_TAP_BYTES) return;
+    payloadHead.push(chunk);
+    payloadBytes += chunk.length;
+  };
+  const payloadSession = () => sessionIdOf(Buffer.concat(payloadHead).toString('utf8'));
   sink.install();
 
   const cleanupInput = () => {
     if (!worker) return;
     process.stdin.unpipe(worker.stdin);
+    process.stdin.off('data', tapPayload);
     worker.stdin.destroy();
   };
   const waitForOutputEnd = stream => stream.readableEnded
@@ -1057,7 +1078,7 @@ async function runWorker(targetPath, manifestHook, timeoutMs) {
       const finish = async (status, workerError) => {
         if (terminal) return;
         terminal = true;
-        if (process.env.OMC_CRASH_LOG === '1') recordExitNonzero(targetPath, status, workerError, Buffer.concat(stderr).subarray(-4096).toString('utf8'));
+        if (process.env.OMC_CRASH_LOG === '1') recordExitNonzero(targetPath, status, workerError, Buffer.concat(stderr).subarray(-4096).toString('utf8'), undefined, payloadSession());
         clearTimeout(timer);
         cleanupInput();
         if (worker) await waitForWorkerOutput();
@@ -1077,7 +1098,7 @@ async function runWorker(targetPath, manifestHook, timeoutMs) {
         } catch {
           // Termination is best-effort; the hook must still fail open.
         }
-        await writeTimeoutDiagnostic(targetPath, manifestHook, timeoutMs, sink);
+        await writeTimeoutDiagnostic(targetPath, manifestHook, timeoutMs, sink, payloadSession());
         sink.uninstall();
         resolve(0);
       }, Math.max(0, deadlineAt - Date.now()));
@@ -1092,7 +1113,10 @@ async function runWorker(targetPath, manifestHook, timeoutMs) {
           workerData: { omcWorkerTarget: pathToFileURL(targetPath).href },
         });
         if (process.stdin.readableEnded) worker.stdin.end();
-        else process.stdin.pipe(worker.stdin);
+        else {
+          if (process.env.OMC_CRASH_LOG === '1') process.stdin.on('data', tapPayload);
+          process.stdin.pipe(worker.stdin);
+        }
         worker.stdout.on('data', chunk => { if (!discardOutput) stdout.push(chunk); });
         worker.stderr.on('data', chunk => { if (!discardOutput) stderr.push(chunk); });
         worker.once('error', error => {
@@ -1149,26 +1173,28 @@ function startHookTiming(targetPath, args) {
 }
 
 // Hook integrity (OMC_HOOK_INTEGRITY=warn|enforce): the target is compared with its baseline by scripts/lib/hook-integrity.mjs in a
-// child process, since that module is ESM. Returns null when the hook runs. A tampered hook gives one of two outcomes: under warn a
+// child process, since that module is ESM. `entryPath` is the hook path as invoked, with only its symbolic links in the directory
+// resolved: a symbolic link to the script itself stays in the path, so the gate sees it as Tampered and does not follow it.
+// Returns null when the hook runs. A tampered hook gives one of two outcomes: under warn a
 // stderr line and the hook still runs; under enforce a PreToolUse hook is refused with a permission decision, and any other hook is
 // skipped with a systemMessage. A failed check runs the hook (fail-open).
-function hookIntegrityOutcome(targetPath) {
+function hookIntegrityOutcome(entryPath) {
   const mode = String(process.env.OMC_HOOK_INTEGRITY ?? '').trim();
   if (mode !== 'warn' && mode !== 'enforce') return null;
-  const pluginRoot = dirname(dirname(targetPath));
-  const gate = spawnSync(process.execPath, [join(__dirname, 'lib', 'hook-integrity.mjs'), pluginRoot, targetPath], {
+  const pluginRoot = dirname(dirname(entryPath));
+  const gate = spawnSync(process.execPath, [join(__dirname, 'lib', 'hook-integrity.mjs'), '--gate', pluginRoot, entryPath], {
     encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 2000, windowsHide: true,
   });
   if (gate.status !== 0) return null;
   let verdict;
   try { verdict = JSON.parse(gate.stdout); } catch { return null; }
   if (verdict?.state !== 'Tampered') return null;
-  const name = basename(targetPath);
-  if (mode === 'warn') return { stderr: `[run.cjs] hook ${name} differs from its baseline (hook-integrity)\n` };
+  const name = basename(entryPath);
+  if (mode === 'warn') return { stderr: `[run.cjs] hook ${name} differs from its baseline (hook-integrity): ${verdict.tampered}\n` };
   if (verdict.event === 'PreToolUse') {
-    return { stdout: `${JSON.stringify({ hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason: `hook-integrity: ${name} differs from its baseline; run omc hook-integrity verify` } })}\n` };
+    return { stdout: `${JSON.stringify({ hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason: `hook-integrity: ${name} differs from its baseline (${verdict.tampered}); run omc hook-integrity verify` } })}\n` };
   }
-  return { stdout: `${JSON.stringify({ continue: true, systemMessage: `hook-integrity: ${name} skipped` })}\n` };
+  return { stdout: `${JSON.stringify({ continue: true, systemMessage: `hook-integrity: ${name} skipped (${verdict.tampered} differs from its baseline)` })}\n` };
 }
 
 if (require.main === module) {
@@ -1189,7 +1215,7 @@ if (require.main === module) {
       process.exitCode = 0;
     } else {
       const extraArgs = process.argv.slice(3);
-      const integrity = hookIntegrityOutcome(resolution.targetPath);
+      const integrity = hookIntegrityOutcome(resolution.entryPath);
       if (integrity?.stdout) {
         process.stdout.write(integrity.stdout);
         process.exitCode = 0;
