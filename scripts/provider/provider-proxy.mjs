@@ -18,6 +18,8 @@
 // over the profile selected with --profile, which wins over the defaults below):
 //   --profile NAME            take baseUrl, accounts and proxy.* from this provider profile
 //   --profiles-file PATH      profile file that --profile reads (the control command passes it to the server)
+//   --role interactive|worker gateway of the sessions (default) or of the provider workers (upstream worker.baseUrl,
+//                             state dir <profile state dir>/proxy-worker, a free port unless one is given)
 //   --upstream URL            provider base URL (https, or http on a loopback host)
 //   --api-key-command PATH    executable that prints the key (no shell, 10 s limit)
 //   --api-key-file PATH       file that holds the key
@@ -131,6 +133,7 @@ const STRING_FLAGS = {
   '--api-key-file': 'apiKeyFile',
   '--api-key-env': 'apiKeyEnv',
   '--state-dir': 'stateDir',
+  '--role': 'role',
   '--client-token': 'clientToken',
   '--client-token-file': 'clientTokenFile',
   '--profiles-file': 'profilesFile',
@@ -385,10 +388,19 @@ function loadProfileOption(parsed, env) {
   }
 }
 
+// The gateway of the interactive sessions (default) or of the provider workers (--role worker, with worker.baseUrl as its upstream).
+function roleOf(parsed) {
+  const role = nonEmpty(parsed.flags.role) ?? 'interactive';
+  if (role !== 'interactive' && role !== 'worker') throw new OptionError('--role must be interactive or worker');
+  return role;
+}
+
 function resolveStateDir(parsed, env, profile) {
-  const explicit = nonEmpty(parsed.flags.stateDir) ?? nonEmpty(env.OMC_PROVIDER_PROXY_DIR);
+  const role = roleOf(parsed);
+  // OMC_PROVIDER_PROXY_DIR pins the interactive gateway only; the worker gateway keeps its own state directory.
+  const explicit = nonEmpty(parsed.flags.stateDir) ?? (role === 'interactive' ? nonEmpty(env.OMC_PROVIDER_PROXY_DIR) : null);
   if (explicit) return resolve(expandHome(explicit));
-  if (profile) return join(stateDirOf(profile, env), 'proxy');
+  if (profile) return proxyState.proxyDir(profile, env, role);
   throw new OptionError('no state directory: use --profile, --state-dir or OMC_PROVIDER_PROXY_DIR');
 }
 
@@ -463,9 +475,13 @@ function resolveOptions(parsed, env) {
     logMaxBytes: profileProxy.logMaxBytes,
     visionTimeoutMs: profile ? profile.vision.timeoutMs : undefined,
   };
+  const role = roleOf(parsed);
   for (const [name, [flag, suffix, min, max]] of Object.entries(INT_OPTIONS)) {
     const raw = parsed.flags[name] ?? nonEmpty(env[ENV_PREFIX + suffix]);
     if (raw !== undefined && raw !== null) opts[name] = parseInteger(flag, raw, min, max);
+    // The worker gateway takes a free port unless one is given on the command line or in the environment: the fixed default
+    // and proxy.port belong to the interactive gateway, so both gateways can run at once.
+    else if (name === 'port' && role === 'worker') opts[name] = 0;
     else opts[name] = profileValues[name] ?? DEFAULTS[name];
   }
   if (opts.retryMaxDelayMs < opts.retryBaseDelayMs) opts.retryMaxDelayMs = opts.retryBaseDelayMs;
@@ -479,6 +495,11 @@ function resolveOptions(parsed, env) {
   const envUpstream = nonEmpty(env[`${ENV_PREFIX}UPSTREAM`]);
   let upstream;
   if (nonEmpty(parsed.flags.upstream)) upstream = parseUpstream(parsed.flags.upstream, { noKey });
+  else if (role === 'worker') {
+    // The worker gateway sends to worker.baseUrl and ignores the provider-wide environment upstreams: those belong to the interactive gateway.
+    if (!profile || profile.worker.baseUrl === null) throw new OptionError('--role worker needs worker.baseUrl in the profile (or --upstream)');
+    upstream = parseUpstream(profile.worker.baseUrl, { noKey });
+  }
   else if (testUpstream) upstream = parseUpstream(testUpstream, { fromEnv: true });
   else if (envUpstream) upstream = parseUpstream(envUpstream, { fromEnv: true });
   else if (profile) upstream = parseUpstream(profile.baseUrl, { noKey });

@@ -275,7 +275,7 @@ if (!direct && !env.OMC_TEAM_WORKER) {
   }
   let endpoint; let token;
   if (onProvider) {
-    try { endpoint = resolveEndpoint(profile, env); } catch (e) { if (e instanceof ProfileError) fail(e.exit, `${e.message}; worker start aborted`); throw e; }
+    try { endpoint = resolveEndpoint(profile, env, 'worker'); } catch (e) { if (e instanceof ProfileError) fail(e.exit, `${e.message}; worker start aborted`); throw e; }
     // A subscription account is never written into a settings copy, and a translated model is answered only through the gateway:
     // without a running gateway the start ends before any key is read.
     const gateway = subscriptionNeedsGateway(profile);
