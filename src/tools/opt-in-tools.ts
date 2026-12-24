@@ -76,7 +76,7 @@ const GROUP_INSTRUCTIONS: Record<string, string> = {
   [TOOL_CATEGORIES.TEST_REPORT]: 'testreport: test_report_import/_query.',
   [TOOL_CATEGORIES.WEB]: 'web: web_search, untrusted.',
   [TOOL_CATEGORIES.TTS]: 'tts: tts writes speech.',
-  [TOOL_CATEGORIES.INFO]: 'info: omc_info, harness state.',
+  [TOOL_CATEGORIES.INFO]: 'info: omc_info.',
 };
 
 /**
