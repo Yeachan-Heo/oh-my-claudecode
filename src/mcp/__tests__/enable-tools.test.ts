@@ -106,10 +106,10 @@ const BUDGET_BYTES: Record<string, number> = {
   // tools are read at start-up and are not part of the fixed budget.
   custom: 450,
   document: 550,
-  tts: 1400,
   media: 2400, // video_generate and music_generate with FAL_KEY and the fal models written in beforeAll; estimated by hand, not measured yet
   review: 3000,
   secrets: 1100,
+  tts: 1400,
 };
 
 let savedHome: string | undefined;
