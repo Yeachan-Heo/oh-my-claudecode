@@ -40,6 +40,7 @@ Unlike skills that users invoke directly, tools are used internally by agents du
 - [Document](#document) — Reads the text of docx, xlsx and pptx files (opt-in with `OMC_ENABLE_TOOLS=document`)
 - [Remote Tasks](#remote-tasks) — Runs a task on another OMC host through ssh (opt-in with `OMC_ENABLE_TOOLS=remote`)
 - [Custom Tools](#custom-tools) — Tools from user files in the custom tool directories (opt-in with `OMC_ENABLE_TOOLS=custom`, standalone server only)
+- [Stuck Report](#stuck-report) — Agent reports that it is stuck (opt-in with `OMC_REPORT_STUCK=1`)
 - [Secrets](#secrets-opt-in-group-secrets) — Stored secrets kept out of the conversation (opt-in with `OMC_ENABLE_TOOLS=secrets`)
 - [Disabling Tool Groups](#disabling-tool-groups) — Hide tool groups with `OMC_DISABLE_TOOLS`
 
@@ -1008,6 +1009,22 @@ desktop_act(token="<token>", action="key", keys="ctrl+s")
 
 ---
 
+## Stuck Report
+
+An agent that is blocked and cannot make progress on its own calls `report_stuck`. Registered only when `OMC_REPORT_STUCK=1` is set when the MCP server starts. The standalone server (the one the plugin starts) and the in-process server (`createOmcSession()`) both take their tools from the same registry, so both register it. Without the switch the tool does not exist, and `OMC_DISABLE_TOOLS=stuck-report` hides it.
+
+Tool: `report_stuck`.
+
+Takes `category` (`looping`, `cannot_do_request`, `invalid_tool_or_credential`, `missing_context`, `repeated_tool_failure` or `task_failure`) and an optional `detail`: one factual sentence, cut to 300 characters at a word boundary. Answers `Recorded.` and appends one row to `<state root>/state/sessions/<session id>/stuck-reports.jsonl`. The session id comes from `OMC_SESSION_ID`; without it the row goes to `<state root>/state/stuck-reports.jsonl` with a `ppid` field (the process that started the server), and the owner notice names the session `unknown`. With `OMC_OFF_RECORD=1` and no session id no owner notice is sent (the row is still written). The report never changes the work or a decision.
+
+The owner is notified only when the `agent-stuck` event is enabled under `events` in the notification config (`{"events": {"agent-stuck": {"enabled": true}}}`); an enabled platform alone does not send it. The event is sent at every verbosity level, because it is explicit. At most one notice is sent per session and category per server process; later reports in that category are still recorded. No OMC command reads either `stuck-reports.jsonl` file; the owner reads them directly.
+
+```
+report_stuck(category="looping", detail="The same grep ran three times with no new result.")
+```
+
+---
+
 ## Skills
 
 Internal skill management tools used by the runtime to load and list available skills.
@@ -1471,6 +1488,29 @@ Deletes the objects that an artifact's receipt lists, then the receipt. Data the
 artifact_delete(id="demo")
 ```
 
+## Conflict
+
+Git merge conflicts in a file. Registered only when `OMC_ENABLE_TOOLS` names `conflict`.
+
+### Tools
+
+#### `conflict_list`
+
+Lists the conflict blocks of a file, numbered from 1 in file order on each call. Each line gives the block number, its line range (from the `<<<<<<<` line to the `>>>>>>>` line), the number of lines in the `ours`, `base` and `theirs` sides (`base=none` for a 2-way block), and an 8-character hash of the block. Scans the first 10 MB of the file.
+
+```
+conflict_list(path="src/app.ts")
+```
+
+#### `conflict_resolve`
+
+Replaces one block, markers included, with one side (`take`: `ours`, `theirs`, `base` or `both`) or with `content`. Give the block number and the hash from `conflict_list`; when the block no longer has that hash, the call is refused and `conflict_list` has to run again. In `content`, a line that is exactly `@ours`, `@theirs`, `@base` or `@both` is replaced by that side. `base` works only on a 3-way block. The reply counts the conflicts left. Keeps CRLF line endings and the file mode. A symbolic link stays a link, and its target gets the new text. The path must be inside the project. The file must be valid UTF-8 and writable: a file that is not is refused and left as it is. The rewrite replaces the file's inode, so hard links keep the old text and the owner and extended attributes are not kept.
+
+```
+conflict_resolve(path="src/app.ts", block=1, hash="3f9a1c2e", take="ours")
+conflict_resolve(path="src/app.ts", block=2, hash="b04d7e11", content="@ours\n@theirs")
+```
+
 ---
 
 ## IP Lookup
@@ -1669,17 +1709,17 @@ While a group is enabled, the server sends one instructions line for it.
 | `hindsight` | `hindsight_recall`, `hindsight_retain`, `hindsight_reflect` |
 | `research` | `research_start`, `research_ledger`, `research_exec`, `research_complete` |
 | `ssh` | `ssh_exec` |
+| `remote` | `remote_task` |
 | `image` | `generate_image` |
 | `path` | `oc_path` |
 | `geoip` | `ip_lookup` |
-| `sandbox` | `sandbox_snapshot`, `sandbox_fork`, `sandbox_destroy`, `sandbox_release`, `sandbox_list` |
-| `effect` | `effect_commit` |
-| `remote` | `remote_task` |
 | `memory-directives` | `project_memory_remove_directive` |
 | `patch` | `apply_patch`, `apply_patch_undo` |
 | `encoding` | `text_read`, `text_edit` |
 | `acp` | `acp_run` (also needs `OMC_ACP=1`) |
 | `binary` | `binary_open`, `binary_list`, `binary_get`, `binary_edit`, `binary_script` |
+| `sandbox` | `sandbox_snapshot`, `sandbox_fork`, `sandbox_destroy`, `sandbox_release`, `sandbox_list` |
+| `effect` | `effect_commit` |
 | `artifact` | `artifact_publish`, `artifact_list`, `artifact_delete` |
 | `custom` | the tools of the [custom tool directories](#custom-tools) (standalone server only) |
 | `document` | `document_read` |
@@ -1743,6 +1783,14 @@ Run Python in the Ghidra worker on the current binary. The script can change the
 binary_script(code="print(currentProgram.getName())")
 ```
 
+## Session Resources
+
+With `OMC_SESSION_RESOURCES=1` the standalone MCP server lists the 30 newest sessions of the current project as resources `omc-session://<session-uuid>`. The host can attach one after `@` without a model call. Each resource is named by the session's ai-title, or by the start of its first prompt.
+
+The text of a session keeps user and assistant text and one `[tool] Name: argument` line per tool call. Thinking, tool results and side threads are left out. Secrets are redacted by shape, not by meaning: the Slack, Telegram, Bearer and Bot, Anthropic, GitHub and AWS token formats, plus API keys, JWTs and `NAME=value` assignments whose name contains KEY, TOKEN, SECRET, PASSWORD, PASSWD, PASS, PWD or CREDENTIALS. A secret in another shape is not redacted. The text is capped at 32000 characters, keeping the newest turns. Only transcripts of the current project are listed or read. Without the switch the server declares no resources.
+
+---
+
 ## Disabling Tool Groups
 
 Set `OMC_DISABLE_TOOLS` to a comma-separated list of group names to hide those tools from the standalone MCP server and from the in-process server (`omcToolsServer`, `createOmcSession()`) when the server starts. Names are case-insensitive; unknown names are ignored.
@@ -1775,6 +1823,7 @@ export OMC_DISABLE_TOOLS="lsp,python-repl,project-memory"
 | `custom` | the tools of the custom tool directories (standalone server only) |
 | `document` | `document_read` (opt-in group) |
 | `semantic` | `semantic_search`; also stops the semantic index build at SessionStart and `omc index build` |
+| `stuck-report` | `report_stuck` |
 | `interop` | interop tools of the in-process server (registered with `OMC_INTEROP_TOOLS_ENABLED=1`) |
 | `effect` | `effect_commit` |
 | `sandbox` | `sandbox_snapshot`, `sandbox_fork`, `sandbox_destroy`, `sandbox_release`, `sandbox_list` |

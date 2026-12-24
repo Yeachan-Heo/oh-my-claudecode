@@ -29,6 +29,7 @@ import { matchesOmcCliSubcommand } from './lib/omc-cli-match.mjs';
 import { initializeRalphStateForSkill } from './lib/ralph-startup.mjs';
 import { JEV_POINTS } from './lib/jev-points.mjs';
 import { loadContextText } from './lib/context-text-loader.mjs';
+import { offRecordMarkedSync } from './lib/off-record-gate.mjs';
 import { maskHighConfidenceSecrets } from './lib/jev-mask.mjs';
 import { NO_REPLACE, REDACT_BUDGET_MS, appendRedactRows, redactToolResponse, replacementValue, withheldToolResponse } from './lib/tool-output-redact.mjs';
 import { maskSecretLiterals } from './lib/secret-mask.mjs';
@@ -40,6 +41,8 @@ import { blockedOutputHint } from './lib/page-recovery-hint.mjs';
 import { toolPruneMode, toolPruneProjectKey } from './lib/toolprune.mjs';
 import { claimForegroundNeed, needReminder, parseNeed, takeSubagentNeeds } from './lib/subagent-need.mjs';
 import { contentRulesEnabled, openContentRules, postToolContentDecision, toolResponseTexts } from './lib/content-rules.mjs';
+import { clearDeckEntry } from './lib/deck-events.mjs';
+import { historyPathOf } from './lib/transcript-reader.mjs';
 
 const SKIP_HOOKS = (process.env.OMC_SKIP_HOOKS || '').split(',').map(s => s.trim());
 
@@ -1464,6 +1467,26 @@ async function subagentNeedMessage(toolName, toolInput, rawResponse, data, direc
   }
 }
 
+// The repeat and cycle warnings of tool-loop-warning.mjs, on with OMC_JEV_LOOP_WARNING=1 or OMC_LOOP_GUARD=warn|stop. Fail-open.
+async function loopWarningText(data) {
+  let hook = null;
+  let config = null;
+  try {
+    // The module is loaded only when one of its switches is set, so the default path pays nothing.
+    const env = process.env;
+    if (!env.OMC_JEV_LOOP_WARNING && !['warn', 'stop'].includes(String(env.OMC_LOOP_GUARD ?? '').trim())) return '';
+    hook = await import('./tool-loop-warning.mjs');
+    config = hook.loopWarningConfig();
+    if (!config.enabled) return '';
+    const { warnings } = hook.processCall(data, config, await hook.resolveStatePath(config, data));
+    return warnings.join('\n\n');
+  } catch {
+    // fail-open: no warning for this call; an error row in the journal when the module loaded and its config is known
+    if (hook && config) hook.recordError(config, 'other', data);
+    return '';
+  }
+}
+
 const REDACT_FAILED_NOTICE = '[REDACT] masking failed';
 const CUT_FAILED_NOTICE = '[OBSERVE] the element tree was not trimmed';
 
@@ -1647,6 +1670,8 @@ async function main() {
     const toolOutput = maskSecretLiterals(rawOutput, secretLiterals);
     const { clipped: clippedToolOutput, wasTruncated } = clipToolOutputForAnalysis(toolName, toolOutput);
     const sessionId = data.session_id || data.sessionId || 'unknown';
+    // The finished tool answers its own pending permission or question only; a parallel call leaves another entry in place.
+    clearDeckEntry(data.session_id || data.sessionId, { toolUseId: data.tool_use_id || data.toolUseId || null, toolName: data.tool_name || data.toolName || null, toolInput: data.tool_input || data.toolInput || null });
     setJevSessionId(data.session_id || data.sessionId, data.agent_id || data.agentId);
     const directory = data.cwd || data.directory || process.cwd();
     const toolInput = data.tool_input || data.toolInput || {};
@@ -1709,7 +1734,8 @@ async function main() {
         recordHandoffWrite(await resolveOmcStateRoot(directory), {
           sessionId: data.session_id || data.sessionId || '',
           directory,
-          filePath: toolInput.file_path || toolInput.path || '',
+          // The path is written to the handoff marker: a stored secret in it is masked first, as the rest of the written data is.
+          filePath: maskStoredSecretsIn(toolInput.file_path || toolInput.path || '', secretLiterals),
         });
       } catch { /* best-effort: never breaks the hook */ }
     }
@@ -1734,7 +1760,8 @@ async function main() {
         const temp = await import(pathToFileURL(join(dirname(fileURLToPath(import.meta.url)), 'lib', 'temp-tracker.mjs')).href);
         if (temp.tempCleanupMode() !== 'off') {
           const stateDir = join(await resolveOmcStateRoot(directory), 'state');
-          temp.trackToolCallTempFiles({ stateDir, sessionId, toolName, toolInput, toolResponse: data.tool_response, toolUseId: data.tool_use_id, scratchpadDir: data.scratchpad_dir, projectDir: directory });
+          // The paths the call touched are written to the state: the call text and the result are masked with the stored secrets first.
+          temp.trackToolCallTempFiles({ stateDir, sessionId, toolName, toolInput: maskStoredSecretsIn(toolInput, secretLiterals), toolResponse: maskStoredSecretsIn(rawResponse, secretLiterals), toolUseId: data.tool_use_id, scratchpadDir: data.scratchpad_dir, projectDir: directory });
         }
       } catch { /* never breaks the hook */ }
     }
@@ -1745,8 +1772,11 @@ async function main() {
       await syncResearchGateMarker(directory, data.session_id || data.sessionId, toolName, toolInput);
     }
 
-    // Update session statistics. The project is kept only for the tool pruning proposal (OMC_TOOLPRUNE=propose|apply).
+    // Update session statistics. The project is kept only for the tool pruning proposal (OMC_TOOLPRUNE=propose|apply), as the
+    // root SessionStart also uses, so a session run from a subdirectory counts for its repository.
     const toolCount = updateStats(toolName, sessionId, toolPruneMode() === 'off' ? undefined : toolPruneProjectKey(directory));
+
+    const loopWarning = await loopWarningText(data);
 
     // Append Bash commands to ~/.bash_history for terminal recall
     if ((toolName === 'Bash' || toolName === 'bash') && getBashHistoryConfig()) {
@@ -1760,7 +1790,8 @@ async function main() {
       toolName === 'TaskCreate' ||
       toolName === 'TaskUpdate'
     ) {
-      processRememberTags(clippedToolOutput, directory);
+      // An off-record session (OMC_OFF_RECORD=1) writes no <remember> entry.
+      if (!offRecordMarkedSync(sessionId)) processRememberTags(clippedToolOutput, directory);
     }
 
     if (toolName === 'Skill' || toolName === 'skill') {
@@ -1776,7 +1807,8 @@ async function main() {
           typeof data.prompt === 'string' && data.prompt.trim().length > 0
             ? data.prompt
             : 'Ralph loop activated via Skill tool';
-        await initializeRalphStateForSkill(directory, omcRoot, sessionId, rawPrompt);
+        // The prompt is written to the ralph state: masked with the stored secrets first.
+        await initializeRalphStateForSkill(directory, omcRoot, sessionId, maskStoredSecretsIn(rawPrompt, secretLiterals));
       }
 
       const currentState = readSkillActiveState(directory, sessionId);
@@ -1869,10 +1901,30 @@ async function main() {
           sessionId,
           agentId: data.agent_id || data.agentId || '',
           stateDir: join(await resolveOmcStateRoot(directory), 'state'),
+          transcriptPath: historyPathOf(data.transcript_path || data.transcriptPath || '', sessionId, data.agent_id || data.agentId || ''),
         });
         if (contentSession) contentRules = postToolContentDecision(contentSession, { toolName, toolInput, toolResponseTexts: toolResponseTexts(rawResponse) });
       } catch { /* the content rules are skipped for this call */ }
     }
+
+    // Opt-in discipline mode (OMC_DISCIPLINE or ~/.omc/discipline.json): counts a successful edit and a passing check for the
+    // Stop gate (lib/discipline.mjs). Loaded only here, so the hook stays cheap while the mode is off.
+    try {
+      const discipline = await import(pathToFileURL(join(__dirname, 'lib', 'discipline.mjs')).href);
+      if (discipline.disciplineOn()) {
+        const { writePath } = await resolveSessionStatePathsForHook(directory, discipline.DISCIPLINE_STATE_NAME, data.session_id || data.sessionId || undefined, { fileName: discipline.DISCIPLINE_STATE_FILE });
+        discipline.recordDisciplineEvent(writePath, {
+          toolName,
+          command: toolInput?.command,
+          filePath: toolInput?.file_path ?? toolInput?.notebook_path,
+          // A Bash check fails by its exit code, as the TDD guard above reads it; an edit fails by its structured result.
+          failed: toolName === 'Bash'
+            ? isNonZeroExitWithOutput(clippedToolOutput) || CLAUDE_FAILED_EXIT_LINE.test(clippedToolOutput)
+            : structuredWriteFailure === true,
+          background: isBackgroundToolInvocation(toolInput),
+        });
+      }
+    } catch { /* never breaks the hook */ }
 
     // Generate contextual message, then compose it with the tool result (masking, see composeToolOutput)
     const pageRecoveryHint = process.env.OMC_PAGE_RECOVERY === '1' ? blockedOutputHint(toolName, toolInput, rawResponse) : null;
@@ -1885,6 +1937,7 @@ async function main() {
         toolInput,
       }),
       await maybeBuildPreemptiveCompactionMessage(toolName, maskedData, directory),
+      loopWarning,
     );
     // Build response - use hookSpecificOutput.additionalContext for PostToolUse
     const yieldMessage = await agentYieldMessage(toolName, data, rawResponse, directory, secretLiterals);

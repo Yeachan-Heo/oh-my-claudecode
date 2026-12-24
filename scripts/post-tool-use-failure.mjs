@@ -9,6 +9,7 @@ import { Buffer } from 'node:buffer';
 import { existsSync, readFileSync, mkdirSync } from 'fs';
 import { join, sep, resolve } from 'path';
 import { readStdin } from './lib/stdin.mjs';
+import { clearDeckEntry } from './lib/deck-events.mjs';
 import { atomicWriteFileSync, withStateFileLockAtPathSync } from './lib/atomic-write.mjs';
 import { resolveOmcStateRoot, resolveSessionStatePathsForHook, resolveTddRulesRoot } from './lib/state-root.mjs';
 import { readTddRules, recordTddFields, tddFieldsOfBash, tddFieldsOfBashWrite, tddFieldsOfTaskOutput, tddStateOn, tddTaskOutputFailed, tddTaskOutputStatus, tddTaskOutputTaskId, tddTaskOutputTerminal, tddTestNotRun, TDD_STATE_FILE, TDD_STATE_NAME } from './lib/tdd-guard.mjs';
@@ -19,6 +20,7 @@ import { errorSeriesKey, finalThreshold, nudgeThreshold } from './lib/jev-failur
 import { computerUseEnabled } from './lib/computer-use.mjs';
 import { computerFailureNote } from './computer-observe.mjs';
 import { blockedErrorHint } from './lib/page-recovery-hint.mjs';
+import { reportStuckHint } from './lib/report-stuck-hint.mjs';
 import { loadSecretLiterals, maskedCallData } from './lib/secret-literals.mjs';
 import { unwrapSecretProxy } from './lib/secret-substitute.mjs';
 
@@ -433,6 +435,9 @@ async function main() {
     const { literals: secretLiterals, notice: secretNotice } = loadSecretLiterals();
     const maskedData = maskedCallData(data, secretLiterals);
 
+    // A failed tool answers its own Stream Deck entry too; the failure output never reaches PostToolUse.
+    clearDeckEntry(data?.session_id || data?.sessionId, { toolUseId: data?.tool_use_id || null, toolName: data?.tool_name || null, toolInput: data?.tool_input || null });
+
     await runAgentPool(maskedData);
 
     // Opt-in shell checks (OMC_SHELL_CHECKS=1): record known Bash/PowerShell error classes. Never affects the hook.
@@ -583,7 +588,8 @@ async function main() {
         : { nudge: existingState.nudge_sent === 1, end: existingState.end_sent === 1 };
       if (series.newAttempt) { // a package member fires nothing (one attempt per model response)
         if (series.n >= finalThreshold() && !previous.end) { // final state fires once per series
-          steeringText = seriesEndStateText(toolName, series.n);
+          const stuckHint = reportStuckHint(); // a pointer to report_stuck, only with OMC_REPORT_STUCK=1
+          steeringText = seriesEndStateText(toolName, series.n) + (stuckHint ? `\n${stuckHint}` : '');
           seriesFlags = { nudge: true, end: true };
         } else if (series.n >= nudgeThreshold() && !previous.nudge && !previous.end) { // nudge fires once per series
           steeringText = seriesNudgeText(toolName, series.n);
@@ -610,6 +616,13 @@ async function main() {
       console.error('[omc-tool-failure] state write skipped because the exclusive lock was unavailable');
     }
 
+    // The series that ends here (final state) marks its call as stopped when the loop guard runs in stop mode
+    // (OMC_LOOP_GUARD=stop, lib/loop-guard.mjs): the same call is refused by PreToolUse. Fail-open.
+    if (steeringText && seriesFlags.end && String(process.env.OMC_LOOP_GUARD ?? '').trim() === 'stop') {
+      try {
+        await (await import('./lib/loop-guard.mjs')).markLoopGuardStopped(data, directory);
+      } catch { /* the guard never changes the failure output */ }
+    }
     // Opt-in (OMC_PAGE_RECOVERY=1): a WebFetch error that names a block points at the recovery skill.
     const pageRecoveryHint = process.env.OMC_PAGE_RECOVERY === '1' ? blockedErrorHint(toolName, maskedData.tool_input, maskedData.error || '') : null;
 
