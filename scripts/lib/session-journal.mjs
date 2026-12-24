@@ -21,6 +21,7 @@ import { maskSecrets } from './jev-mask.mjs';
 import { loadSecretLiterals } from './secret-literals.mjs';
 import { maskSecretLiterals } from './secret-mask.mjs';
 import { transcriptAgent } from './jev-task-list.mjs';
+import { offRecordMarkedSync } from './off-record-gate.mjs';
 
 export const JOURNAL_HEADER = '[OMC: work state from before the compaction, session journal]';
 // The block's budget in bytes, header included.
@@ -137,10 +138,11 @@ export function readJournal(stateRoot, sessionId, agentId = null) {
  * Appends the prompt the user typed (UserPromptSubmit), masked. Text that is not the user's words (a scheduled task, a message from
  * another session, an output of a background agent: NOT_USER_PREFIXES) gets no row. The stored secret literals are masked first, so a
  * value with no known shape is masked too; when the secret store cannot be read they cannot be masked, and no row is written.
+ * An off-record session (OMC_OFF_RECORD=1) writes no row.
  */
 export function recordPrompt(stateRoot, sessionId, agentId, prompt, env = process.env) {
   try {
-    if (!journalOn(env) || !sessionId || !stateRoot) return;
+    if (!journalOn(env) || !sessionId || !stateRoot || offRecordMarkedSync(sessionId, env)) return;
     const text = String(prompt ?? '');
     if (!text.trim() || NOT_USER_PREFIXES.some((prefix) => text.trimStart().startsWith(prefix))) return;
     const { literals, notice } = loadSecretLiterals();
@@ -153,11 +155,13 @@ export function recordPrompt(stateRoot, sessionId, agentId, prompt, env = proces
 /**
  * Appends the registry events of one PostToolUse ("post") or PostToolUseFailure ("failure") input (deriveCompactionEvents). An `ok`
  * row closes only the open error of the same tool and key: the open errors are kept in one marker file per tool and key, not read from the rows.
+ * As for the prompts, an off-record session writes no row, and neither does a call while the secret store cannot be read.
  */
 export function recordToolEvent(kind, data, stateRoot, { env = process.env, listRecord = null } = {}) {
   try {
     const sessionId = data?.session_id || data?.sessionId;
-    if (!data || !journalOn(env) || !sessionId || !stateRoot) return;
+    if (!data || !journalOn(env) || !sessionId || !stateRoot || offRecordMarkedSync(sessionId, env)) return;
+    if (loadSecretLiterals().notice) return;
     const agentId = data.agent_id || data.agentId || null;
     const path = journalPath(stateRoot, sessionId, agentId);
     const tool = String(data.tool_name || data.toolName || '');

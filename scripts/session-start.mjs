@@ -2533,7 +2533,9 @@ async function main() {
       }
     }
     // Opt-in task list (OMC_TASK_LIST=1): after a compaction or a resume the open tasks of this agent go back into the context, once.
-    let listLineAdded = (compaction.context || '').includes('Open tasks: ');
+    // The session journal's block, when it went in, carries the open tasks too.
+    let listLineAdded = (compaction.context || '').includes('Open tasks: ')
+      || (compaction.registryDue !== false && /^Open tasks:$/m.test(journalText));
     if (process.env.OMC_TASK_LIST === '1' && (data.source === 'compact' || data.source === 'resume') && sessionId && !listLineAdded) {
       try {
         const lib = await import(pathToFileURL(join(__dirname, 'lib', 'jev-task-list.mjs')).href);
