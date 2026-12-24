@@ -47,11 +47,15 @@ jobs:
           NODE_OPTIONS: --max-old-space-size=4096
         run: npm run lint --if-present
 
-  test:
-    name: Test
+  test-shard:
+    name: Test (shard ${{ matrix.shard }}/2)
     if: github.event_name != 'push' || github.ref_type != 'tag'
     runs-on: ubuntu-latest
     timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2]
     steps:
       - uses: actions/checkout@v4
         with:
@@ -70,11 +74,24 @@ jobs:
       - name: Build TypeScript for runtime entrypoint tests
         run: npx tsc -p tsconfig.build.json
 
-      - name: Run functional tests
-        run: npm test -- --run
+      - name: Run functional tests (shard ${{ matrix.shard }}/2)
+        run: npm test -- --run --shard=${{ matrix.shard }}/2
 
+      # Runs once, in shard 1: the benchmark is serialized and must not share the runner pool with another shard.
       - name: Run subagent-lock performance test
+        if: matrix.shard == 1
         run: npm exec vitest -- run tests/perf/subagent-lock.bench.ts --fileParallelism=false --maxWorkers=1
+
+  # Required check. Passes only when every shard succeeded; fails when a shard failed, was cancelled, or was skipped.
+  test:
+    name: Test
+    if: always() && (github.event_name != 'push' || github.ref_type != 'tag')
+    needs: test-shard
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Require every test shard to succeed
+        run: test "${{ needs.test-shard.result }}" = "success"
 
   browser-launcher:
     # The browser launcher needs Node.js 22 or newer (scripts/lib/browser-session.mjs). The `test` job runs on Node 20,
