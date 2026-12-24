@@ -10,6 +10,8 @@ import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { type AtomicBatchWrite, atomicWriteBatchSync, atomicWriteFileSync } from '../../lib/atomic-write.js';
 import { type BackupFile, encodeBackup, parseBackup } from '../backup/index.js';
+import { assertNoBlacklistedField, assertNotBlacklisted } from '../../lib/memory-guard/blacklist.js';
+import { memoryGuardEnabled } from '../../lib/memory-guard/config.js';
 import { getMemoryPath, withProjectMemoryLock } from '../../hooks/project-memory/storage.js';
 import { getWikiDir } from '../../hooks/wiki/storage.js';
 import { getRuntimePackageVersion } from '../../lib/version.js';
@@ -343,6 +345,15 @@ export async function restoreMemoryBackup(options: {
     const target = targetOf(projectRoot, omcRoot, file.path);
     if (target === null) throw new Error(`the snapshot holds a path outside the memory set: ${file.path}`);
     targets.set(file.path, target);
+  }
+
+  // Checked before the pre-restore snapshot, which is itself a write: one blacklisted text refuses the whole restore.
+  if (memoryGuardEnabled()) {
+    for (const file of parsed.files) {
+      const text = file.data.toString('utf8');
+      if (targets.get(file.path) === getMemoryPath(projectRoot)) assertNoBlacklistedField(projectRoot, JSON.parse(text));
+      else assertNotBlacklisted(projectRoot, [text]);
+    }
   }
 
   return withProjectMemoryLock(projectRoot, async () => {
