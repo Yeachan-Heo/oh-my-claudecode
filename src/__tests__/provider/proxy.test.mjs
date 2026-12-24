@@ -1385,7 +1385,7 @@ describe.skipIf(process.platform === 'win32')('provider proxy', () => {
     const answer = await streamAnswer(c);
     expect(answer.status).toBe(200);
     expect(answer.text).toContain('hello');
-    expect(answer.text.match(/message_stop/g)).toHaveLength(1);
+    expect(answer.text.match(/event: message_stop/g)).toHaveLength(1);
     expect(answer.text).not.toContain('upstream stream');
     expect(answer.text).not.toContain('translation failed');
   });

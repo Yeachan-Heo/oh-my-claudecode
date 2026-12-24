@@ -443,8 +443,8 @@ const isDone = (state) => state.done === true;
 // Translates Kiro's event stream into Anthropic events. Text and tool calls stream as they arrive; metadata gives usage.
 // Exception frames end the answer with an error event (after output) or are read by peekException (before output).
 class KiroStream extends wire.AnthropicEvents {
-  constructor(model, ids, mask) {
-    super(model, mask);
+  constructor(model, ids, mask, shim = null) {
+    super(model, mask, shim);
     this.ids = ids;
     this.binary = true;
     this.decoder = new EventStreamDecoder();
@@ -528,8 +528,8 @@ class KiroStream extends wire.AnthropicEvents {
 }
 
 // The Anthropic message of a complete Kiro answer, for a request that is not streamed.
-function aggregate(buffer, model, ids, mask) {
-  const stream = new KiroStream(model, ids, mask);
+function aggregate(buffer, model, ids, mask, shim = null) {
+  const stream = new KiroStream(model, ids, mask, shim);
   const text = stream.start() + stream.push(buffer) + stream.end('');
   const message = { id: null, type: 'message', role: 'assistant', model, content: [], stop_reason: null, stop_sequence: null, usage: { input_tokens: 0, output_tokens: 0 } };
   const blocks = new Map();
