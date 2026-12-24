@@ -25,6 +25,8 @@ import {
   writeBundleDir,
 } from '../../features/memory-bundle/index.js';
 import { resolveToWorktreeRoot } from '../../lib/worktree-paths.js';
+import { GBRAIN_IMPORT_DEFAULT_LIMIT, importGbrainPages } from '../../features/memory-bundle/gbrain-import.js';
+import { normalizeGbrainBin, normalizeGbrainPrefix } from '../../features/memory-publish/gbrain.js';
 
 function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
@@ -161,6 +163,14 @@ export interface MemoryImportFromOptions {
   retry?: boolean;
   /** codex: cancel the condensing job; a later run needs --retry. */
   cancel?: boolean;
+  /** gbrain: send the pages; without it only the preview runs. */
+  apply?: boolean;
+  /** gbrain: pages taken in this run (default 50). */
+  limit?: number;
+  /** gbrain: only pages of this type. */
+  type?: string;
+  /** gbrain: only pages whose slug starts with this. */
+  slugPrefix?: string;
 }
 
 function parseSectionList(value: string | undefined): number[] | undefined {
@@ -261,6 +271,33 @@ export async function memoryImportFromCommand(from: string, options: MemoryImpor
         console.log(`stopped: ${report.stopped}`);
         return 1;
       }
+      return 0;
+    }
+    if (from === 'gbrain') {
+      const env = options.env ?? process.env;
+      const bin = normalizeGbrainBin(env.OMC_GBRAIN_BIN ?? 'gbrain');
+      const ownPrefix = normalizeGbrainPrefix(env.OMC_GBRAIN_SLUG_PREFIX ?? 'omc');
+      if (bin === null || ownPrefix === null) throw new Error('OMC_GBRAIN_BIN or OMC_GBRAIN_SLUG_PREFIX is not valid');
+      // Refused rather than guessed: an --apply with --dry-run must not write the pages the dry run was asked to only report.
+      if (options.apply === true && options.dryRun === true) throw new Error('--apply and --dry-run cannot be given together');
+      if (options.limit !== undefined && (!Number.isSafeInteger(options.limit) || options.limit < 1)) {
+        throw new Error('--limit must be a whole number of at least 1');
+      }
+      const report = await importGbrainPages({
+        projectRoot,
+        bin,
+        ownPrefix,
+        apply: options.apply === true,
+        limit: options.all === true ? undefined : (options.limit ?? GBRAIN_IMPORT_DEFAULT_LIMIT),
+        type: options.type,
+        slugPrefix: options.slugPrefix,
+      });
+      console.log(`listed ${report.listed}: ${report.fresh} new, ${report.known} already imported, ${report.own} own export skipped`);
+      if (!options.apply) {
+        console.log('preview only: nothing written; add --apply to take in up to the limit');
+        return 0;
+      }
+      console.log(`wrote ${report.wikiPagesWritten} wiki pages, ${report.skippedEmpty} empty skipped, ${report.failed} could not be read, ${report.titleTaken} skipped: title held by another page`);
       return 0;
     }
     throw new Error(`unknown source: ${from}`);
@@ -365,9 +402,13 @@ export function registerMemoryBundleCommands(memoryCmd: Command): void {
   memoryCmd
     .command('import [target]')
     .description('Import a bundle (a directory or a JSON file), or with --from the host memory (claude-auto, watch)')
-    .option('--from <source>', 'claude-auto, watch, mem0 or supermemory: import host or provider memories as wiki pages')
+    .option('--from <source>', 'claude-auto, watch, mem0, supermemory or gbrain: import host, provider or gbrain memories as wiki pages')
     .option('--source <dir>', 'claude-auto: the auto memory directory to import (under the projects directory or autoMemoryDirectory)')
-    .option('--all', 'claude-auto: import the auto memory of every project')
+    .option('--all', 'claude-auto: import the auto memory of every project; gbrain: take in every new page')
+    .option('--apply', 'gbrain: take in the pages (without it only the preview runs)')
+    .option('--limit <n>', 'gbrain: pages taken in this run (default 50)')
+    .option('--type <type>', 'gbrain: only pages of this type')
+    .option('--slug-prefix <prefix>', 'gbrain: only pages whose slug starts with this')
     .option('--source-account <label>', 'mem0, supermemory: the label of the account (records of two accounts stay apart)')
     .option('--user <id>', 'mem0: the user id whose memories are imported')
     .option('--namespace <name>', 'supermemory: the namespace whose memories are imported')
@@ -390,6 +431,7 @@ export function registerMemoryBundleCommands(memoryCmd: Command): void {
         maxRecords: raw.maxRecords === undefined ? undefined : Number(raw.maxRecords),
         timeoutMs: raw.timeoutMs === undefined ? undefined : Number(raw.timeoutMs),
         maxCalls: raw.maxCalls === undefined ? undefined : /^\d+$/.test(String(raw.maxCalls)) ? Number(raw.maxCalls) : Number.NaN,
+        limit: raw.limit === undefined ? undefined : Number(raw.limit),
       } as MemoryImportOptions & MemoryImportFromOptions & { from?: string };
       if (options.from !== undefined) {
         process.exitCode = await memoryImportFromCommand(options.from, options);

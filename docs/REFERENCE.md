@@ -1019,25 +1019,6 @@ omc capture-terminal --run 'npm run build' --input '{WaitFor:done}' --source-lab
 - `--input` steps for `--run`, in order: `{Enter}`, `{WaitFor:text}` (polls the pane, scrollback included, until the text appears, default limit 10000 ms, `--wait-for-timeout-ms`), or literal text typed as keys; `--dwell-ms` (default 500) pauses before the capture
 - Exit codes: 0 written, 1 capture or write failed, 2 usage error (give exactly one of `--pane`, `--from-file` or `--run`)
 
-### `omc backup`
-
-Export, verify, restore, and compare a copy of the OMC state (`.omc` or the centralized state directory) and its configuration (the user and project `omc.jsonc`/`config.jsonc` files and `.omc-config.json`).
-
-```bash
-omc backup export --out ~/omc-backup.ndjson
-omc backup verify ~/omc-backup.ndjson
-omc backup restore ~/omc-backup.ndjson --destination ~/omc-restored --execute
-omc backup receipt ~/omc-restored
-omc backup compare ~/omc-backup.ndjson ~/omc-restored
-```
-
-- `export` writes a new NDJSON file with mode 0600 and refuses to overwrite one. Lock files, rollback leftovers, and atomic-write temporaries are left out; `logs/` only with `--include-logs`. Symbolic links in the state root are not followed; a configuration file that is a symbolic link is followed, and a link whose target is missing fails the export. `export` prints the state root it read and the number of state files. It fails, and writes nothing, when that root holds no state file, so a missing or mistyped state root cannot produce an archive that holds only the configuration. The state root is taken from the environment of the command, so a centralized `OMC_STATE_DIR` must be set there.
-- Masking is by key name only, unless `--include-secrets` is given: the value under a key whose name contains `webhook`, or ends in `token(s)` (except a count such as `maxTokens`), `secret(s)`, `password`, `passwd`, `passphrase`, `key` (for example `apiKey`, `AWS_SECRET_ACCESS_KEY`, `privateKey`), `apiKeys`, `credential(s)`, `authorization`, `cookie` or `connectionString`, is replaced by `[redacted]`; so is the whole `env` block of an MCP server, and every `headers` value. In a string under a key whose name ends in `uri`, `url` or `dsn`, only the password of a `scheme://user:password@host` value is replaced. A secret under any other name, inside a value (an `args` entry such as `--api-key`, a password in a URL) is not masked. The masked files are `.omc-config.json`, the user `config.jsonc` and the project `.claude/omc.jsonc`; each is written back as plain JSON, so its comments are not kept.
-- An archive holds at most 128 MiB of state: `export` refuses the state as soon as the files it reads take it over, before it reads the file that does so; it also refuses an archive whose text would be over 256 MiB, which is the size `verify`, `restore` and `compare` accept, so an archive that `export` writes can be read back. `export` writes nothing in either case, and it refuses an `--out` inside the state root. Both are limits of the single-string format, not of the state itself: back up a larger state in parts.
-- Each record carries the SHA-256 of the line before it, and the seal carries the chain hash (`archive_sha256`). `verify` checks the chain and every file hash and exits 1 on the first failure; `--expected-sha256` also pins the value.
-- `restore` is a dry run unless `--execute` is given. It writes only into an absent or empty directory, never into the active state root, and never into the live configuration. It reads every file back before writing `verified-restore.json`. `receipt` prints `verified`, `incomplete`, or `absent` and exits 0 only for `verified`.
-- `compare` prints `added`, `removed`, and `changed` paths as JSON, comparing SHA-256 digests of two archives or restored directories.
-
 ### `omc session timeline | turns | usage | compare | export`
 
 ```bash
@@ -1112,6 +1093,8 @@ omc memory import --from codex --dir <folder> --preview | --sections 1,3 | --con
 - `claude-auto` reads the Claude Code auto memory of the project (or the `autoMemoryDirectory` setting). A source whose real path leaves the projects directory is refused; with `--all` such a directory is skipped and reported as refused.
 - `watch` reads Markdown files from the folders named in `OMC_MEMORY_WATCH_ROOTS` (separated by commas). At session start the same import runs only with `OMC_MEMORY_WATCH_IMPORT=1`. Hidden names, links and files over 64 KiB are skipped; sources are never written.
 - `mem0` and `supermemory` read the provider's HTTP API with `MEM0_API_KEY` or `SUPERMEMORY_API_KEY`. Nothing is sent before the namespace and the key are checked.
+- `gbrain` reads the pages of a gbrain brain through the `gbrain` command (`OMC_GBRAIN_BIN`). Preview by default; `--apply` takes in up to 50 pages (`--limit`, or `--all`), and `--apply` with `--dry-run` is refused. A page of another origin with the same title is never overwritten; five failed `gbrain get` calls in a row stop the import with exit 1. See [MEMORY-PUBLISH.md](MEMORY-PUBLISH.md).
+- `omc memory publish obsidian` writes every page of the project into `<vault>/OMC/<source>/<project>-<8 hex>/` (in batches of 100). `omc memory publish drain` sends the queue to the sinks switched on, and only while `OMC_MEMORY_PUBLISH=1` and the project is not in `OMC_MEMORY_PUBLISH_EXCLUDE`. See [MEMORY-PUBLISH.md](MEMORY-PUBLISH.md).
 - `codex` reads a Codex memory folder. `--condense` makes one claude call per pack of 8 sections, up to `--max-calls` (default 32) and a 512000-token budget; `--retry` resumes without calling the packs already done. `--dry-run` writes nothing and calls no model; `--cancel` stops a running job before its next pack.
 - Imported items are wiki pages tagged `imported`; a repeat import stores nothing new. Codex pages imported before the Codex section keys changed must be deleted before importing again. A page written by another source is never replaced: the title gets a number, as `title (2)`. With `OMC_PRIVATE_TAGS=1` private blocks are removed from every import before it is stored or sent to a model.
 

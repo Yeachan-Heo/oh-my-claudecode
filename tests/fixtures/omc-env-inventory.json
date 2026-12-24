@@ -662,6 +662,14 @@
       "class": "public"
     },
     {
+      "name": "OMC_GBRAIN_BIN",
+      "class": "public"
+    },
+    {
+      "name": "OMC_GBRAIN_SLUG_PREFIX",
+      "class": "public"
+    },
+    {
       "name": "OMC_GEMINI_DEFAULT_MODEL",
       "class": "public"
     },
@@ -1246,6 +1254,26 @@
       "class": "public"
     },
     {
+      "name": "OMC_MEMORY_PUBLISH",
+      "class": "public"
+    },
+    {
+      "name": "OMC_MEMORY_PUBLISH_EXCLUDE",
+      "class": "public"
+    },
+    {
+      "name": "OMC_MEMORY_PUBLISH_GBRAIN",
+      "class": "public"
+    },
+    {
+      "name": "OMC_MEMORY_PUBLISH_NOTION",
+      "class": "public"
+    },
+    {
+      "name": "OMC_MEMORY_PUBLISH_OBSIDIAN_VAULT",
+      "class": "public"
+    },
+    {
       "name": "OMC_MEMORY_RECALL",
       "class": "public"
     },
@@ -1432,6 +1460,18 @@
     {
       "name": "OMC_NOTIFY_VERBOSITY",
       "class": "internal"
+    },
+    {
+      "name": "OMC_NOTION_AUTO_CREATE_PROPERTIES",
+      "class": "public"
+    },
+    {
+      "name": "OMC_NOTION_DATABASE_ID",
+      "class": "public"
+    },
+    {
+      "name": "OMC_NOTION_TOKEN",
+      "class": "public"
     },
     {
       "name": "OMC_NTFY_MARKDOWN",
