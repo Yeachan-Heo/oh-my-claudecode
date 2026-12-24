@@ -4,7 +4,7 @@
 import { spawn } from 'node:child_process';
 import { existsSync, unlinkSync } from 'node:fs';
 import type { AcpAgentSpec } from './config.js';
-import { adapterEnv } from './client.js';
+import { adapterEnv, resolveAdapterInvocation } from './client.js';
 import { listSessions, saveSession, socketPathFor, touch, type SessionRecord } from './registry.js';
 import { processStartedAt } from './process-identity.js';
 
@@ -19,11 +19,13 @@ const REAP_ESCALATION_MS = 2000;
  */
 export function probeAdapter(spec: AcpAgentSpec): Promise<string> {
   return new Promise((resolve) => {
-    const child = spawn(spec.command, [...spec.args, '--version'], {
+    const invocation = resolveAdapterInvocation(spec.command, [...spec.args, '--version']);
+    const child = spawn(invocation.command, invocation.args, {
       env: adapterEnv(spec.envAllow),
       stdio: ['pipe', 'pipe', 'pipe'],
       windowsHide: true,
-      ...(process.platform === 'win32' ? { shell: true } : { detached: true }),
+      ...(invocation.windowsVerbatimArguments ? { windowsVerbatimArguments: true } : {}),
+      ...(process.platform === 'win32' ? {} : { detached: true }),
     });
     let stdout = '';
     let stderr = '';

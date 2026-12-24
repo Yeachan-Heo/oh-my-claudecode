@@ -6,6 +6,7 @@
  */
 import { spawn, type ChildProcess } from 'node:child_process';
 import { once } from 'node:events';
+import { quoteForCmd } from '../cli/tmux-utils.js';
 import type { AcpAgentSpec } from './config.js';
 import { PermissionGate, type PermissionContext, type PermissionParams } from './permissions.js';
 import { AcpError, JsonRpcPeer, maxMessageBytes } from './jsonrpc.js';
@@ -42,9 +43,43 @@ export function adapterEnv(
   return out;
 }
 
+export interface AdapterInvocation {
+  command: string;
+  args: string[];
+  /** Passed to spawn on Windows so cmd.exe receives the already quoted command line unchanged. */
+  windowsVerbatimArguments?: boolean;
+}
+
+/** Strips the old workaround's outer quotes from a Windows command or argument, so it is quoted exactly once. */
+function unquoteForCmd(value: string): string {
+  return value.length >= 2 && value.startsWith('"') && value.endsWith('"') ? value.slice(1, -1) : value;
+}
+
+/**
+ * The process to spawn for an adapter. Off Windows the command and args go straight to spawn. On Windows they run through COMSPEC:
+ * bare commands such as npx are .cmd shims that need cmd.exe, and cmd.exe only keeps a value with a space together when the whole
+ * command line is quoted for it (issue #6093).
+ */
+export function resolveAdapterInvocation(
+  command: string,
+  args: string[],
+  platform: NodeJS.Platform = process.platform,
+  env: NodeJS.ProcessEnv = process.env,
+): AdapterInvocation {
+  if (platform !== 'win32') return { command, args: [...args] };
+  const comspec = Object.entries(env).find(([name]) => name.toUpperCase() === 'COMSPEC')?.[1] || 'cmd.exe';
+  const commandLine = [unquoteForCmd(command), ...args.map(unquoteForCmd)].map(quoteForCmd).join(' ');
+  // /s strips one outer pair of quotes from the whole line, so the per-value quotes survive intact.
+  return {
+    command: comspec,
+    args: ['/d', '/s', '/c', `"${commandLine}"`],
+    windowsVerbatimArguments: true,
+  };
+}
+
 /**
  * Stops the adapter's whole process tree. On POSIX the adapter's process group is signalled. Windows has no process group, and the adapter
- * is started through cmd.exe (shell: true): a kill of that shell leaves the adapter and its children running. There taskkill /T /F ends the
+ * is started through cmd.exe (COMSPEC): a kill of that shell leaves the adapter and its children running. There taskkill /T /F ends the
  * tree, and the plain kill of the shell is only the fallback when taskkill cannot run or fails.
  */
 export function signalAdapter(
@@ -144,14 +179,15 @@ export class AcpConnection {
     const env = options.env ?? process.env;
     // Read before the spawn: an invalid limit (ACP_CONFIG_INVALID) must not leave an adapter running.
     const limit = maxMessageBytes(env);
-    const child = spawn(options.spec.command, options.spec.args, {
+    const invocation = resolveAdapterInvocation(options.spec.command, options.spec.args, process.platform, env);
+    const child = spawn(invocation.command, invocation.args, {
       cwd: options.cwd,
       env: adapterEnv(options.spec.envAllow, env),
       stdio: ['pipe', 'pipe', 'pipe'],
       windowsHide: true,
-      // Windows starts a command such as npx through its .cmd shim, which needs a shell (as in hooks/plugin-patterns). The command and
-      // its args come from the local config, never from the task: the task travels over the JSON-RPC stream.
-      ...(process.platform === 'win32' ? { shell: true } : {}),
+      // Windows starts a command such as npx through its .cmd shim, which needs cmd.exe; resolveAdapterInvocation quotes every value
+      // for it. The command and its args come from the local config, never from the task: the task travels over the JSON-RPC stream.
+      ...(invocation.windowsVerbatimArguments ? { windowsVerbatimArguments: true } : {}),
       // Own process group, so close() can reach the adapter's children too.
       ...(process.platform === 'win32' ? {} : { detached: true }),
     });
