@@ -523,6 +523,11 @@ function teamWorkerIdentity() {
   return (process.env.OMC_TEAM_WORKER || process.env.OMX_TEAM_WORKER || '').trim();
 }
 
+// The calls whose command text the Bash guards read: Bash, and Monitor when it carries a command string (a Monitor without one has no text to read).
+function isShellCommandCall(toolName, toolInput) {
+  return toolName === 'Bash' || toolName === 'bash' || (toolName === 'Monitor' && typeof toolInput?.command === 'string');
+}
+
 function workerCommandViolation(command) {
   if (!command) return null;
   if (WORKER_BLOCKED_TMUX_PATTERN.test(command)) {
@@ -1817,8 +1822,8 @@ async function main() {
     return;
   }
 
-  // Handle Bash tool separately - check for file modification patterns
-  if (toolName === 'Bash' || toolName === 'bash') {
+  // Handle Bash and Monitor (with a command) separately - check for file modification patterns
+  if (isShellCommandCall(toolName, data.tool_input || data.toolInput || {})) {
     const toolInput = data.tool_input || data.toolInput || {};
     const command = toolInput.command || '';
     if (worker) {

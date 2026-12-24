@@ -1,10 +1,11 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { chmod, mkdir, mkdtemp, realpath, rm, writeFile } from 'fs/promises';
-import { chmodSync, existsSync, renameSync, writeFileSync } from 'node:fs';
+import { chmod, mkdir, mkdtemp, realpath, writeFile } from 'fs/promises';
+import { chmodSync, existsSync, mkdirSync, renameSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'path';
 import { tmpdir } from 'os';
 import type { CliAgentType } from '../model-contract.js';
 import type { TeamConfig, TmuxServerIdentity } from '../types.js';
+import { removeWithPushGuards } from './push-guard-cleanup.js';
 import { absPath, teamStateRoot, TeamPaths } from '../state-paths.js';
 import {
   activateTeamInstanceUnderLock,
@@ -130,6 +131,15 @@ const tmuxSessionMocks = vi.hoisted(() => {
   };
 });
 
+/**
+ * The real worktree creation makes the worker directory, and the push guard reads it (git -C), so the mock makes it too.
+ */
+function createWorkerWorktreeDir(root: string): string {
+  const path = join(resolve(root), '.omc', 'team', 'demo-team', 'worktrees', 'worker-1');
+  mkdirSync(path, { recursive: true });
+  return path;
+}
+
 const gitWorktreeMocks = vi.hoisted(() => ({
   ensureWorkerWorktree: vi.fn(),
   installWorktreeRootAgents: vi.fn(),
@@ -211,7 +221,11 @@ vi.mock('../git-worktree.js', () => ({
 }));
 
 vi.mock('../runtime-owner-client.js', () => ({ resolveRuntimeCliPath: () => '/runtime-cli.js' }));
-vi.mock('../worker-launch-ack.js', () => workerLaunchMocks);
+vi.mock('../worker-launch-ack.js', async (importOriginal) => ({
+  ...workerLaunchMocks,
+  // The guard environment (external-push-guard.ts) builds the worker env with the real function.
+  buildProviderEnvironment: (await importOriginal<typeof import('../worker-launch-ack.js')>()).buildProviderEnvironment,
+}));
 
 import { scaleDown, scaleUp } from '../scaling.js';
 
@@ -343,12 +357,35 @@ describe('scaleUp launch config', () => {
     await activateFixtureInstance('demo-team', cwd);
   });
 
-  afterEach(async () => {
+  afterEach(() => {
     if (cwd) {
-      await rm(cwd, { recursive: true, force: true });
+      removeWithPushGuards(cwd);
     }
     if (previousStateDir === undefined) delete process.env.OMC_STATE_DIR;
     else process.env.OMC_STATE_DIR = previousStateDir;
+  });
+
+  it('gives a codex scale-up worker git a core.hooksPath that points at its push guard', async () => {
+    modelContractMocks.buildWorkerArgv.mockReturnValue(['/usr/bin/codex', 'exec']);
+
+    const result = await scaleUp(
+      'demo-team',
+      1,
+      'codex',
+      [{ subject: 'demo', description: 'demo task' }],
+      cwd,
+      { OMC_TEAM_SCALING_ENABLED: '1' } as NodeJS.ProcessEnv,
+    );
+
+    expect(result).toMatchObject({ ok: true, newWorkerCount: 1 });
+    const calls = tmuxSessionMocks.spawnOwnedWorkerInPane.mock.calls;
+    const envVars = (calls[calls.length - 1]?.[2] as unknown as { envVars: Record<string, string> }).envVars;
+    // The guard entry is appended last, so git reads it last (last one wins).
+    const last = Number(envVars.GIT_CONFIG_COUNT) - 1;
+    expect(envVars[`GIT_CONFIG_KEY_${last}`]).toBe('core.hooksPath');
+    expect(envVars[`GIT_CONFIG_VALUE_${last}`]).toBe(
+      join(teamStateRoot(cwd, 'demo-team'), 'external-push-guard', 'worker-1'),
+    );
   });
 
   it.each([
@@ -752,7 +789,7 @@ describe('scaleUp launch config', () => {
       worktree_mode: 'named',
     });
     gitWorktreeMocks.ensureWorkerWorktree.mockReturnValue({
-      path: join(resolve(cwd), '.omc', 'team', 'demo-team', 'worktrees', 'worker-1'),
+      path: createWorkerWorktreeDir(cwd),
       branch: 'omc-team/demo-team/worker-1',
       workerName: 'worker-1',
       teamName: 'demo-team',
@@ -787,7 +824,7 @@ describe('scaleUp launch config', () => {
       worktree_mode: 'named',
     });
     gitWorktreeMocks.ensureWorkerWorktree.mockReturnValue({
-      path: join(resolve(cwd), '.omc', 'team', 'demo-team', 'worktrees', 'worker-1'),
+      path: createWorkerWorktreeDir(cwd),
       branch: 'omc-team/demo-team/worker-1',
       workerName: 'worker-1',
       teamName: 'demo-team',
@@ -831,7 +868,7 @@ describe('scaleUp launch config', () => {
       ...(baseBranch === undefined ? {} : { pr_flow_base_branch: baseBranch }),
     });
     gitWorktreeMocks.ensureWorkerWorktree.mockReturnValue({
-      path: join(resolve(cwd), '.omc', 'team', 'demo-team', 'worktrees', 'worker-1'),
+      path: createWorkerWorktreeDir(cwd),
       branch: 'omc-team/demo-team/worker-1',
       workerName: 'worker-1',
       teamName: 'demo-team',
@@ -871,7 +908,7 @@ describe('scaleUp launch config', () => {
       pr_flow_base_branch: 'main',
     });
     gitWorktreeMocks.ensureWorkerWorktree.mockReturnValue({
-      path: join(resolve(cwd), '.omc', 'team', 'demo-team', 'worktrees', 'worker-1'),
+      path: createWorkerWorktreeDir(cwd),
       branch: 'omc-team/demo-team/worker-1',
       workerName: 'worker-1',
       teamName: 'demo-team',

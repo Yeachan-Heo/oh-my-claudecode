@@ -1,4 +1,4 @@
-// Shell command checks for the Bash and PowerShell tools (opt-in: OMC_SHELL_CHECKS=1).
+// Shell command checks for the Bash, Monitor (with a command) and PowerShell tools (opt-in: OMC_SHELL_CHECKS=1).
 //
 // Without the variable no hook imports this file. With it, pre-tool-enforcer.mjs runs runShellChecks() before the
 // rest of the hook, and post-tool-verifier.mjs / post-tool-use-failure.mjs run recordShellToolErrors() after the tool.
@@ -892,7 +892,7 @@ function pairParts(source) {
 
 const excerptForLog = (text) => maskSecrets(text).slice(0, EXCERPT_CHARS);
 
-// The hook entry point: checks for a Bash or PowerShell call (data = hook input), one checks.jsonl row. Returns the verdict.
+// The hook entry point: checks for a Bash, Monitor or PowerShell call (data = hook input), one checks.jsonl row. Returns the verdict.
 export function runShellChecks(toolName, data, { platform = process.platform, env = process.env, logDir } = {}) {
   const started = process.hrtime.bigint();
   if (DEV_FILE_TOOLS.has(toolName)) { // the /dev guard for the file writers: a row only for a denial or a failure of the guard, so checks.jsonl keeps one row per shell command
@@ -907,7 +907,7 @@ export function runShellChecks(toolName, data, { platform = process.platform, en
   const input = data?.tool_input || data?.toolInput || {};
   const command = typeof input.command === 'string' ? input.command : '';
   if (!command) return { decision: 'allow', reason: '', context: '', checks: [] };
-  const verdict = toolName === 'Bash' ? checkBashCommand(command, { platform, env, timeoutMs: syntaxTimeoutMs(env), cwd: data?.cwd }) : checkPowerShellCommand(command, { platform });
+  const verdict = toolName === 'PowerShell' ? checkPowerShellCommand(command, { platform }) : checkBashCommand(command, { platform, env, timeoutMs: syntaxTimeoutMs(env), cwd: data?.cwd });
   const durationMs = Math.round(Number(process.hrtime.bigint() - started) / 1e5) / 10;
   const row = {
     ts: new Date().toISOString(),
