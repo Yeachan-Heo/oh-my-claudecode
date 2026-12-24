@@ -265,6 +265,9 @@ import { resetStarReminderCheck } from '../../scripts/lib/star-reminder.mjs';
 import { isTelemetryEnabled } from '../../scripts/lib/update-telemetry.mjs';
 import { migrateCommand } from './commands/migrate.js';
 import { notifyCommand } from './commands/notify.js';
+import { ledgerQueryCommand, ledgerStatusCommand, ledgerVerifyCommand } from './commands/ledger.js';
+import { doctorHeadroomCommand, headroomCommand } from './commands/headroom.js';
+import { relayCommand } from './commands/relay.js';
 
 hardenWindowsExeSearch();
 
@@ -379,6 +382,8 @@ Options:
   --notify <bool>   Enable/disable CCNotifier events. false sets OMC_NOTIFY=0
                     and suppresses all stop/session-start/session-idle notifications.
                     Default: true
+  --headroom        Route this session through the local Headroom proxy (omc headroom start).
+                    Needs OMC_HEADROOM=1 and ANTHROPIC_API_KEY; disables Remote Control.
   --profile <name>, -P <name>
                     Use the omc profile's config directory for this launch. Without it,
                     the sticky profile from omc profile use applies; without that, the
@@ -2873,6 +2878,41 @@ ciEvidenceCmd
   });
 
 /**
+ * Ledger command - notification event ledger (records only when OMC_EVENT_LEDGER=1)
+ */
+const ledgerCmd = program
+  .command('ledger')
+  .description('Notification event ledger: status, query, verify');
+
+ledgerCmd
+  .command('status')
+  .description('Show ledger segment and record counts')
+  .action(() => {
+    process.exitCode = ledgerStatusCommand();
+  });
+
+ledgerCmd
+  .command('query')
+  .description('Query ledger records (at most 200)')
+  .option('--project <name>', 'Project name')
+  .option('--session-id <id>', 'Session identifier')
+  .option('--event <event>', 'Notification event name')
+  .option('--since <iso>', 'Earliest timestamp, inclusive')
+  .option('--until <iso>', 'Latest timestamp, inclusive')
+  .option('--keywords <list>', 'Comma-separated keywords; all must match')
+  .option('--limit <n>', 'Maximum rows (default 50, cap 200)')
+  .action((options) => {
+    process.exitCode = ledgerQueryCommand(options);
+  });
+
+ledgerCmd
+  .command('verify')
+  .description('Check ledger segments; exit 1 on any failure')
+  .action(() => {
+    process.exitCode = ledgerVerifyCommand();
+  });
+
+/**
  * Doctor command - Diagnostic tools
  */
 const doctorCmd = program
@@ -3007,6 +3047,16 @@ Examples:
   .action(async (_options, command) => {
     const exitCode = await doctorGrepContextCommand({ json: command.optsWithGlobals().json ?? false });
     process.exit(exitCode);
+  });
+
+doctorCmd
+  .command('headroom')
+  .description('Warn about settings that collide with the Headroom proxy (omc --headroom)')
+  .addHelpText('after', `
+Examples:
+  $ omc doctor headroom                         Check the Headroom mode and its collisions`)
+  .action(() => {
+    process.exit(doctorHeadroomCommand());
   });
 
 doctorCmd
@@ -4261,6 +4311,8 @@ program.addCommand(serveCommand());
 program.addCommand(observeCommand());
 program.addCommand(msgraphCommand());
 program.addCommand(buildDelegateCommand());
+program.addCommand(headroomCommand());
+program.addCommand(relayCommand());
 
 /**
  * Returns the fully-configured commander program.
