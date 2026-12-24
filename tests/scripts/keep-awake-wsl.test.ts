@@ -271,7 +271,8 @@ describe.skipIf(!LINUX)('keep-awake on WSL with a fake powershell.exe (Linux)', 
     fakePowershell(['exit 1']);
     const env = wslEnv();
     expect(touchLease('s1', 900, env)).toBeNull();
-    expect(await until(() => existsSync(join(leaseDir(), 'failed.json')), 5000)).toBe(true);
+    // The holder writes the failure and then removes its record before it ends; the next touch sees the failure once its record is gone.
+    expect(await until(() => existsSync(join(leaseDir(), 'failed.json')) && !existsSync(join(leaseDir(), 'holder.json')), 5000)).toBe(true);
     const notice = touchLease('s1', 900, env);
     expect(notice).toMatch(/the sleep inhibitor "powershell\.exe" stopped while a session was busy/);
     expect(touchLease('s1', 900, env)).toBeNull();
