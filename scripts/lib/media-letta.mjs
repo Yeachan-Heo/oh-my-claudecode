@@ -56,9 +56,11 @@ async function lettaRequest(settings, method, path, body, signal) {
   if (!response.ok) throw statusFailure(`Letta video request failed (${response.status})`, response);
   try {
     return await response.json();
-  } catch {
-    // A 2xx reply that is not JSON: the provider answered, so the video may exist.
-    throw Object.assign(new Error('Letta returned a reply that is not JSON'), { paid: true });
+  } catch (error) {
+    // A 2xx reply that is not JSON: the provider answered, so the video may exist. A body cut off on the way is a lost reply: a poll
+    // (GET) repeats it, a start (POST) is not repeated, since it may have created the video.
+    if (error instanceof SyntaxError) throw Object.assign(new Error('Letta returned a reply that is not JSON'), { paid: true });
+    throw Object.assign(new Error(`Letta reply was cut off: ${error?.name ?? 'error'}`), { paid: true, transient: method === 'GET' });
   }
 }
 

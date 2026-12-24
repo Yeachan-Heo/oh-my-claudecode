@@ -395,11 +395,12 @@ function excerpt(text) {
   return text.trim().slice(0, ERROR_EXCERPT_CHARS);
 }
 
-/** What an attempt records about its error: the message cut to the excerpt length, with the fal key replaced. */
+/** What an attempt records about its error: the message cut to the excerpt length, with the fal and Letta keys replaced. */
 export function providerMessage(error, env) {
   let text = String(error?.message ?? '');
-  const key = falKeyOf(env);
-  if (key !== '') text = text.split(key).join('[redacted]');
+  for (const key of [falKeyOf(env), (env.LETTA_API_KEY ?? '').trim()]) {
+    if (key !== '') text = text.split(key).join('[redacted]');
+  }
   return excerpt(text);
 }
 
