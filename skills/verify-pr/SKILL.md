@@ -38,7 +38,7 @@ Every subcommand refuses unless `OMC_ENABLE_VERIFY_PR=1` is set.
    A refused check is a finding about the round, not a reason to edit the artifacts.
 6. Publish only with `--publish`: `omc verify-pr publish <round> --context <context.json> --digest <digest>`.
    Publish refuses when a posted artifact (anything outside `logs/`) holds secret-like text, when the round directory is not the one the context names,
-   when the PR is no longer open or its head moved, and when a comment appeared after the round's snapshot.
+   when the PR is no longer open or its head moved, when a comment appeared after the round's snapshot, and when the public boundary rules refuse the report, the comment body or an evidence name or address (they run only with `OMC_PUBLIC_BOUNDARY=1`).
    With `--no-publish`, stop after the check and report the round directory.
    A round prepared with `--watch` is marked in the watch gate after it: `omc verify-pr watch-gate <n> --repo <owner/repo> --complete <head-sha>`
    once it is posted or finished. If the round is refused or aborted, `--release` gives its head back so the gate resyncs it.

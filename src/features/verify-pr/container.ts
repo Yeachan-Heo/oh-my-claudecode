@@ -11,7 +11,7 @@
  */
 import { randomBytes } from 'node:crypto';
 import { spawn, spawnSync, type SpawnSyncReturns } from 'node:child_process';
-import { existsSync, readdirSync, readFileSync, realpathSync, statSync, writeFileSync, mkdirSync } from 'node:fs';
+import { existsSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync, mkdirSync } from 'node:fs';
 import { basename, join, relative } from 'node:path';
 import { buildContainerRunArgv, type ContainerRuntime } from '../../team/container-launch.js';
 import { maskSecrets } from '../../../scripts/lib/jev-mask.mjs';
@@ -146,6 +146,8 @@ export function startContainer(options: {
   const [subcommand, ...rest] = buildContainerRunArgv({
     // A root caller has no uid to keep in a rootless Podman user namespace, so keep-id is left out.
     ...(options.uid === 0 ? { keepId: false as const } : {}),
+    // Podman copies its proxy variables into the container unless told not to: the host's proxy address must not reach PR code.
+    ...(runtime === 'podman' ? { httpProxy: false as const } : {}),
     name,
     runtime,
     image,
@@ -330,7 +332,12 @@ export async function execInRound(options: { roundDir: string; timeoutSec: numbe
 
 /** Removes the round's container by name; a container that is already gone is not an error. A host or vm round has none. */
 export function stopRound(roundDir: string): void {
-  if (consentOf(roundDir)) return;
+  // A host or vm round has no container, but the PR code wrote into its home inside the round: that directory is removed.
+  // consentOf has checked that roundDir is the round the consent names.
+  if (consentOf(roundDir)) {
+    rmSync(join(roundDir, HOST_HOME_DIR), { recursive: true, force: true });
+    return;
+  }
   const gate = readGate(roundDir);
   runtimeCall(gate.runtime, ['rm', '-f', gate.name]);
 }
