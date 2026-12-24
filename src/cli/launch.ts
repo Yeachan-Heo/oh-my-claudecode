@@ -61,6 +61,9 @@ import {
 import { resolveTeamMultiplexer } from '../team/tmux-session.js';
 import { OMC_PLUGIN_ROOT_ENV } from '../lib/env-vars.js';
 import { OMC_CONFIG_FILE_REL } from '../lib/paths.js';
+import { loadConfig } from '../config/loader.js';
+import { listModelProfileNames } from '../config/model-profiles.js';
+import { resolveHeadroomLaunch } from './commands/headroom.js';
 
 // Flag mapping
 const MADMAX_FLAG = '--madmax';
@@ -72,6 +75,8 @@ const TELEGRAM_FLAG = '--telegram';
 const DISCORD_FLAG = '--discord';
 const SLACK_FLAG = '--slack';
 const WEBHOOK_FLAG = '--webhook';
+const MODEL_PROFILE_FLAG = '--model-profile';
+const HEADROOM_FLAG = '--headroom';
 const OMC_RUNTIME_DIRNAME = '.omc-launch';
 
 function hasOmcMarkers(path: string): boolean {
@@ -676,6 +681,16 @@ export function extractNotifyFlag(args: string[]): {
 }
 
 /**
+ * Extract the OMC-specific --headroom flag from launch args (presence-based, like --madmax).
+ * It routes the session through the local Headroom proxy (resolveHeadroomLaunch); the flag
+ * must be stripped before passing args to Claude CLI.
+ */
+export function extractHeadroomFlag(args: string[]): { headroomEnabled: boolean; remainingArgs: string[] } {
+  const remainingArgs = args.filter((arg) => arg !== HEADROOM_FLAG);
+  return { headroomEnabled: remainingArgs.length !== args.length, remainingArgs };
+}
+
+/**
  * Extract the OMC-specific --openclaw flag from launch args.
  * Purely presence-based (like --madmax/--yolo):
  *   --openclaw        -> enable OpenClaw (OMC_OPENCLAW=1)
@@ -849,6 +864,57 @@ export function extractWebhookFlag(args: string[]): { webhookEnabled: boolean | 
     remainingArgs.push(arg);
   }
   return { webhookEnabled, remainingArgs };
+}
+
+/**
+ * Extract the OMC-specific --model-profile <name> flag (or --model-profile=<name>).
+ * Consumes the profile name. A missing name (end of args, a following flag, or an
+ * empty value) sets missingName and does not consume the next flag.
+ */
+export function extractModelProfileFlag(args: string[]): {
+  modelProfile: string | undefined;
+  missingName: boolean;
+  remainingArgs: string[];
+} {
+  let modelProfile: string | undefined = undefined;
+  let missingName = false;
+  const remainingArgs: string[] = [];
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i];
+    if (arg === MODEL_PROFILE_FLAG) {
+      const next = args[i + 1];
+      if (next !== undefined && !next.startsWith('-')) {
+        i++;
+        if (next.trim()) modelProfile = next.trim();
+        else missingName = true;
+      } else {
+        missingName = true;
+      }
+      continue;
+    }
+    if (arg.startsWith(`${MODEL_PROFILE_FLAG}=`)) {
+      const value = arg.slice(MODEL_PROFILE_FLAG.length + 1).trim();
+      if (value) modelProfile = value;
+      else missingName = true;
+      continue;
+    }
+    remainingArgs.push(arg);
+  }
+  return { modelProfile, missingName, remainingArgs };
+}
+
+/**
+ * Add `--model <main>` for the profile's main model, unless the call already
+ * names a model. Without a main model the args are returned unchanged. The flag
+ * goes before a bare `--`: claude reads everything after it as positional text.
+ */
+export function withProfileMainModel(args: string[], main: string | undefined): string[] {
+  if (!main) return args;
+  const end = args.indexOf('--');
+  const flags = end === -1 ? args : args.slice(0, end);
+  if (flags.some((arg) => arg === '--model' || arg.startsWith('--model='))) return args;
+  const at = end === -1 ? args.length : end;
+  return [...args.slice(0, at), '--model', main, ...args.slice(at)];
 }
 
 /**
@@ -1689,6 +1755,18 @@ export async function launchCommand(args: string[]): Promise<void> {
     console.error(`[omc] Error: ${err instanceof Error ? err.message : err}`);
     process.exit(1);
   }
+  // Extract OMC-specific --headroom flag: the session goes through the local Headroom proxy.
+  // Nothing is written to settings.json; the variables reach tmux panes via TMUX_ENV_FORWARD.
+  const { headroomEnabled, remainingArgs: argsAfterHeadroom } = extractHeadroomFlag(profileFlag.remainingArgs);
+  if (headroomEnabled) {
+    const headroom = await resolveHeadroomLaunch(process.env);
+    if (!headroom.ok) {
+      console.error(`[omc] ${headroom.message}`);
+      process.exit(1);
+    }
+    Object.assign(process.env, headroom.env);
+    console.error(`[omc] ${headroom.notice}`);
+  }
 
   const cwd = process.cwd();
 
@@ -1719,9 +1797,34 @@ export async function launchCommand(args: string[]): Promise<void> {
     process.env.CLAUDE_CONFIG_DIR = launchConfigDir;
   }
 
+  // --model-profile selects the profile for this launch; its main model fills --model
+  const { modelProfile, missingName, remainingArgs: argsAfterProfile } = extractModelProfileFlag(argsAfterHeadroom);
+  if (missingName) {
+    console.error('[omc] Error: --model-profile requires a profile name.');
+    process.exit(1);
+  }
+  let launchArgs = argsAfterProfile;
+  if (modelProfile) {
+    // The environment names the profile before the config loads: the loader then takes this name, so a stale
+    // activeModelProfile in the file (a profile deleted by hand) does not stop the launch that is meant to pass it.
+    const envBefore = process.env.OMC_MODEL_PROFILE;
+    process.env.OMC_MODEL_PROFILE = modelProfile;
+    // A name that no config defines is refused here: the loader only warns about an unknown name it is given by the environment,
+    // and the launch would then run on the default models without the user noticing.
+    const config = loadConfig(process.cwd());
+    const defined = listModelProfileNames(config);
+    if (!defined.includes(modelProfile)) {
+      if (envBefore === undefined) delete process.env.OMC_MODEL_PROFILE;
+      else process.env.OMC_MODEL_PROFILE = envBefore;
+      console.error(`[omc] Error: model profile "${modelProfile}" is not defined. Defined: ${defined.join(', ') || 'none'}`);
+      process.exit(1);
+    }
+    launchArgs = withProfileMainModel(argsAfterProfile, config.modelProfiles?.[modelProfile]?.main);
+  }
+
   // Read the raw flag before normalization maps --madmax/--yolo away.
-  const madmaxRequested = hasMadmaxFlag(profileFlag.remainingArgs);
-  const normalizedArgs = normalizeClaudeLaunchArgs(profileFlag.remainingArgs);
+  const madmaxRequested = hasMadmaxFlag(launchArgs);
+  const normalizedArgs = normalizeClaudeLaunchArgs(launchArgs);
   const sessionId = `omc-${Date.now()}-${crypto.randomUUID().replace(/-/g, '').slice(0, 8)}`;
 
   // Phase 1: preLaunch

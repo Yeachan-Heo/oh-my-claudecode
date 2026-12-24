@@ -7,13 +7,20 @@ import { mkdtempSync, rmSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { buildAllTools, buildListToolsResponse } from '../tool-registry.js';
+import { buildAllTools, buildListToolsResponse, getEnabledTools, type ToolDef } from '../tool-registry.js';
 import { optInInstructions } from '../../tools/opt-in-tools.js';
 import { TOOL_CATEGORIES } from '../../constants/index.js';
 import { OPT_IN_GROUPS } from '../../../scripts/lib/tool-groups.mjs';
 
 const PROJECT_ROOT = join(import.meta.dirname, '../../..');
 const ALL_GROUPS = OPT_IN_GROUPS.join(',');
+
+// The environment of the budget tests: every opt-in group on, plus every gate switch the tree knows (OMC_ACP for acp_run).
+// A gate switch that a registration checks is added to this object.
+const ALL_GATES = { OMC_ENABLE_TOOLS: ALL_GROUPS, OMC_ACP: '1' };
+
+/** A registered tool of the given category: the index reads only the name and the category. */
+const tool = (name: string, category: string): ToolDef => ({ name, category }) as unknown as ToolDef;
 
 // Registry names before OMC_ENABLE_TOOLS existed: the default surface must not change.
 const BASELINE_REGISTRY_NAMES: string[] = [
@@ -76,12 +83,12 @@ const BUDGET_BYTES: Record<string, number> = {
   archive: 900,
   conflict: 1300,
   github: 900,
-  // 626 bytes is the telegram_send_file entry as recorded in 465f15058 (git log -S); the 26 bytes over the r3 base's 600 are unexplained.
-  telegram: 626,
+  telegram: 600,
   codegraph: 900,
   hindsight: 1200,
   research: 3100,
   ssh: 1900,
+  'ssh-files': 3500,
   remote: 1900,
   image: 2600,
   path: 3000,
@@ -98,6 +105,8 @@ const BUDGET_BYTES: Record<string, number> = {
   // tools are read at start-up and are not part of the fixed budget.
   custom: 450,
   document: 550,
+  mem: 2400,
+  'sandbox-run': 2400,
   review: 3000,
   secrets: 1100,
   tts: 1400,
@@ -147,7 +156,7 @@ describe('default registry', () => {
   });
 
   it('keeps the default ListTools payload free of instructions', () => {
-    expect(optInInstructions({})).toBeUndefined();
+    expect(optInInstructions([])).toBeUndefined();
   });
 
   it('registers project_memory_remove_directive only when the memory-directives group is named', () => {
@@ -177,8 +186,8 @@ describe('OMC_ENABLE_TOOLS budget', () => {
   // Groups whose tools are not in this tree yet. Their budget rows are checked only for being empty, so a tool that lands in one
   // of them fails here until the group leaves this list. Every other group must list at least one tool, so a row that stops
   // registering its tools, or a tool that loses its category, fails the budget test rather than passing on zero bytes.
-  const GROUPS_WITHOUT_TOOLS = [
-    'conflict',
+  const GROUPS_WITHOUT_TOOLS: string[] = [
+
   ];
   const toolsOfGroup = (group: string) =>
     buildAllTools({ OMC_ENABLE_TOOLS: ALL_GROUPS, OMC_ACP: '1' }).filter((tool) => tool.category === group);
@@ -198,7 +207,7 @@ describe('OMC_ENABLE_TOOLS budget', () => {
   }
 
   it('gives every opt-in tool annotations and a description within 4096 characters', () => {
-    const tools = buildAllTools({ OMC_ENABLE_TOOLS: ALL_GROUPS, OMC_ACP: '1' }).filter(
+    const tools = buildAllTools(ALL_GATES).filter(
       (tool) => tool.category !== undefined && (OPT_IN_GROUPS as string[]).includes(tool.category),
     );
     expect(tools.length).toBeGreaterThan(0);
@@ -209,33 +218,93 @@ describe('OMC_ENABLE_TOOLS budget', () => {
   });
 
   it('keeps the server instructions within 1000 bytes with every group enabled', () => {
-    const instructions = optInInstructions({ OMC_ENABLE_TOOLS: ALL_GROUPS, OMC_ACP: '1' });
+    const instructions = optInInstructions(buildAllTools(ALL_GATES));
     expect(instructions).toBeDefined();
-    expect(Buffer.byteLength(instructions ?? '')).toBeLessThanOrEqual(1000);
+    expect(Buffer.byteLength(instructions as string)).toBeLessThanOrEqual(1000);
   });
 
-  it('gives one instruction line per enabled group', () => {
-    const lines = (optInInstructions({ OMC_ENABLE_TOOLS: 'sqlite,mermaid' }) ?? '').split('\n');
-    expect(lines).toHaveLength(2);
-    expect(lines[0]).toContain('sqlite');
-    expect(lines[1]).toContain('mermaid');
+  it('names every group that this tree registers behind a gate or by plain enablement, under every gate on', () => {
+    expect(optInInstructions(buildAllTools(ALL_GATES))).toBe(
+      'Opt-in tool groups on: sqlite, mermaid, archive, conflict, github, telegram, codegraph, hindsight, research, ssh, ssh-files, remote, image, path, geoip, memory-directives, patch, encoding, acp, binary, sandbox, sandbox-run, effect, artifact, mem, custom, document, review, secrets, tts',
+    );
   });
 
-  it('names the research tools in the research instruction line', () => {
-    const line = optInInstructions({ OMC_ENABLE_TOOLS: 'research' }) ?? '';
-    for (const name of ['research_start', 'research_exec', 'research_complete', 'research_ledger']) {
-      expect(line, name).toContain(name);
+  it('sends instructions exactly when the registry with every gate on has an opt-in tool, within 1000 bytes', () => {
+    const tools = buildAllTools(ALL_GATES);
+    const hasOptInTool = tools.some(
+      (tool) => tool.category !== undefined && (OPT_IN_GROUPS as string[]).includes(tool.category),
+    );
+    const instructions = optInInstructions(tools);
+    expect(instructions === undefined).toBe(!hasOptInTool);
+    expect(instructions).toBeDefined();
+    expect(Buffer.byteLength(instructions as string)).toBeLessThanOrEqual(1000);
+  });
+
+  it('names in the index exactly the opt-in groups with a registered tool, for every OMC_DISABLE_TOOLS setting', () => {
+    const registry = buildAllTools(ALL_GATES);
+    for (const disabled of [undefined, ...OPT_IN_GROUPS]) {
+      const tools = getEnabledTools(disabled, registry);
+      const instructions = optInInstructions(tools);
+      const named = instructions === undefined ? [] : instructions.replace('Opt-in tool groups on: ', '').split(', ');
+      const registered = OPT_IN_GROUPS.filter((group) => tools.some((tool) => tool.category === group));
+      expect(named, `OMC_DISABLE_TOOLS=${disabled}`).toEqual(registered);
     }
   });
 
-  it('leaves a group that is disabled out of the instructions', () => {
-    expect(optInInstructions({ OMC_ENABLE_TOOLS: 'sqlite', OMC_DISABLE_TOOLS: 'sqlite' })).toBeUndefined();
+  it('adds one group name and a ", " per listed group, measured from OPT_IN_GROUPS', () => {
+    const indexBytes = (groups: readonly string[]) =>
+      Buffer.byteLength(optInInstructions(groups.map((group) => tool(`${group}_tool`, group))) ?? '');
+    for (let i = 1; i < OPT_IN_GROUPS.length; i++) {
+      const group = OPT_IN_GROUPS[i];
+      expect(
+        indexBytes(OPT_IN_GROUPS.slice(0, i + 1)) - indexBytes(OPT_IN_GROUPS.slice(0, i)),
+        group,
+      ).toBe(Buffer.byteLength(group) + 2);
+    }
+    expect(indexBytes(OPT_IN_GROUPS.slice(0, 1))).toBe(
+      Buffer.byteLength('Opt-in tool groups on: ') + Buffer.byteLength(OPT_IN_GROUPS[0]),
+    );
+  });
+
+  it('writes every listed group as one index line, in OPT_IN_GROUPS order', () => {
+    const tools = [...OPT_IN_GROUPS].reverse().map((group) => tool(`${group}_tool`, group));
+    expect(optInInstructions(tools)).toBe(`Opt-in tool groups on: ${OPT_IN_GROUPS.join(', ')}`);
+  });
+
+  it('lists a group only when the tool list holds one of its tools', () => {
+    const tools = [tool('sqlite_read', 'sqlite'), tool('render_mermaid', 'mermaid')];
+    expect(optInInstructions(tools)).toBe('Opt-in tool groups on: sqlite, mermaid');
+  });
+
+  it('leaves out a group with no registered tool', () => {
+    const tools = OPT_IN_GROUPS.filter((group) => group !== 'ssh').map((group) => tool(`${group}_tool`, group));
+    expect(optInInstructions(tools)).toBe(
+      `Opt-in tool groups on: ${OPT_IN_GROUPS.filter((group) => group !== 'ssh').join(', ')}`,
+    );
+  });
+
+  it('leaves out a group disabled in OMC_DISABLE_TOOLS, through the standalone filter', () => {
+    const tools = [tool('sqlite_read', 'sqlite'), tool('render_mermaid', 'mermaid')];
+    expect(optInInstructions(getEnabledTools('mermaid', tools))).toBe('Opt-in tool groups on: sqlite');
+  });
+
+  it('returns undefined when the tool list holds no opt-in group', () => {
+    expect(optInInstructions([tool('lsp_hover', 'lsp')])).toBeUndefined();
+    expect(optInInstructions([])).toBeUndefined();
+  });
+
+  it('throws a TypeError on the old environment argument, naming the new signature', () => {
+    const stale = () => optInInstructions({ OMC_ENABLE_TOOLS: 'sqlite' } as unknown as ToolDef[]);
+    expect(stale).toThrow(TypeError);
+    expect(stale).toThrow('optInInstructions(tools)');
   });
 
   it('gives the acp instruction only together with the ACP switch, as it registers acp_run only then', () => {
-    expect(optInInstructions({ OMC_ENABLE_TOOLS: 'acp' })).toBeUndefined();
-    expect(optInInstructions({ OMC_ENABLE_TOOLS: 'acp', OMC_ACP: '1' })).toContain('acp_run');
-    expect(optInInstructions({ OMC_ENABLE_TOOLS: 'acp', OMC_ACP: '1', OMC_DISABLE_TOOLS: 'acp' })).toBeUndefined();
+    expect(optInInstructions(buildAllTools({ OMC_ENABLE_TOOLS: 'acp' }))).toBeUndefined();
+    expect(optInInstructions(buildAllTools({ OMC_ENABLE_TOOLS: 'acp', OMC_ACP: '1' }))).toBe('Opt-in tool groups on: acp');
+    expect(
+      optInInstructions(buildAllTools({ OMC_ENABLE_TOOLS: 'acp', OMC_ACP: '1', OMC_DISABLE_TOOLS: 'acp' })),
+    ).toBeUndefined();
   });
 });
 
@@ -255,6 +324,48 @@ describe('standalone server start with an unknown group name', () => {
     expect(warnings[0]).toContain('sqllite');
   }, 60_000);
 });
+
+describe('standalone server initialize reply', () => {
+  it('sends the opt-in group index as instructions, and none on the default surface', async () => {
+    expect((await initializeStandaloneServer({ OMC_ENABLE_TOOLS: 'sqlite' })).instructions).toBe('Opt-in tool groups on: sqlite');
+    expect((await initializeStandaloneServer({})).instructions).toBeUndefined();
+  }, 120_000);
+});
+
+/** Sends one initialize request to the standalone server over stdio and returns the result of its reply. */
+function initializeStandaloneServer(env: Record<string, string>): Promise<{ instructions?: string }> {
+  return new Promise((resolve, reject) => {
+    const child: ChildProcess = spawn(
+      process.execPath,
+      ['--import', 'tsx', join(PROJECT_ROOT, 'src/mcp/standalone-server.ts')],
+      { cwd: PROJECT_ROOT, env: { ...process.env, OMC_DISABLE_TOOLS: '', OMC_TASK_LIST: '', OMC_ENABLE_TOOLS: '', ...env }, stdio: ['pipe', 'pipe', 'pipe'] },
+    );
+    let stdout = '';
+    const timer = setTimeout(() => {
+      child.kill();
+      reject(new Error(`no initialize reply; stdout: ${stdout}`));
+    }, 50_000);
+    child.stdout?.on('data', (chunk: Buffer) => {
+      stdout += chunk.toString();
+      // Only complete lines count: a reply may arrive split across chunks.
+      const reply = stdout.split('\n').slice(0, -1).find((line) => line.includes('"id":1'));
+      if (reply === undefined) return;
+      clearTimeout(timer);
+      child.kill();
+      resolve((JSON.parse(reply) as { result: { instructions?: string } }).result);
+    });
+    child.on('error', (error) => {
+      clearTimeout(timer);
+      reject(error);
+    });
+    child.stdin?.write(`${JSON.stringify({
+      jsonrpc: '2.0',
+      id: 1,
+      method: 'initialize',
+      params: { protocolVersion: '2025-03-26', capabilities: {}, clientInfo: { name: 'test', version: '0' } },
+    })}\n`);
+  });
+}
 
 /** Starts the standalone server from the sources and returns what it wrote to stderr before it reported it is running. */
 function startStandaloneServer(env: Record<string, string>): Promise<string> {

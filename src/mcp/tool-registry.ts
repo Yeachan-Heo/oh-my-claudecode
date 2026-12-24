@@ -35,12 +35,13 @@ import { semanticSearchTool } from '../tools/semantic-tools.js';
 import { semanticIndexEnabled } from '../features/semantic-index/config.js';
 import { repoMapTool } from '../tools/repo-map-tools.js';
 import { agentYieldTool } from '../tools/agent-yield-tools.js';
+import { outputTools } from '../tools/output-tools.js';
 import { isSharedMemoryEnabled } from '../lib/shared-memory.js';
 import { TOOL_CATEGORIES, type ToolCategory } from '../constants/index.js';
 import { filterDisabledTools, tagCategory } from './disable-tools.js';
 import { OPT_IN_GROUPS } from '../../scripts/lib/tool-groups.mjs';
 import { getCustomTools } from '../tools/custom/state.js';
-import { buildCustomTools, buildOptInTools, type OptInEnv } from '../tools/opt-in-tools.js';
+import { buildCustomTools, buildOptInTools, outputToolsEnabled, type OptInEnv } from '../tools/opt-in-tools.js';
 import { z } from 'zod';
 import { zodToJsonSchema } from '../tools/zod-json-schema.js';
 import { desktopTools, desktopToolsEnabled } from '../tools/desktop/index.js';
@@ -102,10 +103,6 @@ export function buildAllTools(env: OptInEnv = process.env): ToolDef[] {
     ...(env.OMC_AGENT_RESULT === '1'
       ? [{ ...(agentResultTool as unknown as ToolDef), category: TOOL_CATEGORIES.AGENT_RESULT }]
       : []),
-    // Opt-in: the report_metric tool is registered only when OMC_REPORT_METRIC=1 is set when the server starts.
-    ...(env.OMC_REPORT_METRIC === '1'
-      ? [{ ...(reportMetricTool as unknown as ToolDef), category: TOOL_CATEGORIES.REPORT_METRIC }]
-      : []),
     // Opt-in: the desktop tools are registered only when OMC_DESKTOP=1 is set when the server starts.
     ...(desktopToolsEnabled(env) ? (desktopTools as unknown as ToolDef[]) : []),
     // Opt-in: the repo_map tool is registered only when OMC_REPO_MAP=1 is set when the server starts.
@@ -115,6 +112,14 @@ export function buildAllTools(env: OptInEnv = process.env): ToolDef[] {
     // Opt-in: the agent_yield tool is registered only when OMC_AGENT_YIELD=1 is set when the server starts.
     ...(env.OMC_AGENT_YIELD === '1'
       ? [{ ...(agentYieldTool as unknown as ToolDef), category: TOOL_CATEGORIES.AGENT }]
+      : []),
+    // Opt-in: the output tools are registered with OMC_OUTPUT_INDEX=1 or the sandbox-run group when the server starts.
+    ...(outputToolsEnabled(env)
+      ? tagCategory(outputTools as unknown as ToolDef[], TOOL_CATEGORIES.OUTPUT)
+      : []),
+    // Opt-in: the report_metric tool is registered only when OMC_REPORT_METRIC=1 is set when the server starts.
+    ...(env.OMC_REPORT_METRIC === '1'
+      ? [{ ...(reportMetricTool as unknown as ToolDef), category: TOOL_CATEGORIES.REPORT_METRIC }]
       : []),
     // Opt-in: the semantic_search tool is registered only when OMC_SEMANTIC_INDEX=1 is set when the server starts.
     ...(semanticIndexEnabled(env)

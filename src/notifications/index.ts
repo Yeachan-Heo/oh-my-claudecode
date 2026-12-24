@@ -125,6 +125,7 @@ import {
   getVerbosity,
   getTmuxTailLines,
   isEventAllowedByVerbosity,
+  isEventWatchEvent,
   isCompactionEventSwitchedOn,
   shouldIncludeTmuxTail,
 } from "./config.js";
@@ -136,6 +137,16 @@ import { interpolateTemplate } from "./template-engine.js";
 import { redactReplyTokens, redactTokens } from "./redact.js";
 import { basename, join } from "path";
 import { getOmcRoot } from "../lib/worktree-paths.js";
+import {
+  presenceGateEnabled,
+  presenceProfileForState,
+  presenceProfilesConfigured,
+  presenceSkipEvents,
+  readPresence,
+  type PresenceReading,
+} from "../lib/presence.js";
+import { isOffRecordEgress } from "../../scripts/lib/off-record-gate.mjs";
+import { appendRecord, compactLedger, isLedgerRecorded, prepareLedgerRecord } from "./ledger.js";
 
 /** Records a message this notification sent, so a reply to that message reaches the session that sent it. */
 async function registerReplyMessage(
@@ -241,7 +252,41 @@ export async function notify(
   }
 
   try {
-    const config = getNotificationConfig(data.profileName);
+    // An off-record session sends nothing (OMC_OFF_RECORD=1 and the session is switched off). A graph run names its run,
+    // not its session, so the Claude Code session this process runs in is checked as well.
+    if (isOffRecordEgress({ sessionId: data.sessionId }) || isOffRecordEgress({ sessionId: process.env.CLAUDE_CODE_SESSION_ID })) {
+      return null;
+    }
+
+    // Event ledger (OMC_EVENT_LEDGER=1). Invalid input throws before anything is sent. An event whose
+    // record is already in the day segment was delivered earlier and is not sent again. The record is
+    // written after the dispatcher accepts the notification, so a failed attempt is retried. The check
+    // and the append are not one atomic step: suppression covers sequential retries only, and two
+    // concurrent calls with the same key can both send. Dedupe keys come from the caller's eventId or
+    // timestamp; an event without either gets a fresh key per call and is never suppressed.
+    const ledgerRecord = process.env.OMC_EVENT_LEDGER === '1' ? prepareLedgerRecord(event, data) : null;
+    if (ledgerRecord !== null) {
+      try {
+        compactLedger(); // at most once an hour; best-effort
+      } catch {
+        // compaction failure must not block the notification
+      }
+      if (isLedgerRecorded(ledgerRecord)) {
+        // Delivered earlier: report success without sending again, so a retry is not taken for a failure.
+        return { event, results: [], anySuccess: true };
+      }
+    }
+
+    // Presence is read at most once per call, and only when a switch needs it.
+    let presenceReading: Promise<PresenceReading> | undefined;
+    const currentPresence = (): Promise<PresenceReading> => (presenceReading ??= readPresence());
+
+    let profileName = data.profileName;
+    if (!profileName && !process.env.OMC_NOTIFY_PROFILE && presenceProfilesConfigured()) {
+      profileName = presenceProfileForState((await currentPresence()).state);
+    }
+
+    const config = getNotificationConfig(profileName);
     if (!config || !isEventEnabled(config, event)) {
       return null;
     }
@@ -264,6 +309,17 @@ export async function notify(
       return null;
     }
 
+    // Presence gate: while the user is at the terminal, skip the listed events.
+    if (presenceGateEnabled() && presenceSkipEvents().has(event)) {
+      const reading = await currentPresence();
+      if (reading.state === "active") {
+        console.warn(
+          `[notifications] skipped ${event}: user active (source ${reading.source}, idle ${reading.idleSeconds}s)`,
+        );
+        return null;
+      }
+    }
+
     // Get tmux pane ID
     const { getCurrentTmuxPaneId } = await import("./tmux.js");
 
@@ -282,8 +338,9 @@ export async function notify(
       sessionId: data.sessionId,
       message: "", // Will be formatted below
       timestamp: data.timestamp || new Date().toISOString(),
-      tmuxSession: data.tmuxSession ?? getCurrentTmuxSession() ?? undefined,
-      tmuxPaneId: data.tmuxPaneId ?? getCurrentTmuxPaneId() ?? undefined,
+      // Event-watch events have no pane of their own: never take the pane of the process that sends them.
+      tmuxSession: data.tmuxSession ?? (isEventWatchEvent(event) ? undefined : getCurrentTmuxSession()) ?? undefined,
+      tmuxPaneId: data.tmuxPaneId ?? (isEventWatchEvent(event) ? undefined : getCurrentTmuxPaneId()) ?? undefined,
       projectPath: data.projectPath,
       projectName:
         data.projectName ||
@@ -397,11 +454,17 @@ export async function notify(
       config, event, payload, platformMessages, activePlatforms,
     );
 
-    // NEW: Register message IDs for reply correlation. A cron output takes no reply, so it never registers
-    // a pane: a chat reply to it would otherwise be typed into that shell.
+    if (ledgerRecord !== null && result.anySuccess) {
+      // The notification is delivered; a record that cannot be written does not undo that.
+      await appendRecord(ledgerRecord).catch(() => undefined);
+    }
+
+    // NEW: Register message IDs for reply correlation. A cron output and an event-watch event take no reply, so
+    // they never register a pane: a chat reply to them would otherwise be typed into that shell.
     if (
       result.anySuccess &&
       payload.event !== "cron-output" &&
+      !isEventWatchEvent(payload.event) &&
       (payload.tmuxPaneId || payload.event === "approval-request")
     ) {
       try {
