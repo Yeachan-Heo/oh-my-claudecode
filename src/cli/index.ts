@@ -84,7 +84,6 @@ import { publicCheckCommand } from './commands/public-check.js';
 import { sessionSearchCommand } from './commands/session-search.js';
 import { registerMeetCommand } from './commands/meet.js';
 import { sessionFrictionReportCommand } from './commands/session-friction-report.js';
-import { SPARKSHELL_USAGE, sparkshellCommand } from './commands/sparkshell.js';
 import { memoryDirectivesListCommand, memoryDirectivesRemoveCommand } from './commands/memory-directives.js';
 import { captureTerminalCommand } from './commands/capture-terminal.js';
 import { sessionImportCommand } from './commands/session-import.js';
@@ -363,6 +362,21 @@ program
   });
 
 /**
+ * Jq command - jq with the program built in, for pipelines in Bash (the same run as the jq_query tool)
+ */
+program
+  .command('jq [args...]')
+  .description('Run a jq filter on stdin or a file, with jq built in')
+  .allowUnknownOption()
+  .addHelpText('after', `\n${JQ_USAGE}\n`)
+  .action(async (args: string[]) => {
+    const result = await jqCommand(args || []);
+    process.stdout.write(result.stdout);
+    process.stderr.write(result.stderr);
+    process.exitCode = result.code;
+  });
+
+/**
  * Aside command - Run the external Aside CLI (explicit opt-in; OMC never installs it)
  */
 program
@@ -372,20 +386,6 @@ program
   .allowUnknownOption()
   .action(async (args: string[]) => {
     process.exitCode = await asideCommand(args || []);
-  });
-/**
- * Sparkshell command - Run one command and print a short model summary of its output (needs OMC_SPARKSHELL=1)
- */
-program
-  .command('sparkshell [args...]')
-  .description('Run a command and print a short model summary of its output (needs OMC_SPARKSHELL=1)')
-  .helpOption(false)
-  .allowUnknownOption()
-  // Commander drops a `--` after the first operand unless options pass through: the wrapped command's own `--` must stay.
-  .passThroughOptions()
-  .addHelpText('after', `\n${SPARKSHELL_USAGE}`)
-  .action(async (args: string[]) => {
-    process.exitCode = await sparkshellCommand(args || []);
   });
 /**
  * Adapt command - Read adapter evidence (herdr, openclaw)
@@ -418,6 +418,21 @@ docsCmd
   .addHelpText('after', `\nRequires pandoc on PATH. PDF also needs typst (preferred) or xelatex.\nExamples:\n  $ omc docs export notes.md --to pptx\n  $ omc docs export notes.md --to pdf --out out/notes.pdf --force`)
   .action((file: string, options: { to: string; out?: string; referenceDoc?: string; force?: boolean }) => {
     process.exit(docsExportCommand(file, options));
+  });
+
+/**
+ * Sparkshell command - Run one command and print a short model summary of its output (needs OMC_SPARKSHELL=1)
+ */
+program
+  .command('sparkshell [args...]')
+  .description('Run a command and print a short model summary of its output (needs OMC_SPARKSHELL=1)')
+  .helpOption(false)
+  .allowUnknownOption()
+  // Commander drops a `--` after the first operand unless options pass through: the wrapped command's own `--` must stay.
+  .passThroughOptions()
+  .addHelpText('after', `\n${SPARKSHELL_USAGE}`)
+  .action(async (args: string[]) => {
+    process.exitCode = await sparkshellCommand(args || []);
   });
 
 

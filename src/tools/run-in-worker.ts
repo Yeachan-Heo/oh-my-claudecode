@@ -16,6 +16,14 @@ type WorkerMessage = { ok: true; value: unknown } | { ok: false; error: string }
 /** The largest reply a child process may write, in characters. A larger one is killed. */
 const CHILD_REPLY_MAX_CHARS = 64 * 1024 * 1024;
 
+/** A tool task that ran past its time limit. Its worker is terminated. */
+export class ToolTaskTimeoutError extends Error {
+  constructor(task: string, timeoutMs: number) {
+    super(`Tool task ${task} timed out after ${timeoutMs} ms`);
+    this.name = 'ToolTaskTimeoutError';
+  }
+}
+
 /**
  * The worker script. It is <package root>/bridge/tool-worker.cjs when this module is in the package, or the file next
  * to this module when it is inside the bundled bridge script. Built by `npm run build:tool-worker`.
@@ -30,11 +38,17 @@ export function toolWorkerScriptPath(): string {
   return found;
 }
 
+/**
+ * Heap limit of a tool worker, in MB. A task that reaches it ends its own worker, not the MCP server. It bounds the JS
+ * heap only; WebAssembly memory is not counted here.
+ */
+const TOOL_WORKER_MAX_OLD_GENERATION_MB = 1024;
+
 function waitForWorker(worker: Worker, label: string, timeoutMs: number): Promise<unknown> {
   return new Promise((resolve, reject) => {
     const timer = setTimeout(() => {
       void worker.terminate();
-      reject(new Error(`Tool task ${label} timed out after ${timeoutMs} ms`));
+      reject(new ToolTaskTimeoutError(label, timeoutMs));
     }, timeoutMs);
     worker.once('message', (message: WorkerMessage) => {
       clearTimeout(timer);
@@ -59,7 +73,11 @@ function waitForWorker(worker: Worker, label: string, timeoutMs: number): Promis
  */
 export async function runInWorker(task: string, payload: unknown, timeoutMs: number): Promise<unknown> {
   const script = toolWorkerScriptPath();
-  return waitForWorker(new Worker(script, { workerData: { task, payload } }), task, timeoutMs);
+  const worker = new Worker(script, {
+    workerData: { task, payload },
+    resourceLimits: { maxOldGenerationSizeMb: TOOL_WORKER_MAX_OLD_GENERATION_MB },
+  });
+  return waitForWorker(worker, task, timeoutMs);
 }
 
 /**

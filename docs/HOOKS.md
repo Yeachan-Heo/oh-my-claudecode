@@ -1512,6 +1512,8 @@ Magic keywords automatically activate OMC skills or execution modes when specifi
 3. Matches keyword patterns against the sanitized text
 4. Resolves conflicts, then injects the skill invocation instruction
 
+**Stage hint (`OMC_STAGE_HINTS=1`):** when a prompt has no workflow keyword, the hook adds one line of at most 160 bytes that names the skill fitting the stage of the work, for example a stack trace suggests `debug` and a request to research sources suggests `research`. The table depends on the work context (`dev` or `knowledge`, see `omc km`). Each skill is hinted once per session; a prompt that names a workflow keyword gets no hint. Unset, the hook adds nothing.
+
 **Safety measures:**
 
 - **Sanitization**: Keywords inside code blocks, within URLs, or in file paths are ignored

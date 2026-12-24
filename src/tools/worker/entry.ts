@@ -10,6 +10,7 @@ import { isMainThread, parentPort, workerData, Worker } from 'worker_threads';
 import { gunzipSync, inflateRawSync } from 'zlib';
 import { hardenWindowsExeSearch } from '../../utils/windows-search.js';
 import { runSqliteOperation, type SqliteEngine, type SqliteOperation } from './sqlite-task.js';
+import { runJqTask, type JqTaskPayload } from './jq-task.js';
 
 hardenWindowsExeSearch();
 
@@ -17,6 +18,8 @@ type Task = (payload: unknown) => unknown;
 
 const TASKS: Record<string, Task> = {
   echo: (payload) => payload,
+  // jq run (jq_query and omc jq): the result is jq's stdout, stderr and exit code, returned as a promise.
+  jq: (payload) => runJqTask(payload as JqTaskPayload),
   // Inflates raw deflate data, or gzip data when payload.gzip is set. Output longer than payload.maxOutputLength is
   // reported as overLimit instead of an error, so the caller can name its own limit.
   inflate: (payload) => {

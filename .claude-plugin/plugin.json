@@ -43,6 +43,7 @@
     "./skills/blocked-page-recovery/",
     "./skills/blue-green-deploy/",
     "./skills/bot-webhook-ui/",
+    "./skills/brainstorm/",
     "./skills/bro/",
     "./skills/browser/",
     "./skills/cancel/",

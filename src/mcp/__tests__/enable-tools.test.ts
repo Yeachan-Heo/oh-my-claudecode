@@ -107,6 +107,7 @@ const BUDGET_BYTES: Record<string, number> = {
   artifact: 1800,
   testreport: 1900,
   web: 900,
+  jq: 2400,
   info: 650,
   x: 700,
   gitlab: 3400,
@@ -249,7 +250,7 @@ describe('OMC_ENABLE_TOOLS budget', () => {
 
   it('names every group that this tree registers behind a gate or by plain enablement, under every gate on', () => {
     expect(optInInstructions(buildAllTools(ALL_GATES))).toBe(
-      'Opt-in tool groups on: sqlite, mermaid, archive, conflict, github, gitlab, telegram, codegraph, hindsight, research, ssh, ssh-files, remote, image, path, geoip, memory-directives, acp, binary, edit, debug, patch, encoding, sandbox, effect, artifact, x, custom, document, review, secrets, testreport, web, info, media, meetings, tts',
+      'Opt-in tool groups on: sqlite, mermaid, archive, conflict, github, gitlab, telegram, codegraph, hindsight, research, ssh, ssh-files, remote, image, path, geoip, memory-directives, acp, binary, edit, debug, patch, encoding, sandbox, effect, artifact, x, jq, custom, document, review, secrets, testreport, web, info, media, meetings, tts',
     );
   });
 
