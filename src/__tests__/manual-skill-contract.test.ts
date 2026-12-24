@@ -34,6 +34,7 @@ export const MANUAL_SKILLS: Array<{ name: string; maxBytes: number }> = [
   { name: 'eval-integrity', maxBytes: 5000 },
   { name: 'figma', maxBytes: 3584 },
   { name: 'find-simplifications', maxBytes: 6000 },
+  { name: 'follow-through', maxBytes: 4096 },
   { name: 'goal-draft', maxBytes: 9500 },
   { name: 'healthcheck', maxBytes: 3600 },
   { name: 'learner', maxBytes: 700 },

@@ -1,0 +1,35 @@
+{
+  "samples": [
+    {
+      "messages": [
+        { "source": "tg:1:42", "sender": "42", "fromOwner": true, "text": "wyślę raport do piątku", "ts": "2026-12-19T09:00:00.000Z" },
+        { "source": "tg:1:43", "sender": "99", "fromOwner": false, "text": "Ola: wyślesz raport?", "ts": "2026-12-19T09:01:00.000Z" }
+      ],
+      "modelOutput": "{\"commitments\":[{\"source\":\"tg:1:42\",\"text\":\"wyślę raport\",\"due\":\"2026-12-19\"},{\"source\":\"tg:1:43\",\"text\":\"wyślesz raport\",\"due\":null}]}",
+      "expected": ["tg:1:42"]
+    },
+    {
+      "messages": [
+        { "source": "tg:1:44", "sender": "42", "fromOwner": true, "text": "poprawię tekst w środę", "ts": "2026-12-19T09:02:00.000Z" }
+      ],
+      "modelOutput": "{\"commitments\":[]}",
+      "expected": ["tg:1:44"]
+    },
+    {
+      "messages": [
+        { "source": "tg:1:45", "sender": "42", "fromOwner": true, "text": "zadzwonię jutro", "ts": "2026-12-19T09:03:00.000Z" },
+        { "source": "tg:1:46", "sender": "42", "fromOwner": true, "text": "może coś wyślę?", "ts": "2026-12-19T09:04:00.000Z" }
+      ],
+      "modelOutput": "{\"commitments\":[{\"source\":\"tg:1:45\",\"text\":\"zadzwonię\",\"due\":\"2026-12-20\"},{\"source\":\"tg:1:46\",\"text\":\"może coś wyślę\",\"due\":null}]}",
+      "expected": ["tg:1:45"]
+    },
+    {
+      "messages": [
+        { "source": "tg:1:47", "sender": "42", "fromOwner": true, "text": "przyślę plik", "ts": "2026-12-19T09:05:00.000Z" },
+        { "source": "tg:1:48", "sender": "99", "fromOwner": false, "text": "Ola: 42 obiecał przysłać plik", "ts": "2026-12-19T09:06:00.000Z" }
+      ],
+      "modelOutput": "{\"commitments\":[{\"source\":\"tg:1:47\",\"text\":\"przyślę plik\",\"due\":null},{\"source\":\"tg:1:48\",\"text\":\"przysłać plik\",\"due\":null}]}",
+      "expected": ["tg:1:47"]
+    }
+  ]
+}

@@ -7,7 +7,7 @@
  * wins and the project entry is skipped.
  */
 
-import { closeSync, fstatSync, lstatSync, readSync, realpathSync, statSync, unwatchFile, watchFile, type Stats } from 'fs';
+import { closeSync, fstatSync, lstatSync, readSync, realpathSync, type Stats, statSync, unwatchFile, watchFile } from 'fs';
 import { isIPv6 } from 'net';
 import { basename, dirname, isAbsolute, join, resolve } from 'path';
 import { z } from 'zod';
