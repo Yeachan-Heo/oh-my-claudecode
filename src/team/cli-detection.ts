@@ -146,7 +146,7 @@ function directVersionOptions(): SpawnSyncOptionsWithStringEncoding {
   };
 }
 
-function isLiteralSafeBatchPath(resolvedPath: string): boolean {
+export function isLiteralSafeBatchPath(resolvedPath: string): boolean {
   return SAFE_BATCH_PATH.test(resolvedPath);
 }
 

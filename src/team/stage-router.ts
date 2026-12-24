@@ -135,7 +135,7 @@ function resolveClaudeModel(
  * so tier input (or absent input) maps to the provider's builtin default. Only
  * an explicit non-tier model ID is passed through.
  */
-function resolveExternalModel(
+export function resolveExternalModel(
   provider: Exclude<TeamRoleProvider, 'claude'>,
   raw: string | undefined,
   cfg: PluginConfig,
