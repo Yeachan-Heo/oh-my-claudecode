@@ -150,6 +150,7 @@ import {
 import { jqCommand, JQ_USAGE } from './commands/jq.js';
 import { memoryRecallLogCommand } from './commands/memory-recall.js';
 import { memoryUtilityCommand } from './commands/memory-utility.js';
+import { memoryPalaceCommand } from './commands/memory-palace.js';
 import { sessionStuckCommand } from './commands/session-stuck.js';
 import { reviewNotifyDrainCommand, reviewNotifySendCommand, reviewNotifyStatusCommand } from './commands/review-notify.js';
 import { larkDocsReplyCommand, larkDocsSyncCommand, larkKanbanSyncCommand, larkInboxAckCommand, larkInboxCatchUpCommand, larkInboxListCommand, larkInboxReplyCommand } from './commands/lark.js';
@@ -2019,6 +2020,16 @@ memoryCmd
   .option('--json', 'Print the projection as JSON')
   .action((options: { json?: boolean }) => {
     process.exit(memoryUtilityCommand(resolveMemoryUtilityRoot(process.cwd()), options));
+  });
+
+memoryCmd
+  .command('palace')
+  .description('Write the memory as one local HTML page: pages, claims, conflicts, history (needs OMC_MEMORY_PALACE=1)')
+  .option('--out <file>', 'Where to write the page; by default under .omc/memory/palace/')
+  .option('--people', 'Add the people view: git author names and files changed together')
+  .action(async (options: { out?: string; people?: boolean }) => {
+    const exitCode = await memoryPalaceCommand(resolveProjectMemoryRoot(resolveSessionStateAnchor(process.cwd())), options);
+    if (exitCode !== 0) process.exit(exitCode);
   });
 
 memoryDirectivesCmd
