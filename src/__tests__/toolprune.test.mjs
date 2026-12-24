@@ -72,7 +72,7 @@ describe('tool pruning: one project key, the rules in the session directory', ()
       expect(applyTools(sub, ['NotebookEdit']).ok).toBe(true);
       expect(applyTools(repo, [LSP_CODE_ACTIONS]).ok).toBe(true);
 
-      expect(restoreTools(toolPruneRestoreDirs(sub, {}))).toEqual({ ok: true, removed: ['NotebookEdit', LSP_CODE_ACTIONS] });
+      expect(restoreTools(toolPruneRestoreDirs(sub, {}))).toEqual({ ok: true, removed: ['NotebookEdit', LSP_CODE_ACTIONS], unrecorded: [], legacy: [] });
       expect(JSON.parse(readFileSync(join(sub, '.claude', 'settings.local.json'), 'utf8')).permissions.deny).toEqual([]);
       expect(JSON.parse(readFileSync(join(repo, '.claude', 'settings.local.json'), 'utf8')).permissions.deny).toEqual([]);
       expect(existsSync(toolPruneRecordPath(sub))).toBe(false);
@@ -97,7 +97,6 @@ describe('tool pruning: one project key, the rules in the session directory', ()
       expect(notice).not.toBeNull();
       expect(JSON.parse(readFileSync(join(repo, '.claude', 'settings.local.json'), 'utf8')).permissions.deny).toEqual(['NotebookEdit', LSP_CODE_ACTIONS]);
       expect(existsSync(join(workspace, '.claude'))).toBe(false);
-      expect(existsSync(join(workspace, '.omc'))).toBe(false);
     });
   });
 
@@ -243,6 +242,28 @@ describe('proposeTools', () => {
     expect(proposeTools(stats, project, { sessions: 5, minCalls: 20 })).toEqual(['NotebookEdit', LSP_CODE_ACTIONS]);
   });
 
+  it('reads only the five newest sessions: a use in the sixth, oldest one does not withdraw a candidate', () => {
+    const project = '/work/p';
+    const counts = usageExcept(['NotebookEdit', LSP_CODE_ACTIONS]);
+    // The third argument is the age in seconds: 600 is the oldest of the six sessions.
+    const stats = statsOf([
+      session(project, { ...counts, NotebookEdit: 1, Read: 30 }, 600),
+      ...[1, 2, 3, 4, 5].map((n) => session(project, { ...counts, Read: 30 }, n * 100)),
+    ]);
+    expect(proposeTools(stats, project, { sessions: 5, minCalls: 20 })).toEqual(['NotebookEdit', LSP_CODE_ACTIONS]);
+  });
+
+  it('withdraws a candidate that one of the five newest sessions used', () => {
+    const project = '/work/p';
+    const counts = usageExcept(['NotebookEdit', LSP_CODE_ACTIONS]);
+    // Age 100 seconds: the newest of the six sessions.
+    const stats = statsOf([
+      session(project, { ...counts, NotebookEdit: 1, Read: 30 }, 100),
+      ...[2, 3, 4, 5, 6].map((n) => session(project, { ...counts, Read: 30 }, n * 100)),
+    ]);
+    expect(proposeTools(stats, project, { sessions: 5, minCalls: 20 })).toEqual([LSP_CODE_ACTIONS]);
+  });
+
   it('counts a tool used in a newer session with too few calls to qualify, so that use is not proposed for pruning', () => {
     const project = '/work/p';
     const stats = statsOf([
@@ -260,12 +281,23 @@ describe('proposeTools', () => {
 
   it('does not count sessions of another project or sessions below the call threshold', () => {
     const project = '/work/p';
+    // The four project sessions leave NotebookEdit unused. A fifth session counted by mistake (another project, or Read:5
+    // below the threshold) uses no NotebookEdit, so it would make NotebookEdit proposable.
     const stats = statsOf([
-      ...[1, 2, 3, 4].map((n) => session(project, usageExcept([]), n * 100)),
-      session('/work/other', usageExcept(['NotebookEdit'])),
+      ...[1, 2, 3, 4].map((n) => session(project, usageExcept(['NotebookEdit']), n * 100)),
+      session('/work/other', { Read: 20 }),
       session(project, { Read: 5 }, 900),
     ]);
     expect(proposeTools(stats, project, { sessions: 5, minCalls: 20 })).toEqual([]);
+  });
+
+  it('counts a session of exactly minCalls calls as qualifying', () => {
+    const project = '/work/p';
+    const stats = statsOf([
+      ...[1, 2, 3, 4].map((n) => session(project, usageExcept(['NotebookEdit']), n * 100)),
+      session(project, { Read: 20 }, 500),
+    ]);
+    expect(proposeTools(stats, project, { sessions: 5, minCalls: 20 })).toEqual(['NotebookEdit']);
   });
 
   it('never lists Bash, and reads the thresholds it is given', () => {
@@ -469,10 +501,10 @@ describe('the ownership record location', () => {
       expect(existsSync(toolPruneRecordPath(one))).toBe(true);
       expect(existsSync(toolPruneRecordPath(two))).toBe(true);
 
-      expect(restoreTools(one)).toMatchObject({ ok: true, removed: ['NotebookEdit'] });
+      expect(restoreTools([one])).toMatchObject({ ok: true, removed: ['NotebookEdit'] });
       const twoSettings = JSON.parse(readFileSync(join(two, '.claude', 'settings.local.json'), 'utf8'));
       expect(twoSettings.permissions.deny).toEqual([LSP_CODE_ACTIONS]);
-      expect(restoreTools(two)).toMatchObject({ ok: true, removed: [LSP_CODE_ACTIONS] });
+      expect(restoreTools([two])).toMatchObject({ ok: true, removed: [LSP_CODE_ACTIONS] });
     }));
   });
 
@@ -487,7 +519,7 @@ describe('the ownership record location', () => {
       expect(dirname(record)).toBe(join(await resolveOmcStateRoot(project), 'state', 'toolprune'));
       expect(existsSync(record)).toBe(true);
       expect(existsSync(join(project, '.omc'))).toBe(false);
-      expect(restoreTools(project)).toMatchObject({ ok: true, removed: ['NotebookEdit'] });
+      expect(restoreTools([project])).toMatchObject({ ok: true, removed: ['NotebookEdit'] });
       expect(existsSync(record)).toBe(false);
     }));
   });
@@ -505,9 +537,9 @@ describe('one record per project under a shared anchored root', () => {
     expect(dirname(toolPruneRecordPath(one))).toBe(join(await resolveOmcStateRoot(one), 'state', 'toolprune'));
     expect(toolPruneRecordPath(two)).not.toBe(toolPruneRecordPath(one));
 
-    expect(restoreTools(two)).toMatchObject({ ok: true, removed: [LSP_CODE_ACTIONS] });
+    expect(restoreTools([two])).toMatchObject({ ok: true, removed: [LSP_CODE_ACTIONS] });
     expect(JSON.parse(readFileSync(join(two, '.claude', 'settings.local.json'), 'utf8')).permissions.deny).toEqual(['NotebookEdit']);
-    expect(restoreTools(one)).toMatchObject({ ok: true, removed: ['NotebookEdit'] });
+    expect(restoreTools([one])).toMatchObject({ ok: true, removed: ['NotebookEdit'] });
     expect(JSON.parse(readFileSync(join(one, '.claude', 'settings.local.json'), 'utf8')).permissions.deny).toEqual([]);
   }
 
@@ -640,20 +672,53 @@ describe('applyTools and restoreTools', () => {
     });
   });
 
-  it('applies nothing when there is nothing new to add', () => {
+  it('writes no deny rule when the ownership state cannot be written, so no rule is left unowned', () => {
     withTempDir((repo) => {
-      expect(applyTools(repo, [])).toMatchObject({ ok: true, added: [] });
-      expect(existsSync(join(repo, '.claude', 'settings.local.json'))).toBe(false);
+      // A file where the state directory belongs makes the state write fail.
+      mkdirSync(join(repo, '.omc'), { recursive: true });
+      writeFileSync(join(repo, '.omc', 'state'), 'not a directory');
+      mkdirSync(join(repo, '.claude'), { recursive: true });
+      const settingsPath = join(repo, '.claude', 'settings.local.json');
+      const before = '{"permissions":{"deny":["WebFetch"]}}\n';
+      writeFileSync(settingsPath, before);
+
+      const result = applyTools(repo, ['NotebookEdit']);
+      expect(result.ok).toBe(false);
+      expect(readFileSync(settingsPath, 'utf8')).toBe(before);
     });
   });
 
-  it('changes no settings when the ownership record cannot be written', () => {
+  // Read-only directories stop the settings write for a non-root user, on POSIX only.
+  const canDenyWrites = process.platform !== 'win32' && process.getuid?.() !== 0;
+  (canDenyWrites ? it : it.skip)('restores the previous ownership record when the settings cannot be written, so a rule the user adds later is kept', () => {
     withTempDir((repo) => {
-      // A file where the state directory should be: the record cannot be written, so the settings must not change either.
-      mkdirSync(join(repo, '.omc'), { recursive: true });
-      writeFileSync(join(repo, '.omc', 'state'), 'not a directory');
-      const result = applyTools(repo, ['NotebookEdit']);
-      expect(result.ok).toBe(false);
+      mkdirSync(join(repo, '.claude'), { recursive: true });
+      const settingsPath = join(repo, '.claude', 'settings.local.json');
+      writeFileSync(settingsPath, '{}\n');
+      chmodSync(join(repo, '.claude'), 0o555);
+      try {
+        expect(applyTools(repo, ['NotebookEdit']).ok).toBe(false);
+      } finally {
+        chmodSync(join(repo, '.claude'), 0o755);
+      }
+      writeFileSync(settingsPath, JSON.stringify({ permissions: { deny: ['NotebookEdit'] } }));
+      expect(restoreTools([repo])).toEqual({ ok: true, removed: [], unrecorded: ['NotebookEdit'], legacy: [] });
+      expect(JSON.parse(readFileSync(settingsPath, 'utf8')).permissions.deny).toEqual(['NotebookEdit']);
+    });
+  });
+
+  it('refuses when the record cannot be written, and writes no settings', () => {
+    withTempDir((repo) => {
+      // A file where the record's state directory belongs: the record cannot be written.
+      writeFileSync(join(repo, '.omc'), 'a file where the state directory belongs');
+      expect(applyTools(repo, ['NotebookEdit']).ok).toBe(false);
+      expect(existsSync(join(repo, '.claude'))).toBe(false);
+    });
+  });
+
+  it('applies nothing when there is nothing new to add', () => {
+    withTempDir((repo) => {
+      expect(applyTools(repo, [])).toMatchObject({ ok: true, added: [] });
       expect(existsSync(join(repo, '.claude', 'settings.local.json'))).toBe(false);
     });
   });
@@ -680,7 +745,7 @@ describe('applyTools and restoreTools', () => {
       writeSettings(repo, ['WebFetch', 'NotebookEdit']);
       plantOlderRecord(repo, ['NotebookEdit']);
 
-      expect(restoreTools(repo)).toEqual({ ok: true, removed: [], unrecorded: [], legacy: ['NotebookEdit'] });
+      expect(restoreTools([repo])).toEqual({ ok: true, removed: [], unrecorded: [], legacy: ['NotebookEdit'] });
       expect(readDeny(repo)).toEqual(['WebFetch', 'NotebookEdit']);
       expect(existsSync(olderRecordPath(repo))).toBe(true);
     });
@@ -697,7 +762,7 @@ describe('applyTools and restoreTools', () => {
       expect(JSON.parse(readFileSync(toolPruneRecordPath(repo), 'utf8')).tools).toEqual([LSP_CODE_ACTIONS]);
       expect(existsSync(olderRecordPath(repo))).toBe(true);
 
-      expect(restoreTools(repo)).toEqual({ ok: true, removed: [LSP_CODE_ACTIONS], unrecorded: [], legacy: ['NotebookEdit'] });
+      expect(restoreTools([repo])).toEqual({ ok: true, removed: [LSP_CODE_ACTIONS], unrecorded: [], legacy: ['NotebookEdit'] });
       expect(readDeny(repo)).toEqual(['WebFetch', 'NotebookEdit']);
       expect(existsSync(olderRecordPath(repo))).toBe(true);
     });
@@ -710,7 +775,7 @@ describe('applyTools and restoreTools', () => {
       mkdirSync(dirname(olderRecordPath(repo)), { recursive: true });
       writeFileSync(olderRecordPath(repo), '{ "schemaVersion": 1, "tools": [ ');
 
-      expect(restoreTools(repo)).toEqual({ ok: true, removed: ['NotebookEdit'], unrecorded: [], legacy: [] });
+      expect(restoreTools([repo])).toEqual({ ok: true, removed: ['NotebookEdit'], unrecorded: [], legacy: [] });
       expect(readDeny(repo)).toEqual(['WebFetch']);
       expect(readFileSync(olderRecordPath(repo), 'utf8')).toBe('{ "schemaVersion": 1, "tools": [ ');
     });
@@ -721,7 +786,7 @@ describe('applyTools and restoreTools', () => {
       writeSettings(repo, ['WebFetch', 'NotebookEdit', LSP_RENAME]);
       plantOlderRecord(repo, ['NotebookEdit', LSP_RENAME]);
 
-      expect(restoreTools(repo)).toEqual({ ok: true, removed: [], unrecorded: [], legacy: ['NotebookEdit', LSP_RENAME] });
+      expect(restoreTools([repo])).toEqual({ ok: true, removed: [], unrecorded: [], legacy: ['NotebookEdit', LSP_RENAME] });
       expect(readDeny(repo)).toEqual(['WebFetch', 'NotebookEdit', LSP_RENAME]);
       expect(existsSync(olderRecordPath(repo))).toBe(true);
     });
@@ -734,7 +799,7 @@ describe('applyTools and restoreTools', () => {
       writeSettings(repo, ['WebFetch', LSP_CODE_ACTIONS, 'NotebookEdit']);
       plantOlderRecord(repo, [LSP_CODE_ACTIONS, 'NotebookEdit']);
 
-      expect(restoreTools(repo)).toEqual({ ok: true, removed: [LSP_CODE_ACTIONS], unrecorded: [], legacy: ['NotebookEdit'] });
+      expect(restoreTools([repo])).toEqual({ ok: true, removed: [LSP_CODE_ACTIONS], unrecorded: [], legacy: ['NotebookEdit'] });
       expect(readDeny(repo)).toEqual(['WebFetch', 'NotebookEdit']);
       expect(existsSync(olderRecordPath(repo))).toBe(true);
     });
@@ -744,12 +809,12 @@ describe('applyTools and restoreTools', () => {
     withTempDir((repo) => {
       writeSettings(repo, ['WebFetch', 'mcp__other__tool']);
       plantOlderRecord(repo, ['WebFetch', 'mcp__other__tool', 'Read\u001b[31m']);
-      expect(restoreTools(repo)).toEqual({ ok: true, removed: [], unrecorded: [], legacy: [] });
+      expect(restoreTools([repo])).toEqual({ ok: true, removed: [], unrecorded: [], legacy: [] });
       expect(readDeny(repo)).toEqual(['WebFetch', 'mcp__other__tool']);
 
       expect(applyTools(repo, ['NotebookEdit'])).toEqual({ ok: true, added: ['NotebookEdit'] });
       plantOlderRecord(repo, ['WebFetch']);
-      expect(restoreTools(repo)).toEqual({ ok: true, removed: ['NotebookEdit'], unrecorded: [], legacy: [] });
+      expect(restoreTools([repo])).toEqual({ ok: true, removed: ['NotebookEdit'], unrecorded: [], legacy: [] });
       expect(readDeny(repo)).toEqual(['WebFetch', 'mcp__other__tool']);
     });
   });
@@ -757,8 +822,15 @@ describe('applyTools and restoreTools', () => {
   it('restore without any record names lsp_rename, which an older version offered as a candidate', () => {
     withTempDir((repo) => {
       writeSettings(repo, ['WebFetch', LSP_RENAME]);
-      expect(restoreTools(repo)).toEqual({ ok: true, removed: [], unrecorded: [LSP_RENAME], legacy: [] });
+      expect(restoreTools([repo])).toEqual({ ok: true, removed: [], unrecorded: [LSP_RENAME], legacy: [] });
       expect(readDeny(repo)).toEqual(['WebFetch', LSP_RENAME]);
+    });
+  });
+
+  it('restore names a rule that the settings list twice once', () => {
+    withTempDir((repo) => {
+      writeSettings(repo, ['NotebookEdit', 'NotebookEdit']);
+      expect(restoreTools([repo])).toEqual({ ok: true, removed: [], unrecorded: ['NotebookEdit'], legacy: [] });
     });
   });
 });

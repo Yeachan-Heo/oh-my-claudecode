@@ -10,8 +10,8 @@
  */
 
 import { mkdirSync, readFileSync, readlinkSync, realpathSync, renameSync, rmSync, statSync, writeFileSync, existsSync, unlinkSync } from 'fs';
-import { execFileSync } from 'child_process';
 import { createHash } from 'crypto';
+import { execFileSync } from 'child_process';
 import { homedir } from 'os';
 import { dirname, join, resolve } from 'path';
 import { getClaudeConfigDir } from './config-dir.mjs';
@@ -158,9 +158,8 @@ export function toolPruneProjectKey(directory, env = process.env) {
 }
 
 /**
- * The directory whose .claude/settings.local.json holds the deny rules of this session: the session start directory itself,
- * not its project root. Claude Code reads the project settings of the directory it started in, so a rule written to a
- * workspace or repository root above it would not reach the session.
+ * The directory whose .claude/settings.local.json holds the rules of this session: the session start directory itself, not its project root. Claude Code reads the project settings of the directory it started in, so a
+ * rule written to a workspace or repository root above it would not reach the session.
  */
 export function toolPruneSettingsDir(directory, env = process.env) {
   return realpathOr(resolve(sessionStartDir(directory, env)));
@@ -373,20 +372,24 @@ export function applyTools(projectDir, tools) {
 }
 
 /**
- * Removes only the deny rules this module added, then forgets them. Rules the user wrote stay. The older project file is only read:
- * `legacy` names the known rules it lists that the settings still deny, and restore removes none of them. With no record at all,
- * `unrecorded` names the known rules the settings deny (apart from `legacy`): restore cannot tell them from the user's own.
- * A string restores one directory; an array restores each directory and returns { ok, removed }, naming the first directory that refuses.
+ * Removes only the deny rules this module added, then forgets them, in each directory given. Rules the user wrote stay. The older
+ * project file is only read: `legacy` names the known rules it lists that the settings still deny, and restore removes none of
+ * them. With no record at all, `unrecorded` names the known rules the settings deny (apart from `legacy`): restore cannot tell them
+ * from the user's own. Returns { ok, removed, unrecorded, legacy }, or { ok: false, message, removed } at the first directory that
+ * cannot be restored: removed holds the rules taken out of the directories before it, and the message names that directory.
  */
 export function restoreTools(projectDirs) {
-  if (typeof projectDirs === 'string') return restoreToolsIn(projectDirs);
   const removed = [];
+  const unrecorded = new Set();
+  const legacy = new Set();
   for (const projectDir of projectDirs) {
     const result = restoreToolsIn(projectDir);
-    if (!result.ok) return { ok: false, message: `${projectDir}: ${result.message}`, removed: [...removed, ...(result.removed ?? [])] };
+    if (!result.ok) return { ok: false, message: `${projectDir}: ${result.message}`, removed };
     removed.push(...result.removed);
+    for (const rule of result.unrecorded) unrecorded.add(rule);
+    for (const rule of result.legacy) legacy.add(rule);
   }
-  return { ok: true, removed };
+  return { ok: true, removed, unrecorded: [...unrecorded], legacy: [...legacy] };
 }
 
 function restoreToolsIn(projectDir) {
@@ -399,11 +402,12 @@ function restoreToolsIn(projectDir) {
       forgetRecord(projectDir);
       const deny = settings.ok ? settings.deny : [];
       const legacy = older.filter((rule) => deny.includes(rule));
-      return { ok: true, removed: [], unrecorded: deny.filter((rule) => isKnownName(rule) && !legacy.includes(rule)), legacy };
+      const unrecorded = deny.filter((rule) => isKnownName(rule) && !legacy.includes(rule));
+      return { ok: true, removed: [], unrecorded: [...new Set(unrecorded)], legacy };
     }
     const current = readSettings(projectDir);
     if (!current.ok) return current;
-    const removed = current.deny.filter((rule) => owned.tools.includes(rule));
+    const removed = [...new Set(current.deny.filter((rule) => owned.tools.includes(rule)))];
     let deny = current.deny;
     if (removed.length > 0) {
       deny = current.deny.filter((rule) => !owned.tools.includes(rule));

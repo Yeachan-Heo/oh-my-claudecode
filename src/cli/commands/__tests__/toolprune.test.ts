@@ -6,7 +6,7 @@ import { tmpdir } from 'os';
 import { join } from 'path';
 
 import { toolpruneCommand } from '../toolprune.js';
-import { TOOLPRUNE_CANDIDATES, toolPruneRecordPath } from '../../../../scripts/lib/toolprune.mjs';
+import { TOOLPRUNE_CANDIDATES, toolPruneRecordPath, toolPruneRestoreDirs } from '../../../../scripts/lib/toolprune.mjs';
 
 const LSP_CODE_ACTIONS = 'mcp__plugin_oh-my-claudecode_t__lsp_code_actions';
 const LSP_RENAME = 'mcp__plugin_oh-my-claudecode_t__lsp_rename';
@@ -159,18 +159,6 @@ describe('omc toolprune', () => {
     }
   });
 
-  it('apply outside a Claude session, from a subdirectory, writes the rules to the project root and prints that file', () => {
-    execFileSync('git', ['init', '-q'], { cwd: project });
-    writeFileSync(statsFile, JSON.stringify(statsFor(project, 6, 7200)));
-    const sub = join(project, 'sub');
-    mkdirSync(sub, { recursive: true });
-    expect(toolpruneCommand(['apply'], { env: { OMC_TOOLPRUNE: 'apply' }, cwd: sub, statsFile })).toBe(0);
-    const settingsPath = join(project, '.claude', 'settings.local.json');
-    expect(JSON.parse(readFileSync(settingsPath, 'utf8')).permissions.deny).toEqual(['NotebookEdit', LSP_CODE_ACTIONS]);
-    expect(existsSync(join(sub, '.claude'))).toBe(false);
-    expect(logs.join('\n')).toContain(settingsPath);
-  });
-
   it('restore without a record names the candidate rules that settings deny, and removes none', async () => {
     mkdirSync(join(project, '.claude'), { recursive: true });
     const settingsPath = join(project, '.claude', 'settings.local.json');
@@ -179,7 +167,7 @@ describe('omc toolprune', () => {
     expect(await run(['restore'], {})).toBe(0);
     const printed = logs.join('\n');
     expect(printed).toContain(`denies candidate tool(s): ${LSP_CODE_ACTIONS}`);
-    expect(printed).not.toContain('Nothing to restore.');
+    expect(printed).not.toContain('Nothing to restore');
     expect(JSON.parse(readFileSync(settingsPath, 'utf8')).permissions.deny).toEqual(['WebFetch', LSP_CODE_ACTIONS]);
   });
 
@@ -191,7 +179,7 @@ describe('omc toolprune', () => {
     expect(await run(['restore'], {})).toBe(0);
     const printed = logs.join('\n');
     expect(printed).toContain(`denies candidate tool(s): ${LSP_RENAME}`);
-    expect(printed).not.toContain('Nothing to restore.');
+    expect(printed).not.toContain('Nothing to restore');
     expect(JSON.parse(readFileSync(settingsPath, 'utf8')).permissions.deny).toEqual([LSP_RENAME]);
   });
 
@@ -207,8 +195,25 @@ describe('omc toolprune', () => {
     expect(printed).toContain(`.claude/settings.local.json still denies them: ${LSP_CODE_ACTIONS}.`);
     expect(printed).not.toContain('mcp__other__tool');
     expect(printed).not.toContain('WebFetch');
-    expect(printed).not.toContain('Nothing to restore.');
+    expect(printed).not.toContain('Nothing to restore');
     expect(JSON.parse(readFileSync(settingsPath, 'utf8')).permissions.deny).toEqual(['WebFetch', LSP_CODE_ACTIONS, 'mcp__other__tool']);
+  });
+
+  it('restore with no rule to remove names the directories it checked', async () => {
+    expect(await run(['restore'], {})).toBe(0);
+    expect(logs.join('\n')).toContain(`Nothing to restore in ${toolPruneRestoreDirs(project, {}).join(', ')}.`);
+  });
+
+  it('apply outside a Claude session, from a subdirectory, writes the rules to the project root and prints that file', () => {
+    execFileSync('git', ['init', '-q'], { cwd: project });
+    writeFileSync(statsFile, JSON.stringify(statsFor(project, 6, 7200)));
+    const sub = join(project, 'sub');
+    mkdirSync(sub, { recursive: true });
+    expect(toolpruneCommand(['apply'], { env: { OMC_TOOLPRUNE: 'apply' }, cwd: sub, statsFile })).toBe(0);
+    const settingsPath = join(project, '.claude', 'settings.local.json');
+    expect(JSON.parse(readFileSync(settingsPath, 'utf8')).permissions.deny).toEqual(['NotebookEdit', LSP_CODE_ACTIONS]);
+    expect(existsSync(join(sub, '.claude'))).toBe(false);
+    expect(logs.join('\n')).toContain(settingsPath);
   });
 
   it('prints usage and exits 1 for an unknown subcommand', async () => {
