@@ -13,7 +13,8 @@
 
 import { readStdin } from './lib/stdin.mjs';
 import { createRequire } from 'module';
-import { loadContextText } from './lib/context-text-loader.mjs';
+import { loadContextText, loadEnvelope } from './lib/context-text-loader.mjs';
+import { isNoRecallPrompt, offRecordSwitchOn } from './lib/off-record-gate.mjs';
 
 const skipHooks = (process.env.OMC_SKIP_HOOKS || '').split(',').map(token => token.trim());
 const isDisabled = process.env.DISABLE_OMC === '1' ||
@@ -109,13 +110,13 @@ function summarizeSkillContent(content) {
 // path stay; the metadata tag stays whole or is left out, so it is never cut off before its closing tag; the summary takes
 // the room that is left. If the heading and the load line alone are over the limit, the limit yields and the budget of the
 // whole message decides whether the descriptor fits.
-function formatCleanedSkillDescriptor(skill, metadata, summary, sanitize) {
+function formatCleanedSkillDescriptor(skill, metadata, summary, sanitize, max = MAX_LEARNED_SKILL_DESCRIPTOR_CHARS) {
   const path = sanitize.escapeIdentifier(skill.path, 2000);
   const heading = `### ${sanitize.cleanHostText(skill.name, 200)} (${sanitize.cleanHostText(skill.scope, 50)})`;
   const load = `Load instructions: if this skill is needed, read ${path}${path.startsWith('"') ? ' (a JSON string: decode its escapes to get the exact path)' : ''} and follow the full instructions there.`;
   const tag = `<skill-metadata>${sanitize.escapeRemovedCharacters(JSON.stringify(metadata))}</skill-metadata>`;
   const parts = [heading];
-  let room = MAX_LEARNED_SKILL_DESCRIPTOR_CHARS - heading.length - load.length - 1;
+  let room = max - heading.length - load.length - 1;
   if (tag.length + 1 <= room) {
     parts.push(tag);
     room -= tag.length + 1;
@@ -125,7 +126,32 @@ function formatCleanedSkillDescriptor(skill, metadata, summary, sanitize) {
   return parts.join('\n');
 }
 
-function formatSkillDescriptor(skill, sanitize = null) {
+function formatPlainSkillDescriptor(skill, metadata, summary, max) {
+  return compactText([
+    `### ${skill.name} (${skill.scope})`,
+    `<skill-metadata>${JSON.stringify(metadata)}</skill-metadata>`,
+    summary ? `Summary: ${summary}` : '',
+    `Load instructions: if this skill is needed, read ${skill.path} and follow the full instructions there.`,
+  ].filter(Boolean).join('\n'), max);
+}
+
+// A project-scoped descriptor is text read from the repository. It is framed after it is cut, and the frame counts against the
+// descriptor limit: the body gets the room that the frame leaves. Escaping a closing marker in the body makes the frame longer,
+// so the room shrinks by the overflow and the body is cut again until the whole descriptor fits.
+function formatFramedSkillDescriptor(skill, metadata, summary, sanitize, envelope) {
+  const frameLength = envelope.untrustedEnvelopeAround('', 'file-content').length;
+  const body = (max) => (sanitize
+    ? formatCleanedSkillDescriptor(skill, metadata, summary, sanitize, max)
+    : formatPlainSkillDescriptor(skill, metadata, summary, max));
+  let room = MAX_LEARNED_SKILL_DESCRIPTOR_CHARS - frameLength;
+  for (;;) {
+    const framed = envelope.untrustedEnvelopeAround(body(room), 'file-content');
+    if (framed.length <= MAX_LEARNED_SKILL_DESCRIPTOR_CHARS || room <= 0) return framed;
+    room -= framed.length - MAX_LEARNED_SKILL_DESCRIPTOR_CHARS;
+  }
+}
+
+function formatSkillDescriptor(skill, sanitize = null, envelope = null) {
   const metadata = {
     path: skill.path,
     triggers: skill.triggers,
@@ -133,17 +159,13 @@ function formatSkillDescriptor(skill, sanitize = null) {
     scope: skill.scope
   };
   const summary = skill.description || skill.summary || summarizeSkillContent(skill.content);
+  if (envelope && skill.scope === 'project') return formatFramedSkillDescriptor(skill, metadata, summary, sanitize, envelope);
   if (sanitize) return formatCleanedSkillDescriptor(skill, metadata, summary, sanitize);
-  return compactText([
-    `### ${skill.name} (${skill.scope})`,
-    `<skill-metadata>${JSON.stringify(metadata)}</skill-metadata>`,
-    summary ? `Summary: ${summary}` : '',
-    `Load instructions: if this skill is needed, read ${skill.path} and follow the full instructions there.`,
-  ].filter(Boolean).join('\n'), MAX_LEARNED_SKILL_DESCRIPTOR_CHARS);
+  return formatPlainSkillDescriptor(skill, metadata, summary, MAX_LEARNED_SKILL_DESCRIPTOR_CHARS);
 }
 
 // Format skills for injection, returning only the skills whose descriptors fit the context budget.
-function formatSkillsMessage(skills, sanitize = null) {
+function formatSkillsMessage(skills, sanitize = null, envelope = null) {
   const header = [
     '<mnemosyne>',
     '',
@@ -159,7 +181,7 @@ function formatSkillsMessage(skills, sanitize = null) {
   let used = 0;
 
   for (const skill of skills) {
-    const descriptor = formatSkillDescriptor(skill, sanitize);
+    const descriptor = formatSkillDescriptor(skill, sanitize, envelope);
     const separator = descriptors.length > 0 ? '\n\n---\n\n' : '';
     if (used + separator.length + descriptor.length > budget) {
       const omission = `${separator}[Additional learned skills omitted due to ${MAX_LEARNED_SKILLS_CONTEXT_CHARS}-character context budget; use skill metadata paths if needed.]`;
@@ -183,6 +205,8 @@ function formatSkillsMessage(skills, sanitize = null) {
 async function learnedSkillsContext(data) {
   const prompt = data.prompt || '';
   if (!bridge || !prompt) return '';
+  // `omc: no-recall <prompt>` (OMC_OFF_RECORD=1): this prompt gets no learned skill.
+  if (offRecordSwitchOn() && isNoRecallPrompt(prompt)) return '';
   const directory = data.cwd || process.cwd();
 
   // Resolve session id: payload wins over env var (hook context)
@@ -203,7 +227,8 @@ async function learnedSkillsContext(data) {
 
   if (matchingSkills.length === 0) return '';
   const sanitize = await loadContextText();
-  const { message, emitted } = formatSkillsMessage(matchingSkills, sanitize);
+  const envelope = await loadEnvelope();
+  const { message, emitted } = formatSkillsMessage(matchingSkills, sanitize, envelope);
   if (emitted.length > 0) {
     bridge.markSkillsInjected(sessionId, emitted.map(skill => skill.path), directory);
   }

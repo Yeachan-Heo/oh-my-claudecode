@@ -8,6 +8,10 @@
 import { readFileSync, existsSync } from "fs";
 import { join } from "path";
 import { getClaudeConfigDir } from "../utils/config-dir.js";
+import { parseReplyRoutes } from "./inbound-router.js";
+import { markRoomRoutes, parseRooms } from "./room-events.js";
+import { parseXReplyConfig } from "./x-poll.js";
+import { isAdapterActivated, platformAdapters } from "./platforms/registry.js";
 import type {
   FeishuNotificationConfig,
   NotificationConfig,
@@ -20,6 +24,7 @@ import type {
   SlackBotNotificationConfig,
   VerbosityLevel,
 } from "./types.js";
+import { parseChatRef, type FollowThroughPolicy } from "../features/commitments/store.js";
 import {
   getHookConfig,
   mergeHookConfigIntoNotificationConfig,
@@ -475,6 +480,8 @@ const SESSION_EVENTS: ReadonlySet<NotificationEvent> = new Set([
   "human-ask",
   // A scheduled script's output is the reason the job exists; never dropped by verbosity.
   "cron-output",
+  // Script messages are sent on purpose by omc notify send; a coarse verbosity must not drop them.
+  "script-message",
 ]);
 
 /** Compaction events: switched on by isCompactionEventSwitchedOn, never by a verbosity level */
@@ -722,6 +729,13 @@ export function getEnabledPlatforms(
   checkPlatform("feishu");
   checkPlatform("webhook");
 
+  // Chat adapters are enabled by their switch alone; an event that disables notifications turns them off too.
+  if (eventConfig?.enabled !== false) {
+    for (const adapter of platformAdapters()) {
+      if (isAdapterActivated(adapter.id)) platforms.push(adapter.id);
+    }
+  }
+
   return platforms;
 }
 
@@ -930,6 +944,27 @@ function parsePositiveInt(value: unknown): number | undefined {
 }
 
 /**
+ * `notifications.followThrough` of .omc-config.json: the owner's platform id and the chats whose messages may be read.
+ * Throws on a malformed source so a typo never widens what is read.
+ */
+export function getFollowThroughConfig(): FollowThroughPolicy {
+  const raw = readRawConfig();
+  const followThrough = (raw?.notifications as any)?.followThrough;
+  const rawOwnerId = followThrough?.ownerId;
+  // Telegram ids are numbers in JSON as often as strings; a whole number is the same id as its digits.
+  const ownerId = typeof rawOwnerId === "number" && Number.isSafeInteger(rawOwnerId) ? String(rawOwnerId) : rawOwnerId;
+  if (ownerId !== undefined && (typeof ownerId !== "string" || ownerId.trim() === "")) {
+    throw new Error("notifications.followThrough.ownerId must be a non-empty platform id");
+  }
+  const sources: unknown = followThrough?.sources ?? [];
+  if (!Array.isArray(sources)) throw new Error("notifications.followThrough.sources must be an array");
+  return {
+    ownerId: typeof ownerId === "string" ? ownerId.trim() : undefined,
+    sources: sources.map((source) => parseChatRef(String(source))),
+  };
+}
+
+/**
  * Get reply injection configuration.
  *
  * Returns null when:
@@ -968,7 +1003,18 @@ export function getReplyConfig(): import("./types.js").ReplyConfig | null {
   const hasFeishu =
     isPlatformActivated("feishu") &&
     !!getEnabledReplyPlatformConfig<FeishuNotificationConfig>(notifConfig, "feishu");
-  if (!hasDiscordBot && !hasTelegram && !hasSlackBot && !hasFeishu) return null;
+  // A chat adapter that takes input is a reply platform too: the daemon runs its inbound loop.
+  const hasInboundAdapter = platformAdapters().some(
+    (adapter) => adapter.startInbound !== undefined && isAdapterActivated(adapter.id),
+  );
+  const hasChatBot = hasDiscordBot || hasTelegram || hasSlackBot || hasFeishu;
+  // The X adapter runs only next to a chat bot; say so when reply.x is switched on without one.
+  if (!hasChatBot && (readRawConfig()?.notifications as any)?.reply?.x?.enabled === true) {
+    console.warn(
+      "[notifications] X reply adapter disabled: notifications.reply.x needs a chat bot (discord-bot, telegram, slack-bot or feishu) enabled",
+    );
+  }
+  if (!hasChatBot && !hasInboundAdapter) return null;
 
   // Read reply-specific config
   const raw = readRawConfig();
@@ -999,6 +1045,35 @@ export function getReplyConfig(): import("./types.js").ReplyConfig | null {
     replyRaw?.authorizedSlackUserIds,
   );
 
+  // Routes are read only with OMC_REPLY_ROUTES=1. A route that fails validation turns the routes off and logs why; the
+  // rest of the reply configuration still starts.
+  let routes: ReturnType<typeof parseReplyRoutes> = [];
+  if (process.env.OMC_REPLY_ROUTES === "1") {
+    try {
+      routes = parseReplyRoutes(replyRaw?.routes);
+    } catch (error) {
+      console.warn(`[notifications] Chat routes disabled: ${error instanceof Error ? error.message : String(error)}`);
+    }
+  }
+
+  // Rooms are read only while OMC_ROOM_EVENTS=1; without the switch every route keeps its own visible replies.
+  const listened = getReplyListenerPlatformConfig(notifConfig);
+  const rooms =
+    process.env.OMC_ROOM_EVENTS === "1" && routes.length > 0
+      ? parseRooms(replyRaw?.rooms, routes, {
+          discordChannelId: listened.discordChannelId,
+          slackChannelId: listened.slackChannelId,
+        })
+      : [];
+
+  // The X adapter is read on its own: an invalid reply.x turns only X off and logs why, as invalid routes do.
+  let x: ReturnType<typeof parseXReplyConfig> = undefined;
+  try {
+    if (hasChatBot) x = parseXReplyConfig(replyRaw?.x);
+  } catch (error) {
+    console.warn(`[notifications] X reply listening disabled: ${error instanceof Error ? error.message : String(error)}`);
+  }
+
   return {
     enabled: true,
     pollIntervalMs:
@@ -1018,5 +1093,9 @@ export function getReplyConfig(): import("./types.js").ReplyConfig | null {
           : replyRaw?.includePrefix !== false,
     authorizedDiscordUserIds,
     authorizedSlackUserIds,
+    mediaMaxMb: parsePositiveInt(replyRaw?.mediaMaxMb),
+    routes: markRoomRoutes(routes, rooms),
+    rooms,
+    x,
   };
 }

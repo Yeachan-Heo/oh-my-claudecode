@@ -42,6 +42,10 @@ import {
   invalidateTenantToken,
   sendText as sendFeishuText,
 } from "./feishu.js";
+import { handoffAllows } from "./platforms/handoff.js";
+import { channelMediaEnabled } from "./inbound-media.js";
+import { chunkBlock } from "./progress-draft.js";
+import { isAdapterActivated, platformAdapters } from "./platforms/registry.js";
 
 /** Per-request timeout for individual platform sends */
 const SEND_TIMEOUT_MS = 10_000;
@@ -51,8 +55,17 @@ const DOCUMENT_RESPONSE_TIMEOUT_MS = 60_000;
 /** Overall dispatch timeout for all platforms combined. Must be >= SEND_TIMEOUT_MS */
 const DISPATCH_TIMEOUT_MS = 15_000;
 
+/** Time for all parts of one split message together, kept below DISPATCH_TIMEOUT_MS so the other platforms' results survive. */
+const CHUNK_SERIES_BUDGET_MS = DISPATCH_TIMEOUT_MS - 2_000;
+
 /** Discord maximum content length */
 const DISCORD_MAX_CONTENT_LENGTH = 2000;
+
+/** Telegram's limit for one text message. */
+const TELEGRAM_MAX_TEXT_LENGTH = 4096;
+
+/** Slack's default limit for one text message, used when the config names none. */
+const SLACK_DEFAULT_TEXT_CHUNK_LIMIT = 8000;
 
 const TELEGRAM_API_HOST = "api.telegram.org";
 const TELEGRAM_API_PORT = 443;
@@ -215,16 +228,19 @@ function createTelegramProxyConnection(
   }) as RequestOptions["createConnection"];
 }
 
-function telegramRequestOptions(
+/**
+ * Request options for a JSON POST to a Telegram Bot API path: IPv4, the send timeout and the configured proxy.
+ * Used by sendTelegram and by the channel stream transport (channel-transports.ts).
+ */
+export function telegramApiRequestOptions(
+  path: string,
   bodyLength: number,
-  botToken: string,
-  timeoutMs: number = SEND_TIMEOUT_MS,
-  method: "sendMessage" | "sendDocument" | "sendVoice" = "sendMessage",
   contentType = "application/json",
+  timeoutMs: number = SEND_TIMEOUT_MS,
 ): RequestOptions {
   const options: RequestOptions = {
     hostname: TELEGRAM_API_HOST,
-    path: `/bot${botToken}/${method}`,
+    path,
     method: "POST",
     family: 4, // Force IPv4 - fetch/undici has IPv6 issues on some systems
     headers: {
@@ -240,6 +256,16 @@ function telegramRequestOptions(
   }
 
   return options;
+}
+
+function telegramRequestOptions(
+  bodyLength: number,
+  botToken: string,
+  timeoutMs: number = SEND_TIMEOUT_MS,
+  method: "sendMessage" | TelegramFileUpload["method"] = "sendMessage",
+  contentType = "application/json",
+): RequestOptions {
+  return telegramApiRequestOptions(`/bot${botToken}/${method}`, bodyLength, contentType, timeoutMs);
 }
 
 /**
@@ -394,10 +420,22 @@ export async function sendDiscord(
 }
 
 /**
- * Send notification via Discord Bot API (token + channel ID).
- * Bot token and channel ID should be resolved in config layer.
+ * Send notification via Discord Bot API (token + channel ID). Bot token and channel ID should be resolved in config layer.
+ * With OMC_CHANNEL_MEDIA=1 a long text goes out as several messages, each with the mention; without it the text is cut
+ * to one message, as before.
  */
 export async function sendDiscordBot(
+  config: DiscordBotNotificationConfig,
+  payload: NotificationPayload,
+): Promise<NotificationResult> {
+  if (!channelMediaEnabled()) return sendDiscordBotText(config, payload);
+  const overhead = config.mention ? config.mention.length + 1 : 0;
+  return sendChunks("discord-bot", chunkBlock(payload.message, DISCORD_MAX_CONTENT_LENGTH - overhead), (text) =>
+    sendDiscordBotText(config, { ...payload, message: text }),
+  );
+}
+
+async function sendDiscordBotText(
   config: DiscordBotNotificationConfig,
   payload: NotificationPayload,
 ): Promise<NotificationResult> {
@@ -522,11 +560,69 @@ function postTelegram(botToken: string, message: Record<string, unknown>, timeou
   });
 }
 
+/** Waits for `pending` for at most `ms`. Resolves undefined when the time runs out first; the late result is dropped. */
+function withinBudget(pending: Promise<NotificationResult>, ms: number): Promise<NotificationResult | undefined> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const expired = new Promise<undefined>((resolve) => {
+    timer = setTimeout(() => resolve(undefined), ms);
+  });
+  return Promise.race([pending, expired]).finally(() => clearTimeout(timer));
+}
+
 /**
- * Send notification via Telegram bot API.
- * Uses native https module with IPv4 to avoid fetch/undici IPv6 connectivity issues.
+ * Sends the parts of one text in order and stops at the first failure. The result lists the id of every part that went
+ * out, also when a later part failed, so each one can be registered for reply correlation. The parts share one
+ * CHUNK_SERIES_BUDGET_MS, so the series ends before the dispatch deadline.
+ */
+async function sendChunks(
+  platform: NotificationPlatform,
+  chunks: readonly string[],
+  send: (text: string) => Promise<NotificationResult>,
+): Promise<NotificationResult> {
+  const deadline = Date.now() + CHUNK_SERIES_BUDGET_MS;
+  const messageIds: string[] = [];
+  for (const text of chunks) {
+    const remaining = deadline - Date.now();
+    const sent = remaining > 0 ? await withinBudget(send(text), remaining) : undefined;
+    if (sent?.success) {
+      if (sent.messageId) messageIds.push(sent.messageId);
+      continue;
+    }
+    return {
+      platform,
+      success: false,
+      error: sent?.error ?? "Chunk series timeout",
+      messageId: messageIds[messageIds.length - 1],
+      messageIds,
+    };
+  }
+  return { platform, success: true, messageId: messageIds[messageIds.length - 1], messageIds };
+}
+
+/** The message ids that reply correlation registers for a result: every part of a split message, also a partial one. */
+export function replyMessageIds(result: NotificationResult): string[] {
+  if (result.messageIds !== undefined) return result.messageIds;
+  return result.success && result.messageId ? [result.messageId] : [];
+}
+
+/**
+ * Send notification via Telegram bot API. With OMC_CHANNEL_MEDIA=1 a text longer than one message goes out in
+ * several messages, cut at line ends; without it the text goes out whole, as before.
  */
 export async function sendTelegram(
+  config: TelegramNotificationConfig,
+  payload: NotificationPayload,
+): Promise<NotificationResult> {
+  if (!channelMediaEnabled()) return sendTelegramText(config, payload);
+  return sendChunks("telegram", chunkBlock(payload.message, TELEGRAM_MAX_TEXT_LENGTH), (text) =>
+    sendTelegramText(config, { ...payload, message: text }),
+  );
+}
+
+/**
+ * One Telegram text message. Uses native https module with IPv4 to avoid fetch/undici IPv6 connectivity issues.
+ */
+async function sendTelegramText(
   config: TelegramNotificationConfig,
   payload: NotificationPayload,
 ): Promise<NotificationResult> {
@@ -598,10 +694,38 @@ export async function sendTelegramDocument(
   });
 }
 
+/** How a file is sent to Telegram: as a document, a photo, a video or a voice note. */
+export type TelegramUploadKind = "document" | "photo" | "video" | "voice";
+
+const TELEGRAM_UPLOAD_METHOD: Record<TelegramUploadKind, "sendDocument" | "sendPhoto" | "sendVideo" | "sendVoice"> = {
+  document: "sendDocument",
+  photo: "sendPhoto",
+  video: "sendVideo",
+  voice: "sendVoice",
+};
+
+export interface TelegramFileInput extends TelegramDocumentInput {
+  kind: TelegramUploadKind;
+}
+
+/**
+ * Send a file to a Telegram chat as the kind it names. The caller checks that the bytes fit the kind. Error texts
+ * never contain the bot token.
+ */
+export async function sendTelegramFile(config: TelegramNotificationConfig, input: TelegramFileInput): Promise<NotificationResult> {
+  return uploadTelegramFile(config, {
+    method: TELEGRAM_UPLOAD_METHOD[input.kind],
+    fileField: input.kind,
+    filePath: input.filePath,
+    fileName: input.fileName,
+    fields: input.caption ? [["caption", input.caption]] : [],
+  });
+}
+
 /** One file of a Telegram multipart upload. `fields` are sent after chat_id, in order. */
 interface TelegramFileUpload {
-  method: "sendDocument" | "sendVoice";
-  fileField: "document" | "voice";
+  method: "sendDocument" | "sendPhoto" | "sendVideo" | "sendVoice";
+  fileField: TelegramUploadKind;
   filePath: string;
   fileName: string;
   fields: Array<[name: string, value: string]>;
@@ -846,10 +970,23 @@ export async function sendSlack(
 }
 
 /**
- * Send notification via Slack Bot Web API (chat.postMessage).
- * Returns message timestamp (ts) as messageId for reply correlation.
+ * Send notification via Slack Bot Web API (chat.postMessage). Returns message timestamp (ts) as messageId for reply
+ * correlation. With OMC_CHANNEL_MEDIA=1 a long text goes out as several messages, each
+ * with the mention, of at most `textChunkLimit` characters (default 8000); without it the text goes out whole, as before.
  */
 export async function sendSlackBot(
+  config: SlackBotNotificationConfig,
+  payload: NotificationPayload,
+): Promise<NotificationResult> {
+  if (!channelMediaEnabled()) return sendSlackBotText(config, payload);
+  const limit = Math.max(1000, config.textChunkLimit ?? SLACK_DEFAULT_TEXT_CHUNK_LIMIT);
+  const overhead = composeSlackText("", config.mention).length;
+  return sendChunks("slack-bot", chunkBlock(payload.message, limit - overhead), (text) =>
+    sendSlackBotText(config, { ...payload, message: text }),
+  );
+}
+
+async function sendSlackBotText(
   config: SlackBotNotificationConfig,
   payload: NotificationPayload,
 ): Promise<NotificationResult> {
@@ -1150,6 +1287,14 @@ export async function dispatchNotifications(
   );
   if (feishuConfig?.enabled && allowed("feishu")) {
     promises.push(sendFeishu(feishuConfig, payloadFor("feishu")));
+  }
+
+  // Chat adapters (platforms/): each one whose OMC_<ID>=1 switch is set sends the payload, unless its handoff gate
+  // holds it (the screen is unlocked, or locked for less than the idle time), or the event has notifications off.
+  const eventOff = config.events?.[event]?.enabled === false;
+  for (const adapter of platformAdapters()) {
+    if (eventOff || !allowed(adapter.id) || !isAdapterActivated(adapter.id) || !handoffAllows(adapter.id)) continue;
+    promises.push(adapter.send(payloadFor(adapter.id)));
   }
 
   if (promises.length === 0) {

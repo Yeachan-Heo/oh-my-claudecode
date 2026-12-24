@@ -1,0 +1,204 @@
+import { fileURLToPath } from 'node:url';
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { ChatObserver, replayEvents } from '../observer.js';
+import { extractNotes } from '../extract.js';
+import { wikiHandler } from '../ingest.js';
+import { ChatRegistry, slugify } from '../projects.js';
+import { DEFAULT_WINDOW_OPTIONS, WindowCollector, type ChatWindow } from '../windows.js';
+import { readReplayFile } from '../sources/replay.js';
+import { readAllPages } from '../../../hooks/wiki/storage.js';
+import type { ChatEvent } from '../types.js';
+
+const FIXTURE = fileURLToPath(new URL('./fixtures/two-chats.jsonl', import.meta.url));
+const T0 = Date.parse('2026-12-18T10:00:00Z');
+
+let root: string;
+
+beforeEach(() => {
+  root = mkdtempSync(join(tmpdir(), 'chat-observer-'));
+});
+
+afterEach(() => {
+  rmSync(root, { recursive: true, force: true });
+});
+
+function event(partial: Partial<ChatEvent> & Pick<ChatEvent, 'id' | 'ts'>): ChatEvent {
+  return { chatId: 'chat-a', chatName: 'Weekend crew', author: '+15551230001', text: 'hi', kind: 'message', direct: false, ...partial };
+}
+
+function windowOf(lines: ChatEvent[]): ChatWindow {
+  const collector = new WindowCollector(DEFAULT_WINDOW_OPTIONS);
+  for (const line of lines) collector.add(line, line.ts);
+  const [window] = collector.drain();
+  if (!window) throw new Error('no window');
+  return window;
+}
+
+function observerWith(handle: (window: ChatWindow) => Promise<void>, log: (message: string) => void = () => {}, includeDirect = false, onlyChats: string[] = []) {
+  return new ChatObserver({ sourceId: 'imessage', windows: DEFAULT_WINDOW_OPTIONS, includeDirect, onlyChats, handle, log });
+}
+
+describe('replay of the two-chat fixture', () => {
+  it('turns the fixture into three windows: two of the group chat and one of the work chat', async () => {
+    const handled: ChatWindow[] = [];
+    const observer = observerWith(async window => {
+      handled.push(window);
+    });
+    await replayEvents(readReplayFile(FIXTURE), observer);
+    // The work chat has been quiet for 10 minutes at the 10:15 tick, so it is handed over before the group's second window.
+    expect(handled.map(window => [window.chatName, window.lines.length])).toEqual([
+      ['Weekend crew', 3],
+      ['Work', 1],
+      ['Weekend crew', 2],
+    ]);
+  });
+});
+
+describe('chat observer', () => {
+  it('skips a chat without a known name and logs it', async () => {
+    const logs: string[] = [];
+    const handled: ChatWindow[] = [];
+    const observer = observerWith(async window => {
+      handled.push(window);
+    }, message => logs.push(message));
+    observer.accept(event({ id: 'm1', ts: T0, chatName: '' }), T0);
+    observer.drain();
+    await observer.settle();
+    expect(handled).toEqual([]);
+    expect(logs.some(message => message.includes('no known name'))).toBe(true);
+  });
+
+  it('keeps messages of direct chats out unless asked', async () => {
+    const handled: ChatWindow[] = [];
+    const observer = observerWith(async window => {
+      handled.push(window);
+    });
+    observer.accept(event({ id: 'm1', ts: T0, direct: true, chatName: 'Alex' }), T0);
+    observer.drain();
+    await observer.settle();
+    expect(handled).toEqual([]);
+  });
+
+  it('keeps only the chats named with onlyChats', async () => {
+    const handled: ChatWindow[] = [];
+    const observer = observerWith(async window => {
+      handled.push(window);
+    }, () => {}, false, ['chat-b']);
+    observer.accept(event({ id: 'm1', ts: T0 }), T0);
+    observer.accept(event({ id: 'm2', ts: T0, chatId: 'chat-b', chatName: 'Work' }), T0);
+    observer.drain();
+    await observer.settle();
+    expect(handled.map(window => window.chatId)).toEqual(['chat-b']);
+  });
+
+  it('holds at most 20 windows for a slow worker and logs each refused one', async () => {
+    const logs: string[] = [];
+    const handled: ChatWindow[] = [];
+    let open!: () => void;
+    const gate = new Promise<void>(resolve => {
+      open = resolve;
+    });
+    const observer = observerWith(async window => {
+      handled.push(window);
+      await gate;
+    }, message => logs.push(message));
+    for (let i = 0; i < 25; i += 1) {
+      observer.accept(event({ id: `m${i}`, ts: T0, chatId: `chat-${i}`, chatName: `Chat ${i}` }), T0);
+    }
+    observer.drain();
+    open();
+    await observer.settle();
+    expect(handled).toHaveLength(20);
+    expect(logs.filter(message => message.includes('queue is full'))).toHaveLength(5);
+  });
+});
+
+describe('replay keeps every window', () => {
+  it('hands over all windows of a replay that spans hours, with more than 20 of them waiting', async () => {
+    // Each chat speaks 15 minutes after the one before it, so every window closes at the next event: 30 windows over 7 hours.
+    const events = Array.from({ length: 30 }, (_, i) => event({ id: `m${i}`, ts: T0 + i * 15 * 60_000, chatId: `chat-${i}`, chatName: `Chat ${i}` }));
+    const logs: string[] = [];
+    const handled: ChatWindow[] = [];
+    const observer = new ChatObserver({
+      sourceId: 'replay',
+      windows: DEFAULT_WINDOW_OPTIONS,
+      includeDirect: false,
+      onlyChats: [],
+      handle: async window => {
+        handled.push(window);
+      },
+      log: message => logs.push(message),
+      replay: true,
+    });
+    await replayEvents(events, observer);
+    expect(handled).toHaveLength(30);
+    expect(logs).toEqual([]);
+  });
+});
+
+describe('model extraction', () => {
+  it('sends the window with the secret masked and asks for a single answer', async () => {
+    const prompts: string[] = [];
+    const run = async (options: { prompt: string }) => {
+      prompts.push(options.prompt);
+      return { code: 0, signal: null, stdout: JSON.stringify({ result: 'NONE' }), stderr: '', timedOut: false, error: null };
+    };
+    const window = windowOf([event({ id: 'm1', ts: T0, text: 'deploy with sk-ant-api03-abcdefghijklmnop please' })]);
+    await extractNotes(window, {}, run);
+    expect(prompts).toHaveLength(1);
+    expect(prompts[0]).not.toContain('abcdefghijklmnop');
+    expect(prompts[0]).toContain('sk-ant-api****');
+  });
+
+  it('returns no notes when the model answers NONE', async () => {
+    const run = async () => ({ code: 0, signal: null, stdout: JSON.stringify({ result: 'NONE' }), stderr: '', timedOut: false, error: null });
+    const window = windowOf([event({ id: 'm1', ts: T0 })]);
+    expect(await extractNotes(window, {}, run)).toBeNull();
+  });
+
+  it('writes a wiki page with the chat tag through an injected extractor', async () => {
+    const registry = new ChatRegistry(join(root, 'observer', 'chats.json'));
+    const observer = observerWith(wikiHandler({
+      root,
+      sourceId: 'imessage',
+      registry,
+      contacts: {},
+      extract: async () => 'Decision: Saturday at 13:00 at Mala.',
+    }));
+    observer.accept(event({ id: 'm1', ts: T0, text: 'Lunch on Saturday at 13:00?' }), T0);
+    observer.drain();
+    await observer.settle();
+    const project = registry.projectFor('imessage', 'chat-a', 'Weekend crew');
+    const page = readAllPages(root).find(candidate => candidate.frontmatter.title === project.project);
+    expect(page).toBeDefined();
+    expect(page!.frontmatter.tags).toEqual(expect.arrayContaining(['chat', project.slug]));
+    expect(page!.content).toContain('Decision: Saturday at 13:00 at Mala.');
+  });
+});
+
+describe('project names', () => {
+  it('keeps the project of a chat when the group is renamed', () => {
+    const registry = new ChatRegistry(join(root, 'chats.json'));
+    const first = registry.projectFor('imessage', 'chat-a', 'Weekend crew');
+    const renamed = registry.projectFor('imessage', 'chat-a', 'Weekend crew 2.0');
+    expect(renamed.project).toBe(first.project);
+    expect(first.project).toMatch(/^imessage-weekend-crew-[0-9a-f]{8}$/);
+  });
+
+  it('records the project in the chats file without any message text', () => {
+    const file = join(root, 'chats.json');
+    new ChatRegistry(file).projectFor('imessage', 'chat-a', 'Weekend crew');
+    const stored = readFileSync(file, 'utf8');
+    expect(stored).toContain('imessage-weekend-crew-');
+    expect(stored).not.toContain('Lunch');
+  });
+
+  it('turns a group name into a short ascii slug', () => {
+    expect(slugify('Weekend crew 🎉')).toBe('weekend-crew');
+    expect(slugify('Łódź team')).toBe('odz-team');
+    expect(slugify('🎉🎉')).toBe('chat');
+  });
+});

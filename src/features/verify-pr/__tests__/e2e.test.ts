@@ -1,0 +1,120 @@
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
+import { mkdtempSync, rmSync, writeFileSync, mkdirSync, readFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { Command } from 'commander';
+import { verifyPrCommand } from '../../../cli/commands/verify-pr.js';
+import { checkRound } from '../check.js';
+import { execInContainer, removeContainer, scanArtifacts, startContainer } from '../container.js';
+import { prepareRound } from '../prepare.js';
+import { publishRound } from '../publish.js';
+import { readLedger } from '../../verification-ledger/ledger.js';
+import { installFakeTools, makeOrigin, prependPath, prViewJson, setGhRules, type GitOrigin } from './fakes.js';
+
+let root: string;
+let binDir: string;
+let origin: GitOrigin;
+let restorePath: () => void;
+let savedSwitch: string | undefined;
+
+beforeEach(() => {
+  root = mkdtempSync(join(tmpdir(), 'verify-e2e-'));
+  binDir = join(root, 'bin');
+  installFakeTools(binDir, join(root, 'home'));
+  origin = makeOrigin(root);
+  restorePath = prependPath(binDir);
+  setGhRules(binDir, [
+    { match: 'pr view', stdout: prViewJson(origin) },
+    { match: 'issues/7/comments', stdout: '11\n' },
+    { match: 'pr comment', stdout: '' },
+  ]);
+  savedSwitch = process.env.OMC_ENABLE_VERIFY_PR;
+});
+
+afterEach(() => {
+  restorePath();
+  if (savedSwitch === undefined) delete process.env.OMC_ENABLE_VERIFY_PR;
+  else process.env.OMC_ENABLE_VERIFY_PR = savedSwitch;
+  vi.restoreAllMocks();
+  rmSync(root, { recursive: true, force: true });
+});
+
+describe('verify-pr switch', () => {
+  it('refuses every subcommand while OMC_ENABLE_VERIFY_PR is not 1', async () => {
+    delete process.env.OMC_ENABLE_VERIFY_PR;
+    const exits: number[] = [];
+    vi.spyOn(process, 'exit').mockImplementation(((code?: number) => {
+      exits.push(code ?? 0);
+      throw new Error(`exit ${code}`);
+    }) as never);
+    vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    const program = new Command();
+    verifyPrCommand(program);
+    await expect(program.parseAsync(['node', 'omc', 'verify-pr', 'check', root, '--context', join(root, 'c.json'), '--context-sha256', 'x'], { from: 'node' })).rejects.toThrow('exit 1');
+    expect(exits).toEqual([1]);
+  });
+});
+
+describe('verify-pr end to end (container, fake docker and gh)', () => {
+  it('prepares, runs A/B in the container, checks, publishes and records the ledger row', async () => {
+    const contextOut = join(root, 'context.json');
+    const ledgerPath = join(root, 'ledger.tsv');
+    const prepared = prepareRound({
+      pr: 7,
+      repo: 'octo/repo',
+      execution: 'container',
+      contextOut,
+      cloneUrl: origin.url,
+      omcRoot: join(root, 'omc'),
+      cacheRoot: join(root, 'cache'),
+    });
+    const { roundDir, context, digest } = prepared;
+    expect(context.executionApproval.mode).toBe('container');
+
+    startContainer({ context, runtime: 'docker', uid: 1000, gid: 1000 });
+    const head = execInContainer({ roundDir, timeoutSec: 30, argv: ['node', '-e', 'process.exit(1)'] });
+    const base = execInContainer({ roundDir, timeoutSec: 30, argv: ['node', '-e', 'process.exit(0)'] });
+    expect(head.exitCode).toBe(1);
+    expect(base.exitCode).toBe(0);
+
+    writeFileSync(join(roundDir, 'verdict.txt'), 'merge-ready\n');
+    writeFileSync(join(roundDir, 'report.md'), 'PR 7 round 1 verification — **Verdict: merge-ready** — 1/1 scripted assertions passed, 0 failed.\n');
+    writeFileSync(join(roundDir, 'assertions.json'), JSON.stringify({ pass: 1, fail: 0, total: 1 }));
+    mkdirSync(join(roundDir, 'evidence'), { recursive: true });
+
+    expect(checkRound(roundDir, { contextPath: contextOut, contextSha256: digest }).code).toBe(0);
+    expect(scanArtifacts(roundDir)).toEqual([]);
+
+    const published = await publishRound({
+      roundDir,
+      pr: 7,
+      repo: 'octo/repo',
+      contextPath: contextOut,
+      digest,
+      ledgerPath,
+      omcVersion: 'test-version',
+      skillDigest: 'skill',
+    });
+    expect(published.code).toBe(0);
+    const entries = await readLedger(ledgerPath);
+    expect(entries).toMatchObject([{ kind: 'verify-pr', ref: '7', verdict: 'unit-test-verified', sha: origin.headSha }]);
+
+    removeContainer(roundDir);
+    expect(readFileSync(join(roundDir, 'logs', head.logFile), 'utf8')).toContain('exit 1');
+  });
+
+  it('flags a secret written into an artifact of the round', () => {
+    const contextOut = join(root, 'context.json');
+    const { roundDir } = prepareRound({
+      pr: 7,
+      repo: 'octo/repo',
+      execution: 'container',
+      contextOut,
+      cloneUrl: origin.url,
+      omcRoot: join(root, 'omc'),
+      cacheRoot: join(root, 'cache'),
+    });
+    writeFileSync(join(roundDir, 'report.md'), 'token sk-ant-abcdef1234567890XYZ leaked\n');
+    expect(scanArtifacts(roundDir)).toEqual(['report.md']);
+  });
+});

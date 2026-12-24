@@ -921,6 +921,31 @@ agent_result(id="<agent_id>", structured=true)
 
 ---
 
+## Output Index
+
+Search and read the outputs kept from compressed tool results. Registered when `OMC_OUTPUT_INDEX=1` is set when the MCP server starts, and with the `sandbox-run` group (its replies name these tools); the index is the `output` index (`<state root>/state/fts/output.db`), kept for 7 days. A compressed tool result (`OMC_COMPRESS_OUTPUT`) ends with a marker that names the `sha` to read with `output_fetch`.
+
+### Tools
+
+#### `output_search`
+
+Best hits for `query` (at most 8), each with its `sha` and kind. `source` keeps one kind (`tool:`, `run:`, `doc:`); `sort` is `rank` (default) or `recent`.
+
+```
+output_search(query="ECONNREFUSED 5432", source="tool:")
+```
+
+#### `output_fetch`
+
+A slice of the output of `sha` (`offset`, `limit` in characters), or the lines that match `pattern` with `context_lines` around them. The reply names `next_offset` (where the rest starts, `null` at the end) and `total_lines`. A reply is at most 3 000 bytes.
+
+```
+output_fetch(sha="78cfb852edf4", pattern="FAIL", context_lines=1)
+output_fetch(sha="78cfb852edf4", offset=100, limit=50)
+```
+
+---
+
 ## CodeGraph
 
 Questions about the project's code graph, answered by the local [CodeGraph](https://github.com/colbymchenry/codegraph) CLI. Registered only when `OMC_ENABLE_TOOLS` names the `codegraph` group. The tool is read-only: it never indexes, so run `codegraph init` in the project first. It runs the `codegraph` executable from `PATH`, or the one named by `OMC_CODEGRAPH_BIN`, which must be the absolute path of an existing executable file. Each run has a 60-second limit. On Windows the CLI must be a native `codegraph.exe`: an npm `.cmd` shim cannot be started without a shell. A `.cmd` or `.bat` named by `OMC_CODEGRAPH_BIN` is refused, and a `codegraph` on `PATH` that is only a shim is reported as not installed.
@@ -934,6 +959,47 @@ Operations: `explore` (context for a question), `search` (symbol search, `limit`
 ```
 codegraph(op="callers", target="parseConfig")
 codegraph(op="status")
+```
+
+---
+
+## Sandbox
+
+Run code outside the context window. Registered only when `OMC_ENABLE_TOOLS` names the `sandbox-run` group (see [Enabling Tool Groups](#enabling-tool-groups)). The tools run in a child process of the project directory with a 30 s limit; `OMC_DISABLE_TOOLS=sandbox-run` hides them. A large output is kept in the output index as a `run:` source (the same index as `output_search` and `output_fetch`, kept for 7 days); `output_search` and `output_fetch` are registered with this group too, to search and read it back; `OMC_OUTPUT_INDEX=1` registers them without the group. An output that repeats is kept once, dated by its last run, and `intent` and `queries` search only the outputs of their own call.
+
+### Tools
+
+#### `sandbox_run`
+
+Runs `code` as `python`, `node` or `bash`. An output of up to 3 000 bytes, with its exit status, comes back whole. A larger output comes back as its best chunks for `intent` (or its head and tail when `intent` is not given), with the `sha` of the stored output: read the rest with `output_fetch(sha=...)`. A failing program adds its exit code; a timed-out one is an error. With `OMC_ROLE_BASH_GUARD=deny`, a calling agent with a role profile is refused a `python` or `node` run (the profile cannot read the program), and its `bash` run is read under the profile as the same command would be; see [Role Bash guard](HOOKS.md#role-bash-guard-pre-tool-enforcermjs).
+
+```
+sandbox_run(language="python", code="print('x'*100000+'NEEDLE')", intent="NEEDLE")
+```
+
+#### `sandbox_batch`
+
+Runs up to 10 `commands` as bash, in order (30 s each). Each output goes to the output index. The reply gives each command's exit code, its `sha` and the head of its output; `queries` (up to 5) then list their hits among these outputs.
+
+```
+sandbox_batch(commands=["npm test", "git status"], queries=["FAIL"])
+```
+
+#### `store_add`
+
+Indexes a project file, a project directory (up to 200 text files; hidden entries and `node_modules` are skipped) or an `http(s)` URL as `doc:<label>` sources of the output index. Give exactly one of `path` and `url`. A URL is checked before each request, redirects included: its host name is resolved, every address it resolves to must be public (loopback, private, link-local, `100.64.0.0/10`, multicast and reserved addresses are refused; an IPv6 address that embeds an IPv4 address is judged by that IPv4 address), and the connection goes to the checked address, not to the name. A reply that is not text, one with a `content-encoding` other than `identity` (the request asks for `identity`), one over 2 MB, or one with an HTTP error is refused. Storing the same label and path (or URL) again replaces the old version (a URL is stored under the URL given, whatever it redirects to, and its text starts with the address it finally came from): a changed text is indexed again and the old one is no longer found by `output_search`; an unchanged text is kept once, its `created` time is renewed, and the reply says `already indexed`.
+
+```
+store_add(path="docs", label="docs")
+store_add(url="https://example.com/notes.md", label="notes")
+```
+
+#### `sandbox_run` with `source`
+
+With `OMC_STORED_SOURCE=1` set when the server starts, `sandbox_run` takes `source`, a saved result that the program reads from the file named by `OMC_SOURCE`: `sha:<sha>` (an output named by its `sha`, of a run or of a compressed tool result), `doc:<label>` (the documents that `store_add` indexed under the label, oldest first) or `agent:<id>` (the saved report of a subagent; needs `OMC_AGENT_RESULT=1`). The file is read-only and is removed after the run; only the program's output comes back. A source is limited to 64 MiB; `OMC_STORED_SOURCE_MAX_BYTES` sets another limit. The sources are read from the project of the server only.
+
+```
+sandbox_run(language="bash", code='grep -c "^ERR" "$OMC_SOURCE"', source="sha:78cfb852edf4")
 ```
 
 ---
@@ -1164,9 +1230,11 @@ Arguments: `effect_kind` (lowercase, for example `release`), `effect_id` (unique
 
 An `outcome_unknown` effect is settled only by a later provider answer: a retry asks with `query`, and the journal never assigns the provider's decision itself. An effect whose provider never answers stays `outcome_unknown`; repairing that record is an owner action outside the model's tool surface, never a CLI the model can invoke.
 
-## Sandbox
+With `OMC_EFFECT_ACCEPT=1`, the PreToolUse hook refuses a direct call that performs a protected effect. The rules are in `.omc/effect-accept.json`, a JSON array of `{"tool", "match", "effect_kind", "require"}` objects. A call is covered when its tool name equals `tool` and `match` occurs in one of its string values; `*` covers every input of the tool. `require` is `strict` (the provider must declare `strict_provider_acceptance_v0`) or `explicit_no_blind_retry` (the rule also needs `owner_authorization_ref`, and the provider must declare `explicit_no_blind_retry_v0`). Without the declared guarantee the effect is refused before it is sent. Write, Edit and Bash calls that name the rules file by its base name are refused. This is a best-effort tripwire for ordinary tool calls, not a security boundary. It does not stop a shell command that builds the file name at run time (a glob, a variable, or a script run by an interpreter), a write through another MCP tool, a rule `match` that the command spells differently (`gh  release create` with two spaces, or `gh -R owner/repo release create` for a rule matching `gh release create`), or a pseudo-terminal wrapper such as `script` around `omc effect resolve`. An invalid rules file refuses shell and MCP calls until it is fixed.
 
-The sandbox tools snapshot the working tree and fork it into isolated detached worktrees under `.omc/sandboxes/`. The parent's tracked files are not changed. Set `OMC_ENABLE_TOOLS=sandbox` to register them.
+## Sandbox Worktrees
+
+The sandbox worktree tools snapshot the working tree and fork it into isolated detached worktrees under `.omc/sandboxes/`. The parent's tracked files are not changed. Set `OMC_ENABLE_TOOLS=sandbox` to register them. The [`sandbox_run` tools](#sandbox) have their own group, `sandbox-run`. Every git command is bounded by a 60-second timeout; a stalled checkout hook fails the call as `git_failed` and leaves no checkout behind.
 
 #### `sandbox_snapshot`
 
@@ -1225,8 +1293,6 @@ ssh_exec(host="prod", command="uptime", cwd="/srv/app", timeout=60)
 The first call to a host runs a short probe that records its system and shell. The description lists the recorded result, and a `cwd` is quoted for that shell. The remote command gets end of file on stdin. The output is capped at 32 KB and returned as untrusted data; output above 8 MB stops the command, and the part read so far is returned with a note. A non-zero exit code is a normal result that ends with `exit code: N`, including 255 from the remote command. `isError` is set for an unknown host, a timeout, or a failed connection (ssh exit 255 with an ssh diagnostic on stderr); a timeout returns the output printed before it. The ssh process is stopped at the timeout.
 
 This tool does not stop the model from running `ssh` through the Bash tool. The registry gives the list of hosts and the usage notes, not isolation.
-
-### Tool
 
 ## Patch
 
@@ -1356,7 +1422,7 @@ Opt-in group `telegram`. It uses the Telegram notification settings (`OMC_TELEGR
 
 #### `telegram_send_file`
 
-Sends a project file to the Telegram chat as a document, without compression. Images are sent as documents too. The path must lie inside the project; files under `.git`, `.omc` and `.claude`, `.env*` files, `*.pem` and `id_rsa*` are refused. Other secret files, such as `.npmrc`, `.netrc`, `*.key`, `*.p12` or `terraform.tfstate`, are not refused: the list above is the whole refusal. Files over 50 MiB are refused. The bot token never appears in the result.
+Sends a project file to the Telegram chat, without compression. By default it goes as a document. The optional `kind` names another upload: `file` (the default, a document), `auto` (a photo for a PNG or JPEG, otherwise a document), `image` (a PNG or JPEG, sent as a photo), `video` (an MP4, sent as a video) or `voice` (an Ogg file, sent as a voice note). The bytes must match the kind, or the call is refused and nothing is sent. The path must lie inside the project; files under `.git`, `.omc` and `.claude`, `.env*` files, `*.pem` and `id_rsa*` are refused. Other secret files, such as `.npmrc`, `.netrc`, `*.key`, `*.p12` or `terraform.tfstate`, are not refused: the list above is the whole refusal. Files over 50 MiB are refused. The bot token never appears in the result.
 
 ---
 
@@ -1470,6 +1536,63 @@ Deletes the objects that an artifact's receipt lists, then the receipt. Data the
 ```
 artifact_delete(id="demo")
 ```
+
+## Conflict
+
+Git merge conflicts in a file. Registered only when `OMC_ENABLE_TOOLS` names `conflict`.
+
+### Tools
+
+#### `conflict_list`
+
+Lists the conflict blocks of a file, numbered from 1 in file order on each call. Each line gives the block number, its line range (from the `<<<<<<<` line to the `>>>>>>>` line), the number of lines in the `ours`, `base` and `theirs` sides (`base=none` for a 2-way block), and an 8-character hash of the block. Scans the first 10 MB of the file.
+
+```
+conflict_list(path="src/app.ts")
+```
+
+#### `conflict_resolve`
+
+Replaces one block, markers included, with one side (`take`: `ours`, `theirs`, `base` or `both`) or with `content`. Give the block number and the hash from `conflict_list`; when the block no longer has that hash, the call is refused and `conflict_list` has to run again. In `content`, a line that is exactly `@ours`, `@theirs`, `@base` or `@both` is replaced by that side. `base` works only on a 3-way block. The reply counts the conflicts left. Keeps CRLF line endings and the file mode. A symbolic link stays a link, and its target gets the new text. The path must be inside the project. The file must be valid UTF-8 and writable: a file that is not is refused and left as it is. The rewrite replaces the file's inode, so hard links keep the old text and the owner and extended attributes are not kept.
+
+```
+conflict_resolve(path="src/app.ts", block=1, hash="3f9a1c2e", take="ours")
+conflict_resolve(path="src/app.ts", block=2, hash="b04d7e11", content="@ours\n@theirs")
+```
+
+---
+
+## Memory Layers (`mem` group)
+
+Set `OMC_ENABLE_TOOLS=mem` to register three tools that search prior transcripts of the project in three steps: `mem_search` finds rows and returns their ids, `mem_timeline` shows the rows around one id in time order, and `mem_get` reads the chosen rows whole. Transcripts are indexed on each call, and only files that changed since the last call are read again. The index lives in the project's OMC state directory and does not expire. A row id is ten hexadecimal characters.
+
+A transcript row is indexed only when its entry's `cwd` is the project directory or lies inside it. Rows from other projects, including those in the `transcripts` folder, and entries without a `cwd` are left out. The tools take no project argument. A session that runs in a directory searches the project of that directory, and the host's project otherwise. The `mem-search` skill is always installed; `OMC_ENABLE_TOOLS=mem` only registers the three tools.
+
+#### `mem_search`
+
+Step 1 of 3. Returns one line per row: id, time (UTC), kind and a title of up to 80 characters. Only `transcript` rows are searched.
+
+```
+mem_search(query="ECONNREFUSED", since="7d")
+```
+
+#### `mem_timeline`
+
+Step 2 of 3. Returns the rows around one id, in time order. `before` and `after` take 0 to 10 rows each.
+
+```
+mem_timeline(id="3f9c0a1b2d", before=1, after=1)
+```
+
+#### `mem_get`
+
+Step 3 of 3. Returns up to 10 whole rows by id, each cut at 8000 bytes.
+
+```
+mem_get(ids=["3f9c0a1b2d"])
+```
+
+The results are framed as untrusted text, because transcripts can hold content from outside. The `mem-search` skill describes the three steps.
 
 ---
 
@@ -1655,7 +1778,7 @@ Set `OMC_ENABLE_TOOLS` to a comma-separated list of opt-in group names to regist
 export OMC_ENABLE_TOOLS="sqlite,github"
 ```
 
-While a group is enabled, the server sends one instructions line for it.
+The standalone server sends one instructions line, `Opt-in tool groups on: sqlite, mermaid`, that names each opt-in group that has at least one registered tool, in the table's order. The line names groups only; the tool names are in the ListTools response. A group that is disabled in `OMC_DISABLE_TOOLS` or has no registered tool is left out. When no group is listed, the server sends no instructions. The in-process server sends no instructions.
 
 | Group | Tools |
 |-------|-------|
@@ -1669,12 +1792,13 @@ While a group is enabled, the server sends one instructions line for it.
 | `hindsight` | `hindsight_recall`, `hindsight_retain`, `hindsight_reflect` |
 | `research` | `research_start`, `research_ledger`, `research_exec`, `research_complete` |
 | `ssh` | `ssh_exec` |
+| `remote` | `remote_task` |
 | `image` | `generate_image` |
 | `path` | `oc_path` |
 | `geoip` | `ip_lookup` |
 | `sandbox` | `sandbox_snapshot`, `sandbox_fork`, `sandbox_destroy`, `sandbox_release`, `sandbox_list` |
+| `sandbox-run` | `sandbox_run`, `sandbox_batch`, `store_add` (and `output_search`, `output_fetch`) |
 | `effect` | `effect_commit` |
-| `remote` | `remote_task` |
 | `memory-directives` | `project_memory_remove_directive` |
 | `patch` | `apply_patch`, `apply_patch_undo` |
 | `encoding` | `text_read`, `text_edit` |
@@ -1683,6 +1807,8 @@ While a group is enabled, the server sends one instructions line for it.
 | `artifact` | `artifact_publish`, `artifact_list`, `artifact_delete` |
 | `custom` | the tools of the [custom tool directories](#custom-tools) (standalone server only) |
 | `document` | `document_read` |
+| `mem` | `mem_search`, `mem_timeline`, `mem_get` |
+| `channels` | `room_events`, `room_send` (rooms need `OMC_ROOM_EVENTS=1`) |
 | `tts` | `tts` |
 | `review` | `report_findings` |
 | `secrets` | `secret_request`, `secret_list`, `secret_delete` |
@@ -1743,6 +1869,26 @@ Run Python in the Ghidra worker on the current binary. The script can change the
 binary_script(code="print(currentProgram.getName())")
 ```
 
+## Session Resources
+
+With `OMC_SESSION_RESOURCES=1` the standalone MCP server lists the 30 newest sessions of the current project as resources `omc-session://<session-uuid>`. The host can attach one after `@` without a model call. Each resource is named by the session's ai-title, or by the start of its first prompt.
+
+The text of a session keeps user and assistant text and one `[tool] Name: argument` line per tool call. Thinking, tool results and side threads are left out. Secrets are redacted by shape, not by meaning: the Slack, Telegram, Bearer and Bot, Anthropic, GitHub and AWS token formats, plus API keys, JWTs and `NAME=value` assignments whose name contains KEY, TOKEN, SECRET, PASSWORD, PASSWD, PASS, PWD or CREDENTIALS. A secret in another shape is not redacted. The text is capped at 32000 characters, keeping the newest turns. Only transcripts of the current project are listed or read. Without the switch the server declares no resources.
+
+---
+
+## Rooms
+
+Opt-in group `channels`, with `OMC_ROOM_EVENTS=1` and the chat routes switched on by `OMC_REPLY_ROUTES=1`. A room is a chat listed in `notifications.reply.rooms` as `platform:chat` (for example `telegram:-100`), with the chat routes of `notifications.reply.routes` that cover it. The daemon records the messages of an allowed sender in a room without waking a session and without any automatic reply or confirmation message. A reply to a notification OMC sent into that chat is still injected into its session, as outside a room, and is not recorded. The newest `historyLimit` messages (default 50) are kept in the state folder, one file per room, with a cursor per message. A room cannot also be a route with `activation: "always"`. Each room needs a route with a pane target, and a Discord or Slack room must be the configured channel; a room that would never record a message is a configuration error.
+
+#### `room_events`
+
+Returns the messages recorded for a room after `sinceCursor` (default 0), as JSON with the newest cursor and the events, framed as untrusted data. The oldest events go first, and the result holds at most 16 KiB of JSON. `dropped` counts the events left for the next call, which starts at the returned `cursor` (the last event shown). An event alone over the cap is returned with its text cut and `textTruncated: true`. A room outside `rooms` is refused with `room-not-allowed`.
+
+#### `room_send`
+
+Sends `text` to a room through the notification chat of its platform. The room must be the chat the notification config names for that platform. A room outside `rooms` is refused with `room-not-allowed`, and nothing is sent.
+
 ## Disabling Tool Groups
 
 Set `OMC_DISABLE_TOOLS` to a comma-separated list of group names to hide those tools from the standalone MCP server and from the in-process server (`omcToolsServer`, `createOmcSession()`) when the server starts. Names are case-insensitive; unknown names are ignored.
@@ -1772,12 +1918,14 @@ export OMC_DISABLE_TOOLS="lsp,python-repl,project-memory"
 | `agent` | `agent_yield` |
 | `report-metric` | `report_metric` (registered only with `OMC_REPORT_METRIC=1`) |
 | `artifact` | `artifact_publish`, `artifact_list`, `artifact_delete` (opt-in group) |
+| `output` | `output_search`, `output_fetch` |
+| `sandbox` | `sandbox_snapshot`, `sandbox_fork`, `sandbox_destroy`, `sandbox_release`, `sandbox_list` |
+| `sandbox-run` | `sandbox_run`, `sandbox_batch`, `store_add` |
 | `custom` | the tools of the custom tool directories (standalone server only) |
 | `document` | `document_read` (opt-in group) |
 | `semantic` | `semantic_search`; also stops the semantic index build at SessionStart and `omc index build` |
 | `interop` | interop tools of the in-process server (registered with `OMC_INTEROP_TOOLS_ENABLED=1`) |
 | `effect` | `effect_commit` |
-| `sandbox` | `sandbox_snapshot`, `sandbox_fork`, `sandbox_destroy`, `sandbox_release`, `sandbox_list` |
 | `acp` | `acp_run` |
 | `binary` | all `binary_*` tools |
 | `tts` | `tts` (opt-in group) |

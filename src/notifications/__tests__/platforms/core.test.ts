@@ -1,0 +1,188 @@
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { dispatchNotifications } from "../../dispatcher.js";
+import { getEnabledPlatforms } from "../../config.js";
+import { decideAdapterMessage, MessageDeduper, senderAllowed, type AdapterInboundContext } from "../../platforms/inbound.js";
+import { isAdapterActivated, platformSwitchName, registerPlatform } from "../../platforms/registry.js";
+import type { InboundMessage } from "../../inbound-router.js";
+import type { ReplyRoute, NotificationPayload, NotificationConfig } from "../../types.js";
+import type { SessionMapping } from "../../session-registry.js";
+
+const payload: NotificationPayload = {
+  event: "session-start",
+  sessionId: "s1",
+  message: "hello",
+  timestamp: "2026-12-18T00:00:00.000Z",
+};
+
+function route(overrides: Partial<ReplyRoute> = {}): ReplyRoute {
+  return {
+    platform: "fake-chat",
+    chat: "c1",
+    target: { pane: "%7" },
+    scope: "chat",
+    allowFrom: ["u1"],
+    activation: "always",
+    mentionPatterns: [],
+    historyLimit: 50,
+    maxInjectChars: 4000,
+    visibleReplies: "auto",
+    ...overrides,
+  };
+}
+
+function message(overrides: Partial<InboundMessage> = {}): InboundMessage {
+  return {
+    platform: "fake-chat",
+    chat: "c1",
+    senderId: "u1",
+    sender: "User One",
+    messageId: "m1",
+    text: "continue",
+    ...overrides,
+  };
+}
+
+function context(overrides: Partial<AdapterInboundContext> = {}): AdapterInboundContext {
+  return {
+    routes: [route()],
+    allowed: () => true,
+    firstSeen: () => true,
+    lookupReply: () => null,
+    paneOfSession: () => undefined,
+    ...overrides,
+  };
+}
+
+describe("chat adapter registry", () => {
+  it("names the switch after the id", () => {
+    expect(platformSwitchName("slack-bot")).toBe("OMC_SLACK_BOT");
+    expect(platformSwitchName("ntfy")).toBe("OMC_NTFY");
+  });
+
+  it("is active only when the switch is 1 and the adapter is registered", () => {
+    registerPlatform({ id: "fake-chat", send: async () => ({ platform: "fake-chat", success: true }) });
+    expect(isAdapterActivated("fake-chat", { OMC_FAKE_CHAT: "1" })).toBe(true);
+    expect(isAdapterActivated("fake-chat", { OMC_FAKE_CHAT: "0" })).toBe(false);
+    expect(isAdapterActivated("fake-chat", {})).toBe(false);
+    expect(isAdapterActivated("not-registered", { OMC_NOT_REGISTERED: "1" })).toBe(false);
+  });
+});
+
+describe("dispatch to chat adapters", () => {
+  const config: NotificationConfig = { enabled: true };
+  let send: ReturnType<typeof vi.fn>;
+
+  beforeEach(() => {
+    send = vi.fn(async () => ({ platform: "dispatch-fake", success: true }));
+    registerPlatform({ id: "dispatch-fake", send: send as never });
+  });
+
+  afterEach(() => {
+    delete process.env.OMC_DISPATCH_FAKE;
+  });
+
+  it("calls send once when the switch is set", async () => {
+    process.env.OMC_DISPATCH_FAKE = "1";
+    const result = await dispatchNotifications(config, "session-start", payload);
+    expect(send).toHaveBeenCalledTimes(1);
+    expect(send.mock.calls[0][0]).toEqual(expect.objectContaining({ message: "hello" }));
+    expect(result.anySuccess).toBe(true);
+  });
+
+  it("does not call send without the switch", async () => {
+    await dispatchNotifications(config, "session-start", payload);
+    expect(send).not.toHaveBeenCalled();
+  });
+
+  it("lists the adapter among the enabled platforms only with the switch", () => {
+    expect(getEnabledPlatforms(config, "session-start")).not.toContain("dispatch-fake");
+    process.env.OMC_DISPATCH_FAKE = "1";
+    try {
+      expect(getEnabledPlatforms(config, "session-start")).toContain("dispatch-fake");
+    } finally {
+      delete process.env.OMC_DISPATCH_FAKE;
+    }
+  });
+});
+
+describe("decideAdapterMessage", () => {
+  it("drops a sender outside the gate", () => {
+    const decision = decideAdapterMessage(message(), context({ allowed: () => false }));
+    expect(decision).toEqual({ action: "drop", reason: "sender-not-allowed" });
+  });
+
+  it("drops an empty text", () => {
+    expect(decideAdapterMessage(message({ text: "   " }), context())).toEqual({ action: "drop", reason: "empty-text" });
+  });
+
+  it("injects a redelivered message once", () => {
+    const deduper = new MessageDeduper();
+    const ctx = context({ firstSeen: (platform, id) => deduper.firstSeen(`${platform}:${id}`) });
+    expect(decideAdapterMessage(message(), ctx).action).toBe("route");
+    expect(decideAdapterMessage(message(), ctx)).toEqual({ action: "drop", reason: "duplicate" });
+  });
+
+  it("answers a reply to a registered notification from its session mapping", () => {
+    const mapping = { platform: "fake-chat", messageId: "n1", tmuxPaneId: "%3" } as SessionMapping;
+    const decision = decideAdapterMessage(
+      message({ replyTo: "n1" }),
+      context({ lookupReply: (platform, id) => (platform === "fake-chat" && id === "n1" ? mapping : null) }),
+    );
+    expect(decision).toEqual({ action: "reply", mapping });
+  });
+
+  it("routes a chat message of a route to its pane", () => {
+    const decision = decideAdapterMessage(message(), context({ paneOfSession: () => undefined }));
+    expect(decision.action).toBe("route");
+    if (decision.action === "route") {
+      expect(decision.match.paneId).toBe("%7");
+      expect(decision.match.key).toBe("fake-chat:c1");
+    }
+  });
+
+  it("does nothing when no route covers the message", () => {
+    const decision = decideAdapterMessage(message({ chat: "other" }), context());
+    expect(decision).toEqual({ action: "none" });
+  });
+});
+
+describe("sender gate", () => {
+  let dir: string;
+
+  beforeEach(() => {
+    dir = mkdtempSync(join(tmpdir(), "omc-gate-"));
+  });
+
+  afterEach(() => {
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  it("denies by default and allows a sender listed in the environment", () => {
+    const file = join(dir, "missing.json");
+    expect(senderAllowed("fake-chat", "u1", {}, file)).toBe(false);
+    expect(senderAllowed("fake-chat", "u1", { OMC_FAKE_CHAT_ALLOWED_USERS: "u2, u1" }, file)).toBe(true);
+  });
+
+  it("allows a sender named in the pairing file and ignores a broken file", () => {
+    const file = join(dir, "allow.json");
+    writeFileSync(file, JSON.stringify({ senders: ["u9"] }));
+    expect(senderAllowed("fake-chat", "u9", {}, file)).toBe(true);
+    writeFileSync(file, "{not json");
+    expect(senderAllowed("fake-chat", "u9", {}, file)).toBe(false);
+  });
+});
+
+describe("MessageDeduper", () => {
+  it("reports a repeat inside the window and a new message after it", () => {
+    let now = 0;
+    const deduper = new MessageDeduper(1000, 10, () => now);
+    expect(deduper.firstSeen("a")).toBe(true);
+    now = 500;
+    expect(deduper.firstSeen("a")).toBe(false);
+    now = 1500;
+    expect(deduper.firstSeen("a")).toBe(true);
+  });
+});

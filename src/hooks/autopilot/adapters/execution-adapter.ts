@@ -13,10 +13,14 @@ import type {
   PipelineContext,
 } from "../pipeline-types.js";
 import { resolveAutopilotPlanPath } from "../../../config/plan-output.js";
+import { isKnownProvider } from "../../../team/providers.js";
 
 export const EXECUTION_COMPLETION_SIGNAL = "PIPELINE_EXECUTION_COMPLETE";
 
-const CLI_TEAM_AGENT_TYPES = new Set(["codex", "gemini", "grok", "cursor", "antigravity"]);
+/** Every launchable provider except Claude, which runs as the lead session rather than a CLI team worker. */
+function isCliTeamAgentType(agentType: string): boolean {
+  return agentType !== "claude" && isKnownProvider(agentType);
+}
 
 function uniqueRequestedAgentTypes(
   agentTypes: readonly string[] | undefined,
@@ -25,12 +29,12 @@ function uniqueRequestedAgentTypes(
 }
 
 function hasCliTeamAgentTypes(agentTypes: readonly string[]): boolean {
-  return agentTypes.some((agentType) => CLI_TEAM_AGENT_TYPES.has(agentType));
+  return agentTypes.some((agentType) => isCliTeamAgentType(agentType));
 }
 
 function formatCliTeamAgentSpec(agentTypes: readonly string[]): string {
   const cliTypes = agentTypes.filter((agentType) =>
-    CLI_TEAM_AGENT_TYPES.has(agentType),
+    isCliTeamAgentType(agentType),
   );
   const preferred = cliTypes.length > 0 ? cliTypes[0] : "cursor";
   return `1:${preferred}`;

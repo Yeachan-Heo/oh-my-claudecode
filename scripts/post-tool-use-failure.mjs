@@ -9,6 +9,7 @@ import { Buffer } from 'node:buffer';
 import { existsSync, readFileSync, mkdirSync } from 'fs';
 import { join, sep, resolve } from 'path';
 import { readStdin } from './lib/stdin.mjs';
+import { clearDeckEntry } from './lib/deck-events.mjs';
 import { atomicWriteFileSync, withStateFileLockAtPathSync } from './lib/atomic-write.mjs';
 import { resolveOmcStateRoot, resolveSessionStatePathsForHook, resolveTddRulesRoot } from './lib/state-root.mjs';
 import { readTddRules, recordTddFields, tddFieldsOfBash, tddFieldsOfBashWrite, tddFieldsOfTaskOutput, tddStateOn, tddTaskOutputFailed, tddTaskOutputStatus, tddTaskOutputTaskId, tddTaskOutputTerminal, tddTestNotRun, TDD_STATE_FILE, TDD_STATE_NAME } from './lib/tdd-guard.mjs';
@@ -432,6 +433,9 @@ async function main() {
     // maskedData; a sink that only matches a path, a command or the error reads data.
     const { literals: secretLiterals, notice: secretNotice } = loadSecretLiterals();
     const maskedData = maskedCallData(data, secretLiterals);
+
+    // A failed tool answers its own Stream Deck entry too; the failure output never reaches PostToolUse.
+    clearDeckEntry(data?.session_id || data?.sessionId, { toolUseId: data?.tool_use_id || null, toolName: data?.tool_name || null, toolInput: data?.tool_input || null });
 
     await runAgentPool(maskedData);
 

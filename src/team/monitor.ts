@@ -14,7 +14,8 @@ import { readFile, mkdir, rm, writeFile, rename } from 'fs/promises';
 import { randomUUID } from 'node:crypto';
 import { dirname, isAbsolute } from 'path';
 import { CANONICAL_TEAM_ROLES, CLI_HOME_VARIABLE_BY_PROVIDER, KNOWN_AGENT_NAMES, TEAM_CLI_ACCOUNT_ID } from '../shared/types.js';
-import type { CliHome, RoleAssignment, TeamRoleProvider } from '../shared/types.js';
+import type { CliHome, RoleAssignment } from '../shared/types.js';
+import { isBuiltinAgentType } from './providers.js';
 
 import { WORKER_NAME_SAFE_PATTERN } from './contracts.js';
 
@@ -106,6 +107,7 @@ function configFromManifest(manifest: TeamManifestV2): TeamConfig {
     workspace_mode: manifest.workspace_mode,
     worktree_mode: manifest.worktree_mode,
     ...(manifest.pr_flow_base_branch !== undefined ? { pr_flow_base_branch: manifest.pr_flow_base_branch } : {}),
+    ...(manifest.track_record_enabled !== undefined ? { track_record_enabled: manifest.track_record_enabled } : {}),
     ...(manifest.stack_base === true ? { stack_base: true } : {}),
     leader_pane_id: manifest.leader_pane_id,
     hud_pane_id: manifest.hud_pane_id,
@@ -186,7 +188,7 @@ function isWorkerInfo(value: unknown): boolean {
 
 /** A CLI home names the account directory under the variable that its provider reads its home from. */
 function isCliHome(value: unknown, provider: unknown): value is CliHome {
-  const variable = typeof provider === 'string' ? CLI_HOME_VARIABLE_BY_PROVIDER[provider as TeamRoleProvider] : undefined;
+  const variable = typeof provider === 'string' && isBuiltinAgentType(provider) ? CLI_HOME_VARIABLE_BY_PROVIDER[provider] : undefined;
   return isRecord(value) && variable !== undefined && value.variable === variable
     && typeof value.account === 'string' && TEAM_CLI_ACCOUNT_ID.test(value.account)
     && typeof value.dir === 'string' && isAbsolute(value.dir);

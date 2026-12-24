@@ -1,0 +1,120 @@
+import type { StartTeamV2Config, TeamStartupPlan } from './runtime-v2.js';
+import type { TrustLevel } from './track-record.js';
+
+/**
+ * Read-only projection of the launch `startTeamV2` would perform. `launch_preview`
+ * records that the dry run starts nothing and writes nothing.
+ */
+export interface TeamStartupPreview {
+  team_name: string;
+  configured_agents: Array<{
+    worker: string;
+    agent_type: string;
+    role: string;
+    binary_path: string | null;
+    binary_error: string | null;
+    /** Null when the track record is not loaded (OMC_TEAM_TRACK_RECORD is off). */
+    trust_level: TrustLevel | null;
+  }>;
+  /** `task_index` is one-based, matching the task ids written to team state. */
+  task_assignments: Array<{
+    task_index: number;
+    subject: string;
+    worker: string | null;
+    class: 'assigned' | 'blocked';
+    reason: string;
+    blocked_by: string[];
+  }>;
+  launch_preview: {
+    process_started: false;
+    tmux_session_created: false;
+    state_written: false;
+    provider_called: false;
+  };
+  status_projection: {
+    workers: number;
+    tasks: number;
+    assigned: number;
+    blocked: number;
+    workspace_mode: string;
+    worktree_mode: string;
+    ok: boolean;
+  };
+  /** Gates that only a real start passes; the dry run reports them without running them. */
+  future_gates: string[];
+}
+
+export function buildTeamStartupPreview(
+  config: StartTeamV2Config,
+  plan: TeamStartupPlan,
+): TeamStartupPreview {
+  const configuredAgents = plan.workerNames.map((worker, index) => {
+    const agentType = plan.startupAssignments.get(worker)!.agentType;
+    const binaryError = plan.missingBinaryReasons.find(
+      (entry) => entry.agentType === agentType,
+    );
+    return {
+      worker,
+      agent_type: agentType,
+      role: config.workerRoles?.[index] ?? agentType,
+      binary_path: plan.resolvedBinaryPaths.get(agentType) ?? null,
+      binary_error: binaryError?.reason ?? null,
+      trust_level: plan.workerTrust.get(worker) ?? null,
+    };
+  });
+
+  const allocationByTask = new Map(
+    plan.startupAllocations.map((allocation) => [allocation.taskIndex, allocation]),
+  );
+  const taskAssignments = config.tasks.map((task, index) => {
+    const blockedBy = plan.dependencyByIndex.get(index) ?? [];
+    if (blockedBy.length > 0) {
+      return {
+        task_index: index + 1,
+        subject: task.subject,
+        worker: null,
+        class: 'blocked' as const,
+        reason: 'waits for dependencies',
+        blocked_by: [...blockedBy],
+      };
+    }
+    // Startup allocates every task without dependencies, so an allocation always exists here.
+    const allocation = allocationByTask.get(index)!;
+    return {
+      task_index: index + 1,
+      subject: task.subject,
+      worker: allocation.workerName,
+      class: 'assigned' as const,
+      reason: allocation.reason,
+      blocked_by: [],
+    };
+  });
+
+  return {
+    team_name: plan.sanitizedTeamName,
+    configured_agents: configuredAgents,
+    task_assignments: taskAssignments,
+    launch_preview: {
+      process_started: false,
+      tmux_session_created: false,
+      state_written: false,
+      provider_called: false,
+    },
+    status_projection: {
+      workers: plan.workerNames.length,
+      tasks: config.tasks.length,
+      assigned: taskAssignments.filter((task) => task.class === 'assigned').length,
+      blocked: taskAssignments.filter((task) => task.class === 'blocked').length,
+      workspace_mode: plan.workspaceMode,
+      worktree_mode: plan.worktreeMode,
+      ok: plan.missingBinaryReasons.length === 0,
+    },
+    future_gates: [
+      'assert_team_spawn_allowed',
+      'cli_binary_preflight',
+      'team_instance_reservation',
+      'tmux_session',
+      'worker_launch',
+    ],
+  };
+}

@@ -1,0 +1,309 @@
+/**
+ * Public boundary guard of scripts/pre-tool-enforcer.mjs (OMC_PUBLIC_BOUNDARY=1).
+ * Every hook run gets its own temporary home, state, config and repository.
+ */
+
+import { execFileSync, spawnSync } from 'child_process';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'fs';
+import { tmpdir } from 'os';
+import { join } from 'path';
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
+
+vi.unmock('child_process');
+vi.unmock('node:child_process');
+
+const SCRIPT_PATH = join(process.cwd(), 'scripts', 'pre-tool-enforcer.mjs');
+
+let tmp = '';
+let homeDir = '';
+let configDir = '';
+let stateDir = '';
+let logDir = '';
+let repo = '';
+let branch = '';
+let base = '';
+
+function git(args: string[]): string {
+  return execFileSync('git', args, {
+    cwd: repo,
+    encoding: 'utf8',
+    env: {
+      ...process.env,
+      HOME: homeDir,
+      GIT_CONFIG_GLOBAL: '/dev/null',
+      GIT_CONFIG_NOSYSTEM: '1',
+      GIT_AUTHOR_NAME: 't',
+      GIT_AUTHOR_EMAIL: 't@example.invalid',
+      GIT_COMMITTER_NAME: 't',
+      GIT_COMMITTER_EMAIL: 't@example.invalid',
+    },
+  });
+}
+
+function writeConfig(publicBoundary: Record<string, unknown>): void {
+  writeFileSync(join(configDir, '.omc-config.json'), JSON.stringify({ publicBoundary }));
+}
+
+function hookEnv(extra: Record<string, string | undefined> = {}): NodeJS.ProcessEnv {
+  const base = Object.fromEntries(
+    Object.entries(process.env).filter(([key]) => !/^(OMC_|TYPESAFE_|CLAUDE|ANTHROPIC_|DISABLE_OMC|CODEX)/i.test(key)),
+  );
+  const env: NodeJS.ProcessEnv = {
+    ...base,
+    HOME: homeDir,
+    USERPROFILE: homeDir,
+    CLAUDE_CONFIG_DIR: configDir,
+    OMC_STATE_DIR: stateDir,
+    OMC_JEV_LOG_DIR: logDir,
+    OMC_JEV_QUIET: '1',
+    OMC_PUBLIC_BOUNDARY: '1',
+  };
+  for (const [key, value] of Object.entries(extra)) {
+    if (value === undefined) delete env[key];
+    else env[key] = value;
+  }
+  return env;
+}
+
+function runHook(toolName: string, toolInput: Record<string, unknown>, extraEnv: Record<string, string | undefined> = {}) {
+  const payload = {
+    hook_event_name: 'PreToolUse',
+    tool_name: toolName,
+    tool_input: toolInput,
+    session_id: 'ses-public-boundary',
+    tool_use_id: `t-${Math.random().toString(36).slice(2, 8)}`,
+    cwd: repo,
+  };
+  return spawnSync(process.execPath, [SCRIPT_PATH], {
+    input: JSON.stringify(payload),
+    env: hookEnv(extraEnv),
+    encoding: 'utf8',
+    timeout: 60000,
+    windowsHide: true,
+  });
+}
+
+function reasonOf(result: ReturnType<typeof runHook>): string | null {
+  expect(result.status, result.stderr).toBe(0);
+  const text = result.stdout.trim();
+  if (!text) return null;
+  const output = JSON.parse(text);
+  return output?.hookSpecificOutput?.permissionDecision === 'deny' ? output.hookSpecificOutput.permissionDecisionReason : null;
+}
+
+function bash(command: string, extraEnv?: Record<string, string | undefined>) {
+  return runHook('Bash', { command }, extraEnv);
+}
+
+beforeAll(() => {
+  tmp = mkdtempSync(join(tmpdir(), 'public-boundary-'));
+  homeDir = join(tmp, 'home');
+  configDir = join(tmp, 'claude');
+  stateDir = join(tmp, 'state');
+  logDir = join(tmp, 'logs');
+  repo = join(tmp, 'repo');
+  for (const dir of [homeDir, configDir, stateDir, logDir, repo]) mkdirSync(dir, { recursive: true });
+  git(['init', '-q']);
+  writeFileSync(join(repo, 'notes.md'), 'clean\n');
+  git(['add', 'notes.md']);
+  git(['commit', '-q', '-m', 'base']);
+  base = git(['rev-parse', 'HEAD']).trim();
+  // The upstream has the name of the local branch: with push.default=simple, @{push} is the same-named remote branch.
+  branch = git(['rev-parse', '--abbrev-ref', 'HEAD']).trim();
+  git(['update-ref', `refs/remotes/origin/${branch}`, 'HEAD']);
+  git(['remote', 'add', 'origin', 'git@example.org:priv/x']);
+  git(['branch', `--set-upstream-to=origin/${branch}`]);
+});
+
+afterAll(() => {
+  rmSync(tmp, { recursive: true, force: true });
+});
+
+describe('public boundary guard: gh write commands', () => {
+  it('denies a GitHub issue body with a local path and names the category, not the path', () => {
+    const reason = reasonOf(bash('gh issue create --title t --body "log in /home/ala/proj"'));
+    expect(reason).toContain('local_path');
+    expect(reason).not.toContain('/home/ala');
+  });
+
+  it('allows a GitHub issue body without private text', () => {
+    expect(reasonOf(bash('gh issue create --title t --body "see docs"'))).toBeNull();
+  });
+
+  it('does nothing when the switch is not set', () => {
+    expect(reasonOf(bash('gh issue create --title t --body "log in /home/ala/proj"', { OMC_PUBLIC_BOUNDARY: undefined }))).toBeNull();
+  });
+
+  it('reads the body from a file given with --body-file', () => {
+    const bodyFile = join(tmp, 'body.md');
+    writeFileSync(bodyFile, 'C:\\Users\\ala\\x\n');
+    const reason = reasonOf(bash(`gh pr comment 1 --body-file ${bodyFile}`));
+    expect(reason).toContain('local_path');
+  });
+
+  it('reads a body given inline after a short flag, with = or attached', () => {
+    expect(reasonOf(bash('gh issue create --title t -b=/home/ala/x'))).toContain('local_path');
+    expect(reasonOf(bash('gh issue create --title t -b"/home/ala/x"'))).toContain('local_path');
+  });
+
+  it('reads the notes file of a release given with --notes-file, and a leading ~', () => {
+    const notes = join(tmp, 'RELEASE-NOTES.md');
+    writeFileSync(notes, 'C:\\Users\\ala\\x\n');
+    expect(reasonOf(bash(`gh release create v1.2 --notes-file ${notes}`))).toContain('local_path');
+    writeFileSync(join(homeDir, 'notes.md'), 'C:\\Users\\ala\\x\n');
+    expect(reasonOf(bash('gh release create v1.2 --notes-file ~/notes.md'))).toContain('local_path');
+  });
+
+  it('reads the comment of gh issue close and the body of gh pr merge', () => {
+    expect(reasonOf(bash('gh issue close 3 --comment "fixed in /home/ala/x"'))).toContain('local_path');
+    expect(reasonOf(bash('gh pr merge 3 --body "merged from /home/ala/x"'))).toContain('local_path');
+  });
+
+  it('reads a gh write behind an environment prefix, an absolute path or the PowerShell tool', () => {
+    expect(reasonOf(bash('GH_TOKEN=abc gh issue create --title t --body "/home/ala/x"'))).toContain('local_path');
+    expect(reasonOf(bash('/usr/bin/gh issue create --title t --body "/home/ala/x"'))).toContain('local_path');
+    expect(reasonOf(runHook('PowerShell', { command: "gh issue create --title t --body '/home/ala/x'" }))).toContain('local_path');
+  });
+
+  it('reads a gist description, and does not read the name given with -f as a file', () => {
+    const clean = join(tmp, 'clean.md');
+    writeFileSync(clean, 'clean\n');
+    expect(reasonOf(bash(`gh gist create ${clean} -d "/home/ala/x"`))).toContain('local_path');
+    expect(reasonOf(bash(`gh gist create ${clean} -f /home/ala/x`))).toBeNull();
+  });
+
+  it('does not read a /Users/ segment inside a repository path as a home directory', () => {
+    expect(reasonOf(bash('gh issue create --title t --body "see src/models/Users/index.ts"'))).toBeNull();
+    expect(reasonOf(bash('gh issue create --title t --body "route /api/Users/42"'))).toBeNull();
+  });
+
+  it('still reads a /Users/ home path after a scheme', () => {
+    expect(reasonOf(bash('gh issue create --title t --body "see file:///Users/alice/x"'))).toContain('local_path');
+  });
+
+  it('denies a GitHub MCP write whose body carries private text', () => {
+    const reason = reasonOf(runHook('mcp__github__create_issue', { title: 't', body: 'log in /home/ala/proj' }));
+    expect(reason).toContain('local_path');
+  });
+
+  it('denies a GitHub MCP write whose nested files array carries private text', () => {
+    const reason = reasonOf(
+      runHook('mcp__github__push_files', {
+        owner: 'o',
+        repo: 'r',
+        branch: 'main',
+        message: 'add notes',
+        files: [{ path: 'a.md', content: 'log in /home/ala/proj' }],
+      }),
+    );
+    expect(reason).toContain('local_path');
+    expect(reason).not.toContain('/home/ala');
+  });
+
+  it('denies a GitHub MCP write under a tool name the create, add, update, push and merge verbs do not start', () => {
+    const reason = reasonOf(runHook('mcp__github__issue_write', { method: 'create', owner: 'o', repo: 'r', body: 'log in /home/ala/proj' }));
+    expect(reason).toContain('local_path');
+  });
+
+  it('allows a GitHub MCP read that carries the same text', () => {
+    expect(reasonOf(runHook('mcp__github__search_code', { query: '/home/ala/proj' }))).toBeNull();
+  });
+});
+
+describe('public boundary guard: git push', () => {
+  // Each push test starts from the same base commit, with the default configuration and the origin address.
+  beforeEach(() => {
+    git(['reset', '-q', '--hard', base]);
+    git(['update-ref', `refs/remotes/origin/${branch}`, base]);
+    git(['remote', 'set-url', 'origin', 'git@example.org:priv/x']);
+    writeConfig({});
+  });
+
+  function commitNotes(content: string, message = 'notes'): void {
+    writeFileSync(join(repo, 'notes.md'), content);
+    git(['commit', '-q', '-am', message]);
+  }
+
+  it('denies a push to a remote that the public list does not restrict, when the outgoing diff holds a local path', () => {
+    commitNotes('clean\n/home/ala/x\n');
+    expect(reasonOf(bash(`git push origin ${branch}`))).toContain('local_path');
+  });
+
+  it('allows the same push when publicRemotes lists other remotes only', () => {
+    commitNotes('clean\n/home/ala/x\n');
+    writeConfig({ publicRemotes: ['https://github.com/pub/*'] });
+    expect(reasonOf(bash(`git push origin ${branch}`))).toBeNull();
+  });
+
+  it('denies the same push when the remote matches publicRemotes', () => {
+    commitNotes('clean\n/home/ala/x\n');
+    writeConfig({ publicRemotes: ['https://github.com/pub/*'] });
+    git(['remote', 'set-url', 'origin', 'https://github.com/pub/r']);
+    expect(reasonOf(bash(`git push origin ${branch}`))).toContain('local_path');
+  });
+
+  it('denies a push when a local path was added in one commit and removed in the next', () => {
+    commitNotes('clean\n/home/ala/x\n', 'add the path');
+    commitNotes('clean\n', 'remove the path');
+    expect(reasonOf(bash(`git push origin ${branch}`))).toContain('local_path');
+  });
+
+  it('denies a push whose pushed diff is larger than 1 MiB', () => {
+    commitNotes(`${'lorem ipsum dolor sit amet '.repeat(40)}\n`.repeat(2048) + '/home/ala/x\n');
+    expect(reasonOf(bash(`git push origin ${branch}`))).toContain('local_path');
+  });
+
+  it('denies a push that carries a local path in the commit message', () => {
+    git(['commit', '-q', '--allow-empty', '-m', 'fix the path /home/ala/x']);
+    expect(reasonOf(bash(`git push origin ${branch}`))).toContain('local_path');
+  });
+
+  it('does not read two separate hunks of one file as one text', () => {
+    const lines = Array.from({ length: 20 }, (_, index) => `line ${index + 1}`);
+    commitNotes(`${lines.join('\n')}\n`, 'numbered lines');
+    lines[4] = 'token';
+    lines[14] = 'Abc123def456ghi789';
+    commitNotes(`${lines.join('\n')}\n`, 'split credential');
+    expect(reasonOf(bash(`git push origin ${branch}`))).toBeNull();
+  });
+
+  it('still reads two adjacent added lines of one hunk as one text', () => {
+    commitNotes('clean\ntoken\nAbc123def456ghi789\n');
+    expect(reasonOf(bash(`git push origin ${branch}`))).toContain('credential');
+  });
+
+  it('allows a git stash push while an unpushed commit holds a local path', () => {
+    commitNotes('clean\n/home/ala/x\n');
+    expect(reasonOf(bash('git stash push -m wip'))).toBeNull();
+  });
+});
+
+describe('public boundary guard: an invalid publicBoundary section', () => {
+  afterEach(() => writeConfig({}));
+
+  it('denies a gh write, with a reason that says the configuration cannot be read, when an orgMarkers expression does not compile', () => {
+    writeConfig({ orgMarkers: ['acme('] });
+    expect(reasonOf(bash('gh issue create --title t --body "see docs"'))).toContain('the configuration cannot be read');
+  });
+
+  it('denies the same write when an orgMarkers entry is an empty string', () => {
+    writeConfig({ orgMarkers: [''] });
+    expect(reasonOf(bash('gh issue create --title t --body "see docs"'))).toContain('the configuration cannot be read');
+  });
+
+  it('denies the same write when an allowPrivateDocUrls expression does not compile', () => {
+    writeConfig({ allowPrivateDocUrls: ['[a-'] });
+    expect(reasonOf(bash('gh issue create --title t --body "see docs"'))).toContain('the configuration cannot be read');
+  });
+
+  it('allows git status and git add while an expression does not compile', () => {
+    writeConfig({ orgMarkers: ['acme('] });
+    expect(reasonOf(bash('git status'))).toBeNull();
+    expect(reasonOf(bash('git add notes.md'))).toBeNull();
+  });
+
+  it('still denies a git push while an expression does not compile', () => {
+    writeConfig({ orgMarkers: ['acme('] });
+    expect(reasonOf(bash(`git push origin ${branch}`))).toContain('the configuration cannot be read');
+  });
+});

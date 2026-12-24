@@ -14,8 +14,9 @@
  */
 
 import { childEnv } from "../../../utils/windows-search.js";
-import { spawn } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
 import type { ChildProcess } from "node:child_process";
+import { createReadStream } from "node:fs";
 
 import type {
   ExecutableKind,
@@ -25,6 +26,11 @@ import type {
 } from "../types.js";
 import type { GraphCommandNode, GraphEvidenceReference } from "../../types.js";
 import { buildCommandEnv, idempotencyKeyFor } from "./authority.js";
+import {
+  graphTargetCommandLaunch,
+  type ResolvedGraphTarget,
+  type TargetCommandLaunch,
+} from "../targets.js";
 
 /** Per-stream captured output cap; the TAIL is kept. */
 export const STREAM_TAIL_CHARS = 2000;
@@ -35,10 +41,14 @@ const KILL_ESCALATION_MS = 5000;
 /** How often the signal cleanup checks whether a closed command's process group is gone. */
 const GROUP_POLL_MS = 50;
 
+/** Limit for the runtime call that removes a timed-out container or pod. */
+const REMOVE_TIMEOUT_MS = 30_000;
+
 // Graph run signal cleanup. Active only when OMC_GRAPH_SIGNAL_CLEANUP is exactly "1";
 // any other value keeps the upstream behavior (no handlers, no AbortSignal, no child tracking).
 const graphSignalState = { interrupted: false };
-const graphActiveChildren = new Set<ChildProcess>();
+// Each target child carries the call that removes its container or pod, so an interrupt removes it too.
+const graphActiveChildren = new Map<ChildProcess, (() => Promise<void>) | undefined>();
 
 function graphSignalCleanupEnabled(): boolean {
   return process.env.OMC_GRAPH_SIGNAL_CLEANUP === "1";
@@ -68,30 +78,35 @@ export function installGraphSignalCleanup(): AbortSignal | undefined {
       process.exit(exitCode);
     }
     let open = children.length;
-    const hardDeadline = setTimeout(() => process.exit(exitCode), KILL_ESCALATION_MS * 2);
-    for (const child of children) {
+    const removalWindow = children.some(([, removeRemnants]) => removeRemnants !== undefined) ? REMOVE_TIMEOUT_MS : 0;
+    const hardDeadline = setTimeout(() => process.exit(exitCode), KILL_ESCALATION_MS * 2 + removalWindow);
+    for (const [child, removeRemnants] of children) {
       terminateProcessTree(child, "SIGTERM");
       const escalation = setTimeout(() => terminateProcessTree(child, "SIGKILL"), KILL_ESCALATION_MS);
+      // A stopped client leaves its container or pod behind. The removal starts now and is bounded by REMOVE_TIMEOUT_MS.
+      const remnantsRemoved = removeRemnants?.() ?? Promise.resolve();
       child.once("close", () => {
-        // The shell closing does not prove that its descendants stopped: one that ignores SIGTERM
-        // and has closed or ignored stdio outlives it. Count the child as done only when its whole
-        // process group is gone; the escalation timer sends SIGKILL to what is left.
-        const settleWhenGroupIsGone = (): boolean => {
-          if (!processGroupExists(child)) {
-            clearTimeout(escalation);
-            open -= 1;
-            if (open === 0) {
-              clearTimeout(hardDeadline);
-              process.exit(exitCode);
+        void remnantsRemoved.then(() => {
+          // The shell closing does not prove that its descendants stopped: one that ignores SIGTERM
+          // and has closed or ignored stdio outlives it. Count the child as done only when its whole
+          // process group is gone; the escalation timer sends SIGKILL to what is left.
+          const settleWhenGroupIsGone = (): boolean => {
+            if (!processGroupExists(child)) {
+              clearTimeout(escalation);
+              open -= 1;
+              if (open === 0) {
+                clearTimeout(hardDeadline);
+                process.exit(exitCode);
+              }
+              return true;
             }
-            return true;
-          }
-          return false;
-        };
-        if (settleWhenGroupIsGone()) return;
-        const poll = setInterval(() => {
-          if (settleWhenGroupIsGone()) clearInterval(poll);
-        }, GROUP_POLL_MS);
+            return false;
+          };
+          if (settleWhenGroupIsGone()) return;
+          const poll = setInterval(() => {
+            if (settleWhenGroupIsGone()) clearInterval(poll);
+          }, GROUP_POLL_MS);
+        });
       });
     }
   };
@@ -192,31 +207,60 @@ function processGroupExists(child: ChildProcess): boolean {
   }
 }
 
+/** How one command attempt starts: the client process, and what a timeout removes beyond that process. */
+interface CommandLaunch {
+  /** Starts the client; throws when it cannot be spawned. */
+  readonly start: () => ChildProcess;
+  /** Removes the container or pod a stopped client may have left behind. Never rejects. */
+  readonly removeRemnants?: () => Promise<void>;
+}
+
+/** Runtime call that removes a container or pod. A container that is already gone is not an error. */
+function removeTargetRemnants(launch: TargetCommandLaunch, env: NodeJS.ProcessEnv): Promise<void> {
+  return new Promise<void>((done) => {
+    execFile(
+      launch.binary,
+      [...launch.removeArgv],
+      { env, windowsHide: true, timeout: REMOVE_TIMEOUT_MS },
+      () => done(),
+    );
+  });
+}
+
+/** Starts the target client with the forwarded environment; a revision archive goes to its stdin. */
+function startTargetClient(launch: TargetCommandLaunch, env: NodeJS.ProcessEnv): ChildProcess {
+  const child = spawn(launch.binary, [...launch.argv], {
+    windowsHide: true,
+    cwd: process.cwd(),
+    env,
+    stdio: [launch.stdinArchive === undefined ? "ignore" : "pipe", "pipe", "pipe"],
+    // Same process-group rule as the local shell: the timeout kill addresses the whole group.
+    ...(process.platform === "win32" ? {} : { detached: true }),
+  });
+  if (launch.stdinArchive !== undefined && child.stdin) {
+    const source = createReadStream(launch.stdinArchive);
+    // The pod may stop reading before the archive ends: a closed pipe is not an error of this attempt.
+    child.stdin.on("error", () => source.destroy());
+    source.on("error", () => child.stdin?.destroy());
+    source.pipe(child.stdin);
+  }
+  return child;
+}
+
 /**
- * Not named `runCommand`: that name is a reserved convention in
- * tests/lint/windows-hide-hooks.test.ts for `(command, args)` git-forwarding
- * helpers; this executor runs arbitrary shell lines instead (see trust model).
+ * Runs one client process and collects its outcome. A timed-out attempt settles only after the
+ * target's own remnants (container or pod) are removed.
  */
-function runShellCommand(
-  command: string,
+function runCommandProcess(
+  launch: CommandLaunch,
   timeoutMs: number,
   stdoutTail: StreamTail,
   stderrTail: StreamTail,
-  idempotencyKey?: string,
 ): Promise<CommandRunResult> {
   return new Promise<CommandRunResult>((resolve) => {
     let child: ChildProcess;
     try {
-      child = spawn(command, {
-        shell: true,
-        windowsHide: true,
-        cwd: process.cwd(),
-        env: childEnv(buildCommandEnv(idempotencyKey)),
-        stdio: ["ignore", "pipe", "pipe"],
-        // Detached => own process group => the NEGATIVE-pid group kill in
-        // terminateProcessTree can reach grandchildren, not just the shell.
-        ...(process.platform === "win32" ? {} : { detached: true }),
-      });
+      child = launch.start();
     } catch (error) {
       resolve({ timed_out: false, exit_code: null, infra_error: describeError(error) });
       return;
@@ -224,13 +268,14 @@ function runShellCommand(
 
     // Tracked for the signal cleanup; a no-op while OMC_GRAPH_SIGNAL_CLEANUP is off.
     if (graphSignalCleanupEnabled()) {
-      graphActiveChildren.add(child);
+      graphActiveChildren.set(child, launch.removeRemnants);
     }
     let settled = false;
     let timedOut = false;
     let exitCode: number | null = null;
     let infraError: string | undefined;
     let escalationTimer: ReturnType<typeof setTimeout> | undefined;
+    let remnantsRemoved: Promise<void> | undefined;
 
     const settle = (): void => {
       if (settled) {
@@ -259,7 +304,7 @@ function runShellCommand(
 
     child.on("close", (code) => {
       exitCode = code;
-      settle();
+      void (remnantsRemoved ?? Promise.resolve()).then(settle);
     });
 
     const timeoutTimer = setTimeout(() => {
@@ -271,6 +316,9 @@ function runShellCommand(
       } catch {
         // Soft kill refused; escalation below applies the hard kill.
       }
+      if (launch.removeRemnants !== undefined) {
+        remnantsRemoved = launch.removeRemnants();
+      }
       escalationTimer = setTimeout(() => {
         if (!settled) {
           terminateProcessTree(child, "SIGKILL");
@@ -280,8 +328,105 @@ function runShellCommand(
   });
 }
 
+/**
+ * Not named `runCommand`: that name is a reserved convention in
+ * tests/lint/windows-hide-hooks.test.ts for `(command, args)` git-forwarding
+ * helpers; this executor runs arbitrary shell lines instead (see trust model).
+ */
+function runShellCommand(
+  command: string,
+  timeoutMs: number,
+  stdoutTail: StreamTail,
+  stderrTail: StreamTail,
+  idempotencyKey?: string,
+): Promise<CommandRunResult> {
+  return runCommandProcess(
+    {
+      start: () =>
+        spawn(command, {
+          shell: true,
+          windowsHide: true,
+          cwd: process.cwd(),
+          env: childEnv(buildCommandEnv(idempotencyKey)),
+          stdio: ["ignore", "pipe", "pipe"],
+          // Detached => own process group => the NEGATIVE-pid group kill in
+          // terminateProcessTree can reach grandchildren, not just the shell.
+          ...(process.platform === "win32" ? {} : { detached: true }),
+        }),
+    },
+    timeoutMs,
+    stdoutTail,
+    stderrTail,
+  );
+}
+
+/**
+ * Settings the container client needs to reach its daemon or cluster (kubeconfig, docker host and
+ * credentials, the podman runtime directory). Only the client gets them: a container never does.
+ */
+const TARGET_CLIENT_ENV_ALLOWLIST = [
+  "KUBECONFIG",
+  "DOCKER_HOST",
+  "DOCKER_CONFIG",
+  "DOCKER_CONTEXT",
+  "DOCKER_TLS_VERIFY",
+  "DOCKER_CERT_PATH",
+  "XDG_RUNTIME_DIR",
+] as const;
+
+function targetClientEnv(): NodeJS.ProcessEnv {
+  const client: NodeJS.ProcessEnv = {};
+  for (const key of TARGET_CLIENT_ENV_ALLOWLIST) {
+    const value = process.env[key];
+    if (value !== undefined) client[key] = value;
+  }
+  return client;
+}
+
+/**
+ * Runs a command node on a container or Kubernetes target. The client gets the GRAPH_* variables and the
+ * target client settings; a container gets only the names of the GRAPH_* variables, a pod only the
+ * idempotency key. A launch that cannot be built is an infra error.
+ */
+function runTargetCommand(
+  target: ResolvedGraphTarget,
+  runId: string,
+  node: GraphCommandNode,
+  stdoutTail: StreamTail,
+  stderrTail: StreamTail,
+  idempotencyKey?: string,
+): Promise<CommandRunResult> {
+  const commandEnv = buildCommandEnv(idempotencyKey);
+  const env = childEnv({ ...commandEnv, ...targetClientEnv() });
+  const envNames = Object.keys(commandEnv).filter((key) => key.startsWith("GRAPH_"));
+  let launch: TargetCommandLaunch;
+  try {
+    launch = graphTargetCommandLaunch(target, {
+      runId,
+      nodeId: node.id,
+      command: node.command,
+      envNames,
+      ...(idempotencyKey === undefined ? {} : { idempotencyKey }),
+    });
+  } catch (error) {
+    return Promise.resolve({ timed_out: false, exit_code: null, infra_error: describeError(error) });
+  }
+  return runCommandProcess(
+    {
+      start: () => startTargetClient(launch, env),
+      removeRemnants: () => removeTargetRemnants(launch, env),
+    },
+    node.timeout_ms,
+    stdoutTail,
+    stderrTail,
+  );
+}
+
 export class CommandNodeExecutor implements NodeExecutor {
   readonly kinds: readonly ExecutableKind[] = ["command"];
+
+  /** Without a target, command nodes run on this host through the local shell. */
+  constructor(private readonly target?: ResolvedGraphTarget) {}
 
   async execute(context: NodeExecutionContext): Promise<NodeExecutionOutput> {
     const dispatched = context.node;
@@ -308,13 +453,23 @@ export class CommandNodeExecutor implements NodeExecutor {
       };
     }
     const externalIdempotencyKey = idempotencyKeyFor(context);
-    const result = await runShellCommand(
-      node.command,
-      node.timeout_ms,
-      stdoutTail,
-      stderrTail,
-      externalIdempotencyKey,
-    );
+    const result =
+      this.target === undefined
+        ? await runShellCommand(
+            node.command,
+            node.timeout_ms,
+            stdoutTail,
+            stderrTail,
+            externalIdempotencyKey,
+          )
+        : await runTargetCommand(
+            this.target,
+            context.descriptor.run_id,
+            node,
+            stdoutTail,
+            stderrTail,
+            externalIdempotencyKey,
+          );
     // A node whose child was stopped by the interrupt must not commit its result (that would
     // journal "failed exit=143" for an interrupted node). Its promise never settles.
     if (graphSignalState.interrupted) {
@@ -336,6 +491,11 @@ export class CommandNodeExecutor implements NodeExecutor {
       summaryParts.push(`spawn infra error: ${result.infra_error}`);
     }
     summaryParts.push(baseStats);
+    if (this.target !== undefined) {
+      summaryParts.push(
+        `${this.target.target.kind} target ${this.target.name}: files written by this node are not copied back`,
+      );
+    }
 
     const evidenceRefs: GraphEvidenceReference[] = [
       { kind: "command", ref: node.command, summary: baseStats },
