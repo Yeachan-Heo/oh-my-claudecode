@@ -42,6 +42,7 @@ import { secretTools } from './secret-tools.js';
 import { researchCompleteTool, researchExecTool, researchStartTool } from './research-notebook-tools.js';
 import { imageTools } from './image/tool.js';
 import { ttsTools } from './tts/tool.js';
+import { omcInfoTool } from './info-tools.js';
 
 /** The environment the registry reads: passed in, so tests do not change process.env. */
 export type OptInEnv = Record<string, string | undefined>;
@@ -59,9 +60,9 @@ const GROUP_INSTRUCTIONS: Record<string, string> = {
   [TOOL_CATEGORIES.RESEARCH]: 'research: research_start, research_exec, research_complete, research_ledger.',
   [TOOL_CATEGORIES.SSH]: 'ssh: ssh_exec on known hosts.',
   [TOOL_CATEGORIES.REMOTE]: 'remote: remote_task off-host.',
-  [TOOL_CATEGORIES.IMAGE]: 'image: generate_image makes/edits.',
+  [TOOL_CATEGORIES.IMAGE]: 'image: generate_image, make_gif.',
   [TOOL_CATEGORIES.PATH]: 'path: oc_path edits JSON/YAML/MD.',
-  [TOOL_CATEGORIES.GEOIP]: 'geoip: ip_lookup, local DB.',
+  [TOOL_CATEGORIES.GEOIP]: 'geoip: ip_lookup.',
   [TOOL_CATEGORIES.SSH_FILES]: 'ssh-files: ssh_read/write/edit/search.',
   [TOOL_CATEGORIES.GITLAB]: 'gitlab: gitlab_view: MRs, CI.',
   [TOOL_CATEGORIES.ACP]: 'acp: acp_run runs an agent.',
@@ -78,6 +79,7 @@ const GROUP_INSTRUCTIONS: Record<string, string> = {
   [TOOL_CATEGORIES.ENCODING]: 'encoding: text_read/text_edit.',
   [TOOL_CATEGORIES.X]: 'x: x_read: X posts.',
   [TOOL_CATEGORIES.TTS]: 'tts: tts writes speech.',
+  [TOOL_CATEGORIES.INFO]: 'info: omc_info.',
 };
 
 /**
@@ -165,6 +167,9 @@ export function buildOptInTools(env: OptInEnv = process.env): ToolDef[] {
       : []),
     ...(isToolGroupEnabled(TOOL_CATEGORIES.REMOTE, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS)
       ? tagCategory(remoteTools as unknown as ToolDef[], TOOL_CATEGORIES.REMOTE)
+      : []),
+    ...(isToolGroupEnabled(TOOL_CATEGORIES.INFO, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS)
+      ? tagCategory([omcInfoTool], TOOL_CATEGORIES.INFO)
       : []),
     ...(isToolGroupEnabled(TOOL_CATEGORIES.REVIEW, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS)
       ? tagCategory([reportFindingsTool as unknown as ToolDef], TOOL_CATEGORIES.REVIEW)
