@@ -167,13 +167,13 @@ describe('alias-retirement registry', () => {
     // directory; an addition, not an alias retirement.
     // Raised 159 -> 160 canonical when figma shipped as a real skill
     // directory; an addition, not an alias retirement.
-    // Raised 160 -> 162 canonical when eval-integrity and moonshot shipped as real
-    // skill directories; additions, not alias retirements.
+    // Raised 162 -> 164 canonical when the merged lines added eval-integrity and moonshot
+    // alongside migrate-config and streamdeck-cmux; additions, not alias retirements.
     const all = createBuiltinSkills();
-    expect(all).toHaveLength(164);
+    expect(all).toHaveLength(166);
     const canonical = all.filter((s) => !s.aliasOf);
     const aliases = all.filter((s) => !!s.aliasOf);
-    expect(canonical).toHaveLength(162);
+    expect(canonical).toHaveLength(164);
     expect(aliases).toHaveLength(2);
     expect(aliases.map((s) => s.name).sort()).toEqual(['cancel-ralph', 'psm'].sort());
   });
