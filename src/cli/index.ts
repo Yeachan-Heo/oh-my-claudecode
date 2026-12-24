@@ -75,6 +75,7 @@ import {
   jevOnnxVerifyCommand,
 } from './commands/jev-onnx.js';
 import { presenceCommand } from './commands/presence.js';
+import { advisorCommand } from './commands/advisor.js';
 import { secretCommand } from './commands/secret.js';
 import { prPrecheckCommand } from './commands/pr-precheck.js';
 import { capabilitiesCheckCommand, capabilitiesLockCommand } from './commands/capabilities.js';
@@ -195,9 +196,9 @@ import { addMcpCallCommands } from './commands/mcp-call.js';
 import { remoteCommand } from './commands/remote.js';
 import { guiCommand } from './commands/gui.js';
 import { registerTermCommand } from './commands/term.js';
+import { verifyTreeCommand } from '../verify-tree/command.js';
 import { toolsCommand } from './commands/tools-serve.js';
 import { profileCommand } from './commands/profile.js';
-import { verifyTreeCommand } from '../verify-tree/command.js';
 import { warnIfWin32 } from './win32-warning.js';
 import { autoresearchCommand } from './autoresearch.js';
 import { parseHudWatchInterval, runHudWatchLoop } from './hud-watch.js';
@@ -2218,25 +2219,6 @@ tmpCmd
     printTmpResult(runTmpCommand('deep', { cwd: process.cwd(), yes: options.yes }));
   });
 
-/**
- * TDD guard command: writes the defaults of its rules and instructions files under the state root of the project (tdd-guard/)
- */
-const tddGuardCmd = program
-  .command('tdd-guard')
-  .description('Manage the TDD guard rules of the project');
-
-tddGuardCmd
-  .command('init')
-  .description('Write the default rules.json and instructions.md under the state root tdd-guard/ (existing files are kept)')
-  .addHelpText('after', `
-Examples:
-  $ omc tdd-guard init
-`)
-  .action(async () => {
-    const exitCode = await tddGuardInitCommand();
-    process.exit(exitCode);
-  });
-
 program
   .command('public-check')
   .description('Report private text (credentials, local paths, organization markers) in tracked, staged or ranged content')
@@ -2292,6 +2274,25 @@ consentCmd
   .description('Revoke a standing consent by id')
   .action(async (id: string) => {
     process.exit(await consentRevokeCommand(id));
+  });
+
+/**
+ * TDD guard command: writes the defaults of its rules and instructions files under the state root of the project (tdd-guard/)
+ */
+const tddGuardCmd = program
+  .command('tdd-guard')
+  .description('Manage the TDD guard rules of the project');
+
+tddGuardCmd
+  .command('init')
+  .description('Write the default rules.json and instructions.md under the state root tdd-guard/ (existing files are kept)')
+  .addHelpText('after', `
+Examples:
+  $ omc tdd-guard init
+`)
+  .action(async () => {
+    const exitCode = await tddGuardInitCommand();
+    process.exit(exitCode);
   });
 
 /**
@@ -3387,10 +3388,11 @@ program.addCommand(guiCommand());
 program.addCommand(acpCommand());
 if (plansCommandEnabled()) program.addCommand(plansCommand());
 if (process.env.OMC_MOBILE === '1') program.addCommand(mobileCommand());
+program.addCommand(advisorCommand());
+program.addCommand(verifyTreeCommand());
 program.addCommand(remoteCommand());
 program.addCommand(secretCommand());
 program.addCommand(profileCommand());
-program.addCommand(verifyTreeCommand());
 
 /**
  * Returns the fully-configured commander program.

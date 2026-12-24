@@ -41,6 +41,7 @@ function rootOf(key: string, fallback: string): string {
   return omcRootOf(dir);
 }
 
+// Symbolic links are skipped, not followed: a link to a file or a directory outside the root would list paths outside it.
 function walk(root: string, relativeDir: string, out: Array<{ path: string; bytes: number }>): void {
   const dir = join(root, relativeDir);
   if (!existsSync(dir) || !lstatSync(dir).isDirectory()) return;
