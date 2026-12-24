@@ -123,13 +123,32 @@ function userHomeDir(env) {
   return env.OS === 'Windows_NT' ? env.USERPROFILE || env.HOME : env.HOME;
 }
 
-// The off-record marker of a session, read by the rule of lib/off-record-gate.mjs (this module is CommonJS and cannot import it).
-// True only with the switch on (OMC_OFF_RECORD=1), a session id, and its marker file in <Jev log directory>/off-record.
+// Whether a marker file stands, or cannot be read: the rule of markerStandsSync in lib/off-record-gate.mjs (this module is
+// CommonJS and cannot import it). ENOENT means absent, unless an ancestor of the path is a file: the first existing ancestor decides.
+function markerStands(path) {
+  try {
+    fs.statSync(path);
+    return true;
+  } catch (error) {
+    if (error?.code !== 'ENOENT') return true;
+  }
+  for (let dir = dirname(path); ; dir = dirname(dir)) {
+    try {
+      return !fs.statSync(dir).isDirectory();
+    } catch (error) {
+      if (error?.code !== 'ENOENT') return true;
+    }
+    if (dirname(dir) === dir) return false;
+  }
+}
+
+// The off-record marker of a session, read by the rule of lib/off-record-gate.mjs. True only with the switch on
+// (OMC_OFF_RECORD=1), a session id, and its marker standing or unreadable in <Jev log directory>/off-record.
 function isOffRecordSession(sessionId, env = process.env) {
   if (String(env.OMC_OFF_RECORD ?? '').trim() !== '1' || !sessionId) return false;
   const logDir = env.OMC_JEV_LOG_DIR || (userHomeDir(env) ? join(userHomeDir(env), '.omc', 'state', 'jev') : undefined);
   if (!logDir) return false;
-  return fs.existsSync(join(logDir, 'off-record', String(sessionId).replace(/[^A-Za-z0-9_-]/g, '_').slice(0, 80)));
+  return markerStands(join(logDir, 'off-record', String(sessionId).replace(/[^A-Za-z0-9_-]/g, '_').slice(0, 80)));
 }
 
 /**

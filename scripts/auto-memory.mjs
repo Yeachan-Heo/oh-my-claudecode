@@ -17,6 +17,7 @@ import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { atomicWriteFileSync } from './lib/atomic-write.mjs';
+import { offRecordEverSync } from './lib/off-record-gate.mjs';
 import { readTranscript } from './lib/transcript-reader.mjs';
 import { projectSkillsDir, resolveOmcStateRoot } from './lib/state-root.mjs';
 import { hardenWindowsExeSearch } from './lib/windows-search.mjs';
@@ -114,8 +115,9 @@ function projectTranscriptDir(memoryRoot) {
   return join(configDir, 'projects', realPathOf(memoryRoot).replace(/[^A-Za-z0-9]/g, '-'));
 }
 
-// Sessions of the project that are idle for MIN_IDLE_MS to MAX_IDLE_MS, newest first. The excluded session is left out.
-function idleSessions(dir, now, excludeSession) {
+// Sessions of the project that are idle for MIN_IDLE_MS to MAX_IDLE_MS, newest first. The excluded session is left out, and so is
+// a session that was ever off-record (its trace or, from before the trace, its marker, see off-record-gate.mjs; `on-record` leaves the trace in place): its transcript is never read.
+function idleSessions(dir, now, excludeSession, env) {
   if (!existsSync(dir)) return [];
   const sessions = [];
   for (const name of readdirSync(dir)) {
@@ -123,6 +125,7 @@ function idleSessions(dir, now, excludeSession) {
     if (!name.endsWith('.jsonl') || name.startsWith('agent-')) continue;
     const sid = name.slice(0, -'.jsonl'.length);
     if (!SESSION_ID_PATTERN.test(sid) || sid === excludeSession) continue;
+    if (offRecordEverSync(sid, env)) continue;
     const file = join(dir, name);
     const stat = statSync(file);
     if (!stat.isFile()) continue;
@@ -270,7 +273,7 @@ async function extractAnswers(env, batch, holdFile, answers, failures, pass) {
     }
   }
   for (const { session, condensed } of batch) {
-    if (answers.has(session.sid)) continue;
+    if (answers.has(session.sid) || offRecordEverSync(session.sid, env)) continue;
     try {
       const single = await ask(env, EXTRACT_ROLE, extractPrompt(condensed), holdFile);
       pass.answered = true;
@@ -356,7 +359,7 @@ async function rebuildStore({ dir, memoryRoot, env, now, limit, excludeSession, 
   const quota = Math.min(Math.max(1, limit), MAX_SESSIONS_PER_RUN);
   const report = { status: 'ok', extracted: 0, failed: 0, pending: 0, skipped: 0, summary: false, summaryFailed: false, skills: 0, costUsd: 0, unavailable: false };
   const queue = [];
-  for (const session of idleSessions(transcripts, now, excludeSession)) {
+  for (const session of idleSessions(transcripts, now, excludeSession, env)) {
     if (report.extracted + report.failed + queue.length >= quota) break;
     if (isDone(jobs[session.sid], session)) continue;
     if (statSync(session.file).size > MAX_TRANSCRIPT_BYTES) {
@@ -392,7 +395,9 @@ async function rebuildStore({ dir, memoryRoot, env, now, limit, excludeSession, 
   // The endpoint's answers and failures of this pass, and the sessions held before any answer (see extractAnswers).
   const pass = { answered: false, errorsInRow: 0, held: new Map(), configError: false };
   for (let start = 0; start < queue.length; start += batchSize) {
-    const batch = queue.slice(start, start + batchSize);
+    // The switch may have come during an earlier call of this run: a session is checked again before its transcript is sent.
+    const batch = queue.slice(start, start + batchSize).filter(({ session }) => !offRecordEverSync(session.sid, env));
+    if (batch.length === 0) continue;
     const answers = new Map();
     let failure = null;
     let stalled = null;
@@ -405,7 +410,8 @@ async function rebuildStore({ dir, memoryRoot, env, now, limit, excludeSession, 
       failure = error;
     }
     recordAnswers(batch, answers, { dir, jobs, now, report });
-    const rest = batch.filter(({ session }) => !answers.get(session.sid)?.text);
+    // A session switched off-record during this pass was not asked alone: it is neither charged nor recorded.
+    const rest = batch.filter(({ session }) => !answers.get(session.sid)?.text && !offRecordEverSync(session.sid, env));
     // The claude call itself failed (see claudeCall in lib/background-model.mjs); an empty answer is not a failed call.
     const claudeFailed = failure?.claudeCall === 'unstarted' || failure?.claudeCall === 'failed';
     // An error the endpoint threw (exhausted, refused, a broken profile) or a stall (no answer in the pass, see extractAnswers) means
