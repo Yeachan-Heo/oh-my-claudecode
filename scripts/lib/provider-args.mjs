@@ -11,6 +11,26 @@ export const PROVIDER_BINARIES = {
   muse: 'muse',
 };
 
+// Strip Claude session markers so provider advisors do not detect or inherit the active Claude Code session.
+const CLAUDE_SESSION_STRIPPED_ENV_VARS = new Set([
+  'CLAUDECODE',
+  'CLAUDE_SESSION_ID',
+  'CLAUDECODE_SESSION_ID',
+  'CLAUDE_CODE_ENTRYPOINT',
+]);
+const CODEX_STRIPPED_ENV_VARS = new Set(['RUST_LOG', 'RUST_BACKTRACE', 'RUST_LIB_BACKTRACE']);
+
+/** The environment a provider CLI runs with: the caller's environment without the session markers. */
+export function buildProviderEnv(provider, env = process.env) {
+  const strippedEnvVars = provider === 'codex'
+    ? new Set([...CLAUDE_SESSION_STRIPPED_ENV_VARS, ...CODEX_STRIPPED_ENV_VARS])
+    : CLAUDE_SESSION_STRIPPED_ENV_VARS;
+
+  return Object.fromEntries(
+    Object.entries(env).filter(([key]) => !strippedEnvVars.has(key)),
+  );
+}
+
 /**
  * Build CLI args for a given provider.
  * - claude: `claude -p <prompt>` (or `claude -p` reading the prompt from stdin)
@@ -102,23 +122,4 @@ export function shouldPipePromptViaStdin(provider, prompt) {
   // grok and muse (prompt file), cursor-agent (interactive stdin), and any other
   // provider never pipe the prompt.
   return false;
-}
-
-// Strip Claude session markers so provider advisors do not detect or inherit the active Claude Code session.
-const CLAUDE_SESSION_STRIPPED_ENV_VARS = new Set([
-  'CLAUDECODE',
-  'CLAUDE_SESSION_ID',
-  'CLAUDECODE_SESSION_ID',
-  'CLAUDE_CODE_ENTRYPOINT',
-]);
-const CODEX_STRIPPED_ENV_VARS = new Set(['RUST_LOG', 'RUST_BACKTRACE', 'RUST_LIB_BACKTRACE']);
-
-export function buildProviderEnv(provider, env = process.env) {
-  const strippedEnvVars = provider === 'codex'
-    ? new Set([...CLAUDE_SESSION_STRIPPED_ENV_VARS, ...CODEX_STRIPPED_ENV_VARS])
-    : CLAUDE_SESSION_STRIPPED_ENV_VARS;
-
-  return Object.fromEntries(
-    Object.entries(env).filter(([key]) => !strippedEnvVars.has(key)),
-  );
 }

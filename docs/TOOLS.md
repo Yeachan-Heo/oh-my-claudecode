@@ -1959,6 +1959,7 @@ The standalone server sends one instructions line, `Opt-in tool groups on: sqlit
 | `custom` | the tools of the [custom tool directories](#custom-tools) (standalone server only) |
 | `document` | `document_read` |
 | `tts` | `tts` |
+| `media` | `video_generate`, `music_generate` (only with a configured provider) |
 | `review` | `report_findings` |
 | `secrets` | `secret_request`, `secret_list`, `secret_delete` |
 | `media` | `video_generate`, `music_generate` (only with a configured provider) |

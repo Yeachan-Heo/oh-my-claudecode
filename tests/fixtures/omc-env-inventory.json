@@ -642,6 +642,10 @@
       "class": "public"
     },
     {
+      "name": "OMC_INFER",
+      "class": "public"
+    },
+    {
       "name": "OMC_INSTRUCTIONS",
       "class": "public"
     },

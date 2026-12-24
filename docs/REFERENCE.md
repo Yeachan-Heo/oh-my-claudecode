@@ -747,6 +747,23 @@ omc ask claude --agent-prompt executor --prompt "create an implementation plan"
 - Skill entrypoint: `/oh-my-claudecode:ask <claude|codex|gemini|antigravity|grok|cursor|muse> <prompt>` routes to this command
 - Muse and Grok require CLI versions supporting `--prompt-file`; role prompts are passed through a private temporary file. Muse disables approval prompts while preserving its configured sandbox behavior.
 
+### `omc infer`
+
+```bash
+OMC_INFER=1 omc infer model run --provider codex --prompt "summarize this diff" --json
+OMC_INFER=1 omc infer video generate --prompt "a short clip" --duration 5 --json
+OMC_INFER=1 omc infer list --json
+```
+
+- One-shot calls from the terminal. Off unless `OMC_INFER=1`.
+- `--json` prints one envelope: `ok`, `capability`, `transport` (always `local`), `provider`, `model`, `usage` (bytes and time; `tokens` is `null`), `attempts`, `outputs`, and `error {code, message}` on failure.
+- Exit codes: `0` ok, `1` failed or blocked by policy, `2` usage or unavailable, `130` interrupted with SIGINT.
+- `model run` uses the read-only `claude`, `codex` or `gemini` CLI and reads the prompt from stdin (`--prompt`, `--prompt-file` or `--prompt-stdin`, at most 1 MiB). `--model provider/model` sets the model. `--output` writes the answer atomically. An answer over 10 MiB fails with `output_too_large`. `model run` is POSIX only: on Windows the provider CLIs are `.cmd` shims that are not found or started.
+- `video` and `music` start background media jobs (see the `media` group in [TOOLS.md](TOOLS.md)) and wait for them; `video status --job-id` reads a job later.
+- `image generate`, `tts convert|providers` and `embedding create|providers` use the image, speech and embedding settings that the rest of OMC reads.
+- `list` and `inspect <capability>` show which capabilities have their settings.
+- Under `disableExternalLLM`, `model run` runs only `claude`; `image generate`, `tts convert` and media generation are refused, and remote embedding endpoints are refused.
+
 ### `omc team` (CLI runtime surface)
 
 ```bash
