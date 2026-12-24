@@ -18,9 +18,9 @@ import {
   findFreePort,
   parseCdpUrl,
   redactUrl,
+  profileExecutable,
   refusePersonalProfile,
 } from './browser-profiles.mjs';
-import { detectBrowser } from './browser-detect.mjs';
 import { compareStartIdentity, recordedStartIdentity } from './state-lock.mjs';
 
 const START_TIMEOUT_MS = 20_000;
@@ -397,7 +397,7 @@ async function identityOfNewChild(pid) {
 
 /** Starts a managed Chrome. Its endpoint must answer within `timeoutMs`; a Chrome that does not is stopped before the throw. */
 async function startChrome(profile, env, stateRoot, timeoutMs) {
-  const { path: executable } = detectBrowser({ env });
+  const { path: executable } = profileExecutable(profile, env);
   const port = await findFreePort({ exclude: recordedPorts(stateRoot) });
   const userDataDir = browserDataDir(profile.name);
   mkdirSync(userDataDir, { recursive: true, mode: 0o700 });

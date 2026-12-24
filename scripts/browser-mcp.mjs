@@ -16,13 +16,13 @@ import { lstatSync, realpathSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { hardenWindowsExeSearch } from './lib/windows-search.mjs';
-import { detectBrowser } from './lib/browser-detect.mjs';
 import {
   buildPlaywrightArgs,
   DEFAULT_PROFILE_NAME,
   profileWarnings,
   readBrowserProfiles,
   redactUrl,
+  profileExecutable,
   refusePersonalProfile,
   resolveNpx,
   selectProfile,
@@ -241,7 +241,7 @@ async function doctor({ profile, deep, env, out, problem }) {
 
   if (profile.mode === 'managed') {
     try {
-      const chrome = detectBrowser({ env });
+      const chrome = profileExecutable(profile, env);
       report('ok', 'chrome', `${chrome.name} ${chrome.path}`);
     } catch (error) {
       report('fail', 'chrome', error.message);

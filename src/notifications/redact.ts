@@ -37,6 +37,8 @@ const TOKEN_RULES: ReadonlyArray<readonly [pattern: RegExp, replacement: string]
   [/\b(gho_)[A-Za-z0-9]+/g, '$1****'],
   [/\b(ghs_)[A-Za-z0-9]+/g, '$1****'],
   [/\b(github_pat_)[A-Za-z0-9_]+/g, '$1****'],
+  // GitLab tokens: glpat-, glptt-, gldt-, glrt-, and the other prefixes GitLab issues
+  [/\b(gl(?:pat|ptt|dt|rt|cbt|imt|agent|ft|soat)-)[A-Za-z0-9_-]{16,}/g, '$1****'],
   // AWS access key IDs: AKIA... and the temporary ASIA...
   [/\b(AKIA|ASIA)[A-Z0-9]{16}\b/g, '$1****'],
 ];
@@ -95,6 +97,7 @@ export function redactTokens(
 ): string {
   // The Bearer and Bot rules mask any word after the word "bot" or "bearer", ordinary prose included. A caller whose text
   // is prose as well as error strings (mission text) passes tokenShapedAuthorization: only a token-shaped value is masked.
+  // A caller with conversation text passes prose: only a value named by an Authorization header is masked.
   const rules = options.prose ? PROSE_TOKEN_RULES : options.tokenShapedAuthorization ? TOKEN_SHAPED_RULES : TOKEN_RULES;
   return redactWithRules(input, rules, options);
 }

@@ -5,7 +5,7 @@ import console from 'node:console';
 import process from 'node:process';
 
 const watchMode = process.argv.includes('--watch');
-const outfile = 'bridge/cli.cjs';
+const outfile = process.argv.slice(2).find((arg) => !arg.startsWith('--')) ?? 'bridge/cli.cjs';
 await mkdir('bridge', { recursive: true });
 
 const sharedExternal = [
@@ -18,6 +18,8 @@ const sharedExternal = [
   'jsonc-parser',
   // Avoid bundling the Agent SDK and its vulnerable fast-uri in the CLI bundle.
   '@anthropic-ai/claude-agent-sdk',
+  // Meeting libraries are not part of the default install: resolved from node_modules when a meeting feature starts.
+  '@discordjs/rest', '@discordjs/voice', '@discordjs/ws', 'opusscript', 'playwright',
 ];
 
 const cliConfig = {

@@ -344,6 +344,48 @@ describe('SessionEnd action runner', () => {
       expect(childRoot).toBe(parentRoot);
     });
 
+    it('passes OMC_TEMP_CLEANUP through, because the foreground cleanup runs in this child and reads it', () => {
+      vi.stubEnv('OMC_TEMP_CLEANUP', 'clean');
+      vi.stubEnv('PATH', '/usr/bin');
+
+      const directory = mkdtempSync(join(tmpdir(), 'omc-action-runner-'));
+      directories.push(directory);
+
+      expect(runnerEnvironment(context(directory)).OMC_TEMP_CLEANUP).toBe('clean');
+    });
+
+    it('gives OMC_TEMP_CLEANUP to the foreground cleanup runner and to no other action', () => {
+      vi.stubEnv('OMC_TEMP_CLEANUP', 'clean');
+      vi.stubEnv('PATH', '/usr/bin');
+
+      const directory = mkdtempSync(join(tmpdir(), 'omc-action-runner-'));
+      directories.push(directory);
+
+      for (const name of ['callback', 'notification', 'openclaw', 'spawn-next'] as const) {
+        const ctx = context(directory, 'foreground-cleanup');
+        ctx.actionName = name;
+        ctx.action.payload = {};
+        expect(runnerEnvironment(ctx)).not.toHaveProperty('OMC_TEMP_CLEANUP');
+      }
+      expect(runnerEnvironment(context(directory, 'foreground-cleanup'))).toHaveProperty('OMC_TEMP_CLEANUP', 'clean');
+    });
+
+    it('gives OMC_ATTENTION to the foreground cleanup runner and to no other action', () => {
+      vi.stubEnv('OMC_ATTENTION', '1');
+      vi.stubEnv('PATH', '/usr/bin');
+
+      const directory = mkdtempSync(join(tmpdir(), 'omc-action-runner-'));
+      directories.push(directory);
+
+      for (const name of ['callback', 'notification', 'openclaw', 'spawn-next'] as const) {
+        const ctx = context(directory, 'foreground-cleanup');
+        ctx.actionName = name;
+        ctx.action.payload = {};
+        expect(runnerEnvironment(ctx)).not.toHaveProperty('OMC_ATTENTION');
+      }
+      expect(runnerEnvironment(context(directory, 'foreground-cleanup'))).toHaveProperty('OMC_ATTENTION', '1');
+    });
+
     it('drops unrelated env vars that are not in the allow-list', () => {
       vi.stubEnv('UNRELATED_VAR', 'should-not-pass');
       vi.stubEnv('PATH', '/usr/bin');
@@ -353,6 +395,29 @@ describe('SessionEnd action runner', () => {
       const env = runnerEnvironment(context(directory));
 
       expect(env.UNRELATED_VAR).toBeUndefined();
+    });
+
+    it('forwards the presence switches and reading inputs to notification actions only', () => {
+      const keys = ['OMC_PRESENCE_GATE', 'OMC_PRESENCE_PROFILE_AWAY', 'TMUX'];
+      const saved = keys.map((key) => process.env[key]);
+      process.env.OMC_PRESENCE_GATE = '1';
+      process.env.OMC_PRESENCE_PROFILE_AWAY = 'tel';
+      process.env.TMUX = '/tmp/tmux-1000/default,1,0';
+      try {
+        const directory = '/tmp/omc-runner-presence';
+        const notification = runnerEnvironment({ ...context(directory), actionName: 'notification' });
+        expect(notification).toMatchObject({
+          OMC_PRESENCE_GATE: '1',
+          OMC_PRESENCE_PROFILE_AWAY: 'tel',
+          TMUX: '/tmp/tmux-1000/default,1,0',
+        });
+        expect(runnerEnvironment({ ...context(directory), actionName: 'spawn-next' })).not.toHaveProperty('OMC_PRESENCE_GATE');
+      } finally {
+        keys.forEach((key, index) => {
+          if (saved[index] === undefined) delete process.env[key];
+          else process.env[key] = saved[index];
+        });
+      }
     });
   });
 });

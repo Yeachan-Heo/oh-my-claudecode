@@ -14,6 +14,7 @@ export function maskPrivateKeys(text: string): string;
  * without it any secret keyword counts.
  */
 export function maskSplitValues(text: string, name?: RegExp): string;
+export const SPLIT_BREAK: RegExp;
 
 /** The narrow profile for tool results: only values that are secrets with high confidence; ordinary text is unchanged. */
 export function maskHighConfidenceSecrets(text: string): string;

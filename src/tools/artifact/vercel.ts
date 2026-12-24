@@ -321,6 +321,7 @@ async function publishVercel(call: Call, request: ArtifactPublishRequest): Promi
   const path = request.entry === 'index.html' ? '' : request.entry.split('/').map(encodeURIComponent).join('/');
   const state: VercelState = { project: name, projectId, stores, cron };
   return {
+    status: 'published',
     url: `https://${domain}/${path}`,
     objects: request.files.map((file) => file.path),
     state,

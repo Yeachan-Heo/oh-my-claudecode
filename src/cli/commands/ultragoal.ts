@@ -1,4 +1,5 @@
 import { readFile } from 'node:fs/promises';
+import { quotaHorizonEnabled } from '../../../scripts/lib/quota-horizon.mjs';
 import {
   ClaudeGoalSnapshotError,
   formatClaudeGoalReconciliation,
@@ -27,6 +28,7 @@ import {
   ULTRAGOAL_DONE_LINE,
   UltragoalError,
 } from '../../ultragoal/artifacts.js';
+import { inspectUltragoal } from '../../ultragoal/inspect.js';
 import { buildValidationPlan, type ValidationLevel } from '../../ultragoal/validation-policy.js';
 
 export const ULTRAGOAL_HELP = `omc ultragoal - Durable repo-native multi-goal workflow with Claude Code /goal handoff
@@ -45,6 +47,7 @@ Usage:
   omc ultragoal checkpoint --goal-id <id> --status <complete|failed|blocked> [--evidence <text>] [--claude-goal-json <json-or-path>] [--quality-gate-json <json-or-path>] [--strict] [--plan-id <id>] [--json]
   omc ultragoal validation-plan [--base <ref>] [--risk <low|medium|high>] [--json]
   omc ultragoal status [--claude-goal-json <json-or-path>] [--plan-id <id>] [--json]
+  omc ultragoal inspect [--plan-id <id>] [--json]   (needs OMC_ULTRAGOAL_INSPECT=1)
   omc ultragoal list-plans [--json]
 
 Aliases:
@@ -81,6 +84,7 @@ Claude /goal integration:
 Environment:
   OMC_ULTRAGOAL_MAX_CANDIDATES=<n>  create-goals without --goal refuses a brief whose loose
     list yields more than <n> goals (unset or 0: no limit). Explicit --goal values are not limited.
+  OMC_ULTRAGOAL_INSPECT=1           enables inspect: a read-only check of goals.json against ledger.jsonl (exit 1 on findings).
   OMC_ULTRAGOAL_MAX_REVIEW_BLOCKERS=<n>  record-review-blockers refuses once <n> goals of the plan are review_blocked
     (unset, empty or 0: no limit; a value that is not digits only, negatives included, is invalid: no limit with a warning).
     Past the limit the refused findings stay in the ledger; hand the remaining blockers to the user, who ends the goal
@@ -140,7 +144,7 @@ async function readStdin(): Promise<string> {
 }
 
 function positionalText(args: readonly string[]): string {
-  const valueTaking = new Set(['--brief', '--brief-file', '--goal', '--goal-id', '--status', '--evidence', '--rationale', '--kind', '--child', '--order', '--classification', '--claude-goal-json', '--claude-goal-mode', '--title', '--objective', '--quality-gate-json', '--plan-id']);
+  const valueTaking = new Set(['--brief', '--brief-file', '--goal', '--goal-id', '--status', '--evidence', '--rationale', '--kind', '--child', '--order', '--classification', '--claude-goal-json', '--claude-goal-mode', '--title', '--objective', '--quality-gate-json', '--plan-id', '--basis']);
   const words: string[] = [];
   for (let i = 0; i < args.length; i++) {
     const arg = args[i];
@@ -277,6 +281,20 @@ export async function ultragoalCommand(args: string[]): Promise<void> {
       return;
     }
 
+    if (command === 'inspect' && process.env.OMC_ULTRAGOAL_INSPECT === '1') {
+      const report = await inspectUltragoal(cwd, readValue(rest, '--plan-id'));
+      if (json) printJson(report);
+      else {
+        console.log(report.findings.length === 0 ? 'ultragoal inspect: none' : `ultragoal inspect: ${report.findings.length} finding(s)`);
+        for (const finding of report.findings) {
+          console.log(`${finding.code} ${finding.goalId ?? '-'}: expected ${finding.expected}, actual ${finding.actual}`);
+        }
+        console.log(`recovery: ${report.recovery_decision}`);
+      }
+      process.exitCode = report.findings.length === 0 ? 0 : 1;
+      return;
+    }
+
     if (command === 'add-goal') {
       const title = readValue(rest, '--title');
       const objective = readValue(rest, '--objective');
@@ -379,7 +397,10 @@ export async function ultragoalCommand(args: string[]): Promise<void> {
       const planId = await resolveActivePlanId(cwd, readValue(rest, '--plan-id'));
       const goalId = positionalText(rest);
       if (goalId.split(/\s+/).filter(Boolean).length > 1) throw new UltragoalError('Expected at most one positional ultragoal id.');
-      const result = await startNextUltragoal(cwd, { retryFailed: hasFlag(rest, '--retry-failed'), goalId: goalId || undefined, planId });
+      // --basis is checked only with OMC_QUOTA_HORIZON=1; without the switch it is not read. A bare --basis or --basis= is refused as a stale basis.
+      const basisGiven = rest.some((arg) => arg === '--basis' || arg.startsWith('--basis='));
+      const basis = quotaHorizonEnabled() && basisGiven ? readValue(rest, '--basis') ?? '' : undefined;
+      const result = await startNextUltragoal(cwd, { retryFailed: hasFlag(rest, '--retry-failed'), goalId: goalId || undefined, planId, basis });
       recordSessionPlanId(cwd, planId);
       if (!result.goal) {
         if (json) printJson({ ok: true, done: result.done, summary: summarizeUltragoalPlan(result.plan) });

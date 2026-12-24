@@ -68,14 +68,17 @@ Read the selected recipe before following it. Report its named unavailable-host 
 | Open issues or PRs pile up on one defect and need plan masters | `plan-clusters`; run `/oh-my-claudecode:plan-clusters` manually |
 | Features need a function-level map and duplicated concerns found before a refactor | `pathfinder`; run `/oh-my-claudecode:pathfinder` manually |
 | Docs may disagree with the code | `docs-audit`; run `/oh-my-claudecode:docs-audit` manually |
+| A repo needs a reference wiki with architecture and Mermaid diagrams | `code-wiki`; run `/oh-my-claudecode:code-wiki` manually |
 | AI-generated slop needs cleanup | `ai-slop-cleaner` |
 | A structural refactor needs a code map, test assessment, and checked steps | `refactor`; run `/oh-my-claudecode:refactor` manually |
+| Cross-project status, a periodic report, or a correction to owed work | `manager` (manual: `/oh-my-claudecode:manager`) |
 | A measured number needs vetting before it is reported or acted on | `benchmark-checklist` |
 | A draft needs point-and-fix rounds scored per criterion against a rubric profile | `refine` — run `/oh-my-claudecode:refine` manually |
 | A delegated brief needs cross-cutting judgment guardrails | `principles` |
 | A prompt the model reads needs rewriting, or a tool description needs measuring | `prompt-craft`; run `/oh-my-claudecode:prompt-craft` manually |
 | An open question needs grounded answers | `research`; external docs: `external-context` |
 | Knowledge should compound across sessions | `wiki`; durable project memory: `remember` |
+| A decision has several viable approaches | `one-three-one` — run `/oh-my-claudecode:one-three-one` manually |
 | A recurring autonomous improvement loop | `self-improve`; durable goal ledger: `ultragoal` |
 | A session needs reorientation across its pivots and outcomes | `session-flow` — run `/oh-my-claudecode:session-flow` manually |
 | Visual work needs verdicts or diagrams | `visual-verdict`; `diagram` |
@@ -100,6 +103,8 @@ Read the selected recipe before following it. Report its named unavailable-host 
 | Shipping prose needs the standard | `technical-writing`; TS type discipline: `typescript-best-practices` |
 | A prompt, skill or spec must shrink for a model reader without losing rules | `compress-file` (manual: `/oh-my-claudecode:compress-file`) |
 | The period's authored work needs summarizing | `what-did-i-get-done` |
+| Reference pages need their pattern and structure taken apart | `content-anatomy` (manual: `/oh-my-claudecode:content-anatomy`) |
+| The owner's own asks across sessions need a goal map or a request progress ledger | `owner-goals` (manual: `/oh-my-claudecode:owner-goals`) |
 | A queue must land as one stacked PR chain | `stacked-delivery`; watch state: `babysit` |
 | A measured target needs climbing over multiple rounds | `hillclimb` |
 | A hook must be written or its misfire debugged | `hook-author` — run `/oh-my-claudecode:hook-author` manually |

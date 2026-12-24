@@ -227,6 +227,7 @@ vi.mock('../worker-launch-ack.js', async (importOriginal) => ({
   buildProviderEnvironment: (await importOriginal<typeof import('../worker-launch-ack.js')>()).buildProviderEnvironment,
 }));
 
+import { installCustomProviders } from '../custom-providers.js';
 import { scaleDown, scaleUp } from '../scaling.js';
 
 describe('scaleUp launch config', () => {
@@ -632,6 +633,74 @@ describe('scaleUp launch config', () => {
       'claude',
       expect.objectContaining({ model: 'legacy-claude-model' }),
     );
+  });
+
+  it('rolls a scale-up back when the stored route names a provider that is not registered', async () => {
+    config = makeConfig({
+      resolved_routing: {
+        executor: {
+          primary: { provider: 'mycli', model: 'mycli-model', agent: 'executor' },
+          fallback: { provider: 'claude', model: '', agent: 'executor' },
+        },
+      } as TeamConfig['resolved_routing'],
+      resolved_routing_roles: undefined,
+    });
+
+    const result = await scaleUp(
+      'demo-team',
+      1,
+      'codex',
+      [{ subject: 'demo', description: 'demo task', owner: 'worker-1', role: 'executor' }],
+      cwd,
+      { OMC_TEAM_SCALING_ENABLED: '1' } as NodeJS.ProcessEnv,
+    );
+
+    expect(result).toEqual({
+      ok: false,
+      error: 'Routed provider mycli for worker-1 is not a registered team provider',
+    });
+    expect(tmuxSessionMocks.splitTeamWorkerPaneWithEvidence).not.toHaveBeenCalled();
+  });
+
+  it('starts a scale-up worker on a custom provider the team routes to', async () => {
+    const configHome = join(cwd, 'config');
+    await mkdir(join(configHome, 'claude-omc'), { recursive: true });
+    await writeFile(
+      join(configHome, 'claude-omc', 'config.jsonc'),
+      JSON.stringify({ team: { customProviders: { mycli: { binary: 'mycli' } } } }),
+    );
+    vi.stubEnv('XDG_CONFIG_HOME', configHome);
+    vi.stubEnv('OMC_TEAM_CUSTOM_PROVIDERS', '1');
+    modelContractMocks.buildWorkerArgv.mockReturnValue(['/usr/bin/mycli', '--model', 'mycli-model']);
+    config = makeConfig({
+      resolved_routing: {
+        executor: {
+          primary: { provider: 'mycli', model: 'mycli-model', agent: 'executor' },
+          fallback: { provider: 'claude', model: '', agent: 'executor' },
+        },
+      } as TeamConfig['resolved_routing'],
+      resolved_routing_roles: undefined,
+    });
+
+    try {
+      const result = await scaleUp(
+        'demo-team',
+        1,
+        'codex',
+        [{ subject: 'demo', description: 'demo task', owner: 'worker-1', role: 'executor' }],
+        cwd,
+        { OMC_TEAM_SCALING_ENABLED: '1' } as NodeJS.ProcessEnv,
+      );
+
+      expect(result).toMatchObject({ ok: true });
+      expect(modelContractMocks.buildWorkerArgv).toHaveBeenCalledWith(
+        'mycli',
+        expect.objectContaining({ model: 'mycli-model' }),
+      );
+    } finally {
+      vi.unstubAllEnvs();
+      installCustomProviders({});
+    }
   });
 
   it('keeps the caller provider when the owned task has no explicit role', async () => {

@@ -16,6 +16,7 @@ function cleanKey(text) {
 
 // First source that yields a non-empty key wins. Failure messages name the source, never the key or its path.
 function obtainKey(sources, env) {
+  if (sources.none) return { key: null };
   const failures = [];
   if (sources.command) {
     const run = spawnSync(expandHome(sources.command), [], {
