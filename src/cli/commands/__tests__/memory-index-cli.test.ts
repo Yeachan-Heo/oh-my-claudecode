@@ -1,7 +1,7 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { execFileSync } from 'child_process';
 import { createServer } from 'node:http';
-import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
 import {
@@ -372,5 +372,42 @@ describe('omc memory subcommands', () => {
 
     for (const line of out.lines) expect(line).not.toMatch(/[\x00-\x1f\x7f-\x9f]/);
     expect(out.lines.find(line => line.startsWith('wiki  '))).toContain('deploy now next');
+  });
+
+  it('memory search and forget from a git subdirectory use the project wiki and create no .omc there', async () => {
+    const subdir = join(root, 'packages', 'app');
+    mkdirSync(subdir, { recursive: true });
+    writePage(root, {
+      filename: 'deploy-plan.md',
+      frontmatter: {
+        title: 'deploy-plan', tags: [], created: new Date().toISOString(),
+        updated: new Date().toISOString(), sources: ['s1'], links: [], category: 'reference', confidence: 'medium',
+        schemaVersion: WIKI_SCHEMA_VERSION,
+      },
+      content: '\nDeploy steps for the project.\n',
+    });
+    const savedStateDir = process.env.OMC_STATE_DIR;
+    const savedSkip = process.env.OMC_CLI_SKIP_PARSE;
+    delete process.env.OMC_STATE_DIR;
+    process.env.OMC_CLI_SKIP_PARSE = '1';
+    process.chdir(subdir);
+    clearWorktreeCache();
+    const log = vi.spyOn(console, 'log').mockImplementation(() => {});
+    try {
+      const { buildProgram } = await import('../../index.js');
+
+      await buildProgram().parseAsync(['memory', 'search', 'deploy'], { from: 'user' });
+      expect(log.mock.calls.map(call => String(call[0])).join('\n')).toContain('deploy-plan');
+
+      await buildProgram().parseAsync(['memory', 'forget', '--session', 's1'], { from: 'user' });
+      expect(log.mock.calls.map(call => String(call[0])).join('\n')).toContain('deleted deploy-plan.md');
+      expect(readPage(root, 'deploy-plan.md')).toBeNull();
+      expect(existsSync(join(subdir, '.omc'))).toBe(false);
+    } finally {
+      if (savedStateDir === undefined) delete process.env.OMC_STATE_DIR;
+      else process.env.OMC_STATE_DIR = savedStateDir;
+      if (savedSkip === undefined) delete process.env.OMC_CLI_SKIP_PARSE;
+      else process.env.OMC_CLI_SKIP_PARSE = savedSkip;
+    }
   });
 });
