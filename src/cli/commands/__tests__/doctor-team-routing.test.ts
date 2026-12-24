@@ -14,7 +14,7 @@ vi.mock('../../../team/cli-detection.js', () => ({
   probeTeamCli: mocks.probeTeamCli,
 }));
 
-import { doctorTeamRoutingCommand } from '../doctor-team-routing.js';
+import { doctorTeamRoutingCommand, permissionPostureLines } from '../doctor-team-routing.js';
 
 type Probe = {
   found: boolean;
@@ -183,5 +183,77 @@ describe('doctorTeamRoutingCommand', () => {
     expect(exitCode).toBe(1);
     expect(errorSpy).toHaveBeenCalledWith('[OMC] Failed to load config: invalid config');
     expect(mocks.probeTeamCli).not.toHaveBeenCalled();
+  });
+});
+
+describe('team worker permission posture', () => {
+  let logSpy: ReturnType<typeof vi.spyOn>;
+  let errorSpy: ReturnType<typeof vi.spyOn>;
+  let savedSwitch: string | undefined;
+
+  beforeEach(() => {
+    mocks.loadConfig.mockReset();
+    mocks.probeTeamCli.mockReset();
+    mocks.probeTeamCli.mockReturnValue({ found: true, path: '/opt/x', version: 'x 1.0.0' });
+    logSpy = vi.spyOn(console, 'log').mockImplementation(() => undefined);
+    errorSpy = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    savedSwitch = process.env.OMC_TEAM_WORKER_PERMISSIONS;
+  });
+
+  afterEach(() => {
+    logSpy.mockRestore();
+    errorSpy.mockRestore();
+    if (savedSwitch === undefined) delete process.env.OMC_TEAM_WORKER_PERMISSIONS;
+    else process.env.OMC_TEAM_WORKER_PERMISSIONS = savedSwitch;
+  });
+
+  it('names the guarded providers and the providers that keep the bypass', () => {
+    expect(permissionPostureLines('guarded', new Set(['claude', 'gemini', 'grok']))).toEqual([
+      'permissions: guarded (claude, codex); bypass: gemini, grok',
+      'claude guarded: acceptEdits, auto mode not probed',
+    ]);
+  });
+
+  it('lists no bypass provider when the routing has only profile providers', () => {
+    expect(permissionPostureLines('guarded', new Set(['claude', 'codex']))).toEqual([
+      'permissions: guarded (claude, codex)',
+      'claude guarded: acceptEdits, auto mode not probed',
+    ]);
+  });
+
+  it('reports the bypass for every provider when the switch is unset', () => {
+    expect(permissionPostureLines('bypass', new Set(['claude', 'gemini']))).toEqual([
+      'permissions: bypass (all providers)',
+    ]);
+  });
+
+  it('prints the posture line in the human output', async () => {
+    mocks.loadConfig.mockReturnValue(configWithProviders(['gemini', 'grok']));
+    process.env.OMC_TEAM_WORKER_PERMISSIONS = 'guarded';
+
+    expect(await doctorTeamRoutingCommand({})).toBe(0);
+    expect(output(logSpy)).toContain('permissions: guarded (claude, codex); bypass: gemini, grok');
+  });
+
+  it('puts the posture in the JSON output without changing the probes', async () => {
+    mocks.loadConfig.mockReturnValue(configWithProviders(['gemini', 'grok']));
+    process.env.OMC_TEAM_WORKER_PERMISSIONS = 'guarded';
+
+    expect(await doctorTeamRoutingCommand({ json: true })).toBe(0);
+    const json = JSON.parse(String(logSpy.mock.calls[0]?.[0])) as {
+      probes: unknown[];
+      permissions: { mode: string; lines: string[] };
+    };
+    expect(json.probes).toHaveLength(3);
+    expect(json.permissions.mode).toBe('guarded');
+    expect(json.permissions.lines).toContain('permissions: guarded (claude, codex); bypass: gemini, grok');
+  });
+
+  it('fails with exit code 1 on an unknown switch value', async () => {
+    mocks.loadConfig.mockReturnValue(configWithProviders([]));
+    process.env.OMC_TEAM_WORKER_PERMISSIONS = 'yolo';
+
+    expect(await doctorTeamRoutingCommand({})).toBe(1);
+    expect(errorSpy).toHaveBeenCalledWith(expect.stringContaining('OMC_TEAM_WORKER_PERMISSIONS'));
   });
 });
