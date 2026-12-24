@@ -13,7 +13,7 @@
 import process from 'node:process';
 import { resolve, sep } from 'node:path';
 import { splitSimpleCommands } from './bash-segments.mjs';
-import { devUnwrap, parseGetopt, perlInPlaceFiles, sedInPlaceFiles } from './dev-guard.mjs';
+import { parseGetopt, perlInPlaceFiles, sedInPlaceFiles, unwrapCommand } from './bash-write-targets.mjs';
 import { longOption } from './shell-wrappers.mjs';
 import { SANDBOX_TOOL_PATTERN, sandboxRuns } from './sandbox-guard.mjs';
 
@@ -180,7 +180,7 @@ function readonlyArgv(words, table, top) {
   if (words.length === 0) return refuse('no command');
   if (top && commandName(words[0]) === 'xargs') return xargsArgv(words.slice(1));
   if (top && omcStateCommand(words)) return ALLOW;
-  const unwrapped = devUnwrap(words);
+  const unwrapped = unwrapCommand(words);
   if (!unwrapped) return refuse(`${words[0]} runs nothing`);
   if (unwrapped.xargs) return refuse('xargs behind a wrapper');
   const rule = table.get(unwrapped.name);
@@ -263,7 +263,7 @@ function verifySegment(segment, depth) {
     if (!verdict.ok) return verdict;
   }
   if (segment.words.length === 0) return ALLOW;
-  const unwrapped = devUnwrap(segment.words);
+  const unwrapped = unwrapCommand(segment.words);
   if (!unwrapped) return ALLOW;
   const { name, args } = unwrapped;
   if (segment.redirects.some((r) => r.operator === '<<' || r.operator === '<<-') && !HEREDOC_INTERPRETERS.has(name)) {
