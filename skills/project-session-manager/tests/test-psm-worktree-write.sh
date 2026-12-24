@@ -29,7 +29,7 @@ assert_equals() {
 
 assert_contains() {
     local desc="$1" needle="$2" haystack="$3"
-    if printf '%s' "$haystack" | grep -qF -- "$needle"; then
+    if [[ "$haystack" == *"$needle"* ]]; then
         pass "$desc"
     else
         fail "$desc" "expected to contain: '$needle'"
@@ -874,7 +874,7 @@ recorded_pane_mismatches() {
     done < <(find "$RECORDED_PANES" -type f -name '*.txt' | sort)
 }
 
-assert_equals "recordings are present" "yes" "$(find "$RECORDED_PANES" -type f -name '*.txt' | grep -q . && echo yes || echo no)"
+assert_equals "recordings are present" "yes" "$([[ -n "$(find "$RECORDED_PANES" -type f -name '*.txt' -print -quit)" ]] && echo yes || echo no)"
 assert_equals "recorded panes: every result matches the expectation" "" "$(recorded_pane_mismatches)"
 assert_equals "recorded panes: every result matches under LC_ALL=C" "" "$(export LC_ALL=C; recorded_pane_mismatches)"
 
