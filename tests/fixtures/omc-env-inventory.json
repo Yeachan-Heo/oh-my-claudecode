@@ -622,10 +622,6 @@
       "class": "public"
     },
     {
-      "name": "OMC_JEV_ENDPOINT",
-      "class": "public"
-    },
-    {
       "name": "OMC_JEV_EXCERPT_CHARS",
       "class": "public"
     },
@@ -651,10 +647,6 @@
     },
     {
       "name": "OMC_JEV_MAX_RPM",
-      "class": "public"
-    },
-    {
-      "name": "OMC_JEV_MODEL",
       "class": "public"
     },
     {
@@ -1654,8 +1646,36 @@
       "class": "internal"
     },
     {
-      "name": "OMC_VOICE_TTS_CMD",
+      "name": "OMC_VOICE_LANG",
+      "class": "public"
+    },
+    {
+      "name": "OMC_VOICE_REWRITE",
       "class": "internal"
+    },
+    {
+      "name": "OMC_VOICE_STT_CMD",
+      "class": "public"
+    },
+    {
+      "name": "OMC_VOICE_STT_KEY",
+      "class": "public"
+    },
+    {
+      "name": "OMC_VOICE_STT_URL",
+      "class": "public"
+    },
+    {
+      "name": "OMC_VOICE_TELEGRAM",
+      "class": "public"
+    },
+    {
+      "name": "OMC_VOICE_TELEGRAM_REPLY",
+      "class": "public"
+    },
+    {
+      "name": "OMC_VOICE_TTS_WAV_CMD",
+      "class": "public"
     },
     {
       "name": "OMC_WATCH",
