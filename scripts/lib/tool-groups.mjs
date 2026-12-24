@@ -58,6 +58,8 @@ const DISABLE_TOOLS_GROUP_MAP = {
   'mem': 'mem',
   'compress': 'compress',
   'secrets': 'secrets',
+  'info': 'info',
+  'ext': 'ext',
   'tts': 'tts',
 };
 
@@ -92,6 +94,7 @@ const OPT_IN_GROUPS = [
   'compress',
   'review',
   'secrets',
+  'info',
   'tts',
 ];
 
