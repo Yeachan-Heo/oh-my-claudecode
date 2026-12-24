@@ -383,16 +383,16 @@ export function applyTools(projectDir, tools) {
 export function restoreTools(projectDirs) {
   const dirs = Array.isArray(projectDirs) ? projectDirs : [projectDirs];
   const removed = [];
-  const unrecorded = [];
-  const legacy = [];
+  const unrecorded = new Set();
+  const legacy = new Set();
   for (const projectDir of dirs) {
     const result = restoreToolsIn(projectDir);
     if (!result.ok) return { ok: false, message: `${projectDir}: ${result.message}`, removed };
     removed.push(...result.removed);
-    unrecorded.push(...result.unrecorded);
-    legacy.push(...result.legacy);
+    for (const name of result.unrecorded) unrecorded.add(name);
+    for (const name of result.legacy) legacy.add(name);
   }
-  return { ok: true, removed, unrecorded, legacy };
+  return { ok: true, removed, unrecorded: [...unrecorded], legacy: [...legacy] };
 }
 
 function restoreToolsIn(projectDir) {
