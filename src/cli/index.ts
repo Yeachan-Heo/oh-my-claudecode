@@ -61,6 +61,7 @@ import { crashListCommand, crashReportCommand, crashShowCommand, printCrashRepor
 import { doctorBinaryCommand } from './commands/doctor-binary.js';
 import { doctorMcpCommand } from './commands/doctor-mcp.js';
 import { doctorGrepContextCommand } from './commands/doctor-grep-context.js';
+import { doctorCacheCommand } from './commands/doctor-cache.js';
 import { jevStatusCommand } from './commands/jev-status.js';
 import { runTmpCommand, type TmpAction, type TmpResult } from './commands/tmp.js';
 import { deliveryCheckCommand } from './commands/delivery.js';
@@ -190,6 +191,7 @@ import { factoryCommand } from './commands/factory.js';
 import { observeCommand } from './commands/observe.js';
 import { webchatCommand } from './commands/webchat.js';
 import { watchCommand } from './commands/watch.js';
+import { a2aCommand } from './commands/a2a.js';
 import { sshCommand } from './commands/ssh.js';
 import { egressTunnelCommand } from './commands/egress-tunnel.js';
 import { mcpCommand } from './commands/mcp-registry.js';
@@ -2446,6 +2448,25 @@ Examples:
     process.exit(exitCode);
   });
 
+doctorCmd
+  .command('cache')
+  .description('Start context fingerprint: which sections change between runs, and the first-turn prompt cache read share')
+  .option('--json', 'Output as JSON')
+  .option('--runs <n>', 'How many of the last start runs to cover', '10')
+  .option('--sessions <n>', 'How many of the last sessions of this project to cover', '10')
+  .addHelpText('after', `
+Examples:
+  $ omc doctor cache                            Show the section table and the first-turn cache share
+  $ omc doctor cache --runs 20 --json          Cover 20 start runs, output as JSON`)
+  .action(async (options, command) => {
+    const exitCode = await doctorCacheCommand({
+      json: command.optsWithGlobals().json ?? false,
+      runs: Number(options.runs),
+      sessions: Number(options.sessions),
+    });
+    process.exit(exitCode);
+  });
+
 // Jev judgment points: the state of this machine, read from files only (no request is sent).
 const jevCmd = program
   .command('jev')
@@ -3430,6 +3451,7 @@ program.addCommand(guiCommand());
 program.addCommand(acpCommand());
 if (plansCommandEnabled()) program.addCommand(plansCommand());
 if (process.env.OMC_MOBILE === '1') program.addCommand(mobileCommand());
+program.addCommand(a2aCommand());
 program.addCommand(remoteCommand());
 program.addCommand(secretCommand());
 program.addCommand(profileCommand());

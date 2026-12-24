@@ -25,6 +25,13 @@ import { clearReadDedupSession, readDedupEnabled } from './lib/read-dedup.mjs';
 import { quotaHorizonNote } from './lib/quota-horizon.mjs';
 import { offRecordMarkedSync } from './lib/off-record-gate.mjs';
 import { repoMapStartBudgetChars, repoMapStartEnabled, repoMapStartTokens } from './lib/repo-map-config.mjs';
+import {
+  orderStableFirst,
+  readStartFingerprintRuns,
+  recordStartFingerprint,
+  startFingerprintPath,
+  stableSectionPredicate,
+} from './lib/start-fingerprint.mjs';
 import { escalationStartContext } from './lib/escalation-start.mjs';
 import { identity, pathIdentity, publishCacheOccupancy, readOccupiedPluginRoots } from './lib/cache-occupancy.mjs';
 import { SESSION_OWNER_PROBE_MS, claimSession, ownershipMode, resolveHostPid } from './lib/session-owner.mjs';
@@ -772,6 +779,29 @@ function projectMemoryFrameEnabled() {
   return ['1', 'true'].includes(String(process.env.OMC_PROJECT_MEMORY_FRAME ?? '').trim().toLowerCase());
 }
 
+// OMC_START_STABLE_FIRST: the predicate of the sections that held their hash for the last runs (scripts/lib/start-fingerprint.mjs),
+// or null when the switch is off and the order stays as it is.
+function startStableFirstPredicate(omcRoot) {
+  if (!['1', 'true'].includes(String(process.env.OMC_START_STABLE_FIRST ?? '').trim().toLowerCase())) return null;
+  try {
+    return stableSectionPredicate(readStartFingerprintRuns(startFingerprintPath(omcRoot)));
+  } catch {
+    return null;
+  }
+}
+
+// One fingerprint line for the sections that went out. It measures the context, so a failure never changes the output.
+// Off by default; OMC_START_FINGERPRINT=1 or true turns the recording on.
+function recordStartFingerprintSafely(omcRoot, sessionId, source, sections) {
+  if (sections.length === 0) return;
+  if (!['1', 'true'].includes(String(process.env.OMC_START_FINGERPRINT ?? '').trim().toLowerCase())) return;
+  try {
+    recordStartFingerprint(omcRoot, { sessionId, source, sections });
+  } catch {
+    // The fingerprint is a measurement only.
+  }
+}
+
 function getRuntimeBaseDir() {
   return process.env.CLAUDE_PLUGIN_ROOT || join(__dirname, '..');
 }
@@ -1149,9 +1179,15 @@ function formatUpdateNoticeForUser(updateInfo, options = {}) {
   return `[OMC UPDATE AVAILABLE] oh-my-claudecode v${latestVersion} is available (current: v${currentVersion}). ${action}`;
 }
 
-function buildSessionStartAdditionalContext(messages) {
+function buildSessionStartAdditionalContext(messages, isStable = null) {
   if (!Array.isArray(messages) || messages.length === 0) return '';
+  return selectSessionStartSections(messages, isStable).join('\n');
+}
 
+// The sections the context carries, in output order: selected by priority and budget, then, when isStable is given, the stable
+// ones first. The order is applied after the selection, so the set of sections is the same with or without it.
+function selectSessionStartSections(messages, isStable = null) {
+  if (!Array.isArray(messages) || messages.length === 0) return [];
   const sections = messages.map((message, index) => ({ index, message }));
   // Order of the SessionStart blocks that take part in the priority queue (one place; each step adds its own pattern here):
   // model routing override, autopilot restore, ralph loop restore, project memory, auto memory (OMC_AUTO_MEMORY=1),
@@ -1220,7 +1256,7 @@ function buildSessionStartAdditionalContext(messages) {
     used += separator + message.length;
   }
 
-  return selected.join('\n');
+  return isStable ? orderStableFirst(selected, isStable) : selected;
 }
 
 // Extract OMC version from CLAUDE.md content
@@ -2271,8 +2307,16 @@ async function main() {
       const afterMedia = [await whatsNewNoticeMessage()].filter(Boolean);
       // The media notice is delivered only when it fits the final context, as in the workspace path.
       const mediaDelivered = mediaBlock ? fitStartBlocks([...beforeMedia, ...afterMedia], [mediaBlock], resolveSessionStartContextBudget()) : [];
-      const additionalContext = buildSessionStartAdditionalContext([...beforeMedia, ...mediaDelivered, ...afterMedia]);
+      const noWorkspaceSections = [...beforeMedia, ...mediaDelivered, ...afterMedia];
+      const noWorkspaceIsStable = startStableFirstPredicate(unscopedOmcRoot);
+      const additionalContext = buildSessionStartAdditionalContext(noWorkspaceSections, noWorkspaceIsStable);
       if (mediaDelivered.length > 0) commitDeliveredStartBlocks([mediaBlock], mediaDelivered, additionalContext);
+      recordStartFingerprintSafely(
+        unscopedOmcRoot,
+        data.session_id || data.sessionId || '',
+        `no-workspace:${data.source || 'unknown'}`,
+        selectSessionStartSections(noWorkspaceSections, noWorkspaceIsStable),
+      );
       if (additionalContext || noWorkspaceMessage) {
         console.log(JSON.stringify({
           continue: true,
@@ -2290,6 +2334,7 @@ async function main() {
     // Read once for this SessionStart: an off-record session starts none of the sends below (index build, update checks, star check, crash relay, notification, reply listener).
     const offRecord = offRecordMarkedSync(sessionId);
     const omcRoot = await resolveOmcStateRoot(directory);
+    const isStable = startStableFirstPredicate(omcRoot);
     await purgeLegacyToolFailureState(omcRoot);
     deferToolFailureCleanupStabilization(omcRoot);
     runSkillCuratorInBackground(data.source, sessionId);
@@ -2864,7 +2909,7 @@ ${contextText ? cleanBlock(cleanContent.replace(/\r\n/g, '\n')) : cleanContent}
 
     let additionalContext = '';
     if (pendingRestore && pendingRestoreMessage) {
-      additionalContext = buildSessionStartAdditionalContext(messages);
+      additionalContext = buildSessionStartAdditionalContext(messages, isStable);
       if (additionalContext.includes(pendingRestoreMessage)) {
         let markerStatus = null;
         const waitCell = new Int32Array(new SharedArrayBuffer(4));
@@ -2889,7 +2934,7 @@ ${contextText ? cleanBlock(cleanContent.replace(/\r\n/g, '\n')) : cleanContent}
           const refreshedMessages = messages.map((message) => (
             message === pendingRestoreMessage ? refreshedMessage : message
           ));
-          const refreshedContext = buildSessionStartAdditionalContext(refreshedMessages);
+          const refreshedContext = buildSessionStartAdditionalContext(refreshedMessages, isStable);
           if (!refreshedContext.includes(refreshedMessage)) break;
           pendingRestore = {
             ...refreshed,
@@ -2902,16 +2947,16 @@ ${contextText ? cleanBlock(cleanContent.replace(/\r\n/g, '\n')) : cleanContent}
         }
         if (!markerStatus) {
           messages = messages.filter((message) => message !== pendingRestoreMessage);
-          additionalContext = buildSessionStartAdditionalContext(messages);
+          additionalContext = buildSessionStartAdditionalContext(messages, isStable);
         }
       } else {
         // The complete restore sentinel did not fit the aggregate budget;
         // do not commit a replay marker for context that was not delivered.
         messages = messages.filter((message) => message !== pendingRestoreMessage);
-        additionalContext = buildSessionStartAdditionalContext(messages);
+        additionalContext = buildSessionStartAdditionalContext(messages, isStable);
       }
     } else if (messages.length > 0) {
-      additionalContext = buildSessionStartAdditionalContext(messages);
+      additionalContext = buildSessionStartAdditionalContext(messages, isStable);
     }
 
     // The handoff block is fitted before the advisories, so the advisories never take its place.
@@ -2920,7 +2965,7 @@ ${contextText ? cleanBlock(cleanContent.replace(/\r\n/g, '\n')) : cleanContent}
       : [];
     if (handoffDelivered.length > 0) {
       messages = [...messages, ...handoffDelivered];
-      additionalContext = buildSessionStartAdditionalContext(messages);
+      additionalContext = buildSessionStartAdditionalContext(messages, isStable);
     }
 
     // Plan reminder (opt-in OMC_PLAN_REMINDER=1, scripts/lib/plan-reminder.mjs): on startup and clear, the project's latest plan
@@ -2937,7 +2982,7 @@ ${contextText ? cleanBlock(cleanContent.replace(/\r\n/g, '\n')) : cleanContent}
     const planDelivered = planClaim ? fitStartBlocks(messages, [planClaim], resolveSessionStartContextBudget()) : [];
     if (planDelivered.length > 0) {
       messages = [...messages, ...planDelivered];
-      additionalContext = buildSessionStartAdditionalContext(messages);
+      additionalContext = buildSessionStartAdditionalContext(messages, isStable);
     }
 
     // model-overlay: the block for the session model is fitted after the handoff block and committed with the other
@@ -2959,7 +3004,7 @@ ${contextText ? cleanBlock(cleanContent.replace(/\r\n/g, '\n')) : cleanContent}
     const overlayDelivered = overlayBlock ? fitStartBlocks(messages, [overlayBlock], resolveSessionStartContextBudget()) : [];
     if (overlayDelivered.length > 0) {
       messages = [...messages, ...overlayDelivered];
-      additionalContext = buildSessionStartAdditionalContext(messages);
+      additionalContext = buildSessionStartAdditionalContext(messages, isStable);
     }
     // end model-overlay
 
@@ -2980,7 +3025,7 @@ ${contextText ? cleanBlock(cleanContent.replace(/\r\n/g, '\n')) : cleanContent}
       const fittedBlocks = [pendingRestoreMessage, ...handoffDelivered, ...planDelivered].filter((block) => block && messages.includes(block));
       const fittingWith = (texts) => {
         const candidate = [...messages, ...texts];
-        const candidateContext = buildSessionStartAdditionalContext(candidate);
+        const candidateContext = buildSessionStartAdditionalContext(candidate, isStable);
         return fittedBlocks.every((block) => candidateContext.includes(block)) ? { messages: candidate, additionalContext: candidateContext } : null;
       };
       const kept = fittingWith(advisories) ?? fittingWith(advisories.filter((advisory) => advisory !== autoMemory));
@@ -3011,7 +3056,7 @@ ${contextText ? cleanBlock(cleanContent.replace(/\r\n/g, '\n')) : cleanContent}
       : [];
     if (registersDelivered.length > 0) {
       messages = [...messages, ...registersDelivered];
-      additionalContext = buildSessionStartAdditionalContext(messages);
+      additionalContext = buildSessionStartAdditionalContext(messages, isStable);
     }
 
     // The map is cut to the room the context has left, at a whole line, and is kept only when a definition fits.
@@ -3032,9 +3077,11 @@ ${contextText ? cleanBlock(cleanContent.replace(/\r\n/g, '\n')) : cleanContent}
     const treeDelivered = tree ? fitStartBlocks(messages, [tree], sessionStartBudgetFor(messages)) : [];
     if (treeDelivered.length > 0) {
       messages = [...messages, ...treeDelivered];
-      additionalContext = buildSessionStartAdditionalContext(messages);
     }
 
+    // The printed context and the fingerprint come from one selection, so the fingerprint records the order that was printed.
+    const finalSections = selectSessionStartSections(messages, isStable);
+    additionalContext = finalSections.join('\n');
     // The quota packet is recorded as sent only when the final context carries it: a packet cut by the start budget goes out again.
     if (quota && additionalContext.includes(quota.text)) quota.commit();
 
@@ -3055,6 +3102,8 @@ ${contextText ? cleanBlock(cleanContent.replace(/\r\n/g, '\n')) : cleanContent}
     if (auditBlock && additionalContext.includes(auditBlock.block)) {
       try { auditBlock.commit(); } catch { /* the pointer repeats next start if it cannot be marked consumed */ }
     }
+
+    recordStartFingerprintSafely(omcRoot, sessionId, data.source || null, finalSections);
 
     if (messages.length > 0 || userMessages.length > 0) {
       const output = {
