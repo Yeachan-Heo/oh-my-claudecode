@@ -7,6 +7,7 @@
  */
 import { z } from 'zod';
 import type { ToolDef } from '../mcp/tool-registry.js';
+import { isExternalLLMDisabled } from '../lib/security-config.js';
 import { secretsEnvironment } from '../notifications/secrets-helper.js';
 import { CALL_POLICIES, readCallsConfig } from '../voice/calls/config.js';
 import { formatCallReport, type CallRecord } from '../voice/calls/core.js';
@@ -83,6 +84,7 @@ async function run(runtime: VoiceRuntime, args: Args, endings: Map<string, Promi
     case 'initiate_call': {
       if (args.to === undefined || args.task === undefined) throw new Error('initiate_call needs to and task.');
       if (args.mode === 'realtime') {
+        if (isExternalLLMDisabled()) throw new Error('realtime mode is refused: external models are disabled for this project.');
         if (runtime.config.provider !== 'twilio') throw new Error('realtime mode needs the twilio provider.');
         if (!realtimeKeyConfigured(secretsEnvironment(HELPER_BUDGET_MS))) {
           throw new Error('realtime mode needs OMC_VOICE_REALTIME_API_KEY in the environment.');
