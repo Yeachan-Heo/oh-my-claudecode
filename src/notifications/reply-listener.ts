@@ -29,6 +29,7 @@ import {
   renameSync,
 } from "fs";
 import { join } from "path";
+import { homedir, hostname } from "os";
 import { fileURLToPath, pathToFileURL } from "url";
 import { spawn } from "child_process";
 import { randomUUID } from "crypto";
@@ -47,19 +48,37 @@ import {
   herdrSendPrompt,
   isHerdrWorkerAlive,
 } from "../team/herdr-session.js";
-import { isHerdrPaneId, resolveTeamMultiplexer } from "../team/tmux-session.js";
+import { isHerdrPaneId, resolveTeamMultiplexer, tmuxFormatEscape } from "../team/tmux-session.js";
 import { getCurrentHerdrPaneId } from "./tmux.js";
 import {
   lookupByMessageId,
+  lookupBySessionId,
   lockRegistryIfEmpty,
   removeMessagesByPane,
   pruneStale,
   type SessionMapping,
 } from "./session-registry.js";
-import { writeApprovalDecision } from "../graph/runtime/remote-approval.js";
+import {
+  ChatActivation,
+  debounceMsFromEnv,
+  InboundBatcher,
+  resolveRoute,
+  type InboundMessage,
+} from "./inbound-router.js";
+import { pollXMentions } from "./x-poll.js";
+import { larkRouteName, captureItem, markProcessing, readItem, reactProcessing } from "./lark-inbox.js";
+import { larkProviderEnabled } from "./lark-profiles.js";
+import {
+  feishuMessageFromEvent,
+  startLarkEventConsumer,
+  type LarkConsumerHandle,
+} from "./lark-consume.js";
+import { GATE_CLOSED_TEXT, handleCardAction, patchDecidedElsewhereCard, patchGateClosedCard, patchResultCard, type ApprovalDecision } from "./lark-cards.js";
+import { listPendingApprovals, writeApprovalDecision } from "../graph/runtime/remote-approval.js";
+import { assertSafeContainedFileName } from "../graph/runtime/safe-fs.js";
 
-import type { ReplyConfig } from "./types.js";
-import { parseMentionAllowedMentions } from "./config.js";
+import type { ReplyConfig, XReplyConfig } from "./types.js";
+import { getReplyConfig, parseMentionAllowedMentions } from "./config.js";
 import { keyShapesEnabled, redactedPrefix, redactedPreview, redactTokens } from "./redact.js";
 import {
   getProcessStartIdentity,
@@ -69,6 +88,7 @@ import {
 } from "../platform/index.js";
 import {
   FeishuApiError,
+  readMessage as readFeishuMessage,
   getTenantToken,
   invalidateTenantToken,
   listMessages,
@@ -137,6 +157,34 @@ const DAEMON_ENV_ALLOWLIST = [
   "COMSPEC",
 ] as const;
 
+/**
+ * Provider credentials the X agent needs to run `claude`, with the base URL they are sent to: a token for a gateway must
+ * not go to the default address, so the URL travels with it. The daemon gets them only when reply.x is enabled, and they
+ * reach only the X agent's runs (see takeAgentCredentials), never the other children of the daemon. The guest runs of
+ * the X adapter drop the base URL (x-poll isolatedEnv).
+ */
+const AGENT_CREDENTIAL_KEYS = [
+  "ANTHROPIC_API_KEY",
+  "ANTHROPIC_AUTH_TOKEN",
+  "CLAUDE_CODE_OAUTH_TOKEN",
+  "ANTHROPIC_BASE_URL",
+] as const;
+
+/**
+ * Takes the provider credentials out of the daemon's environment and returns them. No child of the daemon inherits them
+ * from its environment; they are never logged or saved.
+ * @internal Exported for testing only.
+ */
+export function takeAgentCredentials(): Record<string, string> {
+  const credentials: Record<string, string> = {};
+  for (const key of AGENT_CREDENTIAL_KEYS) {
+    const value = process.env[key];
+    if (value !== undefined) credentials[key] = value;
+    delete process.env[key];
+  }
+  return credentials;
+}
+
 /** Default paths */
 const DEFAULT_STATE_DIR = getGlobalOmcStateRoot();
 const PID_FILE_PATH = join(DEFAULT_STATE_DIR, "reply-listener.pid");
@@ -151,10 +199,16 @@ export interface ReplyListenerState {
   lastPollAt: string | null;
   telegramLastUpdateId: number | null;
   discordLastMessageId: string | null;
+  /** Discord: messages sent before this time are not routed. Set by the first poll that finds the cursor empty. */
+  discordCutoffAt?: string | null;
+  /** Telegram: messages sent before this time are not routed. Set by the first poll that finds the cursor empty. */
+  telegramCutoffAt?: string | null;
   /** Feishu cursor: create_time (ms) of the newest message handled; null until the first run sets it */
   feishuLastCreateTimeMs?: number | null;
   /** Feishu message IDs handled at feishuLastCreateTimeMs (messages in the same millisecond) */
   feishuLastMessageIds?: string[];
+  /** Feishu message IDs the realtime consumer or a history read handled, newest last and bounded: a restart does not handle them again */
+  feishuHandledMessageIds?: string[];
   messagesInjected: number;
   errors: number;
   lastError?: string;
@@ -209,11 +263,17 @@ export interface DaemonResponse {
  * Only includes allowlisted variables to prevent credential leakage.
  * @internal Exported for testing only.
  */
-export function createMinimalDaemonEnv(): NodeJS.ProcessEnv {
+export function createMinimalDaemonEnv(xEnabled = false): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = {};
   for (const key of DAEMON_ENV_ALLOWLIST) {
     if (process.env[key] !== undefined) {
       env[key] = process.env[key];
+    }
+  }
+  // The provider credentials reach the daemon only for its X agent, so only when reply.x is enabled.
+  if (xEnabled) {
+    for (const key of AGENT_CREDENTIAL_KEYS) {
+      if (process.env[key] !== undefined) env[key] = process.env[key];
     }
   }
   // Forward OMC_* env vars so the daemon can call getNotificationConfig()
@@ -323,7 +383,8 @@ export async function buildDaemonConfig(): Promise<ReplyListenerDaemonConfig | n
     if (!replyConfig) return null;
     const notifConfig = getNotificationConfig();
     const platformConfig = getReplyListenerPlatformConfig(notifConfig);
-    return { ...replyConfig, ...platformConfig };
+    const config: ReplyListenerDaemonConfig = { ...replyConfig, ...platformConfig };
+    return { ...config, routes: servedLarkRoutes(config) };
   } catch {
     return null;
   }
@@ -499,26 +560,59 @@ export function handleApprovalReply(
 ): "approved" | "denied" | null {
   const decision = parseApprovalReply(text);
   if (decision === null) return null;
+  return recordApprovalDecision(approvalRef, decision, platform) === "recorded" ? decision : null;
+}
+
+/** Whether the gate still waits for its decision: its pending artifact is listed. A gate that timed out or ended has none. */
+function approvalGateWaits(ref: NonNullable<SessionMapping["approvalRef"]>): boolean {
+  return listPendingApprovals(ref.runsRoot).some((entry) => entry.run_id === ref.runId && entry.activation_id === ref.activationId);
+}
+
+/**
+ * Whether the gate already holds its decision. remote-approval.ts keeps a decision as <run>/approvals/decisions/<activation>.json
+ * after the pending artifact is retired. Ids that are not plain names do not name a file.
+ */
+function approvalDecisionStands(ref: NonNullable<SessionMapping["approvalRef"]>): boolean {
+  // The ids are checked as writeApprovalDecision checks them: every id it accepts names its decision file
   try {
-    writeApprovalDecision(
-      approvalRef.runsRoot,
-      approvalRef.runId,
-      approvalRef.activationId,
-      decision,
-      `reply:${platform}`,
-    );
+    assertSafeContainedFileName(ref.runId);
+    assertSafeContainedFileName(ref.activationId);
+  } catch {
+    return false;
+  }
+  return existsSync(join(ref.runsRoot, ref.runId, "approvals", "decisions", `${ref.activationId}.json`));
+}
+
+/**
+ * Records a decision on an approval gate. False when the gate did not take it: a stale or cross-session ref, or a decision
+ * that already stands (the first decision stands, approved or denied). Only a recorded decision may be announced.
+ */
+/** recorded: the gate took the decision; already-decided: the gate holds one; not-recorded: any other refusal */
+type ApprovalRecordResult = "recorded" | "already-decided" | "not-recorded";
+
+function recordApprovalDecision(
+  approvalRef: NonNullable<SessionMapping["approvalRef"]>,
+  decision: ApprovalDecision,
+  platform: string,
+): ApprovalRecordResult {
+  try {
+    writeApprovalDecision(approvalRef.runsRoot, approvalRef.runId, approvalRef.activationId, decision, `reply:${platform}`);
   } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    // writeApprovalDecision refuses a second decision with "is already decided": the first decision stands
+    if (message.includes("is already decided")) {
+      log(`Approval ${decision} not recorded: run ${approvalRef.runId} activation ${approvalRef.activationId} already has a decision`);
+      return "already-decided";
+    }
     // A stale or cross-session approvalRef must never throw out of the
     // poll loop: stale entries are pruned by their 24h TTL; log and skip.
-    log(
-      `Approval reply ignored for stale ref ${approvalRef.runId}/${approvalRef.activationId}: ${error instanceof Error ? error.message : String(error)}`,
-    );
-    return null;
+    log(`Approval reply ignored for stale ref ${approvalRef.runId}/${approvalRef.activationId}: ${message}`);
+    return "not-recorded";
   }
   log(
     `Approval ${decision} recorded for run ${approvalRef.runId} activation ${approvalRef.activationId} via ${platform} reply`,
   );
-  return decision;
+  return "recorded";
 }
 
 // ============================================================================
@@ -552,6 +646,304 @@ class RateLimiter {
 // ============================================================================
 // Injection
 // ============================================================================
+
+// ============================================================================
+// Chat Routes (OMC_REPLY_ROUTES=1)
+// ============================================================================
+
+/** Routed messages wait here for their debounce; the activation then decides which texts are injected. */
+let routing: { batcher: InboundBatcher; activation: ChatActivation } | null = null;
+
+function chatRouting(): { batcher: InboundBatcher; activation: ChatActivation } {
+  if (!routing) {
+    routing = {
+      batcher: new InboundBatcher({ debounceMs: debounceMsFromEnv(), now: () => Date.now() }),
+      activation: new ChatActivation(),
+    };
+  }
+  return routing;
+}
+
+/**
+ * Hand a message that is not a reply to a registered notification to the route that covers it. Returns false when
+ * the switch is off or no route covers the message: the reply path then handles the message as before. A covering route
+ * whose session has no pane drops the message with a warning (without its text) and returns true.
+ */
+export function routeInbound(
+  message: InboundMessage,
+  config: ReplyListenerDaemonConfig,
+  cutoff: number | null,
+): boolean {
+  // A message sent before the cut is consumed without a route, so the caller advances its cursor past it.
+  if (cutoff !== null && message.sentAt !== undefined && message.sentAt < cutoff) return true;
+  if (!routesEnabled(config)) return false;
+  if (message.text === "") return false;
+  const match = resolveRoute(message, config.routes ?? [], (sessionId) => lookupBySessionId(sessionId)?.tmuxPaneId);
+  if (!match) return false;
+  if (match.paneId === null) {
+    log(`WARN: ${match.route.platform} message dropped: the session of its route has no pane (${match.route.target.session ?? ""})`);
+    return true;
+  }
+  chatRouting().batcher.push(message, match);
+  return true;
+}
+
+/** True when chat routes can route a message: the switch is on and at least one route is configured. */
+function routesEnabled(config: ReplyListenerDaemonConfig): boolean {
+  return process.env.OMC_REPLY_ROUTES === "1" && (config.routes?.length ?? 0) > 0;
+}
+
+/** The wait before the first retry of a failed identity read; each further failure doubles it, up to the maximum. */
+const IDENTITY_RETRY_MIN_MS = 30_000;
+const IDENTITY_RETRY_MAX_MS = 600_000;
+
+/** Platforms whose bot identity read is failing: the current wait and the time of the next read. A successful read removes the platform. */
+const identityOutage = new Map<string, { waitMs: number; retryAt: number }>();
+
+/**
+ * Read the bot identity that chat routes and the mention check need. A failed read returns null, so the poll goes on
+ * without the routes and replies to sessions are not affected. After a failure the identity is not read again until the
+ * wait has passed; the wait doubles with each failure up to IDENTITY_RETRY_MAX_MS, so a hanging request costs one wait
+ * instead of a delay on every poll. The failure is logged once per outage.
+ */
+async function routeIdentity<T>(platform: string, read: () => Promise<T>): Promise<T | null> {
+  const outage = identityOutage.get(platform);
+  if (outage !== undefined && Date.now() < outage.retryAt) return null;
+  try {
+    const identity = await read();
+    identityOutage.delete(platform);
+    return identity;
+  } catch (error) {
+    const waitMs = outage === undefined ? IDENTITY_RETRY_MIN_MS : Math.min(outage.waitMs * 2, IDENTITY_RETRY_MAX_MS);
+    identityOutage.set(platform, { waitMs, retryAt: Date.now() + waitMs });
+    if (outage === undefined) {
+      log(
+        `WARN: ${platform} identity unavailable, chat routes skipped until it is read: ${redactTokens(error instanceof Error ? error.message : String(error))}`,
+      );
+    }
+    return null;
+  }
+}
+
+/** @internal Exported for testing only. Forgets the cached bot identities and the outage records. */
+export function resetBotIdentitiesForTests(): void {
+  telegramBotIdentity = null;
+  discordBotUserId = null;
+  identityOutage.clear();
+}
+
+const DISCORD_EPOCH_MS = 1420070400000;
+
+/** Time a Discord snowflake was created, in epoch milliseconds: its top bits count ms since the Discord epoch. */
+function discordSentAt(id: string): number {
+  return Math.floor(Number(id) / 2 ** 22) + DISCORD_EPOCH_MS;
+}
+
+/**
+ * The time before which messages are not routed, or null when they all may be. With an empty cursor the first poll
+ * after a start reads the backlog the platform still holds, and the dedup record lives in memory only: a restart would
+ * inject those messages again. A carried cursor already starts after the backlog, so it needs no cut.
+ */
+function routeCutoff(cutoffAt: string | null | undefined): number | null {
+  if (!cutoffAt) return null;
+  return Date.parse(cutoffAt);
+}
+
+const ROUTE_PLATFORM_LABEL: Record<InboundMessage["platform"], string> = {
+  telegram: "telegram",
+  "discord-bot": "discord",
+  "slack-bot": "slack",
+  feishu: "feishu",
+};
+
+/**
+ * Inject the routed texts that are due. The activation of each conversation decides which texts go into its pane;
+ * the rate limiter applies to every injection, as it does to replies.
+ */
+export async function deliverRoutedMessages(
+  config: ReplyListenerDaemonConfig,
+  state: ReplyListenerState,
+  rateLimiter: { canProceed(): boolean },
+): Promise<void> {
+  if (!routing) return;
+  for (const batch of routing.batcher.flush()) {
+    const { route, paneId } = batch.match;
+    // routeInbound batches only matches that have a pane; the check narrows the type.
+    if (paneId === null) continue;
+    const label = ROUTE_PLATFORM_LABEL[route.platform];
+    const injectionConfig = { ...config, maxMessageLength: route.maxInjectChars };
+    // consider() decides first, so a batch that injects nothing takes no token; each injection takes one token below.
+    const texts = routing.activation.consider(batch.match, batch.messages, (text) =>
+      sanitizeReplyText(text, label, injectionConfig),
+    );
+    for (const text of texts) {
+      if (!rateLimiter.canProceed()) {
+        log(`WARN: Rate limit exceeded, dropping routed message ${batch.messages[0].messageId}`);
+        state.errors++;
+        break;
+      }
+      const success = await injectReply(paneId, text, label, injectionConfig);
+      if (success) {
+        state.messagesInjected++;
+        if (route.platform === "feishu" && route.appId !== undefined) {
+          // Not awaited: the reaction request must not hold up the other routes of this poll tick
+          void markLarkProcessing(config, route.appId, route.chat, batch.messages);
+        }
+        setImmediate(() => nameSessionPane(paneId, batch.text));
+      } else {
+        state.errors++;
+      }
+    }
+  }
+}
+
+/**
+ * Poll the X mentions of the bot account on the configured interval. A poll still running is not started again, and
+ * a failed poll is logged without the token and retried at the next interval.
+ */
+function startXPolling(x: XReplyConfig, agentCredentials: Record<string, string>): void {
+  let polling = false;
+  const poll = async (): Promise<void> => {
+    if (polling) return;
+    polling = true;
+    try {
+      await pollXMentions({
+        apiBase: "https://api.x.com",
+        botUserId: x.botUserId,
+        accessToken: x.accessToken,
+        refresh: x.refresh,
+        allowFrom: x.allowFrom,
+        dailyReadLimit: x.dailyReadLimit,
+        guests: x.guests,
+        log,
+        stateFile: join(DEFAULT_STATE_DIR, "x-poll-state.json"),
+        ownerCwd: homedir(),
+        agentCredentials,
+        claudeCommand: "claude",
+        now: () => new Date(),
+      });
+    } catch (error) {
+      log(`WARN: X poll failed: ${redactTokens(error instanceof Error ? error.message : String(error))}`);
+    } finally {
+      polling = false;
+    }
+  };
+  void poll();
+  setInterval(() => void poll(), x.pollIntervalMs);
+}
+
+/** Panes whose title was set by a routed request: only the first request of a pane names it. */
+const namedPanes = new Set<string>();
+
+/**
+ * Name a routed pane after the first sentence of its first request, at most 40 characters. A pane whose title is
+ * set to anything but the host name keeps it, so a title set by hand is never overwritten.
+ */
+function nameSessionPane(paneId: string, requestText: string): void {
+  if (namedPanes.has(paneId)) return;
+  namedPanes.add(paneId);
+  try {
+    const current = tmuxExec(["display-message", "-p", "-t", paneId, "#{pane_title}"], {
+      stripTmux: true,
+      timeout: 2000,
+    }).trim();
+    if (current !== "" && current !== hostname()) return;
+    const sentence = requestText.split(/[.!?\n]/)[0].trim();
+    const title = Array.from(sentence).slice(0, 40).join("").trim();
+    if (title === "") return;
+    tmuxExec(["select-pane", "-t", paneId, "-T", tmuxFormatEscape(title)], { stripTmux: true, timeout: 2000 });
+  } catch {
+    // The title is cosmetic: a pane that cannot be renamed keeps its name.
+  }
+}
+
+/** The Telegram bot account behind the token: replies and mentions are matched against its id and username. */
+interface TelegramBot {
+  id: string;
+  username: string;
+}
+
+let telegramBotIdentity: TelegramBot | null = null;
+
+/** GET a Telegram Bot API method; resolves with the `result` of a 2xx response. */
+function telegramGet(path: string): Promise<any> {
+  return new Promise((resolve, reject) => {
+    const req = httpsRequest(
+      {
+        hostname: "api.telegram.org",
+        path,
+        method: "GET",
+        family: 4, // Force IPv4
+        timeout: 10000,
+      },
+      (res) => {
+        const chunks: Buffer[] = [];
+        res.on("data", (chunk: Buffer) => chunks.push(chunk));
+        res.on("end", () => {
+          try {
+            const body = JSON.parse(Buffer.concat(chunks).toString("utf-8"));
+            if (res.statusCode && res.statusCode >= 200 && res.statusCode < 300) {
+              resolve(body.result);
+            } else {
+              reject(new Error(`HTTP ${res.statusCode}`));
+            }
+          } catch (e) {
+            reject(e);
+          }
+        });
+      },
+    );
+
+    req.on("error", reject);
+    req.on("timeout", () => {
+      req.destroy();
+      reject(new Error("Request timeout"));
+    });
+
+    req.end();
+  });
+}
+
+/** The bot account behind the token, read once with getMe. A failed read throws; the poll retries at the next interval. */
+async function telegramBotAccount(token: string): Promise<TelegramBot> {
+  if (telegramBotIdentity !== null) return telegramBotIdentity;
+  const me = await telegramGet(`/bot${token}/getMe`);
+  if (typeof me?.id !== "number" || typeof me.username !== "string") {
+    throw new Error("Telegram getMe returned no bot identity");
+  }
+  const bot: TelegramBot = { id: String(me.id), username: me.username };
+  telegramBotIdentity = bot;
+  return bot;
+}
+
+/** A message names the bot when it has an @username mention of the bot or a text mention of its account. */
+function telegramMentionsBot(msg: any, bot: TelegramBot): boolean {
+  const text: string = msg.text ?? "";
+  const mention = `@${bot.username}`.toLowerCase();
+  return (msg.entities ?? []).some((entity: any) =>
+    entity.type === "mention"
+      ? text.slice(entity.offset, entity.offset + entity.length).toLowerCase() === mention
+      : entity.type === "text_mention" && String(entity.user?.id) === bot.id,
+  );
+}
+
+function telegramInbound(msg: any, bot: TelegramBot): InboundMessage {
+  const sender = msg.from ?? {};
+  const repliedToId = msg.reply_to_message?.from?.id;
+  return {
+    platform: "telegram",
+    chat: String(msg.chat.id),
+    thread: msg.message_thread_id === undefined ? undefined : String(msg.message_thread_id),
+    senderId: String(sender.id ?? ""),
+    sender: String(sender.username ?? sender.first_name ?? sender.id ?? ""),
+    messageId: String(msg.message_id),
+    text: msg.text ?? "",
+    // Only a reply to a message of this bot account counts as a mention; replies to other bots do not.
+    replyToBot: repliedToId !== undefined && String(repliedToId) === bot.id,
+    mentionsBot: telegramMentionsBot(msg, bot),
+    sentAt: msg.date === undefined ? undefined : msg.date * 1000,
+  };
+}
 
 /**
  * Inject reply text into a tmux pane after verification and sanitization.
@@ -902,13 +1294,29 @@ async function injectReply(
 // Discord Polling
 // ============================================================================
 
+/** The Discord bot account behind the token, read once from /users/@me. Replies are matched against its id. */
+let discordBotUserId: string | null = null;
+
+async function discordBotAccountId(token: string): Promise<string> {
+  if (discordBotUserId !== null) return discordBotUserId;
+  const response = await fetch("https://discord.com/api/v10/users/@me", {
+    headers: { Authorization: `Bot ${token}` },
+    signal: AbortSignal.timeout(10000),
+  });
+  if (!response.ok) throw new Error(`Discord users/@me failed: HTTP ${response.status}`);
+  const me = (await response.json()) as { id?: unknown };
+  if (typeof me.id !== "string") throw new Error("Discord users/@me returned no bot id");
+  discordBotUserId = me.id;
+  return me.id;
+}
+
 /** Track when to back off Discord polling due to rate limits */
 let discordBackoffUntil = 0;
 
 /**
  * Poll Discord for new replies and inject them.
  */
-async function pollDiscord(
+export async function pollDiscord(
   config: ReplyListenerDaemonConfig,
   state: ReplyListenerState,
   rateLimiter: RateLimiter,
@@ -927,7 +1335,14 @@ async function pollDiscord(
     return;
   }
 
+  // Captured after the check above: a closure does not keep the narrowing of a property.
+  const botToken = config.discordBotToken;
+
   try {
+    // The bot identity is read only for the routes; without it the routes are skipped and the replies go on.
+    const botId = routesEnabled(config)
+      ? await routeIdentity("discord", () => discordBotAccountId(botToken))
+      : null;
     const after = state.discordLastMessageId
       ? `?after=${state.discordLastMessageId}&limit=10`
       : "?limit=10";
@@ -959,9 +1374,11 @@ async function pollDiscord(
 
     const messages = (await response.json()) as Array<{
       id: string;
-      author: { id: string };
+      author: { id: string; username?: string };
       content: string;
       message_reference?: { message_id: string };
+      referenced_message?: { author: { id: string; bot?: boolean } } | null;
+      mentions?: Array<{ id: string }>;
     }>;
 
     if (!Array.isArray(messages) || messages.length === 0) return;
@@ -969,7 +1386,40 @@ async function pollDiscord(
     // Process messages in chronological order (oldest first; Discord returns newest first)
     const sorted = [...messages].reverse();
 
+    // The cutoff is set once, by the first poll that finds the cursor empty, and kept for every later page and poll.
+    if (state.discordLastMessageId === null && state.discordCutoffAt === undefined) state.discordCutoffAt = state.startedAt;
+    const cutoff = routeCutoff(state.discordCutoffAt);
     for (const msg of sorted) {
+      // Chat routes: a message that is not a reply to a registered notification goes to the route that covers it
+      const repliedTo = msg.message_reference?.message_id
+        ? lookupByMessageId("discord-bot", msg.message_reference.message_id)
+        : null;
+      if (
+        !repliedTo &&
+        botId !== null &&
+        routeInbound(
+          {
+            platform: "discord-bot",
+            chat: config.discordChannelId ?? "",
+            senderId: msg.author.id,
+            sender: msg.author.username ?? msg.author.id,
+            messageId: msg.id,
+            text: msg.content,
+            // Only a reply to a message of this bot account counts as a mention; replies to other bots do not.
+            replyToBot: msg.referenced_message?.author.id === botId,
+            // A mention is a user entry of the message whose id is this bot account (Discord's `mentions` array).
+            mentionsBot: botId !== null && (msg.mentions ?? []).some((user) => user.id === botId),
+            sentAt: discordSentAt(msg.id),
+          },
+          config,
+          cutoff,
+        )
+      ) {
+        state.discordLastMessageId = msg.id;
+        writeDaemonState(state);
+        continue;
+      }
+
       // Filter: message has message_reference (it's a reply)
       if (!msg.message_reference?.message_id) {
         // Still advance the offset
@@ -1115,7 +1565,7 @@ async function pollDiscord(
  * Poll Telegram for new replies and inject them.
  * Uses httpsRequest with family:4 to match sendTelegram() pattern.
  */
-async function pollTelegram(
+export async function pollTelegram(
   config: ReplyListenerDaemonConfig,
   state: ReplyListenerState,
   rateLimiter: RateLimiter,
@@ -1124,56 +1574,38 @@ async function pollTelegram(
     return;
   }
 
+  // Captured after the check above: a closure does not keep the narrowing of a property.
+  const botToken = config.telegramBotToken;
+
   try {
     const offset = state.telegramLastUpdateId
       ? state.telegramLastUpdateId + 1
       : 0;
     const path = `/bot${config.telegramBotToken}/getUpdates?offset=${offset}&timeout=0`;
 
-    const updates = await new Promise<any[]>((resolve, reject) => {
-      const req = httpsRequest(
-        {
-          hostname: "api.telegram.org",
-          path,
-          method: "GET",
-          family: 4, // Force IPv4
-          timeout: 10000,
-        },
-        (res) => {
-          const chunks: Buffer[] = [];
-          res.on("data", (chunk: Buffer) => chunks.push(chunk));
-          res.on("end", () => {
-            try {
-              const body = JSON.parse(Buffer.concat(chunks).toString("utf-8"));
-              if (
-                res.statusCode &&
-                res.statusCode >= 200 &&
-                res.statusCode < 300
-              ) {
-                resolve(body.result || []);
-              } else {
-                reject(new Error(`HTTP ${res.statusCode}`));
-              }
-            } catch (e) {
-              reject(e);
-            }
-          });
-        },
-      );
+    const updates: any[] = (await telegramGet(path)) || [];
+    // The bot identity is read only for the routes and the mention check; without it they are skipped and the replies go on.
+    const bot = routesEnabled(config)
+      ? await routeIdentity("telegram", () => telegramBotAccount(botToken))
+      : null;
 
-      req.on("error", reject);
-      req.on("timeout", () => {
-        req.destroy();
-        reject(new Error("Request timeout"));
-      });
-
-      req.end();
-    });
-
+    // The cutoff is set once, by the first poll that finds the cursor empty, and kept for every later page and poll.
+    if (state.telegramLastUpdateId === null && state.telegramCutoffAt === undefined) state.telegramCutoffAt = state.startedAt;
+    const cutoff = routeCutoff(state.telegramCutoffAt);
     for (const update of updates) {
       const msg = update.message;
       if (!msg) {
         // Always advance offset even for non-message updates
+        state.telegramLastUpdateId = update.update_id;
+        writeDaemonState(state);
+        continue;
+      }
+
+      // Chat routes: a message that is not a reply to a registered notification goes to the route that covers it
+      const repliedTo = msg.reply_to_message?.message_id
+        ? lookupByMessageId("telegram", String(msg.reply_to_message.message_id))
+        : null;
+      if (bot !== null && !repliedTo && routeInbound(telegramInbound(msg, bot), config, cutoff)) {
         state.telegramLastUpdateId = update.update_id;
         writeDaemonState(state);
         continue;
@@ -1379,37 +1811,123 @@ export async function pollFeishu(
     return;
   }
 
-  // Fail-closed: with no authorized sender nothing is read
-  if ((config.authorizedFeishuOpenIds ?? []).length === 0) {
+  // Fail-closed: with no authorized sender and no Lark route nothing is read; a route names its own senders
+  const routed = process.env.OMC_REPLY_ROUTES === "1" && (config.routes ?? []).some((route) => route.platform === "feishu");
+  if ((config.authorizedFeishuOpenIds ?? []).length === 0 && !routed) {
     return;
   }
 
-  const target: FeishuTarget = {
+  // While the realtime consumer runs, its events deliver the messages at once and the history is read every LARK_HISTORY_LIVE_READ_MS
+  if ((larkRealtime?.running() ?? false) && Date.now() - lastHistoryReadAt < LARK_HISTORY_LIVE_READ_MS) return;
+
+  await readHistory(config, state, rateLimiter, {
     appId: feishuAppId,
     appSecret: feishuAppSecret,
     chatId: feishuChatId,
     domain: config.feishuDomain ?? "feishu",
-  };
+  });
+}
 
+/**
+ * The history reads of the daemon run one after the other: each reads the cursor the previous one left, so two reads never
+ * hand the same message twice. Only the reads move the cursor; the realtime consumer does not.
+ */
+let historyReads: Promise<boolean> = Promise.resolve(true);
+/** The read that waits in the chain and has not started: a request meanwhile gets this read, so events that come together read once */
+let historyReadWaiting: Promise<boolean> | null = null;
+/** When the last history read started; while the realtime consumer runs, the history is read this often */
+let lastHistoryReadAt = 0;
+const LARK_HISTORY_LIVE_READ_MS = 30_000;
+/** A history read with no progress (no page and no handled message) for this time is given up, so a hung request does not hold the reads behind it */
+const HISTORY_READ_TIMEOUT_MS = 20_000;
+
+function readHistory(
+  config: ReplyListenerDaemonConfig,
+  state: ReplyListenerState,
+  rateLimiter: RateLimiter,
+  target: FeishuTarget,
+): Promise<boolean> {
+  if (historyReadWaiting !== null) return historyReadWaiting;
+  const read = historyReads.then(() => {
+    historyReadWaiting = null;
+    lastHistoryReadAt = Date.now();
+    return readHistoryWithLimit(config, state, rateLimiter, target);
+  });
+  historyReadWaiting = read;
+  historyReads = read;
+  return read;
+}
+
+/** What a history read tells its time limit: abandoned is set once the limit has given the read up */
+interface HistoryAttempt {
+  abandoned: boolean;
+  /** A page was fetched or a message was handled: the time limit starts again */
+  progressed(): void;
+}
+
+/**
+ * One history read, given up with false when it goes HISTORY_READ_TIMEOUT_MS without progress. A given-up read takes no more
+ * messages. The limit counts from the last page or handled message, so a long backlog that keeps moving is not cut off.
+ */
+function readHistoryWithLimit(
+  config: ReplyListenerDaemonConfig,
+  state: ReplyListenerState,
+  rateLimiter: RateLimiter,
+  target: FeishuTarget,
+): Promise<boolean> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let finish: (completed: boolean) => void = () => undefined;
+  const limit = new Promise<boolean>((resolve) => {
+    finish = resolve;
+  });
+  const attempt: HistoryAttempt = {
+    abandoned: false,
+    progressed: () => {
+      if (attempt.abandoned) return;
+      clearTimeout(timer);
+      timer = setTimeout(() => {
+        attempt.abandoned = true;
+        state.errors++;
+        log(`WARN: Feishu history read made no progress for ${HISTORY_READ_TIMEOUT_MS} ms; the next read goes on`);
+        finish(false);
+      }, HISTORY_READ_TIMEOUT_MS);
+    },
+  };
+  attempt.progressed();
+  return Promise.race([readFeishuHistory(config, state, rateLimiter, target, attempt), limit]).finally(() => clearTimeout(timer));
+}
+
+/** Reads the chat from the saved cursor and hands each new message to its handler. The first run only sets the cursor. */
+async function readFeishuHistory(
+  config: ReplyListenerDaemonConfig,
+  state: ReplyListenerState,
+  rateLimiter: RateLimiter,
+  target: FeishuTarget,
+  attempt: HistoryAttempt,
+): Promise<boolean> {
   try {
     const cursorMs = state.feishuLastCreateTimeMs;
     if (cursorMs == null) {
       state.feishuLastCreateTimeMs = Date.now();
       state.feishuLastMessageIds = [];
       writeDaemonState(state);
-      return;
+      return true;
     }
 
-    const messages = await fetchFeishuMessages(target, Math.floor(cursorMs / 1000));
+    // Without the bot's open_id no mention can be checked: the cursor waits until Lark answers, and the next read tries again
+    if ((await botOpenIdOf(target)) === undefined) throw new Error("the bot open_id is not known yet");
+    const messages = await fetchFeishuMessages(target, Math.floor(cursorMs / 1000), attempt);
 
     let cursor = cursorMs;
     let seenIds = state.feishuLastMessageIds ?? [];
     for (const msg of messages) {
+      // A read given up at its limit takes no more messages: the next read takes them from the cursor it left
+      if (attempt.abandoned) return false;
       const createMs = Number(msg.create_time);
       if (!Number.isFinite(createMs)) continue;
       if (createMs < cursor || (createMs === cursor && seenIds.includes(msg.message_id))) continue;
 
-      // AT-MOST-ONCE: the cursor is saved before the message is acted on
+      // AT-MOST-ONCE: the cursor is saved before the message is acted on, whether or not it is handled now
       if (createMs > cursor) {
         cursor = createMs;
         seenIds = [msg.message_id];
@@ -1420,14 +1938,20 @@ export async function pollFeishu(
       state.feishuLastMessageIds = seenIds;
       writeDaemonState(state);
 
-      await handleFeishuMessage(msg, config, target, state, rateLimiter);
+      // The realtime consumer or an earlier read took this message: it is not handled again
+      if (isHandledFeishuMessage(state, msg.message_id)) continue;
+      markHandledFeishuMessage(state, msg.message_id);
+      await handleInOrder(state, () => handleFeishuMessage(msg, config, target, state, rateLimiter));
+      attempt.progressed();
     }
+    return true;
   } catch (error) {
     state.errors++;
     state.lastError = redactTokens(
       error instanceof Error ? error.message : String(error),
     );
     log(`Feishu polling error: ${state.lastError}`);
+    return false;
   }
 }
 
@@ -1438,6 +1962,7 @@ export async function pollFeishu(
 async function fetchFeishuMessages(
   target: FeishuTarget,
   startTimeSec: number,
+  attempt: HistoryAttempt,
 ): Promise<FeishuMessage[]> {
   const readAll = async (): Promise<FeishuMessage[]> => {
     const token = await getTenantToken({
@@ -1458,6 +1983,7 @@ async function fetchFeishuMessages(
         token,
       });
       messages.push(...page.items);
+      attempt.progressed();
       pageToken = page.hasMore ? page.pageToken : undefined;
     } while (pageToken);
     return messages;
@@ -1472,8 +1998,246 @@ async function fetchFeishuMessages(
   }
 }
 
+/** Whether the consumer or a history read already handled the message */
+function isHandledFeishuMessage(state: ReplyListenerState, messageId: string): boolean {
+  return state.feishuHandledMessageIds?.includes(messageId) ?? false;
+}
+
+/** Marks a message handled before its handler runs, and saves the mark: a restart does not handle it again */
+function markHandledFeishuMessage(state: ReplyListenerState, messageId: string): void {
+  state.feishuHandledMessageIds = [...(state.feishuHandledMessageIds ?? []), messageId].slice(-HANDLED_FEISHU_MESSAGE_LIMIT);
+  writeDaemonState(state);
+}
+
+/** The handlers of the Feishu messages run one at a time, in the order the messages were taken */
+let feishuHandling: Promise<void> = Promise.resolve();
+/** Messages taken from the consumer or a history read whose handler has not finished */
+let feishuQueued = 0;
+
+/** Runs a handler after the handlers taken before it; a failure is counted and logged, and the next handler still runs */
+function handleInOrder(state: ReplyListenerState, handler: () => Promise<void>): Promise<void> {
+  feishuQueued++;
+  const run = feishuHandling
+    .then(handler)
+    .catch((error: unknown) => {
+      state.errors++;
+      log(`WARN: Lark event failed: ${redactTokens(error instanceof Error ? error.message : String(error))}`);
+    })
+    .finally(() => {
+      feishuQueued--;
+    });
+  feishuHandling = run;
+  return run;
+}
+
+/** The realtime consumer of the assistant app; while it runs, pollFeishu reads the history less often */
+let larkRealtime: LarkConsumerSupervisor | null = null;
+/** The consumer of the approval card clicks, stopped with the message consumer */
+let larkCardConsumer: LarkConsumerSupervisor | null = null;
+/** A consumer that exits without being stopped starts again after 1 s, 2 s, 4 s ... up to one minute */
+const LARK_RESTART_BASE_MS = 1_000;
+const LARK_RESTART_MAX_MS = 60_000;
+
+/** A lark-cli consumer that is started again when it exits, until it is stopped */
+interface LarkConsumerSupervisor {
+  /** Whether a consumer process is running now; false while the supervisor waits to start it again */
+  running(): boolean;
+  stop(): void;
+}
+
+/**
+ * Keeps one `lark-cli event consume <key>` process running. An exit that is not a stop starts it again after a pause that
+ * grows with each quick exit. Its stderr goes to the log with the app secret removed.
+ */
+function superviseLarkConsumer(options: {
+  label: string;
+  args: string[];
+  secret: string;
+  onEvent: (event: unknown) => void;
+}): LarkConsumerSupervisor {
+  let stopped = false;
+  let failures = 0;
+  let current: LarkConsumerHandle | null = null;
+  let restart: ReturnType<typeof setTimeout> | undefined;
+  const redact = (text: string): string => {
+    const clean = redactTokens(text);
+    return options.secret === "" ? clean : clean.split(options.secret).join("[redacted]");
+  };
+  const start = (): void => {
+    const startedAt = Date.now();
+    const handle: LarkConsumerHandle = startLarkEventConsumer({
+      command: process.env.OMC_LARK_CLI?.trim() || "lark-cli",
+      args: options.args,
+      onEvent: options.onEvent,
+      onError: (error) => log(`WARN: lark-cli ${options.label}: ${redact(error instanceof Error ? error.message : String(error))}`),
+      onStderr: (line) => log(`lark-cli ${options.label} stderr: ${redact(line)}`),
+    });
+    current = handle;
+    void handle.closed.then((code) => {
+      current = null;
+      if (stopped) return;
+      // A consumer that ran for a minute counts as healthy: its next exit starts the pauses again
+      failures = Date.now() - startedAt >= LARK_RESTART_MAX_MS ? 1 : failures + 1;
+      const pauseMs = Math.min(LARK_RESTART_BASE_MS * 2 ** (failures - 1), LARK_RESTART_MAX_MS);
+      log(`lark-cli ${options.label} exited with code ${code}; starting it again in ${pauseMs} ms`);
+      restartAfter(pauseMs);
+    });
+  };
+  const restartAfter = (pauseMs: number): void => {
+    restart = setTimeout(() => {
+      restart = undefined;
+      start();
+    }, pauseMs);
+  };
+  start();
+  return {
+    running: () => current !== null,
+    stop: () => {
+      stopped = true;
+      clearTimeout(restart);
+      current?.stop();
+    },
+  };
+}
+
+/** Realtime events taken while this many messages wait for their handler are left to the history read */
+const LARK_CONSUME_CAPACITY = 64;
+/** Message ids kept as handled in the daemon state */
+const HANDLED_FEISHU_MESSAGE_LIMIT = 500;
+
+/**
+ * Start `lark-cli event consume im.message.receive_v1` for the assistant app instead of polling it. It needs
+ * OMC_FEISHU_PROVIDER=1, OMC_FEISHU_CONSUME=1 and the Feishu chat; OMC_LARK_CLI names the binary (default lark-cli).
+ * Each event goes to the same handler as a polled message, so the route and the inbox treat both alike.
+ *
+ * @internal Exported for testing only.
+ */
+export async function startLarkRealtime(config: ReplyListenerDaemonConfig, state: ReplyListenerState, rateLimiter: RateLimiter): Promise<void> {
+  if (larkRealtime !== null || !larkProviderEnabled(process.env) || process.env.OMC_FEISHU_CONSUME !== "1") return;
+  if (!config.feishuAppId || !config.feishuAppSecret || !config.feishuChatId) return;
+  const target: FeishuTarget = {
+    appId: config.feishuAppId,
+    appSecret: config.feishuAppSecret,
+    chatId: config.feishuChatId,
+    domain: config.feishuDomain ?? "feishu",
+  };
+  // The consumer runs at once. A message is handled once, whichever of the event and the history read takes it first;
+  // the history read that each event asks for takes the messages the events miss
+  larkRealtime = superviseLarkConsumer({
+    label: "message consumer",
+    args: ["event", "consume", "im.message.receive_v1"],
+    secret: target.appSecret,
+    onEvent: (event) => {
+      const msg = feishuMessageFromEvent(event);
+      if (!msg || msg.chat_id !== target.chatId) return;
+      // Until the bot's open_id is known no mention can be checked: the event is left to the history read, which waits for it
+      if (botOpenIds.has(target.appId) && !isHandledFeishuMessage(state, msg.message_id)) {
+        if (feishuQueued < LARK_CONSUME_CAPACITY) {
+          markHandledFeishuMessage(state, msg.message_id);
+          void handleInOrder(state, () => handleFeishuMessage(msg, config, target, state, rateLimiter));
+        } else {
+          log(`WARN: Lark event queue full; message ${msg.message_id} is read from the history`);
+        }
+      }
+      void readHistory(config, state, rateLimiter, target);
+    },
+  });
+  void readHistory(config, state, rateLimiter, target);
+
+  // Approval cards: a click is a card.action.trigger line of its own consumer. The card record names the app that sent
+  // the card, and Feishu delivers a click only to that app, so a click of another app's card is ignored.
+  larkCardConsumer = superviseLarkConsumer({
+    label: "card consumer",
+    args: ["event", "consume", "card.action.trigger"],
+    secret: target.appSecret,
+    onEvent: (event) => {
+      // Set when the gate already holds a decision: the card is then replaced by one without buttons. Set when the gate no
+      // longer waits and holds none: the card then says that nothing was recorded
+      let decidedBefore = false;
+      let closedWithoutDecision = false;
+      const outcome = handleCardAction(event, {
+        stateDir: getGlobalOmcStateRoot(),
+        appId: target.appId,
+        nowMs: Date.now(),
+        decide: (ref, decision) => {
+          // A gate that is not waiting any more (its time limit passed, or its run ended) takes no decision: the click changes nothing
+          if (!approvalGateWaits(ref)) {
+            log(`Lark card click ignored: approval ${ref.runId}/${ref.activationId} is no longer waiting`);
+            if (approvalDecisionStands(ref)) decidedBefore = true;
+            else closedWithoutDecision = true;
+            return false;
+          }
+          const result = recordApprovalDecision(ref, decision, "feishu-card");
+          decidedBefore = result === "already-decided";
+          return result === "recorded";
+        },
+      });
+      if (outcome.status === "decided") {
+        log(`Approval ${outcome.decision} from a Lark card`);
+        void finishLarkCard(target, outcome.messageId, outcome.decision);
+      } else if (decidedBefore) {
+        log("Lark card click ignored: the gate already has a decision");
+        // handleCardAction checked the card before it asked the gate, so the click's message id is a card of this app
+        void finishLarkGateCard(target, String((event as { message_id?: unknown }).message_id), patchDecidedElsewhereCard);
+      } else if (closedWithoutDecision) {
+        void finishLarkGateCard(target, String((event as { message_id?: unknown }).message_id), patchGateClosedCard);
+      } else {
+        log(`Lark card click ignored: ${outcome.reason}`);
+      }
+    },
+  });
+}
+
+/** Stops the realtime consumers of the assistant app; the daemon calls it on shutdown. */
+export function stopLarkRealtime(): void {
+  larkRealtime?.stop();
+  larkRealtime = null;
+  larkCardConsumer?.stop();
+  larkCardConsumer = null;
+}
+
+/** Replaces the decided approval card by its result card; the readback is logged, not retried. */
+async function finishLarkCard(target: FeishuTarget, messageId: string, decision: ApprovalDecision): Promise<void> {
+  try {
+    const token = await getTenantToken({ fetch, appId: target.appId, appSecret: target.appSecret, domain: target.domain, now: Date.now() });
+    const verified = await patchResultCard({ domain: target.domain, token, messageId, decision });
+    if (!verified) log("WARN: Lark result card did not read back");
+  } catch (error) {
+    log(`WARN: Lark result card failed: ${redactTokens(error instanceof Error ? error.message : String(error))}`);
+  }
+}
+
+/** Replaces the card of a gate that holds no pending decision by a card without buttons; `patch` picks the card. The readback is logged only. */
+async function finishLarkGateCard(
+  target: FeishuTarget,
+  messageId: string,
+  patch: (options: { domain: FeishuDomain; token: string; messageId: string }) => Promise<boolean>,
+): Promise<void> {
+  try {
+    const token = await getTenantToken({ fetch, appId: target.appId, appSecret: target.appSecret, domain: target.domain, now: Date.now() });
+    const verified = await patch({ domain: target.domain, token, messageId });
+    if (!verified) log("WARN: Lark closed card did not read back");
+  } catch (error) {
+    log(`WARN: Lark closed card failed: ${redactTokens(error instanceof Error ? error.message : String(error))}`);
+  }
+}
+
+/** Tells the chat the outcome of a reply to a gate that no longer waits: no decision was recorded, or the one that stands is kept */
+async function sendGateNotice(target: FeishuTarget, text: string): Promise<void> {
+  try {
+    const token = await getTenantToken({ fetch, appId: target.appId, appSecret: target.appSecret, domain: target.domain, now: Date.now() });
+    await sendFeishuText({ domain: target.domain, chatId: target.chatId, text, token });
+  } catch (error) {
+    if (error instanceof FeishuApiError && error.invalidToken) invalidateTenantToken(target.appId, target.domain);
+    log(`WARN: Failed to send the gate notice: ${redactTokens(error instanceof Error ? error.message : String(error))}`);
+  }
+}
+
 /** Confirmation text sent to the Feishu chat after a reply was injected */
 const FEISHU_INJECTED_CONFIRMATION = "Injected into Claude Code session.";
+
+/** The text of a reply to a gate that no longer waits while its decision stands: the reply changed nothing, the decision is kept */
+const DECISION_STANDS_TEXT = "The gate already has a recorded decision, so this reply changed nothing.";
 
 /** The text of a Feishu text message without the `@_user_N` placeholders of mentions; null when it is not text. */
 function parseFeishuText(content: string | undefined): string | null {
@@ -1489,6 +2253,171 @@ function parseFeishuText(content: string | undefined): string | null {
   return text.replace(/@_user_\d+/g, "").trim();
 }
 
+/**
+ * Hand a Lark message to the chat route of its app and chat. A reply to a message the bot sent counts as a mention only
+ * after the parent is read and its sender is the app itself. Replies to registered notifications are not routed.
+ */
+async function routeFeishuMessage(
+  msg: FeishuMessage,
+  config: ReplyListenerDaemonConfig,
+  target: FeishuTarget,
+): Promise<boolean> {
+  if (process.env.OMC_REPLY_ROUTES !== "1" || msg.msg_type !== "text") return false;
+  if (msg.parent_id && lookupByMessageId("feishu", msg.parent_id)) return false;
+  const text = parseFeishuText(msg.body?.content);
+  const senderId = msg.sender?.id;
+  if (!text || !senderId) return false;
+
+  const message: InboundMessage = {
+    platform: "feishu",
+    appId: target.appId,
+    chat: msg.chat_id,
+    senderId,
+    sender: senderId,
+    messageId: msg.message_id,
+    text,
+    mentionsBot: mentionsOpenId(msg.mentions, await botOpenIdOf(target)),
+  };
+  const candidates = (config.routes ?? []).filter((route) => route.platform === "feishu");
+  // A reply that does not mention the bot is read against its parent: a reply to the bot's own message counts as a mention
+  if (!msg.parent_id || message.mentionsBot || candidates.length === 0) {
+    return routeLark(message, msg, config);
+  }
+  const replyToBot = await isReplyToBot(target, msg.parent_id).catch((error: unknown) => {
+    log(`WARN: Lark parent read failed: ${redactTokens(error instanceof Error ? error.message : String(error))}`);
+    return false;
+  });
+  return routeLark({ ...message, replyToBot }, msg, config);
+}
+
+/** Whether the parent message was sent by the bot. A rejected token is refreshed and the read is repeated once. */
+async function isReplyToBot(target: FeishuTarget, parentId: string): Promise<boolean> {
+  const readParent = async () => {
+    const token = await getTenantToken({ fetch, appId: target.appId, appSecret: target.appSecret, domain: target.domain, now: Date.now() });
+    return readFeishuMessage({ domain: target.domain, messageId: parentId, token });
+  };
+  let parent: Awaited<ReturnType<typeof readParent>>;
+  try {
+    parent = await readParent();
+  } catch (error) {
+    if (!(error instanceof FeishuApiError) || !error.invalidToken) throw error;
+    invalidateTenantToken(target.appId, target.domain);
+    parent = await readParent();
+  }
+  return parent?.senderId === target.appId;
+}
+
+/**
+ * Queue a Lark message for its route. With OMC_FEISHU_PROVIDER=1 the event is written to the owner inbox first; a failed
+ * write throws, so the message is not injected without its inbox record.
+ */
+function routeLark(message: InboundMessage, msg: FeishuMessage, config: ReplyListenerDaemonConfig): boolean {
+  const match = resolveRoute(message, config.routes ?? [], (sessionId) => lookupBySessionId(sessionId)?.tmuxPaneId);
+  if (!match) return false;
+  // A route whose session has no pane is dropped by routeInbound. It is not captured here: a captured item would stay in the inbox.
+  if (match.paneId !== null && larkProviderEnabled(process.env) && message.appId !== undefined) {
+    const captured = captureItem(getGlobalOmcStateRoot(), {
+      kind: "message",
+      messageId: msg.message_id,
+      route: larkRouteName(message.appId, message.chat),
+      chatId: message.chat,
+      senderId: message.senderId,
+      text: message.text,
+      createTimeMs: Number(msg.create_time),
+    });
+    // An item already in the inbox was routed before, so a redelivery is not injected a second time. A catch-up that only
+    // captured the item left it captured: the daemon injects it now and marks it processing
+    if (!captured && readItem(getGlobalOmcStateRoot(), larkRouteName(message.appId, message.chat), msg.message_id)?.state !== "captured") {
+      return true;
+    }
+  }
+  return routeInbound(message, config, null);
+}
+
+/**
+ * Marks the messages of a Lark batch that was injected as processing, then adds a reaction to each. The local mark comes
+ * first, so a failed token read leaves no injected message in "captured". Failures are logged only.
+ */
+async function markLarkProcessing(config: ReplyListenerDaemonConfig, appId: string, chat: string, messages: InboundMessage[]): Promise<void> {
+  if (!larkProviderEnabled(process.env)) return;
+  const route = larkRouteName(appId, chat);
+  try {
+    for (const message of messages) markProcessing(getGlobalOmcStateRoot(), route, message.messageId);
+  } catch (error) {
+    log(`WARN: Lark inbox update failed: ${redactTokens(error instanceof Error ? error.message : String(error))}`);
+  }
+  if (!config.feishuAppId || !config.feishuAppSecret) return;
+  const domain = config.feishuDomain ?? "feishu";
+  try {
+    const token = await getTenantToken({ fetch, appId: config.feishuAppId, appSecret: config.feishuAppSecret, domain, now: Date.now() });
+    for (const message of messages) {
+      await reactProcessing({ domain, messageId: message.messageId, token }).catch((error) => {
+        log(`WARN: Lark reaction failed: ${redactTokens(error instanceof Error ? error.message : String(error))}`);
+      });
+    }
+  } catch (error) {
+    log(`WARN: Lark reaction failed: ${redactTokens(error instanceof Error ? error.message : String(error))}`);
+  }
+}
+
+const LARK_OPEN_BASE: Record<FeishuDomain, string> = {
+  feishu: "https://open.feishu.cn",
+  lark: "https://open.larksuite.com",
+};
+/** Time limit of one Lark request that the daemon waits for before it tries again at the next read */
+const LARK_REQUEST_TIMEOUT_MS = 10_000;
+/** The open_id of the bot, read once per app. Undefined when Lark does not answer: then no mention addresses the bot. */
+const botOpenIds = new Map<string, string>();
+async function botOpenIdOf(target: FeishuTarget): Promise<string | undefined> {
+  const known = botOpenIds.get(target.appId);
+  if (known !== undefined) return known;
+  try {
+    const token = await getTenantToken({ fetch, appId: target.appId, appSecret: target.appSecret, domain: target.domain, now: Date.now() });
+    const response = await fetch(`${LARK_OPEN_BASE[target.domain]}/open-apis/bot/v3/info`, {
+      headers: { Authorization: `Bearer ${token}` },
+      signal: AbortSignal.timeout(LARK_REQUEST_TIMEOUT_MS),
+    });
+    const body = (await response.json()) as { code?: unknown; bot?: { open_id?: unknown } };
+    const openId = body.bot?.open_id;
+    if (body.code !== 0 || typeof openId !== "string") {
+      // A rejected token is fetched again at the next read
+      invalidateTenantToken(target.appId, target.domain);
+      throw new Error(`no bot open_id (code ${String(body.code)})`);
+    }
+    botOpenIds.set(target.appId, openId);
+    return openId;
+  } catch (error) {
+    log(`WARN: Lark bot info failed: ${redactTokens(error instanceof Error ? error.message : String(error))}`);
+    return undefined;
+  }
+}
+
+/** Whether a Lark mention list names the bot. A realtime line gives the id as text, the history as an {open_id} object. */
+function mentionsOpenId(mentions: unknown[] | undefined, openId: string | undefined): boolean {
+  if (openId === undefined) return false;
+  return (mentions ?? []).some((mention) => {
+    const id = (mention as { id?: unknown } | null)?.id;
+    return id === openId || (typeof id === "object" && id !== null && (id as { open_id?: unknown }).open_id === openId);
+  });
+}
+
+/**
+ * The Lark routes the daemon can serve: a route reads one chat through the app the daemon runs (OMC_FEISHU_APP_ID and
+ * OMC_FEISHU_CHAT_ID). Any other Lark route is dropped with a message instead of waiting silently.
+ *
+ * @internal Exported for testing only.
+ */
+export function servedLarkRoutes(config: ReplyListenerDaemonConfig): ReplyListenerDaemonConfig["routes"] {
+  return config.routes?.filter((route) => {
+    if (route.platform !== "feishu") return true;
+    const served = route.appId === config.feishuAppId && route.chat === config.feishuChatId;
+    if (!served) {
+      log(`WARN: Lark route for chat ${route.chat} of app ${route.appId ?? "-"} is dropped: the daemon reads chat ${config.feishuChatId ?? "-"} of app ${config.feishuAppId ?? "-"}`);
+    }
+    return served;
+  });
+}
+
 async function handleFeishuMessage(
   msg: FeishuMessage,
   config: ReplyListenerDaemonConfig,
@@ -1496,13 +2425,15 @@ async function handleFeishuMessage(
   state: ReplyListenerState,
   rateLimiter: RateLimiter,
 ): Promise<void> {
+  if (await routeFeishuMessage(msg, config, target)) return;
+
   const senderId = msg.sender?.id;
   if (!senderId || !(config.authorizedFeishuOpenIds ?? []).includes(senderId)) {
     return;
   }
 
-  // Only messages that mention the bot are taken (see pollFeishu)
-  if (!Array.isArray(msg.mentions) || msg.mentions.length === 0) {
+  // Only messages that mention the bot are taken (see pollFeishu); a mention of another person does not count
+  if (!mentionsOpenId(msg.mentions, await botOpenIdOf(target))) {
     return;
   }
 
@@ -1522,6 +2453,14 @@ async function handleFeishuMessage(
 
   // Approval-gate replies resolve the gate instead of injecting a pane
   if (mapping.approvalRef) {
+    // A gate that no longer waits takes no decision from a reply: the chat is told so, as the card is
+    if (parseApprovalReply(text) !== null && !approvalGateWaits(mapping.approvalRef)) {
+      // A decision that stands is named as recorded; only a gate that holds none is told that nothing was recorded
+      const decided = approvalDecisionStands(mapping.approvalRef);
+      log(`Feishu reply on approval message ${msg.parent_id} ignored: approval ${mapping.approvalRef.runId}/${mapping.approvalRef.activationId} is no longer waiting`);
+      await sendGateNotice(target, decided ? DECISION_STANDS_TEXT : GATE_CLOSED_TEXT);
+      return;
+    }
     const decision = handleApprovalReply(mapping.approvalRef, text, "feishu");
     if (decision === null) {
       log(`Feishu reply on approval message ${msg.parent_id} was not a decision; ignored`);
@@ -1607,12 +2546,15 @@ export async function recordDaemonStartIdentity(
  */
 async function pollLoop(): Promise<void> {
   log("Reply listener daemon starting poll loop");
+  const agentCredentials = takeAgentCredentials();
 
   const config = await buildDaemonConfig();
   if (!config) {
     log("ERROR: No notification config found for reply listener, exiting");
     process.exit(1);
   }
+
+  if (config.x) startXPolling(config.x, agentCredentials);
 
   const state = readDaemonState() || {
     isRunning: true,
@@ -1630,6 +2572,7 @@ async function pollLoop(): Promise<void> {
   await recordDaemonStartIdentity(state);
 
   const rateLimiter = new RateLimiter(config.rateLimitPerMinute);
+  void startLarkRealtime(config, state, rateLimiter);
   let lastPruneAt = Date.now();
 
   // Start Slack Socket Mode listener if configured
@@ -1667,6 +2610,29 @@ async function pollLoop(): Promise<void> {
               log(
                 `REJECTED Slack message from unauthorized user ${event.user}`,
               );
+              return;
+            }
+
+            // Chat routes: a message that is not a reply to a registered notification goes to the route that covers it
+            const threadRoot =
+              event.thread_ts && event.thread_ts !== event.ts ? event.thread_ts : undefined;
+            const repliedTo = threadRoot ? lookupByMessageId("slack-bot", threadRoot) : null;
+            if (
+              !repliedTo &&
+              routeInbound(
+                {
+                  platform: "slack-bot",
+                  chat: slackChannelId,
+                  thread: threadRoot,
+                  senderId: event.user,
+                  sender: event.user,
+                  messageId: event.ts,
+                  text: event.text,
+                },
+                config,
+                null,
+              )
+            ) {
               return;
             }
 
@@ -1769,6 +2735,7 @@ async function pollLoop(): Promise<void> {
       slackSocket.stop();
       slackSocket = null;
     }
+    stopLarkRealtime();
     writeDaemonState(state);
     removePidFile();
     process.exit(0);
@@ -1792,6 +2759,7 @@ async function pollLoop(): Promise<void> {
       // Poll platforms sequentially (shared state, avoid race conditions)
       await pollDiscord(config, state, rateLimiter);
       await pollTelegram(config, state, rateLimiter);
+      await deliverRoutedMessages(config, state, rateLimiter);
       await pollFeishu(config, state, rateLimiter);
 
       // Periodic prune (every hour)
@@ -1886,7 +2854,7 @@ export function startReplyListener(
       detached: true,
       stdio: "ignore",
       cwd: process.cwd(),
-      env: childEnv(createMinimalDaemonEnv()),
+      env: childEnv(createMinimalDaemonEnv(getReplyConfig()?.x !== undefined)),
     });
 
     child.unref();
@@ -1909,6 +2877,7 @@ export function startReplyListener(
         discordLastMessageId: carried?.discordLastMessageId ?? null,
         feishuLastCreateTimeMs: carried?.feishuLastCreateTimeMs,
         feishuLastMessageIds: carried?.feishuLastMessageIds,
+        feishuHandledMessageIds: carried?.feishuHandledMessageIds,
         messagesInjected: 0,
         errors: 0,
         generation,
