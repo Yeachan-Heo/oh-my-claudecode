@@ -2,16 +2,16 @@
  * ntfy adapter: publishes notifications to a topic and reads the topic's JSON stream for inbound messages.
  * Settings come from the environment: OMC_NTFY_TOPIC, OMC_NTFY_SERVER_URL (default https://ntfy.sh),
  * OMC_NTFY_TOKEN (Bearer token, or user:password for Basic), OMC_NTFY_PUBLISH_TOPIC, OMC_NTFY_MARKDOWN=1.
- * The topic is the sender identity; the Title header is not used for authorization. OMC_NTFY_TOKEN authenticates this
- * client to the server, not the sender: the topic must be reserved, or its write access restricted, on the server.
+ * The topic is the sender identity; the Title header is not used for authorization. Inbound needs OMC_NTFY_TOKEN, which
+ * authenticates this client to the server, not the sender: the topic must be reserved, or its write access restricted, on the server.
  * OMC's own publications carry the tag omc-own, and the subscription drops messages with that tag.
  */
 
 import type { NotificationPayload, NotificationResult } from "../types.js";
 import type { InboundHandler, PlatformAdapter } from "./registry.js";
 
-/** ntfy caps one message at 4096 characters; longer text is published as several messages. */
-export const NTFY_MAX_MESSAGE_CHARS = 4096;
+/** ntfy caps one message at 4096 UTF-8 bytes; longer text is published as several messages. */
+export const NTFY_MAX_MESSAGE_BYTES = 4096;
 const DEFAULT_SERVER_URL = "https://ntfy.sh";
 /** Tag of OMC's own publications; a subscription drops a message that carries it, so OMC never takes its own output as input. */
 const NTFY_OWN_TAG = "omc-own";
@@ -44,16 +44,12 @@ export function ntfySettings(env: NodeJS.ProcessEnv = process.env): NtfySettings
   };
 }
 
-/** Startup warnings for inbound: the topic is the sender identity, and a token does not make it private. */
-export function ntfyInboundWarnings(settings: NtfySettings): string[] {
-  const warnings = [
-    "WARN: ntfy inbound: the topic name is the sender identity, and OMC_NTFY_TOKEN only authenticates this client to the server. Reserve the topic or restrict its write access on the server.",
-  ];
-  if (!settings.token) {
-    warnings.push("WARN: ntfy inbound without OMC_NTFY_TOKEN: this client sends no credentials to the server.");
-  }
-  return warnings;
-}
+/** Logged when inbound starts: the topic is the sender identity, and a token does not make it private. */
+const NTFY_INBOUND_TOPIC_WARNING =
+  "WARN: ntfy inbound: the topic name is the sender identity, and OMC_NTFY_TOKEN only authenticates this client to the server. Reserve the topic or restrict its write access on the server.";
+/** Logged instead of subscribing when there is no token: an anonymous subscription lets anyone who knows the topic name publish into it. */
+const NTFY_INBOUND_TOKEN_REQUIRED =
+  "WARN: ntfy inbound not started: OMC_NTFY_TOKEN is not set. Without a token the subscription is anonymous, so anyone who knows the topic name can publish into it. Set OMC_NTFY_TOKEN and reserve the topic on the server.";
 
 /** Basic for "user:password", Bearer for an access token. */
 export function ntfyAuthorization(token: string | undefined): string | undefined {
@@ -62,14 +58,23 @@ export function ntfyAuthorization(token: string | undefined): string | undefined
   return `Bearer ${token}`;
 }
 
-/** Split text into publications of at most NTFY_MAX_MESSAGE_CHARS characters, never inside a code point. */
+/** Split text into publications of at most NTFY_MAX_MESSAGE_BYTES UTF-8 bytes, never inside a character. */
 export function splitForNtfy(text: string): string[] {
-  const characters = Array.from(text);
   const parts: string[] = [];
-  for (let i = 0; i < characters.length; i += NTFY_MAX_MESSAGE_CHARS) {
-    parts.push(characters.slice(i, i + NTFY_MAX_MESSAGE_CHARS).join(""));
+  let current = "";
+  let currentBytes = 0;
+  for (const character of text) {
+    const bytes = Buffer.byteLength(character, "utf-8");
+    if (currentBytes + bytes > NTFY_MAX_MESSAGE_BYTES) {
+      parts.push(current);
+      current = "";
+      currentBytes = 0;
+    }
+    current += character;
+    currentBytes += bytes;
   }
-  return parts.length > 0 ? parts : [""];
+  parts.push(current);
+  return parts;
 }
 
 function requestHeaders(settings: NtfySettings): Record<string, string> {
@@ -115,14 +120,19 @@ export async function sendNtfy(
   return { platform: "ntfy", success: true };
 }
 
-function delay(ms: number, signal: AbortSignal): Promise<void> {
+/** Pause for ms, or until the signal aborts. The abort listener is removed when the pause ends on its own. */
+export function delay(ms: number, signal: AbortSignal): Promise<void> {
   return new Promise((resolve) => {
     if (signal.aborted) return resolve();
-    const timer = setTimeout(resolve, ms);
-    signal.addEventListener("abort", () => {
+    const onAbort = (): void => {
       clearTimeout(timer);
       resolve();
-    }, { once: true });
+    };
+    const timer = setTimeout(() => {
+      signal.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    signal.addEventListener("abort", onAbort, { once: true });
   });
 }
 
@@ -261,7 +271,12 @@ export const ntfyAdapter: PlatformAdapter = {
   async startInbound(onMessage, signal, log) {
     const settings = ntfySettings();
     if (!settings) return;
-    for (const warning of ntfyInboundWarnings(settings)) log(warning);
+    if (!settings.token) {
+      log(NTFY_INBOUND_TOKEN_REQUIRED);
+      return;
+    }
+    log(NTFY_INBOUND_TOPIC_WARNING);
+    log("ntfy adapter listener started");
     await runNtfyInbound({ settings, onMessage, signal, log });
   },
 };
