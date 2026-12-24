@@ -56,6 +56,9 @@ export function vacuumEventsInto(file: string, target: string): void;
 /** Observations, newest first. */
 export function observationRows(db: EventsDb, limit?: number): ObservationRow[];
 
+/** Observations whose `files` list has one of `files` as one entry, newest first, at most `limit`. */
+export function observationRowsForFile(db: EventsDb, files: string[], limit: number): ObservationRow[];
+
 /** Summaries, newest first. */
 export function summaryRows(db: EventsDb, limit?: number): SummaryRow[];
 
