@@ -1,6 +1,6 @@
 /**
  * `prepare`: pins a PR round on the host. It reads the PR head through gh, checks the execution approval
- * (host, vm and microvm need one; container does not), clones the PR head into the round, snapshots the comment ids,
+ * (host, vm and microvm need one; container does not; waived needs a reason and no approval), clones the PR head into the round, snapshots the comment ids,
  * and writes context.json with the executionApproval object. The digest of context.json is returned so the
  * checker and the publisher can compare the host-held copy with the artifacts.
  */
@@ -12,7 +12,7 @@ import { assertRepo, ghApiJson, runGh } from './gh.js';
 import { getGlobalOmcStatePath } from '../../utils/paths.js';
 import { ensureWatchState, loadWatchState, registerRound, releaseWatch, type WatchState } from './watch.js';
 
-export const EXECUTION_MODES = ['container', 'vm', 'microvm', 'host'] as const;
+export const EXECUTION_MODES = ['container', 'vm', 'microvm', 'host', 'waived'] as const;
 export type ExecutionMode = (typeof EXECUTION_MODES)[number];
 
 export interface PrepareOptions {
@@ -23,6 +23,8 @@ export interface PrepareOptions {
   trustPrHead?: boolean;
   /** Permalink of an approval comment: `https://github.com/<repo>/pull/<n>#issuecomment-<id>`. */
   approval?: string;
+  /** Why no host or vm approval is needed; required for waived, where no PR code runs on the host. */
+  reason?: string;
   /** Where context.json is written. */
   contextOut: string;
   /** Git URL of the repository; defaults to its GitHub URL. */
@@ -204,6 +206,11 @@ function resolveApproval(options: PrepareOptions, head: string, round: number, s
   if (execution === 'container') {
     return { mode: 'container', source: 'container-recipe', basis: 'isolation-gate', by: 'omc', permission: 'container', head, round, reason: 'container execution' };
   }
+  if (execution === 'waived') {
+    const reason = options.reason?.trim();
+    if (!reason) throw new Error('waived execution needs --reason: say where the PR code runs instead of the host');
+    return { mode: 'waived', source: 'operator-waiver', basis: 'no-host-execution', by: 'omc', permission: 'none', head, round, reason };
+  }
   if (trustPrHead) {
     const by = runGh(['api', 'user', '--jq', '.login']).trim();
     const access = ghApiJson<{ permission: string }>(`repos/${repo}/collaborators/${by}/permission`);
@@ -263,7 +270,10 @@ export function prepareRound(options: PrepareOptions): PrepareResult {
     writeFileSync(options.contextOut, contextText);
     if (options.execution !== 'container') {
       writeFileSync(join(roundDir, 'boundary.json'), JSON.stringify(approval));
-      writeConsent({ schema: 1, roundDir: realpathSync(roundDir), pr: options.pr, round, headSha: pr.headRefOid, mode: options.execution, approval });
+      // A waived round runs no PR code on this host: it gets no consent record, so exec has nothing to run it with.
+      if (options.execution !== 'waived') {
+        writeConsent({ schema: 1, roundDir: realpathSync(roundDir), pr: options.pr, round, headSha: pr.headRefOid, mode: options.execution, approval });
+      }
     }
     return { roundDir, context, digest: createHash('sha256').update(contextText).digest('hex') };
   } catch (error) {
