@@ -250,7 +250,7 @@ function telegramRequestOptions(
   bodyLength: number,
   botToken: string,
   timeoutMs: number = SEND_TIMEOUT_MS,
-  method: "sendMessage" | "sendDocument" = "sendMessage",
+  method: "sendMessage" | "sendDocument" | "sendVoice" = "sendMessage",
   contentType = "application/json",
 ): RequestOptions {
   return telegramApiRequestOptions(`/bot${botToken}/${method}`, bodyLength, contentType, timeoutMs);
