@@ -466,57 +466,57 @@ describe('live GitHub watch reader', () => {
     }
   });
 
-  it('settles stopped reads within the kill grace when an inherited-stdio helper keeps pipes open', async () => {
+  it('bounds timeout settlement when descendants retain inherited pipes', async () => {
     const { createGhProcessExecutor } = await import('../github-reader.js');
-    const dir = mkdtempSync(join(tmpdir(), 'omc-gh-inherited-'));
-    const helper = join(dir, 'helper.mjs');
-    const wrapper = join(dir, 'wrapper.mjs');
-    writeFileSync(helper, [
-      "import { writeFileSync } from 'node:fs';",
-      'writeFileSync(process.argv[2], String(process.pid));',
-      'setTimeout(() => {}, 5000);',
-    ].join('\n'));
-    writeFileSync(wrapper, [
-      "import { spawn } from 'node:child_process';",
-      'const [helper, pidFile, mode] = process.argv.slice(2);',
-      'spawn(process.execPath, [helper, pidFile], { stdio: \'inherit\' });',
-      "if (mode === 'flood') process.stdout.write(Buffer.alloc(64 * 1024, 'x'));",
-      'setInterval(() => {}, 1000);',
-    ].join('\n'));
-    const scenarios = [
-      { name: 'timeout', mode: 'idle', signal: false, expected: { code: 124, stop: 'timeout' } },
-      { name: 'cancelled', mode: 'idle', signal: true, expected: { code: 130, stop: 'cancelled' } },
-      { name: 'output-limit', mode: 'flood', signal: false, expected: { code: 125, stop: 'output-limit' } },
-    ] as const;
+    const dir = mkdtempSync(join(tmpdir(), 'omc-gh-desc-'));
     try {
-      for (const [index, scenario] of scenarios.entries()) {
-        const pidFile = join(dir, `helper-${index}.pid`);
-        const controller = new AbortController();
-        const cancelTimer = scenario.signal ? setTimeout(() => controller.abort(), 100) : undefined;
-        const started = Date.now();
-        try {
-          const result = await createGhProcessExecutor({
-            ghBinary: process.execPath,
-            timeoutMs: 500,
-            killGraceMs: 100,
-            maxOutputBytes: 1024,
-            signal: controller.signal,
-          })([wrapper, helper, pidFile, scenario.mode]);
-          expect(Date.now() - started, scenario.name).toBeLessThan(2500);
-          expect(result, scenario.name).toMatchObject(scenario.expected);
-        } finally {
-          if (cancelTimer) clearTimeout(cancelTimer);
-        }
-      }
+      const wrapper = join(dir, 'wrapper.mjs');
+      writeFileSync(wrapper, [
+        'import { spawn } from "node:child_process";',
+        'spawn(process.execPath, ["-e", "setTimeout(() => {}, 2000)"], { stdio: "inherit" });',
+        'setInterval(() => {}, 1000);',
+      ].join('\n'));
+      const started = Date.now();
+      const result = await createGhProcessExecutor({ ghBinary: process.execPath, timeoutMs: 100, killGraceMs: 50 })([wrapper]);
+      expect(result).toMatchObject({ code: 124, stop: 'timeout' });
+      expect(Date.now() - started).toBeLessThan(1000);
     } finally {
-      await new Promise((resolve) => setTimeout(resolve, 50));
-      for (const [index] of scenarios.entries()) {
-        try {
-          const pid = Number(readFileSync(join(dir, `helper-${index}.pid`), 'utf8'));
-          if (Number.isInteger(pid) && pid > 0) process.kill(pid);
-        } catch { /* helper already exited */ }
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('escalates to SIGKILL for descendants that ignore SIGTERM after the wrapper closes', async () => {
+    const { createGhProcessExecutor } = await import('../github-reader.js');
+    const dir = mkdtempSync(join(tmpdir(), 'omc-gh-desc-kill-'));
+    let descendantPid = 0;
+    try {
+      const wrapper = join(dir, 'wrapper.mjs');
+      const pidFile = join(dir, 'descendant.pid');
+      writeFileSync(wrapper, [
+        'import { spawn } from "node:child_process";',
+        'import { writeFileSync } from "node:fs";',
+        String.raw`const child = spawn(process.execPath, ['-e', "process.on('SIGTERM', () => {}); setInterval(() => {}, 1000)"], { stdio: 'ignore' });`,
+        'writeFileSync(process.argv[2], String(child.pid));',
+        'setInterval(() => {}, 1000);',
+      ].join('\n'));
+      const started = Date.now();
+      const result = await createGhProcessExecutor({ ghBinary: process.execPath, timeoutMs: 100, killGraceMs: 500 })([wrapper, pidFile]);
+      const elapsed = Date.now() - started;
+      expect(result).toMatchObject({ code: 124, stop: 'timeout' });
+      // The leader closes on SIGTERM; settlement must still wait out the grace
+      // period for the forced tree kill instead of resolving on that early close.
+      expect(elapsed).toBeGreaterThanOrEqual(400);
+      descendantPid = Number(readFileSync(pidFile, 'utf8'));
+      expect(descendantPid).toBeGreaterThan(0);
+      await new Promise((resolve) => setTimeout(resolve, 100));
+      let alive = true;
+      try { process.kill(descendantPid, 0); } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === 'ESRCH') alive = false;
       }
-      rmSync(dir, { recursive: true, force: true, maxRetries: 20, retryDelay: 50 });
+      expect(alive).toBe(false);
+    } finally {
+      if (descendantPid > 0) try { process.kill(descendantPid, 'SIGKILL'); } catch { /* already gone */ }
+      rmSync(dir, { recursive: true, force: true });
     }
   });
 

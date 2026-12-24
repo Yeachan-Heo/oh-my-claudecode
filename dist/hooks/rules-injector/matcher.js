@@ -7,6 +7,7 @@
  */
 import { createHash } from 'crypto';
 import { relative } from 'path';
+import vm from 'vm';
 /**
  * Simple glob pattern matcher.
  * Supports basic patterns like *.ts, **\/*.js, src/**\/*.py
@@ -144,20 +145,12 @@ function matchExpandedGlob(pattern, filePath) {
     }
 }
 /**
- * Check if a rule should apply to the current file based on metadata.
+ * The first glob of `globs` that matches the file, as `glob: <pattern>`, or undefined when none does.
  */
-export function shouldApplyRule(metadata, currentFilePath, projectRoot) {
-    if (metadata.alwaysApply === true) {
-        return { applies: true, reason: 'alwaysApply' };
-    }
-    const globs = metadata.globs;
-    if (!globs) {
-        return { applies: false };
-    }
+function matchingGlob(globs, currentFilePath, projectRoot) {
     const patterns = Array.isArray(globs) ? globs : [globs];
-    if (patterns.length === 0) {
-        return { applies: false };
-    }
+    if (patterns.length === 0)
+        return undefined;
     const relativePath = projectRoot
         ? relative(projectRoot, currentFilePath)
         : currentFilePath;
@@ -165,10 +158,122 @@ export function shouldApplyRule(metadata, currentFilePath, projectRoot) {
     const normalizedPath = relativePath.replace(/\\/g, '/');
     for (const pattern of patterns) {
         if (matchGlob(pattern, normalizedPath)) {
-            return { applies: true, reason: `glob: ${pattern}` };
+            return `glob: ${pattern}`;
         }
     }
-    return { applies: false };
+    return undefined;
+}
+/**
+ * Check if a rule should apply to the current file based on metadata.
+ * With OMC_CONTENT_RULES=1 a rule with a content `condition` is never a path rule: it is matched by matchContentRules.
+ * With the switch off such a file is a path rule as before, so its globs and alwaysApply still apply.
+ */
+export function shouldApplyRule(metadata, currentFilePath, projectRoot) {
+    if (metadata.condition !== undefined && process.env.OMC_CONTENT_RULES === '1') {
+        return { applies: false };
+    }
+    if (metadata.alwaysApply === true) {
+        return { applies: true, reason: 'alwaysApply' };
+    }
+    const globs = metadata.globs;
+    if (!globs) {
+        return { applies: false };
+    }
+    const reason = matchingGlob(globs, currentFilePath, projectRoot);
+    return reason ? { applies: true, reason } : { applies: false };
+}
+/** Characters of the text a content condition reads; a longer text is cut before matching. */
+export const CONTENT_TEXT_LIMIT = 65536;
+/** Time one condition may take on one text. A condition that takes longer is timed out and its rule is disabled (a condition cut short by CONTENT_CALL_TIMEOUT_MS is skipped instead). */
+export const CONTENT_RULE_TIMEOUT_MS = 100;
+/** Time all conditions of one call may take together. */
+export const CONTENT_CALL_TIMEOUT_MS = 500;
+/** True when globs (a string, a list, or the parsed value of an empty key) holds at least one non-empty pattern. */
+function hasGlobPatterns(globs) {
+    return Array.isArray(globs) ? globs.some((pattern) => pattern !== '') : globs !== '';
+}
+function toolListMatches(tools, toolName) {
+    if (!tools)
+        return true;
+    const name = toolName.toLowerCase();
+    return tools.some((tool) => tool.toLowerCase() === name);
+}
+/**
+ * 'match', 'no' or 'timeout' for one condition (a string or a list of strings: any one matches) on one text. The regular
+ * expression runs inside node:vm, so its backtracking can be cut by the timeout; `sandbox` is one context per call.
+ */
+function conditionOutcome(metadata, sandbox, timeoutMs) {
+    const conditions = Array.isArray(metadata.condition) ? metadata.condition : [metadata.condition ?? ''];
+    const flags = metadata.conditionFlags ?? 'i';
+    for (const condition of conditions) {
+        let regex;
+        try {
+            regex = new RegExp(condition, flags);
+        }
+        catch {
+            continue; // an invalid condition is skipped when its rule is loaded; a match cannot use it
+        }
+        sandbox.re = regex;
+        try {
+            if (vm.runInContext('re.test(text)', sandbox, { timeout: timeoutMs }))
+                return 'match';
+        }
+        catch (error) {
+            if (error.code === 'ERR_SCRIPT_EXECUTION_TIMEOUT')
+                return 'timeout';
+            throw error;
+        }
+    }
+    return 'no';
+}
+/**
+ * Match content rules against the text of one call or response. A rule applies when its `on` is the given event, its
+ * `tools` list holds the tool (when it has one), its globs (when it has any) match `filePath` when the call names one, and
+ * its condition matches the text. The text is cut to CONTENT_TEXT_LIMIT. Each condition has CONTENT_RULE_TIMEOUT_MS and all
+ * conditions of the call together CONTENT_CALL_TIMEOUT_MS. A rule that runs past its own CONTENT_RULE_TIMEOUT_MS is reported
+ * in `timedOut`; a rule that is cut short by the call budget, or not reached before it ran out, is reported in `skipped`.
+ */
+export function matchContentRules(rules, input) {
+    const matches = [];
+    const timedOut = [];
+    const skipped = [];
+    const truncated = input.text.length > CONTENT_TEXT_LIMIT;
+    const text = truncated ? input.text.slice(0, CONTENT_TEXT_LIMIT) : input.text;
+    const sandbox = vm.createContext({ re: null, text });
+    let spentMs = 0;
+    for (const rule of rules) {
+        const { metadata } = rule;
+        if ((metadata.on ?? 'tool-input') !== input.on)
+            continue;
+        if (!toolListMatches(metadata.tools, input.toolName))
+            continue;
+        // Globs filter only a call that names a file: a call without one (Bash, final-text) is not filtered by them.
+        const { globs } = metadata;
+        if (globs !== undefined && hasGlobPatterns(globs) && input.filePath && !matchingGlob(globs, input.filePath, rule.projectRoot))
+            continue;
+        const budgetMs = Math.min(CONTENT_RULE_TIMEOUT_MS, CONTENT_CALL_TIMEOUT_MS - spentMs);
+        if (budgetMs < 1) {
+            skipped.push(rule);
+            continue;
+        }
+        const started = Date.now();
+        const outcome = conditionOutcome(metadata, sandbox, Math.floor(budgetMs));
+        spentMs += Math.max(Date.now() - started, 1);
+        if (outcome === 'timeout') {
+            // A timeout under the call budget says nothing about the rule's own speed: the rule is not disabled for it.
+            if (budgetMs < CONTENT_RULE_TIMEOUT_MS)
+                skipped.push(rule);
+            else
+                timedOut.push(rule);
+        }
+        else if (outcome === 'match') {
+            matches.push(rule);
+        }
+        else if (truncated) {
+            skipped.push(rule);
+        }
+    }
+    return { matches, timedOut, skipped, truncated };
 }
 /**
  * Check if realPath already exists in cache (symlink deduplication).

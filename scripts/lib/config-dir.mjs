@@ -11,7 +11,7 @@ function stripTrailingSep(p) {
 
 export function getClaudeConfigDir() {
   const home = homedir();
-  const configured = process.env.CLAUDE_CONFIG_DIR?.trim();
+  const configured = process.env.CLAUDE_CONFIG_DIR?.trim() || process.env.OMC_CLAUDE_CONFIG_DIR?.trim();
 
   if (!configured) {
     return stripTrailingSep(normalize(join(home, '.claude')));

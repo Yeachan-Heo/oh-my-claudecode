@@ -1,6 +1,9 @@
 import { z } from 'zod';
 import type { WatchCheckRun } from './policy.js';
 
+/** Capture output and status input share one byte ceiling so every capture is consumable. */
+export const MAX_OBSERVATION_BYTES = 16 * 1024 * 1024;
+
 const text = z.string().trim().min(1).max(4096);
 const timestamp = z.string().datetime({ offset: true }).refine((value) => Number.isFinite(Date.parse(value)), 'timestamp must represent a finite instant');
 const normalized = <const Values extends readonly [string, ...string[]]>(values: Values) =>

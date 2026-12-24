@@ -15,7 +15,8 @@
  * Mechanism credit: the review-thread pagination and check resolution shapes
  * derive from pstack's watch-pr `GhGitHubReader` (see docs/CREDITS.md).
  */
-import { spawn } from 'node:child_process';
+import { spawn, type ChildProcess } from 'node:child_process';
+import { tmpdir } from 'node:os';
 import { WatchQueryError } from './runner.js';
 import {
   parseWatchObservation,
@@ -80,6 +81,46 @@ function prefixBytes(text: string, limit: number): string {
   return kept;
 }
 
+function terminateTree(child: ChildProcess, signal: NodeJS.Signals): Promise<void> {
+  if (process.platform === 'win32') {
+    if (child.pid === undefined) return Promise.resolve();
+    return new Promise((resolve) => {
+      let finished = false;
+      const finish = (): void => {
+        if (finished) return;
+        finished = true;
+        resolve();
+      };
+      try {
+        // taskkill /T walks the live tree; killing the root first would orphan descendants.
+        // Wait for taskkill to exit so settlement never races a still-running killer or child.
+        const killer = spawn('taskkill', ['/pid', String(child.pid), '/T', '/F'], {
+          stdio: 'ignore', windowsHide: true, cwd: tmpdir(),
+        });
+        killer.once('error', () => {
+          try { child.kill(signal); } catch { /* already exited */ }
+          finish();
+        });
+        killer.once('close', finish);
+      } catch {
+        try { child.kill(signal); } catch { /* already exited */ }
+        finish();
+      }
+    });
+  }
+  if (child.pid !== undefined) {
+    try {
+      // POSIX children are spawned detached, so a negative PID reaches descendants.
+      process.kill(-child.pid, signal);
+      return Promise.resolve();
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ESRCH') return Promise.resolve();
+    }
+  }
+  try { child.kill(signal); } catch { /* already exited */ }
+  return Promise.resolve();
+}
+
 /** The real transport: `gh` as a child process, no shell, bounded time and output. */
 export function createGhProcessExecutor(limits: GhProcessLimits = {}): GhExecutor {
   const ghBinary = limits.ghBinary ?? 'gh';
@@ -91,7 +132,10 @@ export function createGhProcessExecutor(limits: GhProcessLimits = {}): GhExecuto
   return (argv, callSignal) => new Promise((resolve, reject) => {
     const signal = callSignal ?? external;
     if (signal?.aborted) return resolve({ code: EXIT_STOP.cancelled, stdout: '', stderr: '', stop: 'cancelled' });
-    const child = spawn(ghBinary, [...argv], { stdio: ['ignore', 'pipe', 'pipe'], shell: false, windowsHide: true });
+    const child = spawn(ghBinary, [...argv], {
+      stdio: ['ignore', 'pipe', 'pipe'], shell: false, windowsHide: true,
+      detached: process.platform !== 'win32',
+    });
     let stdout = '';
     let stderr = '';
     // Shared across both streams so maxOutputBytes bounds their sum and the
@@ -99,24 +143,34 @@ export function createGhProcessExecutor(limits: GhProcessLimits = {}): GhExecuto
     let retained = 0;
     let stop: GhCommandResult['stop'];
     let settled = false;
-    let terminationTimer: ReturnType<typeof setTimeout> | undefined;
-    // One stop path for timeout, cancellation, and output overflow. Tear down
-    // the owned pipes so a wrapper's inherited-stdio helper cannot keep the
-    // promise pending after the direct child exits, then force-kill and settle
-    // within the bounded termination grace period.
+    let terminating = Promise.resolve();
+    function settle(code: number, error?: unknown): void {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      child.stdout.destroy();
+      child.stderr.destroy();
+      child.unref();
+      if (error !== undefined) reject(error);
+      else resolve({ code, stdout, stderr, ...(stop ? { stop } : {}) });
+    }
+    // One stop path for timeout, cancellation, and output overflow. It requests
+    // tree-aware termination, then force-kills and settles after a grace period
+    // even when descendants keep the inherited pipes open or the leader closes
+    // first while remaining descendants ignore SIGTERM.
     function finish(reason: NonNullable<GhCommandResult['stop']>): void {
       if (stop !== undefined || settled) return;
       stop = reason;
-      child.stdout.destroy();
-      child.stderr.destroy();
-      child.kill();
-      terminationTimer = setTimeout(() => {
-        try {
-          child.kill('SIGKILL');
-        } finally {
-          complete(EXIT_STOP[reason]);
-        }
-      }, killGraceMs);
+      const sigterm = terminateTree(child, 'SIGTERM');
+      // The forced tree kill runs after the grace period even when the leader has already closed,
+      // and settlement waits for it, so descendants that ignore SIGTERM never outlive the call.
+      terminating = new Promise<void>((resolve) => {
+        setTimeout(() => {
+          const forced = terminateTree(child, 'SIGKILL');
+          void Promise.all([sigterm, forced]).then(() => resolve());
+        }, killGraceMs);
+      });
+      void terminating.then(() => settle(EXIT_STOP[reason]));
     }
     function append(chunk: string, stream: 'stdout' | 'stderr'): void {
       if (stop !== undefined) return;
@@ -132,27 +186,17 @@ export function createGhProcessExecutor(limits: GhProcessLimits = {}): GhExecuto
     signal?.addEventListener('abort', onAbort, { once: true });
     const cleanup = () => {
       clearTimeout(timer);
-      if (terminationTimer) clearTimeout(terminationTimer);
       signal?.removeEventListener('abort', onAbort);
     };
-    function complete(code: number): void {
-      if (settled) return;
-      settled = true;
-      cleanup();
-      resolve({ code, stdout, stderr, ...(stop ? { stop } : {}) });
-    }
     child.stdout.setEncoding('utf8');
     child.stderr.setEncoding('utf8');
     child.stdout.on('data', (chunk: string) => append(chunk, 'stdout'));
     child.stderr.on('data', (chunk: string) => append(chunk, 'stderr'));
-    child.on('error', (error) => {
-      if (settled) return;
-      settled = true;
-      cleanup();
-      reject(error);
-    });
+    child.on('error', (error) => settle(-1, error));
     child.on('close', (code) => {
-      complete(stop ? EXIT_STOP[stop] : code ?? -1);
+      const reason = stop;
+      if (reason === undefined) settle(code ?? -1);
+      else void terminating.then(() => settle(EXIT_STOP[reason]));
     });
   });
 }
