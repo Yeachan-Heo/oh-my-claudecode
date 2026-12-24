@@ -12,6 +12,7 @@
  */
 import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { isOffRecordEgress } from '../../scripts/lib/off-record-gate.mjs';
 import type { IngressResult, IngressRoute } from '../ingress/http.js';
 import { holdsLease, type LeaseOwner, processLeaseOwner } from '../mcp/channel-lease.js';
 import { bodyText, decodeHeaderWords, dropReason, headerValue, messageIdOf, parseMessage, type EmailEnvelope } from '../mcp/sources/email-message.js';
@@ -434,8 +435,14 @@ export function enabledNotifyPlatforms(): NotifyPlatform[] {
   return platforms;
 }
 
-/** Sends one text to the owner over one bot channel. Throws when that channel is not enabled or does not deliver. */
+/**
+ * Sends one text to the owner over one bot channel. Throws when that channel is not enabled or does not deliver, and sends
+ * nothing from an off-record session.
+ */
 export async function notifyOwner(text: string, platform: NotifyPlatform): Promise<void> {
+  if (isOffRecordEgress({ sessionId: process.env.CLAUDE_CODE_SESSION_ID })) {
+    throw new Error('This session is off-record: nothing is sent to a chat.');
+  }
   const config = getNotificationConfig();
   const payload: NotificationPayload = {
     event: 'script-message',
