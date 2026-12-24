@@ -341,7 +341,7 @@ const SCHEMA = {
     mcp: rule.oneOf('none', 'inherit'),
     disableJev: rule.bool,
     ruleFile: rule.nullableStr,
-    baseUrl: (v, p) => (v === null ? null : rule.url(v, p)),
+    baseUrl: (v, p) => (v === null ? null : rule.keyUrl(v, p)),
   },
   launch: {
     disableJevInPrintMode: rule.bool,
