@@ -25,7 +25,7 @@ Run state lives in `<getOmcRoot()>/artifacts/refine/<slug>-<timestamp>/`: `rubri
 
 ## Steps
 
-**0. Profile.** Pick the profile; its criteria and weights are fixed. The script cannot take a new, renamed, removed or reordered criterion. Create the run directory and write `anchors.md` there before any score: one artifact-specific anchor per criterion for each level 0 to 4. The critic uses the anchors; the script does not read them. Do not change it after seeing a score.
+**0. Profile.** Pick the profile; its criteria and weights are fixed. The script cannot take a new, renamed, removed or reordered criterion. Create the run directory and write `anchors.md` there before any score: one artifact-specific anchor per criterion for each level 0 to 4. The critic uses the anchors; the script does not read them. Do not change them after seeing a score.
 
 **1. Guards before the baseline.** Choose the checks that can really run (`references/guards.md`). For `code-change`, run them in a separate git worktree built from the state on disk, never in the user's checkout. Record each check in `guards.md` with what actually ran and its result: `pass`, `fail` or `unverified`.
 
