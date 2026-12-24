@@ -11,6 +11,7 @@ export interface TranscriptEntry {
   input: Record<string, unknown> | null;
   /** The serialized input of a tool call, kept only when the read asks for it (`withInput`), otherwise null. */
   inputJson: string | null;
+  command: string | null;
   /** The input field `target` comes from; null unless the entry is a tool_use with a target. */
   targetKey: string | null;
   /** Set on tool_result entries: the is_error flag of the block. */
@@ -51,6 +52,14 @@ export interface TranscriptStats {
   usageKeys: string[];
 }
 
+export interface BashCall {
+  command: string;
+  resultBytes: number;
+  isError: boolean;
+  agent: string | null;
+  ts: string | null;
+}
+
 export interface TranscriptListing {
   file: string;
   source: 'claude' | 'codex';
@@ -71,6 +80,7 @@ export function readTranscript(
   file: string,
   options?: { agent?: string | null; dedupeUserPrompts?: boolean; withInput?: boolean },
 ): Promise<TranscriptRead>;
+export function readBashCalls(file: string, options?: { agent?: string | null }): Promise<BashCall[]>;
 export function transcriptStats(file: string): Promise<TranscriptStats>;
 export function listTranscripts(options?: {
   days?: number;

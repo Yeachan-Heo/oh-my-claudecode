@@ -84,6 +84,7 @@ import { locksCommand } from './commands/file-claims.js';
 import { publicCheckCommand } from './commands/public-check.js';
 import { secretsCheckCommand } from './commands/secrets.js';
 import { buildPolicyCommand } from './commands/policy.js';
+import { hookIntegrityStoreCommand, hookIntegrityVerifyCommand } from './commands/hook-integrity.js';
 import { sessionSearchCommand } from './commands/session-search.js';
 import { registerMeetCommand } from './commands/meet.js';
 import { sessionFrictionReportCommand } from './commands/session-friction-report.js';
@@ -114,6 +115,9 @@ import { sessionTurnsCommand } from './commands/session-turns.js';
 import { sessionUsageCommand } from './commands/session-usage.js';
 import { sessionCompareCommand } from './commands/session-compare.js';
 import { sessionExportCommand } from './commands/session-export.js';
+import { sessionDiscoverCommand } from './commands/session-discover.js';
+import { SPARKSHELL_USAGE, sparkshellCommand } from './commands/sparkshell.js';
+import { jqCommand } from './commands/jq.js';
 import { runAutoMemoryCommand } from './commands/memory-auto.js';
 import { runTuneCommand } from './commands/tune.js';
 import { sessionGradeCommand, sessionGradesCommand } from './commands/session-grade.js';
@@ -131,6 +135,7 @@ import { operateObserve, operateResume, operateStart, operateStatus, operateStop
 import { OPERATE_DEFAULTS } from '../operate/state.js';
 import { toolPolicyList, toolPolicyReview, toolPolicySetEnabled, toolPolicyShow, toolPolicyStatus } from './commands/tool-policy.js';
 import { disciplineCommand } from './commands/discipline.js';
+import { ciEvidenceChallenge, ciEvidenceCollect, ciEvidenceSign, ciEvidenceVerify } from '../lib/ci-evidence/commands.js';
 import { teamCommand } from './commands/team.js';
 import { stackCommand } from './commands/stack.js';
 import { ralphthonCommand } from './commands/ralphthon.js';
@@ -1527,6 +1532,7 @@ Examples:
   $ omc session search provider-routing --project all --json
   $ omc session friction report --since 24h
   $ omc session friction report --json
+  $ omc session discover --since 7d --json
   $ omc session stuck 4242
   $ omc session stuck "no output for 10 minutes"`);
 
@@ -1660,6 +1666,26 @@ sessionCmd
     const code = await sessionCompareCommand(idA, idB, {
       project: options.project,
       subagents: options.subagents,
+      json: options.json,
+      workingDirectory: process.cwd(),
+    });
+    if (code !== 0) process.exit(code);
+  });
+
+sessionCmd
+  .command('discover')
+  .description('Count the Bash command families of local sessions and the commands rtk would rewrite (no command text is printed)')
+  .option('-s, --session <id>', 'Restrict to one session id')
+  .option('--since <duration|date>', 'Only include calls since a duration (e.g. 7d, 24h) or absolute date')
+  .option('--project <scope>', 'Project scope: current (default) or all')
+  .option('--no-rtk', 'Do not ask rtk which commands it would rewrite')
+  .option('--json', 'Output the report as JSON')
+  .action(async (options) => {
+    const code = await sessionDiscoverCommand({
+      session: options.session,
+      since: options.since,
+      project: options.project,
+      rtk: options.rtk,
       json: options.json,
       workingDirectory: process.cwd(),
     });
@@ -2084,8 +2110,21 @@ finalizeCmd
 finalizeCmd
   .command('run')
   .description('Run every configured finalize command and write its receipt')
-  .action(async () => {
-    process.exitCode = await finalizeRun({ cwd: process.cwd() });
+  .option('--ci-evidence <path>', 'signed CI evidence record for HEAD; needs OMC_CI_EVIDENCE=1, --ci-bundle and --ci-public-key')
+  .option('--ci-bundle <path>', 'evidence bundle that the record signs (with --ci-evidence)')
+  .option('--ci-public-key <path>', 'Ed25519 public key that verifies the record (with --ci-evidence)')
+  .action(async (options) => {
+    if (options.ciEvidence === undefined && (options.ciBundle !== undefined || options.ciPublicKey !== undefined)) {
+      console.log('omc finalize run: --ci-bundle and --ci-public-key need --ci-evidence');
+      process.exitCode = 1;
+      return;
+    }
+    process.exitCode = await finalizeRun({
+      cwd: process.cwd(),
+      ciEvidence: options.ciEvidence === undefined
+        ? undefined
+        : { signedPath: options.ciEvidence, bundlePath: options.ciBundle, publicKeyPath: options.ciPublicKey },
+    });
   });
 
 /**
@@ -2336,6 +2375,101 @@ Examples:
   .action(async () => {
     const exitCode = await tddGuardInitCommand();
     process.exit(exitCode);
+  });
+
+/**
+ * Hook integrity command: verify or store the SHA-256 baseline of the plugin hook scripts
+ */
+const hookIntegrityCmd = program
+  .command('hook-integrity')
+  .description('Verify or store the baseline of the hook scripts (OMC_HOOK_INTEGRITY)');
+
+hookIntegrityCmd
+  .command('verify')
+  .description('Compare every hook script with its baseline (exit 1 when one is tampered)')
+  .option('--json', 'Output as JSON')
+  .option('--root <path>', 'Hook directory to check, e.g. ~/.claude/hooks for a standalone install (default: the plugin root)')
+  .addHelpText('after', `
+Examples:
+  $ omc hook-integrity verify
+  $ omc hook-integrity verify --json
+  $ omc hook-integrity verify --root ~/.claude/hooks`)
+  .action(async (options) => {
+    const exitCode = await hookIntegrityVerifyCommand({ json: options.json === true, root: options.root });
+    process.exit(exitCode);
+  });
+
+hookIntegrityCmd
+  .command('store')
+  .description('Write the baseline of the hook scripts, replacing an existing one')
+  .option('--root <path>', 'Hook directory to store, e.g. ~/.claude/hooks for a standalone install (default: the plugin root)')
+  .action(async (options) => {
+    const exitCode = await hookIntegrityStoreCommand({ root: options.root });
+    process.exit(exitCode);
+  });
+
+/**
+ * CI evidence command - signed evidence of a passing push run (see omc ci-evidence --help)
+ */
+const ciEvidenceCmd = program
+  .command('ci-evidence')
+  .description('Collect, challenge, sign and verify the evidence of a passing CI run');
+
+ciEvidenceCmd
+  .command('collect')
+  .description('Read one push run from GitHub with gh and write its evidence bundle')
+  .requiredOption('--policy <path>', 'CI evidence policy file (ci-policy.json)')
+  .requiredOption('--run <id>', 'workflow run id')
+  .requiredOption('--attempt <n>', 'run attempt number')
+  .requiredOption('--out <path>', 'bundle file to write (mode 0600)')
+  .action((options) => {
+    process.exitCode = ciEvidenceCollect({
+      policyPath: options.policy,
+      run: options.run,
+      attempt: options.attempt,
+      outPath: options.out,
+    });
+  });
+
+ciEvidenceCmd
+  .command('challenge')
+  .description('Issue the challenge for an evidence bundle and journal its nonce')
+  .requiredOption('--bundle <path>', 'evidence bundle from ci-evidence collect')
+  .requiredOption('--out <path>', 'challenge file to write (mode 0600)')
+  .action((options) => {
+    process.exitCode = ciEvidenceChallenge({ bundlePath: options.bundle, outPath: options.out });
+  });
+
+ciEvidenceCmd
+  .command('sign')
+  .description('Sign a challenged bundle with an Ed25519 key after collecting the run again')
+  .requiredOption('--bundle <path>', 'evidence bundle')
+  .requiredOption('--challenge <path>', 'challenge from ci-evidence challenge')
+  .requiredOption('--key <path>', 'Ed25519 private key, PEM, mode 0600')
+  .requiredOption('--policy <path>', 'CI evidence policy the bundle was collected with')
+  .requiredOption('--out <path>', 'signed evidence file to write (mode 0600)')
+  .action((options) => {
+    process.exitCode = ciEvidenceSign({
+      bundlePath: options.bundle,
+      challengePath: options.challenge,
+      keyPath: options.key,
+      policyPath: options.policy,
+      outPath: options.out,
+    });
+  });
+
+ciEvidenceCmd
+  .command('verify')
+  .description('Verify a signed evidence record against its bundle and the public key; exit 0 only when it matches')
+  .requiredOption('--bundle <path>', 'evidence bundle')
+  .requiredOption('--signature <path>', 'signed evidence record from ci-evidence sign')
+  .requiredOption('--public-key <path>', 'Ed25519 public key, PEM')
+  .action((options) => {
+    process.exitCode = ciEvidenceVerify({
+      bundlePath: options.bundle,
+      signedPath: options.signature,
+      publicKeyPath: options.publicKey,
+    });
   });
 
 /**

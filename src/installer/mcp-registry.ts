@@ -1598,10 +1598,12 @@ export function removeUnifiedMcpRegistryEntry(name: string): UnifiedMcpRegistryS
  * registry file as written (a corrupt file throws), or the Claude config the registry would be bootstrapped from.
  */
 export function hasUnifiedMcpRegistryEntry(name: string): boolean {
+  const claudeConfigPath = getClaudeMcpConfigPath();
   const existingPath = getUnifiedMcpRegistryPathCandidates().find((candidate) => existsSync(candidate));
+  if (!existingPath) assertClaudeConfigBootstrappable(claudeConfigPath);
   const registry = existingPath
     ? readRawRegistryFileStrict(existingPath)
-    : extractClaudeMcpRegistry(readJsonObject(getClaudeMcpConfigPath()));
+    : extractClaudeMcpRegistry(readJsonObject(claudeConfigPath));
   return Object.hasOwn(registry, name);
 }
 
@@ -1612,6 +1614,15 @@ export function claudeMcpConfigHasServer(name: string): boolean {
 }
 
 /**
+ * A corrupt Claude config cannot bootstrap the registry: read as {} it would bootstrap an empty one, so the bootstrap stops here.
+ */
+function assertClaudeConfigBootstrappable(claudeConfigPath: string): void {
+  if (existsSync(claudeConfigPath) && !isReadableClaudeConfig(claudeConfigPath)) {
+    throw new Error(`Claude config ${claudeConfigPath} is not valid JSON, so the registry cannot be bootstrapped from it; fix or remove it. Nothing was written.`);
+  }
+}
+
+/**
  * The registry an add or remove starts from. An existing registry is written back as parsed, never normalized:
  * normalizing would drop entries the sync cannot use and this write would then erase them. A file that is not a
  * JSON object is an error, not an empty registry.
@@ -1619,11 +1630,8 @@ export function claudeMcpConfigHasServer(name: string): boolean {
 function loadRegistryForWrite(): Record<string, unknown> {
   const claudeConfigPath = getClaudeMcpConfigPath();
   const existingPath = getUnifiedMcpRegistryPathCandidates().find((candidate) => existsSync(candidate));
-  // The first add bootstraps the registry from the Claude config. Read as {}, a corrupt Claude config would bootstrap an
-  // empty registry whose servers never come back, so it stops the add before anything is written.
-  if (!existingPath && existsSync(claudeConfigPath) && !isReadableClaudeConfig(claudeConfigPath)) {
-    throw new Error(`Claude config ${claudeConfigPath} is not valid JSON, so the registry cannot be bootstrapped from it; fix or remove it. Nothing was written.`);
-  }
+  // The first add bootstraps the registry from the Claude config, so it stops before anything is written when that config is corrupt.
+  if (!existingPath) assertClaudeConfigBootstrappable(claudeConfigPath);
   const currentClaudeConfig = readJsonObject(claudeConfigPath);
   const hasClaudeServers = Object.keys(extractClaudeMcpRegistry(currentClaudeConfig)).length > 0;
   return existingPath

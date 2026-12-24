@@ -8,7 +8,7 @@ import * as os from "os";
 import * as path from "path";
 import { copyHookLibDir } from "./helpers/hook-lib.js";
 import { provisionStandaloneStateLockBridge } from "../installer/index.js";
-// @ts-expect-error the gate module has no type declarations
+// @ts-expect-error the finalize end gates are a standalone hook-safe JavaScript module
 import { requireFinalize } from "../../scripts/lib/end-gates.mjs";
 import { resolveOmcStateRoot } from "../../scripts/lib/state-root.mjs";
 

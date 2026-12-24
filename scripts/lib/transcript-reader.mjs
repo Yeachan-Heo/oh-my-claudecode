@@ -3,7 +3,7 @@
 //
 // The file is streamed line by line. A line that is not a JSON object is counted in `skipped` and left out.
 // Each record gives one entry per content block:
-//   { ts, role, model, kind, tool, toolUseId, target, targetKey, input, inputJson, text, chars, usage, messageId, isSidechain, agent, line,
+//   { ts, role, model, kind, tool, toolUseId, target, targetKey, input, inputJson, command, text, chars, isError, usage, messageId, isSidechain, agent, line,
 //     origin, entrypoint, isMeta, sessionId, cwd }
 // A tool_result entry also has `isError`: the is_error flag of its block (a failed tool call).
 // kind: 'user' (text the user typed), 'meta' (user-role text that the transcript marks as not typed by the user: isMeta,
@@ -15,6 +15,7 @@
 // `target` of a tool_use entry is the first target field of its input, and `targetKey` names that field (file_path, path,
 // notebook_path, command, pattern, url or description); both are null for other entries.
 // `input` is the input object of a tool call; it is null on other kinds, and when the input of a call is not an object.
+// `command` is the input command of a tool_use (null for other tools).
 // `usage` is set on the first entry of a record only, so a sum over entries counts a record once.
 // `inputJson` is the serialized input of a tool call, kept only when the read asks for it (`withInput`), otherwise null. `origin` is the object the host writes for a message (or null), `entrypoint` the host
 // entrypoint string (or null), `isMeta` the record's meta flag, `sessionId` and `cwd` the record's session and working directory.
@@ -99,7 +100,7 @@ export function entriesOf(record, agent = null, withInput = false) {
     cwd: typeof record.cwd === 'string' ? record.cwd : null,
   };
   if (record.type === 'system' && record.subtype === 'compact_boundary') {
-    return [{ ts, role: 'system', model: null, kind: 'compaction', tool: null, toolUseId: null, target: null, input: null, inputJson: null, text: null, chars: 0, usage: null, messageId: null, isSidechain, agent, ...host }];
+    return [{ ts, role: 'system', model: null, kind: 'compaction', tool: null, toolUseId: null, target: null, input: null, inputJson: null, command: null, text: null, chars: 0, isError: false, usage: null, messageId: null, isSidechain, agent, ...host }];
   }
   const message = isObject(record.message) ? record.message : {};
   const role = typeof message.role === 'string' ? message.role : (typeof record.type === 'string' ? record.type : null);
@@ -113,7 +114,7 @@ export function entriesOf(record, agent = null, withInput = false) {
   const entries = [];
   for (const block of blocks) {
     if (!isObject(block)) continue;
-    const base = { ts, role, model, tool: null, toolUseId: null, target: null, targetKey: null, input: null, inputJson: null, text: null, chars: 0, messageId, isSidechain, agent, ...host };
+    const base = { ts, role, model, tool: null, toolUseId: null, target: null, targetKey: null, input: null, inputJson: null, command: null, text: null, chars: 0, messageId, isSidechain, agent, ...host };
     if (block.type === 'text' && typeof block.text === 'string') {
       const kind = role === 'user' ? (meta ? 'meta' : isTaskNotification(record, block.text) ? 'notification' : isSystemNotice(record, block.text) ? 'meta' : 'user') : 'text';
       entries.push({ ...base, kind, text: block.text, chars: block.text.length });
@@ -121,8 +122,9 @@ export function entriesOf(record, agent = null, withInput = false) {
       entries.push({ ...base, kind: 'thinking' });
     } else if (block.type === 'tool_use') {
       const serialized = JSON.stringify(block.input ?? null) ?? '';
+      const command = isObject(block.input) && typeof block.input.command === 'string' ? block.input.command : null;
       const named = targetOf(block.input);
-      entries.push({ ...base, kind: 'tool_use', tool: typeof block.name === 'string' ? block.name : null, toolUseId: typeof block.id === 'string' ? block.id : null, target: named?.value ?? null, targetKey: named?.key ?? null, input: isObject(block.input) ? block.input : null, inputJson: withInput ? serialized : null, chars: serialized.length });
+      entries.push({ ...base, kind: 'tool_use', tool: typeof block.name === 'string' ? block.name : null, toolUseId: typeof block.id === 'string' ? block.id : null, target: named?.value ?? null, targetKey: named?.key ?? null, input: isObject(block.input) ? block.input : null, inputJson: withInput ? serialized : null, command, chars: serialized.length });
     } else if (block.type === 'tool_result') {
       const text = resultText(block.content);
       entries.push({ ...base, kind: 'tool_result', toolUseId: typeof block.tool_use_id === 'string' ? block.tool_use_id : null, isError: block.is_error === true, text, chars: text.length });
@@ -307,6 +309,35 @@ export async function readTranscriptTail(file, { maxBytes = TRANSCRIPT_TAIL_BYTE
     for (const entry of entriesOf(record, null)) entries.push({ ...entry, line: records });
   }
   return { entries, skipped, records, truncated: start > 0 };
+}
+
+// Bash calls of one transcript file in file order: { command, resultBytes, isError, agent, ts }. resultBytes is the UTF-8 size of the
+// paired tool_result (0 when there is none). A call is counted once per tool_use id, so a row repeated after a compaction boundary
+// (or written again under the same message id) adds nothing, while two calls of one message keep their own ids and both count.
+export async function readBashCalls(file, { agent = null } = {}) {
+  const { entries } = await readTranscript(file, { agent });
+  const results = new Map();
+  for (const entry of entries) {
+    if (entry.kind === 'tool_result' && entry.toolUseId !== null && !results.has(entry.toolUseId)) results.set(entry.toolUseId, entry);
+  }
+  const counted = new Set();
+  const calls = [];
+  for (const entry of entries) {
+    if (entry.kind !== 'tool_use' || entry.tool !== 'Bash' || entry.command === null) continue;
+    if (entry.toolUseId !== null) {
+      if (counted.has(entry.toolUseId)) continue;
+      counted.add(entry.toolUseId);
+    }
+    const result = entry.toolUseId === null ? undefined : results.get(entry.toolUseId);
+    calls.push({
+      command: entry.command,
+      resultBytes: result ? Buffer.byteLength(result.text ?? '', 'utf8') : 0,
+      isError: result ? result.isError : false,
+      agent: entry.agent,
+      ts: entry.ts,
+    });
+  }
+  return calls;
 }
 
 // Counts for the format probe. Each count is per record, not per entry.

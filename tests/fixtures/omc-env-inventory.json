@@ -158,6 +158,10 @@
       "class": "public"
     },
     {
+      "name": "OMC_CI_EVIDENCE",
+      "class": "public"
+    },
+    {
       "name": "OMC_CLAUDE_CONFIG_DIR",
       "class": "public"
     },
@@ -1071,6 +1075,10 @@
     },
     {
       "name": "OMC_PRESERVE_MAX_BYTES",
+      "class": "public"
+    },
+    {
+      "name": "OMC_PRIVATE_TAGS",
       "class": "public"
     },
     {
