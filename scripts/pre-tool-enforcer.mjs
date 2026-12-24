@@ -3803,11 +3803,18 @@ function offRecordEgressToolName(toolName) {
   const name = String(toolName || '');
   return name.startsWith('mcp__') ? name.slice(name.lastIndexOf('__') + 2) : name;
 }
+// The voice_call actions that hand nothing to the call: get_status reads the local call store, and end_call hangs up, which stops
+// the audio of a call that is already running. end_call with text, a task or a pane is refused like every other action.
+function endsOrReadsVoiceCall(input) {
+  if (input?.action === 'get_status') return true;
+  return input?.action === 'end_call' && input.text === undefined && input.task === undefined && input.pane === undefined;
+}
 // The refusal of an egress tool call in an off-record session. The session is the one of the hook input (data.session_id), never
 // CLAUDE_CODE_SESSION_ID: an MCP server keeps the id it had at its start. Undefined when the call may go on.
 function offRecordEgressRefusal(data) {
   const tool = offRecordEgressToolName(data?.tool_name ?? data?.toolName);
   if (!OFF_RECORD_EGRESS_TOOLS.has(tool) && !tool.startsWith('hindsight_')) return undefined;
+  if (tool === 'voice_call' && endsOrReadsVoiceCall(data?.tool_input ?? data?.toolInput)) return undefined;
   const sessionId = typeof data?.session_id === 'string' ? data.session_id : typeof data?.sessionId === 'string' ? data.sessionId : '';
   // A marker that cannot be read counts as present, as in every other gate: the call is refused.
   if (!offRecordMarkedSync(sessionId)) return undefined;
