@@ -146,7 +146,18 @@ import { qualityGatesListCommand } from './commands/quality-gates.js';
 import { finalizeCheck, finalizeInit, finalizeRecordReview, finalizeRequire, finalizeRun } from './commands/finalize.js';
 import { operateObserve, operateResume, operateStart, operateStatus, operateStop } from './commands/operate.js';
 import { OPERATE_DEFAULTS } from '../operate/state.js';
-import { toolPolicyList, toolPolicyReview, toolPolicySetEnabled, toolPolicyShow, toolPolicyStatus } from './commands/tool-policy.js';
+import {
+  toolPolicyList,
+  toolPolicyPackAdd,
+  toolPolicyPackRemove,
+  toolPolicyReview,
+  toolPolicySetEnabled,
+  toolPolicyShowTarget,
+  toolPolicyBacktest,
+  toolPolicyStatus,
+  toolPolicyTest,
+  toolPolicyTrust,
+} from './commands/tool-policy.js';
 import { disciplineCommand } from './commands/discipline.js';
 import { ciEvidenceChallenge, ciEvidenceCollect, ciEvidenceSign, ciEvidenceVerify } from '../lib/ci-evidence/commands.js';
 import { teamCommand } from './commands/team.js';
@@ -2234,10 +2245,10 @@ toolPolicyCmd
   });
 
 toolPolicyCmd
-  .command('show <name>')
-  .description('Describe one policy, whether it is enabled, and its parameters')
-  .action((name: string) => {
-    process.exitCode = toolPolicyShow(name, { cwd: process.cwd() });
+  .command('show <name-or-source>')
+  .description('Describe one catalog policy, or print the manifest of a pack and whether its checksums hold; no policy file is loaded')
+  .action(async (target: string) => {
+    process.exitCode = await toolPolicyShowTarget(target, { cwd: process.cwd() });
   });
 
 toolPolicyCmd
@@ -2254,6 +2265,70 @@ toolPolicyCmd
   .option('--scope <scope>', 'switch file: project, local or user', 'project')
   .action((name: string, options: { scope: string }) => {
     process.exitCode = toolPolicySetEnabled(name, options.scope, false, { cwd: process.cwd() });
+  });
+
+toolPolicyCmd
+  .command('trust <file>')
+  .description('Record the SHA-256 of a custom policy file in ~/.omc/tool-policy-trust.json, so the hook runs it until it changes')
+  .action((file: string) => {
+    process.exitCode = toolPolicyTrust(file, { cwd: process.cwd() });
+  });
+
+toolPolicyCmd
+  .command('add <source>')
+  .description('Install a pack from a directory, a .tar.gz archive or an https URL, after an integrity check against its own SHA256SUMS')
+  .option('--all', 'enable every policy of the pack')
+  .option('--policy <names>', 'enable these policies, comma-separated, instead of the safeUnattended ones')
+  .option('--category <names>', 'enable the policies of these categories, comma-separated')
+  .option('--sha256 <hex>', 'refuse the download unless the archive has this SHA-256; https URLs only')
+  .action(async (source: string, options: { all?: boolean; policy?: string; category?: string; sha256?: string }) => {
+    process.exitCode = await toolPolicyPackAdd(
+      source,
+      {
+        all: options.all,
+        policies: options.policy?.split(',').filter(Boolean),
+        categories: options.category?.split(',').filter(Boolean),
+        sha256: options.sha256,
+      },
+      { cwd: process.cwd() },
+    );
+  });
+
+toolPolicyCmd
+  .command('remove <name>')
+  .description('Delete an installed pack and disable its policies')
+  .action((name: string) => {
+    process.exitCode = toolPolicyPackRemove(name, { cwd: process.cwd() });
+  });
+
+toolPolicyCmd
+  .command('test')
+  .description('Run one call through the switch, or through one policy file, and exit 1 unless the decision is the expected one (2 when the file fails)')
+  .option('--event <event>', 'hook event; only PreToolUse is tested', 'PreToolUse')
+  .requiredOption('--tool <name>', 'tool name, for example Bash')
+  .option('--command <text>', 'the Bash command of the call')
+  .option('--path <path>', 'the file path of a file tool call')
+  .option('--file <policy.mjs>', 'test only this policy file; it is run without trust')
+  .requiredOption('--expect <decision>', 'the expected decision: allow, ask, deny or instruct')
+  .action(async (options: { event: string; tool: string; command?: string; path?: string; file?: string; expect: string }) => {
+    process.exitCode = await toolPolicyTest({
+      cwd: process.cwd(),
+      event: options.event,
+      tool: options.tool,
+      command: options.command,
+      path: options.path,
+      file: options.file,
+      expect: options.expect,
+    });
+  });
+
+toolPolicyCmd
+  .command('backtest <policy>')
+  .description('Replay one catalog policy on the Bash calls of the local transcripts and list the calls it would refuse or ask about')
+  .option('--days <n>', 'the transcripts of the last n days', (value: string) => Number.parseInt(value, 10), 7)
+  .option('--session <id>', 'only this session')
+  .action(async (policy: string, options: { days: number; session?: string }) => {
+    process.exitCode = await toolPolicyBacktest(policy, { cwd: process.cwd(), days: options.days, session: options.session });
   });
 
 toolPolicyCmd

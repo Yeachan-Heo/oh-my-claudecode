@@ -372,21 +372,24 @@ export function applyTools(projectDir, tools) {
 }
 
 /**
- * Removes only the deny rules this module added, then forgets them, in each directory given. Rules the user wrote stay. The older
- * project file is only read: `legacy` names the known rules it lists that the settings still deny, and restore removes none of
- * them. With no record at all, `unrecorded` names the known rules the settings deny (apart from `legacy`): restore cannot tell them
- * from the user's own. Returns { ok, removed, unrecorded, legacy }, or { ok: false, message, removed } at the first directory that
+ * Removes only the deny rules this module added, then forgets them, in each directory given (or the one directory). Rules the
+ * user wrote stay. The older project file is only read: `legacy` names the known rules it lists that the settings still deny,
+ * and restore removes none of them. With no record at all, `unrecorded` names the known rules the settings deny (apart from
+ * `legacy`): restore cannot tell them from the user's own.
+ * Returns { ok, removed, unrecorded, legacy }, or { ok: false, message, removed, unrecorded, legacy } at the first directory that
  * cannot be restored: removed holds the rules taken out of the directories before it, and the message names that directory.
  */
 export function restoreTools(projectDirs) {
-  if (typeof projectDirs === 'string') return restoreToolsIn(projectDirs);
+  const dirs = Array.isArray(projectDirs) ? projectDirs : [projectDirs];
   // Sets: a rule that two directories both hold is named once.
   const removed = new Set();
   const unrecorded = new Set();
   const legacy = new Set();
-  for (const projectDir of projectDirs) {
+  for (const projectDir of dirs) {
     const result = restoreToolsIn(projectDir);
-    if (!result.ok) return { ok: false, message: `${projectDir}: ${result.message}`, removed: [...removed] };
+    if (!result.ok) {
+      return { ok: false, message: `${projectDir}: ${result.message}`, removed: [...removed, ...(result.removed ?? [])], unrecorded: [...unrecorded], legacy: [...legacy] };
+    }
     for (const rule of result.removed) removed.add(rule);
     for (const rule of result.unrecorded) unrecorded.add(rule);
     for (const rule of result.legacy) legacy.add(rule);

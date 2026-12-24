@@ -2923,7 +2923,7 @@ function isShellCommandCall(toolName, toolInput) {
   return toolName === 'Bash' || (toolName === 'Monitor' && typeof toolInput?.command === 'string');
 }
 
-// Notes of the Bash checks (the opt-in shell checks, OMC_SHELL_CHECKS=1, and the snapshot note of the git guardrails) ride on whatever output the hook emits, unless it denies.
+// Notes of the Bash checks (the opt-in shell checks, OMC_SHELL_CHECKS=1, the snapshot note of the git guardrails and the loop guard, OMC_LOOP_GUARD) ride on whatever output the hook emits, unless it denies.
 let shellCheckContext = '';
 function withShellCheckContext(output) {
   if (!shellCheckContext || !output || typeof output !== 'object') return output;
@@ -3577,15 +3577,15 @@ function planWritePathAllowed(filePath, cwd) {
     && planEntryAllowed(walkKernelPath(target, cwd, false), nativePlansDir);
 }
 
-// The switch files of lib/tool-policy.mjs (scopePath): the project, the local and the user file. Same paths, kept here so that the
-// catalog module stays unloaded while none of them exists.
-function toolPolicySwitchFileExists(cwd) {
-  // The project switch files sit in the project root, an ancestor of cwd, so every ancestor is checked (a superset of the root).
+// The switch files of lib/tool-policy.mjs (scopePath): the project, the local and the user file, and the two directories of custom
+// policy files (tool-policy-custom.mjs). Same paths, kept here so that the catalog module stays unloaded while none of them exists.
+function toolPolicyFilesExist(cwd) {
+  // The project files and directory sit in the project root, an ancestor of cwd, so every ancestor is checked (a superset of the root).
   for (let dir = resolve(cwd); ; dir = join(dir, '..')) {
-    if (existsSync(join(dir, '.omc', 'tool-policies.json')) || existsSync(join(dir, '.omc', 'tool-policies.local.json'))) return true;
+    if (['tool-policies.json', 'tool-policies.local.json', 'tool-policies'].some((name) => existsSync(join(dir, '.omc', name)))) return true;
     if (join(dir, '..') === dir) break;
   }
-  return existsSync(join(homedir(), '.omc', 'tool-policies.json'));
+  return ['tool-policies.json', 'tool-policies'].some((name) => existsSync(join(homedir(), '.omc', name)));
 }
 
 // One row of a guard's log: <point>.jsonl in OMC_JEV_LOG_DIR or <state dir>/jev.
@@ -4854,16 +4854,18 @@ async function main() {
       } catch { /* fail-open */ }
     }
 
-    // Opt-in tool policy catalog (lib/tool-policy.mjs): the policies that a .omc/tool-policies*.json file or ~/.omc/tool-policies.json
-    // enables decide the call. OMC_TOOL_POLICIES=0 turns it off. The catalog is imported only when a switch file exists, so a user
-    // without one pays no import. Fail-open: an error here leaves the hook as without the catalog.
+    // Opt-in tool policies (lib/tool-policy.mjs): the catalog and pack policies that a .omc/tool-policies*.json file or
+    // ~/.omc/tool-policies.json enables, and the trusted custom policy files, decide the call. OMC_TOOL_POLICIES=0 turns it off. The
+    // module is imported only when one of those files or directories exists. Fail-open: an error here leaves the hook as without it.
     const toolPolicyCwd = typeof data.cwd === 'string' && data.cwd !== '' ? data.cwd : directory;
-    if (process.env.OMC_TOOL_POLICIES !== '0' && toolPolicySwitchFileExists(toolPolicyCwd)) {
+    if (process.env.OMC_TOOL_POLICIES !== '0' && toolPolicyFilesExist(toolPolicyCwd)) {
       try {
         const { evaluateToolPolicies } = await import('./lib/tool-policy.mjs');
-        const verdict = evaluateToolPolicies({
+        const verdict = await evaluateToolPolicies({
           toolName,
           toolInput: data.toolInput || data.tool_input || {},
+          payload: data,
+          sessionId,
           cwd: toolPolicyCwd,
           permissionMode: typeof data.permission_mode === 'string' ? data.permission_mode : '',
           careful: sessionGuard?.careful === true,
@@ -4883,6 +4885,31 @@ async function main() {
         // An ask waits for the refusals that run after it: the call is asked only when nothing else refuses it.
         if (verdict?.decision === 'ask') pendingToolAsk ??= verdict.reason;
         if (verdict?.decision === 'instruct') toolPolicyContext = verdict.reason;
+      } catch { /* fail-open */ }
+    }
+
+    // Opt-in loop guard (OMC_LOOP_GUARD=warn|stop, lib/loop-guard.mjs): a note rides on the output; in stop mode a call that repeats
+    // past the stop count is refused and ends the turn. Fail-open: any error leaves the hook behaving as without the guard.
+    if (['warn', 'stop'].includes(String(process.env.OMC_LOOP_GUARD ?? '').trim())) {
+      try {
+        const { evaluateLoopGuard } = await import('./lib/loop-guard.mjs');
+        const verdict = await evaluateLoopGuard(data, directory);
+        if (verdict?.deny) {
+          const reason = denialReasonWithCounter('loop-guard', verdict.deny.reason, data, stateDir);
+          if (reason !== null) {
+            emitPreToolUseOutput({
+              continue: false,
+              stopReason: verdict.deny.stopReason,
+              hookSpecificOutput: {
+                hookEventName: 'PreToolUse',
+                permissionDecision: 'deny',
+                permissionDecisionReason: reason,
+              },
+            }, data);
+            return;
+          }
+        }
+        if (verdict?.note) shellCheckContext = [shellCheckContext, verdict.note].filter(Boolean).join('\n\n');
       } catch { /* fail-open */ }
     }
 
