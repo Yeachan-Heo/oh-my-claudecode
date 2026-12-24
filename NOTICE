@@ -2,6 +2,13 @@ Third-party notices
 
 This file lists third-party material whose text or data is used in this repository, as required by the licenses of that material.
 
+scripts/lib/tool-output-compress.mjs follows the documented behaviour of the following projects. No code is copied; the
+module is written in JavaScript from that description.
+
+- headroom, licensed under the Apache License, Version 2.0: text and log compression, how compression works, its
+  documented limitations, and the JSON array rules of SmartCrusher (scripts/lib/tool-output-compress-json.mjs).
+- rtk, licensed under the Apache License, Version 2.0: the minimum saving threshold of 20% for a compressed result.
+
 aider (https://github.com/Aider-AI/aider), Apache License 2.0
   The repository map in src/tools/repo-map-tools.ts follows the ranking described
   in aider's repository map article: files are nodes of a graph linked by the
