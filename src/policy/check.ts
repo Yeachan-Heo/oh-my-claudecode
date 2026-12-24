@@ -34,6 +34,9 @@ type CheckContext = CheckOptions & { evidence: PolicyEvidence; omc: OmcStateSour
 /** The label of the managed settings sources in the evidence (evidence.ts). */
 const MANAGED_SETTINGS_LABEL = 'settings.managed';
 
+/** The label of the managed settings sources in the evidence (evidence.ts). */
+const MANAGED_SETTINGS_LABEL = 'settings.managed';
+
 function finding(checkId: string, ocPath: string, message: string, fixHint: string): PolicyFinding {
   return { checkId, ocPath, message, fixHint };
 }

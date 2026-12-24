@@ -152,6 +152,31 @@ describe('observation hooks as processes', () => {
     expect(out).toContain('auth token rotation');
   });
 
+  it('after a compaction the memory bridge adds the index to a read again, and a startup does not', async () => {
+    execFileSync('git', ['init', '-q'], { cwd: proj });
+    const omcRoot = await resolveOmcStateRoot(proj);
+    const db = openEvents(omcRoot)!;
+    try {
+      insertObservation(db, 's1', 1000, { type: 'decision', title: 'auth token rotation', narrative: '', files: '', concepts: '' });
+    } finally {
+      closeEvents(db);
+    }
+    const config = join(root, 'claude-config');
+    const env = { OMC_OBSERVATIONS: '1', HOME: home, CLAUDE_CONFIG_DIR: config };
+    const read = { session_id: 's-compact', tool_name: 'Read', tool_input: { file_path: join(config, 'projects', '-proj', 'memory', 'MEMORY.md') }, cwd: proj };
+    const start = (source: string) => runHook('session-start.mjs', { hook_event_name: 'SessionStart', session_id: 's-compact', source, cwd: proj }, { ...env, OMC_HOOK_BACKGROUND_CHILD: '1' });
+
+    expect(runHook('memory-bridge-pretool.mjs', read, env)).toContain('auth token rotation');
+    expect(runHook('memory-bridge-pretool.mjs', read, env)).toBe('');
+
+    expect(start('startup')).toContain('[OBSERVATION INDEX]');
+    expect(runHook('memory-bridge-pretool.mjs', read, env), 'a startup leaves the record: the block stays out').toBe('');
+
+    expect(start('compact')).toContain('[OBSERVATION INDEX]');
+    expect(runHook('memory-bridge-pretool.mjs', read, env), 'the block is lost in the compaction: it comes back once').toContain('auth token rotation');
+    expect(runHook('memory-bridge-pretool.mjs', read, env)).toBe('');
+  });
+
   it('session start lists the observations of the project with the mem ids of its events database', async () => {
     // A project with a .git entry is a workspace for session start; its state root is <project>/.omc, the same in both processes.
     execFileSync('git', ['init', '-q'], { cwd: proj });
