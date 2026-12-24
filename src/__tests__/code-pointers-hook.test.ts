@@ -288,7 +288,7 @@ describe('code-pointers module', () => {
     expect(source).toMatch(/^import \{ hardenWindowsExeSearch \} from '\.\/windows-search\.mjs';$/m);
     expect(source).toMatch(/^\s*hardenWindowsExeSearch\(\);$/m);
     const hardenAt = source.indexOf('hardenWindowsExeSearch();');
-    const loadAt = source.indexOf("import(new URL('../../dist/");
+    const loadAt = source.indexOf('import(pathToFileURL(POINTERS_MODULE)');
     expect(loadAt).not.toBe(-1);
     expect(hardenAt).toBeLessThan(loadAt);
   });

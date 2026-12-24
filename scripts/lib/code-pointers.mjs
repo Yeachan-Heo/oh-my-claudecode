@@ -5,7 +5,11 @@
  * no block leaves the prompt unchanged. With a switch off nothing is imported and nothing runs.
  */
 
+import { dirname, join } from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { hardenWindowsExeSearch } from './windows-search.mjs';
+
+const POINTERS_MODULE = join(dirname(fileURLToPath(import.meta.url)), '..', '..', 'dist', 'lib', 'code-index', 'pointers.js');
 
 function skipped() {
   return (process.env.OMC_SKIP_HOOKS || '').split(',').map((token) => token.trim()).includes('code-pointers');
@@ -15,7 +19,7 @@ async function pointerBlock(cwd, text) {
   // The pointer module runs git: the Windows executable search must not start from the working directory.
   hardenWindowsExeSearch();
   try {
-    const pointers = await import(new URL('../../dist/lib/code-index/pointers.js', import.meta.url));
+    const pointers = await import(pathToFileURL(POINTERS_MODULE).href);
     return await pointers.pointerBlockWithin(cwd, text);
   } catch {
     return '';

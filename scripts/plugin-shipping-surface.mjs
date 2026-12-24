@@ -31,6 +31,7 @@ const OPTIONAL_GENERATED_PAYLOADS = new Set([
   'dist/features/tuner/schedule.js',
   'dist/features/tuner/state.js',
   'dist/hooks/beads-context/core.js',
+  'dist/lib/code-index/pointers.js',
   'dist/lib/presence.js',
 ]);
 
