@@ -58,6 +58,7 @@ import { doctorJevCommand } from './commands/doctor-jev.js';
 import { crashListCommand, crashReportCommand, crashShowCommand, printCrashReport } from './commands/crash.js';
 import { doctorBinaryCommand } from './commands/doctor-binary.js';
 import { jevStatusCommand } from './commands/jev-status.js';
+import { runTmpCommand, type TmpAction, type TmpResult } from './commands/tmp.js';
 import { kmCommand } from './commands/km.js';
 import { docsExportCommand } from './commands/docs-export.js';
 import { whatsNewList, whatsNewRecord } from './commands/whats-new.js';
@@ -69,7 +70,6 @@ import {
   jevOnnxServeCommand,
   jevOnnxVerifyCommand,
 } from './commands/jev-onnx.js';
-import { runTmpCommand, type TmpAction } from './commands/tmp.js';
 import { advisorCommand } from './commands/advisor.js';
 import { secretCommand } from './commands/secret.js';
 import { prPrecheckCommand } from './commands/pr-precheck.js';
@@ -162,6 +162,7 @@ import { registerTermCommand } from './commands/term.js';
 import { verifyTreeCommand } from '../verify-tree/command.js';
 import { toolsCommand } from './commands/tools-serve.js';
 import { profileCommand } from './commands/profile.js';
+import { verifyTreeCommand } from '../verify-tree/command.js';
 import { warnIfWin32 } from './win32-warning.js';
 import { autoresearchCommand } from './autoresearch.js';
 import { parseHudWatchInterval, runHudWatchLoop } from './hud-watch.js';
@@ -1943,13 +1944,18 @@ const tmpCmd = program
   .command('tmp')
   .description('Inspect and clean temp files tracked under OMC_TEMP_CLEANUP');
 
+function printTmpResult(result: TmpResult): void {
+  console.log(result.output);
+  process.exitCode = result.exitCode;
+}
+
 const tmpActions: TmpAction[] = ['status', 'dry-run', 'clean'];
 for (const action of tmpActions) {
   tmpCmd
     .command(action)
     .description(`${action} tracked temp files`)
     .action(() => {
-      console.log(runTmpCommand(action, { cwd: process.cwd() }));
+      printTmpResult(runTmpCommand(action, { cwd: process.cwd() }));
     });
 }
 
@@ -1957,7 +1963,22 @@ tmpCmd
   .command('forget <path>')
   .description('Stop tracking a file without deleting it')
   .action((filePath: string) => {
-    console.log(runTmpCommand('forget', { cwd: process.cwd(), filePath }));
+    printTmpResult(runTmpCommand('forget', { cwd: process.cwd(), filePath }));
+  });
+
+tmpCmd
+  .command('track <path> <category>')
+  .description('Track a file under the OS temp dir as test or temp (refused outside it, exit 1); clean never collects a test row, only forget or deep does')
+  .action((filePath: string, category: string) => {
+    printTmpResult(runTmpCommand('track', { cwd: process.cwd(), filePath, category }));
+  });
+
+tmpCmd
+  .command('deep')
+  .description('Delete stale OMC temp dirs and tracked files over 500 MB; lists them only (exit 1) without --yes')
+  .option('--yes', 'delete the listed items')
+  .action((options: { yes?: boolean }) => {
+    printTmpResult(runTmpCommand('deep', { cwd: process.cwd(), yes: options.yes }));
   });
 
 program
@@ -2930,6 +2951,7 @@ program.addCommand(verifyTreeCommand());
 program.addCommand(remoteCommand());
 program.addCommand(secretCommand());
 program.addCommand(profileCommand());
+program.addCommand(verifyTreeCommand());
 
 /**
  * Returns the fully-configured commander program.
