@@ -7,6 +7,7 @@ Nothing here is sandboxed: the code has the rights of the user who runs the serv
 src/lib/research-runner.ts with the project root as working directory, and that module kills it on timeout or shutdown.
 """
 
+import codecs
 import contextlib
 import io
 import json
@@ -16,12 +17,12 @@ import tempfile
 import traceback
 import types
 
-# Per stream of one cell. A longer output keeps its head and its tail, with the number of bytes cut between them.
-CAPTURE_MAX_BYTES = 1024 * 1024
-
-# Per text of a reply: stdout, stderr, the error message and the traceback. The reply is one JSON line, and json.dumps
-# writes a non-ASCII character as up to 12 bytes, so four texts of this size stay under the reply limit of the server.
+# Per text of a reply: stdout, stderr, the error message and the traceback. A longer text keeps its head and its tail, with
+# the number of characters cut between them. The reply is one JSON line, and json.dumps writes a non-ASCII character as up
+# to 12 bytes, so four texts of this size stay under the reply limit of the server.
 TEXT_MAX_CHARS = 256 * 1024
+# Bytes read at a time from the capture of a stream. A stream is decoded in pieces, so its size is not limited by a read.
+READ_CHUNK_BYTES = 64 * 1024
 
 
 def clip(text):
@@ -32,16 +33,25 @@ def clip(text):
 
 
 def read_capture(capture):
-    size = capture.seek(0, os.SEEK_END)
-    if size <= CAPTURE_MAX_BYTES:
-        capture.seek(0)
-        return capture.read().decode("utf-8", "replace")
-    half = CAPTURE_MAX_BYTES // 2
+    """Text of one stream of a cell, clipped to TEXT_MAX_CHARS. The marker counts every character the stream holds."""
+    decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
+    head = ""  # the first TEXT_MAX_CHARS characters
+    tail = ""  # the last TEXT_MAX_CHARS characters
+    total = 0
     capture.seek(0)
-    head = capture.read(half).decode("utf-8", "replace")
-    capture.seek(size - half)
-    tail = capture.read(half).decode("utf-8", "replace")
-    return f"{head}\n[truncated {size - 2 * half} bytes]\n{tail}"
+    while True:
+        chunk = capture.read(READ_CHUNK_BYTES)
+        text = decoder.decode(chunk, final=not chunk)
+        total += len(text)
+        if len(head) < TEXT_MAX_CHARS:
+            head += text[:TEXT_MAX_CHARS - len(head)]
+        tail = (tail + text)[-TEXT_MAX_CHARS:]
+        if not chunk:
+            break
+    if total <= TEXT_MAX_CHARS:
+        return head
+    half = TEXT_MAX_CHARS // 2
+    return f"{head[:half]}\n[truncated {total - 2 * half} characters]\n{tail[-half:]}"
 
 
 def run_code(request_id, code, namespace):
@@ -73,8 +83,8 @@ def run_code(request_id, code, namespace):
             os.dup2(saved_err, 2)
             os.close(saved_out)
             os.close(saved_err)
-        stdout = clip(read_capture(out_file))
-        stderr = clip(read_capture(err_file))
+        stdout = read_capture(out_file)
+        stderr = read_capture(err_file)
     if error is None:
         return {"id": request_id, "success": True, "stdout": stdout, "stderr": stderr, "error": None}
     tb = error.__traceback__
