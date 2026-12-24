@@ -9,6 +9,7 @@
 import { existsSync, readFileSync, readdirSync, rmSync, mkdirSync, writeFileSync, symlinkSync, lstatSync, readlinkSync, unlinkSync, renameSync, statSync } from 'fs';
 import { fork, spawn } from 'child_process';
 import { performance } from 'node:perf_hooks';
+import { loadRecallBridge } from './lib/recall-bridge.mjs';
 import { join, dirname, basename, resolve, relative, isAbsolute } from 'path';
 import { homedir } from 'os';
 import { createRequire } from 'node:module';
@@ -2101,11 +2102,14 @@ const indivisibleMessages = new Set();
 // off the two read the memory that is saved. The run advisories do not read the memory and run alongside the rescan. The quota
 // horizon (OMC_QUOTA_HORIZON=1) is read from the quota state at this point and is empty unless the quota is tight.
 // The workspace layout block (opt-in, see workspaceTreeBlock) and the repo map block (opt-in, see repoMapStartEnabled) are
-// returned apart: the main path fits them after the advisories.
-async function workspaceAdvisoryMessages({ directory, omcRoot, data, sessionId, projectMemoryModules }) {
+// returned apart: the main path fits them after the advisories. The external context is a remote request that does not read the
+// memory: it starts before the rescan, so the rescan does not take its time from the budget.
+async function workspaceAdvisoryMessages({ directory, omcRoot, data, sessionId, projectMemoryModules, deadline }) {
   const runs = absorbedAdvisoryMessages({ stateRoot: omcRoot }, sessionId);
   // Opt-in (OMC_ESCALATION=1): the open escalations of the project, read in-process (one small file).
   const escalation = process.env.OMC_ESCALATION === '1' ? openEscalationsMessage(omcRoot) : null;
+  // An off-record session (a resumed one can be) sends no request.
+  const externalPending = offRecordMarkedSync(sessionId) ? null : settledStep(externalStartMessage(directory, deadline));
   await settledStep(runAbsorbedStep('rescan', { directory, sessionId }));
   const treeEnabled = workspaceTreeEnabled(data.source);
   const repoMapEnabled = repoMapStartEnabled();
@@ -2126,13 +2130,14 @@ async function workspaceAdvisoryMessages({ directory, omcRoot, data, sessionId, 
       refreshOffNotice = resolved === null ? null : repoMapRefreshOffNotice(runtimeBase, resolved);
     } catch { /* best-effort: the refresh never breaks SessionStart */ }
   }
-  const [wiki, summary, autoMemory, tree, repoMap, observations] = await Promise.all([
+  const [wiki, summary, autoMemory, tree, repoMap, observations, external] = await Promise.all([
     settledStep(runAbsorbedStep('wiki', { data })),
     projectMemoryModules ? projectMemorySummaryMessage(directory, projectMemoryModules) : null,
     autoMemoryMessage(directory),
     treeEnabled ? settledStep(workspaceTreeBlock(directory, projectMemoryModules)) : null,
     repoMapEnabled ? settledStep(runAbsorbedStep('repo-map', { directory, budgetTokens: repoMapStartTokens() })) : null,
     observationIndexMessage(omcRoot),
+    externalPending,
   ]);
   const wikiMessage = wiki && envelopeText ? envelopeText.untrustedEnvelopeAround(wiki, 'file-content') : wiki;
   if (wikiMessage && envelopeText) indivisibleMessages.add(wikiMessage);
@@ -2140,7 +2145,7 @@ async function workspaceAdvisoryMessages({ directory, omcRoot, data, sessionId, 
   const observationMessage = observations && envelopeText ? envelopeText.untrustedEnvelopeAround(observations, 'file-content') : observations;
   if (observationMessage && envelopeText) indivisibleMessages.add(observationMessage);
   const quota = quotaHorizonNote({ omcRoot, sessionId });
-  return { advisories: [wikiMessage, summary, autoMemory, observationMessage, quota?.text, escalation, ...(await runs), changeWindowAdvisory(directory), referencesMessage(directory)].filter(Boolean), tree, autoMemory, quota, repoMap, refreshOffNotice };
+  return { advisories: [wikiMessage, summary, autoMemory, observationMessage, quota?.text, escalation, external, ...(await runs), changeWindowAdvisory(directory), referencesMessage(directory)].filter(Boolean), tree, autoMemory, quota, repoMap, refreshOffNotice };
 }
 
 // npm root -g runs synchronously in the hook process: it gets at most the time left of the hook's own budget.
@@ -2201,6 +2206,19 @@ async function workspaceTreeBlock(directory, projectMemoryModules) {
   const tree = await runAbsorbedStep('tree', { directory, deadlineMs: WORKSPACE_TREE_BUDGET_MS, skipPaths });
   return tree?.full ? tree : null;
 }
+
+// The external memory context at session start (OMC_MEMORY_EXTERNAL_CONFIG with the claude-mem provider): one request for the
+// project, cut off at the session start deadline. The bridge returns the text already framed as untrusted data, or null.
+async function externalStartMessage(directory, deadline) {
+  if (!process.env.OMC_MEMORY_EXTERNAL_CONFIG) return null;
+  const bridge = loadRecallBridge();
+  if (!bridge) return null;
+  const budgetMs = Math.min(EXTERNAL_START_MAX_MS, deadline - Date.now());
+  if (budgetMs <= 0) return null;
+  return bridge.sessionStartExternal({ cwd: directory, env: process.env, budgetMs });
+}
+
+const EXTERNAL_START_MAX_MS = 3000;
 
 // The observation index (OMC_OBSERVATIONS=1): the newest observations of the project. Null without the switch, the store or rows.
 async function observationIndexMessage(omcRoot) {
@@ -3250,7 +3268,7 @@ ${framed}
     // context, restore included, still fits, so a slow or failing step drops only its own text.
     // The batch collect runs beside the advisories and reports to the user (systemMessage), not to the model context.
     const batchLine = batchCollectMessage(directory);
-    const { advisories: workspaceAdvisories, tree, autoMemory, quota, repoMap, refreshOffNotice } = await workspaceAdvisoryMessages({ directory, omcRoot, data, sessionId, projectMemoryModules });
+    const { advisories: workspaceAdvisories, tree, autoMemory, quota, repoMap, refreshOffNotice } = await workspaceAdvisoryMessages({ directory, omcRoot, data, sessionId, projectMemoryModules, deadline: sessionStartDeadline });
     if (refreshOffNotice) userMessages.push(cleanBlock(refreshOffNotice));
     const advisories = [...workspaceAdvisories, await whatsNewNoticeMessage()].filter(Boolean);
     const batchNotice = await batchLine;

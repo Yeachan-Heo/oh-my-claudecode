@@ -11,9 +11,11 @@
  */
 
 import { createRequire } from 'module';
+import { fileURLToPath } from 'url';
 import { readStdin } from './lib/stdin.mjs';
 import { isOffRecordEgress } from './lib/off-record-gate.mjs';
 import { loadEnvelope } from './lib/context-text-loader.mjs';
+import { loadRecallBridge } from './lib/recall-bridge.mjs';
 import { redactToolResponse } from './lib/tool-output-redact.mjs';
 import { loadSecretLiterals } from './lib/secret-literals.mjs';
 
@@ -29,16 +31,7 @@ const recallOn = recallSwitch === 'on' || recallSwitch === 'shadow';
 
 const SILENT = JSON.stringify({ continue: true, suppressOutput: true });
 
-function loadBridge() {
-  try {
-    const require = createRequire(import.meta.url);
-    return require('../dist/hooks/memory-recall-bridge.cjs');
-  } catch (error) {
-    const code = error && typeof error === 'object' && 'code' in error ? `${error.code}: ` : '';
-    console.error(`[omc memory-recall] dist/ unavailable: ${code}${error instanceof Error ? error.message : String(error)}`);
-    return null;
-  }
-}
+const WORKER_SCRIPT = fileURLToPath(new URL('./lib/memory-recall-worker.mjs', import.meta.url));
 
 // The utility bundle records owner corrections of the items injected in this session (OMC_MEMORY_UTILITY=1).
 function loadUtilityBridge() {
@@ -66,6 +59,34 @@ function targetOf(data) {
   return { cwd, sessionId };
 }
 
+// The text as the model reads it: framed as untrusted data.
+async function frame(text) {
+  const envelope = await loadEnvelope();
+  return envelope ? envelope.untrustedEnvelopeAround(text, 'file-content') : text;
+}
+
+// Async delivery (OMC_MEMORY_RECALL_DELIVERY=async): the synchronous part always answers now. The worker's items join it when the
+// worker settles within the wait; otherwise they come at the next PostToolUse.
+async function promptContext(bridge, target) {
+  if (!bridge.recallAsyncOn(process.env)) {
+    const text = await bridge.recallForPrompt(target);
+    return text ? frame(text) : null;
+  }
+  // A prompt the recall does not serve (a slash command, a host message, the no-recall line) starts no worker and delivers nothing.
+  if (!bridge.recallEligible(target.prompt, process.env)) {
+    bridge.recallAsyncCancel(target);
+    return null;
+  }
+  const runId = bridge.recallAsyncStart({ ...target, workerScript: WORKER_SCRIPT, env: process.env });
+  const [fast, settled] = await Promise.all([
+    bridge.recallDeterministic(target),
+    bridge.recallAsyncWait({ ...target, runId, waitMs: bridge.recallWaitMs(process.env) }),
+  ]);
+  const delivered = settled.ready ? bridge.recallAsyncDeliver(target) : null;
+  const text = [fast, delivered].filter(Boolean).join('\n\n');
+  return text ? frame(text) : null;
+}
+
 async function promptTurn(bridge, data) {
   const { cwd, sessionId } = targetOf(data);
   // A stored secret store that cannot be read: the prompt goes nowhere (judge, reranker, external source) and nothing is recorded.
@@ -78,6 +99,8 @@ async function promptTurn(bridge, data) {
   // secret values are masked as well as the credential patterns.
   const prompt = typeof data.prompt === 'string' ? redactToolResponse('memory-recall', data.prompt, { literals: secrets.literals }).value : '';
   if (!prompt.trim()) return console.log(SILENT);
+  // The worker of async delivery answers nothing: no recursion.
+  if (bridge.recallWorkerGuard(process.env)) return console.log(SILENT);
   // Off-record: nothing of this turn leaves the process, the search and the judge included.
   if (await isOffRecordEgress({ directory: cwd, sessionId, prompt })) return console.log(SILENT);
   // The skip token of the utility hook (memory-utility-posttool) turns off the owner-correction record as well.
@@ -85,10 +108,8 @@ async function promptTurn(bridge, data) {
     loadUtilityBridge()?.recordOwnerCorrectionEvent({ cwd, sessionId, prompt });
   }
 
-  const text = await bridge.recallForPrompt({ prompt, cwd, sessionId });
-  if (!text) return console.log(SILENT);
-  const envelope = await loadEnvelope();
-  const additionalContext = envelope ? envelope.untrustedEnvelopeAround(text, 'file-content') : text;
+  const additionalContext = await promptContext(bridge, { prompt, cwd, sessionId });
+  if (!additionalContext) return console.log(SILENT);
   console.log(JSON.stringify({
     continue: true,
     hookSpecificOutput: { hookEventName: 'UserPromptSubmit', additionalContext },
@@ -112,7 +133,7 @@ async function main() {
   const isCompactEvent = event === 'PreCompact' || event === 'PostCompact';
   if (isDisabled || !recallOn) return isCompactEvent ? undefined : console.log(SILENT);
 
-  const bridge = loadBridge();
+  const bridge = loadRecallBridge();
   if (!bridge) return isCompactEvent ? undefined : console.log(SILENT);
 
   const target = targetOf(data);

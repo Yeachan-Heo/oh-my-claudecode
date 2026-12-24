@@ -3090,7 +3090,7 @@ describe('jev-compaction module: mirrors and mods API', () => {
     expect(hooks.modules).toEqual(['./jev-compaction.mjs']);
     const source = readFileSync(join(root, 'hooks', 'jev-compaction.mjs'), 'utf8');
     const registrations = [...source.matchAll(/\bon\(\s*'([^']+)'\s*,\s*(?:\{[^}]*\}\s*,\s*)?([A-Za-z_$][\w$]*)\s*\)/g)];
-    expect(registrations.map((m) => m[1])).toEqual(['session.compact', 'turn.complete', 'turn.step', 'session.start', 'command.run', 'tool.call']);
+    expect(registrations.map((m) => m[1])).toEqual(['session.compact', 'turn.complete', 'turn.step', 'session.start', 'command.run', 'prompt.section', 'tool.call']);
     for (const [, , name] of registrations) expect(source).toMatch(new RegExp(`^(?:async )?function\\*? ?${name}\\(`, 'm'));
     const envReads = [...source.matchAll(/\$\.env\.get\(([^)]*)\)/g)].map((m) => m[1].trim());
     expect(envReads.length).toBeGreaterThan(5);
@@ -3125,6 +3125,7 @@ describe('jev-compaction module: settings fallback for the options of the stages
     ['CLAUDE_CONFIG_DIR', '/cfg/claude', (c) => c.configDir, '/cfg/claude', undefined],
     ['OMC_JEV_COMPACT_PASTES', 'active', (c) => c.pastes, 'active', 'off'],
     ['OMC_MEMORY_FLUSH', 'active', (c) => c.memoryFlush, 'active', 'off'],
+    ['OMC_COMPACT_MEMORY_PROMPT', 'probe', (c) => c.promptSection, 'probe', 'off'],
     ['OMC_JEV_COMPACT_PASTE_MIN_CHARS', '1234', (c) => c.pasteMinChars, 1234, 2000],
     ['OMC_JEV_COMPACT_PASTE_MAX_CHARS', '99999', (c) => c.pasteMaxChars, 99999, 30000],
     ['OMC_JEV_COMPACT_PASTE_YES', '0.5', (c) => c.pasteYes, 0.5, 0.8],
@@ -3937,7 +3938,7 @@ describe('jev-compaction module: refused batches, unrated results, well-formed b
   it('a host that rejects the turn.step registration still gets the other handlers', () => {
     const seen = [];
     register((event) => { if (event === 'turn.step') throw new Error('unknown event'); seen.push(event); });
-    expect(seen).toEqual(['session.compact', 'turn.complete', 'session.start', 'command.run', 'tool.call']);
+    expect(seen).toEqual(['session.compact', 'turn.complete', 'session.start', 'command.run', 'prompt.section', 'tool.call']);
   });
 
   it('without String.prototype.toWellFormed the regular expression gives the same result as the native method', () => {
