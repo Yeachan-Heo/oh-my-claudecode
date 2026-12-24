@@ -192,43 +192,33 @@ describe.skipIf(process.platform === 'win32')('gateway request routing (router.*
     const restarted = await run(['start', '--profile', 'acme', '--upstream', fake.url, '--state-dir', c.stateDir, '--port', '0', '--client-token', 'none'], c.env);
     expect(restarted.code, restarted.err).toBe(0);
     expect(restarted.out).toContain('already running');
-    expect(restarted.err).toContain('runs other router settings');
+    expect(restarted.err).toContain('runs other router;');
     expect(pid()).toBe(running);
     const served = await post(port, text('hi'));
     expect(served.status).toBe(200);
     expect(JSON.parse(fake.seen.at(-1).body).model).toBe('acme-small');
   });
 
-  it('(a) a running gateway whose router tier ids differ from the profile is kept: start warns and a restart keeps the pid', async () => {
+  it('(a) a running gateway whose router tier ids or default tier differ from the profile is kept: start warns and a restart keeps the pid', async () => {
     const fake = await fakeProvider();
     const c = newCase('tier-drift', {});
     setRoute(c, { model: 'acme-small' });
     await startGateway(c, fake.url);
     const pid = () => readFileSync(join(c.stateDir, 'proxy.pid'), 'utf8').trim();
     const running = pid();
-    const doc = JSON.parse(readFileSync(c.file, 'utf8'));
-    doc.profiles.acme.models.haiku.id = 'acme-tiny';
-    writeFileSync(c.file, `${JSON.stringify(doc, null, 2)}\n`, { mode: 0o600 });
-    const restarted = await run(['start', '--profile', 'acme', '--upstream', fake.url, '--state-dir', c.stateDir, '--port', '0', '--client-token', 'none'], c.env);
-    expect(restarted.code, restarted.err).toBe(0);
-    expect(restarted.out).toContain('already running');
-    expect(restarted.err).toContain('runs other router settings');
-    expect(pid()).toBe(running);
-    const doc2 = JSON.parse(readFileSync(c.file, 'utf8'));
-    doc2.profiles.acme.models.haiku.id = 'acme-small';
-    writeFileSync(c.file, `${JSON.stringify(doc2, null, 2)}\n`, { mode: 0o600 });
-    const restoredStart = await run(['start', '--profile', 'acme', '--upstream', fake.url, '--state-dir', c.stateDir, '--port', '0', '--client-token', 'none'], c.env);
-    expect(restoredStart.code, restoredStart.err).toBe(0);
-    expect(restoredStart.out).toContain('already running');
-    expect(restoredStart.err).not.toContain('runs other router settings');
-    expect(pid()).toBe(running);
-    doc2.profiles.acme.models.default = 'haiku';
-    writeFileSync(c.file, `${JSON.stringify(doc2, null, 2)}\n`, { mode: 0o600 });
-    const defaultDrift = await run(['start', '--profile', 'acme', '--upstream', fake.url, '--state-dir', c.stateDir, '--port', '0', '--client-token', 'none'], c.env);
-    expect(defaultDrift.code, defaultDrift.err).toBe(0);
-    expect(defaultDrift.out).toContain('already running');
-    expect(defaultDrift.err).toContain('runs other router settings');
-    expect(pid()).toBe(running);
+    const restart = async (change) => {
+      const doc = JSON.parse(readFileSync(c.file, 'utf8'));
+      change(doc.profiles.acme.models);
+      writeFileSync(c.file, `${JSON.stringify(doc, null, 2)}\n`, { mode: 0o600 });
+      const restarted = await run(['start', '--profile', 'acme', '--upstream', fake.url, '--state-dir', c.stateDir, '--port', '0', '--client-token', 'none'], c.env);
+      expect(restarted.code, restarted.err).toBe(0);
+      expect(restarted.out).toContain('already running');
+      expect(pid()).toBe(running);
+      return restarted.err;
+    };
+    expect(await restart((models) => { models.haiku.id = 'acme-tiny'; })).toContain('runs other models;');
+    expect(await restart((models) => { models.haiku.id = 'acme-small'; })).not.toContain('it is kept');
+    expect(await restart((models) => { models.default = 'haiku'; })).toContain('runs other router;');
   });
 
   it('(a) router enabled without a module file is a configuration error', async () => {
@@ -489,6 +479,31 @@ describe.skipIf(process.platform === 'win32')('gateway request routing (router.*
     gateways.push(async () => { await run(['stop', '--state-dir', c.stateDir], c.env); });
   });
 
+  it('(a) a fallback profile with broken content: start warns and starts without the fallback route; a fallback name the file does not define is exit 2', async () => {
+    const c = newCase('fallback-broken', { enabled: false });
+    const doc = JSON.parse(readFileSync(c.file, 'utf8'));
+    doc.profiles.acme.accountPool = { enabled: true, fallbackProfile: 'backup' };
+    doc.profiles.backup = {
+      baseUrl: 'https://llm.acme.example/v1',
+      accounts: [{ id: 'gamma', label: 'gamma', type: 'api-key', key: { file: join(c.dir, 'fake.key') } }],
+      models: { ...MODELS, sonnet: { id: 'resp-model', wireApi: 'bogus' } },
+      stateDir: join(c.dir, 'state-backup'),
+      accountPool: { enabled: true },
+    };
+    writeFileSync(c.file, `${JSON.stringify(doc, null, 2)}\n`, { mode: 0o600 });
+    const args = ['start', '--profile', 'acme', '--state-dir', c.stateDir, '--port', '0', '--client-token', 'none'];
+    const started = await run(args, c.env);
+    expect(started.code, started.err).toBe(0);
+    expect(started.err).toContain('the fallback profile backup is not used');
+    gateways.push(async () => { await run(['stop', '--state-dir', c.stateDir], c.env); });
+
+    doc.profiles.acme.accountPool = { enabled: true, fallbackProfile: 'nobody' };
+    writeFileSync(c.file, `${JSON.stringify(doc, null, 2)}\n`, { mode: 0o600 });
+    const refused = await run(args, c.env);
+    expect(refused.code).toBe(2);
+    expect(refused.err).toContain('accountPool.fallbackProfile');
+  });
+
   it('(a) router.enabled false leaves a virtual model id unchanged; OMC_PROVIDER_ROUTER=1 turns the router on for one run', async () => {
     const fake = await fakeProvider();
     const body = `{"model":"${VIRTUAL}","messages":[{"role":"user","content":"hi"}]}`;
@@ -508,7 +523,7 @@ describe.skipIf(process.platform === 'win32')('gateway request routing (router.*
     expect(routeLog(on)).toHaveLength(1);
   });
 
-  it('(f) a virtual model id on another path, and any other model, reach the provider unchanged and the module is not called', async () => {
+  it('(f) count_tokens with a virtual model id names the default tier model without asking the module; any other model reaches the provider unchanged', async () => {
     const fake = await fakeProvider();
     const c = newCase('paths', {});
     setRoute(c, { model: 'acme-small' });
@@ -516,7 +531,7 @@ describe.skipIf(process.platform === 'win32')('gateway request routing (router.*
     const virtual = JSON.stringify(text('count'));
     expect((await post(port, virtual, 'sess-p', '/v1/messages/count_tokens')).status).toBe(200);
     expect(fake.seen.at(-1).url).toBe('/v1/messages/count_tokens');
-    expect(fake.seen.at(-1).body).toBe(virtual);
+    expect(JSON.parse(fake.seen.at(-1).body).model).toBe(MODELS.sonnet.id);
     const other = JSON.stringify({ model: 'acme-large', max_tokens: 16, messages: [{ role: 'user', content: 'x' }] });
     expect((await post(port, other, 'sess-p')).status).toBe(200);
     expect(fake.seen.at(-1).body).toBe(other);
@@ -528,7 +543,8 @@ describe.skipIf(process.platform === 'win32')('gateway request routing (router.*
         res.on('end', () => done(Buffer.concat(chunks).toString('utf8')));
       }).on('error', fail);
     });
-    expect(JSON.parse(health).routes).toBe(0);
+    // The count_tokens request is one route; the other model is not.
+    expect(JSON.parse(health).routes).toBe(1);
   });
 
   it('(f) a CRLF stream names the virtual model id in its first event, and a stream that ends before its first blank line is rewritten too', async () => {
@@ -746,42 +762,81 @@ describe.skipIf(process.platform === 'win32')('gateway request routing (router.*
     expect(backup.seen).toHaveLength(0);
   });
 
-  // The method check of the router: only a POST to the messages path is routed (the gateway case is covered by the unit below).
-  it('(f) the router routes a POST and passes a GET with a virtual model id in its body without calling the module', async () => {
-    const dir = makeTmp('provider-router-method-');
-    try {
-      let calls = 0;
-      const mod = { route: async () => { calls += 1; return { model: 'acme-small' }; } };
-      const router = createRequire(import.meta.url)('../../../scripts/provider/lib/router.cjs');
-      const r = router.createRouter({
-        stateDir: join(dir.dir, 'state'), mod, virtualModels: [VIRTUAL], timeoutMs: 1000, models: MODELS, logger: { line: () => {} },
-      });
-      const body = Buffer.from(JSON.stringify({ model: VIRTUAL, max_tokens: 16, tools: [{ name: 'Read', input_schema: { type: 'object' } }], messages: [{ role: 'user', content: 'get' }] }));
-      expect(await r.route(body, { method: 'GET', pathOnly: '/v1/messages', session: 'sess-get' })).toBeNull();
-      expect(calls).toBe(0);
-      expect(await r.route(body, { method: 'POST', pathOnly: '/v1/messages', session: 'sess-get' })).not.toBeNull();
-      expect(calls).toBe(1);
-    } finally {
-      dir.cleanup();
-    }
+  // The client's tool conversation: a system prompt, a tool call and its result. Its model is the main profile's model id.
+  const toolConversation = (model) => ({
+    model,
+    max_tokens: 16,
+    system: 'be terse',
+    tools: [{ name: 'Read', description: 'read a file', input_schema: { type: 'object', properties: {} } }],
+    messages: [
+      { role: 'user', content: 'read it' },
+      { role: 'assistant', content: [{ type: 'tool_use', id: 'toolu_1', name: 'Read', input: {} }] },
+      { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'toolu_1', content: 'file body' }] },
+    ],
   });
 
-  it('(c) a state file left half-written by a stopped gateway is deleted when the gateway starts', async () => {
-    const fake = await fakeProvider();
-    const c = newCase('prune-tmp', {});
-    setRoute(c, { model: 'acme-small' });
-    let port = await startGateway(c, fake.url);
-    expect((await post(port, JSON.stringify(text('a')), 'sess-live')).status).toBe(200);
-    const orphan = join(c.stateDir, 'route', 'sess-gone.json.4242.tmp');
-    writeFileSync(orphan, '{"at":1');
-    const eightDaysAgo = new Date(Date.now() - 8 * 24 * 3600_000);
-    utimesSync(orphan, eightDaysAgo, eightDaysAgo);
-    await run(['stop', '--state-dir', c.stateDir], c.env);
-    port = await startGateway(c, fake.url);
-    expect(existsSync(orphan)).toBe(false);
-    expect(existsSync(join(c.stateDir, 'route', 'sess-live.json'))).toBe(true);
-  });
+  // A pool case: the profile acme (main wire mainWire) answers 429 with a reset, so its one account is benched and the request goes to the
+  // fallback profile backup (wire fallbackWire: anthropic or chat-completions), which answers 200. Resolves the request the fallback got.
+  async function fallbackRequest(name, mainWire, fallbackWire) {
+    const main = await fakeProvider((record, res) => {
+      res.writeHead(429, { 'content-type': 'application/json', 'retry-after': '251000' });
+      res.end('{"type":"error","error":{"type":"rate_limit_error","message":"slow down"}}');
+    });
+    const backup = await fakeProvider((record, res) => {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(fallbackWire === 'anthropic'
+        ? '{"type":"message","model":"claude-large","content":[{"type":"text","text":"ok"}],"stop_reason":"end_turn","usage":{"input_tokens":1,"output_tokens":1}}'
+        : JSON.stringify({ id: 'c1', object: 'chat.completion', model: 'claude-large', choices: [{ index: 0, message: { role: 'assistant', content: 'ok' }, finish_reason: 'stop' }], usage: { prompt_tokens: 2, completion_tokens: 1 } }));
+    });
+    const tier = (id) => (fallbackWire === 'anthropic' ? { id } : { id, wireApi: fallbackWire });
+    const mainTier = { id: 'gpt-5', wireApi: mainWire };
+    const c = newCase(name, undefined, { opus: mainTier, sonnet: mainTier, haiku: { id: 'gpt-mini', wireApi: mainWire }, default: 'sonnet' });
+    const doc = JSON.parse(readFileSync(c.file, 'utf8'));
+    doc.profiles.acme.accountPool = { enabled: true, fallbackProfile: 'backup' };
+    doc.profiles.backup = {
+      // The anthropic path is basePath + /v1/messages, the translated one basePath + /chat/completions, so only the latter takes /v1.
+      baseUrl: fallbackWire === 'anthropic' ? backup.url : `${backup.url}/v1`,
+      accounts: [{ id: 'gamma', label: 'gamma', type: 'api-key', key: { file: fakeKeyFile(join(c.dir, 'backup-key'), 'FAKE-KEY-GAMMA-0003') } }],
+      models: { opus: tier('claude-large'), sonnet: tier('claude-large'), haiku: tier('claude-small'), default: 'sonnet' },
+      stateDir: join(c.dir, 'state-backup'),
+      accountPool: { enabled: true },
+    };
+    writeFileSync(c.file, `${JSON.stringify(doc, null, 2)}\n`, { mode: 0o600 });
+    const port = await startGateway(c, main.url);
+    const answer = await post(port, JSON.stringify(toolConversation('gpt-5')), `sess-${name}`);
+    expect(answer.status).toBe(200);
+    expect(backup.seen).toHaveLength(1);
+    return backup.seen[0];
+  }
 
+  for (const mainWire of ['chat-completions', 'responses']) {
+    it(`(g) a ${mainWire} main that falls back to an anthropic profile sends the client body: model mapped, system, tools and tool_result kept`, async () => {
+      const got = await fallbackRequest(`fb-anthropic-${mainWire}`, mainWire, 'anthropic');
+      expect(got.url).toBe('/v1/messages');
+      const doc = JSON.parse(got.body);
+      expect(doc.model).toBe('claude-large');
+      expect(doc.system).toBe('be terse');
+      expect(doc.tools[0].name).toBe('Read');
+      expect(doc.messages).toHaveLength(3);
+      expect(doc.messages[1].content[0]).toMatchObject({ type: 'tool_use', name: 'Read' });
+      expect(doc.messages[2].content[0]).toMatchObject({ type: 'tool_result', tool_use_id: 'toolu_1' });
+    });
+
+    it(`(g) a ${mainWire} main that falls back to a chat-completions profile translates the client body: system, tool call and tool result kept`, async () => {
+      const got = await fallbackRequest(`fb-chat-${mainWire}`, mainWire, 'chat-completions');
+      expect(got.url).toBe('/v1/chat/completions');
+      const doc = JSON.parse(got.body);
+      expect(JSON.stringify(doc.messages.find((message) => message.role === 'system'))).toContain('be terse');
+      const call = doc.messages.find((message) => Array.isArray(message.tool_calls));
+      expect(call.tool_calls[0].function.name).toBe('Read');
+      const result = doc.messages.find((message) => message.role === 'tool');
+      expect(result.tool_call_id).toBe(call.tool_calls[0].id);
+      expect(JSON.stringify(result)).toContain('file body');
+      expect(doc.tools[0].function.name).toBe('Read');
+    });
+  }
+
+  // Feeds the chunks of a provider stream to the first-event rewriter and resolves the bytes it passes on.
   function rewriteChunks(model, chunks) {
     const { FirstEventRewriter } = createRequire(import.meta.url)('../../../scripts/provider/lib/router.cjs');
     return new Promise((done, fail) => {
@@ -829,5 +884,41 @@ describe.skipIf(process.platform === 'win32')('gateway request routing (router.*
     } finally {
       dir.cleanup();
     }
+  });
+
+  // The method check of the router: only a POST to the messages path is routed (the gateway case is covered by the unit below).
+  it('(f) the router routes a POST and passes a GET with a virtual model id in its body without calling the module', async () => {
+    const dir = makeTmp('provider-router-method-');
+    try {
+      let calls = 0;
+      const mod = { route: async () => { calls += 1; return { model: 'acme-small' }; } };
+      const router = createRequire(import.meta.url)('../../../scripts/provider/lib/router.cjs');
+      const r = router.createRouter({
+        stateDir: join(dir.dir, 'state'), mod, virtualModels: [VIRTUAL], timeoutMs: 1000, models: MODELS, logger: { line: () => {} },
+      });
+      const body = Buffer.from(JSON.stringify({ model: VIRTUAL, max_tokens: 16, tools: [{ name: 'Read', input_schema: { type: 'object' } }], messages: [{ role: 'user', content: 'get' }] }));
+      expect(await r.route(body, { method: 'GET', pathOnly: '/v1/messages', session: 'sess-get' })).toBeNull();
+      expect(calls).toBe(0);
+      expect(await r.route(body, { method: 'POST', pathOnly: '/v1/messages', session: 'sess-get' })).not.toBeNull();
+      expect(calls).toBe(1);
+    } finally {
+      dir.cleanup();
+    }
+  });
+
+  it('(c) a state file left half-written by a stopped gateway is deleted when the gateway starts', async () => {
+    const fake = await fakeProvider();
+    const c = newCase('prune-tmp', {});
+    setRoute(c, { model: 'acme-small' });
+    let port = await startGateway(c, fake.url);
+    expect((await post(port, JSON.stringify(text('a')), 'sess-live')).status).toBe(200);
+    const orphan = join(c.stateDir, 'route', 'sess-gone.json.4242.tmp');
+    writeFileSync(orphan, '{"at":1');
+    const eightDaysAgo = new Date(Date.now() - 8 * 24 * 3600_000);
+    utimesSync(orphan, eightDaysAgo, eightDaysAgo);
+    await run(['stop', '--state-dir', c.stateDir], c.env);
+    port = await startGateway(c, fake.url);
+    expect(existsSync(orphan)).toBe(false);
+    expect(existsSync(join(c.stateDir, 'route', 'sess-live.json'))).toBe(true);
   });
 });

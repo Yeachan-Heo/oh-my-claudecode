@@ -400,7 +400,8 @@ function resolveMoaTargets(profile, env) {
     // A disabled preset is never asked, so its reference profiles are not read and need no key.
     if (!preset.enabled) continue;
     for (const slot of preset.reference_models) {
-      if (!slot.profile || targets.has(slot.profile)) continue;
+      if (!slot.profile) continue;
+      if (targets.has(slot.profile)) continue;
       let other;
       try {
         other = loadProfile(env, { name: slot.profile, file: profile.file }).profile;
@@ -417,6 +418,23 @@ function resolveMoaTargets(profile, env) {
     }
   }
   return targets;
+}
+
+// The fallback profile of the gateway, read with the environment of the fallback profile (see fallbackEnvOf). A fallback that fails to
+// load for a reason inside that profile is not an error of the gateway: the gateway starts without the fallback route and warns.
+// The name is checked by the load of the main profile, so it always names a defined profile here.
+function fallbackProfileOf(profile, env) {
+  try {
+    return { profile: loadProfile(fallbackEnvOf(env), { name: profile.accountPool.fallbackProfile, file: profile.file, onWarning: () => {} }).profile, warning: null };
+  } catch (error) {
+    if (error instanceof ProfileError) {
+      return {
+        profile: null,
+        warning: `the fallback profile ${profile.accountPool.fallbackProfile} is not used: ${error.message}; the gateway starts without the fallback route; fix that profile or remove accountPool.fallbackProfile, then stop and start the gateway when it runs`,
+      };
+    }
+    throw error;
+  }
 }
 
 // Complete server options. Layers: command line, environment, profile, defaults.
@@ -506,13 +524,18 @@ function resolveOptions(parsed, env) {
   opts.recordHeadersFile = recordHeaders ? resolve(expandHome(recordHeaders)) : null;
   opts.moaEnabled = env.OMC_MOA === '1';
   opts.moaTargets = resolveMoaTargets(profile, env);
-  opts.fallbackProfile = null;
+  opts.fallbackModels = null;
   opts.fallbackWarning = null;
+  opts.fallbackProfile = null;
   if (opts.pool && profile.accountPool.fallbackProfile) {
     const fallback = fallbackProfileOf(profile, env);
-    opts.fallbackProfile = fallback.profile;
-    opts.fallbackWarning = fallback.warning;
-    if (fallback.profile) checkFallbackStateDir(profile, fallback.profile, env);
+    if (fallback.profile) {
+      checkFallbackStateDir(profile, fallback.profile, env);
+      opts.fallbackProfile = fallback.profile;
+      opts.fallbackModels = fallback.profile.models;
+    } else {
+      opts.fallbackWarning = fallback.warning;
+    }
   }
   return opts;
 }
@@ -851,7 +874,7 @@ function streamTranslated(res, upstreamRes, translator, idleMs) {
         }
         // A stream that has named its stop reason is complete: the silence after it ends the answer, not as an error.
         if (translator.stopKnown) write(translator.end(''));
-        else write(translator.fail('upstream stream went silent'));
+        else write(translator.fail('upstream stream is silent'));
         upstreamRes.destroy();
         close();
       }, idleMs);
@@ -877,31 +900,48 @@ function streamTranslated(res, upstreamRes, translator, idleMs) {
       res.end();
       done();
     };
+    // A failed stream ends with the translator's error event, and the provider stream is dropped.
+    const fail = (reason) => {
+      if (closed) return;
+      write(translator.fail(reason));
+      upstreamRes.destroy();
+      close();
+    };
     const decoder = new StringDecoder('utf8');
     write(translator.start());
     armIdle();
     upstreamRes.on('data', (chunk) => {
       armIdle();
-      // A binary translator (Kiro) takes the raw bytes; a text translator takes decoded text.
-      write(translator.push(translator.binary ? chunk : decoder.write(chunk)));
+      if (closed) return;
+      let frame;
+      try {
+        // A binary translator (Kiro) takes the raw bytes; a text translator takes decoded text.
+        frame = translator.push(translator.binary ? chunk : decoder.write(chunk));
+      } catch {
+        fail('translation failed');
+        return;
+      }
+      write(frame);
       if (translator.finished) {
         upstreamRes.destroy();
         close();
       }
     });
     upstreamRes.once('end', () => {
-      write(translator.end(translator.binary ? '' : decoder.end()));
-      close();
-    });
-    upstreamRes.once('error', () => {
-      write(translator.fail('upstream stream failed'));
-      close();
-    });
-    upstreamRes.once('close', () => {
-      if (!upstreamRes.complete) {
-        write(translator.fail('upstream stream ended early'));
-        close();
+      if (closed) return;
+      let frame;
+      try {
+        frame = translator.end(translator.binary ? '' : decoder.end());
+      } catch {
+        fail('translation failed');
+        return;
       }
+      write(frame);
+      close();
+    });
+    upstreamRes.once('error', () => fail('upstream stream failed'));
+    upstreamRes.once('close', () => {
+      if (!upstreamRes.complete) fail('upstream stream ended early');
     });
     res.once('close', () => {
       upstreamRes.destroy();
@@ -1277,10 +1317,7 @@ function startServer(opts, auth, clientToken, onReady) {
     status: 'ok',
     port,
     upstream: opts.upstream.target,
-    translation: translationOf(opts),
-    values: valuesOf(opts.profile),
-    fallbackValues: valuesOf(opts.fallbackProfile),
-    routerSettings: routerSettingsOf(opts),
+    settings: settingsOf(opts),
     limit,
     active: gate.active,
     queued: gate.queued,
@@ -2309,24 +2346,6 @@ function fallbackEnvOf(env) {
   return copy;
 }
 
-// The fallback profile named by accountPool.fallbackProfile, read with the environment of the fallback profile (see fallbackEnvOf). A
-// fallback that fails to load for a reason inside that profile is not an error of the gateway: the gateway starts without the fallback
-// route and warns, and a running gateway is kept (see alreadyRunning).
-function fallbackProfileOf(profile, env) {
-  try {
-    const loaded = loadProfile(fallbackEnvOf(env), { name: profile.accountPool.fallbackProfile, file: profile.file, onWarning: () => {} });
-    return { profile: loaded.profile, warning: null };
-  } catch (error) {
-    if (error instanceof ProfileError) {
-      return {
-        profile: null,
-        warning: `the fallback profile ${profile.accountPool.fallbackProfile} is not used: ${error.message}; the gateway starts without the fallback route; fix that profile or remove accountPool.fallbackProfile, then stop and start the gateway when it runs`,
-      };
-    }
-    throw error;
-  }
-}
-
 // Refuses a fallback profile whose state directory is the one of the profile: both pools would then keep one accounts/state.json.
 function checkFallbackStateDir(profile, fallback, env) {
   if (stateDirOf(fallback, fallbackEnvOf(env)) === stateDirOf(profile, env)) {
@@ -2379,7 +2398,7 @@ function serve(opts, env) {
       return EXIT.MISSING;
     }
     let fallback = null;
-    if (opts.fallbackProfile) {
+    if (opts.fallbackModels) {
       try {
         fallback = openFallback(opts, env, token);
       } catch (error) {
@@ -2537,54 +2556,66 @@ const normalizeTarget = (text) => String(text ?? '').trim().replace(/\/+$/, '');
 // Concurrency limit of the server: per account with the pool, otherwise the global limit.
 const limitOf = (opts) => (opts.pool ? opts.profile.accountPool.maxConcurrencyPerAccount : opts.maxConcurrency);
 
-// The models the server routes by: the id and wireApi of each tier of the profile and, when a fallback profile is set, of that too. A
-// request that moves to the fallback is sent with the fallback's ids and wire, and the fallback's model is named by the ids of the profile
-// (mapModel), so both sets are in the value even when the profile itself does not translate. A running server keeps the models it started
-// with, so `start` replaces it when this value differs. Empty without translation and without a fallback profile, so a profile without them
-// matches a server that predates this field (its health document has no `translation`).
+// What the server serves: the model id and wireApi of each tier of the profile and of the fallback profile, the router
+// settings, and a digest of the request values (extra headers and body, affinity header, keyless mode) of each of the two
+// profiles. A running server keeps what it started with; `start` compares it (see alreadyRunning) and replaces it for another
+// target, another wire API, another model id of a translated tier or other request values. The health document carries it as `settings`.
 const TIER_ORDER = ['opus', 'sonnet', 'haiku'];
-const tiersOf = (models) => TIER_ORDER.map((tier) => [models[tier]?.id ?? null, models[tier]?.wireApi ?? 'anthropic']);
-const translationOf = (opts) => {
-  if (!opts.profile) return '';
-  const fallback = opts.fallbackProfile ?? null;
-  if (fallback === null && !wire.usesTranslation(opts.profile.models)) return '';
-  return JSON.stringify([tiersOf(opts.profile.models), fallback === null ? null : tiersOf(fallback.models)]);
-};
+const tiersOf = (models) => TIER_ORDER.map((tier) => [models?.[tier]?.id ?? null, models?.[tier]?.wireApi ?? 'anthropic']);
 
-// Whether the running server's translation differs from the profile. While the fallback profile is broken its tiers are unknown, so the
-// fallback part the running server has is kept and only the profile's own tiers are compared.
-const translationDiffers = (running, opts) => {
-  if (opts.fallbackWarning === null) return running !== translationOf(opts);
-  const runningFallback = running === '' ? null : JSON.parse(running)[1];
-  const wanted = runningFallback === null && !wire.usesTranslation(opts.profile.models) ? '' : JSON.stringify([tiersOf(opts.profile.models), runningFallback]);
-  return running !== wanted;
-};
-
-// The values the server applies to the requests of one profile: the extra headers and body, the affinity header and the keyless mode. A
-// running server keeps the values it started with, so `start` replaces it when this digest differs. Empty while the profile keeps its
-// defaults, so a server that predates this field matches them. The health document carries this digest for the profile (`values`) and
-// for its fallback profile (`fallbackValues`); `start` compares each of them on its own.
-const valuesOf = (profile) => {
-  if (!profile) return '';
-  const plain = Object.keys(profile.extraHeaders).length === 0 && Object.keys(profile.extraBody).length === 0
+// Digest of the values the server applies to each request of the given profiles: the extra headers and body, the affinity header and the
+// keyless mode. Empty while they all keep their defaults, so a server that predates this digest matches them.
+const valuesOf = (...profiles) => {
+  const plain = (profile) => Object.keys(profile.extraHeaders).length === 0 && Object.keys(profile.extraBody).length === 0
     && profile.sessionAffinityHeader === null && !isKeyless(profile);
-  if (plain) return '';
-  const shape = {
+  if (profiles.every((profile) => profile === null || plain(profile))) return '';
+  const shape = (profile) => (profile === null ? null : {
     extraHeaders: profile.extraHeaders, extraBody: profile.extraBody, sessionAffinityHeader: profile.sessionAffinityHeader, keyless: isKeyless(profile),
-  };
-  return createHash('sha256').update(JSON.stringify(shape)).digest('hex');
+  });
+  return createHash('sha256').update(JSON.stringify(profiles.map(shape))).digest('hex');
 };
 
-// The router settings the server applies, as its health document reports them: the module, the virtual ids, the timeout, the ids of the
-// three tiers as the router resolves them (haiku takes sonnet when it has no model of its own) and the default tier. Empty while the router
-// is off, so a server that predates this field matches a profile without a router.
-const routerSettingsOf = (opts) => {
-  if (!opts.profile || !opts.profile.router.enabled) return '';
-  const { module, virtualModels, timeoutMs } = opts.profile.router;
-  const { models } = opts.profile;
-  const tiers = TIER_ORDER.map((tier) => (models[tier] ?? models.sonnet).id);
-  return JSON.stringify({ module, virtualModels, timeoutMs, tiers, default: models.default });
+const SETTINGS_PARTS = ['models', 'fallback', 'router', 'values', 'fallbackValues'];
+const settingsObjectOf = (opts) => {
+  const router = opts.profile ? opts.profile.router : null;
+  return {
+    models: opts.profile ? tiersOf(opts.profile.models) : null,
+    fallback: opts.fallbackModels ? tiersOf(opts.fallbackModels) : null,
+    router: {
+      enabled: router?.enabled ?? false, module: router?.module ?? null, virtualModels: router?.virtualModels ?? [], timeoutMs: router?.timeoutMs ?? null,
+      // The router sends a request it has no tier for to the default tier; absent while the router is off.
+      default: router?.enabled ? opts.profile.models.default : undefined,
+    },
+    values: valuesOf(opts.profile ?? null),
+    fallbackValues: valuesOf(opts.fallbackProfile ?? null),
+  };
 };
+const settingsOf = (opts) => JSON.stringify(settingsObjectOf(opts));
+// The settings a health document reports, parsed; null when it reports none (a server of an older version).
+const parsedSettingsOf = (health) => {
+  if (typeof health.settings !== 'string') return null;
+  try {
+    return JSON.parse(health.settings);
+  } catch {
+    return null;
+  }
+};
+// The wireApi of each tier of a settings part. The fallback profile's wireApis count only when both sides have a fallback profile: one
+// that appears, disappears or breaks is a settings difference (kept with a warning), not a wire API change.
+const tierWireApisOf = (tiers) => JSON.stringify(tiers?.map((tier) => tier[1]) ?? null);
+const wireApisDiffer = (running, wanted) => tierWireApisOf(running.models) !== tierWireApisOf(wanted.models)
+  || Boolean(running.fallback && wanted.fallback && tierWireApisOf(running.fallback) !== tierWireApisOf(wanted.fallback));
+// The model id of each translated tier of a settings part. A translated request goes to the id the server started with, so a changed id
+// needs a new server. The id of an anthropic tier is sent unchanged and is only reported.
+const translatedIdsOf = (tiers) => JSON.stringify(tiers?.filter((tier) => tier[1] !== 'anthropic').map((tier) => tier[0]) ?? null);
+const translatedIdsDiffer = (running, wanted) => translatedIdsOf(running.models) !== translatedIdsOf(wanted.models)
+  || Boolean(running.fallback && wanted.fallback && translatedIdsOf(running.fallback) !== translatedIdsOf(wanted.fallback));
+// The request values of the profile, and those of the fallback profile when both sides have one. A server that does not report a digest
+// counts as one with default values.
+const valuesDiffer = (running, wanted) => (running.values ?? '') !== wanted.values
+  || Boolean(running.fallback && wanted.fallback && (running.fallbackValues ?? '') !== wanted.fallbackValues);
+// True when the profile or the fallback profile translates a tier.
+const translatesOf = (opts) => wire.usesTranslation(opts.profile ? opts.profile.models : null) || wire.usesTranslation(opts.fallbackModels);
 
 // Start check. Without the pool one key source must yield a key. With the pool at least one account must; accounts
 // without a usable key are named by id and left out of the pool.
@@ -2611,6 +2642,10 @@ export async function commandStart(opts, env) {
   mkdirSync(dir, { recursive: true, mode: 0o700 });
 
   // Returns the exit code when start is finished (a live server is reused, or it could not be stopped), null to start.
+  // A running server on another target, with other wire APIs, other ids of a translated tier or other request values is replaced. The wire
+  // APIs, translated ids and request values of the fallback profile count only when the running server and this start both have one. A
+  // server that reports no settings is replaced when this start translates. Any other difference (router, ids of an anthropic tier, or a fallback profile that
+  // appears, disappears or breaks) keeps the server with a warning: stopping it would cut the sessions that use it.
   const replaceServer = async (state, what) => {
     if (await stopServer(dir, state)) return null;
     process.stderr.write(`provider-proxy: pid=${state.pid} runs ${what} and could not be stopped; its state files are kept\n`);
@@ -2619,13 +2654,24 @@ export async function commandStart(opts, env) {
   const alreadyRunning = async (state) => {
     if (normalizeTarget(state.target) !== opts.upstream.target) return replaceServer(state, 'another target');
     const health = await proxyState.probeHealth(state.port, HEALTH_TIMEOUT_MS);
-    if (health && translationDiffers(health.translation ?? '', opts)) return replaceServer(state, 'other model translation');
-    // The profile's own values are always compared. A broken fallback profile has no values (opts.fallbackProfile is null), so its values are
-    // not compared and the running server keeps the ones it started with.
-    if (health && (health.values ?? '') !== valuesOf(opts.profile)) return replaceServer(state, 'other request values');
-    if (health && opts.fallbackWarning === null && (health.fallbackValues ?? '') !== valuesOf(opts.fallbackProfile)) return replaceServer(state, 'other fallback request values');
-    if (health && (health.routerSettings ?? '') !== routerSettingsOf(opts)) {
-      process.stderr.write(`provider-proxy: pid=${state.pid} runs other router settings; it is kept, because stopping it would cut the sessions that use it. Run stop and then start to apply the profile\n`);
+    if (health && health.settings !== settingsOf(opts)) {
+      const running = parsedSettingsOf(health);
+      const wanted = settingsObjectOf(opts);
+      if (running === null && typeof health.values === 'string') {
+        // An older server reports `values`, one digest of both profiles, rather than `settings`.
+        if (health.values !== (opts.profile ? valuesOf(opts.profile, opts.fallbackProfile ?? null) : '')) return replaceServer(state, 'other request values');
+      } else if (running && wireApisDiffer(running, wanted)) {
+        return replaceServer(state, 'other wire APIs');
+      } else if (running ? translatedIdsDiffer(running, wanted) : translatesOf(opts)) {
+        return replaceServer(state, running ? 'other model ids of a translated tier' : 'settings it does not report while the profile translates');
+      } else if (running && valuesDiffer(running, wanted)) {
+        return replaceServer(state, 'other request values');
+      } else {
+        // A part an older server does not report counts as empty, so it is no difference while this start has nothing to put there.
+        const differing = running ? SETTINGS_PARTS.filter((part) => JSON.stringify(running[part] ?? '') !== JSON.stringify(wanted[part] ?? '')) : null;
+        const what = differing ? `other ${differing.join(', ')}` : 'settings that it does not report (an older server)';
+        if (differing?.length !== 0) process.stderr.write(`provider-proxy: pid=${state.pid} runs ${what}; it is kept, because stopping it would cut the sessions that use it. Run stop and then start to apply the profile\n`);
+      }
     }
     const limit = health ? health.limit : '?';
     const note = health && limit !== limitOf(opts) ? '; changing the limit requires stop and start' : '';

@@ -86,6 +86,7 @@ class ToolIds {
     this.providerByClient = new Map();
   }
 
+  // A fresh id on every call: a provider may number its calls from 0 in each answer, so the id cannot derive from the provider id.
   toClient(providerId) {
     const clientId = `toolu_${randomBytes(12).toString('hex')}`;
     if (this.providerByClient.size >= this.limit) this.providerByClient.delete(this.providerByClient.keys().next().value);
@@ -110,8 +111,11 @@ function knownBlocks(blocks, allowed) {
   return blocks.flatMap((block) => {
     if (allowed.includes(block.type)) return [block];
     if (DROPPED_BLOCKS.includes(block.type)) return [];
-    if (block.type === 'tool_reference') return [{ type: 'text', text: `[tool reference: ${typeof block.tool_name === 'string' ? block.tool_name : 'unknown'}]` }];
-    return [{ type: 'text', text: `[content block "${block.type}" has no equivalent in this wire format; its content was not sent]` }];
+    if (block.type === 'tool_reference') {
+      return [{ type: 'text', text: `\n[tool reference: ${typeof block.tool_name === 'string' ? block.tool_name : 'unknown'}]\n` }];
+    }
+    const type = typeof block.type === 'string' ? block.type : 'unknown';
+    return [{ type: 'text', text: `\n[content block of type ${type} was not passed on because the model cannot read it]\n` }];
   });
 }
 
@@ -136,6 +140,10 @@ function imageUrl(block) {
 }
 
 function toolDefinition(tool) {
+  // Only custom tools reach the provider. A server tool (web_search, ...) would become a function the provider cannot run.
+  if (typeof tool.type === 'string' && tool.type !== 'custom') {
+    throw new WireError(`tool "${tool.name}" is a server tool (${tool.type}) and cannot be translated`);
+  }
   const definition = {
     name: tool.name,
     parameters: isObject(tool.input_schema) ? tool.input_schema : { type: 'object', properties: {} },
@@ -152,7 +160,10 @@ function functionToolsOf(body) {
   const choice = isObject(body.tool_choice) ? body.tool_choice : null;
   const forced = choice !== null && choice.type === 'tool' && !functions.some((tool) => tool.name === choice.name);
   if (tools.length > 0 && (functions.length === 0 || forced)) {
-    throw new WireError('server tools (web search and the like) are not supported by this wire format');
+    const blocked = tools.filter((tool) => !functions.includes(tool));
+    const names = blocked.map((tool) => (typeof tool.name === 'string' ? tool.name : '')).filter(Boolean);
+    if (forced && !functions.some((tool) => tool.name === choice.name)) names.push(String(choice.name));
+    throw new WireError(`server tools (${names.join(', ') || 'web search and the like'}) are not supported by this wire format`);
   }
   return functions;
 }
@@ -179,6 +190,18 @@ function toolInput(text) {
   }
   if (!isObject(value)) throw new WireError('upstream tool call arguments are not an object', 502);
   return value;
+}
+
+// Arguments of a tool call as an object, or null when they are not a complete JSON object (empty text is not complete).
+function completeInput(text) {
+  if (typeof text !== 'string' || text === '') return null;
+  let value;
+  try {
+    value = JSON.parse(text);
+  } catch {
+    return null;
+  }
+  return isObject(value) ? value : null;
 }
 
 function toolUseBlock(providerId, name, argumentsText, ids) {
@@ -317,18 +340,6 @@ function messageEnvelope({ id, model, content, stopReason, inputTokens, outputTo
     stop_sequence: null,
     usage: { input_tokens: inputTokens, output_tokens: outputTokens },
   };
-}
-
-// Arguments of a tool call as an object, or null when they are not a complete JSON object (empty text is not complete).
-function completeInput(text) {
-  if (typeof text !== 'string' || text === '') return null;
-  let value;
-  try {
-    value = JSON.parse(text);
-  } catch {
-    return null;
-  }
-  return isObject(value) ? value : null;
 }
 
 function chatToAnthropic(json, model, ids) {
