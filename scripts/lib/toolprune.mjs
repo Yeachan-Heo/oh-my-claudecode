@@ -380,17 +380,18 @@ export function applyTools(projectDir, tools) {
  */
 export function restoreTools(projectDirs) {
   if (typeof projectDirs === 'string') return restoreToolsIn(projectDirs);
-  const removed = [];
+  // Sets: a rule that two directories both hold is named once.
+  const removed = new Set();
   const unrecorded = new Set();
   const legacy = new Set();
   for (const projectDir of projectDirs) {
     const result = restoreToolsIn(projectDir);
-    if (!result.ok) return { ok: false, message: `${projectDir}: ${result.message}`, removed };
-    removed.push(...result.removed);
+    if (!result.ok) return { ok: false, message: `${projectDir}: ${result.message}`, removed: [...removed] };
+    for (const rule of result.removed) removed.add(rule);
     for (const rule of result.unrecorded) unrecorded.add(rule);
     for (const rule of result.legacy) legacy.add(rule);
   }
-  return { ok: true, removed, unrecorded: [...unrecorded], legacy: [...legacy] };
+  return { ok: true, removed: [...removed], unrecorded: [...unrecorded], legacy: [...legacy] };
 }
 
 function restoreToolsIn(projectDir) {

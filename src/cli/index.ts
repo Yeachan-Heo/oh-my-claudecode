@@ -173,6 +173,7 @@ import { graphCommand } from './graph.js';
 import { semanticIndexCommand } from './semantic-index.js';
 import { checkpointCommand } from './checkpoint.js';
 import { undoCommand } from './undo.js';
+import { rollbackPacketCommand } from './rollback-packet.js';
 import { sandboxCommand } from './sandbox.js';
 import { lookoutCommand } from './lookout.js';
 import { mcpFilterCommand } from './mcp-filter.js';
@@ -2220,25 +2221,6 @@ tmpCmd
     printTmpResult(runTmpCommand('deep', { cwd: process.cwd(), yes: options.yes }));
   });
 
-/**
- * TDD guard command: writes the defaults of its rules and instructions files under the state root of the project (tdd-guard/)
- */
-const tddGuardCmd = program
-  .command('tdd-guard')
-  .description('Manage the TDD guard rules of the project');
-
-tddGuardCmd
-  .command('init')
-  .description('Write the default rules.json and instructions.md under the state root tdd-guard/ (existing files are kept)')
-  .addHelpText('after', `
-Examples:
-  $ omc tdd-guard init
-`)
-  .action(async () => {
-    const exitCode = await tddGuardInitCommand();
-    process.exit(exitCode);
-  });
-
 program
   .command('public-check')
   .description('Report private text (credentials, local paths, organization markers) in tracked, staged or ranged content')
@@ -2294,6 +2276,25 @@ consentCmd
   .description('Revoke a standing consent by id')
   .action(async (id: string) => {
     process.exit(await consentRevokeCommand(id));
+  });
+
+/**
+ * TDD guard command: writes the defaults of its rules and instructions files under the state root of the project (tdd-guard/)
+ */
+const tddGuardCmd = program
+  .command('tdd-guard')
+  .description('Manage the TDD guard rules of the project');
+
+tddGuardCmd
+  .command('init')
+  .description('Write the default rules.json and instructions.md under the state root tdd-guard/ (existing files are kept)')
+  .addHelpText('after', `
+Examples:
+  $ omc tdd-guard init
+`)
+  .action(async () => {
+    const exitCode = await tddGuardInitCommand();
+    process.exit(exitCode);
   });
 
 /**
@@ -3398,6 +3399,7 @@ program.addCommand(locksCommand());
 program.addCommand(semanticIndexCommand());
 program.addCommand(checkpointCommand());
 program.addCommand(undoCommand());
+program.addCommand(rollbackPacketCommand());
 program.addCommand(sandboxCommand());
 program.addCommand(lookoutCommand());
 program.addCommand(mcpFilterCommand());

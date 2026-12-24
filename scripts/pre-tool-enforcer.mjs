@@ -4095,6 +4095,62 @@ function evaluateConsentLogGuard(toolName, data, directory) {
   } catch { return null; }
 }
 
+// The human reward record (omc ultragoal reward apply) is written by the user, from a terminal, never by an agent. Opt-in:
+// the guard runs only with OMC_REWARD_GUARD=1. When it runs it denies a write tool call on a decisions.jsonl of an ultragoal
+// directory of a state root (.omc/ultragoal/, or $OMC_STATE_DIR/<project>/ultragoal/ when OMC_STATE_DIR is set; plans/<id>/ under either), with the target resolved as the kernel reaches it, and a Bash
+// or PowerShell command that runs `reward apply` after `ultragoal` (options may sit between) at the start of a command.
+// A Bash or PowerShell command that names decisions.jsonl and writes to it is denied too. The routes are matched in the
+// text of the command, in any project: a redirect when decisions.jsonl is its target, cp, mv, ln, install and rsync when it
+// is the last argument, tee, sed -i, perl -i, awk -i inplace, dd of=, truncate, and the write calls of an interpreter or of
+// PowerShell. A read with a write-looking word (a redirect to another file, cp from the file, open for reading) is allowed.
+// The guard sees only the text of the command: a script file written by an earlier call, a path built at run time, a pty
+// wrapper, and a command that puts a non-option word between the CLI and `ultragoal`, are not seen. Quotes are not read: a `;`, `&`, `|` or `(` inside them counts as a separator, and a heredoc line that starts with
+// the phrase is read as one.
+const REWARD_DECISIONS_FILE = /[\\/]ultragoal[\\/](?:plans[\\/][^\\/]+[\\/])?decisions\.jsonl$/;
+// An option's value never starts with a dash: a value that could also be read as the next option made the loop below
+// backtrack exponentially on a long run of options.
+const REWARD_APPLY_COMMAND = /(?:^|[;&|(\n])\s*(?:\w+=\S*\s+)*[^\s;&|()'"\n]+\s+(?:[^\s;&|()'"\n]+\s+)?(?:-[^\s;&|()'"\n]+\s+(?:[^\s;&|()'"\n-][^\s;&|()'"\n]*\s+)?)*ultragoal\b[^;&|\n]*\breward\s+apply\b/;
+const REWARD_WRITE_ROUTE = new RegExp([
+  String.raw`(?:^|[^<&=\-])>>?\s*['"]?[^\s;&|<>'"]*decisions\.jsonl`,
+  String.raw`\btee\b[^;&|\n]*decisions\.jsonl`,
+  String.raw`\bsed\b[^|;&\n]*\s-i`,
+  String.raw`\bperl\b[^;&|\n]*\s-\w*i`,
+  String.raw`\bawk\b[^;&|\n]*-i\s*inplace`,
+  String.raw`\bdd\b[^;&|\n]*\bof=\S*decisions\.jsonl`,
+  String.raw`\btruncate\b[^;&|\n]*decisions\.jsonl`,
+  String.raw`\b(?:cp|mv|ln|install|rsync)\b[^;&|\n]*decisions\.jsonl['"]?\s*(?:$|[;&|\n])`,
+  String.raw`\b(?:write|append)\w*\s*\(`,
+  String.raw`\bfile_put_contents\b|\bcreateWriteStream\b`,
+  String.raw`\bopen\w*\s*\([^)]*,\s*['"][wax+]`,
+  String.raw`\b(?:os\.(?:replace|rename)|shutil\.\w+|copyFile\w*|rename\w*)\s*\(`,
+  String.raw`\b(?:Set-Content|Add-Content|Out-File|Tee-Object|Copy-Item|Move-Item|Rename-Item|Clear-Content)\b`,
+  String.raw`\[(?:System\.)?IO\.File\]::\w*(?:Write|Append|Copy|Move|Replace|Create)`,
+].join('|'), 'i');
+function evaluateRewardRecordGuard(toolName, data, directory) {
+  if (process.env.OMC_REWARD_GUARD !== '1') return null;
+  try {
+    let hit = false;
+    if (isWriteTool(toolName)) {
+      hit = writeTargetPaths(toolName, data, directory).some((target) => {
+        const resolved = walkKernelPath(target, directory);
+        return resolved !== null && REWARD_DECISIONS_FILE.test(resolved);
+      });
+    } else if (toolName === 'Bash' || toolName === 'PowerShell') {
+      const command = (data.tool_input ?? data.toolInput)?.command;
+      hit = typeof command === 'string' && (REWARD_APPLY_COMMAND.test(command) || (command.includes('decisions.jsonl') && REWARD_WRITE_ROUTE.test(command)));
+    }
+    if (!hit) return null;
+    return {
+      continue: true,
+      hookSpecificOutput: {
+        hookEventName: 'PreToolUse',
+        permissionDecision: 'deny',
+        permissionDecisionReason: '[REWARD] The human reward is recorded by the user, from a terminal (omc ultragoal reward apply). This call is refused.',
+      },
+    };
+  } catch { return null; }
+}
+
 // Opt-in secrets group (OMC_ENABLE_TOOLS=secrets): secret_request is for the main session only. A subagent that asks for a secret
 // is refused here: the secret is then a matter for the person, not for the agent chain. The tool name carries the server name of the
 // standalone server (`mcp__t__`) or the plugin (`mcp__plugin_oh-my-claudecode_t__`), and a call from a subagent carries agent_id.
@@ -4251,6 +4307,14 @@ async function main() {
     if (consentLogDeny) {
       consentLogDeny.hookSpecificOutput.permissionDecisionReason = denialReasonWithCounter('consent-log-guard', consentLogDeny.hookSpecificOutput.permissionDecisionReason, data, stateDir);
       emitPreToolUseOutput(consentLogDeny, data);
+      return;
+    }
+
+    // Human reward (omc ultragoal reward apply): refused to an agent on the usual routes; the user runs it in a terminal.
+    const rewardRecordDeny = evaluateRewardRecordGuard(toolName, data, directory);
+    if (rewardRecordDeny) {
+      rewardRecordDeny.hookSpecificOutput.permissionDecisionReason = denialReasonWithCounter('reward-record-guard', rewardRecordDeny.hookSpecificOutput.permissionDecisionReason, data, stateDir);
+      emitPreToolUseOutput(rewardRecordDeny, data);
       return;
     }
 
