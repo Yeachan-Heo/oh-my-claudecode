@@ -11,10 +11,11 @@ import {
   getWikiDir,
   listPages,
   readPage,
+  resolvePageReference,
   updateIndexUnsafe,
   withWikiLock,
 } from '../../hooks/wiki/storage.js';
-import { historyEnabled } from '../../hooks/wiki/history.js';
+import { historyEnabled, unsafePageFilename } from '../../hooks/wiki/history.js';
 import { claimsEnabled } from '../../hooks/wiki/claims.js';
 import { lintWiki } from '../../hooks/wiki/lint.js';
 import { writeLintReport } from '../../hooks/wiki/lint-report.js';
@@ -238,7 +239,15 @@ export async function memoryHistoryCommand(
     logger.error('omc memory history needs OMC_WIKI_HISTORY=1');
     return 1;
   }
-  const filename = slug.endsWith('.md') ? slug : `${slug}.md`;
+  // A name with a path part is refused before it is resolved: resolution turns a title into a safe name, so
+  // "../../../x" would read x.md. No history is read for it.
+  if (unsafePageFilename(slug)) {
+    logger.error(`Wiki page not found: ${slug}`);
+    return 1;
+  }
+  // A bare name is the filename of a page or of its stored history first ("my_page" is my_page.md), and a title after that.
+  const named = `${slug}.md`;
+  const filename = resolvePageReference(root, named, true) === named ? named : resolvePageReference(root, slug, true);
   if (options.asOf === undefined && options.knownAsOf === undefined) {
     const versions = listPageVersions(root, filename);
     if (versions.length === 0) {

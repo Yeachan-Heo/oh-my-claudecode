@@ -66,6 +66,26 @@ describe('omc memory history', () => {
     else process.env.OMC_WIKI_HISTORY = previousHistory;
   });
 
+  function writeTwoVersions(filename: string, title: string): void {
+    for (const [updated, text] of [['2026-01-10T09:00:00.000Z', 'first text'], ['2026-01-20T09:00:00.000Z', 'second text']] as const) {
+      writePage(tempDir, {
+        filename,
+        frontmatter: {
+          title,
+          tags: [],
+          created: '2026-01-10T09:00:00.000Z',
+          updated,
+          sources: [],
+          links: [],
+          category: 'reference',
+          confidence: 'medium',
+          schemaVersion: WIKI_SCHEMA_VERSION,
+        },
+        content: `\n# ${title}\n\n${text}\n`,
+      });
+    }
+  }
+
   function capture() {
     const lines: string[] = [];
     const errors: string[] = [];
@@ -156,6 +176,45 @@ describe('omc memory history', () => {
 
     expect(code).toBe(0);
     expect(out.lines.join('\n')).toContain('**Verdict:** ended');
+  });
+
+  it('refuses a page name with path parts and reads no history file outside the wiki', async () => {
+    await fsp.mkdir(path.join(tempDir, 'x'), { recursive: true });
+    await fsp.writeFile(path.join(tempDir, 'x', 'index.jsonl'), `${JSON.stringify({ revision: 1, recordedAt: '2026-01-10T09:00:00.000Z', supersededAt: '2026-01-20T09:00:00.000Z', sha256: 'decoy' })}\n`);
+    await fsp.writeFile(path.join(tempDir, 'x', '1.md'), 'DECOY CONTENT');
+    const cases: Array<{ asOf?: string; knownAsOf?: string }> = [{}, { knownAsOf: '2026-01-15T00:00:00.000Z' }];
+    for (const options of cases) {
+      const out = capture();
+
+      const code = await memoryHistoryCommand(tempDir, '../../../x', options, out.logger);
+
+      expect(code).toBe(1);
+      expect(out.errors.join('\n')).toContain('Wiki page not found');
+      const printed = [...out.lines, ...out.errors].join('\n');
+      expect(printed).not.toContain('decoy');
+      expect(printed).not.toContain('DECOY CONTENT');
+    }
+  });
+
+  it('refuses a name with path parts even when the wiki has a page that name reads to', async () => {
+    writeTwoVersions('x.md', 'X');
+    const out = capture();
+
+    const code = await memoryHistoryCommand(tempDir, '../../../x', {}, out.logger);
+
+    expect(code).toBe(1);
+    expect(out.errors.join('\n')).toContain('Wiki page not found: ../../../x');
+    expect(out.lines.join('\n')).not.toContain('revision');
+  });
+
+  it('reads the history of a page whose filename is the name given without .md', async () => {
+    writeTwoVersions('my_page.md', 'My page');
+    const out = capture();
+
+    const code = await memoryHistoryCommand(tempDir, 'my_page', {}, out.logger);
+
+    expect(code).toBe(0);
+    expect(out.lines.join('\n')).toContain('revision 2 (current)');
   });
 
   it('refuses an as-of value that is not an ISO date', async () => {

@@ -22,13 +22,24 @@ import { ingestKnowledge } from '../ingest.js';
 import { readPage, resolvePageFilename, serializePage, writePage } from '../storage.js';
 import { WIKI_SCHEMA_VERSION } from '../types.js';
 import { collectMemoryDocs, memoryIndexPath, searchMemoryWiki } from '../memory-index.js';
-import { saveProjectMemory } from '../../project-memory/storage.js';
+import { readableMemoryPath, saveProjectMemory } from '../../project-memory/storage.js';
 
 const ENV_KEYS = [
   'OMC_MEMORY_INDEX', 'OMC_TEST_SQLITE_NO_FTS5', 'OMC_TEST_BETTER_SQLITE3_LOAD_FAILURE', 'OMC_STATE_DIR',
   'OMC_MEMORY_MMR', 'OMC_MEMORY_WEIGHT_STATED', 'OMC_MEMORY_WEIGHT_UNKNOWN',
-  'OMC_EMBED_URL', 'OMC_EMBED_MODEL', 'OMC_EMBED_KEY_ENV', 'OMC_MEMORY_SCOPE', 'OMC_HOME',
+  'OMC_EMBED_URL', 'OMC_EMBED_MODEL', 'OMC_EMBED_KEY_ENV', 'OMC_MEMORY_SCOPE', 'OMC_HOME', 'OMC_WIKI_HISTORY',
 ] as const;
+
+/** 1-based first and last line of the entry holding the marker: from the `    {` above it to the `    }` or `    },` below it. */
+function entryLinesIn(lines: string[], marker: string): { line_start: number; line_end: number } {
+  const at = lines.findIndex(line => line.includes(marker));
+  expect(at).toBeGreaterThanOrEqual(0);
+  let open = at;
+  while (lines[open] !== '    {') open--;
+  let close = at;
+  while (!/^    \},?$/.test(lines[close])) close++;
+  return { line_start: open + 1, line_end: close + 1 };
+}
 
 describe('memory index: FTS5 store, folding and switch', () => {
   let root: string;
@@ -922,7 +933,7 @@ describe('memory index: scopes project, global and project-tagged', () => {
   });
 
   /** A page in the global library, written by hand: the library is read-only for OMC. */
-  function addGlobalPage(filename: string, title: string, body: string): void {
+  function addGlobalPage(filename: string, title: string, body: string, lifecycle?: 'withdrawn'): void {
     const dir = join(globalHome, 'global-memory', 'wiki');
     mkdirSync(dir, { recursive: true });
     writeFileSync(join(dir, filename), serializePage({
@@ -930,6 +941,7 @@ describe('memory index: scopes project, global and project-tagged', () => {
       frontmatter: {
         title, tags: [], created: new Date().toISOString(), updated: new Date().toISOString(),
         sources: [], links: [], category: 'reference', confidence: 'medium', schemaVersion: WIKI_SCHEMA_VERSION,
+        ...(lifecycle ? { lifecycle } : {}),
       },
       content: `\n${body}\n`,
     }));
@@ -965,6 +977,70 @@ describe('memory index: scopes project, global and project-tagged', () => {
     addGlobalPage('late-runbook.md', 'Late runbook', 'The gateway was moved to the new cluster.');
 
     expect(files((await query('gateway')).content[0].text)).toEqual(['late-runbook.md']);
+  });
+
+  it('leaves a withdrawn library page out of the index with the history switch on', async () => {
+    addGlobalPage('retired-runbook.md', 'Retired runbook', 'The gateway token was rotated monthly.', 'withdrawn');
+    addGlobalPage('shared-runbook.md', 'Shared runbook', 'Rotate the shared gateway token quarterly.');
+    process.env.OMC_MEMORY_SCOPE = 'global';
+    process.env.OMC_WIKI_HISTORY = '1';
+
+    expect(files((await query('gateway')).content[0].text)).toEqual(['shared-runbook.md']);
+    const ids = (await collectMemoryDocs(root)).map(doc => doc.id);
+    expect(ids).toContain('global:shared-runbook');
+    expect(ids).not.toContain('global:retired-runbook');
+  });
+});
+
+describe('memory index: the history switch decides which pages are active', () => {
+  let root: string;
+  let originalCwd: string;
+  const saved: Record<string, string | undefined> = {};
+
+  beforeEach(() => {
+    originalCwd = process.cwd();
+    for (const key of ENV_KEYS) {
+      saved[key] = process.env[key];
+      delete process.env[key];
+    }
+    process.env.OMC_MEMORY_INDEX = '1';
+    root = realpathSync(mkdtempSync(join(tmpdir(), 'memory-index-h-')));
+    execFileSync('git', ['init', '-q'], { cwd: root });
+    process.chdir(root);
+    clearWorktreeCache();
+    writePage(root, {
+      filename: 'refund-rate.md',
+      frontmatter: {
+        title: 'Refund rate', tags: [], created: new Date().toISOString(), updated: new Date().toISOString(),
+        sources: [], links: [], category: 'reference', confidence: 'medium', schemaVersion: WIKI_SCHEMA_VERSION,
+        lifecycle: 'withdrawn',
+      },
+      content: '\nThe refund rate was set at four percent.\n',
+    });
+  });
+
+  afterEach(() => {
+    process.chdir(originalCwd);
+    clearWorktreeCache();
+    for (const key of ENV_KEYS) {
+      if (saved[key] === undefined) delete process.env[key];
+      else process.env[key] = saved[key];
+    }
+    rmSync(root, { recursive: true, force: true });
+  });
+
+  const titles = (text: string) => [...text.matchAll(/^### \d+\. (.*?) \(/gm)].map(m => m[1]);
+  const search = (text: string) => wikiQueryIndexTool.handler({ query: text, workingDirectory: root });
+
+  it('follows the switch in both directions: a withdrawn page is served, hidden, then served again', async () => {
+    // The index is built with the switch off, so the withdrawn page is served; it must not stay served once the switch is on.
+    expect(titles((await search('refund')).content[0].text)).toEqual(['Refund rate']);
+
+    process.env.OMC_WIKI_HISTORY = '1';
+    expect((await search('refund')).content[0].text).toContain('No wiki pages match "refund".');
+
+    delete process.env.OMC_WIKI_HISTORY;
+    expect(titles((await search('refund')).content[0].text)).toEqual(['Refund rate']);
   });
 });
 
@@ -1044,6 +1120,71 @@ describe('memory index: search tokens, tag case, project memory entries and fall
     expect(notes?.[0]).toMatch(/^note:/);
     expect(pages).toEqual(['Deploy guide']);
     expect(warn.mock.calls.some(call => String(call[0]).includes('project memory note 1 has no text'))).toBe(true);
+  });
+
+  it('cites a note and a directive by the sha256 of the memory file and the lines of their entries', async () => {
+    await saveProjectMemory(root, {
+      version: '1.0.0',
+      lastScanned: Date.now(),
+      projectRoot: root,
+      techStack: { languages: [], frameworks: [], packageManager: null, runtime: null },
+      build: { buildCommand: null, testCommand: null, lintCommand: null, devCommand: null, scripts: {} },
+      conventions: { namingStyle: null, importStyle: null, testPattern: null, fileOrganization: null },
+      structure: { isMonorepo: false, workspaces: [], mainDirectories: [], gitBranches: null },
+      customNotes: [
+        { category: 'build', content: 'use pnpm', timestamp: 5 },
+        { category: 'build', content: 'pnpm needs node twenty', timestamp: 6 },
+      ],
+      directoryMap: {},
+      hotPaths: [],
+      userDirectives: [{ directive: 'always pin pnpm', context: 'per team', timestamp: 7, source: 'stated' }],
+    } as never);
+
+    const file = readableMemoryPath(root);
+    const bytes = readFileSync(file);
+    const lines = bytes.toString('utf-8').split('\n');
+    const sha256 = createHash('sha256').update(bytes).digest('hex');
+    const entryLinesOf = (marker: string) => entryLinesIn(lines, marker);
+
+    const note = (await searchMemoryWiki(root, 'node', { kinds: ['note'], limit: 5 }))?.matches[0];
+    expect(note?.citation).toMatchObject({ ...entryLinesOf('"pnpm needs node twenty"'), sha256, path: file });
+
+    const directive = (await searchMemoryWiki(root, 'pin', { kinds: ['directive'], limit: 5 }))?.matches[0];
+    expect(directive?.citation).toMatchObject({ ...entryLinesOf('"always pin pnpm"'), sha256, path: file });
+  });
+
+  it('cites the lines of the entries in a memory file saved with CRLF line endings', async () => {
+    await saveProjectMemory(root, {
+      version: '1.0.0',
+      lastScanned: Date.now(),
+      projectRoot: root,
+      techStack: { languages: [], frameworks: [], packageManager: null, runtime: null },
+      build: { buildCommand: null, testCommand: null, lintCommand: null, devCommand: null, scripts: {} },
+      conventions: { namingStyle: null, importStyle: null, testPattern: null, fileOrganization: null },
+      structure: { isMonorepo: false, workspaces: [], mainDirectories: [], gitBranches: null },
+      customNotes: [
+        { category: 'build', content: 'use pnpm', timestamp: 5 },
+        { category: 'build', content: 'pnpm needs node twenty', timestamp: 6 },
+      ],
+      directoryMap: {},
+      hotPaths: [],
+      userDirectives: [{ directive: 'always pin pnpm', context: 'per team', timestamp: 7, source: 'stated' }],
+    } as never);
+
+    // A hand-edited file may come back with CRLF line endings; the entries and their lines do not change.
+    const file = readableMemoryPath(root);
+    writeFileSync(file, readFileSync(file, 'utf-8').replace(/\n/g, '\r\n'));
+    const bytes = readFileSync(file);
+    const lines = bytes.toString('utf-8').replace(/\r\n/g, '\n').split('\n');
+    const sha256 = createHash('sha256').update(bytes).digest('hex');
+
+    const note = (await searchMemoryWiki(root, 'node', { kinds: ['note'], limit: 5 }))?.matches[0];
+    expect(note?.citation).toMatchObject({ ...entryLinesIn(lines, '"pnpm needs node twenty"'), sha256, path: file });
+    expect(note?.citation.line_start).toBeGreaterThan(1);
+
+    const directive = (await searchMemoryWiki(root, 'pin', { kinds: ['directive'], limit: 5 }))?.matches[0];
+    expect(directive?.citation).toMatchObject({ ...entryLinesIn(lines, '"always pin pnpm"'), sha256, path: file });
+    expect(directive?.citation.line_start).toBeGreaterThan(1);
   });
 
   it('falls back to keyword search when the index directory cannot be created', async () => {

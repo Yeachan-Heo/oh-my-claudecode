@@ -805,6 +805,45 @@ describe('wiki lifecycle operations (OMC_WIKI_HISTORY=1)', () => {
     expect(receipt.undoneBy).toBe('req-undo-removed');
   });
 
+  it('returns the stored undo when a crash came after the target was marked undone and before the undo receipt', () => {
+    const wiki = path.join(tempDir, '.omc', 'wiki');
+    seed('seu.md', 'seu', 'SEU is a university.');
+    seed('southeast-university.md', 'Southeast University', 'The same university.');
+    runWikiLifecycle(tempDir, {
+      action: 'merge',
+      page: 'seu.md',
+      other: 'southeast-university.md',
+      requestId: 'req-merge-between',
+      reason: 'same university',
+    });
+    runWikiLifecycle(tempDir, {
+      action: 'undo',
+      target: 'req-merge-between',
+      requestId: 'req-undo-between',
+      reason: 'merged by mistake',
+    });
+    // The crash came between the target's undoneBy write and the undo's own receipt: only that receipt is gone.
+    fs.unlinkSync(wikiPath('.receipts/req-undo-between.json'));
+    const rowsBefore = readHistoryRows(wiki, 'southeast-university.md');
+
+    const retried = runWikiLifecycle(tempDir, {
+      action: 'undo',
+      target: 'req-merge-between',
+      requestId: 'req-undo-between',
+      reason: 'merged by mistake',
+    });
+
+    expect(retried.action).toBe('undo');
+    expect(retried.target).toBe('req-merge-between');
+    // The steps ran once: no new history row, and the page is back with its text.
+    expect(readHistoryRows(wiki, 'southeast-university.md')).toEqual(rowsBefore);
+    expect(readPage(tempDir, 'southeast-university.md')?.content).toContain('The same university.');
+    const undoReceipt = JSON.parse(fs.readFileSync(wikiPath('.receipts/req-undo-between.json'), 'utf-8'));
+    expect(undoReceipt.requestId).toBe('req-undo-between');
+    const target = JSON.parse(fs.readFileSync(wikiPath('.receipts/req-merge-between.json'), 'utf-8'));
+    expect(target.undoneBy).toBe('req-undo-between');
+  });
+
   it('refuses an undo of a merge when another page took the name after an earlier undo stopped', () => {
     seed('seu.md', 'seu', 'SEU is a university.');
     seed('southeast-university.md', 'Southeast University', 'The same university.');
