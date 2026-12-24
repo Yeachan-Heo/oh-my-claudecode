@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join, relative } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { beforeAll, describe, expect, it } from 'vitest';
+import { serializePage } from '../hooks/wiki/storage.js';
 
 // Every command in hooks/hooks.json is run twice in fresh, hermetic sandboxes:
 // once through scripts/run.cjs (as Claude Code invokes it) and once with node
@@ -26,7 +27,7 @@ interface HookCommand {
 interface HooksJson {
   hooks: Record<string, Array<{ matcher?: string; hooks: HookCommand[] }>>;
 }
-type Seed = 'project-memory' | 'project-directive' | 'rules' | 'learned' | 'update-cache' | 'accounts-journal' | 'skill-states' | 'delivery-check' | 'media-job' | 'gate-steps';
+type Seed = 'project-memory' | 'project-directive' | 'rules' | 'learned' | 'update-cache' | 'accounts-journal' | 'skill-states' | 'delivery-check' | 'media-job' | 'gate-steps' | 'wiki-deploy';
 interface Scenario {
   id: string;
   script: string;
@@ -99,6 +100,18 @@ const SEEDS: Record<Seed, (home: string, proj: string) => void> = {
       structure: { isMonorepo: false, workspaces: [], mainDirectories: ['src'], gitBranches: null },
       customNotes: [], directoryMap: {}, hotPaths: [], userDirectives: [],
     })),
+  // One approved wiki page about the deploy day, for the recall hook. It is written to the sandbox's own .omc/wiki:
+  // writePage called from the test process stored the page where the sandboxed scripts never read it.
+  'wiki-deploy': (_home, proj) =>
+    write(join(proj, '.omc', 'wiki', 'deploy.md'), serializePage({
+      filename: 'deploy.md',
+      content: 'Deploy notes.',
+      frontmatter: {
+        title: 'Deploy', tags: [], created: '2026-12-01T00:00:00.000Z', updated: '2026-12-01T00:00:00.000Z',
+        sources: [], links: [], category: 'decision', confidence: 'high', schemaVersion: 1,
+        recall: true, recall_summary: 'Deploy tylko w czwartek po 14:00',
+      },
+    })),
   // The project memory of project-memory, with one high-priority directive for the top-of-mind block.
   'project-directive': (home, proj) => {
     SEEDS['project-memory'](home, proj);
@@ -146,6 +159,9 @@ const SCENARIOS: Scenario[] = [
   { id: 'tom-directives', script: 'skill-injector.mjs', seed: ['project-directive'], env: { OMC_TOP_OF_MIND_DIRECTIVES: '1' }, payload: { hook_event_name: 'UserPromptSubmit', prompt: 'hi' }, expectStdout: ['<top-of-mind>', 'Never use rm -rf'], expectOut: ['<top-of-mind>', 'Never use rm -rf'] },
   { id: 'si-media-off', script: 'skill-injector.mjs', payload: { hook_event_name: 'UserPromptSubmit', prompt: 'przeczytaj missing.mp3' } },
   { id: 'si-media-on-missing', script: 'skill-injector.mjs', env: { OMC_MEDIA_UNDERSTANDING: '1' }, payload: { hook_event_name: 'UserPromptSubmit', prompt: 'przeczytaj missing.mp3' } },
+  { id: 'mr-prompt', script: 'memory-recall.mjs', seed: ['wiki-deploy'], env: { OMC_MEMORY_RECALL: 'on' }, payload: { hook_event_name: 'UserPromptSubmit', prompt: 'jak ustaliliśmy wcześniej, kiedy robimy deploy?' }, expectOut: ['czwartek'] },
+  { id: 'mr-precompact', script: 'memory-recall.mjs', env: { OMC_MEMORY_RECALL: 'on' }, payload: { hook_event_name: 'PreCompact', trigger: 'auto' } },
+  { id: 'mr-postcompact', script: 'memory-recall.mjs', payload: { hook_event_name: 'PostCompact', trigger: 'auto' } },
   { id: 'ss-startup', script: 'session-start.mjs', seed: ['update-cache'], env: { OMC_HOOK_BACKGROUND_CHILD: '1', OMC_NOTIFY: '0' }, payload: { hook_event_name: 'SessionStart', source: 'startup', model: 'claude-opus-4-7' } },
   { id: 'bp-startup', script: 'beads-prime.mjs', payload: { hook_event_name: 'SessionStart', source: 'startup', model: 'claude-opus-4-7' } },
   { id: 'pte-bash-ls', script: 'pre-tool-enforcer.mjs', payload: pre('Bash', { command: 'ls -la', description: 'list' }) },
@@ -209,6 +225,7 @@ const SCENARIOS: Scenario[] = [
   { id: 'ac-stop', script: 'auto-check.mjs', args: ['stop'], env: { OMC_AUTO_CHECK: '1' }, payload: stop('Done.') },
   { id: 'ss-archive', script: 'session-archive.mjs', payload: { hook_event_name: 'SessionStart', source: 'startup', model: 'claude-opus-4-7' } },
   { id: 'stop-dispatch', script: 'stop-dispatch.mjs', payload: stop('Done.') },
+  { id: 'mc-stop', script: 'memory-capture.mjs', env: { OMC_MEMORY_CAPTURE: '1' }, payload: stop('Done.') },
   { id: 'se-exit', script: 'session-end.mjs', payload: { hook_event_name: 'SessionEnd', reason: 'prompt_input_exit' } },
   { id: 'cs-stopfailure', script: 'channel-stream-hook.mjs', payload: { hook_event_name: 'StopFailure', session_id: 'sess-cs', error: 'rate_limit' } },
   // Outside an account session (no OMC_ACCOUNTS_STATE_DIR) each account notice hook ends with no output.
@@ -399,6 +416,8 @@ const scenarioFor = (key: string) => SCENARIOS.filter(scenario => [scenario.scri
 describe.skipIf(process.platform === 'win32')('hooks/hooks.json through run.cjs matches direct execution', () => {
   beforeAll(() => {
     if (!existsSync(join(REPO_ROOT, 'dist', 'hooks'))) throw new Error('dist/hooks is missing; build dist first: npx tsc -p tsconfig.build.json');
+    // The mr-prompt scenario loads dist/hooks/memory-recall-bridge.cjs, which the CI build does not produce: build it here, as memory-recall-script.test.ts does.
+    execFileSync(process.execPath, [join(REPO_ROOT, 'scripts', 'build-memory-recall-bridge.mjs')], { cwd: REPO_ROOT, stdio: 'ignore', timeout: 120_000 });
   });
 
   it('every hooks.json command has a scenario, except the known exceptions', () => {
