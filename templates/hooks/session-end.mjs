@@ -12,7 +12,7 @@
 // can never block Claude Code shutdown.
 
 import { hardenWindowsExeSearch } from './lib/windows-search.mjs';
-import { existsSync, readdirSync } from 'fs';
+import { existsSync, readdirSync, rmSync } from 'fs';
 import { spawnSync } from 'child_process';
 import { dirname, join } from 'path';
 import { fileURLToPath, pathToFileURL } from 'url';
@@ -37,6 +37,23 @@ async function recordLeaderTransitionMarker(payload) {
 }
 const { readStdin } = await import(pathToFileURL(join(__dirname, 'lib', 'stdin.mjs')).href);
 const { resolveOmcStateRoot } = await import(pathToFileURL(join(__dirname, 'lib', 'state-root.mjs')).href);
+
+const SESSION_STARTED_MARKER_FILE = 'session-started.json';
+const SAFE_SESSION_ID_PATTERN = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,255}$/;
+
+/**
+ * Removes the SessionStart marker of the session that ends. `omc operate` finds a pane's session through that marker, and
+ * a marker that outlives its session makes a later session on the same pane look like two. Best-effort, for every install.
+ */
+async function removeSessionStartedMarker(cwd, sessionId) {
+  if (typeof sessionId !== 'string' || !SAFE_SESSION_ID_PATTERN.test(sessionId)) return;
+  try {
+    const omcRoot = await resolveOmcStateRoot(cwd);
+    rmSync(join(omcRoot, 'state', 'sessions', sessionId, SESSION_STARTED_MARKER_FILE), { force: true });
+  } catch {
+    // best-effort: a marker that stays behind is refused at link time, never a blocked shutdown
+  }
+}
 
 /**
  * Check if any factory chain ledger exists in the project.
@@ -77,15 +94,20 @@ function resolveBridgeInvocation() {
 try {
   const stdin = await readStdin();
   let cwd = process.cwd();
+  let sessionId = null;
   try {
     const payload = JSON.parse(stdin.toString('utf8'));
     if (payload && typeof payload.cwd === 'string') {
       cwd = payload.cwd;
     }
+    if (payload && typeof payload.session_id === 'string') {
+      sessionId = payload.session_id;
+    }
     await recordLeaderTransitionMarker(payload);
   } catch {
     // use default cwd
   }
+  await removeSessionStartedMarker(cwd, sessionId);
   // Fast no-op for non-factory sessions (no chain ledger exists)
   if (!(await hasFactoryChainLedger(cwd))) {
     process.exit(0);
