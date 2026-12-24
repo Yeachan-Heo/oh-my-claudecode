@@ -24,7 +24,6 @@ export const HOOK_EVENTS = [
   'SubagentStart',
   'SubagentStop',
   'PreCompact',
-  'PostCompact',
   'Stop',
   'StopFailure',
   'SessionEnd',
@@ -33,8 +32,8 @@ export const HOOK_EVENTS = [
 export type HookEvent = (typeof HOOK_EVENTS)[number];
 
 /**
- * One declarative hook registration. `order` is the execution order for its
- * (event, matcher) pair, mirroring hooks.json declaration order.
+ * One declarative hook registration. `order` is the execution order within
+ * its (event, matcher) group, mirroring hooks.json array position.
  */
 export interface HookRegistryEntry {
   /** Stable identifier: `<event>:<matcher>:<entrypoint>[:<args>]`. */
@@ -42,7 +41,7 @@ export interface HookRegistryEntry {
   event: HookEvent;
   /** hooks.json matcher ('*', 'init', 'maintenance', 'Bash', ...). */
   matcher: string;
-  /** Execution order for the same event+matcher, across groups (0-based). */
+  /** Execution order within the same event+matcher group (0-based). */
   order: number;
   /** Position of the matcher group in hooks.json for this event (0-based); absent means 0. */
   groupIndex?: number;

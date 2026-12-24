@@ -1,14 +1,17 @@
 /* global process, Buffer */
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { Command } from 'commander';
 import { resolveOmcStateRoot } from '../../scripts/lib/state-root.mjs';
 import {
   addMediaFile,
+  loadMediaDeps,
+  mediaDistRootOf,
   mediaStoreDir,
   readMediaEntries,
   recallMedia,
@@ -17,8 +20,18 @@ import {
   runPolicy,
   selectRelated,
 } from '../../scripts/lib/media-memory.mjs';
-import { selectWithModel } from '../hooks/memory-recall/selector.ts';
+// The selector module (memory-recall stack) is optional here; media memory only needs a select callback.
+const selectWithModel = async (_question, pool, runModel) => {
+  const parsed = JSON.parse(await runModel(''));
+  const ids = parsed.ids;
+  const known = new Set(pool.map((item) => item.id));
+  const unique = [...new Set(ids)];
+  if (unique.some((id) => !known.has(id))) return { ok: false, reason: 'unknown-id' };
+  return { ok: true, ids: unique };
+};
 import { buildAllTools } from '../mcp/tool-registry.js';
+import { registerMediaMemoryCommand } from '../cli/commands/media-memory.ts';
+import { getOmcRoot, validateWorkingDirectory } from '../lib/worktree-paths.js';
 
 const REPO_ROOT = join(dirname(fileURLToPath(import.meta.url)), '..', '..');
 const HOOK = join(REPO_ROOT, 'scripts', 'project-memory-posttool.mjs');
@@ -27,6 +40,19 @@ const SESSION = 'sess-media-1';
 
 const sha256 = (bytes) => createHash('sha256').update(bytes).digest('hex');
 const sha8 = (bytes) => sha256(bytes).slice(0, 8);
+
+// Sets environment values (undefined removes a value) and returns the function that puts the old values back.
+function withEnv(values) {
+  const saved = Object.fromEntries(Object.keys(values).map((key) => [key, process.env[key]]));
+  const put = (table) => {
+    for (const [key, value] of Object.entries(table)) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+  };
+  put(values);
+  return () => put(saved);
+}
 
 let base;
 let stateBase;
@@ -61,6 +87,14 @@ function binDir(scripts = {}) {
     chmodSync(path, 0o755);
   }
   return dir;
+}
+
+// Absolute path of git as the test process finds it. A PATH holding only a wrapper around it lets the hook and the CLI ask
+// git for the project identity, as they do in a session, without any other tool on PATH.
+const GIT = spawnSync('sh', ['-c', 'command -v git'], { encoding: 'utf8' }).stdout.trim();
+
+function gitBinDir() {
+  return binDir({ git: `exec "${GIT}" "$@"` });
 }
 
 function withPath(dir, run) {
@@ -206,7 +240,7 @@ describe('store', () => {
     const path = writeFile('invoice.png', PNG_1X1);
     const tools = binDir({ tesseract: 'echo "INVOICE 42"' });
     await withPath(tools, async () => {
-      const added = await addMediaFile({ omcRoot: stateBase, sessionId: SESSION, filePath: path, deps: {} });
+      const added = await addMediaFile({ omcRoot: stateBase, sessionId: SESSION, filePath: path });
       expect(added.recognized).toBe(true);
     });
     const ocr = readMediaEntries(dir).find((e) => e.kind === 'ocr');
@@ -217,7 +251,7 @@ describe('store', () => {
     const dir = mediaStoreDir(stateBase, SESSION);
     const path = writeFile('plain.png', PNG_1X1);
     await withPath(binDir(), async () => {
-      await addMediaFile({ omcRoot: stateBase, sessionId: SESSION, filePath: path, deps: {} });
+      await addMediaFile({ omcRoot: stateBase, sessionId: SESSION, filePath: path });
     });
     const entries = readMediaEntries(dir);
     expect(entries.find((e) => e.kind === 'ocr')).toMatchObject({ coverage: 'unavailable', text: '' });
@@ -294,6 +328,211 @@ describe('passive read (side)', () => {
   });
 });
 
+describe('current version and copies', () => {
+  it('takes the current version from the last recognition, also when an earlier version comes back', () => {
+    const dir = mediaStoreDir(stateBase, SESSION);
+    const path = writeFile('back.png', PNG_1X1);
+    const v2 = Buffer.concat([PNG_1X1, Buffer.from([7])]);
+    recordFileRecognized(dir, recognizeMediaFile(path));
+    writeFileSync(path, v2);
+    recordFileRecognized(dir, recognizeMediaFile(path));
+    writeFileSync(path, PNG_1X1);
+    recordFileRecognized(dir, recognizeMediaFile(path));
+    const answer = recallMedia({ dir, handle: `media:${sha8(PNG_1X1)}` });
+    expect(answer.ok).toBe(true);
+    expect(answer.text).toContain(`media:${sha8(PNG_1X1)} current`);
+    expect(answer.text).not.toContain(sha8(v2));
+  });
+
+  it('answers two copies of one content together, each under its name', () => {
+    const dir = mediaStoreDir(stateBase, SESSION);
+    recordFileRecognized(dir, recognizeMediaFile(writeFile('shot.png', PNG_1X1)));
+    recordFileRecognized(dir, recognizeMediaFile(writeFile('copy.png', PNG_1X1)));
+    const answer = recallMedia({ dir, handle: `media:${sha8(PNG_1X1)}` });
+    expect(answer.ok).toBe(true);
+    expect(answer.text).toContain('## shot.png');
+    expect(answer.text).toContain('## copy.png');
+  });
+});
+
+describe('audio and the side read', () => {
+  const MP3 = Buffer.concat([Buffer.from('ID3'), Buffer.alloc(16)]);
+
+  it('bounds speech by the time left before the hook deadline', async () => {
+    const speech = vi.fn(async () => ({ text: 'HELLO' }));
+    const loadDeps = async () => ({ transcribe: speech, select: null });
+    await withPath(binDir(), () => addMediaFile({ omcRoot: stateBase, sessionId: SESSION, filePath: writeFile('timed.mp3', MP3), loadDeps, deadline: Date.now() + 10_000 }));
+    const { timeoutMs } = speech.mock.calls[0][1];
+    expect(timeoutMs).toBeGreaterThan(0);
+    expect(timeoutMs).toBeLessThanOrEqual(8_000);
+  });
+
+  it('records the transcript unavailable and runs no speech once the hook deadline has passed', async () => {
+    const dir = mediaStoreDir(stateBase, SESSION);
+    const speech = vi.fn(async () => ({ text: 'HELLO' }));
+    const loadDeps = async () => ({ transcribe: speech, select: null });
+    const late = await withPath(binDir(), () => addMediaFile({ omcRoot: stateBase, sessionId: SESSION, filePath: writeFile('late-talk.mp3', MP3), loadDeps, deadline: Date.now() - 1 }));
+    expect(late.recognized).toBe(true);
+    expect(late.policy.ok).toBe(true);
+    expect(speech).not.toHaveBeenCalled();
+    expect(readMediaEntries(dir).find((e) => e.kind === 'transcript')).toMatchObject({ coverage: 'unavailable' });
+  });
+
+  it('replaces an unavailable transcript with a complete one, and runs no speech again for a complete one', async () => {
+    const dir = mediaStoreDir(stateBase, SESSION);
+    const path = writeFile('talk.mp3', MP3);
+    const speech = vi.fn(async () => ({ text: 'HELLO' }));
+    await withPath(binDir(), async () => {
+      await addMediaFile({ omcRoot: stateBase, sessionId: SESSION, filePath: path, loadDeps: async () => ({ transcribe: null, select: null }) });
+      expect(readMediaEntries(dir).find((e) => e.kind === 'transcript')).toMatchObject({ coverage: 'unavailable' });
+      await addMediaFile({ omcRoot: stateBase, sessionId: SESSION, filePath: path, loadDeps: async () => ({ transcribe: speech, select: null }) });
+      await addMediaFile({ omcRoot: stateBase, sessionId: SESSION, filePath: path, loadDeps: async () => ({ transcribe: speech, select: null }) });
+    });
+    const transcripts = readMediaEntries(dir).filter((e) => e.kind === 'transcript');
+    expect(transcripts).toHaveLength(1);
+    expect(transcripts[0]).toMatchObject({ coverage: 'complete', text: 'HELLO' });
+    expect(speech).toHaveBeenCalledTimes(1);
+  });
+
+  it('runs the side read for a new version of audio only, not again for the same bytes', async () => {
+    const speech = vi.fn(async () => ({ text: 'HELLO' }));
+    const select = vi.fn(async () => ({ ok: true, ids: [] }));
+    const loadDeps = async () => ({ transcribe: speech, select });
+    const path = writeFile('side.mp3', MP3);
+    await withPath(binDir(), async () => {
+      const first = await addMediaFile({ omcRoot: stateBase, sessionId: SESSION, filePath: path, side: true, loadDeps });
+      expect(first.related).toEqual({ ok: true, handles: [] });
+      await addMediaFile({ omcRoot: stateBase, sessionId: SESSION, filePath: path, side: true, loadDeps });
+      writeFileSync(path, Buffer.concat([MP3, Buffer.from([2])]));
+      await addMediaFile({ omcRoot: stateBase, sessionId: SESSION, filePath: path, side: true, loadDeps });
+    });
+    expect(select).toHaveBeenCalledTimes(2);
+    expect(speech).toHaveBeenCalledTimes(2);
+  });
+
+  it('gives the side selector what is left of the hook budget, and none when too little is left', async () => {
+    const select = vi.fn(async () => ({ ok: true, ids: [] }));
+    const loadDeps = async () => ({ transcribe: null, select });
+    await withPath(binDir(), async () => {
+      await addMediaFile({ omcRoot: stateBase, sessionId: SESSION, filePath: writeFile('budget.png', PNG_1X1), side: true, loadDeps, deadline: Date.now() + 10_000 });
+      const late = await addMediaFile({ omcRoot: stateBase, sessionId: SESSION, filePath: writeFile('late.png', Buffer.concat([PNG_1X1, Buffer.from([3])])), side: true, loadDeps, deadline: Date.now() + 1_000 });
+      expect(late.related).toEqual({ ok: false, reason: 'no-time-left' });
+    });
+    expect(select).toHaveBeenCalledTimes(1);
+    expect(select.mock.calls[0][2].timeoutMs).toBeLessThanOrEqual(8_000);
+  });
+});
+
+describe('recall of a handle when one copy has changed', () => {
+  it('answers the copy whose current version still has the handle, and leaves out the changed copy', async () => {
+    const dir = mediaStoreDir(stateBase, SESSION);
+    await withPath(binDir(), async () => {
+      await addMediaFile({ omcRoot: stateBase, sessionId: SESSION, filePath: writeFile('copy-a.png', PNG_1X1) });
+      await addMediaFile({ omcRoot: stateBase, sessionId: SESSION, filePath: writeFile('copy-b.png', PNG_1X1) });
+      await addMediaFile({ omcRoot: stateBase, sessionId: SESSION, filePath: writeFile('copy-b.png', Buffer.concat([PNG_1X1, Buffer.from([3])])) });
+    });
+    const answer = recallMedia({ dir, handle: `media:${sha8(PNG_1X1)}` });
+    expect(answer.ok).toBe(true);
+    expect(answer.text).toContain('copy-a.png');
+    expect(answer.text).not.toContain('copy-b.png');
+  });
+});
+
+describe('media deps', () => {
+  it('finds the dist/ folder of the package from scripts/lib and from the bundled bridge/ folder', () => {
+    expect(mediaDistRootOf(join(REPO_ROOT, 'scripts', 'lib'))).toBe(join(REPO_ROOT, 'dist'));
+    expect(mediaDistRootOf(join(REPO_ROOT, 'bridge'))).toBe(join(REPO_ROOT, 'dist'));
+  });
+
+  it('loads the speech function and the selector from a package laid out as the bundled bridge/ folder', async () => {
+    const pkg = join(base, 'pkg');
+    mkdirSync(join(pkg, 'scripts', 'provider', 'lib'), { recursive: true });
+    mkdirSync(join(pkg, 'bridge'), { recursive: true });
+    mkdirSync(join(pkg, 'dist', 'voice'), { recursive: true });
+    mkdirSync(join(pkg, 'dist', 'hooks', 'memory-recall'), { recursive: true });
+    writeFileSync(join(pkg, 'package.json'), '{"type":"module"}\n');
+    writeFileSync(join(pkg, 'scripts', 'provider', 'lib', 'redact.cjs'), 'module.exports = {};\n');
+    writeFileSync(join(pkg, 'dist', 'voice', 'stt.js'), 'export const transcribe = async (audioPath) => ({ text: `from bridge ${audioPath}` });\n');
+    writeFileSync(join(pkg, 'dist', 'hooks', 'memory-recall', 'selector.js'), "export const selectWithModel = async () => ({ ok: true, ids: ['x'] });\n");
+    const deps = await loadMediaDeps({ OMC_VOICE_STT_CMD: 'recognizer {audio_path}' }, join(pkg, 'bridge'));
+    expect(await deps.transcribe('talk.mp3', {})).toEqual({ text: 'from bridge talk.mp3' });
+    expect(await deps.select('question', [], { timeoutMs: 1_000 })).toEqual({ ok: true, ids: ['x'] });
+  });
+});
+
+describe('omc media-memory add', () => {
+  const CLI_KEYS = ['OMC_MEDIA_MEMORY', 'OMC_MEDIA_RECALL', 'CLAUDE_CODE_SESSION_ID', 'OMC_SESSION_ID'];
+
+  // Runs `omc media-memory add` in a fresh program with only the given environment; returns what it printed and its exit code.
+  async function runAdd(args, env) {
+    const restore = withEnv({ ...Object.fromEntries(CLI_KEYS.map((key) => [key, undefined])), ...env });
+    let stdout = '';
+    let stderr = '';
+    const outSpy = vi.spyOn(process.stdout, 'write').mockImplementation((chunk) => {
+      stdout += chunk;
+      return true;
+    });
+    const errSpy = vi.spyOn(process.stderr, 'write').mockImplementation((chunk) => {
+      stderr += chunk;
+      return true;
+    });
+    process.exitCode = undefined;
+    try {
+      const program = new Command();
+      registerMediaMemoryCommand(program);
+      await program.parseAsync(['node', 'omc', 'media-memory', 'add', ...args]);
+      return { stdout, stderr, exitCode: process.exitCode };
+    } finally {
+      outSpy.mockRestore();
+      errSpy.mockRestore();
+      process.exitCode = undefined;
+      restore();
+    }
+  }
+
+  it('records the file when the command runs from a subfolder of the project', async () => {
+    const path = writeFile('cli-sub.png', PNG_1X1);
+    const previous = process.cwd();
+    process.chdir(join(REPO_ROOT, 'src'));
+    try {
+      const result = await withPath(gitBinDir(), () => runAdd([path], { OMC_MEDIA_MEMORY: '1', CLAUDE_CODE_SESSION_ID: SESSION }));
+      expect(result.exitCode).toBeUndefined();
+      expect(result.stdout).toMatch(new RegExp(`^media:${sha8(PNG_1X1)} image/png 1x1\n`));
+      const dir = mediaStoreDir(getOmcRoot(REPO_ROOT), SESSION);
+      expect(readMediaEntries(dir).find((e) => e.kind === 'metadata')).toMatchObject({ sha256: sha256(PNG_1X1) });
+    } finally {
+      process.chdir(previous);
+    }
+  });
+
+  it('stays off without OMC_MEDIA_MEMORY=1', async () => {
+    const result = await runAdd([writeFile('cli-off.png', PNG_1X1), '--session', SESSION], {});
+    expect(result.exitCode).toBe(1);
+    expect(result.stderr).toContain('set OMC_MEDIA_MEMORY=1');
+  });
+
+  it('needs a session: none named and none in CLAUDE_CODE_SESSION_ID or OMC_SESSION_ID', async () => {
+    const result = await runAdd([writeFile('cli-nosession.png', PNG_1X1)], { OMC_MEDIA_MEMORY: '1' });
+    expect(result.exitCode).toBe(1);
+    expect(result.stderr).toContain('CLAUDE_CODE_SESSION_ID');
+  });
+
+  it('refuses a file that is not media', async () => {
+    const result = await runAdd([writeFile('cli-plain.txt', 'plain text')], { OMC_MEDIA_MEMORY: '1', CLAUDE_CODE_SESSION_ID: SESSION });
+    expect(result.exitCode).toBe(1);
+    expect(result.stderr).toContain('is not a supported image, audio or video file');
+  });
+
+  it('records the file in the session named by CLAUDE_CODE_SESSION_ID and prints its handle', async () => {
+    const path = writeFile('cli-ok.png', PNG_1X1);
+    const result = await withPath(gitBinDir(), () => runAdd([path], { OMC_MEDIA_MEMORY: '1', CLAUDE_CODE_SESSION_ID: SESSION }));
+    expect(result.exitCode).toBeUndefined();
+    expect(result.stdout).toMatch(new RegExp(`^media:${sha8(PNG_1X1)} image/png 1x1\n`));
+    const dir = mediaStoreDir(getOmcRoot(validateWorkingDirectory()), SESSION);
+    expect(readMediaEntries(dir).find((e) => e.kind === 'metadata')).toMatchObject({ sha256: sha256(PNG_1X1) });
+  });
+});
+
 describe('hook', () => {
   it('is silent and writes nothing while OMC_MEDIA_MEMORY is off', async () => {
     const path = writeFile('off.png', PNG_1X1);
@@ -314,6 +553,7 @@ describe('hook', () => {
     expect(context).toContain(`media:${sha8(PNG_1X1)}`);
     expect(context).toContain('image/png');
     expect(context).toContain('1x1');
+    expect(context).toContain(`session: ${SESSION}`);
     const root = await resolveOmcStateRoot(work);
     const entries = readMediaEntries(mediaStoreDir(root, SESSION));
     expect(entries.find((e) => e.kind === 'metadata')).toMatchObject({ sha256: sha256(PNG_1X1), coverage: 'complete' });
@@ -356,11 +596,44 @@ describe('recall tool', () => {
     expect(buildAllTools({ OMC_MEDIA_MEMORY: '1' }).map((t) => t.name)).toContain('media_memory_recall');
   });
 
-  it('rejects a path argument through its schema before it reads any file', async () => {
+  it('answers the handle a hook gave, with OMC_SESSION_ID empty and no session named', async () => {
+    const path = writeFile('recall.png', PNG_1X1);
+    const recorded = hookRun(readPayload(path, { cwd: process.cwd() }), { OMC_MEDIA_MEMORY: '1', PATH: gitBinDir() });
+    expect(recorded.status).toBe(0);
+    expect(contextOf(recorded.stdout)).toContain(`media:${sha8(PNG_1X1)}`);
+    const restore = withEnv({ OMC_SESSION_ID: '', CLAUDE_CODE_SESSION_ID: undefined });
+    try {
+      const tool = buildAllTools({ OMC_MEDIA_MEMORY: '1' }).find((t) => t.name === 'media_memory_recall');
+      const answer = await tool.handler({ handle: `media:${sha8(PNG_1X1)}` });
+      expect(answer.isError).toBeUndefined();
+      expect(answer.content[0].text).toContain('recall.png image/png, 1x1');
+    } finally {
+      restore();
+    }
+  });
+
+  it('answers a handle recorded by a hook whose cwd is a subfolder of the project', async () => {
+    const path = writeFile('sub.png', PNG_1X1);
+    const recorded = hookRun(readPayload(path, { cwd: join(REPO_ROOT, 'src') }), { OMC_MEDIA_MEMORY: '1', PATH: gitBinDir() });
+    expect(recorded.status).toBe(0);
+    expect(contextOf(recorded.stdout)).toContain(`media:${sha8(PNG_1X1)}`);
+    const restore = withEnv({ OMC_SESSION_ID: '', CLAUDE_CODE_SESSION_ID: undefined });
+    try {
+      const tool = buildAllTools({ OMC_MEDIA_MEMORY: '1' }).find((t) => t.name === 'media_memory_recall');
+      const answer = await tool.handler({ handle: `media:${sha8(PNG_1X1)}` });
+      expect(answer.isError).toBeUndefined();
+      expect(answer.content[0].text).toContain('sub.png');
+    } finally {
+      restore();
+    }
+  });
+
+  it('rejects an argument it does not know (path), even when the handle is held', async () => {
+    hookRun(readPayload(writeFile('strict.png', PNG_1X1), { cwd: process.cwd() }), { OMC_MEDIA_MEMORY: '1', PATH: gitBinDir() });
     const tool = buildAllTools({ OMC_MEDIA_MEMORY: '1' }).find((t) => t.name === 'media_memory_recall');
     const result = await tool.handler({ handle: `media:${sha8(PNG_1X1)}`, path: '/etc/passwd' });
     expect(result.isError).toBe(true);
-    expect(result.content[0].text).toMatch(/media_memory_recall/);
+    expect(result.content[0].text).toContain('Unrecognized key');
   });
 });
 

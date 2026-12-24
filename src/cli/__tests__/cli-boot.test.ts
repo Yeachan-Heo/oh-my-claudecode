@@ -6,7 +6,7 @@
  */
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { execFileSync } from 'child_process';
+import { execFileSync, spawnSync } from 'child_process';
 import { readFileSync } from 'fs';
 import { join, dirname } from 'path';
 import { fileURLToPath } from 'url';
@@ -67,10 +67,24 @@ describe('CLI runtime boot', () => {
     // Should output a semver-like version string
     expect(result.trim()).toMatch(/^\d+\.\d+\.\d+/);
   });
+
+  it('omc --version does not run the PR precheck', () => {
+    // This test needs a fresh bridge/cli.cjs, built from the current source (the CI build step does this before the tests).
+    // The precheck library is bundled into this file; importing it must not start its command-line run.
+    const run = spawnSync('node', [CLI_ENTRY, '--version'], {
+      timeout: 10_000,
+      encoding: 'utf-8',
+      env: { ...process.env, NODE_NO_WARNINGS: '1' },
+    });
+
+    expect(run.status).toBe(0);
+    expect(run.stdout).not.toContain('Decision:');
+    expect(run.stderr).not.toContain('Unexpected argument');
+  });
 });
 
-describe('scheduled-cron, plans, team-report and mobile command switches', () => {
-  const SWITCHES = ['OMC_CRON', 'OMC_PLANS', 'OMC_TEAM_REPORT', 'OMC_MOBILE'] as const;
+describe('scheduled-cron and plans command switches', () => {
+  const SWITCHES = ['OMC_CRON', 'OMC_PLANS'] as const;
   const saved = new Map<string, string | undefined>();
 
   beforeEach(() => {
@@ -105,18 +119,6 @@ describe('scheduled-cron, plans, team-report and mobile command switches', () =>
     expect(await commandNames({ OMC_CRON: '1' })).toEqual(expect.arrayContaining(['cron']));
     expect(await commandNames({ OMC_CRON: '1' })).not.toContain('plans');
     expect(await commandNames({ OMC_CRON: '0' })).not.toContain('cron');
-  });
-
-  it('registers team-report only when OMC_TEAM_REPORT is exactly 1', async () => {
-    expect(await commandNames({})).not.toContain('team-report');
-    expect(await commandNames({ OMC_TEAM_REPORT: '0' })).not.toContain('team-report');
-    expect(await commandNames({ OMC_TEAM_REPORT: '1' })).toContain('team-report');
-  });
-
-  it('registers mobile only when OMC_MOBILE is exactly 1', async () => {
-    expect(await commandNames({})).not.toContain('mobile');
-    expect(await commandNames({ OMC_MOBILE: '0' })).not.toContain('mobile');
-    expect(await commandNames({ OMC_MOBILE: '1' })).toContain('mobile');
   });
 
   it('registers plans only when OMC_PLANS is exactly 1', async () => {

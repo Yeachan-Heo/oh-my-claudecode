@@ -6,7 +6,7 @@
 import { cpSync, existsSync, mkdirSync } from 'fs';
 import { basename, isAbsolute, join } from 'path';
 
-import { USER_SKILLS_DIR } from '../../hooks/learner/bridge.js';
+import { USER_SKILLS_DIR } from '../../hooks/learner/constants.js';
 import {
   applyCuration,
   archiveSkill,
@@ -25,6 +25,7 @@ import {
   skillCuratorPaths,
   type CuratorSkill,
   type CurationEntry,
+  usageRecordForPath,
 } from '../../hooks/learner/curator.js';
 import { scanCuratorSkills } from '../../hooks/learner/curator-scan.js';
 import { getGlobalOmcConfigCandidates } from '../../utils/paths.js';
@@ -104,7 +105,7 @@ function archivedCopyOf(name: string): { path: string; archive: string } | null 
   const fileName = name.endsWith('.md') ? name : `${name}.md`;
   const paths = [...new Set(readLedger()
     .filter((row) => row.action === 'archive' && basename(row.path) === fileName)
-    .map((row) => row.path))];
+    .map((row) => row.path))].filter((path) => latestArchiveOf(path) !== null);
   if (paths.length > 1) {
     throw new Error(`several archived skills are named ${fileName}; pass the skill path:\n${paths.join('\n')}`);
   }
@@ -171,7 +172,7 @@ function dispatchSkillCurator(args: string[], io: SkillCuratorIo): number {
       const note = idleClockNote(now);
       if (note) fail(note);
       const rows = skills.map((skill) => {
-        const record = usage[skill.path];
+        const record = usageRecordForPath(usage, skill.path);
         return {
           name: basename(skill.path, '.md'),
           path: skill.path,
@@ -237,7 +238,7 @@ function dispatchSkillCurator(args: string[], io: SkillCuratorIo): number {
           fail(`project skills are reported only: ${skill.path}`);
           return 1;
         }
-        const usage = readSkillUsage()[skill.path];
+        const usage = usageRecordForPath(readSkillUsage(), skill.path);
         if (usage?.pinned || usage?.locked) {
           fail(`${usage.pinned ? 'pinned' : 'locked'} skills are not archived: ${skill.path}`);
           return 1;

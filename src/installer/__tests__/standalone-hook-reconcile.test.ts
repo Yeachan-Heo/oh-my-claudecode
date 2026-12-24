@@ -1,11 +1,8 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { execFileSync, spawnSync } from 'node:child_process';
-import { existsSync, lstatSync, mkdtempSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, lstatSync, mkdtempSync, mkdirSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
-import { readBaseline, verifyHookIntegrity } from '../../../scripts/lib/hook-integrity.mjs';
-import { getOmcRoot } from '../../lib/worktree-paths.js';
-import { resolveOmcStateRoot } from '../../../scripts/lib/state-root.mjs';
 
 const originalClaudeConfigDir = process.env.CLAUDE_CONFIG_DIR;
 const originalPluginRoot = process.env.CLAUDE_PLUGIN_ROOT;
@@ -67,8 +64,15 @@ const STANDALONE_HOOK_LIB_FILES = [
   'cache-occupancy.mjs',
   'completion-claim.mjs',
   'config-dir.mjs',
+  'end-gates.mjs',
+  'finalize-config.mjs',
+  'finalize-receipts.mjs',
+  'finalize-verdict.mjs',
   'kernel-path.mjs',
+  'effect-accept.mjs',
+  'effect-guard.mjs',
   'model-routing-override-message.mjs',
+  'patch-targets.mjs',
   'plan-turn-guard.mjs',
   'precompact-publisher.mjs',
   'precompact-restore.mjs',
@@ -77,14 +81,12 @@ const STANDALONE_HOOK_LIB_FILES = [
   'shell-options.mjs',
   'shell-parse.mjs',
   'shell-wrappers.mjs',
+  'skill-curator-lock.mjs',
   'skill-entitlements.mjs',
   'state-root.mjs',
   'stdin.mjs',
   'utf8-bom.mjs',
   'windows-search.mjs',
-  'whats-new-manifest.mjs',
-  'whats-new-notice.mjs',
-  'work-context.mjs',
   'workflow-profile-runtime.mjs',
   'workflow-stage-prompts.mjs',
 ];
@@ -203,6 +205,9 @@ describe('install() standalone hook reconciliation', () => {
             CLAUDE_PLUGIN_ROOT: '',
             OMC_STATE_DIR: '',
             OMC_NOTIFY: '0',
+            // A detached update-cache refresh would write under CLAUDE_CONFIG_DIR after the hook returns, racing afterEach's
+            // rmSync. The guard OMC_HOOK_BACKGROUND_CHILD=1 is the existing way to stop that spawn; the test does not need it.
+            OMC_HOOK_BACKGROUND_CHILD: '1',
             ...extraEnv,
           },
         },
@@ -1253,118 +1258,5 @@ describe('install() plugin-provided hook deduplication (#2252)', () => {
     expect(writtenSettings.hooks?.SessionStart?.[0]?.hooks).toEqual([
       { type: 'command', command: 'node', args: ['unrelated.mjs'] },
     ]);
-  });
-});
-
-describe('install() standalone hook integrity baseline', () => {
-  const originalStateDir = process.env.OMC_STATE_DIR;
-  const originalIntegrity = process.env.OMC_HOOK_INTEGRITY;
-  // The files the installer copies into ~/.claude/hooks: the hook templates and the scripts/lib helpers under hooks/lib.
-  const STANDALONE_BASELINE_FILES = [
-    'code-simplifier.mjs',
-    'keyword-detector.mjs',
-    'persistent-mode.mjs',
-    'post-tool-use-failure.mjs',
-    'post-tool-use.mjs',
-    'pre-tool-use.mjs',
-    'session-end.mjs',
-    'session-start.mjs',
-    ...STANDALONE_HOOK_LIB_FILES.map((file) => `lib/${file}`),
-    'find-node.sh',
-    'lib/config-dir.sh',
-    'lib/state-lock.mjs',
-    'lib/escalation-start.mjs',
-  ].sort();
-  let stateDir: string;
-
-  beforeEach(() => {
-    testClaudeDir = mkdtempSync(join(tmpdir(), 'omc-standalone-integrity-'));
-    testHomeDir = mkdtempSync(join(tmpdir(), 'omc-home-'));
-    writeFileSync(join(testHomeDir, 'CLAUDE.md'), '# test home claude');
-    stateDir = mkdtempSync(join(tmpdir(), 'omc-standalone-integrity-state-'));
-    process.env.CLAUDE_CONFIG_DIR = testClaudeDir;
-    process.env.HOME = testHomeDir;
-    process.env.OMC_STATE_DIR = stateDir;
-    delete process.env.CLAUDE_PLUGIN_ROOT;
-    delete process.env.OMC_HOOK_INTEGRITY;
-  });
-
-  afterEach(() => {
-    rmSync(testClaudeDir, { recursive: true, force: true });
-    rmSync(testHomeDir, { recursive: true, force: true });
-    rmSync(stateDir, { recursive: true, force: true });
-    if (originalClaudeConfigDir !== undefined) process.env.CLAUDE_CONFIG_DIR = originalClaudeConfigDir;
-    else delete process.env.CLAUDE_CONFIG_DIR;
-    if (originalPluginRoot !== undefined) process.env.CLAUDE_PLUGIN_ROOT = originalPluginRoot;
-    else delete process.env.CLAUDE_PLUGIN_ROOT;
-    if (originalHome !== undefined) process.env.HOME = originalHome;
-    else delete process.env.HOME;
-    if (originalStateDir !== undefined) process.env.OMC_STATE_DIR = originalStateDir;
-    else delete process.env.OMC_STATE_DIR;
-    if (originalIntegrity !== undefined) process.env.OMC_HOOK_INTEGRITY = originalIntegrity;
-    else delete process.env.OMC_HOOK_INTEGRITY;
-  });
-
-  it('stores a read-only baseline of the standalone hook files when OMC_HOOK_INTEGRITY is set', async () => {
-    process.env.OMC_HOOK_INTEGRITY = 'warn';
-    const { install } = await loadInstaller();
-    expect(install({ force: true, skipClaudeCheck: true }).success).toBe(true);
-
-    const hooksDir = join(testClaudeDir, 'hooks');
-    const stateRoot = getOmcRoot(hooksDir);
-    const baselineDir = join(stateRoot, 'hook-integrity');
-    const [baselineName] = readdirSync(baselineDir);
-    expect(statSync(join(baselineDir, baselineName)).mode & 0o777).toBe(0o444);
-
-    const baseline = readBaseline(stateRoot, hooksDir);
-    expect(baseline?.version).toBe(JSON.parse(readFileSync(join(process.cwd(), 'package.json'), 'utf-8')).version);
-    expect(Object.keys(baseline?.files ?? {}).sort()).toEqual(STANDALONE_BASELINE_FILES);
-    expect(verifyHookIntegrity(hooksDir, stateRoot).map((e) => [e.rel, e.state])).toEqual(
-      STANDALONE_BASELINE_FILES.map((rel) => [rel, 'Verified']),
-    );
-  });
-
-  it('reports a standalone hook file changed after the install as Tampered', async () => {
-    process.env.OMC_HOOK_INTEGRITY = 'enforce';
-    const { install } = await loadInstaller();
-    install({ force: true, skipClaudeCheck: true });
-
-    const hooksDir = join(testClaudeDir, 'hooks');
-    writeFileSync(join(hooksDir, 'keyword-detector.mjs'), '// changed\n');
-    const states = verifyHookIntegrity(hooksDir, getOmcRoot(hooksDir));
-    expect(states.find((e) => e.rel === 'keyword-detector.mjs')?.state).toBe('Tampered');
-    expect(states.filter((e) => e.state !== 'Verified').map((e) => e.rel)).toEqual(['keyword-detector.mjs']);
-  });
-
-  it('stores no baseline while OMC_HOOK_INTEGRITY is unset', async () => {
-    const { install } = await loadInstaller();
-    expect(install({ force: true, skipClaudeCheck: true }).success).toBe(true);
-    expect(existsSync(join(getOmcRoot(join(testClaudeDir, 'hooks')), 'hook-integrity'))).toBe(false);
-  });
-
-  it('keeps the install successful and the hooks in place when the baseline cannot be stored', async () => {
-    process.env.OMC_HOOK_INTEGRITY = 'warn';
-    // A state directory below a regular file cannot be created, so the store fails after the hooks are copied.
-    const blocker = join(testHomeDir, 'blocker');
-    writeFileSync(blocker, 'not a directory');
-    process.env.OMC_STATE_DIR = join(blocker, 'state');
-    const { install } = await loadInstaller();
-    expect(install({ force: true, skipClaudeCheck: true }).success).toBe(true);
-    expect(existsSync(join(testClaudeDir, 'hooks', 'keyword-detector.mjs'))).toBe(true);
-  });
-
-  it('verifies the stored baseline through the same state root as the installer, with and without OMC_STATE_DIR', async () => {
-    const { install } = await loadInstaller();
-    for (const stateDirValue of [stateDir, undefined]) {
-      if (stateDirValue === undefined) delete process.env.OMC_STATE_DIR;
-      else process.env.OMC_STATE_DIR = stateDirValue;
-      process.env.OMC_HOOK_INTEGRITY = 'warn';
-      expect(install({ force: true, skipClaudeCheck: true }).success).toBe(true);
-      const hooksDir = join(testClaudeDir, 'hooks');
-      // `omc hook-integrity verify --root` resolves the state root from the hooks directory, not from the working directory.
-      const verifyRoot = await resolveOmcStateRoot(hooksDir);
-      expect(verifyRoot).toBe(getOmcRoot(hooksDir));
-      expect(verifyHookIntegrity(hooksDir, verifyRoot).every((e) => e.state === 'Verified')).toBe(true);
-    }
   });
 });

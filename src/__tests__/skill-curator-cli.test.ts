@@ -4,9 +4,9 @@
  */
 
 import { createHash } from 'crypto';
-import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'fs';
+import { appendFileSync, chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
-import { join } from 'path';
+import { basename, join } from 'path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { skillCuratorCommand } from '../cli/commands/skill-curator.js';
@@ -115,6 +115,33 @@ afterEach(() => {
   else process.env.OMC_SKILL_CURATOR = SAVED_SKILL_CURATOR;
   rmSync(tmp, { recursive: true, force: true });
 });
+
+const TWICE_NEWER = `${skillText('twice', 'extracted')}newer\n`;
+
+/** Two archived copies of one skill path: `older` archived first, `newer` archived last, with different bytes. */
+function archivedTwice(): { path: string; older: string; newer: string } {
+  mkdirSync(userDir, { recursive: true });
+  const path = join(userDir, 'twice.md');
+  writeFileSync(path, skillText('twice', 'extracted'));
+  const older = archiveSkill(path, NOW - DAY);
+  writeFileSync(path, TWICE_NEWER);
+  const newer = archiveSkill(path, NOW);
+  return { path, older, newer };
+}
+
+/** Writes the purge row a purge leaves once its ledger write has succeeded. */
+function recordPurge(archive: string, path: string): void {
+  const sha256 = createHash('sha256').update(readFileSync(archive)).digest('hex');
+  appendFileSync(skillCuratorPaths().ledgerFile, `${JSON.stringify({ action: 'purge', path, archive, sha256, at: NOW })}\n`);
+}
+
+function ledgerRows(action: string): Array<{ archive?: string; sha256?: string }> {
+  return readFileSync(skillCuratorPaths().ledgerFile, 'utf8')
+    .trim()
+    .split('\n')
+    .map((line) => JSON.parse(line) as { action: string; archive?: string; sha256?: string })
+    .filter((row) => row.action === action);
+}
 
 describe('omc skill-curator (sub-step c)', () => {
   it('run --dry-run prints the plan and changes no file', () => {
@@ -352,6 +379,74 @@ describe('omc skill-curator (sub-step c)', () => {
     expect(snapshotDir(skillCuratorPaths().archiveDir)).toBe(before);
   });
 
+  it('purge --yes after an interrupted purge without a purge row deletes the newest copy and keeps the older one', () => {
+    const { path, older, newer } = archivedTwice();
+    renameSync(newer, `${newer}.purging`);
+
+    expect(run(['purge', path, '--yes'])).toBe(0);
+
+    expect(existsSync(newer)).toBe(false);
+    expect(existsSync(`${newer}.purging`)).toBe(false);
+    expect(existsSync(older)).toBe(true);
+    expect(ledgerRows('purge').map((row) => row.archive)).toEqual([newer]);
+  });
+
+  it('purge --yes after an interrupted purge with a purge row deletes the older copy', () => {
+    const { path, older, newer } = archivedTwice();
+    recordPurge(newer, path);
+    renameSync(newer, `${newer}.purging`);
+
+    expect(run(['purge', path, '--yes'])).toBe(0);
+
+    expect(existsSync(`${newer}.purging`)).toBe(false);
+    expect(existsSync(older)).toBe(false);
+    expect(ledgerRows('purge').map((row) => row.archive)).toEqual([newer, older]);
+  });
+
+  it('restore after an interrupted purge without a purge row brings back the newest copy', () => {
+    const { path, older, newer } = archivedTwice();
+    renameSync(newer, `${newer}.purging`);
+
+    expect(run(['restore', path])).toBe(0);
+
+    expect(readFileSync(path, 'utf8')).toBe(TWICE_NEWER);
+    expect(existsSync(older)).toBe(true);
+    expect(existsSync(newer)).toBe(false);
+  });
+
+  it('purge --yes of the only copy after an interrupted purge deletes it, and list-archived shows it while staged', () => {
+    mkdirSync(userDir, { recursive: true });
+    const path = join(userDir, 'lone.md');
+    writeFileSync(path, skillText('lone', 'extracted'));
+    const archive = archiveSkill(path, NOW);
+    renameSync(archive, `${archive}.purging`);
+
+    out = [];
+    expect(run(['list-archived'])).toBe(0);
+    expect(out).toEqual([basename(archive)]);
+
+    expect(run(['purge', path, '--yes'])).toBe(0);
+
+    expect(existsSync(archive)).toBe(false);
+    expect(existsSync(`${archive}.purging`)).toBe(false);
+    expect(ledgerRows('purge').map((row) => row.archive)).toEqual([archive]);
+  });
+
+  it('purge --yes of the only copy with a purge row after an interrupted purge fails and leaves no staged file', () => {
+    mkdirSync(userDir, { recursive: true });
+    const path = join(userDir, 'done.md');
+    writeFileSync(path, skillText('done', 'extracted'));
+    const archive = archiveSkill(path, NOW);
+    recordPurge(archive, path);
+    renameSync(archive, `${archive}.purging`);
+
+    expect(run(['purge', path, '--yes'])).toBe(1);
+
+    expect(existsSync(`${archive}.purging`)).toBe(false);
+    expect(err.join('\n')).toContain('no archived copy');
+    expect(ledgerRows('purge')).toHaveLength(1);
+  });
+
   it('an unknown subcommand exits with code 2', () => {
     expect(run(['bogus'])).toBe(2);
   });
@@ -448,5 +543,51 @@ describe('omc skill-curator (sub-step c)', () => {
     } finally {
       chmodSync(unreadable, 0o644);
     }
+  });
+});
+
+describe('omc skill-curator lookups around staged purges', () => {
+  it('purges a copy whose purge row was recorded while its file is still there', () => {
+    const path = writeSkill('again', 'extracted', NOW - 60 * DAY);
+    const archive = archiveSkill(path, NOW);
+    recordPurge(archive, path);
+
+    expect(run(['purge', path, '--yes'])).toBe(0);
+
+    expect(existsSync(archive)).toBe(false);
+    expect(existsSync(`${archive}.purging`)).toBe(false);
+    expect(ledgerRows('purge').map((row) => row.archive)).toEqual([archive, archive]);
+  });
+
+  it('a staged copy that cannot be settled, a staged directory and a foreign file do not block other skills', () => {
+    const bee = writeSkill('bee', 'extracted', NOW - 60 * DAY);
+    const beeArchive = archiveSkill(bee, NOW);
+    const beeBytes = readFileSync(beeArchive);
+    const cee = writeSkill('cee', 'extracted', NOW - 60 * DAY);
+    const ceeArchive = archiveSkill(cee, NOW);
+    const ceeBytes = readFileSync(ceeArchive);
+    // Same name, other bytes: settling this copy would overwrite the archive, so the error belongs to cee alone.
+    writeFileSync(`${ceeArchive}.purging`, 'other bytes');
+    const dir = writeSkill('dir', 'extracted', NOW - 60 * DAY);
+    mkdirSync(`${archiveSkill(dir, NOW)}.purging`);
+    const eee = writeSkill('eee', 'extracted', NOW - 60 * DAY);
+    archiveSkill(eee, NOW);
+    const foreign = join(skillCuratorPaths().archiveDir, 'notes.md.purging');
+    writeFileSync(foreign, 'foreign');
+
+    out = [];
+    expect(run(['list-archived'])).toBe(0);
+    expect(out).toContain(basename(beeArchive));
+
+    expect(run(['restore', 'bee'])).toBe(0);
+    expect(readFileSync(bee).equals(beeBytes)).toBe(true);
+    expect(run(['purge', 'eee', '--yes'])).toBe(0);
+
+    expect(run(['restore', 'cee'])).toBe(1);
+    expect(existsSync(cee)).toBe(false);
+    expect(readFileSync(ceeArchive).equals(ceeBytes)).toBe(true);
+    expect(readFileSync(`${ceeArchive}.purging`, 'utf8')).toBe('other bytes');
+    expect(readFileSync(foreign, 'utf8')).toBe('foreign');
+    expect(existsSync(join(skillCuratorPaths().archiveDir, 'notes.md'))).toBe(false);
   });
 });

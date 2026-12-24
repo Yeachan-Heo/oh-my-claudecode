@@ -150,6 +150,7 @@ const TRUSTED_WORKER_HOOKS = new Map([
   ['context-guard-stop.mjs', { event: 'Stop' }],
   ['pre-compact.mjs', { event: 'PreCompact' }],
   ['permission-handler.mjs', { event: 'PermissionRequest' }],
+  ['computer-guard.mjs', { event: 'PreToolUse' }],
 ]);
 
 function resolveTrustedWorkerTimeoutMs(targetPath, manifestHook) {
@@ -183,7 +184,7 @@ function resolveHookTimeoutMsFromRoot(pluginRoot, targetPath, extraArgs) {
         const timeout = Number(hook?.timeout);
         if (!scriptPattern.test(invocation)) continue;
         if (!Number.isFinite(timeout) || timeout <= 0) continue;
-        if (!argNeedles.every(arg => invocation.includes(` ${arg}`) || invocation.endsWith(` ${arg}`))) continue;
+        if (!argNeedles.every(arg => new RegExp(`\\s${escapeRegex(arg)}(?=\\s|$)`).test(invocation))) continue;
         return { event, timeoutMs: Math.floor(timeout * 1000) };
       }
     }
@@ -1006,38 +1007,6 @@ function disableOmcPreCheck(targetPath, env = process.env) {
   return 0;
 }
 
-// post-tool-grep-context.mjs is off unless OMC_GREP_CONTEXT=1. Returns 0 to exit without starting it, or null to run it.
-// The hook is registered for every Bash and Grep call, so with the switch off no child process is started for it.
-function grepContextPreCheck(targetPath, env = process.env) {
-  if (basename(targetPath) !== 'post-tool-grep-context.mjs') return null;
-  return String(env.OMC_GREP_CONTEXT ?? '').trim() === '1' ? null : 0;
-}
-
-// observation-capture.mjs and memory-bridge-pretool.mjs are off unless OMC_OBSERVATIONS=1; observation-capture.mjs also runs for
-// the remote spool (OMC_MEMORY_REMOTE_INGEST=1). They are registered for every tool call, so with the switches off run.cjs exits
-// here and starts no child for them. Returns 0 to exit, or null to run the hook.
-const OBSERVATION_HOOKS = new Set(['observation-capture.mjs', 'memory-bridge-pretool.mjs']);
-function observationsPreCheck(targetPath, env = process.env) {
-  const name = basename(targetPath);
-  if (!OBSERVATION_HOOKS.has(name)) return null;
-  if (name === 'observation-capture.mjs' && String(env.OMC_MEMORY_REMOTE_INGEST ?? '').trim() === '1') return null;
-  return String(env.OMC_OBSERVATIONS ?? '').trim() === '1' ? null : 0;
-}
-
-// The memory hooks are registered on every prompt, compaction and stop. With their switch off they exit here, before
-// node starts the script: memory-recall.mjs runs for OMC_MEMORY_RECALL=on or shadow, memory-capture.mjs for OMC_MEMORY_CAPTURE=1,
-// memory-utility-posttool.mjs (after tool calls) for OMC_MEMORY_UTILITY=1.
-function memoryHookPreCheck(targetPath, env = process.env) {
-  const name = basename(targetPath);
-  if (name === 'memory-recall.mjs') {
-    const value = String(env.OMC_MEMORY_RECALL ?? '').trim().toLowerCase();
-    return value === 'on' || value === 'shadow' ? null : 0;
-  }
-  if (name === 'memory-capture.mjs') return env.OMC_MEMORY_CAPTURE === '1' ? null : 0;
-  if (name === 'memory-utility-posttool.mjs') return env.OMC_MEMORY_UTILITY === '1' ? null : 0;
-  return null;
-}
-
 async function runWorker(targetPath, manifestHook, timeoutMs) {
   let worker;
   let terminal = false;
@@ -1165,29 +1134,6 @@ function startHookTiming(targetPath, args) {
   });
 }
 
-// Hook integrity (OMC_HOOK_INTEGRITY=warn|enforce): the target is compared with its baseline by scripts/lib/hook-integrity.mjs in a
-// child process, since that module is ESM. Returns null when the hook runs. A tampered hook gives one of two outcomes: under warn a
-// stderr line and the hook still runs; under enforce a PreToolUse hook is refused with a permission decision, and any other hook is
-// skipped with a systemMessage. A failed check runs the hook (fail-open).
-function hookIntegrityOutcome(targetPath) {
-  const mode = String(process.env.OMC_HOOK_INTEGRITY ?? '').trim();
-  if (mode !== 'warn' && mode !== 'enforce') return null;
-  const pluginRoot = dirname(dirname(targetPath));
-  const gate = spawnSync(process.execPath, [join(__dirname, 'lib', 'hook-integrity.mjs'), pluginRoot, targetPath], {
-    encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 2000, windowsHide: true,
-  });
-  if (gate.status !== 0) return null;
-  let verdict;
-  try { verdict = JSON.parse(gate.stdout); } catch { return null; }
-  if (verdict?.state !== 'Tampered') return null;
-  const name = basename(targetPath);
-  if (mode === 'warn') return { stderr: `[run.cjs] hook ${name} differs from its baseline (hook-integrity)\n` };
-  if (verdict.event === 'PreToolUse') {
-    return { stdout: `${JSON.stringify({ hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason: `hook-integrity: ${name} differs from its baseline; run omc hook-integrity verify` } })}\n` };
-  }
-  return { stdout: `${JSON.stringify({ continue: true, systemMessage: `hook-integrity: ${name} skipped` })}\n` };
-}
-
 if (require.main === module) {
   const hookTiming = process.env.OMC_HOOK_TIMING === '1';
   ensureProcessDestGuards();
@@ -1198,7 +1144,7 @@ if (require.main === module) {
     else process.exitCode = 0;
   } else if (!target) {
     process.exit(0);
-  } else if (disableOmcPreCheck(target) === 0 || grepContextPreCheck(target) === 0 || accountsNoticePreCheck(target) === 0 || observationsPreCheck(target) === 0 || memoryHookPreCheck(target) === 0) {
+  } else if (disableOmcPreCheck(target) === 0 || accountsNoticePreCheck(target) === 0) {
     process.exitCode = 0;
   } else {
     const resolution = resolveTarget(target);
@@ -1206,13 +1152,6 @@ if (require.main === module) {
       process.exitCode = 0;
     } else {
       const extraArgs = process.argv.slice(3);
-      const integrity = hookIntegrityOutcome(resolution.targetPath);
-      if (integrity?.stdout) {
-        process.stdout.write(integrity.stdout);
-        process.exitCode = 0;
-        return;
-      }
-      if (integrity?.stderr) process.stderr.write(integrity.stderr);
       const workerManifestHook = resolveWorkerTarget(resolution, extraArgs);
       if (workerManifestHook) {
         // Pre-check for git-guardrails: exit immediately if guard is disabled
@@ -1273,10 +1212,7 @@ module.exports = {
   resolveGenericChildCommand,
   resolveGenericChildStdio,
   disableOmcPreCheck,
-  grepContextPreCheck,
   accountsNoticePreCheck,
-  observationsPreCheck,
-  memoryHookPreCheck,
   releaseGenericChild,
   isClosedDestinationError,
   DEFAULT_GENERIC_TIMEOUT_MS,

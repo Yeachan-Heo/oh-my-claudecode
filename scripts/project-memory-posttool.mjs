@@ -12,7 +12,7 @@ const debugLog = (...args) => {
   if (process.env.OMC_DEBUG) console.error('[omc:debug:project-memory]', ...args);
 };
 
-// The hook is registered with 30 s for a media Read (OMC_MEDIA_MEMORY=1); every other run answers within 3 s of its start.
+// The hook answers within 3 s of its start; with OMC_MEDIA_MEMORY=1 a Read of media may take longer.
 const ANSWER_DEADLINE_MS = 3000;
 let answered = false;
 

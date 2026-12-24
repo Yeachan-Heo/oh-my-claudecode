@@ -21,9 +21,11 @@ Unlike skills that users invoke directly, tools are used internally by agents du
 - [Task List](#task-list) — Subagent task list (opt-in with `OMC_TASK_LIST=1`)
 - [Agent Result](#agent-result) — Saved final report of a subagent (opt-in with `OMC_AGENT_RESULT=1`)
 - [CodeGraph](#codegraph) — Code graph questions through the CodeGraph CLI (opt-in with `OMC_ENABLE_TOOLS=codegraph`)
+- [Media Memory](#media-memory) — Recalls the OCR, probe and transcript text of media files a session read (registered with `OMC_MEDIA_MEMORY=1`)
 - [Desktop](#desktop) — Read a desktop window and act on its elements (opt-in with `OMC_DESKTOP=1`, Linux X11)
 - [Research Ledger](#research-ledger) — Claim and evidence ledger for research runs (opt-in with `OMC_ENABLE_TOOLS=research`)
-- [SSH](#ssh) — Runs commands and works on files on hosts from the ssh host registry (opt-in with `OMC_ENABLE_TOOLS=ssh` or `ssh-files`)
+- [Research Notebook](#research-notebook) — Research runs with a notebook and Python execution (opt-in with `OMC_ENABLE_TOOLS=research`)
+- [Semantic Index](#semantic-index) — Find code by meaning from a local or remote embedding model (opt-in with `OMC_SEMANTIC_INDEX=1`)
 - [Skills](#skills) — Internal skill management tools
 - [Deepinit Manifest](#deepinit-manifest) — Incremental AGENTS.md regeneration manifest
 - [Path Tools](#path-tools-opt-in) — Resolve, find, set and validate one value in a JSON, JSONC, JSONL, YAML or Markdown file (opt-in with `OMC_ENABLE_TOOLS=path`)
@@ -32,8 +34,14 @@ Unlike skills that users invoke directly, tools are used internally by agents du
 - [Hindsight](#hindsight) — Memory server tools (opt-in, `OMC_ENABLE_TOOLS=hindsight`)
 - [Archive](#archive) — Lists and reads zip, tar and tar.gz archives (opt-in with `OMC_ENABLE_TOOLS=archive`)
 - [Mermaid](#mermaid) — Renders Mermaid diagrams to text (opt-in with `OMC_ENABLE_TOOLS=mermaid`)
+- [SSH](#ssh) — Runs commands on hosts from the ssh host registry (opt-in with `OMC_ENABLE_TOOLS=ssh`)
 - [Telegram](#telegram) — Sends a project file to the Telegram chat (opt-in with `OMC_ENABLE_TOOLS=telegram`)
 - [GitHub](#github) — Reads GitHub issues and pull requests through the gh CLI (opt-in with `OMC_ENABLE_TOOLS=github`)
+- [Image](#image) — Generates and edits images with a provider (opt-in with `OMC_ENABLE_TOOLS=image`)
+- [Document](#document) — Reads the text of docx, xlsx and pptx files (opt-in with `OMC_ENABLE_TOOLS=document`)
+- [Remote Tasks](#remote-tasks) — Runs a task on another OMC host through ssh (opt-in with `OMC_ENABLE_TOOLS=remote`)
+- [Custom Tools](#custom-tools) — Tools from user files in the custom tool directories (opt-in with `OMC_ENABLE_TOOLS=custom`, standalone server only)
+- [Secrets](#secrets-opt-in-group-secrets) — Stored secrets kept out of the conversation (opt-in with `OMC_ENABLE_TOOLS=secrets`)
 - [Disabling Tool Groups](#disabling-tool-groups) — Hide tool groups with `OMC_DISABLE_TOOLS`
 
 ---
@@ -489,6 +497,7 @@ lsp_servers()
 | Variable | Default | Description |
 |----------|---------|-------------|
 | `OMC_LSP_TIMEOUT_MS` | `15000` | LSP timeout in positive whole milliseconds (maximum `2147483647`; invalid or out-of-range values use the default). Increase for large repos or slow servers. |
+| `OMC_LSP_DAEMON` | unset (off) | Set to `1` to share one LSP daemon per user across sessions, so each language server starts once. The daemon stops 30 minutes after the last session detaches. Sessions with different `OMC_LSP_*`, `OMC_PYTHON_LSP` or `OMC_DEVCONTAINER*` settings, or a different executable search path (`PATH`/`PATHEXT`), use separate daemons. If it cannot be reached, the local tools answer and one line is written to stderr; a call whose connection is lost after dispatch is not retried locally. `node bridge/lsp-daemon.cjs --status` reports its state. Each call carries its session's `OMC_GROUPED_OUTPUT` setting and working directory, and the daemon formats that call's output with them; open documents are refreshed from disk when the file changed, and diagnostics published for a superseded document version are ignored. `lsp_diagnostics` and `lsp_replace_symbol` get budgets covering server startup, document opening and their full diagnostics wait; `lsp_diagnostics_directory` gets its own 30-minute whole-scan timeout. |
 
 ### Troubleshooting
 
@@ -800,7 +809,7 @@ wiki_list()
 
 #### `wiki_read`
 
-Reads one wiki page by filename, with or without the `.md` extension.
+Reads one wiki page by filename, with or without the `.md` extension. With `OMC_WIKI_HISTORY=1`, a superseded page says so and names its successor, and a withdrawn page gives its state without its text.
 
 ```
 wiki_read(page="auth-architecture")
@@ -836,16 +845,6 @@ wiki_graph(op="traverse", from="alice", hops=2)
 
 Without `verdicts`, returns a deterministic sample of up to 50 relations with their evidence quotes. Call again with one `{id, correct}` per sampled id; the precision goes to `log.md`, and anything below 90% is marked `below target`.
 
-### Graph mode (`OMC_WIKI_GRAPH=1`)
-
-Set `OMC_WIKI_GRAPH=1` when the MCP server starts to enable typed relations between wiki pages. The graph works only for a wiki whose `.omc/wiki/SCHEMA.md` has a `## Relations` section: a table with `Relation`, `From (tag)`, `To (tag)` and `Notes` columns. Relation names are uppercase; `RELATED_TO` is rejected.
-
-`wiki_ingest` then takes a `relations` argument. Each relation needs a `rel` from the table, a `to` page, and an `evidence` quote that appears in the content. A relation that fails a check is not stored, and the page is saved without it. Without the switch the tool has no `relations` argument, and an extra argument is dropped without a notice. With the switch on and no Relations section in the schema, relations are ignored and the result says `graph mode off`.
-
-```
-wiki_ingest(title="Alice", content="Alice wrote the billing retry logic.", tags=["person"], category="reference", sources=["session-12"], relations=[{"rel": "CONTRIBUTED_TO", "to": "billing", "evidence": "Alice wrote the billing retry logic"}])
-```
-
 #### `wiki_merge`
 
 `op="propose"` lists duplicate candidates with their evidence and a confidence; it changes nothing. `op="apply"` refuses unless the pairs are listed in `approved` and `OMC_WIKI_HISTORY=1` is set. With `OMC_WIKI_HISTORY=1` each approved pair is merged with the same merge as `wiki_lifecycle`: the first page of the pair stays and the second is archived.
@@ -858,9 +857,9 @@ With the switch on, these changes apply to the tools:
 
 | Tool | Change |
 | --- | --- |
-| `wiki_query` | `mode` takes `any` (default), `all` or `phrase`. Each hit has a `Preview` of at most 500 characters, a `Truncated` flag with the `Full length`, and a `Citation` with `path`, `line_start`, `line_end`, `offset`, a snippet of at most 480 characters, and the file's `sha256`. |
+| `wiki_query` | `mode` takes `any` (default), `all` or `phrase`. Each hit has an `Id` line (`wiki:<slug>` or `global:<slug>`) that `wiki_read` takes as `id`, and a `Preview` of at most 500 characters, a `Truncated` flag with the `Full length`, and a `Citation` with `path`, `line_start`, `line_end`, `offset`, a snippet of at most 480 characters, and the file's `sha256`. For a `note:` or `directive:` hit, `line_start` and `line_end` are the lines of its entry in the project memory file, and `sha256` is that file's hash. |
 | `wiki_read` | Takes `id` as well as `page`: `wiki:<slug>`, `global:<slug>`, `note:<timestamp>`, `directive:<timestamp>` or `notepad:main`. |
-| `wiki_lookup` | `name` finds one page by exact slug, title or alias, ignoring case. A miss or several matches are reported. |
+| `wiki_lookup` | `name` finds one page by exact slug, title or alias, ignoring case. An active page answers before an inactive one. A miss or several matches are reported. |
 | `wiki_add`, `wiki_ingest` | Take `aliases`, which `wiki_lookup` also matches. Aliases are trimmed, and blanks and repeats (ignoring case) are dropped. |
 
 Ranking combines BM25 with freshness (halves every 90 days), an origin weight (stated 1.0, unknown 0.8, inferred 0.7, imported 0.6, tool 0.5), and MMR diversity (lambda 0.7, Jaccard over tokens). `OMC_MEMORY_WEIGHT_<ORIGIN>` (`STATED`, `UNKNOWN`, `INFERRED`, `IMPORTED`, `TOOL`) overrides a weight, and `OMC_MEMORY_MMR=0` turns MMR off. Pages whose `tags` include `auto-captured` have origin `unknown`.
@@ -871,54 +870,21 @@ Vectors are optional. Set `OMC_EMBED_URL` (an `https` URL, or `http` on `127.0.0
 
 If `better-sqlite3` or FTS5 is not available, the index is skipped with one warning and `wiki_query` uses the keyword scan. `omc memory index` exits with 1 and points to `omc memory diagnose`, which says which part is missing. A file that is not a readable database is rebuilt on the next search.
 
-### Write guard (`OMC_MEMORY_GUARD=1`)
-
-Set `OMC_MEMORY_GUARD=1` when the MCP server starts. Every memory write (`wiki_ingest`, `wiki_add`, `project_memory_write`, `project_memory_add_note`, `project_memory_add_directive`, and the three `notepad_write_*` tools that write a section) is judged against the stored items of the same tags or category: `duplicate`, `refines`, `merge` (same wiki title), `conflict`, or `clear`. The judge is lexical: it calls no model, so paraphrases with no shared words are not found. The result ends with a `Memory guard:` line for any verdict other than `clear`.
-
-`OMC_MEMORY_CONFLICT_POLICY` decides what a conflict does. `manual_review` (default) keeps both writes and sets `conflicted: true` and `conflict_with` on both sides. `newest_wins` keeps the new write and replaces the older side: a wiki page is superseded (it needs `OMC_WIKI_HISTORY=1`), a note or directive is removed. `append_only` and `auto_reinforce` keep both writes with no flags. Notepad sections cannot carry flags, so a notepad write only reports its verdict. An unknown value is an error.
-
-With the guard on, `memory_conflicts {action: list}` lists the open conflicts, and `memory_conflicts {action: resolve, id, other?, resolution}` settles one: `confirm` keeps `id` and replaces the other side, `contract` withdraws `id`, `revise` rewrites `id` with `content` (a wiki page also needs a `title`), and `allow` keeps both for these exact texts (`.omc/memory/conflict-allowlist.json` holds their sha256). `other` may be left out when `id` has one open conflict. The session start summary shows the open count. Resolving a wiki page needs `OMC_WIKI_HISTORY=1`.
-
-With the guard on, `memory_blacklist {action: add, pattern, kind: substring|regex, sweep?}` refuses every later memory write and restore whose text contains the pattern (case-insensitive for a substring; a regex is at most 256 characters and must pass safe-regex). The refusal names the entry as `BLACKLISTED:<id>`. `sweep: true` also deletes the stored pages, notes and directives that match. `list` shows the entries (`.omc/memory/blacklist.json`); `remove {id}` deletes one.
-
-The native memory hook (`scripts/memory-write-guard.mjs`, a PreToolUse hook on Write, Edit and MultiEdit) judges the same way the native memory files that Claude Code writes itself: only `<config dir>/projects/<project>/memory/<name>.md`, at exactly that depth (the config dir is `CLAUDE_CONFIG_DIR`, else `~/.claude`). A text that matches a blacklist entry is denied with `BLACKLISTED:<id>`; a text that conflicts with a stored wiki page asks for confirmation. `OMC_MEMORY_GUARD=1` must be set in the environment of the hook process; the `OMC_MEMORY_CONFLICT_POLICY` setting does not apply to this hook. The hook loads the built modules under `dist/`, so it needs a build; without them only the blacklist is checked, and a message goes to stderr. A blacklist or allowlist file that is not a JSON array makes the hook ask instead of allowing. The hook is registered for every Write, Edit and MultiEdit and exits at once while the switch is off; with the switch on it starts git once per write to find the project root.
-
-### Memory utility (`OMC_MEMORY_UTILITY=1`)
-
-Set `OMC_MEMORY_UTILITY=1` when the MCP server starts and the hooks run with it too. Each recorded observation is one row in `.omc/memory/utility/observations.jsonl` (ids, label and evidence tier only), and the reducer rebuilds `.omc/memory/utility/projection.json` from them after every row. `memory_feedback {id, verdict: helpful|harmful|outdated, note?}` records the owner's verdict on one item (`wiki:<slug>`, `note:<timestamp>`, `directive:<timestamp>`, `claim:<id>`); `outdated` counts as harmful, and `note` is not stored. The tool carries `anthropic/requiresUserInteraction`, so the host asks the owner to confirm every call. An owner correction written from the prompt needs `OMC_MEMORY_RECALL=on` or `shadow` (see `docs/HOOKS.md`).
-
-With the switch on, `wiki_query` (with `OMC_MEMORY_INDEX=1`) multiplies each page's score by `clamp(1 + 0.5 x utility x confidence, 0.5, 1.5)`. Only the item's own evidence counts; set observations never change an item. An item whose utility is -0.5 or lower with confidence 0.6 or more is attenuated: automatic recall leaves it out, `wiki_lint` reports it as `low-utility`, and nothing is deleted. `omc memory utility [--json]` lists the conclusions.
-
 ### History (`OMC_WIKI_HISTORY=1`)
 
 Set `OMC_WIKI_HISTORY=1` when the MCP server starts. A write that replaces a page keeps the replaced bytes in `.omc/wiki/.history/<slug>/<revision>.md`, with a row in `index.jsonl`, and the page carries a `revision` number. At most 50 stored versions are kept per page; older ones fold into one range that reads report as `retention_window`. Without the switch, pages are written as before and no history is kept.
 
 With the switch on:
 
-- `wiki_read`, `wiki_query` and `wiki_list` take `knownAsOf` (the version recorded at or before that instant) and `asOf` (the version that holds at that world time, from `valid_from` and `valid_until`). `wiki_read` also takes `revision`. A read states a `verdict` (`value`, `no_recorded_assertion`, `withdrawn`, `ended` or `not_retained`) and a coverage line that names any gap (`before_retained_history` or `retention_window`). These reads do not use the memory index.
+- `wiki_read`, `wiki_query` and `wiki_list` take `knownAsOf` (the version recorded at or before that instant) and `asOf` (checks that the selected version holds at that world time, by its `valid_from` and `valid_until`; `asOf` does not choose a version). Nothing sets `valid_from` or `valid_until` on its own: `correct` carries them over from the page it replaces, and otherwise they are written by hand. `wiki_read` also takes `revision`. A read states a `verdict` (`value`, `no_recorded_assertion`, `withdrawn`, `ended` or `not_retained`) and a coverage line that names any gap (`before_retained_history` or `retention_window`). A page whose text at that time was folded out of the history (beyond the 50 retained versions) gives `not_retained`. `wiki_query` and `wiki_list` do not search or list such pages and name them in a line under the result. These reads do not use the memory index.
 - `wiki_history` lists the stored versions of a page, newest first.
-- `wiki_lifecycle` runs `correct` (a new page replaces one, which becomes superseded), `withdraw`, `supersede` (one page replaces up to 25), `merge` (the page named by `other` moves to `.omc/wiki/archive/` and its links point to `page`) and `undo` (reverts the request named by `target`). `expectedRevision` must match the page revision, or nothing is written. A repeated `requestId` returns the stored receipt from `.omc/wiki/.receipts/`.
+- `wiki_lifecycle` runs `correct` (a new page replaces one, which becomes superseded), `withdraw`, `supersede` (one page replaces up to 25), `merge` (the page named by `other` moves to `.omc/wiki/archive/` and its links point to `page`) and `undo` (reverts the request named by `target`: a page the request created is removed and its history kept; a page it changed gets its earlier content back as a new version with a higher `revision`, and the version it replaced stays in the history). `expectedRevision` must match the page revision, or nothing is written. A repeated `requestId` returns the stored receipt from `.omc/wiki/.receipts/`.
 - `wiki_query` and `wiki_list` leave out superseded and withdrawn pages unless `includeInactive` is true. `index.md` lists active pages only.
-- `wiki_delete` removes a page together with its history.
-- `omc memory history <slug> [--as-of <time>] [--known-as-of <time>]` prints the versions, or the verdict and coverage for a time.
+- `wiki_delete` removes a page together with its history, except the versions that a merge archived under the same name: those stay, up to and including the last archive row.
+- `omc memory history <slug> [--as-of <time>] [--known-as-of <time>]` prints the versions, or with a time the verdict, the coverage and the text of the version it selects. `--known-as-of` selects the version recorded at or before that instant; `--as-of` checks that version's `valid_from` and `valid_until`, or the current version's when `--known-as-of` is left out.
 - `lintWiki` reports `superseded-link` (a link to a superseded page, with its replacement) and `validity-expired` (an active page whose `valid_until` has passed).
 
 ---
-
-### Claims (`OMC_WIKI_CLAIMS=1`)
-
-Set `OMC_WIKI_CLAIMS=1` when the MCP server starts. A claim is a statement about a wiki page that rests on evidence. Each claim is a file under `.omc/wiki/claims/`, and each evidence descriptor is a file under `.omc/wiki/evidence/`. Claims are not pages and are not listed as pages.
-
-With the switch on:
-
-- `wiki_evidence` attaches a file (its sha256 is stored, and the file is copied when it is 1 MiB or less) or a reference (`url`, `session`, `command`, `page`). `get` returns the record with its state: `ok`, `drift` (the file changed after attach), `missing` or `not-hashed`. `reconcile` lists the drifted and missing files; with `dryRun: false` it stores the current hashes.
-- `wiki_claim` runs `add`, `annotate` (`reaffirms`, `updates` or `contradicts`), `correct`, `withdraw` and `get`. Writes need a `requestId` and return a receipt; a repeated request id returns the same receipt. `add` needs at least one evidence id and returns `reuse:<id>` when the subject already has the same statement as an active claim.
-- `.omc/wiki/ontology.json` may add claim kinds (`claim_kinds`) and relation types (`relation_types`). While the file exists, writes must pass `expectedOntologyFingerprint`, which `wiki_status` returns. A relation claim's `relation_type` must be a row of the `## Relations` table of `SCHEMA.md` when that table exists.
-- `wiki_claims` searches the active claims in the modes `auto`, `raw-claim`, `source-evidence`, `find-person` and `route-question`.
-- `wiki_timeline` lists the active claims by `occurred_at`, `recorded_at`, `updated_at` or `due_at`, grouped by day or by source.
-- `wiki_status` returns the ontology fingerprint, the counts, and the evidence that drifted or went missing.
-- `wiki_lint` adds `claim-contradiction` (two active claims of one subject and kind with different statements and no `reaffirms` link), `claim-health` (no evidence, drift, missing file, or past `expires_at`) and `privacy-review` (a claim with recall fields that rests on private evidence). `wiki_lint {writeReports: true}` and `omc memory report` write `.omc/wiki/reports/lint.md`.
-- With `OMC_WIKI_GRAPH=1`, active relation claims are edges of `wiki_graph`.
 
 ## Task List
 
@@ -956,47 +922,13 @@ agent_result(id="<agent_id>", structured=true)
 
 ---
 
-## Output Index
+## Media Memory
 
-Search and read the outputs kept from compressed tool results. Registered only when `OMC_OUTPUT_INDEX=1` is set when the MCP server starts; the index is the `output` index (`<state root>/state/fts/output.db`), kept for 7 days. A compressed tool result (`OMC_COMPRESS_OUTPUT`) ends with a marker that names the `sha` to read with `output_fetch`.
+Registered only when `OMC_MEDIA_MEMORY=1` is set when the MCP server starts. What is recorded, and when the policies run, is in [REFERENCE](./REFERENCE.md#media-memory-opt-in).
 
-### Tools
+### `media_memory_recall`
 
-#### `output_search`
-
-Best hits for `query` (at most 8), each with its `sha` and kind. `source` keeps one kind (`tool:`, `run:`, `doc:`); `sort` is `rank` (default) or `recent`.
-
-```
-output_search(query="ECONNREFUSED 5432", source="tool:")
-```
-
-#### `output_fetch`
-
-A slice of the output of `sha` (`offset`, `limit` in characters), or the lines that match `pattern` with `context_lines` around them. `sha` also takes the `output:<sha>` ref that `recall_search` names. A `pattern` with a nested quantifier (such as `(a+)+`) is refused, because it can backtrack without a bound; the check is a heuristic. The reply names `next_offset` (where the rest starts, `null` at the end) and `total_lines`. A reply is at most 3 000 bytes.
-
-```
-output_fetch(sha="78cfb852edf4", pattern="FAIL", context_lines=1)
-output_fetch(sha="78cfb852edf4", offset=100, limit=50)
-```
-
----
-
-## Recall
-
-One query over the context stores. Registered only when `OMC_RECALL_SEARCH=1` is set when the MCP server starts. The stores are the notepad, project memory, wiki, shared memory, the output index and session history; `scopes` picks some of them (default: all six). Each scope is read in parallel and asked for up to four times `limit` (at most 40) before the word filter; an async scope that runs past 3 s is named in `scope_errors`, while a synchronous read (notepad, project memory, shared memory) is not cut off. A hit needs at least half of the query words. Hits are labelled with their scope, duplicates by normalized text are dropped, and project scopes come before session history. A scope that fails is named in `scope_errors` and the others still answer. With `OMC_MEMORY_INDEX=1` the notepad, project-memory and wiki scopes are answered by the memory index.
-
-### Tools
-
-#### `recall_search`
-
-Hits for `query` (at most `limit`, 1 to 10, default 5). A reply is at most 3 000 bytes.
-
-```
-recall_search(query="blue green deploy")
-recall_search(query="blue green deploy", scopes=["wiki"])
-```
-
----
+Recalls what the session media memory holds for one media handle (`media:<8 hex>`) that a Read of the file issued: the type, size, OCR, probe and transcript text. The arguments are `handle`, an optional `session` that holds the handle, and `includeHistory` (default `false`, the current version only). Without `session` the tool looks in `CLAUDE_CODE_SESSION_ID` first, then in the other sessions of the project, and refuses when more than one of them holds the handle. Copies of one content are answered together, each under its name. An argument it does not know is refused. The answer is framed as untrusted data and bounded to 16 KB.
 
 ## CodeGraph
 
@@ -1015,35 +947,46 @@ codegraph(op="status")
 
 ---
 
-## Sandbox
+## Semantic Index
 
-Run code outside the context window. Registered only when `OMC_ENABLE_TOOLS` names the `sandbox` group (see [Enabling Tool Groups](#enabling-tool-groups)). The tools run in a child process of the project directory with a 30 s limit; `OMC_DISABLE_TOOLS=sandbox` hides them. A large output is kept in the output index as a `run:` source (the same index as `output_search` and `output_fetch`, kept for 7 days); `OMC_OUTPUT_INDEX=1` also registers `output_fetch` to read it back.
+Finds project code by meaning. The index is off by default. `OMC_SEMANTIC_INDEX=1` registers the `semantic_search` tool when the MCP server starts, enables `omc index build`, and makes SessionStart build the index in a background process. With the switch off, or with the `semantic` group named in `OMC_DISABLE_TOOLS`, no process starts and no file is read for the index.
 
-### Tools
+### Settings
 
-#### `sandbox_run`
+| Variable | Meaning |
+|----------|---------|
+| `OMC_SEMANTIC_INDEX` | `1` turns the feature on |
+| `OMC_SEMANTIC_PROVIDER` | `ollama` (default) or `openai-compatible` |
+| `OMC_SEMANTIC_BASE_URL` | Server root. Default `http://127.0.0.1:11434` for Ollama; required for `openai-compatible`. Plain `http` is accepted only for the literal addresses `127.0.0.1` and `[::1]`; any other host needs `https` (`localhost` counts as another host) |
+| `OMC_SEMANTIC_MODEL` | Embedding model name. Required |
+| `OMC_SEMANTIC_API_KEY` | Sent as a bearer token when set. Read from this variable only, never from another provider's key |
 
-Runs `code` as `python`, `node` or `bash`. An output of up to 3 000 bytes, with its exit status, comes back whole. A larger output comes back as its best chunks for `intent` (or its head and tail when `intent` is not given), with the `sha` of the stored output: read the rest with `output_fetch(sha=...)`. A failing program adds its exit code; a timed-out one is an error. With `OMC_ROLE_BASH_GUARD=deny`, a calling agent with a role profile is refused a `python` or `node` run (the profile cannot read the program), and its `bash` run is read under the profile as the same command would be; see [Role Bash guard](HOOKS.md#role-bash-guard-pre-tool-enforcermjs).
+With a remote provider the masked text of the project leaves the machine. With Ollama on a loopback address it stays local.
+
+### What is indexed
+
+Text files under the project root. Left out: matches of `.gitignore` and `.omcignore` (only the root files are read; the patterns are `*`, `?`, `**`, `[...]` classes, a leading `/`, a trailing `/` and `!`; backslash escapes are not supported), `node_modules`, `dist`, `.git`, `.omc`, `secrets` and `.ssh` directories, `.env*` and `*.env` files, private keys and certificates (`id_rsa`, `*.pem`, `*.key`, `*.p12`, `*.pfx`, `*.keystore`, `*.jks`), credential files (`.npmrc`, `.netrc`, `.pgpass`, `.git-credentials`, `.htpasswd`, `.pypirc`, `*.tfstate` and `*.tfstate.*`, `credentials*`, `secrets*`), binary files and files over 1 MB. Symbolic links are not followed.
+
+Chunks have at most 1000 characters. JavaScript, TypeScript, Python, Go, Rust and Java files are cut at functions, classes and methods; other files are cut at line breaks, and only a line longer than 1000 characters is cut inside. Secrets are masked before the text is embedded and stored.
+
+The index is `<omcRoot>/state/semantic-index/index.db`. A root whose state directory is not its own `<root>/.omc` (repositories under a workspace marker, a submodule and its superproject, a centralized state directory) keeps its file in a subdirectory whose name is a hash of the root's real path; a root that owns its state directory keeps `index.db` directly. The first build fixes the model and the vector size. Changing either one needs `omc index clear`.
+
+One build per project runs at a time, whether it is the automatic build or `omc index build`; the automatic one stops after 15 minutes, keeps the files it finished, and the next session goes on. A build whose lock is held by a live build does not start. A lock that nobody has touched for 17 minutes is taken over. The automatic build refuses the home directory and the filesystem root, and records why. A failed automatic build is recorded and shown by `omc index status` and by `semantic_search` on an empty index; a successful manual build clears that record.
+
+### Commands
+
+- `omc index build`: embeds the changed files (needs `OMC_SEMANTIC_INDEX=1`); exits 1 with `another build is running` while another build of the project holds the lock.
+- `omc index status [--json]`: files, chunks, model, vector size, time of the last run, whether a build is running, and the failure of the last automatic build if there was one.
+- `omc index clear`: deletes the index; exits 1 with `another build is running` while a build holds the lock.
+
+### Tool
+
+#### `semantic_search`
+
+Hits carry the path, the line range, the score and a snippet of at most 800 characters, framed as untrusted data. `limit` is 1 to 50 (default 10); `path` keeps only files under a prefix. For a structural question, such as a symbol or its callers, use `ast_grep_search` or `codegraph`.
 
 ```
-sandbox_run(language="python", code="print('x'*100000+'NEEDLE')", intent="NEEDLE")
-```
-
-#### `sandbox_batch`
-
-Runs up to 10 `commands` as bash, in order (30 s each). Each output goes to the output index. The reply gives each command's exit code, its `sha` and the head of its output; `queries` (up to 5) then list their hits among these outputs.
-
-```
-sandbox_batch(commands=["npm test", "git status"], queries=["FAIL"])
-```
-
-#### `store_add`
-
-Indexes a project file, a project directory (up to 200 text files; hidden entries and `node_modules` are skipped) or an `http(s)` URL as `doc:<label>` sources of the output index. Give exactly one of `path` and `url`. A URL goes through the SSRF check, and each redirect is checked before it is followed; a reply that is not text is refused.
-
-```
-store_add(path="docs", label="docs")
-store_add(url="https://example.com/notes.md", label="notes")
+semantic_search(query="user login token", limit=5, path="src/auth")
 ```
 
 ---
@@ -1216,6 +1159,46 @@ archive_read(path="dist/build.zip", entry="docs/readme.txt", offset=200, limit=5
 
 ---
 
+## Provider Effects
+
+`effect_commit` sends one protected external effect (for example a release or a merge) to a provider command. The provider checks its current policy, then performs the effect or refuses it, and returns a receipt. The journal in `.omc/state/effects/` keeps one record per effect id. It holds the provider's receipt and hashes only, never the arguments.
+
+Set `OMC_ENABLE_TOOLS=effect`, `OMC_EFFECT_ACCEPT=1` and `OMC_EFFECT_PROVIDER_CMD` to the provider command. The command reads one JSON request on stdin: `{"op":"describe"}`, `{"op":"accept","effect_id","binding"}` or `{"op":"query","effect_id","binding"}`. It writes one JSON answer on stdout. Its standard error is not read.
+
+The PreToolUse hook reads `.omc/effect-accept.json` when it exists: a JSON array of rules `{ "tool", "match", "effect_kind", "require"?, "owner_authorization_ref"? }`. A Bash, Monitor, PowerShell or `mcp__*` call whose tool matches and whose string arguments contain `match` is denied before it runs and must go through `effect_commit`. A Bash rule also covers a Monitor call, which takes its command the same way. A call that writes the rules file is denied too, because only the owner edits it. A rules file that cannot be read or parsed denies every guarded call rather than letting it pass unchecked. `require` is `strict` or `explicit_no_blind_retry`; the latter also needs `owner_authorization_ref`.
+
+#### `effect_commit`
+
+Arguments: `effect_kind` (lowercase, for example `release`), `effect_id` (unique per effect) and `args` (the effect's arguments, bound to the id and the session). A repeated call with the same id and arguments returns the stored decision without calling the provider. The same id with other arguments is refused as `binding_conflict`. The binding includes the session id only when the MCP server was started with `OMC_SESSION_ID` in its environment; then a retry from another session is refused as `binding_conflict` without asking the provider. Without it the session is `null` in the binding, and a retry from any session is the same call. When the provider does not confirm a call, the record stays `outcome_unknown`: a retry asks the provider with `query` and never sends `accept` again.
+
+An `outcome_unknown` effect is settled only by a later provider answer: a retry asks with `query`, and the journal never assigns the provider's decision itself. An effect whose provider never answers stays `outcome_unknown`; repairing that record is an owner action outside the model's tool surface, never a CLI the model can invoke.
+
+## Sandbox
+
+The sandbox tools snapshot the working tree and fork it into isolated detached worktrees under `.omc/sandboxes/`. The parent's tracked files are not changed. Set `OMC_ENABLE_TOOLS=sandbox` to register them.
+
+#### `sandbox_snapshot`
+
+Takes an OMC checkpoint of the working tree (tracked, modified and untracked files) and returns its snapshot id. A snapshot stays under `refs/omc/sandboxes/<registry key>/` until `sandbox_release` drops the parent's hold; the `omc checkpoint` list and rollback never see it. A submodule worktree with uncommitted changes is refused as `submodule_dirty`, and a nested Git repository that is not a declared submodule is refused as `embedded_repository`.
+
+#### `sandbox_fork`
+
+Arguments: `snapshot_id` (from `sandbox_snapshot`). Adds a detached worktree with the snapshot files, materializing initialized submodules, and returns the branch id and its location.
+
+#### `sandbox_destroy`
+
+Arguments: `branch_id` (from `sandbox_fork`). Removes the branch worktree and releases the branch's hold on the snapshot; a repeated call is a no-op. A branch whose recorded location lies outside `.omc/sandboxes/`, is a symlink, or belongs to another repository is refused as `unsafe_branch_location` and nothing is removed. A branch that contains another live worktree of this repository is refused as `branch_has_descendants`, and a branch whose own state still holds snapshots is refused as `branch_has_snapshots`; destroy or release those first.
+
+#### `sandbox_release`
+
+Arguments: `snapshot_id` (from `sandbox_snapshot`). Drops the parent's hold on the snapshot. The snapshot and its retention ref are removed once no branch holds it; a repeated call is a no-op.
+
+#### `sandbox_list`
+
+Lists the snapshots and branches of this repository.
+
+---
+
 ## SSH
 
 The ssh host registry names the hosts that the ssh tools may connect to. The `ssh_exec` tool runs commands on these hosts. Registered only when `OMC_ENABLE_TOOLS` names `ssh` (see [Enabling Tool Groups](#enabling-tool-groups)).
@@ -1224,42 +1207,6 @@ Hosts come from two files: `ssh-hosts.json` in the OMC config root (user) and `s
 
 While the group is enabled, the server tells the client when a registry file changes, so the next tool list shows the new hosts without a restart.
 
-### File tools
-
-The file tools work under the root that a host has in the registry, on the host itself. They need python3 and a POSIX shell there and install nothing. They are registered only when `OMC_ENABLE_TOOLS` names `ssh-files`. A host without a root is refused with the advice to add one.
-
-#### `ssh_read`
-
-Reads a text file under the host root. Lines are numbered from 1. A read returns at most 50 KB; `more: use start=N` in the output gives the next window. Files over 16 MiB are refused.
-
-```
-ssh_read(host="prod", path="app/main.ts", start=1, lines=200)
-```
-
-Paths are relative to the root. A `..` or a link that leaves the root is refused with `outside_root`. The output is untrusted data.
-
-#### `ssh_write`
-
-Writes a whole file under the host root and creates missing directories. The new file keeps the content as sent. An existing file keeps its mode.
-
-```
-ssh_write(host="prod", path="notes/todo.txt", content="...", expected_sha256="...")
-```
-
-With `expected_sha256` (the sha256 from the last read) the write is refused with `stale` when the file changed. The request is sent once: a failed connection is reported as `connection_failed` and is not retried.
-
-#### `ssh_edit`
-
-Replaces exact text in a file. `old_text` must occur once unless `replace_all` is true. The file keeps its UTF-8 byte order mark and its line ending style (CRLF or LF); `old_text` and `new_text` may use either. `expected_sha256` works as in `ssh_write`.
-
-#### `ssh_search`
-
-Searches the text files under the host root with a regular expression, one line at a time. Output lines are `path:line: text`, up to about 40 KB. Inside a git repository the files that `.gitignore` lists are skipped; elsewhere every file is searched. `incomplete: true` means an unreadable entry was skipped. Files over 16 MiB and binary files are not searched.
-
-```
-ssh_search(host="prod", pattern="TODO", glob="*.ts")
-```
-
 ### Registry commands
 
 `omc ssh` writes both registry files. `omc ssh list` reads them.
@@ -1267,13 +1214,12 @@ ssh_search(host="prod", pattern="TODO", glob="*.ts")
 ```bash
 omc ssh add prod example.com --user deploy --port 2222 --key ~/.ssh/id_deploy
 omc ssh add prod example.com --trust-host       # fetch the host key, show its fingerprint, ask first
-omc ssh add app example.com --root /srv/app     # the file tools work under /srv/app
 omc ssh add staging staging.example.com --scope project
 omc ssh list
 omc ssh remove prod
 ```
 
-`add` refuses a name that is already in the same registry. `--root` must be an absolute path; the command resolves it on the host with `cd` and `pwd -P` and stores the canonical path. `--trust-host` adds the key to `~/.ssh/known_hosts` only after a yes; a no leaves the registry and known_hosts unchanged. `--scope` is `user` by default; `list` shows both registries.
+`add` refuses a name that is already in the same registry. `--trust-host` adds the key to `~/.ssh/known_hosts` only after a yes; a no leaves the registry and known_hosts unchanged. `--scope` is `user` by default; `list` shows both registries.
 
 ### Tool
 
@@ -1288,6 +1234,48 @@ ssh_exec(host="prod", command="uptime", cwd="/srv/app", timeout=60)
 The first call to a host runs a short probe that records its system and shell. The description lists the recorded result, and a `cwd` is quoted for that shell. The remote command gets end of file on stdin. The output is capped at 32 KB and returned as untrusted data; output above 8 MB stops the command, and the part read so far is returned with a note. A non-zero exit code is a normal result that ends with `exit code: N`, including 255 from the remote command. `isError` is set for an unknown host, a timeout, or a failed connection (ssh exit 255 with an ssh diagnostic on stderr); a timeout returns the output printed before it. The ssh process is stopped at the timeout.
 
 This tool does not stop the model from running `ssh` through the Bash tool. The registry gives the list of hosts and the usage notes, not isolation.
+
+### Tool
+
+## Patch
+
+`apply_patch` edits several project files in one call, and `apply_patch_undo` reverts that call. Both tools are in the opt-in `patch` group: set `OMC_ENABLE_TOOLS=patch`.
+
+### Tools
+
+#### `apply_patch`
+
+Takes `input`, the whole patch from `*** Begin Patch` to `*** End Patch`. A patch adds, deletes, updates and moves files. A hunk's context is matched against the lines of the file. A line given after `@@` picks the place when the context occurs more than once.
+
+The whole patch is planned in memory first: when a hunk or an operation fails, no file is written, and the error names the file and the hunk. The original bytes of each changed file are stored under `state/patch-undo/<project-root-hash>/<id>/` in the OMC state directory of the project, so the change can be reverted; repositories that share a workspace `.omc` directory cannot undo each other's patches. The project keeps its 50 newest undo records: saving a newer one removes the oldest, so `apply_patch_undo` reaches back 50 patches. A record also goes when it is undone or when its own patch fails. The 50 is a fixed count, not a size cap: the copies hold the whole original bytes of each changed file, so a patch on a large file costs that much for as long as its record is kept.
+
+Paths are relative to the project root. A path outside the project, a symlink that leads outside it, and a path inside `.git` are refused, whatever `OMC_RESTRICT_TOOL_PATHS` says. A patch has at most 64 operations and 1 MiB of text.
+
+#### `apply_patch_undo`
+
+Takes `id`, the id that `apply_patch` returned. Changed files get their original bytes back, and files the patch added are removed. `/rewind` tracks only the edit tools of Claude Code, so use this tool to undo `apply_patch` changes.
+
+## Encoding
+
+Set `OMC_ENABLE_TOOLS=encoding` to register the encoding tools. They read and edit text files in any encoding (Shift_JIS, Windows-1251, UTF-16 with a byte order mark, and others), and write back the encoding the file had. Use `text_edit` when Edit refuses a file that is not valid UTF-8.
+
+### Tools
+
+#### `text_read`
+
+```
+text_read(path="src/legacy.txt", offset=1, limit=200)
+```
+
+Shows the file with a header line (`encoding`, `eol`, `bom`, `confidence`, line range) and numbered lines. The encoding comes from a byte order mark, then from valid UTF-8, then from a statistical guess. A guess below 0.6 confidence is refused: pass `encoding` to name the encoding.
+
+#### `text_edit`
+
+```
+text_edit(path="src/legacy.txt", old_string="abc", new_string="xyz", encoding="Shift_JIS")
+```
+
+Replaces `old_string` once (or every match with `replace_all`) and keeps the encoding, byte order mark, line ends and file mode. The file must lie inside the project. The edit is refused when `new_string` has a character the encoding cannot hold, when the file does not decode and encode back to the same bytes, or when its encoding was only guessed; pass `encoding` to name it.
 
 ---
 
@@ -1317,6 +1305,37 @@ One tool with an `op` field:
 Verdict rules: a claim without evidence is `uncertain`. A claim that only counterexamples contradict is `rejected`. A support and a contradiction together are `rejected`. A `dropCondition` that names a counterexample, a conflict, or an unresolved item rejects the claim when a matching entry exists. Otherwise an `uncertain` entry leaves the claim `uncertain`, and a claim with a supporting entry is `accepted`.
 
 Limits: 200 claims, 2000 evidence entries, 2000 characters per text field, 20 items per list. The `evaluate` output is shown in full up to 2 KB; a longer one is replaced by a count summary and the path of the ledger file.
+
+---
+
+## Research Notebook
+
+Notebook of a research run. A run is the folder `.omc/research/runs/<researchSessionID>/` with `run.json`, `notebook.ipynb` (nbformat 4) and `ledger.json` (see [Research Ledger](#research-ledger)). Registered only when the `research` group is enabled with `OMC_ENABLE_TOOLS=research`.
+
+#### `research_start`
+
+Starts a run with `researchSessionID`, `title` and `goal`. The optional `dataPath` is a file in the project, relative to the project root or absolute; a path outside the project is refused. A second start with the same `researchSessionID` is refused.
+
+#### `research_exec`
+
+Runs Python code (`code`) in the run, with an optional `timeout` in seconds (1 to 600, default 60). The code runs outside the `python_repl` sandbox: it can read files in the project and import modules. The project root is the working directory. Each run has one interpreter, so variables persist between calls of the same run. Each call adds one notebook cell: stdout is a stream output, and an exception is an error output. stderr of a successful call stays in the cell metadata. The result is capped at 16 KB.
+
+A call past its time limit stops the interpreter, and the state of the run is lost. The next call starts a new interpreter. A reply of more than 16 MiB stops the interpreter the same way. The result of a call shows stdout, then stderr in its own section, then the error and its traceback; a long stdout is cut before the error, which keeps its place. A cell keeps at most 262144 characters each of stdout, stderr, the error message and the traceback: the first 131072 and the last 131072, with a `[truncated N characters]` marker between them. Without an interpreter (no `.venv` in the project and no Python on PATH: `python3`, or `python` on Windows) the call is refused with advice.
+
+`research_exec` is refused while the Python sandbox is on (the `pythonSandbox` setting, or `OMC_SECURITY=strict`), and the refusal names the setting. A run then uses `python_repl` only.
+
+`research_exec` can write files in the project. Its code runs outside the sandbox with the rights of the user, and the runner does not stop a write. The scientist role is told never to write project files; that is an instruction to the model, not a guarantee of the tool.
+
+#### `research_complete`
+
+Writes `report.md` in the run folder from the notebook: the title, the time, the number of cells, the `dataPath` if the run has one, the `summary` you pass, then each cell with its source and its output (output longer than 4000 characters is cut). `final=false` writes a draft, stops the interpreter and sets the run to `incomplete`; the next `research_exec` on that run makes it `active` again.
+
+`final=true` closes the run, and is refused unless both checks pass:
+
+- the notebook has at least `OMC_RESEARCH_MIN_RUNS` cells without an error output (default `1`; `0` turns the check off);
+- every claim of the ledger has an `accepted` or `rejected` verdict. The refusal names the `claimId` of each `uncertain` claim.
+
+A closed run refuses `research_exec` and `research_complete`.
 
 ---
 
@@ -1392,6 +1411,21 @@ Views are stored as files with mode `0600` in `github-cache/` under `CLAUDE_PLUG
 
 ---
 
+## Document
+
+Opt-in group `document`: register it with `OMC_ENABLE_TOOLS=document`.
+
+### Tool
+
+#### `document_read`
+
+Reads the text of a docx, xlsx or pptx file without unpacking it to disk. A file is read from its zip package: each part is checked against the archive limits, and a part that declares more than 16 MB is refused before it is read. A paragraph whose style is a built-in heading (`heading 1` to `heading 6` by its name in `word/styles.xml`, or the id `Heading1` to `Heading6`) becomes `#` to `######`; a paragraph with an outline level is read from its level. Tables become Markdown tables. Of an `AlternateContent` block only one branch is read, a `customXml` block is read like its content, and the source of a tracked move (`moveFrom`) and a deleted run (`del`) are not read. Tabs and line breaks in the text are kept as a tab and a new line. Each sheet of a workbook is a table under its name, and a number whose cell style shows a date or a time is written as ISO 8601 (the `date1904` date system is honoured). Each slide is a section with its text and its notes. The text is capped at 32 KB. A table or a sheet that does not fit is cut after its last whole row that fits, and a sheet keeps its name even when no row fits; any other section that does not fit is left out whole. A read that reaches the cap ends with a note that the rest of the document is not read. Control characters are removed from the text.
+
+```
+document_read(path="reports/q4.docx")
+```
+---
+
 ## Artifacts
 
 Publishes a folder of files to a public URL through a provider. Opt-in group `artifact`: register it with `OMC_ENABLE_TOOLS=artifact`. Every artifact is public: anyone with the link can open it, so `artifact_publish` needs `confirm_public: true`.
@@ -1448,31 +1482,6 @@ artifact_delete(id="demo")
 
 ---
 
-## Conflict
-
-Git merge conflicts in a file. Registered only when `OMC_ENABLE_TOOLS` names `conflict`.
-
-### Tools
-
-#### `conflict_list`
-
-Lists the conflict blocks of a file, numbered from 1 in file order on each call. Each line gives the block number, its line range (from the `<<<<<<<` line to the `>>>>>>>` line), the number of lines in the `ours`, `base` and `theirs` sides (`base=none` for a 2-way block), and an 8-character hash of the block. Scans the first 10 MB of the file.
-
-```
-conflict_list(path="src/app.ts")
-```
-
-#### `conflict_resolve`
-
-Replaces one block, markers included, with one side (`take`: `ours`, `theirs`, `base` or `both`) or with `content`. Give the block number and the hash from `conflict_list`; when the block no longer has that hash, the call is refused and `conflict_list` has to run again. In `content`, a line that is exactly `@ours`, `@theirs`, `@base` or `@both` is replaced by that side. `base` works only on a 3-way block. The reply counts the conflicts left. Keeps CRLF line endings and the file mode. A symbolic link stays a link, and its target gets the new text. The path must be inside the project. The file must be valid UTF-8 and writable: a file that is not is refused and left as it is. The rewrite replaces the file's inode, so hard links keep the old text and the owner and extended attributes are not kept.
-
-```
-conflict_resolve(path="src/app.ts", block=1, hash="3f9a1c2e", take="ours")
-conflict_resolve(path="src/app.ts", block=2, hash="b04d7e11", content="@ours\n@theirs")
-```
-
----
-
 ## IP Lookup
 
 Opt-in group `geoip` (see [Enabling Tool Groups](#enabling-tool-groups)). The tool reads a local DB-IP City Lite database; a lookup sends no address to a lookup service.
@@ -1501,35 +1510,149 @@ With `OMC_GEOIP_DB` set, the tool reads that MMDB file as it is: it is never dow
 
 The DB-IP City Lite data is licensed under CC BY 4.0. Keep the attribution when you show results.
 
-## Memory Layers (`mem` group)
+## Image
 
-Set `OMC_ENABLE_TOOLS=mem` to register three tools that search prior transcripts of the current project in three steps: `mem_search` finds rows and returns their ids, `mem_timeline` shows the rows around one id in time order, and `mem_get` reads the chosen rows whole. Transcripts are indexed on each call, and only files that changed since the last call are read again. The index lives in the project's OMC state directory and does not expire. A row id is ten hexadecimal characters.
+Image generation through an image provider. It is registered only when the `image` group is named in `OMC_ENABLE_TOOLS` (see [Enabling Tool Groups](#enabling-tool-groups)). It needs `OMC_IMAGE_PROVIDER` and `OMC_IMAGE_MODEL`: without them, each call returns an error that names the variable. Calls are refused when `disableExternalLLM` is set in the security configuration.
 
-#### `mem_search`
+### Environment Variables
 
-Step 1 of 3. Returns one line per row: id, time (UTC), kind and a title of up to 80 characters. Only `transcript` rows are searched unless `kind` names another kind.
+| Variable | Default | Description |
+|----------|---------|-------------|
+| `OMC_IMAGE_PROVIDER` | none (required) | Provider name: `openai`, `gemini`, `openrouter` or `alibaba`. |
+| `OMC_IMAGE_MODEL` | none (required) | Model id of the provider. For `openai` use `gpt-image-2.6-sunburst` or `gpt-image-2.6-flare`. An id without a slash is a Google model on `openrouter`. |
+| `OMC_IMAGE_API_KEY` | none | Key for the provider. When it is not set, the provider's own variable is used: `OPENAI_API_KEY`, `GEMINI_API_KEY`, `OPENROUTER_API_KEY` or `DASHSCOPE_API_KEY` (`alibaba`). Masked in error text. |
+| `OMC_IMAGE_BASE_URL` | the provider's API root | Base URL of the API. `https://` for any host; `http://` only for `localhost`, `127.0.0.1` or `::1`. |
+
+### Tools
+
+#### `generate_image`
+
+Generates an image from a prompt (subject, scene, style and the other fields of the schema). With `input_images` it edits: each source is a file inside the project (a relative path is taken from the project root) or an `https://` URL, up to 35 MiB each, and 64 MiB together: a call whose sources pass 64 MiB is refused, and the source that passes it is not sent. A file outside the project and an `http://` URL are refused. The image is saved under `.omc/artifacts/images/` with mode `0600`, named by its content hash, and the path is returned. The image itself does not go into the model context. Each call has a 3 minute limit; a provider reply over 64 MB is refused. Provider text in errors is redacted, and the key is masked. The prose a provider writes with its images is returned inside an untrusted frame, cut to 4096 characters.
+
+The options `output_format`, `quality`, `background`, `complexity`, `count`, `output_compression`, `frame_count` and `frame_duration_ms` are only for the `openai` provider: another provider refuses a call that sets one of them. `input_images` takes at most 16 images per call. The `openai` provider uses the Images API only.
+
+Each provider takes only some of the size options, and a call that sets one it does not take is refused before any request: `aspect_ratio` is refused by `alibaba`, and `image_size` by `gemini` and `openrouter`. `image_size` is `1024x1024`, `1536x1024` or `1024x1536` for `openai`; `alibaba` takes `1024x1024` only, because its 2K size class does not keep the orientation of the other two. `openrouter` sends `aspect_ratio` as `image_config.aspect_ratio`, and asks for image output with `modalities: ["image", "text"]`, so the model must return images together with text: Gemini image models do. An image-only model is not supported by this provider.
+
+The default base URL of `alibaba` is the DashScope international host, `https://dashscope-intl.aliyuncs.com`, which takes a pay-as-you-go key. Pair it with `DASHSCOPE_API_KEY` and leave `OMC_IMAGE_BASE_URL` unset. A Token Plan key is not interchangeable with a pay-as-you-go key: keep it in `DASHSCOPE_API_KEY` (or `OMC_IMAGE_API_KEY`) and set `OMC_IMAGE_BASE_URL` to the API host of that Token Plan.
+
+---
+## TTS
+
+Speech audio for a text, written to a file in the project. It is registered only when the `tts` group is named in `OMC_ENABLE_TOOLS` (see [Enabling Tool Groups](#enabling-tool-groups)). The providers are tried in the order of `OMC_TTS_CHAIN`. Calls are refused for the cloud providers when `disableExternalLLM` is set in the security configuration.
+
+### Environment Variables
+
+| Variable | Default | Description |
+|----------|---------|-------------|
+| `OMC_TTS_CHAIN` | `openai,xai` | Providers in the order they are tried: `openai`, `xai`. |
+| `OMC_TTS_API_KEY` | none | Key of the OpenAI-compatible speech endpoint (`openai`). Masked in error text. |
+| `OMC_TTS_MODEL` | none | Speech model id of the OpenAI-compatible endpoint. |
+| `OMC_TTS_BASE_URL` | `https://api.openai.com/v1` | Base URL of the OpenAI-compatible endpoint. `https://` for any host; `http://` only for `localhost`, `127.0.0.1` or `::1`. |
+| `XAI_API_KEY` | none | Key of xAI speech (`xai`, `https://api.x.ai/v1`). Masked in error text. |
+
+A candidate whose setting is missing is skipped without a request and the reason is named in the reply.
+
+### Tools
+
+#### `tts`
+
+Speaks `text` (1 to 15000 characters). `output_path` is resolved from the project root: a `.wav` suffix in any letter case requests WAV, any other suffix requests MP3. The output directory must exist inside the project, and a symbolic link at the file name is refused. An existing `.mp3` or `.wav` file at that path is replaced; any other existing file is refused before any request. The file is written with mode `0600`, and the reply names its path, its size and every candidate tried.
+
+- `openai`: `POST <base>/audio/speech` with the model, the text, the format and `voice_id` when it is given. It does not take `sample_rate` or `bit_rate`, so it is skipped when either is set. The default endpoint (`https://api.openai.com/v1`) sends the voice `alloy` when no voice is given, since its API requires one, and it takes at most 4096 characters, so it is skipped for a longer text.
+- `xai`: `POST https://api.x.ai/v1/tts` with the text, `voice_id` (default `eve`) and `language` (default `auto`). `output_format` is sent only for WAV or for a sample rate or MP3 bit rate that is not the default.
+
+Each request has a 60 second limit, and a reply over 32 MB is refused. An HTTP error text is masked and cut to 300 characters.
+
+A speech file can be sent to the Telegram chat with `telegram_send_file` when the `telegram` group is enabled too (see [Telegram](#telegram)). The file must lie inside the project, and the Telegram limit of 50 MiB applies.
+
+A persona names a voice and model per provider. It is read from `voice.personas` in `.omc-config.json` (the file of the voice settings): `{ "label": "...", "provider": "openai", "providers": { "openai": { "voice": "alloy", "model": "..." } } }`. The `persona` argument selects one, else `voice.persona` applies; an undefined name is an error. `provider` is tried first among the candidates of the call, `voice_id` overrides the persona's voice, and the persona's model replaces `OMC_TTS_MODEL` for `openai`.
+
+---
+
+## Remote Tasks
+
+Runs a task on another host that runs OMC, through ssh. Registered only when `OMC_ENABLE_TOOLS` names `remote`. The host is a name from the ssh registry (see [SSH](#ssh)).
+
+The other host keeps control of what runs. Its `scripts/remote-serve.mjs` is the forced command of an authorized ssh key, so the key's line is the grant:
 
 ```
-mem_search(query="ECONNREFUSED", since="7d")
+command="node '<OMC install>/scripts/remote-serve.mjs' --grant NAME",restrict <public key>
 ```
 
-#### `mem_timeline`
+The other host reads these files from its OMC config root: `OMC_HOME` when it is set, otherwise `$XDG_CONFIG_HOME/omc` (default `~/.config/omc`) on Linux, and `~/.omc` on macOS and Windows:
 
-Step 2 of 3. Returns the rows around one id, in time order. `before` and `after` take 0 to 10 rows each.
+- `remote-workspaces.json`: a JSON array of absolute workspace paths it trusts. A workspace is compared after symlinks resolve. Any other path is refused with `workspace_not_trusted` before claude starts.
+- `remote-ceiling.json`: `{"permission_mode": "default"}` by default. A requested mode above the ceiling is lowered to it. Only the host's owner changes this file.
+- `remote-runs/<grant>/`: the run slots of a grant. A grant runs 16 tasks at a time; the 17th gets `grant_limit`.
 
-```
-mem_timeline(id="3f9c0a1b2d", before=1, after=1)
-```
+On the calling host, `remote-pools.json` in the same config root names pools of registry hosts: `{"pool": ["b", "c"]}`. A `host` that is a pool name goes to the first member, in list order, whose remote runner reports a free slot. No free member is `remote_pool_full`. A pool name that is also a registry host name is the host. Members that are not registered hosts are skipped with a warning.
 
-#### `mem_get`
+A run is `claude -p --output-format stream-json --verbose --permission-mode <mode> --permission-prompts none` in the workspace. Its events are `accepted`, `waiting`, `first_turn`, `completion`, `settled`, `error`, and `keepalive` every 15 seconds. Closing stdin stops the run and its claude process.
 
-Step 3 of 3. Returns up to 10 whole rows by id, each cut at 8000 bytes.
+### Tool
 
-```
-mem_get(ids=["3f9c0a1b2d"])
-```
+#### `remote_task`
 
-The results are framed as untrusted text, because transcripts can hold content from outside. The `mem-search` skill describes the three steps.
+`remote_task {host, workspace, task, model?, permission_mode?, timeout?}`. The reply is the remote result text, capped at 8000 bytes, and comes back as untrusted data. Every event of the run is kept in `<OMC state root>/state/remote/<id>.jsonl`: `.omc/state/remote/` in the project, or under `OMC_STATE_DIR` when it is set. The reply prints the full path. A run whose log would pass 8 MiB is stopped. A host without a free slot is an error, never a local run. A registry host that does not answer the runner's status probe is refused before the task is sent, so a plain login shell never receives it. A line from the host longer than 64 KiB stops the call. `timeout` is in seconds, 1 to 3600, default 600.
+
+### Grants on the host
+
+`omc remote` manages the grants and live runs on the host that runs the tasks. `omc remote grant NAME --pubkey FILE` prints the authorized_keys line for a public key. `omc remote list` shows the live runs. `omc remote revoke NAME` stops the live runs of a grant; removing its line from `authorized_keys` stops new runs.
+
+---
+
+## Secrets (opt-in group `secrets`)
+
+Secrets kept outside the conversation. The agent asks for a secret by name; the person types the value on a terminal with `omc secret set NAME`, which does not echo it. The agent gets metadata only. The group is off by default: set `OMC_ENABLE_TOOLS=secrets` to enable the tools and the `omc secret` commands, and the hook substitution. The store is `~/.omc/secrets/store.json` (or `$OMC_HOME/secrets/store.json`), mode 0600 in a 0700 directory, written atomically.
+
+No tool here takes or returns a value.
+
+#### `secret_request`
+
+Ask for a secret by `name` with a one-line `reason` and optional `allowedHosts`. Replies `pending` with the command the person runs (`omc secret set NAME`, with each allowed host as `--host HOST`), or `stored` with the metadata when the value is already there. The `reason` is one line of at most 500 characters. The person sees the pending request, with its hosts and reason, in `omc secret list`; the store keeps the newest 32 requests.
+
+#### `secret_list`
+
+List the stored secrets: name, kind, allowed hosts and update time.
+
+#### `secret_delete`
+
+Delete a stored secret by `name`.
+
+A subagent cannot call `secret_request`: the PreToolUse hook refuses it while the group is enabled. Name validation: `^[A-Z][A-Z0-9_]{1,63}$`.
+
+CLI: `omc secret set NAME [--kind protected|env] [--host HOST]... [--value-file FILE]`, `omc secret list` (stored secrets and pending requests), `omc secret delete NAME`. `set` reads the value from the terminal unless `--value-file` is given. `protected` is the default kind.
+
+### Kinds
+
+- `env`: a plain value. The hook replaces `{{omc-secret:NAME}}` in a Bash command with `$(omc secret get NAME --nonce N)` inside double quotes, and with `"$(omc secret get NAME --nonce N)"` where the marker stands bare. The nonce is one use and valid for ten minutes, the time a person may take to approve the command. A command the model writes with `omc secret get` or `omc secret proxy` (not `omc secret proxy doctor`) is refused: the model writes the marker, and the hook writes both commands. The host check reads the text of the command: every `http(s)://host` in it must be in `allowedHosts`, and at least one must be there. It is a guard, not a sandbox.
+- `protected`: the command runs as `omc secret proxy --names NAME -- bash -c '<command>'`. The command sees `NAME=__omc_secret_NAME__`, never the value. `omc secret proxy` starts an egress proxy on `127.0.0.1` for that one command. The proxy ends TLS with a leaf certificate from a local CA in `~/.omc/secrets/ca/` (made with `openssl`), and puts the value into headers and bodies only for a host in `allowedHosts`. A request that carries the placeholder for another host, or for any host over plain `http` that is not loopback, gets 403; a request without the placeholder passes unchanged. The value goes to an allowed host on any of its ports. The proxy verifies the upstream against the system CA bundle and the file that `NODE_EXTRA_CA_CERTS` names in the environment of `omc` (not the one the command gets); an unreadable file is reported and skipped. A certificate is made for a host name of letters, digits, `_`, `.` and `-` up to 253 characters, and a trailing dot is dropped before the check against `allowedHosts`, so `host.` is judged as `host`. The proxy takes a random credential for each run: `HTTP_PROXY` and `HTTPS_PROXY` carry it (`http://omc:TOKEN@127.0.0.1:PORT`), and a request without it gets 407, on CONNECT and as an absolute URL. A header value with a line break or a character outside Latin-1 gets 502 and no value is sent. Each decision is one row in `~/.omc/secrets/egress.jsonl` with names and hosts, never a value. The command's environment trusts the CA through `SSL_CERT_FILE`, `CURL_CA_BUNDLE`, `REQUESTS_CA_BUNDLE` and `NODE_EXTRA_CA_CERTS`.
+
+`omc secret proxy doctor` checks `openssl`, the CA certificate, the system CA bundle and the parent proxy variables (`HTTPS_PROXY`, `HTTP_PROXY`, `ALL_PROXY` and their lowercase forms). The proxy refuses to start while one of them is set: run Claude Code without these variables, or store the secret with `--kind env`. Protected secrets need openssl and a system CA bundle; `env` secrets need neither. Protected secrets are supported on Linux and macOS only: the bundle is looked up in the usual Unix places, so on Windows `omc secret proxy` stops with `no system CA bundle found`.
+
+The proxy connects to the upstream itself and cannot pass through a parent proxy. When `HTTPS_PROXY`, `https_proxy`, `HTTP_PROXY` or `http_proxy` is set in the shell, `omc secret proxy` refuses to start and names the variable; unset it in that shell and run the command again. An absolute `https://` URL sent to the proxy without CONNECT goes over TLS, verified against the system CA bundle like a tunnel, so a server with an untrusted certificate gets 502. Each secret takes at most 32 allowed hosts.
+
+Substitution covers headers and bodies only. A placeholder in a URL path or query, or inside an encoded value such as a Basic-auth header, is sent as the placeholder text and the request fails at the server.
+
+Limits: a Bash command with a marker asks the person before it runs (the decision shows the command as written), in every permission mode. For a `protected` secret the command that Claude Code checks against its permission rules is the wrapped one (`omc secret proxy ... -- bash -c ...`), so a deny rule written for the original text does not match it; the question shows the original, and the person decides. A service that echoes a request header back returns the value in its response, and the command's output then carries it. Markers run in Claude Code only: Codex refuses a command with a marker. A marker inside single quotes is refused, and so is a marker whose name is not in capitals. The file tools (Read, Grep, Glob, Edit, Write) and Bash commands that name the secrets directory or its `store.json` cannot reach the store. A Grep or Glob whose search root contains the store, such as one run in the home directory, is refused: search a narrower directory. This is a guard, not a sandbox: a command can still reach the file by indirection. `protected` values stay out of the command's process only while the command goes through the proxy.
+
+Limits of a wrapped command: it runs as `bash -c` in a child of `omc secret proxy`, not in the session's shell, so `cd`, `export`, functions and aliases from earlier Bash calls are not there, and a `cd` or `export` made in the wrapped command is lost when it ends. The proxy keeps each request body in memory up to 16 MiB; a larger request of a wrapped command gets 413 with that reason, whatever its host and placeholder, because every HTTP(S) request of the command goes through the proxy.
+
+### Masking
+
+While the group is on, the value of every stored secret and its base64, base64url, hex, URL-encoded and JSON-escaped forms are replaced with `[REDACTED]` in the output of tools (PostToolUse). Values shorter than four characters are not masked. `OMC_REDACT_TOOL_OUTPUT=1` adds the credential patterns on top. Not masked: the output of a failed Bash call (PostToolUseFailure), and encodings other than those listed, such as a value inside a larger base64 text.
+
+### Owner probe
+
+`OMC_SECRETS_PROBE=1` makes the standalone server record the capabilities that the client declares at initialize, in `~/.omc/state/secret-probe.json`. `node scripts/secret-probe.mjs capabilities` prints the record. `node scripts/secret-probe.mjs transcript FILE VALUE` counts how often a probe value appears in a session transcript. The probe needs a logged-in Claude Code session and is run by the owner.
+
+## Loopback tool invoke (`omc tools serve`)
+
+`omc tools serve` serves `POST /tools/invoke` on `127.0.0.1` (`--port`, default 8765). `omc tools call NAME --args '{...}'` runs one tool through the same policy and prints the response envelope. Nothing runs until one of the two commands is started. The server needs a token of at least 24 characters in `OMC_TOOLS_HTTP_TOKEN`, sent as `Authorization: Bearer`. A request with an `Origin` header, or with a `Host` that is not loopback, gets 403; ten failed token attempts in a minute answer 429 until the minute passes; a body over 1 MiB gets 413.
+
+A tool runs when it is read-only and outside the opt-in and desktop groups, or when `OMC_TOOLS_HTTP_ALLOW` names it (comma-separated). A tool of an opt-in group or of the desktop group needs its allow entry even when it is read-only. `python_repl` and the secrets group are never reachable here, and a tool whose group is off in `OMC_DISABLE_TOOLS` answers 404.
+
+`idempotencyKey` replays the stored result of an idempotent tool for five minutes, for the same tool, the same arguments and the same key. An error result is not stored, and at most 256 results are kept. A `sessionId` is refused: the endpoint runs in the session of the server. `omc tools call` exits 1 when the policy refuses the call or the tool answers an error result.
 
 ---
 
@@ -1541,7 +1664,7 @@ Set `OMC_ENABLE_TOOLS` to a comma-separated list of opt-in group names to regist
 export OMC_ENABLE_TOOLS="sqlite,github"
 ```
 
-The standalone server sends one instructions line, `Opt-in tool groups on: sqlite, mermaid`, that names each opt-in group that has at least one registered tool, in the table's order. The line names groups only; the tool names are in the ListTools response. A group that is disabled in `OMC_DISABLE_TOOLS` or has no registered tool is left out. When no group is listed, the server sends no instructions. The in-process server sends no instructions.
+While a group is enabled, the server sends one instructions line for it.
 
 | Group | Tools |
 |-------|-------|
@@ -1553,18 +1676,35 @@ The standalone server sends one instructions line, `Opt-in tool groups on: sqlit
 | `telegram` | `telegram_send_file` |
 | `codegraph` | `codegraph` |
 | `hindsight` | `hindsight_recall`, `hindsight_retain`, `hindsight_reflect` |
-| `research` | `research_ledger` |
+| `research` | `research_start`, `research_ledger`, `research_exec`, `research_complete` |
 | `ssh` | `ssh_exec` |
-| `ssh-files` | `ssh_read`, `ssh_write`, `ssh_edit`, `ssh_search` |
 | `image` | `generate_image` |
 | `path` | `oc_path` |
 | `geoip` | `ip_lookup` |
+| `sandbox` | `sandbox_snapshot`, `sandbox_fork`, `sandbox_destroy`, `sandbox_release`, `sandbox_list` |
+| `effect` | `effect_commit` |
+| `remote` | `remote_task` |
+| `memory-directives` | `project_memory_remove_directive` |
+| `patch` | `apply_patch`, `apply_patch_undo` |
+| `encoding` | `text_read`, `text_edit` |
 | `acp` | `acp_run` (also needs `OMC_ACP=1`) |
 | `binary` | `binary_open`, `binary_list`, `binary_get`, `binary_edit`, `binary_script` |
-| `memory-directives` | `project_memory_remove_directive` |
 | `artifact` | `artifact_publish`, `artifact_list`, `artifact_delete` |
-| `mem` | `mem_search`, `mem_timeline`, `mem_get` |
-| `sandbox` | `sandbox_run`, `sandbox_batch`, `store_add` |
+| `custom` | the tools of the [custom tool directories](#custom-tools) (standalone server only) |
+| `document` | `document_read` |
+| `tts` | `tts` |
+| `review` | `report_findings` |
+| `secrets` | `secret_request`, `secret_list`, `secret_delete` |
+
+### Review findings (`review`)
+
+#### `report_findings`
+
+Saves the findings of a code review in this session as typed data; the review verdict comes from the saved findings. The file belongs to the session: a later call replaces the whole list. The tool saves under the session id the server started in, which `/clear` does not change. After a `/clear`, pass `session` with the current session id; without it the reply names the id it saved under.
+
+```
+report_findings(findings=[{severity: "HIGH", confidence: "HIGH", file: "src/auth.ts", line: 42, summary: "Token is not checked.", failureScenario: "A request without a token reaches the handler."}])
+```
 
 ### Binary analysis (`binary`)
 
@@ -1612,14 +1752,6 @@ Run Python in the Ghidra worker on the current binary. The script can change the
 binary_script(code="print(currentProgram.getName())")
 ```
 
-## Session Resources
-
-With `OMC_SESSION_RESOURCES=1` the standalone MCP server lists the 30 newest sessions of the current project as resources `omc-session://<session-uuid>`. The host can attach one after `@` without a model call. Each resource is named by the session's ai-title, or by the start of its first prompt.
-
-The text of a session keeps user and assistant text and one `[tool] Name: argument` line per tool call. Thinking, tool results and side threads are left out. Secrets are redacted by shape, not by meaning: the Slack, Telegram, Bearer and Bot, Anthropic, GitHub and AWS token formats, plus API keys, JWTs and `NAME=value` assignments whose name contains KEY, TOKEN, SECRET, PASSWORD, PASSWD, PASS, PWD or CREDENTIALS. A secret in another shape is not redacted. The text is capped at 32000 characters, keeping the newest turns. Only transcripts of the current project are listed or read. Without the switch the server declares no resources.
-
----
-
 ## Disabling Tool Groups
 
 Set `OMC_DISABLE_TOOLS` to a comma-separated list of group names to hide those tools from the standalone MCP server and from the in-process server (`omcToolsServer`, `createOmcSession()`) when the server starts. Names are case-insensitive; unknown names are ignored.
@@ -1649,14 +1781,59 @@ export OMC_DISABLE_TOOLS="lsp,python-repl,project-memory"
 | `agent` | `agent_yield` |
 | `report-metric` | `report_metric` (registered only with `OMC_REPORT_METRIC=1`) |
 | `artifact` | `artifact_publish`, `artifact_list`, `artifact_delete` (opt-in group) |
-| `output` | `output_search`, `output_fetch` |
-| `sandbox` | `sandbox_run`, `sandbox_batch`, `store_add` |
+| `custom` | the tools of the custom tool directories (standalone server only) |
+| `document` | `document_read` (opt-in group) |
+| `semantic` | `semantic_search`; also stops the semantic index build at SessionStart and `omc index build` |
 | `interop` | interop tools of the in-process server (registered with `OMC_INTEROP_TOOLS_ENABLED=1`) |
+| `effect` | `effect_commit` |
+| `sandbox` | `sandbox_snapshot`, `sandbox_fork`, `sandbox_destroy`, `sandbox_release`, `sandbox_list` |
 | `acp` | `acp_run` |
 | `binary` | all `binary_*` tools |
-| `mem` | all `mem_*` tools |
-| `recall` | `recall_search` |
+| `tts` | `tts` (opt-in group) |
+| `review` | `report_findings` |
+| `secrets` | all `secret_*` tools |
+| `media` | `media_memory_recall` (registered with `OMC_MEDIA_MEMORY=1`) |
 
 The opt-in groups of [Enabling Tool Groups](#enabling-tool-groups) accept the same names here, and this setting wins over `OMC_ENABLE_TOOLS`.
 
 The exported `allCustomTools` aggregate is not filtered by `OMC_DISABLE_TOOLS`.
+
+## Custom Tools
+
+A user adds tools by putting files into the custom tool directories. They are registered on the standalone MCP server only while `OMC_ENABLE_TOOLS` names the `custom` group. They are read after the host has initialized the session, and the server then sends `notifications/tools/list_changed`, so a slow or broken file does not delay the built-in tools. The directories are:
+
+- the global tools directory, `tools/` under the OMC config root: `OMC_HOME/tools` when `OMC_HOME` is set, otherwise `${XDG_CONFIG_HOME:-~/.config}/omc/tools` on Linux and `~/.omc/tools` on macOS and Windows;
+- each directory in `OMC_CUSTOM_TOOLS_PATHS`, separated like `PATH`;
+- `tools/` in the OMC root of the project that holds the working directory (`.omc/` at the git top level, or at the workspace marker; the working directory's own `.omc/` when it is outside git and has no workspace marker; or the directory that `OMC_STATE_DIR` selects), only when `OMC_TRUST_PROJECT_TOOLS=1`. Each directory is read once.
+
+A module file (`.mjs`) default-exports a factory `(api) => tool | tool[]`. `api` is `{ cwd, exec, logger, z }`. `exec(program, args)` runs a program without a shell and returns its `stdout`, `stderr` and `code`; a stream larger than 8 MB fails the call. A tool is `{ name, description, schema, annotations?, handler }`:
+
+- `name` matches `^[a-z][a-z0-9_]{2,40}$` and is not the name of a built-in tool;
+- `schema` is a raw shape whose fields are built from `api.z` (a schema from another zod copy is refused);
+- `handler(args)` returns the result text. A throw is returned as an error result, framed as untrusted output like every other custom result.
+
+A command file (`.json`) describes a tool that runs a shell command:
+
+```json
+{
+  "name": "count_chars",
+  "description": "Counts the bytes of WORD.",
+  "command": "printf '%s' \"$WORD\" | wc -c",
+  "params": { "WORD": { "type": "string", "description": "The text to count." } },
+  "timeoutMs": 5000
+}
+```
+
+`params` maps an uppercase variable name to `{ type: "string" | "number" | "boolean", description?, optional? }`. A parameter may not take the name of a variable that the shell or a program reads to change how it runs (`PATH`, `HOME`, `SHELL`, `IFS`, `BASH_ENV`, `NODE_OPTIONS`, `PYTHONPATH` and similar, or any `LD_*`, `DYLD_*` or `BASH_FUNC_*` name); such a file is refused when it loads, and the reason is logged. Each parameter reaches the command only as an environment variable, and the whole input as JSON on stdin. The command runs with `/bin/sh` in the server's working directory; `timeoutMs` (default 60000, at most 60000) stops it and its process group. The command text is checked when the file loads with the Bash rules, in the `verify` profile of the role Bash guard and with the `OMC_BASH_INTERCEPT` rules in force: a refused command is not registered, and the reason is logged. Command tools are marked `destructiveHint: true`, and they are not available on Windows.
+
+A result is capped at 64 KB, frame included, and framed as untrusted output. A cut result ends with `[N bytes cut]`, where N counts every byte the command printed past the limit. A command that exits non-zero returns an error result whose text is `exit code N`, then its `stderr`, then its `stdout`, in one frame under the same limit. A call that runs past 60 s returns an error. A file that does not load, and a tool that fails a check, is skipped; the reason is written to stderr as `rejected: <reason>`. A directory in `OMC_CUSTOM_TOOLS_PATHS` that does not exist is logged; the default directories are skipped without a line.
+
+The in-process server (`omcToolsServer`) and the exported `allCustomTools` aggregate do not carry the custom group: only the standalone server configures the custom tool directories.
+
+A directory that cannot be read (for example a file named in `OMC_CUSTOM_TOOLS_PATHS`) is logged and skipped. A module whose import or factory does not finish within 5 s is logged and skipped.
+
+#### `custom_tools_reload`
+
+Loads the custom tools again from their directories. Added, changed and removed files take effect at once, and the standalone server sends `notifications/tools/list_changed` to the host. Its capability is announced only while the `custom` group is enabled.
+
+The reload runs every module file again as code in the server process, and every command file runs its command. It is marked `destructiveHint: true`, so a host that approves tools by their hints asks before the reload runs.

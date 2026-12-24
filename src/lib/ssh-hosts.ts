@@ -7,16 +7,18 @@
  * wins and the project entry is skipped.
  */
 
-import { closeSync, fstatSync, readSync, realpathSync, type Stats, statSync, unwatchFile, watchFile } from 'fs';
+import { closeSync, fstatSync, lstatSync, readSync, realpathSync, statSync, unwatchFile, watchFile, type Stats } from 'fs';
 import { isIPv6 } from 'net';
 import { basename, dirname, isAbsolute, join, resolve } from 'path';
 import { z } from 'zod';
 import { openRegularFile } from '../../scripts/lib/regular-file.mjs';
 import { getGlobalOmcConfigRoot } from '../utils/paths.js';
+import { hardenWindowsExeSearch } from '../utils/windows-search.js';
 import {
   findWorkspaceRoot,
   getGitTopLevel,
   isSensitiveStateLocation,
+  probeGitTopLevel,
   resolveOmcPath,
   validateWorkingDirectory,
 } from './worktree-paths.js';
@@ -30,7 +32,6 @@ const ADDRESS_MESSAGE =
 const USER_MESSAGE = 'user has the same form as host';
 const PORT_MESSAGE = 'port must be an integer from 1 to 65535';
 const KEY_MESSAGE = 'key must be an absolute path to an existing file';
-const ROOT_MESSAGE = 'root must be an absolute path of at most 4096 characters, without a NUL character';
 const WATCH_INTERVAL_MS = 2000;
 
 export const sshHostScopeSchema = z.enum(['user', 'project']);
@@ -63,12 +64,6 @@ const sshHostEntrySchema = z.object(
       .string({ required_error: KEY_MESSAGE, invalid_type_error: KEY_MESSAGE })
       .refine((value) => isAbsolute(value) && isKeyFile(value), KEY_MESSAGE)
       .refine((value) => !/[$%]/.test(value), 'key path must not contain "$" or "%"')
-      .optional(),
-    // Absolute remote directory the file tools work in. The path is canonical: the add command resolves it on the host.
-    root: z
-      .string({ required_error: ROOT_MESSAGE, invalid_type_error: ROOT_MESSAGE })
-      .max(4096, ROOT_MESSAGE)
-      .refine((value) => value.startsWith('/') && !value.includes('\0'), ROOT_MESSAGE)
       .optional(),
   },
   { required_error: 'the entry is not an object', invalid_type_error: 'the entry is not an object' },
@@ -108,13 +103,9 @@ export function bareSshHost(host: string): string {
   return isIPv6(inner) ? inner : host;
 }
 
-/**
- * The ssh arguments that name a host: connection options, then "--" and the target. The caller appends the command.
- * `knownHostsFile` replaces the user's known_hosts for this call only.
- */
-export function sshTargetArgs(entry: SshHostEntry, knownHostsFile?: string): string[] {
+/** The ssh arguments that name a host: connection options, then "--" and the target. The caller appends the command. */
+export function sshTargetArgs(entry: SshHostEntry): string[] {
   const args = ['-o', 'BatchMode=yes', '-o', 'ConnectTimeout=10', '-o', 'StrictHostKeyChecking=yes'];
-  if (knownHostsFile !== undefined) args.push('-o', `UserKnownHostsFile=${knownHostsFile}`);
   if (entry.port !== undefined) args.push('-p', String(entry.port));
   if (entry.key !== undefined) args.push('-i', entry.key);
   const host = bareSshHost(entry.host);
@@ -157,7 +148,17 @@ function sameCanonicalPath(left: string, right: string): boolean {
  * The project registry file, in the state root of the trusted project (the same gate as the other OMC state files).
  * Throws when there is no trusted project root.
  */
-export function projectSshHostsPath(): string {
+export function projectSshHostsPath(workingDirectory?: string): string {
+  // Git is spawned by bare name below; harden the Windows lookup before any registry discovery can start it.
+  hardenWindowsExeSearch();
+  if (workingDirectory !== undefined) {
+    const resolved = resolve(workingDirectory);
+    const probe = probeGitTopLevel(resolved);
+    if (probe.status === 'ok') return resolveOmcPath('ssh-hosts.json', probe.root);
+    if (probe.status === 'not_a_repository') return resolveOmcPath('ssh-hosts.json', resolved);
+    const detail = probe.status === 'git_missing' ? 'git executable not found' : probe.detail;
+    throw new Error(`workingDirectory '${workingDirectory}' git probe failed (${detail}) and was not used.`);
+  }
   const projectRoot = validateWorkingDirectory();
   const workspaceRoot = findWorkspaceRoot(projectRoot);
   const hasProjectAnchor =
@@ -172,9 +173,9 @@ export function projectSshHostsPath(): string {
   return path;
 }
 
-function projectSshHostsPathOrWarn(): string | undefined {
+function projectSshHostsPathOrWarn(workingDirectory?: string): string | undefined {
   try {
-    return projectSshHostsPath();
+    return projectSshHostsPath(workingDirectory);
   } catch (error) {
     console.error(`ssh host registry (project) skipped: ${error instanceof Error ? error.message : String(error)}`);
     return undefined;
@@ -219,7 +220,7 @@ export function readSshHostFileEntries(path: string): unknown[] {
     text = readRegistryText(path);
   } catch (error) {
     const code = (error as NodeJS.ErrnoException).code;
-    if (code === 'ENOENT') return [];
+    if (code === 'ENOENT' && !pathEntryExists(path)) return [];
     if (code === 'ENOTREG') throw new Error('the file is not a regular file');
     throw error;
   }
@@ -233,7 +234,27 @@ export function readSshHostFileEntries(path: string): unknown[] {
   return parsed;
 }
 
-function addFileHosts(hosts: Map<string, SshHost>, scope: SshHostScope, path: string): void {
+function pathEntryExists(path: string): boolean {
+  try {
+    lstatSync(path);
+    return true;
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code !== 'ENOENT';
+  }
+}
+
+function rawEntryName(value: unknown): string | undefined {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) return undefined;
+  const { name } = value as Record<string, unknown>;
+  return typeof name === 'string' && NAME_PATTERN.test(name) ? name : undefined;
+}
+
+function addFileHosts(
+  hosts: Map<string, SshHost>,
+  scope: SshHostScope,
+  path: string,
+  userNames: Set<string>,
+): boolean {
   let entries: unknown[];
   try {
     entries = readSshHostFileEntries(path);
@@ -241,9 +262,17 @@ function addFileHosts(hosts: Map<string, SshHost>, scope: SshHostScope, path: st
     console.error(
       `ssh host registry (${scope}) is ignored: ${error instanceof Error ? error.message : String(error)}`,
     );
-    return;
+    return false;
   }
   entries.forEach((raw, index) => {
+    const rawName = rawEntryName(raw);
+    if (scope === 'user' && rawName !== undefined) userNames.add(rawName);
+    if (scope === 'project' && rawName !== undefined && userNames.has(rawName)) {
+      console.error(
+        `ssh host registry (project) entry ${index + 1} skipped: "${rawName}" is already registered in the user registry`,
+      );
+      return;
+    }
     const check = validateSshHostEntry(raw);
     if (!check.ok) {
       console.error(`ssh host registry (${scope}) entry ${index + 1} skipped: ${check.reason}`);
@@ -258,14 +287,16 @@ function addFileHosts(hosts: Map<string, SshHost>, scope: SshHostScope, path: st
     }
     hosts.set(check.entry.name, { ...check.entry, scope });
   });
+  return true;
 }
 
 /** Every valid host: the user registry first, then the project registry without the names the user registry holds. */
-export function loadSshHosts(): SshHost[] {
+export function loadSshHosts(workingDirectory?: string): SshHost[] {
   const hosts = new Map<string, SshHost>();
-  addFileHosts(hosts, 'user', userSshHostsPath());
-  const projectPath = projectSshHostsPathOrWarn();
-  if (projectPath !== undefined) addFileHosts(hosts, 'project', projectPath);
+  const userNames = new Set<string>();
+  if (!addFileHosts(hosts, 'user', userSshHostsPath(), userNames)) return [];
+  const projectPath = projectSshHostsPathOrWarn(workingDirectory);
+  if (projectPath !== undefined) addFileHosts(hosts, 'project', projectPath, userNames);
   return [...hosts.values()];
 }
 

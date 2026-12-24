@@ -1,7 +1,7 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { execFileSync } from 'child_process';
 import { createServer } from 'node:http';
-import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync } from 'fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
 import {
@@ -18,7 +18,7 @@ import { saveProjectMemory } from '../../../hooks/project-memory/storage.js';
 import { clearWorktreeCache } from '../../../lib/worktree-paths.js';
 
 const ENV_KEYS = [
-  'OMC_MEMORY_INDEX', 'OMC_TEST_SQLITE_NO_FTS5', 'OMC_EMBED_URL', 'OMC_EMBED_MODEL', 'OMC_EMBED_KEY_ENV',
+  'OMC_MEMORY_INDEX', 'OMC_MEMORY_SCOPE', 'OMC_TEST_SQLITE_NO_FTS5', 'OMC_EMBED_URL', 'OMC_EMBED_MODEL', 'OMC_EMBED_KEY_ENV',
 ] as const;
 
 interface Captured {
@@ -231,7 +231,7 @@ describe('omc memory subcommands', () => {
     const code = await memorySearchCommand(root, 'deploy', { json: true }, out.logger);
 
     expect(code).toBe(0);
-    const hits = JSON.parse(out.lines.join('\n')) as Array<{ id: string; kind: string }>;
+    const { hits } = JSON.parse(out.lines.join('\n')) as { vector_paused: boolean; hits: Array<{ id: string; kind: string }> };
     expect(hits.map(hit => `${hit.kind}:${hit.id}`).sort()).toEqual(['note:note:7', 'wiki:wiki:deploy-notes']);
   });
 
@@ -281,6 +281,133 @@ describe('omc memory subcommands', () => {
       expect(out.lines.slice(-6).join('\n')).toContain('vectors: model-two');
     } finally {
       await new Promise<void>(resolve => server.close(() => resolve()));
+    }
+  });
+
+  it('forget deletes the index file once it has removed pages, and keeps it when it removes none', async () => {
+    page('only-s1.md', ['s1']);
+    page('s1-and-s2.md', ['s1', 's2']);
+    await memoryIndexCommand(root, {}, capture().logger);
+    expect(existsSync(indexPath())).toBe(true);
+
+    await memoryForgetCommand(root, { session: 'nobody' }, capture().logger);
+    expect(existsSync(indexPath())).toBe(true);
+
+    await memoryForgetCommand(root, { session: 's1' }, capture().logger);
+    expect(readPage(root, 'only-s1.md')).toBeNull();
+    expect(existsSync(indexPath())).toBe(false);
+  });
+
+  it('reset removes the index journal and the temporary copies a rebuild leaves behind', async () => {
+    page('a-page.md', []);
+    await memoryIndexCommand(root, {}, capture().logger);
+    const leftovers = [
+      `${indexPath()}-journal`,
+      `${indexPath()}.123.abcd1234.tmp`,
+      `${indexPath()}.123.abcd1234.tmp-journal`,
+    ];
+    for (const file of leftovers) writeFileSync(file, 'leftover');
+
+    await memoryResetCommand(root, capture().logger);
+
+    for (const file of [indexPath(), ...leftovers]) expect(existsSync(file), file).toBe(false);
+  });
+
+  it('status prints the scopes that search reads, not the raw OMC_MEMORY_SCOPE value', async () => {
+    process.env.OMC_MEMORY_SCOPE = 'project-taged';
+    const typo = capture();
+    await memoryStatusCommand(root, typo.logger);
+    expect(typo.lines).toContain('scope: project');
+
+    process.env.OMC_MEMORY_SCOPE = 'project-tagged';
+    const tagged = capture();
+    await memoryStatusCommand(root, tagged.logger);
+    expect(tagged.lines).toContain('scope: project, global');
+  });
+
+  it('search --json reports vector_paused when the stored model differs from the configured one', async () => {
+    const server = createServer((req, res) => {
+      let body = '';
+      req.on('data', chunk => { body += chunk; });
+      req.on('end', () => {
+        const { input } = JSON.parse(body) as { input: string[] };
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ data: input.map((_, index) => ({ index, embedding: [1, 0, 0] })) }));
+      });
+    });
+    await new Promise<void>(resolve => server.listen(0, '127.0.0.1', () => resolve()));
+    const address = server.address();
+    const port = typeof address === 'object' && address ? address.port : 0;
+    try {
+      process.env.OMC_EMBED_URL = `http://127.0.0.1:${port}`;
+      process.env.OMC_EMBED_MODEL = 'model-one';
+      page('deploy-plan.md', []);
+      await memoryIndexCommand(root, {}, capture().logger);
+
+      process.env.OMC_EMBED_MODEL = 'model-two';
+      const out = capture();
+      await memorySearchCommand(root, 'deploy', { json: true }, out.logger);
+
+      const result = JSON.parse(out.lines.join('\n')) as { vector_paused: boolean; hits: unknown[] };
+      expect(result.vector_paused).toBe(true);
+      expect(result.hits.length).toBeGreaterThan(0);
+    } finally {
+      await new Promise<void>(resolve => server.close(() => resolve()));
+    }
+  });
+
+  it('search prints titles and ids without escape sequences, C1 controls or line breaks', async () => {
+    writePage(root, {
+      filename: 'deploy-hook.md',
+      frontmatter: {
+        title: 'deploy\x1b]52;c;ZWNobyBoaQ==\x07 now\nnext\x9b31m', tags: [], created: new Date().toISOString(),
+        updated: new Date().toISOString(), sources: [], links: [], category: 'reference', confidence: 'medium',
+        schemaVersion: WIKI_SCHEMA_VERSION,
+      },
+      content: '\nBody mentions the hook.\n',
+    });
+    const out = capture();
+
+    await memorySearchCommand(root, 'deploy', {}, out.logger);
+
+    for (const line of out.lines) expect(line).not.toMatch(/[\x00-\x1f\x7f-\x9f]/);
+    expect(out.lines.find(line => line.startsWith('wiki  '))).toContain('deploy now next');
+  });
+
+  it('memory search and forget from a git subdirectory use the project wiki and create no .omc there', async () => {
+    const subdir = join(root, 'packages', 'app');
+    mkdirSync(subdir, { recursive: true });
+    writePage(root, {
+      filename: 'deploy-plan.md',
+      frontmatter: {
+        title: 'deploy-plan', tags: [], created: new Date().toISOString(),
+        updated: new Date().toISOString(), sources: ['s1'], links: [], category: 'reference', confidence: 'medium',
+        schemaVersion: WIKI_SCHEMA_VERSION,
+      },
+      content: '\nDeploy steps for the project.\n',
+    });
+    const savedStateDir = process.env.OMC_STATE_DIR;
+    const savedSkip = process.env.OMC_CLI_SKIP_PARSE;
+    delete process.env.OMC_STATE_DIR;
+    process.env.OMC_CLI_SKIP_PARSE = '1';
+    process.chdir(subdir);
+    clearWorktreeCache();
+    const log = vi.spyOn(console, 'log').mockImplementation(() => {});
+    try {
+      const { buildProgram } = await import('../../index.js');
+
+      await buildProgram().parseAsync(['memory', 'search', 'deploy'], { from: 'user' });
+      expect(log.mock.calls.map(call => String(call[0])).join('\n')).toContain('deploy-plan');
+
+      await buildProgram().parseAsync(['memory', 'forget', '--session', 's1'], { from: 'user' });
+      expect(log.mock.calls.map(call => String(call[0])).join('\n')).toContain('deleted deploy-plan.md');
+      expect(readPage(root, 'deploy-plan.md')).toBeNull();
+      expect(existsSync(join(subdir, '.omc'))).toBe(false);
+    } finally {
+      if (savedStateDir === undefined) delete process.env.OMC_STATE_DIR;
+      else process.env.OMC_STATE_DIR = savedStateDir;
+      if (savedSkip === undefined) delete process.env.OMC_CLI_SKIP_PARSE;
+      else process.env.OMC_CLI_SKIP_PARSE = savedSkip;
     }
   });
 });

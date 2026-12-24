@@ -14,19 +14,11 @@ import {
   loadProjectMemory,
   saveProjectMemory,
   withProjectMemoryLock,
+  addCustomNote,
   addDirective,
-  type CustomNote,
   type ProjectMemory,
   type UserDirective,
 } from '../hooks/project-memory/index.js';
-import {
-  guardLine,
-  judgeMemoryWrite,
-  settleChangedMemoryItems,
-  settleMemoryWrite,
-  type GuardDecision,
-} from '../lib/memory-guard/guard.js';
-import { findMemoryItem, inputOf } from '../lib/memory-guard/items.js';
 import { resolveProjectMemoryRoot } from '../hooks/project-memory/root.js';
 import {
   activeDirectives,
@@ -135,10 +127,8 @@ export const projectMemoryWriteTool: ToolDefinition<{
       // Ensure .omc directory exists
       ensureOmcDir('', root);
 
-      let decisions: GuardDecision[] = [];
       await withProjectMemoryLock(root, async () => {
         let finalMemory: ProjectMemory;
-        const previous = await loadProjectMemory(root);
 
         if (merge) {
           const existing = await loadProjectMemory(root);
@@ -156,14 +146,13 @@ export const projectMemoryWriteTool: ToolDefinition<{
         if (!finalMemory.lastScanned) finalMemory.lastScanned = Date.now();
         if (!finalMemory.projectRoot) finalMemory.projectRoot = root;
 
-        decisions = await settleChangedMemoryItems(root, previous, finalMemory);
         await saveProjectMemory(root, finalMemory);
       });
 
       return {
         content: [{
           type: 'text' as const,
-          text: `Successfully ${merge ? 'merged' : 'wrote'} project memory.\nPath: ${getWorktreeProjectMemoryPath(root)}${decisions.map(guardLine).join('')}`
+          text: `Successfully ${merge ? 'merged' : 'wrote'} project memory.\nPath: ${getWorktreeProjectMemoryPath(root)}`
         }]
       };
     } catch (error) {
@@ -199,38 +188,25 @@ export const projectMemoryAddNoteTool: ToolDefinition<{
     try {
       const root = resolveProjectMemoryRoot(validateWorkingDirectory(workingDirectory));
 
-      return await withProjectMemoryLock(root, async () => {
-        // Ensure memory exists
-        const memory = await loadProjectMemory(root);
-        if (!memory) {
-          return {
-            content: [{
-              type: 'text' as const,
-              text: 'Project memory does not exist. Run a session first to auto-detect project environment.'
-            }]
-          };
-        }
-
-        const note: CustomNote = { timestamp: Date.now(), source: 'manual', category, content };
-        memory.customNotes = Array.isArray(memory.customNotes) ? memory.customNotes : [];
-        memory.customNotes.push(note);
-        // Limit to 20 entries, as addCustomNote does
-        if (memory.customNotes.length > 20) {
-          memory.customNotes = memory.customNotes.slice(-20);
-        }
-
-        const id = `note:${note.timestamp}`;
-        const decision = await judgeMemoryWrite(root, inputOf(note), memory, id);
-        settleMemoryWrite(root, memory, id, decision);
-        await saveProjectMemory(root, memory);
-
+      // Ensure memory exists
+      const memory = await loadProjectMemory(root);
+      if (!memory) {
         return {
           content: [{
             type: 'text' as const,
-            text: `Successfully added note to project memory.\n\n- **Category:** ${category}\n- **Content:** ${content}${guardLine(decision)}`
+            text: 'Project memory does not exist. Run a session first to auto-detect project environment.'
           }]
         };
-      });
+      }
+
+      await addCustomNote(root, category, content);
+
+      return {
+        content: [{
+          type: 'text' as const,
+          text: `Successfully added note to project memory.\n\n- **Category:** ${category}\n- **Content:** ${content}`
+        }]
+      };
     } catch (error) {
       return {
         content: [{
@@ -246,9 +222,9 @@ export const projectMemoryAddNoteTool: ToolDefinition<{
 // project_memory_add_directive - Add a user directive
 // ============================================================================
 
-/** The expiry of a directive as text: an ISO time, or `never` for a directive without one. */
+/** The expiry of a directive as text: an ISO time, or `never` when the directive has no numeric expiry. */
 function formatExpiry(expiresAt: number | undefined): string {
-  return expiresAt === undefined ? 'never' : new Date(expiresAt).toISOString();
+  return typeof expiresAt !== 'number' ? 'never' : new Date(expiresAt).toISOString();
 }
 
 export const projectMemoryAddDirectiveTool: ToolDefinition<{
@@ -313,17 +289,12 @@ export const projectMemoryAddDirectiveTool: ToolDefinition<{
         const id = directiveId(newDirective);
 
         memory.userDirectives = addDirective(memory.userDirectives, newDirective);
-        // The memory guard keys a directive by its timestamp.
-        const guardId = `directive:${newDirective.timestamp}`;
-        const stored = findMemoryItem(memory, guardId);
-        const decision = stored ? await judgeMemoryWrite(root, inputOf(stored), memory, guardId) : null;
-        settleMemoryWrite(root, memory, guardId, decision);
-        await saveProjectMemory(root, memory);
+        await saveProjectMemory(root, memory, { throwOnError: true });
 
         return {
           content: [{
             type: 'text' as const,
-            text: `Successfully added directive to project memory.\n\n- **Directive:** ${directive}\n- **Id:** ${id}\n- **Expires:** ${formatExpiry(expiry)}\n- **Priority:** ${priority}\n- **Context:** ${context || '(none)'}${guardLine(decision)}`
+            text: `Successfully added directive to project memory.\n\n- **Directive:** ${directive}\n- **Id:** ${id}\n- **Expires:** ${formatExpiry(expiry)}\n- **Priority:** ${priority}\n- **Context:** ${context || '(none)'}`
           }]
         };
       });
@@ -371,7 +342,7 @@ export const projectMemoryRemoveDirectiveTool: ToolDefinition<{
         }
 
         memory.userDirectives = removeDirectiveById(memory.userDirectives, id);
-        await saveProjectMemory(root, memory);
+        await saveProjectMemory(root, memory, { throwOnError: true });
 
         return {
           content: [{

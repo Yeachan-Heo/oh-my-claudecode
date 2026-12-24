@@ -22,10 +22,7 @@ const LOOPBACK = '127.0.0.1';
 
 const nonEmpty = (v) => (typeof v === 'string' && v.trim() !== '' ? v.trim() : null);
 
-// State directory of the gateway of a role. The interactive gateway takes OMC_PROVIDER_PROXY_DIR when it is set; the worker gateway
-// always has its own directory, so the two never share a state file (and so never restart each other).
-function proxyDir(profile, env = process.env, role = 'interactive') {
-  if (role === 'worker') return statePath(profile, env, 'proxy-worker');
+function proxyDir(profile, env = process.env) {
   const explicit = nonEmpty(env.OMC_PROVIDER_PROXY_DIR);
   if (explicit) return resolve(explicit);
   return statePath(profile, env, 'proxy');
@@ -134,16 +131,9 @@ function readClient(dir) {
 // Where a tool should send its requests: the test pair wins, then a running proxy, then the
 // provider itself. clientToken is set only when the proxy is used; with no running proxy the
 // caller keeps the normal key path.
-// The worker role uses worker.baseUrl when the profile sets it: a running worker gateway, then that address
-// itself (no gateway of the interactive role is used). Without worker.baseUrl both roles are the same.
-function resolveEndpoint(profile, env = process.env, role = 'interactive') {
+function resolveEndpoint(profile, env = process.env) {
   const testUrl = testBaseUrl(env);
   if (testUrl) return { baseUrl: testUrl, viaProxy: false, clientToken: null };
-  if (role === 'worker' && profile.worker.baseUrl !== null) {
-    const worker = readClient(proxyDir(profile, env, 'worker'));
-    if (worker) return { baseUrl: worker.baseUrl, viaProxy: true, clientToken: worker.token };
-    return { baseUrl: profile.worker.baseUrl, viaProxy: false, clientToken: null };
-  }
   const client = readClient(proxyDir(profile, env));
   if (client) return { baseUrl: client.baseUrl, viaProxy: true, clientToken: client.token };
   return { baseUrl: profile.baseUrl, viaProxy: false, clientToken: null };

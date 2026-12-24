@@ -33,7 +33,8 @@ import {
   historyEnabled,
   readHistoryRows,
   recordedSince,
-  removeHistoryUnsafe,
+  removeCurrentHistoryUnsafe,
+  revisionAfterRows,
 } from './history.js';
 
 // ============================================================================
@@ -157,7 +158,6 @@ export function parseFrontmatter(raw: string): { frontmatter: WikiPageFrontmatte
     const aliases = parseYamlArray(fm.aliases);
     const mergedFrom = parseYamlArray(fm.merged_from);
     const supersedes = parseYamlArray(fm.supersedes);
-    const conflictWith = parseYamlArray(fm.conflict_with);
     const revision = Number(fm.revision);
     const lifecycle = LIFECYCLE_VALUES.find(value => value === fm.lifecycle);
     const claimed = new Set(KNOWN_FRONTMATTER_KEYS);
@@ -168,12 +168,16 @@ export function parseFrontmatter(raw: string): { frontmatter: WikiPageFrontmatte
     for (const key of ['superseded_by', 'valid_from', 'valid_until', 'lifecycle_at', 'lifecycle_reason'] as const) {
       if (!fm[key]) claimed.delete(key);
     }
+    // A list written as one "- item" line per entry is not read here; its lines stay raw so the next write keeps them.
+    if (supersedes.length === 0) claimed.delete('supersedes');
+    if (mergedFrom.length === 0) claimed.delete('merged_from');
     const extra = unknownFrontmatterLines(yamlBlock, claimed);
     const frontmatter: WikiPageFrontmatter = {
       title: String(fm.title || ''),
       tags: parseYamlArray(fm.tags),
       created: String(fm.created || new Date().toISOString()),
-      updated: String(fm.updated || new Date().toISOString()),
+      // A page without an updated line was last changed when it was created; no later time is made up for it.
+      updated: String(fm.updated || fm.created || new Date().toISOString()),
       sources: parseYamlArray(fm.sources),
       links: parseYamlArray(fm.links),
       category: (fm.category || 'reference') as WikiPageFrontmatter['category'],
@@ -190,10 +194,6 @@ export function parseFrontmatter(raw: string): { frontmatter: WikiPageFrontmatte
       ...(fm.valid_until ? { valid_until: fm.valid_until } : {}),
       ...(fm.lifecycle_at ? { lifecycle_at: fm.lifecycle_at } : {}),
       ...(fm.lifecycle_reason ? { lifecycle_reason: fm.lifecycle_reason } : {}),
-      ...(fm.conflicted === 'true' ? { conflicted: true } : {}),
-      ...(conflictWith.length > 0 ? { conflict_with: conflictWith } : {}),
-      ...(fm.recall === 'true' ? { recall: true } : {}),
-      ...(fm.recall_summary ? { recall_summary: fm.recall_summary } : {}),
       ...(extra.length > 0 ? { extra } : {}),
     };
     return { frontmatter, content };
@@ -207,7 +207,6 @@ const KNOWN_FRONTMATTER_KEYS = new Set([
   'title', 'tags', 'created', 'updated', 'sources', 'links', 'category', 'confidence', 'schemaVersion',
   'aliases', 'relations', 'merged_from',
   'revision', 'lifecycle', 'superseded_by', 'supersedes', 'valid_from', 'valid_until', 'lifecycle_at', 'lifecycle_reason',
-  'conflicted', 'conflict_with', 'recall', 'recall_summary',
 ]);
 
 const LIFECYCLE_VALUES: readonly WikiLifecycle[] = ['active', 'superseded', 'withdrawn'];
@@ -336,10 +335,6 @@ export function serializePage(page: WikiPage): string {
     ...(fm.valid_until ? [`valid_until: "${escapeYamlString(fm.valid_until)}"`] : []),
     ...(fm.lifecycle_at ? [`lifecycle_at: "${escapeYamlString(fm.lifecycle_at)}"`] : []),
     ...(fm.lifecycle_reason ? [`lifecycle_reason: "${escapeYamlString(fm.lifecycle_reason)}"`] : []),
-    ...(fm.conflicted ? ['conflicted: true'] : []),
-    ...(fm.conflict_with?.length ? [`conflict_with: [${fm.conflict_with.map(c => `"${escapeYamlString(c)}"`).join(', ')}]`] : []),
-    ...(fm.recall ? ['recall: true'] : []),
-    ...(fm.recall_summary ? [`recall_summary: "${escapeYamlString(fm.recall_summary)}"`] : []),
     ...(fm.aliases?.length ? [`aliases: [${fm.aliases.map(a => `"${escapeYamlString(a)}"`).join(', ')}]`] : []),
     ...(fm.relations?.length ? [`relations: ${JSON.stringify(fm.relations)}`] : []),
     ...(fm.merged_from?.length ? [`merged_from: [${fm.merged_from.map(m => `"${escapeYamlString(m)}"`).join(', ')}]`] : []),
@@ -467,16 +462,17 @@ function recordRevisionUnsafe(wikiDir: string, page: WikiPage, filePath: string,
   // A name reused after its page was archived continues the numbering of the stored versions.
   const rows = readHistoryRows(wikiDir, page.filename);
   if (!existsSync(filePath)) {
-    page.frontmatter.revision = (rows[rows.length - 1]?.revision ?? 0) + 1;
+    page.frontmatter.revision = revisionAfterRows(rows);
     return;
   }
   const now = new Date().toISOString();
   const bytes = readFileSync(filePath);
   const previous = parseFrontmatter(bytes.toString('utf-8'));
-  const revision = previous?.frontmatter.revision ?? 1;
+  // A file written while history was off has no revision; it continues after the stored versions.
+  const revision = previous?.frontmatter.revision ?? revisionAfterRows(rows);
   // The replaced version was recorded when the write before it replaced its predecessor,
-  // or when the page was created if no version was replaced yet.
-  const recordedAt = recordedSince(rows, previous?.frontmatter.created ?? now);
+  // or when the page was last created or updated if no version was replaced yet.
+  const recordedAt = recordedSince(rows, previous?.frontmatter.created ?? now, previous?.frontmatter.updated);
   appendSnapshotUnsafe(wikiDir, page.filename, {
     revision,
     recordedAt,
@@ -498,7 +494,7 @@ export function deletePageUnsafe(root: string, filename: string): boolean {
   if (!filePath) return false;
   if (!existsSync(filePath)) return false;
   unlinkSync(filePath);
-  removeHistoryUnsafe(wikiDir, filename);
+  removeCurrentHistoryUnsafe(wikiDir, filename);
   return true;
 }
 
@@ -519,11 +515,7 @@ export function updateIndexUnsafe(root: string): void {
 /** True for a page that is served by default: not superseded and not withdrawn. */
 export function isActivePage(page: WikiPage): boolean {
   // Without the history switch a page is always served; lifecycle values only count with it on.
-  return !historyEnabled() || hasActiveLifecycle(page);
-}
-
-/** False for a superseded or withdrawn page, whatever the history switch says. */
-export function hasActiveLifecycle(page: WikiPage): boolean {
+  if (!historyEnabled()) return true;
   return page.frontmatter.lifecycle === undefined || page.frontmatter.lifecycle === 'active';
 }
 
@@ -720,11 +712,17 @@ export function resolvePageFilename(root: string, title: string): string {
 
 /**
  * Get the filename of a page named either by its title or by its filename ("billing.md"). A name ending in .md is a
- * filename when that page exists; otherwise it is a title.
+ * filename when that page exists; otherwise it is a title. A historical read also takes the filename of a page that is
+ * archived by a merge but has stored versions.
  */
-export function resolvePageReference(root: string, name: string): string {
-  if (name.endsWith('.md') && readPage(root, name)) return name;
+export function resolvePageReference(root: string, name: string, historical = false): string {
+  if (name.endsWith('.md') && (readPage(root, name) || (historical && hasStoredVersions(root, name)))) return name;
   return resolvePageFilename(root, name);
+}
+
+function hasStoredVersions(root: string, filename: string): boolean {
+  if (filename.includes('/') || filename.includes('\\') || filename.includes('..')) return false;
+  return readHistoryRows(getWikiDir(root), filename).length > 0;
 }
 
 /** Get the names in the [[wiki-link]] references of a text. */

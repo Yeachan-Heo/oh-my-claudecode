@@ -43,9 +43,6 @@ const WHITELIST_FILES = new Set([
   'templates/hooks/code-simplifier.mjs',
   // Multi-repo smoke test (constructs fake .omc trees)
   'scripts/smoke-multirepo.mjs',
-  // Off-record marker: home-level by design, the marker depends only on the session id, so every reader
-  // finds it whatever the hook's working directory (resolveOmcStateRoot(cwd) would move it per directory)
-  'scripts/lib/off-record-gate.mjs',
 ].map(p => resolve(REPO_ROOT, p)));
 
 // Entire directories whitelisted (raw paths are legitimate in these contexts).
@@ -86,6 +83,8 @@ const GLOBAL_FIRST_ARG_PATTERNS = [
   /^(?:path\.)?join\(\s*getClaudeConfigDir\(\)\s*,/,
   /^(?:path\.)?join\(\s*CLAUDE_CONFIG_DIR\s*,/,
   /^(?:path\.)?join\(\s*configDir\s*,/,
+  // A local env-aware mirror of getUserHomeDir(): a per-user home, never the workspace.
+  /^(?:path\.)?join\(\s*userHomeDir\(\s*env\s*\)\s*,/,
 ];
 // Hook scripts that honor USERPROFILE/HOME mirror getGlobalOmcConfigCandidates()
 // and resolve the home directory into a local `home` first. Accept that name

@@ -10,8 +10,9 @@
 5. [Task List](#task-list)
 6. [Team Task Escalation Marker](#team-task-escalation-marker)
 7. [Provider Session Slots and the Pool Hold](#provider-session-slots-and-the-pool-hold)
-8. [Sandbox Snapshots and Forks](#sandbox-snapshots-and-forks)
-9. [Effect Journal](#effect-journal)
+8. [PR Fleet](#pr-fleet)
+9. [Sandbox Snapshots and Forks](#sandbox-snapshots-and-forks)
+10. [Effect Journal](#effect-journal)
 
 ---
 
@@ -422,48 +423,6 @@ const entries = await readLedger(path);
 - Cells starting with a formula character are `'`-prefixed; tabs/newlines flatten; append-only, history is never rewritten
 - Vocabulary credit: pstack orch ledger (see docs/CREDITS.md)
 
-## Local Voice Conversation
-
-Read assistant replies aloud, speak requests into a tmux pane, and start a turn with a wake word. Everything is off by default. `OMC_VOICE=1` turns on the voice feature.
-
-### Commands
-
-- `omc voice status`: switch, engine, chosen voice.
-- `omc voice list [limit]`: up to 50 voices, 12 by default.
-- `omc voice listen [--pane <id>]`: records one utterance and types its text into the pane (`TMUX_PANE` by default) with Enter. The pane must run Claude Code: the text is typed into it, and a shell pane would run it as a command. The stop phrase (`voice.stopPhrase`, default `stop`) only interrupts speech.
-- `omc voice wake get|set <words...>`: trigger words, default `hey omc`; at most 32, 64 characters each.
-- `omc voice wake run [--pane <id>]`: runs `OMC_VOICE_WAKE_CMD`; a detector line that contains a trigger (lower case, after normalization) runs one `listen` turn. Other lines start nothing, and a line that arrives during a turn is dropped. A failed turn is printed at once and the detector keeps running. SIGINT, SIGTERM or SIGHUP to omc ends the detector. A detector ended by a signal is reported by that signal's name.
-- Hands-free needs SoX (`rec`) or `OMC_VOICE_REC_CMD`. Without them the ffmpeg fallback waits for ENTER on the terminal, so a wake turn does not start by itself.
-- `omc voice set <id|name|part of a name>`: saves `voice.voiceId` to `.omc-config.json`. An existing file is written in place, so a symbolic link to it stays a link. The saved voice is shown by `omc voice status`; the speech engine does not receive it until the speech hook lands.
-
-### Variables
-
-| Variable | Default | Behavior |
-|----------|---------|----------|
-| `OMC_VOICE` | off | `1` turns the voice feature on. It reads the reply of a Stop aloud, except the Stops that the guards before the speech step end (context limit, critical context, user abort, auth error, scheduled wakeup, pending background work); those replies are not spoken. Read in `scripts/lib/voice-speak.mjs`. Only the plugin hook speaks: the standalone `persistent-mode.mjs` copy that the installer puts in `templates/hooks` has no voice code and stays silent. `omc voice status` also prints the switch. It also adds a spoken-request note to prompts within 60 seconds of a spoken request, read by `scripts/keyword-detector.mjs`. The marker and the speech record are shared by all sessions of the state directory: the first prompt, in any session, that reaches the hook within 60 seconds takes the note and stops the speech, so with several Claude sessions open the note can land in another session than the one that heard the request. |
-| `OMC_VOICE_LANG` | `en` | Language for the speech text (`en` or `pl`). |
-| `OMC_VOICE_REWRITE` | deterministic | `model` rewrites the reply with `claude -p --model haiku`; any failure or 8 seconds falls back to the deterministic text. |
-| `OMC_VOICE_TTS_CMD` | platform engine | Argv template that speaks a reply, with `{text_path}` and `{voice}` (the `voice.voiceId` from `omc voice set`); run without a shell. Default: `say` on macOS, `espeak-ng` on Linux. A template with `{audio_path}` is refused with a message that names `OMC_VOICE_TTS_WAV_CMD`. |
-| `OMC_VOICE_TTS_WAV_CMD` | off; unset, the platform file form (`say -o` on macOS, `espeak-ng -w` on Linux) | Argv template that writes a WAV file, for Telegram voice notes only, with `{text_path}`, `{audio_path}` (the file to write) and `{voice}`; run without a shell. It must contain `{audio_path}`. |
-| `OMC_VOICE_LIST_CMD` | platform list | Prints one voice per line: `id<TAB>name`. |
-| `OMC_VOICE_REC_CMD` | SoX `rec`, else ffmpeg | Argv template with `{audio_path}`; runs until it exits. |
-| `OMC_VOICE_STT_CMD` | none | Argv template with `{audio_path}`; prints the text on stdout. |
-| `OMC_VOICE_STT_URL` | none | OpenAI-compatible `/v1/audio/transcriptions` endpoint. |
-| `OMC_VOICE_STT_KEY` | none | Bearer token for `OMC_VOICE_STT_URL`. Never printed. |
-| `OMC_VOICE_WAKE_CMD` | none | Your detector process. It gets `OMC_VOICE_WAKE_TRIGGERS` (JSON) and prints one line per detection. The line must contain a trigger as a substring (after lower-casing and space normalization): a line with `hey_omc` or with no trigger does not start a turn, and a banner that repeats a trigger starts one. Print the matched trigger text. |
-| `OMC_VOICE_TELEGRAM` | off | `1` transcribes Telegram voice messages that reply to a registered session message and injects the text as `[voice] <text>`. Needs reply listening (`OMC_REPLY_ENABLED`), `ffmpeg` and a speech recognizer (`OMC_VOICE_STT_CMD` or `OMC_VOICE_STT_URL`). Messages over 120 seconds or 20 MB are dropped; a recognizer that takes over 60 seconds is abandoned. |
-| `OMC_VOICE_TELEGRAM_REPLY` | off | `1` sends a `session-idle` reply as a Telegram voice note (OGG/Opus, replying to the text message) when the last voice message was delivered to this session within the previous 10 minutes. The voice note goes to the chat and bot of the `session-idle` Telegram config, only when that config is enabled. Needs `ffmpeg` and a file engine (`OMC_VOICE_TTS_WAV_CMD` or the platform default); without `ffmpeg` nothing is sent by voice, and the reason is written to `reply-listener.log` in the state directory. The voice note reads the same reply text as the text message, so it also needs `OMC_NOTIFY_LAST_REPLY=1`. |
-
-The speech engine runs without `OMC_*` variables and without credential variables: any name with `KEY`, `TOKEN`, `SECRET`, `PASSWORD` or `CREDENTIALS` as an underscore-delimited segment (`*_API_KEY`, `*_TOKEN`, `AWS_SECRET_ACCESS_KEY`, `AWS_ACCESS_KEY_ID`).
-Speech stops when a spoken request arrives, or on the stop phrase.
-
-### Implementation
-
-- Modules: `src/voice/` (`index.ts` barrel, `speech-text.ts`, `tts.ts`, `config.ts`, `voices.ts`, `stt.ts`, `record.ts`, `listen.ts`, `pending.ts`, `wake.ts`); CLI: `src/cli/commands/voice.ts`.
-- Hooks: the Stop path of `scripts/persistent-mode.mjs` calls `scripts/lib/voice-speak.mjs`, and the prompt hook of `scripts/keyword-detector.mjs` calls `scripts/lib/voice-pending.mjs`. They add no hook entry and load the compiled `dist/voice` modules only while `OMC_VOICE=1`.
-- Speech and wake need a built `dist/` (`npx tsc -p tsconfig.build.json`).
-- The model variant runs `claude` with no tools, no settings, no MCP servers, in an empty directory, and kills its whole process group on timeout or on an over-long reply.
-
 ## Jev Task-Size Configuration
 
 Optional environment variables to customize heavy-mode suppression in active task-size mode (`OMC_JEV=task-size:active`). By default, `keyword-detector.mjs` drops heavy modes (`ralph`, `autopilot`, `ralplan`) when Jev answers `small` with confidence ≥ 0.9 AND the classifier agrees or a size prefix is found. Slash commands at prompt start are never suppressed.
@@ -650,6 +609,62 @@ The `snapshot`, `fork`, `destroy`, `release` and `list` contract and its rules a
 - A nested git repository that is no declared submodule is `embedded_repository`: git stores it as a gitlink only, and a fork has no submodule declaration to materialize it, so the branch would hold an empty directory. The declarations are read from the snapshot tree (`git config --blob <tree>:.gitmodules`), so a sparse checkout that leaves `.gitmodules` out of the working tree still recognizes its modules.
 - The sandbox directory and the registry directory are left out of every snapshot, so a fork never restores another sandbox's files into its branch.
 ---
+---
+
+## PR Fleet
+
+Registry of the PRs that babysit keeps moving, and escalation to a human when babysit stops on one (`src/features/pr-fleet/index.ts`). All GitHub access goes through the injected `gh` runner (`FleetContext.gh`), so the policy is testable without a network.
+
+### Configuration
+
+| Variable | Default | Behavior |
+|----------|---------|----------|
+| `OMC_FLEET` | off | The feature is on only when set to exactly `1` (`fleetEnabled(env)`). Recording and rearm refuse to run while `FleetContext.enabled` is false, before any `gh` call. |
+| `OMC_FLEET_MAX_ROUNDS` | `8` | Positive integer ceiling on recorded rounds before escalation (`readFleetSettings(env)`). Unset or empty takes the default; a malformed value throws `FleetError` instead of being guessed. |
+| `OMC_FLEET_AUTO_RELEASE_DAYS` | `3` | Positive number of days (fractions allowed) a stopped PR waits before `sweepFleetPrs` releases its `omc:takeover`; `omc:needs-human` stays. Unset or empty takes the default; a malformed value throws `FleetError` instead of being guessed. |
+
+### State
+
+The registry lives at `pr-fleet.json` in the OMC state directory passed as `FleetContext.stateDir` (normally `.omc/state/pr-fleet.json`) as `{ version: 1, prs: Record<string, FleetEntry> }`, keyed by `HOST/OWNER/REPO#pr` (`prKey`, with `github.com` as the default or `GH_HOST`-resolved host). The loader validates the registry and every entry with Zod and requires each registry key to equal `HOST/OWNER/REPO#pr` of its entry; a corrupt, non-object, array-shaped, incomplete or identity-mismatched registry throws `FleetError` rather than resetting or rewriting the round counts. Reads, changes and writes are serialized under a file lock and written atomically, so a concurrent `omc fleet` process does not lose entries.
+
+### API
+
+```typescript
+import {
+  FLEET_NEEDS_HUMAN_LABEL, // 'omc:needs-human'
+  FLEET_TAKEOVER_LABEL,    // 'omc:takeover'
+  NEEDS_HUMAN_MARKER,      // '<!-- omc-fleet needs-human -->'
+  FleetError,
+  fleetEnabled,
+  prKey,
+  readFleetSettings,
+  readFleetState,
+  recordFleetRound,
+  rearmFleetPr,
+} from './features/pr-fleet/index.js';
+
+const ctx: FleetContext = { stateDir, gh, settings: readFleetSettings(env), enabled: fleetEnabled(env), now: Date.now() };
+const entry = recordFleetRound(ctx, { repo: 'owner/repo', pr: 12, round: 1, verdict: 'progress' });
+const rearmed = rearmFleetPr(ctx, 'owner/repo', 12);
+```
+
+- `FleetVerdict` is one of `progress`, `waiting`, `ready`, `blocked`, `failed`; `blocked` and `failed` count toward the failure streak.
+- `FleetEntry` records `rounds`, `lastRound`, `lastVerdict`, `consecutiveFailures`, `takeover`, `generation` (a new id for each arm), `armedAt`, `needsHumanAt` (set before the escalation's `gh` calls), `escalationApplied` (true once the label and comment are done), `labelApplied` (the label reached GitHub, so its later removal is a rearm), `labelBaselineAt` (GitHub's time of the last needs-human label event before the stop's first add, or `null` when there was none; absent on entries written before it existed), `notifiedAt` (the comment that notified the stop; GitHub's time for an imported stop), `rearmPending` and `rearmIntentAt` (a rearm's intent, written before its label edits), `restoreTakeover` (a release's restore intent) and `releasedAt`.
+- `recordFleetRound(ctx, input)` validates the `RoundInput` with Zod before any `gh` call or state write (invalid values such as negative/non-integer rounds throw `FleetError`), finishes any persisted rearm intent first, takes the PR over on the first record (creates `omc:takeover` and `omc:needs-human` labels as needed, then adds `omc:takeover`), persists the round, and escalates once thresholds are met.
+- `rearmFleetPr(ctx, repo, pr)` clears an escalation after a person has looked at the PR: persists `rearmPending` and `rearmIntentAt` before editing labels, restores `omc:takeover` first and then removes `omc:needs-human` (a 404 is tolerated), resets `rounds` and `consecutiveFailures` to 0, clears `needsHumanAt`, `escalationApplied`, `labelApplied`, `notifiedAt`, `restoreTakeover` and `rearmPending`, and sets a new `generation` and `armedAt`. If a label edit fails or the process exits mid-rearm, a later `rearmFleetPr` or `recordFleetRound` finishes the pending rearm.
+
+### Escalation rules
+
+- Thresholds: after `OMC_FLEET_MAX_ROUNDS` records (default 8), or 3 consecutive `blocked`/`failed` rounds in a row; a non-failure verdict resets the streak.
+- Escalation adds `omc:needs-human` and posts one comment carrying `<!-- omc-fleet needs-human -->` and `<!-- omc-fleet escalation:<generation> -->`. A comment carrying the current generation's escalation marker counts for the stop whatever its date. A retry also accepts a needs-human comment with no current-generation marker only when GitHub dates it at or after that stop's label, within a small clock tolerance, so an earlier stop's comment never notifies a later one.
+- The round and the stop (`needsHumanAt`, with `escalationApplied` false) are persisted under the registry lock before the `gh` calls and stay set independently of later verdicts, so a failed or interrupted escalation retries on the next record even if the failure streak resets. `escalationApplied` is set only once the label and comment effects complete.
+- Before a stop's first label add, its `labelBaselineAt` is stored: GitHub's time of the last needs-human label event before that add. A retry keeps the stored value. A stop is dated only by a label event later than its baseline, so a label that an earlier stop left on the timeline never makes a new stop look rearmed. An entry without `labelBaselineAt` (written before the field existed) is never dated from the timeline: its stop is kept and its escalation is retried.
+- A per-PR effects lock serializes escalation and rearm GitHub calls across processes; concurrent records leave pending work to the lock holder, and a lock holding a complete payload from a dead owner is reaped immediately only once its tracked `gh` child process (published by `defaultGhRunner` to the lock's `.child` file with its PID and process-start identity) is also gone, is not a zombie, and does not have a confirmed mismatched start identity (an unavailable identity falls back to PID liveness), so a surviving child finishes before another process resumes and a reused PID cannot hold the lock. Incomplete payloads and in-flight child markers keep a 30 s grace period so a paused publisher is not preempted. `rearmFleetPr` waits for the same lock so an in-flight escalation cannot re-apply `omc:needs-human` after a rearm.
+- After a rearm, the new `generation` makes an earlier stop's marker comments stop counting, so the next escalation posts a fresh comment.
+- `listFleetPrs(ctx, repo)` lists the open PRs under `omc:takeover` with their `FleetPrState` (working, conflicting, ci-red, idle or needs-human). `sweepFleetPrs(ctx, repo)` releases at most `AUTO_RELEASE_LIMIT` (3) takeovers per run, of PRs whose stop is older than `OMC_FLEET_AUTO_RELEASE_DAYS`: it removes `omc:takeover`, keeps `omc:needs-human` and posts the `<!-- omc-fleet auto-release -->` comment. A pending rearm of a PR is finished before that PR's release is considered.
+
+---
+
 ## Effect Journal
 
 One record per protected effect key under `<stateDir>/effects/<scope>/<sha256(key)>.json`, written under a cross-process
@@ -681,6 +696,8 @@ effectRecordPath(stateDir, scope, key): string;
 no_change`. `intent` is written only by `beginEffect`. A terminal transition needs a receipt whose `decision` is that
 state, and a non-terminal state takes no receipt; `accepted`, `rejected` and `no_change` never change again, so a replay
 returns the stored decision and receipt.
+
+While one caller holds the accept fence of a record (`<record>.accept.lock`, beside the record file), another caller of the same key does not query the provider and does not move the record: it returns the stored outcome. While the accept runs on a dispatched record it returns `outcome_unknown`; while the record is still in intent it returns `outcome_unknown` with a message to retry. The fence is never taken from a live holder. A fence whose holder is gone (its PID is dead, or another process has taken the PID, judged by the start identity the fence records) is reclaimed after two provider rounds (the timeout plus the kill grace each). A taken PID cannot be told on Windows, where no start identity is recorded, nor on Linux across PID namespaces or with an unreadable namespace: there the live PID keeps the fence. That age is a heuristic, not a guarantee: only the parent ends the provider tree, so a detached provider child can still run after the fence is reclaimed.
 
 A scope is canonical lower case, matches `[a-z0-9][a-z0-9_-]*` (no dots, which Windows would strip) and is not a Win32
 device name (`con`, `nul`, `com1` and so on), so two scopes cannot share a directory on a case-insensitive filesystem.

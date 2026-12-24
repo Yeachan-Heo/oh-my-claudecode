@@ -16,6 +16,7 @@ import {
   readSnapshotBytes,
   recordedSince,
   sha256Hex,
+  unsafePageFilename,
 } from './history.js';
 import type { WikiPage } from './types.js';
 
@@ -121,8 +122,8 @@ function loadVersions(root: string, filename: string): Version[] {
 
   const current = readPage(root, filename);
   if (current) {
-    // The current version was recorded when the last replaced version was superseded.
-    const recordedAt = recordedSince(rows, current.frontmatter.created);
+    // The current version was recorded when the page was created or last updated, or when the last replaced version was superseded.
+    const recordedAt = recordedSince(rows, current.frontmatter.created, current.frontmatter.updated);
     versions.push({
       info: {
         revision: current.frontmatter.revision ?? 1,
@@ -218,14 +219,17 @@ export function readPastPage(
   return finish('value', selected, page, []);
 }
 
-/** Every page name in the wiki or with history, sorted. A page archived or withdrawn still counts. */
+/**
+ * Every page name in the wiki or with history, sorted. A page archived or withdrawn still counts. A name with path parts
+ * has no history directory, so it is skipped: one such file must not fail a read of every page.
+ */
 export function allPageFilenames(root: string): string[] {
   const names = new Set(listPages(root));
   const historyRoot = join(getWikiDir(root), HISTORY_DIR);
   if (existsSync(historyRoot)) {
     for (const slug of readdirSync(historyRoot)) names.add(filenameFromHistorySlug(slug));
   }
-  return [...names].sort();
+  return [...names].filter(filename => !unsafePageFilename(filename)).sort();
 }
 
 /** The pages that answer a value verdict at the given times; with includeInactive, withdrawn ones too. */
@@ -236,6 +240,11 @@ export function pagesAt(root: string, options: WikiTimeOptions, includeInactive 
     if ((read?.verdict === 'value' || read?.verdict === 'withdrawn') && read.page) pages.push(read.page);
   }
   return pages;
+}
+
+/** The pages whose text at these times the history no longer keeps: a search or a list cannot read them. */
+export function notRetainedAt(root: string, options: WikiTimeOptions): string[] {
+  return allPageFilenames(root).filter(filename => readPastPage(root, filename, options)?.verdict === 'not_retained');
 }
 
 /** The stored versions of a page, newest first, as wiki_history and `omc memory history` print them. */
