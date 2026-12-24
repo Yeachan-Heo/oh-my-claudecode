@@ -426,6 +426,10 @@
       "class": "public"
     },
     {
+      "name": "OMC_ENABLE_REVIEW_SUBMIT",
+      "class": "public"
+    },
+    {
       "name": "OMC_ENABLE_TOOLS",
       "class": "public"
     },
@@ -1406,7 +1410,19 @@
       "class": "public"
     },
     {
+      "name": "OMC_REVIEW_APPROACH_ROUNDS",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_REVIEW_NAV_GLOBS",
+      "class": "internal"
+    },
+    {
       "name": "OMC_REVIEW_NOTIFY",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_REVIEW_ROUNDS",
       "class": "internal"
     },
     {
@@ -2132,6 +2148,18 @@
     {
       "name": "OMC_WEBHOOK",
       "class": "internal"
+    },
+    {
+      "name": "OMC_WEB_SEARCH_ALLOW_PRIVATE",
+      "class": "public"
+    },
+    {
+      "name": "OMC_WEB_SEARCH_CACHE_MINUTES",
+      "class": "public"
+    },
+    {
+      "name": "OMC_WEB_SEARCH_PROVIDER",
+      "class": "public"
     },
     {
       "name": "OMC_WECOM_AGENT_ID",

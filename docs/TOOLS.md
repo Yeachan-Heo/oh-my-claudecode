@@ -43,6 +43,8 @@ Unlike skills that users invoke directly, tools are used internally by agents du
 - [Info](#info) — Harness state report `omc_info` (opt-in with `OMC_ENABLE_TOOLS=info`)
 - [Custom Tools](#custom-tools) — Tools from user files in the custom tool directories (opt-in with `OMC_ENABLE_TOOLS=custom`, standalone server only)
 - [Secrets](#secrets-opt-in-group-secrets) — Stored secrets kept out of the conversation (opt-in with `OMC_ENABLE_TOOLS=secrets`)
+- [Test Report](#test-report) — Vitest JSON report snapshots and bounded queries (opt-in with `OMC_ENABLE_TOOLS=testreport`)
+- [Web Search](#web-search) — Web search through a configured provider (opt-in with `OMC_ENABLE_TOOLS=web`)
 - [Disabling Tool Groups](#disabling-tool-groups) — Hide tool groups with `OMC_DISABLE_TOOLS`
 - [X](#x) — Reads an X page through the hosted x_search tool of xAI (opt-in with `OMC_ENABLE_TOOLS=x`)
 - [GitLab](#gitlab) — Reads and changes GitLab through the `glab` CLI (opt-in with `OMC_ENABLE_TOOLS=gitlab`)
@@ -1891,6 +1893,71 @@ A tool is registered only when a provider exists for its kind. Providers are set
 
 The provider order is the `model` argument of the call, then `primary`, then `fallbacks`; without any of them, every provider that has its settings is tried in the order `fal`, `command`. A failed attempt passes the job to the next provider, except `too_large`: an output over `maxMb` (16 by default) fails the job at once and records its location (the output URL, or the file a `command` wrote) and the limit in the job's `oversized` field, so no other provider pays for it. The output is written to `.omc/media/<job_id>.<ext>`. A poll or a download that fails with a network error, a timed-out request, HTTP 429 or 5xx is retried until the attempt's `timeoutMs`; a start is never retried, because it sends paid work; it waits for the time left until the attempt's `timeoutMs`, never less than 30 s. Any other 4xx ends the attempt at once. Each fal API request (a poll, the JSON of a reply) has its own 30 s window and is not cut to the time left of its attempt; a cancel has its own 30 s too. The start gets the whole window of its attempt instead, because it is paid and never retried. The timeout is decided after each reply, so a reply that arrives late is still used. A finished result gets its file download until the later of the attempt's timeout and 60 s after it finished; that download is not cut to its own 30 s window. A fal request still running at the timeout is cancelled through its `cancel_url` before the next provider starts; a failed cancel is recorded in the attempt. Each attempt records its error message, cut to 300 characters and without `FAL_KEY`, and its cancel error. A `music` timeout below 120 s is raised to 120 s. A `status` or `list` call never starts a request. `disableExternalLLM` refuses `generate`.
 
+## Test Report
+
+Imports a Vitest JSON report of the project and answers questions about it in bounded pages. Registered only when `OMC_ENABLE_TOOLS` names `testreport`. An import is stored as an immutable snapshot in `test-reports` under the OMC state root: the `.omc/` of the project, or `$OMC_STATE_DIR/<project>` when `OMC_STATE_DIR` is set. Queries read that snapshot, not the source file, so a later change to the report leaves the snapshot as it was.
+
+### Tools
+
+#### `test_report_import`
+
+Imports a report file of the project (`relativePath`, for example `reports/vitest.json`) and returns its `reportId`, a summary and the first failures. Importing the same bytes again returns the same `reportId`. Refused with an error code: a path outside the project or a symlink that points outside it (`PATH_OUTSIDE_WORKSPACE`), a file that is not a regular file (`INVALID_REPORT`), a file over 10 MiB or a report over 2000 files or 20000 assertions (`REPORT_TOO_LARGE`).
+
+Create the report with the Vitest JSON reporter:
+
+```bash
+npx vitest run --reporter=default --reporter=json --outputFile.json=reports/vitest.json
+```
+
+#### `test_report_query`
+
+Queries an imported report by its `reportId`. `query.kind` is one of:
+
+- `summary` — totals, the report's success flag and consistency warnings.
+- `list` — one page of `failures`, `assertions` or `file-errors` (`collection`), filtered by `text` (literal, searched in path, name and diagnostics) or `status`; `offset` and `limit` page it, and `limit` is at most 50 (default 25). `nextOffset` is `null` on the last page.
+- `detail` — the `path`, `title` or `diagnostics` (`field`) of one item (`itemId`, for example `f0:a1`), in fragments of up to 8000 characters; follow `nextOffset` until it is `null`.
+
+A result is at most 8000 bytes and has terminal escape sequences removed. Process exit status and run completeness are not part of a report, so every summary states them as unknown.
+
+```
+test_report_query(reportId="r1_…", query={kind: "list", collection: "failures", text: "timeout"})
+```
+
+---
+## Web Search
+
+Web search through one configured provider. The `web` group is opt-in: its tool is registered only when `OMC_ENABLE_TOOLS` names `web`.
+
+### Tools
+
+#### `web_search`
+
+Searches the web and returns a meta line, then one JSON line per row: `kind` (`results`, `answer` or `error`), `title`, `url`, `snippet` and `published` (a `YYYY-MM-DD` day). A row whose URL is not http or https is dropped. The results are untrusted web text: they are framed as untrusted data, and the whole reply stays within 12,000 bytes. The longest texts are cut first. Only when the URLs alone do not fit in 12,000 bytes are the last rows left out, and `truncated` is `true`.
+
+Parameters: `query` (required), `count` (1 to 20, default 10).
+
+### Providers
+
+`OMC_WEB_SEARCH_PROVIDER` names one provider, and only that one is tried. Without it, every provider whose key is set is tried in the priority order below, and the first answer wins. When all of them fail, the error of the first one is returned.
+
+| Provider | Priority | Environment |
+|----------|----------|-------------|
+| `brave` | 10 | `BRAVE_API_KEY` |
+| `perplexity` | 50 | `PERPLEXITY_API_KEY`, or `OPENROUTER_API_KEY` (an answer with citations) |
+| `exa` | 65 | `EXA_API_KEY` |
+| `tavily` | 70 | `TAVILY_API_KEY` |
+| `searxng` | 200 | `SEARXNG_BASE_URL` |
+
+### Environment Variables
+
+| Variable | Default | Description |
+|----------|---------|-------------|
+| `OMC_WEB_SEARCH_PROVIDER` | (unset) | One provider to use: `brave`, `perplexity`, `exa`, `tavily` or `searxng`. Only that provider is tried. |
+| `OMC_WEB_SEARCH_CACHE_MINUTES` | `15` | How long a successful search is kept, in whole minutes. `0` turns the cache off. |
+| `OMC_WEB_SEARCH_ALLOW_PRIVATE` | (unset) | `1` lets `SEARXNG_BASE_URL` point to a loopback or private address. |
+
+A provider key is read from the environment only. A key value never appears in a reply: the error text replaces it with `[redacted]`.
+
 ---
 
 ## Enabling Tool Groups
@@ -1942,12 +2009,16 @@ The standalone server sends one instructions line, `Opt-in tool groups on: sqlit
 | `secrets` | `secret_request`, `secret_list`, `secret_delete` |
 | `media` | `video_generate`, `music_generate` (only with a configured provider) |
 | `meetings` | `meetings` (also needs `OMC_MEETINGS=1`) |
+| `testreport` | `test_report_import`, `test_report_query` |
+| `web` | `web_search` |
 
 ### Review findings (`review`)
 
 #### `report_findings`
 
 Saves the findings of a code review in this session as typed data; the review verdict comes from the saved findings. The file belongs to the session: a later call replaces the whole list. The tool saves under the session id the server started in, which `/clear` does not change. After a `/clear`, pass `session` with the current session id; without it the reply names the id it saved under.
+
+Pass `headSha`, the full SHA (40 or 64 hexadecimal characters) of the reviewed commit (the pull request head for a pull request review). It is optional for saving; `omc review submit` publishes only a review that names the current head, and refuses one that names none or another. While `OMC_REVIEW_ROUNDS=1` is set it is required (for a review without a pull request, the output of `git rev-parse HEAD`), and the tool also takes `profile` (`docs-nav` or `full`) and the `direction` and `baseline` axes of each finding.
 
 ```
 report_findings(findings=[{severity: "HIGH", confidence: "HIGH", file: "src/auth.ts", line: 42, summary: "Token is not checked.", failureScenario: "A request without a token reaches the handler."}])
@@ -2074,6 +2145,9 @@ export OMC_DISABLE_TOOLS="lsp,python-repl,project-memory"
 | `ext` | the extension manager's tools and the tools of the servers it has enabled (registered with `OMC_EXT_MANAGER=1`) |
 | `info` | `omc_info` |
 | `media` | `media_frame` (registered only with `OMC_MEDIA_UNDERSTANDING=1`) |
+| `conflict` | `conflict_list`, `conflict_resolve` (opt-in group) |
+| `testreport` | `test_report_import`, `test_report_query` (opt-in group) |
+| `web` | `web_search` (opt-in group) |
 
 The opt-in groups of [Enabling Tool Groups](#enabling-tool-groups) accept the same names here, and this setting wins over `OMC_ENABLE_TOOLS`.
 

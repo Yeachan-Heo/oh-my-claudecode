@@ -35,6 +35,21 @@ Find what is actually wrong, ranked by severity, with enough detail to act on.
 - **Simplification** — code that could be deleted or collapsed
 - **Coverage** — behavior that ships untested
 
+## Rounds
+This section applies only when `omc review rounds status --pr <n>` prints a line starting with `PR <n>: round`. It prints `disabled` while `OMC_REVIEW_ROUNDS` is not 1, and a review without a pull request number cannot use it. When it does not apply, skip this section: the two-axis pass below stands as written.
+
+1. Classify before choosing a pass. Save the diff from the repository root with `git diff <base>...HEAD > <file>`, then run `omc review rounds classify --diff <file>`. `docs-nav` means one reviewer and one independent verification instead of the two axes; `full` means the two axes below.
+2. Call `report_findings` with `headSha` set to the pull request head SHA (required while the rounds are on: a call without it is an error) and `profile` set to the classify result. A profile saved for a head stays when a later call for that head omits it. Then run `omc review rounds record --pr <n> --artifact <review-id> --src-lines <n>` once for this review; `--src-lines` counts changed source lines, tests excluded. A review already recorded (same head, same findings) is refused and starts no round, unless it adds a profile to a round that has none, or sets docs-nav on a round recorded as full: then the recorded round takes the profile and its verdict. A round recorded as docs-nav keeps that profile. A review of a new head, or with different findings, is a new round.
+3. Publish only `publish`. List `deferred` with its tags. Add `approachNote`, when present, as an advisory paragraph and name it in the verdict line. The round's `verdict` is counted from `publish`: a round that defers anything is COMMENT at best, never APPROVE, and a deferred blocking finding does not make the round REQUEST CHANGES.
+4. For `omc review submit`, pass `--round` from `omc review rounds status --pr <n> --json`. Submit publishes the more cautious of the recorded round's verdict and the verdict of the findings the round publishes (REQUEST CHANGES, then COMMENT, then APPROVE), so a round never turns a non-APPROVE review into APPROVE. Once a round is recorded for the review, the saved review's own verdict is not used: it counts deferred findings, so a deferred blocking finding is never posted as REQUEST CHANGES. The status JSON lists each round with `publish`, `deferred`, `verdict` and `profile`. A clean `docs-nav` review is COMMENT, never APPROVE.
+5. After fixes, push the new head and review it again: that review is a new round with its own verdict. Outcomes reported on the same head do not change the recorded verdict.
+
+Axes, set only on CRITICAL and HIGH findings and only when the evidence settles them:
+- `direction`: `certifies-falsely` means the code reports a success that is not true; `fails-closed` means the code refuses or stops where it should go on.
+- `baseline`: `regression` means behavior that worked before now breaks; `new-surface` means behavior that had no prior version is added.
+
+At the critical floor, a blocking finding (HIGH confidence, not fixed) marked `fails-closed` and `new-surface` is deferred, not published.
+
 ## Two axes, run apart
 
 A substantial diff is reviewed as two parallel sub-agent passes, reported separately — never merged or cross-ranked, because a change can pass one axis and fail the other (standards-conforming but wrong behavior; faithful but convention-breaking):
@@ -71,7 +86,7 @@ Only when the invocation includes `--units`, and only for a change too large for
 - What was checked and found clean
 - Anything that could not be assessed
 
-If the `report_findings` tool is available, call it with the final findings (and again with outcomes after fixes); a failed call is reported and never changes the review. After a /clear, pass the `session` argument when the current session id is known: without it the call saves under the id the server started in, and the reply names that id.
+If the `report_findings` tool is available, call it with the final findings (and again with outcomes after fixes; that call repeats the same `headSha` and `profile`); a failed call is reported and never changes the review. Pass `headSha` with the full SHA (40 or 64 hexadecimal characters) of the commit reviewed (for a pull request, its head, as `git rev-parse HEAD` of that checkout gives it): `omc review submit` refuses a review that names another head, so after a new push repeat the review. While OMC_REVIEW_ROUNDS=1, `headSha` is required, also for a review without a pull request. After a /clear, pass the `session` argument when the current session id is known: without it the call saves under the id the server started in, and the reply names that id.
 
 ## Quality Gates
 

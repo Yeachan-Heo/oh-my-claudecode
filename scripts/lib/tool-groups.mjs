@@ -62,6 +62,8 @@ const DISABLE_TOOLS_GROUP_MAP = {
   'info': 'info',
   'ext': 'ext',
   'meetings': 'meetings',
+  'testreport': 'testreport',
+  'web': 'web',
   'tts': 'tts',
 };
 
@@ -101,6 +103,8 @@ const OPT_IN_GROUPS = [
   'info',
   'media',
   'meetings',
+  'testreport',
+  'web',
   'tts',
 ];
 

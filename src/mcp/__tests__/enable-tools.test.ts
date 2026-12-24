@@ -108,6 +108,8 @@ const BUDGET_BYTES: Record<string, number> = {
   info: 650,
   x: 700,
   gitlab: 3400,
+  testreport: 1900,
+  web: 900,
   // The group's built-in entries only (custom_tools_reload, 446 bytes with its destructive hint and its description): the user's
   // tools are read at start-up and are not part of the fixed budget.
   custom: 450,
@@ -200,6 +202,17 @@ describe('default registry', () => {
   it('hides project_memory_remove_directive when OMC_DISABLE_TOOLS names the memory-directives group too', () => {
     const names = buildAllTools({ OMC_ENABLE_TOOLS: 'memory-directives', OMC_DISABLE_TOOLS: 'memory-directives' }).map((tool) => tool.name);
     expect(names).not.toContain('project_memory_remove_directive');
+  });
+
+  it('registers web_search only when OMC_ENABLE_TOOLS names web', () => {
+    expect(buildAllTools({}).map((tool) => tool.name)).not.toContain('web_search');
+    const enabled = buildAllTools({ OMC_ENABLE_TOOLS: 'web' });
+    expect(enabled.filter((tool) => tool.category === 'web').map((tool) => tool.name)).toEqual(['web_search']);
+  });
+
+  it('registers no web tool when OMC_DISABLE_TOOLS names web too', () => {
+    const disabled = buildAllTools({ OMC_ENABLE_TOOLS: 'web', OMC_DISABLE_TOOLS: 'web' });
+    expect(disabled.filter((tool) => tool.category === 'web')).toEqual([]);
   });
 });
 

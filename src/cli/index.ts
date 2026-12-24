@@ -138,7 +138,7 @@ import { ralphthonCommand } from './commands/ralphthon.js';
 import { ultragoalCommand, ULTRAGOAL_HELP } from './commands/ultragoal.js';
 import { extragoalCommand, EXTRAGOAL_HELP } from './commands/extragoal.js';
 import { plansCommand, plansCommandEnabled } from './commands/plans.js';
-import { reviewCommand, REVIEW_HELP } from './commands/review.js';
+import { reviewCommand, reviewHelp } from './commands/review.js';
 import { planAttestCommand } from './commands/plan-attest.js';
 import { skillStatesCommand, SKILLS_HELP } from './commands/skill-states.js';
 import {
@@ -3344,7 +3344,7 @@ program
   .allowUnknownOption(true)
   .allowExcessArguments(true)
   .argument('[args...]', 'review subcommand arguments')
-  .addHelpText('after', `\n${REVIEW_HELP}`)
+  .addHelpText('after', `\n${reviewHelp()}`)
   .action(async (args: string[]) => {
     await reviewCommand(args);
   });
