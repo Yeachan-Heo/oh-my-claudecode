@@ -23,7 +23,7 @@ vi.mock('../../../team/cli-detection.js', async (importOriginal) => ({
 import { validateTeamConfig } from '../../../config/loader.js';
 import { doctorProvidersCommand } from '../doctor-providers.js';
 
-type Row = { provider: string; kind: string; status: string; auth: string; gateway?: string };
+type Row = { provider: string; kind: string; status: string; auth: string; gateway?: string; modelListed?: boolean | null };
 type Report = { providers: Row[]; fixes: string[] };
 
 // Fake provider CLI: a POSIX shell script on PATH, so the real probe runs against it.
@@ -32,6 +32,23 @@ function fakeCli(bin: string, name: string, body: string): void {
   writeFileSync(path, `#!/bin/sh\n${body}\n`, 'utf8');
   chmodSync(path, 0o755);
 }
+
+// Fake codex app-server: answers initialize, account/read and model/list (one model, gpt-5.5). STUB_MODE=silent never answers.
+const APP_SERVER_STUB = `#!${process.execPath}
+let buffer = '';
+process.stdin.setEncoding('utf8');
+process.stdin.on('data', (chunk) => {
+  buffer += chunk;
+  for (let end = buffer.indexOf('\\n'); end >= 0; end = buffer.indexOf('\\n')) {
+    const message = JSON.parse(buffer.slice(0, end));
+    buffer = buffer.slice(end + 1);
+    if (message.id === undefined || process.env.STUB_MODE === 'silent') continue;
+    const result = message.method === 'account/read' ? { account: { type: 'apiKey' }, requiresOpenaiAuth: true }
+      : message.method === 'model/list' ? { data: [{ id: 'gpt-5.5', model: 'gpt-5.5' }], nextCursor: null } : {};
+    process.stdout.write(JSON.stringify({ id: message.id, result }) + '\\n');
+  }
+});
+`;
 
 const savedEnv = { ...process.env };
 const isWindows = process.platform === 'win32';
@@ -92,6 +109,15 @@ describe.skipIf(isWindows)('omc doctor providers', () => {
     expect(logs.join('\n')).not.toContain('sk-test-123');
   });
 
+  it('leaves the codex modelListed field null when the codex CLI gives no model list', async () => {
+    process.env.OMC_CODEX_DISCOVERY = '1';
+    const code = await doctorProvidersCommand({ json: true });
+    const report = JSON.parse(logs.join('\n')) as Report;
+
+    expect(code).toBe(0);
+    expect(report.providers.find((p) => p.provider === 'codex')).toMatchObject({ kind: 'cli', modelListed: null });
+  });
+
   it('prints one header line and one row per provider in text mode', async () => {
     const code = await doctorProvidersCommand({ json: false });
     const text = logs.join('\n');
@@ -142,5 +168,68 @@ describe.skipIf(isWindows)('omc doctor providers', () => {
     expect(() =>
       validateTeamConfig({ team: { roleRouting: {}, providerBilling: { codex: 'free' } } } as unknown as PluginConfig),
     ).toThrow(/team\.providerBilling\.codex/);
+  });
+
+  describe('codex model list', () => {
+    const codexConfig = (model: string) => ({
+      team: { roleRouting: { planner: { provider: 'codex', model } }, providerMinVersions: { codex: '0.5.0' } },
+    });
+    const codexRow = (report: Report) => report.providers.find((p) => p.provider === 'codex');
+
+    beforeEach(() => {
+      writeFileSync(join(dir, 'bin', 'codex'), APP_SERVER_STUB, 'utf8');
+      chmodSync(join(dir, 'bin', 'codex'), 0o755);
+    });
+
+    it('asks codex for its model list only when OMC_CODEX_DISCOVERY=1', async () => {
+      mocks.loadConfig.mockReturnValue(codexConfig('gpt-5.5'));
+
+      await doctorProvidersCommand({ json: true });
+      expect(codexRow(JSON.parse(logs.join('\n')) as Report)).not.toHaveProperty('modelListed');
+
+      logs = [];
+      process.env.OMC_CODEX_DISCOVERY = '1';
+      await doctorProvidersCommand({ json: true });
+      expect(codexRow(JSON.parse(logs.join('\n')) as Report)).toMatchObject({ modelListed: true });
+    });
+
+    it('checks the routed codex model, in the row and in the text table', async () => {
+      process.env.OMC_CODEX_DISCOVERY = '1';
+      mocks.loadConfig.mockReturnValue(codexConfig('gpt-5.5'));
+
+      await doctorProvidersCommand({ json: false });
+      expect(logs.join('\n')).toMatch(/^codex\s.*gpt-5\.5 \(listed\)/m);
+    });
+
+    it('reports false for a routed codex model that the list does not name', async () => {
+      process.env.OMC_CODEX_DISCOVERY = '1';
+      mocks.loadConfig.mockReturnValue(codexConfig('gpt-6-preview'));
+
+      const code = await doctorProvidersCommand({ json: true });
+      expect(code).toBe(0);
+      expect(codexRow(JSON.parse(logs.join('\n')) as Report)).toMatchObject({ modelListed: false });
+    });
+
+    it('resolves a tier name in the routed codex model to the codex default, as the worker does', async () => {
+      process.env.OMC_CODEX_DISCOVERY = '1';
+      mocks.loadConfig.mockReturnValue({ ...codexConfig('HIGH'), externalModels: { defaults: { codexModel: 'gpt-5.5' } } });
+
+      await doctorProvidersCommand({ json: true });
+      expect(codexRow(JSON.parse(logs.join('\n')) as Report)).toMatchObject({ model: 'gpt-5.5', modelListed: true });
+    });
+
+    it('keeps the table and exit code 0 when codex never answers, and stops at the short limit', async () => {
+      process.env.OMC_CODEX_DISCOVERY = '1';
+      process.env.OMC_CODEX_DISCOVERY_TIMEOUT_MS = '300';
+      process.env.STUB_MODE = 'silent';
+      mocks.loadConfig.mockReturnValue(codexConfig('gpt-5.5'));
+
+      const started = Date.now();
+      const code = await doctorProvidersCommand({ json: false });
+
+      expect(code).toBe(0);
+      expect(Date.now() - started).toBeLessThan(3000);
+      expect(logs.join('\n')).toMatch(/^codex\s.*gpt-5\.5 \(no list\)/m);
+    });
   });
 });
