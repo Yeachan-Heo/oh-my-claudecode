@@ -199,6 +199,18 @@ export function anchoredOmcRootSync(directory) {
 }
 
 /**
+ * A project file under the .omc directory of one directory itself: a file the user or the repository owns there (a setting that is
+ * checked in), not state. It ignores OMC_STATE_DIR.
+ *
+ * @param {string} directory - Directory that holds .omc
+ * @param {...string} segments - Path segments below <directory>/.omc
+ * @returns {string}
+ */
+export function projectOwnOmcPath(directory, ...segments) {
+  return join(directory, '.omc', ...segments);
+}
+
+/**
  * A file under the .omc state directory of one project directory itself, not under its anchored root. Only a reader of a file that an
  * older version wrote at that place uses it (tool pruning restore); nothing writes through it.
  *
