@@ -20,7 +20,8 @@ export type NotificationEvent =
   | "escalation"
   | "compact-start"
   | "human-ask"
-  | "cron-output";
+  | "cron-output"
+  | "agent-stuck";
 
 /** Notification platform id: a built-in platform or an adapter registered under platforms/ */
 export type NotificationPlatform = string;
@@ -191,6 +192,8 @@ export interface NotificationConfig {
     "compact-start"?: EventNotificationConfig;
     "human-ask"?: EventNotificationConfig;
     "cron-output"?: EventNotificationConfig;
+    /** Sent only when explicitly enabled: a report_stuck call (OMC_REPORT_STUCK=1). */
+    "agent-stuck"?: EventNotificationConfig;
   };
 }
 
@@ -255,6 +258,8 @@ export interface NotificationPayload {
   agentType?: string;
   /** Output of a scheduled cron script (for cron-output events) */
   cronOutput?: string;
+  /** Category and detail of an agent-stuck event (report_stuck) */
+  stuckReport?: { category: string; detail: string };
   /** Captured tmux pane content (last N lines) */
   tmuxTail?: string;
   /** Max meaningful lines to display from tmux tail */

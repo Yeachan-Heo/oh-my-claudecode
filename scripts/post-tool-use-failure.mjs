@@ -20,6 +20,7 @@ import { blockedErrorHint } from './lib/page-recovery-hint.mjs';
 // Opt-in computer use (OMC_COMPUTER=1): the note after a failed call of the qwen-cua-driver tools.
 import { computerUseEnabled } from './lib/computer-use.mjs';
 import { computerFailureNote } from './computer-observe.mjs';
+import { reportStuckHint } from './lib/report-stuck-hint.mjs';
 import { loadSecretLiterals, maskedCallData } from './lib/secret-literals.mjs';
 import { unwrapSecretProxy } from './lib/secret-substitute.mjs';
 
@@ -597,7 +598,8 @@ async function main() {
         : { nudge: existingState.nudge_sent === 1, end: existingState.end_sent === 1 };
       if (series.newAttempt) { // a package member fires nothing (one attempt per model response)
         if (series.n >= finalThreshold() && !previous.end) { // final state fires once per series
-          steeringText = seriesEndStateText(toolName, series.n);
+          const stuckHint = reportStuckHint(); // a pointer to report_stuck, only with OMC_REPORT_STUCK=1
+          steeringText = seriesEndStateText(toolName, series.n) + (stuckHint ? `\n${stuckHint}` : '');
           seriesFlags = { nudge: true, end: true };
         } else if (series.n >= nudgeThreshold() && !previous.nudge && !previous.end) { // nudge fires once per series
           steeringText = seriesNudgeText(toolName, series.n);

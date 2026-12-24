@@ -546,6 +546,8 @@ const SESSION_EVENTS: ReadonlySet<NotificationEvent> = new Set([
   "human-ask",
   // A scheduled script's output is the reason the job exists; never dropped by verbosity.
   "cron-output",
+  // Like approval requests: sent only when the agent-stuck event is explicitly enabled, so it is never dropped by verbosity.
+  "agent-stuck",
 ]);
 
 /** Compaction events: switched on by isCompactionEventSwitchedOn, never by a verbosity level */

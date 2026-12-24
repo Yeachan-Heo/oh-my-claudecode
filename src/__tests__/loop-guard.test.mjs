@@ -341,3 +341,33 @@ describe('loop guard in PostToolUse (OMC_LOOP_GUARD=warn)', () => {
     expect(contextOf(outs[2]).split('[loop warning]')).toHaveLength(2);
   }, LONG);
 });
+
+describe('loop guard refusal names report_stuck only with OMC_REPORT_STUCK=1', () => {
+  it('the stop reason carries the line with the switch, and not without it', () => {
+    const env = { OMC_LOOP_GUARD: 'stop', OMC_LOOP_GUARD_STOP_AT: '2' };
+    const on = lane();
+    pre(on, { ...env, OMC_REPORT_STUCK: '1' }, 's1');
+    const refusedOn = pre(on, { ...env, OMC_REPORT_STUCK: '1' }, 's1');
+    expect(refused(refusedOn)).toBe(true);
+    expect(JSON.stringify(refusedOn)).toContain('If you are stuck, call report_stuck with a category.');
+    const off = lane();
+    pre(off, env, 's1');
+    const refusedOff = pre(off, env, 's1');
+    expect(refused(refusedOff)).toBe(true);
+    expect(JSON.stringify(refusedOff)).not.toContain('report_stuck');
+  }, LONG);
+
+  it('the warn note carries the line with the switch, and not without it', () => {
+    const env = { OMC_LOOP_GUARD: 'warn', OMC_LOOP_GUARD_WARN_AT: '2' };
+    const on = lane();
+    pre(on, { ...env, OMC_REPORT_STUCK: '1' }, 's1');
+    const noteOn = pre(on, { ...env, OMC_REPORT_STUCK: '1' }, 's1');
+    expect(contextOf(noteOn)).toContain('loop guard');
+    expect(contextOf(noteOn)).toContain('If you are stuck, call report_stuck with a category.');
+    const off = lane();
+    pre(off, env, 's1');
+    const noteOff = pre(off, env, 's1');
+    expect(contextOf(noteOff)).toContain('loop guard');
+    expect(contextOf(noteOff)).not.toContain('report_stuck');
+  }, LONG);
+});

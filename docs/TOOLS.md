@@ -47,6 +47,7 @@ Unlike skills that users invoke directly, tools are used internally by agents du
 - [Secrets](#secrets-opt-in-group-secrets) — Stored secrets kept out of the conversation (opt-in with `OMC_ENABLE_TOOLS=secrets`)
 - [Test Report](#test-report) — Vitest JSON report snapshots and bounded queries (opt-in with `OMC_ENABLE_TOOLS=testreport`)
 - [Web Search](#web-search) — Web search through a configured provider (opt-in with `OMC_ENABLE_TOOLS=web`)
+- [Stuck Report](#stuck-report) — Agent reports that it is stuck (opt-in with `OMC_REPORT_STUCK=1`)
 - [Disabling Tool Groups](#disabling-tool-groups) — Hide tool groups with `OMC_DISABLE_TOOLS`
 - [X](#x) — Reads an X page through the hosted x_search tool of xAI (opt-in with `OMC_ENABLE_TOOLS=x`)
 - [GitLab](#gitlab) — Reads and changes GitLab through the `glab` CLI (opt-in with `OMC_ENABLE_TOOLS=gitlab`)
@@ -1135,6 +1136,22 @@ wish_capture(wish_key="ux:menu", kind="question", text="Keep the side menu?", ev
 ```
 
 `omc wish list [--json]` shows the open wishes, `omc wish done <wish_key>` and `omc wish drop <wish_key>` close them. With `OMC_ATTENTION=1`, `omc attention` shows them in a `wishes` section that does not change the queue.
+
+---
+
+## Stuck Report
+
+An agent that is blocked and cannot make progress on its own calls `report_stuck`. Registered only when `OMC_REPORT_STUCK=1` is set when the MCP server starts. The standalone server (the one the plugin starts) and the in-process server (`createOmcSession()`) both take their tools from the same registry, so both register it. Without the switch the tool does not exist, and `OMC_DISABLE_TOOLS=stuck-report` hides it.
+
+Tool: `report_stuck`.
+
+Takes `category` (`looping`, `cannot_do_request`, `invalid_tool_or_credential`, `missing_context`, `repeated_tool_failure` or `task_failure`) and an optional `detail`: one factual sentence, cut to 300 characters at a word boundary. Answers `Recorded.` and appends one row to `<state root>/state/sessions/<session id>/stuck-reports.jsonl`. The session id comes from `OMC_SESSION_ID`; without it the row goes to `<state root>/state/stuck-reports.jsonl` with a `ppid` field (the process that started the server), and the owner notice names the session `unknown`. With `OMC_OFF_RECORD=1` and no session id no owner notice is sent (the row is still written). The report never changes the work or a decision.
+
+The owner is notified only when the `agent-stuck` event is enabled under `events` in the notification config (`{"events": {"agent-stuck": {"enabled": true}}}`); an enabled platform alone does not send it. The event is sent at every verbosity level, because it is explicit. At most one notice is sent per session and category per server process; later reports in that category are still recorded. No OMC command reads either `stuck-reports.jsonl` file; the owner reads them directly.
+
+```
+report_stuck(category="looping", detail="The same grep ran three times with no new result.")
+```
 
 ---
 
@@ -2399,6 +2416,7 @@ export OMC_DISABLE_TOOLS="lsp,python-repl,project-memory"
 | `deepinit` or `deepinit-manifest` | `deepinit_manifest` |
 | `wiki` | all `wiki_*` tools |
 | `task-list` | `task_list` |
+| `stuck-report` | `report_stuck` |
 | `agent-result` | `agent_result` |
 | `desktop` | `desktop_observe`, `desktop_act` (registered only with `OMC_DESKTOP=1`) |
 | `repo-map` | `repo_map` |
