@@ -5,7 +5,7 @@ level: 2
 ---
 
 <Purpose>
-Use this skill to compare generated UI screenshots against one or more reference images and return a strict JSON verdict that can drive the next edit iteration.
+Use this skill to compare generated UI screenshots against one or more reference images and return a strict JSON verdict that can drive the next edit iteration. For a full review against the A-to-J checklist, with two independent oracles and a verdict per item, use `visual-qa`.
 </Purpose>
 
 <Use_When>
@@ -75,3 +75,12 @@ When mismatch diagnosis is hard:
 </Example>
 
 Task: {{ARGUMENTS}}
+
+<!-- omc-native-guidance:playbooks:start -->
+## Bundled playbooks
+Catalog: `../map/playbooks/index.json` relative to this skill directory.
+- `--playbook visual-parity`: read `../map/playbooks/visual-parity.md` (native owner `visual-verdict`).
+Direct Skill invocations must inspect the invocation arguments. A bare `--playbook ID` or `--playbook=ID` selects exactly one listed recipe. Quoted or escaped flags, backtick spans, and text after a bare `--` remain literal task text.
+Read the selected resource as additional instructions before proceeding. Missing, unknown, conflicting, or wrong-owner selections are errors; do not fall back to the ordinary workflow. Without an explicit selector, keep the ordinary skill behavior.
+Selection does not execute a workflow, change state, grant permissions, or provide approval. Preserve the requested scope and any --review restriction.
+<!-- omc-native-guidance:playbooks:end -->

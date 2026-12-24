@@ -5,9 +5,9 @@
  * Handles server lifecycle, message buffering, and request/response matching.
  */
 import { spawn } from 'child_process';
-import { readFileSync, existsSync } from 'fs';
-import { resolve, dirname, parse, join } from 'path';
-import { pathToFileURL } from 'url';
+import { readFileSync, existsSync, realpathSync } from 'fs';
+import { basename, resolve, dirname, parse, join } from 'path';
+import { fileURLToPath, pathToFileURL } from 'url';
 import { resolveDevContainerContext, hostUriToContainerUri, containerUriToHostUri } from './devcontainer.js';
 import { getServerForFile, commandExists } from './servers.js';
 /** Decimal magnitude whose integrality can be decided from the text. */
@@ -64,9 +64,32 @@ export function getLspRequestTimeout(serverConfig, method, baseTimeout = DEFAULT
     }
     return baseTimeout;
 }
+/** Version the client sends with textDocument/didOpen. It never sends didChange. */
+const OPEN_DOCUMENT_VERSION = 1;
 /** Convert a file path to a valid file:// URI (cross-platform) */
 function fileUri(filePath) {
     return pathToFileURL(resolve(filePath)).href;
+}
+/**
+ * Key of a document in the client's bookkeeping. A symlink resolves to its real path, so one file has one key whichever
+ * path the caller used to reach it. The URI sent to the server is still fileUri(): it does not change.
+ */
+function documentKey(filePath) {
+    const absolute = resolve(filePath);
+    let real;
+    try {
+        real = realpathSync(absolute);
+    }
+    catch {
+        // Not on disk (any more): resolve the directory, so a link above the file still gives the key it had when it was open.
+        try {
+            real = join(realpathSync(dirname(absolute)), basename(absolute));
+        }
+        catch {
+            real = absolute;
+        }
+    }
+    return pathToFileURL(real).href;
 }
 /**
  * Normalize a URI for use as a diagnostics key.
@@ -115,8 +138,11 @@ export class LspClient {
     notificationTail = Promise.resolve();
     notificationGeneration = 0;
     notificationWaiterRejectors = new Set();
-    openDocuments = new Set();
+    // Open documents by document key, with the URI sent at didOpen: didClose must name that URI.
+    openDocuments = new Map();
     persistentDocuments = new Set();
+    // Text sent with didOpen, by document key. The server answers from this copy until the document is closed or reloaded.
+    openTexts = new Map();
     documentOpenPromises = new Map();
     documentOperationTails = new Map();
     documentQueueCancellation = createCancellationSignal();
@@ -175,7 +201,8 @@ export class LspClient {
             this.process = spawn(command, args, {
                 cwd: this.workspaceRoot,
                 stdio: ['pipe', 'pipe', 'pipe'],
-                shell: !this.devContainerContext && process.platform === 'win32'
+                shell: !this.devContainerContext && process.platform === 'win32',
+                windowsHide: true
             });
             const child = this.process;
             child.stdout?.on('data', (data) => {
@@ -657,35 +684,48 @@ export class LspClient {
         await this.notifyWithBackpressure('initialized', {});
         this.assertCurrentConnection(child, connectionGeneration);
     }
+    /** Host-side workspace root this client was started for. */
+    get rootDirectory() {
+        return this.workspaceRoot;
+    }
+    /** Text the server read at didOpen, or undefined when the document is not open. */
+    getOpenDocumentText(filePath) {
+        return this.openTexts.get(documentKey(filePath));
+    }
+    /** The URI of a document as the server knows it: the URI it was opened with, or fileUri() when it is not open. */
+    openedUri(filePath) {
+        return this.openDocuments.get(documentKey(filePath)) ?? fileUri(filePath);
+    }
     /**
      * Open a document for editing
      */
     async openDocument(filePath) {
-        const hostUri = fileUri(filePath);
-        await this.queueDocumentOperation(hostUri, async () => {
+        const key = documentKey(filePath);
+        await this.queueDocumentOperation(key, async () => {
             await this.ensureDocumentOpen(filePath);
-            this.persistentDocuments.add(hostUri);
+            this.persistentDocuments.add(key);
         });
     }
     async ensureDocumentOpen(filePath) {
-        const hostUri = fileUri(filePath);
-        if (this.openDocuments.has(hostUri))
+        const key = documentKey(filePath);
+        if (this.openDocuments.has(key))
             return;
-        const pending = this.documentOpenPromises.get(hostUri);
+        const pending = this.documentOpenPromises.get(key);
         if (pending)
             return pending;
-        const opening = this.performDocumentOpen(filePath, hostUri).finally(() => {
-            if (this.documentOpenPromises.get(hostUri) === opening) {
-                this.documentOpenPromises.delete(hostUri);
+        const opening = this.performDocumentOpen(filePath, key).finally(() => {
+            if (this.documentOpenPromises.get(key) === opening) {
+                this.documentOpenPromises.delete(key);
             }
         });
-        this.documentOpenPromises.set(hostUri, opening);
+        this.documentOpenPromises.set(key, opening);
         return opening;
     }
-    async performDocumentOpen(filePath, hostUri) {
+    async performDocumentOpen(filePath, key) {
         this.throwIfTerminal();
         const child = this.process;
         const connectionGeneration = this.connectionGeneration;
+        const hostUri = fileUri(filePath);
         const uri = this.toServerUri(hostUri);
         if (!existsSync(filePath)) {
             throw new Error(`File not found: ${filePath}`);
@@ -699,12 +739,13 @@ export class LspClient {
             textDocument: {
                 uri,
                 languageId,
-                version: 1,
+                version: OPEN_DOCUMENT_VERSION,
                 text: content
             }
         });
         this.assertCurrentConnection(child, connectionGeneration);
-        this.openDocuments.add(hostUri);
+        this.openDocuments.set(key, hostUri);
+        this.openTexts.set(key, content);
         // Wait a bit for the server to process the document
         await new Promise(resolve => setTimeout(resolve, 100));
         this.assertCurrentConnection(child, connectionGeneration);
@@ -714,28 +755,43 @@ export class LspClient {
      * Close a document
      */
     async closeDocument(filePath) {
-        const hostUri = fileUri(filePath);
-        await this.queueDocumentOperation(hostUri, async () => {
-            this.persistentDocuments.delete(hostUri);
+        const key = documentKey(filePath);
+        await this.queueDocumentOperation(key, async () => {
+            this.persistentDocuments.delete(key);
             await this.closeTransientDocument(filePath);
         });
     }
     async closeTransientDocument(filePath) {
-        const hostUri = fileUri(filePath);
-        const uri = this.toServerUri(hostUri);
+        const key = documentKey(filePath);
+        const hostUri = this.openDocuments.get(key);
         const child = this.process;
         const connectionGeneration = this.connectionGeneration;
-        if (!this.openDocuments.has(hostUri))
+        if (hostUri === undefined)
             return;
         try {
             await this.notifyWithBackpressure('textDocument/didClose', {
-                textDocument: { uri }
+                textDocument: { uri: this.toServerUri(hostUri) }
             });
         }
         finally {
             if (this.isCurrentConnection(child, connectionGeneration)) {
-                this.openDocuments.delete(hostUri);
+                this.openDocuments.delete(key);
+                this.openTexts.delete(key);
             }
+        }
+    }
+    /**
+     * Read every open document from disk again. Positions the server answers with come from its copy of a document, so a
+     * file edited since it was opened must be reloaded before those positions are used to write the file.
+     */
+    async reloadOpenDocuments() {
+        for (const [key, hostUri] of [...this.openDocuments]) {
+            const filePath = fileURLToPath(hostUri);
+            await this.queueDocumentOperation(key, async () => {
+                await this.closeTransientDocument(filePath);
+                if (existsSync(filePath))
+                    await this.ensureDocumentOpen(filePath);
+            });
         }
     }
     /**
@@ -744,30 +800,30 @@ export class LspClient {
      * operation cannot close the document while another is still using it.
      */
     async withOpenDocument(filePath, operation) {
-        const hostUri = fileUri(filePath);
+        const key = documentKey(filePath);
         const connectionGeneration = this.connectionGeneration;
-        return this.queueDocumentOperation(hostUri, async () => {
+        return this.queueDocumentOperation(key, async () => {
             try {
                 await this.ensureDocumentOpen(filePath);
                 return await operation();
             }
             finally {
-                if (this.connectionGeneration === connectionGeneration && !this.persistentDocuments.has(hostUri)) {
+                if (this.connectionGeneration === connectionGeneration && !this.persistentDocuments.has(key)) {
                     await this.closeTransientDocument(filePath);
                 }
             }
         });
     }
-    async queueDocumentOperation(hostUri, operation) {
+    async queueDocumentOperation(key, operation) {
         const connectionGeneration = this.connectionGeneration;
         const cancellation = this.documentQueueCancellation.promise;
-        const previous = this.documentOperationTails.get(hostUri) ?? Promise.resolve();
+        const previous = this.documentOperationTails.get(key) ?? Promise.resolve();
         let release;
         const current = new Promise((resolveCurrent) => {
             release = resolveCurrent;
         });
         const tail = previous.catch(() => undefined).then(() => current);
-        this.documentOperationTails.set(hostUri, tail);
+        this.documentOperationTails.set(key, tail);
         const predecessorCompleted = await Promise.race([
             previous.then(() => true, () => true),
             cancellation.then(() => false)
@@ -781,8 +837,8 @@ export class LspClient {
         }
         finally {
             release();
-            if (this.documentOperationTails.get(hostUri) === tail) {
-                this.documentOperationTails.delete(hostUri);
+            if (this.documentOperationTails.get(key) === tail) {
+                this.documentOperationTails.delete(key);
             }
         }
     }
@@ -839,7 +895,7 @@ export class LspClient {
      */
     async prepareDocument(filePath) {
         await this.openDocument(filePath);
-        return this.toServerUri(fileUri(filePath));
+        return this.toServerUri(this.openedUri(filePath));
     }
     // LSP Request Methods
     /**
@@ -897,7 +953,7 @@ export class LspClient {
      * Get diagnostics for a file
      */
     getDiagnostics(filePath) {
-        const uri = fileUri(filePath);
+        const uri = this.openedUri(filePath);
         return this.diagnostics.get(uriKey(uri)) || [];
     }
     /**
@@ -914,7 +970,7 @@ export class LspClient {
      * Only call when supportsPullDiagnostics is true.
      */
     async pullDiagnostics(filePath) {
-        const uri = this.toServerUri(fileUri(filePath));
+        const uri = this.toServerUri(this.openedUri(filePath));
         const result = await this.request('textDocument/diagnostic', { textDocument: { uri } });
         return ((result?.items) || []).map((d) => ({
             range: d.range,
@@ -931,7 +987,7 @@ export class LspClient {
      * This replaces fixed-delay sleeps with a notification-driven approach.
      */
     waitForDiagnostics(filePath, timeoutMs = 2000) {
-        const uri = fileUri(filePath);
+        const uri = this.openedUri(filePath);
         const key = uriKey(uri);
         try {
             this.throwIfTerminal();
@@ -1441,4 +1497,3 @@ export const lspClientManager = globalWithLspClientManager[LSP_CLIENT_MANAGER_KE
 export async function disconnectAll() {
     return lspClientManager.disconnectAll();
 }
-//# sourceMappingURL=client.js.map

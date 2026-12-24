@@ -21,4 +21,3 @@ export const SECTION_KIND_RANK = {
     'workflow-delta': 6,
     'output-contract': 7,
 };
-//# sourceMappingURL=types.js.map

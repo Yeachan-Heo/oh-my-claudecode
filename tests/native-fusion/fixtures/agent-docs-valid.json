@@ -1,0 +1,31 @@
+{
+  "version": 1,
+  "attempt": 1,
+  "scope": ["AGENTS.md"],
+  "files": [{ "path": "AGENTS.md", "beforeBytes": 80, "afterBytes": 40 }],
+  "claims": [
+    {
+      "id": "require-id",
+      "path": "AGENTS.md",
+      "line": 1,
+      "text": "Every request must have an identifier.",
+      "kind": "enforceable",
+      "action": "remove",
+      "enforcement": {
+        "path": "tests/request-id.test.js",
+        "mechanism": "test",
+        "inspected": true,
+        "passing": { "command": "node --test tests/request-id.test.js", "exitCode": 0, "output": "Synthetic fixture: identifier accepted; 1 passed." },
+        "violation": { "command": "node --test tests/request-id.test.js", "exitCode": 1, "output": "Synthetic fixture: missing identifier rejected; 1 failed.", "description": "The same check rejects a request without an identifier." }
+      }
+    },
+    {
+      "id": "protect-secrets",
+      "path": "AGENTS.md",
+      "line": 2,
+      "text": "Keep credentials out of logs.",
+      "kind": "guardrail",
+      "action": "keep"
+    }
+  ]
+}

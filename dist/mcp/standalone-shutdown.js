@@ -65,4 +65,3 @@ export function registerStandaloneShutdownHandlers(options) {
     }
     return { shutdown };
 }
-//# sourceMappingURL=standalone-shutdown.js.map

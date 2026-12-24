@@ -21,4 +21,3 @@ export interface AgentsOverlayResult {
  * block. Returns an empty result when disabled or when the directory is absent.
  */
 export declare function buildAgentsOverlay(directory: string, options?: CodebaseMapOptions): AgentsOverlayResult;
-//# sourceMappingURL=agents-overlay.d.ts.map

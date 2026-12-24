@@ -84,4 +84,3 @@ export declare function isConsecutiveCanonicalShareMet(history: Array<{
     }>;
     reason: string;
 };
-//# sourceMappingURL=policy.d.ts.map

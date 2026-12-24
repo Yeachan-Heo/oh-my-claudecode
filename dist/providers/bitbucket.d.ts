@@ -10,4 +10,3 @@ export declare class BitbucketProvider implements GitProvider {
     checkAuth(): boolean;
     getRequiredCLI(): string | null;
 }
-//# sourceMappingURL=bitbucket.d.ts.map

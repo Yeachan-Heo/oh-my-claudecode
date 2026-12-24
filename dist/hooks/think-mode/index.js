@@ -16,18 +16,24 @@ export * from './types.js';
 const thinkModeState = new Map();
 /**
  * Clear think mode state for a session.
+ *
+ * @deprecated No replacement; removal in the next major.
  */
 export function clearThinkModeState(sessionId) {
     thinkModeState.delete(sessionId);
 }
 /**
  * Get the current think mode state for a session.
+ *
+ * @deprecated No replacement; removal in the next major.
  */
 export function getThinkModeState(sessionId) {
     return thinkModeState.get(sessionId);
 }
 /**
  * Check if think mode is active for a session.
+ *
+ * @deprecated No replacement; removal in the next major.
  */
 export function isThinkModeActive(sessionId) {
     const state = thinkModeState.get(sessionId);
@@ -36,6 +42,8 @@ export function isThinkModeActive(sessionId) {
 /**
  * Process a prompt for think mode keywords.
  * Returns the detected state.
+ *
+ * @deprecated No replacement; removal in the next major.
  */
 export function processThinkMode(sessionId, promptText) {
     const state = {
@@ -53,6 +61,8 @@ export function processThinkMode(sessionId, promptText) {
 }
 /**
  * Create the think mode hook for Claude Code integration.
+ *
+ * @deprecated No replacement; removal in the next major.
  */
 export function createThinkModeHook() {
     return {
@@ -126,12 +136,16 @@ export function createThinkModeHook() {
 /**
  * Simplified function to check if a prompt requests think mode.
  * For direct use without hook context.
+ *
+ * @deprecated No replacement; removal in the next major.
  */
 export function shouldActivateThinkMode(prompt) {
     return detectThinkKeyword(prompt);
 }
 /**
  * Check if ultrathink (highest reasoning) was requested.
+ *
+ * @deprecated No replacement; removal in the next major.
  */
 export function shouldActivateUltrathink(prompt) {
     return detectUltrathinkKeyword(prompt);
@@ -141,4 +155,3 @@ export function shouldActivateUltrathink(prompt) {
  * For direct use when manually configuring Claude API calls.
  */
 export { getClaudeThinkingConfig };
-//# sourceMappingURL=index.js.map

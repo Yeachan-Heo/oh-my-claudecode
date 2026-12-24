@@ -37,4 +37,3 @@ export const tracerAgent = {
     defaultModel: 'sonnet',
     metadata: TRACER_PROMPT_METADATA,
 };
-//# sourceMappingURL=tracer.js.map

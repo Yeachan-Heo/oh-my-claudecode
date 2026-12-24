@@ -491,4 +491,3 @@ export async function getLockStatus(sessionId) {
         ownedByUs,
     };
 }
-//# sourceMappingURL=session-lock.js.map

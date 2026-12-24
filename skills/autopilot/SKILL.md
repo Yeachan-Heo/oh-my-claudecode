@@ -33,7 +33,7 @@ Most non-trivial software tasks require coordinated phases: understanding requir
 - Parallel execution is used within phases where possible (Phase 2 and Phase 4)
 - QA cycles repeat up to 5 times; if the same error persists 3 times, stop and report the fundamental issue
 - Validation requires approval from all reviewers; rejected items get fixed and re-validated
-- Budget stop (opt-in): when `OMC_RUN_BUDGET_TOKENS` is set, compare session token spend against it at each phase boundary — the `trace_summary` MCP tool reports token usage. At 90% of budget, finish the current phase; at 100%, stop with a budget report, state preserved for resume. Budget exhaustion is a stop condition, not a failure.
+- Budget stop (opt-in): when `OMC_RUN_BUDGET_TOKENS` is set, compare session token spend against it at each phase boundary (with `OMC_BUDGET_ENFORCE=hard` the budget-gate hook denies tools at 100% instead) — the `trace_summary` MCP tool reports token usage. At 90% of budget, finish the current phase; at 100%, stop with a budget report, state preserved for resume. Budget exhaustion is a stop condition, not a failure.
 - Cancel with `/oh-my-claudecode:cancel` at any time; before terminal state cleanup, run the Phase 5 closeout, and preserve resumable progress artifacts
 </Execution_Policy>
 
@@ -99,7 +99,7 @@ V1 does not support `stageModels`, model routing, provider or role selection; in
    - Executor (Haiku): Simple tasks
    - Executor (Sonnet): Standard tasks
    - Executor (Opus): Complex tasks
-   - Run independent tasks in parallel
+   - Run independent tasks in parallel. Each parallel executor carries `verification: parent` and runs only its own diagnostics and tests; the build and the full test suite run once, in Phase 3.
 
 4. **Phase 3 - QA**: Cycle until all tests pass
    - Build, lint, test, fix failures
@@ -266,3 +266,12 @@ When autopilot detects a ralplan consensus plan (`.omc/plans/ralplan-*.md` or `.
 
 Autopilot starts directly at Phase 2 using executor agents and Ralph persistence.
 </Advanced>
+
+<!-- omc-native-guidance:playbooks:start -->
+## Bundled playbooks
+Catalog: `../map/playbooks/index.json` relative to this skill directory.
+- `--playbook autopilot-full`: read `../map/playbooks/autopilot-full.md` (native owner `autopilot`).
+Direct Skill invocations must inspect the invocation arguments. A bare `--playbook ID` or `--playbook=ID` selects exactly one listed recipe. Quoted or escaped flags, backtick spans, and text after a bare `--` remain literal task text.
+Read the selected resource as additional instructions before proceeding. Missing, unknown, conflicting, or wrong-owner selections are errors; do not fall back to the ordinary workflow. Without an explicit selector, keep the ordinary skill behavior.
+Selection does not execute a workflow, change state, grant permissions, or provide approval. Preserve the requested scope and any --review restriction.
+<!-- omc-native-guidance:playbooks:end -->

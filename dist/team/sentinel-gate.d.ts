@@ -20,4 +20,3 @@ export interface SentinelWaitResult extends SentinelGateResult {
 }
 export declare function checkSentinelReadiness(options?: SentinelReadinessOptions): SentinelGateResult;
 export declare function waitForSentinelReadiness(options?: SentinelWaitOptions): Promise<SentinelWaitResult>;
-//# sourceMappingURL=sentinel-gate.d.ts.map

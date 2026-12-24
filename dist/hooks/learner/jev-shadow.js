@@ -15,7 +15,8 @@ import { noulAnswerIsYes, recordJudgment } from '../jev/index.js';
 /**
  * Record the shadow comparison for one assistant message and return the
  * detection (twin in shadow/off mode, Jev-mapped in active mode). With no
- * TYPESAFE_API_KEY (or OMC_JEV not naming this point) the resolver
+ * TYPESAFE_API_KEY and no literal loopback endpoint (or OMC_JEV not naming
+ * this point) the resolver
  * short-circuits: zero HTTP calls, no logging, same detection. Jev errors
  * degrade inside the resolver and fall back to the twin.
  */
@@ -41,4 +42,3 @@ export function recordLearnerExtractionShadow(assistantMessage, userMessage, fet
         fetchFn,
     });
 }
-//# sourceMappingURL=jev-shadow.js.map

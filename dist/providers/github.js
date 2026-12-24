@@ -76,4 +76,3 @@ export class GitHubProvider {
         return 'gh';
     }
 }
-//# sourceMappingURL=github.js.map

@@ -17,4 +17,3 @@ export declare class GiteaProvider implements GitProvider {
     checkAuth(): boolean;
     getRequiredCLI(): string | null;
 }
-//# sourceMappingURL=gitea.d.ts.map

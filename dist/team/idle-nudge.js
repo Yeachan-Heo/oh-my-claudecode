@@ -171,4 +171,3 @@ export class NudgeTracker {
         return total;
     }
 }
-//# sourceMappingURL=idle-nudge.js.map

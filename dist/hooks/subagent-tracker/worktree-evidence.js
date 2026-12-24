@@ -368,4 +368,3 @@ export function buildDirtyWorktreeNotice(evidence, agentId, agentType) {
         `${evidence.worktreeRoot}. Preserve this worktree before destructive cleanup; ` +
         `OMC does not auto-commit agent work.`);
 }
-//# sourceMappingURL=worktree-evidence.js.map

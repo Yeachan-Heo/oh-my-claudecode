@@ -41,4 +41,3 @@ export declare function getAllServers(): Array<LspServerConfig & {
  * Get the appropriate server for a language
  */
 export declare function getServerForLanguage(language: string): LspServerConfig | null;
-//# sourceMappingURL=servers.d.ts.map

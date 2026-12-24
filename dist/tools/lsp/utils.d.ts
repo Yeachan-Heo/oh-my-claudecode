@@ -20,6 +20,10 @@ export declare function formatRange(range: Range): string;
  * Format a location for display
  */
 export declare function formatLocation(location: Location): string;
+export interface LocationFormatOptions {
+    /** One `## file` heading per file with the ranges under it */
+    grouped?: boolean;
+}
 /**
  * Format hover content
  */
@@ -27,7 +31,7 @@ export declare function formatHover(hover: Hover | null): string;
 /**
  * Format locations array
  */
-export declare function formatLocations(locations: Location | Location[] | null): string;
+export declare function formatLocations(locations: Location | Location[] | null, options?: LocationFormatOptions): string;
 /**
  * Format document symbols (hierarchical)
  */
@@ -35,7 +39,7 @@ export declare function formatDocumentSymbols(symbols: DocumentSymbol[] | Symbol
 /**
  * Format workspace symbols
  */
-export declare function formatWorkspaceSymbols(symbols: SymbolInformation[] | null): string;
+export declare function formatWorkspaceSymbols(symbols: SymbolInformation[] | null, options?: LocationFormatOptions): string;
 /**
  * Format diagnostics
  */
@@ -55,4 +59,3 @@ export declare function countEdits(edit: WorkspaceEdit | null): {
     files: number;
     edits: number;
 };
-//# sourceMappingURL=utils.d.ts.map

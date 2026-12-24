@@ -7,4 +7,3 @@
  */
 export * from './types.js';
 export { createBuiltinSkills, getBuiltinSkill, listBuiltinSkillNames } from './skills.js';
-//# sourceMappingURL=index.js.map

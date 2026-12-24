@@ -10,7 +10,6 @@ export interface SessionFrictionReportCommandOptions {
 interface LoggerLike {
     log: (message?: unknown) => void;
 }
-export declare function formatSessionFrictionReport(report: SessionFrictionReport): string;
+export declare function formatSessionFrictionReport(report: SessionFrictionReport, matchingSessions?: number): string;
 export declare function sessionFrictionReportCommand(options: SessionFrictionReportCommandOptions, logger?: LoggerLike): Promise<SessionFrictionReport>;
 export {};
-//# sourceMappingURL=session-friction-report.d.ts.map

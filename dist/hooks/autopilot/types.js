@@ -27,4 +27,3 @@ export const DEFAULT_CONFIG = {
     autoCommit: false,
     validationArchitects: ['functional', 'security', 'quality']
 };
-//# sourceMappingURL=types.js.map

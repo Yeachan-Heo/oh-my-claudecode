@@ -73,4 +73,3 @@ export function projectionDrift(composed, committed) {
     const union = a.length + b.length - common;
     return union === 0 ? 0 : 1 - common / union;
 }
-//# sourceMappingURL=metrics.js.map

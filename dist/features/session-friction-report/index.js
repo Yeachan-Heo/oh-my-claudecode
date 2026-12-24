@@ -1,12 +1,14 @@
 import { execFileSync } from 'child_process';
-import { createReadStream, existsSync, readdirSync, statSync } from 'fs';
-import { dirname, join, normalize, resolve } from 'path';
+import { createReadStream } from 'fs';
+import { basename, dirname, join, normalize, relative, resolve, sep } from 'path';
 import { createInterface } from 'readline';
-import { getOmcRoot, resolveToWorktreeRoot, validateSessionId, validateWorkingDirectory } from '../../lib/worktree-paths.js';
+import { resolveToWorktreeRoot, validateSessionId, validateWorkingDirectory } from '../../lib/worktree-paths.js';
+import { listJsonFiles, listSessionArtifacts, sessionIdentity } from '../session-artifacts.js';
+import { getSessionFile, uniqueSortedTargets } from '../session-targets.js';
 import { getClaudeConfigDir } from '../../utils/config-dir.js';
-import { encodeProjectPath } from '../../utils/encode-project-path.js';
+import { encodeProjectPath, isTruncatedProjectDirectory } from '../../utils/encode-project-path.js';
+import { CLAUDE_DEFAULT_CONTEXT_LIMIT } from '../../hooks/preemptive-compaction/constants.js';
 const DEFAULT_LIMIT = 10;
-const DEFAULT_CONTEXT_WINDOW = 200_000;
 const LARGE_MESSAGE_BYTES = 32 * 1024;
 const LARGE_LINE_BYTES = 16 * 1024;
 const ERROR_RATE_WARN = 0.2;
@@ -53,32 +55,6 @@ function getClaudeWorktreeParent(projectRoot) {
     const idx = normalizedRoot.indexOf(marker);
     return idx === -1 ? null : normalizedRoot.slice(0, idx) || null;
 }
-function listJsonFiles(rootDir) {
-    if (!existsSync(rootDir))
-        return [];
-    const files = [];
-    const stack = [rootDir];
-    while (stack.length > 0) {
-        const current = stack.pop();
-        let entries;
-        try {
-            entries = readdirSync(current, { withFileTypes: true });
-        }
-        catch {
-            continue;
-        }
-        for (const entry of entries) {
-            const fullPath = join(current, entry.name);
-            if (entry.isDirectory()) {
-                stack.push(fullPath);
-            }
-            else if (entry.isFile() && (entry.name.endsWith('.jsonl') || entry.name.endsWith('.json'))) {
-                files.push(fullPath);
-            }
-        }
-    }
-    return files;
-}
 function isWithinProject(projectPath, projectRoots) {
     if (!projectPath)
         return false;
@@ -102,36 +78,10 @@ function matchesProjectFilter(projectPath, projectFilter) {
         return false;
     return projectPath.toLowerCase().includes(projectFilter.toLowerCase());
 }
-function isOmcSource(sourceType) {
-    return sourceType === 'omc-session-summary' || sourceType === 'omc-session-replay';
-}
-function matchesProjectScope(sourceType, projectPath, projectFilter) {
-    if (!projectFilter || projectFilter === 'all')
-        return true;
-    if (!projectPath)
-        return isOmcSource(sourceType);
-    return matchesProjectFilter(projectPath, projectFilter);
-}
-function uniqueSortedTargets(targets) {
-    const seen = new Set();
-    return targets
-        .filter((target) => {
-        const key = `${target.sourceType}:${target.filePath}`;
-        if (seen.has(key))
-            return false;
-        seen.add(key);
-        return true;
-    })
-        .sort((a, b) => {
-        const aTime = existsSync(a.filePath) ? statSync(a.filePath).mtimeMs : 0;
-        const bTime = existsSync(b.filePath) ? statSync(b.filePath).mtimeMs : 0;
-        return bTime - aTime;
-    });
-}
 function buildTargets(projectRoot, projectRoots, scopeMode) {
     const claudeDir = getClaudeConfigDir();
     const targets = [];
-    if (scopeMode === 'all') {
+    if (scopeMode === 'all' || scopeMode === 'project') {
         for (const filePath of listJsonFiles(join(claudeDir, 'projects'))) {
             targets.push({ filePath, sourceType: 'project-transcript' });
         }
@@ -140,8 +90,8 @@ function buildTargets(projectRoot, projectRoots, scopeMode) {
         }
     }
     else {
-        for (const root of projectRoots) {
-            for (const filePath of listJsonFiles(join(claudeDir, 'projects', encodeProjectPath(root)))) {
+        for (const encodedRoot of new Set(projectRoots.map(encodeProjectPath))) {
+            for (const filePath of listJsonFiles(join(claudeDir, 'projects', encodedRoot))) {
                 targets.push({ filePath, sourceType: 'project-transcript' });
             }
         }
@@ -149,16 +99,7 @@ function buildTargets(projectRoot, projectRoots, scopeMode) {
             targets.push({ filePath, sourceType: 'legacy-transcript' });
         }
     }
-    const omcRoot = getOmcRoot(projectRoot);
-    for (const filePath of listJsonFiles(join(omcRoot, 'sessions'))) {
-        targets.push({ filePath, sourceType: 'omc-session-summary' });
-    }
-    for (const filePath of listJsonFiles(join(omcRoot, 'state'))) {
-        if (filePath.includes('agent-replay-') && filePath.endsWith('.jsonl')) {
-            targets.push({ filePath, sourceType: 'omc-session-replay' });
-        }
-    }
-    return uniqueSortedTargets(targets);
+    return targets.concat(listSessionArtifacts(projectRoot));
 }
 function byteLength(value) {
     if (value === undefined || value === null)
@@ -192,20 +133,6 @@ function isErrorResult(record) {
 function timestampOf(record) {
     for (const key of ['timestamp', 'started_at', 'ended_at']) {
         const value = record[key];
-        if (typeof value === 'string')
-            return value;
-    }
-    return undefined;
-}
-function sessionIdOf(record) {
-    for (const key of ['sessionId', 'session_id']) {
-        const value = record[key];
-        if (typeof value === 'string')
-            return value;
-    }
-    const message = record.message;
-    if (message && typeof message === 'object' && !Array.isArray(message)) {
-        const value = message.sessionId;
         if (typeof value === 'string')
             return value;
     }
@@ -258,13 +185,46 @@ function getStats(map, sessionId) {
     }
     return stats;
 }
-function updateContextEstimate(stats, record) {
-    const windowValue = typeof record.context_window === 'number' ? record.context_window : null;
-    const inputValue = typeof record.input_tokens === 'number' ? record.input_tokens : null;
-    if (windowValue && inputValue !== null) {
-        stats.contextWindowTokens = windowValue;
+function updateContextEstimate(stats, record, sidechain) {
+    // Subagents share the parent's sessionId but have their own context windows.
+    if (sidechain || record.isSidechain === true)
+        return;
+    // Try top-level input_tokens and context_window first (legacy format)
+    let inputValue = typeof record.input_tokens === 'number' ? record.input_tokens : null;
+    let windowValue = typeof record.context_window === 'number' ? record.context_window : null;
+    // If top-level tokens not found, read from message.usage (Claude Code format).
+    if (inputValue === null) {
+        const message = record.message;
+        if (message !== null && typeof message === 'object' && message !== undefined) {
+            const usage = message.usage;
+            if (usage !== null && typeof usage === 'object' && usage !== undefined) {
+                // With an advisor call the top-level fields are the sum of several model iterations, so the window is that of the last
+                // `message` iteration (as tools/diagnostics/compaction_window_drops.py reads it); otherwise the top-level fields.
+                const iterations = usage.iterations;
+                const lastMessage = Array.isArray(iterations)
+                    ? iterations.filter((item) => item !== null && typeof item === 'object' && item.type === 'message').at(-1)
+                    : undefined;
+                const usageRecord = lastMessage ?? usage;
+                const parts = [usageRecord.input_tokens, usageRecord.cache_read_input_tokens, usageRecord.cache_creation_input_tokens]
+                    .filter((value) => typeof value === 'number' && Number.isFinite(value) && value >= 0);
+                // A usage block without any input count (e.g. output_tokens only) says nothing about the context.
+                // A window of 0 is no measurement either (compaction_window_drops.py skips such a call): it must not replace the last estimate.
+                const window = parts.reduce((sum, value) => sum + value, 0);
+                if (window > 0)
+                    inputValue = window;
+            }
+        }
+    }
+    // Use CLAUDE_DEFAULT_CONTEXT_LIMIT as the window if not provided
+    if (windowValue === null) {
+        windowValue = CLAUDE_DEFAULT_CONTEXT_LIMIT;
+    }
+    if (inputValue !== null && windowValue !== null) {
         stats.inputTokens = inputValue;
-        stats.estimatedContextPercent = Math.round((inputValue / windowValue) * 100);
+        stats.contextWindowTokens = windowValue;
+        // Above the assumed window the real window is unknown (a 1M session without the env flag): no estimate,
+        // and an earlier record's percent must not stand for the latest one.
+        stats.estimatedContextPercent = inputValue <= windowValue ? Math.round((inputValue / windowValue) * 100) : null;
     }
 }
 function addSignal(signals, severity, code, message, evidence) {
@@ -310,10 +270,50 @@ function computeSignals(stats) {
     }
     return { score: Math.min(100, score), signals };
 }
+function recordSession(target, record, sessions, filters, fileMtime) {
+    const identity = sessionIdentity(target, record);
+    if (!identity)
+        return null;
+    const { sessionId, projectPath } = identity;
+    if (filters.sessionId && sessionId !== filters.sessionId)
+        return null;
+    const artifact = target.sourceType === 'omc-session-replay' || target.sourceType === 'omc-session-summary';
+    if (filters.projectRoots && (projectPath || artifact) && !isWithinProject(projectPath, filters.projectRoots))
+        return null;
+    if (!matchesProjectFilter(projectPath, filters.projectFilter))
+        return null;
+    const timestamp = timestampOf(record);
+    const entryEpoch = timestamp ? Date.parse(timestamp) : fileMtime;
+    if (filters.sinceEpoch && Number.isFinite(entryEpoch) && entryEpoch < filters.sinceEpoch)
+        return null;
+    const stats = getStats(sessions, sessionId);
+    stats.sources.add(target.sourceType);
+    if (projectPath && (record.cwd || !stats.projectPath))
+        stats.projectPath = projectPath;
+    updateTimeRange(stats, timestamp);
+    return { stats, timestamp };
+}
+function isIncidentalTranscript(target, projectFilter) {
+    if (!projectFilter)
+        return false;
+    if (target.sourceType === 'legacy-transcript')
+        return true;
+    if (target.sourceType !== 'project-transcript')
+        return false;
+    // Before open, the encoded project directory is the only available identity.
+    const projects = join(getClaudeConfigDir(), 'projects');
+    const [directory] = relative(projects, target.filePath).split(sep);
+    // The requested name may be in the omitted suffix.
+    if (isTruncatedProjectDirectory(directory))
+        return false;
+    return !matchesProjectFilter(directory, encodeProjectPath(projectFilter));
+}
 async function scanJsonlTarget(target, sessions, filters) {
-    const fileMtime = existsSync(target.filePath) ? statSync(target.filePath).mtimeMs : 0;
-    const reader = createInterface({ input: createReadStream(target.filePath, { encoding: 'utf-8' }), crlfDelay: Infinity });
+    const sidechainFile = basename(dirname(target.filePath)) === 'subagents';
+    const input = createReadStream(target.filePath, { encoding: 'utf-8' });
+    const reader = createInterface({ input, crlfDelay: Infinity });
     const lastTimestamps = new Map();
+    let matched = false;
     try {
         for await (const rawLine of reader) {
             if (!rawLine.trim())
@@ -325,26 +325,14 @@ async function scanJsonlTarget(target, sessions, filters) {
             catch {
                 continue;
             }
-            const sessionId = sessionIdOf(record);
-            if (!sessionId || (filters.sessionId && sessionId !== filters.sessionId))
+            const session = recordSession(target, record, sessions, filters, target.mtimeMs);
+            if (!session)
                 continue;
-            const projectPath = typeof record.cwd === 'string' ? record.cwd : undefined;
-            if (filters.projectRoots && filters.projectRoots.length > 0 && projectPath && !isWithinProject(projectPath, filters.projectRoots))
-                continue;
-            if (!matchesProjectScope(target.sourceType, projectPath, filters.projectFilter))
-                continue;
-            const timestamp = timestampOf(record);
-            const entryEpoch = timestamp ? Date.parse(timestamp) : fileMtime;
-            if (filters.sinceEpoch && Number.isFinite(entryEpoch) && entryEpoch < filters.sinceEpoch)
-                continue;
-            const stats = getStats(sessions, sessionId);
-            stats.sources.add(target.sourceType);
-            if (projectPath)
-                stats.projectPath = projectPath;
-            updateTimeRange(stats, timestamp);
-            updateIdleGap(stats, lastTimestamps.get(sessionId), timestamp);
+            matched = true;
+            const { stats, timestamp } = session;
+            updateIdleGap(stats, lastTimestamps.get(stats.sessionId), timestamp);
             if (timestamp)
-                lastTimestamps.set(sessionId, timestamp);
+                lastTimestamps.set(stats.sessionId, timestamp);
             const lineBytes = Buffer.byteLength(rawLine, 'utf-8');
             stats.transcriptBytes += lineBytes + 1;
             stats.transcriptLines += 1;
@@ -364,7 +352,7 @@ async function scanJsonlTarget(target, sessions, filters) {
             stats.toolResults += countToolResult(content);
             if (isErrorResult(record))
                 stats.errorResults += 1;
-            updateContextEstimate(stats, record);
+            updateContextEstimate(stats, record, sidechainFile);
             if (target.sourceType === 'omc-session-replay') {
                 stats.replayEvents += 1;
                 if (record.event === 'agent_start')
@@ -377,6 +365,11 @@ async function scanJsonlTarget(target, sessions, filters) {
                     stats.replayHooksFired += 1;
             }
         }
+    }
+    catch (error) {
+        // Never return partial results for a known match or mask processing errors.
+        if (error !== input.errored || matched || !isIncidentalTranscript(target, filters.projectFilter))
+            throw error;
     }
     finally {
         reader.close();
@@ -391,29 +384,18 @@ async function scanJsonTarget(target, sessions, filters) {
     catch {
         return;
     }
-    const sessionId = sessionIdOf(record);
-    if (!sessionId || (filters.sessionId && sessionId !== filters.sessionId))
+    const file = getSessionFile(target);
+    const session = recordSession(target, record, sessions, filters, file.mtimeMs);
+    if (!session)
         return;
-    const projectPath = typeof record.cwd === 'string' ? record.cwd : undefined;
-    if (filters.projectRoots && filters.projectRoots.length > 0 && projectPath && !isWithinProject(projectPath, filters.projectRoots))
-        return;
-    if (!matchesProjectScope(target.sourceType, projectPath, filters.projectFilter))
-        return;
-    const timestamp = timestampOf(record);
-    const fileMtime = existsSync(target.filePath) ? statSync(target.filePath).mtimeMs : 0;
-    const entryEpoch = timestamp ? Date.parse(timestamp) : fileMtime;
-    if (filters.sinceEpoch && Number.isFinite(entryEpoch) && entryEpoch < filters.sinceEpoch)
-        return;
-    const stats = getStats(sessions, sessionId);
-    stats.sources.add(target.sourceType);
-    if (projectPath)
-        stats.projectPath = projectPath;
-    updateTimeRange(stats, timestamp);
-    const bytes = existsSync(target.filePath) ? statSync(target.filePath).size : 0;
-    stats.transcriptBytes += bytes;
-    stats.transcriptLines += 1;
+    session.stats.transcriptBytes += file.size;
+    session.stats.transcriptLines += 1;
 }
 export async function generateSessionFrictionReport(rawOptions = {}) {
+    const { report } = await generateSessionFrictionReportWithMatchCount(rawOptions);
+    return report;
+}
+export async function generateSessionFrictionReportWithMatchCount(rawOptions) {
     if (rawOptions.sessionId)
         validateSessionId(rawOptions.sessionId);
     const limit = Math.max(1, rawOptions.limit ?? DEFAULT_LIMIT);
@@ -428,25 +410,29 @@ export async function generateSessionFrictionReport(rawOptions = {}) {
         .filter((value, index, arr) => Boolean(value) && arr.indexOf(value) === index);
     const targets = buildTargets(currentProjectRoot, projectRoots, scopeMode);
     const sessions = new Map();
-    for (const target of targets) {
-        const filters = {
-            sessionId: rawOptions.sessionId,
-            sinceEpoch,
-            projectFilter: scopeMode === 'project' ? rawOptions.project : undefined,
-            projectRoots: scopeMode === 'current' ? projectRoots : undefined,
-        };
-        if (target.filePath.endsWith('.json')) {
-            await scanJsonTarget(target, sessions, filters);
-        }
-        else {
-            await scanJsonlTarget(target, sessions, filters);
+    const filters = {
+        sessionId: rawOptions.sessionId,
+        sinceEpoch,
+        projectFilter: scopeMode === 'project' ? rawOptions.project : undefined,
+        projectRoots: scopeMode === 'current' ? projectRoots : undefined,
+    };
+    // A lone JSON file needs no sorting. Only read metadata after parsing succeeds.
+    if (targets.length === 1 && targets[0].filePath.endsWith('.json')) {
+        await scanJsonTarget(targets[0], sessions, filters);
+    }
+    else {
+        for (const target of uniqueSortedTargets(targets)) {
+            if (target.filePath.endsWith('.json')) {
+                await scanJsonTarget(target, sessions, filters);
+            }
+            else {
+                await scanJsonlTarget(target, sessions, filters);
+            }
         }
     }
+    const matchingSessions = sessions.size;
     const sessionReports = Array.from(sessions.values()).map((stats) => {
-        if (stats.estimatedContextPercent === null && stats.contextWindowTokens === null && stats.inputTokens === null) {
-            const approximatePercent = Math.round((stats.transcriptBytes / DEFAULT_CONTEXT_WINDOW) * 100);
-            stats.estimatedContextPercent = approximatePercent > 0 ? Math.min(100, approximatePercent) : null;
-        }
+        // With no token data, estimatedContextPercent remains null (no fallback to bytes)
         const { score, signals } = computeSignals(stats);
         return {
             ...stats,
@@ -463,7 +449,7 @@ export async function generateSessionFrictionReport(rawOptions = {}) {
     }).slice(0, limit);
     const criticalSignals = sessionReports.reduce((count, session) => count + session.signals.filter((signal) => signal.severity === 'critical').length, 0);
     const warningSignals = sessionReports.reduce((count, session) => count + session.signals.filter((signal) => signal.severity === 'warn').length, 0);
-    return {
+    const report = {
         generatedAt: new Date().toISOString(),
         scope: {
             mode: scopeMode,
@@ -487,5 +473,5 @@ export async function generateSessionFrictionReport(rawOptions = {}) {
         },
         sessions: sessionReports,
     };
+    return { report, matchingSessions };
 }
-//# sourceMappingURL=index.js.map

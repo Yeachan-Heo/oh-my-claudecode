@@ -154,4 +154,3 @@ export function withProcessIdentityFileLockSync(lockPath, fn) {
         }
     }
 }
-//# sourceMappingURL=process-identity-lock.js.map

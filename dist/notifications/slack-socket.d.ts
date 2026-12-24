@@ -239,4 +239,3 @@ export declare function addSlackReaction(botToken: string, channel: string, time
  */
 export declare function replySlackThread(botToken: string, channel: string, threadTs: string, text: string): Promise<void>;
 export {};
-//# sourceMappingURL=slack-socket.d.ts.map

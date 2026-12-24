@@ -91,4 +91,3 @@ export class GitLabProvider {
         return 'glab';
     }
 }
-//# sourceMappingURL=gitlab.js.map

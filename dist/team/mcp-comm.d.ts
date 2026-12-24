@@ -119,8 +119,3 @@ export interface QueueBroadcastParams {
     deps: MailboxSender;
 }
 export declare function queueBroadcastMailboxMessage(params: QueueBroadcastParams): Promise<DispatchOutcome[]>;
-export declare function waitForDispatchReceipt(teamName: string, requestId: string, cwd: string, options: {
-    timeoutMs: number;
-    pollMs?: number;
-}): Promise<TeamDispatchRequest | null>;
-//# sourceMappingURL=mcp-comm.d.ts.map

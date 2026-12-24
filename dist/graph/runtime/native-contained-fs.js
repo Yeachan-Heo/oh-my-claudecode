@@ -29,4 +29,3 @@ export function getNativeContainedFs() {
         directory = parent;
     }
 }
-//# sourceMappingURL=native-contained-fs.js.map

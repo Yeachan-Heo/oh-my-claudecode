@@ -64,4 +64,3 @@ detectStalePrd, formatStalePrdWarning, getSessionEndStalePrdWarning,
 reconcileStalePrd, reconcileStalePrdForStartup, runObservableCheck, 
 // Constants
 PRD_RECONCILIATION_AUDIT_FILENAME, DEFAULT_STALE_PRD_AFTER_MS } from './stale-prd.js';
-//# sourceMappingURL=index.js.map

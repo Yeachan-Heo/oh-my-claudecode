@@ -105,4 +105,3 @@ export declare function transitionToFailed(directory: string, error: string, ses
  * Get a prompt for Claude to execute the transition
  */
 export declare function getTransitionPrompt(fromPhase: string, toPhase: string): string;
-//# sourceMappingURL=state.d.ts.map

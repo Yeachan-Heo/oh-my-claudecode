@@ -11,4 +11,3 @@ import { Command } from 'commander';
  *   omc graph run <descriptorPath> [--runs-root <dir>]
  */
 export declare function graphCommand(): Command;
-//# sourceMappingURL=graph.d.ts.map

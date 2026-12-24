@@ -75,8 +75,188 @@ resolve_active_plugin_root() {
     done
   }
 
+  runtime_cache_choice() {
+    local cache_dir="$1" loaded_root="$2" allow_empty="${3:-0}"
+    node - "$cache_dir" "$loaded_root" "$allow_empty" <<'NODE'
+const fs = require('node:fs');
+const path = require('node:path');
+const [cacheDir, loadedRoot, allowEmpty] = process.argv.slice(2);
+const parse = (value) => {
+  if (typeof value !== 'string') return null;
+  const match = value.trim().match(/^v?(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$/);
+  if (!match) return null;
+  return { core: match.slice(1, 4).map(Number), pre: match[4] ? match[4].split('.') : [] };
+};
+const compare = (a, b) => {
+  const pa = parse(a); const pb = parse(b);
+  if (!pa || !pb) return 0;
+  for (let i = 0; i < 3; i += 1) if (pa.core[i] !== pb.core[i]) return pa.core[i] - pb.core[i];
+  if (!pa.pre.length || !pb.pre.length) return pb.pre.length - pa.pre.length;
+  for (let i = 0; i < Math.max(pa.pre.length, pb.pre.length); i += 1) {
+    const x = pa.pre[i]; const y = pb.pre[i];
+    if (x === undefined) return -1;
+    if (y === undefined) return 1;
+    if (x === y) continue;
+    const xn = /^\d+$/.test(x); const yn = /^\d+$/.test(y);
+    if (xn && yn) return Number(x) - Number(y);
+    if (xn !== yn) return xn ? -1 : 1;
+    return x.localeCompare(y);
+  }
+  return 0;
+};
+const readJson = (file) => {
+  if (!fs.statSync(file).isFile()) throw 0;
+  return JSON.parse(fs.readFileSync(file, 'utf8'));
+};
+let latest = '';
+try {
+  const names = fs.readdirSync(cacheDir)
+    .filter((name) => /^\d+\.\d+\.\d+(?:-[A-Za-z0-9.-]+)?$/.test(name))
+    .filter((name) => {
+      try { return readJson(path.join(cacheDir, name, 'package.json')).version === name; } catch { return false; }
+    })
+    .sort(compare);
+  latest = names.length ? names[names.length - 1] : '';
+} catch {}
+if (!latest && allowEmpty === '1') process.exit(0);
+let loaded = '';
+try { loaded = readJson(path.join(loadedRoot, 'package.json')).version || ''; } catch {}
+if (latest && (!loaded || compare(latest, loaded) > 0)) process.stdout.write(path.join(cacheDir, latest));
+else if (loaded) process.stdout.write(loadedRoot);
+else process.exitCode = 1;
+NODE
+  }
+
+  rootless_cache_choice() {
+    local cache_config_dir="$1"
+    node - "$cache_config_dir" <<'NODE'
+const fs = require('node:fs');
+const path = require('node:path');
+const [configDir] = process.argv.slice(2);
+const OMC_IDS = ['oh-my-claudecode@omc', 'oh-my-claudecode', 'oh-my-claudecode@oh-my-claudecode'];
+const marketplaceOf = (id) => {
+  const lower = id.toLowerCase();
+  return lower.includes('@') ? lower.slice(lower.indexOf('@') + 1) : 'omc';
+};
+const parse = (value) => {
+  if (typeof value !== 'string') return null;
+  const match = value.trim().match(/^v?(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$/);
+  if (!match) return null;
+  return { core: match.slice(1, 4).map(Number), pre: match[4] ? match[4].split('.') : [] };
+};
+const compare = (a, b) => {
+  const pa = parse(a); const pb = parse(b);
+  if (!pa || !pb) return 0;
+  for (let i = 0; i < 3; i += 1) if (pa.core[i] !== pb.core[i]) return pa.core[i] - pb.core[i];
+  if (!pa.pre.length || !pb.pre.length) return pb.pre.length - pa.pre.length;
+  for (let i = 0; i < Math.max(pa.pre.length, pb.pre.length); i += 1) {
+    const x = pa.pre[i]; const y = pb.pre[i];
+    if (x === undefined) return -1;
+    if (y === undefined) return 1;
+    if (x === y) continue;
+    const xn = /^\d+$/.test(x); const yn = /^\d+$/.test(y);
+    if (xn && yn) return Number(x) - Number(y);
+    if (xn !== yn) return xn ? -1 : 1;
+    return x.localeCompare(y);
+  }
+  return 0;
+};
+const readJson = (file) => {
+  if (!fs.statSync(file).isFile()) throw 0;
+  return JSON.parse(fs.readFileSync(file, 'utf8'));
+};
+let markets = ['omc'];
+try {
+  const json = readJson(path.join(configDir, 'plugins', 'installed_plugins.json'));
+  const plugins = json ? json.plugins ?? json : 0;
+  const names = Object.keys(plugins && typeof plugins === 'object' && !Array.isArray(plugins) ? plugins : {})
+    .filter((key) => OMC_IDS.includes(key.toLowerCase()))
+    .map(marketplaceOf);
+  if (names.length) markets = names.filter((name, i) => names.lastIndexOf(name) === i);
+} catch {}
+const highest = (cacheDir) => {
+  try {
+    const names = fs.readdirSync(cacheDir)
+      .filter((name) => /^\d+\.\d+\.\d+(?:-[A-Za-z0-9.-]+)?$/.test(name))
+      .filter((name) => {
+        try { return readJson(path.join(cacheDir, name, 'package.json')).version === name; } catch { return false; }
+      })
+      .sort(compare);
+    return names.length ? path.join(cacheDir, names[names.length - 1]) : '';
+  } catch { return ''; }
+};
+let choice = '';
+for (const market of markets) {
+  const latest = highest(path.join(configDir, 'plugins', 'cache', market, 'oh-my-claudecode'));
+  if (latest) choice = latest;
+}
+if (choice) process.stdout.write(choice);
+NODE
+  }
+
   local config_dir installed_plugins cache_base active_path latest newest
   config_dir="$(resolve_claude_config_dir)"
+  # The doctor's CLAUDE.md fix names the plugin root its diagnostics read. A root outside
+  # the managed omc cache is the install the runtime reads (its own package, not a registry
+  # cache entry), so bind the repair to it instead of re-execing a registered cache version.
+  local doctor_root="${OMC_SETUP_DOCTOR_ROOT:-}" doctor_managed=0
+  if [ -n "$doctor_root" ]; then
+    # Match the doctor's lexicallyManaged classification on the original path
+    # text (never through a link): a root inside this profile's omc cache, or
+    # any text ending at a semver under plugins/cache/omc/oh-my-claudecode, is
+    # managed even after a profile move. Canonicalize only for execution.
+    doctor_managed=$(node - "$config_dir" "$doctor_root" <<'NODE'
+const path = require('node:path');
+const [configDir, root] = process.argv.slice(2);
+const text = root.replace(/[\\/]+$/, '');
+const inside = path.relative(path.resolve(configDir, 'plugins', 'cache', 'omc', 'oh-my-claudecode'), path.resolve(text));
+const managed = inside === '' || (inside && !inside.startsWith('..') && !path.isAbsolute(inside)) || /\/plugins\/cache\/omc\/oh-my-claudecode\/\d+\.\d+\.\d+(?:-[A-Za-z0-9.-]+)?$/.test(text.replace(/\\/g, '/'));
+process.stdout.write(managed ? '1' : '0');
+NODE
+)
+    if [ "$doctor_managed" = "0" ]; then
+      if ! is_valid_plugin_root "$doctor_root"; then
+        echo "ERROR: Doctor plugin root is not a complete OMC plugin install: ${doctor_root}; refusing setup." >&2
+        return 1
+      fi
+      printf '%s\n' "$(normalize_plugin_root "$doctor_root")"
+      return 0
+    fi
+    # Resolve a managed root with the doctor's version policy: the highest
+    # complete cache version in the current profile (package.json names its
+    # directory) wins only when it is newer than the loaded root's package
+    # version; otherwise the loaded root is retained. Manifestless or mismatched
+    # cache directories are not candidates.
+    local managed_choice
+    if ! managed_choice=$(runtime_cache_choice "${config_dir}/plugins/cache/omc/oh-my-claudecode" "$doctor_root" 0); then
+      echo "ERROR: Doctor plugin root has no complete OMC version: ${doctor_root}; refusing setup." >&2
+      return 1
+    fi
+    if ! is_valid_plugin_root "$managed_choice"; then
+      echo "ERROR: Managed doctor root lacks the required coordinator surface: ${managed_choice}; refusing setup." >&2
+      return 1
+    fi
+    printf '%s\n' "$(normalize_plugin_root "$managed_choice")"
+    return 0
+  fi
+  # A doctor repair with no usable plugin-root variable is compared by the
+  # diagnostics against the current profile's cache highest version, even when
+  # a registry installPath exists, so resolve and validate that candidate first.
+  if [ -n "${OMC_SETUP_DOCTOR_REPAIR:-}" ]; then
+    local profile_choice
+    if ! profile_choice=$(rootless_cache_choice "$config_dir"); then
+      echo "ERROR: Rootless doctor repair cache selection failed; refusing setup." >&2
+      return 1
+    fi
+    if [ -n "$profile_choice" ]; then
+      if ! is_valid_plugin_root "$profile_choice"; then
+        echo "ERROR: Rootless doctor repair version lacks the required coordinator surface: ${profile_choice}; refusing setup." >&2
+        return 1
+      fi
+      printf '%s\n' "$(normalize_plugin_root "$profile_choice")"
+      return 0
+    fi
+  fi
   installed_plugins="${config_dir}/plugins/installed_plugins.json"
   cache_base="$(dirname "$SCRIPT_PLUGIN_ROOT")"
 
@@ -210,14 +390,21 @@ if [ "$ACTIVE_PLUGIN_ROOT_NORMALIZED" = "$SCRIPT_PLUGIN_ROOT_NORMALIZED" ]; then
   # the normalized form is the same directory without the link (issue #3980).
   ACTIVE_PLUGIN_ROOT="$ACTIVE_PLUGIN_ROOT_NORMALIZED"
 else
-  # Bounded re-exec (issue #3743): a defect that makes the guard compare
-  # unequal roots forever must terminate loudly, not hang the user's shell.
-  REEXEC_DEPTH=$(( ${OMC_SETUP_REEXEC_DEPTH:-0} + 1 ))
-  if [ "$REEXEC_DEPTH" -gt 2 ]; then
-    echo "ERROR: setup re-exec loop detected (depth $REEXEC_DEPTH); refusing to continue." >&2
-    exit 1
+  if [ -n "${OMC_SETUP_DOCTOR_REPAIR:-}" ] || [ -n "${OMC_SETUP_DOCTOR_ROOT:-}" ]; then
+    # Keep this repair-safe driver and invoke the selected root's coordinator
+    # instead of delegating to an older cached setup script that may predate
+    # the wiki-skill and version safeguards.
+    ACTIVE_PLUGIN_ROOT="$ACTIVE_PLUGIN_ROOT_NORMALIZED"
+  else
+    # Bounded re-exec (issue #3743): a defect that makes the guard compare
+    # unequal roots forever must terminate loudly, not hang the user's shell.
+    REEXEC_DEPTH=$(( ${OMC_SETUP_REEXEC_DEPTH:-0} + 1 ))
+    if [ "$REEXEC_DEPTH" -gt 2 ]; then
+      echo "ERROR: setup re-exec loop detected (depth $REEXEC_DEPTH); refusing to continue." >&2
+      exit 1
+    fi
+    exec env OMC_SETUP_REEXEC_DEPTH="$REEXEC_DEPTH" bash "${ACTIVE_PLUGIN_ROOT}/scripts/setup-claude-md.sh" "$MODE" "$INSTALL_STYLE"
   fi
-  exec env OMC_SETUP_REEXEC_DEPTH="$REEXEC_DEPTH" bash "${ACTIVE_PLUGIN_ROOT}/scripts/setup-claude-md.sh" "$MODE" "$INSTALL_STYLE"
 fi
 COORDINATOR="${ACTIVE_PLUGIN_ROOT}/bridge/claude-md-coordinator.cjs"
 CANONICAL_CLAUDE_MD="${ACTIVE_PLUGIN_ROOT}/docs/CLAUDE.md"
@@ -263,10 +450,11 @@ if [ "$HANDSHAKE_STATUS" -ne 0 ]; then
   echo "ERROR: Coordinator handshake is unavailable; refusing setup." >&2
   exit "$HANDSHAKE_STATUS"
 fi
-if ! HANDSHAKE=$(node - "$HANDSHAKE" "$CANONICAL_CLAUDE_MD" <<'NODE'
+if ! HANDSHAKE=$(node - "$HANDSHAKE" "$CANONICAL_CLAUDE_MD" "$ACTIVE_PLUGIN_ROOT" <<'NODE'
 const fs = require('node:fs');
+const path = require('node:path');
 const crypto = require('node:crypto');
-const [raw, source] = process.argv.slice(2);
+const [raw, source, pluginRoot] = process.argv.slice(2);
 try {
   const handshake = JSON.parse(raw);
   if (!handshake || typeof handshake !== 'object' || handshake.schemaVersion !== 1 || typeof handshake.engineVersion !== 'string' || !handshake.engineVersion || typeof handshake.sourceSha256 !== 'string' || !/^[a-f0-9]{64}$/.test(handshake.sourceSha256)) {
@@ -274,6 +462,15 @@ try {
   }
   const sourceSha256 = crypto.createHash('sha256').update(fs.readFileSync(source)).digest('hex');
   if (sourceSha256 !== handshake.sourceSha256) throw new Error('canonical source hash does not match coordinator handshake');
+  let selectedVersion = '';
+  try {
+    const manifestPath = path.join(pluginRoot, 'package.json');
+    if (fs.statSync(manifestPath).isFile()) {
+      const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
+      if (manifest && typeof manifest.version === 'string' && manifest.version) selectedVersion = manifest.version;
+    }
+  } catch {}
+  if (selectedVersion && handshake.engineVersion !== selectedVersion) throw new Error(`coordinator engine version ${handshake.engineVersion} does not match selected plugin version ${selectedVersion}`);
   process.stdout.write(JSON.stringify({ engineVersion: handshake.engineVersion, sourceSha256 }));
 } catch (error) { process.stderr.write(`ERROR: ${error instanceof Error ? error.message : String(error)}`); process.exit(1); }
 NODE
@@ -330,10 +527,12 @@ if [ "$MODE" != "local" ] && claude_md_management_is_disabled; then
 else
   run_claude_md_coordinator
 fi
-if plugin_is_active; then
-  echo "Skipped wiki skill install (OMC plugin is active)"
-else
-  install_reference_skill "$CANONICAL_REFERENCE_SKILL"
+if [ -z "${OMC_SETUP_DOCTOR_ROOT:-}" ] && [ -z "${OMC_SETUP_DOCTOR_REPAIR:-}" ]; then
+  if plugin_is_active; then
+    echo "Skipped wiki skill install (OMC plugin is active)"
+  else
+    install_reference_skill "$CANONICAL_REFERENCE_SKILL"
+  fi
 fi
 if [ "$MODE" = "local" ]; then ensure_local_omc_git_exclude; fi
 

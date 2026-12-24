@@ -9,6 +9,6 @@ export * from "./types.js";
  * - Warning about banned interactive commands (vim, less, etc.)
  * - Injecting environment variables to prevent git/tools from prompting
  * - Prepending export statements to git commands to block editors/pagers
+ * @deprecated no replacement; removal in the next major
  */
 export declare const nonInteractiveEnvHook: ShellHook;
-//# sourceMappingURL=index.d.ts.map

@@ -58,6 +58,7 @@ function extractMessageIndex(error) {
 }
 /**
  * Detect the type of recoverable error
+ * @deprecated no replacement; removal in the next major
  */
 export function detectErrorType(error) {
     const message = getErrorMessage(error);
@@ -84,6 +85,7 @@ export function detectErrorType(error) {
 }
 /**
  * Check if an error is recoverable
+ * @deprecated no replacement; removal in the next major
  */
 export function isRecoverableError(error) {
     return detectErrorType(error) !== null;
@@ -229,6 +231,7 @@ async function recoverEmptyContentMessage(sessionID, failedAssistantMsg, error) 
 }
 /**
  * Main recovery handler
+ * @deprecated no replacement; removal in the next major
  */
 export async function handleSessionRecovery(sessionID, error, failedMessage, config) {
     debugLog('handleSessionRecovery', { sessionID, error });
@@ -281,4 +284,3 @@ export async function handleSessionRecovery(sessionID, error, failedMessage, con
         };
     }
 }
-//# sourceMappingURL=session-recovery.js.map

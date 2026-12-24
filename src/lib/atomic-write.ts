@@ -111,11 +111,23 @@ async function renameWithRetry(
   }
 }
 
-function writeAllSync(fd: number, content: string | Uint8Array, label: string): void {
+/** Write every byte. A `position` writes from that file offset; without it the descriptor's cursor is used. */
+function writeAllSync(
+  fd: number,
+  content: string | Uint8Array,
+  label: string,
+  position: number | null = null,
+): void {
   const bytes = typeof content === "string" ? Buffer.from(content, "utf-8") : Buffer.from(content);
   let offset = 0;
   while (offset < bytes.length) {
-    const written = fsSync.writeSync(fd, bytes, offset, bytes.length - offset);
+    const written = fsSync.writeSync(
+      fd,
+      bytes,
+      offset,
+      bytes.length - offset,
+      position === null ? null : position + offset,
+    );
     if (!Number.isInteger(written) || written <= 0) {
       throw new Error(`${label} made no progress`);
     }
@@ -182,7 +194,7 @@ function verifyPublishedFile(fd: number, filePath: string, label: string, operat
 
 /** Optional hooks used by ownership-fenced publishers at the rename boundary. */
 export interface AtomicWriteHooks {
-  readonly beforeRename?: () => void;
+  readonly beforeRename?: (ctx: { fd: number; tempPath: string }) => void;
   readonly afterRename?: () => void;
 }
 
@@ -372,7 +384,7 @@ export async function atomicWriteJson(
       await fd.sync();
       verifyPrivateTempFile(fd.fd, tempPath, "atomic JSON write");
       backupPath = preservePriorTarget(filePath);
-      hooks?.beforeRename?.();
+      hooks?.beforeRename?.({ fd: fd.fd, tempPath });
       // Keep the opened descriptor live through rename so publication can be
       // checked against the inode that was actually written.
       await renameWithRetry(tempPath, filePath);
@@ -482,7 +494,7 @@ export function atomicWriteFileSync(
     verifyPrivateTempFile(fd, tempPath, "atomic write", operations);
 
     backupPath = preservePriorTarget(filePath, operations);
-    hooks?.beforeRename?.();
+    hooks?.beforeRename?.({ fd, tempPath });
     // Keep the opened descriptor live through rename so publication can be
     // checked against the inode that was actually written.
     renameSyncWithRetry(tempPath, filePath, (src, dst) => {
@@ -544,6 +556,221 @@ export function atomicWriteFileSync(
       removeBackup(backupPath, operations);
     }
   }
+}
+
+/** Longest chain of dangling symlinks followed when resolving a user file path (the kernel's own limit). */
+const MAX_DANGLING_LINK_HOPS = 40;
+
+/**
+ * The path a write to a user file lands in. A symlink is followed to its target so the link survives.
+ * A dangling link is followed hop by hop, each relative target resolved against the real directory that
+ * holds its link, until the path it names is not a symlink; that path is where the target is created.
+ * Any other path is returned as is.
+ */
+export function userFileWriteTarget(filePath: string): string {
+  if (!isSymbolicLinkAt(filePath)) return filePath;
+  try {
+    return fsSync.realpathSync(filePath);
+  } catch {
+    // Dangling: the link names a path that does not exist, so follow the chain below.
+  }
+  let link = filePath;
+  for (let hops = 0; hops < MAX_DANGLING_LINK_HOPS; hops++) {
+    const next = path.resolve(fsSync.realpathSync(path.dirname(link)), fsSync.readlinkSync(link));
+    if (!isSymbolicLinkAt(next)) return next;
+    link = next;
+  }
+  throw new Error(`too many levels of symbolic links: ${filePath}`);
+}
+
+function isSymbolicLinkAt(filePath: string): boolean {
+  try {
+    return fsSync.lstatSync(filePath).isSymbolicLink();
+  } catch {
+    return false;
+  }
+}
+
+/** Identity of a user file as it was read, from `fstat` of the open descriptor with BigInt fields. */
+export interface UserFileSnapshot {
+  readonly dev: bigint;
+  readonly ino: bigint;
+  readonly mtimeMs: bigint;
+}
+
+/** Test seam for races between the pre-publication checks and the rename. */
+export interface UserFileReplaceTestHooks {
+  readonly beforeTargetRecheck?: () => void;
+  /** Mode bits for the published file; defaults to the mode of the file being replaced. */
+  readonly mode?: number;
+}
+
+/** `rename` errors that mean Windows refused to replace a file another process holds open. */
+const RENAME_REFUSAL_CODES = new Set(["EPERM", "EBUSY", "EACCES"]);
+
+/** `rename` errors on POSIX when the target is a mount point (EBUSY) or lies on another filesystem (EXDEV). */
+const MOUNT_RENAME_REFUSAL_CODES = new Set(["EBUSY", "EXDEV"]);
+
+/** Options for atomicReplaceUserFileSync. */
+export interface UserFileReplaceOptions {
+  /**
+   * Write the content into the existing file when an atomic replace is refused: a rename onto a mount point
+   * or across filesystems, or a temporary file that cannot be created in a directory without write permission.
+   * The file itself must still be writable. Off by default because the in-place write is not atomic.
+   */
+  readonly allowInPlace?: boolean;
+}
+
+/** How far a failed replace got; decides whether the failure may be written in place. */
+interface ReplaceStage {
+  readonly tempFileReady: boolean;
+  readonly renameReached: boolean;
+}
+
+function canWriteInPlace(code: string, stage: ReplaceStage, allowInPlace: boolean): boolean {
+  if (stage.renameReached) {
+    if (process.platform === "win32") return RENAME_REFUSAL_CODES.has(code);
+    return allowInPlace && MOUNT_RENAME_REFUSAL_CODES.has(code);
+  }
+  return allowInPlace && !stage.tempFileReady && (code === "EACCES" || code === "EPERM");
+}
+
+/**
+ * Windows fallback for a refused rename: write the new content into the existing
+ * file. The previous content is read into memory first and written back if the
+ * overwrite fails.
+ */
+function writeUserFileInPlaceSync(
+  target: string,
+  content: string | Uint8Array,
+  identity: FileIdentity,
+): void {
+  const fd = fsSync.openSync(target, "r+");
+  try {
+    const current = descriptorIdentity(fd);
+    if (current === null || !sameFileIdentity(current, identity)) {
+      throw new Error(`target was replaced: ${target}`);
+    }
+
+    // Positional reads leave the descriptor's cursor alone; writes below are positional too.
+    const size = Number(fsSync.fstatSync(fd).size);
+    const previous = Buffer.alloc(size);
+    let read = 0;
+    while (read < size) {
+      const count = fsSync.readSync(fd, previous, read, size - read, read);
+      if (count === 0) break;
+      read += count;
+    }
+    if (read !== size) {
+      throw new Error(`target changed while it was read: ${target}`);
+    }
+
+    try {
+      fsSync.ftruncateSync(fd, 0);
+      writeAllSync(fd, content, "in-place write", 0);
+      fsSync.fsyncSync(fd);
+    } catch (error) {
+      try {
+        fsSync.ftruncateSync(fd, 0);
+        writeAllSync(fd, previous, "in-place restore", 0);
+        fsSync.fsyncSync(fd);
+      } catch (restoreError) {
+        throw new Error(
+          `in-place write failed (${(error as Error).message}) and the previous content could not be restored (${(restoreError as Error).message}): ${target}`,
+        );
+      }
+      throw error;
+    }
+  } finally {
+    fsSync.closeSync(fd);
+  }
+}
+
+/**
+ * Replace the content of an existing user file, keeping its mode and owner.
+ * Refuses a target that is not a regular file, that is not writable, that has
+ * other hard links (the rename would split them), or that was replaced or
+ * modified after `expected` was read.
+ *
+ * Returns `{ fallback: true }` when the content was written into the existing file instead of
+ * being renamed over it; that path is not atomic. Windows does this for any refused rename. Other
+ * platforms do it only with `options.allowInPlace`, for the refusals listed on UserFileReplaceOptions.
+ */
+export function atomicReplaceUserFileSync(
+  filePath: string,
+  content: string | Uint8Array,
+  expected: UserFileSnapshot,
+  testHooks?: UserFileReplaceTestHooks,
+  options?: UserFileReplaceOptions,
+): { fallback: boolean } {
+  const target = userFileWriteTarget(filePath);
+  const stats = fsSync.lstatSync(target, { bigint: true });
+  if (!stats.isFile()) {
+    throw new Error(`target is not a regular file: ${target}`);
+  }
+  const dir = path.dirname(target);
+  const dirStats = fsSync.lstatSync(dir, { bigint: true });
+
+  try {
+    fsSync.accessSync(target, fsSync.constants.W_OK);
+  } catch {
+    throw new Error(`target is not writable: ${target}`);
+  }
+
+  // Checked before atomicWriteFileSync, which adds a backup link of its own.
+  if (stats.nlink > 1n) {
+    throw new Error(
+      `target has ${stats.nlink} hard links; refusing to replace it because the rename would split them`,
+    );
+  }
+
+  if (!sameFileIdentity(fileIdentityOf(stats), fileIdentityOf(expected))) {
+    throw new Error(`target was replaced: ${target}`);
+  }
+  if (stats.mtimeMs !== expected.mtimeMs) {
+    throw new Error(`target was modified after it was read: ${target}`);
+  }
+
+  const mode = testHooks?.mode ?? (Number(stats.mode) & 0o7777);
+  const uid = Number(stats.uid);
+  const gid = Number(stats.gid);
+  const stage = { tempFileReady: false, renameReached: false };
+  try {
+    atomicWriteFileSync(target, content, {
+      beforeRename: ({ fd }) => {
+        stage.tempFileReady = true;
+        testHooks?.beforeTargetRecheck?.();
+        // The temporary file is private (0600); give it the target's mode and owner
+        // so the published file keeps them.
+        fsSync.fchmodSync(fd, mode);
+        try {
+          fsSync.fchownSync(fd, uid, gid);
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException).code !== "EPERM") throw error;
+        }
+        const current = fsSync.lstatSync(target, { bigint: true });
+        const currentDir = fsSync.lstatSync(dir, { bigint: true });
+        if (
+          !sameFileIdentity(fileIdentityOf(current), fileIdentityOf(stats)) ||
+          !sameFileIdentity(fileIdentityOf(currentDir), fileIdentityOf(dirStats))
+        ) {
+          throw new Error(`target was replaced: ${target}`);
+        }
+        stage.renameReached = true;
+      },
+    });
+  } catch (error) {
+    // Only the refusals canWriteInPlace names take the in-place path; errors from the
+    // checks and hooks are rethrown.
+    const code = (error as NodeJS.ErrnoException).code ?? "";
+    if (!canWriteInPlace(code, stage, options?.allowInPlace === true)) {
+      throw error;
+    }
+    writeUserFileInPlaceSync(target, content, fileIdentityOf(stats));
+    if (testHooks?.mode !== undefined) fsSync.chmodSync(target, testHooks.mode);
+    return { fallback: true };
+  }
+  return { fallback: false };
 }
 
 /**
@@ -644,7 +871,7 @@ export function atomicWriteBatchSync(
         throw new Error("atomic batch write descriptor was closed before rename");
       }
       write.backupPath = preservePriorTarget(write.path);
-      hooks?.beforeRename?.();
+      hooks?.beforeRename?.({ fd: write.fd, tempPath: write.tempPath });
       renameSyncWithRetry(write.tempPath, write.path, fsSync.renameSync);
       let publishedIdentity: FileIdentity | null = null;
       try {

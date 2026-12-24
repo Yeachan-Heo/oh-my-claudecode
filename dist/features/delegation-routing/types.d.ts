@@ -26,4 +26,3 @@ export declare function normalizeDelegationRole(role: string): string;
  * Check if delegation routing is enabled
  */
 export declare function isDelegationEnabled(config: DelegationRoutingConfig | undefined): boolean;
-//# sourceMappingURL=types.d.ts.map

@@ -112,4 +112,3 @@ export declare function mailboxNotificationSecurityTupleEquals(left: MailboxNoti
  * invoke a pane transport or write durable delivery markers.
  */
 export declare function readCurrentMailboxNotificationGuard(input: MailboxNotificationGuardInput, cwd: string, dependencies?: Partial<MailboxNotificationGuardDependencies>): Promise<MailboxNotificationGuardResult>;
-//# sourceMappingURL=mailbox-notification-guard.d.ts.map

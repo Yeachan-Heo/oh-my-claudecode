@@ -7,4 +7,3 @@
  * Adapted from oh-my-opencode's empty-message-sanitizer hook.
  */
 export {};
-//# sourceMappingURL=types.js.map

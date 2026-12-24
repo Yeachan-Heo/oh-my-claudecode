@@ -1,0 +1,17 @@
+---
+title: "main - proof"
+---
+flowchart TD
+  subgraph g0 ["Case 1"]
+    b0("0 + 0 = 0<br/>────────<br/>Proven")
+  end
+  subgraph g1 ["Case 2"]
+    b1("k + 1 + 0 = k + 1<br/>+ ih : k + 0 = k<br/>────────<br/>Proven")
+  end
+  subgraph lg ["Legend"]
+    lg0["Theorem"]
+  end
+  classDef goalRoot fill:#e8f2ff,stroke:#1680f3,stroke-width:2px,color:#0d4ea6
+  class b0 goalRoot
+  class b1 goalRoot
+  class lg0 goalRoot

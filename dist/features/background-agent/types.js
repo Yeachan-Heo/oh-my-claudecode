@@ -6,4 +6,3 @@
  * Adapted from oh-my-opencode's background-agent feature.
  */
 export {};
-//# sourceMappingURL=types.js.map

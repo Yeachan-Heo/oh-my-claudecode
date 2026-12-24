@@ -4,9 +4,11 @@
  * Each entry records the point's resolver key, its TypeSafe question sets,
  * and whether it is gate-type (blocking: callers wait on the Jev verdict) or
  * detector-type (non-blocking: the twin returns immediately, the Jev call
- * settles in the background). The registry holds declarations only; the one
- * execution path stays resolveJudgment (resolver.ts), reached through
- * recordJudgment below.
+ * settles in the background). The question sets are read from the
+ * judgment-point registry (scripts/lib/jev-points.mjs), which also carries
+ * the script-side and hooks-module variants of every point. The registry
+ * holds declarations only; the one execution path stays resolveJudgment
+ * (resolver.ts), reached through recordJudgment below.
  *
  * Adding a judgment point (the ticket #8 precondition): one
  * defineJudgmentPoint entry here plus a thin recorder in the owning module -
@@ -19,8 +21,7 @@ export interface JudgmentPointDefinition {
     /**
      * Question sets for this point, in resolver-call order. Most points have
      * exactly one; loop-continuation resolves once per question (Noul, Score),
-     * so it declares two. The function form is re-evaluated per call
-     * (skill-trigger derives its criteria from the detector's KEYWORD_PRIORITY).
+     * so it declares two. Every set is read from the judgment-point registry.
      */
     questions: readonly (JevQuestions | (() => JevQuestions))[];
     /** Gate-type points (true) wait on the Jev verdict; detector-type do not. */
@@ -62,4 +63,3 @@ export interface RecordJudgmentCall<T> {
  * blocking flag; the caller supplies only the call-specific state and twin.
  */
 export declare function recordJudgment<T>(pointName: string, call: RecordJudgmentCall<T>): Promise<ResolveResult<T>>;
-//# sourceMappingURL=points.d.ts.map

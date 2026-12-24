@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it } from 'vitest';
 import { execFileSync } from 'node:child_process';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
-import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { gzipSync } from 'node:zlib';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
@@ -129,7 +129,6 @@ function releaseTarball(gitHead = SHA, extraEntries: TarEntry[] = [], readme = '
     { path: 'package/bridge/claude-md-coordinator.cjs', content: 'module.exports = {};\n' },
     { path: 'package/bridge/mcp-server.cjs', content: 'module.exports = {};\n' },
     { path: 'package/bridge/runtime-cli.cjs', content: 'module.exports = {};\n' },
-    { path: 'package/bridge/team.js', content: 'export {};\n' },
     { path: 'package/README.md', content: readme },
     ...extraEntries,
   ]);
@@ -423,7 +422,6 @@ describe('release-boundary.mjs', () => {
       'package/bridge/cli.cjs',
       'package/bridge/mcp-server.cjs',
       'package/bridge/runtime-cli.cjs',
-      'package/bridge/team.js',
       'package/package.json',
     ]);
 
@@ -441,7 +439,6 @@ describe('release-boundary.mjs', () => {
       { path: 'package/bridge/cli.cjs', content: 'module.exports = {};\n' },
       { path: 'package/bridge/mcp-server.cjs', content: 'module.exports = {};\n' },
       { path: 'package/bridge/runtime-cli.cjs', content: 'module.exports = {};\n' },
-      { path: 'package/bridge/team.js', content: 'export {};\n' },
     ]));
     expect(() => assertArchive(missingCoordinatorPath, { version: VERSION, gitHead: SHA })).toThrow('bridge/claude-md-coordinator.cjs');
     await expect(cliMain([
@@ -778,5 +775,34 @@ describe('release-boundary.mjs', () => {
     }
     expect(status).toBe(1);
     expect(stderr).toContain('unknown command: no-such-command');
+  });
+});
+
+describe('release archive boundary for source modules', () => {
+  it('does not reject the compiled path of any source module by its file name', () => {
+    const srcRoot = resolve(import.meta.dirname, '..');
+    const compiledPaths = readdirSync(srcRoot, { recursive: true })
+      .map(String)
+      .filter((path) => path.endsWith('.ts') && !path.endsWith('.d.ts') && !path.includes('__tests__') && !path.includes('.test.'))
+      .map((path) => `dist/${path.replace(/\.ts$/, '.js')}`);
+
+    expect(compiledPaths.length).toBeGreaterThan(0);
+    expect(compiledPaths.filter((path) => releaseBoundary.isForbiddenOperationalArchivePath(path))).toEqual([]);
+  });
+});
+
+describe('npm package file list', () => {
+  it('packs no path the release archive check rejects as an operational artifact', () => {
+    const packageRoot = resolve(import.meta.dirname, '../..');
+    const [pack] = JSON.parse(execFileSync('npm', ['pack', '--dry-run', '--json', '--ignore-scripts'], {
+      cwd: packageRoot,
+      encoding: 'utf8',
+      maxBuffer: 1 << 28,
+      timeout: 120_000,
+      shell: process.platform === 'win32',
+    })) as Array<{ files: Array<{ path: string }> }>;
+
+    expect(pack.files.length).toBeGreaterThan(0);
+    expect(pack.files.map((file) => file.path).filter((path) => releaseBoundary.isForbiddenOperationalArchivePath(path))).toEqual([]);
   });
 });

@@ -26,4 +26,3 @@ export declare function limitOutputLines(lines: string[], maxLines?: number): st
  * Render the complete statusline (single or multi-line)
  */
 export declare function render(context: HudRenderContext, config: HudConfig): Promise<string>;
-//# sourceMappingURL=render.d.ts.map

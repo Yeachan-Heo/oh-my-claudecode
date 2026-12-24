@@ -386,4 +386,3 @@ export function renderCustomBuckets(result, thresholdPercent = 85) {
     });
     return parts.join(' ');
 }
-//# sourceMappingURL=limits.js.map

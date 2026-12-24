@@ -11,6 +11,7 @@
 export type CommentType = 'line' | 'block' | 'docstring';
 /**
  * Information about a detected comment
+ * @deprecated no replacement; removal in the next major
  */
 export interface CommentInfo {
     /** The comment text content */
@@ -28,6 +29,7 @@ export interface CommentInfo {
 }
 /**
  * Pending tool call for comment checking
+ * @deprecated no replacement; removal in the next major
  */
 export interface PendingCall {
     /** File path being modified */
@@ -74,6 +76,7 @@ export interface FilterResult {
 export type CommentFilter = (comment: CommentInfo) => FilterResult;
 /**
  * Result of comment checking
+ * @deprecated no replacement; removal in the next major
  */
 export interface CommentCheckResult {
     /** Whether comments were detected */
@@ -85,4 +88,3 @@ export interface CommentCheckResult {
     /** Detailed comment information */
     comments: CommentInfo[];
 }
-//# sourceMappingURL=types.d.ts.map

@@ -111,6 +111,7 @@ const ALL_FILTERS = [
 /**
  * Apply all filters to a list of comments
  * Returns only comments that should be flagged
+ * @deprecated no replacement; removal in the next major
  */
 export function applyFilters(comments) {
     return comments.filter((comment) => {
@@ -123,4 +124,3 @@ export function applyFilters(comments) {
         return true;
     });
 }
-//# sourceMappingURL=filters.js.map

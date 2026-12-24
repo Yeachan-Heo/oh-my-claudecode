@@ -6,7 +6,7 @@
  *
  * Events are appended to: .omc/state/agent-replay-{sessionId}.jsonl
  */
-export type ReplayEventType = 'agent_start' | 'agent_stop' | 'tool_start' | 'tool_end' | 'file_touch' | 'intervention' | 'error' | 'hook_fire' | 'hook_result' | 'keyword_detected' | 'skill_activated' | 'skill_invoked' | 'mode_change';
+export type ReplayEventType = 'agent_start' | 'agent_stop' | 'tool_start' | 'tool_end' | 'file_touch' | 'intervention' | 'error' | 'hook_fire' | 'hook_result' | 'keyword_detected' | 'skill_activated' | 'skill_invoked' | 'mode_change' | 'tool_error';
 export interface ReplayEvent {
     /** Seconds since session start */
     t: number;
@@ -39,6 +39,10 @@ export interface ReplayEvent {
         worktree_root: string;
         truncated: boolean;
     };
+    /** Token usage of a stopped agent, from its transcript. */
+    tokens?: ReplayTokens;
+    /** Set when the token total is above OMC_SUBAGENT_TOKEN_LIMIT. */
+    token_limit_exceeded?: boolean;
     /** Hook name (e.g., "keyword-detector") */
     hook?: string;
     /** Claude Code event (e.g., "UserPromptSubmit") */
@@ -57,6 +61,12 @@ export interface ReplayEvent {
     context_injected?: boolean;
     /** Injected context size (bytes) */
     context_length?: number;
+    /** Class of a failed tool call (tool_error events, scripts/lib/tool-error-class.mjs) */
+    error_class?: string;
+    /** Subclass of a Bash or PowerShell error from shell-checks (tool_error events) */
+    shell_class?: string;
+    /** Masked, one-line excerpt of the error text (tool_error events) */
+    error_excerpt?: string;
 }
 export interface AgentBreakdown {
     type: string;
@@ -75,6 +85,14 @@ export interface ReplaySummary {
     agents_untracked_stops?: number;
     /** Number of agent stops that left a dirty worktree behind (#3663). */
     dirty_worktrees?: number;
+    /** Token total of each agent stop that has a transcript total. */
+    agent_tokens?: Array<{
+        agent: string;
+        agent_type: string;
+        total_tokens: number;
+        partial?: boolean;
+        token_limit_exceeded?: boolean;
+    }>;
     tool_summary: Record<string, {
         count: number;
         total_ms: number;
@@ -103,6 +121,12 @@ export interface ReplaySummary {
     agent_breakdown?: AgentBreakdown[];
     cycle_count?: number;
     cycle_pattern?: string;
+    /** Failed tool calls of the session (tool_error events), counted per class and per tool. */
+    tool_errors?: {
+        total: number;
+        by_class: Record<string, number>;
+        by_tool: Record<string, number>;
+    };
 }
 /**
  * Get the replay file path for a session
@@ -116,6 +140,16 @@ export declare function appendReplayEvent(directory: string, sessionId: string, 
  * Record agent start event
  */
 export declare function recordAgentStart(directory: string, sessionId: string, agentId: string, agentType: string, task?: string, parentMode?: string, model?: string, description?: string, name?: string): void;
+export interface ReplayTokens {
+    input_tokens: number;
+    output_tokens: number;
+    cache_read_tokens: number;
+    cache_creation_tokens: number;
+    /** Sum of the four buckets. */
+    total_tokens: number;
+    /** The total is a lower bound. */
+    partial?: boolean;
+}
 export interface AgentStopReplayMetadata {
     synthetic?: boolean;
     telemetry_status?: "unmatched_stop";
@@ -128,6 +162,8 @@ export interface AgentStopReplayMetadata {
         worktree_root: string;
         truncated: boolean;
     };
+    tokens?: ReplayTokens;
+    token_limit_exceeded?: boolean;
 }
 /**
  * Record agent stop event
@@ -163,11 +199,6 @@ export declare function detectCycles(sequence: string[]): {
  */
 export declare function getReplaySummary(directory: string, sessionId: string): ReplaySummary;
 /**
- * Clean up old replay files, keeping only the most recent ones
- */
-export declare function cleanupReplayFiles(directory: string): number;
-/**
  * Reset session start time cache (for testing)
  */
 export declare function resetSessionStartTimes(): void;
-//# sourceMappingURL=session-replay.d.ts.map

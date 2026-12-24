@@ -231,4 +231,3 @@ export function calculateConfidence(matches, total, matchType) {
     const confidence = Math.round(baseScore * multiplier);
     return Math.min(100, Math.max(0, confidence));
 }
-//# sourceMappingURL=matcher.js.map

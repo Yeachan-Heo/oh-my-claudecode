@@ -34,6 +34,6 @@ export declare function filterTodoComments(comment: CommentInfo): FilterResult;
 /**
  * Apply all filters to a list of comments
  * Returns only comments that should be flagged
+ * @deprecated no replacement; removal in the next major
  */
 export declare function applyFilters(comments: CommentInfo[]): CommentInfo[];
-//# sourceMappingURL=filters.d.ts.map

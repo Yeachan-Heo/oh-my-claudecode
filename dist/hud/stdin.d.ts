@@ -60,4 +60,3 @@ export declare function getRateLimitsFromStdin(stdin: StatuslineStdin): RateLimi
 export declare function getModelId(stdin: StatuslineStdin): string | null;
 export declare function getEffortLevel(stdin: StatuslineStdin): string | null;
 export declare function getModelName(stdin: StatuslineStdin): string | null;
-//# sourceMappingURL=stdin.d.ts.map

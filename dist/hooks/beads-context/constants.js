@@ -32,4 +32,3 @@ You have access to the \`br\` (beads-rust) CLI for persistent task tracking.
 3. Mark complete: \`br close abc123\`
 
 Prefer using beads-rust over built-in TaskCreate/TodoWrite for persistent tracking.`;
-//# sourceMappingURL=constants.js.map

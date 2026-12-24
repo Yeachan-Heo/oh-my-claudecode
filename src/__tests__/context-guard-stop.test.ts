@@ -128,6 +128,32 @@ describe('context-guard-stop safe recovery messaging (issue #1373)', () => {
     expect(out.continue).toBeUndefined();
   });
 
+  it('skips only the exact context-guard-stop token without consuming a block (#5359)', () => {
+    writeFileSync(join(tempDir, 'settings.json'), JSON.stringify({
+      omcHud: {
+        thresholds: { contextWarning: 100, contextCompactSuggestion: 100, contextCritical: 100 },
+        contextLimitWarning: { threshold: 100, autoCompact: false },
+      },
+    }));
+    const input = {
+      hook_event_name: 'Stop',
+      session_id: 'probe',
+      cwd: tempDir,
+      context_window: { used_percentage: 80, context_window_size: 200000 },
+    };
+    const env = { CLAUDE_CONFIG_DIR: tempDir, DISABLE_OMC: '', OMC_CONTEXT_GUARD_THRESHOLD: '100' };
+    expect(runContextGuardStopWithEnv(input, {
+      ...env, OMC_SKIP_HOOKS: 'workflow-drift-guard, context-guard-stop ',
+    })).toEqual({ continue: true, suppressOutput: true });
+
+    const active = runContextGuardStopWithEnv(input, {
+      ...env, OMC_SKIP_HOOKS: 'context-guard-stop-other',
+    });
+    expect(active.decision).toBe('block');
+    expect(active.reason).toContain('threshold: 75%');
+    expect(active.reason).toContain('Block 1/2');
+  });
+
   it.each(['abc', '', '0', '-5', '150', '95', '7.5'])(
     'falls back to the default threshold when OMC_CONTEXT_GUARD_THRESHOLD is %j',
     (threshold) => {

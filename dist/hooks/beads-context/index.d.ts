@@ -18,4 +18,3 @@ export declare function registerBeadsContext(sessionId: string): boolean;
  * Clear beads context for a session.
  */
 export declare function clearBeadsContext(sessionId: string): void;
-//# sourceMappingURL=index.d.ts.map

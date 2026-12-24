@@ -6,4 +6,3 @@
  * for behavioral cross-checks, never as import authority or copied structure.
  */
 export {};
-//# sourceMappingURL=types.js.map

@@ -19,23 +19,28 @@
 import type { MessagePart, MessageWithParts, EmptyMessageSanitizerInput, EmptyMessageSanitizerOutput, EmptyMessageSanitizerConfig } from './types.js';
 /**
  * Check if a part has non-empty text content
+ * @deprecated no replacement; removal in the next major
  */
 export declare function hasTextContent(part: MessagePart): boolean;
 /**
  * Check if a part is a tool-related part
+ * @deprecated no replacement; removal in the next major
  */
 export declare function isToolPart(part: MessagePart): boolean;
 /**
  * Check if message parts contain valid content
  * Valid content = non-empty text OR tool parts
+ * @deprecated no replacement; removal in the next major
  */
 export declare function hasValidContent(parts: MessagePart[]): boolean;
 /**
  * Sanitize a single message to ensure it has valid content
+ * @deprecated no replacement; removal in the next major
  */
 export declare function sanitizeMessage(message: MessageWithParts, isLastMessage: boolean, placeholderText?: string): boolean;
 /**
  * Sanitize all messages in the input
+ * @deprecated no replacement; removal in the next major
  */
 export declare function sanitizeMessages(input: EmptyMessageSanitizerInput, config?: EmptyMessageSanitizerConfig): EmptyMessageSanitizerOutput;
 /**
@@ -43,6 +48,7 @@ export declare function sanitizeMessages(input: EmptyMessageSanitizerInput, conf
  *
  * This hook ensures all messages have valid content before being sent to the API.
  * It should be called at the last stage of message processing.
+ * @deprecated no replacement; removal in the next major
  */
 export declare function createEmptyMessageSanitizerHook(config?: EmptyMessageSanitizerConfig): {
     /**
@@ -56,4 +62,3 @@ export declare function createEmptyMessageSanitizerHook(config?: EmptyMessageSan
 };
 export type { MessagePart, MessageInfo, MessageWithParts, EmptyMessageSanitizerInput, EmptyMessageSanitizerOutput, EmptyMessageSanitizerConfig, } from './types.js';
 export { PLACEHOLDER_TEXT, TOOL_PART_TYPES, HOOK_NAME, DEBUG_PREFIX, ERROR_PATTERNS, } from './constants.js';
-//# sourceMappingURL=index.d.ts.map

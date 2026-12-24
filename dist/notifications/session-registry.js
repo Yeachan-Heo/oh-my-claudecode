@@ -379,4 +379,3 @@ function rewriteRegistryUnsafe(mappings) {
         : mappings.map(m => JSON.stringify(m)).join('\n') + '\n';
     atomicWriteFileSync(getRegistryPath(), content);
 }
-//# sourceMappingURL=session-registry.js.map

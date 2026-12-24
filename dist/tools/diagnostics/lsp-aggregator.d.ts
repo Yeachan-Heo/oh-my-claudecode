@@ -29,4 +29,3 @@ export declare const LSP_DIAGNOSTICS_CONCURRENCY = 8;
  * @returns Aggregated diagnostics from all files
  */
 export declare function runLspAggregatedDiagnostics(directory: string, extensions?: string[]): Promise<LspAggregationResult>;
-//# sourceMappingURL=lsp-aggregator.d.ts.map

@@ -12,4 +12,3 @@ import type { ThinkingState, ThinkingFormat, HudLabels } from '../types.js';
  * @returns Formatted thinking indicator or null if not active
  */
 export declare function renderThinking(state: ThinkingState | null, format?: ThinkingFormat, labels?: Pick<HudLabels, 'thinking'>): string | null;
-//# sourceMappingURL=thinking.d.ts.map

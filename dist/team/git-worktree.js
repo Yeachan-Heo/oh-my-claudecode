@@ -19,6 +19,7 @@ import { validateWorktreeRemovalTarget } from '../lib/worktree-cleanup-safety.js
 import { sanitizeName } from './tmux-session.js';
 import { withFileLockSync } from '../lib/file-lock.js';
 import { getOmcRoot } from '../lib/worktree-paths.js';
+import { preserveDirtyWorktree, preserveMaxBytesFromEnv, preserveModeFromEnv, } from '../../scripts/lib/preserve-worktree.mjs';
 /** Get canonical native team worktree path for a worker. */
 export function getWorktreePath(repoRoot, teamName, workerName) {
     return join(getOmcRoot(repoRoot), 'team', sanitizeName(teamName), 'worktrees', sanitizeName(workerName));
@@ -446,7 +447,7 @@ export function createWorkerWorktree(teamName, workerName, repoRoot, baseBranch)
  * Dry-run validation for worker worktree removal. This does not restore/remove
  * managed root AGENTS.md and does not delete backup state.
  */
-export function checkWorkerWorktreeRemovalSafety(teamName, workerName, repoRoot, worktreePath) {
+export function checkWorkerWorktreeRemovalSafety(teamName, workerName, repoRoot, worktreePath, options = {}) {
     const wtPath = worktreePath ?? getWorktreePath(repoRoot, teamName, workerName);
     const backup = readRootAgentsBackup(repoRoot, teamName, workerName);
     if (!existsSync(wtPath))
@@ -470,7 +471,7 @@ export function checkWorkerWorktreeRemovalSafety(teamName, workerName, repoRoot,
         ignoreRootAgents = true;
     }
     const dirtyCheck = isWorktreeDirtyExcept(wtPath, ignoreRootAgents ? ['AGENTS.md'] : []);
-    if (dirtyCheck.dirty) {
+    if (dirtyCheck.dirty && !options.dirtyPreserved) {
         const error = new Error(`worktree_dirty: preserving dirty worker worktree at ${wtPath}`);
         error.code = 'worktree_dirty';
         throw error;
@@ -485,9 +486,9 @@ export function checkWorkerWorktreeRemovalSafety(teamName, workerName, repoRoot,
  * the backup. If any other dirty file exists, the worker pane/config can remain
  * intact with the managed overlay and backup still available for a later retry.
  */
-export function prepareWorkerWorktreeForRemoval(teamName, workerName, repoRoot, worktreePath) {
+export function prepareWorkerWorktreeForRemoval(teamName, workerName, repoRoot, worktreePath, options = {}) {
     const wtPath = worktreePath ?? getWorktreePath(repoRoot, teamName, workerName);
-    checkWorkerWorktreeRemovalSafety(teamName, workerName, repoRoot, wtPath);
+    checkWorkerWorktreeRemovalSafety(teamName, workerName, repoRoot, wtPath, options);
     const agentsRestore = restoreWorktreeRootAgents(teamName, workerName, repoRoot, wtPath);
     if (agentsRestore.reason === 'agents_dirty') {
         const error = new Error(`agents_dirty: preserving modified worktree root AGENTS.md at ${join(wtPath, 'AGENTS.md')}`);
@@ -507,10 +508,34 @@ export function removeWorkerWorktree(teamName, workerName, repoRoot) {
             error.code = 'worktree_unmerged';
             throw error;
         }
-        prepareWorkerWorktreeForRemoval(teamName, workerName, repoRoot, wtPath);
+        // With OMC_PRESERVE_DIRTY set, the changes of a dirty worker are copied first (the copy outside the worktree survives the removal),
+        // so the dirty refusal is not needed: the copy is the protection, and a forced removal then drops the worktree.
+        const preserveMode = preserveModeFromEnv(process.env.OMC_PRESERVE_DIRTY);
+        const preserving = preserveMode !== 'off';
+        prepareWorkerWorktreeForRemoval(teamName, workerName, repoRoot, wtPath, { dirtyPreserved: preserving });
+        if (preserving) {
+            const snapshot = preserveDirtyWorktree(wtPath, {
+                commonDirOf: repoRoot,
+                maxBytes: preserveMaxBytesFromEnv(process.env.OMC_PRESERVE_MAX_BYTES),
+            });
+            if (preserveMode === 'require' && !snapshot.snapshotComplete) {
+                const error = new Error(`worktree_preserve_incomplete: not removing ${wtPath}, its snapshot is incomplete (${snapshot.incompleteReasons.join(', ')})`);
+                error.code = 'worktree_preserve_incomplete';
+                throw error;
+            }
+            // A registration whose directory no longer is a worktree is dropped first, so the directory is removed as a plain one below.
+            try {
+                execFileSync('git', ['worktree', 'prune'], { cwd: repoRoot, stdio: 'pipe', windowsHide: true });
+            }
+            catch { /* ignore */ }
+        }
         const wasRegisteredWorktree = isRegisteredWorktreePath(repoRoot, wtPath);
         try {
-            execFileSync('git', ['worktree', 'remove', wtPath], { cwd: repoRoot, stdio: 'pipe', windowsHide: true });
+            execFileSync('git', preserving ? ['worktree', 'remove', '--force', wtPath] : ['worktree', 'remove', wtPath], {
+                cwd: repoRoot,
+                stdio: 'pipe',
+                windowsHide: true,
+            });
         }
         catch (err) {
             if (wasRegisteredWorktree) {
@@ -589,4 +614,3 @@ export function cleanupTeamWorktrees(teamName, repoRoot) {
     }
     return { removed, preserved };
 }
-//# sourceMappingURL=git-worktree.js.map

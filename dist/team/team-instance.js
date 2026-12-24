@@ -620,10 +620,6 @@ export async function releaseFailedStartupReservationUnderLock(input, options = 
     if (await readReservation(binding))
         fail('team_instance_reservation_release_failed', 'reservation_release_unverified');
 }
-export function releaseFailedStartupReservation(input, options = {}) {
-    const binding = bindingFromBoundInput(input);
-    return withTeamInstanceLifecycleLock(binding.cwd, binding.team_name, () => releaseFailedStartupReservationUnderLock(binding, options), options.timeoutMs);
-}
 async function renameIntoDetachedRoot(binding, options) {
     await assertBindingPathsSafe(binding);
     const paths = expectedPaths(binding);
@@ -860,4 +856,3 @@ export function retryTeamInstanceDisposal(input, authorization, options = {}) {
     const binding = bindingFromBoundInput(input);
     return withTeamInstanceLifecycleLock(binding.cwd, binding.team_name, () => retryTeamInstanceDisposalUnderLock(binding, authorization, options), options.timeoutMs);
 }
-//# sourceMappingURL=team-instance.js.map

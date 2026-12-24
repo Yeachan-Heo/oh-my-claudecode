@@ -5,4 +5,3 @@
  * with per-event, per-platform overrides.
  */
 export {};
-//# sourceMappingURL=hook-config-types.js.map

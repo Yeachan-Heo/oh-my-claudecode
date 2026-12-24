@@ -133,6 +133,123 @@ describe('allocation-policy', () => {
         const results = allocateTasksToWorkers(tasks, workers);
         expect(results[0].workerName).toBe('w2');
       });
+
+      it('breaks an exact score tie by array order, with no role preference (integer scores keep the tie exact)', () => {
+        // Both workers score exactly -2 with integer scores:
+        // w1 = 10 - 6 * 2, w2 = 0 - 1 * 2.
+        const tasks = [makeTask('t1', 'executor')];
+        const workers = [
+          makeWorker('w1', 'executor', 6),
+          makeWorker('w2', 'test-engineer', 1),
+        ];
+
+        const results = allocateTasksToWorkers(tasks, workers);
+        expect(results[0].workerName).toBe('w1');
+
+        // Reversed order: the first worker wins the tie even though it does not match the role.
+        // A role-based tie-break would pick w1 here and fail this check.
+        const reversed = allocateTasksToWorkers(tasks, [workers[1], workers[0]]);
+        expect(reversed[0].workerName).toBe('w2');
+      });
+    });
+
+    describe('worker profiles', () => {
+      it('routes by handled keywords in a uniform pool when profiles exist', () => {
+        const workers: WorkerAllocationInput[] = [
+          { name: 'w1', role: 'executor', currentLoad: 0, profile: { handles: ['css'] } },
+          { name: 'w2', role: 'executor', currentLoad: 0, profile: { handles: ['sql'] } },
+        ];
+
+        const sql = allocateTasksToWorkers(
+          [{ id: 't1', subject: 'fix sql migration', description: 'fix sql migration' }],
+          workers,
+        );
+        expect(sql[0].workerName).toBe('w2');
+
+        const css = allocateTasksToWorkers(
+          [{ id: 't1', subject: 'css grid', description: 'css grid' }],
+          workers,
+        );
+        expect(css[0].workerName).toBe('w1');
+      });
+
+      it('penalises a worker whose does_not_handle matches the task', () => {
+        const workers: WorkerAllocationInput[] = [
+          { name: 'w1', role: 'executor', currentLoad: 0, profile: { does_not_handle: ['sql'] } },
+          { name: 'w2', role: 'executor', currentLoad: 0 },
+        ];
+
+        const results = allocateTasksToWorkers(
+          [{ id: 't1', subject: 'fix sql migration', description: 'fix sql migration' }],
+          workers,
+        );
+        expect(results[0].workerName).toBe('w2');
+      });
+
+      it('keeps sending two sql tasks to the worker that handles sql as load grows', () => {
+        const workers: WorkerAllocationInput[] = [
+          { name: 'w1', role: 'executor', currentLoad: 0, profile: { handles: ['sql'] } },
+          { name: 'w2', role: 'executor', currentLoad: 0 },
+        ];
+
+        // Scores with the current weights: w1 = 5 + 4 = 9, then 5 - 2 + 4 = 7; w2 = 5 both times.
+        const results = allocateTasksToWorkers(
+          [
+            { id: 't1', subject: 'fix sql migration', description: 'fix sql migration' },
+            { id: 't2', subject: 'fix sql migration', description: 'fix sql migration' },
+          ],
+          workers,
+        );
+        expect(results.map(r => r.workerName)).toEqual(['w1', 'w1']);
+      });
+    });
+
+    describe('trust routing', () => {
+      const workers: WorkerAllocationInput[] = [
+        { name: 'w1', role: 'executor', currentLoad: 0, trust: 'proven' },
+        { name: 'w2', role: 'executor', currentLoad: 0, trust: 'tentative' },
+      ];
+
+      it('sends a critical task to the proven worker', () => {
+        const results = allocateTasksToWorkers(
+          [{ id: 't1', subject: 'Migrate schema', description: 'Migrate schema', risk: 'critical' }],
+          workers,
+        );
+        expect(results[0].workerName).toBe('w1');
+      });
+
+      it('sends a critical task to the proven worker even when it stands second and carries load', () => {
+        // Scores with the current weights: w1 tentative = 5; w2 proven = 5 - 2 + 5 = 8.
+        const results = allocateTasksToWorkers(
+          [{ id: 't1', subject: 'Migrate schema', description: 'Migrate schema', risk: 'critical' }],
+          [
+            { name: 'w1', role: 'executor', currentLoad: 0, trust: 'tentative' },
+            { name: 'w2', role: 'executor', currentLoad: 1, trust: 'proven' },
+          ],
+        );
+        expect(results[0].workerName).toBe('w2');
+      });
+
+      it('sends a low-risk task to the tentative worker', () => {
+        const results = allocateTasksToWorkers(
+          [{ id: 't1', subject: 'Rename label', description: 'Rename label', risk: 'low' }],
+          workers,
+        );
+        expect(results[0].workerName).toBe('w2');
+      });
+
+      it('falls back to the best worker and names the gap when no worker is proven', () => {
+        const unproven: WorkerAllocationInput[] = [
+          { name: 'w1', role: 'executor', currentLoad: 0, trust: 'tentative' },
+          { name: 'w2', role: 'executor', currentLoad: 0, trust: 'operational' },
+        ];
+        const results = allocateTasksToWorkers(
+          [{ id: 't1', subject: 'Migrate schema', description: 'Migrate schema', risk: 'critical' }],
+          unproven,
+        );
+        expect(results[0].workerName).toBe('w1');
+        expect(results[0].reason).toContain('no_proven_worker');
+      });
     });
 
     it('includes reason string in all results', () => {

@@ -29,4 +29,3 @@ export declare function isUpstreamReady(stats: SentinelStats, policy: SentinelRe
  * Convenience wrapper: analyze a log file and check readiness.
  */
 export declare function checkSentinelHealth(logPath: string, workspace?: string): SentinelReadinessResult;
-//# sourceMappingURL=sentinel.d.ts.map

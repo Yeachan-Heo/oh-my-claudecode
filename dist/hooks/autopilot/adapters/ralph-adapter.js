@@ -101,4 +101,3 @@ Signal: ${RALPH_COMPLETION_SIGNAL}
 `;
     },
 };
-//# sourceMappingURL=ralph-adapter.js.map

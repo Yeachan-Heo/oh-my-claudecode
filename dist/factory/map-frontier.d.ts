@@ -70,4 +70,3 @@ export declare function gateClassFor(type: WayfinderTicketType, labels: string[]
  * verification).
  */
 export declare function enumerateFrontier(mapNumber: number, records: readonly TicketRecord[]): Frontier;
-//# sourceMappingURL=map-frontier.d.ts.map

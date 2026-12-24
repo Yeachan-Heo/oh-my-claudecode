@@ -111,4 +111,3 @@ export declare function formatNotepadContext(directory: string): string | null;
  * Format full notepad for display
  */
 export declare function formatFullNotepad(directory: string): string | null;
-//# sourceMappingURL=index.d.ts.map

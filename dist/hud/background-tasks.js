@@ -197,4 +197,3 @@ export function clearBackgroundTasks(directory, sessionId) {
         return false;
     }
 }
-//# sourceMappingURL=background-tasks.js.map

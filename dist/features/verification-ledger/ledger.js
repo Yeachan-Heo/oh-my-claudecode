@@ -138,4 +138,3 @@ export async function readLedger(ledgerPath) {
     }
     return entries;
 }
-//# sourceMappingURL=ledger.js.map

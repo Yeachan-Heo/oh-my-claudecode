@@ -4,4 +4,3 @@
  * so one bad line does not hide or break the rest.
  */
 export declare function parseJsonLines<T>(raw: string): T[];
-//# sourceMappingURL=jsonl.d.ts.map

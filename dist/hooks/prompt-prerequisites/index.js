@@ -266,4 +266,3 @@ export function buildPromptPrerequisiteDenyReason(state, toolName) {
         : "";
     return `[PROMPT PREREQUISITES] Blocking ${toolName || "tool"} until prompt prerequisites are completed. ${toolBits} ${fileBits}`.trim();
 }
-//# sourceMappingURL=index.js.map

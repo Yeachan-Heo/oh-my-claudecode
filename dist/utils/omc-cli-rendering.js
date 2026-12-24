@@ -43,4 +43,3 @@ export function rewriteOmcCliInvocations(text, options = {}) {
         return `${lineStart}${leader}${prefix} ${suffix}`;
     });
 }
-//# sourceMappingURL=omc-cli-rendering.js.map

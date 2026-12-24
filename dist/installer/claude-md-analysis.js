@@ -200,4 +200,3 @@ export function removeClaudeMdRanges(content, ranges) {
 export function getLegacyGuideManifestForVerification() {
     return LEGACY_CLAUDE_MD_VARIANTS;
 }
-//# sourceMappingURL=claude-md-analysis.js.map

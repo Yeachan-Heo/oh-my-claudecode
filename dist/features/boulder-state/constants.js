@@ -18,4 +18,3 @@ export const NOTEPAD_BASE_PATH = `${BOULDER_DIR}/${NOTEPAD_DIR}`;
 export const PLANNER_PLANS_DIR = OmcPaths.PLANS;
 /** Plan file extension */
 export const PLAN_EXTENSION = '.md';
-//# sourceMappingURL=constants.js.map

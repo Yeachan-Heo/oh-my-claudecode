@@ -12,10 +12,24 @@ export const ASK_USAGE = [
     '   or: omc ask <claude|codex|gemini|antigravity|grok|cursor|muse> --prompt "<prompt>"',
     '   or: omc ask <claude|codex|gemini|antigravity|grok|cursor|muse> --agent-prompt <role> "<prompt>"',
     '   or: omc ask <claude|codex|gemini|antigravity|grok|cursor|muse> --agent-prompt=<role> --prompt "<prompt>"',
+    'Agent roles analyst, architect, code-reviewer, critic, document-specialist, explore and security-reviewer run read-only by default on claude, codex and gemini; --allow-write gives write access.',
 ].join('\n');
 const ASK_PROVIDERS = ['claude', 'codex', 'gemini', 'antigravity', 'grok', 'cursor', 'muse'];
 const ASK_PROVIDER_SET = new Set(ASK_PROVIDERS);
 const ASK_AGENT_PROMPT_FLAG = '--agent-prompt';
+const ASK_READ_ONLY_FLAG = '--read-only';
+const ASK_ALLOW_WRITE_FLAG = '--allow-write';
+// Roles whose advisor runs read-only unless the caller passes --allow-write. Same seven roles as the
+// `readonly` profile. verifier and scientist are not listed: verifier runs tests itself.
+export const ASK_READ_ONLY_ROLES = new Set([
+    'analyst',
+    'architect',
+    'code-reviewer',
+    'critic',
+    'document-specialist',
+    'explore',
+    'security-reviewer',
+]);
 const SAFE_ROLE_PATTERN = /^[a-z][a-z0-9-]*$/;
 const ASK_ADVISOR_SCRIPT_ENV = 'OMC_ASK_ADVISOR_SCRIPT';
 const ASK_ADVISOR_SCRIPT_ENV_ALIAS = 'OMX_ASK_ADVISOR_SCRIPT';
@@ -101,9 +115,19 @@ export function parseAskArgs(args) {
         throw askUsageError('Missing prompt text.');
     }
     let agentPromptRole;
+    let explicitReadOnly = false;
+    let allowWrite = false;
     let prompt = '';
     for (let i = 0; i < rest.length; i += 1) {
         const token = rest[i];
+        if (token === ASK_READ_ONLY_FLAG) {
+            explicitReadOnly = true;
+            continue;
+        }
+        if (token === ASK_ALLOW_WRITE_FLAG) {
+            allowWrite = true;
+            continue;
+        }
         if (token === ASK_AGENT_PROMPT_FLAG) {
             const role = rest[i + 1]?.trim();
             if (!role || role.startsWith('-')) {
@@ -136,10 +160,14 @@ export function parseAskArgs(args) {
     if (!prompt) {
         throw askUsageError('Missing prompt text.');
     }
+    // --allow-write overrides both the explicit --read-only and the role default.
+    const roleReadOnly = agentPromptRole !== undefined && ASK_READ_ONLY_ROLES.has(agentPromptRole.toLowerCase());
+    const readOnly = !allowWrite && (explicitReadOnly || roleReadOnly);
     return {
         provider: provider,
         prompt,
         ...(agentPromptRole ? { agentPromptRole } : {}),
+        ...(readOnly ? { readOnly } : {}),
     };
 }
 export function resolveAskAdvisorScriptPath(packageRoot = getPackageRoot(), env = process.env) {
@@ -180,13 +208,14 @@ export async function askCommand(args) {
         const agentPromptContent = await resolveAgentPromptContent(parsed.agentPromptRole, promptsDir);
         finalPrompt = `${agentPromptContent}\n\n${parsed.prompt}`;
     }
-    const child = spawnSync(process.execPath, [advisorScriptPath, parsed.provider, finalPrompt], {
+    const child = spawnSync(process.execPath, [advisorScriptPath, ...(parsed.readOnly ? [ASK_READ_ONLY_FLAG] : []), parsed.provider, finalPrompt], {
         cwd: process.cwd(),
         env: {
             ...process.env,
             [ASK_ORIGINAL_TASK_ENV]: parsed.prompt,
         },
         stdio: ['ignore', 'pipe', 'pipe'],
+        windowsHide: true,
     });
     if (child.stdout && child.stdout.length > 0) {
         process.stdout.write(child.stdout);
@@ -204,4 +233,3 @@ export async function askCommand(args) {
         process.exitCode = status;
     }
 }
-//# sourceMappingURL=ask.js.map

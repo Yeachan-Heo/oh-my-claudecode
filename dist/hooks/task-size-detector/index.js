@@ -189,4 +189,3 @@ export const HEAVY_MODE_KEYWORDS = new Set([
 export function isHeavyMode(keywordType) {
     return HEAVY_MODE_KEYWORDS.has(keywordType);
 }
-//# sourceMappingURL=index.js.map
