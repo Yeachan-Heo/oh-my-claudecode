@@ -369,6 +369,8 @@ Off unless `OMC_TEMP_CLEANUP` is `track` or `clean`. The `PostToolUse` verifier 
 - `track` only records.
 - `clean` also deletes at `SessionEnd`: the tracked test files of the ending session, the test files of sessions that ended with files left, and the tracked temp files older than seven days (at most 200 per run).
 - `omc tmp status`, `omc tmp dry-run` and `omc tmp clean` show or delete the tracked files on demand; `omc tmp forget <path>` stops tracking a file and keeps it.
+- `omc tmp track <path> <test|temp>` tracks a file by hand under the hook's rules, except that the category you give replaces the file-name rule (so `notes.md` can be tracked as `temp`), and the scratchpad, which only the hook knows, cannot be tracked by hand; the current directory is the project directory, unless it is the temp root or above it. Its rows belong to the `manual` session, which never ends, so `clean`, `dry-run` and `SessionEnd` never collect a `test` row; `forget`, or `deep` for a file over 500 MB, removes it.
+- `omc tmp deep` lists the stale OMC temp directories and the tracked files over 500 MB, and exits 1 without deleting anything. The list shows only what `--yes` would delete: a tracked file whose inode, path or size no longer matches is left out, because `--yes` only drops its row. `omc tmp deep --yes` deletes the rest. A directory qualifies when it lies directly under `os.tmpdir()`, its name starts with `omc-jev-`, `omc-ask-` or `provider-advisor-`, it is a plain directory owned by the current user, and it was last modified more than 24 hours ago. Each deletion is logged to `temp-cleanup.log`. It runs only when you invoke it.
 
 With the switch unset, nothing is tracked and the session-end outcome has no `tempCleanup` entry.
 
