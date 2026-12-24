@@ -58,7 +58,7 @@ interface HookRun {
 }
 
 /**
- * One pre-tool-enforcer hook run. A crash or a stdout that is not one JSON object throws, so no test passes on a hook that did not run
+ * One run of a hook script. A crash or a stdout that is not one JSON object throws, so no test passes on a hook that did not run
  * (a crashed hook would otherwise read as an allow).
  */
 function runHookOn(script: string, payload: Record<string, unknown>, env: Record<string, string>): HookRun {
@@ -70,7 +70,7 @@ function runHookOn(script: string, payload: Record<string, unknown>, env: Record
     timeout: CHILD_TIMEOUT_MS,
   });
   const detail = run.error?.message ?? run.stderr;
-  if (run.error) throw new Error(`pre-tool-enforcer did not run: ${detail}`);
+  if (run.error) throw new Error(`${script} did not run: ${detail}`);
   let output: { hookSpecificOutput?: { permissionDecision?: string; permissionDecisionReason?: string } } | null = null;
   try {
     output = JSON.parse(run.stdout.trim());
@@ -78,7 +78,7 @@ function runHookOn(script: string, payload: Record<string, unknown>, env: Record
     output = null;
   }
   if (output === null || typeof output !== 'object') {
-    throw new Error(`pre-tool-enforcer printed no decision: stdout ${JSON.stringify(run.stdout)}; stderr ${run.stderr}`);
+    throw new Error(`${script} printed no decision: stdout ${JSON.stringify(run.stdout)}; stderr ${run.stderr}`);
   }
   const specific = output.hookSpecificOutput;
   return { denied: specific?.permissionDecision === 'deny', reason: specific?.permissionDecisionReason ?? '', detail };
