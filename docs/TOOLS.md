@@ -2463,6 +2463,7 @@ While a group is enabled, the server sends one instructions line for it.
 | `x` | `x_read`, and `x_search` when an xAI key is set |
 | `jq` | `jq_query` |
 | `homeassistant` | `ha_list_entities`, `ha_get_state`, `ha_list_services`, `ha_call_service` (also switched on by `OMC_HOMEASSISTANT=1`; needs `HASS_TOKEN`, and `HASS_URL` if not the default) |
+| `voice` | `voice_call` (also needs `OMC_VOICE_CALL=1`) |
 | `channels` | `room_events`, `room_send` (rooms need `OMC_ROOM_EVENTS=1`) |
 | `custom` | the tools of the [custom tool directories](#custom-tools) (standalone server only) |
 | `document` | `document_read` |
@@ -2603,6 +2604,18 @@ Returns the messages recorded for a room after `sinceCursor` (default 0), as JSO
 
 Sends `text` to a room through the notification chat of its platform. The room must be the chat the notification config names for that platform. A room outside `rooms` is refused with `room-not-allowed`, and nothing is sent.
 
+## Voice calls
+
+Opt-in group `voice`, with the switch `OMC_VOICE_CALL=1`. The tool `voice_call` places and steers a phone call for the owner. The provider and the public address of the local receiver are set in `<claude config dir>/.omc/voice/calls.json` (`provider`: `mock`, `twilio`, `telnyx` or `plivo`; `publicBaseUrl` over https, reached through a tunnel the owner runs; `accountId`; `from` in E.164; `telnyxPublicKey`; `language`; `voice`; `defaultPolicy`; `staleCallReaperSeconds`). `voice` is the Twilio Say voice, sent together with `language`. A pl-PL call defaults to `Polly.Ewa`, a Standard Polish voice (Amazon Polly). Twilio bills Standard voices; the free Basic voices (`man`, `woman`) do not speak Polish and are not for production. The Standard price is not checked in this document. Secrets come from the environment: `OMC_TWILIO_AUTH_TOKEN`, `OMC_TELNYX_API_KEY`, `OMC_PLIVO_AUTH_TOKEN` and, for `mode: realtime`, `OMC_VOICE_REALTIME_API_KEY`. Without `calls.json` the provider is `mock`, which places no call.
+
+Actions: `initiate_call` (`to`, `task`, optional `policy` and `mode`), `steer_call` (`callId`, `text`), `continue_call` (`callId`), `speak_to_user` (`callId`, `text`), `end_call` (`callId`; writes the report to the owner's pane and to `<stateDir>/<callId>.report.md`; the pane gets the report once, however the call ended, and a report the pane did not get is retried by the next `end_call`), `get_status` (`callId`). Calls are kept in `calls.jsonl`, mode 0600. For a long call, `get_status` keeps the first line (the state) and the end of the transcript; the start that does not fit is cut and marked as cut.
+
+Policy: `none` lets the agent speak no line of its own; `safe-read-only` and `owner` let it answer alone with no tools. `owner` also tells it to propose actions and not promise them.
+
+Mode `classic` on Twilio uses speech turns (Twilio does speech recognition and synthesis). Mode `realtime` on Twilio bridges the call to a live voice session; the session asks the agent through `agent_consult`. Telnyx and Plivo calls are outbound speech only: the opening line and the owner's lines are spoken, the callee's words are not captured.
+
+The result of every action is untrusted data.
+
 ## Disabling Tool Groups
 
 Set `OMC_DISABLE_TOOLS` to a comma-separated list of group names to hide those tools from the standalone MCP server and from the in-process server (`omcToolsServer`, `createOmcSession()`) when the server starts. Names are case-insensitive; unknown names are ignored.
@@ -2649,6 +2662,7 @@ export OMC_DISABLE_TOOLS="lsp,python-repl,project-memory"
 | `binary` | all `binary_*` tools |
 | `meetings` | `meetings` |
 | `mem` | all `mem_*` tools |
+| `voice` | `voice_call` |
 | `tts` | `tts` (opt-in group) |
 | `media` | `media_frame` (registered only with `OMC_MEDIA_UNDERSTANDING=1`) |
 | `music` | `generate_music` (opt-in group) |

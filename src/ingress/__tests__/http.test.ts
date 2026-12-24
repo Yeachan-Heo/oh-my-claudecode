@@ -74,6 +74,11 @@ describe('ingress receiver', () => {
     expect(calls).toEqual([]);
   });
 
+  it('refuses to start with a bearer route and no token', async () => {
+    const route = { method: 'POST' as const, path: '/hook', handle: async () => ({ status: 200 }) };
+    await expect(startIngress({ port: 0, token: '', routes: [route] })).rejects.toThrow(/token/);
+  });
+
   it('answers 400 to a path that is not a valid URL, and keeps serving', async () => {
     server = await start();
     const headers = { Authorization: `Bearer ${TOKEN}`, 'Content-Type': 'application/json' };

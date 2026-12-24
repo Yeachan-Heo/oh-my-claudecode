@@ -523,23 +523,20 @@ export async function notify(
     if (event === "session-idle" && process.env.OMC_VOICE_TELEGRAM_REPLY === "1" && payload.lastAssistantMessage) {
       const telegram = getEffectivePlatformConfig<TelegramNotificationConfig>("telegram", config, event);
       const telegramText = result.results.find((r) => r.platform === "telegram");
-      if (
-        telegram?.enabled &&
-        activePlatforms.has("telegram") &&
-        !telegramText &&
-        result.results.some((r) => r.error === "Dispatch timeout") &&
-        (await voiceReplyDue(payload.sessionId))
-      ) {
-        // The timed-out result has no Telegram entry, so the text's message id is unknown and no voice note can reply to it.
-        await reportVoiceFailure("Dispatch timeout: no Telegram text result, so no voice note was sent");
-      }
       if (telegram?.enabled && telegramText && telegramText.error !== "Not configured") {
-        const voice = await replyByVoice(telegram, payload.lastAssistantMessage, payload.sessionId, telegramText.messageId);
-        if (voice?.success && voice.messageId && payload.tmuxPaneId) {
-          try {
-            await registerReplyMessage(payload, "telegram", voice.messageId);
-          } catch {
-            // Non-fatal: reply correlation is best-effort
+        if (telegramText.error === "Dispatch timeout" || telegramText.error === "Request timeout") {
+          // The text may still be on its way and its message id is unknown, so no voice note can reply to it.
+          if (await voiceReplyDue(payload.sessionId)) {
+            await reportVoiceFailure(`${telegramText.error}: no Telegram message id, so no voice note was sent`);
+          }
+        } else {
+          const voice = await replyByVoice(telegram, payload.lastAssistantMessage, payload.sessionId, telegramText.messageId);
+          if (voice?.success && voice.messageId && payload.tmuxPaneId) {
+            try {
+              await registerReplyMessage(payload, "telegram", voice.messageId);
+            } catch {
+              // Non-fatal: reply correlation is best-effort
+            }
           }
         }
       }

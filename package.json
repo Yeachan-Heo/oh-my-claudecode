@@ -33,6 +33,7 @@
     "bridge",
     "bridge/mcp-server.cjs",
     "bridge/team-mcp.cjs",
+    "bridge/channel-mcp.cjs",
     "bridge/claude-md-coordinator.cjs",
     "bridge/cli.cjs",
     "bridge/runtime-cli.cjs",
@@ -138,9 +139,11 @@
     "zod": "^3.23.8"
   },
   "optionalDependencies": {
+    "baileys": "7.0.0-rc14",
     "mailauth": "^8.2.1",
     "maxmind": "^5.1.1",
-    "pdf-lib": "1.17.1"
+    "pdf-lib": "1.17.1",
+    "zca-js": "2.2.0"
   },
   "devDependencies": {
     "@anthropic-ai/sdk": "^0.78.0",

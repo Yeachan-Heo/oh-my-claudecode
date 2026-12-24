@@ -20,12 +20,27 @@ export interface InboundDisposition {
  * Receives one inbound message and returns what became of it: an InboundDisposition, or a promise of one. The caller
  * applies the sender gate, deduplication and routing. An adapter that does not need the result ignores it. The return
  * type is unknown so that any handler still fits; an adapter checks the value it gets back before it relies on it.
+ *
+ * A durable handler is synchronous: it writes to the queue before it returns, and a throw is how a webhook learns that
+ * the message was not stored.
  */
 export type InboundHandler = (message: InboundMessage) => unknown;
+
+/** Final outcome of a durable inbound message. A message whose reply failed is retried by the queue and gets none. */
+export type PromptOutcome = "delivered" | "dropped";
 
 export interface PlatformAdapter {
   /** Platform id: the value of the route `platform` field and of the notification platform name. */
   readonly id: string;
+  /**
+   * Set on adapters that receive HTTP webhooks: each inbound message is written to the durable queue before the webhook
+   * is answered, and the poll loop hands it to the reply path later.
+   */
+  readonly durableInbound?: true;
+  /** Durable inbound only: awaited before the message is handled; false drops it. */
+  readonly beforePrompt?: (message: InboundMessage) => Promise<boolean>;
+  /** Durable inbound only: awaited once the message is delivered or dropped for good. */
+  readonly onPromptSettled?: (message: InboundMessage, outcome: PromptOutcome) => Promise<void>;
   /** Deliver one notification. Errors are reported in the result, never thrown. */
   send(payload: NotificationPayload): Promise<NotificationResult>;
   /** Reply in the chat an inbound message came from, through the adapter's own transport. Absent when the adapter cannot reply in a chat; the caller then sends nothing. */

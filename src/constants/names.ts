@@ -62,6 +62,7 @@ export const TOOL_CATEGORIES = {
   X: 'x',
   MEDIA: 'media',
   HOMEASSISTANT: 'homeassistant',
+  VOICE: 'voice',
   CHANNELS: 'channels',
   CUSTOM: 'custom',
   DOCUMENT: 'document',

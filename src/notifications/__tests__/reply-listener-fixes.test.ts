@@ -11,6 +11,8 @@ import { parseReplyRoutes, type InboundMessage } from "../inbound-router.js";
 import { pairingPaths } from "../platforms/pairing.js";
 import { registerMessage } from "../session-registry.js";
 import { registerPlatform, type InboundDisposition, type InboundHandler } from "../platforms/registry.js";
+import { ingressQueuePath } from "../channel-state.js";
+import { openIngressQueue } from "../ingress-queue.js";
 
 // The state paths are fixed when reply-listener.ts is loaded, so the state directory must be set before that.
 const stateHome = await vi.hoisted(async () => {
@@ -54,6 +56,7 @@ import { getProcessStartIdentity } from "../../platform/index.js";
 import {
   buildReplyInjectionSteps,
   createMinimalDaemonEnv,
+  drainIngressQueue,
   processSlackSocketMessage,
   startAdapterInbound,
   RateLimiter,
@@ -607,6 +610,124 @@ describe("chat adapters that take input start with the daemon", () => {
     expect(handle).toHaveBeenCalledTimes(1);
     expect(handle.mock.calls[0][0]).toMatchObject({ platform: "test-inbound", messageId: "m1", text: "hi" });
     abort.abort();
+  });
+});
+
+/** A durable fake adapter: each of its messages is written to the ingress queue, and its senders are the users in its list. */
+const FAKE_QUEUE_ID = "fakequeue";
+const durableStarted: { handler?: InboundHandler } = {};
+
+function registerDurableFakeAdapter(): void {
+  registerPlatform({
+    id: FAKE_QUEUE_ID,
+    durableInbound: true,
+    send: () => Promise.reject(new Error("the durable fake adapter does not send")),
+    startInbound: async (onMessage) => {
+      durableStarted.handler = onMessage;
+    },
+  });
+}
+
+type ChatHandle = (
+  message: InboundMessage,
+  config: ReplyListenerDaemonConfig,
+  state: ReplyListenerState,
+  rateLimiter: RateLimiter,
+) => Promise<InboundDisposition>;
+
+describe("a durable chat adapter's message goes to the ingress queue, and a failed injection is retried from it", () => {
+  const config = { includePrefix: false, maxMessageLength: 500 } as unknown as ReplyListenerDaemonConfig;
+  const state = { errors: 0, messagesInjected: 0 } as unknown as ReplyListenerState;
+
+  /** The message as the platform reports it: the adapter binds it to its own id, so the platform named here is replaced. */
+  const durableMessage = (overrides: Partial<InboundMessage>): InboundMessage =>
+    fakeMessage({ platform: "spoofed", ...overrides });
+
+  /**
+   * Starts the daemon's inbound loop over the durable fake adapter with the chat handler and store given, or the daemon's
+   * own when omitted, and returns the function that delivers one message to that adapter.
+   */
+  function startDurableInbound(handle?: ChatHandle, store?: InboundHandler): InboundHandler {
+    durableStarted.handler = undefined;
+    startAdapterInbound(config, state, new RateLimiter(100), new AbortController().signal, () => {}, handle, store);
+    const onMessage = durableStarted.handler;
+    if (onMessage === undefined) throw new Error("the durable fake adapter did not start its inbound loop");
+    return onMessage;
+  }
+
+  /** The row counts of the ingress queue the daemon writes, read through a second connection to the same file. */
+  function queueCounts() {
+    const queue = openIngressQueue(ingressQueuePath());
+    try {
+      return queue.countByState();
+    } finally {
+      queue.close();
+    }
+  }
+
+  beforeAll(() => {
+    registerDurableFakeAdapter();
+  });
+
+  beforeEach(() => {
+    process.env.OMC_FAKEQUEUE = "1";
+    process.env.OMC_FAKEQUEUE_ALLOWED_USERS = "42";
+    mocks.capturePaneContent.mockReturnValue("Claude Code session output");
+    mocks.sendToPane.mockReturnValue(true);
+  });
+
+  afterEach(() => {
+    delete process.env.OMC_FAKEQUEUE;
+    delete process.env.OMC_FAKEQUEUE_ALLOWED_USERS;
+    vi.useRealTimers();
+  });
+
+  it("the message goes to the store bound to the adapter's id, and the chat handler is not called", () => {
+    const stored: InboundMessage[] = [];
+    const store = vi.fn((message: InboundMessage) => {
+      stored.push(message);
+    });
+    const handle = vi.fn(
+      async (
+        _message: InboundMessage,
+        _config: ReplyListenerDaemonConfig,
+        _state: ReplyListenerState,
+        _limiter: RateLimiter,
+      ): Promise<InboundDisposition> => ({ accepted: false }),
+    );
+
+    const deliver = startDurableInbound(handle, store);
+    deliver(durableMessage({ messageId: "d-1", text: "stored first" }));
+
+    expect(store).toHaveBeenCalledTimes(1);
+    expect(stored[0]).toMatchObject({ platform: FAKE_QUEUE_ID, messageId: "d-1", text: "stored first" });
+    expect(handle).not.toHaveBeenCalled();
+  });
+
+  it("a message whose injection fails stays pending, and its retry is injected once and marked done", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(new Date("2026-12-23T12:00:00Z"));
+    registerMessage({
+      platform: FAKE_QUEUE_ID,
+      messageId: "bot-root-queue",
+      sessionId: "s-queue",
+      tmuxPaneId: "%63",
+      tmuxSessionName: "",
+      event: "session-idle",
+      createdAt: new Date().toISOString(),
+    });
+    mocks.sendToPane.mockReturnValueOnce(false);
+    const deliver = startDurableInbound();
+
+    deliver(durableMessage({ messageId: "d-reply-1", replyTo: "bot-root-queue", text: "run it" }));
+    await drainIngressQueue(config, state, new RateLimiter(100));
+    expect(queueCounts()).toMatchObject({ pending: 1, done: 0, dead: 0 });
+
+    // The first retry is due one second after the failed attempt (retryDelayMs(1)).
+    vi.setSystemTime(new Date("2026-12-23T12:00:01Z"));
+    await drainIngressQueue(config, state, new RateLimiter(100));
+    expect(queueCounts()).toMatchObject({ pending: 0, done: 1, dead: 0 });
+    expect(mocks.sendToPane.mock.results.map((result) => result.value)).toEqual([false, true]);
   });
 });
 
