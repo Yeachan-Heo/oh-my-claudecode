@@ -445,6 +445,15 @@ describe('SessionEnd durable worker', () => {
     expect(takeSessionEndDiscoveryPage(directory, 1)).toEqual([]);
   });
 
+  it('forwards the chat adapter switches and their settings to the worker, not other variables', () => {
+    vi.stubEnv('OMC_NTFY', '1');
+    vi.stubEnv('OMC_NTFY_TOPIC', 'alerts');
+    vi.stubEnv('OMC_NTFY_TOKEN', 'ntfy-secret');
+    vi.stubEnv('OMC_UNRELATED_SETTING', 'not-forwarded');
+    expect(workerEnvironment()).toMatchObject({ OMC_NTFY: '1', OMC_NTFY_TOPIC: 'alerts', OMC_NTFY_TOKEN: 'ntfy-secret' });
+    expect(workerEnvironment()).not.toHaveProperty('OMC_UNRELATED_SETTING');
+  });
+
   it('persists only bounded original OpenClaw routing and clears it from worker ambient environments', () => {
     const directory = project();
     vi.stubEnv('OMC_OPENCLAW_CONFIG', '/tmp/original-session.json');

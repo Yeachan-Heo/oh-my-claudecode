@@ -4,8 +4,7 @@
  * Idea and category rules from hermes-agent's disk-cleanup plugin (MIT, plugins/disk-cleanup/disk_cleanup.py):
  * a file a Write call created (its response is of type create) and that matches a test or temp name is tracked; test files
  * go when their session ends, temp files after seven days. Scope is os.tmpdir() only, and never a project: the project
- * directory, a directory with a .git entry, the scratchpad and claude-* trees are excluded. The scratchpad is the
- * scratchpad_dir field of the hook input: the claude-* rule covers that directory on Unix only (Windows puts it under claude\).
+ * directory, a directory with a .git entry, the scratchpad and claude-* trees are excluded.
  *
  * State per session: <stateDir>/sessions/<sessionId>/temp-tracked.json (with a .bak copy of the previous state).
  * Decisions are appended to <stateDir>/temp-cleanup.log.

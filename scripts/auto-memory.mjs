@@ -13,6 +13,7 @@ import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { atomicWriteFileSync } from './lib/atomic-write.mjs';
+import { offRecordEverSync } from './lib/off-record-gate.mjs';
 import { readTranscript } from './lib/transcript-reader.mjs';
 import { projectSkillsDir, resolveOmcStateRoot } from './lib/state-root.mjs';
 import { hardenWindowsExeSearch } from './lib/windows-search.mjs';
@@ -107,8 +108,9 @@ function projectTranscriptDir(memoryRoot) {
   return join(configDir, 'projects', realPathOf(memoryRoot).replace(/[^A-Za-z0-9]/g, '-'));
 }
 
-// Sessions of the project that are idle for MIN_IDLE_MS to MAX_IDLE_MS, newest first. The excluded session is left out.
-function idleSessions(dir, now, excludeSession) {
+// Sessions of the project that are idle for MIN_IDLE_MS to MAX_IDLE_MS, newest first. The excluded session is left out, and so is
+// a session that was ever off-record (its trace or, from before the trace, its marker, see off-record-gate.mjs; `on-record` leaves the trace in place): its transcript is never read.
+function idleSessions(dir, now, excludeSession, env) {
   if (!existsSync(dir)) return [];
   const sessions = [];
   for (const name of readdirSync(dir)) {
@@ -116,6 +118,7 @@ function idleSessions(dir, now, excludeSession) {
     if (!name.endsWith('.jsonl') || name.startsWith('agent-')) continue;
     const sid = name.slice(0, -'.jsonl'.length);
     if (!SESSION_ID_PATTERN.test(sid) || sid === excludeSession) continue;
+    if (offRecordEverSync(sid, env)) continue;
     const file = join(dir, name);
     const stat = statSync(file);
     if (!stat.isFile()) continue;
@@ -238,7 +241,7 @@ async function rebuildStore({ dir, memoryRoot, env, now, limit, excludeSession, 
   const transcripts = projectTranscriptDir(memoryRoot);
   const quota = Math.min(Math.max(1, limit), MAX_SESSIONS_PER_RUN);
   const report = { status: 'ok', extracted: 0, failed: 0, skipped: 0, summary: false, summaryFailed: false, skills: 0, costUsd: 0, unavailable: false };
-  for (const session of idleSessions(transcripts, now, excludeSession)) {
+  for (const session of idleSessions(transcripts, now, excludeSession, env)) {
     if (report.extracted + report.failed >= quota) break;
     const job = jobs[session.sid];
     if (job?.mtimeMs === session.mtimeMs && job.state !== 'retry') continue;
@@ -265,6 +268,8 @@ async function rebuildStore({ dir, memoryRoot, env, now, limit, excludeSession, 
       report.skipped += 1;
       continue;
     }
+    // The switch may have come during an earlier call of this run: the session is checked again before its transcript is sent.
+    if (offRecordEverSync(session.sid, env)) continue;
     // A lease lost to another process stops the run: nothing more is read or written for this store.
     if (!renewLease(dir, owner)) break;
     const call = await runClaudeChild({ env, role: EXTRACT_ROLE, model: MODEL, prompt: extractPrompt(condense(entries)), maxTurns: 1 });

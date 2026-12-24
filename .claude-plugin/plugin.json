@@ -25,6 +25,7 @@
     "./skills/agent-reproduce-feature/",
     "./skills/agent-topology/",
     "./skills/ai-slop-cleaner/",
+    "./skills/annotate/",
     "./skills/api-debug/",
     "./skills/api-design/",
     "./skills/architect/",

@@ -4,8 +4,9 @@
  */
 
 import type { ReplyRoute } from "./types.js";
+import { platformAdapter } from "./platforms/registry.js";
 
-const ROUTE_PLATFORMS: readonly ReplyRoute["platform"][] = ["telegram", "discord-bot", "slack-bot"];
+const ROUTE_PLATFORMS: readonly string[] = ["telegram", "discord-bot", "slack-bot"];
 const DEFAULT_HISTORY_LIMIT = 50;
 const DEFAULT_MAX_INJECT_CHARS = 4000;
 
@@ -15,6 +16,8 @@ export interface InboundMessage {
   chat: string;
   thread?: string;
   senderId: string;
+  /** Id of the message this one replies to, when the platform reports it */
+  replyTo?: string;
   /** Display name of the sender, used in the injected text */
   sender: string;
   messageId: string;
@@ -65,8 +68,8 @@ function parseRoute(entry: unknown, index: number): ReplyRoute {
   if (!isRecord(entry)) throw new Error(`${field} must be an object`);
 
   const platform = entry.platform as ReplyRoute["platform"];
-  if (!ROUTE_PLATFORMS.includes(platform)) {
-    throw new Error(`${field}.platform must be one of ${ROUTE_PLATFORMS.join(", ")}`);
+  if (typeof platform !== "string" || (!ROUTE_PLATFORMS.includes(platform) && platformAdapter(platform) === undefined)) {
+    throw new Error(`${field}.platform must be one of ${ROUTE_PLATFORMS.join(", ")} or a registered chat adapter`);
   }
 
   if (!isRecord(entry.target)) throw new Error(`${field}.target must be an object`);
@@ -368,5 +371,15 @@ export class ChatActivation {
     }
     this.history.set(key, history);
     return injections;
+  }
+
+  /**
+   * Whether `consider` would inject this message if it arrived alone now. Reads the state and changes nothing: a command
+   * never injects, an "always" conversation injects every text, a "mention" one only a mention.
+   */
+  injects(match: RouteMatch, message: InboundMessage): boolean {
+    if (COMMAND_ACTIVATION.test(message.text)) return false;
+    const mode = this.modes.get(match.key) ?? match.route.activation;
+    return mode === "always" || isMention(message, match.route);
   }
 }

@@ -10,6 +10,7 @@ import { join } from "path";
 import { getClaudeConfigDir } from "../utils/config-dir.js";
 import { parseReplyRoutes } from "./inbound-router.js";
 import { parseXReplyConfig } from "./x-poll.js";
+import { isAdapterActivated, platformAdapters } from "./platforms/registry.js";
 import type {
   FeishuNotificationConfig,
   NotificationConfig,
@@ -47,6 +48,13 @@ function readRawConfig(): Record<string, unknown> | null {
   }
 }
 
+/** The legacy tagList of a stopHookCallbacks block, kept on the migrated platform config so the send still tags it. */
+function legacyTagList(block: Record<string, unknown>): { tagList?: string[] } {
+  return Array.isArray(block.tagList)
+    ? { tagList: block.tagList.filter((tag): tag is string => typeof tag === "string") }
+    : {};
+}
+
 /**
  * Migrate old stopHookCallbacks config to new notification format.
  * This provides backward compatibility for existing users.
@@ -73,6 +81,7 @@ function migrateStopHookCallbacks(
       enabled: true,
       botToken: (telegram.botToken as string) || "",
       chatId: (telegram.chatId as string) || "",
+      ...legacyTagList(telegram),
     };
     config.telegram = telegramConfig;
   }
@@ -83,6 +92,7 @@ function migrateStopHookCallbacks(
     const discordConfig: DiscordNotificationConfig = {
       enabled: true,
       webhookUrl: (discord.webhookUrl as string) || "",
+      ...legacyTagList(discord),
     };
     config.discord = discordConfig;
   }
@@ -285,6 +295,8 @@ export function buildConfigFromEnv(): NotificationConfig | null {
     hasAnyPlatform = true;
   }
 
+  // A chat adapter is switched on by OMC_<ID>=1 and reads its own settings, so the switch alone is a configuration.
+  if (platformAdapters().some((adapter) => isAdapterActivated(adapter.id))) hasAnyPlatform = true;
   if (!hasAnyPlatform) return null;
 
   config.enabled = true;
@@ -621,14 +633,14 @@ export function getNotificationConfig(profileName?: string): NotificationConfig 
 
   // Priority 2: Environment variables (zero-config)
   const envConfig = buildConfigFromEnv();
-  if (envConfig) return envConfig;
+  // A chat adapter switch alone adds no platform block (its settings are read by the adapter), so it must not hide
+  // a legacy stopHookCallbacks migration that has one.
+  const envHasPlatformBlock = envConfig !== null && Object.keys(envConfig).some((key) => key !== "enabled");
 
   // Priority 3: Legacy stopHookCallbacks migration
-  if (raw) {
-    return migrateStopHookCallbacks(raw);
-  }
-
-  return null;
+  const migrated = raw ? migrateStopHookCallbacks(raw) : null;
+  if (envConfig && (envHasPlatformBlock || !migrated)) return envConfig;
+  return migrated;
 }
 
 /**
@@ -737,6 +749,14 @@ export function getEnabledPlatforms(
   checkPlatform("slack-bot");
   checkPlatform("feishu");
   checkPlatform("webhook");
+
+  // A chat adapter needs only its OMC_<ID>=1 switch to send: no platform block is read here. The top-level enabled gate
+  // above and an event with enabled: false still turn the adapters off.
+  if (eventConfig?.enabled !== false) {
+    for (const adapter of platformAdapters()) {
+      if (isAdapterActivated(adapter.id)) platforms.push(adapter.id);
+    }
+  }
 
   return platforms;
 }
@@ -950,7 +970,8 @@ function parsePositiveInt(value: unknown): number | undefined {
  *
  * Returns null when:
  * - Reply listening is disabled
- * - No reply-capable bot platform (discord-bot or telegram) is configured
+ * - No reply-capable platform is configured: a bot platform (discord-bot, telegram, slack-bot, feishu) or an
+ *   active chat adapter that takes input (startInbound)
  * - Notifications are globally disabled
  *
  * Reads from .omc-config.json notifications.reply section.
@@ -984,7 +1005,11 @@ export function getReplyConfig(): import("./types.js").ReplyConfig | null {
   const hasFeishu =
     isPlatformActivated("feishu") &&
     !!getEnabledReplyPlatformConfig<FeishuNotificationConfig>(notifConfig, "feishu");
-  if (!hasDiscordBot && !hasTelegram && !hasSlackBot && !hasFeishu) {
+  // A chat adapter that takes input is a reply platform too: the daemon runs its inbound loop.
+  const hasInboundAdapter = platformAdapters().some(
+    (adapter) => adapter.startInbound !== undefined && isAdapterActivated(adapter.id),
+  );
+  if (!hasDiscordBot && !hasTelegram && !hasSlackBot && !hasFeishu && !hasInboundAdapter) {
     // The X adapter runs only next to a chat bot; say so when reply.x is switched on without one.
     if ((readRawConfig()?.notifications as any)?.reply?.x?.enabled === true) {
       console.warn(

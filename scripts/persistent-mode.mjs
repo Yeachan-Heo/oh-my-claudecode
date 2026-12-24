@@ -1957,6 +1957,15 @@ const wholeTexts = [];
 // here, so every release path records it, not only the last one. A block never ends the turn. turnEnds: false is for the releases
 // that leave the turn open (owned async work still running, the Stop background wait). Before stopInput is read (skip path, safety timer during
 // module load) it is null, so nothing is recorded and no ReferenceError is thrown.
+// The channel stream module, loaded only when OMC_CHANNEL_STREAM is set (it reads dist/ at load time).
+let channelStreamRows = null;
+/** Channel stream end row (OMC_CHANNEL_STREAM): every exit that lets the turn end writes it, so the reply daemon settles the draft. */
+function recordChannelStopRow() {
+  try {
+    channelStreamRows?.recordChannelStreamRow("Stop", stopInput, stopInput.cwd || stopInput.directory || process.cwd());
+  } catch { /* never breaks the hook */ }
+}
+
 function recordTurnEnd() {
   if (turnRecorded || !stopInput) return;
   turnRecorded = true;
@@ -1967,6 +1976,7 @@ function emit(output, { turnEnds = true } = {}) {
   if (terminalExitStarted) return;
   stopBlocking = output?.decision === 'block';
   console.log(JSON.stringify(contextText ? contextText.cleanHookOutput(output, { whole: wholeTexts }) : output));
+  if (turnEnds && stopInput && output?.decision !== "block") recordChannelStopRow();
   // A release (continue true) and a stop of the host (continue false) both end the turn; a block keeps it running.
   if (turnEnds && (output?.continue === true || output?.continue === false) && output.decision !== "block") recordTurnEnd();
 }
@@ -2077,6 +2087,11 @@ async function main() {
     stopInput = data;
     // The turn ended: no permission, question or idle prompt of it is pending any more, whether or not this Stop blocks.
     clearDeckEntry(data.session_id || data.sessionId);
+    if (process.env.OMC_CHANNEL_STREAM) {
+      try {
+        channelStreamRows = await import("./lib/progress-draft.mjs");
+      } catch { /* never breaks the hook */ }
+    }
     herdrStopInput = data;
     setJevSessionId(data.session_id || data.sessionId, data.agent_id || data.agentId);
 
@@ -2995,6 +3010,7 @@ async function main() {
     emit(messages.length ? { ...output, systemMessage: messages.join("\n") } : output);
   } catch (error) {
     // On any error, allow stop rather than blocking forever
+    if (stopInput) recordChannelStopRow();
     try {
       process.stderr.write(`[persistent-mode] Error: ${error?.message || error}\n`);
     } catch {

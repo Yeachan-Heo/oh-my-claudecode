@@ -96,6 +96,7 @@ import {
   backupRestoreCommand,
   backupVerifyCommand,
 } from './commands/backup.js';
+import { annotateRenderCommand } from './commands/annotate.js';
 import { resolveProjectMemoryRoot } from '../hooks/project-memory/root.js';
 import { resolveSessionStateAnchor } from '../lib/worktree-paths.js';
 import {
@@ -186,6 +187,8 @@ import { gateCommand } from './commands/gate.js';
 import { councilCommand } from './commands/council.js';
 import { repoRecapCommand } from './commands/repo-recap.js';
 import { factoryCommand } from './commands/factory.js';
+import { serveCommand } from './commands/serve.js';
+import { observeCommand } from './commands/observe.js';
 import { webchatCommand } from './commands/webchat.js';
 import { watchCommand } from './commands/watch.js';
 import { sshCommand } from './commands/ssh.js';
@@ -206,6 +209,7 @@ import { integerOption } from './utils/integer-option.js';
 import { resetStarReminderCheck } from '../../scripts/lib/star-reminder.mjs';
 import { isTelemetryEnabled } from '../../scripts/lib/update-telemetry.mjs';
 import { migrateCommand } from './commands/migrate.js';
+import { notifyCommand } from './commands/notify.js';
 
 hardenWindowsExeSearch();
 
@@ -1490,6 +1494,31 @@ program
     process.exitCode = await publishCommand(sessionId, options);
   });
 
+/**
+ * Annotate command - Turn notes on a file or on the last reply into feedback text
+ */
+const annotateCmd = program
+  .command('annotate')
+  .description('Turn notes on a file or on your last reply into feedback text (requires OMC_ANNOTATE=1)');
+
+annotateCmd
+  .command('render [parts...]')
+  .description('Print feedback for <file> <notes-file>, or for --last-reply <notes-file>')
+  .option('--last-reply', 'Annotate the last assistant reply of --session instead of a file')
+  .option('--session <id>', 'Session whose last assistant reply is annotated (with --last-reply)')
+  .option('--include-source', 'Include the annotated file text as a Source section')
+  .option('--context <file>', 'Include a file as generated context, marked as not instructions')
+  .action(async (parts: string[], options) => {
+    const code = await annotateRenderCommand({
+      parts,
+      lastReply: options.lastReply,
+      session: options.session,
+      includeSource: options.includeSource,
+      context: options.context,
+      workingDirectory: process.cwd(),
+    });
+    if (code !== 0) process.exit(code);
+  });
 // Opt-in: the integration-branch command stays unregistered unless OMC_INTEGRATION_BRANCH=1.
 if (process.env.OMC_INTEGRATION_BRANCH === '1') {
   program.addCommand(integrationBranchCommand());
@@ -3393,6 +3422,9 @@ program.addCommand(verifyTreeCommand());
 program.addCommand(remoteCommand());
 program.addCommand(secretCommand());
 program.addCommand(profileCommand());
+program.addCommand(notifyCommand());
+program.addCommand(serveCommand());
+program.addCommand(observeCommand());
 
 /**
  * Returns the fully-configured commander program.

@@ -4,7 +4,9 @@ import { join } from "path";
 import { hostname } from "os";
 import { request as httpsRequest } from "https";
 import type { EventEmitter } from "events";
-import { parseReplyRoutes, type InboundMessage } from "../inbound-router.js";
+import { parseReplyRoutes, type InboundMessage, type RouteMatch } from "../inbound-router.js";
+import { registerMessage } from "../session-registry.js";
+import type { ReplyRoute } from "../types.js";
 import {
   createMinimalDaemonEnv,
   deliverRoutedMessages,
@@ -12,11 +14,11 @@ import {
   pollDiscord,
   resetBotIdentitiesForTests,
   pollTelegram,
+  routeDisposition,
   routeInbound,
   type ReplyListenerDaemonConfig,
   type ReplyListenerState,
 } from "../reply-listener.js";
-import { registerMessage } from "../session-registry.js";
 import { sendToPane } from "../../features/rate-limit-wait/tmux-detector.js";
 import { tmuxExec } from "../../cli/tmux-utils.js";
 
@@ -72,6 +74,59 @@ vi.mock("../../cli/tmux-utils.js", async (importOriginal) => ({
   ...(await importOriginal<typeof import("../../cli/tmux-utils.js")>()),
   tmuxExec: vi.fn(() => ""),
 }));
+
+describe("routeDisposition: a message accepted into a route names its pane, and a session only for a session route", () => {
+  let previousRegistryDir: string | undefined;
+  beforeEach(() => {
+    // Read per test, not when the describe is defined: the file's beforeAll sets the sandbox override after that.
+    previousRegistryDir = process.env.OMC_TEST_REGISTRY_DIR;
+    mkdirSync(sandbox.root, { recursive: true });
+    process.env.OMC_TEST_REGISTRY_DIR = sandbox.root;
+  });
+  afterEach(() => {
+    if (previousRegistryDir === undefined) delete process.env.OMC_TEST_REGISTRY_DIR;
+    else process.env.OMC_TEST_REGISTRY_DIR = previousRegistryDir;
+  });
+
+  const match = (target: { session?: string; pane?: string }, paneId: string): RouteMatch & { paneId: string } => ({
+    route: {
+      platform: "telegram",
+      chat: "123",
+      target,
+      scope: "chat",
+      allowFrom: [],
+      activation: "always",
+      mentionPatterns: [],
+      historyLimit: 50,
+      maxInjectChars: 4000,
+    } as ReplyRoute,
+    key: "telegram:123",
+    paneId,
+  });
+
+  it("names the session of a session route and its pane", () => {
+    expect(routeDisposition(match({ session: "s-route-1" }, "%31"))).toEqual({ accepted: true, sessionId: "s-route-1", paneId: "%31" });
+  });
+
+  it("names no session for a pane route whose pane the registry does not know", () => {
+    expect(routeDisposition(match({ pane: "%32" }, "%32"))).toEqual({ accepted: true, sessionId: undefined, paneId: "%32" });
+  });
+
+  it("names no session for a pane route even when the registry holds an entry for its pane", () => {
+    registerMessage({
+      platform: "telegram",
+      messageId: "m-route-33",
+      sessionId: "s-route-33",
+      tmuxPaneId: "%33",
+      tmuxSessionName: "",
+      event: "session-idle",
+      createdAt: new Date().toISOString(),
+    });
+    const disposition = routeDisposition(match({ pane: "%33" }, "%33"));
+    expect(disposition).toEqual({ accepted: true, sessionId: undefined, paneId: "%33" });
+    expect(disposition.sessionId).toBeUndefined();
+  });
+});
 
 const ROUTES = parseReplyRoutes([
   { platform: "telegram", chat: "123", target: { pane: "%7" }, allowFrom: ["42"], activation: "always" },
