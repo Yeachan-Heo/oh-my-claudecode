@@ -23,6 +23,7 @@
 // the commands of tar --rsh-command and --rmt-command (remote archives), wildcard or listed (-T) archive members, commands that are not
 // listed (mkswap, blkdiscard, losetup, cryptsetup, mdadm, ...).
 
+import { lstatSync } from 'node:fs';
 import { posix } from 'node:path';
 import { tokenizeBash } from './shell-parse.mjs';
 import { envSplitText } from './shell-options.mjs';
@@ -157,21 +158,22 @@ const WRITE_LEADING = new Set(['then', 'do', 'else', 'elif', '{', '!', 'if', 'wh
 const baseName = (value) => String(value).replace(/\/+$/, '').split('/').pop();
 const isAssignment = (value) => /^[A-Za-z_][A-Za-z0-9_]*=/.test(value);
 
-// [name, ...args] without leading keywords, assignments and wrappers: { name, args, xargs, replace }, or null when nothing is left.
-// xargs: the command is fed by a pipe; replace: the replace string of xargs -I, -i or --replace. env -S TEXT is a command line of its own: it
+// [name, ...args] without leading keywords, assignments and wrappers: { name, args, xargs, replace, delim }, or null when nothing is left.
+// xargs: the command is fed by xargs; replace: the replace string of xargs -I, -i or --replace; delim: the value of xargs -d. env -S TEXT is a command line of its own: it
 // comes back as eval with TEXT followed by the remaining arguments, but when TEXT starts with an option or with time (a program to env) its words go through env's options again.
 export function unwrapCommand(values, keywords = new Set()) { // keywords: indexes of the words that are a plain unquoted time at the start of a pipeline
   let at = 0;
   let keyword = true; // still at the start of the command, where time is the keyword of the shell (only -p and -- follow it)
   let xargs = false;
   let replace;
+  let delim; // the delimiter of xargs -d or --delimiter; undefined: the words of its input are read with the quote rules
   let dir; // the directory env -C or --chdir puts the wrapped command in (a path, null when unknown); undefined: the directory in force
   for (;;) {
     while (at < values.length && (isAssignment(values[at]) || WRITE_LEADING.has(values[at]) || values[at] === 'function')) { if (isAssignment(values[at])) keyword = false; at += values[at] === 'function' ? 2 : 1; } // function NAME { ...
     if (at >= values.length) return null;
     const name = baseName(values[at]);
     const spec = Object.hasOwn(DEV_WRAPPERS, name) ? DEV_WRAPPERS[name] : null;
-    if (!spec) return { name, args: values.slice(at + 1), xargs, replace, dir };
+    if (!spec) return { name, args: values.slice(at + 1), xargs, replace, dir, delim };
     const timeKeyword = keyword && name === 'time' && keywords.has(at);
     if (!timeKeyword) keyword = false;
     let i = at + 1;
@@ -199,6 +201,8 @@ export function unwrapCommand(values, keywords = new Set()) { // keywords: index
         if (a === '-I') replace = values[i + 1];
         const m = /^(?:-I(.+)|-i(.*)|--replace(?:=(.*))?)$/.exec(a);
         if (m) replace = m[1] ?? (m[2] || m[3] || '{}');
+        const d = xargsDelimiterOf(a, values[i + 1], spec);
+        if (d !== undefined) delim = d;
       }
       if (wrapperTakesValue(spec.val, a)) i++;
       else if (!a.startsWith('--')) { // a cluster of short options: the first letter with a value takes the rest of the word, or the next word when it ends the cluster
@@ -503,7 +507,7 @@ function extraCommand(name, args) {
     if (shorts.some((c) => 'lhvV'.includes(c)) || longs.some((l) => l === '--list' || l === '--help' || l === '--version')) return null;
     return partedReadsOnly(operands.slice(operands[0]?.startsWith('/') ? 1 : 0)) ? null : firstChanged(operands);
   }
-  if (name === 'tar' || name === 'gtar' || name === 'bsdtar') return hit(tarExtractDir(args, name));
+  if (name === 'tar' || name === 'gtar' || name === 'bsdtar') return activeJudge.namesEntries ? null : hit(tarExtractDir(args, name)); // the claim judge claims no directory of an extraction
   if (name === 'unzip') {
     // the options come before the archive (the first word that is no option); after it every word is a pattern for a member, even one that looks like an option,
     // except -x with the patterns to leave out up to the next word with a dash, and -d with its directory
@@ -523,8 +527,9 @@ function extraCommand(name, args) {
       else { skipping = false; members.push(a); }
     }
     if (!dirs.length && typeof scanCwd === 'string') dirs.push(scanCwd); // without -d the members go to the directory of the session
-    for (const value of dirs) { const f = hit(changedIn(value)); if (f) return f; }
-    return takeEach(name, archiveTargets(dirs.map((d) => (d.startsWith('/') || typeof scanCwd !== 'string' ? d : posix.join(scanCwd, d))).filter((d) => d.startsWith('/')).map((d) => posix.normalize(d)), shorts.includes('j') ? [] : members)); // -j drops the directories of the members
+    // the claim judge claims no directory of an extraction, only the named members below
+    if (!activeJudge.namesEntries) for (const value of dirs) { const f = hit(changedIn(value)); if (f) return f; }
+    return takeEach(name, archiveTargets(dirs.map((d) => (d.startsWith('/') || typeof scanCwd !== 'string' ? d : posix.join(scanCwd, d))).filter((d) => d.startsWith('/')).map((d) => posix.normalize(d)), shorts.includes('j') ? (activeJudge.namesEntries ? members.map((m) => posix.basename(m)).filter((n) => !/[*?[]/.test(n)) : []) : members)); // -j drops the directories of the members; the claim judge names each member by its base name, and a base name with a pattern names no file
   }
   if (name === 'awk' || name === 'gawk') { // -i inplace, --include=inplace: the gawk extension that rewrites the files
     const { operands, values } = parseGetopt(args, 'fvFeEilW', (n) => ['--file', '--assign', '--field-separator', '--source', '--exec', '--load'].includes(n) || longIs(n, '--include', 5));
@@ -544,6 +549,45 @@ const shellOf = (text, depth) => {
   return scanTokens(t.tokens, t.heredocs, depth + 1) ?? scanHeredocs(t.heredocs, depth + 1);
 };
 
+// The commands whose first operand is a mode (chmod, chattr) or an owner or group (chown, chgrp), not a file, unless --reference is given.
+const MODE_OPERAND = new Set(['chattr', 'chmod', 'chown', 'chgrp']);
+// The flags that each metadata command has. An option word such as -x or -i that holds a letter outside them is a mode or an attribute (chmod -x, chattr -i).
+const METADATA_FLAGS = { chattr: 'RVvpf', chmod: 'cfvR', chown: 'cfhHLPRv', chgrp: 'cfhHLPRv' };
+const modeGivenAsOption = (name, opts) => opts.some((o) => /^-[a-zA-Z]+$/.test(o) && [...o.slice(1)].some((c) => !METADATA_FLAGS[name].includes(c)));
+// The long options of rsync that take their value as the next word (the claim judge reads no value as a file).
+const RSYNC_VALUE_LONG = new Set(['--address', '--backup-dir', '--block-size', '--bwlimit', '--chmod', '--chown', '--compare-dest', '--contimeout', '--copy-dest', '--debug', '--early-input', '--exclude', '--exclude-from', '--files-from', '--filter', '--groupmap', '--include', '--include-from', '--info', '--iconv', '--link-dest', '--log-file', '--log-file-format', '--max-delete', '--max-size', '--min-size', '--modify-window', '--only-write-batch', '--out-format', '--outbuf', '--partial-dir', '--password-file', '--port', '--protocol', '--read-batch', '--remote-option', '--rsh', '--rsync-path', '--skip-compress', '--sockopts', '--stop-after', '--stop-at', '--suffix', '--temp-dir', '--timeout', '--usermap', '--write-batch']);
+
+// The claim judge (namesEntries) names the file that a copy, move, link or install writes into a directory: the base name of each source.
+// A target is entered when the command gave it as a directory option, with a trailing slash, or when it is an existing directory. A source
+// that ends with a slash under rsync (which copies its contents) or holds an unread word names no file, so no claim is taken for it.
+function intoTarget(target, resolved, sources, fromDirOption, keepSlash, replaces) {
+  if (replaces || !(fromDirOption || target.endsWith('/') || activeJudge.isDirectory(resolved))) return [resolved]; // -T and ln -n replace the target itself
+  const names = [];
+  for (const source of sources) {
+    if (typeof source !== 'string' || source === '' || (keepSlash && source.endsWith('/'))) continue;
+    const base = posix.basename(source.replace(/\/+$/, ''));
+    if (base === '' || base === '.' || base === '..' || base.includes('\u0000')) continue; // an expansion in the name leaves no name to claim
+    if (/[*?[]/.test(base) && !sourceExists(source)) continue; // a glob in the name names no file, unless a file of that literal name exists; a glob in a directory of the path does not matter
+    if (sourceIsDirectory(source)) continue; // a directory is copied; no record is made for it
+    names.push(posix.join(resolved, base));
+  }
+  return names;
+}
+
+// Whether a source is a directory on disk. A source with an expansion is not resolved, and a relative one needs the directory of the walk.
+function sourceIsDirectory(source) {
+  if (source.includes('\u0000')) return false;
+  if (source.startsWith('/')) return activeJudge.isDirectory(source);
+  return typeof scanCwd === 'string' && activeJudge.isDirectory(posix.join(scanCwd, source));
+}
+
+// Whether a source names an existing path on disk, resolved as sourceIsDirectory resolves it.
+function sourceExists(source) {
+  if (source.includes('\u0000')) return false;
+  if (source.startsWith('/')) return activeJudge.exists(source);
+  return typeof scanCwd === 'string' && activeJudge.exists(posix.join(scanCwd, source));
+}
+
 // A finding { what, path } when the command `name args` changes a path under /dev; fed: scripts fed to it on stdin.
 function writeCommand(name, args, fed, depth) {
   const hit = (path) => { // a path is a finding; a finding already taken passes
@@ -559,7 +603,8 @@ function writeCommand(name, args, fed, depth) {
     return null;
   };
   if (Object.hasOwn(WRITE_EVERY_OPERAND, name)) {
-    const { opts, operands } = splitArgs(args, WRITE_EVERY_OPERAND[name]);
+    const { opts, operands: all } = splitArgs(args, WRITE_EVERY_OPERAND[name]);
+    const operands = activeJudge.namesEntries && MODE_OPERAND.has(name) && !opts.includes('--reference') && !modeGivenAsOption(name, opts) ? all.slice(1) : all;
     const follow = !WRITE_ACTS_ON_LINK.has(name) && !(WRITE_NO_DEREF.has(name) && changesLinkItself(opts, name));
     const kind = WRITE_METADATA.has(name) ? 'metadata' : 'changed';
     for (const p of operands) {
@@ -578,20 +623,50 @@ function writeCommand(name, args, fed, depth) {
     const sources = dirs.length ? operands : operands.slice(0, -1);
     const targets = dirs.length ? dirs : operands.slice(-1);
     const entered = noTargetDir(shorts, longs) ? false : 'dir'; // with -T the target is replaced even when it is a link to a directory
+    if (activeJudge.namesEntries) { // the claim judge: a move into a directory claims the file it writes there
+      const moved = firstChanged(sources, false);
+      if (moved) return moved;
+      for (const t of targets) {
+        const d = changedIn(t, entered, true);
+        for (const p of d ? intoTarget(t, d, sources, dirs.includes(t), false, noTargetDir(shorts, longs)) : []) { const f = hit(p); if (f) return f; }
+      }
+      return null;
+    }
     return hit(firstChanged(sources, false) ?? targets.map((t) => changedIn(t, entered, true)).find(Boolean)); // a source link is moved itself, a target link to a directory is entered
   }
   if (name === 'cp' || name === 'install' || name === 'ln' || name === 'link' || name === 'rsync') {
-    // rsync has no target directory option (-t is --times there), so no option of it takes a value here.
-    const valueLetters = name === 'rsync' ? '' : `tS${name === 'install' ? 'mog' : ''}`;
-    const { shorts, longs, operands, values } = parseGetopt(args, valueLetters, (n) => name !== 'rsync' && (isTargetDirOption(n) || longIs(n, '--suffix', 4)));
+    // rsync: -e, -f, -B, -M and -T take a value (-t is --times there, so it names no target directory). Only the claim judge reads these value
+    // words and the long options of install and rsync; the other judges keep the option lists of e4d3aa9cb0.
+    const claims = activeJudge.namesEntries;
+    const valueLetters = name === 'rsync' ? (claims ? 'efBMT' : '') : `tS${name === 'install' ? 'mog' : ''}`;
+    const takesLong = (n) => (name === 'rsync'
+      ? claims && RSYNC_VALUE_LONG.has(n)
+      : isTargetDirOption(n) || longIs(n, '--suffix', 4) || (claims && name === 'install' && (longIs(n, '--mode', 3) || longIs(n, '--owner', 3) || longIs(n, '--group', 3))));
+    const { shorts, longs, operands, values } = parseGetopt(args, valueLetters, takesLong);
     const dirs = values.filter(([key]) => isTargetDirOption(key)).map(([, value]) => value);
     const directories = name === 'install' && (shorts.includes('d') || longs.some((l) => longIs(l, '--directory', 5)));
     const targets = dirs.length ? dirs : directories ? operands : operands.length >= 2 ? [operands[operands.length - 1]] : [];
+    const sources = dirs.length ? operands : operands.slice(0, -1);
     // A plain cp onto /dev/null and the other pseudo devices only writes data into them, like a redirect. Options that attach attributes or replace the target (-a, -p, --preserve, -l, -s, -b, --remove-destination) stay refused.
     const plainCopy = name === 'cp' && !shorts.some((c) => 'aplsb'.includes(c)) && !longs.some((o) => /^--(?:archive|preserve|attributes-only|remove-destination|link|symbolic-link|backup)/.test(o));
-    const replaces = noTargetDir(shorts, longs) || (name === 'ln' && (shorts.includes('n') || longs.some((o) => longIs(o, '--no-dereference', 6)))); // -T and ln -n: a link to a directory is replaced, not entered
-    const follow = name === 'cp' && !longs.some((o) => longIs(o, '--remove-destination', 8)) ? true : replaces && name !== 'rsync' ? false : 'dir'; // cp writes through a link to a file, the others replace it
-    for (const p of targets) { const d = changedIn(p, follow, !plainCopy); if (d && !(plainCopy && activeJudge.sinkDevice(d))) { const f = hit(d); if (f) return f; } }
+    // -T replaces the target itself (not for rsync, where -T takes a value). ln -n replaces a link to a directory, not a real one, which is entered as
+    // without -n: the claim judge tells the two apart by lstat, the other judges replace the target as before. cp writes through a link to a file, the others replace it.
+    const lnNoDereference = name === 'ln' && (shorts.includes('n') || longs.some((o) => longIs(o, '--no-dereference', 6)));
+    const isLinkTarget = (p) => {
+      if (p.endsWith('/')) return false;
+      const abs = activeJudge.locate(p, false, true, scanCwd);
+      return abs !== null && activeJudge.isSymlink(abs);
+    };
+    const replacing = (p) => name !== 'rsync' && (noTargetDir(shorts, longs) || (lnNoDereference && (!claims || isLinkTarget(p))));
+    for (const p of targets) {
+      const replaces = replacing(p);
+      const follow = name === 'cp' && !longs.some((o) => longIs(o, '--remove-destination', 8)) ? true : replaces ? false : 'dir';
+      const d = changedIn(p, follow, !plainCopy);
+      if (!d || (plainCopy && activeJudge.sinkDevice(d))) continue;
+      if (activeJudge.namesEntries && directories) continue; // the claim judge claims no directory that install -d makes
+      const paths = activeJudge.namesEntries ? intoTarget(p, d, sources, dirs.includes(p), name === 'rsync', replaces) : [d];
+      for (const x of paths) { const f = hit(x); if (f) return f; }
+    }
     return null;
   }
   if (name === 'dd') {
@@ -616,12 +691,15 @@ function writeCommand(name, args, fed, depth) {
     const start = starts.map((d) => changedIn(d, args.some((a) => a === '-L' || a === '-H'))).find(Boolean) ?? null;
     for (let k = i; k < args.length; k++) {
       const a = args[k];
-      if (a === '-delete' && start) { const f = take({ what: 'find -delete', path: start }); if (f) return f; }
+      // The claim judge names no start directory: -delete and -exec act on the entries the walk finds, which it cannot name.
+      if (a === '-delete' && start && !activeJudge.namesEntries) { const f = take({ what: 'find -delete', path: start }); if (f) return f; }
       if (/^-f(?:print0?|printf|ls)$/.test(a) && args[k + 1] !== undefined) { const d = written(args[k + 1]); const f = d ? take({ what: `find ${a}`, path: d }) : null; if (f) return f; }
       if (/^-(?:exec|execdir|ok|okdir)$/.test(a)) {
         let end = k + 1;
         while (end < args.length && args[end] !== ';' && args[end] !== '+') end++;
-        const inner = unwrapCommand(args.slice(k + 1, end).map((x) => (start ? x.split('{}').join(start) : x)));
+        // The claim judge leaves out the words that hold {} (each entry the walk finds, which it cannot name) and keeps the others; the other judges put the start directory in place of {}.
+        const words = args.slice(k + 1, end);
+        const inner = unwrapCommand(activeJudge.namesEntries ? words.filter((x) => !x.includes('{}')) : words.map((x) => (start ? x.split('{}').join(start) : x)));
         const found = inner && writeCommand(inner.name, inner.args, [], depth);
         if (found) return found.unread ? found : { what: `find -exec ${inner.name}`, path: found.path };
         k = end;
@@ -670,6 +748,57 @@ function heredocAt(heredocs, start) {
   }
   return index.get(start);
 }
+
+// The delimiter of xargs -d CHAR or --delimiter (attached, in a cluster of short options, or as the next word); undefined when a is not that option.
+// A letter before d that takes a value (or an optional one) ends the cluster, so a d in the value of that letter is no delimiter.
+function xargsDelimiterOf(a, next, spec) {
+  if (a.startsWith('--')) {
+    const eq = a.indexOf('=');
+    const name = eq > 0 ? a.slice(0, eq) : a;
+    if (!longIs(name, '--delimiter', 3)) return undefined;
+    return eq > 0 ? a.slice(eq + 1) : next;
+  }
+  for (let k = 1; k < a.length; k++) {
+    if (a[k] === 'd') return k + 1 < a.length ? a.slice(k + 1) : next;
+    if (spec.val.includes(`-${a[k]}`) || spec.opt?.includes(a[k])) return undefined;
+  }
+  return undefined;
+}
+
+// The character xargs reads as its delimiter: one character, or a C escape (\a \b \f \n \r \t \v \\, octal \NNN, hex \xHH); null when it reads none.
+const xargsDelimiterChar = (value) => {
+  if (value.length === 1) return value;
+  const numeric = /^\\(?:([0-7]{1,3})|x([0-9a-fA-F]{1,2}))$/.exec(value);
+  if (numeric) return String.fromCharCode(numeric[1] !== undefined ? parseInt(numeric[1], 8) : parseInt(numeric[2], 16));
+  const named = { '\\a': '\x07', '\\b': '\b', '\\f': '\f', '\\n': '\n', '\\r': '\r', '\\t': '\t', '\\v': '\v', '\\\\': '\\' };
+  return Object.hasOwn(named, value) ? named[value] : null;
+};
+
+// The words xargs makes of its input: an unquoted blank or newline ends a word, quote characters are removed, and a backslash outside quotes keeps the next character (inside quotes it is an ordinary character, as GNU xargs reads it).
+const xargsWords = (text, delim) => {
+  const delimChar = delim === undefined ? null : xargsDelimiterChar(delim);
+  if (delimChar !== null) return text.split(delimChar); // with -d, quotes and backslashes are ordinary characters and only the delimiter ends a word
+  const words = [];
+  let word = '';
+  let inWord = false;
+  let quote = null;
+  for (let i = 0; i < text.length; i++) {
+    const c = text[i];
+    if (quote === null && (c === ' ' || c === '\t' || c === '\n')) { if (inWord) words.push(word); word = ''; inWord = false; }
+    else if (quote === null && (c === '"' || c === "'")) { quote = c; inWord = true; }
+    else if (c === quote) quote = null;
+    else if (c === '\\' && quote === null) { word += text[++i] ?? ''; inWord = true; }
+    else { word += c; inWord = true; }
+  }
+  if (inWord) words.push(word);
+  return words;
+};
+
+// The first path the judge keeps among the words that here-strings and here-documents hand to xargs, read from the directory in force as a feeder's word is.
+const fedPathIn = (texts, delim) => {
+  for (const text of texts) for (const word of xargsWords(text, delim)) { const path = changedIn(word); if (path) return path; }
+  return null;
+};
 
 // Findings in a command list. The heredocs of the whole text are looked up by the offset of their redirection.
 function scanTokens(tokens, heredocs, depth) {
@@ -722,11 +851,12 @@ function scanTokens(tokens, heredocs, depth) {
       if (unwrapped.dir !== undefined) scanCwd = unwrapped.dir; // env -C: the directory of the wrapped command only
       found = writeCommand(unwrapped.name, unwrapped.args, fed, depth);
       // the path from the pipe lands at the end of the arguments, or in the place of the replace string of xargs -I
-      if (!found && unwrapped.xargs && pipeDev) {
+      const feedDev = pipeDev ?? (unwrapped.xargs && !found ? fedPathIn(fed, unwrapped.delim) : null); // the path xargs reads from a pipe, or from a here-string or here-document
+      if (!found && unwrapped.xargs && feedDev) {
         // A judge that reads paths lexically gets the piped path itself: the placeholder below has a NUL byte, which it cannot read.
-        const place = activeJudge.lexicalMembers ? pipeDev : '/dev/\u0000';
+        const place = activeJudge.lexicalMembers ? feedDev : '/dev/\u0000';
         const piped = unwrapped.replace ? unwrapped.args.map((a) => a.split(unwrapped.replace).join(place)) : [...unwrapped.args, place];
-        if (writeCommand(unwrapped.name, piped, [], depth)) found = { what: `xargs ${unwrapped.name}`, path: pipeDev };
+        if (writeCommand(unwrapped.name, piped, [], depth)) found = { what: `xargs ${unwrapped.name}`, path: feedDev };
       }
       scanCwd = inForce;
     }
@@ -884,6 +1014,8 @@ export const anyPathJudge = {
   protectedDir: () => false,
   sinkDevice: () => false,
   nested: (what) => ({ what, unread: true }),
+  // the claim judge tells a link from a directory for ln -n; lstat, so the link itself is read
+  isSymlink: (path) => { try { return lstatSync(path).isSymbolicLink(); } catch { return false; } },
 };
 
 // More findings than this in one command are not read one by one: the rest is unread.

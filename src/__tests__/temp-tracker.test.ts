@@ -1,4 +1,4 @@
-import { execFileSync, spawnSync } from 'node:child_process';
+import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import {
   existsSync,
@@ -10,16 +10,20 @@ import {
   renameSync,
   rmSync,
   symlinkSync,
+  truncateSync,
   utimesSync,
   writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import type { TempEntry } from '../../scripts/lib/temp-tracker.mjs';
 import {
   classifyTempFile,
+  deleteDeepCandidates,
   forgetTempPath,
   readTempTracked,
+  recordTempFile,
   sweepTempCleanup,
   TEMP_CLEANUP_LOG,
   TEMP_CLEANUP_MAX_PER_RUN,
@@ -55,6 +59,39 @@ function entriesOf(sessionId: string): TempEntry[] {
   return existsSync(sessionFile(sessionId)) ? readTempTracked(sessionFile(sessionId)).entries : [];
 }
 
+const ATOMIC_WRITE = fileURLToPath(new URL('../../scripts/lib/atomic-write.mjs', import.meta.url));
+
+/** Holds the state lock of `file` in a child process until the returned function is called. */
+async function holdLockInOtherProcess(file: string): Promise<() => void> {
+  const dir = mkdtempSync(join(root, 'holder-'));
+  const script = join(dir, 'hold-lock.mjs');
+  const ready = join(dir, 'ready');
+  const release = join(dir, 'release');
+  writeFileSync(script, [
+    "import { existsSync, writeFileSync } from 'node:fs';",
+    `import { withStateFileLockSync } from ${JSON.stringify(pathToFileURL(ATOMIC_WRITE).href)};`,
+    `withStateFileLockSync(${JSON.stringify(file)}, () => {`,
+    `  writeFileSync(${JSON.stringify(ready)}, 'held');`,
+    '  const pause = new Int32Array(new SharedArrayBuffer(4));',
+    `  const until = Date.now() + 20000;`,
+    `  while (!existsSync(${JSON.stringify(release)}) && Date.now() < until) Atomics.wait(pause, 0, 0, 25);`,
+    '});',
+  ].join('\n'));
+  const child = spawn(process.execPath, [script], { stdio: 'ignore' });
+  const deadline = Date.now() + 15000;
+  while (!existsSync(ready)) {
+    if (Date.now() > deadline) {
+      child.kill();
+      throw new Error('the lock holder did not start');
+    }
+    await new Promise((resolve) => setTimeout(resolve, 25));
+  }
+  return () => {
+    writeFileSync(release, '');
+    child.kill();
+  };
+}
+
 beforeEach(() => {
   root = mkdtempSync(join(tmpdir(), 'omc-temp-tracker-'));
   stateDir = join(root, 'state');
@@ -83,9 +120,9 @@ describe('classifyTempFile', () => {
 
     expect(classifyTempFile(makeFile('test_c.py', join(root, 'claude-1000')))).toBeNull();
 
-    // The session scratchpad lives under a claude-* tree of the temp root, so the segment rule is what excludes it.
-    const scratchpad = makeFile('test_s.py', join(root, 'claude-1000', 'session', 'scratchpad'));
-    expect(classifyTempFile(scratchpad, { tmpRoot: root })).toBeNull();
+    const scratch = join(root, 'work', 'scratch-dir');
+    const inScratch = makeFile('test_s.py', scratch);
+    expect(classifyTempFile(inScratch, { scratchpadDir: scratch })).toBeNull();
 
     // The alternative root exists and the file is real and outside it, so only the isInside rule refuses it.
     const elsewhere = join(root, 'elsewhere');
@@ -393,6 +430,17 @@ describe('trackTempFile', () => {
 });
 
 describe('sweepTempCleanup', () => {
+  it('deletes a file tracked with a named category that its name does not give', () => {
+    const file = makeFile('notes.md');
+    const real = realpathSync(file);
+    recordTempFile({ stateDir, sessionId: 'manual', filePath: file, category: 'temp', now: new Date(Date.now() - 8 * DAY_MS) });
+
+    const result = sweepTempCleanup({ stateDir });
+
+    expect(result.deleted).toEqual([real]);
+    expect(existsSync(file)).toBe(false);
+  });
+
   it('keeps the row of a file in another temp folder, and deletes nothing', () => {
     const file = makeFile('test_other_root.py');
     const real = realpathSync(file);
@@ -682,6 +730,23 @@ describe('session end', () => {
     expect(existsSync(file)).toBe(false);
     expect(outcome).toHaveProperty('tempCleanup');
   });
+
+  it('deleteDeepCandidates keeps a large file and its row while another process holds the lock of its session file', async () => {
+    const stateDirOfFile = stateDir;
+    const file = makeFile('test_locked_deep.py');
+    truncateSync(file, 500 * 1024 * 1024 + 1);
+    expect(trackTempFile({ stateDir: stateDirOfFile, sessionId: 'lockD', filePath: file })).toBe(true);
+    const path = realpathSync(file);
+    const release = await holdLockInOtherProcess(sessionFile('lockD'));
+    try {
+      expect(deleteDeepCandidates({ stateDir: stateDirOfFile, dirs: [], files: [path] })).toEqual([]);
+      expect(existsSync(file)).toBe(true);
+      expect(entriesOf('lockD').map((entry) => entry.path)).toEqual([path]);
+      expect(readFileSync(join(stateDirOfFile, TEMP_CLEANUP_LOG), 'utf8')).toContain('lock: held');
+    } finally {
+      release();
+    }
+  }, 30000);
 
   it('keeps tracked files with the track switch, which records only, and adds no tempCleanup key', async () => {
     const project = join(root, 'project-track');

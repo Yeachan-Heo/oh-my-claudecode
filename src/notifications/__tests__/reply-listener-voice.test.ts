@@ -17,7 +17,7 @@ import type { SessionMapping } from "../session-registry.js";
 // voice bytes, sendMessage succeeds. Every request is recorded with its path and method.
 const telegram = vi.hoisted(() => ({
   batches: [] as unknown[][],
-  requests: [] as Array<{ method: string; path: string }>,
+  requests: [] as Array<{ method: string; path: string; body: string }>,
   files: {} as Record<string, { filePath: string; body: Buffer }>,
   offsetSeenAtFirstDownload: undefined as number | null | undefined,
   stateFile: "",
@@ -46,10 +46,14 @@ vi.mock("https", async () => {
       };
       const path = options.path;
       const method = options.method ?? "GET";
-      req.write = () => true;
+      let body = "";
+      req.write = (chunk: Buffer | string) => {
+        body += chunk.toString();
+        return true;
+      };
       req.destroy = () => {};
       req.end = () => {
-        telegram.requests.push({ method, path });
+        telegram.requests.push({ method, path, body });
         if (path.includes("/getUpdates")) {
           answer(callback, 200, json({ ok: true, result: telegram.batches.shift() ?? [] }));
         } else if (path.includes("/getFile?file_id=")) {
@@ -268,6 +272,40 @@ describe("Telegram voice messages", () => {
     expect(download.mode).toBe(0o600);
     const input = download.args[download.args.indexOf("-i") + 1];
     expect(existsSync(input)).toBe(false);
+  });
+
+  it("caps the converted WAV at 120 seconds with -t after the input", async () => {
+    telegram.batches.push([voiceUpdate(10, { file_id: "f1", duration: 5, file_size: 1000 })]);
+
+    await reply.pollTelegram(daemonConfig(), daemonState(), new reply.RateLimiter(60));
+
+    const [convert] = fakeFfmpegCalls();
+    const limit = convert.args.indexOf("-t");
+    expect(limit).toBeGreaterThan(convert.args.indexOf("-i"));
+    expect(convert.args[limit + 1]).toBe("120");
+  });
+
+  it("confirms an injected voice message to the chat as a reply to that message", async () => {
+    telegram.batches.push([voiceUpdate(10, { file_id: "f1", duration: 5, file_size: 1000 })]);
+
+    await reply.pollTelegram(daemonConfig(), daemonState(), new reply.RateLimiter(60));
+
+    const confirmations = telegram.requests.filter((request) => request.path.endsWith("/sendMessage"));
+    expect(confirmations).toHaveLength(1);
+    expect(confirmations[0].path).toBe(`/bot${TOKEN}/sendMessage`);
+    expect(JSON.parse(confirmations[0].body)).toEqual({
+      chat_id: CHAT_ID,
+      text: "Injected into Claude Code session.",
+      reply_to_message_id: 510,
+    });
+  });
+
+  it("sends no confirmation for a voice message that produced no text", async () => {
+    telegram.batches.push([voiceUpdate(30, { file_id: "silent", duration: 5 })]);
+
+    await reply.pollTelegram(daemonConfig(), daemonState(), new reply.RateLimiter(60));
+
+    expect(telegram.requests.some((request) => request.path.endsWith("/sendMessage"))).toBe(false);
   });
 
   it("persists the update offset before the first download request", async () => {

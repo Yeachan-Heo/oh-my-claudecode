@@ -15,6 +15,8 @@ export interface TempEntry {
   sessionId: string;
   // The temp folder the file was classified under when tracked; absent on rows written before it was recorded.
   tmpRoot?: string;
+  // Set when the caller named the category (`omc tmp track`), which then replaces the file-name rule.
+  namedCategory?: true;
   dev?: number;
   birthtimeMs?: number;
   mtimeMs?: number;
@@ -35,15 +37,6 @@ export declare function classifyTempFile(
   options?: { tmpRoot?: string; scratchpadDir?: string; projectDir?: string },
 ): { category: TempCategory; path: string; inode: number; size: number } | null;
 
-export declare function checkTempFile(
-  filePath: string,
-  options?: { tmpRoot?: string; projectDir?: string; category?: string },
-): { ok: true; hit: { category: TempCategory; path: string; inode: number; size: number } } | { ok: false; rule: string };
-
-export declare const TEMP_DEEP_DIR_PREFIXES: string[];
-export declare const TEMP_DEEP_MAX_DIR_AGE_MS: number;
-export declare const TEMP_DEEP_LARGE_BYTES: number;
-
 export declare function tempPathsOfToolCall(toolName: string, toolInput: unknown, toolResponse: unknown): string[];
 
 export declare function trackToolCallTempFiles(options: {
@@ -62,23 +55,23 @@ export declare function readTempTracked(file: string): TempTrackedFile;
 
 export declare function writeTempTracked(file: string, data: { endedAt?: string | null; entries: TempEntry[] }): void;
 
-export declare const MANUAL_SESSION_ID: string;
-
 export declare function recordTempFile(options: {
   stateDir: string;
   sessionId: string;
   filePath: string;
   tmpRoot?: string;
+  scratchpadDir?: string;
   projectDir?: string;
   category?: string;
   now?: Date;
-}): { ok: true; added: boolean; path: string } | { ok: false; rule: string };
+}): { ok: true; added: boolean; refreshed: boolean; path: string } | { ok: false; rule: string };
 
 export declare function trackTempFile(options: {
   stateDir: string;
   sessionId: string;
   filePath: string;
   tmpRoot?: string;
+  scratchpadDir?: string;
   projectDir?: string;
   now?: Date;
 }): boolean;
@@ -101,13 +94,17 @@ export declare function listDeepCandidates(options: { stateDir: string; tmpRoot?
   files: string[];
 };
 
+export declare function previewDeepCandidates(options: { stateDir: string; tmpRoot?: string; now?: Date }): {
+  dirs: string[];
+  files: string[];
+};
+
 export declare function deleteDeepCandidates(options: {
   stateDir: string;
   dirs: string[];
   files: string[];
   now?: Date;
 }): string[];
-
 export declare function markTempRewrite(options: {
   stateDir: string;
   sessionId: string;

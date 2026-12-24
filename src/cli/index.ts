@@ -79,7 +79,10 @@ import {
 } from './commands/compress.js';
 import { secretCommand } from './commands/secret.js';
 import { prPrecheckCommand } from './commands/pr-precheck.js';
-import { registerVoiceCommand } from './commands/voice.js';
+import { capabilitiesCheckCommand, capabilitiesLockCommand } from './commands/capabilities.js';
+import { tddGuardInitCommand } from './commands/tdd-guard.js';
+import { locksCommand } from './commands/file-claims.js';
+import { sessionSearchCommand } from './commands/session-search.js';
 import { registerMediaMemoryCommand } from './commands/media-memory.js';
 import { sessionFrictionReportCommand } from './commands/session-friction-report.js';
 import { SPARKSHELL_USAGE, sparkshellCommand } from './commands/sparkshell.js';
@@ -140,6 +143,8 @@ import {
 } from './commands/memory.js';
 import { qualityGatesListCommand } from './commands/quality-gates.js';
 import { finalizeCheck, finalizeInit, finalizeRecordReview, finalizeRequire, finalizeRun } from './commands/finalize.js';
+import { operateObserve, operateResume, operateStart, operateStatus, operateStop } from './commands/operate.js';
+import { OPERATE_DEFAULTS } from '../operate/state.js';
 import { ciEvidenceChallenge, ciEvidenceCollect, ciEvidenceSign, ciEvidenceVerify } from '../lib/ci-evidence/commands.js';
 import { teamCommand } from './commands/team.js';
 import { stackCommand } from './commands/stack.js';
@@ -178,6 +183,18 @@ import { rtkCheckCommand } from './commands/rtk-check.js';
 import { fleetCommand } from './commands/fleet.js';
 import { goalCommand } from './commands/goal.js';
 import { cronCommand } from './commands/cron.js';
+import { repoRecapCommand } from './commands/repo-recap.js';
+import { factoryCommand } from './commands/factory.js';
+import { webchatCommand } from './commands/webchat.js';
+import { watchCommand } from './commands/watch.js';
+import { sshCommand } from './commands/ssh.js';
+import { mcpCommand } from './commands/mcp-registry.js';
+import { remoteCommand } from './commands/remote.js';
+import { guiCommand } from './commands/gui.js';
+import { registerTermCommand } from './commands/term.js';
+import { toolsCommand } from './commands/tools-serve.js';
+import { profileCommand } from './commands/profile.js';
+import { verifyTreeCommand } from '../verify-tree/command.js';
 import { warnIfWin32 } from './win32-warning.js';
 import { autoresearchCommand } from './autoresearch.js';
 import { parseHudWatchInterval, runHudWatchLoop } from './hud-watch.js';
@@ -320,7 +337,6 @@ Requirements:
     await interopCommand();
   });
 
-registerVoiceCommand(program);
 registerMediaMemoryCommand(program);
 
 /**
@@ -2825,6 +2841,65 @@ program
   });
 
 /**
+ * `omc operate` — drives a Claude session in a tmux pane toward a goal, with a repair budget and the finalize gate.
+ */
+const operateCmd = program
+  .command('operate')
+  .description('Drive a Claude session in a tmux pane toward a goal (observe, start, status, resume, stop)');
+
+operateCmd
+  .command('observe')
+  .description('Print the pane state, rate-limit analysis and the session linked to a pane; sends nothing')
+  .requiredOption('--pane <id>', 'tmux pane id, for example %7')
+  .option('--json', 'print the observation as JSON')
+  .action((options) => {
+    process.exitCode = operateObserve({ cwd: process.cwd(), pane: options.pane, json: options.json === true });
+  });
+
+operateCmd
+  .command('start')
+  .description('Send a goal to a Claude session and drive it until the finalize gate passes or the budget is spent')
+  .requiredOption('--goal <text>', 'the goal the session must reach')
+  .option('--pane <id>', 'tmux pane of a running session; without it claude starts in a new pane')
+  .option('--max-iterations <n>', 'observations before the window closes', (value: string) => Number(value), OPERATE_DEFAULTS.maxIterations)
+  .option('--no-finalize', 'end a completed session as completed_unverified instead of requiring the finalize gate')
+  .option('--restart', 'restart a pane that exited, after a receipt of the session is written')
+  .option('--detach', 'run the loop in a detached process')
+  .action(async (options) => {
+    process.exitCode = await operateStart({
+      cwd: process.cwd(),
+      goal: options.goal,
+      pane: options.pane,
+      maxIterations: options.maxIterations,
+      noFinalize: options.finalize === false,
+      restart: options.restart === true,
+      detach: options.detach === true,
+    });
+  });
+
+operateCmd
+  .command('status [id]')
+  .description('Show one operate run, or every saved run')
+  .option('--json', 'print JSON')
+  .action((id: string | undefined, options) => {
+    process.exitCode = operateStatus({ cwd: process.cwd(), id, json: options.json === true });
+  });
+
+operateCmd
+  .command('resume <id>')
+  .description('Continue a run that stopped in a state that can be resumed')
+  .action(async (id: string) => {
+    process.exitCode = await operateResume({ cwd: process.cwd(), id });
+  });
+
+operateCmd
+  .command('stop <id>')
+  .description('Ask a running loop to end at its next observation')
+  .action((id: string) => {
+    process.exitCode = operateStop({ cwd: process.cwd(), id });
+  });
+
+/**
  * Ralphthon command - Autonomous hackathon lifecycle
  *
  * Deep-interview generates PRD, ralph loop executes tasks,
@@ -2967,6 +3042,7 @@ program
  * Graph command - Execute sealed graph descriptors (graph runtime v2)
  */
 program.addCommand(graphCommand());
+program.addCommand(locksCommand());
 program.addCommand(semanticIndexCommand());
 program.addCommand(checkpointCommand());
 program.addCommand(sandboxCommand());
@@ -2992,6 +3068,7 @@ program.addCommand(guiCommand());
 program.addCommand(remoteCommand());
 program.addCommand(secretCommand());
 program.addCommand(profileCommand());
+program.addCommand(verifyTreeCommand());
 
 /**
  * Returns the fully-configured commander program.

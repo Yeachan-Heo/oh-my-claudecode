@@ -14,6 +14,8 @@ vi.mock('node:fs', async (importOriginal) => {
     ...actual,
     realpathSync: ((path: string, options?: unknown) => {
       const text = String(path);
+      // recordTempFile realpaths the temp root, then checkTempFile realpaths it again: a path already under /mnt/c/Temp is returned as it is.
+      if (text.startsWith('/mnt/c/Temp')) return text;
       if (mapping.from !== '' && text.startsWith(mapping.from)) return `/mnt/c/Temp${text.slice(mapping.from.length)}`;
       return (actual.realpathSync as (p: string, o?: unknown) => string)(path, options);
     }) as unknown as typeof actual.realpathSync,
@@ -25,12 +27,18 @@ let tmp: string;
 let project: string;
 let savedTmpdir: string | undefined;
 
+const savedTempVars: Record<string, string | undefined> = {};
+
 beforeEach(() => {
   base = mkdtempSync(join(realpathSync(tmpdir()), 'omc-tmp-mnt-'));
   tmp = join(base, 'tmp');
   project = join(base, 'project');
   savedTmpdir = process.env.TMPDIR;
   process.env.TMPDIR = tmp;
+  for (const name of ['TEMP', 'TMP']) {
+    savedTempVars[name] = process.env[name];
+    process.env[name] = tmp;
+  }
   mkdirSync(tmp);
   mkdirSync(project);
   mapping.from = tmp;
@@ -40,6 +48,10 @@ afterEach(() => {
   mapping.from = '';
   if (savedTmpdir === undefined) delete process.env.TMPDIR;
   else process.env.TMPDIR = savedTmpdir;
+  for (const name of ['TEMP', 'TMP']) {
+    if (savedTempVars[name] === undefined) delete process.env[name];
+    else process.env[name] = savedTempVars[name];
+  }
   rmSync(base, { recursive: true, force: true });
 });
 
