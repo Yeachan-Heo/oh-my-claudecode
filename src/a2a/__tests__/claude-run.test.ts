@@ -23,6 +23,20 @@ describe('runClaude', () => {
     expect(result).toEqual({ code: 0, stdout: '', stderr: '' });
   });
 
+  it('keeps the login token of claude and removes the API key', async () => {
+    const result = await runClaude({
+      args: [],
+      env: {
+        PATH: pathWithFakeClaude('printf "%s|%s" "$CLAUDE_CODE_OAUTH_TOKEN" "$ANTHROPIC_API_KEY"'),
+        CLAUDE_CODE_OAUTH_TOKEN: 'oauth-test-value',
+        ANTHROPIC_API_KEY: 'sk-test-value',
+      },
+      input: '',
+      timeoutMs: 10_000,
+    });
+    expect(result.stdout).toBe('oauth-test-value|');
+  });
+
   it('kills claude and rejects once the time limit passes', async () => {
     const started = Date.now();
     await expect(

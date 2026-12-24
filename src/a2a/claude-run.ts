@@ -2,7 +2,8 @@
  * One `claude -p` run of the A2A channel, shared by the guard and the core. The run gets no MCP servers, no user or project
  * settings and no slash commands (ISOLATED_ARGS, as in safeCallArgs of scripts/provider/lib/claude-child.cjs). Its environment
  * is childEnv of the same file: no OMC hooks, no provider or ANTHROPIC_* variables, no team identity and no provider shim on
- * PATH. The message goes on stdin.
+ * PATH. CLAUDE_CODE_OAUTH_TOKEN is kept: the run uses the login of `claude`, and this token may be the only one a server has.
+ * The message goes on stdin.
  */
 
 import { spawn } from 'node:child_process';
@@ -19,6 +20,12 @@ export const ISOLATED_ARGS = [
   '',
   '--disable-slash-commands',
 ];
+
+/** childEnv removes every credential variable; the login token of `claude` (`claude setup-token`) goes back in. */
+function runEnv(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+  const token = env.CLAUDE_CODE_OAUTH_TOKEN;
+  return token ? { ...childEnv(env), CLAUDE_CODE_OAUTH_TOKEN: token } : childEnv(env);
+}
 
 export interface ClaudeRun {
   args: string[];
@@ -42,7 +49,7 @@ export function runClaude(run: ClaudeRun): Promise<{ code: number | null; stdout
       if (timer) clearTimeout(timer);
       action();
     };
-    const child = spawn('claude', run.args, { env: childEnv(run.env), cwd: run.cwd, stdio: ['pipe', 'pipe', 'pipe'] });
+    const child = spawn('claude', run.args, { env: runEnv(run.env), cwd: run.cwd, stdio: ['pipe', 'pipe', 'pipe'] });
     let stdout = '';
     let stderr = '';
     timer = setTimeout(() => {

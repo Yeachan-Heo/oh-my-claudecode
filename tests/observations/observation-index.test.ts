@@ -203,3 +203,10 @@ describe('memory bridge as a process', () => {
     expect(runBridge(payload)).toBe('');
   });
 });
+
+describe('documentation of the observation variables', () => {
+  it('documents OMC_MEMORY_WATCH_ROOTS in the variables table of HOOKS.md', () => {
+    const docs = readFileSync(join(import.meta.dirname, '..', '..', 'docs', 'HOOKS.md'), 'utf8');
+    expect(docs).toMatch(/\| `OMC_MEMORY_WATCH_ROOTS` \|/);
+  });
+});
