@@ -11,7 +11,7 @@
  */
 
 import { existsSync, readFileSync, realpathSync, statSync } from 'node:fs';
-import { dirname, isAbsolute, join, parse as parsePath, resolve, sep } from 'node:path';
+import { basename, dirname, isAbsolute, join, parse as parsePath, resolve, sep } from 'node:path';
 import { z } from 'zod';
 import { endpointAllowed } from '../../hooks/memory-recall/judge.js';
 
@@ -52,10 +52,11 @@ const dialectSchema = z.object({
 const configSchema = z.object({
   provider: z.object({
     // Informational only: no code path branches on it. The wire format comes from the dialect file.
-    type: z.enum(['mem0', 'http']),
+    type: z.enum(['mem0', 'http', 'claude-mem']),
     baseUrl: z.string().min(1).max(512),
     tokenEnv: tokenName,
-    dialectPath: z.string().min(1).max(4096),
+    // The dialect file of mem0 and http. claude-mem has a fixed wire format and no dialect file.
+    dialectPath: z.string().min(1).max(4096).optional(),
   }).strict(),
   scope: z.object({ userId: z.string().min(1).max(256) }).strict(),
   autoRecall: z.object({
@@ -164,15 +165,27 @@ function configFileOutsideProject(file: string, projectRoot: string | undefined)
   return real;
 }
 
+type ConfigFile = z.infer<typeof configSchema>;
+
 /**
- * The configuration named by the environment, or null when it is off or invalid. projectRoot is the project whose
- * settings may name the file; the default is the nearest directory with a .git entry above the working directory.
+ * The configuration file named by the environment, validated, or null when it is off or invalid. projectRoot is the project
+ * whose settings may name the file; the default is the nearest directory with a .git entry above the working directory.
  */
-export function loadProviderConfig(env: NodeJS.ProcessEnv = process.env, projectRoot?: string): ProviderConfig | null {
+function readConfigFile(env: NodeJS.ProcessEnv, projectRoot?: string): ConfigFile | null {
   const named = (env.OMC_MEMORY_EXTERNAL_CONFIG ?? '').trim();
   if (named === '') return null;
   try {
-    const parsed = configSchema.parse(JSON.parse(readBounded(configFileOutsideProject(named, projectRoot))));
+    return configSchema.parse(JSON.parse(readBounded(configFileOutsideProject(named, projectRoot))));
+  } catch {
+    return null;
+  }
+}
+
+/** The configuration of mem0 or http, or null when it is off, invalid, or names claude-mem. */
+export function loadProviderConfig(env: NodeJS.ProcessEnv = process.env, projectRoot?: string): ProviderConfig | null {
+  const parsed = readConfigFile(env, projectRoot);
+  if (parsed === null || parsed.provider.type === 'claude-mem' || parsed.provider.dialectPath === undefined) return null;
+  try {
     const baseUrl = originOf(parsed.provider.baseUrl);
     if (baseUrl === null) return null;
     const dialect = dialectSchema.parse(JSON.parse(readBounded(parsed.provider.dialectPath)));
@@ -186,6 +199,37 @@ export function loadProviderConfig(env: NodeJS.ProcessEnv = process.env, project
         ? { repositoryRoot: repositoryRootOf(parsed.autoRecall.repositoryRoot), timeoutMs: parsed.autoRecall.timeoutMs }
         : null,
       delete: parsed.delete ?? null,
+    };
+  } catch {
+    return null;
+  }
+}
+
+/** The claude-mem provider: its context endpoint, the project slug of the repository, and the recall scope. */
+export interface ClaudeMemConfig {
+  /** Origin of the service (scheme, host, port). */
+  baseUrl: string;
+  tokenEnv: string;
+  /** The `project` parameter: the name of the repository root, reduced to safe characters. */
+  project: string;
+  repositoryRoot: string;
+  timeoutMs: number;
+}
+
+/** The claude-mem configuration with automatic recall, or null when it is off, invalid, or names another provider. */
+export function loadClaudeMemConfig(env: NodeJS.ProcessEnv = process.env): ClaudeMemConfig | null {
+  const parsed = readConfigFile(env);
+  if (parsed === null || parsed.provider.type !== 'claude-mem' || parsed.autoRecall === undefined) return null;
+  try {
+    const baseUrl = originOf(parsed.provider.baseUrl);
+    if (baseUrl === null) return null;
+    const repositoryRoot = repositoryRootOf(parsed.autoRecall.repositoryRoot);
+    return {
+      baseUrl,
+      tokenEnv: parsed.provider.tokenEnv,
+      project: basename(repositoryRoot).replace(/[^A-Za-z0-9._-]/g, '-') || 'project',
+      repositoryRoot,
+      timeoutMs: parsed.autoRecall.timeoutMs,
     };
   } catch {
     return null;

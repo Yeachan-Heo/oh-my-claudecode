@@ -162,6 +162,12 @@ describe('hook process budget (hooks/hooks.json through scripts/run.cjs)', () =>
     expect(runner.observationsPreCheck(join(REPO_ROOT, 'scripts', 'session-start.mjs'), {})).toBeNull();
   });
 
+  it('starts the capture child, not the bridge one, for the remote spool alone (OMC_MEMORY_REMOTE_INGEST=1)', () => {
+    const env = { OMC_MEMORY_REMOTE_INGEST: '1' };
+    expect(runner.observationsPreCheck(join(REPO_ROOT, 'scripts', 'observation-capture.mjs'), env)).toBeNull();
+    expect(runner.observationsPreCheck(join(REPO_ROOT, 'scripts', 'memory-bridge-pretool.mjs'), env)).toBe(0);
+  });
+
   it('run.cjs starts the observation capture child only with OMC_OBSERVATIONS=1', () => {
     const root = mkdtempSync(join(tmpdir(), 'omc-budget-obs-'));
     try {

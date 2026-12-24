@@ -1067,11 +1067,14 @@ function memoryHookPreCheck(targetPath, env = process.env) {
   return null;
 }
 
-// observation-capture.mjs and memory-bridge-pretool.mjs are off unless OMC_OBSERVATIONS=1. They are registered for every tool call,
-// so with the switch off run.cjs exits here and starts no child for them. Returns 0 to exit, or null to run the hook.
+// observation-capture.mjs and memory-bridge-pretool.mjs are off unless OMC_OBSERVATIONS=1; observation-capture.mjs also runs for
+// the remote spool (OMC_MEMORY_REMOTE_INGEST=1). They are registered for every tool call, so with the switches off run.cjs exits
+// here and starts no child for them. Returns 0 to exit, or null to run the hook.
 const OBSERVATION_HOOKS = new Set(['observation-capture.mjs', 'memory-bridge-pretool.mjs']);
 function observationsPreCheck(targetPath, env = process.env) {
-  if (!OBSERVATION_HOOKS.has(basename(targetPath))) return null;
+  const name = basename(targetPath);
+  if (!OBSERVATION_HOOKS.has(name)) return null;
+  if (name === 'observation-capture.mjs' && String(env.OMC_MEMORY_REMOTE_INGEST ?? '').trim() === '1') return null;
   return String(env.OMC_OBSERVATIONS ?? '').trim() === '1' ? null : 0;
 }
 

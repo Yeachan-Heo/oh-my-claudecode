@@ -1211,7 +1211,7 @@ The file must lie outside the project. A path inside the project directory is re
 }
 ```
 
-- `provider.type`: `mem0` or `http`. Informational only; the wire format comes from the dialect.
+- `provider.type`: `mem0` or `http`. Informational only; the wire format comes from the dialect. The third type, `claude-mem`, has a fixed wire format and no dialect file (see [HOOKS.md](./HOOKS.md)). It is refused with `disableExternalLLM`.
 - `provider.baseUrl`: the origin only (scheme, host, port), `https`, or `http` for a literal `127.0.0.1` or `[::1]`. No path, query, fragment or credentials.
 - `provider.dialectPath`: absolute path to the dialect file below.
 - `scope.userId`: the scope. Records of another scope are dropped from results and never deleted.

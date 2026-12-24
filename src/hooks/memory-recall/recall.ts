@@ -32,6 +32,11 @@ export interface RecallInput {
   env?: NodeJS.ProcessEnv;
   now?: number;
   /**
+   * The synchronous part of the async hook, which runs on every prompt beside the worker: approved items, reminders and
+   * the external source only. No wiki search, judge, reranker or hint, so it finishes at once.
+   */
+  deterministic?: boolean;
+  /**
    * Epoch ms after which the caller has given up. No judge call starts after it, and a result computed after it
    * is not recorded: the caller did not inject it, so the dedupe state must not say it did.
    */
@@ -45,10 +50,10 @@ export interface RecallResult {
 }
 
 /** Approved items with at least this many shared words are injected. */
-const MIN_HIT = 1;
+export const MIN_HIT = 1;
 /** An approved hit with this many shared words is strong: the wiki search does not run. */
 const STRONG_HIT = 2;
-const MAX_ITEMS = 3;
+export const MAX_ITEMS = 3;
 const SEARCH_LIMIT = 5;
 const PREVIEW_CHARS = 220;
 const HINT_WINDOW_MS = 10 * 60 * 1000;
@@ -75,7 +80,14 @@ interface Reminder {
   apply: () => void;
 }
 
-function dedupedRecently(state: RecallState, id: string): boolean {
+/** The ids that memory utility attenuated (OMC_MEMORY_UTILITY=1): left out of automatic recall, never deleted. */
+export function attenuatedIds(root: string, env: NodeJS.ProcessEnv = process.env): Set<string> {
+  return new Set(
+    utilityEnabled(env) ? [...utilityEffects(root)].filter(([, effect]) => effect.attenuated).map(([id]) => id) : [],
+  );
+}
+
+export function dedupedRecently(state: RecallState, id: string): boolean {
   const record = state.injected[id];
   return record !== undefined && state.turn - record.turn < DEDUPE_TURNS;
 }
@@ -204,14 +216,13 @@ export async function runRecall(input: RecallInput): Promise<RecallResult> {
   const mode = recallMode(env);
   if (mode === 'off') return { mode, context: null };
   if (!isUserPrompt(input.prompt) || isNoRecallTurn(input.prompt, env)) return { mode, context: null };
+  const deterministic = input.deterministic === true;
 
   const now = input.now ?? Date.now();
   const stored = readState(input.root, input.sessionId);
   const state: RecallState = { ...stored, turn: stored.turn + 1 };
   // Memory utility (OMC_MEMORY_UTILITY=1): an attenuated item is left out of automatic recall, never deleted.
-  const attenuated = new Set(
-    utilityEnabled(env) ? [...utilityEffects(input.utilityRoot)].filter(([, effect]) => effect.attenuated).map(([id]) => id) : [],
-  );
+  const attenuated = attenuatedIds(input.utilityRoot, env);
   const allCandidates = await loadApprovedCandidates(input.root, now);
   const candidates = allCandidates.filter(candidate => !attenuated.has(candidate.id));
   const byId = new Map(allCandidates.map(candidate => [candidate.id, candidate]));
@@ -231,8 +242,8 @@ export async function runRecall(input: RecallInput): Promise<RecallResult> {
   const approvedItems: MemoryItem[] = hits.map(hit => ({ id: hit.candidate.id, text: hit.candidate.text }));
   const approvedIds = new Set(approvedItems.map(item => item.id));
 
-  const judge = judgeConfigFrom(env);
-  const rerank = rerankConfigFrom(env);
+  const judge = deterministic ? null : judgeConfigFrom(env);
+  const rerank = deterministic ? null : rerankConfigFrom(env);
   const judgeOpen = judge !== null && state.judgeOffUntil <= now;
   const strong = hits.some(hit => hit.score >= STRONG_HIT);
   let freeItems: MemoryItem[] = [];
@@ -244,7 +255,7 @@ export async function runRecall(input: RecallInput): Promise<RecallResult> {
   const externalSearch = mode === 'on' && pastOK && judgeBudget(input.deadline) > 0
     ? externalRecallText(input.root, query, env).catch(() => null)
     : null;
-  if (pastOK && !strong) {
+  if (pastOK && !strong && !deterministic) {
     // A wiki page that is already approved is injected from its approved text only, once.
     const freeFound = (await freeHits(input.root, query, now))
       .filter(hit => !attenuated.has(hit.id) && !byId.has(hit.id) && !dedupedFreeRecently(state, hit.id));
