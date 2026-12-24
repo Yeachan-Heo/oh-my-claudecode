@@ -84,6 +84,25 @@ describe('effect acceptance guard through the production hook entry', () => {
     expect(run.denied).toBe(false);
   });
 
+  it('denies a Monitor call that a rule covers or that removes the rules file, and allows an uncovered one, as for Bash', () => {
+    writeRules([RELEASE_RULE]);
+    const monitor = (command: string) => ({ tool_name: 'Monitor', tool_input: { command } });
+
+    const covered = runHook(monitor('gh release create v1'));
+    expect(covered.status, covered.detail).toBe(0);
+    expect(covered.denied).toBe(true);
+    expect(covered.reason).toContain('effect_commit');
+
+    const removed = runHook(monitor('rm -rf .omc'));
+    expect(removed.status, removed.detail).toBe(0);
+    expect(removed.denied).toBe(true);
+    expect(removed.reason).toContain('effect-accept.json');
+
+    const uncovered = runHook(monitor('tail -f build.log'));
+    expect(uncovered.status, uncovered.detail).toBe(0);
+    expect(uncovered.denied).toBe(false);
+  });
+
   it('removes nothing of the state where no effect state exists: the state directory and the .omc root pass', () => {
     for (const command of ['rm -rf .omc/state', 'rm -rf .omc']) {
       const run = runHook(BASH(command));

@@ -352,9 +352,7 @@ export async function resolveSessionStatePathsForHook(directory, stateName, sess
   const distPath = pluginRoot && !extendedOptions ? join(pluginRoot, 'dist', 'lib', 'worktree-paths.js') : '';
   if (distPath && existsSync(distPath)) {
     try {
-      const mod = await import(
-        pathToFileURL(join(pluginRoot, 'dist', 'lib', 'worktree-paths.js')).href
-      );
+      const mod = await import(pathToFileURL(distPath).href);
       const result = mod.resolveSessionStatePaths(
         stateName,
         sessionId,
