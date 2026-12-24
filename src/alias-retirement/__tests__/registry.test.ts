@@ -167,6 +167,8 @@ describe('alias-retirement registry', () => {
     // directory; an addition, not an alias retirement.
     // Raised 159 -> 160 canonical when figma shipped as a real skill
     // directory; an addition, not an alias retirement.
+    // Raised 160 -> 162 canonical when eval-integrity and moonshot shipped as real
+    // skill directories; additions, not alias retirements.
     const all = createBuiltinSkills();
     expect(all).toHaveLength(164);
     const canonical = all.filter((s) => !s.aliasOf);
