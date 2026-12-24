@@ -47,7 +47,8 @@
 // Bash is gated too, but only for a bare `cat <file>`: `cat f | grep x`,
 // `cat f > g`, and `sed -n '1,200p' f` are all targeted reads and stay allowed.
 
-import { closeSync, existsSync, mkdirSync, openSync, readFileSync, readSync, statSync, writeFileSync } from 'fs';
+import { closeSync, existsSync, mkdirSync, openSync, readFileSync, readSync, realpathSync, statSync, writeFileSync } from 'fs';
+import { createRequire } from 'module';
 import { extname, isAbsolute, join, relative, resolve } from 'path';
 import { globToRegExp } from './glob.mjs';
 import { skeletonLanguage } from './code-skeleton.mjs';
@@ -59,6 +60,8 @@ import {
   shownInSession,
   timelineText,
 } from './read-gate-history.mjs';
+
+const require = createRequire(import.meta.url);
 
 const STATE_FILENAME = 'read-budget-warnings.json';
 const WARNING_RETENTION_SECONDS = 6 * 3600;
@@ -175,14 +178,65 @@ function extractBareCatPath(command) {
   if (typeof command !== 'string') return null;
   const trimmed = command.trim();
   if (!trimmed || /[|><;&`]|\$\(/.test(trimmed)) return null;
-  const match = /^cat\s+(?!-)(\S+)$/.exec(trimmed);
+  const match = /^cat\s+(?!-)(.+)$/.exec(trimmed);
   if (!match) return null;
-  const candidate = match[1].replace(/^['"]|['"]$/g, '');
-  return candidate || null;
+  return parseSingleShellWord(match[1]);
+}
+
+// Exactly one shell word: plain characters, backslash escapes, and single or
+// double quoted runs. Returns the word's value, or null for anything else.
+function parseSingleShellWord(text) {
+  const part = /'([^']*)'|"((?:[^"\\]|\\[\s\S])*)"|\\([\s\S])|([^\s'"\\]+)/y;
+  let value = '';
+  let index = 0;
+  while (index < text.length) {
+    part.lastIndex = index;
+    const match = part.exec(text);
+    if (!match) return null;
+    if (match[1] !== undefined) value += match[1];
+    else if (match[2] !== undefined) value += match[2].replace(/\\([$`"\\\n])/g, '$1');
+    else if (match[3] !== undefined) value += match[3];
+    else value += match[4];
+    index = part.lastIndex;
+  }
+  return value || null;
 }
 
 // A binary has no line count worth computing and none of the remedies apply to
 // it, so the gate skips it instead of decoding megabytes as UTF-8 (issue #4062).
+/**
+ * Whether the skeleton of a file may stand in for the file: its real path lies in the working directory `cwd`, and no Read
+ * deny or ask rule of the user or managed settings, or of the project settings of `cwd` and of CLAUDE_PROJECT_DIR with the
+ * directories above them up to the work tree root (readGateSettingSources), can cover it. The rules are read with the readers
+ * of the provider worker (settings.cjs), and the cover test is readRuleCovers (instructions.cjs), which answers yes whenever
+ * it cannot tell. An organization policy source of the host (orgPolicyPresent) also refuses it: its Read rules are not read here,
+ * so the presence of one, whatever it holds, gives up the judgment. Fails closed: any error returns false, and the caller falls back to the budget gate.
+ *
+ * @param {string} absolutePath - File the Read tool names, absolute.
+ * @param {string} cwd - Working directory of the session, the workspace.
+ * @param {string} configDir - Claude Code configuration directory (the user settings file).
+ * @param {NodeJS.ProcessEnv} [env=process.env] - Environment, for the managed settings path.
+ * @returns {boolean}
+ */
+export function skeletonMayShow(absolutePath, cwd, configDir, env = process.env) {
+  try {
+    const { pathWithin } = require('../provider/lib/pathform.cjs');
+    const settings = require('../provider/lib/settings.cjs');
+    const { readRuleCovers } = require('../provider/lib/instructions.cjs');
+    const real = realpathSync(absolutePath);
+    if (!pathWithin(real, realpathSync(cwd))) return false;
+    if (settings.orgPolicyPresent(configDir, env)) return false;
+    const rules = [
+      ...settings.projectRestrictions(settings.readGateSettingSources([cwd, env.CLAUDE_PROJECT_DIR?.trim()].filter(Boolean)), cwd).read,
+      ...settings.settingsReadRules(join(configDir, 'settings.json'), 'user'),
+      ...settings.managedSettingsFiles(env).flatMap((file) => settings.settingsReadRules(file, 'managed')),
+    ];
+    return readRuleCovers(rules, [absolutePath, real]) === null;
+  } catch {
+    return false;
+  }
+}
+
 function looksBinary(absolutePath) {
   if (BINARY_EXTENSIONS.has(extname(absolutePath).toLowerCase())) return true;
   let fd;

@@ -12,6 +12,7 @@ import { createHash } from 'node:crypto';
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { extname, join } from 'node:path';
+import { loadSecretLiterals, maskStoredSecretsIn } from './secret-literals.mjs';
 
 const require = createRequire(import.meta.url);
 
@@ -152,8 +153,10 @@ export function codeSkeleton(filePath, source, displayName) {
  * @returns {string | null}
  */
 export function writeReadSkeleton(absolutePath, stateRoot, displayName) {
-  const text = codeSkeleton(absolutePath, readFileSync(absolutePath, 'utf-8'), displayName);
-  if (text === null) return null;
+  const skeleton = codeSkeleton(absolutePath, readFileSync(absolutePath, 'utf-8'), displayName);
+  if (skeleton === null) return null;
+  // The copy is written to disk, so the stored secret literals (secret-mask.mjs) are masked in it first.
+  const text = maskStoredSecretsIn(skeleton, loadSecretLiterals().literals);
   const sha12 = createHash('sha256').update(text).digest('hex').slice(0, 12);
   const dir = join(stateRoot, 'state', 'skeleton');
   mkdirSync(dir, { recursive: true, mode: 0o700 });
