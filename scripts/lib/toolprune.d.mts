@@ -21,11 +21,10 @@ export type ToolPruneResult = { ok: true; added: string[] } | { ok: false; messa
 
 /**
  * `unrecorded`: known rules that the settings deny while no record exists; restore leaves them in place. `legacy`: known rules that an
- * older project file lists and the settings still deny; restore leaves them in place too.
+ * older project file lists and the settings still deny; restore leaves them in place too. A refusal names the directory that refused;
+ * removed holds the rules already taken out of the directories before it.
  */
-export type ToolPruneRestore =
-  | { ok: true; removed: string[]; unrecorded?: string[]; legacy?: string[] }
-  | { ok: false; message: string; removed: string[]; unrecorded?: string[]; legacy?: string[] };
+export type ToolPruneRestore = { ok: true; removed: string[]; unrecorded: string[]; legacy: string[] } | { ok: false; message: string; removed: string[] };
 
 /** Every candidate tool: NotebookEdit, then the MCP candidates with their full names. */
 export const TOOLPRUNE_CANDIDATES: readonly string[];
