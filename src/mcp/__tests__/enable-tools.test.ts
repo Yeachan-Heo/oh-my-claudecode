@@ -116,6 +116,8 @@ const BUDGET_BYTES: Record<string, number> = {
   secrets: 1100,
   media: 2400, // video_generate and music_generate with FAL_KEY and the fal models written in beforeAll; estimated by hand, not measured yet
   meetings: 1600,
+  testreport: 1900,
+  web: 900,
   tts: 1400,
 };
 
@@ -188,6 +190,17 @@ describe('default registry', () => {
   it('hides project_memory_remove_directive when OMC_DISABLE_TOOLS names the memory-directives group too', () => {
     const names = buildAllTools({ OMC_ENABLE_TOOLS: 'memory-directives', OMC_DISABLE_TOOLS: 'memory-directives' }).map((tool) => tool.name);
     expect(names).not.toContain('project_memory_remove_directive');
+  });
+
+  it('registers web_search only when OMC_ENABLE_TOOLS names web', () => {
+    expect(buildAllTools({}).map((tool) => tool.name)).not.toContain('web_search');
+    const enabled = buildAllTools({ OMC_ENABLE_TOOLS: 'web' });
+    expect(enabled.filter((tool) => tool.category === 'web').map((tool) => tool.name)).toEqual(['web_search']);
+  });
+
+  it('registers no web tool when OMC_DISABLE_TOOLS names web too', () => {
+    const disabled = buildAllTools({ OMC_ENABLE_TOOLS: 'web', OMC_DISABLE_TOOLS: 'web' });
+    expect(disabled.filter((tool) => tool.category === 'web')).toEqual([]);
   });
 });
 

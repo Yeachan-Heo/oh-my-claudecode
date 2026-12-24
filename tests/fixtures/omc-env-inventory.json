@@ -1906,6 +1906,18 @@
       "class": "internal"
     },
     {
+      "name": "OMC_WEB_SEARCH_ALLOW_PRIVATE",
+      "class": "public"
+    },
+    {
+      "name": "OMC_WEB_SEARCH_CACHE_MINUTES",
+      "class": "public"
+    },
+    {
+      "name": "OMC_WEB_SEARCH_PROVIDER",
+      "class": "public"
+    },
+    {
       "name": "OMC_WHATS_NEW_NOTICE",
       "class": "public"
     },
