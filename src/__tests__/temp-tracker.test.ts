@@ -11,6 +11,7 @@ import {
   rmSync,
   statSync,
   symlinkSync,
+  truncateSync,
   utimesSync,
   writeFileSync,
 } from 'node:fs';
@@ -20,6 +21,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import type { TempEntry } from '../../scripts/lib/temp-tracker.mjs';
 import {
   classifyTempFile,
+  deleteDeepCandidates,
   forgetTempPath,
   markTempRewrite,
   readTempTracked,
@@ -109,6 +111,36 @@ describe('tracking state is written under the session lock', () => {
       release();
     }
   }, 30000);
+
+  it('deleteDeepCandidates keeps a large file and its row while another process holds the lock of its session file', async () => {
+    const stateDirOfFile = stateDir;
+    const file = makeFile('test_locked_deep.py');
+    truncateSync(file, 500 * 1024 * 1024 + 1);
+    expect(trackTempFile({ stateDir: stateDirOfFile, sessionId: 'lockD', filePath: file })).toBe(true);
+    const path = realpathSync(file);
+    const release = await holdLockInOtherProcess(sessionFile('lockD'));
+    try {
+      expect(deleteDeepCandidates({ stateDir: stateDirOfFile, dirs: [], files: [path] })).toEqual([]);
+      expect(existsSync(file)).toBe(true);
+      expect(entriesOf('lockD').map((entry) => entry.path)).toEqual([path]);
+      expect(readFileSync(join(stateDirOfFile, TEMP_CLEANUP_LOG), 'utf8')).toContain('lock: held');
+    } finally {
+      release();
+    }
+  }, 30000);
+
+  it('keeps tracked files with the track switch, which records only, and adds no tempCleanup key', async () => {
+    const project = join(root, 'project-track');
+    initProject(project);
+    const file = makeFile('test_track.py');
+    trackTempFile({ stateDir: join(project, '.omc', 'state'), sessionId: 'sTrack', filePath: file });
+
+    process.env.OMC_TEMP_CLEANUP = 'track';
+    const outcome = await runForegroundSessionEndCleanup(project, 'sTrack', false);
+
+    expect(existsSync(file)).toBe(true);
+    expect(outcome).not.toHaveProperty('tempCleanup');
+  });
 
   it('markTempRewrite puts no mark on the row while another process holds the lock of its session file', async () => {
     const file = makeFile('test_locked_mark.py');

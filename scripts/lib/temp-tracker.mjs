@@ -630,7 +630,7 @@ export function deleteDeepCandidates({ stateDir, dirs, files, now = new Date() }
   const large = new Set(files);
   for (const file of listSessionFiles(stateDir)) {
     // Under the session lock, as the sweep. A file that another process holds is left for a later run.
-    lockSession(file, () => {
+    const locked = lockSession(file, () => {
       const data = readTempTracked(file);
       const keep = [];
       let changed = false;
@@ -670,6 +670,7 @@ export function deleteDeepCandidates({ stateDir, dirs, files, now = new Date() }
       }
       if (changed) writeTempTracked(file, { endedAt: data.endedAt, entries: keep });
     });
+    if (!locked.acquired) appendLog(stateDir, now, 'ERROR', file, 'lock: held');
   }
   return deleted;
 }
