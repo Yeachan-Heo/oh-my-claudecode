@@ -3,8 +3,8 @@
 /**
  * PreToolUse Hook: git guardrails.
  *
- * Blocks destructive git operations from agent-driven Bash calls with an
- * authority message. Two ways on:
+ * Blocks destructive git operations from agent-driven Bash and Monitor calls
+ * with an authority message. Both tools carry the command in tool_input.command. Two ways on:
  *   - OMC_GIT_GUARDRAILS=1                    (always on, any session)
  *   - an active unattended mode (ralph, autopilot, team, ultragoal)
  *     discovered from the mode state files    (dark-run default)
