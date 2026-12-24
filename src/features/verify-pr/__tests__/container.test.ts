@@ -312,8 +312,9 @@ describe('verify-pr host and vm rounds', () => {
     for (const name of leaked) process.env[name] = `${name.toLowerCase()}-value`;
     try {
       hostRound('host');
-      const result = await execInRound({ roundDir, timeoutSec: 30, argv: ['node', '-e', 'process.stdout.write(JSON.stringify(Object.keys(process.env)))'] });
-      const keys: string[] = JSON.parse(readFileSync(join(roundDir, 'logs', result.logFile), 'utf8').split('\n')[1]);
+      const result = await execInRound({ roundDir, timeoutSec: 30, argv: ['node', '-e', 'process.stdout.write(JSON.stringify([Object.keys(process.env), process.env.HOME]))'] });
+      const [keys, home]: [string[], string] = JSON.parse(readFileSync(join(roundDir, 'logs', result.logFile), 'utf8').split('\n')[1]);
+      expect(home).toBe(join(roundDir, 'home'));
       for (const name of leaked) expect(keys).not.toContain(name);
       expect(keys).toContain('PATH');
       expect(keys.every((name) => ['PATH', 'HOME', 'LANG', 'CI'].includes(name))).toBe(true);

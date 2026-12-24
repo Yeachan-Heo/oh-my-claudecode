@@ -202,6 +202,19 @@ describe('verify-pr publish', () => {
     expect(await readLedger(round.ledgerPath)).toEqual([]);
   });
 
+  it('refuses a report that the public boundary rules refuse, and posts nothing', async () => {
+    const round = preparedRound();
+    setAssetsRepo();
+    const report = readFileSync(join(round.roundDir, 'report.md'), 'utf8');
+    writeFileSync(join(round.roundDir, 'report.md'), `${report}read from /home/alice/work/notes.txt\n`);
+    const result = await publishRound(publishOptions(round));
+    expect(result.code).toBe(1);
+    expect(result.lines[0]).toContain('public boundary: ');
+    expect(result.lines[result.lines.length - 1]).toBe('publish: refused');
+    expect(commentCalls()).toEqual([]);
+    expect(uploadCalls()).toEqual([]);
+  });
+
   it('warns about secret-like text in a log, posts the round anyway, and keeps the log out of the comment', async () => {
     const round = preparedRound();
     mkdirSync(join(round.roundDir, 'logs'), { recursive: true });

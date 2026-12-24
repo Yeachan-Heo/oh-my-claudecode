@@ -2,12 +2,15 @@
  * `publish`: posts a checked round as one PR comment and records it in the verification ledger.
  * It refuses when a comment appeared after the round's snapshot (the round may not have seen it), when the round's
  * text that is posted (every artifact outside logs/) holds secret-shaped text, when the checker refuses the round (it also
- * refuses a round directory the context does not name), and when the PR moved since the round. Secret-shaped text in
+ * refuses a round directory the context does not name), when the PR moved since the round, and when the public boundary
+ * rules refuse the report or the comment body. Secret-shaped text in
  * logs/ is only a warning: logs are never posted. It runs the checker again immediately before posting. Only an explicit maintainer request reaches
  * this path. PNG evidence is uploaded only after every refusal above has passed.
  */
 import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { join, sep } from 'node:path';
+import { loadPublicBoundaryRules, scanLines } from '../../../scripts/lib/public-boundary.mjs';
+import { getClaudeConfigDir } from '../../utils/config-dir.js';
 import { appendLedgerEntry, type VerificationVerdict } from '../verification-ledger/ledger.js';
 import { checkRound, type RoundVerdict } from './check.js';
 import { scanArtifacts } from './container.js';
@@ -60,6 +63,22 @@ function errorMessage(error: unknown): string {
 }
 
 /**
+ * The public-boundary refusal of text that is posted, or no lines. The PreToolUse guard applies these rules to a `gh pr comment`
+ * in a shell command; it cannot see the one omc runs here.
+ */
+function boundaryRefusal(text: string): string[] {
+  let settings: ReturnType<typeof loadPublicBoundaryRules>;
+  try {
+    settings = loadPublicBoundaryRules({ configPath: join(getClaudeConfigDir(), '.omc-config.json'), cwd: process.cwd() });
+  } catch (error) {
+    return [`error: public boundary rules cannot be read: ${errorMessage(error)}`, 'publish: refused'];
+  }
+  const lines = text.split('\n').map((line, index) => ({ number: index + 1, text: line }));
+  const hits = scanLines(lines, settings).map((hit) => `public boundary: ${hit.category} at line ${hit.line}: ${hit.reason}`);
+  return hits.length === 0 ? [] : [...hits, 'publish: refused'];
+}
+
+/**
  * The comment body: the report, the evidence block when there is one, then a footer naming the verified head,
  * the OMC version and the skill digest.
  */
@@ -102,6 +121,9 @@ export async function publishRound(options: PublishOptions): Promise<PublishResu
   const verdict = readFileSync(join(options.roundDir, 'verdict.txt'), 'utf8').trim() as RoundVerdict;
   const report = readFileSync(join(options.roundDir, 'report.md'), 'utf8');
 
+  const reportRefusal = boundaryRefusal(report);
+  if (reportRefusal.length > 0) return { code: 1, lines: reportRefusal };
+
   // Evidence comes last before the post: an upload to the assets repository happens only once every refusal has passed.
   let evidence: string;
   try {
@@ -110,7 +132,10 @@ export async function publishRound(options: PublishOptions): Promise<PublishResu
     return { code: 1, lines: [`error: evidence upload failed: ${errorMessage(error)}`, 'publish: refused'] };
   }
   const commentPath = join(options.roundDir, 'comment.md');
-  writeFileSync(commentPath, commentBody(report, context.headSha, options.omcVersion, options.skillDigest, evidence));
+  const body = commentBody(report, context.headSha, options.omcVersion, options.skillDigest, evidence);
+  const bodyRefusal = boundaryRefusal(body);
+  if (bodyRefusal.length > 0) return { code: 1, lines: bodyRefusal };
+  writeFileSync(commentPath, body);
   runGh(['pr', 'comment', String(options.pr), '--repo', repo, '--body-file', commentPath]);
 
   const now = options.now ?? new Date();

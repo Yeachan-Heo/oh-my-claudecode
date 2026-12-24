@@ -203,6 +203,12 @@ describe('a protected secret command is judged as the command it runs', () => {
 });
 
 describe('env secrets in a Bash command', () => {
+  it('refuses a marker in a verify-pr command, whose PR code would receive the value', () => {
+    const result = rewriteSecretCommand(`omc verify-pr exec /tmp/round --timeout 30 -- ${STRIPE_CALL}`, { dir });
+    expect(result?.deny).toContain('verify-pr');
+    expect(result?.command).toBeUndefined();
+  });
+
   it('reads an env value before the command and refers to it inside double quotes; the value is not in the command', () => {
     const result = rewriteSecretCommand(STRIPE_CALL, { dir });
     expect(result).not.toBeNull();

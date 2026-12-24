@@ -24,7 +24,9 @@ const NONCE_FILE = '.omc-verify-nonce';
 /** The only host variables forwarded into the container; `CI=1` is set literally. PATH is not forwarded: the image's own PATH finds sleep, sh and node. */
 const FORWARDED_ENV = ['LANG'];
 /** The only host variables a host or vm command gets. The PR code runs as the operator, so every other variable stays out. */
-const HOST_ENV = ['PATH', 'HOME', 'LANG'];
+const HOST_ENV = ['PATH', 'LANG'];
+/** The HOME of a host or vm command, inside the round: the operator's home with its tool credentials is not handed to the PR code. */
+const HOST_HOME_DIR = 'home';
 /** A git object id as it appears in text: 40 lowercase hex digits, not part of a longer hex run. */
 const GIT_ID = /(?<![0-9a-f])[0-9a-f]{40}(?![0-9a-f])/g;
 /** Host-side limit on the detached `run` call; it stops a hung docker client, the container itself keeps running. */
@@ -68,9 +70,11 @@ export function scrubbedEnv(source: NodeJS.ProcessEnv = process.env): NodeJS.Pro
   return env;
 }
 
-/** The environment of a host or vm command: CI=1 as in the container, and the HOST_ENV variables of this process. */
-function hostEnv(source: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
-  const env: NodeJS.ProcessEnv = { CI: '1' };
+/** The environment of a host or vm command: CI=1 as in the container, the round's own HOME, and the HOST_ENV variables of this process. */
+function hostEnv(roundDir: string, source: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
+  const home = join(roundDir, HOST_HOME_DIR);
+  mkdirSync(home, { recursive: true, mode: 0o700 });
+  const env: NodeJS.ProcessEnv = { CI: '1', HOME: home };
   for (const name of HOST_ENV) {
     if (source[name] !== undefined) env[name] = source[name];
   }
@@ -243,7 +247,7 @@ async function execOnHost(options: { roundDir: string; timeoutSec: number; argv:
   const outcome = await new Promise<Outcome>((resolveOutcome) => {
     const child = spawn(command, args, {
       cwd: join(options.roundDir, 'clone'),
-      env: hostEnv(),
+      env: hostEnv(options.roundDir),
       detached: true,
       stdio: ['ignore', 'pipe', 'pipe'],
     });
@@ -336,7 +340,7 @@ function listFiles(dir: string, root: string): string[] {
   for (const entry of readdirSync(dir)) {
     const path = join(dir, entry);
     if (statSync(path).isDirectory()) {
-      if (path !== join(root, 'clone')) files.push(...listFiles(path, root));
+      if (path !== join(root, 'clone') && path !== join(root, HOST_HOME_DIR)) files.push(...listFiles(path, root));
     } else {
       files.push(path);
     }
