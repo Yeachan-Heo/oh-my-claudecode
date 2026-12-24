@@ -1,12 +1,12 @@
 #!/usr/bin/env node
-import { constants as fsConstants, openSync, closeSync, fstatSync, readSync } from 'node:fs';
+import { openSync, closeSync, constants, fstatSync, readSync, statSync } from 'node:fs';
 import { pathToFileURL } from 'node:url';
-import { isSameEntryRealpath } from '../../utils/entrypoint.js';
 import { resolve } from 'node:path';
-import { parseWatchObservation } from './snapshots.js';
+import { isSameEntryRealpath } from '../../utils/entry-realpath.js';
+import { MAX_OBSERVATION_BYTES, parseWatchObservation } from './snapshots.js';
 import { observeWatchStatus } from './stack-policy.js';
 
-const MAX_INPUT_BYTES = 1024 * 1024;
+const MAX_INPUT_BYTES = MAX_OBSERVATION_BYTES;
 
 function inputPath(args: readonly string[]): string {
   if (args.length === 1 && args[0] === '--status-only') return '-';
@@ -14,11 +14,42 @@ function inputPath(args: readonly string[]): string {
   throw new Error('usage: watch-pr --status-only [--input <file|->]; stdin is the default');
 }
 
-function readInput(path: string): string {
-  const flags = process.platform === 'win32' ? 'r' : fsConstants.O_RDONLY | fsConstants.O_NONBLOCK;
-  const fd = path === '-' ? 0 : openSync(path, flags);
+function notRegular(): Error {
+  return new Error('input must be a regular JSON file');
+}
+
+function namesNonRegular(path: string): boolean {
   try {
-    if (path !== '-' && !fstatSync(fd).isFile()) throw new Error('input must be a regular JSON file');
+    return !statSync(path).isFile();
+  } catch {
+    return false;
+  }
+}
+
+function openInput(path: string): number {
+  if (path === '-') return 0;
+  // O_NONBLOCK prevents a FIFO with no writer from blocking before fstat can reject it.
+  const flags = constants.O_RDONLY | (constants.O_NONBLOCK ?? 0) | (constants.O_NOCTTY ?? 0);
+  let fd: number;
+  try {
+    fd = openSync(path, flags);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT' && namesNonRegular(path)) throw notRegular();
+    throw error;
+  }
+  try {
+    if (!fstatSync(fd).isFile()) throw notRegular();
+    return fd;
+  } catch (error) {
+    closeSync(fd);
+    throw error;
+  }
+}
+
+function readInput(path: string): string {
+  const fd = openInput(path);
+  try {
+    if (path !== '-' && !fstatSync(fd).isFile()) throw notRegular();
     const bytes = Buffer.alloc(MAX_INPUT_BYTES + 1);
     let size = 0;
     // A byte-bounded read, not a watch or retry loop. The stdin producer must close its stream.

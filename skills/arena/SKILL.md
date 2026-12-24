@@ -67,6 +67,8 @@ Every candidate gets the same brief, so the brief is the contract.
    judging and grafting; run team shutdown/cleanup only in the final cleanup
    step after verification.
 
+The `verification: parent` marker is not used here: each candidate owns its worktree or scratch directory, so each candidate runs its own checks.
+
 ## Phase B — Fan out
 
 Spawn all candidates in one message, in the background, each with the brief,

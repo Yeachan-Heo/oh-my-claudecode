@@ -1,3 +1,4 @@
+/* global setTimeout */
 /**
  * OMC_JEV_APPLIED_LOG: the hook scripts that act on an active Jev answer write
  * what the answer changed to applied.jsonl, next to shadow.jsonl, and nothing
@@ -28,6 +29,8 @@ let stubAnswers = {};
 let stubQueue = [];
 // The model each next response names, one by one; once used up, responses name none.
 let stubModels = [];
+// Milliseconds the stub waits before it answers, so a hook that waits for Jev runs over its own time limit.
+let stubDelayMs = 0;
 
 beforeAll(async () => {
   server = createServer((req, res) => {
@@ -42,7 +45,7 @@ beforeAll(async () => {
         if (source[name]) answers[name] = source[name];
       }
       res.writeHead(200, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ answers: Object.keys(answers).length > 0 ? answers : { unknown: { type: 'noul', noul: 0 } }, ...(typeof model === 'string' && model !== '' ? { model } : {}) }));
+      setTimeout(() => res.end(JSON.stringify({ answers: Object.keys(answers).length > 0 ? answers : { unknown: { type: 'noul', noul: 0 } }, ...(typeof model === 'string' && model !== '' ? { model } : {}) })), stubDelayMs);
     });
   });
   await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
@@ -596,11 +599,20 @@ describe('hook scripts with OMC_JEV_APPLIED_LOG=1', () => {
   it('model-routing: no line for a call that a later check of the hook denies', async () => {
     stubAnswers = { 'model-tier': { type: 'choice', choice: 'opus' } };
     const context = makeContext();
-    // A transcript at 90 % of its context window: the agent-heavy preflight blocks the call.
-    const transcript = join(context.root, 'transcript.jsonl');
-    writeFileSync(transcript, JSON.stringify({ context_window: 1000, usage: { input_tokens: 900 } }) + '\n');
-    const output = await runHook(context, 'pre-tool-enforcer.mjs', { ...TASK_CALL(context.cwd), transcript_path: transcript }, 'model-routing');
-    expect(output).toMatchObject({ decision: 'block' });
+    mkdirSync(join(context.cwd, '.omc'), { recursive: true });
+    writeFileSync(
+      join(context.cwd, '.omc', 'config.json'),
+      JSON.stringify({
+        routing: {
+          forceDelegation: {
+            enforce: true,
+            rules: [{ pattern: 'Task', threshold: { count: 1, windowSeconds: 60 }, denyMessage: 'delegate this Task' }],
+          },
+        },
+      }),
+    );
+    const output = await runHook(context, 'pre-tool-enforcer.mjs', TASK_CALL(context.cwd), 'model-routing');
+    expect(output.hookSpecificOutput).toMatchObject({ permissionDecision: 'deny' });
     expect(readLog(context, 'shadow.jsonl')).toHaveLength(1);
     expect(readLog(context, 'applied.jsonl')).toEqual([]);
   }, 60_000);
@@ -639,6 +651,49 @@ describe('hook scripts with OMC_JEV_APPLIED_LOG=1', () => {
       expect.objectContaining({ point: 'context-pruning', applied: { ...applied, message: 'suppressed' } }),
     ]);
   }, 90_000);
+
+  it('context-pruning with OMC_JEV_CRITICAL_THRESHOLD_ONLY=1: a stale answer below the critical threshold leads to the warning message, then to a suppressed one inside the cooldown', async () => {
+    stubAnswers = { staleness: { type: 'score', score: 3 } };
+    const context = makeContext();
+    const input = {
+      cwd: context.cwd,
+      session_id: 'session-1',
+      tool_name: 'Read',
+      tool_response: 'A retained tool result with useful context.\nMore content.',
+      context_window: { used_percentage: 80 },
+    };
+    const env = { OMC_JEV_CRITICAL_THRESHOLD_ONLY: '1' };
+    const first = await runHook(context, 'post-tool-verifier.mjs', input, 'context-pruning', env);
+    expect(JSON.stringify(first)).toContain('[OMC WARNING]');
+    expect(JSON.stringify(first)).not.toContain('[OMC CRITICAL]');
+    const second = await runHook(context, 'post-tool-verifier.mjs', input, 'context-pruning', env);
+    expect(JSON.stringify(second)).not.toContain('[OMC CRITICAL]');
+    const applied = { action: { from: 'warn', to: 'compact' }, staleness: 'stale' };
+    expect(readLog(context, 'applied.jsonl')).toEqual([
+      expect.objectContaining({ point: 'context-pruning', applied: { ...applied, message: 'warning' } }),
+      expect.objectContaining({ point: 'context-pruning', applied: { ...applied, message: 'suppressed' } }),
+    ]);
+  }, 90_000);
+
+  it('context-pruning with OMC_JEV_CRITICAL_THRESHOLD_ONLY=1: at the critical threshold the hook prints the critical message without waiting for Jev', async () => {
+    stubAnswers = { staleness: { type: 'score', score: 3 } };
+    stubDelayMs = 4000;
+    try {
+      const context = makeContext();
+      const started = Date.now();
+      const output = await runHook(context, 'post-tool-verifier.mjs', {
+        cwd: context.cwd,
+        session_id: 'session-1',
+        tool_name: 'Read',
+        tool_response: 'A retained tool result with useful context.\nMore content.',
+        context_window: { used_percentage: 95 },
+      }, 'context-pruning', { OMC_JEV_CRITICAL_THRESHOLD_ONLY: '1', OMC_JEV_TIMEOUT_MS: '2000' });
+      expect(Date.now() - started).toBeLessThan(2000);
+      expect(JSON.stringify(output)).toContain('[OMC CRITICAL]');
+    } finally {
+      stubDelayMs = 0;
+    }
+  }, 60_000);
 
   it('skill-trigger: the keywords Jev changed', async () => {
     stubAnswers = { 'skill-trigger': { type: 'choice', choice: 'none' } };
@@ -925,7 +980,7 @@ describe('hook scripts with OMC_JEV_APPLIED_LOG=1', () => {
   const NOT_COMPLETE = { task_complete: { type: 'noul', noul: 0.1 } };
 
   /** A child Ralph (optionally at its iteration limit) under an autopilot parent with the given reinforcement count. */
-  async function childRalphUnderAutopilot(ralphAnswers, parentAnswers, { atLimit = false, reinforcementCount = 0, env = {}, models = [] } = {}) {
+  async function childRalphUnderAutopilot(ralphAnswers, parentAnswers, { atLimit = false, reinforcementCount = 0, ultragoalCount = null, env = {}, models = [] } = {}) {
     stubQueue = [ralphAnswers, parentAnswers];
     stubModels = models;
     const context = makeContext();
@@ -943,6 +998,19 @@ describe('hook scripts with OMC_JEV_APPLIED_LOG=1', () => {
       last_checked_at: new Date().toISOString(),
       prompt: 'Complete the bounded task and verify the result.',
     }));
+    // An active ultragoal handler runs between the child Ralph and its autopilot parent.
+    if (ultragoalCount !== null) {
+      writeFileSync(join(stateDir, 'ultragoal-state.json'), JSON.stringify({
+        active: true,
+        session_id: 'jev-session',
+        project_path: context.cwd,
+        claude_goal_objective: 'Complete the bounded task and verify the result.',
+        started_at: new Date().toISOString(),
+        updated_at: new Date().toISOString(),
+        current_phase: 'executing',
+        reinforcement_count: ultragoalCount,
+      }));
+    }
     const output = await runHook(context, 'persistent-mode.mjs', { cwd: context.cwd, session_id: 'jev-session', last_assistant_message: 'The task is complete.' }, 'loop-continuation', { OMC_JEV_LOOP_RELEASE_ONLY: '1', ...env });
     stubQueue = [];
     stubModels = [];
@@ -972,6 +1040,12 @@ describe('hook scripts with OMC_JEV_APPLIED_LOG=1', () => {
       expect(modes).toEqual(['ralph']);
     }, 60_000);
   }
+
+  it('loop-continuation: a child Ralph released by Jev writes its row when an active ultragoal releases the Stop at its reinforcement limit', async () => {
+    const { output, modes } = await childRalphUnderAutopilot(COMPLETE, NOT_COMPLETE, { ultragoalCount: 50 });
+    expect(output.continue).toBe(true);
+    expect(modes).toEqual(['ralph']);
+  }, 60_000);
 
   it('loop-continuation: an uncapped autopilot released by Jev writes its own row', async () => {
     stubAnswers = COMPLETE;

@@ -166,6 +166,15 @@ describe('live GitHub watch reader', () => {
     expect(calls.some((argv) => argv.includes('list') || argv.includes('merge') || argv.includes('auth'))).toBe(false);
   });
 
+  it('accepts canonical GitHub casing without changing the requested identity', async () => {
+    const { executor } = transport({
+      view: () => view(7, { url: 'https://github.com/Example/Project/pull/7' }),
+      checks: passingChecks, threads: emptyThreads, rollup: () => rollupPage([]),
+    });
+    const result = await captureGithubObservation({ targets: [explicit()], mode: 'single', now: () => NOW, executor });
+    expect(result.snapshots[0].identity).toMatchObject(target());
+  });
+
   it('accepts a changed head but rejects repository, PR, base, or head-branch drift', async () => {
     let current: Record<string, unknown> = view(7, { headRefOid: SHA_B, url: "https://github.com/Example/Project/pull/7" });
     const { executor } = transport({
@@ -176,7 +185,10 @@ describe('live GitHub watch reader', () => {
     expect(snapshots[0].identity.headSha).toBe(SHA_B);
     for (const drift of [
       { baseRefName: 'release' },
+      { baseRefName: 'Main' },
+      { headRefName: 'Feature-7' },
       { headRefName: 'other' },
+      { url: 'https://github.com/example/other/pull/7' },
       { url: 'https://github.com/other/project/pull/7' },
       { number: 9 },
     ]) {
@@ -581,6 +593,58 @@ describe('live GitHub watch reader', () => {
       expect(defaultCapped).toMatchObject({ code: 125, stop: 'output-limit' });
       expect(Buffer.byteLength(defaultCapped.stdout) + Buffer.byteLength(defaultCapped.stderr)).toBeLessThanOrEqual(1024 * 1024);
     } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('bounds timeout settlement when descendants retain inherited pipes', async () => {
+    const { createGhProcessExecutor } = await import('../github-reader.js');
+    const dir = mkdtempSync(join(tmpdir(), 'omc-gh-desc-'));
+    try {
+      const wrapper = join(dir, 'wrapper.mjs');
+      writeFileSync(wrapper, [
+        'import { spawn } from "node:child_process";',
+        'spawn(process.execPath, ["-e", "setTimeout(() => {}, 2000)"], { stdio: "inherit" });',
+        'setInterval(() => {}, 1000);',
+      ].join('\n'));
+      const started = Date.now();
+      const result = await createGhProcessExecutor({ ghBinary: process.execPath, timeoutMs: 100, killGraceMs: 50 })([wrapper]);
+      expect(result).toMatchObject({ code: 124, stop: 'timeout' });
+      expect(Date.now() - started).toBeLessThan(1000);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('escalates to SIGKILL for descendants that ignore SIGTERM after the wrapper closes', async () => {
+    const { createGhProcessExecutor } = await import('../github-reader.js');
+    const dir = mkdtempSync(join(tmpdir(), 'omc-gh-desc-kill-'));
+    let descendantPid = 0;
+    try {
+      const wrapper = join(dir, 'wrapper.mjs');
+      const pidFile = join(dir, 'descendant.pid');
+      writeFileSync(wrapper, [
+        'import { spawn } from "node:child_process";',
+        'import { writeFileSync } from "node:fs";',
+        String.raw`const child = spawn(process.execPath, ['-e', "process.on('SIGTERM', () => {}); setInterval(() => {}, 1000)"], { stdio: 'ignore' });`,
+        'writeFileSync(process.argv[2], String(child.pid));',
+        'setInterval(() => {}, 1000);',
+      ].join('\n'));
+      const started = Date.now();
+      const result = await createGhProcessExecutor({ ghBinary: process.execPath, timeoutMs: 100, killGraceMs: 500 })([wrapper, pidFile]);
+      const elapsed = Date.now() - started;
+      expect(result).toMatchObject({ code: 124, stop: 'timeout' });
+      expect(elapsed).toBeGreaterThanOrEqual(400);
+      descendantPid = Number(readFileSync(pidFile, 'utf8'));
+      expect(descendantPid).toBeGreaterThan(0);
+      await new Promise((resolve) => setTimeout(resolve, 100));
+      let alive = true;
+      try { process.kill(descendantPid, 0); } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === 'ESRCH') alive = false;
+      }
+      expect(alive).toBe(false);
+    } finally {
+      if (descendantPid > 0) try { process.kill(descendantPid, 'SIGKILL'); } catch { /* already gone */ }
       rmSync(dir, { recursive: true, force: true });
     }
   });

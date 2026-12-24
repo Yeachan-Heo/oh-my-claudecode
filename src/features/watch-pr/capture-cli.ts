@@ -7,10 +7,10 @@
  */
 import { resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { isSameEntryRealpath } from '../../utils/entrypoint.js';
+import { isSameEntryRealpath } from '../../utils/entry-realpath.js';
 import { hardenWindowsExeSearch } from '../../utils/windows-search.js';
 import { captureGithubObservation, createGhProcessExecutor, type GhTarget } from './github-reader.js';
-import type { WatchObservation } from './snapshots.js';
+import { MAX_OBSERVATION_BYTES, type WatchObservation } from './snapshots.js';
 
 hardenWindowsExeSearch();
 
@@ -103,7 +103,16 @@ export async function runCaptureCli(
     const observation = await captureGithubObservation({
       targets: options.targets, mode: options.mode, now, executor, signal: shutdown.signal,
     });
-    emit(observation);
+    const output = `${JSON.stringify(observation)}\n`;
+    if (Buffer.byteLength(output, 'utf8') > MAX_OBSERVATION_BYTES) {
+      emit({
+        schemaVersion: 1, kind: 'ERROR', reason: 'output-too-large', terminal: true, exitCode: 1,
+        mergeAuthorized: false, queueComplete: false,
+        detail: `capture output exceeds ${MAX_OBSERVATION_BYTES} bytes`,
+      });
+      return 1;
+    }
+    process.stdout.write(output);
     return 0;
   } catch (error) {
     const failure = (error as { failure?: unknown }).failure;

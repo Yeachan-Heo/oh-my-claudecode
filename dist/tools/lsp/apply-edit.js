@@ -1,0 +1,160 @@
+/**
+ * Apply an LSP WorkspaceEdit to files on disk (opt-in, see lspApplyEnabled).
+ *
+ * Every target is validated and its new content computed before anything is
+ * written. Writes go through atomicWriteBatchSync. That is not a multi-file
+ * transaction: a crash between renames can leave a prefix of the batch applied.
+ *
+ * Positions are read as UTF-16 code units, the LSP default encoding.
+ */
+import { readFileSync, realpathSync, statSync } from 'fs';
+import { isAbsolute, relative, resolve, sep } from 'path';
+import { fileURLToPath } from 'url';
+import { atomicWriteBatchSync } from '../../lib/atomic-write.js';
+/** Set OMC_LSP_APPLY=1 to let LSP tools write edits to disk. Default off. */
+export function lspApplyEnabled() {
+    return process.env.OMC_LSP_APPLY === '1';
+}
+function refuse(message) {
+    throw new Error(`refused: ${message}`);
+}
+function isInside(root, target) {
+    const rel = relative(root, target);
+    const escapes = rel === '..' || rel.startsWith(`..${sep}`);
+    return rel !== '' && !escapes && !isAbsolute(rel);
+}
+function pathOfUri(uri) {
+    if (!uri.startsWith('file://'))
+        refuse(`not a file URI: ${uri}`);
+    try {
+        return resolve(fileURLToPath(uri));
+    }
+    catch {
+        refuse(`invalid file URI: ${uri}`);
+    }
+}
+/** Group edits by file. Both `changes` and `documentChanges` are read. */
+function groupEdits(edit) {
+    const byPath = new Map();
+    const add = (path, edits) => {
+        byPath.set(path, [...(byPath.get(path) ?? []), ...edits]);
+    };
+    for (const [uri, edits] of Object.entries(edit.changes ?? {})) {
+        add(pathOfUri(uri), edits);
+    }
+    for (const change of (edit.documentChanges ?? [])) {
+        if (change.kind !== undefined) {
+            refuse(`resource operation "${change.kind}" is not supported`);
+        }
+        if (!change.textDocument || !change.edits) {
+            refuse('malformed document change');
+        }
+        add(pathOfUri(change.textDocument.uri), change.edits);
+    }
+    return byPath;
+}
+/** Offsets of line starts; \n, \r\n and lone \r all end a line. */
+function lineStarts(content) {
+    const starts = [0];
+    for (let i = 0; i < content.length; i++) {
+        const code = content.charCodeAt(i);
+        if (code === 10) {
+            starts.push(i + 1);
+        }
+        else if (code === 13) {
+            if (content.charCodeAt(i + 1) === 10)
+                i++;
+            starts.push(i + 1);
+        }
+    }
+    return starts;
+}
+/** Offset of a position. A character past the end of its line is clamped to the line end. */
+function offsetOf(content, starts, position) {
+    const start = starts[position.line];
+    if (start === undefined)
+        refuse(`line ${position.line + 1} is outside the file`);
+    let end = start;
+    while (end < content.length && content[end] !== '\n' && content[end] !== '\r')
+        end++;
+    return Math.min(start + position.character, end);
+}
+function applyTextEdits(content, edits, path) {
+    const starts = lineStarts(content);
+    const spans = edits
+        .map((edit) => ({
+        start: offsetOf(content, starts, edit.range.start),
+        end: offsetOf(content, starts, edit.range.end),
+        newText: edit.newText,
+    }))
+        .sort((a, b) => a.start - b.start || a.end - b.end);
+    let out = '';
+    let cursor = 0;
+    let previousEnd = 0;
+    for (const span of spans) {
+        if (span.end < span.start)
+            refuse(`inverted range in ${path}`);
+        if (span.start < previousEnd)
+            refuse(`overlapping edits in ${path}`);
+        out += content.slice(cursor, span.start) + span.newText;
+        cursor = span.end;
+        previousEnd = span.end;
+    }
+    return out + content.slice(cursor);
+}
+/** The real path decides: a link inside the root is allowed only when its target is inside the root too. */
+function planFile(path, edits, rootReal, serverText) {
+    let real;
+    try {
+        real = realpathSync(path);
+    }
+    catch {
+        refuse(`file not found: ${path}`);
+    }
+    if (!isInside(rootReal, real))
+        refuse(`outside workspace root: ${path}`);
+    const stat = statSync(real);
+    if (!stat.isFile())
+        refuse(`not a regular file: ${path}`);
+    let text;
+    try {
+        text = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(readFileSync(real));
+    }
+    catch {
+        refuse(`not UTF-8: ${path}`);
+    }
+    // The positions are the server's view of the file: they are valid only while the file still reads the same.
+    if (serverText !== undefined && serverText !== text)
+        refuse(`changed since the language server read it: ${path}`);
+    return {
+        path: real,
+        content: applyTextEdits(text, edits, path),
+        mode: stat.mode & 0o777,
+        edits: edits.length,
+    };
+}
+/**
+ * Apply a WorkspaceEdit to files on disk. Throws `refused: ...` before writing
+ * anything when a file or edit is not allowed.
+ */
+export function applyWorkspaceEdit(edit, options) {
+    const rootReal = realpathSync(resolve(options.workspaceRoot));
+    const planned = [];
+    const seen = new Set();
+    for (const [path, edits] of groupEdits(edit)) {
+        if (edits.length === 0)
+            continue;
+        const file = planFile(path, edits, rootReal, options.openText(path));
+        if (seen.has(file.path))
+            refuse(`two edits target the same file: ${file.path}`);
+        seen.add(file.path);
+        planned.push(file);
+    }
+    if (planned.length > 0) {
+        atomicWriteBatchSync(planned.map((file) => ({ path: file.path, content: file.content, mode: file.mode })));
+    }
+    return {
+        files: planned.map((file) => file.path),
+        edits: planned.reduce((sum, file) => sum + file.edits, 0),
+    };
+}

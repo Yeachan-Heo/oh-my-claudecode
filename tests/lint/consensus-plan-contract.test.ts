@@ -79,6 +79,23 @@ describe('Consensus Plan Contract', () => {
       expect(content).toContain("Critic returns `APPROVE`");
     });
 
+    it('content test (not a behaviour test): ralplan and plan reopen the review loop on an Architect BLOCK', () => {
+      const architect = readFileSync(join(root, 'agents', 'architect.md'), 'utf-8');
+      expect(architect).toContain('architectStatus: CLEAR | WATCH | BLOCK');
+
+      const ralplan = readFileSync(join(root, 'skills', 'ralplan', 'SKILL.md'), 'utf-8');
+      expect(ralplan).toContain('`architectStatus: BLOCK`');
+      expect(ralplan).toContain('Architect does not return `BLOCK`, and every available blocking gate returns `PASS`');
+      expect(ralplan).toContain('On Critic approval, no Architect `BLOCK`');
+      expect(ralplan).toContain('without meeting step 6');
+
+      const plan = readFileSync(join(root, 'skills', 'plan', 'SKILL.md'), 'utf-8');
+      expect(plan).toContain('`architectStatus: BLOCK`');
+      expect(plan).toContain('Critic approves and Architect does not return `BLOCK`');
+      expect(plan).toContain('On Critic approval without an Architect `BLOCK`');
+      expect(plan).toContain('without meeting step 7');
+    });
+
     it('No consumer code has stale verdict word literals', () => {
       const criticPath = join(root, 'agents', 'critic.md');
       const criticContent = readFileSync(criticPath, 'utf-8');
@@ -225,5 +242,45 @@ describe('Consensus Plan Contract', () => {
       // plan- prefix is not ralplan pattern
       expect('.omc/plans/plan-auth.md').not.toMatch(pattern);
     });
+  });
+});
+
+describe('Re-review round rules', () => {
+  const ROUND_RULE_LITERALS = [
+    'include these four rules verbatim',
+    'review only the delta',
+    'why this was not visible',
+    'must not worsen',
+    'carryover blockers',
+  ];
+
+  for (const skill of ['ralplan', 'plan']) {
+    it(`${skill}/SKILL.md carries the four round rules and the no-pass rule`, () => {
+      const content = readFileSync(join(root, 'skills', skill, 'SKILL.md'), 'utf-8');
+      for (const literal of ROUND_RULE_LITERALS) {
+        expect(content).toContain(literal);
+      }
+      expect(content).toContain('Architect output MUST NOT be passed to Critic');
+    });
+  }
+
+  it('ultragoal/SKILL.md has the round rules, evidence source and blocker cap', () => {
+    const content = readFileSync(join(root, 'skills', 'ultragoal', 'SKILL.md'), 'utf-8');
+    for (const literal of [
+      'prior findings with their disposition',
+      'cites a criterion or evidence',
+      'final_review_failed',
+      'boundTo',
+      'OMC_ULTRAGOAL_MAX_REVIEW_BLOCKERS',
+    ]) {
+      expect(content).toContain(literal);
+    }
+  });
+
+  it('plan/SKILL.md step 5 ends within the 19 000 byte stop-rule limit', () => {
+    const content = readFileSync(join(root, 'skills', 'plan', 'SKILL.md'), 'utf-8');
+    const step6 = content.indexOf('\n6. **Apply improvements**');
+    expect(step6).toBeGreaterThan(0);
+    expect(Buffer.byteLength(content.slice(0, step6), 'utf-8')).toBeLessThanOrEqual(19_000);
   });
 });

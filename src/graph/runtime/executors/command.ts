@@ -27,7 +27,7 @@ import type { GraphCommandNode, GraphEvidenceReference } from "../../types.js";
 import { buildCommandEnv, idempotencyKeyFor } from "./authority.js";
 
 /** Per-stream captured output cap; the TAIL is kept. */
-const STREAM_TAIL_CHARS = 2000;
+export const STREAM_TAIL_CHARS = 2000;
 
 /** Grace period after the first kill before escalating to a hard kill. */
 const KILL_ESCALATION_MS = 5000;
@@ -199,6 +199,7 @@ function processGroupExists(child: ChildProcess): boolean {
  */
 function runShellCommand(
   command: string,
+  cwd: string,
   timeoutMs: number,
   stdoutTail: StreamTail,
   stderrTail: StreamTail,
@@ -210,7 +211,7 @@ function runShellCommand(
       child = spawn(command, {
         shell: true,
         windowsHide: true,
-        cwd: process.cwd(),
+        cwd,
         env: childEnv(buildCommandEnv(idempotencyKey)),
         stdio: ["ignore", "pipe", "pipe"],
         // Detached => own process group => the NEGATIVE-pid group kill in
@@ -283,6 +284,9 @@ function runShellCommand(
 export class CommandNodeExecutor implements NodeExecutor {
   readonly kinds: readonly ExecutableKind[] = ["command"];
 
+  /** The working directory of the commands: the process working directory unless given. */
+  constructor(private readonly cwd: string = process.cwd()) {}
+
   async execute(context: NodeExecutionContext): Promise<NodeExecutionOutput> {
     const dispatched = context.node;
     if (dispatched.kind !== "command") {
@@ -310,6 +314,7 @@ export class CommandNodeExecutor implements NodeExecutor {
     const externalIdempotencyKey = idempotencyKeyFor(context);
     const result = await runShellCommand(
       node.command,
+      this.cwd,
       node.timeout_ms,
       stdoutTail,
       stderrTail,

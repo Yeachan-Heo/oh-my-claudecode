@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
-import { mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { spawn, spawnSync } from "node:child_process";
+import { existsSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -26,7 +26,8 @@ interface Scenario {
 // no shell and no shebang (which Windows cannot spawn).
 function writeGh(dir: string): void {
   for (const entry of ["pr", "api"]) writeFileSync(path.join(dir, entry), 'import "./gh-fixture.mjs";\n');
-  writeFileSync(path.join(dir, "gh-fixture.mjs"), `import { appendFileSync, readFileSync } from "node:fs";
+  writeFileSync(path.join(dir, "gh-fixture.mjs"), `import { appendFileSync, readFileSync, writeFileSync } from "node:fs";
+writeFileSync(${JSON.stringify(path.join(dir, "fixture.pid"))}, String(process.pid));
 const log = process.env.GH_FIXTURE_LOG;
 const argv = [process.argv[1].split(/[\\\\/]/).pop(), ...process.argv.slice(2)];
 appendFileSync(log, JSON.stringify(argv) + "\\n");
@@ -207,21 +208,115 @@ test("capture CLI rejects bad arguments and duplicate targets without spawning g
   }
 });
 
-test("capture CLI bounds a slow gh with its timeout and reports a typed failure", () => {
-  const dir = mkdtempSync(path.join(tmpdir(), "omc-watch-capture-"));
+test("capture CLI forwards SIGINT shutdown to the detached gh process tree", { timeout: 20_000 }, async (t) => {
+  if (process.platform === "win32") return t.skip("POSIX signals only");
+  const dir = mkdtempSync(path.join(tmpdir(), "omc-watch-capture-sigint-"));
+  let descendantPid = 0;
+  let child: ReturnType<typeof spawn> | undefined;
   try {
-    const { result } = run(dir, {
+    const pidFile = path.join(dir, "descendant.pid");
+    writeFileSync(path.join(dir, "pr"), [
+      'import { spawn } from "node:child_process";',
+      'import { writeFileSync } from "node:fs";',
+      String.raw`const grandchild = spawn(process.execPath, ["-e", "process.on('SIGTERM', () => {}); setInterval(() => {}, 1000)"], { stdio: "ignore" });`,
+      'writeFileSync(process.env.GH_CHILD_PID, String(grandchild.pid));',
+      'setInterval(() => {}, 1000);',
+    ].join("\n"));
+    child = spawn(process.execPath, ["--import", tsx, cli, "--repo", "example/project", "--pr", "7"], {
+      cwd: dir, stdio: ["ignore", "pipe", "pipe"],
+      env: { ...process.env, GH_TOKEN: "", GITHUB_TOKEN: "", GH_BINARY: process.execPath, GH_CHILD_PID: pidFile },
+    });
+    let output = "";
+    child.stdout?.setEncoding("utf8").on("data", (chunk: string) => { output += chunk; });
+    child.stderr?.setEncoding("utf8").on("data", (chunk: string) => { output += chunk; });
+    const deadline = Date.now() + 10_000;
+    while (!existsSync(pidFile)) {
+      if (Date.now() > deadline) throw new Error(`gh fixture did not start: ${output}`);
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+    descendantPid = Number(readFileSync(pidFile, "utf8"));
+    assert.ok(descendantPid > 0, `invalid descendant pid: ${output}`);
+    const exited = new Promise<void>((resolve) => child!.once("close", () => resolve()));
+    const killer = setTimeout(() => { child?.kill("SIGKILL"); }, 10_000);
+    try {
+      child.kill("SIGINT");
+      await exited;
+    } finally {
+      clearTimeout(killer);
+    }
+    let alive = true;
+    try { process.kill(descendantPid, 0); } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ESRCH") alive = false;
+    }
+    assert.equal(alive, false, `descendant ${descendantPid} survived capture shutdown: ${output}`);
+  } finally {
+    if (descendantPid > 0) try { process.kill(descendantPid, "SIGKILL"); } catch { /* already gone */ }
+    if (child && child.exitCode === null && child.signalCode === null) try { child.kill("SIGKILL"); } catch { /* already gone */ }
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("capture CLI bounds a slow gh with its timeout and reports a typed failure", { timeout: 30_000 }, async () => {
+  const dir = mkdtempSync(path.join(tmpdir(), "omc-watch-capture-"));
+  const pidFile = path.join(dir, "fixture.pid");
+  // Kills the fixture by the pid it wrote; a no-op until the fixture has started.
+  const killFixture = () => {
+    try {
+      const pid = Number(readFileSync(pidFile, "utf8"));
+      if (pid > 0) process.kill(pid, "SIGKILL");
+    } catch { /* not started yet, or already gone */ }
+  };
+  let child: ReturnType<typeof spawn> | undefined;
+  let killer: NodeJS.Timeout | undefined;
+  try {
+    // The fixture never finishes on its own, so only the CLI timeout ends it. The timeout starts
+    // at spawn and must outlast the fixture's node startup (a 1 s bound raced it on windows-2022,
+    // leaving no pid file). The wait below is on events: the fixture's pid file appearing, or the
+    // CLI exiting without one.
+    writeFileSync(path.join(dir, "scenario.json"), JSON.stringify({
       view: { 7: view(7) }, threads: { 7: [threadPage([])] }, rollup: { 7: [rollupPage("ci")] },
-      delayMs: 2_000,
-    }, ["--repo", "example/project", "--pr", "7", "--timeout", "1"]);
-    assert.notEqual(result.status, 0);
-    const failure = JSON.parse(result.stdout.trim());
+      delayMs: 60_000,
+    }));
+    const log = path.join(dir, "argv.log");
+    writeFileSync(log, "");
+    writeGh(dir);
+    child = spawn(process.execPath, ["--import", tsx, cli, "--repo", "example/project", "--pr", "7", "--timeout", "5"], {
+      cwd: dir, stdio: ["ignore", "pipe", "pipe"],
+      env: { ...process.env, GH_TOKEN: "", GITHUB_TOKEN: "", GH_BINARY: process.execPath, GH_FIXTURE_LOG: log },
+    });
+    let stdout = "";
+    let stderr = "";
+    child.stdout?.setEncoding("utf8").on("data", (chunk: string) => { stdout += chunk; });
+    child.stderr?.setEncoding("utf8").on("data", (chunk: string) => { stderr += chunk; });
+    const exited = new Promise<number | null>((resolve) => child!.once("close", (code) => resolve(code)));
+    // One deadline covers the pid wait and the settlement: a CLI that stalls before spawning gh
+    // or never settles is killed at 20 s, and its fixture with it.
+    killer = setTimeout(() => { child?.kill("SIGKILL"); killFixture(); }, 20_000);
+    while (!existsSync(pidFile) && child.exitCode === null && child.signalCode === null) await new Promise((resolve) => setTimeout(resolve, 20));
+    assert.ok(existsSync(pidFile), `gh fixture never started before the CLI settled: ${stderr}`);
+    const code = await exited;
+    assert.notEqual(code, 0, stdout);
+    const failure = JSON.parse(stdout.trim());
     assert.equal(failure.kind, "ERROR");
     assert.equal(failure.reason, "read-failure");
     assert.equal(failure.failure.kind, "command-exit");
     assert.equal(failure.failure.code, 124);
+    // Settlement must not outlive the killed gh fixture or leave a killer pinned
+    // to this directory: its pid is already gone and the temp dir is removable.
+    const pid = Number(readFileSync(path.join(dir, "fixture.pid"), "utf8"));
+    assert.ok(pid > 0);
+    let alive = true;
+    try { process.kill(pid, 0); } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ESRCH") alive = false;
+    }
+    assert.equal(alive, false, `timed-out gh fixture ${pid} outlived capture settlement`);
+    assert.doesNotThrow(() => rmSync(dir, { recursive: true, force: true }));
   } finally {
-    rmSync(dir, { recursive: true, force: true });
+    clearTimeout(killer);
+    if (child && child.exitCode === null && child.signalCode === null) try { child.kill("SIGKILL"); } catch { /* already gone */ }
+    killFixture();
+    // A cleanup failure must not replace the assertion that already failed.
+    try { rmSync(dir, { recursive: true, force: true }); } catch { /* the body asserted removal */ }
   }
 });
 
@@ -277,6 +372,25 @@ test("status CLI runs through a plugin-cache directory symlink", () => {
     assert.ifError(result.error);
     assert.equal(result.status, 0, result.stderr);
     assert.equal(JSON.parse(result.stdout.trim()).verdict.kind, "clear");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("capture CLI releases the timed-out fixture working directory before settling", () => {
+  const dir = mkdtempSync(path.join(tmpdir(), "omc-watch-capture-"));
+  try {
+    // The timeout starts at spawn and must outlast the fixture's node startup. The fixture runs
+    // 10 s after its own start, past the 5 s timeout, so the timeout (not a normal exit) settles the CLI.
+    const { result } = run(dir, {
+      view: { 7: view(7) }, threads: { 7: [threadPage([])] }, rollup: { 7: [rollupPage("ci")] },
+      delayMs: 10_000,
+    }, ["--repo", "example/project", "--pr", "7", "--timeout", "5"]);
+    // On Windows an unawaited taskkill keeps its inherited working directory
+    // locked after timeout; settlement must wait until the process tree exits.
+    assert.notEqual(result.status, 0);
+    rmSync(dir, { recursive: true, force: true });
+    assert.equal(existsSync(dir), false);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

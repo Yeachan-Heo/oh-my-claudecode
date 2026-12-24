@@ -1,0 +1,46 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "visual-qa oracle verdict",
+  "type": "object",
+  "required": ["assessment", "checklist", "findings"],
+  "additionalProperties": false,
+  "properties": {
+    "assessment": {
+      "enum": ["GOOD", "NEEDS WORK", "NEEDS HUMAN REVIEW"]
+    },
+    "checklist": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["id", "status"],
+        "additionalProperties": false,
+        "properties": {
+          "id": { "type": "string", "pattern": "^[A-J][1-9]$" },
+          "status": { "enum": ["PASS", "FAIL", "UNVERIFIED", "N/A"] },
+          "screenshot": { "type": "string" },
+          "reason": { "enum": ["blocked_capability", "element_absent", "not_reached"] }
+        },
+        "allOf": [
+          { "if": { "properties": { "status": { "enum": ["PASS", "FAIL"] } }, "required": ["status"] }, "then": { "required": ["screenshot"] } },
+          { "if": { "properties": { "status": { "const": "UNVERIFIED" } }, "required": ["status"] }, "then": { "required": ["reason"] } },
+          { "if": { "properties": { "status": { "const": "N/A" } }, "required": ["status"] }, "then": { "required": ["reason"] } }
+        ]
+      }
+    },
+    "findings": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["tag", "text"],
+        "additionalProperties": false,
+        "properties": {
+          "tag": { "enum": ["product", "evidence"] },
+          "text": { "type": "string" }
+        }
+      }
+    }
+  },
+  "allOf": [
+    { "if": { "properties": { "assessment": { "const": "GOOD" } }, "required": ["assessment"] }, "then": { "properties": { "checklist": { "type": "array", "items": { "type": "object", "properties": { "status": { "not": { "const": "FAIL" } } } } } } } }
+  ]
+}
