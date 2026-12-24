@@ -1747,7 +1747,7 @@ describe('git-guardrails hook', () => {
     expect(result.stderr).toContain('blocked "git commit --no-verify"');
   });
 
-  it('registers the guard script as the Bash PreToolUse hook with a twenty-second timeout', () => {
+  it('registers the guard script as the Bash and Monitor PreToolUse hook with a twenty-second timeout', () => {
     const manifest = JSON.parse(
       readFileSync(join(root, 'hooks', 'hooks.json'), 'utf8'),
     ) as {
@@ -1759,7 +1759,7 @@ describe('git-guardrails hook', () => {
       };
     };
     const bashHook = manifest.hooks.PreToolUse.find(
-      ({ matcher }) => matcher === 'Bash',
+      ({ matcher }) => matcher === 'Bash|Monitor',
     );
 
     expect(bashHook).toBeDefined();
