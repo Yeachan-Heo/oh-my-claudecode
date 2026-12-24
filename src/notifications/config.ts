@@ -1025,6 +1025,32 @@ function parsePositiveInt(value: unknown): number | undefined {
 }
 
 /**
+ * The reply-capable platforms (discord-bot, telegram, slack-bot) that are enabled. Empty when notifications are
+ * disabled. Supports event-level platform config (not just top-level defaults).
+ */
+export function getReplyPlatforms(): ("discord-bot" | "telegram" | "slack-bot")[] {
+  const notifConfig = getNotificationConfig();
+  if (!notifConfig?.enabled) return [];
+  const platforms: ("discord-bot" | "telegram" | "slack-bot")[] = [];
+  if (getEnabledReplyPlatformConfig<DiscordBotNotificationConfig>(notifConfig, "discord-bot")) {
+    platforms.push("discord-bot");
+  }
+  if (getEnabledReplyPlatformConfig<TelegramNotificationConfig>(notifConfig, "telegram")) {
+    platforms.push("telegram");
+  }
+  if (getEnabledReplyPlatformConfig<SlackBotNotificationConfig>(notifConfig, "slack-bot")) {
+    platforms.push("slack-bot");
+  }
+  return platforms;
+}
+
+/** Whether Feishu is an enabled reply platform. getReplyPlatforms does not list it. */
+export function isFeishuReplyEnabled(): boolean {
+  const notifConfig = getNotificationConfig();
+  return !!notifConfig?.enabled && isPlatformActivated("feishu") && !!getEnabledReplyPlatformConfig<FeishuNotificationConfig>(notifConfig, "feishu");
+}
+
+/**
  * Get reply injection configuration.
  *
  * Returns null when:
@@ -1044,31 +1070,17 @@ function parsePositiveInt(value: unknown): number | undefined {
  * SECURITY: Logs warning when Discord bot is enabled but authorizedDiscordUserIds is empty.
  */
 export function getReplyConfig(): import("./types.js").ReplyConfig | null {
+  // Check if any reply-capable platform (discord-bot, telegram, or slack-bot) is enabled.
   const notifConfig = getNotificationConfig();
   if (!notifConfig?.enabled) return null;
 
-  // Check if any reply-capable platform (discord-bot, telegram, or slack-bot) is enabled.
-  // Supports event-level platform config (not just top-level defaults).
-  const hasDiscordBot = !!getEnabledReplyPlatformConfig<DiscordBotNotificationConfig>(
-    notifConfig,
-    "discord-bot",
-  );
-  const hasTelegram = !!getEnabledReplyPlatformConfig<TelegramNotificationConfig>(
-    notifConfig,
-    "telegram",
-  );
-  const hasSlackBot = !!getEnabledReplyPlatformConfig<SlackBotNotificationConfig>(
-    notifConfig,
-    "slack-bot",
-  );
-  const hasFeishu =
-    isPlatformActivated("feishu") &&
-    !!getEnabledReplyPlatformConfig<FeishuNotificationConfig>(notifConfig, "feishu");
+  const platforms = getReplyPlatforms();
+  // Feishu also counts as reply-capable; getReplyPlatforms lists the three bot platforms only.
   // A chat adapter that takes input is a reply platform too: the daemon runs its inbound loop.
   const hasInboundAdapter = platformAdapters().some(
     (adapter) => adapter.startInbound !== undefined && isAdapterActivated(adapter.id),
   );
-  const hasChatBot = hasDiscordBot || hasTelegram || hasSlackBot || hasFeishu;
+  const hasChatBot = platforms.length > 0 || isFeishuReplyEnabled();
   if (!hasChatBot && !hasInboundAdapter) {
     // The X adapter runs only next to a chat bot; say so when reply.x is switched on without one.
     if ((readRawConfig()?.notifications as any)?.reply?.x?.enabled === true) {
@@ -1096,7 +1108,7 @@ export function getReplyConfig(): import("./types.js").ReplyConfig | null {
   );
 
   // SECURITY: If Discord bot is enabled but no authorized user IDs, log warning
-  if (hasDiscordBot && authorizedDiscordUserIds.length === 0) {
+  if (platforms.includes("discord-bot") && authorizedDiscordUserIds.length === 0) {
     console.warn(
       "[notifications] Discord reply listening disabled: authorizedDiscordUserIds is empty. " +
       "Set OMC_REPLY_DISCORD_USER_IDS or add to .omc-config.json notifications.reply.authorizedDiscordUserIds"
