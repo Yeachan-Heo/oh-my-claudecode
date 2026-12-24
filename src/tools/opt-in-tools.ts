@@ -77,8 +77,8 @@ const GROUP_INSTRUCTIONS: Record<string, string> = {
   [TOOL_CATEGORIES.PATCH]: 'patch: apply_patch, _undo.',
   [TOOL_CATEGORIES.ENCODING]: 'encoding: text_read/text_edit.',
   [TOOL_CATEGORIES.X]: 'x: x_read: X posts.',
-  [TOOL_CATEGORIES.CODE]: 'code: code_* search code.',
-  [TOOL_CATEGORIES.TTS]: 'tts: tts writes speech.',
+  [TOOL_CATEGORIES.CODE]: 'code: code_* search.',
+  [TOOL_CATEGORIES.TTS]: 'tts: text to speech.',
   [TOOL_CATEGORIES.INFO]: 'info: omc_info, harness state.',
 };
 
