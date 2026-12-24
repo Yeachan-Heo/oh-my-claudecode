@@ -118,6 +118,7 @@ const BUDGET_BYTES: Record<string, number> = {
   code: 4600,
   mem: 2400,
   'sandbox-run': 2400,
+  compress: 1200,
   review: 3000,
   secrets: 1100,
   media: 2400, // video_generate and music_generate with FAL_KEY and the fal models written in beforeAll; estimated by hand, not measured yet
@@ -269,7 +270,7 @@ describe('OMC_ENABLE_TOOLS budget', () => {
 
   it('names every group that this tree registers behind a gate or by plain enablement, under every gate on', () => {
     expect(optInInstructions(buildAllTools(ALL_GATES))).toBe(
-      'Opt-in tool groups on: sqlite, mermaid, archive, conflict, github, github-write, gitlab, telegram, codegraph, hindsight, research, ssh, ssh-files, remote, image, path, geoip, acp, binary, edit, debug, patch, encoding, memory-directives, sandbox, sandbox-run, effect, artifact, x, jq, custom, document, code, mem, review, secrets, testreport, web, offload, vision, info, media, meetings, tts, music',
+      'Opt-in tool groups on: sqlite, mermaid, archive, conflict, github, github-write, gitlab, telegram, codegraph, hindsight, research, ssh, ssh-files, remote, image, path, geoip, acp, binary, edit, debug, patch, encoding, memory-directives, sandbox, sandbox-run, effect, artifact, x, jq, custom, document, code, mem, compress, review, secrets, testreport, web, offload, vision, info, media, meetings, tts, music',
     );
   });
 

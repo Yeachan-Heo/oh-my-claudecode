@@ -85,7 +85,7 @@ const invalidArguments = (tool: string, error: z.ZodError) =>
  * where the hooks write their state), or of the host's project when no session is bound. A `requested` directory inside the
  * session's project reads the same index; any other one must be the host's project or a linked worktree of its repository.
  */
-function indexStateRoot(sessionDirectory?: string, requested?: string): string {
+export function indexStateRoot(sessionDirectory?: string, requested?: string): string {
   if (sessionDirectory !== undefined) {
     const project = toolProjectRoot(sessionDirectory);
     if (requested === undefined || toolProjectRoot(resolve(project, requested)) === project) {
@@ -198,7 +198,7 @@ const outputSearchTool = (sessionDirectory?: string) => ({
   },
 });
 
-const outputFetchTool = (sessionDirectory?: string) => ({
+export const outputFetchTool = (sessionDirectory?: string) => ({
   name: 'output_fetch',
   description: 'Read one output of the output index by its sha: a slice of characters (offset, limit) or the lines that match a pattern with context. The reply names next_offset (where the rest starts, null at the end) and total_lines.',
   schema: outputFetchSchema,

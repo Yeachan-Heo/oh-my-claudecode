@@ -15,6 +15,7 @@ import { createMemTools } from "../tools/mem-tools.js";
 import { createSshTools } from "../tools/ssh-tools.js";
 import { createSshFileTools } from "../tools/ssh-file-tools.js";
 import { createOutputTools } from "../tools/output-tools.js";
+import { createCompressTools } from "../tools/compress-tools.js";
 import { createSandboxTools } from "../tools/sandbox/sandbox-tools.js";
 import { allTools as registryTools } from "./tool-registry.js";
 import { filterDisabledTools, tagCategory } from "./disable-tools.js";
@@ -60,7 +61,7 @@ export const allTools: ToolDef[] = [
 const enabledTools: ToolDef[] = filterDisabledTools(allTools);
 
 // A session-scoped tool reads its project from the session directory, so bind that directory into the tool itself:
-// CodeGraph, the mem, output and sandbox tools resolve their project from it, and the ssh tools read that project's ssh host registry.
+// CodeGraph, the mem, output, compress and sandbox tools resolve their project from it, and the ssh tools read that project's ssh host registry.
 function bindToSession(t: ToolDef, context?: OmcToolContext): ToolDef {
   const workingDirectory = context?.workingDirectory;
   if (workingDirectory === undefined) return t;
@@ -69,7 +70,11 @@ function bindToSession(t: ToolDef, context?: OmcToolContext): ToolDef {
     (tool) => tool.name === t.name,
   );
   if (sshTool) return { ...t, ...(sshTool as unknown as ToolDef) };
-  const projectTool = [...createOutputTools(workingDirectory), ...createSandboxTools(workingDirectory)].find((tool) => tool.name === t.name);
+  const projectTool = [
+    ...createOutputTools(workingDirectory),
+    ...createSandboxTools(workingDirectory),
+    ...createCompressTools(workingDirectory),
+  ].find((tool) => tool.name === t.name);
   if (projectTool) return { ...t, ...(projectTool as unknown as ToolDef) };
   const memTool = createMemTools(workingDirectory).find((def) => def.name === t.name);
   return memTool ? (memTool as unknown as ToolDef) : t;
