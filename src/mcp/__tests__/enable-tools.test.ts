@@ -85,8 +85,8 @@ const BUDGET_BYTES: Record<string, number> = {
   conflict: 1300,
   github: 2250,
   'github-write': 1800,
-  // 626 bytes is the telegram_send_file entry as recorded in 465f15058 (git log -S); the 26 bytes over the r3 base's 600 are unexplained.
-  telegram: 626,
+  // telegram_send_file with its `kind` parameter (file, auto, image, video, voice).
+  telegram: 698,
   codegraph: 900,
   hindsight: 1200,
   research: 3100,

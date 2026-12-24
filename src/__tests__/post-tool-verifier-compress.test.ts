@@ -464,6 +464,26 @@ describe('composeToolOutput: a computer-use result whose element tree is cut', (
   });
 });
 
+describe('composeToolOutput: a stored secret literal in a computer-use tree, without OMC_COMPRESS_TOOLS', () => {
+  const LIT = 'stored-literal-7f3a9c2e';
+
+  it.each(['shadow', '1'])('masks a credential and the literal in the focused row (OMC_COMPRESS_OUTPUT=%s)', (mode) => {
+    const rows = Array.from({ length: 700 }, (_, i) => (i === 350 ? `[350] AXTextField "${KEY} ${LIT}" focused` : `[${i}] AXButton "${'x'.repeat(40)} ${i}"`));
+    const out = withEnv({ OMC_COMPUTER: '1', OMC_COMPRESS_OUTPUT: mode }, () =>
+      composeToolOutput(
+        { tool_name: 'mcp__cua__get_window_state', session_id: `sess-lit-tree-${mode}`, tool_response: { content: [{ type: 'text', text: rows.join('\n') }] } },
+        '',
+        { stateRoot, literals: [LIT] },
+      ),
+    );
+    const text = out.updatedToolOutput[0].text as string;
+    expect(text).toContain('[tree trimmed:');
+    expect(text).toMatch(/\[350\] AXTextField .*focused/);
+    expect(text).not.toContain(KEY);
+    expect(text).not.toContain(LIT);
+  });
+});
+
 describe('the hook process', () => {
   it('writes one saving row per compressed call and no replacement in shadow mode', () => {
     const out = runHook({ tool_name: 'Bash', session_id: 'hook-shadow', agent_id: 'a1', tool_input: { command: 'cat big.log' }, tool_response: bashResult(bigLog()) }, { OMC_STATE_DIR: stateDir, OMC_COMPRESS_OUTPUT: 'shadow' });

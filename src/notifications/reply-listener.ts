@@ -131,9 +131,12 @@ import {
   type TelegramLocationParts,
 } from "./inbound-location.js";
 import {
+  ATTACHMENT_DOWNLOAD_TIMEOUT_MS,
+  attachmentPlaceholder,
   channelMediaEnabled,
   discordInboundFiles,
   mediaLimitBytes,
+  messageLead,
   renderInboundParts,
   slackInboundFiles,
   type DiscordAttachment,
@@ -2916,15 +2919,16 @@ export async function discordMessageText(
 ): Promise<string> {
   if (!mapping.projectPath) {
     log(`Discord files of message ${message.id} dropped: the session has no project path`);
-    return composeInboundText(message.content, []);
+    return composeInboundText(attachmentPlaceholder(message.content, message.attachments?.length ?? 0), []);
   }
-  const parts = await renderInboundParts(discordInboundFiles(message.attachments ?? []), {
+  const files = discordInboundFiles(message.attachments ?? []);
+  const parts = await renderInboundParts(files, {
     inboxDir: join(getOmcRoot(mapping.projectPath), "inbox", message.id),
     maxBytes: mediaLimitBytes(config.mediaMaxMb),
     maxVoiceChars: config.maxMessageLength,
     transcribe: (audioPath) => transcribeChannelAudio(audioPath, mapping),
   });
-  return composeInboundText(message.content, parts);
+  return composeInboundText(messageLead(message.content, files.length, parts), parts);
 }
 
 /**
@@ -2939,15 +2943,16 @@ export async function slackMessageText(
 ): Promise<string> {
   if (!mapping?.projectPath) {
     log(`Slack files of message ${event.ts} dropped: the session has no project path`);
-    return composeInboundText(event.text, []);
+    return composeInboundText(attachmentPlaceholder(event.text, event.files?.length ?? 0), []);
   }
-  const parts = await renderInboundParts(slackInboundFiles(event.files ?? [], botToken), {
+  const files = slackInboundFiles(event.files ?? [], botToken);
+  const parts = await renderInboundParts(files, {
     inboxDir: join(getOmcRoot(mapping.projectPath), "inbox", event.ts),
     maxBytes: mediaLimitBytes(config.mediaMaxMb),
     maxVoiceChars: config.maxMessageLength,
     transcribe: (audioPath) => transcribeChannelAudio(audioPath, mapping),
   });
-  return composeInboundText(event.text, parts);
+  return composeInboundText(messageLead(event.text, files.length, parts), parts);
 }
 
 /** The parts of a Telegram message this module reads. */
@@ -2974,7 +2979,8 @@ function telegramFiles(message: TelegramMessageParts, botToken: string): Inbound
     files.push({
       name: `${photo.file_unique_id ?? photo.file_id}.jpg`,
       size: photo.file_size,
-      download: (dest, maxBytes) => downloadTelegramFile(botToken, photo.file_id, dest, maxBytes),
+      download: (dest, maxBytes) =>
+        downloadTelegramFile(botToken, photo.file_id, dest, maxBytes, ATTACHMENT_DOWNLOAD_TIMEOUT_MS),
     });
   }
   const document = message.document;
@@ -2983,7 +2989,8 @@ function telegramFiles(message: TelegramMessageParts, botToken: string): Inbound
       name: document.file_name ?? document.file_unique_id ?? document.file_id,
       mime: document.mime_type,
       size: document.file_size,
-      download: (dest, maxBytes) => downloadTelegramFile(botToken, document.file_id, dest, maxBytes),
+      download: (dest, maxBytes) =>
+        downloadTelegramFile(botToken, document.file_id, dest, maxBytes, ATTACHMENT_DOWNLOAD_TIMEOUT_MS),
     });
   }
   return files;
@@ -3036,7 +3043,7 @@ async function handleTelegramMedia(
   }
   const location = updates.map((update) => locationFromTelegram(update.message)).find((found) => found !== null);
   if (location) parts.push(await locationPart(location));
-  const text = composeInboundText(caption, parts);
+  const text = composeInboundText(messageLead(caption, files.length, parts), parts);
   if (text === "") {
     saveOffset();
     return;
