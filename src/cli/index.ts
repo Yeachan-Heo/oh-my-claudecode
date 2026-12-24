@@ -168,6 +168,7 @@ import { ralphthonCommand } from './commands/ralphthon.js';
 import { ultragoalCommand, ULTRAGOAL_HELP } from './commands/ultragoal.js';
 import { plansCommand, plansCommandEnabled } from './commands/plans.js';
 import { reviewCommand, reviewHelp } from './commands/review.js';
+import { extragoalCommand, EXTRAGOAL_HELP } from './commands/extragoal.js';
 import { planAttestCommand } from './commands/plan-attest.js';
 import { skillStatesCommand, SKILLS_HELP } from './commands/skill-states.js';
 import {

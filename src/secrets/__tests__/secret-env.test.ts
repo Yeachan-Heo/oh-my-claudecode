@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { spawnSync } from 'node:child_process';
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
-import { homedir, tmpdir } from 'node:os';
+import { homedir } from 'node:os';
 import { delimiter, join } from 'node:path';
 import * as store from '../../../scripts/lib/secret-store.mjs';
 import { denyModelSecretGet, rewriteSecretCommand, secretStoreDenial, unwrapSecretProxy } from '../../../scripts/lib/secret-substitute.mjs';

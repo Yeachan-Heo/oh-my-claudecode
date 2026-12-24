@@ -33,8 +33,6 @@ import { debugTools } from './debug/tool.js';
 import { githubTools } from './github-tools.js';
 import { githubPublishTools } from './github-publish.js';
 import { researchLedgerTool } from './research-ledger-tools.js';
-import { sqliteTools } from './sqlite-tools.js';
-import { telegramTools } from './telegram-tools.js';
 import { documentTools } from './document-tools.js';
 import { getCustomTools } from './custom/state.js';
 import { customToolsReloadTool } from './custom/reload-tool.js';
