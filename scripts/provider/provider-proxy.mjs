@@ -1740,6 +1740,7 @@ function startServer(opts, auth, clientToken, onReady) {
         return;
       }
       const sessionId = String(req.headers['x-claude-code-session-id'] ?? '');
+      const session = accountsLib.sessionName(req.headers['x-claude-code-session-id']);
       const baseCtx = {
         upstream: opts.upstream, opts, path: opts.upstream.basePath + target, method: req.method, target,
         sessionAffinityHeader: opts.profile ? opts.profile.sessionAffinityHeader : null, sessionId, extraHeaders, routerHeaders,

@@ -869,7 +869,7 @@ describe.skipIf(process.platform === 'win32')('wire translation (OpenAI-compatib
       expect(reply.status, serverOut(c)).toBe(200);
       const errors = sseEvents(reply.text).filter((e) => e.event === 'error');
       expect(errors, serverOut(c)).toHaveLength(1);
-      expect(errors[0].data.error.message, serverOut(c)).toBe('upstream stream went silent');
+      expect(errors[0].data.error.message, serverOut(c)).toBe('upstream stream is silent');
     } finally {
       await c.stop();
     }

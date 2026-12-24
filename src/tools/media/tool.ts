@@ -155,7 +155,7 @@ export function startGeneration(
     return {
       error: {
         code: 'no_provider',
-        message: `No provider for ${kind}: set media.models.${kind}.fal with FAL_KEY, or media.models.${kind}.command.`,
+        message: `No provider for ${kind}: set media.models.${kind}.fal with FAL_KEY, media.models.${kind}.gateway with media.gatewayBaseUrl, or media.models.${kind}.command.`,
       },
     };
   }
