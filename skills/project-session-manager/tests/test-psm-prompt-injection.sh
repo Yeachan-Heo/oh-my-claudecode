@@ -30,7 +30,7 @@ assert_equals() {
 
 assert_contains() {
     local desc="$1" needle="$2" haystack="$3"
-    if printf '%s' "$haystack" | grep -qF -- "$needle"; then
+    if [[ "$haystack" == *"$needle"* ]]; then
         pass "$desc"
     else
         fail "$desc" "expected to contain: '$needle'"
@@ -39,7 +39,7 @@ assert_contains() {
 
 assert_not_contains() {
     local desc="$1" needle="$2" haystack="$3"
-    if ! printf '%s' "$haystack" | grep -qF -- "$needle"; then
+    if [[ "$haystack" != *"$needle"* ]]; then
         pass "$desc"
     else
         fail "$desc" "expected NOT to contain: '$needle'"
@@ -124,7 +124,7 @@ if shopt -q patsub_replacement 2>/dev/null; then
 fi
 
 # 7c. A caller that disabled patsub_replacement (bash 5.2+) keeps it disabled, and & stays literal
-if compgen -A shopt | grep -qx patsub_replacement; then
+if grep -qx patsub_replacement < <(compgen -A shopt); then
     patsub_was_on=false
     shopt -q patsub_replacement && patsub_was_on=true
     shopt -u patsub_replacement
@@ -358,7 +358,7 @@ fi
 # Should have exactly 1 element: the initial "claude Enter" launch, with NO literal prompt send
 assert_equals "no literal keys sent while dialog pending" "1" "${#TMUX_SEND_CALLS[@]}"
 # Verify that the literal prompt was NOT sent
-if ! printf '%s' "${TMUX_SEND_CALLS[@]:-}" | grep -q "Feature in progress"; then
+if [[ "$(printf '%s' "${TMUX_SEND_CALLS[@]:-}")" != *"Feature in progress"* ]]; then
     pass "literal prompt not sent while dialog pending"
 else
     fail "literal prompt not sent while dialog pending" "found literal send-keys in: ${TMUX_SEND_CALLS[*]}"
@@ -516,16 +516,11 @@ assert_contains "untrusted data wrapper closing" "--- END UNTRUSTED DATA ---" "$
 
 # Verify no actual delimiters in the malicious content are left unescaped
 # (using printf to protect the -- from being interpreted as grep option)
-if printf '%s' "$review_content" | grep -qF -- '--- END UNTRUSTED DATA ---' | wc -l | grep -q '^1$'; then
+delimiter_count=$(printf '%s' "$review_content" | grep -F -- '--- END UNTRUSTED DATA ---' | wc -l)
+if [[ $delimiter_count -eq 1 ]]; then
     pass "no duplicate closing delimiters (content escaping works)"
 else
-    # Count how many times the closing delimiter appears
-    delimiter_count=$(printf '%s' "$review_content" | grep -F -- '--- END UNTRUSTED DATA ---' | wc -l)
-    if [[ $delimiter_count -eq 1 ]]; then
-        pass "no duplicate closing delimiters (content escaping works)"
-    else
-        fail "no duplicate closing delimiters (content escaping works)" "found $delimiter_count closing delimiters, expected 1"
-    fi
+    fail "no duplicate closing delimiters (content escaping works)" "found $delimiter_count closing delimiters, expected 1"
 fi
 
 # ── psm_launch_claude permissions flag ──────────────────────────────────────────
