@@ -84,7 +84,9 @@ export class AgentHarness {
 }
 
 export async function waitFor<T>(find: () => T | undefined, label: string): Promise<T> {
-  for (let attempt = 0; attempt < 1000; attempt++) {
+  // The first session of a file loads the whole session factory, which takes over 5 s on a busy runner. Below testTimeout (30 s).
+  const deadline = Date.now() + 25_000;
+  while (Date.now() < deadline) {
     const found = find();
     if (found !== undefined) return found;
     await new Promise((resolve) => setTimeout(resolve, 5));
