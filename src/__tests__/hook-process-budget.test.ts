@@ -60,7 +60,7 @@ const EXPECTED_LINUX: Record<string, number> = {
   PreCompact: 3,
   PostCompact: 2,
   InstructionsLoaded: 2,
-  Stop: 12, // workflow-drift-guard.mjs and code-simplifier.mjs run as children so they can be killed on timeout
+  Stop: 13, // text-toolcall-guard.mjs and context-guard-stop.mjs run as Workers; memory-capture.mjs is a separate hook; workflow-drift-guard.mjs and code-simplifier.mjs run as children so they can be killed on timeout
   StopFailure: 1,
   SessionEnd: 1,
 };
@@ -77,7 +77,7 @@ const EXPECTED_WINDOWS: Record<string, number> = {
   PreCompact: 4,
   PostCompact: 3,
   InstructionsLoaded: 3,
-  Stop: 17, // workflow-drift-guard.mjs and code-simplifier.mjs run as children so they can be killed on timeout
+  Stop: 18, // text-toolcall-guard.mjs and context-guard-stop.mjs run as Workers; memory-capture.mjs is a separate hook; workflow-drift-guard.mjs and code-simplifier.mjs run as children so they can be killed on timeout
   StopFailure: 1,
   SessionEnd: 1,
 };
