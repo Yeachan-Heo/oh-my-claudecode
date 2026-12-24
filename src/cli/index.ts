@@ -2842,6 +2842,41 @@ const attention = program
     process.exitCode = result.code;
   });
 
+const wish = program
+  .command('wish')
+  .description('List and close the wishes kept for a person (opt-in: OMC_WISHLIST=1)');
+
+wish
+  .command('list')
+  .description('List the open wishes of this project')
+  .option('--json', 'Print the open wishes as JSON')
+  .action(async (options) => {
+    const { wishListCommand } = await import('./commands/wish.js');
+    const result = wishListCommand({ json: options.json ?? false });
+    console.log(result.stdout);
+    process.exitCode = result.code;
+  });
+
+wish
+  .command('done <wishKey>')
+  .description('Mark an open wish done')
+  .action(async (wishKey: string) => {
+    const { wishStatusCommand } = await import('./commands/wish.js');
+    const result = wishStatusCommand(wishKey, 'done');
+    console.log(result.stdout);
+    process.exitCode = result.code;
+  });
+
+wish
+  .command('drop <wishKey>')
+  .description('Drop a wish that no longer applies')
+  .action(async (wishKey: string) => {
+    const { wishStatusCommand } = await import('./commands/wish.js');
+    const result = wishStatusCommand(wishKey, 'dropped');
+    console.log(result.stdout);
+    process.exitCode = result.code;
+  });
+
 attention
   .command('reply <sessionId> <text...>')
   .description('Send a reply into the panel of a session that waits for you')

@@ -64,7 +64,7 @@ export function quietCheck(
 
 export function applyTools(projectDir: string, tools: readonly string[]): ToolPruneResult;
 
-export function restoreTools(projectDirs: readonly string[]): ToolPruneRestore;
+export function restoreTools(projectDirs: string | readonly string[]): ToolPruneRestore;
 
 /** The file that records the deny rules applied for one project (under the state root, one file per project). */
 export function toolPruneRecordPath(projectDir: string): string;

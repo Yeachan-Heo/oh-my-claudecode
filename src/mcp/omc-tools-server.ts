@@ -160,6 +160,7 @@ interface ToolNameFilterOptions {
   includeAgentResult?: boolean;
   includeReportMetric?: boolean;
   includeDesktop?: boolean;
+  includeWish?: boolean;
 }
 
 function getExcludedCategories(options?: ToolNameFilterOptions): Set<ToolCategory> {
@@ -180,6 +181,7 @@ function getExcludedCategories(options?: ToolNameFilterOptions): Set<ToolCategor
     includeAgentResult = true,
     includeReportMetric = true,
     includeDesktop = true,
+    includeWish = true,
   } = options || {};
 
   const excludedCategories = new Set<ToolCategory>();
@@ -200,6 +202,7 @@ function getExcludedCategories(options?: ToolNameFilterOptions): Set<ToolCategor
   if (!includeReportMetric) excludedCategories.add(TOOL_CATEGORIES.REPORT_METRIC);
   if (!includeDesktop) excludedCategories.add(TOOL_CATEGORIES.DESKTOP);
   if (!includeReportMetric) excludedCategories.add(TOOL_CATEGORIES.REPORT_METRIC);
+  if (!includeWish) excludedCategories.add(TOOL_CATEGORIES.WISH);
   return excludedCategories;
 }
 

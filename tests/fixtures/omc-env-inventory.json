@@ -1310,6 +1310,10 @@
       "class": "internal"
     },
     {
+      "name": "OMC_SESSION_RESOURCES",
+      "class": "public"
+    },
+    {
       "name": "OMC_SESSION_START_CONTEXT_BUDGET",
       "class": "public"
     },
@@ -1859,6 +1863,10 @@
     },
     {
       "name": "OMC_WIKI_HISTORY",
+      "class": "public"
+    },
+    {
+      "name": "OMC_WISHLIST",
       "class": "public"
     },
     {

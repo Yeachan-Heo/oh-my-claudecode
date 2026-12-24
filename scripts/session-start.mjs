@@ -31,6 +31,7 @@ import { SESSION_OWNER_PROBE_MS, claimSession, ownershipMode, resolveHostPid } f
 import { loadContextText, loadEnvelope } from './lib/context-text-loader.mjs';
 import { presenceHintCheck } from './lib/presence-hint.mjs';
 import { changeWindowAdvisory } from './lib/change-window.mjs';
+import { wishSummary } from './lib/wishlist.mjs';
 import { isTruthyProviderFlag } from './lib/provider-env-helpers.mjs';
 import { resolveInnerTimeoutMs } from './lib/hook-timeout.cjs';
 import {
@@ -2653,6 +2654,24 @@ ${contextText ? cleanBlock(cleanContent.replace(/\r\n/g, '\n')) : cleanContent}
         }
       } catch (err) {
         // Silently ignore notepad read errors
+      }
+    }
+
+    // Open wishes (OMC_WISHLIST=1): a short summary; `omc wish list` shows them all.
+    if (process.env.OMC_WISHLIST === '1') {
+      try {
+        const wishes = wishSummary(omcRoot);
+        if (wishes) {
+          const framed = envelopeText ? envelopeText.untrustedEnvelopeAround(wishes, 'transcript-text') : wishes;
+          const wishesMessage = `<wishes-context>
+${framed}
+</wishes-context>`;
+          // An untrusted-data envelope is never cut by the budget, as the wiki and auto-memory envelopes are not.
+          if (envelopeText) indivisibleMessages.add(wishesMessage);
+          messages.push(wishesMessage);
+        }
+      } catch {
+        // an unreadable wish file adds nothing to the context
       }
     }
 

@@ -112,11 +112,11 @@ describe("the refusal runs before the skip guard, and only with OMC_OFF_RECORD=1
     expect(hookOutput(OFF, ON, TELEGRAM, { DISABLE_OMC: "1" })).not.toContain(DENY);
   });
 
-  it("a marker that cannot be read leaves the call allowed and the hook answers", () => {
+  it("a marker that cannot be read refuses the call, and the hook answers", () => {
     const blocked = join(tmp, "not-a-dir");
     writeFileSync(blocked, "");
     const out = hookOutput(OFF, ON, TELEGRAM, { OMC_JEV_LOG_DIR: join(blocked, "jev") });
-    expect(out).not.toContain(DENY);
+    expect(out).toContain(DENY);
     expect(out).toContain('"continue":true');
   });
 });
@@ -243,7 +243,7 @@ describe("crash rows of an off-record session", () => {
 describe("a prompt that only resembles the off-record command", () => {
   it.each([
     ["omc: off-record.", true],
-    ["OMC: Off-Record", true],
+    ["OMC: Off-Record", false], // the command word is read in any letter case, so this one switches
     ["omc: off-record please", true],
     ["omc: off-record", false],
     ["omc: on-record.", false],

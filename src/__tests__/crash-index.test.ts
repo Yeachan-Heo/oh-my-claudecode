@@ -123,3 +123,19 @@ describe('omc crash list and show', () => {
     expect(groups[0].count).toBe(1);
   });
 });
+
+describe('off-record: a marker that cannot be read writes no crash row', () => {
+  it('a state directory that is a file makes the marker unreadable, so the session writes no row', () => {
+    const blocked = join(directory, 'not-a-dir');
+    writeFileSync(blocked, '');
+    const offRecord = { ...env, OMC_OFF_RECORD: '1', OMC_JEV_LOG_DIR: join(blocked, 'jev') };
+    expect(recordCrash({ component: 'hook', hook: 'a.mjs', kind: 'exit-nonzero', exitCode: 3, sessionId: 's1' }, offRecord)).toBeUndefined();
+    expect(existsSync(join(directory, 'crash', 'crashes.jsonl'))).toBe(false);
+  });
+
+  it('control: the same crash writes its row when the session has no marker', () => {
+    const onRecord = { ...env, OMC_OFF_RECORD: '1', OMC_JEV_LOG_DIR: join(directory, 'jev') };
+    expect(recordCrash({ component: 'hook', hook: 'a.mjs', kind: 'exit-nonzero', exitCode: 3, sessionId: 's1' }, onRecord)).toBeDefined();
+    expect(readCrashRows(join(directory, 'crash'))).toHaveLength(1);
+  });
+});
