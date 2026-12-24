@@ -25,7 +25,7 @@ import { execFileSync } from 'child_process';
 import { homedir, tmpdir } from 'os';
 import { fileURLToPath, pathToFileURL } from 'url';
 
-function findWorkspaceRoot(directory, env = process.env) {
+export function findWorkspaceRoot(directory, env = process.env) {
   if (env.OMC_DISABLE_MULTIREPO === '1') return null;
   const home = resolve(homedir());
   let cursor = resolve(directory);
@@ -66,7 +66,7 @@ function readRegularText(path) {
   }
 }
 
-function workspaceIdentifier(workspaceRoot) {
+export function workspaceIdentifier(workspaceRoot) {
   try {
     const config = JSON.parse(readRegularText(join(workspaceRoot, '.omc-workspace')));
     if (typeof config.id === 'string' && config.id.trim()) {
@@ -128,6 +128,18 @@ function probeGitRoot(directory) {
   if (!fsRoot) return null;
   const { top, absent } = gitTopLevelBySpawn(directory);
   return { root: top || fsRoot, gitAbsent: absent };
+}
+
+// The project identifier of a repository outside a workspace: what `getProjectIdentifier` gives with OMC_DISABLE_MULTIREPO=1, the id under
+// which the decision trail writer and the verification ledger keep the project's own state. Mirrors the non-workspace branch of
+// src/lib/worktree-paths.ts (hash of the origin URL, or of the primary root; the name of the primary root).
+export function repositoryIdentifierOf(directory) {
+  const gitRoot = probeGitRoot(directory) ?? resolve(directory);
+  const primaryRoot = primaryGitRoot(gitRoot);
+  let source = primaryRoot;
+  try { source = execFileSync('git', ['remote', 'get-url', 'origin'], { cwd: gitRoot, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], windowsHide: true, timeout: 5000, env: gitEnv() }).trim() || primaryRoot; } catch {}
+  const hash = createHash('sha256').update(source).digest('hex').slice(0, 16);
+  return `${basename(primaryRoot).replace(/[^a-zA-Z0-9_-]/g, '_')}-${hash}`;
 }
 
 const SENSITIVE_DIR_NAMES = new Set([
