@@ -59,6 +59,16 @@ describe('chat sends in off-record sessions', () => {
     expect(sent).toEqual([]);
   });
 
+  it('refuses a homeassistant send in an off-record session and calls no endpoint', async () => {
+    vi.stubEnv('OMC_HOMEASSISTANT', '1');
+    vi.stubEnv('HASS_URL', 'http://ha.example:8123');
+    vi.stubEnv('HASS_TOKEN', TOKEN);
+    goOffRecord('channel-session');
+    const sent: Array<{ url: string; body: string }> = [];
+    await expect(runChannelAction({ action: 'send', channel: 'homeassistant', message: 'door open' }, { config: null, http: recordingHttp(sent) })).rejects.toThrow('off-record');
+    expect(sent).toEqual([]);
+  });
+
   it('sends a message when only another session is off-record', async () => {
     goOffRecord('another-session');
     const sent: Array<{ url: string; body: string }> = [];

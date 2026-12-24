@@ -250,6 +250,7 @@ import { toolsCommand } from './commands/tools-serve.js';
 import { profileCommand } from './commands/profile.js';
 import { channelCommand } from './commands/channel.js';
 import { commitmentsCommand } from './commands/commitments.js';
+import { msgraphCommand } from './commands/msgraph.js';
 import { warnIfWin32 } from './win32-warning.js';
 import { autoresearchCommand } from './autoresearch.js';
 import { parseHudWatchInterval, runHudWatchLoop } from './hud-watch.js';
@@ -4238,6 +4239,7 @@ program.addCommand(advisorCommand());
 program.addCommand(verifyTreeCommand());
 program.addCommand(serveCommand());
 program.addCommand(observeCommand());
+program.addCommand(msgraphCommand());
 
 /**
  * Returns the fully-configured commander program.

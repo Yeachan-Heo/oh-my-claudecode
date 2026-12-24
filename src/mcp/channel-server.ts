@@ -421,6 +421,16 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
+/** Cuts text to at most maxBytes of UTF-8 without splitting a character. */
+export function truncateUtf8(text: string, maxBytes: number): string {
+  const bytes = Buffer.from(text, 'utf8');
+  if (bytes.length <= maxBytes) return text;
+  let end = maxBytes;
+  // A continuation byte at `end` means the character starting before it was cut.
+  while (end > 0 && (bytes[end] & 0xc0) === 0x80) end -= 1;
+  return bytes.subarray(0, end).toString('utf8');
+}
+
 /**
  * Splits text into pieces of at most maxBytes of UTF-8 without splitting a character. Whole lines are kept together
  * when they fit, so a comment and its marked source line stay in one notification; a line over the limit is cut

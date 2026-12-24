@@ -48,6 +48,7 @@ import { outputFetchTool } from './output-tools.js';
 import { memTools } from './mem-tools.js';
 import { sandboxTools } from './sandbox/sandbox-tools.js';
 import { offloadTools } from './offload-tools.js';
+import { homeassistantTools } from './homeassistant-tools.js';
 import { reportFindingsTool } from './review-findings-tools.js';
 import { secretTools } from './secret-tools.js';
 import { testReportTools } from './test-report-tools.js';
@@ -155,6 +156,9 @@ export function buildOptInTools(env: OptInEnv = process.env): ToolDef[] {
     ...(isToolGroupEnabled(TOOL_CATEGORIES.CONFLICT, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS)
       ? tagCategory(conflictTools as unknown as ToolDef[], TOOL_CATEGORIES.CONFLICT)
       : []),
+    ...(groupOn(TOOL_CATEGORIES.HOMEASSISTANT, env)
+      ? tagCategory(homeassistantTools, TOOL_CATEGORIES.HOMEASSISTANT)
+      : []),
     ...(isToolGroupEnabled(TOOL_CATEGORIES.JQ, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS)
       ? tagCategory(jqTools, TOOL_CATEGORIES.JQ) : []),
     ...(isToolGroupEnabled(TOOL_CATEGORIES.IMAGE, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS)
@@ -230,9 +234,14 @@ export function buildCustomTools(env: OptInEnv = process.env): ToolDef[] {
 
 /**
  * Named in OMC_ENABLE_TOOLS and not disabled. The acp group also needs the ACP switch OMC_ACP=1; the meetings group needs OMC_MEETINGS=1.
+ * The homeassistant group is also switched on by OMC_HOMEASSISTANT=1.
  */
 function groupOn(group: string, env: OptInEnv = process.env): boolean {
-  if (!isToolGroupEnabled(group, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS)) return false;
+  const enableList =
+    group === TOOL_CATEGORIES.HOMEASSISTANT && env.OMC_HOMEASSISTANT === '1'
+      ? `${env.OMC_ENABLE_TOOLS ?? ''},${group}`
+      : env.OMC_ENABLE_TOOLS;
+  if (!isToolGroupEnabled(group, enableList, env.OMC_DISABLE_TOOLS)) return false;
   if (group === TOOL_CATEGORIES.ACP) return isAcpEnabled(env);
   if (group === TOOL_CATEGORIES.MEETINGS) return env.OMC_MEETINGS === '1';
   return true;

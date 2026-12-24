@@ -17,7 +17,7 @@ The plugin ships agents, skills, command files, and one configured MCP server. A
 - [Legacy MCP Team Runtime Tools (Deprecated)](#legacy-mcp-team-runtime-tools-deprecated-opt-in-only)
 - [Agents (19 Total)](#agents-19-total)
 - [Goal Workflow UX: `/goal`, Ralph, Team, Ultragoal](#goal-workflow-ux-goal-ralph-team-ultragoal)
-- [Skills (202 Total)](#skills-202-total)
+- [Skills (203 Total)](#skills-203-total)
 - [Slash Commands](#slash-commands)
 - [Shipyard Methodology](./shipyard.md) — governed delivery & shared harness map
 - [Claude Code `/goal` Adapter Design](#claude-code-goal-adapter-design)
@@ -632,8 +632,27 @@ Variables read by the server process:
 | ----------------------------- | ------- | ----------- |
 | `OMC_CHANNEL_SOURCES`         | `inbox` | Comma-separated source names to start. Unset starts the inbox, the AI comments that `omc watch comments --sink channel` writes; an empty value starts no source. `omc channel launch` sets it from `--sources` (default `inbox`). |
 | `OMC_CHANNEL_ALLOWED_SENDERS` | empty   | Comma-separated `<source>:<sender>` entries. An event with a sender reaches the session only when its entry is listed exactly; a bare sender name matches nothing. An event without a sender passes only from a trusted source. |
+| `OMC_EMAIL`                   | off     | `1` registers the `email` channel source, which reads the agent's mailbox through the `himalaya` 3.x CLI (3.0.0 or later; the source checks `himalaya --version` at start and stops with one error on any other version). Start it with `email` in `OMC_CHANNEL_SOURCES`. See the `agent-mailbox` skill. |
+| `MSGRAPH_TENANT_ID`, `MSGRAPH_CLIENT_ID`, `MSGRAPH_CLIENT_SECRET` | unset | App registration of the `msgraph` source and of `omc msgraph`. A missing value is named in the error; no value is printed. |
+| `OMC_MSGRAPH_CLIENT_STATE`, `OMC_MSGRAPH_ACCEPTED_RESOURCES`, `OMC_MSGRAPH_PORT` | unset | Required by the `msgraph` channel source, which starts only when `OMC_CHANNEL_SOURCES` names `msgraph`; it refuses to start without them. `OMC_MSGRAPH_ACCEPTED_RESOURCES` lists the `resource` values that a change notification may carry, not the resource of a subscription. A recording notification carries `users/{userId}/onlineMeetings('MEET')/recordings('REC')` with the real ids in place of the placeholders, so the entry `users/*`, or `users/<user-id>/onlineMeetings(*` with the user's id, accepts it. The subscription resource `users/{userId}/onlineMeetings/getAllRecordings` is not a notification resource and matches nothing in this list. An entry ending in `*` matches by prefix. |
+| `OMC_MSGRAPH_BIND`, `OMC_MSGRAPH_PATH`, `OMC_MSGRAPH_ALLOWED_CIDRS` | `127.0.0.1`, `/msgraph`, empty | The receiver's address. A bind that is not loopback needs `OMC_MSGRAPH_ALLOWED_CIDRS`, a comma list of `addr/prefix` entries. |
+| `OMC_MSGRAPH_TRANSCRIPT_RETRY` | off | `1` retries a transcript or recording job that Graph refused with 429 or 5xx, that failed on the network, or whose transcript has no content yet, after 30 s, 2 min and 10 min. Off: one attempt. |
+| `OMC_MSGRAPH_STT_CMD` | unset | Speech-to-text command with `{wav}`, the path of the WAV file. It is split on whitespace and run without a shell. Needs `ffmpeg` on PATH. A recording notification (`users/{userId}/onlineMeetings(...)/recordings(...)`) downloads exactly the recording it names, converts it and transcribes it. A meeting whose transcript has the recording's `contentCorrelationId` is not transcribed again. The app needs `OnlineMeetingRecording.Read.All` to read the recording and `OnlineMeetingTranscript.Read.All` to list the meeting's transcripts, both as application permissions; a tenant administrator must also grant the app an application access policy for the user whose meetings it reads. Graph answers 403 to that list when the app lacks the second permission or an administrator has turned transcripts off: then no transcript is known and the recording is transcribed. Without this variable a recording notification downloads nothing, and the session is told that it was not transcribed. Subscribe to recordings with a resource such as `users/{userId}/onlineMeetings/getAllRecordings`. |
+| `omc msgraph subscribe --resource <resource> --url <public https URL>` | n/a | Creates a subscription to 70 hours. The URL gets change notifications and lifecycle notifications. |
+| `omc msgraph maintain` | n/a | Renews every subscription of the app that expires within 24 hours, to 70 hours. OMC does not schedule it: run it from cron or a timer, or the subscription expires after three days. It exits 1 when a renewal fails. |
+| `OMC_TEAMS_DELIVERY_MODE`, `OMC_TEAMS_WEBHOOK_URL` | unset | Teams as the one fixed destination of `message_channel`: `incoming_webhook` (an https URL). There is no Graph mode: Graph lets an application token post to a chat only in a migration import. |
+| `HASS_URL`, `HASS_TOKEN` | unset | Home Assistant: the `homeassistant` channel source (`OMC_CHANNEL_SOURCES`), the tool group (`OMC_HOMEASSISTANT=1` or `OMC_ENABLE_TOOLS=homeassistant`) and the `message_channel` channel, which needs one of these switches. The source needs a global WebSocket: Node 22 or newer, or Node 20.10+ started with `--experimental-websocket`. |
+| `OMC_HA_WATCH_DOMAINS`, `OMC_HA_WATCH_ENTITIES` | empty | The state changes that the `homeassistant` source sends, by domain (`climate`) and by entity id (`light.hall`). With no watch filter (these two and `OMC_HA_WATCH_ALL` all empty or off) the source sends nothing. |
+| `OMC_HA_WATCH_ALL` | off | `1` sends the state changes of every entity. |
+| `OMC_HA_IGNORE_ENTITIES` | empty | Entity ids that are never sent, even with `OMC_HA_WATCH_ALL=1`. |
+| `OMC_HA_COOLDOWN_SECONDS` | 30 | One change per entity per window: a change inside the window is dropped, not sent later. A change of attributes alone is not a change of state, so it is skipped and does not use the window. |
+| `OMC_EMAIL_ADDRESS`           | empty   | Required with `OMC_EMAIL=1`: the agent's own mailbox address. Mail from it is never sent to the session. |
+| `OMC_EMAIL_POLL_SECONDS`      | 15      | Poll interval of the mailbox, in whole seconds (at least 1). |
+| `OMC_EMAIL_AUTHSERV_ID`       | empty   | Authserv-id of the mail provider whose `Authentication-Results` header the source trusts. Without it every mail is dropped. The check passes for `dmarc=pass` with `header.from` equal to the From domain, or for `spf` or `dkim` passing for that domain. |
+| `OMC_EMAIL_TRUST_FROM`        | off     | `1` skips the sender authentication check. Use it only when nothing but the owner can write to the mailbox. |
+| `OMC_EMAIL_SKIP_ATTACHMENTS`  | off     | `1` does not save attachments to `.omc/email/<id>/`. |
 
-Only the inbox source ships in this release. The inbox is delivered directly from its queue and does not pass the sender gate, which applies to events a source sends through its context. The durable and singleton options are a framework for later sources: no source here uses them, so `channel_ack`, the lease and redelivery run only with sources registered in tests. A durable source must also be a singleton; registering one without it fails.
+The inbox source is built in. `homeassistant`, `msgraph` and `email` start only when `OMC_CHANNEL_SOURCES` names them; `email` also needs `OMC_EMAIL=1`. The inbox is delivered directly from its queue and does not pass the sender gate, which applies to events a source sends through its context. `homeassistant` is a trusted singleton, so its events carry no sender and pass the gate. `msgraph` is a trusted durable singleton and `email` is a durable singleton: `channel_ack`, the lease and redelivery apply to them. A durable source must also be a singleton; registering one without it fails.
 
 Without `OMC_CHANNEL=1` in its environment the server starts no source, so the inbox entries stay in the inbox. The entry that `omc channel print-config` and `omc watch comments --print-mcp-config` write does not set it, so a project's `.mcp.json` does not start the inbox in every session: the shell that starts Claude Code exports it. `omc channel launch` sets it in its private config. The `omc channel` commands, and `omc watch comments` with `--sink channel` or `--print-mcp-config`, check `OMC_CHANNEL` before they run.
 
@@ -1871,7 +1890,7 @@ Autopilot continues to own cancel, resume, cleanup, state inspection, HUD, and S
 
 V1 deliberately defers `stageModels` and all model/provider/role routing, inline/no-spawn execution, dynamic commands/modes/state files, arbitrary stages/prompts/plugins and control-flow extensions, and the separate custom-skill inline-array frontmatter parser mismatch. See [ADR 03487](./adr/03487-named-autopilot-stage-profiles.md) for the decision record.
 
-## Skills (202 Total)
+## Skills (203 Total)
 
 Includes bundled workflow, utility, domain, and compatibility skills. Runtime truth comes from the builtin skill loader scanning `skills/*/SKILL.md` and expanding aliases declared in frontmatter.
 
@@ -1887,6 +1906,7 @@ Marketplace/plugin installs compact the native plugin `skills/*/SKILL.md` files 
 | `ai-slop-cleaner`         | Anti-slop cleanup workflow with optional reviewer-only `--review` pass        | `/oh-my-claudecode:ai-slop-cleaner`         |
 | `api-design`              | Review an API against seven rules (consumer, naming, input, output, errors, versioning, docs); lists violations, never edits | `/oh-my-claudecode:api-design`              |
 | `agent-doc-discipline`    | Writing-time discipline for agent-facing documents: checkable rules with a why, steps first, one meaning one home | `/oh-my-claudecode:agent-doc-discipline` |
+| `agent-mailbox`           | Manual setup of the agent's own mailbox: himalaya, the email channel source with sender checks, replies in the sender's thread | `/oh-my-claudecode:agent-mailbox` |
 | `agent-quality`           | Manual checklist for a session that feels less capable: model, context pressure, compaction, memory, skills | `/oh-my-claudecode:agent-quality`           |
 | `agent-reproduce-align`   | Manual parity loop with a reference agent (codex, claude-code): compare normalized traces, patch until the contract matches | `/oh-my-claudecode:agent-reproduce-align` |
 | `agent-reproduce-feature` | Manual capture of a reference agent feature: HTTP via mitmproxy, terminal via tmux, state diff | `/oh-my-claudecode:agent-reproduce-feature` |

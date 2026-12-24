@@ -61,6 +61,7 @@ export const TOOL_CATEGORIES = {
   ARTIFACT: 'artifact',
   X: 'x',
   MEDIA: 'media',
+  HOMEASSISTANT: 'homeassistant',
   CUSTOM: 'custom',
   DOCUMENT: 'document',
   SKILL_MCP: 'skill-mcp',
