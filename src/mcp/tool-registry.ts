@@ -25,19 +25,43 @@ import { memoryTools } from '../tools/memory-tools.js';
 import { traceTools } from '../tools/trace-tools.js';
 import { sharedMemoryTools } from '../tools/shared-memory-tools.js';
 import { deepinitManifestTool } from '../tools/deepinit-manifest.js';
-import { wikiTools } from '../tools/wiki-tools.js';
+import { wikiToolsFor } from '../tools/wiki-tools.js';
+import { wikiGraphTools } from '../tools/wiki-graph-tools.js';
+import { memoryGuardTools } from '../tools/memory-guard-tools.js';
 import { skillsTools } from '../tools/skills-tools.js';
 import { taskListTool } from '../tools/task-list-tools.js';
+import { agentResultTool } from '../tools/agent-result-tools.js';
+import { reportMetricTool } from '../tools/report-metric-tools.js';
+import { repoMapTool } from '../tools/repo-map-tools.js';
+import { semanticSearchTool } from '../tools/semantic-tools.js';
+import { semanticIndexEnabled } from '../features/semantic-index/config.js';
+import { agentYieldTool } from '../tools/agent-yield-tools.js';
+import { wishCaptureTool } from '../tools/wish-tools.js';
+import { outputTools } from '../tools/output-tools.js';
+import { recallTools } from '../tools/recall-tools.js';
 import { isSharedMemoryEnabled } from '../lib/shared-memory.js';
 import { TOOL_CATEGORIES, type ToolCategory } from '../constants/index.js';
 import { filterDisabledTools, tagCategory } from './disable-tools.js';
+import { OPT_IN_GROUPS } from '../../scripts/lib/tool-groups.mjs';
+import { getCustomTools } from '../tools/custom/state.js';
+import { buildCustomTools, buildOptInTools, outputToolsEnabled, type OptInEnv } from '../tools/opt-in-tools.js';
+import { extManagerTools, getExtTools } from './ext-manager.js';
+import { isExtManagerEnabled } from '../installer/mcp-registry.js';
+import { musicGenerateTool, videoGenerateTool } from '../tools/media/tool.js';
+import { skillMcpTools } from './skill-mcp.js';
 import { z } from 'zod';
 import { zodToJsonSchema } from '../tools/zod-json-schema.js';
+import { desktopTools, desktopToolsEnabled } from '../tools/desktop/index.js';
 
 /** Minimal tool definition shape shared across all tool families. */
 export interface ToolDef {
   name: string;
   description: string;
+  /**
+   * The description that changes while the server runs. ListTools calls it on each request and falls back to
+   * `description`. The field stays a plain string so the tool can be copied by spread (tagCategory).
+   */
+  describe?: () => string;
   category?: ToolCategory;
   annotations?: {
     readOnlyHint?: boolean;
@@ -46,36 +70,136 @@ export interface ToolDef {
     openWorldHint?: boolean;
   };
   schema: z.ZodRawShape | z.ZodObject<z.ZodRawShape>;
+  /** A raw JSON Schema for a tool proxied from another server. ListTools sends it instead of schema. */
+  inputSchema?: Record<string, unknown>;
   handler: (
     args: unknown,
   ) => Promise<{ content: Array<{ type: 'text'; text: string }>; isError?: boolean }>;
 }
 
-/** All tools exposed by the standalone server, in registration order. */
-export const allTools: ToolDef[] = [
-  ...tagCategory(lspTools as unknown as ToolDef[], TOOL_CATEGORIES.LSP),
-  ...tagCategory(astTools as unknown as ToolDef[], TOOL_CATEGORIES.AST),
-  { ...(pythonReplTool as unknown as ToolDef), category: TOOL_CATEGORIES.PYTHON },
-  ...tagCategory(stateTools as unknown as ToolDef[], TOOL_CATEGORIES.STATE),
-  ...tagCategory(notepadTools as unknown as ToolDef[], TOOL_CATEGORIES.NOTEPAD),
-  ...tagCategory(memoryTools as unknown as ToolDef[], TOOL_CATEGORIES.MEMORY),
-  ...tagCategory(traceTools as unknown as ToolDef[], TOOL_CATEGORIES.TRACE),
-  // Opt-out: agents.sharedMemory.enabled=false in the OMC config leaves the shared_memory_* tools out when the server starts.
-  ...(isSharedMemoryEnabled()
-    ? tagCategory(sharedMemoryTools as unknown as ToolDef[], TOOL_CATEGORIES.SHARED_MEMORY)
-    : []),
-  { ...(deepinitManifestTool as unknown as ToolDef), category: TOOL_CATEGORIES.DEEPINIT },
-  ...tagCategory(wikiTools as unknown as ToolDef[], TOOL_CATEGORIES.WIKI),
-  ...tagCategory(skillsTools as unknown as ToolDef[], TOOL_CATEGORIES.SKILLS),
-  // Opt-in: the task-list tool is registered only when OMC_TASK_LIST=1 is set when the server starts.
-  ...(process.env.OMC_TASK_LIST === '1'
-    ? [{ ...(taskListTool as unknown as ToolDef), category: TOOL_CATEGORIES.TASK_LIST }]
-    : []),
-];
+/**
+ * All tools exposed by the standalone server, in registration order. The environment is passed in so tests can build
+ * the list for any setting without changing process.env.
+ */
+export function buildAllTools(env: OptInEnv = process.env): ToolDef[] {
+  return [
+    ...tagCategory(lspTools as unknown as ToolDef[], TOOL_CATEGORIES.LSP),
+    ...tagCategory(astTools as unknown as ToolDef[], TOOL_CATEGORIES.AST),
+    { ...(pythonReplTool as unknown as ToolDef), category: TOOL_CATEGORIES.PYTHON },
+    ...tagCategory(stateTools as unknown as ToolDef[], TOOL_CATEGORIES.STATE),
+    ...tagCategory(notepadTools as unknown as ToolDef[], TOOL_CATEGORIES.NOTEPAD),
+    ...tagCategory(memoryTools as unknown as ToolDef[], TOOL_CATEGORIES.MEMORY),
+    // Opt-in: the memory conflict tool is registered only when OMC_MEMORY_GUARD=1 is set when the server starts.
+    ...(env.OMC_MEMORY_GUARD === '1'
+      ? tagCategory(memoryGuardTools as unknown as ToolDef[], TOOL_CATEGORIES.MEMORY)
+      : []),
+    ...tagCategory(traceTools as unknown as ToolDef[], TOOL_CATEGORIES.TRACE),
+    // Opt-out: agents.sharedMemory.enabled=false in the OMC config leaves the shared_memory_* tools out when the server starts.
+    ...(isSharedMemoryEnabled()
+      ? tagCategory(sharedMemoryTools as unknown as ToolDef[], TOOL_CATEGORIES.SHARED_MEMORY)
+      : []),
+    { ...(deepinitManifestTool as unknown as ToolDef), category: TOOL_CATEGORIES.DEEPINIT },
+    // Opt-in: the graph-mode wiki tools and the relations argument of wiki_ingest need OMC_WIKI_GRAPH=1 at server start.
+    ...tagCategory(
+      [
+        ...wikiToolsFor(env.OMC_WIKI_GRAPH === '1', env.OMC_MEMORY_INDEX === '1', Boolean(env.OMC_EMBED_URL), env.OMC_WIKI_HISTORY === '1', env.OMC_WIKI_CLAIMS === '1'),
+        ...(env.OMC_WIKI_GRAPH === '1' ? wikiGraphTools : []),
+      ] as unknown as ToolDef[],
+      TOOL_CATEGORIES.WIKI,
+    ),
+    ...tagCategory(skillsTools as unknown as ToolDef[], TOOL_CATEGORIES.SKILLS),
+    // Opt-in: the task-list tool is registered only when OMC_TASK_LIST=1 is set when the server starts.
+    ...(env.OMC_TASK_LIST === '1'
+      ? [{ ...(taskListTool as unknown as ToolDef), category: TOOL_CATEGORIES.TASK_LIST }]
+      : []),
+    // Opt-in: the agent-result tool is registered only when OMC_AGENT_RESULT=1 is set when the server starts.
+    ...(env.OMC_AGENT_RESULT === '1'
+      ? [{ ...(agentResultTool as unknown as ToolDef), category: TOOL_CATEGORIES.AGENT_RESULT }]
+      : []),
+    // Opt-in: the desktop tools are registered only when OMC_DESKTOP=1 is set when the server starts.
+    ...(desktopToolsEnabled(env) ? (desktopTools as unknown as ToolDef[]) : []),
+    // Opt-in: the repo_map tool is registered only when OMC_REPO_MAP=1 is set when the server starts.
+    ...(env.OMC_REPO_MAP === '1'
+      ? [{ ...(repoMapTool as unknown as ToolDef), category: TOOL_CATEGORIES.REPO_MAP }]
+      : []),
+    // Opt-in: the report_metric tool is registered only when OMC_REPORT_METRIC=1 is set when the server starts.
+    ...(env.OMC_REPORT_METRIC === '1'
+      ? [{ ...(reportMetricTool as unknown as ToolDef), category: TOOL_CATEGORIES.REPORT_METRIC }]
+      : []),
+    // Opt-in: the agent_yield tool is registered only when OMC_AGENT_YIELD=1 is set when the server starts.
+    ...(env.OMC_AGENT_YIELD === '1'
+      ? [{ ...(agentYieldTool as unknown as ToolDef), category: TOOL_CATEGORIES.AGENT }]
+      : []),
+    // Opt-in: the semantic_search tool is registered only when OMC_SEMANTIC_INDEX=1 is set when the server starts.
+    ...(semanticIndexEnabled(env)
+      ? [{ ...(semanticSearchTool as unknown as ToolDef), category: TOOL_CATEGORIES.SEMANTIC }]
+      : []),
+    // Opt-in: the wish tool is registered only when OMC_WISHLIST=1 is set when the server starts.
+    ...(env.OMC_WISHLIST === '1'
+      ? [{ ...(wishCaptureTool as unknown as ToolDef), category: TOOL_CATEGORIES.WISH }]
+      : []),
+    // Opt-in: the extension manager and the tools it has enabled are registered only when OMC_EXT_MANAGER=1 is set when the server starts.
+    ...(isExtManagerEnabled(env)
+      ? tagCategory([...extManagerTools, ...getExtTools()], TOOL_CATEGORIES.EXT)
+      : []),
+    // Opt-in: the skill MCP tools are registered only when OMC_SKILL_MCP=1 is set when the server starts.
+    ...(env.OMC_SKILL_MCP === '1' ? tagCategory(skillMcpTools, TOOL_CATEGORIES.SKILL_MCP) : []),
+    // Opt-in: the output tools are registered with OMC_OUTPUT_INDEX=1 or the sandbox-run group when the server starts.
+    ...(outputToolsEnabled(env)
+      ? tagCategory(outputTools as unknown as ToolDef[], TOOL_CATEGORIES.OUTPUT)
+      : []),
+    // Opt-in: the recall tool is registered only when OMC_RECALL_SEARCH=1 is set when the server starts.
+    ...(env.OMC_RECALL_SEARCH === '1'
+      ? tagCategory(recallTools as unknown as ToolDef[], TOOL_CATEGORIES.RECALL)
+      : []),
+    // Opt-in groups (OMC_ENABLE_TOOLS): off unless named.
+    ...buildOptInTools(env),
+    ...buildCustomTools(env),
+  ];
+}
+
+/** All tools of the standalone server, read from process.env when the module loads. */
+export const allTools: ToolDef[] = buildAllTools();
+
+/** The group selectors: the registry reads them, but they are not switches, so the probe below never sets them. */
+const GROUP_SELECTORS = new Set(['OMC_ENABLE_TOOLS', 'OMC_DISABLE_TOOLS']);
+
+/**
+ * Names of the built-in tools: every opt-in group, the switch-gated tools included, the loaded custom tools left out.
+ * A custom tool may not take one of these names.
+ *
+ * The switches are not listed by hand. The registry is built with every OMC_ key it reads set to 1: a pass that reads a
+ * key not set yet sets it and builds again, until a pass reads no new key. So a switch the registry reads is reserved as
+ * soon as it exists.
+ */
+export function builtinToolNames(): Set<string> {
+  const env: Record<string, string> = { OMC_ENABLE_TOOLS: OPT_IN_GROUPS.join(',') };
+  for (;;) {
+    const read = new Set<string>();
+    buildAllTools(
+      new Proxy(env, {
+        get: (target, key) => {
+          if (typeof key === 'string' && key.startsWith('OMC_')) read.add(key);
+          return Reflect.get(target, key);
+        },
+      }),
+    );
+    const unset = [...read].filter((key) => !(key in env) && !GROUP_SELECTORS.has(key));
+    if (unset.length === 0) break;
+    for (const key of unset) env[key] = '1';
+  }
+  const custom = new Set(getCustomTools().map((tool) => tool.name));
+  const names = new Set(buildAllTools(env).map((tool) => tool.name).filter((name) => !custom.has(name)));
+  // agents.sharedMemory.enabled=false leaves these tools out of buildAllTools, but their names stay reserved.
+  for (const tool of sharedMemoryTools) names.add(tool.name);
+  // The media tools are registered only with a configured provider, which no switch turns on; their names stay reserved.
+  for (const tool of [videoGenerateTool, musicGenerateTool]) names.add(tool.name);
+  return names;
+}
 
 /** Tools currently enabled for standalone ListTools after OMC_DISABLE_TOOLS filtering. */
-export function getEnabledTools(envValue?: string): ToolDef[] {
-  return filterDisabledTools(allTools, envValue);
+export function getEnabledTools(envValue?: string, tools: ToolDef[] = allTools): ToolDef[] {
+  return filterDisabledTools(tools, envValue);
 }
 
 /** The exact payload returned by the ListTools MCP handler. */
@@ -90,12 +214,12 @@ export interface ListToolsEntry {
  * Build the ListTools response payload exactly as standalone-server.ts sends it.
  * Tests call this directly to exercise the same code path as the live server.
  */
-export function buildListToolsResponse(envValue?: string): { tools: ListToolsEntry[] } {
+export function buildListToolsResponse(envValue?: string, tools: ToolDef[] = allTools): { tools: ListToolsEntry[] } {
   return {
-    tools: getEnabledTools(envValue).map((tool) => ({
+    tools: getEnabledTools(envValue, tools).map((tool) => ({
       name: tool.name,
-      description: tool.description,
-      inputSchema: zodToJsonSchema(tool.schema),
+      description: tool.describe?.() ?? tool.description,
+      inputSchema: (tool.inputSchema ?? zodToJsonSchema(tool.schema)) as ListToolsEntry['inputSchema'],
       ...(tool.annotations ? { annotations: tool.annotations } : {}),
     })),
   };

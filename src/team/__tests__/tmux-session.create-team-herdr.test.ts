@@ -87,6 +87,34 @@ describe("createTeamSession herdr zero-worker flow", () => {
     expect(session.leaderPaneId).toBe("");
   });
 
+  it("ignores a stale ambient tmux server when the backend is herdr", async () => {
+    // A stale TMUX variable names a server that cannot be queried. The herdr
+    // workspace needs no tmux identity, so creation must not fail on it.
+    process.env.TMUX = "/tmp/omc-stale-tmux-server,1,1";
+    process.env.HERDR_PANE_ID = "w1:p1";
+    const session = await createTeamSession("alpha", 0, "/repo", {
+      multiplexer: "herdr",
+    });
+    expect(session.sessionName).toBe("herdr:w2");
+    expect(session.leaderPaneId).toBe("w1:p1");
+    expect("tmuxServerIdentity" in session).toBe(false);
+  });
+
+  it("keeps the herdr workspace target when invoked inside tmux", async () => {
+    // Inside tmux TMUX_PANE names a tmux pane; the herdr session target must
+    // not be overwritten with that ambient session:window.
+    process.env.TMUX = "/tmp/omc-stale-tmux-server,1,1";
+    process.env.TMUX_PANE = "%5";
+    process.env.HERDR_PANE_ID = "w1:p1";
+    const session = await createTeamSession("alpha", 0, "/repo", {
+      multiplexer: "herdr",
+      newWindow: true,
+    });
+    expect(session.sessionName).toBe("herdr:w2");
+    expect(session.leaderPaneId).toBe("w1:p1");
+    expect(session.sessionMode).toBe("split-pane");
+  });
+
   it("still allocates worker tabs up front when workers are requested", async () => {
     process.env.HERDR_PANE_ID = "w1:p1";
     const session = await createTeamSession("alpha", 2, "/repo", {

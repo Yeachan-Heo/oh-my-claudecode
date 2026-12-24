@@ -9,6 +9,7 @@ import {
   isLegacyStateMigrationEnabled,
   resolveSessionStatePaths,
   validateSessionId,
+  resolveSessionStateAnchor,
 } from '../lib/worktree-paths.js';
 import { truncateToWidth } from '../utils/string-width.js';
 import { canonicalizeWorkers } from '../team/worker-canonicalization.js';
@@ -568,13 +569,18 @@ function mergeMissions(previous: MissionBoardState | null, teamMissions: Mission
 }
 
 function collectTeamMissions(directory: string, config: Required<MissionBoardConfig>): MissionBoardMission[] {
-  const teamsRoot = join(getOmcRoot(directory), 'state', 'team');
-  return existsSync(teamsRoot)
-    ? readdirSync(teamsRoot, { withFileTypes: true })
-      .filter((entry) => entry.isDirectory())
-      .map((entry) => collectTeamMission(join(teamsRoot, entry.name), entry.name, config))
-      .filter((mission): mission is MissionBoardMission => Boolean(mission))
-    : [];
+  // Team state lives under the repository's session anchor, whatever subdirectory the team was started from.
+  const missions: MissionBoardMission[] = [];
+  const teamsRoot = join(getOmcRoot(resolveSessionStateAnchor(directory)), 'state', 'team');
+  if (existsSync(teamsRoot)) {
+    for (const entry of readdirSync(teamsRoot, { withFileTypes: true })) {
+      if (!entry.isDirectory()) continue;
+      const mission = collectTeamMission(join(teamsRoot, entry.name), entry.name, config);
+      if (!mission) continue;
+      missions.push(mission);
+    }
+  }
+  return missions;
 }
 
 /**
@@ -589,17 +595,24 @@ export function discoverTeamMissionBoardState(directory: string, rawConfig: Miss
   );
 }
 
-export function refreshMissionBoardState(directory: string, rawConfig: MissionBoardConfig = DEFAULT_CONFIG, sessionId?: string): MissionBoardState {
+/**
+ * The board of one session (its persisted state merged with the team missions), read only: nothing is written.
+ * Readers such as the live board and `omc mission-board` use this, so they never race the hook writers.
+ */
+export function readMissionBoardView(directory: string, rawConfig: MissionBoardConfig = DEFAULT_CONFIG, sessionId?: string): MissionBoardState {
   const effectiveSessionId = sessionId ?? getProcessSessionId();
   const config = resolveConfig(rawConfig);
   const previous = readMissionBoardState(directory, effectiveSessionId);
-  const teamMissions = collectTeamMissions(directory, config);
-
-  const state: MissionBoardState = {
+  return {
     updatedAt: new Date().toISOString(),
-    missions: mergeMissions(previous, teamMissions, config),
+    missions: mergeMissions(previous, collectTeamMissions(directory, config), config),
   };
-  return writeState(directory, state, effectiveSessionId);
+}
+
+/** The board view of one session, written to its persisted state (used by the hud). */
+export function refreshMissionBoardState(directory: string, rawConfig: MissionBoardConfig = DEFAULT_CONFIG, sessionId?: string): MissionBoardState {
+  const effectiveSessionId = sessionId ?? getProcessSessionId();
+  return writeState(directory, readMissionBoardView(directory, rawConfig, effectiveSessionId), effectiveSessionId);
 }
 
 /**
@@ -610,7 +623,7 @@ export function refreshMissionBoardState(directory: string, rawConfig: MissionBo
  * directories are per-process scratch files that never name a [CC] session.
  */
 export function listMissionBoardSessionIds(directory: string): string[] {
-  const sessionsRoot = join(getOmcRoot(directory), 'state', 'sessions');
+  const sessionsRoot = join(getOmcRoot(resolveSessionStateAnchor(directory)), 'state', 'sessions');
   if (!existsSync(sessionsRoot)) return [];
 
   const sessions: Array<{ sessionId: string; updatedAt: number }> = [];

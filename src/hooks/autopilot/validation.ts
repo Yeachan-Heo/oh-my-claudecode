@@ -116,6 +116,14 @@ export function startValidationRound(directory: string, sessionId?: string): boo
 }
 
 /**
+ * Whether a verdict counts against the round. REJECTED always does. NEEDS_FIX
+ * does only with OMC_AUTOPILOT_NEEDS_FIX_FAILS=1; unset, it does not (as on dev).
+ */
+function countsAgainstRound(verdict: ValidationVerdict): boolean {
+  return verdict === 'REJECTED' || (verdict === 'NEEDS_FIX' && process.env.OMC_AUTOPILOT_NEEDS_FIX_FAILS === '1');
+}
+
+/**
  * Check if validation should retry
  */
 export function shouldRetryValidation(directory: string, maxRounds: number = 3, sessionId?: string): boolean {
@@ -124,13 +132,13 @@ export function shouldRetryValidation(directory: string, maxRounds: number = 3, 
     return false;
   }
 
-  const hasRejection = state.validation.verdicts.some(
-    v => v.verdict === 'REJECTED'
+  const hasFailure = state.validation.verdicts.some(
+    v => countsAgainstRound(v.verdict)
   );
 
   const canRetry = state.validation.validation_rounds < maxRounds;
 
-  return hasRejection && canRetry;
+  return hasFailure && canRetry;
 }
 
 /**
@@ -145,7 +153,7 @@ export function getIssuesToFix(directory: string, sessionId?: string): string[] 
   const issues: string[] = [];
 
   for (const verdict of state.validation.verdicts) {
-    if (verdict.verdict === 'REJECTED' && verdict.issues) {
+    if (countsAgainstRound(verdict.verdict) && verdict.issues) {
       issues.push(`[${verdict.type.toUpperCase()}] ${verdict.issues.join(', ')}`);
     }
   }
@@ -338,16 +346,16 @@ export function formatSummary(summary: AutopilotSummary): string {
 
   // Delivered section
   lines.push('│  Delivered:                                          │');
-  lines.push(`│  • ${summary.filesCreated.length} files created${' '.repeat(36 - String(summary.filesCreated.length).length)}│`);
-  lines.push(`│  • ${summary.filesModified.length} files modified${' '.repeat(35 - String(summary.filesModified.length).length)}│`);
-  lines.push(`│  • Tests: ${summary.testsStatus}${' '.repeat(36 - summary.testsStatus.length)}│`);
+  lines.push(`│  • ${summary.filesCreated.length} files created${' '.repeat(Math.max(0, 36 - String(summary.filesCreated.length).length))}│`);
+  lines.push(`│  • ${summary.filesModified.length} files modified${' '.repeat(Math.max(0, 35 - String(summary.filesModified.length).length))}│`);
+  lines.push(`│  • Tests: ${summary.testsStatus}${' '.repeat(Math.max(0, 36 - summary.testsStatus.length))}│`);
   lines.push('│                                                      │');
 
   // Metrics
   lines.push('│  Metrics:                                            │');
   const durationStr = formatDuration(summary.duration);
-  lines.push(`│  • Duration: ${durationStr}${' '.repeat(35 - durationStr.length)}│`);
-  lines.push(`│  • Agents spawned: ${summary.agentsSpawned}${' '.repeat(30 - String(summary.agentsSpawned).length)}│`);
+  lines.push(`│  • Duration: ${durationStr}${' '.repeat(Math.max(0, 35 - durationStr.length))}│`);
+  lines.push(`│  • Agents spawned: ${summary.agentsSpawned}${' '.repeat(Math.max(0, 30 - String(summary.agentsSpawned).length))}│`);
   lines.push(`│  • Phases completed: ${summary.phasesCompleted.length}/5${' '.repeat(27)}│`);
 
   lines.push('╰──────────────────────────────────────────────────────╯');

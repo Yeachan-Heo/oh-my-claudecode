@@ -1,7 +1,10 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { mkdtemp, mkdir, readFile, rm, writeFile } from 'fs/promises';
+import { existsSync, readdirSync } from 'fs';
 import { join } from 'path';
 import { tmpdir } from 'os';
+import { removeWithPushGuards } from './push-guard-cleanup.js';
+import { removeTeamStateTree } from '../external-push-guard.js';
 import { ABSOLUTE_MAX_WORKERS } from '../types.js';
 
 const mocks = vi.hoisted(() => ({
@@ -84,12 +87,14 @@ vi.mock('../tmux-session.js', async importOriginal => ({
   workerPaneBelongsToProviderTarget: mocks.workerPaneBelongsToProviderTarget,
 }));
 
-vi.mock('../model-contract.js', () => ({
+vi.mock('../model-contract.js', async (importOriginal) => ({
   buildWorkerArgv: modelContractMocks.buildWorkerArgv,
   resolveValidatedBinaryPath: modelContractMocks.resolveValidatedBinaryPath,
   clearResolvedPathCache: modelContractMocks.clearResolvedPathCache,
   getContract: modelContractMocks.getContract,
   getWorkerEnv: modelContractMocks.getWorkerEnv,
+  withPrFlowEnv: (env: NodeJS.ProcessEnv) => env,
+  hostLaunchBinary: (await importOriginal<typeof import('../model-contract.js')>()).hostLaunchBinary,
   isPromptModeAgent: modelContractMocks.isPromptModeAgent,
   getPromptModeArgs: modelContractMocks.getPromptModeArgs,
   resolveClaudeWorkerModel: modelContractMocks.resolveClaudeWorkerModel,
@@ -106,6 +111,20 @@ vi.mock('../model-contract.js', () => ({
 vi.mock('../mcp-comm.js', () => ({
   queueInboxInstruction: mocks.queueInboxInstruction,
 }));
+
+/**
+ * Removes a test home. Team state under it holds read-only guard directories, so each team state root goes through
+ * removeTeamStateTree, the same removal the team shutdown uses, which makes them writable first.
+ */
+async function removeHome(home: string): Promise<void> {
+  const teamsRoot = join(home, '.omc', 'state', 'team');
+  if (existsSync(teamsRoot)) {
+    for (const team of readdirSync(teamsRoot)) {
+      await removeTeamStateTree(join(teamsRoot, team));
+    }
+  }
+  await rm(home, { recursive: true, force: true });
+}
 
 describe('runtime-v2 Gemini preflight routing', () => {
   let cwd = '';
@@ -216,8 +235,8 @@ describe('runtime-v2 Gemini preflight routing', () => {
 
   afterEach(async () => {
     vi.unstubAllEnvs();
-    if (cwd) await rm(cwd, { recursive: true, force: true });
-    if (home) await rm(home, { recursive: true, force: true });
+    if (cwd) removeWithPushGuards(cwd);
+    if (home) await removeHome(home);
   });
 
   it('rejects an invalid worker count before provider preflight or state creation', async () => {
@@ -347,6 +366,9 @@ describe('runtime-v2 Gemini preflight routing', () => {
     expect(modelContractMocks.resolveValidatedBinaryPath).toHaveBeenCalledExactlyOnceWith('codex');
     expect(modelContractMocks.resolveValidatedBinaryPath).not.toHaveBeenCalledWith('gemini');
     expect(mocks.spawnOwnedWorkerInPane.mock.calls[0]?.[2]).toMatchObject({ provider: 'codex' });
+    // The start launch of a codex worker carries its push guard as the last GIT_CONFIG entry (last one wins).
+    const startEnv = mocks.spawnOwnedWorkerInPane.mock.calls[0]?.[2]?.envVars as Record<string, string>;
+    expect(startEnv[`GIT_CONFIG_KEY_${Number(startEnv.GIT_CONFIG_COUNT) - 1}`]).toBe('core.hooksPath');
     expect(runtime.config.workers[0]).toMatchObject({
       worker_cli: 'codex',
       assigned_tasks: ['1'],
