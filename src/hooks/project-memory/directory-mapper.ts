@@ -161,6 +161,8 @@ async function getKeyFiles(dirPath: string, limit: number): Promise<string[]> {
 
 /**
  * Update directory last accessed time
+ *
+ * @deprecated No production caller in this repository. No replacement; removal in the next major.
  */
 export function updateDirectoryAccess(
   directoryMap: Record<string, DirectoryInfo>,

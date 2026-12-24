@@ -42,16 +42,20 @@ jobs:
         run: npx tsc --noEmit
 
       - name: Lint
-        # eslint src peaks near 2 GB of heap: the default limit on the runner aborts it (heap out of memory, exit 134).
+        # eslint src peaks near 4 GB of heap: the default limit on the runner aborts it (heap out of memory, exit 134).
         env:
-          NODE_OPTIONS: --max-old-space-size=4096
+          NODE_OPTIONS: --max-old-space-size=8192
         run: npm run lint --if-present
 
-  test:
-    name: Test
+  test-shard:
+    name: Test (shard ${{ matrix.shard }}/2)
     if: github.event_name != 'push' || github.ref_type != 'tag'
     runs-on: ubuntu-latest
     timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2]
     steps:
       - uses: actions/checkout@v4
         with:
@@ -70,8 +74,8 @@ jobs:
       - name: Build TypeScript for runtime entrypoint tests
         run: npx tsc -p tsconfig.build.json
 
-      - name: Run functional tests
-        run: npm test -- --run
+      - name: Run functional tests (shard ${{ matrix.shard }}/2)
+        run: npm test -- --run --shard=${{ matrix.shard }}/2
 
       - name: Check native capability contract
         run: npm run check:native-fusion
@@ -85,8 +89,52 @@ jobs:
       - name: Run native resync tests
         run: npm run test:native-resync
 
+      # Runs once, in shard 1: the benchmark is serialized and must not share the runner pool with another shard.
       - name: Run subagent-lock performance test
+        if: matrix.shard == 1
         run: npm exec vitest -- run tests/perf/subagent-lock.bench.ts --fileParallelism=false --maxWorkers=1
+
+  # Required check. Passes only when every shard succeeded; fails when a shard failed, was cancelled, or was skipped.
+  test:
+    name: Test
+    if: always() && (github.event_name != 'push' || github.ref_type != 'tag')
+    needs: test-shard
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Require every test shard to succeed
+        run: test "${{ needs.test-shard.result }}" = "success"
+
+  browser-launcher:
+    # The browser launcher needs Node.js 22 or newer (scripts/lib/browser-session.mjs). The `test-shard` jobs run on Node 20,
+    # where the suites that spawn the launcher are skipped, so this job runs that file on Node 22.
+    name: Browser launcher (Node 22)
+    if: github.event_name != 'push' || github.ref_type != 'tag'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+
+      - name: Install dependencies
+        run: npm ci
+
+      # The live test (CHROME_PATH) is skipped when no Chrome is named. This step names the runner's Chrome and fails the job
+      # when it is missing, so the live test cannot be skipped in silence.
+      - name: Name Chrome for the live browser test
+        run: |
+          test -x /usr/bin/google-chrome
+          echo "CHROME_PATH=/usr/bin/google-chrome" >> "$GITHUB_ENV"
+
+      - name: Run browser launcher suites
+        run: npx vitest run tests/scripts/browser-mcp.test.ts
 
   test-windows:
     name: Test (Windows path suite)
@@ -111,7 +159,7 @@ jobs:
         run: npm ci
 
       # Scoped to the cross-platform path/encoding suites on a real Windows
-      # runner. The ubuntu-only `test` job exercises POSIX separators, so
+      # runner. The ubuntu-only `test-shard` jobs exercise POSIX separators, so
       # forward-slash assumptions in project-dir encoding and worktree
       # transcript resolution (see #3274, #3276) can slip through it. Running
       # the full `npm test` suite here is not yet possible: it has pre-existing
@@ -129,20 +177,37 @@ jobs:
           src/utils/__tests__/encode-project-path.test.ts
           src/__tests__/resolve-transcript-path.test.ts
           src/__tests__/hud/cwd-hyperlink-boundary.test.ts
+          src/team/__tests__/external-push-guard.test.ts
           src/__tests__/session-history-search.test.ts
           src/cli/__tests__/session-search.test.ts
           src/lib/__tests__/worktree-paths.test.ts
+          src/__tests__/session-recover-win32.test.ts
           src/lib/__tests__/worktree-paths-git-probe-failclosed.test.ts
           src/lib/__tests__/worktree-paths-foreign-root.test.ts
           src/lib/__tests__/worktree-paths-issue-4254-win32.test.ts
+          src/lib/__tests__/windows-acl.test.ts
+          src/cli/commands/__tests__/mcp-registry-windows.test.ts
           src/tools/__tests__/wiki-tools-git-probe-failclosed.test.ts
           src/tools/__tests__/wiki-tools-direct-dist-failclosed.test.ts
+          src/tools/__tests__/test-report-tools.test.ts
           src/hooks/project-memory/__tests__/hot-path-tracker.test.ts
+          tests/scripts/keep-awake-wsl.test.ts
           src/hooks/rules-injector/finder-github-instructions.test.ts
           src/__tests__/windows-prompt-hook-runner.test.ts
+          src/__tests__/windows-shim.test.ts
+          src/__tests__/post-tool-formatter-cmd-timeout.test.ts
+          src/__tests__/post-tool-formatter-windows.test.ts
+          src/__tests__/windows-process-table.test.ts
+          src/__tests__/rate-limit-wait/panel-quota-windows-identity.test.ts
+          src/__tests__/rate-limit-wait/panel-quota-tmux.test.ts
+          src/__tests__/provider/advisor.test.mjs
+          src/__tests__/provider/settings.test.mjs
+          src/__tests__/png-resize.test.ts
+          src/cli/__tests__/extragoal-large-prompt.test.ts
           src/__tests__/run-cjs-generic-timeout.test.ts
           src/__tests__/run-cjs-windows-stdio-contract.test.ts
           src/__tests__/release-boundary.test.ts
+          src/__tests__/process-identity.test.ts
           src/__tests__/omc-doctor-
           src/installer/__tests__/claude-md-transaction.test.ts
           src/team/__tests__/cli-detection.windows.integration.test.ts
@@ -150,14 +215,61 @@ jobs:
           src/tools/lsp/__tests__/devcontainer.test.ts
           src/tools/lsp/__tests__/client-devcontainer.test.ts
           src/utils/__tests__/windows-search.test.ts
+          src/acp/__tests__/sessions-windows.test.ts
+          src/acp/__tests__/claim.test.ts
+          tests/integration/delivery-check-windows.test.ts
           tests/statechart/native-suite.test.ts
           tests/statechart/windows-smoke.test.ts
+          src/__tests__/global-node-modules.test.ts
+          src/cli/commands/__tests__/doctor-grep-context.test.ts
+          src/cli/commands/__tests__/doctor-grep-context-napi.test.ts
 
       - name: Run Windows legacy state-lock tests
         run: >-
           npx vitest run --fileParallelism=false
           src/lib/__tests__/atomic-write.test.ts
           -t "legacy.*lock"
+
+      # The nested-snapshot case has a file of its own: the rest of local-worktree.test.ts uses mkfifo and symlinks.
+      - name: Run Windows sandbox nested-snapshot test
+        run: >-
+          npx vitest run --fileParallelism=false
+          src/features/sandbox/__tests__/local-worktree-nested-snapshot.test.ts
+
+  native-fusion:
+    name: Native fusion (Node ${{ matrix.node }}, ${{ matrix.os }})
+    if: github.event_name != 'push' || github.ref_type != 'tag'
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-2022]
+        node: ['20', '24']
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node }}
+          cache: 'npm'
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Check native capability coverage
+        run: npm run check:native-fusion
+
+      - name: Check native guidance projections
+        run: npm run native-guidance:check
+
+      - name: Run deterministic native Node tests
+        run: npm run test:native-fusion
+
+      - name: Run offline native resync tests
+        run: npm run test:native-resync
 
   better-sqlite3-node26:
     name: better-sqlite3 Node 26 (${{ matrix.os }})
@@ -188,7 +300,7 @@ jobs:
   # The statechart native suite spawns the CLI once per corpus case; each
   # process pays its type transform. On the 20.x line there is no compile
   # cache, which puts the 126-case cli.test far past any sane budget, so the
-  # Node 20 test job runs the suite's in-process files and this job runs the
+  # Node 20 test-shard jobs run the suite's in-process files and this job runs the
   # whole suite — cli.test included — on a stripping-native node.
   test-statechart-node24:
     name: Statechart suite (Node 24)
@@ -212,6 +324,29 @@ jobs:
       - name: Run the statechart native suite
         run: npx vitest run tests/statechart/
 
+  test-attach-debugger-probe-node24:
+    name: attach-debugger probe (Node 24)
+    if: github.event_name != 'push' || github.ref_type != 'tag'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      # The probe driver needs the global WebSocket of Node 22+; the `test` job runs Node 20 and skips these tests.
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: 'npm'
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Run the attach-debugger probe tests
+        run: npx vitest run src/__tests__/attach-debugger-cdp.test.ts
+
   test-precompact-restore:
     name: PreCompact restore (${{ matrix.os }})
     if: github.event_name != 'push' || github.ref_type != 'tag'
@@ -229,7 +364,11 @@ jobs:
       - name: Setup Node.js
         uses: actions/setup-node@v4
         with:
-          node-version: '20'
+          # better-sqlite3 12.10+ ships no Node 20 prebuild, so `npm ci` compiles it with node-gyp. On Windows that
+          # source build spent 12.5 of this job's 15 minutes and the run was cancelled mid-install; the restore suites
+          # only need the binding present, not built from source. Node 20 source-build coverage stays in Test
+          # (Windows path suite) and Native fusion (Node 20, windows-2022).
+          node-version: '24'
           cache: 'npm'
 
       - name: Install dependencies
@@ -271,6 +410,10 @@ jobs:
       - name: Install dependencies
         run: npm ci
 
+      # The shipping gate requires bridge/repo-map-refresh.cjs; it is gitignored, so a clean checkout builds it here.
+      - name: Generate repo map refresh bundle
+        run: node scripts/build-repo-map-refresh.mjs
+
       - name: Verify committed plugin shipping surface
         run: npm run plugin:shipping:verify
 
@@ -282,10 +425,17 @@ jobs:
           set -e
           test "$(echo '{}' | env OMC_CLI_SKIP_PARSE=1 node bridge/cli.cjs --hook=stop-continuation)" = '{"continue":true}'
           test "$(echo '{}' | env -u OMC_CLI_SKIP_PARSE CLAUDECODE=1 node bridge/cli.cjs --hook=stop-continuation)" = '{"continue":true}'
-          # Baseline on origin/dev bridge/cli.cjs is 2 lines. The hook path imports no SDK module, so the count must not grow.
-          sdk_refs=$(grep -c claude-agent-sdk bridge/cli.cjs || true)
-          echo "claude-agent-sdk references in bridge/cli.cjs: $sdk_refs"
-          test "$sdk_refs" -le 2
+          # The SDK loads through import() when a session starts. A static import would become a require() that runs with every hook.
+          if grep -nE "require\\([\"']@anthropic-ai/claude-agent-sdk" bridge/cli.cjs; then
+            echo "::error::bridge/cli.cjs loads the Agent SDK statically"
+            exit 1
+          fi
+
+      # The entry-guard test skips itself when bridge/cli.cjs is absent, so the step checks the bundle exists first: a skip here would pass unchecked.
+      - name: Run the bundled CLI entry-guard test
+        run: |
+          test -f bridge/cli.cjs
+          npx vitest run tests/integration/rubric-score-bundle-entry.test.ts
 
       - name: Verify bridge omits retired merge-readiness tools
         run: |
@@ -581,6 +731,9 @@ jobs:
           git cat-file -e HEAD:.github/release-body.md
           test -s .github/release-body.md
           cp .github/release-body.md "$RUNNER_TEMP/release-notes.md"
+
+      - name: Generate repo map refresh bundle
+        run: node scripts/build-repo-map-refresh.mjs
 
       - name: Verify plugin shipping surface
         run: npm run plugin:shipping:verify

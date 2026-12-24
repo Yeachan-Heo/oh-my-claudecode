@@ -162,6 +162,21 @@ describe('learner-extraction shadow judgment point', () => {
     expect(EXTRACTABLE.startsWith(entry.state.assistant_message)).toBe(true);
   });
 
+  it('bounds the user message to 200 characters in the request and in the logged state', async () => {
+    process.env.TYPESAFE_API_KEY = TEST_KEY;
+    process.env.OMC_JEV = 'learner-extraction';
+    const { fetchFn, calls } = stubFetch(true);
+
+    await recordLearnerExtractionShadow(EXTRACTABLE, 'u'.repeat(2000), fetchFn);
+
+    const lines = await waitForLogLines(1);
+    const entry = JSON.parse(lines[0]!) as { state: { user_message: string } };
+    expect(entry.state.user_message).toBe('u'.repeat(200));
+    expect(calls).toHaveLength(1);
+    expect(calls[0]!.body).toContain('u'.repeat(200));
+    expect(calls[0]!.body).not.toContain('u'.repeat(201));
+  });
+
   it('on never-resolving Jev fetch, the detection is unchanged (degraded, host behavior identical)', async () => {
     process.env.TYPESAFE_API_KEY = TEST_KEY;
     process.env.OMC_JEV = 'learner-extraction';

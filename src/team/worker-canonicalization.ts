@@ -15,7 +15,7 @@ function hasAssignedTasks(worker: WorkerInfo): boolean {
 
 function workerPriority(worker: WorkerInfo): number {
   if (hasText(worker.pane_id)) return 4;
-  if (typeof worker.pid === 'number' && Number.isFinite(worker.pid)) return 3;
+  if (typeof worker.pid === 'number' && Number.isSafeInteger(worker.pid) && worker.pid > 0) return 3;
   if (hasAssignedTasks(worker)) return 2;
   if (typeof worker.index === 'number' && worker.index > 0) return 1;
   return 0;
@@ -84,7 +84,7 @@ export function canonicalizeWorkers(workers: WorkerInfo[]): WorkerCanonicalizati
       name,
       assigned_tasks: mergeAssignedTasks(winner.assigned_tasks, loser.assigned_tasks),
       pane_id: backfillText(winner.pane_id, loser.pane_id),
-      pid: backfillNumber(winner.pid, loser.pid),
+      pid: backfillNumber(winner.pid, loser.pid, (value) => Number.isSafeInteger(value) && value > 0),
       index: backfillNumber(winner.index, loser.index, (value) => value > 0) ?? 0,
       role: backfillText(winner.role, loser.role) ?? winner.role,
       worker_cli: backfillText(winner.worker_cli, loser.worker_cli) as WorkerInfo['worker_cli'],

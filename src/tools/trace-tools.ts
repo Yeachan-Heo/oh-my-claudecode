@@ -65,6 +65,7 @@ function formatEventType(event: string): string {
     skill_activated: 'SKILL',
     skill_invoked: 'SKILL',
     mode_change: 'MODE',
+    tool_error: 'ERROR',
   };
   return (map[event] || event.toUpperCase()).padEnd(9);
 }
@@ -132,6 +133,9 @@ function formatTimelineEvent(event: ReplayEvent): string {
     case 'mode_change':
       detail = `${event.mode_from} -> ${event.mode_to}`;
       break;
+    case 'tool_error':
+      detail = `[${event.agent}] ${event.tool} ${event.error_class}${event.shell_class ? ` (${event.shell_class})` : ''}: ${event.error_excerpt ?? ''}`;
+      break;
     default:
       detail = JSON.stringify(event);
   }
@@ -139,7 +143,7 @@ function formatTimelineEvent(event: ReplayEvent): string {
   return `${time}  ${type} ${detail}`;
 }
 
-type FilterType = 'all' | 'hooks' | 'skills' | 'agents' | 'keywords' | 'tools' | 'modes';
+type FilterType = 'all' | 'hooks' | 'skills' | 'agents' | 'keywords' | 'tools' | 'modes' | 'errors';
 
 /**
  * Filter events by category
@@ -155,6 +159,7 @@ function filterEvents(events: ReplayEvent[], filter: FilterType): ReplayEvent[] 
     keywords: ['keyword_detected'],
     tools: ['tool_start', 'tool_end'],
     modes: ['mode_change'],
+    errors: ['tool_error'],
   };
 
   const allowed = filterMap[filter];
@@ -221,7 +226,7 @@ function buildExecutionFlow(events: ReplayEvent[]): string[] {
 
 export const traceTimelineTool: ToolDefinition<{
   sessionId: z.ZodOptional<z.ZodString>;
-  filter: z.ZodOptional<z.ZodEnum<['all', 'hooks', 'skills', 'agents', 'keywords', 'tools', 'modes']>>;
+  filter: z.ZodOptional<z.ZodEnum<['all', 'hooks', 'skills', 'agents', 'keywords', 'tools', 'modes', 'errors']>>;
   last: z.ZodOptional<z.ZodNumber>;
   workingDirectory: z.ZodOptional<z.ZodString>;
 }> = {
@@ -229,7 +234,7 @@ export const traceTimelineTool: ToolDefinition<{
   description: 'Show chronological agent flow trace timeline. Displays hooks, keywords, skills, agents, and tools in time order. Use filter to show specific event types.',
   schema: {
     sessionId: z.string().optional().describe('Session ID (auto-detects latest if omitted)'),
-    filter: z.enum(['all', 'hooks', 'skills', 'agents', 'keywords', 'tools', 'modes']).optional().describe('Filter to show specific event types (default: all)'),
+    filter: z.enum(['all', 'hooks', 'skills', 'agents', 'keywords', 'tools', 'modes', 'errors']).optional().describe('Filter to show specific event types (default: all)'),
     last: z.number().optional().describe('Limit to last N events'),
     workingDirectory: z.string().optional().describe('Working directory (defaults to cwd)'),
   },
@@ -350,6 +355,8 @@ export const traceSummaryTool: ToolDefinition<{
         ...(summary.dirty_worktrees
           ? [`- **Dirty worktrees on stop:** ${summary.dirty_worktrees} agent(s) terminated leaving uncommitted work (issue #3663) — preserve before reset/cleanup; see subagent-tracking state`]
           : []),
+        ...(summary.agent_tokens ?? []).map((tokens) =>
+          `- **Tokens:** ${tokens.agent_type} ${tokens.agent}: ${tokens.total_tokens} tokens${tokens.partial ? ' (partial)' : ''}${tokens.token_limit_exceeded ? ' — over OMC_SUBAGENT_TOKEN_LIMIT' : ''}`),
         '',
       ];
 
@@ -420,6 +427,16 @@ export const traceSummaryTool: ToolDefinition<{
         for (let i = 0; i < flowEvents.length; i++) {
           lines.push(`${i + 1}. ${flowEvents[i]}`);
         }
+        lines.push('');
+      }
+
+      // Failed tool calls (tool_error events, OMC_TOOL_ERROR_TRACE=1)
+      if (summary.tool_errors) {
+        const counts = (record: Record<string, number>) => Object.entries(record).map(([name, count]) => `${name}: ${count}`).join(', ');
+        lines.push(`### Tool Errors`);
+        lines.push(`- **Total:** ${summary.tool_errors.total}`);
+        lines.push(`- **By class:** ${counts(summary.tool_errors.by_class)}`);
+        lines.push(`- **By tool:** ${counts(summary.tool_errors.by_tool)}`);
         lines.push('');
       }
 

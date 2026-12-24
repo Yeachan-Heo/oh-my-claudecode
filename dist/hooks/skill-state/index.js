@@ -39,7 +39,7 @@ import { existsSync } from 'fs';
 import { readFileSync, unlinkSync } from 'fs';
 import { atomicWriteJsonSync } from '../../lib/atomic-write.js';
 import { canClearStateForSession, clearStateFileLockedIf, readModeStateWithMeta, withStateFileMutationLock, writeModeState, } from '../../lib/mode-state-io.js';
-import { resolveStatePath, resolveSessionStatePath, } from '../../lib/worktree-paths.js';
+import { resolveSessionStatePaths, } from '../../lib/worktree-paths.js';
 import { readTrackingState, getStaleAgents } from '../subagent-tracker/index.js';
 // ---------------------------------------------------------------------------
 // Constants
@@ -411,7 +411,7 @@ export function readSkillActiveStateNormalized(directory, sessionId) {
  * @returns true when all writes / deletes succeeded, false otherwise.
  */
 export function writeSkillActiveStateCopies(directory, nextState, sessionId, options) {
-    const rootPath = resolveStatePath('skill-active', directory);
+    const rootPath = resolveSessionStatePaths('skill-active', undefined, directory).legacy;
     // Root defaults to the same payload as session. Explicit `null` deletes root.
     const rootState = options?.rootState === undefined ? nextState : options.rootState;
     const clearOwnedFile = (filePath) => {
@@ -422,7 +422,7 @@ export function writeSkillActiveStateCopies(directory, nextState, sessionId, opt
         if (!sessionId)
             return true;
         if (isEmptyV2(nextState)) {
-            return clearOwnedFile(resolveSessionStatePath(SKILL_ACTIVE_STATE_MODE, sessionId, directory));
+            return clearOwnedFile(resolveSessionStatePaths(SKILL_ACTIVE_STATE_MODE, sessionId, directory).sessionScoped);
         }
         return writeModeState(SKILL_ACTIVE_STATE_MODE, nextState, directory, sessionId);
     };

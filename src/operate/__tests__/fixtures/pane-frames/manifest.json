@@ -1,0 +1,145 @@
+[
+  {
+    "file": "working.txt",
+    "class": "working",
+    "source": "synthetic",
+    "origin": "src/team/pane-readiness.ts:SHARED_BUSY_LINES",
+    "alive": true,
+    "pane_unchanged_ms": 0,
+    "transcript_unchanged_ms": 0,
+    "last_entry": "other",
+    "note": "Spinner line with 'esc to interrupt' on screen and a fresh change."
+  },
+  {
+    "file": "rate-limit-talk.txt",
+    "class": "working",
+    "source": "synthetic",
+    "origin": "src/features/rate-limit-wait/tmux-detector.ts:RATE_LIMIT_PATTERNS",
+    "alive": true,
+    "pane_unchanged_ms": 0,
+    "transcript_unchanged_ms": 0,
+    "last_entry": "other",
+    "note": "The session talks about rate limits: analyzePaneContent reads the words as a limit (isBlocked), but there is no live limit menu, so the pane is working."
+  },
+  {
+    "file": "completed.txt",
+    "class": "completed",
+    "source": "synthetic",
+    "origin": "src/operate/classify.ts:QUIET_AFTER_MS",
+    "alive": true,
+    "pane_unchanged_ms": 200000,
+    "transcript_unchanged_ms": 200000,
+    "last_entry": "assistant_text",
+    "note": "Quiet pane and transcript, last transcript entry is assistant text."
+  },
+  {
+    "file": "completed-hud.txt",
+    "class": "completed",
+    "source": "synthetic",
+    "origin": "src/operate/classify.ts:DECORATION_LINE_PATTERNS",
+    "alive": true,
+    "pane_unchanged_ms": 200000,
+    "transcript_unchanged_ms": 200000,
+    "last_entry": "assistant_text",
+    "note": "Quiet finished turn with the input field and a four-line OMC HUD footer below it; the footer adds no class."
+  },
+  {
+    "file": "stalled.txt",
+    "class": "stalled",
+    "source": "synthetic",
+    "origin": "src/operate/classify.ts:QUIET_AFTER_MS",
+    "alive": true,
+    "pane_unchanged_ms": 200000,
+    "transcript_unchanged_ms": 200000,
+    "last_entry": "other",
+    "note": "Quiet pane and transcript, last transcript entry is a tool result."
+  },
+  {
+    "file": "awaiting-input.txt",
+    "class": "awaiting_input",
+    "source": "synthetic",
+    "origin": "src/operate/classify.ts:ASKS_FOR_INPUT_PATTERNS",
+    "alive": true,
+    "pane_unchanged_ms": 200000,
+    "transcript_unchanged_ms": 200000,
+    "last_entry": "other",
+    "note": "Permission question on screen."
+  },
+  {
+    "file": "ask-user-question.txt",
+    "class": "awaiting_input",
+    "source": "synthetic",
+    "origin": "src/operate/transcript.ts:OPEN_WINDOW_TOOLS",
+    "alive": true,
+    "pane_unchanged_ms": 200000,
+    "transcript_unchanged_ms": 200000,
+    "last_entry": "window_open",
+    "note": "AskUserQuestion menu with no matching question pattern on screen; the open tool call in the transcript is the evidence."
+  },
+  {
+    "file": "rate-limited.txt",
+    "class": "rate_limited",
+    "source": "synthetic",
+    "origin": "src/features/rate-limit-wait/tmux-detector.ts:hasLiveResumeMenuPrompt",
+    "alive": true,
+    "pane_unchanged_ms": 0,
+    "transcript_unchanged_ms": null,
+    "last_entry": "none",
+    "note": "Limit screen recognised by analyzePaneContent (isBlocked) with its live menu, first option 'Stop and wait for limit to reset'."
+  },
+  {
+    "file": "api-error.txt",
+    "class": "api_error",
+    "source": "synthetic",
+    "origin": "src/operate/classify.ts:API_ERROR_PATTERN",
+    "alive": true,
+    "pane_unchanged_ms": 200000,
+    "transcript_unchanged_ms": 200000,
+    "last_entry": "other",
+    "note": "API error line from the provider, on a quiet pane."
+  },
+  {
+    "file": "api-error-hud.txt",
+    "class": "api_error",
+    "source": "synthetic",
+    "origin": "src/operate/classify.ts:DECORATION_LINE_PATTERNS",
+    "alive": true,
+    "pane_unchanged_ms": 200000,
+    "transcript_unchanged_ms": 200000,
+    "last_entry": "other",
+    "note": "API error above the input field and a four-line OMC HUD footer; the error stays in the decision lines."
+  },
+  {
+    "file": "context-full.txt",
+    "class": "context_full",
+    "source": "synthetic",
+    "origin": "src/operate/classify.ts:CONTEXT_FULL_PATTERN",
+    "alive": true,
+    "pane_unchanged_ms": 200000,
+    "transcript_unchanged_ms": 200000,
+    "last_entry": "other",
+    "note": "Prompt too long on screen, on a quiet pane."
+  },
+  {
+    "file": "context-full-hud.txt",
+    "class": "context_full",
+    "source": "synthetic",
+    "origin": "src/operate/classify.ts:DECORATION_LINE_PATTERNS",
+    "alive": true,
+    "pane_unchanged_ms": 200000,
+    "transcript_unchanged_ms": 200000,
+    "last_entry": "other",
+    "note": "Prompt too long above the input field and a four-line OMC HUD footer; the text stays in the decision lines."
+  },
+  {
+    "file": "pane-dead.txt",
+    "class": "pane_dead",
+    "source": "synthetic",
+    "origin": "src/features/rate-limit-wait/tmux-detector.ts:isPaneAlive",
+    "alive": false,
+    "pane_unchanged_ms": 0,
+    "transcript_unchanged_ms": null,
+    "last_entry": "none",
+    "note": "The pane process has exited; tmux reports pane_dead 1."
+  }
+]

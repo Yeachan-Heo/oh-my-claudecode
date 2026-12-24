@@ -9,7 +9,7 @@ import { closeSync, existsSync, fstatSync, fsyncSync, linkSync, mkdirSync, openS
 import { basename, dirname, join, resolve } from 'path';
 import { createHash, randomUUID } from 'crypto';
 import { createRequire } from 'module';
-import { getOmcRoot, probeGitTopLevel, resolveStatePath, resolveSessionStatePath, resolveSessionStatePaths, ensureSessionStateDir, ensureOmcDir, listSessionIds, } from './worktree-paths.js';
+import { getOmcRoot, probeGitTopLevel, resolveSessionStatePaths, ensureSessionStateDir, ensureOmcDir, listSessionIds, validateSessionId, } from './worktree-paths.js';
 import { getProcessStartIdentitySync } from '../platform/process-utils.js';
 import { atomicWriteJsonSync, sameFileIdentity } from './atomic-write.js';
 import { observeModeStateActivation, observeModeStateClear, observeModeStateWrite } from './runs-ledger.js';
@@ -1794,7 +1794,7 @@ function getLegacyStateCandidates(mode, directory) {
     const baseDir = resolveStateRoot(directory);
     const normalizedName = mode.endsWith('-state') ? mode : `${mode}-state`;
     return [
-        resolveStatePath(mode, baseDir),
+        resolveSessionStatePaths(mode, undefined, baseDir).legacy,
         join(getOmcRoot(baseDir), `${normalizedName}.json`),
     ];
 }
@@ -1866,13 +1866,14 @@ function hasAuthenticatedCompletionEvidence(path, sessionId) {
 export function findSessionOwnedStateCandidates(mode, sessionId, directory) {
     const matches = new Map();
     const baseDir = resolveStateRoot(directory);
-    const expectedPath = resolveSessionStatePath(mode, sessionId, baseDir);
+    validateSessionId(sessionId);
+    const expectedPath = resolveSessionStatePaths(mode, sessionId, baseDir).sessionScoped;
     const expected = discoverStateFile(expectedPath);
     if (expected && canClearStateForSession(expected.state, sessionId)) {
         matches.set(expectedPath, expected);
     }
     for (const sid of listSessionIds(baseDir)) {
-        const candidatePath = resolveSessionStatePath(mode, sid, baseDir);
+        const candidatePath = resolveSessionStatePaths(mode, sid, baseDir).sessionScoped;
         const candidate = discoverStateFile(candidatePath);
         if (candidate?.ownerSessionId === sessionId)
             matches.set(candidatePath, candidate);
@@ -1970,7 +1971,7 @@ export function findCompletedSessionStateCandidates(mode, directory, requesterSe
         const completionEvidencePath = join(getOmcRoot(baseDir), 'sessions', `${sid}.json`);
         if (!hasAuthenticatedCompletionEvidence(completionEvidencePath, sid))
             continue;
-        const candidatePath = resolveSessionStatePath(mode, sid, baseDir);
+        const candidatePath = resolveSessionStatePaths(mode, sid, baseDir).sessionScoped;
         const candidate = discoverStateFile(candidatePath, { completedSessionId: sid, completionEvidencePath });
         if (candidate?.state.active === true && candidate.ownerSessionId === sid)
             matches.push(candidate);
@@ -2207,7 +2208,7 @@ export function clearModeStateFile(mode, directory, sessionId, expectedState, cl
         for (const legacyPath of getLegacyStateCandidates(mode, baseDir))
             unlinkIfPresent(legacyPath);
         for (const sid of listSessionIds(baseDir))
-            unlinkIfPresent(resolveSessionStatePath(mode, sid, baseDir));
+            unlinkIfPresent(resolveSessionStatePaths(mode, sid, baseDir).sessionScoped);
         for (const artifactPath of getRuntimeArtifactCandidates(mode, baseDir))
             unlinkIfPresent(artifactPath);
     }

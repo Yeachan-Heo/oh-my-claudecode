@@ -55,25 +55,33 @@ const limits = (env = process.env, profile = null) => {
   };
 };
 
-// Process start identity: field 19 of /proc/<pid>/stat (start time in ticks) and the process state (the field after
-// ")"). Returns { start, state } or null (not recognised); start 'absent' = the process does not exist (ENOENT).
-function startIdentity(pid) {
+// The process table (/proc on Linux). OMC_PROVIDER_ADVISOR_PROC_ROOT overrides it: a test seam for a host without /proc.
+const procRoot = () => process.env.OMC_PROVIDER_ADVISOR_PROC_ROOT || '/proc';
+// The process table is there: its own status file is readable.
+function tableReadable(root) {
+  try { readFileSync(`${root}/self/stat`, 'utf8'); return true; } catch { return false; }
+}
+
+// Process start identity: field 19 of <root>/<pid>/stat (start time in ticks) and the process state (the field after
+// ")"). Returns { start, state } or null (not recognised); start 'absent' = the process does not exist: ENOENT of its
+// stat file while the table is readable. ENOENT without a table (macOS, Windows, no /proc) is not recognised (null).
+function startIdentity(pid, root = procRoot()) {
   if (!Number.isSafeInteger(pid) || pid <= 0) return null;
   try {
-    const stat = readFileSync(`/proc/${pid}/stat`, 'utf8');
+    const stat = readFileSync(`${root}/${pid}/stat`, 'utf8');
     const end = stat.lastIndexOf(')');
     const fields = end < 0 ? [] : stat.slice(end + 2).trim().split(/\s+/);
     return /^\d+$/.test(fields[19] || '') ? { start: fields[19], state: fields[0] || '' } : null;
   } catch (e) {
-    return e.code === 'ENOENT' ? { start: 'absent', state: '' } : null;
+    return e.code === 'ENOENT' && tableReadable(root) ? { start: 'absent', state: '' } : null;
   }
 }
 
 // The slot owner is alive: the pid is alive (EPERM = alive, no permission), is not a zombie and has the recorded start
-// identity. Not recognised (/proc unreadable, not Linux) counts as alive: a live owner never loses a slot (fail-safe).
-function ownerAlive(pid, recordedStart) {
+// identity. Not recognised (no process table, not Linux) counts as alive: a live owner never loses a slot (fail-safe).
+function ownerAlive(pid, recordedStart, root = procRoot()) {
   try { process.kill(pid, 0); } catch (e) { if (e.code !== 'EPERM') return false; }
-  const t = startIdentity(pid);
+  const t = startIdentity(pid, root);
   if (!t) return true;
   if (t.start === 'absent' || t.state === 'Z') return false;
   if (recordedStart === undefined || recordedStart === null) return true;
