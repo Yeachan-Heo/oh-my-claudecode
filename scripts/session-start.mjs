@@ -64,6 +64,7 @@ import {
 } from './lib/mcp-health.mjs';
 import { childEnv } from './lib/windows-search.mjs';
 import { startObserverInBackground } from './lib/observer-launch.mjs';
+import { startMemoryBackupInBackground, startWatchRootsInBackground } from './lib/memory-session-launch.mjs';
 import { observationIndexLines, INDEX_ROWS } from './lib/observation-index.mjs';
 import { clearBridgeContext } from './lib/memory-bridge.mjs';
 import { closeEvents, eventsDbPath, observationRows, observationsOn, openEvents, unmarkSessionEnded } from './lib/observation-store.mjs';
@@ -2527,6 +2528,9 @@ async function main() {
     startAutoMemoryInBackground(directory, sessionId);
     // The observer takes the queue of the sessions before this one; the current session is still running.
     startObserverInBackground({ directory, exclude: sessionId ?? '' });
+    // Memory jobs: a snapshot when the newest one is due (OMC_MEMORY_BACKUP=1) and the watch-root import (OMC_MEMORY_WATCH_ROOTS).
+    startMemoryBackupInBackground({ projectRoot: directory, omcRoot });
+    startWatchRootsInBackground({ directory });
     // Changed files of the semantic index, in a detached child. Starts nothing unless OMC_SEMANTIC_INDEX=1. An
     // off-record session sends nothing to the embedding provider.
     if (!offRecord) startSemanticIndexBuild(directory, { script: __filename });
