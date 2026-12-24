@@ -163,6 +163,10 @@ export function resolveExternalModel(
   if (provider === 'antigravity') {
     return model(defaults?.antigravityModel) ?? BUILTIN_EXTERNAL_MODEL_DEFAULTS.antigravityModel;
   }
+  // No builtin default for these: each CLI picks its model from its own configuration.
+  if (provider === 'opencode') return model(defaults?.opencodeModel) ?? '';
+  // blackbox and openhands take no model option from omc; loader refuses a configured one.
+  if (provider === 'blackbox' || provider === 'openhands') return '';
   return model(defaults?.geminiModel) ?? BUILTIN_EXTERNAL_MODEL_DEFAULTS.geminiModel;
 }
 

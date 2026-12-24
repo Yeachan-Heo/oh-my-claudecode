@@ -133,10 +133,10 @@ function isNonEmptyString(value: unknown): value is string {
 function isOptionalExternalModelsDefaults(value: unknown): boolean {
   if (value === undefined) return true;
   if (!isRecord(value)) return false;
-  const allowed = new Set(['provider', 'codexModel', 'geminiModel', 'grokModel', 'antigravityModel', 'cursorModel']);
+  const allowed = new Set(['provider', 'codexModel', 'geminiModel', 'grokModel', 'antigravityModel', 'cursorModel', 'opencodeModel']);
   if (Object.keys(value).some(key => !allowed.has(key))) return false;
   if (value.provider !== undefined && !['codex', 'gemini', 'antigravity'].includes(value.provider as string)) return false;
-  return ['codexModel', 'geminiModel', 'grokModel', 'antigravityModel', 'cursorModel']
+  return ['codexModel', 'geminiModel', 'grokModel', 'antigravityModel', 'cursorModel', 'opencodeModel']
     .every(key => value[key] === undefined || value[key] === '' || isNonEmptyString(value[key]));
 }
 

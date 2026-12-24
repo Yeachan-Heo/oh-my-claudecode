@@ -27,7 +27,7 @@ import {
   type TeamRoleAssignmentSpec,
   type TeamRoleProvider,
 } from '../../shared/types.js';
-import { listKnownProviders } from '../../team/providers.js';
+import { isKnownProvider, listKnownProviders } from '../../team/providers.js';
 
 export type ProviderStatus = 'ok' | 'missing' | 'below_floor';
 
@@ -156,6 +156,26 @@ async function cliRow(provider: TeamRoleProvider, cfg: PluginConfig): Promise<{ 
     row.modelListed = probe.found ? codexModelListed(await discoverCodexModels({ binary: probe.path, timeoutMs }), row.model) : null;
   }
   return { row, fixes };
+}
+
+// muse is an `omc ask` provider that /team does not route, so the table lists it beside the team providers.
+const ASK_ONLY_CLI_PROVIDERS = ['muse'];
+
+/** A row for an ask-only CLI. Only presence and version are probed, because its login and model sources are not known. */
+function askOnlyRow(name: string): { row: ProviderRow; fixes: Fix[] } {
+  const probe = probeCli(name);
+  return {
+    row: {
+      provider: name,
+      kind: 'cli',
+      status: probe.found ? 'ok' : 'missing',
+      auth: 'unknown',
+      model: '-',
+      cost: 'unknown',
+      version: nonEmpty(probe.version) ?? '-',
+    },
+    fixes: [],
+  };
 }
 
 /** Whether the process of a gateway state directory is alive: pid and port files valid, signal 0 accepted. */
@@ -302,7 +322,11 @@ export async function doctorProvidersCommand(options: { json?: boolean }): Promi
     return 1;
   }
 
-  const cli = await Promise.all(listKnownProviders().map((provider) => cliRow(provider as TeamRoleProvider, cfg)));
+  // A custom provider named like an ask-only CLI already has its team row.
+  const cli = [
+    ...(await Promise.all(listKnownProviders().map((provider) => cliRow(provider as TeamRoleProvider, cfg)))),
+    ...ASK_ONLY_CLI_PROVIDERS.filter((name) => !isKnownProvider(name)).map(askOnlyRow),
+  ];
   const copilot = copilotRow();
   const jev = jevRow();
   const rows = [
