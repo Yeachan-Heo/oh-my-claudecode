@@ -97,6 +97,12 @@ describe("Prompt Generation", () => {
       expect(prompt).toContain("parallel");
     });
 
+    it("should name VALIDATION_COMPLETE as its completion signal", () => {
+      const prompt = getValidationPrompt("spec.md");
+      expect(prompt).toContain("VALIDATION_COMPLETE");
+      expect(prompt).not.toContain("AUTOPILOT_COMPLETE");
+    });
+
     it("should include all three validation types", () => {
       const prompt = getValidationPrompt("spec.md");
       expect(prompt).toContain("Functional");
@@ -109,6 +115,12 @@ describe("Prompt Generation", () => {
       expect(prompt).toContain("concise review summary under 100 words");
       expect(prompt).toContain("evidence highlights");
       expect(prompt).toContain("files checked");
+    });
+
+    it("should ask for the VALIDATION_COMPLETE signal that enforcement waits for", () => {
+      const prompt = getValidationPrompt("spec.md");
+      expect(prompt).toContain("VALIDATION_COMPLETE");
+      expect(prompt).not.toContain("AUTOPILOT_COMPLETE");
     });
   });
 

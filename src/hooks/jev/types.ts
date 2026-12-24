@@ -17,7 +17,8 @@ export type JudgmentPointName =
   | 'learner-extraction'
   | 'slop-warning'
   | 'simplifier-trigger'
-  | 'compaction';
+  | 'compaction'
+  | 'content-rule-judge';
 
 /**
  * TypeSafe question shapes. The API rejects any other casing with HTTP 400,
@@ -47,6 +48,8 @@ export interface JevAnswer {
   noul?: number | boolean;
   probabilities?: Record<string, number>;
   confidence?: number;
+  /** Set by the local decision server when it cut the state to its token limit; the readers then read the answer as none. */
+  truncated?: boolean;
 }
 
 export interface JevUsage {

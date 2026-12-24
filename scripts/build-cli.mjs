@@ -3,9 +3,11 @@ import * as esbuild from 'esbuild';
 import { mkdir } from 'fs/promises';
 import console from 'node:console';
 import process from 'node:process';
+import { realpathSync } from 'node:fs';
+import { resolve } from 'node:path';
 
 const watchMode = process.argv.includes('--watch');
-const outfile = 'bridge/cli.cjs';
+const outfile = process.argv.slice(2).find((arg) => !arg.startsWith('--')) ?? 'bridge/cli.cjs';
 await mkdir('bridge', { recursive: true });
 
 const sharedExternal = [
@@ -18,6 +20,8 @@ const sharedExternal = [
   'jsonc-parser',
   // Avoid bundling the Agent SDK and its vulnerable fast-uri in the CLI bundle.
   '@anthropic-ai/claude-agent-sdk',
+  // Meeting libraries are not part of the default install: resolved from node_modules when a meeting feature starts.
+  '@discordjs/rest', '@discordjs/voice', '@discordjs/ws', 'opusscript', 'playwright',
 ];
 
 const cliConfig = {
@@ -30,11 +34,14 @@ const cliConfig = {
   outfile,
   // Keep the session factory in the published ESM library. Bundling it here
   // would turn its static SDK import into require(esm) on older Node versions.
+  // Every dynamic import of src/index.ts is external, whichever module makes it (the CLI and the agent sessions).
   plugins: [{
     name: 'external-session-entry',
     setup(build) {
-      build.onResolve({ filter: /^\.\.\/index\.js$/ }, ({ importer, kind }) => {
-        if (kind === 'dynamic-import' && /[/\\]src[/\\]cli[/\\]index\.ts$/.test(importer)) {
+      // src may be a symlink (tests/index.test.ts links it into a temporary package), so both sides are real paths.
+      const sessionEntry = resolve(realpathSync('src'), 'index.js');
+      build.onResolve({ filter: /index\.js$/ }, ({ path, resolveDir, kind }) => {
+        if (kind === 'dynamic-import' && resolve(realpathSync(resolveDir), path) === sessionEntry) {
           return { path: '../dist/index.js', external: true };
         }
       });

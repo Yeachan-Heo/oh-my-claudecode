@@ -1,0 +1,20 @@
+{
+  "about": "Model overlay index. Each entry maps a regex over a model id or alias to a text file. role main applies to the main agent, role subagent to Agent subagents. A user file with the same file name in ~/.omc/model-overlays/ replaces the shipped text. The rules are adapted from gajae-code model overlays, MIT License, Copyright (c) 2025 Mario Zechner; Copyright (c) 2026 Yeongyu Kim and senpi contributors.",
+  "overlays": [
+    { "name": "claude-opus", "pattern": "\\bopus\\b", "file": "claude-main.md", "role": "main" },
+    { "name": "claude-opus", "pattern": "\\bopus\\b", "file": "claude-subagent.md", "role": "subagent" },
+    { "name": "claude-sonnet", "pattern": "\\bsonnet\\b", "file": "claude-main.md", "role": "main" },
+    { "name": "claude-sonnet", "pattern": "\\bsonnet\\b", "file": "claude-subagent.md", "role": "subagent" },
+    { "name": "claude-haiku", "pattern": "\\bhaiku\\b", "file": "claude-main.md", "role": "main" },
+    { "name": "claude-haiku", "pattern": "\\bhaiku\\b", "file": "claude-subagent.md", "role": "subagent" }
+  ],
+  "skipped": [
+    { "rule": "ADDITION_MARKER and SOURCE_NOTICE", "reason": "provenance and marker text, not behavior" },
+    { "rule": "HOST_PRECEDENCE", "reason": "the host system prompt already states the precedence" },
+    { "rule": "APP_UNRUN_CHECK_RULE", "reason": "app-surface rule that this host does not expose" },
+    { "rule": "OMP async flags, wait tooling, shell-state notes, task schema and workflow flags", "reason": "tool contracts of another host" },
+    { "rule": "Astra/Sol GPT-specific execution order", "reason": "written for GPT models" },
+    { "rule": "PROGRESS_SOURCE and the progress ledger", "reason": "the host communication rules govern updates" },
+    { "rule": "The ask-tool routing sentence", "reason": "the host's AskUserQuestion rules already apply" }
+  ]
+}

@@ -393,6 +393,22 @@ describe('event handling with OMC_JEV_POOL=1', () => {
     expect(byCall()['call-a']).toMatchObject({ state: 'alive', agent_id: 'agent-a' });
   });
 
+  it('a stop that the stop gate blocks keeps the reservation of its agent', () => {
+    const cwd = projectDir();
+    const logDir = makeDir();
+    reserveAgent({ dir: logDir, sessionId: 'session-a', toolUseId: 'call-v', subagentType: 'oh-my-claudecode:verifier', now: Date.now(), env: {} });
+    // runHook gives each call a fresh HOME; the tracker state of a stop must be the one its start wrote.
+    const home = makeDir('jev-pool-gate-home-');
+    const env = { OMC_JEV_POOL: '1', OMC_JEV_LOG_DIR: logDir, OMC_SUBAGENT_STOP_GATE: '1', HOME: home, USERPROFILE: home };
+    const agent = { agent_id: 'agent-v', agent_type: 'oh-my-claudecode:verifier' };
+    expect(runHook('subagent-tracker.mjs', { ...start(cwd), ...agent }, env, cwd, ['start']).status).toBe(0);
+    expect(countAlive(logDir)).toBe(1);
+    const stopped = runHook('subagent-tracker.mjs', { ...stop(cwd), ...agent, last_assistant_message: '' }, env, cwd, ['stop']);
+    expect(stopped.status).toBe(0);
+    expect(JSON.parse(stopped.stdout)).toMatchObject({ decision: 'block' });
+    expect(countAlive(logDir)).toBe(1);
+  });
+
   it('the pool does not change what the tracker prints', () => {
     const logDir = makeDir();
     for (const action of ['start', 'stop']) {

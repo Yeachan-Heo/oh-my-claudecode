@@ -7,9 +7,11 @@
  */
 
 import type { TeamTaskStatus } from './contracts.js';
+import type { CliAgentType } from './model-contract.js';
+import type { WorkerBinaryAttestation } from './binary-attestation.js';
 import type { TeamPhase } from './phase-controller.js';
 import type { TeamLeaderNextAction } from './leader-nudge-guidance.js';
-import type { CanonicalTeamRole, ExternalModelsDefaults, RoleAssignment } from '../shared/types.js';
+import type { CanonicalTeamRole, CliHome, ExternalModelsDefaults, RoleAssignment } from '../shared/types.js';
 
 /**
  * Immutable identity of the tmux server incarnation selected for a team.
@@ -127,8 +129,12 @@ export interface TeamTask {
   metadata?: Record<string, unknown>;
   blocked_by?: string[];
   depends_on?: string[];
+  /** Named worktree mode only: a task in depends_on whose completion commit (metadata.worktree_completion_commit) this task's worktree starts from. */
+  base_task_id?: string;
   version?: number;
   claim?: TeamTaskClaim;
+  /** Launch attempt of the claim that reached a terminal status; `claim` is cleared on that transition. */
+  last_claim_launch_attempt_id?: string;
   created_at: string;
   completed_at?: string;
   delegation?: TeamTaskDelegationPlan;
@@ -222,6 +228,10 @@ export type TaskRecoveryRequeueResult =
   | { ok: true; task: TeamTaskV2; reservation: TeamTaskRecoveryReservation; replayed: boolean }
   | { ok: false; error: 'task_not_found' | 'task_requeue_failed' | 'checkpoint_missing' | 'checkpoint_malformed' | 'checkpoint_stale' | 'checkpoint_ambiguous' | 'claim_conflict' };
 
+export type TaskRecoveryReleaseResult =
+  | { ok: true; task: TeamTaskV2 }
+  | { ok: false; error: 'task_not_found' | 'claim_conflict' };
+
 export type TaskRecoveryAdoptionResult =
   | { ok: true; task: TeamTaskV2; claimToken: string; checkpoint: TaskRecoveryCheckpoint; replayed: boolean }
   | { ok: false; error: 'task_not_found' | 'claim_conflict' | 'checkpoint_missing' | 'checkpoint_malformed' | 'checkpoint_stale' | 'checkpoint_ambiguous' };
@@ -242,7 +252,7 @@ export type RecoverDeadWorkerV2Error =
   | 'recovery_checkpoint_ambiguous' | 'recovery_checkpoint_stale' | 'task_requeue_failed'
   | 'launch_metadata_incomplete' | 'launch_descriptor_unresolvable' | 'spawn_failed'
   | 'startup_ack_timeout' | 'worker_activation_failed' | 'worker_startup_not_ready' | 'worker_cleanup_incomplete' | 'auto_merge_unavailable'
-  | 'stale_state_revision' | 'config_commit_failed';
+  | 'stale_state_revision' | 'config_commit_failed' | 'worker_binary_attestation_failed';
 
 export interface RecoverDeadWorkerV2OutcomeBase {
   requestId: string;
@@ -317,10 +327,14 @@ export interface TeamRecoveryAttempt {
 
 export interface WorkerLaunchDescriptor {
   schema_version: 1;
-  provider: 'claude' | 'codex' | 'gemini' | 'cursor' | 'grok' | 'antigravity';
+  provider: CliAgentType;
   model: string | null;
   binary: string;
   args: string[];
+  /** Set for a custom provider: sha256 of its `team.customProviders` entry when the launch was built. */
+  provider_config_sha256?: string;
+  /** Identity of `binary` captured at preflight; present when OMC_WORKER_BINARY_ATTEST=1. */
+  binary_attestation?: WorkerBinaryAttestation;
 }
 
 export type TeamCadencePolicy = 'disabled' | 'worker-auto-commit-v1';
@@ -393,6 +407,12 @@ export interface TeamManifestV2 {
   team_state_root?: string;
   workspace_mode?: 'single' | 'worktree';
   worktree_mode?: 'disabled' | 'detached' | 'named';
+  /** Base branch of the pull requests of the team PR flow (OMC_TEAM_PR_FLOW=1 at start). Absent when the flow is off. */
+  pr_flow_base_branch?: string;
+  /** Track record switch decided at team start from OMC_TEAM_TRACK_RECORD=1. Absent in older teams: off. */
+  track_record_enabled?: boolean;
+  /** Stacked task bases (OMC_TEAM_STACK_BASE=1 at team start). Absent when the switch was off. Read by the process that completes a task. */
+  stack_base?: true;
   lifecycle_profile?: 'default' | 'linked_ralph';
   leader_pane_id: string | null;
   hud_pane_id: string | null;
@@ -410,7 +430,7 @@ export interface WorkerInfo {
   name: string;
   index: number;
   role: string;
-  worker_cli?: 'codex' | 'claude' | 'gemini' | 'cursor' | 'grok' | 'antigravity';
+  worker_cli?: CliAgentType;
   assigned_tasks: string[];
   pid?: number;
   pane_id?: string;
@@ -431,8 +451,11 @@ export interface WorkerInfo {
   replacement_generation?: number;
   pane_attempt_id?: string;
   launch_attempt_id?: string;
+  proven_unspawned_pane?: boolean;
   operational_state?: 'starting' | 'active' | 'dead' | 'stopped';
   launch_descriptor?: WorkerLaunchDescriptor;
+  /** CLI home of the account this worker's role names. Kept on the worker so a recovered worker gets the same home. */
+  cli_home?: CliHome;
 }
 
 export interface TeamScaleDownAttempt {
@@ -495,6 +518,12 @@ export interface TeamConfig {
   team_state_root?: string;
   workspace_mode?: 'single' | 'worktree';
   worktree_mode?: 'disabled' | 'detached' | 'named';
+  /** Base branch of the pull requests of the team PR flow (OMC_TEAM_PR_FLOW=1 at start). Absent when the flow is off. */
+  pr_flow_base_branch?: string;
+  /** Track record switch decided at team start from OMC_TEAM_TRACK_RECORD=1. Absent in older teams: off. */
+  track_record_enabled?: boolean;
+  /** Stacked task bases (OMC_TEAM_STACK_BASE=1 at team start). Absent when the switch was off. Read by the process that completes a task. */
+  stack_base?: true;
   lifecycle_profile?: 'default' | 'linked_ralph';
   leader_pane_id: string | null;
   hud_pane_id: string | null;
@@ -733,7 +762,7 @@ export type TaskReadiness =
 /** Result of claiming a task */
 export type ClaimTaskResult =
   | { ok: true; task: TeamTaskV2; claimToken: string }
-  | { ok: false; error: 'claim_conflict' | 'blocked_dependency' | 'task_not_found' | 'already_terminal' | 'worker_not_found'; dependencies?: string[] };
+  | { ok: false; error: 'claim_conflict' | 'blocked_dependency' | 'task_not_found' | 'already_terminal' | 'worker_not_found' | 'stack_base_unavailable'; dependencies?: string[]; reason?: string };
 
 /** Result of transitioning a task status */
 export type TransitionTaskResult =

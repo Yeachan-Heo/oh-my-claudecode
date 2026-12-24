@@ -1,80 +1,150 @@
-# oh-my-claudecode v5.9.0: Simplification release with deprecations, hook performance and guarded shell fixes
+# oh-my-claudecode v5.29.1: standalone SessionStart fix, whats-new decision ledger and opt-in Hindsight memory tools
 
 ## Release Notes
 
-Release with **18 new features**, **70 bug fixes**, **1 security improvement**, and **76 other changes** across **239 merged PRs**.
+Release with **2 new features** and **1 bug fix** across **2 merged PRs**.
 
-### Highlights
+### New Features
 
-- **Simplified and deprecated dead surfaces:** the simplification series removed unreachable modules, scripts and tests, and `docs/MIGRATION.md` lists every API deprecated in this minor (#5483, #5464, #5511).
-- **Hook performance and fixes:** lightweight Stop, PreCompact and tool-event hooks run in the trusted Worker, project-memory PostToolUse is scoped to the tools it learns from, and several hook bugs are fixed (#5486, #5397, #5416, #5426).
-- **Keywords and RALPLAN gate:** `ralph:` now goes through the RALPLAN gate in UserPromptSubmit, colloquial triggers are removed, and ultrathink no longer gets injected text (#5506, #5406, #5417, #5430).
-- **Team and herdr:** herdr workers stay in the pane foreground process group, grok workers receive `reasoningEffort`, and team recovery and cleanup fail closed (#5071, #5262, #5256, #5327).
-- **Five-hour guard:** the guard refuses bare names of files it writes when PATH is unknown, and no longer reads `exec -a` / `env --argv0` / `env -C` operands as PATH resets (#5270, #5301).
-- **Security:** vulnerable `fast-uri` is kept out of the bridge bundles (#5058).
+- **feat(whats-new): add omc whats-new decision ledger and opt-in session notice** (#5806)
+- **feat(tools): add the opt-in Hindsight memory tools** (#5818)
 
-### Breaking Changes & Migration
+### Bug Fixes
 
-See [docs/MIGRATION.md](docs/MIGRATION.md) for details and migration steps.
-
-- **Team bridge exports removed:** modules behind `oh-my-claude-sisyphus/team` that no runtime path spawns are gone; use `omc team` CLI commands instead.
-- **Team instance ownership:** cleanup requires matching instance and launch evidence; legacy v1 opt-out and low-level `teamCleanup` are removed; `OMC_RUNTIME_V2=0` is rejected for native CLI jobs.
-- **Cancellation scope:** `cancel --force` targets only the current session; use `--all` for all sessions.
-- **Host load gate:** negative `OMC_HOST_LOAD_THRESHOLD`, `OMC_FREE_MEMORY_THRESHOLD` and `OMC_MAX_SIBLING_SESSIONS` now fall back to defaults; use `OMC_HOST_LOAD_GATE_DISABLED=1` to disable the gate.
-- **Rule globs:** unescaped `{a,b}` in rule `globs` and `paths` is alternation; escape literal braces.
-- **Keyword triggers:** `handle it all`, `end to end`, `e2e this` no longer start autopilot and `think hard` no longer starts ultrathink; use the keywords instead.
-- **Shipyard:** glossary renamed `CONTEXT.md` → `GLOSSARY.md`, tracker artifacts are tracker-only, and the audit report is contract v2.
-- **SSRF guard:** literal IPv6 unique-local, link-local, unspecified and multicast addresses are rejected, including the Gitea REST fallback.
-- **Git-less state root:** non-git sessions use one canonical root; existing per-cwd `.omc/` roots are not adopted automatically.
-- **Team MCP runtime** is deprecated CLI-only; **native team worktree mode** is opt-in.
-
-### Removals & Deprecations
-
-- Deprecated with removal in the next major (unless noted): think-mode (#5435), auto-slash-command (#5440), background-agent and its notification hook (#5442), silent auto-update (#5444), team runtime v1 and scaling/team exports (#5449, #5446, #5445), `stopHookCallbacks` and `omc config-stop-callback` (#5451), `omc install`/`omc info`/`omc test-prompt` (#5453, #5504), recovery hook and six hook modules (#5456, #5461), preemptive-compaction hook (#5465), PreCompact restore (#5466), learner detection exports (#5503), `todo-continuation` mode (#5507), and Jev `intent` settings (#5474).
-- Removed dead code, scripts, templates and tests across the simplification series: unused feature modules (#5366, #5383, #5469, #5470, #5471, #5477), MCP helpers and tool groups (#5370, #5372), Jev shadow recorders (#5382), scripts and captures (#5362, #5364, #5365, #5375, #5377, #5379, #5384, #5424, #5457, #5458), path and config helpers (#5371, #5376), notification templates and custom integrations (#5387, #5436, #5447), and dead stop/installer/HUD branches (#5386, #5388, #5389, #5416, #5507).
-
-### Five-Hour Guard
-
-- Refuse a bare name of a file the guard writes when the command's PATH is not known (#5270).
-- Treat an operand of `exec -a`, `env --argv0` or `env -C` as a non-PATH reset (#5301).
-- Publish the pause file before its THRESHOLD line (#5216).
-- Run the guard tool tests on macOS in a separate path-filtered workflow (#5266).
-
-### Keywords & RALPLAN Gate
-
-- Apply the RALPLAN gate for `ralph:` in the UserPromptSubmit script (#5506) with both-path parity tests (#5512).
-- Drop colloquial trigger phrases without a reproduced report (#5406) and route build-me phrases through the explicit autopilot gate (#5417).
-- Stop injecting text on `ultrathink`, which Claude Code handles natively (#5430).
-- Single keyword trigger list checked against the live detector (#5399) and one shared skill-trigger question list in the judgment-point registry (#5278).
-
-### Team, Provider & Herdr
-
-- Keep herdr workers in the pane foreground process group (#5071).
-- Pass `reasoningEffort` to grok workers (#5262), give a running grok worker the engaged startup recheck (#5264), name absolute inbox paths in prompt-mode startup prompts (#5263), and name known grok startup errors while stopping waits on exited workers (#5292).
-- Finish idle worker recovery instead of retrying forever (#5256), reconcile unmerged worker commits after restart (#5316), fail closed on the Codex 0.177.3 resume picker (#5327), and point team hints at existing `omc team` commands (#5243).
-- Provider: project instructions and settings for a provider worker (#5222), hold the provider pool while a limit pause lasts (#5220), per-task model and automatic cleanup of finished tasks (#5221), keep a team behind a cleaned stamp judgeable and report corrupt task files (#5237).
-- Remove unused `oh-my-claude-sisyphus/team` exports (#5241) and deprecate the v1 runtime and scaling entry points (#5449, #5446).
-
-### Hook Fixes & Performance
-
-- Run lightweight Stop, PreCompact and tool-event hooks in the trusted Worker (#5486), scope project-memory PostToolUse to tools it learns from (#5397), fold project-memory and wiki SessionStart hooks into session-start (#5416), inject rules and directory context from one handler (#5426), and make the TS learner bridge the only skill-injector source (#5450).
-- Stop opening the job database nothing writes to (#5398), stop printing pre-compact output that becomes a compaction instruction (#5427), stop advising the removed TaskOutput tool (#5432), honor `DISABLE_OMC` for every plugin hook in `run.cjs` (#5394), and remove the undocumented `reason` field and `ask` behavior from PermissionRequest decisions (#5223).
-- Continue active Autoresearch missions and release Stop at expiry (#5328), preserve the current session autopilot phase on precompact (#5312), and read changed lines for the Stop drift guard with one `git diff` (#5233).
-- Recognise Russian (#5235) and Korean (#5320) completion claims in the Stop drift guard, seal the wiki manifest from the session-end hook (#5431), and detach unused Jev judgments (#5433).
-- Shell/guard hardening: shared shell parser for permission-handler and git guardrails (#5265, #5269, #5287, #5297), refuse process substitution in unquoted `${...}` (#5285), refuse machine-wide kill commands (#5227), refuse auto-approval of commands with whitespace bash keeps in words (#5271), and proportional memory for the memory guard (#5217).
-
-### New Features & Improvements
-
-- Jev: retire the `intent` point now with variables removed two minor releases later (#5474); add `omc jev status` and doctor section (#5259), Jev HUD point states and breaker (#5267), `OMC_JEV_PROFILE` shadow mode (#5280), and `tools/diagnostics/jev_replay.mjs` (#5258); pin the served model in Jev log lines (#5250).
-- Playbooks read a block-list `extends` as one list of base skills (#5181) and parse frontmatter as YAML (#5067); skills sync `why`, `how`, `reflect`, `architect` (#5180) and statechart (#5178) to pstack semantics.
-- HUD: opt-in short session ID (#5294), copyable `label:[value]` values (#5307), and transcript prefix scanning (#5335). Session: matched vs displayed sessions in friction reports (#5342), reuse file metadata when sorting artifacts (#5339), and scan all project transcripts for named project filters (#5348).
-- Fixes across session, notes, wiki, teleport, wait, setup, MCP and Windows: permission/config/frontmatter/wikilink/session-friction/session-search (#5121, #5284, #5296, #5300, #5303, #5305, #5330, #5331, #5338, #5341, #5344, #5345, #5346), notepad CRLF/pruning/headings/UTC (#5309, #5314, #5334, #5343), teleport GitLab and PR head (#5333, #5336), wait poll interval and auto-continue notice (#5332, #5405), setup jq/settings dumps/skip-hooks (#5289, #5404, #5409), installer/install (#5326, #5420, #5421), MCP (#5310, #5400), SDK working directory (#5315), ralph map tickets (#5317), doctor (#5229, #5306), state tools (#5215, #5225), persistent-mode idle cooldown (#5164), and hidden console windows on Windows (#5208, #5231).
-- Security and build: keep vulnerable `fast-uri` out of bridge bundles (#5058), generated-artifact authorization schema v3 (#5452), stop compiling tests/maps into dist (#5414), keep compiled tests and source maps out of the npm package (#5410), and expose `omc` on the plugin Bash PATH (#5439).
-
-### Documentation
-
-- List APIs deprecated in this minor (#5483), archive pre-4.0 migration notes (#5396), reduce outdated README translations to install steps (#5476), and sync docs/CLAUDE/team/skills/tools/README content (#5392, #5395, #5399, #5407, #5415, #5418, #5422, #5455, #5460, #5467, #5473, #5246).
+- **fix(installer): SessionStart hook crashed on standalone installs/updates because scripts/lib/beads-detect.mjs was not copied to ~/.claude/hooks/lib (installer manifest fix)**
 
 ### Stats
 
-- **239 PRs merged** | **18 new features** | **70 bug fixes** | **1 security/hardening improvement** | **76 other changes**
+**2 PRs merged** | **2 new features** | **1 bug fix**
+
+# oh-my-claudecode v5.29.0: time envelope, local Jev ONNX server, manual skills, codegraph and archive readers
+
+## Release Notes
+
+Release with **5 new features** and **1 bug fix** across **6 merged PRs**.
+
+### New Features
+
+- **feat: add opt-in time envelope and local jev-onnx server** (#5688)
+- **feat(skills): add eight manual-only skills and the beads session hint** (#5773)
+- **feat(cli): add omc skill-curator command and learned-skill scan** (#5802)
+- **feat(tools): add the opt-in codegraph tool** (#5774)
+- **feat(tools): add the opt-in archive_read tool for zip archives** (#5819)
+
+### Bug Fixes
+
+- **fix(jev): mask and bound task, error and learner state; fix subagent claim and lock deadline** (#5718)
+
+### Stats
+
+**6 PRs merged** | **5 new features** | **1 bug fix**
+
+# oh-my-claudecode v5.28.0: root search guard, SSH and LSP clients, voice runner and SQLite worker
+
+## Release Notes
+
+Release with **10 new features**, **3 bug fixes** and **1 documentation update** across **14 merged PRs**.
+
+### New Features
+
+- **feat(skills): add manual bot-webhook-ui skill** (#5789)
+- **feat(hooks): add opt-in root search guard for Grep, Glob and Bash** (#5763)
+- **feat(lsp): add shared LSP daemon wire protocol, server and client connection** (#5765)
+- **feat(tools): add the opt-in github_view tool with a per-credential view cache** (#5771)
+- **feat(sandbox): add the local_worktree provider with snapshot, fork, destroy, release and list** (#5780)
+- **feat(cli): add omc ssh add, list and remove** (#5796)
+- **feat(voice): add text-to-speech engine runner** (#5811)
+- **feat(team): refuse recovery spawns of a changed worker binary with worker_binary_attestation_failed** (#5760)
+- **feat: add opt-in subagent questions, MCP payload filter, live mission board and desktop tools** (#5805)
+- **feat(tools): add the SQLite worker task with node:sqlite and better-sqlite3 engines** (#5809)
+
+### Bug Fixes
+
+- **fix(jev): make the failure-series signature specific for `Exit code N` errors** (#5739)
+- **jev-state-mask: mask the -p password of docker/podman/helm/oc login** (#5740)
+- **fix(cache-occupancy): bound the life of foreign occupancy records (DRAFT, question to the maintainer)** (#5738)
+
+### Documentation
+
+- **docs(jev): measured recommended value for OMC_JEV_COMPACT_MAX_PARALLEL** (#5352)
+
+### Stats
+
+**14 PRs merged** | **10 new features** | **3 bug fixes** | **1 documentation update**
+
+# oh-my-claudecode v5.27.0: account notices, gateway, add the SQL, attest worker CLI
+
+## Release Notes
+
+Release with **6 new features** across **6 merged PRs**.
+
+### Highlights
+
+- **feat(provider): account notices, gateway restart and account status line in account sessions** (#5641)
+- **feat(tools): add the SQL validator for the read-only SQLite reader** (#5794)
+- **feat(team): attest worker CLI binaries at preflight and before launch spawns behind OMC_WORKER_BINARY_ATTEST** (#5757)
+- **feat(tools): add the opt-in research_ledger tool** (#5775)
+- **feat(cli): add omc term for named Claude Code shell sessions** (#5767)
+
+### New Features
+
+- **feat(provider): account notices, gateway restart and account status line in account sessions** (#5641)
+- **feat(tools): add the SQL validator for the read-only SQLite reader** (#5794)
+- **feat(team): attest worker CLI binaries at preflight and before launch spawns behind OMC_WORKER_BINARY_ATTEST** (#5757)
+- **feat(tools): add the opt-in research_ledger tool** (#5775)
+- **feat(cli): add omc term for named Claude Code shell sessions** (#5767)
+- **feat(provider): enable and disable accounts in an account session** (#5639)
+
+### Stats
+
+- **6 PRs merged** | **6 new features** | **0 bug fixes** | **0 security/hardening improvements** | **0 other changes**
+
+# oh-my-claudecode v5.26.0: Bug Fixes and New Features
+
+## Release Notes
+
+Release with **5 new features** and **13 bug fixes** across **20 merged PRs**.
+
+### Highlights
+
+- **advisor-limit: a missing /proc is 'not recognised' (alive), not 'absent'** (#5754)
+- **feat(skills): add manual actions-audit skill** (#5756)
+- **feat(sandbox): add the sandbox provider SPI types and request checks** (#5759)
+- **feat(effect-accept): add the effect acceptance rules parser** (#5762)
+- **feat(effect-journal): add the locked effect journal** (#5761)
+
+### New Features
+
+- **advisor-limit: a missing /proc is 'not recognised' (alive), not 'absent'** (#5754)
+- **feat(skills): add manual actions-audit skill** (#5756)
+- **feat(sandbox): add the sandbox provider SPI types and request checks** (#5759)
+- **feat(effect-accept): add the effect acceptance rules parser** (#5762)
+- **feat(effect-journal): add the locked effect journal** (#5761)
+
+### Bug Fixes
+
+- **fix(omc-doctor): set NoDefaultCurrentDirectoryInExePath at the top of scripts/omc-doctor.mjs (inline, no import) and make the guard test notice it** (#5745)
+- **fix(omc-doctor): substitute ${CLAUDE_SKILL_DIR} in text printed by `guide`** (#5744)
+- **fix(shell-parse): give nested() its own here-document queue** (#5741)
+- **provider guard: decode short \u and \U ANSI-C escapes** (#5747)
+- **provider instructions: bound a symlinked chain file above the task directory to its own directory** (#5748)
+- **fix(provider-task): do not lose result_raw to the opportunistic sweep (DRAFT, ask the maintainer about the cleanup default)** (#5732)
+- **provider guard: bound the literal pid of the allowed kill form** (#5749)
+- **fix(skills): reopen the ralplan and plan review loops after an Architect BLOCK** (#5519)
+- **fix(settings-merge): keep secret-named OMC_* keys out of the --template-out file** (#5753)
+- **fix(provider-task): harden the Windows executable search before the sweep spawns git** (#5752)
+- **fix(hooks): remove the dead context-percent gate at agent spawn** (#5531)
+- **git guardrails: read the script after options that follow -c** (#5735)
+- **fix(provider): run untracked files through verifyPath in advisor input** (#5746)
+
+### Tests
+
+- **test(hooks): pin the host contract of the jev-compaction hooks module** (#5766)
+
+### Documentation
+
+- **docs(ci): add native fixtures, quality audit and CI wiring** (#5498)
+
+### Stats
+
+**20 PRs merged** | **5 new features** | **13 bug fixes**

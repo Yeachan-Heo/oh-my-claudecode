@@ -19,8 +19,22 @@ const MODULE_EXTENSIONS = new Set(['.js', '.cjs', '.mjs']);
 const DECLARATION_EXTENSION = '.d.ts';
 const RESOLVABLE_EXTENSIONS = ['.js', '.cjs', '.mjs', '.json', '.d.ts'];
 const OPTIONAL_BRIDGE_PAYLOADS = Object.freeze([
+  'bridge/channel-mcp.cjs',
+  'bridge/session-coordinator-mcp.cjs',
   'bridge/gyoshu_bridge.py',
   'bridge/run-mcp-server.sh',
+]);
+// Runtime modules that hook scripts load only when the build produced them. A clean source checkout has no new dist/
+// file until `npm run build`; when present, the closure inventories them.
+const OPTIONAL_GENERATED_PAYLOADS = new Set([
+  'dist/features/enclosing-symbol/index.js',
+  'dist/features/session-archive/hook.js',
+  'dist/features/tuner/schedule.js',
+  'dist/features/tuner/state.js',
+  'dist/hooks/beads-context/core.js',
+  'dist/lib/code-index/pointers.js',
+  'dist/lib/presence.js',
+  'dist/policy/session-drift.js',
 ]);
 
 function fail(message) {
@@ -241,6 +255,7 @@ function collectManifestEntrypoints(root) {
 
   if (existsSync(join(root, 'scripts', 'setup-claude-md.sh'))) paths.add('scripts/setup-claude-md.sh');
   if (existsSync(join(root, 'scripts', 'lib', 'config-dir.sh'))) paths.add('scripts/lib/config-dir.sh');
+  if (existsSync(join(root, 'scripts', 'research_runner.py'))) paths.add('scripts/research_runner.py');
   for (const path of OPTIONAL_BRIDGE_PAYLOADS) if (existsSync(join(root, path))) paths.add(path);
   return { paths, pluginJson };
 }
@@ -334,6 +349,8 @@ function generatedJoinPath(node, bindings) {
   }
   const rootIndex = parts.findIndex(part => part === 'dist' || part === 'bridge');
   if (rootIndex < 0) return null;
+  // The dist folder of an installed package is not a generated file of this repository.
+  if (parts.slice(0, rootIndex).includes('node_modules')) return null;
   if (parts.slice(rootIndex).some(part => part === null)) return null;
   const generatedPath = parts.slice(rootIndex).join('/');
   if (!extname(generatedPath)) return null;
@@ -450,6 +467,7 @@ function collectRuntimeClosure(root, initialPaths, standaloneBundles) {
     if (isModulePath(repoPath) || isDeclarationPath(repoPath)) {
       const references = moduleReferences(source, repoPath);
       for (const generatedPath of references.generated) {
+        if (OPTIONAL_GENERATED_PAYLOADS.has(generatedPath) && !existsSync(join(root, generatedPath))) continue;
         if (!requiredPaths.has(generatedPath)) queue.push(generatedPath);
       }
       if (!standaloneBundles.has(repoPath)) {

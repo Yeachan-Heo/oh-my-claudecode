@@ -1,4 +1,4 @@
-import { closeSync, fstatSync, fsyncSync, linkSync, mkdirSync, openSync, readFileSync, realpathSync, renameSync, statSync, unlinkSync, writeSync } from 'fs';
+import { closeSync, fstatSync, fsyncSync, linkSync, lstatSync, mkdirSync, openSync, readFileSync, realpathSync, renameSync, statSync, unlinkSync, writeSync } from 'fs';
 import { basename, dirname, join, resolve } from 'path';
 import { randomUUID } from 'crypto';
 import { spawnSync } from 'child_process';
@@ -11,6 +11,9 @@ const SQLITE_NATIVE_BINDING_REMEDIATION =
   'Run `npm rebuild better-sqlite3` in the OMC plugin directory, then restart Claude Code.';
 let Database = null;
 let sqliteBindingLoadError = null;
+// A database that fails to open for another reason; scoped to one acquisition so
+// later locks in this process still validate their sidecars.
+let openBackendError = null;
 
 function errorMessage(error) {
   return error instanceof Error ? error.message : String(error);
@@ -112,6 +115,46 @@ export function processStartIdentity(pid, timeoutMs = 3000) {
   } catch (error) {
     return error?.code === 'ESRCH' ? 'absent' : null;
   }
+}
+
+/**
+ * The start identity that the Chrome launcher and the remote runner record for a pid. On Windows it is processStartIdentity.
+ * Elsewhere it is read the way those records always were: field 22 of /proc/<pid>/stat on Linux, the ps lstart text on other
+ * Unix systems, so records written before stay valid. Null when the identity cannot be read, or the process is gone.
+ */
+export function recordedStartIdentity(pid) {
+  if (process.env.NODE_ENV === 'test' && process.env.OMC_TEST_EMERGENCY_PROCESS_START_UNKNOWN_PID === String(pid)) return null;
+  if (!Number.isSafeInteger(pid) || pid <= 0) return null;
+  if (process.platform === 'win32') {
+    const identity = processStartIdentity(pid);
+    return identity === 'absent' ? null : identity;
+  }
+  if (process.platform === 'linux') {
+    // Linux records field 22 of /proc only. ps would give date text that never equals that number, so a readable record would
+    // look like another process; an unreadable /proc entry is unknown.
+    try {
+      const stat = readFileSync(`/proc/${pid}/stat`, 'utf8');
+      // Field 22 is the start time; the fields after the command name start at its closing parenthesis.
+      return stat.slice(stat.lastIndexOf(')') + 2).split(' ')[19] || null;
+    } catch {
+      return null;
+    }
+  }
+  const ps = spawnSync('ps', ['-o', 'lstart=', '-p', String(pid)], { encoding: 'utf8' });
+  const out = ps.status === 0 ? ps.stdout.trim() : '';
+  return out === '' ? null : out;
+}
+
+/**
+ * How the process `pid` compares with the start identity `recorded` for it: 'same', 'other' (another process holds the pid now),
+ * or 'unknown' (no identity was recorded, or none can be read now, so the process is neither confirmed nor ruled out). Callers
+ * check that the pid is alive first.
+ */
+export function compareStartIdentity(pid, recorded) {
+  if (typeof recorded !== 'string' || recorded === '') return 'unknown';
+  const current = recordedStartIdentity(pid);
+  if (current === null) return 'unknown';
+  return current === recorded ? 'same' : 'other';
 }
 
 function mutationDbPath(lockPath) {
@@ -324,7 +367,7 @@ function openMutationDb(lockPath, bypassTestOverride = false, busyTimeoutMs = 20
     const dbPath = mutationDbPath(lockPath);
     for (const sidecar of [dbPath, `${dbPath}-wal`, `${dbPath}-shm`, `${dbPath}-journal`]) {
       try {
-        const stats = statSync(sidecar);
+        const stats = lstatSync(sidecar);
         if (!stats.isFile() || stats.nlink !== 1) return null;
       } catch (error) {
         if (error?.code !== 'ENOENT') return null;
@@ -342,10 +385,12 @@ function openMutationDb(lockPath, bypassTestOverride = false, busyTimeoutMs = 20
       recordFailure('contention');
       return null;
     }
-    const detail = isNativeBindingError(error)
+    const native = isNativeBindingError(error);
+    const detail = native
       ? errorMessage(error)
       : `SQLite backend initialization failed: ${errorMessage(error)}`;
-    sqliteBindingLoadError = nativeBindingDiagnostic(detail);
+    if (native) sqliteBindingLoadError = nativeBindingDiagnostic(detail);
+    else openBackendError = nativeBindingDiagnostic(detail);
     try { db?.close(); } catch {}
     return null;
   }
@@ -360,23 +405,23 @@ export function getStateFileLockDiagnostic() {
   if (process.env.NODE_ENV === 'test' && process.env.OMC_TEST_BETTER_SQLITE3_LOAD_FAILURE === '1') {
     sqliteBindingLoadError = nativeBindingDiagnostic('simulated native binding load failure');
   }
-  return sqliteBindingLoadError;
+  return sqliteBindingLoadError || openBackendError;
 }
 
 export function getStateFileLockFailureMessage() {
-  getStateFileLockDiagnostic();
+  const binding = getStateFileLockDiagnostic();
   if (lastLockFailureDetail) return lastLockFailureDetail;
   if (lastLockFailure === 'contention') {
-    return sqliteBindingLoadError
-      ? `State mutation lock contention prevented the file-lock fallback. ${sqliteBindingLoadError}`
+    return binding
+      ? `State mutation lock contention prevented the file-lock fallback. ${binding}`
       : 'State mutation lock contention prevented acquisition.';
   }
   if (lastLockFailure === 'unverifiable') {
-    return sqliteBindingLoadError
-      ? `${sqliteBindingLoadError} The file-lock fallback metadata could not be verified.`
+    return binding
+      ? `${binding} The file-lock fallback metadata could not be verified.`
       : 'State mutation lock metadata could not be verified.';
   }
-  return sqliteBindingLoadError || 'state mutation lock unavailable';
+  return binding || 'state mutation lock unavailable';
 }
 
 export function getStateFileLockFailureKind() {
@@ -547,6 +592,7 @@ export function acquireStateFileLockAtPathSync(lockPath, attempts = 50, requireE
 function acquireStateFileLockAtPathWithDeadline(lockPath, attempts, requireExclusive, bypassTestOverride, busyTimeoutMs, processProbeDeadline, operationDeadline, testHooks) {
   lastLockFailureDetail = null;
   lastLockFailure = null;
+  openBackendError = null;
   void requireExclusive;
   if (remainingOperationTimeoutMs(operationDeadline) <= 0) {
     recordFailure('contention');
@@ -556,6 +602,11 @@ function acquireStateFileLockAtPathWithDeadline(lockPath, attempts, requireExclu
   const key = canonicalKey(lockPath);
   const held = localLocks.get(key);
   if (held) {
+    if (held.depth === 0) {
+      // Retained after a deferred release: its budgets belong to the call that deferred it.
+      held.busyTimeoutMs = Number.isFinite(busyTimeoutMs) ? Math.max(0, Math.floor(busyTimeoutMs)) : 2000;
+      held.operationDeadline = operationDeadline;
+    }
     held.depth += 1;
     return held;
   }
@@ -595,7 +646,7 @@ function acquireStateFileLockAtPathWithDeadline(lockPath, attempts, requireExclu
     if (lastLockFailure === 'contention') {
       return attempts > 1 && Number(process.hrtime.bigint() - openStartedAt) / 1_000_000 < openBusyTimeoutMs ? retryAcquisition() : null;
     }
-    if (sqliteBindingLoadError) return acquireFileLock(lockPath, attempts, processProbeDeadline, operationDeadline, testHooks);
+    if (sqliteBindingLoadError || openBackendError) return acquireFileLock(lockPath, attempts, processProbeDeadline, operationDeadline, testHooks);
     if (attempts <= 1) {
       recordFailure('unverifiable');
       return null;
@@ -826,8 +877,13 @@ export function releaseStateFileLockSync(lock, operationDeadline = undefined) {
     lock.db.exec('BEGIN IMMEDIATE');
     const row = lock.db.prepare('SELECT version, pid, process_start, created_at, nonce FROM state_mutation_locks WHERE lock_key = ?').get(lock.key);
     const current = readOwner(lock.path);
-    if (!row || row.version !== 1 || !sameOwner({ pid: row.pid, processStart: row.process_start, nonce: row.nonce }, lock.owner) || !sameOwner(current === 'absent' ? null : current, lock.owner)) {
-      lock.db.exec('ROLLBACK');
+    const ownRow = Boolean(row) && row.version === 1 && sameOwner({ pid: row.pid, processStart: row.process_start, nonce: row.nonce }, lock.owner);
+    if (!ownRow || !sameOwner(current === 'absent' ? null : current, lock.owner)) {
+      // The row is ours even when the owner file was removed or replaced. Drop it,
+      // or a later acquisition in this process finds a live row and reports
+      // contention until the process exits.
+      if (ownRow) lock.db.prepare('DELETE FROM state_mutation_locks WHERE lock_key = ?').run(lock.key);
+      lock.db.exec(ownRow ? 'COMMIT' : 'ROLLBACK');
       localLocks.delete(lock.key);
       recordFailure('unverifiable', `State mutation lock release failed; owner metadata changed or disappeared: ${lock.path}`);
       console.error(`[omc-lock] state_mutation_lock_release_failed: ${lock.path}`);

@@ -20,6 +20,7 @@ NUL
 /done.json
 /farewell.txt
 benchmarks/harsh-critic/results/
+evals/results/
 benchmarks/harsh-critic/scoring/*.js
 benchmarks/harsh-critic/scoring/*.d.ts
 benchmarks/harsh-critic/scoring/*.js.map
