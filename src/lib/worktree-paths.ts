@@ -609,20 +609,6 @@ function gitRepositoryComesFromEnvironment(): boolean {
 }
 
 /**
- * True when `cwd` exists and neither it nor any ancestor holds a `.git` entry.
- *
- * Git finds a work tree by walking up to a `.git` entry, and
- * classifyGitShowToplevelStdout() already rejects a toplevel that has none, so
- * `git rev-parse --show-toplevel` cannot answer 'ok' from such a directory.
- * Returns false for a missing directory, which keeps the spawn and its error.
- */
-function hasNoGitMetadataAbove(cwd: string): boolean {
-  if (gitRepositoryComesFromEnvironment()) return false;
-  const cwdReal = canonicalizeExistingPath(cwd);
-  return cwdReal !== null && findGitMetadataDir(cwdReal) === null;
-}
-
-/**
  * True when `cwd` cannot be inside a submodule: the work tree that holds it
  * has no `.git` entry above it. `git rev-parse --show-superproject-working-tree`
  * looks for the superproject from the parent of the toplevel, so it prints
@@ -743,15 +729,10 @@ export function probeGitTopLevel(cwd: string): GitTopLevelProbe {
   // process. A render scope (HUD render or aggregate state read) is
   // intentionally limited to one invocation.
   let result: GitTopLevelProbe;
-  if (!gitShowToplevelProbeForTests && hasNoGitMetadataAbove(cwd)) {
-    // Read from disk on every call, so this is a fresh answer, not a cached one.
-    result = { status: 'not_a_repository' };
-  } else {
-    try {
-      result = classifyGitShowToplevelStdout(runGitShowToplevel(cwd), cwd);
-    } catch (error) {
-      result = classifyGitShowToplevelError(error);
-    }
+  try {
+    result = classifyGitShowToplevelStdout(runGitShowToplevel(cwd), cwd);
+  } catch (error) {
+    result = classifyGitShowToplevelError(error);
   }
   if (scope && scopeKey) {
     scope.gitTopLevelProbes.set(scopeKey, result);

@@ -27,7 +27,7 @@ const tempBase = realpathSync(tmpdir());
 const tempIsOutsideAnyRepository = findGitMetadataDir(tempBase) === null;
 
 describe.skipIf(!tempIsOutsideAnyRepository)(
-  "git probes are skipped when no .git entry can answer them",
+  "the superproject probe is skipped when no .git entry can answer it",
   () => {
     let root: string;
     let savedGitDir: string | undefined;
@@ -52,13 +52,34 @@ describe.skipIf(!tempIsOutsideAnyRepository)(
       rmSync(root, { recursive: true, force: true });
     });
 
-    it("reports not_a_repository for a directory outside any repository without running git", () => {
-      expect(probeGitTopLevel(root)).toEqual({ status: "not_a_repository" });
+    it("skips only the superproject probe for a directory outside any repository", () => {
+      mockedExecFileSync.mockImplementation(() => {
+        throw Object.assign(new Error("not a repository"), {
+          status: 128,
+          stderr: "fatal: not a git repository (or any of the parent directories): .git",
+        });
+      });
+
       expect(getWorktreeRoot(root)).toBeNull();
-      expect(mockedExecFileSync).not.toHaveBeenCalled();
+      const calls = gitArgsOfCalls();
+      expect(calls).toHaveLength(1);
+      expect(calls[0]).toContain("--show-toplevel");
     });
 
-    it("still runs git when GIT_DIR names the repository", () => {
+    it("still fails closed outside any repository when git cannot run", () => {
+      mockedExecFileSync.mockImplementation(() => {
+        throw Object.assign(new Error("spawn git ENOENT"), {
+          code: "ENOENT",
+          syscall: "spawn git",
+          path: "git",
+        });
+      });
+
+      expect(probeGitTopLevel(root)).toEqual({ status: "git_missing" });
+      expect(mockedExecFileSync).toHaveBeenCalledTimes(1);
+    });
+
+    it("still runs the superproject probe when GIT_DIR names the repository", () => {
       process.env.GIT_DIR = join(root, "elsewhere.git");
       mockedExecFileSync.mockImplementation(() => {
         throw Object.assign(new Error("not a repository"), {
@@ -67,17 +88,8 @@ describe.skipIf(!tempIsOutsideAnyRepository)(
         });
       });
 
-      expect(probeGitTopLevel(root)).toEqual({ status: "not_a_repository" });
-      expect(mockedExecFileSync).toHaveBeenCalledTimes(1);
-    });
-
-    it("still runs git for a directory that does not exist", () => {
-      mockedExecFileSync.mockImplementation(() => {
-        throw Object.assign(new Error("spawn git ENOENT"), { code: "ENOENT" });
-      });
-
-      expect(probeGitTopLevel(join(root, "missing")).status).not.toBe("ok");
-      expect(mockedExecFileSync).toHaveBeenCalledTimes(1);
+      expect(getWorktreeRoot(root)).toBeNull();
+      expect(gitArgsOfCalls().some((args) => args.includes(SUPERPROJECT_FLAG))).toBe(true);
     });
 
     it("skips the superproject probe for a repository with no repository above it", () => {
