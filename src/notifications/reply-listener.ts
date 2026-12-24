@@ -2571,7 +2571,7 @@ export async function pollTelegram(
 
       // Captured only from the configured chat, the only chat the listener is authorized for on Telegram
       if (String(msg.chat.id) === config.telegramChatId) {
-        noteFollowThroughText("tg", String(msg.chat.id), String(msg.message_id), String(msg.from?.id ?? ""), msg.text ?? "", log);
+        noteFollowThroughText("tg", String(msg.chat.id), String(msg.message_id), String(msg.from?.id ?? ""), msg.text ?? (channelMediaEnabled() ? msg.caption : undefined) ?? "", log);
       }
       // An album is one update per photo, all with one media_group_id. The first update of the album handles it all.
       const albumId: string | undefined = channelMediaEnabled() ? msg.media_group_id : undefined;
@@ -3819,21 +3819,21 @@ async function handleFeishuMessage(
   state: ReplyListenerState,
   rateLimiter: RateLimiter,
 ): Promise<void> {
-  if (await routeFeishuMessage(msg, config, target)) return;
-
   const senderId = msg.sender?.id;
-  if (!senderId || !(config.authorizedFeishuOpenIds ?? []).includes(senderId)) {
-    return;
+  const authorized = !!senderId && (config.authorizedFeishuOpenIds ?? []).includes(senderId);
+  // Captured before the routes, as on the other platforms: a routed message is handled there and goes no further
+  if (authorized) {
+    noteFollowThroughText(
+      "lk",
+      msg.chat_id,
+      msg.message_id,
+      senderId,
+      msg.msg_type === "text" ? (parseFeishuText(msg.body?.content) ?? "") : "",
+      log,
+    );
   }
-
-  noteFollowThroughText(
-    "lk",
-    msg.chat_id,
-    msg.message_id,
-    senderId,
-    msg.msg_type === "text" ? (parseFeishuText(msg.body?.content) ?? "") : "",
-    log,
-  );
+  if (await routeFeishuMessage(msg, config, target)) return;
+  if (!authorized) return;
 
   // Only messages that mention the bot are taken (see pollFeishu); a mention of another person does not count
   if (!mentionsOpenId(msg.mentions, await botOpenIdOf(target))) {

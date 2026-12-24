@@ -170,6 +170,7 @@ beforeEach(() => {
 
 afterEach(() => {
   delete process.env.OMC_FOLLOW_THROUGH;
+  delete process.env.OMC_REPLY_ROUTES;
   vi.unstubAllGlobals();
 });
 
@@ -251,6 +252,56 @@ describe("follow-through capture in the reply listener", () => {
     expect(inboxRows().slice(before).map((row) => [row.channel, row.chat, row.messageId, row.senderId])).toEqual([
       ["lk", "oc_1", "om_plain", "ou_alice"],
       ["lk", "oc_1", "om_mention", "ou_alice"],
+    ]);
+  });
+
+  it("stores a Feishu message that a chat route takes", async () => {
+    clearFeishuTokenCache();
+    process.env.OMC_REPLY_ROUTES = "1";
+    const before = inboxRows().length;
+    const item = (messageId: string, mentions: unknown[]) => ({
+      message_id: messageId,
+      msg_type: "text",
+      create_time: "1000500",
+      chat_id: "oc_1",
+      sender: { id: "ou_alice", id_type: "open_id", sender_type: "user" },
+      body: { content: JSON.stringify({ text: "wyślę raport" }) },
+      mentions,
+    });
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: string | URL) => {
+        if (String(input).includes("/open-apis/auth/v3/tenant_access_token/internal")) {
+          return jsonResponse({ code: 0, msg: "ok", tenant_access_token: "t-1", expire: 7200 });
+        }
+        const items = [item("om_routed", [])];
+        return jsonResponse({ code: 0, msg: "success", data: { has_more: false, items } });
+      }),
+    );
+    const config = daemonConfig({
+      authorizedFeishuOpenIds: ["ou_alice"],
+      feishuAppId: "cli_test",
+      feishuAppSecret: "secret_test",
+      feishuChatId: "oc_1",
+      feishuDomain: "feishu",
+      routes: [{
+        platform: "feishu",
+        appId: "cli_test",
+        chat: "oc_1",
+        target: { pane: "%5" },
+        scope: "chat",
+        allowFrom: ["ou_alice"],
+        activation: "mention",
+        mentionPatterns: [],
+        historyLimit: 10,
+        maxInjectChars: 500,
+        visibleReplies: "auto",
+      }],
+    });
+    const state: ReplyListenerState = { ...daemonState(), feishuLastCreateTimeMs: 1_000_000, feishuLastMessageIds: [] };
+    await pollFeishu(config, state, rateLimiter);
+    expect(inboxRows().slice(before).map((row) => [row.channel, row.chat, row.messageId, row.senderId])).toEqual([
+      ["lk", "oc_1", "om_routed", "ou_alice"],
     ]);
   });
 

@@ -246,7 +246,7 @@ describe('role Bash guard (pre-tool-enforcer.mjs)', () => {
   });
 
   it('deny: refuses the tools that always write, for the read-only profile only', () => {
-    for (const tool of ['apply_patch', 'apply_patch_undo', 'text_edit', 'edit_file', 'store_add', 'github_publish', 'message_channel']) {
+    for (const tool of ['apply_patch', 'apply_patch_undo', 'text_edit', 'edit_file', 'store_add', 'github_publish', 'message_channel', 'room_send', 'telegram_send_file', 'ha_call_service']) {
       expect(verdictOf(callTool(`mcp__t__${tool}`, {}, EXPLORE)), tool).toBe('deny');
       expect(verdictOf(callTool(`mcp__plugin_oh-my-claudecode_t__${tool}`, {}, EXPLORE)), tool).toBe('deny');
       expect(verdictOf(callTool(`mcp__t__${tool}`, {}, SCIENTIST)), tool).toBe('allow');
