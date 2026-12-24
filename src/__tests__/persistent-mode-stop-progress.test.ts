@@ -5,7 +5,6 @@ import * as fs from "fs";
 import * as os from "os";
 import * as path from "path";
 import { pathToFileURL } from "url";
-// @ts-expect-error the hook helper module has no type declarations
 import { resolveOmcStateRoot } from "../../scripts/lib/state-root.mjs";
 import { recordSessionPlanId } from "../ultragoal/artifacts.js";
 
@@ -497,6 +496,48 @@ describe("persistent-mode Stop background wait and context output", () => {
     expect(o.decision).toBe("block");
     expect(o.reason).toBeUndefined();
     expect(String((o.hookSpecificOutput as Record<string, unknown>).additionalContext ?? "")).toMatch(/^\[ULTRAGOAL: BLOCKED\] 7 Stop blocks without progress/);
+  });
+});
+
+describe("persistent-mode Stop finalize gate on the ultragoal release paths", () => {
+  it("a completion claim on the reinforcement-ceiling release is checked by the finalize gate and blocks", async () => {
+    const sid = "finalize-ceiling-release";
+    fs.mkdirSync(path.join(PROJECT, ".claude"), { recursive: true });
+    fs.writeFileSync(path.join(PROJECT, ".claude", "omc.jsonc"), JSON.stringify({ finalize: { commands: [{ name: "unit", run: "true", lane: "unit" }] } }));
+    await writeState(sid, { reinforcement_count: 1, max_reinforcements: 1 });
+    const r = runHook({ OMC_FINALIZE: "1" }, sid, { last_assistant_message: "all done" });
+    expect(r.status).toBe(0);
+    const out = json(r);
+    expect(out.decision).toBe("block");
+    expect(String(out.reason)).toMatch(/\[OMC FINALIZE\]/);
+  });
+
+  it("a finalize block on the step-limit release is the Stop's block, with no Stop released text", async () => {
+    const sid = "finalize-step-limit-block";
+    fs.mkdirSync(path.join(PROJECT, ".claude"), { recursive: true });
+    fs.writeFileSync(path.join(PROJECT, ".claude", "omc.jsonc"), JSON.stringify({ finalize: { commands: [{ name: "unit", run: "true", lane: "unit" }] } }));
+    await writeState(sid, { reinforcement_count: 1, max_reinforcements: 1 });
+    const out = json(runHook({ OMC_FINALIZE: "1", OMC_JEV_STOP_PROGRESS: "1" }, sid, { last_assistant_message: "all done" }));
+    expect(out.decision).toBe("block");
+    expect(String(out.reason)).toMatch(/\[OMC FINALIZE\]/);
+    expect(String(out.reason)).not.toMatch(/Stop released/);
+    const gate = JSON.parse(fs.readFileSync(path.join(await stateRoot(), "state", "sessions", sid, "finalize-gate.json"), "utf8"));
+    expect(gate.blocks).toBe(1);
+  });
+});
+
+describe("persistent-mode Stop finalize gate in a session without ultragoal", () => {
+  it("blocks a completion claim of an armed session and counts the block in finalize-gate.json", async () => {
+    const sid = "finalize-plain-count";
+    fs.mkdirSync(path.join(PROJECT, ".claude"), { recursive: true });
+    fs.writeFileSync(path.join(PROJECT, ".claude", "omc.jsonc"), JSON.stringify({ finalize: { commands: [{ name: "unit", run: "true", lane: "unit" }] } }));
+    const dir = path.join(await stateRoot(), "state", "sessions", sid);
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(path.join(dir, "finalize-required.json"), "{}\n");
+    const out = json(runHook({ OMC_FINALIZE: "1" }, sid, { last_assistant_message: "all done" }));
+    expect(out.decision).toBe("block");
+    expect(String(out.reason)).toMatch(/\[OMC FINALIZE\]/);
+    expect(JSON.parse(fs.readFileSync(path.join(dir, "finalize-gate.json"), "utf8")).blocks).toBe(1);
   });
 });
 

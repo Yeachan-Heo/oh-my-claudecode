@@ -1,5 +1,7 @@
 import { describe, it, expect, vi, afterEach } from "vitest";
-import { readFileSync } from "fs";
+import { execFileSync } from "child_process";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "fs";
+import { tmpdir } from "os";
 import { join } from "path";
 import {
   sanitizeName,
@@ -960,6 +962,28 @@ describe("getDefaultShell", () => {
 });
 
 describe("buildWorkerStartCommand", () => {
+  it.skipIf(process.platform === "win32")("exports the CLI home of a role after an rc file that exports another CODEX_HOME, so the role's account wins", () => {
+    const home = mkdtempSync(join(tmpdir(), "omc-worker-rc-"));
+    try {
+      writeFileSync(join(home, ".bashrc"), 'export CODEX_HOME="/home/tester/.codex-other"\n');
+      vi.stubEnv("HOME", home);
+      vi.stubEnv("SHELL", "/bin/bash");
+      const cmd = buildWorkerStartCommand({
+        teamName: "t",
+        workerName: "w",
+        envVars: { CODEX_HOME: "/home/tester/.codex-2" },
+        cwd: home,
+        launchBinary: "/bin/sh",
+        launchArgs: ["-c", 'printf "%s" "$CODEX_HOME"'],
+      });
+
+      const out = execFileSync("/bin/sh", ["-c", cmd], { encoding: "utf8", env: process.env });
+      expect(out.trim().split("\n").pop()).toBe("/home/tester/.codex-2");
+    } finally {
+      rmSync(home, { recursive: true, force: true });
+    }
+  });
+
   it("throws when deprecated launchCmd is used (security: C2)", () => {
     vi.spyOn(process, "platform", "get").mockReturnValue("linux");
     vi.stubEnv("SHELL", "/bin/zsh");

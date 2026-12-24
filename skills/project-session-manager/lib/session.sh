@@ -170,7 +170,14 @@ psm_session_count() {
 psm_write_session_metadata() {
     local worktree_path="$1"
     local session_json="$2"
+    local dest="${worktree_path}/.psm-session.json"
+    local tmp
 
+    # A link to a directory is refused like a directory; psm_write_worktree_file alone would replace the link.
+    if [[ -L "$dest" && -d "$dest" ]]; then
+        echo "error|${dest} is a directory" >&2
+        return 3
+    fi
     psm_write_worktree_file "$worktree_path" ".psm-session.json" echo "$session_json"
 }
 
