@@ -1,0 +1,9 @@
+Claude Code
+⏺ All checks pass. The parser change is done.
+────────────────────────────────────────
+❯ 
+────────────────────────────────────────
+[OMC#4.9.0] | ctx 31% | 5h 40% | wk 22%
+⏵⏵ accept edits on (shift+tab to cycle)
+  model: sonnet · branch: scal/pr-5933
+  session: parser-fix · tasks 5 of 5
