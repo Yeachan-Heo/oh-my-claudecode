@@ -22,7 +22,7 @@ import { registerStandaloneShutdownHandlers } from './standalone-shutdown.js';
 import { cleanupOwnedBridgeSessions } from '../tools/python-repl/bridge-manager.js';
 import { terminateActiveGhProcesses } from '../lib/gh-process.js';
 import { stopAllResearchRunners } from '../lib/research-runner.js';
-import { allTools, buildAllTools, buildListToolsResponse, builtinToolNames, getEnabledTools, type ToolDef } from './tool-registry.js';
+import { allTools, buildAllTools, builtinToolNames, getEnabledTools, type ToolDef } from './tool-registry.js';
 import { closeLspOnShutdown } from '../tools/lsp/shutdown.js';
 import { shutdownDebugSessions } from '../tools/debug/session.js';
 import { optInInstructions } from '../tools/opt-in-tools.js';
