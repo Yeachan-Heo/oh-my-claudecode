@@ -8,7 +8,6 @@ import { describe, expect, it } from 'vitest';
 import { mkdtempSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync, existsSync } from 'fs';
 import { execFileSync, spawn } from 'child_process';
 import { dirname, join } from 'path';
-import { execFileSync } from 'child_process';
 import { tmpdir } from 'os';
 import { fileURLToPath, URL } from 'url';
 import { once } from 'events';

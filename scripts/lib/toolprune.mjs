@@ -391,7 +391,7 @@ export function restoreTools(projectDirs) {
     unrecorded.push(...result.unrecorded);
     legacy.push(...result.legacy);
   }
-  return { ok: true, removed, unrecorded, legacy };
+  return { ok: true, removed, unrecorded: [...new Set(unrecorded)], legacy: [...new Set(legacy)] };
 }
 
 function restoreToolsIn(projectDir) {

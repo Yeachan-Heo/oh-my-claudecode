@@ -673,9 +673,12 @@ describe('Builtin Skills', () => {
         'workflow-profile-runtime.mjs',
         'workflow-stage-prompts.mjs',
       ].map((name) => `templates/hooks/lib/${name}`);
+      // Retired templates keep their tagged history in the index after the file is removed from the tree.
+      const retiredHookPaths = ['templates/hooks/workflow-drift-guard.mjs'];
       const expectedNodeHookPaths = [
         ...collectNodeHookPaths(join(originalCwd, 'templates', 'hooks')),
         ...retiredHookLibPaths,
+        ...retiredHookPaths,
       ].sort();
       const indexedHashes = fingerprintIndex.payloads.flatMap(({ fingerprints, workingTree }) => [
         ...fingerprints.map(({ sha256 }) => sha256),
