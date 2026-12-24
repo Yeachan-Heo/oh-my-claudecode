@@ -16,10 +16,10 @@ import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSy
 import { basename, dirname, extname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { atomicWriteFileSync, withStateFileLockSync } from './atomic-write.mjs';
 import { bashWriteTargets, anyPathJudge } from './bash-write-targets.mjs';
-import { resolveTddRulesRoot } from './state-root.mjs';
 import { patchTargetsOf, patchWrittenTargetsOf, patchWriterRoot } from './patch-targets.mjs';
 import { maskSecretLiterals } from './secret-mask.mjs';
 import { tokenizeBash, wordValue } from './shell-parse.mjs';
+import { resolveTddRulesRoot } from './state-root.mjs';
 
 export const TDD_STATE_NAME = 'tdd-guard';
 export const TDD_STATE_FILE = 'tdd-guard.json';
@@ -164,6 +164,27 @@ export function bashWriteRels(command, cwd, { contentOnly = false } = {}) {
 // The hardening keeps every path a command names, the metadata changes too: chmod, touch and the other metadata commands change the guard files as well.
 const hardeningJudge = { ...anyPathJudge, keep: () => true };
 
+// The judge of the file edit claims (OMC_FILE_LOCKS=1): the hardening's paths, with the file that a copy or move writes into a directory named after
+// its source, and no claim of the directory of an archive extraction (bash-write-targets.mjs, namesEntries).
+const claimJudge = {
+  ...hardeningJudge,
+  namesEntries: true,
+  isDirectory: (path) => {
+    try { return statSync(path).isDirectory(); } catch { return false; }
+  },
+  exists: (path) => {
+    try { statSync(path); return true; } catch { return false; }
+  },
+};
+
+/** The paths a Bash command claims for the file edit claims, as `{what, path}`; the unread ones are not listed. */
+export function absoluteClaimTargets(data, cwd) {
+  if (typeof cwd !== 'string') return [];
+  const command = data?.tool_input?.command ?? data?.toolInput?.command;
+  if (typeof command !== 'string' || command.trim() === '') return [];
+  return bashWriteTargets(tokenizeBash(command), { cwd, judge: claimJudge }).filter((t) => !t.unread).map((t) => ({ what: t.what, path: t.path }));
+}
+
 /**
  * The writes of a write tool call (isTddWriteCall) or a Bash command, whatever their place, as `{what, path}`: `what` is the
  * command the scanner found (the tool name for a write tool), `path` an absolute path. The Bash targets the scanner cannot read to its end are not
@@ -242,7 +263,7 @@ function globMayNameGuard(path, rulesRoot, stateRoot) {
 
 // The rules of the guard: <rules root>/tdd-guard/rules.json (the rules root: resolveTddRulesRoot), read by every decision. A field the file
 // has replaces the default field of the same name. testPaths, ignore: globs over the path relative to the project ('/' separated; `*` is one segment, `**` any number).
-// While testPaths holds every default glob, the built-in detection (isBuiltinTestPath) applies too: it also knows Tests/, androidTest/,
+// While testPaths holds every default glob, the built-in detection (isDefaultTestPath) applies too: it also knows Tests/, androidTest/,
 // *.Tests project directories, FooTest.java and the other JVM, .NET, PHP and Swift names, conftest.py and the test setup files.
 // sourceExt: the extensions of the guarded source files.
 export const DEFAULT_TDD_RULES = Object.freeze({

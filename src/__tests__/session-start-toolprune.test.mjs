@@ -5,7 +5,7 @@
 
 import { describe, it, expect } from 'vitest';
 import { execFileSync, spawnSync } from 'child_process';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync, existsSync } from 'fs';
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync, existsSync } from 'fs';
 import { tmpdir } from 'os';
 import { dirname, join } from 'path';
 import { fileURLToPath } from 'url';
@@ -66,6 +66,9 @@ function runSessionStart(fixture, env) {
     CLAUDE_CONFIG_DIR: claudeDir,
     OMC_STATE_DIR: join(sandbox, 'state'),
     OMC_NOTIFY: '0',
+    // No registry fetch and no detached children: these cases test the hook itself.
+    OMC_UPDATE_REGISTRY_BASE: 'http://127.0.0.1:9',
+    OMC_HOOK_BACKGROUND_CHILD: '1',
     ...env,
   });
   const result = spawnSync(process.execPath, [SCRIPT_PATH], {
@@ -77,11 +80,15 @@ function runSessionStart(fixture, env) {
   });
   expect(result.status, `stderr: ${result.stderr}`).toBe(0);
   const settingsPath = join(projectDir, '.claude', 'settings.local.json');
-  const statePath = join(projectDir, '.omc', 'state', 'toolprune.json');
+  // The ownership record lies under the state root of the hook, in a file named by the hash of the project path.
+  const stateDir = join(sandbox, 'state');
+  const record = existsSync(stateDir)
+    ? readdirSync(stateDir, { recursive: true }).map(String).find((name) => /[\\/]toolprune[\\/][0-9a-f]{64}\.json$/.test(name))
+    : undefined;
   return {
     context: String(JSON.parse(result.stdout.trim()).hookSpecificOutput?.additionalContext ?? ''),
     settings: existsSync(settingsPath) ? JSON.parse(readFileSync(settingsPath, 'utf8')) : null,
-    state: existsSync(statePath) ? JSON.parse(readFileSync(statePath, 'utf8')) : null,
+    state: record ? JSON.parse(readFileSync(join(stateDir, record), 'utf8')) : null,
   };
 }
 
@@ -89,7 +96,7 @@ function withFixture(fixture, fn) {
   try {
     return fn(fixture);
   } finally {
-    rmSync(fixture.sandbox, { recursive: true, force: true });
+    rmSync(fixture.sandbox, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   }
 }
 

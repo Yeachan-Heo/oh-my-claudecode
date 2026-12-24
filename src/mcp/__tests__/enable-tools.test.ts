@@ -110,6 +110,7 @@ const BUDGET_BYTES: Record<string, number> = {
   'sandbox-run': 2400,
   review: 3000,
   secrets: 1100,
+  tts: 1400,
 };
 
 let savedHome: string | undefined;

@@ -1922,6 +1922,12 @@ async function main() {
       } catch { /* never breaks the hook */ }
     }
 
+    // Research gate (OMC_RESEARCH_GATE=1): the research_* tools refresh the marker that the Stop hook reads.
+    if (process.env.OMC_RESEARCH_GATE === '1') {
+      const { syncResearchGateMarker } = await import(pathToFileURL(join(__dirname, 'lib', 'research-gate.mjs')).href);
+      await syncResearchGateMarker(directory, data.session_id || data.sessionId, toolName, toolInput);
+    }
+
     // Update session statistics. The project is kept only for the tool pruning proposal (OMC_TOOLPRUNE=propose|apply).
     const toolCount = updateStats(toolName, sessionId, toolPruneMode() === 'off' ? undefined : toolPruneProjectKey(directory));
 
@@ -1976,13 +1982,13 @@ async function main() {
         const isTaskOutputTool = /^taskoutput$/i.test(toolName);
         const isReadTool = /^read$/i.test(toolName);
         let edit = [];
-        const rules = async () => readTddRules(await resolveTddRulesRoot(directory)).rules;
         let fields = [];
+        const rules = async () => readTddRules(await resolveTddRulesRoot(directory)).rules;
         let backgroundLaunch = null;
         let backgroundResult = null;
         let backgroundRead = null;
         if (isBashTool) {
-          // A protected secret's command runs under `omc secret proxy ... -- bash -c '<command>'`: the test is the inner command.
+          // A protected secret's command runs under `omc secret proxy ... -- bash -c '<command>'`: the writes and the test are the inner command's.
           const command = unwrapSecretProxy(typeof toolInput.command === 'string' ? toolInput.command : '');
           edit = tddFieldsOfBashWrite(command, directory, await rules());
           if (isBackgroundToolInvocation(toolInput) || typeof rawResponse?.backgroundTaskId === 'string') {

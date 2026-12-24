@@ -952,6 +952,54 @@ function buildSessionStartAdditionalContext(messages) {
 // Notepad Support
 // ============================================================================
 
+// `omc operate` finds the session behind a tmux pane through this marker. The same marker is written by
+// scripts/session-start.mjs; a standalone install gets it from this template. Only file writes: no process starts here.
+const SESSION_STARTED_MARKER_FILE = 'session-started.json';
+const SAFE_SESSION_ID_PATTERN = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,255}$/;
+const TMUX_PANE_PATTERN = /^%\d+$/;
+const LINUX_BOOT_ID_PATH = '/proc/sys/kernel/random/boot_id';
+
+function readLinuxBootId() {
+  try {
+    const bootId = readFileSync(LINUX_BOOT_ID_PATH, 'utf-8').trim();
+    return bootId || undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/** The tmux server socket from $TMUX (`<socket>,<server pid>,<session index>`), or null when it is not an absolute path. */
+function tmuxSocketFromEnv(value) {
+  const socket = String(value ?? '').split(',')[0] ?? '';
+  return socket.startsWith('/') && !/[\u0000-\u001f\u007f]/.test(socket) ? socket : null;
+}
+
+function writeSessionStartedMarker(omcRoot, directory, sessionId, transcriptPath) {
+  if (!sessionId || !SAFE_SESSION_ID_PATTERN.test(sessionId)) return;
+  try {
+    const dir = join(omcRoot, 'state', 'sessions', sessionId);
+    mkdirSync(dir, { recursive: true });
+    const tmuxPane = process.env.TMUX_PANE ?? '';
+    const tmuxSocket = tmuxSocketFromEnv(process.env.TMUX);
+    writeFileSync(
+      join(dir, SESSION_STARTED_MARKER_FILE),
+      JSON.stringify({
+        session_id: sessionId,
+        started_at: new Date().toISOString(),
+        cwd: directory,
+        pid: process.pid,
+        boot_id: readLinuxBootId(),
+        ...(typeof transcriptPath === 'string' && transcriptPath ? { transcript_path: transcriptPath } : {}),
+        // A pane id repeats across tmux servers, so the pane is recorded with the server socket it lives on.
+        ...(TMUX_PANE_PATTERN.test(tmuxPane) && tmuxSocket ? { tmux_pane: tmuxPane, tmux_socket: tmuxSocket } : {}),
+      }, null, 2),
+      { encoding: 'utf-8', mode: 0o600 },
+    );
+  } catch {
+    // Best-effort only; SessionStart must remain non-blocking.
+  }
+}
+
 const NOTEPAD_FILENAME = 'notepad.md';
 const PRIORITY_HEADER = '## Priority Context';
 const WORKING_MEMORY_HEADER = '## Working Memory';
@@ -1111,6 +1159,7 @@ async function main() {
     }
     const sessionId = data.sessionId || data.session_id || data.sessionid || '';
     const omcRoot = await resolveOmcStateRoot(directory);
+    writeSessionStartedMarker(omcRoot, directory, sessionId, data.transcript_path);
     await purgeLegacyToolFailureState(omcRoot);
     deferToolFailureCleanupStabilization(omcRoot);
     if (process.env.CLAUDE_PLUGIN_ROOT) {

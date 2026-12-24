@@ -22,6 +22,7 @@ This guide covers migrations from v4.x onward. Find your current version below.
 - [v5.9.0: Team MCP Runtime Deprecation (CLI-Only)](#v590-team-mcp-runtime-deprecation-cli-only)
 - [v5.9.0: Native Team Worktree Mode (Opt-In)](#v590-native-team-worktree-mode-opt-in)
 - [v5.9.0: Git-less State Root Recovery](#v590-git-less-state-root-recovery)
+- [v5.9.0: Team State Root Is the Repository Root](#v590-team-state-root-is-the-repository-root)
 
 ---
 
@@ -399,6 +400,12 @@ omc team api list-tasks --input '{"team_name":"review-auth-flow"}' --json
 ```
 
 ---
+
+## v5.9.0: Team State Root Is the Repository Root
+
+A team started from a subdirectory of a git repository now keeps its state, identity and name lookup at the repository root (`<repo>/.omc/state/team/<team-name>`). Its panels still start in the subdirectory it was started from, and its worker worktrees live at `<repo>/.omc/team/<team-name>/worktrees`.
+
+A team started from a subdirectory before this update is not found after it. Its state stays in `<subdirectory>/.omc/state/team/<team-name>` and its panels keep running, so shut it down before the update: the previous version finds it only when `omc team shutdown <team-name> --force` runs from that same subdirectory. No migration is provided. The exception is a team whose state root is set with `OMC_STATE_DIR` or a `.omc-workspace` layout: the state root does not change there, so such a team keeps working. A team started inside a git submodule is not affected: its state already sat at the superproject root, so it is found after the update.
 
 ## v5.9.0: Native Team Worktree Mode (Opt-In)
 

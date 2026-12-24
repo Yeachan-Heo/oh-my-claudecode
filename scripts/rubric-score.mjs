@@ -39,8 +39,32 @@ export class RubricChangedError extends Error {
   }
 }
 
+const isPlainObject = (value) => value !== null && typeof value === 'object' && !Array.isArray(value);
+const isNonEmptyText = (value) => typeof value === 'string' && value.trim() !== '';
+const isPositiveWeight = (value) => Number.isFinite(value) && value > 0;
+
+function isWellFormedProfile(profile) {
+  return (
+    isPlainObject(profile) &&
+    Array.isArray(profile.criteria) &&
+    profile.criteria.length > 0 &&
+    profile.criteria.every(
+      (criterion) => isPlainObject(criterion) && isNonEmptyText(criterion.name) && isPositiveWeight(criterion.weight),
+    )
+  );
+}
+
 export function loadRubrics() {
-  return JSON.parse(readFileSync(RUBRICS_FILE, 'utf8'));
+  const rubrics = JSON.parse(readFileSync(RUBRICS_FILE, 'utf8'));
+  const profiles = rubrics?.profiles;
+  const wellFormed =
+    isPlainObject(profiles) &&
+    Object.keys(profiles).length > 0 &&
+    Number.isFinite(rubrics.criterionMinimum) &&
+    Number.isFinite(rubrics.aggregateTarget) &&
+    Object.values(profiles).every(isWellFormedProfile);
+  if (!wellFormed) throw new Error(`malformed rubric config: ${RUBRICS_FILE}`);
+  return rubrics;
 }
 
 export function profileRubric(profile, rubrics = loadRubrics()) {
@@ -97,15 +121,21 @@ export function freezeRubric(runDir, rubric) {
   const body = `${JSON.stringify(canonical(rubric), null, 2)}\n`;
   const sha256 = createHash('sha256').update(body).digest('hex');
   const lockPath = join(runDir, 'rubric.lock');
-  if (existsSync(lockPath)) {
+  const rubricPath = join(runDir, 'rubric.json');
+  mkdirSync(runDir, { recursive: true });
+  let created = true;
+  try {
+    // The lock is claimed before the rubric file is written, so only the call that wins it writes rubric.json.
+    writeFileSync(lockPath, `${JSON.stringify({ sha256 })}\n`, { flag: 'wx' });
+  } catch (error) {
+    if (error.code !== 'EEXIST') throw error;
+    created = false;
     const baseline = JSON.parse(readFileSync(lockPath, 'utf8')).sha256;
     if (baseline !== sha256) throw new RubricChangedError(runDir);
-    return { sha256, created: false };
   }
-  mkdirSync(runDir, { recursive: true });
-  writeFileSync(join(runDir, 'rubric.json'), body);
-  writeFileSync(lockPath, `${JSON.stringify({ sha256 })}\n`, { flag: 'wx' });
-  return { sha256, created: true };
+  // A matching lock names this same body, so a missing rubric file left by an interrupted first call is restored here.
+  if (created || !existsSync(rubricPath)) writeFileSync(rubricPath, body);
+  return { sha256, created };
 }
 
 function fail(code, message) {
@@ -131,10 +161,16 @@ function runCli(argv) {
   } catch {
     return fail(2, 'scores must be a JSON array');
   }
+  let rubrics;
+  try {
+    rubrics = loadRubrics();
+  } catch (error) {
+    return fail(1, `rubric config unreadable: ${error.message}`);
+  }
   let rubric;
   let result;
   try {
-    rubric = profileRubric(values.profile);
+    rubric = profileRubric(values.profile, rubrics);
     result = scoreRubric(rubric, scores);
   } catch (error) {
     return fail(2, error.message);
