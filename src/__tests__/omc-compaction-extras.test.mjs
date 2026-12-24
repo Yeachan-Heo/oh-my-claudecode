@@ -293,6 +293,14 @@ describe('the own threshold saves the facts before a compaction (OMC_MEMORY_FLUS
     expect(flushRecords(fake)).toMatchObject([{ result: 'unanswered', reason: 'model blocked' }]);
   });
 
+  it('asks nothing and writes nothing for an off-record session', async () => {
+    const fake = fakeDollar({ env: { ...ON, OMC_OFF_RECORD: '1' }, messages: withRows([]), usage: usageAt(96500) });
+    fake.files.set(`${STATE}/off-record/${SESSION}`, '');
+    await turn(hooksWith(), fake);
+    await memoryFlushForTests.settled();
+    expect([fake.calls.fork.length, fake.files.has(FILE), flushRecords(fake)]).toEqual([0, false, []]);
+  });
+
   it('shadow asks nothing and writes no file, only a record', async () => {
     const fake = fakeDollar({ env: { ...ON, OMC_MEMORY_FLUSH: 'shadow' }, messages: withRows([]), usage: usageAt(96500) });
     await turn(hooksWith(), fake);
