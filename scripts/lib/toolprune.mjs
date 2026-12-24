@@ -11,6 +11,8 @@
 
 import { mkdirSync, readFileSync, readlinkSync, realpathSync, renameSync, rmSync, statSync, writeFileSync, existsSync, unlinkSync } from 'fs';
 import { createHash } from 'crypto';
+import { execFileSync } from 'child_process';
+import { homedir } from 'os';
 import { dirname, join, resolve } from 'path';
 import { getClaudeConfigDir } from './config-dir.mjs';
 import { anchoredOmcRootSync, projectOwnOmcStatePath } from './state-root.mjs';
@@ -82,6 +84,52 @@ export function toolPruneRecordPath(projectDir) {
   return join(anchoredOmcRootSync(projectDir) ?? join(projectDir, '.omc'), 'state', 'toolprune', `${key}.json`);
 }
 
+function realpathOr(path) {
+  try {
+    return realpathSync(path);
+  } catch {
+    return path;
+  }
+}
+
+// The nearest ancestor with a .omc-workspace file, stopping before the home directory.
+function workspaceRootOf(start) {
+  const home = resolve(homedir());
+  let cursor = start;
+  while (cursor !== home) {
+    if (existsSync(join(cursor, '.omc-workspace'))) return cursor;
+    const parent = dirname(cursor);
+    if (parent === cursor) return null;
+    cursor = parent;
+  }
+  return null;
+}
+
+/**
+ * The project a directory belongs to: its workspace root, else its git top level, else the directory itself. The state
+ * file, the settings file and the session statistics all use this one root, so a session run from a subdirectory of a
+ * repository reads and writes the repository's entries.
+ */
+function projectRootOf(directory) {
+  // A missing or non-text directory falls back to the process directory, as the hooks do for their own input.
+  const start = realpathOr(resolve(typeof directory === 'string' && directory !== '' ? directory : process.cwd()));
+  const workspace = workspaceRootOf(start);
+  if (workspace) return realpathOr(workspace);
+  const env = { ...process.env };
+  delete env.GIT_DIR;
+  delete env.GIT_WORK_TREE;
+  delete env.GIT_INDEX_FILE;
+  try {
+    const top = execFileSync('git', ['rev-parse', '--show-toplevel'], {
+      cwd: start, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], windowsHide: true, timeout: 5000, env,
+    }).trim();
+    if (top) return realpathOr(top);
+  } catch {
+    // Not a git repository: the directory is the project.
+  }
+  return start;
+}
+
 function isRecord(value) {
   return value !== null && typeof value === 'object' && !Array.isArray(value);
 }
@@ -96,13 +144,34 @@ export function toolPruneMode(env = process.env) {
   return value === 'propose' || value === 'apply' ? value : 'off';
 }
 
-/**
- * The project key that a session's statistics and deny rules belong to: CLAUDE_PROJECT_DIR when Claude Code sets it (hooks), else the
- * working directory of the Claude Code process (CLAUDE_PID, see claudeProcessDir), else `directory`. The Bash tool gets CLAUDE_PID but
- * not CLAUDE_PROJECT_DIR, and a `cd` moves the directory of a call but not the one of that process.
- */
+// The directory the session started in: CLAUDE_PROJECT_DIR when Claude Code sets it (hooks), else the working directory of the
+// Claude Code process (CLAUDE_PID, see claudeProcessDir), else `directory`. The Bash tool gets CLAUDE_PID but not
+// CLAUDE_PROJECT_DIR, and a `cd` moves the directory of a call but not the one of that process.
+function sessionStartDir(directory, env) {
+  const start = env.CLAUDE_PROJECT_DIR || claudeProcessDir(env) || directory;
+  return typeof start === 'string' && start !== '' ? start : process.cwd();
+}
+
+/** The project key of the session statistics: the project root (see projectRootOf) of the session start directory. */
 export function toolPruneProjectKey(directory, env = process.env) {
-  return env.CLAUDE_PROJECT_DIR || claudeProcessDir(env) || directory;
+  return projectRootOf(sessionStartDir(directory, env));
+}
+
+/**
+ * The directory whose .claude/settings.local.json holds the rules of this session: the session start directory itself, not its project root. Claude Code reads the project settings of the directory it started in, so a
+ * rule written to a workspace or repository root above it would not reach the session.
+ */
+export function toolPruneSettingsDir(directory, env = process.env) {
+  return realpathOr(resolve(sessionStartDir(directory, env)));
+}
+
+/**
+ * The directories where restore looks for the rules this module added: the settings directory, and its project root, where
+ * earlier versions wrote them.
+ */
+export function toolPruneRestoreDirs(directory, env = process.env) {
+  const settingsDir = toolPruneSettingsDir(directory, env);
+  return [...new Set([settingsDir, projectRootOf(settingsDir)])];
 }
 
 // The working directory of the Claude Code process named by CLAUDE_PID (Linux procfs only); null when it is not known.
@@ -148,16 +217,20 @@ function activityOf(session) {
 }
 
 /**
- * Candidates no one of the newest `sessions` qualifying sessions of the project used. A session qualifies with at least
- * `minCalls` calls. Fewer qualifying sessions than `sessions` proposes nothing.
+ * Candidates that no session of the project used since the oldest of the newest `sessions` qualifying sessions. A session
+ * qualifies with at least `minCalls` calls; the calls only decide whether there are enough qualifying sessions, so a short
+ * session newer than that window still counts as use. Fewer qualifying sessions than `sessions` proposes nothing.
  */
 export function proposeTools(stats, project, { sessions, minCalls }) {
-  const qualifying = projectSessions(stats, project)
+  const newestFirst = projectSessions(stats, project);
+  const qualifying = newestFirst
     .filter((session) => Number(session.total_calls || 0) >= minCalls)
     .slice(0, sessions);
   if (qualifying.length < sessions) return [];
+  const windowStart = activityOf(qualifying[qualifying.length - 1]);
   const used = new Set();
-  for (const session of qualifying) {
+  for (const session of newestFirst) {
+    if (activityOf(session) < windowStart) break;
     for (const [name, count] of Object.entries(session.tool_counts ?? {})) {
       if (Number(count) > 0) used.add(canonicalToolName(name));
     }
@@ -299,11 +372,27 @@ export function applyTools(projectDir, tools) {
 }
 
 /**
- * Removes only the deny rules this module added, then forgets them. Rules the user wrote stay. The older project file is only read:
- * `legacy` names the known rules it lists that the settings still deny, and restore removes none of them. With no record at all,
- * `unrecorded` names the known rules the settings deny (apart from `legacy`): restore cannot tell them from the user's own.
+ * Removes only the deny rules this module added, then forgets them, in each directory given. Rules the user wrote stay. The older
+ * project file is only read: `legacy` names the known rules it lists that the settings still deny, and restore removes none of
+ * them. With no record at all, `unrecorded` names the known rules the settings deny (apart from `legacy`): restore cannot tell them
+ * from the user's own. Returns { ok, removed, unrecorded, legacy }, or { ok: false, message, removed } at the first directory that
+ * cannot be restored: removed holds the rules taken out of the directories before it, and the message names that directory.
  */
-export function restoreTools(projectDir) {
+export function restoreTools(projectDirs) {
+  const removed = [];
+  const unrecorded = new Set();
+  const legacy = new Set();
+  for (const projectDir of projectDirs) {
+    const result = restoreToolsIn(projectDir);
+    if (!result.ok) return { ok: false, message: `${projectDir}: ${result.message}`, removed };
+    removed.push(...result.removed);
+    for (const rule of result.unrecorded) unrecorded.add(rule);
+    for (const rule of result.legacy) legacy.add(rule);
+  }
+  return { ok: true, removed, unrecorded: [...unrecorded], legacy: [...legacy] };
+}
+
+function restoreToolsIn(projectDir) {
   try {
     const owned = readOwned(projectDir);
     if (!owned.ok) return owned;
@@ -335,15 +424,15 @@ export function restoreTools(projectDir) {
  * SessionStart: in mode apply, write the proposal when the project has been quiet for the window. Returns the one-line
  * notice for the session start, or null when nothing was written or the mode is not apply.
  */
-export function applyToolPruneAtSessionStart(projectDir, { env = process.env, statsFile, nowSec } = {}) {
+export function applyToolPruneAtSessionStart(directory, { env = process.env, statsFile, nowSec } = {}) {
   if (toolPruneMode(env) !== 'apply') return null;
-  const project = toolPruneProjectKey(projectDir, env);
+  const project = toolPruneProjectKey(directory, env);
   const thresholds = toolPruneThresholds(env);
   const stats = readStats(statsFile);
   if (!quietCheck(stats, project, { quietMinutes: thresholds.quietMinutes, nowSec }).ok) return null;
   const proposal = proposeTools(stats, project, thresholds);
   if (proposal.length === 0) return null;
-  const result = applyTools(project, proposal);
+  const result = applyTools(toolPruneSettingsDir(directory, env), proposal);
   if (!result.ok || result.added.length === 0) return null;
   return `[OMC] Tool pruning removed ${result.added.length} unused tool(s) from permissions.deny in .claude/settings.local.json. Undo with: omc toolprune restore (keep it undone by unsetting OMC_TOOLPRUNE)`;
 }

@@ -324,7 +324,6 @@ const STANDALONE_HOOK_LIB_FILES = [
   'effect-guard.mjs',
   'model-routing-override-message.mjs',
   'patch-targets.mjs',
-  'plan-turn-guard.mjs',
   'precompact-publisher.mjs',
   'precompact-restore.mjs',
   'regular-file.mjs',
@@ -346,8 +345,14 @@ const STANDALONE_HOOK_LIB_FILES = [
   'workflow-stage-prompts.mjs',
 ] as const;
 
+/**
+ * Helpers that an earlier standalone install copied and this one no longer ships. The legacy prune removes a copy that
+ * still matches the shipped file. plan-turn-guard.mjs is plugin-only: no standalone hook records its state.
+ */
+const RETIRED_STANDALONE_HOOK_LIB_FILES = ['plan-turn-guard.mjs'] as const;
+
 function listStandaloneHookLibPayloadFilenames(): Set<string> {
-  return new Set<string>([...STANDALONE_HOOK_LIB_FILES, 'config-dir.sh', 'escalation-start.mjs', 'state-lock.mjs']);
+  return new Set<string>([...STANDALONE_HOOK_LIB_FILES, ...RETIRED_STANDALONE_HOOK_LIB_FILES, 'config-dir.sh', 'escalation-start.mjs', 'state-lock.mjs']);
 }
 
 const OMC_HOOK_EXTRA_FILENAMES = new Set([
@@ -364,11 +369,12 @@ function hashFileContents(path: string): string | null {
 function getShippedStandaloneHookPayloadPath(filename: string, location: 'hooks' | 'hooks/lib'): string | null {
   const packageDir = getPackageDir();
   if (location === 'hooks') {
+    // These two ship from scripts/: templates/hooks does not carry them.
+    if (filename === 'find-node.sh' || filename === 'workflow-drift-guard.mjs') {
+      return join(packageDir, 'scripts', filename);
+    }
     if (OMC_HOOK_FILENAMES.has(filename)) {
       return join(packageDir, 'templates', 'hooks', filename);
-    }
-    if (filename === 'find-node.sh') {
-      return join(packageDir, 'scripts', 'find-node.sh');
     }
     return null;
   }
@@ -2336,11 +2342,25 @@ function isOmcManagedSkillDir(skillDir: string): boolean {
 // Skill scripts import shared helpers with `../../../scripts/lib/<file>.mjs`. In the plugin layout that resolves inside
 // the package, but a standalone install copies a skill into `<config>/skills/<skill>/`, where the same relative path is
 // `<config>/scripts/lib/`. Provision those helpers beside the standalone skills so the copied scripts remain runnable.
+// The import closure of every skill script that reaches scripts/lib (checked by standalone-drift-guard.test.ts).
 const STANDALONE_SKILL_SCRIPT_LIB_FILES = [
+  'atomic-write.mjs',
+  'bash-write-targets.mjs',
+  'bounded-git-timeout.mjs',
+  'config-dir.mjs',
   'glob.mjs',
+  'patch-targets.mjs',
+  'project-registers.mjs',
+  'public-boundary.mjs',
+  'public-safe-text.mjs',
   'regular-file.mjs',
+  'secret-mask.mjs',
+  'shell-options.mjs',
+  'shell-parse.mjs',
+  'shell-wrappers.mjs',
   'state-lock.mjs',
   'state-root.mjs',
+  'tdd-guard.mjs',
   'windows-search.mjs',
 ] as const;
 

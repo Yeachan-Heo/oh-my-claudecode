@@ -161,14 +161,6 @@ export function bashWriteRels(command, cwd, { contentOnly = false } = {}) {
   return rels;
 }
 
-/** The built-in detection: a test file, or a test directory or a path under one (relative path, '/' separated). */
-function isBuiltinTestPath(rel) {
-  const parts = rel.split('/');
-  const name = parts[parts.length - 1];
-  if (parts.some((part) => TEST_DIRS.has(part) || TEST_PROJECT_DIR.test(part))) return true;
-  return TEST_FILE_PATTERNS.some((pattern) => pattern.test(name));
-}
-
 // The hardening keeps every path a command names, the metadata changes too: chmod, touch and the other metadata commands change the guard files as well.
 const hardeningJudge = { ...anyPathJudge, keep: () => true };
 
@@ -205,15 +197,16 @@ export function absoluteWriteTargets(toolName, data, cwd) {
     if (typeof command !== 'string' || command.trim() === '') return [];
     return bashWriteTargets(tokenizeBash(command), { cwd, judge: hardeningJudge }).filter((t) => !t.unread).map((t) => ({ what: t.what, path: t.path }));
   }
-  // A patch call also names the files of its patch headers, resolved against the root the patch writer uses.
-  const patch = TDD_PATCH_WRITE_TOOLS.has(bareToolName(toolName));
-  const root = patch ? patchWriterRoot(cwd) : cwd;
+  // The patch and text tools resolve their path fields against the writer's root (patchWriterRoot), as their writer does.
+  const fieldBase = TDD_PATCH_WRITE_TOOLS.has(bareToolName(toolName)) ? patchWriterRoot(cwd) : cwd;
   const targets = [];
   for (const input of [data?.tool_input, data?.toolInput]) {
     if (input === null || typeof input !== 'object' || Array.isArray(input)) continue;
-    for (const value of [...WRITE_PATH_FIELDS.map((field) => input[field]), ...(patch ? patchTargetsOf(input) : [])]) {
-      if (typeof value === 'string' && value.trim() !== '') targets.push({ what: toolName, path: resolve(root, value) });
+    for (const field of WRITE_PATH_FIELDS) {
+      const value = input[field];
+      if (typeof value === 'string' && value.trim() !== '') targets.push({ what: toolName, path: resolve(fieldBase, value) });
     }
+    for (const value of patchTargetsOf(input)) targets.push({ what: toolName, path: resolve(patchWriterRoot(cwd), value) });
   }
   return targets;
 }
@@ -270,7 +263,7 @@ function globMayNameGuard(path, rulesRoot, stateRoot) {
 
 // The rules of the guard: <rules root>/tdd-guard/rules.json (the rules root: resolveTddRulesRoot), read by every decision. A field the file
 // has replaces the default field of the same name. testPaths, ignore: globs over the path relative to the project ('/' separated; `*` is one segment, `**` any number).
-// While testPaths holds every default glob, the built-in detection (isBuiltinTestPath) applies too: it also knows Tests/, androidTest/,
+// While testPaths holds every default glob, the built-in detection (isDefaultTestPath) applies too: it also knows Tests/, androidTest/,
 // *.Tests project directories, FooTest.java and the other JVM, .NET, PHP and Swift names, conftest.py and the test setup files.
 // sourceExt: the extensions of the guarded source files.
 export const DEFAULT_TDD_RULES = Object.freeze({
@@ -322,9 +315,20 @@ function compiledRules(rules) {
   return { ...rules, testRes: rules.testPaths.map(globToRegExp), ignoreRes: rules.ignore.map(globToRegExp), exts: new Set(rules.sourceExt) };
 }
 
-/** A test file: the path (relative, '/' separated) matches a testPaths glob, or the built-in detection while testPaths keeps every default glob. */
+// The default test rules: they also match what globs cannot say (FooTests.java, MyApp.Tests/).
+function isDefaultTestPath(rel) {
+  const parts = rel.split('/');
+  const name = parts[parts.length - 1];
+  if (parts.some((part) => TEST_DIRS.has(part) || TEST_PROJECT_DIR.test(part))) return true;
+  return TEST_FILE_PATTERNS.some((pattern) => pattern.test(name));
+}
+
+/** A test file: the path (relative, '/' separated) matches a testPaths glob. With the default list the built-in names and
+ * directories decide, a test directory itself included. */
 export function isTestPath(rel, rules = DEFAULT_TDD_RULES) {
-  if (DEFAULT_TDD_RULES.testPaths.every((glob) => rules.testPaths.includes(glob)) && isBuiltinTestPath(rel)) return true;
+  if (rules.testPaths.join('\n') === DEFAULT_TDD_RULES.testPaths.join('\n')) return isDefaultTestPath(rel);
+  // A list that keeps every default glob and adds its own keeps the built-in names (FooTests.java, MyApp.Tests/) as well.
+  if (DEFAULT_TDD_RULES.testPaths.every((glob) => rules.testPaths.includes(glob)) && isDefaultTestPath(rel)) return true;
   return compiledRules(rules).testRes.some((re) => re.test(rel));
 }
 
@@ -350,7 +354,9 @@ function isDirectoryPath(path) {
 export function isGuardedWrite(toolName, rel, root, rules = DEFAULT_TDD_RULES) {
   if (isGuardedSource(rel, rules)) return true;
   if (TDD_WRITE_TOOLS.has(toolName) || TDD_PATCH_WRITE_TOOLS.has(bareToolName(toolName))) return false;
-  if (rel.split('/').includes('.omc') || isTestPath(rel, rules)) return false;
+  // A directory named by a glob (gen/**, tests/**) is matched with its trailing slash, as the glob names the files under it.
+  const dir = `${rel}/`;
+  if (rel.split('/').includes('.omc') || isTestPath(rel, rules) || isTestPath(dir, rules) || compiledRules(rules).ignoreRes.some((re) => re.test(dir))) return false;
   const name = basename(rel);
   if (name.includes('*') || extname(name) === '') return true;
   return isDirectoryPath(join(root, rel));
@@ -406,7 +412,7 @@ export function tddFieldsOfWrite(toolName, data, cwd, rules = DEFAULT_TDD_RULES)
 }
 
 /** The `what` of a bashWriteTargets target that removes a path: rm, unlink, rmdir, find -delete, or find or xargs given one of them. */
-const REMOVAL_TARGET = /^(?:rm|unlink|rmdir|find -delete|(?:find -exec|xargs) (?:rm|unlink|rmdir))$/;
+export const REMOVAL_TARGET = /^(?:rm|unlink|rmdir|find -delete|(?:find -exec|xargs) (?:rm|unlink|rmdir))$/;
 
 /**
  * The state fields that a Bash command sets as a test edit: `lastTestEditAt` when one of its write targets is a test file, as a Write of

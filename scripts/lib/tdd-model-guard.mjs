@@ -45,9 +45,9 @@ export function parseModelAnswer(stdout) {
 }
 
 /**
- * The refusal of the model for one tool call, or null when the call may go on. `rels` are the guarded source paths of the call, relative to
- * the project (the model is asked once for all of them); `data` the PreToolUse payload, `state` the parsed tdd-guard.json, `rulesRoot` the
- * rules root of the project (resolveTddRulesRoot). The model sees the change and the test state.
+ * The refusal of the model for one tool call, or null when the call may go on. `rels` are the source paths of the call, relative to
+ * the project (the model is asked once for the call); `data` the PreToolUse payload, `state` the parsed tdd-guard.json, `rulesRoot`
+ * the rules root of the project (resolveTddRulesRoot). The model sees the change and the test state.
  */
 export async function modelTddRefusal({ rels, data, state, env = process.env, rulesRoot }) {
   if (!isStamp(state.skillAt)) return null;

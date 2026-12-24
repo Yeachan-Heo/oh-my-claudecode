@@ -30,6 +30,7 @@ process.stdin.on('data', (chunk) => { input += chunk; });
 process.stdin.on('end', () => {
   if (process.env.STUB_MARK) appendFileSync(process.env.STUB_MARK, 'called\\n');
   if (process.env.STUB_PROMPT) appendFileSync(process.env.STUB_PROMPT, input);
+  if (process.env.STUB_ARGS) appendFileSync(process.env.STUB_ARGS, JSON.stringify(process.argv.slice(2)) + '\\n');
   if (process.env.STUB_MODE === 'fail') process.exit(1);
   const answer = process.env.STUB_ANSWER || 'DENY: the test covers two behaviours';
   process.stdout.write(JSON.stringify({ type: 'result', is_error: false, result: answer }) + '\\n');
@@ -163,6 +164,14 @@ describe('TDD model check through the production hook entry (command variant, OM
     expect(run.denied, `allowed by the model: ${run.detail}`).toBe(false);
     expect(readFileSync(mark, 'utf8').match(/called/g), 'one call for the whole patch').toHaveLength(1);
     expect(readFileSync(promptFile, 'utf8')).toContain('Files: src/a.ts, src/b.ts');
+  });
+
+  it('the default rule of the model check reaches the system prompt when instructions.md is absent', () => {
+    runHook(SKILL_TDD, MODEL_ON);
+    const argsFile = join(dir, 'claude-args.txt');
+    const run = runHook(EDIT_SOURCE, { ...MODEL_ON, STUB_ANSWER: 'ALLOW', STUB_ARGS: argsFile });
+    expect(run.denied, `allowed by the model: ${run.detail}`).toBe(false);
+    expect(readFileSync(argsFile, 'utf8'), 'the default rule is in --system-prompt').toContain('An edit needs a red test run after the last test edit');
   });
 
   it('describes the test state as not red when a green run is newer than the red run', () => {

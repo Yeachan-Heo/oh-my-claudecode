@@ -146,16 +146,19 @@ function trimBlanks(text) {
   return text.slice(start, end);
 }
 
+// The working directory the /dev guard reads relative paths from: only a POSIX one. A drive-letter directory gives none, as before the scanner read drive letters.
+const devCwd = (cwd) => (typeof cwd === 'string' && cwd.startsWith('/') ? cwd : undefined);
+
 // The first /dev finding of a Bash command text (the scanner stops there), or null. A text the scanner cannot read to its end is a finding with unread: true.
 export function findDevPathChange(tokenized, { cwd } = {}) {
-  return bashWriteTargets(tokenized, { cwd, judge: devJudge, first: true })[0] ?? null;
+  return bashWriteTargets(tokenized, { cwd: devCwd(cwd), judge: devJudge, first: true })[0] ?? null;
 }
 
 // The Write, Edit, MultiEdit and NotebookEdit tools: the same effect as sed -i on the path.
 export function checkDevFileTool(toolName, data) {
   try {
     const input = data?.tool_input || data?.toolInput || {};
-    const path = changedPath([input.file_path, input.notebook_path].filter((v) => typeof v === 'string'), { cwd: data?.cwd, judge: devJudge });
+    const path = changedPath([input.file_path, input.notebook_path].filter((v) => typeof v === 'string'), { cwd: devCwd(data?.cwd), judge: devJudge });
     return path ? { decision: 'deny', reason: `[SHELL CHECK] ${devReason(`${toolName} tool`, path)}`, context: '', checks: [DEV_GUARD_CLASS] } : { decision: 'allow', reason: '', context: '', checks: [] };
   } catch {
     return { decision: 'allow', reason: '', context: '', checks: ['dev-path-error'] }; // visible in checks.jsonl: the guard itself failed

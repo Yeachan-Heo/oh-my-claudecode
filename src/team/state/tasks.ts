@@ -35,6 +35,9 @@ const logEventAppendFailure = createSwallowedErrorLogger(
 const logCompletionMarkerFailure = createSwallowedErrorLogger(
   'team.state.tasks transitionTaskStatus completion marker failed',
 );
+const logTrackRecordFailure = createSwallowedErrorLogger(
+  'team.state.tasks transitionTaskStatus track record failed',
+);
 
 /** Lease window granted by claim, renewal, and recovery adoption. */
 export const TASK_CLAIM_LEASE_MS = 15 * 60 * 1000;
@@ -329,6 +332,8 @@ interface TransitionDeps extends ClaimTaskDeps {
     cwd: string,
   ) => Promise<unknown>;
   markTaskCompleted: (teamName: string, taskId: string, cwd: string) => Promise<void>;
+  /** Records a terminal outcome for the task owner; failures are logged, never block the transition. */
+  recordOutcome: (outcome: { owner: string; outcome: 'completed' | 'failed'; durationMs: number }) => Promise<void>;
   /** Metadata a completion records: the owner's worktree HEAD, which a stacked dependent starts from. */
   completionMetadata?: (ownerName: string) => Promise<Record<string, unknown> | undefined> | Record<string, unknown> | undefined;
 }
@@ -419,11 +424,25 @@ export async function transitionTaskStatus(
       logEventAppendFailure(error);
     }
 
-    return { ok: true as const, task: updated, eventAppended };
+    return { ok: true as const, task: updated, eventAppended, owner: v.owner };
   });
 
   if (!lock.ok) return { ok: false, error: 'claim_conflict' };
   if (!lock.value.ok) return lock.value;
+
+  // Outside the claim lock: the optional track record never extends the task transition.
+  if (to === 'completed' || to === 'failed') {
+    const durationMs = Date.now() - Date.parse(lock.value.task.created_at);
+    try {
+      await deps.recordOutcome({
+        owner: lock.value.owner,
+        outcome: to,
+        durationMs: Number.isFinite(durationMs) && durationMs >= 0 ? durationMs : 0,
+      });
+    } catch (error) {
+      logTrackRecordFailure(error);
+    }
+  }
 
   if (to === 'completed' && lock.value.eventAppended) {
     try {
