@@ -13,6 +13,9 @@ import type {
   SDKUserMessage,
 } from '@anthropic-ai/claude-agent-sdk';
 import { AcpError } from '../jsonrpc.js';
+import { EDITOR_SERVER, type ReadEditorFile, editorServer } from './editor.js';
+import { omcPluginRoot } from './plugin-root.js';
+import type { SessionProfile } from './profile.js';
 
 /**
  * The SDK and the OMC session factory load when a session starts, not when this module does. bridge/cli.cjs reaches this
@@ -53,11 +56,19 @@ export interface TurnHandlers {
 
 export interface AgentSessionOptions {
   cwd: string;
-  /** Claude session id to continue (session/load). */
+  /** Claude session id to continue (session/load, session/resume, session/fork). */
   resume?: string;
+  /** With resume: start a new Claude session from the resumed one instead of continuing it (session/fork). */
+  forkSession?: boolean;
   mcpServers?: Record<string, McpServerConfig>;
   /** Called once the SDK reports the Claude session id of this conversation. */
   onSessionId?: (sessionId: string) => void;
+  /** Called with the slash command names the SDK reports at startup (system/init). */
+  onCommands?: (names: string[]) => void;
+  /** Reads a file as the editor shows it. Given only when the client can read files (editor_read). */
+  readEditorFile?: ReadEditorFile;
+  /** Model, permission mode and role of the session, from `omc acp agent --profile`. Unset fields keep the defaults. */
+  profile?: SessionProfile;
 }
 
 /**
@@ -83,6 +94,7 @@ export class AgentSession {
   private readonly queue = new PromptQueue();
   private readonly query: Query;
   private readonly onSessionId: ((sessionId: string) => void) | undefined;
+  private readonly onCommands: ((names: string[]) => void) | undefined;
   private turn: Turn | undefined;
   private cancelling = false;
   /** User messages sent to the SDK whose result has not arrived: the prompt, or the message being answered. */
@@ -99,10 +111,14 @@ export class AgentSession {
 
   private constructor(options: AgentSessionOptions, deps: SessionDeps) {
     this.onSessionId = options.onSessionId;
+    this.onCommands = options.onCommands;
     const base = deps.createOmcSession({ workingDirectory: options.cwd }).queryOptions.options;
-    // The SDK connects a server to the query that uses it, and a connect() replaces the previous transport. The server
-    // cached per directory would send one session's tool results over another session's channel, so each session owns one.
-    const tools = { t: deps.createOmcToolsServer({ workingDirectory: options.cwd }) };
+    // The SDK connects a server to the query that uses it, and a connect() replaces the previous transport. A server
+    // shared by two sessions in one directory would send one session's tool results over the other's channel, so each
+    // conversation owns its tool server.
+    const tools = { t: deps.createOmcToolsServer({ workingDirectory: base.cwd }) };
+    const profile = options.profile ?? {};
+    const editor = options.readEditorFile === undefined ? {} : { [EDITOR_SERVER]: editorServer(options.readEditorFile) };
     const sdkOptions = {
       ...base,
       allowedTools: preApprovedTools(base.allowedTools),
@@ -110,8 +126,14 @@ export class AgentSession {
       includePartialMessages: true,
       canUseTool: (toolName: string, input: Block, extra: { toolUseID: string }) =>
         this.permit(toolName, input, extra.toolUseID),
-      mcpServers: { ...base.mcpServers, ...tools, ...options.mcpServers },
+      mcpServers: { ...base.mcpServers, ...tools, ...editor, ...options.mcpServers },
+      // createOmcSession() does not load the plugin; without it the session has no OMC hooks or skills.
+      plugins: [{ type: 'local', path: omcPluginRoot() }],
       ...(options.resume !== undefined ? { resume: options.resume } : {}),
+      ...(options.forkSession === true ? { forkSession: true } : {}),
+      ...(profile.model !== undefined ? { model: profile.model } : {}),
+      ...(profile.permissionMode !== undefined ? { permissionMode: profile.permissionMode } : {}),
+      ...(profile.rolePrompt !== undefined ? { systemPrompt: `${base.systemPrompt}\n\n## Role\n\n${profile.rolePrompt}` } : {}),
     } as Options;
     this.query = deps.query({ prompt: this.queue, options: sdkOptions });
     void this.pump();
@@ -172,6 +194,16 @@ export class AgentSession {
     await this.query.setPermissionMode(mode);
   }
 
+  /** Selects the model for the following turns. */
+  async setModel(model: string): Promise<void> {
+    await this.query.setModel(model);
+  }
+
+  /** Sets the thinking budget in tokens; null restores the SDK default. */
+  async setThinkingTokens(tokens: number | null): Promise<void> {
+    await this.query.setMaxThinkingTokens(tokens);
+  }
+
   /** Ends the input; the SDK closes the conversation once its turns finish. */
   close(): void {
     this.queue.close();
@@ -204,6 +236,12 @@ export class AgentSession {
     }
     const turn = this.turn;
     switch (message.type) {
+      case 'system': {
+        if (message.subtype === 'init' && Array.isArray(message.slash_commands)) {
+          this.onCommands?.(message.slash_commands.filter((name): name is string => typeof name === 'string'));
+        }
+        return;
+      }
       case 'stream_event': {
         const event = message.event as { type?: string; delta?: { type?: string; text?: unknown } } | undefined;
         if (turn && event?.type === 'content_block_delta' && event.delta?.type === 'text_delta' && typeof event.delta.text === 'string') {

@@ -1,6 +1,9 @@
 /**
  * `omc review submit`: publishes the saved review of a pull request and dismisses the account's own superseded
- * CHANGES_REQUESTED reviews. The event is the verdict stored in the review artifact, never a flag of the caller.
+ * CHANGES_REQUESTED reviews. The event is the more cautious of the verdict of the round that recorded the review and the verdict of the findings
+ * that round publishes while the rounds are on, and the verdict stored in the review artifact otherwise (REQUEST CHANGES, then
+ * COMMENT, then APPROVE); never a flag of the caller. A deferred finding is not published, so it does not make the event
+ * REQUEST CHANGES once a round is recorded.
  *
  * The dismissal rules, the ledger marker and the dismissal message follow docs/design/review-auto-dismiss-stale-changes-requested.md
  * of qwen-code (Apache-2.0). The plan must be for the pull request head, and the review is posted on that head: a plan for
@@ -14,7 +17,10 @@ import { spawnSync } from 'node:child_process';
 import { readFileSync, realpathSync } from 'node:fs';
 import { isAbsolute, relative, resolve, sep } from 'node:path';
 import { z } from 'zod';
-import { readStoredReview, type ReviewVerdict } from '../../tools/review-findings-tools.js';
+import { readStoredReview, reviewVerdict, type ReviewVerdict, type StoredReview } from '../../tools/review-findings-tools.js';
+import { partitionFindings } from '../review-rounds/floor.js';
+import { readRoundsState, reviewFingerprint } from '../review-rounds/index.js';
+import { roundsEnabled } from '../review-rounds/switch.js';
 
 const SHA_PATTERN = /^[0-9a-f]{40,64}$/;
 const REVIEWS_PAGE_SIZE = 100;
@@ -389,6 +395,26 @@ function dismissSuperseded(ctx: DismissalContext): DismissalPass {
 }
 
 /**
+ * The verdict to publish. Without the rounds, or with no round recorded for this review (matched by fingerprint), it is the verdict
+ * stored with the review. With a recorded round it is the more cautious of the round's verdict and the verdict of the findings
+ * that round publishes, so a deferred blocking finding is not posted as REQUEST CHANGES.
+ */
+function publishedVerdict(review: StoredReview, pr: number, cwd: string): ReviewVerdict {
+  if (!roundsEnabled()) return review.verdict;
+  const fingerprint = reviewFingerprint(review);
+  const round = readRoundsState(pr, cwd).rounds.find((record) => record.fingerprint === fingerprint);
+  if (round === undefined) return review.verdict;
+  const published = reviewVerdict(partitionFindings(review.findings, round.floor).publish, review.profile);
+  return moreCautious(round.verdict, published);
+}
+
+function moreCautious(first: ReviewVerdict, second: ReviewVerdict): ReviewVerdict {
+  if (first === 'REQUEST CHANGES' || second === 'REQUEST CHANGES') return 'REQUEST CHANGES';
+  if (first === 'COMMENT' || second === 'COMMENT') return 'COMMENT';
+  return 'APPROVE';
+}
+
+/**
  * Publishes the saved review and, when the event is COMMENT and the plan proves coverage, dismisses the superseded
  * reviews. Refused unless OMC_ENABLE_REVIEW_SUBMIT=1, and nothing is called before that check. Refused as well when the
  * plan is not for the pull request head, or when the review does not name that head, before anything is posted.
@@ -406,7 +432,7 @@ export function submitReview(options: SubmitOptions): SubmitResult {
   const gh = options.gh ?? defaultGhRunner;
   const warn = options.warn ?? ((message: string) => console.error(message));
   const saved = readStoredReview(options.artifactFile);
-  const event = EVENT_BY_VERDICT[saved.verdict];
+  const event = EVENT_BY_VERDICT[publishedVerdict(saved, options.pr, options.cwd ?? process.cwd())];
   const report = readReport(saved.reportPath, options.cwd ?? process.cwd());
   const plan = readPlan(options.planFile);
   const pullPath = `repos/${options.repo}/pulls/${options.pr}`;
@@ -428,10 +454,8 @@ export function submitReview(options: SubmitOptions): SubmitResult {
   // Without the account the reviews cannot be told apart from others, so none is read, reused or dismissed.
   const reviews: Reviews = login === undefined ? [] : listReviews(gh, pullPath);
   const coverage: SubmitResult['coverage'] = planCoversPull(plan, listPullFiles(gh, pullPath)) ? 'proven' : 'unproven';
-  // OMC has no step that lowers a verdict after it is stored, so the stored verdict is the pre-downgrade base event.
-  const baseEvent = saved.verdict;
-  const dismissalsEligible =
-    login !== undefined && event === 'COMMENT' && baseEvent !== 'REQUEST CHANGES' && coverage === 'proven';
+  // A saved REQUEST CHANGES keeps the earlier blocking review, also when its blocking finding is deferred and the round publishes COMMENT.
+  const dismissalsEligible = login !== undefined && event === 'COMMENT' && coverage === 'proven' && saved.verdict !== 'REQUEST CHANGES';
 
   const posted = login === undefined ? undefined : findPostedReview(reviews, login, headSha, report, event);
   const reusedId = posted?.id;

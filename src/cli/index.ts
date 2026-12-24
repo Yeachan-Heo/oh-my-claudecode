@@ -51,7 +51,6 @@ import { doctorConflictsCommand } from './commands/doctor-conflicts.js';
 import { connectorsCommand } from './commands/connectors.js';
 import { escalateCommand } from './commands/escalate.js';
 import { acpCommand, reportAcpError } from './commands/acp.js';
-import { serveCommand } from './commands/serve.js';
 import { ralphCommand } from './commands/ralph.js';
 import { refineCommand } from './commands/refine.js';
 import { doctorTeamRoutingCommand } from './commands/doctor-team-routing.js';
@@ -90,6 +89,7 @@ import { buildPolicyCommand } from './commands/policy.js';
 import { hookIntegrityStoreCommand, hookIntegrityVerifyCommand } from './commands/hook-integrity.js';
 import { sessionSearchCommand } from './commands/session-search.js';
 import { registerMeetCommand } from './commands/meet.js';
+import { registerInferCommand } from './commands/infer.js';
 import { sessionFrictionReportCommand } from './commands/session-friction-report.js';
 import { memoryDirectivesListCommand, memoryDirectivesRemoveCommand } from './commands/memory-directives.js';
 import { captureTerminalCommand } from './commands/capture-terminal.js';
@@ -103,6 +103,7 @@ import {
 } from './commands/backup.js';
 import { recoverAutoCommand, recoverListCommand, recoverResumeCommand } from './commands/recover.js';
 import { resolveProjectMemoryRoot, resolveReportRoot } from '../hooks/project-memory/root.js';
+import { annotateRenderCommand } from './commands/annotate.js';
 import { resolveSessionStateAnchor } from '../lib/worktree-paths.js';
 import {
   memoryDiagnoseCommand,
@@ -134,6 +135,7 @@ import {
 } from './commands/session-archive.js';
 import { jqCommand, JQ_USAGE } from './commands/jq.js';
 import { sessionStuckCommand } from './commands/session-stuck.js';
+import { reviewNotifyDrainCommand, reviewNotifySendCommand, reviewNotifyStatusCommand } from './commands/review-notify.js';
 import { qualityGatesListCommand } from './commands/quality-gates.js';
 import { finalizeCheck, finalizeInit, finalizeRecordReview, finalizeRequire, finalizeRun } from './commands/finalize.js';
 import { operateObserve, operateResume, operateStart, operateStatus, operateStop } from './commands/operate.js';
@@ -147,7 +149,7 @@ import { ralphthonCommand } from './commands/ralphthon.js';
 import { ultragoalCommand, ULTRAGOAL_HELP } from './commands/ultragoal.js';
 import { extragoalCommand, EXTRAGOAL_HELP } from './commands/extragoal.js';
 import { plansCommand, plansCommandEnabled } from './commands/plans.js';
-import { reviewCommand, REVIEW_HELP } from './commands/review.js';
+import { reviewCommand, reviewHelp } from './commands/review.js';
 import { planAttestCommand } from './commands/plan-attest.js';
 import { skillStatesCommand, SKILLS_HELP } from './commands/skill-states.js';
 import {
@@ -184,6 +186,7 @@ import { graphCommand } from './graph.js';
 import { semanticIndexCommand } from './semantic-index.js';
 import { checkpointCommand } from './checkpoint.js';
 import { undoCommand } from './undo.js';
+import { rollbackPacketCommand } from './rollback-packet.js';
 import { sandboxCommand } from './sandbox.js';
 import { lookoutCommand } from './lookout.js';
 import { mcpFilterCommand } from './mcp-filter.js';
@@ -197,6 +200,7 @@ import { gateCommand } from './commands/gate.js';
 import { councilCommand } from './commands/council.js';
 import { repoRecapCommand } from './commands/repo-recap.js';
 import { factoryCommand } from './commands/factory.js';
+import { serveCommand } from './commands/serve.js';
 import { observeCommand } from './commands/observe.js';
 import { referencesCommand } from './commands/references.js';
 import { webchatCommand } from './commands/webchat.js';
@@ -221,6 +225,7 @@ import { integerOption } from './utils/integer-option.js';
 import { resetStarReminderCheck } from '../../scripts/lib/star-reminder.mjs';
 import { isTelemetryEnabled } from '../../scripts/lib/update-telemetry.mjs';
 import { migrateCommand } from './commands/migrate.js';
+import { notifyCommand } from './commands/notify.js';
 
 hardenWindowsExeSearch();
 
@@ -365,6 +370,7 @@ Requirements:
   });
 
 registerMeetCommand(program);
+registerInferCommand(program);
 
 /**
  * Ask command - Run provider advisor prompt (claude|gemini)
@@ -1521,6 +1527,31 @@ program
     process.exitCode = await publishCommand(sessionId, options);
   });
 
+/**
+ * Annotate command - Turn notes on a file or on the last reply into feedback text
+ */
+const annotateCmd = program
+  .command('annotate')
+  .description('Turn notes on a file or on your last reply into feedback text (requires OMC_ANNOTATE=1)');
+
+annotateCmd
+  .command('render [parts...]')
+  .description('Print feedback for <file> <notes-file>, or for --last-reply <notes-file>')
+  .option('--last-reply', 'Annotate the last assistant reply of --session instead of a file')
+  .option('--session <id>', 'Session whose last assistant reply is annotated (with --last-reply)')
+  .option('--include-source', 'Include the annotated file text as a Source section')
+  .option('--context <file>', 'Include a file as generated context, marked as not instructions')
+  .action(async (parts: string[], options) => {
+    const code = await annotateRenderCommand({
+      parts,
+      lastReply: options.lastReply,
+      session: options.session,
+      includeSource: options.includeSource,
+      context: options.context,
+      workingDirectory: process.cwd(),
+    });
+    if (code !== 0) process.exit(code);
+  });
 // Opt-in: the integration-branch command stays unregistered unless OMC_INTEGRATION_BRANCH=1.
 if (process.env.OMC_INTEGRATION_BRANCH === '1') {
   program.addCommand(integrationBranchCommand());
@@ -2414,6 +2445,37 @@ consentCmd
   });
 
 /**
+ * Review-notify command - a Lark/Feishu mention of the reviewer GitHub has just been asked (OMC_REVIEW_NOTIFY=1)
+ */
+const reviewNotifyCmd = program
+  .command('review-notify')
+  .description('Send a verified Lark/Feishu mention to the reviewer that GitHub has just been asked')
+  .addHelpText('after', `\nConfig: review-notify.json in the OMC state dir, mode 0600, not tracked by git (not run on Windows). Enable with OMC_REVIEW_NOTIFY=1.\n\nExamples:\n  $ omc review-notify send --request-result result.json --reviewer-summary "Checks the parser"\n  $ omc review-notify drain\n  $ omc review-notify status`);
+
+reviewNotifyCmd
+  .command('send')
+  .description('Send the notification for a reviewer-plan request result ("-" reads stdin)')
+  .requiredOption('--request-result <file>', 'Result of reviewer-plan.mjs request --execute')
+  .option('--reviewer-summary <text>', 'Short summary of the change for the reviewer')
+  .action(async (options) => {
+    process.exit(await reviewNotifySendCommand(options));
+  });
+
+reviewNotifyCmd
+  .command('drain')
+  .description('Send the queued notifications whose delivery window is open')
+  .action(async () => {
+    process.exit(await reviewNotifyDrainCommand());
+  });
+
+reviewNotifyCmd
+  .command('status')
+  .description('Show the latest status of every recorded notification')
+  .action(() => {
+    process.exit(reviewNotifyStatusCommand());
+  });
+
+/**
  * TDD guard command: writes the defaults of its rules and instructions files under the state root of the project (tdd-guard/)
  */
 const tddGuardCmd = program
@@ -2847,10 +2909,10 @@ Examples:
     process.exit(exitCode);
   });
 
-// Tool-result compression: the savings log of OMC_COMPRESS_OUTPUT, and a dry run of the cut on a file.
+// Tool-result compression: the savings log of OMC_COMPRESS_OUTPUT, a dry run of the cut on a file, and the rules file with its trust gate.
 const compressCmd = program
   .command('compress')
-  .description('Tool-result compression: savings log and dry run of the cut');
+  .description('Tool-result compression: savings log, dry run of the cut and the rules file');
 
 compressCmd
   .command('stats')
@@ -3125,6 +3187,41 @@ const attention = program
       all: options.all ?? false,
       refreshCache: options.refreshCache ?? false,
     });
+    console.log(result.stdout);
+    process.exitCode = result.code;
+  });
+
+const wish = program
+  .command('wish')
+  .description('List and close the wishes kept for a person (opt-in: OMC_WISHLIST=1)');
+
+wish
+  .command('list')
+  .description('List the open wishes of this project')
+  .option('--json', 'Print the open wishes as JSON')
+  .action(async (options) => {
+    const { wishListCommand } = await import('./commands/wish.js');
+    const result = wishListCommand({ json: options.json ?? false });
+    console.log(result.stdout);
+    process.exitCode = result.code;
+  });
+
+wish
+  .command('done <wishKey>')
+  .description('Mark an open wish done')
+  .action(async (wishKey: string) => {
+    const { wishStatusCommand } = await import('./commands/wish.js');
+    const result = wishStatusCommand(wishKey, 'done');
+    console.log(result.stdout);
+    process.exitCode = result.code;
+  });
+
+wish
+  .command('drop <wishKey>')
+  .description('Drop a wish that no longer applies')
+  .action(async (wishKey: string) => {
+    const { wishStatusCommand } = await import('./commands/wish.js');
+    const result = wishStatusCommand(wishKey, 'dropped');
     console.log(result.stdout);
     process.exitCode = result.code;
   });
@@ -3562,7 +3659,7 @@ program
   .allowUnknownOption(true)
   .allowExcessArguments(true)
   .argument('[args...]', 'review subcommand arguments')
-  .addHelpText('after', `\n${REVIEW_HELP}`)
+  .addHelpText('after', `\n${reviewHelp()}`)
   .action(async (args: string[]) => {
     await reviewCommand(args);
   });
@@ -3648,6 +3745,7 @@ program.addCommand(locksCommand());
 program.addCommand(semanticIndexCommand());
 program.addCommand(checkpointCommand());
 program.addCommand(undoCommand());
+program.addCommand(rollbackPacketCommand());
 program.addCommand(sandboxCommand());
 program.addCommand(lookoutCommand());
 program.addCommand(mcpFilterCommand());

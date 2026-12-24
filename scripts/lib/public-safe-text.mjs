@@ -13,6 +13,8 @@
 
 export const CATEGORY_CREDENTIAL = 'credential';
 export const CATEGORY_CREDENTIAL_WORD = 'credential_word';
+// A credential label followed by a value. The program drops this category for the identifiers it builds from a goal title
+// (packet_id, goal_id): a title word such as `token` is not a value there.
 export const CATEGORY_CREDENTIAL_LABEL = 'credential_label';
 export const CATEGORY_LOCAL_PATH = 'local_path';
 export const CATEGORY_REMOTE_LOCATION = 'remote_location';

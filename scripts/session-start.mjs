@@ -2459,6 +2459,17 @@ async function main() {
         }
       } catch { /* advisory: a pointer that cannot be read or consumed does not cost the other session-start context */ }
     }
+    // Pointers to the outputs that the compaction removed from the context (OMC_COMPRESS_POINTERS=1): the newest saved outputs
+    // of this session, each with its output_fetch call. Advisory: session start goes on without them.
+    if (process.env.OMC_COMPRESS_POINTERS === '1' && process.env.OMC_OUTPUT_INDEX === '1' && data.source === 'compact' && sessionId) {
+      try {
+        const { compressPointerBlock } = await import(pathToFileURL(join(__dirname, 'lib', 'compress-pointers.mjs')).href);
+        const pointers = compressPointerBlock(omcRoot, sessionId);
+        if (pointers) messages.push(`<session-restore>\n\n${cleanBlock(pointers)}\n\n</session-restore>\n\n---\n`);
+      } catch {
+        // The pointers are advisory.
+      }
+    }
     // Opt-in task list (OMC_TASK_LIST=1): after a compaction or a resume the open tasks of this agent go back into the context, once.
     let listLineAdded = (compaction.context || '').includes('Open tasks: ');
     if (process.env.OMC_TASK_LIST === '1' && (data.source === 'compact' || data.source === 'resume') && sessionId && !listLineAdded) {
@@ -2793,6 +2804,24 @@ ${contextText ? cleanBlock(cleanContent.replace(/\r\n/g, '\n')) : cleanContent}
         }
       } catch (err) {
         // Silently ignore notepad read errors
+      }
+    }
+
+    // Open wishes (OMC_WISHLIST=1): a short summary; `omc wish list` shows them all.
+    if (process.env.OMC_WISHLIST === '1') {
+      try {
+        const wishes = wishSummary(omcRoot);
+        if (wishes) {
+          const framed = envelopeText ? envelopeText.untrustedEnvelopeAround(wishes, 'transcript-text') : wishes;
+          const wishesMessage = `<wishes-context>
+${framed}
+</wishes-context>`;
+          // An untrusted-data envelope is never cut by the budget, as the wiki and auto-memory envelopes are not.
+          if (envelopeText) indivisibleMessages.add(wishesMessage);
+          messages.push(wishesMessage);
+        }
+      } catch {
+        // an unreadable wish file adds nothing to the context
       }
     }
 

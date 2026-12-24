@@ -111,6 +111,12 @@ function markerStandsSync(path) {
   }
 }
 
+/** Whether the session's marker stands, whatever the switch says: the reply daemon reads the marker only. */
+export function offRecordMarkerExists(sessionId, env = process.env) {
+  const path = offRecordMarkerPath(sessionId, env);
+  return path !== undefined && markerStandsSync(path);
+}
+
 /**
  * Synchronous egress and learning check: the switch is on and the session's marker exists. A marker that cannot be
  * read (a permission error, or a state directory that is a file) counts as present, so nothing is sent or learned.

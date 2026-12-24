@@ -70,6 +70,96 @@ describe('report_findings', () => {
     findings: Array<{ id?: string; severity: string; shortSummary: string; summary: string }>;
   };
 
+  describe('the direction and baseline axes follow OMC_REVIEW_ROUNDS', () => {
+    const savedSwitch = process.env.OMC_REVIEW_ROUNDS;
+    const axisFinding = {
+      id: 'R4',
+      severity: 'HIGH',
+      confidence: 'HIGH',
+      file: 'c.ts',
+      line: 3,
+      summary: 'The build reports success after a failed step.',
+      failureScenario: 'CI goes green on a broken build.',
+      direction: 'certifies-falsely',
+      baseline: 'regression',
+    };
+    const fieldsOfFinding = () => Object.keys(reportFindingsTool.schema.findings.element.shape);
+    const HEAD = 'a'.repeat(40);
+
+    afterEach(() => {
+      if (savedSwitch === undefined) delete process.env.OMC_REVIEW_ROUNDS;
+      else process.env.OMC_REVIEW_ROUNDS = savedSwitch;
+    });
+
+    it('without OMC_REVIEW_ROUNDS the finding schema has the base fields only', () => {
+      delete process.env.OMC_REVIEW_ROUNDS;
+
+      expect(fieldsOfFinding()).toEqual([
+        'id',
+        'severity',
+        'confidence',
+        'source',
+        'file',
+        'line',
+        'summary',
+        'failureScenario',
+        'category',
+        'outcome',
+        'outcomeNote',
+      ]);
+    });
+
+    it('with OMC_REVIEW_ROUNDS=1 the finding schema adds direction and baseline after confidence', () => {
+      process.env.OMC_REVIEW_ROUNDS = '1';
+
+      expect(fieldsOfFinding()).toEqual([
+        'id',
+        'severity',
+        'confidence',
+        'direction',
+        'baseline',
+        'source',
+        'file',
+        'line',
+        'summary',
+        'failureScenario',
+        'category',
+        'outcome',
+        'outcomeNote',
+      ]);
+    });
+
+    it('without OMC_REVIEW_ROUNDS a sent direction and baseline are not saved', async () => {
+      delete process.env.OMC_REVIEW_ROUNDS;
+
+      const reply = await call({ findings: [axisFinding] });
+
+      expect(reply.isError).toBeUndefined();
+      expect(saved().findings[0]).not.toHaveProperty('direction');
+      expect(saved().findings[0]).not.toHaveProperty('baseline');
+    });
+
+    it('with OMC_REVIEW_ROUNDS=1 a direction and a baseline are saved', async () => {
+      process.env.OMC_REVIEW_ROUNDS = '1';
+
+      const reply = await call({ headSha: HEAD, findings: [axisFinding] });
+
+      expect(reply.isError).toBeUndefined();
+      expect(saved().findings[0]).toMatchObject({ direction: 'certifies-falsely', baseline: 'regression' });
+    });
+
+    it('with OMC_REVIEW_ROUNDS=1 a call without headSha is an error that names the head to pass', async () => {
+      process.env.OMC_REVIEW_ROUNDS = '1';
+
+      const reply = await call({ findings: [axisFinding] });
+
+      expect(reply.isError).toBe(true);
+      expect(reply.content[0].text).toContain('headSha is required while OMC_REVIEW_ROUNDS=1');
+      expect(reply.content[0].text).toContain('pulls/<n>');
+      expect(reply.content[0].text).toContain('git rev-parse HEAD');
+    });
+  });
+
   it('reads and writes the review at the root of the repository from a subdirectory', async () => {
     const repo = join(base, 'repo');
     const sub = join(repo, 'src', 'deep');
@@ -275,7 +365,7 @@ describe('report_findings', () => {
 
   it('tells the review skill to report the findings with the tool', () => {
     const sentence =
-      'If the `report_findings` tool is available, call it with the final findings (and again with outcomes after fixes); a failed call is reported and never changes the review. Pass `headSha` with the full 40-character SHA of the commit reviewed (for a pull request, its head, as `git rev-parse HEAD` of that checkout gives it): `omc review submit` refuses a review that names another head, so after a new push repeat the review. After a /clear, pass the `session` argument when the current session id is known: without it the call saves under the id the server started in, and the reply names that id.';
+      'If the `report_findings` tool is available, call it with the final findings (and again with outcomes after fixes; that call repeats the same `headSha` and `profile`); a failed call is reported and never changes the review. Pass `headSha` with the full SHA (40 or 64 hexadecimal characters) of the commit reviewed (for a pull request, its head, as `git rev-parse HEAD` of that checkout gives it): `omc review submit` refuses a review that names another head, so after a new push repeat the review. While OMC_REVIEW_ROUNDS=1, `headSha` is required, also for a review without a pull request. After a /clear, pass the `session` argument when the current session id is known: without it the call saves under the id the server started in, and the reply names that id.';
     expect(readFileSync(new URL('../../../skills/review/SKILL.md', import.meta.url), 'utf8')).toContain(sentence);
   });
 
@@ -295,6 +385,15 @@ describe('report_findings', () => {
     const refused = await call({ findings: [lib], headSha: 'abc123' });
     expect(refused.isError).toBe(true);
     expect((JSON.parse(readFileSync(join(reviewsDir, 'sess-1.json'), 'utf8')) as { headSha?: string }).headSha).toBe('a'.repeat(40));
+  });
+
+  it('stores a 64-character head SHA (SHA-256) in lower case, and refuses a length between 40 and 64', async () => {
+    const ok = await call({ findings: [lib], headSha: 'B'.repeat(64) });
+    expect(ok.isError).toBeUndefined();
+    expect((JSON.parse(readFileSync(join(reviewsDir, 'sess-1.json'), 'utf8')) as { headSha?: string }).headSha).toBe('b'.repeat(64));
+
+    const between = await call({ findings: [lib], headSha: 'c'.repeat(50) });
+    expect(between.isError).toBe(true);
   });
 
   it('stores no head SHA when the call names none', async () => {

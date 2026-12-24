@@ -937,6 +937,7 @@ module.exports = {
   GUARD_BLOCKED,
   loadProfile,
   profileStateDir,
+  readDocument,
   accountsOf,
   isKeyless,
   isPrivateNetworkHost,

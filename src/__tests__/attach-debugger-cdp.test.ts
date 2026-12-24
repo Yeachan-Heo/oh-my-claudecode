@@ -2,7 +2,7 @@ import { afterEach, describe, expect, it } from 'vitest';
 import { spawn, spawnSync, type ChildProcess } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
-import { createServer } from 'node:http';
+import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import { tmpdir } from 'node:os';
 import type { AddressInfo } from 'node:net';
 import { dirname, join } from 'node:path';
@@ -161,6 +161,46 @@ function runProbe(dir: string, args: string[], killAfterMs = 20_000): Promise<{ 
     });
   });
 }
+
+describe('attach-debugger cdp-break.mjs refuses an inspector that leaves loopback', () => {
+  const servers: ReturnType<typeof createServer>[] = [];
+
+  afterEach(async () => {
+    await Promise.all(servers.splice(0).map((server) => new Promise((resolve) => server.close(() => resolve(undefined)))));
+  });
+
+  function fakeInspector(handler: (req: IncomingMessage, res: ServerResponse) => void): Promise<number> {
+    return new Promise((resolve) => {
+      const server = createServer(handler);
+      servers.push(server);
+      server.listen(0, '127.0.0.1', () => resolve((server.address() as AddressInfo).port));
+    });
+  }
+
+  it.skipIf(NODE_BELOW_22)('does not follow a redirect of /json/list', async () => {
+    let reached = false;
+    const elsewhere = await fakeInspector((_req, res) => {
+      reached = true;
+      res.end('[]');
+    });
+    const port = await fakeInspector((_req, res) => {
+      res.writeHead(302, { location: `http://127.0.0.1:${elsewhere}/json/list` });
+      res.end();
+    });
+    const result = await runProbe(fixtureDir(), ['--port', String(port), '--break', 'fix\\.mjs$:2', '--timeout', '3']);
+    expect(result.status).toBe(1);
+    expect(reached).toBe(false);
+  });
+
+  it.skipIf(NODE_BELOW_22)('refuses a target WebSocket URL that is not loopback on the probed port', async () => {
+    const port = await fakeInspector((_req, res) => {
+      res.end(JSON.stringify([{ webSocketDebuggerUrl: 'ws://10.0.0.1:9/devtools/page/1' }]));
+    });
+    const result = await runProbe(fixtureDir(), ['--port', String(port), '--break', 'fix\\.mjs$:2', '--timeout', '3']);
+    expect(result.status).toBe(1);
+    expect(result.stderr).toContain('not a loopback WebSocket URL');
+  });
+});
 
 describe('attach-debugger cdp-break.mjs (real Node inspector, no fake)', () => {
   it.skipIf(NODE_BELOW_22)('breaks at fix.mjs:2, reports locals and evaluates an expression', async () => {

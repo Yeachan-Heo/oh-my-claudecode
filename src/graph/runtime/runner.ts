@@ -78,7 +78,7 @@ import type {
   SealedGraphDescriptor,
 } from "../types.js";
 
-const DEFAULT_RUNS_ROOT_SEGMENTS = [".omc", "graph-runs"];
+export const DEFAULT_RUNS_ROOT_SEGMENTS = [".omc", "graph-runs"];
 const DESCRIPTOR_FILE_NAME = "descriptor.json";
 const REQUEST_FINGERPRINT_PATTERN = /^[a-f0-9]{64}$/;
 // Output route named on the first non-empty line of a node result (OMC_GRAPH_OUTPUT_ROUTE=on).

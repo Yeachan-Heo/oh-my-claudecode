@@ -36,6 +36,7 @@ import { undeliveredParts } from './lib/hook-context-dedup.mjs';
 import { referenceMentionNotes } from './lib/references.mjs';
 import { stripPrivate } from './lib/private-tags.mjs';
 import { resolveOmcStateRoot, resolveSessionStatePathsForHook } from './lib/state-root.mjs';
+import { advanceWishTurn } from './lib/wishlist.mjs';
 import { parseWorkflowInvocation, selectWorkflowProfile, createWorkflowState, isValidWorkflowTrackingState, isWorkflowRuntimeSupported, resolveWorkflowStagePrompt, takeWorkflowTranscriptFailure } from './lib/workflow-profile-runtime.mjs';
 import { JEV_POINTS } from './lib/jev-points.mjs';
 import { detectWorkContext, projectScanDirectory, readWorkContextMode, scanProjectFiles, stageHintNoteFor, suggestStageSkill, workContextNoteFor } from './lib/work-context.mjs';
@@ -2583,6 +2584,10 @@ async function main() {
       } catch { /* keep-awake never breaks the hook */ }
     }
     const omcRoot = await resolveOmcStateRoot(directory);
+    // One wish turn per user prompt (OMC_WISHLIST=1). Counted before any early return below.
+    if (process.env.OMC_WISHLIST === '1') {
+      try { advanceWishTurn(omcRoot); } catch { /* the counter never breaks the hook */ }
+    }
     const ownership = sessionOwnershipNotice(sessionId);
     if (ownership?.block) {
       console.log(JSON.stringify({ decision: 'block', reason: ownership.text }));
@@ -2679,6 +2684,21 @@ async function main() {
       const workContextNote = workContextNoteFor(seenPaths, workContext);
       workContextNoteText = workContextNote.text;
       commitWorkContextNote = workContextNote.commit;
+    }
+
+    // Channel stream (OMC_CHANNEL_STREAM): the turn starts; the reply daemon draws its progress draft from these rows.
+    if (process.env.OMC_CHANNEL_STREAM) {
+      try {
+        (await import('./lib/progress-draft.mjs')).recordChannelStreamRow('UserPromptSubmit', data, directory);
+      } catch { /* never breaks the hook */ }
+    }
+
+    // Opt-in automatic checkpoints and turn commits (OMC_AUTO_CHECKPOINT=1, OMC_AUTO_COMMIT=1): start the turn. Fail-open.
+    if (process.env.OMC_AUTO_CHECKPOINT === '1' || process.env.OMC_AUTO_COMMIT === '1') {
+      try {
+        const { onTurn } = await import('./lib/auto-checkpoint.mjs');
+        await onTurn({ sessionId, prompt, cwd: directory, stateDir: join(omcRoot, 'state') });
+      } catch { /* fail-open */ }
     }
 
     // Named profiles are an explicit command surface. Handle them before generic

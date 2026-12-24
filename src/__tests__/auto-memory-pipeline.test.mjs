@@ -8,6 +8,7 @@ import { tmpdir } from 'node:os';
 import { basename, join } from 'node:path';
 import { URL, fileURLToPath } from 'node:url';
 import { afterAll, describe, expect, it } from 'vitest';
+import { condense } from '../../scripts/auto-memory.mjs';
 import { setOffRecord } from '../../scripts/lib/off-record-gate.mjs';
 import { condense } from '../../scripts/auto-memory.mjs';
 
@@ -504,4 +505,25 @@ describe('auto memory pipeline: skill drafts and CLI commands', () => {
     expect(existsSync(storeOf(box, other))).toBe(true);
     expect(run(box, ['view', '--project', other]).stdout).toContain('Project B summary.');
   }, 120000);
+});
+
+describe('condense masks a secret before it cuts the text', () => {
+  const token = 'AKIAIOSFODNN7EXAMPLE';
+
+  it('a secret across the 2000-character cut of one user line is masked, not kept as a fragment', () => {
+    // The token starts at 1989: the cut at 2000 keeps its first eleven characters, which the mask cannot match alone.
+    const out = condense([{ kind: 'user', text: `${'ok '.repeat(663)}${token}` }]);
+    expect(out).not.toContain('IOSFOD');
+  });
+
+  it('a secret across the start of the newest 60000-character window is masked, not kept as a fragment', () => {
+    // The token starts at 1005 of the joined text, which is 61009 characters long, so the window starts at 1009: the fifth
+    // character of the token.
+    const entries = [{ kind: 'user', text: `${'ok '.repeat(333)}${token}` }];
+    for (let index = 0; index < 59; index += 1) entries.push({ kind: 'user', text: `${'ok '.repeat(333)}o` });
+    entries.push({ kind: 'user', text: 'ok '.repeat(188) });
+    const out = condense(entries);
+    expect(out.length).toBeLessThanOrEqual(60000);
+    expect(out).not.toContain('IOSFOD');
+  });
 });

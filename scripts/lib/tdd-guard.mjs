@@ -199,14 +199,14 @@ export function absoluteWriteTargets(toolName, data, cwd) {
     if (typeof command !== 'string' || command.trim() === '') return [];
     return bashWriteTargets(tokenizeBash(command), { cwd, judge: hardeningJudge }).filter((t) => !t.unread).map((t) => ({ what: t.what, path: t.path }));
   }
-  // The patch and text tools resolve their path fields against the writer's root (patchWriterRoot), as their writer does.
-  const fieldBase = TDD_PATCH_WRITE_TOOLS.has(bareToolName(toolName)) ? patchWriterRoot(cwd) : cwd;
+  // A patch call also names the files of its patch headers, an edit_file call those of its sections, resolved against the root the patch writer uses.
+  const patch = TDD_PATCH_WRITE_TOOLS.has(bareToolName(toolName));
+  const root = patch ? patchWriterRoot(cwd) : cwd;
   const targets = [];
   for (const input of [data?.tool_input, data?.toolInput]) {
     if (input === null || typeof input !== 'object' || Array.isArray(input)) continue;
-    for (const field of WRITE_PATH_FIELDS) {
-      const value = input[field];
-      if (typeof value === 'string' && value.trim() !== '') targets.push({ what: toolName, path: resolve(fieldBase, value) });
+    for (const value of [...WRITE_PATH_FIELDS.map((field) => input[field]), ...(patch ? patchTargetsOf(input) : []), ...editPaths(toolName, input)]) {
+      if (typeof value === 'string' && value.trim() !== '') targets.push({ what: toolName, path: resolve(root, value) });
     }
     for (const value of patchTargetsOf(input)) targets.push({ what: toolName, path: resolve(patchWriterRoot(cwd), value) });
   }

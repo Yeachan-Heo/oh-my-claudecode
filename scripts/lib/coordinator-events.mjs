@@ -195,7 +195,8 @@ export function hookCoordinatorKey(data, env = process.env) {
   return coordinatorEnabled() ? registryKeyOf(sessionId) : null;
 }
 
-const boundText = (value) => (typeof value === 'string' ? value.slice(0, TURN_TEXT_MAX_CHARS) : '');
+// Masked before it is cut: a secret that crossed the cut would no longer match the mask.
+const boundText = (value) => (typeof value === 'string' ? maskSecrets(value).slice(0, TURN_TEXT_MAX_CHARS) : '');
 
 /** Stop hook, no blocking decision left: the turn is complete. Never throws (a log failure never blocks a stop). */
 export function recordTurnCompleted(data, env = process.env) {

@@ -403,20 +403,28 @@ function isFired(session, key) {
  * A deny rule that was not decided (its input was cut, or the call budget ran out) fails closed: the call is refused, since
  * the rule could not check it. The reason keeps the rule text and says why.
  */
-export function preToolContentDecision(session, { toolName, toolInput }) {
+export function preToolContentDecision(session, { toolName, toolInput, bashCommands = [] }) {
   const input = toolInput && typeof toolInput === 'object' ? toolInput : {};
-  const callInput = {
+  // The bash programs of a sandbox call are matched as Bash calls with their text, so a rule for the Bash tool applies to them.
+  const calls = [{
     on: 'tool-input',
     toolName,
     filePath: typeof input.file_path === 'string' ? input.file_path : undefined,
     command: typeof input.command === 'string' ? input.command : undefined,
     text: toolInputText(toolInput),
-  };
-  const { matches, skipped } = matchRules(session, callInput, (rule) => rule.metadata.action !== 'deny' && rule.metadata.repeat !== 'always' && isFired(session, rule.contentHash));
+  }];
+  for (const command of bashCommands) calls.push({ on: 'tool-input', toolName: 'Bash', filePath: undefined, command, text: toolInputText({ command }) });
+  const matched = new Set();
+  let undecided;
+  for (const call of calls) {
+    const { matches, skipped } = matchRules(session, call, (rule) => rule.metadata.action !== 'deny' && rule.metadata.repeat !== 'always' && isFired(session, rule.contentHash));
+    for (const rule of matches) matched.add(rule);
+    // A skipped deny rule refuses the call only when its when block holds for the call: the keys of the call do not need the cut text.
+    undecided ??= skipped.find((rule) => rule.metadata.action === 'deny' && whenHoldsFor(session, rule, call));
+  }
+  const matches = [...matched];
   const deny = matches.find((rule) => rule.metadata.action === 'deny');
   if (deny) return { deny: ruleText(deny), remind: null };
-  // A skipped deny rule refuses the call only when its when block holds for the call: the keys of the call do not need the cut text.
-  const undecided = skipped.find((rule) => rule.metadata.action === 'deny' && whenHoldsFor(session, rule, callInput));
   if (undecided) {
     return {
       deny: `${ruleText(undecided)}\n\nThe call is refused because this rule could not be checked: the input is over 65536 characters or the rules ran out of their time budget.`,

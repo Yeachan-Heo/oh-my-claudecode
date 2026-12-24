@@ -139,8 +139,8 @@ const SCENARIOS: Scenario[] = [
   { id: 'skill-state-expansion-block', script: 'skill-state-expansion.mjs', seed: ['skill-states'], env: { OMC_SKILL_STATES: '1' }, payload: { hook_event_name: 'UserPromptExpansion', command_name: 'oh-my-claudecode:tdd', prompt: '/oh-my-claudecode:tdd' } },
   { id: 'pte-skill-state-deny', script: 'pre-tool-enforcer.mjs', seed: ['skill-states'], env: { OMC_SKILL_STATES: '1' }, payload: pre('Skill', { skill: 'oh-my-claudecode:tdd' }) },
   { id: 'si-match', script: 'skill-injector.mjs', seed: ['learned'], payload: { hook_event_name: 'UserPromptSubmit', prompt: 'I have a flaky vitest test with fake timers, help' } },
-  { id: 'tom-text', script: 'skill-injector.mjs', env: { OMC_TOP_OF_MIND_TEXT: 'Never push to main' }, payload: { hook_event_name: 'UserPromptSubmit', prompt: 'hi' }, expectStdout: ['<top-of-mind>', 'Never push to main'] },
-  { id: 'tom-directives', script: 'skill-injector.mjs', seed: ['project-directive'], env: { OMC_TOP_OF_MIND_DIRECTIVES: '1' }, payload: { hook_event_name: 'UserPromptSubmit', prompt: 'hi' }, expectStdout: ['<top-of-mind>', 'Never use rm -rf'] },
+  { id: 'tom-text', script: 'skill-injector.mjs', env: { OMC_TOP_OF_MIND_TEXT: 'Never push to main' }, payload: { hook_event_name: 'UserPromptSubmit', prompt: 'hi' }, expectStdout: ['<top-of-mind>', 'Never push to main'], expectOut: ['<top-of-mind>', 'Never push to main'] },
+  { id: 'tom-directives', script: 'skill-injector.mjs', seed: ['project-directive'], env: { OMC_TOP_OF_MIND_DIRECTIVES: '1' }, payload: { hook_event_name: 'UserPromptSubmit', prompt: 'hi' }, expectStdout: ['<top-of-mind>', 'Never use rm -rf'], expectOut: ['<top-of-mind>', 'Never use rm -rf'] },
   { id: 'si-media-off', script: 'skill-injector.mjs', payload: { hook_event_name: 'UserPromptSubmit', prompt: 'przeczytaj missing.mp3' } },
   { id: 'si-media-on-missing', script: 'skill-injector.mjs', env: { OMC_MEDIA_UNDERSTANDING: '1' }, payload: { hook_event_name: 'UserPromptSubmit', prompt: 'przeczytaj missing.mp3' } },
   { id: 'ss-startup', script: 'session-start.mjs', seed: ['update-cache'], env: { OMC_HOOK_BACKGROUND_CHILD: '1', OMC_NOTIFY: '0' }, payload: { hook_event_name: 'SessionStart', source: 'startup', model: 'claude-opus-4-7' } },
@@ -205,6 +205,7 @@ const SCENARIOS: Scenario[] = [
   { id: 'ss-archive', script: 'session-archive.mjs', payload: { hook_event_name: 'SessionStart', source: 'startup', model: 'claude-opus-4-7' } },
   { id: 'stop-dispatch', script: 'stop-dispatch.mjs', payload: stop('Done.') },
   { id: 'se-exit', script: 'session-end.mjs', payload: { hook_event_name: 'SessionEnd', reason: 'prompt_input_exit' } },
+  { id: 'cs-stopfailure', script: 'channel-stream-hook.mjs', payload: { hook_event_name: 'StopFailure', session_id: 'sess-cs', error: 'rate_limit' } },
   // Outside an account session (no OMC_ACCOUNTS_STATE_DIR) each account notice hook ends with no output.
   { id: 'an-stop', script: 'accounts-notice.mjs', args: ['stop'], payload: stop('Done.') },
   { id: 'an-prompt', script: 'accounts-notice.mjs', args: ['prompt'], payload: { hook_event_name: 'UserPromptSubmit', prompt: 'continue' } },

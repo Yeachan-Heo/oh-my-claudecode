@@ -349,6 +349,7 @@ export const STANDALONE_HOOK_LIB_FILES = [
   'tool-groups.mjs',
   'utf8-bom.mjs',
   'windows-search.mjs',
+  'wishlist.mjs',
   'whats-new-manifest.mjs',
   'whats-new-notice.mjs',
   'work-context.mjs',

@@ -39,13 +39,23 @@ export interface SearchOptions {
   limit?: number;
   /** Keep only sources of this kind prefix. */
   source?: FtsSourceKind | null;
+  /** Keep only sources of this exact kind (the kind of an upsert). */
+  kind?: string | null;
+  /** Keep only sources created at or after this time, in milliseconds. */
+  since?: number | null;
   /** `rank` (fused rank, default) or `recent` (newest source first). */
   sort?: 'rank' | 'recent';
+  /** Keep only sources with one of these sha prefixes (null keeps all; an empty list keeps none). */
+  shas?: string[] | null;
+  /** One hit per source, the source's best chunk; the limit counts sources. Default false. */
+  perSource?: boolean;
 }
 
 export interface SearchHit {
   sha: string;
   kind: string;
+  /** The row key of an upsert row; null for a source of add. */
+  key: string | null;
   session: string | null;
   agent: string | null;
   tool: string | null;
@@ -65,6 +75,39 @@ export interface FetchOptions {
   pattern?: string | null;
   /** Lines kept before and after each match. Default 0. */
   context_lines?: number;
+}
+
+export interface RowInput {
+  /** 1 to 64 letters, digits, `_` or `-`; unique within the index. */
+  key: string;
+  /** Orders the rows of one reference; a non-negative integer. */
+  pos: number;
+  text: string;
+  /** Row time in milliseconds. */
+  created: number;
+  session?: string | null;
+  agent?: string | null;
+  tool?: string | null;
+}
+
+export interface UpsertResult {
+  /** New rows and rows whose text changed. */
+  added: number;
+  /** Rows of the reference that are no longer given. */
+  removed: number;
+}
+
+export interface Row {
+  key: string;
+  kind: string;
+  ref: string;
+  pos: number;
+  sha: string;
+  session: string | null;
+  agent: string | null;
+  tool: string | null;
+  created: number;
+  text: string;
 }
 
 export interface FetchResult {
@@ -100,14 +143,48 @@ export function closeStore(store: FtsStore | null): void;
  */
 export function add(store: FtsStore | null, entry: AddEntry): AddResult | null;
 
+/**
+ * Stores one source under its key in place of the one already stored under it: a changed text is indexed again, the same text
+ * keeps its chunks and takes a new `created` time. `added` is false for the same text. Returns null when the store is null or a
+ * damaged index was just replaced. Throws a TypeError for a bad `kind`, `sourceKey` or `text`.
+ */
+export function replaceSource(store: FtsStore | null, entry: AddEntry): AddResult | null;
+
 /** Chunks matching the query, best first; [] for an empty query, a null store or a damaged index. */
 export function search(store: FtsStore | null, query: string, options?: SearchOptions): SearchHit[];
+
+/** The newest sources of one session that the main agent stored (a subagent's are left out; null matches sources stored without one), newest first; [] for a null store. */
+export function listSources(
+  store: FtsStore | null,
+  options?: { session?: string | null; limit?: number },
+): { sha: string; kind: string; tool: string | null; created: number; bytes: number }[];
 
 /**
  * Reads a stored source by its sha prefix. Returns null for an unknown sha, a null store or a damaged index. Throws a TypeError
  * for a malformed sha or option, and a SyntaxError for an invalid `pattern`.
  */
 export function fetch(store: FtsStore | null, sha: string, options?: FetchOptions): FetchResult | null;
+
+/**
+ * Replaces the rows of one reference under `kind`: new and changed rows are indexed, rows no longer given are removed. Returns
+ * null when the store is null or a damaged index was just replaced. Throws a TypeError for a bad kind, ref or row.
+ */
+export function upsert(store: FtsStore | null, kind: string, ref: string, rows: RowInput[]): UpsertResult | null;
+
+/** The row with this key, or null for an unknown key, a null store or a damaged index. Throws a TypeError for a bad key. */
+export function getRow(store: FtsStore | null, key: string): Row | null;
+
+/**
+ * The row with this key with up to `before` rows before and `after` rows after it (same kind and reference, position order),
+ * or null for an unknown key, a null store or a damaged index.
+ */
+export function neighbors(store: FtsStore | null, key: string, options?: { before?: number; after?: number }): Row[] | null;
+
+/** The string stored under `key` by setMeta, or null. */
+export function getMeta(store: FtsStore | null, key: string): string | null;
+
+/** Stores a string under `key`, overwriting it. A null store does nothing. */
+export function setMeta(store: FtsStore | null, key: string, value: string): void;
 
 /**
  * Deletes the sources older than each index's retention under `<stateRoot>/state/fts`. Returns the number removed; 0 when the

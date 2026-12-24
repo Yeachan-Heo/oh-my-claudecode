@@ -10,6 +10,7 @@ import { resolveOmcStateRoot } from './lib/state-root.mjs';
 import {
   PROVIDER_BINARIES,
   buildProviderArgs,
+  resolveCopilotModel,
   buildProviderEnv,
   resolveCopilotModel,
   shouldPipePromptViaStdin,

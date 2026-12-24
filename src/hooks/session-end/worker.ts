@@ -4,6 +4,7 @@ import { randomUUID } from 'crypto';
 import { fileURLToPath } from 'url';
 import { claimSessionEndAction, claimSessionEndDiscoveryTickets, claimSessionEndJob, failClosedExhaustedForegroundCleanup, failClosedMissingCoreProducer, finishSessionEndAction, markSessionEndActionRunner, readSessionEndJob, reapStaleSessionEndOwner, recordSessionEndWorkerExit, recoverPreparedCoreProducer, releaseSessionEndDiscoveryTicket, releaseSessionEndJob, renewSessionEndLease, type SessionEndActionName, updateSessionEndActionPayload, type SessionEndActionAuthority, recordSessionEndPresence } from './cleanup-manifest.js';
 import { runSessionEndAction } from './action-runner.js';
+import { chatAdapterEnvironment } from '../../notifications/platforms/registry.js';
 import { presenceEnvironmentKeys, readSessionEndPresence, sessionEndPresenceNeeded } from '../../lib/presence.js';
 import { armSessionEndActionWatchdog } from './action-watchdog.js';
 import { getProcessStartIdentity, isProcessIdentityLive } from '../../platform/process-utils.js';
@@ -26,7 +27,8 @@ export function workerEnvironment(): NodeJS.ProcessEnv {
   // ANTHROPIC_* carries model provider auth/routing (API key, base URL, token);
   // without it worker-spawned sessions exit "Not logged in" immediately.
   const authPassthrough = Object.entries(process.env).filter(([key]) => key.startsWith('ANTHROPIC_'));
-  return Object.fromEntries([...keys.flatMap((key) => process.env[key] === undefined ? [] : [[key, process.env[key]] as const]), ...authPassthrough]);
+  // Chat adapters: each one's OMC_<ID> switch and its OMC_<ID>_* settings, so a session-end notification reaches them.
+  return { ...Object.fromEntries([...keys.flatMap((key) => process.env[key] === undefined ? [] : [[key, process.env[key]] as const]), ...authPassthrough]), ...chatAdapterEnvironment() };
 }
 export function spawnSessionEndWorker(payload: SessionEndWorkerPayload): boolean {
   try {

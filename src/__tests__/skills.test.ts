@@ -69,7 +69,7 @@ describe('Builtin Skills', () => {
   });
 
   describe('createBuiltinSkills()', () => {
-    it('should return correct number of skills (186 canonical + 2 aliases)', () => {
+    it('should return correct number of skills (190 canonical + 2 aliases)', () => {
       const skills = createBuiltinSkills();
       // 188 entries: 186 canonical skills (88 + brainstorm + content-anatomy + owner-goals + agent-topology, agent-quality, standup, video-pipeline, goal-draft, co-change, blue-green-deploy, pr-program, actions-audit, repo-health, data-analysis, bot-webhook-ui, learn-codebase, beads, doc-sync, release-watch, plan-clusters, design-audit, pathfinder, screenpipe, km, doc-delivery and whats-new + compress-file + design-lineage + issues + guard + council + extragoal + plan-attest + webchat + curate-skills + connectors + aside + ui-design-qa + import-session + debate + hook-author + computer-use + repo-recap + semantic-grep-install + stuck + healthcheck + instructions-promote + mcp-call + session-audit + blocked-page-recovery + browser + integration-branch + perf-diagnosis + code-wiki + mobile-qa + team-report + refine + api-design + string-review + adversarial-qa + agent-reproduce-align + agent-reproduce-feature + ccg + deep-dive + find-simplifications + learner + mcp-setup + merge-readiness + omc-reference + omc-teams + prompt-craft + refactor + repo-hygiene + sciomc + tech-debt-audit + test-audit + ultraqa + ultrawork + writer-memory + eval-integrity + moonshot + native-first + design-extract + migrate-config + tune + graph-design + streamdeck-cmux + api-debug + attach-debugger + visual-qa + discipline + manager + one-three-one) + 2 aliases (cancel-ralph, psm)
       expect(skills).toHaveLength(188);
@@ -134,6 +134,7 @@ describe('Builtin Skills', () => {
         'agent-reproduce-feature',
         'agent-topology',
         'ai-slop-cleaner',
+        'annotate',
         'api-debug',
         'api-design',
         'architect',
@@ -141,6 +142,7 @@ describe('Builtin Skills', () => {
         'arena',
         'ask',
         'aside',
+        'effort-estimate',
         'ask-navigator',
         'attach-debugger',
         'autopilot',
@@ -227,10 +229,12 @@ describe('Builtin Skills', () => {
         'map',
         'mcp-setup',
         'merge-readiness',
+        'migrate-config',
         'minimal-code-discipline',
         'minimal-prose-discipline',
         'mobile-qa',
         'migrate-config',
+        'mem-search',
         'models',
         'moonshot',
         'native-first',
@@ -248,6 +252,7 @@ describe('Builtin Skills', () => {
         'perf-diagnosis',
         'pr-program',
         'pr-reviewers',
+        'issue-create',
         'personal-mode',
         'plan-clusters',
         'principles',
@@ -281,11 +286,11 @@ describe('Builtin Skills', () => {
         'stacked-delivery',
         'standup',
         'statechart',
+        'streamdeck-cmux',
         'string-review',
         'stuck',
         'show-me-your-work',
         'skill',
-        'streamdeck-cmux',
         'skillify',
         'task-list',
         'tdd',

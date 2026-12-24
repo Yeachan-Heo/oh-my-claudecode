@@ -15,6 +15,9 @@ import { hardenWindowsExeSearch } from '../../../scripts/lib/windows-search.mjs'
 
 hardenWindowsExeSearch();
 
+// Node 22's global WebSocket, named explicitly; the version check below exits before it is used on older Node.
+const { WebSocket } = globalThis;
+
 const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '::1']);
 const MAX_VALUE_CHARS = 2048;
 // Local variables whose names look like credentials are printed as <redacted> unless --show-secrets.
@@ -98,12 +101,29 @@ function withTimeout(promise, ms, label) {
   return Promise.race([promise, timeout]).finally(() => clearTimeout(timer));
 }
 
+// A target's WebSocket URL must be ws: or wss:, on a loopback host, on the port that was probed.
+function isInspectorSocketUrl(text) {
+  let url;
+  try {
+    url = new URL(text);
+  } catch {
+    return false;
+  }
+  if (url.protocol !== 'ws:' && url.protocol !== 'wss:') return false;
+  const port = url.port === '' ? (url.protocol === 'wss:' ? 443 : 80) : Number(url.port);
+  return LOOPBACK_HOSTS.has(url.hostname.replace(/^\[(.*)\]$/, '$1')) && port === opts.port;
+}
+
 async function findTargetSocket() {
-  const response = await fetch(`${base}/json/list`);
+  // A redirect is an error: the inspector answers on the probed port, and no other host is asked.
+  const response = await fetch(`${base}/json/list`, { redirect: 'error' });
   if (!response.ok) throw new Error(`/json/list returned HTTP ${response.status}`);
   const targets = await response.json();
   const target = targets.find((t) => typeof t.webSocketDebuggerUrl === 'string');
   if (!target) throw new Error('no debuggable target on the inspector port');
+  if (!isInspectorSocketUrl(target.webSocketDebuggerUrl)) {
+    throw new Error(`inspector target is not a loopback WebSocket URL on port ${opts.port}`);
+  }
   return target.webSocketDebuggerUrl;
 }
 

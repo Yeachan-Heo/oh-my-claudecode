@@ -1,4 +1,4 @@
-import type { MediaKind } from './media-jobs.mjs';
+import type { MediaKind, MediaRequestOptions } from './media-jobs.mjs';
 
 export type MediaProviderName = 'fal' | 'command';
 
@@ -28,7 +28,14 @@ export interface MediaDownload {
 export interface MediaAdapter<H = unknown> {
   readonly name: MediaProviderName;
   available(kind: MediaKind, config: MediaConfig, env: MediaEnv): boolean;
-  start(request: { kind: MediaKind; prompt: string; config: MediaConfig; env: MediaEnv; deadline?: number }): Promise<H>;
+  start(request: {
+    kind: MediaKind;
+    prompt: string;
+    options?: MediaRequestOptions;
+    config: MediaConfig;
+    env: MediaEnv;
+    deadline?: number;
+  }): Promise<H>;
   poll(handle: H, context: { env: MediaEnv }): Promise<MediaPollResult>;
   download(handle: H, context: { env: MediaEnv; kind: MediaKind; config: MediaConfig }): Promise<MediaDownload>;
   cancel?(handle: H, context: { env: MediaEnv }): void | Promise<void>;

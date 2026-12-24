@@ -450,6 +450,14 @@ describe('model call failures and masking', () => {
     await expect(extractNotes(windowOf([event({ id: 'm1', ts: T0 })]), {}, run)).rejects.toThrow('exited with code 1: Not logged in');
   });
 
+  it('masks a secret that straddles the 200-character cut of the first stderr line', async () => {
+    // The key starts at character 191, so it is cut inside its body at 200; written in parts so that this file holds no whole key.
+    const run = async () => ({ code: 1, signal: null, stdout: '', stderr: `${'a'.repeat(190)} sk-${'Q'.repeat(24)}`, timedOut: false, error: null });
+    const error = await extractNotes(windowOf([event({ id: 'm1', ts: T0 })]), {}, run).then(() => null, (failure: Error) => failure);
+    expect(error?.message).toContain('exited with code 1');
+    expect(error?.message).not.toContain('Q'.repeat(4));
+  });
+
   it('throws when the call timed out, and when the answer reports an error', async () => {
     const timedOut = async () => ({ code: null, signal: 'SIGTERM', stdout: '', stderr: '', timedOut: true, error: null });
     const failed = async () => ({ code: 0, signal: null, stdout: JSON.stringify({ result: 'Not logged in', is_error: true }), stderr: '', timedOut: false, error: null });

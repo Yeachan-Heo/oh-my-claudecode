@@ -20,6 +20,9 @@ export function offRecordNearMiss(prompt: unknown): boolean;
 /** The marker file of a session, or undefined when no session id or no home directory is known. */
 export function offRecordMarkerPath(sessionId: string | undefined, env?: Record<string, string | undefined>): string | undefined;
 
+/** Whether the session's marker file exists, whatever the switch says. */
+export function offRecordMarkerExists(sessionId: string | undefined, env?: Record<string, string | undefined>): boolean;
+
 /** Synchronous egress check: the switch is on and the session's marker exists. */
 export function offRecordMarkedSync(sessionId: string | undefined, env?: Record<string, string | undefined>): boolean;
 

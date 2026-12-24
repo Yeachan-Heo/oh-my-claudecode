@@ -217,6 +217,10 @@ describe('classifyTempFile', () => {
     const inScratch = makeFile('test_s.py', scratch);
     expect(classifyTempFile(inScratch, { scratchpadDir: scratch })).toBeNull();
 
+    // The session scratchpad lives under a claude-* tree of the temp root, so the segment rule excludes it too.
+    const scratchpad = makeFile('test_s.py', join(root, 'claude-1000', 'session', 'scratchpad'));
+    expect(classifyTempFile(scratchpad, { tmpRoot: root })).toBeNull();
+
     // The alternative root exists and the file is real and outside it, so only the isInside rule refuses it.
     const elsewhere = join(root, 'elsewhere');
     mkdirSync(elsewhere);

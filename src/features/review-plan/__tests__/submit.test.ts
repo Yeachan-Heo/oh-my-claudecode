@@ -7,6 +7,7 @@ import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { submitReview, type GhResult, type GhRunner, type SubmitOptions, type SubmitResult } from '../submit.js';
+import { recordRound } from '../../review-rounds/index.js';
 
 const REPO = 'o/r';
 const PR = 7;
@@ -208,6 +209,7 @@ beforeEach(async () => {
 
 afterEach(async () => {
   delete process.env.OMC_ENABLE_REVIEW_SUBMIT;
+  delete process.env.OMC_REVIEW_ROUNDS;
   await rm(dir, { recursive: true, force: true });
 });
 
@@ -485,6 +487,40 @@ describe('omc review submit', () => {
 
     expect(result.plannedDismissals).toEqual([]);
     expect(callsMatching(calls, '--method PUT')).toHaveLength(0);
+  });
+
+  it('dismisses nothing when the saved review says REQUEST CHANGES and its blocking finding is deferred by round 1', async () => {
+    process.env.OMC_REVIEW_ROUNDS = '1';
+    await writeFixtures('REQUEST CHANGES', HEAD, []);
+    // A HIGH finding that is fails-closed and new-surface is deferred by the critical floor: the round publishes COMMENT.
+    const saved = JSON.parse(await readFile(artifactFile, 'utf8'));
+    saved.findings = [
+      { severity: 'HIGH', confidence: 'HIGH', direction: 'fails-closed', baseline: 'new-surface', file: 'src/a.ts', summary: 'Crash', shortSummary: 'Crash', failureScenario: 'Crash on empty input' },
+    ];
+    await writeFile(artifactFile, JSON.stringify(saved));
+    const round = recordRound({ pr: PR, artifactFile, srcLines: 10, floor: 'critical', cwd: dir });
+    expect(round.round).toBe(1);
+    expect(round.deferred).toHaveLength(1);
+
+    const earlier = review(4, 'CHANGES_REQUESTED', BOT, `${REPORT}
+
+${ledger(1, OTHER_HEAD)}`);
+    const calls: Call[] = [];
+    const result = submitReview({
+      repo: REPO,
+      pr: PR,
+      artifactFile,
+      planFile,
+      cwd: dir,
+      dryRun: false,
+      gh: fakeGh(hubWith({ reviews: [earlier] }), calls),
+      warn: () => undefined,
+    });
+
+    expect(result.posted).toBe(true);
+    expect(callsMatching(calls, '--method POST')).toHaveLength(1);
+    expect(callsMatching(calls, '--method PUT')).toHaveLength(0);
+    expect(result.staleReviewsDismissed).toBe(0);
   });
 
   it('fails the posting when the review POST is refused, and dismisses nothing', async () => {

@@ -1901,6 +1901,16 @@ async function main() {
     try { data = JSON.parse(input); } catch {}
     const directory = data.cwd || data.directory || process.cwd();
 
+    // One wish turn per user prompt (OMC_WISHLIST=1). Counted before the prompt checks below, as in scripts/keyword-detector.mjs.
+    if (process.env.OMC_WISHLIST === '1') {
+      try {
+        const { advanceWishTurn } = await import(pathToFileURL(join(__dirname, 'lib', 'wishlist.mjs')).href);
+        advanceWishTurn(await resolveOmcStateRoot(directory));
+      } catch {
+        // The counter never breaks the hook.
+      }
+    }
+
     // With OMC_PRIVATE_TAGS=1 the private text is removed once, here, so the state files never keep it (same as scripts/keyword-detector.mjs).
     const prompt = process.env.OMC_PRIVATE_TAGS === '1' ? stripPrivate(extractPrompt(input)) : extractPrompt(input);
     if (!prompt) {
