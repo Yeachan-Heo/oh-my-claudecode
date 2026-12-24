@@ -169,6 +169,14 @@ describe("subagent-lock test contract", () => {
     const ci = readRepoFile(".github/workflows/ci.yml");
 
     assertWorkflowCommands(ci, "test-shard", SHARD_FUNCTIONAL_RUN);
+    const shardJob = extractJob(ci, "test-shard");
+    expect(shardJob).toMatch(/^        shard: \[1, 2\]$/m);
+    const shardPerf = extractSteps(shardJob).find(
+      (step) => step.run === PERF_COMMAND,
+    );
+    expect(shardPerf?.raw, "perf step must run only in shard 1").toMatch(
+      /^        if: matrix\.shard == 1$/m,
+    );
     assertWorkflowCommands(ci, "release", FUNCTIONAL_RUN, true);
     expect(extractJob(ci, "build")).toMatch(
       /^    needs: \[[^\]]*\btest\b[^\]]*\]$/m,
