@@ -21,6 +21,14 @@ A switch is on only at exactly `1`, except the Obsidian switch, which is on for 
 
 The token is never written to a log.
 
+## What never leaves
+
+- Every published title, body, tag and source has the stored secrets, `<private>` blocks and secret shapes masked first.
+- Nothing is queued or sent for an off-record session (`OMC_OFF_RECORD=1`), the current one or one that a page names as its source.
+- An item is held back when the secret store cannot be read, when its title holds a secret, and, with `OMC_PUBLIC_BOUNDARY=1`, when
+  the public boundary rules refuse it or cannot be read.
+- With the security policy `disableExternalLLM` only the Obsidian vault receives entries.
+
 ## How entries move
 
 A stored wiki page or a new project note becomes one file in `<omc state>/memory-publish/queue/`. Saving the memory does not depend on

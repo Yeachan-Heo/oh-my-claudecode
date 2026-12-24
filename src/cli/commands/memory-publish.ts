@@ -6,6 +6,7 @@ import { resolve } from 'node:path';
 import type { Command } from 'commander';
 import { listPages, readPage } from '../../hooks/wiki/storage.js';
 import { claimDrain, releaseDrain } from '../../features/memory-publish/drainer.js';
+import { outwardEntry, publishOffRecord } from '../../features/memory-publish/guard.js';
 import { OBSIDIAN_MAX_PAGES, publishObsidianPages, type ObsidianPage, type ObsidianPublishResult } from '../../features/memory-publish/obsidian.js';
 import { projectSegment } from '../../features/memory-publish/queue.js';
 import { runMemoryPublishDrain } from '../../features/memory-publish/run.js';
@@ -32,14 +33,15 @@ export async function memoryPublishObsidianCommand(options: MemoryPublishObsidia
     if (options.vault === undefined) throw new Error('--vault <absolute path> is required');
     if (options.source === undefined) throw new Error('--source <label> is required');
     const project = projectRootOf(options.project);
+    if (publishOffRecord()) throw new Error('this session is off-record: nothing is published');
     const vault = options.vault;
     const source = options.source;
     const projectName = project.split(/[\\/]/).filter(Boolean).pop() ?? project;
     const projectFolder = projectSegment(project);
-    const pagesOf = (names: string[]): ObsidianPage[] => names.map(name => {
+    const pagesOf = (names: string[]): ObsidianPage[] => names.flatMap(name => {
       const page = readPage(project, name);
       if (page === null) throw new Error(`no readable wiki page ${name}`);
-      return {
+      const note = outwardEntry(project, {
         key: page.filename,
         title: page.frontmatter.title,
         project: projectName,
@@ -48,11 +50,18 @@ export async function memoryPublishObsidianCommand(options: MemoryPublishObsidia
         tags: page.frontmatter.tags,
         sources: page.frontmatter.sources,
         created: page.frontmatter.created,
-      };
+      });
+      if (note === null) {
+        console.error(`held back ${name}: it must not leave this computer`);
+        return [];
+      }
+      return [note];
     });
     const result: ObsidianPublishResult = { created: [], skipped: [] };
     const publish = (names: string[]): void => {
-      const part = publishObsidianPages(vault, source, pagesOf(names));
+      const pages = pagesOf(names);
+      if (pages.length === 0) return;
+      const part = publishObsidianPages(vault, source, pages);
       result.created.push(...part.created);
       result.skipped.push(...part.skipped);
     };

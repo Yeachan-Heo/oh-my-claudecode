@@ -9,6 +9,7 @@ import { dirname, join } from 'node:path';
 import { drainPublishQueue, type DrainReport, type PublishSink } from './drain.js';
 import { claimDrain, releaseDrain } from './drainer.js';
 import { gbrainSinkFromEnv } from './gbrain.js';
+import { allowedSinks, publishOffRecord } from './guard.js';
 import { notionSinkFromEnv } from './notion.js';
 import { createObsidianSink } from './obsidian.js';
 import { enabledSinks, listPublishQueue, publishEnabled } from './queue.js';
@@ -47,16 +48,22 @@ export function buildPublishSinks(env: NodeJS.ProcessEnv, sourceId: string): Pub
   return sinks;
 }
 
-/** Publishing runs for the project and at least one sink is switched on. */
+/** Publishing runs for the project, at least one switched-on sink is allowed, and this session is not off-record. */
 function publishingOn(project: string, env: NodeJS.ProcessEnv): boolean {
-  return publishEnabled(project, env) && enabledSinks(env).length > 0;
+  return publishEnabled(project, env) && allowedSinks(project, enabledSinks(env)).length > 0 && !publishOffRecord([], env);
+}
+
+/** The built sinks the security policy of the project allows. */
+function projectSinks(project: string, env: NodeJS.ProcessEnv, sourceId: string): PublishSink[] {
+  const allowed = allowedSinks(project, enabledSinks(env));
+  return buildPublishSinks(env, sourceId).filter(sink => allowed.includes(sink.name));
 }
 
 /** One pass over the queue of a project with the sinks that are switched on. */
 export async function runMemoryPublishDrain(project: string, env: NodeJS.ProcessEnv = process.env): Promise<DrainReport> {
   if (!publishingOn(project, env)) return { published: 0, skipped: 0, stopped: {} };
   const sourceId = loadOrCreatePublishSourceId(publishSourceIdPath(env));
-  return drainPublishQueue(project, buildPublishSinks(env, sourceId));
+  return drainPublishQueue(project, projectSinks(project, env, sourceId));
 }
 
 /**
@@ -68,7 +75,7 @@ export async function runMemoryPublishDrain(project: string, env: NodeJS.Process
 export async function runMemoryPublishDrainProcess(project: string, env: NodeJS.ProcessEnv = process.env): Promise<void> {
   if (!publishingOn(project, env)) return;
   const sourceId = loadOrCreatePublishSourceId(publishSourceIdPath(env));
-  let sinks = buildPublishSinks(env, sourceId);
+  let sinks = projectSinks(project, env, sourceId);
   const given = new Set<string>();
   const unseen = (): boolean => listPublishQueue(project).some(name => !given.has(name));
   while (sinks.length > 0 && unseen()) {

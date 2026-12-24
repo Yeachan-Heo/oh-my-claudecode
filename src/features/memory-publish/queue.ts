@@ -10,6 +10,7 @@ import { basename, join } from 'node:path';
 import { atomicWriteFileSync } from '../../lib/atomic-write.js';
 import { getOmcRoot } from '../../lib/worktree-paths.js';
 import { startPublishDrain } from './drainer.js';
+import { allowedSinks, outwardEntry } from './guard.js';
 
 export const PUBLISH_SINK_NAMES = ['obsidian', 'gbrain', 'notion'] as const;
 export type PublishSinkName = (typeof PUBLISH_SINK_NAMES)[number];
@@ -123,11 +124,17 @@ export function enqueuePublish(project: string, entries: Omit<PublishEntry, 'sin
   if (entries.length === 0 || sinks.length === 0 || !publishEnabled(project, env)) return;
   try {
     const dir = publishQueueDir(project);
-    mkdirSync(dir, { recursive: true });
+    const allowed = allowedSinks(project, sinks);
     let queued = 0;
-    for (const entry of entries) {
-      const targets = sinksFor(entry, sinks);
+    for (const raw of entries) {
+      const targets = sinksFor(raw, allowed);
       if (targets.length === 0) continue;
+      const entry = outwardEntry(project, raw, env);
+      if (entry === null) {
+        console.error(`[memory-publish] held back ${raw.key}: it must not leave this computer`);
+        continue;
+      }
+      mkdirSync(dir, { recursive: true });
       const name = `${nextStamp()}-${randomBytes(6).toString('hex')}.json`;
       atomicWriteFileSync(join(dir, name), `${JSON.stringify({ ...entry, sinks: targets })}\n`);
       queued += 1;
