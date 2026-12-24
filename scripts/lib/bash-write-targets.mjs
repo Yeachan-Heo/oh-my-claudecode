@@ -17,11 +17,11 @@
 // Not resolved (known limits, for both judges): variables and command substitutions inside the path, CDPATH, a cd later in the body
 // of a condition or loop than its first command or on the line after elif, a cd run by env, nice, timeout or command time,
 // scripts read from a file, interpreters (python -c ...), unknown wrappers, a script piped into a shell, wildcards, braces, ANSI-C
-// escapes and tildes in the path, a here-document for sudo -i, sudo -s and su, coproc NAME { ...; }, flock FILE COMMAND, runuser -u USER --
-// COMMAND, a filter between a feeder and xargs, xargs -rI {}, abbreviated long options of the wrappers with a value in the next word,
+// escapes and tildes in the path, a here-document for sudo -i, sudo -s and su, coproc NAME { ...; }, a filter between a feeder and
+// xargs, abbreviated long options of the wrappers with a value in the next word,
 // tar --transform, --xform, bsdtar -s, --one-top-level, tar --exclude with a wildcard or naming a directory and any bsdtar --exclude,
 // the commands of tar --rsh-command and --rmt-command (remote archives), wildcard or listed (-T) archive members, commands that are not
-// listed (mkswap, blkdiscard, losetup, cryptsetup, mdadm, ...).
+// listed (mdadm, ...).
 
 import { lstatSync } from 'node:fs';
 import { posix } from 'node:path';
