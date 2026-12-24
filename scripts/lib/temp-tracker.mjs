@@ -630,44 +630,51 @@ export function deleteDeepCandidates({ stateDir, dirs, files, now = new Date() }
   }
   const large = new Set(files);
   for (const file of listSessionFiles(stateDir)) {
-    const data = readTempTracked(file);
-    const keep = [];
-    let changed = false;
-    for (const entry of data.entries) {
-      if (!large.has(entry.path)) {
-        keep.push(entry);
-        continue;
-      }
-      // A file that shrank below the threshold after it was listed was not deleted: its row stays with the file.
-      if (isSmallRegularFile(entry.path)) {
-        keep.push(entry);
-        continue;
-      }
-      const reason = dropReason(entry);
-      if (reason === OTHER_TEMP_ROOT) {
-        keep.push(entry);
-        continue;
-      }
-      if (reason !== null) {
-        appendLog(stateDir, now, 'DROPPED', entry.path, reason);
-        changed = true;
-        continue;
-      }
-      if (!isLargeFile(entry.path)) {
-        keep.push(entry);
-        continue;
-      }
-      try {
-        unlinkSync(entry.path);
-        appendLog(stateDir, now, 'DELETED', entry.path, 'deep=file');
-        deleted.push(entry.path);
-        changed = true;
-      } catch (error) {
-        appendLog(stateDir, now, 'ERROR', entry.path, `unlink: ${error?.code ?? 'failed'}`);
-        keep.push(entry);
-      }
-    }
-    if (changed) writeTempTracked(file, { endedAt: data.endedAt, entries: keep });
+    // Read and written under the session lock, as the sweep, so a row that a tool call adds meanwhile is not lost.
+    const locked = lockSession(file, () => deleteDeepRows(file, { stateDir, large, now, deleted }));
+    // A file that another process holds keeps its rows, and the files they track, for a later run.
+    if (!locked.acquired) appendLog(stateDir, now, 'ERROR', file, 'lock: held');
   }
   return deleted;
+}
+
+function deleteDeepRows(file, { stateDir, large, now, deleted }) {
+  const data = readTempTracked(file);
+  const keep = [];
+  let changed = false;
+  for (const entry of data.entries) {
+    if (!large.has(entry.path)) {
+      keep.push(entry);
+      continue;
+    }
+    // A file that shrank below the threshold after it was listed was not deleted: its row stays with the file.
+    if (isSmallRegularFile(entry.path)) {
+      keep.push(entry);
+      continue;
+    }
+    const reason = dropReason(entry);
+    if (reason === OTHER_TEMP_ROOT) {
+      keep.push(entry);
+      continue;
+    }
+    if (reason !== null) {
+      appendLog(stateDir, now, 'DROPPED', entry.path, reason);
+      changed = true;
+      continue;
+    }
+    if (!isLargeFile(entry.path)) {
+      keep.push(entry);
+      continue;
+    }
+    try {
+      unlinkSync(entry.path);
+      appendLog(stateDir, now, 'DELETED', entry.path, 'deep=file');
+      deleted.push(entry.path);
+      changed = true;
+    } catch (error) {
+      appendLog(stateDir, now, 'ERROR', entry.path, `unlink: ${error?.code ?? 'failed'}`);
+      keep.push(entry);
+    }
+  }
+  if (changed) writeTempTracked(file, { endedAt: data.endedAt, entries: keep });
 }
