@@ -57,7 +57,7 @@ const EXPECTED_LINUX: Record<string, number> = {
   SubagentStop: 2,
   PreCompact: 1,
   InstructionsLoaded: 2,
-  Stop: 12, // workflow-drift-guard.mjs and code-simplifier.mjs run as children so they can be killed on timeout; auto-check.mjs stop child
+  Stop: 13, // text-toolcall-guard.mjs and context-guard-stop.mjs run as Workers; workflow-drift-guard.mjs, persistent-mode.mjs, budget-guard.mjs, code-simplifier.mjs and auto-check.mjs stop run as children so they can be killed on timeout
   StopFailure: 1,
   SessionEnd: 1,
 };
@@ -75,7 +75,7 @@ const EXPECTED_WINDOWS: Record<string, number> = {
   SubagentStop: 3,
   PreCompact: 1,
   InstructionsLoaded: 3,
-  Stop: 17, // workflow-drift-guard.mjs and code-simplifier.mjs run as children so they can be killed on timeout; auto-check.mjs stop child
+  Stop: 18, // text-toolcall-guard.mjs and context-guard-stop.mjs run as Workers; workflow-drift-guard.mjs, persistent-mode.mjs, budget-guard.mjs, code-simplifier.mjs and auto-check.mjs stop run as children so they can be killed on timeout
   StopFailure: 1,
   SessionEnd: 1,
 };

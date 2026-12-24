@@ -58,6 +58,8 @@ export const TOOL_CATEGORIES = {
   DOCUMENT: 'document',
   REVIEW: 'review',
   SECRETS: 'secrets',
+  INFO: 'info',
+  EXT: 'ext',
   TTS: 'tts',
 } as const;
 export type ToolCategory = typeof TOOL_CATEGORIES[keyof typeof TOOL_CATEGORIES];
