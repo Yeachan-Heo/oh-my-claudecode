@@ -25,6 +25,8 @@ Autoresearch is a stateful skill for bounded, evaluator-driven iterative improve
 - Single-mission only in v1
 - Mission setup/evaluator generation stays in `deep-interview --autoresearch`
 - Evaluator output must be structured JSON with required boolean `pass` and optional numeric `score`
+- Evaluation JSON may also carry optional boolean `flagged` and optional string `flag_reason`; output with only `pass` and `score` stays valid
+- The best result is the highest `score` among iterations with `pass: true`, excluding flagged iterations
 - Non-passing iterations do **not** stop the run
 - Stop conditions are explicit and bounded, with max-runtime as the primary strict stop hook
 </Contract>
@@ -34,7 +36,7 @@ Canonical persistent storage lives under `.omc/autoresearch/<mission-slug>/` and
 
 Minimum required artifacts:
 - mission spec
-- evaluator script or command reference
+- evaluator script or command reference: `evaluator.json` with `command` and `protected_paths` (evaluator and test files that iterations must not edit)
 - per-iteration evaluation JSON
 - markdown decision logs
 
@@ -60,16 +62,22 @@ Reuse existing runtime artifacts when available rather than duplicating them unn
    - iteration count
    - started/updated timestamps
    - explicit max-runtime or deadline
-3. On every iteration:
+   - `best_iteration` and `best_score`, computed only from unflagged passing iterations
+3. Before each new iteration, review the previous iterations and set `flagged: true` with a `flag_reason` on any that:
+   - changed a file in `protected_paths` instead of product code (check with `git diff --name-only` against that list)
+   - raised the score without a change to product code
+   - did not run the evaluator
+4. On every iteration:
    - run exactly one experiment/change cycle
    - run the evaluator
    - persist machine-readable evaluation JSON
    - append a human-readable markdown decision log entry
    - continue even when evaluation does not pass
-4. Stop when:
+5. Stop when:
    - max-runtime ceiling is reached
    - user explicitly cancels
    - another explicit terminal condition is recorded by the runtime
+6. On stop, write a final report with the best iteration number and score, and the list of flagged iterations with their reasons. Add a `decision-log.md` entry with the run number and reason for each flag. Flags do not stop the loop.
 </Workflow>
 
 <Cron_Integration>

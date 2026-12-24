@@ -11,6 +11,7 @@ import { join } from 'path';
 import { runTscDiagnostics, TscDiagnostic, TscResult } from './tsc-runner.js';
 import { runLspAggregatedDiagnostics, LspDiagnosticWithFile, LspAggregationResult } from './lsp-aggregator.js';
 import { formatDiagnostics } from '../lsp/utils.js';
+import { isGroupedOutputEnabled } from '../grouped-file-output.js';
 
 export const LSP_DIAGNOSTICS_WAIT_MS = 300;
 
@@ -29,11 +30,13 @@ export interface DirectoryDiagnosticResult {
  * Run directory-level diagnostics using the best available strategy
  * @param directory - Project directory to check
  * @param strategy - Strategy to use ('tsc', 'lsp', or 'auto')
+ * @param grouped - Grouped LSP output; the caller's setting, defaults to this process's OMC_GROUPED_OUTPUT
  * @returns Diagnostic results
  */
 export async function runDirectoryDiagnostics(
   directory: string,
-  strategy: DiagnosticsStrategy = 'auto'
+  strategy: DiagnosticsStrategy = 'auto',
+  grouped: boolean = isGroupedOutputEnabled(),
 ): Promise<DirectoryDiagnosticResult> {
   const tsconfigPath = join(directory, 'tsconfig.json');
   const hasTsconfig = existsSync(tsconfigPath);
@@ -48,9 +51,9 @@ export async function runDirectoryDiagnostics(
 
   // Run diagnostics based on strategy
   if (useStrategy === 'tsc' && hasTsconfig) {
-    return formatTscResult(runTscDiagnostics(directory));
+    return formatTscResult(await runTscDiagnostics(directory));
   } else {
-    return formatLspResult(await runLspAggregatedDiagnostics(directory));
+    return formatLspResult(await runLspAggregatedDiagnostics(directory), { grouped });
   }
 }
 
@@ -105,7 +108,10 @@ function formatTscResult(result: TscResult): DirectoryDiagnosticResult {
 /**
  * Format LSP aggregation results into standard format
  */
-export function formatLspResult(result: LspAggregationResult): DirectoryDiagnosticResult {
+export function formatLspResult(
+  result: LspAggregationResult,
+  options: { grouped?: boolean } = {},
+): DirectoryDiagnosticResult {
   let diagnostics = '';
   let summary = '';
 
@@ -135,7 +141,11 @@ export function formatLspResult(result: LspAggregationResult): DirectoryDiagnost
       const fileOutputs: string[] = [];
       for (const [file, items] of byFile) {
         const diags = items.map(i => i.diagnostic);
-        fileOutputs.push(`${file}:\n${formatDiagnostics(diags, file)}`);
+        fileOutputs.push(
+          options.grouped
+            ? `## ${file}\n${formatDiagnostics(diags)}`
+            : `${file}:\n${formatDiagnostics(diags, file)}`,
+        );
       }
 
       parts.push(fileOutputs.join('\n\n'));

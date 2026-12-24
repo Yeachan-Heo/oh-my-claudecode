@@ -18,7 +18,7 @@ import {
   rmdirSync,
   rmSync,
 } from "fs";
-import { canClearStateForSession, clearStateFileLockedIf, getStateMutationLockFailureMessage, writeStateFileLocked } from "../../lib/mode-state-io.js";
+import { canClearStateForSession, clearStateFileLocked, clearStateFileLockedIf, getStateMutationLockFailureMessage, writeStateFileLocked } from "../../lib/mode-state-io.js";
 import { join, dirname } from "path";
 import type {
   ExecutionMode,
@@ -28,7 +28,7 @@ import type {
 } from "./types.js";
 import {
   listSessionIds,
-  resolveSessionStatePath,
+  resolveSessionStatePaths,
   getSessionStateDir,
   getOmcRoot,
 } from '../../lib/worktree-paths.js';
@@ -118,7 +118,7 @@ export function getStateFilePath(
 ): string {
   const config = MODE_CONFIGS[mode];
   if (sessionId) {
-    return resolveSessionStatePath(mode, sessionId, cwd);
+    return resolveSessionStatePaths(mode, sessionId, cwd).sessionScoped;
   }
   return join(getStateDir(cwd), config.stateFile);
 }
@@ -172,7 +172,7 @@ function isWorkflowSlotTombstonedForMode(
 ): boolean {
   try {
     const ledgerPath = sessionId
-      ? resolveSessionStatePath("skill-active", sessionId, cwd)
+      ? resolveSessionStatePaths("skill-active", sessionId, cwd).sessionScoped
       : join(getStateDir(cwd), "skill-active-state.json");
     if (!existsSync(ledgerPath)) return false;
 
@@ -221,7 +221,7 @@ function isJsonModeActive(
   // This prevents cross-session state leakage where one session's legacy file
   // could cause another session to see mode as active.
   if (sessionId) {
-    const sessionStateFile = resolveSessionStatePath(mode, sessionId, cwd);
+    const sessionStateFile = resolveSessionStatePaths(mode, sessionId, cwd).sessionScoped;
     try {
       const content = readFileSync(sessionStateFile, "utf-8");
       const state = JSON.parse(content);
@@ -320,21 +320,23 @@ export function getActiveModes(
  * Check if any OMC mode is currently active
  *
  * @param cwd - Working directory
- * @returns true if any mode is active
+ * @returns true if any mode is active in the legacy path or in any session
  */
 export function isAnyModeActive(cwd: string): boolean {
-  return getActiveModes(cwd).length > 0;
+  return (Object.keys(MODE_CONFIGS) as ExecutionMode[]).some((mode) =>
+    isModeActiveInAnySession(mode, cwd),
+  );
 }
 
 /**
  * Get the currently active exclusive mode (if any)
  *
  * @param cwd - Working directory
- * @returns The active mode or null
+ * @returns The active mode (legacy path or any session) or null
  */
 export function getActiveExclusiveMode(cwd: string): ExecutionMode | null {
   for (const mode of EXCLUSIVE_MODES) {
-    if (isModeActive(mode, cwd)) {
+    if (isModeActiveInAnySession(mode, cwd)) {
       return mode;
     }
   }
@@ -398,13 +400,15 @@ export function getAllModeStatuses(
 function clearObservedJsonFile(
   filePath: string,
   predicate: (state: Record<string, unknown>) => boolean = () => true,
+  removeUnreadable = false,
 ): boolean {
   if (!existsSync(filePath)) return true;
   let observed: Record<string, unknown>;
   try {
     observed = JSON.parse(readFileSync(filePath, "utf-8")) as Record<string, unknown>;
   } catch {
-    return false;
+    // Force paths remove a file they cannot parse; other callers keep it.
+    return removeUnreadable ? clearStateFileLocked(filePath) : false;
   }
   if (!predicate(observed)) return true;
   const snapshot = JSON.stringify(observed);
@@ -463,13 +467,13 @@ export function clearModeState(
   const isSessionScopedClear = Boolean(sessionId);
   const markerSnapshot = markerFile ? readJsonSnapshot(markerFile) : null;
   const sessionMarkerFile = isSessionScopedClear && sessionId && config.markerFile
-    ? resolveSessionStatePath(config.markerFile.replace(/\.json$/i, ""), sessionId, cwd)
+    ? resolveSessionStatePaths(config.markerFile.replace(/\.json$/i, ""), sessionId, cwd).sessionScoped
     : null;
   const sessionMarkerSnapshot = sessionMarkerFile ? readJsonSnapshot(sessionMarkerFile) : null;
 
   // Delete session-scoped state file if sessionId provided
   if (isSessionScopedClear && sessionId) {
-    const sessionStateFile = resolveSessionStatePath(mode, sessionId, cwd);
+    const sessionStateFile = resolveSessionStatePaths(mode, sessionId, cwd).sessionScoped;
     try {
       const result = clearStateFileLockedIf(sessionStateFile, (current) => canClearStateForSession(current, sessionId) && (!expectedState || JSON.stringify(current) === JSON.stringify(expectedState)));
       if (result === 'failed' || (result === 'skipped' && existsSync(sessionStateFile))) throw new Error(getStateMutationLockFailureMessage());
@@ -564,7 +568,7 @@ export function clearAllModeStates(cwd: string): boolean {
   // Clear skill-active-state.json (issue #1033)
   const skillStatePath = join(getStateDir(cwd), "skill-active-state.json");
   try {
-    if (!clearObservedJsonFile(skillStatePath)) throw new Error(getStateMutationLockFailureMessage());
+    if (!clearObservedJsonFile(skillStatePath, undefined, true)) throw new Error(getStateMutationLockFailureMessage());
   } catch (err) {
     if ((err as NodeJS.ErrnoException).code !== "ENOENT") {
       success = false;
@@ -780,7 +784,7 @@ export function forceRemoveMarker(mode: ExecutionMode, cwd: string): boolean {
   }
 
   try {
-    if (!clearObservedJsonFile(markerPath)) return false;
+    if (!clearObservedJsonFile(markerPath, undefined, true)) return false;
     return true;
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === "ENOENT") {

@@ -15,6 +15,7 @@ import { fileURLToPath } from 'url';
 import { isPathInsideOrEqual } from '../features/builtin-skills/skills.js';
 import { loadPlaybookCatalog } from '../features/builtin-skills/playbooks.js';
 import { compactPluginSkillPayload, copyPluginSyncPayload } from '../installer/index.js';
+import { parseFrontmatter } from '../utils/frontmatter.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = dirname(__filename);
@@ -51,6 +52,14 @@ function skillPayloadBytes(root: string): number {
     .reduce((total, entry) => total + readFileSync(join(root, 'skills', entry.name, 'SKILL.md')).length, 0);
 }
 
+/** Model-invocable shims only: manual skills (`disable-model-invocation: true`) are not listed to the model. */
+function contextPayloadBytes(root: string): number {
+  return readdirSync(join(root, 'skills'), { withFileTypes: true })
+    .filter((entry) => entry.isDirectory() && existsSync(join(root, 'skills', entry.name, 'SKILL.md')))
+    .filter((entry) => parseFrontmatter(readFileSync(join(root, 'skills', entry.name, 'SKILL.md'), 'utf-8')).metadata['disable-model-invocation'] !== 'true')
+    .reduce((total, entry) => total + readFileSync(join(root, 'skills', entry.name, 'SKILL.md')).length, 0);
+}
+
 describe('plugin skill context budget gate (issues #2943, #2986)', () => {
   it('registers every bundled skill through plugin.json with concise native skill shims', () => {
     const defaultSkillDirs = pluginSkillDirs();
@@ -69,6 +78,7 @@ describe('plugin skill context budget gate (issues #2943, #2986)', () => {
 
       const result = compactPluginSkillPayload(tempRoot);
       const compactBytes = skillPayloadBytes(tempRoot);
+      const contextBytes = contextPayloadBytes(tempRoot);
       const allSkillDirs = bundledSkillDirs();
 
       expect(result.errors).toEqual([]);
@@ -77,8 +87,9 @@ describe('plugin skill context budget gate (issues #2943, #2986)', () => {
       // compaction is doing real work. Lowered from 400KB after the 5.0.0
       // retirement removed 15 skills from the bundled surface.
       expect(originalBytes).toBeGreaterThan(300 * 1024);
-      expect(compactBytes).toBeLessThan(COMPACT_PLUGIN_SKILL_BUDGET_BYTES);
+      expect(contextBytes).toBeLessThan(COMPACT_PLUGIN_SKILL_BUDGET_BYTES);
       expect(result.totalBytes).toBe(compactBytes);
+      expect(result.contextBytes).toBe(contextBytes);
 
       for (const skillDir of allSkillDirs) {
         const shimPath = join(tempRoot, 'skills', skillDir, 'SKILL.md');
@@ -144,6 +155,37 @@ describe('plugin skill context budget gate (issues #2943, #2986)', () => {
       expect(shim).toContain('aliases: [plan]');
       expect(shim).toContain('argument-hint: <goal>');
       expect(shim).toContain('pipeline: [ralplan, execute]');
+    } finally {
+      rmSync(tempRoot, { recursive: true, force: true });
+    }
+  });
+
+  it('counts only model-invocable skills toward the context total and checks every shim per file', () => {
+    const tempRoot = mkdtempSync(join(tmpdir(), 'omc-plugin-skill-manual-budget-'));
+    const manualDir = join(tempRoot, 'skills', 'manual-only');
+    const autoDir = join(tempRoot, 'skills', 'auto-invoked');
+    const manualSource = `---\nname: manual-only\ndescription: Manual entrypoint\ndisable-model-invocation: true\n---\n\n${'Manual body line.\n'.repeat(6000)}`;
+    const autoSource = '---\nname: auto-invoked\ndescription: Model entrypoint\n---\n\nAuto body.\n';
+    mkdirSync(manualDir, { recursive: true });
+    mkdirSync(autoDir, { recursive: true });
+    writeFileSync(join(manualDir, 'SKILL.md'), manualSource);
+    writeFileSync(join(autoDir, 'SKILL.md'), autoSource);
+
+    try {
+      // Precondition: the manual source alone exceeds the whole context budget.
+      expect(Buffer.byteLength(manualSource)).toBeGreaterThan(COMPACT_PLUGIN_SKILL_BUDGET_BYTES);
+
+      const result = compactPluginSkillPayload(tempRoot);
+      const manualShim = readFileSync(join(manualDir, 'SKILL.md'), 'utf-8');
+      const autoShim = readFileSync(join(autoDir, 'SKILL.md'), 'utf-8');
+
+      expect(result.errors).toEqual([]);
+      expect(result.compacted).toBe(2);
+      expect(manualShim).toContain('disable-model-invocation: true');
+      expect(Buffer.byteLength(manualShim), 'manual shim size').toBeLessThan(COMPACT_PLUGIN_SKILL_PER_FILE_BUDGET_BYTES);
+      expect(Buffer.byteLength(autoShim), 'model-invocable shim size').toBeLessThan(COMPACT_PLUGIN_SKILL_PER_FILE_BUDGET_BYTES);
+      expect(result.totalBytes).toBe(Buffer.byteLength(manualShim) + Buffer.byteLength(autoShim));
+      expect(result.contextBytes).toBe(Buffer.byteLength(autoShim));
     } finally {
       rmSync(tempRoot, { recursive: true, force: true });
     }

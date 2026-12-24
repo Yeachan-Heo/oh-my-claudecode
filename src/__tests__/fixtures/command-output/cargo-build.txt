@@ -1,0 +1,20 @@
+   Compiling proc-macro2 v1.0.92
+   Compiling unicode-ident v1.0.14
+   Compiling libc v0.2.169
+   Compiling serde v1.0.217
+   Compiling serde_json v1.0.135
+   Compiling tokio v1.43.0
+   Compiling hyper v1.5.2
+   Compiling tracing v0.1.41
+   Compiling omc-core v0.4.0 (/work/omc-core)
+   Compiling omc-cli v0.4.0 (/work/omc-cli)
+warning: unused variable: `session`
+  --> crates/omc-cli/src/run.rs:42:9
+   |
+42 |     let session = open()?;
+   |         ^^^^^^^ help: if this is intentional, prefix it with an underscore: `_session`
+   |
+   = note: `#[warn(unused_variables)]` on by default
+
+warning: `omc-cli` (bin "omc") generated 1 warning
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 38.20s
