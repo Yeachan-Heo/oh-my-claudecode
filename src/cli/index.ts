@@ -125,6 +125,7 @@ import {
   sessionRestoreCommand,
 } from './commands/session-archive.js';
 import { sessionStuckCommand } from './commands/session-stuck.js';
+import { reviewNotifyDrainCommand, reviewNotifySendCommand, reviewNotifyStatusCommand } from './commands/review-notify.js';
 import { qualityGatesListCommand } from './commands/quality-gates.js';
 import { finalizeCheck, finalizeInit, finalizeRecordReview, finalizeRequire, finalizeRun } from './commands/finalize.js';
 import { operateObserve, operateResume, operateStart, operateStatus, operateStop } from './commands/operate.js';
@@ -2310,6 +2311,37 @@ consentCmd
   .description('Revoke a standing consent by id')
   .action(async (id: string) => {
     process.exit(await consentRevokeCommand(id));
+  });
+
+/**
+ * Review-notify command - a Lark/Feishu mention of the reviewer GitHub has just been asked (OMC_REVIEW_NOTIFY=1)
+ */
+const reviewNotifyCmd = program
+  .command('review-notify')
+  .description('Send a verified Lark/Feishu mention to the reviewer that GitHub has just been asked')
+  .addHelpText('after', `\nConfig: review-notify.json in the OMC state dir, mode 0600, not tracked by git (not run on Windows). Enable with OMC_REVIEW_NOTIFY=1.\n\nExamples:\n  $ omc review-notify send --request-result result.json --reviewer-summary "Checks the parser"\n  $ omc review-notify drain\n  $ omc review-notify status`);
+
+reviewNotifyCmd
+  .command('send')
+  .description('Send the notification for a reviewer-plan request result ("-" reads stdin)')
+  .requiredOption('--request-result <file>', 'Result of reviewer-plan.mjs request --execute')
+  .option('--reviewer-summary <text>', 'Short summary of the change for the reviewer')
+  .action(async (options) => {
+    process.exit(await reviewNotifySendCommand(options));
+  });
+
+reviewNotifyCmd
+  .command('drain')
+  .description('Send the queued notifications whose delivery window is open')
+  .action(async () => {
+    process.exit(await reviewNotifyDrainCommand());
+  });
+
+reviewNotifyCmd
+  .command('status')
+  .description('Show the latest status of every recorded notification')
+  .action(() => {
+    process.exit(reviewNotifyStatusCommand());
   });
 
 /**

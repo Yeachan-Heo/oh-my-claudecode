@@ -336,9 +336,10 @@ export function recordTempFile({ stateDir, sessionId, filePath, tmpRoot, scratch
       if (current && tracked.category === hit.category) return { ok: true, added: false, refreshed: false, path: hit.path };
       // The path was created again or named with another category, so the row takes the identity and category of the file now on disk.
       Object.assign(tracked, hit, { trackedAt: now.toISOString(), tmpRoot: root });
-    } else {
-      data.entries.push({ ...hit, trackedAt: now.toISOString(), sessionId, tmpRoot: root });
+      writeTempTracked(file, { endedAt: null, entries: data.entries });
+      return { ok: true, added: false, refreshed: true, path: hit.path };
     }
+    data.entries.push({ ...hit, trackedAt: now.toISOString(), sessionId, tmpRoot: root });
     // A session that tracks a file is live: an ended mark left by an earlier sweep no longer applies to it.
     writeTempTracked(file, { endedAt: null, entries: data.entries });
     return { ok: true, added: !tracked, refreshed: Boolean(tracked), path: hit.path };
@@ -453,62 +454,60 @@ function classifyRow(entry, tmpRoot) {
  */
 export function sweepTempCleanup({ stateDir, endingSessionId, now = new Date(), dryRun = false, max = TEMP_CLEANUP_MAX_PER_RUN, tmpRoot = tmpdir() }) {
   const result = { deleted: [], candidates: [] };
-  const budget = { left: max };
+  let budget = max;
   for (const file of listSessionFiles(stateDir, endingSessionId)) {
     // Read and written under the session lock, so a row that a tool call adds meanwhile is not lost. A file that another
     // process holds is left for the next sweep.
-    lockSession(file, () => sweepSessionFile(file, { stateDir, endingSessionId, now, dryRun, budget, result, tmpRoot }));
+    lockSession(file, () => {
+      const data = readTempTracked(file);
+      const sessionId = basename(dirname(file));
+      const endingNow = sessionId === endingSessionId;
+      const keep = [];
+      let changed = false;
+      for (const entry of data.entries) {
+        if (!isDue(entry, { endingNow, endedAt: data.endedAt, now }) || budget <= 0) {
+          keep.push(entry);
+          continue;
+        }
+        budget -= 1;
+        const reason = dropReason(entry, tmpRoot);
+        if (dryRun) {
+          if (reason === null) result.candidates.push(entry.path);
+          keep.push(entry);
+          continue;
+        }
+        if (reason === null) {
+          try {
+            unlinkSync(entry.path);
+            appendLog(stateDir, now, 'DELETED', entry.path, `category=${entry.category}`);
+            result.deleted.push(entry.path);
+            changed = true;
+            continue;
+          } catch (error) {
+            appendLog(stateDir, now, 'ERROR', entry.path, `unlink: ${error?.code ?? 'failed'}`);
+            keep.push(entry);
+            continue;
+          }
+        }
+        if (reason === OTHER_TEMP_ROOT) {
+          keep.push(entry);
+          continue;
+        }
+        appendLog(stateDir, now, 'DROPPED', entry.path, reason);
+        changed = true;
+      }
+      if (dryRun) return;
+      if (keep.length === 0) {
+        removeTempTrackedFiles(file);
+        return;
+      }
+      const markEnded = endingNow && data.endedAt === null;
+      if (changed || markEnded) {
+        writeTempTracked(file, { endedAt: markEnded ? now.toISOString() : data.endedAt, entries: keep });
+      }
+    });
   }
   return result;
-}
-
-function sweepSessionFile(file, { stateDir, endingSessionId, now, dryRun, budget, result, tmpRoot }) {
-  const data = readTempTracked(file);
-  const sessionId = basename(dirname(file));
-  const endingNow = sessionId === endingSessionId;
-  const keep = [];
-  let changed = false;
-  for (const entry of data.entries) {
-    if (!isDue(entry, { endingNow, endedAt: data.endedAt, now }) || budget.left <= 0) {
-      keep.push(entry);
-      continue;
-    }
-    budget.left -= 1;
-    const reason = dropReason(entry, tmpRoot);
-    if (dryRun) {
-      if (reason === null) result.candidates.push(entry.path);
-      keep.push(entry);
-      continue;
-    }
-    if (reason === null) {
-      try {
-        unlinkSync(entry.path);
-        appendLog(stateDir, now, 'DELETED', entry.path, `category=${entry.category}`);
-        result.deleted.push(entry.path);
-        changed = true;
-        continue;
-      } catch (error) {
-        appendLog(stateDir, now, 'ERROR', entry.path, `unlink: ${error?.code ?? 'failed'}`);
-        keep.push(entry);
-        continue;
-      }
-    }
-    if (reason === OTHER_TEMP_ROOT) {
-      keep.push(entry);
-      continue;
-    }
-    appendLog(stateDir, now, 'DROPPED', entry.path, reason);
-    changed = true;
-  }
-  if (dryRun) return;
-  if (keep.length === 0) {
-    removeTempTrackedFiles(file);
-    return;
-  }
-  const markEnded = endingNow && data.endedAt === null;
-  if (changed || markEnded) {
-    writeTempTracked(file, { endedAt: markEnded ? now.toISOString() : data.endedAt, entries: keep });
-  }
 }
 
 /**
