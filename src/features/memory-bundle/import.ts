@@ -1,16 +1,17 @@
 /**
  * Import of a memory bundle into a project. The bundle is linted first and a critical issue refuses it. Each element is written
- * through the existing paths (project memory, wiki pages, skill and notepad files, the events database) unless the live element
- * already has the same content. `--prune` removes what an earlier import of the same bundle wrote and the bundle no longer has,
- * and only for a bundle that is complete and whose corpus digest matches its concept files.
+ * through the existing paths (project memory, wiki pages, skill and notepad files, the events database) only when the live element
+ * differs from the bundle once both are masked the same way, so a secret or a private block in the project is never replaced by its
+ * masked form. `--prune` removes what an earlier import of the same bundle created and the bundle no longer has; an element changed
+ * locally since that import is spared.
  */
-import { existsSync, mkdirSync, readFileSync, unlinkSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, unlinkSync, utimesSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { atomicWriteFileSync } from '../../lib/atomic-write.js';
 import { SCHEMA_VERSION } from '../../hooks/project-memory/constants.js';
 import { getMemoryPath, loadProjectMemory, saveProjectMemory, withProjectMemoryLock } from '../../hooks/project-memory/storage.js';
 import type { CustomNote, ProjectMemory, UserDirective } from '../../hooks/project-memory/types.js';
-import { deletePage, readPage, updateIndexUnsafe, withWikiLock, writePageUnsafe } from '../../hooks/wiki/storage.js';
+import { deletePage, readPage, serializePage, updateIndexUnsafe, withWikiLock, writePageUnsafe } from '../../hooks/wiki/storage.js';
 import type { WikiPage, WikiPageFrontmatter } from '../../hooks/wiki/types.js';
 import { getOmcRoot, getWorktreeNotepadPath } from '../../lib/worktree-paths.js';
 import {
@@ -18,12 +19,22 @@ import {
   insertObservation,
   insertSummary,
   observationRows,
+  observationStoreUnavailableReason,
   openEvents,
   summaryRows,
 } from '../../../scripts/lib/observation-store.mjs';
-import { type BundleElement, corpusDigest, elementsOf, rootIndexData } from './bundle.js';
-import { directiveElementId, noteId } from './collect.js';
+import { type BundleElement, canonicalJson, corpusDigest, elementsOf, rootIndexData, sha256 } from './bundle.js';
+import {
+  collectElements,
+  directiveBundleId,
+  maskBundleText,
+  maskValue,
+  noteElementId,
+  skillPathOf,
+  skillSegmentsOf,
+} from './collect.js';
 import { lintBundle, type LintResult } from './lint.js';
+import { STATE_KEYS } from './imported.js';
 
 const EVENT_ROW_LIMIT = 100_000;
 
@@ -36,48 +47,70 @@ export interface ImportOptions {
 }
 
 export interface ImportReport {
-  /** 0 done, 1 a prune was refused, 2 the bundle was refused. */
+  /** 0 done, 1 done with warnings or a prune was refused, 2 the bundle was refused. */
   code: 0 | 1 | 2;
   /** Why the bundle was refused (a critical lint issue or an unreadable bundle). */
   refused?: string;
   /** Why the prune was refused. */
   pruneRefused?: string;
+  /** Elements created or updated (a dry run: the ones it would write is in `wouldWrite`). */
   written: number;
   unchanged: number;
   /** The elements a real import would write (dry run only). */
   wouldWrite: number;
   /** Elements removed by --prune, or null when no prune ran. */
   removed: number | null;
+  /** Parts of the bundle that were not imported, and why. */
+  warnings: string[];
   lint: LintResult;
 }
 
 /** Elements of kinds that --prune can remove: the ones an import writes into the project memory, the wiki and the skills. */
 const PRUNABLE = new Set(['note', 'directive', 'wiki', 'skill']);
 
+/** What an import did to one element. */
+type Outcome = 'created' | 'updated' | 'unchanged';
+
+/** An element an import created or wrote, with the digest of the text it wrote. */
+interface JournalEntry {
+  kind: string;
+  id: string;
+  sha: string;
+  /** The skill location of a skill entry: the file a prune removes. */
+  location?: string;
+}
+
+/** The journal of the imports into this project, by bundle id. */
+type Journal = Record<string, JournalEntry[]>;
+
+const keyOf = (entry: { kind: string; id: string }): string => `${entry.kind}:${entry.id}`;
+
+const UNREADABLE_MEMORY = 'the project memory file cannot be read; the notes and directives of the bundle were not imported';
+
 function journalPath(omcRoot: string): string {
   return join(omcRoot, 'state', 'memory-import', 'bundles.json');
 }
 
-function readJournal(omcRoot: string): Record<string, Array<{ kind: string; id: string }>> {
+function readJournal(omcRoot: string): Journal {
   const path = journalPath(omcRoot);
   if (!existsSync(path)) return {};
   try {
-    return JSON.parse(readFileSync(path, 'utf8')) as Record<string, Array<{ kind: string; id: string }>>;
+    return JSON.parse(readFileSync(path, 'utf8')) as Journal;
   } catch {
     return {};
   }
 }
 
-function writeJournal(omcRoot: string, journal: Record<string, Array<{ kind: string; id: string }>>): void {
+function writeJournal(omcRoot: string, journal: Journal): void {
   mkdirSync(dirname(journalPath(omcRoot)), { recursive: true });
   atomicWriteFileSync(journalPath(omcRoot), `${JSON.stringify(journal, null, 2)}\n`);
 }
 
-/** An empty project memory, as a new project gets it. */
+/** An empty project memory, as a new project gets it. Its scan time is old, so the project is scanned on first use. */
 export function emptyProjectMemory(projectRoot: string): ProjectMemory {
   return {
     version: SCHEMA_VERSION,
-    lastScanned: Date.now(),
+    lastScanned: 1,
     projectRoot,
     techStack: { languages: [], frameworks: [], packageManager: null, runtime: null },
     build: { buildCommand: null, testCommand: null, lintCommand: null, devCommand: null, scripts: {} },
@@ -90,45 +123,66 @@ export function emptyProjectMemory(projectRoot: string): ProjectMemory {
   } as ProjectMemory;
 }
 
-type Outcome = 'written' | 'unchanged';
+/** Whether a live note holds the bundle's note, the live text masked the way the bundle masks it. */
+function noteMatches(live: CustomNote, incoming: CustomNote): boolean {
+  return live.timestamp === incoming.timestamp
+    && live.source === incoming.source
+    && live.category === incoming.category
+    && maskBundleText(live.content) === incoming.content;
+}
+
+/** Whether a live directive holds the bundle's directive, every live field masked the way the bundle masks it (the context too). */
+function directiveMatches(live: UserDirective, incoming: UserDirective): boolean {
+  return canonicalJson(maskValue(live)) === canonicalJson(incoming);
+}
 
 /** Applies the note and directive elements to the project memory. Returns the outcome of each and whether the memory changed. */
 function applyMemoryElements(memory: ProjectMemory, elements: BundleElement[]): { outcome: Map<string, Outcome>; changed: boolean } {
   const outcome = new Map<string, Outcome>();
   let changed = false;
   for (const element of elements) {
-    const key = `${element.kind}:${element.id}`;
+    const key = keyOf(element);
     if (element.kind === 'note') {
       const entry: CustomNote = {
         timestamp: Number(element.meta.timestamp),
-        source: (element.meta.source === 'learned' ? 'learned' : 'manual'),
+        source: element.meta.source === 'learned' ? 'learned' : 'manual',
         category: String(element.meta.category ?? ''),
         content: element.body,
       };
-      const index = memory.customNotes.findIndex((note) => noteId(note) === element.id);
+      // A note matches by the id the bundle gave it, or by the id its text has now: a hand-edited concept keeps its old id.
+      const current = noteElementId(entry);
+      const index = memory.customNotes.findIndex((note) => {
+        const id = noteElementId(note);
+        return id === element.id || id === current;
+      });
       if (index === -1) {
         memory.customNotes.push(entry);
-        outcome.set(key, 'written');
+        outcome.set(key, 'created');
         changed = true;
-      } else if (JSON.stringify(memory.customNotes[index]) === JSON.stringify(entry)) {
+      } else if (noteMatches(memory.customNotes[index], entry)) {
         outcome.set(key, 'unchanged');
       } else {
         memory.customNotes[index] = entry;
-        outcome.set(key, 'written');
+        outcome.set(key, 'updated');
         changed = true;
       }
     } else if (element.kind === 'directive') {
-      const directive = element.meta as unknown as UserDirective;
-      const index = memory.userDirectives.findIndex((entry) => directiveElementId(entry) === element.id);
+      // The directive text is the body of the concept; the meta holds the other fields.
+      const directive: UserDirective = { ...(element.meta as unknown as UserDirective), directive: element.body };
+      const current = directiveBundleId(directive);
+      const index = memory.userDirectives.findIndex((entry) => {
+        const id = directiveBundleId(entry);
+        return id === element.id || id === current;
+      });
       if (index === -1) {
         memory.userDirectives.push(directive);
-        outcome.set(key, 'written');
+        outcome.set(key, 'created');
         changed = true;
-      } else if (JSON.stringify(memory.userDirectives[index]) === JSON.stringify(directive)) {
+      } else if (directiveMatches(memory.userDirectives[index], directive)) {
         outcome.set(key, 'unchanged');
       } else {
         memory.userDirectives[index] = directive;
-        outcome.set(key, 'written');
+        outcome.set(key, 'updated');
         changed = true;
       }
     }
@@ -136,37 +190,80 @@ function applyMemoryElements(memory: ProjectMemory, elements: BundleElement[]): 
   return { outcome, changed };
 }
 
-/** The project memory of a project, read under its lock. Dry runs only read; a real import creates the memory when missing. */
-async function importMemoryElements(projectRoot: string, elements: BundleElement[], dryRun: boolean): Promise<Map<string, Outcome>> {
-  if (elements.length === 0) return new Map();
+/** The project memory of a project, read under its lock. A real import creates the memory when missing. */
+async function importMemoryElements(
+  projectRoot: string,
+  elements: BundleElement[],
+  dryRun: boolean,
+): Promise<{ outcome: Map<string, Outcome>; warning?: string }> {
+  if (elements.length === 0) return { outcome: new Map() };
+  const path = getMemoryPath(projectRoot);
+  // A memory file that exists but does not load is not replaced by an empty memory: the notes and directives are skipped instead.
+  const unreadable = (stored: ProjectMemory | null): boolean => stored === null && existsSync(path);
   if (dryRun) {
-    return applyMemoryElements((await loadProjectMemory(projectRoot)) ?? emptyProjectMemory(projectRoot), elements).outcome;
+    const stored = await loadProjectMemory(projectRoot);
+    if (unreadable(stored)) return { outcome: new Map(), warning: UNREADABLE_MEMORY };
+    return { outcome: applyMemoryElements(stored ?? emptyProjectMemory(projectRoot), elements).outcome };
   }
-  mkdirSync(dirname(getMemoryPath(projectRoot)), { recursive: true });
+  mkdirSync(dirname(path), { recursive: true });
   return withProjectMemoryLock(projectRoot, async () => {
-    const memory = (await loadProjectMemory(projectRoot)) ?? emptyProjectMemory(projectRoot);
+    const stored = await loadProjectMemory(projectRoot);
+    if (unreadable(stored)) return { outcome: new Map<string, Outcome>(), warning: UNREADABLE_MEMORY };
+    const memory = stored ?? emptyProjectMemory(projectRoot);
     const result = applyMemoryElements(memory, elements);
     if (result.changed) await saveProjectMemory(projectRoot, memory);
-    return result.outcome;
+    return { outcome: result.outcome };
   });
 }
 
-/** The wiki pages of the bundle: written when the live page has other content. */
+/**
+ * The frontmatter a bundle page takes over a live page. A supersede or a withdraw changes only the frontmatter, so a bundle made
+ * before it has the same text and `updated`: the live state stays unless the bundle's `lifecycle_at` is newer. While the live page
+ * has no `lifecycle_at`, it takes the state fields it lacks from the bundle (the survivor of a supersede gets `supersedes` only).
+ */
+function withLiveState(live: WikiPageFrontmatter, incoming: WikiPageFrontmatter): WikiPageFrontmatter {
+  const changedAt = (frontmatter: WikiPageFrontmatter): number =>
+    frontmatter.lifecycle_at === undefined ? -Infinity : Date.parse(frontmatter.lifecycle_at);
+  if (changedAt(incoming) > changedAt(live)) return incoming;
+  const state = STATE_KEYS
+    .filter((key) => live.lifecycle_at !== undefined || live[key] !== undefined)
+    .map((key) => [key, live[key]]);
+  return { ...incoming, ...Object.fromEntries(state) } as WikiPageFrontmatter;
+}
+
+/** A frontmatter as the import compares it: `revision` counts the writes of one device (OMC_WIKI_HISTORY=1) and is not compared. */
+function comparableFrontmatter(filename: string, frontmatter: WikiPageFrontmatter): string {
+  return serializePage({ filename, frontmatter: { ...frontmatter, revision: undefined }, content: '' });
+}
+
+/** The wiki pages of the bundle: written when the live page differs in its body (once masked) or its frontmatter. */
 function importWikiElements(projectRoot: string, elements: BundleElement[], dryRun: boolean): Map<string, Outcome> {
   const outcome = new Map<string, Outcome>();
   const toWrite: WikiPage[] = [];
   for (const element of elements) {
-    const key = `wiki:${element.id}`;
-    const frontmatter = element.meta.frontmatter as WikiPageFrontmatter | undefined;
-    if (!frontmatter) throw new Error(`wiki page ${element.id} has no frontmatter`);
+    const key = keyOf(element);
+    const frontmatter = element.meta.frontmatter as WikiPageFrontmatter;
     const filename = `${element.id}.md`;
     const live = readPage(projectRoot, filename);
-    if (live && live.content === element.body) {
-      outcome.set(key, 'unchanged');
-    } else {
-      outcome.set(key, 'written');
+    if (live === null) {
+      outcome.set(key, 'created');
       toWrite.push({ filename, frontmatter, content: element.body });
+      continue;
     }
+    // A live body or frontmatter that masks to the bundle's stays as it is: its private block or secret is not replaced by the masked form.
+    const sameBody = maskBundleText(live.content) === element.body;
+    const masked = maskValue(live.frontmatter) as WikiPageFrontmatter;
+    const sameFrontmatter = comparableFrontmatter(filename, masked) === comparableFrontmatter(filename, withLiveState(masked, frontmatter));
+    if (sameBody && sameFrontmatter) {
+      outcome.set(key, 'unchanged');
+      continue;
+    }
+    outcome.set(key, 'updated');
+    toWrite.push({
+      filename,
+      frontmatter: sameFrontmatter ? live.frontmatter : withLiveState(live.frontmatter, frontmatter),
+      content: sameBody ? live.content : element.body,
+    });
   }
   if (!dryRun && toWrite.length > 0) {
     withWikiLock(projectRoot, () => {
@@ -177,50 +274,62 @@ function importWikiElements(projectRoot: string, elements: BundleElement[], dryR
   return outcome;
 }
 
-/** The skill files and the notepad: written when the live file has other content. */
+/** The skill files and the notepad: written when the live file differs once masked. */
 function importFileElements(projectRoot: string, elements: BundleElement[], dryRun: boolean): Map<string, Outcome> {
   const outcome = new Map<string, Outcome>();
   for (const element of elements) {
-    const key = `${element.kind}:${element.id}`;
-    const target = element.kind === 'notepad'
-      ? getWorktreeNotepadPath(projectRoot)
-      : join(projectRoot, '.omc', 'skills', `${element.id}.md`);
-    if (existsSync(target) && readFileSync(target, 'utf8') === element.body) {
+    const key = keyOf(element);
+    const target = element.kind === 'notepad' ? getWorktreeNotepadPath(projectRoot) : skillPathOf(projectRoot, element.meta.location);
+    const live = existsSync(target) ? maskBundleText(readFileSync(target, 'utf8')) : null;
+    if (live === element.body) {
       outcome.set(key, 'unchanged');
       continue;
     }
-    outcome.set(key, 'written');
+    outcome.set(key, live === null ? 'created' : 'updated');
     if (!dryRun) {
       mkdirSync(dirname(target), { recursive: true });
       atomicWriteFileSync(target, element.body);
+      // The file takes the bundle's time for the element, so a later sync compares it as the version it is, not as the time of this import.
+      const updated = new Date(element.updated);
+      if (!Number.isNaN(updated.getTime())) utimesSync(target, updated, updated);
     }
   }
   return outcome;
 }
 
-/** The observations and summaries: a row is added unless the store already has one with the same fields. */
-function importEventElements(omcRoot: string, elements: BundleElement[], dryRun: boolean): Map<string, Outcome> {
+/**
+ * The observations and summaries: a row is added unless the store already has one with the same fields. Without an observation store
+ * they are skipped with a warning; a dry run with no events database yet plans them into an empty store.
+ */
+function importEventElements(omcRoot: string, elements: BundleElement[], dryRun: boolean, warnings: string[]): Map<string, Outcome> {
   const outcome = new Map<string, Outcome>();
   if (elements.length === 0) return outcome;
+  const reason = observationStoreUnavailableReason();
+  if (reason !== null) {
+    warnings.push(`${elements.length} observations and summaries were not imported: ${reason}`);
+    return outcome;
+  }
   const db = openEvents(omcRoot, { create: !dryRun });
-  if (!db) throw new Error('the observation store is unavailable: run npm rebuild better-sqlite3');
+  if (db === null) {
+    for (const element of elements) outcome.set(keyOf(element), 'created');
+    return outcome;
+  }
   try {
-    const keyOf = (kind: string, fields: unknown[]) => `${kind}\n${JSON.stringify(fields)}`;
+    const rowKey = (kind: string, fields: unknown[]) => `${kind}\n${JSON.stringify(fields)}`;
     const live = new Set<string>([
-      ...observationRows(db, EVENT_ROW_LIMIT).map((row) => keyOf('observation', [row.session, row.ts, row.type, row.title, row.narrative])),
-      ...summaryRows(db, EVENT_ROW_LIMIT).map((row) => keyOf('summary', [row.session, row.ts, row.investigated, row.learned, row.completed, row.notes])),
+      ...observationRows(db, EVENT_ROW_LIMIT).map((row) => rowKey('observation', [row.session, row.ts, row.type, row.title, row.narrative])),
+      ...summaryRows(db, EVENT_ROW_LIMIT).map((row) => rowKey('summary', [row.session, row.ts, row.investigated, row.learned, row.completed, row.notes])),
     ]);
     for (const element of elements) {
-      const key = `${element.kind}:${element.id}`;
       const meta = element.meta;
       const fields = element.kind === 'observation'
         ? [meta.session, meta.ts, meta.type, meta.title, element.body]
         : [meta.session, meta.ts, meta.investigated, meta.learned, meta.completed, meta.notes];
-      if (live.has(keyOf(element.kind, fields))) {
-        outcome.set(key, 'unchanged');
+      if (live.has(rowKey(element.kind, fields))) {
+        outcome.set(keyOf(element), 'unchanged');
         continue;
       }
-      outcome.set(key, 'written');
+      outcome.set(keyOf(element), 'created');
       if (dryRun) continue;
       if (element.kind === 'observation') {
         insertObservation(db, String(meta.session), Number(meta.ts), {
@@ -238,7 +347,7 @@ function importEventElements(omcRoot: string, elements: BundleElement[], dryRun:
           notes: String(meta.notes ?? ''),
         });
       }
-      live.add(keyOf(element.kind, fields));
+      live.add(rowKey(element.kind, fields));
     }
   } finally {
     closeEvents(db);
@@ -246,10 +355,31 @@ function importEventElements(omcRoot: string, elements: BundleElement[], dryRun:
   return outcome;
 }
 
-/** Removes the elements an earlier import of this bundle wrote and the bundle no longer has. Returns how many were removed. */
-async function removeStaleElements(projectRoot: string, stale: Array<{ kind: string; id: string }>): Promise<number> {
+/** The digest of every element the project holds now, by key: what a prune compares with the journal. */
+async function localDigests(projectRoot: string): Promise<Map<string, string>> {
+  const digests = new Map<string, string>();
+  for (const element of await collectElements(projectRoot, { events: false })) digests.set(keyOf(element), sha256(element.body));
+  return digests;
+}
+
+/**
+ * Removes the stale elements an import created. An element whose text changed since that import is spared. Returns how many were
+ * removed and the keys that were spared.
+ */
+async function removeStaleElements(projectRoot: string, stale: JournalEntry[]): Promise<{ removed: number; spared: Set<string> }> {
+  const digests = await localDigests(projectRoot);
+  const spared = new Set<string>();
+  const removable = stale.filter((entry) => {
+    const digest = digests.get(keyOf(entry));
+    if (digest === undefined) return false;
+    if (digest !== entry.sha) {
+      spared.add(keyOf(entry));
+      return false;
+    }
+    return true;
+  });
   let removed = 0;
-  const memoryStale = stale.filter((entry) => entry.kind === 'note' || entry.kind === 'directive');
+  const memoryStale = removable.filter((entry) => entry.kind === 'note' || entry.kind === 'directive');
   if (memoryStale.length > 0 && existsSync(getMemoryPath(projectRoot))) {
     removed += await withProjectMemoryLock(projectRoot, async () => {
       const memory = await loadProjectMemory(projectRoot);
@@ -258,11 +388,11 @@ async function removeStaleElements(projectRoot: string, stale: Array<{ kind: str
       for (const entry of memoryStale) {
         if (entry.kind === 'note') {
           const before = memory.customNotes.length;
-          memory.customNotes = memory.customNotes.filter((note) => noteId(note) !== entry.id);
+          memory.customNotes = memory.customNotes.filter((note) => noteElementId(note) !== entry.id);
           count += before - memory.customNotes.length;
         } else {
           const before = memory.userDirectives.length;
-          memory.userDirectives = memory.userDirectives.filter((directive) => directiveElementId(directive) !== entry.id);
+          memory.userDirectives = memory.userDirectives.filter((directive) => directiveBundleId(directive) !== entry.id);
           count += before - memory.userDirectives.length;
         }
       }
@@ -270,80 +400,125 @@ async function removeStaleElements(projectRoot: string, stale: Array<{ kind: str
       return count;
     });
   }
-  for (const entry of stale) {
+  for (const entry of removable) {
     if (entry.kind === 'wiki' && deletePage(projectRoot, `${entry.id}.md`)) removed++;
     if (entry.kind === 'skill') {
-      const target = join(projectRoot, '.omc', 'skills', `${entry.id}.md`);
+      const target = skillPathOf(projectRoot, entry.location);
       if (existsSync(target)) {
         unlinkSync(target);
         removed++;
       }
     }
   }
-  return removed;
+  return { removed, spared };
 }
 
 /**
- * Imports a bundle into the project. Returns the report; the CLI prints it. Throws only when the observation store is needed and
- * unavailable.
+ * Why a bundle cannot be read as elements: a malformed concept, a skill location outside the skill folders, or a wiki page without
+ * frontmatter. Undefined when it can be read. The sync checks this before it writes any conflict copy.
+ */
+export function unreadableReason(files: Map<string, string>): string | undefined {
+  try {
+    const elements = elementsOf(files);
+    for (const element of elements) if (element.kind === 'skill') skillSegmentsOf(element.meta.location);
+    const unframed = elements.find((element) => element.kind === 'wiki' && !element.meta.frontmatter);
+    return unframed ? `wiki page ${unframed.id} has no frontmatter` : undefined;
+  } catch (error) {
+    return (error as Error).message;
+  }
+}
+
+/**
+ * Imports a bundle into the project. Returns the report; the CLI prints it. Every check that can refuse the bundle, or part of it, runs
+ * before the first write, so a refused import leaves the project as it was.
  */
 export async function importMemoryBundle(options: ImportOptions): Promise<ImportReport> {
   const { projectRoot, files } = options;
   const dryRun = options.dryRun === true;
   const lint = lintBundle(files);
-  const empty = { written: 0, unchanged: 0, wouldWrite: 0, removed: null, lint };
+  const empty = { written: 0, unchanged: 0, wouldWrite: 0, removed: null, warnings: [] as string[], lint };
   if (lint.code === 2) {
     const critical = lint.issues.filter((issue) => issue.severity === 'critical').map((issue) => `${issue.code} ${issue.path}`);
     return { ...empty, code: 2, refused: `bundle refused by lint: ${critical.join('; ')}` };
   }
 
-  let elements: BundleElement[];
-  try {
-    elements = elementsOf(files);
-  } catch (error) {
-    return { ...empty, code: 2, refused: `bundle unreadable: ${(error as Error).message}` };
-  }
-  const bundleId = typeof rootIndexData(files)?.bundle_id === 'string' ? String(rootIndexData(files)?.bundle_id) : '';
+  const unreadable = unreadableReason(files);
+  if (unreadable !== undefined) return { ...empty, code: 2, refused: `bundle unreadable: ${unreadable}` };
+  const elements = elementsOf(files);
+
+  const root = rootIndexData(files);
+  const bundleId = typeof root?.bundle_id === 'string' ? root.bundle_id : '';
   const omcRoot = getOmcRoot(projectRoot);
+  const warnings: string[] = [];
+  // A skill whose location goes through a symbolic link is skipped with a warning before anything is written; the rest of the bundle imports.
+  const writable = elements.filter((element) => {
+    if (element.kind !== 'skill') return true;
+    try {
+      skillPathOf(projectRoot, element.meta.location);
+      return true;
+    } catch (error) {
+      warnings.push(`skill ${String(element.meta.location)} was not imported: ${(error as Error).message}`);
+      return false;
+    }
+  });
+  const byKind = (kinds: string[]) => writable.filter((element) => kinds.includes(element.kind));
 
   const outcome = new Map<string, Outcome>();
-  const byKind = (kinds: string[]) => elements.filter((element) => kinds.includes(element.kind));
-  for (const [key, value] of await importMemoryElements(projectRoot, byKind(['note', 'directive']), dryRun)) outcome.set(key, value);
+  const memory = await importMemoryElements(projectRoot, byKind(['note', 'directive']), dryRun);
+  if (memory.warning !== undefined) warnings.push(memory.warning);
+  for (const [key, value] of memory.outcome) outcome.set(key, value);
   for (const [key, value] of importWikiElements(projectRoot, byKind(['wiki']), dryRun)) outcome.set(key, value);
   for (const [key, value] of importFileElements(projectRoot, byKind(['skill', 'notepad']), dryRun)) outcome.set(key, value);
-  for (const [key, value] of importEventElements(omcRoot, byKind(['observation', 'summary']), dryRun)) outcome.set(key, value);
+  for (const [key, value] of importEventElements(omcRoot, byKind(['observation', 'summary']), dryRun, warnings)) outcome.set(key, value);
 
-  const written = [...outcome.values()].filter((value) => value === 'written').length;
-  const unchanged = outcome.size - written;
-  if (dryRun) return { ...empty, code: 0, written: 0, unchanged, wouldWrite: written, lint };
+  const results = [...outcome.values()];
+  const written = results.filter((value) => value !== 'unchanged').length;
+  const unchanged = results.length - written;
+  if (dryRun) return { ...empty, code: warnings.length > 0 ? 1 : 0, written: 0, unchanged, wouldWrite: written, warnings, lint };
 
-  const current = elements.filter((element) => PRUNABLE.has(element.kind)).map((element) => ({ kind: element.kind, id: element.id }));
+  // The journal keeps the elements this import created, and the ones it wrote that it created earlier, with the digest it wrote.
   const journal = readJournal(omcRoot);
-  const previous = journal[bundleId] ?? [];
+  const owned = new Map((journal[bundleId] ?? []).map((entry) => [keyOf(entry), entry] as const));
+  for (const element of elements) {
+    if (!PRUNABLE.has(element.kind)) continue;
+    const key = keyOf(element);
+    const how = outcome.get(key);
+    if (how === 'created' || (how !== undefined && owned.has(key))) {
+      owned.set(key, {
+        kind: element.kind,
+        id: element.id,
+        sha: sha256(element.body),
+        ...(element.kind === 'skill' ? { location: String(element.meta.location) } : {}),
+      });
+    }
+  }
+
   let removed: number | null = null;
   let pruneRefused: string | undefined;
   if (options.prune === true) {
-    const root = rootIndexData(files);
     if (root?.complete !== true) pruneRefused = 'bundle is not complete';
     else if (root.corpus_digest !== corpusDigest(files)) pruneRefused = 'corpus digest does not match the concept files';
     else if (elements.length === 0) pruneRefused = 'bundle has no concepts';
-    if (pruneRefused === undefined) {
-      const keep = new Set(current.map((entry) => `${entry.kind}:${entry.id}`));
-      const stale = previous.filter((entry) => PRUNABLE.has(entry.kind) && !keep.has(`${entry.kind}:${entry.id}`));
-      removed = await removeStaleElements(projectRoot, stale);
+  }
+  if (options.prune === true && pruneRefused === undefined) {
+    const present = new Set(elements.map(keyOf));
+    const stale = [...owned.values()].filter((entry) => PRUNABLE.has(entry.kind) && !present.has(keyOf(entry)));
+    const result = await removeStaleElements(projectRoot, stale);
+    removed = result.removed;
+    for (const entry of stale) {
+      if (!result.spared.has(keyOf(entry))) owned.delete(keyOf(entry));
     }
   }
-  if (bundleId !== '') {
-    journal[bundleId] = current;
-    writeJournal(omcRoot, journal);
-  }
+  if (bundleId !== '') writeJournal(omcRoot, { ...journal, [bundleId]: [...owned.values()] });
+
   return {
-    code: pruneRefused === undefined ? 0 : 1,
+    code: pruneRefused !== undefined || warnings.length > 0 ? 1 : 0,
     pruneRefused,
     written,
     unchanged,
     wouldWrite: 0,
     removed,
+    warnings,
     lint,
   };
 }

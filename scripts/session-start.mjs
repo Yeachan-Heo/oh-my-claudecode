@@ -61,6 +61,7 @@ import { childEnv } from './lib/windows-search.mjs';
 import { startObserverInBackground } from './lib/observer-launch.mjs';
 import { startMemoryBackupInBackground, startWatchRootsInBackground } from './lib/memory-session-launch.mjs';
 import { observationIndexLines, INDEX_ROWS } from './lib/observation-index.mjs';
+import { clearBridgeContext } from './lib/memory-bridge.mjs';
 import { closeEvents, eventsDbPath, observationRows, observationsOn, openEvents } from './lib/observation-store.mjs';
 import { shouldRegisterSkillCuratorSession, shouldSpawnSkillCuratorChild } from './lib/skill-curator-spawn.mjs';
 import { autoMemoryDir, projectMemoryRootOf, readSummary } from './lib/auto-memory-store.mjs';
@@ -2214,6 +2215,10 @@ async function main() {
       // Unchanged-file read placeholder (OMC_READ_DEDUP=1): the records of this session sit under the root the hooks resolve for its cwd,
       // which is not the workspace root of the branch below. Clear that root, for the same sources as the workspace path.
       const noWorkspaceSessionId = data.session_id || data.sessionId || '';
+      // After a compaction the host drops the index block of the memory bridge, so the next memory call adds it again.
+      if (data.source === 'compact' && observationsOn(process.env)) {
+        clearBridgeContext({ omcRoot: await resolveOmcStateRoot(rawDirectory), sessionId: noWorkspaceSessionId });
+      }
       if (readDedupEnabled() && noWorkspaceSessionId && ['compact', 'clear', 'resume', 'fork'].includes(data.source)) {
         await clearReadDedupSession(rawDirectory, noWorkspaceSessionId);
       }
@@ -2255,6 +2260,8 @@ async function main() {
     if (process.env.OMC_HERDR_BRIDGE === '1') await import('./lib/herdr-bridge.mjs').then((m) => m.reportHerdrHook('SessionStart', data), () => {});
     const sessionId = data.session_id || data.sessionId || '';
     const omcRoot = await resolveOmcStateRoot(directory);
+    // After a compaction the host drops the index block of the memory bridge, so the next memory call adds it again.
+    if (data.source === 'compact' && observationsOn(process.env)) clearBridgeContext({ omcRoot, sessionId });
     // Retention of the full-text indexes (scripts/lib/fts-store.mjs): loaded only when an index exists; a failure leaves session start unchanged.
     if (existsSync(join(omcRoot, 'state', 'fts'))) {
       try {

@@ -7,7 +7,7 @@ import { memoryImportFromCommand } from '../../../cli/commands/memory-bundle.js'
 import { readAllPages } from '../../../hooks/wiki/storage.js';
 import { tempDir } from './test-helpers.js';
 
-interface Recorded { method: string; url: string; body: string }
+interface Recorded { method: string; url: string; body: string; authorization: string }
 
 interface Fake {
   baseUrl: string;
@@ -22,7 +22,7 @@ async function startFake(handler: (req: IncomingMessage, res: ServerResponse, bo
     req.setEncoding('utf8');
     req.on('data', (chunk: string) => { body += chunk; });
     req.on('end', () => {
-      requests.push({ method: req.method ?? '', url: req.url ?? '', body });
+      requests.push({ method: req.method ?? '', url: req.url ?? '', body, authorization: req.headers.authorization ?? '' });
       handler(req, res, body);
     });
   });
@@ -94,6 +94,7 @@ describe('omc memory import --from mem0|supermemory', () => {
     expect((await readAllPages(project)).filter((page) => page.frontmatter.tags.includes('mem0'))).toHaveLength(403);
     expect(fake.requests.every((request) => request.method === 'POST' && request.url.startsWith('/v3/memories/'))).toBe(true);
     expect(JSON.parse(fake.requests[0].body)).toMatchObject({ filters: { user_id: 'user1' }, show_expired: false });
+    expect(fake.requests[0].authorization).toBe('Token test-key');
 
     logged.length = 0;
     expect(await memoryImportFromCommand('mem0', options)).toBe(0);
@@ -168,5 +169,66 @@ describe('omc memory import --from mem0|supermemory', () => {
     })).toBe(0);
     expect(logged.join('\n')).toContain('written 4');
     expect(fake.requests.every((request) => request.url.startsWith('/ns/ns1/list/memories'))).toBe(true);
+    expect(fake.requests[0].authorization).toBe('Bearer k');
+  });
+
+  it('skips Mem0 records that are merged, superseded, replaced or expired', async () => {
+    const records = [
+      { id: 'live', memory: 'live memory', lifecycle_state: 'active', expiration_date: null },
+      { id: 'merged', memory: 'merged memory', lifecycle_state: 'merged', expiration_date: null },
+      { id: 'superseded', memory: 'superseded memory', lifecycle_state: 'superseded', expiration_date: null },
+      { id: 'replaced', memory: 'replaced memory', lifecycle_state: 'active', replaced_by: 'live', expiration_date: null },
+      { id: 'expired', memory: 'expired memory', lifecycle_state: 'active', expiration_date: YESTERDAY },
+    ];
+    const fake = await startFake((req, res) => {
+      res.setHeader('content-type', 'application/json');
+      res.end(JSON.stringify({ results: records, count: records.length, next: null }));
+    });
+    fakes.push(fake);
+    expect(await memoryImportFromCommand('mem0', { project, sourceAccount: 'a', user: 'user1', baseUrl: fake.baseUrl, env: key })).toBe(0);
+    expect(logged.join('\n')).toContain('fetched 5, skipped 4, written 1');
+    const contents = (await readAllPages(project)).map((page) => page.content).join('\n');
+    expect(contents).toContain('live memory');
+    expect(contents).not.toContain('merged memory');
+  });
+
+  it('skips forgotten and superseded Supermemory memories, strips private blocks, and imports documents with --documents', async () => {
+    vi.stubEnv('OMC_PRIVATE_TAGS', '1');
+    const fake = await startFake((req, res) => {
+      res.setHeader('content-type', 'application/json');
+      if (new URL(req.url ?? '/', 'http://x').pathname.endsWith('/list/documents')) {
+        res.end(JSON.stringify({ documents: [{ id: 'd1', content: 'document body' }] }));
+        return;
+      }
+      res.end(JSON.stringify({
+        memories: [
+          { id: 'ok', memory: 'kept memory <private>provider-secret</private>', isForgotten: false, isLatest: true },
+          { id: 'forgotten', memory: 'forgotten memory', isForgotten: true, isLatest: true },
+          { id: 'old', memory: 'superseded memory', isForgotten: false, isLatest: false },
+        ],
+        pagination: { hasMore: false },
+      }));
+    });
+    fakes.push(fake);
+    const options = { project, sourceAccount: 'a', namespace: 'ns1', baseUrl: fake.baseUrl, env: { SUPERMEMORY_API_KEY: 'k' } };
+    expect(await memoryImportFromCommand('supermemory', options)).toBe(0);
+    expect(logged.join('\n')).toContain('fetched 3, skipped 2, written 1');
+    const contents = (await readAllPages(project)).map((page) => page.content).join('\n');
+    expect(contents).toContain('kept memory');
+    expect(contents).not.toContain('provider-secret');
+    expect(contents).not.toContain('forgotten memory');
+
+    logged.length = 0;
+    expect(await memoryImportFromCommand('supermemory', { ...options, documents: true })).toBe(0);
+    expect(fake.requests.at(-1)?.url).toContain('/ns/ns1/list/documents');
+    expect(logged.join('\n')).toContain('written 1');
+  });
+
+  it('dry-run fetches and reports, and writes nothing', async () => {
+    const fake = await startFake(mem0Handler(3));
+    fakes.push(fake);
+    expect(await memoryImportFromCommand('mem0', { project, sourceAccount: 'a', user: 'user1', baseUrl: fake.baseUrl, env: key, dryRun: true })).toBe(0);
+    expect(logged.join('\n')).toContain('would write 1');
+    expect(await readAllPages(project)).toHaveLength(0);
   });
 });

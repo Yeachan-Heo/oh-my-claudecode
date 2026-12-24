@@ -9,7 +9,7 @@ import { appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync } from
 import { join, resolve } from 'node:path';
 import { runMemoryModelCall } from '../../../scripts/lib/memory-model-call.mjs';
 import { getOmcRoot } from '../../lib/worktree-paths.js';
-import { normalizedDigest, storeImported, type ImportItem } from './imported.js';
+import { importText, importedVersions, isImported, normalizedDigest, storeImported, type ImportItem } from './imported.js';
 
 /** Sections per model call. */
 export const CODEX_PACK_SECTIONS = 8;
@@ -25,6 +25,10 @@ export interface CodexSection {
   number: number;
   source: string;
   title: string;
+  /** The heading without case, punctuation and spacing differences: variants of one heading share it. */
+  heading: string;
+  /** How many sections of the same file have this heading up to this one, so this one is 1 for the first. */
+  occurrence: number;
   text: string;
   tokens: number;
 }
@@ -55,6 +59,11 @@ function splitSections(text: string): Array<{ title: string; text: string }> {
   return sections;
 }
 
+/** The heading without case and punctuation: `## Notes`, `## notes` and `## Notes:` share it, as their page titles share a slug. */
+function headingKey(title: string): string {
+  return title.normalize('NFC').toLowerCase().replace(/[^\p{L}\p{M}\p{N}]+/gu, ' ').trim();
+}
+
 /** The sections of a Codex memory folder, numbered in order. A file without headings is one section of its own. */
 export function codexSections(dir: string): CodexSection[] {
   const root = resolve(dir);
@@ -67,16 +76,23 @@ export function codexSections(dir: string): CodexSection[] {
   }
   const sections: CodexSection[] = [];
   for (const file of files) {
-    const text = readIfExists(join(root, file));
-    if (text === null) continue;
+    const raw = readIfExists(join(root, file));
+    if (raw === null) continue;
+    const text = importText(raw);
     const parts = splitSections(text);
     const found = parts.length > 0 ? parts : [{ title: file, text: text.trim() }];
+    const occurrences = new Map<string, number>();
     for (const part of found) {
       if (part.text === '') continue;
+      const heading = headingKey(part.title);
+      const occurrence = (occurrences.get(heading) ?? 0) + 1;
+      occurrences.set(heading, occurrence);
       sections.push({
         number: sections.length + 1,
         source: file,
         title: part.title,
+        heading,
+        occurrence,
         text: part.text,
         tokens: estimateTokens(part.text),
       });
@@ -100,6 +116,8 @@ export interface CodexImportOptions {
   maxCalls?: number;
   retry?: boolean;
   cancel?: boolean;
+  /** Plan only: writes nothing and calls no model. */
+  dryRun?: boolean;
   env?: NodeJS.ProcessEnv;
 }
 
@@ -111,6 +129,10 @@ export interface CodexImportReport {
   /** Set when a job stopped before its last pack: `call limit` or `token budget`. */
   stopped?: 'call limit' | 'token budget';
   jobId?: string;
+  /** Dry run only: the sections that would be stored. */
+  wouldWrite?: number;
+  /** Dry run only: the packs that would be sent to the model. */
+  wouldCall?: number;
 }
 
 interface JournalEntry {
@@ -134,6 +156,11 @@ function readJournal(omcRoot: string): JournalEntry[] {
 function appendJournal(omcRoot: string, entry: JournalEntry): void {
   mkdirSync(join(omcRoot, 'state', 'memory-import'), { recursive: true });
   appendFileSync(journalPath(omcRoot), `${JSON.stringify(entry)}\n`);
+}
+
+/** Whether the job was cancelled after its last start or resume. Read before every pack, so a --cancel from another run stops this one. */
+function cancelledAt(omcRoot: string, jobId: string): boolean {
+  return readJournal(omcRoot).filter((entry) => entry.job === jobId && entry.pack === undefined).at(-1)?.status === 'cancelled';
 }
 
 /** The pack text sent to the model: the prompt line, then the sections. */
@@ -163,6 +190,10 @@ export async function importCodexMemory(options: CodexImportOptions): Promise<Co
   const all = codexSections(options.dir);
   const chosen = options.sections === undefined ? all : all.filter((section) => options.sections?.includes(section.number));
   if (chosen.length === 0) throw new Error('no sections to import');
+  if (options.maxCalls !== undefined && (!Number.isSafeInteger(options.maxCalls) || options.maxCalls < 0)) {
+    throw new Error('--max-calls must be a whole number, 0 or more');
+  }
+  if (options.dryRun === true && options.cancel === true) throw new Error('--dry-run cannot be combined with --cancel');
 
   // --retry and --cancel act on the condensing job, so they select that path too.
   const condensing = options.condense === true || options.retry === true || options.cancel === true;
@@ -172,8 +203,13 @@ export async function importCodexMemory(options: CodexImportOptions): Promise<Co
       title: `codex ${section.source} ${section.title}`,
       tags: ['imported', 'codex'],
       content: section.text,
-      source: `import:codex:${normalizedDigest(section.source).slice(0, 12)}`,
+      source: `import:codex:${normalizedDigest(`${section.source}\n${section.heading}\n${section.occurrence}`).slice(0, 12)}`,
     }));
+    if (options.dryRun === true) {
+      const versions = importedVersions(options.projectRoot, 'codex');
+      const wouldWrite = items.filter((item) => !isImported(versions, item)).length;
+      return { mode: 'verbatim', written: 0, unchanged: items.length - wouldWrite, calls: 0, wouldWrite };
+    }
     const stored = storeImported(options.projectRoot, 'codex', items);
     return { mode: 'verbatim', written: stored.written, unchanged: stored.unchanged, calls: 0 };
   }
@@ -190,7 +226,7 @@ export async function importCodexMemory(options: CodexImportOptions): Promise<Co
     throw new Error(`job ${jobId} was cancelled; run with --retry to resume it`);
   }
   if (options.retry === true && jobEntries.length === 0) throw new Error(`no earlier job to retry for these sections (${jobId})`);
-  if (options.retry === true && lastStatus === 'cancelled') {
+  if (options.retry === true && lastStatus === 'cancelled' && options.dryRun !== true) {
     appendJournal(omcRoot, { job: jobId, status: 'resumed', at: new Date().toISOString() });
   }
 
@@ -201,6 +237,7 @@ export async function importCodexMemory(options: CodexImportOptions): Promise<Co
   let tokens = 0;
   let written = 0;
   let unchanged = 0;
+  let wouldCall = 0;
   for (let index = 0; index < packs.length; index++) {
     const pack = packs[index];
     const key = createHash('sha256').update(pack.map((section) => `${section.source}\n${section.title}\n${section.text}`).join('\n\x1e\n')).digest('hex');
@@ -209,6 +246,11 @@ export async function importCodexMemory(options: CodexImportOptions): Promise<Co
       unchanged++;
       continue;
     }
+    if (options.dryRun === true) {
+      wouldCall++;
+      continue;
+    }
+    if (cancelledAt(omcRoot, jobId)) return { mode: 'cancelled', written, unchanged, calls, jobId };
     if (calls >= maxCalls) return { mode: 'condensed', written, unchanged, calls, stopped: 'call limit', jobId };
     const prompt = packPrompt(pack);
     const packTokens = estimateTokens(prompt);
@@ -232,5 +274,5 @@ export async function importCodexMemory(options: CodexImportOptions): Promise<Co
     written += stored.written;
     appendJournal(omcRoot, { job: jobId, pack: index + 1, key, status: 'done', at: new Date().toISOString() });
   }
-  return { mode: 'condensed', written, unchanged, calls, jobId };
+  return { mode: 'condensed', written, unchanged, calls, jobId, wouldCall: options.dryRun === true ? wouldCall : undefined };
 }

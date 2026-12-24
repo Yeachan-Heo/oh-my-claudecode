@@ -5,10 +5,10 @@
  */
 import { existsSync, lstatSync, readdirSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { basename, delimiter, isAbsolute, join, resolve, sep } from 'node:path';
+import { basename, isAbsolute, join, resolve, sep } from 'node:path';
 import { getClaudeConfigDir } from '../../utils/config-dir.js';
 import { encodeProjectPath } from '../../utils/encode-project-path.js';
-import { type ImportItem, importedKeys, normalizedDigest, storeImported } from './imported.js';
+import { type ImportItem, importText, importedVersions, isImported, normalizedDigest, storeImported } from './imported.js';
 
 /** A watched file larger than this is skipped. */
 export const WATCH_MAX_BYTES = 64 * 1024;
@@ -111,25 +111,39 @@ function memoryFilesIn(dir: string): { files: MemoryFile[]; ignoredIndex: boolea
     }
     const path = join(dir, name);
     if (!isRegularFile(path)) continue;
-    const text = readFileSync(path, 'utf8');
+    const text = importText(readFileSync(path, 'utf8'));
     const { name: title, body } = splitMemoryFile(text);
     files.push({ path, name: title ?? basename(name, '.md'), text, body });
   }
   return { files, ignoredIndex };
 }
 
-/** The auto memory files to import: the source given, the settings directory, or the project directory. */
-function sourcesFor(projectRoot: string, source: string | undefined, all: boolean): string[] {
-  if (source !== undefined) return [checkAutoMemorySource(resolve(source))];
+/**
+ * The auto memory directories to import: the source given (refused with an error), the settings directory, or the project directory.
+ * With `all`, every project's directory is checked the same way; a directory that fails the check is listed as refused and skipped.
+ */
+function sourcesFor(projectRoot: string, source: string | undefined, all: boolean): { dirs: string[]; refused: string[] } {
+  if (source !== undefined) return { dirs: [checkAutoMemorySource(resolve(source))], refused: [] };
   if (all) {
+    const dirs: string[] = [];
+    const refused: string[] = [];
     const projects = claudeProjectsDir();
-    if (!existsSync(projects)) return [];
-    return readdirSync(projects).map((entry) => join(projects, entry, 'memory')).filter((dir) => existsSync(dir));
+    if (!existsSync(projects)) return { dirs, refused };
+    for (const entry of readdirSync(projects).sort()) {
+      const dir = join(projects, entry, 'memory');
+      if (!existsSync(dir)) continue;
+      try {
+        dirs.push(checkAutoMemorySource(dir));
+      } catch {
+        refused.push(dir);
+      }
+    }
+    return { dirs, refused };
   }
   const setting = autoMemoryDirectorySetting();
-  if (setting !== null && existsSync(setting)) return [checkAutoMemorySource(setting)];
+  if (setting !== null && existsSync(setting)) return { dirs: [checkAutoMemorySource(setting)], refused: [] };
   const own = autoMemoryDirOf(projectRoot);
-  return existsSync(own) ? [checkAutoMemorySource(own)] : [];
+  return { dirs: existsSync(own) ? [checkAutoMemorySource(own)] : [], refused: [] };
 }
 
 export interface ClaudeAutoOptions {
@@ -143,11 +157,13 @@ export interface ClaudeAutoOptions {
  * Imports the Claude auto memory files as reference pages tagged `imported` and `claude-auto`. A file whose normalised text was
  * imported before is skipped. A dry run reports what would be stored and writes nothing.
  */
-export function importClaudeAutoMemory(options: ClaudeAutoOptions): ImportCounts & { ignoredIndex: boolean } {
-  const counts = { ...emptyCounts(), ignoredIndex: false };
+export function importClaudeAutoMemory(options: ClaudeAutoOptions): ImportCounts & { ignoredIndex: boolean; refusedSources: string[] } {
+  const counts = { ...emptyCounts(), ignoredIndex: false, refusedSources: [] as string[] };
   const items: ImportItem[] = [];
-  const known = importedKeys(options.projectRoot, 'claude-auto');
-  for (const dir of sourcesFor(options.projectRoot, options.source, options.all === true)) {
+  const known = importedVersions(options.projectRoot, 'claude-auto');
+  const sources = sourcesFor(options.projectRoot, options.source, options.all === true);
+  counts.refusedSources = sources.refused;
+  for (const dir of sources.dirs) {
     const { files, ignoredIndex } = memoryFilesIn(dir);
     if (ignoredIndex) counts.ignoredIndex = true;
     for (const file of files) {
@@ -156,18 +172,18 @@ export function importClaudeAutoMemory(options: ClaudeAutoOptions): ImportCounts
         counts.skipped++;
         continue;
       }
-      const key = normalizedDigest(file.text);
-      if (known.has(key)) {
-        counts.unchanged++;
-        continue;
-      }
-      items.push({
-        key,
+      const item: ImportItem = {
+        key: normalizedDigest(file.text),
         title: file.name,
         tags: ['imported', 'claude-auto'],
         content: file.body,
         source: `import:claude-auto:${normalizedDigest(file.path).slice(0, 12)}`,
-      });
+      };
+      if (isImported(known, item)) {
+        counts.unchanged++;
+        continue;
+      }
+      items.push(item);
     }
   }
   if (options.dryRun === true) {
@@ -179,10 +195,10 @@ export function importClaudeAutoMemory(options: ClaudeAutoOptions): ImportCounts
   return counts;
 }
 
-/** The watch roots of OMC_MEMORY_WATCH_ROOTS: directories separated by the platform path delimiter. */
+/** The watch roots of OMC_MEMORY_WATCH_ROOTS: absolute directories separated by commas, the format of the memory bridge and of docs/HOOKS.md. */
 export function watchRootsFromEnv(env: NodeJS.ProcessEnv): string[] {
   return String(env.OMC_MEMORY_WATCH_ROOTS ?? '')
-    .split(delimiter)
+    .split(',')
     .map((entry) => entry.trim())
     .filter((entry) => entry !== '' && isAbsolute(entry));
 }
@@ -200,7 +216,7 @@ export interface WatchImportOptions {
 export function importWatchRoots(options: WatchImportOptions): ImportCounts & { skippedRules: number } {
   const counts = { ...emptyCounts(), skippedRules: 0 };
   const items: ImportItem[] = [];
-  const known = importedKeys(options.projectRoot, 'watch');
+  const known = importedVersions(options.projectRoot, 'watch');
   for (const root of options.roots) {
     if (!existsSync(root) || !statSync(root).isDirectory()) continue;
     for (const name of readdirSync(root).sort()) {
@@ -212,24 +228,24 @@ export function importWatchRoots(options: WatchImportOptions): ImportCounts & { 
         continue;
       }
       counts.seen++;
-      const text = readFileSync(path, 'utf8');
+      const text = importText(readFileSync(path, 'utf8'));
       const { body } = splitMemoryFile(text);
       if (body === '') {
         counts.skipped++;
         continue;
       }
-      const key = normalizedDigest(`${path}\n${text}`);
-      if (known.has(key)) {
-        counts.unchanged++;
-        continue;
-      }
-      items.push({
-        key,
+      const item: ImportItem = {
+        key: normalizedDigest(`${path}\n${text}`),
         title: `watch: ${basename(name, '.md')}`,
         tags: ['imported', 'watch'],
         content: body,
         source: `import:watch:${normalizedDigest(path).slice(0, 12)}`,
-      });
+      };
+      if (isImported(known, item)) {
+        counts.unchanged++;
+        continue;
+      }
+      items.push(item);
     }
   }
   if (options.dryRun === true) {

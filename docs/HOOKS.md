@@ -1356,7 +1356,7 @@ Set `OMC_OBSERVATIONS=1` to record what the tools did and turn it into observati
 
 - `observation-capture.mjs` (PostToolUse) stores one compact row per tool call in `<omcRoot>/state/observations/events.db`: the tool, the paths, the command cut to 300 characters, the exit code when the tool response carries one (a Bash response does not; a failed Bash call reaches PostToolUseFailure, which is not captured), and the last 300 characters of the result text (the stdout and stderr of a Bash call, or the text blocks of a response). Private blocks are removed and credentials are masked first. A session in off-record mode records nothing. The hook never blocks the call.
 - `observer.mjs` runs detached from SessionEnd and from SessionStart (for the sessions before the current one). It sends batches of 20 calls to one model call each (no tools, no session history kept) and stores the observations and a summary, stamped with the time of their last event. A summary is kept only when one of its fields has text. A project has one observer at a time (a lease of 10 minutes, renewed before each model call). Processed events are removed after seven days. The events of an off-record session are removed.
-- `memory-bridge-pretool.mjs` (PreToolUse) adds the observation index to a call that reads Claude Code's native memory folder (under `CLAUDE_CONFIG_DIR`, or `~/.claude`) or calls another server's memory tool. OMC's own memory tools are left out.
+- `memory-bridge-pretool.mjs` (PreToolUse) adds the observation index to a call that reads Claude Code's native memory folder (under `CLAUDE_CONFIG_DIR`, or `~/.claude`) or calls another server's memory tool. OMC's own memory tools are left out. A Bash command that names these folders, with `~`, `$HOME` or `${HOME}`, gets the index too. The main thread of a session gets the same index once, and again when it changed or after a compaction. Each subagent (hook input with `agent_id`) gets it once on its own, and a compaction of the main thread does not reset it.
 - SessionStart adds an `[OBSERVATION INDEX]` block with the 30 newest observations, at most 2000 bytes, inside the untrusted content envelope.
 - `omc memory corpus build|list|prime|query|rebuild|reprime` answers questions from filtered sets of observations (the knowledge agent skill).
 
@@ -1364,7 +1364,8 @@ Set `OMC_OBSERVATIONS=1` to record what the tools did and turn it into observati
 |----------|---------|-------------|
 | `OMC_OBSERVATIONS` | (unset, off) | `1` turns the capture, the observer, the index, the memory bridge and the corpus commands on. Any other value leaves them off. |
 | `OMC_OBSERVER_MAX_CALLS` | `10` | Model calls the observer may make for one session. Events beyond the limit are dropped from the queue, since no call would process them. |
-| `OMC_MEMORY_WATCH_ROOTS` | (unset) | Comma-separated absolute folders whose reads and listings get the observation index in the memory bridge, in addition to Claude Code's native memory folders. |
+| `OMC_MEMORY_WATCH_ROOTS` | (unset) | Comma-separated absolute folders whose reads and listings get the observation index in the memory bridge, in addition to Claude Code's native memory folders. The same folders feed `omc memory import --from watch`. |
+| `OMC_MEMORY_WATCH_IMPORT` | (unset, off) | `1` imports the Markdown files of `OMC_MEMORY_WATCH_ROOTS` into the project wiki at each session start. Any other value leaves that import off; the roots still feed the observation index. |
 
 The observer needs `better-sqlite3`; without it the capture does nothing, and `omc memory corpus` prints the remedy `npm rebuild better-sqlite3`.
 
