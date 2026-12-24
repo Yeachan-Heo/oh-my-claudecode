@@ -19,6 +19,9 @@ import { fileURLToPath } from "node:url";
 import { atomicWriteFileSync } from "../lib/atomic-write.js";
 import { getGlobalOmcStatePath } from "../utils/paths.js";
 import { secretsEnvironment } from "./secrets-helper.js";
+import { redactReplyTokens } from "./redact.js";
+import { loadSecretLiterals, maskStoredSecretsIn } from "../../scripts/lib/secret-literals.mjs";
+import { readRelaySecret } from "../relay/secret-file.js";
 
 export const REQUEST_ID_HEADER = "X-Request-ID";
 export const SIGNATURE_HEADER = "X-Hub-Signature-256";
@@ -42,6 +45,8 @@ export interface OutboxInput {
   secretEnv: string | null;
   /** When the delivery was created. Every attempt sends it as created_at, so the relay files a repeat under the same day. */
   createdAt: string;
+  /** Relay deliveries: the 0600 file that holds the bearer secret, read at send time (the secret is never queued). */
+  bearerFile?: string;
   body: Record<string, unknown>;
 }
 
@@ -114,6 +119,26 @@ export function enqueueDelivery(id: string, input: OutboxInput, now: number = Da
   const root = outboxRoot();
   mkdirSync(root, { recursive: true });
   atomicWriteFileSync(join(root, `${id}.json`), `${JSON.stringify(entry)}\n`);
+}
+
+/** Every string of a queued delivery with the stored secrets and the token shapes masked. */
+function maskStrings(value: unknown, mask: (text: string) => string): unknown {
+  if (typeof value === "string") return mask(value);
+  if (Array.isArray(value)) return value.map((entry) => maskStrings(entry, mask));
+  if (value !== null && typeof value === "object") {
+    return Object.fromEntries(Object.entries(value).map(([key, entry]) => [key, maskStrings(entry, mask)]));
+  }
+  return value;
+}
+
+/**
+ * The copy of a delivery body that may lie on disk until a later drain sends it. Undefined when the secret store cannot
+ * be read: there is nothing to mask with, so the delivery is not written.
+ */
+export function maskedQueueBody(body: Record<string, unknown>): Record<string, unknown> | undefined {
+  const secrets = loadSecretLiterals();
+  if (secrets.notice !== "" || secrets.withheld !== "") return undefined;
+  return maskStrings(body, (text) => redactReplyTokens(maskStoredSecretsIn(text, secrets.literals))) as Record<string, unknown>;
 }
 
 /**
@@ -343,13 +368,19 @@ async function deliver(entry: OutboxEntry, fetchImpl: typeof fetch): Promise<Del
     // Without the secret the delivery waits: a retry cannot be signed yet.
     if (secret === undefined) return "pending";
   }
+  const headers: Record<string, string> = {};
+  if (entry.bearerFile !== undefined) {
+    const bearer = readRelaySecret(entry.bearerFile);
+    if (bearer === undefined) return "pending";
+    headers.Authorization = `Bearer ${bearer}`;
+  }
   let response: Response;
   try {
     response = await postDelivery({
       id: entry.id,
       url: entry.url,
       method: entry.method,
-      headers: {},
+      headers,
       body: entry.body,
       createdAt: entry.createdAt,
       secret,

@@ -1790,6 +1790,10 @@
       "class": "public"
     },
     {
+      "name": "OMC_RELAY",
+      "class": "internal"
+    },
+    {
       "name": "OMC_REPLAN_AVOID_MAX",
       "class": "public"
     },

@@ -168,10 +168,25 @@ export interface EventNotificationConfig {
   webhook?: WebhookNotificationConfig;
 }
 
+/** Relay connector the agent sends through (OMC_RELAY=1). The secret is not here: enrollment stores it in a 0600 file. */
+export interface RelayAdapterConfig {
+  /** Connector base URL: https, or plain http to a loopback literal */
+  url: string;
+  /** Platform the connector sends to: telegram (default), discord or slack */
+  platform?: string;
+  /** Chat, channel or user id on that platform; empty means the connector's own default */
+  target?: string;
+}
+
 /** Top-level notification configuration (stored in .omc-config.json) */
 export interface NotificationConfig {
   /** Global enable/disable for all notifications */
   enabled: boolean;
+
+  /** Settings of adapters under platforms/ that need more than their environment switch */
+  adapters?: {
+    relay?: RelayAdapterConfig;
+  };
 
   /** Verbosity level controlling which events fire and tmux tail inclusion */
   verbosity?: VerbosityLevel;
@@ -311,6 +326,8 @@ export interface DispatchResult {
 /** Reply injection configuration */
 export interface ReplyConfig {
   enabled: boolean;
+  /** Set on the daemon config when reply listening is off and only the relay inbound runs (getReplyListenerConfig). */
+  relayOnly?: boolean;
   /** Polling interval in milliseconds (default: 3000) */
   pollIntervalMs: number;
   /** Maximum message length (default: 500) */
