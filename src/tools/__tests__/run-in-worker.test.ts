@@ -1,10 +1,11 @@
-import { existsSync, mkdtempSync, readFileSync, rmSync } from 'fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
 import { execFileSync, spawn } from 'child_process';
 import { pathToFileURL } from 'url';
 import { Worker } from 'worker_threads';
-import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
+import type { WorkerOptions } from 'worker_threads';
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import { runInChildProcess, runInWorker, toolWorkerScriptPath } from '../run-in-worker.js';
 
 const REPO_ROOT = join(import.meta.dirname, '../../..');
@@ -43,6 +44,24 @@ beforeAll(() => {
   // of the same CI workspace can predate this checkout's entry.
   execFileSync(process.execPath, ['scripts/build-tool-worker.mjs'], { cwd: REPO_ROOT, stdio: 'pipe', timeout: 60_000 });
 }, 60_000);
+
+describe('toolWorkerScriptPath', () => {
+  afterEach(() => {
+    vi.unstubAllEnvs();
+  });
+
+  it('returns the bundle named by OMC_TOOL_WORKER_SCRIPT', () => {
+    const script = join(dir, 'named-worker.cjs');
+    writeFileSync(script, '');
+    vi.stubEnv('OMC_TOOL_WORKER_SCRIPT', script);
+    expect(toolWorkerScriptPath()).toBe(script);
+  });
+
+  it('refuses a missing bundle named by OMC_TOOL_WORKER_SCRIPT instead of falling back to the bridge bundle', () => {
+    vi.stubEnv('OMC_TOOL_WORKER_SCRIPT', join(dir, 'missing-worker.cjs'));
+    expect(() => toolWorkerScriptPath()).toThrow(/not found/);
+  });
+});
 
 describe('runInChildProcess', () => {
   it('returns the payload of the echo task', async () => {
@@ -140,6 +159,29 @@ describe('runInWorker', () => {
   it('rejects an unknown task', async () => {
     await expect(runInWorker('nosuchtask', {}, 1000)).rejects.toThrow(/Unknown tool task/);
   });
+
+  it('starts the worker with the 1024 MB old-generation heap limit', async () => {
+    const started: Array<WorkerOptions | undefined> = [];
+    vi.resetModules();
+    vi.doMock('worker_threads', async (importOriginal) => {
+      const actual = await importOriginal<typeof import('worker_threads')>();
+      class RecordingWorker extends actual.Worker {
+        constructor(filename: string | URL, options?: WorkerOptions) {
+          started.push(options);
+          super(filename, options);
+        }
+      }
+      return { ...actual, Worker: RecordingWorker };
+    });
+    try {
+      const recorded = await import('../run-in-worker.js');
+      await expect(recorded.runInWorker('echo', { x: 1 }, 5000)).resolves.toEqual({ x: 1 });
+    } finally {
+      vi.doUnmock('worker_threads');
+      vi.resetModules();
+    }
+    expect(started[0]).toMatchObject({ resourceLimits: { maxOldGenerationSizeMb: 1024 } });
+  }, 20_000);
 
   it('does not run the sqlite task: a worker thread cannot be stopped inside native SQLite code', async () => {
     const operation = { op: 'list', path: join(REPO_ROOT, 'missing.db') };

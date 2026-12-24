@@ -1730,6 +1730,10 @@
       "class": "public"
     },
     {
+      "name": "OMC_TOOL_WORKER_SCRIPT",
+      "class": "internal"
+    },
+    {
       "name": "OMC_TRUSTED_CLI_DIRS",
       "class": "public"
     },

@@ -16,11 +16,25 @@ type WorkerMessage = { ok: true; value: unknown } | { ok: false; error: string }
 /** The largest reply a child process may write, in characters. A larger one is killed. */
 const CHILD_REPLY_MAX_CHARS = 64 * 1024 * 1024;
 
+/** A tool task that ran past its time limit. Its worker is terminated. */
+export class ToolTaskTimeoutError extends Error {
+  constructor(task: string, timeoutMs: number) {
+    super(`Tool task ${task} timed out after ${timeoutMs} ms`);
+    this.name = 'ToolTaskTimeoutError';
+  }
+}
+
 /**
  * The worker script. It is <package root>/bridge/tool-worker.cjs when this module is in the package, or the file next
- * to this module when it is inside the bundled bridge script. Built by `npm run build:tool-worker`.
+ * to this module when it is inside the bundled bridge script. Built by `npm run build:tool-worker`. OMC_TOOL_WORKER_SCRIPT
+ * names another bundle built elsewhere; the tests use it for a worker built into a temporary directory.
  */
 export function toolWorkerScriptPath(): string {
+  const override = process.env.OMC_TOOL_WORKER_SCRIPT;
+  if (override) {
+    if (!existsSync(override)) throw new Error(`Tool worker script not found (OMC_TOOL_WORKER_SCRIPT=${override}).`);
+    return override;
+  }
   const moduleDir = typeof __dirname !== 'undefined' ? __dirname : dirname(fileURLToPath(import.meta.url));
   const candidates = [join(moduleDir, '..', '..', 'bridge', 'tool-worker.cjs'), join(moduleDir, 'tool-worker.cjs')];
   const found = candidates.find((candidate) => existsSync(candidate));
@@ -29,6 +43,12 @@ export function toolWorkerScriptPath(): string {
   }
   return found;
 }
+
+/**
+ * Heap limit of a tool worker, in MB. A task that reaches it ends its own worker, not the MCP server. It bounds the JS
+ * heap only; WebAssembly memory is not counted here.
+ */
+const TOOL_WORKER_MAX_OLD_GENERATION_MB = 1024;
 
 function waitForWorker(worker: Worker, label: string, timeoutMs: number, signal?: AbortSignal): Promise<unknown> {
   return new Promise((resolve, reject) => {
@@ -44,7 +64,7 @@ function waitForWorker(worker: Worker, label: string, timeoutMs: number, signal?
     const timer = setTimeout(() => {
       settle();
       void worker.terminate();
-      reject(new Error(`Tool task ${label} timed out after ${timeoutMs} ms`));
+      reject(new ToolTaskTimeoutError(label, timeoutMs));
     }, timeoutMs);
     if (signal?.aborted) {
       onAbort();
@@ -75,7 +95,11 @@ function waitForWorker(worker: Worker, label: string, timeoutMs: number, signal?
  */
 export async function runInWorker(task: string, payload: unknown, timeoutMs: number, signal?: AbortSignal): Promise<unknown> {
   const script = toolWorkerScriptPath();
-  return waitForWorker(new Worker(script, { workerData: { task, payload } }), task, timeoutMs, signal);
+  const worker = new Worker(script, {
+    workerData: { task, payload },
+    resourceLimits: { maxOldGenerationSizeMb: TOOL_WORKER_MAX_OLD_GENERATION_MB },
+  });
+  return waitForWorker(worker, task, timeoutMs, signal);
 }
 
 /**

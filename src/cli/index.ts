@@ -123,6 +123,7 @@ import {
   sessionPruneCommand,
   sessionRestoreCommand,
 } from './commands/session-archive.js';
+import { jqCommand, JQ_USAGE } from './commands/jq.js';
 import { sessionStuckCommand } from './commands/session-stuck.js';
 import { qualityGatesListCommand } from './commands/quality-gates.js';
 import { finalizeCheck, finalizeInit, finalizeRecordReview, finalizeRequire, finalizeRun } from './commands/finalize.js';
@@ -361,6 +362,21 @@ program
   .addHelpText('after', `\n${ASK_USAGE}`)
   .action(async (args: string[]) => {
     await askCommand(args || []);
+  });
+
+/**
+ * Jq command - jq with the program built in, for pipelines in Bash (the same run as the jq_query tool)
+ */
+program
+  .command('jq [args...]')
+  .description('Run a jq filter on stdin or a file, with jq built in')
+  .allowUnknownOption()
+  .addHelpText('after', `\n${JQ_USAGE}\n`)
+  .action(async (args: string[]) => {
+    const result = await jqCommand(args || []);
+    process.stdout.write(result.stdout);
+    process.stderr.write(result.stderr);
+    process.exitCode = result.code;
   });
 
 /**
