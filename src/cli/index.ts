@@ -132,7 +132,6 @@ import {
   sessionRestoreCommand,
 } from './commands/session-archive.js';
 import { sessionStuckCommand } from './commands/session-stuck.js';
-import { instructionsCommand } from './commands/instructions.js';
 import { qualityGatesListCommand } from './commands/quality-gates.js';
 import { finalizeCheck, finalizeInit, finalizeRecordReview, finalizeRequire, finalizeRun } from './commands/finalize.js';
 import { operateObserve, operateResume, operateStart, operateStatus, operateStop } from './commands/operate.js';
