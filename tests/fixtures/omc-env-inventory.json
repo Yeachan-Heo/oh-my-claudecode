@@ -238,6 +238,10 @@
       "class": "public"
     },
     {
+      "name": "OMC_COPILOT_CLI",
+      "class": "public"
+    },
+    {
       "name": "OMC_COST_FORECAST",
       "class": "public"
     },

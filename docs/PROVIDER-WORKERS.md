@@ -74,6 +74,9 @@ One table lists every `OMC_PROVIDER_*` variable that the tools read or set. "Def
 | `OMC_PROVIDER_ROUTER` | off | Profile loader: `1` sets `router.enabled`. |
 | `OMC_PROVIDER_TOOL_SHIM` | off | Profile loader: only `1` keeps `models.<tier>.toolShim` on; any other value turns every tier's shim off. |
 | `OMC_PROVIDER_PROFILE` | `defaultProfile`, else the only profile | All tools: name of the profile. |
+| `OMC_PROVIDER_IMPORT` | unset (off) | `provider-import` only: `1` turns the import command on. See "Importing a provider". |
+| `OMC_COPILOT_GATEWAY` | unset (off) | `provider-copilot.mjs` only: `1` turns the GitHub Copilot gateway on. See "GitHub Copilot account". |
+| `OMC_COPILOT_PYTHON` | `python3` | `provider-copilot.mjs` only: the interpreter that has `microsoft-copilot-sdk`. |
 | `OMC_MOA` | unset (off) | Provider proxy and `omc moa list`: `1` serves the `claude-moa-<preset>` models (see "Mixture of agents"). Read when the proxy starts. |
 | `OMC_PROVIDER` | unset | Set by the session settings: marker that holds the profile name. It enables the guard and the refusals inside a provider process. |
 | `OMC_PROVIDER_SETTINGS_FILE` | unset | Set by the session settings: the `--settings` copy of the session. |
@@ -227,6 +230,30 @@ The `cleaned` stamp holds only while the absence of a team state of the task is 
 The idempotence of a repeated `reject` asks the same state: a rejected record over no team state of the task (the absence proven) prints its row and ends with 0, while a rejected record whose team state exists (the team outlived the stamp that the reject of the starting task wrote, or the shutdown of the first rejection was preserved) takes the shutdown again and the row reports its outcome (exit code 0 removed, 5 preserved, 1 failed); the row then carries the timestamp of this re-applied rejection. Over an unknown lookup the fast path does not run either: the decision is recorded and the row decides honestly (exit code 1 with `shutdown.outcome` `skipped` when the recorded name cannot be vouched for because the names under the state root cannot be listed, or `failed` when a shutdown by a name that proves its own state cannot confirm the removal; the record unstamped).
 
 A task file that exists but is not valid JSON (an empty file included) or is valid JSON that is not a task record (no string `id`) is never taken for a missing one: `status`, `result`, `kill`, `reject` and `_start` end with exit code 1 naming the task (not exit code 2), `list` prints an error row for it and exits 1, and `sweep` reports it as `failed`; the file stays on disk exactly as it is.
+
+## Importing a provider
+
+`node scripts/provider/provider-import.cjs <link>` writes a provider from a deep link (`omc://provider?...` or `ccr://provider?...`, the format of claude-code-router, MIT). The command is off unless `OMC_PROVIDER_IMPORT=1` is set.
+
+- Sources: one link (`name`, `base_url`, `protocol`, `models`, or `payload` as JSON or base64url JSON, or `manifest`), `--manifest URL` (https, no redirects, 10 s, 128 KiB) or `--file PATH`.
+- A key is never read from the input. An `api_key` field in a link, payload or manifest is refused. Give the key with `--key-env NAME` or `--key-file PATH` (providers), or `--key-slot N` (endpoints).
+- The preview prints the address, protocol and models as given, so a value with a control or format character (CR, ESC, bidi marks) is refused, and `base_url` must be printable ASCII with no space (an internationalised host goes in punycode).
+- A providers file with one profile and no `defaultProfile` keeps that profile selected: when a second profile is imported, the same write names the existing profile as `defaultProfile`.
+- Protocols: `anthropic_messages` (no `wireApi`), `openai_chat_completions` (`wireApi: chat-completions`), `openai_responses` (`wireApi: responses`). Gemini protocols are refused.
+- Models: `opus:ID,sonnet:ID,haiku:ID`, or one model for every tier, or several models with `--opus`, `--sonnet` and optionally `--haiku`.
+- `--target endpoints` writes an `openai-chat` profile to `endpoints.jsonc` (the endpoint registry); it takes only `openai_chat_completions` and `--key-slot`.
+- Addresses must be https. The import checks that the name resolves only to public addresses before it fetches; this is a best-effort pre-check, because the fetch resolves the name again and a DNS answer that changes between the two lookups is not caught. The preview lists the fields it does not import (icon, source, account usage).
+- Without a terminal and without `--yes` the command prints the preview and exits 3. On a terminal it asks first. Writing keeps the comments of the file and a `.bak` copy; a profile that does not load is rolled back.
+
+## GitHub Copilot account
+
+`node scripts/provider/provider-copilot.mjs login --allow-plaintext` signs in with a GitHub account that has a Copilot subscription, by the device-code page (`https://github.com/login/device`), and writes the `copilot` profile. `start` runs a loopback gateway on 127.0.0.1 and then `provider-proxy.mjs start --profile copilot`; the profile sends Chat Completions to the gateway (`wireApi: chat-completions`). The port is 33178 unless `--port N` is given to `login` or `start`. A given port is written to the `copilot` profile once the gateway answers on it and before the proxy starts, so the gateway and the proxy use the same port; a port that does not start leaves the profile as it was. A command without `--port` keeps the port the profile names. `login` also sets `proxy.retryMaxAttempts` to 3 in the `copilot` profile, unless the profile already sets it (0 included): a permanent adapter error is answered with 502, and the proxy retries a 502 until that limit, while the default 0 means no limit. `stop` ends the background gateway.
+
+- Off unless `OMC_COPILOT_GATEWAY=1`. `OMC_COPILOT_PYTHON` names the Python 3.11 or newer interpreter that has `microsoft-copilot-sdk==2.0.6`.
+- Commands: `login [--port N] [--opus M] [--sonnet M] [--haiku M]` (a model defaults to `auto`; a model that is not given keeps the id the profile has), `logout`, `status`, `models`, `start [--port N]`, `stop`. A login keeps a `contextWindow` that the profile sets by hand.
+- Without a terminal `login` needs `--allow-plaintext`: the SDK may keep the sign-in in a file under the gateway state directory, and only with your consent. OMC never reads or copies the OAuth token.
+- Each answered request is one premium request on the account. `status` prints the number of calls and warns when the profile `contextWindow` is larger than the window Copilot reports for a model.
+- The adapter (`scripts/provider/copilot/adapter.py`) is a port of FreeHand's Copilot adapter (MIT). Only the SDK's `GH_TOKEN`, `GITHUB_TOKEN` and `COPILOT_GITHUB_TOKEN`, the proxy variables (`HTTPS_PROXY`, `HTTP_PROXY`, `NO_PROXY` and their lowercase forms), `SSL_CERT_FILE`, `NODE_EXTRA_CA_CERTS`, `REQUESTS_CA_BUNDLE` and on Windows `APPDATA` and `LOCALAPPDATA` reach it; BYOK and endpoint overrides do not. Errors of the adapter's own stderr are not shown, because SDK tracebacks may carry tokens. A missing SDK or a bad configuration is answered with status 400; a failure on the Copilot side is answered with 502. The gateway passes these statuses on, so a permanent error is not reported as a server error.
 
 ## Exit codes
 

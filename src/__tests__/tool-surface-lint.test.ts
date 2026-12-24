@@ -83,7 +83,8 @@ function fakeTool(description: string, schema: z.ZodRawShape = {}): ToolDef {
 
 describe('tool surface lint', () => {
   it('finds no flagged text in tool descriptions, schema fields and instructions with every group enabled', () => {
-    const tools = buildAllTools(LINT_ENV);
+    const env = LINT_ENV;
+    const tools = buildAllTools(env);
     expect(surfaceViolations(tools, optInInstructions(tools))).toEqual([]);
   });
 
