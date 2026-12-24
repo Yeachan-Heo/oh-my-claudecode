@@ -344,7 +344,7 @@ export function recordTempFile({ stateDir, sessionId, filePath, tmpRoot, scratch
     writeTempTracked(file, { endedAt: null, entries: data.entries });
     return { ok: true, added: true, refreshed: false, path: hit.path };
   });
-  return locked.acquired ? locked.value : { ok: false, rule: 'lock' };
+  return locked.acquired ? locked.value : { ok: false, rule: 'locked' };
 }
 
 /**
