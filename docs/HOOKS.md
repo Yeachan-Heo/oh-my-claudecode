@@ -1253,7 +1253,7 @@ A PostToolUse hook on Bash and Grep results. For each search hit it adds the fun
 
 Set `OMC_PRIVATE_TAGS=1` to remove text wrapped in `<private>...</private>` before OMC stores or sends text it captured automatically. Tags are case-insensitive, may span lines and may nest. An opening tag without a closing one removes the rest of the text; a closing tag without an opening one stays. Without the variable nothing changes.
 
-The filter covers the prompt that the mode state files keep (`keyword-detector`), the project memory (tool paths, tool output and user directives), the session audit bundle and the autonomous memory extraction. Explicit saves (`remember`, the notepad and custom notes) are not filtered. The filter does not touch the Claude Code transcript on disk, which keeps the full text; it only affects the copies that OMC writes. The standalone install (`~/.claude/hooks`) applies the same filter: its copy of keyword-detector removes private text from the prompt before the mode state files are written, and the installer copies the `private-tags.mjs` helper it needs.
+The filter covers the prompt that the mode state files keep (`keyword-detector`), the project memory (tool paths, tool output and user directives), the session audit bundle, the autonomous memory extraction and every memory import (claude-auto, watch, codex, mem0, supermemory). Explicit saves (`remember`, the notepad and custom notes) are not filtered. The filter does not touch the Claude Code transcript on disk, which keeps the full text; it only affects the copies that OMC writes. The standalone install (`~/.claude/hooks`) applies the same filter: its copy of keyword-detector removes private text from the prompt before the mode state files are written, and the installer copies the `private-tags.mjs` helper it needs.
 
 ## Observations (`OMC_OBSERVATIONS`)
 
@@ -1269,7 +1269,8 @@ Set `OMC_OBSERVATIONS=1` to record what the tools did and turn it into observati
 |----------|---------|-------------|
 | `OMC_OBSERVATIONS` | (unset, off) | `1` turns the capture, the observer, the index, the memory bridge and the corpus commands on. Any other value leaves them off. |
 | `OMC_OBSERVER_MAX_CALLS` | `10` | Successful model calls the observer may make for one session; failed calls are not counted. Events beyond the limit are dropped from the queue when the session has ended, since no call would process them; a live session keeps them until then. |
-| `OMC_MEMORY_WATCH_ROOTS` | (unset) | Comma-separated absolute folders whose reads and listings get the observation index in the memory bridge, in addition to Claude Code's native memory folders. |
+| `OMC_MEMORY_WATCH_ROOTS` | (unset) | Comma-separated absolute folders whose reads and listings get the observation index in the memory bridge, in addition to Claude Code's native memory folders. The same folders feed `omc memory import --from watch`. |
+| `OMC_MEMORY_WATCH_IMPORT` | (unset, off) | `1` imports the Markdown files of `OMC_MEMORY_WATCH_ROOTS` into the project wiki at each session start. Any other value leaves that import off; the roots still feed the observation index. |
 
 The observer needs `better-sqlite3`; without it the capture does nothing, and `omc memory corpus` prints the remedy `npm rebuild better-sqlite3`.
 

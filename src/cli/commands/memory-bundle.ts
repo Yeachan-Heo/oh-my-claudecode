@@ -2,7 +2,7 @@
  * `omc memory export|lint|import` - the portable memory bundle (features/memory-bundle). Each command returns its exit code.
  */
 import { randomUUID } from 'node:crypto';
-import { readFileSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import type { Command } from 'commander';
 import {
@@ -19,23 +19,39 @@ import {
   lintBundle,
   readBundleDir,
   syncMemory,
+  type UnreadableEntry,
+  unreadableEntryNote,
   watchRootsFromEnv,
   writeBundleDir,
 } from '../../features/memory-bundle/index.js';
+import { resolveToWorktreeRoot } from '../../lib/worktree-paths.js';
 
 function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
+/** The project of a command: the root of the working tree that holds the directory, so a command run from a subdirectory finds the same state. */
 function projectRootOf(project: string | undefined): string {
-  return resolve(project ?? process.cwd());
+  return resolveToWorktreeRoot(resolve(project ?? process.cwd()));
 }
 
-/** Reads a bundle given as a directory or as the one-file JSON form. Throws when there is nothing there. */
-function readBundleTarget(target: string): Map<string, string> {
+/** Reads a bundle given as a directory or as the one-file JSON form. Throws when there is nothing there. An unreadable entry of a folder is reported to `unreadable` when it is given, and left out. */
+function readBundleTarget(target: string, unreadable?: (path: string, reason: unknown) => void): Map<string, string> {
   const path = resolve(target);
   const stat = statSync(path);
-  return stat.isFile() ? bundleFromJson(readFileSync(path, 'utf8')) : readBundleDir(path);
+  return stat.isFile() ? bundleFromJson(readFileSync(path, 'utf8')) : readBundleDir(path, unreadable);
+}
+
+/** The bundle id in the root index of a bundle folder, or null when the files hold no bundle id. */
+function bundleIdOf(files: Map<string, string>): string | null {
+  const line = files.get('index.md')?.split('\n').find((text) => text.startsWith('bundle_id: '));
+  if (line === undefined) return null;
+  try {
+    const id = JSON.parse(line.slice('bundle_id: '.length)) as unknown;
+    return typeof id === 'string' && id !== '' ? id : null;
+  } catch {
+    return null;
+  }
 }
 
 export interface MemoryExportOptions {
@@ -48,12 +64,29 @@ export interface MemoryExportOptions {
 export async function memoryExportCommand(options: MemoryExportOptions): Promise<number> {
   try {
     if (options.out === undefined && options.jsonFile === undefined) throw new Error('give --out <dir> or --json-file <file>');
-    const bundleId = randomUUID();
-    const files = await buildMemoryBundle({ projectRoot: projectRootOf(options.project), bundleId });
+    // An export keeps the bundle id of the folder or JSON file it writes over, so the journal of the imports of its earlier export applies.
+    const out = options.out === undefined ? undefined : resolve(options.out);
+    const target = out ?? (options.jsonFile === undefined ? undefined : resolve(options.jsonFile));
+    const skipped: string[] = [];
+    const unreadable: UnreadableEntry[] = [];
+    // An unreadable entry of the folder is skipped with a warning; the bundle id still comes from the root index when that is readable.
+    const existing = target !== undefined && existsSync(target)
+      ? readBundleTarget(target, (path, reason) => { unreadable.push({ path, reason }); })
+      : new Map<string, string>();
+    const priorId = bundleIdOf(existing);
+    if ((existing.size > 0 || unreadable.length > 0) && priorId === null) {
+      for (const entry of unreadable) console.error(`skipped: ${unreadableEntryNote(entry)}`);
+      throw new Error(`${target} holds files that are not a memory bundle; give an empty folder or a new file`);
+    }
+    const bundleId = priorId ?? randomUUID();
+    // The bundle the export writes over is passed, so skills under a skill folder left out now stay in it, as the sync push keeps them.
+    const files = await buildMemoryBundle({ projectRoot: projectRootOf(options.project), bundleId, skipped, previous: existing });
+    skipped.push(...unreadable.map((entry) => unreadableEntryNote(entry, files)));
+    for (const item of skipped) console.error(`skipped: ${item}`);
     if (options.jsonFile !== undefined) {
       writeFileSync(resolve(options.jsonFile), bundleToJson(files), { mode: 0o600 });
     } else {
-      writeBundleDir(resolve(options.out as string), files);
+      writeBundleDir(out as string, files);
     }
     const concepts = [...files.keys()].filter(isConceptPath).length;
     console.log(`exported ${concepts} concepts (bundle ${bundleId})`);
@@ -147,7 +180,8 @@ export async function memoryImportFromCommand(from: string, options: MemoryImpor
     const dryRun = options.dryRun === true;
     if (from === 'claude-auto') {
       const counts = importClaudeAutoMemory({ projectRoot, source: options.source, all: options.all === true, dryRun });
-      const ignored = counts.ignoredIndex ? ', MEMORY.md ignored' : '';
+      const ignored = `${counts.ignoredIndex ? ', MEMORY.md ignored' : ''}${counts.refusedSources.length > 0 ? `, ${counts.refusedSources.length} source(s) refused` : ''}`;
+      for (const dir of counts.refusedSources) console.error(`refused (outside the projects directory): ${dir}`);
       if (dryRun) {
         console.log(`${counts.seen} files seen, ${counts.wouldWrite} would be stored, ${counts.skipped} skipped (empty)${ignored}`);
       } else {
@@ -205,10 +239,17 @@ export async function memoryImportFromCommand(from: string, options: MemoryImpor
         maxCalls: options.maxCalls,
         retry: options.retry === true,
         cancel: options.cancel === true,
+        dryRun,
         env: options.env ?? process.env,
       });
       if (report.mode === 'cancelled') {
         console.log(`job ${report.jobId} cancelled`);
+        return 0;
+      }
+      if (dryRun) {
+        console.log(report.mode === 'verbatim'
+          ? `would write ${report.wouldWrite ?? 0}, unchanged ${report.unchanged}`
+          : `would call ${report.wouldCall ?? 0} packs, unchanged ${report.unchanged}; nothing written`);
         return 0;
       }
       if (report.mode === 'verbatim') {
@@ -243,6 +284,7 @@ export async function memoryImportCommand(target: string, options: MemoryImportO
       return report.code;
     }
     for (const issue of report.lint.issues) console.log(`warning ${issue.code} ${issue.path}: ${issue.message}`);
+    for (const warning of report.warnings) console.error(`warning: ${warning}`);
     if (options.dryRun === true) {
       console.log(`would write ${report.wouldWrite}, unchanged ${report.unchanged}`);
     } else {
@@ -277,6 +319,7 @@ export async function memorySyncCommand(options: MemorySyncOptions): Promise<num
     for (const pulled of report.pulled) {
       console.log(`pulled ${pulled.device}: ${pulled.written} written, ${pulled.unchanged} unchanged, ${pulled.conflicts} conflicts`);
     }
+    for (const warning of report.warnings) console.error(`warning: ${warning}`);
     for (const rejected of report.rejected) console.error(`rejected ${rejected.device}: ${rejected.reason}`);
     if (report.pushed > 0) console.log(`pushed ${report.pushed} files`);
     console.log(`changed ${report.changed}`);
@@ -346,7 +389,7 @@ export function registerMemoryBundleCommands(memoryCmd: Command): void {
         ...raw,
         maxRecords: raw.maxRecords === undefined ? undefined : Number(raw.maxRecords),
         timeoutMs: raw.timeoutMs === undefined ? undefined : Number(raw.timeoutMs),
-        maxCalls: raw.maxCalls === undefined ? undefined : Number(raw.maxCalls),
+        maxCalls: raw.maxCalls === undefined ? undefined : /^\d+$/.test(String(raw.maxCalls)) ? Number(raw.maxCalls) : Number.NaN,
       } as MemoryImportOptions & MemoryImportFromOptions & { from?: string };
       if (options.from !== undefined) {
         process.exitCode = await memoryImportFromCommand(options.from, options);
