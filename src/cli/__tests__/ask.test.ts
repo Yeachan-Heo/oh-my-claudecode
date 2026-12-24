@@ -43,7 +43,8 @@ function buildChildEnv(
   }
 
   const { CLAUDECODE: _cc, ...cleanEnv } = process.env;
-  return { ...cleanEnv, ...envOverrides };
+  // The argument tests below read the plain provider arguments; a test of the restricted surface sets the switch itself.
+  return { ...cleanEnv, OMC_RESTRICTED_SURFACE: '0', ...envOverrides };
 }
 
 function runCli(
@@ -1921,14 +1922,14 @@ describe('omc ask restricted surface of read-only runs (OMC_RESTRICTED_SURFACE=1
 
       const calls = JSON.parse(readFileSync(capturePath, 'utf8')) as Array<{ command: string; args: string[] }>;
       expect(calls[1].args).toEqual([
-        '-p', 'review this', '--permission-mode', 'plan', '--tools', 'Read,Grep,Glob', ...CLAUDE_RESTRICT_ARGS,
+        '-p', 'review this', '--permission-mode', 'plan', '--no-session-persistence', '--tools', 'Read,Grep,Glob', ...CLAUDE_RESTRICT_ARGS,
       ]);
     } finally {
       rmSync(wd, { recursive: true, force: true });
     }
   });
 
-  it('keeps the plain read-only arguments of codex with MCP servers configured when the switch is unset', () => {
+  it('switches the configured Codex MCP servers off when the switch is unset', () => {
     const wd = mkdtempSync(join(tmpdir(), 'omc-ask-restricted-unset-'));
     try {
       const codexHome = writeCodexConfig(wd, '[mcp_servers.github]\ncommand = "npx"\n');
@@ -1938,12 +1939,15 @@ describe('omc ask restricted surface of read-only runs (OMC_RESTRICTED_SURFACE=1
         preludePath,
         ['--read-only', 'codex', 'review this'],
         wd,
-        { SPAWN_CAPTURE_PATH: capturePath, CODEX_HOME: codexHome },
+        { SPAWN_CAPTURE_PATH: capturePath, CODEX_HOME: codexHome, OMC_RESTRICTED_SURFACE: '' },
       );
       expect(result.status).toBe(0);
 
       const calls = JSON.parse(readFileSync(capturePath, 'utf8')) as Array<{ command: string; args: string[] }>;
-      expect(calls[1]).toMatchObject({ command: 'codex', args: ['exec', '--sandbox', 'read-only', 'review this'] });
+      expect(calls[1]).toMatchObject({
+        command: 'codex',
+        args: ['exec', '--sandbox', 'read-only', '-c', 'mcp_servers.github.enabled=false', ...CODEX_RESTRICT_TAIL, 'review this'],
+      });
     } finally {
       rmSync(wd, { recursive: true, force: true });
     }

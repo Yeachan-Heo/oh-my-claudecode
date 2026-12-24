@@ -345,6 +345,8 @@ const OC_PATH_TOOL = /(^|__)oc_path$/;
 const OFFLOAD_TOOL = /(^|__)offload_task$/;
 // The conflict_resolve tool rewrites one conflict block of a file (conflict_list only reads).
 const CONFLICT_RESOLVE_TOOL = /(^|__)conflict_resolve$/;
+// Tools that write whatever their arguments are: files (the patch tools, edit_file), the search index (store_add), GitHub and chats.
+const ALWAYS_WRITE_TOOL = /(^|__)(apply_patch|apply_patch_undo|text_edit|edit_file|store_add|github_publish|message_channel)$/;
 
 // Whether a profile judges a tool at all: Bash, Monitor and PowerShell always; the read-only profile also the file writers and the debug tool it refuses.
 export function roleGuardsTool(profile, toolName) {
@@ -352,7 +354,7 @@ export function roleGuardsTool(profile, toolName) {
   return profile === 'readonly' && (
     toolName === 'Edit' || toolName === 'Write' || toolName === 'NotebookEdit' || toolName === 'MultiEdit' || /(^|__)ast_grep_replace$/.test(toolName)
     || BINARY_WRITE_TOOL.test(toolName) || LSP_REPLACE_TOOL.test(toolName) || LSP_RENAME_TOOL.test(toolName)
-    || OC_PATH_TOOL.test(toolName) || DEBUG_TOOL.test(toolName) || OFFLOAD_TOOL.test(toolName) || CONFLICT_RESOLVE_TOOL.test(toolName)
+    || OC_PATH_TOOL.test(toolName) || DEBUG_TOOL.test(toolName) || OFFLOAD_TOOL.test(toolName) || CONFLICT_RESOLVE_TOOL.test(toolName) || ALWAYS_WRITE_TOOL.test(toolName)
   );
 }
 
@@ -360,7 +362,7 @@ export function roleGuardsTool(profile, toolName) {
 // in both profiles, because its text is not read. The read-only profile refuses the file writers, ast_grep_replace unless dryRun is true,
 // the binary tools that change the project or run code (binary_edit, binary_script), lsp_replace_symbol, lsp_rename with apply true,
 // oc_path set unless dryRun is true, the debug actions that are not inspection, offload_task with a target (generate writes
-// the target), and conflict_resolve.
+// the target), conflict_resolve, and the tools that always write (ALWAYS_WRITE_TOOL).
 export function evaluateRoleToolCall(profile, toolName, toolInput, options = {}) {
   if (toolName === 'Bash' || toolName === 'Monitor') {
     return evaluateRoleBash(typeof toolInput?.command === 'string' ? toolInput.command : '', profile, options);
@@ -398,6 +400,7 @@ export function evaluateRoleToolCall(profile, toolName, toolInput, options = {})
     return refuse(`${toolName} with a target writes a file (generate)`);
   }
   if (profile === 'readonly' && CONFLICT_RESOLVE_TOOL.test(toolName)) return refuse(`${toolName} rewrites a conflict block of a file`);
+  if (profile === 'readonly' && ALWAYS_WRITE_TOOL.test(toolName)) return refuse(`${toolName} writes`);
   return ALLOW;
 }
 
