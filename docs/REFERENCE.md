@@ -1410,7 +1410,7 @@ Marketplace/plugin installs compact the native plugin `skills/*/SKILL.md` files 
 | `get-pr-comments`         | Fetch and triage review threads: fix / dismiss / ask                           | `/oh-my-claudecode:get-pr-comments`         |
 | `debate`                  | Multi-model debate: read-only seats, verdict tally; reports, never applies     | `/oh-my-claudecode:debate`                  |
 | `goal-draft`              | Turn a fuzzy intention into a /goal condition the Goal evaluator can judge; writes it for the user to apply | `/oh-my-claudecode:goal-draft`              |
-| `guard`                   | Session guard: careful Bash asks; freeze blocks writes outside a directory     | `/oh-my-claudecode:guard`                   |
+| `guard`                   | Session guard: careful Bash and Monitor commands ask; freeze blocks writes outside a directory     | `/oh-my-claudecode:guard`                   |
 | `hillclimb`                 | Sustained single-metric climbing loop: hypothesis, measurement, one commit per verified win | `/oh-my-claudecode:hillclimb`               |
 | `harbor`                  | Shipyard intake gate: verify external issues and PRs, hand a signature docket  | `/oh-my-claudecode:harbor`                  |
 | `healthcheck`             | Read-only host risk audit (SSH, firewall, updates, exposure, disk encryption) with staged hardening that needs approval; manual only | `/oh-my-claudecode:healthcheck` |
