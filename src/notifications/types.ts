@@ -21,7 +21,8 @@ export type NotificationEvent =
   | "compact-start"
   | "human-ask"
   | "cron-output"
-  | "agent-stuck";
+  | "agent-stuck"
+  | "script-message";
 
 /** Notification platform id: a built-in platform or an adapter registered under platforms/ */
 export type NotificationPlatform = string;
@@ -194,6 +195,7 @@ export interface NotificationConfig {
     "cron-output"?: EventNotificationConfig;
     /** Sent only when explicitly enabled: a report_stuck call (OMC_REPORT_STUCK=1). */
     "agent-stuck"?: EventNotificationConfig;
+    "script-message"?: EventNotificationConfig;
   };
 }
 

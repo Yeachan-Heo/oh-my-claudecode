@@ -548,6 +548,8 @@ const SESSION_EVENTS: ReadonlySet<NotificationEvent> = new Set([
   "cron-output",
   // Like approval requests: sent only when the agent-stuck event is explicitly enabled, so it is never dropped by verbosity.
   "agent-stuck",
+  // Script messages are sent on purpose by omc notify send; a coarse verbosity must not drop them.
+  "script-message",
 ]);
 
 /** Compaction events: switched on by isCompactionEventSwitchedOn, never by a verbosity level */
@@ -1066,7 +1068,8 @@ export function getReplyConfig(): import("./types.js").ReplyConfig | null {
   const hasInboundAdapter = platformAdapters().some(
     (adapter) => adapter.startInbound !== undefined && isAdapterActivated(adapter.id),
   );
-  if (!hasDiscordBot && !hasTelegram && !hasSlackBot && !hasFeishu && !hasInboundAdapter) {
+  const hasChatBot = hasDiscordBot || hasTelegram || hasSlackBot || hasFeishu;
+  if (!hasChatBot && !hasInboundAdapter) {
     // The X adapter runs only next to a chat bot; say so when reply.x is switched on without one.
     if ((readRawConfig()?.notifications as any)?.reply?.x?.enabled === true) {
       console.warn(
@@ -1117,11 +1120,18 @@ export function getReplyConfig(): import("./types.js").ReplyConfig | null {
   }
 
   // The X adapter is read on its own: an invalid reply.x turns only X off and logs why, as invalid routes do.
+  // It needs a chat bot (docs/REFERENCE.md): the ntfy adapter alone passes the gate above, so X is not read without one.
   let x: ReturnType<typeof parseXReplyConfig> = undefined;
-  try {
-    x = parseXReplyConfig(replyRaw?.x);
-  } catch (error) {
-    console.warn(`[notifications] X reply listening disabled: ${error instanceof Error ? error.message : String(error)}`);
+  if (!hasChatBot) {
+    if (replyRaw?.x?.enabled === true) {
+      console.warn("[notifications] X reply adapter disabled: notifications.reply.x needs a chat bot (discord-bot, telegram, slack-bot or feishu) enabled");
+    }
+  } else {
+    try {
+      x = parseXReplyConfig(replyRaw?.x);
+    } catch (error) {
+      console.warn(`[notifications] X reply listening disabled: ${error instanceof Error ? error.message : String(error)}`);
+    }
   }
 
   return {

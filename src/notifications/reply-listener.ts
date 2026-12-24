@@ -796,7 +796,7 @@ export function startAdapterInbound(
         log,
       )
       .catch((error) => log(`ERROR: ${adapter.id} inbound stopped: ${String(error)}`));
-    log(`${adapter.id} adapter listener started`);
+    log(`${adapter.id} adapter inbound starting`);
   }
 }
 

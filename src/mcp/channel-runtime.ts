@@ -94,7 +94,7 @@ export function sourceInstructions(plan: ChannelSourcePlan): string[] {
   );
   if (plan.started.some((source) => source.durable)) {
     lines.push(
-      'After you handle a channel event that has an event_id in its meta, call channel_ack with that event_id.',
+      'After you handle a channel event that has an event_id in its meta, call channel_ack with that event_id. When the meta has parts, call channel_ack only after all parts of the event have arrived.',
     );
   }
   return lines;
@@ -222,8 +222,11 @@ export function runChannelSources(options: {
   transport: RunChannelServerOptions['transport'];
   allowedSenders: ReadonlySet<string>;
   processRef?: RunChannelServerOptions['processRef'];
+  /** Runs once on the new server, before it connects: the place to register extra tools. */
+  configure?: (server: Server) => void;
 }): Promise<string> {
   const server = createChannelServer(sourceInstructions(options.plan));
+  options.configure?.(server);
   let runtime: ChannelRuntime | undefined;
   return runChannelServer({
     server,
