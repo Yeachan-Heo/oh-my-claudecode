@@ -35,6 +35,7 @@ import { semanticSearchTool } from '../tools/semantic-tools.js';
 import { semanticIndexEnabled } from '../features/semantic-index/config.js';
 import { repoMapTool } from '../tools/repo-map-tools.js';
 import { agentYieldTool } from '../tools/agent-yield-tools.js';
+import { wishCaptureTool } from '../tools/wish-tools.js';
 import { isSharedMemoryEnabled } from '../lib/shared-memory.js';
 import { TOOL_CATEGORIES, type ToolCategory } from '../constants/index.js';
 import { filterDisabledTools, tagCategory } from './disable-tools.js';
@@ -106,10 +107,6 @@ export function buildAllTools(env: OptInEnv = process.env): ToolDef[] {
     ...(env.OMC_AGENT_RESULT === '1'
       ? [{ ...(agentResultTool as unknown as ToolDef), category: TOOL_CATEGORIES.AGENT_RESULT }]
       : []),
-    // Opt-in: the report_metric tool is registered only when OMC_REPORT_METRIC=1 is set when the server starts.
-    ...(env.OMC_REPORT_METRIC === '1'
-      ? [{ ...(reportMetricTool as unknown as ToolDef), category: TOOL_CATEGORIES.REPORT_METRIC }]
-      : []),
     // Opt-in: the desktop tools are registered only when OMC_DESKTOP=1 is set when the server starts.
     ...(desktopToolsEnabled(env) ? (desktopTools as unknown as ToolDef[]) : []),
     // Opt-in: the repo_map tool is registered only when OMC_REPO_MAP=1 is set when the server starts.
@@ -123,6 +120,14 @@ export function buildAllTools(env: OptInEnv = process.env): ToolDef[] {
     // Opt-in: the semantic_search tool is registered only when OMC_SEMANTIC_INDEX=1 is set when the server starts.
     ...(semanticIndexEnabled(env)
       ? [{ ...(semanticSearchTool as unknown as ToolDef), category: TOOL_CATEGORIES.SEMANTIC }]
+      : []),
+    // Opt-in: the report_metric tool is registered only when OMC_REPORT_METRIC=1 is set when the server starts.
+    ...(env.OMC_REPORT_METRIC === '1'
+      ? [{ ...(reportMetricTool as unknown as ToolDef), category: TOOL_CATEGORIES.REPORT_METRIC }]
+      : []),
+    // Opt-in: the wish tool is registered only when OMC_WISHLIST=1 is set when the server starts.
+    ...(env.OMC_WISHLIST === '1'
+      ? [{ ...(wishCaptureTool as unknown as ToolDef), category: TOOL_CATEGORIES.WISH }]
       : []),
     // Opt-in: the extension manager and the tools it has enabled are registered only when OMC_EXT_MANAGER=1 is set when the server starts.
     ...(isExtManagerEnabled(env)

@@ -9,6 +9,7 @@ import { Buffer } from 'node:buffer';
 import { existsSync, readFileSync, mkdirSync } from 'fs';
 import { join, sep, resolve } from 'path';
 import { readStdin } from './lib/stdin.mjs';
+import { clearDeckEntry } from './lib/deck-events.mjs';
 import { atomicWriteFileSync, withStateFileLockAtPathSync } from './lib/atomic-write.mjs';
 import { resolveOmcStateRoot, resolveSessionStatePathsForHook, resolveTddRulesRoot } from './lib/state-root.mjs';
 import { readTddRules, recordTddFields, tddFieldsOfBash, tddFieldsOfBashWrite, tddFieldsOfTaskOutput, tddStateOn, tddTaskOutputFailed, tddTaskOutputStatus, tddTaskOutputTaskId, tddTaskOutputTerminal, tddTestNotRun, TDD_STATE_FILE, TDD_STATE_NAME } from './lib/tdd-guard.mjs';
@@ -341,10 +342,16 @@ function shouldSuppressOptionalStartupMethodNotFound(toolName, error) {
   return /\bmethod not found\b/i.test(String(error || ''));
 }
 
-// Opt-in agent pool (OMC_JEV_POOL=1): releases the reservation of a failed Agent/Task call. The
-// pool module is imported only when the variable is set, so with it unset this hook does no extra
-// work. The pool is independent of the skip switches and of the early returns below, and fails open.
-const agentPoolEnabled = () => String(process.env.OMC_JEV_POOL ?? '').trim() === '1';
+// Opt-in agent pool (OMC_JEV_POOL=1, or a spend ceiling): releases the reservation of a failed Agent/Task call. The pool module
+// and the spend policy are imported only when one of them is set, so with both unset this hook does no extra work. The pool is
+// independent of the skip switches and of the early returns below, and fails open.
+async function agentPoolEnabled() {
+  if (String(process.env.OMC_JEV_POOL ?? '').trim() === '1') return true;
+  // spendPolicy is null unless a ceiling variable is non-empty, so without one the module is not loaded.
+  if (!String(process.env.OMC_SPEND_CEILING_TOKENS ?? '').trim() && !String(process.env.OMC_SPEND_CEILING_USD ?? '').trim()) return false;
+  const { spendPolicy } = await import('./lib/spend-admission.mjs');
+  return spendPolicy(process.env) !== null;
+}
 
 // Time cap of the agent pool step (ms). SubagentStart and PostToolUseFailure have the shortest
 // manifest timeout of the hooks that run this step, 3 s. run.cjs stops a hook 1.5 s before its
@@ -354,7 +361,7 @@ const AGENT_POOL_STEP_LIMIT_MS = 1000;
 let agentPoolStepTimedOut = false;
 
 async function runAgentPool(data) {
-  if (!agentPoolEnabled()) return;
+  if (!(await agentPoolEnabled())) return;
   let timer;
   try {
     const step = import('./lib/jev-pool.mjs').then(({ handlePoolHookEvent }) => handlePoolHookEvent(data));
@@ -418,7 +425,7 @@ async function main() {
     _skipHooks.includes('post-tool-use-failure') ||
     _skipHooks.includes('post-tool-use')
   ) {
-    if (agentPoolEnabled()) {
+    if (await agentPoolEnabled()) {
       try { await runAgentPool(JSON.parse(await readStdin())); } catch { /* fail-open */ }
     }
     console.log(JSON.stringify({ continue: true }));
@@ -432,6 +439,9 @@ async function main() {
     // maskedData; a sink that only matches a path, a command or the error reads data.
     const { literals: secretLiterals, notice: secretNotice } = loadSecretLiterals();
     const maskedData = maskedCallData(data, secretLiterals);
+
+    // A failed tool answers its own Stream Deck entry too; the failure output never reaches PostToolUse.
+    clearDeckEntry(data?.session_id || data?.sessionId, { toolUseId: data?.tool_use_id || null, toolName: data?.tool_name || null, toolInput: data?.tool_input || null });
 
     await runAgentPool(maskedData);
 

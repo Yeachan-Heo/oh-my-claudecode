@@ -7,7 +7,7 @@ import { tmpdir } from 'os';
 import { join } from 'path';
 import process from 'process';
 import { resolveOmcStateRoot } from './lib/state-root.mjs';
-import { PROVIDER_BINARIES, buildProviderArgs } from './lib/provider-args.mjs';
+import { PROVIDER_BINARIES, buildProviderArgs, resolveCopilotModel } from './lib/provider-args.mjs';
 
 hardenWindowsExeSearch();
 
@@ -79,6 +79,12 @@ function shouldPipePromptViaStdin(provider, prompt) {
     return prompt.includes('\n') || prompt.length > 500 || /^\s*-/.test(prompt);
   }
 
+  // copilot on Windows: the prompt goes on stdin, as the Copilot CLI documents (`echo "..." | copilot`). Through cmd.exe the prompt
+  // text would be split at spaces, and its & | < > " characters and newlines would be interpreted.
+  if (provider === 'copilot') {
+    return SHOULD_USE_WINDOWS_SHELL;
+  }
+
   // grok and muse (prompt file), cursor-agent (interactive stdin), and any other
   // provider never pipe the prompt.
   return false;
@@ -88,8 +94,8 @@ const ASK_ORIGINAL_TASK_ENV = 'OMC_ASK_ORIGINAL_TASK';
 const ASK_ORIGINAL_TASK_ENV_ALIAS = 'OMX_ASK_ORIGINAL_TASK';
 
 function usage() {
-  console.error('Usage: omc ask <claude|codex|gemini|antigravity|grok|cursor|muse> "<prompt>"');
-  console.error('Legacy direct usage: node scripts/run-provider-advisor.js <claude|codex|gemini|antigravity|grok|cursor|muse> <prompt...>');
+  console.error('Usage: omc ask <claude|codex|gemini|antigravity|grok|cursor|muse|copilot> "<prompt>"');
+  console.error('Legacy direct usage: node scripts/run-provider-advisor.js <claude|codex|gemini|antigravity|grok|cursor|muse|copilot> <prompt...>');
   console.error('                 or: node scripts/run-provider-advisor.js claude --print "<prompt>"');
   console.error('                 or: node scripts/run-provider-advisor.js gemini --prompt "<prompt>"');
 }
@@ -293,8 +299,18 @@ async function main() {
     process.exit(1);
   }
 
+  if (provider === 'copilot' && process.env.OMC_COPILOT_CLI !== '1') {
+    console.error('[ask-copilot] provider "copilot" is off. Set OMC_COPILOT_CLI=1 to enable it; it needs the copilot CLI on PATH and a login.');
+    process.exit(1);
+  }
   guardProviderPlatform(provider);
   ensureBinary(provider, binary);
+  const model = provider === 'copilot' ? resolveCopilotModel() : undefined;
+  // The model is an argv value, and on Windows argv goes through cmd.exe: only plain model ids pass there.
+  if (SHOULD_USE_WINDOWS_SHELL && model !== undefined && !/^[A-Za-z0-9._:/-]+$/.test(model)) {
+    console.error(`[ask-copilot] model "${model}" has characters cmd.exe would interpret; use a plain model id on Windows.`);
+    process.exit(1);
+  }
 
   const pipePromptViaStdin = shouldPipePromptViaStdin(provider, prompt);
   // Antigravity on Windows: spawn without a shell to avoid cmd.exe prompt parsing.
@@ -314,7 +330,7 @@ async function main() {
         promptFile = `"${promptFile}"`;
       }
     }
-    const providerArgs = buildProviderArgs(provider, prompt, { pipePromptViaStdin, promptFile, readOnly });
+    const providerArgs = buildProviderArgs(provider, prompt, { pipePromptViaStdin, promptFile, readOnly, model });
     run = spawnSync(binary, providerArgs, {
       encoding: 'utf8',
       maxBuffer: 10 * 1024 * 1024,

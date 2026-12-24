@@ -195,6 +195,10 @@ export interface PluginConfig {
   // /team role routing configuration (scoped to /team only; distinct from delegationRouting)
   team?: TeamConfigBlock;
 
+  // Named model profiles; activeModelProfile picks one (OMC_MODEL_PROFILE overrides it)
+  modelProfiles?: Record<string, ModelProfileConfig>;
+  activeModelProfile?: string;
+
   // /autopilot pipeline and team execution configuration
   autopilot?: AutopilotConfigBlock;
 
@@ -487,8 +491,11 @@ export const CANONICAL_TEAM_ROLES = [
 
 export type CanonicalTeamRole = typeof CANONICAL_TEAM_ROLES[number];
 
+/** Every provider for /team role routing. The config loader, the team-routing doctor and the providers doctor all read this list. */
+export const TEAM_ROLE_PROVIDERS = ['claude', 'codex', 'gemini', 'grok', 'cursor', 'antigravity'] as const;
+
 /** Provider for /team role routing. */
-export type TeamRoleProvider = 'claude' | 'codex' | 'gemini' | 'grok' | 'cursor' | 'antigravity';
+export type TeamRoleProvider = (typeof TEAM_ROLE_PROVIDERS)[number];
 
 /** Tier name accepted in role-assignment `model` field. */
 export type TeamRoleTier = 'HIGH' | 'MEDIUM' | 'LOW';
@@ -572,9 +579,25 @@ export interface TeamCliAccount {
 export interface TeamConfigBlock {
   ops?: TeamOpsConfig;
   accounts?: TeamCliAccount[];
+  /** Billing of each provider's CLI: `included` (covered by a plan) or `paid` (per use). Without an entry the cost is unknown. */
+  providerBilling?: Partial<Record<TeamRoleProvider, 'included' | 'paid'>>;
+  /** Minimum CLI version per provider (x.y.z). `omc doctor providers` reports a CLI below its floor. Empty by default. */
+  providerMinVersions?: Partial<Record<TeamRoleProvider, string>>;
   roleRouting?: Partial<Record<CanonicalTeamRole, TeamRoleAssignmentSpec>> & {
     orchestrator?: OrchestratorSpec;
   };
+}
+
+/**
+ * Named model profile (`modelProfiles.<name>`). Its agent, tier and team
+ * routing values are layered over the base config when the profile is active.
+ */
+export interface ModelProfileConfig {
+  /** Main-loop model. Read only by `omc launch --model-profile`. */
+  main?: string;
+  routing?: { tierModels?: NonNullable<PluginConfig['routing']>['tierModels'] };
+  agents?: PluginConfig['agents'];
+  team?: { roleRouting?: TeamConfigBlock['roleRouting'] };
 }
 
 /** CLI home of a role's worker: the variable and the directory of the account that the role uses. */

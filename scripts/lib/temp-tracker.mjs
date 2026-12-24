@@ -4,7 +4,8 @@
  * Idea and category rules from hermes-agent's disk-cleanup plugin (MIT, plugins/disk-cleanup/disk_cleanup.py):
  * a file a Write call created (its response is of type create) and that matches a test or temp name is tracked; test files
  * go when their session ends, temp files after seven days. Scope is os.tmpdir() only, and never a project: the project
- * directory, a directory with a .git entry, the scratchpad and claude-* trees are excluded.
+ * directory, a directory with a .git entry, the scratchpad and claude-* trees are excluded. The scratchpad is the
+ * scratchpad_dir field of the hook input: the claude-* rule covers that directory on Unix only (Windows puts it under claude\).
  *
  * State per session: <stateDir>/sessions/<sessionId>/temp-tracked.json (with a .bak copy of the previous state).
  * Decisions are appended to <stateDir>/temp-cleanup.log.
@@ -26,11 +27,16 @@ import {
 import { tmpdir } from 'node:os';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import process from 'node:process';
+import { withStateFileLockSync } from './atomic-write.mjs';
 
 export const TEMP_CLEANUP_ENV = 'OMC_TEMP_CLEANUP';
 export const TEMP_TRACKED_FILE = 'temp-tracked.json';
 export const TEMP_CLEANUP_LOG = 'temp-cleanup.log';
 export const TEMP_CLEANUP_MAX_PER_RUN = 200;
+// The session lock is held for a read-modify-write of one small file. A holder that outlasts this bound makes the caller skip
+// the file: a tracked row is then kept for the next sweep, and a sweep skips the file for this run.
+const TEMP_LOCK_WAIT_MS = 2000;
+const lockSession = (file, callback) => withStateFileLockSync(file, callback, false, 50, 2000, 3000, TEMP_LOCK_WAIT_MS);
 export const TEMP_MAX_AGE_DAYS = 7;
 
 const DAY_MS = 24 * 60 * 60 * 1000;
@@ -147,28 +153,38 @@ function sameFile(entry, identity) {
   return entry.inode === identity.inode && (entry.dev === undefined || entry.dev === identity.dev) && (entry.birthtimeMs === undefined || entry.birthtimeMs === identity.birthtimeMs);
 }
 
+// Reads, changes and writes one session file under its lock; `change` returns true when it changed a row. A file that another
+// process holds is left as it is: a row that then no longer matches its file is dropped at the sweep, not deleted.
+function updateRows(file, change) {
+  lockSession(file, () => {
+    const data = readTempTracked(file);
+    if (change(data.entries)) writeTempTracked(file, { endedAt: data.endedAt, entries: data.entries });
+  });
+}
+
 // Refreshes the rows that keep a birth time after a Bash call, where the file is still the one the row tracks. A Bash call names no path, so every
 // such row is checked. A row without a birth time keeps size and mtime as its identity, and a file that Bash rewrote is then dropped at the sweep.
 // A replaced file (another inode, device or birth time) is never refreshed.
 function refreshTempFiles(stateDir) {
   for (const file of listSessionFiles(stateDir)) {
-    const data = readTempTracked(file);
-    let changed = false;
-    for (const entry of data.entries) {
-      if (entry.birthtimeMs === undefined) continue;
-      let stat;
-      try {
-        stat = lstatSync(entry.path);
-      } catch {
-        continue;
+    updateRows(file, (entries) => {
+      let changed = false;
+      for (const entry of entries) {
+        if (entry.birthtimeMs === undefined) continue;
+        let stat;
+        try {
+          stat = lstatSync(entry.path);
+        } catch {
+          continue;
+        }
+        if (!stat.isFile()) continue;
+        const identity = identityOf(stat);
+        if (!sameFile(entry, identity) || (entry.size === identity.size && entry.mtimeMs === identity.mtimeMs)) continue;
+        Object.assign(entry, identity);
+        changed = true;
       }
-      if (!stat.isFile()) continue;
-      const identity = identityOf(stat);
-      if (!sameFile(entry, identity) || (entry.size === identity.size && entry.mtimeMs === identity.mtimeMs)) continue;
-      Object.assign(entry, identity);
-      changed = true;
-    }
-    if (changed) writeTempTracked(file, { endedAt: data.endedAt, entries: data.entries });
+      return changed;
+    });
   }
 }
 
@@ -211,15 +227,16 @@ export function markTempRewrite({ stateDir, sessionId, toolName, toolInput, tool
   const tag = rewriteTagOf(toolUseId, sessionId);
   if (path === null || !tag) return;
   for (const file of listSessionFiles(stateDir)) {
-    const data = readTempTracked(file);
-    let changed = false;
-    for (const entry of data.entries) {
-      if (entry.path !== path) continue;
-      if (dropReason(entry) === null) entry.rewriteTag = tag;
-      else delete entry.rewriteTag;
-      changed = true;
-    }
-    if (changed) writeTempTracked(file, { endedAt: data.endedAt, entries: data.entries });
+    updateRows(file, (entries) => {
+      let changed = false;
+      for (const entry of entries) {
+        if (entry.path !== path) continue;
+        if (dropReason(entry, tmpdir()) === null) entry.rewriteTag = tag;
+        else delete entry.rewriteTag;
+        changed = true;
+      }
+      return changed;
+    });
   }
 }
 
@@ -230,23 +247,24 @@ function settleTempRewrite({ stateDir, sessionId, toolName, toolInput, toolUseId
   if (path === null) return;
   const tag = rewriteTagOf(toolUseId, sessionId);
   for (const file of listSessionFiles(stateDir)) {
-    const data = readTempTracked(file);
-    let changed = false;
-    for (const entry of data.entries) {
-      if (entry.path !== path || entry.rewriteTag === undefined) continue;
-      const marked = entry.rewriteTag === tag;
-      delete entry.rewriteTag;
-      changed = true;
-      if (!marked) continue;
-      let stat;
-      try {
-        stat = lstatSync(path);
-      } catch {
-        continue;
+    updateRows(file, (entries) => {
+      let changed = false;
+      for (const entry of entries) {
+        if (entry.path !== path || entry.rewriteTag === undefined) continue;
+        const marked = entry.rewriteTag === tag;
+        delete entry.rewriteTag;
+        changed = true;
+        if (!marked) continue;
+        let stat;
+        try {
+          stat = lstatSync(path);
+        } catch {
+          continue;
+        }
+        if (stat.isFile()) Object.assign(entry, identityOf(stat));
       }
-      if (stat.isFile()) Object.assign(entry, identityOf(stat));
-    }
-    if (changed) writeTempTracked(file, { endedAt: data.endedAt, entries: data.entries });
+      return changed;
+    });
   }
 }
 
@@ -308,20 +326,27 @@ export function recordTempFile({ stateDir, sessionId, filePath, tmpRoot, scratch
   // A category named by the caller replaces the file-name rule, so the row records it for the scope check of a later sweep.
   const hit = category === undefined ? check.hit : { ...check.hit, namedCategory: true };
   const file = sessionFile(stateDir, sessionId);
-  const data = readTempTracked(file);
-  const tracked = data.entries.find((entry) => entry.path === hit.path);
-  if (tracked) {
-    const current = sameFile(tracked, hit) && tracked.size === hit.size && tracked.mtimeMs === hit.mtimeMs;
-    if (current && tracked.category === hit.category) return { ok: true, added: false, refreshed: false, path: hit.path };
-    // The path was created again or named with another category, so the row takes the identity and category of the file now on disk.
-    Object.assign(tracked, hit, { trackedAt: now.toISOString(), tmpRoot: root });
+  mkdirSync(dirname(file), { recursive: true });
+  // The read and the write happen under the session file's lock: the parallel hooks of one turn each add a row, and an
+  // unlocked read-modify-write would let the last writer drop the others. A file that another process holds is left as
+  // it is, and the caller reports the refusal.
+  const locked = lockSession(file, () => {
+    const data = readTempTracked(file);
+    const tracked = data.entries.find((entry) => entry.path === hit.path);
+    if (tracked) {
+      const current = sameFile(tracked, hit) && tracked.size === hit.size && tracked.mtimeMs === hit.mtimeMs;
+      if (current && tracked.category === hit.category) return { ok: true, added: false, refreshed: false, path: hit.path };
+      // The path was created again or named with another category, so the row takes the identity and category of the file now on disk.
+      Object.assign(tracked, hit, { trackedAt: now.toISOString(), tmpRoot: root });
+      writeTempTracked(file, { endedAt: null, entries: data.entries });
+      return { ok: true, added: false, refreshed: true, path: hit.path };
+    }
+    data.entries.push({ ...hit, trackedAt: now.toISOString(), sessionId, tmpRoot: root });
+    // A session that tracks a file is live: an ended mark left by an earlier sweep no longer applies to it.
     writeTempTracked(file, { endedAt: null, entries: data.entries });
-    return { ok: true, added: false, refreshed: true, path: hit.path };
-  }
-  data.entries.push({ ...hit, trackedAt: now.toISOString(), sessionId, tmpRoot: root });
-  // A session that tracks a file is live: an ended mark left by an earlier sweep no longer applies to it.
-  writeTempTracked(file, { endedAt: null, entries: data.entries });
-  return { ok: true, added: true, refreshed: false, path: hit.path };
+    return { ok: true, added: true, refreshed: false, path: hit.path };
+  });
+  return locked.acquired ? locked.value : { ok: false, rule: 'locked' };
 }
 
 /**
@@ -430,56 +455,62 @@ function classifyRow(entry, tmpRoot) {
  */
 export function sweepTempCleanup({ stateDir, endingSessionId, now = new Date(), dryRun = false, max = TEMP_CLEANUP_MAX_PER_RUN, tmpRoot = tmpdir() }) {
   const result = { deleted: [], candidates: [] };
-  let budget = max;
+  const budget = { left: max };
   for (const file of listSessionFiles(stateDir, endingSessionId)) {
-    const data = readTempTracked(file);
-    const sessionId = basename(dirname(file));
-    const endingNow = sessionId === endingSessionId;
-    const keep = [];
-    let changed = false;
-    for (const entry of data.entries) {
-      if (!isDue(entry, { endingNow, endedAt: data.endedAt, now }) || budget <= 0) {
-        keep.push(entry);
-        continue;
-      }
-      budget -= 1;
-      const reason = dropReason(entry, tmpRoot);
-      if (dryRun) {
-        if (reason === null) result.candidates.push(entry.path);
-        keep.push(entry);
-        continue;
-      }
-      if (reason === null) {
-        try {
-          unlinkSync(entry.path);
-          appendLog(stateDir, now, 'DELETED', entry.path, `category=${entry.category}`);
-          result.deleted.push(entry.path);
-          changed = true;
-          continue;
-        } catch (error) {
-          appendLog(stateDir, now, 'ERROR', entry.path, `unlink: ${error?.code ?? 'failed'}`);
-          keep.push(entry);
-          continue;
-        }
-      }
-      if (reason === OTHER_TEMP_ROOT) {
-        keep.push(entry);
-        continue;
-      }
-      appendLog(stateDir, now, 'DROPPED', entry.path, reason);
-      changed = true;
-    }
-    if (dryRun) continue;
-    if (keep.length === 0) {
-      removeTempTrackedFiles(file);
-      continue;
-    }
-    const markEnded = endingNow && data.endedAt === null;
-    if (changed || markEnded) {
-      writeTempTracked(file, { endedAt: markEnded ? now.toISOString() : data.endedAt, entries: keep });
-    }
+    // Read and written under the session lock, so a row that a tool call adds meanwhile is not lost. A file that another
+    // process holds is left for the next sweep.
+    lockSession(file, () => sweepSessionFile(file, { stateDir, endingSessionId, now, dryRun, budget, result, tmpRoot }));
   }
   return result;
+}
+
+function sweepSessionFile(file, { stateDir, endingSessionId, now, dryRun, budget, result, tmpRoot }) {
+  const data = readTempTracked(file);
+  const sessionId = basename(dirname(file));
+  const endingNow = sessionId === endingSessionId;
+  const keep = [];
+  let changed = false;
+  for (const entry of data.entries) {
+    if (!isDue(entry, { endingNow, endedAt: data.endedAt, now }) || budget.left <= 0) {
+      keep.push(entry);
+      continue;
+    }
+    budget.left -= 1;
+    const reason = dropReason(entry, tmpRoot);
+    if (dryRun) {
+      if (reason === null) result.candidates.push(entry.path);
+      keep.push(entry);
+      continue;
+    }
+    if (reason === null) {
+      try {
+        unlinkSync(entry.path);
+        appendLog(stateDir, now, 'DELETED', entry.path, `category=${entry.category}`);
+        result.deleted.push(entry.path);
+        changed = true;
+        continue;
+      } catch (error) {
+        appendLog(stateDir, now, 'ERROR', entry.path, `unlink: ${error?.code ?? 'failed'}`);
+        keep.push(entry);
+        continue;
+      }
+    }
+    if (reason === OTHER_TEMP_ROOT) {
+      keep.push(entry);
+      continue;
+    }
+    appendLog(stateDir, now, 'DROPPED', entry.path, reason);
+    changed = true;
+  }
+  if (dryRun) return;
+  if (keep.length === 0) {
+    removeTempTrackedFiles(file);
+    return;
+  }
+  const markEnded = endingNow && data.endedAt === null;
+  if (changed || markEnded) {
+    writeTempTracked(file, { endedAt: markEnded ? now.toISOString() : data.endedAt, entries: keep });
+  }
 }
 
 /**
@@ -490,12 +521,16 @@ export function forgetTempPath({ stateDir, filePath }) {
   const path = realpathOr(filePath);
   let removed = 0;
   for (const file of listSessionFiles(stateDir)) {
-    const data = readTempTracked(file);
-    const entries = data.entries.filter((entry) => entry.path !== path);
-    if (entries.length === data.entries.length) continue;
-    removed += data.entries.length - entries.length;
-    if (entries.length === 0) removeTempTrackedFiles(file);
-    else writeTempTracked(file, { endedAt: data.endedAt, entries });
+    // Under the session lock, as the sweep. A file that another process holds keeps its row: forget again to remove it.
+    const locked = lockSession(file, () => {
+      const data = readTempTracked(file);
+      const entries = data.entries.filter((entry) => entry.path !== path);
+      if (entries.length === data.entries.length) return 0;
+      if (entries.length === 0) removeTempTrackedFiles(file);
+      else writeTempTracked(file, { endedAt: data.endedAt, entries });
+      return data.entries.length - entries.length;
+    });
+    if (locked.acquired) removed += locked.value;
   }
   return removed;
 }
@@ -596,44 +631,51 @@ export function deleteDeepCandidates({ stateDir, dirs, files, now = new Date() }
   }
   const large = new Set(files);
   for (const file of listSessionFiles(stateDir)) {
-    const data = readTempTracked(file);
-    const keep = [];
-    let changed = false;
-    for (const entry of data.entries) {
-      if (!large.has(entry.path)) {
-        keep.push(entry);
-        continue;
-      }
-      // A file that shrank below the threshold after it was listed was not deleted: its row stays with the file.
-      if (isSmallRegularFile(entry.path)) {
-        keep.push(entry);
-        continue;
-      }
-      const reason = dropReason(entry);
-      if (reason === OTHER_TEMP_ROOT) {
-        keep.push(entry);
-        continue;
-      }
-      if (reason !== null) {
-        appendLog(stateDir, now, 'DROPPED', entry.path, reason);
-        changed = true;
-        continue;
-      }
-      if (!isLargeFile(entry.path)) {
-        keep.push(entry);
-        continue;
-      }
-      try {
-        unlinkSync(entry.path);
-        appendLog(stateDir, now, 'DELETED', entry.path, 'deep=file');
-        deleted.push(entry.path);
-        changed = true;
-      } catch (error) {
-        appendLog(stateDir, now, 'ERROR', entry.path, `unlink: ${error?.code ?? 'failed'}`);
-        keep.push(entry);
-      }
-    }
-    if (changed) writeTempTracked(file, { endedAt: data.endedAt, entries: keep });
+    // Read and written under the session lock, as the sweep, so a row that a tool call adds meanwhile is not lost.
+    const locked = lockSession(file, () => deleteDeepRows(file, { stateDir, large, now, deleted }));
+    // A file that another process holds keeps its rows, and the files they track, for a later run.
+    if (!locked.acquired) appendLog(stateDir, now, 'ERROR', file, 'lock: held');
   }
   return deleted;
+}
+
+function deleteDeepRows(file, { stateDir, large, now, deleted }) {
+  const data = readTempTracked(file);
+  const keep = [];
+  let changed = false;
+  for (const entry of data.entries) {
+    if (!large.has(entry.path)) {
+      keep.push(entry);
+      continue;
+    }
+    // A file that shrank below the threshold after it was listed was not deleted: its row stays with the file.
+    if (isSmallRegularFile(entry.path)) {
+      keep.push(entry);
+      continue;
+    }
+    const reason = dropReason(entry);
+    if (reason === OTHER_TEMP_ROOT) {
+      keep.push(entry);
+      continue;
+    }
+    if (reason !== null) {
+      appendLog(stateDir, now, 'DROPPED', entry.path, reason);
+      changed = true;
+      continue;
+    }
+    if (!isLargeFile(entry.path)) {
+      keep.push(entry);
+      continue;
+    }
+    try {
+      unlinkSync(entry.path);
+      appendLog(stateDir, now, 'DELETED', entry.path, 'deep=file');
+      deleted.push(entry.path);
+      changed = true;
+    } catch (error) {
+      appendLog(stateDir, now, 'ERROR', entry.path, `unlink: ${error?.code ?? 'failed'}`);
+      keep.push(entry);
+    }
+  }
+  if (changed) writeTempTracked(file, { endedAt: data.endedAt, entries: keep });
 }

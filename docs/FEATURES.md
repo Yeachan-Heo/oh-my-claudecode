@@ -535,6 +535,25 @@ Opt-in task lists of agents: an MCP tool the agent sends its list to, and the `P
 
 ---
 
+## Dreaming Lane
+
+Opt-in advisory exploration (`OMC_DREAM=1`). `omc dream dry-run --limit 20 [--json]` reads the last commits (`git log`) and the `.omc` state and prints proposals:
+
+- `dreaming_refactor_warning`: a file changed in 3 or more of those commits.
+- `dreaming_memory_consolidation`: the same `evidence` text on 2 or more `goal_blocked` rows of `.omc/ultragoal/ledger.jsonl`.
+- `dreaming_archive_suggestion`: a plan in `.omc/plans/` not changed for 30 days or more.
+- `dreaming_exploration_proposal`: an open wish (a dream wish is not proposed again).
+
+The preview carries `advisory: true`, `execution_allowed: false` and `delivery_spend_allowed: false`. The dry run writes nothing.
+
+### Decisions
+
+- `omc dream submit <id>` keeps a proposal as an idea wish under `dream:<id>` (needs `OMC_WISHLIST=1`). `promote`, `reject` and `defer <id>` change only that wish. `promote` prints the text for you; nothing runs.
+- `omc dream loop-template` prints the body of `.claude/loop.md`: the dry run, run only when the task list is empty.
+- The `dream` skill (`skills/dream/SKILL.md`) is manual (`disable-model-invocation: true`), so it adds no context until it is invoked.
+
+---
+
 ## Team Task Escalation Marker
 
 A worker that cannot go on with a team task can say so in the first line of its terminal text: `ESCALATE: <lane>`. The task then records the lane, so the leader and other internal consumers can route the task without parsing free text.

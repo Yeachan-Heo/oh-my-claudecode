@@ -117,7 +117,8 @@ describe('the global npm root unknown', () => {
     // A fresh module instance: the global root is cached per module, and the other tests of this file use it too.
     vi.resetModules();
     const childProcess = await import('node:child_process');
-    const { astGrepResolves: resolvesFresh, npmGlobalRoot } = await import('../../scripts/lib/repo-map-start.mjs');
+    const { astGrepResolves: resolvesFresh } = await import('../../scripts/lib/repo-map-start.mjs');
+    const { npmGlobalRoot } = await import('../../scripts/lib/global-node-modules.mjs');
     const execSync = vi.mocked(childProcess.execSync);
     execSync.mockClear();
     execSync.mockImplementationOnce(() => {
