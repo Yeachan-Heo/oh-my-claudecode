@@ -20,8 +20,8 @@ The checked state is the state on disk, not the last commit. The user's uncommit
 
 1. `git worktree add --detach <run-dir>/<name> HEAD` from the user's repository, where `<name>` is `baseline` or `round-N`.
 2. Run `git diff --binary HEAD` in the user's checkout (read-only) and apply its output in the worktree with `git apply --binary --allow-empty`; `--allow-empty` accepts an empty diff, such as only untracked files changed or everything already committed.
-3. Copy each path from `git ls-files --others --exclude-standard` into the worktree at the same path, except paths under `.omc/artifacts/refine/`, where the run directory lies.
-4. Check that `git status --porcelain --untracked-files=all` in the worktree lists the same paths as `git status --porcelain --untracked-files=all` in the checkout, ignoring `.omc/artifacts/refine/`. Pass `--untracked-files=all` in both places: by default git folds an untracked directory into one entry, such as `?? .omc/`, so its files would escape this comparison.
+3. Copy each path from `git ls-files --others --exclude-standard` into the worktree at the same path, except paths under `<getOmcRoot()>/artifacts/refine/`, where the run directory lies.
+4. Check that `git status --porcelain --untracked-files=all` in the worktree lists the same paths as `git status --porcelain --untracked-files=all` in the checkout, ignoring `<getOmcRoot()>/artifacts/refine/`. Pass `--untracked-files=all` in both places: by default git folds an untracked directory into one entry, such as `?? .omc/`, so its files would escape this comparison.
 
 Do not run `git stash` or `git commit`, and do not change the branch, index or files of the user's checkout. If the state cannot be reproduced exactly (for example, a binary change `git apply` rejects, or a file that cannot be copied), every check that depends on it is `unverified`.
 
