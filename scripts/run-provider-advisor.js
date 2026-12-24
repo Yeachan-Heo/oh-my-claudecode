@@ -12,9 +12,7 @@ import {
   buildProviderArgs,
   resolveCopilotModel,
   buildProviderEnv,
-  resolveCopilotModel,
   shouldPipePromptViaStdin,
-  resolveCopilotModel,
 } from './lib/provider-args.mjs';
 
 hardenWindowsExeSearch();
