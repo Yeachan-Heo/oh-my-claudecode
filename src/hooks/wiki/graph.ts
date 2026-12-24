@@ -10,7 +10,7 @@
 import { join } from 'path';
 import { atomicWriteFileSync } from '../../lib/atomic-write.js';
 import { readGraphSchema } from './relations.js';
-import { ensureWikiDir, getWikiDir, readAllPages, resolvePageReference, resolveStoredLinks } from './storage.js';
+import { ensureWikiDir, getWikiDir, isActivePage, readAllPages, resolvePageReference, resolveStoredLinks } from './storage.js';
 import type { WikiPage } from './types.js';
 
 /** Text results other than export are cut to this many bytes. */
@@ -71,7 +71,9 @@ function buildGraph(pages: WikiPage[], includeStale: boolean): WikiGraph {
   const edges: GraphEdge[] = [];
   const links: GraphLink[] = [];
   for (const page of pages) {
-    for (const relation of page.frontmatter.relations ?? []) {
+    // Relations of a withdrawn or superseded page are not facts the graph serves.
+    const relations = isActivePage(page) ? page.frontmatter.relations ?? [] : [];
+    for (const relation of relations) {
       if (!byFilename.has(relation.to)) continue;
       if (!includeStale && !page.content.includes(relation.evidence)) continue;
       edges.push({
