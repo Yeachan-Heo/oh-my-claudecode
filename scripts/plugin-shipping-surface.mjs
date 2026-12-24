@@ -24,6 +24,15 @@ const OPTIONAL_BRIDGE_PAYLOADS = Object.freeze([
   'bridge/gyoshu_bridge.py',
   'bridge/run-mcp-server.sh',
 ]);
+// Runtime modules that hook scripts load only when the build produced them. A clean source checkout has no new dist/
+// file until `npm run build`; when present, the closure inventories them.
+const OPTIONAL_GENERATED_PAYLOADS = new Set([
+  'dist/features/enclosing-symbol/index.js',
+  'dist/features/tuner/schedule.js',
+  'dist/features/tuner/state.js',
+  'dist/hooks/beads-context/core.js',
+  'dist/lib/presence.js',
+]);
 
 function fail(message) {
   throw new Error(message);
@@ -453,6 +462,7 @@ function collectRuntimeClosure(root, initialPaths, standaloneBundles) {
     if (isModulePath(repoPath) || isDeclarationPath(repoPath)) {
       const references = moduleReferences(source, repoPath);
       for (const generatedPath of references.generated) {
+        if (OPTIONAL_GENERATED_PAYLOADS.has(generatedPath) && !existsSync(join(root, generatedPath))) continue;
         if (!requiredPaths.has(generatedPath)) queue.push(generatedPath);
       }
       if (!standaloneBundles.has(repoPath)) {

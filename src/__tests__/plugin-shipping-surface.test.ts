@@ -277,6 +277,23 @@ describe('plugin shipping surface transaction', () => {
     );
   });
 
+  it('passes verify without an optional built dist runtime module and inventories it when present', async () => {
+    const reference = "const { join } = require('node:path');\njoin(__dirname, 'dist', 'lib', 'presence.js');\nmodule.exports = require('./mcp-server.cjs');\n";
+    const absent = createFixture();
+    writeFileSync(join(absent.root, 'bridge', 'cli.cjs'), reference);
+    expect(run(absent.root, 'verify').status).toBe(0);
+
+    const module = await shippingSurface;
+    expect(module.inspectPluginShippingSurface(absent.root).requiredPaths).not.toContain('dist/lib/presence.js');
+
+    const present = createFixture();
+    writeFileSync(join(present.root, 'bridge', 'cli.cjs'), reference);
+    mkdirSync(join(present.root, 'dist', 'lib'), { recursive: true });
+    writeFileSync(join(present.root, 'dist', 'lib', 'presence.js'), 'module.exports = true;\n');
+    expect(run(present.root, 'verify').status).toBe(0);
+    expect(module.inspectPluginShippingSurface(present.root).requiredPaths).toContain('dist/lib/presence.js');
+  });
+
   it('fails closed when a reachable generated module is missing', () => {
     const fixture = createFixture({ includeMcpHelper: false });
 

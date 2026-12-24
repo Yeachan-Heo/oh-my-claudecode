@@ -7,6 +7,7 @@ import {
   MEETING_ID_PATTERN,
   SPEAKER_MAX_CHARS,
   appendUtterance,
+  ensureMeetingsSubdir,
   isEnded,
   markEnded,
   meetingsDir,
@@ -101,10 +102,30 @@ describe('meeting transcript store', () => {
     expect(readUtterances('m4').map((u) => u.text)).toEqual(['before', 'after']);
   });
 
+  it('skips JSON lines that are not utterance objects', () => {
+    appendUtterance('m4', 'Ana', 'kept');
+    appendFileSync(
+      transcriptPath('m4'),
+      ['null', '"text"', '{"ts":"x","speaker":"Ana"}', '{"ts":1,"speaker":"Ana","text":"hi"}', '{}'].join('\n') + '\n',
+    );
+    expect(readUtterances('m4').map((u) => u.text)).toEqual(['kept']);
+  });
+
   it('keeps the meetings directory and its files owner-only', () => {
     appendUtterance('m6', 'Ana', 'private');
     expect(statSync(meetingsDir()).mode & 0o777).toBe(0o700);
     expect(statSync(transcriptPath('m6')).mode & 0o777).toBe(0o600);
+  });
+
+  it('repairs an existing meetings directory and subdirectory with a wider mode', () => {
+    mkdirSync(meetingsDir(), { recursive: true, mode: 0o755 });
+    chmodSync(meetingsDir(), 0o755);
+    const sub = ensureMeetingsSubdir('browser-profile');
+    chmodSync(sub, 0o755);
+    const nested = ensureMeetingsSubdir('browser-profile', 'teams');
+    expect(statSync(meetingsDir()).mode & 0o777).toBe(0o700);
+    expect(statSync(sub).mode & 0o777).toBe(0o700);
+    expect(statSync(nested).mode & 0o777).toBe(0o700);
   });
 
   it('truncates an overlong speaker and refuses an empty one', () => {
