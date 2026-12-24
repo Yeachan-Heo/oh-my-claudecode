@@ -39,6 +39,7 @@ import { applyCompressRules, claimCompressNotice, loadCompressRules, ruleFilePat
 import { blockedOutputHint } from './lib/page-recovery-hint.mjs';
 import { acceptedTokensOf, autoCompactPercent, fitToBudget, pressureBudgetChars, pressureStaticChars, readAcceptedTokens, recordAcceptedTokens, withPressureLock } from './lib/pressure-output.mjs';
 import { appendSavingsRows, savingsLogPath } from './lib/compress-savings-log.mjs';
+import { computerUseEnabled, isComputerTool } from './lib/computer-use.mjs';
 import { maskSecretLiterals } from './lib/secret-mask.mjs';
 import { loadSecretLiterals, maskedCallData, maskStoredSecretsIn, withheldCallData, withheldResponse } from './lib/secret-literals.mjs';
 import { computerUseEnabled, isComputerTool } from './lib/computer-use.mjs';

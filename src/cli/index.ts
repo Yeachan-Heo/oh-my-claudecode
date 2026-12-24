@@ -113,6 +113,7 @@ import { recoverAutoCommand, recoverListCommand, recoverResumeCommand } from './
 import { memoryInboxAcceptCommand, memoryInboxListCommand, memoryInboxRejectCommand, type InboxKind } from './commands/memory-inbox.js';
 import { resolveProjectMemoryRoot, resolveReportRoot } from '../hooks/project-memory/root.js';
 import { annotateRenderCommand } from './commands/annotate.js';
+import { registerMemoryCorpusCommand } from './commands/memory-corpus.js';
 import { resolveSessionStateAnchor } from '../lib/worktree-paths.js';
 import {
   memoryDiagnoseCommand,
@@ -2082,6 +2083,8 @@ memorySkillsCmd
   .action(() => {
     process.exit(runAutoMemoryCommand(['skills', 'list']));
   });
+
+registerMemoryCorpusCommand(memoryCmd);
 
 memorySkillsCmd
   .command('promote <name>')
