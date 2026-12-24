@@ -1,0 +1,10 @@
+Claude Code
+⏺ Reading the parser module
+  ⎿  Prompt is too long
+────────────────────────────────────────
+❯ 
+────────────────────────────────────────
+[OMC#4.9.0] | ctx 100% | 5h 40% | wk 22%
+⏵⏵ accept edits on (shift+tab to cycle)
+  model: sonnet · branch: scal/pr-5933
+  session: parser-fix · tasks 2 of 5
