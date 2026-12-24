@@ -427,7 +427,7 @@ async function main() {
   const promptDir = PROMPT_FILE_PROVIDERS.has(provider) ? mkdtempSync(join(tmpdir(), 'omc-ask-')) : null;
   const pidDir = provider === 'blackbox' ? mkdtempSync(join(tmpdir(), 'omc-ask-pid-')) : null;
   // A shell spawn joins argv unquoted, so the Claude read-only configuration travels as a quoted file path there.
-  const mcpDir = readOnly && provider === 'claude' && useShell && restrictedSurfaceEnabled(process.env, true) ? mkdtempSync(join(tmpdir(), 'omc-ask-mcp-')) : null;
+  const mcpDir = readOnly && provider === 'claude' && useShell && restrictedSurfaceEnabled() ? mkdtempSync(join(tmpdir(), 'omc-ask-mcp-')) : null;
   let run;
   try {
     let promptFile;
@@ -447,7 +447,7 @@ async function main() {
       writeFileSync(mcpConfigFile, CLAUDE_EMPTY_MCP_CONFIG, { encoding: 'utf8', mode: 0o600 });
       mcpConfigFile = `"${mcpConfigFile}"`;
     }
-    const restriction = readOnly ? readOnlyRestriction(provider, { mcpConfigFile, defaultOn: true }) : { args: [], skipped: [] };
+    const restriction = readOnly ? readOnlyRestriction(provider, { mcpConfigFile }) : { args: [], skipped: [] };
     for (const note of restriction.skipped) {
       console.error(`[ask-${provider}] restricted surface: ${note}`);
     }

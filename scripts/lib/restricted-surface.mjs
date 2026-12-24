@@ -1,8 +1,8 @@
 // Narrow tool surface for read-only turns: `omc ask` read-only runs and team workers with a read-only role.
 // A read-only turn keeps the provider's own tools and drops what widens it: the MCP servers (Claude gets none; Codex
 // gets each server of its Codex home config switched off), Codex web search and Codex native subagents.
-// OMC_RESTRICTED_SURFACE=1 turns the surface on, 0 turns it off; unset takes the caller's default (on for omc ask and
-// for team workers: the MCP servers carry write tools). Pure argument builders, except that the Codex builder reads the Codex config files.
+// OMC_RESTRICTED_SURFACE=1 turns the surface on, 0 turns it off; unset takes the caller's default (off for omc ask,
+// on for team workers). Pure argument builders, except that the Codex builder reads the Codex config files.
 import { readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';

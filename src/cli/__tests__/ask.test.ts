@@ -43,8 +43,7 @@ function buildChildEnv(
   }
 
   const { CLAUDECODE: _cc, ...cleanEnv } = process.env;
-  // The argument tests below read the plain provider arguments; a test of the restricted surface sets the switch itself.
-  return { ...cleanEnv, OMC_RESTRICTED_SURFACE: '0', ...envOverrides };
+  return { ...cleanEnv, ...envOverrides };
 }
 
 function runCli(
@@ -1929,7 +1928,7 @@ describe('omc ask restricted surface of read-only runs (OMC_RESTRICTED_SURFACE=1
     }
   });
 
-  it('switches the configured Codex MCP servers off when the switch is unset', () => {
+  it('keeps the plain read-only arguments of codex with MCP servers configured when the switch is unset', () => {
     const wd = mkdtempSync(join(tmpdir(), 'omc-ask-restricted-unset-'));
     try {
       const codexHome = writeCodexConfig(wd, '[mcp_servers.github]\ncommand = "npx"\n');
@@ -1939,15 +1938,12 @@ describe('omc ask restricted surface of read-only runs (OMC_RESTRICTED_SURFACE=1
         preludePath,
         ['--read-only', 'codex', 'review this'],
         wd,
-        { SPAWN_CAPTURE_PATH: capturePath, CODEX_HOME: codexHome, OMC_RESTRICTED_SURFACE: '' },
+        { SPAWN_CAPTURE_PATH: capturePath, CODEX_HOME: codexHome },
       );
       expect(result.status).toBe(0);
 
       const calls = JSON.parse(readFileSync(capturePath, 'utf8')) as Array<{ command: string; args: string[] }>;
-      expect(calls[1]).toMatchObject({
-        command: 'codex',
-        args: ['exec', '--sandbox', 'read-only', '-c', 'mcp_servers.github.enabled=false', ...CODEX_RESTRICT_TAIL, 'review this'],
-      });
+      expect(calls[1]).toMatchObject({ command: 'codex', args: ['exec', '--sandbox', 'read-only', 'review this'] });
     } finally {
       rmSync(wd, { recursive: true, force: true });
     }
