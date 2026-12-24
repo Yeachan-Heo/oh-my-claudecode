@@ -47,11 +47,15 @@ jobs:
           NODE_OPTIONS: --max-old-space-size=4096
         run: npm run lint --if-present
 
-  test:
-    name: Test
+  test-shard:
+    name: Test (shard ${{ matrix.shard }}/2)
     if: github.event_name != 'push' || github.ref_type != 'tag'
     runs-on: ubuntu-latest
     timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2]
     steps:
       - uses: actions/checkout@v4
         with:
@@ -70,14 +74,27 @@ jobs:
       - name: Build TypeScript for runtime entrypoint tests
         run: npx tsc -p tsconfig.build.json
 
-      - name: Run functional tests
-        run: npm test -- --run
+      - name: Run functional tests (shard ${{ matrix.shard }}/2)
+        run: npm test -- --run --shard=${{ matrix.shard }}/2
 
+      # Runs once, in shard 1: the benchmark is serialized and must not share the runner pool with another shard.
       - name: Run subagent-lock performance test
+        if: matrix.shard == 1
         run: npm exec vitest -- run tests/perf/subagent-lock.bench.ts --fileParallelism=false --maxWorkers=1
 
+  # Required check. Passes only when every shard succeeded; fails when a shard failed, was cancelled, or was skipped.
+  test:
+    name: Test
+    if: always() && (github.event_name != 'push' || github.ref_type != 'tag')
+    needs: test-shard
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Require every test shard to succeed
+        run: test "${{ needs.test-shard.result }}" = "success"
+
   browser-launcher:
-    # The browser launcher needs Node.js 22 or newer (scripts/lib/browser-session.mjs). The `test` job runs on Node 20,
+    # The browser launcher needs Node.js 22 or newer (scripts/lib/browser-session.mjs). The `test-shard` jobs run on Node 20,
     # where the suites that spawn the launcher are skipped, so this job runs that file on Node 22.
     name: Browser launcher (Node 22)
     if: github.event_name != 'push' || github.ref_type != 'tag'
@@ -130,7 +147,7 @@ jobs:
         run: npm ci
 
       # Scoped to the cross-platform path/encoding suites on a real Windows
-      # runner. The ubuntu-only `test` job exercises POSIX separators, so
+      # runner. The ubuntu-only `test-shard` jobs exercise POSIX separators, so
       # forward-slash assumptions in project-dir encoding and worktree
       # transcript resolution (see #3274, #3276) can slip through it. Running
       # the full `npm test` suite here is not yet possible: it has pre-existing
@@ -252,7 +269,7 @@ jobs:
   # The statechart native suite spawns the CLI once per corpus case; each
   # process pays its type transform. On the 20.x line there is no compile
   # cache, which puts the 126-case cli.test far past any sane budget, so the
-  # Node 20 test job runs the suite's in-process files and this job runs the
+  # Node 20 test-shard jobs run the suite's in-process files and this job runs the
   # whole suite — cli.test included — on a stripping-native node.
   test-statechart-node24:
     name: Statechart suite (Node 24)

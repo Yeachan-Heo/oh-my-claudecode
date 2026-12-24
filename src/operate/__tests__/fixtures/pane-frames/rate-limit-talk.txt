@@ -1,0 +1,4 @@
+Claude Code
+⏺ The rate limit handling in the operate loop now needs the live menu on the screen.
+  Talk about the limit wording alone does not stop a session.
+❯ 
