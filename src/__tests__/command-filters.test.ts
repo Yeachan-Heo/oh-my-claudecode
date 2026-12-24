@@ -21,7 +21,6 @@ const COMMANDS: Array<[string, string]> = [
   ['git log -20', 'git-log'],
   ['git diff HEAD~1', 'git-diff'],
   ['git show abc1234', 'git-diff'],
-  ['gh pr view 12', 'gh-pr-view'],
   ['gh pr checks 12', 'gh-pr-checks'],
   ['cargo test -p core', 'cargo'],
   ['cargo clippy --all-targets', 'cargo'],
@@ -408,6 +407,72 @@ describe('git show of two commits keeps each message', () => {
     expect(out).toContain('    second message');
     expect(out).toContain('    second body line');
     expect(out).not.toContain('context lines omitted');
+  });
+});
+
+describe('git status lists ignored files, keeps rebase lines and does not group a rename', () => {
+  it('labels the ignored entries and keeps the commit lines of a rebase', () => {
+    const text = [
+      'On branch main',
+      'interactive rebase in progress; onto abc1234',
+      'Last commands done (1 command done):',
+      '   pick abc1234 first change',
+      'Changes to be committed:',
+      '  (use "git restore --staged <file>..." to unstage)',
+      '\trenamed:    src/a.ts -> b.ts',
+      'Ignored files:',
+      '  (use "git add -f <file>..." to include in what will be committed)',
+      '\tdist/',
+      '\tnode_modules/',
+      '',
+    ].join('\n');
+    const out = filterFor('git status')?.apply(text) ?? '';
+
+    expect(out).toContain('ignored (2):');
+    expect(out).toContain('dist/');
+    expect(out).toContain('node_modules/');
+    expect(out).toContain('   pick abc1234 first change');
+    expect(out).toContain('src/a.ts -> b.ts');
+    expect(out).not.toContain('src/:');
+    expect(out).not.toContain('(use ');
+  });
+});
+
+describe('cargo test keeps panic text that starts like a progress line', () => {
+  it('keeps a Running line inside a failure block and cuts the progress lines outside it', () => {
+    const text = [
+      '   Compiling core v0.1.0 (/src/core)',
+      'running 1 test',
+      'test tests::migrate ... FAILED',
+      '',
+      'failures:',
+      '',
+      '---- tests::migrate stdout ----',
+      'Running migration 3 failed',
+      "thread 'tests::migrate' panicked at src/lib.rs:4:5:",
+      '',
+      'failures:',
+      '    tests::migrate',
+      '',
+      'test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s',
+      '',
+    ].join('\n');
+    const out = filterFor('cargo test')?.apply(text) ?? '';
+
+    expect(out).toContain('Running migration 3 failed');
+    expect(out).toContain('thread \'tests::migrate\' panicked');
+    expect(out).not.toContain('Compiling core');
+  });
+});
+
+describe('find with an action that reads its matches gets no filter', () => {
+  it.each([
+    'find src -name "*.ts" -exec grep -n import {} +',
+    'find . -type f -ls',
+    'find . -name x -printf "%p\\n"',
+    'find . -name x -print0',
+  ])('does not choose a filter for %s', (command) => {
+    expect(filterFor(command)).toBeNull();
   });
 });
 

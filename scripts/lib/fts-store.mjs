@@ -41,6 +41,9 @@ const RESERVED_META_KEYS = new Set(['retention_days']);
 const ROW_COLUMNS = 'sources.row_key AS key, sources.kind AS kind, sources.ref AS ref, sources.pos AS pos, sources.sha AS sha, '
   + 'sources.session AS session, sources.agent AS agent, sources.tool AS tool, sources.created AS created, sources.body AS text';
 const DAMAGE_CODE = /^SQLITE_(CORRUPT|NOTADB)/;
+const BUSY_CODE = /^SQLITE_BUSY/;
+const BUSY_TIMEOUT_MS = 5000;
+const BUSY_RETRY_STEP_MS = 25;
 
 const SCHEMA = `
 CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
@@ -99,6 +102,8 @@ export function ftsStoreUnavailableReason() {
 
 const sha256 = (text) => createHash('sha256').update(text).digest('hex');
 const isDamage = (error) => DAMAGE_CODE.test(String(error?.code ?? ''));
+const isBusy = (error) => BUSY_CODE.test(String(error?.code ?? ''));
+const sleepSync = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
 
 function closeQuietly(db) {
   try {
@@ -155,12 +160,33 @@ function readRetention(db) {
   return value === undefined || value === 'null' ? null : Number(value);
 }
 
+// Switches the file to WAL unless it is in WAL already. Switching from a rollback journal upgrades a read lock to a write lock,
+// and SQLite returns SQLITE_BUSY at once for that upgrade without calling the busy handler (sqlite3.c, btreeInvokeBusyHandler
+// runs only with no open transaction). So this one step is retried until BUSY_TIMEOUT_MS of wall-clock time has passed since
+// the call began. One deadline covers the whole call: each attempt's busy_timeout is capped to the time left, and no new attempt
+// starts after the deadline. The busy_timeout is restored to BUSY_TIMEOUT_MS afterwards for the later statements.
+function enableWal(db) {
+  const deadline = Date.now() + BUSY_TIMEOUT_MS;
+  for (;;) {
+    db.pragma(`busy_timeout = ${deadline - Date.now()}`);
+    try {
+      if (db.pragma('journal_mode', { simple: true }) !== 'wal') db.pragma('journal_mode = WAL');
+      break;
+    } catch (error) {
+      if (!isBusy(error) || Date.now() >= deadline) throw error;
+      sleepSync(BUSY_RETRY_STEP_MS);
+      if (Date.now() >= deadline) throw error;
+    }
+  }
+  db.pragma(`busy_timeout = ${BUSY_TIMEOUT_MS}`);
+}
+
 // Opens one file with the WAL journal and a busy timeout. `retentionDays` is written only when given.
 function openDatabase(Database, file, retentionDays) {
   const db = new Database(file);
   try {
-    db.pragma('busy_timeout = 5000');
-    db.pragma('journal_mode = WAL');
+    db.pragma(`busy_timeout = ${BUSY_TIMEOUT_MS}`);
+    enableWal(db);
     migrate(db);
     if (retentionDays !== undefined) writeRetention(db, retentionDays);
     return db;
@@ -261,35 +287,81 @@ function chunkText(text) {
 }
 
 /**
- * Stores one source (keyed by `sourceKey`, the first write wins) and indexes its chunks. `kind` starts with `tool:`, `run:`
- * or `doc:`. Returns `{ sha, added }`, where `sha` is the 12-character prefix of the text's sha256, or null when the index is off.
+ * Stores one source keyed by `sourceKey` and indexes its chunks. `kind` starts with `tool:`, `run:` or `doc:`. Returns
+ * `{ sha, added }`, where `sha` is the 12-character prefix of the text's sha256, or null when the index is off. A repeated
+ * `sourceKey` keeps the stored text, sha and chunks (`added` is false) and moves the source's `created` to now, never back,
+ * so the source counts as fresh for the `recent` sort and for retention.
  */
 export function add(store, { sourceKey, kind, session = null, agent = null, tool = null, text }) {
+  checkSource({ sourceKey, kind, session, agent, tool, text });
+  if (!store) return null;
+  const sha = sha256(text).slice(0, 12);
+  const bytes = Buffer.byteLength(text, 'utf8');
+  const chunks = chunkText(text);
+  return run(store, null, (db) => db.transaction(() => {
+    const existing = db.prepare('SELECT id, sha FROM sources WHERE source_key = ?').get(sourceKey);
+    if (existing) {
+      db.prepare('UPDATE sources SET created = MAX(created, ?) WHERE id = ?').run(Date.now(), existing.id);
+      return { sha: existing.sha, added: false };
+    }
+    insertSource(db, { sourceKey, kind, session, agent, tool, sha, bytes, chunks, text });
+    return { sha, added: true };
+  }).immediate());
+}
+
+/**
+ * Stores one source under `sourceKey` in place of the source already stored under that key. A new text removes the old chunks
+ * and is indexed again; the same text keeps its chunks and takes the time of this call as `created`, so the retention counts
+ * from this call. Returns `{ sha, added }`, where `added` is false when the text was already stored, or null when the index is
+ * off. Throws a TypeError for a bad `kind`, `sourceKey` or `text`.
+ */
+export function replaceSource(store, { sourceKey, kind, session = null, agent = null, tool = null, text }) {
+  checkSource({ sourceKey, kind, session, agent, tool, text });
+  if (!store) return null;
+  const sha = sha256(text).slice(0, 12);
+  const bytes = Buffer.byteLength(text, 'utf8');
+  const chunks = chunkText(text);
+  return run(store, null, (db) => db.transaction(() => {
+    const existing = db.prepare('SELECT id, sha FROM sources WHERE source_key = ?').get(sourceKey);
+    if (existing && existing.sha === sha) {
+      db.prepare('UPDATE sources SET created = ? WHERE id = ?').run(Date.now(), existing.id);
+      return { sha, added: false };
+    }
+    if (existing) deleteSource(db, existing.id);
+    insertSource(db, { sourceKey, kind, session, agent, tool, sha, bytes, chunks, text });
+    return { sha, added: true };
+  }).immediate());
+}
+
+// The checks of add and replaceSource: the arguments of one source, or a TypeError.
+function checkSource({ sourceKey, kind, session, agent, tool, text }) {
   if (typeof sourceKey !== 'string' || sourceKey === '') throw new TypeError('add needs a sourceKey');
   if (typeof kind !== 'string' || !KIND_PATTERN.test(kind)) throw new TypeError('kind must start with tool:, run: or doc:');
   if (typeof text !== 'string') throw new TypeError('add needs text');
   for (const value of [session, agent, tool]) {
     if (value !== null && typeof value !== 'string') throw new TypeError('session, agent and tool must be strings or null');
   }
-  if (!store) return null;
-  const sha = sha256(text).slice(0, 12);
-  const bytes = Buffer.byteLength(text, 'utf8');
-  const chunks = chunkText(text);
-  return run(store, null, (db) => db.transaction(() => {
-    const existing = db.prepare('SELECT sha FROM sources WHERE source_key = ?').get(sourceKey);
-    if (existing) return { sha: existing.sha, added: false };
-    const info = db.prepare(
-      'INSERT INTO sources (source_key, kind, session, agent, tool, sha, bytes, created, body) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
-    ).run(sourceKey, kind, session, agent, tool, sha, bytes, Date.now(), text);
-    const id = Number(info.lastInsertRowid);
-    const porter = db.prepare('INSERT INTO chunks_porter (text, source_id, ord) VALUES (?, ?, ?)');
-    const trigram = db.prepare('INSERT INTO chunks_trigram (text, source_id, ord) VALUES (?, ?, ?)');
-    chunks.forEach((chunk, ord) => {
-      porter.run(chunk, id, ord);
-      trigram.run(chunk, id, ord);
-    });
-    return { sha, added: true };
-  }).immediate());
+}
+
+// Writes one source row and indexes its chunks in both tables.
+function insertSource(db, { sourceKey, kind, session, agent, tool, sha, bytes, chunks, text }) {
+  const info = db.prepare(
+    'INSERT INTO sources (source_key, kind, session, agent, tool, sha, bytes, created, body) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
+  ).run(sourceKey, kind, session, agent, tool, sha, bytes, Date.now(), text);
+  const id = Number(info.lastInsertRowid);
+  const porter = db.prepare('INSERT INTO chunks_porter (text, source_id, ord) VALUES (?, ?, ?)');
+  const trigram = db.prepare('INSERT INTO chunks_trigram (text, source_id, ord) VALUES (?, ?, ?)');
+  chunks.forEach((chunk, ord) => {
+    porter.run(chunk, id, ord);
+    trigram.run(chunk, id, ord);
+  });
+}
+
+// Removes one source with its chunks in both tables.
+function deleteSource(db, id) {
+  db.prepare('DELETE FROM chunks_porter WHERE CAST(source_id AS INTEGER) = ?').run(id);
+  db.prepare('DELETE FROM chunks_trigram WHERE CAST(source_id AS INTEGER) = ?').run(id);
+  db.prepare('DELETE FROM sources WHERE id = ?').run(id);
 }
 
 /**
@@ -434,34 +506,57 @@ function ftsQuery(query) {
   return terms.map((term) => `"${term.replaceAll('"', '""')}"`).join(' OR ');
 }
 
+// The best chunk of each source, in rank order, up to CANDIDATES_PER_TABLE sources: a long source cannot fill the pool by itself.
+function firstChunkPerSource(rows) {
+  const out = [];
+  const seen = new Set();
+  for (const row of rows) {
+    if (seen.has(row.sourceId)) continue;
+    seen.add(row.sourceId);
+    out.push(row);
+    if (out.length === CANDIDATES_PER_TABLE) break;
+  }
+  return out;
+}
+
 /**
  * Chunks matching `query`, best first. `source` keeps one kind prefix (`'tool:'`, `'run:'`, `'doc:'`); `kind` keeps one exact
  * kind (the kind of an upsert); `since` keeps the sources created at or after that time (ms); `sort` is `'rank'` (fused rank)
  * or `'recent'` (newest source first, then rank). Each hit has `sha`, `kind`, `session`, `agent`, `tool`,
- * `created` (ms), `ord` (chunk index in its source) and `text`.
+ * `created` (ms), `ord` (chunk index in its source) and `text`. `perSource` keeps one hit per source (its best chunk), so the
+ * candidates and the limit count sources, not chunks.
  */
-export function search(store, query, { limit = DEFAULT_SEARCH_LIMIT, source = null, kind = null, since = null, sort = 'rank' } = {}) {
+export function search(store, query, { limit = DEFAULT_SEARCH_LIMIT, source = null, kind = null, since = null, sort = 'rank', shas = null, perSource = false } = {}) {
   if (typeof query !== 'string') throw new TypeError('search needs a query string');
   if (!Number.isInteger(limit) || limit < 1 || limit > MAX_SEARCH_LIMIT) throw new TypeError(`limit must be 1..${MAX_SEARCH_LIMIT}`);
   if (source !== null && !SOURCE_PREFIXES.has(source)) throw new TypeError('source must be tool:, run: or doc:');
   if (kind !== null && (typeof kind !== 'string' || kind === '')) throw new TypeError('kind must be a non-empty string or null');
   if (since !== null && !Number.isFinite(since)) throw new TypeError('since must be a timestamp in milliseconds or null');
   if (sort !== 'rank' && sort !== 'recent') throw new TypeError("sort must be 'rank' or 'recent'");
+  if (typeof perSource !== 'boolean') throw new TypeError('perSource must be a boolean');
+  if (shas !== null && (!Array.isArray(shas) || shas.some((sha) => typeof sha !== 'string' || !SHA_PATTERN.test(sha)))) {
+    throw new TypeError('shas must be an array of 12-character sha prefixes or null');
+  }
   const match = ftsQuery(query);
-  if (!store || match === null) return [];
+  if (!store || match === null || shas?.length === 0) return [];
+  // The sha list is part of the SQL, so the candidates are the chunks of these sources only.
+  const shaClause = shas === null ? '' : `AND sources.sha IN (${shas.map(() => '?').join(', ')})`;
   return run(store, [], (db) => {
     const merged = new Map();
     for (const table of ['chunks_porter', 'chunks_trigram']) {
-      const rows = db.prepare(
+      const statement = db.prepare(
         `SELECT sources.sha AS sha, sources.kind AS kind, sources.session AS session, sources.agent AS agent,
            sources.tool AS tool, sources.created AS created, sources.row_key AS key, ${table}.source_id AS sourceId, ${table}.ord AS ord, ${table}.text AS text
          FROM ${table} JOIN sources ON sources.id = CAST(${table}.source_id AS INTEGER)
          WHERE ${table} MATCH ? AND (? IS NULL OR substr(sources.kind, 1, length(?)) = ?)
            AND (? IS NULL OR sources.kind = ?) AND (? IS NULL OR sources.created >= ?)
-         ORDER BY bm25(${table}) LIMIT ?`,
-      ).all(match, source, source, source, kind, kind, since, since, CANDIDATES_PER_TABLE);
+           ${shaClause}
+         ORDER BY bm25(${table})${perSource ? '' : ' LIMIT ?'}`,
+      );
+      const params = [match, source, source, source, kind, kind, since, since, ...(shas ?? [])];
+      const rows = perSource ? firstChunkPerSource(statement.iterate(...params)) : statement.all(...params, CANDIDATES_PER_TABLE);
       rows.forEach((row, index) => {
-        const key = `${row.sourceId}:${row.ord}`;
+        const key = perSource ? `${row.sourceId}` : `${row.sourceId}:${row.ord}`;
         const entry = merged.get(key) ?? { row, score: 0 };
         entry.score += 1 / (RRF_K + index + 1);
         merged.set(key, entry);
@@ -539,6 +634,29 @@ function fetchLines(row, regex, startLine, limit, contextLines) {
     next_offset: nextOffset,
     total_lines: lines.length,
   };
+}
+
+/**
+ * The newest sources of one session, newest first, at most `limit`. A null `session` matches the sources stored without one. Each
+ * has `sha`, `kind`, `tool`, `created` (ms) and `bytes` (UTF-8 size of the original). Returns [] when the index is off.
+ */
+export function listSources(store, { session = null, limit = DEFAULT_SEARCH_LIMIT } = {}) {
+  if (!Number.isInteger(limit) || limit < 1 || limit > MAX_SEARCH_LIMIT) throw new TypeError(`limit must be 1..${MAX_SEARCH_LIMIT}`);
+  if (!store) return [];
+  return run(store, [], (db) => db.prepare(
+    'SELECT sha, kind, tool, created, bytes FROM sources WHERE session IS ? ORDER BY created DESC, id DESC LIMIT ?',
+  ).all(session, limit));
+}
+
+/**
+ * Whether the store holds a source of this kind for this session (a null `session` matches the sources stored without one).
+ * False when the index is off.
+ */
+export function hasSource(store, { session = null, kind }) {
+  if (!store) return false;
+  return run(store, false, (db) => db.prepare(
+    'SELECT 1 FROM sources WHERE session IS ? AND kind = ? LIMIT 1',
+  ).get(session, kind) !== undefined);
 }
 
 /**

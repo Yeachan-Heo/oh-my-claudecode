@@ -67,7 +67,10 @@ let engine = null;
 function loadEngine() {
   if (engine) return engine;
   try {
-    engine = { Database: require('better-sqlite3'), reason: null };
+    const Database = require('better-sqlite3');
+    // require() loads the module without its native binding; the binding loads with the first database, so a probe opens one.
+    new Database(':memory:').close();
+    engine = { Database, reason: null };
   } catch (error) {
     engine = { Database: null, reason: error?.message ?? String(error) };
   }
@@ -121,9 +124,14 @@ export function openEventsFile(file, { create = true } = {}) {
   if (!create && !existsSync(file)) return null;
   mkdirSync(dirname(file), { recursive: true });
   const db = new Database(file);
-  db.pragma('journal_mode = WAL');
-  db.pragma('busy_timeout = 2000');
-  db.exec(SCHEMA);
+  try {
+    db.pragma('journal_mode = WAL');
+    db.pragma('busy_timeout = 2000');
+    db.exec(SCHEMA);
+  } catch (error) {
+    db.close();
+    throw error;
+  }
   return db;
 }
 
@@ -180,6 +188,12 @@ export function dropPendingEvents(db, session) {
   db.prepare('DELETE FROM events WHERE processed = 0 AND session = ?').run(session);
 }
 
+/** Removes the unprocessed events of a session older than PROCESSED_RETENTION_MS and returns their number. The newer ones stay queued. */
+export function dropExpiredPendingEvents(db, session, now = Date.now()) {
+  return db.prepare('DELETE FROM events WHERE processed = 0 AND session = ? AND ts < ?')
+    .run(session, now - PROCESSED_RETENTION_MS).changes;
+}
+
 /** Removes every event of a session (an off-record session). */
 export function dropSessionEvents(db, session) {
   db.prepare('DELETE FROM events WHERE session = ?').run(session);
@@ -206,6 +220,52 @@ export function callsUsed(db, session) {
 /** Counts one observer call for a session. */
 export function addCall(db, session) {
   setMetaValue(db, `calls:${session}`, String(callsUsed(db, session) + 1));
+}
+
+/** Failed observer calls of a session since its last answered call. */
+export function failuresUsed(db, session) {
+  return Number(metaValue(db, `failures:${session}`) ?? 0);
+}
+
+/** The time (ms) before which the observer makes no new call for a session after a failed one, or 0. */
+export function failureRetryAt(db, session) {
+  return Number(metaValue(db, `retry:${session}`) ?? 0);
+}
+
+/** Counts one failed observer call for a session and sets the time before which it makes no new call. */
+export function addFailure(db, session, retryAt) {
+  setMetaValue(db, `failures:${session}`, String(failuresUsed(db, session) + 1));
+  setMetaValue(db, `retry:${session}`, String(retryAt));
+}
+
+/** Clears the failed calls of a session: after an answered call, or when its events are dropped. */
+export function clearFailures(db, session) {
+  db.prepare('DELETE FROM meta WHERE key IN (?, ?)').run(`failures:${session}`, `retry:${session}`);
+}
+
+/** Records that a session has ended (the SessionEnd hook). The observer then processes its partial batch. */
+export function markSessionEnded(db, session) {
+  setMetaValue(db, `ended:${session}`, '1');
+}
+
+/** Whether the SessionEnd hook recorded the end of a session. */
+export function isSessionEnded(db, session) {
+  return metaValue(db, `ended:${session}`) !== null;
+}
+
+/** Removes the end of a session: a resumed session is live again, so the observer does not close it early. */
+export function unmarkSessionEnded(db, session) {
+  db.prepare('DELETE FROM meta WHERE key = ?').run(`ended:${session}`);
+}
+
+/** Unprocessed events of a session. */
+export function pendingCount(db, session) {
+  return Number(db.prepare('SELECT COUNT(*) AS n FROM events WHERE processed = 0 AND session = ?').get(session).n);
+}
+
+/** Time of the newest event of a session, processed or not, or 0. */
+export function lastEventTime(db, session) {
+  return Number(db.prepare('SELECT MAX(ts) AS ts FROM events WHERE session = ?').get(session).ts ?? 0);
 }
 
 /** Stores one observation and returns its id. Fields are cleaned first. */

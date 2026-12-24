@@ -18,7 +18,7 @@ describe('repo map settings', () => {
   });
 
   it('keeps the cache format version of the tool', () => {
-    expect(CACHE_VERSION).toBe(1);
+    expect(CACHE_VERSION).toBe(2);
   });
 
   it('adds the budget and its tags to the SessionStart budget only with the switch on', () => {

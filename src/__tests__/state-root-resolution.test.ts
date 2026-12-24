@@ -16,6 +16,7 @@ import { existsSync, mkdtempSync, mkdirSync, readFileSync, realpathSync, rmSync,
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { getOmcRoot, clearWorktreeCache, validateWorkingDirectory } from '../lib/worktree-paths.js';
+import { teamIdentityCwd, teamOmcRoot, teamStateRoot } from '../team/state-paths.js';
 
 const NODE = process.execPath;
 const REPO_ROOT = resolve(join(__dirname, '..', '..'));
@@ -781,5 +782,110 @@ describe('state-root inline fallback — locale independence (#4033)', () => {
     }).trim();
 
     expect(out).toBe(join(workDir, '.omc'));
+  });
+});
+
+/**
+ * A team started from a subdirectory of a repository belongs to the repository
+ * root: its identity and state root equal those of a team started from the root.
+ * Linked worktrees and foreign repositories stay separate identities. All repos
+ * are real git repositories under a temporary directory.
+ */
+describe('team state anchored at the repository root', () => {
+  const STATE_ROOT_CJS = join(REPO_ROOT, 'scripts', 'lib', 'state-root.cjs');
+  let tempDir: string;
+  let repo: string;
+  let sub: string;
+  let linked: string;
+  let foreign: string;
+  let plain: string;
+  let previousStateDir: string | undefined;
+
+  const git = (cwd: string, args: string[]): void => {
+    execFileSync('git', args, { cwd, stdio: 'pipe' });
+  };
+
+  beforeEach(() => {
+    previousStateDir = process.env.OMC_STATE_DIR;
+    delete process.env.OMC_STATE_DIR;
+    tempDir = realpathSync(mkdtempSync(join(tmpdir(), 'omc-team-anchor-')));
+    repo = join(tempDir, 'repo');
+    sub = join(repo, 'pkg', 'inner');
+    linked = join(tempDir, 'linked');
+    foreign = join(tempDir, 'foreign');
+    plain = join(tempDir, 'plain');
+    mkdirSync(sub, { recursive: true });
+    mkdirSync(foreign, { recursive: true });
+    mkdirSync(plain, { recursive: true });
+    git(repo, ['init', '-q']);
+    git(repo, ['-c', 'user.name=omc-test', '-c', 'user.email=omc-test@example.invalid', 'commit', '-q', '--allow-empty', '-m', 'init']);
+    git(repo, ['worktree', 'add', '-q', '-b', 'linked-branch', linked]);
+    git(foreign, ['init', '-q']);
+    clearWorktreeCache();
+  });
+
+  afterEach(() => {
+    if (previousStateDir === undefined) delete process.env.OMC_STATE_DIR;
+    else process.env.OMC_STATE_DIR = previousStateDir;
+    clearWorktreeCache();
+    rmSync(tempDir, { recursive: true, force: true });
+  });
+
+  it('gives a subdirectory and the root one identity and one state root', () => {
+    expect(teamIdentityCwd(sub)).toBe(realpathSync(repo));
+    expect(teamIdentityCwd(sub)).toBe(teamIdentityCwd(repo));
+    expect(teamOmcRoot(sub)).toBe(join(realpathSync(repo), '.omc'));
+    expect(teamOmcRoot(repo)).toBe(teamOmcRoot(sub));
+    expect(teamStateRoot(sub, 'alpha')).toBe(join(realpathSync(repo), '.omc', 'state', 'team', 'alpha'));
+    expect(teamStateRoot(repo, 'alpha')).toBe(teamStateRoot(sub, 'alpha'));
+  });
+
+  it('keeps linked worktrees, foreign repositories and plain directories as separate identities', () => {
+    expect(teamIdentityCwd(linked)).toBe(realpathSync(linked));
+    expect(teamIdentityCwd(linked)).not.toBe(teamIdentityCwd(repo));
+    expect(teamIdentityCwd(foreign)).toBe(realpathSync(foreign));
+    expect(teamIdentityCwd(foreign)).not.toBe(teamIdentityCwd(repo));
+    expect(teamIdentityCwd(plain)).toBe(realpathSync(plain));
+  });
+
+  it('gives a subdirectory and the root one OMC_STATE_DIR root', () => {
+    const stateDir = join(tempDir, 'central');
+    process.env.OMC_STATE_DIR = stateDir;
+    clearWorktreeCache();
+    expect(teamOmcRoot(repo).startsWith(stateDir)).toBe(true);
+    expect(teamOmcRoot(sub)).toBe(teamOmcRoot(repo));
+  });
+
+  it('state-root.cjs inline fallback resolves a subdirectory, the root and a linked worktree as the TypeScript root does', () => {
+    const extraEnv = {};
+    const program = `require(${JSON.stringify(STATE_ROOT_CJS)}).resolveOmcStateRoot(process.argv[1]).then((r) => console.log(r), (e) => { console.error(e.message); process.exit(3); });`;
+    const run = (dir: string): string => execFileSync(NODE, ['-e', program, dir], {
+      encoding: 'utf-8',
+      env: { ...buildHookEnv(), HOME: tempDir, USERPROFILE: tempDir, ...extraEnv },
+      timeout: 15000,
+    }).trim();
+    expect(run(sub)).toBe(join(realpathSync(repo), '.omc'));
+    expect(run(repo)).toBe(join(realpathSync(repo), '.omc'));
+    expect(run(linked)).toBe(join(realpathSync(linked), '.omc'));
+  });
+
+  it('state-root.cjs dist branch takes the anchor and getOmcRoot from dist/lib/worktree-paths.js', () => {
+    // The fake plugin ships its own dist/lib/worktree-paths.js, so no build is needed. The inline fallback would answer
+    // repo/.omc, so the expected value below can only come from the dist branch.
+    const plugin = join(tempDir, 'plugin');
+    const anchor = join(tempDir, 'dist-anchor');
+    mkdirSync(join(plugin, 'dist', 'lib'), { recursive: true });
+    writeFileSync(join(plugin, 'dist', 'lib', 'worktree-paths.js'), [
+      `exports.resolveSessionStateAnchor = () => ${JSON.stringify(anchor)};`,
+      "exports.getOmcRoot = (root) => require('node:path').join(root, 'omc-via-dist');",
+      '',
+    ].join('\n'));
+    const program = `require(${JSON.stringify(STATE_ROOT_CJS)}).resolveOmcStateRoot(process.argv[1]).then((r) => console.log(r), (e) => { console.error(e.message); process.exit(3); });`;
+    const out = execFileSync(NODE, ['-e', program, sub], {
+      encoding: 'utf-8',
+      env: { ...buildHookEnv(), HOME: tempDir, USERPROFILE: tempDir, CLAUDE_PLUGIN_ROOT: plugin },
+      timeout: 15000,
+    }).trim();
+    expect(out).toBe(join(anchor, 'omc-via-dist'));
   });
 });

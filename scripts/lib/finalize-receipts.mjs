@@ -2,7 +2,7 @@
 // A receipt is valid only for the commit it was produced on and only while the working tree outside the state
 // directory is clean. Each repository has its own directory, so repositories that share one state root do not
 // overwrite each other's receipts. Git calls are bounded (3 s); commands run in their own process group under a time limit.
-import { spawn, execFileSync } from 'node:child_process';
+import { spawn, spawnSync, execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { isAbsolute, join, relative, resolve } from 'node:path';
@@ -18,6 +18,21 @@ const AUTOMATIC_REVIEW_SOURCES = new Set(['advisor', 'ultragoal-checkpoint']);
 const REPOSITORY_ENV = ['GIT_DIR', 'GIT_WORK_TREE', 'GIT_INDEX_FILE', 'GIT_COMMON_DIR', 'GIT_OBJECT_DIRECTORY', 'GIT_ALTERNATE_OBJECT_DIRECTORIES', 'GIT_NAMESPACE'];
 // A finalize command name is also the receipt file name, so it must be a plain identifier.
 const COMMAND_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
+// The receipt file name is the command name plus '.json', which stays far below the name limit of common file systems.
+const COMMAND_NAME_MAX = 64;
+// The keys of one command entry. Another key is refused: a misspelt one (timeoutsec) would otherwise be ignored without a word.
+const COMMAND_KEYS = ['name', 'run', 'lane', 'timeoutSec'];
+// setTimeout takes at most 2147483647 milliseconds; a larger time limit would fire at once, so it is refused.
+const MAX_TIMEOUT_SEC = 2147483;
+// The validation lanes of src/ultragoal/validation-policy.ts (VALIDATION_LANES, a test checks they are equal); a command names one in `lane`.
+export const FINALIZE_LANES = ['unit', 'types-lint', 'qa', 'code-review', 'architect-review'];
+// A signal that ends a finalize run: the command's process group is killed first, and the run rejects with no receipt.
+const RUN_SIGNALS = ['SIGINT', 'SIGTERM', 'SIGHUP'];
+
+/** The digest of a command's run text. A receipt names the text it ran, so an edited command does not keep an earlier pass. */
+export function commandRunHash(run) {
+  return createHash('sha256').update(run).digest('hex');
+}
 
 /** The environment of a child process of the finalize gate: the process environment without the repository variables. */
 export function childEnv(extra = {}) {
@@ -56,9 +71,31 @@ export function gitBranch(cwd) {
   return git(cwd, ['symbolic-ref', '-q', '--short', 'HEAD'])?.trim() || null;
 }
 
+/**
+ * True when base..head holds at least one commit and those commits change at least one path. A base that is not a commit, is the head commit itself,
+ * or is not a plain ref name gives false: a review of such a range reviews no committed change.
+ */
+export function hasCommittedChange(cwd, base, head) {
+  if (typeof base !== 'string' || base === '' || base.startsWith('-')) return false;
+  const baseCommit = git(cwd, ['rev-parse', '--verify', '-q', `${base}^{commit}`])?.trim();
+  if (!baseCommit || baseCommit === head) return false;
+  const commits = git(cwd, ['rev-list', '--count', `${baseCommit}..${head}`])?.trim();
+  if (!commits || commits === '0') return false;
+  const changed = git(cwd, ['diff', '--name-only', baseCommit, head]);
+  return changed !== null && changed.trim() !== '';
+}
+
+/**
+ * A path relative to the repository top-level, as a git pathspec. git reads forward slashes on every platform, while
+ * path.relative returns backslashes on Windows; a backslash is never a separator in a pathspec.
+ */
+export function pathspecOf(relativePath) {
+  return relativePath.replace(/\\/g, '/');
+}
+
 function treeClean(top, omcRoot) {
   const rel = relative(top, omcRoot);
-  const exclude = rel && !rel.startsWith('..') && !isAbsolute(rel) ? [`:(exclude)${rel}`] : [];
+  const exclude = rel && !rel.startsWith('..') && !isAbsolute(rel) ? [`:(exclude)${pathspecOf(rel)}`] : [];
   const status = git(top, ['status', '--porcelain', '--untracked-files=all', '--', '.', ...exclude]);
   return status !== null && status.trim() === '';
 }
@@ -153,11 +190,17 @@ function entryProblem(command, index) {
   if (typeof command.name !== 'string' || !COMMAND_NAME_RE.test(command.name)) {
     return `${label} has a name that is not a plain identifier (letters, digits, dot, underscore, dash; starting with a letter or digit)`;
   }
+  if (command.name.length > COMMAND_NAME_MAX) return `finalize command ${command.name} has a name longer than ${COMMAND_NAME_MAX} characters`;
   if (typeof command.run !== 'string' || command.run.trim() === '') return `finalize command ${command.name} needs a non-empty run`;
   if (command.lane != null && typeof command.lane !== 'string') return `finalize command ${command.name} has a lane that is not a string`;
-  if (command.timeoutSec != null && !(typeof command.timeoutSec === 'number' && command.timeoutSec > 0)) {
-    return `finalize command ${command.name} has a timeoutSec that is not a positive number`;
+  if (command.lane != null && !FINALIZE_LANES.includes(command.lane)) {
+    return `finalize command ${command.name} has a lane that is not one of ${FINALIZE_LANES.join(', ')}`;
   }
+  if (command.timeoutSec != null && !(typeof command.timeoutSec === 'number' && command.timeoutSec > 0 && command.timeoutSec <= MAX_TIMEOUT_SEC)) {
+    return `finalize command ${command.name} has a timeoutSec that is not a positive number of at most ${MAX_TIMEOUT_SEC} seconds`;
+  }
+  const unknown = Object.keys(command).find((key) => !COMMAND_KEYS.includes(key));
+  if (unknown !== undefined) return `finalize command ${command.name} has an unknown key ${JSON.stringify(unknown)}; its keys are ${COMMAND_KEYS.join(', ')}`;
   return null;
 }
 
@@ -184,25 +227,31 @@ export function commandProblems(commands) {
  * Records a receipt for a finalize command that a verified CI run passed on this commit. No command runs here; the
  * receipt names the CI run in `runId`.
  */
-export function recordCiReceipt(dir, { name, lane, head, runId }) {
-  const receipt = { name, lane: lane ?? null, head, exitCode: 0, timedOut: false, at: new Date().toISOString(), source: 'ci-evidence', runId };
+export function recordCiReceipt(dir, { name, lane, run, head, runId }) {
+  const receipt = { name, lane: lane ?? null, head, runSha256: commandRunHash(run), exitCode: 0, timedOut: false, at: new Date().toISOString(), source: 'ci-evidence', runId };
   writeReceipt(dir, receipt);
   return receipt;
 }
 
 /**
- * A receipt is valid when its command passed on the commit of `state` (see repoState) and the working tree is clean.
- * `state` is read once per evaluation, so the checks of several commands share the same git calls.
+ * A receipt is valid when its command, with the same run text, passed on the commit of `state` (see repoState) and the working
+ * tree is clean. `state` is read once per evaluation, so the checks of several commands share the same git calls.
  */
-export function isReceiptValid(receipt, state) {
-  if (!receipt || receipt.timedOut || receipt.exitCode !== 0) return false;
+export function isReceiptValid(receipt, state, command) {
+  if (!receipt || receipt.changed || receipt.timedOut || receipt.exitCode !== 0) return false;
+  if (receipt.runSha256 !== commandRunHash(command.run)) return false;
   return state.head !== null && receipt.head === state.head && state.clean;
 }
 
+// Kills the command's process tree: on Windows taskkill /T ends the children with the shell, on POSIX the group leads it.
 function killGroup(child) {
+  if (!child.pid) return;
+  if (process.platform === 'win32') {
+    spawnSync('taskkill', ['/PID', String(child.pid), '/T', '/F'], { stdio: 'ignore', windowsHide: true });
+    return;
+  }
   try {
-    if (process.platform === 'win32') child.kill('SIGKILL');
-    else process.kill(-child.pid, 'SIGKILL');
+    process.kill(-child.pid, 'SIGKILL');
   } catch {
     // The group already exited.
   }
@@ -210,29 +259,55 @@ function killGroup(child) {
 
 /**
  * Runs one finalize command with `bash -lc` in its own process group (on Windows, the shell alone). On the time limit the
- * group is killed and the receipt records `timedOut`. The receipt is written in both cases and returned.
+ * group is killed and the receipt records `timedOut`. A command that moved HEAD or made the clean working tree dirty records
+ * `changed` ('head' or 'tree'): its receipt is never valid, because it names a commit the command did not leave behind.
+ * The receipt is written in both cases and returned. A signal (SIGINT, SIGTERM, SIGHUP) kills the group and rejects: no receipt is written.
  */
 export function runCheck(command, { cwd, omcRoot }) {
   const problem = entryProblem(command, 0);
   if (problem) return Promise.reject(new Error(problem));
   const state = repoState(cwd, omcRoot);
   const timeoutMs = Math.round((command.timeoutSec ?? DEFAULT_TIMEOUT_SEC) * 1000);
-  return new Promise((done) => {
+  return new Promise((done, reject) => {
     let timedOut = false;
     let settled = false;
+    let interrupted = null;
+    const fail = (error) => reject(new Error(`could not write the receipt of ${command.name}: ${error instanceof Error ? error.message : String(error)}`));
+    // The receipt of an earlier run is removed before the command starts, so that a run whose receipt cannot be written
+    // leaves no earlier pass behind. A failure here stops the run before the command is spawned.
+    try {
+      rmSync(join(state.dir, 'receipts', `${command.name}.json`), { force: true });
+    } catch (error) {
+      fail(error);
+      return;
+    }
     const finish = (exitCode) => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
+      release();
+      if (interrupted) {
+        reject(new Error(`${command.name} was interrupted by ${interrupted}: its process group was killed and no receipt was written`));
+        return;
+      }
+      const after = repoState(cwd, omcRoot);
+      const changed = after.head !== state.head ? 'head' : state.clean && !after.clean ? 'tree' : null;
       const receipt = {
         name: command.name,
         lane: command.lane ?? null,
         head: state.head,
         exitCode,
         timedOut,
+        changed,
+        runSha256: commandRunHash(command.run),
         at: new Date().toISOString(),
       };
-      writeReceipt(state.dir, receipt);
+      try {
+        writeReceipt(state.dir, receipt);
+      } catch (error) {
+        fail(error);
+        return;
+      }
       done(receipt);
     };
     const child = spawn('bash', ['-lc', command.run], {
@@ -242,6 +317,15 @@ export function runCheck(command, { cwd, omcRoot }) {
       stdio: 'ignore',
       env: childEnv(),
     });
+    // A signal ends the run: the group of the command is killed, and the run rejects (see finish).
+    const onSignal = new Map(RUN_SIGNALS.map((signal) => [signal, () => {
+      interrupted = signal;
+      killGroup(child);
+    }]));
+    for (const [signal, handler] of onSignal) process.on(signal, handler);
+    const release = () => {
+      for (const [signal, handler] of onSignal) process.off(signal, handler);
+    };
     const timer = setTimeout(() => {
       timedOut = true;
       killGroup(child);
