@@ -1361,6 +1361,22 @@ omc docs export notes.md --to pdf --out out/notes.pdf --force
 - PDF needs `typst` (preferred) or `xelatex` on `PATH`; a missing tool exits `2` and names what to install
 - An existing output is not replaced without `--force` (exit `1`); a path that resolves outside the working directory and the `--out` directory is refused
 
+### Named chat tasks (OMC_CHAT_SESSIONS)
+
+Off by default. With `OMC_CHAT_SESSIONS=1` and `OMC_REPLY_ROUTES=1`, a chat route (`routes` in the reply listener configuration, each with `platform`, `chat`, `allowFrom` and `target.pane` or `target.session`) can run named tasks. A task is a tmux window running `omc launch`. A sender keeps up to 8 active tasks per chat.
+Converts a Markdown file with a local `pandoc`. The `doc-delivery` skill runs it after the user confirms the text. Before it, the skill runs `skills/doc-delivery/scripts/document-renderer.mjs` to choose a renderer from the skills advertised in the session, a saved choice in `.omc/document-renderers.json` or `--config`, or this command; it never runs or installs a renderer.
+
+Chat commands (only from a sender in `allowFrom`):
+
+- `/sessions` lists the active tasks and marks the selected one with `*`.
+- `/session new <name> [--worktree]` starts a task in the directory of the route's pane. `--worktree` makes a git worktree for it first, so the name must contain a letter.
+- `/session use <name>` selects the task that receives the texts sent without a reply.
+- `/session current` shows the selected task. `/session cancel` sends Escape to it.
+- `/session close [name]` stops routing to the task. Its pane keeps running; close it in tmux.
+- `/approve [name]` and `/deny [name]` answer the pending approval of the selected or the named task.
+
+A task remembers the tmux server (pid and start time) and the pane it runs in. When that pane is gone (its window was closed, or tmux was restarted), the sender gets a reply, the task is closed, and the text is not sent. A text sent before a command reaches the task that was selected when the text was sent. Tasks are stored in `chat-tasks.json` in the global OMC state root.
+
 ### `omc gui install`
 
 Add the `qwen-cua-driver` MCP server for desktop control. Off by default: it needs `OMC_COMPUTER=1` and exits `1` without it.

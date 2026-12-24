@@ -56,6 +56,8 @@ let turnRecorded = false;
 // The Stop input of this run, once it is read. Declared here, not beside recordTurnEnd(): the skip path and the safety timer
 // call writeSafeContinue(), which reads it through recordTurnEnd(), before the module reaches a later declaration (TDZ ReferenceError).
 let stopInput = null;
+// The channel stream module, loaded only when OMC_CHANNEL_STREAM is set (it reads dist/ at load time).
+let channelStreamRows = null;
 // Below the 20 s hooks.json timeout minus the run.cjs cushion (1.5 s on Windows), so that the
 // Jev requests and the bridge delegation of one Stop event are not cut by this watchdog.
 const DEFAULT_SAFETY_TIMEOUT_MS = 18000;
@@ -2027,8 +2029,6 @@ const wholeTexts = [];
 // here, so every release path records it, not only the last one. A block never ends the turn. turnEnds: false is for the releases
 // that leave the turn open (owned async work still running, the Stop background wait). Before stopInput is read (skip path, safety timer during
 // module load) it is null, so nothing is recorded and no ReferenceError is thrown.
-// The channel stream module, loaded only when OMC_CHANNEL_STREAM is set (it reads dist/ at load time).
-let channelStreamRows = null;
 /** Channel stream end row (OMC_CHANNEL_STREAM): every exit that lets the turn end writes it, so the reply daemon settles the draft. */
 function recordChannelStopRow() {
   try {

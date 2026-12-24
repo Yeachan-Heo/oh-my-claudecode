@@ -209,14 +209,22 @@ interface PendingBatch {
 
 /**
  * Drops repeated messages and debounces the texts of one sender in one conversation. A text that starts with "/"
- * is a command: it is not debounced. Time comes from the injected clock, so tests drive it.
+ * is a command: it is not debounced, and with `slashKeepsOrder` the texts of its sender that still wait go out first.
+ * Time comes from the injected clock, so tests drive it.
  */
 export class InboundBatcher {
   private readonly seen = new Map<string, number>();
   private readonly pending = new Map<string, PendingBatch>();
   private readonly immediate: PendingBatch[] = [];
 
-  constructor(private readonly options: { debounceMs: number; now: () => number }) {}
+  constructor(
+    private readonly options: {
+      debounceMs: number;
+      now: () => number;
+      /** Whether a command keeps its place after the sender's earlier texts (named chat tasks on). */
+      slashKeepsOrder?: () => boolean;
+    },
+  ) {}
 
   /** Number of remembered message ids. */
   get dedupSize(): number {
@@ -230,12 +238,19 @@ export class InboundBatcher {
       return false;
     }
 
+    const key = `${match.key}|${message.senderId}`;
     if (message.text.startsWith("/")) {
+      // A command runs after the texts this sender sent before it. Those texts are due now, so they reach the task
+      // that was selected when they were sent.
+      const waiting = this.options.slashKeepsOrder?.() ? this.pending.get(key) : undefined;
+      if (waiting) {
+        this.pending.delete(key);
+        this.immediate.push(waiting);
+      }
       this.immediate.push({ match, messages: [message], dueAt: now });
       return true;
     }
 
-    const key = `${match.key}|${message.senderId}`;
     const batch = this.pending.get(key);
     if (batch) {
       batch.match = match;

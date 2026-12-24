@@ -1591,13 +1591,13 @@ The file must start with the SQLite header. The engine is `node:sqlite` when the
 
 ## GitHub
 
-Opt-in group `github`, see [Enabling Tool Groups](#enabling-tool-groups). It reads GitHub issues, pull requests and pull request diffs through the `gh` CLI, and keeps the views for a while.
+Opt-in group `github`, see [Enabling Tool Groups](#enabling-tool-groups). It reads GitHub issues, pull requests and pull request diffs through the `gh` CLI, keeps the views for a while, and writes to GitHub as a named identity.
 
-### Tool
+### Tools
 
 #### `github_view`
 
-Reads an issue (`kind: "issue"`), a pull request (`kind: "pr"`) or the diff of a pull request (`kind: "pr-diff"`). `repo` is `owner/name` or `host/owner/name`; without it, the repository of the working directory is used, including its host. With `comments: true`, an issue or a pull request also brings its comments, and a pull request its inline review comments (set `inlineComments: false` to skip the inline review comment fetch when they are read separately). `refresh: true` skips the stored view.
+Reads an issue (`kind: "issue"`), a pull request (`kind: "pr"`) or the diff of a pull request (`kind: "pr-diff"`). `repo` is `owner/name` or `host/owner/name`; without it, the repository is the one of the working directory. With the caller's login, gh picks it as its own default (`gh repo set-default`) sets it, with its host. Under a `githubIdentity` profile, the `origin` remote of the directory names it, so in a fork the fork is read. An `origin` with userinfo (`bot@` or `token@`) is read without that userinfo. With `comments: true`, an issue or a pull request also brings its comments, and a pull request its inline review comments (set `inlineComments: false` to skip the inline review comment fetch when they are read separately). `refresh: true` skips the stored view.
 
 The first line of the result says whether the view was fetched now (`Fetched live`), read from memory (`Cached: <age>`), or read from memory and refreshed in the background (`refreshing in background`). The rest is GitHub text, framed as untrusted data, and is cut to 40 KB.
 
@@ -1609,6 +1609,36 @@ Views are stored as files with mode `0600` in `github-cache/` under `CLAUDE_PLUG
 |----------|---------|-------------|
 | `OMC_GITHUB_CACHE_SOFT_TTL_SEC` | `300` | Seconds a stored view is returned without a refresh. An older view is returned and refreshed in the background. Also used for `gitlab_view`. |
 | `OMC_GITHUB_CACHE_HARD_TTL_SEC` | `604800` | Seconds after which a stored view is not used any more; the next read fetches it again, and the sweep removes it (at most once an hour). Also used for `gitlab_view`. |
+| `OMC_GITHUB_BOT_TOKEN` | unset | Token of a `pat` profile. Read from the environment, or from the secrets helper when `OMC_SECRETS_HELPER=1`. Never printed. |
+| `OMC_GITHUB_APP_PRIVATE_KEY` | unset | PEM private key of an `app-installation` profile's GitHub App. Same sources as the bot token. Never printed. |
+
+### Identity
+
+By default the github tools run `gh` with the caller's login. Name an identity in the `githubIdentity` key of `.omc-config.json` and they run as that profile instead. The profile has a private gh configuration directory, `<config dir>/.omc/gh/<profileId>`, so the caller's `gh auth` is not read or changed.
+
+```json
+{ "githubIdentity": { "profileId": "bot", "kind": "pat", "gitAuthor": { "name": "OMC Bot", "email": "bot@example.com" } } }
+```
+
+| `kind` | Credential | Writes |
+|--------|------------|--------|
+| `pat` | Token in `OMC_GITHUB_BOT_TOKEN` | yes |
+| `oauth` | `gh auth login` into the profile directory, for github.com only | yes |
+| `app-installation` | GitHub App private key in `OMC_GITHUB_APP_PRIVATE_KEY`, `appId`, `installationId`, `permissions`, optional `apiBaseUrl` | no, reads only |
+
+A profile reads only its own host. `pat` and `oauth` read github.com, and a `repo` on another host is refused before any token is read; `app-installation` reads the host of its `apiBaseUrl`. Under a profile gh runs with `GH_HOST` set to that host, whatever the caller's environment sets.
+
+An `app-installation` read mints an installation token that names only the repository being read and the configured `permissions`. The reply is refused (`installation-mismatch`, `permissions-mismatch`) unless it names exactly that repository (letter case aside) and grants no more than was asked, GitHub's own `metadata: read` aside. The token is minted for each fetch and never stored; a stored view is read without one. `apiBaseUrl` defaults to `https://api.github.com`. `apiBaseUrl` must be `https`, because gh does not read over `http`: a profile with another scheme does not load. For a GitHub Enterprise host, gh runs with `GH_HOST` set to the host and port of `apiBaseUrl`, and the token in `GH_ENTERPRISE_TOKEN`; `GH_TOKEN` serves github.com and *.ghe.com.
+
+Without a profile, `github_publish` refuses to write, so nothing is written as the caller's own login.
+
+#### `github_publish`
+
+Opt-in group `github-write`: registered only when `OMC_ENABLE_TOOLS` names `github-write`, so enabling the `github` group for reads does not enable writes. Writes as the profile on the repository of the session's working directory, read from its `origin` remote. The input has no repository field. `action` is one of `create_issue`, `create_comment`, `add_assignee`, `edit`, `ready`, `merge`, `close`, `request_review` and `inspect_pr`; each takes the fields of its own kind, and an unknown field is an error. `merge` takes `expectedHeadCommit` and writes only when the pull request head is that commit (`head-moved` otherwise), and gh is told to match the head too. `add_assignee` checks the head the same way, as a best-effort check: a push between the check and the write is not caught. `edit`, `ready`, `close` and `request_review` on a pull request have no head check. `merge` takes `method`: `merge`, `squash` or `rebase`. An `app-installation` profile is refused with `app-read-only`.
+
+#### `github_identity_status`
+
+Shows the profile, its kind, its gh configuration directory and the repository of the working directory. It shows whether the bot token is set, never its value.
 
 ---
 
@@ -1681,6 +1711,8 @@ Deletes the objects that an artifact's receipt lists, then the receipt. Data the
 ```
 artifact_delete(id="demo")
 ```
+
+---
 
 ## Conflict
 
@@ -1954,6 +1986,65 @@ A persona names a voice and model per provider. It is read from `voice.personas`
 
 ---
 
+## Secrets (opt-in group `secrets`)
+
+Secrets kept outside the conversation. The agent asks for a secret by name; the person types the value on a terminal with `omc secret set NAME`, which does not echo it. The agent gets metadata only. The group is off by default: set `OMC_ENABLE_TOOLS=secrets` to enable the tools and the `omc secret` commands, and the hook substitution. The store is `~/.omc/secrets/store.json` (or `$OMC_HOME/secrets/store.json`), mode 0600 in a 0700 directory, written atomically.
+
+No tool here takes or returns a value.
+
+#### `secret_request`
+
+Ask for a secret by `name` with a one-line `reason` and optional `allowedHosts`. Replies `pending` with the command the person runs (`omc secret set NAME`, with each allowed host as `--host HOST`), or `stored` with the metadata when the value is already there. The `reason` is one line of at most 500 characters. The person sees the pending request, with its hosts and reason, in `omc secret list`; the store keeps the newest 32 requests.
+
+#### `secret_list`
+
+List the stored secrets: name, kind, allowed hosts and update time.
+
+#### `secret_delete`
+
+Delete a stored secret by `name`.
+
+A subagent cannot call `secret_request`: the PreToolUse hook refuses it while the group is enabled. Name validation: `^[A-Z][A-Z0-9_]{1,63}$`.
+
+CLI: `omc secret set NAME [--kind protected|env] [--host HOST]... [--value-file FILE]`, `omc secret list` (stored secrets and pending requests), `omc secret delete NAME`. `set` reads the value from the terminal unless `--value-file` is given. `protected` is the default kind.
+
+### 1Password items
+
+CLI: `omc secret op NAME --ref op://VAULT/ITEM/FIELD --policy auto|approve|deny [--grant-ttl-hours N] [--host HOST]...`, `omc secret approve NAME`, `omc secrets audit --op`. The store keeps the reference and the policy, not the value. The hook substitutes the marker as for an env secret, but the policy decides first: `auto` items are used, `approve` items only under a grant that the person gives on a terminal with `omc secret approve NAME` (the grant lasts `--grant-ttl-hours`, default 1), and `deny` items never. The value is read with `op read` when the command runs, through a service account token in `secrets/op-token` of the secrets directory (`~/.omc/secrets`, or `$OMC_HOME/secrets`), mode 0600 or narrower. The command reads the value before it starts: when the read fails, the command does not run. A reference may contain spaces in its vault, item or field names. The output of a command that used an item is masked with its value, which the PostToolUse hook reads again in memory for that purpose (audited as `read`, reason `output masking`); when that read fails, the output is not masked for that item and a notice names it. Each decision is written to `audit.sqlite` next to the store (table `secret_audit`: time, name, decision, reason; never a value or a reference). The read itself is audited before its value is printed: when that row cannot be written, no value leaves. The `allow` row is written when the command is rewritten, before the person's approval, so it records that the policy allowed the use, not that the read happened; the read has its own row (`read` or `read-failed`). Output masking covers stored values only, so a 1Password value is not masked in tool output: a command whose output can echo the value (for example `curl -v` with the value in a header) puts it in the transcript, so use an op item only in commands whose output does not carry the request. The owner probe `node scripts/op-probe.mjs op://VAULT/ITEM/FIELD` runs one real read and prints only its status and length; the tests use a fake `op`.
+
+Notification secrets can come from 1Password as well: `secrets.op` in `.omc-config.json` maps a variable name (the same names as `secrets.command`) to an `op://` reference. It is read only while `OMC_SECRETS_OP=1`, and values are read again after 300 s; a failed read is tried again after 5 s. `helperTimeoutSeconds` (default 3) limits one helper run: the command and all reads together. Hooks cap it at 1 s; the GitHub tools and `omc factory listen` use it alone. In a hook, a name that the cap runs out before is not read in that call, and the next hook starts again in configuration order, because the order is kept only in the process. A successful `command` run is kept for the process, and a failed one is tried again after 5 s. Stopping a read does not run `command` again. `omc secrets check --helper` lists each name with its status.
+
+### Kinds
+
+- `env`: a plain value. The hook replaces `{{omc-secret:NAME}}` in a Bash command with `${OMC_SECRET_NAME}`, quoted where the marker stands bare, and reads the value before the command: `OMC_SECRET_NAME="$(omc secret get NAME --nonce N)" && { ... }`. A failed read stops the command. The nonce is one use and valid for ten minutes, the time a person may take to approve the command. A command the model writes with `omc secret get` or `omc secret proxy` (not `omc secret proxy doctor`) is refused: the model writes the marker, and the hook writes both commands. The host check reads the text of the command: every `http(s)://host` in it must be in `allowedHosts`, and at least one must be there. It is a guard, not a sandbox.
+- `protected`: the command runs as `omc secret proxy --names NAME -- bash -c '<command>'`. The command sees `NAME=__omc_secret_NAME__`, never the value. `omc secret proxy` starts an egress proxy on `127.0.0.1` for that one command. The proxy ends TLS with a leaf certificate from a local CA in `~/.omc/secrets/ca/` (made with `openssl`), and puts the value into headers and bodies only for a host in `allowedHosts`. A request that carries the placeholder for another host, or for any host over plain `http` that is not loopback, gets 403; a request without the placeholder passes unchanged. The value goes to an allowed host on any of its ports. The proxy verifies the upstream against the system CA bundle and the file that `NODE_EXTRA_CA_CERTS` names in the environment of `omc` (not the one the command gets); an unreadable file is reported and skipped. A certificate is made for a host name of letters, digits, `_`, `.` and `-` up to 253 characters, and a trailing dot is dropped before the check against `allowedHosts`, so `host.` is judged as `host`. The proxy takes a random credential for each run: `HTTP_PROXY` and `HTTPS_PROXY` carry it (`http://omc:TOKEN@127.0.0.1:PORT`), and a request without it gets 407, on CONNECT and as an absolute URL. A header value with a line break or a character outside Latin-1 gets 502 and no value is sent. Each decision is one row in `~/.omc/secrets/egress.jsonl` with names and hosts, never a value. The command's environment trusts the CA through `SSL_CERT_FILE`, `CURL_CA_BUNDLE`, `REQUESTS_CA_BUNDLE` and `NODE_EXTRA_CA_CERTS`.
+
+`omc secret proxy doctor` checks `openssl`, the CA certificate, the system CA bundle and the parent proxy variables (`HTTPS_PROXY`, `HTTP_PROXY`, `ALL_PROXY` and their lowercase forms). The proxy refuses to start while one of them is set: run Claude Code without these variables, or store the secret with `--kind env`. Protected secrets need openssl and a system CA bundle; `env` secrets need neither. Protected secrets are supported on Linux and macOS only: the bundle is looked up in the usual Unix places, so on Windows `omc secret proxy` stops with `no system CA bundle found`.
+
+The proxy connects to the upstream itself and cannot pass through a parent proxy. When `HTTPS_PROXY`, `https_proxy`, `HTTP_PROXY` or `http_proxy` is set in the shell, `omc secret proxy` refuses to start and names the variable; unset it in that shell and run the command again. An absolute `https://` URL sent to the proxy without CONNECT goes over TLS, verified against the system CA bundle like a tunnel, so a server with an untrusted certificate gets 502. Each secret takes at most 32 allowed hosts.
+
+Substitution covers headers and bodies only. A placeholder in a URL path or query, or inside an encoded value such as a Basic-auth header, is sent as the placeholder text and the request fails at the server.
+
+Limits: a Bash command with a marker asks the person before it runs (the decision shows the command as written), in every permission mode. For a `protected` secret the command that Claude Code checks against its permission rules is the wrapped one (`omc secret proxy ... -- bash -c ...`), so a deny rule written for the original text does not match it; the question shows the original, and the person decides. A service that echoes a request header back returns the value in its response, and the command's output then carries it. Markers run in Claude Code only: Codex refuses a command with a marker. A marker inside single quotes is refused, and so is a marker whose name is not in capitals. The file tools (Read, Grep, Glob, Edit, Write) and Bash commands that name the secrets directory or its `store.json` cannot reach the store. A Grep or Glob whose search root contains the store, such as one run in the home directory, is refused: search a narrower directory. This is a guard, not a sandbox: a command can still reach the file by indirection. `protected` values stay out of the command's process only while the command goes through the proxy.
+
+Limits of a wrapped command: it runs as `bash -c` in a child of `omc secret proxy`, not in the session's shell, so `cd`, `export`, functions and aliases from earlier Bash calls are not there, and a `cd` or `export` made in the wrapped command is lost when it ends. The proxy keeps each request body in memory up to 16 MiB; a larger request of a wrapped command gets 413 with that reason, whatever its host and placeholder, because every HTTP(S) request of the command goes through the proxy.
+
+### Masking
+
+While the group is on, the value of every stored secret (a 1Password item's value is read again for this, see 1Password items) and its base64, base64url, hex, URL-encoded and JSON-escaped forms are replaced with `[REDACTED]` in the output of tools (PostToolUse). Values shorter than four characters are not masked. `OMC_REDACT_TOOL_OUTPUT=1` adds the credential patterns on top. Not masked: the output of a failed Bash call (PostToolUseFailure), and encodings other than those listed, such as a value inside a larger base64 text. When a value that the command used cannot be read to mask it (a 1Password read that fails, or a store that cannot be read), the whole output of that command is replaced by a notice that names the item or the store and the reason, and no value is shown. The 1Password reads of one command share one budget: 4 s in PostToolUse and 1.5 s in PostToolUseFailure, whose hook timeout in `hooks/hooks.json` is 3 s; an item whose read starts after the budget is spent counts as unread. A 1Password value is masked only in the output of the command that names its item (`omc secret get NAME --nonce` or a `{{omc-secret:NAME}}` marker); a later tool result, such as a file that command wrote or the output of a background task, is not masked with it.
+
+### Owner probe
+
+`OMC_SECRETS_PROBE=1` makes the standalone server record the capabilities that the client declares at initialize, in `~/.omc/state/secret-probe.json`. `node scripts/secret-probe.mjs capabilities` prints the record. `node scripts/secret-probe.mjs transcript FILE VALUE` counts how often a probe value appears in a session transcript. The probe needs a logged-in Claude Code session and is run by the owner.
+
+## Loopback tool invoke (`omc tools serve`)
+
+`omc tools serve` serves `POST /tools/invoke` on `127.0.0.1` (`--port`, default 8765). `omc tools call NAME --args '{...}'` runs one tool through the same policy and prints the response envelope. Nothing runs until one of the two commands is started. The server needs a token of at least 24 characters in `OMC_TOOLS_HTTP_TOKEN`, sent as `Authorization: Bearer`. A request with an `Origin` header, or with a `Host` that is not loopback, gets 403; ten failed token attempts in a minute answer 429 until the minute passes; a body over 1 MiB gets 413.
+
+A tool runs when it is read-only and outside the opt-in and desktop groups, or when `OMC_TOOLS_HTTP_ALLOW` names it (comma-separated). A tool of an opt-in group or of the desktop group needs its allow entry even when it is read-only. `python_repl` and the secrets group are never reachable here, and a tool whose group is off in `OMC_DISABLE_TOOLS` answers 404.
+
+`idempotencyKey` replays the stored result of an idempotent tool for five minutes, for the same tool, the same arguments and the same key. An error result is not stored, and at most 256 results are kept. A `sessionId` is refused: the endpoint runs in the session of the server. `omc tools call` exits 1 when the policy refuses the call or the tool answers an error result.
+
 ## Remote Tasks
 
 Runs a task on another host that runs OMC, through ssh. Registered only when `OMC_ENABLE_TOOLS` names `remote`. The host is a name from the ssh registry (see [SSH](#ssh)).
@@ -2176,61 +2267,6 @@ The results are framed as untrusted text, because transcripts can hold content f
 
 ---
 
-## Secrets (opt-in group `secrets`)
-
-Secrets kept outside the conversation. The agent asks for a secret by name; the person types the value on a terminal with `omc secret set NAME`, which does not echo it. The agent gets metadata only. The group is off by default: set `OMC_ENABLE_TOOLS=secrets` to enable the tools and the `omc secret` commands, and the hook substitution. The store is `~/.omc/secrets/store.json` (or `$OMC_HOME/secrets/store.json`), mode 0600 in a 0700 directory, written atomically.
-
-No tool here takes or returns a value.
-
-#### `secret_request`
-
-Ask for a secret by `name` with a one-line `reason` and optional `allowedHosts`. Replies `pending` with the command the person runs (`omc secret set NAME`, with each allowed host as `--host HOST`), or `stored` with the metadata when the value is already there. The `reason` is one line of at most 500 characters. The person sees the pending request, with its hosts and reason, in `omc secret list`; the store keeps the newest 32 requests.
-
-#### `secret_list`
-
-List the stored secrets: name, kind, allowed hosts and update time.
-
-#### `secret_delete`
-
-Delete a stored secret by `name`.
-
-A subagent cannot call `secret_request`: the PreToolUse hook refuses it while the group is enabled. Name validation: `^[A-Z][A-Z0-9_]{1,63}$`.
-
-CLI: `omc secret set NAME [--kind protected|env] [--host HOST]... [--value-file FILE]`, `omc secret list` (stored secrets and pending requests), `omc secret delete NAME`. `set` reads the value from the terminal unless `--value-file` is given. `protected` is the default kind.
-
-### Kinds
-
-- `env`: a plain value. The hook replaces `{{omc-secret:NAME}}` in a Bash command with `$(omc secret get NAME --nonce N)` inside double quotes, and with `"$(omc secret get NAME --nonce N)"` where the marker stands bare. The nonce is one use and valid for ten minutes, the time a person may take to approve the command. A command the model writes with `omc secret get` or `omc secret proxy` (not `omc secret proxy doctor`) is refused: the model writes the marker, and the hook writes both commands. The host check reads the text of the command: every `http(s)://host` in it must be in `allowedHosts`, and at least one must be there. It is a guard, not a sandbox.
-- `protected`: the command runs as `omc secret proxy --names NAME -- bash -c '<command>'`. The command sees `NAME=__omc_secret_NAME__`, never the value. `omc secret proxy` starts an egress proxy on `127.0.0.1` for that one command. The proxy ends TLS with a leaf certificate from a local CA in `~/.omc/secrets/ca/` (made with `openssl`), and puts the value into headers and bodies only for a host in `allowedHosts`. A request that carries the placeholder for another host, or for any host over plain `http` that is not loopback, gets 403; a request without the placeholder passes unchanged. The value goes to an allowed host on any of its ports. The proxy verifies the upstream against the system CA bundle and the file that `NODE_EXTRA_CA_CERTS` names in the environment of `omc` (not the one the command gets); an unreadable file is reported and skipped. A certificate is made for a host name of letters, digits, `_`, `.` and `-` up to 253 characters, and a trailing dot is dropped before the check against `allowedHosts`, so `host.` is judged as `host`. The proxy takes a random credential for each run: `HTTP_PROXY` and `HTTPS_PROXY` carry it (`http://omc:TOKEN@127.0.0.1:PORT`), and a request without it gets 407, on CONNECT and as an absolute URL. A header value with a line break or a character outside Latin-1 gets 502 and no value is sent. Each decision is one row in `~/.omc/secrets/egress.jsonl` with names and hosts, never a value. The command's environment trusts the CA through `SSL_CERT_FILE`, `CURL_CA_BUNDLE`, `REQUESTS_CA_BUNDLE` and `NODE_EXTRA_CA_CERTS`.
-
-`omc secret proxy doctor` checks `openssl`, the CA certificate, the system CA bundle and the parent proxy variables (`HTTPS_PROXY`, `HTTP_PROXY`, `ALL_PROXY` and their lowercase forms). The proxy refuses to start while one of them is set: run Claude Code without these variables, or store the secret with `--kind env`. Protected secrets need openssl and a system CA bundle; `env` secrets need neither. Protected secrets are supported on Linux and macOS only: the bundle is looked up in the usual Unix places, so on Windows `omc secret proxy` stops with `no system CA bundle found`.
-
-The proxy connects to the upstream itself and cannot pass through a parent proxy. When `HTTPS_PROXY`, `https_proxy`, `HTTP_PROXY` or `http_proxy` is set in the shell, `omc secret proxy` refuses to start and names the variable; unset it in that shell and run the command again. An absolute `https://` URL sent to the proxy without CONNECT goes over TLS, verified against the system CA bundle like a tunnel, so a server with an untrusted certificate gets 502. Each secret takes at most 32 allowed hosts.
-
-Substitution covers headers and bodies only. A placeholder in a URL path or query, or inside an encoded value such as a Basic-auth header, is sent as the placeholder text and the request fails at the server.
-
-Limits: a Bash command with a marker asks the person before it runs (the decision shows the command as written), in every permission mode. For a `protected` secret the command that Claude Code checks against its permission rules is the wrapped one (`omc secret proxy ... -- bash -c ...`), so a deny rule written for the original text does not match it; the question shows the original, and the person decides. A service that echoes a request header back returns the value in its response, and the command's output then carries it. Markers run in Claude Code only: Codex refuses a command with a marker. A marker inside single quotes is refused, and so is a marker whose name is not in capitals. The file tools (Read, Grep, Glob, Edit, Write) and Bash commands that name the secrets directory or its `store.json` cannot reach the store. A Grep or Glob whose search root contains the store, such as one run in the home directory, is refused: search a narrower directory. This is a guard, not a sandbox: a command can still reach the file by indirection. `protected` values stay out of the command's process only while the command goes through the proxy.
-
-Limits of a wrapped command: it runs as `bash -c` in a child of `omc secret proxy`, not in the session's shell, so `cd`, `export`, functions and aliases from earlier Bash calls are not there, and a `cd` or `export` made in the wrapped command is lost when it ends. The proxy keeps each request body in memory up to 16 MiB; a larger request of a wrapped command gets 413 with that reason, whatever its host and placeholder, because every HTTP(S) request of the command goes through the proxy.
-
-### Masking
-
-While the group is on, the value of every stored secret and its base64, base64url, hex, URL-encoded and JSON-escaped forms are replaced with `[REDACTED]` in the output of tools (PostToolUse). Values shorter than four characters are not masked. `OMC_REDACT_TOOL_OUTPUT=1` adds the credential patterns on top. Not masked: the output of a failed Bash call (PostToolUseFailure), and encodings other than those listed, such as a value inside a larger base64 text.
-
-### Owner probe
-
-`OMC_SECRETS_PROBE=1` makes the standalone server record the capabilities that the client declares at initialize, in `~/.omc/state/secret-probe.json`. `node scripts/secret-probe.mjs capabilities` prints the record. `node scripts/secret-probe.mjs transcript FILE VALUE` counts how often a probe value appears in a session transcript. The probe needs a logged-in Claude Code session and is run by the owner.
-
-## Loopback tool invoke (`omc tools serve`)
-
-`omc tools serve` serves `POST /tools/invoke` on `127.0.0.1` (`--port`, default 8765). `omc tools call NAME --args '{...}'` runs one tool through the same policy and prints the response envelope. Nothing runs until one of the two commands is started. The server needs a token of at least 24 characters in `OMC_TOOLS_HTTP_TOKEN`, sent as `Authorization: Bearer`. A request with an `Origin` header, or with a `Host` that is not loopback, gets 403; ten failed token attempts in a minute answer 429 until the minute passes; a body over 1 MiB gets 413.
-
-A tool runs when it is read-only and outside the opt-in and desktop groups, or when `OMC_TOOLS_HTTP_ALLOW` names it (comma-separated). A tool of an opt-in group or of the desktop group needs its allow entry even when it is read-only. `python_repl` and the secrets group are never reachable here, and a tool whose group is off in `OMC_DISABLE_TOOLS` answers 404.
-
-`idempotencyKey` replays the stored result of an idempotent tool for five minutes, for the same tool, the same arguments and the same key. An error result is not stored, and at most 256 results are kept. A `sessionId` is refused: the endpoint runs in the session of the server. `omc tools call` exits 1 when the policy refuses the call or the tool answers an error result.
-
----
-
 ## Enabling Tool Groups
 
 Set `OMC_ENABLE_TOOLS` to a comma-separated list of opt-in group names to register their tools on the standalone MCP server and the in-process server when the server starts. Opt-in groups are off by default, so the default tool list does not change. Names are case-insensitive. An unknown name is reported once on stderr and ignored. A group named in both `OMC_ENABLE_TOOLS` and `OMC_DISABLE_TOOLS` stays hidden.
@@ -2247,7 +2283,8 @@ While a group is enabled, the server sends one instructions line for it.
 | `mermaid` | `render_mermaid` |
 | `archive` | `archive_read` |
 | `conflict` | `conflict_list`, `conflict_resolve` |
-| `github` | `github_view` |
+| `github` | `github_view`, `github_identity_status` |
+| `github-write` | `github_publish` |
 | `gitlab` | `gitlab_view`, `gitlab_write` |
 | `telegram` | `telegram_send_file` |
 | `codegraph` | `codegraph` |

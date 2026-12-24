@@ -7,6 +7,7 @@
  */
 
 import { request as httpsRequest, type RequestOptions } from "https";
+import { chatSessionsEnabled, taskSourceLabel, type ChatTaskChannel } from "./chat-tasks.js";
 import { connect as netConnect } from "net";
 import { connect as tlsConnect } from "tls";
 import { createReadStream, statSync } from "fs";
@@ -450,6 +451,41 @@ export async function sendDiscord(
   }
 }
 
+let taskLabelWarned = false;
+
+/**
+ * Puts the task name in front of a result when the sender has several named tasks in that chat (OMC_CHAT_SESSIONS=1).
+ * A chat task file that cannot be read costs the label, never the result: the message is sent without it.
+ */
+function withTaskLabel(
+  message: string,
+  channel: ChatTaskChannel,
+  chatId: string | undefined,
+  paneId: string | undefined,
+  format: (label: string) => string = (label) => label,
+): string {
+  if (!chatSessionsEnabled() || chatId === undefined) return message;
+  let label: string;
+  try {
+    label = taskSourceLabel(channel, chatId, paneId);
+  } catch (error) {
+    if (!taskLabelWarned) {
+      taskLabelWarned = true;
+      console.warn(`[notifications] chat task labels are left off: the chat task file cannot be read (${String(error)})`);
+    }
+    return message;
+  }
+  return `${format(label)}${message}`;
+}
+
+/**
+ * Escapes a task label for the Telegram parse mode in use. Legacy Markdown (the default) reads an unpaired _, *, ` or [ as the
+ * start of an entity, and Telegram then refuses the whole message with HTTP 400. HTML needs no escape for these labels.
+ */
+function escapeTelegramLabel(label: string, parseMode: string): string {
+  return parseMode === "HTML" ? label : label.replace(/[_*`[]/g, "\\$&");
+}
+
 /**
  * Send notification via Discord Bot API (token + channel ID).
  * Bot token and channel ID should be resolved in config layer.
@@ -475,7 +511,7 @@ export async function sendDiscordBot(
 
   try {
     const { content, allowed_mentions } = composeDiscordContent(
-      payload.message,
+      withTaskLabel(payload.message, "discord-bot", channelId, payload.tmuxPaneId),
       config.mention,
     );
     const url = `https://discord.com/api/v10/channels/${channelId}/messages`;
@@ -603,7 +639,15 @@ export async function sendTelegram(
     const parseMode = config.parseMode || "Markdown";
     // Same rule as sendDiscord: the legacy tags go on the session-end message only.
     const tags = payload.event === "session-end" ? normalizeTelegramTagList(config.tagList) : [];
-    const message = { chat_id: config.chatId, text: prefixMessageWithTags(payload.message, tags) };
+    // The task label is escaped for the parse mode that sends it; the plain-text retry below sends it unescaped.
+    const textFor = (mode: string | undefined): string =>
+      prefixMessageWithTags(
+        withTaskLabel(payload.message, "telegram", config.chatId, payload.tmuxPaneId, (label) =>
+          mode === undefined ? label : escapeTelegramLabel(label, mode),
+        ),
+        tags,
+      );
+    const message = { chat_id: config.chatId, text: textFor(parseMode) };
     // Both attempts share one SEND_TIMEOUT_MS budget, so a Markdown refusal followed by a plain-text retry cannot outlive
     // the overall dispatch deadline and discard deliveries that already succeeded on other platforms.
     const deadline = Date.now() + SEND_TIMEOUT_MS;
@@ -618,7 +662,7 @@ export async function sendTelegram(
     // Telegram refuses Markdown it cannot parse (an unpaired _, * or backtick) with HTTP 400. The same text is then sent once
     // as plain text, so the user still gets the message.
     if (sent.status === 400 && /can't parse entities/i.test(sent.description ?? "")) {
-      sent = await sendWithinDeadline(message);
+      sent = await sendWithinDeadline({ chat_id: config.chatId, text: textFor(undefined) });
     }
     return sent.result;
   } catch (error) {
@@ -928,7 +972,7 @@ export async function sendSlackBot(
   }
 
   try {
-    const text = composeSlackText(payload.message, config.mention);
+    const text = composeSlackText(withTaskLabel(payload.message, "slack-bot", channelId, payload.tmuxPaneId), config.mention);
     const response = await fetch("https://slack.com/api/chat.postMessage", {
       method: "POST",
       headers: {

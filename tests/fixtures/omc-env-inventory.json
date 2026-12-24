@@ -218,6 +218,10 @@
       "class": "internal"
     },
     {
+      "name": "OMC_CHAT_SESSIONS",
+      "class": "internal"
+    },
+    {
       "name": "OMC_CI_EVIDENCE",
       "class": "public"
     },
@@ -588,6 +592,14 @@
     {
       "name": "OMC_GEOIP_DOWNLOAD",
       "class": "public"
+    },
+    {
+      "name": "OMC_GITHUB_APP_PRIVATE_KEY",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_GITHUB_BOT_TOKEN",
+      "class": "internal"
     },
     {
       "name": "OMC_GITHUB_CACHE_HARD_TTL_SEC",
@@ -1567,6 +1579,10 @@
     },
     {
       "name": "OMC_SECRETS_HELPER",
+      "class": "public"
+    },
+    {
+      "name": "OMC_SECRETS_OP",
       "class": "public"
     },
     {

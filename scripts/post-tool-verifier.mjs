@@ -39,7 +39,7 @@ import { applyCompressRules, claimCompressNotice, loadCompressRules, ruleFilePat
 import { blockedOutputHint } from './lib/page-recovery-hint.mjs';
 import { appendSavingsRows, savingsLogPath } from './lib/compress-savings-log.mjs';
 import { maskSecretLiterals } from './lib/secret-mask.mjs';
-import { loadSecretLiterals, maskedCallData, maskStoredSecretsIn } from './lib/secret-literals.mjs';
+import { loadSecretLiterals, maskedCallData, maskStoredSecretsIn, withheldCallData, withheldResponse } from './lib/secret-literals.mjs';
 import { computerUseEnabled, isComputerTool } from './lib/computer-use.mjs';
 import { observeComputerResult } from './computer-observe.mjs';
 import { appendToolResponseProbe } from './lib/tool-response-probe.mjs';
@@ -1647,8 +1647,9 @@ function compressResult(composed, toolName, value, data, mode, stateRoot, rules)
  * or null; commit runs once the text is part of the message. `stateRoot` is the OMC state root, needed by `on` mode.
  * `literals` are the stored secret values (secret-mask.mjs): they are masked in the result and in the message whenever there are any,
  * with either switch off too, and a failed masking then withholds the text the same way as with OMC_REDACT_TOOL_OUTPUT=1.
+ * A non-empty `withheld` notice replaces the whole result with it: nothing of the result is cut or compressed.
  */
-export function composeToolOutput(data, message = '', { budgetMs = REDACT_BUDGET_MS, contentRules = null, stateRoot = null, literals = [] } = {}) {
+export function composeToolOutput(data, message = '', { budgetMs = REDACT_BUDGET_MS, contentRules = null, stateRoot = null, literals = [], withheld = '' } = {}) {
   const text = contentRules?.text ? combineMessages(message, contentRules.text) : message;
   if (contentRules?.text) contentRules.commit();
   const composed = { message: text, updatedToolOutput: undefined, rows: [], savings: [] };
@@ -1676,7 +1677,7 @@ export function composeToolOutput(data, message = '', { budgetMs = REDACT_BUDGET
 
   // Both switches off and no stored secret literal: the element tree is cut on the result as the host sent it.
   let masked = null;
-  if (!redactOn && !mode && literals.length === 0) {
+  if (!redactOn && !mode && literals.length === 0 && !withheld) {
     const observed = cut(rawResponse);
     if (observed.changed && !NO_REPLACE.has(toolName)) composed.updatedToolOutput = maskedValueOf(toolName, observed.value);
   }
@@ -1684,7 +1685,10 @@ export function composeToolOutput(data, message = '', { budgetMs = REDACT_BUDGET
   // With either switch or a stored secret literal the result is masked, and the cut and the replacement below use the masked value
   // only. With the compression alone the masking runs only for a tool that the compression or the element tree cut takes, and a
   // failed masking sets no replacement, so the result stays as the host sent it.
-  if (redactOn || literals.length > 0 || (mode && (compressTools().has(toolName) || (computerUseEnabled() && isComputerTool(toolName))))) {
+  if (withheld) {
+    composed.updatedToolOutput = withheldResponse(rawResponse, withheld);
+    composed.rows.push({ tool_name: toolName, reason: 'withheld' });
+  } else if (redactOn || literals.length > 0 || (mode && (compressTools().has(toolName) || (computerUseEnabled() && isComputerTool(toolName))))) {
     // The stored secret literals are always masked in the replacement; the credential patterns only where their masking is wanted:
     // with OMC_REDACT_TOOL_OUTPUT=1, for a tool on the compression list in either mode (shadow masks what on would replace), or when the element tree cut of a computer-use tool reads the masked text (not when the literals alone replace the result of another tool).
     const listed = mode !== null && compressTools().has(toolName);
@@ -1822,10 +1826,14 @@ async function main() {
 
   try {
     const input = await readStdin();
-    const data = JSON.parse(input);
+    const parsed = JSON.parse(input);
     // The stored secret literals (secret-mask.mjs). A sink that writes or sends call text gets maskedData, the call with the literals
-    // masked; a sink that only matches a path, a command or a hook field reads data.
-    const { literals: secretLiterals, notice: secretNotice } = loadSecretLiterals();
+    // masked; a sink that only matches a path, a command or a hook field reads data. When a value the command used cannot be read,
+    // its output cannot be masked: data carries the notice in place of the output, so no sink receives it.
+    const { literals: secretLiterals, notice: secretNotice, withheld: secretWithheld } = loadSecretLiterals(parsed.tool_input || parsed.toolInput);
+    const data = secretWithheld ? withheldCallData(parsed, secretWithheld) : parsed;
+    // The TDD verdict reads the real result in memory; the files and the messages get `data` or `maskedData` only.
+    const realResponse = parsed.tool_response || parsed.toolOutput || '';
     const maskedData = maskedCallData(data, secretLiterals);
     // Opt-in shape probe of the tool result (OMC_PROBE_TOOL_RESPONSE=<file>): records the shape and never changes the answer.
     if (process.env.OMC_PROBE_TOOL_RESPONSE) appendToolResponseProbe(process.env.OMC_PROBE_TOOL_RESPONSE, maskedData);
@@ -2072,7 +2080,7 @@ async function main() {
               backgroundLaunch = { taskId, command, outputPath };
             }
           } else {
-            const outcome = tddBashOutcome(rawResponse, clippedToolOutput);
+            const outcome = tddBashOutcome(realResponse, clippedToolOutput);
             if (!outcome.interrupted) fields = tddFieldsOfBash(command, { failed: outcome.failed, output: outcome.text });
           }
         } else if (isTaskOutputTool) {
@@ -2187,13 +2195,14 @@ async function main() {
       combineMessages(
         baseMessage,
         secretNotice,
+        secretWithheld,
         pageRecoveryHint,
         process.env.OMC_SUBAGENT_QUESTIONS === '1'
           ? await subagentNeedMessage(toolName, toolInput, rawResponse, data, directory, needMessageBudget, secretLiterals)
           : '',
         advisorNotes,
       ),
-      { contentRules, stateRoot: stateRootForCompose, literals: secretLiterals },
+      { contentRules, stateRoot: stateRootForCompose, literals: secretLiterals, withheld: secretWithheld },
     );
 
     const response = { continue: true };

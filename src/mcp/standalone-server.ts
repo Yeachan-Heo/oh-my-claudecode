@@ -89,6 +89,7 @@ const server = new Server(
 if (sessionResources) {
   registerSessionResources(server, resolveToWorktreeRoot(process.env.CLAUDE_PROJECT_DIR), process.env.CLAUDE_PROJECT_DIR);
 }
+
 // The built-in tools, and the custom tools once main() has loaded them.
 let serverTools: ToolDef[] = allTools;
 // The start-up load of the custom tools, started once the host has initialized the session.

@@ -31,7 +31,10 @@ import { remoteTools } from './remote-tools.js';
 import { editTools } from './edit-tools.js';
 import { debugTools } from './debug/tool.js';
 import { githubTools } from './github-tools.js';
+import { githubPublishTools } from './github-publish.js';
 import { researchLedgerTool } from './research-ledger-tools.js';
+import { sqliteTools } from './sqlite-tools.js';
+import { telegramTools } from './telegram-tools.js';
 import { documentTools } from './document-tools.js';
 import { getCustomTools } from './custom/state.js';
 import { customToolsReloadTool } from './custom/reload-tool.js';
@@ -56,6 +59,10 @@ import { omcInfoTool } from './info-tools.js';
 import { mediaToolsFor } from './media/tool.js';
 import { meetingsTools } from './meetings-tool.js';
 import { visionTools } from './vision/index.js';
+
+// github_publish writes and has a group of its own; github_identity_status only reads and stays in the github group.
+const githubWriteTools = githubPublishTools.filter((tool) => tool.name === 'github_publish');
+const githubStatusTools = githubPublishTools.filter((tool) => tool.name !== 'github_publish');
 
 /** The environment the registry reads: passed in, so tests do not change process.env. */
 export type OptInEnv = Record<string, string | undefined>;
@@ -122,7 +129,11 @@ export function buildOptInTools(env: OptInEnv = process.env): ToolDef[] {
     ...(isToolGroupEnabled(TOOL_CATEGORIES.EFFECT, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS)
       ? (tagCategory(effectTools, TOOL_CATEGORIES.EFFECT) as ToolDef[]) : []),
     ...(isToolGroupEnabled(TOOL_CATEGORIES.GITHUB, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS)
-      ? tagCategory(githubTools as unknown as ToolDef[], TOOL_CATEGORIES.GITHUB)
+      ? tagCategory([...githubTools, ...githubStatusTools] as unknown as ToolDef[], TOOL_CATEGORIES.GITHUB)
+      : []),
+    // Writes are a group of their own, off unless named: enabling the read group does not ship merge, close or edit.
+    ...(isToolGroupEnabled(TOOL_CATEGORIES.GITHUB_WRITE, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS)
+      ? tagCategory(githubWriteTools as unknown as ToolDef[], TOOL_CATEGORIES.GITHUB_WRITE)
       : []),
     ...(isToolGroupEnabled(TOOL_CATEGORIES.SSH_FILES, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS)
       ? tagCategory(sshFileTools as unknown as ToolDef[], TOOL_CATEGORIES.SSH_FILES)
