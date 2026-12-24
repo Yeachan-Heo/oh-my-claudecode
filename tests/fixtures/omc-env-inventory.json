@@ -290,6 +290,10 @@
       "class": "internal"
     },
     {
+      "name": "OMC_EXT_MANAGER",
+      "class": "public"
+    },
+    {
       "name": "OMC_FACTORY_HMAC_SECRET",
       "class": "internal"
     },
@@ -1508,6 +1512,38 @@
     {
       "name": "OMC_UPDATE_RECONCILE",
       "class": "internal"
+    },
+    {
+      "name": "OMC_VOICE_LANG",
+      "class": "public"
+    },
+    {
+      "name": "OMC_VOICE_REWRITE",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_VOICE_STT_CMD",
+      "class": "public"
+    },
+    {
+      "name": "OMC_VOICE_STT_KEY",
+      "class": "public"
+    },
+    {
+      "name": "OMC_VOICE_STT_URL",
+      "class": "public"
+    },
+    {
+      "name": "OMC_VOICE_TELEGRAM",
+      "class": "public"
+    },
+    {
+      "name": "OMC_VOICE_TELEGRAM_REPLY",
+      "class": "public"
+    },
+    {
+      "name": "OMC_VOICE_TTS_WAV_CMD",
+      "class": "public"
     },
     {
       "name": "OMC_WATCH",
