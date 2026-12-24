@@ -19,7 +19,16 @@ import {
 } from '../features/rate-limit-wait/tmux-detector.js';
 import { classifyPane, observePane } from '../team/pane-readiness.js';
 import { classify, hasLiveLimitMenu, screenAsksForInput, type PaneClass, type PaneObservation } from './classify.js';
-import { currentBootId, isOperateStopRequested, operateStateDir, saveOperateState, type OperateState, type OperateStatus } from './state.js';
+import {
+  currentBootId,
+  isOperateStopRequested,
+  operateLoopLive,
+  operateStateDir,
+  readOperateState,
+  saveOperateState,
+  type OperateState,
+  type OperateStatus,
+} from './state.js';
 import { defaultTmuxSocket, panePid, respawnPane, verifySessionLink, type SessionLink } from './session-link.js';
 import { buildRestartReceipt, writeRestartReceipt } from './receipt.js';
 import { readTranscriptSnapshot } from './transcript.js';
@@ -223,11 +232,22 @@ function takePaneLock(omcRoot: string, state: OperateState): boolean {
 /**
  * Runs the loop until a terminal status, a status that waits for the owner, or the end of the observation window.
  * Persists the state after every step. Resuming a state that has its start prompt sent does not send it again.
- * A pane another loop drives is not touched: the returned state says so, and the stored state is left as it is.
+ * A pane another loop drives is not touched: the returned state says so. The refusal is stored for this run, so a run
+ * that was left as running without a loop pid (a new `start`) reads as blocked; a stored state that a live loop of its own
+ * drives is not overwritten.
  */
 export async function runOperate(initial: OperateState, options: RunOperateOptions): Promise<OperateState> {
   if (!takePaneLock(options.omcRoot, initial)) {
-    return { ...initial, status: 'blocked', reason: `another loop already drives pane ${initial.paneId}`, loopPid: null, loopBootId: null };
+    const refused: OperateState = {
+      ...initial,
+      status: 'blocked',
+      reason: `another loop already drives pane ${initial.paneId}`,
+      loopPid: null,
+      loopBootId: null,
+    };
+    const stored = readOperateState(options.omcRoot, initial.id);
+    if (stored === null || !operateLoopLive(stored)) saveOperateState(options.omcRoot, refused);
+    return refused;
   }
   try {
     return await driveOperate(initial, options);
