@@ -13,7 +13,7 @@ import type {
   SDKUserMessage,
 } from '@anthropic-ai/claude-agent-sdk';
 import { AcpError } from '../jsonrpc.js';
-import { EDITOR_SERVER, type ReadEditorFile, editorServer } from './editor.js';
+import type { ReadEditorFile } from './editor.js';
 import { omcPluginRoot } from './plugin-root.js';
 import type { SessionProfile } from './profile.js';
 
@@ -25,12 +25,15 @@ interface SessionDeps {
   query: typeof import('@anthropic-ai/claude-agent-sdk').query;
   createOmcSession: typeof import('../../index.js').createOmcSession;
   createOmcToolsServer: typeof import('../../index.js').createOmcToolsServer;
+  EDITOR_SERVER: typeof import('./editor.js').EDITOR_SERVER;
+  editorServer: typeof import('./editor.js').editorServer;
 }
 
 async function loadSessionDeps(): Promise<SessionDeps> {
   const { query } = await import('@anthropic-ai/claude-agent-sdk');
   const { createOmcSession, createOmcToolsServer } = await import('../../index.js');
-  return { query, createOmcSession, createOmcToolsServer };
+  const { EDITOR_SERVER, editorServer } = await import('./editor.js');
+  return { query, createOmcSession, createOmcToolsServer, EDITOR_SERVER, editorServer };
 }
 
 export type StopReason = 'end_turn' | 'cancelled' | 'max_turn_requests';
@@ -118,7 +121,7 @@ export class AgentSession {
     // conversation owns its tool server.
     const tools = { t: deps.createOmcToolsServer({ workingDirectory: base.cwd }) };
     const profile = options.profile ?? {};
-    const editor = options.readEditorFile === undefined ? {} : { [EDITOR_SERVER]: editorServer(options.readEditorFile) };
+    const editor = options.readEditorFile === undefined ? {} : { [deps.EDITOR_SERVER]: deps.editorServer(options.readEditorFile) };
     const sdkOptions = {
       ...base,
       allowedTools: preApprovedTools(base.allowedTools),

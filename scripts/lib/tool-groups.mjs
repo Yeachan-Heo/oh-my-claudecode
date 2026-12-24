@@ -119,8 +119,6 @@ const OPT_IN_GROUPS = [
   'info',
   'media',
   'meetings',
-  'testreport',
-  'web',
   'tts',
 ];
 
