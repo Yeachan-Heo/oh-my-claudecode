@@ -399,7 +399,8 @@ describe('omc mcp add', () => {
     expect(printed()).toContain(`this replaces existing entry acme-plain in ${claudeConfigPath()}`);
   });
 
-  it('warns with the file name before a sensitive value goes into a Codex config other users can read', async () => {
+  // Mode bits: on Windows the ACL is covered by src/cli/commands/__tests__/mcp-registry-windows.test.ts.
+  it.skipIf(process.platform === 'win32')('warns with the file name before a sensitive value goes into a Codex config other users can read', async () => {
     mkdirSync(join(root, '.codex'), { recursive: true });
     const codex = join(root, '.codex', 'config.toml');
     writeFileSync(codex, 'model = "gpt-5"\n');
