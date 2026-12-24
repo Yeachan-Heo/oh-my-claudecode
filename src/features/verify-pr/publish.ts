@@ -3,18 +3,18 @@
  * It refuses when a comment appeared after the round's snapshot (the round may not have seen it), when the round's
  * text that is posted (every artifact outside logs/) holds secret-shaped text, when the checker refuses the round (it also
  * refuses a round directory the context does not name), when the PR moved since the round, and when the public boundary
- * rules refuse the report or the comment body. Secret-shaped text in
+ * rules refuse the report, the comment body, or an evidence name or address (they run only with OMC_PUBLIC_BOUNDARY=1). Secret-shaped text in
  * logs/ is only a warning: logs are never posted. It runs the checker again immediately before posting. Only an explicit maintainer request reaches
  * this path. PNG evidence is uploaded only after every refusal above has passed.
  */
-import { existsSync, readFileSync, writeFileSync } from 'node:fs';
-import { join, sep } from 'node:path';
+import { existsSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { basename, join, sep } from 'node:path';
 import { loadPublicBoundaryRules, scanLines } from '../../../scripts/lib/public-boundary.mjs';
 import { getClaudeConfigDir } from '../../utils/config-dir.js';
 import { appendLedgerEntry, type VerificationVerdict } from '../verification-ledger/ledger.js';
 import { checkRound, type RoundVerdict } from './check.js';
 import { scanArtifacts } from './container.js';
-import { renderEvidence, resolveAssetsTarget } from './evidence.js';
+import { renderEvidence, resolveAssetsTarget, type AssetsTarget } from './evidence.js';
 import { commentIds, type PrepareContext } from './prepare.js';
 import { fetchPrFacts } from './watch.js';
 import { assertRepo, runGh } from './gh.js';
@@ -63,10 +63,12 @@ function errorMessage(error: unknown): string {
 }
 
 /**
- * The public-boundary refusal of text that is posted, or no lines. The PreToolUse guard applies these rules to a `gh pr comment`
+ * The public-boundary refusal of text that is posted, or no lines; no lines unless OMC_PUBLIC_BOUNDARY is 1. The PreToolUse guard applies these rules to a `gh pr comment`
  * in a shell command; it cannot see the one omc runs here.
  */
 function boundaryRefusal(text: string): string[] {
+  // The rules apply only when the switch is on, as the PreToolUse guard reads it (`OMC_PUBLIC_BOUNDARY === '1'`).
+  if (process.env.OMC_PUBLIC_BOUNDARY !== '1') return [];
   let settings: ReturnType<typeof loadPublicBoundaryRules>;
   try {
     settings = loadPublicBoundaryRules({ configPath: join(getClaudeConfigDir(), '.omc-config.json'), cwd: process.cwd() });
@@ -85,6 +87,20 @@ function boundaryRefusal(text: string): string[] {
 export function commentBody(report: string, headSha: string, omcVersion: string, skillDigest: string, evidence = ''): string {
   const block = evidence.trim() === '' ? '' : `\n\n${evidence.trim()}`;
   return `${report.replace(/\n+$/, '')}${block}\n\n---\n<sub>Verified with OMC ${omcVersion} · verify-pr skill ${skillDigest.slice(0, 12)} · head ${headSha}</sub>\n`;
+}
+
+/**
+ * The text the evidence step would put in the comment: the PNG names of the round's evidence/ directory and, with an assets
+ * target, the raw address each one is uploaded to. The path is the one evidence.ts uploads to.
+ */
+function plannedEvidence(roundDir: string, pr: number, target: AssetsTarget | undefined): string {
+  const dir = join(roundDir, 'evidence');
+  if (!existsSync(dir)) return '';
+  const names = readdirSync(dir).filter((name) => name.endsWith('.png')).sort();
+  const addresses = target
+    ? names.map((name) => `https://raw.githubusercontent.com/${target.repo}/${target.branch}/verify-pr/pr${pr}/${basename(roundDir)}/evidence/${name}`)
+    : [];
+  return [...names, ...addresses].join('\n');
 }
 
 export async function publishRound(options: PublishOptions): Promise<PublishResult> {
@@ -125,9 +141,13 @@ export async function publishRound(options: PublishOptions): Promise<PublishResu
   if (reportRefusal.length > 0) return { code: 1, lines: reportRefusal };
 
   // Evidence comes last before the post: an upload to the assets repository happens only once every refusal has passed.
+  // The PNG names and the addresses they would be linked under are checked before the first upload.
   let evidence: string;
   try {
-    evidence = renderEvidence({ roundDir: options.roundDir, pr: options.pr, target: resolveAssetsTarget() });
+    const target = resolveAssetsTarget();
+    const evidenceRefusal = boundaryRefusal(plannedEvidence(options.roundDir, options.pr, target));
+    if (evidenceRefusal.length > 0) return { code: 1, lines: evidenceRefusal };
+    evidence = renderEvidence({ roundDir: options.roundDir, pr: options.pr, target });
   } catch (error) {
     return { code: 1, lines: [`error: evidence upload failed: ${errorMessage(error)}`, 'publish: refused'] };
   }

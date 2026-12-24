@@ -110,6 +110,16 @@ describe('verify-pr container', () => {
     expect(args.some((arg) => arg === 'PATH' || arg.startsWith('PATH='))).toBe(false);
   });
 
+  it('adds --http-proxy=false to a podman run only, so the host proxy does not reach the container', () => {
+    // The fake docker script logs every call under any name, so a podman link to it records podman runs.
+    symlinkSync(join(binDir, 'docker'), join(binDir, 'podman'));
+    startContainer({ context: context(), runtime: 'docker', uid: 1000, gid: 1000 });
+    expect(runArgs()).not.toContain('--http-proxy=false');
+    rmSync(join(binDir, 'docker.log'), { force: true });
+    startContainer({ context: context(), runtime: 'podman', uid: 1000, gid: 1000 });
+    expect(runArgs()).toContain('--http-proxy=false');
+  });
+
   it('keeps secrets out of the docker client process environment', () => {
     startContainer({ context: context(), runtime: 'docker', uid: 1000, gid: 1000 });
     for (const call of readDockerCalls(binDir)) {

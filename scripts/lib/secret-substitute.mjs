@@ -256,8 +256,10 @@ function refuseOp(dir, name, decision, reason, message, now) {
  */
 export function rewriteSecretCommand(command, { dir = secretsDir(), now = Date.now() } = {}) {
   if (!hasSecretMarker(command)) return null;
-  // verify-pr runs the code of another person's PR; a value substituted into its command line would reach that code.
-  if (/\bverify-pr\b/.test(command)) return { deny: '[SECRETS] a command that names verify-pr takes no secret marker: the PR code would receive the value' };
+  // verify-pr runs the code of another person's PR; a value substituted into its command line would reach that code. The check reads every
+  // form of commandWordForms, so verify-"pr" and verify\-pr are refused too. A word that only contains the name (feat/verify-pr, src/features/verify-pr/)
+  // is not the command, and the lookarounds leave it alone.
+  if (commandWordForms(command).some((form) => /(?<![\w./-])verify-pr(?![\w./-])/.test(form))) return { deny: '[SECRETS] a command that names verify-pr takes no secret marker: the PR code would receive the value' };
   const matches = [...command.matchAll(MARKER)];
   if ((command.match(MARKER_STARTS) ?? []).length !== matches.length) {
     return { deny: '[SECRETS] a secret marker is {{omc-secret:NAME}} with NAME in capitals, for example {{omc-secret:STRIPE_KEY}}' };

@@ -202,17 +202,41 @@ describe('verify-pr publish', () => {
     expect(await readLedger(round.ledgerPath)).toEqual([]);
   });
 
-  it('refuses a report that the public boundary rules refuse, and posts nothing', async () => {
-    const round = preparedRound();
-    setAssetsRepo();
-    const report = readFileSync(join(round.roundDir, 'report.md'), 'utf8');
-    writeFileSync(join(round.roundDir, 'report.md'), `${report}read from /home/alice/work/notes.txt\n`);
-    const result = await publishRound(publishOptions(round));
-    expect(result.code).toBe(1);
-    expect(result.lines[0]).toContain('public boundary: ');
-    expect(result.lines[result.lines.length - 1]).toBe('publish: refused');
-    expect(commentCalls()).toEqual([]);
-    expect(uploadCalls()).toEqual([]);
+  it('refuses a report that the public boundary rules refuse when OMC_PUBLIC_BOUNDARY is 1, and posts nothing', async () => {
+    const saved = process.env.OMC_PUBLIC_BOUNDARY;
+    process.env.OMC_PUBLIC_BOUNDARY = '1';
+    try {
+      const round = preparedRound();
+      setAssetsRepo();
+      const report = readFileSync(join(round.roundDir, 'report.md'), 'utf8');
+      writeFileSync(join(round.roundDir, 'report.md'), `${report}read from /home/alice/work/notes.txt\n`);
+      const result = await publishRound(publishOptions(round));
+      expect(result.code).toBe(1);
+      expect(result.lines[0]).toContain('public boundary: ');
+      expect(result.lines[result.lines.length - 1]).toBe('publish: refused');
+      expect(commentCalls()).toEqual([]);
+      expect(uploadCalls()).toEqual([]);
+    } finally {
+      if (saved === undefined) delete process.env.OMC_PUBLIC_BOUNDARY;
+      else process.env.OMC_PUBLIC_BOUNDARY = saved;
+    }
+  });
+
+  it('does not apply the public boundary rules when OMC_PUBLIC_BOUNDARY is unset, and posts the same report', async () => {
+    const saved = process.env.OMC_PUBLIC_BOUNDARY;
+    delete process.env.OMC_PUBLIC_BOUNDARY;
+    try {
+      const round = preparedRound();
+      setAssetsRepo();
+      const report = readFileSync(join(round.roundDir, 'report.md'), 'utf8');
+      writeFileSync(join(round.roundDir, 'report.md'), `${report}read from /home/alice/work/notes.txt\n`);
+      const result = await publishRound(publishOptions(round));
+      expect(result.lines.some((line) => line.startsWith('public boundary:'))).toBe(false);
+      expect(result.code).toBe(0);
+      expect(commentCalls()).toHaveLength(1);
+    } finally {
+      if (saved !== undefined) process.env.OMC_PUBLIC_BOUNDARY = saved;
+    }
   });
 
   it('warns about secret-like text in a log, posts the round anyway, and keeps the log out of the comment', async () => {

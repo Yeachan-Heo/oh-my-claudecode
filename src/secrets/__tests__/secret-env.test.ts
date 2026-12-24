@@ -203,6 +203,33 @@ describe('a protected secret command is judged as the command it runs', () => {
 });
 
 describe('env secrets in a Bash command', () => {
+  it('refuses a marker in a verify-pr command however the name is quoted, escaped, or wrapped', () => {
+    const forms = [
+      `omc verify-"pr" exec /tmp/round -- ${STRIPE_CALL}`,
+      `omc verify\\-pr exec /tmp/round -- ${STRIPE_CALL}`,
+      `V=verify-pr; "$V" exec /tmp/round -- ${STRIPE_CALL}`,
+      `npx omc verify-pr exec /tmp/round -- ${STRIPE_CALL}`,
+      `bash -c 'omc verify-pr exec /tmp/round -- ${STRIPE_CALL}'`,
+      `/usr/local/bin/omc verify-pr exec /tmp/round -- ${STRIPE_CALL}`,
+    ];
+    for (const command of forms) {
+      expect(rewriteSecretCommand(command, { dir })?.deny, command).toContain('verify-pr');
+    }
+  });
+
+  it('lets a command through that names the verify-pr branch or path but not the command', () => {
+    const commands = [
+      `git push fork feat/verify-pr; ${STRIPE_CALL}`,
+      `git push fork verify-pr-assets; ${STRIPE_CALL}`,
+      `ls src/features/verify-pr/; ${STRIPE_CALL}`,
+    ];
+    for (const command of commands) {
+      const result = rewriteSecretCommand(command, { dir });
+      expect(result, command).not.toBeNull();
+      expect(result?.deny, command).toBeUndefined();
+    }
+  });
+
   it('refuses a marker in a verify-pr command, whose PR code would receive the value', () => {
     const result = rewriteSecretCommand(`omc verify-pr exec /tmp/round --timeout 30 -- ${STRIPE_CALL}`, { dir });
     expect(result?.deny).toContain('verify-pr');
