@@ -80,7 +80,16 @@ function runSessionStart(fixture, env) {
   });
   expect(result.status, `stderr: ${result.stderr}`).toBe(0);
   const settingsPath = join(projectDir, '.claude', 'settings.local.json');
-  const statePath = toolPruneRecordPath(projectDir);
+  const statePath = (() => {
+    const previous = process.env.OMC_STATE_DIR;
+    process.env.OMC_STATE_DIR = join(sandbox, 'state');
+    try {
+      return toolPruneRecordPath(projectDir);
+    } finally {
+      if (previous === undefined) delete process.env.OMC_STATE_DIR;
+      else process.env.OMC_STATE_DIR = previous;
+    }
+  })();
   return {
     context: String(JSON.parse(result.stdout.trim()).hookSpecificOutput?.additionalContext ?? ''),
     settings: existsSync(settingsPath) ? JSON.parse(readFileSync(settingsPath, 'utf8')) : null,
