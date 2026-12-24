@@ -16,7 +16,7 @@ The plugin ships agents, skills, command files, and one configured MCP server. A
 - [Legacy MCP Team Runtime Tools (Deprecated)](#legacy-mcp-team-runtime-tools-deprecated-opt-in-only)
 - [Agents (19 Total)](#agents-19-total)
 - [Goal Workflow UX: `/goal`, Ralph, Team, Ultragoal](#goal-workflow-ux-goal-ralph-team-ultragoal)
-- [Skills (164 Total)](#skills-164-total)
+- [Skills (165 Total)](#skills-163-total)
 - [Slash Commands](#slash-commands)
 - [Shipyard Methodology](./shipyard.md) — governed delivery & shared harness map
 - [Claude Code `/goal` Adapter Design](#claude-code-goal-adapter-design)
@@ -865,6 +865,34 @@ omc backup compare ~/omc-backup.ndjson ~/omc-restored
 - Each record carries the SHA-256 of the line before it, and the seal carries the chain hash (`archive_sha256`). `verify` checks the chain and every file hash and exits 1 on the first failure; `--expected-sha256` also pins the value.
 - `restore` is a dry run unless `--execute` is given. It writes only into an absent or empty directory, never into the active state root, and never into the live configuration. It reads every file back before writing `verified-restore.json`. `receipt` prints `verified`, `incomplete`, or `absent` and exits 0 only for `verified`.
 - `compare` prints `added`, `removed`, and `changed` paths as JSON, comparing SHA-256 digests of two archives or restored directories.
+### `omc session timeline | turns | usage | compare | export`
+
+```bash
+omc session timeline <id>
+omc session turns <id> --json
+omc session usage --session <id> --since 7d
+omc session compare <idA> <idB>
+omc session export <id> --format md --out session.md
+```
+
+- Read one session transcript from the current project; `timeline`, `turns`, `usage` and `compare` also read its `subagents/` transcripts; `--project all` reads every local project
+- `timeline` lists prompts, tool calls, compactions, and subagent calls in time order
+- `turns` prints one line per user turn with tool calls and response characters
+- `usage` sums input, output, and cache tokens per model; a repeated message id counts once
+- `compare` prints the difference of turns, tool calls per tool, tokens, and duration (second minus first)
+- `export` writes markdown or JSON without thinking blocks; tool results are cut at 2000 characters unless `--full`; `--out` refuses to overwrite without `--force`
+- `timeline`, `turns`, `compare`, and `export` exit with code 1 and print `session not found: <id>` for an unknown id; `--no-subagents` leaves subagent transcripts out of `timeline`, `turns`, `usage` and `compare`; `export` reads the main transcript only
+
+### `omc memory rebuild | view | clear | skills list | skills promote` (autonomous memory, opt-in)
+
+With `OMC_AUTO_MEMORY=1`, a rebuild reads the earlier sessions of this project that have been idle for 12 hours to 30 days. It asks a fresh `claude` (model `haiku`, one turn) for an extract of each session, then asks once for the summary of all extracts. One rebuild makes at most 8 extract calls and 1 summary call. SessionStart starts a rebuild in the background and injects the summary as the `[AUTO MEMORY]` block.
+
+- `rebuild [--limit N]` runs one rebuild of this project now. `--limit` is from 1 to 8 (default 8). Without `OMC_AUTO_MEMORY=1` it exits with code 2 before it starts anything.
+- `view` prints the summary; `clear` deletes the store of this project only.
+- `skills list` lists the skill drafts; `skills promote <name> [--force]` moves one draft into `.omc/skills` and writes it with triggers, so the learner loads it. A rebuild never writes drafts into the project.
+- The store is `<omc state root>/auto-memory/<name>-<hash>/`, one directory per project directory (the hash is of its real path). Each store keeps the extracts (`raw/`), the registry of the sessions read (`jobs.json`), the summary (`memory_summary.md`) and the index (`MEMORY.md`).
+- The summary and the drafts are heuristic. Check them against the repository before relying on them.
+- A model call that cannot start, times out or exits with an error stops the rebuild without recording the session, so the next rebuild reads it again. Without a login the claude child has no credentials (it runs with the Claude login only, not with `ANTHROPIC_API_KEY`), so a rebuild writes nothing for that user.
 
 ### `omc session stuck`
 
@@ -1412,7 +1440,7 @@ Autopilot continues to own cancel, resume, cleanup, state inspection, HUD, and S
 
 V1 deliberately defers `stageModels` and all model/provider/role routing, inline/no-spawn execution, dynamic commands/modes/state files, arbitrary stages/prompts/plugins and control-flow extensions, and the separate custom-skill inline-array frontmatter parser mismatch. See [ADR 03487](./adr/03487-named-autopilot-stage-profiles.md) for the decision record.
 
-## Skills (164 Total)
+## Skills (165 Total)
 
 Includes bundled workflow, utility, domain, and compatibility skills. Runtime truth comes from the builtin skill loader scanning `skills/*/SKILL.md` and expanding aliases declared in frontmatter.
 
@@ -1516,6 +1544,7 @@ Marketplace/plugin installs compact the native plugin `skills/*/SKILL.md` files 
 | `minimal-prose-discipline` | Writing-time discipline for the agent's own prose: protected core, no filler, close on the action | `/oh-my-claudecode:minimal-prose-discipline` |
 | `models`                  | Setup wizard for role-based model routing (`team.roleRouting`) and panel diversity | `/oh-my-claudecode:models`              |
 | `moonshot`                | Manual four-mode plan for one large bounded change; reports Proved, Falsified, Unverified | `/oh-my-claudecode:moonshot`                |
+| `native-first`            | Init, code review and security review through Claude Code's native commands first; OMC only for other models or adversarial review | `/oh-my-claudecode:native-first`        |
 | `omc-doctor`              | Diagnose and fix installation issues                                           | `/oh-my-claudecode:omc-doctor`              |
 | `omc-plan`                | Strategic planning with optional interview and consensus modes                 | `/oh-my-claudecode:omc-plan`               |
 | `omc-reference`           | Retired in 5.0.0; stub points to `wiki`                                        | `/oh-my-claudecode:omc-reference`           |
@@ -2000,6 +2029,8 @@ stopomc
 | ----------- | ---------------------------- | --------------------------------------------------------------------------------------------------------------------------------------- |
 | `task_list` | ✅ Implemented (off by default) | Task list of this agent: send the whole list as `items`, or `advance`, `done` or `start` as in `update_plan`. The tool checks the shape of the call and confirms it. |
 | `agent_result` | ✅ Implemented (off by default) | Saved final report of a subagent by its `id`: 4000 characters from `offset` (the footer gives the next offset), `query` for one field of the JSON in it, or without `id` a list of the saved results. The results are saved by the `SubagentStop` hook only with `OMC_AGENT_RESULT=1`. |
+
+> **Note**: The HUD element `costForecast` shows the session cost, the completed count and, from two completed steps on, a forecast of the whole run, for example `$1.00 -> ~$2.50 (2/5)`. It is off by default; `OMC_COST_FORECAST=1` or `showCostForecast: true` in the HUD elements config turns it on. `OMC_BUDGET_CEILING` and `OMC_COST_THRESHOLD` are read only as plain positive numbers, such as `5` or `5.00`; any other value, such as `5,00` or `$5`, counts as unset: the ceiling then falls back to `thresholds.budgetWarning`, and the model hint threshold to 5.00 USD. The session cost is `cost.total_cost_usd` from the statusline stdin: an estimate at catalog prices that restarts at `/clear`. The steps are the HUD todo items, and `completed` counts as done. The forecast is the session cost plus the spend on the list up to the last completed step, divided by the steps completed since the base, times the steps left. The spend and the completed count are measured from a base: the session cost and the completed count at the first read that shows the list: the first read ever, the first read after an empty list, or the first read after a reset (a cost drop or a drop in the completed count), so spend and steps before the list are not counted. A new list whose completed count does not fall below the previous one is not detected as a new list, so the previous base stays. Nothing is forecast with no step left. `OMC_BUDGET_CEILING` (USD), else `thresholds.budgetWarning`, flags a forecast above it with `!` in the warning color. `OMC_COST_THRESHOLD` (default `5.00` USD) adds `sonnet?` above it, a hint to switch with `/model`; the HUD never switches the model. The marks are kept per session in `state/sessions/<session>/hud-cost.json` and cleared, with a new base, when the cost or the completed count falls or the list is empty.
 
 > **Note**: `report_metric` is registered only when `OMC_REPORT_METRIC=1` is set when the MCP server starts, in the same three places as `task_list` (the standalone server, the in-process server and the `allCustomTools` aggregate). It takes a title (1 to 80 characters) and up to 8 rows, each a label (1 to 32 characters) and a finite value of 0 or more, and it replies with a confirmation that does not repeat the chart. The chart is saved per agent by the `PostToolUse` hook `scripts/post-tool-verifier.mjs` (`scripts/lib/report-metric.mjs`) to `state/sessions/<session>/metrics/<agent_id|main>.json`, and only while `OMC_REPORT_METRIC=1` is set in the hook's environment; the variable is read by the hook as well as by the server, so both must be set to use the feature. `OMC_DISABLE_TOOLS=report-metric` hides the tool again in the two MCP servers. The HUD shows the charts of the session when the HUD element `metrics` is enabled (default `false` in every preset): one line per chart in the presets, and a title with one line per row in `omc hud --watch` and in the `full` preset. An agent's charts leave the HUD 10 minutes after the subagent tracker records its completion, and the main thread's 30 minutes after its last update. An agent the tracker lists as still running leaves 30 minutes after its last chart update, and an agent the tracker no longer lists 10 minutes after its last update. At session end the metrics of the ending session are removed, and files not written for 14 days are removed in every session. The element reads the saved files and needs no environment variable of its own.
 

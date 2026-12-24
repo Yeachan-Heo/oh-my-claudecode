@@ -32,6 +32,7 @@ import { getCustomTools } from './custom/state.js';
 import { customToolsReloadTool } from './custom/reload-tool.js';
 import { artifactTools } from './artifact-tools.js';
 import { artifactProviders } from './artifact/providers.js';
+import { conflictTools } from './conflict-tools.js';
 import { reportFindingsTool } from './review-findings-tools.js';
 import { secretTools } from './secret-tools.js';
 import { researchCompleteTool, researchExecTool, researchStartTool } from './research-notebook-tools.js';
@@ -49,7 +50,7 @@ export type OptInEnv = Record<string, string | undefined>;
 const GROUP_INSTRUCTIONS: Record<string, string> = {
   [TOOL_CATEGORIES.SQLITE]: 'sqlite: sqlite_read, read-only.',
   [TOOL_CATEGORIES.MERMAID]: 'mermaid: render_mermaid diagrams.',
-  [TOOL_CATEGORIES.ARCHIVE]: 'archive: archive_read reads zips.',
+  [TOOL_CATEGORIES.ARCHIVE]: 'archive: archive_read: zip, tar, tar.gz.',
   [TOOL_CATEGORIES.CONFLICT]: 'conflict: conflict_list/_resolve.',
   [TOOL_CATEGORIES.GITHUB]: 'github: github_view: issues, PRs, diffs.',
   [TOOL_CATEGORIES.TELEGRAM]: 'telegram: telegram_send_file.',
@@ -138,6 +139,9 @@ export function buildOptInTools(env: OptInEnv = process.env): ToolDef[] {
       : []),
     ...(isToolGroupEnabled(TOOL_CATEGORIES.ARTIFACT, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS)
       ? tagCategory(artifactTools({ providers: artifactProviders(env) }), TOOL_CATEGORIES.ARTIFACT)
+      : []),
+    ...(isToolGroupEnabled(TOOL_CATEGORIES.CONFLICT, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS)
+      ? tagCategory(conflictTools as unknown as ToolDef[], TOOL_CATEGORIES.CONFLICT)
       : []),
     ...(isToolGroupEnabled(TOOL_CATEGORIES.IMAGE, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS)
       ? tagCategory(imageTools, TOOL_CATEGORIES.IMAGE)

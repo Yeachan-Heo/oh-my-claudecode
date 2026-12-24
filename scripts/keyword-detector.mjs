@@ -36,9 +36,18 @@ import { JEV_POINTS } from './lib/jev-points.mjs';
 import { detectWorkContext, projectScanDirectory, readWorkContextMode, scanProjectFiles, workContextNoteFor } from './lib/work-context.mjs';
 import { isJevShadowOptedIn, recordJevApplied, recordJevShadow, setJevHookContext, setJevSessionId } from './lib/jev-shadow.mjs';
 import { choiceOf } from './lib/jev-answers.mjs';
+import { offRecordCommand, offRecordMarkedSync, offRecordNearMiss, offRecordSwitchOn, parseRecordSwitch, setOffRecord } from './lib/off-record-gate.mjs';
 import { formatTimeEnvelope, readPromptMs, timeEnvelopeFile, writePromptMs } from './lib/time-envelope.mjs';
 import { createPrdScaffold } from './lib/ralph-startup.mjs';
 import { recordPromptShape } from './lib/plan-turn-guard.mjs';
+import { bundledSkillKey, resolveSkillStatesFailOpen, skillStateOf, skillStatesEnabled } from './lib/skill-states.mjs';
+
+// Opt-in skill states (OMC_SKILL_STATES=1): a keyword that names a bundled skill which is off for this user or project starts nothing.
+function keywordSkillOff(name, directory) {
+  if (!skillStatesEnabled()) return false;
+  const key = bundledSkillKey(`oh-my-claudecode:${name}`, { cwd: directory });
+  return key !== null && skillStateOf(key, resolveSkillStatesFailOpen({ cwd: directory })).state === 'off';
+}
 
 // Resolve OMC package root: CLAUDE_PLUGIN_ROOT (plugin system) or derive from this script's location
 const _omcRoot = process.env.CLAUDE_PLUGIN_ROOT ||
@@ -261,12 +270,13 @@ function isUnderspecifiedForRalphGate(text) {
 }
 
 // Only ralph triggers this gate, but no execution mode may survive the redirect.
-function applyRalphRalplanGate(matches, text, disabledKeywords) {
+// ralplanOff: ralplan is disabled by a disabled keyword or by the skill states; the gate then starts nothing.
+function applyRalphRalplanGate(matches, text, ralplanOff) {
   if (!matches.some(m => m.name === 'ralph')) return null;
   if (matches.some(m => m.name === 'cancel' || m.name === 'ralplan')) return null;
   if (!isUnderspecifiedForRalphGate(text)) return null;
   // Without planning, defer editing workflows too rather than executing them directly.
-  if (disabledKeywords.has('ralplan')) {
+  if (ralplanOff) {
     return { matches: [], note: '[RALPLAN GATE] Planning is disabled. Add a concrete file, issue, or symbol to scope the task.' };
   }
   const gated = matches.filter(m => EXECUTION_GATE_KEYWORDS.has(m.name)).map(m => m.name);
@@ -2262,6 +2272,39 @@ const SKILL_TRIGGER_QUESTIONS = JEV_POINTS['skill-trigger'].variants.script.ques
 
 const TASK_SIZE_QUESTIONS = JEV_POINTS['task-size'].variants.script.questionSets[0];
 
+const NO_RECALL_NOTE = 'OMC: no-recall: no learned skills for this prompt.';
+
+/** The reason of the `omc: help` block: the forms of the record commands and the session's state. */
+function recordHelpReason(offRecord) {
+  return [
+    'OMC record commands (OMC_OFF_RECORD=1). Write one on the first line of a prompt:',
+    '- omc: off-record: this session sends nothing out and writes no <remember> entry or wiki capture',
+    '- omc: on-record: this session sends again',
+    '- omc: no-recall <prompt>: no learned skills for this prompt',
+    '- omc: help: this list',
+    `off-record: ${offRecord ? 'yes' : 'no'}`,
+    'This prompt was not sent to the model. It stays in the host transcript.',
+  ].join('\n');
+}
+
+/**
+ * The no-recall note joins the single JSON this hook prints, as hookSpecificOutput.additionalContext. Output that is
+ * not a JSON object is printed unchanged.
+ */
+function attachNoRecallNote() {
+  const print = console.log.bind(console);
+  console.log = (...args) => {
+    let output;
+    try { output = JSON.parse(args[0]); } catch { output = undefined; }
+    if (args.length !== 1 || !output || typeof output !== 'object' || Array.isArray(output)) return print(...args);
+    const specific = output.hookSpecificOutput ?? { hookEventName: 'UserPromptSubmit' };
+    const existing = specific.additionalContext;
+    specific.additionalContext = existing ? `${NO_RECALL_NOTE}\n\n${existing}` : NO_RECALL_NOTE;
+    output.hookSpecificOutput = specific;
+    return print(JSON.stringify(output));
+  };
+}
+
 /**
  * Jev delivery guard (scripts/lib/jev-delivery-guard.mjs). Loaded only when OMC_JEV_GUARD is 1 or
  * true. A message for the user joins the single JSON this hook prints, as systemMessage
@@ -2348,6 +2391,40 @@ function addTimeLine(output, line) {
  */
 let finishPlanAttestationNotice = null;
 
+/**
+ * `omc: off-record` that recorded nothing (OMC_OFF_RECORD unset, or no session id). The notice joins the single JSON this
+ * hook prints, as systemMessage (suppressOutput is dropped so it shows), and is printed on its own when the hook prints
+ * nothing else. It is shown once. Returns the function that prints it when nothing else was printed.
+ */
+const OFF_RECORD_NOT_STARTED = 'omc: off-record did not start: this session still sends as usual. Off-record needs OMC_OFF_RECORD=1 and a session id.';
+// A near miss of the command in a session that is already off-record: nothing changes, and the session stays off-record.
+const OFF_RECORD_NEAR_MISS_STAYS = 'omc: off-record was not read as the command (the first line must be exactly `omc: off-record`). This session is already off-record and stays so.';
+let finishOffRecordNotice = null;
+
+function attachOffRecordNotice(text = OFF_RECORD_NOT_STARTED) {
+  const print = console.log.bind(console);
+  let pending = text;
+  console.log = (...args) => {
+    if (pending && typeof args[0] === 'string') {
+      let output = null;
+      try { output = JSON.parse(args[0]); } catch { output = null; }
+      if (output && typeof output === 'object' && !Array.isArray(output)) {
+        output.systemMessage = [output.systemMessage, pending].filter(Boolean).join('\n');
+        delete output.suppressOutput;
+        pending = null;
+        args[0] = JSON.stringify(output);
+      }
+    }
+    print(...args);
+  };
+  return () => {
+    if (!pending) return;
+    const text = pending;
+    pending = null;
+    print(JSON.stringify({ continue: true, systemMessage: text }));
+  };
+}
+
 async function attachPlanAttestationNotice(data, omcRoot) {
   if (process.env.OMC_PLAN_ATTEST_GUARD !== '1') return null;
   try {
@@ -2387,6 +2464,15 @@ async function attachPlanAttestationNotice(data, omcRoot) {
   }
 }
 
+// The skipped paths below never record the off-record switch, so an off-record command must say that it did not start.
+const OFF_RECORD_SKIPPED = 'omc: off-record did not start: keyword detection is skipped in this process, so this session still sends as usual.';
+
+async function answerSkipped(fallback) {
+  let prompt;
+  try { prompt = extractPrompt(await readStdin()); } catch { prompt = undefined; }
+  console.log(JSON.stringify(offRecordCommand(prompt) === 'off' || offRecordNearMiss(prompt) ? { continue: true, systemMessage: OFF_RECORD_SKIPPED } : fallback));
+}
+
 // Main
 async function main() {
   // Skip guard: check OMC_SKIP_HOOKS env var (see issue #838)
@@ -2396,7 +2482,7 @@ async function main() {
     process.env.DISABLE_OMC === 'true' ||
     _skipHooks.includes('keyword-detector')
   ) {
-    console.log(JSON.stringify({ continue: true }));
+    await answerSkipped({ continue: true });
     return;
   }
 
@@ -2408,7 +2494,7 @@ async function main() {
   // Team worker guard: prevent keyword detection inside team workers to avoid
   // infinite spawning loops (worker detects "team" -> invokes team skill -> spawns more workers)
   if (process.env.OMC_TEAM_WORKER) {
-    console.log(JSON.stringify({ continue: true, suppressOutput: true }));
+    await answerSkipped({ continue: true, suppressOutput: true });
     return;
   }
 
@@ -2440,10 +2526,42 @@ async function main() {
     await recordPromptShape(data);
     finishPlanAttestationNotice = await attachPlanAttestationNotice(data, omcRoot);
 
-    const prompt = extractPrompt(input);
+    let prompt = extractPrompt(input);
     if (!prompt) {
       console.log(JSON.stringify({ continue: true, suppressOutput: true }));
       return;
+    }
+    // The off-record switch is written before the Jev calls below, so they see it. A failed write never breaks the hook.
+    const recordCommand = offRecordCommand(prompt);
+    // A near miss of the command (`omc: off-record.`) records nothing, so it is said out loud like an off command that recorded nothing.
+    if (offRecordNearMiss(prompt)) finishOffRecordNotice = attachOffRecordNotice(offRecordMarkedSync(sessionId) ? OFF_RECORD_NEAR_MISS_STAYS : OFF_RECORD_NOT_STARTED);
+    if (recordCommand) {
+      let recorded = false;
+      try {
+        recorded = setOffRecord({ sessionId, offRecord: recordCommand === 'off' });
+      } catch {
+        // The switch stays as it was.
+      }
+      // An off-record command that recorded nothing is said out loud: the session would otherwise be taken for private.
+      if (recordCommand === 'off' && !recorded) finishOffRecordNotice = attachOffRecordNotice();
+    }
+
+    // Record commands act only with OMC_OFF_RECORD=1. `omc: help` blocks the prompt with the list of forms; the host
+    // keeps the prompt in its transcript. `omc: no-recall` adds a note to this hook's output and the prompt goes on.
+    const recordSwitch = offRecordSwitchOn() ? parseRecordSwitch(prompt) : { command: null, rest: '' };
+    if (recordSwitch.command === 'help') {
+      const offRecord = offRecordMarkedSync(sessionId);
+      console.log(JSON.stringify({
+        decision: 'block',
+        reason: recordHelpReason(offRecord),
+        hookSpecificOutput: { hookEventName: 'UserPromptSubmit', suppressOriginalPrompt: true },
+      }));
+      return;
+    }
+    if (recordSwitch.command === 'no-recall') {
+      attachNoRecallNote();
+      // The rest of the prompt is what the detectors read, so its own prefixes (quick:, force:, !, /ralplan) count from its start.
+      prompt = recordSwitch.rest;
     }
 
     // Strip pasted system-echo blocks BEFORE any mode-keyword dispatch runs.
@@ -2490,6 +2608,10 @@ async function main() {
       )));
       return;
     }
+    if (workflowInvocation.kind === 'valid' && keywordSkillOff('autopilot', directory)) {
+      console.log(JSON.stringify({ continue: true, suppressOutput: true }));
+      return;
+    }
     if (workflowInvocation.kind === 'valid') {
       try {
         if (!isWorkflowRuntimeSupported()) throw new Error('named autopilot workflow profiles require Linux with flock');
@@ -2529,6 +2651,10 @@ async function main() {
       return;
     }
 
+    if (isExplicitRalplanSlashInvocation(prompt) && keywordSkillOff('ralplan', directory)) {
+      console.log(JSON.stringify({ continue: true, suppressOutput: true }));
+      return;
+    }
     if (isExplicitRalplanSlashInvocation(prompt)) {
       const activationError = activateRalplanStartupState(directory, prompt, sessionId, omcRoot);
       if (activationError) {
@@ -2657,6 +2783,7 @@ async function main() {
     if (NO_IMPLEMENT_PATTERN.test(cleanPrompt) && !/^\s*\//.test(prompt)) {
       resolved = resolved.filter((m) => !CODE_EDITING_SKILLS.has(m.name));
     }
+    resolved = resolved.filter((m) => !keywordSkillOff(m.name, directory));
 
     const permissionMode = data.permission_mode;
     if (isJevShadowOptedIn('skill-trigger', process.env, permissionMode)) {
@@ -2675,7 +2802,8 @@ async function main() {
         const keywordsBefore = resolved.map((match) => match.name);
         if (jevChoice && jevChoice !== 'none') {
           // Override with Jev's chosen skill
-          const matchedKeyword = uniqueMatches.find((m) => m.name === jevChoice);
+          // Only a skill the skill states leave on: resolved has the off ones filtered out, and Jev must not bring them back.
+          const matchedKeyword = uniqueMatches.find((m) => m.name === jevChoice && !keywordSkillOff(m.name, directory));
           resolved = matchedKeyword ? [matchedKeyword] : resolved;
         } else if (jevChoice === 'none') {
           // Jev says no trigger
@@ -2709,7 +2837,7 @@ async function main() {
     // RALPLAN gate (issue #997), applied before task-size suppression as in the TypeScript
     // bridge: an underspecified ralph prompt is redirected to ralplan, and the heavy-mode
     // suppression below is skipped because the task is planned, not executed.
-    const ralphGated = applyRalphRalplanGate(resolved, sanitizeForRalplanGate(prompt), disabledKeywords);
+    const ralphGated = applyRalphRalplanGate(resolved, sanitizeForRalplanGate(prompt), disabledKeywords.has('ralplan') || keywordSkillOff('ralplan', directory));
     if (ralphGated) {
       resolved = ralphGated.matches;
       taskSizeNotes.push(`${ralphGated.note}\n\n`);
@@ -2933,12 +3061,12 @@ async function main() {
           approvedExecutionLaunchHint: Boolean(ralphHint),
         });
 
-        if (isTeamFollowup) {
+        if (isTeamFollowup && !keywordSkillOff('team', directory)) {
           commitWorkContextNote();
           console.log(JSON.stringify(createHookOutput(workContextNoteText + createSkillInvocation('team', prompt, '', directory))));
           return;
         }
-        if (isRalphFollowup) {
+        if (isRalphFollowup && !keywordSkillOff('ralph', directory)) {
           commitWorkContextNote();
           console.log(JSON.stringify(createHookOutput(workContextNoteText + createSkillInvocation('ralph', prompt, '', directory))));
           return;
@@ -3076,4 +3204,7 @@ async function main() {
   }
 }
 
-main().then(() => finishPlanAttestationNotice?.());
+main().then(() => {
+  finishOffRecordNotice?.();
+  finishPlanAttestationNotice?.();
+});

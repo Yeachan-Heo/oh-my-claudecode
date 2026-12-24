@@ -38,6 +38,16 @@ function findWorkspaceRoot(directory) {
   }
 }
 
+// The `.omc/config.json` of one directory. This is user-authored project config, not state, so OMC_STATE_DIR does not move it.
+export function projectConfigFile(directory) {
+  return join(directory, '.omc', 'config.json');
+}
+
+// The project config file of a repository: the workspace root's when a `.omc-workspace` marker holds the repository (multi-repo layout), else the repository's own.
+export function sharedProjectConfigFile(repositoryRoot) {
+  return projectConfigFile(findWorkspaceRoot(repositoryRoot) ?? repositoryRoot);
+}
+
 // The text of a regular file, opened without waiting for a writer: a FIFO, a device or a directory is refused (ENOTREG) and
 // never read. A mirror of the fstat check of readRegularFile in scripts/lib/regular-file.mjs; the mapping of a refused open to
 // ENOTREG is not mirrored, since every caller here treats any error alike. This copy is kept in atomic-write.mjs and
@@ -327,6 +337,17 @@ export async function resolveSessionStatePathsForHook(directory, stateName, sess
   // legacy path when it does not exist yet (mirrors resolveSessionStatePaths).
   const readPath = existsSync(sessionScoped) ? sessionScoped : legacy;
   return { readPath, writePath: sessionScoped, sessionScopedPath: sessionScoped, legacyPath: legacy };
+}
+
+/**
+ * The project-scoped skills directory `<project>/.omc/skills`, the committable exception to the state root (docs/CLAUDE.md).
+ * It ignores OMC_STATE_DIR and keeps a project without git in its own directory, unlike resolveOmcStateRoot.
+ *
+ * @param {string} project - Project memory root
+ * @returns {string} The skills directory of the project
+ */
+export function projectSkillsDir(project) {
+  return join(resolve(project), '.omc', 'skills');
 }
 
 const SESSION_ID_PATTERN = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,255}$/;
