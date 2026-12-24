@@ -1039,21 +1039,6 @@ omc finalize require --session <id>
 - `omc finalize init` rewrites `.claude/omc.jsonc` as plain JSON, so comments in that file are not kept. Its section is written to the repository top-level config.
 - A pull request receipt (`requirePr`) is kept only while `check` sees the PR open at HEAD; any other answer, including a failed `gh`, clears it. `timeoutSec` is limited to 2147483 seconds (the largest timer delay). A receipt also records the sha256 of the command's `run`, so changing `run` makes its receipt stale.
 
-### `omc tool-policy`
-
-Named policies that decide one tool call in the PreToolUse hook. A policy is enabled by a switch file: `.omc/tool-policies.json` (project), `.omc/tool-policies.local.json` (local, meant for git ignore) or `~/.omc/tool-policies.json` (user), each with a non-empty `enabledPolicies` list. The project and local files are looked up in the project root (the nearest directory above the working directory that holds `.git`), not in the working directory. The files add up. `policyParams`, `mode` and `hint` come from the user's own files only: `~/.omc/tool-policies.json`, plus the project and local files when the project root is the home directory. The project and local files of a repository can add policies and set `enforce`; they cannot switch enforcement off, set `observe`, change a policy's allow list or put text into a denial. `mode` is `enforce` (default) or `observe`; `OMC_TOOL_POLICIES=0` turns the whole catalog off. Default off: no file, no decision.
-
-```bash
-omc tool-policy list
-omc tool-policy show block-rm-rf
-omc tool-policy enable block-sudo [--scope local|user]
-omc tool-policy disable block-sudo
-omc tool-policy status
-omc tool-policy review      # decisions per policy from the hit log
-```
-
-- The thirteen policies and their categories are in `docs/HOOKS.md` (Tool Policy Catalog).
-- `observe` logs each hit as `would-deny` (or `would-ask`, `would-instruct`) to `tool-policy-log.jsonl` in the state directory and lets the call through.
 ### `omc operate`
 
 Drives a Claude session that runs in a tmux pane toward a goal. It sends nothing unless you run `start` or `resume`. The loop observes the pane, classifies it (`working`, `completed`, `stalled`, `awaiting_input`, `rate_limited`, `api_error`, `context_full`, `pane_dead`), repairs what is stuck within a budget, and lets the finalize gate decide completion.
@@ -1084,6 +1069,22 @@ node scripts/record-pane-frames.mjs extract --from <frames.txt> --state awaiting
 ```
 
 `extract` writes the frame to `<provider>/<version>/<state>.txt` and adds a manifest entry with a `state` key and no class. Then edit that entry by hand: rename `state` to `class` (underscore form), add `alive`, `pane_unchanged_ms`, `transcript_unchanged_ms` and `last_entry`, and delete the synthetic entry of the same class, so each class has exactly one frame.
+
+### `omc tool-policy`
+
+Named policies that decide one tool call in the PreToolUse hook. A policy is enabled by a switch file: `.omc/tool-policies.json` (project), `.omc/tool-policies.local.json` (local, meant for git ignore) or `~/.omc/tool-policies.json` (user), each with a non-empty `enabledPolicies` list. The project and local files are looked up in the project root (the nearest directory above the working directory that holds `.git`), not in the working directory. The files add up. `policyParams`, `mode` and `hint` come from the user's own files only: `~/.omc/tool-policies.json`, plus the project and local files when the project root is the home directory. The project and local files of a repository can add policies and set `enforce`; they cannot switch enforcement off, set `observe`, change a policy's allow list or put text into a denial. `mode` is `enforce` (default) or `observe`; `OMC_TOOL_POLICIES=0` turns the whole catalog off. Default off: no file, no decision.
+
+```bash
+omc tool-policy list
+omc tool-policy show block-rm-rf
+omc tool-policy enable block-sudo [--scope local|user]
+omc tool-policy disable block-sudo
+omc tool-policy status
+omc tool-policy review      # decisions per policy from the hit log
+```
+
+- The thirteen policies and their categories are in `docs/HOOKS.md` (Tool Policy Catalog).
+- `observe` logs each hit as `would-deny` (or `would-ask`, `would-instruct`) to `tool-policy-log.jsonl` in the state directory and lets the call through.
 
 ### `omc integration-branch`
 
