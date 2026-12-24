@@ -82,6 +82,8 @@ import { capabilitiesCheckCommand, capabilitiesLockCommand } from './commands/ca
 import { tddGuardInitCommand } from './commands/tdd-guard.js';
 import { locksCommand } from './commands/file-claims.js';
 import { publicCheckCommand } from './commands/public-check.js';
+import { secretsCheckCommand } from './commands/secrets.js';
+import { buildPolicyCommand } from './commands/policy.js';
 import { sessionSearchCommand } from './commands/session-search.js';
 import { registerMeetCommand } from './commands/meet.js';
 import { sessionFrictionReportCommand } from './commands/session-friction-report.js';
@@ -198,8 +200,6 @@ import { registerTermCommand } from './commands/term.js';
 import { toolsCommand } from './commands/tools-serve.js';
 import { profileCommand } from './commands/profile.js';
 import { verifyTreeCommand } from '../verify-tree/command.js';
-import { toolsCommand } from './commands/tools-serve.js';
-import { profileCommand } from './commands/profile.js';
 import { warnIfWin32 } from './win32-warning.js';
 import { autoresearchCommand } from './autoresearch.js';
 import { parseHudWatchInterval, runHudWatchLoop } from './hud-watch.js';
@@ -2261,6 +2261,25 @@ Examples:
     process.exit(publicCheckCommand(options));
   });
 
+const secretsCmd = program
+  .command('secrets')
+  .description('Notification secrets: check for plain-text tokens in the config file');
+
+secretsCmd
+  .command('check')
+  .description('Report plain-text notification tokens in the config file (values are not printed)')
+  .option('--json', 'Output as JSON')
+  .option('--helper', 'Also run the secrets helper once and fail unless it succeeds (needs OMC_SECRETS_HELPER=1)')
+  .addHelpText('after', `
+Exit codes: 0 clean, 1 plain text found, 2 error.
+
+Examples:
+  $ omc secrets check
+  $ omc secrets check --json --helper`)
+  .action((options) => {
+    process.exit(secretsCheckCommand(options));
+  });
+
 /**
  * Consent command - standing consents, granted by the user in a terminal
  */
@@ -3412,14 +3431,12 @@ program.addCommand(guiCommand());
 program.addCommand(acpCommand());
 if (plansCommandEnabled()) program.addCommand(plansCommand());
 if (process.env.OMC_MOBILE === '1') program.addCommand(mobileCommand());
+program.addCommand(buildPolicyCommand());
 program.addCommand(remoteCommand());
 program.addCommand(secretCommand());
 program.addCommand(profileCommand());
 program.addCommand(advisorCommand());
 program.addCommand(verifyTreeCommand());
-program.addCommand(remoteCommand());
-program.addCommand(secretCommand());
-program.addCommand(profileCommand());
 
 /**
  * Returns the fully-configured commander program.

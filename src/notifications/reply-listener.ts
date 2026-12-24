@@ -81,6 +81,7 @@ import {
 import type { ReplyConfig, XReplyConfig } from "./types.js";
 import type { DiscordVoiceSession } from "../meetings/discord-voice.js";
 import { getReplyConfig, parseMentionAllowedMentions } from "./config.js";
+import { loadSecretsHelper } from "./secrets-helper.js";
 import { keyShapesEnabled, redactedPrefix, redactedPreview, redactTokens } from "./redact.js";
 import {
   getProcessStartIdentity,
@@ -2143,6 +2144,8 @@ export async function startDiscordVoiceChannel(
 
 async function pollLoop(): Promise<void> {
   log("Reply listener daemon starting poll loop");
+  // The daemon is long-lived: the helper gets its configured timeout, not the 1 s hook budget.
+  loadSecretsHelper(Number.POSITIVE_INFINITY);
   const agentCredentials = takeAgentCredentials();
 
   const config = await buildDaemonConfig();

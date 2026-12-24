@@ -10,8 +10,8 @@
  */
 
 import { mkdirSync, readFileSync, readlinkSync, realpathSync, renameSync, rmSync, statSync, writeFileSync, existsSync, unlinkSync } from 'fs';
-import { createHash } from 'crypto';
 import { execFileSync } from 'child_process';
+import { createHash } from 'crypto';
 import { homedir } from 'os';
 import { dirname, join, resolve } from 'path';
 import { getClaudeConfigDir } from './config-dir.mjs';
