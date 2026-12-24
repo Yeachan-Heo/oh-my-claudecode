@@ -211,6 +211,20 @@ describe("chat command replies go to the platform they came from", () => {
     expect(fetchMock).not.toHaveBeenCalled();
   });
 
+  it("answers a Lark command as a reply to it, through the Lark app that received it", async () => {
+    fetchMock.mockImplementation(async () =>
+      new Response(JSON.stringify({ code: 0, tenant_access_token: "t-1", expire: 7200 }), { status: 200 }));
+    const config = { ...slackConfig(), feishuAppId: "cli_chatreply", feishuAppSecret: "secret" };
+    const command = { ...ntfyCommand("oc_1"), platform: "feishu", appId: "cli_chatreply", messageId: "om_1" };
+
+    await sendChatCommandReply(config, command, "reply");
+
+    expect(requestUrls()).toEqual([
+      "https://open.feishu.cn/open-apis/auth/v3/tenant_access_token/internal",
+      "https://open.feishu.cn/open-apis/im/v1/messages/om_1/reply",
+    ]);
+  });
+
   it("sends nothing for a platform with no registered adapter", async () => {
     await sendChatCommandReply(slackConfig(), { ...ntfyCommand("omc-alerts"), platform: "nosuch" }, "reply");
 
