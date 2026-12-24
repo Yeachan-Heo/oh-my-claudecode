@@ -258,6 +258,20 @@ export async function resolveOmcStateRoot(directory, inlineOnly = false) {
 }
 
 /**
+ * The root of the TDD guard's own files (<root>/tdd-guard: rules.json, instructions.md) for a directory. Inside a git repository or a
+ * workspace the root is the state root of that project (resolveOmcStateRoot). Outside both there is no project to share, so the root is
+ * the .omc of the directory itself, and two directories outside git never read one rules.json. It is never the home state root.
+ *
+ * @param {string} directory - Directory the hook runs in
+ * @returns {Promise<string>} Absolute path of the root that holds tdd-guard/
+ */
+export async function resolveTddRulesRoot(directory) {
+  const workspaceRoot = findWorkspaceRoot(directory);
+  const inProject = (workspaceRoot && isSafeWorkspaceRoot(workspaceRoot)) || probeGitRoot(directory);
+  return inProject ? resolveOmcStateRoot(directory) : join(directory, '.omc');
+}
+
+/**
  * The .omc root of a project for the files a hook writes: the resolved state root inside a git repository or a workspace
  * root, and <project>/.omc outside them. The resolved state root outside git is ~/.omc, which every such project would
  * share, so it is not used there. Matches projectOmcRoot in src/lib/worktree-paths.ts.
