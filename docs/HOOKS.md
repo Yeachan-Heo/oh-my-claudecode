@@ -513,6 +513,14 @@ Fires when a session ends.
 
 Saves agent activity, token usage, and other session data to `.omc/sessions/`. If configured, sends completion notifications via Discord, Telegram, or Slack.
 
+#### Team leader hand-over on `/clear` and `/resume`
+
+A `/clear` or `/resume` keeps the workflow in the same pane, so the teams led by the ending session move to the new session. The SessionEnd hook records the ending session in a marker under the state root, keyed by the host process (`OMC_SESSION_OWNER_PID`, else the parent process). The SessionStart of the new session hands the teams over, inside a git worktree and outside git alike. Three rules apply:
+
+- A `/resume` into another conversation in the same process moves the live team to that conversation too. The team then closes with force when that conversation ends normally.
+- Each session end that writes the marker acts for 30 minutes from its own end. A later end on the host does not extend the time of the sessions before it, and an end older than 30 minutes is dropped from the marker without a message. A hand-over that fails, or is not finished within 2 seconds in SessionStart, leaves the whole marker for the next SessionStart of the same host. A session leaves the marker only when every team of the marker is handed over, and the marker is removed when none is left. A failure is printed on stderr. A hand-over still running after the 2 seconds is abandoned, and the hook exits once its output is written.
+- In the template install (`templates/hooks`) the hand-over needs `CLAUDE_PLUGIN_ROOT`. Without it the team keeps the ended session as its leader and must be closed by hand.
+
 #### Last reply in session-idle notifications (`OMC_NOTIFY_LAST_REPLY`)
 
 Opt-in. Set `OMC_NOTIFY_LAST_REPLY=1` to send the first 1500 characters of the last assistant reply in the `session-idle` notification, token-redacted, and in the `{{lastAssistantMessage}}` template variable. The reply is sent only at a verbosity that shows the tmux pane tail (every level except `minimal`); it then replaces the tail. The reply is shown in a code block, so its Markdown does not break the message (a ``` inside the reply is written as `'''`). The reply leaves the machine with the message, so it stays off by default. With the variable unset, the payload and the message are the same as before the switch existed: the pane tail is sent and no reply is sent. The template variable renders empty while the switch is off.
