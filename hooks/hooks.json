@@ -97,7 +97,7 @@
         ]
       },
       {
-        "matcher": "Bash|Monitor",
+        "matcher": "Bash|Monitor|mcp__plugin_oh-my-claudecode_t__sandbox_run|mcp__plugin_oh-my-claudecode_t__sandbox_batch|mcp__t__sandbox_run|mcp__t__sandbox_batch",
         "hooks": [
           {
             "type": "command",
@@ -127,7 +127,7 @@
     ],
     "PermissionRequest": [
       {
-        "matcher": "Bash",
+        "matcher": "Bash|Edit|Write|MultiEdit|NotebookEdit|WebFetch",
         "hooks": [
           {
             "type": "command",
@@ -136,6 +136,40 @@
             "args": [
               "${CLAUDE_PLUGIN_ROOT}/scripts/run.cjs",
               "${CLAUDE_PLUGIN_ROOT}/scripts/permission-handler.mjs"
+            ]
+          }
+        ]
+      },
+      {
+        "matcher": "*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node",
+            "timeout": 5,
+            "async": true,
+            "args": [
+              "${CLAUDE_PLUGIN_ROOT}/scripts/run.cjs",
+              "${CLAUDE_PLUGIN_ROOT}/scripts/session-events.mjs",
+              "deck"
+            ]
+          }
+        ]
+      }
+    ],
+    "Notification": [
+      {
+        "matcher": "idle_prompt",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node",
+            "timeout": 5,
+            "async": true,
+            "args": [
+              "${CLAUDE_PLUGIN_ROOT}/scripts/run.cjs",
+              "${CLAUDE_PLUGIN_ROOT}/scripts/session-events.mjs",
+              "deck"
             ]
           }
         ]

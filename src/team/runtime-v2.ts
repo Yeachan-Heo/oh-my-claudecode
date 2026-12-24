@@ -26,7 +26,6 @@ import {
   readdir,
   readFile,
   rm,
-  stat,
   unlink,
   writeFile,
 } from "fs/promises";
@@ -48,6 +47,17 @@ import {
 import { validateSessionId } from "../lib/worktree-paths.js";
 import { resolveHostBashSessionId } from "../lib/session-id.js";
 import { allocateTasksToWorkers } from "./allocation-policy.js";
+import {
+  isTeamRoutingEnabled,
+  loadTeamRoutingState,
+  workerProfile,
+  type TeamRoutingState,
+} from "./routing-state.js";
+import {
+  trackRecordKey,
+  trustLevelFor,
+  type TrustLevel,
+} from "./track-record.js";
 import type {
   TaskAllocationInput,
   WorkerAllocationInput,
@@ -109,6 +119,7 @@ import {
   resolveDefaultWorkerModel,
   resolveExternalModelsDefaults,
 } from "./model-contract.js";
+import { isReadOnlyTeamWorker, parseWorkerPermissionSwitch } from "./worker-permissions.js";
 import { resolvePreflightBinaryPath } from "./cli-detection.js";
 import {
   assertWorkerBinaryAttested,
@@ -188,6 +199,7 @@ import {
   resolveLeaderBranch,
   isStackBaseEnabled,
 } from "./git-worktree.js";
+export { resolveLeaderBranch } from "./git-worktree.js";
 import { formatOmcCliInvocation } from "../utils/omc-cli-rendering.js";
 import { createSwallowedErrorLogger } from "../lib/swallowed-error.js";
 import type {
@@ -273,6 +285,7 @@ import {
   teamReadTask,
   teamReleaseRecoveryReservation,
   teamRequeueRecoveredTask,
+  recordTeamTrackRecordOutcome,
   teamTransitionTaskStatus,
   teamWriteMonitorSnapshot,
   normalizeTaskRecord,
@@ -1459,6 +1472,8 @@ export interface StartTeamV2Config {
     depends_on?: string[];
     role?: string;
     delegation?: TeamTaskDelegationPlan;
+    /** Startup routing reads `metadata.risk`; other keys are not persisted. */
+    metadata?: Record<string, unknown>;
   }>;
   cwd: string;
   newWindow?: boolean;
@@ -1604,6 +1619,8 @@ interface SpawnV2WorkerOptions {
    * is populated for the completion handler.
    */
   role?: CanonicalTeamRole;
+  /** The role the task names itself (task.role). It alone reaches the worker env as OMC_TEAM_ROLE, which the PreToolUse guard reads. */
+  permissionRole?: CanonicalTeamRole;
   verdictAssignmentId?: string;
   /** CLI home of the account the role names; set only for that role's worker. */
   cliHome?: CliHome;
@@ -2332,7 +2349,7 @@ async function spawnV2Worker(
       opts.workerName,
       opts.agentType,
       process.env,
-      opts.role,
+      opts.permissionRole,
     ),
     ...cliHomeEnv(opts.cliHome),
     OMC_TEAM_STATE_ROOT: teamStateRoot(opts.cwd, opts.teamName),
@@ -3551,6 +3568,7 @@ export async function buildRecoveryPaneContext(
       sagaInput.workerName,
       agentType,
       withPrFlowEnv(process.env, recoveryConfig?.pr_flow_base_branch),
+      worker.permission_role,
     ),
     ...cliHomeEnv(worker.cli_home),
     OMC_TEAM_STATE_ROOT: teamStateRoot(input.cwd, input.teamName),
@@ -7972,15 +7990,72 @@ function resolveWorkerBootstrapInstructions(
   return config.rolePrompt;
 }
 
+/** Inputs `resolveTeamStartupPlan` reads; the caller supplies them, so the plan touches no ambient state. */
+export interface TeamStartupPlanDeps {
+  pluginConfig: PluginConfig;
+  env: NodeJS.ProcessEnv;
+  resolveBinaryPath: (agentType: CliAgentType) => string;
+  resolveLeaderBranch: (cwd: string) => string;
+  /** Routing inputs read from disk; `undefined` when OMC_TEAM_TRACK_RECORD is off. */
+  routing?: TeamRoutingState;
+}
+
+/** One task-to-worker startup allocation; `taskIndex` is the zero-based index into `config.tasks`. */
+export interface StartupAllocation {
+  workerName: string;
+  taskIndex: number;
+  reason: string;
+}
+
+interface StartupAssignment {
+  agentType: CliAgentType;
+  model?: string;
+  reasoningEffort?: string;
+  role?: CanonicalTeamRole;
+  /** The role only when the task names it (task.role); it alone selects the read permission profile. */
+  permissionRole?: CanonicalTeamRole;
+  cliHome?: CliHome;
+}
+
+export interface TeamStartupPlan {
+  sanitizedTeamName: string;
+  instance: TeamInstanceBinding;
+  leaderCwd: string;
+  resolvedRouting: ReturnType<typeof buildResolvedRoutingSnapshot>;
+  externalModelsDefaults: ReturnType<typeof resolveExternalModelsDefaults>;
+  worktreeMode: TeamWorktreeMode;
+  autoMergeLeaderBranch: string | undefined;
+  /** Base branch of the worker PRs; set only with OMC_TEAM_PR_FLOW=1. */
+  prFlowBaseBranch: string | undefined;
+  workspaceMode: "single" | "worktree";
+  workerNames: string[];
+  dependencyByIndex: Map<number, string[]>;
+  /** Trust level per worker; empty when routing state is not loaded. */
+  workerTrust: ReadonlyMap<string, TrustLevel>;
+  startupAllocations: StartupAllocation[];
+  startupByWorker: Map<string, number>;
+  startupAssignments: Map<string, StartupAssignment>;
+  resolvedBinaryPaths: Partial<Record<CliAgentType, string>>;
+  missingBinaryReasons: Array<{ agentType: CliAgentType; reason: string }>;
+}
+
+function readWorktreeModeEnv(env: NodeJS.ProcessEnv): string | undefined {
+  return env.OMC_TEAM_WORKTREE_MODE;
+}
+
 /**
- * Start a team with the v2 event-driven runtime.
- * Creates state directories, writes config + task files, spawns workers via
- * tmux split-panes, and writes CLI API inbox instructions. NO done.json.
- * NO watchdog polling — the leader drives monitoring via monitorTeamV2().
+ * Resolve every startup decision that precedes the first team side effect:
+ * input validation, instance binding, routing snapshot, worktree mode, startup
+ * allocation, and provider binary paths. Reads only `config` and `deps` and
+ * writes nothing. Missing binaries are reported in `missingBinaryReasons`; the
+ * caller decides whether that is fatal.
  */
-export async function startTeamV2(
+export function resolveTeamStartupPlan(
   config: StartTeamV2Config,
-): Promise<TeamRuntimeV2> {
+  deps: TeamStartupPlanDeps,
+): TeamStartupPlan {
+  // An invalid permission switch fails before any pane exists, not in the middle of the launches.
+  parseWorkerPermissionSwitch(process.env.OMC_TEAM_WORKER_PERMISSIONS);
   if (!Array.isArray(config.agentTypes) || config.agentTypes.length === 0) {
     throw new Error("Invalid agent types. Expected at least one provider.");
   }
@@ -8032,10 +8107,10 @@ export async function startTeamV2(
   // for the team's lifetime (stickiness per plan AC-10): spawn/scaleUp/restart
   // all read this snapshot and never re-resolve. Config edits mid-lifetime
   // do NOT change routing — user must recreate the team to pick up changes.
-  const pluginCfg: PluginConfig = config.pluginConfig ?? loadConfig();
+  const pluginCfg = deps.pluginConfig;
   const resolvedRouting = buildResolvedRoutingSnapshot(pluginCfg);
   let worktreeMode: TeamWorktreeMode = normalizeTeamWorktreeMode(
-    process.env.OMC_TEAM_WORKTREE_MODE ?? pluginCfg.team?.ops?.worktreeMode,
+    readWorktreeModeEnv(deps.env) ?? pluginCfg.team?.ops?.worktreeMode,
   );
 
   // Team PR flow (OMC_TEAM_PR_FLOW=1): each worker publishes its own named branch as a pull request
@@ -8058,7 +8133,7 @@ export async function startTeamV2(
       "OMC_TEAM_RESUME_BRANCH cannot be combined with auto-merge: the orchestrator merges omc-team/<team>/<worker>, not the resumed branch",
     );
   }
-  const prFlowBaseBranch = prFlow ? resolveLeaderBranch(leaderCwd) : undefined;
+  const prFlowBaseBranch = prFlow ? deps.resolveLeaderBranch(leaderCwd) : undefined;
   if (prFlow && worktreeMode !== "named") {
     worktreeMode = "named";
   }
@@ -8072,7 +8147,7 @@ export async function startTeamV2(
         "auto-merge requires OMC_RUNTIME_V2=1 (this feature is v2-only).",
       );
     }
-    autoMergeLeaderBranch = resolveLeaderBranch(leaderCwd);
+    autoMergeLeaderBranch = deps.resolveLeaderBranch(leaderCwd);
     const stripped = autoMergeLeaderBranch
       .replace(/^refs\/heads\//i, "")
       .toLowerCase();
@@ -8093,12 +8168,12 @@ export async function startTeamV2(
   const agentTypes = config.agentTypes as CliAgentType[];
   const externalModelsDefaults = resolveExternalModelsDefaults(
     pluginCfg.externalModels?.defaults,
-    process.env,
+    deps.env,
   );
   const resolveDefaultModel = (agentType: CliAgentType): string | undefined => {
     return resolveDefaultWorkerModel(
       agentType,
-      process.env,
+      deps.env,
       externalModelsDefaults,
     );
   };
@@ -8106,17 +8181,36 @@ export async function startTeamV2(
   // Resolve the exact startup allocation before any side effects so preflight
   // covers only providers that can actually be launched. Explicit owners win;
   // the remaining tasks use the same role-aware allocator as startup below.
-  const startupAllocations: Array<{ workerName: string; taskIndex: number }> =
-    [];
+  const startupAllocations: StartupAllocation[] = [];
   const unownedTaskIndices: number[] = [];
   for (let i = 0; i < config.tasks.length; i++) {
     const dependencies = dependencyByIndex.get(i) ?? [];
     if (dependencies.length > 0) continue;
     const owner = config.tasks[i]?.owner;
     if (typeof owner === "string" && workerNameSet.has(owner)) {
-      startupAllocations.push({ workerName: owner, taskIndex: i });
+      startupAllocations.push({
+        workerName: owner,
+        taskIndex: i,
+        reason: "explicit owner",
+      });
     } else {
       unownedTaskIndices.push(i);
+    }
+  }
+  // Worker identity for allocation and trust: the fallback agent type and the configured role.
+  const workerIdentity = (i: number): { agentType: string; role: string } => {
+    const agentType = (agentTypes[i % agentTypes.length] ??
+      agentTypes[0] ??
+      "claude") as string;
+    return { agentType, role: config.workerRoles?.[i] ?? agentType };
+  };
+  const workerTrust = new Map<string, TrustLevel>();
+  if (deps.routing) {
+    for (let i = 0; i < workerNames.length; i++) {
+      const { agentType, role } = workerIdentity(i);
+      const completions =
+        deps.routing.trackRecord[trackRecordKey(agentType, role)]?.completions ?? 0;
+      workerTrust.set(workerNames[i]!, trustLevelFor(completions));
     }
   }
   if (unownedTaskIndices.length > 0) {
@@ -8126,18 +8220,24 @@ export async function startTeamV2(
         subject: config.tasks[idx].subject,
         description: config.tasks[idx].description,
         ...(config.tasks[idx].role ? { role: config.tasks[idx].role } : {}),
+        ...(typeof config.tasks[idx].metadata?.risk === "string"
+          ? { risk: config.tasks[idx].metadata!.risk as string }
+          : {}),
       }),
     );
     const allocationWorkers: WorkerAllocationInput[] = workerNames.map(
-      (name, i) => ({
-        name,
-        role:
-          config.workerRoles?.[i] ??
-          ((agentTypes[i % agentTypes.length] ??
-            agentTypes[0] ??
-            "claude") as string),
-        currentLoad: 0,
-      }),
+      (name, i) => {
+        const { agentType, role } = workerIdentity(i);
+        const profile = workerProfile(deps.routing, role, agentType);
+        const trust = workerTrust.get(name);
+        return {
+          name,
+          role,
+          currentLoad: 0,
+          ...(profile ? { profile } : {}),
+          ...(trust ? { trust } : {}),
+        };
+      },
     );
     for (const r of allocateTasksToWorkers(
       allocationTasks,
@@ -8146,6 +8246,7 @@ export async function startTeamV2(
       startupAllocations.push({
         workerName: r.workerName,
         taskIndex: Number(r.taskId),
+        reason: r.reason,
       });
     }
   }
@@ -8163,20 +8264,10 @@ export async function startTeamV2(
   // assignments only. Unsupported, relative, missing, or untrusted selected
   // providers fail before any team state or multiplexer side effect is created.
   const resolvedBinaryPaths: Partial<Record<CliAgentType, string>> = {};
-  const resolvedBinaryAttestations: Partial<
-    Record<CliAgentType, WorkerBinaryAttestation>
-  > = {};
   const missingBinaryReasons: Array<{
     agentType: CliAgentType;
     reason: string;
   }> = [];
-  type StartupAssignment = {
-    agentType: CliAgentType;
-    model?: string;
-    reasoningEffort?: string;
-    role?: CanonicalTeamRole;
-    cliHome?: CliHome;
-  };
   const startupAssignments = new Map<string, StartupAssignment>();
   const effectiveAgentTypes = new Set<CliAgentType>();
   for (let i = 0; i < workerNames.length; i++) {
@@ -8210,6 +8301,9 @@ export async function startTeamV2(
       reasoningEffort: resolvedAssignment.reasoningEffort,
       ...(resolvedAssignment.role ? { role: resolvedAssignment.role } : {}),
       ...(resolvedAssignment.cliHome ? { cliHome: resolvedAssignment.cliHome } : {}),
+      ...(taskIndex !== undefined && resolvedAssignment.role && config.tasks[taskIndex]!.role
+        ? { permissionRole: resolvedAssignment.role }
+        : {}),
     };
     startupAssignments.set(workerName, assignment);
     effectiveAgentTypes.add(assignment.agentType);
@@ -8217,23 +8311,83 @@ export async function startTeamV2(
   for (const agentType of effectiveAgentTypes) {
     try {
       resolvedBinaryPaths[agentType] =
-        resolvePreflightBinaryPath(agentType).path;
+        deps.resolveBinaryPath(agentType);
     } catch (err) {
       const reason = err instanceof Error ? err.message : String(err);
       missingBinaryReasons.push({ agentType, reason });
     }
   }
-  if (missingBinaryReasons.length > 0) {
-    const missing = missingBinaryReasons
+
+  return {
+    sanitizedTeamName: sanitized,
+    instance,
+    leaderCwd,
+    resolvedRouting,
+    externalModelsDefaults,
+    worktreeMode,
+    autoMergeLeaderBranch,
+    prFlowBaseBranch,
+    workspaceMode,
+    workerNames,
+    dependencyByIndex,
+    workerTrust,
+    startupAllocations,
+    startupByWorker,
+    startupAssignments,
+    resolvedBinaryPaths,
+    missingBinaryReasons,
+  };
+}
+
+/**
+ * Start a team with the v2 event-driven runtime.
+ * Creates state directories, writes config + task files, spawns workers via
+ * tmux split-panes, and writes CLI API inbox instructions. NO done.json.
+ * NO watchdog polling — the leader drives monitoring via monitorTeamV2().
+ */
+export async function startTeamV2(
+  config: StartTeamV2Config,
+): Promise<TeamRuntimeV2> {
+  const pluginCfg: PluginConfig = config.pluginConfig ?? loadConfig();
+  // Decided once at team start and stored in the team config: worker processes never receive OMC_TEAM_TRACK_RECORD.
+  const trackRecordEnabled = isTeamRoutingEnabled();
+  const plan = resolveTeamStartupPlan(config, {
+    pluginConfig: pluginCfg,
+    env: process.env,
+    resolveBinaryPath: (agentType) => resolvePreflightBinaryPath(agentType).path,
+    resolveLeaderBranch,
+    routing: await loadTeamRoutingState(resolve(config.cwd)),
+  });
+  if (plan.missingBinaryReasons.length > 0) {
+    const missing = plan.missingBinaryReasons
       .map(({ agentType, reason }) => `${agentType}:${reason}`)
       .join(";");
     throw new Error(`cli_binary_preflight_failed:${missing}`);
   }
-  for (const agentType of effectiveAgentTypes) {
-    const attestation = attestWorkerBinary(
-      agentType,
-      resolvedBinaryPaths[agentType]!,
-    );
+  const {
+    sanitizedTeamName: sanitized,
+    instance,
+    leaderCwd,
+    resolvedRouting,
+    externalModelsDefaults,
+    worktreeMode,
+    autoMergeLeaderBranch,
+    prFlowBaseBranch,
+    workspaceMode,
+    workerNames,
+    dependencyByIndex,
+    startupByWorker,
+    startupAssignments,
+    resolvedBinaryPaths,
+  } = plan;
+  const agentTypes = config.agentTypes as CliAgentType[];
+  const resolvedBinaryAttestations: Partial<
+    Record<CliAgentType, WorkerBinaryAttestation>
+  > = {};
+  for (const [agentType, binaryPath] of Object.entries(resolvedBinaryPaths) as Array<
+    [CliAgentType, string]
+  >) {
+    const attestation = attestWorkerBinary(agentType, binaryPath);
     if (attestation) resolvedBinaryAttestations[agentType] = attestation;
   }
 
@@ -8306,6 +8460,7 @@ export async function startTeamV2(
       {
         agentType: CliAgentType;
         role?: CanonicalTeamRole;
+        permissionRole?: CanonicalTeamRole;
         cliHome?: CliHome;
         descriptor: WorkerLaunchDescriptor;
         verdictAssignmentId?: string;
@@ -8443,6 +8598,10 @@ export async function startTeamV2(
             resolvedBinaryPath: binary,
             model: assignment.model,
             reasoningEffort: assignment.reasoningEffort,
+            ...(assignment.permissionRole ? { role: assignment.permissionRole } : {}),
+            ...(assignment.cliHome ? { cliHome: assignment.cliHome } : {}),
+            ...(outputFile ? { output_file: outputFile } : {}),
+            stateRoot: teamStateRoot(leaderCwd, sanitized),
           },
           promptArgs,
         );
@@ -8453,6 +8612,7 @@ export async function startTeamV2(
         preparedLaunches.set(workerName, {
           agentType: assignment.agentType,
           ...(assignment.role ? { role: assignment.role } : {}),
+          ...(assignment.permissionRole ? { permissionRole: assignment.permissionRole } : {}),
           ...(assignment.cliHome ? { cliHome: assignment.cliHome } : {}),
           descriptor,
           ...(verdictAssignmentId ? { verdictAssignmentId } : {}),
@@ -8496,6 +8656,7 @@ export async function startTeamV2(
             ? { reviewerRole: true }
             : {}),
           ...(prFlowPublishBase(prepared.role, prFlowBaseBranch) !== undefined ? { prFlowBaseBranch } : {}),
+          readOnlyRole: isReadOnlyTeamWorker(prepared.agentType, prepared.permissionRole),
         });
         const worktree = workerWorktrees.get(wName);
         if (worktree) {
@@ -8547,6 +8708,7 @@ export async function startTeamV2(
         worker_cli: preparedLaunches.get(wName)!.descriptor.provider,
         launch_descriptor: preparedLaunches.get(wName)!.descriptor,
         ...(preparedLaunches.get(wName)?.cliHome ? { cli_home: preparedLaunches.get(wName)!.cliHome } : {}),
+        ...(preparedLaunches.get(wName)?.permissionRole ? { permission_role: preparedLaunches.get(wName)!.permissionRole } : {}),
         assigned_tasks: [] as string[],
         working_dir: worktree?.path ?? leaderCwd,
         team_state_root: teamStateRoot(leaderCwd, sanitized),
@@ -8599,6 +8761,7 @@ export async function startTeamV2(
       workspace_mode: workspaceMode,
       worktree_mode: worktreeMode,
       ...(prFlowBaseBranch !== undefined ? { pr_flow_base_branch: prFlowBaseBranch } : {}),
+      track_record_enabled: trackRecordEnabled,
       ...(isStackBaseEnabled() ? { stack_base: true } : {}),
       lifecycle_state: "starting",
       service_descriptor: config.autoMerge
@@ -8669,6 +8832,7 @@ export async function startTeamV2(
       workspace_mode: teamConfig.workspace_mode,
       worktree_mode: teamConfig.worktree_mode,
       ...(teamConfig.pr_flow_base_branch !== undefined ? { pr_flow_base_branch: teamConfig.pr_flow_base_branch } : {}),
+      track_record_enabled: teamConfig.track_record_enabled,
       ...(teamConfig.stack_base === true ? { stack_base: true } : {}),
       leader_pane_id: leaderPaneId,
       hud_pane_id: null,
@@ -8745,6 +8909,7 @@ export async function startTeamV2(
           autoMerge: Boolean(config.autoMerge),
           ...(prFlowBaseBranch !== undefined ? { prFlowBaseBranch } : {}),
           ...(prepared.role ? { role: prepared.role } : {}),
+          ...(prepared.permissionRole ? { permissionRole: prepared.permissionRole } : {}),
           ...(prepared.cliHome ? { cliHome: prepared.cliHome } : {}),
           ...(prepared.verdictAssignmentId
             ? { verdictAssignmentId: prepared.verdictAssignmentId }
@@ -9258,6 +9423,9 @@ async function processCliWorkerVerdictsUnderLock(
   );
   const logCursorTransitionMarkerFailure = createSwallowedErrorLogger(
     "team.runtime-v2.processCliWorkerVerdicts Cursor transition marker failed",
+  );
+  const logTrackRecordFailure = createSwallowedErrorLogger(
+    "team.runtime-v2.processCliWorkerVerdicts track record failed",
   );
   const logCursorTransitionFailure = async (
     outputFile: string,
@@ -10131,6 +10299,22 @@ async function processCliWorkerVerdictsUnderLock(
         await teamMarkTaskCompleted(sanitized, targetTaskId, cwd).catch(
           logCompletionMarkerFailure,
         );
+      }
+      // A status transition records the outcome; the verdict publish is the other path that completes a task.
+      try {
+        const published = await teamReadTask(sanitized, targetTaskId, cwd);
+        if (published) {
+          const durationMs = Date.now() - Date.parse(published.created_at);
+          await recordTeamTrackRecordOutcome(
+            sanitized,
+            cwd,
+            worker.name,
+            terminalStatus,
+            Number.isFinite(durationMs) && durationMs >= 0 ? durationMs : 0,
+          );
+        }
+      } catch (error) {
+        logTrackRecordFailure(error);
       }
     }
 
@@ -11169,10 +11353,17 @@ export async function shutdownTeamV2(
       shutdownRequestTimes.set(w.name, requestedAt);
       // Write shutdown inbox
       const shutdownRoot = workerInstructionStateRoot(cwd, sanitized);
-      const shutdownAckPath = `${shutdownRoot}/workers/${w.name}/shutdown-ack.json`;
+      // A read role cannot run Write, and Edit does not expand $OMC_TEAM_STATE_ROOT: it changes its ack at the absolute path, after a Read.
+      const isReadOnlyAck = isReadOnlyTeamWorker(w.launch_descriptor?.provider ?? w.worker_cli ?? "", w.permission_role);
+      const shutdownAckPath = isReadOnlyAck
+        ? absPath(cwd, TeamPaths.shutdownAck(sanitized, w.name))
+        : `${shutdownRoot}/workers/${w.name}/shutdown-ack.json`;
+      const ackInstruction = isReadOnlyAck
+        ? `Edit your ack file at ${shutdownAckPath} (read it first, then replace its content) with the ack below`
+        : `Write your ack to: ${shutdownAckPath}`;
       const shutdownInbox = force
-        ? `# Shutdown Request\n\nThe leader requests forced shutdown. Please wrap up if possible and acknowledge promptly.\n\nWrite your ack to: ${shutdownAckPath}\nFormat:\n- Accept: {"status":"accept","reason":"ok","updated_at":"<iso>"}\n\nThis is a forced shutdown: a rejection does not veto termination. After acknowledging, exit your session; do not resume task work.\n`
-        : `# Shutdown Request\n\nThe leader requests shutdown. Please wrap up if possible and respond with your shutdown decision.\n\nWrite your ack to: ${shutdownAckPath}\nFormat:\n- Accept: {"status":"accept","reason":"ok","updated_at":"<iso>"}\n- Reject: {"status":"reject","reason":"still working","updated_at":"<iso>"}\n\nIf you accept, exit your session. If you reject, remain active for task work and mailbox instructions; do not exit because of this request.\n`;
+        ? `# Shutdown Request\n\nThe leader requests forced shutdown. Please wrap up if possible and acknowledge promptly.\n\n${ackInstruction}\nFormat:\n- Accept: {"status":"accept","reason":"ok","updated_at":"<iso>"}\n\nThis is a forced shutdown: a rejection does not veto termination. After acknowledging, exit your session; do not resume task work.\n`
+        : `# Shutdown Request\n\nThe leader requests shutdown. Please wrap up if possible and respond with your shutdown decision.\n\n${ackInstruction}\nFormat:\n- Accept: {"status":"accept","reason":"ok","updated_at":"<iso>"}\n- Reject: {"status":"reject","reason":"still working","updated_at":"<iso>"}\n\nIf you accept, exit your session. If you reject, remain active for task work and mailbox instructions; do not exit because of this request.\n`;
       await writeWorkerInbox(sanitized, w.name, shutdownInbox, cwd);
     } catch (err) {
       process.stderr.write(
@@ -11214,8 +11405,9 @@ export async function shutdownTeamV2(
       // readShutdownAck answers null for a missing file and for a failed read alike. Only a proven
       // absence, checked after the provider is dead (so no ack can follow), stops the wait: a read error,
       // a partial write or a stale ack keeps waiting for the ack, as before.
-      await stat(absPath(cwd, TeamPaths.shutdownAck(sanitized, worker.name)));
-      return false;
+      // The leader's placeholder for a read role is no ack, and a dead provider writes none after it. A partial or unreadable file keeps waiting.
+      const ack = JSON.parse(await readFile(absPath(cwd, TeamPaths.shutdownAck(sanitized, worker.name)), "utf-8")) as { status?: unknown };
+      return ack.status === "pending";
     } catch (error) {
       return (error as NodeJS.ErrnoException | undefined)?.code === "ENOENT";
     }

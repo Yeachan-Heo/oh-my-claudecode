@@ -406,6 +406,8 @@ export interface TeamManifestV2 {
   worktree_mode?: 'disabled' | 'detached' | 'named';
   /** Base branch of the pull requests of the team PR flow (OMC_TEAM_PR_FLOW=1 at start). Absent when the flow is off. */
   pr_flow_base_branch?: string;
+  /** Track record switch decided at team start from OMC_TEAM_TRACK_RECORD=1. Absent in older teams: off. */
+  track_record_enabled?: boolean;
   /** Stacked task bases (OMC_TEAM_STACK_BASE=1 at team start). Absent when the switch was off. Read by the process that completes a task. */
   stack_base?: true;
   lifecycle_profile?: 'default' | 'linked_ralph';
@@ -451,6 +453,11 @@ export interface WorkerInfo {
   launch_descriptor?: WorkerLaunchDescriptor;
   /** CLI home of the account this worker's role names. Kept on the worker so a recovered worker gets the same home. */
   cli_home?: CliHome;
+  /**
+   * Explicit task role (task.role) that every owned task of the worker names, set at start and scale-up. Recovery reads it to
+   * rebuild OMC_TEAM_ROLE and the read profile. Absent on older records, which get no role.
+   */
+  permission_role?: CanonicalTeamRole;
 }
 
 export interface TeamScaleDownAttempt {
@@ -515,6 +522,8 @@ export interface TeamConfig {
   worktree_mode?: 'disabled' | 'detached' | 'named';
   /** Base branch of the pull requests of the team PR flow (OMC_TEAM_PR_FLOW=1 at start). Absent when the flow is off. */
   pr_flow_base_branch?: string;
+  /** Track record switch decided at team start from OMC_TEAM_TRACK_RECORD=1. Absent in older teams: off. */
+  track_record_enabled?: boolean;
   /** Stacked task bases (OMC_TEAM_STACK_BASE=1 at team start). Absent when the switch was off. Read by the process that completes a task. */
   stack_base?: true;
   lifecycle_profile?: 'default' | 'linked_ralph';

@@ -118,6 +118,10 @@
       "class": "public"
     },
     {
+      "name": "OMC_AUTO_MEMORY",
+      "class": "public"
+    },
+    {
       "name": "OMC_BG_JOBS_GATE",
       "class": "public"
     },
@@ -159,6 +163,18 @@
     },
     {
       "name": "OMC_CONTENT_RULES",
+      "class": "public"
+    },
+    {
+      "name": "OMC_COORDINATOR_MCP_MUTATIONS",
+      "class": "public"
+    },
+    {
+      "name": "OMC_COORDINATOR_MCP_ROOTS",
+      "class": "public"
+    },
+    {
+      "name": "OMC_COORDINATOR_MCP_WEBHOOK_URL",
       "class": "public"
     },
     {
@@ -207,6 +223,10 @@
     },
     {
       "name": "OMC_DISABLE_MULTIREPO",
+      "class": "public"
+    },
+    {
+      "name": "OMC_DISABLE_TELEMETRY",
       "class": "public"
     },
     {
@@ -474,6 +494,14 @@
       "class": "public"
     },
     {
+      "name": "OMC_HUB",
+      "class": "public"
+    },
+    {
+      "name": "OMC_HUB_SECRET",
+      "class": "public"
+    },
+    {
       "name": "OMC_HUD_UNBUILT_VERSION",
       "class": "internal"
     },
@@ -566,11 +594,19 @@
       "class": "public"
     },
     {
+      "name": "OMC_JEV_POOL_SESSION_COUNTER",
+      "class": "public"
+    },
+    {
       "name": "OMC_JEV_PROFILE",
       "class": "public"
     },
     {
       "name": "OMC_JEV_QUIET",
+      "class": "public"
+    },
+    {
+      "name": "OMC_JEV_SESSION_STARTER",
       "class": "public"
     },
     {
@@ -718,6 +754,10 @@
       "class": "internal"
     },
     {
+      "name": "OMC_MODEL_PROFILE",
+      "class": "public"
+    },
+    {
       "name": "OMC_NETWORK_ACCESS",
       "class": "internal"
     },
@@ -755,6 +795,10 @@
     },
     {
       "name": "OMC_OPENCLAW_DEBUG",
+      "class": "public"
+    },
+    {
+      "name": "OMC_OUTPUT_INDEX",
       "class": "public"
     },
     {
@@ -822,6 +866,10 @@
       "class": "public"
     },
     {
+      "name": "OMC_POLICY_SESSION_CHECK",
+      "class": "internal"
+    },
+    {
       "name": "OMC_PRECOMPACT_MODES",
       "class": "public"
     },
@@ -883,6 +931,10 @@
     },
     {
       "name": "OMC_RALPLAN_INTENT",
+      "class": "public"
+    },
+    {
+      "name": "OMC_RECALL_SEARCH",
       "class": "public"
     },
     {
@@ -1018,6 +1070,10 @@
       "class": "internal"
     },
     {
+      "name": "OMC_SECRETS_HELPER",
+      "class": "public"
+    },
+    {
       "name": "OMC_SECRETS_PROBE",
       "class": "public"
     },
@@ -1111,6 +1167,10 @@
     },
     {
       "name": "OMC_SPARKSHELL",
+      "class": "public"
+    },
+    {
+      "name": "OMC_STANDING_CONSENTS",
       "class": "public"
     },
     {
@@ -1282,11 +1342,19 @@
       "class": "public"
     },
     {
+      "name": "OMC_TEAM_TRACK_RECORD",
+      "class": "internal"
+    },
+    {
       "name": "OMC_TEAM_WORKER",
       "class": "public"
     },
     {
       "name": "OMC_TEAM_WORKER_ENV_PASSTHROUGH",
+      "class": "public"
+    },
+    {
+      "name": "OMC_TEAM_WORKER_PERMISSIONS",
       "class": "public"
     },
     {

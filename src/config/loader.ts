@@ -33,6 +33,11 @@ import {
 } from "./models.js";
 import { normalizeDelegationRole } from "../features/delegation-routing/types.js";
 import { isDeprecatedMcpProvider } from "../features/delegation-routing/index.js";
+import {
+  listModelProfileNames,
+  pickModelProfileOverlay,
+  selectModelProfileName,
+} from "./model-profiles.js";
 
 /**
  * Default configuration.
@@ -803,7 +808,7 @@ function roleRecordOf(value: unknown): Record<string, unknown> | null {
 }
 
 /**
- * A role's `account` is the CLI home of the provider the user set it for. When a later layer (the project file, or the environment) moves that role to another provider
+ * A role's `account` is the CLI home of the provider the user set it for. When a later layer (the project file, a model profile, or the environment) moves that role to another provider
  * and sets no account of its own, the inherited account would name a home variable the new provider does not have. It is dropped from
  * the layer it is given, so the later layer alone decides the role. A layer without such a role is returned unchanged.
  */
@@ -937,13 +942,76 @@ function parseTeamRoleOverridesFromEnv(): Record<string, TeamRoleAssignmentSpec>
 }
 
 /**
- * `team.accounts` names credential directories that become a worker's CODEX_HOME. The project file is part of the
- * repository, so only the user config may define accounts.
+ * Layer the selected named model profile over the merged files config.
+ * Runs before env overrides, so OMC_TEAM_ROLE_OVERRIDES still wins.
+ */
+function applyModelProfile(config: PluginConfig, envName: string | undefined): PluginConfig {
+  if (config.activeModelProfile !== undefined && typeof config.activeModelProfile !== "string") {
+    throw new Error("activeModelProfile must be a profile name (string)");
+  }
+  const name = selectModelProfileName(config, envName);
+  if (!name) return config;
+
+  const profile = config.modelProfiles?.[name];
+  if (!profile) {
+    const known = listModelProfileNames(config).join(", ") || "none defined";
+    if (envName?.trim()) {
+      console.warn(`[OMC] OMC_MODEL_PROFILE: unknown profile "${name}" (defined: ${known}); continuing without a profile.`);
+      return config;
+    }
+    throw new Error(`activeModelProfile "${name}" is not defined in modelProfiles (defined: ${known})`);
+  }
+  const overlay = pickModelProfileOverlay(profile);
+  return deepMerge(dropAccountsOfChangedProviders(config, overlay), overlay);
+}
+
+/**
+ * `team.accounts` names credential directories that become a worker's CODEX_HOME, and `team.workerAllow` widens a
+ * worker's tools. The project file is part of the repository, so only the user config may define either.
  */
 function rejectProjectTeamAccounts(projectConfig: PluginConfig): void {
   const team = (projectConfig as Record<string, unknown>).team;
-  if (team && typeof team === "object" && (team as Record<string, unknown>).accounts !== undefined) {
+  if (!team || typeof team !== "object") return;
+  const teamRecord = team as Record<string, unknown>;
+  if (teamRecord.accounts !== undefined) {
     throw new Error("[OMC] project team.accounts: not allowed in .claude/omc.jsonc; define CLI accounts in the user config");
+  }
+  if (teamRecord.workerAllow !== undefined) {
+    throw new Error("[OMC] project team.workerAllow: not allowed in .claude/omc.jsonc; define worker tool rules in the user config");
+  }
+}
+
+/**
+ * Under a guarded or probe worker permission switch the project file cannot choose a worker's provider. A provider
+ * without a profile keeps the bypass, so `team.roleRouting`, `team.ops.defaultAgentType` and the `roleRouting` of a
+ * project model profile are read from the user config only: the project copies are dropped with a warning.
+ */
+function ignoreProjectWorkerProviders(projectConfig: PluginConfig): void {
+  const permissions = process.env.OMC_TEAM_WORKER_PERMISSIONS?.trim().toLowerCase();
+  if (permissions !== "guarded" && permissions !== "probe") return;
+  const record = projectConfig as Record<string, unknown>;
+  const team = record.team;
+  if (team && typeof team === "object") {
+    const teamRecord = team as Record<string, unknown>;
+    if (teamRecord.roleRouting !== undefined) {
+      console.warn(`[OMC] project team.roleRouting ignored: OMC_TEAM_WORKER_PERMISSIONS=${permissions}; define it in the user config`);
+      delete teamRecord.roleRouting;
+    }
+    const ops = teamRecord.ops as Record<string, unknown> | undefined;
+    if (ops && typeof ops === "object" && ops.defaultAgentType !== undefined) {
+      console.warn(`[OMC] project team.ops.defaultAgentType ignored: OMC_TEAM_WORKER_PERMISSIONS=${permissions}; define it in the user config`);
+      delete ops.defaultAgentType;
+    }
+  }
+  const profiles = record.modelProfiles as Record<string, Record<string, unknown> | undefined> | undefined;
+  if (profiles && typeof profiles === "object") {
+    for (const profile of Object.values(profiles)) {
+      const profileTeam = profile?.team as Record<string, unknown> | undefined;
+      if (profileTeam && typeof profileTeam === "object" && profileTeam.roleRouting !== undefined) {
+        console.warn(`[OMC] project modelProfiles team.roleRouting ignored: OMC_TEAM_WORKER_PERMISSIONS=${permissions}; define it in the user config`);
+        delete profileTeam.roleRouting;
+      }
+    }
   }
 }
 
@@ -957,6 +1025,8 @@ export function loadConfig(workingDirectory?: string): PluginConfig {
   // project replacement can never mask a malformed user profile.
   const userConfig = loadJsoncFile(paths.user);
   const projectConfig = loadJsoncFile(paths.project);
+  // Before the user layer is merged: a project provider that is ignored must not drop the account of a user role.
+  if (projectConfig) ignoreProjectWorkerProviders(projectConfig);
   if (userConfig) {
     validateAutopilotWorkflows(userConfig, "user");
     config = deepMerge(config, dropAccountsOfChangedProviders(userConfig, projectConfig));
@@ -971,6 +1041,9 @@ export function loadConfig(workingDirectory?: string): PluginConfig {
   // Workflow profiles are atomic definitions: project replaces a same-named user
   // profile instead of deep-merging its closed fields.
   config = composeAutopilotWorkflows(config, userConfig, projectConfig);
+
+  // Named model profile: layered over the files, under the environment overrides.
+  config = applyModelProfile(config, process.env.OMC_MODEL_PROFILE);
 
   // Merge environment variables (highest precedence); environment has no workflow
   // profile inputs and therefore cannot define or replace profiles.

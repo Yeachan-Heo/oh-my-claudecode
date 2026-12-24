@@ -641,6 +641,25 @@ describe('unified MCP registry sync', () => {
     expect(second.content).toBe(result.content);
   });
 
+  it('does not duplicate a user-owned table after a multiline delimiter in a comment', () => {
+    const existingToml = [
+      'model = "x" # note = """',
+      '[mcp_servers.x]',
+      'command = "uvx"',
+      '',
+    ].join('\n');
+
+    const result = syncCodexConfigToml(existingToml, {
+      x: {
+        command: 'npx',
+        args: ['-y', 'x'],
+      },
+    });
+
+    expect(result.content.match(/\[mcp_servers\.x\]/g)).toHaveLength(1);
+    expect(result.content).not.toContain('# BEGIN OMC MANAGED MCP REGISTRY');
+  });
+
   it('normalizes quoted TOML table keys without splitting quoted dots', () => {
     const existingToml = [
       '[mcp_servers . "exa"]',
@@ -1567,7 +1586,7 @@ describe('unified MCP registry sync', () => {
     expect(status.claudeMismatched).toEqual([]);
   });
 
-  it('rejects physical multiline arrays (issue #3601)', () => {
+  it('reads physical multiline arrays in full and reports a server whose args the registry lacks (issue #3601)', () => {
     const registry = {
       multiline: { command: 'python', args: ['prefix', 'second'] },
     };
@@ -1593,8 +1612,10 @@ describe('unified MCP registry sync', () => {
 
     const status = inspectUnifiedMcpRegistrySync();
 
+    // `multiline` has its args read in full, so it matches. `multiline_control` has the same args in Codex but none in the
+    // registry, which is a real mismatch; before the args were read, the missing args hid it.
     expect(status.codexMissing).toEqual([]);
-    expect(status.codexMismatched).toEqual(['multiline']);
+    expect(status.codexMismatched).toEqual(['multiline_control']);
     expect(status.claudeMissing).toEqual([]);
     expect(status.claudeMismatched).toEqual([]);
   });

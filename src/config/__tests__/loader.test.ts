@@ -573,6 +573,37 @@ describe("team.roleRouting (Option E)", () => {
     }
   });
 
+  it("drops the user's account of a role that the active model profile moves to another provider", () => {
+    const tempDir = mkdtempSync(join(tmpdir(), "omc-team-account-profile-moved-"));
+    try {
+      writeAccountLayers(tempDir, { provider: "codex" });
+      writeFileSync(
+        join(tempDir, ".claude", "omc.jsonc"),
+        JSON.stringify({
+          activeModelProfile: "alt",
+          modelProfiles: { alt: { team: { roleRouting: { critic: { provider: "gemini" } } } } },
+        }),
+      );
+      expect(loadConfig().team?.roleRouting?.critic).toEqual({ provider: "gemini" });
+    } finally {
+      rmSync(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  it("keeps the user's account when the project provider is ignored under guarded worker permissions", () => {
+    const tempDir = mkdtempSync(join(tmpdir(), "omc-team-account-ignored-"));
+    try {
+      writeAccountLayers(tempDir, { provider: "gemini" });
+      vi.stubEnv("OMC_TEAM_WORKER_PERMISSIONS", "guarded");
+      vi.spyOn(console, "warn").mockImplementation(() => {});
+      expect(loadConfig().team?.roleRouting?.critic).toEqual({ provider: "codex", account: "codex-2" });
+    } finally {
+      vi.restoreAllMocks();
+      vi.unstubAllEnvs();
+      rmSync(tempDir, { recursive: true, force: true });
+    }
+  });
+
   it("keeps the user's account of a role that the project leaves on the same provider", () => {
     const tempDir = mkdtempSync(join(tmpdir(), "omc-team-account-kept-"));
     try {
