@@ -106,12 +106,13 @@ const BUDGET_BYTES: Record<string, number> = {
   effect: 1300,
   artifact: 1800,
   info: 650,
-  x: 700,
+  x: 3000,
   gitlab: 3400,
   // The group's built-in entries only (custom_tools_reload, 446 bytes with its destructive hint and its description): the user's
   // tools are read at start-up and are not part of the fixed budget.
   custom: 450,
   document: 550,
+  code: 4600,
   review: 3000,
   secrets: 1100,
   media: 2400, // video_generate and music_generate with FAL_KEY and the fal models written in beforeAll; estimated by hand, not measured yet

@@ -47,6 +47,7 @@ import { isJevLogContextEnabled, isJevRowTelemetryEnabled, JEV_ROW_NO_ANSWER, je
 import { denialMarker, denialStateFileName, isDenialSwitchOn, registerDenial } from './lib/jev-denial-counter.mjs';
 import { JEV_POINTS } from './lib/jev-points.mjs';
 import { loadContextText } from './lib/context-text-loader.mjs';
+import { agentPointerBlock } from './lib/code-pointers.mjs';
 import { recordTurnTool } from './lib/plan-turn-guard.mjs';
 import { evaluateRoleToolCall, roleBashAllowedSummary, roleBashGuardMode, roleBashGuardRoles, roleGuardsTool } from './lib/role-bash-guard.mjs';
 import { bashInterceptRules, denyBashCommand, interceptCoveredCommands, rewriteBashCommand } from './lib/bash-intercept.mjs';
@@ -3222,6 +3223,24 @@ function denialReasonWithCounter(guard, reason, data, stateDir) {
   }
 }
 
+// Code pointers (OMC_CODE_POINTERS_AGENTS=1): an Agent or Task call runs with the block at the end of its prompt, through
+// updatedInput alone. The permission decision stays as the guards left it: the block never allows a call. A refusal or an ask
+// is left as it is.
+function withCodePointers(output, input) {
+  if (!codePointerBlock) return output;
+  const hook = output.hookSpecificOutput;
+  if (hook && (hook.permissionDecision === 'deny' || hook.permissionDecision === 'ask')) return output;
+  const base = hook?.updatedInput ?? input?.tool_input ?? input?.toolInput ?? {};
+  if (typeof base.prompt !== 'string' || base.prompt === '') return output;
+  return {
+    ...output,
+    hookSpecificOutput: {
+      ...(hook ?? { hookEventName: 'PreToolUse' }),
+      updatedInput: { ...base, prompt: `${base.prompt}\n\n${codePointerBlock}` },
+    },
+  };
+}
+
 // Opt-in (OMC_BG_JOBS_GATE=1): a background Bash or Agent call of a subagent is recorded for its SubagentStop gate, which holds the stop
 // while the host lists the job as running (scripts/lib/owned-jobs.mjs). The main thread's calls are not recorded. Fail-open.
 async function recordOwnedBackgroundJob(data, toolName, omcRoot, sessionId) {
@@ -3411,6 +3430,7 @@ function emitPreToolUseOutput(output, input, space = 0) {
   output = withToolPolicyContext(output);
   output = withUpdatedInputNote(output);
   output = withContentRuleContext(output);
+  output = withCodePointers(output, input);
   output = withPendingToolAsk(output);
   // After the tool ask, so that the memory reason is shown next to it.
   output = withPendingMemoryAsk(output);
@@ -3473,6 +3493,9 @@ function emitPreToolUseOutput(output, input, space = 0) {
 // deny reason, and every output of the hook is cleaned and bounded in emitPreToolUseOutput, only when the switch is on. main()
 // loads the module right after it reads the input; with the switch off nothing is imported.
 let contextText = null;
+// Code pointers (OMC_CODE_POINTERS_AGENTS=1): the block for the prompt of the Agent or Task call being decided, set in main and added
+// to an allowed call by withCodePointers. Empty while the switch is off or the call is not an Agent or Task call.
+let codePointerBlock = '';
 // Texts that a refusal asks the model to give back exactly (the expected /goal objective): cleanHookOutput does not cut them.
 const wholeTexts = [];
 // Plan write guard (opt-in, OMC_PLANNER_WRITE_GUARD=1): a Write, Edit, MultiEdit, NotebookEdit, apply_patch or text_edit
@@ -5119,6 +5142,9 @@ async function main() {
 
     if (toolName === 'Task' || toolName === 'Agent') {
       const toolInput = data.toolInput || data.tool_input || null;
+      const pointerPrompt = (updatedToolInput || toolInput)?.prompt;
+      // Not in auto mode, where an input changed without a decision may be rejected (as for the Bash rewrite below).
+      codePointerBlock = data.permission_mode === 'auto' ? '' : await agentPointerBlock(directory, typeof pointerPrompt === 'string' ? pointerPrompt : '');
       // Reflect any injected per-agent model (issue #3242) in the advisory label.
       message = await generateAgentSpawnMessage(updatedToolInput || toolInput, stateDir, directory, todoStatus, sessionId);
       delegationHint = toolInput && typeof toolInput === 'object' ? await delegationHintFor(toolName, toolInput, data, directory, sessionId) : ''; // coordinator hint (point delegation), context only

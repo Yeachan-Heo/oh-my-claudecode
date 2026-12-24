@@ -24,16 +24,16 @@ import { allTools, buildAllTools, buildListToolsResponse, builtinToolNames, getE
 import { closeLspOnShutdown } from '../tools/lsp/shutdown.js';
 import { shutdownDebugSessions } from '../tools/debug/session.js';
 import { optInInstructions } from '../tools/opt-in-tools.js';
+import { configureCustomTools, notifyCustomToolsChanged, reloadCustomTools } from '../tools/custom/state.js';
+import { killActiveCodegraphChildren } from '../tools/codegraph-tools.js';
 import { closeAllExtServers, configureExtManager } from './ext-manager.js';
 import { isExtManagerEnabled } from '../installer/mcp-registry.js';
 import { isToolGroupEnabled, parseEnabledGroups } from '../../scripts/lib/tool-groups.mjs';
 import { TOOL_CATEGORIES } from '../constants/index.js';
 import { onSshHostsChanged, watchSshHostFiles } from '../lib/ssh-hosts.js';
-import { killActiveCodegraphChildren } from '../tools/codegraph-tools.js';
 import { installCrashHandlers } from '../../scripts/lib/crash-log.cjs';
 import { terminateActiveSshProcesses } from '../tools/ssh-tools.js';
 import { recordClientCapabilities } from '../secrets/probe.js';
-import { configureCustomTools, notifyCustomToolsChanged, reloadCustomTools } from '../tools/custom/state.js';
 import { killActiveCustomCommands } from '../tools/custom/command-tool.js';
 
 hardenWindowsExeSearch();

@@ -3,7 +3,8 @@ import { tmpdir } from 'os';
 import { join } from 'path';
 import { execFileSync, spawn } from 'child_process';
 import { pathToFileURL } from 'url';
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { Worker } from 'worker_threads';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { runInChildProcess, runInWorker, toolWorkerScriptPath } from '../run-in-worker.js';
 
 const REPO_ROOT = join(import.meta.dirname, '../../..');
@@ -109,6 +110,24 @@ describe('runInChildProcess', () => {
 });
 
 describe('runInWorker', () => {
+  it('terminates the worker thread when its signal aborts, and the thread has exited', async () => {
+    // The busy task spins in the worker thread for 60 s. The rejection does not wait for that thread, so the test takes the
+    // promise that terminate() returned: it settles only at the exit of the thread, which must come well before the 60 s.
+    const terminate = vi.spyOn(Worker.prototype, 'terminate');
+    try {
+      const controller = new AbortController();
+      const started = Date.now();
+      const outcome = expect(runInWorker('busy', { ms: 60_000 }, 30_000, controller.signal)).rejects.toThrow('was aborted');
+      setTimeout(() => controller.abort(), 100);
+      await outcome;
+      expect(terminate).toHaveBeenCalledTimes(1);
+      await expect(terminate.mock.results[0].value).resolves.toBeTypeOf('number');
+      expect(Date.now() - started).toBeLessThan(10_000);
+    } finally {
+      terminate.mockRestore();
+    }
+  }, 40_000);
+
   it('returns the payload of the echo task', async () => {
     await expect(runInWorker('echo', { x: 1 }, 1000)).resolves.toEqual({ x: 1 });
   });

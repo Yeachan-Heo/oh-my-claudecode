@@ -21,11 +21,11 @@ Unlike skills that users invoke directly, tools are used internally by agents du
 - [Task List](#task-list) — Subagent task list (opt-in with `OMC_TASK_LIST=1`)
 - [Agent Result](#agent-result) — Saved final report of a subagent (opt-in with `OMC_AGENT_RESULT=1`)
 - [CodeGraph](#codegraph) — Code graph questions through the CodeGraph CLI (opt-in with `OMC_ENABLE_TOOLS=codegraph`)
+- [Semantic Index](#semantic-index) — Find code by meaning from a local or remote embedding model (opt-in with `OMC_SEMANTIC_INDEX=1`)
 - [Desktop](#desktop) — Read a desktop window and act on its elements (opt-in with `OMC_DESKTOP=1`, Linux X11)
 - [Research Ledger](#research-ledger) — Claim and evidence ledger for research runs (opt-in with `OMC_ENABLE_TOOLS=research`)
 - [SSH](#ssh) — Runs commands and works on files on hosts from the ssh host registry (opt-in with `OMC_ENABLE_TOOLS=ssh` or `ssh-files`)
 - [Research Notebook](#research-notebook) — Research runs with a notebook and Python execution (opt-in with `OMC_ENABLE_TOOLS=research`)
-- [Semantic Index](#semantic-index) — Find code by meaning from a local or remote embedding model (opt-in with `OMC_SEMANTIC_INDEX=1`)
 - [Skills](#skills) — Internal skill management tools
 - [Deepinit Manifest](#deepinit-manifest) — Incremental AGENTS.md regeneration manifest
 - [Path Tools](#path-tools-opt-in) — Resolve, find, set and validate one value in a JSON, JSONC, JSONL, YAML or Markdown file (opt-in with `OMC_ENABLE_TOOLS=path`)
@@ -46,7 +46,15 @@ Unlike skills that users invoke directly, tools are used internally by agents du
 - [Disabling Tool Groups](#disabling-tool-groups) — Hide tool groups with `OMC_DISABLE_TOOLS`
 - [X](#x) — Reads an X page through the hosted x_search tool of xAI (opt-in with `OMC_ENABLE_TOOLS=x`)
 - [GitLab](#gitlab) — Reads and changes GitLab through the `glab` CLI (opt-in with `OMC_ENABLE_TOOLS=gitlab`)
+- [Code Index](#code-index) — Search and structure of the project code, with prompt pointers (opt-in with `OMC_ENABLE_TOOLS=code`)
 - [Media Frames](#media-frames) — `media_frame` tool, with media understanding before a turn (`OMC_MEDIA_UNDERSTANDING=1`)
+- [Document](#document) — Reads the text of docx, xlsx and pptx files (opt-in with `OMC_ENABLE_TOOLS=document`)
+- [Info](#info) — Harness state report `omc_info` (opt-in with `OMC_ENABLE_TOOLS=info`)
+- [Custom Tools](#custom-tools) — Tools from user files in the custom tool directories (opt-in with `OMC_ENABLE_TOOLS=custom`, standalone server only)
+- [Image](#image) — Generates and edits images with a provider (opt-in with `OMC_ENABLE_TOOLS=image`)
+- [Remote Tasks](#remote-tasks) — Runs a task on another OMC host through ssh (opt-in with `OMC_ENABLE_TOOLS=remote`)
+- [Secrets](#secrets-opt-in-group-secrets) — Stored secrets kept out of the conversation (opt-in with `OMC_ENABLE_TOOLS=secrets`)
+- [Disabling Tool Groups](#disabling-tool-groups) — Hide tool groups with `OMC_DISABLE_TOOLS`
 
 ---
 
@@ -1526,11 +1534,12 @@ Opt-in group `document`: register it with `OMC_ENABLE_TOOLS=document`.
 
 #### `document_read`
 
-Reads the text of a docx, xlsx or pptx file without unpacking it to disk. A file is read from its zip package: each part is checked against the archive limits, and a part that declares more than 16 MB is refused before it is read. A paragraph whose style is a built-in heading (`heading 1` to `heading 6` by its name in `word/styles.xml`, or the id `Heading1` to `Heading6`) becomes `#` to `######`; a paragraph with an outline level is read from its level. Tables become Markdown tables. Of an `AlternateContent` block only one branch is read, a `customXml` block is read like its content, and the source of a tracked move (`moveFrom`) and a deleted run (`del`) are not read. Tabs and line breaks in the text are kept as a tab and a new line. Each sheet of a workbook is a table under its name, and a number whose cell style shows a date or a time is written as ISO 8601 (the `date1904` date system is honoured). Each slide is a section with its text and its notes. The text is capped at 32 KB. A table or a sheet that does not fit is cut after its last whole row that fits, and a sheet keeps its name even when no row fits; any other section that does not fit is left out whole. A read that reaches the cap ends with a note that the rest of the document is not read. Control characters are removed from the text.
+Reads the text of a docx, xlsx, pptx, odt, ods, odp, epub or rtf file without unpacking it to disk. A doc, xls or ppt file needs LibreOffice: `soffice` on PATH converts it to docx, xlsx or pptx first, in a temporary directory that is then removed. A file is read from its zip package: each part is checked against the archive limits, and a part that declares more than 16 MB is refused before it is read. A paragraph whose style is a built-in heading (`heading 1` to `heading 6`, under its style id in `word/styles.xml`, so `berschrift1` or `Nagwek1` work too) becomes `#` to `######`; a style with an outline level is read from its level. Tables become Markdown tables. A tab or a positional tab becomes a tab, a carriage return or a line break becomes a line break, and a non-breaking hyphen becomes a hyphen; in a table cell a line break or a tab becomes a space, and a `|` is escaped. Of an `AlternateContent` block the first Choice is read, and its Fallback only when there is no Choice (at the top level of the body a Choice is read even when it has no text, so its Fallback is not); the text of an `AlternateContent` block inside a paragraph takes the first Choice that has text, and the Fallback when no Choice has text. A `customXml` block is read like its content. The source of a tracked move (`moveFrom`) and a deleted run (`del`) are not read, so a moved text appears once and a deletion adds no hyphen, tab or break. Each sheet of a workbook or spreadsheet is a table under its name, and each slide is a section with its text and its notes. In a workbook a styled cell with no value takes no column; a value far to the right widens its table, and a table whose header is over 64 KB is not shown. A number whose cell style shows a date or a time is written as `2026-12-23` for a date, with the time `07:54:00` after a space when the style shows a time, and as `07:54:00` for a time alone; for the CJK formats 34, 35, 55 and 56, which are read by value, the time is shown only when the value is at least one second into its day; an elapsed time such as `[h]:mm:ss` is not wrapped at 24 hours. Ruby annotations of an odt are left out. An epub is read chapter by chapter in spine order. An rtf file is decoded with the code page named by `\ansicpg`, Windows-1250 when it names none. The text is read in pages: `offset` is the first unit and `limit` the most units, where a unit is a paragraph, a table row, a slide or a chapter. A page holds at most 40 KB, and when more units follow, the output names `next_offset`. The parts of one document hold at most 2,000,000 elements in all, counted as they are parsed, and its text at most 64 MB in all its units; a document over either limit is refused as too large. The whole document is parsed before the first page is cut, so each page is subject to the same limits. A file over 50 MB is refused before it is opened, and a read that runs longer than three minutes is stopped.
 
 ```
 document_read(path="reports/q4.docx")
 ```
+
 ---
 
 ## Artifacts
@@ -1669,6 +1678,8 @@ Reads a post with its thread and replies (`https://x.com/<handle>/status/<id>`),
 
 A reply larger than 4 MiB is an error. The request times out after 60 seconds.
 
+`x_search` is registered with the same group, and only while `OMC_X_API_KEY` or `XAI_API_KEY` is set. It searches X posts through the same xAI client. Its arguments are `query`; `allowed_x_handles` or `excluded_x_handles`, at most 10 handles each and not together, with a leading `@` stripped; `from_date` and `to_date` as `YYYY-MM-DD`, where `from_date` is not later than today in UTC and not later than `to_date`; and `enable_image_understanding` and `enable_video_understanding`. A bad argument is an error and makes no request. The result is untrusted JSON with `answer`, `citations`, `inline_citations`, and `degraded` with `degraded_reason`. `degraded` is true when a handle or date filter was set and no citation came back, so the answer may not come from the X index. The answer is cut to 8 KB, and the request times out after 180 seconds.
+
 ---
 
 ## GitLab
@@ -1720,6 +1731,58 @@ Changes GitLab, or a worktree of a merge request. `op` selects the operation:
 | `mr_push` | pushes HEAD of that worktree to the source branch, only when origin's push remote is the source project of the merge request on the same host; never forced | `iid` |
 
 Text (`body`) goes to glab or to the API on stdin, never into an argument list. The git calls of `mr_checkout` and `mr_push` use `GIT_SSH_COMMAND` when it is set, else `core.sshCommand`, with `-o BatchMode=yes` added, and never wait for a terminal prompt. The result is framed as untrusted data; a failure is framed too, and cut to 2 KB.
+
+---
+
+## Code Index
+
+Search and structure of the project code, answered from an index at `<omcRoot>/state/code-index/index.sqlite`. Opt-in group `code`: `OMC_ENABLE_TOOLS=code` registers the nine `code_*` tools. Before each answer the index is refreshed: a file whose mtime or size changed is parsed again in the tool worker, in batches of 200. The files are those git lists (tracked and untracked, not ignored), up to 1 MB each; binary files are skipped. Definitions come from the symbol rules of `src/lib/symbol-extract.ts`; any other text file is cut into 40-line windows. Each result has an `epistemic` field: `name-match` when a definition name matches the request or the symbol, `text` when only text does. Call edges match identifiers by name, so `ambiguous: true` means several definitions share the name. Answers are JSON capped to 24 KB and marked as untrusted data.
+
+Definitions, call edges and prompt pointers need the `@ast-grep/napi` package installed where the plugin runs, as for the AST Grep tools. Without it the index keeps text windows only, and the code tools find no definitions.
+
+### Tools
+
+#### `code_search`
+
+Finds definitions and text by the words of a request (`query`, `limit` 1 to 50, `path` prefix). `mode`: `lexical` (default), `semantic` (meaning; needs `OMC_SEMANTIC_INDEX=1` and the embedding settings of `semantic_search`, with results of cosine score 0.4 or more, at most 50), or `hybrid` (both lists fused by reciprocal rank fusion; with the semantic index off it returns the lexical results and a notice). A semantic hit is reported as the definition that covers it.
+
+#### `code_enclosing`
+
+The innermost definition that contains `file` and `line`, or the text window around that line when the file has no symbol rules.
+
+#### `code_callers`
+
+Definitions and files that refer to `symbol`, with `documented_in`: the Markdown sections that write the name in backticks, with the heading above each mention.
+
+#### `code_callees`
+
+Definitions that the body of `symbol` refers to by name.
+
+#### `code_impact`
+
+What a change to `symbol` reaches within `depth` steps (1 to 5, default 2): the callers, the files that refer to them, and `documented_in`.
+
+#### `code_tests_for`
+
+Test files that refer to `symbol` directly or reach it within two steps.
+
+#### `code_test_gate`
+
+Tests to run for `files`, or else for the files changed against `HEAD` and the untracked files. Each test comes with its evidence: `changed_test` (the test file itself changed), `test_map` (a test refers to a changed definition), `static_call` (a test reaches it through callers), `coverage` (covered lines of the definition in `coverage/lcov.info`, when that file exists).
+
+#### `code_history`
+
+Commits that changed the lines of a definition, from `git log -L`. The definition must be in the index.
+
+#### `code_diagram`
+
+Mermaid source (`graph LR`) of a symbol: its callers up to `depth` steps (1 to 3) and the definitions it calls. Pass the text to `render_mermaid`.
+
+### Prompt pointers
+
+With `OMC_CODE_POINTERS=1`, the `UserPromptSubmit` hook (`skill-injector.mjs`) adds up to three definitions that a task prompt most likely means, as an `Index pointers for this prompt` block with `path:start-end name` lines. The request is the prompt without `<task>` and `<issue>` wrappers and without sentences about how to work; secrets are written as `[redacted]`. A prompt without an action word, a low-confidence match (a second candidate within one matched word) and a block that is not ready within 2.5 seconds give no block. The block only points; it never asks for an edit.
+
+With `OMC_CODE_POINTERS_AGENTS=1`, the `PreToolUse` hook (`pre-tool-enforcer.mjs`) for `Agent` and `Task` adds the same block to the subagent prompt through `updatedInput`. For that call the hook sets `permissionDecision` to `allow`, so the subagent prompt is not shown for approval. The block is computed inside those hooks, which are registered either way: with both switches off no extra hook process starts and nothing from the pointer module is loaded.
 
 ---
 
@@ -1965,10 +2028,11 @@ The standalone server sends one instructions line, `Opt-in tool groups on: sqlit
 | `sandbox` | `sandbox_snapshot`, `sandbox_fork`, `sandbox_destroy`, `sandbox_release`, `sandbox_list` |
 | `effect` | `effect_commit` |
 | `artifact` | `artifact_publish`, `artifact_list`, `artifact_delete` |
-| `x` | `x_read` |
+| `x` | `x_read`, and `x_search` when an xAI key is set |
 | `custom` | the tools of the [custom tool directories](#custom-tools) (standalone server only) |
 | `document` | `document_read` |
 | `tts` | `tts` |
+| `code` | `code_search`, `code_enclosing`, `code_callers`, `code_callees`, `code_impact`, `code_tests_for`, `code_test_gate`, `code_history`, `code_diagram` |
 | `review` | `report_findings` |
 | `secrets` | `secret_request`, `secret_list`, `secret_delete` |
 | `media` | `video_generate`, `music_generate` (only with a configured provider) |
@@ -2094,15 +2158,17 @@ export OMC_DISABLE_TOOLS="lsp,python-repl,project-memory"
 | `binary` | all `binary_*` tools |
 | `meetings` | `meetings` |
 | `tts` | `tts` (opt-in group) |
+| `media` | `media_frame` (registered only with `OMC_MEDIA_UNDERSTANDING=1`) |
 | `review` | `report_findings` |
 | `secrets` | all `secret_*` tools |
 | `ext` | the extension manager's tools and the tools of the servers it has enabled (registered with `OMC_EXT_MANAGER=1`) |
 | `info` | `omc_info` |
-| `media` | `media_frame` (registered only with `OMC_MEDIA_UNDERSTANDING=1`) |
 
 The opt-in groups of [Enabling Tool Groups](#enabling-tool-groups) accept the same names here, and this setting wins over `OMC_ENABLE_TOOLS`.
 
 The exported `allCustomTools` aggregate is not filtered by `OMC_DISABLE_TOOLS`.
+
+---
 
 ## Extension Manager
 
@@ -2149,3 +2215,5 @@ A directory that cannot be read (for example a file named in `OMC_CUSTOM_TOOLS_P
 Loads the custom tools again from their directories. Added, changed and removed files take effect at once, and the standalone server sends `notifications/tools/list_changed` to the host. Its capability is announced only while the `custom` group is enabled.
 
 The reload runs every module file again as code in the server process, and every command file runs its command. It is marked `destructiveHint: true`, so a host that approves tools by their hints asks before the reload runs.
+
+---

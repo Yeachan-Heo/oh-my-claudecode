@@ -44,6 +44,8 @@ const HOOKS = JSON.parse(readFileSync(join(REPO_ROOT, 'hooks', 'hooks.json'), 'u
 // The pins count hook processes started by run.cjs, not the detached children session-start.mjs forks itself
 // (deferLegacyToolFailureCleanup, deferToolFailureCleanupStabilization and refreshUpdateCacheInBackground spawn them),
 // nor the detached --install-beads child that beads-prime.mjs starts in a remote web session.
+// The code-pointers block is added inside skill-injector (UserPromptSubmit) and pre-tool-enforcer (PreToolUse, Agent|Task),
+// so hooks/hooks.json starts no extra node process for it, with the switches off or on.
 const EXPECTED_LINUX: Record<string, number> = {
   UserPromptSubmit: 3,
   UserPromptExpansion: 1,
@@ -155,6 +157,10 @@ describe('hook process budget (hooks/hooks.json through scripts/run.cjs)', () =>
     const on = run({ OMC_GREP_CONTEXT: '1' });
     expect(on.status).toBe(0);
     expect(JSON.parse(on.stdout.trim())).toMatchObject({ continue: true });
+  });
+
+  it('registers no code-pointers hook: with the switches off it would cost a node process per prompt and per Agent call', () => {
+    expect(JSON.stringify(HOOKS.hooks)).not.toContain('code-pointers');
   });
 
   it('the account notice exits in run.cjs outside an account session, and only there', () => {

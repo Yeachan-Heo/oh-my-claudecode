@@ -22,11 +22,12 @@ await esbuild.build({
   platform: 'node',
   target: 'node18',
   format: 'cjs',
+  // The native ast-grep runtime is loaded at run time from node_modules, as in bridge/mcp-server.cjs. Built into Node 22.16
+  // and later, node:sqlite is loaded at run time by the SQLite task, never bundled.
+  external: ['@ast-grep/napi', 'node:sqlite'],
   outfile: tempFile,
   metafile: true,
   legalComments: 'eof',
-  // Built into Node 22.16 and later; loaded at run time by the SQLite task, never bundled.
-  external: ['node:sqlite'],
   // The SQLite task resolves better-sqlite3 next to this bundle, so import.meta.url must name the bundle file.
   banner: { js: 'const importMetaUrl = require("url").pathToFileURL(__filename).href;' },
   define: { 'import.meta.url': 'importMetaUrl' },

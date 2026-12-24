@@ -8,6 +8,7 @@
 import { writeFileSync } from 'fs';
 import { isMainThread, parentPort, workerData, Worker } from 'worker_threads';
 import { gunzipSync, inflateRawSync } from 'zlib';
+import { readDocumentPage, type DocumentPageRequest } from '../document/read-page.js';
 import { hardenWindowsExeSearch } from '../../utils/windows-search.js';
 import { runSqliteOperation, type SqliteEngine, type SqliteOperation } from './sqlite-task.js';
 
@@ -44,6 +45,14 @@ const TASKS: Record<string, Task> = {
     const { mermaid, options } = payload as { mermaid: string; options: Record<string, unknown> };
     const { renderMermaidASCII } = await import('beautiful-mermaid');
     return renderMermaidASCII(mermaid, options);
+  },
+  // Reads one page of a document file (see document/read-page.ts). Resolves to the page text.
+  document: (payload) => readDocumentPage(payload as DocumentPageRequest),
+  // Parses a batch of code index files (src/lib/code-index/parse.ts). Imported on the first batch, so the bundle loads it lazily.
+  'code-index-parse': async (payload) => {
+    const { root, paths } = payload as { root: string; paths: string[] };
+    const { parseFileBatch } = await import('../../lib/code-index/parse.js');
+    return parseFileBatch(root, paths);
   },
 };
 
