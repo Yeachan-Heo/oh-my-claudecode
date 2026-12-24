@@ -71,6 +71,67 @@ describe('omc memory sync', () => {
     expect(readPage(a, 'new.md')?.frontmatter.supersedes).toEqual(['old.md']);
   });
 
+  /** Two devices with wiki history on and the same pages, both synced once. */
+  async function lifecycleDevices(...filenames: string[]): Promise<{ a: string; b: string; sync: (...projects: string[]) => Promise<void> }> {
+    vi.stubEnv('OMC_WIKI_HISTORY', '1');
+    const a = tempDir('omc-sync-state-a-');
+    const b = tempDir('omc-sync-state-b-');
+    for (const project of [a, b]) {
+      for (const filename of filenames) writePage(project, page(filename, `${filename} text\n`, '2026-12-01T10:00:00.000Z'));
+    }
+    const sync = async (...projects: string[]) => {
+      for (const project of projects) expect(await memorySyncCommand({ project, dir: shared })).toBe(0);
+    };
+    await sync(a, b);
+    return { a, b, sync };
+  }
+
+  it('leaves a page active on both devices after an undone supersede, also after a later edit of its text', async () => {
+    const { a, b, sync } = await lifecycleDevices('old.md', 'new.md');
+    const expectActive = () => {
+      for (const project of [a, b]) {
+        expect(readPage(project, 'old.md')?.frontmatter.lifecycle).toBeUndefined();
+        expect(readPage(project, 'old.md')?.frontmatter.superseded_by).toBeUndefined();
+        expect(readPage(project, 'new.md')?.frontmatter.supersedes).toBeUndefined();
+      }
+    };
+    runWikiLifecycle(a, { action: 'supersede', page: 'new.md', replaces: ['old.md'], expectedRevision: 1, requestId: 'sup-1', reason: 'replaced' });
+    await sync(a, b);
+    expect(readPage(b, 'old.md')?.frontmatter.lifecycle).toBe('superseded');
+
+    runWikiLifecycle(a, { action: 'undo', target: 'sup-1', requestId: 'undo-1', reason: 'mistake' });
+    await sync(a, b, a);
+    expectActive();
+
+    const current = readPage(b, 'old.md')!;
+    writePage(b, { ...current, content: 'edited on B\n', frontmatter: { ...current.frontmatter, updated: '2026-12-02T10:00:00.000Z' } });
+    await sync(b, a, b);
+    expectActive();
+    expect(readPage(a, 'old.md')?.content).toContain('edited on B');
+  });
+
+  it('carries the pages a second supersede by the same page adds', async () => {
+    const { a, b, sync } = await lifecycleDevices('old1.md', 'old2.md', 'new.md');
+    runWikiLifecycle(a, { action: 'supersede', page: 'new.md', replaces: ['old1.md'], expectedRevision: 1, requestId: 'sup-1', reason: 'replaced' });
+    await sync(a, b);
+    expect(readPage(b, 'new.md')?.frontmatter.supersedes).toEqual(['old1.md']);
+
+    const expectedRevision = readPage(a, 'new.md')!.frontmatter.revision!;
+    runWikiLifecycle(a, { action: 'supersede', page: 'new.md', replaces: ['old2.md'], expectedRevision, requestId: 'sup-2', reason: 'replaced' });
+    await sync(a, b);
+    expect(readPage(b, 'new.md')?.frontmatter.supersedes).toEqual(['old1.md', 'old2.md']);
+  });
+
+  it('carries the superseded_by a merge points at the surviving page', async () => {
+    const { a, b, sync } = await lifecycleDevices('old.md', 'dup.md', 'keeper.md');
+    runWikiLifecycle(a, { action: 'supersede', page: 'dup.md', replaces: ['old.md'], expectedRevision: 1, requestId: 'sup-1', reason: 'replaced' });
+    await sync(a, b);
+
+    runWikiLifecycle(a, { action: 'merge', page: 'keeper.md', other: 'dup.md', requestId: 'merge-1', reason: 'same subject' });
+    await sync(a, b);
+    expect(readPage(b, 'old.md')?.frontmatter.superseded_by).toBe('keeper.md');
+  });
+
   it('keeps no conflict copy for a wiki page that differs only in the revision each device counts', async () => {
     vi.stubEnv('OMC_WIKI_HISTORY', '1');
     const a = tempDir('omc-sync-revision-a-');

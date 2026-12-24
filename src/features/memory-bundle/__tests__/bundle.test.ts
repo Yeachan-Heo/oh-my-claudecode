@@ -105,6 +105,12 @@ describe('omc memory export, lint and import', () => {
     expect(await memoryImportCommand(after, { project: other })).toBe(0);
     expect(readPage(other, 'old.md')?.frontmatter).toMatchObject(superseded);
     expect(readPage(other, 'new.md')?.frontmatter.supersedes).toEqual(['old.md']);
+
+    // The bundle made before the undo does not bring the superseded state back.
+    runWikiLifecycle(src, { action: 'undo', target: 'sup-1', requestId: 'undo-1', reason: 'mistake' });
+    expect(await memoryImportCommand(after, { project: src })).toBe(0);
+    expect(readPage(src, 'old.md')?.frontmatter.lifecycle).toBeUndefined();
+    expect(readPage(src, 'new.md')?.frontmatter.supersedes).toBeUndefined();
   });
 
   it('writes nothing on a second import with wiki history on', async () => {
