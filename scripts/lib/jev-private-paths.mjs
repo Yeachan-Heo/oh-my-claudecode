@@ -34,6 +34,7 @@ import { realpathSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { derivedFormLeft, driveForms, NAME_END } from './jev-mask.mjs';
 import { holdsPartOfKey, withheldText } from './jev-key-check.mjs';
+import { maskSecretLiterals } from './secret-mask.mjs';
 
 /** What a private path becomes. */
 export const PRIVATE_PATH_MARKER = '[private path]';
@@ -75,6 +76,13 @@ const normalize = (path) => flatten(path).replace(/\/+/g, '/').replace(/\/$/, ''
  */
 export function privatePathEntries(env) {
   return String(env.OMC_JEV_COMPACT_PRIVATE_PATHS ?? '').split(',').slice(0, MAX_ENTRIES).map((entry) => entry.trim());
+}
+
+// The list as the masked text reads it: each entry masked with the stored secret literals. A secret is masked whole before a listed path
+// is looked for, so an entry that holds a secret matches the text the mask left.
+function maskedListEnv(env, literals) {
+  if (literals.length === 0) return env;
+  return { ...env, OMC_JEV_COMPACT_PRIVATE_PATHS: privatePathEntries(env).map((entry) => maskSecretLiterals(entry, literals)).join(',') };
 }
 
 /**
@@ -251,8 +259,11 @@ function listedRealPaths(env, cwd) {
  * unknown, drive-relative, or written with an environment variable, an encoded character or a URL scheme is withheld, and
  * so is every other tool (Bash, Grep, Glob, Task, Agent, TaskOutput, MCP tools, ...): their input or output may name or hold
  * a private file. With no entry the text comes back as it is.
+ *
+ * `literals` are the stored secret literals the text is masked with (the caller masks it before this call): the listed paths are
+ * looked for in the list masked the same way, so a listed path that holds a secret is hidden whole.
  */
-export function pruningExcerpt(text, call, env) {
+export function pruningExcerpt(text, call, env, literals = []) {
   if (!privatePathMask(env, { bareDrives: true }) && !homeListed(env)) return text;
   if (String(call?.tool ?? '').toLowerCase() !== 'read') return '';
   const file = call?.input?.file_path;
@@ -264,7 +275,7 @@ export function pruningExcerpt(text, call, env) {
   const listing = privatePathMask(env, { bareDrives: true, extra: listed }) ?? ((path) => path);
   if ([...written, ...real].some((path) => listing(path) !== path)) return '';
   // The text of a file outside the list: its listed names hidden (a bare drive alone hides no text; see the mask).
-  const hide = privatePathMask(env) ?? ((value) => value);
+  const hide = privatePathMask(maskedListEnv(env, literals)) ?? ((value) => value);
   return hide(text);
 }
 

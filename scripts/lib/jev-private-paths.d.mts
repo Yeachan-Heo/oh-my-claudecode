@@ -28,8 +28,14 @@ export interface PruningCall {
 /**
  * The excerpt context-pruning sends for a tool result of `call`: the text with the private paths hidden. While an entry is set
  * (a bare drive counts) it is empty unless the call is a Read of an explicit file path outside every listed path.
+ * `literals` are the stored secret literals the text is already masked with; the listed paths are matched in the list masked the same way.
  */
-export function pruningExcerpt(text: string, call: PruningCall | undefined, env: Record<string, string | undefined>): string;
+export function pruningExcerpt(
+  text: string,
+  call: PruningCall | undefined,
+  env: Record<string, string | undefined>,
+  literals?: readonly string[],
+): string;
 
 /**
  * The model name a response names, for the log and for `omc doctor jev`: a name that holds part of the API key of `env` is

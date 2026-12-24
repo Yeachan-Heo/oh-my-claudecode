@@ -30,31 +30,9 @@ export function secretMaskLiterals(entries) {
  * the order of the list, and a mask inserted by this call is never scanned again: a short literal such as "CTED" cannot cut into it.
  */
 export function maskSecretLiterals(text, literals) {
-  const sorted = sortedLiterals(literals);
+  const sorted = literals.filter(literal => literal.length > 0).sort((a, b) => b.length - a.length);
   if (sorted.length === 0) return text;
-  return text.replace(literalPattern(sorted), SECRET_MASK);
-}
-
-/**
- * The first line of the text, cut at the first line break that no literal spans. A value with a line break in it is masked whole
- * (maskSecretLiterals), so the cut never leaves its first part in the line for the mask to miss.
- */
-export function firstLineOutsideLiterals(text, literals) {
-  const sorted = sortedLiterals(literals);
-  const spans = sorted.length === 0 ? [] : [...text.matchAll(literalPattern(sorted))].map((match) => [match.index, match.index + match[0].length]);
-  for (const lineBreak of text.matchAll(/\r?\n/g)) {
-    if (!spans.some(([start, end]) => lineBreak.index >= start && lineBreak.index < end)) return text.slice(0, lineBreak.index);
-  }
-  return text;
-}
-
-// Longest first: at each position the longest literal that matches is taken, whatever the order of the list.
-function sortedLiterals(literals) {
-  return literals.filter(literal => literal.length > 0).sort((a, b) => b.length - a.length);
-}
-
-function literalPattern(sorted) {
-  return new RegExp(sorted.map(escapeRegExp).join('|'), 'g');
+  return text.replace(new RegExp(sorted.map(escapeRegExp).join('|'), 'g'), SECRET_MASK);
 }
 
 function escapeRegExp(literal) {

@@ -192,8 +192,9 @@ describe('a drive letter in the spellings of a listed path', () => {
 // A real run of the hook: a stub Jev records the request, and the excerpt of context-pruning is read from it.
 describe('post-tool-verifier: the excerpt context-pruning sends, read from the request of the real hook', () => {
   const LIST = 'C:\\Users\\u\\Ledger';
-  // The input and the list may be functions of the paths of the run (root, home, cwd, priv).
-  async function sentExcerpts(input, list, secret) {
+  // The input, the list and the secret may be functions of the paths of the run (root, home, cwd, priv). rawRequests collects the body
+  // of each request as it was sent, so a test can look for a secret in the whole request.
+  async function sentExcerpts(input, list, secret, rawRequests = []) {
     const root = mkdtempSync(join(tmpdir(), 'pruning-excerpt-'));
     const home = join(root, 'home');
     const cwd = join(root, 'project');
@@ -204,13 +205,15 @@ describe('post-tool-verifier: the excerpt context-pruning sends, read from the r
     const scene = { root, home, cwd, priv };
     const body = typeof input === 'function' ? input(scene) : input;
     const listed = typeof list === 'function' ? list(scene) : list;
-    if (secret !== undefined) store.setSecret(join(home, 'omc', 'secrets'), { name: 'PRUNE_SECRET', kind: 'env', value: secret, allowedHosts: [] });
+    const stored = typeof secret === 'function' ? secret(scene) : secret;
+    if (stored !== undefined) store.setSecret(join(home, 'omc', 'secrets'), { name: 'PRUNE_SECRET', kind: 'env', value: stored, allowedHosts: [] });
     const bodies = [];
     const server = createServer((req, res) => {
       let body = '';
       req.setEncoding('utf8');
       req.on('data', (chunk) => { body += chunk; });
       req.on('end', () => {
+        rawRequests.push(body);
         bodies.push(JSON.parse(body));
         res.writeHead(200, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify({ answers: { unknown: { type: 'noul', noul: 0 } } }));
@@ -234,7 +237,7 @@ describe('post-tool-verifier: the excerpt context-pruning sends, read from the r
         OMC_JEV_TIMEOUT_MS: '10000',
       });
       if (listed !== undefined) env.OMC_JEV_COMPACT_PRIVATE_PATHS = listed;
-      if (secret !== undefined) Object.assign(env, { OMC_HOME: join(home, 'omc'), OMC_ENABLE_TOOLS: 'secrets' });
+      if (stored !== undefined) Object.assign(env, { OMC_HOME: join(home, 'omc'), OMC_ENABLE_TOOLS: 'secrets' });
       await new Promise((resolve, reject) => {
         const child = execFile(process.execPath, [join(ROOT, 'scripts', 'post-tool-verifier.mjs')], { cwd, encoding: 'utf8', timeout: 30_000, env }, (error) => (error ? reject(error) : resolve()));
         child.stdin.end(JSON.stringify({ cwd, session_id: 'session-1', context_window: { used_percentage: 80 }, ...body }));
@@ -274,6 +277,31 @@ describe('post-tool-verifier: the excerpt context-pruning sends, read from the r
     );
     expect(excerpts.join('\n')).toContain('[REDACTED]');
     expect(excerpts.join('\n')).not.toContain('acme-corp');
+  }, 60_000);
+  it('a tool result given as an object, a config file whose secret holds a quote and a backslash: no form of the secret is sent', async () => {
+    const requests = [];
+    const excerpts = await sentExcerpts(
+      (scene) => {
+        const file_path = join(scene.cwd, 'config.json');
+        return { tool_name: 'Read', tool_input: { file_path }, tool_response: { type: 'text', file: { filePath: file_path, content: '{"dsn":"Zq8w\\"Kwlm\\\\Ruyt"}' } } };
+      },
+      ({ priv: dir }) => join(dir, 'acme-corp', 'contracts'),
+      'Zq8w"Kwlm\\Ruyt',
+      requests,
+    );
+    expect(excerpts.join('\n')).toContain('[REDACTED]');
+    expect(requests.join('')).not.toMatch(/Zq8w|Kwlm|Ruyt/);
+  }, 60_000);
+  it('a secret that holds a listed private path: none of its parts is sent', async () => {
+    const requests = [];
+    const excerpts = await sentExcerpts(
+      (scene) => ({ tool_name: 'Read', tool_input: { file_path: join(scene.cwd, 'notes.md') }, tool_response: `connect postgres://app:pa55word@db${scene.priv}/main ok` }),
+      ({ priv }) => priv,
+      ({ priv }) => `postgres://app:pa55word@db${priv}/main`,
+      requests,
+    );
+    expect(excerpts).toEqual(['connect [REDACTED] ok']);
+    expect(requests.join('')).not.toMatch(/pa55word/);
   }, 60_000);
   it('without a configured entry the output of a Bash command is sent as it is', async () => {
     expect(await sentExcerpts({ tool_name: 'Bash', tool_input: { command: 'cat /mnt/c/users/U/ledger/q3.csv' }, tool_response: 'Q3 total: 4711 EUR' }, undefined)).toEqual(['Q3 total: 4711 EUR']);
