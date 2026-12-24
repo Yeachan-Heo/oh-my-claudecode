@@ -1751,6 +1751,23 @@ describe('Agent is handled like Task', () => {
     expect(out.hookSpecificOutput?.additionalContext).toContain('Background task launched');
   });
 
+  it.each([
+    ['Task', 'remote_launched'],
+    ['Agent', 'remote_launched'],
+    ['Task', 'teammate_spawned'],
+    ['Agent', 'teammate_spawned'],
+  ])('%s %s record that echoes a prompt with failure phrases reports the launch', (toolName, status) => {
+    const out = runPostToolVerifier({
+      tool_name: toolName,
+      tool_input: { description: 'review', prompt: LONG_BRIEF },
+      tool_response: { status, description: 'review', prompt: LONG_BRIEF },
+      session_id: `agent-${status}-echo-${toolName}`,
+    });
+
+    expect(out.hookSpecificOutput?.additionalContext).toContain('Background task launched');
+    expect(out.hookSpecificOutput?.additionalContext).not.toContain('Task delegation failed');
+  });
+
   it.each(['Task', 'agent'])('%s structured record with a failed status reports delegation failure', (toolName) => {
     const out = runPostToolVerifier({
       tool_name: toolName,

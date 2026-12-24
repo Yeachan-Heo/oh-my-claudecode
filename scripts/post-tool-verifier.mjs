@@ -1313,7 +1313,7 @@ function generateMessage(toolName, toolOutput, sessionId, toolCount, directory, 
     case 'TaskUpdate': {
       const agentSummary = getAgentCompletionSummary(directory, QUIET_LEVEL, sessionId);
       // A launched or completed record echoes the prompt and may carry the agent's report, so failure phrases in it say nothing about the delegation.
-      const launched = agentStatus === 'async_launched' || detectAnnouncedBackgroundLaunch(toolOutput);
+      const launched = ['async_launched', 'remote_launched', 'teammate_spawned'].includes(agentStatus) || detectAnnouncedBackgroundLaunch(toolOutput);
       const completed = agentStatus === 'completed';
       if (!launched && !completed && detectWriteFailure(toolOutput)) {
         message = 'Task delegation failed. Verify agent name and parameters.';
