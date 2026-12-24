@@ -219,6 +219,29 @@ describe('public boundary guard: gh write commands', () => {
   });
 });
 
+describe('public boundary guard: the OMC github_publish tool', () => {
+  // github_publish writes to GitHub as the githubIdentity profile for every action, under either name the OMC server has.
+  const TOOLS = ['mcp__plugin_oh-my-claudecode_t__github_publish', 'mcp__t__github_publish'];
+
+  it.each(TOOLS)('denies a comment with a local path in %s', (tool) => {
+    const reason = reasonOf(runHook(tool, { action: 'create_comment', issueNumber: 1, body: 'log in /home/alice/x' }));
+    expect(reason).toContain('local_path');
+    expect(reason).not.toContain('/home/alice');
+  });
+
+  it.each(TOOLS)('denies a local path in the title of an issue in %s', (tool) => {
+    expect(reasonOf(runHook(tool, { action: 'create_issue', title: 'log in /home/alice/x', body: 'see docs' }))).toContain('local_path');
+  });
+
+  it.each(TOOLS)('allows clean text in %s', (tool) => {
+    expect(reasonOf(runHook(tool, { action: 'create_comment', issueNumber: 1, body: 'see docs' }))).toBeNull();
+  });
+
+  it('does nothing while OMC_PUBLIC_BOUNDARY is off', () => {
+    expect(reasonOf(runHook(TOOLS[0], { action: 'create_comment', issueNumber: 1, body: 'log in /home/alice/x' }, { OMC_PUBLIC_BOUNDARY: undefined }))).toBeNull();
+  });
+});
+
 describe('public boundary guard: sandbox runs', () => {
   // A bash program of sandbox_run or sandbox_batch is judged as a Bash command, from the session directory and from the project root
   // (the runner's directory is not known). Each command of a batch is read on its own from the call directory: a cd in one does not move the next.

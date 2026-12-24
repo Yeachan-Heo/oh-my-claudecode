@@ -404,6 +404,30 @@ describe('public boundary lock: external rules file', () => {
   });
 });
 
+describe('public boundary lock: sandbox runs', () => {
+  const SANDBOX_RUN = 'mcp__t__sandbox_run';
+  const SANDBOX_BATCH = 'mcp__t__sandbox_batch';
+
+  it('denies a sandbox_batch program that writes the configuration file with rules-locked', () => {
+    writeRules({ orgMarkers: [] });
+    startSession();
+    const config = join(configDir, '.omc-config.json');
+    expect(reasonOf(runHook(SANDBOX_BATCH, { commands: ['ls', `echo {} > ${config}`] }))).toContain('rules-locked');
+  });
+
+  it('denies a sandbox_run gh write with rules-changed when the session has no snapshot', () => {
+    writeRules({ orgMarkers: [] });
+    const call = { language: 'bash', code: 'gh issue create --title t --body "see docs"' };
+    expect(reasonOf(runHook(SANDBOX_RUN, call, lockEnv(), true))).toContain('rules-changed');
+  });
+
+  it('allows a sandbox_batch of plain commands under the lock when the snapshot matches', () => {
+    writeRules({ orgMarkers: [] });
+    startSession();
+    expect(reasonOf(runHook(SANDBOX_BATCH, { commands: ['ls', 'git status'] }))).toBeNull();
+  });
+});
+
 describe('public boundary lock: omc public-check and the rules acceptance', () => {
   it('public-check --root reports a credential in a file and leaves the file unchanged', () => {
     vi.stubEnv('CLAUDE_CONFIG_DIR', configDir);
