@@ -1093,7 +1093,7 @@ function sessionCommandDeps(): SessionCommandDeps {
 }
 
 /** Runs a /session, /sessions, /approve or /deny command and sends its reply to the chat it came from. */
-async function runChatCommand(
+export async function runChatCommand(
   config: ReplyListenerDaemonConfig,
   message: InboundMessage,
   command: SessionCommand,
@@ -1105,7 +1105,7 @@ async function runChatCommand(
 }
 
 /** Sends a command reply as a reply to the command message, on the platform the command came from (non-critical). */
-async function sendChatCommandReply(
+export async function sendChatCommandReply(
   config: ReplyListenerDaemonConfig,
   message: InboundMessage,
   text: string,
@@ -1120,12 +1120,37 @@ async function sendChatCommandReply(
   } else if (message.platform === "discord-bot") {
     if (!config.discordBotToken) return;
     await replyToDiscordMessage(config, message.chat, message.messageId, text);
-  } else if (config.slackBotToken) {
+  } else if (message.platform === "slack-bot") {
+    if (!config.slackBotToken) return;
     try {
       await replySlackThread(config.slackBotToken, message.chat, message.thread ?? message.messageId, text);
     } catch (e) {
       log(`WARN: Failed to send Slack reply: ${e}`);
     }
+  } else {
+    await replyThroughAdapter(message, text);
+  }
+}
+
+/**
+ * Replies through a registered chat adapter's own transport. An unknown platform, or an adapter that cannot reply in
+ * the chat a command came from, sends nothing and logs why; a failed send is logged and does not stop the daemon.
+ */
+async function replyThroughAdapter(message: InboundMessage, text: string): Promise<void> {
+  const adapter = platformAdapter(message.platform);
+  if (!adapter) {
+    log(`WARN: chat command reply not sent: no adapter for platform ${message.platform}`);
+    return;
+  }
+  if (!adapter.replyInChat) {
+    log(`WARN: chat command reply not sent: ${message.platform} adapter cannot reply in the chat it came from`);
+    return;
+  }
+  try {
+    const result = await adapter.replyInChat(message, text);
+    if (!result.success) log(`WARN: ${message.platform} chat command reply not sent: ${result.error ?? "unknown error"}`);
+  } catch (error) {
+    log(`WARN: ${message.platform} chat command reply failed: ${errorText(error)}`);
   }
 }
 

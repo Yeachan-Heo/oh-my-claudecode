@@ -10,6 +10,7 @@
  */
 
 import type { NotificationPayload, NotificationResult } from "../types.js";
+import type { InboundMessage } from "../inbound-router.js";
 import type { InboundHandler, PlatformAdapter } from "./registry.js";
 
 /** ntfy caps one message at 4096 bytes; longer text is published as several messages. */
@@ -96,11 +97,39 @@ export async function sendNtfy(
   if (!settings) {
     return { platform: "ntfy", success: false, error: "OMC_NTFY_TOPIC is not set" };
   }
+  return publishNtfy(settings, payload.event, payload.message, fetchImpl);
+}
+
+/**
+ * Reply in the topic a command came from. The adapter publishes only to its publish topic, so a command from any other
+ * topic gets no reply: the result says why, and nothing is published.
+ */
+export async function replyNtfyInChat(
+  message: InboundMessage,
+  text: string,
+  env: NodeJS.ProcessEnv = process.env,
+  fetchImpl: typeof fetch = fetch,
+): Promise<NotificationResult> {
+  const settings = ntfySettings(env);
+  if (!settings) return { platform: "ntfy", success: false, error: "OMC_NTFY_TOPIC is not set" };
+  if (message.chat !== settings.publishTopic) {
+    return { platform: "ntfy", success: false, error: "the command came from a topic other than the publish topic" };
+  }
+  return publishNtfy(settings, "chat-command", text, fetchImpl);
+}
+
+/** Publish text to the publish topic as one or more messages; stops at the first failed publication. */
+async function publishNtfy(
+  settings: NtfySettings,
+  title: string,
+  text: string,
+  fetchImpl: typeof fetch,
+): Promise<NotificationResult> {
   const url = `${settings.serverUrl}/${encodeURIComponent(settings.publishTopic)}`;
-  for (const part of splitForNtfy(payload.message)) {
+  for (const part of splitForNtfy(text)) {
     const headers: Record<string, string> = {
       ...requestHeaders(settings),
-      Title: payload.event,
+      Title: title,
       Priority: "3",
       Tags: OWN_TAG,
     };
@@ -264,6 +293,7 @@ export const ntfyAdapter: PlatformAdapter = {
   // The sender is the topic, and every subscriber reads it: a pairing code would open the whole topic.
   allowsPairing: false,
   send: (payload) => sendNtfy(payload),
+  replyInChat: (message, text) => replyNtfyInChat(message, text),
   async startInbound(onMessage, signal, log) {
     const settings = ntfySettings();
     if (!settings) return;
