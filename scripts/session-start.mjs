@@ -44,6 +44,7 @@ import { shouldRegisterSkillCuratorSession, shouldSpawnSkillCuratorChild } from 
 import { autoMemoryDir, projectMemoryRootOf, readSummary } from './lib/auto-memory-store.mjs';
 import { SEMANTIC_INDEX_BUILD_FLAG, startSemanticIndexBuild } from './lib/semantic-index-start.mjs';
 import { beadsDetectMessage } from './lib/beads-detect.mjs';
+import { batchDeliver } from './lib/batch-deliver.mjs';
 
 // Detached update-cache refresh: argv flag and the child's overall deadline.
 const REFRESH_UPDATE_CACHE_FLAG = '--refresh-update-cache';
@@ -1860,19 +1861,27 @@ async function runAbsorbedStep(step, options, budgetMs = ABSORBED_STEP_BUDGET_MS
     execArgv: [],
   });
   let timer;
+  // The batch child keeps its notice until deliver() reports the line as printed or dropped (see batchDeliver).
+  let held = false;
   try {
-    return await new Promise((resolve) => {
+    const value = await new Promise((resolve) => {
       timer = setTimeout(resolve, budgetMs, null);
       child.once('message', resolve);
       child.once('exit', () => resolve(null));
       child.on('error', () => resolve(null));
       child.send({ step, options, deadline: Date.now() + budgetMs, budgetMs });
     });
+    if (step !== 'batch' || value === null) return value;
+    held = true;
+    return { line: value, deliver: (printed) => batchDeliver(child, budgetMs, printed) };
   } finally {
     clearTimeout(timer);
     // Rescans, wiki updates and the batch collect may hold file locks. Stop waiting without
     // interrupting an atomic save or a collect write. The batch child is bounded by its own hard exit (session-advisory.mjs).
-    if (step === 'rescan' || step === 'wiki' || step === 'batch') {
+    if (step === 'batch') {
+      // A held batch child is not disconnected here: deliver() acknowledges it, or drops it, after the output.
+      if (!held && child.connected) child.disconnect();
+    } else if (step === 'rescan' || step === 'wiki') {
       if (child.connected) child.disconnect();
     } else {
       child.kill('SIGKILL');
@@ -2758,8 +2767,8 @@ ${contextText ? cleanBlock(cleanContent.replace(/\r\n/g, '\n')) : cleanContent}
     const { advisories: workspaceAdvisories, tree, autoMemory, repoMap, refreshOffNotice } = await workspaceAdvisoryMessages({ directory, omcRoot, data, sessionId, projectMemoryModules });
     if (refreshOffNotice) userMessages.push(cleanBlock(refreshOffNotice));
     const advisories = [...workspaceAdvisories, await whatsNewNoticeMessage()].filter(Boolean);
-    const batchMessage = await batchLine;
-    if (batchMessage) userMessages.push(boundMessages(batchMessage));
+    const batchNotice = await batchLine;
+    if (batchNotice) userMessages.push(boundMessages(batchNotice.line));
     if (advisories.length > 0) {
       // The blocks fitted before the advisories (restore, handoff, plan) stay whole with them. When the advisories push one of
       // them out, the auto memory advisory (the largest) is dropped first; all advisories are dropped only when the blocks still
@@ -2858,6 +2867,8 @@ ${contextText ? cleanBlock(cleanContent.replace(/\r\n/g, '\n')) : cleanContent}
           writeFileSync(hudReminderMarker, hudCheck.reason);
         } catch { /* the reminder repeats next session */ }
       }
+      // Last: the ack confirms the batch notice only after every marker above is written.
+      if (batchNotice) await batchNotice.deliver(output.systemMessage?.includes(batchNotice.line) === true);
     } else {
       console.log(JSON.stringify({ continue: true, suppressOutput: true }));
     }

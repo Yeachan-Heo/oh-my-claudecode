@@ -31,6 +31,7 @@ import { resolveOmcStateRoot } from '../../scripts/lib/state-root.mjs';
 import { buildAllTools } from '../mcp/tool-registry.js';
 
 const LSP_CODE_ACTIONS = `${TOOLPRUNE_MCP_PREFIX}lsp_code_actions`;
+const LSP_RENAME = `${TOOLPRUNE_MCP_PREFIX}lsp_rename`;
 const NOW = 1_800_000_000;
 
 function withTempDir(fn) {
@@ -421,6 +422,7 @@ describe('one record per project under a shared anchored root', () => {
   });
 });
 
+
 import { chmodSync } from 'node:fs';
 
 describe('applyTools and restoreTools', () => {
@@ -524,6 +526,111 @@ describe('applyTools and restoreTools', () => {
       const result = applyTools(repo, ['NotebookEdit']);
       expect(result.ok).toBe(false);
       expect(existsSync(join(repo, '.claude', 'settings.local.json'))).toBe(false);
+    });
+  });
+
+
+  function writeSettings(repo, deny) {
+    mkdirSync(join(repo, '.claude'), { recursive: true });
+    writeFileSync(join(repo, '.claude', 'settings.local.json'), JSON.stringify({ permissions: { deny } }));
+  }
+
+  function readDeny(repo) {
+    return JSON.parse(readFileSync(join(repo, '.claude', 'settings.local.json'), 'utf8')).permissions.deny;
+  }
+
+  // A file that an older version wrote inside the project. Later versions never read it, so it changes nothing.
+  const olderRecordPath = (repo) => join(repo, '.omc', 'state', 'toolprune.json');
+
+  function plantOlderRecord(repo, tools) {
+    mkdirSync(dirname(olderRecordPath(repo)), { recursive: true });
+    writeFileSync(olderRecordPath(repo), JSON.stringify({ schemaVersion: 1, tools }));
+  }
+
+  it('restore keeps a user rule with a candidate name although an older project file lists it', () => {
+    withTempDir((repo) => {
+      writeSettings(repo, ['WebFetch', 'NotebookEdit']);
+      plantOlderRecord(repo, ['NotebookEdit']);
+
+      expect(restoreTools(repo)).toEqual({ ok: true, removed: [], unrecorded: [], legacy: ['NotebookEdit'] });
+      expect(readDeny(repo)).toEqual(['WebFetch', 'NotebookEdit']);
+      expect(existsSync(olderRecordPath(repo))).toBe(true);
+    });
+  });
+
+  it('apply keeps a user rule with a candidate name although an older project file lists it', () => {
+    withTempDir((repo) => {
+      writeSettings(repo, ['WebFetch', 'NotebookEdit']);
+      plantOlderRecord(repo, ['NotebookEdit']);
+
+      expect(applyTools(repo, [])).toEqual({ ok: true, added: [] });
+      expect(applyTools(repo, [LSP_CODE_ACTIONS])).toEqual({ ok: true, added: [LSP_CODE_ACTIONS] });
+      expect(readDeny(repo)).toEqual(['WebFetch', 'NotebookEdit', LSP_CODE_ACTIONS]);
+      expect(JSON.parse(readFileSync(toolPruneRecordPath(repo), 'utf8')).tools).toEqual([LSP_CODE_ACTIONS]);
+      expect(existsSync(olderRecordPath(repo))).toBe(true);
+
+      expect(restoreTools(repo)).toEqual({ ok: true, removed: [LSP_CODE_ACTIONS], unrecorded: [], legacy: ['NotebookEdit'] });
+      expect(readDeny(repo)).toEqual(['WebFetch', 'NotebookEdit']);
+      expect(existsSync(olderRecordPath(repo))).toBe(true);
+    });
+  });
+
+  it('a broken older project file does not block restore of a valid record', () => {
+    withTempDir((repo) => {
+      writeSettings(repo, ['WebFetch']);
+      expect(applyTools(repo, ['NotebookEdit'])).toEqual({ ok: true, added: ['NotebookEdit'] });
+      mkdirSync(dirname(olderRecordPath(repo)), { recursive: true });
+      writeFileSync(olderRecordPath(repo), '{ "schemaVersion": 1, "tools": [ ');
+
+      expect(restoreTools(repo)).toEqual({ ok: true, removed: ['NotebookEdit'], unrecorded: [], legacy: [] });
+      expect(readDeny(repo)).toEqual(['WebFetch']);
+      expect(readFileSync(olderRecordPath(repo), 'utf8')).toBe('{ "schemaVersion": 1, "tools": [ ');
+    });
+  });
+
+  it('restore without a record names the rules an older project file lists that settings still deny, and removes none', () => {
+    withTempDir((repo) => {
+      writeSettings(repo, ['WebFetch', 'NotebookEdit', LSP_RENAME]);
+      plantOlderRecord(repo, ['NotebookEdit', LSP_RENAME]);
+
+      expect(restoreTools(repo)).toEqual({ ok: true, removed: [], unrecorded: [], legacy: ['NotebookEdit', LSP_RENAME] });
+      expect(readDeny(repo)).toEqual(['WebFetch', 'NotebookEdit', LSP_RENAME]);
+      expect(existsSync(olderRecordPath(repo))).toBe(true);
+    });
+  });
+
+  it('restore with a record removes only the rules the record names, and names the older file rules it does not name', () => {
+    withTempDir((repo) => {
+      writeSettings(repo, ['WebFetch']);
+      expect(applyTools(repo, [LSP_CODE_ACTIONS])).toEqual({ ok: true, added: [LSP_CODE_ACTIONS] });
+      writeSettings(repo, ['WebFetch', LSP_CODE_ACTIONS, 'NotebookEdit']);
+      plantOlderRecord(repo, [LSP_CODE_ACTIONS, 'NotebookEdit']);
+
+      expect(restoreTools(repo)).toEqual({ ok: true, removed: [LSP_CODE_ACTIONS], unrecorded: [], legacy: ['NotebookEdit'] });
+      expect(readDeny(repo)).toEqual(['WebFetch', 'NotebookEdit']);
+      expect(existsSync(olderRecordPath(repo))).toBe(true);
+    });
+  });
+
+  it('restore neither names nor removes a rule of an older project file that is not a known tool', () => {
+    withTempDir((repo) => {
+      writeSettings(repo, ['WebFetch', 'mcp__other__tool']);
+      plantOlderRecord(repo, ['WebFetch', 'mcp__other__tool', 'Read\u001b[31m']);
+      expect(restoreTools(repo)).toEqual({ ok: true, removed: [], unrecorded: [], legacy: [] });
+      expect(readDeny(repo)).toEqual(['WebFetch', 'mcp__other__tool']);
+
+      expect(applyTools(repo, ['NotebookEdit'])).toEqual({ ok: true, added: ['NotebookEdit'] });
+      plantOlderRecord(repo, ['WebFetch']);
+      expect(restoreTools(repo)).toEqual({ ok: true, removed: ['NotebookEdit'], unrecorded: [], legacy: [] });
+      expect(readDeny(repo)).toEqual(['WebFetch', 'mcp__other__tool']);
+    });
+  });
+
+  it('restore without any record names lsp_rename, which an older version offered as a candidate', () => {
+    withTempDir((repo) => {
+      writeSettings(repo, ['WebFetch', LSP_RENAME]);
+      expect(restoreTools(repo)).toEqual({ ok: true, removed: [], unrecorded: [LSP_RENAME], legacy: [] });
+      expect(readDeny(repo)).toEqual(['WebFetch', LSP_RENAME]);
     });
   });
 });
