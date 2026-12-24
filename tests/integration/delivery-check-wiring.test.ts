@@ -95,7 +95,7 @@ const deliveryEntries = (matcher: string): HookEntry[] =>
     .filter((entry) => entry.matcher === matcher)
     .flatMap((entry) => entry.hooks)
     .filter((hook) => hook.args.some((arg) => arg.endsWith('delivery-check-hook.mjs')));
-const DELIVERY_ENTRIES = [...deliveryEntries('Bash'), ...deliveryEntries('PowerShell')];
+const DELIVERY_ENTRIES = [...deliveryEntries('Bash|Monitor'), ...deliveryEntries('PowerShell')];
 
 // Whether the PowerShell entries start the check for a command: the PowerShell entry has no `if` rule, so every call starts it.
 const startsForPowerShell = (command: string): boolean =>
@@ -127,7 +127,7 @@ describe('hooks.json delivery entries', () => {
   });
 
   it('pins the two Bash `if` rules, and one PowerShell entry with no `if` rule', () => {
-    expect(deliveryEntries('Bash').map((hook) => hook.if).sort()).toEqual(['Bash(*gh *)', 'Bash(*git *)']);
+    expect(deliveryEntries('Bash|Monitor').map((hook) => hook.if).sort()).toEqual(['Bash(*gh *)', 'Bash(*git *)']);
     expect(deliveryEntries('PowerShell').map((hook) => hook.if)).toEqual([undefined]);
   });
 
