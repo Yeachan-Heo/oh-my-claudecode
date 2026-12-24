@@ -21,8 +21,8 @@ import {
   statSync,
 } from "fs";
 import { createHash } from "crypto";
-import { join } from "path";
-import { getOmcRoot } from '../../lib/worktree-paths.js';
+import { join, relative } from "path";
+import { getOmcRoot, resolveSessionStateAnchor } from '../../lib/worktree-paths.js';
 import { readModeState } from '../../lib/mode-state-io.js';
 import type { AutopilotState } from '../autopilot/types.js';
 import type { RalphLoopState } from '../ralph/loop.js';
@@ -32,6 +32,9 @@ import { loadContextText } from '../../../scripts/lib/context-text-loader.mjs';
 import { maskJevState } from '../../../scripts/lib/jev-state-mask.mjs';
 import { readAgentList } from '../../lib/task-list-read.js';
 import { isTaskIncomplete, readTaskFiles } from '../todo-continuation/index.js';
+import { dispatchNotificationInBackground } from '../background-notifications.js';
+import { getNotificationConfig, isCompactionEventSwitchedOn } from '../../notifications/config.js';
+import { offRecordMarkedSync } from '../../../scripts/lib/off-record-gate.mjs';
 
 // ============================================================================
 // Types
@@ -54,6 +57,8 @@ export interface CompactCheckpoint {
   active_modes: {
     autopilot?: { phase: string; originalIdea: string };
     ralph?: { iteration: number; prompt: string };
+    ralplan?: { phase: string };
+    ultragoal?: { cycle: number; story: string; artifact: string };
   };
   todo_summary: {
     pending: number;
@@ -137,7 +142,7 @@ const compactionQueueDepth = new Map<string, number>();
  * Get the checkpoint directory path
  */
 export function getCheckpointPath(directory: string): string {
-  const checkpointDir = join(getOmcRoot(directory), "state", CHECKPOINT_DIR);
+  const checkpointDir = join(getOmcRoot(resolveSessionStateAnchor(directory)), "state", CHECKPOINT_DIR);
   if (!existsSync(checkpointDir)) {
     mkdirSync(checkpointDir, { recursive: true });
   }
@@ -150,7 +155,7 @@ export function getCheckpointPath(directory: string): string {
 export async function exportWisdomToNotepad(
   directory: string,
 ): Promise<{ wisdom: string; exported: boolean }> {
-  const notepadsDir = join(getOmcRoot(directory), "notepads");
+  const notepadsDir = join(getOmcRoot(resolveSessionStateAnchor(directory)), "notepads");
 
   if (!existsSync(notepadsDir)) {
     return { wisdom: "", exported: false };
@@ -229,7 +234,59 @@ export async function saveModeSummary(
     };
   }
 
+  // Opt-in (OMC_PRECOMPACT_MODES=1): the ralplan phase and the ultragoal story join the checkpoint. Off by default, so the
+  // checkpoint, its restore block and the state reads at PreCompact stay as they were.
+  if (process.env.OMC_PRECOMPACT_MODES === "1") {
+    const ralplan = readModeState<{ active?: boolean; current_phase?: string; phase?: string }>(
+      "ralplan",
+      directory,
+      sessionId,
+      (error) => console.error("[PreCompact] Error reading ralplan-state.json:", error),
+    );
+    if (ralplan?.active) {
+      modes.ralplan = { phase: ralplan.current_phase || ralplan.phase || "unknown" };
+    }
+
+    const ultragoal = await activeUltragoalMode(directory, sessionId);
+    if (ultragoal) modes.ultragoal = ultragoal;
+  }
+
   return modes;
+}
+
+/**
+ * The ultragoal mode of a checkpoint, for the session that runs the ultragoal: its session ultragoal state must be active, and
+ * then the plan's active story (activeGoalId) and artifact are recorded. The plan itself is project-wide, so without this
+ * session check every session of the project would be checkpointed into a story it never started. The cycle count is the
+ * consecutive stop blocks without progress that the session counted (stopProgress.blocks, kept with OMC_JEV_STOP_PROGRESS=1; 0 otherwise).
+ */
+async function activeUltragoalMode(
+  directory: string,
+  sessionId?: string,
+): Promise<CompactCheckpoint["active_modes"]["ultragoal"] | undefined> {
+  if (!sessionId) return undefined;
+  const state = readModeState<{ active?: boolean; stopProgress?: { blocks?: unknown } }>("ultragoal", directory, sessionId);
+  if (!state?.active) return undefined;
+  // Loaded here, not at the top of the module: the ultragoal module imports the subagent tracker, and this runs only with
+  // OMC_PRECOMPACT_MODES=1.
+  const { readUltragoalPlan, resolveActivePlanId, ultragoalGoalsPath } = await import("../../ultragoal/artifacts.js");
+  let plan: Awaited<ReturnType<typeof readUltragoalPlan>>;
+  try {
+    plan = await readUltragoalPlan(directory, await resolveActivePlanId(directory));
+  } catch {
+    return undefined;
+  }
+  if (!plan.activeGoalId) return undefined;
+  const cycle = typeof state.stopProgress?.blocks === "number" ? state.stopProgress.blocks : 0;
+  // goals.json is project data: control characters become spaces, so the restore line stays one line.
+  const oneLine = (text: string) => text.replace(/[\u0000-\u001f\u007f]/g, " ");
+  // The artifact is the plan file as seen from the cwd (the same file a restore at the git root reads). From a git subdirectory
+  // it is the absolute path, so a restore from any directory reads the same file.
+  const goalsFile = ultragoalGoalsPath(directory, plan.planId);
+  const artifact = resolveSessionStateAnchor(directory) === directory
+    ? relative(directory, goalsFile).split("\\").join("/")
+    : goalsFile;
+  return { cycle, story: oneLine(plan.activeGoalId), artifact: oneLine(artifact) };
 }
 
 /**
@@ -263,7 +320,7 @@ async function readTodoSummary(directory: string, sessionId?: string): Promise<{
 
   const todoPaths = [
     join(directory, ".claude", "todos.json"),
-    join(getOmcRoot(directory), "state", "todos.json"),
+    join(getOmcRoot(resolveSessionStateAnchor(directory)), "state", "todos.json"),
   ];
 
   for (const todoPath of todoPaths) {
@@ -441,7 +498,8 @@ export function collectCurrentWork(transcriptPath: string | undefined): CompactC
       }
 
       if (Array.isArray(content)) {
-        for (const block of blocks) {
+        // Rows are read newest first; the blocks inside a row must be too.
+        for (const block of [...blocks].reverse()) {
           if (block?.type !== "tool_use" || !block.name) continue;
           const name = String(block.name);
           const input = (block.input && typeof block.input === "object" ? block.input : {}) as Record<string, unknown>;
@@ -674,6 +732,21 @@ async function doProcessPreCompact(
     } catch (error) {
       console.error("[PreCompact] Error saving wisdom:", error);
     }
+  }
+
+  // Notify the start of the compaction. Off by default: the switch is checked here, so with it off no
+  // child is spawned. The child keeps this hook's output empty. An off-record session sends nothing.
+  if (
+    process.env.OMC_NOTIFY !== "0" &&
+    !offRecordMarkedSync(input.session_id) &&
+    isCompactionEventSwitchedOn(getNotificationConfig(), "compact-start")
+  ) {
+    dispatchNotificationInBackground("compact-start", {
+      sessionId: input.session_id,
+      projectPath: directory,
+      profileName: process.env.OMC_NOTIFY_PROFILE,
+      compactTrigger: input.trigger,
+    });
   }
 
   // Format summary for context injection. The cleaning module is loaded only with OMC_CONTEXT_TEXT_SANITIZE on.

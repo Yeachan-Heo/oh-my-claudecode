@@ -3,6 +3,7 @@
  */
 import { describe, expect, it } from 'vitest';
 import { splitSimpleCommands } from '../../scripts/lib/bash-segments.mjs';
+import { denyBashCommand, rewriteBashCommand } from '../../scripts/lib/bash-intercept.mjs';
 
 const words = (command: string) => {
   const result = splitSimpleCommands(command);
@@ -65,6 +66,22 @@ describe('splitSimpleCommands', () => {
     expect(splitSimpleCommands('   ')).toMatchObject({ ok: false });
   });
 
+  it('ends a simple command at a line break outside quotes when newlineSeparates is set, skipping empty lines', () => {
+    expect(splitSimpleCommands('ls\nrm x')).toMatchObject({ ok: false });
+    const result = splitSimpleCommands('ls\n\n  \nrm x', { newlineSeparates: true });
+    expect(result.ok).toBe(true);
+    expect(result.segments.map((s: { words: string[] }) => s.words)).toEqual([['ls'], ['rm', 'x']]);
+    expect(result.segments.map((s: { operatorBefore: string | null }) => s.operatorBefore)).toEqual([null, ';']);
+  });
+
+  it('lets a line break follow && or | and keeps that operator before the next command', () => {
+    const result = splitSimpleCommands('a &&\n\nb |\nc\n', { newlineSeparates: true });
+    expect(result.ok).toBe(true);
+    expect(result.segments.map((s: { words: string[] }) => s.words)).toEqual([['a'], ['b'], ['c']]);
+    expect(result.segments.map((s: { operatorBefore: string | null }) => s.operatorBefore)).toEqual([null, '&&', '|']);
+    expect(splitSimpleCommands('ls &&\n', { newlineSeparates: true })).toMatchObject({ ok: false });
+  });
+
   it('refuses control constructs and an expansion in the command word', () => {
     expect(splitSimpleCommands('for f in a; do ls $f; done')).toMatchObject({ ok: false });
     expect(splitSimpleCommands('if true; then ls; fi')).toMatchObject({ ok: false });
@@ -72,8 +89,27 @@ describe('splitSimpleCommands', () => {
     expect(splitSimpleCommands('"$CMD" x')).toMatchObject({ ok: false });
   });
 
+  it('reads the escapes of a $\'...\' word, and refuses one whose escapes do not decode', () => {
+    expect(words("find . $'-\\x64elete'")).toEqual([['find', '.', '-delete']]);
+    expect(splitSimpleCommands("cat $'\\q'")).toMatchObject({ ok: false, reason: 'ANSI-C word that does not decode' });
+    expect(splitSimpleCommands("echo x > $'a\\0b'")).toMatchObject({ ok: false });
+  });
+
   it('accepts a trailing semicolon and refuses a tokenizer error', () => {
     expect(words('ls;')).toEqual([['ls']]);
     expect(splitSimpleCommands("echo 'unterminated")).toMatchObject({ ok: false });
+  });
+});
+
+describe('bash intercept on the split of a $\'...\' word', () => {
+  it('matches a word on its decoded value', () => {
+    expect(denyBashCommand("$'\\x63at' f.txt", new Set(['cat']))).toMatchObject({ reason: expect.stringContaining('Read tool for f.txt') });
+    expect(denyBashCommand("find . $'-\\x6eame' '*.ts'", new Set(['search']))).toMatchObject({ reason: expect.stringContaining('Glob tool') });
+  });
+
+  it('leaves a text with a word that does not decode alone', () => {
+    expect(denyBashCommand("cat $'f\\to'", new Set(['cat']))).toBeNull();
+    expect(denyBashCommand("grep -r $'a\\tb' .", new Set(['search']))).toBeNull();
+    expect(rewriteBashCommand("producer $'x\\ty' | tail -5", new Set(['tail-strip']))).toBeNull();
   });
 });

@@ -7,10 +7,51 @@ import fs from 'fs';
 import fsp from 'fs/promises';
 import path from 'path';
 import os from 'os';
-import { ensureWikiDir } from '../storage.js';
-import { onSessionEnd, onSessionStart } from '../session-hooks.js';
+import { execFileSync } from 'child_process';
+import { projectMemoryAddNoteTool } from '../../../tools/memory-tools.js';
+import { ensureWikiDir, getWikiDir, readIndex } from '../storage.js';
+import { commitWikiSessionEndCaptureIntent, onSessionEnd, onSessionStart } from '../session-hooks.js';
 import { readPage } from '../storage.js';
-import { getWorktreeProjectMemoryPath } from '../../../lib/worktree-paths.js';
+import { clearWorktreeCache, getWorktreeProjectMemoryPath } from '../../../lib/worktree-paths.js';
+
+describe('Wiki session start notice for note conflicts', () => {
+  const DEPLOY_SCHEDULE = 'Deploy runs every week on thursday at noon in production.';
+  const DEPLOY_PLAN = 'Deploy runs every week on friday at noon in production.';
+  let root: string;
+  let originalCwd: string;
+  let originalGuard: string | undefined;
+
+  beforeEach(async () => {
+    originalCwd = process.cwd();
+    originalGuard = process.env.OMC_MEMORY_GUARD;
+    process.env.OMC_MEMORY_GUARD = '1';
+    root = fs.realpathSync(await fsp.mkdtemp(path.join(os.tmpdir(), 'wiki-session-notes-')));
+    execFileSync('git', ['init', '-q'], { cwd: root });
+    process.chdir(root);
+    clearWorktreeCache();
+  });
+
+  afterEach(async () => {
+    process.chdir(originalCwd);
+    clearWorktreeCache();
+    if (originalGuard === undefined) delete process.env.OMC_MEMORY_GUARD;
+    else process.env.OMC_MEMORY_GUARD = originalGuard;
+    await fsp.rm(root, { recursive: true, force: true });
+  });
+
+  it('reports a conflict between two notes when the wiki directory does not exist', async () => {
+    // The note handler refuses to write without a project memory file, so the test writes one first.
+    const memoryPath = getWorktreeProjectMemoryPath(root);
+    fs.mkdirSync(path.dirname(memoryPath), { recursive: true });
+    fs.writeFileSync(memoryPath, JSON.stringify({ version: '1.0.0', lastScanned: Date.now(), projectRoot: root }));
+    await projectMemoryAddNoteTool.handler({ category: 'deploy', content: DEPLOY_SCHEDULE, workingDirectory: root });
+    await new Promise(resolve => setTimeout(resolve, 5));
+    await projectMemoryAddNoteTool.handler({ category: 'deploy', content: DEPLOY_PLAN, workingDirectory: root });
+    expect(fs.existsSync(getWikiDir(root))).toBe(false);
+
+    expect(onSessionStart({ cwd: root }).additionalContext).toBe('[Memory: 1 conflict waiting for review]');
+  });
+});
 
 describe('Wiki Session Hooks', () => {
   let tempDir: string;
@@ -58,6 +99,53 @@ describe('Wiki Session Hooks', () => {
     const wikiEntries = fs.readdirSync(wikiDir);
     expect(wikiEntries.filter(entry => entry.startsWith('session-log-'))).toHaveLength(0);
     expect(fs.existsSync(path.join(wikiDir, 'log.md'))).toBe(false);
+  });
+
+  it('appends a second same-day capture to the session log page instead of overwriting it', () => {
+    const filename = 'session-log-2026-12-20-00000001.md';
+    const intent = { kind: 'wiki-session-end-capture' as const, root: tempDir, sessionId: 'session-12345678', filename };
+
+    expect(commitWikiSessionEndCaptureIntent({ ...intent, capturedAt: '2026-12-20T10:00:00.000Z' })).toBe(true);
+    expect(commitWikiSessionEndCaptureIntent({ ...intent, capturedAt: '2026-12-20T12:00:00.000Z' })).toBe(true);
+
+    const page = readPage(tempDir, filename);
+    expect(page?.content.match(/omc-wiki-capture:/g)).toHaveLength(2);
+    expect(page?.frontmatter.created).toBe('2026-12-20T10:00:00.000Z');
+  });
+
+  it('refreshes a stale index.md when a session-end capture adds a page', () => {
+    const filename = 'session-log-2026-12-20-00000002.md';
+    ensureWikiDir(tempDir);
+    fs.writeFileSync(path.join(getWikiDir(tempDir), 'index.md'), '# Wiki Index\n\nstale\n');
+
+    expect(commitWikiSessionEndCaptureIntent({
+      kind: 'wiki-session-end-capture',
+      root: tempDir,
+      sessionId: 'session-87654321',
+      filename,
+      capturedAt: '2026-12-20T10:00:00.000Z',
+    })).toBe(true);
+
+    expect(readIndex(tempDir)).toContain(filename);
+  });
+
+  it('refreshes a stale index.md when a replay finds the page written but the log missing', () => {
+    const intent = {
+      kind: 'wiki-session-end-capture' as const,
+      root: tempDir,
+      sessionId: 'session-11223344',
+      filename: 'session-log-2026-12-20-00000003.md',
+      capturedAt: '2026-12-20T10:00:00.000Z',
+    };
+    expect(commitWikiSessionEndCaptureIntent(intent)).toBe(true);
+
+    // SessionEnd cut short after the page write: the page carries the capture key,
+    // index.md is stale and log.md has no entry for this capture yet.
+    fs.writeFileSync(path.join(getWikiDir(tempDir), 'index.md'), '# Wiki Index\n\nstale\n');
+    fs.rmSync(path.join(getWikiDir(tempDir), 'log.md'));
+
+    expect(commitWikiSessionEndCaptureIntent(intent)).toBe(true);
+    expect(readIndex(tempDir)).toContain(intent.filename);
   });
 });
 

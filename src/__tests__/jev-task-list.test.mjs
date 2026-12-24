@@ -967,6 +967,15 @@ describe('task list: masking of quoted credentials and its cost', () => {
     }
   });
 
+  it('leaves a task line alone when a word of its name only contains a credential word; a whole secret name still masks the next line', () => {
+    // the task list reads only a whole name segment (SECRET_SEGMENT), not a keyword inside a word: `Keys:` and `Passed:` name no secret
+    for (const keep of ['Passed:\n26 tests, 0 failed', 'Keys:\n- rotate staging keys', 'Hotkey:\nopen the menu', 'monkey:\nx', 'Tokens:\n5 items']) {
+      expect(mask(keep), keep).toBe(keep);
+    }
+    expect(mask('API_KEY:\\n"plain-secret-value"')).not.toContain('plain-secret-value');
+    expect(mask('TOKEN:\n|plain-secret-value')).not.toContain('plain-secret-value');
+  });
+
   it('costs time linear in the length of the text: shapes that made the name rule square its input', () => {
     const shapes = {
       'a-a-': (n) => 'a-'.repeat(n / 2),
@@ -2174,6 +2183,20 @@ describe('task list: the open tasks line of SessionStart', () => {
     expect(L.openTasksLine({ items: [{ content: 'Alpha', status: 'completed' }] })).toBe('');
     expect(L.openTasksLine({ items: [] })).toBe('');
     expect(L.openTasksLine(null)).toBe('');
+  });
+
+  it('openTasksLine leaves abandoned tasks out, like renderList, and lists the in-progress task before the overflow', () => {
+    expect(L.openTasksLine({ items: [{ content: 'ship the report', status: 'abandoned' }, { content: 'write the tests', status: 'in_progress' }] })).toBe('Open tasks: [in progress] write the tests');
+    expect(L.openTasksLine({ items: [{ content: 'ship the report', status: 'abandoned' }] })).toBe('');
+    const dropped = Array.from({ length: 10 }, (_, i) => ({ content: `drop ${i}`, status: 'abandoned' }));
+    expect(L.openTasksLine({ items: [...dropped, { content: 'write the tests', status: 'in_progress' }] })).toBe('Open tasks: [in progress] write the tests');
+  });
+
+  it('openTasksLine lists an in-progress task first, after eleven pending tasks and before one pending task', () => {
+    const pending = Array.from({ length: 11 }, (_, i) => ({ content: `pending ${i}`, status: 'pending' }));
+    const shown = ['[in progress] last one', ...Array.from({ length: 9 }, (_, i) => `[pending] pending ${i}`)];
+    expect(L.openTasksLine({ items: [...pending, { content: 'last one', status: 'in_progress' }] })).toBe(`Open tasks: ${shown.join('; ')}; +2 more`);
+    expect(L.openTasksLine({ items: [{ content: 'Alpha', status: 'pending' }, { content: 'Beta', status: 'in_progress' }] })).toBe('Open tasks: [in progress] Beta; [pending] Alpha');
   });
 
   it('openTasksLine shows at most 10 open tasks of at most 120 characters each, and counts the rest', () => {
