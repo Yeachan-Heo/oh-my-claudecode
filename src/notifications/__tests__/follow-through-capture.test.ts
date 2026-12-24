@@ -192,6 +192,20 @@ describe("follow-through capture in the reply listener", () => {
     expect(inboxRows().length).toBe(before);
   });
 
+  it("stores the caption of a Telegram photo when channel media is on", async () => {
+    process.env.OMC_CHANNEL_MEDIA = "1";
+    try {
+      const before = inboxRows().length;
+      const update = telegramUpdate(4, 503, "", 42, 123);
+      const { text: _text, ...message } = update.message;
+      telegram.updates.push({ ...update, message: { ...message, caption: "wyślę raport" } });
+      await pollTelegram(daemonConfig(), daemonState(), rateLimiter);
+      expect(inboxRows().slice(before).map((row) => [row.messageId, row.text])).toEqual([["503", "wyślę raport"]]);
+    } finally {
+      delete process.env.OMC_CHANNEL_MEDIA;
+    }
+  });
+
   it("stores nothing from Telegram while the switch is off", async () => {
     delete process.env.OMC_FOLLOW_THROUGH;
     const before = inboxRows().length;
@@ -236,6 +250,9 @@ describe("follow-through capture in the reply listener", () => {
         if (String(input).includes("/open-apis/auth/v3/tenant_access_token/internal")) {
           return jsonResponse({ code: 0, msg: "ok", tenant_access_token: "t-1", expire: 7200 });
         }
+        if (String(input).includes("/open-apis/bot/v3/info")) {
+          return jsonResponse({ code: 0, msg: "ok", bot: { open_id: "ou_bot" } });
+        }
         const items = [item("om_plain", []), item("om_mention", [{ key: "@_user_1", name: "bot" }])];
         return jsonResponse({ code: 0, msg: "success", data: { has_more: false, items } });
       }),
@@ -273,6 +290,9 @@ describe("follow-through capture in the reply listener", () => {
       vi.fn(async (input: string | URL) => {
         if (String(input).includes("/open-apis/auth/v3/tenant_access_token/internal")) {
           return jsonResponse({ code: 0, msg: "ok", tenant_access_token: "t-1", expire: 7200 });
+        }
+        if (String(input).includes("/open-apis/bot/v3/info")) {
+          return jsonResponse({ code: 0, msg: "ok", bot: { open_id: "ou_bot" } });
         }
         const items = [item("om_routed", [])];
         return jsonResponse({ code: 0, msg: "success", data: { has_more: false, items } });
