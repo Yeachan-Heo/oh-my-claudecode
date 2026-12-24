@@ -142,8 +142,8 @@ async function resolveOmcStateRoot(directory) {
     const distPath = join(pluginRoot, 'dist', 'lib', 'worktree-paths.js');
     if (existsSync(distPath)) {
       const { pathToFileURL } = require('url');
-      const { getOmcRoot } = await import(pathToFileURL(distPath).href);
-      return getOmcRoot(directory);
+      const { getOmcRoot, resolveSessionStateAnchor } = await import(pathToFileURL(distPath).href);
+      return getOmcRoot(resolveSessionStateAnchor(directory));
     }
   }
 
