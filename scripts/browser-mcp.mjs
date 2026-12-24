@@ -35,6 +35,7 @@ import {
   managedState,
   releaseBrowser,
   resolveAttachEndpoint,
+  unverifiedChromeAdvice,
 } from './lib/browser-session.mjs';
 
 hardenWindowsExeSearch();
@@ -132,7 +133,7 @@ async function runSession({ profile, env }) {
     process.off('SIGTERM', onSigterm);
     const guardClosed = guard ? guard.close() : Promise.resolve();
     try {
-      if (acquired) await releaseBrowser({ profile, ownerPid });
+      if (acquired) reportUnstoppedChrome(await releaseBrowser({ profile, ownerPid }));
     } finally {
       await guardClosed;
     }
@@ -207,7 +208,7 @@ async function deepCheck({ profile, env, out, npx }) {
     out(`ok tools/list: ${tools.length} tools, ${total} bytes of input schemas`);
   } finally {
     await client.close().catch(() => {});
-    await releaseBrowser({ profile, ownerPid });
+    reportUnstoppedChrome(await releaseBrowser({ profile, ownerPid }));
   }
 }
 
@@ -218,6 +219,15 @@ function lockPresent(path) {
   } catch {
     return false;
   }
+}
+
+/** A Chrome whose start identity cannot be read keeps its record and is not signalled: the operator is told which file to delete. */
+function reportUnstoppedChrome(released) {
+  if (released.unstoppedPid === undefined) return;
+  console.error(
+    `omc-browser: Chrome pid ${released.unstoppedPid} was not stopped: its start identity cannot be read; its state file ${released.unstoppedFile} is kept. ` +
+      unverifiedChromeAdvice(released.unstoppedPid, released.unstoppedFile),
+  );
 }
 
 async function doctor({ profile, deep, env, out, problem }) {
@@ -254,7 +264,9 @@ async function doctor({ profile, deep, env, out, problem }) {
   } else {
     const state = managedState(profile.name);
     if (state?.running) report('ok', 'cdp', `running on port ${state.port}`);
-    else report('ok', 'cdp', 'started on demand in ports 18800-18899');
+    else if (state?.unverified) {
+      report('warn', 'cdp', `Chrome pid ${state.pid} on port ${state.port} has no readable start identity; the launcher will not signal it. State file ${state.file}. ${unverifiedChromeAdvice(state.pid, state.file)}`);
+    } else report('ok', 'cdp', 'started on demand in ports 18800-18899');
     // lstat, not existsSync: a SingletonLock is a symlink to `<host>-<pid>`, and existsSync reads through it to a pid that
     // may be gone. The lock of the managed Chrome that the state file records as running is this launcher's own.
     const dataDir = browserDataDir(profile.name);
