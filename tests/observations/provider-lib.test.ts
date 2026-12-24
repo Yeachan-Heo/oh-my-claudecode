@@ -19,6 +19,14 @@ describe('provider/lib modules loaded by the observation code', () => {
     expect(offenders).toEqual([]);
   });
 
+  it('no module under src requires a file relative to its own import.meta.url', () => {
+    // esbuild rewrites import.meta.url to the bundle file, so a relative require from src names the wrong folder in bridge/cli.cjs.
+    const offenders = (readdirSync(join(REPO_ROOT, 'src'), { recursive: true }) as string[])
+      .filter((file) => file.endsWith('.ts') && !file.endsWith('.test.ts') && !file.includes('__tests__'))
+      .filter((file) => /createRequire\(import\.meta\.url\)\(\s*['"]\.\.?\//.test(readFileSync(join(REPO_ROOT, 'src', file), 'utf8')));
+    expect(offenders).toEqual([]);
+  });
+
   it('finds the package root from a bundle directory (bridge/) and from scripts/lib/', async () => {
     const { packageRootOf } = await import('../../scripts/lib/provider-lib.mjs');
     expect(packageRootOf(join(REPO_ROOT, 'bridge'))).toBe(REPO_ROOT);
