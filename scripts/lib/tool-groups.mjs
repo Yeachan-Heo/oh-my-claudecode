@@ -60,6 +60,7 @@ const DISABLE_TOOLS_GROUP_MAP = {
   'document': 'document',
   'secrets': 'secrets',
   'meetings': 'meetings',
+  'tts': 'tts',
 };
 
 // Groups that are off until OMC_ENABLE_TOOLS names them.
@@ -97,6 +98,7 @@ const OPT_IN_GROUPS = [
   'secrets',
   'media',
   'meetings',
+  'tts',
 ];
 
 function parseGroupList(value) {
