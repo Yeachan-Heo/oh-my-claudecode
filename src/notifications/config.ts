@@ -8,6 +8,9 @@
 import { readFileSync, existsSync } from "fs";
 import { join } from "path";
 import { getClaudeConfigDir } from "../utils/config-dir.js";
+import { parseReplyRoutes } from "./inbound-router.js";
+import { parseXReplyConfig } from "./x-poll.js";
+import { isAdapterActivated, platformAdapters } from "./platforms/registry.js";
 import type {
   FeishuNotificationConfig,
   NotificationConfig,
@@ -279,6 +282,9 @@ export function buildConfigFromEnv(): NotificationConfig | null {
     hasAnyPlatform = true;
   }
 
+  // A chat adapter is enabled by its switch alone (OMC_<ID>=1), as the registry documents.
+  if (platformAdapters().some((adapter) => isAdapterActivated(adapter.id))) hasAnyPlatform = true;
+
   if (!hasAnyPlatform) return null;
 
   config.enabled = true;
@@ -475,6 +481,8 @@ const SESSION_EVENTS: ReadonlySet<NotificationEvent> = new Set([
   "human-ask",
   // A scheduled script's output is the reason the job exists; never dropped by verbosity.
   "cron-output",
+  // Script messages are sent on purpose by omc notify send; a coarse verbosity must not drop them.
+  "script-message",
 ]);
 
 /** Compaction events: switched on by isCompactionEventSwitchedOn, never by a verbosity level */
@@ -613,16 +621,16 @@ export function getNotificationConfig(profileName?: string): NotificationConfig 
     }
   }
 
-  // Priority 2: Environment variables (zero-config)
+  // Priority 2: Environment variables (zero-config). A chat adapter switch alone is not a platform: when env sets only
+  // an adapter, the legacy stopHookCallbacks migration comes first, and the adapter-only config is the fallback.
   const envConfig = buildConfigFromEnv();
-  if (envConfig) return envConfig;
+  if (envConfig && Object.keys(envConfig).some((key) => key !== "enabled")) return envConfig;
 
   // Priority 3: Legacy stopHookCallbacks migration
-  if (raw) {
-    return migrateStopHookCallbacks(raw);
-  }
+  const migrated = raw ? migrateStopHookCallbacks(raw) : null;
+  if (migrated) return migrated;
 
-  return null;
+  return envConfig;
 }
 
 /**
@@ -721,6 +729,13 @@ export function getEnabledPlatforms(
   checkPlatform("slack-bot");
   checkPlatform("feishu");
   checkPlatform("webhook");
+
+  // Chat adapters are enabled by their switch alone; an event that disables notifications turns them off too.
+  if (eventConfig?.enabled !== false) {
+    for (const adapter of platformAdapters()) {
+      if (isAdapterActivated(adapter.id)) platforms.push(adapter.id);
+    }
+  }
 
   return platforms;
 }
@@ -934,7 +949,8 @@ function parsePositiveInt(value: unknown): number | undefined {
  *
  * Returns null when:
  * - Reply listening is disabled
- * - No reply-capable bot platform (discord-bot or telegram) is configured
+ * - No reply-capable bot platform (discord-bot, telegram, slack-bot or feishu) and no active inbound chat adapter
+ *   (an adapter with startInbound, such as ntfy) is configured
  * - Notifications are globally disabled
  *
  * Reads from .omc-config.json notifications.reply section.
@@ -968,7 +984,19 @@ export function getReplyConfig(): import("./types.js").ReplyConfig | null {
   const hasFeishu =
     isPlatformActivated("feishu") &&
     !!getEnabledReplyPlatformConfig<FeishuNotificationConfig>(notifConfig, "feishu");
-  if (!hasDiscordBot && !hasTelegram && !hasSlackBot && !hasFeishu) return null;
+  const hasInboundAdapter = platformAdapters().some(
+    (adapter) => adapter.startInbound !== undefined && isAdapterActivated(adapter.id),
+  );
+  const hasChatBot = hasDiscordBot || hasTelegram || hasSlackBot || hasFeishu;
+  if (!hasChatBot && !hasInboundAdapter) {
+    // The X adapter runs only next to a chat bot; say so when reply.x is switched on without one.
+    if ((readRawConfig()?.notifications as any)?.reply?.x?.enabled === true) {
+      console.warn(
+        "[notifications] X reply adapter disabled: notifications.reply.x needs a chat bot (discord-bot, telegram, slack-bot or feishu) enabled",
+      );
+    }
+    return null;
+  }
 
   // Read reply-specific config
   const raw = readRawConfig();
@@ -999,6 +1027,32 @@ export function getReplyConfig(): import("./types.js").ReplyConfig | null {
     replyRaw?.authorizedSlackUserIds,
   );
 
+  // Routes are read only with OMC_REPLY_ROUTES=1. A route that fails validation turns the routes off and logs why; the
+  // rest of the reply configuration still starts.
+  let routes: ReturnType<typeof parseReplyRoutes> = [];
+  if (process.env.OMC_REPLY_ROUTES === "1") {
+    try {
+      routes = parseReplyRoutes(replyRaw?.routes);
+    } catch (error) {
+      console.warn(`[notifications] Chat routes disabled: ${error instanceof Error ? error.message : String(error)}`);
+    }
+  }
+
+  // The X adapter is read on its own: an invalid reply.x turns only X off and logs why, as invalid routes do.
+  // It needs a chat bot (docs/REFERENCE.md): the ntfy adapter alone passes the gate above, so X is not read without one.
+  let x: ReturnType<typeof parseXReplyConfig> = undefined;
+  if (!hasChatBot) {
+    if (replyRaw?.x?.enabled === true) {
+      console.warn("[notifications] X reply adapter disabled: notifications.reply.x needs a chat bot (discord-bot, telegram, slack-bot or feishu) enabled");
+    }
+  } else {
+    try {
+      x = parseXReplyConfig(replyRaw?.x);
+    } catch (error) {
+      console.warn(`[notifications] X reply listening disabled: ${error instanceof Error ? error.message : String(error)}`);
+    }
+  }
+
   return {
     enabled: true,
     pollIntervalMs:
@@ -1018,5 +1072,7 @@ export function getReplyConfig(): import("./types.js").ReplyConfig | null {
           : replyRaw?.includePrefix !== false,
     authorizedDiscordUserIds,
     authorizedSlackUserIds,
+    routes,
+    x,
   };
 }

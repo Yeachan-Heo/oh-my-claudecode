@@ -102,6 +102,33 @@ describe("reply config", () => {
     expect(runtime.telegramChatId).toBe("tg-chat-legacy");
   });
 
+  it("keeps the legacy Telegram callback when only the ntfy adapter is switched on", async () => {
+    mockConfigFile({
+      stopHookCallbacks: { telegram: { enabled: true, botToken: "tg-token-legacy", chatId: "tg-chat-legacy" } },
+    });
+    process.env.OMC_NTFY = "1";
+
+    const { getNotificationConfig, getReplyListenerPlatformConfig } = await import("../config.js");
+    const runtime = getReplyListenerPlatformConfig(getNotificationConfig());
+    expect(runtime.telegramBotToken).toBe("tg-token-legacy");
+    expect(runtime.telegramChatId).toBe("tg-chat-legacy");
+  });
+
+  it("uses the env Telegram platform, and the legacy callback is not read, when ntfy is switched on too", async () => {
+    mockConfigFile({
+      stopHookCallbacks: { telegram: { enabled: true, botToken: "tg-token-legacy", chatId: "tg-chat-legacy" } },
+    });
+    process.env.OMC_NTFY = "1";
+    process.env.OMC_TELEGRAM = "1";
+    process.env.OMC_TELEGRAM_BOT_TOKEN = "tg-token-env";
+    process.env.OMC_TELEGRAM_CHAT_ID = "tg-chat-env";
+
+    const { getNotificationConfig, getReplyListenerPlatformConfig } = await import("../config.js");
+    const runtime = getReplyListenerPlatformConfig(getNotificationConfig());
+    expect(runtime.telegramBotToken).toBe("tg-token-env");
+    expect(runtime.telegramChatId).toBe("tg-chat-env");
+  });
+
   it("returns null when reply is enabled but no reply-capable platform is configured", async () => {
     mockConfigFile({
       notifications: {
@@ -118,6 +145,16 @@ describe("reply config", () => {
 
     const { getReplyConfig } = await import("../config.js");
     expect(getReplyConfig()).toBeNull();
+  });
+
+  it("starts reply config for an inbound chat adapter switched on alone", async () => {
+    mockConfigFile(null);
+    process.env.OMC_NTFY = "1";
+    process.env.OMC_NTFY_TOPIC = "omc-topic";
+    process.env.OMC_REPLY_ENABLED = "true";
+
+    const { getReplyConfig } = await import("../config.js");
+    expect(getReplyConfig()).not.toBeNull();
   });
 
   it("warns when discord-bot is enabled but authorizedDiscordUserIds is empty", async () => {
@@ -331,5 +368,153 @@ describe("reply config", () => {
 
     expect(runtime.discordBotToken).toBe("top-level-token");
     expect(runtime.discordChannelId).toBe("top-level-channel");
+  });
+
+  it("reads chat routes when OMC_REPLY_ROUTES=1", async () => {
+    process.env.OMC_REPLY_ROUTES = "1";
+    mockConfigFile({
+      notifications: {
+        enabled: true,
+        events: {
+          "ask-user-question": {
+            telegram: { enabled: true, botToken: "tg-token", chatId: "tg-chat" },
+          },
+        },
+        reply: {
+          enabled: true,
+          routes: [{ platform: "telegram", chat: "123", target: { pane: "%7" }, allowFrom: ["42"] }],
+        },
+      },
+    });
+    const { getReplyConfig } = await import("../config.js");
+    expect(getReplyConfig()?.routes?.[0]).toMatchObject({ chat: "123", target: { pane: "%7" }, allowFrom: ["42"] });
+  });
+
+  it("keeps the reply listener on and disables only the routes when a route is invalid", async () => {
+    process.env.OMC_REPLY_ROUTES = "1";
+    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+    mockConfigFile({
+      notifications: {
+        enabled: true,
+        events: {
+          "ask-user-question": {
+            telegram: { enabled: true, botToken: "tg-token", chatId: "tg-chat" },
+          },
+        },
+        reply: {
+          enabled: true,
+          routes: [{ platform: "telegram", chat: "123", target: { pane: "%7" } }],
+        },
+      },
+    });
+    const { getReplyConfig } = await import("../config.js");
+
+    expect(getReplyConfig()).not.toBeNull();
+    expect(getReplyConfig()?.routes).toEqual([]);
+    expect(warnSpy).toHaveBeenCalledWith(expect.stringContaining("Chat routes disabled"));
+    expect(warnSpy).toHaveBeenCalledWith(expect.stringContaining("telegram route needs allowFrom"));
+  });
+
+  it("keeps the reply listener on and disables only X when the X adapter config is invalid", async () => {
+    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+    mockConfigFile({
+      notifications: {
+        enabled: true,
+        events: {
+          "ask-user-question": {
+            telegram: { enabled: true, botToken: "tg-token", chatId: "tg-chat" },
+          },
+        },
+        reply: {
+          enabled: true,
+          x: { enabled: true, botUserId: "777", accessToken: "token", allowFrom: [] },
+        },
+      },
+    });
+    const { getReplyConfig } = await import("../config.js");
+
+    expect(getReplyConfig()).not.toBeNull();
+    expect(getReplyConfig()?.x).toBeUndefined();
+    expect(warnSpy).toHaveBeenCalledWith(expect.stringContaining("X reply listening disabled"));
+    expect(warnSpy).toHaveBeenCalledWith(expect.stringContaining("x adapter needs allowFrom"));
+  });
+
+  it("reads the X adapter config only when it is enabled", async () => {
+    const x = { enabled: true, botUserId: "777", accessToken: "token", allowFrom: ["111"] };
+    mockConfigFile({
+      notifications: {
+        enabled: true,
+        events: {
+          "ask-user-question": {
+            telegram: { enabled: true, botToken: "tg-token", chatId: "tg-chat" },
+          },
+        },
+        reply: { enabled: true, x },
+      },
+    });
+    const { getReplyConfig } = await import("../config.js");
+    expect(getReplyConfig()?.x).toMatchObject({ botUserId: "777", allowFrom: ["111"], dailyReadLimit: 100 });
+
+    mockConfigFile({
+      notifications: {
+        enabled: true,
+        events: {
+          "ask-user-question": {
+            telegram: { enabled: true, botToken: "tg-token", chatId: "tg-chat" },
+          },
+        },
+        reply: { enabled: true, x: { ...x, enabled: false } },
+      },
+    });
+    vi.resetModules();
+    const { getReplyConfig: readOff } = await import("../config.js");
+    expect(readOff()?.x).toBeUndefined();
+  });
+
+  it("does not read X when only the ntfy adapter is active", async () => {
+    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+    process.env.OMC_NTFY = "1";
+    process.env.OMC_NTFY_TOPIC = "omc-topic";
+    process.env.OMC_REPLY_ENABLED = "true";
+    mockConfigFile({
+      notifications: {
+        enabled: true,
+        reply: { enabled: true, x: { enabled: true, botUserId: "777", accessToken: "token", allowFrom: ["111"] } },
+      },
+    });
+    const { getReplyConfig } = await import("../config.js");
+    const config = getReplyConfig();
+    expect(config).not.toBeNull();
+    expect(config?.x).toBeUndefined();
+    expect(warnSpy).toHaveBeenCalledWith(expect.stringContaining("X reply adapter disabled"));
+  });
+
+  it("reads X next to a chat bot and the ntfy adapter", async () => {
+    process.env.OMC_NTFY = "1";
+    process.env.OMC_NTFY_TOPIC = "omc-topic";
+    process.env.OMC_REPLY_ENABLED = "true";
+    mockConfigFile({
+      notifications: {
+        enabled: true,
+        telegram: { enabled: true, botToken: "123:abc", chatId: "999" },
+        reply: { enabled: true, x: { enabled: true, botUserId: "777", accessToken: "token", allowFrom: ["111"] } },
+      },
+    });
+    const { getReplyConfig } = await import("../config.js");
+    expect(getReplyConfig()?.x).toMatchObject({ botUserId: "777", allowFrom: ["111"] });
+  });
+
+  it("warns when reply.x is enabled without a chat bot, and returns no reply config", async () => {
+    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+    mockConfigFile({
+      notifications: {
+        enabled: true,
+        reply: { enabled: true, x: { enabled: true, botUserId: "777", accessToken: "token", allowFrom: ["111"] } },
+      },
+    });
+    const { getReplyConfig } = await import("../config.js");
+
+    expect(getReplyConfig()).toBeNull();
+    expect(warnSpy).toHaveBeenCalledWith(expect.stringContaining("X reply adapter disabled"));
   });
 });

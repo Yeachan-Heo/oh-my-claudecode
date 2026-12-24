@@ -33,6 +33,11 @@ import {
 } from "./models.js";
 import { normalizeDelegationRole } from "../features/delegation-routing/types.js";
 import { isDeprecatedMcpProvider } from "../features/delegation-routing/index.js";
+import {
+  listModelProfileNames,
+  pickModelProfileOverlay,
+  selectModelProfileName,
+} from "./model-profiles.js";
 
 /**
  * Default configuration.
@@ -803,7 +808,7 @@ function roleRecordOf(value: unknown): Record<string, unknown> | null {
 }
 
 /**
- * A role's `account` is the CLI home of the provider the user set it for. When a later layer (the project file, or the environment) moves that role to another provider
+ * A role's `account` is the CLI home of the provider the user set it for. When a later layer (the project file, a model profile, or the environment) moves that role to another provider
  * and sets no account of its own, the inherited account would name a home variable the new provider does not have. It is dropped from
  * the layer it is given, so the later layer alone decides the role. A layer without such a role is returned unchanged.
  */
@@ -937,6 +942,30 @@ function parseTeamRoleOverridesFromEnv(): Record<string, TeamRoleAssignmentSpec>
 }
 
 /**
+ * Layer the selected named model profile over the merged files config.
+ * Runs before env overrides, so OMC_TEAM_ROLE_OVERRIDES still wins.
+ */
+function applyModelProfile(config: PluginConfig, envName: string | undefined): PluginConfig {
+  if (config.activeModelProfile !== undefined && typeof config.activeModelProfile !== "string") {
+    throw new Error("activeModelProfile must be a profile name (string)");
+  }
+  const name = selectModelProfileName(config, envName);
+  if (!name) return config;
+
+  const profile = config.modelProfiles?.[name];
+  if (!profile) {
+    const known = listModelProfileNames(config).join(", ") || "none defined";
+    if (envName?.trim()) {
+      console.warn(`[OMC] OMC_MODEL_PROFILE: unknown profile "${name}" (defined: ${known}); continuing without a profile.`);
+      return config;
+    }
+    throw new Error(`activeModelProfile "${name}" is not defined in modelProfiles (defined: ${known})`);
+  }
+  const overlay = pickModelProfileOverlay(profile);
+  return deepMerge(dropAccountsOfChangedProviders(config, overlay), overlay);
+}
+
+/**
  * `team.accounts` names credential directories that become a worker's CODEX_HOME. The project file is part of the
  * repository, so only the user config may define accounts.
  */
@@ -971,6 +1000,9 @@ export function loadConfig(workingDirectory?: string): PluginConfig {
   // Workflow profiles are atomic definitions: project replaces a same-named user
   // profile instead of deep-merging its closed fields.
   config = composeAutopilotWorkflows(config, userConfig, projectConfig);
+
+  // Named model profile: layered over the files, under the environment overrides.
+  config = applyModelProfile(config, process.env.OMC_MODEL_PROFILE);
 
   // Merge environment variables (highest precedence); environment has no workflow
   // profile inputs and therefore cannot define or replace profiles.

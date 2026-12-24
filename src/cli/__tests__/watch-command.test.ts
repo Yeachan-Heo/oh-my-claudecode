@@ -147,14 +147,18 @@ describe('omc watch comments', () => {
 describe('channelMcpConfig', () => {
   let dir: string;
   let savedArgv: string[];
+  let savedChannel: string | undefined;
 
   beforeEach(() => {
     dir = mkdtempSync(join(tmpdir(), 'omc-channel-config-'));
     savedArgv = process.argv;
+    savedChannel = process.env.OMC_CHANNEL;
   });
 
   afterEach(() => {
     process.argv = savedArgv;
+    if (savedChannel === undefined) delete process.env.OMC_CHANNEL;
+    else process.env.OMC_CHANNEL = savedChannel;
     rmSync(dir, { recursive: true, force: true });
   });
 
@@ -173,7 +177,13 @@ describe('channelMcpConfig', () => {
     const bundle = writeBundle(join(dir, 'bridge', 'channel-mcp.cjs'));
 
     expect(channelMcpConfig(join(dir, 'bridge'))).toEqual({
-      mcpServers: { 'omc-channel': { command: process.execPath, args: [bundle] } },
+      mcpServers: {
+        'omc-channel': {
+          command: process.execPath,
+          args: [bundle],
+          env: { OMC_CHANNEL_SOURCES: 'inbox' },
+        },
+      },
     });
   });
 
@@ -188,5 +198,19 @@ describe('channelMcpConfig', () => {
     writeBundle(join(dir, 'dist', 'cli', 'commands', 'placeholder.js'));
 
     expect(channelMcpConfig(join(dir, 'dist', 'cli', 'commands'))).toBeNull();
+  });
+
+  it('prints an omc-channel entry in .mcp.json form when OMC_CHANNEL=1', async () => {
+    process.env.OMC_CHANNEL = '1';
+    const log = vi.spyOn(console, 'log').mockImplementation(() => {});
+    await watchCommand().parseAsync(['comments', '--print-mcp-config'], { from: 'user' });
+    expect(process.exitCode).toBeUndefined();
+    const printed = JSON.parse(String(log.mock.calls[0][0])) as {
+      mcpServers: Record<string, { command: string; args: string[]; env: Record<string, string> }>;
+    };
+    expect(printed.mcpServers['omc-channel'].args[0]).toMatch(/channel-mcp\.cjs$/);
+    // The entry starts the inbox source. It does not set OMC_CHANNEL: the shell that starts Claude Code does, so the
+    // project's .mcp.json does not start the inbox in every session.
+    expect(printed.mcpServers['omc-channel'].env).toEqual({ OMC_CHANNEL_SOURCES: 'inbox' });
   });
 });

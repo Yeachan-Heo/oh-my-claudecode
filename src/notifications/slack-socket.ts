@@ -413,6 +413,18 @@ import { redactTokens } from './redact.js';
 /** Timeout for Slack API calls */
 const API_TIMEOUT_MS = 10_000;
 
+/** Slack errors that refuse the app token for good. Any other error is transient and is retried. */
+const REFUSAL_ERRORS = new Set([
+  'invalid_auth',
+  'not_authed',
+  'token_revoked',
+  'account_inactive',
+  'missing_scope',
+  'not_allowed_token_type',
+  'token_expired',
+  'no_permission',
+]);
+
 /** Confirmation reaction timeout */
 const REACTION_TIMEOUT_MS = 5_000;
 
@@ -458,15 +470,16 @@ export class SlackSocketClient {
 
   /**
    * Start the Socket Mode connection.
-   * Obtains a WebSocket URL from Slack and connects.
+   * Obtains a WebSocket URL from Slack and connects. With failOnRefusal, a token that Slack refuses on the
+   * first connection rejects instead of being retried in the background.
    */
-  async start(): Promise<void> {
+  async start(options: { failOnRefusal?: boolean } = {}): Promise<void> {
     if (typeof WebSocket === 'undefined') {
       this.log('WARN: WebSocket not available, Slack Socket Mode requires Node 20.10+');
       return;
     }
     this.connectionState.onConnecting();
-    await this.connect();
+    await this.connect(options.failOnRefusal === true);
   }
 
   /**
@@ -512,13 +525,14 @@ export class SlackSocketClient {
   /**
    * Establish WebSocket connection to Slack Socket Mode.
    */
-  private async connect(): Promise<void> {
+  private async connect(failOnRefusal = false): Promise<void> {
     if (this.isShuttingDown) return;
     this.connectionState.onConnecting();
 
     // Clean up any previous connection before creating a new one
     this.cleanupWs();
 
+    let refused = false;
     try {
       // Step 1: Get WebSocket URL via apps.connections.open
       const resp = await fetch('https://slack.com/api/apps.connections.open', {
@@ -530,8 +544,11 @@ export class SlackSocketClient {
         signal: AbortSignal.timeout(API_TIMEOUT_MS),
       });
 
+      // HTTP 401 and 403 refuse the token whatever the body says, so the status is read before a body that is not JSON can fail.
+      if (resp.status === 401 || resp.status === 403) refused = true;
       const data = await resp.json() as { ok: boolean; url?: string; error?: string };
       if (!data.ok || !data.url) {
+        if (!data.ok && REFUSAL_ERRORS.has(data.error ?? '')) refused = true;
         throw new Error(`apps.connections.open failed: ${data.error || 'no url returned'}`);
       }
 
@@ -565,6 +582,7 @@ export class SlackSocketClient {
 
     } catch (error) {
       this.log(`Slack Socket Mode connection error: ${error instanceof Error ? error.message : String(error)}`);
+      if (failOnRefusal && refused) throw error;
       if (!this.isShuttingDown) {
         this.scheduleReconnect();
       }
