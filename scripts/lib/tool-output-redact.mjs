@@ -12,6 +12,7 @@ import { appendFileSync, mkdirSync } from 'node:fs';
 import { dirname } from 'node:path';
 
 import { maskHighConfidenceSecrets, maskPrivateKeys } from './jev-mask.mjs';
+import { maskSecretLiterals } from './secret-mask.mjs';
 
 export const WITHHELD_MARKER = '[output withheld: not scanned]';
 export const REDACT_BUDGET_MS = 3000;
@@ -23,11 +24,6 @@ const SEGMENT_CHARS = 64 * 1024;
 
 const isObject = (value) => value !== null && typeof value === 'object' && !Array.isArray(value);
 
-// The value that is masked: for an MCP tool whose result is an object with a `content` array, that array.
-const maskedValueOf = (toolName, toolResponse) => (typeof toolName === 'string' && toolName.startsWith('mcp__') && isObject(toolResponse) && Array.isArray(toolResponse.content)
-  ? toolResponse.content
-  : toolResponse);
-
 // The end of the part that starts at `start`: after the first line end at or beyond SEGMENT_CHARS, or the end of the text. A line
 // longer than that is one part.
 function segmentEnd(text, start) {
@@ -37,10 +33,11 @@ function segmentEnd(text, start) {
   return newline === -1 ? text.length : newline + 1;
 }
 
-// Masks one text leaf. The private key blocks are masked on the whole text first, so a block is never cut between parts.
+// Masks one text leaf. The private key blocks and the stored secret literals are masked on the whole text first, so a block or a
+// literal is never cut between parts. The credential patterns apply when ctx.patterns is set (the C1-04 switch).
 function maskText(text, ctx) {
   ctx.chars += text.length;
-  const body = maskPrivateKeys(text);
+  const body = maskSecretLiterals(ctx.patterns ? maskPrivateKeys(text) : text, ctx.literals);
   let out = '';
   for (let start = 0; start < body.length;) {
     if (Date.now() >= ctx.deadline) {
@@ -48,7 +45,8 @@ function maskText(text, ctx) {
       return out + WITHHELD_MARKER;
     }
     const end = segmentEnd(body, start);
-    out += maskHighConfidenceSecrets(body.slice(start, end));
+    const part = body.slice(start, end);
+    out += ctx.patterns ? maskHighConfidenceSecrets(part) : part;
     start = end;
   }
   return out;
@@ -76,13 +74,22 @@ function redactValue(value, skip, ctx) {
 }
 
 /**
+ * The value that replaces a tool result: for an MCP tool (`mcp__` name) whose result is an object with a `content` array, that array;
+ * otherwise the result itself.
+ */
+export function replacementValue(toolName, toolResponse) {
+  const isMcpContent = typeof toolName === 'string' && toolName.startsWith('mcp__') && isObject(toolResponse) && Array.isArray(toolResponse.content);
+  return isMcpContent ? toolResponse.content : toolResponse;
+}
+
+/**
  * Masks a tool result. Returns `{ changed, value, unscanned, chars }`: `value` has the shape of the result (for an MCP tool
  * whose result is an object with a `content` array, the masked `content` array), `changed` says whether any text differs,
  * `unscanned` counts the characters withheld because the time ran out, and `chars` counts the characters of the text leaves.
  */
-export function redactToolResponse(toolName, toolResponse, { budgetMs = REDACT_BUDGET_MS } = {}) {
-  const ctx = { deadline: Date.now() + budgetMs, changed: false, unscanned: 0, chars: 0 };
-  const value = redactValue(maskedValueOf(toolName, toolResponse), false, ctx);
+export function redactToolResponse(toolName, toolResponse, { budgetMs = REDACT_BUDGET_MS, literals = [], patterns = true } = {}) {
+  const ctx = { deadline: Date.now() + budgetMs, changed: false, unscanned: 0, chars: 0, literals, patterns };
+  const value = redactValue(replacementValue(toolName, toolResponse), false, ctx);
   return { changed: ctx.changed, value, unscanned: ctx.unscanned, chars: ctx.chars };
 }
 
@@ -107,7 +114,7 @@ export function withheldToolResponse(toolName, toolResponse, notice) {
     return value;
   };
   try {
-    return hide(maskedValueOf(toolName, toolResponse), undefined);
+    return hide(replacementValue(toolName, toolResponse), undefined);
   } catch {
     return notice;
   }

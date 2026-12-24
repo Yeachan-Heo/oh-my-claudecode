@@ -41,9 +41,11 @@ import {
   absPath,
   canonicalTeamStatePath,
   teamStateRoot,
+  canonicalTeamCwd,
+  teamOmcRoot,
   teamWorkspaceHash,
 } from "./state-paths.js";
-import { getOmcRoot, validateSessionId } from "../lib/worktree-paths.js";
+import { validateSessionId } from "../lib/worktree-paths.js";
 import { resolveHostBashSessionId } from "../lib/session-id.js";
 import { allocateTasksToWorkers } from "./allocation-policy.js";
 import type {
@@ -78,6 +80,7 @@ import type {
   TeamInstanceBinding,
   TeamInstanceDisposalAuthorization,
   TeamInstanceId,
+  TeamInstanceReservation,
   TmuxServerIdentity,
   TeamTask,
   TeamTaskDelegationPlan,
@@ -183,11 +186,13 @@ import {
   normalizeTeamWorktreeMode,
   type TeamWorktreeMode,
   resolveLeaderBranch,
+  isStackBaseEnabled,
 } from "./git-worktree.js";
 import { formatOmcCliInvocation } from "../utils/omc-cli-rendering.js";
 import { createSwallowedErrorLogger } from "../lib/swallowed-error.js";
 import type {
   CanonicalTeamRole,
+  CliHome,
   PluginConfig,
   RoleAssignment,
   TeamRoleAssignmentSpec,
@@ -197,6 +202,7 @@ import { loadConfig } from "../config/loader.js";
 import {
   buildResolvedRoutingSnapshot,
   getRoleRoutingSpec,
+  cliHomeEnv,
 } from "./stage-router.js";
 import { routeTaskToRole } from "./role-router.js";
 import { normalizeDelegationRole } from "../features/delegation-routing/types.js";
@@ -259,6 +265,7 @@ import {
 } from "./task-recovery-checkpoint.js";
 import { withProcessIdentityFileLock } from "./process-identity-lock.js";
 import {
+  completionMetadataFor,
   teamAdoptRecoveryReservations,
   teamListTasks,
   teamMarkTaskCompleted,
@@ -1060,6 +1067,7 @@ export function resolveTaskAssignment(
   model: string;
   reasoningEffort?: string;
   role: CanonicalTeamRole | null;
+  cliHome?: CliHome;
 } {
   const canonicalRoles = new Set<string>(
     CANONICAL_TEAM_ROLES as readonly string[],
@@ -1136,6 +1144,7 @@ export function resolveTaskAssignment(
     model: chosen.model,
     reasoningEffort: chosen.reasoningEffort,
     role: canonical,
+    ...(chosen.cliHome ? { cliHome: chosen.cliHome } : {}),
   };
 }
 
@@ -1596,6 +1605,8 @@ interface SpawnV2WorkerOptions {
    */
   role?: CanonicalTeamRole;
   verdictAssignmentId?: string;
+  /** CLI home of the account the role names; set only for that role's worker. */
+  cliHome?: CliHome;
 }
 
 interface SpawnV2WorkerResult {
@@ -1956,6 +1967,7 @@ const CLAIM_ERROR_CODES = new Set([
   "claim_conflict",
   "invalid_input",
   "operation_failed",
+  "stack_base_unavailable",
   "task_not_found",
   "worker_not_found",
 ]);
@@ -2322,6 +2334,7 @@ async function spawnV2Worker(
       process.env,
       opts.role,
     ),
+    ...cliHomeEnv(opts.cliHome),
     OMC_TEAM_STATE_ROOT: teamStateRoot(opts.cwd, opts.teamName),
     OMC_TEAM_LEADER_CWD: opts.cwd,
     ...(opts.worktreePath ? { OMC_TEAM_WORKTREE_PATH: opts.worktreePath } : {}),
@@ -3539,6 +3552,7 @@ export async function buildRecoveryPaneContext(
       agentType,
       withPrFlowEnv(process.env, recoveryConfig?.pr_flow_base_branch),
     ),
+    ...cliHomeEnv(worker.cli_home),
     OMC_TEAM_STATE_ROOT: teamStateRoot(input.cwd, input.teamName),
     OMC_TEAM_LEADER_CWD: input.cwd,
     ...(worker.worktree_path
@@ -8008,7 +8022,11 @@ export async function startTeamV2(
       ? { instanceId: config.instanceId }
       : {}),
   });
-  const leaderCwd = instance.cwd;
+  // leaderCwd is the working directory of the team: the leader panel, worker
+  // panels and worktrees, and git. It is the directory the team was started
+  // from. Team identity and state (locks, reservations, state root) stay at
+  // instance.cwd, the repository root, and state paths anchor on it themselves.
+  const leaderCwd = canonicalTeamCwd(resolve(config.cwd));
 
   // Resolve routing snapshot ONCE at team creation. The snapshot is immutable
   // for the team's lifetime (stickiness per plan AC-10): spawn/scaleUp/restart
@@ -8157,6 +8175,7 @@ export async function startTeamV2(
     model?: string;
     reasoningEffort?: string;
     role?: CanonicalTeamRole;
+    cliHome?: CliHome;
   };
   const startupAssignments = new Map<string, StartupAssignment>();
   const effectiveAgentTypes = new Set<CliAgentType>();
@@ -8173,6 +8192,7 @@ export async function startTeamV2(
             model: "",
             reasoningEffort: undefined,
             role: undefined,
+            cliHome: undefined,
           }
         : resolveTaskAssignment(
             config.tasks[taskIndex]!,
@@ -8189,6 +8209,7 @@ export async function startTeamV2(
         resolveDefaultModel(resolvedAssignment.agentType),
       reasoningEffort: resolvedAssignment.reasoningEffort,
       ...(resolvedAssignment.role ? { role: resolvedAssignment.role } : {}),
+      ...(resolvedAssignment.cliHome ? { cliHome: resolvedAssignment.cliHome } : {}),
     };
     startupAssignments.set(workerName, assignment);
     effectiveAgentTypes.add(assignment.agentType);
@@ -8219,12 +8240,12 @@ export async function startTeamV2(
   // Clean up any stale reservations from dead processes BEFORE acquiring the lifecycle lock.
   // This prevents nested lock acquisition and ensures old dead-owner reservations don't block startup.
   try {
-    await cleanupStaleReservations(sanitized, leaderCwd);
+    await cleanupStaleReservations(sanitized, instance.cwd);
   } catch {
     // Best-effort; proceed even if cleanup fails
   }
 
-  return withTeamInstanceLifecycleLock(leaderCwd, sanitized, async () => {
+  return withTeamInstanceLifecycleLock(instance.cwd, sanitized, async () => {
     // A binary swapped after preflight is refused before any state exists.
     for (const [agentType, attestation] of Object.entries(resolvedBinaryAttestations)) {
       assertWorkerBinaryAttested(agentType, attestation);
@@ -8262,7 +8283,7 @@ export async function startTeamV2(
       await rollbackStartedNativeWorktreeStartup({ ...args, instance });
     };
     try {
-      const pendingConfig = buildTeamInstancePendingConfig(instance);
+      const pendingConfig = buildTeamInstancePendingConfig(instance, leaderCwd);
       const pendingConfigPath = absPath(leaderCwd, TeamPaths.config(sanitized));
       await mkdir(join(pendingConfigPath, ".."), { recursive: true });
       await writeFile(
@@ -8285,6 +8306,7 @@ export async function startTeamV2(
       {
         agentType: CliAgentType;
         role?: CanonicalTeamRole;
+        cliHome?: CliHome;
         descriptor: WorkerLaunchDescriptor;
         verdictAssignmentId?: string;
       }
@@ -8298,7 +8320,7 @@ export async function startTeamV2(
         recursive: true,
       });
       await mkdir(
-        join(getOmcRoot(leaderCwd), "state", "team", sanitized, "mailbox"),
+        join(teamOmcRoot(leaderCwd), "state", "team", sanitized, "mailbox"),
         { recursive: true },
       );
 
@@ -8431,6 +8453,7 @@ export async function startTeamV2(
         preparedLaunches.set(workerName, {
           agentType: assignment.agentType,
           ...(assignment.role ? { role: assignment.role } : {}),
+          ...(assignment.cliHome ? { cliHome: assignment.cliHome } : {}),
           descriptor,
           ...(verdictAssignmentId ? { verdictAssignmentId } : {}),
         });
@@ -8523,6 +8546,7 @@ export async function startTeamV2(
             "claude") as string),
         worker_cli: preparedLaunches.get(wName)!.descriptor.provider,
         launch_descriptor: preparedLaunches.get(wName)!.descriptor,
+        ...(preparedLaunches.get(wName)?.cliHome ? { cli_home: preparedLaunches.get(wName)!.cliHome } : {}),
         assigned_tasks: [] as string[],
         working_dir: worktree?.path ?? leaderCwd,
         team_state_root: teamStateRoot(leaderCwd, sanitized),
@@ -8575,6 +8599,7 @@ export async function startTeamV2(
       workspace_mode: workspaceMode,
       worktree_mode: worktreeMode,
       ...(prFlowBaseBranch !== undefined ? { pr_flow_base_branch: prFlowBaseBranch } : {}),
+      ...(isStackBaseEnabled() ? { stack_base: true } : {}),
       lifecycle_state: "starting",
       service_descriptor: config.autoMerge
         ? {
@@ -8644,6 +8669,7 @@ export async function startTeamV2(
       workspace_mode: teamConfig.workspace_mode,
       worktree_mode: teamConfig.worktree_mode,
       ...(teamConfig.pr_flow_base_branch !== undefined ? { pr_flow_base_branch: teamConfig.pr_flow_base_branch } : {}),
+      ...(teamConfig.stack_base === true ? { stack_base: true } : {}),
       leader_pane_id: leaderPaneId,
       hud_pane_id: null,
       resize_hook_name: null,
@@ -8719,6 +8745,7 @@ export async function startTeamV2(
           autoMerge: Boolean(config.autoMerge),
           ...(prFlowBaseBranch !== undefined ? { prFlowBaseBranch } : {}),
           ...(prepared.role ? { role: prepared.role } : {}),
+          ...(prepared.cliHome ? { cliHome: prepared.cliHome } : {}),
           ...(prepared.verdictAssignmentId
             ? { verdictAssignmentId: prepared.verdictAssignmentId }
             : {}),
@@ -9975,6 +10002,9 @@ async function processCliWorkerVerdictsUnderLock(
                       verdict_findings: payload.findings,
                       verdict_role: payload.role,
                       verdict_source: "cli_worker_output_contract",
+                      ...(terminalStatus === "completed"
+                        ? await completionMetadataFor(sanitized, cwd, worker.name)
+                        : {}),
                     },
                     ...(terminalStatus === "failed"
                       ? {
@@ -10502,14 +10532,19 @@ export async function monitorTeamV2(
 /**
  * Best-effort cleanup of stale (pending) team reservations owned by dead
  * processes. Acquires the lifecycle lock to ensure race-safe removal.
- * This allows new teams to be created even if a previous team's reservation
- * file was left behind due to process death during startup.
+ * A dead owner's reservation is released only when its state root is missing
+ * or empty. A non-empty root keeps its reservation by design: the reservation
+ * is then the only instance authority for that team's state. Recover such a
+ * team by shutting it down with its original instance id.
  */
 export async function cleanupStaleReservations(
   teamName: string,
   cwd: string,
 ): Promise<void> {
   const sanitized = sanitizeTeamName(teamName);
+  const logReleaseRefused = createSwallowedErrorLogger(
+    "team.runtime-v2.cleanupStaleReservations release refused",
+  );
   try {
     await withTeamInstanceLifecycleLock(
       cwd,
@@ -10564,8 +10599,17 @@ export async function cleanupStaleReservations(
           "pid" | "process_started_at"
         >;
         if (isProcessIdentityDead(ownerRecord)) {
-          // Owner process is dead; clean up this reservation
-          await unlink(reservationPath);
+          // Owner process is dead. Release through the failed-startup path:
+          // it removes an empty state root and refuses a non-empty one, so
+          // live team state keeps its instance authority.
+          try {
+            await releaseFailedStartupReservationUnderLock(
+              reservation as TeamInstanceReservation,
+            );
+          } catch (error) {
+            // Refused (for example a non-empty state root): the reservation stays.
+            logReleaseRefused(error);
+          }
         }
       },
       5_000,
@@ -11619,7 +11663,7 @@ export async function shutdownTeamV2(
       let worktreeCleanupFailure: string | null = null;
       let preservedWorktrees = 0;
       try {
-        const worktreeCleanup = cleanupTeamWorktrees(sanitized, cwd);
+        const worktreeCleanup = cleanupTeamWorktrees(sanitized, cwd, config?.leader_cwd);
         preservedWorktrees = worktreeCleanup.preserved.length;
       } catch (err) {
         preservedWorktrees = 1;
@@ -11666,7 +11710,7 @@ export async function shutdownTeamV2(
 // ---------------------------------------------------------------------------
 
 export async function findActiveTeamsV2(cwd: string): Promise<string[]> {
-  const root = join(getOmcRoot(cwd), "state", "team");
+  const root = join(teamOmcRoot(cwd), "state", "team");
   if (!existsSync(root)) return [];
   const entries = await readdir(root, { withFileTypes: true });
   const active: string[] = [];

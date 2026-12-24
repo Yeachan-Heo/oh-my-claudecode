@@ -18,11 +18,11 @@
  *     in production (CLAUDE_PLUGIN_ROOT is always set).
  */
 
-import { join, basename, dirname, resolve } from 'path';
-import { closeSync, constants, existsSync, fstatSync, openSync, readFileSync } from 'fs';
+import { join, basename, dirname, resolve, sep } from 'path';
+import { closeSync, constants, existsSync, fstatSync, openSync, readFileSync, realpathSync } from 'fs';
 import { createHash } from 'crypto';
 import { execFileSync } from 'child_process';
-import { homedir } from 'os';
+import { homedir, tmpdir } from 'os';
 import { pathToFileURL } from 'url';
 
 function findWorkspaceRoot(directory) {
@@ -40,8 +40,8 @@ function findWorkspaceRoot(directory) {
 
 // The text of a regular file, opened without waiting for a writer: a FIFO, a device or a directory is refused (ENOTREG) and
 // never read. A mirror of the fstat check of readRegularFile in scripts/lib/regular-file.mjs; the mapping of a refused open to
-// ENOTREG is not mirrored, since every caller here treats any error alike. The standalone hooks/lib copy set does not ship
-// regular-file.mjs, so this function is duplicated in atomic-write.mjs and state-root.mjs; keep both copies byte for byte.
+// ENOTREG is not mirrored, since every caller here treats any error alike. This copy is kept in atomic-write.mjs and
+// state-root.mjs; keep both copies byte for byte.
 function readRegularText(path) {
   const fd = openSync(path, constants.O_RDONLY | (constants.O_NONBLOCK ?? 0) | (constants.O_NOCTTY ?? 0));
   try {
@@ -111,18 +111,103 @@ function probeGitRoot(directory) {
   }
 }
 
+const SENSITIVE_DIR_NAMES = new Set([
+  'ssh', '.ssh', '.gnupg', '.aws', '.azure', '.gcloud', '.kube', '.pki', '.config', '.claude', '.claude.json', '.codex', '.gemini',
+  '.cursor', '.vscode', '.ollama', '.docker', '.npm', '.cache', '.local',
+  'desktop', 'documents', 'downloads', 'pictures', 'photos', 'music', 'movies', 'videos', 'public', 'library',
+]);
+
+// The temp directory and the system roots, as isSensitiveStateLocation in src/lib/worktree-paths.ts lists them.
+function sensitiveAbsoluteRoots() {
+  const roots = [resolve(tmpdir())];
+  if (process.platform === 'win32') {
+    roots.push('C:\\Windows', 'C:\\Program Files', 'C:\\Program Files (x86)', 'C:\\ProgramData');
+    const drive = /^[a-zA-Z]:/.exec(resolve(homedir()))?.[0];
+    if (drive) roots.push(`${drive}\\Windows`, `${drive}\\Program Files`, `${drive}\\Program Files (x86)`, `${drive}\\ProgramData`);
+  } else {
+    roots.push('/var', '/usr', '/etc', '/opt', '/private/var');
+  }
+  return roots;
+}
+
+// Mirrors isSensitiveStateLocation in src/lib/worktree-paths.ts, realpath step included: the candidate, home and the roots are
+// compared by their real paths, and a path that does not resolve keeps its lexical form. The walk up to the filesystem root ends
+// it and does not refuse it: a workspace is unsafe at home, at the filesystem root, at /tmp or /private/tmp (whatever tmpdir()
+// says), under a dot directory (except .omc), under a sensitive directory name, or under the temp directory or a system root.
+function canonicalPath(path) {
+  try {
+    return realpathSync(path);
+  } catch {
+    return resolve(path);
+  }
+}
+
 function isSafeWorkspaceRoot(workspaceRoot) {
-  const home = resolve(homedir());
-  const normalized = workspaceRoot.replace(/\\/g, '/');
-  let cursor = workspaceRoot;
+  const home = canonicalPath(homedir());
+  const candidate = canonicalPath(workspaceRoot);
+  if (candidate === home || dirname(candidate) === candidate) return false;
+  if (candidate === '/tmp' || candidate === '/private/tmp') return false;
+  let cursor = candidate;
   while (true) {
     const name = basename(cursor).toLowerCase();
-    if (cursor === home || cursor === '/' || cursor === '/tmp' || name.startsWith('.') || ['.ssh', '.gnupg', '.aws', '.config', '.claude', '.codex', '.cache', '.npm', 'desktop', 'documents', 'downloads', 'pictures', 'music'].includes(name)) return false;
+    if ((name.startsWith('.') && name !== '.omc') || SENSITIVE_DIR_NAMES.has(name)) return false;
     const parent = dirname(cursor);
     if (parent === cursor) break;
     cursor = parent;
   }
-  return normalized !== '';
+  const fold = (path) => (process.platform === 'win32' ? path.toLowerCase() : path);
+  const target = fold(candidate);
+  return !sensitiveAbsoluteRoots().some((root) => {
+    const base = fold(canonicalPath(root));
+    return target === base || target.startsWith(base.endsWith(sep) ? base : base + sep);
+  });
+}
+
+/**
+ * The anchored .omc root of a directory inside a workspace or a git project, or null outside both. Synchronous, and it never
+ * reads the plugin distribution: the synchronous callers (the tool pruning record) use it directly.
+ *
+ * @param {string} directory - Worktree root directory
+ * @returns {string|null} Absolute path to the .omc root, or null when the directory is neither in a workspace nor in git
+ */
+export function anchoredOmcRootSync(directory) {
+  const customDir = process.env.OMC_STATE_DIR;
+  const workspaceRoot = findWorkspaceRoot(directory);
+  if (customDir) {
+    if (workspaceRoot) return join(customDir, workspaceIdentifier(workspaceRoot));
+    const gitRoot = probeGitRoot(directory);
+    if (!gitRoot) return null;
+    const primaryRoot = primaryGitRoot(gitRoot);
+    let source = primaryRoot;
+    try { source = execFileSync('git', ['remote', 'get-url', 'origin'], { cwd: gitRoot, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], windowsHide: true, timeout: 5000, env: gitEnv() }).trim() || primaryRoot; } catch {}
+    const hash = createHash('sha256').update(source).digest('hex').slice(0, 16);
+    return join(customDir, `${basename(primaryRoot).replace(/[^a-zA-Z0-9_-]/g, '_')}-${hash}`);
+  }
+  if (workspaceRoot && isSafeWorkspaceRoot(workspaceRoot)) return join(workspaceRoot, '.omc');
+  const gitRoot = probeGitRoot(directory);
+  if (!gitRoot) return null;
+  // Mirror the canonical resolver: a Git submodule's state lives in the
+  // superproject's .omc, not the submodule checkout. The inline fallback
+  // otherwise returns <superproject>/sub/.omc where getOmcRoot returns
+  // <superproject>/.omc, splitting the state tree.
+  let top = gitRoot;
+  try {
+    const superproject = execFileSync('git', ['rev-parse', '--show-superproject-working-tree'], { cwd: gitRoot, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], windowsHide: true, timeout: 5000, env: gitEnv() }).trim();
+    if (superproject) top = superproject;
+  } catch {}
+  return join(top, '.omc');
+}
+
+/**
+ * A file under the .omc state directory of one project directory itself, not under its anchored root. Only a reader of a file that an
+ * older version wrote at that place uses it (tool pruning restore); nothing writes through it.
+ *
+ * @param {string} projectDir - Project directory
+ * @param {...string} segments - Path segments below <projectDir>/.omc/state
+ * @returns {string}
+ */
+export function projectOwnOmcStatePath(projectDir, ...segments) {
+  return join(projectDir, '.omc', 'state', ...segments);
 }
 
 /**
@@ -154,33 +239,10 @@ export async function resolveOmcStateRoot(directory) {
 
   // Inline fallback: preserve the canonical non-git identity used by the
   // TypeScript resolver when the generated distribution is unavailable.
+  const anchored = anchoredOmcRootSync(directory);
+  if (anchored !== null) return anchored;
   const customDir = process.env.OMC_STATE_DIR;
-  if (customDir) {
-    const workspaceRoot = findWorkspaceRoot(directory);
-    if (workspaceRoot) return join(customDir, workspaceIdentifier(workspaceRoot));
-    const gitRoot = probeGitRoot(directory);
-    if (!gitRoot) return join(customDir, 'non-git');
-    const primaryRoot = primaryGitRoot(gitRoot);
-    let source = primaryRoot;
-    try { source = execFileSync('git', ['remote', 'get-url', 'origin'], { cwd: gitRoot, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], windowsHide: true, timeout: 5000, env: gitEnv() }).trim() || primaryRoot; } catch {}
-    const hash = createHash('sha256').update(source).digest('hex').slice(0, 16);
-    return join(customDir, `${basename(primaryRoot).replace(/[^a-zA-Z0-9_-]/g, '_')}-${hash}`);
-  }
-  const workspaceRoot = findWorkspaceRoot(directory);
-  if (workspaceRoot && isSafeWorkspaceRoot(workspaceRoot)) return join(workspaceRoot, '.omc');
-  const gitRoot = probeGitRoot(directory);
-  if (gitRoot) {
-    // Mirror the canonical resolver: a Git submodule's state lives in the
-    // superproject's .omc, not the submodule checkout. The inline fallback
-    // otherwise returns <superproject>/sub/.omc where getOmcRoot returns
-    // <superproject>/.omc, splitting the state tree.
-    let top = gitRoot;
-    try {
-      const superproject = execFileSync('git', ['rev-parse', '--show-superproject-working-tree'], { cwd: gitRoot, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], windowsHide: true, timeout: 5000, env: gitEnv() }).trim();
-      if (superproject) top = superproject;
-    } catch {}
-    return join(top, '.omc');
-  }
+  if (customDir) return join(customDir, 'non-git');
   const home = resolve(homedir());
   return join(home, '.omc');
 }
@@ -203,9 +265,7 @@ export async function resolveSessionStatePathsForHook(directory, stateName, sess
   const distPath = pluginRoot && !extendedOptions ? join(pluginRoot, 'dist', 'lib', 'worktree-paths.js') : '';
   if (distPath && existsSync(distPath)) {
     try {
-      const mod = await import(
-        pathToFileURL(join(pluginRoot, 'dist', 'lib', 'worktree-paths.js')).href
-      );
+      const mod = await import(pathToFileURL(distPath).href);
       const result = mod.resolveSessionStatePaths(
         stateName,
         sessionId,

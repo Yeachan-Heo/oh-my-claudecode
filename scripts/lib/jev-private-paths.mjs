@@ -42,14 +42,20 @@ const escapeRegExp = (text) => text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 const normalize = (path) => flatten(path).replace(/\/+/g, '/').replace(/\/$/, '');
 
 /**
+ * The entries of OMC_JEV_COMPACT_PRIVATE_PATHS that the mask reads: the first MAX_ENTRIES of them, trimmed, in order.
+ * Empty entries stay in the list.
+ */
+export function privatePathEntries(env) {
+  return String(env.OMC_JEV_COMPACT_PRIVATE_PATHS ?? '').split(',').slice(0, MAX_ENTRIES).map((entry) => entry.trim());
+}
+
+/**
  * A function that returns its text with the private paths of this environment replaced, or undefined when the
  * environment lists none. A marker that is already in the text stays as it is.
  */
 export function privatePathMask(env) {
-  const forms = String(env.OMC_JEV_COMPACT_PRIVATE_PATHS ?? '')
-    .split(',')
-    .slice(0, MAX_ENTRIES)
-    .map((entry) => normalize(entry.trim()))
+  const forms = privatePathEntries(env)
+    .map((entry) => normalize(entry))
     // Only an entry with a name after "~/" stands for a home directory: "~" and "~/" are short entries, skipped below.
     .flatMap((entry) => (entry.startsWith('~/') ? [entry, ...homeDirectories(env).map((home) => normalize(home + entry.slice(1)))] : [entry]))
     .filter((form) => form.length >= 3);
