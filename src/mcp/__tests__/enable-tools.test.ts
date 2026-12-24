@@ -95,13 +95,13 @@ const BUDGET_BYTES: Record<string, number> = {
   image: 5000,
   path: 3000,
   geoip: 600,
-  'memory-directives': 700,
   acp: 900,
   binary: 2500,
   edit: 2600,
   debug: 3800,
   patch: 1700,
   encoding: 2000,
+  'memory-directives': 700,
   sandbox: 2000,
   effect: 1300,
   artifact: 1800,
@@ -114,6 +114,8 @@ const BUDGET_BYTES: Record<string, number> = {
   // tools are read at start-up and are not part of the fixed budget.
   custom: 450,
   document: 550,
+  mem: 2400,
+  'sandbox-run': 2400,
   review: 3000,
   secrets: 1100,
   media: 2400, // video_generate and music_generate with FAL_KEY and the fal models written in beforeAll; estimated by hand, not measured yet
@@ -249,7 +251,7 @@ describe('OMC_ENABLE_TOOLS budget', () => {
 
   it('names every group that this tree registers behind a gate or by plain enablement, under every gate on', () => {
     expect(optInInstructions(buildAllTools(ALL_GATES))).toBe(
-      'Opt-in tool groups on: sqlite, mermaid, archive, conflict, github, gitlab, telegram, codegraph, hindsight, research, ssh, ssh-files, remote, image, path, geoip, memory-directives, acp, binary, edit, debug, patch, encoding, sandbox, effect, artifact, x, custom, document, review, secrets, info, media, meetings, tts',
+      'Opt-in tool groups on: sqlite, mermaid, archive, conflict, github, gitlab, telegram, codegraph, hindsight, research, ssh, ssh-files, remote, image, path, geoip, acp, binary, edit, debug, patch, encoding, memory-directives, sandbox, sandbox-run, effect, artifact, x, custom, document, mem, review, secrets, info, media, meetings, testreport, web, tts',
     );
   });
 

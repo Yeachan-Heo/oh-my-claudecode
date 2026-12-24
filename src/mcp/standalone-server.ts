@@ -26,6 +26,7 @@ import { shutdownDebugSessions } from '../tools/debug/session.js';
 import { optInInstructions } from '../tools/opt-in-tools.js';
 import { closeAllExtServers, configureExtManager } from './ext-manager.js';
 import { isExtManagerEnabled } from '../installer/mcp-registry.js';
+import { closeAllSkillMcp } from './skill-mcp.js';
 import { isToolGroupEnabled, parseEnabledGroups } from '../../scripts/lib/tool-groups.mjs';
 import { TOOL_CATEGORIES } from '../constants/index.js';
 import { onSshHostsChanged, watchSshHostFiles } from '../lib/ssh-hosts.js';
@@ -193,6 +194,11 @@ async function gracefulShutdown(signal: string): Promise<void> {
   }
   try {
     await closeLspOnShutdown();
+  } catch {
+    // Best-effort — do not block exit
+  }
+  try {
+    await closeAllSkillMcp({ final: true });
   } catch {
     // Best-effort — do not block exit
   }

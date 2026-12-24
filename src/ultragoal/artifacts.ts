@@ -27,6 +27,7 @@ export const ULTRAGOAL_DIR = '.omc/ultragoal';
 export const ULTRAGOAL_BRIEF = 'brief.md';
 export const ULTRAGOAL_GOALS = 'goals.json';
 export const ULTRAGOAL_LEDGER = 'ledger.jsonl';
+export const ULTRAGOAL_DECISIONS = 'decisions.jsonl';
 export const ULTRAGOAL_PLANS_SUBDIR = 'plans';
 /** Line printed by `omc ultragoal status` once every story is resolved; the aggregate /goal condition quotes it. */
 export const ULTRAGOAL_DONE_LINE = 'ultragoal: DONE (all stories resolved)';
@@ -294,6 +295,11 @@ export function ultragoalGoalsPath(cwd: string, planId?: string): string {
 
 export function ultragoalLedgerPath(cwd: string, planId?: string): string {
   return join(ultragoalDir(cwd, planId), ULTRAGOAL_LEDGER);
+}
+
+/** Operator decisions (human_reward rows), next to ledger.jsonl; the ledger and goals.json never change for them. */
+export function ultragoalDecisionsPath(cwd: string, planId?: string): string {
+  return join(ultragoalDir(cwd, planId), ULTRAGOAL_DECISIONS);
 }
 
 /**

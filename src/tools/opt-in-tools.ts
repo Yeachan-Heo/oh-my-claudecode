@@ -11,13 +11,11 @@ import { ocPathTool } from './oc-path-tools.js';
 import { ipLookupTool } from './geoip-tools.js';
 import { projectMemoryRemoveDirectiveTool } from './memory-tools.js';
 import { sshTools } from './ssh-tools.js';
-import { editTools } from './edit-tools.js';
-import { debugTools } from './debug/tool.js';
 import { patchTools } from './patch-tools.js';
 import { encodingTools } from './encoding-tools.js';
 import { hindsightTools } from './hindsight-tools.js';
 import { codegraphTool } from './codegraph-tools.js';
-import { sandboxTools } from './sandbox-tools.js';
+import { sandboxTools as worktreeSandboxTools } from './sandbox-tools.js';
 import { effectTools } from './effect-tools.js';
 import { createRenderMermaidTool } from './mermaid-tools.js';
 import { isAcpEnabled } from '../acp/config.js';
@@ -30,6 +28,8 @@ import { telegramTools } from './telegram-tools.js';
 import { xReadTools } from './x-read-tools.js';
 import { mediaFrameTool } from './media-tools.js';
 import { remoteTools } from './remote-tools.js';
+import { editTools } from './edit-tools.js';
+import { debugTools } from './debug/tool.js';
 import { githubTools } from './github-tools.js';
 import { researchLedgerTool } from './research-ledger-tools.js';
 import { documentTools } from './document-tools.js';
@@ -39,12 +39,14 @@ import { artifactTools } from './artifact-tools.js';
 import { artifactProviders } from './artifact/providers.js';
 import { sshFileTools } from './ssh-file-tools.js';
 import { conflictTools } from './conflict-tools.js';
+import { memTools } from './mem-tools.js';
+import { sandboxTools } from './sandbox/sandbox-tools.js';
 import { reportFindingsTool } from './review-findings-tools.js';
 import { secretTools } from './secret-tools.js';
 import { researchCompleteTool, researchExecTool, researchStartTool } from './research-notebook-tools.js';
 import { imageTools } from './image/tool.js';
-import { ttsTools } from './tts/tool.js';
 import { omcInfoTool } from './info-tools.js';
+import { ttsTools } from './tts/tool.js';
 import { mediaToolsFor } from './media/tool.js';
 import { meetingsTools } from './meetings-tool.js';
 import { testReportTools } from './test-report-tools.js';
@@ -71,12 +73,6 @@ export function buildOptInTools(env: OptInEnv = process.env): ToolDef[] {
       : []),
     ...(isToolGroupEnabled(TOOL_CATEGORIES.TELEGRAM, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS)
       ? tagCategory(telegramTools, TOOL_CATEGORIES.TELEGRAM)
-      : []),
-    ...(isToolGroupEnabled(TOOL_CATEGORIES.EDIT, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS)
-      ? tagCategory(editTools as unknown as ToolDef[], TOOL_CATEGORIES.EDIT)
-      : []),
-    ...(isToolGroupEnabled(TOOL_CATEGORIES.DEBUG, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS)
-      ? tagCategory(debugTools as unknown as ToolDef[], TOOL_CATEGORIES.DEBUG)
       : []),
     ...(isToolGroupEnabled(TOOL_CATEGORIES.PATCH, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS)
       ? tagCategory(patchTools as unknown as ToolDef[], TOOL_CATEGORIES.PATCH)
@@ -110,8 +106,14 @@ export function buildOptInTools(env: OptInEnv = process.env): ToolDef[] {
       ? tagCategory(archiveTools as unknown as ToolDef[], TOOL_CATEGORIES.ARCHIVE) : []),
     ...(isToolGroupEnabled(TOOL_CATEGORIES.BINARY, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS)
       ? tagCategory(binaryTools as unknown as ToolDef[], TOOL_CATEGORIES.BINARY) : []),
+    ...(isToolGroupEnabled(TOOL_CATEGORIES.EDIT, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS)
+      ? tagCategory(editTools as unknown as ToolDef[], TOOL_CATEGORIES.EDIT)
+      : []),
+    ...(isToolGroupEnabled(TOOL_CATEGORIES.DEBUG, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS)
+      ? tagCategory(debugTools as unknown as ToolDef[], TOOL_CATEGORIES.DEBUG)
+      : []),
     ...(isToolGroupEnabled(TOOL_CATEGORIES.SANDBOX, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS)
-      ? tagCategory(sandboxTools as unknown as ToolDef[], TOOL_CATEGORIES.SANDBOX) : []),
+      ? tagCategory(worktreeSandboxTools as unknown as ToolDef[], TOOL_CATEGORIES.SANDBOX) : []),
     ...(isToolGroupEnabled(TOOL_CATEGORIES.EFFECT, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS)
       ? (tagCategory(effectTools, TOOL_CATEGORIES.EFFECT) as ToolDef[]) : []),
     ...(isToolGroupEnabled(TOOL_CATEGORIES.GITHUB, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS)
@@ -135,6 +137,9 @@ export function buildOptInTools(env: OptInEnv = process.env): ToolDef[] {
     ...(isToolGroupEnabled(TOOL_CATEGORIES.IMAGE, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS)
       ? tagCategory(imageTools, TOOL_CATEGORIES.IMAGE)
       : []),
+    ...(isToolGroupEnabled(TOOL_CATEGORIES.INFO, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS)
+      ? tagCategory([omcInfoTool], TOOL_CATEGORIES.INFO)
+      : []),
     ...(isToolGroupEnabled(TOOL_CATEGORIES.TTS, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS)
       ? tagCategory(ttsTools, TOOL_CATEGORIES.TTS)
       : []),
@@ -147,9 +152,10 @@ export function buildOptInTools(env: OptInEnv = process.env): ToolDef[] {
     ...(isToolGroupEnabled(TOOL_CATEGORIES.REMOTE, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS)
       ? tagCategory(remoteTools as unknown as ToolDef[], TOOL_CATEGORIES.REMOTE)
       : []),
-    ...(isToolGroupEnabled(TOOL_CATEGORIES.INFO, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS)
-      ? tagCategory([omcInfoTool], TOOL_CATEGORIES.INFO)
-      : []),
+    ...(isToolGroupEnabled(TOOL_CATEGORIES.MEM, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS)
+      ? tagCategory(memTools as unknown as ToolDef[], TOOL_CATEGORIES.MEM) : []),
+    ...(isToolGroupEnabled(TOOL_CATEGORIES.SANDBOX_RUN, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS)
+      ? tagCategory(sandboxTools as unknown as ToolDef[], TOOL_CATEGORIES.SANDBOX_RUN) : []),
     ...(isToolGroupEnabled(TOOL_CATEGORIES.REVIEW, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS)
       ? tagCategory([reportFindingsTool as unknown as ToolDef], TOOL_CATEGORIES.REVIEW)
       : []),
@@ -166,6 +172,14 @@ export function buildOptInTools(env: OptInEnv = process.env): ToolDef[] {
     ...(isToolGroupEnabled(TOOL_CATEGORIES.WEB, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS)
       ? tagCategory(buildWebSearchTools(env), TOOL_CATEGORIES.WEB) : []),
   ];
+}
+
+/**
+ * The output tools (output_search, output_fetch) are on with OMC_OUTPUT_INDEX=1, and with the sandbox-run group, whose replies name
+ * them. OMC_DISABLE_TOOLS=output still hides them, by their category. Each registry adds them once, from this function.
+ */
+export function outputToolsEnabled(env: OptInEnv = process.env): boolean {
+  return env.OMC_OUTPUT_INDEX === '1' || isToolGroupEnabled(TOOL_CATEGORIES.SANDBOX_RUN, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS);
 }
 
 /**

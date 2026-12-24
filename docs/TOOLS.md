@@ -26,6 +26,7 @@ Unlike skills that users invoke directly, tools are used internally by agents du
 - [SSH](#ssh) — Runs commands and works on files on hosts from the ssh host registry (opt-in with `OMC_ENABLE_TOOLS=ssh` or `ssh-files`)
 - [Research Notebook](#research-notebook) — Research runs with a notebook and Python execution (opt-in with `OMC_ENABLE_TOOLS=research`)
 - [Semantic Index](#semantic-index) — Find code by meaning from a local or remote embedding model (opt-in with `OMC_SEMANTIC_INDEX=1`)
+- [Wish List](#wish-list) — Notes for a person, recorded with `OMC_WISHLIST=1`
 - [Skills](#skills) — Internal skill management tools
 - [Deepinit Manifest](#deepinit-manifest) — Incremental AGENTS.md regeneration manifest
 - [Path Tools](#path-tools-opt-in) — Resolve, find, set and validate one value in a JSON, JSONC, JSONL, YAML or Markdown file (opt-in with `OMC_ENABLE_TOOLS=path`)
@@ -37,11 +38,11 @@ Unlike skills that users invoke directly, tools are used internally by agents du
 - [Mermaid](#mermaid) — Renders Mermaid diagrams to text (opt-in with `OMC_ENABLE_TOOLS=mermaid`)
 - [Telegram](#telegram) — Sends a project file to the Telegram chat (opt-in with `OMC_ENABLE_TOOLS=telegram`)
 - [GitHub](#github) — Reads GitHub issues and pull requests through the gh CLI (opt-in with `OMC_ENABLE_TOOLS=github`)
-- [Image](#image) — Generates and edits images with a provider (opt-in with `OMC_ENABLE_TOOLS=image`)
 - [Document](#document) — Reads the text of docx, xlsx and pptx files (opt-in with `OMC_ENABLE_TOOLS=document`)
 - [Remote Tasks](#remote-tasks) — Runs a task on another OMC host through ssh (opt-in with `OMC_ENABLE_TOOLS=remote`)
 - [Info](#info) — Harness state report `omc_info` (opt-in with `OMC_ENABLE_TOOLS=info`)
 - [Custom Tools](#custom-tools) — Tools from user files in the custom tool directories (opt-in with `OMC_ENABLE_TOOLS=custom`, standalone server only)
+- [Image](#image) — Generates and edits images with a provider (opt-in with `OMC_ENABLE_TOOLS=image`)
 - [Secrets](#secrets-opt-in-group-secrets) — Stored secrets kept out of the conversation (opt-in with `OMC_ENABLE_TOOLS=secrets`)
 - [Test Report](#test-report) — Vitest JSON report snapshots and bounded queries (opt-in with `OMC_ENABLE_TOOLS=testreport`)
 - [Web Search](#web-search) — Web search through a configured provider (opt-in with `OMC_ENABLE_TOOLS=web`)
@@ -926,6 +927,48 @@ agent_result(id="<agent_id>", structured=true)
 
 ---
 
+## Output Index
+
+Search and read the outputs kept from compressed tool results. Registered when `OMC_OUTPUT_INDEX=1` is set when the MCP server starts, and with the `sandbox-run` group (its replies name these tools); the index is the `output` index (`<state root>/state/fts/output.db`), kept for 7 days. A compressed tool result (`OMC_COMPRESS_OUTPUT`) names the `sha` to read with `output_fetch`: in the marker that ends a cut, or, for a JSON cut that carries its own marker, in the line after it. A JSON result cut by its whitespace only has no marker and names no sha.
+
+### Tools
+
+#### `output_search`
+
+Best hits for `query` (at most 8), each with its `sha` and kind. The text of a hit runs from the line that holds the most query words, a few characters before its first one, to the end of the hit (a reply cuts it at the bytes it has for each hit). The first chunk of a `doc:` source also shows its first line, the path or URL it was stored under, above that text, cut to 160 bytes. `source` keeps one kind (`tool:`, `run:`, `doc:`); `sort` is `rank` (default) or `recent`. `workingDirectory` picks the project whose index is read: a linked worktree has its own index, as the hook writes it, so it must be named to read its outputs.
+
+```
+output_search(query="ECONNREFUSED 5432", source="tool:")
+```
+
+#### `output_fetch`
+
+A slice of the output of `sha` (`offset`, `limit` in characters), or the lines that match `pattern` with `context_lines` around them. `sha` also takes the `output:<sha>` ref that `recall_search` names. A `pattern` with a nested quantifier (such as `(a+)+`) is refused, because it can backtrack without a bound; the check is a heuristic. The reply names `next_offset` (where the rest starts, `null` at the end) and `total_lines`. A reply is at most 3 000 bytes.
+
+```
+output_fetch(sha="78cfb852edf4", pattern="FAIL", context_lines=1)
+output_fetch(sha="78cfb852edf4", offset=100, limit=50)
+```
+
+---
+
+## Recall
+
+One query over the context stores. Registered only when `OMC_RECALL_SEARCH=1` is set when the MCP server starts. The stores are the notepad, project memory, wiki, shared memory, the output index and session history; `scopes` picks some of them (default: all six). Each scope is read in parallel and asked for up to four times `limit` (at most 40) before the word filter; an async scope that runs past 3 s is named in `scope_errors`, while a synchronous read (notepad, project memory, shared memory) is not cut off. A keyword hit (notepad, project memory, wiki, shared memory) needs at least half of the query words, counted over the whole text: a query word counts when it is a word of the text, or the start of a longer word of the text (a query word of two characters or fewer must be a whole word; a CJK word counts as a substring). The output index keeps the hits its own search matched (any word, stems included), so it is not limited to half; its score is the share of the query words counted the same way, and an output hit below 0.5 is listed after the session history hits. Session history keeps only the entries that hold every query word (score 1.00), and a `recall_search` call, or the reply of one, stored in the transcript is not a hit. Hits are labelled with their scope, duplicates by normalized text are dropped, and project scopes come before session history. A scope that fails is named in `scope_errors` and the others still answer. With `OMC_MEMORY_INDEX=1` the notepad, project-memory and wiki scopes are answered by the memory index.
+
+### Tools
+
+#### `recall_search`
+
+Hits for `query` (at most `limit`, 1 to 10, default 5). A reply is at most 3 000 bytes.
+
+```
+recall_search(query="blue green deploy")
+recall_search(query="blue green deploy", scopes=["wiki"])
+```
+
+---
+
 ## CodeGraph
 
 Questions about the project's code graph, answered by the local [CodeGraph](https://github.com/colbymchenry/codegraph) CLI. Registered only when `OMC_ENABLE_TOOLS` names the `codegraph` group. The tool is read-only: it never indexes, so run `codegraph init` in the project first. It runs the `codegraph` executable from `PATH`, or the one named by `OMC_CODEGRAPH_BIN`, which must be the absolute path of an existing executable file. Each run has a 60-second limit. On Windows the CLI must be a native `codegraph.exe`: an npm `.cmd` shim cannot be started without a shell. A `.cmd` or `.bat` named by `OMC_CODEGRAPH_BIN` is refused, and a `codegraph` on `PATH` that is only a shim is reported as not installed.
@@ -987,6 +1030,39 @@ semantic_search(query="user login token", limit=5, path="src/auth")
 
 ---
 
+## Sandbox
+
+Run code outside the context window. Registered only when `OMC_ENABLE_TOOLS` names the `sandbox-run` group (see [Enabling Tool Groups](#enabling-tool-groups)). The tools run in a child process of the project directory with a 30 s limit; `OMC_DISABLE_TOOLS=sandbox-run` hides them. A large output is kept in the output index as a `run:` source (the same index as `output_search` and `output_fetch`, kept for 7 days); `output_search` and `output_fetch` are registered with this group too, to search and read it back; `OMC_OUTPUT_INDEX=1` registers them without the group. An output that repeats is kept once, dated by its last run, and `intent` and `queries` search only the outputs of their own call.
+
+### Tools
+
+#### `sandbox_run`
+
+Runs `code` as `python`, `node` or `bash`. An output of up to 3 000 bytes, with its exit status, comes back whole. A larger output comes back as its best chunks for `intent` (or its head and tail when `intent` is not given), with the `sha` of the stored output: read the rest with `output_fetch(sha=...)`. A failing program adds its exit code; a timed-out one is an error. With `OMC_ROLE_BASH_GUARD=deny`, a calling agent with a role profile is refused a `python` or `node` run (the profile cannot read the program), and its `bash` run is read under the profile as the same command would be; see [Role Bash guard](HOOKS.md#role-bash-guard-pre-tool-enforcermjs).
+
+```
+sandbox_run(language="python", code="print('x'*100000+'NEEDLE')", intent="NEEDLE")
+```
+
+#### `sandbox_batch`
+
+Runs up to 10 `commands` as bash, in order (30 s each). Each output goes to the output index. The reply gives each command's exit code, its `sha` and the head of its output; `queries` (up to 5) then list their hits among these outputs.
+
+```
+sandbox_batch(commands=["npm test", "git status"], queries=["FAIL"])
+```
+
+#### `store_add`
+
+Indexes a project file, a project directory (up to 200 text files; hidden entries and `node_modules` are skipped) or an `http(s)` URL as `doc:<label>` sources of the output index. Give exactly one of `path` and `url`. A URL is checked before each request, redirects included: its host name is resolved, every address it resolves to must be public (loopback, private, link-local, `100.64.0.0/10`, multicast and reserved addresses are refused; an IPv6 address that embeds an IPv4 address is judged by that IPv4 address), and the connection goes to the checked address, not to the name. A reply that is not text, one with a `content-encoding` other than `identity` (the request asks for `identity`), one over 2 MB, or one with an HTTP error is refused. Storing the same label and path (or URL) again replaces the old version (a URL is stored under the URL given, whatever it redirects to, and its text starts with the address it finally came from): a changed text is indexed again and the old one is no longer found by `output_search`; an unchanged text is kept once, its `created` time is renewed, and the reply says `already indexed`.
+
+```
+store_add(path="docs", label="docs")
+store_add(url="https://example.com/notes.md", label="notes")
+```
+
+---
+
 ## Desktop
 
 Reads a desktop window through the accessibility tree and acts on one element of it. Registered only when `OMC_DESKTOP=1` is set when the MCP server starts. Linux with X11 only: it needs python3-gi, gir1.2-atspi-2.0 and AT-SPI enabled, and `xdotool` for `click` and `key`.
@@ -1010,6 +1086,24 @@ desktop_observe(window="Notes")
 desktop_act(token="<token>", action="set_text", text="hello")
 desktop_act(token="<token>", action="key", keys="ctrl+s")
 ```
+
+---
+
+## Wish List
+
+Notes for a person, kept per project in `.omc/state/wishes.jsonl`. Registered only when `OMC_WISHLIST=1` is set when the MCP server starts. The hooks read the same switch: `OMC_WISHLIST=1` must be set for them too, because the `keyword-detector` hook counts the user turns. A hook that returns early (`DISABLE_OMC`, `OMC_SKIP_HOOKS` naming `keyword-detector`, a team worker, an empty hook input) counts no turn. Without a counted turn the one-new-wish-per-turn limit does not reset: after one new wish, the next one is refused until a counted turn; with the hooks not running at all, that is every wish after the first. The 20-open limit applies in all cases. A wish never blocks work and never sends a notification.
+
+### Tool
+
+#### `wish_capture`
+
+Records one wish: `wish_key` (a stable slug, `[a-z0-9:_-]`, up to 80 characters), `kind` (`question`, `decision`, `review` or `idea`), `text` (up to 300 characters) and `evidence` (a commit, `file:line` or PR, required). At most one new wish is accepted per user turn; a repeated `wish_key` updates that wish. A done or dropped wish stays closed when its key is captured again: its text is updated, its status is not. The reply status is `accepted`, `duplicate`, `wish_limit_turn` or `wish_list_full` (20 open wishes).
+
+```
+wish_capture(wish_key="ux:menu", kind="question", text="Keep the side menu?", evidence="src/menu.ts:3")
+```
+
+`omc wish list [--json]` shows the open wishes, `omc wish done <wish_key>` and `omc wish drop <wish_key>` close them. With `OMC_ATTENTION=1`, `omc attention` shows them in a `wishes` section that does not change the queue.
 
 ---
 
@@ -1260,9 +1354,9 @@ Arguments: `effect_kind` (lowercase, for example `release`), `effect_id` (unique
 
 An `outcome_unknown` effect is settled only by a later provider answer: a retry asks with `query`, and the journal never assigns the provider's decision itself. An effect whose provider never answers stays `outcome_unknown`; repairing that record is an owner action outside the model's tool surface, never a CLI the model can invoke.
 
-## Sandbox
+## Sandbox Worktrees
 
-The sandbox tools snapshot the working tree and fork it into isolated detached worktrees under `.omc/sandboxes/`. The parent's tracked files are not changed. Set `OMC_ENABLE_TOOLS=sandbox` to register them.
+The sandbox worktree tools snapshot the working tree and fork it into isolated detached worktrees under `.omc/sandboxes/`. The parent's tracked files are not changed. Set `OMC_ENABLE_TOOLS=sandbox` to register them. The [`sandbox_run` tools](#sandbox) have their own group, `sandbox-run`. Every git command is bounded by a 60-second timeout; a stalled checkout hook fails the call as `git_failed` and leaves no checkout behind.
 
 #### `sandbox_snapshot`
 
@@ -1692,42 +1786,6 @@ Text (`body`) goes to glab or to the API on stdin, never into an argument list. 
 
 ---
 
-## Image
-
-Image generation through an image provider. It is registered only when the `image` group is named in `OMC_ENABLE_TOOLS` (see [Enabling Tool Groups](#enabling-tool-groups)). It needs `OMC_IMAGE_PROVIDER` and `OMC_IMAGE_MODEL`: without them, each call returns an error that names the variable. Calls are refused when `disableExternalLLM` is set in the security configuration.
-
-### Environment Variables
-
-| Variable | Default | Description |
-|----------|---------|-------------|
-| `OMC_IMAGE_PROVIDER` | none (required) | Provider name: `openai`, `gemini`, `openrouter` or `alibaba`. |
-| `OMC_IMAGE_MODEL` | none (required) | Model id of the provider. For `openai` use `gpt-image-2.6-sunburst` or `gpt-image-2.6-flare`. An id without a slash is a Google model on `openrouter`. |
-| `OMC_IMAGE_API_KEY` | none | Key for the provider. When it is not set, the provider's own variable is used: `OPENAI_API_KEY`, `GEMINI_API_KEY`, `OPENROUTER_API_KEY` or `DASHSCOPE_API_KEY` (`alibaba`). Masked in error text. |
-| `OMC_IMAGE_BASE_URL` | the provider's API root | Base URL of the API. `https://` for any host; `http://` only for `localhost`, `127.0.0.1` or `::1`. |
-
-### Tools
-
-#### `generate_image`
-
-Generates an image from a prompt (subject, scene, style and the other fields of the schema). With `input_images` it edits: each source is a file inside the project (a relative path is taken from the project root) or an `https://` URL, up to 35 MiB each, and 64 MiB together: a call whose sources pass 64 MiB is refused, and the source that passes it is not sent. A file outside the project and an `http://` URL are refused. The image is saved under `.omc/artifacts/images/` with mode `0600`, named by its content hash, and the path is returned. The image itself does not go into the model context. Each call has a 3 minute limit; a provider reply over 64 MB is refused. Provider text in errors is redacted, and the key is masked. The prose a provider writes with its images is returned inside an untrusted frame, cut to 4096 characters.
-
-The options `output_format`, `quality`, `background`, `complexity`, `count`, `output_compression`, `frame_count` and `frame_duration_ms` are only for the `openai` provider: another provider refuses a call that sets one of them. `input_images` takes at most 16 images per call. The `openai` provider uses the Images API only.
-
-Each provider takes only some of the size options, and a call that sets one it does not take is refused before any request: `aspect_ratio` is refused by `alibaba`, and `image_size` by `gemini` and `openrouter`. `image_size` is `1024x1024`, `1536x1024` or `1024x1536` for `openai`; `alibaba` takes `1024x1024` only, because its 2K size class does not keep the orientation of the other two. `openrouter` sends `aspect_ratio` as `image_config.aspect_ratio`, and asks for image output with `modalities: ["image", "text"]`, so the model must return images together with text: Gemini image models do. An image-only model is not supported by this provider.
-
-The default base URL of `alibaba` is the DashScope international host, `https://dashscope-intl.aliyuncs.com`, which takes a pay-as-you-go key. Pair it with `DASHSCOPE_API_KEY` and leave `OMC_IMAGE_BASE_URL` unset. A Token Plan key is not interchangeable with a pay-as-you-go key: keep it in `DASHSCOPE_API_KEY` (or `OMC_IMAGE_API_KEY`) and set `OMC_IMAGE_BASE_URL` to the API host of that Token Plan.
-
-With `gif` (`frame_count` 2 to 16, default 9; `frame_duration_ms` 20 to 655350, default 200; `{}` takes both defaults) the provider draws the frames as one PNG sprite sheet of equal cells in a regular grid, and one animated GIF is saved in place of the images. `gif` needs `output_format` unset and `count` 1 or unset, and the provider must return a PNG sheet, which is cut into the grid of the frame count (9 frames: 3 by 3). `gif` also refuses `background transparent`, because the GIF is flattened over white, and refuses a sheet size whose cells would be over 1024 pixels on a side before any request is sent. A sheet that is not a PNG, or that cannot be cut into the GIF, is saved under `.omc/artifacts/images/` and its path is named in the error.
-
-#### `make_gif`
-
-Writes an animated GIF from PNG frames or from one PNG spritesheet. `frames` lists 2 to 16 PNG files inside the project, all of one size, each at most 1024 pixels on a side. `spritesheet` is one PNG of equal cells in a regular grid: `cols` by `rows` cells (both default to 1), read left to right and then top to bottom; the cells are 2 to 16 and each is at most 1024 pixels on a side. Give exactly one of the two. `frame_duration_ms` is the delay of every frame (20 to 655350 ms, default 200), rounded to hundredths of a second. `loop` is the loop count, 0 to repeat forever (default), up to 65535. The GIF goes to `out`, a path inside the project; an existing file there is replaced. The result gives the frame count and the size. Only PNG input is read (8-bit, not interlaced).
-
-#### `gif_frames`
-
-Splits a GIF inside the project into PNG frames, `frame-1.png`, `frame-2.png` and so on, and one `sheet.png` of all the frames. The files go to `out_dir`, a folder inside the project that is created when it is missing; existing files with these names are replaced. The sheet has one cell per frame in a regular grid, as the grid that `generate_image` with `gif` asks for. A GIF must have 2 to 16 frames, each at most 1024 pixels on a side. Each frame is the whole screen, drawn over the frame before it: disposal method 2 clears the area of the frame, 3 restores the canvas from before the frame, and 0 and 1 keep the canvas.
-
----
 ## TTS
 
 Speech audio for a text, written to a file in the project. It is registered only when the `tts` group is named in `OMC_ENABLE_TOOLS` (see [Enabling Tool Groups](#enabling-tool-groups)). The providers are tried in the order of `OMC_TTS_CHAIN`. Calls are refused for the cloud providers when `disableExternalLLM` is set in the security configuration.
@@ -1790,6 +1848,40 @@ A run is `claude -p --output-format stream-json --verbose --permission-mode <mod
 ### Grants on the host
 
 `omc remote` manages the grants and live runs on the host that runs the tasks. `omc remote grant NAME --pubkey FILE` prints the authorized_keys line for a public key. `omc remote list` shows the live runs. `omc remote revoke NAME` stops the live runs of a grant; removing its line from `authorized_keys` stops new runs.
+## Image
+
+Image generation through an image provider. It is registered only when the `image` group is named in `OMC_ENABLE_TOOLS` (see [Enabling Tool Groups](#enabling-tool-groups)). It needs `OMC_IMAGE_PROVIDER` and `OMC_IMAGE_MODEL`: without them, each call returns an error that names the variable. Calls are refused when `disableExternalLLM` is set in the security configuration.
+
+### Environment Variables
+
+| Variable | Default | Description |
+|----------|---------|-------------|
+| `OMC_IMAGE_PROVIDER` | none (required) | Provider name: `openai`, `gemini`, `openrouter` or `alibaba`. |
+| `OMC_IMAGE_MODEL` | none (required) | Model id of the provider. For `openai` use `gpt-image-2.6-sunburst` or `gpt-image-2.6-flare`. An id without a slash is a Google model on `openrouter`. |
+| `OMC_IMAGE_API_KEY` | none | Key for the provider. When it is not set, the provider's own variable is used: `OPENAI_API_KEY`, `GEMINI_API_KEY`, `OPENROUTER_API_KEY` or `DASHSCOPE_API_KEY` (`alibaba`). Masked in error text. |
+| `OMC_IMAGE_BASE_URL` | the provider's API root | Base URL of the API. `https://` for any host; `http://` only for `localhost`, `127.0.0.1` or `::1`. |
+
+### Tools
+
+#### `generate_image`
+
+Generates an image from a prompt (subject, scene, style and the other fields of the schema). With `input_images` it edits: each source is a file inside the project (a relative path is taken from the project root) or an `https://` URL, up to 35 MiB each, and 64 MiB together: a call whose sources pass 64 MiB is refused, and the source that passes it is not sent. A file outside the project and an `http://` URL are refused. The image is saved under `.omc/artifacts/images/` with mode `0600`, named by its content hash, and the path is returned. The image itself does not go into the model context. Each call has a 3 minute limit; a provider reply over 64 MB is refused. Provider text in errors is redacted, and the key is masked. The prose a provider writes with its images is returned inside an untrusted frame, cut to 4096 characters.
+
+The options `output_format`, `quality`, `background`, `complexity`, `count`, `output_compression`, `frame_count` and `frame_duration_ms` are only for the `openai` provider: another provider refuses a call that sets one of them. `input_images` takes at most 16 images per call. The `openai` provider uses the Images API only.
+
+Each provider takes only some of the size options, and a call that sets one it does not take is refused before any request: `aspect_ratio` is refused by `alibaba`, and `image_size` by `gemini` and `openrouter`. `image_size` is `1024x1024`, `1536x1024` or `1024x1536` for `openai`; `alibaba` takes `1024x1024` only, because its 2K size class does not keep the orientation of the other two. `openrouter` sends `aspect_ratio` as `image_config.aspect_ratio`, and asks for image output with `modalities: ["image", "text"]`, so the model must return images together with text: Gemini image models do. An image-only model is not supported by this provider.
+
+The default base URL of `alibaba` is the DashScope international host, `https://dashscope-intl.aliyuncs.com`, which takes a pay-as-you-go key. Pair it with `DASHSCOPE_API_KEY` and leave `OMC_IMAGE_BASE_URL` unset. A Token Plan key is not interchangeable with a pay-as-you-go key: keep it in `DASHSCOPE_API_KEY` (or `OMC_IMAGE_API_KEY`) and set `OMC_IMAGE_BASE_URL` to the API host of that Token Plan.
+
+With `gif` (`frame_count` 2 to 16, default 9; `frame_duration_ms` 20 to 655350, default 200; `{}` takes both defaults) the provider draws the frames as one PNG sprite sheet of equal cells in a regular grid, and one animated GIF is saved in place of the images. `gif` needs `output_format` unset and `count` 1 or unset, and the provider must return a PNG sheet, which is cut into the grid of the frame count (9 frames: 3 by 3). `gif` also refuses `background transparent`, because the GIF is flattened over white, and refuses a sheet size whose cells would be over 1024 pixels on a side before any request is sent. A sheet that is not a PNG, or that cannot be cut into the GIF, is saved under `.omc/artifacts/images/` and its path is named in the error.
+
+#### `make_gif`
+
+Writes an animated GIF from PNG frames or from one PNG spritesheet. `frames` lists 2 to 16 PNG files inside the project, all of one size, each at most 1024 pixels on a side. `spritesheet` is one PNG of equal cells in a regular grid: `cols` by `rows` cells (both default to 1), read left to right and then top to bottom; the cells are 2 to 16 and each is at most 1024 pixels on a side. Give exactly one of the two. `frame_duration_ms` is the delay of every frame (20 to 655350 ms, default 200), rounded to hundredths of a second. `loop` is the loop count, 0 to repeat forever (default), up to 65535. The GIF goes to `out`, a path inside the project; an existing file there is replaced. The result gives the frame count and the size. Only PNG input is read (8-bit, not interlaced).
+
+#### `gif_frames`
+
+Splits a GIF inside the project into PNG frames, `frame-1.png`, `frame-2.png` and so on, and one `sheet.png` of all the frames. The files go to `out_dir`, a folder inside the project that is created when it is missing; existing files with these names are replaced. The sheet has one cell per frame in a regular grid, as the grid that `generate_image` with `gif` asks for. A GIF must have 2 to 16 frames, each at most 1024 pixels on a side. Each frame is the whole screen, drawn over the frame before it: disposal method 2 clears the area of the frame, 3 restores the canvas from before the frame, and 0 and 1 keep the canvas.
 
 ---
 
@@ -1809,6 +1901,40 @@ Reports the harness state.
 omc_info()
 omc_info(section="tools")
 ```
+
+---
+
+## Memory Layers (`mem` group)
+
+Set `OMC_ENABLE_TOOLS=mem` to register three tools that search prior transcripts of the project in three steps: `mem_search` finds rows and returns their ids, `mem_timeline` shows the rows around one id in time order, and `mem_get` reads the chosen rows whole. Transcripts are indexed on each call, and only files that changed since the last call are read again. The index lives in the project's OMC state directory and does not expire. A row id is ten hexadecimal characters.
+
+A transcript row is indexed only when its entry's `cwd` is the project directory or lies inside it. Rows from other projects, including those in the `transcripts` folder, and entries without a `cwd` are left out. The tools take no project argument. A session that runs in a directory searches the project of that directory, and the host's project otherwise. The `mem-search` skill is always installed; `OMC_ENABLE_TOOLS=mem` only registers the three tools.
+
+#### `mem_search`
+
+Step 1 of 3. Returns one line per row: id, time (UTC), kind and a title of up to 80 characters. Only `transcript` rows are searched.
+
+```
+mem_search(query="ECONNREFUSED", since="7d")
+```
+
+#### `mem_timeline`
+
+Step 2 of 3. Returns the rows around one id, in time order. `before` and `after` take 0 to 10 rows each.
+
+```
+mem_timeline(id="3f9c0a1b2d", before=1, after=1)
+```
+
+#### `mem_get`
+
+Step 3 of 3. Returns up to 10 whole rows by id, each cut at 8000 bytes.
+
+```
+mem_get(ids=["3f9c0a1b2d"])
+```
+
+The results are framed as untrusted text, because transcripts can hold content from outside. The `mem-search` skill describes the three steps.
 
 ---
 
@@ -1984,10 +2110,12 @@ The standalone server sends one instructions line, `Opt-in tool groups on: sqlit
 | `research` | `research_start`, `research_ledger`, `research_exec`, `research_complete` |
 | `ssh` | `ssh_exec` |
 | `ssh-files` | `ssh_read`, `ssh_write`, `ssh_edit`, `ssh_search` |
+| `skill-mcp` | `skill_mcp_list`, `skill_mcp_call` (registered with `OMC_SKILL_MCP=1`) |
 | `remote` | `remote_task` |
 | `image` | `generate_image`, `make_gif`, `gif_frames` |
 | `path` | `oc_path` |
 | `geoip` | `ip_lookup` |
+| `sandbox-run` | `sandbox_run`, `sandbox_batch`, `store_add` (and `output_search`, `output_fetch`) |
 | `memory-directives` | `project_memory_remove_directive` |
 | `acp` | `acp_run` (also needs `OMC_ACP=1`) |
 | `info` | `omc_info` |
@@ -2002,12 +2130,11 @@ The standalone server sends one instructions line, `Opt-in tool groups on: sqlit
 | `x` | `x_read` |
 | `custom` | the tools of the [custom tool directories](#custom-tools) (standalone server only) |
 | `document` | `document_read` |
-| `sandbox` | `sandbox_snapshot`, `sandbox_fork`, `sandbox_destroy`, `sandbox_release`, `sandbox_list` |
-| `effect` | `effect_commit` |
+| `mem` | `mem_search`, `mem_timeline`, `mem_get` |
 | `tts` | `tts` |
+| `media` | `video_generate`, `music_generate` (only with a configured provider) |
 | `review` | `report_findings` |
 | `secrets` | `secret_request`, `secret_list`, `secret_delete` |
-| `media` | `video_generate`, `music_generate` (only with a configured provider) |
 | `meetings` | `meetings` (also needs `OMC_MEETINGS=1`) |
 | `testreport` | `test_report_import`, `test_report_query` |
 | `web` | `web_search` |
@@ -2133,12 +2260,17 @@ export OMC_DISABLE_TOOLS="lsp,python-repl,project-memory"
 | `custom` | the tools of the custom tool directories (standalone server only) |
 | `document` | `document_read` (opt-in group) |
 | `semantic` | `semantic_search`; also stops the semantic index build at SessionStart and `omc index build` |
+| `wish` | `wish_capture` (registered with `OMC_WISHLIST=1`) |
+| `output` | `output_search`, `output_fetch` |
+| `recall` | `recall_search` |
+| `sandbox` | `sandbox_snapshot`, `sandbox_fork`, `sandbox_destroy`, `sandbox_release`, `sandbox_list` |
+| `sandbox-run` | `sandbox_run`, `sandbox_batch`, `store_add` |
 | `interop` | interop tools of the in-process server (registered with `OMC_INTEROP_TOOLS_ENABLED=1`) |
 | `effect` | `effect_commit` |
-| `sandbox` | `sandbox_snapshot`, `sandbox_fork`, `sandbox_destroy`, `sandbox_release`, `sandbox_list` |
 | `acp` | `acp_run` |
 | `binary` | all `binary_*` tools |
 | `meetings` | `meetings` |
+| `mem` | all `mem_*` tools |
 | `tts` | `tts` (opt-in group) |
 | `review` | `report_findings` |
 | `secrets` | all `secret_*` tools |
@@ -2158,6 +2290,18 @@ The exported `allCustomTools` aggregate is not filtered by `OMC_DISABLE_TOOLS`.
 `ext_search` shows only the name of a registry entry, the file name of its command and, for a URL, its host. A URL with an `@` shows only its scheme and `<masked>`, and only when `://` follows the scheme (otherwise nothing), because its host can hold a secret. It never shows the arguments or the rest of a URL, and it matches the same text, so a search cannot find a secret in them. A command with a space in it shows no file name, so only its registry name finds it, and its start error gives only the error code, never the server's message. The switch must also be set where `omc setup` runs, because the setup writes the servers that are not dormant to the host configs, and a host starts them from there.
 
 With `OMC_EXT_MANAGER=1` the standalone MCP server offers three tools, `ext_search`, `ext_enable` and `ext_disable`. A server in the MCP registry with `"dormant": true` is not written to the Claude or Codex config. `ext_search` finds such servers by name, command file name or URL host. `ext_enable` starts one over stdio and offers its tools as `ext__<server>__<tool>`; every call goes through the OMC server, and its result is capped at 64 KB and marked as untrusted. `ext_disable` stops the server and removes its tools. The host sends `notifications/tools/list_changed` after each change. The in-process server (`omcToolsServer`) does not run the extension manager.
+
+## Skill MCP Servers
+
+With `OMC_SKILL_MCP=1` the standalone MCP server offers `skill_mcp_list {skill, server}`, which lists the tools of an MCP server, and `skill_mcp_call {skill, server, tool, arguments}`. A skill declares its servers in its `SKILL.md` frontmatter as one line of JSON:
+
+```yaml
+mcp-servers: '{"docs":{"command":"npx","args":["-y","some-docs-server"],"env":{"DOCS_REGION":"eu"}}}'
+```
+
+A stdio server (`command`, `args`, `env`) or a streamable HTTP server (`type: "http"`, with `url` and `headers`), or an HTTP+SSE server (`type: "sse"`, with `url` and `headers`, and no OAuth). The server starts at its first call; calls that arrive together share one connection. A server that no call has used for five minutes is closed, and the next call starts it again. A failed start is tried up to three times; a server that does not answer its start within 15 seconds is closed and counts as a failed start. A server does not get the variables of this process: it gets `PATH` and `HOME`, the few variables the MCP SDK adds on Linux and macOS (`USER`, `LOGNAME`, `SHELL`, `TERM`), then the `env` the skill lists. Errors from the server are shown with secrets masked and marked as untrusted; an unknown skill or server is reported as it is. A result is capped at 20 KB and marked as untrusted. The skills read are the builtin skills, the user's skills in `CLAUDE_CONFIG_DIR/skills`, and the project's `.omc/skills` and `.claude/skills` only when `OMC_TRUST_PROJECT_TOOLS=1`.
+
+An HTTP server that answers 401 starts an OAuth 2.0 authorization. The first call returns the authorization address; the browser then returns the code to a listener on `127.0.0.1` on the port of the registration (a random port when that one is taken), and the next call works. A running server that answers 401 with no usable token gives the authorization address the same way. The tokens and the client registration are stored in a file with mode 0600 under `mcp-oauth/` in the OMC config root. A second session on another port uses the stored tokens; it registers a client of its own only for a new authorization, and that authorization's tokens replace the stored ones when it completes. The listener is open while the MCP server runs.
 
 ## Custom Tools
 

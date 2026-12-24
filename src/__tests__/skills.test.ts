@@ -69,10 +69,10 @@ describe('Builtin Skills', () => {
   });
 
   describe('createBuiltinSkills()', () => {
-    it('should return correct number of skills (187 canonical + 2 aliases)', () => {
+    it('should return correct number of skills (188 canonical + 2 aliases)', () => {
       const skills = createBuiltinSkills();
-      // 189 entries: 187 canonical skills (88 + test-failures, annotate, effort-estimate, issue-create, pr-reviewers, content-anatomy + owner-goals + agent-topology, agent-quality, standup, video-pipeline, goal-draft, co-change, blue-green-deploy, pr-program, actions-audit, repo-health, data-analysis, bot-webhook-ui, learn-codebase, beads, doc-sync, release-watch, plan-clusters, design-audit, pathfinder, screenpipe, km, doc-delivery and whats-new + compress-file + design-lineage + issues + guard + council + extragoal + plan-attest + webchat + curate-skills + connectors + aside + ui-design-qa + import-session + debate + hook-author + computer-use + repo-recap + semantic-grep-install + stuck + healthcheck + instructions-promote + mcp-call + session-audit + blocked-page-recovery + browser + integration-branch + perf-diagnosis + code-wiki + mobile-qa + team-report + refine + api-design + string-review + adversarial-qa + agent-reproduce-align + agent-reproduce-feature + ccg + deep-dive + find-simplifications + learner + mcp-setup + merge-readiness + omc-reference + omc-teams + prompt-craft + refactor + repo-hygiene + sciomc + tech-debt-audit + test-audit + ultraqa + ultrawork + writer-memory + eval-integrity + moonshot + native-first + design-extract + migrate-config + tune + graph-design + streamdeck-cmux + api-debug + attach-debugger + visual-qa + discipline + manager + one-three-one) + 2 aliases (cancel-ralph, psm)
-      expect(skills).toHaveLength(189);
+      // 190 entries: 188 canonical skills (mem-search + 88 + test-failures, annotate, effort-estimate, issue-create, pr-reviewers, content-anatomy + owner-goals + agent-topology, agent-quality, standup, video-pipeline, goal-draft, co-change, blue-green-deploy, pr-program, actions-audit, repo-health, data-analysis, bot-webhook-ui, learn-codebase, beads, doc-sync, release-watch, plan-clusters, design-audit, pathfinder, screenpipe, km, doc-delivery and whats-new + compress-file + design-lineage + issues + guard + council + extragoal + plan-attest + webchat + curate-skills + connectors + aside + ui-design-qa + import-session + debate + hook-author + computer-use + repo-recap + semantic-grep-install + stuck + healthcheck + instructions-promote + mcp-call + session-audit + blocked-page-recovery + browser + integration-branch + perf-diagnosis + code-wiki + mobile-qa + team-report + refine + api-design + string-review + adversarial-qa + agent-reproduce-align + agent-reproduce-feature + ccg + deep-dive + find-simplifications + learner + mcp-setup + merge-readiness + omc-reference + omc-teams + prompt-craft + refactor + repo-hygiene + sciomc + tech-debt-audit + test-audit + ultraqa + ultrawork + writer-memory + eval-integrity + moonshot + native-first + design-extract + migrate-config + tune + graph-design + streamdeck-cmux + api-debug + attach-debugger + visual-qa + discipline + manager + one-three-one) + 2 aliases (cancel-ralph, psm)
+      expect(skills).toHaveLength(190);
       expect(skills.map((skill) => skill.name)).toContain('webchat');
     });
 
@@ -228,10 +228,12 @@ describe('Builtin Skills', () => {
         'map',
         'mcp-setup',
         'merge-readiness',
+        'migrate-config',
         'minimal-code-discipline',
         'minimal-prose-discipline',
         'mobile-qa',
         'migrate-config',
+        'mem-search',
         'models',
         'moonshot',
         'native-first',
@@ -282,11 +284,11 @@ describe('Builtin Skills', () => {
         'stacked-delivery',
         'standup',
         'statechart',
+        'streamdeck-cmux',
         'string-review',
         'stuck',
         'show-me-your-work',
         'skill',
-        'streamdeck-cmux',
         'skillify',
         'task-list',
         'tdd',
@@ -1097,8 +1099,8 @@ describe('Builtin Skills', () => {
     it('should return canonical skill names by default', () => {
       const names = listBuiltinSkillNames();
 
-      // 187 canonical skills: 88 + test-failures, annotate, effort-estimate, issue-create, pr-reviewers, content-anatomy + owner-goals + agent-topology, agent-quality (manual skill, disable-model-invocation), standup, video-pipeline, goal-draft, co-change, blue-green-deploy, pr-program, actions-audit (manual skill), repo-health (manual skill), data-analysis, bot-webhook-ui, learn-codebase, beads, doc-sync, release-watch, plan-clusters, design-audit, pathfinder, screenpipe, km, doc-delivery and whats-new + compress-file + design-lineage + issues + guard + council + extragoal + plan-attest + webchat + curate-skills + connectors + aside + ui-design-qa + import-session + debate + hook-author + computer-use + repo-recap + semantic-grep-install + stuck + healthcheck (manual skill) + instructions-promote + mcp-call + session-audit + blocked-page-recovery + browser + integration-branch + perf-diagnosis + code-wiki + mobile-qa + team-report + refine + api-design + string-review + adversarial-qa + agent-reproduce-align + agent-reproduce-feature + ccg + deep-dive + find-simplifications + learner + mcp-setup + merge-readiness + omc-reference + omc-teams + prompt-craft + refactor + repo-hygiene + sciomc + tech-debt-audit + test-audit + ultraqa + ultrawork + writer-memory + eval-integrity + moonshot. + native-first. + design-extract. + migrate-config. + tune. + graph-design. + streamdeck-cmux. + api-debug + attach-debugger + visual-qa. + discipline + manager + one-three-one. + docs-audit + figma
-      expect(names).toHaveLength(187);
+      // 188 canonical skills: mem-search + 88 + test-failures, annotate, effort-estimate, issue-create, pr-reviewers, content-anatomy + owner-goals + agent-topology, agent-quality (manual skill, disable-model-invocation), standup, video-pipeline, goal-draft, co-change, blue-green-deploy, pr-program, actions-audit (manual skill), repo-health (manual skill), data-analysis, bot-webhook-ui, learn-codebase, beads, doc-sync, release-watch, plan-clusters, design-audit, pathfinder, screenpipe, km, doc-delivery and whats-new + compress-file + design-lineage + issues + guard + council + extragoal + plan-attest + webchat + curate-skills + connectors + aside + ui-design-qa + import-session + debate + hook-author + computer-use + repo-recap + semantic-grep-install + stuck + healthcheck (manual skill) + instructions-promote + mcp-call + session-audit + blocked-page-recovery + browser + integration-branch + perf-diagnosis + code-wiki + mobile-qa + team-report + refine + api-design + string-review + adversarial-qa + agent-reproduce-align + agent-reproduce-feature + ccg + deep-dive + find-simplifications + learner + mcp-setup + merge-readiness + omc-reference + omc-teams + prompt-craft + refactor + repo-hygiene + sciomc + tech-debt-audit + test-audit + ultraqa + ultrawork + writer-memory + eval-integrity + moonshot. + native-first. + design-extract. + migrate-config. + tune. + graph-design. + streamdeck-cmux. + api-debug + attach-debugger + visual-qa. + discipline + manager + one-three-one. + docs-audit + figma
+      expect(names).toHaveLength(188);
       expect(names).toContain('webchat');
       expect(names).toContain('tune');
       expect(names).toContain('ai-slop-cleaner');
@@ -1144,7 +1146,7 @@ describe('Builtin Skills', () => {
       const names = listBuiltinSkillNames({ includeAliases: true });
 
       // swarm alias removed in #1131; learner retired in 5.0.0; cancel-ralph and psm remain; sdd added in #4703; agent-topology, agent-quality, standup, video-pipeline, goal-draft, co-change, blue-green-deploy, pr-program, actions-audit, repo-health, data-analysis, bot-webhook-ui, learn-codebase, beads, doc-sync, release-watch, plan-clusters, design-audit, pathfinder, screenpipe and code-wiki added as real skill directories; km added with the work context mode; doc-delivery added with the docs export; whats-new added with the decision ledger; compress-file, design-lineage, issues, guard, council, extragoal, computer-use, repo-recap, semantic-grep-install, stuck, plan-attest, webchat, curate-skills, connectors, aside, ui-design-qa, import-session, debate, hook-author, healthcheck, instructions-promote, mcp-call, session-audit, blocked-page-recovery, browser, integration-branch, perf-diagnosis, mobile-qa, team-report, refine, api-design, string-review, adversarial-qa, agent-reproduce-align, agent-reproduce-feature, ccg, deep-dive, find-simplifications, learner, mcp-setup, merge-readiness, omc-reference, omc-teams, prompt-craft, refactor, repo-hygiene, sciomc, tech-debt-audit, test-audit, ultraqa, ultrawork, writer-memory, eval-integrity and moonshot and native-first and design-extract and migrate-config, manager, one-three-one and tune and streamdeck-cmux and api-debug, attach-debugger and visual-qa and discipline added as real skill directories (content-anatomy and owner-goals added; 182 canonical + 2 aliases)
-      expect(names).toHaveLength(189); // 187 canonical + 2 aliases
+      expect(names).toHaveLength(190); // 188 canonical + 2 aliases
       expect(names).toContain('ai-slop-cleaner');
       expect(names).toContain('autoresearch');
       expect(names).toContain('self-improve');

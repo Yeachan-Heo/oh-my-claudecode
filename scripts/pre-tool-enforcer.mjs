@@ -27,8 +27,9 @@ import { choiceOf, scoreOf } from './lib/jev-answers.mjs';
 import { stripLeadingUtf8Bom } from './lib/utf8-bom.mjs';
 import { encodeProjectPath } from './lib/encode-project-path.mjs';
 import { evaluateForceAgentDelegation } from './lib/force-agent-delegation-preflight.mjs';
-import { evaluateReadBudget } from './lib/read-budget-preflight.mjs';
+import { evaluateReadBudget, skeletonMayShow } from './lib/read-budget-preflight.mjs';
 import { readDedupDenial } from './lib/read-dedup.mjs';
+import { writeReadSkeleton } from './lib/code-skeleton.mjs';
 import { resolveOmcStateRoot, resolveSessionStatePathsForHook, resolveTddRulesRoot } from './lib/state-root.mjs';
 import { readStdin } from './lib/stdin.mjs';
 import { appendRegularFile } from './lib/regular-file.mjs';
@@ -59,6 +60,8 @@ import { anyPathJudge, bashWriteTargets } from './lib/bash-write-targets.mjs';
 import { tokenizeBash } from './lib/shell-parse.mjs';
 import { isAskContractOn, readDeepInterviewState, validateAsk } from './lib/ask-contract.mjs';
 import { writeDeckEntry } from './lib/deck-events.mjs';
+import { SANDBOX_TOOL_PATTERN, sandboxImportDenial, sandboxRuns } from './lib/sandbox-guard.mjs';
+import { isToolGroupEnabled } from './lib/tool-groups.mjs';
 import { hasPlanId, ultragoalPlanDir, ultragoalPlanTerminal } from './lib/ultragoal-plan.mjs';
 import { evaluateEffectGuard } from './lib/effect-guard.mjs';
 import { skillCuratorLockDeny } from './lib/skill-curator-lock.mjs';
@@ -66,7 +69,10 @@ import { rewriteBashCommand as rtkRewriteBashCommand } from './lib/rtk-rewrite.m
 import { editFileTargets, isEditFileTool } from './lib/edit-file-targets.mjs';
 import { isBroadDirectory } from './lib/broad-directory.mjs';
 import { claimFile, fileLocksOn, unclaimFile } from './lib/file-edit-claims.mjs';
-import { absoluteClaimTargets, bashWriteRels, isGuardedSource, isGuardedWrite, isTddSkill, isTddWriteCall, isTestCommand, readTddRules, readTddState, recordTddFields, tddProjectRoot, tddStateTarget, tddWriteTargets, TDD_STATE_FILE, TDD_STATE_NAME, tddGuardMode, tddModelOn, tddStateOn, tddWriteRefusal, REMOVAL_TARGET } from './lib/tdd-guard.mjs';
+import { absoluteClaimTargets, absoluteWriteTargets, bashWriteRels, isGuardedSource, isGuardedWrite, isTddSkill, isTddWriteCall, isTestCommand, readTddRules, readTddState, recordTddFields, tddProjectRoot, tddStateTarget, tddWriteTargets, TDD_STATE_FILE, TDD_STATE_NAME, tddGuardMode, tddModelOn, tddStateOn, tddWriteRefusal, REMOVAL_TARGET } from './lib/tdd-guard.mjs';
+import { hardenWindowsExeSearch } from './lib/windows-search.mjs';
+
+hardenWindowsExeSearch();
 
 // Inlined from src/config/models.ts — avoids a dist/ import so the hook works
 // before a build and stays consistent with the TypeScript source.
@@ -2914,7 +2920,7 @@ function isShellCommandCall(toolName, toolInput) {
   return toolName === 'Bash' || (toolName === 'Monitor' && typeof toolInput?.command === 'string');
 }
 
-// Warnings of the opt-in shell checks (OMC_SHELL_CHECKS=1) ride on whatever output the hook emits, unless it denies.
+// Notes of the Bash checks (the opt-in shell checks, OMC_SHELL_CHECKS=1, and the snapshot note of the git guardrails) ride on whatever output the hook emits, unless it denies.
 let shellCheckContext = '';
 function withShellCheckContext(output) {
   if (!shellCheckContext || !output || typeof output !== 'object') return output;
@@ -3714,12 +3720,12 @@ function patchWriteTargets(data) {
   return [data.tool_input, data.toolInput].flatMap(patchTargetsOf);
 }
 
-// Every path a write tool call names: its path fields (planWriteTargets) and the files of its patch text (patchWriteTargets).
+// Every path a write tool call names: its path fields (planWriteTargets), the files of its patch text (patchWriteTargets) and
+// the files of its edit_file sections (editWriteTargets).
 function writeToolTargets(toolName, data) {
   return [...planWriteTargets(data), ...patchWriteTargets(data), ...editWriteTargets(toolName, data)];
 }
 
-// Every file the sections of an edit_file call name in its `input` text.
 function editWriteTargets(toolName, data) {
   return isEditFileTool(toolName) ? patchInputs(data).flatMap((input) => editFileTargets(input)) : [];
 }
@@ -3849,6 +3855,87 @@ function evaluatePlanWriteGuard(toolName, data, directory, stateDir) {
       },
     };
   } catch { return null; }
+}
+
+// The checks of the Bash tool for one bash command of a sandbox run that this hook makes: { deny } with the reason, or { notes } for the
+// context of the call. The git guardrails are not among them: the git-guardrails hook judges the sandbox tools too (hooks.json matcher).
+async function bashCommandChecks(command, data, cwd, stateDir) {
+  const notes = [];
+  if (process.env.OMC_SHELL_CHECKS === '1') {
+    const { runShellChecks } = await import('./lib/shell-checks.mjs');
+    const verdict = runShellChecks('Bash', { tool_name: 'Bash', tool_input: { command }, cwd }, { logDir: join(stateDir, 'shell-checks') });
+    if (verdict?.decision === 'deny' && verdict.reason) return { deny: verdict.reason };
+    if (verdict?.context) notes.push(verdict.context);
+  }
+  if (process.env.OMC_ROOT_SEARCH_GUARD === '1') {
+    const { rootSearchTarget } = await import('./lib/root-search.mjs');
+    const rootHit = rootSearchTarget('Bash', { command }, { cwd });
+    if (rootHit) return { deny: rootHit.reason };
+  }
+  if (process.env.OMC_PR_AUTHORITY_GATE === '1') {
+    try {
+      const { evaluatePrAuthorityGate } = await import('./lib/pr-authority-gate.mjs');
+      const gate = evaluatePrAuthorityGate(command, cwd, 'Bash');
+      if (gate) return { deny: gate.reason };
+    } catch { /* fail-open, as for a Bash call */ }
+  }
+  return { notes };
+}
+
+// The PR authority gate of a sandbox_batch command that follows another command of the batch (OMC_PR_AUTHORITY_GATE=1). The gate reads each
+// command alone, so the check happens here, at the split of the batch, where the position of the command is known. Fail-open, as the gate above.
+async function batchPrCreateDenial(command) {
+  if (process.env.OMC_PR_AUTHORITY_GATE !== '1') return null;
+  try {
+    const { evaluatePrCreateAfterOtherCommand } = await import('./lib/pr-authority-gate.mjs');
+    return evaluatePrCreateAfterOtherCommand(command)?.reason ?? null;
+  } catch {
+    return null;
+  }
+}
+
+// Sandbox guard (sandbox_run and sandbox_batch of this server, judged while the sandbox-run group is enabled). A python or node program that
+// imports a module on the deny list is refused. A bash run gets the checks of the Bash tool (bashCommandChecks), the Bash intercept
+// (OMC_BASH_INTERCEPT) included; the role profiles of a bash run are in evaluateRoleBashGuard. Returns the hook output of a deny, or null;
+// the notes of the checks ride on the output of a passing call. In the careful mode (sessionGuard) the label of a destructive bash run is
+// kept in sandboxCarefulLabel, and main asks with it after every guard that can refuse the call has passed, as for a Bash call. The git
+// guardrails of a bash run are judged by the git-guardrails hook. Fail-open: an error here passes the call.
+let sandboxCarefulLabel = null;
+
+async function evaluateSandboxGuard(toolName, data, stateDir, sessionGuard, directory) {
+  sandboxCarefulLabel = null;
+  if (!SANDBOX_TOOL_PATTERN.test(toolName)) return null;
+  if (!isToolGroupEnabled('sandbox-run', process.env.OMC_ENABLE_TOOLS, process.env.OMC_DISABLE_TOOLS)) return null;
+  try {
+    const rules = bashInterceptRules().rules;
+    const cwd = typeof data.cwd === 'string' && data.cwd !== '' ? data.cwd : directory;
+    const notes = [];
+    let careful = null;
+    for (const [index, run] of sandboxRuns(toolName, data.tool_input ?? data.toolInput).entries()) {
+      let reason = sandboxImportDenial(run.language, run.code);
+      if (!reason && run.language === 'bash' && index > 0) reason = await batchPrCreateDenial(run.code);
+      if (!reason && run.language === 'bash') {
+        reason = denyBashCommand(run.code, rules)?.reason ?? null;
+        if (!reason) {
+          const checks = await bashCommandChecks(run.code, data, cwd, stateDir);
+          reason = checks.deny ?? null;
+          notes.push(...(checks.notes ?? []));
+        }
+        if (!reason && sessionGuard?.careful && careful === null) careful = carefulLabel(run.code) || null;
+      }
+      if (!reason) continue;
+      appendGuardLogRow(data, toolName, stateDir, 'sandbox-guard', { decision: 'deny', reason: reason.slice(0, 300) });
+      return {
+        continue: true,
+        hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason: reason },
+      };
+    }
+    if (notes.length) shellCheckContext = [shellCheckContext, ...notes].filter(Boolean).join('\n\n');
+    sandboxCarefulLabel = careful;
+  } catch (error) {
+    appendGuardLogRow(data, toolName, stateDir, 'sandbox-guard', { decision: 'error', reason: String(error?.message ?? error).slice(0, 300) });
+  }
+  return null;
 }
 
 // Opt-in role Bash guard (OMC_ROLE_BASH_GUARD=shadow|deny; roles in OMC_ROLE_BASH_GUARD_ROLES, see role-bash-guard.mjs). A call of a
@@ -4095,6 +4182,62 @@ function evaluateConsentLogGuard(toolName, data, directory) {
   } catch { return null; }
 }
 
+// The human reward record (omc ultragoal reward apply) is written by the user, from a terminal, never by an agent. Opt-in:
+// the guard runs only with OMC_REWARD_GUARD=1. When it runs it denies a write tool call on a decisions.jsonl of an ultragoal
+// directory of a state root (.omc/ultragoal/, or $OMC_STATE_DIR/<project>/ultragoal/ when OMC_STATE_DIR is set; plans/<id>/ under either), with the target resolved as the kernel reaches it, and a Bash
+// or PowerShell command that runs `reward apply` after `ultragoal` (options may sit between) at the start of a command.
+// A Bash or PowerShell command that names decisions.jsonl and writes to it is denied too. The routes are matched in the
+// text of the command, in any project: a redirect when decisions.jsonl is its target, cp, mv, ln, install and rsync when it
+// is the last argument, tee, sed -i, perl -i, awk -i inplace, dd of=, truncate, and the write calls of an interpreter or of
+// PowerShell. A read with a write-looking word (a redirect to another file, cp from the file, open for reading) is allowed.
+// The guard sees only the text of the command: a script file written by an earlier call, a path built at run time, a pty
+// wrapper, and a command that puts a non-option word between the CLI and `ultragoal`, are not seen. Quotes are not read: a `;`, `&`, `|` or `(` inside them counts as a separator, and a heredoc line that starts with
+// the phrase is read as one.
+const REWARD_DECISIONS_FILE = /[\\/]ultragoal[\\/](?:plans[\\/][^\\/]+[\\/])?decisions\.jsonl$/;
+// An option's value never starts with a dash: a value that could also be read as the next option made the loop below
+// backtrack exponentially on a long run of options.
+const REWARD_APPLY_COMMAND = /(?:^|[;&|(\n])\s*(?:\w+=\S*\s+)*[^\s;&|()'"\n]+\s+(?:[^\s;&|()'"\n]+\s+)?(?:-[^\s;&|()'"\n]+\s+(?:[^\s;&|()'"\n-][^\s;&|()'"\n]*\s+)?)*ultragoal\b[^;&|\n]*\breward\s+apply\b/;
+const REWARD_WRITE_ROUTE = new RegExp([
+  String.raw`(?:^|[^<&=\-])>>?\s*['"]?[^\s;&|<>'"]*decisions\.jsonl`,
+  String.raw`\btee\b[^;&|\n]*decisions\.jsonl`,
+  String.raw`\bsed\b[^|;&\n]*\s-i`,
+  String.raw`\bperl\b[^;&|\n]*\s-\w*i`,
+  String.raw`\bawk\b[^;&|\n]*-i\s*inplace`,
+  String.raw`\bdd\b[^;&|\n]*\bof=\S*decisions\.jsonl`,
+  String.raw`\btruncate\b[^;&|\n]*decisions\.jsonl`,
+  String.raw`\b(?:cp|mv|ln|install|rsync)\b[^;&|\n]*decisions\.jsonl['"]?\s*(?:$|[;&|\n])`,
+  String.raw`\b(?:write|append)\w*\s*\(`,
+  String.raw`\bfile_put_contents\b|\bcreateWriteStream\b`,
+  String.raw`\bopen\w*\s*\([^)]*,\s*['"][wax+]`,
+  String.raw`\b(?:os\.(?:replace|rename)|shutil\.\w+|copyFile\w*|rename\w*)\s*\(`,
+  String.raw`\b(?:Set-Content|Add-Content|Out-File|Tee-Object|Copy-Item|Move-Item|Rename-Item|Clear-Content)\b`,
+  String.raw`\[(?:System\.)?IO\.File\]::\w*(?:Write|Append|Copy|Move|Replace|Create)`,
+].join('|'), 'i');
+function evaluateRewardRecordGuard(toolName, data, directory) {
+  if (process.env.OMC_REWARD_GUARD !== '1') return null;
+  try {
+    let hit = false;
+    if (isWriteTool(toolName)) {
+      hit = writeTargetPaths(toolName, data, directory).some((target) => {
+        const resolved = walkKernelPath(target, directory);
+        return resolved !== null && REWARD_DECISIONS_FILE.test(resolved);
+      });
+    } else if (toolName === 'Bash' || toolName === 'PowerShell') {
+      const command = (data.tool_input ?? data.toolInput)?.command;
+      hit = typeof command === 'string' && (REWARD_APPLY_COMMAND.test(command) || (command.includes('decisions.jsonl') && REWARD_WRITE_ROUTE.test(command)));
+    }
+    if (!hit) return null;
+    return {
+      continue: true,
+      hookSpecificOutput: {
+        hookEventName: 'PreToolUse',
+        permissionDecision: 'deny',
+        permissionDecisionReason: '[REWARD] The human reward is recorded by the user, from a terminal (omc ultragoal reward apply). This call is refused.',
+      },
+    };
+  } catch { return null; }
+}
+
 // Opt-in secrets group (OMC_ENABLE_TOOLS=secrets): secret_request is for the main session only. A subagent that asks for a secret
 // is refused here: the secret is then a matter for the person, not for the agent chain. The tool name carries the server name of the
 // standalone server (`mcp__t__`) or the plugin (`mcp__plugin_oh-my-claudecode_t__`), and a call from a subagent carries agent_id.
@@ -4199,6 +4342,37 @@ async function main() {
       return;
     }
 
+    // Each program of a sandbox call (bash, python or node) is judged by the effect guard as a Bash command, so a run cannot remove
+    // or forge the effect state that a Bash call cannot touch. Outside evaluateSandboxGuard: its fail-open catch does not cover this.
+    if (SANDBOX_TOOL_PATTERN.test(toolName)) {
+      const sandboxCwd = typeof data.cwd === 'string' && data.cwd !== '' ? data.cwd : directory;
+      for (const run of sandboxRuns(toolName, data.tool_input ?? data.toolInput)) {
+        // A bash program is judged as it is; a python or node program is judged with its interpreter name, as Bash judges `node -e`.
+        const command = run.language === 'bash' ? run.code : `${run.language} ${run.code}`;
+        const sandboxEffectGuard = evaluateEffectGuard('Bash', { command }, omcRoot, sandboxCwd);
+        if (sandboxEffectGuard) {
+          emitPreToolUseOutput({
+            continue: true,
+            hookSpecificOutput: {
+              hookEventName: 'PreToolUse',
+              permissionDecision: 'deny',
+              permissionDecisionReason: sandboxEffectGuard.reason,
+            },
+          }, data);
+          return;
+        }
+        // Opt-in secrets group: a run is read as a shell command, for the store and for the model's get and proxy commands. A marker
+        // is replaced in Bash only, so a run that holds one is refused.
+        const secretRunDeny = secretCommandRules && (secretCommandRules.secretStoreDenial('Bash', { command }, { cwd: sandboxCwd })
+          ?? secretCommandRules.denyModelSecretGet(command)
+          ?? (secretCommandRules.hasSecretMarker(command) ? '[SECRETS] a secret marker is replaced in Bash commands only: write the command as a Bash call' : null));
+        if (secretRunDeny) {
+          emitPreToolUseOutput(secretDenyOutput(secretRunDeny), data);
+          return;
+        }
+      }
+    }
+
     // Opt-in agent pool (OMC_JEV_POOL=1): refuses Agent/Task calls over the ceiling before any Jev query.
     if (toolName === 'Task' || toolName === 'Agent') {
       const poolDeny = evaluateAgentPool(toolName, data, stateDir);
@@ -4251,6 +4425,14 @@ async function main() {
     if (consentLogDeny) {
       consentLogDeny.hookSpecificOutput.permissionDecisionReason = denialReasonWithCounter('consent-log-guard', consentLogDeny.hookSpecificOutput.permissionDecisionReason, data, stateDir);
       emitPreToolUseOutput(consentLogDeny, data);
+      return;
+    }
+
+    // Human reward (omc ultragoal reward apply): refused to an agent on the usual routes; the user runs it in a terminal.
+    const rewardRecordDeny = evaluateRewardRecordGuard(toolName, data, directory);
+    if (rewardRecordDeny) {
+      rewardRecordDeny.hookSpecificOutput.permissionDecisionReason = denialReasonWithCounter('reward-record-guard', rewardRecordDeny.hookSpecificOutput.permissionDecisionReason, data, stateDir);
+      emitPreToolUseOutput(rewardRecordDeny, data);
       return;
     }
 
@@ -4324,7 +4506,12 @@ async function main() {
         // A subagent reads only its own transcript: without one its history is '' (see historyPathOf).
         transcriptPath: historyPathOf(typeof data.transcript_path === 'string' ? data.transcript_path : '', typeof data.session_id === 'string' ? data.session_id : '', typeof data.agent_id === 'string' ? data.agent_id : ''),
       });
-      if (contentSession) contentDecision = preToolContentDecision(contentSession, { toolName, toolInput: data.toolInput || data.tool_input || {} });
+      if (contentSession) {
+        const bashCommands = SANDBOX_TOOL_PATTERN.test(toolName)
+          ? sandboxRuns(toolName, data.tool_input ?? data.toolInput).filter((run) => run.language === 'bash').map((run) => run.code)
+          : [];
+        contentDecision = preToolContentDecision(contentSession, { toolName, toolInput: data.toolInput || data.tool_input || {}, bashCommands });
+      }
     } catch { /* the content rules are skipped for this call */ }
     if (contentDecision?.deny) {
       emitPreToolUseOutput({
@@ -4372,6 +4559,16 @@ async function main() {
       emitPreToolUseOutput(tddDeny, data);
       return;
     }
+
+    const sandboxOutput = await evaluateSandboxGuard(toolName, data, stateDir, sessionGuard, directory);
+    if (sandboxOutput) {
+      if (sandboxOutput.hookSpecificOutput.permissionDecision === 'deny') {
+        sandboxOutput.hookSpecificOutput.permissionDecisionReason = denialReasonWithCounter('sandbox-guard', sandboxOutput.hookSpecificOutput.permissionDecisionReason, data, stateDir);
+      }
+      emitPreToolUseOutput(sandboxOutput, data);
+      return;
+    }
+
     // Opt-in root search guard (OMC_ROOT_SEARCH_GUARD=1): refuses recursive searches of the filesystem root and of the home directory
     // in Grep, Glob and Bash calls, and in Monitor calls that carry a command. Fail-open: any error here leaves the hook behaving as without the guard.
     if (process.env.OMC_ROOT_SEARCH_GUARD === '1' && (toolName === 'Grep' || toolName === 'Glob' || isShellCommandCall(toolName, data.tool_input ?? data.toolInput))) {
@@ -4983,13 +5180,47 @@ async function main() {
     // existed as prose in agents/explore.md. A full-file Read of an oversized file
     // is warned once and denied afterwards; targeted reads, small files,
     // allowlisted paths, and OMC_READ_BUDGET=off pass through.
-    const readBudget = evaluateReadBudget({
+    // Not in auto mode: a Read input changed without a decision may be rejected there, as the image copy and the Bash rewrite are skipped too.
+    let readBudget = evaluateReadBudget({
       toolName,
       toolInput: data.toolInput || data.tool_input || {},
       stateDir,
+      allowSkeleton: data.permission_mode !== 'auto',
       loadOmcConfig,
       cwd: directory,
     });
+    // OMC_READ_SKELETON=1 (see read-budget-preflight.mjs): the read is redirected to the skeleton file. A file outside the
+    // workspace, one a Read deny or ask rule can cover, or any file while an organization policy source exists, gets no skeleton
+    // (skeletonMayShow). When no skeleton can be written, the read falls back to the warn-then-deny gate below.
+    if (readBudget?.decision === 'skeleton') {
+      const toolInput = data.toolInput || data.tool_input || {};
+      const displayName = relative(directory, readBudget.path) || readBudget.path;
+      let skeletonPath = null;
+      try {
+        if (skeletonMayShow(readBudget.path, directory, getClaudeConfigDir())) skeletonPath = writeReadSkeleton(readBudget.path, omcRoot, displayName);
+      } catch {
+        // An unreadable file or an unwritable state root leaves the read to the gate below.
+      }
+      if (skeletonPath) {
+        emitPreToolUseOutput({
+          continue: true,
+          hookSpecificOutput: {
+            hookEventName: 'PreToolUse',
+            updatedInput: { ...toolInput, file_path: skeletonPath },
+            additionalContext: `[OMC READ SKELETON] ${displayName} is large, so this read shows its skeleton. Bodies longer than 5 lines are elided; each marker gives the original range and the Read offset/limit that shows it. Edit the original file.`,
+          },
+        }, data);
+        return;
+      }
+      readBudget = evaluateReadBudget({
+        toolName,
+        toolInput,
+        stateDir,
+        allowSkeleton: false,
+        loadOmcConfig,
+        cwd: directory,
+      });
+    }
     if (readBudget?.decision === 'block') {
       emitPreToolUseOutput({
         continue: true,
@@ -5085,22 +5316,21 @@ async function main() {
     }
     message = combineHookMessages(delegationHint, slopWarning, message);
 
-    // Opt-in session guard, careful mode: asks before a destructive Bash or Monitor command. It comes after every guard above that can refuse the
-    // call, so their deny wins, and before the Bash rewrites, which see the command as the user wrote it.
-    if (sessionGuard?.careful && isShellCommandCall(toolName, bashInput)) {
-      const label = carefulLabel(bashCommand);
-      if (label) {
-        emitPreToolUseOutput({
-          continue: true,
-          hookSpecificOutput: {
-            hookEventName: 'PreToolUse',
-            permissionDecision: 'ask',
-            permissionDecisionReason: `[GUARD] ${label}: confirm to run it, or lift the careful mode with the guard skill.`,
-            ...(updatedToolInput ? { updatedInput: updatedToolInput } : {}),
-          },
-        }, data);
-        return;
-      }
+    // Opt-in session guard, careful mode: asks before a destructive Bash or Monitor command, or before a destructive bash run of a
+    // sandbox call (its label is kept by evaluateSandboxGuard). It comes after every guard above that can refuse the call, so their
+    // deny wins, and before the Bash rewrites, which see the command as the user wrote it.
+    const carefulLabelOfCall = sandboxCarefulLabel ?? (sessionGuard?.careful && isShellCommandCall(toolName, bashInput) ? carefulLabel(bashCommand) : null);
+    if (carefulLabelOfCall) {
+      emitPreToolUseOutput({
+        continue: true,
+        hookSpecificOutput: {
+          hookEventName: 'PreToolUse',
+          permissionDecision: 'ask',
+          permissionDecisionReason: `[GUARD] ${carefulLabelOfCall}: confirm to run it, or lift the careful mode with the guard skill.`,
+          ...(updatedToolInput ? { updatedInput: updatedToolInput } : {}),
+        },
+      }, data);
+      return;
     }
 
     // Opt-in Bash rewrites (OMC_BASH_INTERCEPT): the command text changes through updatedInput and updatedInputNote says why. Decided here, last,

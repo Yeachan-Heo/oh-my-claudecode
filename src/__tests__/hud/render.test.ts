@@ -1095,7 +1095,7 @@ describe('HUD attention queue', () => {
         apiKeySource: null,
         profileName: null,
         sessionSummary: null,
-        attention: { generatedAt: new Date().toISOString(), cwd: repo, host: result.host, items: result.items },
+        attention: { generatedAt: new Date().toISOString(), cwd: repo, host: result.host, items: result.items, wishes: result.wishes },
       };
 
       const plain = stripAnsi(await render(context, config));

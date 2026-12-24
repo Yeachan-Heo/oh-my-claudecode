@@ -15,5 +15,6 @@ export function buildProviderArgs(provider: string, prompt: string, options?: Pr
 
 export function shouldPipePromptViaStdin(provider: string, prompt: unknown): boolean;
 
+/** The environment a provider CLI runs with: the caller's environment without the Claude session markers. */
 export function buildProviderEnv(provider: string, env?: Record<string, string | undefined>): Record<string, string | undefined>;
 export function resolveCopilotModel(env?: Readonly<Record<string, string | undefined>>): string | undefined;

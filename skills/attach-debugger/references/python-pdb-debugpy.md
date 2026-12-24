@@ -51,6 +51,12 @@ Attaching to a live process changes that process. Confirm the owner agreed and t
 - fork: a child made by `os.fork` inherits the breakpoint state but not the terminal. A `pdb` prompt in the child can hang the test. Set `PYTHONBREAKPOINT=0` for child processes.
 - `debugpy` in a container: the port is reachable only on the container's loopback unless you publish it, and publishing it exposes the program. Keep it local.
 
+## 7. Find debugger lines before commit
+
+- In tracked files: `git diff -U0 HEAD -- '*.py' | rg -n '^\+.*(\bbreakpoint\(|pdb\.set_trace|debugpy\.)'` (HEAD also covers staged lines).
+- Files this session created are not in `git diff`: run `rg -n 'breakpoint\(|pdb\.set_trace|debugpy\.' --type py <file>` on each one.
+- Remove the lines this session added. Keep the ones that were in the repo before.
+
 ## Checks
 
 - The step 2 command prints the value of `x` on stdout, and exit code 0.

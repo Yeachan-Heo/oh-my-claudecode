@@ -702,6 +702,10 @@
       "class": "public"
     },
     {
+      "name": "OMC_INFER",
+      "class": "public"
+    },
+    {
       "name": "OMC_INSTRUCTIONS",
       "class": "public"
     },
@@ -1134,6 +1138,10 @@
       "class": "public"
     },
     {
+      "name": "OMC_OUTPUT_INDEX",
+      "class": "public"
+    },
+    {
       "name": "OMC_PANEL_QUOTA_END_CODES",
       "class": "public"
     },
@@ -1299,6 +1307,10 @@
     },
     {
       "name": "OMC_RALPLAN_INTENT",
+      "class": "public"
+    },
+    {
+      "name": "OMC_RECALL_SEARCH",
       "class": "public"
     },
     {
@@ -1555,6 +1567,10 @@
     },
     {
       "name": "OMC_SKILL_CURATOR",
+      "class": "public"
+    },
+    {
+      "name": "OMC_SKILL_MCP",
       "class": "public"
     },
     {
@@ -2215,6 +2231,10 @@
     },
     {
       "name": "OMC_WIKI_HISTORY",
+      "class": "public"
+    },
+    {
+      "name": "OMC_WISHLIST",
       "class": "public"
     },
     {

@@ -596,12 +596,19 @@ export interface TeamConfigBlock {
  * routing values are layered over the base config when the profile is active.
  */
 export interface ModelProfileConfig {
-  /** Main-loop model. Read only by `omc launch --model-profile`. */
+  /** Main-loop model. Read by `omc launch --model-profile` and `omc acp agent --profile`. */
   main?: string;
+  /** Permission mode of an ACP agent session started with `omc acp agent --profile`. Unset keeps the default. */
+  permissionMode?: ProfilePermissionMode;
+  /** OMC agent (a key of the agent definitions, for example `executor`) whose prompt the ACP session adds to its system prompt. */
+  role?: string;
   routing?: { tierModels?: NonNullable<PluginConfig['routing']>['tierModels'] };
   agents?: PluginConfig['agents'];
   team?: { roleRouting?: TeamConfigBlock['roleRouting'] };
 }
+
+/** Permission modes a profile can set. bypassPermissions is not offered to a profile. */
+export type ProfilePermissionMode = 'default' | 'acceptEdits' | 'plan' | 'dontAsk';
 
 /** CLI home of a role's worker: the variable and the directory of the account that the role uses. */
 export interface CliHome {

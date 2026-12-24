@@ -38,6 +38,9 @@ process.once('message', async ({ step, options, deadline, budgetMs }) => {
     } else if (step === 'repo-map') {
       const { repoMapStartBlock } = await import('./repo-map-start.mjs');
       result = repoMapStartBlock(options.directory, await resolveOmcStateRoot(options.directory), { budgetTokens: options.budgetTokens });
+    } else if (step === 'registers') {
+      const { currentBranch, projectRegistersStartBlock } = await import('./project-registers.mjs');
+      result = projectRegistersStartBlock(options.omcRoot, currentBranch(options.directory), await loadContextText());
     } else {
       options.stateRoot ??= await resolveOmcStateRoot(options.directory);
       if (step === 'stale') {

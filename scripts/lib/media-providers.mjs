@@ -189,14 +189,21 @@ const falAdapter = {
   available(kind, config, env) {
     return falKeyOf(env) !== '' && Boolean(config.models[kind].fal);
   },
-  async start({ kind, prompt, config, env, deadline }) {
+  async start({ kind, prompt, options = {}, config, env, deadline }) {
     const model = config.models[kind].fal;
     if (!model) throw new Error(`fal has no model for ${kind}: set media.models.${kind}.fal`);
+    // An option the request did not set is left out of the body.
+    const body = JSON.stringify({
+      prompt,
+      duration: options.duration,
+      resolution: options.resolution,
+      aspect_ratio: options.aspectRatio,
+    });
     // The start is paid and never retried, so it waits for the attempt's window, and never for less than one request window.
     const timeoutMs = deadline === undefined ? REQUEST_TIMEOUT_MS : Math.max(REQUEST_TIMEOUT_MS, deadline - Date.now());
     const reply = await falJson(`${config.falBaseUrl}/${model}`, falKeyOf(env), {
       method: 'POST',
-      body: JSON.stringify({ prompt }),
+      body,
       timeoutMs,
     });
     if (typeof reply.status_url !== 'string' || typeof reply.response_url !== 'string') {
@@ -243,7 +250,7 @@ const commandAdapter = {
   available(kind, config) {
     return Array.isArray(config.models[kind].command);
   },
-  async start({ kind, prompt, config, env }) {
+  async start({ kind, prompt, options = {}, config, env }) {
     const argv = config.models[kind].command;
     if (!argv) throw new Error(`command has no executable for ${kind}: set media.models.${kind}.command`);
     const [file, ...args] = argv;
@@ -262,7 +269,8 @@ const commandAdapter = {
       handle.exit = { code };
     });
     child.stdin.on('error', () => {});
-    child.stdin.end(JSON.stringify({ kind, prompt }));
+    const request = Object.keys(options).length > 0 ? { kind, prompt, options } : { kind, prompt };
+    child.stdin.end(JSON.stringify(request));
     return handle;
   },
   async poll(handle) {

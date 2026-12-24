@@ -1881,6 +1881,16 @@ async function main() {
     try { data = JSON.parse(input); } catch {}
     const directory = data.cwd || data.directory || process.cwd();
 
+    // One wish turn per user prompt (OMC_WISHLIST=1). Counted before the prompt checks below, as in scripts/keyword-detector.mjs.
+    if (process.env.OMC_WISHLIST === '1') {
+      try {
+        const { advanceWishTurn } = await import(pathToFileURL(join(__dirname, 'lib', 'wishlist.mjs')).href);
+        advanceWishTurn(await resolveOmcStateRoot(directory));
+      } catch {
+        // The counter never breaks the hook.
+      }
+    }
+
     const prompt = extractPrompt(input);
     if (!prompt) {
       console.log(JSON.stringify({ continue: true, suppressOutput: true }));

@@ -117,6 +117,8 @@ export function acpCommand(): Command {
     .option('--status', 'Print the ACP status envelope and exit')
     .option('--check', 'Check the SDK, the claude binary on PATH and the login, then exit')
     .option('--json', 'Print --status or --check as JSON')
+    .option('--profile <name>', 'Model profile of the sessions: its main model, permissionMode and role')
+    .option('--graph <file>', 'Graph descriptor (JSON): each prompt runs it once and answers with the output of its last node')
     .version(getRuntimePackageVersion(), '-V, --version', 'Print the OMC version and exit')
     .action(async (options: AcpAgentCommandOptions) => {
       // Loaded here, not at the top: the SDK and the session factory must not load for every omc command.

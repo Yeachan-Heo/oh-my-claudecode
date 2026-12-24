@@ -99,7 +99,7 @@ export function entriesOf(record, agent = null, withInput = false) {
     cwd: typeof record.cwd === 'string' ? record.cwd : null,
   };
   if (record.type === 'system' && record.subtype === 'compact_boundary') {
-    return [{ ts, role: 'system', model: null, kind: 'compaction', tool: null, toolUseId: null, target: null, input: null, inputJson: null, text: null, chars: 0, usage: null, messageId: null, isSidechain, agent, ...host }];
+    return [{ ts, role: 'system', model: null, kind: 'compaction', tool: null, toolUseId: null, target: null, targetKey: null, input: null, inputJson: null, text: null, chars: 0, usage: null, messageId: null, isSidechain, agent, ...host }];
   }
   const message = isObject(record.message) ? record.message : {};
   const role = typeof message.role === 'string' ? message.role : (typeof record.type === 'string' ? record.type : null);

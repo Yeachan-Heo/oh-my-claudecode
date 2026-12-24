@@ -76,6 +76,14 @@ import {
 } from './commands/jev-onnx.js';
 import { presenceCommand } from './commands/presence.js';
 import { advisorCommand } from './commands/advisor.js';
+import { SPARKSHELL_USAGE, sparkshellCommand } from './commands/sparkshell.js';
+import {
+  compressRulesExplainCommand,
+  compressRulesValidateCommand,
+  compressSimulateCommand,
+  compressStatsCommand,
+  compressTrustCommand,
+} from './commands/compress.js';
 import { secretCommand } from './commands/secret.js';
 import { prPrecheckCommand } from './commands/pr-precheck.js';
 import { capabilitiesCheckCommand, capabilitiesLockCommand } from './commands/capabilities.js';
@@ -84,8 +92,8 @@ import { locksCommand } from './commands/file-claims.js';
 import { publicCheckCommand } from './commands/public-check.js';
 import { sessionSearchCommand } from './commands/session-search.js';
 import { registerMeetCommand } from './commands/meet.js';
+import { registerInferCommand } from './commands/infer.js';
 import { sessionFrictionReportCommand } from './commands/session-friction-report.js';
-import { SPARKSHELL_USAGE, sparkshellCommand } from './commands/sparkshell.js';
 import { memoryDirectivesListCommand, memoryDirectivesRemoveCommand } from './commands/memory-directives.js';
 import { captureTerminalCommand } from './commands/capture-terminal.js';
 import { sessionImportCommand } from './commands/session-import.js';
@@ -175,6 +183,7 @@ import { graphCommand } from './graph.js';
 import { semanticIndexCommand } from './semantic-index.js';
 import { checkpointCommand } from './checkpoint.js';
 import { undoCommand } from './undo.js';
+import { rollbackPacketCommand } from './rollback-packet.js';
 import { sandboxCommand } from './sandbox.js';
 import { lookoutCommand } from './lookout.js';
 import { mcpFilterCommand } from './mcp-filter.js';
@@ -355,6 +364,7 @@ Requirements:
   });
 
 registerMeetCommand(program);
+registerInferCommand(program);
 
 /**
  * Ask command - Run provider advisor prompt (claude|gemini)
@@ -2664,6 +2674,75 @@ Examples:
     process.exit(exitCode);
   });
 
+// Tool-result compression: the savings log of OMC_COMPRESS_OUTPUT, a dry run of the cut on a file, and the rules file with its trust gate.
+const compressCmd = program
+  .command('compress')
+  .description('Tool-result compression: savings log, dry run of the cut and the rules file');
+
+compressCmd
+  .command('stats')
+  .description('Show the bytes saved by the tool-result compression (reads the savings log only)')
+  .option('--since <window>', 'today, or a number of days from 1d to 30d (default 7d)')
+  .option('--by <field>', 'group the totals by tool, kind, rule or agent')
+  .option('--json', 'Output as JSON')
+  .addHelpText('after', `
+Examples:
+  $ omc compress stats                          Savings of the last 7 days
+  $ omc compress stats --since today --by tool  Today's savings per tool
+  $ omc compress stats --since 30d --json       Savings of the last 30 days as JSON`)
+  .action((options) => {
+    process.exit(compressStatsCommand(options));
+  });
+
+compressCmd
+  .command('simulate <file>')
+  .description('Show what the generic cut would save on a file (writes nothing; command filters are not simulated)')
+  .option('--tool <name>', 'tool whose result the file is (default Bash)')
+  .option('--json', 'Output as JSON')
+  .addHelpText('after', `
+Examples:
+  $ omc compress simulate build.log             Kind and sizes of the generic cut of a Bash result
+  $ omc compress simulate page.html --tool WebFetch --json
+
+Command filters (git, cargo, ...) run before the generic cut in the hook; simulate does not run them.`)
+  .action((file, options) => {
+    process.exit(compressSimulateCommand(file, options));
+  });
+
+const compressRulesCmd = compressCmd
+  .command('rules')
+  .description('Check the compression rules files or explain the rule of a command');
+
+compressRulesCmd
+  .command('validate')
+  .description('Check the user and project rules files (exit 1 when one does not check)')
+  .addHelpText('after', `
+Examples:
+  $ omc compress rules validate                 Check the rules files of this project and of the user`)
+  .action(() => {
+    process.exit(compressRulesValidateCommand());
+  });
+
+compressRulesCmd
+  .command('explain <command>')
+  .description('Show the rule that a Bash command matches, as the hook applies it')
+  .addHelpText('after', `
+Examples:
+  $ omc compress rules explain "make test"       Show the rule for make test`)
+  .action((command: string) => {
+    process.exit(compressRulesExplainCommand(command));
+  });
+
+compressCmd
+  .command('trust')
+  .description('Trust the project compression rules file as it is now (by its sha256)')
+  .addHelpText('after', `
+Examples:
+  $ omc compress trust                          Trust the rules file of this project`)
+  .action(async () => {
+    process.exit(await compressTrustCommand());
+  });
+
 // Authority-surface precheck of a pull request, read through gh (exit 3: a maintainer decides before review).
 program
   .command('pr-precheck <pr>')
@@ -2907,6 +2986,41 @@ const attention = program
       all: options.all ?? false,
       refreshCache: options.refreshCache ?? false,
     });
+    console.log(result.stdout);
+    process.exitCode = result.code;
+  });
+
+const wish = program
+  .command('wish')
+  .description('List and close the wishes kept for a person (opt-in: OMC_WISHLIST=1)');
+
+wish
+  .command('list')
+  .description('List the open wishes of this project')
+  .option('--json', 'Print the open wishes as JSON')
+  .action(async (options) => {
+    const { wishListCommand } = await import('./commands/wish.js');
+    const result = wishListCommand({ json: options.json ?? false });
+    console.log(result.stdout);
+    process.exitCode = result.code;
+  });
+
+wish
+  .command('done <wishKey>')
+  .description('Mark an open wish done')
+  .action(async (wishKey: string) => {
+    const { wishStatusCommand } = await import('./commands/wish.js');
+    const result = wishStatusCommand(wishKey, 'done');
+    console.log(result.stdout);
+    process.exitCode = result.code;
+  });
+
+wish
+  .command('drop <wishKey>')
+  .description('Drop a wish that no longer applies')
+  .action(async (wishKey: string) => {
+    const { wishStatusCommand } = await import('./commands/wish.js');
+    const result = wishStatusCommand(wishKey, 'dropped');
     console.log(result.stdout);
     process.exitCode = result.code;
   });
@@ -3430,6 +3544,7 @@ program.addCommand(locksCommand());
 program.addCommand(semanticIndexCommand());
 program.addCommand(checkpointCommand());
 program.addCommand(undoCommand());
+program.addCommand(rollbackPacketCommand());
 program.addCommand(sandboxCommand());
 program.addCommand(lookoutCommand());
 program.addCommand(mcpFilterCommand());

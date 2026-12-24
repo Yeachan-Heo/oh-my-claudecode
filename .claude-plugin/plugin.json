@@ -116,6 +116,7 @@
     "./skills/map/",
     "./skills/mcp-call/",
     "./skills/mcp-setup/",
+    "./skills/mem-search/",
     "./skills/merge-readiness/",
     "./skills/migrate-config/",
     "./skills/minimal-code-discipline/",
