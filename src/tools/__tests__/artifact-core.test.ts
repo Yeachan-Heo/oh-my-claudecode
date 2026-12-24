@@ -18,6 +18,7 @@ const calls: string[] = [];
 let target = 'fake:one';
 let previousHome: string | undefined;
 let previousUserProfile: string | undefined;
+let status: 'published' | 'local' = 'published';
 
 beforeEach(() => {
   root = mkdtempSync(join(tmpdir(), 'artifact-core-'));
@@ -28,6 +29,7 @@ beforeEach(() => {
   process.env.USERPROFILE = root;
   calls.length = 0;
   target = 'fake:one';
+  status = 'published';
 });
 
 afterEach(() => {
@@ -48,7 +50,8 @@ function fakeProvider(capabilities: ArtifactCapability[] = ['static', 'spa']): A
       calls.push(`publish:${request.id}:${request.entry}:${request.files.map((file) => file.path).join(',')}`);
       calls.push(request.previous === undefined ? 'previous:none' : 'previous:yes');
       return {
-        url: `https://fake.test/${request.id}/${request.entry}`,
+        status,
+        url: status === 'local' ? '' : `https://fake.test/${request.id}/${request.entry}`,
         objects: request.files.map((file) => file.path),
         state: { files: request.files.length },
       };
@@ -205,6 +208,18 @@ describe('artifact_publish refusals before any request', () => {
   });
 });
 
+describe('collectArtifactFiles refuses secret names and folders in any letter case', () => {
+  it.each(['private.PEM', 'ID_RSA', '.ENV', '.NPMRC'])('refuses the secret file %s', (name) => {
+    writeFiles(join(root, 'site'), { 'index.html': 'ok', [name]: 'x' });
+    expect(() => collectArtifactFiles(join(root, 'site'))).toThrow('looks like a secret file');
+  });
+
+  it.each(['.GIT', '.OMC', '.SSH'])('refuses the folder %s', (name) => {
+    writeFiles(join(root, 'site'), { 'index.html': 'ok', [`${name}/config`]: 'x' });
+    expect(() => collectArtifactFiles(join(root, 'site'))).toThrow('folder and is not published');
+  });
+});
+
 describe('artifact_publish, artifact_list, artifact_delete', () => {
   it('publishes a folder with index.html: the URL ends with /index.html and the receipt is written', async () => {
     writeFiles(join(root, 'site'), { 'index.html': '<h1>hi</h1>' });
@@ -238,6 +253,18 @@ describe('artifact_publish, artifact_list, artifact_delete', () => {
     expect(listed.text).toContain('demo\tfake');
   });
 
+  it('reads a receipt written before the status field as published, so it lists and deletes', async () => {
+    mkdirSync(join(root, '.omc', 'artifacts'), { recursive: true });
+    const legacy = { id: 'demo', provider: 'fake', target: 'fake:one', url: 'https://fake.test/demo/index.html', objects: ['index.html'], state: null, updated: '2026-12-01T00:00:00.000Z' };
+    writeFileSync(join(root, '.omc', 'artifacts', 'demo.json'), JSON.stringify(legacy));
+    const listed = await call('artifact_list', {});
+    expect(listed.text).toContain('demo\tfake');
+    expect(listed.text).not.toContain('unreadable');
+    const deleted = await call('artifact_delete', { id: 'demo' });
+    expect(deleted.isError).toBe(false);
+    expect(calls).toContain('remove:demo');
+  });
+
   it('refuses an id that is not an artifact ID before it reads or deletes any file', async () => {
     mkdirSync(join(root, 'notes'));
     const receipt = { id: 'x', provider: 'fake', target: 'fake:one', url: 'https://fake.test/x', objects: ['a'], state: null, updated: 'now' };
@@ -254,6 +281,50 @@ describe('artifact_publish, artifact_list, artifact_delete', () => {
     const deleted = await call('artifact_delete', { id: 'demo' });
     expect(deleted.isError).toBe(false);
     expect(calls).toContain('remove:demo');
+    expect(existsSync(join(root, '.omc', 'artifacts', 'demo.json'))).toBe(false);
+  });
+
+  it('writes a local receipt that pins nothing, so a later publish may move to another destination', async () => {
+    writeFiles(join(root, 'site'), { 'index.html': 'ok' });
+    status = 'local';
+    await call('artifact_publish', { dir: 'site', provider: 'fake', confirm_public: true, id: 'demo' });
+    const local = JSON.parse(readFileSync(join(root, '.omc', 'artifacts', 'demo.json'), 'utf8')) as ArtifactReceipt;
+    expect(local.status).toBe('local');
+    expect(local.url).toBe('');
+
+    calls.length = 0;
+    status = 'published';
+    target = 'fake:two';
+    const moved = await call('artifact_publish', { dir: 'site', provider: 'fake', confirm_public: true, id: 'demo' });
+    expect(moved.isError).toBe(false);
+    // The local record was never sent, so the provider gets no previous receipt to read.
+    expect(calls).toContain('previous:none');
+  });
+
+  it('refuses a local record over a published receipt and keeps the published receipt', async () => {
+    writeFiles(join(root, 'site'), { 'index.html': 'ok' });
+    await call('artifact_publish', { dir: 'site', provider: 'fake', confirm_public: true, id: 'demo' });
+    // A provider without credentials has another target, so the pinned check refuses the local record before any publish.
+    const pinned = target;
+    status = 'local';
+    target = 'fake:local';
+    const local = await call('artifact_publish', { dir: 'site', provider: 'fake', confirm_public: true, id: 'demo' });
+    target = pinned;
+    expect(local.isError).toBe(true);
+    expect(local.text).toContain('pinned to');
+    const receipt = JSON.parse(readFileSync(join(root, '.omc', 'artifacts', 'demo.json'), 'utf8')) as ArtifactReceipt;
+    expect(receipt.status).toBe('published');
+    expect(receipt.url).toBe('https://fake.test/demo/index.html');
+  });
+
+  it('deletes a local receipt without asking the provider', async () => {
+    writeFiles(join(root, 'site'), { 'index.html': 'ok' });
+    status = 'local';
+    await call('artifact_publish', { dir: 'site', provider: 'fake', confirm_public: true, id: 'demo' });
+    calls.length = 0;
+    const deleted = await call('artifact_delete', { id: 'demo' });
+    expect(deleted.isError).toBe(false);
+    expect(calls).toEqual([]);
     expect(existsSync(join(root, '.omc', 'artifacts', 'demo.json'))).toBe(false);
   });
 

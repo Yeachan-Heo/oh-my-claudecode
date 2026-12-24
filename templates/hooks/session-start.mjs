@@ -3,7 +3,10 @@
 // Restores persistent mode states when session starts
 // Cross-platform: Windows, macOS, Linux
 
+import { beadsDetectMessage } from './lib/beads-detect.mjs';
 import { hardenWindowsExeSearch } from './lib/windows-search.mjs';
+import { whatsNewNotice } from './lib/whats-new-notice.mjs';
+
 import { existsSync, readFileSync, readdirSync, writeFileSync, mkdirSync, renameSync, unlinkSync, rmSync, statSync, lstatSync } from 'fs';
 import { join, dirname, normalize, resolve } from 'path';
 import { homedir } from 'os';
@@ -824,7 +827,7 @@ function isAccountPoolGateway(baseUrl) {
   if (!(port >= 1 && port <= 65535)) return false;
   try {
     const url = new URL(String(baseUrl).trim());
-    return url.protocol === 'http:' && url.hostname === '127.0.0.1' && url.port === String(port);
+    return url.protocol === 'http:' && url.hostname === '127.0.0.1' && (url.port || '80') === String(port);
   } catch {
     return false;
   }
@@ -949,6 +952,54 @@ function buildSessionStartAdditionalContext(messages) {
 // Notepad Support
 // ============================================================================
 
+// `omc operate` finds the session behind a tmux pane through this marker. The same marker is written by
+// scripts/session-start.mjs; a standalone install gets it from this template. Only file writes: no process starts here.
+const SESSION_STARTED_MARKER_FILE = 'session-started.json';
+const SAFE_SESSION_ID_PATTERN = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,255}$/;
+const TMUX_PANE_PATTERN = /^%\d+$/;
+const LINUX_BOOT_ID_PATH = '/proc/sys/kernel/random/boot_id';
+
+function readLinuxBootId() {
+  try {
+    const bootId = readFileSync(LINUX_BOOT_ID_PATH, 'utf-8').trim();
+    return bootId || undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/** The tmux server socket from $TMUX (`<socket>,<server pid>,<session index>`), or null when it is not an absolute path. */
+function tmuxSocketFromEnv(value) {
+  const socket = String(value ?? '').split(',')[0] ?? '';
+  return socket.startsWith('/') && !/[\u0000-\u001f\u007f]/.test(socket) ? socket : null;
+}
+
+function writeSessionStartedMarker(omcRoot, directory, sessionId, transcriptPath) {
+  if (!sessionId || !SAFE_SESSION_ID_PATTERN.test(sessionId)) return;
+  try {
+    const dir = join(omcRoot, 'state', 'sessions', sessionId);
+    mkdirSync(dir, { recursive: true });
+    const tmuxPane = process.env.TMUX_PANE ?? '';
+    const tmuxSocket = tmuxSocketFromEnv(process.env.TMUX);
+    writeFileSync(
+      join(dir, SESSION_STARTED_MARKER_FILE),
+      JSON.stringify({
+        session_id: sessionId,
+        started_at: new Date().toISOString(),
+        cwd: directory,
+        pid: process.pid,
+        boot_id: readLinuxBootId(),
+        ...(typeof transcriptPath === 'string' && transcriptPath ? { transcript_path: transcriptPath } : {}),
+        // A pane id repeats across tmux servers, so the pane is recorded with the server socket it lives on.
+        ...(TMUX_PANE_PATTERN.test(tmuxPane) && tmuxSocket ? { tmux_pane: tmuxPane, tmux_socket: tmuxSocket } : {}),
+      }, null, 2),
+      { encoding: 'utf-8', mode: 0o600 },
+    );
+  } catch {
+    // Best-effort only; SessionStart must remain non-blocking.
+  }
+}
+
 const NOTEPAD_FILENAME = 'notepad.md';
 const PRIORITY_HEADER = '## Priority Context';
 const WORKING_MEMORY_HEADER = '## Working Memory';
@@ -1068,6 +1119,14 @@ function normalizePath(p) {
   return normalized;
 }
 
+// Set when the hand-over passes HANDOVER_TIMEOUT_MS. The hand-over keeps running and holds the event loop, so the hook exits itself
+// once its output is written.
+let handoverAbandoned = false;
+
+function exitIfHandoverAbandoned() {
+  if (handoverAbandoned) process.stdout.write('', () => process.exit(0));
+}
+
 async function main() {
   const sessionStartDeadline = Date.now() + SESSION_START_HOOK_TIMEOUT_MS;
   try {
@@ -1077,6 +1136,34 @@ async function main() {
 
     const rawDirectory = data.cwd || data.directory || process.cwd();
     const directory = validateCwd(rawDirectory);
+    // A /clear or /resume hands the teams of this host to the new session. It also runs outside git and outside a workspace: the
+    // SessionEnd marker belongs to the host. Needs the plugin dist (CLAUDE_PLUGIN_ROOT); without it the team keeps its previous leader.
+    // The hand-over has its own limit: past HANDOVER_TIMEOUT_MS the marker stays for the next SessionStart of this host.
+    const transitionSessionId = data.sessionId || data.session_id || data.sessionid || '';
+    if ((data.source === 'clear' || data.source === 'resume') && transitionSessionId && process.env.CLAUDE_PLUGIN_ROOT) {
+      const HANDOVER_TIMEOUT_MS = 2_000;
+      let handoverTimer;
+      try {
+        await Promise.race([
+          (async () => {
+            const { rebindSessionOwnedTeamsOnTransition } = await import(
+              pathToFileURL(join(process.env.CLAUDE_PLUGIN_ROOT, 'dist', 'hooks', 'session-end', 'index.js')).href
+            );
+            await rebindSessionOwnedTeamsOnTransition(directory ?? rawDirectory, transitionSessionId, data.source);
+          })(),
+          new Promise((_, reject) => {
+            handoverTimer = setTimeout(() => {
+              handoverAbandoned = true;
+              reject(new Error(`not finished in ${HANDOVER_TIMEOUT_MS} ms; the marker stays for the next SessionStart`));
+            }, HANDOVER_TIMEOUT_MS);
+          }),
+        ]);
+      } catch (error) {
+        process.stderr.write(`[OMC] session-start: team leader hand-over not run: ${error?.message ?? error}\n`);
+      } finally {
+        clearTimeout(handoverTimer);
+      }
+    }
     if (directory === null) {
       // No workspace here, but the registry update checks do not need one, so
       // the HUD update cache still refreshes for users who launch Claude Code
@@ -1094,11 +1181,21 @@ async function main() {
         // Legacy-state cleanup is best-effort on the no-workspace fast path.
       }
       refreshUpdateCacheInBackground();
+      const beadsContext = await beadsDetectMessage({ cwd: rawDirectory, env: process.env }).catch(() => null);
+      if (beadsContext) {
+        const additionalContext = buildSessionStartAdditionalContext([beadsContext]);
+        console.log(JSON.stringify({
+          continue: true,
+          ...(additionalContext ? { hookSpecificOutput: { hookEventName: 'SessionStart', additionalContext } } : {}),
+        }));
+        return;
+      }
       console.log(JSON.stringify({ continue: true }));
       return;
     }
     const sessionId = data.sessionId || data.session_id || data.sessionid || '';
     const omcRoot = await resolveOmcStateRoot(directory);
+    writeSessionStartedMarker(omcRoot, directory, sessionId, data.transcript_path);
     await purgeLegacyToolFailureState(omcRoot);
     deferToolFailureCleanupStabilization(omcRoot);
     if (process.env.CLAUDE_PLUGIN_ROOT) {
@@ -1111,6 +1208,11 @@ async function main() {
     }
     let messages = [];
     const userMessages = [];
+    // Autonomous memory (OMC_AUTO_MEMORY=1) runs only with the plugin: scripts/auto-memory.mjs and its helpers are not in a
+    // standalone install. Say so instead of letting the switch do nothing.
+    if (process.env.OMC_AUTO_MEMORY === '1') {
+      userMessages.push('OMC_AUTO_MEMORY=1 has no effect in a standalone install: the autonomous project memory runs only with the plugin (scripts/auto-memory.mjs is not installed here).');
+    }
     let pendingRestore = null;
     let pendingRestoreMessage = null;
 
@@ -1220,6 +1322,40 @@ ${notepadContext}
 `);
     }
 
+    // Opt-in (OMC_ESCALATION=1): open escalations on the inbox route, plus stale re-escalation in the background.
+    if (process.env.OMC_ESCALATION === '1') {
+      try {
+        const { escalationStartContext } = await import(pathToFileURL(join(__dirname, 'lib', 'escalation-start.mjs')).href);
+        const escalation = escalationStartContext({ stateRoot: omcRoot });
+        if (escalation) messages.push(escalation);
+      } catch {
+        // A failure of the escalation store never breaks session start.
+      }
+    }
+
+    // Opt-in (OMC_WISHLIST=1): open wishes, a short summary; `omc wish list` shows them all.
+    if (process.env.OMC_WISHLIST === '1') {
+      try {
+        const { wishSummary } = await import(pathToFileURL(join(__dirname, 'lib', 'wishlist.mjs')).href);
+        const wishes = wishSummary(omcRoot);
+        if (wishes) messages.push(`<wishes-context>
+${wishes}
+</wishes-context>`);
+      } catch {
+        // An unreadable wish file adds nothing to the context.
+      }
+    }
+
+    // Opt-in (OMC_WHATS_NEW_NOTICE=1): switches that wait for a decision.
+    if (process.env.OMC_WHATS_NEW_NOTICE === '1') {
+      try {
+        const notice = whatsNewNotice(configDir, process.env);
+        if (notice) messages.push(notice);
+      } catch {
+        // A failure of the notice never breaks session start.
+      }
+    }
+
     // Load root AGENTS.md if it exists (deepinit output - issue #613)
     // This ensures AI-readable directory documentation is available from session start
     const agentsMdPath = join(directory, 'AGENTS.md');
@@ -1244,6 +1380,10 @@ ${agentsContent}
         // Skip if file can't be read
       }
     }
+
+    // Opt-in beads hint, kept last so the aggregate budget cuts it before earlier context.
+    const beadsContext = await beadsDetectMessage({ cwd: directory, env: process.env }).catch(() => null);
+    if (beadsContext) messages.push(beadsContext);
 
     let additionalContext = '';
     if (pendingRestore && pendingRestoreMessage) {
@@ -1351,5 +1491,5 @@ if (process.argv.includes(REFRESH_UPDATE_CACHE_FLAG)) {
     .catch(() => {})
     .finally(() => process.exit(0));
 } else {
-  main();
+  main().finally(exitIfHandoverAbandoned);
 }

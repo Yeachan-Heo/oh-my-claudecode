@@ -2,10 +2,13 @@ import { childEnv } from '../../utils/windows-search.js';
 import { spawn } from 'child_process';
 import { randomUUID } from 'crypto';
 import { fileURLToPath } from 'url';
-import { claimSessionEndAction, claimSessionEndDiscoveryTickets, claimSessionEndJob, failClosedExhaustedForegroundCleanup, failClosedMissingCoreProducer, finishSessionEndAction, markSessionEndActionRunner, readSessionEndJob, reapStaleSessionEndOwner, recordSessionEndWorkerExit, recoverPreparedCoreProducer, releaseSessionEndDiscoveryTicket, releaseSessionEndJob, renewSessionEndLease, type SessionEndActionName, updateSessionEndActionPayload, type SessionEndActionAuthority } from './cleanup-manifest.js';
+import { claimSessionEndAction, claimSessionEndDiscoveryTickets, claimSessionEndJob, failClosedExhaustedForegroundCleanup, failClosedMissingCoreProducer, finishSessionEndAction, markSessionEndActionRunner, readSessionEndJob, reapStaleSessionEndOwner, recordSessionEndWorkerExit, recoverPreparedCoreProducer, releaseSessionEndDiscoveryTicket, releaseSessionEndJob, renewSessionEndLease, type SessionEndActionName, updateSessionEndActionPayload, type SessionEndActionAuthority, recordSessionEndPresence } from './cleanup-manifest.js';
 import { runSessionEndAction } from './action-runner.js';
+import { chatAdapterEnvironment } from '../../notifications/platforms/registry.js';
+import { presenceEnvironmentKeys, readSessionEndPresence, sessionEndPresenceNeeded } from '../../lib/presence.js';
 import { armSessionEndActionWatchdog } from './action-watchdog.js';
 import { getProcessStartIdentity, isProcessIdentityLive } from '../../platform/process-utils.js';
+import { isOffRecordEgress } from '../../../scripts/lib/off-record-gate.mjs';
 
 const WORKER_ARG = '--omc-session-end-worker';
 const MAX_WORKER_MS = 10_000;
@@ -20,11 +23,13 @@ export function workerEnvironment(): NodeJS.ProcessEnv {
   // APPDATA/LOCALAPPDATA are required for gh keyring-free auth lookup on Windows
   // (hosts.yml lives in %AppData%\GitHub CLI); without them every
   // worker-spawned session sees gh as unauthenticated.
-  const keys = ['PATH', 'HOME', 'USERPROFILE', ...(process.platform === 'win32' ? ['APPDATA', 'LOCALAPPDATA'] : []), 'TMPDIR', 'TEMP', 'TMP', 'SystemRoot', 'COMSPEC', 'LANG', 'LC_ALL', 'NODE_ENV', 'CLAUDE_CONFIG_DIR', 'OMC_STATE_DIR', 'OMC_HOOK_CONFIG', 'OMC_CONFIG_PATH', 'OMC_HOME', 'XDG_STATE_HOME', 'XDG_CONFIG_HOME', 'OMC_NOTIFY', 'OMC_NOTIFY_PROFILE', 'OMC_TELEGRAM', 'OMC_DISCORD', 'OMC_SLACK', 'OMC_WEBHOOK', 'OMC_DISCORD_MENTION', 'OMC_DISCORD_NOTIFIER_BOT_TOKEN', 'OMC_TELEGRAM_BOT_TOKEN', 'OMC_TELEGRAM_NOTIFIER_BOT_TOKEN', 'OMC_TELEGRAM_CHAT_ID', 'OMC_TELEGRAM_NOTIFIER_UID', 'OMC_SLACK_WEBHOOK_URL', 'OMC_SLACK_MENTION', 'OMC_SLACK_BOT_TOKEN', 'OMC_SLACK_APP_TOKEN', 'OMC_SLACK_BOT_CHANNEL', 'OMC_FEISHU', 'OMC_FEISHU_APP_ID', 'OMC_FEISHU_APP_SECRET', 'OMC_FEISHU_CHAT_ID', 'OMC_FEISHU_AUTHORIZED_OPEN_IDS', 'OMC_FEISHU_DOMAIN', 'HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY', 'NO_PROXY', 'http_proxy', 'https_proxy', 'all_proxy', 'no_proxy', 'NODE_EXTRA_CA_CERTS', 'SSL_CERT_FILE', 'SSL_CERT_DIR', 'REQUESTS_CA_BUNDLE', 'CURL_CA_BUNDLE', 'OMC_HOOK_BRIDGE', ...(process.env.NODE_ENV === 'test' ? ['OMC_SESSION_END_TEST_PRODUCER_GRACE_MS'] : [])];
+  // OMC_TEMP_CLEANUP and OMC_ATTENTION are read by the foreground cleanup (session-end/index.ts); action-runner.ts passes them on to that action only.
+  const keys = ['PATH', 'HOME', 'USERPROFILE', ...(process.platform === 'win32' ? ['APPDATA', 'LOCALAPPDATA'] : []), 'TMPDIR', 'TEMP', 'TMP', 'SystemRoot', 'COMSPEC', 'LANG', 'LC_ALL', 'NODE_ENV', 'CLAUDE_CONFIG_DIR', 'OMC_STATE_DIR', 'OMC_HOOK_CONFIG', 'OMC_CONFIG_PATH', 'OMC_HOME', 'XDG_STATE_HOME', 'XDG_CONFIG_HOME', 'OMC_TEMP_CLEANUP', 'OMC_ATTENTION', 'OMC_SECRETS_HELPER', 'DBUS_SESSION_BUS_ADDRESS', 'XDG_RUNTIME_DIR', 'OMC_NOTIFY', 'OMC_NOTIFY_PROFILE', 'OMC_TELEGRAM', 'OMC_DISCORD', 'OMC_SLACK', 'OMC_WEBHOOK', 'OMC_DISCORD_MENTION', 'OMC_DISCORD_NOTIFIER_BOT_TOKEN', 'OMC_DISCORD_NOTIFIER_CHANNEL', 'OMC_DISCORD_WEBHOOK_URL', 'OMC_TELEGRAM_BOT_TOKEN', 'OMC_TELEGRAM_NOTIFIER_BOT_TOKEN', 'OMC_TELEGRAM_CHAT_ID', 'OMC_TELEGRAM_NOTIFIER_CHAT_ID', 'OMC_TELEGRAM_NOTIFIER_UID', 'OMC_SLACK_WEBHOOK_URL', 'OMC_SLACK_MENTION', 'OMC_SLACK_BOT_TOKEN', 'OMC_SLACK_APP_TOKEN', 'OMC_SLACK_BOT_CHANNEL', 'OMC_FEISHU', 'OMC_FEISHU_APP_ID', 'OMC_FEISHU_APP_SECRET', 'OMC_FEISHU_CHAT_ID', 'OMC_FEISHU_AUTHORIZED_OPEN_IDS', 'OMC_FEISHU_DOMAIN', 'HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY', 'NO_PROXY', 'http_proxy', 'https_proxy', 'all_proxy', 'no_proxy', 'NODE_EXTRA_CA_CERTS', 'SSL_CERT_FILE', 'SSL_CERT_DIR', 'REQUESTS_CA_BUNDLE', 'CURL_CA_BUNDLE', 'OMC_HOOK_BRIDGE', ...(process.env.NODE_ENV === 'test' ? ['OMC_SESSION_END_TEST_PRODUCER_GRACE_MS'] : []), ...presenceEnvironmentKeys(process.env)];
   // ANTHROPIC_* carries model provider auth/routing (API key, base URL, token);
   // without it worker-spawned sessions exit "Not logged in" immediately.
   const authPassthrough = Object.entries(process.env).filter(([key]) => key.startsWith('ANTHROPIC_'));
-  return Object.fromEntries([...keys.flatMap((key) => process.env[key] === undefined ? [] : [[key, process.env[key]] as const]), ...authPassthrough]);
+  // Chat adapters: each one's OMC_<ID> switch and its OMC_<ID>_* settings, so a session-end notification reaches them.
+  return { ...Object.fromEntries([...keys.flatMap((key) => process.env[key] === undefined ? [] : [[key, process.env[key]] as const]), ...authPassthrough]), ...chatAdapterEnvironment() };
 }
 export function spawnSessionEndWorker(payload: SessionEndWorkerPayload): boolean {
   try {
@@ -54,7 +59,7 @@ export async function executeSessionEndAction(name: SessionEndActionName, payloa
   if (typeof routing?.notificationProfile === 'string') process.env.OMC_NOTIFY_PROFILE = routing.notificationProfile;
   if (routing?.openClawEnabled === true) process.env.OMC_OPENCLAW = '1';
   if (name === 'wiki-capture') { const intent = current?.actions['wiki-capture'].payload; const { commitWikiSessionEndCaptureIntent } = await import('../wiki/session-hooks.js'); if (!await commitWikiSessionEndCaptureIntent(intent as unknown as Parameters<typeof commitWikiSessionEndCaptureIntent>[0], { deadlineAt: Math.min(deadlineAt, Date.now() + 9_000) })) throw new Error('wiki-capture-incomplete'); return; }
-  if (name === 'team-cleanup') { const names = current?.actions['team-cleanup'].payload.initialTeamNames; const result = await legacy.cleanupSessionOwnedTeams(payload.directory, payload.sessionId, Array.isArray(names) ? names.filter((name): name is string => typeof name === 'string') : []); if (result.failed.length > 0) throw new Error(`team-cleanup-incomplete:${result.failed.map(item => item.teamName).join(',')}`); return; }
+  if (name === 'team-cleanup') { const names = current?.actions['team-cleanup'].payload.initialTeamNames; const reason = current?.actions['team-cleanup'].payload.reason; const result = await legacy.cleanupSessionOwnedTeams(payload.directory, payload.sessionId, Array.isArray(names) ? names.filter((name): name is string => typeof name === 'string') : [], typeof reason === 'string' ? reason : undefined); if (result.failed.length > 0) throw new Error(`team-cleanup-incomplete:${result.failed.map(item => item.teamName).join(',')}`); return; }
   if (name === 'python-cleanup') return legacy.cleanupSessionPython(payload.directory, payload.sessionId).then(() => undefined);
   if (name === 'reply-cleanup') return legacy.cleanupSessionReplies(payload.sessionId);
   if (name === 'callback') return legacy.runSessionEndCallbacks(payload.directory, payload.sessionId, current?.actions.callback.idempotencyKey, true);
@@ -79,13 +84,16 @@ export async function executeSessionEndAction(name: SessionEndActionName, payloa
   }
   return legacy.runSessionEndOpenClaw(payload.directory, payload.sessionId, true);
 }
-async function reapIfProvenStale(payload: SessionEndWorkerPayload, deadlineAt: number): Promise<void> {
+/** Resolves true when the owner is proven dead or mismatched, even if a bounded runner then refuses the reap. */
+async function reapIfProvenStale(payload: SessionEndWorkerPayload, deadlineAt: number): Promise<boolean> {
   const job = readSessionEndJob(payload.directory, payload.sessionId); const owner = job?.owner;
-  if (!owner || Date.now() < Date.parse(owner.leaseExpiresAt)) return;
+  if (!owner || Date.now() < Date.parse(owner.leaseExpiresAt)) return false;
   // Windows identity probes shell out to PowerShell (~300-500ms cold); a 250ms
   // budget made workers silently refuse to start / reap.
   const liveness = await isProcessIdentityLive(owner.pid, owner.processStartIdentity, Math.min(deadlineAt, Date.now() + 2_500));
-  if (liveness === 'dead' || liveness === 'mismatch') reapStaleSessionEndOwner(payload.directory, payload.sessionId, owner.nonce, owner.leaseGeneration, liveness);
+  if (liveness !== 'dead' && liveness !== 'mismatch') return false;
+  reapStaleSessionEndOwner(payload.directory, payload.sessionId, owner.nonce, owner.leaseGeneration, liveness);
+  return true;
 }
 function reschedulePendingWorker(payload: SessionEndWorkerPayload, job: ReturnType<typeof readSessionEndJob>): void {
   if (!job || job.phase === 'complete') return;
@@ -111,9 +119,12 @@ function reschedulePendingWorker(payload: SessionEndWorkerPayload, job: ReturnTy
   setTimeout(() => { void processSessionEndWorker(payload); }, delay);
 }
 
-/** An ownerless job whose claim is refused by a still-bounded runner gets one retry once every such runner deadline has passed. */
-function retryAfterBoundedRunners(payload: SessionEndWorkerPayload, job: ReturnType<typeof readSessionEndJob>): void {
-  if (!job || job.owner || job.phase === 'complete') return;
+/**
+ * A job whose claim is refused by a still-bounded runner gets one retry once every such runner deadline has passed.
+ * An owner proven dead or mismatched does not block that retry, because its reap is what the retry waits for.
+ */
+function retryAfterBoundedRunners(payload: SessionEndWorkerPayload, job: ReturnType<typeof readSessionEndJob>, ownerProvenStale: boolean): void {
+  if (!job || (job.owner && !ownerProvenStale) || job.phase === 'complete') return;
   const now = Date.now();
   const deadlines = Object.values(job.actions)
     .filter(action => action.status === 'claimed' && action.runner && action.runner.phase !== 'terminal')
@@ -149,8 +160,15 @@ export async function processSessionEndWorker(payload: SessionEndWorkerPayload):
   const deadlineAt = Date.now() + MAX_WORKER_MS; const nonce = randomUUID(); const identity = await getProcessStartIdentity(process.pid, Math.min(deadlineAt, Date.now() + 2_500));
   if (!identity) return;
   let claimed = claimSessionEndJob(payload.directory, payload.sessionId, nonce, identity, deadlineAt);
-  if (!claimed) { await reapIfProvenStale(payload, deadlineAt); claimed = claimSessionEndJob(payload.directory, payload.sessionId, nonce, identity, deadlineAt); }
-  if (!claimed || !claimed.owner) { retryAfterBoundedRunners(payload, readSessionEndJob(payload.directory, payload.sessionId)); return; }
+  let ownerProvenStale = false;
+  if (!claimed) { ownerProvenStale = await reapIfProvenStale(payload, deadlineAt); claimed = claimSessionEndJob(payload.directory, payload.sessionId, nonce, identity, deadlineAt); }
+  if (!claimed || !claimed.owner) {
+    const job = readSessionEndJob(payload.directory, payload.sessionId);
+    // A live owner that won the claim after our reap is working the job itself, so no retry is needed.
+    const liveOwner = job?.owner != null && Date.now() < Date.parse(job.owner.leaseExpiresAt);
+    retryAfterBoundedRunners(payload, job, ownerProvenStale && !liveOwner);
+    return;
+  }
   let admitted = readSessionEndJob(payload.directory, payload.sessionId);
   const graceExpired = admitted ? Date.now() >= Date.parse(admitted.producerGraceExpiresAt) : false;
   if (admitted && graceExpired) {
@@ -172,6 +190,13 @@ export async function processSessionEndWorker(payload: SessionEndWorkerPayload):
       if (!before || before.owner?.nonce !== nonce) { exitReason = before ? 'ownership-lost' : 'manifest-unreadable'; break; }
       if (!producerReady && (name !== 'foreground-cleanup' || !graceExpired || before.producers.core.state !== 'prepared')) continue;
       if (name === 'wiki-capture' && before.producers.wiki.state === 'absent') continue;
+      // One presence reading per job, taken before the action budget starts; both notification actions read it from the manifest.
+      // An off-record session reads none: both notification actions return at once (endsOffRecord in index.ts). The job flag is
+      // checked too, since the worker environment may not carry OMC_OFF_RECORD.
+      const offRecord = isOffRecordEgress({ sessionId: payload.sessionId }) || before.actions.callback.payload?.offRecord === true;
+      if (!offRecord && (name === 'callback' || name === 'notification') && before.presence === undefined && sessionEndPresenceNeeded(name)) {
+        if (!recordSessionEndPresence(payload.directory, payload.sessionId, nonce, await readSessionEndPresence(deadlineAt))) { exitReason = 'presence-record-failed'; break; }
+      }
       const owned = claimSessionEndAction(payload.directory, payload.sessionId, nonce, name, deadlineAt);
       const action = owned?.actions[name];
       if (!owned || !action || action.status !== 'claimed' || !action.runner) continue;

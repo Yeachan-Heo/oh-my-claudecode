@@ -118,6 +118,14 @@ describe.skipIf(process.platform === 'win32')('provider team wrapper', () => {
     expect(b.omcArgv).toBeNull();
   });
 
+  it('(14c) provider-team refuses OMC_TEAM_PR_FLOW=1 before omc starts, because provider workers cannot push', () => {
+    const f = fixture();
+    const r = f.run({ OMC_TEAM_PR_FLOW: '1' });
+    expect(r.status).toBe(2);
+    expect(r.stderr).toMatch(/OMC_TEAM_PR_FLOW=1 is not supported with provider-team/);
+    expect(r.omcArgv).toBeNull();
+  });
+
   it('(14b) OMC_TEAM_ENGAGED_PANE_RECHECK_MS is 120000 when unset or empty; a value of the caller stays', () => {
     const f = fixture();
     expect(variable(f.run(), 'OMC_TEAM_ENGAGED_PANE_RECHECK_MS')).toBe('OMC_TEAM_ENGAGED_PANE_RECHECK_MS=120000');
@@ -134,6 +142,15 @@ describe.skipIf(process.platform === 'win32')('provider team wrapper', () => {
     const names = variable(r, 'OMC_TEAM_WORKER_ENV_PASSTHROUGH').split('=')[1].split(',');
     for (const name of ['OMC_OTHER', 'OMC_PROVIDER_PROFILES_FILE', 'OMC_PROVIDER_PROFILE', 'OMC_PROVIDER_ROLES']) expect(names, name).toContain(name);
     expect(names.filter((n) => n === 'OMC_PROVIDER_PROFILE').length).toBe(1);
+  });
+
+  it('forwards OMC_KIRO to the panes only when the leader has it, so a Kiro profile loads there', () => {
+    const f = fixture();
+    const on = f.run({ OMC_KIRO: '1' });
+    expect(on.status, on.stderr).toBe(0);
+    expect(variable(on, 'OMC_TEAM_WORKER_ENV_PASSTHROUGH').split('=')[1].split(',')).toContain('OMC_KIRO');
+    const off = f.run({ OMC_KIRO: '' });
+    expect(variable(off, 'OMC_TEAM_WORKER_ENV_PASSTHROUGH').split('=')[1].split(',')).not.toContain('OMC_KIRO');
   });
 
   it('an env key source (apiKey.env) is forwarded to the worker panes by name, so the provider role can read the key; a file key source adds no name', () => {

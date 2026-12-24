@@ -4,7 +4,6 @@ import { chmodSync, mkdtempSync, mkdirSync, readFileSync, readdirSync, rmSync, w
 import { randomUUID } from 'node:crypto';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-// @ts-expect-error Standalone hook runtime source is intentionally JavaScript-only.
 import { publishCacheOccupancy } from '../../scripts/lib/cache-occupancy.mjs';
 
 const SCRIPT_PATH = join(__dirname, '..', '..', 'scripts', 'session-start.mjs');
@@ -968,6 +967,7 @@ describe('session-start.mjs regression #1386', () => {
         USERPROFILE: fakeHome,
         CLAUDE_PLUGIN_ROOT: '',
         OMC_STATE_DIR: '',
+        OMC_HOOK_BACKGROUND_CHILD: '1',
       },
       timeout: 15000,
     }));
@@ -999,6 +999,7 @@ describe('session-start.mjs regression #1386', () => {
         USERPROFILE: fakeHome,
         CLAUDE_PLUGIN_ROOT: '',
         OMC_STATE_DIR: customRoot,
+        OMC_HOOK_BACKGROUND_CHILD: '1',
       },
       timeout: 15000,
     }));
@@ -1026,6 +1027,7 @@ describe('session-start.mjs regression #1386', () => {
         CLAUDE_PLUGIN_ROOT: pluginRoot,
         OMC_SESSION_OWNER_PID: String(process.pid),
         OMC_STATE_DIR: '',
+        OMC_HOOK_BACKGROUND_CHILD: '1',
         OMC_TEST_TOOL_FAILURE_STABILIZATION_MS: '0',
         NODE_ENV: 'test',
       },

@@ -23,7 +23,7 @@ describe.skipIf(process.platform === 'win32')('clients of a running local proxy'
     tmp = makeTmp('provider-proxy-client-');
     // Fake `claude`: argv as JSON and the value of ANTHROPIC_AUTH_TOKEN.
     claude = join(tmp.dir, 'fake-claude');
-    writeFileSync(claude, `#!${process.execPath}\nconst fs = require('node:fs');\nfs.writeFileSync(process.env.HOME + '/fake.argv', JSON.stringify(process.argv.slice(2)));\nif (process.env.ANTHROPIC_AUTH_TOKEN) fs.writeFileSync(process.env.HOME + '/fake.auth', process.env.ANTHROPIC_AUTH_TOKEN);\n`, { mode: 0o755 });
+    writeFileSync(claude, `#!${process.execPath}\nconst fs = require('node:fs');\nfs.writeFileSync(process.env.HOME + '/fake.argv', JSON.stringify(process.argv.slice(2))); const i = process.argv.lastIndexOf('--settings'); if (i >= 0) { const v = process.argv[i + 1]; if (v.trimStart().startsWith('{')) fs.writeFileSync(process.env.HOME + '/fake.settings.json', v); else fs.copyFileSync(v, process.env.HOME + '/fake.settings.json'); }\nif (process.env.ANTHROPIC_AUTH_TOKEN) fs.writeFileSync(process.env.HOME + '/fake.auth', process.env.ANTHROPIC_AUTH_TOKEN);\n`, { mode: 0o755 });
     chmodSync(claude, 0o755);
     const dir = join(tmp.dir, `f${++counter}`);
     mkdirSync(join(dir, 'home'), { recursive: true });
@@ -39,14 +39,15 @@ describe.skipIf(process.platform === 'win32')('clients of a running local proxy'
 
   const settingsFile = () => { const f = join(fx.dir, 'lane.json'); writeFileSync(f, '{}\n', { mode: 0o600 }); return f; };
   const start = (script, args, extra = {}) => {
-    for (const name of ['fake.argv', 'fake.auth']) { try { unlinkSync(join(fx.env.HOME, name)); } catch { /* absent */ } }
+    for (const name of ['fake.argv', 'fake.auth', 'fake.settings.json']) { try { unlinkSync(join(fx.env.HOME, name)); } catch { /* absent */ } }
     const env = { ...fx.env, OMC_PROVIDER_CLAUDE_BIN: claude, ...extra };
     for (const key of Object.keys(env)) if (env[key] === undefined) delete env[key];
     const r = spawnSync(process.execPath, [join(SCRIPTS, script), ...args], { encoding: 'utf8', env });
     const read = (n) => { try { return readFileSync(join(fx.env.HOME, n), 'utf8'); } catch { return null; } };
     return { ...r, argv: read('fake.argv') && JSON.parse(read('fake.argv')), auth: read('fake.auth') };
   };
-  const settingsOf = (r) => JSON.parse(readFileSync(r.argv[r.argv.lastIndexOf('--settings') + 1], 'utf8'));
+  // The settings copy of the start is the fake claude's copy in the home: the wrapper removes its own copy when a start ends.
+  const settingsOf = (r) => (r.argv ? JSON.parse(readFileSync(join(fx.env.HOME, 'fake.settings.json'), 'utf8')) : null);
   const TEAM = { OMC_TEAM_WORKER: 'team-a/worker-1', OMC_TEAM_NAME: 'team-a', OMC_TEAM_ROLE: 'executor' };
 
   it('(9) the launcher next to a running proxy: base URL = the proxy, token = the client token (not the key); the test pair wins over the proxy', () => {

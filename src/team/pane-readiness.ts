@@ -1,4 +1,5 @@
 import type { CliAgentType } from './model-contract.js';
+import { isBuiltinAgentType, type BuiltinAgentType } from './providers.js';
 
 export type PaneTrustPromptKind =
   | 'directory'
@@ -81,7 +82,7 @@ const SHARED_PATTERNS = {
   startupActivity: null,
 } as const satisfies ProviderPanePatterns;
 
-export const PANE_PATTERNS: Readonly<Record<CliAgentType, ProviderPanePatterns>> = {
+export const PANE_PATTERNS: Readonly<Record<BuiltinAgentType, ProviderPanePatterns>> = {
   claude: {
     ...SHARED_PATTERNS,
     trustKinds: ['claude_directory', ...SHARED_PATTERNS.trustKinds],
@@ -118,12 +119,12 @@ const UNKNOWN_PROVIDER_PATTERNS: ProviderPanePatterns = {
   ],
 };
 
-// A provider name outside the table, such as one cast from stored team state,
-// gets the shared patterns, which is how the checks read it before the table:
-// only the shared trust dialogs, busy markers and prompt.
+// A provider name outside the table, such as a registered custom provider or one
+// cast from stored team state, gets the shared patterns: only the shared trust
+// dialogs, busy markers and prompt.
 function patternsFor(provider: CliAgentType | undefined): ProviderPanePatterns {
   if (provider === undefined) return UNKNOWN_PROVIDER_PATTERNS;
-  return Object.hasOwn(PANE_PATTERNS, provider) ? PANE_PATTERNS[provider] : SHARED_PATTERNS;
+  return isBuiltinAgentType(provider) ? PANE_PATTERNS[provider] : SHARED_PATTERNS;
 }
 
 function paneLines(captured: string): string[] {
@@ -502,7 +503,10 @@ export function claudeDialogFocus(
   const yes = no >= 0 ? lines[no + 1] ?? '' : '';
   if (!/^\s*(?:❯\s*)?Yes,\s*(?:proceed|I trust this folder)\b/i.test(yes)) return null;
   if (lines.slice(no + 2).some((line) => patternsFor('claude').idlePromptLine.test(line))) return 'stale';
-  return /^\s*❯/.test(yes) ? 'second' : 'first';
+  const noFocused = /^\s*❯/.test(lines[no] ?? '');
+  const yesFocused = /^\s*❯/.test(yes);
+  if (noFocused === yesFocused) return null;
+  return yesFocused ? 'second' : 'first';
 }
 
 export function paneHasTrustPrompt(
