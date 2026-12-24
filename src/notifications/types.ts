@@ -348,7 +348,9 @@ export interface XReplyConfig {
 /** A chat route: messages in a listed chat that are not replies go to its pane or session. */
 export interface ReplyRoute {
   platform: string;
-  /** Telegram chat id, Discord channel id or Slack channel id */
+  /** Feishu/Lark only: the app whose chat this route reads; one enabled route per app and chat */
+  appId?: string;
+  /** Telegram chat id, Discord channel id, Slack channel id or Feishu chat id */
   chat: string;
   /** Telegram forum topic, Discord thread or Slack thread id */
   thread?: string;

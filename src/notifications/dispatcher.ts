@@ -45,6 +45,9 @@ import {
 } from "./feishu.js";
 import { cachedPresenceSensor, defaultPresenceSensor, handoffAllows } from "./platforms/handoff.js";
 import { isAdapterActivated, platformAdapters } from "./platforms/registry.js";
+import { sendApprovalCard } from "./lark-cards.js";
+import { larkProviderEnabled } from "./lark-profiles.js";
+import { getGlobalOmcStateRoot } from "../utils/paths.js";
 
 /** Per-request timeout for individual platform sends */
 const SEND_TIMEOUT_MS = 10_000;
@@ -1045,6 +1048,28 @@ export async function sendFeishu(
       domain,
       now: Date.now(),
     });
+    // An approval gate is a card with two buttons; the click decides it (lark-cards.ts). Only the card consumer reads the
+    // clicks, and it runs with OMC_FEISHU_CONSUME=1; without a listed operator no button could be pressed. Otherwise the
+    // gate goes out as text.
+    const operators = config.authorizedOpenIds ?? [];
+    const clicksRead = larkProviderEnabled(process.env) && process.env.OMC_FEISHU_CONSUME === "1";
+    if (payload.approval && operators.length > 0 && clicksRead) {
+      const messageId = await sendApprovalCard({
+        // The click is read by the reply daemon, which runs in another directory: both use the global state root
+        stateDir: getGlobalOmcStateRoot(),
+        domain,
+        token,
+        appId,
+        chatId,
+        operators,
+        approvalRef: payload.approval,
+        title: "Approval requested",
+        summary: payload.message,
+        mention: config.mention,
+        nowMs: Date.now(),
+      });
+      return { platform: "feishu", success: true, messageId };
+    }
     const text = config.mention
       ? `${config.mention} ${payload.message}`
       : payload.message;
