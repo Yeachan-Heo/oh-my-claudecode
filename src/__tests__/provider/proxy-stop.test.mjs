@@ -40,6 +40,12 @@ function startHealthServer(port) {
   return spawn(process.execPath, ['-e', script, 'provider-proxy', '_serve', String(port)], { stdio: ['ignore', 'pipe', 'ignore'] });
 }
 
+// A real process that answers GET /health with the given `settings` string.
+function startSettingsServer(port, settings) {
+  const script = "require('node:http').createServer((q, r) => { r.setHeader('content-type', 'application/json'); r.end(JSON.stringify({ settings: process.argv[4], limit: 4 })); }).listen(Number(process.argv[3]), '127.0.0.1', () => process.stdout.write('ready\\n'));";
+  return spawn(process.execPath, ['-e', script, 'provider-proxy', '_serve', String(port), settings], { stdio: ['ignore', 'pipe', 'ignore'] });
+}
+
 function freePort() {
   return new Promise((done) => {
     const probe = createServer();
@@ -211,6 +217,44 @@ describe.skipIf(process.platform === 'win32')('provider proxy: stop keeps a serv
       expect(out.stdout).not.toContain('already running');
       expect(out.stdout).not.toContain('started');
       expect(STATE_FILES.every((name) => existsSync(join(dir, name)))).toBe(true);
+    } finally {
+      server.kill('SIGKILL');
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }, 30000);
+
+  it('start: a server whose settings report no request values is the same server for a profile with default values', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'proxy-start-no-values-'));
+    const port = await freePort();
+    const tier = (id) => [id, 'anthropic'];
+    const router = { enabled: false, module: null, virtualModels: [], timeoutMs: null };
+    const server = startSettingsServer(port, JSON.stringify({ models: [tier('acme-large'), tier('acme-large'), tier('acme-small')], fallback: null, router }));
+    try {
+      await new Promise((done) => server.stdout.once('data', done));
+      writeState(dir, server.pid, port);
+      answerSignalsTo(server.pid, () => { throw errorWithCode('EPERM'); });
+      const out = captureOutput();
+      const opts = {
+        stateDir: dir,
+        upstream: { target: OWN_TARGET },
+        profile: {
+          models: { opus: { id: 'acme-large' }, sonnet: { id: 'acme-large' }, haiku: { id: 'acme-small' } },
+          router, extraHeaders: {}, extraBody: {}, sessionAffinityHeader: null, accounts: [{ id: 'default', key: {} }],
+        },
+        keySources: { env: 'PROXY_STOP_TEST_KEY' },
+        patternSources: [],
+        hostCheck: true,
+        clientToken: 'none',
+      };
+
+      spawnGuard.refuse = true;
+      try {
+        expect(await commandStart(opts, { PROXY_STOP_TEST_KEY: 'test-key' })).toBe(0);
+      } finally {
+        spawnGuard.refuse = false;
+      }
+      expect(out.stdout).toContain(`already running pid=${server.pid}`);
+      expect(out.stderr).not.toContain('provider-proxy:');
     } finally {
       server.kill('SIGKILL');
       rmSync(dir, { recursive: true, force: true });

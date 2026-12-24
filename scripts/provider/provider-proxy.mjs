@@ -2655,7 +2655,8 @@ export async function commandStart(opts, env) {
       process.stderr.write(`provider-proxy: pid=${state.pid} runs ${what}; it is kept, because stopping it would cut the sessions that use it. Run stop and then start to apply the profile\n`);
     }
     if (health && (health.values ?? '') !== valuesOf(opts)) return replaceServer(state, 'other request values');
-    const runningFallback = health?.fallbackValues ?? null;
+    // A server that does not report the digest counts as one with default values when its settings name a fallback profile.
+    const runningFallback = health?.fallbackValues ?? (health && parsedSettingsOf(health)?.fallback ? '' : null);
     const wantedFallback = fallbackValuesOf(opts);
     if (health && runningFallback !== null && wantedFallback !== null && runningFallback !== wantedFallback) {
       return replaceServer(state, 'other request values of the fallback profile');
