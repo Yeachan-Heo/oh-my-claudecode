@@ -20,6 +20,7 @@ import { computerUseEnabled } from './lib/computer-use.mjs';
 import { computerFailureNote } from './computer-observe.mjs';
 import { blockedErrorHint } from './lib/page-recovery-hint.mjs';
 import { loadSecretLiterals, maskedCallData } from './lib/secret-literals.mjs';
+import { unwrapSecretProxy } from './lib/secret-substitute.mjs';
 
 // ============================================================================
 // Session ID resolution (mirrors src/lib/session-id.ts — inlined for .mjs)
@@ -473,11 +474,13 @@ async function main() {
     const isInterrupt = data.is_interrupt || false;
     const directory = data.cwd || data.directory || process.cwd();
 
-    // Opt-in TDD guard (OMC_TDD_GUARD): a failed Bash command still wrote the files it names, so a test file it wrote is a test edit, and a
-    // failed test command is a red run. A background task keeps its mapping until its TaskOutput result is recorded. A user interrupt is neither.
+    // Opt-in TDD guard (OMC_TDD_GUARD): a failed Bash command still wrote the files it names, so a test file it wrote is a test edit as a Write
+    // does (post-tool-verifier.mjs records the same for a successful call), and a failed test command is a red run. A background task keeps
+    // its mapping until its TaskOutput result is recorded. A user interrupt is neither.
     if (!isInterrupt && (toolName === 'Bash' || toolName === 'TaskOutput') && tddStateOn(process.env)) {
       try {
-        const command = typeof toolInput?.command === 'string' ? toolInput.command : '';
+        // Under `omc secret proxy ... -- bash -c '<command>'` the writes and the test are the inner command's, as in post-tool-verifier.mjs.
+        const command = unwrapSecretProxy(typeof toolInput?.command === 'string' ? toolInput.command : '');
         const edit = toolName === 'Bash' ? tddFieldsOfBashWrite(command, directory, readTddRules(await resolveTddRulesRoot(directory)).rules) : [];
         const fields = toolName === 'Bash' && isBashTestExecutionFailure(error, command) ? tddFieldsOfBash(command, { failed: true, output: error }) : [];
         if (edit.length > 0 || fields.length > 0) {
