@@ -21,6 +21,7 @@ const DISABLE_TOOLS_GROUP_MAP = {
   'deepinit-manifest': 'deepinit',
   'wiki': 'wiki',
   'task-list': 'task-list',
+  'stuck-report': 'stuck-report',
   'agent-result': 'agent-result',
   'repo-map': 'repo-map',
   'agent': 'agent',

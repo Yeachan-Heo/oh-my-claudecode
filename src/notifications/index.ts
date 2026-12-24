@@ -289,6 +289,10 @@ export async function notify(
     if (!config || !isEventEnabled(config, event)) {
       return null;
     }
+    // agent-stuck is sent only when its entry is explicitly enabled in the profile selected above (a missing entry is not enough).
+    if (event === "agent-stuck" && config.events?.["agent-stuck"]?.enabled !== true) {
+      return null;
+    }
 
     // Verbosity filter (second gate after isEventEnabled).  An explicitly
     // enabled ask-user-question event is user intent to surface an interactive
@@ -356,6 +360,10 @@ export async function notify(
       incompleteTasks: data.incompleteTasks,
       agentName: data.agentName,
       agentType: data.agentType,
+      // The detail is text written by the agent and leaves the machine: redact it like the other texts.
+      stuckReport: data.stuckReport
+        ? { category: data.stuckReport.category, detail: redactTokens(data.stuckReport.detail) }
+        : undefined,
       replyChannel: data.replyChannel ?? process.env.OPENCLAW_REPLY_CHANNEL ?? undefined,
       replyTarget: data.replyTarget ?? process.env.OPENCLAW_REPLY_TARGET ?? undefined,
       replyThread: data.replyThread ?? process.env.OPENCLAW_REPLY_THREAD ?? undefined,
