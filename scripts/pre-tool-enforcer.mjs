@@ -2853,6 +2853,11 @@ function isDevFileCall(toolName) {
   return ['Write', 'Edit', 'MultiEdit', 'NotebookEdit'].includes(toolName);
 }
 
+// The calls whose command text the shell guards read: Bash, and Monitor when it carries a command string (a Monitor without one has no text to read).
+function isShellCommandCall(toolName, toolInput) {
+  return toolName === 'Bash' || (toolName === 'Monitor' && typeof toolInput?.command === 'string');
+}
+
 // Warnings of the opt-in shell checks (OMC_SHELL_CHECKS=1) ride on whatever output the hook emits, unless it denies.
 let shellCheckContext = '';
 function withShellCheckContext(output) {
@@ -4015,7 +4020,7 @@ async function main() {
     }
 
     // Opt-in session guard (OMC_SESSION_GUARD=1, lib/session-guard.mjs): a session with a state set by session-guard-cli.mjs.
-    // A frozen directory refuses the write tools outside it here. The careful mode asks before a destructive Bash command, further
+    // A frozen directory refuses the write tools outside it here. The careful mode asks before a destructive Bash or Monitor command, further
     // down, after the guards that may refuse the call, so their deny always wins over the ask. Without a state nothing here applies.
     const sessionGuard = process.env.OMC_SESSION_GUARD === '1' && sessionId ? await readGuardState(guardOmcRoot(), sessionId) : null;
     if (sessionGuard) {
@@ -4142,8 +4147,8 @@ async function main() {
       return;
     }
     // Opt-in root search guard (OMC_ROOT_SEARCH_GUARD=1): refuses recursive searches of the filesystem root and of the home directory
-    // in Grep, Glob and Bash calls. Fail-open: any error here leaves the hook behaving as without the guard.
-    if (process.env.OMC_ROOT_SEARCH_GUARD === '1' && (toolName === 'Grep' || toolName === 'Glob' || toolName === 'Bash')) {
+    // in Grep, Glob and Bash calls, and in Monitor calls that carry a command. Fail-open: any error here leaves the hook behaving as without the guard.
+    if (process.env.OMC_ROOT_SEARCH_GUARD === '1' && (toolName === 'Grep' || toolName === 'Glob' || isShellCommandCall(toolName, data.tool_input ?? data.toolInput))) {
       try {
         const { rootSearchTarget } = await import('./lib/root-search.mjs');
         const rootHit = rootSearchTarget(toolName, data.tool_input ?? data.toolInput, {
@@ -4163,9 +4168,9 @@ async function main() {
       } catch { /* fail-open */ }
     }
 
-    // Opt-in shell checks (OMC_SHELL_CHECKS=1) for Bash and PowerShell commands, and for the file writers whose path field
+    // Opt-in shell checks (OMC_SHELL_CHECKS=1) for Bash, Monitor (with a command) and PowerShell commands, and for the file writers whose path field
     // shows /dev. Fail-open: any error here leaves the hook behaving as without the checks.
-    if (process.env.OMC_SHELL_CHECKS === '1' && (toolName === 'Bash' || toolName === 'PowerShell' || isDevFileCall(toolName))) {
+    if (process.env.OMC_SHELL_CHECKS === '1' && (isShellCommandCall(toolName, data.tool_input ?? data.toolInput) || toolName === 'PowerShell' || isDevFileCall(toolName))) {
       try {
         const { runShellChecks } = await import('./lib/shell-checks.mjs');
         const verdict = runShellChecks(toolName, data, { logDir: join(stateDir, 'shell-checks') });
@@ -4720,9 +4725,9 @@ async function main() {
     }
     message = combineHookMessages(delegationHint, slopWarning, message);
 
-    // Opt-in session guard, careful mode: asks before a destructive Bash command. It comes after every guard above that can refuse the
+    // Opt-in session guard, careful mode: asks before a destructive Bash or Monitor command. It comes after every guard above that can refuse the
     // call, so their deny wins, and before the Bash rewrites, which see the command as the user wrote it.
-    if (sessionGuard?.careful && toolName === 'Bash') {
+    if (sessionGuard?.careful && isShellCommandCall(toolName, bashInput)) {
       const label = carefulLabel(bashCommand);
       if (label) {
         emitPreToolUseOutput({
