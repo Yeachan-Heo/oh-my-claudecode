@@ -1026,6 +1026,10 @@
       "class": "internal"
     },
     {
+      "name": "OMC_MCP_SDK",
+      "class": "public"
+    },
+    {
       "name": "OMC_MEDIA_DEADLINE_MS",
       "class": "public"
     },

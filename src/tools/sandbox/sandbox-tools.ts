@@ -175,6 +175,8 @@ async function runAndAnswer(language: SandboxLanguage, code: string, intent: str
   }
   if (result.timedOut) return reply(`sandbox_run: timed out after ${RUN_TIMEOUT_MS / 1000} s`, true);
 
+  // The stored secret literals are masked in the output before it is answered, kept or hashed.
+  const kept = maskStoredSecretsIn(fullText(result), secrets.literals);
   const status = result.exitCode === 0 ? '' : `[exit ${result.exitCode ?? 'signal'}]`;
   // The stored secret literals are masked in the output before it is answered, kept or hashed, short or large.
   const kept = maskStoredSecretsIn(fullText(result), secrets.literals);
