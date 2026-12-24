@@ -2208,6 +2208,9 @@ async function processPersistentMode(input: HookInput): Promise<HookOutput> {
     transcriptPath: (input as Record<string, unknown>).transcriptPath as
       | string
       | undefined,
+    stop_hook_active: (input as Record<string, unknown>).stop_hook_active as
+      | boolean
+      | undefined,
   };
 
   const result = await checkPersistentModes(sessionId, directory, stopContext);
