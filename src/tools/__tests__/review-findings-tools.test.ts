@@ -275,7 +275,7 @@ describe('report_findings', () => {
 
   it('tells the review skill to report the findings with the tool', () => {
     const sentence =
-      'If the `report_findings` tool is available, call it with the final findings (and again with outcomes after fixes); a failed call is reported and never changes the review. After a /clear, pass the `session` argument when the current session id is known: without it the call saves under the id the server started in, and the reply names that id.';
+      'If the `report_findings` tool is available, call it with the final findings (and again with outcomes after fixes); a failed call is reported and never changes the review. Pass `headSha` with the full 40-character SHA of the commit reviewed (for a pull request, its head, as `git rev-parse HEAD` of that checkout gives it): `omc review submit` refuses a review that names another head, so after a new push repeat the review. After a /clear, pass the `session` argument when the current session id is known: without it the call saves under the id the server started in, and the reply names that id.';
     expect(readFileSync(new URL('../../../skills/review/SKILL.md', import.meta.url), 'utf8')).toContain(sentence);
   });
 
@@ -285,6 +285,21 @@ describe('report_findings', () => {
     expect(existsSync(join(reviewsDir, 'sess-1.json'))).toBe(false);
     const refused = await call({ findings: [lib], session: '../evil' });
     expect(refused.isError).toBe(true);
+  });
+
+  it('stores the head SHA that the review names in lower case, and refuses a value that is not a full SHA', async () => {
+    const ok = await call({ findings: [lib], headSha: 'A'.repeat(40) });
+    expect(ok.isError).toBeUndefined();
+    expect((JSON.parse(readFileSync(join(reviewsDir, 'sess-1.json'), 'utf8')) as { headSha?: string }).headSha).toBe('a'.repeat(40));
+
+    const refused = await call({ findings: [lib], headSha: 'abc123' });
+    expect(refused.isError).toBe(true);
+    expect((JSON.parse(readFileSync(join(reviewsDir, 'sess-1.json'), 'utf8')) as { headSha?: string }).headSha).toBe('a'.repeat(40));
+  });
+
+  it('stores no head SHA when the call names none', async () => {
+    await call({ findings: [lib] });
+    expect((JSON.parse(readFileSync(join(reviewsDir, 'sess-1.json'), 'utf8')) as { headSha?: string }).headSha).toBeUndefined();
   });
 
   it('says in the reply when it saved under the server start id, so a reviewer after /clear can pass session', async () => {

@@ -44,6 +44,8 @@ import { conflictTools } from './conflict-tools.js';
 import { jqTools } from './jq-tools.js';
 import { reportFindingsTool } from './review-findings-tools.js';
 import { secretTools } from './secret-tools.js';
+import { testReportTools } from './test-report-tools.js';
+import { buildWebSearchTools } from './web-search-tools.js';
 import { researchCompleteTool, researchExecTool, researchStartTool } from './research-notebook-tools.js';
 import { imageTools } from './image/tool.js';
 import { ttsTools } from './tts/tool.js';

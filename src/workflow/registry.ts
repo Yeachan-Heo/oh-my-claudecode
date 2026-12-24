@@ -274,10 +274,12 @@ const SKILL_ENTRIES: readonly WorkflowEntry[] = [
   entry({ name: 'team-report', kind: 'skill', decision: 'keep', riskClass: 'secrets-privacy', owner: REGISTRY_OWNER, notes: 'Manual-only team activity report: counts from gh and an optional Discord channel, summary written from counts; reads the notification bot token.' }),
   entry({ name: 'owner-goals', kind: 'skill', decision: 'keep', riskClass: 'advisory', owner: REGISTRY_OWNER, notes: 'Manual goal map and request ledger built from the prompts the owner typed; transcripts are read only on request (idea credit: claude-mem).' }),
   entry({ name: 'whats-new', kind: 'skill', decision: 'keep', riskClass: 'advisory', owner: REGISTRY_OWNER, notes: 'Opt-in consent for switches that wait for a decision; writes only the switch the user accepts.' }),
+  entry({ name: 'project-journey', kind: 'skill', decision: 'keep', riskClass: 'advisory', owner: REGISTRY_OWNER, notes: 'Manual project history report, weekly chapters and local year review from commits and owner sessions; transcripts are read only on request (idea credit: claude-mem).' }),
   entry({ name: 'repo-recap', kind: 'skill', decision: 'keep', riskClass: 'advisory', owner: REGISTRY_OWNER, notes: 'Opt-in read-only repository recap over gh; explicit invocation only (rules ported from rtk, Apache-2.0).' }),
   entry({ name: 'fix-ci', kind: 'skill', decision: 'keep', riskClass: 'advisory', owner: REGISTRY_OWNER, notes: 'Opt-in CI failure triage: real/flaky/environmental before any fix (idea credit: pstack).' }),
   entry({ name: 'fix-merge-conflicts', kind: 'skill', decision: 'keep', riskClass: 'advisory', owner: REGISTRY_OWNER, notes: 'Opt-in both-intent-preserving conflict resolution (idea credit: pstack); no force-push to shared branches.' }),
   entry({ name: 'get-pr-comments', kind: 'skill', decision: 'keep', riskClass: 'advisory', owner: REGISTRY_OWNER, notes: 'Opt-in review-thread dedupe and fix/dismiss/ask triage (idea credit: pstack); reports, never edits.' }),
+  entry({ name: 'pr-reviewers', kind: 'skill', decision: 'keep', riskClass: 'advisory', owner: REGISTRY_OWNER, notes: 'Manual reviewer ranking and request behind OMC_PR_REVIEWERS=1 (rules credit: loopx, Apache-2.0); a request is written only with --execute after the user agrees.' }),
   entry({ name: 'api-design', kind: 'skill', decision: 'keep', riskClass: 'advisory', owner: REGISTRY_OWNER, notes: 'Opt-in API review lens (ported from cline, Apache-2.0); lists violations by section, never edits.' }),
   entry({ name: 'string-review', kind: 'skill', decision: 'keep', riskClass: 'advisory', owner: REGISTRY_OWNER, notes: 'Opt-in user-facing string review (ported from gemini-cli, Apache-2.0); suggests changes, never edits without approval.' }),
   entry({ name: 'debate', kind: 'skill', decision: 'keep', riskClass: 'advisory', owner: REGISTRY_OWNER, notes: 'Opt-in multi-model debate with read-only seats, verdict tally and panel-independence checks (idea credit: claude-octopus); reports, never applies a verdict.' }),
@@ -349,6 +351,7 @@ const SKILL_ENTRIES: readonly WorkflowEntry[] = [
   entry({ name: 'mcp-call', kind: 'skill', decision: 'keep', riskClass: 'advisory', owner: REGISTRY_OWNER, notes: 'Manual MCP call skill: calls server tools through omc mcp from the shell; never registers a server; mcporter only for OAuth, a daemon or code generation.' }),
   entry({ name: 'streamdeck-cmux', kind: 'skill', decision: 'keep', riskClass: 'advisory', owner: REGISTRY_OWNER, notes: 'Manual Stream Deck operator skill for interactive cmux sessions; answers through omc deck only.' }),
   entry({ name: 'plan-attest', kind: 'skill', decision: 'keep', riskClass: 'advisory', owner: REGISTRY_OWNER, notes: 'Records a local hash of an approved plan; the hash is not a human approval.' }),
+  entry({ name: 'test-failures', kind: 'skill', decision: 'keep', riskClass: 'advisory', owner: REGISTRY_OWNER, notes: 'Manual-only guide to the testreport tools (OMC_ENABLE_TOOLS=testreport); reads reports, never runs tests.' }),
 ];
 
 // ---------------------------------------------------------------------------

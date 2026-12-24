@@ -182,6 +182,10 @@
       "class": "public"
     },
     {
+      "name": "OMC_CI_EVIDENCE",
+      "class": "public"
+    },
+    {
       "name": "OMC_CLAUDE_CONFIG_DIR",
       "class": "public"
     },
@@ -415,6 +419,10 @@
     },
     {
       "name": "OMC_EMBED_URL",
+      "class": "public"
+    },
+    {
+      "name": "OMC_ENABLE_REVIEW_SUBMIT",
       "class": "public"
     },
     {
@@ -706,6 +714,10 @@
       "class": "public"
     },
     {
+      "name": "OMC_JEV_ENDPOINT",
+      "class": "public"
+    },
+    {
       "name": "OMC_JEV_EXCERPT_CHARS",
       "class": "public"
     },
@@ -731,6 +743,10 @@
     },
     {
       "name": "OMC_JEV_MAX_RPM",
+      "class": "public"
+    },
+    {
+      "name": "OMC_JEV_MODEL",
       "class": "public"
     },
     {
@@ -1074,6 +1090,10 @@
       "class": "public"
     },
     {
+      "name": "OMC_POLICY_SESSION_CHECK",
+      "class": "internal"
+    },
+    {
       "name": "OMC_PRECOMPACT_MODES",
       "class": "public"
     },
@@ -1115,6 +1135,10 @@
     },
     {
       "name": "OMC_PRESERVE_MAX_BYTES",
+      "class": "public"
+    },
+    {
+      "name": "OMC_PRIVATE_TAGS",
       "class": "public"
     },
     {
@@ -1162,12 +1186,24 @@
       "class": "internal"
     },
     {
+      "name": "OMC_RALPH_LOOP",
+      "class": "public"
+    },
+    {
+      "name": "OMC_RALPH_LOOP_SESSION_TIMEOUT_SECONDS",
+      "class": "internal"
+    },
+    {
       "name": "OMC_RALPH_VERIFY_REUSE",
       "class": "internal"
     },
     {
       "name": "OMC_RALPH_VERIFY_TIMEOUT_SECONDS",
       "class": "internal"
+    },
+    {
+      "name": "OMC_RALPH_WORKER_MODEL",
+      "class": "public"
     },
     {
       "name": "OMC_RALPLAN_INTENT",
@@ -1324,6 +1360,10 @@
     {
       "name": "OMC_SANDBOX_MODE",
       "class": "internal"
+    },
+    {
+      "name": "OMC_SECRETS_HELPER",
+      "class": "public"
     },
     {
       "name": "OMC_SECRETS_PROBE",

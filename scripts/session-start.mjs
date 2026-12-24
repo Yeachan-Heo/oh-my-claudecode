@@ -24,6 +24,7 @@ import { isModelOverlayEnabled, prepareOverlay, recordsSessionModel, resolveSess
 import { clearReadDedupSession, readDedupEnabled } from './lib/read-dedup.mjs';
 import { quotaHorizonNote } from './lib/quota-horizon.mjs';
 import { offRecordMarkedSync } from './lib/off-record-gate.mjs';
+import { ensureBaseline, hookIntegrityMode, integrityStateDir } from './lib/hook-integrity.mjs';
 import { repoMapStartBudgetChars, repoMapStartEnabled, repoMapStartTokens } from './lib/repo-map-config.mjs';
 import {
   orderStableFirst,
@@ -1915,6 +1916,21 @@ async function jevRetiredIntentAtSessionStart() {
 }
 
 /**
+ * Policy drift notice (dist/policy/session-drift.js). Loaded only when OMC_POLICY_SESSION_CHECK is 1: the notice names a
+ * configuration that differs from the accepted policy state. It goes to the user (systemMessage), not to the model.
+ * Any failure leaves session start unchanged.
+ */
+async function policyDriftAtSessionStart(directory) {
+  if (process.env.OMC_POLICY_SESSION_CHECK !== '1') return null;
+  try {
+    const { policyDriftNotice } = await import(pathToFileURL(join(__dirname, '..', 'dist', 'policy', 'session-drift.js')).href);
+    return policyDriftNotice(directory);
+  } catch {
+    return null;
+  }
+}
+
+/**
  * Jev delivery guard (scripts/lib/jev-delivery-guard.mjs). Loaded only when OMC_JEV_GUARD is 1 or
  * true; records the session's baseline and returns a message when the pre-tool-enforcer timeout is
  * too short for Jev. Any failure leaves session start unchanged.
@@ -2357,6 +2373,11 @@ async function main() {
         // Retention is advisory: session start goes on.
       }
     }
+    // Hook integrity (OMC_HOOK_INTEGRITY): store the baseline of this plugin version when none exists or the version changed. The baseline
+    // lives in integrityStateDir() (OMC_STATE_DIR, else ~/.omc), so it does not depend on the project.
+    if (hookIntegrityMode(process.env)) {
+      try { ensureBaseline(dirname(__dirname), integrityStateDir()); } catch { /* fail-open: a missing baseline is reported by verify */ }
+    }
     const isStable = startStableFirstPredicate(omcRoot);
     await purgeLegacyToolFailureState(omcRoot);
     deferToolFailureCleanupStabilization(omcRoot);
@@ -2474,6 +2495,10 @@ async function main() {
     if (guardMessage) userMessages.push(cleanBlock(guardMessage));
     const retiredIntent = await jevRetiredIntentAtSessionStart();
     if (retiredIntent) userMessages.push(retiredIntent);
+    // Policy drift notice (OMC_POLICY_SESSION_CHECK=1): the configuration differs from the accepted policy state.
+    const policyDrift = await policyDriftAtSessionStart(directory);
+    if (policyDrift) userMessages.push(policyDrift);
+
     const retiredPreflight = retiredAgentPreflightNotice();
     if (retiredPreflight) userMessages.push(retiredPreflight);
 

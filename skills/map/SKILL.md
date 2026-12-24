@@ -105,6 +105,7 @@ Read the selected recipe before following it. Report its named unavailable-host 
 | The period's authored work needs summarizing | `what-did-i-get-done` |
 | Reference pages need their pattern and structure taken apart | `content-anatomy` (manual: `/oh-my-claudecode:content-anatomy`) |
 | The owner's own asks across sessions need a goal map or a request progress ledger | `owner-goals` (manual: `/oh-my-claudecode:owner-goals`) |
+| The project's history needs a narrative report, weekly chapters or a local year review | `project-journey` (manual: `/oh-my-claudecode:project-journey`) |
 | A queue must land as one stacked PR chain | `stacked-delivery`; watch state: `babysit` |
 | A measured target needs climbing over multiple rounds | `hillclimb` |
 | A hook must be written or its misfire debugged | `hook-author` — run `/oh-my-claudecode:hook-author` manually |

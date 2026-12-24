@@ -64,6 +64,9 @@ describe('group names', () => {
     expect(OPT_IN_GROUPS).toContain('code');
     expect(OPT_IN_GROUPS).toContain('review');
     expect(OPT_IN_GROUPS).toContain('secrets');
+    expect(OPT_IN_GROUPS).toContain('testreport');
+    expect(OPT_IN_GROUPS).toContain('web');
+    expect(OPT_IN_GROUPS).toContain('jq');
     expect(OPT_IN_GROUPS).toContain('info');
     expect(OPT_IN_GROUPS).toContain('jq');
     expect(OPT_IN_GROUPS).toContain('acp');

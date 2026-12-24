@@ -2119,20 +2119,22 @@ The standalone server sends one instructions line, `Opt-in tool groups on: sqlit
 | `jq` | `jq_query` |
 | `custom` | the tools of the [custom tool directories](#custom-tools) (standalone server only) |
 | `document` | `document_read` |
-| `testreport` | `test_report_import`, `test_report_query` |
-| `web` | `web_search` |
 | `tts` | `tts` |
 | `code` | `code_search`, `code_enclosing`, `code_callers`, `code_callees`, `code_impact`, `code_tests_for`, `code_test_gate`, `code_history`, `code_diagram` |
 | `review` | `report_findings` |
 | `secrets` | `secret_request`, `secret_list`, `secret_delete` |
 | `media` | `video_generate`, `music_generate` (only with a configured provider) |
 | `meetings` | `meetings` (also needs `OMC_MEETINGS=1`) |
+| `testreport` | `test_report_import`, `test_report_query` |
+| `web` | `web_search` |
 
 ### Review findings (`review`)
 
 #### `report_findings`
 
 Saves the findings of a code review in this session as typed data; the review verdict comes from the saved findings. The file belongs to the session: a later call replaces the whole list. The tool saves under the session id the server started in, which `/clear` does not change. After a `/clear`, pass `session` with the current session id; without it the reply names the id it saved under.
+
+Pass `headSha`, the full 40-character SHA of the reviewed commit (the pull request head for a pull request review). It is optional for saving; `omc review submit` publishes only a review that names the current head, and refuses one that names none or another.
 
 ```
 report_findings(findings=[{severity: "HIGH", confidence: "HIGH", file: "src/auth.ts", line: 42, summary: "Token is not checked.", failureScenario: "A request without a token reaches the handler."}])
@@ -2238,10 +2240,10 @@ export OMC_DISABLE_TOOLS="lsp,python-repl,project-memory"
 | `wiki` | all `wiki_*` tools |
 | `task-list` | `task_list` |
 | `agent-result` | `agent_result` |
-| `memory-directives` | `project_memory_remove_directive`, the opt-in group of [Enabling Tool Groups](#enabling-tool-groups) |
 | `desktop` | `desktop_observe`, `desktop_act` (registered only with `OMC_DESKTOP=1`) |
 | `repo-map` | `repo_map` |
 | `agent` | `agent_yield` |
+| `memory-directives` | `project_memory_remove_directive`, the opt-in group of [Enabling Tool Groups](#enabling-tool-groups) |
 | `report-metric` | `report_metric` (registered only with `OMC_REPORT_METRIC=1`) |
 | `artifact` | `artifact_publish`, `artifact_list`, `artifact_delete` (opt-in group) |
 | `custom` | the tools of the custom tool directories (standalone server only) |
@@ -2253,12 +2255,13 @@ export OMC_DISABLE_TOOLS="lsp,python-repl,project-memory"
 | `acp` | `acp_run` |
 | `binary` | all `binary_*` tools |
 | `meetings` | `meetings` |
-| `testreport` | `test_report_import`, `test_report_query` (opt-in group) |
-| `web` | `web_search` (opt-in group) |
 | `tts` | `tts` (opt-in group) |
 | `media` | `media_frame` (registered only with `OMC_MEDIA_UNDERSTANDING=1`) |
 | `review` | `report_findings` |
 | `secrets` | all `secret_*` tools |
+| `conflict` | `conflict_list`, `conflict_resolve` (opt-in group) |
+| `testreport` | `test_report_import`, `test_report_query` (opt-in group) |
+| `web` | `web_search` (opt-in group) |
 | `ext` | the extension manager's tools and the tools of the servers it has enabled (registered with `OMC_EXT_MANAGER=1`) |
 | `info` | `omc_info` |
 

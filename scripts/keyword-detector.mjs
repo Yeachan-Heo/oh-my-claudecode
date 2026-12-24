@@ -34,10 +34,11 @@ import { checkOwner, ownershipMode, resolveHostPid } from './lib/session-owner.m
 import { clearDeckEntry } from './lib/deck-events.mjs';
 import { undeliveredParts } from './lib/hook-context-dedup.mjs';
 import { referenceMentionNotes } from './lib/references.mjs';
+import { stripPrivate } from './lib/private-tags.mjs';
 import { resolveOmcStateRoot, resolveSessionStatePathsForHook } from './lib/state-root.mjs';
 import { parseWorkflowInvocation, selectWorkflowProfile, createWorkflowState, isValidWorkflowTrackingState, isWorkflowRuntimeSupported, resolveWorkflowStagePrompt, takeWorkflowTranscriptFailure } from './lib/workflow-profile-runtime.mjs';
 import { JEV_POINTS } from './lib/jev-points.mjs';
-import { detectWorkContext, projectScanDirectory, readWorkContextMode, scanProjectFiles, workContextNoteFor } from './lib/work-context.mjs';
+import { detectWorkContext, projectScanDirectory, readWorkContextMode, scanProjectFiles, stageHintNoteFor, suggestStageSkill, workContextNoteFor } from './lib/work-context.mjs';
 import { isJevShadowOptedIn, recordJevApplied, recordJevShadow, setJevHookContext, setJevSessionId } from './lib/jev-shadow.mjs';
 import { choiceOf } from './lib/jev-answers.mjs';
 import { quotaHorizonNote } from './lib/quota-horizon.mjs';
@@ -662,10 +663,13 @@ function looksLikeSystemEcho(text) {
  * 2. Otherwise, if the raw prompt looks like a pure echo, substitute the
  *    placeholder sentinel.
  * 3. Finally, hard-truncate to MAX_STATE_PROMPT_LEN chars.
+ *
+ * With OMC_PRIVATE_TAGS=1 the text inside <private> tags is removed first.
  */
 function sanitizePromptForState(prompt) {
   if (typeof prompt !== 'string') return '';
-  const trimmed = prompt.trim();
+  const kept = process.env.OMC_PRIVATE_TAGS === '1' ? stripPrivate(prompt) : prompt;
+  const trimmed = kept.trim();
   if (!trimmed) return '';
 
   const stripped = stripSystemEchoes(trimmed).trim();
@@ -2595,7 +2599,8 @@ async function main() {
     await recordPromptShape(data);
     finishPlanAttestationNotice = await attachPlanAttestationNotice(data, omcRoot);
 
-    let prompt = extractPrompt(input);
+    // With OMC_PRIVATE_TAGS=1 the private text is removed once, here, so the workflow state and the JEV shadow never keep it.
+    let prompt = process.env.OMC_PRIVATE_TAGS === '1' ? stripPrivate(extractPrompt(input)) : extractPrompt(input);
     if (!prompt) {
       console.log(JSON.stringify({ continue: true, suppressOutput: true }));
       return;
@@ -3174,6 +3179,26 @@ async function main() {
     // the workflow-stage, ralplan and approved follow-up outputs above return earlier and do not carry them.
     const referenceNotes = referenceMentionNotes(prompt, directory);
     if (resolved.length === 0) {
+      // Stage hint (OMC_STAGE_HINTS=1): one line naming the skill that fits a plain prompt, once per session and skill.
+      // It needs a valid session id to record the shown skills. A failure gives no hint and leaves the output as it is.
+      const stageSessionId = sessionId && /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,255}$/.test(sessionId) ? sessionId : undefined;
+      // A prompt that no stage rule of either work context matches gets no hint, so the state path and the work context
+      // (which may scan the project tree) are not needed for it.
+      const stageRuleCouldMatch = ['dev', 'knowledge'].some((context) => suggestStageSkill({ prompt: cleanPrompt, context }) !== null);
+      if (process.env.OMC_STAGE_HINTS === '1' && stageSessionId && stageRuleCouldMatch) {
+        try {
+          const { writePath } = await resolveSessionStatePathsForHook(directory, 'stage-hints', stageSessionId);
+          const stageContext = detectWorkContext({
+            prompt: cleanPrompt,
+            files: () => scanProjectFiles(projectScanDirectory(directory)),
+            state: readWorkContextMode(omcRoot),
+          }).context;
+          const stageNote = stageHintNoteFor(writePath, { prompt: cleanPrompt, context: stageContext });
+          if (stageNote) taskSizeNotes.push(stageNote);
+        } catch {
+          // Fail open: the prompt gets no stage hint.
+        }
+      }
       const idleQuota = quotaHorizonNote({ omcRoot, sessionId });
       const notes = [idleQuota ? `${idleQuota.text}\n\n` : '', listNotes.text, ...taskSizeNotes, referenceNotes].filter(Boolean);
       if (listNotes.text) listNotes.commit();

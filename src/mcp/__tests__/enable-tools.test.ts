@@ -363,6 +363,48 @@ describe('standalone server start with an unknown group name', () => {
   }, 60_000);
 });
 
+describe('standalone server initialize reply', () => {
+  it('sends the opt-in group index as instructions, and none on the default surface', async () => {
+    expect((await initializeStandaloneServer({ OMC_ENABLE_TOOLS: 'sqlite' })).instructions).toBe('Opt-in tool groups on: sqlite');
+    expect((await initializeStandaloneServer({})).instructions).toBeUndefined();
+  }, 120_000);
+});
+
+/** Sends one initialize request to the standalone server over stdio and returns the result of its reply. */
+function initializeStandaloneServer(env: Record<string, string>): Promise<{ instructions?: string }> {
+  return new Promise((resolve, reject) => {
+    const child: ChildProcess = spawn(
+      process.execPath,
+      ['--import', 'tsx', join(PROJECT_ROOT, 'src/mcp/standalone-server.ts')],
+      { cwd: PROJECT_ROOT, env: { ...process.env, OMC_DISABLE_TOOLS: '', OMC_TASK_LIST: '', OMC_ENABLE_TOOLS: '', ...env }, stdio: ['pipe', 'pipe', 'pipe'] },
+    );
+    let stdout = '';
+    const timer = setTimeout(() => {
+      child.kill();
+      reject(new Error(`no initialize reply; stdout: ${stdout}`));
+    }, 50_000);
+    child.stdout?.on('data', (chunk: Buffer) => {
+      stdout += chunk.toString();
+      // Only complete lines count: a reply may arrive split across chunks.
+      const reply = stdout.split('\n').slice(0, -1).find((line) => line.includes('"id":1'));
+      if (reply === undefined) return;
+      clearTimeout(timer);
+      child.kill();
+      resolve((JSON.parse(reply) as { result: { instructions?: string } }).result);
+    });
+    child.on('error', (error) => {
+      clearTimeout(timer);
+      reject(error);
+    });
+    child.stdin?.write(`${JSON.stringify({
+      jsonrpc: '2.0',
+      id: 1,
+      method: 'initialize',
+      params: { protocolVersion: '2025-03-26', capabilities: {}, clientInfo: { name: 'test', version: '0' } },
+    })}\n`);
+  });
+}
+
 /** Starts the standalone server from the sources and returns what it wrote to stderr before it reported it is running. */
 function startStandaloneServer(env: Record<string, string>): Promise<string> {
   return new Promise((resolve, reject) => {

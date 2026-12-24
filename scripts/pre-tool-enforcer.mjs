@@ -57,10 +57,11 @@ import { injectionScanEnabled, injectionVerdict } from './lib/injection-scan.mjs
 import { securityPatternDenial, securityPatternsBlocking } from './lib/security-patterns.mjs';
 import { historyPathOf } from './lib/transcript-reader.mjs';
 import { generatedFileMarker } from './lib/generated-file-guard.mjs';
-import { anyPathJudge, bashWriteTargets } from './lib/bash-write-targets.mjs';
-import { tokenizeBash } from './lib/shell-parse.mjs';
+import { anyPathJudge, bashWriteTargets, subLists } from './lib/bash-write-targets.mjs';
+import { ansiValue, tokenizeBash } from './lib/shell-parse.mjs';
 import { isAskContractOn, readDeepInterviewState, validateAsk } from './lib/ask-contract.mjs';
 import { writeDeckEntry } from './lib/deck-events.mjs';
+import { hookIntegrityMode, integrityStateDir } from './lib/hook-integrity.mjs';
 import { hasPlanId, ultragoalPlanDir, ultragoalPlanTerminal } from './lib/ultragoal-plan.mjs';
 import { evaluateEffectGuard } from './lib/effect-guard.mjs';
 import { skillCuratorLockDeny } from './lib/skill-curator-lock.mjs';
@@ -68,7 +69,7 @@ import { rewriteBashCommand as rtkRewriteBashCommand } from './lib/rtk-rewrite.m
 import { editFileTargets, isEditFileTool } from './lib/edit-file-targets.mjs';
 import { isBroadDirectory } from './lib/broad-directory.mjs';
 import { claimFile, fileLocksOn, unclaimFile } from './lib/file-edit-claims.mjs';
-import { absoluteClaimTargets, absoluteWriteTargets, bashWriteRels, isGuardedSource, isGuardedWrite, isTddSkill, isTddWriteCall, isTestCommand, readTddRules, readTddState, recordTddFields, tddProjectRoot, tddStateTarget, tddWriteTargets, TDD_STATE_FILE, TDD_STATE_NAME, tddGuardMode, tddModelOn, tddStateOn, tddWriteRefusal } from './lib/tdd-guard.mjs';
+import { absoluteClaimTargets, absoluteWriteTargets, bashWriteRels, isGuardedSource, isGuardedWrite, isTddSkill, isTddWriteCall, isTestCommand, readTddRules, readTddState, recordTddFields, tddProjectRoot, tddStateTarget, tddWriteTargets, TDD_STATE_FILE, TDD_STATE_NAME, tddGuardMode, tddModelOn, tddStateOn, tddWriteRefusal, REMOVAL_TARGET } from './lib/tdd-guard.mjs';
 import { nativeMemoryWriteDecision } from './memory-write-guard.mjs';
 import { hardenWindowsExeSearch } from './lib/windows-search.mjs';
 
@@ -3752,6 +3753,153 @@ function planWriteTargets(data) {
     .filter((value) => typeof value === 'string' && value.trim() !== '');
 }
 
+// The judge of the Bash part of the hook integrity guard: a leading ~ is the home directory. A path the scanner cannot place keeps its text
+// (a variable leaves a NUL in it, a relative path after a cd it cannot follow stays relative), and the guard reads it as unread.
+const integrityJudge = {
+  ...anyPathJudge,
+  keep: () => true, // a mode, owner, ACL or time change of the baseline or of its parents is refused too (as in hardeningJudge of the TDD guard)
+  locate(raw, follow, resolve, cwd) {
+    const path = raw === '~' || raw.startsWith('~/') ? homedir() + raw.slice(1) : raw;
+    return anyPathJudge.locate(path, follow, resolve, cwd) ?? (path === '' ? null : path);
+  },
+};
+
+// One segment of a path against one segment of the baseline: a wildcard (* ? and [...]) matches the names it can match.
+function segmentMatches(pattern, name) {
+  if (!/[*?[]/.test(pattern)) return pattern === name;
+  const re = pattern.replace(/\[[^\]]*\]|[*?[]|[^*?[]+/g, (token) => {
+    if (token === '*') return '.*';
+    if (token === '?' || (token.length > 1 && token.startsWith('[') && token.endsWith(']'))) return '.';
+    return token === '[' ? '\\[' : token.replace(/[.+^${}()|\\\]]/g, '\\$&');
+  });
+  return new RegExp(`^${re}$`).test(name);
+}
+
+// True when a path names the baseline directory, one of its parents or a path inside it: every segment the path shares with the baseline
+// matches. Only an absolute path with no NUL is placed; any other text is decided by the unread check of the guard.
+function overlapsBaseline(path, baselineDir) {
+  if (!isAbsolute(path) || path.includes('\u0000')) return false;
+  const want = baselineDir.split(sep).filter(Boolean);
+  return path.split(sep).filter(Boolean).slice(0, want.length).every((segment, i) => segmentMatches(segment, want[i]));
+}
+
+// The text of a Bash word as the shell reads it: quotes and escapes removed. An expansion, or an ANSI-C text that does not decode, is a NUL,
+// so it never reads as a part of the command name.
+function bashWordText(parts) {
+  return parts.map((p) => {
+    if (p.kind === 'lit') return p.text.replace(/\\\n/g, '').replace(/\\(.)/gs, '$1');
+    if (p.kind === 'single') return p.text;
+    if (p.kind === 'ansi') return (p.closed ? ansiValue(p.text) : null) ?? '\u0000';
+    if (p.kind === 'double') return p.parts.map((q) => (q.kind === 'lit' ? q.text.replace(/\\(?:\n|([$`"\\]))/g, '$1') : '\u0000')).join('');
+    return '\u0000';
+  }).join('');
+}
+
+// True when a word the shell reads in part (a NUL stands for an expansion) may read as the target text: the literal parts sit in place and
+// the expansions stand for any text, so hook-"$X" may be hook-integrity.
+function mayRead(word, target) {
+  const segments = word.split('\u0000');
+  if (segments.length === 1) return word === target;
+  const [first, ...rest] = segments;
+  const last = rest.pop();
+  if (!target.startsWith(first)) return false;
+  let text = target.slice(first.length);
+  for (const middle of rest) {
+    const at = text.indexOf(middle);
+    if (at < 0) return false;
+    text = text.slice(at + middle.length);
+  }
+  return text.endsWith(last);
+}
+
+const STORE_MAX_DEPTH = 8;
+
+// True when a Bash text runs `omc hook-integrity store`. The words are read as the shell reads them, so st"ore" and sto\re are the store; a
+// word that holds the name, or a here-document, is read as a command of its own (bash -c, eval, a substitution). The words are joined by spaces,
+// so the name is found across the words of one command and an expansion right after it counts as store.
+function runsBaselineStore(src, depth = 0, heredocBody = false) {
+  if (depth > STORE_MAX_DEPTH) return /hook-integrity\s+store/.test(src);
+  const { tokens, heredocs, errors } = tokenizeBash(src);
+  // Text the tokenizer cannot read is refused only when it names the store or the baseline directory: a commit message with an apostrophe
+  // names the checker and is no store. The words read before the error are checked below as usual: bash runs them before it stops.
+  if (errors.length && /hook-integrity\s+store|hook-integrity[\\/]/.test(src)) return true;
+  const words = [];
+  const bodies = heredocs.map((h) => h.body ?? '');
+  const texts = [];
+  // The word after a redirection operator is its target, not an argument: `omc hook-integrity >/tmp/x store` runs the store. A here-document's
+  // delimiter is in the token itself (target), not in the token list.
+  const collect = (list) => {
+    let redirTarget = false;
+    for (const token of list) {
+      if (token.type === 'redir') {
+        redirTarget = token.target === undefined;
+        continue;
+      }
+      if (token.type !== 'word') {
+        redirTarget = false;
+        continue;
+      }
+      const text = bashWordText(token.parts);
+      if (!redirTarget) words.push(text);
+      redirTarget = false;
+      if (text.includes('hook-integrity') && text !== src) texts.push(text);
+      for (const inner of subLists(token.parts)) collect(inner);
+    }
+  };
+  collect(tokens);
+  const joined = words.join(' ');
+  if (/(?:^|\s)hook-integrity\s+store(?=\s|$)/.test(joined)) return true;
+  // After a bin name (omc, omc-cli, oh-my-claudecode, oh-my-claudecode.js, the bundled cli.cjs: the whole last path segment) come the hook-integrity
+  // word, which may itself be partly unreadable (hook-"$X"), and its verb. `--` is no verb: commander reads the word after it. A literal store is
+  // refused. An unreadable verb (an expansion, or a brace such as {store,}) is refused only after a hook-integrity word with a literal part, so
+  // `node "$ROOT/bridge/cli.cjs" "$A" "$B"` passes. A literal verify, another literal word or no word passes: `grep -rn hook-integrity "$DIR"` is a search.
+  // A here-document body the tokenizer cannot read (an apostrophe in a commit message) keeps only the name rule above: its backtick name is text.
+  if (!heredocBody || errors.length === 0) {
+    const parts = joined.split(/\s+/).filter((w) => w !== '--');
+    for (let i = 0; i + 1 < parts.length; i += 1) {
+      if (!/(?:^|[\\/])(?:omc|omc-cli|oh-my-claudecode(?:\.js)?|cli\.cjs)$/.test(parts[i]) || !mayRead(parts[i + 1], 'hook-integrity')) continue;
+      const verb = parts[i + 2];
+      if (verb !== undefined && (verb === 'store' || (/[\u0000{]/.test(verb) && /[^\u0000]/.test(parts[i + 1])))) return true;
+    }
+  }
+  for (const [list, fromBody] of [[bodies, true], [texts, false]]) {
+    for (const text of list) if (text !== src && runsBaselineStore(text, depth + 1, fromBody)) return true;
+  }
+  return false;
+}
+
+// Hook integrity (OMC_HOOK_INTEGRITY=warn|enforce): the baseline directory <integrityStateDir()>/hook-integrity is written by the hooks
+// and by omc hook-integrity only. A write tool call, or a Bash command, that writes into that directory, into one of its parents (rm -rf
+// of the state root) or by a wildcard that matches one of them is refused. So is a Bash command with a target the scanner cannot place
+// (a variable, ~user, a relative path after a cd it cannot follow) when it names the baseline or .omc. Fail-open: an error gives no refusal.
+async function evaluateHookIntegrityGuard(toolName, data, directory) {
+  if (!hookIntegrityMode(process.env) || (toolName !== 'Bash' && !isWriteTool(toolName))) return null;
+  try {
+    const cwd = typeof data?.cwd === 'string' && data.cwd !== '' ? data.cwd : directory;
+    const baselineDir = join(integrityStateDir(), 'hook-integrity');
+    const command = toolName === 'Bash' ? (data?.tool_input?.command ?? data?.toolInput?.command) : null;
+    const scanned = typeof command === 'string' ? bashWriteTargets(tokenizeBash(command), { cwd, judge: integrityJudge }) : [];
+    const paths = toolName === 'Bash'
+      ? scanned.filter((target) => !target.unread).map((target) => target.path)
+      : absoluteWriteTargets(toolName, data, cwd).map((target) => target.path);
+    const inside = paths.some((path) => overlapsBaseline(path, baselineDir));
+    const unreadNamed = scanned.some((target) => target.unread || !isAbsolute(target.path) || target.path.includes('\u0000'))
+      && /hook-integrity|\.omc/.test(command);
+    // `omc hook-integrity store` replaces the baseline from the current files, so a Bash command that runs it is refused too.
+    const storesBaseline = typeof command === 'string' && runsBaselineStore(command);
+    if (!inside && !unreadNamed && !storesBaseline) return null;
+    return {
+      hookSpecificOutput: {
+        hookEventName: 'PreToolUse',
+        permissionDecision: 'deny',
+        permissionDecisionReason: 'hook-integrity: the baseline under the OMC state directory is written by the hooks and omc hook-integrity only.',
+      },
+    };
+  } catch {
+    return null;
+  }
+}
+
 // The `input` text of a patch tool call (apply_patch). Empty when the call carries none.
 function patchInputs(data) {
   return [data.tool_input, data.toolInput]
@@ -4226,6 +4374,14 @@ async function main() {
       } catch { /* keep-awake never breaks the hook */ }
     }
 
+    // Hook integrity (OMC_HOOK_INTEGRITY=warn|enforce) refuses first: a command that reaches its guard files is refused with its reason,
+    // not with the effect guard's.
+    const integrityDeny = await evaluateHookIntegrityGuard(toolName, data, directory);
+    if (integrityDeny) {
+      integrityDeny.hookSpecificOutput.permissionDecisionReason = denialReasonWithCounter('hook-integrity', integrityDeny.hookSpecificOutput.permissionDecisionReason, data, stateDir);
+      emitPreToolUseOutput(integrityDeny, data);
+      return;
+    }
     // TDD state hardening (OMC_TDD_GUARD_HARDEN=1) runs before the effect guard below: a call both guards cover gets the TDD text.
     const tddHardeningDeny = await evaluateTddHardening(toolName, data, directory, omcRoot);
     if (tddHardeningDeny) {
