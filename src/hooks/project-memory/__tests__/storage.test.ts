@@ -64,7 +64,8 @@ describe('Project Memory Storage', () => {
   describe('getMemoryPath', () => {
     it('should return correct memory file path', () => {
       const memoryPath = getMemoryPath(projectRoot);
-      expect(memoryPath).toBe(path.join(projectRoot, '.omc', 'project-memory.json'));
+      expect(path.dirname(memoryPath)).toBe(path.join(projectRoot, '.omc', 'project-memory'));
+      expect(path.basename(memoryPath)).toMatch(/^project-memory-test-\w+-[0-9a-f]{16}\.json$/);
     });
 
     it('should return centralized memory file path when OMC_STATE_DIR is set', async () => {
@@ -73,7 +74,7 @@ describe('Project Memory Storage', () => {
         process.env.OMC_STATE_DIR = stateDir;
 
         const memoryPath = getMemoryPath(projectRoot);
-        expect(memoryPath).toBe(path.join(stateDir, 'non-git', 'project-memory.json'));
+        expect(path.dirname(memoryPath)).toBe(path.join(stateDir, 'non-git', 'project-memory'));
       } finally {
         delete process.env.OMC_STATE_DIR;
         await fs.rm(stateDir, { recursive: true, force: true });
@@ -146,7 +147,8 @@ describe('Project Memory Storage', () => {
 
         await saveProjectMemory(projectRoot, memory);
 
-        const centralizedPath = path.join(stateDir, 'non-git', 'project-memory.json');
+        const centralizedPath = getMemoryPath(projectRoot);
+        expect(path.dirname(centralizedPath)).toBe(path.join(stateDir, 'non-git', 'project-memory'));
         const centralizedContent = await fs.readFile(centralizedPath, 'utf-8');
         expect(JSON.parse(centralizedContent).projectRoot).toBe(projectRoot);
         await expect(fs.access(path.join(projectRoot, '.omc', 'project-memory.json'))).rejects.toThrow();
@@ -172,6 +174,14 @@ describe('Project Memory Storage', () => {
 
       const loaded = await loadProjectMemory(projectRoot);
       expect(loaded?.techStack.packageManager).toBe('yarn');
+    });
+
+    it('throws on a write failure when throwOnError is set', async () => {
+      const blocked = path.join(tempDir, 'blocked-state');
+      await fs.writeFile(blocked, 'not a directory');
+      process.env.OMC_STATE_DIR = blocked;
+      const memory = createBaseMemory(projectRoot);
+      await expect(saveProjectMemory(projectRoot, memory, { throwOnError: true })).rejects.toThrow();
     });
   });
 
@@ -261,12 +271,11 @@ describe('Project Memory Storage', () => {
     });
 
     it('should return null for invalid JSON', async () => {
-      // Create .omc directory
-      const omcDir = path.join(projectRoot, '.omc');
-      await fs.mkdir(omcDir, { recursive: true });
+      // Create the memory file's directory
+      const memoryPath = getMemoryPath(projectRoot);
+      await fs.mkdir(path.dirname(memoryPath), { recursive: true });
 
       // Write invalid JSON
-      const memoryPath = getMemoryPath(projectRoot);
       await fs.writeFile(memoryPath, 'invalid json', 'utf-8');
 
       const memory = await loadProjectMemory(projectRoot);
@@ -274,12 +283,11 @@ describe('Project Memory Storage', () => {
     });
 
     it('should return null for memory with missing required fields', async () => {
-      // Create .omc directory
-      const omcDir = path.join(projectRoot, '.omc');
-      await fs.mkdir(omcDir, { recursive: true });
+      // Create the memory file's directory
+      const memoryPath = getMemoryPath(projectRoot);
+      await fs.mkdir(path.dirname(memoryPath), { recursive: true });
 
       // Write incomplete memory
-      const memoryPath = getMemoryPath(projectRoot);
       await fs.writeFile(memoryPath, JSON.stringify({ version: SCHEMA_VERSION }), 'utf-8');
 
       const memory = await loadProjectMemory(projectRoot);

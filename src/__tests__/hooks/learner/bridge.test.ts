@@ -8,7 +8,7 @@
  * - Session cache persistence
  */
 
-import { describe, it, expect, beforeEach, afterEach } from "vitest";
+import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import {
   mkdirSync,
   writeFileSync,
@@ -52,6 +52,7 @@ describe("Skill Bridge Module", () => {
   });
 
   afterEach(() => {
+    vi.unstubAllEnvs();
     process.chdir(originalCwd);
     if (originalHome === undefined) delete process.env.HOME;
     else process.env.HOME = originalHome;
@@ -464,6 +465,61 @@ Mixed trigger instructions`,
       // Note: exact substring "deploy" is in "deployment", so it matches anyway
       // To truly test fuzzy, we'd need a trigger that's close but not substring
       expect(matches.length).toBeGreaterThanOrEqual(0);
+    });
+
+    it("keeps the base containment rule for a short prompt word when the switch is unset", () => {
+      const skillsDir = join(testProjectRoot, ".omc", "skills");
+      mkdirSync(skillsDir, { recursive: true });
+
+      writeFileSync(
+        join(skillsDir, "auth-base-skill.md"),
+        "---\nname: Auth Base Skill\nmatching: fuzzy\ntriggers:\n  - authentication\n---\nAuth content",
+      );
+
+      // "a" sits inside "authentication": the base branch counts it as a fuzzy hit
+      expect(
+        matchSkillsForInjection("add a button", testProjectRoot, "fuzzy-base-a"),
+      ).toHaveLength(1);
+    });
+
+    it("should not fuzzy-match a short prompt word that sits inside a trigger when OMC_SKILL_STRICT_FUZZY=1", () => {
+      vi.stubEnv("OMC_SKILL_STRICT_FUZZY", "1");
+      const skillsDir = join(testProjectRoot, ".omc", "skills");
+      mkdirSync(skillsDir, { recursive: true });
+
+      writeFileSync(
+        join(skillsDir, "auth-skill.md"),
+        "---\nname: Auth Skill\nmatching: fuzzy\ntriggers:\n  - authentication\n---\nAuth content",
+      );
+
+      // "a" and "the" are inside "authentication", but they do not name it
+      expect(
+        matchSkillsForInjection("add a button", testProjectRoot, "fuzzy-short-a"),
+      ).toHaveLength(0);
+      expect(
+        matchSkillsForInjection("run the tests", testProjectRoot, "fuzzy-short-the"),
+      ).toHaveLength(0);
+    });
+
+    it("should fuzzy-match a long prompt word that covers most of a trigger", () => {
+      vi.stubEnv("OMC_SKILL_STRICT_FUZZY", "1");
+      const skillsDir = join(testProjectRoot, ".omc", "skills");
+      mkdirSync(skillsDir, { recursive: true });
+
+      writeFileSync(
+        join(skillsDir, "deploy-fuzzy-skill.md"),
+        "---\nname: Deploy Fuzzy Skill\nmatching: fuzzy\ntriggers:\n  - deployment\n---\nDeploy content",
+      );
+
+      // "deploy" (6 of 10 characters) is contained in "deployment" and passes the guard
+      const matches = matchSkillsForInjection(
+        "the deploy is ready",
+        testProjectRoot,
+        "fuzzy-long-deploy",
+      );
+
+      expect(matches).toHaveLength(1);
+      expect(matches[0].name).toBe("Deploy Fuzzy Skill");
     });
 
     it("should respect skill limit", () => {

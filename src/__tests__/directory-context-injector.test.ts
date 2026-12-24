@@ -5,10 +5,11 @@
  * and injects both README.md and AGENTS.md files (issue #613).
  */
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
-import { mkdirSync, writeFileSync, rmSync, existsSync } from 'fs';
+import { mkdirSync, writeFileSync, rmSync, existsSync, symlinkSync } from 'fs';
 import { join, sep } from 'path';
 import { tmpdir } from 'os';
 import { createDirectoryReadmeInjectorHook } from '../hooks/directory-readme-injector/index.js';
+import { createRulesInjectorHook } from '../hooks/rules-injector/index.js';
 import { packContext } from '../hooks/context-limit-notice.js';
 import {
   README_FILENAME,
@@ -223,6 +224,55 @@ describe('Directory Context Injector - AGENTS.md support (issue #613)', () => {
       expect(hook.processToolExecution('read', filePath, sessionId)).not.toContain('Sibling project README');
     });
 
+    it('does not read a README from a directory outside the working directory', () => {
+      const cwd = join(testDir, 'app');
+      const outside = join(testDir, 'outside');
+      mkdirSync(cwd, { recursive: true });
+      mkdirSync(outside, { recursive: true });
+      writeFileSync(join(outside, 'README.md'), '# Outside README');
+      writeFileSync(join(outside, 'file.ts'), 'export {};');
+
+      const hook = createDirectoryReadmeInjectorHook(cwd);
+      const filePath = join(outside, 'file.ts');
+
+      expect(hook.getContextFilesForFile(filePath)).not.toContain(join(outside, 'README.md'));
+      expect(hook.processToolExecution('read', filePath, sessionId)).not.toContain('Outside README');
+    });
+
+    it('reads the project README when the working directory is a symlink and the file path is the real path', () => {
+      const project = join(testDir, 'real-app');
+      const link = join(testDir, 'linked-app');
+      mkdirSync(join(project, 'src'), { recursive: true });
+      writeFileSync(join(project, 'README.md'), '# Real project README');
+      writeFileSync(join(project, 'src', 'a.ts'), 'export {};');
+      if (process.platform === 'win32') symlinkSync(project, link, 'junction');
+      else symlinkSync(project, link);
+
+      const hook = createDirectoryReadmeInjectorHook(link);
+      // The Read tool reports the resolved path, not the path through the symlink.
+      const filePath = join(project, 'src', 'a.ts');
+
+      expect(hook.processToolExecution('read', filePath, sessionId)).toContain('Real project README');
+    });
+
+    it('does not read a README through a symlink inside the working directory that points outside it', () => {
+      const work = join(testDir, 'work');
+      const outside = join(testDir, 'outside');
+      mkdirSync(work, { recursive: true });
+      mkdirSync(outside, { recursive: true });
+      writeFileSync(join(outside, 'README.md'), 'OUTSIDE-SECRET README');
+      writeFileSync(join(outside, 'AGENTS.md'), 'OUTSIDE-SECRET AGENTS');
+      if (process.platform === 'win32') symlinkSync(outside, join(work, 'link'), 'junction');
+      else symlinkSync(outside, join(work, 'link'));
+
+      const hook = createDirectoryReadmeInjectorHook(work);
+      const filePath = join(work, 'link', 'file.ts');
+
+      expect(hook.getContextFilesForFile(filePath)).not.toContain(join(work, 'link', 'README.md'));
+      expect(hook.getContextFilesForFile(filePath)).not.toContain(join(work, 'link', 'AGENTS.md'));
+      expect(hook.processToolExecution('read', filePath, sessionId)).not.toContain('OUTSIDE-SECRET');
+    });
+
     it('does not walk above the working directory from a file outside it', () => {
       const cwd = join(testDir, 'app');
       mkdirSync(cwd, { recursive: true });
@@ -370,5 +420,91 @@ describe('Directory Context Injector - AGENTS.md support (issue #613)', () => {
       const files = hook.getReadmesForFile(join(testDir, 'src', 'index.ts'));
       expect(files.some(f => f.endsWith('AGENTS.md'))).toBe(true);
     });
+  });
+});
+
+describe('Directory Context Injector - node_modules', () => {
+  let root: string;
+
+  beforeEach(() => {
+    root = join(tmpdir(), `omc-test-node-modules-${Date.now()}-${Math.random().toString(36).slice(2)}`);
+    mkdirSync(join(root, 'node_modules', 'x', 'lib'), { recursive: true });
+    mkdirSync(join(root, 'src'), { recursive: true });
+    writeFileSync(join(root, 'node_modules', 'x', 'README.md'), 'dependency readme');
+    writeFileSync(join(root, 'node_modules', 'x', 'lib', 'index.js'), 'module.exports = {};');
+    writeFileSync(join(root, 'src', 'README.md'), 'project readme');
+    writeFileSync(join(root, 'src', 'a.ts'), 'export {};');
+  });
+
+  afterEach(() => {
+    rmSync(root, { recursive: true, force: true });
+  });
+
+  it('injects nothing for a file under node_modules', () => {
+    const hook = createDirectoryReadmeInjectorHook(root);
+    expect(hook.processToolExecution('read', join(root, 'node_modules', 'x', 'lib', 'index.js'), `nm-${Date.now()}`)).toBe('');
+  });
+
+  it('still injects the project README for a file outside node_modules', () => {
+    const hook = createDirectoryReadmeInjectorHook(root);
+    expect(hook.processToolExecution('read', join(root, 'src', 'a.ts'), `nm-${Date.now()}`)).toContain('project readme');
+  });
+
+  it('injects for a working directory that itself lies under a node_modules directory', () => {
+    const hook = createDirectoryReadmeInjectorHook(join(root, 'node_modules', 'x'));
+    expect(hook.processToolExecution('read', join(root, 'node_modules', 'x', 'lib', 'index.js'), `nm-${Date.now()}`)).toContain('dependency readme');
+  });
+
+  it('skips nested node_modules directories', () => {
+    const nested = join(root, 'node_modules', 'x', 'node_modules', 'y');
+    mkdirSync(nested, { recursive: true });
+    writeFileSync(join(nested, 'README.md'), 'nested dependency readme');
+    writeFileSync(join(nested, 'index.js'), 'module.exports = {};');
+    const hook = createDirectoryReadmeInjectorHook(root);
+    expect(hook.processToolExecution('read', join(nested, 'index.js'), `nm-${Date.now()}`)).toBe('');
+  });
+
+  it('treats node_modules path segments case-insensitively', () => {
+    const upper = join(root, 'Node_Modules', 'pkg');
+    mkdirSync(upper, { recursive: true });
+    writeFileSync(join(upper, 'README.md'), 'upper dependency readme');
+    writeFileSync(join(upper, 'index.js'), 'module.exports = {};');
+    const hook = createDirectoryReadmeInjectorHook(root);
+    expect(hook.processToolExecution('read', join(upper, 'index.js'), `nm-${Date.now()}`)).toBe('');
+  });
+
+  it('skips a symlink whose target is inside node_modules', () => {
+    const target = join(root, 'node_modules', 'x');
+    const link = join(root, 'src', 'linked');
+    if (process.platform === 'win32') symlinkSync(target, link, 'junction');
+    else symlinkSync(target, link);
+    const hook = createDirectoryReadmeInjectorHook(root);
+    expect(hook.processToolExecution('read', join(link, 'lib', 'index.js'), `nm-${Date.now()}`)).toBe('');
+  });
+
+  it('returns no context files for a path under node_modules', () => {
+    const file = join(root, 'node_modules', 'x', 'lib', 'index.js');
+    const hook = createDirectoryReadmeInjectorHook(root);
+    expect(hook.getContextFilesForFile(file)).toEqual([]);
+    expect(hook.getReadmesForFile(file)).toEqual([]);
+  });
+
+  it('keeps context for a file in a symlinked working directory whose real path has node_modules above the project', () => {
+    const project = join(root, 'node_modules', 'store', 'app');
+    mkdirSync(join(project, 'src'), { recursive: true });
+    mkdirSync(join(project, '.github'), { recursive: true });
+    writeFileSync(join(project, 'package.json'), '{"name":"app"}');
+    writeFileSync(join(project, 'README.md'), 'linked project readme');
+    writeFileSync(join(project, 'src', 'a.ts'), 'export {};');
+    writeFileSync(join(project, '.github', 'copilot-instructions.md'), 'LINKED PROJECT RULE');
+    const link = join(root, 'linked-app');
+    if (process.platform === 'win32') symlinkSync(project, link, 'junction');
+    else symlinkSync(project, link);
+    const file = join(link, 'src', 'a.ts');
+
+    const readme = createDirectoryReadmeInjectorHook(link).processToolExecution('read', file, `nm-${Date.now()}`);
+    expect(readme).toContain('linked project readme');
+    const rules = createRulesInjectorHook(link).getRulesForFile(file);
+    expect(rules.map(rule => rule.content)).toContainEqual(expect.stringContaining('LINKED PROJECT RULE'));
   });
 });

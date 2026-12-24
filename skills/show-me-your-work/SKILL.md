@@ -25,24 +25,63 @@ not a recap or a hand-written TSV append.
 
 ## Persist a row
 
-Use the installed `dist/features/decision-trail/index.js` module. It exports
+The decision-trail writer exports
 `defaultDecisionTrailPath(taskSlug, worktreeRoot?, env?)`,
 `appendDecisionTrail(trailPath, entry)`, and `readDecisionTrail(trailPath)`.
 Both file operations are async. Await each operation and report failures.
 
-Set `OMC_PACKAGE_ROOT` to the absolute installed OMC package directory (the
-directory containing `package.json` and `dist`; for a global npm install,
-`$(npm root -g)/oh-my-claude-sisyphus`). Replace the project directory, task
-slug, run ID, and note. Always pass the target project's absolute root so
-running from the package directory does not select the package's state.
+Use the installed package's compiled module. This invocation resolves the
+installed package or plugin root from `OMC_PLUGIN_ROOT`,
+`CLAUDE_PLUGIN_ROOT`, or the package export, then imports
+`dist/features/decision-trail/index.js`. Replace the project directory, task
+slug, run ID, and note. Use an absolute project directory. For this checkout,
+omit that argument. If resolution fails, set `OMC_PLUGIN_ROOT` to the
+installed OMC package or plugin directory.
 
 ```bash
-OMC_PACKAGE_ROOT='/absolute/installed/package/directory' node --input-type=module <<'JS'
-	import { join } from 'node:path';
-	import { pathToFileURL } from 'node:url';
-	const { appendDecisionTrail, defaultDecisionTrailPath } = await import(
-		pathToFileURL(join(process.env.OMC_PACKAGE_ROOT, 'dist/features/decision-trail/index.js')).href
-	);
+node --input-type=module <<'JS'
+import { readFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+let root = process.env.OMC_PLUGIN_ROOT || process.env.CLAUDE_PLUGIN_ROOT;
+if (!root) {
+  for (const name of ['oh-my-claude-sisyphus', 'oh-my-claudecode']) {
+    try {
+      const candidate = dirname(dirname(fileURLToPath(import.meta.resolve(name))));
+      const metadata = JSON.parse(readFileSync(join(candidate, 'package.json'), 'utf8'));
+      if (metadata.name === name) { root = candidate; break; }
+    } catch {}
+  }
+}
+if (!root) throw new Error('cannot resolve installed OMC root; set OMC_PLUGIN_ROOT');
+const { appendDecisionTrail, defaultDecisionTrailPath } = await import(
+  pathToFileURL(join(root, 'dist/features/decision-trail/index.js')).href
+);
+const { hardenWindowsExeSearch } = await import(
+  pathToFileURL(join(root, 'dist/utils/windows-search.js')).href
+);
+hardenWindowsExeSearch();
+const trail = defaultDecisionTrailPath('audit-task', '/absolute/project/directory');
+const row = await appendDecisionTrail(trail, {
+  taskSlug: 'audit-task',
+  runId: 'session-unique-id',
+  event: 'run-start',
+  decision: 'Begin the audit. Reason: the user requested it. Result: open.',
+  rejected: 'None considered',
+  evidence: 'Current conversation and the requested scope',
+});
+console.log(JSON.stringify({ trail, row }));
+JS
+```
+
+For development from an OMC source checkout that has `tsx` installed, you can
+instead import the source module directly:
+
+```bash
+node --import tsx --input-type=module <<'JS'
+	import { appendDecisionTrail, defaultDecisionTrailPath } from './src/features/decision-trail/index.ts';
+	import { hardenWindowsExeSearch } from './src/utils/windows-search.ts';
+	hardenWindowsExeSearch();
 	const trail = defaultDecisionTrailPath('audit-task', '/absolute/project/directory');
 	const row = await appendDecisionTrail(trail, {
 		taskSlug: 'audit-task',
@@ -56,37 +95,20 @@ OMC_PACKAGE_ROOT='/absolute/installed/package/directory' node --input-type=modul
 JS
 ```
 
-This is a compiled-module entry point, not an `omc` subcommand; no source
-checkout or `tsx` loader is required. Before appending to inherited work,
-follow the migration instructions below and read the selected trail.
+This is a module entry point, not an installed `omc` subcommand.
 The writer adds a UTC ISO `ts` when you omit it. You can supply a UTC ISO
 timestamp for recorded events.
 
 The canonical path is `<OMC root>/<project scope>/state/decision-trail-{task-slug}.tsv`.
 The root follows native `OMC_STATE_DIR` and parent `.omc-workspace` resolution.
 The project scope separates sibling repositories under a shared root.
+In a project-owned state root, when a pre-scope trail already exists at
+`<OMC root>/state/decision-trail-{task-slug}.tsv` and the scoped file does not,
+`defaultDecisionTrailPath` reopens the legacy trail instead of starting a second file.
+A shared workspace or non-Git centralized root never reuses a legacy trail because
+its rows carry no project identity.
 Sessions for the same project and task share one file. The task slug accepts
 only lowercase letters, digits, and single separating hyphens, up to 128 characters.
-
-## Inherit a legacy location
-
-The resolver does not discover or migrate the old
-`<OMC root>/state/decision-trail-{task-slug}.tsv` location. Before starting a
-replacement trail, check that location as well as the resolved canonical path.
-
-- Confirm the legacy file belongs to this project and task from its evidence;
-  a shared root or matching slug alone does not establish ownership.
-- Pause all writers to both paths. Validate the legacy file with
-  `readDecisionTrail`; preserve and report malformed history instead of migrating it.
-- If the canonical file is absent, copy the complete legacy file byte-for-byte
-  using exclusive creation (never overwrite), retaining the original as a backup.
-  Re-read the canonical copy before resuming writers there. Do not reorder rows,
-  change tags, or duplicate the header: correction references use physical lines.
-- If both paths already exist, do not concatenate, overwrite, or silently pick
-  one. Report both histories for explicit reconciliation; line-number references
-  cannot be safely merged automatically. Leave unrelated or uncertain history alone.
-- After migration, append a new run-start row naming the legacy source and
-  inherited line range. All subsequent writers use the canonical path.
 
 ## Keep the five columns
 

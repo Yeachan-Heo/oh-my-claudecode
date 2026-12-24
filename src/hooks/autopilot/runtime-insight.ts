@@ -28,10 +28,16 @@ interface RuntimeInsightSnapshot {
 
 const RUNTIME_INSIGHT_MAX_FIELD_LENGTH = 160;
 const RUNTIME_INSIGHT_MAX_LENGTH = 2_000;
+// A path starts at the beginning of the text or after whitespace, a quote,
+// '=', '(', '[', '{', ',', ':', ';' or '|'. It may be a file:// URI, a ~/ path,
+// a UNC path, a POSIX path or a Windows drive path with either slash. The path
+// runs to the next whitespace, so quotes and brackets inside it do not cut it.
+const RUNTIME_INSIGHT_PATH_PATTERN =
+  /(^|[\s'"`=([{,:;|])(?:file:\/\/)?(?:~[\\/]\S*|\\\\\S+|\/\S+|[A-Za-z]:[\\/]\S+)/g;
 
 function redactRuntimeInsightText(value: string): string {
   return value
-    .replace(/(?:^|\s)(?:\/[^\s]+|[A-Za-z]:\\[^\s]+)/g, ' [redacted-path]')
+    .replace(RUNTIME_INSIGHT_PATH_PATTERN, '$1[redacted-path]')
     .replace(/\b[^\s]*transcript[^\s]*\b/gi, '[redacted-transcript]')
     .slice(0, RUNTIME_INSIGHT_MAX_FIELD_LENGTH);
 }
@@ -194,7 +200,7 @@ export function formatAutopilotRuntimeInsight(
     lines.push('Current blockers:');
     for (const issue of snapshot.missingDependencyIssues.slice(0, 3)) {
       lines.push(
-        `- [${issue.teamName}] task-${issue.taskId} depends on missing task ids [${issue.missingDependencyIds.join(', ')}]`,
+        `- [${redactRuntimeInsightText(issue.teamName)}] task-${redactRuntimeInsightText(issue.taskId)} depends on missing task ids [${issue.missingDependencyIds.map(redactRuntimeInsightText).join(', ')}]`,
       );
     }
   }
@@ -214,7 +220,7 @@ export function formatAutopilotRuntimeInsight(
   if (snapshot.failedBackgroundTasks.length > 0) {
     lines.push(lines.length === 0 ? 'Recent errors:' : 'Recent errors:');
     for (const task of snapshot.failedBackgroundTasks.slice(0, 3)) {
-      const agentLabel = task.agentType ? ` (${task.agentType})` : '';
+      const agentLabel = task.agentType ? ` (${redactRuntimeInsightText(task.agentType)})` : '';
       lines.push(`- background task failed${agentLabel}: ${redactRuntimeInsightText(task.description)}`);
 
     }
@@ -223,7 +229,7 @@ export function formatAutopilotRuntimeInsight(
   if (snapshot.runningBackgroundTasks.length > 0) {
     lines.push('Live progress:');
     for (const task of snapshot.runningBackgroundTasks.slice(0, 3)) {
-      const agentLabel = task.agentType ? ` (${task.agentType})` : '';
+      const agentLabel = task.agentType ? ` (${redactRuntimeInsightText(task.agentType)})` : '';
       lines.push(`- running${agentLabel}: ${redactRuntimeInsightText(task.description)}`);
 
     }

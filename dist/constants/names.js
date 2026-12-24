@@ -19,6 +19,23 @@ export const TOOL_CATEGORIES = {
     DEEPINIT: 'deepinit',
     WIKI: 'wiki',
     TASK_LIST: 'task-list',
+    AGENT_RESULT: 'agent-result',
+    REPO_MAP: 'repo-map',
+    SQLITE: 'sqlite',
+    MERMAID: 'mermaid',
+    ARCHIVE: 'archive',
+    CONFLICT: 'conflict',
+    GITHUB: 'github',
+    TELEGRAM: 'telegram',
+    CODEGRAPH: 'codegraph',
+    HINDSIGHT: 'hindsight',
+    RESEARCH: 'research',
+    SSH: 'ssh',
+    IMAGE: 'image',
+    AGENT: 'agent',
+    ACP: 'acp',
+    BINARY: 'binary',
+    ARTIFACT: 'artifact',
 };
 // Hook event names
 export const HOOK_EVENTS = {

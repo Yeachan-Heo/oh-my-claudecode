@@ -1,5 +1,9 @@
 import { describe, it, expect } from 'vitest';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { omcToolsServer, omcToolNames, getOmcToolNames, _getAllToolNamesForTests } from '../mcp/omc-tools-server.js';
+import { createOmcSession } from '../index.js';
 import { allTools as registryTools, buildListToolsResponse } from '../mcp/tool-registry.js';
 
 const interopEnabled = process.env.OMC_INTEROP_TOOLS_ENABLED === '1';
@@ -89,6 +93,22 @@ describe('omc-tools-server', () => {
   describe('omcToolsServer', () => {
     it('should be defined', () => {
       expect(omcToolsServer).toBeDefined();
+    });
+
+    it('gives a session with its own working directory a session-scoped tool server', () => {
+      const dir = mkdtempSync(join(tmpdir(), 'omc-session-cwd-'));
+      try {
+        const session = createOmcSession({ workingDirectory: dir, skipConfigLoad: true, skipContextInjection: true });
+        expect((session.queryOptions.options.mcpServers as Record<string, unknown>).t).not.toBe(omcToolsServer);
+        const sameDir = createOmcSession({
+          workingDirectory: process.cwd(),
+          skipConfigLoad: true,
+          skipContextInjection: true,
+        });
+        expect((sameDir.queryOptions.options.mcpServers as Record<string, unknown>).t).toBe(omcToolsServer);
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+      }
     });
   });
 

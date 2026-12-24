@@ -318,12 +318,13 @@ describe("injection paths write the masked preview to the log", () => {
   });
 
   const slackMessage = (text: string): string =>
-    JSON.stringify({ type: "events_api", envelope_id: "E1", payload: { event: { type: "message", text } } });
+    JSON.stringify({ type: "events_api", envelope_id: "E1", payload: { event: { type: "message", user: "U_OWNER", text } } });
   const processSlack = async (text: string, config: ReplyListenerDaemonConfig): Promise<boolean> => {
     const connection = new SlackConnectionStateTracker();
     connection.onAuthenticated();
     const state = { errors: 0, messagesInjected: 0 } as unknown as ReplyListenerState;
-    const result = await processSlackSocketMessage(slackMessage(text), connection, "%5", config, state, new RateLimiter(10));
+    const authorized = { ...config, authorizedSlackUserIds: ["U_OWNER"] };
+    const result = await processSlackSocketMessage(slackMessage(text), connection, "%5", authorized, state, new RateLimiter(10));
     return result.injected;
   };
 

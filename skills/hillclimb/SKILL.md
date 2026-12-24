@@ -36,11 +36,9 @@ One accepted commit per verified win; the log is the climb's memory.
    measures it, and the current value — measured, not estimated
    (`benchmark-checklist` discipline). The baseline command never changes
    mid-climb; if it must, the climb restarts.
-2. **Log the target and the climb** via the `show-me-your-work` native writer:
-   resolve `defaultDecisionTrailPath(taskSlug, projectRoot)` to
-   `<OMC root>/<project scope>/state/decision-trail-{task-slug}.tsv`, then log
-   one decision row per round. For inherited climbs, follow that skill's legacy
-   location migration instructions before appending; retain its run boundaries.
+2. **Log the target and the climb** in the task's decision trail via
+   `show-me-your-work` (`defaultDecisionTrailPath`, canonical
+   `<OMC root>/<project scope>/state/decision-trail-{task-slug}.tsv`): one row per round.
 3. **One hypothesis per round**: what you believe will move the metric and
    why. State it before touching code.
 4. **Implement on a branch**, measure with the baseline command, and apply
