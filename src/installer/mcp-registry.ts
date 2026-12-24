@@ -3,6 +3,7 @@ import { homedir } from 'os';
 import { dirname, join, normalize, resolve } from 'path';
 import { isDeepStrictEqual } from 'util';
 
+import { isExtManagerEnabled } from '../mcp/ext-manager.js';
 import { getClaudeConfigDir } from '../utils/config-dir.js';
 import {
   getGlobalOmcConfigPath,
@@ -19,6 +20,8 @@ export interface UnifiedMcpRegistryEntry {
   url?: string;
   type?: string;
   timeout?: number;
+  /** A dormant server is kept in the registry but not written to the host configs (Claude, Codex). */
+  dormant?: boolean;
 }
 
 export type UnifiedMcpRegistry = Record<string, UnifiedMcpRegistryEntry>;
@@ -194,6 +197,7 @@ function normalizeRegistryEntry(value: unknown): UnifiedMcpRegistryEntry | null 
     ...(url ? { url } : {}),
     ...(type ? { type } : {}),
     ...(effectiveTimeout ? { timeout: effectiveTimeout } : {}),
+    ...(raw.dormant === true ? { dormant: true } : {}),
   };
 }
 
@@ -401,6 +405,24 @@ function bootstrapRegistryFromClaude(settings: Record<string, unknown>, registry
   ensureParentDir(registryPath);
   writeMcpFileSync(registryPath, JSON.stringify(registry, null, 2), true);
   return registry;
+}
+
+/**
+ * The servers the host configs (Claude, Codex) receive. Dormant servers are left out, so the `dormant` flag is never
+ * written to them.
+ */
+function hostRegistry(registry: UnifiedMcpRegistry): UnifiedMcpRegistry {
+  // Without OMC_EXT_MANAGER=1 nothing can enable a dormant server, so every entry goes to the host configs, as before.
+  if (!isExtManagerEnabled(process.env)) return registry;
+  return Object.fromEntries(Object.entries(registry).filter(([, entry]) => entry.dormant !== true));
+}
+
+/** The unified registry as it is on disk, without bootstrapping from the Claude config. Empty when there is no file. */
+export function loadUnifiedMcpRegistry(): UnifiedMcpRegistry {
+  for (const registryPath of getUnifiedMcpRegistryPathCandidates()) {
+    if (existsSync(registryPath)) return loadRegistryFromDisk(registryPath);
+  }
+  return {};
 }
 
 function loadOrBootstrapRegistry(settings: Record<string, unknown>): {
@@ -1362,7 +1384,7 @@ export function syncUnifiedMcpRegistryTargets(
     ? currentClaudeConfig
     : settings;
   const registryState = loadOrBootstrapRegistry(claudeConfigForBootstrap);
-  const registry = registryState.registry;
+  const registry = hostRegistry(registryState.registry);
   const serverNames = Object.keys(registry);
 
   // Legacy settings.mcpServers leave settings.json only once they are merged into .claude.json.
@@ -1569,7 +1591,7 @@ export function inspectUnifiedMcpRegistrySync(): UnifiedMcpRegistryStatus {
     };
   }
 
-  const registry = loadRegistryFromDisk(existingRegistryPath);
+  const registry = hostRegistry(loadRegistryFromDisk(existingRegistryPath));
   const serverNames = Object.keys(registry);
   const claudeSettings = readJsonObject(claudeConfigPath);
   const claudeEntries = extractClaudeMcpRegistry(claudeSettings);

@@ -118,6 +118,10 @@
       "class": "public"
     },
     {
+      "name": "OMC_AUTO_MEMORY",
+      "class": "public"
+    },
+    {
       "name": "OMC_BG_JOBS_GATE",
       "class": "public"
     },
@@ -242,6 +246,10 @@
       "class": "public"
     },
     {
+      "name": "OMC_EGRESS_TUNNEL",
+      "class": "public"
+    },
+    {
       "name": "OMC_EMBED_KEY_ENV",
       "class": "public"
     },
@@ -288,6 +296,10 @@
     {
       "name": "OMC_EXTERNAL_MODELS_FALLBACK_POLICY",
       "class": "internal"
+    },
+    {
+      "name": "OMC_EXT_MANAGER",
+      "class": "public"
     },
     {
       "name": "OMC_FACTORY_HMAC_SECRET",
@@ -406,6 +418,14 @@
       "class": "public"
     },
     {
+      "name": "OMC_GREP_CONTEXT",
+      "class": "public"
+    },
+    {
+      "name": "OMC_GREP_GRAPH",
+      "class": "public"
+    },
+    {
       "name": "OMC_GROK_DEFAULT_MODEL",
       "class": "public"
     },
@@ -491,6 +511,14 @@
     },
     {
       "name": "OMC_IMAGE_PROVIDER",
+      "class": "public"
+    },
+    {
+      "name": "OMC_INSTRUCTIONS",
+      "class": "public"
+    },
+    {
+      "name": "OMC_INSTRUCTIONS_BOT",
       "class": "public"
     },
     {
@@ -642,12 +670,20 @@
       "class": "public"
     },
     {
+      "name": "OMC_MCP_CALL",
+      "class": "public"
+    },
+    {
       "name": "OMC_MCP_PAYLOAD_FILTER",
       "class": "public"
     },
     {
       "name": "OMC_MCP_REGISTRY_PATH",
       "class": "internal"
+    },
+    {
+      "name": "OMC_MCP_SDK",
+      "class": "public"
     },
     {
       "name": "OMC_MEMORY_INDEX",
@@ -755,6 +791,10 @@
     },
     {
       "name": "OMC_OPENCLAW_DEBUG",
+      "class": "public"
+    },
+    {
+      "name": "OMC_OUTPUT_INDEX",
       "class": "public"
     },
     {
@@ -1062,11 +1102,19 @@
       "class": "internal"
     },
     {
+      "name": "OMC_SESSION_RESOURCES",
+      "class": "public"
+    },
+    {
       "name": "OMC_SESSION_START_CONTEXT_BUDGET",
       "class": "public"
     },
     {
       "name": "OMC_SKILL_CURATOR",
+      "class": "public"
+    },
+    {
+      "name": "OMC_SKILL_MCP",
       "class": "public"
     },
     {

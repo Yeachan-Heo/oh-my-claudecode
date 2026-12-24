@@ -11,6 +11,7 @@ import { createSdkMcpServer, tool } from "@anthropic-ai/claude-agent-sdk";
 import { getInteropTools } from "../interop/mcp-bridge.js";
 import { TOOL_CATEGORIES, type ToolCategory } from "../constants/index.js";
 import { bindCodegraphTool, codegraphTool } from "../tools/codegraph-tools.js";
+import { createMemTools } from "../tools/mem-tools.js";
 import { createSshTools } from "../tools/ssh-tools.js";
 import { allTools as registryTools } from "./tool-registry.js";
 import { filterDisabledTools, tagCategory } from "./disable-tools.js";
@@ -37,10 +38,17 @@ const interopTools: ToolDef[] = interopToolsEnabled
   ? tagCategory(getInteropTools() as unknown as ToolDef[], TOOL_CATEGORIES.INTEROP)
   : [];
 
-// The standalone registry's tools, with their categories and the OMC_TASK_LIST opt-in, come first.
+// The standalone registry's tools, with their categories and the OMC_TASK_LIST and OMC_OUTPUT_INDEX opt-ins, come first. The skill MCP tools are left out:
+// only the standalone server closes the skill MCP servers on shutdown.
 // Custom tools are loaded by the standalone server only, so custom_tools_reload would answer with an error here.
 export const allTools: ToolDef[] = [
-  ...(registryTools as unknown as ToolDef[]).filter((tool) => tool.category !== TOOL_CATEGORIES.CUSTOM),
+  // The extension manager runs in the standalone server only, which announces the list changes it makes.
+  ...(registryTools as unknown as ToolDef[]).filter(
+    (tool) =>
+      tool.category !== TOOL_CATEGORIES.CUSTOM &&
+      tool.category !== TOOL_CATEGORIES.EXT &&
+      tool.category !== TOOL_CATEGORIES.SKILL_MCP,
+  ),
   ...interopTools,
 ];
 
@@ -48,13 +56,14 @@ export const allTools: ToolDef[] = [
 const enabledTools: ToolDef[] = filterDisabledTools(allTools);
 
 // A session-scoped tool reads its project from the session directory, so bind that directory into the tool itself:
-// CodeGraph resolves its project from it, and ssh_exec reads that project's ssh host registry.
+// CodeGraph and the mem tools resolve their project from it, and ssh_exec reads that project's ssh host registry.
 function bindToSession(t: ToolDef, context?: OmcToolContext): ToolDef {
   const workingDirectory = context?.workingDirectory;
   if (workingDirectory === undefined) return t;
   if (t.name === codegraphTool.name) return bindCodegraphTool(workingDirectory) as ToolDef;
   if (t.name === 'ssh_exec') return { ...t, ...(createSshTools(workingDirectory)[0] as unknown as ToolDef) };
-  return t;
+  const memTool = createMemTools(workingDirectory).find((def) => def.name === t.name);
+  return memTool ? (memTool as unknown as ToolDef) : t;
 }
 
 /** Build an in-process MCP server whose tool handlers receive the given session context. */
@@ -153,6 +162,7 @@ interface ToolNameFilterOptions {
   includeTaskList?: boolean;
   includeAgentResult?: boolean;
   includeReportMetric?: boolean;
+  includeOutput?: boolean;
   includeDesktop?: boolean;
 }
 
@@ -173,6 +183,7 @@ function getExcludedCategories(options?: ToolNameFilterOptions): Set<ToolCategor
     includeTaskList = true,
     includeAgentResult = true,
     includeReportMetric = true,
+    includeOutput = true,
     includeDesktop = true,
   } = options || {};
 
@@ -192,6 +203,7 @@ function getExcludedCategories(options?: ToolNameFilterOptions): Set<ToolCategor
   if (!includeTaskList) excludedCategories.add(TOOL_CATEGORIES.TASK_LIST);
   if (!includeAgentResult) excludedCategories.add(TOOL_CATEGORIES.AGENT_RESULT);
   if (!includeReportMetric) excludedCategories.add(TOOL_CATEGORIES.REPORT_METRIC);
+  if (!includeOutput) excludedCategories.add(TOOL_CATEGORIES.OUTPUT);
   if (!includeDesktop) excludedCategories.add(TOOL_CATEGORIES.DESKTOP);
   return excludedCategories;
 }

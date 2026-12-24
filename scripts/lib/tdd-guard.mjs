@@ -11,6 +11,7 @@
 // State: one file per session, tdd-guard.json under the state root (resolveSessionStatePathsForHook). Every write takes the
 // state lock and is atomic. Each stamp is a millisecond time that is strictly greater than every stamp already in the file,
 // so two events in the same millisecond keep their order. The decision reads the file only. Every failure lets the call through.
+import { editFileTargets } from './edit-file-targets.mjs';
 import { execFileSync } from 'node:child_process';
 import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { basename, dirname, extname, isAbsolute, join, relative, resolve, sep } from 'node:path';
@@ -49,13 +50,14 @@ const MODES = new Map([
 const TDD_WRITE_TOOLS = new Set(['Write', 'Edit', 'MultiEdit', 'NotebookEdit']);
 // The MCP write tools of the patch group, by bare name (the name without its server prefix): they name their files in path fields or
 // patch headers. apply_patch_undo is not one: it names no file, so the guard cannot judge its target.
-const TDD_PATCH_WRITE_TOOLS = new Set(['apply_patch', 'text_edit']);
+const TDD_PATCH_WRITE_TOOLS = new Set(['apply_patch', 'text_edit', 'edit_file']);
 // The MCP write tools of this plugin (server `t`), by bare name: a call of the patch group always writes, ast_grep_replace writes only with
 // dryRun false (its default is true), lsp_rename only with apply true and OMC_LSP_APPLY=1 (lsp/apply-edit.ts lspApplyEnabled), and
 // lsp_replace_symbol whenever OMC_LSP_APPLY=1 (it has no apply flag and refuses without the variable).
 const TDD_MCP_WRITE_TOOLS = new Map([
   ['apply_patch', () => true],
   ['text_edit', () => true],
+  ['edit_file', () => true],
   ['ast_grep_replace', (input) => input.dryRun === false],
   ['lsp_rename', (input) => input.apply === true && process.env.OMC_LSP_APPLY === '1'],
   ['lsp_replace_symbol', () => process.env.OMC_LSP_APPLY === '1'],
@@ -205,13 +207,13 @@ export function absoluteWriteTargets(toolName, data, cwd) {
     if (typeof command !== 'string' || command.trim() === '') return [];
     return bashWriteTargets(tokenizeBash(command), { cwd, judge: hardeningJudge }).filter((t) => !t.unread).map((t) => ({ what: t.what, path: t.path }));
   }
-  // A patch call also names the files of its patch headers, resolved against the root the patch writer uses.
+  // A patch call also names the files of its patch headers, an edit_file call those of its sections, resolved against the root the patch writer uses.
   const patch = TDD_PATCH_WRITE_TOOLS.has(bareToolName(toolName));
   const root = patch ? patchWriterRoot(cwd) : cwd;
   const targets = [];
   for (const input of [data?.tool_input, data?.toolInput]) {
     if (input === null || typeof input !== 'object' || Array.isArray(input)) continue;
-    for (const value of [...WRITE_PATH_FIELDS.map((field) => input[field]), ...(patch ? patchTargetsOf(input) : [])]) {
+    for (const value of [...WRITE_PATH_FIELDS.map((field) => input[field]), ...(patch ? patchTargetsOf(input) : []), ...editPaths(toolName, input)]) {
       if (typeof value === 'string' && value.trim() !== '') targets.push({ what: toolName, path: resolve(root, value) });
     }
   }
@@ -389,7 +391,7 @@ function tddTargets(toolName, data, cwd, patchPaths) {
   }
   const root = patchWriterRoot(cwd);
   const inputs = [data?.tool_input, data?.toolInput].filter((input) => input !== null && typeof input === 'object' && !Array.isArray(input));
-  const values = inputs.flatMap((input) => [...WRITE_PATH_FIELDS.map((field) => input[field]), ...patchPaths(input)]);
+  const values = inputs.flatMap((input) => [...WRITE_PATH_FIELDS.map((field) => input[field]), ...patchPaths(input), ...editPaths(toolName, input)]);
   const rels = [];
   for (const value of values) {
     if (typeof value !== 'string' || value.trim() === '') continue;
@@ -398,6 +400,11 @@ function tddTargets(toolName, data, cwd, patchPaths) {
     rels.push(rel.split(sep).join('/'));
   }
   return rels;
+}
+
+// The files the sections of an edit_file call name.
+function editPaths(toolName, input) {
+  return bareToolName(toolName) === 'edit_file' && typeof input.input === 'string' ? editFileTargets(input.input) : [];
 }
 
 /** The state fields that a successful write (isTddWriteCall) sets: `lastTestEditAt` when one of its paths is a test file. */

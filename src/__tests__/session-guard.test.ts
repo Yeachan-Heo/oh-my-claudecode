@@ -186,6 +186,14 @@ describe('session guard: freeze for the write tools', () => {
     expect(decisionOf(callTool('Write', { file_path: join(projectDir, 'README.md') }, { sessionId: 'ses guard x' }))).toBe('deny');
     clearState('ses guard x');
   });
+
+  it('denies conflict_resolve outside the frozen directory and passes it inside', () => {
+    setState(SESSION, { careful: false, freeze: join(projectDir, 'src') });
+    const outside = callTool('mcp__t__conflict_resolve', { path: join(projectDir, 'README.md'), block: 1, hash: 'h', take: 'ours' });
+    expect(decisionOf(outside)).toBe('deny');
+    expect(reasonOf(outside)).toContain(join(projectDir, 'src'));
+    expect(decisionOf(callTool('mcp__t__conflict_resolve', { path: join(projectDir, 'src', 'a.ts'), block: 1, hash: 'h', take: 'ours' }))).toBe('allow');
+  });
 });
 
 describe('session guard: careful mode for Bash', () => {
@@ -499,6 +507,18 @@ describe('session guard in the standalone pre-tool-use template', () => {
       expect(decisionOf(result)).toBe('ask');
       expect(reasonOf(result)).toMatch(/^\[GUARD\] /);
     }
+  });
+
+  it('judges an edit_file target against the writer root when the call runs in a frozen subdirectory', () => {
+    setState(SESSION, { careful: false, freeze: join(projectDir, 'src') });
+    const cwd = join(projectDir, 'src');
+    const env = { CLAUDE_PROJECT_DIR: projectDir };
+    const editFile = (input: string) => callTool('mcp__plugin_oh-my-claudecode_t__edit_file', { input }, { hookPath: standaloneHook, cwd, env });
+    // The writer resolves [a.ts] against the project root: projectDir/a.ts is outside the frozen src, whatever the cwd is.
+    const outside = editFile('[a.ts#AB]');
+    expect(decisionOf(outside)).toBe('deny');
+    expect(reasonOf(outside)).toContain('Writes are frozen');
+    expect(reasonOf(editFile('[src/a.ts#AB]'))).not.toContain('Writes are frozen');
   });
 
   it('asks instead of failing open when the guard helper is missing from an older install', () => {

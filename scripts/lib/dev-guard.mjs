@@ -17,9 +17,14 @@
 import { lstatSync, realpathSync, statSync } from 'node:fs';
 import { posix } from 'node:path';
 import { bashWriteTargets, changedPath, subLists, wordText } from './bash-write-targets.mjs';
+import { editFileTargets, isEditFileTool } from './edit-file-targets.mjs';
 
 export const DEV_GUARD_CLASS = 'dev-path';
 export const DEV_FILE_TOOLS = new Set(['Write', 'Edit', 'MultiEdit', 'NotebookEdit']);
+/** The file writers the /dev check judges: the host's file tools and edit_file. */
+export function isDevFileTool(toolName) {
+  return DEV_FILE_TOOLS.has(toolName) || isEditFileTool(toolName);
+}
 const DEV_SINK = /^\/dev\/(?:null|zero|full|random|urandom|stdout|stderr|tty|fd\/\d+|tcp\/.+|udp\/.+)$/; // pseudo devices that redirects, tee and dd of= may write
 const DEV_SCRATCH = /^\/dev\/shm\/./; // tmpfs scratch space: ordinary files of the session
 
@@ -151,11 +156,13 @@ export function findDevPathChange(tokenized, { cwd } = {}) {
   return bashWriteTargets(tokenized, { cwd, judge: devJudge, first: true })[0] ?? null;
 }
 
-// The Write, Edit, MultiEdit and NotebookEdit tools: the same effect as sed -i on the path.
+// The Write, Edit, MultiEdit and NotebookEdit tools and edit_file: the same effect as sed -i on the path.
 export function checkDevFileTool(toolName, data) {
   try {
     const input = data?.tool_input || data?.toolInput || {};
-    const path = changedPath([input.file_path, input.notebook_path].filter((v) => typeof v === 'string'), { cwd: data?.cwd, judge: devJudge });
+    const names = [input.file_path, input.notebook_path, ...(isEditFileTool(toolName) && typeof input.input === 'string' ? editFileTargets(input.input) : [])]
+      .filter((v) => typeof v === 'string');
+    const path = changedPath(names, { cwd: data?.cwd, judge: devJudge });
     return path ? { decision: 'deny', reason: `[SHELL CHECK] ${devReason(`${toolName} tool`, path)}`, context: '', checks: [DEV_GUARD_CLASS] } : { decision: 'allow', reason: '', context: '', checks: [] };
   } catch {
     return { decision: 'allow', reason: '', context: '', checks: ['dev-path-error'] }; // visible in checks.jsonl: the guard itself failed
