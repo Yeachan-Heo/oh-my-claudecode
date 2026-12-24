@@ -60,8 +60,14 @@ export interface SchedulePlan {
     crontabLine?: string;
     schtaskArgs?: string[];
 }
+export interface ScheduleIdentity {
+    /** Windows Task Scheduler task name */
+    taskName: string;
+    /** Trailing crontab comment that identifies the entry */
+    marker: string;
+}
 /** Build the host-native registration plan from the parsed cron expression. */
-export declare function buildSchedulePlan(platform: 'linux' | 'darwin' | 'win32', expr: string, runCommand: string): SchedulePlan | {
+export declare function buildSchedulePlan(platform: 'linux' | 'darwin' | 'win32', expr: string, runCommand: string, identity?: ScheduleIdentity): SchedulePlan | {
     refused: string;
 };
 /** Keep (remove=false) or drop (remove=true) the marked crontab lines. When

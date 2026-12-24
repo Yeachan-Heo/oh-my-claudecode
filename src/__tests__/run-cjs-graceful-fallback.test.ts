@@ -91,16 +91,16 @@ describe('run.cjs — graceful fallback for stale plugin paths', () => {
     const skillInjector = promptHooks.find((hook: any) => hookText(hook).includes('skill-injector.mjs'));
 
     expect(keywordDetector?.timeout).toBe(30);
-    expect(skillInjector?.timeout).toBe(30);
+    expect(skillInjector?.timeout).toBe(120);
 
     const hooksDoc = readFileSync(join(__dirname, '..', '..', 'docs', 'HOOKS.md'), 'utf-8');
     const referenceDoc = readFileSync(join(__dirname, '..', '..', 'docs', 'REFERENCE.md'), 'utf-8');
 
     expect(hooksDoc).toContain('| `keyword-detector.mjs` | Detects magic keywords and invokes the corresponding skill | 30s outer host fuse; 8s trusted Worker limit |');
-    expect(hooksDoc).toContain('| `skill-injector.mjs` | Injects skill prompts | 30s outer host fuse; 12s trusted Worker limit |');
-    expect(hooksDoc).toContain('A command that never reaches `run.cjs` can consume its full 30s outer fuse.');
+    expect(hooksDoc).toContain('| `skill-injector.mjs` | Injects skill prompts, and the media context when `OMC_MEDIA_UNDERSTANDING=1` and, when its switches are set, the top-of-mind block (see below) | 120s outer host fuse; 12s trusted Worker limit, lifted to 120s while `OMC_MEDIA_UNDERSTANDING=1` |');
+    expect(hooksDoc).toContain('A command that never reaches `run.cjs` can consume its full outer fuse: 30s for `keyword-detector.mjs`, and 120s for `skill-injector.mjs`');
     expect(referenceDoc).toContain('| **UserPromptSubmit**   | `keyword-detector.mjs`, `skill-injector.mjs`');
-    expect(referenceDoc).toContain('30s outer fuse per command; 8s, 12s trusted Worker limits');
+    expect(referenceDoc).toContain('30s outer fuse per command, 120s for skill-injector; 8s, 12s trusted Worker limits');
     expect(referenceDoc).toContain('A command that never starts the runner can take the entire 30s per-command fuse');
   });
 
@@ -125,6 +125,28 @@ describe('run.cjs — graceful fallback for stale plugin paths', () => {
     }));
 
     expect(values).toEqual([8000, 12000, 4000, 27000]);
+  });
+
+  it('lifts the skill-injector Worker cap to the media budget only while OMC_MEDIA_UNDERSTANDING=1', () => {
+    const trustedPluginRoot = join(__dirname, '..', '..');
+    const policyProbe = `
+      const runner = require(process.argv[1]);
+      const root = process.argv[2];
+      const skill = require('node:path').join(root, 'scripts', 'skill-injector.mjs');
+      const outer = { event: 'UserPromptSubmit', timeoutMs: 120000 };
+      process.stdout.write(JSON.stringify(runner.resolveTrustedWorkerTimeoutMs(skill, outer)));
+    `;
+    const run = (media?: string): number => {
+      const env: NodeJS.ProcessEnv = { ...process.env };
+      delete env.OMC_MEDIA_UNDERSTANDING;
+      if (media !== undefined) env.OMC_MEDIA_UNDERSTANDING = media;
+      return JSON.parse(execFileSync(NODE, ['-e', policyProbe, RUN_CJS_PATH, trustedPluginRoot], { encoding: 'utf-8', env }));
+    };
+    expect(run()).toBe(12000);
+    expect(run('0')).toBe(12000);
+    const lifted = run('1');
+    expect(lifted).toBeGreaterThanOrEqual(110_000);
+    expect(lifted).toBeLessThanOrEqual(120_000);
   });
 
   it('exits 0 when no target argument is provided', () => {
@@ -548,6 +570,7 @@ describe('run.cjs trusted hook Worker selection', () => {
     ['post-tool-verifier.mjs', 'PostToolUse'],
     ['project-memory-posttool.mjs', 'PostToolUse'],
     ['post-tool-rules-injector.mjs', 'PostToolUse'],
+    ['computer-guard.mjs', 'PreToolUse'],
   ])('uses a Worker for exact trusted per-tool hook %s', (script, event) => {
     const root = join(tmpDir, `${script}-root`);
     const target = join(root, 'scripts', script);
@@ -558,8 +581,7 @@ describe('run.cjs trusted hook Worker selection', () => {
 
   it.each([
     ['context-guard-stop.mjs', 'Stop'],
-    ['workflow-drift-guard.mjs', 'Stop'],
-    ['code-simplifier.mjs', 'Stop'],
+    ['text-toolcall-guard.mjs', 'Stop'],
     ['pre-compact.mjs', 'PreCompact'],
     ['permission-handler.mjs', 'PermissionRequest'],
   ])('uses a Worker for exact trusted lightweight hook %s', (script, event) => {
@@ -570,10 +592,14 @@ describe('run.cjs trusted hook Worker selection', () => {
     expect(run(target, { CLAUDE_PLUGIN_ROOT: root })).toMatchObject({ status: 0, stdout: 'worker' });
   });
 
-  it('keeps budget-guard on the generic child path, not a Worker', () => {
-    const root = join(tmpDir, 'budget-guard-child-root');
-    const target = join(root, 'scripts', 'budget-guard.mjs');
-    createTrustedPlugin(root, { 'budget-guard.mjs': workerProbe }, 'Stop');
+  it.each([
+    ['budget-guard.mjs', 'Stop'],
+    ['workflow-drift-guard.mjs', 'Stop'],
+    ['code-simplifier.mjs', 'Stop'],
+  ])('keeps %s on the generic child path, not a Worker', (script, event) => {
+    const root = join(tmpDir, `${script}-child-root`);
+    const target = join(root, 'scripts', script);
+    createTrustedPlugin(root, { [script]: workerProbe }, event);
 
     expect(run(target, { CLAUDE_PLUGIN_ROOT: root })).toMatchObject({ status: 0, stdout: 'child' });
   });
@@ -625,6 +651,49 @@ describe('run.cjs trusted hook Worker selection', () => {
 
     expect(result.status, result.stderr).toBe(0);
     expect(Date.now() - started).toBeLessThan(12000);
+  });
+
+  // The timeout hooks/hooks.json declares for one script, in milliseconds.
+  function manifestTimeoutMs(script: string): number {
+    const hooks = JSON.parse(readFileSync(join(__dirname, '..', '..', 'hooks', 'hooks.json'), 'utf-8')).hooks as Record<
+      string,
+      Array<{ hooks: Array<{ command: string; args?: string[]; timeout: number }> }>
+    >;
+    for (const groups of Object.values(hooks)) {
+      for (const group of groups) {
+        for (const hook of group.hooks) {
+          if ([hook.command, ...(hook.args ?? [])].join(' ').endsWith(`/scripts/${script}`)) return hook.timeout * 1000;
+        }
+      }
+    }
+    throw new Error(`${script} has no hooks.json entry`);
+  }
+
+  it.each([
+    ['workflow-drift-guard.mjs', 'All done, everything is fixed and ready to merge.'],
+    ['code-simplifier.mjs', 'Done.'],
+  ])('fails open within its manifest timeout when git stalls for %s', (script, message) => {
+    if (process.platform === 'win32') return;
+    const root = join(__dirname, '..', '..');
+    const target = join(root, 'scripts', script);
+    const fixture = join(tmpDir, `stalled-git-${script}`);
+    const fakeBin = join(tmpDir, `stalled-git-bin-${script}`);
+    // A .git entry makes the state-root probe run git instead of skipping it.
+    mkdirSync(join(fixture, '.git'), { recursive: true });
+    mkdirSync(fakeBin, { recursive: true });
+    writeFileSync(join(fakeBin, 'git'), '#!/bin/sh\nexec sleep 30\n', { mode: 0o755 });
+
+    const started = Date.now();
+    const result = run(target, {
+      CLAUDE_PLUGIN_ROOT: root,
+      PATH: `${fakeBin}${delimiter}${process.env.PATH ?? ''}`,
+      DISABLE_OMC: '',
+      OMC_SKIP_HOOKS: '',
+    }, [], JSON.stringify({ cwd: fixture, hook_event_name: 'Stop', stop_hook_active: false, last_assistant_message: message }));
+    const elapsed = Date.now() - started;
+
+    expect(result.status, result.stderr).toBe(0);
+    expect(elapsed).toBeLessThan(manifestTimeoutMs(script));
   });
 
   it('executes the real post-tool verifier entrypoint inside its trusted Worker', () => {
