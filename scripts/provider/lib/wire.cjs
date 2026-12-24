@@ -50,8 +50,8 @@ function usesTranslation(models) {
 }
 
 // wireApi of the tier whose id is the requested model (opus, sonnet, haiku order). The context-window suffix is ignored on
-// both sides. A model that no tier names gets the wireApi of the sonnet tier when the profile translates (a profile translates all
-// of its tiers or none), else anthropic.
+// both sides. A model that no tier names gets the wireApi of the sonnet tier when the profile translates (a profile translates all of its tiers or none),
+// else anthropic.
 function wireApiFor(models, modelId) {
   if (!isObject(models) || typeof modelId !== 'string') return 'anthropic';
   const wanted = bareModelId(modelId);
@@ -80,6 +80,7 @@ class ToolIds {
     this.providerByClient = new Map();
   }
 
+  // A fresh id on every call: a provider may number its calls from 0 in each answer, so the id cannot derive from the provider id.
   toClient(providerId) {
     const clientId = `toolu_${randomBytes(12).toString('hex')}`;
     if (this.providerByClient.size >= this.limit) this.providerByClient.delete(this.providerByClient.keys().next().value);
@@ -104,7 +105,11 @@ function knownBlocks(blocks, allowed) {
   return blocks.flatMap((block) => {
     if (allowed.includes(block.type)) return [block];
     if (DROPPED_BLOCKS.includes(block.type)) return [];
-    return [{ type: 'text', text: `[content block "${block.type}" has no equivalent in this wire format; its content was not sent]` }];
+    if (block.type === 'tool_reference') {
+      return [{ type: 'text', text: `\n[tool reference: ${typeof block.tool_name === 'string' ? block.tool_name : 'unknown'}]\n` }];
+    }
+    const type = typeof block.type === 'string' ? block.type : 'unknown';
+    return [{ type: 'text', text: `\n[content block of type ${type} was not passed on because the model cannot read it]\n` }];
   });
 }
 
@@ -129,6 +134,10 @@ function imageUrl(block) {
 }
 
 function toolDefinition(tool) {
+  // Only custom tools reach the provider. A server tool (web_search, ...) would become a function the provider cannot run.
+  if (typeof tool.type === 'string' && tool.type !== 'custom') {
+    throw new WireError(`tool "${tool.name}" is a server tool (${tool.type}) and cannot be translated`);
+  }
   const definition = {
     name: tool.name,
     parameters: isObject(tool.input_schema) ? tool.input_schema : { type: 'object', properties: {} },
@@ -145,7 +154,10 @@ function functionToolsOf(body) {
   const choice = isObject(body.tool_choice) ? body.tool_choice : null;
   const forced = choice !== null && choice.type === 'tool' && !functions.some((tool) => tool.name === choice.name);
   if (tools.length > 0 && (functions.length === 0 || forced)) {
-    throw new WireError('server tools (web search and the like) are not supported by this wire format');
+    const blocked = tools.filter((tool) => !functions.includes(tool));
+    const names = blocked.map((tool) => (typeof tool.name === 'string' ? tool.name : '')).filter(Boolean);
+    if (forced && !functions.some((tool) => tool.name === choice.name)) names.push(String(choice.name));
+    throw new WireError(`server tools (${names.join(', ') || 'web search and the like'}) are not supported by this wire format`);
   }
   return functions;
 }
@@ -172,6 +184,18 @@ function toolInput(text) {
   }
   if (!isObject(value)) throw new WireError('upstream tool call arguments are not an object', 502);
   return value;
+}
+
+// Arguments of a tool call as an object, or null when they are not a complete JSON object (empty text is not complete).
+function completeInput(text) {
+  if (typeof text !== 'string' || text === '') return null;
+  let value;
+  try {
+    value = JSON.parse(text);
+  } catch {
+    return null;
+  }
+  return isObject(value) ? value : null;
 }
 
 function toolUseBlock(providerId, name, argumentsText, ids) {
@@ -269,7 +293,8 @@ function toResponsesRequest(body, ids) {
     }
     if (parts.length > 0) input.push({ role: 'user', content: parts });
   }
-  const out = { model: body.model, input, stream: body.stream === true };
+  // The history of each turn travels in full, so nothing is kept on the provider side.
+  const out = { model: body.model, input, stream: body.stream === true, store: false };
   const instructions = systemText(body.system);
   if (instructions !== '') out.instructions = instructions;
   if (body.max_tokens !== undefined) out.max_output_tokens = body.max_tokens;
@@ -316,7 +341,10 @@ function chatToAnthropic(json, model, ids) {
   if (!isObject(choice) || !isObject(choice.message)) throw new WireError('upstream answer has no message', 502);
   const content = [];
   if (typeof choice.message.content === 'string' && choice.message.content !== '') content.push({ type: 'text', text: choice.message.content });
+  // An answer cut at the output limit may stop inside a call's arguments; such a call is left out, so the client never runs it.
+  const cut = choice.finish_reason === 'length';
   for (const call of Array.isArray(choice.message.tool_calls) ? choice.message.tool_calls : []) {
+    if (cut && completeInput(call.function?.arguments) === null) continue;
     content.push(toolUseBlock(call.id, call.function?.name, call.function?.arguments, ids));
   }
   const usage = isObject(json.usage) ? json.usage : {};
@@ -330,19 +358,23 @@ function chatToAnthropic(json, model, ids) {
   });
 }
 
+// Arguments cut at the output limit are incomplete, so the answer is max_tokens even when a call was started.
 function responsesStopReason(toolUsed, incompleteReason) {
-  if (toolUsed) return 'tool_use';
-  return incompleteReason === 'max_output_tokens' ? 'max_tokens' : 'end_turn';
+  if (incompleteReason === 'max_output_tokens') return 'max_tokens';
+  return toolUsed ? 'tool_use' : 'end_turn';
 }
 
 function responsesToAnthropic(json, model, ids) {
   const content = [];
+  const cut = json.incomplete_details?.reason === 'max_output_tokens';
   for (const item of Array.isArray(json.output) ? json.output : []) {
     if (item.type === 'message') {
       for (const part of Array.isArray(item.content) ? item.content : []) {
         if (part.type === 'output_text' && typeof part.text === 'string' && part.text !== '') content.push({ type: 'text', text: part.text });
       }
     } else if (item.type === 'function_call') {
+      // A call cut at the output limit is left out, as in chatToAnthropic.
+      if (cut && completeInput(item.arguments) === null) continue;
       content.push(toolUseBlock(item.call_id, item.name, item.arguments, ids));
     }
   }

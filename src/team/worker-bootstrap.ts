@@ -86,6 +86,34 @@ export function generateMailboxTriggerMessage(
   return `${normalizedCount} new msg(s). Read ${mailboxPath}, act now, report concrete progress.`;
 }
 
+// Leader injection takes at most 200 characters and prepends an 18-character marker (see tmux-session.ts).
+const LEADER_INJECTION_LIMIT = 200;
+const LEADER_INJECTION_MARKER = '[OMC_TMUX_INJECT] ';
+
+function fitsLeaderInjection(trigger: string): boolean {
+  return trigger.length + LEADER_INJECTION_MARKER.length <= LEADER_INJECTION_LIMIT;
+}
+
+/**
+ * Trigger for a leader mailbox message. It names the mailbox path, which is absolute when the leader runs outside the
+ * repository root. When that path would overflow the leader injection, it names the read command instead, with the
+ * `omc` or plugin-bridge prefix from `formatOmcCliInvocation`. The closing ` act and report progress.` is dropped only
+ * when the sentence would overflow the injection with it, which the longer bridge prefix does for long team names.
+ */
+export function generateLeaderMailboxTriggerMessage(
+  teamName: string,
+  teamStateRoot = DEFAULT_INSTRUCTION_STATE_ROOT,
+  count = 1,
+): string {
+  const pathTrigger = generateMailboxTriggerMessage(teamName, 'leader-fixed', count, teamStateRoot);
+  if (fitsLeaderInjection(pathTrigger)) return pathTrigger;
+  const normalizedCount = Number.isFinite(count) ? Math.max(1, Math.floor(count)) : 1;
+  const readCommand = formatOmcCliInvocation(`team api mailbox-list --input '{"team_name":"${teamName}","worker":"leader-fixed"}' --json`);
+  const fullSentence = `${normalizedCount} new msg(s): run ${readCommand}, act and report progress.`;
+  if (fitsLeaderInjection(fullSentence)) return fullSentence;
+  return `${normalizedCount} new msg(s): run ${readCommand}.`;
+}
+
 export interface RecoveryContinuationInstruction {
   teamName: string;
   workerName: string;
