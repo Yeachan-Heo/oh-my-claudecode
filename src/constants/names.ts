@@ -50,6 +50,7 @@ export const TOOL_CATEGORIES = {
   ARTIFACT: 'artifact',
   CUSTOM: 'custom',
   DOCUMENT: 'document',
+  MEDIA: 'media',
   REVIEW: 'review',
   SECRETS: 'secrets',
   INFO: 'info',

@@ -8,6 +8,15 @@ export interface ProviderArgsOptions {
   pipePromptViaStdin?: boolean;
   promptFile?: string;
   readOnly?: boolean;
+  model?: string;
+  overrideWithEnvs?: boolean;
 }
 
 export function buildProviderArgs(provider: string, prompt: string, options?: ProviderArgsOptions): string[];
+
+export function resolveCopilotModel(env?: Readonly<Record<string, string | undefined>>): string | undefined;
+export function shouldPipePromptViaStdin(provider: string, prompt: unknown): boolean;
+
+export function buildProviderEnv(provider: string, env?: Record<string, string | undefined>): Record<string, string | undefined>;
+
+export function extractOpenhandsAnswer(stdout: string | undefined): string | undefined;
