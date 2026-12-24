@@ -5067,6 +5067,23 @@ async function main() {
       } catch { /* fail-open */ }
     }
 
+    // Opt-in delegate guard (OMC_DELEGATE=1): refuses send on level 1 and a hard block on every level. Loaded only when on.
+    if (process.env.OMC_DELEGATE === '1') {
+      const { delegateGuardDenial } = await import('./lib/delegate-guard.mjs');
+      const writeTargets = writeTargetPaths(toolName, data, directory);
+      const delegateReason = delegateGuardDenial(toolName, data, { cwd: directory, stateDir, env: process.env, writeTargets });
+      if (delegateReason) {
+        const reason = denialReasonWithCounter('delegate', delegateReason, data, stateDir);
+        if (reason !== null) {
+          emitPreToolUseOutput({
+            continue: true,
+            hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason: reason },
+          }, data);
+          return;
+        }
+      }
+    }
+
     // Opt-in automatic checkpoints and first-write turn saves (OMC_AUTO_CHECKPOINT=1, OMC_AUTO_COMMIT=1). Only calls that
     // pass the checks above reach this point. Fail-open: the tool runs whatever happens here.
     if (process.env.OMC_AUTO_CHECKPOINT === '1' || process.env.OMC_AUTO_COMMIT === '1') {
