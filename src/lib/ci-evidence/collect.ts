@@ -58,8 +58,8 @@ function asString(value: unknown, what: string): string {
   return value;
 }
 
-/** Checks the attempt against the policy: repository, workflow, branch, commit, push event, success and age. */
-function checkAttempt(run: Record<string, unknown>, policy: CiPolicy, attempt: number, now: number): void {
+/** Checks the attempt against the policy: repository, workflow, branch, commit, push event and success. */
+function checkAttempt(run: Record<string, unknown>, policy: CiPolicy, attempt: number): void {
   const repository = asRecord(run.repository, 'the run repository');
   if (repository.id !== policy.repositoryId) refuse('the run repository id differs from the policy');
   if (asString(repository.full_name, 'the run repository name').toLowerCase() !== policy.repository.toLowerCase()) {
@@ -72,20 +72,41 @@ function checkAttempt(run: Record<string, unknown>, policy: CiPolicy, attempt: n
   if (run.event !== 'push') refuse(`the run event is ${String(run.event)}, not push`);
   if (run.run_attempt !== attempt) refuse('the run attempt differs from the requested attempt');
   if (run.status !== 'completed' || run.conclusion !== 'success') refuse('the run did not complete successfully');
-  const completed = Date.parse(asString(run.completed_at, 'the run completion time'));
-  if (!Number.isFinite(completed) || now - completed > CI_POLICY_LIMITS.maxResultAgeMs) {
-    refuse('the run completed more than 7 days ago or its completion time is invalid');
-  }
 }
 
-/** The jobs named by the policy, each with the steps it requires. A missing, duplicated or unsuccessful step refuses. */
-function collectJobs(policy: CiPolicy, attemptPath: string, gh: GhGet): CiBundleJob[] {
+/** The job list of the attempt: complete and within the job limit. */
+function listJobs(attemptPath: string, gh: GhGet): unknown[] {
   const listing = asRecord(gh(`${attemptPath}/jobs?per_page=100`), 'the job list');
   const jobs = asArray(listing.jobs, 'the job list');
   if (typeof listing.total_count !== 'number' || listing.total_count > CI_POLICY_LIMITS.jobs) {
     refuse(`the run has more than ${CI_POLICY_LIMITS.jobs} jobs`);
   }
   if (jobs.length !== listing.total_count) refuse('the job list is incomplete');
+  return jobs;
+}
+
+/**
+ * The time the attempt completed: the latest completion time of its jobs. GitHub returns no completion time for the
+ * run attempt itself, so the run's own fields are never used for it.
+ */
+function attemptCompletedAt(jobs: unknown[]): string {
+  let latest: string | undefined;
+  let latestMs = Number.NEGATIVE_INFINITY;
+  for (const job of jobs) {
+    const completedAt = asString(asRecord(job, 'a job').completed_at, 'a job completion time');
+    const ms = Date.parse(completedAt);
+    if (!Number.isFinite(ms)) refuse('a job completion time is invalid');
+    if (ms > latestMs) {
+      latest = completedAt;
+      latestMs = ms;
+    }
+  }
+  if (latest === undefined) refuse('the run has no jobs');
+  return latest;
+}
+
+/** The jobs named by the policy, each with the steps it requires. A missing, duplicated or unsuccessful step refuses. */
+function collectJobs(policy: CiPolicy, jobs: unknown[]): CiBundleJob[] {
   return Object.keys(policy.checks)
     .sort()
     .map((jobName) => {
@@ -146,8 +167,11 @@ export function collectCiBundle(
   const repo = `repos/${policy.repository}`;
   const attemptPath = `${repo}/actions/runs/${run}/attempts/${attempt}`;
   const attemptRun = asRecord(gh(attemptPath), 'the run attempt');
-  checkAttempt(attemptRun, policy, attempt, now);
-  const jobs = collectJobs(policy, attemptPath, gh);
+  checkAttempt(attemptRun, policy, attempt);
+  const jobList = listJobs(attemptPath, gh);
+  const completedAt = attemptCompletedAt(jobList);
+  if (now - Date.parse(completedAt) > CI_POLICY_LIMITS.maxResultAgeMs) refuse('the run completed more than 7 days ago');
+  const jobs = collectJobs(policy, jobList);
   const pins = collectPins(policy, repo, gh);
   return {
     v: 1,
@@ -159,7 +183,7 @@ export function collectCiBundle(
     commit: policy.commit,
     event: 'push',
     conclusion: 'success',
-    completed_at: String(attemptRun.completed_at),
+    completed_at: completedAt,
     run_id: run,
     attempt,
     jobs,

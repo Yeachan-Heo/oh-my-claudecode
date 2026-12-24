@@ -12,7 +12,8 @@
 // Known limits of anyPathJudge (the TDD guard, which keeps every path and then reads its extension): a copy, move, install, link or rsync into a
 // directory reports the directory, find -exec and find -delete report the start directory, a tar or unzip member reports the directory it
 // extracts into, and xargs reads only the first argument of the feeder before it. The guard refuses none of these writes to a source file.
-// A relative path needs a working directory of the hook: the scanner reads one only when it is an absolute POSIX path (a Windows cwd gives none).
+// A relative path needs a working directory of the hook: an absolute POSIX path or a drive-letter path (C:\dir, C:/dir). A drive-letter path is kept in
+// its Windows form; a Git Bash path (/c/dir) is read as a POSIX path and is not mapped to a drive.
 //
 // Not resolved (known limits, for both judges): variables and command substitutions inside the path, CDPATH, a cd later in the body
 // of a condition or loop than its first command or on the line after elif, a cd run by env, nice, timeout or command time,
@@ -23,7 +24,7 @@
 // the commands of tar --rsh-command and --rmt-command (remote archives), wildcard or listed (-T) archive members, commands that are not
 // listed (mkswap, blkdiscard, losetup, cryptsetup, mdadm, ...).
 
-import { posix } from 'node:path';
+import { posix, win32 } from 'node:path';
 import { tokenizeBash } from './shell-parse.mjs';
 import { envSplitText } from './shell-options.mjs';
 import { DEV_WRAPPERS, wrapperTakesValue } from './shell-wrappers.mjs';
@@ -69,9 +70,9 @@ const protectedDir = (cwd) => activeJudge.protectedDir(cwd);
 // The directory that env -C TARGET starts its command in: TARGET (relative to base, or to the directory in force), null when it cannot be told.
 function wrapperDir(target, base) {
   if (target === undefined || target.includes('\u0000') || target.startsWith('~')) return null;
-  if (target.startsWith('/')) return posix.normalize(target).replace(/\/+$/, '') || '/';
+  if (isAbsolutePath(target)) return absoluteDir(target);
   const from = base === undefined ? scanCwd : base;
-  return typeof from === 'string' ? posix.normalize(`${from}/${target}`).replace(/\/+$/, '') || '/' : from;
+  return typeof from === 'string' ? joinDir(from, target) : from;
 }
 
 // cd, pushd and popd: the directory in force for the relative paths that follow, until the end of the command (a group or a subshell is read as if it did not end).
@@ -82,8 +83,8 @@ function changeDir(name, args) {
   const target = args[i];
   if (target === undefined || target === '-' || target.includes('\u0000') || /^[~+-]/.test(target)) scanCwd = null; // HOME, OLDPWD, a variable, a substitution, the stack of pushd
   else if (target === '') return;
-  else if (target.startsWith('/')) scanCwd = posix.normalize(target).replace(/\/+$/, '') || '/';
-  else if (typeof scanCwd === 'string') scanCwd = posix.normalize(`${scanCwd}/${target}`).replace(/\/+$/, '') || '/';
+  else if (isAbsolutePath(target)) scanCwd = absoluteDir(target);
+  else if (typeof scanCwd === 'string') scanCwd = joinDir(scanCwd, target);
 }
 
 // Text of a word after quote removal; every expansion becomes a NUL, so "$HOME/dev/x" is not read as /dev/x and "/dev/$x" stays under /dev.
@@ -157,21 +158,22 @@ const WRITE_LEADING = new Set(['then', 'do', 'else', 'elif', '{', '!', 'if', 'wh
 const baseName = (value) => String(value).replace(/\/+$/, '').split('/').pop();
 const isAssignment = (value) => /^[A-Za-z_][A-Za-z0-9_]*=/.test(value);
 
-// [name, ...args] without leading keywords, assignments and wrappers: { name, args, xargs, replace }, or null when nothing is left.
-// xargs: the command is fed by a pipe; replace: the replace string of xargs -I, -i or --replace. env -S TEXT is a command line of its own: it
+// [name, ...args] without leading keywords, assignments and wrappers: { name, args, xargs, replace, delim }, or null when nothing is left.
+// xargs: the command is fed by xargs; replace: the replace string of xargs -I, -i or --replace; delim: the value of xargs -d. env -S TEXT is a command line of its own: it
 // comes back as eval with TEXT followed by the remaining arguments, but when TEXT starts with an option or with time (a program to env) its words go through env's options again.
 export function unwrapCommand(values, keywords = new Set()) { // keywords: indexes of the words that are a plain unquoted time at the start of a pipeline
   let at = 0;
   let keyword = true; // still at the start of the command, where time is the keyword of the shell (only -p and -- follow it)
   let xargs = false;
   let replace;
+  let delim; // the delimiter of xargs -d or --delimiter; undefined: the words of its input are read with the quote rules
   let dir; // the directory env -C or --chdir puts the wrapped command in (a path, null when unknown); undefined: the directory in force
   for (;;) {
     while (at < values.length && (isAssignment(values[at]) || WRITE_LEADING.has(values[at]) || values[at] === 'function')) { if (isAssignment(values[at])) keyword = false; at += values[at] === 'function' ? 2 : 1; } // function NAME { ...
     if (at >= values.length) return null;
     const name = baseName(values[at]);
     const spec = Object.hasOwn(DEV_WRAPPERS, name) ? DEV_WRAPPERS[name] : null;
-    if (!spec) return { name, args: values.slice(at + 1), xargs, replace, dir };
+    if (!spec) return { name, args: values.slice(at + 1), xargs, replace, dir, delim };
     const timeKeyword = keyword && name === 'time' && keywords.has(at);
     if (!timeKeyword) keyword = false;
     let i = at + 1;
@@ -199,6 +201,8 @@ export function unwrapCommand(values, keywords = new Set()) { // keywords: index
         if (a === '-I') replace = values[i + 1];
         const m = /^(?:-I(.+)|-i(.*)|--replace(?:=(.*))?)$/.exec(a);
         if (m) replace = m[1] ?? (m[2] || m[3] || '{}');
+        const d = xargsDelimiterOf(a, values[i + 1], spec);
+        if (d !== undefined) delim = d;
       }
       if (wrapperTakesValue(spec.val, a)) i++;
       else if (!a.startsWith('--')) { // a cluster of short options: the first letter with a value takes the rest of the word, or the next word when it ends the cluster
@@ -466,7 +470,7 @@ function tarExtractDir(args, name) {
   let inArchive = null;
   for (const [, dir, member] of steps) {
     if (dir !== null) {
-      current = dir.startsWith('/') ? posix.normalize(dir) : current === null ? dir : posix.join(current, dir);
+      current = isAbsolutePath(dir) ? absoluteDir(dir) : current === null ? dir : joinDir(current, dir);
       found ??= changedIn(current);
     } else if (member && current?.startsWith('/')) inArchive ??= archiveMemberInDev([current], [member]); // a member with no component left is skipped
   }
@@ -524,7 +528,8 @@ function extraCommand(name, args) {
     }
     if (!dirs.length && typeof scanCwd === 'string') dirs.push(scanCwd); // without -d the members go to the directory of the session
     for (const value of dirs) { const f = hit(changedIn(value)); if (f) return f; }
-    return takeEach(name, archiveTargets(dirs.map((d) => (d.startsWith('/') || typeof scanCwd !== 'string' ? d : posix.join(scanCwd, d))).filter((d) => d.startsWith('/')).map((d) => posix.normalize(d)), shorts.includes('j') ? [] : members)); // -j drops the directories of the members
+    const absoluteDirs = dirs.map((d) => (isAbsolutePath(d) ? absoluteDir(d) : typeof scanCwd !== 'string' ? d : joinDir(scanCwd, d)));
+    return takeEach(name, archiveTargets(absoluteDirs, shorts.includes('j') ? [] : members)); // -j drops the directories of the members
   }
   if (name === 'awk' || name === 'gawk') { // -i inplace, --include=inplace: the gawk extension that rewrites the files
     const { operands, values } = parseGetopt(args, 'fvFeEilW', (n) => ['--file', '--assign', '--field-separator', '--source', '--exec', '--load'].includes(n) || longIs(n, '--include', 5));
@@ -671,6 +676,57 @@ function heredocAt(heredocs, start) {
   return index.get(start);
 }
 
+// The delimiter of xargs -d CHAR or --delimiter (attached, in a cluster of short options, or as the next word); undefined when a is not that option.
+// A letter before d that takes a value (or an optional one) ends the cluster, so a d in the value of that letter is no delimiter.
+function xargsDelimiterOf(a, next, spec) {
+  if (a.startsWith('--')) {
+    const eq = a.indexOf('=');
+    const name = eq > 0 ? a.slice(0, eq) : a;
+    if (!longIs(name, '--delimiter', 3)) return undefined;
+    return eq > 0 ? a.slice(eq + 1) : next;
+  }
+  for (let k = 1; k < a.length; k++) {
+    if (a[k] === 'd') return k + 1 < a.length ? a.slice(k + 1) : next;
+    if (spec.val.includes(`-${a[k]}`) || spec.opt?.includes(a[k])) return undefined;
+  }
+  return undefined;
+}
+
+// The character xargs reads as its delimiter: one character, or a C escape (\a \b \f \n \r \t \v \\, octal \NNN, hex \xHH); null when it reads none.
+const xargsDelimiterChar = (value) => {
+  if (value.length === 1) return value;
+  const numeric = /^\\(?:([0-7]{1,3})|x([0-9a-fA-F]{1,2}))$/.exec(value);
+  if (numeric) return String.fromCharCode(numeric[1] !== undefined ? parseInt(numeric[1], 8) : parseInt(numeric[2], 16));
+  const named = { '\\a': '\x07', '\\b': '\b', '\\f': '\f', '\\n': '\n', '\\r': '\r', '\\t': '\t', '\\v': '\v', '\\\\': '\\' };
+  return Object.hasOwn(named, value) ? named[value] : null;
+};
+
+// The words xargs makes of its input: an unquoted blank or newline ends a word, quote characters are removed, and a backslash outside quotes keeps the next character (inside quotes it is an ordinary character, as GNU xargs reads it).
+const xargsWords = (text, delim) => {
+  const delimChar = delim === undefined ? null : xargsDelimiterChar(delim);
+  if (delimChar !== null) return text.split(delimChar); // with -d, quotes and backslashes are ordinary characters and only the delimiter ends a word
+  const words = [];
+  let word = '';
+  let inWord = false;
+  let quote = null;
+  for (let i = 0; i < text.length; i++) {
+    const c = text[i];
+    if (quote === null && (c === ' ' || c === '\t' || c === '\n')) { if (inWord) words.push(word); word = ''; inWord = false; }
+    else if (quote === null && (c === '"' || c === "'")) { quote = c; inWord = true; }
+    else if (c === quote) quote = null;
+    else if (c === '\\' && quote === null) { word += text[++i] ?? ''; inWord = true; }
+    else { word += c; inWord = true; }
+  }
+  if (inWord) words.push(word);
+  return words;
+};
+
+// The first path the judge keeps among the words that here-strings and here-documents hand to xargs, read from the directory in force as a feeder's word is.
+const fedPathIn = (texts, delim) => {
+  for (const text of texts) for (const word of xargsWords(text, delim)) { const path = changedIn(word); if (path) return path; }
+  return null;
+};
+
 // Findings in a command list. The heredocs of the whole text are looked up by the offset of their redirection.
 function scanTokens(tokens, heredocs, depth) {
   if (depth > MAX_WRITE_DEPTH) return take(activeJudge.nested('a nested command', tokens, scanCwd));
@@ -722,11 +778,12 @@ function scanTokens(tokens, heredocs, depth) {
       if (unwrapped.dir !== undefined) scanCwd = unwrapped.dir; // env -C: the directory of the wrapped command only
       found = writeCommand(unwrapped.name, unwrapped.args, fed, depth);
       // the path from the pipe lands at the end of the arguments, or in the place of the replace string of xargs -I
-      if (!found && unwrapped.xargs && pipeDev) {
+      const feedDev = pipeDev ?? (unwrapped.xargs && !found ? fedPathIn(fed, unwrapped.delim) : null); // the path xargs reads from a pipe, or from a here-string or here-document
+      if (!found && unwrapped.xargs && feedDev) {
         // A judge that reads paths lexically gets the piped path itself: the placeholder below has a NUL byte, which it cannot read.
-        const place = activeJudge.lexicalMembers ? pipeDev : '/dev/\u0000';
+        const place = activeJudge.lexicalMembers ? feedDev : '/dev/\u0000';
         const piped = unwrapped.replace ? unwrapped.args.map((a) => a.split(unwrapped.replace).join(place)) : [...unwrapped.args, place];
-        if (writeCommand(unwrapped.name, piped, [], depth)) found = { what: `xargs ${unwrapped.name}`, path: pipeDev };
+        if (writeCommand(unwrapped.name, piped, [], depth)) found = { what: `xargs ${unwrapped.name}`, path: feedDev };
       }
       scanCwd = inForce;
     }
@@ -837,9 +894,9 @@ function unreadLabel(parsed) {
 // The paths of the archive members of one command, each joined with the extraction directories. The /dev judge keeps the members that
 // reach /dev (archiveMemberInDev); the lexical judge names every member path.
 function archiveTargets(dirs, members) {
-  if (!activeJudge.lexicalMembers) return [archiveMemberInDev(dirs, members)];
-  const absolute = dirs.filter((d) => d.startsWith('/'));
-  return members.flatMap((m) => (m.startsWith('/') ? [changedIn(m)] : absolute.map((d) => changedIn(posix.join(d, m)))));
+  if (!activeJudge.lexicalMembers) return [archiveMemberInDev(dirs.filter((d) => d.startsWith('/')), members)];
+  const absolute = dirs.filter((d) => isAbsolutePath(d));
+  return members.flatMap((m) => (m.startsWith('/') ? [changedIn(m)] : absolute.map((d) => changedIn(joinDir(d, m)))));
 }
 
 // The first path of a list that the walk keeps as a finding of this command (take on each, in order), or null.
@@ -863,9 +920,31 @@ export function changedPath(values, { cwd, judge }) {
   return null;
 }
 
+// A drive-letter path (C:\dir or C:/dir): handled with the win32 rules. A path that starts with a slash: the POSIX rules.
+const DRIVE_PATH = /^[A-Za-z]:[\\/]/;
+
+function isAbsolutePath(p) {
+  return p.startsWith('/') || DRIVE_PATH.test(p);
+}
+
+// The lexical absolute form of an absolute path, with no trailing separator except at a root.
+function absoluteDir(p) {
+  return DRIVE_PATH.test(p) ? winDir(win32.normalize(p)) : posix.normalize(p).replace(/\/+$/, '') || '/';
+}
+
+// The directory that rel names from from, an absolute path of either flavour.
+function joinDir(from, rel) {
+  return DRIVE_PATH.test(from) ? winDir(win32.join(from, rel)) : posix.normalize(`${from}/${rel}`).replace(/\/+$/, '') || '/';
+}
+
+// C:\ keeps its separator; any other trailing separator goes.
+function winDir(p) {
+  return p.length > 3 ? p.replace(/[\\/]+$/, '') : p;
+}
+
 // The working directory of a scan: an absolute path, else none (undefined).
 function normalizeCwd(cwd) {
-  return typeof cwd === 'string' && cwd.startsWith('/') && !cwd.includes('\u0000') ? posix.normalize(cwd).replace(/\/+$/, '') || '/' : undefined;
+  return typeof cwd === 'string' && !cwd.includes('\u0000') && isAbsolutePath(cwd) ? absoluteDir(cwd) : undefined;
 }
 
 // The judge that keeps every path the command names, as a lexical absolute path, read from the working directory of the call. It keeps
@@ -875,9 +954,9 @@ export const anyPathJudge = {
   begin() {},
   locate(raw, _follow, resolve, cwd) {
     if (raw === '' || raw.includes('\u0000') || raw.startsWith('~')) return null;
-    if (raw.startsWith('/')) return posix.normalize(raw).replace(/\/+$/, '') || '/';
+    if (isAbsolutePath(raw)) return absoluteDir(raw);
     if (!resolve || typeof cwd !== 'string') return null;
-    return posix.normalize(`${cwd}/${raw}`).replace(/\/+$/, '') || '/';
+    return joinDir(cwd, raw);
   },
   keep: (kind) => kind !== 'metadata', // a mode, owner, ACL or time change of a file is no write of its content
   unknown: () => null,

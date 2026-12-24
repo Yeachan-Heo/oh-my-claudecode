@@ -7,6 +7,8 @@ import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { existsSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { execFileSync } from 'node:child_process';
 
 import { add, closeStore, openStore } from '../../scripts/lib/fts-store.mjs';
 import { compressedMarker } from '../../scripts/lib/tool-output-compress.mjs';
@@ -16,6 +18,7 @@ import { buildAllTools, getEnabledTools, type ToolDef } from '../mcp/tool-regist
 import { getOmcRoot, validateWorkingDirectory } from '../lib/worktree-paths.js';
 
 const SWITCHES = ['OMC_STATE_DIR', 'OMC_OUTPUT_INDEX', 'OMC_DISABLE_TOOLS', 'OMC_COMPRESS_OUTPUT', 'OMC_COMPRESS_TOOLS'] as const;
+const HOOK_PATH = fileURLToPath(new URL('../../scripts/post-tool-verifier.mjs', import.meta.url));
 const ON = { OMC_OUTPUT_INDEX: '1' };
 const REPLY_MAX_BYTES = 3000;
 const bytes = (text: string) => Buffer.byteLength(text, 'utf8');
@@ -158,6 +161,27 @@ describe('output_fetch: slices, patterns and the bound of a reply', () => {
     expect(text).toBe(body.slice(100, 150));
   });
 
+  it('pages through a non-ASCII output: each reply is within 3 000 bytes, and next_offset continues where the text ends', async () => {
+    const body = `${'ż'.repeat(4000)}END`;
+    const sha = indexEntry({ sourceKey: 'fetch-pages', kind: 'tool:WebFetch', tool: 'WebFetch', text: body });
+    let offset = 0;
+    let next = '';
+    let collected = '';
+    for (let page = 0; page < 10 && next !== 'null'; page += 1) {
+      const reply = await call('output_fetch', { sha, offset });
+      const text = replyText(reply);
+      expect(bytes(text)).toBeLessThanOrEqual(REPLY_MAX_BYTES);
+      const lines = text.split('\n');
+      const meta = lines.find((line) => line.startsWith('[output_fetch ')) ?? '';
+      next = /next_offset=(\d+|null)/.exec(meta)?.[1] ?? '';
+      expect(next, meta).not.toBe('');
+      collected += lines.slice(lines.indexOf(meta) + 1, lines.indexOf('--- END UNTRUSTED CLI RESPONSE ---')).join('\n');
+      if (next !== 'null') offset = Number(next);
+    }
+    expect(next).toBe('null');
+    expect(collected).toBe(body);
+  });
+
   it('keeps a reply of non-ASCII text within 3 000 bytes', async () => {
     const body = '€'.repeat(5000);
     const sha = indexEntry({ sourceKey: 'fetch-bytes', kind: 'tool:WebFetch', tool: 'WebFetch', text: body });
@@ -227,12 +251,17 @@ describe('compressed tool results point at their original', () => {
     expect(compressedMarker(base)).toBe('[omc-compressed: 61440→7210 B, kind=log, original: /state/compress/s/abc.txt]');
   });
 
-  it('the hook indexes the original with the switch on, and output_fetch reads it back by the marker sha', async () => {
-    const response = { stdout: log60k(), stderr: '', interrupted: false, isImage: false };
-    const out = withEnv({ OMC_COMPRESS_OUTPUT: '1', OMC_OUTPUT_INDEX: '1' }, () =>
-      composeToolOutput({ tool_name: 'Bash', session_id: 'sess-index', agent_id: 'a9', tool_response: response }, '', { stateRoot: omcRoot() }),
-    );
-    const stdout = out.updatedToolOutput.stdout as string;
+  it('the hook, run as a process with both switches, indexes the original, and output_fetch reads it back by the marker sha', async () => {
+    // The hook computes its state root from the payload cwd, as in production; the tool reads the same root from the project cwd.
+    const cwd = validateWorkingDirectory();
+    const input = { hook_event_name: 'PostToolUse', cwd, tool_name: 'Bash', session_id: 'sess-index', agent_id: 'a9', tool_response: { stdout: log60k(), stderr: '', interrupted: false, isImage: false } };
+    const hook = JSON.parse(execFileSync('node', [HOOK_PATH], {
+      cwd,
+      input: JSON.stringify(input),
+      encoding: 'utf-8',
+      env: { ...process.env, OMC_STATE_DIR: stateDir, OMC_COMPRESS_OUTPUT: '1', OMC_OUTPUT_INDEX: '1' },
+    }));
+    const stdout = hook.hookSpecificOutput.updatedToolOutput.stdout as string;
     const match = /output_fetch \{sha: ([0-9a-f]{12})\}/.exec(stdout);
     expect(match, stdout.slice(-300)).not.toBeNull();
 

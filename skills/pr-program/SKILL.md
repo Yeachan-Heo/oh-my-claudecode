@@ -27,22 +27,28 @@ Follows one program of pull requests spread over several repositories. Each run 
 
 ## Steps
 
-1. Check that the project `.gitignore` contains `.omc/`. Without it the monitor refuses to write (`not_ignored`); add the line first.
+1. Locate the skill files. Run this command; its output is the absolute skill directory, `<skill>`, used in every command of this skill. If it prints nothing, report that the skill files were not found and stop.
+
+   ```bash
+   for H in "${CLAUDE_SKILL_DIR}" "${CLAUDE_PLUGIN_ROOT}/skills/pr-program" "${OMC_PLUGIN_ROOT:-}/skills/pr-program"; do [ -f "$H/scripts/monitor-state.mjs" ] && break; H=; done; echo "$H"
+   ```
+
+   Check that the project `.gitignore` contains `.omc/`. Without it the monitor refuses to write (`not_ignored`) when the state directory is inside a git repository; add the line first. A state directory outside every repository (`OMC_STATE_DIR`, a workspace without a repository, `~/.omc`) is not checked.
 2. Ask for the state directory from the project root, then take the snapshot into it:
 
    ```
-   node ${CLAUDE_SKILL_DIR}/scripts/monitor-state.mjs --id <id> --print-state-dir
+   node "<skill>/scripts/monitor-state.mjs" --id <id> --print-state-dir
    mkdir -p <state>
-   node ${CLAUDE_SKILL_DIR}/scripts/collect-snapshot.mjs --repos <list> [--author <login>] [--states <list>] [--since <ISO date>] [--limit <n>] [--priorities <file>] > <state>/current.json
+   node "<skill>/scripts/collect-snapshot.mjs" --repos <list> [--author <login>] [--states <list>] [--since <ISO date>] [--limit <n>] [--priorities <file>] > <state>/current.json
    ```
 
-   `<state>` is the path printed by the first command: the `.omc` root of the git repository, then `state/pr-program/<id>`.
+   `<state>` is the path printed by the first command.
 
    If the command fails (gh missing, not logged in, repository not visible), report the error text and stop. Do not guess rows.
 3. Record the run and compare with the baseline:
 
    ```
-   node ${CLAUDE_SKILL_DIR}/scripts/monitor-state.mjs --id <id> --current <state>/current.json [--every <interval>] [--reset-baseline]
+   node "<skill>/scripts/monitor-state.mjs" --id <id> --current <state>/current.json [--every <interval>] [--reset-baseline]
    ```
 
    A quiet run prints nothing; then say nothing to the user. Otherwise it prints a JSON delta:
@@ -58,9 +64,9 @@ The first run for an id has no baseline: every row appears as added and the base
 
 With `--every <interval>`, after a successful run print exactly one line for the user to start monitoring with `/loop`, carrying this run's values and scope flags:
 
-`/loop <interval> Read ${CLAUDE_SKILL_DIR}/SKILL.md and run: reconcile --id <id> <scope flags>`
+`/loop <interval> Read <skill>/SKILL.md and run: reconcile --id <id> <scope flags>`
 
-`${CLAUDE_SKILL_DIR}` is substituted by the host when this skill loads, so the printed path is the installed `SKILL.md`. Each `/loop` firing reads that file and runs Steps 2 to 4 itself; it does not invoke this skill through the model. A quiet firing prints nothing, so the loop stays silent until something material changes.
+`<skill>` is the absolute path from Step 1, written out in the printed line. Print the resolved path, never the `${...}` token: a skill body read as a file is not substituted by the host. Each `/loop` firing reads that file and runs Steps 2 to 4 itself; it does not invoke this skill through the model. A quiet firing prints nothing, so the loop stays silent until something material changes.
 
 ## Limits
 

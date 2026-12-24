@@ -7,7 +7,7 @@
  */
 
 import { createHash } from "crypto";
-import { mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from "fs";
+import { existsSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from "fs";
 import { dirname, join, relative, resolve } from "path";
 import { z } from "zod";
 import { getOmcRoot } from "../lib/worktree-paths.js";
@@ -27,13 +27,17 @@ import {
 } from "../../scripts/lib/repo-map-config.mjs";
 import {
   AST_GREP_RECOVERY_GUIDANCE,
-  getFilesForLanguage,
+  getFilesForLanguages,
   getSgModule,
   validateToolPath,
+  type WalkLimit,
 } from "./ast-tools.js";
 
 const MAX_FILES = 1000;
 const FIRST_PASS_MS = 20_000;
+// The background refresh lists the folder for at most this long and this many directory entries. A manual repo_map call is not bounded.
+const REFRESH_LIST_MS = 30_000;
+const REFRESH_MAX_ENTRIES = 200_000;
 
 interface CachedFile {
   mtimeMs: number;
@@ -51,6 +55,11 @@ interface ScannedFile {
 
 function text(message: string) {
   return { content: [{ type: "text" as const, text: message }] };
+}
+
+/** The cached entries whose file is still in the folder: a listing cut at the limit keeps these, never the entries of deleted files. */
+function keepExisting(root: string, files: Record<string, CachedFile>): Record<string, CachedFile> {
+  return Object.fromEntries(Object.entries(files).filter(([rel]) => existsSync(join(root, rel))));
 }
 
 /** One cache file per scanned folder, under the OMC state directory. */
@@ -87,10 +96,11 @@ function writeCache(path: string, files: Record<string, CachedFile>): void {
 function selectSourceFiles(
   root: string,
   priority: Set<string>,
+  limit?: WalkLimit,
 ): { selected: string[]; available: number; counts: [string, number][] } {
-  const perLanguage = SYMBOL_LANGUAGES.map((lang) =>
-    getFilesForLanguage(root, lang, Number.POSITIVE_INFINITY).sort(),
-  );
+  // One walk for every language: the limit counts each entry once, so the languages share it.
+  const listed = getFilesForLanguages(root, SYMBOL_LANGUAGES, Number.POSITIVE_INFINITY, limit);
+  const perLanguage = SYMBOL_LANGUAGES.map((lang) => (listed.get(lang) ?? []).sort());
   const available = perLanguage.reduce((total, files) => total + files.length, 0);
 
   const selected = new Set<string>();
@@ -206,11 +216,13 @@ export const repoMapTool = {
       .optional()
       .describe("Folder to map (default: current directory)"),
   },
-  handler: async (args: {
-    focus?: string[];
-    budget_tokens?: number;
-    path?: string;
-  }) => {
+  handler: (args: { focus?: string[]; budget_tokens?: number; path?: string }) => mapFolder(args),
+};
+
+async function mapFolder(
+  args: { focus?: string[]; budget_tokens?: number; path?: string },
+  limit?: WalkLimit,
+) {
     const { focus = [], budget_tokens = DEFAULT_BUDGET_TOKENS, path = "." } = args;
 
     try {
@@ -229,9 +241,11 @@ export const repoMapTool = {
         ...focus.map((file) => toPosix(relative(root, resolve(root, file)))),
         ...recentGitFiles(root),
       ]);
-      const { selected, available, counts } = selectSourceFiles(root, personal);
-      const scan = await scanFolder(root, selected, readCache(cacheFile));
-      if (scan.changed) writeCache(cacheFile, scan.cache);
+      const { selected, available, counts } = selectSourceFiles(root, personal, limit);
+      const previous = readCache(cacheFile);
+      const scan = await scanFolder(root, selected, previous);
+      // A listing cut at the limit did not reach every file: the cached entries it did not reach stay in the cache, unless their file is gone.
+      if (scan.changed) writeCache(cacheFile, limit?.stopped ? { ...keepExisting(root, previous), ...scan.cache } : scan.cache);
 
       const ranked = orderByRank(scan.scanned, personal);
 
@@ -257,5 +271,9 @@ export const repoMapTool = {
     } catch (error) {
       return text(`Error in repo map: ${error instanceof Error ? error.message : String(error)}`);
     }
-  },
-};
+}
+
+/** The background refresh: maps the folder with the listing bounded by REFRESH_LIST_MS and maxEntries (REFRESH_MAX_ENTRIES unless a test passes less). */
+export function refreshRepoMap(directory: string, maxEntries = REFRESH_MAX_ENTRIES) {
+  return mapFolder({ path: directory }, { deadline: Date.now() + REFRESH_LIST_MS, maxEntries, seen: 0 });
+}

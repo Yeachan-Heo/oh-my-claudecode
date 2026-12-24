@@ -59,11 +59,15 @@ const NON_PUBLIC_IPV6_RANGES: ReadonlyArray<[string, number]> = [
   ['::', 96], // IPv4-compatible, includes ::
   ['::ffff:0:0', 96], // IPv4-mapped
   ['64:ff9b::', 96], // NAT64
+  ['64:ff9b:1::', 48], // NAT64 local-use (RFC 8215)
   ['100::', 64], // discard
+  ['2001::', 32], // Teredo, embeds an IPv4 address
   ['2001:db8::', 32], // documentation
+  ['3fff::', 20], // documentation, RFC 9637
   ['2002::', 16], // 6to4
   ['fc00::', 7], // unique local
   ['fe80::', 10], // link-local
+  ['fec0::', 10], // deprecated site-local
   ['ff00::', 8], // multicast
 ];
 /** The dotted IPv4 text as a number, for a value that isIP has already accepted as IPv4. */
@@ -382,4 +386,83 @@ export async function validatePublicHttpUrl(
     }
   }
   return { allowed: true, addresses };
+}
+
+export type PinnedResolution =
+  | { allowed: true; address: string; family: 4 | 6 }
+  | { allowed: false; reason: string };
+
+// Blocked IPv4 networks as [network, prefix length]: this network, private, shared (100.64.0.0/10), loopback, link-local
+// (cloud metadata), private, IETF protocol assignments, private, benchmarking, multicast, reserved and broadcast.
+const BLOCKED_IPV4_NETWORKS: ReadonlyArray<readonly [string, number]> = [
+  ['0.0.0.0', 8],
+  ['10.0.0.0', 8],
+  ['100.64.0.0', 10],
+  ['127.0.0.0', 8],
+  ['169.254.0.0', 16],
+  ['172.16.0.0', 12],
+  ['192.0.0.0', 24],
+  ['192.168.0.0', 16],
+  ['198.18.0.0', 15],
+  ['224.0.0.0', 4],
+  ['240.0.0.0', 4],
+];
+
+function isBlockedIPv4(address: string): boolean {
+  const value = ipv4ToNumber(address);
+  return BLOCKED_IPV4_NETWORKS.some(([network, bits]) => {
+    const mask = (0xffffffff << (32 - bits)) >>> 0;
+    return ((value & mask) >>> 0) === ((ipv4ToNumber(network) & mask) >>> 0);
+  });
+}
+
+/**
+ * True when an address (IPv4 or IPv6, as text) is not a public address a request may reach: loopback, private, link-local,
+ * shared (100.64.0.0/10), multicast, reserved, or an IPv6 address outside 2000::/3. An IPv6 address that embeds an IPv4 address
+ * (mapped, NAT64, 6to4) is judged by that IPv4 address. Text that is not an IP address is blocked.
+ */
+export function isBlockedAddress(address: string): boolean {
+  const family = isIP(address);
+  if (family === 4) return isBlockedIPv4(address);
+  if (family !== 6) return true;
+  const groups = ipv6Groups(address);
+  if (groups === null) return true;
+  const embeddedBlocked = (high: number, low: number) => isBlockedIPv4(`${high >>> 8}.${high & 0xff}.${low >>> 8}.${low & 0xff}`);
+  const zeroTo = (end: number) => groups.slice(0, end).every((group) => group === 0);
+  if (zeroTo(5) && groups[5] === 0xffff) return embeddedBlocked(groups[6], groups[7]); // ::ffff:a.b.c.d
+  if (zeroTo(6)) return true; // ::, ::1 and the deprecated IPv4-compatible ::/96
+  if (groups[0] === 0x64 && groups[1] === 0xff9b && groups.slice(2, 6).every((group) => group === 0)) return embeddedBlocked(groups[6], groups[7]); // 64:ff9b::/96
+  if (groups[0] === 0x2002) return embeddedBlocked(groups[1], groups[2]); // 2002::/16 (6to4)
+  if ((groups[0] & 0xe000) !== 0x2000) return true; // outside the global unicast range 2000::/3
+  return groups[0] === 0x2001 && groups[1] === 0; // Teredo 2001::/32
+}
+
+/**
+ * Validates a URL, resolves its host name once and checks every address it resolves to. On success, `address` is the address
+ * the connection must be made to: connect there, not to the name, so the name is not resolved a second time. A redirect is a
+ * new URL and needs its own call. An IP literal host is checked as it is, without a lookup.
+ */
+export async function resolvePinnedAddress(urlString: string): Promise<PinnedResolution> {
+  const check = validateUrlForSSRF(urlString);
+  if (!check.allowed) return { allowed: false, reason: check.reason ?? 'URL is not allowed' };
+  const hostname = new URL(urlString).hostname.toLowerCase().replace(/^\[(.*)\]$/, '$1');
+  const literalFamily = isIP(hostname);
+  let addresses: Array<{ address: string; family: number }>;
+  if (literalFamily !== 0) {
+    addresses = [{ address: hostname, family: literalFamily }];
+  } else {
+    try {
+      addresses = await lookup(hostname, { all: true, verbatim: true });
+    } catch {
+      return { allowed: false, reason: `Hostname '${hostname}' does not resolve` };
+    }
+  }
+  if (addresses.length === 0) return { allowed: false, reason: `Hostname '${hostname}' does not resolve` };
+  for (const { address } of addresses) {
+    if (isBlockedAddress(address)) {
+      return { allowed: false, reason: `Hostname '${hostname}' resolves to a blocked internal/private address (${address})` };
+    }
+  }
+  const [first] = addresses;
+  return { allowed: true, address: first.address, family: first.family === 6 ? 6 : 4 };
 }

@@ -26,4 +26,4 @@ export function ensureBaseline(pluginRoot: string, stateRoot: string): { stored:
 export function checkFile(pluginRoot: string, rel: string, stateRoot: string): HookIntegrityState;
 export function verifyHookIntegrity(pluginRoot: string, stateRoot: string): HookIntegrityEntry[];
 export function pluginRelativePath(pluginRoot: string, absolutePath: string): string | null;
-export function gateHookTarget(pluginRoot: string, targetPath: string): Promise<{ rel: string | null; event: string | null; state: HookIntegrityState | null }>;
+export function gateHookTarget(pluginRoot: string, targetPath: string): Promise<{ rel: string | null; event: string | null; state: HookIntegrityState | null; tampered: string | null }>;

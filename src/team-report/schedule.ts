@@ -4,9 +4,11 @@
  * saved locally (deliver local) because no notification platform is implied.
  */
 
-import { mkdirSync, writeFileSync } from 'node:fs';
+import { lstatSync, mkdirSync, renameSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { addCronJob, type CronEnv, type CronResult, defaultCronEnv, listCronJobs } from '../cli/commands/cron.js';
+import { getFileDiscordBotToken } from '../notifications/config.js';
+import { getClaudeConfigDir } from '../utils/config-dir.js';
 import type { ReportPeriod } from './collect-github.js';
 import { validateScope } from './generate.js';
 
@@ -41,6 +43,8 @@ export interface ScriptRuntime {
   execPath: string;
   cliPath: string;
   path?: string;
+  /** The resolved config dir when CLAUDE_CONFIG_DIR or OMC_CLAUDE_CONFIG_DIR is set for the scheduling process: the job reads its config from the same place. */
+  configDir?: string;
 }
 
 /** A single-quoted word in the script cannot hold a quote or a line break. */
@@ -60,10 +64,20 @@ export function teamReportScript(options: Omit<ScheduleOptions, 'cwd' | 'cron'>,
     '# Written by omc team-report schedule. Run schedule again to change it.',
     'set -euo pipefail',
     ...(runtime.path ? [`export PATH='${runtime.path}'`] : []),
+    ...(runtime.configDir ? [`export CLAUDE_CONFIG_DIR='${runtime.configDir}'`] : []),
     'export OMC_TEAM_REPORT=1',
     `'${runtime.execPath}' '${runtime.cliPath}' team-report generate ${args.join(' ')}`,
     '',
   ].join('\n');
+}
+
+/** Whether `path` is a symbolic link. A path that does not exist is not one. */
+function isSymlink(path: string): boolean {
+  try {
+    return lstatSync(path).isSymbolicLink();
+  } catch {
+    return false;
+  }
 }
 
 function unquotable(label: string, value: string): string | undefined {
@@ -73,6 +87,12 @@ function unquotable(label: string, value: string): string | undefined {
 export function scheduleTeamReport(options: ScheduleOptions, overrides: Partial<CronEnv> = {}): CronResult {
   const problem = validateScope(options.orgs, options.repos, options.discordChannel);
   if (problem) return { exitCode: 1, message: problem };
+  if (options.discordChannel !== undefined && getFileDiscordBotToken() === undefined) {
+    return {
+      exitCode: 1,
+      message: 'no Discord bot token reaches a scheduled job: it starts with an empty environment, and the token in OMC_DISCORD_NOTIFIER_BOT_TOKEN never gets there, so every run would fail. Put the token in the discord-bot entry of the notifications section of .omc-config.json, and give that section a boolean enabled, or schedule without --discord-channel.',
+    };
+  }
 
   const name = jobNameFor(options.period);
   if (listCronJobs(options.cwd).some((job) => job.name === name)) {
@@ -80,14 +100,23 @@ export function scheduleTeamReport(options: ScheduleOptions, overrides: Partial<
   }
 
   const env = { ...defaultCronEnv(), ...overrides };
+  if (env.platform === 'win32' && options.period !== 'day') {
+    return {
+      exitCode: 1,
+      message: `${options.period} reports cannot be scheduled on Windows: the Windows entry takes only daily reports, because the week and month cron forms are not translated to schtasks. Use --period day, or schedule on Linux or macOS.`,
+    };
+  }
   if (!env.cliPath) return { exitCode: 1, message: 'cannot determine the omc CLI path for the scheduler entry' };
+  const configured = process.env.CLAUDE_CONFIG_DIR?.trim() || process.env.OMC_CLAUDE_CONFIG_DIR?.trim();
   const runtime: ScriptRuntime = {
     execPath: env.execPath,
     cliPath: env.cliPath,
     path: env.platform === 'win32' ? undefined : process.env.PATH,
+    configDir: configured ? getClaudeConfigDir() : undefined,
   };
   const checked: Array<[string, string]> = [['node path', runtime.execPath], ['omc CLI path', runtime.cliPath]];
   if (runtime.path) checked.push(['PATH', runtime.path]);
+  if (runtime.configDir) checked.push(['CLAUDE_CONFIG_DIR', runtime.configDir]);
   for (const [label, value] of checked) {
     const refused = unquotable(label, value);
     if (refused) return { exitCode: 1, message: refused };
@@ -95,8 +124,20 @@ export function scheduleTeamReport(options: ScheduleOptions, overrides: Partial<
 
   const script = `.omc/cron-scripts/${name}.sh`;
   const absolute = join(options.cwd, script);
+  // mkdir and a plain write follow a link out of the project: refuse before anything is written.
+  for (const part of ['.omc', join('.omc', 'cron-scripts'), script]) {
+    if (isSymlink(join(options.cwd, part))) {
+      return {
+        exitCode: 1,
+        message: `${part} is a symbolic link; the job script is not written through it. Remove the link and schedule again.`,
+      };
+    }
+  }
   mkdirSync(dirname(absolute), { recursive: true });
-  writeFileSync(absolute, teamReportScript(options, runtime));
+  // Stage the script beside its target and rename it over the target: rename replaces the entry, not what a link points to.
+  const staged = `${absolute}.${process.pid}.tmp`;
+  writeFileSync(staged, teamReportScript(options, runtime), { flag: 'wx' });
+  renameSync(staged, absolute);
 
   return addCronJob(
     {
