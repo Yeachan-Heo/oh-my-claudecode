@@ -49,10 +49,10 @@ export function apiOf(messages) {
 }
 
 /** delayWrite(path, text): the milliseconds a write waits before it lands (0 for none), for the tests of a slow file. */
-/** `model(opts, n)` answers the host's `$.model.complete` (the n-th request); without it the host has no model API and `$.model` is absent. */
-export function fakeDollar({ env = ACTIVE_ENV, settingsEnv, respond = jev, messages = [], api, usage, failWrite, delayWrite, compactResult, model } = {}) {
+/** `model(opts, n)` answers the host's `$.model.complete` (the n-th request); without it `$.model.complete` is absent. `fork(opts)` answers `$.model.fork`. */
+export function fakeDollar({ env = ACTIVE_ENV, settingsEnv, respond = jev, messages = [], api, usage, failWrite, delayWrite, compactResult, model, fork } = {}) {
   const files = new Map();
-  const calls = { fetch: [], compact: 0, usage: 0, model: [] };
+  const calls = { fetch: [], compact: 0, usage: 0, model: [], fork: [] };
   const form = api ?? apiOf(messages);
   const $ = {
     env: { get: async (name) => env[name] },
@@ -81,8 +81,11 @@ export function fakeDollar({ env = ACTIVE_ENV, settingsEnv, respond = jev, messa
       messages: async (opts) => (opts?.as === 'api' ? form : messages),
       compact: async () => { calls.compact++; return compactResult ?? {}; },
     },
+    model: {
+      fork: async (opts) => { calls.fork.push(opts); return fork ? fork(opts) : { isAnswered: true, text: '- decision: keep the harness' }; },
+      ...(model ? { complete: async (opts) => { calls.model.push(opts); return model(opts, calls.model.length); } } : {}),
+    },
     ui: { log: () => {}, toast: () => {} },
-    model: model ? { complete: async (opts) => { calls.model.push(opts); return model(opts, calls.model.length); } } : undefined,
   };
   const records = () => [...files.entries()].filter(([p]) => p.startsWith(`${SPOOL}/`)).map(([, t]) => JSON.parse(t));
   const blockRequests = () => calls.fetch.filter((c) => c.body.state?.blocks);
