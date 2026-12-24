@@ -1966,6 +1966,14 @@ ${cleanBlock(summary)}
   }
 }
 
+// Set when the hand-over passes HANDOVER_TIMEOUT_MS. The hand-over keeps running and holds the event loop, so the hook exits itself
+// once its output is written.
+let handoverAbandoned = false;
+
+function exitIfHandoverAbandoned() {
+  if (handoverAbandoned) process.stdout.write('', () => process.exit(0));
+}
+
 async function main() {
   const sessionStartDeadline = Date.now() + SESSION_START_HOOK_TIMEOUT_MS;
   try {
@@ -1976,6 +1984,34 @@ async function main() {
 
     const rawDirectory = data.cwd || data.directory || process.cwd();
     const directory = validateCwd(rawDirectory);
+    // A /clear or /resume hands the teams of this host to the new session. It also runs outside git and outside a workspace: the
+    // SessionEnd marker belongs to the host, and SessionEnd does not depend on a workspace either. The hand-over has its own limit:
+    // past HANDOVER_TIMEOUT_MS the marker stays for the next SessionStart of this host.
+    const transitionSessionId = data.sessionId || data.session_id || data.sessionid || '';
+    if ((data.source === 'clear' || data.source === 'resume') && transitionSessionId) {
+      const HANDOVER_TIMEOUT_MS = 2_000;
+      let handoverTimer;
+      try {
+        await Promise.race([
+          (async () => {
+            const { rebindSessionOwnedTeamsOnTransition } = await import(
+              pathToFileURL(join(getRuntimeBaseDir(), 'dist', 'hooks', 'session-end', 'index.js')).href
+            );
+            await rebindSessionOwnedTeamsOnTransition(directory ?? rawDirectory, transitionSessionId, data.source);
+          })(),
+          new Promise((_, reject) => {
+            handoverTimer = setTimeout(() => {
+              handoverAbandoned = true;
+              reject(new Error(`not finished in ${HANDOVER_TIMEOUT_MS} ms; the marker stays for the next SessionStart`));
+            }, HANDOVER_TIMEOUT_MS);
+          }),
+        ]);
+      } catch (error) {
+        process.stderr.write(`[OMC] session-start: team leader hand-over not run: ${error?.message ?? error}\n`);
+      } finally {
+        clearTimeout(handoverTimer);
+      }
+    }
     if (directory === null) {
       // No workspace here, but the registry update checks do not need one, so
       // the HUD update cache still refreshes for users who launch Claude Code
@@ -2137,17 +2173,6 @@ async function main() {
 
     // On-request handoff (opt-in OMC_HANDOFF=1): a clear in the same host process injects the handoff file the session recorded.
     // The block is fitted after the other messages, and claimed only once the final context carries it (see below).
-    // A /clear or /resume hands the teams of this host to the new session: SessionEnd left a marker for the host.
-    if ((data.source === 'clear' || data.source === 'resume') && sessionId) {
-      try {
-        const { rebindSessionOwnedTeamsOnTransition } = await import(
-          pathToFileURL(join(getRuntimeBaseDir(), 'dist', 'hooks', 'session-end', 'index.js')).href
-        );
-        await rebindSessionOwnedTeamsOnTransition(directory, sessionId, data.source);
-      } catch {
-        // dist/ is missing or the hand-over failed: the team keeps its previous owner.
-      }
-    }
     let handoffClaim = null;
     if (data.source === 'clear' && sessionId && process.env.OMC_HANDOFF === '1') {
       try {
@@ -2783,5 +2808,5 @@ if (process.argv.includes(REFRESH_UPDATE_CACHE_FLAG)) {
 } else if (process.argv[2] === SKILL_CURATOR_FLAG) {
   runSkillCuratorAndExit();
 } else {
-  main();
+  main().finally(exitIfHandoverAbandoned);
 }
