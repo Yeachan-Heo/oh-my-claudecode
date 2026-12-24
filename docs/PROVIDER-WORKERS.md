@@ -1,6 +1,6 @@
 # Provider workers
 
-Provider workers run Claude Code sessions and `omc team` workers against an alternative endpoint that speaks the Anthropic API. The provider is configuration: a profile in `providers.jsonc` names the base URL, the key source, the model identifiers and the limits. Nothing in the tools is tied to one provider. A preset for one provider is in `examples/provider/zai.providers.jsonc` (see the last section).
+Provider workers run Claude Code sessions and `omc team` workers against an alternative endpoint that speaks the Anthropic API. The provider is configuration: a profile in `providers.jsonc` names the base URL, the key source, the model identifiers and the limits. Nothing in the tools is tied to one provider. Presets for providers are in `examples/provider/` (Z.ai, MiniMax, Synthetic; see the preset sections).
 
 This page is the reference for the provider tools. Each part of the feature adds its own chapter below.
 
@@ -46,6 +46,7 @@ Every field has a neutral default. Unknown fields are a warning on stderr, not a
 | `worker.mcp` | `none` or `inherit` | `none` | |
 | `worker.disableJev` | boolean | `true` | Sets `OMC_JEV=off` for worker environments. |
 | `worker.ruleFile` | path or null | null | Rule text appended to the worker prompt. |
+| `worker.baseUrl` | URL string or null | null | Endpoint of the provider workers when it differs from `baseUrl` (same rule as `baseUrl`). Workers use a running worker gateway of this profile, else this address directly. See "Worker endpoint" at the end. |
 | `launch.disableJevInPrintMode`, `launch.jevWithoutCompaction` | boolean | `false`, `false` | Switches for print-mode sessions. |
 | `envPassthrough.names`, `envPassthrough.prefixes` | string[] | `[]`, `[]` | Extra variables passed to executor environments. |
 | `limits.maxSessions` | integer | `4` | Concurrent sessions on this profile. |
@@ -417,7 +418,7 @@ What it does, in order: loads the profile (a profile error ends the start); refu
 
 The launcher never reads an account key. The settings copy gets seven keys added to its `env` block: `ANTHROPIC_BASE_URL` (the loopback address of the gateway), `ANTHROPIC_CUSTOM_HEADERS` (`x-omc-accounts-token: <client token>`), `OMC_ACCOUNT_POOL` (`anthropic`), `OMC_ALLOW_LOOPBACK_PROXY_PORT` (the gateway port), `OMC_ACCOUNTS_STATE_DIR`, `OMC_ACCOUNTS_PROFILE` (the profile name the notice hook restarts the gateway with) and `OMC_ACCOUNTS_GUARD` (the guard configuration). When the `--settings` file already sets a different `ANTHROPIC_BASE_URL`, the launcher says on stderr that the gateway replaces it, and the copy keeps that value in `OMC_ACCOUNTS_USER_BASE_URL`; disable writes it back to `ANTHROPIC_BASE_URL`, and a copy whose user had none gets no `ANTHROPIC_BASE_URL` back. The guard configuration protects the gateway client token too: the proxy directory (absolute, `~` and `$HOME` forms), the bare name `client-token` and the relative name `accounts/settings/`. It adds the Bash and file-tool guard hook and sets no model mapping, no `OMC_PROVIDER` marker, no shim `PATH` and no `apiKeyHelper`. The copy is written with mode 0600 under `<stateDir>/accounts/settings/`; a start with `--settings` gets `<name>-<hash>-accounts.json` there (the hash is of the full source path, so two files with one name get two copies), a start without it gets `session-<pid>.json`, removed when the child ends. A background start (`--bg`) without `--settings` gets `background-<pid>.json`, which is kept when the starter returns, because the background session may read it later. A later start removes a `background-<pid>.json` older than seven days (the copy holds the gateway client token, so it does not stay for good; a session still running after seven days loses the file, not its process). A later start removes a `session-<pid>.json` only when that process is gone. A launcher refuses (exit 2) a user settings file or a `--settings` file whose `env` block sets `ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN` or `CLAUDE_CODE_OAUTH_TOKEN`: Claude Code applies that block over the process environment, which the scrub does not reach. The child environment sets `CLAUDE_CODE_SUBPROCESS_ENV_SCRUB=1`.
 
-The launcher also starts the gateway, so the account launcher is the one exception to "the gateway never starts by itself" (see the local proxy section).
+The launcher also starts the interactive gateway, so the account launcher is the one exception to "the gateway never starts by itself" (see the local proxy section). The worker gateway (`--role worker`) is never started by the launcher or by a worker: it is started by hand with `start --role worker`.
 
 `provider-accounts-launch.cjs --resume-on <account id> --session <session id>` resumes a session on another account: the session is pinned to that account and selected on it, then `claude --resume <session id>` runs. With the `process` transport (`accountPool.transport`) the child gets the account token in `CLAUDE_CODE_OAUTH_TOKEN` and no gateway starts; the start is refused with exit 2 when `ANTHROPIC_API_KEY` or `ANTHROPIC_AUTH_TOKEN` is set, and with exit 3 when the account is benched (nothing is written then). With the `gateway` transport the session goes through the gateway as usual. A rate limit in a session resumed with the `process` transport prints this command in the window title and writes the same command to `accounts/notices/<session>.json`; the account HUD line shows it until the next turn ends or after an hour. The HUD shows the command up to 4096 characters; a longer one is not cut (a cut id would resume the wrong thing), the line names the notice file instead. A session resumed with the `process` transport holds no key variables of the accounts, so a worker pool started from it needs accounts with `key.file` or `key.command`.
 
@@ -529,6 +530,14 @@ provider-accounts.cjs disable --settings <file>
 
 `examples/provider/zai.providers.jsonc` holds the Z.ai coding endpoint: base URL `https://api.z.ai/api/anthropic`, models `glm-5.4[1m]` (opus and sonnet) and `glm-5.3-flash[1m]` (haiku), model prefix `glm-`, quota adapter `monitor-limits`, error codes 1308, 1310 (quota) and 1305 (throttle), and a 1000000-token context window. Choose the key source yourself. The preset contains no personal or machine-specific values.
 
+## Preset: MiniMax
+
+`examples/provider/minimax.providers.jsonc` holds the MiniMax endpoint over the Anthropic Messages API: base URL `https://api.minimax.io/anthropic`, model `MiniMax-M3` for every tier, model prefix `MiniMax-`. Choose the key source yourself. The preset contains no personal or machine-specific values.
+
+## Preset: Synthetic
+
+`examples/provider/synthetic.providers.jsonc` holds the Synthetic endpoint over the Anthropic Messages API: base URL `https://api.synthetic.new/anthropic` (no `/v1`), model `hf:MiniMaxAI/MiniMax-M3` for every tier, model prefix `hf:MiniMaxAI/`. Choose the key source yourself. The preset contains no personal or machine-specific values.
+
 ## Local OpenAI-compatible endpoints
 
 `examples/provider/local-openai.providers.jsonc` is a preset for Ollama on `127.0.0.1:11434`: `apiKey: { "none": true }` and `wireApi: "chat-completions"` for every tier. The same shape works for llama.cpp, LM Studio and vLLM with their own base URL and model id.
@@ -597,6 +606,7 @@ Precedence: command line, then the `OMC_PROVIDER_PROXY_*` variable of the option
 | `--api-key-file` | key of the first account (`file`) | File that holds the key. |
 | `--api-key-env` | key of the first account (`env`) | Name of a variable in the server environment. |
 | `--state-dir` | `<profile stateDir>/proxy` | State directory (mode 0700). Required when no profile is used. |
+| `--role` | `interactive` | `interactive` runs the gateway of the sessions. `worker` runs the gateway of the provider workers: upstream `worker.baseUrl` (required), state directory `<profile stateDir>/proxy-worker`, and a free port unless `--port` or `OMC_PROVIDER_PROXY_PORT` is given. `OMC_PROVIDER_PROXY_DIR` pins the state directory of the interactive gateway only. |
 | `--port` | `33177` | Loopback port; `0` asks the OS for a free one. A fixed port is the default because long-lived clients cache the proxy URL. |
 | `--max-concurrency` | `4` | Requests in flight to the provider. Set it to the concurrent-request allowance of your plan. |
 | `--idle-timeout` | `0` | Seconds without a request in flight or arriving before the server stops; `0` = never. |
@@ -675,6 +685,29 @@ The settings of image turns (`router.visionModel`, `OMC_PROVIDER_VISION`, `extra
 - It cannot make the provider faster or raise a plan allowance; it only keeps the number of concurrent requests at the configured limit and hides throttling that passes.
 - A provider error that means "no access" or "quota exhausted" is retried forever unless a non-retryable pattern recognizes it. Match the provider error code and not only its wording; a pattern that also matches an unrelated message just returns that answer immediately. An example set of patterns is in the example profile under `examples/provider/`.
 - The quota endpoint of a provider is not proxied specially.
+
+## Worker endpoint
+
+One model can be served from two addresses: one for the interactive sessions and one for the provider workers (for example a plan that limits the concurrent requests of one address). The choice is explicit and set in the profile; nothing classifies the traffic:
+
+```jsonc
+"profiles": {
+  "acme": {
+    "baseUrl": "https://i.example/anthropic",
+    "worker": { "baseUrl": "https://b.example/anthropic" }
+  }
+}
+```
+
+- Without `worker.baseUrl` (the default `null`) the workers use the same address as the sessions, exactly as before.
+- With `worker.baseUrl`, a provider worker uses, in this order: the test pair (`OMC_PROVIDER_BASE_URL`), a running worker gateway of the profile, and then `worker.baseUrl` itself without a gateway.
+- The worker gateway is started with `provider-proxy.mjs start --profile acme --role worker`. It keeps the FIFO gate, the retries and the account pool of the profile, but it has its own state directory and its own port, so it runs next to the interactive gateway. It is a second process with a second permit pool.
+- `stop --role worker` and `status --role worker` act on the worker gateway. Without `--role worker` both commands act on the interactive gateway, so a stop without the role stops the sessions' gateway, not the workers'.
+- The worker gateway takes a free port unless `--port` or the environment variable `OMC_PROVIDER_PROXY_PORT` gives one, so its address changes after every restart. A worker that is still running after a restart of the gateway keeps the old address in its settings and fails until it is started again.
+- Nothing starts the worker gateway by itself. A profile with a subscription account (`oauth-token`) has no direct path to the provider, so its workers need the worker gateway running; without it a worker start aborts with exit 3.
+- The worker gateway does not read the profile's `proxy.port`, nor the environment upstreams `OMC_PROVIDER_PROXY_TEST_UPSTREAM` and `OMC_PROVIDER_PROXY_UPSTREAM`: its upstream is `worker.baseUrl`.
+- `provider-task doctor` smoke-tests the endpoint the workers use (the worker gateway when it runs, else `worker.baseUrl`, else the interactive endpoint), not the interactive one.
+- The address of `worker.baseUrl` follows the rule of `baseUrl`: `https`, or `http` for a loopback host only.
 
 ## Mixture of agents
 

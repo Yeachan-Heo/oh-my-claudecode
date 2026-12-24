@@ -63,6 +63,7 @@ const PROFILE_DEFAULTS = Object.freeze({
     mcp: 'none',
     disableJev: true,
     ruleFile: null,
+    baseUrl: null,
   }),
   launch: Object.freeze({ disableJevInPrintMode: false, jevWithoutCompaction: false }),
   envPassthrough: Object.freeze({ names: Object.freeze([]), prefixes: Object.freeze([]) }),
@@ -398,6 +399,7 @@ const SCHEMA = {
     mcp: rule.oneOf('none', 'inherit'),
     disableJev: rule.bool,
     ruleFile: rule.nullableStr,
+    baseUrl: (v, p) => (v === null ? null : rule.keyUrl(v, p)),
   },
   launch: {
     disableJevInPrintMode: rule.bool,
